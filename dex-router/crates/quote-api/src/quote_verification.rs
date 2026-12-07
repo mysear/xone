@@ -188,6 +188,7 @@ impl Api {
         cost_backend: Option<&Arc<local_simulation::LocalSimulation>>,
         selected: local_simulation::Selection,
         ordered: OrderedComparison,
+        ordered_execution_available: bool,
         response: &mut Value,
         deadline: Instant,
     ) -> Result<(Option<Value>, Option<local_simulation::Selection>)> {
@@ -215,6 +216,9 @@ impl Api {
             candidate_costs::SharedComparisonResult::default()
         };
         let Some(backend) = verified_backend else {
+            if !ordered_execution_available {
+                return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
+            }
             if let Some(preferred) = comparison.ranked.first() {
                 preferred.apply(&selected, response)?;
             }
@@ -273,13 +277,21 @@ impl Api {
                 .await.map_err(|_| err("BUDGET_EXHAUSTED"))?
                 .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
         }
+        if !ordered_execution_available && comparison.ranked.is_empty() {
+            let budget_hit = comparison.refinement_deadline_hit
+                || response["quality"]["budgetExhausted"] == true
+                || response["quality"]["optionalEvidenceDeadlineHit"] == true;
+            return Err(err(if budget_hit { "BUDGET_EXHAUSTED" } else { "INDEPENDENT_SIMULATION_UNAVAILABLE" }));
+        }
         if comparison.ranked.is_empty() && ordered.is_empty() && !comparison.refinement_deadline_hit {
             return self
                 .verify_execution(&backend, &selected, response, deadline)
                 .await
                 .map(|evidence| (Some(evidence), None));
         }
-        self.verify_ranked_executions(&backend, &selected, comparison, ordered, response, deadline)
+        self.verify_ranked_executions(
+            &backend, &selected, comparison, ordered, ordered_execution_available, response, deadline,
+        )
             .await
             .map(|(evidence, replacement)| (Some(evidence), replacement))
     }
@@ -290,10 +302,15 @@ impl Api {
         selected: &local_simulation::Selection,
         comparison: candidate_costs::SharedComparisonResult,
         ordered: OrderedComparison,
+        ordered_execution_available: bool,
         response: &mut Value,
         deadline: Instant,
     ) -> Result<(Value, Option<local_simulation::Selection>)> {
-        let preference = comparison.with_ordered(&ordered, matches!(selected, local_simulation::Selection::ExactOut(_)));
+        let preference = if ordered_execution_available {
+            comparison.with_ordered(&ordered, matches!(selected, local_simulation::Selection::ExactOut(_)))
+        } else {
+            comparison.ranked.iter().map(VerificationCandidate::Shared).collect()
+        };
         let candidate_limit_hit = comparison.comparable_count > comparison.ranked.len() || ordered.limit_hit();
         let total_attempts = preference.len();
         let mut attempts = Vec::with_capacity(total_attempts);
@@ -331,6 +348,12 @@ impl Api {
                     if let Some(promoted) = promoted {
                         *response = promoted;
                     }
+                    if !ordered_execution_available {
+                        let quality = &mut response["quality"];
+                        let basis = quality.as_object_mut().and_then(|fields| fields.remove("orderedExecution"));
+                        quality["sharedBasis"] = basis.ok_or_else(|| err("EXECUTION_SELECTION_HASH_MISMATCH"))?;
+                        quality["orderedExecutionAvailable"] = false.into();
+                    }
                     if !shared {
                         if let Some(code) = shared_failure {
                             response["quality"]["costRanking"]["sharedVerificationFallback"] = code.into();
@@ -341,6 +364,7 @@ impl Api {
                     response["quality"]["verifiedExecutionSearch"] = json!({
                         "comparableSharedCandidates": comparison.comparable_count,
                         "comparableOrderedCandidates": ordered.comparable_count,
+                        "orderedExecutionAvailable": ordered_execution_available,
                         "orderingObjective": response["quality"]["costRanking"]["objective"],
                         "eligibleAttempts": total_attempts,
                         "candidateLimitHit": candidate_limit_hit,

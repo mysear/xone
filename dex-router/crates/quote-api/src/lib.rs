@@ -974,6 +974,7 @@ impl Api {
                 }
                 Ok((
                     plan,
+                    optimized.ordered_execution_available,
                     candidates.budget_exhausted || optimized.budget_exhausted,
                     candidates.expansions,
                     expires,
@@ -1001,6 +1002,7 @@ impl Api {
         let (
             (
                 plan,
+                ordered_execution_available,
                 exhausted,
                 expansions,
                 expires,
@@ -1137,13 +1139,14 @@ impl Api {
         {
             cached.response["quality"]["sharedDag"]["executionSupported"] = true.into();
         }
-        if verified_backend.is_some() || cost_backend.is_some() {
+        if verified_backend.is_some() || cost_backend.is_some() || !ordered_execution_available {
             let (evidence, replacement) = self
                 .finalize_quote_execution(
                     verified_backend,
                     cost_backend.as_ref(),
                     cached.clone().into(),
                     ordered_alternatives,
+                    ordered_execution_available,
                     &mut cached.response,
                     deadline,
                 )
@@ -2476,6 +2479,9 @@ async fn run_simulation(
         } else {
             None
         };
+    if shared_candidate.is_none() && cached.response()["quality"]["orderedExecutionAvailable"] == false {
+        return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
+    }
     let verified_execution = simulation_request.verified_v2_build
         || execution_selection.as_ref().is_some_and(|(selection_hash, _)| {
             cached.response()["executionSelectionHash"] == *selection_hash

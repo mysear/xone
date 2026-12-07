@@ -48,6 +48,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 未开启候选费用比较或缺少可靠换算时，`VERIFIED` 仍按 ExactIn 到账量或 ExactOut 所需输入比较最多两个有序备选及最多四个共享方案。获准的共享方案在报价 ID 中绑定实际执行选择，默认仿真和构建复验同一方案。独立节点确认的 EVM 执行费以原生币最小单位披露。报价币种净额保持未知。
 
+只有共享执行器支持某组路径时，`VERIFIED` 可直接验证共享候选。响应以 `quality.orderedExecutionAvailable: false` 标明有序执行的可用性，数学基础保留在 `quality.sharedBasis`。仿真与构建沿用核准的共享绑定。
+
 内部状态源由本项目配置的journal.source_urls指定。开发源使用同一个内部测试凭据；生产多租户/隔离凭据和Kafka尚未接通。跨项目联调工具会自动生成临时凭据。
 
 配置历史 OP 仿真、授权原生币估值和至少两个候选的比较预算后，先用 `POST /v1/quotes/{id}/simulate` 的 `signedOpTransaction` 为各候选保存同一快照的签名仿真结果，再调用 `POST /v1/quotes/{id}/compare-signed-op`，请求体为 `{"alternateQuoteIds":["<其他报价 ID>"]}`。各报价须有相同的调用方、收款方、买卖币、滑点和订单金额约束。结果返回 `preferredQuoteId`、逐候选费用、交易与回执摘要及 `comparisonHash`。范围为请求列出的本地已签名交易的链费，授权或资金准备等额外操作另行评估。

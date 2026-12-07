@@ -738,13 +738,14 @@ impl Api {
         {
             cached.response["quality"]["sharedDag"]["executionSupported"] = true.into();
         }
-        if verified_backend.is_some() || cost_backend.is_some() {
+        if verified_backend.is_some() || cost_backend.is_some() || !optimized.ordered_execution_available {
             let (evidence, replacement) = self
                 .finalize_quote_execution(
                     verified_backend,
                     cost_backend.as_ref(),
                     cached.clone().into(),
                     ordered_alternatives,
+                    optimized.ordered_execution_available,
                     &mut cached.response,
                     deadline,
                 )

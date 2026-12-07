@@ -103,6 +103,8 @@ impl ExactOutAllocation {
 #[derive(Clone, Debug)]
 pub struct ExactOutOptimization {
     pub allocation: ExactOutAllocation,
+    /// False when allocation is only a mathematical input to a shared executor.
+    pub ordered_execution_available: bool,
     /// Ordered split bases for competing shared-pool execution templates.
     pub shared_split_candidates: Vec<ExactOutAllocation>,
     /// Best feasible single route by required input in this evaluated set.
@@ -350,8 +352,12 @@ fn settlement_split_limit(
 }
 
 impl Solver<'_, '_, '_> {
+    fn has_proposal(&self) -> bool {
+        self.best.is_some() || self.shared_splits.iter().next().is_some()
+    }
+
     fn check(&self) -> Result<()> {
-        self.execution.check(self.best.is_some())
+        self.execution.check(self.has_proposal())
     }
 
     fn order_split(&self, plan: &mut [(usize, BigUint)]) -> bool {
@@ -556,7 +562,8 @@ impl Solver<'_, '_, '_> {
             .scorer
             .iter()
             .flat_map(|scorer| scorer.priced_splits())
-            .chain(self.best_splits.iter());
+            .chain(self.best_splits.iter())
+            .chain(self.shared_splits.iter().filter(|_| self.best.is_none()));
         for best in leaders {
             self.check()?;
             let plan = best.routes.iter().map(|route| {
@@ -619,6 +626,7 @@ impl Solver<'_, '_, '_> {
             .collect();
         let snapshot = ExactOutSnapshot::new(&base, self.funds)?;
         let output_bits = if self.pools.first().is_some_and(|pool| pool.chain_key.starts_with("solana:")) { 64 } else { 256 };
+        let has_proposal = self.has_proposal();
         let parts = self.limits.parts;
         let boundaries = &self.boundaries;
         let width = parts + 1;
@@ -660,7 +668,7 @@ impl Solver<'_, '_, '_> {
                         continue;
                     }
                     self.execution
-                        .check(self.best.is_some() || (self.scorer.is_none() && best_mask.is_some()))?;
+                        .check(has_proposal || (self.scorer.is_none() && best_mask.is_some()))?;
                     let current = current.clone();
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
@@ -689,7 +697,7 @@ impl Solver<'_, '_, '_> {
                                         continue;
                                     }
                                     self.execution
-                                        .check(self.best.is_some() || (self.scorer.is_none() && best_mask.is_some()))?;
+                                        .check(has_proposal || (self.scorer.is_none() && best_mask.is_some()))?;
                                     // Keep an evaluation to replay the winner on the full snapshot.
                                     if self.evaluations + 1 >= evaluation_end {
                                         grid_evaluation_limit = true;
@@ -1649,7 +1657,7 @@ fn optimize_inner<'a>(
     });
     let (refinement_deadline_hit, work_exhausted) = solver
         .execution
-        .finish_allocation(refinement, solver.best.is_some())?;
+        .finish_allocation(refinement, solver.has_proposal())?;
     let candidate_checks_interrupted = solver.scorer.as_ref().is_some_and(|s| s.had_interruption());
     // An interrupted check leaves that candidate's eligibility unknown,
     // even if the enumeration reached every grid point.
@@ -1660,7 +1668,9 @@ fn optimize_inner<'a>(
         || candidate_checks_interrupted
         || solver.repricing_limit_hit
         || ((off_grid.len() != 0 || !postponed.is_empty()) && attained_amount_bound.is_none());
-    let allocation = solver.best.ok_or_else(|| {
+    let ordered_execution_available = solver.best.is_some();
+    let shared_split_candidates = solver.shared_splits.into_entries();
+    let allocation = solver.best.or_else(|| shared_split_candidates.first().cloned()).ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
         } else if solver
@@ -1698,7 +1708,8 @@ fn optimize_inner<'a>(
         );
     Ok(ExactOutOptimization {
         allocation,
-        shared_split_candidates: solver.shared_splits.into_entries(),
+        ordered_execution_available,
+        shared_split_candidates,
         single_route_baseline: solver.single_route_baseline,
         single_route_evaluations,
         evaluations: solver.evaluations,

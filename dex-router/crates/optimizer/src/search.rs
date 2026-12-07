@@ -977,6 +977,8 @@ pub(super) fn off_grid_proposals<'a>(
 
 pub struct OptimizationResult {
     pub allocation: Allocation,
+    /// False when allocation is only a mathematical input to a shared executor.
+    pub ordered_execution_available: bool,
     /// Ordered split bases for competing shared-pool execution templates.
     pub shared_split_candidates: Vec<Allocation>,
     /// Best feasible single route by gross output in this evaluated set.
@@ -1015,8 +1017,12 @@ struct Solver<'a, 's, 'e> {
 }
 
 impl Solver<'_, '_, '_> {
+    fn has_proposal(&self) -> bool {
+        self.best.is_some() || self.shared_splits.iter().next().is_some()
+    }
+
     fn check_time(&self) -> Result<()> {
-        self.execution.check(self.best.is_some())
+        self.execution.check(self.has_proposal())
     }
 
     fn attained_bound(&self) -> Result<Option<Bound>> {
@@ -1257,7 +1263,8 @@ impl Solver<'_, '_, '_> {
             .scorer
             .iter()
             .flat_map(|scorer| scorer.priced_splits())
-            .chain(self.best_splits.iter());
+            .chain(self.best_splits.iter())
+            .chain(self.shared_splits.iter().filter(|_| self.best.is_none()));
         for best in leaders {
             self.check_time()?;
             let plan = best.routes.iter().map(|route| {
@@ -1317,6 +1324,7 @@ impl Solver<'_, '_, '_> {
         let mut needs_ordered_replay = false;
         let mut grid_evaluation_limit = false;
         let mut probe_traversal_stopped = false;
+        let has_proposal = self.has_proposal();
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
             // A new shard always increases the mask, so the predecessor
             // variants are stable by the time a transition refers to them.
@@ -1331,7 +1339,7 @@ impl Solver<'_, '_, '_> {
                         continue;
                     }
                     self.execution
-                        .check(self.best.is_some() || (self.scorer.is_none() && best_cell.is_some()))?;
+                        .check(has_proposal || (self.scorer.is_none() && best_cell.is_some()))?;
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
                             continue;
@@ -1357,7 +1365,7 @@ impl Solver<'_, '_, '_> {
                                     continue;
                                 }
                                 self.execution
-                                    .check(self.best.is_some() || (self.scorer.is_none() && best_cell.is_some()))?;
+                                    .check(has_proposal || (self.scorer.is_none() && best_cell.is_some()))?;
                                 if self.evaluations.saturating_add(1) >= evaluation_end
                                 {
                                     grid_evaluation_limit = true;
@@ -2220,7 +2228,7 @@ fn optimize_inner<'a>(
     });
     let (refinement_deadline_hit, work_exhausted) = solver
         .execution
-        .finish_allocation(refinement, solver.best.is_some())?;
+        .finish_allocation(refinement, solver.has_proposal())?;
     let candidate_checks_interrupted = solver.scorer.as_ref().is_some_and(|s| s.had_interruption());
     // An interrupted check leaves that candidate's eligibility unknown,
     // even if the enumeration reached every grid point.
@@ -2230,7 +2238,9 @@ fn optimize_inner<'a>(
         || work_exhausted
         || candidate_checks_interrupted
         || ((off_grid.len() != 0 || !postponed.is_empty()) && attained_amount_bound.is_none());
-    let allocation = solver.best.ok_or_else(|| {
+    let ordered_execution_available = solver.best.is_some();
+    let shared_split_candidates = solver.shared_splits.into_entries();
+    let allocation = solver.best.or_else(|| shared_split_candidates.first().cloned()).ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
         } else if solver
@@ -2264,7 +2274,8 @@ fn optimize_inner<'a>(
         );
     Ok(OptimizationResult {
         allocation,
-        shared_split_candidates: solver.shared_splits.into_entries(),
+        ordered_execution_available,
+        shared_split_candidates,
         single_route_baseline,
         single_route_evaluations,
         evaluations: solver.evaluations,

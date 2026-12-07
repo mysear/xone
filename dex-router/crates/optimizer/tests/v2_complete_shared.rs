@@ -16,6 +16,66 @@ fn native() -> &'static Value {
         .unwrap()
     })
 }
+
+#[test]
+fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavailable() {
+    use std::time::{Duration, Instant};
+    use xone_optimizer::{
+        cost_scoring::{CandidateChecks, CandidateCost},
+        OptimizationExecution, OptimizationLimits, RefinementExecution,
+    };
+    use xone_routing::{Budget, Funds, SearchExecution};
+
+    let template: Pool = serde_json::from_value(native()["sequences"][0]["steps"][0]["pool"].clone()).unwrap();
+    let address = |number: u8| format!("0x{number:040x}");
+    let pools: Vec<_> = [(10, 1, 2), (11, 2, 4), (12, 2, 3), (13, 3, 4)]
+        .into_iter().map(|(id, first, second)| {
+            let mut pool = template.clone();
+            pool.pool_id = address(id);
+            pool.token0 = address(first);
+            pool.token1 = address(second);
+            pool.reserve0 = Amount(3_000_000u32.into());
+            pool.reserve1 = pool.reserve0.clone();
+            let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+            swap.raw_balance0 = pool.reserve0.clone();
+            swap.raw_balance1 = pool.reserve1.clone();
+            pool
+        }).collect();
+    let graph = Graph::build(&pools).unwrap();
+    let sell = address(1);
+    let buy = address(4);
+    let caller = address(8);
+    let recipient = address(9);
+    let funds = Funds { sender: &caller, recipient: &recipient };
+    let input = Amount(100_000u32.into());
+    let output = Amount(50_000u32.into());
+    let budget = Budget { max_hops: 3, max_candidates: 8, max_expansions: 256, split_parts: 2 };
+    let limits = OptimizationLimits { max_splits: 2, parts: 2, max_evaluations: 64 };
+    let refine = || RefinementExecution {
+        execution: OptimizationExecution { funds: Some(funds), budget: None },
+        refine_until: Instant::now() + Duration::from_secs(10),
+    };
+    let in_paths = xone_routing::search(&graph, &pools, &sell, &buy, &input, budget).unwrap();
+    let out_paths = xone_routing::exact_out::search(
+        &graph, &pools, &sell, &buy, &output, budget,
+        SearchExecution { max_pools_per_hop: None, control: None, funds: Some(funds) },
+    ).unwrap();
+    let exact_in = xone_optimizer::optimize_with_budgeted_candidate_checks(
+        &pools, &in_paths.candidates, &input, limits, refine(),
+        CandidateChecks { max_plans: None, evaluate: &mut |_| Ok(CandidateCost::SharedBasisOnly) },
+    ).unwrap();
+    let exact_out = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
+        &pools, &out_paths.candidates, &output, &input, limits, refine(),
+        CandidateChecks { max_plans: None, evaluate: &mut |_| Ok(CandidateCost::SharedBasisOnly) },
+    ).unwrap();
+    assert!(!exact_in.optimization.ordered_execution_available);
+    assert!(!exact_out.optimization.ordered_execution_available);
+    assert!(!exact_in.ranking.cost_adjustment_applied && !exact_out.ranking.cost_adjustment_applied);
+    let shared_in = xone_optimizer::shared_v2::quote_prefix(&pools, &exact_in.optimization.allocation).unwrap();
+    let shared_out = xone_optimizer::shared_v2::quote_prefix_exact_out(&pools, &exact_out.optimization.allocation, funds).unwrap();
+    assert_eq!(shared_in.sell_amount, input);
+    assert_eq!(shared_out.buy_amount, output);
+}
 #[test]
 fn original_same_order_chunks_reuse_complete_donation_state_in_shared_allocation() {
     let sequence = &native()["sequences"][0];

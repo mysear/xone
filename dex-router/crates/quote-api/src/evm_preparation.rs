@@ -104,6 +104,9 @@ pub(super) async fn prepare(
         .get(&id)
         .cloned();
     let (view, context, capture, kind, quote, deadline) = if let Some(cached) = exact_in {
+        if cached.response["quality"]["orderedExecutionAvailable"] == false {
+            return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
+        }
         current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
         api.check_quote_prices(&cached.response).map_err(failure)?;
         let cfg = config(&api, &cached.plan.context.chain_key).map_err(failure)?;
@@ -137,6 +140,9 @@ pub(super) async fn prepare(
             .get(&id)
             .cloned()
             .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?;
+        if cached.response["quality"]["orderedExecutionAvailable"] == false {
+            return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
+        }
         current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
         api.check_quote_prices(&cached.response).map_err(failure)?;
         let cfg = config(&api, &cached.plan.context.chain_key).map_err(failure)?;
