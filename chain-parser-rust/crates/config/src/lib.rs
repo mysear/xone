@@ -568,6 +568,8 @@ pub struct ArchiveRetention {
 pub struct YellowstoneConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_retention: Option<ArchiveRetention>,
+    #[serde(default)]
+    pub require_native_transaction_witness: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failover_sources: Vec<YellowstoneSourceConfig>,
     pub endpoint: String,

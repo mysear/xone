@@ -99,6 +99,11 @@ frames durable and waits for a qualified current manifest on the same session.
 
 ## Same-process validator and parser acceptance
 
+Set `require_native_transaction_witness: true` in the Parser's Yellowstone
+configuration to require a v3 manifest for each live source, including failover.
+Offline archive replay continues to accept older account-only manifests and
+reports an independent transaction witness only when one was captured.
+
 Build `solana-test-validator` from the patched `agave-validator` package and the
 `yellowstone-grpc-geyser` library from the commit pinned in `agave-4.3.0/source-pin.json`.
 Use the pinned Rust 1.97.1 toolchain for both native builds. Start the ignored

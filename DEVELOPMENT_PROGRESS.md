@@ -8055,7 +8055,11 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
-- Solana 原生 Bank 清单 v3 从 Agave 的已提交交易批次收集主签名和索引，并用冻结 Bank 的交易数核对完整性。摘要绑定 slot、BankId 和区块哈希。普通提交及封存重放在发布状态前核对交易数量与顺序。v1/v2 清单仍沿用账户校验。补充有序签名替换、乱序和已见证空块回归，原生验收入口可用 finalized RPC 的有序签名复算摘要。Agave 固定源码哈希和补丁应用检查通过，Rust 编译器在本机动态加载阶段停滞，编译待复验。功能测试待统一执行。 [原生采集](chain-parser-rust/crates/bank-source/src/lib.rs) · [清单校验](chain-parser-rust/crates/solana-ingest/src/bank_manifest.rs)
+- Curve CryptoSwap2 full 和活动 ramp 的 ExactIn 搜索遇到原合约成交求解的输入余额上界或求解后输出余额下界时，会在原有预算内复算更小的分片。快照、参数和 Newton 未收敛错误仍沿原路径处理。新增两个固定快照的双向搜索与后状态回归，报价策略更新为 `/179`，功能测试待统一执行。 [成交求解](dex-router/crates/protocol-math/src/curve_crypto.rs) · [候选搜索](dex-router/crates/routing/src/lib.rs)
+
+- Yellowstone 启用 `require_native_transaction_witness` 后，实时首次同步、补洞和故障切换均要求 v3 冻结 Bank 清单的交易见证。旧账户清单仍可离线读取。已接入原生联验配置，并补实时拒绝旧清单、离线可读及新会话接收已见证空块的回归，功能测试待统一执行。 [实时准入](chain-parser-rust/crates/solana-ingest/src/bank_manifest.rs)
+
+- Solana 原生 Bank 清单 v3 从 Agave 的已提交交易批次收集主签名和索引，并用冻结 Bank 的交易数核对完整性。摘要绑定 slot、BankId 和区块哈希。普通提交及封存重放在发布状态前核对交易数量与顺序。v1/v2 清单仍沿用账户校验。补充有序签名替换、乱序和已见证空块回归，原生验收入口可用 finalized RPC 的有序签名复算摘要。Agave 固定源码哈希和补丁应用检查通过。本机编译器恢复后，Bank Source 与 Solana Ingest 全目标编译检查通过。功能测试待统一执行。 [原生采集](chain-parser-rust/crates/bank-source/src/lib.rs) · [清单校验](chain-parser-rust/crates/solana-ingest/src/bank_manifest.rs)
 
 - Go 在完整原生回执窗口内检查固定部署 V2 池的静默储备。Ethereum Uniswap V2、BSC Pancake V2、Arbitrum Sushi V2、Base Aerodrome V2 和 OP Mainnet Velodrome V2 在实际解码范围内且整个窗口没有该池的 Sync 时，子块储备必须与父块一致。普通追块和暂存使用实际选中的目录配置。旧修复及完整 V2 的时间戳、累计值继续沿用原规则。补充跨块 Sync、其他池 Sync、停用 Sushi journal 及 OP Stack 手续费独立变化回归，功能测试待统一执行。 [V2 连续性](chain-parser-go/internal/chain/evm/v2_complete_receipts.go)
 

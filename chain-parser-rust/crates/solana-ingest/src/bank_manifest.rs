@@ -194,6 +194,21 @@ pub struct VerifiedManifest {
     pub pool_ids: Vec<String>,
 }
 impl BankManifest {
+    pub(crate) fn load_live(
+        path: &Path,
+        config: &YellowstoneConfig,
+        chain: &Chain,
+        catalog: &AdmittedCatalog,
+        source: &SourceSession,
+        bank: &BankId,
+    ) -> Result<VerifiedManifest> {
+        let proof = Self::load(path, config, chain, catalog, source, bank)?;
+        if config.require_native_transaction_witness && proof.manifest.native_transactions.is_none() {
+            return Err(err("BANK_NATIVE_TRANSACTION_WITNESS_REQUIRED"));
+        }
+        Ok(proof)
+    }
+
     pub fn load(
         path: &Path,
         config: &YellowstoneConfig,

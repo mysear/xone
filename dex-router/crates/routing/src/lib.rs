@@ -456,7 +456,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V34";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V35";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -1308,6 +1308,7 @@ fn capacity_limited(error: &xone_domain::Error) -> bool {
             | "INFINITY_BIN_AMOUNT_WIDTH"
             | "INFINITY_BIN_OUTPUT_WIDTH"
             | "INFINITY_BIN_RESERVE_OVERFLOW"
+            | xone_protocol_math::curve_crypto::EXACT_IN_CAPACITY_LIMIT
             | SINGLETON_EXECUTION_AMOUNT_RANGE
     )
 }

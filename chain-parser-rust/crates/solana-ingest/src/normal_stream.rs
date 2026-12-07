@@ -784,7 +784,7 @@ impl Parser {
                         let mut waiting_proof = None;
                         let mut proof = 'manifest: loop {
                             if waiting_proof.is_none() {
-                                waiting_proof = match BankManifest::load(
+                                waiting_proof = match BankManifest::load_live(
                                     &path, cfg, &target, &catalog, &record.frame.source, &bank,
                                 ) {
                                     Ok(proof) => Some(proof),
@@ -822,7 +822,7 @@ impl Parser {
                                     let candidate_path = manifest_dir.join(format!(
                                         "{}-{}-{}.json", session_id, candidate.slot, candidate.bank_id
                                     ));
-                                    let anchor_proof = match BankManifest::load(
+                                    let anchor_proof = match BankManifest::load_live(
                                         &candidate_path, cfg, &target, &catalog, &record.frame.source, candidate,
                                     ) {
                                         Ok(proof) => proof,
@@ -868,7 +868,7 @@ impl Parser {
                                     let later_path = manifest_dir.join(
                                         format!("{}-{}-{}.json", session_id, later.slot, later.bank_id),
                                     );
-                                    let later_proof = match BankManifest::load(
+                                    let later_proof = match BankManifest::load_live(
                                         &later_path, cfg, &target, &catalog, &record.frame.source, later,
                                     ) {
                                         Ok(proof) => proof,

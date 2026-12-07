@@ -1225,6 +1225,73 @@ async fn independent_manifest_version_dependency_digest_and_freshness_are_requir
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_live_transaction_witness_cannot_be_replaced_by_an_account_manifest() {
+    let mut h = Harness::new().await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .require_native_transaction_witness = true;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    let legacy = h.manifest(&first, 100);
+    h.save_manifest(&legacy);
+    h.send_block(&first, 100, true).await;
+
+    let next = h.connection().await;
+    assert!(!baseline(&url).await.status().is_success());
+    let legacy_path = h.directory.0.join("manifests").join(format!(
+        "{}-{}-{}.json", first.session, legacy.bank.slot, legacy.bank.bank_id
+    ));
+    let offline = BankManifest::load(
+        &legacy_path,
+        &h.cfg.config.yellowstone["solana:localnet"],
+        &h.cfg.config.chains[0],
+        &h.catalog,
+        &SourceSession {
+            source_id: legacy.source_id.clone(),
+            session_id: first.session.clone(),
+        },
+        &legacy.bank.anchor().bank,
+    )
+    .unwrap();
+    assert!(offline.manifest.native_transactions.is_none());
+
+    let mut witnessed = h.manifest(&next, 100);
+    witnessed.version = 3;
+    witnessed.native_writes = witnessed
+        .parent_accounts
+        .iter()
+        .cloned()
+        .map(|mut record| {
+            record.write_slot = witnessed.bank.slot;
+            record.write_bank_id = witnessed.bank.bank_id;
+            record.write_version += 1;
+            record
+        })
+        .collect();
+    witnessed.native_transactions = Some(xone_bank_source::NativeTransactionWitness {
+        transaction_count: 0,
+        ordered_signatures_sha256: xone_bank_source::ordered_transaction_digest(
+            witnessed.bank.slot,
+            witnessed.bank.bank_id,
+            &witnessed.bank.blockhash,
+            0,
+            [],
+        ),
+    });
+    h.save_manifest(&witnessed);
+    h.send_block(&next, 100, true).await;
+    wait(&parser, |status| status.phase == "LIVE").await;
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.close().await;
+}
+
 #[test]
 fn concrete_manifest_source_recovers_through_durable_scope_controller_without_online_ready_claim() {
     use std::sync::Arc;

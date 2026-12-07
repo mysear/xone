@@ -735,6 +735,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             "max_stream_bytes":33554432, "max_stream_slots":128, "max_stream_updates":65536,
             "max_manifest_bytes":4194304, "max_catalog_pools":16,
             "manifest_directory":manifests, "catalog_file":catalog_file,
+            "require_native_transaction_witness":true,
         }))
         .unwrap(),
     );

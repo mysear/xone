@@ -1,5 +1,67 @@
 use xone_domain::*;
 use xone_routing::*;
+
+#[test]
+fn crypto2_full_and_active_ramp_find_executable_shards_below_the_grid() {
+    use xone_protocol_math::{
+        curve_crypto::EXACT_IN_CAPACITY_LIMIT, multi_asset::quote_exact_in_tokens,
+    };
+
+    for fixtures in [
+        include_str!("../../../test/contracts/curve-crypto-service.json"),
+        include_str!("../../../test/contracts/curve-crypto-ramp-service.json"),
+    ] {
+        let fixtures: serde_json::Value = serde_json::from_str(fixtures).unwrap();
+        let pool: Pool = serde_json::from_value(fixtures["cases"][0]["pool"].clone()).unwrap();
+        let pools = std::slice::from_ref(&pool);
+        let graph = Graph::build(pools).unwrap();
+        // Both fixed snapshots start symmetric with unit price and 18 decimals.
+        // At 200 times either reserve, the original newton_y K0_i guard fails.
+        assert!(!xone_protocol_math::exact_out::supports_protocol(
+            &pool.protocol
+        ));
+        let assets = &pool.multi_asset.as_ref().unwrap().assets;
+        for (i, j) in [(0, 1), (1, 0)] {
+            let sell = &assets[i].token;
+            let buy = &assets[j].token;
+            let input = Amount::checked(&assets[i].balance.0 * 400u64).unwrap();
+            let half = Amount::checked(&input.0 / 2u64).unwrap();
+            for too_large in [&input, &half] {
+                assert_eq!(
+                    quote_exact_in_tokens(&pool, too_large, sell, buy)
+                        .unwrap_err()
+                        .0,
+                    EXACT_IN_CAPACITY_LIMIT
+                );
+            }
+            let result = search(
+                &graph,
+                pools,
+                sell,
+                buy,
+                &input,
+                Budget {
+                    split_parts: 2,
+                    max_hops: 1,
+                    max_candidates: 4,
+                    max_expansions: 32,
+                },
+            )
+            .unwrap();
+            let shard = result
+                .candidates
+                .first()
+                .expect("a native-safe off-grid shard");
+            assert!(shard.amount_in < half);
+            let quote = quote_exact_in_tokens(&pool, &shard.amount_in, sell, buy).unwrap();
+            assert_eq!(quote.amount_out, shard.amount_out);
+            assert_eq!(quote.consumed_in, shard.amount_in);
+            assert_eq!(quote.remaining_in, Amount::zero());
+            quote.next_pool.validate().unwrap();
+        }
+    }
+}
+
 #[test]
 fn amount_aware_graph_finds_multiple_physical_pools() {
     let s: Snapshot =

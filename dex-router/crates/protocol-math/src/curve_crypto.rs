@@ -8,6 +8,8 @@ use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
 use xone_domain::{err, Result};
 
+pub const EXACT_IN_CAPACITY_LIMIT: &str = "CURVE_CRYPTO_EXACT_IN_CAPACITY_LIMIT";
+
 fn wad() -> BigUint {
     u(PRECISION)
 }
@@ -148,6 +150,17 @@ pub fn newton_y(
     d: &BigUint,
     j: usize,
 ) -> Result<BigUint> {
+    newton_y_with_input_capacity(amp, gamma, xp, d, j, "CURVE_CRYPTO_UNSAFE_FRACTION")
+}
+
+fn newton_y_with_input_capacity(
+    amp: &BigUint,
+    gamma: &BigUint,
+    xp: &[BigUint],
+    d: &BigUint,
+    j: usize,
+    capacity_error: &'static str,
+) -> Result<BigUint> {
     params(amp, gamma)?;
     ensure(d)?;
     if xp.len() != 2 || j > 1 {
@@ -162,7 +175,10 @@ pub fn newton_y(
     let x = &xp[1 - j];
     let mut y = div(&mul(d, d)?, &mul(x, &u(4))?)?;
     let ki = div(&mul(&u(2_000_000_000_000_000_000), x)?, d)?;
-    if ki < u(20_000_000_000_000_000) || ki > pow(20) * u(2) {
+    if ki > pow(20) * u(2) {
+        return Err(err(capacity_error));
+    }
+    if ki < u(20_000_000_000_000_000) {
         return Err(err("CURVE_CRYPTO_UNSAFE_FRACTION"));
     }
     let limit = std::cmp::max(std::cmp::max(x / pow(14), d / pow(14)), u(100));
@@ -202,7 +218,10 @@ pub fn newton_y(
         };
         if distance(&y, &old) < std::cmp::max(limit.clone(), wd(&y, &pow(14))) {
             let frac = wd(&mul(&y, &wad())?, d);
-            if frac < pow(16) || frac > pow(20) {
+            if frac < pow(16) {
+                return Err(err(capacity_error));
+            }
+            if frac > pow(20) {
                 return Err(err("CURVE_CRYPTO_UNSAFE_FRACTION"));
             }
             return Ok(y);
@@ -375,7 +394,10 @@ fn amounts(
     let mut next_balances = b.to_vec();
     next_balances[i] = add(&b[i], input)?;
     let mut xp = normalize(&next_balances, prec, &s.price_scale)?;
-    let y = newton_y(&p.amp, &p.gamma, &xp, &d, j)?;
+    // In the native swap solve, a larger input raises the balance passed as
+    // x_j. The upper x_j and lower solved y guards delimit the amount that
+    // can be tried against this invariant. Other callers keep shape errors.
+    let y = newton_y_with_input_capacity(&p.amp, &p.gamma, &xp, &d, j, EXACT_IN_CAPACITY_LIMIT)?;
     let mut dy = sub(&sub(&xp[j], &y)?, &u(1))?;
     xp[j] = y;
     if j > 0 {
