@@ -9,9 +9,9 @@ use crate::{
     search::{
         balanced_fee_plans, balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds,
         early_split_neighbors, expand_split_route_neighbors, fee_probe_deadline,
-        independent_grid_evaluation_end, independent_grid_scope, integer_split_neighbors,
+        independent_grid_evaluation_end, independent_grid_replay_limit, independent_grid_scope, integer_split_neighbors,
         merge_split_route_neighbors, off_grid_proposals, on_grid, proposal_count,
-        select_fee_topologies, shared_pool_pairs, shared_split_order_neighbors,
+        retain_grid_completion, select_fee_topologies, shared_pool_pairs, shared_split_order_neighbors,
         split_refinement_evaluation_end, split_route_replacements, split_topology, GridReplays,
         SplitGrid,
         EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR, GRID_ADMISSION_EVALUATION_DIVISOR,
@@ -800,7 +800,11 @@ impl Solver<'_, '_, '_> {
             previous: None,
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<ShardQuote>>::new();
-        let mut best_mask: Option<usize> = None;
+        let replay_limit = independent_grid_replay_limit(
+            evaluation_end.saturating_sub(self.evaluations),
+            self.scorer.is_some(),
+        );
+        let mut completions = Vec::<(usize, GridPrefix)>::with_capacity(replay_limit);
         let mut cheapest_over_budget: Option<GridPrefix> = None;
         let mut needs_ordered_replay = false;
         let mut probe_traversal_stopped = false;
@@ -823,13 +827,13 @@ impl Solver<'_, '_, '_> {
                     // Every additional shard consumes positive input. Once a
                     // feasible completion exists, a prefix already at the cap
                     // cannot improve it or change the no-solution diagnosis.
-                    if (self.best.is_some() || best_mask.is_some())
+                    if (self.best.is_some() || !completions.is_empty())
                         && current.input >= self.max_input.0
                     {
                         continue;
                     }
                     self.execution
-                        .check(has_proposal || (self.scorer.is_none() && best_mask.is_some()))?;
+                        .check(has_proposal || (self.scorer.is_none() && !completions.is_empty()))?;
                     let current = current.clone();
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
@@ -858,9 +862,9 @@ impl Solver<'_, '_, '_> {
                                         continue;
                                     }
                                     self.execution
-                                        .check(has_proposal || (self.scorer.is_none() && best_mask.is_some()))?;
-                                    // Keep an evaluation to replay the winner on the full snapshot.
-                                    if self.evaluations + 1 >= evaluation_end {
+                                        .check(has_proposal || (self.scorer.is_none() && !completions.is_empty()))?;
+                                    let reserved_replays = if completions.is_empty() { 1 } else { replay_limit };
+                                    if self.evaluations.saturating_add(reserved_replays) >= evaluation_end {
                                         grid_evaluation_limit = true;
                                         // Cached shard prices can still form a complete split.
                                         continue;
@@ -925,19 +929,15 @@ impl Solver<'_, '_, '_> {
                                 continue;
                             }
                             if end == parts {
-                                let cell = &mut cells[position];
-                                if cell.first().is_some_and(|old| !next.quality(old).is_lt()) {
-                                    continue;
-                                }
-                                cell.clear();
-                                cell.push(next);
-                                if best_mask.is_none_or(|best| {
-                                    cells[position][0].quality(&cells[best * width + parts][0])
-                                        .then_with(|| next_mask.count_ones().cmp(&best.count_ones()))
-                                        .is_lt()
-                                }) {
-                                    best_mask = Some(next_mask);
-                                }
+                                retain_grid_completion(
+                                    &mut completions,
+                                    (next_mask, next),
+                                    replay_limit,
+                                    |(left_mask, left), (right_mask, right)| {
+                                        left.quality(right)
+                                            .then_with(|| left_mask.count_ones().cmp(&right_mask.count_ones()))
+                                    },
+                                );
                                 continue;
                             }
                             let cell = &mut cells[position];
@@ -960,10 +960,18 @@ impl Solver<'_, '_, '_> {
         let refinement_cutoff = self.execution.finish(refinement)?;
         // A pruned prefix alone does not prove that a complete but
         // unaffordable allocation exists. Leave that case to ordered replay.
-        let needs_input_check = input_pruned && best_mask.is_none() && !self.over_budget;
-        let expected = best_mask.map(|mask| &cells[mask * width + parts][0])
-            .or(cheapest_over_budget.as_ref());
-        if let Some(expected) = expected {
+        let needs_input_check = input_pruned && completions.is_empty() && !self.over_budget;
+        let expected = completions.iter().map(|(_, prefix)| prefix).chain(
+            cheapest_over_budget.as_ref().filter(|_| completions.is_empty()),
+        );
+        for (attempt, expected) in expected.enumerate() {
+            if self.evaluations >= evaluation_end {
+                break;
+            }
+            if attempt != 0 {
+                self.execution.check(has_proposal)?;
+            }
+            let boundaries = &self.boundaries;
             let mut end = parts;
             let mut prefix = expected;
             let mut proposals = Vec::new();
@@ -979,6 +987,7 @@ impl Solver<'_, '_, '_> {
             }
             proposals.reverse();
             plan.reverse();
+            completed.insert(&plan);
             self.evaluations += 1;
             match evaluate_allocation_candidate(
                 self.pools,
@@ -998,18 +1007,17 @@ impl Solver<'_, '_, '_> {
                     }
                     if self.candidate_admitted(&allocation)? {
                         self.keep_best(allocation);
-                    } else {
-                        needs_ordered_replay = true;
+                        break;
                     }
+                    needs_ordered_replay = true;
                 }
                 AllocationEvaluation::OverBudget(candidate) => {
-                    if best_mask.is_some() || candidate.required_input.0 != expected.input {
+                    if !completions.is_empty() || candidate.required_input.0 != expected.input {
                         return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
                     }
                     self.keep_over_budget_split(&proposals, candidate)?;
                 }
             }
-            completed.insert(&plan);
         }
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));

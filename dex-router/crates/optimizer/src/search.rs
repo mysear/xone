@@ -28,6 +28,31 @@ pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 pub const GRID_ADMISSION_EVALUATION_DIVISOR: usize = 2;
+pub const MAX_INDEPENDENT_GRID_REPLAYS: usize = 4;
+
+pub(super) fn independent_grid_replay_limit(remaining: usize, admission: bool) -> usize {
+    // Most of the phase remains available for new shard prices.
+    if admission {
+        (remaining / 4).clamp(1, MAX_INDEPENDENT_GRID_REPLAYS)
+    } else {
+        1
+    }
+}
+
+pub(super) fn retain_grid_completion<T>(
+    completions: &mut Vec<T>,
+    completion: T,
+    limit: usize,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) {
+    let position = completions.partition_point(|old| !compare(&completion, old).is_lt());
+    if position < limit {
+        completions.insert(position, completion);
+        if completions.len() > limit {
+            completions.pop();
+        }
+    }
+}
 
 pub(super) fn independent_grid_evaluation_end(
     evaluated: usize,
@@ -1618,6 +1643,11 @@ impl Solver<'_, '_, '_> {
             gross: BigUint,
             previous: Option<(usize, usize, usize, usize)>,
         }
+        struct Completion {
+            net: BigUint,
+            mask: usize,
+            prefix: Prefix,
+        }
         #[derive(Clone, Default)]
         struct Cell {
             prefixes: Vec<Prefix>,
@@ -1646,7 +1676,11 @@ impl Solver<'_, '_, '_> {
             previous: None,
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
-        let mut best_cell: Option<(BigUint, BigUint, usize)> = None;
+        let replay_limit = independent_grid_replay_limit(
+            evaluation_end.saturating_sub(self.evaluations),
+            self.scorer.is_some(),
+        );
+        let mut completions = Vec::<Completion>::with_capacity(replay_limit);
         let mut needs_ordered_replay = false;
         let mut grid_evaluation_limit = false;
         let mut probe_traversal_stopped = false;
@@ -1665,7 +1699,7 @@ impl Solver<'_, '_, '_> {
                         continue;
                     }
                     self.execution
-                        .check(has_proposal || (self.scorer.is_none() && best_cell.is_some()))?;
+                        .check(has_proposal || (self.scorer.is_none() && !completions.is_empty()))?;
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
                             continue;
@@ -1691,9 +1725,9 @@ impl Solver<'_, '_, '_> {
                                     continue;
                                 }
                                 self.execution
-                                    .check(has_proposal || (self.scorer.is_none() && best_cell.is_some()))?;
-                                if self.evaluations.saturating_add(1) >= evaluation_end
-                                {
+                                    .check(has_proposal || (self.scorer.is_none() && !completions.is_empty()))?;
+                                let reserved_replays = if completions.is_empty() { 1 } else { replay_limit };
+                                if self.evaluations.saturating_add(reserved_replays) >= evaluation_end {
                                     grid_evaluation_limit = true;
                                     // Cached shard prices can still form a complete split.
                                     continue;
@@ -1734,29 +1768,26 @@ impl Solver<'_, '_, '_> {
                                 }
                                 let previous = Some((mask, used, variant, index));
                                 if end == self.limits.parts {
-                                    if cell.prefixes.first().is_some_and(|old| old.gross >= gross) {
-                                        break;
-                                    }
                                     let cost = &self.cost.0 * next_mask.count_ones();
                                     let net = if gross > cost {
                                         &gross - cost
                                     } else {
                                         BigUint::zero()
                                     };
-                                    if best_cell
-                                        .as_ref()
-                                        .is_none_or(|b| {
-                                            (&net, &gross)
-                                                .cmp(&(&b.0, &b.1))
-                                                .then_with(|| b.2.count_ones().cmp(&next_mask.count_ones()))
-                                                .is_gt()
-                                        })
-                                    {
-                                        best_cell = Some((net, gross.clone(), next_mask));
+                                    retain_grid_completion(
+                                        &mut completions,
+                                        Completion { net, mask: next_mask, prefix: Prefix { gross, previous } },
+                                        replay_limit,
+                                        |left, right| {
+                                            (&right.net, &right.prefix.gross)
+                                                .cmp(&(&left.net, &left.prefix.gross))
+                                                .then_with(|| left.mask.count_ones().cmp(&right.mask.count_ones()))
+                                        },
+                                    );
+                                    if replay_limit == 1 {
+                                        break;
                                     }
-                                    cell.prefixes.clear();
-                                    cell.prefixes.push(Prefix { gross, previous });
-                                    break;
+                                    continue;
                                 }
                                 let Err(slot) = cell
                                     .prefixes
@@ -1781,34 +1812,40 @@ impl Solver<'_, '_, '_> {
             Ok(())
         });
         let refinement_cutoff = self.execution.finish(refinement)?;
-        if let Some((_, expected, mut mask)) = best_cell {
+        for (attempt, completion) in completions.into_iter().enumerate() {
+            if self.evaluations >= evaluation_end {
+                break;
+            }
+            if attempt != 0 {
+                self.execution.check(has_proposal)?;
+            }
             let mut used = self.limits.parts;
-            let mut variant = 0;
+            let mut prefix = &completion.prefix;
             let mut proposal = Vec::new();
-            while let Some((previous_mask, previous_used, previous_variant, path)) =
-                cells[mask * width + used].prefixes[variant].previous
-            {
+            while let Some((previous_mask, previous_used, previous_variant, path)) = prefix.previous {
                 proposal.push((path, used - previous_used));
-                mask = previous_mask;
                 used = previous_used;
-                variant = previous_variant;
+                prefix = &cells[previous_mask * width + used].prefixes[previous_variant];
             }
             proposal.reverse();
             let replay = self.replay_grid_plan(&proposal)?;
             let Some((allocation, true)) = replay.filter(|(allocation, _)| {
-                allocation.gross_buy_amount.0 == expected && allocation.sell_amount == *self.input
+                allocation.gross_buy_amount.0 == completion.prefix.gross && allocation.sell_amount == *self.input
             }) else {
                 xone_protocol_math::work_budget::check_traversal_budget()?;
                 return Err(err("EXACT_IN_GRID_REPLAY_MISMATCH"));
             };
-            needs_ordered_replay |= !self.offer_candidate(&allocation)?;
             completed.insert(&proposal);
+            if self.offer_candidate(&allocation)? {
+                break;
+            }
+            needs_ordered_replay = true;
         }
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));
         }
-        // Preserve the replayed grid winner. If the probe cap left no winner,
-        // the ordered search can still use the evaluation reserved for replay.
+        // An admission rejection leaves ordered search room to recover
+        // executable combinations the grid did not retain.
         Ok(!needs_ordered_replay
             && !probe_traversal_stopped
             && !grid_traversal_exhausted

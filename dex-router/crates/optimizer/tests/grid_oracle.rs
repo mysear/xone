@@ -165,6 +165,86 @@ fn both_admission_paths_keep_an_executable_fallback_after_rejecting_the_grid_win
 }
 
 #[test]
+fn both_admission_paths_replay_a_ranked_grid_alternative_before_ordered_search() {
+    let pools = [bound_pool(10, 3, 12), bound_pool(11, 3, 12)];
+    let limits = OptimizationLimits {
+        parts: 4,
+        max_splits: 2,
+        max_evaluations: 64,
+    };
+    let refinement = || xone_optimizer::RefinementExecution {
+        execution: OptimizationExecution { budget: None, funds: None },
+        refine_until: Instant::now() + Duration::from_secs(30),
+    };
+    // Four atoms in four parts leaves no off-grid allocation to seed first.
+    let total = amount(4);
+    let paths = candidates_for_pair(&pools, SELL, BUY, 4, limits.parts);
+    let run_exact_in = |reject_first: bool| {
+        let mut first_split = None;
+        xone_optimizer::optimize_with_admission(
+            &pools, paths.as_slice(), &total, limits, refinement(),
+            &mut |allocation| {
+                if allocation.routes.len() != 2 {
+                    return Ok(false);
+                }
+                let first = &allocation.routes[0];
+                let key = (first.path.edges[0].pool_id.clone(), first.amount_in.clone());
+                let rejected = first_split.get_or_insert_with(|| key.clone());
+                Ok(!reject_first || *rejected != key)
+            },
+        ).unwrap()
+    };
+    let exact_in = run_exact_in(false);
+    let exact_in_alternative = run_exact_in(true);
+    assert!(exact_in.independent_grid_evaluations > 0);
+    assert_eq!(
+        exact_in_alternative.independent_grid_evaluations,
+        exact_in.independent_grid_evaluations + 1,
+    );
+    assert_eq!(exact_in_alternative.allocation.sell_amount, total);
+    assert_eq!(exact_in_alternative.allocation.routes.len(), 2);
+
+    let mut paths = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        SELL,
+        BUY,
+        &total,
+        Budget { split_parts: limits.parts, max_hops: 1, max_candidates: 2, max_expansions: 64 },
+        xone_routing::SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+    ).unwrap().candidates;
+    for path in &mut paths {
+        path.split_seed_output = None;
+    }
+    let max_input = amount(10);
+    let run_exact_out = |reject_first: bool| {
+        let mut first_split = None;
+        xone_optimizer::exact_out::optimize_with_admission(
+            &pools, &paths, &total, &max_input, limits, refinement(),
+            &mut |allocation| {
+                if allocation.routes.len() != 2 {
+                    return Ok(false);
+                }
+                let first = &allocation.routes[0];
+                let key = (first.edges[0].pool_id.clone(), first.output_target().clone());
+                let rejected = first_split.get_or_insert_with(|| key.clone());
+                Ok(!reject_first || *rejected != key)
+            },
+        ).unwrap()
+    };
+    let exact_out = run_exact_out(false);
+    let exact_out_alternative = run_exact_out(true);
+    assert!(exact_out.independent_grid_evaluations > 0);
+    assert_eq!(
+        exact_out_alternative.independent_grid_evaluations,
+        exact_out.independent_grid_evaluations + 1,
+    );
+    assert_eq!(exact_out_alternative.allocation.target_output, total);
+    assert!(exact_out_alternative.allocation.required_input <= max_input);
+    assert_eq!(exact_out_alternative.allocation.routes.len(), 2);
+}
+
+#[test]
 fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
     use xone_optimizer::{exact_out, optimize_with_costs_and_refinement, RefinementExecution};
 
