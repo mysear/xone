@@ -1343,6 +1343,7 @@ func (q *HistoryQueue) currentFacts(ctx context.Context, n uint64, dataset, revi
 	}
 	var raw []byte
 	var decoder string
+	var head domain.BlockRef
 	e := func() error {
 		q.store.mu.RLock()
 		defer q.store.mu.RUnlock()
@@ -1357,7 +1358,8 @@ func (q *HistoryQueue) currentFacts(ctx context.Context, n uint64, dataset, revi
 		if dataset != "" && (dataset != d.DatasetID || revision != d.Revision) {
 			return ErrHistoryRevision
 		}
-		if head := q.store.durable.Block; head.ChainKey != "" && n > head.Number {
+		head = q.store.durable.Block
+		if head.ChainKey != "" && n > head.Number {
 			return pebble.ErrNotFound
 		}
 		decoder = q.options.DecoderVersion
@@ -1373,6 +1375,9 @@ func (q *HistoryQueue) currentFacts(ctx context.Context, n uint64, dataset, revi
 	}
 	if decoder != "" && facts.DecoderVersion != decoder {
 		return view, ErrHistoryDataset
+	}
+	if e = checkHistoryAnchor(facts.Blocks[0].Block, head); e != nil {
+		return view, errors.Join(ErrHistoryRevision, e)
 	}
 	view.Facts = facts
 	return view, nil
