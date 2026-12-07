@@ -1,0 +1,63 @@
+package evm
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
+)
+
+func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
+	pool := singletonTestConfig("uniswap-v4")
+	v := pool.SingletonCL
+	chain := config.Chain{Key: "evm:1", Genesis: "0x" + strings.Repeat("01", 32), BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{pool}}
+	version := HistorySwapDecoderVersion(chain)
+	if !strings.HasSuffix(version, domain.V4HistoryDecoderSuffix) {
+		t.Fatal(version)
+	}
+	block := domain.BlockRef{ChainKey: chain.Key, Number: 1, Hash: "0x" + strings.Repeat("02", 32), ParentHash: chain.Genesis, TimestampMS: 1}
+	price, _ := domain.SqrtRatioAtTick(0)
+	abiAddress := func(address string) string { return "0x" + strings.Repeat("0", 24) + address[2:] }
+	initialize := Log{
+		Address: v.Manager, TxIndex: "0x0", Index: "0x1",
+		Topics: []string{v4HistoryInitializeTopic, v.PoolID, abiAddress(pool.Token0), abiAddress(pool.Token1)},
+		Data:   "0x" + singletonTestInt(3000) + singletonTestInt(60) + singletonTestInt(0) + singletonTestWord(price) + singletonTestInt(0),
+	}
+	swap := Log{
+		Address: v.Manager, TxIndex: "0x0", Index: "0x2",
+		Topics: []string{v4HistorySwapTopic, v.PoolID, abiAddress(pool.Token0)},
+		Data:   "0x" + singletonTestInt(-50) + singletonTestInt(47) + singletonTestWord(price) + singletonTestInt(53) + singletonTestInt(0) + singletonTestInt(3007),
+	}
+	otherPool := swap
+	otherPool.Index, otherPool.Data = "0x3", "0x"
+	otherPool.Topics = []string{v4HistorySwapTopic, block.Hash, swap.Topics[2]}
+	receipts := []Receipt{{TxHash: block.Hash, Logs: []Log{initialize, swap, otherPool}}}
+	facts, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, version)
+	if err != nil || len(facts.Swaps) != 1 || len(facts.Liquidity) != 1 {
+		t.Fatal(facts, err)
+	}
+	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{facts}}
+	if err = batch.Validate("BLOCK_COMMIT", block); err != nil {
+		t.Fatal(err)
+	}
+	seen := facts.Swaps[0]
+	if seen.PoolID != pool.ID || seen.Concentrated.Liquidity != "53" || seen.Amount0In != "50" || seen.Amount1Out != "47" ||
+		facts.Liquidity[0].Initialization == nil || facts.Liquidity[0].Initialization.Liquidity != "0" {
+		t.Fatal(facts)
+	}
+	legacyVersion := strings.TrimSuffix(version, domain.V4HistoryDecoderSuffix)
+	legacy, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, legacyVersion)
+	if err != nil || len(legacy.Swaps)+len(legacy.Liquidity) != 0 {
+		t.Fatal(legacy, err)
+	}
+	oldScope, err := historyDatasetID(chain, legacyVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newScope, err := HistoryDatasetID(chain)
+	if err != nil || oldScope == newScope {
+		t.Fatal(oldScope, newScope, err)
+	}
+}

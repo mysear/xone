@@ -32,6 +32,7 @@ func IsAvalancheSettlementDecoder(version string) bool {
 }
 
 func SettlementDecoderBase(version string) string {
+	version = strings.TrimSuffix(version, V4HistoryDecoderSuffix)
 	version, _, _ = SplitConcentratedStateDecoder(version)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
 	return strings.TrimSuffix(version, PairLiquidityDecoderSuffix)
@@ -39,6 +40,7 @@ func SettlementDecoderBase(version string) string {
 
 const CLSwapStateDecoderSuffix = "+cl-swap-state/1"
 const CLInitializationDecoderSuffix = "+cl-initialize/1"
+const V4HistoryDecoderSuffix = "+uniswap-v4-history/1"
 
 func SplitConcentratedStateDecoder(version string) (base string, swapState, initialization bool) {
 	base, initialization = strings.CutSuffix(version, CLInitializationDecoderSuffix)
@@ -204,8 +206,18 @@ func rawEVMHash(h string) bool {
 func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
+
+func ValidV4HistoryPoolID(id string) bool {
+	manager, pool, ok := strings.Cut(id, "/")
+	return ok && ValidateEVMAddress(manager) == nil && manager != SingletonZeroAddress && rawEVMHash(pool)
+}
+
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	decoder, clSwap, clInit := SplitConcentratedStateDecoder(f.DecoderVersion)
+	historyDecoder, v4 := strings.CutSuffix(f.DecoderVersion, V4HistoryDecoderSuffix)
+	if v4 && kind != "BLOCK_COMMIT" {
+		return errors.New("FACT_KIND")
+	}
+	decoder, clSwap, clInit := SplitConcentratedStateDecoder(historyDecoder)
 	decoder, clLiquidity := strings.CutSuffix(decoder, CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, PairLiquidityDecoderSuffix)
 	version, trident := SplitTridentSwapDecoder(decoder)
@@ -256,7 +268,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 				return errors.New("FACT_LFJ_BIN_ID")
 			}
 			if state := s.Concentrated; state != nil {
-				if !clSwap {
+				if !clSwap && !(v4 && ValidV4HistoryPoolID(s.PoolID)) {
 					return errors.New("FACT_CL_SWAP_STATE")
 				}
 				if err := state.Validate(); err != nil {
@@ -283,13 +295,17 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			cl := clLiquidity && position != nil && event.AmountUnit == TokenAtomAmountUnit
 			pair := position == nil && pairLiquidity && event.AmountUnit == TokenAtomAmountUnit
 			tridentEvent := strings.HasSuffix(decoder, TridentLiquidityDecoderSuffix) && event.AmountUnit == BentoBoxShareAmountUnit
-			init := clInit && event.Initialization != nil && position == nil && event.AmountUnit == TokenAtomAmountUnit
+			v4Pool := v4 && ValidV4HistoryPoolID(event.PoolID)
+			init := (clInit || v4Pool) && event.Initialization != nil && position == nil && event.AmountUnit == TokenAtomAmountUnit
 			if (!pair && !tridentEvent && !cl && !init) || position != nil && !cl ||
 				(event.Initialization != nil) != init || event.EventID != id ||
 				seen[id] || indices[event.LogIndex] || !rawEVMHash(event.TxHash) || event.Token0 >= event.Token1 {
 				return errors.New("FACT_LIQUIDITY_IDENTITY")
 			}
-			for _, address := range []string{event.PoolID, event.Token0, event.Token1} {
+			if !(v4Pool && init) && (ValidateEVMAddress(event.PoolID) != nil || event.PoolID == SingletonZeroAddress) {
+				return errors.New("FACT_LIQUIDITY_IDENTITY")
+			}
+			for _, address := range []string{event.Token0, event.Token1} {
 				if ValidateEVMAddress(address) != nil || address == SingletonZeroAddress {
 					return errors.New("FACT_LIQUIDITY_IDENTITY")
 				}

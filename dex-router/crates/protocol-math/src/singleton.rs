@@ -242,30 +242,25 @@ fn quote_core(
         } else {
             amount1_delta(&sqrt, &target, &liquidity, true)?
         };
-        let next_sqrt = if available >= required {
-            target.clone()
+        let (next_sqrt, consumed, fee_amount) = if available >= required {
+            // V4 and Infinity can cross a zero-cost boundary at 100% fee.
+            let fee_amount = if factor.is_zero() {
+                BigUint::zero()
+            } else {
+                ceil_div(&required * &fee, &factor)?
+            };
+            (target, required, fee_amount)
         } else {
-            next_price(&sqrt, &liquidity, &available, zero)?
-        };
-        let consumed = if zero {
-            amount0_delta(&next_sqrt, &sqrt, &liquidity, true)?
-        } else {
-            amount1_delta(&sqrt, &next_sqrt, &liquidity, true)?
+            // The core uses the entire fee-adjusted input on an interior
+            // step. Recomputing it from the rounded price changes fee accounting.
+            let next_sqrt = next_price(&sqrt, &liquidity, &available, zero)?;
+            let fee_amount = &remaining - &available;
+            (next_sqrt, available, fee_amount)
         };
         let received = if zero {
             amount1_delta(&next_sqrt, &sqrt, &liquidity, false)?
         } else {
             amount0_delta(&sqrt, &next_sqrt, &liquidity, false)?
-        };
-        let fee_amount = if combined == 1_000_000 {
-            remaining.clone()
-        } else if next_sqrt == target {
-            ceil_div(&consumed * &fee, &factor)?
-        } else {
-            if consumed > remaining {
-                return Err(err("SINGLETON_INPUT_CONSERVATION"));
-            }
-            &remaining - &consumed
         };
         let spent = &consumed + &fee_amount;
         if protocol_fee > 0 {

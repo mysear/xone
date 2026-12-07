@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 原生历史回补支持已配置的 Uniswap V4 无 hook 静态费池。按 PoolManager 地址和 PoolId 解析初始化及成交，保留实际方向、金额、价格、tick 和活跃流动性，并在独立解码版本下使用原始收据重放。流动性分页支持单例池标识。 [解析器](chain-parser-go/internal/chain/evm/v4_history.go) · [固定版本 ABI](https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/src/interfaces/IPoolManager.sol)
+
+- Uniswap V4 与 Pancake Infinity CL 报价对齐原合约的区间内 ExactIn 净输入及 ExactOut 剩余输出。100% 费率可先跨过不消耗输入的 tick 边界，再按原规则耗尽输入。报价策略更新为 `/100`。 [ExactIn](dex-router/crates/protocol-math/src/singleton.rs) · [ExactOut](dex-router/crates/protocol-math/src/singleton_exact_out.rs)
+
 - EVM 历史 worker 为升级前已提交的原生证据补建按高度查询的索引。每轮维护只扫描有限数量的 owner 回执，原子保存已验证索引和续扫游标，重启可继续。原始取证缺失或与新规范锚点不匹配时仍可通过 RPC 回补。 [归档索引迁移](chain-parser-go/internal/reducer/history_queue.go) · [维护调度](chain-parser-go/internal/service/history_runtime.go)
 
 - ExactIn 和 ExactOut 在还有其他可用拆单起点时，为后续起点预留最多一半剩余评估次数。当前起点暂缓的候选可在各起点得到细化机会后用剩余预算回放，未评估候选仍计入截断披露。报价策略更新为 `/99`。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)

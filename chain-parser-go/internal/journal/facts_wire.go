@@ -223,6 +223,9 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
+	if strings.HasSuffix(u.NormalizedFacts.DecoderVersion, domain.V4HistoryDecoderSuffix) {
+		return errors.New("FACT_POOL_SCOPE")
+	}
 	decoder, clSwap, clInit := domain.SplitConcentratedStateDecoder(u.NormalizedFacts.DecoderVersion)
 	decoder, clLiquidity := strings.CutSuffix(decoder, domain.CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)

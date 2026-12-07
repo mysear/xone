@@ -165,22 +165,19 @@ fn quote_core_exact_out(
         } else {
             amount0_delta(&sqrt, &target, &liquidity, false)?
         };
-        let next_sqrt = if remaining >= available {
-            target.clone()
+        let (next_sqrt, received) = if remaining >= available {
+            (target, available)
         } else {
-            next_price_output(&sqrt, &liquidity, &remaining, zero)?
+            (
+                next_price_output(&sqrt, &liquidity, &remaining, zero)?,
+                remaining.clone(),
+            )
         };
         let consumed = if zero {
             amount0_delta(&next_sqrt, &sqrt, &liquidity, true)?
         } else {
             amount1_delta(&sqrt, &next_sqrt, &liquidity, true)?
         };
-        let received = if zero {
-            amount1_delta(&next_sqrt, &sqrt, &liquidity, false)?
-        } else {
-            amount0_delta(&sqrt, &next_sqrt, &liquidity, false)?
-        }
-        .min(remaining.clone());
         let fee_amount = ceil_div(&consumed * &fee, &factor)?;
         input += consumed + fee_amount;
         if input > (BigUint::one() << 127usize) {

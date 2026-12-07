@@ -1,5 +1,32 @@
 use xone_domain::{singleton::SingletonAdvancedState, Amount};
 use xone_protocol_math::singleton::quote_advanced_exact_in;
+
+#[test]
+fn full_fee_walks_through_empty_ticks_before_charging_input() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/singleton-advanced-quotes.json"
+    ))
+    .unwrap();
+    let case = fixture["cases"].as_array().unwrap().iter().find(|case| {
+        let state = &case["snapshot"];
+        state["protocol"] == "uniswap-v4"
+            && state["key_fee"] == 0x800000
+            && state["hook_model"].as_str().unwrap_or_default().is_empty()
+    }).unwrap();
+    let mut state: SingletonAdvancedState = serde_json::from_value(case["snapshot"].clone()).unwrap();
+    state.snapshot.lp_fee = 1_000_000;
+    state.snapshot.core.tick = 180;
+    state.snapshot.core.sqrt_price_x96 =
+        Amount::checked(xone_domain::v3::sqrt_ratio_at_tick(180).unwrap()).unwrap();
+    state.snapshot.core.liquidity = Amount::zero();
+    let input: Amount = "100".parse().unwrap();
+    let quote = quote_advanced_exact_in(&state, &input, true).unwrap();
+    assert_eq!(quote.amount_out, Amount::zero());
+    assert_eq!(quote.consumed_in, input);
+    assert_eq!(quote.next_state.snapshot.core.tick, 119);
+    assert_eq!(quote.next_state.snapshot.core.liquidity.to_string(), "1000000000000");
+}
+
 #[test]
 fn original_contract_advanced_quotes_and_manager_fee_match() {
     let f: serde_json::Value = serde_json::from_str(include_str!(

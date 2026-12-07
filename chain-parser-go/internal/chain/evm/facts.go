@@ -117,6 +117,13 @@ func HistorySwapDecoderVersion(chain config.Chain) string {
 	if strings.HasSuffix(version, domain.CLLiquidityDecoderSuffix) {
 		version += domain.CLSwapStateDecoderSuffix + domain.CLInitializationDecoderSuffix
 	}
+	if chain.BlockIntegrity == ChainNativeCommitmentsV2 {
+		for _, pool := range chain.Pools {
+			if v4HistoryPool(pool) {
+				return version + domain.V4HistoryDecoderSuffix
+			}
+		}
+	}
 	return version
 }
 
@@ -382,6 +389,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
+	version, v4 := strings.CutSuffix(version, domain.V4HistoryDecoderSuffix)
 	version, clSwap, clInit := domain.SplitConcentratedStateDecoder(version)
 	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityDecoderSuffix)
 	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityDecoderSuffix)
@@ -405,7 +413,13 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 		}
 		facts.Liquidity = append(facts.Liquidity, positions...)
 	}
-	if pairLiquidity || clLiquidity || clInit {
+	if err == nil && v4 {
+		err = decodeV4History(ctx, &facts, receipts, pools)
+		sort.Slice(facts.Swaps, func(i, j int) bool {
+			return facts.Swaps[i].LogIndex < facts.Swaps[j].LogIndex
+		})
+	}
+	if pairLiquidity || clLiquidity || clInit || v4 {
 		sort.Slice(facts.Liquidity, func(i, j int) bool {
 			return facts.Liquidity[i].LogIndex < facts.Liquidity[j].LogIndex
 		})
