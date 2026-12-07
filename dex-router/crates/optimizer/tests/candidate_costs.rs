@@ -597,6 +597,7 @@ fn rejected_or_unverified_routes_cannot_win_raw_or_priced_ranking() {
     for assessments in [
         [CandidateCost::Priced(amount(3)), CandidateCost::BudgetExhausted],
         [CandidateCost::Interrupted, CandidateCost::Priced(amount(3))],
+        [CandidateCost::PendingIndependentVerification, CandidateCost::Priced(amount(3))],
     ] {
         let mut assess_in = assessments.clone().into_iter();
         let mut assess_out = assessments.into_iter();
@@ -627,6 +628,23 @@ fn rejected_or_unverified_routes_cannot_win_raw_or_priced_ranking() {
             assert_eq!(ranking.unavailable_candidates, 0);
             assert_eq!(ranking.interrupted_candidates, 1);
         }
+    }
+    let pending_in = xone_optimizer::optimize_with_candidate_checks(
+        &pools, &exact_in, &input, limits, refinement(),
+        &mut |_| Ok(CandidateCost::PendingIndependentVerification),
+    ).unwrap();
+    let pending_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
+        &pools, &exact_out, &output, &amount(300), limits, refinement(),
+        &mut |_| Ok(CandidateCost::PendingIndependentVerification),
+    ).unwrap();
+    assert_eq!(pending_in.optimization.allocation.routes[0].path.edges[0].pool_id, pools[0].pool_id);
+    assert_eq!(pending_out.optimization.allocation.routes[0].edges[0].pool_id, pools[0].pool_id);
+    assert!(pending_in.optimization.budget_exhausted);
+    assert!(pending_out.optimization.budget_exhausted);
+    for ranking in [&pending_in.ranking, &pending_out.ranking] {
+        assert!(!ranking.cost_adjustment_applied);
+        assert_eq!(ranking.evaluated_candidates, 0);
+        assert_eq!(ranking.interrupted_candidates, 2);
     }
 }
 

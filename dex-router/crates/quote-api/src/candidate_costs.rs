@@ -147,6 +147,7 @@ pub(crate) struct Model {
     require_solana_execution: bool,
     ordered: OrderedComparison,
     gross_ordered: OrderedComparison,
+    pending_ordered: OrderedComparison,
     ordinary_fee_bounds: Option<OrdinaryFeeBounds>,
     op_fee_reserves: Option<OpFeeReserves>,
 }
@@ -207,6 +208,7 @@ impl Model {
             require_solana_execution: verified_quote && solana,
             ordered: OrderedComparison::default(),
             gross_ordered: OrderedComparison::default(),
+            pending_ordered: OrderedComparison::default(),
             ordinary_fee_bounds: (!verified_quote).then(OrdinaryFeeBounds::default),
             op_fee_reserves,
         }
@@ -377,12 +379,31 @@ impl Model {
             // beats the candidate on gross amounts if valuation later fails.
             return Ok(CandidateCost::ZeroFeeBoundDominated);
         }
-        if self.ordinary_fee_budget_exhausted && self.shared_candidates_available {
+        let retain_pending = self.retain_ordered && self.op_fee_reserves.is_none();
+        let shared_basis_after_fee_budget =
+            self.ordinary_fee_budget_exhausted && self.shared_candidates_available;
+        if shared_basis_after_fee_budget && !retain_pending {
             return Ok(CandidateCost::SharedBasisAfterFeeBudget);
         }
         let plan_hash = plan_hash.clone();
         let alternate = self.retain_ordered.then(|| Arc::new(selection.clone()));
-        let assessment = self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?;
+        let assessment = if shared_basis_after_fee_budget {
+            CandidateCost::SharedBasisAfterFeeBudget
+        } else {
+            self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?
+        };
+        let assessment = if retain_pending
+            && matches!(
+                assessment,
+                CandidateCost::Interrupted
+                    | CandidateCost::BudgetExhausted
+                    | CandidateCost::SharedBasisAfterFeeBudget
+            )
+        {
+            CandidateCost::PendingIndependentVerification
+        } else {
+            assessment
+        };
         let assessment = if self.require_solana_execution
             && matches!(assessment, CandidateCost::Unavailable)
             && !self.evidence.contains_key(&plan_hash)
@@ -404,20 +425,29 @@ impl Model {
                     score: SharedObjective::new(input.clone(), output.clone(), fee, exact_out),
                 }, exact_out);
             }
-            if matches!(&assessment, CandidateCost::Priced(_) | CandidateCost::Unavailable) {
-                self.gross_ordered.consider(PreferredOrdered {
+            if matches!(
+                assessment,
+                CandidateCost::Priced(_)
+                    | CandidateCost::Unavailable
+                    | CandidateCost::PendingIndependentVerification
+            ) {
+                let candidate = PreferredOrdered {
                     selection,
                     fee: None,
                     score: SharedObjective::new(input.clone(), output.clone(), &Amount::zero(), exact_out),
-                }, exact_out);
+                };
+                if matches!(assessment, CandidateCost::PendingIndependentVerification) {
+                    self.pending_ordered.consider(candidate.clone(), exact_out);
+                }
+                self.gross_ordered.consider(candidate, exact_out);
             }
         }
         if !matches!(
             &assessment,
             CandidateCost::BudgetExhausted | CandidateCost::SharedBasisAfterFeeBudget | CandidateCost::Interrupted
         ) {
-            // Repeated plans share completed assessments. A per-attempt
-            // timeout leaves eligibility open while the quote has budget.
+            // VERIFIED pending plans defer retries to independent verification.
+            // Other per-attempt timeouts can be retried during fee evaluation.
             self.assessed_plans.insert(plan_hash, assessment.clone());
         }
         Ok(assessment)
@@ -756,7 +786,7 @@ impl Model {
         let ordered = if !ranking.cost_adjustment_applied {
             self.gross_ordered.finish(selected_hash)
         } else if value["scope"] == "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" {
-            self.ordered.finish(selected_hash)
+            self.ordered.finish(selected_hash).with_pending(self.pending_ordered)
         } else {
             OrderedComparison::default()
         };
@@ -842,6 +872,7 @@ pub(super) struct PreferredShared {
     execution: Value,
 }
 
+#[derive(Clone)]
 pub(super) struct PreferredOrdered {
     selection: Arc<Selection>,
     fee: Option<Amount>,
@@ -955,6 +986,8 @@ impl PreferredOrdered {
 pub(super) struct OrderedComparison {
     ranked: Vec<PreferredOrdered>,
     pub(super) comparable_count: usize,
+    gross_fallback: Vec<PreferredOrdered>,
+    pub(super) pending_count: usize,
 }
 
 impl OrderedComparison {
@@ -973,12 +1006,21 @@ impl OrderedComparison {
         self
     }
 
+    fn with_pending(mut self, pending: Self) -> Self {
+        self.pending_count = pending.comparable_count;
+        self.gross_fallback = pending.ranked;
+        self.gross_fallback
+            .truncate(MAX_VERIFIED_ORDERED_FALLBACKS.saturating_sub(self.ranked.len()));
+        self
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.ranked.is_empty()
+        self.ranked.is_empty() && self.gross_fallback.is_empty()
     }
 
     pub(super) fn limit_hit(&self) -> bool {
         self.comparable_count > self.ranked.len() + 1
+            || self.pending_count > self.gross_fallback.len()
     }
 }
 
@@ -1016,7 +1058,7 @@ impl<A: Clone> GrossOrderedCandidates<A> {
         let ranked = self.ranked.into_iter().map(|(score, allocation)| {
             Ok(PreferredOrdered { selection: Arc::new(build(&allocation)?), fee: None, score })
         }).collect::<Result<Vec<_>>>()?;
-        Ok(OrderedComparison { ranked, comparable_count: self.comparable_count }.finish(primary_hash))
+        Ok(OrderedComparison { ranked, comparable_count: self.comparable_count, ..Default::default() }.finish(primary_hash))
     }
 }
 
@@ -1025,6 +1067,7 @@ pub(super) enum VerificationCandidate<'a> {
     Shared(&'a PreferredShared),
     Ordered(&'a PreferredOrdered),
     GrossFallback(&'a PreferredShared),
+    GrossOrdered(&'a PreferredOrdered),
 }
 
 impl PreferredShared {
@@ -1095,7 +1138,13 @@ impl SharedComparisonResult {
             }
         }
         result.extend(fallbacks.map(VerificationCandidate::Ordered));
-        result.extend(self.gross_fallback.iter().map(VerificationCandidate::GrossFallback));
+        let mut gross_fallback: Vec<_> = ordered.gross_fallback.iter()
+            .map(|candidate| (&candidate.score, VerificationCandidate::GrossOrdered(candidate)))
+            .chain(self.gross_fallback.iter()
+                .map(|candidate| (&candidate.score, VerificationCandidate::GrossFallback(candidate))))
+            .collect();
+        gross_fallback.sort_by(|(a, _), (b, _)| b.compare(a, exact_out));
+        result.extend(gross_fallback.into_iter().map(|(_, candidate)| candidate));
         result
     }
 
@@ -1512,6 +1561,7 @@ fn apply_shared_selection(
     Ok(())
 }
 
+#[derive(Clone)]
 struct SharedObjective {
     net: num_bigint::BigInt,
     input: Amount,
@@ -2540,7 +2590,7 @@ mod tests {
                     VerificationCandidate::Primary => "ordered",
                     VerificationCandidate::Shared(c) => c.candidate_hash().as_str().unwrap(),
                     VerificationCandidate::GrossFallback(c) => c.candidate_hash().as_str().unwrap(),
-                    VerificationCandidate::Ordered(_) => unreachable!(),
+                    VerificationCandidate::Ordered(_) | VerificationCandidate::GrossOrdered(_) => unreachable!(),
                 })
                 .collect::<Vec<_>>();
             assert_eq!(order, ["best", "ordered", "lower", "valuation"]);

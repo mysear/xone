@@ -448,23 +448,31 @@ impl Api {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
             let attempt_deadline = start + (deadline - start) / (total_attempts - index) as u32;
-            let gross_fallback = matches!(&candidate, VerificationCandidate::GrossFallback(_));
+            let gross_fallback = matches!(
+                candidate,
+                VerificationCandidate::GrossFallback(_) | VerificationCandidate::GrossOrdered(_)
+            );
             let shared = matches!(&candidate, VerificationCandidate::Shared(_) | VerificationCandidate::GrossFallback(_));
             let mut attempt = json!({"kind": if shared { "SHARED" } else { "ORDERED" }, "planHash": response["planHash"]});
+            if gross_fallback {
+                attempt["feeRankedFallback"] = true.into();
+            }
             let (mut promoted, replacement) = match candidate {
                 VerificationCandidate::Primary => (None, None),
                 VerificationCandidate::Shared(candidate) | VerificationCandidate::GrossFallback(candidate) => {
                     let mut candidate_quote = response.clone();
                     if gross_fallback {
                         use_gross_verification_objective(&mut candidate_quote)?;
-                        attempt["feeRankedFallback"] = true.into();
                     }
                     candidate.apply(selected, &mut candidate_quote)?;
                     attempt["candidateHash"] = candidate.candidate_hash().clone();
                     (Some(candidate_quote), None)
                 }
-                VerificationCandidate::Ordered(candidate) => {
+                VerificationCandidate::Ordered(candidate) | VerificationCandidate::GrossOrdered(candidate) => {
                     let mut candidate_quote = response.clone();
+                    if gross_fallback {
+                        use_gross_verification_objective(&mut candidate_quote)?;
+                    }
                     let replacement = candidate.promote(&mut candidate_quote, &self.config.config.routing.route_activation_cost)?;
                     attempt["planHash"] = candidate.plan_hash().into();
                     (Some(candidate_quote), Some(replacement))
@@ -493,6 +501,7 @@ impl Api {
                     response["quality"]["verifiedExecutionSearch"] = json!({
                         "comparableSharedCandidates": comparison.comparable_count,
                         "comparableOrderedCandidates": ordered.comparable_count,
+                        "pendingOrderedFallbackCandidates": ordered.pending_count,
                         "orderedExecutionAvailable": ordered_execution_available,
                         "orderingObjective": response["quality"]["costRanking"]["objective"],
                         "eligibleAttempts": total_attempts,

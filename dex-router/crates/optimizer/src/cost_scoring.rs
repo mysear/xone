@@ -2,7 +2,8 @@
 //! The callback must bind its cost and atomic token unit to this allocation,
 //! source and request. This module does not authenticate a price or a bank.
 //! Unknown costs disable cost ranking for the eligible set. Execution
-//! rejections and interrupted checks are excluded from the raw fallback.
+//! rejections and interrupted checks are excluded from the raw fallback
+//! unless the caller requires independent verification before returning it.
 use crate::{exact_out::ExactOutAllocation, Allocation};
 use num_bigint::BigInt;
 use serde::Serialize;
@@ -77,6 +78,9 @@ pub enum CandidateCost {
     SharedBasisOnly,
     /// This plan's attempt timed out. Further candidates can still compete.
     Interrupted,
+    /// The execution plan is built, but fee evaluation ran out of time or
+    /// attempts. The service must independently verify the plan before use.
+    PendingIndependentVerification,
     /// The ordinary cost budget is exhausted. An independent shared
     /// execution may still be evaluated using this mathematical basis.
     SharedBasisAfterFeeBudget,
@@ -380,6 +384,10 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             CandidateCost::Interrupted => {
                 self.interrupted += 1;
                 return Ok(Admission::Rejected);
+            }
+            CandidateCost::PendingIndependentVerification => {
+                self.interrupted += 1;
+                return Ok(Admission::Ordered);
             }
             CandidateCost::SharedBasisAfterFeeBudget => {
                 self.interrupted += 1;
