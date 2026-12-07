@@ -580,8 +580,11 @@ impl Parser {
             // Only cursors are held here. The exact buffered frames already
             // belong to this source session in the same bounded WAL.
             let mut buffered = 0..0u64;
-            let mut buffered_finalized: Option<BankId> = None;
-            let max_buffered = cfg.max_replay_records.min(cfg.max_stream_updates) as u64;
+            let max_buffered = cfg.max_replay_records.min(cfg.max_stream_updates);
+            // Keep the last published notice and the bounded set of pending
+            // notices together across transport buffering and projection.
+            let mut finalized_notices = BTreeMap::new();
+            let max_notices = cfg.max_stream_slots.saturating_add(max_buffered).saturating_add(1);
             let bank_progress_window = Duration::from_millis(cfg.idle_timeout_ms.max(cfg.connect_timeout_ms));
             let mut bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
             let has_failover = !cfg.failover_sources.is_empty();
@@ -629,6 +632,11 @@ impl Parser {
                 });
                 // The only projector input comes from a durable live ACK.
                 let event = project_yellowstone(&record, limits)?;
+                if let YellowstoneEvent::Slot(notice) = &event {
+                    if notice.status == SlotStatus::Finalized {
+                        remember_finalized_notice(&mut finalized_notices, notice, max_notices)?;
+                    }
+                }
                 if buffered_sequence.is_none() {
                     subscription.respond_to_ping(&record)?;
                 }
@@ -700,7 +708,8 @@ impl Parser {
                             // HEAD_FIRST may qualify a newer finalized Bank as
                             // the initial anchor. Retained replay and an active
                             // assembler still require every parent transition.
-                            if let Some(later) = buffered_finalized.as_ref()
+                            if let Some(later) = finalized_notices.last_key_value()
+                                .map(|(_, notice)| &notice.bank)
                                 .filter(|later| assembler.is_none() && from.is_none() && later.slot > bank.slot)
                             {
                                 let later_path = self.config.resolve(&source.manifest_directory).join(
@@ -743,7 +752,7 @@ impl Parser {
                                 awaiting = true;
                             }
                             native_request.refresh()?;
-                            let can_buffer = buffered.end - buffered.start < max_buffered
+                            let can_buffer = buffered.end - buffered.start < max_buffered as u64
                                 && record.cursor.sequence.max(buffered.end.saturating_sub(1)) < wal_limits.max_records as u64
                                 && retained_estimate.saturating_add(cfg.max_frame_bytes as u64 + 4096)
                                     <= max_capture_bytes.min(wal_limits.max_total_bytes as u64);
@@ -786,6 +795,7 @@ impl Parser {
                                 match buffered_control_event(&captured, limits)? {
                                     Some(YellowstoneEvent::Heartbeat) => subscription.respond_to_ping(&captured)?,
                                     Some(YellowstoneEvent::Slot(slot)) if slot.status == SlotStatus::Finalized => {
+                                        remember_finalized_notice(&mut finalized_notices, &slot, max_notices)?;
                                         if slot.bank.slot > bank.slot {
                                             let boundary = *finalized_block_deadline.get_or_insert_with(|| {
                                                 tokio::time::Instant::now() + Duration::from_millis(cfg.idle_timeout_ms)
@@ -794,9 +804,6 @@ impl Parser {
                                                 proof_deadline = boundary;
                                                 proof_timeout = "STREAM_FINALIZED_BLOCK_DEADLINE";
                                             }
-                                        }
-                                        if buffered_finalized.as_ref().is_none_or(|prior| prior.slot < slot.bank.slot) {
-                                            buffered_finalized = Some(slot.bank);
                                         }
                                     }
                                     _ => {}
@@ -891,7 +898,7 @@ impl Parser {
                     captured_manifest_bytes += captured_bytes;
                     // A complete intermediate bank cannot reopen owner scope
                     // or reset its deadline while a higher boundary lacks evidence.
-                    if !a.ready() || buffered_finalized.as_ref().is_some_and(|bank| bank.slot > committed.bank.slot) {
+                    if !a.ready() || finalized_notices.last_key_value().is_some_and(|(&slot, _)| slot > committed.bank.slot) {
                         intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
                             filename,
                             blockhash: committed.blockhash,
@@ -1050,6 +1057,7 @@ impl Parser {
                         return Err(err("STREAM_WAL_COMMIT_SESSION_MISMATCH"));
                     }
                     writer.checkpoint_committed(committed_wal.clone()).await?;
+                    finalized_notices.retain(|&slot, _| slot >= committed_wal.bank.slot);
                     if committed_wal.cursor == record.cursor {
                         self.certified
                             .lock()
@@ -1231,11 +1239,37 @@ fn failover_eligible(code: &str) -> bool {
                 | "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT"
                 | "STREAM_REPLAY_WINDOW_INSUFFICIENT"
                 | "STREAM_REPLAY_PARENT_UNPROVEN"
+                | "STREAM_FINALIZED_FORK"
                 | "STREAM_FINALIZED_PARENT_CONFLICT"
                 | "STREAM_FINALIZED_PARENT_STATE_CONFLICT"
                 | "STREAM_FINALIZED_BANK_REGRESSION"
                 | "STREAM_FINALIZED_BANK_STATE_CONFLICT"
         )
+}
+
+fn remember_finalized_notice(
+    notices: &mut BTreeMap<u64, SlotUpdate>,
+    notice: &SlotUpdate,
+    max_notices: usize,
+) -> Result<()> {
+    let slot = notice.bank.slot;
+    if notice.parent_slot.is_none_or(|parent| parent >= slot) {
+        return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
+    }
+    if let Some(previous) = notices.get(&slot) {
+        if previous.bank != notice.bank {
+            return Err(err("STREAM_FINALIZED_FORK"));
+        }
+        if previous.parent_slot != notice.parent_slot {
+            return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
+        }
+        return Ok(());
+    }
+    if notices.len() >= max_notices {
+        return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
+    }
+    notices.insert(slot, notice.clone());
+    Ok(())
 }
 
 fn stream_bank_deadline(

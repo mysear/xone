@@ -35,7 +35,11 @@ budgets. Only their cursors are retained by the wait loop. The parser reads
 them back in order after the required proof is available. Buffered frames can
 answer validated pings and advertise a newer finalized boundary, but remain
 ineligible for assembly until their turn. A newer finalized boundary withholds
-publication of intermediate Banks.
+publication of intermediate Banks. Finalized notices are compared as soon as
+their frames are durable, including during the manifest wait. The bounded
+notice window keeps the last published slot and pending slots. A second Bank
+identity or inconsistent parent at the same finalized slot invalidates the
+source session before any pending Bank can publish.
 
 During HEAD_FIRST startup, a newer buffered finalized Bank with a matching
 native manifest can supply the initial anchor. Earlier unqualified frames remain

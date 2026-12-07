@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana Yellowstone 的正常投影与 Bank 清单等待共用有界的 finalized 通知窗口。保留最近发布的槽位及待处理槽位，原始帧落盘后立即核对同槽位的 Bank 和父槽。冲突撤销当前接收会话，持久发布游标仍指向最后提交的 Bank，并按原策略重连或切源。新增重复通知和两类同槽冲突回归，功能测试待统一执行。 [断流恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
 - EVM `VERIFIED` 的 ExactIn、ExactOut、报价复核及构建使用同一账户刷新流程。启用 RPC 状态刷新时，按源块状态根补取模板外的付款人、收款人及后继块手续费接收方，校验账户存在性、余额、nonce 和字节码。新账户可进入同快照候选执行和费用比较。状态文件仍需覆盖实际执行读取的代币、授权和池存储槽位。报价策略更新为 `/133`。新增主网格式账户证明回归，功能测试待统一执行。 [状态刷新](dex-router/crates/quote-api/src/evm_receipt/rpc_fixture.rs) · [账户核验](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)
 
 - EVM 短重组从已独立确认的新链头追溯父链，在窗口内选择共同祖先。共同祖先状态、替换块及 Avalanche 结算批次的逐块事实绑定同一分支。主源的数字高度查询滞后时，按已知的区块身份读取备用源。仍在 `REORG_COMMIT` 后恢复发布，并保留旧分支的撤销事实。原始证据回归覆盖主源仍返回旧分支的情况，功能测试待统一执行。 [短重组恢复](chain-parser-go/internal/service/reorg.go) · [原始证据回归](chain-parser-go/internal/service/scope_owner_recovery_test.go)

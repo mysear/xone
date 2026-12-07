@@ -349,13 +349,16 @@ fn bytes(tag: u64, value: &[u8]) -> Vec<u8> {
     .concat()
 }
 fn finalized(slot: u64) -> Vec<u8> {
+    finalized_bank(slot, slot - 1, slot + 100)
+}
+fn finalized_bank(slot: u64, parent: u64, bank_id: u64) -> Vec<u8> {
     bytes(
         3,
         &[
             scalar(1, slot),
-            scalar(2, slot - 1),
+            scalar(2, parent),
             scalar(3, 2),
-            scalar(5, slot + 100),
+            scalar(5, bank_id),
         ]
         .concat(),
     )
@@ -1776,6 +1779,48 @@ async fn a_buffered_finalized_boundary_keeps_the_intermediate_bank_unpublished()
     assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 102);
     parser.close().await;
     http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buffered_finalized_conflicts_abort_before_the_native_manifest_arrives() {
+    for (parent, bank_id, error) in [
+        (101, 999, "STREAM_FINALIZED_FORK"),
+        (100, 202, "STREAM_FINALIZED_PARENT_CONFLICT"),
+    ] {
+        let mut h = Harness::new().await;
+        let chain = "solana:localnet";
+        let cfg = h.cfg.config.yellowstone.get_mut(chain).unwrap();
+        cfg.connect_timeout_ms = 2_000;
+        cfg.idle_timeout_ms = 2_000;
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let connection = h.connection().await;
+        h.save_manifest(&h.manifest(&connection, 100));
+        h.send_block(&connection, 100, true).await;
+        wait(&parser, |status| status.phase == "LIVE").await;
+
+        h.send_block(&connection, 101, true).await;
+        wait(&parser, |status| status.phase == "AWAITING_NATIVE_MANIFEST").await;
+        for _ in 0..2 {
+            connection.send.send(Ok(finalized(102))).await.unwrap();
+        }
+        wait(&parser, |status| status.buffered_frames == 3).await;
+        connection
+            .send
+            .send(Ok(finalized_bank(102, parent, bank_id)))
+            .await
+            .unwrap();
+
+        let replay = h.connection().await;
+        assert_eq!(replay.request.from_slot, Some(101));
+        let status = parser.stream_status(chain).unwrap();
+        assert_eq!(status.last_error, error);
+        assert_eq!(status.published_bank_slot, Some(100));
+        assert_eq!(status.committed_cursor, 2);
+        assert_eq!(status.captured_cursor, 7);
+        assert!(!status.session_committed);
+        parser.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
