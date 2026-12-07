@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// MaxHistoryFactoryCandidates is the per-block limit for discovery and commit.
+const MaxHistoryFactoryCandidates = 1024
+
 const LegacyV2SwapDecoder = "uniswap-v2/1"
 const NativeBNBV2SwapDecoder = "evm-v2-swap/2"
 const NativeBNBPancakeSwapDecoder = "bsc-pancake-swaps/1"

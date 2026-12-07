@@ -1081,7 +1081,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	if e := f.Validate("BLOCK_COMMIT", f.Blocks[0].Block); e != nil {
 		return e
 	}
-	if len(candidates) > 1024 || len(groups) > 1 {
+	if len(candidates) > domain.MaxHistoryFactoryCandidates || len(groups) > 1 {
 		return ErrHistoryCapacity
 	}
 	for _, v := range candidates {

@@ -8051,6 +8051,14 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 从同一台本地 Agave v4.3.0 签发的 Yellowstone 流与 RPC 核对 slots 1–3、slot 36 的账户写入、slots 60–70 的连续回放和重启后的 slot 164。Raydium CPMM、Raydium CLMM 和 Orca 通过正常 Router 初始、回放和重启各 12 份免地址双向 ExactIn、ExactOut 及跨 DEX 两跳报价。停机期间 12 项要求返回 HTTP 503 和 `CHAIN_NOT_READY`。库与连续流测试共 104 项通过，另有一项独立节点三协议联验通过。前序剖析复跑曾在 Router 报价处超时，通过轮的回放日志记录了一次 Ping 背压后自动重连。临时源码、编译文件、账本、测试报告与日志均已清理，本轮未创建 Docker 资源。主网 Yellowstone 和原生历史 Bank 联验仍待完成。 [联验入口](chain-parser-rust/crates/solana-ingest/tests/support/live_validator.rs)
 
 
+## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
+
+- Solana 冷恢复核对每页边界、页内重叠锚点、已验证的父块及跳槽约束，并用归档出块顺序校验区块高度。核验得到的页边界高度随恢复结果持久化。 [恢复实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
+- EVM 历史工厂发现执行收据数、日志数、日志字节数、候选数和扫描时限，目录超限或超时使用独立的重试原因。发现和队列提交共享每块候选数上限。原生归档继续绑定成交事实和工厂投影。 [历史事实入口](chain-parser-go/internal/chain/evm/history_facts.go)
+- ExactIn 与 ExactOut 保留 Trident 单路报价，按资金上下文排除当前无法执行的 Trident 拆单，并对齐网格、容量与网格外候选以及报价 API 的搜索范围统计。ExactOut 拒绝中间余量溢出的网格方案后可继续回放其他组合。 [优化器](dex-router/crates/optimizer/src) · [报价范围](dex-router/crates/quote-api/src/objective_bounds.rs)
+
+本段记录开发和编译检查，区块解析与最佳兑换量仍有设计条款待实现。两部分代码补齐后统一运行功能测试和修复。
+
 ## Trident 常数乘积开发记录
 
 Go 解析器按报价区块核对池、工厂、主部署器和 BentoBox 代码身份。解析器读取已固定工厂的创建代码哈希，在本地按排序后的代币、费率和 TWAP 配置重新计算 CREATE2 地址，再核对工厂返回和主部署器的池登记。区块发布和历史读取保留 Swap、Mint、Burn、Sync 的 BentoBox 份额单位，完整区块用最后一条 Sync 核对块末储备。 [区块状态解析](chain-parser-go/internal/chain/evm/trident_constant_product.go) · [流动性事件](chain-parser-go/internal/chain/evm/trident_liquidity.go)

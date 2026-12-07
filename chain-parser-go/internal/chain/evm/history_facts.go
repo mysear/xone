@@ -129,10 +129,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			}
 		}()
 	}
-	max := cfg.MaxCandidates
-	if max > 1024 {
-		max = 1024
-	}
+	max := min(cfg.MaxCandidates, domain.MaxHistoryFactoryCandidates)
 	type activeSource struct {
 		index int
 		topic string
