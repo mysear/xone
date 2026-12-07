@@ -362,18 +362,19 @@ pub struct Reader {
     next_offset: i64,
     startup_high: i64,
     max_tail: i64,
-    pub last_sequence: u64,
+    reference: SnapshotRef,
 }
 impl Reader {
     pub fn open(
         brokers: &[String],
         group: &str,
         cursor: &Cursor,
+        reference: &SnapshotRef,
         max_bytes: usize,
         max_tail: usize,
         timeout: Duration,
     ) -> Result<Self> {
-        if cursor.partition != 0 || cursor.offset < 0 {
+        if cursor.partition != 0 || cursor.offset < 0 || reference.journal_seq == 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
         }
         let consumer: BaseConsumer = ClientConfig::new()
@@ -409,7 +410,7 @@ impl Reader {
             next_offset: cursor.offset,
             startup_high: high,
             max_tail: max_tail as i64,
-            last_sequence: 0,
+            reference: reference.clone(),
         })
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<Unit>> {
@@ -433,18 +434,13 @@ impl Reader {
             .ok_or_else(|| err("JOURNAL_CURSOR_OVERFLOW"))?;
         let unit = self.assembler.push(frame)?;
         if let Some(u) = &unit {
-            if self.last_sequence != 0
-                && u.snapshot.reference.journal_seq
-                    != self
-                        .last_sequence
-                        .checked_add(1)
-                        .ok_or_else(|| err("JOURNAL_SEQUENCE_OVERFLOW"))?
-            {
-                return Err(err("JOURNAL_SEQUENCE_GAP"));
-            }
-            self.last_sequence = u.snapshot.reference.journal_seq;
+            validate_transition(&self.reference, u)?;
+            self.reference = u.snapshot.reference.clone();
         }
         Ok(unit)
+    }
+    pub fn reference(&self) -> &SnapshotRef {
+        &self.reference
     }
     pub fn cursor(&self) -> Cursor {
         Cursor {
@@ -484,6 +480,62 @@ impl Reader {
         Ok(())
     }
 }
+
+fn validate_transition(previous: &SnapshotRef, unit: &Unit) -> Result<()> {
+    let next = &unit.snapshot.reference;
+    if next.block.chain_key != previous.block.chain_key
+        || next.owner_assignment_version < previous.owner_assignment_version
+        || next.owner_assignment_version == previous.owner_assignment_version
+            && next.owner_service != previous.owner_service
+    {
+        return Err(err("JOURNAL_OWNER_MISMATCH"));
+    }
+    if next.journal_seq <= previous.journal_seq
+        || next.writer_epoch < previous.writer_epoch
+        || next.canonical_epoch < previous.canonical_epoch
+    {
+        return Err(err("KAFKA_TAIL_FENCE_REGRESSION"));
+    }
+    // A complete higher-generation baseline can recover a lost prefix.
+    // Within one generation every committed record must be contiguous.
+    if unit.kind == "ONLINE_BASELINE_COMMIT" {
+        if next.online_generation <= previous.online_generation {
+            return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
+        }
+    } else {
+        if next.online_generation != previous.online_generation
+            || next.owner_assignment_version != previous.owner_assignment_version
+        {
+            return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
+        }
+        if next.journal_seq - previous.journal_seq != 1 {
+            return Err(err("JOURNAL_SEQUENCE_GAP"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_forward_baselines_can_bridge_sequence_gaps() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let previous = snapshot.reference.clone();
+    let mut next = Unit { snapshot, kind: "BLOCK_COMMIT".into(), normalized_facts: None };
+    next.snapshot.reference.journal_seq += 1;
+    assert!(validate_transition(&previous, &next).is_ok());
+    next.snapshot.reference.journal_seq += 2;
+    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "JOURNAL_SEQUENCE_GAP");
+    next.kind = "ONLINE_BASELINE_COMMIT".into();
+    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "KAFKA_TAIL_GENERATION_MISMATCH");
+    next.snapshot.reference.online_generation += 1;
+    assert!(validate_transition(&previous, &next).is_ok());
+    next.snapshot.reference.writer_epoch -= 1;
+    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "KAFKA_TAIL_FENCE_REGRESSION");
+    next.snapshot.reference.writer_epoch = previous.writer_epoch;
+    next.snapshot.reference.block.chain_key = "evm:1".into();
+    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "JOURNAL_OWNER_MISMATCH");
+}
+
 pub fn tail(
     brokers: &[String],
     topic: &str,
@@ -533,6 +585,7 @@ fn read_tail(
         .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "false")
         .set("enable.partition.eof", "true")
+        .set("auto.offset.reset", "error")
         .set("allow.auto.create.topics", "false")
         .create()
         .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
@@ -551,7 +604,8 @@ fn read_tail(
     consumer.assign(&list).map_err(|_| err("KAFKA_ASSIGN"))?;
     let deadline = std::time::Instant::now() + timeout;
     let mut assembler = Assembler::new(max_bytes);
-    let mut latest = None;
+    let mut latest: Option<Unit> = None;
+    let mut saw_committed_record = false;
     let mut cursor = Cursor {
         topic: topic.into(),
         partition: 0,
@@ -577,14 +631,27 @@ fn read_tail(
             }
             Some(Err(_)) => return Err(err("KAFKA_TAIL_FETCH")),
             Some(Ok(m)) => {
+                if m.partition() != 0 || m.topic() != topic {
+                    return Err(err("KAFKA_PARTITION_IDENTITY"));
+                }
                 if m.offset() >= end {
                     break;
                 }
+                saw_committed_record = true;
                 let f = decode_frame(m.payload().ok_or_else(|| err("KAFKA_EMPTY_RECORD"))?)?;
-                if !assembler.in_progress() && f.kind != "BEGIN" {
+                if !assembler.in_progress() && f.kind != "BEGIN" && latest.is_none() && start != 0 {
                     continue;
                 }
                 if let Some(u) = assembler.push(f)? {
+                    if let Some(previous) = &latest {
+                        if previous.snapshot.reference.journal_seq == u.snapshot.reference.journal_seq {
+                            if encode_unit(previous)? != encode_unit(&u)? {
+                                return Err(err("KAFKA_TAIL_SEQUENCE_CONFLICT"));
+                            }
+                        } else {
+                            validate_transition(&previous.snapshot.reference, &u)?;
+                        }
+                    }
                     latest = Some(u);
                     cursor.offset = m.offset() + 1;
                     if checkpoint_offset == Some(cursor.offset) {
@@ -597,7 +664,7 @@ fn read_tail(
     if assembler.in_progress() {
         return Err(err("KAFKA_INCOMPLETE_TRANSACTION_UNIT"));
     }
-    if latest.is_none() {
+    if latest.is_none() && (checkpoint_offset.is_some() || start != 0 || saw_committed_record) {
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
     }
     Ok((latest, cursor))

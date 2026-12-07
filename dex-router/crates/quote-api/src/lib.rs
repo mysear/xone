@@ -191,6 +191,7 @@ fn align_kafka_checkpoint(
         &kafka.brokers,
         &format!("quote.{}.{}", chain, kafka.replica_id),
         &boot.cursor,
+        &boot.snapshot.reference,
         cfg.config.journal.max_payload_bytes,
         kafka.max_tail_records,
         timeout,
@@ -206,7 +207,9 @@ fn align_kafka_reader(
     deadline: Instant,
     max_frames: usize,
 ) -> Result<(Bootstrap, Reader)> {
-    reader.last_sequence = boot.snapshot.reference.journal_seq;
+    if reader.reference() != &boot.snapshot.reference || reader.cursor() != boot.cursor {
+        return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
+    }
     if reader.reached_startup_watermark()? {
         return Ok((boot, reader));
     }
@@ -1494,15 +1497,15 @@ impl Api {
         let chain_key = chain.to_owned();
         let reader = tokio::task::spawn_blocking(move || {
             let k = &cfg.config.journal.kafka;
-            let mut reader = Reader::open(
+            let reader = Reader::open(
                 &k.brokers,
                 &format!("quote.{}.{}", chain_key, k.replica_id),
                 &cursor,
+                &reference,
                 cfg.config.journal.max_payload_bytes,
                 k.max_tail_records,
                 Duration::from_millis(cfg.config.journal.request_timeout_ms),
             )?;
-            reader.last_sequence = reference.journal_seq;
             Ok::<_, xone_domain::Error>(reader)
         })
         .await
@@ -3572,6 +3575,21 @@ mod recovery_tests {
         assert_eq!(
             api.replica.view("evm:31337").unwrap().reference,
             s.reference
+        );
+        assert!(!old.is_valid());
+
+        let old = api.replica.view("evm:31337").unwrap();
+        api.replica.suspend("evm:31337");
+        api.readers.lock().unwrap().remove("evm:31337");
+        s.reference.journal_seq += 3;
+        s.reference.online_generation += 1;
+        s.reference.writer_epoch += 1;
+        let new_cursor = publish("ONLINE_BASELINE_COMMIT", &s);
+        api.sync_kafka("evm:31337").await;
+        assert_eq!(api.replica.view("evm:31337").unwrap().reference, s.reference);
+        assert_eq!(
+            api.applied_cursors.lock().unwrap().get("evm:31337"),
+            Some(&(s.reference.clone(), new_cursor)),
         );
         assert!(!old.is_valid());
     }

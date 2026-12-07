@@ -206,11 +206,11 @@ impl Api {
                     &k.brokers,
                     &format!("quote.{}.{}", chain_key, k.replica_id),
                     &boot.cursor,
+                    &boot.snapshot.reference,
                     cfg.config.journal.max_payload_bytes,
                     k.max_tail_records,
                     remaining()?,
                 )?;
-                reader.last_sequence = boot.snapshot.reference.journal_seq;
                 // All intermediate views live only in this private replica.
                 let staged = xone_state_replica::Replica::new(
                     cfg.config

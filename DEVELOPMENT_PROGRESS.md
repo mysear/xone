@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Router 的 Kafka 消费从已核验的完整快照引用接续。实时消费、检查点认证和有界回放都核对链归属、epoch 与代际。同代际的增量仍要求序号连续，更新代际的全量基线可跨过遗失区间。新增正常 Router 从已应用游标恢复到跨序号新基线的真实 Kafka 回归，恢复完成前报价范围保持挂起。功能测试待统一执行。 [Kafka 消费](dex-router/crates/kafka-transport/src/lib.rs) · [报价恢复](dex-router/crates/quote-api/src/lib.rs)
+
 - Go 与 Rust 在 Kafka 接管扫描中逐对复核完整提交的链归属、写者 epoch、规范链 epoch、代际和序号。同一代际要求序号连续，重组开始与提交按顺序配对。更高代际的全量基线可跨过遗失区间，截断窗口只跳过开头残帧。新增序号间隙、冲突重复及旧写者回退的回归，功能测试待统一执行。 [Go 提交窗口](chain-parser-go/internal/journal/kafka.go) · [Rust 提交窗口](chain-parser-rust/crates/kafka-transport/src/lib.rs)
 
 - ExactIn 与 ExactOut 都在最终选定方案后生成报价 ID，复核该方案的逐路结算摘要，并绑定共享选择和 VERIFIED 执行证据。VERIFIED 构建和模拟复算会比对原交易、交易上下文、逐路限额与同块节点证据，有序方案也复核原先用于排序的费用。报价策略更新为 `/145`，新增绑定回归，功能测试待统一执行。 [报价与执行证据](dex-router/crates/quote-api/src/quote_verification.rs) · [常规构建复算](dex-router/crates/quote-api/src/lib.rs)
