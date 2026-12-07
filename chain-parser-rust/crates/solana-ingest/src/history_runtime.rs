@@ -2250,7 +2250,15 @@ impl PublicSource {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
         let (_, floor_height) = block_time_and_height(&block);
-        if let (Some(floor_height), Some(head_height)) = (floor_height, head.time_and_height.1) {
+        // Close the read on the same source before validating the height
+        // distance. Either observation may supply the head height.
+        let closing = self.head_receipts(c).await?;
+        if closing.parent != head.parent {
+            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
+        }
+        let head_height = reconcile_block_height(head.time_and_height, closing.time_and_height)
+            .map_err(|_| err("HISTORY_CANONICAL_HEAD_CHANGED"))?;
+        if let (Some(floor_height), Some(head_height)) = (floor_height, head_height) {
             // Block height counts produced blocks, while slot distance also
             // includes skipped slots. The bound head's parent is exactly
             // one produced block behind it.
@@ -2265,14 +2273,6 @@ impl PublicSource {
             {
                 return Err(err("HISTORY_BLOCK_HEIGHT_CONFLICT"));
             }
-        }
-        // Splitting the durable queue depends on this observation. Close
-        // the read on the same source after checking its retained block.
-        let closing = self.head_receipts(c).await?;
-        if closing.parent != head.parent
-            || reconcile_block_height(head.time_and_height, closing.time_and_height).is_err()
-        {
-            return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
         Ok(RetentionObservation {
             slot: floor,
