@@ -24,6 +24,7 @@ pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
 pub const MAX_LOCAL_SPLIT_ORDER_SWAPS: usize = MAX_SPLITS * (MAX_SPLITS - 1) / 2;
 pub const MAX_LOCAL_SPLIT_MERGES: usize = MAX_SPLITS * (MAX_SPLITS - 1);
 pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
+pub const MAX_OFF_GRID_CONFLICT_RETRIES: usize = 4;
 pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
@@ -1169,6 +1170,47 @@ fn truncated_grid_preserves_an_unreplayed_replacement_at_atomic_amounts() {
     }
 }
 
+struct ReserveSplitRoute<'a> {
+    index: usize,
+    edges: &'a [Edge],
+    pools: BTreeSet<&'a str>,
+    reserve_only: bool,
+    has_reserve: bool,
+}
+
+fn select_reserve_split_routes<'a, 'b>(
+    ordered: &[&'a ReserveSplitRoute<'b>],
+    reserve_only: bool,
+    omit: Option<usize>,
+    can_continue: impl Fn() -> bool,
+) -> (Vec<&'a ReserveSplitRoute<'b>>, Vec<(usize, usize)>) {
+    let mut owners = BTreeMap::new();
+    let mut conflicts = BTreeMap::new();
+    let mut selected = Vec::new();
+    for &route in ordered.iter().take_while(|_| can_continue()) {
+        if omit == Some(route.index) || reserve_only && !route.reserve_only {
+            continue;
+        }
+        let blockers = route
+            .pools
+            .iter()
+            .filter_map(|pool| owners.get(pool).copied())
+            .collect::<BTreeSet<_>>();
+        if !blockers.is_empty() {
+            for blocker in blockers {
+                *conflicts.entry(blocker).or_insert(0) += 1;
+            }
+            continue;
+        }
+        if selected.len() < MAX_CURVES {
+            owners.extend(route.pools.iter().map(|&pool| (pool, route.index)));
+            selected.push(route);
+        }
+    }
+    selected.sort_by_key(|route| route.index);
+    (selected, conflicts.into_iter().collect())
+}
+
 pub(super) fn off_grid_proposals<'a>(
     pools: &[Pool],
     paths: impl Iterator<Item = (usize, &'a [Edge])>,
@@ -1199,55 +1241,30 @@ pub(super) fn off_grid_proposals<'a>(
                 let reserve = index.split_edge_uses_reserves(edge, quantity)?;
                 Some((reserve_only && reserve, has_reserve || reserve))
             })?;
-            Some((position, edges, reserve_only, has_reserve))
+            let pools = edges.iter().map(|edge| edge.pool_id.as_str()).collect::<BTreeSet<_>>();
+            (pools.len() == edges.len()).then_some(ReserveSplitRoute {
+                index: position,
+                edges,
+                pools,
+                reserve_only,
+                has_reserve,
+            })
         })
         .collect::<Vec<_>>();
-    let mut reserves_first = candidates.clone();
-    reserves_first.sort_by_key(|(_, _, _, has_reserve)| !has_reserve);
-    let mut proposals = Vec::new();
-    let mut seen = BTreeSet::new();
+    let ranked = candidates.iter().collect::<Vec<_>>();
+    let mut reserves_first = ranked.clone();
+    reserves_first.sort_by_key(|route| !route.has_reserve);
     let mut tried_subsets = BTreeSet::new();
-    // Keep the existing reserve-only search even when a mixed path shares
-    // one of its pools. Each pass forms its own independent subset.
-    // Try a second mixed subset with reserve paths first so a linear
-    // candidate cannot occupy every interchangeable physical pool.
-    for (ordered, reserve_only) in [
-        (&candidates, true),
-        (&candidates, false),
-        (&reserves_first, false),
-    ] {
-        if !can_continue() {
-            break;
-        }
-        let mut used_pools = BTreeSet::new();
-        let mut selected = ordered
-            .iter()
-            .copied()
-            .filter(|(_, _, uses_only_reserves, _)| !reserve_only || *uses_only_reserves)
-            .filter(|(_, edges, _, _)| {
-                let physical = edges
-                    .iter()
-                    .map(|edge| edge.pool_id.as_str())
-                    .collect::<BTreeSet<_>>();
-                if physical.len() != edges.len() || !physical.is_disjoint(&used_pools) {
-                    return false;
-                }
-                used_pools.extend(physical);
-                true
-            })
-            .take(MAX_CURVES)
-            .collect::<Vec<_>>();
-        selected.sort_by_key(|(position, _, _, _)| *position);
-        let paths = || selected.iter().map(|(_, edges, _, _)| *edges);
+    let mut batches = Vec::new();
+    let mut propose = |selected: Vec<&ReserveSplitRoute<'_>>| {
+        let paths = || selected.iter().map(|route| route.edges);
         if selected.len() < 2
-            || (!reserve_only && selected.iter().all(|(_, _, reserve, _)| *reserve))
-            || !tried_subsets.insert(
-                selected.iter().map(|(position, _, _, _)| *position).collect::<Vec<_>>(),
-            )
+            || !tried_subsets.insert(selected.iter().map(|route| route.index).collect::<Vec<_>>())
             || !independent_paths_indexed(by_id, paths())
         {
-            continue;
+            return;
         }
+        let mut batch = Vec::new();
         for proposal in index.reserve_split_proposals(
             paths(),
             total,
@@ -1262,16 +1279,91 @@ pub(super) fn off_grid_proposals<'a>(
             ) {
                 continue;
             }
-            let proposal = proposal
-                .into_iter()
-                .map(|(i, amount)| (selected[i].0, amount))
-                .collect::<Vec<_>>();
-            if seen.insert(proposal.clone()) {
+            batch.push(
+                proposal.into_iter().map(|(i, amount)| (selected[i].index, amount)).collect::<Vec<_>>(),
+            );
+        }
+        if !batch.is_empty() {
+            batches.push(batch.into_iter());
+        }
+    };
+    // Try both rank orders so a linear path cannot reserve every pool that
+    // can also form a curved route. Deduplicate their identical subsets.
+    let passes = [(&ranked, true), (&ranked, false), (&reserves_first, false)];
+    let mut retries = Vec::new();
+    for (pass, (ordered, reserve_only)) in passes.iter().enumerate() {
+        let (selected, blockers) =
+            select_reserve_split_routes(ordered, *reserve_only, None, &can_continue);
+        retries.extend(blockers.into_iter().map(|(path, count)| (count, pass, path)));
+        propose(selected);
+    }
+    // Omit a route that blocked other retained routes, even if it was the
+    // only route in the initial subset. Prefer omissions that free more
+    // routes and keep tie breaking deterministic.
+    retries.sort_by_key(|&(count, pass, path)| (std::cmp::Reverse(count), pass, path));
+    let mut omitted = BTreeSet::new();
+    for (_, pass, path) in retries.into_iter()
+        .filter(|&(_, _, path)| omitted.insert(path))
+        .take(MAX_OFF_GRID_CONFLICT_RETRIES)
+        .take_while(|_| can_continue())
+    {
+        let (ordered, reserve_only) = passes[pass];
+        let (selected, _) =
+            select_reserve_split_routes(ordered, reserve_only, Some(path), &can_continue);
+        propose(selected);
+    }
+    let mut proposals = Vec::new();
+    let mut seen = BTreeSet::new();
+    // Give each subset one candidate before pricing more variants of any
+    // subset. The caller applies the same complete replay budget to all.
+    while !batches.is_empty() {
+        batches.retain_mut(|batch| {
+            if let Some(proposal) = batch.find(|plan| seen.insert(plan.clone())) {
                 proposals.push(proposal);
             }
-        }
+            batch.len() != 0
+        });
     }
     proposals
+}
+
+#[test]
+fn off_grid_proposals_skip_a_route_that_blocks_two_independent_paths() {
+    let snapshot: xone_domain::Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let pool = |id: u8, sell: &str, buy: &str| {
+        let mut pool = snapshot.pools[0].clone();
+        pool.pool_id = format!("0x{id:040x}");
+        pool.token0 = sell.into();
+        pool.token1 = buy.into();
+        pool.reserve0 = Amount(1_000u64.into());
+        pool.reserve1 = Amount(2_000u64.into());
+        pool
+    };
+    let pools = [pool(1, "A", "B"), pool(2, "B", "C"), pool(3, "B", "C"), pool(4, "A", "B")];
+    let edge = |index: usize| Edge {
+        pool_id: pools[index].pool_id.clone(),
+        protocol: pools[index].protocol.clone(),
+        from_token: None,
+        to: pools[index].token1.clone(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let paths = [[edge(0), edge(1)], [edge(0), edge(2)], [edge(3), edge(1)]];
+    let limits = OptimizationLimits { parts: 3, max_splits: 2, max_evaluations: 64 };
+    for (quantity, quantity_per_route) in [(Quantity::Input, 51u64), (Quantity::Output, 54u64)] {
+        let target = Amount((2 * quantity_per_route).into());
+        let candidates = off_grid_proposals(
+            &pools,
+            paths.iter().enumerate().map(|(index, path)| (index, path.as_slice())),
+            &target,
+            limits,
+            quantity,
+            || true,
+        );
+        let shard = BigUint::from(quantity_per_route);
+        assert!(candidates.contains(&vec![(1, shard.clone()), (2, shard)]));
+    }
 }
 
 pub struct OptimizationResult {
