@@ -2,10 +2,103 @@ use super::{
     candidate_costs, err, evm_receipt, hash, json, local_simulation, now_ms, state_policy, Api,
     Instant, QuoteView, Result, Value,
 };
-use std::sync::Arc;
-use xone_domain::singleton::ZERO_ADDRESS;
+use std::{collections::BTreeMap, sync::Arc};
+use xone_config::ConfigSnapshot;
+use xone_domain::{singleton::ZERO_ADDRESS, Pool};
+use xone_execution_plan::ordered_v2::SplitExecutor;
+use xone_routing::Edge;
+use xone_simulation::worker::LocalSimulationBundle;
 
 pub(super) const MAX_VERIFIED_SHARED_EXECUTIONS: usize = 4;
+
+#[derive(Default)]
+struct PoolExecutionScope {
+    direct: bool,
+    multihop: bool,
+    split: bool,
+}
+
+pub(super) struct VerifiedRouteScope<'a> {
+    pools: BTreeMap<&'a str, PoolExecutionScope>,
+}
+
+impl<'a> VerifiedRouteScope<'a> {
+    pub(super) fn new(
+        config: &ConfigSnapshot,
+        bundle: &LocalSimulationBundle,
+        pools: &'a [Pool],
+        exact_out: bool,
+    ) -> Self {
+        let allowed = &config.config.simulation.allowed_targets;
+        let enabled_split = |executor: &SplitExecutor| {
+            allowed.contains(&executor.target) && allowed.contains(&executor.router.target)
+        };
+        let shared_routers: Vec<_> = [
+            bundle.shared_prefix_executor.as_ref(),
+            bundle.shared_suffix_executor.as_ref(),
+            bundle.shared_dag_executor.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|executor| enabled_split(executor))
+        .map(|executor| &executor.router)
+        .collect();
+        let direct = bundle.executor.as_ref().filter(|executor| allowed.contains(&executor.target));
+        let split = bundle.split_executor.as_ref().filter(|executor| enabled_split(executor));
+        let mut admitted = BTreeMap::new();
+        for pool in pools {
+            let scope = if bundle.executor.is_none() {
+                // The Cancun worker with no Router02 executor uses its
+                // single-pool singleton adapter.
+                let singleton = super::v4_execution::configuration(&config.config.api, pool)
+                    .is_some_and(|(executor, _)| allowed.iter().any(|target| target == executor.address));
+                PoolExecutionScope {
+                    direct: singleton,
+                    ..PoolExecutionScope::default()
+                }
+            } else {
+                PoolExecutionScope {
+                    direct: direct.is_some_and(|executor| executor.supports_pool(pool, !exact_out)),
+                    multihop: direct.is_some_and(|executor| executor.supports_pool(pool, false)),
+                    split: split.is_some_and(|executor| executor.router.supports_pool(pool, false)),
+                }
+            };
+            if scope.direct
+                || scope.split
+                || shared_routers.iter().any(|router| router.supports_pool(pool, false))
+            {
+                admitted.insert(pool.pool_id.as_str(), scope);
+            }
+        }
+        Self { pools: admitted }
+    }
+
+    pub(super) fn exclusion(&self, pool: &Pool) -> Option<&'static str> {
+        (!self.pools.contains_key(pool.pool_id.as_str()))
+            .then_some("VERIFIED_EXECUTOR_POOL_UNSUPPORTED")
+    }
+
+    pub(super) fn admits_ordered<'e>(
+        &self,
+        mut paths: impl ExactSizeIterator<Item = &'e [Edge]>,
+    ) -> bool {
+        let split = paths.len() > 1;
+        paths.len() > 0
+            && paths.all(|path| {
+                (1..=8).contains(&path.len()) && path.iter().all(|edge| {
+                    self.pools.get(edge.pool_id.as_str()).is_some_and(|scope| {
+                        if split {
+                            scope.split
+                        } else if path.len() > 1 {
+                            scope.multihop
+                        } else {
+                            scope.direct
+                        }
+                    })
+                })
+            })
+    }
+}
 
 pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<String> {
     if let Some(selected) = quote.get("executionSelectionHash") {

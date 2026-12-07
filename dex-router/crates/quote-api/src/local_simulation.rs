@@ -790,6 +790,14 @@ impl LocalSimulation {
     pub(crate) fn fixture(&self) -> &xone_simulation::evm_fixture::FixtureState {
         &self.bundle.fixture
     }
+    pub(super) fn verified_route_scope<'a>(
+        &self,
+        config: &ConfigSnapshot,
+        pools: &'a [xone_domain::Pool],
+        exact_out: bool,
+    ) -> super::quote_verification::VerifiedRouteScope<'a> {
+        super::quote_verification::VerifiedRouteScope::new(config, &self.bundle, pools, exact_out)
+    }
     pub(crate) fn covers_trident_pool(
         &self,
         pool: &xone_domain::Pool,
@@ -3408,6 +3416,52 @@ mod tests {
             "caller":bound.plan.context.caller,"recipient":bound.plan.context.recipient,
             "slippageBps":50,"verification":"FAST"})).unwrap()).await.unwrap();
         (api, quote["quoteId"].as_str().unwrap().into())
+    }
+
+    #[tokio::test]
+    async fn verified_scope_distinguishes_direct_ordered_and_shared_execution() {
+        let (api, id) = api_with_exact_out_quote().await;
+        let cached = api.exact_out_cache.lock().unwrap()[&id].clone();
+        let mut bundle = (*api.local_simulation.as_ref().unwrap().bundle).clone();
+        let first_route = cached.plan.allocation.routes[0].edges.as_slice();
+        let first_pool = cached.view.pools.iter().find(|pool| pool.pool_id == first_route[0].pool_id).unwrap();
+        let mut alternate = first_pool.clone();
+        alternate.pool_id = format!("0x{}", "aa".repeat(20));
+        alternate.v2.as_mut().unwrap().factory = format!("0x{}", "bb".repeat(20));
+        let mut pools = cached.view.pools.clone();
+        pools.push(alternate.clone());
+        let mut config = (*api.config).clone();
+        let mut router = bundle.executor.clone().unwrap();
+        router.factory = alternate.v2.as_ref().unwrap().factory.clone();
+        let split = ordered_v2::SplitExecutor {
+            target: format!("0x{}", "cc".repeat(20)),
+            code_sha256: "aa".repeat(32),
+            router,
+        };
+        config.config.simulation.allowed_targets.push(split.target.clone());
+        let make_scope = |bundle: &LocalSimulationBundle| {
+            crate::quote_verification::VerifiedRouteScope::new(&config, bundle, &pools, true)
+        };
+        let all_shared_edges = [xone_routing::Edge {
+            pool_id: alternate.pool_id.clone(),
+            ..first_route[0].clone()
+        }];
+        let shared_path = all_shared_edges.as_slice();
+
+        let scope = make_scope(&bundle);
+        assert!(scope.admits_ordered([first_route].into_iter()));
+        assert!(scope.exclusion(&alternate).is_some());
+        assert!(!scope.admits_ordered([shared_path].into_iter()));
+
+        bundle.shared_prefix_executor = Some(split.clone());
+        let scope = make_scope(&bundle);
+        assert!(scope.exclusion(&alternate).is_none());
+        assert!(!scope.admits_ordered([shared_path, shared_path].into_iter()));
+
+        bundle.split_executor = Some(split);
+        let scope = make_scope(&bundle);
+        assert!(scope.admits_ordered([shared_path, shared_path].into_iter()));
+        assert!(!scope.admits_ordered([first_route, shared_path].into_iter()));
     }
 
     #[tokio::test]

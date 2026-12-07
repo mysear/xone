@@ -272,6 +272,7 @@ impl Api {
         let worker_view = view.clone();
         let req = request.clone();
         let quote_config = self.config.clone();
+        let worker_verifier = verified_backend.clone();
         let mut cost_model = (solana_costs || evm_costs).then(|| {
             candidate_costs::Model::new(
                 self,
@@ -292,6 +293,14 @@ impl Api {
                     sender: &req.caller,
                     recipient: &req.recipient,
                 };
+                let verified_scope = worker_verifier.as_ref().map(|verifier| {
+                    verifier.verified_route_scope(&quote_config, &worker_view.pools, true)
+                });
+                let admits_ordered = |allocation: &xone_optimizer::exact_out::ExactOutAllocation| {
+                    verified_scope.as_ref().is_none_or(|scope| scope.admits_ordered(
+                        allocation.routes.iter().map(|route| route.edges.as_slice()),
+                    ))
+                };
                 let candidates = xone_routing::exact_out::search_with_refinement_cutoff_and_exclusions(
                     &worker_view.graph,
                     &worker_view.pools,
@@ -310,9 +319,12 @@ impl Api {
                         cutoff: crate::state_policy::candidate_refinement_cutoff(deadline),
                         max_splits: allocation_limits.max_splits,
                     },
-                    |pool| (!crate::trident_execution::quote_mode_enabled(
-                        &quote_config.config.api, pool, &req.verification, &req.caller, &req.recipient, true,
-                    )).then_some("TRIDENT_EXACT_OUT_EXECUTION_UNAVAILABLE"),
+                    |pool| {
+                        (!crate::trident_execution::quote_mode_enabled(
+                            &quote_config.config.api, pool, &req.verification, &req.caller, &req.recipient, true,
+                        )).then_some("TRIDENT_EXACT_OUT_EXECUTION_UNAVAILABLE")
+                            .or_else(|| verified_scope.as_ref().and_then(|scope| scope.exclusion(pool)))
+                    },
                 )?;
                 let expires = now_ms()
                     .checked_add(routing.quote_ttl_ms)
@@ -354,6 +366,9 @@ impl Api {
                         xone_optimizer::cost_scoring::CandidateChecks {
                             max_plans: Some(plan_budget),
                             evaluate: &mut |allocation| {
+                                if !admits_ordered(allocation) {
+                                    return Ok(xone_optimizer::cost_scoring::CandidateCost::SharedBasisOnly);
+                                }
                                 let Some(plan) = super::admit_quote_plan(plan::build(
                                     &context,
                                     allocation,
@@ -396,6 +411,9 @@ impl Api {
                             refine_until,
                         },
                         &mut |allocation| {
+                            if !admits_ordered(allocation) {
+                                return Ok(false);
+                            }
                             super::admit_quote_plan(plan::validate_candidate(
                                 &context, allocation, &worker_view.reference,
                             )).map(|admitted| admitted.is_some())

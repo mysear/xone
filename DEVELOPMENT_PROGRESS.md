@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 的 `VERIFIED` 搜索按已配置的执行器、协议版本、工厂和费用规则筛选池。单池、多跳和有序拆单分别判断准入，可供共享执行的数学方案保留供独立绑定、仿真和评分。报价策略更新为 `/115`。 [执行候选准入](dex-router/crates/quote-api/src/quote_verification.rs) · [拆单候选](dex-router/crates/optimizer/src/cost_scoring.rs)
+
 - ExactIn 和 ExactOut 在报价选定执行后生成 `quoteId`。最终采用共享步骤时，ID 和缓存键均绑定 `executionSelectionHash`，默认仿真与构建通过该 ID 读取同一份报价。报价策略更新为 `/114`。 [报价 ID](dex-router/crates/quote-api/src/quote_verification.rs) · [HTTP 联验](integration/tools/acceptance/ordered_split_http.py)
 
 - EVM 历史回补将必要见证来源的 `Retry-After` 冷却截止时间持久化到任务退避，来源恢复后仍需通过完整见证校验。历史归档重投影遇到来源冷却或证据记录失败时结束当前尝试，避免在同一任务内重复读取。 [来源冷却](chain-parser-go/internal/rpc/client.go) · [回补退避](chain-parser-go/internal/service/history_runtime.go)

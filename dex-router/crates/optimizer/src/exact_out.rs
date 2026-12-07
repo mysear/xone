@@ -2,7 +2,7 @@
 use crate::{
     constant_product_bound::{Bound, Objective},
     cost_scoring::{
-        AdmissionEvaluator, Candidate, CandidateChecks, CandidateCost, CostEvaluator, CostOptimization,
+        Admission, AdmissionEvaluator, Candidate, CandidateChecks, CandidateCost, CostEvaluator, CostOptimization,
         Scorer, SplitLeaders, MAX_SPLIT_REFINEMENT_STARTS,
     },
     reserve_curve_bound::Quantity,
@@ -414,12 +414,23 @@ impl Solver<'_, '_, '_> {
     }
 
     fn candidate_admitted(&mut self, candidate: &ExactOutAllocation) -> Result<bool> {
-        let Some(scorer) = &mut self.scorer else {
-            return Ok(true);
+        let admission = if let Some(scorer) = &mut self.scorer {
+            let admission = scorer.consider(candidate)?;
+            self.execution.check_deadline()?;
+            admission
+        } else {
+            Admission::Ordered
         };
-        let eligible = scorer.consider(candidate)?;
-        self.execution.check_deadline()?;
-        Ok(eligible)
+        if admission != Admission::Rejected && self.execution.refinement_until.is_some() && candidate.routes.len() > 1
+            && crate::shared_v2::shares_pool(candidate.routes.iter().map(|route| route.edges.as_slice())) {
+            // Shared replay validates the joint execution on its own scope.
+            self.shared_splits.consider(
+                candidate,
+                Candidate::compare_raw,
+                Candidate::same_split_topology,
+            );
+        }
+        Ok(admission == Admission::Ordered)
     }
 
     fn evaluate_grid_plan(
@@ -569,13 +580,6 @@ impl Solver<'_, '_, '_> {
                 Candidate::compare_raw,
                 Candidate::same_split_topology,
             );
-            if crate::shared_v2::shares_pool(candidate.routes.iter().map(|route| route.edges.as_slice())) {
-                self.shared_splits.consider(
-                    &candidate,
-                    Candidate::compare_raw,
-                    Candidate::same_split_topology,
-                );
-            }
         }
         if self
             .best

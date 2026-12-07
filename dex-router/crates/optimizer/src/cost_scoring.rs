@@ -52,10 +52,20 @@ pub enum CandidateCost {
     Priced(Amount),
     Unavailable,
     ExecutionRejected,
+    /// The ordered adapter cannot bind this topology. Its mathematical plan
+    /// may still seed a separately bound and verified shared execution.
+    SharedBasisOnly,
     /// This plan's attempt timed out. Further candidates can still compete.
     Interrupted,
     /// The whole cost evaluation budget is exhausted.
     BudgetExhausted,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Admission {
+    Ordered,
+    SharedBasisOnly,
+    Rejected,
 }
 
 impl From<Option<Amount>> for CandidateCost {
@@ -259,7 +269,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             .filter(move |_| available)
             .map(|(allocation, _, _)| allocation)
     }
-    pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
+    pub(crate) fn consider(&mut self, allocation: &A) -> Result<Admission> {
         // Only completed checks belong in the ranking counters. A cutoff
         // during pricing can still return the best completed allocation.
         let assessment = match &mut self.evaluation {
@@ -268,7 +278,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
                 let admitted = evaluate(allocation)?;
                 self.evaluated += 1;
                 self.rejected += usize::from(!admitted);
-                return Ok(admitted);
+                return Ok(if admitted { Admission::Ordered } else { Admission::Rejected });
             }
         };
         let result = match assessment {
@@ -283,16 +293,21 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             CandidateCost::Unavailable => {
                 self.evaluated += 1;
                 self.unavailable += 1;
-                return Ok(true);
+                return Ok(Admission::Ordered);
             }
             CandidateCost::ExecutionRejected => {
                 self.evaluated += 1;
                 self.rejected += 1;
-                return Ok(false);
+                return Ok(Admission::Rejected);
+            }
+            CandidateCost::SharedBasisOnly => {
+                self.evaluated += 1;
+                self.rejected += 1;
+                return Ok(Admission::SharedBasisOnly);
             }
             CandidateCost::Interrupted => {
                 self.interrupted += 1;
-                return Ok(false);
+                return Ok(Admission::Rejected);
             }
             CandidateCost::BudgetExhausted => {
                 self.interrupted += 1;
@@ -319,7 +334,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
                 |(new, _, _), (old, _, _)| new.same_split_topology(old),
             );
         }
-        Ok(true)
+        Ok(Admission::Ordered)
     }
     pub(crate) fn finish(self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
         let priced = self.evaluated - self.unavailable - self.rejected;

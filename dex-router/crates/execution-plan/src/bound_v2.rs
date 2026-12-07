@@ -20,6 +20,34 @@ pub struct ExecutorIdentity {
     pub adapter_version: String,
 }
 
+impl ExecutorIdentity {
+    /// Cheap pool admission for Router02 candidate search. Binding still checks
+    /// the complete route, snapshot, calldata and exact amounts.
+    pub fn supports_pool(&self, pool: &Pool, allow_legacy: bool) -> bool {
+        use xone_domain::v2_swap;
+        if self.adapter_version != ROUTER_VERSION
+            || pool.token_behavior != "standard"
+            || pool.fee_numerator != 3
+            || pool.fee_denominator != 1000
+        {
+            return false;
+        }
+        let Some(identity) = pool.v2.as_ref().filter(|identity| identity.factory == self.factory)
+        else {
+            return false;
+        };
+        (pool.protocol == v2_swap::PROFILE && pool.adapter_version == v2_swap::ADAPTER
+            && identity.code_sha256 == v2_swap::PAIR_CODE_SHA256
+            && identity.swap.as_ref().is_some_and(|state| {
+                state.factory_code_sha256 == v2_swap::FACTORY_CODE_SHA256
+                    && state.factory_code_sha256 == self.factory_code_sha256
+            }))
+            || (allow_legacy
+                && pool.protocol == "uniswap-v2"
+                && pool.adapter_version == "uniswap-v2/1")
+    }
+}
+
 /// A deterministic BOUND envelope, not an execution proof or VERIFIED result.
 /// The execution backend must independently check router.factory(), factory.getPair(),
 /// code SHA-256, block/state identity, balances and allowance before executing.

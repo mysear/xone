@@ -4,7 +4,7 @@ use super::{
 };
 use crate::constant_product_bound::{self, Bound, Objective};
 use crate::cost_scoring::{
-    AdmissionEvaluator, Candidate, CandidateChecks, CandidateCost, CostEvaluator, CostOptimization,
+    Admission, AdmissionEvaluator, Candidate, CandidateChecks, CandidateCost, CostEvaluator, CostOptimization,
     Scorer, SplitLeaders, MAX_SPLIT_REFINEMENT_STARTS,
 };
 use crate::reserve_curve_bound::{Quantity, MAX_CURVES};
@@ -1099,12 +1099,25 @@ impl Solver<'_, '_, '_> {
     }
 
     fn offer_candidate(&mut self, allocation: &Allocation) -> Result<bool> {
-        if let Some(scorer) = &mut self.scorer {
-            let eligible = scorer.consider(allocation)?;
+        let admission = if let Some(scorer) = &mut self.scorer {
+            let admission = scorer.consider(allocation)?;
             self.execution.check_deadline()?;
-            if !eligible {
-                return Ok(false);
-            }
+            admission
+        } else {
+            Admission::Ordered
+        };
+        if admission != Admission::Rejected && self.execution.refinement_until.is_some() && allocation.routes.len() > 1
+            && crate::shared_v2::shares_pool(allocation.routes.iter().map(|route| route.path.edges.as_slice())) {
+            // A shared executor can use a mathematically valid ordered basis
+            // whose standalone execution cannot bind to the ordered executor.
+            self.shared_splits.consider(
+                allocation,
+                Self::compare_allocations,
+                Candidate::same_split_topology,
+            );
+        }
+        if admission != Admission::Ordered {
+            return Ok(false);
         }
         if self.execution.refinement_until.is_some() && allocation.routes.len() > 1 {
             self.best_splits.consider(
@@ -1112,13 +1125,6 @@ impl Solver<'_, '_, '_> {
                 Self::compare_allocations,
                 Candidate::same_split_topology,
             );
-            if crate::shared_v2::shares_pool(allocation.routes.iter().map(|route| route.path.edges.as_slice())) {
-                self.shared_splits.consider(
-                    allocation,
-                    Self::compare_allocations,
-                    Candidate::same_split_topology,
-                );
-            }
         }
         if self.best.as_ref().is_none_or(|best| Self::improves(allocation, best)) {
             self.best = Some(allocation.clone());
