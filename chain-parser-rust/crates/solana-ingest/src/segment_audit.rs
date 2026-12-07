@@ -333,7 +333,17 @@ impl Replay<'_> {
         if let Some(bank) = event.bank() {
             if !self.pending.contains_key(bank) {
                 if let Some(reference) = refs.get(bank) {
-                    self.load_bank(&record, bank, reference.clone(), cancelled)?;
+                    let reference = reference.clone();
+                    // The archive inventories committed Banks. The start of
+                    // their parent chain may have arrived after this frame.
+                    if let Some((first, first_reference)) = refs
+                        .first_key_value()
+                        .filter(|(first, _)| self.assembler.is_none() && *first != bank)
+                    {
+                        let first = first.clone();
+                        self.load_bank(&record, &first, first_reference.clone(), cancelled)?;
+                    }
+                    self.load_bank(&record, bank, reference, cancelled)?;
                 } else if self.assembler.is_some() {
                     return Err(err("WAL_NATIVE_MANIFEST_REQUIRED"));
                 }

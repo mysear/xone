@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana Yellowstone 短缺口回放遇到较远后继 Bank 先到时，在原会话、WAL 和时限内等候直接连接持久父 Bank 的原生清单。按父块身份及账户摘要建立起点，再按原 WAL 帧顺序组块。封存段审计从清单中最早已提交 Bank 的父状态重建相同顺序。新增从后继帧开始的追块与封存复验回归，功能测试待统一执行。 [在线回放](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [归档审计](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs)
+
 - Solana Yellowstone 在线组块和归档回放可在父 Bank 完成前暂存后继的原生跳槽证明。每段证明绑定准确父 Bank 和同一来源会话，重叠或端点冲突时撤销；待用证明与实块共用组块容量。父 Bank 按顺序验证后才应用后续证明，待更高已终结 Bank 验证完成后恢复报价。新增乱序、多段预算、冲突和正常解析入口回归，功能测试待统一执行。 [Bank 组块](chain-parser-rust/crates/solana-ingest/src/stream.rs)
 
 - Go 原生 EVM 解析在回执集完整时，逐池核对没有 Sync 的原版 V2 池仍保留父块储备、储备时间戳和累计价格。普通追块、并行暂存提交、重组分支、在线修复及离线重建均使用相邻父状态。允许 ERC-20 直接入账改变实际余额，兼容原暂存和 journal 格式。新增无 Sync 状态变更、其他池 Sync 和直接入账回归，功能测试待统一执行。 [连续性校验](chain-parser-go/internal/chain/evm/v2_complete_receipts.go)

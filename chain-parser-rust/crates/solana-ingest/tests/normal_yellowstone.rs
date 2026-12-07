@@ -1656,6 +1656,76 @@ async fn later_skip_manifest_does_not_interrupt_a_pending_parent_bank() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_assembles_and_archives_when_the_first_replay_frame_is_a_descendant() {
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.max_wal_records = 8;
+    cfg.max_replay_records = 4;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |status| status.phase == "LIVE").await;
+    drop(first);
+
+    let retry = h.connection().await;
+    assert_eq!(retry.request.from_slot, Some(101));
+    let first_replayed = h.manifest(&retry, 101);
+    let mut later = h.manifest(&retry, 103);
+    later.parent = first_replayed.bank.clone();
+    later.skipped_slots = vec![102];
+    for account in &mut later.parent_accounts {
+        account.write_slot = 101;
+        account.write_bank_id = 201;
+        account.write_version = 3;
+    }
+    h.save_manifest(&later);
+    h.send_block_from(&retry, 103, 101, true).await;
+    wait(&parser, |status| {
+        status.phase == "AWAITING_NATIVE_MANIFEST" && status.buffered_frames == 1
+    })
+    .await;
+    assert!(!baseline(&url).await.status().is_success());
+    h.save_manifest(&first_replayed);
+    h.send_block(&retry, 101, true).await;
+    wait(&parser, |status| status.phase == "LIVE" && status.replay_sufficient).await;
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 103);
+    assert_eq!(snapshot["history_gaps"].as_array().unwrap().len(), 1);
+
+    h.save_manifest(&h.manifest(&retry, 104));
+    h.send_block(&retry, 104, true).await;
+    let _next = h.connection().await;
+    let archive = h.directory.0.join("state/yellowstone/solana-localnet.archives");
+    let segment = std::fs::read_dir(archive)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(segment.join("OWNER_SEGMENT.json")).unwrap()).unwrap();
+    let audited = xone_solana_ingest::verify_archived_segment(
+        &h.cfg,
+        "solana:localnet",
+        &segment,
+        manifest["checksum"].as_str().unwrap(),
+    )
+    .unwrap();
+    let slots = audited["banks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bank| bank["bank"]["slot"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(slots, vec![100, 101, 103, 104]);
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_keeps_the_durable_parent_when_a_higher_finalized_bank_waits() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();

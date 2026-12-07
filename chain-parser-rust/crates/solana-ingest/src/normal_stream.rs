@@ -633,6 +633,32 @@ impl Parser {
             let has_failover = !cfg.failover_sources.is_empty();
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let anchor = |proof: &VerifiedManifest, record: &CapturedFrame, stop: &tokio::sync::watch::Receiver<bool>| {
+                let parent_state = bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?;
+                let previous = self.stores[&chain.key]
+                    .lock()
+                    .map_err(|_| err("STATE_LOCK_POISONED"))?
+                    .persisted_snapshot()?;
+                let previous_evidence = previous.as_ref().and_then(|snapshot| {
+                    serde_json::from_str::<StreamEvidence>(&snapshot.source).ok()
+                });
+                check_parent_state(
+                    previous.as_ref().map(|snapshot| &snapshot.reference),
+                    previous_evidence.as_ref().and_then(|evidence| evidence.bank_account_state.as_ref()),
+                    from,
+                    &proof.parent.anchor,
+                    &parent_state,
+                )?;
+                let mut assembler = StreamAssembler::new(limits)?;
+                assembler.anchor_accounts(
+                    proof.parent.clone(),
+                    proof.parent_proof.clone(),
+                    record.frame.sequence,
+                    proof.scope.clone(),
+                    record.wal_generation,
+                )?;
+                Ok::<_, xone_domain::Error>((assembler, (proof.parent.anchor.clone(), parent_state)))
+            };
             'receive_session: loop {
                 if *stop.borrow() {
                     return Ok(());
@@ -755,22 +781,77 @@ impl Parser {
                             });
                             true
                         };
-                        let mut proof = loop {
-                            let proof = match BankManifest::load(
-                                &path, cfg, &target, &catalog, &record.frame.source, &bank,
-                            ) {
-                                Ok(proof) => Some(proof),
-                                Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => None,
-                                Err(error) => return Err(error),
-                            };
+                        let mut waiting_proof = None;
+                        let mut proof = 'manifest: loop {
+                            if waiting_proof.is_none() {
+                                waiting_proof = match BankManifest::load(
+                                    &path, cfg, &target, &catalog, &record.frame.source, &bank,
+                                ) {
+                                    Ok(proof) => Some(proof),
+                                    Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => None,
+                                    Err(error) => return Err(error),
+                                };
+                            }
                             if tokio::time::Instant::now() >= proof_deadline {
                                 return Err(err(proof_timeout));
                             }
-                            if let Some(proof) = proof {
+                            let replay_parent = from
+                                .filter(|_| assembler.is_none())
+                                .and_then(|slot| slot.checked_sub(1));
+                            if let Some(proof) = waiting_proof.take() {
                                 if skip_expired_anchor(&proof) {
                                     continue 'receive_session;
                                 }
-                                break proof;
+                                if replay_parent.is_none_or(|slot| proof.parent.anchor.bank.slot <= slot) {
+                                    break proof;
+                                }
+                                waiting_proof = Some(proof);
+                            }
+                            if let Some(parent_slot) = replay_parent {
+                                for (_, notice) in finalized_notices.range((Excluded(parent_slot), Unbounded)) {
+                                    let candidate = &notice.bank;
+                                    if candidate.slot - parent_slot - 1 >= cfg.max_replay_slots {
+                                        break;
+                                    }
+                                    if notice.parent_slot != Some(parent_slot) {
+                                        continue;
+                                    }
+                                    if *stop.borrow() || tokio::time::Instant::now() >= proof_deadline {
+                                        break;
+                                    }
+                                    let candidate_path = manifest_dir.join(format!(
+                                        "{}-{}-{}.json", session_id, candidate.slot, candidate.bank_id
+                                    ));
+                                    let anchor_proof = match BankManifest::load(
+                                        &candidate_path, cfg, &target, &catalog, &record.frame.source, candidate,
+                                    ) {
+                                        Ok(proof) => proof,
+                                        Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => continue,
+                                        Err(error) => return Err(error),
+                                    };
+                                    if tokio::time::Instant::now() >= proof_deadline {
+                                        return Err(err(proof_timeout));
+                                    }
+                                    if anchor_proof.parent.anchor.bank.slot != parent_slot {
+                                        return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
+                                    }
+                                    let held_bytes = waiting_proof.as_ref().map_or(0, |proof| proof.retained_bytes);
+                                    if anchor_proof.retained_bytes.checked_add(held_bytes)
+                                        .is_none_or(|bytes| bytes > cfg.max_stream_bytes)
+                                    {
+                                        return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
+                                    }
+                                    // Initialize at the first held cursor. All frames are
+                                    // still projected in their original durable order.
+                                    let (new_assembler, evidence) = anchor(&anchor_proof, &record, stop)?;
+                                    assembly_scope = anchor_proof.scope;
+                                    initial_parent = Some(evidence);
+                                    assembler = Some(new_assembler);
+                                    if let Some(proof) = waiting_proof.take() {
+                                        break 'manifest proof;
+                                    }
+                                    break;
+                                }
                             }
                             // HEAD_FIRST can start assembling from any proven
                             // buffered anchor. The newest notice can still be
@@ -901,30 +982,8 @@ impl Parser {
                             return Err(err("BANK_MANIFEST_STALE"));
                         }
                         if assembler.is_none() {
-                            let parent_state = bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?;
-                            let previous = self.stores[&chain.key]
-                                .lock()
-                                .map_err(|_| err("STATE_LOCK_POISONED"))?
-                                .persisted_snapshot()?;
-                            let previous_evidence = previous.as_ref().and_then(|snapshot| {
-                                serde_json::from_str::<StreamEvidence>(&snapshot.source).ok()
-                            });
-                            check_parent_state(
-                                previous.as_ref().map(|snapshot| &snapshot.reference),
-                                previous_evidence.as_ref().and_then(|evidence| evidence.bank_account_state.as_ref()),
-                                from,
-                                &proof.parent.anchor,
-                                &parent_state,
-                            )?;
-                            initial_parent = Some((proof.parent.anchor.clone(), parent_state));
-                            let mut a = StreamAssembler::new(limits)?;
-                            a.anchor_accounts(
-                                proof.parent.clone(),
-                                proof.parent_proof.clone(),
-                                record.frame.sequence,
-                                proof.scope.clone(),
-                                record.wal_generation,
-                            )?;
+                            let (a, evidence) = anchor(&proof, &record, stop)?;
+                            initial_parent = Some(evidence);
                             assembly_scope = proof.scope.clone();
                             assembler = Some(a);
                         }
