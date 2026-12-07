@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 的写者租约绑定链归属和 assignment 版本。PostgreSQL 在续约、基线分配、Kafka 提交检查和已提交水位更新时复核当前归属。Go 在 Kafka 写入帧前和事务提交前复核快照时效、目录及来源条件，原有撤权记录仍可为已过期的快照发布。Solana 的 Yellowstone 发布也在这两个边界复核取消、目录身份和 Bank 时效。新增未过期租约被重分配撤权、帧已发送但提交门禁拒绝的回归，功能测试待统一执行。 [租约](chain-parser-go/internal/control/lease.go) · [Go 发布](chain-parser-go/internal/service/session.go) · [Solana 发布](chain-parser-rust/crates/solana-ingest/src/session.rs)
+
 - ExactIn 和 ExactOut 在网格被截断后，换路和调整共享池的支路顺序时优先复算尚未覆盖的精确整数分配。合并与增路也查同一已评估记录，紧凑到每份一个原子单位的请求仍可用剩余预算比较拓扑。沿用完整重放、费用评分和期限，网格内复算保留原分类。报价策略更新为 `/140`，新增双向网格记录格式的回归，功能测试待统一执行。 [整数分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
 
 - Solana 写者接管时在同一个有界 Kafka 提交窗口中分别选取最新日志和本地待提交序号。较旧的已提交单元经 owner、链身份及完整 wire 内容核对后，用其确切游标恢复，仍以最新日志为新写者下界。原有撤权重试继续要求精确的已提交前驱。真实 Kafka 回归覆盖撤权之后仍能找回先前基线与原游标，功能测试待统一执行。 [写者接管](chain-parser-rust/crates/solana-ingest/src/session.rs) · [Kafka 尾读](chain-parser-rust/crates/kafka-transport/src/lib.rs)

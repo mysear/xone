@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -163,5 +164,84 @@ func TestStartupSessionFailureReleasesAcquiredLease(t *testing.T) {
 				t.Fatal("failed session modified conflicting prepared evidence", err)
 			}
 		})
+	}
+}
+
+func TestWriterRechecksScopeBeforeKafkaCommit(t *testing.T) {
+	if *startupDSNFile == "" && *startupBroker == "" {
+		t.Skip("dedicated PG/Kafka flags not configured")
+	}
+	if *startupDSNFile == "" || *startupBroker == "" {
+		t.Fatal("both --control-test-dsn-file and --kafka-test-broker are required")
+	}
+	rawDSN, err := os.ReadFile(*startupDSNFile)
+	if err != nil {
+		t.Fatal("test DSN unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	topic := startupIntegrationTopic(t, ctx)
+	cfg := startupIsolationConfig(t)
+	cfg.Config.Control.LeaseTTLMS = 120000
+	cfg.Config.Journal.Kafka.Brokers = []string{*startupBroker}
+	chain := cfg.Config.Chains[0]
+	cfg.Config.Journal.Kafka.Topics = map[string]string{chain.Key: topic}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	s.control, err = control.Open(ctx, strings.TrimSpace(string(rawDSN)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := s.openSession(ctx, chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if writer != nil {
+			writer.close()
+		}
+	}()
+	first, err := testSnapshotSource(t)(ctx, chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Reference.Block.TimestampMS = uint64(time.Now().Unix()) * 1000
+	if err = writer.baseline(ctx, &first, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.publish(ctx, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: first}); err != nil {
+		t.Fatal(err)
+	}
+	next := first
+	if err = writer.baseline(ctx, &next, false); err != nil {
+		t.Fatal(err)
+	}
+	scopeChanged := errors.New("TEST_SCOPE_CHANGED")
+	calls := 0
+	err = writer.publishOwner(ctx, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: next}, nil, func() error {
+		calls++
+		if calls >= 3 {
+			return scopeChanged
+		}
+		return nil
+	})
+	if !errors.Is(err, scopeChanged) || calls != 3 {
+		t.Fatalf("gate did not reject the produced transaction before commit: calls=%d error=%v", calls, err)
+	}
+	writer.close()
+	writer = nil
+	reopened, err := s.openSession(ctx, chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+	if reopened.floor != first.Reference || reopened.store.DurableRef() != first.Reference {
+		t.Fatal("the rejected baseline survived transaction fencing")
+	}
+	if pending, err := reopened.store.Prepared(); err != nil || pending != nil {
+		t.Fatalf("uncommitted prepare survived reconciliation: %v", err)
 	}
 }

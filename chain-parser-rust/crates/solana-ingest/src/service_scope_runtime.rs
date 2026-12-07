@@ -447,7 +447,23 @@ impl Parser {
                self.validate_stream_publication(chain,&unit.snapshot)?;
                let prepare=backend.clone();let cancel=request.cancel.clone();let job=request.job.clone();let prepared_unit=unit.clone();
                tokio::task::spawn_blocking(move||prepare.prepare(&cancel,&job,request.publication,&prepared_unit)).await.map_err(|_|err("SCOPE_WORKER_JOIN"))?.map_err(scope_error)?;
-               let cursor=if let Some(active)=writer.as_deref_mut(){active.publish(self.control.get().ok_or_else(||err("CONTROL_REQUIRED"))?,&self.config,unit.clone()).await?}else{xone_kafka_transport::Cursor{topic:format!("local-owner/{}",chain.key),partition:0,offset:i64::try_from(unit.snapshot.reference.journal_seq).map_err(|_|err("SEQUENCE_OVERFLOW"))?}};
+               let cursor = if let Some(active) = writer.as_deref_mut() {
+                   let pg = self.control.get().ok_or_else(|| err("CONTROL_REQUIRED"))?;
+                   let parser = self.clone();
+                   let chain = chain.clone();
+                   let cancel = request.cancel.clone();
+                   active.publish_guarded(pg, &self.config, unit.clone(), move |snapshot| {
+                       parser.check_startup_open()?;
+                       cancel.check().map_err(scope_error)?;
+                       parser.validate_stream_publication(&chain, snapshot)
+                   }).await?
+               } else {
+                   xone_kafka_transport::Cursor {
+                       topic: format!("local-owner/{}", chain.key),
+                       partition: 0,
+                       offset: i64::try_from(unit.snapshot.reference.journal_seq).map_err(|_| err("SEQUENCE_OVERFLOW"))?,
+                   }
+               };
                self.check_owner_authority(chain,lease.as_ref()).await?;
                self.validate_stream_publication(chain,&unit.snapshot)?;
                self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.apply_prepared(cursor)?;

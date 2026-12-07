@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/control"
 	"xone/chain-parser-go/internal/domain"
@@ -181,6 +182,9 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 	if e := w.heartbeat(ctx); e != nil {
 		return e
 	}
+	if e := w.lease.ValidateCommit(unit.Snapshot.Reference); e != nil {
+		return e
+	}
 	if prepare == nil {
 		prepare = func() error { return w.store.PrepareGuard(unit, gate) }
 	}
@@ -189,7 +193,24 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(w.cfg.Config.Journal.Kafka.TransactionTimeoutMS)*time.Millisecond)
 	defer cancel()
-	cursor, e := w.kafka.Publish(ctx, unit, func(ctx context.Context) error { return w.pg.Check(ctx, w.lease, w.cfg.Config.Control.MinCommitMS) })
+	cursor, e := w.kafka.Publish(ctx, unit, func(ctx context.Context) error {
+		if err := w.pg.Check(ctx, w.lease, w.cfg.Config.Control.MinCommitMS); err != nil {
+			return err
+		}
+		switch unit.Kind {
+		case "ONLINE_BASELINE_COMMIT", "BLOCK_COMMIT", "REORG_COMMIT":
+			if err := bootstrap.CheckFresh(unit.Snapshot, uint64(time.Now().UnixMilli()), w.cfg.Config.Startup.MaxAge); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if gate != nil {
+			return gate()
+		}
+		return nil
+	})
 	if e != nil {
 		return e
 	}

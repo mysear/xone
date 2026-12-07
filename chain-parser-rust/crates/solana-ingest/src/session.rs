@@ -229,6 +229,16 @@ impl Writer {
         cfg: &Arc<ConfigSnapshot>,
         unit: Unit,
     ) -> Result<Cursor> {
+        self.publish_guarded(pg, cfg, unit, |_| Ok(())).await
+    }
+
+    pub(super) async fn publish_guarded(
+        &mut self,
+        pg: &Postgres,
+        cfg: &Arc<ConfigSnapshot>,
+        unit: Unit,
+        gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
+    ) -> Result<Cursor> {
         let mut producer = self
             .producer
             .take()
@@ -251,7 +261,8 @@ impl Writer {
                     )
                     .await
                     .map_err(|_| err("CONTROL_DEADLINE"))?
-                })
+                })?;
+                gate(&work_unit.snapshot)
             });
             (producer, result)
         })
