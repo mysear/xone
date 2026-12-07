@@ -81,6 +81,7 @@ pub(crate) struct Model {
     assessed_plans: BTreeMap<String, CandidateCost>,
     retain_ordered: bool,
     ordered: OrderedComparison,
+    gross_ordered: OrderedComparison,
     op_fee_reserves: Option<OpFeeReserves>,
 }
 
@@ -136,6 +137,7 @@ impl Model {
             assessed_plans: BTreeMap::new(),
             retain_ordered,
             ordered: OrderedComparison::default(),
+            gross_ordered: OrderedComparison::default(),
             op_fee_reserves,
         }
     }
@@ -261,35 +263,13 @@ impl Model {
     pub(crate) fn exact_in(&mut self, plan: Plan) -> Result<CandidateCost> {
         let expected_in = plan.allocation.sell_amount.clone();
         let expected_out = plan.allocation.gross_buy_amount.clone();
-        let selection = Selection::ExactIn(Cached {
-            view: self.view.clone(),
-            expires: plan.context.deadline_ms,
-            plan,
-            response: Value::Null,
-            request_hash: String::new(),
-            simulation_evidence: None,
-            shared_node_evidence: BTreeMap::new(),
-            shared_basis: BTreeMap::new(),
-            quote_verification_evidence: None,
-            evm_preparation: None,
-        });
+        let selection = ordered_exact_in(self.view.clone(), plan);
         self.evaluate(selection, &expected_in, &expected_out, false)
     }
     pub(crate) fn exact_out(&mut self, plan: ExactOutPlan) -> Result<CandidateCost> {
         let expected_in = plan.allocation.required_input.clone();
         let expected_out = plan.allocation.gross_output().clone();
-        let selection = Selection::ExactOut(ExactOutCached {
-            view: self.view.clone(),
-            expires: plan.context.deadline_ms,
-            plan,
-            response: Value::Null,
-            request_hash: String::new(),
-            simulation_evidence: None,
-            shared_node_evidence: BTreeMap::new(),
-            shared_basis: BTreeMap::new(),
-            quote_verification_evidence: None,
-            evm_preparation: None,
-        });
+        let selection = ordered_exact_out(self.view.clone(), plan);
         self.evaluate(selection, &expected_in, &expected_out, true)
     }
     fn evaluate(
@@ -308,14 +288,23 @@ impl Model {
             return Ok(assessment.clone());
         }
         let plan_hash = plan_hash.clone();
-        let alternate = self.retain_ordered.then(|| selection.clone());
+        let alternate = self.retain_ordered.then(|| Arc::new(selection.clone()));
         let assessment = self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?;
-        if let (Some(selection), CandidateCost::Priced(fee)) = (alternate, &assessment) {
-            self.ordered.consider(PreferredOrdered {
-                selection,
-                fee: fee.clone(),
-                score: SharedObjective::new(input.clone(), output.clone(), fee, exact_out),
-            }, exact_out);
+        if let Some(selection) = alternate {
+            if let CandidateCost::Priced(fee) = &assessment {
+                self.ordered.consider(PreferredOrdered {
+                    selection: selection.clone(),
+                    fee: Some(fee.clone()),
+                    score: SharedObjective::new(input.clone(), output.clone(), fee, exact_out),
+                }, exact_out);
+            }
+            if matches!(&assessment, CandidateCost::Priced(_) | CandidateCost::Unavailable) {
+                self.gross_ordered.consider(PreferredOrdered {
+                    selection,
+                    fee: None,
+                    score: SharedObjective::new(input.clone(), output.clone(), &Amount::zero(), exact_out),
+                }, exact_out);
+            }
         }
         if !matches!(
             &assessment,
@@ -578,7 +567,7 @@ impl Model {
         Ok(CandidateCost::Priced(fee))
     }
 
-    pub(crate) fn finish(mut self, ranking: &CostRanking, selected_hash: &str) -> (Value, OrderedComparison) {
+    pub(crate) fn finish(self, ranking: &CostRanking, selected_hash: &str) -> (Value, OrderedComparison) {
         let deadline_hit = self
             .unavailable
             .contains_key("SIMULATION_DEADLINE_EXHAUSTED");
@@ -657,14 +646,45 @@ impl Model {
             value["priceBookHash"] = book.into();
             value["publicationRevision"] = revision.into();
         }
-        if ranking.cost_adjustment_applied && value["scope"] == "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" {
-            self.ordered.ranked.retain(|candidate| candidate.plan_hash() != selected_hash);
-            self.ordered.ranked.truncate(MAX_VERIFIED_ORDERED_FALLBACKS);
+        let ordered = if !ranking.cost_adjustment_applied {
+            self.gross_ordered.finish(selected_hash)
+        } else if value["scope"] == "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" {
+            self.ordered.finish(selected_hash)
         } else {
-            self.ordered = OrderedComparison::default();
-        }
-        (value, self.ordered)
+            OrderedComparison::default()
+        };
+        (value, ordered)
     }
+}
+
+pub(super) fn ordered_exact_in(view: Arc<QuoteView>, plan: Plan) -> Selection {
+    Selection::ExactIn(Cached {
+        view,
+        expires: plan.context.deadline_ms,
+        plan,
+        response: Value::Null,
+        request_hash: String::new(),
+        simulation_evidence: None,
+        shared_node_evidence: BTreeMap::new(),
+        shared_basis: BTreeMap::new(),
+        quote_verification_evidence: None,
+        evm_preparation: None,
+    })
+}
+
+pub(super) fn ordered_exact_out(view: Arc<QuoteView>, plan: ExactOutPlan) -> Selection {
+    Selection::ExactOut(ExactOutCached {
+        view,
+        expires: plan.context.deadline_ms,
+        plan,
+        response: Value::Null,
+        request_hash: String::new(),
+        simulation_evidence: None,
+        shared_node_evidence: BTreeMap::new(),
+        shared_basis: BTreeMap::new(),
+        quote_verification_evidence: None,
+        evm_preparation: None,
+    })
 }
 
 fn retryable_worker_absence(code: &str) -> bool {
@@ -714,20 +734,20 @@ pub(super) struct PreferredShared {
 }
 
 pub(super) struct PreferredOrdered {
-    selection: Selection,
-    fee: Amount,
+    selection: Arc<Selection>,
+    fee: Option<Amount>,
     score: SharedObjective,
 }
 
 impl PreferredOrdered {
     pub(super) fn plan_hash(&self) -> &str {
-        match &self.selection {
+        match self.selection.as_ref() {
             Selection::ExactIn(c) => &c.plan.plan_hash,
             Selection::ExactOut(c) => &c.plan.plan_hash,
         }
     }
 
-    pub(super) fn promote(&self, quote: &mut Value) -> Result<Selection> {
+    pub(super) fn promote(&self, quote: &mut Value, activation_cost: &Amount) -> Result<Selection> {
         let bad = || err("CANDIDATE_COST_DISCLOSURE_BINDING");
         let plan_hash = self.plan_hash();
         let mut primary = json!({"planHash": quote["planHash"], "consumedIn": quote["consumedIn"],
@@ -736,12 +756,11 @@ impl PreferredOrdered {
         let mut ranking = quote["quality"]["costRanking"].clone();
         ranking["selectedPlanHash"] = plan_hash.into();
         ranking["selectedExecution"] = ranking["candidateExecutions"][plan_hash].clone();
-        ranking["optimizer"]["selected_cost_token_units"] = self.fee.to_string().into();
-        ranking["optimizer"]["signed_objective_token_units"] = self.score.net.to_string().into();
-        ranking["optimizer"]
-            .as_object_mut()
-            .ok_or_else(bad)?
-            .remove("best_single_route");
+        if let Some(fee) = &self.fee {
+            ranking["optimizer"]["selected_cost_token_units"] = fee.to_string().into();
+            ranking["optimizer"]["signed_objective_token_units"] = self.score.net.to_string().into();
+            ranking["optimizer"].as_object_mut().ok_or_else(bad)?.remove("best_single_route");
+        }
         let ranking_fields = ranking.as_object_mut().ok_or_else(bad)?;
         for field in ["sharedSuffixComparison", "sharedPrefixComparison", "sharedDagComparison", "sharedAlternativeComparisons"] {
             if let Some(value) = ranking_fields.remove(field) {
@@ -752,7 +771,7 @@ impl PreferredOrdered {
         let fields = quote.as_object_mut().ok_or_else(bad)?;
         fields.remove("routeSettlements");
         fields.remove("routeSettlementHash");
-        match &self.selection {
+        match self.selection.as_ref() {
             Selection::ExactIn(c) => {
                 let plan = &c.plan;
                 let allocation = &plan.allocation;
@@ -788,6 +807,7 @@ impl PreferredOrdered {
         quote["planHash"] = plan_hash.into();
         quote["consumedIn"] = json!(self.score.input);
         quote["grossBuyAmount"] = json!(self.score.output);
+        quote["costs"] = super::cost_fallback::costs(activation_cost);
         disclose(
             quote,
             &ranking,
@@ -805,11 +825,15 @@ impl PreferredOrdered {
         }
         quality.insert("primaryOrderedPlan".into(), primary);
         quality.insert("costRanking".into(), ranking);
-        quality.insert("optimalityClaim".into(), "FEE_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES".into());
+        quality.insert("optimalityClaim".into(), if self.fee.is_some() {
+            "FEE_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
+        } else {
+            "GROSS_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
+        }.into());
         if let Some(search) = quote["quality"]["allocationSearch"].as_object_mut() {
             search.remove("selectedOutsideGrid");
         }
-        let mut selection = self.selection.clone();
+        let mut selection = self.selection.as_ref().clone();
         match &mut selection {
             Selection::ExactIn(c) => c.response = quote.clone(),
             Selection::ExactOut(c) => c.response = quote.clone(),
@@ -834,12 +858,56 @@ impl OrderedComparison {
         }
     }
 
+    fn finish(mut self, selected_hash: &str) -> Self {
+        self.ranked.retain(|candidate| candidate.plan_hash() != selected_hash);
+        self.ranked.truncate(MAX_VERIFIED_ORDERED_FALLBACKS);
+        self
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.ranked.is_empty()
     }
 
     pub(super) fn limit_hit(&self) -> bool {
         self.comparable_count > self.ranked.len() + 1
+    }
+}
+
+pub(super) struct GrossOrderedCandidates<A> {
+    ranked: Vec<(SharedObjective, A)>,
+    comparable_count: usize,
+}
+
+impl<A: Clone> GrossOrderedCandidates<A> {
+    pub(super) fn new() -> Self {
+        Self { ranked: Vec::new(), comparable_count: 0 }
+    }
+
+    pub(super) fn consider(
+        &mut self,
+        allocation: &A,
+        input: &Amount,
+        output: &Amount,
+        exact_out: bool,
+        same_plan: impl Fn(&A) -> bool,
+    ) {
+        if self.ranked.iter().any(|(_, retained)| same_plan(retained)) {
+            return;
+        }
+        self.comparable_count += 1;
+        let score = SharedObjective::new(input.clone(), output.clone(), &Amount::zero(), exact_out);
+        let index = self.ranked.partition_point(|(old, _)| !score.compare(old, exact_out).is_gt());
+        if index <= MAX_VERIFIED_ORDERED_FALLBACKS {
+            self.ranked.insert(index, (score, allocation.clone()));
+            self.ranked.truncate(MAX_VERIFIED_ORDERED_FALLBACKS + 1);
+        }
+    }
+
+    pub(super) fn finish(self, primary_hash: &str, mut build: impl FnMut(&A) -> Result<Selection>) -> Result<OrderedComparison> {
+        let ranked = self.ranked.into_iter().map(|(score, allocation)| {
+            Ok(PreferredOrdered { selection: Arc::new(build(&allocation)?), fee: None, score })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(OrderedComparison { ranked, comparable_count: self.comparable_count }.finish(primary_hash))
     }
 }
 
@@ -2126,6 +2194,22 @@ fn audit_native_funding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gross_ordered_alternatives_keep_the_best_bounded_amounts_in_both_directions() {
+        for exact_out in [false, true] {
+            let mut candidates = GrossOrderedCandidates::new();
+            let fixed = Amount(100u32.into());
+            for raw in [50u32, 30, 10, 70, 50, 90] {
+                let amount = Amount(raw.into());
+                let (input, output) = if exact_out { (&amount, &fixed) } else { (&fixed, &amount) };
+                candidates.consider(&raw, input, output, exact_out, |retained| *retained == raw);
+            }
+            let retained: Vec<_> = candidates.ranked.into_iter().map(|(_, raw)| raw).collect();
+            assert_eq!(retained, if exact_out { vec![10, 30, 50] } else { vec![90, 70, 50] });
+            assert_eq!(candidates.comparable_count, 5);
+        }
+    }
 
     #[test]
     fn verified_execution_order_preserves_the_ordered_candidate_and_lower_ranked_fallbacks() {

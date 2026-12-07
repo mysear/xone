@@ -301,7 +301,7 @@ impl Api {
                 }
                 VerificationCandidate::Ordered(candidate) => {
                     let mut candidate_quote = response.clone();
-                    let replacement = candidate.promote(&mut candidate_quote)?;
+                    let replacement = candidate.promote(&mut candidate_quote, &self.config.config.routing.route_activation_cost)?;
                     attempt["planHash"] = candidate.plan_hash().into();
                     (Some(candidate_quote), Some(replacement))
                 }
@@ -323,6 +323,7 @@ impl Api {
                     response["quality"]["verifiedExecutionSearch"] = json!({
                         "comparableSharedCandidates": comparison.comparable_count,
                         "comparableOrderedCandidates": ordered.comparable_count,
+                        "orderingObjective": response["quality"]["costRanking"]["objective"],
                         "eligibleAttempts": total_attempts,
                         "candidateLimitHit": candidate_limit_hit,
                         "deadlineHit": deadline_hit,
@@ -425,6 +426,8 @@ impl Api {
         });
         if let Some(hash) = execution_selection {
             verification["executionSelectionHash"] = hash.into();
+        } else {
+            super::cost_fallback::publish_verified_native_fee(quote, &native);
         }
         quote["verification"] = verification;
         Ok(evidence)

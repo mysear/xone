@@ -340,6 +340,8 @@ impl Api {
                     deadline_ms: expires,
                 };
                 let refine_until = crate::state_policy::allocation_refinement_cutoff(deadline);
+                let mut gross_candidates = (worker_verifier.is_some() && cost_model.is_none())
+                    .then(candidate_costs::GrossOrderedCandidates::new);
                 let (optimized, cost_ranking, ordered_alternatives) = if let Some(mut model) = cost_model.take() {
                     model.reserve_shared_attempts(
                         candidates.candidates.iter().map(|path| path.edges.as_slice()),
@@ -415,9 +417,18 @@ impl Api {
                             if !admits_ordered(allocation) {
                                 return Ok(false);
                             }
-                            super::admit_quote_plan(plan::validate_candidate(
+                            let admitted = super::admit_quote_plan(plan::validate_candidate(
                                 &context, allocation, &worker_view.reference,
-                            )).map(|admitted| admitted.is_some())
+                            ))?.is_some();
+                            if let Some(gross) = gross_candidates.as_mut().filter(|_| admitted) {
+                                gross.consider(allocation, &allocation.required_input, allocation.gross_output(), true,
+                                    |retained: &xone_optimizer::exact_out::ExactOutAllocation| {
+                                        retained.routes.iter().map(|r| (&r.edges, r.output_target()))
+                                            .eq(allocation.routes.iter().map(|r| (&r.edges, r.output_target())))
+                                    },
+                                );
+                            }
+                            Ok(admitted)
                         },
                     )
                     .map_err(|error| {
@@ -435,6 +446,14 @@ impl Api {
                     &worker_view.reference,
                     &policy,
                 )?;
+                let ordered_alternatives = if let Some(gross) = gross_candidates {
+                    gross.finish(&commitment.plan_hash, |allocation| {
+                        let alternate = plan::build(&context, allocation, &worker_view.reference, &policy)?;
+                        Ok(candidate_costs::ordered_exact_out(worker_view.clone(), alternate))
+                    })?
+                } else {
+                    ordered_alternatives
+                };
                 let evidence_cutoff = crate::state_policy::optional_evidence_cutoff(deadline);
                 let can_refine_shared = || {
                     crate::state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff)
