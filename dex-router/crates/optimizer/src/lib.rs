@@ -10,7 +10,8 @@ pub use cost_scoring::MAX_SPLIT_REFINEMENT_STARTS;
 pub use search::{
     optimize_with_candidate_checks, optimize_with_costs, optimize_with_costs_and_refinement,
     optimize_with_limits, optimize_with_refinement_cutoff, OptimizationLimits, OptimizationResult,
-    EXACT_IN_GRID_PREFIXES_PER_CELL, MAX_LOCAL_SPLIT_EXPANSIONS, MAX_LOCAL_SPLIT_MERGES,
+    EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR, EXACT_IN_GRID_PREFIXES_PER_CELL,
+    MAX_LOCAL_SPLIT_EXPANSIONS, MAX_LOCAL_SPLIT_MERGES,
     MAX_LOCAL_SPLIT_ORDER_SWAPS,
     MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS, MAX_SPLITS,
 };
@@ -327,9 +328,10 @@ impl AllocationExecution<'_> {
 }
 
 pub const GRID_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_GRID_PROBES_V1";
-pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V36";
+pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V37";
 pub const SPLIT_REFINEMENT_START_POLICY: &str = "RESERVE_HALF_REMAINING_EVALUATIONS_FOR_OTHER_STARTS_V1";
 pub const SPLIT_SEED_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_ORDERED_SPLIT_SEEDS_V1";
+pub const EARLY_SPLIT_REFINEMENT_TRAVERSAL_POLICY: &str = "QUARTER_REMAINING_STEPS_FOR_EARLY_SPLIT_REFINEMENT_V1";
 
 /// Number of ordered grid plans, capped at one above the evaluation budget.
 /// The returned count excludes partial probes and off-grid refinements.
@@ -361,17 +363,16 @@ fn with_grid_traversal_budget<T>(calculate: impl FnOnce() -> T) -> (T, bool) {
     (result, phase.is_some_and(|usage| usage.exhausted))
 }
 
-// Balanced shared-pool orders and large-split prefixes are optional. Leave
-// traversal work for the ordered allocation grid, including a retry of any
-// seed that could not finish under this phase's smaller cap.
-fn with_split_seed_traversal_budget(calculate: impl FnOnce() -> Result<()>) -> Result<()> {
+// Optional pre-grid passes leave traversal work for ordered allocation,
+// including retries of plans interrupted by the smaller phase ceiling.
+fn with_split_traversal_budget(divisor: u64, calculate: impl FnOnce() -> Result<()>) -> Result<()> {
     use xone_protocol_math::work_budget::{traversal_usage, with_traversal_phase};
 
     let Some(outer) = traversal_usage() else {
         return calculate();
     };
     let remaining = outer.limit.saturating_sub(outer.consumed);
-    let (result, phase) = with_traversal_phase(remaining / 2, calculate);
+    let (result, phase) = with_traversal_phase(remaining / divisor, calculate);
     match result {
         Err(error)
             if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED"
@@ -392,7 +393,7 @@ fn ordered_split_seed_leaves_traversal_work_for_the_grid() {
     let amount: Amount = "1000".parse().unwrap();
     let seed = || quote_exact_in(&pool, &amount, false).map(|_| ());
     let (grid, usage) = with_traversal_budget(1, || {
-        with_split_seed_traversal_budget(seed)?;
+        with_split_traversal_budget(2, seed)?;
         seed()
     })
     .unwrap();
@@ -400,7 +401,7 @@ fn ordered_split_seed_leaves_traversal_work_for_the_grid() {
     assert_eq!(usage.consumed, 1);
     assert!(!usage.exhausted);
 
-    let (grid, usage) = with_traversal_budget(0, || with_split_seed_traversal_budget(seed)).unwrap();
+    let (grid, usage) = with_traversal_budget(0, || with_split_traversal_budget(2, seed)).unwrap();
     assert_eq!(grid.unwrap_err().0, "TRAVERSAL_BUDGET_EXHAUSTED");
     assert!(usage.exhausted);
 }

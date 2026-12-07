@@ -11,7 +11,7 @@ use crate::reserve_curve_bound::{Quantity, MAX_CURVES};
 use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
     time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
@@ -24,6 +24,7 @@ pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
 pub const MAX_LOCAL_SPLIT_ORDER_SWAPS: usize = MAX_SPLITS * (MAX_SPLITS - 1) / 2;
 pub const MAX_LOCAL_SPLIT_MERGES: usize = MAX_SPLITS * (MAX_SPLITS - 1);
 pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
+pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
@@ -445,6 +446,82 @@ pub(super) fn capacity_grid_plan(
             grid_boundary(total, parts, &after).map(|index| (*path, index))
         })
         .collect()
+}
+
+pub(super) fn grid_widths(plan: &mut [(usize, usize)]) {
+    let mut start = 0;
+    for (_, boundary) in plan {
+        let end = *boundary;
+        *boundary = end - start;
+        start = end;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GridReplays(HashSet<u128>);
+
+impl GridReplays {
+    fn key(plan: &[(usize, usize)]) -> u128 {
+        debug_assert!(plan.len() <= MAX_SPLITS);
+        // Each of the eight legs needs one byte for a path index and one
+        // nonzero byte for its grid width or cumulative boundary.
+        plan.iter().fold(0, |key, &(path, point)| {
+            debug_assert!(path <= 255 && (1..=100).contains(&point));
+            (key << 16) | ((path as u128) << 8) | point as u128
+        })
+    }
+
+    pub(super) fn contains(&self, plan: &[(usize, usize)]) -> bool {
+        self.0.contains(&Self::key(plan))
+    }
+
+    pub(super) fn insert(&mut self, plan: &[(usize, usize)]) {
+        self.0.insert(Self::key(plan));
+    }
+}
+
+pub(super) fn early_split_neighbors(
+    total: &Amount,
+    parts: usize,
+    center: &[(usize, BigUint)],
+    initial_step: &BigUint,
+    seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+) -> Vec<Vec<(usize, BigUint)>> {
+    let mut step = initial_step.clone();
+    while !step.is_zero() {
+        let candidates = integer_split_neighbors(total, parts, center, &step, seen);
+        if !candidates.is_empty() {
+            return candidates;
+        }
+        step >>= 1;
+    }
+    Vec::new()
+}
+
+#[test]
+fn early_split_neighbors_use_integer_amounts_outside_the_grid() {
+    let total: Amount = "100".parse().unwrap();
+    let center = vec![(0, 50u32.into()), (1, 50u32.into())];
+    let mut seen = BTreeSet::new();
+    let candidates = early_split_neighbors(&total, 4, &center, &25u32.into(), &mut seen);
+    assert_eq!(
+        candidates,
+        vec![
+            vec![(0, 38u32.into()), (1, 62u32.into())],
+            vec![(0, 62u32.into()), (1, 38u32.into())],
+        ],
+    );
+}
+
+#[test]
+fn grid_replays_distinguish_amounts_and_physical_order() {
+    let mut replays = GridReplays::default();
+    let plan = [(255, 25), (0, 75)];
+    replays.insert(&plan);
+    assert!(replays.contains(&plan));
+    assert!(!replays.contains(&[(0, 75), (255, 25)]));
+    assert!(!replays.contains(&[(255, 24), (0, 76)]));
+    assert!(!replays.contains(&[(0, 75)]));
 }
 
 pub(super) fn integer_split_neighbors(
@@ -1050,14 +1127,14 @@ impl Solver<'_, '_, '_> {
         candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
         evaluation_limit: usize,
     ) -> Result<()> {
-        self.evaluate_integer_candidates(candidates, evaluation_limit, false)
+        self.evaluate_integer_candidates(candidates, evaluation_limit, None)
     }
 
     fn evaluate_integer_candidates(
         &mut self,
         candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
         evaluation_limit: usize,
-        may_use_grid: bool,
+        mut grid_replays: Option<&mut GridReplays>,
     ) -> Result<()> {
         while self.evaluations < evaluation_limit {
             let Some(proposal) = candidates.as_slice().first() else {
@@ -1065,6 +1142,17 @@ impl Solver<'_, '_, '_> {
             };
             self.check_time()?;
             if proposal.len() > 1 && self.has_funded_trident(proposal.iter().map(|(index, _)| *index)) {
+                candidates.next();
+                continue;
+            }
+            let grid_plan = grid_replays.as_ref().and_then(|_| {
+                let mut plan = capacity_grid_plan(self.input, self.limits.parts, proposal)?;
+                grid_widths(&mut plan);
+                Some(plan)
+            });
+            if grid_plan.as_ref().is_some_and(|plan| {
+                grid_replays.as_ref().is_some_and(|completed| completed.contains(plan))
+            }) {
                 candidates.next();
                 continue;
             }
@@ -1079,12 +1167,13 @@ impl Solver<'_, '_, '_> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.evaluations += 1;
-            if !may_use_grid
-                || !on_grid(self.input, self.limits.parts, proposal.iter().map(|(_, amount)| amount))
-            {
+            if grid_plan.is_none() {
                 self.off_grid_evaluations += 1;
             }
             self.evaluate_routes(&routes, true)?;
+            if let Some((completed, plan)) = grid_replays.as_deref_mut().zip(grid_plan) {
+                completed.insert(&plan);
+            }
             candidates.next();
         }
         Ok(())
@@ -1147,7 +1236,7 @@ impl Solver<'_, '_, '_> {
         splits: usize,
         indices: &[usize],
         evaluation_end: usize,
-        completed: &mut BTreeSet<Vec<(usize, usize)>>,
+        completed: &mut GridReplays,
     ) -> Result<bool> {
         #[derive(Clone)]
         struct Prefix {
@@ -1335,7 +1424,7 @@ impl Solver<'_, '_, '_> {
                 xone_protocol_math::work_budget::check_traversal_budget()?;
                 return Err(err("EXACT_IN_GRID_REPLAY_MISMATCH"));
             }
-            completed.insert(proposal);
+            completed.insert(&proposal);
         }
         if refinement_cutoff {
             return Err(err(REFINEMENT_CUTOFF));
@@ -1353,7 +1442,7 @@ impl Solver<'_, '_, '_> {
         proposals: &mut Vec<(usize, usize)>,
         remaining: usize,
         depth: usize,
-        completed: &BTreeSet<Vec<(usize, usize)>>,
+        completed: &mut GridReplays,
     ) -> Result<()> {
         self.check_time()?;
         let widths = if depth == 1 {
@@ -1378,7 +1467,11 @@ impl Solver<'_, '_, '_> {
                 if depth > 1 {
                     self.enumerate(proposals, remaining - width, depth - 1, completed)?;
                 } else if !completed.contains(proposals) {
+                    let before = self.evaluations;
                     self.evaluate(proposals)?;
+                    if self.evaluations != before {
+                        completed.insert(proposals);
+                    }
                 }
                 proposals.pop();
             }
@@ -1388,7 +1481,7 @@ impl Solver<'_, '_, '_> {
 
     /// Gives larger splits a share of work before exhaustive pairs can consume
     /// the budget. All seed amounts are grid points, with shared state replayed.
-    fn seed_shared_pair_orders(&mut self, completed: &mut BTreeSet<Vec<(usize, usize)>>) -> Result<()> {
+    fn seed_shared_pair_orders(&mut self, completed: &mut GridReplays) -> Result<()> {
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
         let pairs = shared_pool_pairs(
             self.pools,
@@ -1405,7 +1498,7 @@ impl Solver<'_, '_, '_> {
                 xone_protocol_math::work_budget::check_traversal_budget()?;
                 self.evaluate(&plan)?;
                 xone_protocol_math::work_budget::check_traversal_budget()?;
-                completed.insert(plan.to_vec());
+                completed.insert(&plan);
             }
         }
         Ok(())
@@ -1414,7 +1507,7 @@ impl Solver<'_, '_, '_> {
     fn seed_large_splits(
         &mut self,
         max_splits: usize,
-        completed: &mut BTreeSet<Vec<(usize, usize)>>,
+        completed: &mut GridReplays,
     ) -> Result<()> {
         let ceiling = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 3;
         let mut scored_prefixes = BTreeMap::new();
@@ -1452,7 +1545,7 @@ impl Solver<'_, '_, '_> {
                             if self.evaluations < layer_end && !completed.contains(&proposal) {
                                 self.evaluate(&proposal)?;
                                 xone_protocol_math::work_budget::check_traversal_budget()?;
-                                completed.insert(proposal);
+                                completed.insert(&proposal);
                             }
                         } else {
                             let score = match scored_prefixes.entry(proposal.clone()) {
@@ -1752,7 +1845,8 @@ fn optimize_inner<'a>(
     let mut off_grid = Vec::new().into_iter();
     let mut postponed = Vec::new();
     let mut off_grid_seeds = BTreeSet::new();
-    let mut completed = BTreeSet::new();
+    let mut completed = GridReplays::default();
+    let initial_step = (&input.0 / limits.parts / 2u8).max(BigUint::one());
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             grid_exhaustive = !seed_limited && !solver.exhausted;
@@ -1793,14 +1887,10 @@ fn optimize_inner<'a>(
                     break;
                 };
                 if let Some(mut plan) = capacity_grid_plan(input, limits.parts, &seed) {
-                    let mut start = 0;
-                    for (_, width) in &mut plan {
-                        let end = *width;
-                        *width = end - start;
-                        start = end;
-                    }
-                    if completed.insert(plan.clone()) {
+                    grid_widths(&mut plan);
+                    if !completed.contains(&plan) {
                         solver.evaluate(&plan)?;
+                        completed.insert(&plan);
                     }
                 } else if (solver.best.is_none()
                     || count > limits.max_evaluations
@@ -1880,13 +1970,36 @@ fn optimize_inner<'a>(
         }
         if !used_independent_grid && !solver.exhausted {
             if count > limits.max_evaluations && grid_splits >= 2 {
-                super::with_split_seed_traversal_budget(|| {
+                super::with_split_traversal_budget(2, || {
                     solver.seed_shared_pair_orders(&mut completed)?;
                     solver.seed_large_splits(grid_splits, &mut completed)
                 })?;
+                let quota = (limits.max_evaluations - solver.evaluations)
+                    / EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR;
+                if quota > 0 && solver.execution.refinement_until.is_some() {
+                    if let Some(center) = solver.local_off_grid_center(&BTreeSet::new())? {
+                        // A broad ordered grid can consume all remaining work.
+                        // Let an already replayed split compete at nearby integer amounts first.
+                        let mut neighbors = early_split_neighbors(
+                            input,
+                            limits.parts,
+                            &center,
+                            &initial_step,
+                            &mut off_grid_seeds,
+                        )
+                        .into_iter();
+                        let end = solver.evaluations + quota;
+                        let early = super::with_split_traversal_budget(
+                            EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR as u64,
+                            || solver.evaluate_off_grid(&mut neighbors, end),
+                        );
+                        postponed.extend(neighbors);
+                        early?;
+                    }
+                }
             }
             for k in 2..=grid_splits {
-                solver.enumerate(&mut Vec::new(), limits.parts, k, &completed)?;
+                solver.enumerate(&mut Vec::new(), limits.parts, k, &mut completed)?;
                 if solver.exhausted {
                     break;
                 }
@@ -1914,7 +2027,6 @@ fn optimize_inner<'a>(
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
-        let initial_step = (&input.0 / limits.parts / 2u8).max(BigUint::one());
         let mut step = initial_step.clone();
         let mut finished = BTreeSet::new();
         let mut evaluation_end = None;
@@ -1976,7 +2088,11 @@ fn optimize_inner<'a>(
             if solver.evaluations == limits.max_evaluations {
                 break;
             }
-            solver.evaluate_integer_candidates(&mut off_grid, end, replacing)?;
+            solver.evaluate_integer_candidates(
+                &mut off_grid,
+                end,
+                replacing.then_some(&mut completed),
+            )?;
             if solver.evaluations == end && end < limits.max_evaluations {
                 solver.exhausted = true;
                 postponed.extend(off_grid.by_ref());
@@ -1995,7 +2111,7 @@ fn optimize_inner<'a>(
         }
         if off_grid.len() == 0 && !postponed.is_empty() {
             off_grid = std::mem::take(&mut postponed).into_iter();
-            solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, true)?;
+            solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, Some(&mut completed))?;
         }
         Ok(())
     });
