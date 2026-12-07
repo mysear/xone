@@ -773,7 +773,8 @@ impl Api {
                         candidates.candidates.len(),
                         allocation_limits.max_evaluations,
                     );
-                    let scored = xone_optimizer::optimize_with_candidate_checks(
+                    let plan_budget = model.ordinary_plan_budget();
+                    let scored = xone_optimizer::optimize_with_budgeted_candidate_checks(
                         &worker_view.pools,
                         &candidates.candidates,
                         &req.sell_amount,
@@ -785,16 +786,19 @@ impl Api {
                             },
                             refine_until,
                         },
-                        &mut |allocation| {
-                            let Some(plan) = admit_quote_plan(xone_execution_plan::build(
-                                &context,
-                                allocation,
-                                &worker_view.reference,
-                                &policy,
-                            ))? else {
-                                return Ok(xone_optimizer::cost_scoring::CandidateCost::ExecutionRejected);
-                            };
-                            model.exact_in(plan)
+                        xone_optimizer::cost_scoring::CandidateChecks {
+                            max_plans: Some(plan_budget),
+                            evaluate: &mut |allocation| {
+                                let Some(plan) = admit_quote_plan(xone_execution_plan::build(
+                                    &context,
+                                    allocation,
+                                    &worker_view.reference,
+                                    &policy,
+                                ))? else {
+                                    return Ok(xone_optimizer::cost_scoring::CandidateCost::ExecutionRejected);
+                                };
+                                model.exact_in(plan)
+                            },
                         },
                     )
                     .map_err(|error| {

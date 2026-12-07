@@ -188,8 +188,15 @@ fn split_leaders_keep_one_best_allocation_per_topology() {
 pub(crate) type CostEvaluator<'a, A> = dyn FnMut(&A) -> Result<CandidateCost> + 'a;
 pub(crate) type AdmissionEvaluator<'a, A> = dyn FnMut(&A) -> Result<bool> + 'a;
 
+pub struct CandidateChecks<'a, A> {
+    pub evaluate: &'a mut CostEvaluator<'a, A>,
+    /// Worker attempts available to ordinary allocations after any reservation
+    /// for other execution templates. The evaluator enforces the actual cap.
+    pub max_plans: Option<usize>,
+}
+
 enum Evaluation<'a, A> {
-    Cost(&'a mut CostEvaluator<'a, A>),
+    Cost(CandidateChecks<'a, A>),
     Admission(&'a mut AdmissionEvaluator<'a, A>),
 }
 
@@ -203,8 +210,8 @@ pub(crate) struct Scorer<'a, A> {
     interrupted: usize,
 }
 impl<'a, A: Candidate> Scorer<'a, A> {
-    pub(crate) fn new(evaluator: &'a mut CostEvaluator<'a, A>) -> Self {
-        Self::with_evaluation(Evaluation::Cost(evaluator))
+    pub(crate) fn new(checks: CandidateChecks<'a, A>) -> Self {
+        Self::with_evaluation(Evaluation::Cost(checks))
     }
 
     pub(crate) fn admission(evaluator: &'a mut AdmissionEvaluator<'a, A>) -> Self {
@@ -228,6 +235,16 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn ranks_costs(&self) -> bool {
         matches!(self.evaluation, Evaluation::Cost(_))
     }
+    pub(crate) fn single_route_seed_limit(&self, initial_limit: usize, splits: usize) -> usize {
+        match &self.evaluation {
+            Evaluation::Cost(CandidateChecks { max_plans: Some(max_plans), .. }) if splits > 1 => {
+                // Leave worker attempts for executable split proposals. Keep
+                // one single-route attempt even when the limit is one plan.
+                initial_limit.min(max_plans.div_ceil(2).max(1))
+            }
+            _ => initial_limit,
+        }
+    }
     pub(crate) fn had_interruption(&self) -> bool {
         self.interrupted > 0
     }
@@ -242,7 +259,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         // Only completed checks belong in the ranking counters. A cutoff
         // during pricing can still return the best completed allocation.
         let assessment = match &mut self.evaluation {
-            Evaluation::Cost(evaluate) => evaluate(allocation),
+            Evaluation::Cost(checks) => (checks.evaluate)(allocation),
             Evaluation::Admission(evaluate) => {
                 let admitted = evaluate(allocation)?;
                 self.evaluated += 1;

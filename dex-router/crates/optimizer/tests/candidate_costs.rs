@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xone_domain::{err, protocols::V2State, Amount, Pool, Snapshot};
-use xone_optimizer::cost_scoring::CandidateCost;
+use xone_optimizer::cost_scoring::{CandidateChecks, CandidateCost};
 use xone_optimizer::{Allocation, OptimizationExecution, OptimizationLimits, RefinementExecution};
 use xone_routing::{Budget, Graph, PathQuote};
 
@@ -77,6 +77,82 @@ fn execution() -> OptimizationExecution<'static> {
         budget: None,
         funds: None,
     }
+}
+
+#[test]
+fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
+    let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 2000)];
+    let input = amount(400);
+    let output = amount(500);
+    let input_cap = amount(1000);
+    let exact_in = paths_for_pair(&pools, SELL, BUY, 400, 2);
+    let exact_out = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        SELL,
+        BUY,
+        &output,
+        Budget {
+            split_parts: 2,
+            max_hops: 1,
+            max_candidates: 2,
+            max_expansions: 32,
+        },
+        xone_routing::SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap()
+    .candidates;
+    let refinement = || RefinementExecution {
+        execution: execution(),
+        refine_until: Instant::now() + Duration::from_secs(10),
+    };
+    let limits = limits(2, 2, 32);
+    let assess = |seen: &mut Vec<usize>, routes| {
+        if seen.len() == 2 {
+            return Ok(CandidateCost::BudgetExhausted);
+        }
+        seen.push(routes);
+        Ok(CandidateCost::Priced(amount(1)))
+    };
+
+    let mut exact_in_order = Vec::new();
+    let priced_in = xone_optimizer::optimize_with_budgeted_candidate_checks(
+        &pools,
+        &exact_in,
+        &input,
+        limits,
+        refinement(),
+        CandidateChecks {
+            max_plans: Some(2),
+            evaluate: &mut |plan| assess(&mut exact_in_order, plan.routes.len()),
+        },
+    )
+    .unwrap();
+    let mut exact_out_order = Vec::new();
+    let priced_out = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
+        &pools,
+        &exact_out,
+        &output,
+        &input_cap,
+        limits,
+        refinement(),
+        CandidateChecks {
+            max_plans: Some(2),
+            evaluate: &mut |plan| assess(&mut exact_out_order, plan.routes.len()),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(exact_in_order, [1, 2]);
+    assert_eq!(exact_out_order, [1, 2]);
+    assert!(priced_in.ranking.cost_adjustment_applied);
+    assert!(priced_out.ranking.cost_adjustment_applied);
+    assert_eq!(priced_in.optimization.allocation.routes.len(), 2);
+    assert_eq!(priced_out.optimization.allocation.routes.len(), 2);
 }
 
 #[test]

@@ -186,6 +186,10 @@ impl Model {
         }
     }
 
+    pub(crate) fn ordinary_plan_budget(&self) -> usize {
+        self.max_plans - self.shared_plan_reserve
+    }
+
     fn next_fee_deadline(&self, attempts_before: usize) -> Instant {
         fee_attempt_deadline(
             Instant::now(),
@@ -195,7 +199,7 @@ impl Model {
                 self.solana_api.is_some(),
             )),
             self.multiple_allocations
-                && self.max_plans.saturating_sub(self.shared_plan_reserve + attempts_before) > 1,
+                && self.ordinary_plan_budget().saturating_sub(attempts_before) > 1,
         )
     }
 
@@ -367,7 +371,7 @@ impl Model {
             Err(e) if executor_outside_scope(&e.0) => return self.missing(&e.0),
             Err(e) => return Err(e),
         };
-        if self.attempts >= self.max_plans - self.shared_plan_reserve {
+        if self.attempts >= self.ordinary_plan_budget() {
             return self.budget_exhausted("MAX_SIMULATION_PLANS");
         }
         let execution_deadline = self.next_fee_deadline(self.attempts);

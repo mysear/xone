@@ -2,8 +2,8 @@
 use crate::{
     constant_product_bound::{Bound, Objective},
     cost_scoring::{
-        AdmissionEvaluator, Candidate, CandidateCost, CostEvaluator, CostOptimization, Scorer, SplitLeaders,
-        MAX_SPLIT_REFINEMENT_STARTS,
+        AdmissionEvaluator, Candidate, CandidateChecks, CandidateCost, CostEvaluator, CostOptimization,
+        Scorer, SplitLeaders, MAX_SPLIT_REFINEMENT_STARTS,
     },
     reserve_curve_bound::Quantity,
     search::{
@@ -1070,7 +1070,10 @@ pub fn optimize_with_costs(
             runtime: execution,
             refinement_until: None,
         },
-        &mut |allocation| evaluator(allocation).map(CandidateCost::from),
+        CandidateChecks {
+            evaluate: &mut |allocation| evaluator(allocation).map(CandidateCost::from),
+            max_plans: None,
+        },
     )
 }
 
@@ -1103,6 +1106,29 @@ pub fn optimize_with_candidate_checks(
     refinement: RefinementExecution<'_>,
     evaluator: &mut CostEvaluator<'_, ExactOutAllocation>,
 ) -> Result<CostOptimization<ExactOutOptimization>> {
+    optimize_with_budgeted_candidate_checks(
+        pools,
+        paths,
+        output,
+        max_input,
+        limits,
+        refinement,
+        CandidateChecks {
+            evaluate: evaluator,
+            max_plans: None,
+        },
+    )
+}
+
+pub fn optimize_with_budgeted_candidate_checks(
+    pools: &[Pool],
+    paths: &[ExactOutPathQuote],
+    output: &Amount,
+    max_input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    checks: CandidateChecks<'_, ExactOutAllocation>,
+) -> Result<CostOptimization<ExactOutOptimization>> {
     optimize_costed(
         pools,
         paths,
@@ -1113,7 +1139,7 @@ pub fn optimize_with_candidate_checks(
             runtime: refinement.execution,
             refinement_until: Some(refinement.refine_until),
         },
-        evaluator,
+        checks,
     )
 }
 
@@ -1149,9 +1175,9 @@ fn optimize_costed(
     max_input: &Amount,
     limits: OptimizationLimits,
     execution: AllocationExecution<'_>,
-    evaluator: &mut CostEvaluator<'_, ExactOutAllocation>,
+    checks: CandidateChecks<'_, ExactOutAllocation>,
 ) -> Result<CostOptimization<ExactOutOptimization>> {
-    let mut scorer = Scorer::new(evaluator);
+    let mut scorer = Scorer::new(checks);
     let mut optimized = optimize_inner(
         pools,
         paths,
@@ -1268,6 +1294,9 @@ fn optimize_inner<'a>(
         splits,
         paths.iter().filter(|path| is_fundable_full_probe(path)).count(),
     );
+    let seed_limit = solver.scorer.as_ref().map_or(seed_limit, |scorer| {
+        scorer.single_route_seed_limit(seed_limit, splits)
+    });
     let mut seed_limited = seed_limit < paths.len();
     let mut seeds = paths.iter().collect::<Vec<_>>();
     seeds.sort_by(|a, b| {

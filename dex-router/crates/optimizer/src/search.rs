@@ -4,8 +4,8 @@ use super::{
 };
 use crate::constant_product_bound::{self, Bound, Objective};
 use crate::cost_scoring::{
-    AdmissionEvaluator, Candidate, CandidateCost, CostEvaluator, CostOptimization, Scorer, SplitLeaders,
-    MAX_SPLIT_REFINEMENT_STARTS,
+    AdmissionEvaluator, Candidate, CandidateChecks, CandidateCost, CostEvaluator, CostOptimization,
+    Scorer, SplitLeaders, MAX_SPLIT_REFINEMENT_STARTS,
 };
 use crate::reserve_curve_bound::{Quantity, MAX_CURVES};
 use num_bigint::BigUint;
@@ -1703,7 +1703,10 @@ pub fn optimize_with_costs(
             runtime: execution,
             refinement_until: None,
         },
-        &mut |allocation| evaluator(allocation).map(CandidateCost::from),
+        CandidateChecks {
+            evaluate: &mut |allocation| evaluator(allocation).map(CandidateCost::from),
+            max_plans: None,
+        },
     )
 }
 
@@ -1728,6 +1731,27 @@ pub fn optimize_with_candidate_checks(
     refinement: RefinementExecution<'_>,
     evaluator: &mut CostEvaluator<'_, Allocation>,
 ) -> Result<CostOptimization<OptimizationResult>> {
+    optimize_with_budgeted_candidate_checks(
+        pools,
+        paths,
+        input,
+        limits,
+        refinement,
+        CandidateChecks {
+            evaluate: evaluator,
+            max_plans: None,
+        },
+    )
+}
+
+pub fn optimize_with_budgeted_candidate_checks(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    checks: CandidateChecks<'_, Allocation>,
+) -> Result<CostOptimization<OptimizationResult>> {
     optimize_costed(
         pools,
         paths,
@@ -1737,7 +1761,7 @@ pub fn optimize_with_candidate_checks(
             runtime: refinement.execution,
             refinement_until: Some(refinement.refine_until),
         },
-        evaluator,
+        checks,
     )
 }
 
@@ -1771,9 +1795,9 @@ fn optimize_costed(
     input: &Amount,
     limits: OptimizationLimits,
     execution: AllocationExecution<'_>,
-    evaluator: &mut CostEvaluator<'_, Allocation>,
+    checks: CandidateChecks<'_, Allocation>,
 ) -> Result<CostOptimization<OptimizationResult>> {
-    let mut scorer = Scorer::new(evaluator);
+    let mut scorer = Scorer::new(checks);
     let mut optimized = optimize_inner(
         pools,
         paths,
@@ -1877,6 +1901,9 @@ fn optimize_inner<'a>(
         splits,
         paths.iter().filter(|path| path.amount_in == *input).count(),
     );
+    let seed_limit = solver.scorer.as_ref().map_or(seed_limit, |scorer| {
+        scorer.single_route_seed_limit(seed_limit, splits)
+    });
     let mut seed_limited = seed_limit < paths.len();
     let mut single_routes = solver.single_route_order(seed_limit).into_iter();
     let seeded = (|| {
