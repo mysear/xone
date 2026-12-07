@@ -1018,8 +1018,9 @@ impl OrderedComparison {
     fn with_pending(mut self, pending: Self) -> Self {
         self.pending_count = pending.comparable_count;
         self.gross_fallback = pending.ranked;
-        self.gross_fallback
-            .truncate(MAX_VERIFIED_ORDERED_FALLBACKS.saturating_sub(self.ranked.len()));
+        retain_fee_and_gross_candidates(
+            &mut self.ranked, &mut self.gross_fallback, MAX_VERIFIED_ORDERED_FALLBACKS,
+        );
         self
     }
 
@@ -1031,6 +1032,21 @@ impl OrderedComparison {
         self.comparable_count > self.ranked.len() + 1
             || self.pending_count > self.gross_fallback.len()
     }
+}
+
+pub(super) fn gross_fallback_slots(limit: usize, fee_ranked: usize, has_unpriced: bool) -> usize {
+    if has_unpriced && limit > 0 {
+        limit.saturating_sub(fee_ranked).max(1)
+    } else {
+        0
+    }
+}
+
+fn retain_fee_and_gross_candidates<T>(fee_ranked: &mut Vec<T>, gross: &mut Vec<T>, limit: usize) {
+    gross.truncate(gross_fallback_slots(limit, fee_ranked.len(), !gross.is_empty()));
+    // Replace the lowest ranked fee candidate only once an actual gross
+    // fallback is available for independent verification.
+    fee_ranked.truncate(limit - gross.len());
 }
 
 pub(super) struct GrossOrderedCandidates<A> {
@@ -1120,6 +1136,11 @@ pub(super) struct SharedComparisonResult {
 }
 
 impl SharedComparisonResult {
+    pub(super) fn retain_gross_fallbacks(&mut self, gross: Vec<PreferredShared>, limit: usize) {
+        self.gross_fallback = gross;
+        retain_fee_and_gross_candidates(&mut self.ranked, &mut self.gross_fallback, limit);
+    }
+
     /// `None` is the ordered allocation. Ties preserve its priority.
     pub(super) fn verification_preference(&self) -> Vec<Option<&PreferredShared>> {
         let ordered_rank = self.ranked.partition_point(|candidate| candidate.outranks_ordered);
@@ -2688,6 +2709,28 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(order, ["best", "ordered", "lower", "valuation"]);
         }
+    }
+
+    #[test]
+    fn gross_fallback_reserves_one_slot_only_when_a_candidate_is_ready() {
+        for limit in [MAX_VERIFIED_ORDERED_FALLBACKS, crate::quote_verification::MAX_VERIFIED_SHARED_EXECUTIONS] {
+            assert_eq!(gross_fallback_slots(limit, limit, true), 1);
+            assert_eq!(gross_fallback_slots(limit, limit, false), 0);
+            let mut fee_ranked = (1..=limit).collect::<Vec<_>>();
+            let mut gross = Vec::new();
+            retain_fee_and_gross_candidates(&mut fee_ranked, &mut gross, limit);
+            assert_eq!(fee_ranked.len(), limit);
+
+            gross.extend([limit + 1, limit + 2]);
+            retain_fee_and_gross_candidates(&mut fee_ranked, &mut gross, limit);
+            assert_eq!(fee_ranked, (1..limit).collect::<Vec<_>>());
+            assert_eq!(gross, [limit + 1]);
+        }
+        let mut fee_ranked = vec!["first"];
+        let mut gross = vec!["alternative", "second alternative", "lower"];
+        retain_fee_and_gross_candidates(&mut fee_ranked, &mut gross, 3);
+        assert_eq!(fee_ranked, ["first"]);
+        assert_eq!(gross, ["alternative", "second alternative"]);
     }
 
     #[test]

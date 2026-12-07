@@ -393,27 +393,30 @@ impl Api {
         }
         let needs_gross_comparison = response["quality"]["costRanking"]["costAdjustmentApplied"] == false
             && (comparison.ranked.is_empty() || comparison.valuation_incomplete);
-        let remaining_shared = MAX_VERIFIED_SHARED_EXECUTIONS.saturating_sub(comparison.ranked.len());
-        let can_try_unpriced = remaining_shared > 0 && !comparison.unpriced.is_empty();
-        comparison.gross_fallback_limit_hit = supports_shared && !needs_gross_comparison
-            && remaining_shared == 0 && !comparison.unpriced.is_empty();
-        if supports_shared && (needs_gross_comparison || can_try_unpriced) {
+        let gross_fallback_slots = candidate_costs::gross_fallback_slots(
+            MAX_VERIFIED_SHARED_EXECUTIONS, comparison.ranked.len(), !comparison.unpriced.is_empty(),
+        );
+        if supports_shared && (needs_gross_comparison || gross_fallback_slots > 0) {
             let candidate_backend = backend.clone();
             let candidate_basis = selected.clone();
             let config = self.config.clone();
             let cutoff = state_policy::candidate_refinement_cutoff(deadline);
             let rejected = comparison.rejected.clone();
             let unpriced = comparison.unpriced.clone();
+            let priced: std::collections::BTreeSet<_> = comparison.ranked.iter()
+                .filter_map(|candidate| candidate.candidate_hash().as_str().map(str::to_owned))
+                .collect();
             let limit = if needs_gross_comparison {
                 MAX_VERIFIED_SHARED_EXECUTIONS
             } else {
-                remaining_shared
+                gross_fallback_slots
             };
             let (bound, completed) = std::sync::mpsc::sync_channel(limit);
             let search = tokio::task::spawn_blocking(move || {
                 candidate_costs::rank_gross_shared_executions(
                     &config, &candidate_backend, &candidate_basis, cutoff, limit,
-                    |hash| !rejected.contains(hash) && (needs_gross_comparison || unpriced.contains(hash)),
+                    |hash| !rejected.contains(hash)
+                        && (needs_gross_comparison || unpriced.contains(hash) && !priced.contains(hash)),
                     |candidate| bound.try_send(candidate).is_ok(),
                 )
             });
@@ -425,7 +428,7 @@ impl Api {
                 comparison.ranked = ranked;
                 comparison.comparable_count = comparable;
             } else {
-                comparison.gross_fallback = ranked;
+                comparison.retain_gross_fallbacks(ranked, MAX_VERIFIED_SHARED_EXECUTIONS);
                 comparison.comparable_count += comparable;
             }
         }
