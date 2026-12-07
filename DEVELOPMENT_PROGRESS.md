@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- 普通 V2 完整模型的单路、顺序拆单和共享步骤在独立执行中按实际顺序复算每次 Swap/Sync，区分本次付款与先前未同步的余额。使用执行块时间复算最终储备、代币余额、时间戳和累计价格，并与实际状态逐池核对。顺序拆单还逐腿对账。报价策略更新为 `/165`，未同步余额及累计价格回归待统一执行。补齐 Curve、Orca、Raydium CLMM 和 Infinity Bin 独立向量的遍历预算模块引用。 [V2 成交复算](dex-router/crates/simulation/src/evm_fixture/v2_projection.rs) · [执行后状态](dex-router/crates/simulation/src/evm_fixture.rs)
+
 - Solana 当前 Yellowstone 来源确认回放窗口已过期时，先用已提交 Bank 的同一游标尝试其他来源。备用回放仍须核对父槽、块哈希和完整父账户状态。可用来源都无法接续时才从当前合格 Bank 恢复并登记缺口。补充备用回放完整和主备窗口都过期的普通服务回归，功能测试待统一执行。 [回放调度](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [主备回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
 
 - 混合 V2/V3 路线的独立执行逐跳复算 V2 成交金额，并核对原 Pair 在对应 Swap 前发出的同池 Sync 储备。拆单后腿沿用前腿储备，ExactOut 按原 Router 的向上取整规则复核所需输入。补充原版 Pair 连续成交、错误或缺失 Sync 和固定输出差分用例，报价策略更新为 `/164`，功能测试待统一执行。 [逐跳复核](dex-router/crates/simulation/src/evm_fixture/v3_swap.rs)

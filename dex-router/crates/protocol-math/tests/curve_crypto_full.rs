@@ -1,4 +1,8 @@
 #[allow(dead_code)]
+#[path = "../src/work_budget.rs"]
+mod work_budget;
+
+#[allow(dead_code)]
 #[path = "../src/curve_crypto.rs"]
 mod curve_crypto;
 #[allow(dead_code)]

@@ -1,5 +1,9 @@
 use xone_protocol_math::infinity_bin;
 #[allow(dead_code)]
+#[path = "../src/work_budget.rs"]
+mod work_budget;
+
+#[allow(dead_code)]
 #[path = "../src/infinity_bin_multi.rs"]
 mod infinity_bin_multi;
 use infinity_bin_multi::*;

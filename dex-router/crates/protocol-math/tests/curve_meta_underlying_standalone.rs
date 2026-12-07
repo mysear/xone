@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+#[allow(dead_code)]
+#[path = "../src/work_budget.rs"]
+mod work_budget;
+
 use num_bigint::BigUint;
 use num_traits::Zero;
 

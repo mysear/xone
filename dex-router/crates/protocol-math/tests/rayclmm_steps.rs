@@ -1,5 +1,9 @@
 //! Original pinned compute_swap semantics, including its wide amount0 fallback.
 #[allow(dead_code)]
+#[path = "../src/work_budget.rs"]
+mod work_budget;
+
+#[allow(dead_code)]
 #[path = "../src/raydium_clmm.rs"]
 mod raydium_clmm;
 pub use xone_protocol_math::Swap;

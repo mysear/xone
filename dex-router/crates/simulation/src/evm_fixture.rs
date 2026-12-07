@@ -3,6 +3,7 @@
 mod approval;
 mod singleton;
 mod trident;
+mod v2_projection;
 mod v3_swap;
 pub use v3_swap::{MIXED_V2_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION};
 pub(crate) use v3_swap::{simulate_concentrated_swap, ConcentratedSwap};
@@ -35,10 +36,10 @@ use xone_execution_plan::{
     validate_bound_exact_out_execution, validate_bound_execution, BoundEvmExactOutExecution,
     BoundEvmExecution, Context, ExecutorIdentity, Transaction,
 };
-pub const SIMULATOR_VERSION: &str = "provided-local-state/shanghai-v1";
-pub const ATOMIC_V2_CANCUN_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-cancun-v1";
-pub const ATOMIC_V2_PRAGUE_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-prague-v1";
-pub const ATOMIC_V2_OSAKA_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-osaka-v1";
+pub const SIMULATOR_VERSION: &str = "provided-local-state/shanghai-v2";
+pub const ATOMIC_V2_CANCUN_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-cancun-v2";
+pub const ATOMIC_V2_PRAGUE_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-prague-v2";
+pub const ATOMIC_V2_OSAKA_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-osaka-v2";
 pub const HISTORY_STORAGE_ADDRESS: &str = "0x0000f90827f1c53a10cb7a02335b175320002935";
 const HISTORY_STORAGE_CODE: &str = "0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500";
 const ETHEREUM_MAINNET_GENESIS: &str = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3";
@@ -1284,41 +1285,60 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// These observations read only the overlay produced by the actual swap.
-    /// They carry no new bank/source identity and do not use mathematical outputs.
-    fn complete_poststate(&mut self, image: Arc<core::StateImage>, pool: &Pool) -> Result<()> {
-        self.probe(
+    /// Observe the actual overlay and reconcile it with the replayed V2 state.
+    fn complete_poststate(
+        &mut self,
+        image: Arc<core::StateImage>,
+        pool: &Pool,
+        expected: Option<&Pool>,
+    ) -> Result<bool> {
+        let reserves = self.probe(
             image.clone(),
             &pool.pool_id,
             calldata("getReserves()", &[]),
             "pair_reserves_after",
             96,
         )?;
-        self.balance(
+        let balance0 = self.balance(
             image.clone(),
             &pool.token0,
             &pool.pool_id,
             "pair_balance0_after",
         )?;
-        self.balance(
+        let balance1 = self.balance(
             image.clone(),
             &pool.token1,
             &pool.pool_id,
             "pair_balance1_after",
         )?;
-        for (signature, phase) in [
-            ("price0CumulativeLast()", "pair_price0_cumulative_after"),
-            ("price1CumulativeLast()", "pair_price1_cumulative_after"),
-        ] {
-            self.probe(
-                image.clone(),
-                &pool.pool_id,
-                calldata(signature, &[]),
-                phase,
-                32,
-            )?;
-        }
-        self.pair_lock(image, &pool.pool_id, "pair_lock_after")
+        let cumulative0 = self.probe(
+            image.clone(),
+            &pool.pool_id,
+            calldata("price0CumulativeLast()", &[]),
+            "pair_price0_cumulative_after",
+            32,
+        )?;
+        let cumulative1 = self.probe(
+            image.clone(),
+            &pool.pool_id,
+            calldata("price1CumulativeLast()", &[]),
+            "pair_price1_cumulative_after",
+            32,
+        )?;
+        self.pair_lock(image, &pool.pool_id, "pair_lock_after")?;
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let Some(state) = expected.v2.as_ref().and_then(|v2| v2.swap.as_ref()) else {
+            return Ok(false);
+        };
+        Ok(U256::from_be_slice(&reserves[..32]) == amount(&expected.reserve0)?
+            && U256::from_be_slice(&reserves[32..64]) == amount(&expected.reserve1)?
+            && U256::from_be_slice(&reserves[64..]) == U256::from(state.block_timestamp_last)
+            && balance0 == amount(&state.raw_balance0)?
+            && balance1 == amount(&state.raw_balance1)?
+            && U256::from_be_slice(&cumulative0) == amount(&state.price0_cumulative_last)?
+            && U256::from_be_slice(&cumulative1) == amount(&state.price1_cumulative_last)?)
     }
 
     fn tx_caller(&self, image: &core::StateImage) -> Result<(Address, u64)> {
@@ -2054,6 +2074,23 @@ impl BoundSource<'_> {
             _ => None,
         }
     }
+
+    fn v2_paths(&self) -> (&[String], &[Vec<String>], bool) {
+        match self {
+            Self::ExactIn(b, _) => (&b.touched_pool_ids, &[], false),
+            Self::ExactOut(b, _) => (&b.touched_pool_ids, &[], true),
+            Self::SharedSuffix(b, _) => {
+                (&[], &b.step_pools, matches!(b.basis_plan, SplitPlan::ExactOut(_)))
+            }
+            Self::SharedPrefix(b, _) => {
+                (&[], &b.step_pools, matches!(b.basis_plan, SplitPlan::ExactOut(_)))
+            }
+            Self::SharedDag(b, _) => {
+                (&[], &b.step_pools, matches!(b.basis_plan, SplitPlan::ExactOut(_)))
+            }
+            Self::Split(b, _, _, _) => (&[], &b.leg_pools, matches!(b.plan, SplitPlan::ExactOut(_))),
+        }
+    }
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_execution(
@@ -2516,9 +2553,29 @@ pub(crate) fn simulate_execution(
         &context.recipient,
         "recipient_buy_after",
     )?;
+    let complete = touched_pools
+        .iter()
+        .all(|pool| pool.protocol == xone_domain::v2_swap::PROFILE);
+    let expected_post = if complete && matches!(actual.result, ExecutionResult::Success { .. }) {
+        let (direct, legs, exact_out) = source.v2_paths();
+        v2_projection::replay(
+            &touched_pools,
+            actual.result.logs(),
+            direct.iter().chain(legs.iter().flatten()),
+            exact_out,
+            swap_env.timestamp,
+            &runner.control,
+        )?
+    } else {
+        None
+    };
+    let mut matches_post_state = !complete || expected_post.is_some();
     for pool in &touched_pools {
         if pool.protocol == xone_domain::v2_swap::PROFILE {
-            runner.complete_poststate(post.clone(), pool)?;
+            let expected = expected_post
+                .as_ref()
+                .and_then(|states| states.get(&pool.pool_id));
+            matches_post_state &= runner.complete_poststate(post.clone(), pool, expected)?;
         }
     }
     if sell_after > sell_before || buy_after < buy_before {
@@ -2612,8 +2669,11 @@ pub(crate) fn simulate_execution(
             )
         }
     };
+    matches_plan &= matches_post_state;
     let op_split = op.is_some() && matches!(source, BoundSource::Split(..));
-    if let (true, true, BoundSource::Split(b, executor, _, _)) = (op_split, matches_plan, source) {
+    if let (true, true, BoundSource::Split(b, executor, _, _)) =
+        (op_split || complete, matches_plan, source)
+    {
         let router = &executor.router.target;
         matches_plan = returned.is_empty() && match &b.plan {
             SplitPlan::ExactIn(plan) => ordered_v2_swap_logs_match(

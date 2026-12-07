@@ -1,4 +1,8 @@
 //! Numerical vectors are copied from the pinned original math/swap_math.rs tests.
+#[allow(dead_code)]
+#[path = "../src/work_budget.rs"]
+mod work_budget;
+
 pub use xone_protocol_math::orca_adaptive_online;
 #[allow(dead_code)]
 #[path = "../src/orca.rs"]

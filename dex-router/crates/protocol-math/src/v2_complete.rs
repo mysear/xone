@@ -191,6 +191,24 @@ pub fn quote_transition(
     )
 }
 pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result<Swap> {
+    quote_exact_in_with_clock(pool, input, zero_for_one, None)
+}
+
+pub fn quote_exact_in_at(
+    pool: &Pool,
+    input: &Amount,
+    zero_for_one: bool,
+    execution_timestamp: u64,
+) -> Result<Swap> {
+    quote_exact_in_with_clock(pool, input, zero_for_one, Some(execution_timestamp))
+}
+
+fn quote_exact_in_with_clock(
+    pool: &Pool,
+    input: &Amount,
+    zero_for_one: bool,
+    execution_timestamp: Option<u64>,
+) -> Result<Swap> {
     pool.validate()?;
     if pool.protocol != PROFILE {
         return Err(err("V2_SWAP_PROFILE_MISMATCH"));
@@ -205,7 +223,7 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result
         source,
         input,
         zero_for_one,
-        source.bank_unix_timestamp,
+        execution_timestamp.unwrap_or(source.bank_unix_timestamp),
     )?;
     let output = if zero_for_one {
         t.amount1_out

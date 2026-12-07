@@ -291,7 +291,7 @@ pub(crate) fn simulate_concentrated_swap(
         }?
         .ok_or_else(invalid_settlement)?;
         matches_amounts
-            && check_pool_projections(pools, actual.result.logs(), exact_out, &runner.control)?
+            && check_pool_projections(pools, actual.result.logs(), exact_out, env.timestamp, &runner.control)?
     } else {
         if !spent.is_zero() || !bought.is_zero() {
             return Err(invalid_settlement());
@@ -383,11 +383,11 @@ fn check_pool_projections(
     pools: &[Pool],
     logs: &[Log],
     exact_out: bool,
+    timestamp: u64,
     control: &core::ExecutionControl,
 ) -> Result<bool> {
     let v3_swap_topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
-    let v2_swap_topic = keccak256("Swap(address,uint256,uint256,uint256,uint256,address)");
-    let v2_sync_topic = keccak256("Sync(uint112,uint112)");
+    let v2_swap_topic = v2_projection::swap_topic();
     let mut updated = BTreeMap::<String, Pool>::new();
     for (index, log) in logs.iter().enumerate() {
         let topic = log.data.topics().first();
@@ -403,40 +403,30 @@ fn check_pool_projections(
         else {
             return Ok(false);
         };
+        if !v3 {
+            let sync = index.checked_sub(1).and_then(|previous| logs.get(previous));
+            let Some(next) = v2_projection::project(pool, log, sync, exact_out, timestamp)? else {
+                return Ok(false);
+            };
+            updated.insert(pool_id, next);
+            continue;
+        }
         let data = log.data.data.as_ref();
-        if data.len() != if v3 { 160 } else { 128 } {
+        if data.len() != 160 {
             return Ok(false);
         }
         // Settlement has already checked the signs, pool and recipient.
         let word = |offset| U256::from_be_slice(&data[offset..offset + 32]);
-        let zero_for_one = if v3 {
-            data[0] & 0x80 == 0
-        } else {
-            word(32).is_zero()
-        };
+        let zero_for_one = data[0] & 0x80 == 0;
         let input_offset = if zero_for_one { 0 } else { 32 };
         let output_offset = 32 - input_offset;
         let paid = as_amount(word(input_offset))?;
-        let received = as_amount(if v3 {
-            U256::ZERO.wrapping_sub(word(output_offset))
-        } else {
-            word(64 + output_offset)
-        })?;
+        let received = as_amount(U256::ZERO.wrapping_sub(word(output_offset)))?;
         let calculate = || {
-            use xone_protocol_math::{v2_complete, v3};
-            match (v3, exact_out) {
-                (true, true) => v3::quote_exact_out(pool, &received, zero_for_one),
-                (true, false) => v3::quote_exact_in(pool, &paid, zero_for_one),
-                (false, false) => v2_complete::quote_exact_in(pool, &paid, zero_for_one),
-                (false, true) => {
-                    let clock = pool
-                        .v2
-                        .as_ref()
-                        .and_then(|state| state.swap.as_ref())
-                        .ok_or_else(|| xone_domain::err("V2_SWAP_STATE_REQUIRED"))?
-                        .bank_unix_timestamp;
-                    v2_complete::quote_exact_out(pool, &received, zero_for_one, clock)
-                }
+            if exact_out {
+                xone_protocol_math::v3::quote_exact_out(pool, &received, zero_for_one)
+            } else {
+                xone_protocol_math::v3::quote_exact_in(pool, &paid, zero_for_one)
             }
         };
         let projection = if let Some(deadline) = control.deadline {
@@ -448,35 +438,18 @@ fn check_pool_projections(
         let Ok(projection) = projection else {
             return Ok(false);
         };
-        if projection.consumed_in != paid || projection.amount_out != received {
+        let Some(state) = projection.next_pool.v3.as_ref() else {
             return Ok(false);
-        }
-        if v3 {
-            let Some(state) = projection.next_pool.v3.as_ref() else {
-                return Ok(false);
-            };
-            let mut tick = [if state.tick < 0 { 0xff } else { 0 }; 32];
-            tick[28..].copy_from_slice(&state.tick.to_be_bytes());
-            if word(64) != amount(&state.sqrt_price_x96)?
-                || word(96) != amount(&state.liquidity)?
-                || data[128..] != tick
-            {
-                return Ok(false);
-            }
-        } else {
-            // Original Pair.swap emits Sync from _update immediately before Swap.
-            let Some(sync) = index.checked_sub(1).and_then(|previous| logs.get(previous)) else {
-                return Ok(false);
-            };
-            let reserves = sync.data.data.as_ref();
-            if sync.address != log.address
-                || sync.data.topics() != [v2_sync_topic]
-                || reserves.len() != 64
-                || U256::from_be_slice(&reserves[..32]) != amount(&projection.next_pool.reserve0)?
-                || U256::from_be_slice(&reserves[32..]) != amount(&projection.next_pool.reserve1)?
-            {
-                return Ok(false);
-            }
+        };
+        let mut tick = [if state.tick < 0 { 0xff } else { 0 }; 32];
+        tick[28..].copy_from_slice(&state.tick.to_be_bytes());
+        if projection.consumed_in != paid
+            || projection.amount_out != received
+            || word(64) != amount(&state.sqrt_price_x96)?
+            || word(96) != amount(&state.liquidity)?
+            || data[128..] != tick
+        {
+            return Ok(false);
         }
         // Splits can touch a pool again in a later leg.
         updated.insert(pool_id, projection.next_pool);
@@ -732,13 +705,37 @@ mod tests {
         let first_sync = logs[logs.len() - 2].clone();
         logs.extend(read_logs(second));
         let control = core::ExecutionControl::default();
+        let timestamp = second["execution_timestamp"].as_u64().unwrap();
         let pools = std::slice::from_ref(&pool);
-        assert!(check_pool_projections(pools, &logs, false, &control).unwrap());
+        assert!(check_pool_projections(pools, &logs, false, timestamp, &control).unwrap());
         let second_sync_index = logs.len() - 2;
         logs[second_sync_index] = first_sync;
-        assert!(!check_pool_projections(pools, &logs, false, &control).unwrap());
+        assert!(!check_pool_projections(pools, &logs, false, timestamp, &control).unwrap());
         logs.remove(second_sync_index);
-        assert!(!check_pool_projections(pools, &logs, false, &control).unwrap());
+        assert!(!check_pool_projections(pools, &logs, false, timestamp, &control).unwrap());
+
+        let donated = load_case("donate-both-0-to-1");
+        let start: Pool = serde_json::from_value(donated["pool"].clone()).unwrap();
+        let expected: Pool =
+            serde_json::from_value(donated["expected"]["pool_after"].clone()).unwrap();
+        let replayed = v2_projection::replay(
+            &[&start],
+            &read_logs(donated),
+            std::iter::once(&start.pool_id),
+            false,
+            donated["execution_timestamp"].as_u64().unwrap(),
+            &control,
+        )
+        .unwrap()
+        .unwrap();
+        let post = &replayed[&start.pool_id];
+        assert_eq!(post.reserve0, expected.reserve0);
+        assert_eq!(post.reserve1, expected.reserve1);
+        let projected = post.v2.as_ref().unwrap().swap.as_ref().unwrap();
+        let observed = expected.v2.as_ref().unwrap().swap.as_ref().unwrap();
+        assert_eq!(projected.block_timestamp_last, observed.block_timestamp_last);
+        assert_eq!(projected.price0_cumulative_last, observed.price0_cumulative_last);
+        assert_eq!(projected.price1_cumulative_last, observed.price1_cumulative_last);
     }
 
     #[test]
@@ -781,7 +778,8 @@ mod tests {
             encode(&words).into(),
         );
         let control = core::ExecutionControl::default();
-        assert!(check_pool_projections(&pools, &[sync, swap], true, &control).unwrap());
+        let timestamp = post.v2.as_ref().unwrap().swap.as_ref().unwrap().bank_unix_timestamp;
+        assert!(check_pool_projections(&pools, &[sync, swap], true, timestamp, &control).unwrap());
     }
 
     #[test]
@@ -823,11 +821,11 @@ mod tests {
             let (second, _) = make_step(&after_first, exact_out);
             let pools = std::slice::from_ref(&pool);
             assert!(
-                check_pool_projections(pools, &[first.clone(), second], exact_out, &control)
+                check_pool_projections(pools, &[first.clone(), second], exact_out, 0, &control)
                     .unwrap()
             );
             assert!(
-                !check_pool_projections(pools, &[first.clone(), first], exact_out, &control)
+                !check_pool_projections(pools, &[first.clone(), first], exact_out, 0, &control)
                     .unwrap()
             );
         }
