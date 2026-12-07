@@ -382,8 +382,18 @@ pub struct HistoryArchiveReceipt {
 }
 
 impl HistoryArchiveReceipt {
+    const MAX_STORED_BYTES: usize = 16 << 10;
+
+    fn encode_stored(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(|_| err("HISTORY_ENCODING"))?;
+        if bytes.len() > Self::MAX_STORED_BYTES {
+            return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+        }
+        Ok(bytes)
+    }
+
     fn decode_stored(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > 16 << 10 {
+        if bytes.len() > Self::MAX_STORED_BYTES {
             return Err(err("HISTORY_CORRUPT"));
         }
         serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))
@@ -1609,7 +1619,7 @@ impl HistoryQueue {
                 manifest.from, manifest.to
             );
             let key = format!("{ARCHIVE_PREFIX}{suffix}");
-            let bytes = serde_json::to_vec(&page.receipt).map_err(|_| err("HISTORY_ENCODING"))?;
+            let bytes = page.receipt.encode_stored()?;
             let already_archived = if let Some(row) = db
                 .db
                 .get_pinned(key.as_bytes())
@@ -1911,7 +1921,7 @@ impl HistoryQueue {
         if receipt.manifest != page.manifest {
             return Err(err("HISTORY_ARCHIVE_IDENTITY"));
         }
-        let bytes = serde_json::to_vec(receipt).map_err(|_| err("HISTORY_ENCODING"))?;
+        let bytes = receipt.encode_stored()?;
         let key = format!("{PAGE_PREFIX}{}", page.suffix);
         let receipt_key = format!("{ARCHIVE_PREFIX}{}", page.suffix);
         let mut db = self.lock()?;
