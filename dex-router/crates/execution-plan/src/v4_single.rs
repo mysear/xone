@@ -25,15 +25,7 @@ pub struct BoundV4Swap {
 }
 
 pub const INFINITY_CL: &str = "pancake-infinity-cl-advanced";
-pub const INFINITY_BIN: &str = "pancake-infinity-bin";
-pub(crate) const MAX_EXECUTION_AMOUNT: u128 = i128::MAX as u128;
-
-pub(crate) fn uses_signed_deltas(edges: &[Edge]) -> bool {
-    matches!(
-        edges,
-        [edge] if matches!(edge.protocol.as_str(), "uniswap-v4-advanced" | INFINITY_CL | INFINITY_BIN)
-    )
-}
+pub const INFINITY_BIN: &str = xone_domain::infinity_bin::PROFILE;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundInfinityVault {
@@ -205,12 +197,8 @@ fn bind(
         return Err(err("V4_SINGLE_OWNER_ALIAS"));
     }
     code_hash(executor.code_sha256)?;
-    if [input, output]
-        .iter()
-        .any(|a| !(1..=127).contains(&a.0.bits()))
-    {
-        return Err(err("V4_SINGLE_AMOUNT_RANGE"));
-    }
+    xone_routing::validate_singleton_execution_amount(input)?;
+    xone_routing::validate_singleton_execution_amount(output)?;
     let address_word = |value: &str| -> Result<[u8; 32]> {
         let mut word = [0; 32];
         word[12..].copy_from_slice(&address(value)?);

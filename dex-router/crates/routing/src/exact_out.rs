@@ -2,7 +2,8 @@
 use crate::{Budget, Edge, Funds, Graph, SearchExecution};
 use crate::{
     has_singleton_cl, refine_singleton_capacity, singleton_capacity_limited, singleton_probe_error,
-    SingletonCapacityProbe,
+    uses_singleton_signed_execution, validate_singleton_execution_amount, SingletonCapacityProbe,
+    SINGLETON_EXECUTION_AMOUNT_RANGE,
 };
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V54";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V55";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -1220,13 +1221,21 @@ fn search_candidates_inner(
         crate::balanced_split_probes(&interior_targets, output).collect::<Vec<_>>();
     let chain = Some(graph.chain_key.as_str());
     let repricing_limit_hit = Cell::new(false);
-    let probe_path = |edges: &[Edge], amount: &Amount| {
+    let probe_path = |edges: &[Edge], amount: &Amount, signed: bool| -> Result<ExactOutPathQuote> {
+        if signed {
+            validate_singleton_execution_amount(amount)?;
+        }
         let result = replay_exact_out(Cow::Borrowed(&state), chain, &excluded, edges, amount, funds)
             .map(|(quote, _)| quote);
         if matches!(&result, Err(error) if error.0 == SHARED_CURVE_REPRICING_LIMIT) {
             repricing_limit_hit.set(true);
         }
-        result
+        let quote = result?;
+        if signed {
+            validate_singleton_execution_amount(&quote.amount_in)?;
+            validate_singleton_execution_amount(&quote.amount_out)?;
+        }
+        Ok(quote)
     };
     let mut queue = VecDeque::from([(buy.to_owned(), Vec::<Edge>::new(), vec![buy.to_owned()], false)]);
     let mut next_tokens = Vec::new();
@@ -1247,6 +1256,7 @@ fn search_candidates_inner(
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut pool_limit_hit = false;
     let mut full_quote_over_input_limit = false;
+    let mut signed_limit_hit = false;
     let mut split_rate_budget = crate::SplitRateProbeBudget::default();
     let mut hop_group = 0;
     let mut continuation_counts = BTreeMap::new();
@@ -1371,12 +1381,20 @@ fn search_candidates_inner(
                     expansions += 1;
                 }
                 evaluations += 1;
-                let singleton = split_parts > 1 && has_singleton_cl(&next_edges);
+                let signed = from == sell
+                    && funds.is_some()
+                    && uses_singleton_signed_execution(&next_edges);
+                let mut singleton = split_parts > 1 && has_singleton_cl(&next_edges);
+                let probe = |amount: &Amount| probe_path(&next_edges, amount, signed);
                 let mut singleton_limit: Option<&Amount> = None;
-                let full = match probe_path(&next_edges, output) {
+                let full = match probe(output) {
                     Ok(quote) => Some(quote),
                     Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => continue,
                     Err(error) => {
+                        if error.0 == SINGLETON_EXECUTION_AMOUNT_RANGE {
+                            signed_limit_hit = true;
+                            singleton |= split_parts > 1;
+                        }
                         if singleton && singleton_capacity_limited(&error) {
                             singleton_limit = Some(output);
                         }
@@ -1416,7 +1434,7 @@ fn search_candidates_inner(
                             break;
                         }
                         evaluations += 1;
-                        let quote = || probe_path(&next_edges, target);
+                        let quote = || probe(target);
                         let result = if full_is_usable {
                             split_rate_budget.probe(quote)
                         } else {
@@ -1458,7 +1476,7 @@ fn search_candidates_inner(
                         if !full_is_usable {
                             if singleton && from == sell {
                                 let upper = singleton_limit.unwrap_or(output);
-                                let refined = refine_singleton_capacity(target, upper, |probe| {
+                                let refined = refine_singleton_capacity(target, upper, |amount| {
                                     if evaluations >= budget.max_expansions {
                                         exhausted = true;
                                         return Ok(SingletonCapacityProbe::Stop);
@@ -1469,7 +1487,7 @@ fn search_candidates_inner(
                                     }
                                     execution.check_deadline()?;
                                     evaluations += 1;
-                                    Ok(match split_rate_budget.probe(|| probe_path(&next_edges, probe)) {
+                                    Ok(match split_rate_budget.probe(|| probe(amount)) {
                                         Ok(quote) if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) => {
                                             SingletonCapacityProbe::Filled(quote)
                                         }
@@ -1500,7 +1518,7 @@ fn search_candidates_inner(
                                 }
                                 execution.check_deadline()?;
                                 evaluations += 1;
-                                if let Ok(quote) = probe_path(&next_edges, larger) {
+                                if let Ok(quote) = probe(larger) {
                                     let smaller_has_better_rate = proposed.as_ref().is_some_and(|smaller| {
                                         compare_input_rates(smaller, &quote).is_lt()
                                     });
@@ -1532,7 +1550,7 @@ fn search_candidates_inner(
                             && !refinement_deadline_hit
                             && !proposed.as_ref().is_some_and(within_input_limit)
                     }) {
-                        let found = refine_singleton_capacity(&Amount::zero(), upper, |probe| {
+                        let found = refine_singleton_capacity(&Amount::zero(), upper, |amount| {
                             if evaluations >= budget.max_expansions {
                                 exhausted = true;
                                 return Ok(SingletonCapacityProbe::Stop);
@@ -1543,7 +1561,7 @@ fn search_candidates_inner(
                             }
                             execution.check_deadline()?;
                             evaluations += 1;
-                            Ok(match split_rate_budget.probe(|| probe_path(&next_edges, probe)) {
+                            Ok(match split_rate_budget.probe(|| probe(amount)) {
                                 Ok(quote) if within_input_limit(&quote) => {
                                     SingletonCapacityProbe::Filled(quote)
                                 }
@@ -1779,6 +1797,9 @@ fn search_candidates_inner(
         }
         if full_quote_over_input_limit {
             return Err(err("EXACT_OUT_MAX_INPUT"));
+        }
+        if signed_limit_hit {
+            return Err(err(SINGLETON_EXECUTION_AMOUNT_RANGE));
         }
     }
     let fundable = |candidate: &ExactOutPathQuote| {

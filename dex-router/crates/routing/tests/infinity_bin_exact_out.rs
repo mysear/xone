@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 use xone_domain::{Amount, Pool};
-use xone_routing::{exact_out::evaluate_path, Edge, Funds};
+use xone_routing::{exact_out, exact_out::evaluate_path, Budget, Edge, Funds, Graph, SearchExecution};
 fn corpus() -> Value {
     serde_json::from_slice(
         &std::fs::read(concat!(
@@ -30,6 +30,51 @@ fn funds() -> Funds<'static> {
         recipient: "0x000000000000000000000000000000000000beef",
     }
 }
+
+#[test]
+fn funded_candidate_search_checks_singleton_execution_amount_in_both_directions() {
+    let fixture = corpus();
+    let case = fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["passed"] == true)
+        .unwrap();
+    let pool: Pool = serde_json::from_value(case["pool"].clone()).unwrap();
+    let (sell, buy) = if case["zeroForOne"] == true {
+        (pool.token0.clone(), pool.token1.clone())
+    } else {
+        (pool.token1.clone(), pool.token0.clone())
+    };
+    let pools = [pool];
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        split_parts: 1,
+        max_hops: 1,
+        max_candidates: 2,
+        max_expansions: 32,
+    };
+    let execution = || SearchExecution {
+        max_pools_per_hop: None,
+        control: None,
+        funds: Some(funds()),
+    };
+    let amount_over_limit = Amount::checked((1u128 << 127).into()).unwrap();
+    let exact_in = |amount| {
+        xone_routing::search_bounded_with_funds(
+            &graph, &pools, &sell, &buy, amount, budget, execution(),
+        )
+    };
+    let exact_out = |amount| {
+        exact_out::search(&graph, &pools, &sell, &buy, amount, budget, execution())
+    };
+    let target = case["target"].as_str().unwrap().parse().unwrap();
+    assert_eq!(exact_out(&target).unwrap().candidates[0].amount_out, target);
+    let code = xone_routing::SINGLETON_EXECUTION_AMOUNT_RANGE;
+    assert!(matches!(exact_in(&amount_over_limit), Err(error) if error.0 == code));
+    assert!(matches!(exact_out(&amount_over_limit), Err(error) if error.0 == code));
+}
+
 #[test]
 fn bin_full_targets_replay_native_projection_and_fail_atomically() {
     for c in corpus()["cases"].as_array().unwrap() {

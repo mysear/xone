@@ -526,13 +526,12 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         context.slippage_bps,
     )?;
     if let [route] = allocation.routes.as_slice() {
-        if crate::v4_single::uses_signed_deltas(&route.edges) {
+        if xone_routing::uses_singleton_signed_execution(&route.edges) {
             // The executor and the pool manager settle signed 128-bit deltas.
             // Commit the executable cap before publishing the quote.
-            let cap = Amount::checked(crate::v4_single::MAX_EXECUTION_AMOUNT.into())?;
-            if allocation.required_input > cap || allocation.target_output > cap {
-                return Err(err("V4_SINGLE_AMOUNT_RANGE"));
-            }
+            xone_routing::validate_singleton_execution_amount(&allocation.required_input)?;
+            xone_routing::validate_singleton_execution_amount(&allocation.target_output)?;
+            let cap = Amount::checked(xone_routing::MAX_SINGLETON_EXECUTION_AMOUNT.into())?;
             maximum = maximum.min(cap);
         }
     }

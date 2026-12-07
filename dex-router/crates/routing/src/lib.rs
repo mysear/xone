@@ -28,6 +28,24 @@ pub struct Edge {
     pub to: String,
 }
 
+pub const MAX_SINGLETON_EXECUTION_AMOUNT: u128 = i128::MAX as u128;
+pub const SINGLETON_EXECUTION_AMOUNT_RANGE: &str = "V4_SINGLE_AMOUNT_RANGE";
+
+pub fn uses_singleton_signed_execution(edges: &[Edge]) -> bool {
+    matches!(
+        edges,
+        [edge] if matches!(edge.protocol.as_str(),
+            "uniswap-v4-advanced" | "pancake-infinity-cl-advanced" | xone_domain::infinity_bin::PROFILE)
+    )
+}
+
+pub fn validate_singleton_execution_amount(amount: &Amount) -> Result<()> {
+    if !(1..u64::from(i128::BITS)).contains(&amount.0.bits()) {
+        return Err(err(SINGLETON_EXECUTION_AMOUNT_RANGE));
+    }
+    Ok(())
+}
+
 fn can_pair_orca(first: &Edge, second: &Edge) -> bool {
     !second.orca_two_hop
         && first.from_token.is_none()
@@ -430,7 +448,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V29";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V30";
 pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
@@ -824,6 +842,14 @@ fn singleton_capacity_limited(error: &xone_domain::Error) -> bool {
             | "SINGLETON_PRICE_LIMIT_REACHED"
             | "SINGLETON_INPUT_INT256_RANGE"
             | "SINGLETON_OUTPUT_INT256_RANGE"
+            | "INFINITY_BIN_OUT_OF_LIQUIDITY"
+            | "INFINITY_BIN_PARTIAL_FILL"
+            | "INFINITY_BIN_STEP_BUDGET"
+            | "INFINITY_BIN_INT128_RANGE"
+            | "INFINITY_BIN_AMOUNT_WIDTH"
+            | "INFINITY_BIN_OUTPUT_WIDTH"
+            | "INFINITY_BIN_RESERVE_OVERFLOW"
+            | SINGLETON_EXECUTION_AMOUNT_RANGE
     )
 }
 
@@ -833,6 +859,7 @@ fn singleton_probe_error<T>(error: &xone_domain::Error) -> SingletonCapacityProb
     } else if matches!(
         error.0.as_str(),
         "INSUFFICIENT_OUTPUT" | "SINGLETON_HOOK_INPUT_TOO_SMALL" | "SINGLETON_HOOK_OUTPUT_TOO_SMALL"
+            | "INFINITY_BIN_ZERO_OUTPUT"
     ) {
         SingletonCapacityProbe::BelowMinimum
     } else {
@@ -1807,6 +1834,19 @@ fn search_candidates_inner(
     let probe_path = |path: &[Edge], amount: &Amount, funds: Option<Funds<'_>>| {
         replay_exact_in(Cow::Borrowed(&base), &blocked, path, amount, funds, None).map(|(output, _)| output)
     };
+    // Apply executor limits to complete routes. Prefixes are scored by their
+    // own pool math because their final execution template is still unknown.
+    let probe_terminal = |path: &[Edge], amount: &Amount| -> Result<Amount> {
+        let signed = funds.is_some() && uses_singleton_signed_execution(path);
+        if signed {
+            validate_singleton_execution_amount(amount)?;
+        }
+        let output = probe_path(path, amount, funds)?;
+        if signed {
+            validate_singleton_execution_amount(&output)?;
+        }
+        Ok(output)
+    };
     let can_continue_as_native_pair = |edges: &[Edge], token: &str| {
         can_finish_prefix_as_native_pair(edges)
             && (edges.len() + 1 < budget.max_hops
@@ -1835,6 +1875,7 @@ fn search_candidates_inner(
     let mut exhausted = false;
     let mut has_full_path = false;
     let mut refinement_deadline_hit = false;
+    let mut signed_limit_hit = false;
     // Split probes can share pool liquidity. Only a proven full order is
     // sufficient to hand off early from search to allocation.
     let cutoff_reached = |has_full_path| {
@@ -2031,7 +2072,7 @@ fn search_candidates_inner(
                 if e.to == buy {
                     let mut candidate = None;
                     let mut rate: Option<(Amount, Amount)> = None;
-                    let singleton = split_parts > 1 && has_singleton_cl(&next);
+                    let mut singleton = split_parts > 1 && has_singleton_cl(&next);
                     let mut singleton_limit: Option<&Amount> = None;
                     for probe_index in 0..probes.len() {
                         let amount = if probe_index == 0 || candidate.is_some() {
@@ -2049,7 +2090,7 @@ fn search_candidates_inner(
                             break;
                         }
                         evaluations += 1;
-                        let quote = || probe_path(&next, amount, funds);
+                        let quote = || probe_terminal(&next, amount);
                         let result = if candidate.is_some() {
                             split_rate_budget.probe(quote)
                         } else {
@@ -2091,7 +2132,7 @@ fn search_candidates_inner(
                                                 }
                                                 execution.check_deadline()?;
                                                 evaluations += 1;
-                                                Ok(match split_rate_budget.probe(|| probe_path(&next, probe, funds)) {
+                                                Ok(match split_rate_budget.probe(|| probe_terminal(&next, probe)) {
                                                     Ok(output) => SingletonCapacityProbe::Filled(output),
                                                     Err(error) => singleton_probe_error(&error),
                                                 })
@@ -2120,7 +2161,7 @@ fn search_candidates_inner(
                                             }
                                             execution.check_deadline()?;
                                             evaluations += 1;
-                                            if let Ok(output) = probe_path(&next, larger, funds) {
+                                            if let Ok(output) = probe_terminal(&next, larger) {
                                                 if rate.as_ref().is_none_or(|(old_output, old_input)| {
                                                     &output.0 * &old_input.0 > &old_output.0 * &larger.0
                                                 }) {
@@ -2135,6 +2176,10 @@ fn search_candidates_inner(
                                 }
                             }
                             Err(e) => {
+                                if e.0 == SINGLETON_EXECUTION_AMOUNT_RANGE {
+                                    signed_limit_hit = true;
+                                    singleton |= split_parts > 1;
+                                }
                                 if singleton && singleton_capacity_limited(&e) {
                                     singleton_limit = Some(singleton_limit.map_or(amount, |previous| previous.min(amount)));
                                 }
@@ -2162,6 +2207,7 @@ fn search_candidates_inner(
                                     "SINGLETON_PRICE_LIMIT_REACHED",
                                     "SINGLETON_INPUT_INT256_RANGE",
                                     "SINGLETON_OUTPUT_INT256_RANGE",
+                                    SINGLETON_EXECUTION_AMOUNT_RANGE,
                                     "INFINITY_BIN_OUT_OF_LIQUIDITY",
                                     "INFINITY_BIN_PARTIAL_FILL",
                                     "INFINITY_BIN_STEP_BUDGET",
@@ -2235,7 +2281,7 @@ fn search_candidates_inner(
                             }
                             execution.check_deadline()?;
                             evaluations += 1;
-                            Ok(match split_rate_budget.probe(|| probe_path(&next, probe, funds)) {
+                            Ok(match split_rate_budget.probe(|| probe_terminal(&next, probe)) {
                                 Ok(output) => SingletonCapacityProbe::Filled(output),
                                 Err(error) => singleton_probe_error(&error),
                             })
@@ -2434,6 +2480,9 @@ fn search_candidates_inner(
             || refinement_deadline_hit
         {
             return Err(err("BUDGET_EXHAUSTED"));
+        }
+        if signed_limit_hit {
+            return Err(err(SINGLETON_EXECUTION_AMOUNT_RANGE));
         }
     }
     found.sort_by(|a, b| {

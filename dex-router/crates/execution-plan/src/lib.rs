@@ -143,12 +143,10 @@ fn validate_plan(context: &Context, allocation: &Allocation, snapshot: &Snapshot
     }
     let mut minimum = minimum_output(&allocation.gross_buy_amount, context.slippage_bps)?;
     if let [route] = allocation.routes.as_slice() {
-        let signed_deltas = v4_single::uses_signed_deltas(&route.path.edges);
+        let signed_deltas = xone_routing::uses_singleton_signed_execution(&route.path.edges);
         if signed_deltas {
-            let cap = Amount::checked(v4_single::MAX_EXECUTION_AMOUNT.into())?;
-            if allocation.sell_amount > cap || allocation.gross_buy_amount > cap {
-                return Err(err("V4_SINGLE_AMOUNT_RANGE"));
-            }
+            xone_routing::validate_singleton_execution_amount(&allocation.sell_amount)?;
+            xone_routing::validate_singleton_execution_amount(&allocation.gross_buy_amount)?;
         }
         if signed_deltas
             || matches!(route.path.edges.as_slice(), [edge] if edge.protocol == curve_ng::PROFILE)
