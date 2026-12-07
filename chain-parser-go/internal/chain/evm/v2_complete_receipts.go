@@ -147,27 +147,25 @@ func verifyCompleteV2Liquidity(log Log, before, after pairReserves, burned *big.
 	if err != nil {
 		return err
 	}
-	for i := range after {
-		amount, err := wordUint(data[32*i:32*(i+1)], width)
+	var amounts pairReserves
+	for i := range amounts {
+		amounts[i], err = wordUint(data[32*i:32*(i+1)], width)
 		if err != nil {
 			return err
 		}
+	}
+	if burned == nil {
+		return domain.ValidateV2CompleteMintReserves(before, after, amounts)
+	}
+	for _, amount := range amounts {
 		if amount.Sign() == 0 {
 			return errors.New("V2_COMPLETE_LIQUIDITY_AMOUNTS")
 		}
-		if burned != nil {
-			// Burn uses live balances before transfer. Those can differ from
-			// the last Sync. Each balance is at least the withdrawn amount,
-			// and the original Pair multiplies it by burned LP with SafeMath.
-			if new(big.Int).Mul(amount, burned).BitLen() > 256 {
-				return errors.New("V2_COMPLETE_BURN_AMOUNT_OVERFLOW")
-			}
-			continue
-		}
-		// Mint reads the balances used by _update before it mints LP.
-		if amount.Cmp(after[i]) > 0 || (before[i] != nil &&
-			new(big.Int).Sub(after[i], before[i]).Cmp(amount) != 0) {
-			return errors.New("V2_COMPLETE_MINT_RESERVE_DELTA")
+		// Burn uses live balances before transfer. Those can differ from
+		// the last Sync. Each balance is at least the withdrawn amount,
+		// and the original Pair multiplies it by burned LP with SafeMath.
+		if new(big.Int).Mul(amount, burned).BitLen() > 256 {
+			return errors.New("V2_COMPLETE_BURN_AMOUNT_OVERFLOW")
 		}
 	}
 	return nil
@@ -190,32 +188,5 @@ func verifyCompleteV2Swap(log Log, before, after pairReserves) error {
 			return err
 		}
 	}
-	if (amounts[0].Sign() == 0 && amounts[1].Sign() == 0) || (amounts[2].Sign() == 0 && amounts[3].Sign() == 0) {
-		return errors.New("V2_COMPLETE_SWAP_AMOUNTS")
-	}
-	if before[0] == nil {
-		return nil
-	}
-	var adjusted pairReserves
-	for i := range adjusted {
-		left := new(big.Int).Sub(before[i], amounts[i+2])
-		if left.Sign() <= 0 {
-			return errors.New("V2_COMPLETE_SWAP_RESERVE_LIMIT")
-		}
-		in := new(big.Int).Sub(after[i], left)
-		if in.Sign() < 0 {
-			in.SetInt64(0)
-		}
-		if in.Cmp(amounts[i]) != 0 {
-			return errors.New("V2_COMPLETE_SWAP_RESERVE_DELTA")
-		}
-		adjusted[i] = new(big.Int).Mul(after[i], big.NewInt(1000))
-		adjusted[i].Sub(adjusted[i], new(big.Int).Mul(in, big.NewInt(3)))
-	}
-	invariant := new(big.Int).Mul(before[0], before[1])
-	invariant.Mul(invariant, big.NewInt(1_000_000))
-	if new(big.Int).Mul(adjusted[0], adjusted[1]).Cmp(invariant) < 0 {
-		return errors.New("V2_COMPLETE_SWAP_INVARIANT")
-	}
-	return nil
+	return domain.ValidateV2CompleteSwapReserves(before, after, amounts)
 }

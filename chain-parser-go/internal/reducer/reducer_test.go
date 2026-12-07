@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/cockroachdb/pebble"
+	"math/big"
 	"os"
+	"strings"
 	"testing"
 	"time"
 	"xone/chain-parser-go/internal/domain"
@@ -52,6 +54,93 @@ func TestPositionBoundaryMismatchRejectsCommitEvenAfterSwap(t *testing.T) {
 	next.Ticks[1].LiquidityNet = "-12"
 	if err := validateLiquidityTransition(parent, child, blocks, ""); err == nil || err.Error() != "V3_PARENT_TICK_LIQUIDITY_MISMATCH" {
 		t.Fatal("stale tick liquidity survived a swap", err)
+	}
+}
+
+func TestCompleteV2CommitBindsFirstSwapAndAccumulatorToParent(t *testing.T) {
+	address := func(digit string) string { return "0x" + strings.Repeat(digit, 40) }
+	parent := baseline(t)
+	parent.Reference.Block.ChainKey = "evm:1"
+	parent.Reference.Block.TimestampMS = uint64(^uint32(0)) * 1000
+	unitPrice := new(big.Int).Lsh(big.NewInt(1), 112)
+	initialCumulative := new(big.Int).Lsh(big.NewInt(1), 256)
+	initialCumulative.Sub(initialCumulative, unitPrice)
+	parent.Pools = []domain.Pool{{
+		ChainKey: "evm:1", PoolID: address("1"), Protocol: domain.V2CompleteProtocol,
+		Token0: address("2"), Token1: address("3"), Reserve0: "1000", Reserve1: "1000",
+		FeeNumerator: 3, FeeDenominator: 1000, AdapterVersion: domain.V2CompleteAdapterVersion, TokenBehavior: "standard",
+		V2: &domain.V2State{Factory: address("4"), CodeSHA256: domain.V2CompletePairCodeSHA256,
+			Swap: &domain.V2SwapState{RawBalance0: "1000", RawBalance1: "1000", Unlocked: true,
+				BlockTimestampLast: ^uint32(0), Price0CumulativeLast: domain.Amount(initialCumulative.String()),
+				Price1CumulativeLast: "0", FactoryCodeSHA256: domain.V2CompleteFactoryCodeSHA256,
+				BankBlockHash: parent.Reference.Block.Hash, BankBlockNumber: parent.Reference.Block.Number,
+				BankUnixTimestamp: parent.Reference.Block.TimestampMS / 1000}},
+	}}
+	var err error
+	parent.Reference.ScopeHash, err = domain.ScopeHash(parent.Pools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Reference.AdapterSetHash, err = domain.Hash([]string{domain.V2CompleteAdapterVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.InstallBaseline(parent); err != nil {
+		t.Fatal(err)
+	}
+	child := clone(parent)
+	child.Reference.JournalSeq++
+	block := &child.Reference.Block
+	block.ParentHash = block.Hash
+	block.Hash = "0x" + strings.Repeat("c", 64)
+	block.Number++
+	block.TimestampMS += 1000
+	pool := &child.Pools[0]
+	pool.Reserve0, pool.Reserve1 = "1200", "1110"
+	clock := pool.V2.Swap
+	clock.RawBalance0, clock.RawBalance1 = pool.Reserve0, pool.Reserve1
+	clock.BankBlockHash, clock.BankBlockNumber, clock.BankUnixTimestamp = block.Hash, block.Number, block.TimestampMS/1000
+	clock.BlockTimestampLast, clock.Price0CumulativeLast, clock.Price1CumulativeLast = 0, "0", domain.Amount(unitPrice.String())
+	tx := "0x" + strings.Repeat("d", 64)
+	fact := func(index uint64, kind string, amount0, amount1 domain.Amount) domain.LiquidityFact {
+		return domain.LiquidityFact{EventID: domain.SwapEventID(*block, 0, index), TxHash: tx,
+			LogIndex: index, PoolID: pool.PoolID, Token0: pool.Token0, Token1: pool.Token1,
+			Kind: kind, Amount0: amount0, Amount1: amount1, AmountUnit: domain.TokenAtomAmountUnit}
+	}
+	swap := domain.SwapFact{EventID: domain.SwapEventID(*block, 0, 2), TxHash: tx, LogIndex: 2,
+		PoolID: pool.PoolID, Token0: pool.Token0, Token1: pool.Token1,
+		Amount0In: "100", Amount1In: "0", Amount0Out: "0", Amount1Out: "90"}
+	mint := fact(4, "MINT", "100", "200")
+	mint.Sender = address("5")
+	unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: child, NormalizedFacts: &domain.FactBatch{
+		SchemaVersion: 1, DecoderVersion: domain.NativeEthereumV2SwapDecoder + domain.PairLiquidityDecoderSuffix,
+		Blocks: []domain.FactBlock{{Block: *block, Swaps: []domain.SwapFact{swap}, Liquidity: []domain.LiquidityFact{
+			fact(1, "SYNC", "1100", "910"), fact(3, "SYNC", "1200", "1110"), mint,
+		}}},
+	}}
+	facts := &unit.NormalizedFacts.Blocks[0]
+	facts.Swaps[0].Amount0In = "101"
+	if err := store.Prepare(unit); err == nil || err.Error() != "V2_COMPLETE_SWAP_RESERVE_DELTA" {
+		t.Fatalf("first swap without parent reserve validation: %v", err)
+	}
+	facts.Swaps[0] = swap
+	facts.Liquidity[2].Amount0 = "99"
+	if err := store.Prepare(unit); err == nil || err.Error() != "V2_COMPLETE_MINT_RESERVE_DELTA" {
+		t.Fatalf("incorrect Mint after a valid Swap: %v", err)
+	}
+	facts.Liquidity[2] = mint
+	clock.Price0CumulativeLast = "1"
+	if err := store.Prepare(unit); err == nil || err.Error() != "FACT_V2_COMPLETE_POST_CLOCK" {
+		t.Fatalf("incorrect cumulative price: %v", err)
+	}
+	clock.Price0CumulativeLast = "0"
+	if err := store.ApplyLocal(unit); err != nil {
+		t.Fatalf("Pair rollovers and second same-block Sync: %v", err)
 	}
 }
 
