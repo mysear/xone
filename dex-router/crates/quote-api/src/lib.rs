@@ -1990,7 +1990,11 @@ async fn build_transaction(
                     == xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
         };
     if request.check_evm_simulation && !shared && !verified_v2 {
-        return Err(failure(err("INVALID_BUILD_REQUEST")));
+        let cached = load_simulation_quote(&api, &id)?;
+        if !cached.is_trident() || cached.context().chain_key != "evm:137" {
+            return Err(failure(err("INVALID_BUILD_REQUEST")));
+        }
+        return trident_execution::build_checked(&api, &id, deadline).await;
     }
     if shared || verified_v2 {
         let Json(evidence) = run_simulation(
@@ -2054,7 +2058,7 @@ async fn build_transaction(
     {
         return Ok(Json(response));
     }
-    if let Some(response) = trident_execution::build(&api, &id, deadline)
+    if let Some(response) = trident_execution::build(&api, &id, deadline, None)
         .await
         .map_err(failure)?
     {

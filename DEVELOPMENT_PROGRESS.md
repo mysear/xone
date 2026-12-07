@@ -8061,6 +8061,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## Trident 常数乘积开发记录
 
+Polygon 的 Trident `/v1/quotes/{id}/build` 接受 `checkEvmSimulation`，要求本地执行与节点结果一致，再核对交易、报价绑定、授权以及节点在报价块观察到的实扣和实收。在生成构建摘要前重新核对后继块。响应携带执行证据及其摘要，生产准入仍待验收。 [交易构建入口](dex-router/crates/quote-api/src/trident_execution.rs)
+
 Polygon 的 Trident ExactIn 和 ExactOut 本地模拟支持同时启用 `checkTridentSourceState`、`checkTridentExecutionContext` 与 `checkEvmSimulation`。Router 通过 `eth_simulateV1` 在报价区块状态上使用已核对的后继区块参数，对照本地执行的返回值、日志、Gas 和买卖双方代币余额。结果绑定报价区块、后继区块、交易计划和本地执行回执。节点对该 RPC 的支持、真实链上成交对照及统一功能测试仍待验收。 [节点模拟对照](dex-router/crates/quote-api/src/evm_receipt/native_simulation.rs)
 
 Polygon 本地执行请求启用 `checkTridentSourceState` 时，Router 先核对 RPC 链 ID 和创世块，再按 Bor 区块头编码重算报价区块哈希，并核对本地执行使用的祖先哈希。账户和存储证明使用该区块头中的状态根。同一请求启用 `checkTridentExecutionContext` 时，Router 在本地执行前后重算 H+1 的 Bor 区块头哈希，并核对父区块、区块时间、费用、Gas 上限及其他进入本地执行的区块参数。响应单独报告 H+1 区块头核对范围。区块内执行顺序、共识最终性及统一联验仍待验收。 [区块头核验](dex-router/crates/quote-api/src/evm_receipt.rs) · [源状态与后继块核对](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)

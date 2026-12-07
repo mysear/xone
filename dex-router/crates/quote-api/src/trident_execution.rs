@@ -1,4 +1,5 @@
-use super::{err, json, now_ms, Api, Result, Value};
+use super::{err, failure, json, now_ms, Api, HttpError, Result, SimulationRequest, Value};
+use axum::Json;
 use std::time::Instant;
 use xone_domain::{hash, Pool};
 use xone_execution_plan::trident;
@@ -60,7 +61,73 @@ fn route_executor<'a>(
     executor(&api.config.config.api, pool)
 }
 
-pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Option<Value>> {
+pub(super) async fn build_checked(
+    api: &Api,
+    id: &str,
+    deadline: Instant,
+) -> std::result::Result<Json<Value>, HttpError> {
+    let Json(evidence) = super::run_simulation(
+        api,
+        id,
+        deadline,
+        SimulationRequest {
+            check_trident_source_state: true,
+            check_trident_execution_context: true,
+            check_evm_simulation: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let bad = || failure(err("SIMULATION_FAILED"));
+    if evidence["verification"]["success"] != true
+        || evidence["sourceAccountProofs"]["headerHashVerified"] != true
+        || evidence["tridentExecutionContext"]["authority"] != "HASH_VERIFIED_BOR_HEADER"
+        || evidence["nodeSimulation"]["authority"] != "HASH_PINNED_BOR_RPC_SIMULATION"
+    {
+        return Err(bad());
+    }
+    let mut result = build(api, id, deadline, Some(&evidence["tridentExecutionContext"]))
+        .await
+        .map_err(failure)?
+        .ok_or_else(bad)?;
+    for field in [
+        "quoteId", "quoteKind", "quoteViewId", "planHash", "snapshotRef", "bindingHash", "transaction",
+    ] {
+        if result[field].is_null() || result[field] != evidence[field] {
+            return Err(bad());
+        }
+    }
+    let node = &evidence["nodeSimulation"];
+    let observed = &result["nodeObservation"]["simulation"];
+    if result["callerApproval"]["status"] != "SUFFICIENT"
+        || observed["spent"].is_null()
+        || observed["received"].is_null()
+        || observed["spent"] != node["settlement"]["actualInputConsumed"]
+        || observed["received"] != node["settlement"]["actualBuyAmount"]
+        || node["bindingHash"] != result["bindingHash"]
+        || node["sourceBlockHash"] != evidence["sourceAccountProofs"]["blockHash"]
+        || node["executionContextBlockHash"] != evidence["tridentExecutionContext"]["blockHash"]
+    {
+        return Err(bad());
+    }
+    result.as_object_mut().ok_or_else(bad)?.remove("buildHash");
+    for field in [
+        "transactionContext", "bundleHash", "sourceAccountProofs", "tridentExecutionContext", "nodeSimulation",
+    ] {
+        result[field] = evidence[field].clone();
+    }
+    result["simulationEvidenceHash"] = hash(&evidence).map_err(failure)?.into();
+    result["independentExecutionVerified"] = true.into();
+    result["buildHash"] = hash(&result).map_err(failure)?.into();
+    Ok(Json(result))
+}
+
+pub(super) async fn build(
+    api: &Api,
+    id: &str,
+    deadline: Instant,
+    verified_context: Option<&Value>,
+) -> Result<Option<Value>> {
     if api.config.config.api.trident_execution.is_empty() {
         return Ok(None);
     }
@@ -183,14 +250,28 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
             .clone()
             .try_acquire_owned()
             .map_err(|_| err("RATE_LIMITED"))?;
-        xone_execution_preparation::evm_rpc::verify_trident_executor(
+        let observed = xone_execution_preparation::evm_rpc::verify_trident_executor(
             url,
             &chain.genesis_hash,
             &view.reference,
             &bound,
             deadline,
         )
-        .await?
+        .await?;
+        if let Some(expected) = verified_context {
+            let backend = api.local_simulation.as_ref()
+                .ok_or_else(|| err("INDEPENDENT_SIMULATION_UNAVAILABLE"))?;
+            let current = tokio::time::timeout_at(
+                deadline.into(),
+                super::evm_receipt::verify_trident_execution_context(api, backend.fixture()),
+            )
+            .await
+            .map_err(|_| err("SIMULATION_TIMEOUT"))??;
+            if &current != expected {
+                return Err(err("TRIDENT_EXECUTION_CONTEXT_MISMATCH"));
+            }
+        }
+        observed
     };
     api.check_cached_state_policy(view, response, deadline)
         .await?;
