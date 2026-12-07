@@ -118,6 +118,13 @@ pub(super) fn independent_paths<'a>(
     if by_id.len() != pools.len() {
         return false;
     }
+    independent_paths_indexed(&by_id, paths)
+}
+
+fn independent_paths_indexed<'a>(
+    by_id: &BTreeMap<&str, &Pool>,
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+) -> bool {
     let mut physical = BTreeSet::new();
     let mut endpoints = None;
     for path in paths {
@@ -148,7 +155,7 @@ pub(super) fn independent_paths<'a>(
             }
             // A transfer through an ordinary pair can also update the BPT
             // issuer's tracked wallets, even when no path swaps at the issuer.
-            if transfers_managed_bpt(pool, &by_id) {
+            if transfers_managed_bpt(pool, by_id) {
                 return false;
             }
         }
@@ -449,7 +456,7 @@ pub(super) fn off_grid_proposals<'a>(
     quantity: Quantity,
     can_continue: impl Fn() -> bool,
 ) -> Vec<Vec<(usize, BigUint)>> {
-    if total.0 <= BigUint::from(limits.parts) || limits.max_splits < 2 {
+    if total.0 <= BigUint::from(limits.parts) || limits.max_splits < 2 || !can_continue() {
         return Vec::new();
     }
     // Retain independent candidates with a usable reserve or linear model.
@@ -492,6 +499,9 @@ pub(super) fn off_grid_proposals<'a>(
         (&candidates, false),
         (&reserves_first, false),
     ] {
+        if !can_continue() {
+            break;
+        }
         let mut used_pools = BTreeSet::new();
         let mut selected = ordered
             .iter()
@@ -517,7 +527,7 @@ pub(super) fn off_grid_proposals<'a>(
             || !tried_subsets.insert(
                 selected.iter().map(|(position, _, _, _)| *position).collect::<Vec<_>>(),
             )
-            || !independent_paths(pools, paths())
+            || !independent_paths_indexed(&by_id, paths())
         {
             continue;
         }
