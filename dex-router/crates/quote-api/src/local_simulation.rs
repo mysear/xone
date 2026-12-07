@@ -49,6 +49,16 @@ pub(crate) enum SharedCandidate {
 }
 
 impl SharedCandidate {
+    pub(super) fn from_hashes(
+        suffix: Option<String>,
+        prefix: Option<String>,
+        dag: Option<String>,
+    ) -> Option<Self> {
+        suffix.map(Self::Suffix)
+            .or_else(|| prefix.map(Self::Prefix))
+            .or_else(|| dag.map(Self::Dag))
+    }
+
     pub(crate) fn from_execution_selection(choice: &Value) -> Result<Self> {
         let invalid = || err("EXECUTION_SELECTION_HASH_MISMATCH");
         let hash = choice["candidateHash"]
@@ -200,6 +210,13 @@ impl Selection {
             Self::ExactOut(c) => c.expires,
         }
     }
+    pub(super) fn plan_hash(&self) -> &str {
+        match self {
+            Self::ExactIn(c) => &c.plan.plan_hash,
+            Self::ExactOut(c) => &c.plan.plan_hash,
+        }
+    }
+
     fn snapshot(&self) -> &xone_domain::SnapshotRef {
         match self {
             Self::ExactIn(c) => &c.plan.snapshot,
@@ -753,7 +770,7 @@ impl PreparedExecution {
                     )
                 }
                 (None, None, None, Some(shared), None, None)
-                    if request.prepared.is_none() && op.is_none() =>
+                    if request.prepared.is_none() =>
                 {
                     (
                         shared.bound.binding_hash,
@@ -766,7 +783,7 @@ impl PreparedExecution {
                     )
                 }
                 (None, None, None, None, Some(shared), None)
-                    if request.prepared.is_none() && op.is_none() =>
+                    if request.prepared.is_none() =>
                 {
                     (
                         shared.bound.binding_hash,
@@ -779,7 +796,7 @@ impl PreparedExecution {
                     )
                 }
                 (None, None, None, None, None, Some(shared))
-                    if request.prepared.is_none() && op.is_none() =>
+                    if request.prepared.is_none() =>
                 {
                     (
                         shared.bound.binding_hash,
@@ -1102,9 +1119,8 @@ impl LocalSimulation {
             .chain(bundle.shared_prefix_executor.iter())
             .chain(bundle.shared_dag_executor.iter());
         if bundle.op_attributes_calldata.is_some()
-            && (shared_executors.clone().next().is_some()
-                || bundle.split_executor.is_some()
-                    && (bundle.wrap_replay.is_some() || bundle.approval_replay.is_some()))
+            && bundle.split_executor.is_some()
+            && (bundle.wrap_replay.is_some() || bundle.approval_replay.is_some())
         {
             return Err(err("SIMULATION_SPLIT_EXECUTOR_MISMATCH"));
         }
@@ -1376,7 +1392,6 @@ impl LocalSimulation {
         let anchor = &self.bundle.fixture.state_anchor;
         let block = &selected.snapshot().block;
         self.has_shared_executor(matches!(flow, Flow::Prefix), matches!(flow, Flow::Suffix), matches!(flow, Flow::Dag))
-            && !self.has_op_source()
             && anchor.chain_key == block.chain_key
             && anchor.block_number == block.number_or_slot
             && anchor.block_hash == block.hash
@@ -1508,6 +1523,7 @@ impl LocalSimulation {
         config: Arc<ConfigSnapshot>,
         cached: Selection,
         deadline: Instant,
+        shared_candidate: Option<SharedCandidate>,
     ) -> std::result::Result<Value, Failure> {
         if !self.has_op_source() {
             return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "build"));
@@ -1519,7 +1535,7 @@ impl LocalSimulation {
             .map_err(|_| Failure::new("SIMULATION_BUSY", "admission"))?;
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            self.op_template(&config, &cached, deadline)
+            self.op_template(&config, &cached, deadline, shared_candidate.as_ref())
         });
         tokio::time::timeout_at(deadline.into(), task)
             .await
@@ -1532,6 +1548,7 @@ impl LocalSimulation {
         config: &ConfigSnapshot,
         cached: &Selection,
         deadline: Instant,
+        shared_candidate: Option<&SharedCandidate>,
     ) -> std::result::Result<Value, Failure> {
         if Instant::now() >= deadline {
             return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
@@ -1540,25 +1557,39 @@ impl LocalSimulation {
         let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
         let pools = &cached.view().pools;
         let binding_failure = |error: xone_domain::Error| Failure::new(&error.0, "binding");
-        let mixed = self.mixed_order(cached, allowed)
+        let shared = match shared_candidate {
+            Some(SharedCandidate::Suffix(hash)) => self.shared_suffix_binding(config, cached, hash)
+                .map(|bound| bound.map(|s| (s.bound.transaction, s.bound.binding_hash))),
+            Some(SharedCandidate::Prefix(hash)) => self.shared_prefix_binding(config, cached, hash)
+                .map(|bound| bound.map(|s| (s.bound.transaction, s.bound.binding_hash))),
+            Some(SharedCandidate::Dag(hash)) => self.shared_dag_binding(config, cached, hash)
+                .map(|bound| bound.map(|s| (s.bound.transaction, s.bound.binding_hash))),
+            None => Ok(None),
+        }.map_err(binding_failure)?;
+        if shared_candidate.is_some() && shared.is_none() {
+            return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"));
+        }
+        let mixed = shared.is_none().then(|| self.mixed_order(cached, allowed)).flatten()
             .map(|order| order.bind(pools)).transpose().map_err(binding_failure)?;
-        let v3 = if mixed.is_none() {
+        let v3 = if shared.is_none() && mixed.is_none() {
             self.v3_order(cached, allowed).map_err(binding_failure)?
                 .map(|order| order.bind(pools)).transpose().map_err(binding_failure)?
         } else {
             None
         };
-        let split = if mixed.is_none() && v3.is_none() {
+        let split = if shared.is_none() && mixed.is_none() && v3.is_none() {
             self.split_binding(cached, allowed).map_err(binding_failure)?
         } else {
             None
         };
-        let direct = if mixed.is_none() && v3.is_none() && split.is_none() {
+        let direct = if shared.is_none() && mixed.is_none() && v3.is_none() && split.is_none() {
             Some(self.direct_binding(cached, allowed).map_err(binding_failure)?)
         } else {
             None
         };
-        let (transaction, binding) = if let Some(mixed) = &mixed {
+        let (transaction, binding) = if let Some((tx, binding)) = &shared {
+            (tx, binding.as_str())
+        } else if let Some(mixed) = &mixed {
             (&mixed.transaction, mixed.binding_hash.as_str())
         } else if let Some(v3) = &v3 {
             (&v3.transaction, v3.binding_hash.as_str())
@@ -1654,7 +1685,7 @@ impl LocalSimulation {
             (caller.balance >= reserve.maximum_total_fee_native).into();
         let quoted =
             &cached.response()["quality"]["costRanking"]["preSignatureFeeReserves"]["selected"];
-        if !quoted.is_null()
+        if shared_candidate.is_none() && !quoted.is_null()
             && (quoted["preSignatureFeeReserve"] != fee_reserve
                 || quoted["bundleHash"] != self.bundle_sha256
                 || quoted["sourceAnchor"] != json!(self.bundle.fixture.state_anchor))
@@ -1787,7 +1818,7 @@ impl LocalSimulation {
         } else {
             None
         };
-        let signed_op_supported = v3.is_some() || mixed.is_some() || split.is_some();
+        let signed_op_supported = v3.is_some() || mixed.is_some() || split.is_some() || shared_candidate.is_some();
         if signed_op_supported && self.has_op_source() && signed.is_none() {
             return Err(Failure::new("SIMULATION_OP_SIGNATURE_REQUIRED_OR_UNSUPPORTED", "op_authentication"));
         }
@@ -1918,12 +1949,13 @@ impl LocalSimulation {
         cached: Selection,
         deadline: Instant,
         candidate: SharedCandidate,
+        signed: Option<SignedOpRequest>,
     ) -> std::result::Result<Value, Failure> {
         let state = self
             .pin_prices()
             .map_err(|e| Failure::new(&e.0, "transaction_economics"))?;
         state
-            .execute_pinned(config, cached, deadline, None, None, None, Some(candidate))
+            .execute_pinned(config, cached, deadline, None, signed, None, Some(candidate))
             .await
     }
     pub async fn execute_signed_op(
@@ -3916,6 +3948,38 @@ mod tests {
         historical_op_fixture(None, None).await;
     }
 
+    #[test]
+    fn signed_shared_candidates_keep_separate_audited_evidence() {
+        let mut baseline = Some(json!({"bindingHash":"baseline"}));
+        let mut nodes = std::collections::BTreeMap::new();
+        let mut signed = std::collections::BTreeMap::new();
+        let quote = json!({"quality":{
+            "sharedPrefix":{"candidateHash":"prefix","basisPlanHash":"basis"},
+            "sharedSuffix":{"candidateHash":"suffix","basisPlanHash":"basis"},
+            "sharedDag":{"candidateHash":"dag","basisPlanHash":"basis"}
+        }});
+        for (field, candidate) in [
+            ("sharedPrefixCandidateHash", "prefix"),
+            ("sharedSuffixCandidateHash", "suffix"),
+            ("sharedDagCandidateHash", "dag"),
+        ] {
+            let mut response = json!({"sharedBasisPlanHash":"basis", "verification":{
+                "level":"LOCAL_SIGNED_HISTORICAL_OP_EXECUTED", "success":true
+            }});
+            response[field] = candidate.into();
+            crate::record_simulation_evidence(&response, &quote, &mut baseline, &mut nodes, &mut signed)
+                .unwrap_or_else(|_| panic!("evidence rejected for {candidate}"));
+            assert_eq!(signed[candidate], response);
+            response["sharedBasisPlanHash"] = "other".into();
+            assert!(crate::record_simulation_evidence(
+                &response, &quote, &mut baseline, &mut nodes, &mut signed,
+            ).is_err());
+        }
+        assert_eq!(signed.len(), 3);
+        assert_eq!(baseline, Some(json!({"bindingHash":"baseline"})));
+        assert!(nodes.is_empty());
+    }
+
     #[tokio::test]
     #[ignore = "requires a built dex-router simulation worker"]
     async fn signed_op_comparison_uses_actual_execution_and_rollup_fees() {
@@ -4287,6 +4351,7 @@ mod tests {
                 &api.config,
                 &Selection::from(cached),
                 Instant::now() + Duration::from_secs(5),
+                None,
             )
             .unwrap_err();
         assert_eq!(failure.code, "OP_FEE_RESERVE_BINDING_MISMATCH");
@@ -4373,6 +4438,10 @@ mod tests {
                 unavailable["error"],
                 "SIGNED_OP_COMPARISON_EVIDENCE_REQUIRED"
             );
+            let (_, unsigned_shared) = post(api, &comparison, json!({
+                "alternateSharedCandidates":[{"quoteId":ids[0],"candidateHash":"a".repeat(64)}]
+            })).await;
+            assert_eq!(unsigned_shared["error"], "SIGNED_OP_COMPARISON_EVIDENCE_REQUIRED");
             let mut outcomes = Vec::new();
             for (index, id) in ids.iter().enumerate() {
                 let (status, built) = post(api, &format!("/v1/quotes/{id}/build"), json!({})).await;

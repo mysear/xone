@@ -44,7 +44,12 @@ impl OpReceiptCommitment {
         }
         let mixed = request.check_mixed_binding()?;
         let v3 = request.check_v3_binding()?;
-        let (bound, snapshot, tx) = if let Some((order, bound)) = &mixed {
+        let shared = request.shared_source()?;
+        let (bound, snapshot, tx) = if let Some(shared) = &shared {
+            shared.validate(&request.pools, &request.allowed_targets)?;
+            let view = shared.view();
+            (serde_json::to_value(shared).map_err(|_| bad())?, view.snapshot, view.transaction)
+        } else if let Some((order, bound)) = &mixed {
             (
                 concentrated_bound(MIXED_V2_V3_SIMULATOR_VERSION, &bound.binding_hash),
                 order.plan.scope().1,

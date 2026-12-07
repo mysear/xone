@@ -20,7 +20,18 @@ use xone_optimizer::cost_scoring::fee_adjusted_objective;
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ComparisonRequest {
+    #[serde(default)]
     alternate_quote_ids: Vec<String>,
+    primary_shared_candidate_hash: Option<String>,
+    #[serde(default)]
+    alternate_shared_candidates: Vec<SharedSelection>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SharedSelection {
+    quote_id: String,
+    candidate_hash: String,
 }
 
 struct Candidate<'a> {
@@ -76,14 +87,63 @@ fn compatible(primary: &Selection, other: &Selection) -> bool {
 fn score(
     id: &str,
     selection: &Selection,
+    shared_hash: Option<&str>,
     (book, revision): (&str, u64),
 ) -> Result<(impl Ord, Value)> {
     let candidate = Candidate::from(selection);
     let context = selection.context();
-    let evidence = candidate
-        .simulation
-        .ok_or_else(|| err("SIGNED_OP_COMPARISON_EVIDENCE_REQUIRED"))?;
     let invalid = || err("SIGNED_OP_COMPARISON_EVIDENCE_MISMATCH");
+    let missing = || err("SIGNED_OP_COMPARISON_EVIDENCE_REQUIRED");
+    let shared_input;
+    let shared_output;
+    let (evidence, input, output) = if let Some(digest) = shared_hash {
+        use crate::local_simulation::SharedCandidate;
+        let evidence = match selection {
+            Selection::ExactIn(quote) => quote.shared_op_evidence.get(digest),
+            Selection::ExactOut(quote) => quote.shared_op_evidence.get(digest),
+        }
+        .ok_or_else(missing)?;
+        let flow = [
+            SharedCandidate::Dag(digest.into()),
+            SharedCandidate::Prefix(digest.into()),
+            SharedCandidate::Suffix(digest.into()),
+        ]
+        .into_iter()
+        .find(|flow| evidence[flow.response_field()] == digest)
+        .ok_or_else(invalid)?;
+        let row = crate::shared_candidates::find_evidence(
+            &selection.response()["quality"],
+            flow.quality_field(),
+            digest,
+        )
+        .ok_or_else(invalid)?;
+        if row["basisPlanHash"] != evidence["sharedBasisPlanHash"] {
+            return Err(invalid());
+        }
+        shared_input = row["candidate"]["sellAmount"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .parse::<Amount>()?;
+        shared_output = row["candidate"]["buyAmount"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .parse::<Amount>()?;
+        if candidate
+            .exact_out
+            .map_or(&shared_input != candidate.input, |(target, budget)| {
+                &shared_output != target || &shared_input > budget
+            })
+        {
+            return Err(invalid());
+        }
+        (evidence, &shared_input, &shared_output)
+    } else {
+        (
+            candidate.simulation.ok_or_else(missing)?,
+            candidate.input,
+            candidate.output,
+        )
+    };
     let costs = &evidence["costs"];
     let economics = &costs["transactionEconomics"];
     let source = &costs["sourceEvidence"];
@@ -108,8 +168,8 @@ fn score(
         || economics["feePayer"] != context.caller
         || economics["recipient"] != context.recipient
         || economics["costBasis"] != "SOURCE_AUDITED_PAYER_NET_NATIVE_DEBIT"
-        || evidence["outcome"]["actual_input_consumed"] != candidate.input.to_string()
-        || evidence["outcome"]["actual_buy_amount"] != candidate.output.to_string()
+        || evidence["outcome"]["actual_input_consumed"] != input.to_string()
+        || evidence["outcome"]["actual_buy_amount"] != output.to_string()
         || economics["actualInput"] != evidence["outcome"]["actual_input_consumed"]
         || economics["actualOutput"] != evidence["outcome"]["actual_buy_amount"]
         || economics["payerNetNativeDebit"] != costs["payerNetNativeDebit"]
@@ -157,15 +217,9 @@ fn score(
     {
         return Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED"));
     }
-    let amount = if exact_out {
-        candidate.input
-    } else {
-        candidate.output
-    };
+    let amount = if exact_out { input } else { output };
     let objective = fee_adjusted_objective(amount, &fee, exact_out);
-    Ok((
-        objective.clone(),
-        json!({
+    let mut row = json!({
             "quoteId":id,
             "planHash":candidate.plan_hash,
             "bindingHash":binding,
@@ -176,16 +230,20 @@ fn score(
             "rollupAttributesSha256":source["rollupAttributesSha256"],
             "bundleHash":evidence["bundleHash"],
             "workerHash":evidence["workerHash"],
-            "input":candidate.input,
-            "output":candidate.output,
+            "input":input,
+            "output":output,
             "gasNative":costs["gasNative"],
             "l1DataNative":costs["l1DataNative"],
             "operatorNative":costs["operatorNative"],
             "payerNetNativeDebit":costs["payerNetNativeDebit"],
             "feeAtoms":fee,
             "signedObjectiveAtoms":objective.to_string(),
-        }),
-    ))
+    });
+    if let Some(digest) = shared_hash {
+        row["sharedCandidateHash"] = digest.into();
+        row["sharedBasisPlanHash"] = evidence["sharedBasisPlanHash"].clone();
+    }
+    Ok((objective, row))
 }
 
 pub(super) async fn compare(
@@ -200,27 +258,34 @@ pub(super) async fn compare(
         Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
     let body: ComparisonRequest =
         read_execution_request(&api, request, deadline, "INVALID_SIGNED_OP_COMPARISON").await?;
-    let mut ids = Vec::with_capacity(body.alternate_quote_ids.len() + 1);
-    ids.push(id);
-    ids.extend(body.alternate_quote_ids);
-    if ids.len() < 2
-        || ids.len()
+    let mut requested = vec![(id, body.primary_shared_candidate_hash)];
+    requested.extend(body.alternate_quote_ids.into_iter().map(|id| (id, None)));
+    requested.extend(
+        body.alternate_shared_candidates
+            .into_iter()
+            .map(|s| (s.quote_id, Some(s.candidate_hash))),
+    );
+    if requested.len() < 2
+        || requested.len()
             > api
                 .config
                 .config
                 .simulation
                 .candidate_cost_max_plans
                 .min(16)
-        || ids
-            .iter()
-            .any(|id| !valid_candidate_hash(id.strip_prefix("xo-").unwrap_or(id)))
-        || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+        || requested.iter().any(|(id, digest)| {
+            !valid_candidate_hash(id.strip_prefix("xo-").unwrap_or(id))
+                || digest
+                    .as_deref()
+                    .is_some_and(|digest| !valid_candidate_hash(digest))
+        })
+        || requested.iter().collect::<BTreeSet<_>>().len() != requested.len()
     {
         return Err(failure(err("INVALID_SIGNED_OP_COMPARISON")));
     }
-    let selections = ids
+    let selections = requested
         .iter()
-        .map(|id| load_simulation_quote(&api, id))
+        .map(|(id, _)| load_simulation_quote(&api, id))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let primary = &selections[0];
     let backend = api
@@ -238,7 +303,7 @@ pub(super) async fn compare(
     let mut rows = Vec::<Value>::new();
     let mut best = None;
     let mut preferred = 0;
-    for (id, selection) in ids.iter().zip(&selections) {
+    for ((id, shared_hash), selection) in requested.iter().zip(&selections) {
         if selection.expires() <= now_ms() {
             return Err(failure(err("QUOTE_EXPIRED")));
         }
@@ -248,7 +313,8 @@ pub(super) async fn compare(
         api.check_view(selection.view()).map_err(failure)?;
         api.check_quote_prices(selection.response())
             .map_err(failure)?;
-        let (objective, row) = score(id, selection, price).map_err(failure)?;
+        let (objective, row) =
+            score(id, selection, shared_hash.as_deref(), price).map_err(failure)?;
         if rows.first().is_some_and(|first| {
             [
                 "bundleHash",
@@ -264,8 +330,11 @@ pub(super) async fn compare(
         let transaction_hash = row["transactionHash"]
             .as_str()
             .ok_or_else(|| failure(err("SIGNED_OP_COMPARISON_EVIDENCE_MISMATCH")))?;
-        if !plans.insert(Candidate::from(selection).plan_hash)
-            || !transactions.insert(transaction_hash.to_owned())
+        if !plans.insert(
+            shared_hash
+                .as_deref()
+                .unwrap_or(Candidate::from(selection).plan_hash),
+        ) || !transactions.insert(transaction_hash.to_owned())
         {
             return Err(failure(err("SIGNED_OP_COMPARISON_DUPLICATE_PLAN")));
         }
@@ -310,6 +379,9 @@ pub(super) async fn compare(
         "productionVerified":false,
         "candidates":rows,
     });
+    if let Some(digest) = rows[preferred].get("sharedCandidateHash") {
+        comparison["preferredSharedCandidateHash"] = digest.clone();
+    }
     comparison["comparisonHash"] = hash(&comparison).map_err(failure)?.into();
     Ok(Json(comparison))
 }

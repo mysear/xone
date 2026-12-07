@@ -511,7 +511,7 @@ impl Api {
             let shared = local_simulation::SharedCandidate::from_execution_selection(choice)?;
             let replay = backend
                 .clone()
-                .execute_shared(self.config.clone(), selected.clone(), deadline, shared)
+                .execute_shared(self.config.clone(), selected.clone(), deadline, shared, None)
                 .await
                 .map_err(verification_error)?;
             candidate_costs::recheck_execution_selection(

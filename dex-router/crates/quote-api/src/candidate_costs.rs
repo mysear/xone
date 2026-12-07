@@ -385,7 +385,7 @@ impl Model {
                     reserves.exhausted = true;
                 } else {
                     reserves.attempts += 1;
-                    match backend.op_template(&self.config, &selection, template_deadline) {
+                    match backend.op_template(&self.config, &selection, template_deadline, None) {
                         Ok(template) => {
                             reserves.by_plan.insert(
                                     plan_hash.to_owned(),
@@ -695,6 +695,7 @@ pub(super) fn ordered_exact_in(view: Arc<QuoteView>, plan: Plan) -> Selection {
         request_hash: String::new(),
         simulation_evidence: None,
         shared_node_evidence: BTreeMap::new(),
+        shared_op_evidence: BTreeMap::new(),
         shared_basis: BTreeMap::new(),
         quote_verification_evidence: None,
         evm_preparation: None,
@@ -710,6 +711,7 @@ pub(super) fn ordered_exact_out(view: Arc<QuoteView>, plan: ExactOutPlan) -> Sel
         request_hash: String::new(),
         simulation_evidence: None,
         shared_node_evidence: BTreeMap::new(),
+        shared_op_evidence: BTreeMap::new(),
         shared_basis: BTreeMap::new(),
         quote_verification_evidence: None,
         evm_preparation: None,
@@ -1034,7 +1036,7 @@ pub(super) fn rank_gross_shared_executions(
         Selection::ExactOut(c) => (&c.plan.allocation.required_input, c.plan.allocation.gross_output()),
     };
     let ordered_score = SharedObjective::new(ordered.0.clone(), ordered.1.clone(), &Amount::zero(), exact_out);
-    let flows = shared_fee_order(&quote["quality"], exact_out, |flow| backend.supports_shared_scope(selected, flow))?;
+    let flows = shared_fee_order(&quote["quality"], exact_out, |flow| !backend.has_op_source() && backend.supports_shared_scope(selected, flow))?;
     let mut result = SharedComparisonResult::default();
     for candidate in flows.into_iter().filter(|candidate| candidate.supported) {
         if Instant::now() >= deadline {
@@ -1095,7 +1097,7 @@ pub(super) async fn disclose_shared_comparisons(
     let retain_limit = verified_limit.unwrap_or(1);
     let mut result = SharedComparisonResult::default();
     let flows = shared_fee_order(&selected.response()["quality"], exact_out, |flow| {
-        backend.supports_shared_scope(&selected, flow)
+        !backend.has_op_source() && backend.supports_shared_scope(&selected, flow)
     })?;
     let mut alternative_comparisons = Vec::new();
     let mut shared_attempt_deadline_hits = 0;
@@ -1671,6 +1673,7 @@ async fn compare_shared(
             selected.clone(),
             execution_deadline,
             candidate,
+            None,
         )
         .await
     {

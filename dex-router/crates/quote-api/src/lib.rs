@@ -262,6 +262,7 @@ struct Cached {
     request_hash: String,
     simulation_evidence: Option<Value>,
     shared_node_evidence: BTreeMap<String, Value>,
+    shared_op_evidence: BTreeMap<String, Value>,
     shared_basis: BTreeMap<String, Arc<Plan>>,
     quote_verification_evidence: Option<Value>,
     evm_preparation: Option<evm_preparation::Prepared>,
@@ -1149,6 +1150,7 @@ impl Api {
             request_hash,
             simulation_evidence: None,
             shared_node_evidence: BTreeMap::new(),
+            shared_op_evidence: BTreeMap::new(),
             shared_basis,
             quote_verification_evidence: None,
             evm_preparation: None,
@@ -2096,6 +2098,14 @@ async fn build_transaction(
         }
     }
     let shared = explicit_candidate || request.execution_selection_hash.is_some();
+    let op_shared = if explicit_candidate && !request.check_evm_simulation {
+        let selected = load_simulation_quote(&api, &id)?;
+        api.evm_simulation_for(&selected.context().chain_key)
+            .filter(|backend| backend.has_op_source())
+            .map(|backend| (backend.clone(), selected))
+    } else {
+        None
+    };
     if request.check_evm_simulation && !shared && !verified_router {
         let cached = load_simulation_quote(&api, &id)?;
         if !cached.is_trident() || cached.context().chain_key != "evm:137" {
@@ -2103,7 +2113,7 @@ async fn build_transaction(
         }
         return trident_execution::build_checked(&api, &id, deadline).await;
     }
-    if shared || verified_router {
+    if (shared || verified_router) && op_shared.is_none() {
         let Json(evidence) = run_simulation(
             &api,
             &id,
@@ -2155,25 +2165,29 @@ async fn build_transaction(
         response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
         return Ok(Json(response));
     }
-    if let Some(response) = v4_execution::build(&api, &id, deadline)
-        .await
-        .map_err(failure)?
-    {
-        return Ok(Json(response));
+    if op_shared.is_none() {
+        if let Some(response) = v4_execution::build(&api, &id, deadline)
+            .await
+            .map_err(failure)?
+        {
+            return Ok(Json(response));
+        }
+        if let Some(response) = curve_ng_execution::build(&api, &id, deadline)
+            .await
+            .map_err(failure)?
+        {
+            return Ok(Json(response));
+        }
+        if let Some(response) = trident_execution::build(&api, &id, deadline, None)
+            .await
+            .map_err(failure)?
+        {
+            return Ok(Json(response));
+        }
     }
-    if let Some(response) = curve_ng_execution::build(&api, &id, deadline)
-        .await
-        .map_err(failure)?
-    {
-        return Ok(Json(response));
-    }
-    if let Some(response) = trident_execution::build(&api, &id, deadline, None)
-        .await
-        .map_err(failure)?
-    {
-        return Ok(Json(response));
-    }
-    let op_build = if api.has_evm_simulation() {
+    let op_build = if op_shared.is_some() {
+        op_shared
+    } else if api.has_evm_simulation() {
         let selected = load_simulation_quote(&api, &id)?;
         api.evm_simulation_for(&selected.context().chain_key)
             .filter(|backend| backend.has_op_source())
@@ -2182,6 +2196,18 @@ async fn build_transaction(
         None
     };
     if let Some((backend, selected)) = op_build {
+        let candidate = local_simulation::SharedCandidate::from_hashes(
+            request.shared_suffix_candidate_hash,
+            request.shared_prefix_candidate_hash,
+            request.shared_dag_candidate_hash,
+        );
+        let candidate_fields = candidate.as_ref().map(|candidate| -> std::result::Result<_, HttpError> {
+            let digest = candidate.hash();
+            let kind = candidate.quality_field();
+            let row = shared_candidates::find_evidence(&selected.response()["quality"], kind, digest)
+                .ok_or_else(|| failure(err("EXECUTION_SHARED_CANDIDATE_HASH")))?;
+            Ok((candidate.response_field(), digest.to_owned(), kind, row["basisPlanHash"].clone()))
+        }).transpose()?;
         if selected.expires() <= now_ms() {
             return Err(failure(err("QUOTE_EXPIRED")));
         }
@@ -2192,7 +2218,7 @@ async fn build_transaction(
             .await
             .map_err(failure)?;
         let mut response = backend
-            .build_op_template(api.config.clone(), selected.clone(), deadline)
+            .build_op_template(api.config.clone(), selected.clone(), deadline, candidate)
             .await
             .map_err(simulation_failure)?;
         api.check_cached_state_policy(selected.view(), selected.response(), deadline)
@@ -2206,40 +2232,24 @@ async fn build_transaction(
             .map_err(failure)?;
         response["quoteId"] = id.clone().into();
         response["quoteViewId"] = selected.view().view_id.clone().into();
-        let current_hash = match &selected {
-            local_simulation::Selection::ExactIn(c) => {
-                let cache = api.cache.lock().map_err(|_| failure(err("CACHE_LOCK")))?;
-                let current = cache
-                    .get(&id)
-                    .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?;
-                if current.expires <= now_ms() {
-                    return Err(failure(err("QUOTE_EXPIRED")));
-                }
-                api.check_view(&current.view).map_err(failure)?;
-                if current.plan.plan_hash != c.plan.plan_hash {
-                    return Err(failure(err("SNAPSHOT_REORGED")));
-                }
-                c.plan.plan_hash.clone()
+        let current = load_simulation_quote(&api, &id)?;
+        if current.expires() <= now_ms() {
+            return Err(failure(err("QUOTE_EXPIRED")));
+        }
+        api.check_view(current.view()).map_err(failure)?;
+        if current.plan_hash() != selected.plan_hash() {
+            return Err(failure(err("SNAPSHOT_REORGED")));
+        }
+        response["planHash"] = selected.plan_hash().into();
+        if let Some((field, candidate_hash, kind, basis)) = candidate_fields {
+            if shared_candidates::find_evidence(&current.response()["quality"], kind, &candidate_hash)
+                .is_none_or(|row| row["basisPlanHash"] != basis)
+            {
+                return Err(failure(err("EXECUTION_SHARED_CANDIDATE_HASH")));
             }
-            local_simulation::Selection::ExactOut(c) => {
-                let cache = api
-                    .exact_out_cache
-                    .lock()
-                    .map_err(|_| failure(err("CACHE_LOCK")))?;
-                let current = cache
-                    .get(&id)
-                    .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?;
-                if current.expires <= now_ms() {
-                    return Err(failure(err("QUOTE_EXPIRED")));
-                }
-                api.check_view(&current.view).map_err(failure)?;
-                if current.plan.plan_hash != c.plan.plan_hash {
-                    return Err(failure(err("SNAPSHOT_REORGED")));
-                }
-                c.plan.plan_hash.clone()
-            }
-        };
-        response["planHash"] = current_hash.into();
+            response[field] = candidate_hash.into();
+            response["sharedBasisPlanHash"] = basis;
+        }
         response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
         return Ok(Json(response));
     }
@@ -2376,8 +2386,9 @@ async fn simulate_transaction(
             || simulation_request.shared_dag_candidate_hash.is_some()
             || simulation_request.execution_selection_hash.is_some())
             && (simulation_request.check_evm_receipt
-                || simulation_request.signed_evm_transaction.is_some()
-                || simulation_request.signed_op_transaction.is_some())
+                || simulation_request.signed_evm_transaction.is_some())
+        || simulation_request.execution_selection_hash.is_some()
+            && simulation_request.signed_op_transaction.is_some()
     {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
@@ -2477,19 +2488,11 @@ async fn run_simulation(
     let receipt_backend = simulation_request
         .check_evm_receipt
         .then(|| backend.clone());
-    let mut shared_candidate = simulation_request
-        .shared_dag_candidate_hash
-        .map(local_simulation::SharedCandidate::Dag)
-        .or_else(|| {
-            simulation_request
-                .shared_prefix_candidate_hash
-                .map(local_simulation::SharedCandidate::Prefix)
-        })
-        .or_else(|| {
-            simulation_request
-                .shared_suffix_candidate_hash
-                .map(local_simulation::SharedCandidate::Suffix)
-        });
+    let mut shared_candidate = local_simulation::SharedCandidate::from_hashes(
+        simulation_request.shared_suffix_candidate_hash,
+        simulation_request.shared_prefix_candidate_hash,
+        simulation_request.shared_dag_candidate_hash,
+    );
     let selection_hash = simulation_request.execution_selection_hash.or_else(|| {
         if shared_candidate.is_some()
             || simulation_request.signed_evm_transaction.is_some()
@@ -2606,7 +2609,10 @@ async fn run_simulation(
             &cached.response()["quality"], candidate.quality_field(), &digest,
         ).map_or(Value::Null, |row| row["basisPlanHash"].clone());
         backend
-            .execute_shared(api.config.clone(), cached.clone(), deadline, candidate)
+            .execute_shared(
+                api.config.clone(), cached.clone(), deadline, candidate,
+                simulation_request.signed_op_transaction,
+            )
             .await
             .and_then(|mut response| {
                 response[field] = digest.into();
@@ -2743,6 +2749,7 @@ fn record_simulation_evidence(
     quote: &Value,
     baseline: &mut Option<Value>,
     shared: &mut BTreeMap<String, Value>,
+    shared_op: &mut BTreeMap<String, Value>,
 ) -> std::result::Result<(), HttpError> {
     for (field, candidate_kind, mismatch) in [
         (
@@ -2778,6 +2785,11 @@ fn record_simulation_evidence(
                         "nodeSimulation": node,
                     }),
                 );
+            }
+            if response["verification"]["level"] == "LOCAL_SIGNED_HISTORICAL_OP_EXECUTED"
+                && response["verification"]["success"] == true
+            {
+                shared_op.insert(hash.to_owned(), response.clone());
             }
             return Ok(());
         }
@@ -2825,6 +2837,7 @@ fn publish_simulation(
             &current.response,
             &mut current.simulation_evidence,
             &mut current.shared_node_evidence,
+            &mut current.shared_op_evidence,
         )?;
     }
     if response["verification"]["success"] == true {
@@ -2880,6 +2893,7 @@ fn publish_exact_out_simulation(
             &current.response,
             &mut current.simulation_evidence,
             &mut current.shared_node_evidence,
+            &mut current.shared_op_evidence,
         )?;
     }
     if response["verification"]["success"] == true {

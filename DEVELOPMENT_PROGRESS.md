@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- 历史 OP Mainnet 和 Base 的标准 V2 共享前缀、共享后缀和共享 DAG 接入同一签名费用审计。构建和仿真以已发布的候选哈希绑定执行器、交易和金额，独立 Worker 复核池次序、执行器中间余额与实际到账。ExactIn、ExactOut 的签名比较可选择同一报价的多个共享候选，用同一价格簿按实际净额排序。报价策略更新为 `/137`。功能测试待统一执行。 [构建与仿真](dex-router/crates/quote-api/src/local_simulation.rs) · [候选比较](dex-router/crates/quote-api/src/signed_op_comparison.rs)
+
 - Avalanche 冷启动通过移动链头打开执行块时，在原生会话保留已结算执行块和后继头身份。后续回执、独立见证和末次复核沿用该分支，主源换到其他后继分支时可使用满足见证条件的备用源。新增主源在打开执行块后切换后继头的回归，功能测试待统一执行。 [原生读取会话](chain-parser-go/internal/chain/evm/native_runtime.go)
 
 - Avalanche 延迟结算保留从已结算执行块到已观测 finalized 头的后继头身份。在线解析、固定基线与短重组的结算读取及末次复核使用同一组身份。配置多个来源时，仍须取得两份完整见证。首次读取落在另一条后继分支的来源不计入见证，已见证的来源若在末次复核改变锚点，继续拒绝发布。新增同执行块、不同后继头的主备回归，功能测试待统一执行。 [结算头读取](chain-parser-go/internal/chain/evm/native_head.go) · [结算见证](chain-parser-go/internal/chain/evm/chain_receipts_witness.go)

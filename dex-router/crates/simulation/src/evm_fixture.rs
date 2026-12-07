@@ -1825,7 +1825,7 @@ pub struct ApprovalSequence {
     pub swap_environment: ExecutionEnvironment,
 }
 #[derive(Clone, Copy)]
-enum BoundSource<'a> {
+pub(crate) enum BoundSource<'a> {
     ExactIn(&'a BoundEvmExecution, Option<&'a WrapSequence>),
     ExactOut(&'a BoundEvmExactOutExecution, Option<&'a WrapSequence>),
     SharedSuffix(&'a BoundSharedSuffix, &'a SplitExecutor),
@@ -1864,10 +1864,10 @@ impl Serialize for BoundSource<'_> {
         }
     }
 }
-struct BoundView<'a> {
+pub(crate) struct BoundView<'a> {
     context: &'a Context,
-    snapshot: &'a xone_domain::SnapshotRef,
-    transaction: &'a Transaction,
+    pub(crate) snapshot: &'a xone_domain::SnapshotRef,
+    pub(crate) transaction: &'a Transaction,
     executor: &'a ExecutorIdentity,
     touched_pool_ids: Vec<&'a String>,
 }
@@ -1999,7 +1999,7 @@ fn signed_v2_split_checks_the_quote_for_each_leg_on_a_reused_pair() {
 }
 
 impl BoundSource<'_> {
-    fn view(&self) -> BoundView<'_> {
+    pub(crate) fn view(&self) -> BoundView<'_> {
         match self {
             Self::ExactIn(b, _) => BoundView {
                 context: &b.plan.context,
@@ -2027,7 +2027,7 @@ impl BoundSource<'_> {
             Self::Split(b, e, _, _) => BoundView::split(&b.plan, e, &b.transaction, &b.leg_pools),
         }
     }
-    fn validate(&self, pools: &[Pool], allowed: &[String]) -> xone_domain::Result<()> {
+    pub(crate) fn validate(&self, pools: &[Pool], allowed: &[String]) -> xone_domain::Result<()> {
         match self {
             Self::ExactIn(b, _) => validate_bound_execution(b, pools, allowed),
             Self::ExactOut(b, _) => validate_bound_exact_out_execution(b, pools, allowed),
@@ -2056,7 +2056,7 @@ impl BoundSource<'_> {
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn simulate_execution(
+pub(crate) fn simulate_execution(
     source: BoundSource<'_>,
     pools: &[Pool],
     allowlist: &[String],
