@@ -110,6 +110,16 @@ pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<St
         }
         identity["execution_selection_hash"] = selected.clone();
     }
+    if quote["verification"]["level"] == "VERIFIED" {
+        let execution_block = &quote["verification"]["executionContextBlockHash"];
+        if !execution_block.is_string()
+            || identity.get("execution_selection_hash").is_some()
+                && quote["quality"]["costRanking"]["executionSelection"]["executionBlockHash"] != *execution_block
+        {
+            return Err(err("EXECUTION_SELECTION_HASH_MISMATCH"));
+        }
+        identity["verified_execution_block_hash"] = execution_block.clone();
+    }
     let digest = hash(&identity)?;
     let id = if quote["kind"] == "EXACT_OUT" {
         format!("xo-{digest}")
@@ -142,6 +152,31 @@ fn quote_ids_bind_the_final_selection_for_both_amount_directions() {
         let second_id = bind_quote_id(identity.clone(), &mut shared).unwrap();
         assert_ne!(second_id, first_id);
         assert_eq!(shared["quoteId"], second_id);
+    }
+}
+
+#[test]
+fn verified_quote_ids_bind_the_observed_successor_for_ordered_and_shared_execution() {
+    let identity = json!({"plan_hash":"same plan", "expires":1000, "request_hash":"same request"});
+    for kind in ["EXACT_IN", "EXACT_OUT"] {
+        let mut quote = json!({
+            "kind":kind,
+            "verification":{"level":"VERIFIED","executionContextBlockHash":"first"},
+        });
+        let first = bind_quote_id(identity.clone(), &mut quote).unwrap();
+        quote["verification"]["executionContextBlockHash"] = "second".into();
+        let second = bind_quote_id(identity.clone(), &mut quote).unwrap();
+        assert_ne!(first, second);
+
+        quote["executionSelectionHash"] = "shared".into();
+        quote["quality"]["costRanking"]["executionSelection"] =
+            json!({"selectionHash":"shared","executionBlockHash":"first"});
+        assert_eq!(
+            bind_quote_id(identity.clone(), &mut quote).unwrap_err().0,
+            "EXECUTION_SELECTION_HASH_MISMATCH"
+        );
+        quote["quality"]["costRanking"]["executionSelection"]["executionBlockHash"] = "second".into();
+        assert_ne!(bind_quote_id(identity.clone(), &mut quote).unwrap(), second);
     }
 }
 
@@ -233,45 +268,7 @@ impl Api {
             }
             return Ok((None, None));
         };
-        // Fee ranking and verification use the same pinned valuation.
-        let backend = cost_backend.cloned().unwrap_or(backend);
-        let chain = self
-            .config
-            .config
-            .chains
-            .iter()
-            .find(|chain| chain.key == selected.context().chain_key)
-            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
         self.check_verified_view(selected.view(), selected.expires())?;
-        let backend = if self.config.config.simulation.evm_cancun_verified_rpc_state {
-            if backend.fixture().state_anchor.chain_key != chain.key
-                || backend.fixture().state_anchor.genesis_hash != chain.genesis_hash
-            {
-                return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
-            }
-            let fixture = evm_receipt::refresh_simulation_fixture(
-                self,
-                backend.fixture(),
-                &selected.view().reference.block,
-                deadline,
-            )
-            .await
-            .map_err(verification_error)?;
-            let caller = selected.context().caller.clone();
-            let prepared = tokio::task::spawn_blocking(move || {
-                backend.with_verified_fixture(fixture, &caller)
-            });
-            tokio::time::timeout_at(deadline.into(), prepared)
-                .await
-                .map_err(|_| err("BUDGET_EXHAUSTED"))?
-                .map_err(|_| err("SIMULATION_FAILED"))?
-                .map_err(|_| err("SIMULATION_FAILED"))?
-        } else {
-            if !backend.matches_snapshot(&selected.view().reference, &chain.genesis_hash) {
-                return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
-            }
-            backend
-        };
         let supports_shared = backend.has_shared_executor(true, true, true);
         if !ordered_execution_available && supports_shared
             && cost_backend.is_some() && backend.price_identity().is_some()
@@ -321,6 +318,52 @@ impl Api {
         )
             .await
             .map(|(evidence, replacement)| (Some(evidence), replacement))
+    }
+
+    /// Fix the execution context before any fee simulations. Every candidate
+    /// and the final independent comparison use the same prepared backend.
+    pub(super) async fn prepare_verified_backend(
+        &self,
+        verified_backend: Option<Arc<local_simulation::LocalSimulation>>,
+        cost_backend: Option<&Arc<local_simulation::LocalSimulation>>,
+        view: &QuoteView,
+        caller: &str,
+        deadline: Instant,
+    ) -> Result<Option<Arc<local_simulation::LocalSimulation>>> {
+        let Some(backend) = verified_backend else {
+            return Ok(None);
+        };
+        let backend = cost_backend.cloned().unwrap_or(backend);
+        let block = &view.reference.block;
+        let chain = self.config.config.chains.iter()
+            .find(|chain| chain.key == block.chain_key)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        if !self.config.config.simulation.evm_cancun_verified_rpc_state {
+            if !backend.matches_snapshot(&view.reference, &chain.genesis_hash) {
+                return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
+            }
+            return Ok(Some(backend));
+        }
+        if backend.fixture().state_anchor.chain_key != chain.key
+            || backend.fixture().state_anchor.genesis_hash != chain.genesis_hash
+        {
+            return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
+        }
+        let fixture = evm_receipt::refresh_simulation_fixture(self, backend.fixture(), block, deadline)
+            .await
+            .map_err(verification_error)?;
+        let caller = caller.to_owned();
+        let prepared = tokio::task::spawn_blocking(move || backend.with_verified_fixture(fixture, &caller));
+        let backend = tokio::time::timeout_at(deadline.into(), prepared)
+            .await
+            .map_err(|_| err("BUDGET_EXHAUSTED"))?
+            .map_err(|_| err("SIMULATION_FAILED"))?
+            .map_err(|_| err("SIMULATION_FAILED"))?;
+        self.check_view(view)?;
+        if self.replica.view(&block.chain_key)?.view_id != view.view_id {
+            return Err(err("QUOTE_STATE_CHANGED"));
+        }
+        Ok(Some(backend))
     }
 
     async fn verify_ranked_executions(
@@ -476,7 +519,9 @@ impl Api {
         )
         .await
         .map_err(verification_error)?;
+        let verified_execution_block = &backend.fixture().execution_environment.block_hash;
         if !native["settlement"].is_object()
+            || native["executionContextBlockHash"] != *verified_execution_block
             || native["settlement"]["actualInputConsumed"] != quote["consumedIn"]
             || native["settlement"]["actualBuyAmount"] != quote["grossBuyAmount"]
             || execution_selection.is_some()
@@ -499,6 +544,7 @@ impl Api {
         }
         let mut verification = json!({
             "level":"VERIFIED","success":true,"planHash":plan_hash,
+            "executionContextBlockHash":verified_execution_block,
             "simulatorVersion":simulator_version,"evidenceId":hash(&evidence)?,
         });
         if let Some(hash) = execution_selection {

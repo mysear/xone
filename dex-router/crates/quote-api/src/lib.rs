@@ -700,6 +700,10 @@ impl Api {
             return Ok(response);
         }
         let _quote_permit = Arc::new(self.acquire_quote_capacity(&request.chain_key)?);
+        let verified_backend = self.prepare_verified_backend(
+            verified_backend, cost_backend.as_ref(), &view, &request.caller, deadline,
+        ).await?;
+        let cost_backend = cost_backend.map(|backend| verified_backend.clone().unwrap_or(backend));
         let worker_permit = _quote_permit.clone();
         let traversal_consumed = state_policy::quote_traversal_counter();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2482,7 +2486,13 @@ async fn run_simulation(
     if shared_candidate.is_none() && cached.response()["quality"]["orderedExecutionAvailable"] == false {
         return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
     }
+    let ordered_quote_replay = shared_candidate.is_none()
+        && simulation_request.signed_evm_transaction.is_none()
+        && simulation_request.signed_op_transaction.is_none()
+        && !simulation_request.check_trident_source_state
+        && cached.response()["verification"]["level"] == "VERIFIED";
     let verified_execution = simulation_request.verified_v2_build
+        || ordered_quote_replay
         || execution_selection.as_ref().is_some_and(|(selection_hash, _)| {
             cached.response()["executionSelectionHash"] == *selection_hash
                 && quote_verification::is_verified_v2_execution(cached.response())
@@ -2529,6 +2539,15 @@ async fn run_simulation(
     } else {
         backend
     };
+    if verified_execution
+        && cached.response()["verification"]["executionContextBlockHash"]
+            != backend.fixture().execution_environment.block_hash
+    {
+        return Err(simulation_failure(local_simulation::Failure::new(
+            "EVM_NODE_SIMULATION_REORGED",
+            "verification",
+        )));
+    }
     if let Some((_, choice)) = &execution_selection {
         let block = choice["executionBlockHash"]
             .as_str()

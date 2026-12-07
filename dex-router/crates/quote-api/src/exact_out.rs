@@ -261,6 +261,10 @@ impl Api {
             return Ok(response);
         }
         let _quote_permit = Arc::new(self.acquire_quote_capacity(&request.chain_key)?);
+        let verified_backend = self.prepare_verified_backend(
+            verified_backend, cost_backend.as_ref(), &view, &request.caller, deadline,
+        ).await?;
+        let cost_backend = cost_backend.map(|backend| verified_backend.clone().unwrap_or(backend));
         let worker_permit = _quote_permit.clone();
         let traversal_consumed = state_policy::quote_traversal_counter();
         let cancelled = Arc::new(AtomicBool::new(false));
