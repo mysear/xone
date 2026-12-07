@@ -2,6 +2,7 @@ package journal
 
 import (
 	"encoding/json"
+	"math/big"
 	"os"
 	"sort"
 	"strings"
@@ -314,6 +315,14 @@ func TestConcentratedSwapStateBindsTipAfterLaterMint(t *testing.T) {
 	u.NormalizedFacts.Blocks[0].Swaps = nil
 	u.NormalizedFacts.Blocks[0].Liquidity = []domain.LiquidityFact{init}
 	p.V3.Liquidity = "5"
+	p.V3.TickWords = []domain.V3BitmapWord{
+		{WordPos: -1, Bitmap: domain.Amount(new(big.Int).Lsh(big.NewInt(1), 255).String())},
+		{WordPos: 0, Bitmap: "2"},
+	}
+	p.V3.Ticks = []domain.V3Tick{
+		{Tick: -60, LiquidityGross: "5", LiquidityNet: "5"},
+		{Tick: 60, LiquidityGross: "5", LiquidityNet: "-5"},
+	}
 	if err = u.ValidateFacts(); err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +334,11 @@ func TestConcentratedSwapStateBindsTipAfterLaterMint(t *testing.T) {
 	if err != nil || u.NormalizedFacts.Blocks[0].Liquidity[0].Initialization == nil || *u.NormalizedFacts.Blocks[0].Liquidity[0].Initialization != *init.Initialization {
 		t.Fatal("lost initialization on the wire", err)
 	}
+	p.V3.Ticks[0].LiquidityGross = "7"
+	if err = u.ValidateFacts(); err == nil || err.Error() != "V3_INITIALIZED_TICK_LIQUIDITY_MISMATCH" {
+		t.Fatal("unreplayed initialized tick was accepted", err)
+	}
+	p.V3.Ticks[0].LiquidityGross = "5"
 	p.V3.Liquidity = "0"
 	if err = u.ValidateFacts(); err == nil || err.Error() != "V3_ACTIVE_LIQUIDITY_MISMATCH" {
 		t.Fatal("missing liquidity after initialization was accepted", err)

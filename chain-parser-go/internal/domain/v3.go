@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"sort"
 	"strings"
 )
 
@@ -33,6 +34,57 @@ type V3State struct {
 	MaxSteps                 uint32         `json:"max_steps"`
 	TickWords                []V3BitmapWord `json:"tick_words"`
 	Ticks                    []V3Tick       `json:"ticks"`
+}
+
+func (v *V3State) CoversPositionTick(tick int32) bool {
+	if v.TickSpacing <= 0 || tick%v.TickSpacing != 0 {
+		return false
+	}
+	word := (tick / v.TickSpacing) >> 8
+	i := sort.Search(len(v.TickWords), func(i int) bool { return v.TickWords[i].WordPos >= word })
+	return i < len(v.TickWords) && v.TickWords[i].WordPos == word
+}
+
+type V3TickLiquidity struct {
+	gross, net big.Int
+}
+
+func (v *V3State) PositionTickLiquidity(tick int32) (*V3TickLiquidity, error) {
+	liquidity := new(V3TickLiquidity)
+	i := sort.Search(len(v.Ticks), func(i int) bool { return v.Ticks[i].Tick >= tick })
+	if i == len(v.Ticks) || v.Ticks[i].Tick != tick {
+		return liquidity, nil
+	}
+	row := v.Ticks[i]
+	net, err := ParseLiquidityNet(row.LiquidityNet)
+	if err != nil {
+		return nil, err
+	}
+	liquidity.gross.Set(row.LiquidityGross.Big())
+	liquidity.net.Set(net)
+	return liquidity, nil
+}
+
+func (v *V3TickLiquidity) Apply(delta *big.Int, upper bool) bool {
+	v.gross.Add(&v.gross, delta)
+	if upper {
+		v.net.Sub(&v.net, delta)
+	} else {
+		v.net.Add(&v.net, delta)
+	}
+	// big.Int.BitLen measures the magnitude. The signed lower bound
+	// -2^127 is the only valid int128 with a 128-bit magnitude.
+	netFits := v.net.BitLen() < 128 ||
+		(v.net.Sign() < 0 && v.net.BitLen() == 128 && v.net.TrailingZeroBits() == 127)
+	return v.gross.Sign() >= 0 && v.gross.BitLen() <= 128 && v.net.CmpAbs(&v.gross) <= 0 && netFits
+}
+
+func (v *V3TickLiquidity) Matches(state *V3State, tick int32) (bool, error) {
+	actual, err := state.PositionTickLiquidity(tick)
+	if err != nil {
+		return false, err
+	}
+	return v.gross.Cmp(&actual.gross) == 0 && v.net.Cmp(&actual.net) == 0, nil
 }
 
 func (p Pool) ConcentratedCore() *V3State {

@@ -364,14 +364,17 @@ func validateConcentratedSwapSnapshots(blocks []domain.FactBlock, pools map[stri
 		liquidity    *big.Int
 	}
 	last := make(map[string]anchor)
+	initializedTicks := make(map[string]map[int32]*domain.V3TickLiquidity)
+	seenPositions := make(map[string]bool)
 	for _, block := range blocks {
 		initialization := make(map[string]uint64)
 		for _, event := range block.Liquidity {
 			if state := event.Initialization; state != nil {
-				if _, exists := last[event.PoolID]; exists {
+				if _, exists := last[event.PoolID]; exists || seenPositions[event.PoolID] {
 					return errors.New("FACT_CL_INITIALIZATION_ORDER")
 				}
 				initialization[event.PoolID] = event.LogIndex
+				initializedTicks[event.PoolID] = make(map[int32]*domain.V3TickLiquidity)
 				last[event.PoolID] = anchor{state, block.Block.Number, event.LogIndex, new(big.Int)}
 			}
 		}
@@ -386,20 +389,38 @@ func validateConcentratedSwapSnapshots(blocks []domain.FactBlock, pools map[stri
 			}
 		}
 		for _, event := range block.Liquidity {
-			update, ok := last[event.PoolID]
 			change := event.Concentrated
-			if index, init := initialization[event.PoolID]; change != nil && init && event.LogIndex <= index {
+			if change == nil {
+				continue
+			}
+			if index, init := initialization[event.PoolID]; init && event.LogIndex <= index {
 				return errors.New("FACT_CL_INITIALIZATION_ORDER")
 			}
-			if !ok || change == nil || (update.block == block.Block.Number && event.LogIndex <= update.index) ||
+			seenPositions[event.PoolID] = true
+			delta := change.Liquidity.Big()
+			if event.Kind == "BURN" {
+				delta.Neg(delta)
+			}
+			if ticks := initializedTicks[event.PoolID]; ticks != nil {
+				core := pools[event.PoolID].ConcentratedCore()
+				for side, tick := range [2]int32{change.TickLower, change.TickUpper} {
+					if !core.CoversPositionTick(tick) {
+						continue
+					}
+					if ticks[tick] == nil {
+						ticks[tick] = new(domain.V3TickLiquidity)
+					}
+					if !ticks[tick].Apply(delta, side == 1) {
+						return errors.New("V3_INITIALIZED_TICK_LIQUIDITY_WIDTH")
+					}
+				}
+			}
+			update, ok := last[event.PoolID]
+			if !ok || (update.block == block.Block.Number && event.LogIndex <= update.index) ||
 				update.state.Tick < change.TickLower || update.state.Tick >= change.TickUpper {
 				continue
 			}
-			if event.Kind == "MINT" {
-				update.liquidity.Add(update.liquidity, change.Liquidity.Big())
-			} else {
-				update.liquidity.Sub(update.liquidity, change.Liquidity.Big())
-			}
+			update.liquidity.Add(update.liquidity, delta)
 			if update.liquidity.Sign() < 0 || update.liquidity.BitLen() > 128 {
 				return errors.New("V3_ACTIVE_LIQUIDITY_WIDTH")
 			}
@@ -412,6 +433,22 @@ func validateConcentratedSwapSnapshots(blocks []domain.FactBlock, pools map[stri
 		}
 		if core.Liquidity != domain.Amount(update.liquidity.String()) {
 			return errors.New("V3_ACTIVE_LIQUIDITY_MISMATCH")
+		}
+		if ticks := initializedTicks[poolID]; ticks != nil {
+			for _, row := range core.Ticks {
+				if ticks[row.Tick] == nil {
+					return errors.New("V3_INITIALIZED_TICK_LIQUIDITY_MISMATCH")
+				}
+			}
+			for tick, expected := range ticks {
+				matches, err := expected.Matches(core, tick)
+				if err != nil {
+					return err
+				}
+				if !matches {
+					return errors.New("V3_INITIALIZED_TICK_LIQUIDITY_MISMATCH")
+				}
+			}
 		}
 	}
 	return nil

@@ -3,7 +3,6 @@ package reducer
 import (
 	"errors"
 	"math/big"
-	"sort"
 
 	"xone/chain-parser-go/internal/domain"
 )
@@ -14,7 +13,7 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 	hasPositions := false
 	for _, block := range blocks {
 		for _, event := range block.Liquidity {
-			hasPositions = hasPositions || event.Concentrated != nil
+			hasPositions = hasPositions || event.Concentrated != nil || event.Initialization != nil
 		}
 	}
 	if !hasPositions {
@@ -43,14 +42,19 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 			after[pool.PoolID] = core
 		}
 	}
+	for _, block := range blocks {
+		for _, event := range block.Liquidity {
+			if event.Initialization != nil && before[event.PoolID] != nil {
+				return errors.New("FACT_CL_INITIALIZATION_ORDER")
+			}
+		}
+	}
 	active := make(map[string]*big.Int)
 	type boundaryKey struct {
 		pool string
 		tick int32
 	}
-	type amounts struct{ gross, net *big.Int }
-	boundaries := make(map[boundaryKey]amounts)
-	netLimit := new(big.Int).Lsh(big.NewInt(1), 127)
+	boundaries := make(map[boundaryKey]*domain.V3TickLiquidity)
 	for _, block := range blocks {
 		for _, event := range block.Liquidity {
 			change, core := event.Concentrated, before[event.PoolID]
@@ -69,26 +73,17 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 					key := boundaryKey{event.PoolID, tick}
 					value, exists := boundaries[key]
 					if !exists {
-						if !coversPositionTick(core, tick) || !coversPositionTick(next, tick) {
+						if !core.CoversPositionTick(tick) || !next.CoversPositionTick(tick) {
 							continue
 						}
-						gross, net, err := positionTickAmounts(core, tick)
+						var err error
+						value, err = core.PositionTickLiquidity(tick)
 						if err != nil {
 							return err
 						}
-						value = amounts{gross, net}
 						boundaries[key] = value
 					}
-					value.gross.Add(value.gross, delta)
-					if side == 0 {
-						value.net.Add(value.net, delta)
-					} else {
-						value.net.Sub(value.net, delta)
-					}
-					if value.gross.Sign() < 0 || value.gross.BitLen() > 128 || value.net.CmpAbs(value.gross) > 0 {
-						return errors.New("V3_PARENT_TICK_LIQUIDITY_WIDTH")
-					}
-					if cmp := value.net.CmpAbs(netLimit); cmp > 0 || cmp == 0 && value.net.Sign() > 0 {
+					if !value.Apply(delta, side == 1) {
 						return errors.New("V3_PARENT_TICK_LIQUIDITY_WIDTH")
 					}
 				}
@@ -111,11 +106,11 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 		}
 	}
 	for key, value := range boundaries {
-		gross, net, err := positionTickAmounts(after[key.pool], key.tick)
+		matches, err := value.Matches(after[key.pool], key.tick)
 		if err != nil {
 			return err
 		}
-		if value.gross.Cmp(gross) != 0 || value.net.Cmp(net) != 0 {
+		if !matches {
 			return errors.New("V3_PARENT_TICK_LIQUIDITY_MISMATCH")
 		}
 	}
@@ -129,23 +124,4 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 		}
 	}
 	return nil
-}
-
-func coversPositionTick(state *domain.V3State, tick int32) bool {
-	if state.TickSpacing <= 0 || tick%state.TickSpacing != 0 {
-		return false
-	}
-	word := (tick / state.TickSpacing) >> 8
-	i := sort.Search(len(state.TickWords), func(i int) bool { return state.TickWords[i].WordPos >= word })
-	return i < len(state.TickWords) && state.TickWords[i].WordPos == word
-}
-
-func positionTickAmounts(state *domain.V3State, tick int32) (*big.Int, *big.Int, error) {
-	i := sort.Search(len(state.Ticks), func(i int) bool { return state.Ticks[i].Tick >= tick })
-	if i == len(state.Ticks) || state.Ticks[i].Tick != tick {
-		return new(big.Int), new(big.Int), nil
-	}
-	row := state.Ticks[i]
-	net, err := domain.ParseLiquidityNet(row.LiquidityNet)
-	return row.LiquidityGross.Big(), net, err
 }

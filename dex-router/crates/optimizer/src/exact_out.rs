@@ -14,6 +14,7 @@ use num_bigint::BigUint;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Ordering,
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     sync::atomic::AtomicBool,
     time::Instant,
@@ -22,11 +23,40 @@ use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
     exact_out::{
         compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, ExactOutPathQuote,
-        ExactOutSnapshot,
-        SHARED_CURVE_REPRICING_LIMIT,
+        ExactOutSnapshot, SHARED_CURVE_REPRICING_LIMIT,
     },
     Edge, Funds,
 };
+
+pub const EXACT_OUT_GRID_PREFIXES_PER_CELL: usize = 4;
+
+#[derive(Clone)]
+struct GridPrefix {
+    input: BigUint,
+    gross: BigUint,
+    surplus: BTreeMap<String, Amount>,
+    previous: Option<(usize, usize, usize, usize)>,
+}
+
+impl GridPrefix {
+    fn quality(&self, other: &Self) -> Ordering {
+        self.input
+            .cmp(&other.input)
+            .then_with(|| other.gross.cmp(&self.gross))
+    }
+
+    // Lower gross delivery can leave room for further surplus at the final
+    // token. At equal input, both prefixes must deliver the same gross amount
+    // before aggregate intermediate surplus alone can decide dominance.
+    fn dominates(&self, other: &Self) -> bool {
+        (self.input < other.input && self.gross <= other.gross
+            || self.input == other.input && self.gross == other.gross)
+            && self.surplus.iter().all(|(token, amount)| {
+                other.surplus.get(token).is_some_and(|other| amount <= other)
+            })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactOutProposal {
@@ -504,8 +534,8 @@ impl Solver<'_, '_, '_> {
                         && candidate.routes.len() < old.routes.len())))
     }
 
-    /// Rank an independent prefix by required input, then actual delivery.
-    /// If delivery hits a width limit, a discarded prefix may still fit.
+    /// Retain alternative prefixes when their settlement amounts leave
+    /// different room for the remaining independent shards.
     fn independent_grid(
         &mut self,
         splits: usize,
@@ -513,13 +543,6 @@ impl Solver<'_, '_, '_> {
         evaluation_end: usize,
         completed: &mut BTreeSet<Vec<(usize, usize)>>,
     ) -> Result<bool> {
-        #[derive(Clone)]
-        struct Cell {
-            input: BigUint,
-            gross: BigUint,
-            surplus: BTreeMap<String, Amount>,
-            previous: Option<(usize, usize, usize)>,
-        }
         struct ShardQuote {
             input: Amount,
             gross: Amount,
@@ -537,8 +560,8 @@ impl Solver<'_, '_, '_> {
         let width = parts + 1;
         let count = 1usize << indices.len();
         let splits = splits.min(indices.len());
-        let mut cells = vec![None; count * width];
-        cells[0] = Some(Cell {
+        let mut cells = vec![Vec::<GridPrefix>::new(); count * width];
+        cells[0].push(GridPrefix {
             input: BigUint::zero(),
             gross: BigUint::zero(),
             surplus: BTreeMap::new(),
@@ -551,13 +574,17 @@ impl Solver<'_, '_, '_> {
         let mut grid_evaluation_limit = false;
         let mut input_pruned = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
+            // Every transition sets a new bit. Once a mask is visited,
+            // its prefix indices stay stable for winner reconstruction.
             for mask in 0..count {
                 let used_routes = mask.count_ones() as usize;
                 if used_routes >= splits {
                     continue;
                 }
-                for used in 0..parts {
-                    let Some(current) = cells[mask * width + used].as_ref() else {
+                for slot in 0..parts * EXACT_OUT_GRID_PREFIXES_PER_CELL {
+                    let used = slot / EXACT_OUT_GRID_PREFIXES_PER_CELL;
+                    let variant = slot % EXACT_OUT_GRID_PREFIXES_PER_CELL;
+                    let Some(current) = cells[mask * width + used].get(variant) else {
                         continue;
                     };
                     // Every additional shard consumes positive input. Once a
@@ -570,9 +597,7 @@ impl Solver<'_, '_, '_> {
                     }
                     self.execution
                         .check(self.best.is_some() || best_mask.is_some())?;
-                    let current_input = current.input.clone();
-                    let current_gross = current.gross.clone();
-                    let current_surplus = current.surplus.clone();
+                    let current = current.clone();
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
                             continue;
@@ -629,13 +654,12 @@ impl Solver<'_, '_, '_> {
                             let Some(quote) = quote.as_ref() else {
                                 continue;
                             };
-                            let input = &current_input + &quote.input.0;
+                            let input = &current.input + &quote.input.0;
                             if input.bits() > 256 {
                                 continue;
                             }
-                            let gross = &current_gross + &quote.gross.0;
+                            let gross = &current.gross + &quote.gross.0;
                             if gross.bits() > output_bits {
-                                needs_ordered_replay = true;
                                 continue;
                             }
                             if input > self.max_input.0 {
@@ -646,44 +670,49 @@ impl Solver<'_, '_, '_> {
                                 }
                                 continue;
                             }
-                            let mut surplus = current_surplus.clone();
+                            let mut surplus = current.surplus.clone();
                             if quote.surplus.iter().any(|(token, amount)| {
                                 let total = surplus.entry(token.clone()).or_insert_with(Amount::zero);
                                 total.0 += &amount.0;
                                 total.0.bits() > output_bits
                             }) {
-                                // A different prefix of this subset could
-                                // have left less surplus of the same token.
-                                needs_ordered_replay = true;
                                 continue;
                             }
                             let next_mask = mask | (1 << bit);
                             let position = next_mask * width + end;
-                            if cells[position]
-                                .as_ref()
-                                .is_some_and(|cell| {
-                                    cell.input < input || (cell.input == input && cell.gross >= gross)
-                                })
-                            {
-                                continue;
-                            }
-                            if end == parts {
-                                if best_mask.is_none_or(|best| {
-                                    let incumbent = cells[best * width + parts]
-                                        .as_ref()
-                                        .expect("winning cell");
-                                    (&input, std::cmp::Reverse(&gross), next_mask.count_ones())
-                                        < (&incumbent.input, std::cmp::Reverse(&incumbent.gross), best.count_ones())
-                                }) {
-                                    best_mask = Some(next_mask);
-                                }
-                            }
-                            cells[position] = Some(Cell {
+                            let next = GridPrefix {
                                 input,
                                 gross,
                                 surplus,
-                                previous: Some((mask, used, index)),
-                            });
+                                previous: Some((mask, used, variant, index)),
+                            };
+                            if end == parts {
+                                let cell = &mut cells[position];
+                                if cell.first().is_some_and(|old| !next.quality(old).is_lt()) {
+                                    continue;
+                                }
+                                cell.clear();
+                                cell.push(next);
+                                if best_mask.is_none_or(|best| {
+                                    cells[position][0].quality(&cells[best * width + parts][0])
+                                        .then_with(|| next_mask.count_ones().cmp(&best.count_ones()))
+                                        .is_lt()
+                                }) {
+                                    best_mask = Some(next_mask);
+                                }
+                                continue;
+                            }
+                            let cell = &mut cells[position];
+                            if cell.iter().any(|old| old.dominates(&next)) {
+                                continue;
+                            }
+                            cell.retain(|old| !next.dominates(old));
+                            let index = cell.partition_point(|old| !next.quality(old).is_lt());
+                            cell.insert(index, next);
+                            if cell.len() > EXACT_OUT_GRID_PREFIXES_PER_CELL {
+                                cell.pop();
+                                needs_ordered_replay = true;
+                            }
                         }
                     }
                 }
@@ -695,15 +724,13 @@ impl Solver<'_, '_, '_> {
         // unaffordable allocation exists. Leave that case to ordered replay.
         let needs_input_check = input_pruned && best_mask.is_none() && !self.over_budget;
         if let Some(mut mask) = best_mask {
-            let expected = cells[mask * width + parts]
-                .as_ref()
-                .expect("winning cell");
+            let expected = &cells[mask * width + parts][0];
             let mut end = parts;
+            let mut variant = 0;
             let mut proposals = Vec::new();
             let mut plan = Vec::new();
-            while let Some((previous, used, path)) = cells[mask * width + end]
-                .as_ref()
-                .and_then(|cell| cell.previous)
+            while let Some((previous, used, previous_variant, path)) =
+                cells[mask * width + end][variant].previous
             {
                 proposals.push(ExactOutProposal {
                     edges: self.paths[path].edges.clone(),
@@ -712,34 +739,18 @@ impl Solver<'_, '_, '_> {
                 plan.push((path, end));
                 mask = previous;
                 end = used;
+                variant = previous_variant;
             }
             proposals.reverse();
             plan.reverse();
             self.evaluations += 1;
-            let allocation = match evaluate_allocation_context(
+            let allocation = evaluate_allocation_context(
                 self.pools,
                 &proposals,
                 self.output,
                 self.max_input,
                 self.funds,
-            ) {
-                Ok(allocation) => allocation,
-                Err(error)
-                    if matches!(
-                        error.0.as_str(),
-                        "EXACT_OUT_SOLANA_AMOUNT_WIDTH" | "EXACT_OUT_INTERMEDIATE_SURPLUS_OVERFLOW"
-                    ) =>
-                {
-                    // The grid tracks input but cannot constrain the sum of
-                    // intermediate surplus from different shards.
-                    completed.insert(plan);
-                    if refinement_cutoff {
-                        return Err(err(REFINEMENT_CUTOFF));
-                    }
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
+            )?;
             let actual_surplus = allocation.intermediate_surplus()?;
             if allocation.required_input.0 != expected.input
                 || allocation.gross_output().0 != expected.gross

@@ -1,6 +1,40 @@
 use crate::{err, wire, Amount, BlockRef, Pool, Result, Snapshot};
+use num_bigint::{BigInt, Sign};
+use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn covers_position_tick(state: &crate::v3::V3State, tick: i32) -> bool {
+    if state.tick_spacing <= 0 || tick % state.tick_spacing != 0 {
+        return false;
+    }
+    let word = (tick / state.tick_spacing).div_euclid(256);
+    state.tick_words.binary_search_by_key(&word, |row| row.word_pos).is_ok()
+}
+
+fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigInt, BigInt)> {
+    let Ok(index) = state.ticks.binary_search_by_key(&tick, |row| row.tick) else {
+        return Ok((BigInt::default(), BigInt::default()));
+    };
+    let row = &state.ticks[index];
+    Ok((
+        BigInt::from(row.liquidity_gross.0.clone()),
+        BigInt::from(crate::v3::parse_liquidity_net(&row.liquidity_net)?),
+    ))
+}
+
+fn apply_position_tick((gross, net): &mut (BigInt, BigInt), delta: &BigInt, upper: bool) -> bool {
+    *gross += delta;
+    if upper {
+        *net -= delta;
+    } else {
+        *net += delta;
+    }
+    gross.sign() != Sign::Minus
+        && gross.bits() <= 128
+        && net.magnitude() <= gross.magnitude()
+        && net.to_i128().is_some()
+}
 
 impl Pool {
     pub fn concentrated_core(&self) -> Option<&crate::v3::V3State> {
@@ -512,15 +546,19 @@ impl FactBatch {
             pool.concentrated_core().map(|core| (pool.pool_id.as_str(), core))
         }).collect::<BTreeMap<_, _>>();
         let mut last = BTreeMap::new();
+        let mut initialized_ticks = BTreeMap::<&str, BTreeMap<i32, (BigInt, BigInt)>>::new();
+        let mut seen_positions = BTreeSet::new();
         for block in &self.blocks {
             let mut initialized = BTreeMap::new();
             for event in &block.liquidity {
                 if let Some(state) = &event.initialization {
-                    if last.contains_key(event.pool_id.as_str()) {
+                    let id = event.pool_id.as_str();
+                    if last.contains_key(id) || seen_positions.contains(id) {
                         return Err(err("FACT_CL_INITIALIZATION_ORDER"));
                     }
-                    initialized.insert(event.pool_id.as_str(), event.log_index);
-                    last.insert(event.pool_id.as_str(), (state, block.block.number_or_slot, event.log_index, state.liquidity.0.clone()));
+                    initialized.insert(id, event.log_index);
+                    initialized_ticks.insert(id, BTreeMap::new());
+                    last.insert(id, (state, block.block.number_or_slot, event.log_index, state.liquidity.0.clone()));
                 }
             }
             // Later swaps in the same block supersede previous anchors.
@@ -533,15 +571,29 @@ impl FactBatch {
                 }
             }
             for event in &block.liquidity {
-                let Some((state, number, index, liquidity)) = last.get_mut(event.pool_id.as_str()) else {
-                    continue;
-                };
                 let Some(change) = &event.concentrated else {
                     continue;
                 };
-                if initialized.get(event.pool_id.as_str()).is_some_and(|index| event.log_index <= *index) {
+                let id = event.pool_id.as_str();
+                if initialized.get(id).is_some_and(|index| event.log_index <= *index) {
                     return Err(err("FACT_CL_INITIALIZATION_ORDER"));
                 }
+                seen_positions.insert(id);
+                if let Some(ticks) = initialized_ticks.get_mut(id) {
+                    let core = cores.get(id).ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                    let sign = if event.kind == "BURN" { Sign::Minus } else { Sign::Plus };
+                    let delta = BigInt::from_biguint(sign, change.liquidity.0.clone());
+                    for (upper, tick) in [(false, change.tick_lower), (true, change.tick_upper)] {
+                        if covers_position_tick(core, tick)
+                            && !apply_position_tick(ticks.entry(tick).or_default(), &delta, upper)
+                        {
+                            return Err(err("V3_INITIALIZED_TICK_LIQUIDITY_WIDTH"));
+                        }
+                    }
+                }
+                let Some((state, number, index, liquidity)) = last.get_mut(id) else {
+                    continue;
+                };
                 if (*number == block.block.number_or_slot && event.log_index <= *index)
                     || !(change.tick_lower..change.tick_upper).contains(&state.tick)
                 {
@@ -566,6 +618,16 @@ impl FactBatch {
             }
             if core.liquidity.0 != liquidity {
                 return Err(err("V3_ACTIVE_LIQUIDITY_MISMATCH"));
+            }
+            if let Some(ticks) = initialized_ticks.get(id) {
+                if core.ticks.iter().any(|row| !ticks.contains_key(&row.tick)) {
+                    return Err(err("V3_INITIALIZED_TICK_LIQUIDITY_MISMATCH"));
+                }
+                for (&tick, expected) in ticks {
+                    if &position_tick_amounts(core, tick)? != expected {
+                        return Err(err("V3_INITIALIZED_TICK_LIQUIDITY_MISMATCH"));
+                    }
+                }
             }
         }
         Ok(())
