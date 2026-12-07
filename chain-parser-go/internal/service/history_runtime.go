@@ -19,6 +19,16 @@ import (
 var ErrHistoryClosed = errors.New("HISTORY_CLOSED")
 var ErrHistoryBusy = errors.New("HISTORY_BUSY")
 
+const historySourceRateLimited = "HISTORY_SOURCE_RATE_LIMITED"
+
+type historySourceCooldown struct {
+	until time.Time
+	cause error
+}
+
+func (e *historySourceCooldown) Error() string { return historySourceRateLimited }
+func (e *historySourceCooldown) Unwrap() error { return e.cause }
+
 func historyCatalogFailureCode(err error) string {
 	for _, failure := range []error{evm.ErrHistoryCatalogBudget, evm.ErrHistoryCatalogDeadline} {
 		if errors.Is(err, failure) {
@@ -364,9 +374,13 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	}
 	code := "HISTORY_SOURCE_RETRY"
 	catalogFailure := historyCatalogFailureCode(e)
+	var sourceCooldown *historySourceCooldown
+	errors.As(e, &sourceCooldown)
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(e, context.Canceled):
 		code = reducer.HistoryCanceledRetry
+	case sourceCooldown != nil:
+		code = historySourceRateLimited
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		code = "HISTORY_SOURCE_DEADLINE"
 	case errors.Is(e, reducer.ErrHistoryCapacity):
@@ -407,6 +421,8 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	if code == reducer.HistoryCanceledRetry {
 		// Administrative cancellation did not consume a source attempt.
 		retryAt = time.Time{}
+	} else if sourceCooldown != nil && sourceCooldown.until.After(retryAt) {
+		retryAt = sourceCooldown.until
 	}
 	releaseErr := r.sink.Retry(cleanup, claim, retryAt, code)
 	r.setError(code)

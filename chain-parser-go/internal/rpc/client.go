@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -702,6 +703,51 @@ func (c *Client) confirmEVMBlock(ctx context.Context, number uint64, hash, paren
 // Distinct URLs are not a claim of independent provider ownership.
 func (c *Client) ProviderClients() (int, []*Client) {
 	return c.providerClients(c.URLs)
+}
+
+// ReceiptWitnessRetryAt returns the earliest time at which endpoint cooldowns
+// allow a receipt read. The receipt reader requires all qualified witnesses
+// and at least two when multiple endpoints are configured. Recoverable
+// endpoints can fill a missing witness after identity qualification.
+func (c *Client) ReceiptWitnessRetryAt(now time.Time) time.Time {
+	seen := make(map[string]bool, len(c.URLs))
+	var retryAt time.Time
+	var cooling []time.Time
+	eligible := 0
+	for _, url := range c.URLs {
+		if seen[url] {
+			continue
+		}
+		seen[url] = true
+		state := c.state(url)
+		until := state.budget.cooldownDeadline()
+		if !c.isQuarantined(url) {
+			eligible++
+			if until.After(retryAt) && until.After(now) {
+				retryAt = until
+			}
+			continue
+		}
+		state.mu.Lock()
+		class := state.obs.LastClass
+		state.mu.Unlock()
+		if class == IdentityMismatch {
+			continue
+		}
+		if until.After(now) {
+			cooling = append(cooling, until)
+		} else {
+			eligible++
+		}
+	}
+	missing := min(2, len(seen)) - eligible
+	if missing > 0 && len(cooling) >= missing {
+		slices.SortFunc(cooling, time.Time.Compare)
+		if until := cooling[missing-1]; until.After(retryAt) {
+			retryAt = until
+		}
+	}
+	return retryAt
 }
 
 // ProofProvider binds a method-specific endpoint without adding a body witness.

@@ -215,12 +215,16 @@ func TestHistoryRuntimeNormalSourceIsolatedAndIdentityChecked(t *testing.T) {
 }
 
 func TestHistoryRuntimeDedicatedRPCRequiresBothWitnessesWithoutOnlineFallback(t *testing.T) {
-	for _, matching := range []bool{true, false} {
-		name := "disagreeing witness"
-		if matching {
-			name = "matching witnesses"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		matching  bool
+		throttled bool
+	}{
+		{name: "matching witnesses", matching: true},
+		{name: "disagreeing witness"},
+		{name: "throttled witness", matching: true, throttled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
 			if err != nil {
 				t.Fatal(err)
@@ -236,7 +240,7 @@ func TestHistoryRuntimeDedicatedRPCRequiresBothWitnessesWithoutOnlineFallback(t 
 			ch.RPCURLs = []string{online.URL}
 			ch.RPCRateLimit = &config.RPCRateLimitConfig{RequestsPerSecond: 1, Burst: 16}
 			var primaryReads, witnessReads atomic.Int32
-			archive := func(reads *atomic.Int32, hash string) *httptest.Server {
+			archive := func(reads *atomic.Int32, hash string, throttled bool) *httptest.Server {
 				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var req struct {
 						Method string
@@ -257,6 +261,11 @@ func TestHistoryRuntimeDedicatedRPCRequiresBothWitnessesWithoutOnlineFallback(t 
 							result = map[string]any{"hash": ch.Genesis}
 						} else {
 							reads.Add(1)
+							if throttled {
+								w.Header().Set("Retry-After", "15")
+								w.WriteHeader(http.StatusTooManyRequests)
+								return
+							}
 							result = map[string]any{
 								"number": tag, "hash": hash, "parentHash": ch.Genesis, "timestamp": "0x64",
 								"transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
@@ -271,10 +280,11 @@ func TestHistoryRuntimeDedicatedRPCRequiresBothWitnessesWithoutOnlineFallback(t 
 			}
 			hash := "0x" + strings.Repeat("aa", 32)
 			witnessHash := hash
-			if !matching {
+			if !tc.matching {
 				witnessHash = "0x" + strings.Repeat("bb", 32)
 			}
-			primary, witness := archive(&primaryReads, hash), archive(&witnessReads, witnessHash)
+			primary := archive(&primaryReads, hash, false)
+			witness := archive(&witnessReads, witnessHash, tc.throttled)
 			defer primary.Close()
 			defer witness.Close()
 			cfg.Config.History.EVMRPCURLs = map[string][]string{ch.Key: {primary.URL, witness.URL}}
@@ -298,12 +308,23 @@ func TestHistoryRuntimeDedicatedRPCRequiresBothWitnessesWithoutOnlineFallback(t 
 			if err = history.Enqueue(ctx, []domain.Gap{{From: 1, To: 1}}); err != nil {
 				t.Fatal(err)
 			}
-			if worked, err := history.Tick(ctx); !worked || (err == nil) != matching {
+			accepted := tc.matching && !tc.throttled
+			started := time.Now()
+			if worked, err := history.Tick(ctx); !worked || (err == nil) != accepted {
 				t.Fatal(worked, err)
 			}
 			status, err := history.SourceStatus(ctx)
-			if err != nil || (status.Queue.FactBlocks == 1) != matching || status.RPCSource != "dedicated_history_endpoints" || len(status.ProviderObservations) != 2 {
+			if err != nil || (status.Queue.FactBlocks == 1) != accepted || status.RPCSource != "dedicated_history_endpoints" || len(status.ProviderObservations) != 2 {
 				t.Fatal(status, err)
+			}
+			if tc.throttled {
+				job := status.Queue.Jobs[0]
+				if job.LastError != historySourceRateLimited || job.RetryAt.Before(started.Add(15*time.Second)) || witnessReads.Load() != 1 {
+					t.Fatal("witness cooldown was not persisted", job, witnessReads.Load())
+				}
+				if _, err := history.options.Queue.Claim(ctx, job.RetryAt.Add(-time.Millisecond)); !errors.Is(err, reducer.ErrHistoryIdle) {
+					t.Fatal("job claim bypassed the persisted cooldown", err)
+				}
 			}
 			if primaryReads.Load() == 0 || witnessReads.Load() == 0 || onlineCalls.Load() != 0 {
 				t.Fatal("incorrect historical sources used", primaryReads.Load(), witnessReads.Load(), onlineCalls.Load())

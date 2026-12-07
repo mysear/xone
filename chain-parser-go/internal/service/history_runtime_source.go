@@ -331,6 +331,9 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 	}
 	var candidates []ingest.FactoryCandidate
 	if err == nil {
+		if until := adapter.Client.ReceiptWitnessRetryAt(time.Now()); !until.IsZero() {
+			return domain.FactBatch{}, nil, &historySourceCooldown{until: until}
+		}
 		batch, candidates, err = h.readHistoryProjection(ctx, &adapter, claim, height)
 	}
 	if err != nil {
@@ -341,6 +344,9 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 		code := "HISTORY_SOURCE_RETRY"
 		if catalogFailure := historyCatalogFailureCode(err); catalogFailure != "" {
 			code = catalogFailure
+		} else if until := adapter.Client.ReceiptWitnessRetryAt(time.Now()); !until.IsZero() && !errors.Is(err, rpc.ErrRecordingFailed) {
+			code = historySourceRateLimited
+			err = &historySourceCooldown{until: until, cause: err}
 		}
 		if e := h.recorder.quarantine(code, "history"); e != nil {
 			err = errors.Join(err, e)

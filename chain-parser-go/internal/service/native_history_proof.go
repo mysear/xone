@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/reducer"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type nativeHistoryArchive = evm.NativeHistoryArchive
@@ -159,7 +161,8 @@ func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter
 	}
 	batch, candidates, err := adapter.ReprojectHistory(ctx, tag, evidence)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, rpc.ErrRecordingFailed) ||
+			!adapter.Client.ReceiptWitnessRetryAt(time.Now()).IsZero() {
 			return domain.FactBatch{}, nil, err
 		}
 		// The prior fork (including a settling successor) may no longer be

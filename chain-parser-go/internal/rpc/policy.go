@@ -162,9 +162,13 @@ func (b *providerRateBudget) deferUntil(until time.Time) {
 }
 
 func (b *providerRateBudget) cooling(now time.Time) bool {
+	return now.Before(b.cooldownDeadline())
+}
+
+func (b *providerRateBudget) cooldownDeadline() time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return now.Before(b.retryAfter)
+	return b.retryAfter
 }
 
 func endpointID(url string) string {

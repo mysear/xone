@@ -32,6 +32,28 @@ func TestProviderClientsAreDistinctHealthyAndEndpointBound(t *testing.T) {
 	}
 }
 
+func TestReceiptWitnessRetryAtDistinguishesQualifiedAndRecoverableEndpoints(t *testing.T) {
+	now := time.Now()
+	first := now.Add(10 * time.Second)
+	second := now.Add(20 * time.Second)
+	client := New([]string{"http://a", "http://a", "http://b", "http://c", "http://d"}, time.Second, 4096)
+	client.state("http://b").budget.deferUntil(first)
+	client.state("http://c").budget.deferUntil(second)
+	client.state("http://d").obs.LastClass = IdentityMismatch
+	client.quarantined["http://d"] = true
+	if got := client.ReceiptWitnessRetryAt(now); !got.Equal(second) {
+		t.Fatal("all qualified endpoints are required", got)
+	}
+	client.quarantined["http://b"] = true
+	client.quarantined["http://c"] = true
+	if got := client.ReceiptWitnessRetryAt(now); !got.Equal(first) {
+		t.Fatal("one recoverable endpoint can fill the missing witness", got)
+	}
+	if got := client.ReceiptWitnessRetryAt(first); !got.IsZero() {
+		t.Fatal("the optional witness remains in cooldown", got)
+	}
+}
+
 func TestForkConfirmationUsesByteEquivalentBlockHashCase(t *testing.T) {
 	hash := "0x" + strings.Repeat("ab", 32)
 	parent := "0x" + strings.Repeat("cd", 32)

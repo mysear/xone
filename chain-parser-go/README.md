@@ -20,7 +20,7 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供owner池状态和版本；链ID包含冒号，例如 evm:1。历史与在线namespace分离；本地旧cursor不能直接使服务ready。解析服务不生成路由/用户兑换量。
 
-可在 Go Parser 的 `history.evm_rpc_urls` 为指定链配置专用历史来源。每链使用 2 至 8 个 HTTP 或 HTTPS 地址，历史地址的主机和端口须彼此区分，并与该链在线和状态证明 RPC 区分。回补使用独立连接、限流和来源资格，继续核对链 ID、创世块、区块与完整回执。专用来源不足或见证不一致时，任务按原规则重试。未配置该项的链继续复用在线端点和先前的限流设置。
+可在 Go Parser 的 `history.evm_rpc_urls` 为指定链配置专用历史来源。每链使用 2 至 8 个 HTTP 或 HTTPS 地址，历史地址的主机和端口须彼此区分，并与该链在线和状态证明 RPC 区分。回补使用独立连接、限流和来源资格，继续核对链 ID、创世块、区块与完整回执。来源不足或见证不一致时，任务进入队列重试。必要见证来源返回含有效 `Retry-After` 的 HTTP 429 或 503 时，队列将截止时间并入重试退避，状态显示 `HISTORY_SOURCE_RATE_LIMITED`。来源冷却上限为一分钟。未配置专用来源的链继续复用在线端点和先前的限流设置。
 
 ```yaml
 history:
