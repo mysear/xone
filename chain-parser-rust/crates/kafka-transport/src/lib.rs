@@ -584,6 +584,7 @@ fn read_tail(
         .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "false")
         .set("enable.partition.eof", "true")
+        .set("auto.offset.reset", "error")
         .set("allow.auto.create.topics", "false")
         .create()
         .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
@@ -603,6 +604,7 @@ fn read_tail(
     let deadline = std::time::Instant::now() + timeout;
     let mut assembler = Assembler::new(max_bytes);
     let mut latest = None;
+    let mut saw_committed_record = false;
     let mut cursor = Cursor {
         topic: topic.into(),
         partition: 0,
@@ -631,6 +633,7 @@ fn read_tail(
                 if m.offset() >= end {
                     break;
                 }
+                saw_committed_record = true;
                 let f = decode_frame(m.payload().ok_or_else(|| err("KAFKA_EMPTY_RECORD"))?)?;
                 if !assembler.in_progress() && f.kind != "BEGIN" {
                     continue;
@@ -649,7 +652,9 @@ fn read_tail(
     if assembler.in_progress() {
         return Err(err("KAFKA_INCOMPLETE_TRANSACTION_UNIT"));
     }
-    if latest.is_none() {
+    // A fenced initial transaction can leave only aborted/control offsets.
+    // Require the full prefix and no visible frames before treating it as empty.
+    if latest.is_none() && (checkpoint_offset.is_some() || start != 0 || saw_committed_record) {
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
     }
     Ok((latest, cursor))

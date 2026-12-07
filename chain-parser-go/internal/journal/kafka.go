@@ -197,9 +197,11 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 	if e != nil {
 		return nil, Cursor{}, e
 	}
-	at := max(low, end-int64(k.maxTail))
+	start := max(low, end-int64(k.maxTail))
+	at := start
 	assembler := NewAssembler(k.maxBytes)
 	var latest *Unit
+	sawCommittedRecord := false
 	cursor := Cursor{Topic: k.Topic, Partition: 0, Offset: end}
 	for at < end {
 		q := kmsg.NewPtrFetchRequest()
@@ -221,7 +223,11 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 		if len(r.Topics) != 1 || len(r.Topics[0].Partitions) != 1 {
 			return nil, Cursor{}, errors.New("KAFKA_TAIL_RESPONSE")
 		}
-		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted()}, &r.Topics[0].Partitions[0], kgo.DefaultDecompressor(), nil)
+		partition := &r.Topics[0].Partitions[0]
+		if partition.LogStartOffset > at {
+			return nil, Cursor{}, errors.New("KAFKA_REANCHOR_REQUIRED")
+		}
+		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted()}, partition, kgo.DefaultDecompressor(), nil)
 		if fp.Err != nil {
 			return nil, Cursor{}, errors.New("KAFKA_TAIL_PARTITION")
 		}
@@ -229,6 +235,7 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 			if record.Offset >= end {
 				break
 			}
+			sawCommittedRecord = true
 			frame, decodeError := DecodeFrame(record.Value)
 			if decodeError != nil {
 				return nil, Cursor{}, errors.New("KAFKA_FRAME_JSON")
@@ -258,7 +265,9 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 	if assembler.begin != nil {
 		return nil, Cursor{}, errors.New("KAFKA_INCOMPLETE_TRANSACTION_UNIT")
 	}
-	if latest == nil && end != low {
+	// A failed first transaction can leave only aborted/control offsets. A
+	// full scan from the origin can prove there are no committed frames.
+	if latest == nil && end != low && (start != 0 || sawCommittedRecord) {
 		return nil, Cursor{}, errors.New("KAFKA_TAIL_BASELINE_NOT_FOUND")
 	}
 	return latest, cursor, nil

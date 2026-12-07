@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 和 Rust 的 Kafka 恢复支持首次基线事务在投递后被撤权的场景。接管方从偏移量零扫完整个有界提交窗口，确认其中只有已中止事务或控制偏移后，可以发布首份基线。窗口只覆盖后缀或读到了残留的已提交帧时，继续拒绝缺少完整基线的恢复。两套现有真实 Kafka 回归都加上了首次中止、接管重发和截断拒绝，功能测试待统一执行。 [Go 提交窗口](chain-parser-go/internal/journal/kafka.go) · [Rust 提交窗口](chain-parser-rust/crates/kafka-transport/src/lib.rs)
+
 - EVM VERIFIED 的 ExactIn 和 ExactOut 保留已构建、因费用时间或次数用尽而待验证的有序计划。原有费用排序优先。剩余有序验证名额可用于待验证计划，并与未估值的共享兜底按整数毛额比较。全部费用检查均未完成时，仍可将毛额方案交给原独立执行与节点差分，验证成功后才返回。FAST、Solana 与 OP 待签名费用模板沿用原准入条件。报价策略更新为 `/143`，功能测试待统一执行。 [费用候选](dex-router/crates/quote-api/src/candidate_costs.rs) · [独立验证](dex-router/crates/quote-api/src/quote_verification.rs)
 
 - EVM 历史补扫将已提交的相邻块、作业基线和当前基线固定到原生证明读链。Avalanche 的结算证明及 Ethereum、OP 的费用父块读取都复核遇到的固定区块，离线回放同样执行这些核对。重解码在读取旧归档索引时复核当前领取，并用原 owner 回执同时核对事实和工厂目录摘要。新增旧领取、后继锚点、归档目录篡改与空目录兼容的回归，功能测试待统一执行。 [领取边界](chain-parser-go/internal/reducer/history_queue.go) · [归档重放](chain-parser-go/internal/service/native_history_proof.go)

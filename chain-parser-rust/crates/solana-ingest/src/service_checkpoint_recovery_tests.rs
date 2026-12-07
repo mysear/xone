@@ -173,37 +173,49 @@ async fn actual_rust_owner_serves_uploaded_checkpoint_and_two_real_kafka_baselin
     let key = f.key.clone();
     let mut base = f.parser.stores[&key].lock().unwrap().bootstrap().unwrap();
     base.cursor.topic = "test.rust-owner-recovery".into();
-    let mut producer = xone_kafka_transport::KafkaProducer::open(
-        std::slice::from_ref(&broker),
-        &base.cursor.topic,
-        "live-rust-checkpoint-recovery-writer",
-        1024,
-        8 << 20,
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    // First establish an actual committed baseline cursor in this source-backed normal owner.
+    let brokers = std::slice::from_ref(&broker);
+    let topic = base.cursor.topic.clone();
+    let timeout = Duration::from_secs(5);
+    let open = || {
+        xone_kafka_transport::KafkaProducer::open(
+            brokers, &topic, "live-rust-checkpoint-recovery-writer", 1024, 8 << 20, timeout,
+        )
+        .unwrap()
+    };
+    let mut producer = open();
     base.snapshot.reference.online_generation += 1;
     base.snapshot.reference.journal_seq += 1;
-    base.cursor = producer
-        .publish(
-            &Unit {
-                normalized_facts: None,
-                kind: "ONLINE_BASELINE_COMMIT".into(),
-                snapshot: base.snapshot.clone(),
-            },
-            || Ok(()),
-        )
-        .unwrap();
+    let first_unit = Unit {
+        normalized_facts: None,
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        snapshot: base.snapshot.clone(),
+    };
+    let checks = std::cell::Cell::new(0u8);
+    let rejected = producer.publish(&first_unit, || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            return Err(xone_domain::err("LEASE_EXPIRED"));
+        }
+        Ok(())
+    });
+    assert_eq!(rejected.unwrap_err().0, "LEASE_EXPIRED");
+    drop(producer);
+    let mut producer = open();
+    let (latest, cursor) =
+        xone_kafka_transport::tail(brokers, &topic, 8 << 20, 4096, timeout).unwrap();
+    assert!(latest.is_none() && cursor.offset > 0);
+    let (latest, pending) = xone_kafka_transport::tail_with_sequence(
+        brokers, &topic, 8 << 20, 4096, timeout, Some(base.snapshot.reference.journal_seq),
+    )
+    .unwrap();
+    assert!(latest.is_none() && pending.is_none());
+    let truncated = xone_kafka_transport::tail(brokers, &topic, 8 << 20, 1, timeout);
+    assert_eq!(truncated.err().unwrap().0, "KAFKA_TAIL_BASELINE_NOT_FOUND");
+    // Establish an actual committed baseline cursor in this source-backed normal owner.
+    base.cursor = producer.publish(&first_unit, || Ok(())).unwrap();
     {
         let mut store = f.parser.stores[&key].lock().unwrap();
-        store
-            .prepare(&Unit {
-                normalized_facts: None,
-                kind: "ONLINE_BASELINE_COMMIT".into(),
-                snapshot: base.snapshot.clone(),
-            })
-            .unwrap();
+        store.prepare(&first_unit).unwrap();
         store.apply_prepared(base.cursor.clone()).unwrap();
     }
     assert_eq!(f.publish().await.0, reqwest::StatusCode::OK);

@@ -51,19 +51,37 @@ func TestRealKafkaTransactionsAbortAndFencing(t *testing.T) {
 	}
 	aborted := open("test.abort", "test.abort-writer")
 	first := fixture(t)
-	if _, e = aborted.Publish(ctx, Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: first}, nil); e != nil {
+	firstUnit := Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: first}
+	rejectAfterDelivery := func() func(context.Context) error {
+		calls := 0
+		return func(context.Context) error {
+			calls++
+			if calls == 2 {
+				return errors.New("LEASE_EXPIRED")
+			}
+			return nil
+		}
+	}
+	if _, e = aborted.Publish(ctx, firstUnit, rejectAfterDelivery()); e == nil || e.Error() != "LEASE_EXPIRED" {
+		t.Fatal("first baseline was not rejected after delivery", e)
+	}
+	aborted = open("test.abort", "test.abort-writer")
+	latest, firstTail, matched, e := aborted.TailWithSequence(ctx, first.Reference.JournalSeq)
+	if e != nil || latest != nil || matched != nil || firstTail.Offset < 1 {
+		t.Fatal("aborted first write must leave an empty committed tail", latest, firstTail, matched, e)
+	}
+	fullTail := aborted.maxTail
+	aborted.maxTail = 1
+	if _, _, e = aborted.Tail(ctx); e == nil || e.Error() != "KAFKA_TAIL_BASELINE_NOT_FOUND" {
+		t.Fatal("a bounded suffix must not prove an empty journal", e)
+	}
+	aborted.maxTail = fullTail
+	if _, e = aborted.Publish(ctx, firstUnit, nil); e != nil {
 		t.Fatal(e)
 	}
 	second := first
 	second.Reference.JournalSeq++
-	calls := 0
-	_, e = aborted.Publish(ctx, Unit{Kind: "BLOCK_COMMIT", Snapshot: second}, func(context.Context) error {
-		calls++
-		if calls == 2 {
-			return errors.New("LEASE_EXPIRED")
-		}
-		return nil
-	})
+	_, e = aborted.Publish(ctx, Unit{Kind: "BLOCK_COMMIT", Snapshot: second}, rejectAfterDelivery())
 	if e == nil {
 		t.Fatal("lease failure ignored")
 	}
