@@ -680,6 +680,14 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and baseline['bindingHash'] == choice['bindingHash'],
                             'verified quote did not promote the independently verified shared plan')
                 if selection_hash:
+                    verification_search = verified['quality']['verifiedExecutionSearch']
+                    verified_attempt = verification_search['attempts'][-1]
+                    require(verified_attempt['status'] == 'VERIFIED' and verified_attempt['kind'] == 'SHARED'
+                            and verified_attempt['candidateHash'] == verified['quality']['costRanking']['executionSelection']['candidateHash']
+                            and verified_attempt['planHash'] == verified['planHash']
+                            and len(verification_search['attempts']) <= verification_search['eligibleAttempts']
+                            <= verified['searchPolicyLimits']['maxVerifiedQuoteExecutions'],
+                            'verification attempts do not bind the selected plan or exceed their cap')
                     verified_simulate_path = f"/v1/quotes/{verified['quoteId']}/simulate"
                     status, verified_simulation = post(verified_simulate_path, {})
                     require(status == 200 and verified_simulation['executionSelectionHash'] == selection_hash

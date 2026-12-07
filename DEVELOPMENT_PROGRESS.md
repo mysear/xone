@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 的 `VERIFIED` 报价按已审计费用后目标对最多四个共享方案和原有序方案排序。候选验证失败可继续尝试后续方案，每次为剩余候选保留时间，费用估值或规范链在途变化时中止。报价披露实际验证顺序与预算截断，默认仿真和构建沿用通过验证的方案。报价策略更新为 `/113`。 [候选竞争](dex-router/crates/quote-api/src/candidate_costs.rs) · [独立验证顺序](dex-router/crates/quote-api/src/quote_verification.rs)
+
 - Solana Parser 在准备 owner 提交前持久保存已验证的 Bank 证明。重启先对账待提交事务，再清理未引用副本。封存优先复用本地证明并复核 WAL 会话与摘要，源目录失联后仍可复制新提交的证明。已复制的证明支持封存中断续跑。 [耐久交接](chain-parser-rust/crates/solana-ingest/src/wal_segments.rs) · [恢复规则](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
 - Solana Yellowstone 支持按优先顺序配置备用来源。当前来源连续两次无法完成采集时切换，心跳不会延长 Bank 提交期限。新会话回放须核对上一已发布 Bank 的父槽和块哈希，连续性不足时从新的合格基线恢复并登记缺口。WAL 封存按各会话实际来源读取证明，可离线复验包含主备两来源的封存段。 [接续流程](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [配置与审计](chain-parser-rust/docs/normal-yellowstone-recovery.md)

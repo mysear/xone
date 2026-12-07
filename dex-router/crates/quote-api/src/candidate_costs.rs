@@ -687,11 +687,17 @@ async fn await_execution(
 }
 
 pub(super) struct PreferredShared {
+    score: SharedObjective,
+    outranks_ordered: bool,
     choice: Value,
     execution: Value,
 }
 
 impl PreferredShared {
+    pub(super) fn candidate_hash(&self) -> &Value {
+        &self.choice["candidateHash"]
+    }
+
     pub(super) fn apply(&self, selected: &Selection, quote: &mut Value) -> Result<()> {
         apply_shared_selection(
             selected,
@@ -699,7 +705,36 @@ impl PreferredShared {
             &self.choice,
             &self.execution,
             matches!(selected, Selection::ExactOut(_)),
-        )
+        )?;
+        quote["quality"]["costRanking"]["executionSelection"] = self.choice.clone();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SharedComparisonResult {
+    pub(super) ranked: Vec<PreferredShared>,
+    pub(super) comparable_count: usize,
+}
+
+impl SharedComparisonResult {
+    /// `None` is the ordered allocation. Ties preserve its priority.
+    pub(super) fn verification_preference(&self) -> Vec<Option<&PreferredShared>> {
+        let ordered_rank = self.ranked.partition_point(|candidate| candidate.outranks_ordered);
+        let mut preference: Vec<_> = self.ranked.iter().map(Some).collect();
+        preference.insert(ordered_rank, None);
+        preference
+    }
+
+    fn rank(&mut self, score: &SharedObjective, exact_out: bool) -> usize {
+        self.comparable_count += 1;
+        self.ranked
+            .partition_point(|current| !score.compare(&current.score, exact_out).is_gt())
+    }
+
+    fn retain(&mut self, index: usize, limit: usize, candidate: PreferredShared) {
+        self.ranked.insert(index, candidate);
+        self.ranked.truncate(limit);
     }
 }
 
@@ -709,12 +744,14 @@ pub(super) async fn disclose_shared_comparisons(
     selected: Selection,
     deadline: Instant,
     response: &mut Value,
-) -> Result<Option<PreferredShared>> {
+    verified_limit: Option<usize>,
+) -> Result<SharedComparisonResult> {
     let mut additional_attempts = 0;
     let exact_out = matches!(selected, Selection::ExactOut(_));
     let ordered_fees_complete =
         selected.response()["quality"]["costRanking"]["costAdjustmentApplied"] == true;
-    let mut best: Option<(SharedObjective, Value, Value)> = None;
+    let retain_limit = verified_limit.unwrap_or(1);
+    let mut result = SharedComparisonResult::default();
     let flows = shared_fee_order(&selected.response()["quality"], exact_out, |flow| {
         backend.supports_shared_scope(&selected, flow)
     })?;
@@ -722,15 +759,26 @@ pub(super) async fn disclose_shared_comparisons(
     let mut shared_attempt_deadline_hits = 0;
     for (index, candidate) in flows.iter().enumerate() {
         let has_alternative = flows[index + 1..].iter().any(|candidate| candidate.supported);
-        let dominated = candidate.supported && best.as_ref().is_some_and(|(current, _, _)| {
-            candidate.optimistic.compare(current, exact_out).is_lt()
-        });
+        let dominated = verified_limit.is_none()
+            && candidate.supported
+            && result.ranked.first().is_some_and(|current| {
+                candidate.optimistic.compare(&current.score, exact_out).is_lt()
+            });
         let comparison = if dominated {
             Some(json!({"status":"SHARED_ZERO_FEE_BOUND_DOMINATED",
                         "candidateHash":candidate.evidence["candidateHash"],"attempts":0}))
         } else {
             compare_shared(
-                config, backend, &selected, deadline, candidate, additional_attempts, has_alternative,
+                config,
+                backend,
+                &selected,
+                candidate,
+                SharedFeeBudget {
+                    deadline,
+                    additional_attempts,
+                    has_alternative,
+                },
+                verified_limit.is_some(),
             ).await?
         };
         if let Some(mut comparison) = comparison {
@@ -755,7 +803,10 @@ pub(super) async fn disclose_shared_comparisons(
                 SharedFlow::Prefix => ("sharedPrefixComparison", "SHARED_PREFIX"),
                 SharedFlow::Dag => ("sharedDagComparison", "SHARED_DAG"),
             };
-            if ordered_fees_complete && comparison["preferred"] == kind {
+            let outranks_ordered = comparison["preferred"] == kind;
+            if ordered_fees_complete && comparison["status"] == "COMPARED"
+                && (outranks_ordered || verified_limit.is_some())
+            {
                 let shared = &comparison["shared"];
                 let parse_amount = |field: &str| -> Result<Amount> {
                     shared[field]
@@ -769,10 +820,8 @@ pub(super) async fn disclose_shared_comparisons(
                     &parse_amount("feeAtoms")?,
                     exact_out,
                 );
-                if best
-                    .as_ref()
-                    .is_none_or(|(current, _, _)| score.compare(current, exact_out).is_gt())
-                {
+                let rank = result.rank(&score, exact_out);
+                if rank < retain_limit {
                     let costs = &shared["execution"]["costs"];
                     let mut choice = json!({
                         "kind":kind,
@@ -795,7 +844,12 @@ pub(super) async fn disclose_shared_comparisons(
                         "steps":candidate.evidence["candidate"]["steps"],
                     });
                     choice["selectionHash"] = xone_domain::hash(&choice)?.into();
-                    best = Some((score, choice, shared["execution"].clone()));
+                    result.retain(rank, retain_limit, PreferredShared {
+                        score,
+                        outranks_ordered,
+                        choice,
+                        execution: shared["execution"].clone(),
+                    });
                 }
             }
             if let Some(index) = candidate.alternative_index {
@@ -839,10 +893,10 @@ pub(super) async fn disclose_shared_comparisons(
         response["quality"]["budgetExhausted"] = true.into();
     }
     backend.check_current_prices()?;
-    Ok(best.map(|(_, choice, execution)| {
-        response["quality"]["costRanking"]["executionSelection"] = choice.clone();
-        PreferredShared { choice, execution }
-    }))
+    if let Some(preferred) = result.ranked.first().filter(|candidate| candidate.outranks_ordered) {
+        response["quality"]["costRanking"]["executionSelection"] = preferred.choice.clone();
+    }
+    Ok(result)
 }
 
 fn apply_shared_selection(
@@ -1054,14 +1108,23 @@ fn shared_fee_order(
     Ok(candidates)
 }
 
+struct SharedFeeBudget {
+    deadline: Instant,
+    additional_attempts: u64,
+    has_alternative: bool,
+}
+
 async fn compare_shared(
     config: &Arc<ConfigSnapshot>,
     backend: &Arc<LocalSimulation>,
     selected: &Selection,
-    deadline: Instant,
     ranked: &SharedFeeCandidate<'_>,
-    additional_attempts: u64,
-    has_alternative: bool,
+    SharedFeeBudget {
+        deadline,
+        additional_attempts,
+        has_alternative,
+    }: SharedFeeBudget,
+    compare_below_ordered: bool,
 ) -> Result<Option<Value>> {
     let quote = selected.response();
     let flow = ranked.flow;
@@ -1199,7 +1262,7 @@ async fn compare_shared(
         &Amount::zero(),
         exact_out,
     );
-    if best_possible_shared.compare(&ordered_objective, exact_out).is_lt() {
+    if !compare_below_ordered && best_possible_shared.compare(&ordered_objective, exact_out).is_lt() {
         return Ok(Some(status("SHARED_ZERO_FEE_BOUND_DOMINATED")));
     }
     let execution_deadline = fee_attempt_deadline(
@@ -1855,6 +1918,43 @@ fn audit_native_funding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_execution_order_preserves_the_ordered_candidate_and_lower_ranked_fallbacks() {
+        for exact_out in [false, true] {
+            let score = |raw: u32, fee: u32| {
+                let raw = Amount(raw.into());
+                let constant = Amount(100u32.into());
+                let (input, output) = if exact_out { (raw, constant) } else { (constant, raw) };
+                SharedObjective::new(input, output, &Amount(fee.into()), exact_out)
+            };
+            let ordinary = score(200, 10);
+            let rows = if exact_out {
+                [("lower", 205, 12), ("omitted", 210, 12), ("next", 191, 11), ("best", 190, 10)]
+            } else {
+                [("lower", 198, 11), ("omitted", 190, 11), ("next", 217, 20), ("best", 220, 20)]
+            };
+            let mut comparison = SharedComparisonResult::default();
+            for (name, raw, fee) in rows {
+                let value = score(raw, fee);
+                let outranks_ordered = value.compare(&ordinary, exact_out).is_gt();
+                let rank = comparison.rank(&value, exact_out);
+                if rank < 3 {
+                    comparison.retain(rank, 3, PreferredShared {
+                        score: value,
+                        outranks_ordered,
+                        choice: json!({"candidateHash": name}),
+                        execution: Value::Null,
+                    });
+                }
+            }
+            assert_eq!(comparison.comparable_count, 4);
+            let order: Vec<_> = comparison.verification_preference().into_iter().map(|candidate| {
+                candidate.map_or("ordered", |shared| shared.candidate_hash().as_str().unwrap())
+            }).collect();
+            assert_eq!(order, ["best", "next", "ordered", "lower"]);
+        }
+    }
 
     #[test]
     fn shared_fee_queue_uses_gross_bounds_and_audited_ties_use_realized_amounts() {

@@ -715,6 +715,9 @@ impl Api {
             &mut cached.response,
         )
         .await?;
+        if let Some(backend) = &cost_backend {
+            backend.check_current_prices()?;
+        }
         let response = cached.response.clone();
         let retired = {
             let mut cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;

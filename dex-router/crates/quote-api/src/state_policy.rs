@@ -95,8 +95,8 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "sharedFeePlanReserveRounding": "CEILING",
         "maxReservedSharedFeePlans": xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS,
         "minOrdinaryPlansWhenReservingSharedFees": candidate_costs::MIN_ORDINARY_FEE_PLANS,
-        "maxVerifiedQuoteExecutions": 2,
-        "verifiedSharedFallbackTimeShareDivisor": 2,
+        "maxVerifiedQuoteExecutions": super::quote_verification::MAX_VERIFIED_SHARED_EXECUTIONS + 1,
+        "verifiedExecutionTimePolicy": "REMAINING_TIME_DIVIDED_AMONG_UNTRIED_PLANS",
         "maxSharedCurveRepricings": xone_routing::exact_out::MAX_SHARED_CURVE_REPRICINGS,
         "splitParts": config.routing.split_parts,
         "quoteTimeoutMs": config.api.quote_timeout_ms,
@@ -109,7 +109,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/112",
+        "version": "quote-search-policy/113",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -159,6 +159,7 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
             == 0
         && quality["costRanking"]["sharedSimulationDeadlineHit"] != true
         && quality["costRanking"]["sharedSimulationRetryable"] != true
+        && quality["verifiedExecutionSearch"]["deadlineHit"] != true
 }
 
 #[test]

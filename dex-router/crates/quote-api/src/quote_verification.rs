@@ -5,6 +5,8 @@ use super::{
 use std::sync::Arc;
 use xone_domain::singleton::ZERO_ADDRESS;
 
+pub(super) const MAX_VERIFIED_SHARED_EXECUTIONS: usize = 4;
+
 pub(super) fn is_verified_v2_execution(quote: &Value) -> bool {
     let verification = &quote["verification"];
     verification["level"] == "VERIFIED"
@@ -50,20 +52,29 @@ impl Api {
         response: &mut Value,
         deadline: Instant,
     ) -> Result<Option<Value>> {
-        let preferred = if let Some(backend) = cost_backend {
+        let comparison = if let Some(backend) = cost_backend {
+            let verified_limit = verified_backend
+                .as_ref()
+                .map(|_| MAX_VERIFIED_SHARED_EXECUTIONS);
+            let cost_deadline = if verified_limit.is_some() {
+                state_policy::candidate_refinement_cutoff(deadline)
+            } else {
+                state_policy::allocation_refinement_cutoff(deadline)
+            };
             candidate_costs::disclose_shared_comparisons(
                 &self.config,
                 backend,
                 selected.clone(),
-                state_policy::allocation_refinement_cutoff(deadline),
+                cost_deadline,
                 response,
+                verified_limit,
             )
             .await?
         } else {
-            None
+            candidate_costs::SharedComparisonResult::default()
         };
         let Some(backend) = verified_backend else {
-            if let Some(preferred) = preferred {
+            if let Some(preferred) = comparison.ranked.first() {
                 preferred.apply(&selected, response)?;
             }
             return Ok(None);
@@ -105,41 +116,88 @@ impl Api {
             }
             backend
         };
-        if let Some(preferred) = preferred {
-            let mut candidate_quote = response.clone();
-            preferred.apply(&selected, &mut candidate_quote)?;
-            // Keep half of the remaining request time for independent verification
-            // of the ordered candidate if the preferred one fails locally or at the node.
-            let shared_deadline = state_policy::candidate_refinement_cutoff(deadline);
-            match self
-                .verify_execution(&backend, &selected, &mut candidate_quote, shared_deadline)
+        if comparison.ranked.is_empty() {
+            return self
+                .verify_execution(&backend, &selected, response, deadline)
                 .await
-            {
+                .map(Some);
+        }
+        self.verify_ranked_executions(&backend, &selected, comparison, response, deadline)
+            .await
+            .map(Some)
+    }
+
+    async fn verify_ranked_executions(
+        &self,
+        backend: &Arc<local_simulation::LocalSimulation>,
+        selected: &local_simulation::Selection,
+        comparison: candidate_costs::SharedComparisonResult,
+        response: &mut Value,
+        deadline: Instant,
+    ) -> Result<Value> {
+        let preference = comparison.verification_preference();
+        let candidate_limit_hit = comparison.comparable_count > comparison.ranked.len();
+        let total_attempts = preference.len();
+        let mut attempts = Vec::with_capacity(total_attempts);
+        let mut deadline_hit = false;
+        let mut failure = None;
+        let mut shared_failure: Option<String> = None;
+
+        for (index, candidate) in preference.into_iter().enumerate() {
+            let start = Instant::now();
+            if start >= deadline {
+                return Err(err("BUDGET_EXHAUSTED"));
+            }
+            let attempt_deadline = start + (deadline - start) / (total_attempts - index) as u32;
+            let mut attempt = json!({
+                "kind": if candidate.is_some() { "SHARED" } else { "ORDERED" },
+                "planHash": response["planHash"],
+            });
+            let mut promoted = if let Some(candidate) = candidate {
+                let mut candidate_quote = response.clone();
+                candidate.apply(selected, &mut candidate_quote)?;
+                attempt["candidateHash"] = candidate.candidate_hash().clone();
+                Some(candidate_quote)
+            } else {
+                None
+            };
+            let trial = promoted.as_mut().unwrap_or(&mut *response);
+            match self.verify_execution(backend, selected, trial, attempt_deadline).await {
                 Ok(evidence) => {
-                    *response = candidate_quote;
-                    return Ok(Some(evidence));
-                }
-                Err(error)
-                    if matches!(
-                        error.0.as_str(),
-                        "INDEPENDENT_SIMULATION_UNAVAILABLE"
-                            | "SIMULATION_FAILED"
-                            | "BUDGET_EXHAUSTED"
-                    ) =>
-                {
-                    if error.0 == "BUDGET_EXHAUSTED" {
-                        response["quality"]["budgetExhausted"] = true.into();
-                        response["quality"]["costRanking"]["sharedSimulationDeadlineHit"] = true.into();
+                    if let Some(promoted) = promoted {
+                        *response = promoted;
+                    } else if let Some(code) = shared_failure {
+                        response["quality"]["costRanking"]["sharedVerificationFallback"] =
+                            code.into();
                     }
-                    response["quality"]["costRanking"]["sharedVerificationFallback"] =
-                        error.0.into();
+                    attempt["status"] = "VERIFIED".into();
+                    attempts.push(attempt);
+                    response["quality"]["verifiedExecutionSearch"] = json!({
+                        "comparableSharedCandidates": comparison.comparable_count,
+                        "eligibleAttempts": total_attempts,
+                        "candidateLimitHit": candidate_limit_hit,
+                        "deadlineHit": deadline_hit,
+                        "attempts": attempts,
+                    });
+                    if deadline_hit || (candidate.is_none() && candidate_limit_hit) {
+                        response["quality"]["budgetExhausted"] = true.into();
+                    }
+                    return Ok(evidence);
+                }
+                Err(error) if retry_verified_execution(&error.0) => {
+                    deadline_hit |= error.0 == "BUDGET_EXHAUSTED";
+                    if candidate.is_some() {
+                        shared_failure = Some(error.0.clone());
+                    }
+                    attempt["status"] = "REJECTED".into();
+                    attempt["reason"] = error.0.clone().into();
+                    attempts.push(attempt);
+                    failure = Some(error);
                 }
                 Err(error) => return Err(error),
             }
         }
-        self.verify_execution(&backend, &selected, response, deadline)
-            .await
-            .map(Some)
+        Err(failure.unwrap_or_else(|| err("INDEPENDENT_SIMULATION_UNAVAILABLE")))
     }
 
     async fn verify_execution(
@@ -254,10 +312,18 @@ impl Api {
     }
 }
 
+fn retry_verified_execution(code: &str) -> bool {
+    matches!(
+        code,
+        "INDEPENDENT_SIMULATION_UNAVAILABLE" | "SIMULATION_FAILED" | "BUDGET_EXHAUSTED"
+    )
+}
+
 fn verification_error(failure: local_simulation::Failure) -> xone_domain::Error {
     err(match failure.code.as_str() {
         "SIMULATION_TIMEOUT" | "SIMULATION_DEADLINE" => "BUDGET_EXHAUSTED",
         "SIMULATION_BUSY" => "RATE_LIMITED",
+        code @ ("NATIVE_VALUATION_QUOTE_PRICE_CHANGED" | "NATIVE_VALUATION_DURABLE_UNAVAILABLE") => code,
         "EVM_NODE_RECEIPT_REORGED" | "EVM_NODE_SIMULATION_REORGED" => "SNAPSHOT_REORGED",
         "EXECUTION_ADAPTER_UNSUPPORTED" | "EVM_NODE_SIMULATION_UNSUPPORTED" => {
             "INDEPENDENT_SIMULATION_UNAVAILABLE"

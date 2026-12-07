@@ -1114,6 +1114,9 @@ impl Api {
             &mut cached.response,
         )
         .await?;
+        if let Some(backend) = &cost_backend {
+            backend.check_current_prices()?;
+        }
         let mut cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
         self.check_view(&view)?;
         if expires <= now_ms() {
