@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana HEAD_FIRST 在同一 Yellowstone 会话内跳过已过期的 Bank，原始帧继续留在 WAL，新鲜 Bank 验证完成后才发布基线。缓冲中发现的过期 Bank 同样处理，连续回放仍逐段核对父链。新增直接帧和缓冲帧过期后发布同会话新基线的回归，功能测试待统一执行。 [连续流恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
+
 - EVM 历史回补确认旧归档需要重新取证后，将决定保存在当前区块的任务里。换源限流、其他重试原因或进程重启后仍重新读取，游标推进后可继续复用下一块已有的归档。保留旧版队列中相同重试码的行为。新增限流、重启与游标推进回归，功能测试待统一执行。 [历史任务持久化](chain-parser-go/internal/reducer/history_queue.go) · [回补读取](chain-parser-go/internal/service/native_history_proof.go)
 
 - ExactIn 正式报价和免地址估算沿用路径裁剪保留的各腿整数输入量，在剩余预算内优先整单回放。回放按原池状态核对输入守恒、实际输出和执行准入。新增候选裁剪后只剩一次拆单评估的回归。报价策略更新为 `/155`，功能测试待统一执行。 [路径搜索](dex-router/crates/routing/src/lib.rs) · [分配回放](dex-router/crates/optimizer/src/search.rs)

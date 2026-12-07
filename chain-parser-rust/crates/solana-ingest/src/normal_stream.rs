@@ -576,6 +576,7 @@ impl Parser {
             let mut archived_catalog_bytes = None;
             let mut replay_sufficient = false;
             let mut initial_parent = None;
+            let mut expired_head_first_through = None;
             let mut finalized_block_deadline = None;
             // Only cursors are held here. The exact buffered frames already
             // belong to this source session in the same bounded WAL.
@@ -664,6 +665,10 @@ impl Parser {
                     self.stream_update(&chain.key, |s| {
                         s.received_bank_slot = s.received_bank_slot.max(Some(bank.slot));
                     });
+                    let head_first = assembler.is_none() && from.is_none();
+                    if head_first && expired_head_first_through.is_some_and(|slot| bank.slot <= slot) {
+                        continue 'receive_session;
+                    }
                     if !published_in_session
                         && from.is_some_and(|from| bank.slot.saturating_sub(from) >= cfg.max_replay_slots)
                     {
@@ -691,6 +696,22 @@ impl Parser {
                             _ => (manifest_deadline, manifest_timeout),
                         };
                         let mut awaiting = false;
+                        let mut skip_expired_anchor = |proof: &VerifiedManifest| {
+                            if !head_first
+                                || now_ms().saturating_sub(proof.manifest.timestamp_ms)
+                                    <= self.config.config.startup.max_baseline_age_ms
+                            {
+                                return false;
+                            }
+                            // The exact frames stay in the WAL. Only HEAD_FIRST
+                            // can abandon these banks before selecting its anchor.
+                            expired_head_first_through = Some(proof.manifest.bank.slot);
+                            self.stream_update(&chain.key, |s| {
+                                s.phase = "AWAITING_FRESH_BANK".into();
+                                s.last_error = "BANK_MANIFEST_STALE".into();
+                            });
+                            true
+                        };
                         let mut proof = loop {
                             let proof = match BankManifest::load(
                                 &path, cfg, &target, &catalog, &record.frame.source, &bank,
@@ -703,6 +724,9 @@ impl Parser {
                                 return Err(err(proof_timeout));
                             }
                             if let Some(proof) = proof {
+                                if skip_expired_anchor(&proof) {
+                                    continue 'receive_session;
+                                }
                                 break proof;
                             }
                             // HEAD_FIRST may qualify a newer finalized Bank as
@@ -710,7 +734,7 @@ impl Parser {
                             // assembler still require every parent transition.
                             if let Some(later) = finalized_notices.last_key_value()
                                 .map(|(_, notice)| &notice.bank)
-                                .filter(|later| assembler.is_none() && from.is_none() && later.slot > bank.slot)
+                                .filter(|later| head_first && later.slot > bank.slot)
                             {
                                 let later_path = self.config.resolve(&source.manifest_directory).join(
                                     format!("{}-{}-{}.json", session_id, later.slot, later.bank_id),
@@ -719,6 +743,9 @@ impl Parser {
                                     &later_path, cfg, &target, &catalog, &record.frame.source, later,
                                 ) {
                                     Ok(later_proof) => {
+                                        if skip_expired_anchor(&later_proof) {
+                                            continue 'receive_session;
+                                        }
                                         require_fresh(self, later_proof.manifest.timestamp_ms)?;
                                         for sequence in buffered.clone() {
                                             let queued = tokio::select! {

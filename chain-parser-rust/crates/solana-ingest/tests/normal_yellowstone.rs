@@ -1739,6 +1739,49 @@ async fn live_owner_keeps_the_durable_frame_while_a_native_manifest_is_late() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_first_keeps_the_session_through_expired_direct_and_buffered_banks() {
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.connect_timeout_ms = 2000;
+    cfg.idle_timeout_ms = 2000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let c = h.connection().await;
+    assert_eq!(c.request.from_slot, None);
+
+    let mut expired = h.manifest(&c, 100);
+    expired.timestamp_ms = 1;
+    h.save_manifest(&expired);
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "AWAITING_FRESH_BANK" && s.captured_cursor == 2).await;
+
+    h.send_block(&c, 101, true).await;
+    wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
+    let mut expired = h.manifest(&c, 102);
+    expired.timestamp_ms = 1;
+    h.save_manifest(&expired);
+    h.send_block(&c, 102, true).await;
+    wait(&parser, |s| s.phase == "AWAITING_FRESH_BANK" && s.captured_cursor == 6).await;
+    let pending = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(pending.session_id, c.session);
+    assert_eq!(pending.committed_cursor, 0);
+    assert!(!baseline(&url).await.status().is_success());
+
+    h.save_manifest(&h.manifest(&c, 103));
+    h.send_block(&c, 103, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.committed_cursor == 8).await;
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 103);
+    assert_eq!(snapshot["history_gaps"], json!([
+        {"from":1,"to":102,"reason":"HEAD_FIRST_CURRENT_BANK_BASELINE"}
+    ]));
+    assert_eq!(parser.stream_status("solana:localnet").unwrap().session_id, c.session);
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_buffered_finalized_boundary_keeps_the_intermediate_bank_unpublished() {
     let mut h = Harness::new().await;
     let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
