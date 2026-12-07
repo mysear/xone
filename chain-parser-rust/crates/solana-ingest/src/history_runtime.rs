@@ -2898,7 +2898,9 @@ fn overlapping_archive_work_excludes_idle_gaps() {
 
 struct ArchiveBatch<'a> {
     limit: usize,
-    reclaimed: Option<&'a mpsc::Sender<()>>,
+    initial: Vec<HistoryArchiveCandidate>,
+    fresh: mpsc::Receiver<HistoryArchiveCandidate>,
+    reclaimed: mpsc::Sender<()>,
     meter: Option<&'a HistoryTurnWork>,
 }
 
@@ -3081,10 +3083,21 @@ struct UploadedHistory {
 async fn finish_in_order<R, T, F>(
     reads: impl Stream<Item = R>,
     count: usize,
-    mut finish: impl FnMut(T) -> F,
+    finish: impl FnMut(T) -> F,
 ) -> (usize, Result<()>)
 where
     R: Future<Output = T>,
+    F: Future<Output = Result<bool>>,
+{
+    finish_read_results(reads.take(count).buffered(count), count, finish).await
+}
+
+async fn finish_read_results<T, F>(
+    reads: impl Stream<Item = T>,
+    count: usize,
+    mut finish: impl FnMut(T) -> F,
+) -> (usize, Result<()>)
+where
     F: Future<Output = Result<bool>>,
 {
     if count == 0 {
@@ -3092,7 +3105,6 @@ where
     }
     let (send, mut ready) = tokio::sync::mpsc::channel(count);
     let read = async move {
-        let reads = reads.take(count).buffered(count);
         tokio::pin!(reads);
         while let Some(page) = reads.next().await {
             if send.send(page).await.is_err() {
@@ -3119,8 +3131,7 @@ where
         }
         (saved, result)
     };
-    // Keep reading while prior results settle. The stream yields in input
-    // order, and the bounded channel holds at most this turn's pages.
+    // Continue reads while committing completed results from the bounded channel.
     tokio::join!(read, settle).1
 }
 impl HistoryRuntime {
@@ -4241,15 +4252,26 @@ impl HistoryRuntime {
         &self,
         queue: &HistoryQueue,
         remote: &Remote,
-        pages: impl Stream<Item = HistoryArchiveCandidate>,
         stop: &watch::Receiver<bool>,
         changes: &watch::Receiver<u64>,
         batch: ArchiveBatch<'_>,
     ) -> Result<bool> {
-        let work = batch.meter.map(|_| ArchiveWork::default());
+        let ArchiveBatch {
+            limit,
+            initial,
+            fresh,
+            reclaimed,
+            meter,
+        } = batch;
+        let mut initial_remaining = initial.len();
+        let mut reclaimed = (initial_remaining != 0).then_some(reclaimed);
+        let work = meter.map(|_| ArchiveWork::default());
         let tracked = work.as_ref();
-        let reads = pages.map(|candidate| async move {
-            ArchiveWork::observe(
+        let pages = stream::iter(initial.into_iter().map(|page| (true, page))).chain(
+            tokio_stream::wrappers::ReceiverStream::new(fresh).map(|page| (false, page)),
+        );
+        let reads = pages.take(limit).map(|(initial, candidate)| async move {
+            let uploaded = ArchiveWork::observe(
                 tracked,
                 self.upload_archive(
                     queue,
@@ -4259,24 +4281,43 @@ impl HistoryRuntime {
                     &mut changes.clone(),
                 ),
             )
-            .await
+            .await;
+            (initial, uploaded)
         });
-        let (archived, result) = finish_in_order(reads, batch.limit, |uploaded| async move {
-            if self.history_cancelled(stop, changes) {
-                return Ok(false);
-            }
-            let archived = ArchiveWork::observe(
-                tracked,
-                self.finish_archive(queue, uploaded?, stop, changes),
-            )
-            .await?;
-            if let Some(reclaimed) = batch.reclaimed.filter(|_| archived) {
-                let _ = reclaimed.try_send(());
-            }
-            Ok(archived)
-        })
+        let (archived, result) = finish_read_results(
+            reads.buffer_unordered(limit),
+            limit,
+            |(initial, uploaded)| {
+                let notify = if initial {
+                    initial_remaining -= 1;
+                    if initial_remaining == 0 {
+                        // The replay may be waiting for quota. Release its sender
+                        // after the last initial page settles even on an error.
+                        reclaimed.take()
+                    } else {
+                        reclaimed.clone()
+                    }
+                } else {
+                    None
+                };
+                async move {
+                    if self.history_cancelled(stop, changes) {
+                        return Ok(false);
+                    }
+                    let archived = ArchiveWork::observe(
+                        tracked,
+                        self.finish_archive(queue, uploaded?, stop, changes),
+                    )
+                    .await?;
+                    if let Some(reclaimed) = notify.filter(|_| archived) {
+                        let _ = reclaimed.try_send(());
+                    }
+                    Ok(archived)
+                }
+            },
+        )
         .await;
-        if let Some((work, meter)) = work.zip(batch.meter) {
+        if let Some((work, meter)) = work.zip(meter) {
             meter.charge(work.elapsed()?);
         }
         result.map(|()| archived != 0)
@@ -4724,42 +4765,20 @@ impl HistoryRuntime {
                         return Ok(false);
                     }
                     let initial = selection?.map_or_else(Vec::new, |selection| selection.pages);
-                    let initial_count = initial.len();
-                    let archived = self
-                        .archive_pages(
-                            queue,
-                            remote,
-                            stream::iter(initial),
-                            &archive_stop,
-                            &archive_changes,
-                            ArchiveBatch {
-                                limit: initial_count,
-                                reclaimed: Some(&reclaimed),
-                                meter,
-                            },
-                        )
-                        .await?;
-                    // Further uploads depend on replay handing over fresh
-                    // pages. Stop sending quota events before waiting for it.
-                    drop(reclaimed);
-                    if self.history_cancelled(&archive_stop, &archive_changes) {
-                        return Ok(archived);
-                    }
-                    let fresh = self
-                        .archive_pages(
-                            queue,
-                            remote,
-                            tokio_stream::wrappers::ReceiverStream::new(ready),
-                            &archive_stop,
-                            &archive_changes,
-                            ArchiveBatch {
-                                limit: parallel - initial_count,
-                                reclaimed: None,
-                                meter,
-                            },
-                        )
-                        .await?;
-                    Ok(archived || fresh)
+                    self.archive_pages(
+                        queue,
+                        remote,
+                        &archive_stop,
+                        &archive_changes,
+                        ArchiveBatch {
+                            limit: parallel,
+                            initial,
+                            fresh: ready,
+                            reclaimed,
+                            meter,
+                        },
+                    )
+                    .await
                 },
                 async {
                     let mut replayed = Ok(false);

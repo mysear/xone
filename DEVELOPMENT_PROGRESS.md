@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 历史回补仍按槽位顺序提交。对象归档按页完成远端读回校验后即可落盘回执、回收本地页配额，剩余归档额度可接收同一轮新提交的页。主网持续追赶速率等待统一验收。 [历史调度](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
+
 - Solana 冷恢复核对每页边界、页内重叠锚点、已验证的父块及跳槽约束，并用归档出块顺序校验区块高度。核验得到的页边界高度随恢复结果持久化。 [恢复实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
 - EVM 历史工厂发现执行收据数、日志数、日志字节数、候选数和扫描时限，目录超限或超时使用独立的重试原因。发现和队列提交共享每块候选数上限。原生归档继续绑定成交事实和工厂投影。 [历史事实入口](chain-parser-go/internal/chain/evm/history_facts.go)
 - ExactIn 与 ExactOut 保留 Trident 单路报价，按资金上下文排除当前无法执行的 Trident 拆单，并对齐网格、容量与网格外候选以及报价 API 的搜索范围统计。ExactOut 拒绝中间余量溢出的网格方案后可继续回放其他组合。 [优化器](dex-router/crates/optimizer/src) · [报价范围](dex-router/crates/quote-api/src/objective_bounds.rs)
