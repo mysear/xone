@@ -3940,6 +3940,17 @@ impl HistoryRuntime {
                         heights.insert(current, height);
                     }
                 }
+                let mut previous_slot = None;
+                for (&slot, &parent) in &parents {
+                    if let Some(older) = previous_slot {
+                        if parent < older
+                            || (parent == older && anchors[&slot].parent_hash != anchors[&older].hash)
+                        {
+                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                        }
+                    }
+                    previous_slot = Some(slot);
+                }
                 // Across gaps the exact produced count can be unknown, but
                 // each newer produced block advances height by at least one
                 // and by no more than the elapsed slots.
@@ -3947,12 +3958,11 @@ impl HistoryRuntime {
                 for (slot, height) in heights {
                     if let Some((older_slot, older_height)) = prior {
                         let distance = height.checked_sub(older_height);
-                        let possible = match parents[&slot] {
-                            parent if parent < older_slot => {
-                                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                            }
-                            parent if parent == older_slot => 1..=1,
-                            parent => 2..=parent - older_slot + 1,
+                        let parent = parents[&slot];
+                        let possible = if parent == older_slot {
+                            1..=1
+                        } else {
+                            2..=parent - older_slot + 1
                         };
                         if !distance.is_some_and(|count| possible.contains(&count)) {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
