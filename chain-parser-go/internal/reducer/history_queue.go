@@ -1232,19 +1232,11 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 		}
 	}
 	block := f.Blocks[0].Block
-	if j.LastHash != "" && block.ParentHash != j.LastHash {
-		return ErrHistoryParentDiscontinuity
-	}
-	if e = checkHistoryAnchor(block, j.Baseline); e != nil {
+	anchors, e := q.historyReadAnchors(d, j, block.Number)
+	if e != nil {
 		return e
 	}
-	if current := q.store.durable.Block; current != j.Baseline {
-		if e = checkHistoryAnchor(block, current); e != nil {
-			return e
-		}
-	}
-	hasSuccessor, e := q.checkNeighbors(d, block)
-	if e != nil {
+	if e = anchors.check(block); e != nil {
 		return e
 	}
 	b := q.store.db.NewBatch()
@@ -1303,7 +1295,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	j.Next++
 	d.FactBlocks++
 	d.Bytes += addedBytes
-	if hasSuccessor && !j.Done {
+	if anchors.successor.ChainKey != "" && !j.Done {
 		if e = q.restoreHistoryCoverage(&d, d.DatasetID, d.Revision, j); e != nil {
 			return e
 		}
@@ -1621,44 +1613,102 @@ type historyBlockHeader struct {
 	} `json:"blocks"`
 }
 
-func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef) (bool, error) {
-	hasSuccessor := false
-	heights := make([]uint64, 0, 2)
-	if block.Number < ^uint64(0) {
-		heights = append(heights, block.Number+1)
+type historyReadAnchors struct {
+	chain, lastHash        string
+	height                 uint64
+	baseline, current      domain.BlockRef
+	predecessor, successor domain.BlockRef
+}
+
+// ClaimBlockCheck captures only the immutable block references for an active
+// history claim. The returned check is safe to use during concurrent source
+// validation and never holds an owner lock during network work. Complete
+// checks the history revision and loads the current bounds again.
+func (q *HistoryQueue) ClaimBlockCheck(ctx context.Context, claim HistoryClaim) (func(domain.BlockRef) error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if block.Number > 0 {
-		heights = append(heights, block.Number-1)
+	q.store.mu.RLock()
+	defer q.store.mu.RUnlock()
+	d, err := q.load(true)
+	if err != nil {
+		return nil, err
 	}
-	for _, n := range heights {
-		var saved historyBlockHeader
-		e := q.readLocked(historyFactKey(d.DatasetID, d.Revision, n), &saved)
-		if errors.Is(e, pebble.ErrNotFound) {
+	j, err := q.claimed(&d, claim, true)
+	if err != nil {
+		return nil, err
+	}
+	anchors, err := q.historyReadAnchors(d, j, claim.Height)
+	if err != nil {
+		return nil, err
+	}
+	return anchors.check, ctx.Err()
+}
+
+func (q *HistoryQueue) historyReadAnchors(d historyQueueDisk, j *HistoryJob, height uint64) (historyReadAnchors, error) {
+	anchors := historyReadAnchors{
+		chain: d.Chain, height: height, lastHash: j.LastHash,
+		baseline: j.Baseline, current: q.store.durable.Block,
+	}
+	var err error
+	if height < ^uint64(0) {
+		anchors.successor, err = q.historyNeighbor(d, height+1)
+		if err != nil {
+			return historyReadAnchors{}, err
+		}
+	}
+	if height > 0 {
+		anchors.predecessor, err = q.historyNeighbor(d, height-1)
+		if err != nil {
+			return historyReadAnchors{}, err
+		}
+	}
+	return anchors, nil
+}
+
+func (q *HistoryQueue) historyNeighbor(d historyQueueDisk, height uint64) (domain.BlockRef, error) {
+	var saved historyBlockHeader
+	err := q.readLocked(historyFactKey(d.DatasetID, d.Revision, height), &saved)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return domain.BlockRef{}, nil
+	}
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	if len(saved.Blocks) != 1 || saved.Blocks[0].Block.Number != height || saved.Blocks[0].Block.ChainKey != d.Chain {
+		return domain.BlockRef{}, errors.New("HISTORY_FACT_CORRUPT")
+	}
+	return saved.Blocks[0].Block, nil
+}
+
+func (a historyReadAnchors) check(block domain.BlockRef) error {
+	if block.ChainKey != a.chain || block.Number != a.height {
+		return ErrHistoryClaim
+	}
+	if a.lastHash != "" && block.ParentHash != a.lastHash {
+		return ErrHistoryParentDiscontinuity
+	}
+	if err := checkHistoryAnchor(block, a.baseline); err != nil {
+		return err
+	}
+	if a.current != a.baseline {
+		if err := checkHistoryAnchor(block, a.current); err != nil {
+			return err
+		}
+	}
+	for _, pair := range [][2]domain.BlockRef{{block, a.successor}, {a.predecessor, block}} {
+		parent, child := pair[0], pair[1]
+		if parent.ChainKey == "" || child.ChainKey == "" {
 			continue
 		}
-		if e != nil {
-			return false, e
-		}
-		if len(saved.Blocks) != 1 {
-			return false, errors.New("HISTORY_FACT_CORRUPT")
-		}
-		neighbor := saved.Blocks[0].Block
-		if neighbor.Number != n || neighbor.ChainKey != block.ChainKey {
-			return false, errors.New("HISTORY_FACT_CORRUPT")
-		}
-		parent, child := block, neighbor
-		if n < block.Number {
-			parent, child = neighbor, block
-		}
-		if child.ParentHash != parent.Hash {
-			return false, ErrHistoryParentDiscontinuity
+		if child.ChainKey != parent.ChainKey || child.ParentHash != parent.Hash {
+			return ErrHistoryParentDiscontinuity
 		}
 		if child.TimestampMS < parent.TimestampMS {
-			return false, ErrHistoryTimestampDiscontinuity
+			return ErrHistoryTimestampDiscontinuity
 		}
-		hasSuccessor = hasSuccessor || n > block.Number
 	}
-	return hasSuccessor, nil
+	return nil
 }
 func (q *HistoryQueue) rawReceiptLocked(group string) (HistoryRawReceipt, error) {
 	var p HistoryRawReceipt

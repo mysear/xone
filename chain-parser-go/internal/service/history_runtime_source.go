@@ -302,6 +302,23 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 	if claimed && datasetID != claim.DatasetID {
 		return batch, nil, reducer.ErrHistoryDataset
 	}
+	if claimed && height != claim.Height {
+		return batch, nil, reducer.ErrHistoryClaim
+	}
+	if claimed && h.queue != nil {
+		check, err := h.queue.ClaimBlockCheck(ctx, claim)
+		if err != nil {
+			return batch, nil, err
+		}
+		ctx = evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+			if ref.ChainKey == adapter.Chain.Key && ref.Number == height {
+				if err := check(ref); err != nil {
+					return errors.Join(evm.ErrPinnedBlockMismatch, err)
+				}
+			}
+			return nil
+		})
+	}
 	// Keep prior identity evidence as a parent when refreshing. A local rate
 	// limit can preserve eligibility from that earlier verified group.
 	if evidence, ok := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); ok && identityReceipt != "" {

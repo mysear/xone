@@ -405,7 +405,10 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	cfg.Config.History = config.History{Enabled: true, Namespace: "history", MaxShare: .15}
 	ch := cfg.Config.Chains[0]
 	var forbidden atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var staleReads, backupReads atomic.Int32
+	parent := "0x" + strings.Repeat("aa", 32)
+	canonicalChild := "0x" + strings.Repeat("bb", 32)
+	handler := func(w http.ResponseWriter, r *http.Request, primary bool) {
 		var req struct {
 			Method string
 			Params []json.RawMessage
@@ -421,7 +424,17 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 			if tag == "0x0" {
 				result = map[string]any{"hash": ch.Genesis}
 			} else {
-				result = map[string]any{"number": tag, "hash": "0x" + strings.Repeat("aa", 32), "parentHash": "0x" + strings.Repeat("aa", 32), "timestamp": "0x64", "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
+				hash, parentHash := parent, parent
+				if tag == "0x2" {
+					if primary {
+						staleReads.Add(1)
+						hash, parentHash = "0x"+strings.Repeat("cc", 32), "0x"+strings.Repeat("dd", 32)
+					} else {
+						backupReads.Add(1)
+						hash = canonicalChild
+					}
+				}
+				result = map[string]any{"number": tag, "hash": hash, "parentHash": parentHash, "timestamp": "0x64", "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
 			}
 		default:
 			forbidden.Add(1)
@@ -429,9 +442,16 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, true)
 	}))
 	defer server.Close()
-	cfg.Config.Chains[0].RPCURLs = []string{server.URL}
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, false)
+	}))
+	defer backup.Close()
+	cfg.Config.Chains[0].RPCURLs = []string{server.URL, backup.URL}
 	s, e := NewWithSource(cfg, historySnapshotSource)
 	if e != nil {
 		t.Fatal(e)
@@ -451,6 +471,18 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	status, e := history.SourceStatus(context.Background())
 	if e != nil || status.Queue.FactBlocks != 1 || forbidden.Load() != 0 {
 		t.Fatal(status, e)
+	}
+	// Exercise the work step directly so the share cooldown cannot move the
+	// second claim to a later tick. It must commit with no source retry.
+	step, finishStep := context.WithTimeout(context.Background(), time.Second)
+	defer finishStep()
+	if worked, err := history.work(step); !worked || err != nil {
+		t.Fatal("pinned history read did not reach the backup", worked, err)
+	}
+	facts, err := history.options.Queue.Facts(step, 2)
+	if err != nil || len(facts.Blocks) != 1 || facts.Blocks[0].Block.Hash != canonicalChild ||
+		facts.Blocks[0].Block.ParentHash != parent || staleReads.Load() == 0 || backupReads.Load() == 0 || forbidden.Load() != 0 {
+		t.Fatal("wrong branch was committed", facts, err, staleReads.Load(), backupReads.Load(), forbidden.Load())
 	}
 	// The actual independent source is also callable under a caller-owned deadline.
 	// Exhaust its aggregate response budget while every response still fits RPC's

@@ -616,6 +616,13 @@ func TestHistoryQueueRejectsBrokenBaselineAnchorAndAdjacentBlocks(t *testing.T) 
 	if e != nil {
 		t.Fatal(e)
 	}
+	check, e := q.ClaimBlockCheck(ctx, c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = check(historyBatch(2).Blocks[0].Block); !errors.Is(e, ErrHistoryBaselineAnchor) {
+		t.Fatal("read bounds missed the invalid baseline boundary", e)
+	}
 	if e = q.Complete(ctx, c, historyBatch(2), nil); e == nil {
 		t.Fatal("accepted suffix not linking to declared online baseline")
 	}
