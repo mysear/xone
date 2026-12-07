@@ -557,8 +557,18 @@ func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revi
 			(job.LastHash != "" && last.Hash != job.LastHash) {
 			return ErrHistoryState
 		}
-		if err = checkHistoryAnchor(last, q.store.durable.Block); err != nil {
+		head := q.store.durable.Block
+		if err = checkHistoryAnchor(last, head); err != nil {
 			return err
+		}
+		if head.ChainKey == d.Chain && start <= head.Number && head.Number < last.Number {
+			var boundary historyBlockHeader
+			if err = q.readLocked(historyFactKey(dataset, revision, head.Number), &boundary); err != nil {
+				return err
+			}
+			if len(boundary.Blocks) != 1 || boundary.Blocks[0].Block != head {
+				return ErrHistoryBaselineAnchor
+			}
 		}
 		job.LastHash = last.Hash
 		job.Done = job.Next > job.To
