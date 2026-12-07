@@ -243,6 +243,23 @@ pub struct RefinementExecution<'a> {
     pub refine_until: Instant,
 }
 
+pub struct ExactInCandidates<'a> {
+    paths: &'a [PathQuote],
+    split_seed: &'a [(usize, Amount)],
+}
+
+impl<'a> ExactInCandidates<'a> {
+    pub fn from_search(result: &'a xone_routing::SearchResult) -> Self {
+        Self { paths: &result.candidates, split_seed: &result.split_seed }
+    }
+}
+
+impl<'a, T: AsRef<[PathQuote]> + ?Sized> From<&'a T> for ExactInCandidates<'a> {
+    fn from(paths: &'a T) -> Self {
+        Self { paths: paths.as_ref(), split_seed: &[] }
+    }
+}
+
 const REFINEMENT_CUTOFF: &str = "OPTIMIZER_REFINEMENT_CUTOFF";
 
 #[derive(Clone, Copy)]

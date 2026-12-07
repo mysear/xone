@@ -230,7 +230,7 @@ fn calculate_inner(
             )?;
             let result = xone_optimizer::optimize_with_refinement_cutoff(
                 &view.pools,
-                &candidates.candidates,
+                xone_optimizer::ExactInCandidates::from_search(&candidates),
                 &sell,
                 &Amount::zero(),
                 limits,

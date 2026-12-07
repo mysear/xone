@@ -446,6 +446,8 @@ pub struct SearchResult {
     pub traversal_limit_hit: bool,
     pub traversal: Option<xone_protocol_math::work_budget::TraversalUsage>,
     pub candidates: Vec<PathQuote>,
+    /// Proposed input per candidate index from the capacity pass.
+    pub split_seed: Vec<(usize, Amount)>,
     pub budget_exhausted: bool,
     pub refinement_deadline_hit: bool,
     pub expansions: usize,
@@ -454,7 +456,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V32";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V33";
 pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
@@ -2762,6 +2764,7 @@ fn search_candidates_inner(
     );
     let search_work_limit_hit = exhausted || prefix_budget_exhausted;
     let candidate_limit_dropped = found.len().saturating_sub(budget.max_candidates);
+    let mut retained_cover = BTreeMap::new();
     if candidate_limit_dropped > 0 {
         // Small-capacity probes may have a better average rate while being
         // unable to fill the order together. Never evict the best already
@@ -2803,6 +2806,7 @@ fn search_candidates_inner(
             match capacity {
                 Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
                 Err(error) => return Err(error),
+                Ok(Some(cover)) if cover.len() > 1 => retained_cover = cover,
                 Ok(_) => {}
             }
         }
@@ -2813,6 +2817,9 @@ fn search_candidates_inner(
         exhausted = true;
     }
     execution.check_deadline()?;
+    let split_seed = found.iter().enumerate().filter_map(|(index, candidate)| {
+        retained_cover.remove(&candidate.0.edges).map(|amount| (index, amount))
+    }).collect();
     Ok(SearchResult {
         excluded_pools: blocked,
         candidate_limit_dropped,
@@ -2821,6 +2828,7 @@ fn search_candidates_inner(
         traversal_limit_hit: split_rate_budget.limited,
         traversal: None,
         candidates: found.into_iter().map(|p| p.0).collect(),
+        split_seed,
         budget_exhausted: exhausted
             || pool_limit_hit
             || prefix_budget_exhausted

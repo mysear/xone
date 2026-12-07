@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 正式报价和免地址估算沿用路径裁剪保留的各腿整数输入量，在剩余预算内优先整单回放。回放按原池状态核对输入守恒、实际输出和执行准入。新增候选裁剪后只剩一次拆单评估的回归。报价策略更新为 `/155`，功能测试待统一执行。 [路径搜索](dex-router/crates/routing/src/lib.rs) · [分配回放](dex-router/crates/optimizer/src/search.rs)
+
 - ExactOut 在裁剪候选后保留容量搜索选中的各腿整数目标，优化器优先用原池状态回放这一组合，再复核整单输入上限、到账量和执行准入。新增末腿缩量保留和低评估预算整单回放回归。报价策略更新为 `/154`，功能测试待统一执行。 [候选搜索](dex-router/crates/routing/src/exact_out.rs) · [整单重放](dex-router/crates/optimizer/src/exact_out.rs)
 
 - EVM 已提交区块的收据回补在选择 RPC 来源前固定日志里的完整区块身份。缓存区块体换源时先复核同块区块头与有序交易列表，再读取收据。原生证明字节预算、独立见证和结束时的规范链复查继续适用。新增不同分叉换源和回补见证回归，功能测试待统一执行。 [收据回补](chain-parser-go/internal/chain/evm/adapter.go) · [缓存区块体复核](chain-parser-go/internal/chain/evm/chain_receipts_rpc.go)

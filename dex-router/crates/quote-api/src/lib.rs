@@ -832,7 +832,7 @@ impl Api {
                     });
                     let scored = xone_optimizer::optimize_with_budgeted_candidate_checks(
                         &worker_view.pools,
-                        &candidates.candidates,
+                        xone_optimizer::ExactInCandidates::from_search(&candidates),
                         &req.sell_amount,
                         allocation_limits,
                         xone_optimizer::RefinementExecution {
@@ -893,7 +893,7 @@ impl Api {
                 } else {
                     let optimized = xone_optimizer::optimize_with_admission(
                         &worker_view.pools,
-                        &candidates.candidates,
+                        xone_optimizer::ExactInCandidates::from_search(&candidates),
                         &req.sell_amount,
                         allocation_limits,
                         xone_optimizer::RefinementExecution {

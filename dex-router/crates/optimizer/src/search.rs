@@ -1,6 +1,6 @@
 use super::{
     evaluate_allocation_context, AllocatedRoute, Allocation, AllocationExecution,
-    OptimizationExecution, RefinementExecution, REFINEMENT_CUTOFF,
+    ExactInCandidates, OptimizationExecution, RefinementExecution, REFINEMENT_CUTOFF,
 };
 use crate::constant_product_bound::{self, Bound, Objective};
 use crate::cost_scoring::{
@@ -1995,7 +1995,7 @@ pub fn optimize_with_limits<'a>(
 ) -> Result<OptimizationResult> {
     optimize_inner(
         pools,
-        paths,
+        paths.into(),
         input,
         cost,
         limits,
@@ -2011,7 +2011,7 @@ pub fn optimize_with_limits<'a>(
 /// The request's deadline and cancellation still apply to the returned value.
 pub fn optimize_with_refinement_cutoff<'a>(
     pools: &'a [Pool],
-    paths: &'a [PathQuote],
+    candidates: impl Into<ExactInCandidates<'a>>,
     input: &'a Amount,
     cost: &'a Amount,
     limits: OptimizationLimits,
@@ -2020,7 +2020,7 @@ pub fn optimize_with_refinement_cutoff<'a>(
 ) -> Result<OptimizationResult> {
     optimize_inner(
         pools,
-        paths,
+        candidates.into(),
         input,
         cost,
         limits,
@@ -2046,7 +2046,7 @@ pub fn optimize_with_costs(
 ) -> Result<CostOptimization<OptimizationResult>> {
     optimize_costed(
         pools,
-        paths,
+        paths.into(),
         input,
         limits,
         AllocationExecution {
@@ -2094,17 +2094,17 @@ pub fn optimize_with_candidate_checks(
     )
 }
 
-pub fn optimize_with_budgeted_candidate_checks(
-    pools: &[Pool],
-    paths: &[PathQuote],
-    input: &Amount,
+pub fn optimize_with_budgeted_candidate_checks<'a>(
+    pools: &'a [Pool],
+    candidates: impl Into<ExactInCandidates<'a>>,
+    input: &'a Amount,
     limits: OptimizationLimits,
-    refinement: RefinementExecution<'_>,
+    refinement: RefinementExecution<'a>,
     checks: CandidateChecks<'_, Allocation>,
 ) -> Result<CostOptimization<OptimizationResult>> {
     optimize_costed(
         pools,
-        paths,
+        candidates.into(),
         input,
         limits,
         AllocationExecution {
@@ -2116,18 +2116,18 @@ pub fn optimize_with_budgeted_candidate_checks(
 }
 
 /// Rank only complete allocations that pass the caller's plan admission.
-pub fn optimize_with_admission(
-    pools: &[Pool],
-    paths: &[PathQuote],
-    input: &Amount,
+pub fn optimize_with_admission<'a>(
+    pools: &'a [Pool],
+    candidates: impl Into<ExactInCandidates<'a>>,
+    input: &'a Amount,
     limits: OptimizationLimits,
-    refinement: RefinementExecution<'_>,
+    refinement: RefinementExecution<'a>,
     admit: &mut AdmissionEvaluator<'_, Allocation>,
 ) -> Result<OptimizationResult> {
     let mut scorer = Scorer::admission(admit);
     optimize_inner(
         pools,
-        paths,
+        candidates.into(),
         input,
         &Amount::zero(),
         limits,
@@ -2139,18 +2139,18 @@ pub fn optimize_with_admission(
     )
 }
 
-fn optimize_costed(
-    pools: &[Pool],
-    paths: &[PathQuote],
-    input: &Amount,
+fn optimize_costed<'a>(
+    pools: &'a [Pool],
+    candidates: ExactInCandidates<'a>,
+    input: &'a Amount,
     limits: OptimizationLimits,
-    execution: AllocationExecution<'_>,
+    execution: AllocationExecution<'a>,
     checks: CandidateChecks<'_, Allocation>,
 ) -> Result<CostOptimization<OptimizationResult>> {
     let mut scorer = Scorer::new(checks);
     let mut optimized = optimize_inner(
         pools,
-        paths,
+        candidates,
         input,
         &Amount::zero(),
         limits,
@@ -2174,13 +2174,14 @@ fn optimize_costed(
 
 fn optimize_inner<'a>(
     pools: &'a [Pool],
-    paths: &'a [PathQuote],
+    candidates: ExactInCandidates<'a>,
     input: &'a Amount,
     cost: &'a Amount,
     limits: OptimizationLimits,
     execution: AllocationExecution<'a>,
     scorer: Option<&mut Scorer<'_, Allocation>>,
 ) -> Result<OptimizationResult> {
+    let ExactInCandidates { paths, split_seed } = candidates;
     if paths.is_empty() {
         return Err(err("NO_ROUTE"));
     }
@@ -2283,13 +2284,20 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if (seed_limited || solver.execution.refinement_until.is_some())
-            && paths.iter().any(|path| &path.amount_in < input)
+            && (!split_seed.is_empty() || paths.iter().any(|path| &path.amount_in < input))
         {
             // A path with limited capacity may still improve the output of
             // a full order when used for only part of the input.
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let can_split = solver.can_split.clone();
+            let mut seen = BTreeSet::new();
+            let retained_seed = (split_seed.len() >= 2 && split_seed.len() <= splits
+                && split_seed.iter().all(|(path, amount)| {
+                    can_split.get(*path) == Some(&true) && !amount.0.is_zero() && seen.insert(*path)
+                })
+                && split_seed.iter().map(|(_, amount)| &amount.0).sum::<BigUint>() == input.0)
+                .then(|| split_seed.iter().map(|(path, amount)| (*path, amount.0.clone())).collect());
             let probes = paths.iter().enumerate().filter_map(|(index, path)| {
                 can_split[index].then_some((index, &path.amount_in, &path.amount_in, path.edges.as_slice()))
             });
@@ -2306,9 +2314,9 @@ fn optimize_inner<'a>(
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
             let can_continue = move || execution.check_deadline().is_ok();
-            let mut seeds = capacity_seeds(
+            let mut seeds = retained_seed.into_iter().chain(capacity_seeds(
                 &by_id, input, splits, None, false, &[], efficient_probes.iter().copied(), can_continue,
-            )
+            ))
             .chain(capacity_seeds(&by_id, input, splits, None, false, &[], probes, can_continue));
             while solver.evaluations < limits.max_evaluations
                 && (solver.best.is_none() || solver.evaluations < improvement_limit)

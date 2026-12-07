@@ -165,6 +165,56 @@ fn paths_unusable_for_whole_order_are_preserved_for_valid_split() {
 }
 
 #[test]
+fn retained_exact_in_split_replays_with_only_one_evaluation_after_the_full_order() {
+    use std::time::{Duration, Instant};
+
+    let first: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    let pools = [
+        first.clone(),
+        split_fixture_pool(&first, 6, 7),
+        split_fixture_pool(&first, 8, 9),
+    ];
+    let input: Amount = "60000000".parse().unwrap();
+    let candidates = search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        &first.token0,
+        &first.token1,
+        &input,
+        Budget { split_parts: 20, max_hops: 1, max_candidates: 2, max_expansions: 128 },
+    )
+    .unwrap();
+    assert_eq!(candidates.candidates.len(), 2);
+    assert_eq!(candidates.split_seed.len(), 2);
+    let result = optimize_with_refinement_cutoff(
+        &pools,
+        ExactInCandidates::from_search(&candidates),
+        &input,
+        &Amount::zero(),
+        OptimizationLimits { parts: 1, max_splits: 2, max_evaluations: 2 },
+        OptimizationExecution { budget: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.evaluations, 2);
+    assert!(result.selected_outside_grid);
+    assert_eq!(result.allocation.sell_amount, input);
+    assert_eq!(result.allocation.refund, Amount::zero());
+    for ((index, amount), route) in candidates.split_seed.iter().zip(&result.allocation.routes) {
+        assert_eq!(route.path.edges, candidates.candidates[*index].edges);
+        assert_eq!(&route.amount_in, amount);
+    }
+}
+
+fn split_fixture_pool(template: &Pool, id: u8, factory: u8) -> Pool {
+    let mut pool = template.clone();
+    pool.pool_id = format!("0x{}", format!("{id:02x}").repeat(20));
+    pool.v3.as_mut().unwrap().factory = format!("0x{}", format!("{factory:02x}").repeat(20));
+    pool
+}
+
+#[test]
 fn dust_probe_does_not_hide_larger_valid_small_order_splits() {
     let mut a: Pool =
         serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
