@@ -18,10 +18,12 @@ type stateBlockReader interface {
 	ReadComplete(context.Context, string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error)
 }
 
+type completeFactReader interface {
+	ReadCompleteFacts(context.Context, string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error)
+}
+
 func readCompleteFacts(ctx context.Context, reader stateBlockReader, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
-	if full, ok := reader.(interface {
-		ReadCompleteFacts(context.Context, string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error)
-	}); ok {
+	if full, ok := reader.(completeFactReader); ok {
 		return full.ReadCompleteFacts(ctx, tag)
 	}
 	block, pools, swaps, err := reader.ReadComplete(ctx, tag)
@@ -66,6 +68,10 @@ func (s *Service) syncStaged(ctx context.Context, ch config.Chain, current domai
 	return s.syncStagedRuntime(ctx, ch, current, target, reader, headers, nil, nil)
 }
 func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, headers forkHeaderReader, selection *RuntimeScopeSelection, tail map[uint64]domain.BlockRef) error {
+	projectFacts := evm.SwapJournalFacts
+	if _, complete := reader.(completeFactReader); complete {
+		projectFacts = evm.NativeSwapJournalFacts
+	}
 	tracker := s.rawSources[ch.Key]
 	if tracker == nil {
 		return errors.New("STAGING_RAW_ARCHIVE_REQUIRED")
@@ -158,7 +164,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 					return e
 				}
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
+					NormalizedFacts: projectFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
 				if s.rawMaintenance != nil {
 					if e := s.rawMaintenance.PublishStaged(ctx, unit, selection); e != nil {
 						return e

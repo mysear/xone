@@ -123,6 +123,30 @@ func TestUniswapV3JournalPreservesLegacyScopeAndIncludesCompleteV2(t *testing.T)
 	}
 }
 
+func TestFullCLJournalDeclaresCoverageInQuietBlock(t *testing.T) {
+	chain := config.Chain{Key: "evm:1", BlockIntegrity: ChainNativeCommitmentsV2, UniswapV3Journal: true}
+	pools := []domain.Pool{{ChainKey: chain.Key, PoolID: "pool", Protocol: "uniswap-v3", V3: &domain.V3State{}}}
+	block := domain.BlockRef{ChainKey: chain.Key, Number: 2, TimestampMS: 1000,
+		Hash: "0x" + strings.Repeat("1", 64), ParentHash: "0x" + strings.Repeat("2", 64)}
+	blocks := []domain.FactBlock{{Block: block}}
+	batch := NativeSwapJournalFacts(chain, pools, blocks, nil)
+	if batch == nil || !domain.HasFullCLJournal(batch.DecoderVersion) ||
+		domain.SettlementDecoderBase(batch.DecoderVersion) != domain.NativeUniswapV3SwapDecoder {
+		t.Fatalf("full coverage declaration: %+v", batch)
+	}
+	if err := batch.Validate("BLOCK_COMMIT", block); err != nil {
+		t.Fatal(err)
+	}
+	legacy := SwapJournalFacts(chain, pools, blocks, nil)
+	if legacy == nil || legacy.DecoderVersion != domain.NativeUniswapV3SwapDecoder {
+		t.Fatalf("legacy projection changed: %+v", legacy)
+	}
+	batch.DecoderVersion = domain.LegacyV2SwapDecoder + domain.FullCLJournalDecoderSuffix
+	if err := batch.Validate("BLOCK_COMMIT", block); err == nil {
+		t.Fatal("legacy V2 projection asserted complete CL receipts")
+	}
+}
+
 func TestOPStackSwapJournalPreservesUniswapV3InMixedPoolScope(t *testing.T) {
 	identity := "0x420dd381b31aef6683db6b902084cb0ffece40da"
 	code := strings.Repeat("a", 64)

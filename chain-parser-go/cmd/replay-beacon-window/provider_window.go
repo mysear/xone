@@ -132,7 +132,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 			block, pools, facts, err = adapter.ReadSettlement(ctx, height, terminal)
 		} else {
 			block, pools, decoded, err = adapter.ReadCompleteFacts(ctx, fmt.Sprintf("0x%x", height))
-			facts = evm.SwapJournalFacts(chain, pools, []domain.FactBlock{decoded}, nil)
+			facts = evm.NativeSwapJournalFacts(chain, pools, []domain.FactBlock{decoded}, nil)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decode %d: %w", height, err)
@@ -257,7 +257,11 @@ func replayHistoricalSwaps(ctx context.Context, adapter *evm.Adapter, block doma
 func matchHistoricalJournal(chain config.Chain, pools []domain.Pool, historical, published domain.FactBatch) (*domain.FactBatch, error) {
 	// Project verified historical facts using the same scope and decoder as the
 	// owner. Keep the archive's configured decoder in its own evidence digest.
-	projected := evm.SwapJournalFacts(chain, pools, historical.Blocks, nil)
+	projectFacts := evm.SwapJournalFacts
+	if domain.HasFullCLJournal(published.DecoderVersion) {
+		projectFacts = evm.NativeSwapJournalFacts
+	}
+	projected := projectFacts(chain, pools, historical.Blocks, nil)
 	// The journal wire decoder materializes an empty reverted list.
 	if len(published.RevertedBlocks) == 0 {
 		published.RevertedBlocks = nil

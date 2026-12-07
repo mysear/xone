@@ -176,6 +176,7 @@ pub struct FactBatch {
 }
 const SINGLETON_JOURNAL: &str = "+singleton-journal/1";
 const FULL_SINGLETON_JOURNAL: &str = "+singleton-journal/2";
+const FULL_CL_JOURNAL: &str = "+cl-journal/1";
 
 fn split_singleton_journal(version: &str) -> (&str, u8) {
     if let Some(base) = version.strip_suffix(FULL_SINGLETON_JOURNAL) {
@@ -185,6 +186,14 @@ fn split_singleton_journal(version: &str) -> (&str, u8) {
         return (base, 1);
     }
     (version, 0)
+}
+
+fn full_cl_decoder(version: &str) -> Option<&str> {
+    let (version, _) = split_singleton_journal(version);
+    let decoder = version.strip_suffix(FULL_CL_JOURNAL)?;
+    let decoder = decoder.strip_suffix("+pair-liquidity/1").unwrap_or(decoder);
+    Some(decoder.strip_suffix("+trident-shares/2")
+        .or_else(|| decoder.strip_suffix("+trident-shares/1")).unwrap_or(decoder))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -246,7 +255,7 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
 }
 impl FactBatch {
     /// Replay position boundaries covered by both validated bitmap snapshots.
-    /// Crossings change active liquidity, but leave tick gross and net intact.
+    /// Complete receipt windows also account for all untouched boundaries.
     pub fn validate_tick_transition(&self, parent: &[Pool], child: &[Pool]) -> Result<()> {
         let mut positions = self.blocks.iter().flat_map(|block| {
             block.liquidity.iter().filter_map(|event| {
@@ -256,7 +265,8 @@ impl FactBatch {
         let mut initialized = self.blocks.iter().flat_map(|block| {
             block.liquidity.iter().filter(|event| event.initialization.is_some())
         }).peekable();
-        if positions.peek().is_none() && initialized.peek().is_none() {
+        let full_cl = full_cl_decoder(&self.decoder_version).is_some();
+        if !full_cl && positions.peek().is_none() && initialized.peek().is_none() {
             return Ok(());
         }
         let before = concentrated_states(parent);
@@ -290,12 +300,56 @@ impl FactBatch {
                 }
             }
         }
-        for ((id, tick), expected) in boundaries {
-            if position_tick_amounts(after[id], tick)? != expected {
+        for (&(id, tick), expected) in &boundaries {
+            if &position_tick_amounts(after[id], tick)? != expected {
                 return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
             }
         }
+        if full_cl {
+            for pool in child.iter().filter(|pool| self.complete_cl_covers(pool)) {
+                let id = pool.pool_id.as_str();
+                let Some((prior, next)) = before.get(id).zip(after.get(id)) else {
+                    continue;
+                };
+                if prior.tick_spacing != next.tick_spacing {
+                    return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+                }
+                let prior_untouched = prior.ticks.iter().filter(|row| {
+                    covers_position_tick(next, row.tick) && !boundaries.contains_key(&(id, row.tick))
+                });
+                let next_untouched = next.ticks.iter().filter(|row| {
+                    covers_position_tick(prior, row.tick) && !boundaries.contains_key(&(id, row.tick))
+                });
+                if prior_untouched.ne(next_untouched) {
+                    return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the producer qualified complete concentrated-pool receipts for this pool.
+    pub fn complete_cl_covers(&self, pool: &Pool) -> bool {
+        if self.blocks.first().is_none_or(|block| block.block.chain_key != pool.chain_key) {
+            return false;
+        }
+        let uniswap = pool.protocol == "uniswap-v3" && pool.v3.is_some();
+        match full_cl_decoder(&self.decoder_version) {
+            Some("uniswap-v2-v3-swaps/1" | "op-stack-v2-v3-swaps/1" | "arbitrum-sushiswap-v2-swaps/1") => uniswap,
+            Some("base-slipstream-swaps/1") => uniswap || match pool.protocol.as_str() {
+                "aerodrome-slipstream" => pool.v3.is_some(),
+                crate::slipstream_context::PROFILE => pool.slipstream_context.is_some(),
+                _ => false,
+            },
+            Some("bsc-pancake-swaps/1") => match pool.protocol.as_str() {
+                "pancake-v3" => pool.v3.is_some(),
+                crate::pancake_lm::PROFILE => pool.pancake_lm.is_some(),
+                crate::pancake_bsc_lm::PROFILE => pool.pancake_bsc_lm.is_some(),
+                _ => false,
+            },
+            Some("avalanche-settled-swaps/1" | "avalanche-lfj-v21-settled-swaps/1" | "avalanche-lfj-v21-settled-swaps/2") => uniswap,
+            _ => false,
+        }
     }
 
     pub fn validate_singleton_parent_transition(&self, parent: &[Pool], child: &[Pool]) -> Result<()> {
@@ -315,6 +369,7 @@ impl FactBatch {
     pub fn is_avalanche_settlement(&self) -> bool {
         let version = self.decoder_version.as_str();
         let (version, _) = split_singleton_journal(version);
+        let version = version.strip_suffix(FULL_CL_JOURNAL).unwrap_or(version);
         let version = version.strip_suffix("+cl-initialize/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-swap-state/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);
@@ -331,12 +386,18 @@ impl FactBatch {
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
         let (version, singleton_revision) = split_singleton_journal(&self.decoder_version);
+        let full_cl_version = version.strip_suffix(FULL_CL_JOURNAL);
+        let full_cl = full_cl_version.is_some();
+        let version = full_cl_version.unwrap_or(version);
         let cl_init = version.strip_suffix("+cl-initialize/1");
         let version = cl_init.unwrap_or(version);
         let cl_swap = version.strip_suffix("+cl-swap-state/1");
         let decoder = cl_swap.unwrap_or(version);
         let cl_decoder = decoder.strip_suffix("+cl-liquidity/1");
         let decoder = cl_decoder.unwrap_or(decoder);
+        if full_cl && (cl_init.is_some() || cl_swap.is_some() || cl_decoder.is_some()) {
+            return Err(err("FACT_SCHEMA_OR_LIMIT"));
+        }
         let pair_decoder = decoder.strip_suffix("+pair-liquidity/1");
         let decoder = pair_decoder.unwrap_or(decoder);
         let liquidity_decoder = decoder.strip_suffix("+trident-shares/2");
@@ -449,6 +510,7 @@ impl FactBatch {
             || (slipstream && !pools.iter().any(slipstream_scope))
             || (sushi && !pools.iter().any(sushi_scope))
             || (lfj && !pools.iter().any(lfj_scope))
+            || (full_cl && !pools.iter().any(|pool| self.complete_cl_covers(pool)))
         {
             return Err(err("FACT_POOL_SCOPE"));
         }
@@ -486,11 +548,11 @@ impl FactBatch {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
                 let token_atoms = event.amount_unit == "token-atom";
-                let cl_event = cl_decoder.is_some() && token_atoms && event.concentrated.is_some();
+                let cl_event = (cl_decoder.is_some() || full_cl) && token_atoms && event.concentrated.is_some();
                 let pair_event =
                     pair_decoder.is_some() && token_atoms && event.concentrated.is_none()
                         && event.initialization.is_none();
-                let init_event = (cl_init.is_some() || singleton_pool.is_some())
+                let init_event = (cl_init.is_some() || full_cl || singleton_pool.is_some())
                     && token_atoms && event.concentrated.is_none()
                     && event.initialization.is_some();
                 let trident_event = liquidity_decoder.is_some()
@@ -668,7 +730,7 @@ impl FactBatch {
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
-                if s.concentrated.is_some() != ((cl_swap.is_some() || cl_init.is_some()) && pool.concentrated_core().is_some()) {
+                if s.concentrated.is_some() != ((cl_swap.is_some() || cl_init.is_some() || full_cl) && pool.concentrated_core().is_some()) {
                     return Err(err("FACT_CL_SWAP_STATE"));
                 }
                 if let Some(state) = &s.concentrated {
@@ -754,7 +816,7 @@ impl FactBatch {
         if !singleton_pools.is_empty() {
             validate_singleton_transitions(&self.blocks, &singleton_pools, &BTreeMap::new(), false)?;
         }
-        if cl_swap.is_some() || cl_init.is_some() {
+        if cl_swap.is_some() || cl_init.is_some() || full_cl {
             self.validate_concentrated_swap_snapshots(pools)?;
         }
         Ok(())

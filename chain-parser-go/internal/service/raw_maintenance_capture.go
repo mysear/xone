@@ -201,7 +201,11 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 			chain.SlipstreamJournal = factDecoder == domain.NativeSlipstreamSwapDecoder
 			chain.SushiV2Journal = factDecoder == domain.NativeArbitrumSushiSwapDecoder
 		}
-		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{staged.Facts()}, nil))
+		projectFacts := evm.SwapJournalFacts
+		if unit.NormalizedFacts != nil && domain.HasFullCLJournal(unit.NormalizedFacts.DecoderVersion) {
+			projectFacts = evm.NativeSwapJournalFacts
+		}
+		expected, _ := domain.Hash(projectFacts(chain, staged.Pools, []domain.FactBlock{staged.Facts()}, nil))
 		actual, _ := domain.Hash(unit.NormalizedFacts)
 		if expected != actual {
 			return nil, errors.New("RAW_CAPTURE_UNIT_FACTS_CONFLICT")

@@ -34,6 +34,7 @@ func IsAvalancheSettlementDecoder(version string) bool {
 
 func SettlementDecoderBase(version string) string {
 	version, _ = SplitSingletonJournalDecoder(version)
+	version, _ = SplitCLJournalDecoder(version)
 	version, _, _ = SplitSingletonHistoryDecoder(version)
 	version, _, _ = SplitConcentratedStateDecoder(version)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
@@ -42,6 +43,7 @@ func SettlementDecoderBase(version string) string {
 
 const CLSwapStateDecoderSuffix = "+cl-swap-state/1"
 const CLInitializationDecoderSuffix = "+cl-initialize/1"
+const FullCLJournalDecoderSuffix = "+cl-journal/1"
 const LegacyV4HistoryDecoderSuffix = "+uniswap-v4-history/1"
 const V4HistoryDecoderSuffix = "+uniswap-v4-history/2"
 const InfinityCLHistoryDecoderSuffix = "+infinity-cl-history/1"
@@ -75,6 +77,31 @@ func SplitConcentratedStateDecoder(version string) (base string, swapState, init
 	base, initialization = strings.CutSuffix(version, CLInitializationDecoderSuffix)
 	base, swapState = strings.CutSuffix(base, CLSwapStateDecoderSuffix)
 	return base, swapState, initialization
+}
+
+func SplitCLJournalDecoder(version string) (string, bool) {
+	return strings.CutSuffix(version, FullCLJournalDecoderSuffix)
+}
+
+func HasFullCLJournal(version string) bool {
+	version, _ = SplitSingletonJournalDecoder(version)
+	_, full := SplitCLJournalDecoder(version)
+	return full
+}
+
+func NativeV3JournalPool(decoder string, pool Pool) bool {
+	switch decoder {
+	case NativeUniswapV3SwapDecoder, NativeOPStackSwapDecoder, NativeArbitrumSushiSwapDecoder:
+		return NativeUniswapV3FactPool(pool)
+	case NativeSlipstreamSwapDecoder:
+		return NativeUniswapV3FactPool(pool) || NativeSlipstreamFactPool(pool)
+	case NativeBNBPancakeSwapDecoder:
+		return NativeBNBV3FactPool(pool)
+	case AvalancheSettlementDecoder, AvalancheLFJSettlementDecoder, AvalancheLFJLegacySettlementDecoder:
+		return pool.ChainKey == "evm:43114" && pool.Protocol == "uniswap-v3" && pool.V3 != nil
+	default:
+		return false
+	}
 }
 
 func NativeAvalancheLFJFactPool(pool Pool) bool {
@@ -279,6 +306,7 @@ func SingletonFactPool(pool Pool) bool {
 
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	decoderVersion, journalSingleton := SplitSingletonJournalDecoder(f.DecoderVersion)
+	decoderVersion, fullCL := SplitCLJournalDecoder(decoderVersion)
 	onlineSingleton := journalSingleton != 0
 	historyDecoder, v4, infinity := SplitSingletonHistoryDecoder(decoderVersion)
 	singleton := v4 != 0 || infinity
@@ -298,6 +326,9 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	decoder, clLiquidity := strings.CutSuffix(decoder, CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, PairLiquidityDecoderSuffix)
 	version, trident := SplitTridentSwapDecoder(decoder)
+	if fullCL && (clSwap || clInit || clLiquidity || singleton && !onlineSingleton) {
+		return errors.New("FACT_SCHEMA_OR_LIMIT")
+	}
 	nativeBNB := (version == NativeBNBV2SwapDecoder || version == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
 	nativeEthereum := version == NativeEthereumV2SwapDecoder && tip.ChainKey == "evm:1"
 	nativeUniswapV3 := version == NativeUniswapV3SwapDecoder && NativeUniswapV3FactChain(tip.ChainKey)
@@ -307,6 +338,10 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	nativeAvalanche := (version == NativeAvalancheV3HistoryDecoder || version == AvalancheLFJHistoryDecoder || version == AvalancheLFJLegacyHistoryDecoder) &&
 		tip.ChainKey == "evm:43114" && kind == "BLOCK_COMMIT"
 	settlement := IsAvalancheSettlementDecoder(version) && tip.ChainKey == "evm:43114"
+	if fullCL && !(version == NativeBNBPancakeSwapDecoder && nativeBNB || nativeUniswapV3 || nativeOPStack || slipstream || sushi || settlement) {
+		return errors.New("FACT_POOL_SCOPE")
+	}
+	clSwap, clInit, clLiquidity = clSwap || fullCL, clInit || fullCL, clLiquidity || fullCL
 	if f.SchemaVersion != 1 || (version != LegacyV2SwapDecoder && !nativeBNB && !nativeEthereum && !nativeUniswapV3 && !nativeOPStack && !slipstream && !sushi && !nativeAvalanche && !settlement) || len(f.Blocks)+len(f.RevertedBlocks) > 100000 {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}

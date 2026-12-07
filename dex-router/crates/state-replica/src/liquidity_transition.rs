@@ -16,7 +16,7 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
                 .filter_map(|event| event.concentrated.as_ref().map(|change| (event, change)))
         })
     };
-    if positions().next().is_none() {
+    if positions().next().is_none() && !child.iter().any(|pool| facts.complete_cl_covers(pool)) {
         return Ok(());
     }
     let mut swapped = facts
@@ -61,8 +61,12 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
     }
     for pool in child {
         let id = pool.pool_id.as_str();
-        if let Some(amount) = active.get(id) {
-            let prior = before[id];
+        if let Some(prior) = before.get(id) {
+            let Some(amount) = active.get(id).or_else(|| {
+                (!swapped.contains(id) && facts.complete_cl_covers(pool)).then_some(&prior.liquidity.0)
+            }) else {
+                continue;
+            };
             let next = pool
                 .concentrated_core()
                 .ok_or_else(|| err("V3_PARENT_LIQUIDITY_MISMATCH"))?;
@@ -75,6 +79,43 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
         }
     }
     Ok(())
+}
+
+#[test]
+fn complete_cl_receipts_bind_quiet_parent_state() {
+    use xone_domain::{facts::FactBlock, BlockRef};
+
+    let mut parent: Pool = serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    parent.chain_key = "evm:1".into();
+    let parent = [parent];
+    let mut facts = FactBatch {
+        schema_version: 1,
+        decoder_version: "uniswap-v2-v3-swaps/1+cl-journal/1".into(),
+        blocks: vec![FactBlock {
+            block: BlockRef {
+                chain_key: "evm:1".into(),
+                number_or_slot: 2,
+                timestamp_ms: 1_000,
+                hash: format!("0x{}", "1".repeat(64)),
+                parent_hash: format!("0x{}", "2".repeat(64)),
+            },
+            swaps: Vec::new(),
+            liquidity: Vec::new(),
+        }],
+        reverted_blocks: Vec::new(),
+    };
+    facts = FactBatch::from_proto(facts.to_proto().unwrap()).unwrap();
+    let mut child = parent.clone();
+    check(&parent, &child, &facts).unwrap();
+
+    child[0].v3.as_mut().unwrap().sqrt_price_x96.0 += 1u8;
+    assert_eq!(check(&parent, &child, &facts).unwrap_err().0, "V3_PARENT_LIQUIDITY_MISMATCH");
+    child = parent.clone();
+    child[0].v3.as_mut().unwrap().ticks[0].liquidity_gross.0 += 1u8;
+    assert_eq!(check(&parent, &child, &facts).unwrap_err().0, "V3_PARENT_TICK_LIQUIDITY_MISMATCH");
+
+    facts.decoder_version = "uniswap-v2-v3-swaps/1".into();
+    check(&parent, &child, &facts).unwrap();
 }
 
 #[test]

@@ -280,6 +280,7 @@ func (u Unit) ValidateFacts() error {
 		return nil
 	}
 	decoder, singletonVersion := domain.SplitSingletonJournalDecoder(u.NormalizedFacts.DecoderVersion)
+	decoder, fullCL := domain.SplitCLJournalDecoder(decoder)
 	singleton := singletonVersion != 0
 	if _, v4, infinity := domain.SplitSingletonHistoryDecoder(decoder); v4 != 0 || infinity {
 		return errors.New("FACT_POOL_SCOPE")
@@ -287,6 +288,7 @@ func (u Unit) ValidateFacts() error {
 	decoder, clSwap, clInit := domain.SplitConcentratedStateDecoder(decoder)
 	decoder, clLiquidity := strings.CutSuffix(decoder, domain.CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)
+	clSwap, clInit, clLiquidity = clSwap || fullCL, clInit || fullCL, clLiquidity || fullCL
 	version, trident := domain.SplitTridentSwapDecoder(decoder)
 	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
 		version == domain.AvalancheLFJLegacyHistoryDecoder {
@@ -297,9 +299,10 @@ func (u Unit) ValidateFacts() error {
 	}
 	pools := map[string]domain.Pool{}
 	singletonPools := map[string]*domain.SingletonCLState{}
-	var pancakeScope, pancakeV3Scope, ethereumScope, uniswapV3Scope, opStackScope, slipstreamScope, lfjScope, sushiScope, tridentScope bool
+	var pancakeScope, pancakeV3Scope, ethereumScope, uniswapV3Scope, opStackScope, slipstreamScope, lfjScope, sushiScope, tridentScope, fullCLScope bool
 	for _, p := range u.Snapshot.Pools {
 		pools[p.PoolID] = p
+		fullCLScope = fullCLScope || fullCL && p.ChainKey == u.Snapshot.Reference.Block.ChainKey && domain.NativeV3JournalPool(version, p)
 		if singleton && domain.SingletonFactPool(p) && p.ChainKey == u.Snapshot.Reference.Block.ChainKey {
 			singletonPools[p.PoolID] = p.SingletonCL
 		}
@@ -314,6 +317,9 @@ func (u Unit) ValidateFacts() error {
 		tridentScope = tridentScope || p.Protocol == domain.TridentProtocol && p.TridentConstantProduct != nil
 	}
 	if singleton && len(singletonPools) == 0 {
+		return errors.New("FACT_POOL_SCOPE")
+	}
+	if fullCL && !fullCLScope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	nativeBNB := version == domain.NativeBNBV2SwapDecoder

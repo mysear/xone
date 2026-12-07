@@ -34,25 +34,10 @@ func VerifyNativePoolTransitions(chain config.Chain, parent, child []domain.Pool
 	return verifyNativeV3ParentTransitions(decoder, parent, child, blocks)
 }
 
-func nativeV3JournalPool(decoder string, pool domain.Pool) bool {
-	switch decoder {
-	case domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
-		return domain.NativeUniswapV3FactPool(pool)
-	case domain.NativeSlipstreamSwapDecoder:
-		return domain.NativeUniswapV3FactPool(pool) || domain.NativeSlipstreamFactPool(pool)
-	case domain.NativeBNBPancakeSwapDecoder:
-		return domain.NativeBNBV3FactPool(pool)
-	case domain.AvalancheSettlementDecoder, domain.AvalancheLFJSettlementDecoder, domain.AvalancheLFJLegacySettlementDecoder:
-		return pool.ChainKey == "evm:43114" && pool.Protocol == "uniswap-v3" && pool.V3 != nil
-	default:
-		return false
-	}
-}
-
 func verifyNativeV3ParentTransitions(decoder string, parent, child []domain.Pool, blocks []domain.FactBlock) error {
 	before := make(map[string]*domain.V3State)
 	for _, pool := range parent {
-		if nativeV3JournalPool(decoder, pool) {
+		if domain.NativeV3JournalPool(decoder, pool) {
 			before[pool.PoolID] = pool.ConcentratedCore()
 		}
 	}
@@ -62,7 +47,7 @@ func verifyNativeV3ParentTransitions(decoder string, parent, child []domain.Pool
 	states := make(map[string]*v3ParentTransition)
 	for _, pool := range child {
 		parent := before[pool.PoolID]
-		if parent == nil || !nativeV3JournalPool(decoder, pool) {
+		if parent == nil || !domain.NativeV3JournalPool(decoder, pool) {
 			continue
 		}
 		core := pool.ConcentratedCore()

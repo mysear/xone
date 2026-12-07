@@ -125,8 +125,11 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 }
 
 func SettlementFactBatch(version string, blocks []domain.FactBlock, reverted []domain.BlockRef, pools []domain.Pool) *domain.FactBatch {
+	fullCL := len(blocks) != 0 && slices.ContainsFunc(pools, func(pool domain.Pool) bool {
+		return domain.NativeV3JournalPool(version, pool)
+	})
 	return &domain.FactBatch{
-		SchemaVersion: 1, DecoderVersion: projectLiquidityDecoders(version, blocks, slices.ContainsFunc(pools, domain.SingletonFactPool)),
+		SchemaVersion: 1, DecoderVersion: projectLiquidityDecoders(version, blocks, fullCL, slices.ContainsFunc(pools, domain.SingletonFactPool)),
 		Blocks: blocks, RevertedBlocks: reverted,
 	}
 }

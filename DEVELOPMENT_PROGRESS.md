@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- 完整原生集中流动性回执在 journal 使用 `+cl-journal/1` 声明范围，零事件区块也带声明。Rust 报价副本据此核对静默池的价格和活跃流动性，并比较父子快照共同覆盖、未由仓位事件修改的 tick。历史记录按原版本读取和复建，旧修复结果沿用原投影。新增静默帧声明、传输及副本对账回归，功能测试待统一执行。 [Go journal 投影](chain-parser-go/internal/chain/evm/facts.go) · [Rust 对账入口](dex-router/crates/state-replica/src/liquidity_transition.rs)
+
 - Go 原生 EVM 在完整回执窗口内用提交父块核对集中流动性池的期末价格、活跃流动性及两端均覆盖的 tick。无事件时核对状态连续，Swap 后按日志顺序应用其后的仓位变更。重叠位图中的 tick 变更必须能由 Mint/Burn 解释，位图窗口移出或新覆盖的范围按各自快照校验。接入普通追块、暂存、重组、在线修复及 Avalanche 结算与离线重建，沿用现有 journal 格式。新增静默池与跨块窗口回归，功能测试待统一执行。 [父块校验](chain-parser-go/internal/chain/evm/v3_parent_transition.go)
 
 - ExactIn 和 ExactOut 搜索遇到 V3、Orca、Raydium CLMM 的已知容量或状态覆盖边界时，在原评估、遍历和时限内继续探测可成交分片。两路组合也复算已验证分片和整单之间的差额，覆盖两笔已知分片拼不满、稍微调整就能成交的组合。完整 ExactOut 仍核对输入上限。新增 V3 双路正常搜索和两路差额回归，报价策略更新为 `/175`，功能测试待统一执行。 [双向容量探测](dex-router/crates/routing/src/lib.rs) · [ExactOut 搜索](dex-router/crates/routing/src/exact_out.rs)

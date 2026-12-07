@@ -323,7 +323,11 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 	if e = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
 		return e
 	}
-	facts := evm.SwapJournalFacts(selected, next.Pools, factBlocks, reverted)
+	projectFacts := evm.SwapJournalFacts
+	if _, complete := a.(completeFactReader); complete {
+		projectFacts = evm.NativeSwapJournalFacts
+	}
+	facts := projectFacts(selected, next.Pools, factBlocks, reverted)
 	if settlement != nil {
 		facts = evm.SettlementFactBatch(settlementDecoder, factBlocks, reverted, next.Pools)
 	}

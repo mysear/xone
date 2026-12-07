@@ -852,7 +852,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return recoverRead(e)
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-			NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
+			NormalizedFacts: evm.NativeSwapJournalFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
 		gate := s.runtimeScopeGate(ctx, selection, next)
 		var applyError error
 		if w := s.session(ch.Key); w != nil {

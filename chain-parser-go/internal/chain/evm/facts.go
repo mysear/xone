@@ -321,9 +321,21 @@ func baseSwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
 }
 
 func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
+	return swapJournalFacts(chain, pools, blocks, reverted, false)
+}
+
+// NativeSwapJournalFacts projects facts from complete native receipt reads.
+func NativeSwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
+	return swapJournalFacts(chain, pools, blocks, reverted, chain.BlockIntegrity == ChainNativeCommitmentsV2)
+}
+
+func swapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef, nativeReceipts bool) *domain.FactBatch {
 	version := SwapJournalDecoder(chain, pools)
 	fullSingleton := chain.BlockIntegrity == ChainNativeCommitmentsV2 && slices.ContainsFunc(pools, domain.SingletonFactPool)
 	base, _ := domain.SplitTridentSwapDecoder(version)
+	fullCL := nativeReceipts && len(blocks) != 0 && slices.ContainsFunc(pools, func(pool domain.Pool) bool {
+		return pool.ChainKey == chain.Key && domain.NativeV3JournalPool(base, pool)
+	})
 	completeV2 := false
 	switch base {
 	case "":
@@ -358,11 +370,11 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 			}
 		}
 	}
-	version = projectLiquidityDecoders(version, blocks, fullSingleton)
+	version = projectLiquidityDecoders(version, blocks, fullCL, fullSingleton)
 	return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 }
 
-func projectLiquidityDecoders(version string, blocks []domain.FactBlock, fullSingleton bool) string {
+func projectLiquidityDecoders(version string, blocks []domain.FactBlock, fullCL, fullSingleton bool) string {
 	base, trident := domain.SplitTridentSwapDecoder(version)
 	var pairLiquidity, clLiquidity, clSwap, clInit, singleton bool
 	for _, block := range blocks {
@@ -393,14 +405,18 @@ func projectLiquidityDecoders(version string, blocks []domain.FactBlock, fullSin
 	if pairLiquidity {
 		version += domain.PairLiquidityDecoderSuffix
 	}
-	if clLiquidity {
-		version += domain.CLLiquidityDecoderSuffix
-	}
-	if clSwap {
-		version += domain.CLSwapStateDecoderSuffix
-	}
-	if clInit {
-		version += domain.CLInitializationDecoderSuffix
+	if fullCL {
+		version += domain.FullCLJournalDecoderSuffix
+	} else {
+		if clLiquidity {
+			version += domain.CLLiquidityDecoderSuffix
+		}
+		if clSwap {
+			version += domain.CLSwapStateDecoderSuffix
+		}
+		if clInit {
+			version += domain.CLInitializationDecoderSuffix
+		}
 	}
 	if fullSingleton {
 		version += domain.FullSingletonJournalDecoderSuffix

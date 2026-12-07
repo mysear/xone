@@ -27,11 +27,12 @@ type RawReplayRequest struct {
 	PendingAttemptID   string                 `json:"pending_attempt_id,omitempty"`
 }
 type rawReplayOutput struct {
-	Snapshot  domain.Snapshot
-	Swaps     []domain.SwapFact
-	Pins      []RawPin               `json:",omitempty"`
-	Groups    []rawPinGroup          `json:",omitempty"`
-	Liquidity []domain.LiquidityFact `json:"liquidity,omitempty"`
+	CompleteReceipts bool `json:"complete_receipts,omitempty"`
+	Snapshot         domain.Snapshot
+	Swaps            []domain.SwapFact
+	Pins             []RawPin               `json:",omitempty"`
+	Groups           []rawPinGroup          `json:",omitempty"`
+	Liquidity        []domain.LiquidityFact `json:"liquidity,omitempty"`
 }
 
 func replayVersions(pools []domain.Pool) string {
@@ -296,7 +297,8 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 		if provenance != nil && s.Namespace == ingest.NamespaceOnline {
 			groups = append(groups, acquisitionGroup(*provenance))
 		}
-		output, e := json.Marshal(rawReplayOutput{Snapshot: next, Swaps: facts.Swaps, Liquidity: facts.Liquidity, Groups: groups})
+		output, e := json.Marshal(rawReplayOutput{Snapshot: next, Swaps: facts.Swaps, Liquidity: facts.Liquidity, Groups: groups,
+			CompleteReceipts: s.Namespace == ingest.NamespaceOnline && chain.BlockIntegrity == evm.ChainNativeCommitmentsV2})
 		if e != nil || int64(len(output)) > max {
 			return nil, ingest.ErrBudget
 		}
@@ -343,13 +345,19 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 			return ingest.CommitReceipt{}, e
 		}
 		facts := domain.FactBlock{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps, Liquidity: result.Liquidity}
+		projectFacts := evm.SwapJournalFacts
 		if i.Spec.Namespace == ingest.NamespaceOnline {
-			if e := evm.VerifyNativePoolTransitions(chain, current.Pools, result.Snapshot.Pools, []domain.FactBlock{facts}); e != nil {
+			if result.CompleteReceipts {
+				projectFacts = evm.NativeSwapJournalFacts
+				if e := evm.VerifyNativePoolTransitions(chain, current.Pools, result.Snapshot.Pools, []domain.FactBlock{facts}); e != nil {
+					return ingest.CommitReceipt{}, e
+				}
+			} else if e := evm.VerifyNativeV2QuietTransition(chain, current.Pools, result.Snapshot.Pools, facts); e != nil {
 				return ingest.CommitReceipt{}, e
 			}
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: result.Snapshot,
-			NormalizedFacts: evm.SwapJournalFacts(chain, result.Snapshot.Pools, []domain.FactBlock{facts}, nil)}
+			NormalizedFacts: projectFacts(chain, result.Snapshot.Pools, []domain.FactBlock{facts}, nil)}
 		kind := "BLOCK_COMMIT"
 		commitID, e := unit.CanonicalHash()
 		if i.Spec.Namespace == ingest.NamespaceHistory {
