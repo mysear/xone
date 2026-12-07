@@ -112,14 +112,7 @@ fn collect<P, A>(
             if !can_continue() {
                 return None;
             }
-            let candidate = replay(flow, allocation);
-            // The execution binder replays the whole local search. Keep only
-            // complete comparisons whose result can be reproduced there.
-            if can_continue() {
-                candidate
-            } else {
-                None
-            }
+            replay(flow, allocation)
         })
     };
     let mut entries = replay_all(selected.0).map(|quote| {

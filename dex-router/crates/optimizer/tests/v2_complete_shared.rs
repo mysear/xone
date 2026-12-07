@@ -19,6 +19,7 @@ fn native() -> &'static Value {
 
 #[test]
 fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavailable_or_capped() {
+    use std::cell::Cell;
     use std::time::{Duration, Instant};
     use xone_optimizer::{
         cost_scoring::{CandidateChecks, CandidateCost},
@@ -102,10 +103,26 @@ fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavai
         }
         let shared_in = exact_in.optimization.shared_split_candidates.iter()
             .find_map(|basis| xone_optimizer::shared_v2::quote_prefix(&pools, basis)).unwrap();
-        let shared_out = exact_out.optimization.shared_split_candidates.iter()
-            .find_map(|basis| xone_optimizer::shared_v2::quote_prefix_exact_out(&pools, basis, funds)).unwrap();
+        let (basis, shared_out) = exact_out.optimization.shared_split_candidates.iter()
+            .find_map(|basis| {
+                let checks = Cell::new(0);
+                let candidate = xone_optimizer::shared_v2::quote_prefix_exact_out_with_budget(
+                    &pools, basis, funds, &|| {
+                        checks.set(checks.get() + 1);
+                        checks.get() <= 2
+                    },
+                )?;
+                Some((basis, candidate))
+            }).unwrap();
         assert_eq!(shared_in.sell_amount, input);
         assert_eq!(shared_out.buy_amount, output);
+        assert_eq!(
+            xone_optimizer::shared_v2::replay_prefix_exact_out(&pools, basis, funds, &shared_out),
+            Some(shared_out.clone()),
+        );
+        let mut changed = shared_out;
+        changed.steps[1].amount_in.0 += 1u8;
+        assert!(xone_optimizer::shared_v2::replay_prefix_exact_out(&pools, basis, funds, &changed).is_none());
     }
 }
 #[test]

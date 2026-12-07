@@ -1,7 +1,7 @@
 use crate::{exact_out::ExactOutAllocation, Allocation};
 use num_bigint::BigUint;
 use num_traits::Zero;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use xone_domain::{v2_swap, Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
@@ -12,8 +12,8 @@ mod split;
 pub const CANDIDATE_VERSION: &str = "xone-shared-v2-suffix/3";
 pub const PREFIX_CANDIDATE_VERSION: &str = "xone-shared-v2-prefix/3";
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FlowStep {
     pub edges: Vec<Edge>,
     pub amount_in: Amount,
@@ -22,8 +22,8 @@ pub struct FlowStep {
     pool_state_from_steps: Vec<usize>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SharedFlowQuote {
     pub sell_amount: Amount,
     pub buy_amount: Amount,
@@ -41,6 +41,27 @@ impl SharedFlowQuote {
 }
 
 pub type SharedSuffixQuote = SharedFlowQuote;
+
+#[derive(Clone, Copy)]
+enum BranchWork<'a> {
+    Search(&'a dyn Fn() -> bool),
+    Replay(&'a [BigUint]),
+}
+
+impl BranchWork<'_> {
+    fn can_continue(self) -> bool {
+        match self {
+            Self::Search(check) => check(),
+            Self::Replay(_) => true,
+        }
+    }
+}
+
+fn branch_amounts(steps: &[FlowStep], exact_out: bool) -> Vec<BigUint> {
+    steps.iter().map(|step| {
+        if exact_out { step.amount_out.0.clone() } else { step.amount_in.0.clone() }
+    }).collect()
+}
 
 pub(crate) fn shares_pool<'a>(paths: impl IntoIterator<Item = &'a [Edge]>) -> bool {
     let mut seen = BTreeSet::new();
@@ -67,7 +88,19 @@ pub fn quote_suffix_with_budget(
     allocation: &Allocation,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedSuffixQuote> {
-    if !can_continue() {
+    suffix(pools, allocation, BranchWork::Search(can_continue))
+}
+
+pub fn replay_suffix(pools: &[Pool], allocation: &Allocation, candidate: &SharedFlowQuote)
+    -> Option<SharedFlowQuote>
+{
+    let (_, branches) = candidate.steps.split_last()?;
+    suffix(pools, allocation, BranchWork::Replay(&branch_amounts(branches, false)))
+        .filter(|replay| replay == candidate)
+}
+
+fn suffix(pools: &[Pool], allocation: &Allocation, work: BranchWork<'_>) -> Option<SharedSuffixQuote> {
+    if !work.can_continue() {
         return None;
     }
     let routes = &allocation.routes;
@@ -93,7 +126,7 @@ pub fn quote_suffix_with_budget(
         &allocation.sell_amount,
         &original,
         None,
-        can_continue,
+        work,
         |mut state, shares| {
             let mut merged_input = BigUint::zero();
             let mut steps = Vec::with_capacity(branches.len() + 1);
@@ -131,7 +164,21 @@ pub fn quote_suffix_exact_out_with_budget(
     funds: Funds<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedSuffixQuote> {
-    if !can_continue() {
+    suffix_exact_out(pools, allocation, funds, BranchWork::Search(can_continue))
+}
+
+pub fn replay_suffix_exact_out(
+    pools: &[Pool], allocation: &ExactOutAllocation, funds: Funds<'_>, candidate: &SharedFlowQuote,
+) -> Option<SharedSuffixQuote> {
+    let (_, branches) = candidate.steps.split_last()?;
+    suffix_exact_out(pools, allocation, funds, BranchWork::Replay(&branch_amounts(branches, true)))
+        .filter(|replay| replay == candidate)
+}
+
+fn suffix_exact_out(
+    pools: &[Pool], allocation: &ExactOutAllocation, funds: Funds<'_>, work: BranchWork<'_>,
+) -> Option<SharedSuffixQuote> {
+    if !work.can_continue() {
         return None;
     }
     if allocation.routes.len() < 2
@@ -170,7 +217,7 @@ pub fn quote_suffix_exact_out_with_budget(
         &tail.amount_in,
         &original,
         Some(funds),
-        can_continue,
+        work,
         |mut state, shares| {
             let mut used = BigUint::zero();
             let mut steps = Vec::with_capacity(branches.len() + 1);
@@ -210,7 +257,19 @@ pub fn quote_prefix_with_budget(
     allocation: &Allocation,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
-    if !can_continue() {
+    prefix(pools, allocation, BranchWork::Search(can_continue))
+}
+
+pub fn replay_prefix(pools: &[Pool], allocation: &Allocation, candidate: &SharedFlowQuote)
+    -> Option<SharedFlowQuote>
+{
+    let (_, branches) = candidate.steps.split_first()?;
+    prefix(pools, allocation, BranchWork::Replay(&branch_amounts(branches, false)))
+        .filter(|replay| replay == candidate)
+}
+
+fn prefix(pools: &[Pool], allocation: &Allocation, work: BranchWork<'_>) -> Option<SharedFlowQuote> {
+    if !work.can_continue() {
         return None;
     }
     let routes = &allocation.routes;
@@ -238,7 +297,7 @@ pub fn quote_prefix_with_budget(
         &prefix_output,
         &original,
         None,
-        can_continue,
+        work,
         |mut state, shares| {
             let mut steps = vec![prefix_step(
                 prefix,
@@ -278,7 +337,21 @@ pub fn quote_prefix_exact_out_with_budget(
     funds: Funds<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
-    if !can_continue() {
+    prefix_exact_out(pools, allocation, funds, BranchWork::Search(can_continue))
+}
+
+pub fn replay_prefix_exact_out(
+    pools: &[Pool], allocation: &ExactOutAllocation, funds: Funds<'_>, candidate: &SharedFlowQuote,
+) -> Option<SharedFlowQuote> {
+    let (_, branches) = candidate.steps.split_first()?;
+    prefix_exact_out(pools, allocation, funds, BranchWork::Replay(&branch_amounts(branches, true)))
+        .filter(|replay| replay == candidate)
+}
+
+fn prefix_exact_out(
+    pools: &[Pool], allocation: &ExactOutAllocation, funds: Funds<'_>, work: BranchWork<'_>,
+) -> Option<SharedFlowQuote> {
+    if !work.can_continue() {
         return None;
     }
     if allocation.routes.len() < 2
@@ -312,7 +385,7 @@ pub fn quote_prefix_exact_out_with_budget(
         &allocation.target_output,
         &original,
         Some(funds),
-        can_continue,
+        work,
         |mut state, shares| {
             let mut branch_input = BigUint::zero();
             let mut steps = Vec::with_capacity(branches.len() + 1);
@@ -370,12 +443,21 @@ fn select_split(
     amount: &Amount,
     original: &[BigUint],
     funds: Option<Funds<'_>>,
-    can_continue: &impl Fn() -> bool,
+    work: BranchWork<'_>,
     replay: impl Fn(BTreeMap<String, Pool>, &[BigUint]) -> Option<SharedFlowQuote>,
 ) -> Option<SharedFlowQuote> {
     if original.iter().sum::<BigUint>() != amount.0 {
         return None;
     }
+    if let BranchWork::Replay(shares) = work {
+        if shares.len() != branches.len() || shares.iter().any(BigUint::is_zero)
+            || shares.iter().sum::<BigUint>() != amount.0
+        {
+            return None;
+        }
+        return replay(state, shares);
+    }
+    let can_continue = || work.can_continue();
     if split::branches_share_pool(branches) {
         if !can_continue() {
             return None;
@@ -383,7 +465,7 @@ fn select_split(
         let mut best = replay(state.clone(), original);
         for shares in split::ordered_grid(&amount.0, branches.len()) {
             if !can_continue() {
-                return None;
+                return best;
             }
             if shares != original {
                 let adjusted = replay(state.clone(), &shares);
@@ -392,6 +474,10 @@ fn select_split(
         }
         return best;
     }
+    if !can_continue() {
+        return None;
+    }
+    let basis = replay(state.clone(), original);
     let mut remaining = split::BRANCH_EVALUATIONS;
     let Some(refined) = split::refine(
         &amount.0,
@@ -400,13 +486,12 @@ fn select_split(
         &state,
         funds,
         &mut remaining,
-        can_continue,
+        &can_continue,
     ) else {
-        return can_continue().then(|| replay(state, original)).flatten();
+        return basis;
     };
-    let basis = replay(state.clone(), original);
     if !can_continue() {
-        return None;
+        return basis;
     }
     let adjusted = replay(state, &refined);
     preferred_flow(basis, adjusted, funds.is_some())

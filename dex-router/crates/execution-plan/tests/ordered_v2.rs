@@ -158,7 +158,14 @@ fn shared_suffix_binding_matches_mined_calldata_balances_and_pool_order() {
     for i in 0..2 {
         let (plan, pools, executor, c) = fixture_from_bank(bank, i);
         let allowed = [executor.target.clone(), executor.router.target.clone()];
-        let binding = shared_suffix::bind(&plan, &pools, &executor, &allowed).unwrap();
+        let candidate = match &plan {
+            SplitPlan::ExactIn(plan) => xone_optimizer::shared_v2::quote_suffix(&pools, &plan.allocation),
+            SplitPlan::ExactOut(plan) => xone_optimizer::shared_v2::quote_suffix_exact_out(
+                &pools, &plan.allocation,
+                Funds { sender: &plan.context.caller, recipient: &plan.context.recipient },
+            ),
+        }.unwrap();
+        let binding = shared_suffix::bind_candidate(&plan, &pools, &executor, &allowed, &candidate).unwrap();
         assert_eq!(binding.transaction.data, c["data"]);
         assert_eq!(binding.joined_amount.to_string(), c["joined"]);
         assert_eq!(binding.buy_amount.to_string(), c["output"]);
@@ -170,6 +177,9 @@ fn shared_suffix_binding_matches_mined_calldata_balances_and_pool_order() {
         let mut reordered = pools.clone();
         reordered.reverse();
         shared_suffix::validate(&binding, &reordered, &executor, &allowed).unwrap();
+        let mut tampered = binding.clone();
+        tampered.committed_candidate.as_mut().unwrap().steps[0].amount_out.0 += 1u8;
+        assert!(shared_suffix::validate(&tampered, &pools, &executor, &allowed).is_err());
         let mut tampered = binding.clone();
         tampered.transaction.data = "0x".into();
         assert!(shared_suffix::validate(&tampered, &pools, &executor, &allowed).is_err());
@@ -248,7 +258,14 @@ fn shared_prefix_binding_matches_mined_calldata_balances_and_pool_order() {
     for i in 0..4 {
         let (plan, pools, executor, c) = fixture_from_bank(bank, i);
         let allowed = [executor.target.clone(), executor.router.target.clone()];
-        let binding = shared_prefix::bind(&plan, &pools, &executor, &allowed).unwrap();
+        let candidate = match &plan {
+            SplitPlan::ExactIn(plan) => xone_optimizer::shared_v2::quote_prefix(&pools, &plan.allocation),
+            SplitPlan::ExactOut(plan) => xone_optimizer::shared_v2::quote_prefix_exact_out(
+                &pools, &plan.allocation,
+                Funds { sender: &plan.context.caller, recipient: &plan.context.recipient },
+            ),
+        }.unwrap();
+        let binding = shared_prefix::bind_candidate(&plan, &pools, &executor, &allowed, &candidate).unwrap();
         assert_eq!(binding.transaction.data, c["data"]);
         assert_eq!(binding.intermediate_amount.to_string(), c["intermediate"]);
         assert_eq!(binding.sell_amount.to_string(), c["input"]);
@@ -285,7 +302,14 @@ fn shared_dag_binding_matches_mined_calldata_balances_and_pool_order() {
     for i in 0..2 {
         let (plan, pools, executor, case) = fixture_from_bank(bank, i);
         let allowed = [executor.target.clone(), executor.router.target.clone()];
-        let binding = shared_dag::bind(&plan, &pools, &executor, &allowed).unwrap();
+        let candidate = match &plan {
+            SplitPlan::ExactIn(plan) => xone_optimizer::shared_v2::dag::quote_exact_in(&pools, &plan.allocation),
+            SplitPlan::ExactOut(plan) => xone_optimizer::shared_v2::dag::quote_exact_out(
+                &pools, &plan.allocation,
+                Funds { sender: &plan.context.caller, recipient: &plan.context.recipient },
+            ),
+        }.unwrap();
+        let binding = shared_dag::bind_candidate(&plan, &pools, &executor, &allowed, &candidate).unwrap();
         assert_eq!(binding.transaction.data, case["data"]);
         assert_eq!(binding.sell_amount.to_string(), case["input"]);
         assert_eq!(binding.buy_amount.to_string(), case["output"]);

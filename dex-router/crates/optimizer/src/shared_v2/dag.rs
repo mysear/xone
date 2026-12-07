@@ -263,6 +263,28 @@ fn select_flow(
 type FlowPartition<'a> =
     dyn FnMut(&Amount, &[usize], &BTreeMap<String, Pool>) -> Option<Vec<(usize, BigUint)>> + 'a;
 
+fn replay_committed(
+    graph: &Graph<'_>,
+    candidate: &SharedFlowQuote,
+    exact_out: bool,
+    replay: impl Fn(&mut FlowPartition<'_>) -> Option<SharedFlowQuote>,
+) -> Option<SharedFlowQuote> {
+    if candidate.steps.len() != graph.arcs.len() {
+        return None;
+    }
+    let mut amounts = vec![&candidate.sell_amount.0; graph.arcs.len()];
+    let indexes = graph.order.iter().flat_map(|token| &graph.nodes[token].outgoing);
+    for (&index, step) in indexes.zip(&candidate.steps) {
+        amounts[index] = if exact_out { &step.amount_out.0 } else { &step.amount_in.0 };
+    }
+    replay(&mut |quantity, arcs, _| {
+        if arcs.iter().map(|&index| amounts[index]).sum::<BigUint>() != quantity.0 {
+            return None;
+        }
+        Some(arcs.iter().map(|&index| (index, amounts[index].clone())).collect())
+    }).filter(|result| result == candidate)
+}
+
 fn optimize_flow(
     graph: &Graph<'_>,
     amount: &Amount,
@@ -453,6 +475,21 @@ pub fn quote_exact_in_with_budget(
     allocation: &Allocation,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
+    exact_in_flow(pools, allocation, can_continue, None)
+}
+
+pub fn replay_candidate_exact_in(
+    pools: &[Pool], allocation: &Allocation, candidate: &SharedFlowQuote,
+) -> Option<SharedFlowQuote> {
+    exact_in_flow(pools, allocation, &|| true, Some(candidate))
+}
+
+fn exact_in_flow(
+    pools: &[Pool],
+    allocation: &Allocation,
+    can_continue: &impl Fn() -> bool,
+    candidate: Option<&SharedFlowQuote>,
+) -> Option<SharedFlowQuote> {
     if !can_continue() {
         return None;
     }
@@ -474,12 +511,18 @@ pub fn quote_exact_in_with_budget(
     }
     let graph = Graph::new(&paths, &weights)?;
     let state = validated_state(pools, &paths)?;
+    let replay = |partition: &mut FlowPartition<'_>| {
+        replay_exact_in(&graph, state.clone(), allocation, partition, can_continue)
+    };
+    if let Some(candidate) = candidate {
+        return replay_committed(&graph, candidate, false, replay);
+    }
     optimize_flow(
         &graph,
         &allocation.sell_amount,
         None,
         can_continue,
-        |partition| replay_exact_in(&graph, state.clone(), allocation, partition, can_continue),
+        replay,
     )
 }
 
@@ -528,6 +571,22 @@ pub fn quote_exact_out_with_budget(
     funds: Funds<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
+    exact_out_flow(pools, allocation, funds, can_continue, None)
+}
+
+pub fn replay_candidate_exact_out(
+    pools: &[Pool], allocation: &ExactOutAllocation, funds: Funds<'_>, candidate: &SharedFlowQuote,
+) -> Option<SharedFlowQuote> {
+    exact_out_flow(pools, allocation, funds, &|| true, Some(candidate))
+}
+
+fn exact_out_flow(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+    can_continue: &impl Fn() -> bool,
+    candidate: Option<&SharedFlowQuote>,
+) -> Option<SharedFlowQuote> {
     if !can_continue() {
         return None;
     }
@@ -555,12 +614,18 @@ pub fn quote_exact_out_with_budget(
     }
     let graph = Graph::new(&paths, &weights)?;
     let state = validated_state(pools, &paths)?;
+    let replay = |partition: &mut FlowPartition<'_>| {
+        replay_exact_out(&graph, state.clone(), allocation, funds, partition, can_continue)
+    };
+    if let Some(candidate) = candidate {
+        return replay_committed(&graph, candidate, true, replay);
+    }
     optimize_flow(
         &graph,
         &allocation.target_output,
         Some(funds),
         can_continue,
-        |partition| replay_exact_out(&graph, state.clone(), allocation, funds, partition, can_continue),
+        replay,
     )
 }
 

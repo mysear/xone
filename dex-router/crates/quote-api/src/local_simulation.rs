@@ -236,10 +236,14 @@ impl Selection {
         }
     }
 
-    fn shared_basis(&self, field: &str, candidate_hash: &str, mismatch: &str) -> Result<SplitPlan> {
+    fn shared_basis(
+        &self, field: &str, candidate_hash: &str, mismatch: &str,
+    ) -> Result<(SplitPlan, xone_optimizer::shared_v2::SharedFlowQuote)> {
         let evidence = super::shared_candidates::find_evidence(
             &self.response()["quality"], field, candidate_hash,
         ).ok_or_else(|| err(mismatch))?;
+        let candidate = serde_json::from_value(evidence["candidate"].clone())
+            .map_err(|_| err(mismatch))?;
         match self {
             Self::ExactIn(cached) => {
                 let basis = cached.shared_basis.get(candidate_hash).map(Arc::as_ref).unwrap_or(&cached.plan);
@@ -251,7 +255,7 @@ impl Selection {
                 {
                     return Err(err(mismatch));
                 }
-                Ok(SplitPlan::ExactIn(basis.clone()))
+                Ok((SplitPlan::ExactIn(basis.clone()), candidate))
             }
             Self::ExactOut(cached) => {
                 let basis = cached.shared_basis.get(candidate_hash).map(Arc::as_ref).unwrap_or(&cached.plan);
@@ -264,7 +268,7 @@ impl Selection {
                 {
                     return Err(err(mismatch));
                 }
-                Ok(SplitPlan::ExactOut(basis.clone()))
+                Ok((SplitPlan::ExactOut(basis.clone()), candidate))
             }
         }
     }
@@ -1336,12 +1340,13 @@ impl LocalSimulation {
         let Some(executor) = &self.bundle.shared_suffix_executor else {
             return Ok(None);
         };
-        let plan = cached.shared_basis("sharedSuffix", candidate_hash, "EXECUTION_SHARED_SUFFIX_HASH_MISMATCH")?;
-        let bound = ordered_v2::shared_suffix::bind(
+        let (plan, candidate) = cached.shared_basis("sharedSuffix", candidate_hash, "EXECUTION_SHARED_SUFFIX_HASH_MISMATCH")?;
+        let bound = ordered_v2::shared_suffix::bind_candidate(
             &plan,
             &cached.view().pools,
             executor,
             config.config.simulation.evm_allowed_targets(&cached.context().chain_key),
+            &candidate,
         )?;
         if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_SUFFIX_HASH_MISMATCH"));
@@ -1365,12 +1370,13 @@ impl LocalSimulation {
         let Some(executor) = &self.bundle.shared_prefix_executor else {
             return Ok(None);
         };
-        let plan = cached.shared_basis("sharedPrefix", candidate_hash, "EXECUTION_SHARED_PREFIX_HASH_MISMATCH")?;
-        let bound = ordered_v2::shared_prefix::bind(
+        let (plan, candidate) = cached.shared_basis("sharedPrefix", candidate_hash, "EXECUTION_SHARED_PREFIX_HASH_MISMATCH")?;
+        let bound = ordered_v2::shared_prefix::bind_candidate(
             &plan,
             &cached.view().pools,
             executor,
             config.config.simulation.evm_allowed_targets(&cached.context().chain_key),
+            &candidate,
         )?;
         if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_PREFIX_HASH_MISMATCH"));
@@ -1440,12 +1446,13 @@ impl LocalSimulation {
         let Some(executor) = &self.bundle.shared_dag_executor else {
             return Ok(None);
         };
-        let plan = cached.shared_basis("sharedDag", candidate_hash, "EXECUTION_SHARED_DAG_HASH_MISMATCH")?;
-        let bound = ordered_v2::shared_dag::bind(
+        let (plan, candidate) = cached.shared_basis("sharedDag", candidate_hash, "EXECUTION_SHARED_DAG_HASH_MISMATCH")?;
+        let bound = ordered_v2::shared_dag::bind_candidate(
             &plan,
             &cached.view().pools,
             executor,
             config.config.simulation.evm_allowed_targets(&cached.context().chain_key),
+            &candidate,
         )?;
         if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_DAG_HASH_MISMATCH"));

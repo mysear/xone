@@ -2,13 +2,18 @@ use super::{addr_word, append_path, small, transaction, SplitExecutor, SplitPlan
 use crate::{exact_out::maximum_input, minimum_output, Context, Transaction};
 use serde::{Deserialize, Serialize};
 use xone_domain::{err, hash, Amount, Pool, Result};
-use xone_optimizer::shared_v2::{quote_prefix, quote_prefix_exact_out, PREFIX_CANDIDATE_VERSION};
+use xone_optimizer::shared_v2::{
+    quote_prefix, quote_prefix_exact_out, replay_prefix, replay_prefix_exact_out, SharedFlowQuote,
+    PREFIX_CANDIDATE_VERSION,
+};
 use xone_routing::Funds;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundSharedPrefix {
     pub basis_plan: SplitPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_candidate: Option<SharedFlowQuote>,
     pub executor: SplitExecutor,
     pub transaction: Transaction,
     pub step_pools: Vec<Vec<String>>,
@@ -38,6 +43,26 @@ pub fn bind(
     executor: &SplitExecutor,
     allowed: &[String],
 ) -> Result<BoundSharedPrefix> {
+    bind_inner(plan, pools, executor, allowed, None)
+}
+
+pub fn bind_candidate(
+    plan: &SplitPlan,
+    pools: &[Pool],
+    executor: &SplitExecutor,
+    allowed: &[String],
+    candidate: &SharedFlowQuote,
+) -> Result<BoundSharedPrefix> {
+    bind_inner(plan, pools, executor, allowed, Some(candidate))
+}
+
+fn bind_inner(
+    plan: &SplitPlan,
+    pools: &[Pool],
+    executor: &SplitExecutor,
+    allowed: &[String],
+    committed: Option<&SharedFlowQuote>,
+) -> Result<BoundSharedPrefix> {
     let pool_state_hash = super::bind_shared_pool_state(plan, pools, executor, allowed)?;
     let (candidate, context, plan_hash, paths, budget) = match plan {
         SplitPlan::ExactIn(plan) => {
@@ -45,7 +70,10 @@ pub fn bind(
                 return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
             }
             (
-                quote_prefix(pools, &plan.allocation),
+                match committed {
+                    Some(candidate) => replay_prefix(pools, &plan.allocation, candidate),
+                    None => quote_prefix(pools, &plan.allocation),
+                },
                 &plan.context,
                 &plan.plan_hash,
                 plan.allocation
@@ -57,14 +85,16 @@ pub fn bind(
             )
         }
         SplitPlan::ExactOut(plan) => (
-            quote_prefix_exact_out(
-                pools,
-                &plan.allocation,
-                Funds {
+            {
+                let funds = Funds {
                     sender: &plan.context.caller,
                     recipient: &plan.context.recipient,
-                },
-            ),
+                };
+                match committed {
+                    Some(candidate) => replay_prefix_exact_out(pools, &plan.allocation, funds, candidate),
+                    None => quote_prefix_exact_out(pools, &plan.allocation, funds),
+                }
+            },
             &plan.context,
             &plan.plan_hash,
             plan.allocation
@@ -146,6 +176,7 @@ pub fn bind(
     ))?;
     Ok(BoundSharedPrefix {
         basis_plan: plan.clone(),
+        committed_candidate: committed.cloned(),
         executor: executor.clone(),
         transaction,
         step_pools,
@@ -167,7 +198,9 @@ pub fn validate(
     executor: &SplitExecutor,
     allowed: &[String],
 ) -> Result<()> {
-    let expected = bind(&bound.basis_plan, pools, executor, allowed)?;
+    let expected = bind_inner(
+        &bound.basis_plan, pools, executor, allowed, bound.committed_candidate.as_ref(),
+    )?;
     if hash(&expected)? != hash(bound)? {
         return Err(err("EXECUTION_BINDING_MISMATCH"));
     }
