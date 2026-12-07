@@ -223,6 +223,8 @@ impl Parser {
         let sources: Vec<_> = std::iter::once(&primary).chain(&cfg.failover_sources).collect();
         let mut source_index = 0;
         let mut source_failures = 0;
+        let mut head_first_source = None;
+        let mut replay_peers_exhausted = false;
         loop {
             if *stop.borrow() {
                 break;
@@ -235,8 +237,16 @@ impl Parser {
                 s.complete_bank_slot = None;
                 s.source_id = source.source_id.clone();
             });
+            let defer_expired_replay = sources.len() > 1 && !replay_peers_exhausted;
             let result = self
-                .stream_connection(chain, cfg, source, &mut stop, try_replay)
+                .stream_connection(
+                    chain,
+                    cfg,
+                    source,
+                    &mut stop,
+                    try_replay,
+                    defer_expired_replay,
+                )
                 .await;
             let was_live = self
                 .stream_status(&chain.key)
@@ -278,6 +288,29 @@ impl Parser {
             // prevents the provider from establishing the stream.
             let previous_replay = try_replay || was_live;
             let code = result.as_ref().err().map(|error| error.0.as_str());
+            if was_live {
+                head_first_source = None;
+                replay_peers_exhausted = false;
+            }
+            let trying_replay_peer = try_replay
+                && !was_live
+                && head_first_source.is_some()
+                && !replay_peers_exhausted;
+            if code == Some("STREAM_SOURCE_REPLAY_EXPIRED")
+                || (trying_replay_peer && code.is_some_and(failover_eligible))
+            {
+                // Visit each remaining source at most once during this search.
+                // Returning to the first expired source enables HEAD_FIRST there.
+                head_first_source.get_or_insert(source_index);
+                source_index = (source_index + 1) % sources.len();
+                replay_peers_exhausted = head_first_source == Some(source_index);
+                source_failures = 0;
+                try_replay = true;
+                self.stream_update(&chain.key, |s| {
+                    s.source_switches = s.source_switches.saturating_add(1);
+                });
+                continue;
+            }
             try_replay = match code {
                 Some(
                     "STREAM_WAL_SEGMENT_ROTATED"
@@ -303,6 +336,10 @@ impl Parser {
                 }
             } else {
                 source_failures = 0;
+            }
+            if !try_replay {
+                head_first_source = None;
+                replay_peers_exhausted = false;
             }
             tokio::select! { _=stop.changed()=>{}, _=tokio::time::sleep(Duration::from_millis(cfg.reconnect_delay_ms))=>{} }
         }
@@ -385,6 +422,7 @@ impl Parser {
         source: &YellowstoneSourceConfig,
         stop: &mut tokio::sync::watch::Receiver<bool>,
         try_replay: bool,
+        defer_expired_replay: bool,
     ) -> Result<()> {
         let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
         {
@@ -539,7 +577,10 @@ impl Parser {
             let admitted = self.validate_admitted_catalog(chain, &catalog)?;
             let target = self.scope_target(chain, &admitted)?;
             let mut registration = None;
-            let register = |effective_from_slot| {
+            let register = |effective_from_slot: Option<u64>| {
+                if defer_expired_replay && from.is_some() && effective_from_slot.is_none() {
+                    return Err(err("STREAM_SOURCE_REPLAY_EXPIRED"));
+                }
                 registration = Some(SourceRegistration::open(
                     self, &target, source, (&catalog, &identity), &session_id, effective_from_slot,
                 )?);
@@ -1290,6 +1331,7 @@ fn failover_eligible(code: &str) -> bool {
                 | "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT"
                 | "STREAM_REPLAY_WINDOW_INSUFFICIENT"
                 | "STREAM_REPLAY_PARENT_UNPROVEN"
+                | "STREAM_REPLAY_PARENT_STATE_UNPROVEN"
                 | "STREAM_FINALIZED_FORK"
                 | "STREAM_FINALIZED_PARENT_CONFLICT"
                 | "STREAM_FINALIZED_PARENT_STATE_CONFLICT"

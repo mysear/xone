@@ -16,7 +16,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -55,8 +58,26 @@ struct Connection {
     client_requests: tokio::sync::mpsc::Receiver<Vec<u8>>,
 }
 #[derive(Clone)]
-struct Geyser(tokio::sync::mpsc::Sender<Connection>);
+struct Geyser {
+    connections: tokio::sync::mpsc::Sender<Connection>,
+    replay_floor: Arc<AtomicU64>,
+}
 struct Subscribe(Geyser);
+struct SubscribeReplayInfo(u64);
+
+impl tonic::server::UnaryService<Vec<u8>> for SubscribeReplayInfo {
+    type Response = Vec<u8>;
+    type Future = std::future::Ready<Result<tonic::Response<Vec<u8>>, tonic::Status>>;
+
+    fn call(&mut self, _: tonic::Request<Vec<u8>>) -> Self::Future {
+        std::future::ready(if self.0 == 0 {
+            Err(tonic::Status::unimplemented("replay floor unknown"))
+        } else {
+            Ok(tonic::Response::new(scalar(1, self.0)))
+        })
+    }
+}
+
 impl tonic::server::StreamingService<Vec<u8>> for Subscribe {
     type Response = Vec<u8>;
     type ResponseStream = tokio_stream::wrappers::ReceiverStream<Result<Vec<u8>, tonic::Status>>;
@@ -94,7 +115,7 @@ impl tonic::server::StreamingService<Vec<u8>> for Subscribe {
                 }
             });
             service
-                .0
+                .connections
                 .send(Connection {
                     session,
                     request,
@@ -119,12 +140,15 @@ impl Service<http::Request<tonic::body::Body>> for Geyser {
     fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
         let s = self.clone();
         Box::pin(async move {
-            if req.uri().path() != "/geyser.Geyser/Subscribe" {
-                return Ok(tonic::Status::unimplemented("method").into_http());
+            let mut grpc = tonic::server::Grpc::new(RawCodec);
+            match req.uri().path() {
+                "/geyser.Geyser/Subscribe" => Ok(grpc.streaming(Subscribe(s), req).await),
+                "/geyser.Geyser/SubscribeReplayInfo" => {
+                    let floor = s.replay_floor.load(Ordering::SeqCst);
+                    Ok(grpc.unary(SubscribeReplayInfo(floor), req).await)
+                }
+                _ => Ok(tonic::Status::unimplemented("method").into_http()),
             }
-            Ok(tonic::server::Grpc::new(RawCodec)
-                .streaming(Subscribe(s), req)
-                .await)
         })
     }
 }
@@ -140,6 +164,7 @@ struct Harness {
     wire_versions: BTreeMap<String, u64>,
     wire_parent_hash: Option<String>,
     connections: tokio::sync::mpsc::Receiver<Connection>,
+    replay_floor: Arc<AtomicU64>,
     server: tokio::task::JoinHandle<()>,
 }
 impl Harness {
@@ -157,9 +182,14 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (send, connections) = tokio::sync::mpsc::channel(8);
+        let replay_floor = Arc::new(AtomicU64::new(0));
+        let geyser = Geyser {
+            connections: send,
+            replay_floor: replay_floor.clone(),
+        };
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(Geyser(send))
+                .add_service(geyser)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -193,6 +223,7 @@ impl Harness {
             wire_versions: BTreeMap::new(),
             wire_parent_hash: None,
             connections,
+            replay_floor,
             server,
         }
     }
@@ -2101,6 +2132,73 @@ async fn full_wal_before_first_bank_preserves_raw_frames_and_reopens_ingestion()
     );
     parser.close().await;
     http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_primary_window_checks_backup_before_publishing_a_gap() {
+    for backup_floor in [101, 105] {
+        let mut primary = Harness::new().await;
+        let mut backup = Harness::new().await;
+        let mut source = backup.cfg.config.yellowstone["solana:localnet"].primary_source();
+        source.source_id = "backup-geyser".into();
+        primary
+            .cfg
+            .config
+            .yellowstone
+            .get_mut("solana:localnet")
+            .unwrap()
+            .failover_sources
+            .push(source);
+        let parser = Parser::new(primary.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let (url, http) = api(&parser).await;
+        let first = primary.connection().await;
+        primary.save_manifest(&primary.manifest(&first, 100));
+        primary.send_block(&first, 100, true).await;
+        wait(&parser, |s| s.phase == "LIVE" && s.committed_cursor == 2).await;
+        primary.replay_floor.store(105, Ordering::SeqCst);
+        backup.replay_floor.store(backup_floor, Ordering::SeqCst);
+        drop(first);
+
+        let replayed = backup_floor == 101;
+        let (source, connection, slot, source_id) = if replayed {
+            let connection = backup.connection().await;
+            assert_eq!(connection.request.from_slot, Some(101));
+            assert!(primary.connections.try_recv().is_err());
+            (&backup, connection, 101, "backup-geyser")
+        } else {
+            let connection = primary.connection().await;
+            assert_eq!(connection.request.from_slot, None);
+            assert!(backup.connections.try_recv().is_err());
+            (&primary, connection, 110, "public-geyser")
+        };
+        assert!(!baseline(&url).await.status().is_success());
+        let mut manifest = source.manifest(&connection, slot);
+        manifest.source_id = source_id.into();
+        source.save_manifest(&manifest);
+        source.send_block(&connection, slot, true).await;
+        wait(&parser, |s| {
+            s.phase == "LIVE" && s.published_bank_slot == Some(slot)
+        })
+        .await;
+        let status = parser.stream_status("solana:localnet").unwrap();
+        assert_eq!(status.replay_sufficient, replayed);
+        assert_eq!(status.source_switches, if replayed { 1 } else { 2 });
+        let snapshot: Value = baseline(&url)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut expected = vec![json!({"from":1,"to":99,"reason":"HEAD_FIRST_CURRENT_BANK_BASELINE"})];
+        if !replayed {
+            expected.push(json!({"from":101,"to":109,"reason":"HEAD_FIRST_YELLOWSTONE_REPLAY_EXPIRED"}));
+        }
+        assert_eq!(snapshot["history_gaps"], json!(expected));
+        parser.close().await;
+        http.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

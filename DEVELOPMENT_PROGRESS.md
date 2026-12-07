@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 当前 Yellowstone 来源确认回放窗口已过期时，先用已提交 Bank 的同一游标尝试其他来源。备用回放仍须核对父槽、块哈希和完整父账户状态。可用来源都无法接续时才从当前合格 Bank 恢复并登记缺口。补充备用回放完整和主备窗口都过期的普通服务回归，功能测试待统一执行。 [回放调度](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [主备回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+
 - 混合 V2/V3 路线的独立执行逐跳复算 V2 成交金额，并核对原 Pair 在对应 Swap 前发出的同池 Sync 储备。拆单后腿沿用前腿储备，ExactOut 按原 Router 的向上取整规则复核所需输入。补充原版 Pair 连续成交、错误或缺失 Sync 和固定输出差分用例，报价策略更新为 `/164`，功能测试待统一执行。 [逐跳复核](dex-router/crates/simulation/src/evm_fixture/v3_swap.rs)
 
 - 原版 Uniswap V3 路线和混合 V2/V3 路线的独立执行逐个复算 V3 成交金额、sqrtPriceX96、tick 与活跃流动性，并按成交顺序传递同池后状态。ExactIn、ExactOut 复用同一快照的数学核；已通过钱包余额核对的交易仍须通过逐跳状态核对。报价策略更新为 `/163`，双向同池多腿回归待统一执行。 [独立执行](dex-router/crates/simulation/src/evm_fixture/v3_swap.rs)
