@@ -57,7 +57,7 @@ fn info() -> Vec<u8> {
         scalar(5, u64::MAX),
         bytes(6, b"data"),
         scalar(7, 99),
-        bytes(8, &[3; 64]),
+        bytes(8, &[4; 64]),
     ]
     .concat()
 }
@@ -72,7 +72,7 @@ fn tx_info() -> Vec<u8> {
     .concat()
 }
 fn signed_transaction(signature_byte: u8) -> Vec<u8> {
-    let message = [bytes(1, &scalar(1, 1)), bytes(2, &[9; 32]), bytes(3, &[11; 32])].concat();
+    let message = [bytes(1, &scalar(1, 1)), bytes(2, &[1; 32]), bytes(3, &[11; 32])].concat();
     [bytes(1, &[signature_byte; 64]), bytes(2, &message)].concat()
 }
 
@@ -248,15 +248,19 @@ fn transaction_error_checks_payload_and_legacy_borsh_message() {
 }
 
 fn full_block() -> Vec<u8> {
+    full_block_with(&info(), &tx_info())
+}
+
+fn full_block_with(account: &[u8], transaction: &[u8]) -> Vec<u8> {
     [
         scalar(1, 11),
         bytes(2, hash(11).as_bytes()),
         scalar(7, 10),
         bytes(8, hash(10).as_bytes()),
         scalar(9, 1),
-        bytes(6, &tx_info()),
+        bytes(6, transaction),
         scalar(10, 1),
-        bytes(11, &info()),
+        bytes(11, account),
         scalar(12, 0),
         scalar(14, 123),
     ]
@@ -282,7 +286,7 @@ fn pinned_account_and_transaction_fields_preserve_native_identity_and_nested_byt
     assert_eq!(a.owner, [2; 32]);
     assert_eq!(a.write_version, 99);
     assert_eq!(a.rent_epoch, u64::MAX);
-    assert_eq!(a.txn_signature, Some([3; 64]));
+    assert_eq!(a.txn_signature, Some([4; 64]));
     assert!(a.executable);
     let raw = bytes(
         4,
@@ -420,6 +424,127 @@ fn malformed_duplicate_oneof_and_oversized_projection_fail_before_admission() {
 }
 
 #[test]
+fn finalized_bank_checks_transaction_bound_writes_against_the_receipts() {
+    let program = xone_domain::spl_token_2022::PROGRAM;
+    let program_key = bs58::decode(program).into_vec().unwrap();
+    let mint = hash(6);
+    let authority = hash(7);
+    let token = [
+        scalar(1, 1),
+        bytes(2, mint.as_bytes()),
+        bytes(3, &[scalar(2, 6), bytes(3, b"7")].concat()),
+        bytes(4, authority.as_bytes()),
+        bytes(5, program.as_bytes()),
+    ]
+    .concat();
+    for (signature, writable, lamports, amount, expected) in [
+        (4, true, 100, 7u64, None),
+        (
+            3,
+            true,
+            100,
+            7,
+            Some("STREAM_ACCOUNT_WRITE_TRANSACTION_MISSING"),
+        ),
+        (4, false, 100, 7, Some("STREAM_ACCOUNT_WRITE_NOT_WRITABLE")),
+        (
+            4,
+            true,
+            101,
+            7,
+            Some("STREAM_ACCOUNT_WRITE_LAMPORT_MISMATCH"),
+        ),
+        (4, true, 100, 8, Some("STREAM_ACCOUNT_WRITE_TOKEN_MISMATCH")),
+    ] {
+        let (lookup_field, loaded_field) = if writable { (2, 12) } else { (3, 13) };
+        let lookup = [bytes(1, &[12; 32]), bytes(lookup_field, &[0])].concat();
+        let message = [
+            bytes(1, &scalar(1, 1)),
+            bytes(2, &[9; 32]),
+            bytes(3, &[11; 32]),
+            scalar(5, 1),
+            bytes(6, &lookup),
+        ]
+        .concat();
+        let signed = [bytes(1, &[4; 64]), bytes(2, &message)].concat();
+        let meta = [
+            scalar(2, 5),
+            scalar(3, 110),
+            scalar(3, 90),
+            scalar(4, 95),
+            scalar(4, 100),
+            bytes(8, &token),
+            bytes(loaded_field, &[1; 32]),
+        ]
+        .concat();
+        let tx = [bytes(1, &[4; 64]), bytes(3, &signed), bytes(4, &meta)].concat();
+        let mut data = vec![0u8; 165];
+        data[..32].fill(6);
+        data[32..64].fill(7);
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1;
+        let write = [
+            bytes(1, &[1; 32]),
+            scalar(2, lamports),
+            bytes(3, &program_key),
+            bytes(6, &data),
+            scalar(7, 99),
+            bytes(8, &[signature; 64]),
+        ]
+        .concat();
+        let captured = record(bytes(5, &full_block_with(&write, &tx)));
+        let YellowstoneEvent::ProviderBlock(block) =
+            project_yellowstone(&captured, limits()).unwrap()
+        else {
+            panic!("expected provider block");
+        };
+        let source = captured.frame.source.clone();
+        let manifest = AccountCompletion::VersionedBankManifest {
+            bank: block.metadata.bank.clone(),
+            parent: block.metadata.parent.clone(),
+            blockhash: block.metadata.blockhash.clone(),
+            expected_account_updates: 1,
+            final_versions: std::collections::BTreeMap::from([(
+                [1; 32],
+                ExpectedAccountVersion::of(&block.accounts[0]),
+            )]),
+        };
+        let mut assembler = StreamAssembler::new(limits()).unwrap();
+        assembler
+            .anchor(
+                BankAnchor {
+                    bank: BankId {
+                        slot: 10,
+                        bank_id: 10,
+                    },
+                    blockhash: hash(10),
+                },
+                source.clone(),
+                1,
+                std::collections::BTreeSet::from([[1; 32]]),
+                captured.wal_generation,
+            )
+            .unwrap();
+        project_and_admit(&mut assembler, &captured, limits()).unwrap();
+        assembler.seal_accounts(&source, manifest).unwrap();
+        assert!(assembler.commit_next().unwrap().is_none());
+        let mut finalized = record(bytes(
+            3,
+            &[scalar(1, 11), scalar(2, 10), scalar(3, 2), scalar(5, 123)].concat(),
+        ));
+        finalized.frame.sequence = 2;
+        project_and_admit(&mut assembler, &finalized, limits()).unwrap();
+        match expected {
+            None => assert!(assembler.commit_next().unwrap().is_some()),
+            Some(reason) => {
+                assert_eq!(assembler.commit_next().unwrap_err().0, reason);
+                assert!(assembler.needs_reanchor());
+            }
+        }
+    }
+}
+
+#[test]
 fn captured_real_frames_replay_with_independent_manifest_but_never_restore_live_readiness() {
     struct Temp(std::path::PathBuf);
     impl Drop for Temp {
@@ -488,7 +613,7 @@ fn captured_real_frames_replay_with_independent_manifest_but_never_restore_live_
         rent_epoch: u64::MAX,
         write_version: 99,
         is_startup: false,
-        txn_signature: Some([3; 64]),
+        txn_signature: Some([4; 64]),
         data: b"data".to_vec(),
     };
     let manifest = AccountCompletion::VersionedBankManifest {

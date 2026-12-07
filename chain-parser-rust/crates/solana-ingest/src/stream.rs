@@ -1224,6 +1224,7 @@ impl StreamAssembler {
         {
             return Ok(None);
         }
+        transaction_metadata::verify_account_writes(&b.versions, &b.transactions, self.limits)?;
         let mut accounts = self.parent_accounts.clone();
         for ((key, _), update) in &b.versions {
             if self

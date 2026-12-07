@@ -1,6 +1,12 @@
-use super::{fields, hash_projection_bytes, varint, Fields, StreamLimits, Wire};
+use super::{
+    failed_before_execution, fields, hash_projection_bytes, project_transaction_failure, varint,
+    AccountUpdate, Fields, Pubkey, StreamLimits, TransactionUpdate, Wire,
+};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use xone_domain::{err, Result};
 
 struct TokenBalance<'a> {
@@ -140,6 +146,124 @@ fn token_balances<'a>(
 
 fn valid_pubkey(raw: &[u8]) -> bool {
     raw.len() <= 44 && bs58::decode(raw).onto(&mut [0u8; 32]).ok() == Some(32)
+}
+
+/// Cross-check native account notifications after the whole Bank is assembled.
+/// The manifest remains authoritative for writes without a transaction signature.
+pub(super) fn verify_account_writes(
+    versions: &BTreeMap<(Pubkey, u64), Arc<AccountUpdate>>,
+    transactions: &BTreeMap<u64, TransactionUpdate>,
+    limits: StreamLimits,
+) -> Result<()> {
+    let mut signed = BTreeMap::<&[u8; 64], Vec<&AccountUpdate>>::new();
+    for update in versions.values() {
+        if let Some(signature) = &update.txn_signature {
+            signed.entry(signature).or_default().push(update);
+        }
+    }
+    for tx in transactions.values() {
+        if signed.is_empty() {
+            return Ok(());
+        }
+        if let Some(writes) = signed.remove(&tx.signature) {
+            verify_transaction_writes(tx, &writes, limits)?;
+        }
+    }
+    if !signed.is_empty() {
+        return Err(err("STREAM_ACCOUNT_WRITE_TRANSACTION_MISSING"));
+    }
+    Ok(())
+}
+
+fn verify_transaction_writes(
+    tx: &TransactionUpdate,
+    writes: &[&AccountUpdate],
+    limits: StreamLimits,
+) -> Result<()> {
+    let signed = fields(&tx.transaction, limits)?;
+    let message = fields(signed.bytes(2)?, limits)?;
+    let status = fields(&tx.meta, limits)?;
+    let header = fields(message.bytes(1)?, limits)?;
+    let static_keys = message.repeated(2).count();
+    let required = header.number(1)? as usize;
+    let invalid = || err("STREAM_ACCOUNT_WRITE_NOT_WRITABLE");
+    let writable_signed = required
+        .checked_sub(header.number(2)? as usize)
+        .ok_or_else(invalid)?;
+    let writable_unsigned_end = static_keys
+        .checked_sub(header.number(3)? as usize)
+        .ok_or_else(invalid)?;
+    let mut writable = BTreeMap::new();
+    for (index, key) in message.repeated(2).enumerate() {
+        if index < writable_signed || (required..writable_unsigned_end).contains(&index) {
+            writable.insert(key?, index);
+        }
+    }
+    let mut loaded_writable = 0;
+    for (index, key) in status.repeated(12).enumerate() {
+        writable.insert(key?, static_keys + index);
+        loaded_writable += 1;
+    }
+    let post_lamports = lamport_balances(&status, 4)?;
+    let accounts = static_keys + loaded_writable + status.repeated(13).count();
+    if post_lamports.len() != accounts {
+        // Older pre-execution failures may omit both balances. The signature
+        // and writable key are still checked for fee-payer and nonce writes.
+        let failure = project_transaction_failure(&status, limits)?;
+        if !post_lamports.is_empty()
+            || !lamport_balances(&status, 3)?.is_empty()
+            || !failed_before_execution(failure.as_ref().map(|failure| &failure.error), &status)
+        {
+            return Err(err("STREAM_TRANSACTION_LAMPORT_BALANCES"));
+        }
+    }
+    let post_tokens = token_balances(&status, 8, accounts, limits)?
+        .into_iter()
+        .map(|balance| (balance.index as usize, balance))
+        .collect::<BTreeMap<_, _>>();
+    for update in writes {
+        let index = writable
+            .remove(update.pubkey.as_slice())
+            .ok_or_else(invalid)?;
+        if post_lamports
+            .get(index)
+            .is_some_and(|balance| *balance != update.lamports)
+        {
+            return Err(err("STREAM_ACCOUNT_WRITE_LAMPORT_MISMATCH"));
+        }
+        if let Some(balance) = post_tokens.get(&index) {
+            verify_post_token_balance(update, balance)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_post_token_balance(update: &AccountUpdate, balance: &TokenBalance<'_>) -> Result<()> {
+    let invalid = || err("STREAM_ACCOUNT_WRITE_TOKEN_MISMATCH");
+    let program = bs58::encode(update.owner).into_string();
+    if !matches!(
+        program.as_str(),
+        crate::rpc::TOKEN_PROGRAM | xone_domain::spl_token_2022::PROGRAM
+    ) || (!balance.program.is_empty() && balance.program != program.as_bytes())
+    {
+        return Err(invalid());
+    }
+    let match_key = |text: &[u8], raw: &[u8]| {
+        let mut decoded = [0; 32];
+        bs58::decode(text).onto(&mut decoded).ok() == Some(decoded.len())
+            && decoded.as_slice() == raw
+    };
+    let Some(data) = update.data.get(..72) else {
+        return Err(invalid());
+    };
+    let amount = u64::from_le_bytes(data[64..72].try_into().expect("SPL account amount width"));
+    if !match_key(balance.mint, &data[..32])
+        || (!balance.owner.is_empty() && !match_key(balance.owner, &data[32..64]))
+        || amount.to_string().as_bytes() != balance.amount
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl ReceiptMetadata<'_> {
