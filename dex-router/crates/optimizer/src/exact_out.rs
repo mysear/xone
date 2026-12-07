@@ -573,7 +573,15 @@ impl Solver<'_, '_, '_> {
                                     }
                                     self.evaluations += 1;
                                     let target = Amount::checked(target)?;
-                                    let quote = snapshot.quote(&path.edges, &target).ok();
+                                    let quote = match snapshot.quote(&path.edges, &target) {
+                                        Ok(quote) => Some(quote),
+                                        Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                                            needs_ordered_replay = true;
+                                            continue;
+                                        }
+                                        Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
+                                        Err(_) => None,
+                                    };
                                     if quote.as_ref().is_some_and(|quote| quote.amount_out > target) {
                                         // Gross output is a tie-breaker and has a width limit.
                                         // One minimum-input cell cannot represent both constraints.

@@ -804,6 +804,7 @@ impl Solver<'_, '_, '_> {
         let mut best_cell: Option<(BigUint, BigUint, usize)> = None;
         let mut amount_limit_reached = false;
         let mut grid_evaluation_limit = false;
+        let mut probe_traversal_stopped = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
             for mask in 0..count {
                 let used_routes = mask.count_ones() as usize;
@@ -835,7 +836,7 @@ impl Solver<'_, '_, '_> {
                             }
                             let key = (index, input.clone());
                             if !quotes.contains_key(&key) {
-                                if amount_limit_reached {
+                                if amount_limit_reached || probe_traversal_stopped {
                                     // Use cached quotes for the rest of this pass.
                                     // Preserve new evaluations for ordered replay.
                                     continue;
@@ -850,11 +851,15 @@ impl Solver<'_, '_, '_> {
                                 }
                                 self.evaluations += 1;
                                 let amount = Amount::checked(input)?;
-                                let quote = snapshot
-                                    .quote(&self.paths[index].edges, &amount)
-                                    .ok()
-                                    .filter(|output| output.0.bits() <= amount_bits)
-                                    .map(|output| output.0);
+                                let quote = match snapshot.quote(&self.paths[index].edges, &amount) {
+                                    Ok(output) => (output.0.bits() <= amount_bits).then_some(output.0),
+                                    Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                                        probe_traversal_stopped = true;
+                                        continue;
+                                    }
+                                    Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
+                                    Err(_) => None,
+                                };
                                 quotes.insert(key.clone(), quote);
                             }
                             let Some(output) = quotes.get(&key).and_then(|q| q.as_ref()) else {
@@ -925,7 +930,10 @@ impl Solver<'_, '_, '_> {
         }
         // Preserve the replayed grid winner. If the probe cap left no winner,
         // the ordered search can still use the evaluation reserved for replay.
-        Ok(!amount_limit_reached && !grid_traversal_exhausted && !grid_evaluation_limit)
+        Ok(!amount_limit_reached
+            && !probe_traversal_stopped
+            && !grid_traversal_exhausted
+            && !grid_evaluation_limit)
     }
 
     fn enumerate(
