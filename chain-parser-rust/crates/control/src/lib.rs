@@ -4,6 +4,8 @@ use xone_domain::{err, Result, SnapshotRef};
 #[derive(Clone, Debug)]
 pub struct Lease {
     pub chain: String,
+    pub owner_service: String,
+    pub assignment: u64,
     pub holder: String,
     pub writer_epoch: u64,
     pub expires_ms: u64,
@@ -18,13 +20,15 @@ pub struct Postgres {
 fn i(v: u64) -> Result<i64> {
     i64::try_from(v).map_err(|_| err("CONTROL_VERSION_RANGE"))
 }
-fn lease(row: Option<Row>, chain: &str, holder: &str) -> Result<Lease> {
+fn lease(row: Option<Row>, chain: &str, owner: &str, assignment: u64, holder: &str) -> Result<Lease> {
     let r = row.ok_or_else(|| err("LEASE_NOT_OWNED"))?;
     let values = (0..5)
         .map(|n| u64::try_from(r.get::<_, i64>(n)).map_err(|_| err("CONTROL_LEASE_CORRUPT")))
         .collect::<Result<Vec<_>>>()?;
     Ok(Lease {
         chain: chain.into(),
+        owner_service: owner.into(),
+        assignment,
         holder: holder.into(),
         writer_epoch: values[0],
         expires_ms: values[1],
@@ -77,26 +81,88 @@ impl Postgres {
         holder: &str,
         ttl: u64,
     ) -> Result<Lease> {
-        let row=self.client.query_opt("WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired",&[&chain,&owner,&i(assignment)?,&holder,&i(ttl)?]).await.map_err(|_|err("CONTROL_LEASE_QUERY"))?;
-        lease(row, chain, holder)
+        let row=self.client.query_opt("WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired",&[&chain,&owner,&i(assignment)?,&holder,&i(ttl)?]).await.map_err(|_|err("CONTROL_LEASE_QUERY"))?;
+        lease(row, chain, owner, assignment, holder)
     }
     pub async fn renew(&self, l: &Lease, ttl: u64) -> Result<Lease> {
-        let row=self.client.query_opt("UPDATE xone.chain_lease SET expires_at=clock_timestamp()+$4::bigint*interval '1 millisecond' WHERE chain_key=$1 AND holder=$2 AND writer_epoch=$3 AND expires_at>clock_timestamp() RETURNING writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq",&[&l.chain,&l.holder,&i(l.writer_epoch)?,&i(ttl)?]).await.map_err(|_|err("CONTROL_LEASE_QUERY"))?;
-        lease(row, &l.chain, &l.holder)
+        let row = self.client.query_opt(
+            "WITH owned AS (
+                SELECT chain_key FROM xone.chain_registry
+                WHERE chain_key=$1 AND owner_service=$5 AND assignment_version=$6 FOR SHARE
+             )
+             UPDATE xone.chain_lease l
+             SET expires_at=clock_timestamp()+$4::bigint*interval '1 millisecond'
+             FROM owned
+             WHERE l.chain_key=owned.chain_key AND l.holder=$2
+               AND l.writer_epoch=$3 AND l.expires_at>clock_timestamp()
+             RETURNING l.writer_epoch,(extract(epoch FROM l.expires_at)*1000)::bigint,
+                       l.online_generation,l.canonical_epoch,l.journal_seq",
+            &[&l.chain, &l.holder, &i(l.writer_epoch)?, &i(ttl)?, &l.owner_service, &i(l.assignment)?],
+        ).await.map_err(|_| err("CONTROL_LEASE_QUERY"))?;
+        lease(row, &l.chain, &l.owner_service, l.assignment, &l.holder)
     }
     pub async fn check(&self, l: &Lease, remaining: u64) -> Result<()> {
-        let row=self.client.query_one("SELECT EXISTS(SELECT 1 FROM xone.chain_lease WHERE chain_key=$1 AND holder=$2 AND writer_epoch=$3 AND expires_at>clock_timestamp()+$4::bigint*interval '1 millisecond')",&[&l.chain,&l.holder,&i(l.writer_epoch)?,&i(remaining)?]).await.map_err(|_|err("CONTROL_UNAVAILABLE"))?;
+        let row = self.client.query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM xone.chain_lease l JOIN xone.chain_registry r USING (chain_key)
+                WHERE l.chain_key=$1 AND l.holder=$2 AND l.writer_epoch=$3
+                  AND l.expires_at>clock_timestamp()+$4::bigint*interval '1 millisecond'
+                  AND r.owner_service=$5 AND r.assignment_version=$6
+             )",
+            &[&l.chain, &l.holder, &i(l.writer_epoch)?, &i(remaining)?, &l.owner_service, &i(l.assignment)?],
+        ).await.map_err(|_| err("CONTROL_UNAVAILABLE"))?;
         if !row.get::<_, bool>(0) {
             return Err(err("LEASE_EXPIRED_OR_FENCED"));
         }
         Ok(())
     }
     pub async fn allocate_baseline(&self, l: &Lease, f: &SnapshotRef) -> Result<Lease> {
-        let row=self.client.query_opt("WITH changed AS(UPDATE xone.chain_lease SET writer_epoch=GREATEST(writer_epoch,$4::bigint+1),online_generation=GREATEST(online_generation,$5::bigint)+1,canonical_epoch=GREATEST(canonical_epoch,$6::bigint),journal_seq=GREATEST(journal_seq,$7::bigint) WHERE chain_key=$1 AND holder=$2 AND writer_epoch=$3 AND expires_at>clock_timestamp() RETURNING *),audit AS(INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'BASELINE_ALLOCATED',holder,writer_epoch FROM changed) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM changed",&[&l.chain,&l.holder,&i(l.writer_epoch)?,&i(f.writer_epoch)?,&i(f.online_generation)?,&i(f.canonical_epoch)?,&i(f.journal_seq)?]).await.map_err(|_|err("CONTROL_LEASE_QUERY"))?;
-        lease(row, &l.chain, &l.holder)
+        let row = self.client.query_opt(
+            "WITH owned AS (
+                SELECT chain_key FROM xone.chain_registry
+                WHERE chain_key=$1 AND owner_service=$8 AND assignment_version=$9 FOR SHARE
+             ), changed AS (
+                UPDATE xone.chain_lease l
+                SET writer_epoch=GREATEST(l.writer_epoch,$4::bigint+1),
+                    online_generation=GREATEST(l.online_generation,$5::bigint)+1,
+                    canonical_epoch=GREATEST(l.canonical_epoch,$6::bigint),
+                    journal_seq=GREATEST(l.journal_seq,$7::bigint)
+                FROM owned
+                WHERE l.chain_key=owned.chain_key AND l.holder=$2
+                  AND l.writer_epoch=$3 AND l.expires_at>clock_timestamp()
+                RETURNING l.*
+             ), audit AS (
+                INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch)
+                SELECT chain_key,'BASELINE_ALLOCATED',holder,writer_epoch FROM changed
+             )
+             SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,
+                    online_generation,canonical_epoch,journal_seq FROM changed",
+            &[&l.chain, &l.holder, &i(l.writer_epoch)?, &i(f.writer_epoch)?, &i(f.online_generation)?,
+              &i(f.canonical_epoch)?, &i(f.journal_seq)?, &l.owner_service, &i(l.assignment)?],
+        ).await.map_err(|_| err("CONTROL_LEASE_QUERY"))?;
+        lease(row, &l.chain, &l.owner_service, l.assignment, &l.holder)
     }
     pub async fn committed(&self, l: &Lease, r: &SnapshotRef) -> Result<()> {
-        let changed=self.client.execute("UPDATE xone.chain_lease SET online_generation=GREATEST(online_generation,$4),canonical_epoch=GREATEST(canonical_epoch,$5),journal_seq=GREATEST(journal_seq,$6) WHERE chain_key=$1 AND holder=$2 AND writer_epoch=$3 AND expires_at>clock_timestamp()",&[&l.chain,&l.holder,&i(l.writer_epoch)?,&i(r.online_generation)?,&i(r.canonical_epoch)?,&i(r.journal_seq)?]).await.map_err(|_|err("CONTROL_COMMIT_PROJECTION"))?;
+        if r.block.chain_key != l.chain
+            || r.owner_service != l.owner_service
+            || r.owner_assignment_version != l.assignment
+            || r.online_generation != l.generation
+            || r.canonical_epoch != l.canonical_epoch
+        {
+            return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
+        }
+        let changed = self.client.execute(
+            "WITH owned AS (
+                SELECT chain_key FROM xone.chain_registry
+                WHERE chain_key=$1 AND owner_service=$7 AND assignment_version=$8 FOR SHARE
+             )
+             UPDATE xone.chain_lease l SET journal_seq=GREATEST(l.journal_seq,$6)
+             FROM owned
+             WHERE l.chain_key=owned.chain_key AND l.holder=$2 AND l.writer_epoch=$3
+               AND l.online_generation=$4 AND l.canonical_epoch=$5 AND l.expires_at>clock_timestamp()",
+            &[&l.chain, &l.holder, &i(l.writer_epoch)?, &i(r.online_generation)?,
+              &i(r.canonical_epoch)?, &i(r.journal_seq)?, &l.owner_service, &i(l.assignment)?],
+        ).await.map_err(|_| err("CONTROL_COMMIT_PROJECTION"))?;
         if changed != 1 {
             return Err(err("LEASE_EXPIRED_OR_FENCED"));
         }
@@ -125,6 +191,8 @@ impl Postgres {
         remaining: u64,
     ) -> Result<()> {
         if l.chain != expected.chain_key
+            || l.owner_service != expected.owner_service
+            || l.assignment != expected.assignment
             || l.generation != expected.generation
             || l.canonical_epoch != expected.canonical_epoch
         {
@@ -170,5 +238,64 @@ impl Postgres {
             0,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xone_domain::BlockRef;
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn reassignment_fences_rust_lease_before_expiry() {
+        let path = std::env::var("XONE_AUTHORITY_TEST_DSN_FILE").expect("isolated PG DSN required");
+        let dsn = std::fs::read_to_string(path).unwrap();
+        let pg = Postgres::open(dsn.trim()).await.unwrap();
+        let chain = format!("solana:control-assignment-{}", std::process::id());
+        let owner = "chain-parser-rust";
+        pg.project(&chain, owner, 1, "test-hash", "test-release").await.unwrap();
+        let lease = pg.acquire(&chain, owner, 1, "before-assignment", 120_000).await.unwrap();
+        pg.check(&lease, 1_000).await.unwrap();
+        let mut reference = SnapshotRef {
+            block: BlockRef {
+                chain_key: chain.clone(), number_or_slot: 1, hash: String::new(),
+                parent_hash: String::new(), timestamp_ms: 1,
+            },
+            canonical_epoch: lease.canonical_epoch,
+            journal_seq: lease.journal_seq,
+            schema_version: 1,
+            adapter_set_hash: String::new(),
+            online_generation: lease.generation,
+            scope_hash: String::new(),
+            writer_epoch: lease.writer_epoch,
+            owner_service: owner.into(),
+            owner_assignment_version: 1,
+        };
+        let lease = pg.allocate_baseline(&lease, &reference).await.unwrap();
+        reference.writer_epoch = lease.writer_epoch;
+        reference.online_generation = lease.generation;
+        reference.journal_seq = lease.journal_seq + 1;
+        pg.check_owner_fence(&lease, &reference, 0).await.unwrap();
+        pg.committed(&lease, &reference).await.unwrap();
+        pg.check_committed_reference(&lease, &reference).await.unwrap();
+
+        pg.client.execute(
+            "UPDATE xone.chain_registry SET assignment_version=2 WHERE chain_key=$1",
+            &[&chain],
+        ).await.unwrap();
+        assert_eq!(pg.check(&lease, 0).await.unwrap_err().0, "LEASE_EXPIRED_OR_FENCED");
+        assert_eq!(pg.renew(&lease, 120_000).await.unwrap_err().0, "LEASE_NOT_OWNED");
+        assert_eq!(pg.allocate_baseline(&lease, &reference).await.unwrap_err().0, "LEASE_NOT_OWNED");
+        assert_eq!(pg.check_owner_fence(&lease, &reference, 0).await.unwrap_err().0, "CONTROL_SCOPE_FENCE_CHANGED");
+        reference.journal_seq += 1;
+        assert_eq!(pg.committed(&lease, &reference).await.unwrap_err().0, "LEASE_EXPIRED_OR_FENCED");
+        pg.release(&lease).await.unwrap();
+        let next = pg.acquire(&chain, owner, 2, "after-assignment", 120_000).await.unwrap();
+        assert_eq!(next.assignment, 2);
+        assert_eq!(next.journal_seq, reference.journal_seq - 1);
+        assert!(next.writer_epoch > lease.writer_epoch);
+        pg.check(&next, 0).await.unwrap();
+        pg.release(&next).await.unwrap();
     }
 }

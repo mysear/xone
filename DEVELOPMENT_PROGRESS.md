@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Rust 解析器将链归属和 assignment 版本绑定到 PostgreSQL 写者租约。接管、续租、分配基线与提交后水位更新均按当前登记校验归属，提交水位还核对当时的代际和规范链 epoch。Kafka 写入复核写者 epoch，接管重发则复用已与前序提交精确匹配的撤权记录。新增隔离 PostgreSQL 的未过期租约撤权回归，功能测试待统一执行。 [控制面租约](chain-parser-rust/crates/control/src/lib.rs) · [写者接管](chain-parser-rust/crates/solana-ingest/src/session.rs)
+
 - EVM VERIFIED 的 ExactIn 和 ExactOut 将共享费用仿真的单次超时、worker 截止和暂时不可用纳入剩余独立验证名额，继续排除已知执行拒绝和适配器不匹配。验证先给毛额兜底组预留一份时间，进入该组后才分给各方案。有可验证的有序方案时，共享候选准备到期会保留后续独立验证时间。质量字段披露未估值共享候选数量与验证名额截断，报价策略更新为 `/144`，功能测试待统一执行。 [候选资格](dex-router/crates/quote-api/src/candidate_costs.rs) · [验证期限](dex-router/crates/quote-api/src/quote_verification.rs)
 
 - Go 和 Rust 的 Kafka 恢复支持首次基线事务在投递后被撤权的场景。接管方从偏移量零扫完整个有界提交窗口，确认其中只有已中止事务或控制偏移后，可以发布首份基线。窗口只覆盖后缀或读到了残留的已提交帧时，继续拒绝缺少完整基线的恢复。两套现有真实 Kafka 回归都加上了首次中止、接管重发和截断拒绝，功能测试待统一执行。 [Go 提交窗口](chain-parser-go/internal/journal/kafka.go) · [Rust 提交窗口](chain-parser-rust/crates/kafka-transport/src/lib.rs)

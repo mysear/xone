@@ -544,6 +544,12 @@ impl Parser {
     ) -> Result<()> {
         if let Some(pg) = self.control.get() {
             let l = lease.ok_or_else(|| err("LEASE_NOT_OWNED"))?;
+            if l.chain != chain.key
+                || l.owner_service != chain.owner_service
+                || l.assignment != chain.assignment_version
+            {
+                return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
+            }
             tokio::time::timeout(
                 Duration::from_millis(self.config.config.control.renewal_ms),
                 pg.check(l, 0),

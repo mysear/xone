@@ -239,6 +239,17 @@ impl Writer {
         unit: Unit,
         gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
     ) -> Result<Cursor> {
+        let reference = &unit.snapshot.reference;
+        if reference.writer_epoch != self.lease.writer_epoch {
+            let mut revocation = self.floor.clone();
+            revocation.journal_seq = revocation.journal_seq.checked_add(1)
+                .ok_or_else(|| err("SEQUENCE_OVERFLOW"))?;
+            // Takeover can replay the exact prepared revocation of the
+            // committed predecessor under its original journal reference.
+            if !self.takeover || unit.kind != "ONLINE_SCOPE_REVOKED" || *reference != revocation {
+                return Err(err("CONTROL_COMMIT_FENCE_MISMATCH"));
+            }
+        }
         let mut producer = self
             .producer
             .take()
@@ -270,12 +281,6 @@ impl Writer {
         .map_err(|_| err("KAFKA_PUBLISH_TASK"))?;
         self.producer = Some(producer);
         let cursor = result?;
-        tokio::time::timeout(
-            Duration::from_millis(cfg.config.control.renewal_ms),
-            pg.check_owner_fence(&self.lease, &unit.snapshot.reference, 0),
-        )
-        .await
-        .map_err(|_| err("CONTROL_DEADLINE"))??;
         tokio::time::timeout(
             Duration::from_millis(cfg.config.control.renewal_ms),
             pg.committed(&self.lease, &unit.snapshot.reference),

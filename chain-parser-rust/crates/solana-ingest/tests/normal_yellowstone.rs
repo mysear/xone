@@ -2458,6 +2458,8 @@ async fn actual_postgres_kafka_scope_publish_revoke_restart_and_fence() {
         .unwrap();
     let lease = xone_control::Lease {
         chain: "solana:localnet".into(),
+        owner_service: second.reference.owner_service.clone(),
+        assignment: second.reference.owner_assignment_version,
         holder: h.cfg.config.control.instance_id.clone(),
         writer_epoch: second.reference.writer_epoch,
         generation: second.reference.online_generation,
