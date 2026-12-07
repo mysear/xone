@@ -10,6 +10,9 @@ import (
 // For pools without a swap in the interval, the committed parent supplies
 // both the price and the initial active liquidity for position changes.
 func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.FactBlock) error {
+	if err := validateSwapCrossings(parent, blocks); err != nil {
+		return err
+	}
 	hasPositions := false
 	for _, block := range blocks {
 		for _, event := range block.Liquidity {

@@ -81,6 +81,8 @@ fn isolated_pool_accounting(pool: &Pool) -> bool {
     let family = xone_domain::protocols::protocol(&pool.protocol).map(|profile| profile.family);
     match family {
         Some("v2" | "v3" | "aero") => pool.multi_asset.is_none(),
+        // LFJ v2.1 changes only the pair's bins, parameters and oracle.
+        Some("lfj") => pool.lfj.is_some() && pool.adapter_version == xone_domain::lfj::ADAPTER,
         Some("raydium") => pool.raydium_cpmm.is_some(),
         Some("rayclmm") => {
             pool.raydium_clmm.is_some()

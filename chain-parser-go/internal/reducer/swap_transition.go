@@ -1,0 +1,176 @@
+package reducer
+
+import (
+	"errors"
+	"math/big"
+
+	"xone/chain-parser-go/internal/domain"
+)
+
+// v3SwapReplay retains the parent bitmap's coverage. A swap that crosses
+// outside it still supplies the next active-liquidity anchor.
+type v3SwapReplay struct {
+	parent    *domain.V3State
+	spacing   int32
+	first     int32
+	width     int
+	net       map[int]*big.Int
+	tick      int32
+	liquidity *big.Int
+}
+
+func newV3SwapReplay(parent *domain.V3State) *v3SwapReplay {
+	replay := &v3SwapReplay{
+		parent: parent, spacing: parent.TickSpacing, tick: parent.Tick, liquidity: parent.Liquidity.Big(),
+	}
+	if len(parent.TickWords) != 0 {
+		replay.first = parent.TickWords[0].WordPos * 256
+		replay.width = len(parent.TickWords) * 256
+		replay.net = make(map[int]*big.Int)
+	}
+	return replay
+}
+
+func (r *v3SwapReplay) seedParentTicks() error {
+	if r.parent == nil {
+		return nil
+	}
+	for _, row := range r.parent.Ticks {
+		net, err := domain.ParseLiquidityNet(row.LiquidityNet)
+		if err != nil {
+			return err
+		}
+		r.addNet(row.Tick, net)
+	}
+	r.parent = nil
+	return nil
+}
+
+func (r *v3SwapReplay) compressed(tick int32) int32 {
+	position := tick / r.spacing
+	if tick%r.spacing < 0 {
+		position--
+	}
+	return position
+}
+
+// A Fenwick tree keeps a covered crossing logarithmic even in dense words
+// and tracks boundary updates from earlier position logs.
+func (r *v3SwapReplay) addNet(tick int32, delta *big.Int) {
+	if delta.Sign() == 0 {
+		return
+	}
+	index := int(r.compressed(tick)-r.first) + 1
+	for index > 0 && index <= r.width {
+		if r.net[index] == nil {
+			r.net[index] = new(big.Int)
+		}
+		r.net[index].Add(r.net[index], delta)
+		index += index & -index
+	}
+}
+
+func (r *v3SwapReplay) prefix(count int) *big.Int {
+	sum := new(big.Int)
+	for count > 0 {
+		if state := r.net[count]; state != nil {
+			sum.Add(sum, state)
+		}
+		count -= count & -count
+	}
+	return sum
+}
+
+func (r *v3SwapReplay) applySwap(swap *domain.ConcentratedSwapState) error {
+	start, end := r.compressed(r.tick), r.compressed(swap.Tick)
+	low, high := min(start, end), max(start, end)
+	liquidity := swap.Liquidity.Big()
+	// When ticks differ, only the spacing-aligned boundaries in (low, high]
+	// contribute. A step within the same spacing bucket needs no bitmap.
+	if low == high {
+		if r.liquidity.Cmp(liquidity) != 0 {
+			return errors.New("V3_SWAP_CROSSING_LIQUIDITY_MISMATCH")
+		}
+	} else if low+1 >= r.first && high < r.first+int32(r.width) {
+		if err := r.seedParentTicks(); err != nil {
+			return err
+		}
+		delta := r.prefix(int(high-r.first) + 1)
+		delta.Sub(delta, r.prefix(int(low-r.first)+1))
+		if end < start {
+			delta.Neg(delta)
+		}
+		if delta.Add(delta, r.liquidity).Cmp(liquidity) != 0 {
+			return errors.New("V3_SWAP_CROSSING_LIQUIDITY_MISMATCH")
+		}
+	}
+	r.tick, r.liquidity = swap.Tick, liquidity
+	return nil
+}
+
+func (r *v3SwapReplay) applyPosition(event domain.LiquidityFact) error {
+	change := event.Concentrated
+	delta := change.Liquidity.Big()
+	if event.Kind == "BURN" {
+		delta.Neg(delta)
+	}
+	if change.TickLower <= r.tick && r.tick < change.TickUpper {
+		r.liquidity.Add(r.liquidity, delta)
+		if r.liquidity.Sign() < 0 || r.liquidity.BitLen() > 128 {
+			return errors.New("V3_ACTIVE_LIQUIDITY_WIDTH")
+		}
+	}
+	r.addNet(change.TickLower, delta)
+	r.addNet(change.TickUpper, delta.Neg(delta))
+	return nil
+}
+
+func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) error {
+	selected := make(map[string]*v3SwapReplay)
+	for _, block := range blocks {
+		for _, swap := range block.Swaps {
+			if swap.Concentrated != nil {
+				selected[swap.PoolID] = nil
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	for _, pool := range parent.Pools {
+		if _, ok := selected[pool.PoolID]; !ok {
+			continue
+		}
+		if core := pool.ConcentratedCore(); core != nil && core.TickSpacing > 0 {
+			selected[pool.PoolID] = newV3SwapReplay(core)
+		}
+	}
+	for _, block := range blocks {
+		position := 0
+		apply := func(event domain.LiquidityFact) error {
+			if replay := selected[event.PoolID]; replay != nil && event.Concentrated != nil {
+				return replay.applyPosition(event)
+			}
+			return nil
+		}
+		for _, swap := range block.Swaps {
+			for position < len(block.Liquidity) && block.Liquidity[position].LogIndex < swap.LogIndex {
+				if err := apply(block.Liquidity[position]); err != nil {
+					return err
+				}
+				position++
+			}
+			if replay := selected[swap.PoolID]; replay != nil && swap.Concentrated != nil {
+				if err := replay.applySwap(swap.Concentrated); err != nil {
+					return err
+				}
+			}
+		}
+		for ; position < len(block.Liquidity); position++ {
+			if err := apply(block.Liquidity[position]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

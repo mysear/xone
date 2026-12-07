@@ -37,6 +37,7 @@ pub mod curve_crypto_state;
 pub mod curve_meta_state;
 pub mod curve_ng_state;
 pub mod facts;
+mod swap_transition;
 pub mod infinity_bin;
 pub mod trident;
 pub mod lfj;

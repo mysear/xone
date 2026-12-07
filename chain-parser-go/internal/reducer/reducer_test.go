@@ -54,6 +54,50 @@ func TestPositionBoundaryMismatchRejectsCommitEvenAfterSwap(t *testing.T) {
 		t.Fatal("stale tick liquidity survived a swap", err)
 	}
 }
+func TestSwapCrossingsUseLogOrderAcrossBlocks(t *testing.T) {
+	const pool = "pool"
+	parent := domain.Snapshot{Pools: []domain.Pool{{
+		PoolID: pool,
+		V3: &domain.V3State{
+			TickSpacing: 60, Tick: -1, Liquidity: "10",
+			TickWords: []domain.V3BitmapWord{{WordPos: -1, Bitmap: "0"}, {WordPos: 0, Bitmap: "5"}},
+			Ticks: []domain.V3Tick{
+				{Tick: 0, LiquidityGross: "20", LiquidityNet: "20"},
+				{Tick: 120, LiquidityGross: "20", LiquidityNet: "-20"},
+			},
+		},
+	}}}
+	blocks := []domain.FactBlock{
+		{
+			Swaps: []domain.SwapFact{
+				{PoolID: pool, LogIndex: 1, Concentrated: &domain.ConcentratedSwapState{Tick: 0, Liquidity: "30"}},
+				{PoolID: pool, LogIndex: 3, Concentrated: &domain.ConcentratedSwapState{Tick: 60, Liquidity: "35"}},
+				{PoolID: pool, LogIndex: 4, Concentrated: &domain.ConcentratedSwapState{Tick: 119, Liquidity: "35"}},
+			},
+			Liquidity: []domain.LiquidityFact{{
+				PoolID: pool, LogIndex: 2, Kind: "MINT",
+				Concentrated: &domain.ConcentratedLiquidityChange{TickLower: 60, TickUpper: 180, Liquidity: "5"},
+			}},
+		},
+		{
+			Swaps: []domain.SwapFact{
+				{PoolID: pool, LogIndex: 1, Concentrated: &domain.ConcentratedSwapState{Tick: 0, Liquidity: "10"}},
+			},
+			Liquidity: []domain.LiquidityFact{{
+				PoolID: pool, LogIndex: 0, Kind: "BURN",
+				Concentrated: &domain.ConcentratedLiquidityChange{TickLower: 0, TickUpper: 120, Liquidity: "20"},
+			}},
+		},
+	}
+	if err := validateSwapCrossings(parent, blocks); err != nil {
+		t.Fatal(err)
+	}
+	blocks[0].Swaps[1].Concentrated.Liquidity = "34"
+	if err := validateSwapCrossings(parent, blocks); err == nil || err.Error() != "V3_SWAP_CROSSING_LIQUIDITY_MISMATCH" {
+		t.Fatal("unexpected intermediate active liquidity was accepted", err)
+	}
+}
+
 func TestAtomicReplayFencingAndHistoryIsolation(t *testing.T) {
 	s := baseline(t)
 	store, e := Open(t.TempDir(), "chain-parser-go", 1, 128)

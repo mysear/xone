@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Go 写入端和 Rust 报价副本以父快照的 bitmap 为起点，按块和日志位置应用 Mint、Burn，再核对范围内每次 V3 类 Swap 跨 tick 后的活跃流动性。遇到超出已覆盖窗口的 Swap 时，用该事件记录的活跃流动性作为下一次核对的起点。 [Go 复算](chain-parser-go/internal/reducer/swap_transition.go) · [Rust 复算](dex-router/crates/domain/src/swap_transition.rs)
+
+- LFJ v2.1 的独立池路线进入 ExactIn 与 ExactOut 的整数分配网格，仍检查物理池重复和关联钱包会计。双向选中方案必须按序重放，保留逐 bin 费用和 ExactOut 实际到账。报价搜索策略更新为 `/90`。 [网格准入](dex-router/crates/optimizer/src/search.rs)
+
 - EVM 浅重组可以沿用已准入动态池的配置。先保存在线准入身份再撤销对外视图，定位共同祖先时先读区块头，通过后才补读池状态。只有保留的创建区块和共同祖先均通过来源复核，且池身份与替换状态匹配，才提交同范围替换。资料不足时沿用当前基线重建。 [重组恢复](chain-parser-go/internal/service/reorg.go)
 
 - ExactIn 独立池网格在每个池子集和份额保留最多四种不同的累计输出。某个前缀超出金额位宽时，继续用可用前缀和缓存分片比较。只有被裁剪的前缀可能改善结果时才因位宽转入有序搜索。入选方案仍须完整重放。报价搜索策略更新为 `/89`。 [拆单分配](dex-router/crates/optimizer/src/search.rs)
