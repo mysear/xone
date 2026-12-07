@@ -187,6 +187,10 @@ impl Api {
     ) -> Result<Value> {
         self.check_view(&view)?;
         let solana_costs = candidate_costs::solana_enabled(&self.config, &request.chain_key);
+        let verified_solana = solana_costs && request.verification == "VERIFIED";
+        if verified_solana && !solana_simulation::has_versioned_bank(&view) {
+            return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
+        }
         let evm_costs = !solana_costs && self.config.config.simulation.candidate_cost_max_plans > 0;
         let cost_backend = if evm_costs {
             self.local_simulation
@@ -277,6 +281,7 @@ impl Api {
         let req = request.clone();
         let quote_config = self.config.clone();
         let worker_verifier = verified_backend.clone();
+        let solana_verifier = self.solana_sbf.clone().filter(|_| verified_solana);
         let mut cost_model = (solana_costs || evm_costs).then(|| {
             candidate_costs::Model::new(
                 self,
@@ -284,7 +289,7 @@ impl Api {
                 view.clone(),
                 cancelled.clone(),
                 deadline,
-                worker_verifier.is_some(),
+                req.verification == "VERIFIED",
             )
         });
         let task = tokio::task::spawn_blocking(move || {
@@ -301,6 +306,10 @@ impl Api {
                 let verified_scope = worker_verifier.as_ref().map(|verifier| {
                     verifier.verified_route_scope(&quote_config, &worker_view.pools, true)
                 });
+                let solana_genesis = quote_config.config.chains.iter()
+                    .find(|chain| chain.key == req.chain_key)
+                    .map(|chain| chain.genesis_hash.as_str())
+                    .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
                 let admits_ordered = |allocation: &xone_optimizer::exact_out::ExactOutAllocation| {
                     verified_scope.as_ref().is_none_or(|scope| scope.admits_ordered(
                         allocation.routes.iter().map(|route| route.edges.as_slice()),
@@ -329,6 +338,9 @@ impl Api {
                             &quote_config.config.api, pool, &req.verification, &req.caller, &req.recipient, true,
                         )).then_some("TRIDENT_EXACT_OUT_EXECUTION_UNAVAILABLE")
                             .or_else(|| verified_scope.as_ref().and_then(|scope| scope.exclusion(pool)))
+                            .or_else(|| solana_simulation::verified_pool_exclusion(
+                                solana_verifier.as_deref(), solana_genesis, pool,
+                            ))
                     },
                 )?;
                 let expires = now_ms()
@@ -779,6 +791,15 @@ impl Api {
                 identity["plan_hash"] = cached.plan.plan_hash.clone().into();
             }
             cached.quote_verification_evidence = evidence;
+        }
+        if verified_solana {
+            cached.quote_verification_evidence = Some(solana_simulation::verify_quote(
+                self,
+                &view,
+                &cached.plan.context,
+                expires,
+                &mut cached.response,
+            )?);
         }
         let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(

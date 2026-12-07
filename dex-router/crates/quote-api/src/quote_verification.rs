@@ -1,5 +1,6 @@
 use super::{
-    candidate_costs, err, evm_receipt, hash, json, local_simulation, now_ms, state_policy, Api,
+    candidate_costs, err, evm_receipt, hash, json, local_simulation, now_ms, solana_simulation,
+    state_policy, Api,
     Instant, QuoteView, Result, Value,
 };
 use super::candidate_costs::{OrderedComparison, VerificationCandidate};
@@ -119,6 +120,9 @@ pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<St
             return Err(err("EXECUTION_SELECTION_HASH_MISMATCH"));
         }
         identity["verified_execution_block_hash"] = execution_block.clone();
+        if solana_simulation::is_verified_quote(quote) {
+            identity["verified_solana_evidence_id"] = quote["verification"]["evidenceId"].clone();
+        }
     }
     let digest = hash(&identity)?;
     let id = if quote["kind"] == "EXACT_OUT" {
@@ -198,6 +202,14 @@ impl Api {
     ) -> Result<Option<Arc<local_simulation::LocalSimulation>>> {
         if verification != "VERIFIED" {
             return Ok(None);
+        }
+        if chain.starts_with("solana:") {
+            if candidate_costs::solana_enabled(&self.config, chain)
+                && self.solana_sbf.as_ref().is_some_and(|engine| engine.uses_rpc_capture())
+            {
+                return Ok(None);
+            }
+            return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
         }
         let backend = self.local_simulation.as_ref().filter(|backend| {
             chain == self.config.config.simulation.evm_cancun_verified_chain

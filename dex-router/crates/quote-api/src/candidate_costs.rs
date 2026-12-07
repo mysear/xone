@@ -83,6 +83,7 @@ pub(crate) struct Model {
     evidence: BTreeMap<String, Value>,
     assessed_plans: BTreeMap<String, CandidateCost>,
     retain_ordered: bool,
+    require_solana_execution: bool,
     ordered: OrderedComparison,
     gross_ordered: OrderedComparison,
     op_fee_reserves: Option<OpFeeReserves>,
@@ -107,7 +108,7 @@ impl Model {
         view: Arc<QuoteView>,
         cancelled: Arc<AtomicBool>,
         deadline: Instant,
-        retain_ordered: bool,
+        verified_quote: bool,
     ) -> Self {
         let simulation = &api.config.config.simulation;
         let solana = solana_enabled(&api.config, &view.reference.block.chain_key);
@@ -140,7 +141,8 @@ impl Model {
             unavailable: BTreeMap::new(),
             evidence: BTreeMap::new(),
             assessed_plans: BTreeMap::new(),
-            retain_ordered,
+            retain_ordered: verified_quote && !solana,
+            require_solana_execution: verified_quote && solana,
             ordered: OrderedComparison::default(),
             gross_ordered: OrderedComparison::default(),
             op_fee_reserves,
@@ -308,6 +310,14 @@ impl Model {
         let plan_hash = plan_hash.clone();
         let alternate = self.retain_ordered.then(|| Arc::new(selection.clone()));
         let assessment = self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?;
+        let assessment = if self.require_solana_execution
+            && matches!(assessment, CandidateCost::Unavailable)
+            && !self.evidence.contains_key(&plan_hash)
+        {
+            CandidateCost::ExecutionUnverified
+        } else {
+            assessment
+        };
         if let Some(selection) = alternate {
             if let CandidateCost::Priced(fee) = &assessment {
                 self.ordered.consider(PreferredOrdered {
@@ -2029,7 +2039,7 @@ fn audited_solana_rejection(
     Ok(())
 }
 
-fn audited_solana_fee(
+pub(super) fn audited_solana_fee(
     evidence: &Value,
     context: &Context,
     plan_hash: &str,

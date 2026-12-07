@@ -20,6 +20,8 @@ pub struct CostRanking {
     pub evaluated_candidates: usize,
     pub priced_candidates: usize,
     pub unavailable_candidates: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unverified_candidates: usize,
     pub execution_rejected_candidates: usize,
     pub interrupted_candidates: usize,
     pub cost_adjustment_applied: bool,
@@ -28,6 +30,10 @@ pub struct CostRanking {
     pub selected_cost_token_units: Option<Amount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_single_route: Option<SingleRouteCost>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -51,6 +57,8 @@ pub struct CostOptimization<T> {
 pub enum CandidateCost {
     Priced(Amount),
     Unavailable,
+    /// Independent execution evidence is required and was unavailable.
+    ExecutionUnverified,
     ExecutionRejected,
     /// The ordered adapter cannot bind this topology. Its mathematical plan
     /// may still seed a separately bound and verified shared execution.
@@ -223,6 +231,7 @@ pub(crate) struct Scorer<'a, A> {
     best_single_route: Option<(A, BigInt, Amount)>,
     evaluated: usize,
     unavailable: usize,
+    unverified: usize,
     rejected: usize,
     interrupted: usize,
 }
@@ -242,12 +251,16 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             best_single_route: None,
             evaluated: 0,
             unavailable: 0,
+            unverified: 0,
             rejected: 0,
             interrupted: 0,
         }
     }
     pub(crate) fn execution_rejected(&self) -> bool {
         self.rejected > 0
+    }
+    pub(crate) fn execution_unverified(&self) -> bool {
+        self.unverified > 0
     }
     pub(crate) fn ranks_costs(&self) -> bool {
         matches!(self.evaluation, Evaluation::Cost(_))
@@ -303,6 +316,11 @@ impl<'a, A: Candidate> Scorer<'a, A> {
                 self.rejected += 1;
                 return Ok(Admission::Rejected);
             }
+            CandidateCost::ExecutionUnverified => {
+                self.evaluated += 1;
+                self.unverified += 1;
+                return Ok(Admission::Rejected);
+            }
             CandidateCost::SharedBasisOnly => {
                 self.evaluated += 1;
                 self.rejected += 1;
@@ -344,7 +362,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         Ok(Admission::Ordered)
     }
     pub(crate) fn finish(self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
-        let priced = self.evaluated - self.unavailable - self.rejected;
+        let priced = self.evaluated - self.unavailable - self.unverified - self.rejected;
         let best_split = self.best_splits.entries.into_iter().next();
         let selected = if self.unavailable != 0 {
             None
@@ -375,6 +393,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             evaluated_candidates: self.evaluated,
             priced_candidates: priced,
             unavailable_candidates: self.unavailable,
+            unverified_candidates: self.unverified,
             execution_rejected_candidates: self.rejected,
             interrupted_candidates: self.interrupted,
             cost_adjustment_applied: applied,

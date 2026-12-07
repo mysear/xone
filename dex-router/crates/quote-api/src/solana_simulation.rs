@@ -1,6 +1,112 @@
 //! Quote/preparation commitment around the isolated local SBF worker.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+
+const QUOTE_SIMULATOR: &str = "xone-solana-sbf-versioned-bank/1";
+
+pub(super) fn has_versioned_bank(view: &QuoteView) -> bool {
+    serde_json::from_str::<Value>(&view.source)
+        .is_ok_and(|source| source["kind"] == "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK")
+}
+
+pub(super) fn is_verified_quote(quote: &Value) -> bool {
+    let verification = &quote["verification"];
+    verification["level"] == "VERIFIED" && verification["simulatorVersion"] == QUOTE_SIMULATOR
+}
+
+pub(super) fn verified_pool_exclusion(
+    engine: Option<&xone_simulation::solana_sbf::Engine>,
+    genesis_hash: &str,
+    pool: &xone_domain::Pool,
+) -> Option<&'static str> {
+    engine
+        .is_some_and(|engine| !engine.available(pool, genesis_hash))
+        .then_some("SBF_BANK_NOT_COVERED")
+}
+
+pub(super) fn verify_quote(
+    api: &Api,
+    view: &QuoteView,
+    context: &Context,
+    expires: u64,
+    quote: &mut Value,
+) -> Result<Value> {
+    api.check_view(view)?;
+    if api.replica.view(&context.chain_key)?.view_id != view.view_id {
+        return Err(err("QUOTE_STATE_CHANGED"));
+    }
+    if expires <= now_ms() {
+        return Err(err("QUOTE_EXPIRED"));
+    }
+    let ranking = &quote["quality"]["costRanking"];
+    let evidence = &ranking["selectedExecution"];
+    if evidence.is_null() {
+        return Err(err(if ranking["simulationBudgetExhausted"] == true {
+            "BUDGET_EXHAUSTED"
+        } else {
+            "INDEPENDENT_SIMULATION_UNAVAILABLE"
+        }));
+    }
+    let bad = || err("SOLANA_CANDIDATE_COST_BINDING");
+    let plan_hash = quote["planHash"].as_str().ok_or_else(bad)?;
+    if ranking["version"] != "xone-solana-candidate-execution-costs/1"
+        || ranking["selectedPlanHash"] != plan_hash
+        || ranking["candidateExecutions"][plan_hash] != *evidence
+        || evidence["quoteViewId"] != view.view_id
+        || !evidence["unsignedTransactionSha256"].as_str().is_some_and(valid_candidate_hash)
+        || !evidence["workerHash"].as_str().is_some_and(valid_candidate_hash)
+        || !evidence["runtimeManifestSha256"].as_str().is_some_and(valid_candidate_hash)
+    {
+        return Err(bad());
+    }
+    let input = quote["consumedIn"].as_str().ok_or_else(bad)?.parse()?;
+    let output = quote["grossBuyAmount"].as_str().ok_or_else(bad)?.parse()?;
+    candidate_costs::audited_solana_fee(
+        evidence, context, plan_hash, &input, &output,
+        quote["kind"] == "EXACT_OUT", &view.reference,
+    )?;
+    let evidence = evidence.clone();
+    quote["verification"] = json!({
+        "level":"VERIFIED","success":true,"planHash":plan_hash,
+        "simulatorVersion":QUOTE_SIMULATOR,"evidenceId":hash(&evidence)?,
+        "executionContextBlockHash":view.reference.block.hash,
+    });
+    Ok(evidence)
+}
+
+fn unsigned_transaction_digest(result: &Value) -> Result<String> {
+    let wire = result["unsignedTransaction"]
+        .as_str()
+        .and_then(|value| STANDARD.decode(value).ok())
+        .ok_or_else(|| err("SBF_PREPARATION_INVALID"))?;
+    Ok(format!("{:x}", Sha256::digest(wire)))
+}
+
+pub(super) fn bind_verified_preparation(
+    cached: &local_simulation::Selection,
+    result: &mut Value,
+) -> Result<()> {
+    let quote = cached.response();
+    if !is_verified_quote(quote) {
+        return Ok(());
+    }
+    let bad = || err("SBF_CAPTURE_BINDING_INVALID");
+    let evidence = cached.quote_verification_evidence().ok_or_else(bad)?;
+    if result["ready"] != true
+        || quote["verification"]["evidenceId"] != hash(evidence)?
+        || evidence["planHash"] != result["planHash"]
+        || evidence["quoteViewId"] != result["quoteViewId"]
+        || evidence["snapshotRef"] != result["snapshotRef"]
+        || evidence["feeBank"] != fee_bank(result, &cached.view().reference.block)?
+        || evidence["unsignedTransactionSha256"] != unsigned_transaction_digest(result)?
+    {
+        return Err(bad());
+    }
+    result["quoteVerificationEvidenceId"] = quote["verification"]["evidenceId"].clone();
+    Ok(())
+}
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub view: Arc<QuoteView>,
@@ -393,8 +499,7 @@ pub(super) async fn candidate_execution(
         .ok_or_else(|| err("SBF_RUNTIME_NOT_CONFIGURED"))?;
     let context = selection.context();
     let view = selection.view();
-    let source: Value = serde_json::from_str(&view.source).unwrap_or(Value::Null);
-    if source["kind"] != "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK" {
+    if !has_versioned_bank(view) {
         return Err(err("SOLANA_CANDIDATE_BANK_UNAVAILABLE"));
     }
     let mut pools = Vec::new();
@@ -467,6 +572,7 @@ pub(super) async fn candidate_execution(
         || replay["preparationHash"] != p.result["preparationHash"]
         || replay["planHash"] != p.result["planHash"]
         || replay["quoteViewId"] != view.view_id
+        || replay["transactionSha256"] != unsigned_transaction_digest(&p.result)?
     {
         return Err(err("SBF_CAPTURE_BINDING_INVALID"));
     }

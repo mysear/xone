@@ -311,7 +311,7 @@ fn exact_in_seeded_splits_are_scored_only_once_within_the_bounded_search() {
 }
 
 #[test]
-fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
+fn rejected_or_unverified_routes_cannot_win_raw_or_priced_ranking() {
     let pools = [bound_pool(1, 10_000, 15_000), bound_pool(2, 10_000, 12_000)];
     let input = amount(101);
     let output = amount(100);
@@ -341,10 +341,14 @@ fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
         refine_until: Instant::now() + Duration::from_secs(10),
     };
     let limits = limits(2, 1, 16);
-    for priced in [false, true] {
+    for (priced, unverified) in [(false, false), (true, false), (false, true), (true, true)] {
         let assess = |pool_id: &str| {
             if pool_id == pools[0].pool_id {
-                CandidateCost::ExecutionRejected
+                if unverified {
+                    CandidateCost::ExecutionUnverified
+                } else {
+                    CandidateCost::ExecutionRejected
+                }
             } else if priced {
                 CandidateCost::Priced(amount(3))
             } else {
@@ -397,31 +401,27 @@ fn execution_rejected_routes_cannot_win_raw_or_priced_ranking() {
         );
         for ranking in [&result_in.ranking, &result_out.ranking] {
             assert_eq!(ranking.evaluated_candidates, 2);
-            assert_eq!(ranking.execution_rejected_candidates, 1);
+            assert_eq!(ranking.execution_rejected_candidates, usize::from(!unverified));
+            assert_eq!(ranking.unverified_candidates, usize::from(unverified));
             assert_eq!(ranking.priced_candidates, usize::from(priced));
             assert_eq!(ranking.unavailable_candidates, usize::from(!priced));
             assert_eq!(ranking.cost_adjustment_applied, priced);
         }
     }
-    let rejected_in = xone_optimizer::optimize_with_candidate_checks(
-        &pools,
-        &exact_in,
-        &input,
-        limits,
-        refinement(),
-        &mut |_| Ok(CandidateCost::ExecutionRejected),
-    );
-    let rejected_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
-        &pools,
-        &exact_out,
-        &output,
-        &amount(300),
-        limits,
-        refinement(),
-        &mut |_| Ok(CandidateCost::ExecutionRejected),
-    );
-    assert_eq!(rejected_in.err().unwrap().0, "SIMULATION_FAILED");
-    assert_eq!(rejected_out.err().unwrap().0, "SIMULATION_FAILED");
+    for (assessment, expected) in [
+        (CandidateCost::ExecutionRejected, "SIMULATION_FAILED"),
+        (CandidateCost::ExecutionUnverified, "INDEPENDENT_SIMULATION_UNAVAILABLE"),
+    ] {
+        let rejected_in = xone_optimizer::optimize_with_candidate_checks(
+            &pools, &exact_in, &input, limits, refinement(), &mut |_| Ok(assessment.clone()),
+        );
+        let rejected_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
+            &pools, &exact_out, &output, &amount(300), limits, refinement(),
+            &mut |_| Ok(assessment.clone()),
+        );
+        assert_eq!(rejected_in.err().unwrap().0, expected);
+        assert_eq!(rejected_out.err().unwrap().0, expected);
+    }
 
     for assessments in [
         [CandidateCost::Priced(amount(3)), CandidateCost::BudgetExhausted],

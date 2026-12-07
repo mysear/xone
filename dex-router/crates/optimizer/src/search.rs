@@ -2245,6 +2245,8 @@ fn optimize_inner<'a>(
     let allocation = solver.best.or_else(|| shared_split_candidates.first().cloned()).ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
+        } else if solver.scorer.as_ref().is_some_and(|s| s.execution_unverified()) {
+            "INDEPENDENT_SIMULATION_UNAVAILABLE"
         } else if solver
             .scorer
             .as_ref()

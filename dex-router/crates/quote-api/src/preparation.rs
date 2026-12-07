@@ -595,6 +595,7 @@ pub(super) async fn prepare(
             if let Some(policy) = cached.response().get("statePolicy") {
                 result["statePolicy"] = policy.clone();
             }
+            solana_simulation::bind_verified_preparation(&cached, &mut result).map_err(failure)?;
             solana_simulation::bind_account_capture(&mut result, prepared.accounts.as_ref())
                 .map_err(failure)?;
             let pools = route
@@ -642,6 +643,7 @@ pub(super) async fn prepare(
     if let Some(policy) = quote.get("statePolicy") {
         result["statePolicy"] = policy.clone();
     }
+    solana_simulation::bind_verified_preparation(&cached, &mut result).map_err(failure)?;
     solana_simulation::bind_account_capture(&mut result, captured.as_ref()).map_err(failure)?;
     solana_simulation::store(
         &api,
