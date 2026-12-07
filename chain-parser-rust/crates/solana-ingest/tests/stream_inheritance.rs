@@ -132,11 +132,14 @@ fn headers(a: &mut StreamAssembler, seq: u64, slot: u64, parent_slot: u64) {
     .unwrap();
 }
 fn skip(target: u64) -> SkippedRangeProof {
+    skip_from(10, target)
+}
+fn skip_from(parent: u64, target: u64) -> SkippedRangeProof {
     SkippedRangeProof {
         source: source(),
-        parent: anchor(10),
+        parent: anchor(parent),
         target: anchor(target),
-        skipped_slots: (11..target).collect(),
+        skipped_slots: (parent + 1..target).collect(),
     }
 }
 #[test]
@@ -346,6 +349,58 @@ fn verified_skips_allow_the_next_actual_bank_and_inherit_without_fake_sequences(
     assert!(a.commit_next().unwrap().is_some());
     assert!(a.ready());
 }
+#[test]
+fn future_skip_proofs_wait_for_their_exact_parent_and_survive_an_earlier_commit() {
+    let mut a = fresh();
+    a.prove_skipped(skip_from(13, 16)).unwrap();
+    headers(&mut a, 1, 16, 13);
+    a.seal_accounts(&source(), manifest(16, 13, 0, &rows()))
+        .unwrap();
+    assert!(a.commit_next().unwrap().is_none());
+    assert!(!a.ready());
+
+    a.prove_skipped(skip(13)).unwrap();
+    headers(&mut a, 3, 13, 10);
+    a.seal_accounts(&source(), manifest(13, 10, 0, &rows()))
+        .unwrap();
+    let parent = a.commit_next().unwrap().unwrap();
+    assert_eq!(parent.bank, bank(13));
+    assert!(!a.ready());
+    assert_eq!(a.usage().slots, 3);
+    let child = a.commit_next().unwrap().unwrap();
+    assert_eq!(child.parent, anchor(13));
+    assert_eq!(child.bank, bank(16));
+    assert!(a.ready());
+    assert_eq!(a.usage().slots, 0);
+}
+
+#[test]
+fn pending_skip_intervals_reject_conflicts_and_share_the_slot_budget() {
+    let mut mismatched = skip_from(13, 16);
+    mismatched.parent.bank.bank_id += 1;
+    for conflict in [skip_from(12, 16), mismatched] {
+        let mut a = fresh();
+        a.prove_skipped(conflict).unwrap();
+        assert!(a.prove_skipped(skip(13)).is_err());
+        assert!(a.needs_reanchor());
+    }
+
+    let mut a = StreamAssembler::new(StreamLimits {
+        max_slots: 5,
+        ..limits()
+    })
+    .unwrap();
+    let r = rows();
+    a.anchor_versioned(snapshot(r.clone()), snapshot_manifest(&r), 1, scope(), 1)
+        .unwrap();
+    a.prove_skipped(skip_from(13, 16)).unwrap();
+    assert_eq!(
+        a.prove_skipped(skip(13)).unwrap_err().0,
+        "STREAM_SLOT_LIMIT"
+    );
+    assert_eq!(a.usage(), StreamUsage::default());
+}
+
 #[test]
 fn absent_skip_proof_never_turns_a_numeric_gap_into_a_commit() {
     let mut a = fresh();

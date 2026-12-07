@@ -308,15 +308,18 @@ impl Harness {
         );
     }
     async fn send_block(&self, c: &Connection, slot: u64, finalize: bool) {
+        self.send_block_from(c, slot, slot - 1, finalize).await;
+    }
+    async fn send_block_from(&self, c: &Connection, slot: u64, parent: u64, finalize: bool) {
         let mut block = [
             scalar(1, slot),
             bytes(2, blockhash(slot).as_bytes()),
-            scalar(7, slot - 1),
+            scalar(7, parent),
             bytes(
                 8,
                 self.wire_parent_hash
                     .clone()
-                    .unwrap_or_else(|| blockhash(slot - 1))
+                    .unwrap_or_else(|| blockhash(parent))
                     .as_bytes(),
             ),
             scalar(9, 0),
@@ -342,7 +345,10 @@ impl Harness {
         }
         c.send.send(Ok(bytes(5, &block))).await.unwrap();
         if finalize {
-            c.send.send(Ok(finalized(slot))).await.unwrap();
+            c.send
+                .send(Ok(finalized_bank(slot, parent, slot + 100)))
+                .await
+                .unwrap();
         }
     }
 }
@@ -1593,6 +1599,58 @@ async fn reconnect_rejects_conflicting_parent_accounts_even_with_matching_bank_h
     assert!(!parser.stream_status("solana:localnet").unwrap().replay_sufficient);
     let snapshot: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(snapshot["history_gaps"].as_array().unwrap().last().unwrap()["from"], 101);
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_skip_manifest_does_not_interrupt_a_pending_parent_bank() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let connection = h.connection().await;
+    h.save_manifest(&h.manifest(&connection, 100));
+    h.send_block(&connection, 100, true).await;
+    wait(&parser, |status| status.phase == "LIVE").await;
+
+    let pending = h.manifest(&connection, 101);
+    h.save_manifest(&pending);
+    h.send_block(&connection, 101, false).await;
+
+    let mut later = h.manifest(&connection, 103);
+    later.parent = pending.bank;
+    later.skipped_slots = vec![102];
+    for account in &mut later.parent_accounts {
+        account.write_slot = 101;
+        account.write_bank_id = 201;
+        account.write_version = 3;
+    }
+    h.save_manifest(&later);
+    connection
+        .send
+        .send(Ok(finalized_bank(103, 101, 203)))
+        .await
+        .unwrap();
+    wait(&parser, |status| {
+        status.phase == "ASSEMBLING_UNCERTAIN" && status.received_bank_slot == Some(103)
+    })
+    .await;
+    assert!(!baseline(&url).await.status().is_success());
+
+    connection.send.send(Ok(finalized(101))).await.unwrap();
+    h.send_block_from(&connection, 103, 101, false).await;
+    wait(&parser, |status| {
+        status.phase == "LIVE" && status.published_bank_slot == Some(103)
+    })
+    .await;
+    let status = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(status.session_id, connection.session);
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(
+        snapshot["history_gaps"],
+        json!([{"from":1,"to":99,"reason":"HEAD_FIRST_CURRENT_BANK_BASELINE"}])
+    );
     parser.close().await;
     http.close().await;
 }

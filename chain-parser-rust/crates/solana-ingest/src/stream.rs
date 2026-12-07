@@ -353,8 +353,8 @@ pub struct StreamAssembler {
     base_bytes: usize,
     parent_accounts: BTreeMap<Pubkey, Arc<AccountUpdate>>,
     parent_bytes: usize,
-    skipped: Option<SkippedRangeProof>,
-    skipped_bytes: usize,
+    // Parent slot to proof and retained byte charge.
+    skipped: BTreeMap<u64, (SkippedRangeProof, usize)>,
     slots: BTreeMap<BankId, SlotBuffer>,
     tip: Option<BankAnchor>,
     tip_block_height: Option<u64>,
@@ -377,8 +377,7 @@ impl StreamAssembler {
             base_bytes: 0,
             parent_accounts: BTreeMap::new(),
             parent_bytes: 0,
-            skipped: None,
-            skipped_bytes: 0,
+            skipped: BTreeMap::new(),
             slots: BTreeMap::new(),
             tip: None,
             tip_block_height: None,
@@ -516,25 +515,31 @@ impl StreamAssembler {
     }
     fn skipped_count(&self) -> usize {
         self.skipped
-            .as_ref()
-            .map_or(0, |proof| proof.skipped_slots.len())
+            .values()
+            .map(|(proof, _)| proof.skipped_slots.len())
+            .sum()
+    }
+    fn reserved_skip_targets(&self, incoming: Option<&BankId>) -> usize {
+        self.skipped
+            .values()
+            .filter(|(proof, _)| {
+                incoming != Some(&proof.target.bank) && !self.slots.contains_key(&proof.target.bank)
+            })
+            .count()
     }
     fn measured_usage(&self) -> Result<StreamUsage> {
         let failure = || err("STREAM_BUFFER_LIMIT");
         let mut bytes = self
             .base_bytes
             .checked_add(self.parent_bytes)
-            .and_then(|n| n.checked_add(self.skipped_bytes))
             .ok_or_else(failure)?;
-        let mut updates = self
-            .parent_accounts
-            .len()
-            .checked_add(
-                self.skipped
-                    .as_ref()
-                    .map_or(0, |p| p.skipped_slots.len() + 1),
-            )
-            .ok_or_else(failure)?;
+        let mut updates = self.parent_accounts.len();
+        for (proof, charge) in self.skipped.values() {
+            bytes = bytes.checked_add(*charge).ok_or_else(failure)?;
+            updates = updates
+                .checked_add(proof.skipped_slots.len() + 1)
+                .ok_or_else(failure)?;
+        }
         for b in self.slots.values() {
             bytes = bytes.checked_add(b.bytes).ok_or_else(failure)?;
             updates = updates.checked_add(b.updates).ok_or_else(failure)?;
@@ -557,9 +562,9 @@ impl StreamAssembler {
         })
     }
     /// Admit an independently verified complete skip interval without inventing a
-    /// Geyser sequence. A second different claim requires reanchor. The target is
-    /// the next actual bank, including its native identity and blockhash. Persist
-    /// this external proof with the matching checkpoint for subsequent replay.
+    /// Geyser sequence. A proof can arrive before its exact parent is committed.
+    /// Conflicting intervals require reanchor. Persist each proof with its Bank
+    /// manifest so replay can enforce the same order.
     pub fn prove_skipped(&mut self, proof: SkippedRangeProof) -> Result<()> {
         let result = self.prove_skipped_inner(proof);
         if result.is_err() {
@@ -574,7 +579,13 @@ impl StreamAssembler {
         if self.source.as_ref() != Some(&proof.source) {
             return Err(err("STREAM_SOURCE_SESSION_CHANGED"));
         }
-        if self.tip.as_ref() != Some(&proof.parent) || !valid_hash(&proof.target.blockhash) {
+        let tip = self.tip.as_ref().ok_or_else(|| err("STREAM_ANCHOR"))?;
+        let parent_slot = proof.parent.bank.slot;
+        if parent_slot < tip.bank.slot
+            || (parent_slot == tip.bank.slot && tip != &proof.parent)
+            || !valid_hash(&proof.parent.blockhash)
+            || !valid_hash(&proof.target.blockhash)
+        {
             return Err(err("STREAM_SKIP_ANCHOR"));
         }
         let count = proof
@@ -595,9 +606,33 @@ impl StreamAssembler {
         {
             return Err(err("STREAM_SKIP_RANGE"));
         }
-        self.slots
-            .len()
+        if let Some((old, _)) = self.skipped.get(&parent_slot) {
+            return if old == &proof {
+                Ok(())
+            } else {
+                Err(err("STREAM_SKIP_CONFLICT"))
+            };
+        }
+        let ordered = |left: &BankAnchor, right: &BankAnchor| {
+            left.bank.slot < right.bank.slot || left == right
+        };
+        if self
+            .skipped
+            .range(..parent_slot)
+            .next_back()
+            .is_some_and(|(_, (earlier, _))| !ordered(&earlier.target, &proof.parent))
+            || self
+                .skipped
+                .range(parent_slot..)
+                .next()
+                .is_some_and(|(_, (later, _))| !ordered(&proof.target, &later.parent))
+        {
+            return Err(err("STREAM_SKIP_CONFLICT"));
+        }
+        self.usage
+            .slots
             .checked_add(proof.skipped_slots.len())
+            .and_then(|n| n.checked_add(self.reserved_skip_targets(None)))
             .and_then(|n| n.checked_add(usize::from(!self.slots.contains_key(&proof.target.bank))))
             .filter(|n| *n <= self.limits.max_slots)
             .ok_or_else(|| err("STREAM_SLOT_LIMIT"))?;
@@ -612,12 +647,6 @@ impl StreamAssembler {
             .and_then(|n| n.checked_add(512))
             .filter(|n| *n <= self.limits.max_bytes)
             .ok_or_else(|| err("STREAM_BUFFER_LIMIT"))?;
-        if let Some(old) = &self.skipped {
-            if old == &proof {
-                return Ok(());
-            }
-            return Err(err("STREAM_SKIP_CONFLICT"));
-        }
         for (bank, b) in &self.slots {
             check_skip_binding(&proof, bank, None, None)?;
             if let Some(m) = &b.metadata {
@@ -633,8 +662,7 @@ impl StreamAssembler {
                 check_skip_parent_slot(&proof, bank, status.parent_slot)?;
             }
         }
-        self.skipped = Some(proof);
-        self.skipped_bytes = bytes;
+        self.skipped.insert(parent_slot, (proof, bytes));
         self.usage = self.measured_usage()?;
         Ok(())
     }
@@ -642,8 +670,7 @@ impl StreamAssembler {
         self.slots.clear();
         self.parent_accounts.clear();
         self.parent_bytes = 0;
-        self.skipped = None;
-        self.skipped_bytes = 0;
+        self.skipped.clear();
         // Keep only the small last-known identity for gap reporting, not a large
         // spare-capacity anchor allocation after invalidation.
         self.tip = self.tip.clone();
@@ -670,7 +697,7 @@ impl StreamAssembler {
             && !self.pending_barrier()
     }
     pub(crate) fn pending_barrier(&self) -> bool {
-        self.skipped.is_some()
+        !self.skipped.is_empty()
             || self.tip.as_ref().is_some_and(|tip| {
                 self.slots.iter().any(|(bank, b)| {
                     bank.slot > tip.bank.slot
@@ -682,12 +709,12 @@ impl StreamAssembler {
             || self.unproven_tip_gap()
     }
     fn unproven_tip_gap(&self) -> bool {
-        if self.skipped.is_some() {
-            return false;
-        }
         let Some(tip) = &self.tip else {
             return false;
         };
+        if self.skipped.contains_key(&tip.bank.slot) {
+            return false;
+        }
         let Some(next) = tip.bank.slot.checked_add(1) else {
             return false;
         };
@@ -808,7 +835,13 @@ impl StreamAssembler {
         {
             return Err(err("STREAM_BANK_STALE_OR_UNKNOWN"));
         }
-        if let Some(proof) = &self.skipped {
+        for (_, (proof, _)) in self
+            .skipped
+            .range(..bank.slot)
+            .next_back()
+            .into_iter()
+            .chain(self.skipped.get_key_value(&bank.slot))
+        {
             let (hash, parent) = match &event {
                 YellowstoneEvent::Metadata(m) => (Some(m.blockhash.as_str()), Some(&m.parent)),
                 YellowstoneEvent::AccountsComplete(AccountCompletion::VersionedBankManifest {
@@ -823,14 +856,12 @@ impl StreamAssembler {
                 check_skip_parent_slot(proof, &bank, status.parent_slot)?;
             }
         }
-        if !self.slots.contains_key(&bank) {
-            let reserve_target = self.skipped.as_ref().is_some_and(|proof| {
-                proof.target.bank != bank && !self.slots.contains_key(&proof.target.bank)
-            });
+        let new_bank = !self.slots.contains_key(&bank);
+        if new_bank {
             self.usage
                 .slots
                 .checked_add(1)
-                .and_then(|n| n.checked_add(usize::from(reserve_target)))
+                .and_then(|n| n.checked_add(self.reserved_skip_targets(Some(&bank))))
                 .filter(|n| *n <= self.limits.max_slots)
                 .ok_or_else(|| err("STREAM_SLOT_LIMIT"))?;
         }
@@ -962,7 +993,7 @@ impl StreamAssembler {
             YellowstoneEvent::Slot(v) => b.status = Some(v),
             _ => unreachable!(),
         }
-        self.usage.slots = self.slots.len() + self.skipped_count();
+        self.usage.slots += usize::from(new_bank);
         Ok(())
     }
     fn admit_provider_block(&mut self, block: ProviderBlock) -> Result<()> {
@@ -1113,8 +1144,10 @@ impl StreamAssembler {
             return Err(err("REANCHOR_REQUIRED"));
         }
         let tip = self.tip.as_ref().ok_or_else(|| err("STREAM_ANCHOR"))?;
-        let next = match &self.skipped {
-            Some(proof) => proof.target.bank.slot,
+        let skipped = self.skipped.get(&tip.bank.slot).map(|(proof, _)| proof);
+        let next = match skipped {
+            Some(proof) if &proof.parent == tip => proof.target.bank.slot,
+            Some(_) => return Err(err("STREAM_SKIP_ANCHOR")),
             None => tip
                 .bank
                 .slot
@@ -1132,7 +1165,7 @@ impl StreamAssembler {
             })
             .map(|(id, _)| id.clone());
         if candidate.is_none()
-            && self.skipped.is_none()
+            && skipped.is_none()
             && self.slots.iter().any(|(id, b)| {
                 id.slot > next
                     && b.status
@@ -1211,7 +1244,7 @@ impl StreamAssembler {
             return Err(err("STREAM_FINAL_VERSION_MISMATCH"));
         }
         let parent_bytes = account_map_bytes(&accounts)?;
-        if let Some(proof) = &self.skipped {
+        if let Some(proof) = skipped {
             if proof.target.bank != bank || proof.target.blockhash != metadata.blockhash {
                 return Err(err("STREAM_SKIP_CONFLICT"));
             }
@@ -1284,6 +1317,7 @@ impl StreamAssembler {
             account_versions: b.versions,
             transactions: b.transactions,
         };
+        self.skipped.remove(&tip.bank.slot);
         self.tip = Some(BankAnchor {
             bank: bank.clone(),
             blockhash,
@@ -1291,15 +1325,13 @@ impl StreamAssembler {
         self.tip_block_height = block_height;
         self.committed = true;
         self.slots.retain(|id, _| id.slot > bank.slot);
-        self.skipped = None;
-        self.skipped_bytes = 0;
         self.usage = self.measured_usage()?;
         Ok(Some(result))
     }
     /// Transport calls this at a deadline/end-of-window. Absence of messages is
     /// never converted into a completion proof or an implicit skipped-slot proof.
     pub fn finish_window(&mut self) -> Result<()> {
-        if self.reanchor || !self.slots.is_empty() || self.skipped.is_some() {
+        if self.reanchor || !self.slots.is_empty() || !self.skipped.is_empty() {
             self.invalidate();
             return Err(err("STREAM_INCOMPLETE_WINDOW"));
         }
@@ -1334,6 +1366,11 @@ fn check_skip_binding(
     hash: Option<&str>,
     parent: Option<&ParentBank>,
 ) -> Result<()> {
+    if bank.slot == proof.parent.bank.slot
+        && (bank != &proof.parent.bank || hash.is_some_and(|h| h != proof.parent.blockhash))
+    {
+        return Err(err("STREAM_SKIP_CONFLICT"));
+    }
     if (bank.slot > proof.parent.bank.slot && bank.slot < proof.target.bank.slot)
         || (bank.slot == proof.target.bank.slot && bank != &proof.target.bank)
         || (bank == &proof.target.bank && hash.is_some_and(|h| h != proof.target.blockhash))
