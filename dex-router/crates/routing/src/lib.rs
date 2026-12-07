@@ -1,6 +1,11 @@
 mod bpt_wallets;
 pub mod exact_out;
 mod shared_vault;
+mod split_capacity;
+pub use split_capacity::{
+    bounded_split_capacity, SplitCapacityProbe, MAX_SPLIT_CAPACITY_CHECKS,
+    MAX_SPLIT_CAPACITY_ROUTES, MAX_SPLIT_PATHS,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -448,7 +453,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V31";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V32";
 pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
@@ -610,20 +615,47 @@ fn prioritize_split_capacity<T>(
             return Ok(());
         }
     }
+    let mut affordable = Vec::new();
     if max_input.is_some() {
         // A large or favorable-rate shard can spend too much of the input
         // budget to complete the order. Try cheap shards without changing
         // the capacity ordering unless they cover the target together.
-        let mut affordable: Vec<_> = candidates
+        affordable = candidates
             .iter()
             .filter_map(|candidate| probe(candidate).map(|(_, input)| (input, candidate)))
             .collect();
         affordable.sort_by_key(|(input, _)| *input);
-        let ordered = || affordable.iter().map(|(_, route)| *route);
-        let mut cover = disjoint_cover(&mut ordered(), false)?;
-        if cover.is_none() {
-            cover = disjoint_cover(&mut candidates.iter(), true)?;
+        if let Some(cover) = disjoint_cover(&mut affordable.iter().map(|(_, route)| *route), false)? {
+            candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+            return Ok(());
         }
+    }
+    if let Some(cover) = bounded_split_capacity(
+        candidates.iter().enumerate().filter_map(|(path, candidate)| {
+            probe(candidate).map(|(amount, input)| SplitCapacityProbe {
+                path,
+                amount,
+                input,
+                edges: edges(candidate),
+                first_only: false,
+            })
+        }),
+        target,
+        max_input,
+        cover_limit,
+        |id| pools.get(id),
+        &check_deadline,
+    )? {
+        let routes: BTreeSet<_> = cover
+            .into_iter()
+            .map(|(index, _)| edges(&candidates[index]).to_vec())
+            .collect();
+        candidates.sort_by_key(|candidate| !routes.contains(edges(candidate)));
+        return Ok(());
+    }
+    if max_input.is_some() {
+        let ordered = || affordable.iter().map(|(_, route)| *route);
+        let mut cover = disjoint_cover(&mut candidates.iter(), true)?;
         if cover.is_none() {
             cover = disjoint_cover(&mut ordered(), true)?;
         }
@@ -772,6 +804,44 @@ fn capacity_truncation_checks_combined_exact_out_input() {
     .unwrap();
     assert_eq!(probes[0].2[0].pool_id, "prefix");
     assert_eq!(probes[1].2[0].pool_id, "final");
+}
+
+#[test]
+fn capacity_truncation_can_pass_multiple_overlapping_leaders() {
+    let edge = |pool: &str| Edge {
+        pool_id: pool.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "buy".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let target: Amount = "100".parse().unwrap();
+    let shard: Amount = "50".parse().unwrap();
+    let leader: Amount = "70".parse().unwrap();
+    let cheap: Amount = "40".parse().unwrap();
+    for maximum in [None, Some(&target)] {
+        let mut probes = [
+            (&leader, &cheap, vec![edge("a"), edge("b"), edge("one")]),
+            (&leader, &cheap, vec![edge("a"), edge("b"), edge("two")]),
+            (&leader, &cheap, vec![edge("a"), edge("b"), edge("three")]),
+            (&shard, &shard, vec![edge("a")]),
+            (&shard, &shard, vec![edge("b")]),
+        ];
+        prioritize_split_capacity(
+            &mut probes,
+            &BTreeMap::new(),
+            (2, 2),
+            &target,
+            maximum,
+            |probe| Some((probe.0, probe.1)),
+            |probe| &probe.2,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(probes[0].2, [edge("a")]);
+        assert_eq!(probes[1].2, [edge("b")]);
+    }
 }
 
 fn retain_unique_ranked_routes<T>(

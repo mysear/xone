@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 与 ExactOut 在贪心保留候选无法凑足整单时，补查多条重叠路线同时退出后的独立拆单。候选裁剪和优化器生成拆单起点复用同一有界搜索，核对共享状态、总输入上限和必须先执行的路线，整单仍按原快照复算。新增多条领先路线阻塞可行组合的回归。报价策略更新为 `/151`，功能测试待统一执行。 [容量组合搜索](dex-router/crates/routing/src/split_capacity.rs) · [拆单复算入口](dex-router/crates/optimizer/src/search.rs)
+
 - EVM 在线追块用已观察到的链头及连续父链接续短重组。父链证明与原提交分支冲突时，先按完整观测登记原始证据，再复用已核验的区块身份，只补读到共同祖先所缺的部分。替换前后仍独立确认目标锚点。后续观测若无实际撤销，则保持原规范链 epoch 并重新资格校验。新增移动链头、已验证父链复用和空重组回归，功能测试待统一执行。 [父链取证](chain-parser-go/internal/service/live_tail.go) · [短重组](chain-parser-go/internal/service/reorg.go)
 
 - Solana ExactIn 和 ExactOut 正式报价在多腿候选排名前校验最小原子交易，使用同一快照复算并编码兑换与必需的计算预算指令。指令数或字节数超限的候选退出排名，优化器继续比较可行方案。交易准备发现建户使实际消息超限时，费用评分也拒绝该候选。报价策略更新为 `/150`，新增双向交易容量回归，功能测试待统一执行。 [候选准入](dex-router/crates/quote-api/src/preparation.rs) · [交易编码](dex-router/crates/execution-preparation/src/raydium_route.rs)

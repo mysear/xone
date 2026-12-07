@@ -17,7 +17,7 @@ use std::{
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{Edge, PathQuote};
 
-pub const MAX_SPLITS: usize = 8;
+pub const MAX_SPLITS: usize = xone_routing::MAX_SPLIT_PATHS;
 pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
 pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
 pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
@@ -290,7 +290,10 @@ pub(super) fn capacity_seeds<'a>(
     can_continue: impl Fn() -> bool + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
     std::iter::once_with(move || {
-        let probes = probes.take_while(move |_| can_continue());
+        let probes = probes.take_while({
+            let can_continue = can_continue.clone();
+            move |_| can_continue()
+        });
         let (complete, first) = greedy_capacity_seed(
             by_id, target, max_splits, input_limit, allow_shrunk_final, false, first_only, probes.clone(),
         );
@@ -312,6 +315,35 @@ pub(super) fn capacity_seeds<'a>(
             let reverse = shared.iter().rev().cloned().collect();
             [shared, reverse]
         });
+        let bounded_probes = probes.clone();
+        let bounded = std::iter::once_with(move || {
+            if complete || allow_shrunk_final {
+                return None;
+            }
+            xone_routing::bounded_split_capacity(
+                bounded_probes.map(|(path, amount, input, edges)| xone_routing::SplitCapacityProbe {
+                    path,
+                    amount,
+                    input,
+                    edges,
+                    first_only: first_only.get(path).copied().unwrap_or(false),
+                }),
+                target,
+                input_limit,
+                max_splits,
+                |id| by_id.get(id).copied(),
+                || {
+                    if can_continue() {
+                        Ok(())
+                    } else {
+                        Err(err(REFINEMENT_CUTOFF))
+                    }
+                },
+            )
+            .ok()
+            .flatten()
+        })
+        .flatten();
         // A shared seed that fails replay can be blocked by the first route's
         // state changes. Try replacing leading participants as well as reversing.
         let replacement = move |skip, allow_shared| {
@@ -333,6 +365,7 @@ pub(super) fn capacity_seeds<'a>(
             .then_some(first)
             .into_iter()
             .chain(skipped.into_iter().flat_map(move |skip| disjoint_replacement(skip, false)))
+            .chain(bounded)
             .chain(shared_orders.into_iter().flatten())
             .chain(shared_skipped.into_iter().flat_map(move |skip| replacement(skip, true)))
     })
@@ -428,6 +461,45 @@ fn capacity_seed_keeps_the_last_slot_for_a_shard_that_can_finish() {
     });
     let seed = capacity_seeds(&BTreeMap::new(), &target, 2, None, false, &[], probes, || true).next();
     assert_eq!(seed, Some(vec![(0, 4u32.into()), (3, 6u32.into())]));
+}
+
+#[test]
+fn capacity_seed_skips_multiple_conflicts_and_keeps_the_first_only_path_first() {
+    let edge = |pool: &str| Edge {
+        pool_id: pool.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "target".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let paths = [
+        vec![edge("a"), edge("b"), edge("one")],
+        vec![edge("a"), edge("b"), edge("two")],
+        vec![edge("a")],
+        vec![edge("b")],
+    ];
+    let target: Amount = "10".parse().unwrap();
+    let large: Amount = "7".parse().unwrap();
+    let half: Amount = "5".parse().unwrap();
+    let volumes = [&large, &large, &half, &half];
+    let probes = paths
+        .iter()
+        .zip(volumes)
+        .enumerate()
+        .map(|(index, (path, amount))| (index, amount, &half, path.as_slice()));
+    let seed = capacity_seeds(
+        &BTreeMap::new(),
+        &target,
+        2,
+        Some(&target),
+        false,
+        &[false, false, false, true],
+        probes,
+        || true,
+    )
+    .next();
+    assert_eq!(seed, Some(vec![(3, 5u32.into()), (2, 5u32.into())]));
 }
 
 pub(super) fn on_grid<'a>(
