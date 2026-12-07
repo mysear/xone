@@ -125,7 +125,7 @@ func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, req
 		if err = a.verifyReceiptWitnesses(ctx, block, receipts); err != nil {
 			return block, nil, err
 		}
-		if err = verifyCompleteV2ReceiptTransitions(ctx, a.Chain.Pools, receipts); err != nil {
+		if err = verifyReceiptPoolTransitions(ctx, a.Chain, receipts); err != nil {
 			return block, nil, err
 		}
 		return block, receipts, nil
@@ -300,9 +300,9 @@ func VerifyNativeBusinessCoverage(ctx context.Context, chain config.Chain, cover
 		for _, block := range coverage.Evidence.SAE.Window {
 			groups = append(groups, block.Receipts)
 		}
-		return verifyCompleteV2ReceiptTransitions(ctx, chain.Pools, groups...)
+		return verifyReceiptPoolTransitions(ctx, chain, groups...)
 	}
-	return verifyCompleteV2ReceiptTransitions(ctx, chain.Pools, coverage.CanonicalReceipts)
+	return verifyReceiptPoolTransitions(ctx, chain, coverage.CanonicalReceipts)
 }
 
 // RecheckQualifiedBlock is the final canonical check for normal Factory reads.

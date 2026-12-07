@@ -28,6 +28,86 @@ func abiInt(n int64) string {
 	return fmt.Sprintf("%064x", v)
 }
 
+func TestV3ReceiptReplayChecksIntermediateEventsBeforeFinalSnapshot(t *testing.T) {
+	id := "0x" + strings.Repeat("34", 20)
+	party := "0x" + strings.Repeat("0", 24) + strings.Repeat("21", 20)
+	start, _ := domain.SqrtRatioAtTick(0)
+	after := new(big.Int).Add(start, big.NewInt(1))
+	pool := domain.Pool{PoolID: id, Protocol: "uniswap-v3", V3: &domain.V3State{
+		SqrtPriceX96: domain.Amount(after.String()), Tick: 0, TickSpacing: 60, Liquidity: "80",
+	}}
+	chain := config.Chain{Key: "evm:1", Pools: []config.PoolConfig{{
+		ID: id, Protocol: "uniswap-v3", V3: &config.V3PoolConfig{
+			ExpectedFactory: "0x" + strings.Repeat("ab", 20), ExpectedCodeSHA256: strings.Repeat("12", 32),
+		},
+	}}}
+	position := func(topic, data string) Log {
+		return Log{Address: id, Topics: []string{topic, party, "0x" + abiInt(-60), "0x" + abiInt(60)}, Data: "0x" + data}
+	}
+	swap := func(amount0, amount1, liquidity int64) Log {
+		return Log{Address: id, Topics: []string{v3SwapTopic, party, party},
+			Data: "0x" + abiInt(amount0) + abiInt(amount1) + fmt.Sprintf("%064x", after) + abiInt(liquidity) + abiInt(0)}
+	}
+	valid := []Log{
+		{Address: id, Topics: []string{v3InitializeTopic}, Data: "0x" + fmt.Sprintf("%064x", start) + abiInt(0)},
+		position(v3MintTopic, party[2:]+abiInt(100)+abiInt(2)+abiInt(2)),
+		swap(-1, 2, 100),
+		position(v3BurnTopic, abiInt(20)+abiInt(1)+abiInt(1)),
+		swap(0, 1, 80),
+	}
+	verify := func(logs []Log) (error, error) {
+		receipts := []Receipt{{Logs: logs[:3]}, {Logs: logs[3:]}}
+		return verifyV3PriceEvents(t.Context(), qualifiedLogStream(receipts), []domain.Pool{pool}),
+			verifyReceiptPoolTransitions(t.Context(), chain, receipts)
+	}
+	if live, archived := verify(valid); live != nil || archived != nil {
+		t.Fatal(live, archived)
+	}
+	withOutputAtSamePrice := slices.Clone(valid)
+	withOutputAtSamePrice[4] = swap(-1, 2, 80)
+	if live, archived := verify(withOutputAtSamePrice); live == nil || live.Error() != "V3_SWAP_EVENT_OUTPUT_WITHOUT_PRICE_CHANGE" ||
+		archived == nil || archived.Error() != "V3_SWAP_EVENT_OUTPUT_WITHOUT_PRICE_CHANGE" {
+		t.Fatalf("output without price movement: live %v, archive %v", live, archived)
+	}
+	for _, test := range []struct {
+		name string
+		log  Log
+		want string
+	}{
+		{"wrong direction before valid tail", swap(2, -1, 100), "V3_SWAP_EVENT_PRICE_DIRECTION"},
+		{"impossible active liquidity before valid tail", swap(-1, 2, 101), "V3_SWAP_EVENT_ACTIVE_LIQUIDITY"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logs := slices.Clone(valid)
+			logs[2] = test.log
+			live, archived := verify(logs)
+			if live == nil || live.Error() != test.want || archived == nil || archived.Error() != test.want {
+				t.Fatalf("live %v, archive %v, want %s", live, archived, test.want)
+			}
+		})
+	}
+}
+
+func TestV3ReceiptReplayAllowsZeroAmountCrossingAtPriceBoundary(t *testing.T) {
+	id := "0x" + strings.Repeat("34", 20)
+	party := "0x" + strings.Repeat("0", 64)
+	price, _ := domain.SqrtRatioAtTick(60)
+	priceWord := fmt.Sprintf("%064x", price)
+	receipts := []Receipt{{Logs: []Log{
+		{Address: id, Topics: []string{v3InitializeTopic}, Data: "0x" + priceWord + abiInt(60)},
+		{Address: id, Topics: []string{v3MintTopic, party, "0x" + abiInt(0), "0x" + abiInt(60)},
+			Data: party + abiInt(15) + abiInt(0) + abiInt(1)},
+		{Address: id, Topics: []string{v3SwapTopic, party, party},
+			Data: "0x" + abiInt(0) + abiInt(0) + priceWord + abiInt(15) + abiInt(59)},
+	}}}
+	pool := domain.Pool{PoolID: id, Protocol: "uniswap-v3", V3: &domain.V3State{
+		SqrtPriceX96: domain.Amount(price.String()), Tick: 59, TickSpacing: 60, Liquidity: "15",
+	}}
+	if err := verifyV3PriceEvents(t.Context(), qualifiedLogStream(receipts), []domain.Pool{pool}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestV3TickBatchPreservesCallerAnchorOrderAndTail(t *testing.T) {
 	const pool = "pool-address"
 	const origin = "caller-address"

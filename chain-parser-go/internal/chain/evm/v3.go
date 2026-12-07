@@ -24,118 +24,186 @@ var (
 	v3BurnTopic       = crypto.Keccak256Hash([]byte("Burn(address,int24,int24,uint128,uint256,uint256)")).Hex()
 )
 
-// Initialize and Swap set price and tick. A later liquidity change can affect
-// active liquidity without changing either of these fields.
-func verifyV3PriceEvents(ctx context.Context, logs iter.Seq2[uint64, Log], pools []domain.Pool) error {
-	type priceState struct {
-		core  *domain.V3State
-		topic string
-	}
-	scope := make(map[string]priceState)
-	for _, pool := range pools {
-		state := priceState{core: pool.ConcentratedCore(), topic: v3SwapTopic}
-		if pool.PancakeBscLm != nil || pool.PancakeLm != nil || pool.Protocol == "pancake-v3" {
-			state.topic = pancakeV3SwapTopic
-		}
-		if state.core != nil {
-			scope[pool.PoolID] = state
-		}
-	}
+type v3ReceiptReplay struct {
+	topic     string
+	spacing   int32
+	price     *big.Int
+	tick      int32
+	liquidity *big.Int
+	// Once an event proves the pool was live, Initialize cannot appear again.
+	positionSeen bool
+}
+
+// Replay consecutive receipt events through the same path for live reads and
+// historical evidence. A pool becomes anchored at its first Initialize or Swap.
+func replayV3ReceiptEvents(ctx context.Context, logs iter.Seq2[uint64, Log], scope map[string]*v3ReceiptReplay) error {
 	if len(scope) == 0 {
 		return nil
 	}
-	type anchoredLog struct {
-		index uint64
-		log   Log
-	}
-	last := make(map[string]anchoredLog)
-	for index, log := range logs {
+	for _, log := range logs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		id := strings.ToLower(log.Address)
-		if state, ok := scope[id]; ok && len(log.Topics) > 0 &&
-			(strings.EqualFold(log.Topics[0], state.topic) || strings.EqualFold(log.Topics[0], v3InitializeTopic)) {
-			last[id] = anchoredLog{index, log}
+		state := scope[strings.ToLower(log.Address)]
+		if state == nil || len(log.Topics) == 0 {
+			continue
 		}
-	}
-	type liquidityReplay struct {
-		index uint64
-		value *big.Int
-	}
-	replays := make(map[string]liquidityReplay)
-	for id, anchor := range last {
-		log := anchor.log
-		state := scope[id]
-		size := 160
-		topics, priceOffset, tickOffset := 3, 64, 128
-		if state.topic == pancakeV3SwapTopic {
-			size = 224
-		}
-		if strings.EqualFold(log.Topics[0], v3InitializeTopic) {
-			size, topics, priceOffset, tickOffset = 64, 1, 0, 32
-		}
-		if len(log.Topics) != topics || !singletonHex(log.Data, size) {
-			return errors.New("V3_PRICE_EVENT_ABI")
-		}
-		raw, err := hex.DecodeString(log.Data[2:])
-		if err != nil {
-			return err
-		}
-		price, err := wordUint(raw[priceOffset:priceOffset+32], 160)
-		if err != nil {
-			return err
-		}
-		tick, err := wordInt(raw[tickOffset:tickOffset+32], 24)
-		if err != nil {
-			return err
-		}
-		if domain.Amount(price.String()) != state.core.SqrtPriceX96 || int32(tick.Int64()) != state.core.Tick {
-			return errors.New("V3_PRICE_EVENT_MISMATCH")
-		}
-		liquidity := new(big.Int)
-		if size != 64 {
-			liquidity, err = wordUint(raw[96:128], 128)
+		switch topic := strings.ToLower(log.Topics[0]); topic {
+		case v3InitializeTopic, state.topic:
+			if err := state.applyPrice(log, topic); err != nil {
+				return err
+			}
+		case v3MintTopic, v3BurnTopic:
+			mint := topic == v3MintTopic
+			bounds, raw, amount, err := decodeV3LiquidityWords(log, mint)
 			if err != nil {
 				return err
 			}
-		}
-		replays[id] = liquidityReplay{index: anchor.index, value: liquidity}
-	}
-	for index, log := range logs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		id := strings.ToLower(log.Address)
-		state, ok := scope[id]
-		if !ok || len(log.Topics) == 0 {
-			continue
-		}
-		topic := strings.ToLower(log.Topics[0])
-		if topic != v3MintTopic && topic != v3BurnTopic {
-			continue
-		}
-		mint := topic == v3MintTopic
-		bounds, _, amount, err := decodeV3LiquidityWords(log, mint)
-		if err != nil {
-			return err
-		}
-		spacing := state.core.TickSpacing
-		if spacing <= 0 || bounds[0]%spacing != 0 || bounds[1]%spacing != 0 {
-			return errors.New("V3_LIQUIDITY_EVENT_TICK_SPACING")
-		}
-		if replay, ok := replays[id]; ok && index > replay.index {
-			if err := applyV3LiquidityEvent(bounds, amount, mint, state.core.Tick, replay.value); err != nil {
-				return err
+			if !v3EventAddress(log.Topics[1]) || mint && hex.EncodeToString(raw[:12]) != strings.Repeat("0", 24) {
+				return errors.New("V3_LIQUIDITY_EVENT_ABI_ADDRESS")
+			}
+			if state.spacing > 0 && (bounds[0]%state.spacing != 0 || bounds[1]%state.spacing != 0) {
+				return errors.New("V3_LIQUIDITY_EVENT_TICK_SPACING")
+			}
+			state.positionSeen = true
+			if state.price != nil {
+				if err := applyV3LiquidityEvent(bounds, amount, mint, state.tick, state.liquidity); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	for id, replay := range replays {
-		if domain.Amount(replay.value.String()) != scope[id].core.Liquidity {
-			return errors.New("V3_ACTIVE_LIQUIDITY_MISMATCH")
+	return ctx.Err()
+}
+
+func v3EventAddress(topic string) bool {
+	return receiptHex(topic, 32) && topic[2:26] == strings.Repeat("0", 24)
+}
+
+func (s *v3ReceiptReplay) applyPrice(log Log, topic string) error {
+	initialize := topic == v3InitializeTopic
+	size, topics, priceOffset, tickOffset := 160, 3, 64, 128
+	if initialize {
+		size, topics, priceOffset, tickOffset = 64, 1, 0, 32
+	} else if topic == pancakeV3SwapTopic {
+		size = 224
+	}
+	if len(log.Topics) != topics || !receiptHex(log.Data, size) {
+		return errors.New("V3_PRICE_EVENT_ABI")
+	}
+	if !initialize && (!v3EventAddress(log.Topics[1]) || !v3EventAddress(log.Topics[2])) {
+		return errors.New("V3_SWAP_EVENT_ABI_ADDRESS")
+	}
+	raw, err := hex.DecodeString(log.Data[2:])
+	if err != nil {
+		return err
+	}
+	price, err := wordUint(raw[priceOffset:priceOffset+32], 160)
+	if err != nil {
+		return err
+	}
+	tickValue, err := wordInt(raw[tickOffset:tickOffset+32], 24)
+	if err != nil {
+		return err
+	}
+	tick := int32(tickValue.Int64())
+	if err := domain.ValidateV3PriceTick(price, tick); err != nil {
+		return err
+	}
+	liquidity := new(big.Int)
+	if initialize {
+		upper, _ := domain.SqrtRatioAtTick(tick + 1)
+		if s.price != nil || s.positionSeen || price.Cmp(upper) == 0 {
+			return errors.New("V3_INITIALIZE_EVENT_SEQUENCE")
+		}
+	} else {
+		amounts, err := decodeSwapAmounts(raw, topic)
+		if err != nil {
+			return err
+		}
+		liquidity, err = wordUint(raw[96:128], 128)
+		if err != nil {
+			return err
+		}
+		if s.price != nil {
+			direction := price.Cmp(s.price)
+			if direction == 0 {
+				if amounts[2] != "0" || amounts[3] != "0" {
+					return errors.New("V3_SWAP_EVENT_OUTPUT_WITHOUT_PRICE_CHANGE")
+				}
+				direction = int(tick - s.tick)
+			}
+			if direction < 0 && (amounts[1] != "0" || amounts[2] != "0") ||
+				direction > 0 && (amounts[0] != "0" || amounts[3] != "0") {
+				return errors.New("V3_SWAP_EVENT_PRICE_DIRECTION")
+			}
+			if sameV3TickBucket(s.tick, tick, s.spacing) && liquidity.Cmp(s.liquidity) != 0 {
+				return errors.New("V3_SWAP_EVENT_ACTIVE_LIQUIDITY")
+			}
 		}
 	}
+	s.price, s.tick, s.liquidity = price, tick, liquidity
 	return nil
+}
+
+func sameV3TickBucket(before, after, spacing int32) bool {
+	if spacing <= 0 {
+		return before == after
+	}
+	bucket := func(tick int32) int32 {
+		if tick%spacing < 0 {
+			return tick/spacing - 1
+		}
+		return tick / spacing
+	}
+	return bucket(before) == bucket(after)
+}
+
+func verifyV3PriceEvents(ctx context.Context, logs iter.Seq2[uint64, Log], pools []domain.Pool) error {
+	scope := make(map[string]*v3ReceiptReplay)
+	for _, pool := range pools {
+		core := pool.ConcentratedCore()
+		if core == nil {
+			continue
+		}
+		topic := v3SwapTopic
+		if pool.PancakeBscLm != nil || pool.PancakeLm != nil || pool.Protocol == "pancake-v3" {
+			topic = pancakeV3SwapTopic
+		}
+		scope[pool.PoolID] = &v3ReceiptReplay{topic: topic, spacing: core.TickSpacing}
+	}
+	if err := replayV3ReceiptEvents(ctx, logs, scope); err != nil {
+		return err
+	}
+	for _, pool := range pools {
+		if state := scope[pool.PoolID]; state != nil && state.price != nil {
+			core := pool.ConcentratedCore()
+			if state.price.Cmp(core.SqrtPriceX96.Big()) != 0 || state.tick != core.Tick {
+				return errors.New("V3_PRICE_EVENT_MISMATCH")
+			}
+			if state.liquidity.Cmp(core.Liquidity.Big()) != 0 {
+				return errors.New("V3_ACTIVE_LIQUIDITY_MISMATCH")
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func verifyReceiptPoolTransitions(ctx context.Context, chain config.Chain, groups ...[]Receipt) error {
+	if err := verifyCompleteV2ReceiptTransitions(ctx, chain.Pools, groups...); err != nil {
+		return err
+	}
+	scope := make(map[string]*v3ReceiptReplay)
+	for _, pool := range chain.Pools {
+		topic := v3SwapTopic
+		if pancakeV3FactPool(pool) {
+			topic = pancakeV3SwapTopic
+		} else if !uniswapV3FactPool(pool) && !slipstreamFactPool(chain.Key, pool) {
+			continue
+		}
+		scope[strings.ToLower(pool.ID)] = &v3ReceiptReplay{topic: topic}
+	}
+	return replayV3ReceiptEvents(ctx, qualifiedLogStream(groups...), scope)
 }
 
 func decodeV3LiquidityWords(log Log, mint bool) ([2]int32, []byte, *big.Int, error) {
