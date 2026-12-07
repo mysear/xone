@@ -1,4 +1,6 @@
-use super::{err, json, quantity_u64, rpc, verify_execution_header, Api, Result, Value};
+use super::{
+    err, json, quantity_u64, rpc, verify_bor_header, verify_execution_header, Api, Result, Value,
+};
 use std::collections::BTreeMap;
 use xone_simulation::evm_fixture::FixtureState;
 
@@ -50,7 +52,11 @@ pub(super) async fn verify(
         if header["hash"] != hash || quantity_u64(&header["number"])? != height {
             return Err(mismatch());
         }
-        verify_execution_header(&header, super::header_fork(&header))?;
+        if chain == "evm:137" {
+            verify_bor_header(&header)?;
+        } else {
+            verify_execution_header(&header, super::header_fork(&header))?;
+        }
         hash = header["parentHash"]
             .as_str()
             .ok_or_else(mismatch)?

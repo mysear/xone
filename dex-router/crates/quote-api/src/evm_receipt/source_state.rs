@@ -1,6 +1,6 @@
 use super::{
     err, header_fork, json, keccak256, quantity, quantity_u64, receipt_bytes, receipt_hex, rpc,
-    verify_execution_header, Api, Result, Value,
+    verify_bor_header, verify_execution_header, Api, Result, Value,
 };
 use alloy_primitives::{Bytes, B256, U256};
 use alloy_trie::{proof::verify_proof, Nibbles, TrieAccount};
@@ -141,20 +141,38 @@ async fn account_proof_at(
     Ok((proved, proof))
 }
 
-/// Verifies the provided account image against the observed source header.
-/// The H+1 environment, provider independence and consensus stay outside
-/// this observation.
+/// Verifies account state against the observed source header and checks the
+/// header hash and fixture ancestry on Polygon Bor.
 pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
     let anchor = &fixture.state_anchor;
     let chain = &anchor.chain_key;
     let height = format!("0x{:x}", anchor.block_number);
-    let source = rpc(api, chain, "eth_getBlockByNumber", json!([height, false])).await?;
-    if source["hash"] != anchor.block_hash
+    let (chain_id, genesis, source) = tokio::try_join!(
+        rpc(api, chain, "eth_chainId", json!([])),
+        rpc(api, chain, "eth_getBlockByNumber", json!(["0x0", false])),
+        rpc(api, chain, "eth_getBlockByNumber", json!([height, false])),
+    )?;
+    let observed_chain = quantity_u64(&chain_id)?;
+    if format!("evm:{observed_chain}") != *chain
+        || observed_chain != fixture.execution_environment.chain_id
+        || genesis["number"] != "0x0"
+        || genesis["hash"] != anchor.genesis_hash
+        || source["hash"] != anchor.block_hash
         || source["parentHash"] != anchor.parent_hash
         || quantity_u64(&source["number"])? != anchor.block_number
         || quantity_u64(&source["timestamp"])? != anchor.timestamp
     {
         return Err(mismatch());
+    }
+    if let Some(base_fee) = &anchor.base_fee_per_gas {
+        if &quantity(&source["baseFeePerGas"])? != base_fee {
+            return Err(mismatch());
+        }
+    }
+    let header_hash_verified = chain == "evm:137";
+    if header_hash_verified {
+        verify_bor_header(&source)?;
+        super::ancestors::verify(api, chain, fixture, &source).await?;
     }
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
     if let Some(captured_root) = &anchor.state_root {
@@ -189,7 +207,9 @@ pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -
         return Err(err("EVM_NODE_RECEIPT_REORGED"));
     }
     Ok(json!({
-        "scope":"FIXTURE_ACCOUNTS_AND_STORAGE","authority":"RPC_OBSERVED_HEADER_STATE_ROOT",
+        "scope":"FIXTURE_ACCOUNTS_AND_STORAGE",
+        "authority": if header_hash_verified { "HASH_VERIFIED_HEADER_STATE_ROOT" } else { "RPC_OBSERVED_HEADER_STATE_ROOT" },
+        "headerHashVerified":header_hash_verified,
         "blockHash":anchor.block_hash,"stateRoot":source["stateRoot"],
         "accounts":fixture.accounts.len(),"storageSlots":slots,
     }))

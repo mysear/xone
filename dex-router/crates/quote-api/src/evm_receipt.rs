@@ -51,46 +51,77 @@ fn parse_withdrawals(block: &Value) -> Result<Vec<Withdrawal>> {
     Ok(withdrawals)
 }
 
+const EXECUTION_HEADER_FIELDS: [(&str, Option<usize>); 15] = [
+    ("parentHash", Some(32)),
+    ("sha3Uncles", Some(32)),
+    ("miner", Some(20)),
+    ("stateRoot", Some(32)),
+    ("transactionsRoot", Some(32)),
+    ("receiptsRoot", Some(32)),
+    ("logsBloom", Some(256)),
+    ("difficulty", None),
+    ("number", None),
+    ("gasLimit", None),
+    ("gasUsed", None),
+    ("timestamp", None),
+    ("extraData", Some(0)),
+    ("mixHash", Some(32)),
+    ("nonce", Some(8)),
+];
+
+const EXECUTION_HEADER_TAIL: [(&str, Option<usize>); 6] = [
+    ("baseFeePerGas", None),
+    ("withdrawalsRoot", Some(32)),
+    ("blobGasUsed", None),
+    ("excessBlobGas", None),
+    ("parentBeaconBlockRoot", Some(32)),
+    ("requestsHash", Some(32)),
+];
+
 fn verify_execution_header(block: &Value, fork: &str) -> Result<()> {
+    let tail_len = match fork {
+        "london" => 1,
+        "shanghai" => 2,
+        "cancun" => 5,
+        _ => return Err(err("EVM_NODE_RECEIPT_MISMATCH")),
+    };
+    verify_header_hash(block, tail_len, tail_len, Some(32))
+}
+
+fn verify_bor_header(block: &Value) -> Result<()> {
+    // Bor uses the execution header RLP with longer validator and seal data.
+    // A missing optional entry before a later one is encoded as empty RLP.
+    let tail_len = EXECUTION_HEADER_TAIL
+        .iter()
+        .rposition(|(field, _)| !block[*field].is_null())
+        .map_or(0, |last| last + 1);
+    verify_header_hash(block, tail_len, 0, None)
+}
+
+fn verify_header_hash(
+    block: &Value,
+    tail_len: usize,
+    required_tail: usize,
+    extra_data_limit: Option<usize>,
+) -> Result<()> {
     let bad = || err("EVM_NODE_RECEIPT_MISMATCH");
-    let mut fields = vec![
-        ("parentHash", Some(32)),
-        ("sha3Uncles", Some(32)),
-        ("miner", Some(20)),
-        ("stateRoot", Some(32)),
-        ("transactionsRoot", Some(32)),
-        ("receiptsRoot", Some(32)),
-        ("logsBloom", Some(256)),
-        ("difficulty", None),
-        ("number", None),
-        ("gasLimit", None),
-        ("gasUsed", None),
-        ("timestamp", None),
-        ("extraData", Some(0)),
-        ("mixHash", Some(32)),
-        ("nonce", Some(8)),
-        ("baseFeePerGas", None),
-    ];
-    match fork {
-        "london" => {}
-        "shanghai" => fields.push(("withdrawalsRoot", Some(32))),
-        "cancun" => fields.extend([
-            ("withdrawalsRoot", Some(32)),
-            ("blobGasUsed", None),
-            ("excessBlobGas", None),
-            ("parentBeaconBlockRoot", Some(32)),
-        ]),
-        _ => return Err(bad()),
-    }
     let mut payload = Vec::new();
-    for (field, length) in fields {
+    for (index, &(field, length)) in EXECUTION_HEADER_FIELDS
+        .iter()
+        .chain(&EXECUTION_HEADER_TAIL[..tail_len])
+        .enumerate()
+    {
+        if index >= EXECUTION_HEADER_FIELDS.len() + required_tail && block[field].is_null() {
+            (&[] as &[u8]).encode(&mut payload);
+            continue;
+        }
         let bytes = if let Some(length) = length {
             let value = block[field]
                 .as_str()
                 .and_then(|value| value.strip_prefix("0x"))
                 .filter(|value| {
                     if length == 0 {
-                        value.len() <= 64
+                        extra_data_limit.is_none_or(|limit| value.len() / 2 <= limit)
                     } else {
                         value.len() == length * 2
                     }
