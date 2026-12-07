@@ -698,6 +698,9 @@ impl State {
         let id = hash(&(&self.dataset, self.canonical_revision, from, to))?;
         let mut tail = HistoryJob::pending(id.clone(), from, to, job.bound_head.clone());
         tail.page_slots = job.page_slots;
+        // A preferred source was verified for this readable suffix. The
+        // deferred hint belongs to the original cursor and stays there.
+        tail.preferred_rpc_source_fingerprint = job.preferred_rpc_source_fingerprint.clone();
         if self.jobs.len() >= limits.max_jobs {
             let Some(completed) = self
                 .jobs
