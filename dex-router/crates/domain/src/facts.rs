@@ -1,6 +1,6 @@
 use crate::{err, wire, Amount, BlockRef, Pool, Result, Snapshot};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Pool {
     pub fn concentrated_core(&self) -> Option<&crate::v3::V3State> {
@@ -233,6 +233,7 @@ impl FactBatch {
                 }
             }
             let mut indices = BTreeSet::new();
+            let mut trident_tip_reserves = BTreeMap::new();
             for (index, event) in b.liquidity.iter().enumerate() {
                 let id = format!(
                     "{}/{}/{}/{}",
@@ -334,6 +335,17 @@ impl FactBatch {
                 }
                 event.amount0.to_be_bytes()?;
                 event.amount1.to_be_bytes()?;
+                if &b.block == tip && trident_event && event.kind == "SYNC" {
+                    let state = pool.trident_constant_product.as_ref().expect("checked pool scope");
+                    trident_tip_reserves.insert(&event.pool_id, (event, state));
+                }
+            }
+            for (event, state) in trident_tip_reserves.into_values() {
+                if event.amount0 != state.tokens[0].reserve_shares
+                    || event.amount1 != state.tokens[1].reserve_shares
+                {
+                    return Err(err("TRIDENT_SYNC_RESERVE_MISMATCH"));
+                }
             }
             for (j, s) in b.swaps.iter().enumerate() {
                 let id = format!(
