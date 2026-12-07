@@ -63,6 +63,7 @@ func validateTridentDependencies(pools []Pool) error {
 		code           string
 	}
 	vaults := map[vaultKey]vaultIdentity{}
+	contractCodes := map[[3]string]string{}
 	tokenIdentities := map[[3]string]tokenIdentity{}
 	tokens := map[tokenKey]tokenObservation{}
 	remaining := map[tokenKey]*big.Int{}
@@ -71,12 +72,27 @@ func validateTridentDependencies(pools []Pool) error {
 		if state == nil {
 			continue
 		}
+		checkCode := func(address, digest string) bool {
+			key := [3]string{pool.ChainKey, state.BlockHash, address}
+			if old, ok := contractCodes[key]; ok && old != digest {
+				return false
+			}
+			contractCodes[key] = digest
+			return true
+		}
 		vault := vaultKey{pool.ChainKey, state.BentoBox.Address}
 		identity := vaultIdentity{state.BentoBox.CodeSHA256, state.BlockHash, state.TimestampMS}
 		if old, ok := vaults[vault]; ok && old != identity {
 			return errors.New("TRIDENT_BENTO_DEPENDENCY")
 		}
 		vaults[vault] = identity
+		for _, contract := range [...]TridentContractIdentity{
+			state.Factory, state.MasterDeployer, state.BentoBox, {pool.PoolID, state.PoolCodeSHA256},
+		} {
+			if !checkCode(contract.Address, contract.CodeSHA256) {
+				return errors.New("TRIDENT_CODE_DEPENDENCY")
+			}
+		}
 		for i, mint := range [2]string{pool.Token0, pool.Token1} {
 			token := state.Tokens[i]
 			key := tokenKey{vault, mint}
@@ -89,6 +105,10 @@ func validateTridentDependencies(pools []Pool) error {
 				return errors.New("TRIDENT_BENTO_TOKEN_DEPENDENCY")
 			}
 			tokenIdentities[identityKey] = identity
+			if !checkCode(mint, token.TokenCodeSHA256) || token.Implementation != nil &&
+				!checkCode(token.Implementation.Address, token.Implementation.CodeSHA256) {
+				return errors.New("TRIDENT_CODE_DEPENDENCY")
+			}
 			observation := tokenObservation{base: token.Base, elastic: token.Elastic, liquid: token.LiquidBalance}
 			if old, ok := tokens[key]; ok && old != observation {
 				return errors.New("TRIDENT_BENTO_TOKEN_DEPENDENCY")
