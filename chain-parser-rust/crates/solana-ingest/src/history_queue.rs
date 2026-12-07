@@ -1409,7 +1409,7 @@ impl HistoryQueue {
         }
         HistoryBacklog {
             epoch: state.epoch.clone(),
-            repair_active: self.registration.enabled && state.enabled && !state.paused
+            repair_active: self.registration.enabled && state.enabled && !state.paused && !state.revoked
                 && !state.quota_blocked(&self.registration.limits),
             jobs: state.jobs.len(),
             job_limit: self.registration.limits.max_jobs,
