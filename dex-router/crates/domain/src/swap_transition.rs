@@ -6,7 +6,7 @@ use num_traits::Zero;
 use crate::{
     err,
     facts::{ConcentratedSwapState, FactBatch, LiquidityFact},
-    v3::{parse_liquidity_net, V3State},
+    v3::{parse_liquidity_net, V3State, MAX_TICK, MIN_TICK},
     Pool, Result,
 };
 
@@ -33,6 +33,20 @@ impl<'a> SwapReplay<'a> {
             net: BTreeMap::new(),
             tick: parent.tick,
             liquidity: BigInt::from(parent.liquidity.0.clone()),
+        }
+    }
+
+    fn initialized(spacing: i32, tick: i32) -> Self {
+        let first = MIN_TICK.div_euclid(spacing).div_euclid(256) * 256;
+        let end = (MAX_TICK.div_euclid(spacing).div_euclid(256) + 1) * 256;
+        Self {
+            parent: None,
+            spacing,
+            first,
+            width: (end - first) as usize,
+            net: BTreeMap::new(),
+            tick,
+            liquidity: BigInt::zero(),
         }
     }
 
@@ -128,9 +142,8 @@ fn apply_position(
 }
 
 impl FactBatch {
-    /// Check each V3-style swap against the parent bitmap plus all preceding
-    /// position facts in canonical log order.
-    pub fn validate_swap_crossings(&self, parent: &[Pool]) -> Result<()> {
+    /// Replay swaps from the parent bitmap or the pool's Initialize event.
+    pub fn validate_swap_crossings<'a>(&self, parent: &'a [Pool], child: &'a [Pool]) -> Result<()> {
         let selected = self
             .blocks
             .iter()
@@ -141,9 +154,19 @@ impl FactBatch {
         if selected.is_empty() {
             return Ok(());
         }
+        let mut opening_ids = self
+            .blocks
+            .iter()
+            .flat_map(|block| &block.liquidity)
+            .filter(|event| {
+                event.initialization.is_some() && selected.contains(event.pool_id.as_str())
+            })
+            .map(|event| event.pool_id.as_str())
+            .collect::<BTreeSet<_>>();
         let mut replays = BTreeMap::new();
         for pool in parent {
             let id = pool.pool_id.as_str();
+            opening_ids.remove(id);
             if selected.contains(id) {
                 if let Some(core) = pool
                     .concentrated_core()
@@ -153,12 +176,30 @@ impl FactBatch {
                 }
             }
         }
+        let new_pools = if opening_ids.is_empty() { &[] } else { child };
+        let mut openings = new_pools
+            .iter()
+            .filter(|pool| opening_ids.contains(pool.pool_id.as_str()))
+            .filter_map(|pool| {
+                let spacing = pool.concentrated_core()?.tick_spacing;
+                (spacing > 0).then_some((pool.pool_id.as_str(), spacing))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut apply_event = |replays: &mut BTreeMap<&'a str, SwapReplay<'a>>,
+                               event: &LiquidityFact| {
+            if let Some(init) = &event.initialization {
+                if let Some((id, spacing)) = openings.remove_entry(event.pool_id.as_str()) {
+                    replays.insert(id, SwapReplay::initialized(spacing, init.tick));
+                }
+            }
+            apply_position(replays, event)
+        };
         for block in &self.blocks {
             let mut positions = block.liquidity.iter().peekable();
             for swap in &block.swaps {
                 while let Some(event) = positions.next_if(|event| event.log_index < swap.log_index)
                 {
-                    apply_position(&mut replays, event)?;
+                    apply_event(&mut replays, event)?;
                 }
                 if let Some(state) = &swap.concentrated {
                     if let Some(replay) = replays.get_mut(swap.pool_id.as_str()) {
@@ -169,7 +210,7 @@ impl FactBatch {
                 }
             }
             for event in positions {
-                apply_position(&mut replays, event)?;
+                apply_event(&mut replays, event)?;
             }
         }
         Ok(())

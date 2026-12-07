@@ -22,7 +22,7 @@ func TestV3SameBucketSwapBindsParentPriceFeeAndAmounts(t *testing.T) {
 	swap := domain.SwapFact{PoolID: "pool", Amount0In: "0", Amount1In: "1028", Amount0Out: "1023", Amount1Out: "0",
 		Concentrated: &domain.ConcentratedSwapState{Tick: 19, Liquidity: "1048576", SqrtPriceX96: domain.Amount(end.String())}}
 	verify := func(fact domain.SwapFact) error {
-		return validateSwapCrossings(parent, []domain.FactBlock{{Swaps: []domain.SwapFact{fact}}})
+		return validateSwapCrossings(parent, domain.Snapshot{}, []domain.FactBlock{{Swaps: []domain.SwapFact{fact}}})
 	}
 	if err := verify(swap); err != nil {
 		t.Fatalf("parent-priced swap: %v", err)
@@ -62,13 +62,13 @@ func TestV3PositionAmountsWithoutSwap(t *testing.T) {
 					TickLower: tc.lower, TickUpper: tc.upper, Liquidity: tc.liquidity,
 				},
 			}}}}
-			if err := validateSwapCrossings(parent, blocks); err != nil {
+			if err := validateSwapCrossings(parent, domain.Snapshot{}, blocks); err != nil {
 				t.Fatal(err)
 			}
 			wrong := tc.amount1.Big()
 			wrong.Add(wrong, big.NewInt(1))
 			blocks[0].Liquidity[0].Amount1 = domain.Amount(wrong.String())
-			if err := validateSwapCrossings(parent, blocks); err != errV3PositionAmount {
+			if err := validateSwapCrossings(parent, domain.Snapshot{}, blocks); err != errV3PositionAmount {
 				t.Fatalf("wrong position amount: %v", err)
 			}
 		})
@@ -116,7 +116,7 @@ func TestV3CoveredCrossingReplaysUniswapSDKAmounts(t *testing.T) {
 				swap.Amount0In, swap.Amount1In, swap.Amount0Out, swap.Amount1Out = vector.Expected.Consumed, "0", "0", vector.Expected.Output
 			}
 			verify := func() error {
-				return validateSwapCrossings(parent, []domain.FactBlock{{Swaps: []domain.SwapFact{swap}}})
+				return validateSwapCrossings(parent, domain.Snapshot{}, []domain.FactBlock{{Swaps: []domain.SwapFact{swap}}})
 			}
 			if err := verify(); err != nil {
 				t.Fatal(err)
@@ -135,6 +135,45 @@ func TestV3CoveredCrossingReplaysUniswapSDKAmounts(t *testing.T) {
 	}
 	if len(wanted) != 0 {
 		t.Fatalf("missing SDK vectors: %v", wanted)
+	}
+}
+
+func TestV3NewPoolReplaysFirstSwapFromEmptyBitmap(t *testing.T) {
+	end := &domain.ConcentratedSwapState{Tick: -158, SqrtPriceX96: "78606812584852057823864134119", Liquidity: "1000000000"}
+	child := domain.Snapshot{Pools: []domain.Pool{{
+		PoolID: "pool", Protocol: "uniswap-v3", TokenBehavior: "standard", FeeNumerator: 3000, FeeDenominator: 1_000_000,
+		V3: &domain.V3State{Tick: end.Tick, TickSpacing: 60, SqrtPriceX96: end.SqrtPriceX96, Liquidity: end.Liquidity},
+	}}}
+	initialize := domain.LiquidityFact{PoolID: "pool", Kind: "INITIALIZE",
+		Initialization: &domain.ConcentratedSwapState{Tick: 0, SqrtPriceX96: "79228162514264337593543950336", Liquidity: "0"}}
+	mint := func(index uint64, bound int32, liquidity, amount domain.Amount) domain.LiquidityFact {
+		return domain.LiquidityFact{PoolID: "pool", Kind: "MINT", LogIndex: index, Amount0: amount, Amount1: amount,
+			Concentrated: &domain.ConcentratedLiquidityChange{TickLower: -bound, TickUpper: bound, Liquidity: liquidity}}
+	}
+	// The first swap is case-0-true-20000000 in v3-quotes.json. The
+	// child contributes only metadata. The two Mint logs provide its ticks.
+	blocks := []domain.FactBlock{{
+		Liquidity: []domain.LiquidityFact{initialize, mint(1, 600, "1000000000", "29553011"), mint(2, 120, "2000000000", "11963476")},
+		Swaps: []domain.SwapFact{{PoolID: "pool", LogIndex: 3, Concentrated: end,
+			Amount0In: "20000000", Amount1In: "0", Amount0Out: "0", Amount1Out: "19806013"}},
+	}}
+	verify := func() error { return validateLiquidityTransition(domain.Snapshot{}, child, blocks, "") }
+	if err := verify(); err != nil {
+		t.Fatal(err)
+	}
+	blocks[0].Liquidity[1].Amount0 = "29553010"
+	if err := verify(); err != errV3PositionAmount {
+		t.Fatalf("wrong first mint: %v", err)
+	}
+	blocks[0].Liquidity[1].Amount0 = "29553011"
+	blocks[0].Swaps[0].Amount1Out = "19806014"
+	if err := verify(); err != errV3StepAmount {
+		t.Fatalf("wrong first swap: %v", err)
+	}
+	blocks[0].Swaps[0].Amount1Out = "19806013"
+	end.Liquidity = "1000000001"
+	if err := verify(); err == nil || err.Error() != "V3_SWAP_CROSSING_LIQUIDITY_MISMATCH" {
+		t.Fatalf("wrong first crossing liquidity: %v", err)
 	}
 }
 

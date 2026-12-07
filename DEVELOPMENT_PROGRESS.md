@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 提交端与 Rust 报价副本从新池的 Initialize 日志建立价格和空位图，按顺序应用随后的仓位与成交。集中流动性跨 tick 时校验活跃流动性，静态费 Uniswap V3、Pancake V3 继续复算原始代币金额。只用子块池的协议和配置确定复算规则，初始仓位来自回执。新增首笔跨 tick 成交及金额和流动性篡改回归，功能测试待统一执行。 [Go 回放](chain-parser-go/internal/reducer/swap_transition.go) · [Rust 金额回放](dex-router/crates/protocol-math/src/v3/receipt.rs)
+
 - ExactOut 候选筛选与优化器统一使用 Curve StableSwap NG 外部状态的执行顺序约束。容量保留和两路组合比较都只允许一条依赖外部费率、ERC-4626 或 rebasing 状态的路线占用首位，避免候选上限淘汰可完成整单的路线。优化器仍将该路线安排在第一腿并复算成交金额。新增候选截断与两路替换回归，报价策略更新为 `/174`，功能测试待统一执行。 [ExactOut 搜索](dex-router/crates/routing/src/exact_out.rs) · [容量筛选](dex-router/crates/routing/src/lib.rs)
 
 - Go 提交端和 Rust 报价副本使用父块价格及前序 Swap 的结束价格，复算静态费 Uniswap V3、Pancake V3 的 Mint 与 Burn 原始代币金额。覆盖无 Swap 区块、价格在仓位区间内外、Mint 向上取整、Burn 向下取整和零流动性 Burn。历史 Swap 缺少结束状态时暂停该池后续回执复算。新增金额篡改与取整回归，功能测试待统一执行。 [Go 复算](chain-parser-go/internal/reducer/v3_amount_transition.go) · [Rust 复算](dex-router/crates/protocol-math/src/v3/receipt.rs)

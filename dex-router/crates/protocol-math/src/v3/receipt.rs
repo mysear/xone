@@ -14,13 +14,15 @@ use xone_domain::{
 use super::{
     amount0_delta, amount1_delta, ceil_div, cross_liquidity, next_price, next_price_from_output,
     next_tick_from_bitmap, parse_liquidity_net, sqrt_ratio_at_tick, supports_exact_out, V3State,
+    MAX_TICK, MIN_TICK,
 };
 
 const STEP_AMOUNT_MISMATCH: &str = "V3_SWAP_STEP_AMOUNT_MISMATCH";
 const POSITION_AMOUNT_MISMATCH: &str = "V3_POSITION_AMOUNT_MISMATCH";
 
 struct Replay<'a> {
-    parent: &'a V3State,
+    parent: Option<&'a V3State>,
+    spacing: i32,
     words: BTreeMap<i32, BigUint>,
     ticks: BTreeMap<i32, (BigInt, BigInt)>,
     price: BigUint,
@@ -29,10 +31,30 @@ struct Replay<'a> {
     fee_complement: BigUint,
 }
 
-/// Check normalized swap and position amounts against the established parent
-/// in receipt order. Unsupported fee policies and missing bitmap coverage
-/// retain the ordinary state validation performed by the replica.
-pub fn validate_receipt_amounts(parent: &[Pool], facts: &FactBatch) -> Result<()> {
+fn receipt_core(pool: &Pool) -> Option<&V3State> {
+    pool.v3.as_ref().filter(|state| {
+        supports_exact_out(&pool.protocol)
+            && pool.token_behavior == "standard"
+            && pool.fee_denominator == 1_000_000
+            && pool.fee_numerator < 1_000_000
+            && state.tick_spacing > 0
+    })
+}
+
+/// Check normalized swap and position amounts in receipt order from either
+/// the established parent or an Initialize event with an empty bitmap.
+pub fn validate_receipt_amounts<'a>(
+    parent: &'a [Pool],
+    child: &'a [Pool],
+    facts: &FactBatch,
+) -> Result<()> {
+    let mut opening_ids = facts
+        .blocks
+        .iter()
+        .flat_map(|block| &block.liquidity)
+        .filter(|event| event.initialization.is_some())
+        .map(|event| event.pool_id.as_str())
+        .collect::<BTreeSet<_>>();
     let selected = facts
         .blocks
         .iter()
@@ -47,38 +69,65 @@ pub fn validate_receipt_amounts(parent: &[Pool], facts: &FactBatch) -> Result<()
                 .map(|event| event.pool_id.as_str())
         }))
         .collect::<BTreeSet<_>>();
+    if selected.is_empty() && opening_ids.is_empty() {
+        return Ok(());
+    }
     let mut replays = parent
         .iter()
         .filter_map(|pool| {
             let id = pool.pool_id.as_str();
-            let state = pool.v3.as_ref()?;
-            (selected.contains(id)
-                && supports_exact_out(&pool.protocol)
-                && pool.token_behavior == "standard"
-                && pool.fee_denominator == 1_000_000
-                && pool.fee_numerator < 1_000_000
-                && state.tick_spacing > 0)
-                .then(|| {
-                    (
-                        id,
-                        Replay {
-                            parent: state,
-                            words: BTreeMap::new(),
-                            ticks: BTreeMap::new(),
-                            price: state.sqrt_price_x96.0.clone(),
-                            tick: state.tick,
-                            liquidity: state.liquidity.0.clone(),
-                            fee_complement: BigUint::from(1_000_000u64 - pool.fee_numerator),
-                        },
-                    )
-                })
+            opening_ids.remove(id);
+            let state = receipt_core(pool)?;
+            selected.contains(id).then(|| {
+                (
+                    id,
+                    Replay {
+                        parent: Some(state),
+                        spacing: state.tick_spacing,
+                        words: BTreeMap::new(),
+                        ticks: BTreeMap::new(),
+                        price: state.sqrt_price_x96.0.clone(),
+                        tick: state.tick,
+                        liquidity: state.liquidity.0.clone(),
+                        fee_complement: BigUint::from(1_000_000u64 - pool.fee_numerator),
+                    },
+                )
+            })
         })
         .collect::<BTreeMap<_, _>>();
-    if replays.is_empty() {
+    let new_pools = if opening_ids.is_empty() { &[] } else { child };
+    let mut openings = new_pools
+        .iter()
+        .filter(|pool| opening_ids.contains(pool.pool_id.as_str()))
+        .filter_map(|pool| {
+            Some((
+                pool.pool_id.as_str(),
+                (receipt_core(pool)?.tick_spacing, pool.fee_numerator),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if replays.is_empty() && openings.is_empty() {
         return Ok(());
     }
-    let position = |event: &LiquidityFact, replays: &mut BTreeMap<&str, Replay<'_>>| {
-        if let Some(replay) = replays.get_mut(event.pool_id.as_str()) {
+    let mut position = |event: &LiquidityFact, replays: &mut BTreeMap<&'a str, Replay<'a>>| {
+        let id = event.pool_id.as_str();
+        if let Some(init) = &event.initialization {
+            if let Some((id, (spacing, fee))) = openings.remove_entry(id) {
+                replays.insert(
+                    id,
+                    Replay {
+                        parent: None,
+                        spacing,
+                        words: BTreeMap::new(),
+                        ticks: BTreeMap::new(),
+                        price: init.sqrt_price_x96.0.clone(),
+                        tick: init.tick,
+                        liquidity: BigUint::zero(),
+                        fee_complement: BigUint::from(1_000_000u64 - fee),
+                    },
+                );
+            }
+        } else if let Some(replay) = replays.get_mut(id) {
             replay.apply_position(event)?;
         }
         Ok::<(), xone_domain::Error>(())
@@ -110,13 +159,12 @@ pub fn validate_receipt_amounts(parent: &[Pool], facts: &FactBatch) -> Result<()
 }
 
 impl Replay<'_> {
-    fn parent_word(&self, word: i32) -> Option<&BigUint> {
-        let index = self
-            .parent
+    fn parent_word(parent: &V3State, word: i32) -> Option<&BigUint> {
+        let index = parent
             .tick_words
             .binary_search_by_key(&word, |row| row.word_pos)
             .ok()?;
-        Some(&self.parent.tick_words[index].bitmap.0)
+        Some(&parent.tick_words[index].bitmap.0)
     }
 
     fn apply_position(&mut self, event: &LiquidityFact) -> Result<()> {
@@ -170,25 +218,28 @@ impl Replay<'_> {
             if burn { Sign::Minus } else { Sign::Plus },
             magnitude.clone(),
         );
+        let empty_word = BigUint::zero();
         for (tick, upper) in [(change.tick_lower, false), (change.tick_upper, true)] {
-            if tick % self.parent.tick_spacing != 0 {
+            if tick % self.spacing != 0 {
                 return Err(err("V3_PARENT_TICK_LIQUIDITY_WIDTH"));
             }
-            let compressed = tick.div_euclid(self.parent.tick_spacing);
+            let compressed = tick.div_euclid(self.spacing);
             let (word, bit) = (
                 compressed.div_euclid(256),
                 compressed.rem_euclid(256) as u64,
             );
-            let Ok(word_index) = self
+            let Some(original) = self
                 .parent
-                .tick_words
-                .binary_search_by_key(&word, |row| row.word_pos)
+                .map_or(Some(&empty_word), |parent| Self::parent_word(parent, word))
             else {
                 continue;
             };
             let amounts = match self.ticks.entry(tick) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(position_tick_amounts(self.parent, tick)?)
+                    entry.insert(self.parent.map_or_else(
+                        || Ok((BigInt::zero(), BigInt::zero())),
+                        |parent| position_tick_amounts(parent, tick),
+                    )?)
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             };
@@ -197,7 +248,7 @@ impl Replay<'_> {
             }
             self.words
                 .entry(word)
-                .or_insert_with(|| self.parent.tick_words[word_index].bitmap.0.clone())
+                .or_insert_with(|| original.clone())
                 .set_bit(bit, !amounts.0.is_zero());
         }
         Ok(())
@@ -207,34 +258,32 @@ impl Replay<'_> {
         if let Some((_, net)) = self.ticks.get(&tick) {
             return net.to_i128().ok_or_else(|| err("V3_LIQUIDITY_NET_WIDTH"));
         }
-        let index = self
-            .parent
+        let parent = self.parent.ok_or_else(|| err("V3_INCOMPLETE_TICKS"))?;
+        let index = parent
             .ticks
             .binary_search_by_key(&tick, |row| row.tick)
             .map_err(|_| err("V3_INCOMPLETE_TICKS"))?;
-        parse_liquidity_net(&self.parent.ticks[index].liquidity_net)
+        parse_liquidity_net(&parent.ticks[index].liquidity_net)
     }
 
     fn validate(&self, swap: &SwapFact, state: &ConcentratedSwapState) -> Result<()> {
         let end = &state.sqrt_price_x96.0;
-        let spacing = self.parent.tick_spacing;
+        let spacing = self.spacing;
         let start_bucket = self.tick.div_euclid(spacing);
         let end_bucket = state.tick.div_euclid(spacing);
         let zero = if start_bucket == end_bucket {
             end < &self.price || end == &self.price && !swap.amount0_in.0.is_zero()
         } else {
-            let Some((first, last)) = self
-                .parent
-                .tick_words
-                .first()
-                .zip(self.parent.tick_words.last())
-            else {
-                return Ok(());
-            };
-            if start_bucket.min(end_bucket) + 1 < first.word_pos * 256
-                || start_bucket.max(end_bucket) >= (last.word_pos + 1) * 256
-            {
-                return Ok(());
+            if let Some(parent) = self.parent {
+                let Some((first, last)) = parent.tick_words.first().zip(parent.tick_words.last())
+                else {
+                    return Ok(());
+                };
+                if start_bucket.min(end_bucket) + 1 < first.word_pos * 256
+                    || start_bucket.max(end_bucket) >= (last.word_pos + 1) * 256
+                {
+                    return Ok(());
+                }
             }
             state.tick < self.tick
         };
@@ -274,9 +323,17 @@ impl Replay<'_> {
             (self.price.clone(), self.tick, self.liquidity.clone());
         // Every traversed word boundary or initialized tick advances the
         // compressed tick, even when price movement consumes zero tokens.
-        for _ in 0..=self.parent.tick_words.len() * 256 {
+        let max_steps = self.parent.map_or_else(
+            || (MAX_TICK.div_euclid(spacing) - MIN_TICK.div_euclid(spacing) + 1) as usize,
+            |parent| parent.tick_words.len() * 256,
+        );
+        let empty_word = BigUint::zero();
+        for _ in 0..=max_steps {
             let boundary = next_tick_from_bitmap(tick, spacing, zero, |word| {
-                self.words.get(&word).or_else(|| self.parent_word(word))
+                self.words.get(&word).or_else(|| {
+                    self.parent
+                        .map_or(Some(&empty_word), |parent| Self::parent_word(parent, word))
+                })
             });
             let (next, initialized) = match boundary {
                 Ok(value) => value,

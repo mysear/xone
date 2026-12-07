@@ -5,8 +5,8 @@ use xone_domain::{err, facts::FactBatch, Pool, Result};
 pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Result<()> {
     xone_protocol_math::v2_complete::validate_parent_receipts(parent, child, facts)?;
     facts.validate_singleton_parent_transition(parent, child)?;
-    facts.validate_swap_crossings(parent)?;
-    xone_protocol_math::v3::validate_receipt_amounts(parent, facts)?;
+    facts.validate_swap_crossings(parent, child)?;
+    xone_protocol_math::v3::validate_receipt_amounts(parent, child, facts)?;
     facts.validate_tick_transition(parent, child)?;
     let positions = || {
         facts.blocks.iter().flat_map(|block| {
@@ -274,6 +274,56 @@ fn journal_checks_v3_amounts_after_applying_earlier_position_facts() {
         let parent = [parent];
         let child = [child];
         check(&parent, &child, &facts).unwrap_or_else(|error| panic!("{name}: {error}"));
+        if name == "case-0-true-20000000" {
+            let mut opening = facts.clone();
+            let block = &mut opening.blocks[0];
+            let inner = &mut block.liquidity[0];
+            inner.log_index = 2;
+            let mut outer = inner.clone();
+            outer.log_index = 1;
+            let change = outer.concentrated.as_mut().unwrap();
+            change.tick_lower = -600;
+            change.tick_upper = 600;
+            change.liquidity = Amount(1_000_000_000u64.into());
+            outer.amount0 = Amount(29_553_011u64.into());
+            outer.amount1 = outer.amount0.clone();
+            let mut init = outer.clone();
+            init.log_index = 0;
+            init.kind = "INITIALIZE".into();
+            init.amount0 = Amount::zero();
+            init.amount1 = Amount::zero();
+            init.concentrated = None;
+            init.initialization = Some(ConcentratedSwapState {
+                tick: 0,
+                sqrt_price_x96: parent[0].v3.as_ref().unwrap().sqrt_price_x96.clone(),
+                liquidity: Amount::zero(),
+            });
+            block.liquidity.splice(0..0, [init, outer]);
+            block.swaps[0].log_index = 3;
+            check(&[], &child, &opening).expect("newly initialized pool");
+            opening.blocks[0].liquidity[1].amount0.0 -= 1u8;
+            assert_eq!(
+                check(&[], &child, &opening).unwrap_err().0,
+                "V3_POSITION_AMOUNT_MISMATCH"
+            );
+            opening.blocks[0].liquidity[1].amount0.0 += 1u8;
+            opening.blocks[0].swaps[0].amount1_out.0 += 1u8;
+            assert_eq!(
+                check(&[], &child, &opening).unwrap_err().0,
+                "V3_SWAP_STEP_AMOUNT_MISMATCH"
+            );
+            opening.blocks[0].swaps[0].amount1_out.0 -= 1u8;
+            opening.blocks[0].swaps[0]
+                .concentrated
+                .as_mut()
+                .unwrap()
+                .liquidity
+                .0 += 1u8;
+            assert_eq!(
+                check(&[], &child, &opening).unwrap_err().0,
+                "V3_SWAP_CROSSING_LIQUIDITY_MISMATCH"
+            );
+        }
         if let Some(mint) = facts.blocks[0].liquidity.first_mut() {
             mint.amount0.0 += 1u8;
             assert_eq!(

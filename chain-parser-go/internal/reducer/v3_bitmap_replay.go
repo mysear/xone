@@ -8,30 +8,40 @@ import (
 )
 
 type v3ReplayBitmap struct {
-	parent *domain.V3State
-	words  []*big.Int
-	ticks  map[int32]*domain.V3TickLiquidity
+	parent              *domain.V3State
+	firstWord, lastWord int32
+	words               map[int32]*big.Int
+	ticks               map[int32]*domain.V3TickLiquidity
+	empty               big.Int
 }
 
 func newV3ReplayBitmap(parent *domain.V3State) *v3ReplayBitmap {
 	if len(parent.TickWords) == 0 {
 		return nil
 	}
-	bitmap := &v3ReplayBitmap{
-		parent: parent, words: make([]*big.Int, len(parent.TickWords)), ticks: make(map[int32]*domain.V3TickLiquidity),
-	}
-	for i, word := range parent.TickWords {
-		bitmap.words[i] = word.Bitmap.Big()
+	bitmap := newCoveredV3ReplayBitmap(parent, parent.TickWords[0].WordPos, parent.TickWords[len(parent.TickWords)-1].WordPos)
+	for _, word := range parent.TickWords {
+		bitmap.words[word.WordPos] = word.Bitmap.Big()
 	}
 	return bitmap
 }
 
+func newCoveredV3ReplayBitmap(parent *domain.V3State, first, last int32) *v3ReplayBitmap {
+	return &v3ReplayBitmap{
+		parent: parent, firstWord: first, lastWord: last,
+		words: make(map[int32]*big.Int, len(parent.TickWords)), ticks: make(map[int32]*domain.V3TickLiquidity),
+	}
+}
+
 func (b *v3ReplayBitmap) word(compressed int32) *big.Int {
-	index := (compressed >> 8) - b.parent.TickWords[0].WordPos
-	if index < 0 || int(index) >= len(b.words) {
+	index := compressed >> 8
+	if index < b.firstWord || index > b.lastWord {
 		return nil
 	}
-	return b.words[index]
+	if word := b.words[index]; word != nil {
+		return word
+	}
+	return &b.empty
 }
 
 func (b *v3ReplayBitmap) position(tick int32) (*domain.V3TickLiquidity, error) {
@@ -47,7 +57,9 @@ func (b *v3ReplayBitmap) position(tick int32) (*domain.V3TickLiquidity, error) {
 }
 
 func (b *v3ReplayBitmap) applyPosition(tick int32, delta *big.Int, upper bool) error {
-	if !b.parent.CoversPositionTick(tick) {
+	compressed := tick / b.parent.TickSpacing
+	word := b.word(compressed)
+	if tick%b.parent.TickSpacing != 0 || word == nil {
 		return nil
 	}
 	state, err := b.position(tick)
@@ -57,12 +69,14 @@ func (b *v3ReplayBitmap) applyPosition(tick int32, delta *big.Int, upper bool) e
 	if !state.Apply(delta, upper) {
 		return errors.New("V3_PARENT_TICK_LIQUIDITY_WIDTH")
 	}
-	compressed := tick / b.parent.TickSpacing
 	var initialized uint
 	if state.Initialized() {
 		initialized = 1
 	}
-	word := b.word(compressed)
+	if word == &b.empty {
+		word = new(big.Int)
+		b.words[compressed>>8] = word
+	}
 	word.SetBit(word, int(compressed&255), initialized)
 	return nil
 }

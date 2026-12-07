@@ -155,8 +155,35 @@ func (r *v3SwapReplay) applyPosition(event domain.LiquidityFact) error {
 	return nil
 }
 
-func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) error {
+func originalV3ReceiptMath(pool domain.Pool) bool {
+	return (pool.Protocol == "uniswap-v3" || pool.Protocol == "pancake-v3") &&
+		pool.TokenBehavior == "standard" && pool.FeeDenominator == 1_000_000 && pool.FeeNumerator < pool.FeeDenominator
+}
+
+func initializedV3Replay(pool *domain.Pool, state *domain.ConcentratedSwapState) *v3SwapReplay {
+	if pool == nil {
+		return nil
+	}
+	core := pool.ConcentratedCore()
+	if core == nil || core.TickSpacing <= 0 {
+		return nil
+	}
+	// The Initialize log anchors the price and an empty bitmap.
+	initial := &domain.V3State{Tick: state.Tick, Liquidity: "0", TickSpacing: core.TickSpacing}
+	replay := newV3SwapReplay(initial)
+	first, last := replay.compressed(domain.MinV3Tick)>>8, replay.compressed(domain.MaxV3Tick)>>8
+	replay.first, replay.width = first*256, int(last-first+1)*256
+	replay.net = make(map[int]*big.Int)
+	if originalV3ReceiptMath(*pool) {
+		replay.price, replay.feePips = state.SqrtPriceX96.Big(), pool.FeeNumerator
+		replay.bitmap = newCoveredV3ReplayBitmap(initial, first, last)
+	}
+	return replay
+}
+
+func validateSwapCrossings(parent, child domain.Snapshot, blocks []domain.FactBlock) error {
 	selected := make(map[string]*v3SwapReplay)
+	openings := make(map[string]*domain.Pool)
 	for _, block := range blocks {
 		for _, swap := range block.Swaps {
 			if swap.Concentrated != nil {
@@ -167,19 +194,22 @@ func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) er
 			if position.Concentrated != nil {
 				selected[position.PoolID] = nil
 			}
+			if position.Initialization != nil {
+				openings[position.PoolID] = nil
+			}
 		}
 	}
-	if len(selected) == 0 {
+	if len(selected) == 0 && len(openings) == 0 {
 		return nil
 	}
 	for _, pool := range parent.Pools {
+		delete(openings, pool.PoolID)
 		if _, ok := selected[pool.PoolID]; !ok {
 			continue
 		}
 		if core := pool.ConcentratedCore(); core != nil && core.TickSpacing > 0 {
 			replay := newV3SwapReplay(core)
-			if (pool.Protocol == "uniswap-v3" || pool.Protocol == "pancake-v3") &&
-				pool.TokenBehavior == "standard" && pool.FeeDenominator == 1_000_000 && pool.FeeNumerator < pool.FeeDenominator {
+			if originalV3ReceiptMath(pool) {
 				replay.price, replay.feePips = core.SqrtPriceX96.Big(), pool.FeeNumerator
 				if replay.price != nil {
 					replay.bitmap = newV3ReplayBitmap(core)
@@ -188,9 +218,24 @@ func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) er
 			selected[pool.PoolID] = replay
 		}
 	}
+	if len(openings) > 0 {
+		for i := range child.Pools {
+			pool := &child.Pools[i]
+			if _, ok := openings[pool.PoolID]; ok {
+				openings[pool.PoolID] = pool
+			}
+		}
+	}
 	for _, block := range blocks {
 		position := 0
 		apply := func(event domain.LiquidityFact) error {
+			if init := event.Initialization; init != nil {
+				if replay := initializedV3Replay(openings[event.PoolID], init); replay != nil {
+					selected[event.PoolID] = replay
+					delete(openings, event.PoolID)
+				}
+				return nil
+			}
 			if replay := selected[event.PoolID]; replay != nil && event.Concentrated != nil {
 				return replay.applyPosition(event)
 			}

@@ -233,11 +233,11 @@ func TestSwapCrossingsUseLogOrderAcrossBlocks(t *testing.T) {
 			}},
 		},
 	}
-	if err := validateSwapCrossings(parent, blocks); err != nil {
+	if err := validateSwapCrossings(parent, domain.Snapshot{}, blocks); err != nil {
 		t.Fatal(err)
 	}
 	blocks[0].Swaps[1].Concentrated.Liquidity = "34"
-	if err := validateSwapCrossings(parent, blocks); err == nil || err.Error() != "V3_SWAP_CROSSING_LIQUIDITY_MISMATCH" {
+	if err := validateSwapCrossings(parent, domain.Snapshot{}, blocks); err == nil || err.Error() != "V3_SWAP_CROSSING_LIQUIDITY_MISMATCH" {
 		t.Fatal("unexpected intermediate active liquidity was accepted", err)
 	}
 }

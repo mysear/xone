@@ -16,7 +16,7 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 	if err := domain.ValidateSingletonParentTransition(decoder, blocks, parent.Pools, child.Pools); err != nil {
 		return err
 	}
-	if err := validateSwapCrossings(parent, blocks); err != nil {
+	if err := validateSwapCrossings(parent, child, blocks); err != nil {
 		return err
 	}
 	hasPositions := false
