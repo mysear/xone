@@ -27,9 +27,15 @@ func pairLiquidityPool(chain string, pool config.PoolConfig, version string) boo
 func decodePairLiquidity(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.LiquidityFact, error) {
 	scope := make(map[string]config.PoolConfig)
 	for _, pool := range pools {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if pairLiquidityPool(block.ChainKey, pool, version) {
 			scope[pool.ID] = pool
 		}
+	}
+	if len(scope) == 0 {
+		return nil, ctx.Err()
 	}
 	var facts []domain.LiquidityFact
 	for _, receipt := range receipts {
