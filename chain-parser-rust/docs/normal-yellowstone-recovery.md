@@ -738,6 +738,14 @@ compare the online result with an offline audit of the same segment.
 `evidence.json` is published after the witness and native route comparisons
 succeed. Each result covers the actual paths selected for the supplied requests.
 
+With `--live-router`, capture waits for two published Banks linked by parent
+hash and consecutive journal sequences in one owner generation. It saves both
+owner reports and the digest of the live quote batch. Each Bank gets its own
+finalized RPC witness, archived quote comparison and native route replay. The
+predecessor report is stored as `owner-bank-predecessor.json` and its replay
+evidence appears under `consecutive_predecessor`. Each Bank contributes its own
+coverage rows to the launch window report.
+
 The Parser can also return the retained native Bank report through an authenticated
 internal request. Use `GET /internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}`
 with the configured Bearer token. The segment is the directory name under that

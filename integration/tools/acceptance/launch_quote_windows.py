@@ -19,7 +19,9 @@ from quote_window_coverage import (
     MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage,
     summarize, verify_route_settlements,
 )
-from r01_public_catalog_solana_bank import canonical_json_digest, compare_live_archived_quotes, quote_route_commitment
+from r01_public_catalog_solana_bank import (
+    canonical_json_digest, compare_live_archived_quotes, consecutive_live_banks, quote_route_commitment,
+)
 from r02_public_factory_process import CASES
 
 
@@ -137,6 +139,32 @@ def verify_solana_native_cases(report, wallet_free):
 
 def window_coverage(report, chain, *, require_route_settlements=False):
     if chain.startswith('solana:'):
+        capture = report.get('capture', {})
+        rows = []
+        if capture.get('version') == 2 and capture.get('live_router') is True:
+            predecessor = report['consecutive_predecessor']
+            live_banks = report['live_router_quotes']
+            parent, child = [bank['snapshot_ref'] for bank in live_banks]
+            child_selected = report['owner_replay']['bank_evidence']['selected']
+            if (not consecutive_live_banks(parent, child)
+                    or child_selected['parent_bank']['slot'] != parent['block']['number_or_slot']):
+                raise ValueError('live Solana Banks cross a parent or journal discontinuity')
+            for ref, pinned, evidence in ((parent, capture['predecessor'], predecessor),
+                                          (child, capture, report)):
+                owner = evidence['owner_replay']
+                selected = owner['bank_evidence']['selected']
+                block = selected['block']
+                if (block != ref['block'] or block['chain_key'] != pinned['chain']
+                        or block['number_or_slot'] != pinned['slot'] or block['hash'] != pinned['blockhash']
+                        or selected['scope_hash'] != ref['scope_hash']
+                        or selected['adapter_set_hash'] != ref['adapter_set_hash']
+                        or owner['checksum'] != pinned['archive_checksum']
+                        or evidence['router_offline_quotes']['request_sha256'] != capture['request_sha256']):
+                    raise ValueError('consecutive Solana Bank evidence differs from its capture pin')
+            rows = window_coverage(dict(predecessor, live_router_quotes=live_banks), chain,
+                                   require_route_settlements=require_route_settlements)
+            for row in rows:
+                row['native_report_location'] = 'consecutive_predecessor/' + row['native_report_location']
         block = report['owner_replay']['bank_evidence']['selected']['block']
         if block['chain_key'] != chain:
             raise ValueError('archived Bank chain does not match the window')
@@ -169,15 +197,15 @@ def window_coverage(report, chain, *, require_route_settlements=False):
             and quote_route_commitment(live) == quote_route_commitment(funded)
             for live, funded in zip(quotes, funded_estimates, strict=True)
         ]
-        rows = observed_quote_coverage({'quotes': quotes}, require_route_settlements=require_route_settlements)
-        if not rows:
+        selected_rows = observed_quote_coverage({'quotes': quotes}, require_route_settlements=require_route_settlements)
+        if not selected_rows:
             raise ValueError('missing coverage for the selected Bank snapshot')
-        for row in rows:
+        for row in selected_rows:
             quote_index = int(row['report_location'].split('/')[1])
             row['native_route_matches_live'] = native_matches[quote_index]
             row['native_report_location'] = f'native_route/cases/{quote_index}'
             row['report_location'] = f"live_router_quotes/{index}/{row['report_location']}"
-        return rows
+        return rows + selected_rows
     elif 'snapshot_ref' in report and 'pool_id' in report and 'quotes' in report:
         if 'consecutive_windows' in report:
             windows = report['consecutive_windows']

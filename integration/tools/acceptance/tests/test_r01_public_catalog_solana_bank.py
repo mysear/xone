@@ -29,6 +29,50 @@ class NativeArchiveWitnessTests(unittest.TestCase):
                 'chain': chain, 'commit_id': commit_id, 'catalog_identity': catalog, 'bank_evidence': evidence,
                 'bank_evidence_sha256': bank.canonical_json_digest(evidence)}
 
+    def consecutive_reports(self):
+        chain = 'solana:localnet'
+        first = self.owner_report(chain, 'a' * 64, 42, 'first', 'segment-first')
+        second = self.owner_report(chain, 'b' * 64, 44, 'second', 'segment-second')
+        observations = []
+        for index, (report, parent_slot, parent_hash) in enumerate(((first, 40, 'parent'), (second, 42, 'first'))):
+            evidence = report['bank_evidence']
+            selected = evidence['selected']
+            selected['block'].update(parent_hash=parent_hash, timestamp_ms=1000 + 1000 * index)
+            selected['parent_bank'] = {'slot': parent_slot}
+            report['bank_evidence_sha256'] = bank.canonical_json_digest(evidence)
+            reference = {'block': selected['block'], 'scope_hash': selected['scope_hash'],
+                         'adapter_set_hash': selected['adapter_set_hash'], 'journal_seq': 3 + index,
+                         'canonical_epoch': 1, 'schema_version': 1, 'online_generation': 1,
+                         'writer_epoch': 1, 'owner_service': 'chain-parser-rust', 'owner_assignment_version': 1}
+            observations.append({'snapshot_ref': reference})
+        return (first, second), observations
+
+    def test_live_window_keeps_first_bank_pinned_while_second_read_retries(self):
+        reports, observations = self.consecutive_reports()
+        receipts = []
+        for report, observation in zip(reports, observations, strict=True):
+            block = observation['snapshot_ref']['block']
+            receipts.insert(0, (Path(report['commit_id']), {'checksum': report['checksum'],
+                               'commit': {'chain': report['chain'], 'bank': {'slot': block['number_or_slot']},
+                                          'commit_id': report['commit_id'], 'blockhash': block['hash']}}))
+        self.assertTrue(bank.consecutive_live_banks(*(row['snapshot_ref'] for row in observations)))
+        self.assertFalse(bank.consecutive_live_banks(
+            observations[0]['snapshot_ref'], dict(observations[1]['snapshot_ref'], journal_seq=5)))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.json'
+            config.write_text(json.dumps({'api': {'auth_token': 'test', 'listen': '127.0.0.1:9001'}}))
+            with (patch.object(bank, 'capture_process') as process,
+                  patch.object(bank, 'capture_receipts', side_effect=[receipts, receipts[:1]]),
+                  patch.object(bank, 'read_retained_bank', side_effect=[reports[0], bank.RETRY_RETAINED_BANK,
+                                                                      reports[1]]) as read,
+                  patch.object(bank.time, 'sleep')):
+                process.return_value.__enter__.return_value.poll.return_value = None
+                pinned = bank.capture_sealed_archive(Path('parser'), config, root, root / 'parser.log', 5,
+                                                     observations=observations)
+            self.assertEqual(tuple(captured.report for captured in pinned), reports)
+            self.assertEqual([call.args[5] for call in read.call_args_list], [42, 44, 44])
+
     def test_capture_reads_latest_exact_bank_before_stopping_its_parser(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -112,7 +156,8 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             }))
             with (patch.object(bank, 'verify_native_report', return_value={'verification': {'verified': True}}) as verify,
                   patch.object(bank, 'attach_live_archived_comparison'),
-                  patch.object(bank, 'attach_quote_replays')):
+                  patch.object(bank, 'attach_quote_replays', side_effect=lambda result, *_args, **_kwargs:
+                               result.update(router_offline_quotes={'request_sha256': bank.canonical_json_digest(requests)}))):
                 result = bank.replay_native_capture(root, None, witness, Path('router'), Path('router-config'),
                                                     root / 'result')
                 self.assertTrue(result['verified'])
@@ -122,6 +167,49 @@ class NativeArchiveWitnessTests(unittest.TestCase):
                 with self.assertRaisesRegex(VerificationError, 'native-capture-owner-report-sha256'):
                     bank.replay_native_capture(root, None, witness, Path('router'), Path('router-config'),
                                                root / 'tampered-result')
+
+    def test_replay_checks_both_saved_owner_reports_after_retention(self):
+        reports, observations = self.consecutive_reports()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, witness = 'http://source.invalid:9000', 'http://witness.invalid:9000'
+            chain = reports[0]['chain']
+            requests = [{'kind': 'EXACT_IN', 'chainKey': chain, 'sellToken': 'A',
+                         'buyToken': 'B', 'sellAmount': '10'}]
+            request_digest = bank.canonical_json_digest(requests)
+            (root / 'requests.json').write_text(json.dumps(requests))
+            (root / 'config-test.yaml').write_text(json.dumps({'yellowstone': {chain: {'endpoint': source}}}))
+            pins = []
+            owner_file = root / 'owner-bank-predecessor.json'
+            for report, file in zip(reports, (owner_file, root / 'owner-bank.json'), strict=True):
+                raw = json.dumps(report).encode()
+                file.write_bytes(raw)
+                block = report['bank_evidence']['selected']['block']
+                pins.append(dict(owner_report_sha256=bank.digest(raw), archive_checksum=report['checksum'],
+                                 chain=chain, slot=block['number_or_slot'], blockhash=block['hash']))
+            capture = dict(pins[1], version=2, source_fingerprint=bank.digest(source.encode()),
+                           request_sha256=request_digest, predecessor=pins[0], live_router=True,
+                           live_quotes_sha256='f' * 64)
+            (root / 'capture.json').write_text(json.dumps(capture))
+
+            def add_live(result, *_args, **_kwargs):
+                result.update(live_router_quotes=observations, observed_quote_coverage=[])
+
+            def add_quotes(result, *_args, **_kwargs):
+                result.update(router_offline_quotes={'request_sha256': request_digest})
+
+            with (patch.object(bank, 'verify_native_report', side_effect=lambda owner, *_args, **_kwargs:
+                               {'verification': {'verified': True}, 'owner_replay': owner}) as verify,
+                  patch.object(bank, 'attach_live_archived_comparison', side_effect=add_live),
+                  patch.object(bank, 'attach_quote_replays', side_effect=add_quotes)):
+                out = root / 'result'
+                bank.replay_native_capture(root, None, witness, Path('router'), Path('router-config'), out)
+                self.assertEqual([call.args[3] for call in verify.call_args_list], [44, 42])
+                evidence = json.loads((out / 'evidence.json').read_text())
+                self.assertEqual(evidence['consecutive_predecessor']['owner_replay'], reports[0])
+                owner_file.write_bytes(owner_file.read_bytes() + b'\n')
+                with self.assertRaisesRegex(VerificationError, 'native-capture-owner-report-sha256'):
+                    bank.replay_native_capture(root, None, witness, Path('router'), Path('router-config'), root / 'bad')
 
     def test_router_replay_binds_the_exact_request_snapshot(self):
         rows = [{'kind': 'EXACT_IN', 'chainKey': 'solana:localnet',
