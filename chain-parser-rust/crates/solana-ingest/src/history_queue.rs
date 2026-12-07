@@ -382,6 +382,13 @@ pub struct HistoryArchiveReceipt {
 }
 
 impl HistoryArchiveReceipt {
+    fn decode_stored(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > 16 << 10 {
+            return Err(err("HISTORY_CORRUPT"));
+        }
+        serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))
+    }
+
     fn same_content(&self, other: &Self) -> bool {
         self.manifest == other.manifest && self.manifest_sha256 == other.manifest_sha256
     }
@@ -1509,11 +1516,7 @@ impl HistoryQueue {
             .get_pinned(key.as_bytes())
             .map_err(|_| err("HISTORY_READ"))?
             .ok_or_else(|| err("HISTORY_ARCHIVE_NOT_FOUND"))?;
-        if row.len() > 16 << 10 {
-            return Err(err("HISTORY_CORRUPT"));
-        }
-        let receipt: HistoryArchiveReceipt =
-            serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
+        let receipt = HistoryArchiveReceipt::decode_stored(&row)?;
         let manifest = &receipt.manifest;
         if manifest.version != 1
             || manifest.dataset.chain_key != self.registration.chain_key
@@ -1612,8 +1615,7 @@ impl HistoryQueue {
                 .get_pinned(key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?
             {
-                let previous: HistoryArchiveReceipt = serde_json::from_slice(&row)
-                    .map_err(|_| err("HISTORY_CORRUPT"))?;
+                let previous = HistoryArchiveReceipt::decode_stored(&row)?;
                 if !previous.same_content(&page.receipt)
                     || !state
                         .covered
@@ -1924,8 +1926,7 @@ impl HistoryQueue {
                 .get_pinned(receipt_key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?;
             if let Some(archived) = archived {
-                let existing: HistoryArchiveReceipt = serde_json::from_slice(&archived)
-                    .map_err(|_| err("HISTORY_CORRUPT"))?;
+                let existing = HistoryArchiveReceipt::decode_stored(&archived)?;
                 if local.is_none() && existing.same_content(receipt) {
                     return Ok(false);
                 }
