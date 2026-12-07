@@ -245,6 +245,64 @@ fn both_admission_paths_replay_a_ranked_grid_alternative_before_ordered_search()
 }
 
 #[test]
+fn fallback_companion_survives_tight_candidate_and_allocation_limits() {
+    let pools = [
+        bound_pool(10, 1100, 1100),
+        bound_pool(11, 10, 28),
+        bound_pool(12, 1000, 1000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let total = amount(400);
+    let budget = Budget {
+        split_parts: 32,
+        max_hops: 1,
+        max_candidates: 2,
+        max_expansions: 512,
+    };
+    let limits = OptimizationLimits { parts: 1, max_splits: 2, max_evaluations: 2 };
+    let execution = OptimizationExecution { budget: None, funds: None };
+    let refine_until = || Instant::now() + Duration::from_secs(30);
+
+    let paths = xone_routing::search(&graph, &pools, SELL, BUY, &total, budget).unwrap();
+    assert_eq!(paths.candidate_limit_dropped, 1);
+    assert_eq!(paths.split_seed.len(), 2);
+    for (index, input) in &paths.split_seed {
+        assert_ne!(paths.candidates[*index].edges[0].pool_id, pools[1].pool_id);
+        assert_eq!(*input, amount(200));
+    }
+    let exact_in = optimize_with_refinement_cutoff(
+        &pools,
+        xone_optimizer::ExactInCandidates::from_search(&paths),
+        &total,
+        &Amount::zero(),
+        limits,
+        execution,
+        refine_until(),
+    ).unwrap();
+    assert_eq!(exact_in.evaluations, 2);
+    assert_eq!(exact_in.allocation.routes.len(), 2);
+    assert_eq!(exact_in.allocation.sell_amount, total);
+    assert!(exact_in.allocation.gross_buy_amount > amount(300));
+
+    let paths = xone_routing::exact_out::search(
+        &graph, &pools, SELL, BUY, &total, budget,
+        xone_routing::SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+    ).unwrap();
+    assert_eq!(paths.candidate_limit_dropped, 1);
+    for candidate in &paths.candidates {
+        assert_ne!(candidate.edges[0].pool_id, pools[1].pool_id);
+        assert_eq!(candidate.split_seed_output, Some(amount(200)));
+    }
+    let exact_out = xone_optimizer::exact_out::optimize_with_refinement_cutoff(
+        &pools, &paths.candidates, &total, &amount(700), limits, execution, refine_until(),
+    ).unwrap();
+    assert_eq!(exact_out.evaluations, 2);
+    assert_eq!(exact_out.allocation.routes.len(), 2);
+    assert_eq!(exact_out.allocation.target_output, total);
+    assert!(exact_out.allocation.required_input < amount(500));
+}
+
+#[test]
 fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
     use xone_optimizer::{exact_out, optimize_with_costs_and_refinement, RefinementExecution};
 

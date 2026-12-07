@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 与 ExactOut 保留已验证整单的单路线后，如果其他候选无法组成独立拆单，就在现有路径探测预算内用原快照复算单路线与各独立搭档的整数分片。只有整单总输出提高或总输入降低时才提升搭档的保留顺序，所用数量传给优化器整单回放。新增候选和分配各只剩两个名额的双向回归。报价策略更新为 `/157`，功能测试待统一执行。 [候选筛选](dex-router/crates/routing/src/lib.rs) · [固定输出](dex-router/crates/routing/src/exact_out.rs)
+
 - Solana 从新鲜检查点启动有限连续回放后，中间 Bank 即使超过报价新鲜度也可继续核对父链，并把证明留在同一 WAL 会话。恢复报价仍要求新鲜且完整的边界；中间 Bank 不延长原有恢复预算。新增重连后时间阈值到期、随后同会话恢复且无新增历史缺口的回归，功能测试待统一执行。 [连续回放](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
 
 - Solana HEAD_FIRST 按从新到旧顺序检查缓冲中已 finalized 的 Bank。较新的清单尚未到达时，可以先装配已取证的中间 Bank，保留同会话的原始帧和原生清单。更高的 finalized 边界补齐证明后才发布基线。新增连续两块缺清单、较低块先取得证明的回归，功能测试待统一执行。 [连续流恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [回归用例](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)

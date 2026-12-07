@@ -456,7 +456,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V33";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V34";
 pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
@@ -525,6 +525,64 @@ pub fn route_state_conflicts(
     left.iter().any(|(resource, writes)| {
         right.get(resource).is_some_and(|other_writes| *writes || *other_writes)
     })
+}
+
+/// Compare disjoint pairs that reuse the reserved full-order route.
+/// Each candidate gets its largest verified shard up to half the order;
+/// both amounts are priced again before reserving a slot for the pair.
+fn best_fallback_companion<'a>(
+    fallback: (&[Edge], &Amount),
+    candidates: impl Iterator<Item = (&'a [Edge], &'a Amount)>,
+    pools: &BTreeMap<String, Pool>,
+    target: &Amount,
+    funds: Option<Funds<'_>>,
+    improves: impl Fn(&Amount, &Amount) -> bool,
+    mut quote: impl FnMut(&[Edge], &Amount) -> Result<Option<Amount>>,
+) -> Result<Option<(usize, Amount)>> {
+    let half = &target.0 / 2u8;
+    let can_split = |edges: &[Edge]| {
+        funds.is_none() || edges.iter().all(|edge| edge.protocol != xone_domain::trident::PROFILE)
+    };
+    if half.is_zero() || !can_split(fallback.0) {
+        return Ok(None);
+    }
+    let base_access = route_state_access(fallback.0, |id| pools.get(id));
+    let amount_bits = if pools.values().next().is_some_and(|pool| pool.chain_key.starts_with("solana:")) {
+        64
+    } else {
+        256
+    };
+    let mut base_prices = BTreeMap::new();
+    let mut best_amount = fallback.1.clone();
+    let mut best = None;
+    for (index, (path, capacity)) in candidates.take(MAX_SPLIT_CAPACITY_ROUTES).enumerate() {
+        if capacity.0.is_zero() || !can_split(path)
+            || route_state_conflicts(&route_state_access(path, |id| pools.get(id)), &base_access)
+        {
+            continue;
+        }
+        let shard = Amount(capacity.0.clone().min(half.clone()));
+        let remainder = Amount(&target.0 - &shard.0);
+        let base_price = match base_prices.entry(remainder) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let price = quote(fallback.0, entry.key())?;
+                entry.insert(price)
+            }
+        };
+        let Some(base_price) = base_price.as_ref() else {
+            continue;
+        };
+        let Some(shard_price) = quote(path, &shard)? else {
+            continue;
+        };
+        let total = Amount(&base_price.0 + &shard_price.0);
+        if total.0.bits() <= amount_bits && improves(&total, &best_amount) {
+            best_amount = total;
+            best = Some((index, shard));
+        }
+    }
+    Ok(best)
 }
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -2762,7 +2820,7 @@ fn search_candidates_inner(
         |candidate| &candidate.0.edges,
         |candidate| Some(&candidate.0.amount_in),
     );
-    let search_work_limit_hit = exhausted || prefix_budget_exhausted;
+    let mut search_work_limit_hit = exhausted || prefix_budget_exhausted;
     let candidate_limit_dropped = found.len().saturating_sub(budget.max_candidates);
     let mut retained_cover = BTreeMap::new();
     if candidate_limit_dropped > 0 {
@@ -2808,6 +2866,38 @@ fn search_candidates_inner(
                 Err(error) => return Err(error),
                 Ok(Some(cover)) if cover.len() > 1 => retained_cover = cover,
                 Ok(_) => {}
+            }
+        }
+        if let Some((_, fallback)) = fallback.as_ref().filter(|_| {
+            split_parts > 1 && remaining > 0 && retained_cover.is_empty() && !refinement_deadline_hit
+        }) {
+            if let Some((index, shard)) = best_fallback_companion(
+                (&fallback.0.edges, &fallback.0.amount_out),
+                found.iter().map(|candidate| (candidate.0.edges.as_slice(), &candidate.0.amount_in)),
+                &base,
+                input,
+                funds,
+                |total, best| total > best,
+                |edges, amount| {
+                    execution.check_deadline()?;
+                    if capacity_cutoff_reached() {
+                        refinement_deadline_hit = true;
+                        return Ok(None);
+                    }
+                    if evaluations + prefix_evaluations >= budget.max_expansions {
+                        search_work_limit_hit = true;
+                        return Ok(None);
+                    }
+                    evaluations += 1;
+                    match split_rate_budget.probe(|| probe_terminal(edges, amount)) {
+                        Err(error) if error.0 == "BUDGET_EXHAUSTED" => Err(error),
+                        result => Ok(result.ok()),
+                    }
+                },
+            )? {
+                retained_cover.insert(fallback.0.edges.clone(), Amount(&input.0 - &shard.0));
+                retained_cover.insert(found[index].0.edges.clone(), shard);
+                found[..=index].rotate_right(1);
             }
         }
         found.truncate(remaining);

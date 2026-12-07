@@ -15,7 +15,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V59";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V60";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -1916,6 +1916,7 @@ fn search_candidates_inner(
     let remaining = budget.max_candidates - usize::from(fallback.is_some());
     let mut search_work_limit_hit = exhausted || repricing_limit_hit.get();
     let candidate_limit_dropped = candidates.len().saturating_sub(remaining);
+    let mut retained_cover = BTreeMap::new();
     if candidate_limit_dropped > 0 {
         exhausted = true;
         if split_parts > 1 && remaining > 0 && cutoff_reached(fallback.as_ref()) {
@@ -1971,12 +1972,42 @@ fn search_candidates_inner(
             match capacity {
                 Err(error) if error.0 == crate::CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
                 Err(error) => return Err(error),
-                Ok(Some(mut cover)) if cover.len() > 1 => {
-                    for candidate in candidates.iter_mut().take(remaining) {
-                        candidate.split_seed_output = cover.remove(&candidate.edges);
-                    }
-                }
+                Ok(Some(cover)) if cover.len() > 1 => retained_cover = cover,
                 Ok(_) => {}
+            }
+        }
+        if let Some(full) = fallback.as_ref().filter(|_| {
+            split_parts > 1 && remaining > 0 && retained_cover.is_empty() && !refinement_deadline_hit
+        }) {
+            if let Some((index, shard)) = crate::best_fallback_companion(
+                (&full.edges, &full.amount_in),
+                candidates.iter().map(|candidate| (candidate.edges.as_slice(), candidate.output_target())),
+                &state,
+                output,
+                funds,
+                |total, best| total < best,
+                |edges, amount| {
+                    execution.check_deadline()?;
+                    if cutoff_reached(fallback.as_ref()) {
+                        refinement_deadline_hit = true;
+                        return Ok(None);
+                    }
+                    if evaluations >= budget.max_expansions {
+                        search_work_limit_hit = true;
+                        return Ok(None);
+                    }
+                    evaluations += 1;
+                    let signed = funds.is_some() && uses_singleton_signed_execution(edges);
+                    match split_rate_budget.probe(|| probe_path(edges, amount, signed)) {
+                        Ok(quote) if quote.amount_out >= *amount => Ok(Some(quote.amount_in)),
+                        Err(error) if error.0 == "BUDGET_EXHAUSTED" => Err(error),
+                        _ => Ok(None),
+                    }
+                },
+            )? {
+                retained_cover.insert(full.edges.clone(), Amount(&output.0 - &shard.0));
+                retained_cover.insert(candidates[index].edges.clone(), shard);
+                candidates[..=index].rotate_right(1);
             }
         }
     }
@@ -1984,6 +2015,9 @@ fn search_candidates_inner(
     if let Some(full) = fallback {
         let rank = fallback_rank.map_or(candidates.len(), |rank| rank.min(candidates.len()));
         candidates.insert(rank, full);
+    }
+    for candidate in &mut candidates {
+        candidate.split_seed_output = retained_cover.remove(&candidate.edges);
     }
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
