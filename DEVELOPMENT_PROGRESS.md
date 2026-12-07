@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana ExactIn 与 ExactOut 的有序拆单按原报价固定各腿指令金额和最低输出或最高输入。费用取证和正式交易准备都复核逐腿结果，独立 SBF worker 从整单金额和路径边界重算整数限额，再核对链上指令字节。新增总限额相同但在两腿间重新分配的双向拒绝回归。报价策略更新为 `/149`，功能测试待统一执行。 [路径准备](dex-router/crates/execution-preparation/src/raydium_route.rs) · [独立 SBF 复验](dex-router/crates/simulation/workers/solana_sbf.py)
+
 - EVM 历史回补在读取原生证明时复核同数据集、同规范链版本已提交的非相邻区块。Avalanche 结算窗口的支持块和 Ethereum、OP 的费用父块随选定的原始证据进入提交校验，使用最新 owner 锚点及历史事实复核。冲突时保留原游标，且当前事实和归档回执均不落盘。新增非相邻结算块冲突回归，功能测试待统一执行。 [证明与归档](chain-parser-go/internal/service/native_history_proof.go) · [队列提交](chain-parser-go/internal/reducer/history_queue.go)
 
 - EVM ExactIn 与 ExactOut 的 VERIFIED 报价复用本次费用排序已完成的本地执行。常规路线复核最终计划和交易绑定，共享前缀、后缀和 DAG 复核已选共享绑定；两者都校验工作进程、执行状态包和实际结算金额，再由独立节点按固定块复验。缺少可复用结果时按剩余预算执行。报价策略更新为 `/148`，统一功能测试待执行。 [报价验证](dex-router/crates/quote-api/src/quote_verification.rs) · [双向验收入口](integration/tools/acceptance/ordered_split_http.py)

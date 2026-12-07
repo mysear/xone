@@ -168,6 +168,62 @@ impl SolanaRouteQuote {
         self.validate_route(2)
     }
 
+    /// The instruction amount and threshold for each leg, in execution order.
+    pub fn instruction_amount_limits(&self) -> Result<Vec<(u64, u64)>> {
+        self.amount_limits_for_paths(&self.paths()?)
+    }
+
+    fn amount_limits_for_paths(
+        &self,
+        paths: &[std::ops::Range<usize>],
+    ) -> Result<Vec<(u64, u64)>> {
+        let invalid = || err("PREPARATION_SOLANA_ROUTE_MISMATCH");
+        if self.quoted_input == 0
+            || self.quoted_output == 0
+            || (self.exact_out && self.limit < self.quoted_input)
+            || (!self.exact_out && self.limit > self.quoted_output)
+        {
+            return Err(invalid());
+        }
+        let mut cumulative_in = 0u64;
+        let mut cumulative_out = 0u64;
+        let mut terms = Vec::with_capacity(self.legs.len());
+        for range in paths {
+            let path = &self.legs[range.clone()];
+            let prior_in = cumulative_in;
+            let prior_out = cumulative_out;
+            cumulative_in = cumulative_in.checked_add(path[0].input).ok_or_else(invalid)?;
+            cumulative_out = cumulative_out
+                .checked_add(path.last().ok_or_else(invalid)?.output)
+                .ok_or_else(invalid)?;
+            if cumulative_in > self.quoted_input || cumulative_out > self.quoted_output {
+                return Err(invalid());
+            }
+            let path_limit = if self.exact_out {
+                share(self.limit, prior_in, cumulative_in, self.quoted_input)
+            } else {
+                share(self.limit, prior_out, cumulative_out, self.quoted_output)
+            };
+            terms.extend(path.iter().enumerate().map(|(index, leg)| {
+                if self.exact_out {
+                    (
+                        leg.output,
+                        if index == 0 { path_limit } else { leg.input },
+                    )
+                } else {
+                    (
+                        leg.input,
+                        if index + 1 == path.len() { path_limit } else { leg.output },
+                    )
+                }
+            }));
+        }
+        if cumulative_in != self.quoted_input || cumulative_out != self.quoted_output {
+            return Err(invalid());
+        }
+        Ok(terms)
+    }
+
     fn validate_route(&self, min_legs: usize) -> Result<Vec<AtomicLeg>> {
         let invalid = || err("PREPARATION_SOLANA_ROUTE_MISMATCH");
         let ctx = &self.context;
@@ -185,14 +241,11 @@ impl SolanaRouteQuote {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || ctx.chain_key != self.snapshot.block.chain_key
-            || self.quoted_input == 0
-            || self.quoted_output == 0
-            || (self.exact_out && self.limit < self.quoted_input)
-            || (!self.exact_out && self.limit > self.quoted_output)
         {
             return Err(invalid());
         }
         let paths = self.paths()?;
+        let terms = self.amount_limits_for_paths(&paths)?;
         if self
             .orca_two_hop_starts
             .windows(2)
@@ -232,26 +285,11 @@ impl SolanaRouteQuote {
         if !xone_domain::unavailable_pool_reasons(pools.values())?.is_empty() {
             return Err(invalid());
         }
-        let mut cumulative_in = 0u64;
-        let mut cumulative_out = 0u64;
         let mut legs = Vec::with_capacity(self.legs.len());
         for range in paths {
             let path_start = range.start;
             let path = &self.legs[range];
             let input = path[0].input;
-            let output = path.last().ok_or_else(invalid)?.output;
-            let prior_in = cumulative_in;
-            let prior_out = cumulative_out;
-            cumulative_in = cumulative_in.checked_add(input).ok_or_else(invalid)?;
-            cumulative_out = cumulative_out.checked_add(output).ok_or_else(invalid)?;
-            if cumulative_in > self.quoted_input || cumulative_out > self.quoted_output {
-                return Err(invalid());
-            }
-            let path_limit = if self.exact_out {
-                share(self.limit, prior_in, cumulative_in, self.quoted_input)
-            } else {
-                share(self.limit, prior_out, cumulative_out, self.quoted_output)
-            };
             let mut seen = BTreeSet::from([ctx.sell_token.as_str()]);
             let mut previous = ctx.sell_token.as_str();
             let mut previous_output = input;
@@ -323,11 +361,7 @@ impl SolanaRouteQuote {
                     }
                     swap.next_pool
                 };
-                let (amount, limit) = if self.exact_out {
-                    (leg.output, if i == 0 { path_limit } else { leg.input })
-                } else {
-                    (leg.input, if last { path_limit } else { leg.output })
-                };
+                let (amount, limit) = terms[path_start + i];
                 let orca_tick = pool
                     .orca_whirlpool
                     .as_ref()
@@ -399,9 +433,6 @@ impl SolanaRouteQuote {
                 previous = buy;
                 previous_output = leg.output;
             }
-        }
-        if cumulative_in != self.quoted_input || cumulative_out != self.quoted_output {
-            return Err(invalid());
         }
         Ok(legs)
     }

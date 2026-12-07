@@ -520,9 +520,6 @@ pub(super) async fn candidate_execution(
             return Err(err("SBF_BANK_NOT_COVERED"));
         }
         let prepared = preparation::prepare_route(api, &route, deadline).await?;
-        if prepared.result["ready"] == true {
-            verify_candidate_route(&route, &prepared.result)?;
-        }
         pools = route.legs.into_iter().map(|leg| leg.pool).collect();
         let first = pools
             .first()
@@ -622,7 +619,7 @@ pub(super) async fn candidate_execution(
     Ok(evidence)
 }
 
-fn verify_candidate_route(
+pub(super) fn verify_candidate_route(
     route: &xone_execution_preparation::SolanaRouteQuote,
     prepared: &Value,
 ) -> Result<()> {
@@ -640,7 +637,10 @@ fn verify_candidate_route(
     {
         return Err(mismatch());
     }
-    for (index, (row, leg)) in legs.iter().zip(&route.legs).enumerate() {
+    let terms = route.instruction_amount_limits().map_err(|_| mismatch())?;
+    for (index, ((row, leg), (amount, limit))) in
+        legs.iter().zip(&route.legs).zip(terms).enumerate()
+    {
         let (sell, buy) = if leg.zero_for_one {
             (&leg.pool.token0, &leg.pool.token1)
         } else {
@@ -659,6 +659,8 @@ fn verify_candidate_route(
             || row["buyToken"] != *buy
             || row["input"] != leg.input.to_string()
             || row["output"] != leg.output.to_string()
+            || row["amount"] != amount.to_string()
+            || row["limit"] != limit.to_string()
             || row["orcaTwoHop"] != two_hop
         {
             return Err(mismatch());
@@ -866,11 +868,10 @@ pub(crate) async fn simulate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xone_execution_preparation::{SolanaRouteLeg, SolanaRouteQuote};
 
     #[test]
     fn candidate_route_fee_binds_each_leg_to_the_selected_allocation() {
-        use xone_execution_preparation::{SolanaRouteLeg, SolanaRouteQuote};
-
         let bank: Value = serde_json::from_str(include_str!(
             "../../../test/contracts/raydium-execution-bank.json"
         ))
@@ -919,13 +920,15 @@ mod tests {
         let prepared = json!({"planHash":"plan","quoteViewId":"view","snapshotRef":route.snapshot,
         "exactOut":true,"quotedInput":"10","quotedOutput":"6","allocationLimit":"11","routePathEnds":[2],
         "routeLegs":[
-            {"poolId":pool.pool_id,"protocol":pool.protocol,"sellToken":pool.token0,"buyToken":pool.token1,"input":"10","output":"8","orcaTwoHop":null},
-            {"poolId":second.pool_id,"protocol":second.protocol,"sellToken":second.token1,"buyToken":second.token0,"input":"8","output":"6","orcaTwoHop":null}
+            {"poolId":pool.pool_id,"protocol":pool.protocol,"sellToken":pool.token0,"buyToken":pool.token1,"input":"10","output":"8","amount":"8","limit":"11","orcaTwoHop":null},
+            {"poolId":second.pool_id,"protocol":second.protocol,"sellToken":second.token1,"buyToken":second.token0,"input":"8","output":"6","amount":"6","limit":"8","orcaTwoHop":null}
         ]});
         verify_candidate_route(&route, &prepared).unwrap();
         for (field, changed) in [
             ("/routePathEnds", json!([1, 2])),
             ("/routeLegs/1/input", json!("9")),
+            ("/routeLegs/1/amount", json!("7")),
+            ("/routeLegs/0/limit", json!("12")),
             ("/routeLegs/1/poolId", json!(pool.pool_id)),
             ("/routeLegs/1/sellToken", json!(pool.token0)),
             ("/routeLegs/0/orcaTwoHop", json!("FIRST")),
@@ -936,6 +939,76 @@ mod tests {
                 verify_candidate_route(&route, &conflicting).unwrap_err().0,
                 "SOLANA_CANDIDATE_ROUTE_BINDING",
                 "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_split_rejects_shifted_limits_even_when_the_total_is_unchanged() {
+        let snapshot: xone_domain::Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        let pool = snapshot.pools[0].clone();
+        let mut second = pool.clone();
+        second.pool_id = "second".into();
+        for (exact_out, limit, limits, shifted) in [
+            (true, 12, [3, 9], [4, 8]),
+            (false, 5, [1, 4], [2, 3]),
+        ] {
+            let route = SolanaRouteQuote {
+                context: Context {
+                    chain_key: pool.chain_key.clone(),
+                    caller: "caller".into(),
+                    recipient: "recipient".into(),
+                    sell_token: pool.token0.clone(),
+                    buy_token: pool.token1.clone(),
+                    slippage_bps: 50,
+                    deadline_ms: 123,
+                },
+                plan_hash: "plan".into(),
+                quote_view_id: "view".into(),
+                snapshot: snapshot.reference.clone(),
+                exact_out,
+                limit,
+                quoted_input: 10,
+                quoted_output: 7,
+                legs: [(pool.clone(), 3, 2), (second.clone(), 7, 5)]
+                    .into_iter()
+                    .map(|(pool, input, output)| SolanaRouteLeg {
+                        pool,
+                        zero_for_one: true,
+                        input,
+                        output,
+                    })
+                    .collect(),
+                path_ends: vec![1, 2],
+                orca_two_hop_starts: vec![],
+            };
+            let rows: Vec<Value> = route
+                .legs
+                .iter()
+                .zip(limits)
+                .map(|(leg, limit)| {
+                    let amount = if exact_out { leg.output } else { leg.input };
+                    json!({
+                        "poolId":leg.pool.pool_id,"protocol":leg.pool.protocol,
+                        "sellToken":leg.pool.token0,"buyToken":leg.pool.token1,
+                        "input":leg.input.to_string(),"output":leg.output.to_string(),
+                        "amount":amount.to_string(),"limit":limit.to_string(),"orcaTwoHop":null,
+                    })
+                })
+                .collect();
+            let mut prepared = json!({
+                "planHash":"plan","quoteViewId":"view","snapshotRef":route.snapshot,
+                "exactOut":exact_out,"quotedInput":"10","quotedOutput":"7",
+                "allocationLimit":limit.to_string(),"routePathEnds":[1,2],"routeLegs":rows,
+            });
+            verify_candidate_route(&route, &prepared).unwrap();
+            for (index, limit) in shifted.into_iter().enumerate() {
+                prepared["routeLegs"][index]["limit"] = limit.to_string().into();
+            }
+            assert_eq!(
+                verify_candidate_route(&route, &prepared).unwrap_err().0,
+                "SOLANA_CANDIDATE_ROUTE_BINDING",
             );
         }
     }

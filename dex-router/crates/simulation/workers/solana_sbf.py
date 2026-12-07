@@ -436,6 +436,12 @@ def validate_atomic_route(request, tx, keys, bank, preparation, models, clock, P
             require(i > 0 and roles[i - 1] == 'FIRST', 'SBF_ROUTE_SHAPE')
     require(isinstance(preparation['exactOut'], bool), 'SBF_ROUTE_SHAPE')
     exact_out = preparation['exactOut']
+    quoted_input = int(preparation['quotedInput'])
+    quoted_output = int(preparation['quotedOutput'])
+    allocation_limit = int(preparation['allocationLimit'])
+    require(0 < quoted_input < 2**64 and 0 < quoted_output < 2**64 and 0 <= allocation_limit < 2**64
+            and (allocation_limit >= quoted_input if exact_out else allocation_limit <= quoted_output),
+            'SBF_ROUTE_AMOUNT_BINDING')
     name = b'global:swap_base_output' if exact_out else b'global:swap_base_input'
     discriminator = hashlib.sha256(name).digest()[:8]
     seen = set()
@@ -514,12 +520,18 @@ def validate_atomic_route(request, tx, keys, bank, preparation, models, clock, P
         require((amount == received and limit >= paid and (starts or limit == paid)) if exact_out
                 else (amount == paid and limit <= received and (finishes or limit == received)),
                 'SBF_ROUTE_AMOUNT_BINDING')
+        prior_in, prior_out = total_in, total_out
         if starts:
             total_in += paid
         if finishes:
             total_out += received
             total_output_fee += output_fee
         if (exact_out and starts) or (not exact_out and finishes):
+            before, after, quoted = ((prior_in, total_in, quoted_input) if exact_out
+                                      else (prior_out, total_out, quoted_output))
+            require(after <= quoted and limit == (allocation_limit * after // quoted
+                                                   - allocation_limit * before // quoted),
+                    'SBF_ROUTE_AMOUNT_BINDING')
             total_limit += limit
         in_vault, out_vault = state[f'vault{side}'], state[f'vault{1-side}']
         require(program == ORCA or leg['orcaTickBefore'] is None, 'SBF_ROUTE_INSTRUCTION_MISMATCH')
@@ -597,8 +609,8 @@ def validate_atomic_route(request, tx, keys, bank, preparation, models, clock, P
             old = vault_checks.get(key, (*identity, 0, 0))
             require(old[:3] == identity, 'SBF_ROUTE_VAULT_DELTA')
             vault_checks[key] = (*identity, old[3] + delta, old[4] + fee_delta)
-    require(total_in == int(preparation['quotedInput']) and total_out == int(preparation['quotedOutput'])
-            and total_limit == int(preparation['allocationLimit'])
+    require(total_in == quoted_input and total_out == quoted_output
+            and total_limit == allocation_limit
             and total_output_fee == int(preparation['expectedDestinationTransferFee'])
             and int(preparation['requiredInput']) == (total_limit if exact_out else total_in), 'SBF_ROUTE_AMOUNT_BINDING')
     return vault_checks, transfers, route_programs, token2022_deployment
