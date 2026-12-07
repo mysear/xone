@@ -256,6 +256,7 @@ struct Solver<'a, 's, 'e> {
     evaluations: usize,
     off_grid_evaluations: usize,
     best: Option<ExactOutAllocation>,
+    best_split: Option<ExactOutAllocation>,
     single_route_baseline: Option<ExactOutAllocation>,
     exhausted: bool,
     over_budget: bool,
@@ -496,12 +497,11 @@ impl Solver<'_, '_, '_> {
 
     fn local_off_grid_center(&self) -> Result<Option<Vec<(usize, BigUint)>>> {
         let priced_split = self.scorer.as_ref()
-            .and_then(|scorer| scorer.best_priced_allocation())
-            .filter(|allocation| allocation.routes.len() > 1);
-        let Some(best) = priced_split.or(self.best.as_ref()) else {
+            .and_then(|scorer| scorer.best_priced_split());
+        let Some(best) = priced_split.or(self.best_split.as_ref()) else {
             return Ok(None);
         };
-        if best.routes.len() < 2 || self.output.0 <= BigUint::from(self.limits.parts) {
+        if self.output.0 <= BigUint::from(self.limits.parts) {
             return Ok(None);
         }
         self.check()?;
@@ -514,6 +514,12 @@ impl Solver<'_, '_, '_> {
     }
 
     fn keep_best(&mut self, candidate: ExactOutAllocation) {
+        if self.execution.refinement_until.is_some()
+            && candidate.routes.len() > 1
+            && self.best_split.as_ref().is_none_or(|best| Self::improves(&candidate, best))
+        {
+            self.best_split = Some(candidate.clone());
+        }
         if self
             .best
             .as_ref()
@@ -1166,6 +1172,7 @@ fn optimize_inner<'a>(
         evaluations: 0,
         off_grid_evaluations: 0,
         best: None,
+        best_split: None,
         single_route_baseline: None,
         exhausted: false,
         over_budget: false,

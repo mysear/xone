@@ -10,6 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{poll_fn, Future},
@@ -642,6 +643,23 @@ fn verify_block_signatures_with_cancel(
     Ok(())
 }
 
+fn restore_signature_digest(signatures: &Value, cancelled: &impl Fn() -> bool) -> Result<[u8; 32]> {
+    let conflict = || err("HISTORY_RESTORE_SIGNATURE_CONFLICT");
+    let mut digest = Sha256::new();
+    for signature in signatures.as_array().ok_or_else(conflict)? {
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
+        let signature = signature
+            .as_str()
+            .filter(|signature| signature.len() <= 88)
+            .ok_or_else(conflict)?;
+        digest.update([signature.len() as u8]);
+        digest.update(signature.as_bytes());
+    }
+    Ok(digest.finalize().into())
+}
+
 fn value(r: &RpcReceipt) -> Result<Value> {
     if r.method == "getBlock" {
         if matches!(
@@ -870,6 +888,7 @@ struct RestoreAnchor {
     parent: Option<u64>,
     parent_hash: String,
     height: Option<u64>,
+    signatures: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -898,11 +917,13 @@ fn add_restore_anchor(
                 || stored.parent_hash != observed.parent_hash
                 || matches!((stored.parent, observed.parent), (Some(a), Some(b)) if a != b)
                 || matches!((stored.height, observed.height), (Some(a), Some(b)) if a != b)
+                || matches!((stored.signatures, observed.signatures), (Some(a), Some(b)) if a != b)
             {
                 return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
             }
             stored.parent = stored.parent.or(observed.parent);
             stored.height = stored.height.or(observed.height);
+            stored.signatures = stored.signatures.or(observed.signatures);
         }
     }
     Ok(())
@@ -1111,7 +1132,8 @@ pub(crate) fn validate_page(
     if require_transactions && p.produced.iter().any(|block| block.transactions.is_null()) {
         return Err(err("HISTORY_FACT_MISMATCH"));
     }
-    let (mut left, mut right, bytes, _) = validate_page_evidence_with_cancel(p, l, now, cancelled)?;
+    let (mut left, mut right, bytes, _) =
+        validate_page_evidence_with_cancel(p, l, now, cancelled, |_, _, _| Ok(()))?;
     if let Some(hint) = &c.first_block_hint {
         extend_boundary_height(hint, &mut left, &mut right, p.produced.len())?;
     }
@@ -1168,6 +1190,7 @@ fn validate_page_evidence_with_cancel(
     l: &HistoryLimits,
     now: u64,
     cancelled: &impl Fn() -> bool,
+    mut observe_block: impl FnMut(&HistoryBlock, Option<u64>, &Value) -> Result<()>,
 ) -> Result<(HistoryEdge, HistoryEdge, usize, VerifiedHistoryHead)> {
     if p.verification != PAGE_VERIFICATION
         || p.historical_accounts_complete
@@ -1444,6 +1467,7 @@ fn validate_page_evidence_with_cancel(
         }
         verify_block_parent(b, previous, p.from)?;
         verify_block_height(&mut last_height, index, height)?;
+        observe_block(b, height, signatures)?;
         previous = Some(b);
     }
     verify_block_height(&mut last_height, p.produced.len(), right.successor_height)?;
@@ -2262,7 +2286,17 @@ impl PublicSource {
         slot: u64,
         expected: &RestoreAnchor,
     ) -> Result<(u64, BlockTimeAndHeight)> {
-        let receipt = self.header_receipt(slot).await?;
+        let receipt = if expected.signatures.is_some() {
+            self.receipt(
+                "getBlock",
+                json!([slot, {
+                    "encoding":"json","transactionDetails":"signatures","rewards":false,
+                    "commitment":"finalized","maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
+                }]),
+            ).await?
+        } else {
+            self.header_receipt(slot).await?
+        };
         let block = value(&receipt)?;
         let (observed, parent, previous) = header(slot, &block, xone_observability::now_ms())?;
         let facts = block_time_and_height(&block);
@@ -2272,6 +2306,11 @@ impl PublicSource {
             || matches!((expected.height, facts.1), (Some(a), Some(b)) if a != b)
         {
             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+        }
+        if let Some(signature_digest) = expected.signatures {
+            if restore_signature_digest(&block["signatures"], &|| false)? != signature_digest {
+                return Err(err("HISTORY_RESTORE_SIGNATURE_CONFLICT"));
+            }
         }
         Ok((parent, facts))
     }
@@ -3889,6 +3928,7 @@ impl HistoryRuntime {
                 parent: None,
                 parent_hash: target.head.parent_hash.clone(),
                 height: None,
+                signatures: None,
             },
         )]);
         // Keep downloads and blocking validation in the same bounded
@@ -3923,11 +3963,28 @@ impl HistoryRuntime {
                     {
                         return Err(err("HISTORY_ARCHIVE_IDENTITY"));
                     }
+                    let cancelled = || expired() || active.has_changed().is_err();
+                    let mut produced_anchors = BTreeMap::new();
                     let (left, right, _, verified_head) = validate_page_evidence_with_cancel(
                         &page,
                         &limits,
                         xone_observability::now_ms(),
-                        &|| expired() || active.has_changed().is_err(),
+                        &cancelled,
+                        |block, height, signatures| {
+                            produced_anchors.insert(
+                                block.slot,
+                                RestoreAnchor {
+                                    hash: block.hash.clone(),
+                                    parent: Some(block.parent_slot),
+                                    parent_hash: block.parent_hash.clone(),
+                                    height,
+                                    signatures: Some(restore_signature_digest(
+                                        signatures, &cancelled,
+                                    )?),
+                                },
+                            );
+                            Ok(())
+                        },
                     )
                     .map_err(|error| {
                         if error.0 == "HISTORY_CANCELLED" && expired() {
@@ -3953,6 +4010,7 @@ impl HistoryRuntime {
                             left,
                             right,
                         },
+                        produced_anchors,
                     ))
                 })
                 .await
@@ -3967,20 +4025,20 @@ impl HistoryRuntime {
         while let Some(page) = verified.try_next().await? {
             verified_pages.push(page);
         }
-        verified_pages.sort_unstable_by_key(|(_, _, page)| page.receipt.manifest.from);
+        verified_pages.sort_unstable_by_key(|(_, _, page, _)| page.receipt.manifest.from);
         let mut archived_blocks = Vec::with_capacity(verified_pages.len());
         // Carry heights observed at the end of a contiguous run back through
         // any preceding pages whose receipts omit them.
         for index in (1..verified_pages.len()).rev() {
             let (earlier, later) = verified_pages.split_at_mut(index);
-            let (_, produced, page) = &mut earlier[index - 1];
+            let (_, produced, page, _) = &mut earlier[index - 1];
             let next = &later[0].2;
             if page.receipt.manifest.to.checked_add(1) != Some(next.receipt.manifest.from) {
                 continue;
             }
             backfill_boundary_height(&next.left, &mut page.left, &mut page.right, produced.len())?;
         }
-        for ((head, verified_head), produced, mut restored) in verified_pages {
+        for ((head, verified_head), produced, mut restored, produced_anchors) in verified_pages {
             if let Some(previous) = pages.last() {
                 if previous.receipt.manifest.to.checked_add(1)
                     == Some(restored.receipt.manifest.from)
@@ -4001,6 +4059,7 @@ impl HistoryRuntime {
                     parent: Some(verified_head.parent),
                     parent_hash: head.parent_hash,
                     height: verified_head.height,
+                    signatures: None,
                 },
             )?;
             for edge in [&restored.left, &restored.right] {
@@ -4017,8 +4076,12 @@ impl HistoryRuntime {
                         parent: Some(*parent),
                         parent_hash: parent_hash.clone(),
                         height: edge.successor_height,
+                        signatures: None,
                     },
                 )?;
+            }
+            for (slot, anchor) in produced_anchors {
+                add_restore_anchor(&mut anchors, slot, anchor)?;
             }
             archived_blocks.push(produced);
             pages.push(restored);

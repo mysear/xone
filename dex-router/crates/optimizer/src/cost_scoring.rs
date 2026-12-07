@@ -128,7 +128,7 @@ impl Candidate for ExactOutAllocation {
 pub(crate) type CostEvaluator<'a, A> = dyn FnMut(&A) -> Result<CandidateCost> + 'a;
 pub(crate) struct Scorer<'a, A> {
     evaluator: &'a mut CostEvaluator<'a, A>,
-    best: Option<(A, BigInt, Amount)>,
+    best_split: Option<(A, BigInt, Amount)>,
     best_single_route: Option<(A, BigInt, Amount)>,
     evaluated: usize,
     unavailable: usize,
@@ -139,7 +139,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn new(evaluator: &'a mut CostEvaluator<'a, A>) -> Self {
         Self {
             evaluator,
-            best: None,
+            best_split: None,
             best_single_route: None,
             evaluated: 0,
             unavailable: 0,
@@ -153,8 +153,8 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn had_interruption(&self) -> bool {
         self.interrupted > 0
     }
-    pub(crate) fn best_priced_allocation(&self) -> Option<&A> {
-        self.best
+    pub(crate) fn best_priced_split(&self) -> Option<&A> {
+        self.best_split
             .as_ref()
             .filter(|_| self.unavailable == 0)
             .map(|(allocation, _, _)| allocation)
@@ -193,24 +193,36 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         cost.to_be_bytes()?;
         self.evaluated += 1;
         let objective = allocation.objective(&cost);
-        let improves = |(old, score, _): &(A, BigInt, Amount)| {
+        let best = if allocation.single_route().is_some() {
+            &mut self.best_single_route
+        } else {
+            &mut self.best_split
+        };
+        if best.as_ref().is_none_or(|(old, score, _)| {
             A::compare_score(&objective, score)
                 .then_with(|| allocation.compare_raw(old))
                 .is_gt()
-        };
-        if allocation.single_route().is_some()
-            && self.best_single_route.as_ref().is_none_or(improves)
-        {
-            self.best_single_route = Some((allocation.clone(), objective.clone(), cost.clone()));
-        }
-        if self.best.as_ref().is_none_or(improves) {
-            self.best = Some((allocation.clone(), objective, cost));
+        }) {
+            *best = Some((allocation.clone(), objective, cost));
         }
         Ok(true)
     }
-    pub(crate) fn finish(self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
+    pub(crate) fn finish(mut self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
         let priced = self.evaluated - self.unavailable - self.rejected;
-        let applied = self.best_priced_allocation().is_some();
+        let selected = if self.unavailable != 0 {
+            None
+        } else if self.best_split.as_ref().is_some_and(|(split, split_score, _)| {
+            self.best_single_route.as_ref().is_none_or(|(single, single_score, _)| {
+                A::compare_score(split_score, single_score)
+                    .then_with(|| split.compare_raw(single))
+                    .is_gt()
+            })
+        }) {
+            self.best_split.take()
+        } else {
+            self.best_single_route.clone()
+        };
+        let applied = selected.is_some();
         let mut ranking = CostRanking {
             model_version: "xone-candidate-cost-ranking/4",
             scope: if evaluated_off_grid {
@@ -233,25 +245,23 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             selected_cost_token_units: None,
             best_single_route: None,
         };
-        if applied {
-            if let Some((allocation, objective, cost)) = self.best {
-                ranking.best_single_route =
-                    self.best_single_route
-                        .and_then(|(single, baseline, single_cost)| {
-                            let edges = single.single_route()?;
-                            Some(SingleRouteCost {
-                                signed_objective_token_units: baseline.to_string(),
-                                cost_token_units: single_cost,
-                                pools: edges.iter().map(|edge| edge.pool_id.clone()).collect(),
-                                selected_improvement_token_units: (&objective - &baseline)
-                                    .magnitude()
-                                    .to_string(),
-                            })
-                        });
-                ranking.signed_objective_token_units = Some(objective.to_string());
-                ranking.selected_cost_token_units = Some(cost);
-                return (allocation, ranking);
-            }
+        if let Some((allocation, objective, cost)) = selected {
+            ranking.best_single_route =
+                self.best_single_route
+                    .and_then(|(single, baseline, single_cost)| {
+                        let edges = single.single_route()?;
+                        Some(SingleRouteCost {
+                            signed_objective_token_units: baseline.to_string(),
+                            cost_token_units: single_cost,
+                            pools: edges.iter().map(|edge| edge.pool_id.clone()).collect(),
+                            selected_improvement_token_units: (&objective - &baseline)
+                                .magnitude()
+                                .to_string(),
+                        })
+                    });
+            ranking.signed_objective_token_units = Some(objective.to_string());
+            ranking.selected_cost_token_units = Some(cost);
+            return (allocation, ranking);
         }
         (fallback, ranking)
     }

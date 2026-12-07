@@ -685,10 +685,10 @@ async fn public_history_rpc(
                     s.release_other_blocks.acquire().await.unwrap().forget();
                 }
             }
-            if mode == 59 && (100..=101).contains(&slot) && details == "none" {
+            if mode == 59 && matches!((slot, details), (100, "signatures") | (101, "none")) {
                 s.boundary_wave.wait().await;
             }
-            if details == "none" && matches!((mode, slot), (76, 100) | (77, 101)) {
+            if matches!((mode, slot, details), (76, 100, "signatures") | (77, 101, "none")) {
                 return (
                     axum::http::StatusCode::OK,
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32001}})),
@@ -701,7 +701,7 @@ async fn public_history_rpc(
                     axum::Json(json!({})),
                 );
             }
-            if mode == 60 && slot == 100 && details == "none" {
+            if mode == 60 && slot == 100 && details == "signatures" {
                 s.pending
                     .subscribe()
                     .wait_for(|unavailable| *unavailable)
@@ -862,7 +862,7 @@ async fn public_history_rpc(
                 } else {
                     blockhash(slot)
                 };
-                let block_time = if matches!(mode, 59 | 76 | 77) {
+                let block_time = if matches!(mode, 59 | 76..=78) {
                     1_700_000_000
                 } else {
                     xone_observability::now_ms() / 1000 + if mode == 6 { 60 } else { 0 }
@@ -872,6 +872,9 @@ async fn public_history_rpc(
                 match details {
                     "full" => {
                         block["transactions"] = if mode == 12 { json!([]) } else { transactions }
+                    }
+                    "signatures" if mode == 78 && slot == 99 => {
+                        block["signatures"] = json!([bs58::encode([77u8; 64]).into_string()]);
                     }
                     "signatures" if mode != 14 => {
                         block["signatures"] = json!(transactions
@@ -1982,6 +1985,16 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
         .unwrap();
     assert_eq!(conflicting["error"], "HISTORY_RESTORE_CANONICAL_CONFLICT");
     assert!(backup.calls.lock().unwrap().is_empty());
+    source.mode.store(78, Ordering::SeqCst);
+    let conflicting_signatures = restore(pins.clone())
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(conflicting_signatures["error"], "HISTORY_RESTORE_SIGNATURE_CONFLICT");
+    assert!(backup.calls.lock().unwrap().is_empty());
     let still_empty = client
         .get(&status_url)
         .bearer_auth(&h.cfg.token)
@@ -2020,7 +2033,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
         .map(|r| r["params"][0].as_u64().unwrap())
         .collect();
     slots.sort_unstable();
-    assert_eq!(slots, [100, 101, 102, 102]);
+    assert_eq!(slots, [98, 99, 100, 101, 102, 102]);
     store.restore_wave.lock().unwrap().take();
     // Each source now has only one of the two historical anchors. Both
     // serve the same current finalized block.

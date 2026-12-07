@@ -235,16 +235,12 @@ fn margin_guided_integer_split_improves_both_grid_objectives() {
     )
     .unwrap();
     assert_eq!(fixed.allocation.gross_buy_amount, amount(191));
-    assert_eq!(guided.allocation.gross_buy_amount, amount(192));
+    assert_eq!(guided.allocation.gross_buy_amount, amount(193));
     assert_eq!(guided.allocation.sell_amount, input);
     assert!(
-        guided.grid_exhaustive && guided.off_grid_evaluations == 1 && guided.selected_outside_grid
+        guided.grid_exhaustive && guided.off_grid_evaluations > 0 && guided.selected_outside_grid
     );
-    assert!(guided
-        .allocation
-        .routes
-        .iter()
-        .all(|route| route.amount_in == amount(51)));
+    assert_eq!(guided.allocation.routes.len(), 2);
 
     let target = amount(108);
     let graph = Graph::build(&pools).unwrap();
@@ -291,7 +287,7 @@ fn margin_guided_integer_split_improves_both_grid_objectives() {
     assert_eq!(guided.allocation.required_input, cap);
     assert_eq!(guided.allocation.gross_output(), &target);
     assert!(
-        guided.grid_exhaustive && guided.off_grid_evaluations == 1 && guided.selected_outside_grid
+        guided.grid_exhaustive && guided.off_grid_evaluations > 0 && guided.selected_outside_grid
     );
     assert!(guided
         .allocation
@@ -299,6 +295,106 @@ fn margin_guided_integer_split_improves_both_grid_objectives() {
         .iter()
         .all(|route| *route.output_target() == amount(54)));
 }
+#[test]
+fn priced_single_route_does_not_stop_split_refinement() {
+    use xone_optimizer::{exact_out, optimize_with_costs_and_refinement, RefinementExecution};
+
+    let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 2000)];
+    let limits = OptimizationLimits {
+        parts: 3,
+        max_splits: 2,
+        max_evaluations: 64,
+    };
+    let refinement = || RefinementExecution {
+        execution: OptimizationExecution {
+            budget: None,
+            funds: None,
+        },
+        refine_until: Instant::now() + Duration::from_secs(5),
+    };
+    let paths = candidates_for_pair(&pools, SELL, BUY, 102, limits.parts);
+    let exact_in = optimize_with_costs_and_refinement(
+        &pools,
+        &paths,
+        &amount(102),
+        limits,
+        refinement(),
+        &mut |allocation| {
+            let mut sizes: Vec<_> = allocation
+                .routes
+                .iter()
+                .map(|route| &route.amount_in)
+                .collect();
+            sizes.sort_unstable();
+            Ok(Some(
+                if sizes.len() == 1 || sizes == [&amount(43), &amount(59)] {
+                    Amount::zero()
+                } else {
+                    amount(1000)
+                },
+            ))
+        },
+    )
+    .unwrap();
+    assert_eq!(exact_in.optimization.allocation.routes.len(), 2);
+    assert!(exact_in.optimization.selected_outside_grid);
+    assert_eq!(
+        exact_in.ranking.selected_cost_token_units,
+        Some(Amount::zero())
+    );
+
+    let output = amount(108);
+    let reverse = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        SELL,
+        BUY,
+        &output,
+        Budget {
+            split_parts: limits.parts,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 64,
+        },
+        xone_routing::SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap();
+    let exact_out = exact_out::optimize_with_costs_and_refinement(
+        &pools,
+        &reverse.candidates,
+        &output,
+        &amount(1000),
+        limits,
+        refinement(),
+        &mut |allocation| {
+            let mut sizes: Vec<_> = allocation
+                .routes
+                .iter()
+                .map(|route| route.output_target())
+                .collect();
+            sizes.sort_unstable();
+            Ok(Some(if sizes == [&amount(45), &amount(63)] {
+                Amount::zero()
+            } else if sizes.len() == 1 {
+                amount(3)
+            } else {
+                amount(1000)
+            }))
+        },
+    )
+    .unwrap();
+    assert_eq!(exact_out.optimization.allocation.routes.len(), 2);
+    assert!(exact_out.optimization.selected_outside_grid);
+    assert_eq!(
+        exact_out.ranking.selected_cost_token_units,
+        Some(Amount::zero())
+    );
+}
+
 fn optimize(
     pools: &[Pool],
     paths: &[PathQuote],

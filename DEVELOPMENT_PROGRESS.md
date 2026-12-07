@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 冷恢复从已验证的归档页提取每个产出块的有序交易主签名，逐块与已登记的 finalized RPC 返回值核对。页内槽位与边界锚点共用现有期限、流量预算和多来源续验，任一签名顺序或数量冲突会拒绝整批写入。 [冷恢复核验](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
+
+- ExactIn 和 ExactOut 分别保留最佳单路和最佳拆单。单路暂时领先时，剩余预算仍可用来调整最佳可行拆单。费用排序有效时按实际候选费用选细化起点，最后用同一目标比较完整方案。报价策略更新为 `/92`。 [费用排序](dex-router/crates/optimizer/src/cost_scoring.rs)
+
 - Solana 冷恢复可用多个已登记的 finalized RPC 补齐同一批归档的锚点。每个来源先后两次复核当前锚点，成功闭合后保留其已校验的历史块，其余来源只读取缺项。所有锚点齐备后，统一核对父链、跳槽与块高度，再原子登记恢复结果。 [冷恢复](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
 
 - ExactIn 与 ExactOut 在网格计算后用剩余预算围绕已复算的最优拆单继续调整。找到更优中心后重新探索，每个步长的候选用尽后逐步减半至一个原子单位。沿用请求时限、评估上限、费用评分和已评估方案去重，剩余待评估候选计入搜索披露。报价策略更新为 `/91`。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
