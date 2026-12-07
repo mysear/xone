@@ -174,33 +174,32 @@ pub(crate) fn verify_frame_only_archive(
     Ok(observed)
 }
 
+pub(crate) struct ArchiveRetention<'a> {
+    pub protected_sessions: &'a BTreeSet<String>,
+    pub pending_segments: &'a BTreeSet<String>,
+    pub max_segments: usize,
+    pub max_bytes: u64,
+}
+
 pub(crate) fn rotate_frame_only(
     active: &Path,
     chain: &str,
     limits: FrameWalLimits,
-    protected: &BTreeSet<String>,
-    max_segments: usize,
-    max_bytes: u64,
+    retention: ArchiveRetention<'_>,
 ) -> Result<()> {
     if active.join("OWNER_SEGMENT.json").exists() || active.join("NATIVE_MANIFESTS").exists() {
         return Err(err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"));
     }
     let manifest = inspect_frame_only_wal(active, chain, limits)?;
-    if !manifest.sessions.is_disjoint(protected) {
+    if !manifest.sessions.is_disjoint(retention.protected_sessions) {
         return Err(err("WAL_SEGMENT_REFERENCES_PROTECTED"));
     }
-    if is_frame_only(active)? && read_frame_only_manifest(active, max_bytes)? != manifest {
+    if is_frame_only(active)? && read_frame_only_manifest(active, retention.max_bytes)? != manifest {
         return Err(err("WAL_FRAME_ONLY_MANIFEST_BINDING"));
     }
     prune_captured_manifests(active, &[])?;
-    write_segment_manifest(active, FRAME_ONLY_MANIFEST, FRAME_ONLY_TEMP, &manifest, max_bytes)?;
-    archive_sealed_segment(
-        active,
-        &format!("frames-{}", manifest.checksum),
-        protected,
-        max_segments,
-        max_bytes,
-    )
+    write_segment_manifest(active, FRAME_ONLY_MANIFEST, FRAME_ONLY_TEMP, &manifest, retention.max_bytes)?;
+    archive_sealed_segment(active, &format!("frames-{}", manifest.checksum), retention)
 }
 pub(crate) fn size(path: &Path) -> Result<u64> {
     let mut total = 0u64;
@@ -264,6 +263,10 @@ pub(crate) fn read_manifest(path: &Path, max_bytes: u64) -> Result<Manifest> {
     Ok(manifest)
 }
 
+pub(crate) fn owner_segment_name(proof: &CommittedWal) -> String {
+    format!("{}-{}", proof.session_id, proof.cursor.sequence)
+}
+
 pub(crate) fn recover_rotated_refs(
     active: &Path,
     proof: &CommittedWal,
@@ -273,7 +276,7 @@ pub(crate) fn recover_rotated_refs(
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     let root = active.with_extension("archives");
-    let destination = root.join(format!("{}-{}", proof.session_id, proof.cursor.sequence));
+    let destination = root.join(owner_segment_name(proof));
     match std::fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.file_type().is_dir() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -602,12 +605,11 @@ fn verify_manifest_catalog(
 pub(crate) fn rotate(
     active: &Path,
     proof: CommittedWal,
-    protected: &BTreeSet<String>,
-    max_segments: usize,
-    max_bytes: u64,
+    retention: ArchiveRetention<'_>,
     native_directories: &BTreeMap<String, PathBuf>,
     native_refs: &[NativeManifestRef],
 ) -> Result<()> {
+    let ArchiveRetention { max_segments, max_bytes, .. } = retention;
     if max_segments == 0 || max_bytes == 0 || proof.cursor.sequence == 0 {
         return Err(err("WAL_SEGMENT_BUDGET"));
     }
@@ -685,13 +687,7 @@ pub(crate) fn rotate(
         &manifest,
         max_bytes,
     )?;
-    archive_sealed_segment(
-        active,
-        &format!("{}-{}", proof.session_id, proof.cursor.sequence),
-        protected,
-        max_segments,
-        max_bytes,
-    )
+    archive_sealed_segment(active, &owner_segment_name(&proof), retention)
 }
 
 fn write_segment_manifest(
@@ -720,10 +716,9 @@ fn write_segment_manifest(
 fn archive_sealed_segment(
     active: &Path,
     name: &str,
-    protected: &BTreeSet<String>,
-    max_segments: usize,
-    max_bytes: u64,
+    retention: ArchiveRetention<'_>,
 ) -> Result<()> {
+    let ArchiveRetention { protected_sessions, pending_segments, max_segments, max_bytes } = retention;
     if max_segments == 0 || max_bytes == 0 {
         return Err(err("WAL_SEGMENT_BUDGET"));
     }
@@ -742,16 +737,20 @@ fn archive_sealed_segment(
         }
         let path = entry.path();
         let stored = size(&path)?;
-        let sessions = if is_frame_only(&path)? {
+        // The owner identifies pending segments by their durable receipt.
+        // Charge them to the same disk quota without trusting their manifest.
+        let protected = if entry.file_name().to_str().is_some_and(|name| pending_segments.contains(name)) {
+            true
+        } else if is_frame_only(&path)? {
             if path.join("OWNER_SEGMENT.json").exists() {
                 return Err(err("WAL_SEGMENT_LAYOUT"));
             }
-            read_frame_only_manifest(&path, max_bytes)?.sessions
+            !read_frame_only_manifest(&path, max_bytes)?.sessions.is_disjoint(protected_sessions)
         } else {
-            read_manifest(&path, max_bytes)?.sessions
+            !read_manifest(&path, max_bytes)?.sessions.is_disjoint(protected_sessions)
         };
         total = total.checked_add(stored).ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))?;
-        old.push((path, sessions, stored));
+        old.push((path, protected, stored));
         if old.len() > max_segments {
             return Err(err("WAL_SEGMENT_COUNT_LIMIT"));
         }
@@ -764,13 +763,13 @@ fn archive_sealed_segment(
     old.sort_by(|a, b| a.0.cmp(&b.0));
     let mut retained_count = old.len();
     let mut evictions = Vec::new();
-    for (path, sessions, stored) in old {
+    for (path, protected, stored) in old {
         if retained_count < max_segments
             && total.checked_add(sealed_bytes).is_some_and(|n| n <= max_bytes)
         {
             break;
         }
-        if sessions.is_disjoint(protected) {
+        if !protected {
             evictions.push(path);
             retained_count -= 1;
             total -= stored;
@@ -852,6 +851,17 @@ mod tests {
             commit_id: "controlled-owner-commit".into(),
         }
     }
+
+    fn retention(protected_sessions: &BTreeSet<String>, max_segments: usize) -> ArchiveRetention<'_> {
+        static NO_PENDING: std::sync::LazyLock<BTreeSet<String>> =
+            std::sync::LazyLock::new(BTreeSet::new);
+        ArchiveRetention {
+            protected_sessions,
+            pending_segments: &NO_PENDING,
+            max_segments,
+            max_bytes: 1_000_000,
+        }
+    }
     #[test]
     fn archive_revalidates_actual_record_source_binding_after_writer_close() {
         let dir = Temp::new();
@@ -859,7 +869,7 @@ mod tests {
         let mut proof = seal(&active, "actual");
         proof.session_id = "wrong-session".into();
         assert!(
-            rotate(&active, proof, &BTreeSet::new(), 4, 1000000, &BTreeMap::new(), &[]).is_err(),
+            rotate(&active, proof, retention(&BTreeSet::new(), 4), &BTreeMap::new(), &[]).is_err(),
             "a matching cursor digest cannot authorize a different source session"
         );
         assert!(active.exists());
@@ -872,23 +882,19 @@ mod tests {
         rotate(
             &active,
             first,
-            &BTreeSet::from(["first".into()]),
-            1,
-            1000000,
+            retention(&BTreeSet::from(["first".into()]), 1),
             &BTreeMap::new(),
             &[],
         )
         .unwrap();
         let second = seal(&active, "second");
         let protected = BTreeSet::from(["first".into(), "second".into()]);
-        assert!(rotate(&active, second.clone(), &protected, 1, 1000000, &BTreeMap::new(), &[]).is_err());
+        assert!(rotate(&active, second.clone(), retention(&protected, 1), &BTreeMap::new(), &[]).is_err());
         assert!(active.exists());
         rotate(
             &active,
             second,
-            &BTreeSet::from(["second".into()]),
-            1,
-            1000000,
+            retention(&BTreeSet::from(["second".into()]), 1),
             &BTreeMap::new(),
             &[],
         )
@@ -902,13 +908,38 @@ mod tests {
     }
 
     #[test]
+    fn pending_archive_is_retained_without_loading_its_damaged_manifest() {
+        let dir = Temp::new();
+        let active = dir.0.join("active");
+        let unprotected = BTreeSet::new();
+        let first = seal(&active, "first");
+        let pending_segments = BTreeSet::from([owner_segment_name(&first)]);
+        rotate(&active, first, retention(&unprotected, 2), &BTreeMap::new(), &[]).unwrap();
+        let segment = active.with_extension("archives").join("first-1");
+        std::fs::write(segment.join("OWNER_SEGMENT.json"), b"invalid").unwrap();
+
+        let second = seal(&active, "second");
+        let limits = |max_segments| ArchiveRetention {
+            pending_segments: &pending_segments,
+            ..retention(&unprotected, max_segments)
+        };
+        assert_eq!(
+            rotate(&active, second.clone(), limits(1), &BTreeMap::new(), &[]).unwrap_err().0,
+            "WAL_SEGMENT_REFERENCES_PROTECTED"
+        );
+        rotate(&active, second, limits(2), &BTreeMap::new(), &[]).unwrap();
+        assert!(segment.exists());
+        assert!(active.with_extension("archives").join("second-1").exists());
+    }
+
+    #[test]
     fn interrupted_seal_reuses_the_saved_manifest_without_a_source_directory() {
         let dir = Temp::new();
         let active = dir.0.join("active");
         let protected = BTreeSet::from(["retained".into()]);
         let roots = BTreeMap::new();
         let first = seal(&active, "retained");
-        rotate(&active, first, &protected, 1, 1_000_000, &roots, &[]).unwrap();
+        rotate(&active, first, retention(&protected, 1), &roots, &[]).unwrap();
 
         let second = seal(&active, "next");
         let filename = "next-10-10.json";
@@ -931,14 +962,14 @@ mod tests {
             load_pool_ids: Vec::new(),
         }];
         assert_eq!(
-            rotate(&active, second.clone(), &protected, 1, 1_000_000, &roots, &refs)
+            rotate(&active, second.clone(), retention(&protected, 1), &roots, &refs)
                 .unwrap_err().0,
             "WAL_SEGMENT_REFERENCES_PROTECTED"
         );
         assert!(!active.join(CAPTURED_MANIFESTS).exists());
         assert!(active.join("NATIVE_MANIFESTS").join(filename).is_file());
 
-        rotate(&active, second.clone(), &BTreeSet::new(), 1, 1_000_000, &roots, &refs).unwrap();
+        rotate(&active, second.clone(), retention(&BTreeSet::new(), 1), &roots, &refs).unwrap();
         let segment = active.with_extension("archives").join("next-1");
         let archived_manifest = segment.join("NATIVE_MANIFESTS").join(filename);
         assert!(archived_manifest.is_file());

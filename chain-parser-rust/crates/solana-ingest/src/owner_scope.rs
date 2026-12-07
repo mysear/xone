@@ -1307,6 +1307,10 @@ impl Store {
             refs.extend(l.jobs.values().map(|e| e.job.anchor.hash.clone()));
             refs.extend(l.manifests.values().map(|m| m.blockhash.clone()));
         }
+        for handoff in self.archive_handoffs()?.into_values() {
+            refs.insert(handoff.proof.blockhash);
+            refs.extend(handoff.refs.into_iter().map(|reference| reference.blockhash));
+        }
         Ok(refs)
     }
 }
@@ -1341,7 +1345,107 @@ pub(crate) struct NativeManifestRef {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub catalog_identity: String,
 }
+
+const ARCHIVE_HANDOFFS_KEY: &[u8] = b"scope/native-archive-handoffs/v1";
+
+// A stored handoff can restore the receipt inside this module. Keep public
+// CommittedWal construction restricted to owner-issued capabilities.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CommittedWal", deny_unknown_fields)]
+struct StoredArchiveWal {
+    chain: String,
+    source_id: String,
+    session_id: String,
+    wal_generation: u64,
+    cursor: crate::stream::WalCursor,
+    bank: crate::stream::BankId,
+    blockhash: String,
+    commit_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingArchiveHandoff {
+    #[serde(with = "StoredArchiveWal")]
+    pub proof: CommittedWal,
+    pub refs: Vec<NativeManifestRef>,
+}
+
 impl Store {
+    pub(crate) fn archive_handoffs(
+        &self,
+    ) -> xone_domain::Result<BTreeMap<String, PendingArchiveHandoff>> {
+        if self.uncertain {
+            return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+        }
+        let Some(raw) = self.db.get(ARCHIVE_HANDOFFS_KEY)
+            .map_err(|_| err("WAL_ARCHIVE_HANDOFF_READ"))?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let pending: BTreeMap<String, PendingArchiveHandoff> = serde_json::from_slice(&raw)
+            .map_err(|_| err("WAL_ARCHIVE_HANDOFF_ENCODING"))?;
+        for (name, handoff) in &pending {
+            if name != &crate::wal_segments::owner_segment_name(&handoff.proof)
+                || std::path::Path::new(name).file_name().and_then(|part| part.to_str())
+                    != Some(name.as_str())
+                || handoff.refs.is_empty()
+            {
+                return Err(err("WAL_ARCHIVE_HANDOFF_BINDING"));
+            }
+        }
+        Ok(pending)
+    }
+
+
+    // Called with the owner actor held, after reconciling prepared publication and
+    // confirming that the active WAL directory is absent.
+    pub(crate) fn defer_archive_handoff(&mut self, max_segments: usize) -> xone_domain::Result<usize> {
+        let mut pending = self.archive_handoffs()?;
+        let Some(mut ledger) = load(self).map_err(|e| err(&e.to_string()))? else {
+            return Ok(pending.len());
+        };
+        if ledger.manifests.is_empty() {
+            return Ok(pending.len());
+        }
+        let proof = self.recover_committed_wal()?;
+        let name = crate::wal_segments::owner_segment_name(&proof);
+        if pending.contains_key(&name) {
+            return Err(err("WAL_ARCHIVE_HANDOFF_BINDING"));
+        }
+        if pending.len() >= max_segments {
+            return Err(err("WAL_ARCHIVE_HANDOFF_LIMIT"));
+        }
+        let refs = std::mem::take(&mut ledger.manifests).into_values().collect();
+        pending.insert(name, PendingArchiveHandoff { proof, refs });
+        let handoffs = serde_json::to_vec(&pending).map_err(|_| err("WAL_ARCHIVE_HANDOFF_ENCODING"))?;
+        // Bound the separate history registry using the site's owner metadata budget.
+        if handoffs.len() as u64 > ledger.max_bytes {
+            return Err(err("WAL_ARCHIVE_HANDOFF_LIMIT"));
+        }
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, encoded(&ledger, ledger.max_bytes).map_err(|e| err(&e.to_string()))?);
+        batch.put(ARCHIVE_HANDOFFS_KEY, handoffs);
+        self.owner_write(batch)?;
+        Ok(pending.len())
+    }
+
+    pub(crate) fn finish_archive_handoff(&mut self, name: &str, commit_id: &str) -> xone_domain::Result<()> {
+        let mut pending = self.archive_handoffs()?;
+        if pending.get(name).is_none_or(|handoff| handoff.proof.commit_id != commit_id) {
+            return Err(err("WAL_ARCHIVE_HANDOFF_BINDING"));
+        }
+        pending.remove(name);
+        let mut batch = WriteBatch::default();
+        if pending.is_empty() {
+            batch.delete(ARCHIVE_HANDOFFS_KEY);
+        } else {
+            batch.put(ARCHIVE_HANDOFFS_KEY, serde_json::to_vec(&pending)
+                .map_err(|_| err("WAL_ARCHIVE_HANDOFF_ENCODING"))?);
+        }
+        self.owner_write(batch)
+    }
+
     pub(crate) fn active_manifest_refs(&self) -> xone_domain::Result<Vec<NativeManifestRef>> {
         Ok(load(self)
             .map_err(|e| err(&e.to_string()))?
@@ -1389,6 +1493,88 @@ impl Store {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn archive_handoff_detaches_active_references_durably_until_verified() {
+        let path = std::env::temp_dir().join(format!(
+            "xone-archive-handoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut snapshot = crate::owner_baseline::snapshot(1000);
+        let r = &snapshot.reference;
+        let mut db = Store::open(&path, &r.owner_service, r.owner_assignment_version).unwrap();
+        let fence = Fence {
+            chain_key: r.block.chain_key.clone(),
+            chain_identity: "localnet".into(),
+            owner: r.owner_service.clone(),
+            assignment: r.owner_assignment_version,
+            generation: r.online_generation,
+            canonical_epoch: r.canonical_epoch,
+            writer_epoch: r.writer_epoch,
+            adapter_version: r.adapter_set_hash.clone(),
+            schema_version: r.schema_version.to_string(),
+        };
+        let reference = NativeManifestRef {
+            filename: "previous-99-99.json".into(),
+            blockhash: "previous-bank".into(),
+            sha256: "1".repeat(64),
+            bytes: 10,
+            pool_ids: Vec::new(),
+            load_pool_ids: Vec::new(),
+            catalog_identity: String::new(),
+        };
+        let ledger = Ledger {
+            version: 1,
+            max_bytes: 1_000_000,
+            session: db.scope_session,
+            fence: fence.clone(),
+            until: 5000,
+            jobs: BTreeMap::new(),
+            data: BTreeMap::new(),
+            commits: BTreeMap::new(),
+            intent: None,
+            demands: BTreeMap::new(),
+            manifests: BTreeMap::from([(reference.filename.clone(), reference.clone())]),
+        };
+        let receipt = StoredWalCommit {
+            reference: r.clone(),
+            proof: OnlineScopeCommit {
+                job_id: "scope".into(),
+                fence,
+                cursor: 2,
+                commit_id: "owner-commit".into(),
+            },
+        };
+        snapshot.source = serde_json::json!({
+            "version": 1, "kind": "Yellowstone", "source_id": "public", "session_id": "last",
+            "proto_commit": "tested", "bank_id": 100, "wal_generation": 1, "wal_cursor": 2,
+            "wal_record_sha256": "2".repeat(64), "manifest_sha256": "3".repeat(64),
+            "catalog_revision": 1, "catalog_identity": "4".repeat(64)
+        }).to_string();
+        db.publish_baseline(snapshot).unwrap();
+        let mut batch = WriteBatch::default();
+        batch.put(KEY, encoded(&ledger, ledger.max_bytes).unwrap());
+        batch.put(NATIVE_WAL_CHECKPOINT_KEY, serde_json::to_vec(&receipt).unwrap());
+        db.owner_write(batch).unwrap();
+
+        assert_eq!(db.defer_archive_handoff(0).unwrap_err().0, "WAL_ARCHIVE_HANDOFF_LIMIT");
+        assert_eq!(db.active_manifest_refs().unwrap(), [reference.clone()]);
+        assert_eq!(db.defer_archive_handoff(1).unwrap(), 1);
+        db.reopen().unwrap();
+        assert!(db.active_manifest_refs().unwrap().is_empty());
+        assert_eq!(db.defer_archive_handoff(1).unwrap(), 1);
+        assert!(db.protected_manifest_hashes().unwrap().contains(&reference.blockhash));
+        assert_eq!(db.archive_handoffs().unwrap()["last-2"].refs, [reference.clone()]);
+        assert!(db.finish_archive_handoff("last-2", "unrelated-commit").is_err());
+        db.finish_archive_handoff("last-2", "owner-commit").unwrap();
+        db.reopen().unwrap();
+        assert!(db.archive_handoffs().unwrap().is_empty());
+        assert!(!db.protected_manifest_hashes().unwrap().contains(&reference.blockhash));
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn scope_account_payload_reads_legacy_arrays_and_writes_base64() {
         let mut stored = serde_json::json!({

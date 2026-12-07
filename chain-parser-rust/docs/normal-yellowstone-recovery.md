@@ -620,12 +620,19 @@ When absent, archive count uses max_stream_slots and total archive physical
 file bytes use max_wal_bytes. Native sidecars count toward that physical budget.
 A protected-capacity conflict fails closed. Rotation also uses a conservative
 combined raw/native byte threshold and a completed-bank-count threshold.
-Restart retries an interrupted seal before subscribing again. If the rename
-completed, recovery checks the archived owner receipt against the active
-manifest references, reopens the sealed WAL read-only, and verifies its frame
-chain, session inventory, checkpoint and uncommitted tail. It also verifies
-the exact Bank manifest inventory, digests and referenced catalogs before
-clearing the active references. Failed verification preserves those references.
+Restart retries an interrupted seal in the active WAL before subscribing again.
+If the active WAL directory is absent and the owner still holds native manifest
+references, the owner atomically transfers those references and their committed
+receipt to a bounded history registry. The parser can resume HEAD_FIRST capture
+while a separate worker checks the archived receipt, reopens the sealed WAL
+read-only, and verifies its frame chain, session inventory, checkpoint and
+uncommitted tail. The worker releases the references after verifying the exact
+Bank manifest inventory, digests and referenced catalogs. Failed verification
+retains the references for retry and is exposed through
+`archive_handoffs_pending` and `archive_handoff_last_error` in stream status.
+Pending segments remain protected from eviction and count toward archive quotas.
+The registry uses the configured archive segment count and a separate allocation
+equal to the owner metadata byte budget.
 If the active WAL reaches capacity before its first Bank
 commit, the parser seals the durable raw frames with `FRAME_ONLY_SEGMENT.json`
 and opens a fresh source session. Raw-only segments share the same retention

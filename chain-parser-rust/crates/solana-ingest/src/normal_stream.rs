@@ -32,6 +32,8 @@ pub struct StreamStatus {
     pub source_to_receive_ms: Option<u64>,
     pub receive_to_publish_ms: Option<u64>,
     pub catalog_identity: String,
+    pub archive_handoffs_pending: usize,
+    pub archive_handoff_last_error: String,
     pub last_error: String,
 }
 
@@ -198,6 +200,18 @@ impl Parser {
         self,
         chain: Chain,
         cfg: YellowstoneConfig,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        tokio::join!(
+            self.run_stream_sessions(&chain, &cfg, stop.clone()),
+            self.reconcile_archive_handoffs(&chain, &cfg, stop),
+        );
+    }
+
+    async fn run_stream_sessions(
+        &self,
+        chain: &Chain,
+        cfg: &YellowstoneConfig,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
         let mut try_replay = false;
@@ -218,7 +232,7 @@ impl Parser {
                 s.source_id = source.source_id.clone();
             });
             let result = self
-                .stream_connection(&chain, &cfg, source, &mut stop, try_replay)
+                .stream_connection(chain, cfg, source, &mut stop, try_replay)
                 .await;
             let was_live = self
                 .stream_status(&chain.key)
@@ -231,7 +245,7 @@ impl Parser {
             });
             {
                 let _actor = self.chain_actors[&chain.key].lock().await;
-                if let Err(error) = self.revoke_scope(&chain).await {
+                if let Err(error) = self.revoke_scope(chain).await {
                     self.logger.event(
                         "error",
                         "stream_scope_revocation_failed",
@@ -290,6 +304,76 @@ impl Parser {
         }
         self.stream_update(&chain.key, |s| s.phase = "STOPPED".into());
     }
+
+    async fn reconcile_archive_handoffs(
+        &self,
+        chain: &Chain,
+        cfg: &YellowstoneConfig,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
+        let (limits, _, max_bytes) = wal_retention_limits(cfg);
+        let mut after = String::new();
+        while !*stop.borrow() {
+            let result: Result<()> = async {
+                let mut pending = self.stores[&chain.key]
+                    .lock()
+                    .map_err(|_| err("STATE_LOCK_POISONED"))?
+                    .archive_handoffs()?;
+                let count = pending.len();
+                self.stream_update(&chain.key, |status| status.archive_handoffs_pending = count);
+                let Some(name) = pending.keys().find(|name| name.as_str() > after.as_str())
+                    .or_else(|| pending.keys().next()).cloned()
+                else {
+                    return Ok(());
+                };
+                let Ok(permit) = self.archived_bank_reads[&chain.key].clone().try_lock_owned() else {
+                    return Ok(());
+                };
+                after.clone_from(&name);
+                let handoff = pending.remove(&name)
+                    .ok_or_else(|| err("WAL_ARCHIVE_HANDOFF_BINDING"))?;
+                let commit_id = handoff.proof.commit_id.clone();
+                let archive = path.clone();
+                let shutdown = stop.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    crate::wal_segments::recover_rotated_refs(
+                        &archive, &handoff.proof, &handoff.refs, limits, max_bytes,
+                        &|| *shutdown.borrow(),
+                    )
+                }).await.map_err(|_| err("WAL_SEGMENT_WORKER"))??;
+                // The historical scan holds neither the chain actor nor the owner store.
+                self.stores[&chain.key]
+                    .lock()
+                    .map_err(|_| err("STATE_LOCK_POISONED"))?
+                    .finish_archive_handoff(&name, &commit_id)?;
+                self.stream_update(&chain.key, |status| {
+                    status.archive_handoffs_pending = status.archive_handoffs_pending.saturating_sub(1);
+                    status.archive_handoff_last_error.clear();
+                });
+                Ok(())
+            }.await;
+            if let Err(error) = result {
+                if *stop.borrow() {
+                    break;
+                }
+                self.stream_update(&chain.key, |status| {
+                    status.archive_handoff_last_error = error.0.clone();
+                });
+                self.logger.event(
+                    "warn",
+                    "yellowstone_archive_handoff_pending",
+                    json!({"chain_key":chain.key,"error_code":error.0}),
+                );
+            }
+            tokio::select! {
+                _ = stop.changed() => {},
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+        }
+    }
+
     async fn stream_connection(
         &self,
         chain: &Chain,
@@ -303,36 +387,15 @@ impl Parser {
             let _actor = self.chain_actors[&chain.key].lock().await;
             self.recover_prepared_owner(chain, false).await?;
         }
-        let wal_limits = FrameWalLimits {
-            max_frame_bytes: cfg.max_frame_bytes,
-            max_total_bytes: cfg.max_wal_bytes,
-            max_records: cfg.max_wal_records,
-        };
+        let (wal_limits, max_segments, _) = wal_retention_limits(cfg);
         if !path.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
             let _actor = self.chain_actors[&chain.key].lock().await;
-            let retired = {
-                let store = self.stores[&chain.key]
-                    .lock()
-                    .map_err(|_| err("STATE_LOCK_POISONED"))?;
-                let refs = store.active_manifest_refs()?;
-                if refs.is_empty() { None } else { Some((store.recover_committed_wal()?, refs)) }
-            };
-            if let Some((proof, refs)) = retired {
-                let archive = path.clone();
-                let shutdown = stop.clone();
-                let max_bytes = cfg.archive_retention.as_ref()
-                    .map_or(cfg.max_wal_bytes as u64, |retention| retention.max_bytes);
-                let archived = tokio::task::spawn_blocking(move || {
-                    crate::wal_segments::recover_rotated_refs(
-                        &archive, &proof, &refs, wal_limits, max_bytes, &|| *shutdown.borrow(),
-                    )?;
-                    Ok::<_, xone_domain::Error>(refs)
-                }).await.map_err(|_| err("WAL_SEGMENT_WORKER"))??;
-                self.stores[&chain.key]
-                    .lock()
-                    .map_err(|_| err("STATE_LOCK_POISONED"))?
-                    .release_manifest_refs(&archived)?;
-            } else {
+            let pending = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?
+                .defer_archive_handoff(max_segments)?;
+            self.stream_update(&chain.key, |status| status.archive_handoffs_pending = pending);
+            if pending == 0 {
                 crate::wal_segments::sync_archive_handoff(&path)?;
             }
         }
@@ -430,6 +493,8 @@ impl Parser {
                 if cfg.has_source(&proof.source_id)
                     && proof.bank.slot == last.block.number_or_slot
                     && proof.blockhash == last.block.hash
+                    && !store.archive_handoffs()?
+                        .contains_key(&crate::wal_segments::owner_segment_name(&proof))
                 {
                     proof.bank.slot.checked_add(1)
                 } else {
@@ -935,14 +1000,18 @@ impl Parser {
         path: &std::path::Path,
         proof: Option<crate::owner_scope::CommittedWal>,
     ) -> Result<()> {
-        let (protected, native_refs) = {
+        let (protected_sessions, pending_segments, native_refs) = {
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
             if store.prepared()?.is_some() {
                 return Err(err("WAL_SEGMENT_OWNER_RECONCILE_REQUIRED"));
             }
-            (store.protected_wal_sessions()?, store.active_manifest_refs()?)
+            (
+                store.protected_wal_sessions()?,
+                store.archive_handoffs()?.into_keys().collect(),
+                store.active_manifest_refs()?,
+            )
         };
         let completed_refs = native_refs.clone();
         let native_directories = std::iter::once((&cfg.source_id, &cfg.manifest_directory))
@@ -950,28 +1019,20 @@ impl Parser {
             .map(|(id, directory)| (id.clone(), self.config.resolve(directory)))
             .collect();
         let archive_path = path.to_path_buf();
-        let max_segments = cfg
-            .archive_retention
-            .as_ref()
-            .map_or(cfg.max_stream_slots, |a| a.max_segments);
-        let max_bytes = cfg
-            .archive_retention
-            .as_ref()
-            .map_or(cfg.max_wal_bytes as u64, |a| a.max_bytes);
-        let limits = FrameWalLimits {
-            max_frame_bytes: cfg.max_frame_bytes,
-            max_total_bytes: cfg.max_wal_bytes,
-            max_records: cfg.max_wal_records,
-        };
+        let (limits, max_segments, max_bytes) = wal_retention_limits(cfg);
         let chain_key = chain.key.clone();
         tokio::task::spawn_blocking(move || {
+            let retention = crate::wal_segments::ArchiveRetention {
+                protected_sessions: &protected_sessions,
+                pending_segments: &pending_segments,
+                max_segments,
+                max_bytes,
+            };
             if let Some(proof) = proof {
                 crate::wal_segments::rotate(
                     &archive_path,
                     proof,
-                    &protected,
-                    max_segments,
-                    max_bytes,
+                    retention,
                     &native_directories,
                     &native_refs,
                 )
@@ -980,9 +1041,7 @@ impl Parser {
                     &archive_path,
                     &chain_key,
                     limits,
-                    &protected,
-                    max_segments,
-                    max_bytes,
+                    retention,
                 )
             } else {
                 Err(err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"))
@@ -998,6 +1057,18 @@ impl Parser {
             .map_err(|_| err("STATE_LOCK_POISONED"))?
             .release_manifest_refs(&completed_refs)
     }
+}
+fn wal_retention_limits(cfg: &YellowstoneConfig) -> (FrameWalLimits, usize, u64) {
+    let (max_segments, max_bytes) = cfg.archive_retention.as_ref()
+        .map_or((cfg.max_stream_slots, cfg.max_wal_bytes as u64), |retention| {
+            (retention.max_segments, retention.max_bytes)
+        });
+    let limits = FrameWalLimits {
+        max_frame_bytes: cfg.max_frame_bytes,
+        max_total_bytes: cfg.max_wal_bytes,
+        max_records: cfg.max_wal_records,
+    };
+    (limits, max_segments, max_bytes)
 }
 fn failover_eligible(code: &str) -> bool {
     code.starts_with("YELLOWSTONE_")
