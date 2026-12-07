@@ -8,11 +8,13 @@
 //! Yellowstone metadata alone MUST map to `UnknownYellowstoneMetadata`, never to
 //! `VersionedBankManifest`. This module supplies no such external bank authority.
 mod transaction_metadata;
+mod transaction_message;
 
 use rocksdb::{DBRecoveryMode, IteratorMode, Options, WriteBatch, WriteOptions, DB};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use solana_instruction_error::InstructionError;
+use solana_message::VersionedMessage;
 use solana_transaction_error::TransactionError;
 use std::{
     cmp::Ordering,
@@ -2168,46 +2170,20 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     let transaction = f.bytes(3)?;
     let signed = fields(transaction, limits)?;
     signed.allowed(&[1, 2])?;
-    let mut signatures = signed.repeated(1);
-    if signatures.next().transpose()? != Some(signature.as_slice()) {
-        return Err(err("STREAM_TRANSACTION_SIGNATURE_MISMATCH"));
-    }
-    let mut signature_count = 1;
-    for signature in signatures {
-        if signature?.len() != 64 {
-            return Err(proto_error());
-        }
-        signature_count += 1;
-    }
-    let message = fields(signed.bytes(2)?, limits)?;
-    let header = fields(message.bytes(1)?, limits)?;
-    let required_signatures = header.number(1)?;
-    let static_keys = message.repeated(2).try_fold(0u64, |count, key| {
-        if key?.len() != 32 {
-            return Err(proto_error());
-        }
-        Ok(count + 1)
-    })?;
-    if signature_count != required_signatures
-        || required_signatures > static_keys
-        || header.number(2)? >= required_signatures
-        || header.number(3)? > static_keys - required_signatures
-        || message.bytes(3)?.len() != 32
-    {
-        return Err(proto_error());
-    }
+    let message = transaction_message::decode(&fields(signed.bytes(2)?, limits)?, limits)?;
     let meta = f.bytes(4)?;
     let status = fields(meta, limits)?;
     let failure = project_transaction_failure(&status, limits)?;
     let error = failure.as_ref().map(|failure| &failure.error);
     let (instruction_count, inner_instruction_count, account_count) =
-        project_transaction_layout(&message, &status, static_keys, error, limits)?;
+        project_transaction_layout(&message, &status, error, limits)?;
     transaction_metadata::decode(
         &status,
         account_count,
         failed_before_execution(error, &status),
         limits,
     )?;
+    transaction_message::verify_signatures(&signed, &message, &signature)?;
     Ok(TransactionUpdate {
         bank,
         index: f.number(5)?,
@@ -2321,23 +2297,16 @@ fn failed_before_execution(failure: Option<&TransactionError>, status: &Fields<'
 }
 
 fn project_transaction_layout(
-    message: &Fields<'_>,
+    message: &VersionedMessage,
     status: &Fields<'_>,
-    static_keys: u64,
     failure: Option<&TransactionError>,
     limits: StreamLimits,
 ) -> Result<(u64, u64, usize)> {
-    let versioned = message.boolean(5)?;
-    let has_config = transaction_config(message, limits)?.is_some();
+    let static_keys = message.static_account_keys().len() as u64;
     let mut expected_loaded = [0u64; 2];
-    for lookup in message.repeated(6) {
-        let lookup = fields(lookup?, limits)?;
-        if !versioned || has_config || lookup.bytes(1)?.len() != 32 {
-            return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
-        }
-        for (position, field) in [2, 3].into_iter().enumerate() {
-            expected_loaded[position] += lookup.optional_bytes(field)?.map_or(0, |v| v.len() as u64);
-        }
+    for lookup in message.address_table_lookups().unwrap_or_default() {
+        expected_loaded[0] += lookup.writable_indexes.len() as u64;
+        expected_loaded[1] += lookup.readonly_indexes.len() as u64;
     }
     let keys = static_keys + expected_loaded[0] + expected_loaded[1];
     if keys > 256 {
@@ -2371,10 +2340,13 @@ fn project_transaction_layout(
         }
         Ok(())
     };
-    let mut instructions = 0;
-    for instruction in message.repeated(4) {
-        check_instruction(&fields(instruction?, limits)?, 1..static_keys, keys)?;
-        instructions += 1;
+    let instructions = message.instructions().len() as u64;
+    for instruction in message.instructions() {
+        if !(1..static_keys).contains(&u64::from(instruction.program_id_index))
+            || instruction.accounts.iter().any(|index| u64::from(*index) >= keys)
+        {
+            return Err(err("STREAM_TRANSACTION_INSTRUCTION_INDEX"));
+        }
     }
     if failed_instruction.is_some_and(|index| index >= instructions) {
         return Err(err("STREAM_TRANSACTION_FAILURE_INDEX"));

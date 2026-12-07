@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana Yellowstone 投影用与 Agave v4.3.0 对齐的 SDK 还原 Legacy、v0、v1 原生签名消息，按静态账户顺序验全部 Ed25519 签名。单笔交易、完整区块及原帧重放共用校验，原始交易和回执字节继续落盘。新增替换区块哈希、修改 v1 内联配置及替换第二签名的回归，功能测试待统一执行。 [消息还原和验签](chain-parser-rust/crates/solana-ingest/src/stream/transaction_message.rs)
+
 - ExactIn 和 ExactOut 的共享池容量拆单在原顺序和逆序之外，优先尝试会改变共享状态的相对顺序。每组最多提供八个顺序，不同路线组轮流复算。换序保留每腿整数金额，ExactOut 的首位限制和整单输入上限继续参与校验。新增三腿换序及首位限制回归，报价策略更新为 `/177`，功能测试待统一执行。 [共享池容量拆单](dex-router/crates/optimizer/src/search.rs)
 
 - Solana Yellowstone 在完整 Bank 提交前，把带交易签名的账户写入关联到同 Bank 的主签名和声明可写账户，包括地址查找表加载的账户。回执提供写后余额时核对 lamport，提供 SPL Token 余额时按账户数据核对 mint、持有者、代币程序和原始整数金额。在线与封存复验共用组块校验，无签名系统写入沿用原生清单。补充交易身份、只读账户及余额不一致回归，功能测试待统一执行。 [回执与写入校验](chain-parser-rust/crates/solana-ingest/src/stream/transaction_metadata.rs)

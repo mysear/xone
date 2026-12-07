@@ -22,8 +22,10 @@ xone-kafka-transport = { path = "../kafka-transport" }
 xone-control = { path = "../control" }
 
 prost.workspace = true
-# Match the transaction error wire types in the pinned Yellowstone source.
+# Match the transaction wire types and signature checks in the pinned validator.
 solana-instruction-error = "=2.5.0"
+solana-message = { version = "=4.5.0", features = ["wincode"] }
+solana-signature = { version = "=3.5.2", features = ["verify"] }
 solana-transaction-error = { version = "=3.4.0", features = ["serde", "wincode"] }
 wincode = "=0.6.1"
 tonic = { version = "0.14.2", default-features = false, features = ["transport", "tls-ring", "tls-webpki-roots", "codegen", "router"] }
@@ -34,6 +36,7 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["all
 
 [dev-dependencies]
 flate2 = "1"
+ring = "0.17"
 xone-bank-source = {path="../bank-source"}
 
 [features]
