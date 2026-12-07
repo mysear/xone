@@ -1284,12 +1284,16 @@ fn validate_page_evidence_with_cancel(
                     if h != p.head.hash
                         || previous != p.head.parent_hash
                         || head_parent.is_some_and(|p| p != parent)
-                        || head_time_and_height.is_some_and(|facts| facts != time_and_height)
                     {
                         return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
                     }
                     head_parent = Some(parent);
-                    head_time_and_height = Some(time_and_height);
+                    let height = match head_time_and_height {
+                        Some(previous) => reconcile_block_height(previous, time_and_height)
+                            .map_err(|_| err("HISTORY_CANONICAL_HEAD_CHANGED"))?,
+                        None => time_and_height.1,
+                    };
+                    head_time_and_height = Some((time_and_height.0, height));
                     heads += 1;
                 } else if slot > p.to
                     && slot < p.head.slot
@@ -2265,7 +2269,9 @@ impl PublicSource {
         // Splitting the durable queue depends on this observation. Close
         // the read on the same source after checking its retained block.
         let closing = self.head_receipts(c).await?;
-        if closing.parent != head.parent || closing.time_and_height != head.time_and_height {
+        if closing.parent != head.parent
+            || reconcile_block_height(head.time_and_height, closing.time_and_height).is_err()
+        {
             return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
         }
         Ok(RetentionObservation {
@@ -2634,7 +2640,9 @@ impl PublicSource {
             }
             page.skipped = skipped_ranges(c.from, page.to, retained);
             let closing = self.check_head(c, heads, HeadReadPhase::Closing).await?;
-            if head_parent != closing.parent || head_time_and_height != closing.time_and_height {
+            if head_parent != closing.parent
+                || reconcile_block_height(head_time_and_height, closing.time_and_height).is_err()
+            {
                 return Err(err("HISTORY_CANONICAL_HEAD_CHANGED"));
             }
             let mut closing = closing.receipts;
