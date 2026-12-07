@@ -517,7 +517,7 @@ impl Solver<'_, '_, '_> {
         let mut needs_ordered_replay = false;
         let mut grid_evaluation_limit = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
-            'states: for mask in 0..count {
+            for mask in 0..count {
                 if mask.count_ones() as usize >= splits {
                     continue;
                 }
@@ -551,6 +551,11 @@ impl Solver<'_, '_, '_> {
                             let quote = match quotes.entry((index, target.clone())) {
                                 Entry::Occupied(entry) => entry.into_mut(),
                                 Entry::Vacant(entry) => {
+                                    if needs_ordered_replay {
+                                        // Finish strict-delivery combinations from the cache
+                                        // and leave further probes to ordered replay.
+                                        continue;
+                                    }
                                     self.execution
                                         .check(self.best.is_some() || best_mask.is_some())?;
                                     // Keep an evaluation to replay the winner on the full snapshot.
@@ -566,7 +571,6 @@ impl Solver<'_, '_, '_> {
                                         // Gross output is a tie-breaker and has a width limit.
                                         // One minimum-input cell cannot represent both constraints.
                                         needs_ordered_replay = true;
-                                        break 'states;
                                     }
                                     let quote = quote.filter(|quote| quote.amount_out == target);
                                     entry.insert(quote.map(|quote| quote.amount_in))
