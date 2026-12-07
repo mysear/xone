@@ -55,8 +55,16 @@ func (s *Store) pendingHistoryBaseline() (pendingHistoryBaseline, error) {
 		return ref, err
 	}
 	defer closer.Close()
-	err = json.Unmarshal(raw, &ref)
-	return ref, err
+	if err = json.Unmarshal(raw, &ref); err != nil {
+		return pendingHistoryBaseline{}, err
+	}
+	for i, gap := range ref.Gaps {
+		if gap.From > gap.To || gap.To >= ref.Block.Number || len(gap.Reason) > 256 ||
+			(i > 0 && gap.From <= ref.Gaps[i-1].To) {
+			return pendingHistoryBaseline{}, ErrHistoryState
+		}
+	}
+	return ref, nil
 }
 
 func (s *Store) stageHistoryBaseline(batch *pebble.Batch, ref domain.SnapshotRef, gaps []domain.Gap) error {
@@ -80,6 +88,9 @@ func (s *Store) stageHistoryBaseline(batch *pebble.Batch, ref domain.SnapshotRef
 	for _, gap := range gaps {
 		if gap.From >= ref.Block.Number {
 			break
+		}
+		if gap.From > gap.To || len(gap.Reason) > 256 {
+			return errors.New("HISTORY_GAP")
 		}
 		gap.To = min(gap.To, ref.Block.Number-1)
 		if len(retained) > 0 && gap.From <= retained[len(retained)-1].To {
