@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 冷恢复可用多个已登记的 finalized RPC 补齐同一批归档的锚点。每个来源先后两次复核当前锚点，成功闭合后保留其已校验的历史块，其余来源只读取缺项。所有锚点齐备后，统一核对父链、跳槽与块高度，再原子登记恢复结果。 [冷恢复](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
+
+- ExactIn 与 ExactOut 在网格计算后用剩余预算围绕已复算的最优拆单继续调整。找到更优中心后重新探索，每个步长的候选用尽后逐步减半至一个原子单位。沿用请求时限、评估上限、费用评分和已评估方案去重，剩余待评估候选计入搜索披露。报价策略更新为 `/91`。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
+
 - Go 写入端和 Rust 报价副本以父快照的 bitmap 为起点，按块和日志位置应用 Mint、Burn，再核对范围内每次 V3 类 Swap 跨 tick 后的活跃流动性。遇到超出已覆盖窗口的 Swap 时，用该事件记录的活跃流动性作为下一次核对的起点。 [Go 复算](chain-parser-go/internal/reducer/swap_transition.go) · [Rust 复算](dex-router/crates/domain/src/swap_transition.rs)
 
 - LFJ v2.1 的独立池路线进入 ExactIn 与 ExactOut 的整数分配网格，仍检查物理池重复和关联钱包会计。双向选中方案必须按序重放，保留逐 bin 费用和 ExactOut 实际到账。报价搜索策略更新为 `/90`。 [网格准入](dex-router/crates/optimizer/src/search.rs)

@@ -685,8 +685,14 @@ async fn public_history_rpc(
                     s.release_other_blocks.acquire().await.unwrap().forget();
                 }
             }
-            if mode == 59 && (100..=102).contains(&slot) && details == "none" {
-                s.head_wave.wait().await;
+            if mode == 59 && (100..=101).contains(&slot) && details == "none" {
+                s.boundary_wave.wait().await;
+            }
+            if details == "none" && matches!((mode, slot), (76, 100) | (77, 101)) {
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32001}})),
+                );
             }
             if mode == 60 && slot == 101 && details == "none" {
                 s.pending.send_replace(true);
@@ -856,8 +862,13 @@ async fn public_history_rpc(
                 } else {
                     blockhash(slot)
                 };
+                let block_time = if matches!(mode, 59 | 76 | 77) {
+                    1_700_000_000
+                } else {
+                    xone_observability::now_ms() / 1000 + if mode == 6 { 60 } else { 0 }
+                };
                 let mut block = json!({"blockhash":hash, "previousBlockhash":previous,
-                       "parentSlot":parent, "blockTime":xone_observability::now_ms()/1000+if mode==6{60}else{0}});
+                       "parentSlot":parent, "blockTime":block_time});
                 match details {
                     "full" => {
                         block["transactions"] = if mode == 12 { json!([]) } else { transactions }
@@ -2009,9 +2020,14 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
         .map(|r| r["params"][0].as_u64().unwrap())
         .collect();
     slots.sort_unstable();
-    assert_eq!(slots, [100, 101, 102]);
+    assert_eq!(slots, [100, 101, 102, 102]);
     store.restore_wave.lock().unwrap().take();
-    backup.mode.store(0, Ordering::SeqCst);
+    // Each source now has only one of the two historical anchors. Both
+    // serve the same current finalized block.
+    source.mode.store(76, Ordering::SeqCst);
+    backup.mode.store(77, Ordering::SeqCst);
+    source.calls.lock().unwrap().clear();
+    backup.calls.lock().unwrap().clear();
     let repeated = restore(pins)
         .send()
         .await
@@ -2022,6 +2038,14 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
         .await
         .unwrap();
     assert_eq!(repeated["restored"], 0);
+    for (rpc, available_slot) in [(&source, 101), (&backup, 100)] {
+        let calls = rpc.calls.lock().unwrap();
+        let slots = calls.iter().filter(|call| call["method"] == "getBlock")
+            .filter_map(|call| call["params"][0].as_u64())
+            .collect::<Vec<_>>();
+        assert!(slots.contains(&available_slot), "available anchor was never verified: {slots:?}");
+        assert_eq!(slots.iter().filter(|&&slot| slot == 102).count(), 2);
+    }
     let rebuilt = client
         .get(format!("{url}{receipt_path}"))
         .bearer_auth(&h.cfg.token)

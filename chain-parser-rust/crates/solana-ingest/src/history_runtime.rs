@@ -872,6 +872,12 @@ struct RestoreAnchor {
     height: Option<u64>,
 }
 
+#[derive(Default)]
+struct RestoreWitnesses {
+    head: Option<(u64, BlockTimeAndHeight)>,
+    blocks: BTreeMap<u64, (u64, Option<u64>)>,
+}
+
 struct VerifiedHistoryHead {
     parent: u64,
     height: Option<u64>,
@@ -2268,6 +2274,124 @@ impl PublicSource {
             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
         }
         Ok((parent, facts))
+    }
+
+    async fn verify_restore_anchors(
+        &self,
+        target: &RestoreTarget,
+        anchors: &BTreeMap<u64, RestoreAnchor>,
+        witnesses: &Mutex<RestoreWitnesses>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let genesis = async {
+            if self.call("getGenesisHash", json!([])).await?.as_str()
+                != Some(&target.dataset.genesis_hash)
+            {
+                return Err(err("HISTORY_GENESIS_MISMATCH"));
+            }
+            Ok(())
+        };
+        let (_, finalized) = tokio::try_join!(
+            genesis,
+            self.call("getSlot", json!([{"commitment":"finalized"}])),
+        )?;
+        let current = target.head.slot;
+        if finalized
+            .as_u64()
+            .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
+            < current
+        {
+            return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
+        }
+        let expected = anchors
+            .get(&current)
+            .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
+        let opening = self.verify_restore_anchor(current, expected).await?;
+        let pending = {
+            let witnessed = witnesses.lock().map_err(|_| err("HISTORY_READ"))?;
+            anchors
+                .iter()
+                .rev()
+                .filter(|(&slot, _)| slot != current && !witnessed.blocks.contains_key(&slot))
+                .collect::<Vec<_>>()
+        };
+        let mut blocks = BTreeMap::new();
+        let mut unavailable = None;
+        if !pending.is_empty() {
+            // Leave part of this source's attempt for closing the current
+            // anchor, so verified slots survive a slow or unavailable read.
+            let check_until =
+                deadline - deadline.saturating_duration_since(tokio::time::Instant::now()) / 4;
+            let mut checks = pending.into_iter().map(|(&slot, anchor)| async move {
+                let (parent, (_, height)) = self.verify_restore_anchor(slot, anchor).await?;
+                Ok::<_, xone_domain::Error>((slot, parent, height))
+            });
+            let mut reads = stream::FuturesUnordered::new();
+            reads.extend(checks.by_ref().take(RESTORE_PARALLEL_READS));
+            let mut continue_reading = true;
+            while !reads.is_empty() {
+                let result = match tokio::time::timeout_at(check_until, reads.next()).await {
+                    Ok(Some(result)) => result,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if unavailable.is_none() {
+                            unavailable = Some(err("HISTORY_SOURCE_DEADLINE"));
+                        }
+                        break;
+                    }
+                };
+                match result {
+                    Ok((slot, parent, height)) => {
+                        blocks.insert(slot, (parent, height));
+                    }
+                    Err(error) => {
+                        if !can_shorten_transaction_read(&error) {
+                            return Err(error);
+                        }
+                        // A pruned slot describes an individual gap. A
+                        // failed transport or response budget applies to
+                        // this source while outstanding reads drain.
+                        continue_reading &= can_probe_retention(&error);
+                        if unavailable.as_ref().is_none_or(|prior| {
+                            source_retry_priority(&error) > source_retry_priority(prior)
+                        }) {
+                            unavailable = Some(error);
+                        }
+                    }
+                }
+                if continue_reading {
+                    if let Some(next) = checks.next() {
+                        reads.push(next);
+                    }
+                }
+            }
+        }
+        let (head_parent, mut head_metadata) = opening;
+        if anchors.len() > 1 {
+            let (closing_parent, closing_metadata) =
+                self.verify_restore_anchor(current, expected).await?;
+            if closing_parent != head_parent {
+                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+            }
+            head_metadata.1 = reconcile_block_height(head_metadata, closing_metadata)
+                .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?;
+        }
+        {
+            let mut witnessed = witnesses.lock().map_err(|_| err("HISTORY_READ"))?;
+            if let Some((prior_parent, prior_metadata)) = witnessed.head {
+                if prior_parent != head_parent {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+                head_metadata.1 = reconcile_block_height(prior_metadata, head_metadata)
+                    .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?;
+            }
+            witnessed.head = Some((head_parent, head_metadata));
+            witnessed.blocks.extend(blocks);
+            if witnessed.blocks.len() + 1 == anchors.len() {
+                return Ok(());
+            }
+        }
+        Err(unavailable.unwrap_or_else(|| err("HISTORY_COVERAGE_UNKNOWN")))
     }
 
     async fn retention_floor(self, c: &HistoryClaim) -> Result<RetentionObservation> {
@@ -3818,7 +3942,10 @@ impl HistoryRuntime {
                             .into_iter()
                             .enumerate()
                             .map(|(index, block)| {
-                                (block.slot, (index, block.hash, block.parent_slot, block.parent_hash))
+                                (
+                                    block.slot,
+                                    (index, block.hash, block.parent_slot, block.parent_hash),
+                                )
                             })
                             .collect::<BTreeMap<_, _>>(),
                         RestorePage {
@@ -3855,7 +3982,8 @@ impl HistoryRuntime {
         }
         for ((head, verified_head), produced, mut restored) in verified_pages {
             if let Some(previous) = pages.last() {
-                if previous.receipt.manifest.to.checked_add(1) == Some(restored.receipt.manifest.from)
+                if previous.receipt.manifest.to.checked_add(1)
+                    == Some(restored.receipt.manifest.from)
                 {
                     extend_boundary_height(
                         &previous.right,
@@ -3921,214 +4049,150 @@ impl HistoryRuntime {
             }
         }
         let anchors = &anchors;
-        let page_height_spans = &page_height_spans;
-        let archives = &pages;
-        let archived_blocks = &archived_blocks;
+        let verified = Mutex::new(RestoreWitnesses::default());
+        let witnesses = &verified;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
-        let heights = self.try_sources(
+        self.try_sources(
             key,
             None,
             None,
             deadline,
             &remaining,
-            |source, _| async move {
-                let genesis = async {
-                    if source.call("getGenesisHash", json!([])).await?.as_str()
-                        != Some(&target.dataset.genesis_hash)
-                    {
-                        return Err(err("HISTORY_GENESIS_MISMATCH"));
-                    }
-                    Ok(())
-                };
-                let mut genesis = std::pin::pin!(genesis);
-                let mut finalized = std::pin::pin!(
-                    source.call("getSlot", json!([{"commitment":"finalized"}]))
-                );
-                let finalized = tokio::select! {
-                    result = &mut genesis => { result?; finalized.await? }
-                    result = &mut finalized => { genesis.await?; result? }
-                };
-                if finalized
-                    .as_u64()
-                    .ok_or_else(|| err("HISTORY_RPC_UNKNOWN"))?
-                    < target.head.slot
-                {
-                    return Err(err("HISTORY_FINALIZED_HEAD_UNKNOWN"));
-                }
-                // Confirm the serving chain at the current anchor before
-                // spending the remaining budget on older observations.
-                let current = target.head.slot;
-                let expected = anchors
-                    .get(&current)
-                    .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
-                let opening = source.verify_restore_anchor(current, expected).await?;
-                let mut parents = BTreeMap::from([(current, opening.0)]);
-                let mut heights = anchors
-                    .iter()
-                    .filter_map(|(&slot, anchor)| anchor.height.map(|height| (slot, height)))
-                    .collect::<BTreeMap<_, _>>();
-                if let (_, (_, Some(height))) = opening {
-                    heights.insert(current, height);
-                }
-                let source = &source;
-                let mut checks = anchors
-                    .iter()
-                    .rev()
-                    .filter(|(&slot, _)| slot != current)
-                    .map(|(&slot, expected)| async move {
-                        let (parent, (_, height)) = source.verify_restore_anchor(slot, expected).await?;
-                        Ok::<_, xone_domain::Error>((slot, parent, height))
-                    });
-                let mut reads = stream::FuturesUnordered::new();
-                reads.extend(checks.by_ref().take(RESTORE_PARALLEL_READS));
-                let mut unavailable: Option<xone_domain::Error> = None;
-                while let Some(result) = reads.next().await {
-                    match result {
-                        Ok((slot, parent, height)) => {
-                            parents.insert(slot, parent);
-                            if let Some(height) = height {
-                                heights.insert(slot, height);
-                            }
-                        }
-                        Err(error) => {
-                            // A conflicting reply must reject the import even if a
-                            // sibling request has already reported unavailability.
-                            if !source_read_unavailable(&error)
-                                && !matches!(error.0.as_str(), RPC_RESPONSE_LIMIT | "HISTORY_RESPONSE_BUDGET")
-                            {
-                                return Err(error);
-                            }
-                            if unavailable.as_ref().is_none_or(|prior| {
-                                source_retry_priority(&error) > source_retry_priority(prior)
-                            }) {
-                                unavailable = Some(error);
-                            }
-                        }
-                    }
-                    // Drain already dispatched checks for conflicts. Once
-                    // this source cannot certify the restore, leave the
-                    // remaining transfer budget for another source.
-                    if unavailable.is_none() {
-                        if let Some(next) = checks.next() {
-                            reads.push(next);
-                        }
-                    }
-                }
-                if let Some(error) = unavailable {
-                    return Err(error);
-                }
-                if anchors.len() > 1 {
-                    let closing = source.verify_restore_anchor(current, expected).await?;
-                    if closing.0 != opening.0 {
-                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                    }
-                    if let Some(height) = reconcile_block_height(opening.1, closing.1)
-                        .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?
-                    {
-                        heights.insert(current, height);
-                    }
-                }
-                let mut previous_slot = None;
-                let mut archived_parent_spans = Vec::new();
-                for (&slot, &parent) in &parents {
-                    if let Some(older) = previous_slot {
-                        if parent < older
-                            || (parent == older && anchors[&slot].parent_hash != anchors[&older].hash)
-                        {
-                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                        }
-                    }
-                    previous_slot = Some(slot);
-                    if parent == slot {
-                        continue;
-                    }
-                    let first = archives.partition_point(|page| page.receipt.manifest.to < parent);
-                    for (page, blocks) in archives[first..].iter().zip(&archived_blocks[first..]) {
-                        let from = page.receipt.manifest.from;
-                        if from >= slot {
-                            break;
-                        }
-                        if from <= parent {
-                            let Some((index, hash, _, _)) = blocks.get(&parent) else {
-                                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                            };
-                            if hash != &anchors[&slot].parent_hash {
-                                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                            }
-                            let (left, _) = page.left.successor.as_ref().expect("checked boundary");
-                            if *left != parent {
-                                archived_parent_spans.push((*left, parent, *index as u64));
-                            }
-                        }
-                        if blocks.range((parent + 1)..slot).next().is_some() {
-                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                        }
-                    }
-                }
-                // Both an archived span and a direct parent link certify an
-                // exact height difference. Propagate evidence in both directions.
-                let mut neighbors = BTreeMap::<_, Vec<_>>::new();
-                for (left, right, count) in page_height_spans.iter().copied()
-                    .chain(archived_parent_spans)
-                    .chain(parents.iter().filter_map(|(&child, &parent)| {
-                        (child > parent).then_some((parent, child, 1))
-                    }))
-                {
-                    neighbors.entry(left).or_default().push((right, count, true));
-                    neighbors.entry(right).or_default().push((left, count, false));
-                }
-                let height_conflict = || err("HISTORY_RESTORE_CANONICAL_CONFLICT");
-                let mut pending: Vec<_> = heights.keys().copied().collect();
-                while let Some(slot) = pending.pop() {
-                    let height = heights[&slot];
-                    for &(other, count, forward) in neighbors.get(&slot).into_iter().flatten() {
-                        let expected = if forward {
-                            height.checked_add(count)
-                        } else {
-                            height.checked_sub(count)
-                        }
-                        .ok_or_else(height_conflict)?;
-                        if let Some(&known) = heights.get(&other) {
-                            if known != expected {
-                                return Err(height_conflict());
-                            }
-                        } else {
-                            heights.insert(other, expected);
-                            pending.push(other);
-                        }
-                    }
-                }
-                // Across gaps the exact produced count can be unknown, but
-                // each newer produced block advances height by at least one
-                // and by no more than the elapsed slots.
-                let mut prior = None;
-                for (&slot, &height) in &heights {
-                    if let Some((older_slot, older_height)) = prior {
-                        let distance = height.checked_sub(older_height);
-                        // The upper endpoint is a produced block even when
-                        // its height was inferred from a child beyond it.
-                        let mut produced = BTreeSet::from([slot]);
-                        let mut skipped = 0;
-                        for (&child, &parent) in parents.range((older_slot + 1)..=slot) {
-                            produced.insert(child);
-                            if parent > older_slot {
-                                produced.insert(parent);
-                            }
-                            // An earlier ancestry pass rejected links that
-                            // skip another verified anchor. These gaps are disjoint.
-                            skipped += child - parent - 1;
-                        }
-                        let possible = produced.len() as u64..=slot - older_slot - skipped;
-                        if !distance.is_some_and(|count| possible.contains(&count)) {
-                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                        }
-                    }
-                    prior = Some((slot, height));
-                }
-                Ok(heights)
+            |source, end| async move {
+                source
+                    .verify_restore_anchors(target, anchors, witnesses, end)
+                    .await
             },
         )
         .await?;
+
+        let RestoreWitnesses { head, blocks } =
+            verified.into_inner().map_err(|_| err("HISTORY_READ"))?;
+        let current = target.head.slot;
+        let (head_parent, (_, head_height)) =
+            head.ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
+        let mut parents = BTreeMap::from([(current, head_parent)]);
+        let mut heights = anchors
+            .iter()
+            .filter_map(|(&slot, anchor)| anchor.height.map(|height| (slot, height)))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(height) = head_height {
+            heights.insert(current, height);
+        }
+        for (slot, (parent, height)) in blocks {
+            parents.insert(slot, parent);
+            if let Some(height) = height {
+                heights.insert(slot, height);
+            }
+        }
+        let archives = &pages;
+        let mut previous_slot = None;
+        let mut archived_parent_spans = Vec::new();
+        for (&slot, &parent) in &parents {
+            if let Some(older) = previous_slot {
+                if parent < older
+                    || (parent == older && anchors[&slot].parent_hash != anchors[&older].hash)
+                {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+            }
+            previous_slot = Some(slot);
+            if parent == slot {
+                continue;
+            }
+            let first = archives.partition_point(|page| page.receipt.manifest.to < parent);
+            for (page, blocks) in archives[first..].iter().zip(&archived_blocks[first..]) {
+                let from = page.receipt.manifest.from;
+                if from >= slot {
+                    break;
+                }
+                if from <= parent {
+                    let Some((index, hash, _, _)) = blocks.get(&parent) else {
+                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                    };
+                    if hash != &anchors[&slot].parent_hash {
+                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                    }
+                    let (left, _) = page.left.successor.as_ref().expect("checked boundary");
+                    if *left != parent {
+                        archived_parent_spans.push((*left, parent, *index as u64));
+                    }
+                }
+                if blocks.range((parent + 1)..slot).next().is_some() {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+            }
+        }
+        // Both an archived span and a direct parent link certify an
+        // exact height difference. Propagate evidence in both directions.
+        let mut neighbors = BTreeMap::<_, Vec<_>>::new();
+        for (left, right, count) in page_height_spans
+            .iter()
+            .copied()
+            .chain(archived_parent_spans)
+            .chain(
+                parents
+                    .iter()
+                    .filter_map(|(&child, &parent)| (child > parent).then_some((parent, child, 1))),
+            )
+        {
+            neighbors
+                .entry(left)
+                .or_default()
+                .push((right, count, true));
+            neighbors
+                .entry(right)
+                .or_default()
+                .push((left, count, false));
+        }
+        let height_conflict = || err("HISTORY_RESTORE_CANONICAL_CONFLICT");
+        let mut pending: Vec<_> = heights.keys().copied().collect();
+        while let Some(slot) = pending.pop() {
+            let height = heights[&slot];
+            for &(other, count, forward) in neighbors.get(&slot).into_iter().flatten() {
+                let expected = if forward {
+                    height.checked_add(count)
+                } else {
+                    height.checked_sub(count)
+                }
+                .ok_or_else(height_conflict)?;
+                if let Some(&known) = heights.get(&other) {
+                    if known != expected {
+                        return Err(height_conflict());
+                    }
+                } else {
+                    heights.insert(other, expected);
+                    pending.push(other);
+                }
+            }
+        }
+        // Across gaps the exact produced count can be unknown, but
+        // each newer produced block advances height by at least one
+        // and by no more than the elapsed slots.
+        let mut prior = None;
+        for (&slot, &height) in &heights {
+            if let Some((older_slot, older_height)) = prior {
+                let distance = height.checked_sub(older_height);
+                // The upper endpoint is a produced block even when
+                // its height was inferred from a child beyond it.
+                let mut produced = BTreeSet::from([slot]);
+                let mut skipped = 0;
+                for (&child, &parent) in parents.range((older_slot + 1)..=slot) {
+                    produced.insert(child);
+                    if parent > older_slot {
+                        produced.insert(parent);
+                    }
+                    // An earlier ancestry pass rejected links that
+                    // skip another verified anchor. These gaps are disjoint.
+                    skipped += child - parent - 1;
+                }
+                let possible = produced.len() as u64..=slot - older_slot - skipped;
+                if !distance.is_some_and(|count| possible.contains(&count)) {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+            }
+            prior = Some((slot, height));
+        }
         for page in &mut pages {
             for edge in [&mut page.left, &mut page.right] {
                 if let Some((slot, _)) = &edge.successor {
@@ -4138,6 +4202,7 @@ impl HistoryRuntime {
         }
         Ok(pages)
     }
+
     pub async fn pause(&self, key: &str, paused: bool) -> Result<()> {
         let q = self
             .queues

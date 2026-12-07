@@ -11,7 +11,7 @@ use crate::{
     MAX_SPLITS, REFINEMENT_CUTOFF,
 };
 use num_bigint::BigUint;
-use num_traits::Zero;
+use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -494,18 +494,15 @@ impl Solver<'_, '_, '_> {
         Ok(())
     }
 
-    fn local_off_grid_candidates(
-        &self,
-        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
-    ) -> Result<Vec<Vec<(usize, BigUint)>>> {
+    fn local_off_grid_center(&self) -> Result<Option<Vec<(usize, BigUint)>>> {
         let priced_split = self.scorer.as_ref()
             .and_then(|scorer| scorer.best_priced_allocation())
             .filter(|allocation| allocation.routes.len() > 1);
         let Some(best) = priced_split.or(self.best.as_ref()) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if best.routes.len() < 2 || self.output.0 <= BigUint::from(self.limits.parts) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.check()?;
         let plan = best.routes.iter().map(|route| {
@@ -513,7 +510,7 @@ impl Solver<'_, '_, '_> {
                 .ok_or_else(|| err("EXACT_OUT_REFINEMENT_PATH_MISSING"))?;
             Ok((index, route.output_target().0.clone()))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(integer_split_neighbors(self.output, self.limits.parts, &plan, seen))
+        Ok(Some(plan))
     }
 
     fn keep_best(&mut self, candidate: ExactOutAllocation) {
@@ -1398,11 +1395,21 @@ fn optimize_inner<'a>(
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
-        if solver.execution.refinement_until.is_some()
-            && off_grid.len() == 0
-            && solver.evaluations < limits.max_evaluations
-        {
-            off_grid = solver.local_off_grid_candidates(&mut off_grid_seeds)?.into_iter();
+        let mut step = (&output.0 / limits.parts / 2u8).max(BigUint::one());
+        while solver.execution.refinement_until.is_some() && off_grid.len() == 0 && !step.is_zero() {
+            let Some(center) = solver.local_off_grid_center()? else {
+                break;
+            };
+            off_grid =
+                integer_split_neighbors(output, limits.parts, &center, &step, &mut off_grid_seeds)
+                    .into_iter();
+            if off_grid.len() == 0 {
+                step >>= 1;
+                continue;
+            }
+            if solver.evaluations == limits.max_evaluations {
+                break;
+            }
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
         Ok(())

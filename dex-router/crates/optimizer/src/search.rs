@@ -444,32 +444,26 @@ pub(super) fn integer_split_neighbors(
     total: &Amount,
     parts: usize,
     plan: &[(usize, BigUint)],
+    step: &BigUint,
     seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
 ) -> Vec<Vec<(usize, BigUint)>> {
     seen.insert(plan.to_vec());
-    let atom = BigUint::from(1u8);
-    let half_cell = &total.0 / parts / 2u8;
     let mut candidates = Vec::new();
-    for step in [atom, half_cell] {
-        if step.is_zero() {
+    for (donor, (_, amount)) in plan.iter().enumerate() {
+        if amount <= step {
             continue;
         }
-        for (donor, (_, amount)) in plan.iter().enumerate() {
-            if amount <= &step {
+        for recipient in 0..plan.len() {
+            if donor == recipient {
                 continue;
             }
-            for recipient in 0..plan.len() {
-                if donor == recipient {
-                    continue;
-                }
-                let mut candidate = plan.to_vec();
-                candidate[donor].1 -= &step;
-                candidate[recipient].1 += &step;
-                if !on_grid(total, parts, candidate.iter().map(|(_, n)| n))
-                    && seen.insert(candidate.clone())
-                {
-                    candidates.push(candidate);
-                }
+            let mut candidate = plan.to_vec();
+            candidate[donor].1 -= step;
+            candidate[recipient].1 += step;
+            if !on_grid(total, parts, candidate.iter().map(|(_, n)| n))
+                && seen.insert(candidate.clone())
+            {
+                candidates.push(candidate);
             }
         }
     }
@@ -789,18 +783,15 @@ impl Solver<'_, '_, '_> {
         order
     }
 
-    fn local_off_grid_candidates(
-        &self,
-        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
-    ) -> Result<Vec<Vec<(usize, BigUint)>>> {
+    fn local_off_grid_center(&self) -> Result<Option<Vec<(usize, BigUint)>>> {
         let priced_split = self.scorer.as_ref()
             .and_then(|scorer| scorer.best_priced_allocation())
             .filter(|allocation| allocation.routes.len() > 1);
         let Some(best) = priced_split.or(self.best.as_ref()) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if best.routes.len() < 2 || self.input.0 <= BigUint::from(self.limits.parts) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.check_time()?;
         let plan = best.routes.iter().map(|route| {
@@ -808,7 +799,7 @@ impl Solver<'_, '_, '_> {
                 .ok_or_else(|| err("EXACT_IN_REFINEMENT_PATH_MISSING"))?;
             Ok((index, route.amount_in.0.clone()))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(integer_split_neighbors(self.input, self.limits.parts, &plan, seen))
+        Ok(Some(plan))
     }
 
     /// The subset and cumulative input boundary retain execution order and rounding.
@@ -1582,11 +1573,21 @@ fn optimize_inner<'a>(
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
-        if solver.execution.refinement_until.is_some()
-            && off_grid.len() == 0
-            && solver.evaluations < limits.max_evaluations
-        {
-            off_grid = solver.local_off_grid_candidates(&mut off_grid_seeds)?.into_iter();
+        let mut step = (&input.0 / limits.parts / 2u8).max(BigUint::one());
+        while solver.execution.refinement_until.is_some() && off_grid.len() == 0 && !step.is_zero() {
+            let Some(center) = solver.local_off_grid_center()? else {
+                break;
+            };
+            off_grid =
+                integer_split_neighbors(input, limits.parts, &center, &step, &mut off_grid_seeds)
+                    .into_iter();
+            if off_grid.len() == 0 {
+                step >>= 1;
+                continue;
+            }
+            if solver.evaluations == limits.max_evaluations {
+                break;
+            }
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
         Ok(())
