@@ -33,6 +33,12 @@ use xone_execution_plan::{
 };
 pub const SIMULATOR_VERSION: &str = "provided-local-state/shanghai-v1";
 pub const ATOMIC_V2_CANCUN_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-cancun-v1";
+pub const ATOMIC_V2_PRAGUE_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-prague-v1";
+pub const HISTORY_STORAGE_ADDRESS: &str = "0x0000f90827f1c53a10cb7a02335b175320002935";
+const HISTORY_STORAGE_CODE: &str = "0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500";
+const ETHEREUM_MAINNET_GENESIS: &str = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3";
+const MAINNET_PRAGUE: u64 = 1_746_612_311;
+const MAINNET_OSAKA: u64 = 1_764_798_551;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateAnchor {
@@ -67,15 +73,35 @@ pub struct ExecutionEnvironment {
     pub parent_beacon_block_root: Option<String>,
 }
 impl ExecutionEnvironment {
+    pub fn atomic_v2_simulator_version(&self) -> Option<&'static str> {
+        match self.fork.as_str() {
+            "cancun" => Some(ATOMIC_V2_CANCUN_SIMULATOR_VERSION),
+            "prague" => Some(ATOMIC_V2_PRAGUE_SIMULATOR_VERSION),
+            _ => None,
+        }
+    }
+
+    pub fn prague_history_slot(&self) -> Result<Option<u64>> {
+        if self.fork != "prague" {
+            return Ok(None);
+        }
+        if self.chain_id != 1 || !(MAINNET_PRAGUE..MAINNET_OSAKA).contains(&self.timestamp) {
+            return Err(failure(SimulationEnvironmentMismatch, "history_storage", "outside Ethereum mainnet Prague"));
+        }
+        self.block_number.checked_sub(1).map(|parent| Some(parent % 8191)).ok_or_else(|| {
+            failure(SimulationEnvironmentMismatch, "history_storage", "missing parent block")
+        })
+    }
+
     pub fn beacon_root_slots(&self) -> Result<Option<[u64; 2]>> {
         let Some(root) = self.parent_beacon_block_root.as_deref() else {
             return Ok(None);
         };
-        if self.fork != "cancun" {
+        if self.atomic_v2_simulator_version().is_none() {
             return Err(failure(
                 SimulationEnvironmentMismatch,
                 "environment",
-                "parent beacon block root requires Cancun",
+                "unsupported parent beacon block root",
             ));
         }
         hex_length(root, Some(32))?;
@@ -83,9 +109,14 @@ impl ExecutionEnvironment {
         Ok(Some([index, index + 8191]))
     }
 
-    fn cancun_blobs(&self) -> Result<Option<BlobExcessGasAndPrice>> {
-        match (self.fork.as_str(), self.excess_blob_gas) {
-            ("cancun", Some(excess)) => core::execute::cancun_blob_context(excess)
+    fn blob_context(&self) -> Result<Option<BlobExcessGasAndPrice>> {
+        let fork = match self.fork.as_str() {
+            "cancun" => Some(SpecId::CANCUN),
+            "prague" => Some(SpecId::PRAGUE),
+            _ => None,
+        };
+        match (fork, self.excess_blob_gas) {
+            (Some(fork), Some(excess)) => core::execute::blob_context(fork, excess)
                 .map(Some)
                 .ok_or_else(|| {
                     failure(
@@ -94,19 +125,75 @@ impl ExecutionEnvironment {
                         "invalid excess blob gas",
                     )
                 }),
-            ("cancun", None) => Err(failure(
+            (Some(_), None) => Err(failure(
                 SimulationEnvironmentMismatch,
                 "environment",
-                "missing Cancun excess blob gas",
+                "missing excess blob gas",
             )),
-            (_, None) => Ok(None),
-            (_, Some(_)) => Err(failure(
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(failure(
                 SimulationEnvironmentMismatch,
                 "environment",
                 "unexpected excess blob gas",
             )),
         }
     }
+}
+
+fn apply_prague_history(
+    fixture: &FixtureState,
+    mut image: Arc<core::StateImage>,
+) -> Result<Arc<core::StateImage>> {
+    let Some(slot) = fixture.execution_environment.prague_history_slot()? else {
+        return Ok(image);
+    };
+    let account = fixture.accounts.iter().find(|row| row.address == HISTORY_STORAGE_ADDRESS);
+    if !account.is_some_and(|row| row.exists && row.code == HISTORY_STORAGE_CODE) {
+        return Err(failure(SimulationCodeMismatch, "history_storage", HISTORY_STORAGE_ADDRESS));
+    }
+    let address = address(HISTORY_STORAGE_ADDRESS)?;
+    let entry = Arc::make_mut(&mut image).data_mut().storage
+        .get_mut(&(address, U256::from(slot)))
+        .ok_or_else(|| failure(SimulationInvalidFixture, "history_storage", "missing pre-state ring buffer slot"))?;
+    // EIP-2935 writes the parent hash before the transaction without warming the slot.
+    *entry = word(&fixture.state_anchor.block_hash)?;
+    Ok(image)
+}
+
+#[test]
+fn prague_history_writes_the_parent_slot_and_rejects_later_forks() {
+    let target = address(HISTORY_STORAGE_ADDRESS).unwrap();
+    let parent = format!("0x{}", "ab".repeat(32));
+    let zero = format!("{:#x}", B256::ZERO);
+    let mut fixture: FixtureState = serde_json::from_value(serde_json::json!({
+        "schema_version":1,
+        "state_anchor":{"chain_key":"evm:1","block_number":8192,"block_hash":parent,
+            "parent_hash":zero,"timestamp":MAINNET_PRAGUE-12,"genesis_hash":ETHEREUM_MAINNET_GENESIS},
+        "execution_environment":{"chain_id":1,"fork":"prague","block_number":8193,
+            "block_hash":zero,"parent_hash":parent,"timestamp":MAINNET_PRAGUE,
+            "coinbase":format!("{:#x}", Address::ZERO),"gas_limit":30_000_000,"base_fee":"1",
+            "prevrandao":zero,"excess_blob_gas":0,"parent_beacon_block_root":zero},
+        "accounts":[{"address":HISTORY_STORAGE_ADDRESS,"exists":true,"balance":"0","nonce":1,
+            "code":HISTORY_STORAGE_CODE,"storage":[]}],
+        "block_hashes":[]
+    })).unwrap();
+    let slot = (target, U256::from(1));
+    let other_slot = (target, U256::from(2));
+    let mut data = core::ImageData {
+        accounts: BTreeMap::from([(target, Some(AccountInfo::default()))]),
+        storage: BTreeMap::from([(other_slot, U256::from(7))]),
+        ..Default::default()
+    };
+    let incomplete = Arc::new(core::StateImage::new(data.clone()).unwrap());
+    assert!(apply_prague_history(&fixture, incomplete).is_err());
+    data.storage.insert(slot, U256::ZERO);
+    let pre = Arc::new(core::StateImage::new(data).unwrap());
+    let post = apply_prague_history(&fixture, pre.clone()).unwrap();
+    assert_eq!(post.data().storage[&slot], U256::from_be_bytes([0xab; 32]));
+    assert_eq!(pre.data().storage[&slot], U256::ZERO);
+    assert_eq!(post.data().storage[&other_slot], U256::from(7));
+    fixture.execution_environment.timestamp = MAINNET_OSAKA;
+    assert!(apply_prague_history(&fixture, pre).is_err());
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -356,8 +443,13 @@ impl FixtureState {
         }
         address(&self.execution_environment.coinbase)?;
         amount(&self.execution_environment.base_fee)?;
-        self.execution_environment.cancun_blobs()?;
+        self.execution_environment.blob_context()?;
         self.execution_environment.beacon_root_slots()?;
+        if self.execution_environment.prague_history_slot()?.is_some()
+            && (self.state_anchor.chain_key != "evm:1" || self.state_anchor.genesis_hash != ETHEREUM_MAINNET_GENESIS)
+        {
+            return Err(failure(SimulationEnvironmentMismatch, "history_storage", "invalid mainnet anchor"));
+        }
         let mut slots = 0;
         let mut codes = 0;
         let mut image_bytes = 0;
@@ -533,7 +625,7 @@ impl FixtureState {
                 "require declared fork H+1 with parent H and nondecreasing timestamp",
             ));
         }
-        env.cancun_blobs()?;
+        env.blob_context()?;
         Ok(())
     }
 }
@@ -855,13 +947,15 @@ impl Runner<'_> {
         })?;
         let gas_limit = tx.gas_limit;
         let env = self.env;
-        let cancun_blobs = env.cancun_blobs()?;
+        let blob_context = env.blob_context()?;
         let fork = if let Some(op) = self.op {
             op.fork.spec()
-        } else if cancun_blobs.is_some() {
-            SpecId::CANCUN
         } else {
-            SpecId::SHANGHAI
+            match env.fork.as_str() {
+                "prague" => SpecId::PRAGUE,
+                "cancun" => SpecId::CANCUN,
+                _ => SpecId::SHANGHAI,
+            }
         };
         let request = core::TransactionRequest {
             fork,
@@ -874,7 +968,7 @@ impl Runner<'_> {
                 basefee: amount(&env.base_fee)?,
                 prevrandao: Some(B256::from(fixed::<32>(&env.prevrandao)?)),
                 // OP does not carry blobs: its Ecotone+ header uses zero excess gas.
-                blob_excess_gas_and_price: cancun_blobs.or_else(|| {
+                blob_excess_gas_and_price: blob_context.or_else(|| {
                     self.op
                         .filter(|op| {
                             !matches!(op.fork, core::OpFork::Regolith | core::OpFork::Canyon)
@@ -1830,16 +1924,16 @@ fn simulate_execution(
         .map_err(|e| failure(SimulationBindingMismatch, "binding", e))?;
     fixture.validate_shape(budget)?;
     let shared_flow = source.shared_flow();
-    let atomic_v2_cancun = fixture.execution_environment.fork == "cancun"
-        && op.is_none()
+    let env = &fixture.execution_environment;
+    let atomic_v2 = env.atomic_v2_simulator_version().filter(|_| op.is_none()
         && (shared_flow.is_some()
             || matches!(
                 source,
                 BoundSource::Split(_, _, None, None)
                     | BoundSource::ExactIn(_, None)
                     | BoundSource::ExactOut(_, None)
-            ));
-    let fork = if atomic_v2_cancun {
+            )));
+    let fork = if atomic_v2.is_some() {
         if fixture
             .execution_environment
             .parent_beacon_block_root
@@ -1851,7 +1945,7 @@ fn simulate_execution(
                 "missing parent beacon block root",
             ));
         }
-        "cancun"
+        env.fork.as_str()
     } else {
         op.map_or("shanghai", |o| o.fork.label())
     };
@@ -1964,8 +2058,9 @@ fn simulate_execution(
         0
     };
     let mut image = fixture.to_image(budget)?;
-    if atomic_v2_cancun {
+    if atomic_v2.is_some() {
         image = singleton::apply_beacon_root(fixture, image)?;
+        image = apply_prague_history(fixture, image)?;
     }
     let touched_pools = bound
         .touched_pool_ids
@@ -2388,10 +2483,8 @@ fn simulate_execution(
         .transpose()?;
     let simulator_version = if op.is_some() {
         "provided-local-state/op-signed-v1"
-    } else if atomic_v2_cancun {
-        ATOMIC_V2_CANCUN_SIMULATOR_VERSION
     } else {
-        SIMULATOR_VERSION
+        atomic_v2.unwrap_or(SIMULATOR_VERSION)
     };
     let mut outcome = SimulationOutcome {
         signed_transaction_hash: None,
@@ -2402,7 +2495,7 @@ fn simulate_execution(
         authority: DataAuthority::ProvidedLocalState,
         plan_validation: "BOUND_REVALIDATED".into(),
         execution: EvmReceipt {
-            logs_hash: (shared_flow.is_some() || atomic_v2_cancun)
+            logs_hash: (shared_flow.is_some() || atomic_v2.is_some())
                 .then(|| execution_logs_hash(&actual.result))
                 .transpose()?,
             status,

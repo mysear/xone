@@ -458,14 +458,12 @@ impl PreparedExecution {
             })
             .unwrap_or(&request.fixture.execution_environment)
             .clone();
-        let atomic_v2_cancun = request.fixture.execution_environment.fork == "cancun"
-            && request.singleton.is_none()
-            && request.op_user.is_none()
-            && wrap_seq.is_none()
-            && request
-                .split
-                .as_ref()
-                .is_none_or(|split| split.approval_sequence.is_none());
+        let atomic_v2 = request.fixture.execution_environment.atomic_v2_simulator_version().filter(|_| {
+            request.singleton.is_none()
+                && request.op_user.is_none()
+                && wrap_seq.is_none()
+                && request.split.as_ref().is_none_or(|split| split.approval_sequence.is_none())
+        });
         let template_bound = if let Some(shared) = &request.shared_dag {
             Some(json!(shared.bound))
         } else if let Some(shared) = &request.shared_prefix {
@@ -484,7 +482,7 @@ impl PreparedExecution {
                     json!(s.bound)
                 },
             )
-        } else if atomic_v2_cancun {
+        } else if atomic_v2.is_some() {
             request
                 .bound
                 .as_ref()
@@ -500,11 +498,7 @@ impl PreparedExecution {
             })
         };
         let split_receipt = if let Some(bound) = template_bound {
-            let simulator_version = if atomic_v2_cancun {
-                xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
-            } else {
-                xone_simulation::evm_fixture::SIMULATOR_VERSION
-            };
+            let simulator_version = atomic_v2.unwrap_or(xone_simulation::evm_fixture::SIMULATOR_VERSION);
             Some(
                 json!({"bound":bound,"source_fixture_hash":hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING","fixture"))?,"transaction_context":request.transaction_context,"limits":request.budget,"simulator_version":simulator_version}),
             )
@@ -950,13 +944,16 @@ impl LocalSimulation {
             return Err(err("SIMULATION_STATE_CHAIN_MISMATCH"));
         }
         let allowed = sim.evm_allowed_targets(&anchor.chain_key);
-        if expected_chain.is_some() && sim.evm_cancun_verified(&anchor.chain_key)
-            && (bundle.fixture.execution_environment.fork != "cancun"
-                || bundle.fixture.execution_environment.parent_beacon_block_root.is_none())
-        {
-            return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+        let env = &bundle.fixture.execution_environment;
+        if let Some(profile) = sim.evm_profiles.get(&anchor.chain_key) {
+            if (profile.cancun_verified || profile.prague_verified)
+                && (!sim.evm_fork_verified(&anchor.chain_key, &env.fork)
+                    || env.parent_beacon_block_root.is_none())
+            {
+                return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+            }
         }
-        if bundle.fixture.execution_environment.fork == "cancun"
+        if bundle.fixture.execution_environment.atomic_v2_simulator_version().is_some()
             && (bundle.wrap_replay.is_some()
                 || bundle.approval_replay.is_some()
                 || bundle.op_attributes_calldata.is_some())
@@ -3159,6 +3156,8 @@ mod tests {
                 allowed_targets: targets.clone(),
                 cancun_verified: false,
                 cancun_rpc_state: false,
+                prague_verified: false,
+                prague_rpc_state: false,
                 native_valuation: None,
             });
         }

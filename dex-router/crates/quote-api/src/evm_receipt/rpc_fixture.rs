@@ -6,7 +6,7 @@ use crate::local_simulation::Failure;
 use xone_domain::BlockRef;
 use xone_simulation::evm_fixture::{
     ExecutionEnvironment, FixtureBlockHash, FixtureState, StateAnchor, StorageEntry,
-    BEACON_ROOTS_ADDRESS,
+    BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
 };
 
 pub(crate) async fn refresh(
@@ -53,11 +53,14 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
     if execution.is_null() && template.state_anchor.block_hash == block.hash {
         return Err(err("EVM_NODE_SIMULATION_REORGED"));
     }
-    if execution.is_null() || header_fork(&execution) != "cancun" {
+    let fork = &template.execution_environment.fork;
+    if execution.is_null() || header_fork(&execution) != fork
+        || template.execution_environment.atomic_v2_simulator_version().is_none()
+    {
         return Err(unsupported());
     }
     verify_execution_header(&source, header_fork(&source))?;
-    verify_execution_header(&execution, "cancun")?;
+    verify_execution_header(&execution, fork)?;
     let timestamp = quantity_u64(&source["timestamp"])?;
     if quantity_u64(&source["number"])? != block.number_or_slot
         || timestamp.checked_mul(1000) != Some(block.timestamp_ms)
@@ -84,7 +87,7 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
     };
     fixture.execution_environment = ExecutionEnvironment {
         chain_id: template.execution_environment.chain_id,
-        fork: "cancun".into(),
+        fork: fork.clone(),
         block_number: height,
         block_hash: field("hash")?,
         parent_hash: block.hash.clone(),
@@ -102,23 +105,28 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
         .beacon_root_slots()
         .map_err(|_| unsupported())?
         .ok_or_else(unsupported)?;
-    let beacon = fixture
-        .accounts
-        .iter_mut()
-        .find(|account| account.address == BEACON_ROOTS_ADDRESS)
-        .ok_or_else(unsupported)?;
+    require_slots(&mut fixture, BEACON_ROOTS_ADDRESS, &slots)?;
+    if let Some(slot) = fixture.execution_environment.prague_history_slot().map_err(|_| unsupported())? {
+        require_slots(&mut fixture, HISTORY_STORAGE_ADDRESS, &[slot])?;
+    }
+    fixture.block_hashes = ancestors(api, template, block, &source).await?;
+    source_state::refresh_accounts(api, &mut fixture, &source).await?;
+    Ok(fixture)
+}
+
+fn require_slots(fixture: &mut FixtureState, address: &str, slots: &[u64]) -> Result<()> {
+    let account = fixture.accounts.iter_mut().find(|account| account.address == address)
+        .ok_or_else(|| err("EVM_NODE_SIMULATION_UNSUPPORTED"))?;
     for slot in slots {
         let slot = format!("0x{slot:064x}");
-        if !beacon.storage.iter().any(|entry| entry.slot == slot) {
-            beacon.storage.push(StorageEntry {
+        if !account.storage.iter().any(|entry| entry.slot == slot) {
+            account.storage.push(StorageEntry {
                 slot,
                 value: format!("0x{:064x}", 0),
             });
         }
     }
-    fixture.block_hashes = ancestors(api, template, block, &source).await?;
-    source_state::refresh_accounts(api, &mut fixture, &source).await?;
-    Ok(fixture)
+    Ok(())
 }
 
 async fn ancestors(

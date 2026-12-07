@@ -10,7 +10,7 @@ use xone_execution_plan::{Context, Transaction};
 use xone_execution_preparation::evm_native_cost::measured_native_cost;
 use xone_simulation::evm_fixture::{
     EvmStatus, FixtureState, SimulationOutcome, TransactionContext,
-    ATOMIC_V2_CANCUN_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
+    TRIDENT_SIMULATOR_VERSION,
 };
 
 pub(crate) async fn compare(
@@ -36,6 +36,7 @@ pub(crate) async fn recheck(
     api: &Api,
     source: &BlockRef,
     execution_hash: &str,
+    execution_fork: &str,
     deadline: Instant,
 ) -> std::result::Result<(), Failure> {
     let _permit = api
@@ -57,7 +58,7 @@ pub(crate) async fn recheck(
                 source.number_or_slot,
                 &source.hash,
                 execution_hash,
-                "cancun",
+                execution_fork,
             ),
         )?;
         if source_header["hash"] != source.hash {
@@ -123,7 +124,7 @@ async fn observe(
             && (chain != "evm:137" || context.sell_token == ZERO_ADDRESS || context.buy_token == ZERO_ADDRESS))
         || (!trident && !matches!(
             (env.fork.as_str(), env.parent_beacon_block_root.as_ref()),
-            ("shanghai", None) | ("cancun", Some(_))
+            ("shanghai", None) | ("cancun" | "prague", Some(_))
         ))
         || source.chain_key != *chain
         || transaction.chain_key != *chain
@@ -251,12 +252,14 @@ async fn observe(
     let mut evidence = json!({
         "authority":if trident { "HASH_PINNED_BOR_RPC_SIMULATION" } else { "CANONICAL_RPC_SIMULATED" },
         "sourceBlockHash":source.block_hash,
-        "sourceStateRoot":state_root,"executionContextBlockHash":env.block_hash,
+        "sourceStateRoot":state_root,"executionContextBlockHash":env.block_hash,"executionFork":env.fork,
         "bindingHash":replay["bindingHash"],"requestHash":hash(&requests)?,
         "gasUsed":local.execution.gas_used,"logsHash":local.execution.logs_hash,
         "returnData":outcome["returnData"],"localReceiptHash":local.receipt_hash,"settlement":settlement,
     });
-    if !trident && (env.fork == "shanghai" || local.simulator_version == ATOMIC_V2_CANCUN_SIMULATOR_VERSION) {
+    if !trident && (env.fork == "shanghai"
+        || env.atomic_v2_simulator_version() == Some(local.simulator_version.as_str()))
+    {
         let native = local.native_fees.as_ref().ok_or_else(unsupported)?;
         let gas_price = quantity(&simulated[0]["transactions"][0]["gasPrice"])?;
         let model = measured_native_cost(
@@ -299,9 +302,13 @@ fn check_swap<'a>(
     } else {
         check_execution_context(block, fixture).map_err(|_| bad())?;
     }
-    if block["parentBeaconBlockRoot"]
-        != json!(fixture.execution_environment.parent_beacon_block_root)
-        || if trident { !block["requestsHash"].is_null() } else { block.get("requestsHash").is_some() }
+    if block["parentBeaconBlockRoot"] != json!(fixture.execution_environment.parent_beacon_block_root) {
+        return Err(bad());
+    }
+    if fixture.execution_environment.fork == "prague" {
+        super::receipt_bytes::<32>(&block["requestsHash"]).map_err(|_| bad())?;
+    } else if (trident && !block["requestsHash"].is_null())
+        || (!trident && block.get("requestsHash").is_some())
     {
         return Err(bad());
     }

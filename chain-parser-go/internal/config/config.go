@@ -138,6 +138,8 @@ type EVMSimulationProfile struct {
 	AllowedTargets  []string               `json:"allowed_targets"`
 	CancunVerified  bool                   `json:"cancun_verified,omitempty"`
 	CancunRPCState  bool                   `json:"cancun_rpc_state,omitempty"`
+	PragueVerified  bool                   `json:"prague_verified,omitempty"`
+	PragueRPCState  bool                   `json:"prague_rpc_state,omitempty"`
 	NativeValuation *NativeValuationConfig `json:"native_valuation,omitempty"`
 }
 
@@ -717,7 +719,7 @@ func (c Config) Validate(expected string) error {
 					break
 				}
 			}
-			if chain == nil || !strings.HasPrefix(key, "evm:") || !validEVMStateFile(profile.StateFile) || !validEVMTargets(profile.AllowedTargets) || (profile.CancunVerified && len(chain.RPCURLs) == 0) || (profile.CancunRPCState && !profile.CancunVerified) {
+			if chain == nil || !strings.HasPrefix(key, "evm:") || !validEVMStateFile(profile.StateFile) || !validEVMTargets(profile.AllowedTargets) || (profile.CancunVerified && len(chain.RPCURLs) == 0) || (profile.CancunRPCState && !profile.CancunVerified) || (profile.PragueVerified && (key != "evm:1" || len(chain.RPCURLs) == 0)) || (profile.PragueRPCState && !profile.PragueVerified) {
 				return invalid()
 			}
 			if valuation := profile.NativeValuation; valuation != nil {

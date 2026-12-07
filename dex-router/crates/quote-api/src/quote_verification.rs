@@ -187,8 +187,9 @@ fn verified_quote_ids_bind_the_observed_successor_for_ordered_and_shared_executi
 pub(super) fn is_verified_v2_execution(quote: &Value) -> bool {
     let verification = &quote["verification"];
     verification["level"] == "VERIFIED"
-        && verification["simulatorVersion"]
-            == xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
+        && matches!(verification["simulatorVersion"].as_str(),
+            Some(xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
+                | xone_simulation::evm_fixture::ATOMIC_V2_PRAGUE_SIMULATOR_VERSION))
         && verification["executionSelectionHash"] == quote["executionSelectionHash"]
 }
 
@@ -212,16 +213,13 @@ impl Api {
             return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
         }
         let backend = self.evm_simulation_for(chain).filter(|backend| {
-            self.config.config.simulation.evm_cancun_verified(chain)
+            let env = &backend.fixture().execution_environment;
+            self.config.config.simulation.evm_fork_verified(chain, &env.fork)
                 && sell != ZERO_ADDRESS
                 && buy != ZERO_ADDRESS
                 && !backend.has_op_source()
-                && backend.fixture().execution_environment.fork == "cancun"
-                && backend
-                    .fixture()
-                    .execution_environment
-                    .parent_beacon_block_root
-                    .is_some()
+                && env.atomic_v2_simulator_version().is_some()
+                && env.parent_beacon_block_root.is_some()
         });
         backend
             .cloned()
@@ -350,7 +348,8 @@ impl Api {
         let chain = self.config.config.chains.iter()
             .find(|chain| chain.key == block.chain_key)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-        if !self.config.config.simulation.evm_cancun_rpc_state(&chain.key) {
+        let fork = &backend.fixture().execution_environment.fork;
+        if !self.config.config.simulation.evm_fork_rpc_state(&chain.key, fork) {
             if !backend.matches_snapshot(&view.reference, &chain.genesis_hash) {
                 return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
             }
@@ -536,9 +535,9 @@ impl Api {
             || native["executionContextBlockHash"] != *verified_execution_block
             || native["settlement"]["actualInputConsumed"] != quote["consumedIn"]
             || native["settlement"]["actualBuyAmount"] != quote["grossBuyAmount"]
-            || execution_selection.is_some()
-                && replay["outcome"]["simulator_version"]
-                    != xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
+            || (execution_selection.is_some() || backend.fixture().execution_environment.fork == "prague")
+                && replay["outcome"]["simulator_version"].as_str()
+                    != backend.fixture().execution_environment.atomic_v2_simulator_version()
         {
             return Err(err("SIMULATION_FAILED"));
         }
@@ -586,7 +585,8 @@ impl Api {
             .as_str()
             .filter(|_| native["sourceBlockHash"] == source.hash)
             .ok_or_else(|| err("SIMULATION_FAILED"))?;
-        evm_receipt::recheck_simulation_context(self, source, execution_hash, deadline)
+        let fork = native["executionFork"].as_str().unwrap_or("cancun");
+        evm_receipt::recheck_simulation_context(self, source, execution_hash, fork, deadline)
             .await
             .map_err(verification_error)?;
         self.check_verified_view(view, expires)

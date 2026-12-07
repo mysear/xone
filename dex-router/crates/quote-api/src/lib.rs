@@ -2084,7 +2084,7 @@ async fn build_transaction(
             if request.execution_selection_hash.is_none() {
                 request.execution_selection_hash = effective.map(str::to_owned);
             }
-            verified_v2 = backend.fixture().execution_environment.fork == "cancun"
+            verified_v2 = backend.fixture().execution_environment.atomic_v2_simulator_version().is_some()
                 && (effective.is_some() || !backend.uses_singleton_cancun())
                 && request.execution_selection_hash.as_deref() == effective
                 && quote_verification::is_verified_v2_execution(cached.response());
@@ -2539,8 +2539,9 @@ async fn run_simulation(
     let check_evm_simulation = simulation_request.check_evm_simulation || verified_execution;
     let backend = if check_evm_simulation
         && (shared_candidate.is_some() || verified_execution)
-        && api.config.config.simulation.evm_cancun_rpc_state(&cached.context().chain_key)
-        && backend.fixture().execution_environment.fork == "cancun"
+        && api.config.config.simulation.evm_fork_rpc_state(
+            &cached.context().chain_key, &backend.fixture().execution_environment.fork,
+        )
         && backend.fixture().state_anchor.chain_key == cached.context().chain_key
     {
         let fixture = evm_receipt::refresh_simulation_fixture(

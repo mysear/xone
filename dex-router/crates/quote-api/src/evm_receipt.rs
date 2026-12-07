@@ -83,9 +83,26 @@ fn verify_execution_header(block: &Value, fork: &str) -> Result<()> {
         "london" => 1,
         "shanghai" => 2,
         "cancun" => 5,
+        "prague" => 6,
         _ => return Err(err("EVM_NODE_RECEIPT_MISMATCH")),
     };
+    if header_fork(block) != fork {
+        return Err(err("EVM_NODE_RECEIPT_MISMATCH"));
+    }
     verify_header_hash(block, tail_len, tail_len, Some(32))
+}
+
+#[test]
+fn mainnet_requests_hash_is_part_of_the_execution_header_commitment() {
+    let evidence: Value = serde_json::from_str(include_str!(
+        "../../../../chain-parser-go/test/fixtures/source/testdata/ethereum-mainnet/uniswap-v2-26355865-evidence.json"
+    )).unwrap();
+    let mut header = evidence["block"].clone();
+    assert_eq!(header_fork(&header), "prague");
+    verify_execution_header(&header, "prague").unwrap();
+    assert!(verify_execution_header(&header, "cancun").is_err());
+    header["requestsHash"] = format!("0x{}", "12".repeat(32)).into();
+    assert!(verify_execution_header(&header, "prague").is_err());
 }
 
 fn verify_bor_header(block: &Value) -> Result<()> {
@@ -152,7 +169,10 @@ fn verify_header_hash(
 }
 
 fn header_fork(block: &Value) -> &'static str {
-    if !block["blobGasUsed"].is_null() {
+    // This reports the RLP layout, which Prague and Osaka share.
+    if !block["requestsHash"].is_null() {
+        "prague"
+    } else if !block["blobGasUsed"].is_null() {
         "cancun"
     } else if !block["withdrawalsRoot"].is_null() {
         "shanghai"
@@ -224,7 +244,7 @@ fn committed_receipt<'a>(
             || receipt["blockNumber"] != block["number"]
             || quantity_u64(&receipt["transactionIndex"])? != index as u64
             || status > 1
-            || kind > if fork == "cancun" { 3 } else { 2 }
+            || kind > match fork { "prague" => 4, "cancun" => 3, _ => 2 }
             || gas == 0
             || cumulative_gas.checked_sub(previous_gas) != Some(gas)
         {

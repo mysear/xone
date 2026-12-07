@@ -1,7 +1,8 @@
 use super::{DbError, ExecutionControl, ExecutionLimits, StateImage, Telemetry};
 use revm::primitives::{
     BlobExcessGasAndPrice, BlockEnv, EVMError, ResultAndState, SpecId, TxEnv,
-    BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN, MIN_BLOB_GASPRICE,
+    BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN, BLOB_BASE_FEE_UPDATE_FRACTION_ELECTRA,
+    MIN_BLOB_GASPRICE,
 };
 use std::sync::Arc;
 #[derive(Clone, Debug)]
@@ -291,7 +292,7 @@ fn execute_mode(
     if !optimism {
         match request.fork {
             SpecId::SHANGHAI => {}
-            SpecId::CANCUN => {
+            SpecId::CANCUN | SpecId::PRAGUE => {
                 let blob = request
                     .block
                     .blob_excess_gas_and_price
@@ -301,7 +302,7 @@ fn execute_mode(
                             "missing excess blob gas",
                         ))
                     })?;
-                if cancun_blob_context(blob.excess_blob_gas).as_ref() != Some(blob) {
+                if blob_context(request.fork, blob.excess_blob_gas).as_ref() != Some(blob) {
                     return Err(reject(ExecutionFailure::InvalidCancunContext(
                         "blob base fee mismatch",
                     )));
@@ -466,9 +467,13 @@ fn execute_mode(
 }
 
 // EIP-4844 fake_exponential with checked intermediates for untrusted header inputs.
-pub(crate) fn cancun_blob_context(excess_blob_gas: u64) -> Option<BlobExcessGasAndPrice> {
+pub(crate) fn blob_context(fork: SpecId, excess_blob_gas: u64) -> Option<BlobExcessGasAndPrice> {
     let numerator = u128::from(excess_blob_gas);
-    let denominator = u128::from(BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN);
+    let denominator = u128::from(match fork {
+        SpecId::CANCUN => BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN,
+        SpecId::PRAGUE => BLOB_BASE_FEE_UPDATE_FRACTION_ELECTRA,
+        _ => return None,
+    });
     let mut term = u128::from(MIN_BLOB_GASPRICE) * denominator;
     let mut sum = 0u128;
     let mut index = 1;
