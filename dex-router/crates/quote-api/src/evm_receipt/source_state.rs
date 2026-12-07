@@ -215,6 +215,59 @@ pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -
     }))
 }
 
+/// Bind the block fields used by the local Trident replay to the Bor successor.
+pub(crate) async fn verify_trident_execution_context(
+    api: &Api,
+    fixture: &FixtureState,
+) -> Result<Value> {
+    let bad = || err("TRIDENT_EXECUTION_CONTEXT_MISMATCH");
+    let anchor = &fixture.state_anchor;
+    let env = &fixture.execution_environment;
+    if anchor.chain_key != "evm:137"
+        || env.chain_id != 137
+        || anchor.block_number.checked_add(1) != Some(env.block_number)
+        || anchor.block_hash != env.parent_hash
+    {
+        return Err(bad());
+    }
+    let height = format!("0x{:x}", env.block_number);
+    let block = rpc(
+        api,
+        &anchor.chain_key,
+        "eth_getBlockByNumber",
+        json!([height, false]),
+    )
+    .await?;
+    if block["hash"] != env.block_hash
+        || block["parentHash"] != anchor.block_hash
+        || quantity_u64(&block["number"])? != env.block_number
+        || quantity_u64(&block["timestamp"])? != env.timestamp
+        || block["miner"] != env.coinbase
+        || quantity_u64(&block["gasLimit"])? != env.gas_limit
+        || quantity(&block["baseFeePerGas"])? != env.base_fee
+        || block["mixHash"] != env.prevrandao
+        || block["parentBeaconBlockRoot"].as_str() != env.parent_beacon_block_root.as_deref()
+    {
+        return Err(bad());
+    }
+    verify_bor_header(&block)?;
+    let excess = &block["excessBlobGas"];
+    let blob_fields_committed = !excess.is_null();
+    if blob_fields_committed {
+        if block["blobGasUsed"].is_null() || env.excess_blob_gas != Some(quantity_u64(excess)?) {
+            return Err(bad());
+        }
+    } else if !block["blobGasUsed"].is_null() || env.excess_blob_gas.is_some_and(|value| value != 0) {
+        return Err(bad());
+    }
+    Ok(json!({
+        "scope":"H_PLUS_ONE_HEADER_FIELDS", "authority":"HASH_VERIFIED_BOR_HEADER",
+        "blockHash":env.block_hash,
+        "parentHash":env.parent_hash, "blockNumber":env.block_number,
+        "blobFieldsCommitted":blob_fields_committed,
+    }))
+}
+
 pub(super) async fn refresh_accounts(
     api: &Api,
     fixture: &mut FixtureState,

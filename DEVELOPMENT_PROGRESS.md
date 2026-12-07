@@ -8061,7 +8061,7 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## Trident 常数乘积开发记录
 
-Polygon 本地执行请求启用 `checkTridentSourceState` 时，Router 先核对 RPC 链 ID 和创世块，再按 Bor 区块头编码重算报价区块哈希，并核对本地执行使用的祖先哈希。账户和存储证明使用该区块头中的状态根。该检查覆盖源状态，H+1 执行环境和共识最终性仍待验收。 [区块头核验](dex-router/crates/quote-api/src/evm_receipt.rs) · [源状态证明](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)
+Polygon 本地执行请求启用 `checkTridentSourceState` 时，Router 先核对 RPC 链 ID 和创世块，再按 Bor 区块头编码重算报价区块哈希，并核对本地执行使用的祖先哈希。账户和存储证明使用该区块头中的状态根。同一请求启用 `checkTridentExecutionContext` 时，Router 在本地执行前后重算 H+1 的 Bor 区块头哈希，并核对父区块、区块时间、费用、Gas 上限及其他进入本地执行的区块参数。响应单独报告 H+1 区块头核对范围。区块内执行顺序、共识最终性及统一联验仍待验收。 [区块头核验](dex-router/crates/quote-api/src/evm_receipt.rs) · [源状态与后继块核对](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)
 
 同链同块的池、工厂、BentoBox、代币与代理实现代码身份由 Go 解析器和两个 Rust 工作区共同核对。Router 在提交末块用最后一条 `Sync` 核对储备份额。构建 ExactIn 交易时使用报价绑定的调用者和收款方复算输入、退款和输出。功能联验待区块解析与最佳兑换量的剩余代码补齐后统一执行。 [区块事实校验](dex-router/crates/domain/src/facts.rs) · [交易构建](dex-router/crates/quote-api/src/trident_execution.rs)
 

@@ -2185,6 +2185,8 @@ struct SimulationRequest {
     verified_v2_build: bool,
     #[serde(default, rename = "checkTridentSourceState")]
     check_trident_source_state: bool,
+    #[serde(default, rename = "checkTridentExecutionContext")]
+    check_trident_execution_context: bool,
     #[serde(default, rename = "signedOpTransaction")]
     signed_op_transaction: Option<local_simulation::SignedOpRequest>,
     #[serde(default, rename = "signedEvmTransaction")]
@@ -2320,6 +2322,11 @@ async fn run_simulation(
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
     };
     let cached = load_simulation_quote(api, id)?;
+    if simulation_request.check_trident_execution_context
+        && (!simulation_request.check_trident_source_state || cached.context().chain_key != "evm:137")
+    {
+        return Err(failure(err("INVALID_SIMULATION_REQUEST")));
+    }
     if simulation_request.check_trident_source_state
         && (!cached.is_trident()
             || simulation_request.check_evm_simulation
@@ -2348,7 +2355,12 @@ async fn run_simulation(
         }
         let _permit = api.permits.clone().try_acquire_owned()
             .map_err(|_| failure(err("RATE_LIMITED")))?;
-        Some(tokio::time::timeout_at(deadline.into(), evm_receipt::verify_trident_accounts(api, backend.fixture()))
+        Some(tokio::time::timeout_at(deadline.into(), async {
+            if simulation_request.check_trident_execution_context {
+                evm_receipt::verify_trident_execution_context(api, backend.fixture()).await?;
+            }
+            evm_receipt::verify_trident_accounts(api, backend.fixture()).await
+        })
             .await
             .map_err(|_| simulation_failure(local_simulation::Failure::new("SIMULATION_TIMEOUT", "trident_state")))?
             .map_err(failure)?)
@@ -2447,6 +2459,9 @@ async fn run_simulation(
     let native_backend = simulation_request
         .check_evm_simulation
         .then(|| backend.clone());
+    let trident_context_backend = simulation_request
+        .check_trident_execution_context
+        .then(|| backend.clone());
     let executed = if let Some(candidate) = shared_candidate {
         let field = candidate.response_field();
         let digest = candidate.hash().to_owned();
@@ -2527,6 +2542,23 @@ async fn run_simulation(
     };
     if let Some(observation) = trident_source {
         response["sourceAccountProofs"] = observation;
+    }
+    if let Some(backend) = trident_context_backend {
+        let _permit = api
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| failure(err("RATE_LIMITED")))?;
+        let context = evm_receipt::verify_trident_execution_context(api, backend.fixture());
+        response["tridentExecutionContext"] = tokio::time::timeout_at(deadline.into(), context)
+            .await
+            .map_err(|_| {
+                simulation_failure(local_simulation::Failure::new(
+                    "SIMULATION_TIMEOUT",
+                    "trident_environment",
+                ))
+            })?
+            .map_err(failure)?;
     }
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
