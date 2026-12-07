@@ -7,6 +7,50 @@ use xone_domain::singleton::ZERO_ADDRESS;
 
 pub(super) const MAX_VERIFIED_SHARED_EXECUTIONS: usize = 4;
 
+pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<String> {
+    if let Some(selected) = quote.get("executionSelectionHash") {
+        if !selected.is_string()
+            || quote["quality"]["costRanking"]["executionSelection"]["selectionHash"] != *selected
+        {
+            return Err(err("EXECUTION_SELECTION_HASH_MISMATCH"));
+        }
+        identity["execution_selection_hash"] = selected.clone();
+    }
+    let digest = hash(&identity)?;
+    let id = if quote["kind"] == "EXACT_OUT" {
+        format!("xo-{digest}")
+    } else {
+        digest
+    };
+    quote["quoteId"] = id.clone().into();
+    Ok(id)
+}
+
+#[test]
+fn quote_ids_bind_the_final_selection_for_both_amount_directions() {
+    let identity = json!({"plan_hash":"same plan", "expires":1000, "request_hash":"same request"});
+    for (kind, prefix) in [("EXACT_IN", ""), ("EXACT_OUT", "xo-")] {
+        let mut ordered = json!({"kind":kind});
+        let ordered_id = bind_quote_id(identity.clone(), &mut ordered).unwrap();
+        assert_eq!(ordered_id, format!("{prefix}{}", hash(&identity).unwrap()));
+        let mut shared = json!({"kind":kind,"executionSelectionHash":"first",
+            "quality":{"costRanking":{"executionSelection":{"selectionHash":"first"}}}});
+        let first_id = bind_quote_id(identity.clone(), &mut shared).unwrap();
+        assert_ne!(first_id, ordered_id);
+        assert_eq!(shared["quoteId"], first_id);
+
+        shared["executionSelectionHash"] = "second".into();
+        assert_eq!(
+            bind_quote_id(identity.clone(), &mut shared).unwrap_err().0,
+            "EXECUTION_SELECTION_HASH_MISMATCH"
+        );
+        shared["quality"]["costRanking"]["executionSelection"]["selectionHash"] = "second".into();
+        let second_id = bind_quote_id(identity.clone(), &mut shared).unwrap();
+        assert_ne!(second_id, first_id);
+        assert_eq!(shared["quoteId"], second_id);
+    }
+}
+
 pub(super) fn is_verified_v2_execution(quote: &Value) -> bool {
     let verification = &quote["verification"];
     verification["level"] == "VERIFIED"

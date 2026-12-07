@@ -496,7 +496,6 @@ impl Api {
         let mut identity =
             json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires});
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
-        let quote_id = format!("xo-{}", hash(&identity)?);
         let path_policy = BTreeMap::from([
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
             ("pancake-v3-bsc-lm-v4", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
@@ -619,7 +618,7 @@ impl Api {
         let settlement_hash = settlement_hash(&plan.plan_hash, &settlements)?;
         let mut response = json!({
             "protocolViewIds":protocol_view_ids,
-            "quoteId": quote_id, "requestHash": request_hash, "kind": "EXACT_OUT",
+            "requestHash": request_hash, "kind": "EXACT_OUT",
             "chainKey": request.chain_key, "snapshotRef": view.reference,
             "ownerService": view.reference.owner_service, "onlineGeneration": view.reference.online_generation,
             "scopeHash": view.reference.scope_hash, "quoteViewId": view.view_id, "graphVersion": view.graph_version,
@@ -708,6 +707,7 @@ impl Api {
                 )
                 .await?;
         }
+        let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(
             &view,
             request.state_policy.as_ref(),

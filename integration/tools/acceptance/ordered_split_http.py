@@ -508,6 +508,14 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     require(choice['selectionHash'] == digest({
                         key: value for key, value in choice.items() if key != 'selectionHash'
                     }), 'selected shared plan hash mismatch')
+                    identity = {'request_hash': quote['requestHash'], 'plan_hash': quote['planHash'],
+                                'expires': quote['validity']['expiresAtMs'],
+                                'execution_selection_hash': choice['selectionHash']}
+                    ordered_settlement = quote['quality']['orderedExecution'].get('routeSettlementHash')
+                    if not exact_out and ordered_settlement:
+                        identity['route_settlement_hash'] = ordered_settlement
+                    require(quote['quoteId'] == ('xo-' if exact_out else '') + digest(identity),
+                            'quote ID did not bind the selected execution')
                     require(comparison['appliedToQuote']
                             and quote['executionSelectionHash'] == choice['selectionHash']
                             and quote['routeKind'] == choice['kind']
