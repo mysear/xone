@@ -141,6 +141,24 @@ fn evaluate_allocation_context(
     max_input: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<ExactOutAllocation> {
+    match evaluate_allocation_candidate(pools, proposals, output, max_input, funds)? {
+        AllocationEvaluation::Affordable(allocation) => Ok(allocation),
+        AllocationEvaluation::OverBudget(_) => Err(err("EXACT_OUT_MAX_INPUT")),
+    }
+}
+
+enum AllocationEvaluation {
+    Affordable(ExactOutAllocation),
+    OverBudget(Amount),
+}
+
+fn evaluate_allocation_candidate(
+    pools: &[Pool],
+    proposals: &[ExactOutProposal],
+    output: &Amount,
+    max_input: &Amount,
+    funds: Option<Funds<'_>>,
+) -> Result<AllocationEvaluation> {
     let solana = pools
         .first()
         .is_some_and(|p| p.chain_key.starts_with("solana:"));
@@ -226,7 +244,7 @@ fn evaluate_allocation_context(
         return Err(err("EXACT_OUT_TARGET_NOT_CONSERVED"));
     }
     if input > max_input.0 {
-        return Err(err("EXACT_OUT_MAX_INPUT"));
+        return Ok(AllocationEvaluation::OverBudget(Amount(input)));
     }
     let allocation = ExactOutAllocation {
         required_input: Amount::checked(input.clone())?,
@@ -244,7 +262,7 @@ fn evaluate_allocation_context(
     if solana && intermediate.values().any(|amount| amount.0.bits() > 64) {
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
-    Ok(allocation)
+    Ok(AllocationEvaluation::Affordable(allocation))
 }
 
 fn unsupported_funded_split(proposals: &[ExactOutProposal], funds: Option<Funds<'_>>) -> bool {
@@ -254,6 +272,12 @@ fn unsupported_funded_split(proposals: &[ExactOutProposal], funds: Option<Funds<
             proposal.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
         })
 }
+#[derive(Clone)]
+struct OverBudgetSplit {
+    required_input: Amount,
+    shares: Vec<(usize, BigUint)>,
+}
+
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [ExactOutPathQuote],
@@ -270,6 +294,7 @@ struct Solver<'a, 's, 'e> {
     best: Option<ExactOutAllocation>,
     best_splits: SplitLeaders<ExactOutAllocation>,
     shared_splits: SplitLeaders<ExactOutAllocation>,
+    over_budget_splits: SplitLeaders<OverBudgetSplit>,
     single_route_baseline: Option<ExactOutAllocation>,
     exhausted: bool,
     over_budget: bool,
@@ -388,9 +413,9 @@ impl Solver<'_, '_, '_> {
         }
         self.evaluations += 1;
         let complete = target == self.output;
-        match evaluate_allocation_context(self.pools, proposals, target, self.max_input, self.funds)
+        match evaluate_allocation_candidate(self.pools, proposals, target, self.max_input, self.funds)
         {
-            Ok(candidate) => {
+            Ok(AllocationEvaluation::Affordable(candidate)) => {
                 if !complete {
                     return Ok(Some(candidate));
                 }
@@ -408,15 +433,42 @@ impl Solver<'_, '_, '_> {
                 self.keep_best(candidate);
                 Ok(None)
             }
+            Ok(AllocationEvaluation::OverBudget(required_input)) => {
+                if complete {
+                    self.over_budget = true;
+                    if proposals.len() > 1 && self.execution.refinement_until.is_some() {
+                        self.keep_over_budget_split(proposals, required_input)?;
+                    }
+                }
+                Ok(None)
+            }
             Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {
                 Err(error)
             }
             Err(e) => {
-                self.over_budget |= complete && e.0 == "EXACT_OUT_MAX_INPUT";
                 self.repricing_limit_hit |= e.0 == SHARED_CURVE_REPRICING_LIMIT;
                 Ok(None)
             }
         }
+    }
+
+    fn keep_over_budget_split(
+        &mut self,
+        proposals: &[ExactOutProposal],
+        required_input: Amount,
+    ) -> Result<()> {
+        let shares = proposals.iter().map(|route| {
+            let index = self.paths.iter().position(|path| path.edges == route.edges)
+                .ok_or_else(|| err("EXACT_OUT_REFINEMENT_PATH_MISSING"))?;
+            Ok((index, route.amount_out.0.clone()))
+        }).collect::<Result<Vec<_>>>()?;
+        self.over_budget_splits.consider(
+            &OverBudgetSplit { required_input, shares },
+            |candidate, previous| previous.required_input.cmp(&candidate.required_input),
+            |left, right| left.shares.iter().map(|(path, _)| path)
+                .eq(right.shares.iter().map(|(path, _)| path)),
+        );
+        Ok(())
     }
 
     fn candidate_admitted(&mut self, candidate: &ExactOutAllocation) -> Result<bool> {
@@ -577,6 +629,14 @@ impl Solver<'_, '_, '_> {
                 return Ok(Some(plan));
             }
         }
+        // An unaffordable split can seed integer allocation refinement only.
+        // Every neighbor must pass the original input cap before admission.
+        for seed in self.over_budget_splits.iter() {
+            self.check()?;
+            if !finished.contains(&split_topology(&seed.shares)) {
+                return Ok(Some(seed.shares.clone()));
+            }
+        }
         Ok(None)
     }
 
@@ -643,6 +703,7 @@ impl Solver<'_, '_, '_> {
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<ShardQuote>>::new();
         let mut best_mask: Option<usize> = None;
+        let mut cheapest_over_budget: Option<GridPrefix> = None;
         let mut needs_ordered_replay = false;
         let mut probe_traversal_stopped = false;
         let mut grid_evaluation_limit = false;
@@ -736,12 +797,8 @@ impl Solver<'_, '_, '_> {
                             if gross.bits() > output_bits {
                                 continue;
                             }
-                            if input > self.max_input.0 {
-                                if end == parts {
-                                    self.over_budget = true;
-                                } else {
-                                    input_pruned = true;
-                                }
+                            if input > self.max_input.0 && end != parts {
+                                input_pruned = true;
                                 continue;
                             }
                             let mut surplus = current.surplus.clone();
@@ -760,6 +817,15 @@ impl Solver<'_, '_, '_> {
                                 surplus,
                                 previous: Some((mask, used, variant, index)),
                             };
+                            if next.input > self.max_input.0 {
+                                self.over_budget = true;
+                                if self.execution.refinement_until.is_some()
+                                    && cheapest_over_budget.as_ref().is_none_or(|old| next.quality(old).is_lt())
+                                {
+                                    cheapest_over_budget = Some(next);
+                                }
+                                continue;
+                            }
                             if end == parts {
                                 let cell = &mut cells[position];
                                 if cell.first().is_some_and(|old| !next.quality(old).is_lt()) {
@@ -797,46 +863,53 @@ impl Solver<'_, '_, '_> {
         // A pruned prefix alone does not prove that a complete but
         // unaffordable allocation exists. Leave that case to ordered replay.
         let needs_input_check = input_pruned && best_mask.is_none() && !self.over_budget;
-        if let Some(mut mask) = best_mask {
-            let expected = &cells[mask * width + parts][0];
+        let expected = best_mask.map(|mask| &cells[mask * width + parts][0])
+            .or(cheapest_over_budget.as_ref());
+        if let Some(expected) = expected {
             let mut end = parts;
-            let mut variant = 0;
+            let mut prefix = expected;
             let mut proposals = Vec::new();
             let mut plan = Vec::new();
-            while let Some((previous, used, previous_variant, path)) =
-                cells[mask * width + end][variant].previous
-            {
+            while let Some((previous, used, previous_variant, path)) = prefix.previous {
                 proposals.push(ExactOutProposal {
                     edges: self.paths[path].edges.clone(),
                     amount_out: Amount::checked(&boundaries[end] - &boundaries[used])?,
                 });
                 plan.push((path, end));
-                mask = previous;
                 end = used;
-                variant = previous_variant;
+                prefix = &cells[previous * width + end][previous_variant];
             }
             proposals.reverse();
             plan.reverse();
             self.evaluations += 1;
-            let allocation = evaluate_allocation_context(
+            match evaluate_allocation_candidate(
                 self.pools,
                 &proposals,
                 self.output,
                 self.max_input,
                 self.funds,
-            )?;
-            let actual_surplus = allocation.intermediate_surplus()?;
-            if allocation.required_input.0 != expected.input
-                || allocation.gross_output().0 != expected.gross
-                || !actual_surplus.iter().map(|(token, amount)| (*token, amount))
-                    .eq(expected.surplus.iter().map(|(token, amount)| (token.as_str(), amount)))
-            {
-                return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
-            }
-            if self.candidate_admitted(&allocation)? {
-                self.keep_best(allocation);
-            } else {
-                needs_ordered_replay = true;
+            )? {
+                AllocationEvaluation::Affordable(allocation) => {
+                    let actual_surplus = allocation.intermediate_surplus()?;
+                    if allocation.required_input.0 != expected.input
+                        || allocation.gross_output().0 != expected.gross
+                        || !actual_surplus.iter().map(|(token, amount)| (*token, amount))
+                            .eq(expected.surplus.iter().map(|(token, amount)| (token.as_str(), amount)))
+                    {
+                        return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
+                    }
+                    if self.candidate_admitted(&allocation)? {
+                        self.keep_best(allocation);
+                    } else {
+                        needs_ordered_replay = true;
+                    }
+                }
+                AllocationEvaluation::OverBudget(required_input) => {
+                    if best_mask.is_some() || required_input.0 != expected.input {
+                        return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
+                    }
+                    self.keep_over_budget_split(&proposals, required_input)?;
+                }
             }
             completed.insert(&plan);
         }
@@ -1304,6 +1377,7 @@ fn optimize_inner<'a>(
         best: None,
         best_splits: SplitLeaders::new(),
         shared_splits: SplitLeaders::new(),
+        over_budget_splits: SplitLeaders::new(),
         single_route_baseline: None,
         exhausted: false,
         over_budget: false,

@@ -40,6 +40,64 @@ fn path_edges(pools: &[Pool], tokens: &serde_json::Value) -> Vec<Edge> {
         })
         .collect()
 }
+
+fn with_even_reserves(pool: &Pool, value: u64) -> Pool {
+    let mut pool = pool.clone();
+    let balance = Amount::checked(value.into()).unwrap();
+    pool.reserve0 = balance.clone();
+    pool.reserve1 = balance.clone();
+    let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+    swap.raw_balance0 = balance.clone();
+    swap.raw_balance1 = balance;
+    pool
+}
+
+#[test]
+fn over_budget_grid_splits_seed_affordable_integer_refinement() {
+    let fixture = data();
+    let grid = &fixture["grid"];
+    let reference: Vec<Pool> = serde_json::from_value(grid["pools"].clone()).unwrap();
+    let route = &grid["paths"][1];
+    let edges = path_edges(&reference, route);
+    let first = reference.iter().find(|pool| pool.pool_id == edges[0].pool_id).unwrap();
+    let last = reference.iter().find(|pool| pool.pool_id == edges[1].pool_id).unwrap();
+    let mut alternate = with_even_reserves(first, 2_000);
+    alternate.pool_id = format!("0x{:040x}", 0x2000);
+    let pools = [with_even_reserves(first, 1_000), alternate, with_even_reserves(last, 90_000)];
+    let output = "903".parse().unwrap();
+    let cap = "1340".parse().unwrap();
+    let funds = Funds {
+        sender: grid["context"]["sender"].as_str().unwrap(),
+        recipient: grid["context"]["recipient"].as_str().unwrap(),
+    };
+    let paths = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        route[0].as_str().unwrap(),
+        route[2].as_str().unwrap(),
+        &output,
+        Budget { split_parts: 2, max_hops: 2, max_candidates: 8, max_expansions: 64 },
+        SearchExecution { max_pools_per_hop: None, control: None, funds: Some(funds) },
+    ).unwrap().candidates;
+    assert_eq!(paths.len(), 2);
+    let limits = OptimizationLimits { parts: 2, max_splits: 2, max_evaluations: 48 };
+    assert_eq!(
+        optimize(&pools, &paths, &output, &cap, limits, funds, None).unwrap_err().0,
+        "EXACT_OUT_MAX_INPUT"
+    );
+    let result = optimize_with_refinement_cutoff(
+        &pools, &paths, &output, &cap, limits,
+        OptimizationExecution { budget: None, funds: Some(funds) },
+        Instant::now() + Duration::from_secs(10),
+    ).unwrap();
+    assert!(result.selected_outside_grid);
+    assert_eq!(result.allocation.routes.len(), 2);
+    assert_eq!(result.allocation.target_output, output);
+    assert_eq!(result.allocation.input_budget, cap);
+    assert!(result.allocation.required_input <= cap);
+    assert!(result.evaluations <= limits.max_evaluations);
+}
+
 #[test]
 fn ordered_grid_allocations_match_original_router_transactions_and_all_pair_ledgers() {
     let f = data();
@@ -124,24 +182,14 @@ fn exact_out_compares_larger_shared_pool_splits_within_the_work_budget() {
         .iter()
         .find(|pool| pool.pool_id == edges[1].pool_id)
         .unwrap();
-    let with_balances = |pool: &Pool, value: u64| {
-        let mut pool = pool.clone();
-        let balance = Amount::checked(value.into()).unwrap();
-        pool.reserve0 = balance.clone();
-        pool.reserve1 = balance.clone();
-        let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
-        swap.raw_balance0 = balance.clone();
-        swap.raw_balance1 = balance;
-        pool
-    };
     let mut pools = (1..=6)
         .map(|index| {
-            let mut pool = with_balances(first, 1_000);
+            let mut pool = with_even_reserves(first, 1_000);
             pool.pool_id = format!("0x{:040x}", 0x1000 + index);
             pool
         })
         .collect::<Vec<_>>();
-    pools.push(with_balances(last, 90_000));
+    pools.push(with_even_reserves(last, 90_000));
     let target: Amount = "903".parse().unwrap();
     let max_input: Amount = "1000000".parse().unwrap();
     let funds = Funds {
