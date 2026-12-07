@@ -143,7 +143,7 @@ pub(super) async fn build(
         .map_err(|_| err("CACHE_LOCK"))?
         .get(id)
         .cloned();
-    let (view, context, response, expires, plan_hash, bound) = if let Some(quote) = &exact_in {
+    let (view, context, response, expires, plan_hash, bound, settlement) = if let Some(quote) = &exact_in {
         let [route] = quote.plan.allocation.routes.as_slice() else {
             return Ok(None);
         };
@@ -151,24 +151,24 @@ pub(super) async fn build(
             return Ok(None);
         };
         let context = &quote.plan.context;
-        let bound = api.replay_for_build(deadline, || {
-            let replay = xone_optimizer::evaluate_allocation_with_funds(
+        let (bound, settlement) = api.replay_for_build(deadline, || {
+            let settlements = super::exact_in_settlements(
                 &quote.view.pools,
-                std::slice::from_ref(route),
-                &xone_domain::Amount::zero(),
-                xone_routing::Funds {
+                &quote.plan.allocation,
+                Some(xone_routing::Funds {
                     sender: &context.caller,
                     recipient: &context.recipient,
-                },
-            )?;
-            let quoted = &quote.plan.allocation;
-            if replay.sell_amount != quoted.sell_amount
-                || replay.refund != quoted.refund
-                || replay.gross_buy_amount != quoted.gross_buy_amount
+                }),
+                || Instant::now() < deadline,
+            )?.ok_or_else(|| err("BUDGET_EXHAUSTED"))?;
+            let digest = super::exact_in_settlement_hash(&quote.plan.plan_hash, &settlements)?;
+            if quote.response.get("routeSettlements").is_some_and(|stored| stored != &settlements)
+                || quote.response.get("routeSettlementHash").is_some_and(|stored| stored != &digest)
             {
                 return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
             }
-            trident::bind_exact_in(&quote.plan, &quote.view.pools, executor)
+            let bound = trident::bind_exact_in(&quote.plan, &quote.view.pools, executor)?;
+            Ok((bound, (settlements, digest)))
         })?;
         (
             &quote.view,
@@ -177,6 +177,7 @@ pub(super) async fn build(
             quote.expires,
             &quote.plan.plan_hash,
             bound,
+            Some(settlement),
         )
     } else if let Some(quote) = &exact_out {
         let allocation = &quote.plan.allocation;
@@ -215,6 +216,7 @@ pub(super) async fn build(
             quote.expires,
             &quote.plan.plan_hash,
             bound,
+            None,
         )
     } else {
         return Ok(None);
@@ -295,6 +297,10 @@ pub(super) async fn build(
         "nodeObservation": observation,
         "independentExecutionVerified": false, "productionReady": false,
     });
+    if let Some((settlements, digest)) = settlement {
+        result["routeSettlements"] = settlements;
+        result["routeSettlementHash"] = digest.into();
+    }
     result["buildHash"] = hash(&result)?.into();
     Ok(Some(result))
 }

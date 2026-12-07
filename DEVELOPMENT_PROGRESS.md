@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 报价提供逐跳结算记录时，同时保留同一拆单中的单跳支路，并将整组记录摘要绑定到报价标识。Trident 构建使用报价资金上下文重新计算所有跳的金额和单位，核对已经公开的结算记录及其摘要，并将复算记录收入构建结果。 [结算记录](dex-router/crates/quote-api/src/lib.rs) · [Trident 交易构建](dex-router/crates/quote-api/src/trident_execution.rs)
+
 - ExactIn 和 ExactOut 在无法穷举整组拆单时，可从可执行路径中选出已核对独立性的子集，用最多三分之一剩余评估额度生成网格候选。其余额度继续用于按顺序复算完整候选范围，子集求解不标记为全范围穷举。 [ExactIn 分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut 分配](dex-router/crates/optimizer/src/exact_out.rs)
 
 - Solana 对象归档并行核对远端页与清单是否已存在。新清单仍在原始页逐字节读回成功后才发布。冷恢复下载页时逐块计算 SHA-256，并同时执行清单声明的长度上限。 [对象归档与读回](chain-parser-rust/crates/solana-ingest/src/service_checkpoint_remote.rs)

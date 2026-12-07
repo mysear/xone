@@ -1007,6 +1007,12 @@ impl Api {
         }
         let mut identity =
             json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires});
+        let route_settlement_hash = route_settlements.as_ref()
+            .map(|settlements| exact_in_settlement_hash(&plan.plan_hash, settlements))
+            .transpose()?;
+        if let Some(digest) = &route_settlement_hash {
+            identity["route_settlement_hash"] = digest.clone().into();
+        }
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
         let quote_id = hash(&identity)?;
         let protocol_view_ids = view.protocol_bindings(
@@ -1023,6 +1029,7 @@ impl Api {
         response["quality"]["candidateSearch"] = candidate_search;
         if let Some(settlements) = route_settlements {
             response["routeSettlements"] = settlements;
+            response["routeSettlementHash"] = json!(route_settlement_hash);
         } else if plan.allocation.routes.iter().any(exact_in_needs_trace) {
             response["quality"]["routeSettlementStatus"] = "EVIDENCE_BUDGET_EXHAUSTED".into();
         }
@@ -1836,6 +1843,10 @@ fn exact_in_needs_trace(route: &xone_optimizer::AllocatedRoute) -> bool {
             .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
 }
 
+fn exact_in_settlement_hash(plan_hash: &str, settlements: &Value) -> Result<String> {
+    hash(&("exact-in-route-settlement/v1", plan_hash, settlements))
+}
+
 fn exact_in_settlements(
     pools: &[Pool],
     allocation: &xone_optimizer::Allocation,
@@ -1863,6 +1874,7 @@ fn exact_in_settlements(
             )?;
             if trace.amounts.len() != route.path.tokens.len()
                 || trace.amount_units.len() != trace.amounts.len()
+                || trace.amounts.first() != Some(&route.amount_in)
                 || trace.amounts.last() != Some(&route.amount_out)
             {
                 return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
@@ -1879,6 +1891,12 @@ fn exact_in_settlements(
             if amount_out != route.amount_out {
                 return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
             }
+            settlements.push(json!({
+                "routeIndex": index,
+                "tokens": route.path.tokens,
+                "amounts": [&route.amount_in, &route.amount_out],
+                "amountUnits": ["token-atom", "token-atom"],
+            }));
             state = next;
         }
     }
