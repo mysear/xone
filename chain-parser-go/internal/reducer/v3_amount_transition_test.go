@@ -39,6 +39,42 @@ func TestV3SameBucketSwapBindsParentPriceFeeAndAmounts(t *testing.T) {
 	}
 }
 
+func TestV3PositionAmountsWithoutSwap(t *testing.T) {
+	parent := domain.Snapshot{Pools: []domain.Pool{{
+		PoolID: "pool", Protocol: "uniswap-v3", TokenBehavior: "standard", FeeNumerator: 3000, FeeDenominator: 1_000_000,
+		V3: &domain.V3State{Tick: 0, TickSpacing: 60, Liquidity: "2000000000", SqrtPriceX96: "79228162514264337593543950336"},
+	}}}
+	for _, tc := range []struct {
+		name, kind                  string
+		lower, upper                int32
+		liquidity, amount0, amount1 domain.Amount
+	}{
+		{"mint in range", "MINT", -120, 120, "2000000000", "11963476", "11963476"},
+		{"burn in range", "BURN", -120, 120, "2000000000", "11963475", "11963475"},
+		{"mint below range", "MINT", 60, 120, "1", "1", "0"},
+		{"mint at upper tick", "MINT", -60, 0, "1", "0", "1"},
+		{"zero burn", "BURN", -120, 120, "0", "0", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks := []domain.FactBlock{{Liquidity: []domain.LiquidityFact{{
+				PoolID: "pool", Kind: tc.kind, Amount0: tc.amount0, Amount1: tc.amount1,
+				Concentrated: &domain.ConcentratedLiquidityChange{
+					TickLower: tc.lower, TickUpper: tc.upper, Liquidity: tc.liquidity,
+				},
+			}}}}
+			if err := validateSwapCrossings(parent, blocks); err != nil {
+				t.Fatal(err)
+			}
+			wrong := tc.amount1.Big()
+			wrong.Add(wrong, big.NewInt(1))
+			blocks[0].Liquidity[0].Amount1 = domain.Amount(wrong.String())
+			if err := validateSwapCrossings(parent, blocks); err != errV3PositionAmount {
+				t.Fatalf("wrong position amount: %v", err)
+			}
+		})
+	}
+}
+
 func TestV3CoveredCrossingReplaysUniswapSDKAmounts(t *testing.T) {
 	raw, err := os.ReadFile("../../../dex-router/test/contracts/v3-quotes.json")
 	if err != nil {

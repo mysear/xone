@@ -8,6 +8,7 @@ import (
 )
 
 var errV3StepAmount = errors.New("V3_SWAP_STEP_AMOUNT_MISMATCH")
+var errV3PositionAmount = errors.New("V3_POSITION_AMOUNT_MISMATCH")
 
 func v3DirectionalAmounts(swap domain.SwapFact, inputSide int) (input, output *big.Int, err error) {
 	inputs := [2]*big.Int{swap.Amount0In.Big(), swap.Amount1In.Big()}
@@ -37,14 +38,66 @@ func validateV3SwapStep(start, end, liquidity *big.Int, feePips uint64, swap dom
 
 // Amounts for a step that reaches its target, before any ExactOut cap.
 func v3StepAmounts(start, end, liquidity *big.Int, feePips uint64, inputSide int) (gross, output *big.Int) {
-	distance := new(big.Int).Abs(new(big.Int).Sub(end, start))
-	scaled := new(big.Int).Mul(liquidity, distance)
-	numerators := [2]*big.Int{new(big.Int).Lsh(scaled, 96), scaled}
-	denominators := [2]*big.Int{new(big.Int).Mul(start, end), new(big.Int).Lsh(big.NewInt(1), 96)}
-	netInput := v3CeilQuotient(numerators[inputSide], denominators[inputSide])
-	output = new(big.Int).Quo(numerators[1-inputSide], denominators[1-inputSide])
+	scaled := v3ScaledDistance(start, end, liquidity)
+	numerator, denominator := v3AmountFraction(start, end, scaled, inputSide)
+	netInput := v3CeilQuotient(numerator, denominator)
+	numerator, denominator = v3AmountFraction(start, end, scaled, 1-inputSide)
+	output = new(big.Int).Quo(numerator, denominator)
 	gross = v3CeilQuotient(netInput.Mul(netInput, big.NewInt(1_000_000)), big.NewInt(int64(1_000_000-feePips)))
 	return gross, output
+}
+
+func v3ScaledDistance(start, end, liquidity *big.Int) *big.Int {
+	distance := new(big.Int).Abs(new(big.Int).Sub(end, start))
+	return distance.Mul(distance, liquidity)
+}
+
+func v3AmountFraction(start, end, scaled *big.Int, side int) (numerator, denominator *big.Int) {
+	if side == 0 {
+		return new(big.Int).Lsh(scaled, 96), new(big.Int).Mul(start, end)
+	}
+	return scaled, new(big.Int).Lsh(big.NewInt(1), 96)
+}
+
+func validateV3PositionAmounts(price *big.Int, tick int32, event domain.LiquidityFact) error {
+	change := event.Concentrated
+	liquidity := change.Liquidity.Big()
+	mint := event.Kind == "MINT"
+	if liquidity == nil || liquidity.Sign() < 0 || liquidity.BitLen() > 127 || (mint && liquidity.Sign() == 0) {
+		return errV3PositionAmount
+	}
+	lower, err := domain.SqrtRatioAtTick(change.TickLower)
+	if err != nil {
+		return err
+	}
+	upper, err := domain.SqrtRatioAtTick(change.TickUpper)
+	if err != nil {
+		return err
+	}
+	// The signed position delta rounds up for Mint and down for Burn.
+	amount := func(start, end *big.Int, side int) *big.Int {
+		numerator, denominator := v3AmountFraction(start, end, v3ScaledDistance(start, end, liquidity), side)
+		if mint {
+			return v3CeilQuotient(numerator, denominator)
+		}
+		return numerator.Quo(numerator, denominator)
+	}
+	amount0, amount1 := new(big.Int), new(big.Int)
+	switch {
+	case tick < change.TickLower:
+		amount0 = amount(lower, upper, 0)
+	case tick < change.TickUpper:
+		if price.Sign() <= 0 {
+			return errV3PositionAmount
+		}
+		amount0, amount1 = amount(price, upper, 0), amount(lower, price, 1)
+	default:
+		amount1 = amount(lower, upper, 1)
+	}
+	if event.Amount0.String() != amount0.String() || event.Amount1.String() != amount1.String() {
+		return errV3PositionAmount
+	}
+	return nil
 }
 
 // A Swap log does not disclose the request mode or the caller's price limit.

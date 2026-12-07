@@ -10,7 +10,7 @@ use xone_domain::{
 };
 
 mod receipt;
-pub use receipt::validate_swap_event_amounts;
+pub use receipt::validate_receipt_amounts;
 
 fn ceil_div(n: BigUint, d: &BigUint) -> Result<BigUint> {
     if d.is_zero() {

@@ -17,6 +17,7 @@ use super::{
 };
 
 const STEP_AMOUNT_MISMATCH: &str = "V3_SWAP_STEP_AMOUNT_MISMATCH";
+const POSITION_AMOUNT_MISMATCH: &str = "V3_POSITION_AMOUNT_MISMATCH";
 
 struct Replay<'a> {
     parent: &'a V3State,
@@ -28,16 +29,23 @@ struct Replay<'a> {
     fee_complement: BigUint,
 }
 
-/// Check normalized V3 amounts against the established parent and mutations
+/// Check normalized swap and position amounts against the established parent
 /// in receipt order. Unsupported fee policies and missing bitmap coverage
 /// retain the ordinary state validation performed by the replica.
-pub fn validate_swap_event_amounts(parent: &[Pool], facts: &FactBatch) -> Result<()> {
+pub fn validate_receipt_amounts(parent: &[Pool], facts: &FactBatch) -> Result<()> {
     let selected = facts
         .blocks
         .iter()
         .flat_map(|block| &block.swaps)
         .filter(|swap| swap.concentrated.is_some())
         .map(|swap| swap.pool_id.as_str())
+        .chain(facts.blocks.iter().flat_map(|block| {
+            block
+                .liquidity
+                .iter()
+                .filter(|event| event.concentrated.is_some())
+                .map(|event| event.pool_id.as_str())
+        }))
         .collect::<BTreeSet<_>>();
     let mut replays = parent
         .iter()
@@ -81,14 +89,17 @@ pub fn validate_swap_event_amounts(parent: &[Pool], facts: &FactBatch) -> Result
             while let Some(event) = positions.next_if(|event| event.log_index < swap.log_index) {
                 position(event, &mut replays)?;
             }
-            if let Some((replay, state)) = replays
-                .get_mut(swap.pool_id.as_str())
-                .zip(swap.concentrated.as_ref())
-            {
+            if let Some(state) = &swap.concentrated {
+                let Some(replay) = replays.get_mut(swap.pool_id.as_str()) else {
+                    continue;
+                };
                 replay.validate(swap, state)?;
                 replay.price.clone_from(&state.sqrt_price_x96.0);
                 replay.tick = state.tick;
                 replay.liquidity.clone_from(&state.liquidity.0);
+            } else {
+                // Legacy swap facts may omit their ending price.
+                replays.remove(swap.pool_id.as_str());
             }
         }
         for event in positions {
@@ -114,6 +125,34 @@ impl Replay<'_> {
         };
         let burn = event.kind == "BURN";
         let magnitude = &change.liquidity.0;
+        if magnitude.bits() > 127 || (!burn && magnitude.is_zero()) {
+            return Err(err(POSITION_AMOUNT_MISMATCH));
+        }
+        let lower = sqrt_ratio_at_tick(change.tick_lower)?;
+        let upper = sqrt_ratio_at_tick(change.tick_upper)?;
+        let amount0 = if self.tick < change.tick_upper {
+            let start = if self.tick < change.tick_lower {
+                &lower
+            } else {
+                &self.price
+            };
+            amount0_delta(start, &upper, magnitude, !burn)?
+        } else {
+            BigUint::zero()
+        };
+        let amount1 = if self.tick >= change.tick_lower {
+            let end = if self.tick >= change.tick_upper {
+                &upper
+            } else {
+                &self.price
+            };
+            amount1_delta(&lower, end, magnitude, !burn)?
+        } else {
+            BigUint::zero()
+        };
+        if event.amount0.0 != amount0 || event.amount1.0 != amount1 {
+            return Err(err(POSITION_AMOUNT_MISMATCH));
+        }
         if (change.tick_lower..change.tick_upper).contains(&self.tick) {
             if burn {
                 if &self.liquidity < magnitude {

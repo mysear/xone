@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 提交端和 Rust 报价副本使用父块价格及前序 Swap 的结束价格，复算静态费 Uniswap V3、Pancake V3 的 Mint 与 Burn 原始代币金额。覆盖无 Swap 区块、价格在仓位区间内外、Mint 向上取整、Burn 向下取整和零流动性 Burn。历史 Swap 缺少结束状态时暂停该池后续回执复算。新增金额篡改与取整回归，功能测试待统一执行。 [Go 复算](chain-parser-go/internal/reducer/v3_amount_transition.go) · [Rust 复算](dex-router/crates/protocol-math/src/v3/receipt.rs)
+
 - Solana Yellowstone 交易入块前，按实际静态和动态账户核对前后原生币余额、SPL 代币索引及整数金额，并验证日志与返回数据。在线组块和封存审计共用回执解码，合法回执沿用原见证摘要；保留执行前失败且两组余额均未记录的历史格式。新增缺失余额、重复代币索引、金额溢出、无效日志和返回数据回归，功能测试待统一执行。 [回执解码](chain-parser-rust/crates/solana-ingest/src/stream/transaction_metadata.rs)
 
 - ExactIn 和 ExactOut 的独立池网格在保留整单候选前扣除已复算的同金额、同执行顺序方案。执行准入模式在每格配额内保留可能有不同执行结果的前缀，必要时交给原有序枚举继续复算。新增已拒绝的均分种子只检查一次、反向顺序仍可入选的双模式回归。报价策略更新为 `/173`，功能测试待统一执行。 [ExactIn 网格](dex-router/crates/optimizer/src/search.rs) · [ExactOut 网格](dex-router/crates/optimizer/src/exact_out.rs)

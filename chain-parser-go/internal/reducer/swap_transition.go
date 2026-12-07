@@ -126,6 +126,11 @@ func (r *v3SwapReplay) applySwap(fact domain.SwapFact) error {
 }
 
 func (r *v3SwapReplay) applyPosition(event domain.LiquidityFact) error {
+	if r.price != nil {
+		if err := validateV3PositionAmounts(r.price, r.tick, event); err != nil {
+			return err
+		}
+	}
 	change := event.Concentrated
 	delta := change.Liquidity.Big()
 	if event.Kind == "BURN" {
@@ -156,6 +161,11 @@ func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) er
 		for _, swap := range block.Swaps {
 			if swap.Concentrated != nil {
 				selected[swap.PoolID] = nil
+			}
+		}
+		for _, position := range block.Liquidity {
+			if position.Concentrated != nil {
+				selected[position.PoolID] = nil
 			}
 		}
 	}
@@ -193,7 +203,13 @@ func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) er
 				}
 				position++
 			}
-			if replay := selected[swap.PoolID]; replay != nil && swap.Concentrated != nil {
+			if replay := selected[swap.PoolID]; replay != nil {
+				if swap.Concentrated == nil {
+					// Older decoders can omit the price after a swap. Stop
+					// using the previous price for later position events.
+					delete(selected, swap.PoolID)
+					continue
+				}
 				if err := replay.applySwap(swap); err != nil {
 					return err
 				}

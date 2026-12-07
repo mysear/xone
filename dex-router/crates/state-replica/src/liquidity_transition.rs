@@ -6,7 +6,7 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
     xone_protocol_math::v2_complete::validate_parent_receipts(parent, child, facts)?;
     facts.validate_singleton_parent_transition(parent, child)?;
     facts.validate_swap_crossings(parent)?;
-    xone_protocol_math::v3::validate_swap_event_amounts(parent, facts)?;
+    xone_protocol_math::v3::validate_receipt_amounts(parent, facts)?;
     facts.validate_tick_transition(parent, child)?;
     let positions = || {
         facts.blocks.iter().flat_map(|block| {
@@ -260,8 +260,8 @@ fn journal_checks_v3_amounts_after_applying_earlier_position_facts() {
                 kind: "MINT".into(),
                 sender: parent.token0.clone(),
                 recipient: String::new(),
-                amount0: Amount::zero(),
-                amount1: Amount::zero(),
+                amount0: Amount(11_963_476u64.into()),
+                amount1: Amount(11_963_476u64.into()),
                 amount_unit: "token-atom".into(),
             });
         }
@@ -274,6 +274,14 @@ fn journal_checks_v3_amounts_after_applying_earlier_position_facts() {
         let parent = [parent];
         let child = [child];
         check(&parent, &child, &facts).unwrap_or_else(|error| panic!("{name}: {error}"));
+        if let Some(mint) = facts.blocks[0].liquidity.first_mut() {
+            mint.amount0.0 += 1u8;
+            assert_eq!(
+                check(&parent, &child, &facts).unwrap_err().0,
+                "V3_POSITION_AMOUNT_MISMATCH"
+            );
+            facts.blocks[0].liquidity[0].amount0.0 -= 1u8;
+        }
         let swap = &mut facts.blocks[0].swaps[0];
         if zero_for_one {
             swap.amount1_out.0 += 1u8;

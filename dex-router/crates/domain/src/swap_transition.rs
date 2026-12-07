@@ -160,11 +160,12 @@ impl FactBatch {
                 {
                     apply_position(&mut replays, event)?;
                 }
-                if let Some((replay, state)) = replays
-                    .get_mut(swap.pool_id.as_str())
-                    .zip(swap.concentrated.as_ref())
-                {
-                    replay.apply_swap(state)?;
+                if let Some(state) = &swap.concentrated {
+                    if let Some(replay) = replays.get_mut(swap.pool_id.as_str()) {
+                        replay.apply_swap(state)?;
+                    }
+                } else {
+                    replays.remove(swap.pool_id.as_str());
                 }
             }
             for event in positions {
