@@ -34,11 +34,18 @@ func TestObservedTailRequiresEveryParentLinkThroughThePublishedBlock(t *testing.
 	}
 	// This block still extends the published base and would be a valid
 	// independent block read. It cannot extend this observation of the head.
-	fork := headers[base.Number+1]
+	first := headers[base.Number+1]
+	fork := first
 	fork.Hash = "different-child"
 	headers[fork.Number] = fork
 	tail, err = pinObservedTail(context.Background(), base, head, read)
 	if !errors.Is(err, errObservedHeadChanged) || tail != nil {
 		t.Fatal("mixed ancestry was admitted", tail, err)
+	}
+	base.Hash = "other-published-tip"
+	headers[first.Number] = first
+	tail, err = pinObservedTail(context.Background(), base, head, read)
+	if !errors.Is(err, errObservedTailFork) || len(tail) != len(headers) || tail[base.Number+1].ParentHash != "base" {
+		t.Fatal("the verified alternative branch was lost", tail, err)
 	}
 }

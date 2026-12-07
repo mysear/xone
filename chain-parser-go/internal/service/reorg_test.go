@@ -111,12 +111,60 @@ func TestBoundedForkPublishesOnlyBeginAndCompleteBranch(t *testing.T) {
 
 type headerFirstForkFixture struct {
 	*forkFixture
-	stateReads []string
+	stateReads  []string
+	headerReads []string
 }
 
 func (f *headerFirstForkFixture) Header(ctx context.Context, tag string) (domain.BlockRef, error) {
+	f.headerReads = append(f.headerReads, tag)
 	block, _, err := f.forkFixture.ReadState(ctx, tag, false)
 	return block, err
+}
+
+func TestForkRecoveryUsesTheObservedHeadAndAlreadyQualifiedTail(t *testing.T) {
+	s, ch, tip, fixture := forkService(t)
+	observedHead := fixture.blocks[103].Reference.Block
+	// A subsequent moving-tag request would point at a different height.
+	fixture.head = 100
+	reader := &headerFirstForkFixture{forkFixture: fixture}
+	observation := &forkObservation{head: observedHead, tail: map[uint64]domain.BlockRef{
+		101: fixture.blocks[101].Reference.Block,
+		102: fixture.blocks[102].Reference.Block,
+		103: observedHead,
+	}}
+	if err := s.recoverForkFrom(t.Context(), ch, tip, reader, observation); err != nil {
+		t.Fatal(err)
+	}
+	got, ready := s.stores[ch.Key].Current()
+	if !ready || got.Reference.Block != observedHead || got.Reference.CanonicalEpoch != tip.Reference.CanonicalEpoch+1 {
+		t.Fatal(got.Reference, ready)
+	}
+	if !slices.Equal(reader.headerReads, []string{"0x64"}) || len(observation.tail) != 3 {
+		t.Fatal("recovery changed or reacquired the observed range", reader.headerReads, observation.tail)
+	}
+}
+
+func TestForkRecoveryKeepsCanonicalEpochWhenFreshHeadExtendsPublishedTip(t *testing.T) {
+	s, ch, tip, _ := forkService(t)
+	next := tip
+	next.Reference.Block.Number++
+	next.Reference.Block.ParentHash = tip.Reference.Block.Hash
+	next.Reference.Block.Hash = fmt.Sprintf("0x%064x", 1103)
+	reader := &forkFixture{head: next.Reference.Block.Number, blocks: map[uint64]domain.Snapshot{
+		tip.Reference.Block.Number:  tip,
+		next.Reference.Block.Number: next,
+	}}
+	if err := s.recoverFork(t.Context(), ch, tip, reader); !errors.Is(err, errObservedHeadChanged) {
+		t.Fatal("expected a new baseline qualification", err)
+	}
+	store := s.stores[ch.Key]
+	if _, ready := store.Current(); ready || store.DurableRef().CanonicalEpoch != tip.Reference.CanonicalEpoch {
+		t.Fatal("a non-fork published a canonical epoch", store.DurableRef(), ready)
+	}
+	records, err := store.Records(tip.Reference.JournalSeq, 3)
+	if err != nil || len(records) != 1 || records[0].Kind != "ONLINE_SCOPE_REVOKED" || len(reader.reads) != 0 {
+		t.Fatal(records, reader.reads, err)
+	}
 }
 
 func (f *headerFirstForkFixture) ReadState(ctx context.Context, tag string, complete bool) (domain.BlockRef, []domain.Pool, error) {

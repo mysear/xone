@@ -719,11 +719,11 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		// qualify its new fence even if the scope request's deadline elapsed.
 		return s.verifyRuntimeAnchor(ctx, ch, head)
 	}
-	if head.Number < current.Reference.Block.Number || head.Number == current.Reference.Block.Number && head.Hash != current.Reference.Block.Hash {
+	if head.Number < current.Reference.Block.Number {
 		return s.recoverFork(ctx, ch, current, nil)
 	}
 	if head.Number == current.Reference.Block.Number {
-		return nil
+		return s.recoverForkFrom(stateCtx, ch, current, nil, &forkObservation{head: head})
 	}
 	tail := map[uint64]domain.BlockRef{head.Number: head}
 	var tailErr error
@@ -732,11 +732,11 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		// Decide a proven fork from the head's own ancestry, even when the
 		// old anchor still appears in a lagging source's numeric lookup.
 		tail, tailErr = s.readObservedTail(ctx, ch, a, published, head)
-		if errors.Is(tailErr, errObservedTailFork) {
-			return s.recoverFork(ctx, ch, current, nil)
-		}
 		if errors.Is(tailErr, rpc.ErrRecordingFailed) {
 			return tailErr
+		}
+		if errors.Is(tailErr, errObservedTailFork) {
+			return s.recoverForkFrom(stateCtx, ch, current, nil, &forkObservation{head: head, tail: tail})
 		}
 	}
 	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)

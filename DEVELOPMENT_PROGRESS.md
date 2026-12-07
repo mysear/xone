@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- EVM 在线追块用已观察到的链头及连续父链接续短重组。父链证明与原提交分支冲突时，先按完整观测登记原始证据，再复用已核验的区块身份，只补读到共同祖先所缺的部分。替换前后仍独立确认目标锚点。后续观测若无实际撤销，则保持原规范链 epoch 并重新资格校验。新增移动链头、已验证父链复用和空重组回归，功能测试待统一执行。 [父链取证](chain-parser-go/internal/service/live_tail.go) · [短重组](chain-parser-go/internal/service/reorg.go)
+
 - Solana ExactIn 和 ExactOut 正式报价在多腿候选排名前校验最小原子交易，使用同一快照复算并编码兑换与必需的计算预算指令。指令数或字节数超限的候选退出排名，优化器继续比较可行方案。交易准备发现建户使实际消息超限时，费用评分也拒绝该候选。报价策略更新为 `/150`，新增双向交易容量回归，功能测试待统一执行。 [候选准入](dex-router/crates/quote-api/src/preparation.rs) · [交易编码](dex-router/crates/execution-preparation/src/raydium_route.rs)
 
 - Solana 对象归档的积压超过单轮窗口时，持久保存最近的选页位置，重启后从下一页继续并最终轮回失败页。单页校验或远端上传失败保留本地证据，其他页可正常核验、登记回执并释放配额。新增单页窗口的远端清单失败回归和重启后轮回的队列回归，功能测试待统一执行。 [归档选页](chain-parser-rust/crates/solana-ingest/src/history_queue.rs) · [归档调度](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)

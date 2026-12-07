@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/chain/evm"
@@ -31,9 +32,18 @@ type forkHeaderReader interface {
 
 type runtimeReorgReplacementKey struct{}
 
-// recoverFork publishes a revocation barrier before doing bounded rollback and
-// replacement reads. Intermediate branch states never become Current/Bootstrap.
+type forkObservation struct {
+	head domain.BlockRef
+	tail map[uint64]domain.BlockRef
+}
+
 func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.Snapshot, a forkReader) error {
+	return s.recoverForkFrom(ctx, ch, old, a, nil)
+}
+
+// recoverForkFrom publishes a revocation barrier before doing bounded rollback and
+// replacement reads. Intermediate branch states never become Current/Bootstrap.
+func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old domain.Snapshot, a forkReader, observation *forkObservation) error {
 	if ch.BeaconFinality != nil {
 		return errors.Join(errors.New("BEACON_FINALITY_PARENT_CONFLICT"), s.revokeScope(ctx, ch, old))
 	}
@@ -98,17 +108,22 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		defer finish()
 	}
 	var head domain.BlockRef
+	var tail map[uint64]domain.BlockRef
 	var e error
-	headReader, _ := a.(forkHeaderReader)
 	var avalancheHead *avalancheHeadReader
-	if adapter, ok := a.(*evm.Adapter); settlement != nil && ok {
-		avalancheHead = &avalancheHeadReader{adapter: adapter}
-		headReader = avalancheHead
-	}
-	if headReader != nil {
-		head, e = headReader.Header(ctx, ch.Confirmation)
+	if observation != nil {
+		head, tail = observation.head, maps.Clone(observation.tail)
 	} else {
-		head, _, e = a.ReadState(ctx, ch.Confirmation, false)
+		headReader, _ := a.(forkHeaderReader)
+		if adapter, ok := a.(*evm.Adapter); settlement != nil && ok {
+			avalancheHead = &avalancheHeadReader{adapter: adapter}
+			headReader = avalancheHead
+		}
+		if headReader != nil {
+			head, e = headReader.Header(ctx, ch.Confirmation)
+		} else {
+			head, _, e = a.ReadState(ctx, ch.Confirmation, false)
+		}
 	}
 	if e != nil {
 		return e
@@ -144,7 +159,10 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		return block, err
 	}
 	pinned := head
-	tail := map[uint64]domain.BlockRef{head.Number: head}
+	if tail == nil {
+		tail = make(map[uint64]domain.BlockRef)
+	}
+	tail[head.Number] = head
 	replacementLimit := min(ch.ReorgWindow, s.cfg.Config.Startup.MaxTail)
 	ancestor := old
 	reverted := []domain.BlockRef{}
@@ -191,6 +209,11 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		if old.Reference.Block.Number-ancestor.Reference.Block.Number > ch.ReorgWindow {
 			return errors.New("DEEP_REORG_REQUIRES_CURRENT_BASELINE")
 		}
+	}
+	if len(reverted) == 0 {
+		// Requalification proceeds from a current baseline if a later head
+		// no longer demonstrates a fork. Keep the canonical epoch intact.
+		return errObservedHeadChanged
 	}
 	if e = a.ConfirmBlock(ctx, ancestor.Reference.Block); e != nil {
 		return e

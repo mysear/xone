@@ -45,7 +45,7 @@ func pinObservedTail(ctx context.Context, base, head domain.BlockRef, read func(
 		return nil, err
 	}
 	if child.ParentHash != base.Hash {
-		return nil, errObservedTailFork
+		return tail, errObservedTailFork
 	}
 	if !child.Extends(base) {
 		return nil, errObservedHeadChanged
@@ -61,6 +61,13 @@ func pinTailThrough(ctx context.Context, child domain.BlockRef, height uint64, t
 	for child.Number > height {
 		if err := ctx.Err(); err != nil {
 			return domain.BlockRef{}, err
+		}
+		if parent, known := tail[child.Number-1]; known {
+			if !child.Extends(parent) {
+				return domain.BlockRef{}, errObservedHeadChanged
+			}
+			child = parent
+			continue
 		}
 		// Read bounded batches. Match the descending parent links before
 		// admitting any block from a batch into the pinned tail.
@@ -98,15 +105,20 @@ func (s *Service) readObservedTail(ctx context.Context, ch config.Chain, adapter
 	reader := evm.TailHeaderReader{Adapter: adapter}
 	writer := s.session(ch.Key)
 	var tail map[uint64]domain.BlockRef
+	var observedErr error
 	err := s.rawMaintenance.Observe(ctx, ch.Key, RawObserveHeader, func(source context.Context) error {
-		var err error
-		tail, err = pinObservedTail(source, base, head, func(probe context.Context, tag string) (domain.BlockRef, error) {
+		tail, observedErr = pinObservedTail(source, base, head, func(probe context.Context, tag string) (domain.BlockRef, error) {
 			return readHeaderWithLease(probe, reader, writer, tag)
 		})
-		return err
+		if errors.Is(observedErr, errObservedTailFork) {
+			// The branch was observed successfully and disproves continuity
+			// with the published tip. Commit the observation before recovery.
+			return nil
+		}
+		return observedErr
 	})
 	if err != nil {
 		return nil, err
 	}
-	return tail, nil
+	return tail, observedErr
 }
