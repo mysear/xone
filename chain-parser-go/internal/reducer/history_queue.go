@@ -735,11 +735,9 @@ func (q *HistoryQueue) Enqueue(ctx context.Context, gaps []domain.Gap) error {
 	return q.save(ctx, d, b)
 }
 func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []domain.Gap, baseline *domain.SnapshotRef) error {
-	if len(gaps) > q.options.MaxJobs {
-		return ErrHistoryCapacity
-	}
 	// Completed disjoint ranges retain coverage, but do not occupy an
-	// active slot. The disk still has a separate bound on total ranges.
+	// active slot. Count new jobs after subtracting existing ranges rather
+	// than charging for each declaration. The disk bounds total ranges.
 	active := activeHistoryJobs(d.Jobs)
 	for _, g := range gaps {
 		if err := ctx.Err(); err != nil {
