@@ -1347,6 +1347,7 @@ pub fn validate_funded_trident_path(
     if path.len() > 8 {
         return Err(err("TRIDENT_EXECUTION_PATH"));
     }
+    let mut token_identities = BTreeMap::new();
     for edge in path {
         let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
         let state = pool
@@ -1367,6 +1368,12 @@ pub fn validate_funded_trident_path(
                 .any(|address| address == funds.sender || address == funds.recipient)
         {
             return Err(err("TRIDENT_EXECUTION_PATH"));
+        }
+        for (address, token) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
+            let identity = (&token.token_code_sha256, token.implementation.as_ref());
+            if token_identities.insert(address, identity).is_some_and(|prior| prior != identity) {
+                return Err(err("TRIDENT_EXECUTION_PATH"));
+            }
         }
     }
     Ok(())
