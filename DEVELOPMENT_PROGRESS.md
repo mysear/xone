@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- EVM 原生区块解析在按高度预读父链失败或观察到另一分叉时，沿子块的父哈希读取原生区块头。校验原生头承诺、哈希、链、高度和时间连续性，发布重组时仍独立确认目标分支。来源暂缺按哈希读取能力时，继续要求按高度结果符合已固定的父哈希。新增错误分叉、原生头篡改及原始记录失败的回归，功能测试待统一执行。 [父链取证](chain-parser-go/internal/service/live_tail.go) · [原生区块头](chain-parser-go/internal/chain/evm/beacon_ancestor.go)
+
 - ExactOut 候选裁剪在多条领先路径争用同一池时补查独立组合。末腿较大的探测量超出总输入上限时，按整单剩余量复算其输入，并允许较早排名的路径留到最后一腿。路径探测用完预算时，由优化器按剩余预算回放整单。补充组合裁剪和优化器种子的回归。报价策略更新为 `/153`，功能测试待统一执行。 [容量组合](dex-router/crates/routing/src/split_capacity.rs) · [ExactOut 搜索](dex-router/crates/routing/src/exact_out.rs) · [优化器种子](dex-router/crates/optimizer/src/search.rs)
 
 - Solana 历史普通提交从边界记录或旧版本地历史页读取相邻证据，按区间内实际产块数推导两侧块高。持久化的边界和归档索引使用同一结果，证据冲突时拒绝提交。新增旧页补齐双侧块高的回归，功能测试待统一执行。 [历史页提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)

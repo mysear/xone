@@ -286,11 +286,15 @@ func readCompleteWithLease(ctx context.Context, reader stateBlockReader, w *writ
 func readHeaderWithLease(ctx context.Context, reader interface {
 	Header(context.Context, string) (domain.BlockRef, error)
 }, w *writerSession, tag string) (domain.BlockRef, error) {
+	return readReferenceWithLease(ctx, reader.Header, w, tag)
+}
+
+func readReferenceWithLease(ctx context.Context, read func(context.Context, string) (domain.BlockRef, error), w *writerSession, target string) (domain.BlockRef, error) {
 	if w == nil {
-		return reader.Header(ctx, tag)
+		return read(ctx, target)
 	}
 	deadline := w.renewed.Add(time.Duration(w.cfg.Config.Control.LeaseTTLMS-w.cfg.Config.Control.MinCommitMS) * time.Millisecond)
 	probe, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	return reader.Header(probe, tag)
+	return read(probe, target)
 }

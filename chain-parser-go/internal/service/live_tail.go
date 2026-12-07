@@ -10,11 +10,30 @@ import (
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 var errObservedTailFork = errors.New("INGEST_OBSERVED_TAIL_FORK")
 
-func readPinnedParent(ctx context.Context, child, observed domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) (domain.BlockRef, error) {
+type tailHeaderReads struct {
+	number func(context.Context, string) (domain.BlockRef, error)
+	hash   func(context.Context, string) (domain.BlockRef, error)
+}
+
+func adapterTailHeaderReads(adapter *evm.Adapter, writer *writerSession) tailHeaderReads {
+	reader := evm.TailHeaderReader{Adapter: adapter}
+	reads := tailHeaderReads{number: func(ctx context.Context, tag string) (domain.BlockRef, error) {
+		return readHeaderWithLease(ctx, reader, writer, tag)
+	}}
+	if adapter.Chain.BlockIntegrity == evm.ChainNativeCommitmentsV2 {
+		reads.hash = func(ctx context.Context, hash string) (domain.BlockRef, error) {
+			return readReferenceWithLease(ctx, reader.HeaderByHash, writer, hash)
+		}
+	}
+	return reads
+}
+
+func readPinnedParent(ctx context.Context, child, observed domain.BlockRef, reads tailHeaderReads) (domain.BlockRef, error) {
 	pinned := func(parent domain.BlockRef) error {
 		if parent.ChainKey != child.ChainKey || parent.Number != child.Number-1 || parent.Hash == "" ||
 			!strings.EqualFold(child.ParentHash, parent.Hash) {
@@ -22,25 +41,37 @@ func readPinnedParent(ctx context.Context, child, observed domain.BlockRef, read
 		}
 		return nil
 	}
-	if observed.ChainKey != child.ChainKey || observed.Number != child.Number-1 ||
-		observed.Hash == "" || strings.EqualFold(child.ParentHash, observed.Hash) {
-		return observed, pinned(observed)
+	if pinned(observed) == nil {
+		return observed, nil
 	}
-	// The prefetched height is on another branch. Retry only this height
-	// with the child's parent hash inside provider validation.
-	parent, err := read(evm.WithBlockReferenceCheck(ctx, pinned), fmt.Sprintf("0x%x", child.Number-1))
+	probe := evm.WithBlockReferenceCheck(ctx, pinned)
+	if reads.hash != nil {
+		parent, err := reads.hash(probe, child.ParentHash)
+		if errors.Is(err, rpc.ErrRecordingFailed) {
+			return domain.BlockRef{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return domain.BlockRef{}, err
+		}
+		if err == nil && pinned(parent) == nil {
+			return parent, nil
+		}
+	}
+	// Providers without hash lookup can still qualify a matching numeric
+	// read through the child's parent hash.
+	parent, err := reads.number(probe, fmt.Sprintf("0x%x", child.Number-1))
 	if err != nil {
 		return domain.BlockRef{}, err
 	}
 	return parent, pinned(parent)
 }
 
-func pinObservedTail(ctx context.Context, base, head domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) (map[uint64]domain.BlockRef, error) {
+func pinObservedTail(ctx context.Context, base, head domain.BlockRef, reads tailHeaderReads) (map[uint64]domain.BlockRef, error) {
 	if head.ChainKey != base.ChainKey || head.Number <= base.Number || head.Hash == "" || base.Hash == "" {
 		return nil, errObservedHeadChanged
 	}
 	tail := map[uint64]domain.BlockRef{head.Number: head}
-	child, err := pinTailThrough(ctx, head, base.Number+1, tail, read)
+	child, err := pinTailThrough(ctx, head, base.Number+1, tail, reads)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +85,7 @@ func pinObservedTail(ctx context.Context, base, head domain.BlockRef, read func(
 }
 
 // pinTailThrough extends a pinned branch down to height, inclusive.
-func pinTailThrough(ctx context.Context, child domain.BlockRef, height uint64, tail map[uint64]domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) (domain.BlockRef, error) {
+func pinTailThrough(ctx context.Context, child domain.BlockRef, height uint64, tail map[uint64]domain.BlockRef, reads tailHeaderReads) (domain.BlockRef, error) {
 	if child.Number < height {
 		return domain.BlockRef{}, errObservedHeadChanged
 	}
@@ -72,12 +103,17 @@ func pinTailThrough(ctx context.Context, child domain.BlockRef, height uint64, t
 		// Read bounded batches. Match the descending parent links before
 		// admitting any block from a batch into the pinned tail.
 		count := min(child.Number-height, 4)
-		parents, err := prefetchTailHeaders(ctx, child.Number, count, read)
+		parents, err := prefetchTailHeaders(ctx, child.Number, count, reads.number)
 		if err != nil {
-			return domain.BlockRef{}, err
+			if reads.hash == nil || ctx.Err() != nil || errors.Is(err, rpc.ErrRecordingFailed) {
+				return domain.BlockRef{}, err
+			}
+			// The child still commits to its parent when the numeric batch
+			// was unavailable. Follow its hashes under the same budget.
+			parents = make([]domain.BlockRef, count)
 		}
 		for _, observed := range parents {
-			parent, err := readPinnedParent(ctx, child, observed, read)
+			parent, err := readPinnedParent(ctx, child, observed, reads)
 			if errors.Is(err, evm.ErrPinnedBlockMismatch) {
 				return domain.BlockRef{}, errObservedHeadChanged
 			}
@@ -102,14 +138,11 @@ func (s *Service) readObservedTail(ctx context.Context, ch config.Chain, adapter
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	reader := evm.TailHeaderReader{Adapter: adapter}
-	writer := s.session(ch.Key)
+	reads := adapterTailHeaderReads(adapter, s.session(ch.Key))
 	var tail map[uint64]domain.BlockRef
 	var observedErr error
 	err := s.rawMaintenance.Observe(ctx, ch.Key, RawObserveHeader, func(source context.Context) error {
-		tail, observedErr = pinObservedTail(source, base, head, func(probe context.Context, tag string) (domain.BlockRef, error) {
-			return readHeaderWithLease(probe, reader, writer, tag)
-		})
+		tail, observedErr = pinObservedTail(source, base, head, reads)
 		if errors.Is(observedErr, errObservedTailFork) {
 			// The branch was observed successfully and disproves continuity
 			// with the published tip. Commit the observation before recovery.

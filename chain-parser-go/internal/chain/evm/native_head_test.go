@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -48,6 +50,62 @@ func newNativeHeadEndpoint() *normalNativeFixture {
 		BlockIntegrity: ChainNativeCommitmentsV2, ReceiptsMode: "bulk-auto",
 		NativeProof: &config.NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}},
 		headers: map[string]json.RawMessage{}, full: map[string]json.RawMessage{}, receipts: map[string][]Receipt{}}
+}
+
+func TestNativeTailHeaderByHashRequiresTheRequestedVerifiedHeader(t *testing.T) {
+	fixture := newNativeHeadEndpoint()
+	parent := common.HexToHash(fixture.chain.Genesis)
+	stamp := time.Now().Unix() - 2
+	tag, hash := addHeadTestBlock(t, fixture, 25000001, parent, stamp)
+	header := fixture.headers[tag]
+	otherTag, _ := addHeadTestBlock(t, fixture, 25000002, hash, stamp+1)
+	var corrupt map[string]json.RawMessage
+	if err := json.Unmarshal(header, &corrupt); err != nil {
+		t.Fatal(err)
+	}
+	corrupt["gasUsed"] = json.RawMessage(`"0x1"`)
+	invalid, err := json.Marshal(corrupt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := domain.BlockRef{ChainKey: fixture.chain.Key, Number: 25000001, Hash: hash.Hex(),
+		ParentHash: parent.Hex(), TimestampMS: uint64(stamp * 1000)}
+	for _, test := range []struct {
+		name   string
+		header json.RawMessage
+		valid  bool
+	}{
+		{"matching", header, true},
+		{"different-header", fixture.headers[otherTag], false},
+		{"invalid-commitment", invalid, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Method string
+					Params []json.RawMessage
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				if req.Method != "eth_getBlockByHash" || len(req.Params) != 2 ||
+					string(req.Params[0]) != `"`+want.Hash+`"` || string(req.Params[1]) != "false" {
+					t.Errorf("unqualified request: %+v", req)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": test.header}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			adapter := &Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: fixture.chain}
+			got, err := (TailHeaderReader{Adapter: adapter}).HeaderByHash(t.Context(), want.Hash)
+			if test.valid && (err != nil || got != want) || !test.valid && err == nil {
+				t.Fatalf("header = %+v, err = %v", got, err)
+			}
+		})
+	}
 }
 
 func TestPinnedTailReadSkipsAnotherBranchAndRequiresTwoReceiptWitnesses(t *testing.T) {

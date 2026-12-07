@@ -148,15 +148,15 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 	// point. An individual numeric lookup may still be on the old branch.
 	writer := s.session(ch.Key)
 	header, _ := a.(forkHeaderReader)
-	if adapter, ok := a.(*evm.Adapter); ok {
-		header = evm.TailHeaderReader{Adapter: adapter}
-	}
-	readHeader := func(probe context.Context, tag string) (domain.BlockRef, error) {
+	reads := tailHeaderReads{number: func(probe context.Context, tag string) (domain.BlockRef, error) {
 		if header != nil {
 			return readHeaderWithLease(probe, header, writer, tag)
 		}
 		block, _, err := a.ReadState(probe, tag, false)
 		return block, err
+	}}
+	if adapter, ok := a.(*evm.Adapter); ok {
+		reads = adapterTailHeaderReads(adapter, writer)
 	}
 	pinned := head
 	if tail == nil {
@@ -180,7 +180,7 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 			if head.Number-height > replacementLimit {
 				return errors.New("REORG_REPLACEMENT_LIMIT")
 			}
-			pinned, e = pinTailThrough(ctx, pinned, height, tail, readHeader)
+			pinned, e = pinTailThrough(ctx, pinned, height, tail, reads)
 			if e != nil {
 				return e
 			}

@@ -76,7 +76,7 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 			return err
 		}
 		for i, observed := range ancestors {
-			prev, err := readPinnedParent(ctx, head, observed, read)
+			prev, err := readPinnedParent(ctx, head, observed, tailHeaderReads{number: read})
 			if errors.Is(err, evm.ErrPinnedBlockMismatch) {
 				return errors.New("BEACON_FINALITY_PARENT_CONFLICT")
 			}
