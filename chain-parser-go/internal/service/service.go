@@ -62,7 +62,6 @@ type Service struct {
 	providerCancel    context.CancelFunc
 	providerWG        sync.WaitGroup
 	recoveries        map[string]*bootstrap.EmbeddedScopeStore
-	wsHTTPBudget      bool
 	wake              chan struct{}
 	wsCancel          context.CancelFunc
 	wsWG              sync.WaitGroup
@@ -142,9 +141,6 @@ func NewWithSource(cfg *config.Snapshot, source SnapshotSource) (*Service, error
 	s.wake = make(chan struct{}, 1)
 	for _, chain := range cfg.Config.Chains {
 		s.actorLocked(chain.Key)
-		if chain.Websocket != nil {
-			s.wsHTTPBudget = true
-		}
 	}
 	for _, chain := range cfg.Config.Chains {
 		s.scopeTimings[chain.Key] = &scopeRestoreStats{}
@@ -548,8 +544,8 @@ func (s *Service) tickChain(ctx context.Context, chain config.Chain, actor *chai
 	// multiply source requests or bypass backoff via
 	// repeated reanchor/lease acquisition. Cancellation still revokes promptly.
 	now := time.Now()
-	eligible := !s.wsHTTPBudget || ctx.Err() != nil || !now.Before(actor.nextHTTP)
-	if eligible && s.wsHTTPBudget {
+	eligible := chain.Websocket == nil || ctx.Err() != nil || !now.Before(actor.nextHTTP)
+	if eligible && chain.Websocket != nil {
 		actor.nextHTTP = now.Add(time.Duration(s.cfg.Config.Journal.PollMS) * time.Millisecond)
 	}
 	if s.control != nil {
@@ -635,26 +631,29 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	if head.ChainKey != published.ChainKey || (head.Hash == published.Hash && head != published) {
 		return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
 	}
-	// Live updates obey the same clock admission as HEAD_FIRST recovery.
-	candidate := current
-	candidate.Reference.Block = head
-	if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
-		return e
-	}
-	if tag == "finalized" && head.Number < current.Reference.Block.Number {
-		// Providers may advance their finalized tags at different rates.
-		// Check the published block at its fixed height before entering fork recovery.
+	if head.Number < published.Number {
+		// Different providers can serve the same chain at different head
+		// heights. Use the canonical numeric lookup before declaring a fork.
 		confirmed, err := s.readObservedHeader(ctx, ch, reader, fmt.Sprintf("0x%x", published.Number))
 		if err != nil {
 			return err
 		}
 		if confirmed.ChainKey != published.ChainKey || confirmed.Number != published.Number ||
 			(confirmed.Hash == published.Hash && confirmed != published) {
-			return errors.New("FINALIZED_CURRENT_BLOCK_IDENTITY")
+			if tag == "finalized" {
+				return errors.New("FINALIZED_CURRENT_BLOCK_IDENTITY")
+			}
+			return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
 		}
 		if confirmed == published {
-			return nil
+			return bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
 		}
+	}
+	// Live updates obey the same clock admission as HEAD_FIRST recovery.
+	candidate := current
+	candidate.Reference.Block = head
+	if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+		return e
 	}
 	reanchorHead := func() error {
 		if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {

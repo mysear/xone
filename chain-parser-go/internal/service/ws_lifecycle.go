@@ -9,6 +9,41 @@ import (
 )
 
 func (s *Service) Wake() <-chan struct{} { return s.wake }
+
+func (s *Service) recordWebsocketWake(chain string) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	actor := s.actors[chain]
+	if s.closed.Load() || actor == nil {
+		return
+	}
+	actor.wsPending = true
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// ScheduleWebsocketTicks delivers untrusted hints only to the chains that
+// received them. Each actor waits for its existing HTTP budget if necessary.
+func (s *Service) ScheduleWebsocketTicks() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed.Load() || !s.started.Load() {
+		return
+	}
+	for _, actor := range s.actors {
+		if !actor.wsPending {
+			continue
+		}
+		actor.wsPending = false
+		select {
+		case actor.wsWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (s *Service) startWebsockets(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	s.wsCancel = cancel
@@ -38,16 +73,16 @@ func (s *Service) followWebsocketSessions(ctx context.Context, chain, endpoint s
 	defer s.wsWG.Done()
 	cooldown := max(limits.MaxBackoff, time.Duration(s.cfg.Config.Journal.PollMS)*time.Millisecond)
 	for {
-		for range stream.Hints {
-			select {
-			case s.wake <- struct{}{}:
-			default:
+		for hint := range stream.Hints {
+			if hint.Kind == rpc.WSConnected || hint.Kind == rpc.WSHeadAvailable {
+				s.recordWebsocketWake(chain)
 			}
 		}
 		err := <-stream.Done
 		if ctx.Err() != nil {
 			return
 		}
+		s.recordWebsocketWake(chain)
 		// A fresh budget is available after cooldown. Protocol, message size
 		// and queue failures require a healthy configuration before reopening.
 		renew := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrWSMessageCount) || errors.Is(err, rpc.ErrWSReconnectBudget)

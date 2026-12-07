@@ -7,6 +7,7 @@ import (
 	"github.com/gorilla/websocket"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,12 +55,22 @@ func auditNormalRPCWSConfig(t *testing.T, adjust func(*config.Snapshot)) (*Servi
 			var tag string
 			_ = json.Unmarshal(req.Params[0], &tag)
 			h := height.Load()
+			if strings.HasPrefix(tag, "0x") {
+				var err error
+				h, err = strconv.ParseInt(tag[2:], 16, 64)
+				if err != nil {
+					t.Errorf("invalid requested block height %q", tag)
+					return
+				}
+			}
 			hash := fmt.Sprintf("0x%064x", h+1000)
 			if tag == "0x0" {
 				h = 0
 				hash = cfg.Config.Chains[0].Genesis
 			}
 			result = map[string]any{"number": fmt.Sprintf("0x%x", h), "hash": hash, "parentHash": fmt.Sprintf("0x%064x", h+999), "timestamp": fmt.Sprintf("0x%x", bankTimestamp), "transactions": []string{}}
+		case "eth_getLogs", "eth_getBlockReceipts":
+			result = []any{}
 		case "eth_call":
 			var p struct{ Data string }
 			_ = json.Unmarshal(req.Params[0], &p)
@@ -144,6 +155,64 @@ func TestAuditNormalWSHasHTTPRateBudget(t *testing.T) {
 	if elapsed < time.Second && got > 2 {
 		t.Fatalf("WS bypassed HTTP polling budget: %d HTTP calls before one poll interval", got)
 	}
+}
+
+func TestWebsocketWakeOnlyQueuesItsOwnChain(t *testing.T) {
+	s := &Service{wake: make(chan struct{}, 1)}
+	s.started.Store(true)
+	first := s.actorLocked("evm:1")
+	second := s.actorLocked("evm:8453")
+	for range 16 {
+		s.recordWebsocketWake("evm:1")
+	}
+	select {
+	case <-s.Wake():
+	default:
+		t.Fatal("missing websocket wake")
+	}
+	s.ScheduleWebsocketTicks()
+	if len(first.wsWake) != 1 || len(second.wsWake) != 0 || first.wsPending || second.wsPending {
+		t.Fatal("websocket notifications were not coalesced per chain")
+	}
+}
+
+func TestNormalWSDefersHintAndScansEntireShortGap(t *testing.T) {
+	s, height, calls, events := auditNormalRPCWS(t)
+	ctx := context.Background()
+	chain := s.cfg.Config.Chains[0].Key
+	s.Tick(ctx)
+	before, ready := s.stores[chain].Current()
+	if !ready {
+		t.Fatal("missing initial owner scope")
+	}
+	actor := s.actor(chain)
+	actor.mu.Lock()
+	nextHTTP := actor.nextHTTP
+	actor.mu.Unlock()
+	beforeDispatch := calls.Load()
+	height.Store(int64(before.Reference.Block.Number + 2))
+	events <- struct{}{}
+	select {
+	case <-s.Wake():
+		s.ScheduleWebsocketTicks()
+	case <-time.After(time.Second):
+		t.Fatal("no block notification")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		state, ready := s.stores[chain].Current()
+		if ready && state.Reference.Block.Number == uint64(height.Load()) {
+			records, err := s.stores[chain].Records(before.Reference.JournalSeq, 3)
+			if time.Now().Before(nextHTTP) || err != nil || len(records) != 2 || calls.Load() <= beforeDispatch ||
+				records[0].Reference.Block.Number != before.Reference.Block.Number+1 ||
+				records[1].Reference.Block != state.Reference.Block {
+				t.Fatalf("incomplete HTTP catch-up: records=%v error=%v", records, err)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the deferred wake did not catch up without a periodic poll")
 }
 
 func TestNormalWSRenewsExhaustedSessions(t *testing.T) {

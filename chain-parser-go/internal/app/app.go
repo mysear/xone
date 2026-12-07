@@ -52,7 +52,7 @@ func Run(cfg *config.Snapshot, source service.SnapshotSource) error {
 		case <-ticker.C:
 			s.ScheduleTick(ctx)
 		case <-s.Wake():
-			s.ScheduleTick(ctx)
+			s.ScheduleWebsocketTicks()
 		}
 	}
 }

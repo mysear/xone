@@ -65,34 +65,42 @@ func TestQuoteHeadUsesIndependentLatestAndRequiresActiveOwner(t *testing.T) {
 	}
 }
 
-func TestLaggingFinalizedHeadPreservesConfirmedOwner(t *testing.T) {
-	cfg := startupIsolationConfig(t)
-	ch, node := startupRPCChain(t, cfg.Config.Chains[0], 31337, "")
-	ch.Confirmation = "finalized"
-	cfg.Config.Chains[0] = ch
-	s, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	ctx := context.Background()
-	if err = s.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	before, ready := s.stores[ch.Key].Current()
-	if !ready {
-		t.Fatal("missing baseline")
-	}
-	stateReads := node.stateReads.Load()
-	node.nextFinalized.Store(before.Reference.Block.Number - 1)
-	s.Tick(ctx)
-	after, ready := s.stores[ch.Key].Current()
-	if !ready || before.Reference != after.Reference || node.stateReads.Load() != stateReads {
-		t.Fatalf("lagging finalized tag changed scope, reference or pool reads: ready=%v reference=%+v reads=%d", ready, after.Reference, node.stateReads.Load()-stateReads)
-	}
-	records, err := s.stores[ch.Key].Records(before.Reference.JournalSeq, 10)
-	if err != nil || len(records) != 0 {
-		t.Fatal("lagging finalized tag published records", records, err)
+func TestLaggingHeadPreservesConfirmedOwner(t *testing.T) {
+	for _, tag := range []string{"latest", "finalized"} {
+		t.Run(tag, func(t *testing.T) {
+			cfg := startupIsolationConfig(t)
+			ch, node := startupRPCChain(t, cfg.Config.Chains[0], 31337, "")
+			ch.Confirmation = tag
+			cfg.Config.Chains[0] = ch
+			s, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+			if err = s.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			before, ready := s.stores[ch.Key].Current()
+			if !ready {
+				t.Fatal("missing baseline")
+			}
+			stateReads := node.stateReads.Load()
+			if tag == "finalized" {
+				node.nextFinalized.Store(before.Reference.Block.Number - 1)
+			} else {
+				node.nextLatest.Store(before.Reference.Block.Number - 1)
+			}
+			s.Tick(ctx)
+			after, ready := s.stores[ch.Key].Current()
+			if !ready || before.Reference != after.Reference || node.stateReads.Load() != stateReads {
+				t.Fatalf("lagging head changed scope, reference or pool reads: ready=%v reference=%+v reads=%d", ready, after.Reference, node.stateReads.Load()-stateReads)
+			}
+			records, err := s.stores[ch.Key].Records(before.Reference.JournalSeq, 10)
+			if err != nil || len(records) != 0 {
+				t.Fatal("lagging head published records", records, err)
+			}
+		})
 	}
 }
 

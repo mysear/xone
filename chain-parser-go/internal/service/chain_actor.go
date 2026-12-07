@@ -15,6 +15,8 @@ import (
 type chainActor struct {
 	mu        sync.Mutex
 	wake      chan context.Context
+	wsWake    chan struct{}
+	wsPending bool // guarded by the service lifecycle lock
 	nextHTTP  time.Time
 	probeDone chan struct{}
 }
@@ -36,7 +38,7 @@ func (s *Service) actorLocked(key string) *chainActor {
 	}
 	a := s.actors[key]
 	if a == nil {
-		a = &chainActor{wake: make(chan context.Context, 1)}
+		a = &chainActor{wake: make(chan context.Context, 1), wsWake: make(chan struct{}, 1)}
 		s.actors[key] = a
 	}
 	return a
@@ -131,8 +133,7 @@ func (s *Service) beginOperation(parent context.Context) (context.Context, func(
 	return ctx, finish, nil
 }
 
-// ScheduleTick is the production polling/WS entry. It never waits for RPC or
-// another chain, and repeated hints retain at most one pending wake per chain.
+// ScheduleTick queues the periodic poll independently for each chain.
 func (s *Service) ScheduleTick(ctx context.Context) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -187,19 +188,25 @@ func (s *Service) runChainActor(ctx context.Context, chain config.Chain, index i
 		defer ticker.Stop()
 		renewal = ticker.C
 	}
+	var websocketTimer *time.Timer
+	var websocketCheck <-chan time.Time
+	defer func() {
+		if websocketTimer != nil {
+			websocketTimer.Stop()
+		}
+	}()
 	for {
+		parent := ctx
+		websocket := false
 		select {
 		case <-ctx.Done():
 			return
-		case parent := <-a.wake:
-			operation, finish, err := s.beginOperation(parent)
-			if err != nil {
-				return
-			}
-			a.mu.Lock()
-			s.tickChain(operation, chain, a)
-			a.mu.Unlock()
-			finish()
+		case parent = <-a.wake:
+		case <-a.wsWake:
+			websocket = true
+		case <-websocketCheck:
+			websocketCheck = nil
+			websocket = true
 		case <-renewal:
 			a.mu.Lock()
 			if writer := s.session(chain.Key); writer != nil {
@@ -208,7 +215,36 @@ func (s *Service) runChainActor(ctx context.Context, chain config.Chain, index i
 				}
 			}
 			a.mu.Unlock()
+			continue
 		}
+		a.mu.Lock()
+		if websocket && ctx.Err() == nil {
+			if wait := time.Until(a.nextHTTP); wait > 0 {
+				if websocketCheck == nil {
+					if websocketTimer == nil {
+						websocketTimer = time.NewTimer(wait)
+					} else {
+						websocketTimer.Reset(wait)
+					}
+					websocketCheck = websocketTimer.C
+				}
+				a.mu.Unlock()
+				continue
+			}
+		}
+		operation, finish, err := s.beginOperation(parent)
+		if err != nil {
+			a.mu.Unlock()
+			return
+		}
+		previousCheck := a.nextHTTP
+		s.tickChain(operation, chain, a)
+		if websocketCheck != nil && a.nextHTTP.After(previousCheck) {
+			websocketTimer.Stop()
+			websocketCheck = nil
+		}
+		a.mu.Unlock()
+		finish()
 	}
 }
 
@@ -251,6 +287,11 @@ func (s *Service) resetStartupRun() {
 	s.wsCancel = nil
 	for _, actor := range s.actors {
 		actor.probeDone = nil
+		actor.wsPending = false
+		select {
+		case <-actor.wsWake:
+		default:
+		}
 	}
 	s.lifecycleMu.Unlock()
 }

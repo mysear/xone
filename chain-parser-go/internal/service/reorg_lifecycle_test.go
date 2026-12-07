@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"xone/chain-parser-go/internal/config"
 )
@@ -64,8 +65,14 @@ func TestTickRevokesUnreadableForkAndReanchorsAfterConfirmation(t *testing.T) {
 			ch.RPCURLs = append(ch.RPCURLs, server.URL)
 		}
 	})
-	s.wsHTTPBudget = false
 	key := s.cfg.Config.Chains[0].Key
+	tick := func() {
+		actor := s.actor(key)
+		actor.mu.Lock()
+		actor.nextHTTP = time.Time{}
+		actor.mu.Unlock()
+		s.Tick(context.Background())
+	}
 	store := s.stores[key]
 	before, ready := store.Current()
 	if !ready {
@@ -81,7 +88,7 @@ func TestTickRevokesUnreadableForkAndReanchorsAfterConfirmation(t *testing.T) {
 	}
 	assertHTTP(http.StatusOK)
 	forked.Store(true)
-	s.Tick(context.Background())
+	tick()
 	assertHTTP(http.StatusServiceUnavailable)
 	if _, ready := store.Current(); ready {
 		t.Fatal("old tip still readable")
@@ -95,7 +102,7 @@ func TestTickRevokesUnreadableForkAndReanchorsAfterConfirmation(t *testing.T) {
 	}
 	readable.Store(true)
 	witnessReads.Store(0)
-	s.Tick(context.Background())
+	tick()
 	assertHTTP(http.StatusOK)
 	after, ready := store.Current()
 	if !ready || witnessReads.Load() == 0 || after.Reference.Block.Hash != newHash || after.Reference.OnlineGeneration != before.Reference.OnlineGeneration+1 || after.Reference.CanonicalEpoch != before.Reference.CanonicalEpoch+1 {

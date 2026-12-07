@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Go Parser 的 WS 提示只唤醒对应链。HTTP 检查间隔未结束时保留合并后的提示，到期按已提交游标补扫；周期轮询继续作为兜底。遇到回落的 `latest`、`safe` 或 `finalized` 头时，先在固定高度核对已提交块，仍规范且新鲜的范围继续可用。 [链级调度](chain-parser-go/internal/service/chain_actor.go) · [链头核对](chain-parser-go/internal/service/service.go)
+
 - ExactOut 的 `VERIFIED` 支持从顺序复算超限的 V2 拆单生成共享前缀、后缀或 DAG。候选使用独立的数学依据承诺，绑定原付款上限；普通构建和费用评估拒绝超限有序计划。合并方案重新计算实际付款、目标到账及滑点上限，再走原独立验证和执行绑定。报价策略更新为 `/123`。 [候选收集](dex-router/crates/optimizer/src/exact_out.rs) · [计划承诺](dex-router/crates/execution-plan/src/exact_out.rs)
 
 - Solana owner 提交绑定完整账户范围和状态摘要。重连回放同时核对父槽、块哈希和父账户内容；缺少旧摘要或范围变化时重新获取当前基线。即使采用 HEAD_FIRST，同一父 Bank 和同一范围的内容冲突仍会被拒绝。摘要忽略来源专属的 Bank ID 和写入版本，离线父子 Bank 校验复用同一算法。 [在线接续](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [状态摘要](chain-parser-rust/crates/solana-ingest/src/stream.rs)
