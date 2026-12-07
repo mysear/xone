@@ -2823,8 +2823,13 @@ fn search_candidates_inner(
     );
     let mut search_work_limit_hit = exhausted || prefix_budget_exhausted;
     let candidate_limit_dropped = found.len().saturating_sub(budget.max_candidates);
+    let truncated = candidate_limit_dropped > 0;
+    let find_complete_split = !truncated
+        && found.len() > 1
+        && !found.iter().any(|candidate| candidate.0.amount_in == *input)
+        && refinement.is_some_and(|limits| Instant::now() < limits.cutoff);
     let mut retained_cover = BTreeMap::new();
-    if candidate_limit_dropped > 0 {
+    if truncated || find_complete_split {
         // Small-capacity probes may have a better average rate while being
         // unable to fill the order together. Never evict the best already
         // proven full-order fallback solely because of those probe rates.
@@ -2837,11 +2842,13 @@ fn search_candidates_inner(
         let fallback = fallback_rank.map(|index| (index, found.remove(index)));
         let remaining = budget.max_candidates - usize::from(fallback.is_some());
         let capacity_cutoff_reached = || {
-            fallback.is_some() && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff)
+            (fallback.is_some() || find_complete_split)
+                && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff)
         };
         if split_parts > 1 && remaining > 0 && capacity_cutoff_reached() {
             refinement_deadline_hit = true;
         } else if split_parts > 1 && remaining > 0 {
+            let mut shortened_probes = BTreeMap::new();
             let capacity = prioritize_split_capacity(
                 &mut found,
                 &base,
@@ -2850,8 +2857,16 @@ fn search_candidates_inner(
                     refinement.map_or(usize::MAX, |limits| limits.max_splits),
                 ),
                 input,
-                None,
-                |candidate| Some((&candidate.0.amount_in, &candidate.0.amount_in)),
+                // For input allocations the limit equals the total amount.
+                // This reprices a final leg below its recorded probe size.
+                fallback.is_none().then_some(input),
+                |candidate| {
+                    (funds.is_none()
+                        || !candidate.0.edges.iter().any(|edge| {
+                            edge.protocol == xone_domain::trident::PROFILE
+                        }))
+                    .then(|| (&candidate.0.amount_in, &candidate.0.amount_in))
+                },
                 |candidate| &candidate.0.edges,
                 || {
                     execution.check_deadline()?;
@@ -2860,7 +2875,30 @@ fn search_candidates_inner(
                     }
                     Ok(())
                 },
-                |_, _, _| Ok(false),
+                |candidate, amount, _| {
+                    let key = (candidate.0.edges.clone(), amount.clone());
+                    if let Some(&confirmed) = shortened_probes.get(&key) {
+                        return Ok(confirmed);
+                    }
+                    if evaluations + prefix_evaluations >= budget.max_expansions {
+                        search_work_limit_hit = true;
+                        return Ok(truncated);
+                    }
+                    evaluations += 1;
+                    let confirmed = match split_rate_budget.probe(|| {
+                        probe_terminal(&candidate.0.edges, &Amount(amount.clone()))
+                    }) {
+                        Ok(output) => !output.0.is_zero(),
+                        Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                            split_rate_budget.limited = true;
+                            return Ok(truncated);
+                        }
+                        Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
+                        Err(_) => false,
+                    };
+                    shortened_probes.insert(key, confirmed);
+                    Ok(confirmed)
+                },
             );
             match capacity {
                 Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
@@ -2905,7 +2943,7 @@ fn search_candidates_inner(
         if let Some((rank, path)) = fallback {
             found.insert(rank.min(found.len()), path);
         }
-        exhausted = true;
+        exhausted |= truncated;
     }
     execution.check_deadline()?;
     let split_seed = found.iter().enumerate().filter_map(|(index, candidate)| {
@@ -2921,8 +2959,8 @@ fn search_candidates_inner(
         candidates: found.into_iter().map(|p| p.0).collect(),
         split_seed,
         budget_exhausted: exhausted
+            || search_work_limit_hit
             || pool_limit_hit
-            || prefix_budget_exhausted
             || dropped_labels > 0
             || refinement_deadline_hit,
         refinement_deadline_hit,

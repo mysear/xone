@@ -215,6 +215,65 @@ fn split_fixture_pool(template: &Pool, id: u8, factory: u8) -> Pool {
 }
 
 #[test]
+fn complete_exact_in_split_without_candidate_truncation_gets_the_first_replay() {
+    use std::time::{Duration, Instant};
+
+    let first: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    let pools = [first.clone(), split_fixture_pool(&first, 6, 7)];
+    let input: Amount = "60000000".parse().unwrap();
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let candidates = search_with_refinement_cutoff(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        (&first.token0, &first.token1),
+        &input,
+        Budget {
+            split_parts: 20,
+            max_hops: 1,
+            max_candidates: 8,
+            max_expansions: 128,
+        },
+        SearchExecution {
+            control: None,
+            funds: None,
+            max_pools_per_hop: None,
+        },
+        SplitRefinement { cutoff, max_splits: 2 },
+    )
+    .unwrap();
+    assert_eq!(candidates.candidate_limit_dropped, 0);
+    assert_eq!(candidates.candidates.len(), 2);
+    assert!(candidates.candidates.iter().all(|path| path.amount_in < input));
+    assert_eq!(candidates.split_seed.len(), 2);
+
+    let result = optimize_with_refinement_cutoff(
+        &pools,
+        ExactInCandidates::from_search(&candidates),
+        &input,
+        &Amount::zero(),
+        OptimizationLimits {
+            parts: 1,
+            max_splits: 2,
+            max_evaluations: 1,
+        },
+        OptimizationExecution { budget: None, funds: None },
+        cutoff,
+    )
+    .unwrap();
+    assert_eq!(result.evaluations, 1);
+    assert_eq!(result.single_route_evaluations, 0);
+    assert!(result.selected_outside_grid);
+    assert_eq!(result.allocation.sell_amount, input);
+    assert_eq!(result.allocation.refund, Amount::zero());
+    assert_eq!(result.allocation.routes.len(), 2);
+    for ((index, amount), route) in candidates.split_seed.iter().zip(&result.allocation.routes) {
+        assert_eq!(route.path.edges, candidates.candidates[*index].edges);
+        assert_eq!(&route.amount_in, amount);
+    }
+}
+
+#[test]
 fn dust_probe_does_not_hide_larger_valid_small_order_splits() {
     let mut a: Pool =
         serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();

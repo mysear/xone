@@ -2285,14 +2285,24 @@ fn optimize_inner<'a>(
         grid_splits,
         limits.max_evaluations,
     ) + (paths.len() - split_paths);
-    let seed_limit = limits.single_route_seed_limit(
-        paths.len(),
-        splits,
-        paths.iter().filter(|path| path.amount_in == *input).count(),
-    );
+    let full_probes = paths.iter().filter(|path| path.amount_in == *input).count();
+    let mut seen = BTreeSet::new();
+    let retained_seed = (split_seed.len() >= 2
+        && split_seed.len() <= splits
+        && split_seed.iter().all(|(path, amount)| {
+            solver.can_split.get(*path) == Some(&true) && !amount.0.is_zero() && seen.insert(*path)
+        })
+        && split_seed.iter().map(|(_, amount)| &amount.0).sum::<BigUint>() == input.0)
+        .then(|| split_seed.iter().map(|(path, amount)| (*path, amount.0.clone())).collect());
+    let seed_limit = limits.single_route_seed_limit(paths.len(), splits, full_probes);
     let seed_limit = solver.scorer.as_ref().map_or(seed_limit, |scorer| {
         scorer.single_route_seed_limit(seed_limit, splits)
     });
+    let seed_limit = if retained_seed.is_some() && full_probes == 0 {
+        0
+    } else {
+        seed_limit
+    };
     let mut seed_limited = seed_limit < paths.len();
     let mut single_routes = solver.single_route_order(seed_limit).into_iter();
     let seeded = (|| {
@@ -2328,13 +2338,6 @@ fn optimize_inner<'a>(
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let can_split = solver.can_split.clone();
-            let mut seen = BTreeSet::new();
-            let retained_seed = (split_seed.len() >= 2 && split_seed.len() <= splits
-                && split_seed.iter().all(|(path, amount)| {
-                    can_split.get(*path) == Some(&true) && !amount.0.is_zero() && seen.insert(*path)
-                })
-                && split_seed.iter().map(|(_, amount)| &amount.0).sum::<BigUint>() == input.0)
-                .then(|| split_seed.iter().map(|(path, amount)| (*path, amount.0.clone())).collect());
             let probes = paths.iter().enumerate().filter_map(|(index, path)| {
                 can_split[index].then_some((index, &path.amount_in, &path.amount_in, path.edges.as_slice()))
             });
