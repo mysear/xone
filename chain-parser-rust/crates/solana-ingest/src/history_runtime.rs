@@ -3874,6 +3874,7 @@ impl HistoryRuntime {
                     .get(&current)
                     .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
                 let opening = source.verify_restore_anchor(current, expected).await?;
+                let mut parents = BTreeMap::from([(current, opening.0)]);
                 let mut heights = anchors
                     .iter()
                     .filter_map(|(&slot, anchor)| anchor.height.map(|height| (slot, height)))
@@ -3887,18 +3888,20 @@ impl HistoryRuntime {
                     .rev()
                     .filter(|(&slot, _)| slot != current)
                     .map(|(&slot, expected)| async move {
-                        let (_, (_, height)) = source.verify_restore_anchor(slot, expected).await?;
-                        Ok::<_, xone_domain::Error>((slot, height))
+                        let (parent, (_, height)) = source.verify_restore_anchor(slot, expected).await?;
+                        Ok::<_, xone_domain::Error>((slot, parent, height))
                     });
                 let mut reads = stream::FuturesUnordered::new();
                 reads.extend(checks.by_ref().take(RESTORE_PARALLEL_READS));
                 let mut unavailable: Option<xone_domain::Error> = None;
                 while let Some(result) = reads.next().await {
                     match result {
-                        Ok((slot, Some(height))) => {
-                            heights.insert(slot, height);
+                        Ok((slot, parent, height)) => {
+                            parents.insert(slot, parent);
+                            if let Some(height) = height {
+                                heights.insert(slot, height);
+                            }
                         }
-                        Ok((_, None)) => {}
                         Err(error) => {
                             // A conflicting reply must reject the import even if a
                             // sibling request has already reported unavailability.
@@ -3944,18 +3947,12 @@ impl HistoryRuntime {
                 for (slot, height) in heights {
                     if let Some((older_slot, older_height)) = prior {
                         let distance = height.checked_sub(older_height);
-                        let parent = if slot == current {
-                            Some(opening.0)
-                        } else {
-                            anchors[&slot].parent
-                        };
-                        let possible = match parent {
-                            Some(parent) if parent < older_slot => {
+                        let possible = match parents[&slot] {
+                            parent if parent < older_slot => {
                                 return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                             }
-                            Some(parent) if parent == older_slot => 1..=1,
-                            Some(parent) => 2..=parent - older_slot + 1,
-                            None => 1..=slot - older_slot,
+                            parent if parent == older_slot => 1..=1,
+                            parent => 2..=parent - older_slot + 1,
                         };
                         if !distance.is_some_and(|count| possible.contains(&count)) {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
