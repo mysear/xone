@@ -527,11 +527,6 @@ pub fn tail_with_sequence(
         None,
         |unit, cursor| {
             if Some(unit.snapshot.reference.journal_seq) == sequence {
-                if let Some(existing) = &matched {
-                    if encode_unit(&existing.unit)? != encode_unit(unit)? {
-                        return Err(err("KAFKA_TAIL_SEQUENCE_CONFLICT"));
-                    }
-                }
                 matched = Some(TailMatch {
                     unit: unit.clone(),
                     cursor: cursor.clone(),
@@ -635,10 +630,13 @@ fn read_tail(
                 }
                 saw_committed_record = true;
                 let f = decode_frame(m.payload().ok_or_else(|| err("KAFKA_EMPTY_RECORD"))?)?;
-                if !assembler.in_progress() && f.kind != "BEGIN" {
+                if !assembler.in_progress() && f.kind != "BEGIN" && latest.is_none() && start != 0 {
                     continue;
                 }
                 if let Some(u) = assembler.push(f)? {
+                    if let Some(previous) = &latest {
+                        validate_tail_transition(previous, &u)?;
+                    }
                     cursor.offset = m.offset() + 1;
                     observe(&u, &cursor)?;
                     latest = Some(u);
@@ -658,6 +656,90 @@ fn read_tail(
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
     }
     Ok((latest, cursor))
+}
+
+fn validate_tail_transition(previous: &Unit, next: &Unit) -> Result<()> {
+    let old = &previous.snapshot.reference;
+    let new = &next.snapshot.reference;
+    if new.block.chain_key != old.block.chain_key
+        || new.owner_assignment_version < old.owner_assignment_version
+        || new.owner_assignment_version == old.owner_assignment_version
+            && new.owner_service != old.owner_service
+    {
+        return Err(err("JOURNAL_OWNER_MISMATCH"));
+    }
+    if new.journal_seq == old.journal_seq {
+        if encode_unit(previous)? != encode_unit(next)? {
+            return Err(err("KAFKA_TAIL_SEQUENCE_CONFLICT"));
+        }
+        return Ok(());
+    }
+    if new.journal_seq < old.journal_seq || new.writer_epoch < old.writer_epoch
+        || new.canonical_epoch < old.canonical_epoch
+    {
+        return Err(err("KAFKA_TAIL_FENCE_REGRESSION"));
+    }
+    // A new baseline can cross a lost journal range. Following records
+    // must remain contiguous within that generation.
+    if next.kind == "ONLINE_BASELINE_COMMIT" {
+        if new.online_generation <= old.online_generation {
+            return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
+        }
+        return Ok(());
+    }
+    if new.online_generation != old.online_generation
+        || new.owner_assignment_version != old.owner_assignment_version
+    {
+        return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
+    }
+    if new.journal_seq - old.journal_seq != 1 {
+        return Err(err("JOURNAL_SEQUENCE_GAP"));
+    }
+    if next.kind == "REORG_BEGIN" {
+        if new.canonical_epoch - old.canonical_epoch != 1 || previous.kind == "REORG_BEGIN" {
+            return Err(err("KAFKA_TAIL_REORG_TRANSITION"));
+        }
+    } else if new.canonical_epoch != old.canonical_epoch
+        || (next.kind == "REORG_COMMIT") != (previous.kind == "REORG_BEGIN")
+        || previous.kind == "ONLINE_SCOPE_REVOKED"
+    {
+        return Err(err("KAFKA_TAIL_REORG_TRANSITION"));
+    }
+    Ok(())
+}
+
+#[test]
+fn committed_tail_enforces_sequence_and_reorg_boundaries() {
+    let first = Unit {
+        snapshot: serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap(),
+        normalized_facts: None,
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+    };
+    assert!(validate_tail_transition(&first, &first).is_ok());
+    let mut block = first.clone();
+    block.kind = "BLOCK_COMMIT".into();
+    assert_eq!(validate_tail_transition(&first, &block).unwrap_err().0, "KAFKA_TAIL_SEQUENCE_CONFLICT");
+    block.snapshot.reference.journal_seq += 1;
+    assert!(validate_tail_transition(&first, &block).is_ok());
+    block.snapshot.reference.journal_seq += 1;
+    assert_eq!(validate_tail_transition(&first, &block).unwrap_err().0, "JOURNAL_SEQUENCE_GAP");
+    block.kind = "ONLINE_BASELINE_COMMIT".into();
+    block.snapshot.reference.online_generation += 1;
+    assert!(validate_tail_transition(&first, &block).is_ok());
+    block.snapshot.reference.writer_epoch -= 1;
+    assert_eq!(validate_tail_transition(&first, &block).unwrap_err().0, "KAFKA_TAIL_FENCE_REGRESSION");
+
+    let mut begin = first.clone();
+    begin.kind = "REORG_BEGIN".into();
+    begin.snapshot.reference.journal_seq += 1;
+    begin.snapshot.reference.canonical_epoch += 1;
+    assert!(validate_tail_transition(&first, &begin).is_ok());
+    let mut commit = begin.clone();
+    commit.kind = "REORG_COMMIT".into();
+    commit.snapshot.reference.journal_seq += 1;
+    assert!(validate_tail_transition(&begin, &commit).is_ok());
+    commit.snapshot.reference.journal_seq -= 1;
+    assert_eq!(validate_tail_transition(&first, &commit).unwrap_err().0, "KAFKA_TAIL_REORG_TRANSITION");
 }
 
 pub fn encode_unit(u: &Unit) -> Result<Vec<u8>> {

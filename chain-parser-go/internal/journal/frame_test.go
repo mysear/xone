@@ -22,6 +22,41 @@ func fixture(t *testing.T) domain.Snapshot {
 	}
 	return s
 }
+
+func TestCommittedTailTransitions(t *testing.T) {
+	first := Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: fixture(t)}
+	if e := validateTailTransition(first, first); e != nil {
+		t.Fatal(e)
+	}
+	tests := []struct {
+		name string
+		kind string
+		edit func(*domain.SnapshotRef)
+		code string
+	}{
+		{"forward block", "BLOCK_COMMIT", func(r *domain.SnapshotRef) { r.JournalSeq++ }, ""},
+		{"sequence gap", "BLOCK_COMMIT", func(r *domain.SnapshotRef) { r.JournalSeq += 2 }, "JOURNAL_SEQUENCE_GAP"},
+		{"conflicting duplicate", "BLOCK_COMMIT", func(*domain.SnapshotRef) {}, "KAFKA_TAIL_SEQUENCE_CONFLICT"},
+		{"another chain", "BLOCK_COMMIT", func(r *domain.SnapshotRef) { r.Block.ChainKey = "evm:1" }, "JOURNAL_OWNER_MISMATCH"},
+		{"orphan reorg commit", "REORG_COMMIT", func(r *domain.SnapshotRef) { r.JournalSeq++ }, "KAFKA_TAIL_REORG_TRANSITION"},
+		{"fresh baseline crosses gap", "ONLINE_BASELINE_COMMIT", func(r *domain.SnapshotRef) {
+			r.JournalSeq += 3
+			r.OnlineGeneration++
+			r.WriterEpoch++
+		}, ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			next := first
+			next.Kind = test.kind
+			test.edit(&next.Snapshot.Reference)
+			e := validateTailTransition(first, next)
+			if test.code == "" && e != nil || test.code != "" && (e == nil || e.Error() != test.code) {
+				t.Fatalf("expected %q, got %v", test.code, e)
+			}
+		})
+	}
+}
 func TestCommitBarrierAndChunkIntegrity(t *testing.T) {
 	s := fixture(t)
 	frames, e := Encode(Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: s}, 1024)

@@ -49,6 +49,17 @@ func TestRealKafkaTransactionsAbortAndFencing(t *testing.T) {
 	if e != nil || latest == nil || latest.Snapshot.Reference != s.Reference {
 		t.Fatal(latest, e)
 	}
+	stale := s
+	stale.Reference.JournalSeq++
+	stale.Reference.OnlineGeneration++
+	stale.Reference.WriterEpoch--
+	if _, e = next.Publish(ctx, Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: stale}, nil); e != nil {
+		t.Fatal(e)
+	}
+	if latest, _, matched, e := next.TailWithSequence(ctx, s.Reference.JournalSeq); e == nil ||
+		e.Error() != "KAFKA_TAIL_FENCE_REGRESSION" || latest != nil || matched != nil {
+		t.Fatal("a valid frame from an older epoch must not establish the takeover floor", e)
+	}
 	aborted := open("test.abort", "test.abort-writer")
 	first := fixture(t)
 	firstUnit := Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: first}

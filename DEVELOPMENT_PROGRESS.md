@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 与 Rust 在 Kafka 接管扫描中逐对复核完整提交的链归属、写者 epoch、规范链 epoch、代际和序号。同一代际要求序号连续，重组开始与提交按顺序配对。更高代际的全量基线可跨过遗失区间，截断窗口只跳过开头残帧。新增序号间隙、冲突重复及旧写者回退的回归，功能测试待统一执行。 [Go 提交窗口](chain-parser-go/internal/journal/kafka.go) · [Rust 提交窗口](chain-parser-rust/crates/kafka-transport/src/lib.rs)
+
 - ExactIn 与 ExactOut 都在最终选定方案后生成报价 ID，复核该方案的逐路结算摘要，并绑定共享选择和 VERIFIED 执行证据。VERIFIED 构建和模拟复算会比对原交易、交易上下文、逐路限额与同块节点证据，有序方案也复核原先用于排序的费用。报价策略更新为 `/145`，新增绑定回归，功能测试待统一执行。 [报价与执行证据](dex-router/crates/quote-api/src/quote_verification.rs) · [常规构建复算](dex-router/crates/quote-api/src/lib.rs)
 
 - Rust 解析器将链归属和 assignment 版本绑定到 PostgreSQL 写者租约。接管、续租、分配基线与提交后水位更新均按当前登记校验归属，提交水位还核对当时的代际和规范链 epoch。Kafka 写入复核写者 epoch，接管重发则复用已与前序提交精确匹配的撤权记录。新增隔离 PostgreSQL 的未过期租约撤权回归，功能测试待统一执行。 [控制面租约](chain-parser-rust/crates/control/src/lib.rs) · [写者接管](chain-parser-rust/crates/solana-ingest/src/session.rs)

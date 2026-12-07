@@ -168,13 +168,6 @@ func (k *Kafka) TailWithSequence(ctx context.Context, sequence uint64) (*Unit, C
 		if unit.Snapshot.Reference.JournalSeq != sequence {
 			return nil
 		}
-		if match != nil {
-			a, errA := match.Unit.CanonicalHash()
-			b, errB := unit.CanonicalHash()
-			if errA != nil || errB != nil || a != b {
-				return errors.New("KAFKA_TAIL_SEQUENCE_CONFLICT")
-			}
-		}
 		match = &TailMatch{Unit: *unit, Cursor: cursor}
 		return nil
 	})
@@ -240,7 +233,7 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 			if decodeError != nil {
 				return nil, Cursor{}, errors.New("KAFKA_FRAME_JSON")
 			}
-			if assembler.begin == nil && frame.Kind != "BEGIN" {
+			if assembler.begin == nil && frame.Kind != "BEGIN" && latest == nil && start != 0 {
 				continue
 			}
 			unit, e := assembler.Push(frame)
@@ -248,6 +241,11 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 				return nil, Cursor{}, e
 			}
 			if unit != nil {
+				if latest != nil {
+					if err := validateTailTransition(*latest, *unit); err != nil {
+						return nil, Cursor{}, err
+					}
+				}
 				latest = unit
 				cursor.Offset = record.Offset + 1
 				if observe != nil {
@@ -271,4 +269,47 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 		return nil, Cursor{}, errors.New("KAFKA_TAIL_BASELINE_NOT_FOUND")
 	}
 	return latest, cursor, nil
+}
+
+func validateTailTransition(previous, next Unit) error {
+	old, ref := previous.Snapshot.Reference, next.Snapshot.Reference
+	if old.Block.ChainKey != ref.Block.ChainKey || ref.OwnerAssignmentVersion < old.OwnerAssignmentVersion ||
+		ref.OwnerAssignmentVersion == old.OwnerAssignmentVersion && ref.OwnerService != old.OwnerService {
+		return errors.New("JOURNAL_OWNER_MISMATCH")
+	}
+	if ref.JournalSeq == old.JournalSeq {
+		a, errA := previous.CanonicalHash()
+		b, errB := next.CanonicalHash()
+		if errA != nil || errB != nil || a != b {
+			return errors.New("KAFKA_TAIL_SEQUENCE_CONFLICT")
+		}
+		return nil
+	}
+	if ref.JournalSeq < old.JournalSeq || ref.WriterEpoch < old.WriterEpoch || ref.CanonicalEpoch < old.CanonicalEpoch {
+		return errors.New("KAFKA_TAIL_FENCE_REGRESSION")
+	}
+	// A fresh baseline can recover from an earlier journal loss. Units
+	// inside one generation must always advance the committed sequence by one.
+	if next.Kind == "ONLINE_BASELINE_COMMIT" {
+		if ref.OnlineGeneration <= old.OnlineGeneration {
+			return errors.New("KAFKA_TAIL_GENERATION_MISMATCH")
+		}
+		return nil
+	}
+	if ref.OnlineGeneration != old.OnlineGeneration || ref.OwnerAssignmentVersion != old.OwnerAssignmentVersion {
+		return errors.New("KAFKA_TAIL_GENERATION_MISMATCH")
+	}
+	if ref.JournalSeq-old.JournalSeq != 1 {
+		return errors.New("JOURNAL_SEQUENCE_GAP")
+	}
+	if next.Kind == "REORG_BEGIN" {
+		if ref.CanonicalEpoch-old.CanonicalEpoch != 1 || previous.Kind == "REORG_BEGIN" {
+			return errors.New("KAFKA_TAIL_REORG_TRANSITION")
+		}
+	} else if ref.CanonicalEpoch != old.CanonicalEpoch ||
+		(next.Kind == "REORG_COMMIT") != (previous.Kind == "REORG_BEGIN") ||
+		previous.Kind == "ONLINE_SCOPE_REVOKED" {
+		return errors.New("KAFKA_TAIL_REORG_TRANSITION")
+	}
+	return nil
 }
