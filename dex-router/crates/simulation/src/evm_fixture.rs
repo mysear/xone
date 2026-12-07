@@ -3,6 +3,9 @@
 mod approval;
 mod singleton;
 mod trident;
+mod v3_swap;
+pub use v3_swap::V3_SWAP_SIMULATOR_VERSION;
+pub(crate) use v3_swap::simulate_v3_swap;
 mod wrap;
 use crate::revm_backend as core;
 use core::osaka::{BlobSchedule, MAINNET_OSAKA, MAINNET_PRAGUE};

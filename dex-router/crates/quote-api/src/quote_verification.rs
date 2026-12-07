@@ -8,7 +8,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use xone_config::ConfigSnapshot;
 use xone_domain::{singleton::ZERO_ADDRESS, Pool};
 use xone_execution_plan::ordered_v2::SplitExecutor;
+use xone_execution_plan::v3_swap;
 use xone_routing::Edge;
+use xone_simulation::evm_fixture::V3_SWAP_SIMULATOR_VERSION;
 use xone_simulation::worker::LocalSimulationBundle;
 
 pub(super) const MAX_VERIFIED_SHARED_EXECUTIONS: usize = 4;
@@ -46,10 +48,13 @@ impl<'a> VerifiedRouteScope<'a> {
         .map(|executor| &executor.router)
         .collect();
         let direct = bundle.executor.as_ref().filter(|executor| allowed.contains(&executor.target));
+        let v3 = bundle.v3_executor.as_ref().filter(|executor| allowed.contains(&executor.target));
         let split = bundle.split_executor.as_ref().filter(|executor| enabled_split(executor));
         let mut admitted = BTreeMap::new();
         for pool in pools {
-            let scope = if bundle.executor.is_none() {
+            let scope = if v3.is_some_and(|executor| executor.supports_pool(pool)) {
+                PoolExecutionScope { direct: true, multihop: true, split: false }
+            } else if bundle.executor.is_none() {
                 // The Cancun worker with no Router02 executor uses its
                 // single-pool singleton adapter.
                 let singleton = super::v4_execution::configuration(&config.config.api, pool)
@@ -87,6 +92,11 @@ impl<'a> VerifiedRouteScope<'a> {
         let split = paths.len() > 1;
         paths.len() > 0
             && paths.all(|path| {
+                if path.iter().any(|edge| edge.protocol == v3_swap::PROFILE)
+                    && (split || path.iter().any(|edge| edge.protocol != v3_swap::PROFILE))
+                {
+                    return false;
+                }
                 (1..=8).contains(&path.len()) && path.iter().all(|edge| {
                     self.pools.get(edge.pool_id.as_str()).is_some_and(|scope| {
                         if split {
@@ -184,13 +194,14 @@ fn verified_quote_ids_bind_the_observed_successor_for_ordered_and_shared_executi
     }
 }
 
-pub(super) fn is_verified_v2_execution(quote: &Value) -> bool {
+pub(super) fn is_verified_router_execution(quote: &Value) -> bool {
     let verification = &quote["verification"];
     verification["level"] == "VERIFIED"
         && matches!(verification["simulatorVersion"].as_str(),
             Some(xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
                 | xone_simulation::evm_fixture::ATOMIC_V2_PRAGUE_SIMULATOR_VERSION
-                | xone_simulation::evm_fixture::ATOMIC_V2_OSAKA_SIMULATOR_VERSION))
+                | xone_simulation::evm_fixture::ATOMIC_V2_OSAKA_SIMULATOR_VERSION
+                | V3_SWAP_SIMULATOR_VERSION))
         && verification["executionSelectionHash"] == quote["executionSelectionHash"]
 }
 
@@ -532,13 +543,20 @@ impl Api {
         .await
         .map_err(verification_error)?;
         let verified_execution_block = &backend.fixture().execution_environment.block_hash;
+        let env = &backend.fixture().execution_environment;
+        let simulator = replay["outcome"]["simulator_version"].as_str();
+        let supported_simulator = if selected.uses_uniswap_v3() {
+            execution_selection.is_none() && simulator == Some(V3_SWAP_SIMULATOR_VERSION)
+        } else if execution_selection.is_some() || env.fork != "cancun" {
+            simulator == env.atomic_v2_simulator_version()
+        } else {
+            simulator != Some(V3_SWAP_SIMULATOR_VERSION)
+        };
         if !native["settlement"].is_object()
             || native["executionContextBlockHash"] != *verified_execution_block
             || native["settlement"]["actualInputConsumed"] != quote["consumedIn"]
             || native["settlement"]["actualBuyAmount"] != quote["grossBuyAmount"]
-            || (execution_selection.is_some() || backend.fixture().execution_environment.fork != "cancun")
-                && replay["outcome"]["simulator_version"].as_str()
-                    != backend.fixture().execution_environment.atomic_v2_simulator_version()
+            || !supported_simulator
         {
             return Err(err("SIMULATION_FAILED"));
         }

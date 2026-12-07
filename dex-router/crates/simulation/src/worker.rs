@@ -16,10 +16,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use xone_domain::{err, Pool, Result};
+use xone_domain::{err, Pool, Result, SnapshotRef};
 use xone_execution_plan::{
-    exact_out::ExactOutPlan, v4_single, BoundEvmExactOutExecution, BoundEvmExecution,
-    ExecutorIdentity, Plan,
+    exact_out::ExactOutPlan, v3_swap, v4_single, BoundEvmExactOutExecution, BoundEvmExecution,
+    Context, ExecutorIdentity, Plan,
 };
 use xone_execution_preparation::evm::{
     ExactOutPreparation, FeeContext, FundingObservation, Preparation,
@@ -64,6 +64,8 @@ pub struct LocalSimulationBundle {
     pub fixture: FixtureState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<ExecutorIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3_executor: Option<v3_swap::Executor>,
     pub transaction_context: TransactionContext,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,6 +199,8 @@ pub fn historical_op_fork(
 #[serde(deny_unknown_fields)]
 pub struct WorkerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3: Option<WorkerV3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trident: Option<WorkerTrident>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub singleton: Option<WorkerSingleton>,
@@ -226,6 +230,27 @@ pub struct WorkerRequest {
     pub budget: SimulationBudget,
     pub expected_genesis_hash: String,
     pub timeout_ms: u64,
+}
+impl WorkerRequest {
+    pub fn check_v3_binding(&self) -> Result<Option<(&WorkerV3, v3_swap::BoundSwap)>> {
+        let Some(v3) = &self.v3 else { return Ok(None); };
+        if self.trident.is_some()
+            || self.singleton.is_some()
+            || self.direct_wrap.is_some()
+            || self.split.is_some()
+            || self.shared_suffix.is_some()
+            || self.shared_prefix.is_some()
+            || self.shared_dag.is_some()
+            || self.bound.is_some()
+            || self.exact_out_bound.is_some()
+            || self.prepared.is_some()
+            || self.op_user.is_some()
+            || !self.allowed_targets.contains(&v3.executor.target)
+        {
+            return Err(err("SIMULATION_WORKER_BINDING"));
+        }
+        Ok(Some((v3, v3.bind(&self.pools)?)))
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +333,28 @@ pub enum StandaloneSwapOrder {
     ExactOut(Box<ExactOutPlan>),
 }
 pub type SingletonOrder = StandaloneSwapOrder;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerV3 {
+    pub plan: StandaloneSwapOrder,
+    pub executor: v3_swap::Executor,
+}
+impl WorkerV3 {
+    pub fn scope(&self) -> (&Context, &SnapshotRef, &'static str) {
+        match &self.plan {
+            StandaloneSwapOrder::ExactIn(plan) => (&plan.context, &plan.snapshot, "EXACT_IN"),
+            StandaloneSwapOrder::ExactOut(plan) => (&plan.context, &plan.snapshot, "EXACT_OUT"),
+        }
+    }
+
+    pub fn bind(&self, pools: &[Pool]) -> Result<v3_swap::BoundSwap> {
+        match &self.plan {
+            StandaloneSwapOrder::ExactIn(plan) => v3_swap::bind_exact_in(plan, pools, &self.executor),
+            StandaloneSwapOrder::ExactOut(plan) => v3_swap::bind_exact_out(plan, pools, &self.executor),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -443,7 +490,18 @@ pub fn run_stdio() -> Result<()> {
     } else {
         None
     };
-    let result = if let Some(trident) = &request.trident {
+    let result = if let Some((v3, bound)) = request.check_v3_binding()? {
+        let (context, snapshot, _) = v3.scope();
+        evm_fixture::simulate_v3_swap(
+            &bound,
+            context,
+            snapshot,
+            &request.fixture,
+            &request.transaction_context,
+            &request.budget,
+            control,
+        ).map(Completed::Plain)
+    } else if let Some(trident) = &request.trident {
         if request.singleton.is_some()
             || request.direct_wrap.is_some()
             || request.split.is_some()

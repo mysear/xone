@@ -29,13 +29,13 @@ use xone_execution_plan::{
 use xone_simulation::{
     evm_fixture::{
         FixtureState, NativeFeeMeasurements, SimulationBudget, TransactionContext,
-        SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
+        SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
     },
     revm_backend::StateImage,
     worker::{
         executable_sha256, LocalSimulationBundle, SignedEvmTransaction, SingletonOrder,
         WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedDag,
-        WorkerSharedPrefix, WorkerSharedSuffix, WorkerSingleton, WorkerSplit, WorkerTrident,
+        WorkerSharedPrefix, WorkerSharedSuffix, WorkerSingleton, WorkerSplit, WorkerTrident, WorkerV3,
         MAX_WORKER_INPUT_BYTES, MAX_WORKER_OUTPUT_BYTES, WORKER_PROTOCOL,
     },
     worker_op::OpReceiptCommitment,
@@ -139,6 +139,16 @@ impl From<ExactOutCached> for Selection {
     }
 }
 impl Selection {
+    pub(super) fn uses_uniswap_v3(&self) -> bool {
+        let contains_v3 = |edges: &[xone_routing::Edge]| {
+            edges.iter().any(|edge| edge.protocol == xone_execution_plan::v3_swap::PROFILE)
+        };
+        match self {
+            Self::ExactIn(c) => c.plan.allocation.routes.iter().any(|route| contains_v3(&route.path.edges)),
+            Self::ExactOut(c) => c.plan.allocation.routes.iter().any(|route| contains_v3(&route.edges)),
+        }
+    }
+
     pub(crate) fn is_trident(&self) -> bool {
         let first = match self {
             Self::ExactIn(c) => c
@@ -505,7 +515,7 @@ impl PreparedExecution {
         } else {
             None
         };
-        let approval = match (
+        let mut approval = match (
             &request.bound,
             &request.exact_out_bound,
             &request.split,
@@ -576,7 +586,24 @@ impl PreparedExecution {
                     .map(|s| s.expected_executor.clone())
             });
         let mut standalone_commitment = None;
-        let (binding_hash, transaction, executor, quote_kind) = if let Some(trident) =
+        let v3 = request.check_v3_binding().map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "v3_swap"))?;
+        let (binding_hash, transaction, executor, quote_kind) = if let Some((v3, bound)) = v3 {
+            let (context, _, kind) = v3.scope();
+            approval = Some(crate::evm_approval::Requirement {
+                token: context.sell_token.clone(),
+                owner: context.caller.clone(),
+                spender: bound.transaction.to.clone(),
+                input: bound.quoted_input.clone(),
+            });
+            standalone_commitment = Some(StandaloneCommitment {
+                simulator_version: V3_SWAP_SIMULATOR_VERSION,
+                context: context.clone(),
+                fixture_hash: hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "fixture"))?,
+                budget: request.budget.clone(),
+                signed_transaction_hash: None,
+            });
+            (bound.binding_hash, bound.transaction, json!(bound.executor), kind)
+        } else if let Some(trident) =
             &request.trident
         {
             let invalid = || Failure::new("SIMULATION_WORKER_BINDING", "trident");
@@ -799,12 +826,35 @@ impl LocalSimulation {
     ) -> super::quote_verification::VerifiedRouteScope<'a> {
         super::quote_verification::VerifiedRouteScope::new(config, &self.bundle, pools, exact_out)
     }
+    pub(super) fn covers_v3_pool(&self, pool: &xone_domain::Pool) -> bool {
+        let Some(executor) = self.bundle.v3_executor.as_ref()
+            .filter(|executor| executor.supports_pool(pool))
+        else {
+            return false;
+        };
+        let Some(state) = &pool.v3 else { return false; };
+        self.fixture_code_matches(&executor.target, &executor.code_sha256)
+            && self.fixture_code_matches(&executor.factory, &executor.factory_code_sha256)
+            && self.fixture_code_matches(&pool.pool_id, &state.code_sha256)
+            && [&pool.token0, &pool.token1].into_iter().all(|token| {
+                self.fixture_code_matches(token, &executor.token_code_sha256[token])
+            })
+    }
+
+    fn fixture_code_matches(&self, address: &str, expected: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        self.fixture().accounts.iter()
+            .find(|row| row.exists && row.address == address)
+            .and_then(|row| row.code.strip_prefix("0x"))
+            .and_then(|code| hex::decode(code).ok())
+            .is_some_and(|code| !code.is_empty() && hex::encode(Sha256::digest(code)) == expected)
+    }
+
     pub(crate) fn covers_trident_pool(
         &self,
         pool: &xone_domain::Pool,
         executor: &xone_domain::trident::Executor,
     ) -> bool {
-        use sha2::{Digest, Sha256};
         let Some(state) = pool.trident_constant_product.as_ref() else {
             return false;
         };
@@ -821,12 +871,7 @@ impl LocalSimulation {
                 .iter()
                 .find(|row| row.exists && row.address == address)
         };
-        let code_matches = |address: &str, expected: &str| {
-            account(address)
-                .and_then(|row| row.code.strip_prefix("0x"))
-                .and_then(|code| hex::decode(code).ok())
-                .is_some_and(|code| !code.is_empty() && hex::encode(Sha256::digest(code)) == expected)
-        };
+        let code_matches = |address: &str, expected: &str| self.fixture_code_matches(address, expected);
         [
             &executor.contract,
             &state.factory,
@@ -960,11 +1005,17 @@ impl LocalSimulation {
         {
             return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
         }
-        if (bundle.fixture.execution_environment.fork != "cancun" || bundle.executor.is_some())
-            && !bundle
-                .executor
-                .as_ref()
-                .is_some_and(|executor| allowed.contains(&executor.target))
+        if let Some(v3) = &bundle.v3_executor {
+            v3.validate()?;
+            if !allowed.contains(&v3.target) {
+                return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
+            }
+            if env.atomic_v2_simulator_version().is_none() || env.parent_beacon_block_root.is_none() {
+                return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+            }
+        }
+        if bundle.executor.as_ref().is_some_and(|executor| !allowed.contains(&executor.target))
+            || (env.fork != "cancun" && bundle.executor.is_none() && bundle.v3_executor.is_none())
         {
             return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
         }
@@ -1101,6 +1152,9 @@ impl LocalSimulation {
         cached: &Selection,
     ) -> Result<String> {
         let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
+        if let Some(v3) = self.v3_order(cached, allowed)? {
+            return Ok(v3.bind(&cached.view().pools)?.binding_hash);
+        }
         if self.uses_singleton_cancun() {
             return Ok(singleton_order(config, cached)?
                 .bind(&cached.view().pools)?
@@ -1114,6 +1168,20 @@ impl LocalSimulation {
             .transaction()
             .1
             .to_owned())
+    }
+
+    fn v3_order(&self, cached: &Selection, allowed: &[String]) -> Result<Option<WorkerV3>> {
+        if !cached.uses_uniswap_v3() {
+            return Ok(None);
+        }
+        let executor = self.bundle.v3_executor.as_ref()
+            .filter(|executor| allowed.contains(&executor.target))
+            .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
+        let plan = match cached {
+            Selection::ExactIn(c) => SingletonOrder::ExactIn(Box::new(c.plan.clone())),
+            Selection::ExactOut(c) => SingletonOrder::ExactOut(Box::new(c.plan.clone())),
+        };
+        Ok(Some(WorkerV3 { plan, executor: executor.clone() }))
     }
 
     fn direct_binding(&self, cached: &Selection, allowed: &[String]) -> Result<DirectBinding> {
@@ -1534,12 +1602,17 @@ impl LocalSimulation {
     ) -> std::result::Result<WorkerRequest, Failure> {
         self.validate_price_identity(cached)?;
         let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
-        let trident = if shared_candidate.is_none() {
+        let v3 = if shared_candidate.is_none() {
+            self.v3_order(cached, allowed).map_err(|e| Failure::new(&e.0, "binding"))?
+        } else {
+            None
+        };
+        let trident = if shared_candidate.is_none() && v3.is_none() {
             trident_order(config, cached).map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
             None
         };
-        let singleton = (shared_candidate.is_none() && trident.is_none() && self.uses_singleton_cancun())
+        let singleton = (shared_candidate.is_none() && v3.is_none() && trident.is_none() && self.uses_singleton_cancun())
             .then(|| singleton_order(config, cached))
             .transpose()
             .map_err(|e| Failure::new(&e.0, "binding"))?;
@@ -1575,7 +1648,7 @@ impl LocalSimulation {
         } else {
             None
         };
-        let split = if shared_candidate.is_none() && trident.is_none() {
+        let split = if shared_candidate.is_none() && v3.is_none() && trident.is_none() {
             self.split_binding(cached, allowed)
                 .map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
@@ -1584,6 +1657,7 @@ impl LocalSimulation {
         let (bound, exact_out_bound) = if split.is_some()
             || singleton.is_some()
             || trident.is_some()
+            || v3.is_some()
             || shared_candidate.is_some()
         {
             if prepared.is_some() || signed.is_some() || self.has_op_source() {
@@ -1615,7 +1689,7 @@ impl LocalSimulation {
                 ))
             }
         };
-        let wrap_model = if shared_candidate.is_none() && trident.is_none() {
+        let wrap_model = if shared_candidate.is_none() && v3.is_none() && trident.is_none() {
             self.wrap_model(cached, split.is_some())
         } else {
             None
@@ -1656,6 +1730,7 @@ impl LocalSimulation {
                 .unwrap_or_else(|| self.bundle.transaction_context.clone())
         };
         let request = WorkerRequest {
+            v3,
             trident,
             singleton,
             direct_wrap,
@@ -2248,7 +2323,9 @@ fn diagnostic_response(
         "deductedFromQuoteOutput":false,"chainFeeCompleteness":"LOCAL_EVM_ONLY"
     });
     if let Some(requirement) = &commitment.approval {
-        let phase = if commitment.split_executor.is_some() {
+        let phase = if commitment.standalone.as_ref().is_some_and(|entry| entry.simulator_version == V3_SWAP_SIMULATOR_VERSION) {
+            Some("v3_caller_allowance_before")
+        } else if commitment.split_executor.is_some() {
             Some("split_caller_allowance_before")
         } else {
             commitment
@@ -3281,6 +3358,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            v3: None,
             trident: None,
             singleton: None,
             direct_wrap: None,
@@ -3626,6 +3704,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            v3: None,
             trident: None,
             singleton: None,
             direct_wrap: None,

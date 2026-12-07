@@ -3823,6 +3823,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tiny-keccak",
  "xone-domain",
  "xone-optimizer",
  "xone-routing",

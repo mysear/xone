@@ -10,7 +10,7 @@ use xone_execution_plan::{Context, Transaction};
 use xone_execution_preparation::evm_native_cost::measured_native_cost;
 use xone_simulation::evm_fixture::{
     EvmStatus, FixtureState, SimulationOutcome, TransactionContext,
-    TRIDENT_SIMULATOR_VERSION,
+    TRIDENT_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
 };
 
 pub(crate) async fn compare(
@@ -258,6 +258,7 @@ async fn observe(
         "returnData":outcome["returnData"],"localReceiptHash":local.receipt_hash,"settlement":settlement,
     });
     if !trident && (env.fork == "shanghai"
+        || local.simulator_version == V3_SWAP_SIMULATOR_VERSION
         || env.atomic_v2_simulator_version() == Some(local.simulator_version.as_str()))
     {
         let native = local.native_fees.as_ref().ok_or_else(unsupported)?;

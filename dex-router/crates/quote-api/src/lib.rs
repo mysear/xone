@@ -2076,7 +2076,7 @@ async fn build_transaction(
     let explicit_candidate = request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some();
-    let mut verified_v2 = false;
+    let mut verified_router = false;
     if api.has_evm_simulation() && !explicit_candidate {
         let cached = load_simulation_quote(&api, &id)?;
         if let Some(backend) = api.evm_simulation_for(&cached.context().chain_key) {
@@ -2084,28 +2084,28 @@ async fn build_transaction(
             if request.execution_selection_hash.is_none() {
                 request.execution_selection_hash = effective.map(str::to_owned);
             }
-            verified_v2 = backend.fixture().execution_environment.atomic_v2_simulator_version().is_some()
-                && (effective.is_some() || !backend.uses_singleton_cancun())
+            verified_router = backend.fixture().execution_environment.atomic_v2_simulator_version().is_some()
+                && (effective.is_some() || !backend.uses_singleton_cancun() || cached.uses_uniswap_v3())
                 && request.execution_selection_hash.as_deref() == effective
-                && quote_verification::is_verified_v2_execution(cached.response());
+                && quote_verification::is_verified_router_execution(cached.response());
         }
     }
     let shared = explicit_candidate || request.execution_selection_hash.is_some();
-    if request.check_evm_simulation && !shared && !verified_v2 {
+    if request.check_evm_simulation && !shared && !verified_router {
         let cached = load_simulation_quote(&api, &id)?;
         if !cached.is_trident() || cached.context().chain_key != "evm:137" {
             return Err(failure(err("INVALID_BUILD_REQUEST")));
         }
         return trident_execution::build_checked(&api, &id, deadline).await;
     }
-    if shared || verified_v2 {
+    if shared || verified_router {
         let Json(evidence) = run_simulation(
             &api,
             &id,
             deadline,
             SimulationRequest {
-                check_evm_simulation: request.check_evm_simulation || verified_v2,
-                verified_v2_build: verified_v2,
+                check_evm_simulation: request.check_evm_simulation || verified_router,
+                verified_router_build: verified_router,
                 shared_suffix_candidate_hash: request.shared_suffix_candidate_hash,
                 shared_prefix_candidate_hash: request.shared_prefix_candidate_hash,
                 shared_dag_candidate_hash: request.shared_dag_candidate_hash,
@@ -2143,7 +2143,7 @@ async fn build_transaction(
                 response[field] = value.clone();
             }
         }
-        if verified_v2 {
+        if verified_router {
             response["independentExecutionVerified"] = true.into();
         }
         response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
@@ -2277,7 +2277,7 @@ fn simulation_failure(error: local_simulation::Failure) -> HttpError {
 #[serde(deny_unknown_fields)]
 struct SimulationRequest {
     #[serde(skip)]
-    verified_v2_build: bool,
+    verified_router_build: bool,
     #[serde(default, rename = "checkTridentSourceState")]
     check_trident_source_state: bool,
     #[serde(default, rename = "checkTridentExecutionContext")]
@@ -2520,11 +2520,11 @@ async fn run_simulation(
         && !simulation_request.check_trident_source_state
         && cached.context().chain_key.starts_with("evm:")
         && cached.response()["verification"]["level"] == "VERIFIED";
-    let verified_execution = simulation_request.verified_v2_build
+    let verified_execution = simulation_request.verified_router_build
         || ordered_quote_replay
         || execution_selection.as_ref().is_some_and(|(selection_hash, _)| {
             cached.response()["executionSelectionHash"] == *selection_hash
-                && quote_verification::is_verified_v2_execution(cached.response())
+                && quote_verification::is_verified_router_execution(cached.response())
         });
     if verified_execution {
         api.recheck_verified_quote(
@@ -3014,6 +3014,10 @@ async fn quote_options(
                     && evm_backend.is_some_and(|backend| {
                         backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                     });
+                let v3_local = available && evm_backend.is_some_and(|backend| {
+                    backend.matches_snapshot(&v.reference, &configured.genesis_hash)
+                        && backend.covers_v3_pool(pool)
+                });
                 let v4_template = available && v4_execution::configured(&api, pool);
                 let curve_ng_template =
                     available && curve_ng_execution::executor(&api, pool).is_some();
@@ -3057,6 +3061,17 @@ async fn quote_options(
                         && api.solana_sbf.as_ref().is_some_and(|engine| engine.uses_rpc_capture()))
                     .into();
                 entry["execution"]["solanaVerifiedQuote"] = (solana_verified_bank && local_sbf).into();
+                if v3_local {
+                    entry["execution"]["evmIndependentLocalSimulation"] = true.into();
+                    if evm_backend.is_some_and(|backend| {
+                        api.config.config.simulation.evm_fork_verified(
+                            &configured.key,
+                            &backend.fixture().execution_environment.fork,
+                        ) && !configured.rpc_urls.is_empty()
+                    }) {
+                        entry["transactionBuildEndpoint"] = "/v1/quotes/{id}/build".into();
+                    }
+                }
                 if available && trident {
                     let (numerator, denominator) =
                         xone_protocol_math::trident_constant_product::spot_price(pool)

@@ -213,6 +213,7 @@ async fn main() {
         || shared_prefix_executor.is_some()
         || shared_dag_executor.is_some();
     let mut bundle = LocalSimulationBundle {
+        v3_executor: None,
         wrap_replay,
         approval_replay,
         split_executor,
@@ -268,6 +269,7 @@ async fn main() {
         rpc.genesis_hash = source.fixture.state_anchor.genesis_hash.clone();
         rpc.executor = executor.clone();
         bundle = LocalSimulationBundle {
+            v3_executor: None,
             wrap_replay: None,
             approval_replay: None,
             split_executor: None,
