@@ -35,6 +35,12 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 				} `json:"swap_event"`
 			} `json:"expected"`
 		} `json:"cases"`
+		Reference struct {
+			Transactions []struct {
+				Purpose string  `json:"purpose"`
+				Receipt Receipt `json:"receipt"`
+			} `json:"transactions"`
+		} `json:"reference"`
 	}
 	if e = json.Unmarshal(raw, &bank); e != nil {
 		t.Fatal(e)
@@ -103,6 +109,18 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 	if success != 20 || rejected != 4 {
 		t.Fatal("native fact inventory", success, rejected)
 	}
+	for _, tx := range bank.Reference.Transactions {
+		if tx.Purpose != "ordinary:mint" {
+			continue
+		}
+		p := config.PoolConfig{ID: bank.Cases[0].Pool.PoolID, Protocol: domain.V2CompleteProtocol,
+			V2: &config.V2PoolConfig{ExpectedCodeSHA256: domain.V2CompletePairCodeSHA256}}
+		if err := verifyCompleteV2ReceiptTransitions(t.Context(), []config.PoolConfig{p}, []Receipt{tx.Receipt}); err != nil {
+			t.Fatalf("original Pair mint: %v", err)
+		}
+		return
+	}
+	t.Fatal("original Pair mint receipt missing")
 }
 
 func TestV2CompleteReceiptTransitionsRejectImpossibleSwap(t *testing.T) {
@@ -128,5 +146,52 @@ func TestV2CompleteReceiptTransitionsRejectImpossibleSwap(t *testing.T) {
 		if err == nil || err.Error() != test.want {
 			t.Fatalf("input %d: want %s, got %v", test.reported, test.want, err)
 		}
+	}
+}
+
+func TestV2CompleteReceiptTransitionsBindLiquidityToSyncAndLPEvents(t *testing.T) {
+	pair := "0x" + strings.Repeat("12", 20)
+	chain := config.Chain{Pools: []config.PoolConfig{{ID: pair, Protocol: domain.V2CompleteProtocol,
+		V2: &config.V2PoolConfig{ExpectedCodeSHA256: domain.V2CompletePairCodeSHA256}}}}
+	party := "0x" + strings.Repeat("00", 12) + strings.Repeat("ab", 20)
+	withAmounts := func(topics []string, a, b uint64) Log {
+		return Log{Address: pair, Topics: topics, Data: fmt.Sprintf("0x%064x%064x", a, b)}
+	}
+	withLP := func(from, to string) Log {
+		return Log{Address: pair, Topics: []string{pairLPTransferTopic, from, to}, Data: fmt.Sprintf("0x%064x", 2)}
+	}
+	before := Receipt{Logs: []Log{withAmounts([]string{v2SyncTopic}, 1000, 2000)}}
+	mintLP := withLP(pairZeroTopic, party)
+	mint := withAmounts([]string{pairMintTopic, party}, 100, 200)
+	mintSync := withAmounts([]string{v2SyncTopic}, 1100, 2200)
+	burnLP := withLP("0x"+strings.Repeat("00", 12)+pair[2:], pairZeroTopic)
+	burn := withAmounts([]string{pairBurnTopic, party, party}, 3000, 4000)
+	burnSync := withAmounts([]string{v2SyncTopic}, 1300, 2300)
+	badMint := withAmounts(mint.Topics, 99, 200)
+	zeroBurn := withAmounts(burn.Topics, 3000, 0)
+	oversizedBurn := Log{Address: pair, Topics: burn.Topics, Data: "0x" + strings.Repeat("f", 128)}
+	for _, tc := range []struct {
+		name     string
+		receipts []Receipt
+		want     string
+	}{
+		{"mint and burn with unsynced balance", []Receipt{before, {Logs: []Log{mintLP, mintSync, mint, burnLP, burnSync, burn}}}, ""},
+		{"mint amount differs from reserve delta", []Receipt{before, {Logs: []Log{mintLP, mintSync, badMint}}}, "V2_COMPLETE_MINT_RESERVE_DELTA"},
+		{"mint missing LP event", []Receipt{before, {Logs: []Log{mintSync, mint}}}, "V2_COMPLETE_LP_MINT_REQUIRED"},
+		{"burn transfer from another receipt", []Receipt{{Logs: []Log{burnLP}}, {Logs: []Log{burnSync, burn}}}, "V2_COMPLETE_LP_BURN_REQUIRED"},
+		{"burn transfer used at an earlier sync", []Receipt{{Logs: []Log{burnLP, burnSync, burnSync, burn}}}, "V2_COMPLETE_LP_BURN_REQUIRED"},
+		{"burn has zero amount", []Receipt{{Logs: []Log{burnLP, burnSync, zeroBurn}}}, "V2_COMPLETE_LIQUIDITY_AMOUNTS"},
+		{"burn multiplication would overflow", []Receipt{{Logs: []Log{burnLP, burnSync, oversizedBurn}}}, "V2_COMPLETE_BURN_AMOUNT_OVERFLOW"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyReceiptPoolTransitions(t.Context(), chain, tc.receipts)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || err.Error() != tc.want {
+				t.Fatalf("want %s, got %v", tc.want, err)
+			}
+		})
 	}
 }

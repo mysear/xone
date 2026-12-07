@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- EVM 原版 V2 回执解析核对 Mint 的 LP 转账及两边储备增量。Burn 要求同一回执、对应 Sync 前有同池 LP 销毁记录，并按原 Pair 校验正金额及乘法位宽，允许未同步入账带来的合法储备变化。补充原合约 Mint、错误增量、跨回执 LP 记录和超限 Burn 回归，功能测试待统一执行。 [V2 回执重放](chain-parser-go/internal/chain/evm/v2_complete_receipts.go)
+
 - ExactIn 和 ExactOut 在候选数未触及裁剪上限时，也会在原搜索及遍历预算内复算最佳整单路径和独立备选的两段整数数量，保留确实改善输出或所需输入的拆单。候选原有顺序保留，拆单继续交给优化器按同一快照复算和执行准入。双模式回归增加无裁剪场景，报价策略更新为 `/169`，功能测试待统一执行。 [ExactIn 候选](dex-router/crates/routing/src/lib.rs) · [ExactOut 候选](dex-router/crates/routing/src/exact_out.rs)
 
 - ExactIn 与 ExactOut 在已有可成交单路线时，也会在网格枚举前复算路由器保留的完整整数拆单。复算沿用原快照、预算和执行准入，ExactOut 继续核对最大输入。网格未枚举完时保留截断标志。补充两次评估额度下单路线与网格外拆单的双模式回归，报价策略更新为 `/168`，功能测试待统一执行。 [ExactIn 分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut 分配](dex-router/crates/optimizer/src/exact_out.rs)

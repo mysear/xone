@@ -13,6 +13,11 @@ import (
 
 type pairReserves [2]*big.Int
 
+const (
+	pairLPTransferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+	pairZeroTopic       = "0x0000000000000000000000000000000000000000000000000000000000000000"
+)
+
 func decodePairSync(log Log, width int) (pairReserves, error) {
 	var reserves pairReserves
 	if len(log.Topics) != 1 || !singletonHex(log.Data, 64) {
@@ -38,6 +43,7 @@ func verifyCompleteV2ReceiptTransitions(ctx context.Context, pools []config.Pool
 	type transition struct {
 		before pairReserves
 		after  pairReserves
+		burned *big.Int
 	}
 	pairs := make(map[string]transition)
 	for _, pool := range pools {
@@ -50,6 +56,7 @@ func verifyCompleteV2ReceiptTransitions(ctx context.Context, pools []config.Pool
 	}
 	for _, receipts := range groups {
 		for _, receipt := range receipts {
+			var lpBurns map[string]*big.Int
 			for i, log := range receipt.Logs {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -60,29 +67,45 @@ func verifyCompleteV2ReceiptTransitions(ctx context.Context, pools []config.Pool
 					continue
 				}
 				switch topic := strings.ToLower(log.Topics[0]); topic {
+				case pairLPTransferTopic:
+					if !completeV2PairEventABI(log, 3, 32) || log.Topics[2] != pairZeroTopic ||
+						log.Topics[1][26:] != strings.TrimPrefix(id, "0x") || log.Data == pairZeroTopic {
+						continue
+					}
+					liquidity, _ := new(big.Int).SetString(log.Data[2:], 16)
+					if lpBurns == nil {
+						lpBurns = make(map[string]*big.Int)
+					}
+					lpBurns[id] = liquidity
 				case v2SyncTopic:
 					reserves, err := decodePairSync(log, 112)
 					if err != nil {
 						return err
 					}
-					pairs[id] = transition{before: state.after, after: reserves}
+					pairs[id] = transition{before: state.after, after: reserves, burned: lpBurns[id]}
+					delete(lpBurns, id)
 				case V2SwapTopic, pairMintTopic, pairBurnTopic:
 					// Pair._update emits Sync immediately before Swap, Mint or Burn.
 					if i == 0 || !precedingPairSync(receipt.Logs[i-1], id) {
 						return errors.New("V2_COMPLETE_EVENT_SYNC_REQUIRED")
 					}
-					if topic == V2SwapTopic {
-						if err := verifyCompleteV2Swap(log, state.before, state.after); err != nil {
-							return err
+					var err error
+					switch topic {
+					case V2SwapTopic:
+						err = verifyCompleteV2Swap(log, state.before, state.after)
+					case pairMintTopic:
+						if i < 2 || !completeV2LPMint(receipt.Logs[i-2], id) {
+							return errors.New("V2_COMPLETE_LP_MINT_REQUIRED")
 						}
-					} else {
-						topics := 3
-						if topic == pairMintTopic {
-							topics = 2
+						err = verifyCompleteV2Liquidity(log, state.before, state.after, nil)
+					case pairBurnTopic:
+						if state.burned == nil {
+							return errors.New("V2_COMPLETE_LP_BURN_REQUIRED")
 						}
-						if !completeV2PairEventABI(log, topics, 64) {
-							return errors.New("V2_COMPLETE_LIQUIDITY_ABI")
-						}
+						err = verifyCompleteV2Liquidity(log, state.before, state.after, state.burned)
+					}
+					if err != nil {
+						return err
 					}
 				}
 			}
@@ -105,6 +128,49 @@ func completeV2PairEventABI(log Log, topics, dataBytes int) bool {
 		}
 	}
 	return true
+}
+
+func completeV2LPMint(log Log, pair string) bool {
+	return strings.EqualFold(log.Address, pair) && completeV2PairEventABI(log, 3, 32) &&
+		strings.EqualFold(log.Topics[0], pairLPTransferTopic) && log.Topics[1] == pairZeroTopic && log.Data != pairZeroTopic
+}
+
+func verifyCompleteV2Liquidity(log Log, before, after pairReserves, burned *big.Int) error {
+	topics, width := 2, 112
+	if burned != nil {
+		topics, width = 3, 256
+	}
+	if !completeV2PairEventABI(log, topics, 64) {
+		return errors.New("V2_COMPLETE_LIQUIDITY_ABI")
+	}
+	data, err := hex.DecodeString(log.Data[2:])
+	if err != nil {
+		return err
+	}
+	for i := range after {
+		amount, err := wordUint(data[32*i:32*(i+1)], width)
+		if err != nil {
+			return err
+		}
+		if amount.Sign() == 0 {
+			return errors.New("V2_COMPLETE_LIQUIDITY_AMOUNTS")
+		}
+		if burned != nil {
+			// Burn uses live balances before transfer. Those can differ from
+			// the last Sync. Each balance is at least the withdrawn amount,
+			// and the original Pair multiplies it by burned LP with SafeMath.
+			if new(big.Int).Mul(amount, burned).BitLen() > 256 {
+				return errors.New("V2_COMPLETE_BURN_AMOUNT_OVERFLOW")
+			}
+			continue
+		}
+		// Mint reads the balances used by _update before it mints LP.
+		if amount.Cmp(after[i]) > 0 || (before[i] != nil &&
+			new(big.Int).Sub(after[i], before[i]).Cmp(amount) != 0) {
+			return errors.New("V2_COMPLETE_MINT_RESERVE_DELTA")
+		}
+	}
+	return nil
 }
 
 func verifyCompleteV2Swap(log Log, before, after pairReserves) error {
