@@ -2416,19 +2416,24 @@ async fn actual_postgres_kafka_scope_publish_revoke_restart_and_fence() {
     let c2 = h.connection().await;
     assert!(!baseline(&url).await.status().is_success());
     let brokers = vec![broker.clone()];
-    let (unit, _) = tokio::task::spawn_blocking(move || {
-        xone_kafka_transport::tail(
+    let older_sequence = first_ref.journal_seq;
+    let (unit, matched) = tokio::task::spawn_blocking(move || {
+        xone_kafka_transport::tail_with_sequence(
             &brokers,
             "canonical.solana-localnet.v1",
             16 << 20,
             1024,
             Duration::from_secs(6),
+            Some(older_sequence),
         )
     })
     .await
     .unwrap()
     .unwrap();
     assert_eq!(unit.unwrap().kind, "ONLINE_SCOPE_REVOKED");
+    let matched = matched.expect("committed baseline precedes the latest revocation");
+    assert_eq!(matched.unit.snapshot.reference, first_ref);
+    assert_eq!(matched.cursor, cursor);
     parser.close().await;
     http.close().await;
     drop(parser);

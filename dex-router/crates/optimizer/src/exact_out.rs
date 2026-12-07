@@ -13,6 +13,7 @@ use crate::{
         merge_split_route_neighbors, off_grid_proposals, on_grid, proposal_count,
         select_fee_topologies, shared_pool_pairs, shared_split_order_neighbors,
         split_refinement_evaluation_end, split_route_replacements, split_topology, GridReplays,
+        SplitGrid,
         EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR, GRID_ADMISSION_EVALUATION_DIVISOR,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
@@ -707,9 +708,6 @@ impl Solver<'_, '_, '_> {
         &self,
         finished: &BTreeSet<Vec<usize>>,
     ) -> Result<Option<Vec<(usize, BigUint)>>> {
-        if self.output.0 <= BigUint::from(self.limits.parts) {
-            return Ok(None);
-        }
         let leaders = self
             .scorer
             .iter()
@@ -1779,6 +1777,7 @@ fn optimize_inner<'a>(
         while solver.execution.refinement_until.is_some()
             && off_grid.len() == 0
             && finished.len() < MAX_SPLIT_REFINEMENT_STARTS
+            && (!split_grid_exhaustive || output.0 > BigUint::from(limits.parts))
         {
             let Some(center) = solver.local_off_grid_center(&finished)? else {
                 break;
@@ -1799,17 +1798,23 @@ fn optimize_inner<'a>(
             };
             let replacing = step.is_zero();
             off_grid = if replacing {
+                let grid = SplitGrid {
+                    total: output,
+                    parts: limits.parts,
+                    exhaustive: split_grid_exhaustive,
+                    completed: &completed,
+                    uses_widths: false,
+                };
                 let qualify = |plan: &mut [(usize, BigUint)]| {
                     solver.check()?;
                     Ok(solver.order_split(plan))
                 };
                 let uncovered = |plan: &mut [(usize, BigUint)]| {
-                    Ok(qualify(plan)? && (!split_grid_exhaustive
-                        || !on_grid(output, limits.parts, plan.iter().map(|(_, amount)| amount))))
+                    Ok(qualify(plan)? && !grid.covered(plan))
                 };
                 let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, uncovered)?;
                 neighbors.extend(shared_split_order_neighbors(
-                    output, limits.parts, &center, pools, |index| &paths[index].edges,
+                    &grid, &center, pools, |index| &paths[index].edges,
                     &mut off_grid_seeds, qualify,
                 )?);
                 let alternatives = || (0..paths.len()).filter(|&path| solver.can_split[path]);
@@ -1817,7 +1822,7 @@ fn optimize_inner<'a>(
                     &center, splits, alternatives(), &mut off_grid_seeds, uncovered,
                 )?);
                 neighbors.extend(split_route_replacements(
-                    output, limits.parts, &center, alternatives(), &mut off_grid_seeds, qualify,
+                    &grid, &center, alternatives(), &mut off_grid_seeds, qualify,
                 )?);
                 neighbors
             } else {

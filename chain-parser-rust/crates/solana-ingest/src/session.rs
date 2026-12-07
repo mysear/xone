@@ -4,8 +4,8 @@ use std::{
 };
 use xone_config::{Chain, ConfigSnapshot};
 use xone_control::{Lease, Postgres};
-use xone_domain::{err, hash, Result, Snapshot, SnapshotRef};
-use xone_kafka_transport::{Cursor, KafkaProducer, Unit};
+use xone_domain::{err, Result, Snapshot, SnapshotRef};
+use xone_kafka_transport::{encode_unit, Cursor, KafkaProducer, Unit};
 pub struct Writer {
     pub lease: Lease,
     producer: Option<KafkaProducer>,
@@ -54,6 +54,7 @@ impl Writer {
         let initialization = async {
             let config = cfg.clone();
             let ch = chain.clone();
+            let prepared_sequence = pending.as_ref().map(|p| p.snapshot.reference.journal_seq);
             let opened = tokio::task::spawn_blocking(move || {
                 let k = &config.config.journal.kafka;
                 let timeout = Duration::from_millis(k.transaction_timeout_ms);
@@ -69,18 +70,19 @@ impl Writer {
                     config.config.journal.max_payload_bytes,
                     timeout,
                 )?;
-                let (latest, cursor) = xone_kafka_transport::tail(
+                let (latest, matched) = xone_kafka_transport::tail_with_sequence(
                     &k.brokers,
                     topic,
                     config.config.journal.max_payload_bytes,
                     k.max_tail_records,
                     timeout,
+                    prepared_sequence,
                 )?;
-                Ok::<_, xone_domain::Error>((producer, latest, cursor))
+                Ok::<_, xone_domain::Error>((producer, latest, matched))
             })
             .await
             .map_err(|_| err("KAFKA_INIT_TASK"))?;
-            let (producer, latest, cursor) = opened?;
+            let (producer, latest, matched) = opened?;
             let floor = if let Some(u) = &latest {
                 u.snapshot
                     .validate(&chain.owner_service, chain.assignment_version)?;
@@ -101,13 +103,24 @@ impl Writer {
                 if p.snapshot.reference.block.chain_key != chain.key {
                     return Err(err("JOURNAL_CHAIN_MISMATCH"));
                 }
-                if let Some(actual) = latest {
-                    if p.snapshot.reference == actual.snapshot.reference {
-                        if hash(&p)? != hash(&actual)? {
+                if let Some(proof) = &matched {
+                    let actual = &proof.unit.snapshot;
+                    actual.validate(&chain.owner_service, chain.assignment_version)?;
+                    if actual.reference.block.chain_key != chain.key {
+                        return Err(err("JOURNAL_CHAIN_MISMATCH"));
+                    }
+                    // A newer writer can consume a sequence left uncommitted.
+                    if actual.reference.writer_epoch <= p.snapshot.reference.writer_epoch {
+                        if actual.reference != p.snapshot.reference
+                            || encode_unit(&proof.unit)? != encode_unit(&p)?
+                        {
                             return Err(err("PREPARED_JOURNAL_CONFLICT"));
                         }
-                        recovery = Some(cursor);
-                    } else if p.kind == "ONLINE_SCOPE_REVOKED" {
+                        recovery = Some(proof.cursor.clone());
+                    }
+                }
+                if recovery.is_none() && p.kind == "ONLINE_SCOPE_REVOKED" {
+                    if let Some(actual) = latest {
                         let mut predecessor = p.snapshot.clone();
                         predecessor.reference.journal_seq = predecessor
                             .reference
@@ -127,9 +140,9 @@ impl Writer {
                         {
                             return Err(err("REVOCATION_FLOOR_CONFLICT"));
                         }
+                    } else {
+                        return Err(err("REVOCATION_BASELINE_MISSING"));
                     }
-                } else if p.kind == "ONLINE_SCOPE_REVOKED" {
-                    return Err(err("REVOCATION_BASELINE_MISSING"));
                 }
             }
             let mut writer = Self {

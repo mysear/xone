@@ -8055,6 +8055,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 在网格被截断后，换路和调整共享池的支路顺序时优先复算尚未覆盖的精确整数分配。合并与增路也查同一已评估记录，紧凑到每份一个原子单位的请求仍可用剩余预算比较拓扑。沿用完整重放、费用评分和期限，网格内复算保留原分类。报价策略更新为 `/140`，新增双向网格记录格式的回归，功能测试待统一执行。 [整数分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
+
+- Solana 写者接管时在同一个有界 Kafka 提交窗口中分别选取最新日志和本地待提交序号。较旧的已提交单元经 owner、链身份及完整 wire 内容核对后，用其确切游标恢复，仍以最新日志为新写者下界。原有撤权重试继续要求精确的已提交前驱。真实 Kafka 回归覆盖撤权之后仍能找回先前基线与原游标，功能测试待统一执行。 [写者接管](chain-parser-rust/crates/solana-ingest/src/session.rs) · [Kafka 尾读](chain-parser-rust/crates/kafka-transport/src/lib.rs)
+
 - Go 解析写者重启后，在 Kafka 有界的 `read_committed` 窗口中按序号查找本地待提交单元。核对单元哈希后，用该单元自己的游标原子恢复快照、标准化事实和父块撤销状态。恢复期间保持报价读取关闭，由日志最新提交确定接管下界，再按 HEAD_FIRST 建立当前基线。新增不同游标、冲突单元和父块撤销的回归，功能测试待统一执行。 [启动接管](chain-parser-go/internal/service/session.go) · [本地恢复](chain-parser-go/internal/reducer/store.go)
 
 - ExactIn 和 ExactOut 在普通费用仿真名额少于完整网格时，先在原数学预算内复算一组均衡拆单。先比较毛额最有希望的方案，再优先评估包含尚未比较路线的组合，最多用掉剩余普通仿真名额的一半（向上取整）。其余名额留给网格与金额细化；未做费用评估的试算仍可在普通网格中比较。报价质量分开记录数学试算和费用候选数，策略更新为 `/139`。新增毛额领先、费用后被不相交拆单反超的双向回归，功能测试待统一执行。 [费用评分](dex-router/crates/optimizer/src/cost_scoring.rs) · [候选复算](dex-router/crates/optimizer/src/search.rs)

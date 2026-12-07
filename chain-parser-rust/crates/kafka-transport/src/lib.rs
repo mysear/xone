@@ -491,7 +491,56 @@ pub fn tail(
     max_records: usize,
     timeout: Duration,
 ) -> Result<(Option<Unit>, Cursor)> {
-    read_tail(brokers, topic, max_bytes, max_records, timeout, None)
+    read_tail(
+        brokers,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        None,
+        |_, _| Ok(()),
+    )
+}
+
+pub struct TailMatch {
+    pub unit: Unit,
+    pub cursor: Cursor,
+}
+
+/// Scan the normal bounded committed tail and retain the unit ending at the
+/// requested sequence, even if a newer complete unit establishes the floor.
+pub fn tail_with_sequence(
+    brokers: &[String],
+    topic: &str,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    sequence: Option<u64>,
+) -> Result<(Option<Unit>, Option<TailMatch>)> {
+    let mut matched: Option<TailMatch> = None;
+    let (latest, _) = read_tail(
+        brokers,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        None,
+        |unit, cursor| {
+            if Some(unit.snapshot.reference.journal_seq) == sequence {
+                if let Some(existing) = &matched {
+                    if encode_unit(&existing.unit)? != encode_unit(unit)? {
+                        return Err(err("KAFKA_TAIL_SEQUENCE_CONFLICT"));
+                    }
+                }
+                matched = Some(TailMatch {
+                    unit: unit.clone(),
+                    cursor: cursor.clone(),
+                });
+            }
+            Ok(())
+        },
+    )?;
+    Ok((latest, matched))
 }
 
 /// Read the complete, retained transaction unit ending at an application cursor.
@@ -512,6 +561,7 @@ pub fn checkpoint_at(
         max_records,
         timeout,
         Some(cursor.offset),
+        |_, _| Ok(()),
     )?;
     if actual != *cursor {
         return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
@@ -526,6 +576,7 @@ fn read_tail(
     max_records: usize,
     timeout: Duration,
     checkpoint_offset: Option<i64>,
+    mut observe: impl FnMut(&Unit, &Cursor) -> Result<()>,
 ) -> Result<(Option<Unit>, Cursor)> {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers.join(","))
@@ -585,8 +636,9 @@ fn read_tail(
                     continue;
                 }
                 if let Some(u) = assembler.push(f)? {
-                    latest = Some(u);
                     cursor.offset = m.offset() + 1;
+                    observe(&u, &cursor)?;
+                    latest = Some(u);
                     if checkpoint_offset == Some(cursor.offset) {
                         break;
                     }
