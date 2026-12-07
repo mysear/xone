@@ -215,16 +215,24 @@ pub(super) fn evaluate<'a>(
         Objective::ExactOut { output, .. } => *output,
     };
     let parts = limits.distinct_parts(amount);
+    let funded = allocation.funds.is_some();
     let (plan_count, exact_count, max_off_grid_splits) = match &objective {
         Objective::ExactIn { .. } => {
-            let (count, exact) = xone_optimizer::ordered_grid_plan_count(paths.len(), amount, limits);
-            (count, exact, limits.off_grid_split_limit(amount, paths.len()))
+            let split_paths = paths.iter().filter(|edges| {
+                !funded || !edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+            }).count();
+            let (count, _) = xone_optimizer::ordered_grid_plan_count(split_paths, amount, limits);
+            let count = count.saturating_add(paths.len() - split_paths)
+                .min(limits.max_evaluations.saturating_add(1));
+            let splits = limits.off_grid_split_limit(amount, split_paths).max(usize::from(!paths.is_empty()));
+            (count, count <= limits.max_evaluations, splits)
         }
-        Objective::ExactOut { .. } => xone_optimizer::exact_out::ordered_grid_scope(
+        Objective::ExactOut { .. } => xone_optimizer::exact_out::ordered_grid_scope_with_funds(
             &view.pools,
             paths.iter().copied(),
             amount,
             limits,
+            funded,
         ),
     };
     let retained_pool_state_hash = if paths.len() <= 16

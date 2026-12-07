@@ -269,7 +269,22 @@ pub fn ordered_grid_scope<'a>(
     amount: &Amount,
     limits: OptimizationLimits,
 ) -> (usize, bool, usize) {
-    let requirements = first_route_requirements(pools, paths);
+    ordered_grid_scope_with_funds(pools, paths, amount, limits, false)
+}
+
+pub fn ordered_grid_scope_with_funds<'a>(
+    pools: &[Pool],
+    paths: impl IntoIterator<Item = &'a [Edge]>,
+    amount: &Amount,
+    limits: OptimizationLimits,
+    funded: bool,
+) -> (usize, bool, usize) {
+    let mut single_only = 0;
+    let requirements = first_route_requirements(pools, paths.into_iter().filter(|edges| {
+        let eligible = !funded || !edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE);
+        single_only += usize::from(!eligible);
+        eligible
+    }));
     let first_only = requirements.iter().filter(|&&required| required).count();
     let splits = settlement_split_limit(limits, amount, requirements.len(), first_only);
     let count = proposal_count(
@@ -278,8 +293,8 @@ pub fn ordered_grid_scope<'a>(
         limits.distinct_parts(amount),
         splits,
         limits.max_evaluations,
-    );
-    (count, count <= limits.max_evaluations, splits)
+    ).saturating_add(single_only).min(limits.max_evaluations.saturating_add(1));
+    (count, count <= limits.max_evaluations, splits.max(usize::from(single_only > 0)))
 }
 
 fn settlement_split_limit(
