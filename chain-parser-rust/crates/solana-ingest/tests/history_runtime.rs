@@ -694,6 +694,12 @@ async fn public_history_rpc(
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32001}})),
                 );
             }
+            if mode == 80 && slot == 101 && details == "none" {
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"padding":"x".repeat(4 << 20)}})),
+                );
+            }
             if mode == 60 && slot == 101 && details == "none" {
                 s.pending.send_replace(true);
                 return (
@@ -871,7 +877,7 @@ async fn public_history_rpc(
                 } else {
                     blockhash(slot)
                 };
-                let block_time = if matches!(mode, 59 | 76..=79) {
+                let block_time = if matches!(mode, 59 | 76..=80) {
                     1_700_000_000
                 } else {
                     xone_observability::now_ms() / 1000 + if mode == 6 { 60 } else { 0 }
@@ -2124,29 +2130,34 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     slots.sort_unstable();
     assert_eq!(slots, [98, 99, 100, 101, 102, 102]);
     store.restore_wave.lock().unwrap().take();
-    // Each source now has only one of the two historical anchors. Both
-    // serve the same current finalized block.
-    source.mode.store(76, Ordering::SeqCst);
-    backup.mode.store(77, Ordering::SeqCst);
-    source.calls.lock().unwrap().clear();
-    backup.calls.lock().unwrap().clear();
-    let repeated = restore(pins)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(repeated["restored"], 0);
-    for (rpc, available_slot) in [(&source, 101), (&backup, 100)] {
-        let calls = rpc.calls.lock().unwrap();
-        let slots = calls.iter().filter(|call| call["method"] == "getBlock")
-            .filter_map(|call| call["params"][0].as_u64())
-            .collect::<Vec<_>>();
-        assert!(slots.contains(&available_slot), "available anchor was never verified: {slots:?}");
-        assert_eq!(slots.iter().filter(|&&slot| slot == 102).count(), 2);
+    // Both providers can verify the current finalized block. The backup
+    // covers a pruned anchor first and an oversized response on the next restore.
+    for (primary_mode, backup_mode, missing_slot) in [(76, 77, 100), (80, 76, 101)] {
+        source.mode.store(primary_mode, Ordering::SeqCst);
+        backup.mode.store(backup_mode, Ordering::SeqCst);
+        source.calls.lock().unwrap().clear();
+        backup.calls.lock().unwrap().clear();
+        let repeated = restore(pins.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(repeated["restored"], 0);
+        for (rpc, expected) in [
+            (&source, vec![98, 99, 100, 101, 102, 102]),
+            (&backup, vec![missing_slot, 102, 102]),
+        ] {
+            let mut slots = rpc.calls.lock().unwrap().iter()
+                .filter(|call| call["method"] == "getBlock")
+                .filter_map(|call| call["params"][0].as_u64())
+                .collect::<Vec<_>>();
+            slots.sort_unstable();
+            assert_eq!(slots, expected);
+        }
     }
     let rebuilt = client
         .get(format!("{url}{receipt_path}"))

@@ -2067,12 +2067,6 @@ impl PublicSource {
         self.charge_with_reserve(bytes, 0)
     }
 
-    fn charge_transactions(&self, bytes: usize) -> Result<()> {
-        // Block bodies and signatures share a budget. Boundary requests
-        // can still use the proof reserve after an oversized chunk.
-        self.charge_with_reserve(bytes, self.proof_reserve)
-    }
-
     fn charge_with_reserve(&self, bytes: usize, reserve: usize) -> Result<()> {
         let previous = self
             .remaining
@@ -2088,6 +2082,26 @@ impl PublicSource {
     }
 
     async fn receipt(&self, method: &str, params: Value) -> Result<RpcReceipt> {
+        let transaction_view = method == "getBlock"
+            && matches!(
+                params[1]["transactionDetails"].as_str(),
+                Some("full" | "signatures")
+            );
+        // Block bodies and signatures leave room for boundary requests.
+        let reserve = if transaction_view {
+            self.proof_reserve
+        } else {
+            0
+        };
+        self.receipt_with_reserve(method, params, reserve).await
+    }
+
+    async fn receipt_with_reserve(
+        &self,
+        method: &str,
+        params: Value,
+        reserve: usize,
+    ) -> Result<RpcReceipt> {
         let _permit = self
             .rpc_permits
             .acquire()
@@ -2097,18 +2111,7 @@ impl PublicSource {
             return Err(err("HISTORY_HTTP_RETRY_AFTER"));
         }
         let maximum = self.limits.response_limit(method, &params);
-        let transaction_view = method == "getBlock"
-            && matches!(
-                params[1]["transactionDetails"].as_str(),
-                Some("full" | "signatures")
-            );
-        let charge = |bytes| {
-            if transaction_view {
-                self.charge_transactions(bytes)
-            } else {
-                self.charge(bytes)
-            }
-        };
+        let charge = |bytes| self.charge_with_reserve(bytes, reserve);
         charge(request_bytes(&params)?)?;
         let mut response = self
             .http
@@ -2149,7 +2152,6 @@ impl PublicSource {
             if length > maximum as u64 {
                 return Err(err(RPC_RESPONSE_LIMIT));
             }
-            let reserve = if transaction_view { self.proof_reserve } else { 0 };
             let available = self
                 .remaining
                 .load(Ordering::Relaxed)
@@ -2185,21 +2187,17 @@ impl PublicSource {
         value(&self.receipt(method, params).await?)
     }
 
-    async fn transaction_block_receipt(&self, slot: u64, details: &str) -> Result<RpcReceipt> {
-        self.receipt(
-            "getBlock",
-            json!([slot, {
-                "encoding":"json", "transactionDetails":details, "rewards":false,
-                "commitment":"finalized", "maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
-            }]),
-        )
-        .await
+    fn block_params(slot: u64, details: &str) -> Value {
+        json!([slot, {
+            "encoding":"json","transactionDetails":details,"rewards":false,
+            "commitment":"finalized","maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
+        }])
     }
 
     async fn block_receipts(&self, slot: u64) -> Result<[RpcReceipt; 2]> {
         let (full, signatures) = tokio::try_join!(
-            self.transaction_block_receipt(slot, "full"),
-            self.transaction_block_receipt(slot, "signatures"),
+            self.receipt("getBlock", Self::block_params(slot, "full")),
+            self.receipt("getBlock", Self::block_params(slot, "signatures")),
         )?;
         Ok([full, signatures])
     }
@@ -2362,14 +2360,7 @@ impl PublicSource {
     }
 
     async fn header_receipt(&self, slot: u64) -> Result<RpcReceipt> {
-        self.receipt(
-            "getBlock",
-            json!([slot, {
-                "encoding":"json","transactionDetails":"none","rewards":false,
-                "commitment":"finalized","maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
-            }]),
-        )
-        .await
+        self.receipt("getBlock", Self::block_params(slot, "none")).await
     }
 
     async fn verify_restore_anchor(
@@ -2378,13 +2369,18 @@ impl PublicSource {
         expected: &RestoreAnchor,
         deadline: tokio::time::Instant,
         gate: &Arc<tokio::sync::OwnedMutexGuard<()>>,
-    ) -> Result<(RestoreBlockWitness, BlockTimeAndHeight)> {
+        closing_reserve: usize,
+    ) -> Result<(RestoreBlockWitness, BlockTimeAndHeight, usize)> {
         let full = expected.contents.is_some();
-        let receipt = if full {
-            self.transaction_block_receipt(slot, "full").await?
-        } else {
-            self.header_receipt(slot).await?
-        };
+        let details = if full { "full" } else { "none" };
+        let receipt = self
+            .receipt_with_reserve(
+                "getBlock",
+                Self::block_params(slot, details),
+                closing_reserve,
+            )
+            .await?;
+        let receipt_bytes = request_bytes(&receipt.params)?.saturating_add(receipt.response.len());
         let expected = expected.clone();
         let source_fingerprint = self.source.fingerprint.clone();
         let check = move || {
@@ -2430,6 +2426,7 @@ impl PublicSource {
                     response_sha256: hex::encode(Sha256::digest(&receipt.response)),
                 },
                 facts,
+                receipt_bytes,
             ))
         };
         if full {
@@ -2476,7 +2473,8 @@ impl PublicSource {
         let expected = anchors
             .get(&current)
             .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
-        let opening = self.verify_restore_anchor(current, expected, deadline, gate).await?;
+        let (opening, mut head_metadata, closing_reserve) =
+            self.verify_restore_anchor(current, expected, deadline, gate, 0).await?;
         let pending = {
             let witnessed = witnesses.lock().map_err(|_| err("HISTORY_READ"))?;
             anchors
@@ -2488,12 +2486,14 @@ impl PublicSource {
         let mut blocks = BTreeMap::new();
         let mut unavailable = None;
         if !pending.is_empty() {
-            // Leave part of this source's attempt for closing the current
-            // anchor, so verified slots survive a slow or unavailable read.
+            // Leave time and the observed cost of one head read for closing
+            // the current anchor after a slow or oversized supporting read.
             let check_until =
                 deadline - deadline.saturating_duration_since(tokio::time::Instant::now()) / 4;
             let mut checks = pending.into_iter().map(|(&slot, anchor)| async move {
-                let (block, _) = self.verify_restore_anchor(slot, anchor, check_until, gate).await?;
+                let (block, _, _) = self
+                    .verify_restore_anchor(slot, anchor, check_until, gate, closing_reserve)
+                    .await?;
                 Ok::<_, xone_domain::Error>(block)
             });
             let mut reads = stream::FuturesUnordered::new();
@@ -2515,7 +2515,7 @@ impl PublicSource {
                         blocks.insert(block.slot, block);
                     }
                     Err(error) => {
-                        if !source_read_unavailable(&error) {
+                        if !source_budget_or_availability_error(&error) {
                             return Err(error);
                         }
                         // A pruned slot describes an individual gap. A
@@ -2536,8 +2536,8 @@ impl PublicSource {
                 }
             }
         }
-        let (opening, mut head_metadata) = opening;
-        let (closing, closing_metadata) = self.verify_restore_anchor(current, expected, deadline, gate).await?;
+        let (closing, closing_metadata, _) =
+            self.verify_restore_anchor(current, expected, deadline, gate, 0).await?;
         if opening.parent_slot != closing.parent_slot {
             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
         }

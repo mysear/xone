@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 历史归档恢复为同源最终化头的收尾校验预留时间和 RPC 字节。辅助区块响应超限或超时后，换源时可沿用已通过同源前后校验的见证；明确的链头、签名和交易冲突仍拒绝恢复。补充两源分别遇到裁剪和响应超限的换源回归，功能测试待统一执行。 [恢复见证](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [回归用例](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
 - VERIFIED 的有序与共享候选各在原验证上限内为可用的毛额备选预留一个名额。费用排名的候选仍优先验证；共享毛额方案未能绑定时，保留原费用队列。新增队列占满、无可用备选和仍有空余名额的回归。报价策略更新为 `/161`，功能测试待统一执行。 [候选保留](dex-router/crates/quote-api/src/candidate_costs.rs) · [独立验证入口](dex-router/crates/quote-api/src/quote_verification.rs)
 
 - VERIFIED 报价按毛额准备共享执行候选时，逐个移交已完成绑定的方案。后续绑定到期时保留已有候选，预留的时间用于独立执行和同块节点校验。验证尝试全部结束且仍有方案因时间或数量上限未验证时，返回预算耗尽。报价策略更新为 `/160`，新增绑定超时保留候选回归，功能测试待统一执行。 [共享候选绑定](dex-router/crates/quote-api/src/candidate_costs.rs) · [独立验证入口](dex-router/crates/quote-api/src/quote_verification.rs)
