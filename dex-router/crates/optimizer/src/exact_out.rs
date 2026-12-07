@@ -516,6 +516,7 @@ impl Solver<'_, '_, '_> {
         let mut best_mask: Option<usize> = None;
         let mut needs_ordered_replay = false;
         let mut grid_evaluation_limit = false;
+        let mut input_pruned = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
             for mask in 0..count {
                 if mask.count_ones() as usize >= splits {
@@ -583,6 +584,14 @@ impl Solver<'_, '_, '_> {
                             if input.bits() > 256 {
                                 continue;
                             }
+                            if input > self.max_input.0 {
+                                if end == parts {
+                                    self.over_budget = true;
+                                } else {
+                                    input_pruned = true;
+                                }
+                                continue;
+                            }
                             let next_mask = mask | (1 << index);
                             let position = next_mask * width + end;
                             if cells[position]
@@ -592,9 +601,7 @@ impl Solver<'_, '_, '_> {
                                 continue;
                             }
                             if end == parts {
-                                if input > self.max_input.0 {
-                                    self.over_budget = true;
-                                } else if best_mask.is_none_or(|best| {
+                                if best_mask.is_none_or(|best| {
                                     let best_input = &cells[best * width + parts]
                                         .as_ref()
                                         .expect("winning cell")
@@ -616,6 +623,9 @@ impl Solver<'_, '_, '_> {
             Ok(())
         });
         let refinement_cutoff = self.execution.finish(refinement)?;
+        // A pruned prefix alone does not prove that a complete but
+        // unaffordable allocation exists. Leave that case to ordered replay.
+        let needs_input_check = input_pruned && best_mask.is_none() && !self.over_budget;
         if let Some(mut mask) = best_mask {
             let expected = &cells[mask * width + parts]
                 .as_ref()
@@ -657,7 +667,10 @@ impl Solver<'_, '_, '_> {
             return Err(err(REFINEMENT_CUTOFF));
         }
         // Neither local cap precludes ordered allocation with remaining work.
-        Ok(!needs_ordered_replay && !grid_traversal_exhausted && !grid_evaluation_limit)
+        Ok(!needs_ordered_replay
+            && !needs_input_check
+            && !grid_traversal_exhausted
+            && !grid_evaluation_limit)
     }
 
     fn seed_shared_pair_orders(&mut self, completed: &mut BTreeSet<Vec<(usize, usize)>>) -> Result<()> {
