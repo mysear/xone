@@ -10,6 +10,11 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 )
 
+func validSAEHeaderLink(parent, child ChainHeaderCommitment) bool {
+	return parent.SettledHeight != nil && child.SettledHeight != nil &&
+		child.Block.ParentHash == parent.Block.Hash && *child.SettledHeight >= *parent.SettledHeight
+}
+
 // VerifySAEExecutionProof authenticates the flattened receipt window committed
 // by the first successor header settling the target. Upstream blocks.Settles
 // defines this as (parent.settledHeight, child.settledHeight], in height order.
@@ -51,7 +56,7 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		if i == 0 {
 			firstHeight = height
 		} else {
-			if height < firstHeight || height-firstHeight != uint64(i) || header.Block.ParentHash != headers[i-1].Block.Hash || *header.SettledHeight < *headers[i-1].SettledHeight {
+			if height < firstHeight || height-firstHeight != uint64(i) || !validSAEHeaderLink(headers[i-1], header) {
 				return out, errors.New("SAE_HEADER_CHAIN_INVALID")
 			}
 			if *headers[i-1].SettledHeight < targetHeight && *header.SettledHeight >= targetHeight && i != len(proof.Headers)-1 {

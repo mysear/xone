@@ -630,7 +630,7 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 		if err != nil {
 			return empty, err
 		}
-		if next.Block.Number != fmt.Sprintf("0x%x", height+ahead) || next.Block.ParentHash != previous.Block.Hash || next.SettledHeight == nil || *next.SettledHeight < *previous.SettledHeight {
+		if next.Block.Number != fmt.Sprintf("0x%x", height+ahead) || !validSAEHeaderLink(previous, next) {
 			return empty, errors.New("SAE_HEADER_CHAIN_INVALID")
 		}
 		headers[height+ahead] = raw
@@ -667,7 +667,13 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 			headers[n] = block.Header
 			decoded[n] = header
 		}
-		if n > start && header.Block.ParentHash != decoded[n-1].Block.Hash {
+		if header.SettledHeight == nil {
+			return empty, errors.New("SAE_ACTIVATION_REQUIRED")
+		}
+		if n > start && !validSAEHeaderLink(decoded[n-1], header) {
+			return empty, errors.New("SAE_HEADER_CHAIN_INVALID")
+		}
+		if successor, known := decoded[n+1]; n < settling && known && !validSAEHeaderLink(header, successor) {
 			return empty, errors.New("SAE_HEADER_CHAIN_INVALID")
 		}
 		transactions += len(header.Block.Transactions)
