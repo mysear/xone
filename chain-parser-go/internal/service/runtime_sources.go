@@ -1001,9 +1001,9 @@ func (s *Service) initializeRuntimeDiscovery(ch config.Chain, ref domain.Snapsho
 	return saveRuntimeDiscoveryLocked(c, q)
 }
 
-// captureRuntimeComplete is installed only on the normal adapter. It records a
-// small observation for every fully verified block and pins a full proof only
-// for configured creation emitters/topics. Nothing here grants online scope.
+// captureRuntimeComplete records observations from the normal adapter and
+// verified receipt recovery for committed blocks. It pins evidence for blocks
+// with configured creation emitters and topics. Admission uses the owner fence.
 func (s *Service) captureRuntimeComplete(ctx context.Context, ch config.Chain, b evm.RawBlock, receipts []evm.Receipt) error {
 	if ctx.Err() != nil {
 		return ctx.Err()

@@ -335,6 +335,45 @@ func (a *Adapter) ReadComplete(ctx context.Context, tag string) (domain.BlockRef
 func (a *Adapter) ReadCompleteFacts(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	return a.readState(ctx, tag, true, nil)
 }
+
+var (
+	ErrCommittedReceiptAnchor = errors.New("COMMITTED_RECEIPT_ANCHOR_MISMATCH")
+	ErrCommittedReceiptLimit  = errors.New("COMMITTED_RECEIPT_LIMIT")
+)
+
+// ReadCommittedReceipts recovers receipt evidence for an already committed
+// owner-journal block. It verifies the opening block, qualified receipt set
+// and final canonical anchor. Only the original state publication needs
+// current online origin and pool-state qualification.
+func (a *Adapter) ReadCommittedReceipts(ctx context.Context, expected domain.BlockRef, maxReceipts int) (RawBlock, []Receipt, error) {
+	if expected.ChainKey != a.Chain.Key || !receiptHex(expected.Hash, 32) || !receiptHex(expected.ParentHash, 32) {
+		return RawBlock{}, nil, ErrCommittedReceiptAnchor
+	}
+	if maxReceipts <= 0 {
+		return RawBlock{}, nil, ErrCommittedReceiptLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
+	defer cancel()
+	block, err := a.readBlock(ctx, fmt.Sprintf("0x%x", expected.Number), true)
+	if err != nil {
+		return RawBlock{}, nil, err
+	}
+	if observed, err := blockReference(a.Chain.Key, block); err != nil || observed != expected {
+		return RawBlock{}, nil, ErrCommittedReceiptAnchor
+	}
+	if len(block.Transactions) > maxReceipts {
+		return RawBlock{}, nil, ErrCommittedReceiptLimit
+	}
+	block, receipts, err := a.ReadQualifiedReceipts(ctx, block, false)
+	if err != nil {
+		return RawBlock{}, nil, err
+	}
+	if err = a.RecheckQualifiedBlock(ctx, block); err != nil {
+		return RawBlock{}, nil, err
+	}
+	return block, receipts, nil
+}
+
 func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool, stateRoot *string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()

@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -261,6 +262,39 @@ func TestNormalNativeReadCompleteUsesActualPublicCommitments(t *testing.T) {
 		})
 	}
 }
+
+func TestCommittedReceiptRecoveryUsesTheJournalBlockWithoutAnOnlineOriginProof(t *testing.T) {
+	f := newNormalNativeFixture(t, "optimism-regolith")
+	a := f.adapter(t)
+	a.Chain.OPOrigin = &config.OPOriginConfig{}
+	a.OPOriginProofFile = t.TempDir() + "/missing-origin-proof.json"
+	a.OnComplete = func(context.Context, RawBlock, []Receipt) error {
+		t.Fatal("receipt recovery called the online publication hook")
+		return nil
+	}
+	ctx := context.WithValue(context.Background(), nativeDutyKey{}, "catalog-recovery")
+	expected, err := blockReference(a.Chain.Key, f.target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := expected
+	wrong.ParentHash = "0x" + strings.Repeat("11", 32)
+	if _, _, err = a.ReadCommittedReceipts(ctx, wrong, 16); !errors.Is(err, ErrCommittedReceiptAnchor) {
+		t.Fatalf("different parent passed the owner anchor check: %v", err)
+	}
+	if _, _, err = a.ReadCommittedReceipts(ctx, expected, 1); !errors.Is(err, ErrCommittedReceiptLimit) {
+		t.Fatalf("receipt limit was ignored: %v", err)
+	}
+	if f.receiptReads.Load() != 0 {
+		t.Fatal("invalid opening blocks triggered receipt reads")
+	}
+	header, receipts, err := a.ReadCommittedReceipts(ctx, expected, 16)
+	if err != nil || header.Hash != expected.Hash || header.NativeCoverage == nil ||
+		header.NativeCoverage.Evidence == nil || len(receipts) != len(f.target.Transactions) || f.stateReads.Load() != 0 {
+		t.Fatalf("committed receipt recovery did not retain native proof: %v", err)
+	}
+}
+
 func TestNormalNativeRejectsWrongSettlingAndAffectedSystemBeforePoolIO(t *testing.T) {
 	for _, fault := range []string{"settling", "affected-system"} {
 		t.Run(fault, func(t *testing.T) {

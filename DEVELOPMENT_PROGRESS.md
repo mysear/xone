@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 动态池目录缺少已提交区块的观察记录或需要补录旧版证明时，按 owner journal 固定链、高度、块哈希、父哈希和时间。恢复在读取回执前核对身份及数量上限，保留原生块体、完整回执、来源见证和末次规范锚点检查。池创建事件仍在当前 owner 范围下准入，历史读取无需复用当前 OP 来源证明。 [目录恢复](chain-parser-go/internal/service/runtime_sources_discovery.go) · [回执核验](chain-parser-go/internal/chain/evm/adapter.go)
+
 - Solana 在线报价采集固定同一 owner 代次下父块相连、journal 序号连续的两个 Bank。两份封存报告和在线请求结果均记录摘要，逐槽核对独立 finalized RPC、归档报价及原程序成交。首发覆盖按各自的槽位计入；归档段轮换后仍可读取留存报告复验。 [采集与复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py) · [覆盖汇总](integration/tools/acceptance/launch_quote_windows.py)
 
 - 有资金上下文的 ExactIn 和 ExactOut 在完整路线探测时校验单例池执行器的有符号金额范围，避免超限路线触发整单回退。较小分片继续参与容量搜索，前缀、后缀及免地址估价沿用数学范围。执行计划与交易绑定复用同一范围检查。报价策略更新为 `/107`。 [ExactIn](dex-router/crates/routing/src/lib.rs) · [ExactOut](dex-router/crates/routing/src/exact_out.rs)

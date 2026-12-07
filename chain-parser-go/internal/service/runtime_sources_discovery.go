@@ -133,17 +133,15 @@ func (s *Service) discoverRuntimeCommittedBlock(ctx context.Context, ch config.C
 	}
 	observed, ok := find(q)
 	if !ok {
-		// A missing observation is explicit work, never an empty creation set.
-		// Re-read through the complete block verifier and its normal hook.
-		chain := ch
-		chain.Pools = nil
-		adapter := s.adapters[ch.Key].CopyWithChain(chain)
-		block, _, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", committed.Number))
+		proof, err := s.readRuntimeCommittedProof(ctx, ch, committed)
 		if err != nil {
 			return err
 		}
-		if block != committed {
-			return ingest.ErrFactoryStale
+		if err = s.providerRuntime[ch.Key].normal.check(ctx, runtimeFence(owner)); err != nil {
+			return err
+		}
+		if err = s.captureRuntimeComplete(ctx, ch, proof.Header, proof.Receipts); err != nil {
+			return err
 		}
 		c.mu.Lock()
 		q, err = loadRuntimeDiscoveryLocked(c)
@@ -175,7 +173,7 @@ func (s *Service) discoverRuntimeCommittedBlock(ctx context.Context, ch config.C
 	}
 	if ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 &&
 		proof.NativeEvidence == nil && proof.NativeSemanticsID == "" {
-		proof, observed.Raw, err = s.repairRuntimeDiscoveryProof(ctx, ch, committed, observed)
+		proof, observed.Raw, err = s.repairRuntimeDiscoveryProof(ctx, ch, owner, committed, observed)
 		if err != nil {
 			return err
 		}
@@ -196,22 +194,33 @@ func (s *Service) discoverRuntimeCommittedBlock(ctx context.Context, ch config.C
 	return c.Admit(ctx, ingest.CatalogOnline, candidates)
 }
 
-func (s *Service) repairRuntimeDiscoveryProof(ctx context.Context, ch config.Chain, committed domain.BlockRef, old runtimeObservedBlock) (factoryHTTPProof, ingest.RawRef, error) {
-	c := s.catalogRuntime[ch.Key]
+func (s *Service) readRuntimeCommittedProof(ctx context.Context, ch config.Chain, committed domain.BlockRef) (factoryHTTPProof, error) {
 	chain := ch
 	chain.Pools = nil
 	adapter := s.adapters[ch.Key].CopyWithChain(chain)
-	var proof factoryHTTPProof
-	adapter.OnComplete = func(_ context.Context, header evm.RawBlock, receipts []evm.Receipt) error {
-		proof = (factoryHTTPProof{Header: header, Receipts: receipts}).withNativeCoverage()
-		return nil
+	header, receipts, err := adapter.ReadCommittedReceipts(ctx, committed, ch.DynamicCatalog.MaxReceipts)
+	switch {
+	case errors.Is(err, evm.ErrCommittedReceiptAnchor):
+		return factoryHTTPProof{}, errors.Join(ingest.ErrFactoryStale, err)
+	case errors.Is(err, evm.ErrCommittedReceiptLimit):
+		return factoryHTTPProof{}, errors.Join(ingest.ErrBudget, err)
+	case err != nil:
+		return factoryHTTPProof{}, err
 	}
-	block, _, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", committed.Number))
+	return (factoryHTTPProof{Header: header, Receipts: receipts}).withNativeCoverage(), nil
+}
+
+func (s *Service) repairRuntimeDiscoveryProof(ctx context.Context, ch config.Chain, owner domain.SnapshotRef, committed domain.BlockRef, old runtimeObservedBlock) (factoryHTTPProof, ingest.RawRef, error) {
+	c := s.catalogRuntime[ch.Key]
+	proof, err := s.readRuntimeCommittedProof(ctx, ch, committed)
 	if err != nil {
 		return proof, ingest.RawRef{}, err
 	}
-	if block != committed || proof.NativeEvidence == nil || proof.NativeSemanticsID == "" {
+	if proof.NativeEvidence == nil || proof.NativeSemanticsID == "" {
 		return proof, ingest.RawRef{}, ingest.ErrFactoryStale
+	}
+	if err = s.providerRuntime[ch.Key].normal.check(ctx, runtimeFence(owner)); err != nil {
+		return proof, ingest.RawRef{}, err
 	}
 	raw, err := json.Marshal(proof)
 	if err != nil {
