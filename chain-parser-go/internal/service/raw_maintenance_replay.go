@@ -239,6 +239,12 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 	cb := ingest.ReplayCallbacks{Decode: func(c context.Context, s ingest.ReplaySpec, _ []byte, max int64) ([]byte, error) {
 		_, capture := m.newCapture(key)
 		c = context.WithValue(c, rawCaptureKey{}, capture)
+		c = evm.WithBlockReferenceCheck(c, func(block domain.BlockRef) error {
+			if block.Number == original.Block.Number && block != original.Block {
+				return evm.ErrPinnedBlockMismatch
+			}
+			return nil
+		})
 		// All block receipts and all admitted state are read through the normal public
 		// Adapter, never decoded from an isolated old HTTP response or caller payload.
 		block, pools, facts, e := source.ReadCompleteFacts(c, fmt.Sprintf("0x%x", s.Raw.Owner.Height))

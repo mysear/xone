@@ -30,10 +30,14 @@ func (a *Adapter) ethereumBlock(ctx context.Context, tag string) (RawBlock, erro
 	var raw json.RawMessage
 	_, err := rpc.CallValidated(ctx, a.Client, "eth_getBlockByNumber", []any{tag, true}, &raw, func(candidate *json.RawMessage) error {
 		decoded, err := decodeEthereumBlock(ctx, tag, *candidate, a.Client.MaxBytes)
-		if err == nil {
-			block = decoded
+		if err != nil {
+			return err
 		}
-		return err
+		if err = checkBlockReference(ctx, a.Chain.Key, decoded); err != nil {
+			return err
+		}
+		block = decoded
+		return nil
 	})
 	return block, err
 }

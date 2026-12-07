@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -47,6 +48,64 @@ func newNativeHeadEndpoint() *normalNativeFixture {
 		BlockIntegrity: ChainNativeCommitmentsV2, ReceiptsMode: "bulk-auto",
 		NativeProof: &config.NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}},
 		headers: map[string]json.RawMessage{}, full: map[string]json.RawMessage{}, receipts: map[string][]Receipt{}}
+}
+
+func TestPinnedTailReadSkipsAnotherBranchAndRequiresTwoReceiptWitnesses(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		matches int
+	}{
+		{"two-eligible-witnesses", 2},
+		{"one-eligible-witness", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrong := newNativeHeadEndpoint()
+			parent := common.HexToHash(wrong.chain.Genesis)
+			stamp := time.Now().Unix() - 2
+			tag, wrongHash := addHeadTestBlock(t, wrong, 25000001, parent, stamp-1)
+			urls := []string{wrong.serve(t).URL}
+			var expected domain.BlockRef
+			var witnesses []*normalNativeFixture
+			for range tc.matches {
+				peer := newNativeHeadEndpoint()
+				_, hash := addHeadTestBlock(t, peer, 25000001, parent, stamp)
+				expected = domain.BlockRef{ChainKey: peer.chain.Key, Number: 25000001,
+					Hash: hash.Hex(), ParentHash: parent.Hex(), TimestampMS: uint64(stamp * 1000)}
+				urls = append(urls, peer.serve(t).URL)
+				witnesses = append(witnesses, peer)
+			}
+			adapter := &Adapter{Client: rpc.New(urls, 5*time.Second, 16<<20), Chain: wrong.chain}
+			reader := TailHeaderReader{Adapter: adapter}
+			if ref, err := reader.Header(t.Context(), tag); err != nil || ref.Hash != wrongHash.Hex() {
+				t.Fatalf("unqualified read did not observe initial branch: %+v, %v", ref, err)
+			}
+			ctx := WithBlockReferenceCheck(t.Context(), func(ref domain.BlockRef) error {
+				if ref != expected {
+					return ErrPinnedBlockMismatch
+				}
+				return nil
+			})
+			if ref, err := reader.Header(ctx, tag); err != nil || ref != expected {
+				t.Fatalf("pinned ancestor: %+v, %v", ref, err)
+			}
+			ref, _, facts, err := adapter.ReadCompleteFacts(ctx, tag)
+			if tc.matches == 2 {
+				if err != nil || ref != expected || facts.Block != expected {
+					t.Fatalf("pinned complete block: %+v, %+v, %v", ref, facts.Block, err)
+				}
+			} else if err == nil || err.Error() != "RECEIPT_WITNESS_SOURCE_REQUIRED" {
+				t.Fatalf("a single matching witness was accepted: %+v, %v", ref, err)
+			}
+			if wrong.fullReads.Load() == 0 || wrong.receiptReads.Load() != 0 {
+				t.Fatalf("wrong branch reads full=%d receipts=%d", wrong.fullReads.Load(), wrong.receiptReads.Load())
+			}
+			for _, witness := range witnesses {
+				if witness.receiptReads.Load() == 0 {
+					t.Fatal("matching provider did not supply receipts")
+				}
+			}
+		})
+	}
 }
 
 func TestAvalancheFinalizedHeaderReadsSettledReferenceWithoutBody(t *testing.T) {

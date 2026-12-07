@@ -95,6 +95,9 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 			return empty, ctx.Err()
 		}
 		err = readErr
+		if errors.Is(err, ErrPinnedBlockMismatch) {
+			continue
+		}
 		switch rpc.Classify(err) {
 		case rpc.Unavailable, rpc.Transient, rpc.RateLimited:
 		case rpc.Deadline:
@@ -170,6 +173,9 @@ func (a *Adapter) readChainCommittedBlock(ctx context.Context, provider *rpc.Cli
 		return empty, errors.New("BLOCK_INTEGRITY_HEIGHT")
 	}
 	if err = validateBlockTransactions(block); err != nil {
+		return empty, err
+	}
+	if err = checkBlockReference(ctx, a.Chain.Key, block); err != nil {
 		return empty, err
 	}
 	if len(block.Transactions) > budget.remaining/128 {

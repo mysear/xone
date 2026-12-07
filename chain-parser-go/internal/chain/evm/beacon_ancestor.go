@@ -60,6 +60,9 @@ func (r TailHeaderReader) Header(ctx context.Context, tag string) (domain.BlockR
 		if block.Number != height {
 			return errors.New("BLOCK_INTEGRITY_HEIGHT")
 		}
+		if err = checkBlockReference(ctx, a.Chain.Key, header.Block); err != nil {
+			return err
+		}
 		ref = block
 		return nil
 	})

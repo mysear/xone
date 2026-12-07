@@ -11,7 +11,7 @@ import (
 )
 
 // VerifyNativeReceiptWitnesses independently reacquires native header/body,
-// canonical receipts and SAE successor commitments from every healthy source.
+// canonical receipts and SAE successor commitments from healthy sources.
 // It never reapplies an own-header root to an SAE target. Uncommitted Bor
 // observations are not part of the canonical witness digest or voting proof.
 func (a *Adapter) VerifyNativeReceiptWitnesses(ctx context.Context, expected VerifiedReceiptCoverage, mode string, limits ReceiptProofLimits) error {
@@ -59,6 +59,7 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 	if err != nil {
 		return err
 	}
+	confirmed := 0
 	for i, provider := range providers {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -74,8 +75,18 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 		reader.cancel()
 		*remaining = reader.budget.remaining
 		if err != nil {
+			var witnessErr *NativeWitnessError
+			if errors.Is(err, ErrPinnedBlockMismatch) && errors.As(err, &witnessErr) && witnessErr.Phase == "body" {
+				// A provider that opens on another pinned branch supplies
+				// no witness. Require the same two full proofs from peers.
+				continue
+			}
 			return err
 		}
+		confirmed++
+	}
+	if confirmed < 2 {
+		return errors.New("RECEIPT_WITNESS_SOURCE_REQUIRED")
 	}
 	return nil
 }

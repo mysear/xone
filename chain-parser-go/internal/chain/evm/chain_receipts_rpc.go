@@ -89,7 +89,8 @@ func newNativeProofScope(ctx context.Context, a *Adapter, limits ReceiptProofLim
 
 // Retry proof work on an eligible alternate endpoint within the original scope.
 // Identity, wire payload and verification work all spend the original budget.
-// Positive inconsistent evidence must stop the proof before any fallback.
+// Positive inconsistent proof evidence stops fallback. A verified header for
+// another branch may be skipped when the caller has already pinned the branch.
 func readNativeProofByProvider[T any](ctx context.Context, a *Adapter, limits ReceiptProofLimits, read func(*nativeProofReader) (T, error)) (T, error) {
 	result, _, err := readNativeProofWithBudget(ctx, a, limits, nil, read)
 	return result, err
@@ -151,6 +152,9 @@ func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits Re
 			err = attemptErr
 		}
 		if err == bootstrap.ErrBaselineTooOld {
+			continue
+		}
+		if errors.Is(err, ErrPinnedBlockMismatch) {
 			continue
 		}
 		if errors.Is(err, rpc.ErrResponseLimit) {
@@ -311,6 +315,9 @@ func (r *nativeProofReader) blockHashList(tag string) (ChainHeaderCommitment, Ex
 	if err := validateBlockTransactions(header.Block); err != nil {
 		return empty, body, err
 	}
+	if err := checkBlockReference(r.ctx, r.chainKey, header.Block); err != nil {
+		return empty, body, err
+	}
 	return header, ExecutionReceiptBlock{Header: raw}, nil
 }
 
@@ -333,6 +340,9 @@ func (r *nativeProofReader) decodeFullBlock(tag string, raw json.RawMessage) (Ch
 	}
 	if len(txs) > r.limits.MaxTransactions {
 		return empty, block, errors.New("RECEIPT_PROOF_TRANSACTION_BUDGET")
+	}
+	if err := checkBlockReference(r.ctx, r.chainKey, proof.Block); err != nil {
+		return empty, block, err
 	}
 	r.fullBodyDigest = sha256.Sum256(raw)
 	return proof, ExecutionReceiptBlock{Header: header, TransactionsJSON: txs}, nil
@@ -484,6 +494,17 @@ func (a *Adapter) ReadNativeReceiptCoverage(ctx context.Context, target RawBlock
 }
 func (a *Adapter) readNativeReceiptCoverageCached(ctx context.Context, target RawBlock, mode string, limits ReceiptProofLimits, cached *ChainBlockBodyProof) (VerifiedReceiptCoverage, error) {
 	return readNativeProofByProvider(ctx, a, limits, func(r *nativeProofReader) (VerifiedReceiptCoverage, error) {
+		// A cached body may have come from another provider. Qualify this
+		// endpoint at the pinned height before asking it for receipts.
+		if cached != nil && blockReferenceCheck(ctx) != nil {
+			header, _, err := r.blockHashList(target.Number)
+			if err != nil {
+				return VerifiedReceiptCoverage{}, err
+			}
+			if !sameReceiptAnchor(target, header.Block) {
+				return VerifiedReceiptCoverage{}, errors.New("NATIVE_PROOF_TARGET_IDENTITY")
+			}
+		}
 		return r.readReceiptCoverage(target, mode, cached)
 	})
 }
@@ -634,6 +655,9 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 		}
 		next, err := VerifyChainHeaderJSON(r.ctx, r.chainKey, raw)
 		if err != nil {
+			return empty, err
+		}
+		if err := checkBlockReference(r.ctx, r.chainKey, next.Block); err != nil {
 			return empty, err
 		}
 		if next.Block.Number != fmt.Sprintf("0x%x", height+ahead) || !validSAEHeaderLink(previous, next) {

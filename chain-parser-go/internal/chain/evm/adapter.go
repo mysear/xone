@@ -312,7 +312,10 @@ func (a *Adapter) plainBlock(ctx context.Context, tag string, requireReference b
 		if candidate.Transactions != nil {
 			*candidate = canonicalReceiptBlock(*candidate)
 		}
-		return validateBlockTransactions(*candidate)
+		if err := validateBlockTransactions(*candidate); err != nil {
+			return err
+		}
+		return checkBlockReference(ctx, a.Chain.Key, *candidate)
 	})
 	return b, providerID, e
 }

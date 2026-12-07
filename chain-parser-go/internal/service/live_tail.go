@@ -2,12 +2,36 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 )
+
+func readPinnedParent(ctx context.Context, child, observed domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) (domain.BlockRef, error) {
+	pinned := func(parent domain.BlockRef) error {
+		if parent.ChainKey != child.ChainKey || parent.Number != child.Number-1 || parent.Hash == "" ||
+			!strings.EqualFold(child.ParentHash, parent.Hash) {
+			return evm.ErrPinnedBlockMismatch
+		}
+		return nil
+	}
+	if observed.ChainKey != child.ChainKey || observed.Number != child.Number-1 ||
+		observed.Hash == "" || strings.EqualFold(child.ParentHash, observed.Hash) {
+		return observed, pinned(observed)
+	}
+	// The prefetched height is on another branch. Retry only this height
+	// with the child's parent hash inside provider validation.
+	parent, err := read(evm.WithBlockReferenceCheck(ctx, pinned), fmt.Sprintf("0x%x", child.Number-1))
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	return parent, pinned(parent)
+}
 
 func pinObservedTail(ctx context.Context, base, head domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) (map[uint64]domain.BlockRef, error) {
 	if head.ChainKey != base.ChainKey || head.Number <= base.Number || head.Hash == "" || base.Hash == "" {
@@ -26,8 +50,15 @@ func pinObservedTail(ctx context.Context, base, head domain.BlockRef, read func(
 		if err != nil {
 			return nil, err
 		}
-		for _, parent := range parents {
-			if parent.Hash == "" || !child.Extends(parent) {
+		for _, observed := range parents {
+			parent, err := readPinnedParent(ctx, child, observed, read)
+			if errors.Is(err, evm.ErrPinnedBlockMismatch) {
+				return nil, errObservedHeadChanged
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !child.Extends(parent) {
 				return nil, errObservedHeadChanged
 			}
 			tail[parent.Number] = parent

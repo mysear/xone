@@ -767,11 +767,26 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return recoverRead(err)
 		}
 	}
+	readCtx := evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+		if ref.ChainKey != ch.Key || ref.Number <= published.Number || ref.Number > head.Number {
+			return nil
+		}
+		if expected, pinned := tail[ref.Number]; pinned && ref == expected {
+			return nil
+		}
+		if beaconView != nil && strings.EqualFold(ref.Hash, beaconView.hashes[ref.Number]) && ref.Hash != "" {
+			return nil
+		}
+		if parliaView != nil && parliaView.proof.CoversFinalizedReference(ref) {
+			return nil
+		}
+		return evm.ErrPinnedBlockMismatch
+	})
 	if settlement || s.rawSources[ch.Key] != nil {
 		if settlement {
-			err = s.syncAvalancheSettlement(ctx, ch, current, head, a, selection, tail)
+			err = s.syncAvalancheSettlement(readCtx, ch, current, head, a, selection, tail)
 		} else {
-			err = s.syncStagedRuntime(ctx, ch, current, head.Number, a, selection, tail)
+			err = s.syncStagedRuntime(readCtx, ch, current, head.Number, a, selection, tail)
 		}
 		if err != nil {
 			applied, ok := store.Current()
@@ -787,7 +802,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	}
 	for current.Reference.Block.Number < head.Number {
 		h := current.Reference.Block.Number + 1
-		block, pools, facts, e := readCompleteWithLease(ctx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
+		block, pools, facts, e := readCompleteWithLease(readCtx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
 		if e != nil {
 			return recoverRead(e)
 		}

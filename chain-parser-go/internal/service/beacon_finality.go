@@ -75,10 +75,15 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 		if err != nil {
 			return err
 		}
-		for _, prev := range ancestors {
-			if prev.Number != head.Number-1 || prev.ChainKey != head.ChainKey || prev.Hash == "" || !strings.EqualFold(head.ParentHash, prev.Hash) {
+		for i, observed := range ancestors {
+			prev, err := readPinnedParent(ctx, head, observed, read)
+			if errors.Is(err, evm.ErrPinnedBlockMismatch) {
 				return errors.New("BEACON_FINALITY_PARENT_CONFLICT")
 			}
+			if err != nil {
+				return err
+			}
+			ancestors[i] = prev
 			head = prev
 		}
 		if !strings.EqualFold(head.ParentHash, base.Hash) {
