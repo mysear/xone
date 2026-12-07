@@ -579,6 +579,7 @@ pub struct OptimizationResult {
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [PathQuote],
+    can_split: Vec<bool>,
     input: &'a Amount,
     cost: &'a Amount,
     limits: OptimizationLimits,
@@ -643,10 +644,7 @@ impl Solver<'_, '_, '_> {
     }
 
     fn has_funded_trident(&self, mut paths: impl Iterator<Item = usize>) -> bool {
-        self.execution.runtime.funds.is_some()
-            && paths.any(|index| {
-                self.paths[index].edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
-            })
+        paths.any(|index| !self.can_split[index])
     }
 
     fn evaluate_routes(
@@ -986,7 +984,7 @@ impl Solver<'_, '_, '_> {
                 if self.exhausted {
                     return Ok(());
                 }
-                if proposals.iter().any(|&(p, _)| p == index) {
+                if !self.can_split[index] || proposals.iter().any(|&(p, _)| p == index) {
                     continue;
                 }
                 proposals.push((index, width));
@@ -1009,7 +1007,7 @@ impl Solver<'_, '_, '_> {
             self.pools,
             self.paths.iter().map(|path| path.edges.as_slice()),
             evaluation_end - self.evaluations,
-            |_, _| true,
+            |left, right| self.can_split[left] && self.can_split[right],
             || self.check_time(),
         )?;
         for plan in balanced_shared_pair_plans(&pairs, self.limits.parts) {
@@ -1054,7 +1052,7 @@ impl Solver<'_, '_, '_> {
                         if self.exhausted {
                             break;
                         }
-                        if prefix.iter().any(|&(p, _)| p == index) {
+                        if !self.can_split[index] || prefix.iter().any(|&(p, _)| p == index) {
                             continue;
                         }
                         let mut proposal = prefix.clone();
@@ -1305,9 +1303,15 @@ fn optimize_inner<'a>(
         parts: limits.distinct_parts(input),
         ..limits
     };
+    let can_split: Vec<_> = paths.iter().map(|path| {
+        execution.runtime.funds.is_none()
+            || !path.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    }).collect();
+    let split_paths = can_split.iter().filter(|&&eligible| eligible).count();
     let mut solver = Solver {
         pools,
         paths,
+        can_split,
         input,
         cost,
         limits,
@@ -1318,8 +1322,6 @@ fn optimize_inner<'a>(
         exhausted: false,
         scorer,
     };
-    let split_paths = paths.len()
-        - (0..paths.len()).filter(|&index| solver.has_funded_trident(std::iter::once(index))).count();
     let splits = limits.off_grid_split_limit(input, split_paths).max(1);
     let grid_splits = splits.min(limits.parts);
     let count = proposal_count(

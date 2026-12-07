@@ -216,6 +216,7 @@ struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [ExactOutPathQuote],
     requires_first_route: Vec<bool>,
+    can_split: Vec<bool>,
     output: &'a Amount,
     boundaries: Vec<BigUint>,
     max_input: &'a Amount,
@@ -724,7 +725,8 @@ impl Solver<'_, '_, '_> {
             self.pools,
             self.paths.iter().map(|path| path.edges.as_slice()),
             evaluation_end - self.evaluations,
-            |left, right| !(self.requires_first_route[left] && self.requires_first_route[right]),
+            |left, right| self.can_split[left] && self.can_split[right]
+                && !(self.requires_first_route[left] && self.requires_first_route[right]),
             || self.check(),
         )?;
         for [(first, width), (second, _)] in balanced_shared_pair_plans(&pairs, parts) {
@@ -762,7 +764,8 @@ impl Solver<'_, '_, '_> {
                 if self.exhausted {
                     return Ok(());
                 }
-                if (!plan.is_empty() && self.requires_first_route[index])
+                if !self.can_split[index]
+                    || (!plan.is_empty() && self.requires_first_route[index])
                     || plan.iter().any(|&(used, _)| used == index)
                 {
                     continue;
@@ -809,7 +812,8 @@ impl Solver<'_, '_, '_> {
                         if self.exhausted {
                             break 'prefixes;
                         }
-                        if (depth != 0 && self.requires_first_route[index])
+                        if !self.can_split[index]
+                            || (depth != 0 && self.requires_first_route[index])
                             || prefix.iter().any(|&(used, _)| used == index)
                         {
                             continue;
@@ -1073,9 +1077,10 @@ fn optimize_inner<'a>(
     )?;
     let requires_first_route =
         first_route_requirements(pools, paths.iter().map(|path| path.edges.as_slice()));
-    let split_candidates = paths.iter().zip(&requires_first_route).filter(|(path, _)| {
+    let can_split: Vec<_> = paths.iter().map(|path| {
         funds.is_none() || !path.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
-    });
+    }).collect();
+    let split_candidates = can_split.iter().zip(&requires_first_route).filter(|(eligible, _)| **eligible);
     let split_paths = split_candidates.clone().count();
     let first_only = split_candidates.filter(|(_, required)| **required).count();
     let splits = settlement_split_limit(limits, output, split_paths, first_only).max(1);
@@ -1088,6 +1093,7 @@ fn optimize_inner<'a>(
         pools,
         paths,
         requires_first_route,
+        can_split,
         output,
         boundaries: (0..=limits.parts)
             .map(|part| &output.0 * part / limits.parts)
