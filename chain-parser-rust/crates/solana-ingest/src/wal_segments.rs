@@ -2,7 +2,7 @@
 //! The sole writer is closed before rename.
 use crate::bank_manifest::BankManifest;
 use crate::owner_scope::{CommittedWal, NativeManifestRef};
-use crate::stream::{BankId, FrameWal, FrameWalLimits, WalCursor};
+use crate::stream::{BankId, CapturedFrame, FrameWal, FrameWalLimits, SourceSession, WalCursor};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -125,10 +125,10 @@ fn inspect_frame_only_wal(
     if wal.is_empty() || wal.recovery_cursor() != WalCursor::start() {
         return Err(err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"));
     }
-    let mut sessions = BTreeSet::new();
+    let mut sessions = ArchiveSessions::default();
     let mut last = None;
     wal.replay_from(&WalCursor::start(), |record| {
-        sessions.insert(record.frame.source.session_id);
+        sessions.observe(&record)?;
         last = Some((record.cursor, record.wal_generation));
         Ok(())
     })?;
@@ -137,7 +137,7 @@ fn inspect_frame_only_wal(
     let mut manifest = FrameOnlyManifest {
         version: 1,
         chain: chain.to_owned(),
-        sessions,
+        sessions: sessions.sources.into_keys().collect(),
         last_cursor,
         last_frame_generation,
         wal_bytes: wal.retained_bytes(),
@@ -186,7 +186,7 @@ pub(crate) fn rotate_frame_only(
     chain: &str,
     limits: FrameWalLimits,
     retention: ArchiveRetention<'_>,
-) -> Result<()> {
+) -> Result<usize> {
     if active.join("OWNER_SEGMENT.json").exists() || active.join("NATIVE_MANIFESTS").exists() {
         return Err(err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"));
     }
@@ -503,6 +503,61 @@ struct OwnerWalInventory {
     uncommitted_end: Option<WalCursor>,
 }
 
+struct ArchiveSessionTail {
+    source: SourceSession,
+    generation: u64,
+    last_sequence: u64,
+}
+
+/// The capture writer spends one contiguous run per connection. Check even
+/// the raw frames that never received a Bank manifest or owner checkpoint.
+#[derive(Default)]
+pub(crate) struct ArchiveSessions {
+    sources: BTreeMap<String, String>,
+    active: Option<ArchiveSessionTail>,
+}
+
+impl ArchiveSessions {
+    pub(crate) fn observe(&mut self, record: &CapturedFrame) -> Result<()> {
+        let source = &record.frame.source;
+        let sequence = record.frame.sequence;
+        if let Some(active) = self.active.as_mut().filter(|active| {
+            active.source.session_id == source.session_id
+        }) {
+            if active.source != *source || active.generation != record.wal_generation {
+                return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+            }
+            if active.last_sequence.checked_add(1) != Some(sequence) {
+                return Err(err("WAL_SEGMENT_SOURCE_SEQUENCE"));
+            }
+            active.last_sequence = sequence;
+            return Ok(());
+        }
+        if self.sources.contains_key(&source.session_id)
+            || [&source.source_id, &source.session_id].into_iter().any(|id| {
+                id.is_empty() || id.len() > 128
+                    || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            })
+        {
+            return Err(err("WAL_SEGMENT_SESSION_INVENTORY"));
+        }
+        if sequence != 1 {
+            return Err(err("WAL_SEGMENT_SOURCE_SEQUENCE"));
+        }
+        self.sources.insert(source.session_id.clone(), source.source_id.clone());
+        self.active = Some(ArchiveSessionTail {
+            source: source.clone(),
+            generation: record.wal_generation,
+            last_sequence: sequence,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn matches(&self, expected: &BTreeSet<String>) -> bool {
+        self.sources.keys().eq(expected.iter())
+    }
+}
+
 fn inspect_owner_wal(
     path: &Path,
     proof: &CommittedWal,
@@ -526,19 +581,14 @@ fn inspect_owner_wal(
     } else {
         None
     };
-    let mut sessions = BTreeMap::new();
+    let mut sessions = ArchiveSessions::default();
     wal.replay_from(&WalCursor::start(), |record| {
         if cancelled() {
             return Err(err("STREAM_WAL_VERIFY_CANCELLED"));
         }
-        let source = record.frame.source;
-        let expected = sessions.entry(source.session_id).or_insert_with(|| source.source_id.clone());
-        if expected != &source.source_id {
-            return Err(err("WAL_SEGMENT_OWNER_BINDING"));
-        }
-        Ok(())
+        sessions.observe(&record)
     })?;
-    Ok(OwnerWalInventory { sessions, uncommitted_end })
+    Ok(OwnerWalInventory { sessions: sessions.sources, uncommitted_end })
 }
 
 fn manifest_source<'a>(
@@ -608,7 +658,7 @@ pub(crate) fn rotate(
     retention: ArchiveRetention<'_>,
     native_directories: &BTreeMap<String, PathBuf>,
     native_refs: &[NativeManifestRef],
-) -> Result<()> {
+) -> Result<usize> {
     let ArchiveRetention { max_segments, max_bytes, .. } = retention;
     if max_segments == 0 || max_bytes == 0 || proof.cursor.sequence == 0 {
         return Err(err("WAL_SEGMENT_BUDGET"));
@@ -713,11 +763,23 @@ fn write_segment_manifest(
         .map_err(|_| err("WAL_SEGMENT_WRITE"))
 }
 
+fn archived_sessions(path: &Path, max_bytes: u64) -> Result<BTreeSet<String>> {
+    if !is_frame_only(path)? {
+        return Ok(read_manifest(path, max_bytes)?.sessions);
+    }
+    if path.join("OWNER_SEGMENT.json").try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+        return Err(err("WAL_SEGMENT_LAYOUT"));
+    }
+    Ok(read_frame_only_manifest(path, max_bytes)?.sessions)
+}
+
+// Return the number of old segments retained because their session inventory
+// could not be verified. Their physical bytes still count against retention.
 fn archive_sealed_segment(
     active: &Path,
     name: &str,
     retention: ArchiveRetention<'_>,
-) -> Result<()> {
+) -> Result<usize> {
     let ArchiveRetention { protected_sessions, pending_segments, max_segments, max_bytes } = retention;
     if max_segments == 0 || max_bytes == 0 {
         return Err(err("WAL_SEGMENT_BUDGET"));
@@ -730,6 +792,7 @@ fn archive_sealed_segment(
     }
     let mut old = Vec::new();
     let mut total = 0u64;
+    let mut unreadable = 0usize;
     for entry in std::fs::read_dir(&root).map_err(|_| err("WAL_SEGMENT_READ"))? {
         let entry = entry.map_err(|_| err("WAL_SEGMENT_READ"))?;
         if !entry.file_type().map_err(|_| err("WAL_SEGMENT_READ"))?.is_dir() {
@@ -741,13 +804,15 @@ fn archive_sealed_segment(
         // Charge them to the same disk quota without trusting their manifest.
         let protected = if entry.file_name().to_str().is_some_and(|name| pending_segments.contains(name)) {
             true
-        } else if is_frame_only(&path)? {
-            if path.join("OWNER_SEGMENT.json").exists() {
-                return Err(err("WAL_SEGMENT_LAYOUT"));
-            }
-            !read_frame_only_manifest(&path, max_bytes)?.sessions.is_disjoint(protected_sessions)
         } else {
-            !read_manifest(&path, max_bytes)?.sessions.is_disjoint(protected_sessions)
+            match archived_sessions(&path, max_bytes) {
+                Ok(sessions) => !sessions.is_disjoint(protected_sessions),
+                Err(_) => {
+                    // Without the inventory, no safe eviction is possible.
+                    unreadable += 1;
+                    true
+                }
+            }
         };
         total = total.checked_add(stored).ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))?;
         old.push((path, protected, stored));
@@ -787,7 +852,8 @@ fn archive_sealed_segment(
             .map_err(|_| err("WAL_SEGMENT_GC_UNKNOWN"))?;
     }
     std::fs::rename(active, &destination).map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
-    sync_archive_handoff(active)
+    sync_archive_handoff(active)?;
+    Ok(unreadable)
 }
 
 #[cfg(test)]
@@ -862,6 +928,38 @@ mod tests {
             max_bytes: 1_000_000,
         }
     }
+
+    #[test]
+    fn archive_sessions_reject_source_changes_gaps_and_nonconsecutive_runs() {
+        let capture = |source: &str, session: &str, generation, sequence| CapturedFrame {
+            cursor: WalCursor::start(),
+            wal_generation: generation,
+            frame: RawFrame {
+                source: SourceSession { source_id: source.into(), session_id: session.into() },
+                sequence,
+                receive_timestamp_ms: 1000,
+                protobuf: Vec::new(),
+            },
+        };
+        let mut sessions = ArchiveSessions::default();
+        sessions.observe(&capture("primary", "first", 1, 1)).unwrap();
+        for (record, reason) in [
+            (capture("backup", "first", 1, 2), "WAL_SEGMENT_OWNER_BINDING"),
+            (capture("primary", "first", 2, 2), "WAL_SEGMENT_OWNER_BINDING"),
+            (capture("primary", "first", 1, 3), "WAL_SEGMENT_SOURCE_SEQUENCE"),
+            (capture("backup", "next", 2, 2), "WAL_SEGMENT_SOURCE_SEQUENCE"),
+        ] {
+            assert_eq!(sessions.observe(&record).unwrap_err().0, reason);
+        }
+        sessions.observe(&capture("primary", "first", 1, 2)).unwrap();
+        sessions.observe(&capture("backup", "next", 2, 1)).unwrap();
+        assert_eq!(
+            sessions.observe(&capture("primary", "first", 2, 3)).unwrap_err().0,
+            "WAL_SEGMENT_SESSION_INVENTORY"
+        );
+        assert!(sessions.matches(&BTreeSet::from(["first".into(), "next".into()])));
+    }
+
     #[test]
     fn archive_revalidates_actual_record_source_binding_after_writer_close() {
         let dir = Temp::new();
@@ -930,6 +1028,15 @@ mod tests {
         rotate(&active, second, limits(2), &BTreeMap::new(), &[]).unwrap();
         assert!(segment.exists());
         assert!(active.with_extension("archives").join("second-1").exists());
+
+        let third = seal(&active, "third");
+        // A later rotation has no pending owner entry for the damaged seal.
+        // Count it and keep it, while retiring verified obsolete inventory.
+        let unreadable = rotate(&active, third, retention(&unprotected, 2), &BTreeMap::new(), &[]).unwrap();
+        assert_eq!(unreadable, 1);
+        assert!(segment.exists());
+        assert!(!active.with_extension("archives").join("second-1").exists());
+        assert!(active.with_extension("archives").join("third-1").exists());
     }
 
     #[test]

@@ -1894,6 +1894,16 @@ async fn normal_failover_replays_from_the_committed_bank_and_seals_both_sources(
     assert_eq!(banks[0]["source_id"], "public-geyser");
     assert_eq!(banks[1]["source_id"], "backup-geyser");
     assert_eq!(banks[1]["blockhash"], blockhash(101));
+    let mut after_retirement = primary.cfg.clone();
+    after_retirement.config.yellowstone.get_mut("solana:localnet").unwrap().failover_sources.clear();
+    let retired_source_report = xone_solana_ingest::verify_archived_segment(
+        &after_retirement, "solana:localnet", &segment, checksum,
+    ).unwrap();
+    assert_eq!(retired_source_report, report);
+    let retired_bank = xone_solana_ingest::verify_archived_bank(
+        &after_retirement, "solana:localnet", &segment, checksum, 101, &blockhash(101),
+    ).unwrap();
+    assert_eq!(retired_bank["bank_evidence"]["selected"]["source_id"], "backup-geyser");
     parser.close().await;
     http.close().await;
 }

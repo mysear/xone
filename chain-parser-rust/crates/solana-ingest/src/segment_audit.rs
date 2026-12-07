@@ -7,7 +7,7 @@ use crate::{
         FrameWal, FrameWalLimits, ProjectedEvent, SkippedRangeProof, SourceSession,
         StreamAssembler, StreamLimits, WalCursor,
     },
-    wal_segments,
+    wal_segments::{self, ArchiveSessions},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -221,7 +221,6 @@ struct Replay<'a> {
     directory: PathBuf,
     remaining: BTreeMap<String, BTreeMap<BankId, NativeManifestRef>>,
     limits: StreamLimits,
-    sessions: BTreeSet<String>,
     current: Option<(SourceSession, u64)>,
     assembler: Option<StreamAssembler>,
     pending: BTreeMap<BankId, PendingBank>,
@@ -272,8 +271,11 @@ fn check_bank_continuity(
         || parent.state != child.parent_state
         || first.block_height.zip(second.block_height)
             .is_some_and(|(first, second)| first.checked_add(1) != Some(second))
-        || (second.source_id == first.source_id && second.session_id == first.session_id
-            && second.parent_bank != first.bank)
+        || (second.session_id == first.session_id
+            && (second.source_id != first.source_id
+                || second.wal_generation != first.wal_generation
+                || second.cursor.sequence < first.cursor.sequence
+                || second.parent_bank != first.bank))
     {
         return Err(err("WAL_ARCHIVED_BANK_DISCONTINUITY"));
     }
@@ -330,9 +332,6 @@ impl Replay<'_> {
         }) {
             if !self.pending.is_empty() {
                 return Err(err("WAL_NATIVE_UNCOMMITTED_BANK"));
-            }
-            if !self.sessions.insert(source.session_id.clone()) {
-                return Err(err("WAL_SEGMENT_SESSION_INVENTORY"));
             }
             self.current = Some((source.clone(), record.wal_generation));
             self.assembler = None;
@@ -452,9 +451,6 @@ impl Replay<'_> {
             return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
         }
         let source = &record.frame.source;
-        if !self.cfg.has_source(&source.source_id) {
-            return Err(err("WAL_SEGMENT_OWNER_BINDING"));
-        }
         let load_pool_ids = if reference.load_pool_ids.is_empty() {
             &reference.pool_ids
         } else {
@@ -672,7 +668,10 @@ pub(crate) fn retained_bank_reports(
     let mut bytes = Vec::new();
     if pins.len() == 2 {
         let (next_summary, next_genesis, second) = banks.next().ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
-        if genesis != next_genesis {
+        if genesis != next_genesis
+            || (pins[0].segment != pins[1].segment
+                && first.evidence.session_id == second.evidence.session_id)
+        {
             return Err(err("WAL_ARCHIVED_BANK_DISCONTINUITY"));
         }
         check_bank_continuity(&first, &second)?;
@@ -800,7 +799,6 @@ fn replay_archived_segment(
     }
     let boundary = wal.read(commit.cursor.sequence)?;
     if commit.chain != chain.key
-        || !cfg.has_source(&commit.source_id)
         || commit.source_id != boundary.frame.source.source_id
         || commit.session_id != boundary.frame.source.session_id
         || commit.wal_generation != boundary.wal_generation
@@ -823,7 +821,6 @@ fn replay_archived_segment(
             max_slots: cfg.max_stream_slots,
             max_updates: cfg.max_stream_updates,
         },
-        sessions: BTreeSet::new(),
         current: None,
         assembler: None,
         pending: BTreeMap::new(),
@@ -832,18 +829,21 @@ fn replay_archived_segment(
         target_banks,
         selected_banks: BTreeMap::new(),
     };
+    // The pinned archive and native manifest bind the captured providers.
+    // Live source admission can change after these sessions were sealed.
+    let mut sessions = ArchiveSessions::default();
     wal.replay_from(&WalCursor::start(), |record| {
         if cancelled() {
             return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
         }
+        sessions.observe(&record)?;
         if record.cursor.sequence > commit.cursor.sequence {
-            replay.sessions.insert(record.frame.source.session_id);
             replay.unassembled_frames += 1;
             return Ok(());
         }
         replay.admit(record, cancelled)
     })?;
-    if replay.sessions != manifest.sessions {
+    if !sessions.matches(&manifest.sessions) {
         return Err(err("WAL_SEGMENT_SESSION_INVENTORY"));
     }
     if replay.remaining.values().any(|refs| !refs.is_empty()) || !replay.pending.is_empty() {

@@ -610,6 +610,11 @@ Each session's first owner commit preserves its admitted catalog by digest in
 `NATIVE_CATALOGS`. The offline auditor uses the digest referenced by that
 session's manifest records, including when one sealed segment spans multiple
 catalog revisions. Legacy segments continue to use the configured catalog.
+Archived evidence binds the source from the sealed receipt, captured WAL and
+Bank manifest, so a retired source remains auditable after removal from the
+live configuration. Segment scans check that each session occupies one
+contiguous run with a fixed source and WAL generation and consecutive frame
+ordinals, including raw-only segments and uncommitted tails.
 
 Current snapshot, prepared Unit, admitted/running jobs and unresolved publication
 intents protect sessions from eviction. Terminal job/commit audit metadata alone
@@ -631,6 +636,9 @@ Bank manifest inventory, digests and referenced catalogs. Failed verification
 retains the references for retry and is exposed through
 `archive_handoffs_pending` and `archive_handoff_last_error` in stream status.
 Pending segments remain protected from eviction and count toward archive quotas.
+If older segment metadata becomes unreadable, rotation keeps the segment,
+charges its physical size and logs the retained count. Rotation can proceed
+while the remaining quota covers the new segment.
 The registry uses the configured archive segment count and a separate allocation
 equal to the owner metadata byte budget.
 If the active WAL reaches capacity before its first Bank

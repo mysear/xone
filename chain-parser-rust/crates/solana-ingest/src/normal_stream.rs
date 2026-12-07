@@ -1021,7 +1021,7 @@ impl Parser {
         let archive_path = path.to_path_buf();
         let (limits, max_segments, max_bytes) = wal_retention_limits(cfg);
         let chain_key = chain.key.clone();
-        tokio::task::spawn_blocking(move || {
+        let unreadable = tokio::task::spawn_blocking(move || {
             let retention = crate::wal_segments::ArchiveRetention {
                 protected_sessions: &protected_sessions,
                 pending_segments: &pending_segments,
@@ -1049,6 +1049,13 @@ impl Parser {
         })
         .await
         .map_err(|_| err("WAL_SEGMENT_WORKER"))??;
+        if unreadable != 0 {
+            self.logger.event(
+                "warn",
+                "yellowstone_archive_inventory_unreadable",
+                json!({"chain_key":chain.key,"retained_segments":unreadable}),
+            );
+        }
         if completed_refs.is_empty() {
             return Ok(());
         }
