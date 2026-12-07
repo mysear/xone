@@ -11,6 +11,7 @@ revm = { version = "=19.7.0", default-features = false, features = ["std", "secp
 xone-domain = { path = "../domain" }
 xone-execution-plan = { path = "../execution-plan" }
 xone-execution-preparation = { path = "../execution-preparation" }
+xone-protocol-math = { path = "../protocol-math" }
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true

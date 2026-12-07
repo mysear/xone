@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- 原版 Uniswap V3 路线和混合 V2/V3 路线的独立执行逐个复算 V3 成交金额、sqrtPriceX96、tick 与活跃流动性，并按成交顺序传递同池后状态。ExactIn、ExactOut 复用同一快照的数学核；已通过钱包余额核对的交易仍须通过逐跳状态核对。报价策略更新为 `/163`，双向同池多腿回归待统一执行。 [独立执行](dex-router/crates/simulation/src/evm_fixture/v3_swap.rs)
+
 - EVM 原生区块回执见证支持在一个来源临时不可用时，使用其他来源完成两份一致的完整证明。各来源仍核验链身份、区块正文、回执及收尾锚点，明确冲突和证据写入失败仍阻止提交。历史调度按可用见证数量等待冷却，失败读取与换源共用原证明预算。补充归档换源、证据冲突和冷却回归，功能测试待统一执行。 [原生见证](chain-parser-go/internal/chain/evm/chain_receipts_witness.go) · [历史调度](chain-parser-go/internal/service/history_runtime_source.go)
 
 - VERIFIED 的 ExactIn 和 ExactOut 将被零费用上界跳过的顺序候选纳入有界毛额回退。已有费用排名保持优先，回退仍须通过独立执行与同块节点校验。报价策略更新为 `/162`，功能测试待统一执行。 [候选评分和验证回退](dex-router/crates/quote-api/src/candidate_costs.rs)

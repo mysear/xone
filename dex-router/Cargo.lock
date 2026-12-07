@@ -3980,6 +3980,7 @@ dependencies = [
  "xone-execution-plan",
  "xone-execution-preparation",
  "xone-optimizer",
+ "xone-protocol-math",
  "xone-routing",
 ]
 

@@ -4,8 +4,8 @@ use revm::primitives::Log;
 use xone_domain::SnapshotRef;
 use xone_execution_plan::{mixed_v2_v3, v3_swap};
 
-pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v2";
-pub const MIXED_V2_V3_SIMULATOR_VERSION: &str = "provided-local-state/mixed-v2-v3-swap-v1";
+pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v3";
+pub const MIXED_V2_V3_SIMULATOR_VERSION: &str = "provided-local-state/mixed-v2-v3-swap-v2";
 
 #[derive(Clone, Copy)]
 pub(crate) enum ConcentratedSwap<'a> {
@@ -18,6 +18,7 @@ pub(crate) fn simulate_concentrated_swap(
     bound: ConcentratedSwap<'_>,
     context: &xone_execution_plan::Context,
     snapshot: &SnapshotRef,
+    pools: &[Pool],
     fixture: &FixtureState,
     tx: &TransactionContext,
     budget: &SimulationBudget,
@@ -280,7 +281,7 @@ pub(crate) fn simulate_concentrated_swap(
             return Err(invalid_settlement());
         }
         let recipient = address(&context.recipient)?;
-        match bound {
+        let matches_amounts = match bound {
             ConcentratedSwap::V3(swap) => {
                 check_settlement(swap, &actual.result, router, recipient, spent, bought)
             }
@@ -288,7 +289,9 @@ pub(crate) fn simulate_concentrated_swap(
                 check_mixed_settlement(swap, &actual.result, router, recipient, spent, bought)
             }
         }?
-        .ok_or_else(invalid_settlement)?
+        .ok_or_else(invalid_settlement)?;
+        matches_amounts
+            && check_v3_projection(pools, actual.result.logs(), exact_out, &runner.control)?
     } else {
         if !spent.is_zero() || !bought.is_zero() {
             return Err(invalid_settlement());
@@ -374,6 +377,72 @@ pub(crate) fn simulate_concentrated_swap(
     };
     control_check(&runner.control, "receipt").map_err(|error| runner.observe_error(error))?;
     Ok(outcome)
+}
+
+fn check_v3_projection(
+    pools: &[Pool],
+    logs: &[Log],
+    exact_out: bool,
+    control: &core::ExecutionControl,
+) -> Result<bool> {
+    let topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
+    let mut updated = BTreeMap::<String, Pool>::new();
+    for log in logs
+        .iter()
+        .filter(|log| log.data.topics().first() == Some(&topic))
+    {
+        control_check(control, "v3_post_swap_state")?;
+        let pool_id = format!("{:#x}", log.address);
+        let Some(pool) = updated
+            .get(&pool_id)
+            .or_else(|| pools.iter().find(|pool| pool.pool_id == pool_id))
+        else {
+            return Ok(false);
+        };
+        let data = log.data.data.as_ref();
+        if data.len() != 160 {
+            return Ok(false);
+        }
+        // Settlement has already checked the signs, pool and recipient.
+        let zero_for_one = data[0] & 0x80 == 0;
+        let input_offset = if zero_for_one { 0 } else { 32 };
+        let output_offset = 32 - input_offset;
+        let word = |offset| U256::from_be_slice(&data[offset..offset + 32]);
+        let paid = as_amount(word(input_offset))?;
+        let received = as_amount(U256::ZERO.wrapping_sub(word(output_offset)))?;
+        let calculate = || {
+            if exact_out {
+                xone_protocol_math::v3::quote_exact_out(pool, &received, zero_for_one)
+            } else {
+                xone_protocol_math::v3::quote_exact_in(pool, &paid, zero_for_one)
+            }
+        };
+        let projection = if let Some(deadline) = control.deadline {
+            xone_protocol_math::work_budget::with_traversal_deadline(deadline, calculate)
+        } else {
+            calculate()
+        };
+        control_check(control, "v3_post_swap_state")?;
+        let Ok(projection) = projection else {
+            return Ok(false);
+        };
+        let Some(state) = projection.next_pool.v3.as_ref() else {
+            return Ok(false);
+        };
+        let mut tick = [if state.tick < 0 { 0xff } else { 0 }; 32];
+        tick[28..].copy_from_slice(&state.tick.to_be_bytes());
+        if projection.consumed_in != paid
+            || projection.amount_out != received
+            || word(64) != amount(&state.sqrt_price_x96)?
+            || word(96) != amount(&state.liquidity)?
+            || data[128..] != tick
+        {
+            return Ok(false);
+        }
+        // Splits can touch a pool again in a later leg.
+        updated.insert(pool_id, projection.next_pool);
+    }
+    Ok(true)
 }
 
 fn check_settlement(
@@ -589,6 +658,55 @@ mod tests {
     use super::*;
     use revm::primitives::{Log, Output, SuccessReason};
     use xone_execution_plan::v3_swap::{BoundSwap, Executor, Hop, Leg};
+
+    #[test]
+    fn verifies_v3_state_after_each_swap_in_both_amount_directions() {
+        let pool: Pool =
+            serde_json::from_str(include_str!("../../../../test/contracts/v3-state.json")).unwrap();
+        let topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
+        let make_step = |pool: &Pool, exact_out| {
+            let specified = Amount(10_000u64.into());
+            let quote = if exact_out {
+                xone_protocol_math::v3::quote_exact_out(pool, &specified, true)
+            } else {
+                xone_protocol_math::v3::quote_exact_in(pool, &specified, true)
+            }
+            .unwrap();
+            let state = quote.next_pool.v3.as_ref().unwrap();
+            let mut data = Vec::new();
+            for word in [
+                amount(&quote.consumed_in).unwrap(),
+                U256::ZERO.wrapping_sub(amount(&quote.amount_out).unwrap()),
+                amount(&state.sqrt_price_x96).unwrap(),
+                amount(&state.liquidity).unwrap(),
+            ] {
+                data.extend(word.to_be_bytes::<32>());
+            }
+            let mut tick = [if state.tick < 0 { 0xff } else { 0 }; 32];
+            tick[28..].copy_from_slice(&state.tick.to_be_bytes());
+            data.extend(tick);
+            let log = Log::new_unchecked(address(&pool.pool_id).unwrap(), vec![topic], data.into());
+            (log, quote.next_pool)
+        };
+        let control = core::ExecutionControl {
+            cancellation: Arc::default(),
+            deadline: None,
+            progress: None,
+        };
+        for exact_out in [false, true] {
+            let (first, after_first) = make_step(&pool, exact_out);
+            let (second, _) = make_step(&after_first, exact_out);
+            let pools = std::slice::from_ref(&pool);
+            assert!(
+                check_v3_projection(pools, &[first.clone(), second], exact_out, &control)
+                    .unwrap()
+            );
+            assert!(
+                !check_v3_projection(pools, &[first.clone(), first], exact_out, &control)
+                    .unwrap()
+            );
+        }
+    }
 
     #[test]
     fn repeated_pool_legs_reconcile_in_order_even_when_wallet_totals_agree() {
