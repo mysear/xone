@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
@@ -94,6 +95,36 @@ func TestNormalServiceStagingCommitsCompleteBlocksInOrder(t *testing.T) {
 	got, ok := s.stores[ch.Key].Current()
 	if !ok || got.Reference.Block.Number != start+5 || got.Reference.JournalSeq != initial.Reference.JournalSeq+5 {
 		t.Fatal("not completely committed", got.Reference)
+	}
+}
+
+func TestStagedBlockOnAnotherBranchCannotPublishBeforeObservedHead(t *testing.T) {
+	s, ch, initial, _ := forkService(t)
+	archive, err := ingest.OpenArchive(filepath.Join(t.TempDir(), "staging"), ingest.ArchiveLimits{
+		MaxBytes: 10 * 1024 * 1024, MaxRecords: 100, MaxRecordBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.rawSources = map[string]*rawRecorder{ch.Key: newRawRecorder(ch.Key, archive)}
+	ch.BlockStageWorkers = 2
+	reader := stageReader{initial: initial, beforeRead: func(context.Context, uint64) error { return nil }}
+	base := initial.Reference.Block
+	first := domain.BlockRef{ChainKey: base.ChainKey, Number: base.Number + 1,
+		Hash: fmt.Sprintf("0x%064x", 9001), ParentHash: base.Hash, TimestampMS: base.TimestampMS}
+	head := domain.BlockRef{ChainKey: base.ChainKey, Number: base.Number + 2,
+		Hash: fmt.Sprintf("0x%064x", 9002), ParentHash: first.Hash, TimestampMS: first.TimestampMS}
+	tail := map[uint64]domain.BlockRef{first.Number: first, head.Number: head}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = s.syncStagedRuntime(ctx, ch, initial, head.Number, reader, nil, tail)
+	if !errors.Is(err, errObservedHeadChanged) {
+		t.Fatal("unrelated staged block was not rejected", err)
+	}
+	got, ready := s.stores[ch.Key].Current()
+	records, err := s.stores[ch.Key].Records(initial.Reference.JournalSeq, 2)
+	if !ready || got.Reference != initial.Reference || err != nil || len(records) != 0 {
+		t.Fatal("a block outside the observed ancestry changed owner state", got.Reference, records, err)
 	}
 }
 

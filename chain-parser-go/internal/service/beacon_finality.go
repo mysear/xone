@@ -71,7 +71,7 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 	var ancestors []domain.BlockRef
 	if head.Number > base.Number {
 		var err error
-		ancestors, err = prefetchBeaconAncestors(ctx, head.Number, head.Number-base.Number-1, read)
+		ancestors, err = prefetchTailHeaders(ctx, head.Number, head.Number-base.Number-1, read)
 		if err != nil {
 			return err
 		}
@@ -110,8 +110,8 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 }
 
 // Fetch independently verified headers concurrently, retaining their requested
-// descending order. Admission still follows the signed head's parent links.
-func prefetchBeaconAncestors(ctx context.Context, head, count uint64, read func(context.Context, string) (domain.BlockRef, error)) ([]domain.BlockRef, error) {
+// descending order so admission can follow the pinned head's parent links.
+func prefetchTailHeaders(ctx context.Context, head, count uint64, read func(context.Context, string) (domain.BlockRef, error)) ([]domain.BlockRef, error) {
 	if count == 0 {
 		return nil, ctx.Err()
 	}

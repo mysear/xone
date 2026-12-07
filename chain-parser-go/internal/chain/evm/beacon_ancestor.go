@@ -26,9 +26,24 @@ func (r BeaconAncestorReader) Header(ctx context.Context, tag string) (domain.Bl
 	if a == nil || a.Client == nil || a.Chain.Key != "evm:1" || a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 || a.Chain.BeaconFinality == nil {
 		return domain.BlockRef{}, errors.New("BEACON_ANCESTRY_PROFILE")
 	}
+	return (TailHeaderReader{Adapter: a}).Header(ctx, tag)
+}
+
+// TailHeaderReader binds ancestry using only verified headers for native
+// profiles. Complete block reads still verify body, receipts and pool state.
+type TailHeaderReader struct{ Adapter *Adapter }
+
+func (r TailHeaderReader) Header(ctx context.Context, tag string) (domain.BlockRef, error) {
+	a := r.Adapter
+	if a == nil || a.Client == nil {
+		return domain.BlockRef{}, errors.New("EVM_TAIL_HEADER_ADAPTER")
+	}
 	height, err := canonicalIndex(tag)
 	if err != nil {
 		return domain.BlockRef{}, err
+	}
+	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
+		return a.Header(ctx, tag)
 	}
 	var raw json.RawMessage
 	if err := a.Client.Call(ctx, "eth_getBlockByNumber", []any{tag, false}, &raw); err != nil {

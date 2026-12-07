@@ -275,7 +275,8 @@ func TestAvalancheBoundedForkRestoresSettledWindows(t *testing.T) {
 					Blocks: []domain.FactBlock{{Block: next}}}
 				return next, current.Pools, facts, nil
 			})
-			updated, err := s.publishAvalancheSettlement(ctx, chain, current, next, reader, nil)
+			updated, err := s.publishAvalancheSettlement(ctx, chain, current, next, reader, nil,
+				map[uint64]domain.BlockRef{next.Number: next})
 			if err != nil || reads != 2 || updated.Reference.Block != next || updated.Reference.JournalSeq != current.Reference.JournalSeq+1 ||
 				updated.Reference.OnlineGeneration != current.Reference.OnlineGeneration {
 				t.Fatal(updated.Reference, reads, err)

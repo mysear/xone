@@ -73,7 +73,7 @@ func stagedDecoderVersion(provider string) string {
 func (s *Service) syncStaged(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader) error {
 	return s.syncStagedRuntime(ctx, ch, current, target, reader, nil, nil)
 }
-func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, selection *RuntimeScopeSelection, observedHead *domain.BlockRef) error {
+func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, selection *RuntimeScopeSelection, tail map[uint64]domain.BlockRef) error {
 	tracker := s.rawSources[ch.Key]
 	if tracker == nil {
 		return errors.New("STAGING_RAW_ARCHIVE_REQUIRED")
@@ -127,6 +127,9 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				if json.Unmarshal(raw, &data) != nil || data.Block.ChainKey != ch.Key || data.Block.Number != fetched.Height || data.Block.Hash != fetched.Hash || data.Block.ParentHash != fetched.ParentHash {
 					return errors.New("STAGING_IDENTITY")
 				}
+				if expected, pinned := tail[fetched.Height]; pinned && data.Block != expected {
+					return errObservedHeadChanged
+				}
 				candidate := base
 				candidate.Reference.Block = data.Block
 				candidate.Pools = data.Pools
@@ -146,9 +149,6 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				}
 				if !data.Block.Extends(actual.Reference.Block) {
 					return errors.New("INGEST_BLOCK_CONTINUITY")
-				}
-				if observedHead != nil && block.Height == target && data.Block != *observedHead {
-					return errObservedHeadChanged
 				}
 				next := current
 				next.Reference.Block = data.Block

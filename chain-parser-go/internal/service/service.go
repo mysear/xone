@@ -761,11 +761,18 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, cause)
 	}
 	settlement := ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && tag == "finalized"
+	tail := map[uint64]domain.BlockRef{head.Number: head}
+	if beaconView == nil && parliaView == nil {
+		tail, err = s.readObservedTail(ctx, ch, a, published, head)
+		if err != nil {
+			return recoverRead(err)
+		}
+	}
 	if settlement || s.rawSources[ch.Key] != nil {
 		if settlement {
-			err = s.syncAvalancheSettlement(ctx, ch, current, head, a, selection)
+			err = s.syncAvalancheSettlement(ctx, ch, current, head, a, selection, tail)
 		} else {
-			err = s.syncStagedRuntime(ctx, ch, current, head.Number, a, selection, &head)
+			err = s.syncStagedRuntime(ctx, ch, current, head.Number, a, selection, tail)
 		}
 		if err != nil {
 			applied, ok := store.Current()
@@ -779,7 +786,8 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		}
 		return nil
 	}
-	for h := current.Reference.Block.Number + 1; h <= head.Number; h++ {
+	for current.Reference.Block.Number < head.Number {
+		h := current.Reference.Block.Number + 1
 		block, pools, facts, e := readCompleteWithLease(ctx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
 		if e != nil {
 			return recoverRead(e)
@@ -793,7 +801,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if !block.Extends(current.Reference.Block) {
 			return recoverRead(errors.New("INGEST_BLOCK_CONTINUITY"))
 		}
-		if h == head.Number && block != head {
+		if expected, pinned := tail[h]; pinned && block != expected {
 			return recoverRead(errObservedHeadChanged)
 		}
 		next := current
