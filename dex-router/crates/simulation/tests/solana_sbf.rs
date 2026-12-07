@@ -19,6 +19,94 @@ fn reseal(value: &mut Value) {
     value.as_object_mut().unwrap().remove("preparationHash");
     value["preparationHash"] = hash(value).unwrap().into();
 }
+
+#[tokio::test]
+async fn cpmm_sbf_matches_the_complete_observation_from_the_frozen_bank() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::{Digest, Sha256};
+    use xone_domain::raydium;
+
+    let mut configuration: RuntimeManifest =
+        serde_json::from_slice(&std::fs::read(manifest("raydium")).unwrap()).unwrap();
+    let mut bank: Value =
+        serde_json::from_slice(&std::fs::read(&configuration.banks[0].path).unwrap()).unwrap();
+    let address = raydium::observation_address(bank["pool"]["pool_id"].as_str().unwrap()).unwrap();
+    let before = STANDARD
+        .decode(bank["accounts"][&address]["data"][0].as_str().unwrap())
+        .unwrap();
+    let u64_at = |data: &[u8], offset: usize| {
+        u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+    };
+    let u128_at = |data: &[u8], offset: usize| {
+        u128::from_le_bytes(data[offset..offset + 16].try_into().unwrap())
+    };
+    let entries = before[43..4043]
+        .chunks_exact(40)
+        .map(|entry| {
+            json!({
+                "block_timestamp": u64_at(entry, 0),
+                "cumulative_token_0_price_x32": u128_at(entry, 8).to_string(),
+                "cumulative_token_1_price_x32": u128_at(entry, 24).to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let observation = &mut bank["pool"]["raydium_cpmm"]["observation"];
+    *observation = json!({
+        "initialized": before[8] == 1, "index": u16::from_le_bytes(before[9..11].try_into().unwrap()),
+        "last_update_timestamp": u64_at(&before, 4043), "entries": entries,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let bank_path = directory.path().join("bank.json");
+    let manifest_path = directory.path().join("manifest.json");
+    configuration.banks[0].path = bank_path.to_string_lossy().into_owned();
+    let load_bank = |configuration: &mut RuntimeManifest, bank: &Value| {
+        let bytes = serde_json::to_vec(bank).unwrap();
+        configuration.banks[0].sha256 = format!("{:x}", Sha256::digest(&bytes));
+        std::fs::write(&bank_path, bytes).unwrap();
+        std::fs::write(&manifest_path, serde_json::to_vec(configuration).unwrap()).unwrap();
+        Engine::load(&manifest_path).unwrap()
+    };
+    let engine = load_bank(&mut configuration, &bank);
+    let pool: Pool = serde_json::from_value(bank["pool"].clone()).unwrap();
+    let caller = bank["caller"].as_str().unwrap();
+    let recipient = bank["recipient"].as_str().unwrap();
+    let mut prepared = preparation("raydium");
+    // The 1249-second gap rotates row 17 to 18, with Q32 prices from the
+    // pre-swap net vault reserves in the pinned creator Bank.
+    prepared["expectedCpmmObservationAccounts"] = json!([{
+        "address": address, "owner": raydium::PROGRAM_ID, "lamports": "29252880",
+        "dataSha256": "00a8b205d1b1be48f63ed3d7c8118eac98be162f991854ed1f14dc9c17ca60fa",
+    }]);
+    reseal(&mut prepared);
+    let actual = engine
+        .simulate(&pool, caller, recipient, &pool.token0, &pool.token1, &prepared)
+        .await
+        .unwrap();
+    assert_eq!(
+        actual["cpmmObservationAccounts"],
+        prepared["expectedCpmmObservationAccounts"]
+    );
+
+    let mut bad = prepared.clone();
+    bad["expectedCpmmObservationAccounts"][0]["dataSha256"] = "0".repeat(64).into();
+    reseal(&mut bad);
+    let error = engine
+        .simulate(&pool, caller, recipient, &pool.token0, &pool.token1, &bad)
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, "SBF_CPMM_OBSERVATION_POST_STATE");
+
+    let mut wrong_before = bank.clone();
+    wrong_before["pool"]["raydium_cpmm"]["observation"]["entries"][76]["block_timestamp"] =
+        u64_at(&before, 43 + 76 * 40).wrapping_add(1).into();
+    let engine = load_bank(&mut configuration, &wrong_before);
+    let pool: Pool = serde_json::from_value(wrong_before["pool"].clone()).unwrap();
+    let error = engine
+        .simulate(&pool, caller, recipient, &pool.token0, &pool.token1, &prepared)
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, "SBF_CPMM_OBSERVATION_PRE_STATE");
+}
 #[tokio::test]
 async fn isolated_sbf_executes_actual_unsigned_wire_and_enforces_real_compute_limit() {
     for name in ["meteora", "token2022", "raydium"] {

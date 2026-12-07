@@ -14,6 +14,7 @@ pub(super) struct AtomicLeg {
     input_transfer_fee: u64,
     output_transfer_fee: u64,
     orca_two_hop: Option<OrcaTwoHopLeg>,
+    cpmm_observation_digest: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -429,6 +430,7 @@ impl SolanaRouteQuote {
                         }
                         _ => (0, 0),
                     };
+                let cpmm_observation_digest = raydium::observation_digest(&next)?;
                 pools.insert(leg.pool.pool_id.as_str(), next);
                 let mut context = ctx.clone();
                 context.sell_token.clone_from(sell);
@@ -442,6 +444,7 @@ impl SolanaRouteQuote {
                     input_transfer_fee,
                     output_transfer_fee,
                     orca_two_hop,
+                    cpmm_observation_digest,
                     quote: SolanaQuote {
                         context,
                         pool: leg.pool.clone(),
@@ -732,6 +735,7 @@ pub(super) async fn resolve(
     let mut instructions = Vec::with_capacity(legs.len());
     let mut rows = Vec::with_capacity(legs.len());
     let mut checked_pools = BTreeSet::new();
+    let mut cpmm_observations = BTreeMap::new();
     let mut creations = RouteAtaFunding::default();
     let mut destination_transfer_fee = 0u64;
     let mut withheld_by_address = BTreeMap::new();
@@ -743,6 +747,15 @@ pub(super) async fn resolve(
         let native_output = step.orca_two_hop == Some(OrcaTwoHopLeg::First);
         if checked_pools.insert(&leg.pool.pool_id) {
             acc.verify_bank(step, &bank, slot)?;
+        }
+        if let LegAccounts::Cpmm(cpmm) = acc {
+            if let Some(digest) = &step.cpmm_observation_digest {
+                // A split may revisit the same pool. Commit the final replay state for its PDA.
+                cpmm_observations.insert(
+                    &cpmm.observation,
+                    raydium::observation_witness(&bank, &cpmm.observation, digest)?,
+                );
+            }
         }
         let balance = route_token_balance(
             &bank,
@@ -922,6 +935,10 @@ pub(super) async fn resolve(
         .ok_or_else(bad)?
         .append(settlement.as_object_mut().ok_or_else(bad)?);
     result["routeAtaCreations"] = json!(ata_creations);
+    if !cpmm_observations.is_empty() {
+        result["expectedCpmmObservationAccounts"] =
+            Value::Array(cpmm_observations.into_values().collect());
+    }
     if needs_compute_budget {
         result["computeUnitLimit"] = orca::COMPUTE_LIMIT.into();
     }
@@ -1391,6 +1408,22 @@ mod tests {
         let atoms = |n: Amount| u64::try_from(n.0).unwrap();
         for exact_out in [false, true] {
             let mut route = route(exact_out);
+            for leg in &mut route.legs {
+                let state = leg.pool.raydium_cpmm.as_mut().unwrap();
+                state.observation = Some(cpmm::RaydiumCPMMObservationState {
+                    initialized: false,
+                    index: 0,
+                    last_update_timestamp: 0,
+                    entries: vec![
+                        cpmm::RaydiumCPMMObservation {
+                            block_timestamp: 0,
+                            cumulative_token_0_price_x32: Amount::zero(),
+                            cumulative_token_1_price_x32: Amount::zero(),
+                        };
+                        cpmm::CPMM_OBSERVATION_COUNT
+                    ],
+                });
+            }
             let first = &route.legs[0];
             let last = &route.legs[1];
             let mut other = last.pool.clone();
@@ -1486,6 +1519,15 @@ mod tests {
             };
             assert_eq!(limits.iter().sum::<u64>(), route.limit);
             assert_eq!(legs[0].quote.pool, legs[2].quote.pool);
+            assert!(legs[2].cpmm_observation_digest.is_some());
+            assert_eq!(
+                legs[2].cpmm_observation_digest,
+                legs[0].cpmm_observation_digest
+            );
+            assert_ne!(
+                legs[2].cpmm_observation_digest,
+                raydium::observation_digest(&legs[2].quote.pool).unwrap()
+            );
             let request = SolanaRequest::default();
             let instructions = legs
                 .iter()

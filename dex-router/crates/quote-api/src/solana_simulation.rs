@@ -609,6 +609,9 @@ pub(super) async fn candidate_execution(
     )?;
     evidence["actualInput"] = replay["actualInput"].clone();
     evidence["actualOutput"] = replay["actualOutput"].clone();
+    if let Some(accounts) = replay.get("cpmmObservationAccounts") {
+        evidence["cpmmObservationAccounts"] = accounts.clone();
+    }
     evidence["feeAtoms"] = economics["networkFeeNative"].clone();
     evidence["retainedRentNative"] = economics["retainedRentDepositNative"].clone();
     if !p.route.is_empty() {

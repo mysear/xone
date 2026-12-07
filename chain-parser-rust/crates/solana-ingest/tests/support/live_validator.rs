@@ -735,7 +735,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             "max_stream_bytes":33554432, "max_stream_slots":128, "max_stream_updates":65536,
             "max_manifest_bytes":4194304, "max_catalog_pools":16,
             "manifest_directory":manifests, "catalog_file":catalog_file,
-            "require_native_transaction_witness":true,
+            "require_native_receipt_witness":true,
         }))
         .unwrap(),
     );
@@ -1101,7 +1101,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         let proof = manifests_by_block
             .remove(&(slot, blockhash.into()))
             .expect("replay bank is missing a native manifest");
-        assert_eq!(proof.version, 3);
+        assert_eq!(proof.version, 4);
         assert_eq!(proof.source_id, evidence.source_id);
         assert_eq!(proof.chain_key, chain.key);
         assert_eq!(proof.genesis_hash, chain.genesis_hash);
@@ -1117,31 +1117,48 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         }
         previous_bank = Some(proof.bank.anchor());
         let block = rpc.call(&rpc_url, "getBlock", json!([slot, {
-            "commitment":"finalized", "transactionDetails":"signatures",
+            "commitment":"finalized", "transactionDetails":"full", "encoding":"json",
             "maxSupportedTransactionVersion":1, "rewards":false,
         }])).await.unwrap();
         assert_eq!(block["blockhash"], blockhash);
         assert_eq!(block["parentSlot"], proof.parent.slot);
         assert_eq!(block["previousBlockhash"], proof.parent.blockhash);
-        let signatures = block["signatures"].as_array().unwrap();
+        let transactions = block["transactions"].as_array().unwrap();
         let native = proof
             .native_transactions
             .as_ref()
             .expect("missing frozen Bank transactions");
-        assert_eq!(native.transaction_count, signatures.len() as u64);
-        let ordered = signatures.iter().map(|signature| {
+        assert_eq!(native.transaction_count, transactions.len() as u64);
+        let ordered = transactions.iter().map(|transaction| {
             let mut bytes = [0; 64];
-            let count = bs58::decode(signature.as_str().unwrap())
+            let count = bs58::decode(transaction["transaction"]["signatures"][0].as_str().unwrap())
                 .onto(&mut bytes[..])
                 .unwrap();
             assert_eq!(count, bytes.len());
-            bytes
-        });
+            let metadata = &transaction["meta"];
+            let error = metadata.get("err").unwrap();
+            let receipt = xone_bank_source::receipt_core_digest(
+                metadata["fee"].as_u64().unwrap(),
+                metadata["computeUnitsConsumed"].as_u64().unwrap(),
+                metadata["costUnits"].as_u64(),
+                (!error.is_null()).then_some(error),
+                &serde_json::from_value::<Vec<u64>>(metadata["preBalances"].clone()).unwrap(),
+                &serde_json::from_value::<Vec<u64>>(metadata["postBalances"].clone()).unwrap(),
+            );
+            (bytes, receipt)
+        }).collect::<Vec<_>>();
         assert_eq!(
             native.ordered_signatures_sha256,
             xone_bank_source::ordered_transaction_digest(
-                slot, proof.bank.bank_id, blockhash, native.transaction_count, ordered,
+                slot, proof.bank.bank_id, blockhash, native.transaction_count,
+                ordered.iter().map(|(signature, _)| *signature),
             )
+        );
+        assert_eq!(
+            native.ordered_receipts_sha256.as_deref(),
+            Some(xone_bank_source::ordered_receipt_digest(
+                slot, proof.bank.bank_id, blockhash, native.transaction_count, ordered,
+            ).as_str())
         );
         let parent = proof
             .parent_accounts

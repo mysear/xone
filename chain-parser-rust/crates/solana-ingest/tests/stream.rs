@@ -157,20 +157,31 @@ fn out_of_order_versions_counts_and_explicit_barrier_commit() {
     assert_eq!(a.tip(), Some(&bank(11)));
 }
 #[test]
-fn native_transaction_witness_rejects_count_and_order_conflicts() {
-    use xone_bank_source::{ordered_transaction_digest, NativeTransactionWitness};
+fn native_transaction_witness_rejects_count_order_and_receipt_conflicts() {
+    use xone_bank_source::{
+        ordered_receipt_digest, ordered_transaction_digest, receipt_core_digest,
+        NativeTransactionWitness,
+    };
 
-    let first = tx(11);
+    let mut first = tx(11);
+    first.fee_lamports = 2;
+    first.compute_units_consumed = Some(8);
+    first.meta = vec![0x10, 2, 0x18, 9, 0x20, 7, 0x80, 0x01, 8];
     let mut second = first.clone();
     second.index = 1;
     second.signature = [42; 64];
     let ordered = [first.signature, second.signature];
-    for (count, signatures, expected) in [
-        (2, ordered, None),
-        (1, ordered, Some("STREAM_NATIVE_TRANSACTION_COUNT")),
+    let receipt = receipt_core_digest(2, 8, None, None, &[9], &[7]);
+    let wrong_receipt = receipt_core_digest(2, 8, None, None, &[10], &[7]);
+    for (count, signatures, receipt_rows, expected) in [
+        (2, ordered, None, None),
+        (2, ordered, Some([receipt, receipt]), None),
+        (2, ordered, Some([receipt, wrong_receipt]), Some("STREAM_NATIVE_RECEIPT_DIGEST")),
+        (1, ordered, None, Some("STREAM_NATIVE_TRANSACTION_COUNT")),
         (
             2,
             [ordered[1], ordered[0]],
+            None,
             Some("STREAM_NATIVE_TRANSACTION_DIGEST"),
         ),
     ] {
@@ -194,6 +205,10 @@ fn native_transaction_witness_rejects_count_and_order_conflicts() {
                 count,
                 signatures,
             ),
+            ordered_receipts_sha256: receipt_rows.map(|rows| ordered_receipt_digest(
+                metadata.bank.slot, metadata.bank.bank_id, &metadata.blockhash,
+                count, signatures.into_iter().zip(rows),
+            )),
         });
         for (index, event) in [
             YellowstoneEvent::AccountsComplete(completion),

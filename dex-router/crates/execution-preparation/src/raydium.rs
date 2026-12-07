@@ -1,6 +1,12 @@
 //! Pinned CP-Swap classic SPL with explicit account creation and WSOL funding.
 use super::*;
 use xone_domain::raydium as r;
+
+const OBSERVATION_HEADER: usize = 43;
+const OBSERVATION_ENTRY: usize = 40;
+const OBSERVATION_TRAILER: usize = OBSERVATION_HEADER + r::CPMM_OBSERVATION_COUNT * OBSERVATION_ENTRY;
+const OBSERVATION_SIZE: usize = OBSERVATION_TRAILER + 32;
+
 fn owned<'a>(
     bank: &'a BTreeMap<String, Option<Account>>,
     key: &str,
@@ -196,7 +202,7 @@ pub(super) fn verify_leg_bank(
     {
         return Err(err("QUOTE_CLOCK_CHANGED"));
     }
-    let obs = owned(bank, observation, r::PROGRAM_ID, 4075)?;
+    let obs = owned(bank, observation, r::PROGRAM_ID, OBSERVATION_SIZE)?;
     verify_observation(obs, &p.pool_id, &p.protocol, state.observation.as_ref())?;
     for (i, (mint, vault, balance, decimals)) in [
         (
@@ -237,9 +243,6 @@ fn verify_observation(
     protocol: &str,
     expected: Option<&r::RaydiumCPMMObservationState>,
 ) -> Result<()> {
-    const HEADER: usize = 43;
-    const ENTRY: usize = 40;
-    const TRAILER: usize = HEADER + r::CPMM_OBSERVATION_COUNT * ENTRY;
     let index = m::u16_at(data, 9);
     if data[..8] != m::discriminator("ObservationState")
         || data[8] > 1
@@ -248,31 +251,64 @@ fn verify_observation(
     {
         return Err(bad());
     }
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let legacy = protocol == r::LEGACY_PROFILE;
-    let padding_offset = if legacy { TRAILER } else { TRAILER + 8 };
-    if (data[8] == 1) != expected.initialized
-        || u32::from(index) != expected.index
-        || m::u64_at(data, TRAILER) != expected.last_update_timestamp
-        || data[padding_offset..].iter().any(|byte| *byte != 0)
-        || expected.entries.len() != r::CPMM_OBSERVATION_COUNT
-    {
-        return Err(err("QUOTE_STATE_CHANGED"));
-    }
-    for (raw, entry) in data[HEADER..TRAILER]
-        .chunks_exact(ENTRY)
-        .zip(&expected.entries)
-    {
-        if m::u64_at(raw, 0) != entry.block_timestamp
-            || u128::try_from(&entry.cumulative_token_0_price_x32.0).ok() != Some(m::u128_at(raw, 8))
-            || u128::try_from(&entry.cumulative_token_1_price_x32.0).ok() != Some(m::u128_at(raw, 24))
-        {
+    if let Some(expected) = expected {
+        if data != observation_bytes(pool, protocol, expected)?.as_slice() {
             return Err(err("QUOTE_STATE_CHANGED"));
         }
     }
     Ok(())
+}
+
+fn observation_bytes(
+    pool: &str,
+    protocol: &str,
+    state: &r::RaydiumCPMMObservationState,
+) -> Result<[u8; OBSERVATION_SIZE]> {
+    if state.entries.len() != r::CPMM_OBSERVATION_COUNT
+        || state.index as usize >= r::CPMM_OBSERVATION_COUNT
+        || (protocol == r::LEGACY_PROFILE && state.last_update_timestamp != 0)
+    {
+        return Err(bad());
+    }
+    let mut data = [0u8; OBSERVATION_SIZE];
+    data[..8].copy_from_slice(&m::discriminator("ObservationState"));
+    data[8] = u8::from(state.initialized);
+    data[9..11].copy_from_slice(&(state.index as u16).to_le_bytes());
+    data[11..OBSERVATION_HEADER].copy_from_slice(&m::pubkey(pool)?);
+    data[OBSERVATION_TRAILER..OBSERVATION_TRAILER + 8]
+        .copy_from_slice(&state.last_update_timestamp.to_le_bytes());
+    for (bytes, entry) in data[OBSERVATION_HEADER..OBSERVATION_TRAILER]
+        .chunks_exact_mut(OBSERVATION_ENTRY)
+        .zip(&state.entries)
+    {
+        let amount = |value: &Amount| u128::try_from(&value.0).map_err(|_| bad());
+        bytes[..8].copy_from_slice(&entry.block_timestamp.to_le_bytes());
+        bytes[8..24].copy_from_slice(&amount(&entry.cumulative_token_0_price_x32)?.to_le_bytes());
+        bytes[24..].copy_from_slice(&amount(&entry.cumulative_token_1_price_x32)?.to_le_bytes());
+    }
+    Ok(data)
+}
+
+pub(super) fn observation_digest(pool: &Pool) -> Result<Option<String>> {
+    pool.raydium_cpmm
+        .as_ref()
+        .and_then(|state| state.observation.as_ref())
+        .map(|observation| {
+            let bytes = observation_bytes(&pool.pool_id, &pool.protocol, observation)?;
+            Ok(format!("{:x}", Sha256::digest(bytes)))
+        })
+        .transpose()
+}
+
+pub(super) fn observation_witness(
+    bank: &BTreeMap<String, Option<Account>>,
+    address: &str,
+    digest: &str,
+) -> Result<Value> {
+    Ok(json!({
+        "address": address, "owner": r::PROGRAM_ID,
+        "lamports": get(bank, address)?.lamports.to_string(), "dataSha256": digest,
+    }))
 }
 
 #[cfg(test)]
@@ -374,7 +410,12 @@ pub(super) fn swap_instruction(s: &SolanaQuote, leg: &LegAccounts) -> Result<Ins
     })
 }
 
-pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
+pub(super) async fn resolve(
+    rpc: &Rpc,
+    s: &SolanaQuote,
+    request: SolanaRequest,
+    next_pool: Option<&Pool>,
+) -> Result<Value> {
     let using_funding = request.create_destination_ata
         || request.wrap_source_sol
         || request.refund_wrapped_source
@@ -422,6 +463,15 @@ pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) 
         return Ok(funding.result);
     }
     let mut result = funding.result;
+    if s.pool
+        .raydium_cpmm
+        .as_ref()
+        .is_some_and(|state| state.observation.is_some())
+    {
+        let digest = observation_digest(next_pool.ok_or_else(bad)?)?.ok_or_else(bad)?;
+        result["expectedCpmmObservationAccounts"] =
+            json!([observation_witness(&bank, &leg.observation, &digest)?]);
+    }
     let wire = unsigned_packet(&message)?;
     result["ready"] = true.into();
     result["recentBlockhash"] = blockhash.into();

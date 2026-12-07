@@ -155,6 +155,7 @@ fn native_transactions_bind_order_fork_and_frozen_count() {
             2,
             [[7; 64], [8; 64]],
         ),
+        ordered_receipts_sha256: None,
     };
     assert_eq!(manifest.native_transactions.as_ref(), Some(&expected));
     assert_ne!(

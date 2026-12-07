@@ -87,6 +87,109 @@ fn lfj_graph_updates_directions_as_output_liquidity_appears_and_disappears() {
 }
 
 #[test]
+fn lfj_capacity_recovers_shards_smaller_than_the_grid_in_both_quote_modes() {
+    use xone_domain::lfj::{set_field, LfjBin};
+    use xone_protocol_math::{exact_out::quote_exact_out, quote_exact_in};
+
+    let fixture = data();
+    let mut pool: Pool = serde_json::from_value(fixture["cases"][0]["pool"].clone()).unwrap();
+    pool.chain_key = "evm:43114".into();
+    let active = 1u32 << 23;
+    let capacity: Amount = "75".parse().unwrap();
+    let order: Amount = "200".parse().unwrap();
+    let half: Amount = "100".parse().unwrap();
+    let neighbor_reserve: Amount = "200".parse().unwrap();
+    let budget = Budget {
+        max_hops: 1,
+        max_candidates: 4,
+        max_expansions: 24,
+        split_parts: 2,
+    };
+
+    for (next_bins, expected_error) in [(false, "LFJ_OUT_OF_LIQUIDITY"), (true, "LFJ_MAX_STEPS")] {
+        let state = pool.lfj.as_mut().unwrap();
+        state.parameters = Amount::zero();
+        set_field(&mut state.parameters, 232, 24, u64::from(active));
+        state.oracle_samples.clear();
+        state.protocol_fees0 = Amount::zero();
+        state.protocol_fees1 = Amount::zero();
+        state.max_steps = 1;
+        state.bins = vec![LfjBin {
+            id: active,
+            reserve0: capacity.clone(),
+            reserve1: capacity.clone(),
+            total_shares: capacity.clone(),
+        }];
+        state.raw_reserve0 = capacity.clone();
+        state.raw_reserve1 = capacity.clone();
+        if next_bins {
+            state.bins.insert(
+                0,
+                LfjBin {
+                    id: active - 1,
+                    reserve0: Amount::zero(),
+                    reserve1: neighbor_reserve.clone(),
+                    total_shares: neighbor_reserve.clone(),
+                },
+            );
+            state.bins.push(LfjBin {
+                id: active + 1,
+                reserve0: neighbor_reserve.clone(),
+                reserve1: Amount::zero(),
+                total_shares: neighbor_reserve.clone(),
+            });
+            state.raw_reserve0.0 += &neighbor_reserve.0;
+            state.raw_reserve1.0 += &neighbor_reserve.0;
+        }
+
+        let pools = std::slice::from_ref(&pool);
+        let graph = Graph::build(pools).unwrap();
+        for (zero, sell, buy) in [
+            (true, &pool.token0, &pool.token1),
+            (false, &pool.token1, &pool.token0),
+        ] {
+            for amount in [&order, &half] {
+                assert_eq!(
+                    quote_exact_in(&pool, amount, zero).unwrap_err().0,
+                    expected_error
+                );
+                assert_eq!(
+                    quote_exact_out(&pool, amount, zero).unwrap_err().0,
+                    expected_error
+                );
+            }
+
+            let exact_in = xone_routing::search(&graph, pools, sell, buy, &order, budget).unwrap();
+            let shard = &exact_in.candidates[0];
+            let settled = quote_exact_in(&pool, &shard.amount_in, zero).unwrap();
+            assert_eq!(shard.amount_in, capacity);
+            assert_eq!(shard.amount_out, settled.amount_out);
+            assert_eq!(settled.remaining_in, Amount::zero());
+
+            let exact_out = xone_routing::exact_out::search(
+                &graph,
+                pools,
+                sell,
+                buy,
+                &order,
+                budget,
+                SearchExecution {
+                    max_pools_per_hop: None,
+                    control: None,
+                    funds: None,
+                },
+            )
+            .unwrap();
+            let shard = &exact_out.candidates[0];
+            let settled = quote_exact_out(&pool, shard.output_target(), zero).unwrap();
+            assert_eq!(shard.output_target(), &capacity);
+            assert_eq!(shard.amount_in, settled.amount_in);
+            assert_eq!(shard.amount_out, settled.amount_out);
+        }
+    }
+}
+
+#[test]
 fn avalanche_lfj_and_v3_estimates_account_for_surplus_in_both_directions() {
     let f = data();
     let sample = f["cases"]

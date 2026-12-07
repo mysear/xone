@@ -456,7 +456,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V35";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V36";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -1301,6 +1301,8 @@ fn capacity_limited(error: &xone_domain::Error) -> bool {
             | "SINGLETON_PRICE_LIMIT_REACHED"
             | "SINGLETON_INPUT_INT256_RANGE"
             | "SINGLETON_OUTPUT_INT256_RANGE"
+            | "LFJ_OUT_OF_LIQUIDITY"
+            | "LFJ_MAX_STEPS"
             | "INFINITY_BIN_OUT_OF_LIQUIDITY"
             | "INFINITY_BIN_PARTIAL_FILL"
             | "INFINITY_BIN_STEP_BUDGET"
@@ -2739,8 +2741,6 @@ fn search_candidates_inner(
                                     "SLIPSTREAM_RAW_BALANCE",
                                     "SLIPSTREAM_FEE_GROWTH_OVERFLOW",
                                     "SLIPSTREAM_REWARD_GROWTH_OVERFLOW",
-                                    "LFJ_OUT_OF_LIQUIDITY",
-                                    "LFJ_MAX_STEPS",
                                     "LFJ_UINT128_OVERFLOW",
                                     "LFJ_INPUT_UINT128",
                                     "LFJ_PRICE_RANGE",

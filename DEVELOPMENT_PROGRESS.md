@@ -8055,6 +8055,12 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 冻结 Bank 清单 v4 在有序主签名外，绑定每笔交易的执行错误、手续费、计算单位、可选成本单位及前后 lamport 余额。Agave 在把状态批次交给 Yellowstone 之前取值。实时提交与归档重放共用校验，`require_native_receipt_witness` 可要求实时来源采用 v4。独立 finalized RPC 验收为含 v4 摘要的归档自动取得完整交易并重算两个摘要。原始 Agave 输入哈希、补丁应用、Python 语法和静态检查通过。Rust 与 Go 最终编译检查受宿主工具加载阻塞。日志、CPI 和 SPL 余额的原生承诺及功能验收仍待完成。 [Agave 采集](chain-parser-rust/crates/bank-source/agave-4.3.0/native-observer.patch) · [实时和离线校验](chain-parser-rust/crates/solana-ingest/src/stream.rs)
+
+- Raydium CPMM Creator 的独立 SBF 执行按报价和固定 Bank 核对 Observation 前态，再逐字节核对实际执行后账户摘要。多腿复用同一池时，以 Router 按执行顺序复算的最后一次状态为准。独立原厂辅助程序保留完整 64 位 Clock 时间。待统一执行功能回归和原程序差分。 [执行准备](dex-router/crates/execution-preparation/src/raydium_route.rs) · [SBF 对账](dex-router/crates/simulation/workers/solana_sbf.py)
+
+- Avalanche LFJ v2.1 的流动性耗尽和步数上限共同进入双向容量细化。ExactIn、ExactOut 即使在整单与半额都无法成交时，仍可在原有预算内发现网格以下的分片。新增两种边界和两种方向的离网格回归，报价策略更新为 `/182`，功能测试待统一执行。 [容量识别](dex-router/crates/routing/src/lib.rs) · [分片回归](dex-router/crates/routing/tests/lfj_exact_out.rs)
+
 - Raydium CPMM legacy 与 creator 接入同一 Bank 的 Observation 账户，核对 PDA、属主、布局及所属池，保存 100 槽及累计价格。两版 ExactIn、ExactOut 和连续报价按交易前净储备及固定 Bank Clock 推进 Oracle。Legacy 每 15 秒轮转，creator 在同槽内也推进累计。执行准备逐项核对报价快照与 Bank 的 Observation。新目录可以逐池启用 `raydium_cpmm.capture_observation`，旧目录和快照保留原有账户范围与读法。报价策略更新为 `/181`。Protobuf 一致性和静态检查通过。基础 Parser 改动已编译，最终 Parser 与 Router 编译检查受本机进程加载阻塞。新状态的原程序成交差分留待统一执行。 [固定 Bank 解析](chain-parser-rust/crates/solana-ingest/src/raydium.rs) · [报价后状态](dex-router/crates/protocol-math/src/raydium.rs)
 
 - Aerodrome V2 与 Velodrome V2 可以启用 `op_stack_v2_raw_balances`，由 Go 在同一块哈希读取两币 `balanceOf(pool)`，并把实际余额与 Sync 储备分别写入共享 Protobuf。Rust ExactIn 按原 Router 的储备报价选择输出，再按 Pair 的两侧实际进账和逐侧取整费用复算储备。免钱包 ExactOut 按原不变量求最小正输入。后续报价腿复用成交后的余额与储备，实际输出容量不足时可继续探测分片。旧快照和原始窗口沿用原有字段。实际余额为同块 RPC 观测，原生池储备证明保持独立。报价策略更新为 `/180`，原厂成交差分及功能测试待统一执行。 [余额采集](chain-parser-go/internal/chain/evm/op_stack_v2_state.go) · [报价结算](dex-router/crates/protocol-math/src/aerodrome.rs)

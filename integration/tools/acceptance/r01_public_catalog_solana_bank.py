@@ -425,6 +425,65 @@ def archive_signature_params(slot, transaction_metadata=False):
                    'commitment': 'finalized', 'maxSupportedTransactionVersion': 1}]
 
 
+def native_receipt_witness(report):
+    evidence = report.get('bank_evidence') if isinstance(report, dict) else None
+    selected = evidence.get('selected') if isinstance(evidence, dict) else None
+    witness = selected.get('native_transactions') if isinstance(selected, dict) else None
+    if witness is None:
+        return None
+    require(isinstance(witness, dict), 'historical-bank-native-transaction-witness')
+    receipt_digest = witness.get('ordered_receipts_sha256')
+    if receipt_digest is None:
+        return None
+    require(isinstance(receipt_digest, str) and len(receipt_digest) == 64
+            and all(char in '0123456789abcdef' for char in receipt_digest),
+            'historical-bank-native-receipt-witness')
+    return witness
+
+
+def native_witness_u64(value):
+    require(type(value) is int and 0 <= value < (1 << 64), 'historical-bank-native-receipt-metadata')
+    return value.to_bytes(8, 'big')
+
+
+def rpc_native_receipt_digest(meta):
+    checksum = hashlib.sha256(b'xone/solana/native-receipt-core-v1\0')
+    checksum.update(native_witness_u64(meta.get('fee')))
+    checksum.update(native_witness_u64(meta.get('computeUnitsConsumed')))
+    cost = meta.get('costUnits')
+    checksum.update(bytes([cost is not None]))
+    if cost is not None:
+        checksum.update(native_witness_u64(cost))
+    error = meta['err']
+    status = b''
+    if error is not None:
+        try:
+            status = json.dumps(error, sort_keys=True, ensure_ascii=True, separators=(',', ':'),
+                                allow_nan=False).encode('ascii')
+        except ValueError as exc:
+            raise VerificationError('historical-bank-native-receipt-status') from exc
+    checksum.update(native_witness_u64(len(status)))
+    checksum.update(status)
+    pre, post = meta.get('preBalances'), meta.get('postBalances')
+    require(isinstance(pre, list) and isinstance(post, list) and len(pre) == len(post) <= 256,
+            'historical-bank-native-receipt-metadata')
+    for balances in (pre, post):
+        checksum.update(native_witness_u64(len(balances)))
+        for balance in balances:
+            checksum.update(native_witness_u64(balance))
+    return checksum.digest()
+
+
+def frozen_bank_transaction_hasher(domain, slot, bank_id, blockhash, count):
+    checksum = hashlib.sha256(domain)
+    raw_hash = blockhash.encode('utf-8')
+    for value in (slot, bank_id, len(raw_hash)):
+        checksum.update(native_witness_u64(value))
+    checksum.update(raw_hash)
+    checksum.update(native_witness_u64(count))
+    return checksum
+
+
 def rpc_transaction_projection_sha256(signed, meta, version):
     checksum = hashlib.sha256(b'XONE-SOLANA-TRANSACTION-PROJECTION-V5\0')
     label = 'historical-bank-witness-transaction-projection'
@@ -590,6 +649,8 @@ def owner_bank_at_pin(report, checksum, chain, slot, blockhash):
 def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis_record, block_record,
                                  *, transaction_metadata=False):
     evidence, selected, ref = owner_bank_at_pin(report, checksum, chain, slot, blockhash)
+    native_witness = native_receipt_witness(report)
+    transaction_metadata = transaction_metadata or native_witness is not None
     for record, method, expected in [(genesis_record, 'getGenesisHash', []),
                                      (block_record, 'getBlock', archive_signature_params(slot, transaction_metadata))]:
         verify_rpc_record(record)
@@ -608,6 +669,15 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
                 'historical-bank-witness-block-height')
     transactions = selected['transactions']
     signatures = [transaction['signature'] for transaction in transactions]
+    if native_witness is not None:
+        require(type(native_witness.get('transaction_count')) is int
+                and native_witness['transaction_count'] == len(transactions),
+                'historical-bank-native-transaction-count')
+        bank_id = selected['bank'].get('bank_id')
+        native_signatures = frozen_bank_transaction_hasher(
+            b'xone/solana/frozen-bank-transactions-v1\0', slot, bank_id, blockhash, len(transactions))
+        native_receipts = frozen_bank_transaction_hasher(
+            b'xone/solana/frozen-bank-receipts-v1\0', slot, bank_id, blockhash, len(transactions))
     if transaction_metadata:
         witness_transactions = witness.get('transactions')
         require(isinstance(witness_transactions, list) and len(witness_transactions) == len(transactions),
@@ -657,17 +727,31 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
                         and type(units) is type(archived[archive_field])
                         and units == archived[archive_field],
                         'historical-bank-witness-transaction-metadata')
-            witness_signatures.append(signed['signatures'][0])
+            signature = signed['signatures'][0]
+            witness_signatures.append(signature)
+            if native_witness is not None:
+                raw_signature = b58decode(signature)
+                native_signatures.update(raw_signature)
+                native_receipts.update(raw_signature)
+                native_receipts.update(rpc_native_receipt_digest(meta))
     else:
         witness_signatures = witness.get('signatures')
     require([transaction['index'] for transaction in transactions] == list(range(len(transactions)))
             and witness_signatures == signatures and len(signatures) == len(set(signatures)), 'historical-bank-witness-transactions')
-    return {'verified': True, 'scope': 'OWNER_ARCHIVED_BANK_WITH_FINALIZED_RPC_TRANSACTION_WITNESS',
-            'bank_evidence_sha256': report['bank_evidence_sha256'], 'archive_checksum': checksum,
-            'chain': chain, 'slot': slot, 'blockhash': blockhash, 'scope_hash': selected['scope_hash'],
-            'pools': len(selected['pools']), 'scoped_accounts': len(selected['accounts']),
-            'ordered_primary_signatures': len(signatures),
-            'transaction_metadata_verified': transaction_metadata, 'evidence_only': True}
+    result = {'verified': True, 'scope': 'OWNER_ARCHIVED_BANK_WITH_FINALIZED_RPC_TRANSACTION_WITNESS',
+              'bank_evidence_sha256': report['bank_evidence_sha256'], 'archive_checksum': checksum,
+              'chain': chain, 'slot': slot, 'blockhash': blockhash, 'scope_hash': selected['scope_hash'],
+              'pools': len(selected['pools']), 'scoped_accounts': len(selected['accounts']),
+              'ordered_primary_signatures': len(signatures),
+              'transaction_metadata_verified': transaction_metadata, 'evidence_only': True}
+    if native_witness is not None:
+        require(native_signatures.hexdigest() == native_witness.get('ordered_signatures_sha256'),
+                'historical-bank-native-transaction-digest')
+        receipts_sha256 = native_receipts.hexdigest()
+        require(receipts_sha256 == native_witness['ordered_receipts_sha256'],
+                'historical-bank-native-receipt-digest')
+        result['ordered_receipts_sha256'] = receipts_sha256
+    return result
 
 
 def read_replay_json(command, stage, maximum, timeout_seconds=45):
@@ -736,6 +820,7 @@ def verify_native_archive(auditor, config, segment, checksum, chain, slot, block
 
 def verify_native_report(report, checksum, chain, slot, blockhash, witness_endpoint,
                          *, transaction_metadata=False):
+    transaction_metadata = transaction_metadata or native_receipt_witness(report) is not None
     genesis = rpc_read(witness_endpoint, 'getGenesisHash', [], timeout=15)
     block = rpc_read(witness_endpoint, 'getBlock', archive_signature_params(slot, transaction_metadata), timeout=20)
     proof = verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis, block,
@@ -1870,6 +1955,8 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
                 'native-capture-live-router-requires-both-quote-kinds')
         (predecessor, bank), observations = capture_with_live_router(
             parser, config, archives, live_router, directory, request_rows, timeout)
+    transaction_metadata = (transaction_metadata or native_receipt_witness(bank.report) is not None
+                            or (predecessor is not None and native_receipt_witness(predecessor.report) is not None))
     capture = record_captured_bank(directory, bank, chain, source['source_id'], 'owner-bank.json')
     capture.update(version=2, witness_transaction_metadata=transaction_metadata, live_router=live_router is not None,
                    source_fingerprint=digest(source['endpoint'].encode()),
@@ -1960,7 +2047,8 @@ def main():
     for flag in ('checksum', 'chain', 'blockhash', 'witness-endpoint'):
         archive.add_argument(f'--{flag}', required=True)
     archive.add_argument('--slot', type=int, required=True)
-    archive.add_argument('--witness-transaction-metadata', action='store_true')
+    archive.add_argument('--witness-transaction-metadata', action='store_true',
+                         help='compare full transaction metadata, automatically enabled for native receipt witnesses')
     for flag in ('router-replay', 'router-config', 'quote-requests'):
         archive.add_argument(f'--{flag}', type=Path)
     archive.add_argument('--live-quotes', type=Path, help='previously captured live-router-quotes.json')
@@ -1978,7 +2066,8 @@ def main():
     window.add_argument('--witness-endpoint', required=True)
     window.add_argument('--timeout', type=int, default=180, help='seconds to wait for a sealed segment')
     window.add_argument('--live-router', type=Path, help='also verify normal Router quotes at two published banks')
-    window.add_argument('--witness-transaction-metadata', action='store_true')
+    window.add_argument('--witness-transaction-metadata', action='store_true',
+                        help='compare full transaction metadata, automatically enabled for native receipt witnesses')
     replay = subs.add_parser('replay-native-capture', help='reverify a previously sealed live quote window')
     for flag in ('capture-directory', 'router-replay', 'router-config', 'output'):
         replay.add_argument(f'--{flag}', type=Path, required=True)

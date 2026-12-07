@@ -895,7 +895,7 @@ pub fn oracle_after(p:&Pool,raw:Vec<u8>)->Result<Vec<u8>,String>{
     oracle.observations=observations;oracle.last_update_timestamp=u64::from_le_bytes(raw[4043..4051].try_into().unwrap());
     let state=native(&p.raydium_cpmm)?;
     let params=state.get_swap_params(pk(&p.raydium_cpmm.vault0)?,pk(&p.raydium_cpmm.vault1)?,p.raydium_cpmm.raw_vault0,p.raydium_cpmm.raw_vault1).map_err(|e|e.to_string())?;
-    oracle.update(u64::from(p.raydium_cpmm.bank_unix_timestamp as u32),params.token_0_price_x64,params.token_1_price_x64).map_err(|e|e.to_string())?;
+    oracle.update(p.raydium_cpmm.bank_unix_timestamp,params.token_0_price_x64,params.token_1_price_x64).map_err(|e|e.to_string())?;
     let mut after=raw;after[8]=u8::from(oracle.initialized);after[9..11].copy_from_slice(&oracle.observation_index.to_le_bytes());
     let observations=oracle.observations;
     for(i,item)in observations.into_iter().enumerate(){let offset=43+i*40;after[offset..offset+8].copy_from_slice(&item.block_timestamp.to_le_bytes());after[offset+8..offset+24].copy_from_slice(&item.cumulative_token_0_price_x32.to_le_bytes());after[offset+24..offset+40].copy_from_slice(&item.cumulative_token_1_price_x32.to_le_bytes());}

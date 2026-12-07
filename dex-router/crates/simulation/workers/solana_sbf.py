@@ -285,7 +285,52 @@ def validate_rayclmm(model,accounts,Pubkey):
         mint=model[f'token{side}'];vault=s[f'vault{side}'];a=accounts[vault];d=raw(a);require(a['owner']==TOKEN and not a['executable']and len(d)==165 and d[:32]==bytes(Pubkey.from_string(mint))and d[32:64]==bytes(Pubkey.from_string(model['pool_id']))and d[108]==1 and int.from_bytes(d[64:72],'little')==s[f'raw_vault{side}'],'SBF_RAYCLMM_VAULT')
         if mint=='So11111111111111111111111111111111111111112':require(d[109:113]==b'\1\0\0\0'and a['lamports']>=int.from_bytes(d[113:121],'little')+s[f'raw_vault{side}'],'SBF_RAYCLMM_VAULT_BACKING')
 
-def validate_ray_cpmm(model, accounts, clock):
+def cpmm_observation_address(model, Pubkey):
+    pool = bytes(Pubkey.from_string(model['pool_id']))
+    return str(Pubkey.find_program_address([b'observation', pool], Pubkey.from_string(RAYDIUM))[0])
+
+def validate_cpmm_observation(model, pair, accounts, Pubkey):
+    expected = model['raydium_cpmm'].get('observation')
+    if expected is None:
+        return
+    error = 'SBF_CPMM_OBSERVATION_PRE_STATE'
+    address = cpmm_observation_address(model, Pubkey)
+    account = accounts.get(address)
+    require(account is not None and account['owner'] == RAYDIUM and not account['executable']
+            and pair[296:328] == bytes(Pubkey.from_string(address)), error)
+    data = raw(account)
+    trailer = 43 + 100 * 40
+    index = int.from_bytes(data[9:11], 'little')
+    require(len(data) == trailer + 32
+            and data[:8] == hashlib.sha256(b'account:ObservationState').digest()[:8]
+            and data[8] == expected['initialized']
+            and index == expected['index'] and index < 100
+            and data[11:43] == bytes(Pubkey.from_string(model['pool_id']))
+            and len(expected['entries']) == 100
+            and int.from_bytes(data[trailer:trailer + 8], 'little') == expected['last_update_timestamp']
+            and not any(data[(trailer if model['protocol'] == 'raydium-cpmm-legacy' else trailer + 8):]),
+            error)
+    for index, entry in enumerate(expected['entries']):
+        offset = 43 + index * 40
+        timestamp, price0, price1 = (int.from_bytes(data[offset + start:offset + end], 'little')
+                                    for start, end in ((0, 8), (8, 24), (24, 40)))
+        require(timestamp == entry['block_timestamp']
+                and price0 == int(entry['cumulative_token_0_price_x32'])
+                and price1 == int(entry['cumulative_token_1_price_x32']), error)
+
+def cpmm_observation_witnesses(models, preparation, writable_keys, Pubkey):
+    addresses = {
+        cpmm_observation_address(model, Pubkey)
+        for model in models if (model.get('raydium_cpmm') or {}).get('observation') is not None
+    }
+    witnesses = preparation.get('expectedCpmmObservationAccounts', [])
+    error = 'SBF_CPMM_OBSERVATION_POST_STATE'
+    require(isinstance(witnesses, list) and all(isinstance(row, dict) for row in witnesses)
+            and [row.get('address') for row in witnesses] == sorted(addresses)
+            and addresses <= writable_keys, error)
+    return witnesses
+
+def validate_ray_cpmm(model, accounts, clock, Pubkey):
     state = model['raydium_cpmm']
     pair = raw(accounts[model['pool_id']])
     require(len(pair) == 637 and pair[329] & 4 == 0, 'SBF_BANK_POOL_MISMATCH')
@@ -298,6 +343,7 @@ def validate_ray_cpmm(model, accounts, clock):
     for side in [0, 1]:
         require(int.from_bytes(raw(accounts[state[f'vault{side}']])[64:72], 'little') == state[f'raw_vault{side}'], 'SBF_BANK_VAULT_MISMATCH')
     require(int.from_bytes(clock[16:24], 'little') == state['bank_epoch'], 'SBF_BANK_EPOCH_MISMATCH')
+    validate_cpmm_observation(model, pair, accounts, Pubkey)
 
 def validate_route_creation_prefix(request, tx, keys, bank, preparation, Pubkey, offset):
     creates = preparation['routeAtaCreations']
@@ -469,7 +515,7 @@ def validate_atomic_route(request, tx, keys, bank, preparation, models, clock, P
         first_use = model['pool_id'] not in checked_pools
         if first_use:
             if program == RAYDIUM:
-                validate_ray_cpmm(model, bank['accounts'], clock)
+                validate_ray_cpmm(model, bank['accounts'], clock, Pubkey)
             elif program == RAYCLMM:
                 validate_rayclmm(model, bank['accounts'], Pubkey)
             else:
@@ -542,7 +588,7 @@ def validate_atomic_route(request, tx, keys, bank, preparation, models, clock, P
                 expected, wire = orca_two_hop_instruction(request, leg, legs[index + 1], model, models[index + 1], exact_out)
         elif program == RAYDIUM:
             a, b = (limit, amount) if exact_out else (amount, limit)
-            observation = str(Pubkey.find_program_address([b'observation', bytes(Pubkey.from_string(model['pool_id']))], Pubkey.from_string(RAYDIUM))[0])
+            observation = cpmm_observation_address(model, Pubkey)
             vault_owner = state['authority']
             expected = [request['caller'],vault_owner,state['amm_config'],model['pool_id'],
                         leg['sourceTokenAccount'],leg['destinationTokenAccount'],in_vault,out_vault,TOKEN,TOKEN,sell,buy,observation]
@@ -793,7 +839,7 @@ def main():
         for item in state['accounts']:
             require(account_bytes(item['address']).hex()==item['data'] and bank['accounts'][item['address']]['owner']==item['owner'] and bank['accounts'][item['address']]['lamports']==item['lamports'],'SBF_BANK_POOL_MISMATCH')
     elif route is None:
-        validate_ray_cpmm(model, bank['accounts'], clock_data)
+        validate_ray_cpmm(model, bank['accounts'], clock_data, Pubkey)
     route_programs = {}
     route_token2022 = None
     if route is not None:
@@ -811,6 +857,8 @@ def main():
         route_prefix_len = len(route_creations) + offset
         route_vaults, route_transfers, route_programs, route_token2022 = validate_atomic_route(
             request, tx, keys, bank, preparation, route, clock_data, Pubkey, route_prefix_len)
+    cpmm_witnesses = cpmm_observation_witnesses(
+        [model] if route is None else route, preparation, writable_keys, Pubkey)
     dependencies={target,TOKEN}
     dependencies.update(route_programs)
     if route is not None and route_creations:
@@ -913,6 +961,7 @@ def main():
     def account(key):
         a=post.get(key)if key in post else svm.get_account(Pubkey.from_string(key))
         return None if a is None or (a.lamports==0 and len(a.data)==0)else a
+    cpmm_after = verify_post_accounts(cpmm_witnesses, post.get, 'SBF_CPMM_OBSERVATION_POST_STATE')
     if claim:
         evidence = verify_reward_claim(request,preparation,before,account,native)
         evidence['messageAccountLocks'] = account_locks
@@ -1045,6 +1094,8 @@ def main():
     if signed is not None:
         evidence['walletSignature'] = str(tx.signatures[0])
     evidence['messageAccountLocks'] = account_locks
+    if cpmm_after:
+        evidence['cpmmObservationAccounts'] = cpmm_after
     if route is not None:
         evidence['routeLegs'] = preparation['routeLegs']
         evidence['routePathEnds'] = preparation['routePathEnds']

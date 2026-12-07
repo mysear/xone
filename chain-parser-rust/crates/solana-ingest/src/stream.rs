@@ -23,7 +23,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use xone_bank_source::{ordered_transaction_digest, NativeTransactionWitness};
+use xone_bank_source::{
+    ordered_receipt_digest, ordered_transaction_digest, receipt_core_digest,
+    NativeTransactionWitness,
+};
 use xone_domain::{err, Result};
 
 pub type Pubkey = [u8; 32];
@@ -1253,6 +1256,23 @@ impl StreamAssembler {
             if digest != proof.ordered_signatures_sha256 {
                 return Err(err("STREAM_NATIVE_TRANSACTION_DIGEST"));
             }
+            if let Some(expected) = &proof.ordered_receipts_sha256 {
+                let receipts = b
+                    .transactions
+                    .values()
+                    .map(|tx| Ok((tx.signature, native_receipt_core(tx, self.limits)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let actual = ordered_receipt_digest(
+                    bank.slot,
+                    bank.bank_id,
+                    &metadata.blockhash,
+                    transactions,
+                    receipts,
+                );
+                if actual != *expected {
+                    return Err(err("STREAM_NATIVE_RECEIPT_DIGEST"));
+                }
+            }
         }
         transaction_metadata::verify_account_writes(&b.versions, &b.transactions, self.limits)?;
         let mut accounts = self.parent_accounts.clone();
@@ -1446,7 +1466,10 @@ fn retained_bytes(event: &YellowstoneEvent) -> Result<usize> {
             .and_then(|n| n.checked_add(parent.blockhash.capacity()))
             .and_then(|n| {
                 n.checked_add(
-                    native_transactions.as_ref().map_or(0, |proof| proof.ordered_signatures_sha256.capacity()),
+                    native_transactions.as_ref().map_or(0, |proof| {
+                        proof.ordered_signatures_sha256.capacity()
+                            + proof.ordered_receipts_sha256.as_ref().map_or(0, String::capacity)
+                    }),
                 )
             })
             .ok_or_else(|| err("STREAM_BUFFER_LIMIT"))?,
@@ -2237,6 +2260,26 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
 struct TransactionFailure<'a> {
     error: TransactionError,
     legacy_borsh_message: Option<&'a str>,
+}
+
+fn native_receipt_core(update: &TransactionUpdate, limits: StreamLimits) -> Result<[u8; 32]> {
+    let status = fields(&update.meta, limits)?;
+    let failure = project_transaction_failure(&status, limits)?;
+    if failure.as_ref().is_some_and(|failure| failure.legacy_borsh_message.is_some()) {
+        return Err(err("STREAM_NATIVE_RECEIPT_ERROR_FORMAT"));
+    }
+    let error = failure.map(TransactionFailure::into_rpc_error).transpose()?;
+    let compute = update
+        .compute_units_consumed
+        .ok_or_else(|| err("STREAM_NATIVE_RECEIPT_COMPUTE_UNITS"))?;
+    Ok(receipt_core_digest(
+        update.fee_lamports,
+        compute,
+        update.cost_units,
+        error.as_ref(),
+        &transaction_metadata::lamport_balances(&status, 3)?,
+        &transaction_metadata::lamport_balances(&status, 4)?,
+    ))
 }
 
 impl TransactionFailure<'_> {

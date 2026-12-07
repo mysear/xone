@@ -72,7 +72,7 @@ pub(super) fn decode<'a>(
     })
 }
 
-fn lamport_balances(status: &Fields<'_>, field: u32) -> Result<Vec<u64>> {
+pub(super) fn lamport_balances(status: &Fields<'_>, field: u32) -> Result<Vec<u64>> {
     let mut balances = Vec::new();
     let mut push = |balance| {
         if balances.len() >= 256 {

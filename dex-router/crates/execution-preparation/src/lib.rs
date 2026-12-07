@@ -281,7 +281,7 @@ pub async fn prepare_solana_single_with_budget(
         return Err(err("QUOTE_EXPIRED"));
     }
     // Check the amounts against the immutable quote snapshot once before RPC
-    // failover. Keep the post-swap state only for transfer-fee projections.
+    // failover. Retain the post-swap state for transfer fees and CPMM observations.
     let next_pool = replay_for_preparation(deadline, max_touched_ticks, || {
         let pool = &s.pool;
         let orca_transfer_fees = pool
@@ -290,6 +290,10 @@ pub async fn prepare_solana_single_with_budget(
             .is_some_and(|state| state.token_2022.is_some());
         let meteora_output_fee = !s.zero
             && pool.meteora.as_ref().is_some_and(|state| state.token2022.is_some());
+        let cpmm_observation = pool
+            .raydium_cpmm
+            .as_ref()
+            .is_some_and(|state| state.observation.is_some());
         let amount = Amount(s.amount.into());
         let (input, output, next) = if s.exact {
             let swap = xone_protocol_math::exact_out::quote_exact_out(pool, &amount, s.zero)?;
@@ -301,7 +305,7 @@ pub async fn prepare_solana_single_with_budget(
         if input != Amount(s.expected_input.into()) || output != Amount(s.expected_output.into()) {
             return Err(err("PREPARATION_QUOTE_INVALID"));
         }
-        Ok((orca_transfer_fees || meteora_output_fee).then_some(next))
+        Ok((orca_transfer_fees || meteora_output_fee || cpmm_observation).then_some(next))
     })?;
     prepare_from_sources(
         urls,
@@ -877,7 +881,7 @@ async fn resolve(
         return orca::resolve(rpc, s, request, next_pool).await;
     }
     if s.pool.protocol == xone_domain::raydium::PROFILE {
-        return raydium::resolve(rpc, s, request).await;
+        return raydium::resolve(rpc, s, request, next_pool).await;
     }
     let p = &s.pool;
     let m = p.meteora.as_ref().ok_or_else(bad)?;

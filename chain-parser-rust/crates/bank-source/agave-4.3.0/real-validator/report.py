@@ -52,6 +52,16 @@ def same_account(row, raw):
     assert base64.b64decode(row['data_base64'], validate=True) == bytes(raw['raw_data'])
 
 
+def empty_bank_witness_digest(domain, bank):
+    blockhash = bank['blockhash'].encode('utf-8')
+    checksum = hashlib.sha256(domain)
+    for value in (bank['slot'], bank['bank_id'], len(blockhash)):
+        checksum.update(value.to_bytes(8, 'big'))
+    checksum.update(blockhash)
+    checksum.update((0).to_bytes(8, 'big'))
+    return checksum.hexdigest()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--build', required=True, type=Path)
@@ -97,17 +107,15 @@ def main():
         assert bank['complete'] and bank['frozen']
         path = root/'manifests'/f"real-bank-{bank['slot']}-{bank['bank_id']}.json"
         m = json.loads(path.read_text())
-        assert m['version'] == 3 and m['expected_account_updates'] == expected_updates
-        blockhash = bank['blockhash'].encode()
-        transaction_digest = hashlib.sha256(b'xone/solana/frozen-bank-transactions-v1\0')
-        for value in (bank['slot'], bank['bank_id'], len(blockhash)):
-            transaction_digest.update(value.to_bytes(8, 'big'))
-        transaction_digest.update(blockhash)
-        transaction_digest.update((0).to_bytes(8, 'big'))
-        assert m['native_transactions'] == {
+        assert m['version'] in (3, 4) and m['expected_account_updates'] == expected_updates
+        expected_witness = {
             'transaction_count': 0,
-            'ordered_signatures_sha256': transaction_digest.hexdigest(),
+            'ordered_signatures_sha256': empty_bank_witness_digest(b'xone/solana/frozen-bank-transactions-v1\0', bank),
         }
+        if m['version'] == 4:
+            expected_witness['ordered_receipts_sha256'] = empty_bank_witness_digest(
+                b'xone/solana/frozen-bank-receipts-v1\0', bank)
+        assert m['native_transactions'] == expected_witness
         assert len(m['native_writes']) == expected_updates
         for key in ['slot', 'bank_id', 'blockhash']:
             assert m['bank'][key] == bank[key]
@@ -127,8 +135,11 @@ def main():
             row = rows[version['pubkey']]
             assert version['write_version'] == row['write_version']
             assert version['account_sha256'] == fingerprint(row)
-        manifests.append({'path': str(path), 'sha256': digest(path), 'bank_id': bank['bank_id'],
-                          'slot': bank['slot'], 'native_updates': expected_updates})
+        manifest = {'path': str(path), 'sha256': digest(path), 'bank_id': bank['bank_id'],
+                    'slot': bank['slot'], 'native_updates': expected_updates}
+        if m['version'] == 4:
+            manifest['ordered_receipts_sha256'] = expected_witness['ordered_receipts_sha256']
+        manifests.append(manifest)
     outputs = {str(path.relative_to(root)): digest(path) for path in root.rglob('*') if path.is_file()}
     report = {
         'schema_version': 1, 'status': 'passed', 'real_bank_export_passed': True,

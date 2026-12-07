@@ -250,18 +250,29 @@
                  }
 --- a/runtime/src/transaction_execution.rs
 +++ b/runtime/src/transaction_execution.rs
-@@ -246,6 +246,17 @@
+@@ -246,6 +246,28 @@
          costs: Vec<Option<u64>>,
          transaction_indexes: Vec<usize>,
      ) {
-+        // Capture the committed native slot order synchronously, before the
-+        // status service and Yellowstone observe this batch.
-+        xone_bank_source::observe_committed_transactions(
++        // Bind the committed native receipt before the status service and
++        // Yellowstone observe this batch.
++        xone_bank_source::observe_committed_receipts(
 +            slot,
 +            bank_id,
 +            transactions.iter().zip(&commit_results).zip(&transaction_indexes)
-+                .filter_map(|((transaction, result), index)| {
-+                    result.is_ok().then(|| (*index, transaction.signature().as_ref()))
++                .enumerate().filter_map(|(row, ((transaction, result), index))| {
++                    let committed = result.as_ref().ok()?;
++                    let error = committed.status.as_ref().err()
++                        .map(serde_json::to_value).transpose().ok()?;
++                    let digest = xone_bank_source::receipt_core_digest(
++                        committed.fee_details.total_fee(),
++                        committed.executed_units,
++                        *costs.get(row)?,
++                        error.as_ref(),
++                        balances.pre_balances.get(row)?,
++                        balances.post_balances.get(row)?,
++                    );
++                    Some((*index, transaction.signature().as_ref(), digest))
 +                }),
 +        );
 +

@@ -572,6 +572,8 @@ pub struct YellowstoneConfig {
     pub archive_retention: Option<ArchiveRetention>,
     #[serde(default)]
     pub require_native_transaction_witness: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_native_receipt_witness: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failover_sources: Vec<YellowstoneSourceConfig>,
     pub endpoint: String,

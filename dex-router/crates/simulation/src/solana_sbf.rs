@@ -765,6 +765,12 @@ impl Engine {
                 .as_str()
                 .unwrap_or("SBF_WORKER_RESPONSE")));
         }
+        if !reject
+            && result.get("cpmmObservationAccounts")
+                != preparation.get("expectedCpmmObservationAccounts")
+        {
+            return Err(err("SBF_CPMM_OBSERVATION_POST_STATE"));
+        }
         let quantities_match = if rayclmm_claim {
             ["fees", "rewards", "postAccounts"]
                 .iter()
