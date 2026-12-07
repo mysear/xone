@@ -13,6 +13,115 @@ import (
 	"xone/chain-parser-go/internal/ingest"
 )
 
+// runtimeDiscoveryBlock selects one durable block at a time from a journal
+// record. A replacement branch can span multiple worker deadlines.
+func (s *Service) runtimeDiscoveryBlock(record domain.Record, processed int) (domain.BlockRef, bool, error) {
+	if record.Kind != "REORG_COMMIT" {
+		if processed != 0 {
+			return domain.BlockRef{}, false, ingest.ErrCorrupt
+		}
+		if record.Kind == "BLOCK_COMMIT" {
+			return record.Reference.Block, true, nil
+		}
+		return domain.BlockRef{}, true, nil
+	}
+	if facts := record.NormalizedFacts; facts != nil {
+		if len(facts.Blocks) == 0 && processed == 0 {
+			return domain.BlockRef{}, true, nil
+		}
+		if processed < 0 || processed >= len(facts.Blocks) {
+			return domain.BlockRef{}, false, ingest.ErrCorrupt
+		}
+		return facts.Blocks[processed].Block, processed+1 == len(facts.Blocks), nil
+	}
+	blocks, err := s.stores[record.Reference.Block.ChainKey].ReorgDiscoveryBlocks(record.Reference)
+	if err != nil {
+		return domain.BlockRef{}, false, errors.Join(ErrRuntimeDiscoveryGap, err)
+	}
+	if len(blocks) == 0 && processed == 0 {
+		return domain.BlockRef{}, true, nil
+	}
+	if processed < 0 || processed >= len(blocks) {
+		return domain.BlockRef{}, false, ingest.ErrCorrupt
+	}
+	return blocks[processed], processed+1 == len(blocks), nil
+}
+
+func (s *Service) discoverRuntimeCommittedBlock(ctx context.Context, ch config.Chain, owner domain.SnapshotRef, committed domain.BlockRef, q runtimeDiscoveryQueue) error {
+	c := s.catalogRuntime[ch.Key]
+	find := func(q runtimeDiscoveryQueue) (runtimeObservedBlock, bool) {
+		for _, entry := range q.Observed {
+			if entry.Height == committed.Number && entry.Hash == committed.Hash {
+				return entry, true
+			}
+		}
+		return runtimeObservedBlock{}, false
+	}
+	observed, ok := find(q)
+	if !ok {
+		// A missing observation is explicit work, never an empty creation set.
+		// Re-read through the complete block verifier and its normal hook.
+		chain := ch
+		chain.Pools = nil
+		adapter := s.adapters[ch.Key].CopyWithChain(chain)
+		block, _, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", committed.Number))
+		if err != nil {
+			return err
+		}
+		if block != committed {
+			return ingest.ErrFactoryStale
+		}
+		c.mu.Lock()
+		q, err = loadRuntimeDiscoveryLocked(c)
+		c.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		observed, ok = find(q)
+		if !ok {
+			return ErrRuntimeDiscoveryGap
+		}
+	}
+	if observed.Raw.ID == "" {
+		return nil
+	}
+	if observed.Raw.Bytes < 0 || observed.Raw.Bytes > ch.DynamicCatalog.MaxBytes {
+		return ingest.ErrBudget
+	}
+	if err := s.ensureRuntimeCatalogAnchor(ctx, ch, owner); err != nil {
+		return err
+	}
+	raw, err := c.options.Archive.Read(observed.Raw)
+	if err != nil {
+		return err
+	}
+	var proof factoryHTTPProof
+	if err = json.Unmarshal(raw, &proof); err != nil {
+		return err
+	}
+	if ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 &&
+		proof.NativeEvidence == nil && proof.NativeSemanticsID == "" {
+		proof, observed.Raw, err = s.repairRuntimeDiscoveryProof(ctx, ch, committed, observed)
+		if err != nil {
+			return err
+		}
+	}
+	block, err := c.projectHTTPProofContext(ctx, proof)
+	if err != nil {
+		return err
+	}
+	if block.Chain != committed.ChainKey || block.Anchor.Height != committed.Number ||
+		block.Anchor.Hash != committed.Hash || proof.Header.ParentHash != committed.ParentHash {
+		return errors.New("RUNTIME_DISCOVERY_PROOF_ANCHOR")
+	}
+	block.Raw = observed.Raw
+	candidates, err := c.Discover(ctx, ingest.CatalogOnline, block)
+	if err != nil || len(candidates) == 0 {
+		return err
+	}
+	return c.Admit(ctx, ingest.CatalogOnline, candidates)
+}
+
 func (s *Service) repairRuntimeDiscoveryProof(ctx context.Context, ch config.Chain, committed domain.BlockRef, old runtimeObservedBlock) (factoryHTTPProof, ingest.RawRef, error) {
 	c := s.catalogRuntime[ch.Key]
 	chain := ch
@@ -126,7 +235,7 @@ func (v *runtimeCanonicalView) journalParent(ctx context.Context, child domain.B
 			if err = remember(record.Reference.Block); err != nil {
 				return domain.BlockRef{}, false, err
 			}
-			if record.NormalizedFacts != nil && domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion) {
+			if record.NormalizedFacts != nil && (record.Kind == "REORG_COMMIT" || domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion)) {
 				for _, fact := range record.NormalizedFacts.Blocks {
 					if err = remember(fact.Block); err != nil {
 						return domain.BlockRef{}, false, err

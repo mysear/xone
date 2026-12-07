@@ -527,10 +527,10 @@ fn replay_exact_out(
         return replay_exact_out_attempt(pools, chain, excluded, edges, output, funds, None);
     }
     let mut curve = SharedCurveRepricing::default();
-    let mut feasible = None;
-    for pass in 0..=MAX_SHARED_CURVE_REPRICINGS {
+    let mut best = None;
+    for _ in 0..=MAX_SHARED_CURVE_REPRICINGS {
         if let Err(error) = xone_protocol_math::work_budget::check_traversal_budget() {
-            return feasible.map_or(Err(error), Ok);
+            return best.map_or(Err(error), Ok);
         }
         curve.tightening = None;
         let result = replay_exact_out_attempt(
@@ -542,29 +542,31 @@ fn replay_exact_out(
             funds,
             Some(&mut curve),
         );
-        if let Some((best, state)) = feasible {
-            // Tightening is optional. A lower proposal that cannot settle
-            // leaves the previously verified allocation available.
-            return match result {
-                Ok((quote, next)) if compare_input_rates(&quote, &best).is_lt() => Ok((quote, next)),
-                _ => Ok((best, state)),
-            };
-        }
-        if let Some((index, needed)) = curve.shortfall.take() {
-            curve.targets.insert(index, needed);
-            continue;
-        }
-        let result = result?;
-        if pass < MAX_SHARED_CURVE_REPRICINGS {
-            if let Some((index, needed)) = curve.tightening.take() {
+        match result {
+            Ok((quote, state)) => {
+                if best.as_ref().is_some_and(|(prior, _)| {
+                    !compare_input_rates(&quote, prior).is_lt()
+                }) {
+                    break;
+                }
+                best = Some((quote, state));
+                let Some((index, needed)) = curve.tightening.take() else {
+                    break;
+                };
                 curve.targets.insert(index, needed);
-                feasible = Some(result);
-                continue;
+            }
+            // Once a route settles, a lower proposal cannot replace it
+            // unless that proposal also settles and improves the quote.
+            Err(_) if best.is_some() => break,
+            Err(error) => {
+                let Some((index, needed)) = curve.shortfall.take() else {
+                    return Err(error);
+                };
+                curve.targets.insert(index, needed);
             }
         }
-        return Ok(result);
     }
-    Err(err(SHARED_CURVE_REPRICING_LIMIT))
+    best.ok_or_else(|| err(SHARED_CURVE_REPRICING_LIMIT))
 }
 
 #[derive(Default)]

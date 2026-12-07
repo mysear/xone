@@ -67,6 +67,39 @@ func (s *Store) readUndo(child domain.SnapshotRef, settlement bool) (domain.Snap
 
 const settlementUndoPrefix = "settlement-undo/"
 
+func reorgDiscoveryKey(seq uint64) []byte {
+	return []byte(fmt.Sprintf("reorg-discovery/%020d", seq))
+}
+
+// ReorgDiscoveryBlocks returns the locally committed replacement identities
+// for a journal record without a normalized fact batch. An empty replacement
+// is a committed rollback to the ancestor.
+func (s *Store) ReorgDiscoveryBlocks(ref domain.SnapshotRef) ([]domain.BlockRef, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.failed {
+		return nil, ErrOwnerReopenRequired
+	}
+	raw, closer, err := s.db.Get(reorgDiscoveryKey(ref.JournalSeq))
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+	var branch []domain.BlockRef
+	if err = json.Unmarshal(raw, &branch); err != nil {
+		return nil, err
+	}
+	if len(branch) == 0 || uint64(len(branch)-1) > s.window || branch[len(branch)-1] != ref.Block {
+		return nil, errors.New("REORG_DISCOVERY_BRANCH")
+	}
+	for i := 1; i < len(branch); i++ {
+		if !branch[i].Extends(branch[i-1]) {
+			return nil, errors.New("REORG_DISCOVERY_BRANCH")
+		}
+	}
+	return branch[1:], nil
+}
+
 func (s *Store) settlementBlocks(child domain.SnapshotRef) ([]domain.BlockRef, error) {
 	encoded, closer, err := s.db.Get([]byte(settlementUndoPrefix + child.Block.Hash))
 	var blocks []domain.BlockRef

@@ -26,6 +26,7 @@ import (
 	"xone/chain-parser-go/internal/control"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/journal"
 	"xone/chain-parser-go/internal/reducer"
 	"xone/chain-parser-go/internal/rpc"
 )
@@ -702,6 +703,89 @@ func TestRuntimeSourcesContinuousQueueCoversEveryCommittedBlockInsideProbeInterv
 	}
 	if current, ready := s.stores[ch.Key].Current(); !ready || len(current.Pools) != 1 {
 		t.Fatal("discovery inserted a pool directly into scope")
+	}
+}
+
+func TestRuntimeSourcesDiscoversCommittedReplacementBranchAndResumesAtFailedBlock(t *testing.T) {
+	s, ch, snap := runtimeQueueFixture(t)
+	ctx := context.Background()
+	store := s.stores[ch.Key]
+	old := snap
+	old.Reference.JournalSeq++
+	old.Reference.Block.Number++
+	old.Reference.Block.ParentHash = snap.Reference.Block.Hash
+	old.Reference.Block.Hash = runtimeHash("d")
+	if err := store.Commit(old); err != nil {
+		t.Fatal(err)
+	}
+	begin := old
+	begin.Reference.JournalSeq++
+	begin.Reference.CanonicalEpoch++
+	if err := store.ApplyLocal(journal.Unit{Kind: "REORG_BEGIN", Snapshot: begin}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.revokeRuntimeSources(ctx, ch, []string{old.Reference.Block.Hash}); err != nil {
+		t.Fatal(err)
+	}
+	ancestor := snap
+	ancestor.Reference = begin.Reference
+	ancestor.Reference.JournalSeq++
+	ancestor.Reference.Block = snap.Reference.Block
+	branch := []domain.Snapshot{ancestor}
+	selected := ch
+	selected.Pools = nil
+	reader := s.adapters[ch.Key].CopyWithChain(selected)
+	for _, height := range []uint64{11, 12} {
+		block, _, _, err := s.readReorgReplacement(ctx, ch.Key, reader, nil, "", height, domain.BlockRef{})
+		if err != nil {
+			t.Fatalf("catalog must not block the unpublished replacement at %d: %v", height, err)
+		}
+		next := ancestor
+		next.Reference.Block = block
+		branch = append(branch, next)
+	}
+	progress, err := s.runtimeDiscoveryProgress(ch.Key)
+	if err != nil || progress["queued_complete_blocks"] != 0 {
+		t.Fatal("staging leaked a discovery observation", progress, err)
+	}
+	if err = store.StageReorg(branch, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	tip := branch[len(branch)-1]
+	if err = store.ApplyLocal(journal.Unit{Kind: "REORG_COMMIT", Snapshot: tip}); err != nil {
+		t.Fatal(err)
+	}
+	adapter := s.adapters[ch.Key]
+	complete := adapter.OnComplete
+	readFailure := errors.New("replacement receipt read interrupted")
+	adapter.OnComplete = func(ctx context.Context, header evm.RawBlock, receipts []evm.Receipt) error {
+		if header.Number == "0xc" {
+			return readFailure
+		}
+		return complete(ctx, header, receipts)
+	}
+	if err = s.tickRuntimeSources(ctx, ch); !errors.Is(err, readFailure) {
+		t.Fatal("expected the second replacement to stop the worker", err)
+	}
+	progress, err = s.runtimeDiscoveryProgress(ch.Key)
+	if err != nil || progress["discovery_journal_seq"] != begin.Reference.JournalSeq || progress["replacement_blocks_processed"] != 1 {
+		t.Fatal("first replacement was not checkpointed", progress, err)
+	}
+	adapter.OnComplete = complete
+	state := s.providerRuntime[ch.Key].normal
+	state.mu.Lock()
+	state.next = time.Time{}
+	state.mu.Unlock()
+	if err = s.tickRuntimeSources(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	progress, err = s.runtimeDiscoveryProgress(ch.Key)
+	if err != nil || progress["discovery_journal_seq"] != tip.Reference.JournalSeq || progress["replacement_blocks_processed"] != 0 {
+		t.Fatal("replacement discovery did not reach the committed tip", progress, err)
+	}
+	catalog := s.catalogRuntime[ch.Key].CatalogSnapshot(ingest.CatalogOnline)
+	if !catalog.Ready || len(catalog.Entries) != 1 || catalog.Entries[0].Admission.Candidate.Height != 11 || catalog.Anchor.Height != 12 {
+		t.Fatal("replacement factory event did not pass current admission", catalog)
 	}
 }
 func TestRuntimeSourcesQueueSurvivesRestartAndDoesNotConsumeUncommittedProof(t *testing.T) {

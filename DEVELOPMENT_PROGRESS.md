@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 替换分支提交后，在线工厂目录按已提交的区块身份逐块检查完整回执，并在当前锚点重新准入发现的池。替换分支处理中断可从上一已处理区块续扫。规范日志不含事实批次时，新提交原子保存替换分支身份。暂存期间不调用在线目录，重组记录中已核对的孤块统一撤销。缺少替换分支证据的旧提交仍会报告发现缺口。 [重组提交](chain-parser-go/internal/reducer/store.go) · [目录续扫](chain-parser-go/internal/service/runtime_sources_discovery.go)
+
+- 以太坊共享 Curve 基础池的免地址 ExactOut 估价，在现有重算上限内继续尝试降低后续跳目标。每次降量都完整有序重放，只在实际比较更优时替换现有方案。达到预算上限时保留已复算的可行方案，报价策略版本更新为 `/83`。 [共享池重放](dex-router/crates/routing/src/exact_out.rs)
+
 - Solana 历史页在写入前按序列化字节数执行页预算。正在编码原始回执的工作线程可响应租约到期、停机或控制变更，并提前结束该页准备。 [历史页提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
 
 - 报价副本直接校验在线日志的池状态和区块引用，省去校验前对整批池状态的复制。协议视图复用路由图维护的池索引来识别可搜索池，省去逐区块重新遍历所有边。 [副本校验](dex-router/crates/state-replica/src/lib.rs) · [协议视图](dex-router/crates/state-replica/src/protocol_view.rs)

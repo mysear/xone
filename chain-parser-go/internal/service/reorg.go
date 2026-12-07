@@ -24,6 +24,8 @@ type settlementForkReader interface {
 	Header(context.Context, string) (domain.BlockRef, error)
 }
 
+type runtimeReorgReplacementKey struct{}
+
 // recoverFork publishes a revocation barrier before doing bounded rollback and
 // replacement reads. Intermediate branch states never become Current/Bootstrap.
 func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.Snapshot, a forkReader) error {
@@ -34,7 +36,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if ch.ParliaFinality != nil {
 		return errors.Join(errors.New("PARLIA_FINALITY_PARENT_CONFLICT"), barrierErr)
 	}
-	cleanupErr := s.revokeRuntimeSources(ctx, ch, []string{old.Reference.Block.Hash})
+	cleanupErr := s.revokeRuntimeSources(ctx, ch, nil)
 	if err := errors.Join(barrierErr, cleanupErr); err != nil {
 		return err
 	}
@@ -136,6 +138,15 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	}
 	if head.Number-ancestor.Reference.Block.Number > ch.ReorgWindow || head.Number-ancestor.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
 		return errors.New("REORG_REPLACEMENT_LIMIT")
+	}
+	if s.catalogRuntime[ch.Key] != nil && len(reverted) != 0 {
+		hashes := make([]string, 0, len(reverted))
+		for _, block := range reverted {
+			hashes = append(hashes, block.Hash)
+		}
+		if e = s.revokeRuntimeSources(ctx, ch, hashes); e != nil {
+			return e
+		}
 	}
 	begin := revoked
 	begin.Reference.CanonicalEpoch++
@@ -317,6 +328,9 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 }
 
 func (s *Service) readReorgReplacement(ctx context.Context, key string, reader forkReader, settlement settlementForkReader, settlementDecoder string, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, []domain.FactBlock, error) {
+	// Discovery captures these blocks from the committed replacement branch.
+	// The normal adapter's other completion hooks still run while staging.
+	ctx = context.WithValue(ctx, runtimeReorgReplacementKey{}, true)
 	writer := s.session(key)
 	if settlement == nil {
 		block, pools, facts, err := readCompleteWithLease(ctx, reader, writer, fmt.Sprintf("0x%x", first))

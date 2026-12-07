@@ -154,6 +154,9 @@ func (s *Service) initRuntimeSources() error {
 					return err
 				}
 			}
+			if ctx.Value(runtimeReorgReplacementKey{}) == true {
+				return ctx.Err()
+			}
 			return s.captureRuntimeComplete(ctx, chain, b, receipts)
 		}
 
@@ -908,14 +911,16 @@ type runtimeRawRelease struct {
 	Pin string
 }
 type runtimeDiscoveryQueue struct {
-	Version  int
-	Chain    string
-	Cursor   uint64
-	Boundary domain.SnapshotRef
-	Covered  domain.SnapshotRef
-	Observed []runtimeObservedBlock
-	Releases []runtimeRawRelease
-	Orphaned uint64
+	Version int
+	Chain   string
+	Cursor  uint64
+	// ReorgProcessed counts replacement blocks consumed from Cursor+1.
+	ReorgProcessed int `json:",omitempty"`
+	Boundary       domain.SnapshotRef
+	Covered        domain.SnapshotRef
+	Observed       []runtimeObservedBlock
+	Releases       []runtimeRawRelease
+	Orphaned       uint64
 }
 
 func (s *Service) runtimeDiscoveryCapacity(ch config.Chain) int {
@@ -952,7 +957,7 @@ func loadRuntimeDiscoveryLocked(c *CatalogRuntime) (runtimeDiscoveryQueue, error
 	if err = json.Unmarshal(envelope.Data, &q); err != nil {
 		return q, err
 	}
-	if q.Version != 1 || q.Chain != c.options.Chain.Key || len(q.Observed) > 100000 || len(q.Releases) > 100000 {
+	if q.Version != 1 || q.Chain != c.options.Chain.Key || q.ReorgProcessed < 0 || len(q.Observed) > 100000 || len(q.Releases) > 100000 {
 		return q, ingest.ErrCorrupt
 	}
 	return q, nil
@@ -1153,114 +1158,48 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 			return ErrRuntimeDiscoveryGap
 		}
 		record := records[0]
-		canonical := record.Kind == "BLOCK_COMMIT" && record.Reference.CanonicalEpoch == owner.CanonicalEpoch
-		if record.Kind == "BLOCK_COMMIT" && !canonical {
+		committed, finished, err := s.runtimeDiscoveryBlock(record, q.ReorgProcessed)
+		if err != nil {
+			return err
+		}
+		isBlock := committed.ChainKey != ""
+		at := committed
+		if !isBlock {
+			at = record.Reference.Block
+		}
+		canonical := record.Reference.CanonicalEpoch == owner.CanonicalEpoch
+		if !canonical && (isBlock || record.Kind == "REORG_COMMIT") {
 			if canonicalView == nil {
 				canonicalView, err = s.runtimeCanonicalView(ch)
 				if err != nil {
 					return err
 				}
 			}
-			canonical, err = canonicalView.contains(ctx, record.Reference.Block.Number, record.Reference.Block.Hash)
+			canonical, err = canonicalView.contains(ctx, at.Number, at.Hash)
 			if err != nil {
 				return err
 			}
 		}
-		var observed *runtimeObservedBlock
-		if record.Kind == "BLOCK_COMMIT" && canonical {
-			for _, entry := range q.Observed {
-				if entry.Height == record.Reference.Block.Number && entry.Hash == record.Reference.Block.Hash {
-					copy := entry
-					observed = &copy
-					break
-				}
-			}
-			if observed == nil {
-				// A missing callback/cache observation is explicit work, never an empty
-				// creation set. Re-read through the normal full verifier and its hook.
-				chain := ch
-				chain.Pools = nil
-				adapter := s.adapters[ch.Key].CopyWithChain(chain)
-				block, _, _, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", record.Reference.Block.Number))
-				if err != nil {
-					return err
-				}
-				if block != record.Reference.Block {
-					return ingest.ErrFactoryStale
-				}
-				c.mu.Lock()
-				q, err = loadRuntimeDiscoveryLocked(c)
-				c.mu.Unlock()
-				if err != nil {
-					return err
-				}
-				for _, entry := range q.Observed {
-					if entry.Height == block.Number && entry.Hash == block.Hash {
-						copy := entry
-						observed = &copy
-						break
-					}
-				}
-				if observed == nil {
-					return ErrRuntimeDiscoveryGap
-				}
-			}
-			if observed.Raw.ID != "" {
-				if observed.Raw.Bytes < 0 || observed.Raw.Bytes > ch.DynamicCatalog.MaxBytes {
-					return ingest.ErrBudget
-				}
-				if err = s.ensureRuntimeCatalogAnchor(ctx, ch, owner); err != nil {
-					return err
-				}
-				raw, err := c.options.Archive.Read(observed.Raw)
-				if err != nil {
-					return err
-				}
-				var proof factoryHTTPProof
-				if err = json.Unmarshal(raw, &proof); err != nil {
-					return err
-				}
-				if ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 &&
-					proof.NativeEvidence == nil && proof.NativeSemanticsID == "" {
-					proof, observed.Raw, err = s.repairRuntimeDiscoveryProof(ctx, ch, record.Reference.Block, *observed)
-					if err != nil {
-						return err
-					}
-				}
-				block, err := c.projectHTTPProofContext(ctx, proof)
-				if err != nil {
-					return err
-				}
-				committed := record.Reference.Block
-				if block.Chain != committed.ChainKey || block.Anchor.Height != committed.Number ||
-					block.Anchor.Hash != committed.Hash || proof.Header.ParentHash != committed.ParentHash {
-					return errors.New("RUNTIME_DISCOVERY_PROOF_ANCHOR")
-				}
-				block.Raw = observed.Raw
-				candidates, err := c.Discover(ctx, ingest.CatalogOnline, block)
-				if err != nil {
-					return err
-				}
-				if len(candidates) > 0 {
-					if err = c.Admit(ctx, ingest.CatalogOnline, candidates); err != nil {
-						return err
-					}
-				}
+		if isBlock && canonical {
+			if err = s.discoverRuntimeCommittedBlock(ctx, ch, owner, committed, q); err != nil {
+				return err
 			}
 		}
+
+		processed := q.ReorgProcessed
 		c.mu.Lock()
 		q, err = loadRuntimeDiscoveryLocked(c)
 		if err != nil {
 			c.mu.Unlock()
 			return err
 		}
-		if q.Cursor+1 != record.Reference.JournalSeq {
+		if q.Cursor+1 != record.Reference.JournalSeq || q.ReorgProcessed != processed {
 			c.mu.Unlock()
 			return ingest.ErrFactoryStale
 		}
 		kept := make([]runtimeObservedBlock, 0, len(q.Observed))
 		for _, entry := range q.Observed {
-			remove := entry.Height == record.Reference.Block.Number && entry.Hash == record.Reference.Block.Hash
+			remove := entry.Height == at.Number && entry.Hash == at.Hash
 			if record.Kind == "ONLINE_BASELINE_COMMIT" && entry.Height <= record.Reference.Block.Number {
 				remove = true
 			}
@@ -1273,14 +1212,20 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 			}
 		}
 		q.Observed = kept
-		q.Cursor = record.Reference.JournalSeq
-		if record.Kind == "ONLINE_BASELINE_COMMIT" {
-			q.Boundary = record.Reference
-			q.Covered = record.Reference
-		} else if record.Kind == "BLOCK_COMMIT" && canonical {
-			q.Covered = record.Reference
-		} else if record.Kind == "BLOCK_COMMIT" && !canonical {
+		if isBlock && !canonical {
 			q.Orphaned++
+		}
+		if finished {
+			q.Cursor = record.Reference.JournalSeq
+			q.ReorgProcessed = 0
+			if record.Kind == "ONLINE_BASELINE_COMMIT" {
+				q.Boundary = record.Reference
+				q.Covered = record.Reference
+			} else if canonical && (record.Kind == "BLOCK_COMMIT" || record.Kind == "REORG_COMMIT") {
+				q.Covered = record.Reference
+			}
+		} else {
+			q.ReorgProcessed++
 		}
 		err = saveRuntimeDiscoveryLocked(c, q)
 		c.mu.Unlock()
@@ -1351,7 +1296,7 @@ func (s *Service) runtimeDiscoveryProgress(key string) (map[string]any, error) {
 	if intent != nil {
 		intents = 1
 	}
-	return map[string]any{"pending_pin_intents": intents, "coverage_mode": "online-block-commits-after-baseline", "baseline_boundary_height": q.Boundary.Block.Number, "discovery_journal_seq": q.Cursor, "online_journal_seq": ref.JournalSeq, "covered_height": q.Covered.Block.Number, "pending_owner_records": pending, "queued_complete_blocks": len(q.Observed), "pending_pin_releases": len(q.Releases), "orphaned_blocks": q.Orphaned}, nil
+	return map[string]any{"pending_pin_intents": intents, "coverage_mode": "online-block-commits-after-baseline", "replacement_blocks_processed": q.ReorgProcessed, "baseline_boundary_height": q.Boundary.Block.Number, "discovery_journal_seq": q.Cursor, "online_journal_seq": ref.JournalSeq, "covered_height": q.Covered.Block.Number, "pending_owner_records": pending, "queued_complete_blocks": len(q.Observed), "pending_pin_releases": len(q.Releases), "orphaned_blocks": q.Orphaned}, nil
 }
 
 func (t *runtimeRPCTransport) CloseIdleConnections() {

@@ -346,6 +346,20 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 					return err
 				}
 			}
+			if unit.NormalizedFacts == nil {
+				// Commit identities with the journal, independently of the undo window.
+				blocks := make([]domain.BlockRef, 0, len(branch))
+				for _, state := range branch {
+					blocks = append(blocks, state.Reference.Block)
+				}
+				encoded, err := json.Marshal(blocks)
+				if err != nil {
+					return err
+				}
+				if e = batch.Set(reorgDiscoveryKey(snapshot.Reference.JournalSeq), encoded, nil); e != nil {
+					return e
+				}
+			}
 			for _, state := range branch {
 				encoded, err := json.Marshal(state)
 				if err != nil {
