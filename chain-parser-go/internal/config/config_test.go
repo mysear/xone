@@ -32,6 +32,39 @@ func TestInvalidConfigDoesNotLeakSecrets(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestEVMHistoryRPCRejectsOverlappingSources(t *testing.T) {
+	loaded, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := loaded.Config
+	chain := &cfg.Chains[0]
+	chain.RPCURLs = []string{"https://online.example.invalid/primary"}
+	primary := "https://archive-one.example.invalid/rpc"
+	witness := "https://archive-two.example.invalid/rpc"
+	for _, tc := range []struct {
+		name      string
+		endpoints map[string][]string
+		valid     bool
+	}{
+		{"unconfigured", nil, true},
+		{"dedicated", map[string][]string{chain.Key: {primary, witness}}, true},
+		{"one source", map[string][]string{chain.Key: {primary}}, false},
+		{"wrong chain", map[string][]string{"evm:1": {primary, witness}}, false},
+		{"online alias", map[string][]string{chain.Key: {primary, "https://ONLINE.example.invalid.:0443/other"}}, false},
+		{"history alias", map[string][]string{chain.Key: {primary, "https://archive-one.example.invalid:443/witness"}}, false},
+		{"malformed endpoint", map[string][]string{chain.Key: {primary, "ftp://archive-two.example.invalid"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.History.EVMRPCURLs = tc.endpoints
+			err := cfg.Validate("chain-parser-go")
+			if tc.valid && err != nil || !tc.valid && (err == nil || err.Error() != "CONFIG_EVM_HISTORY_RPC_URLS") {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 func TestConfigUnderSymlinkDirectory(t *testing.T) {
 	root, e := filepath.Abs("../../config")
 	if e != nil {

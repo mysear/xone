@@ -214,6 +214,104 @@ func TestHistoryRuntimeNormalSourceIsolatedAndIdentityChecked(t *testing.T) {
 	}
 }
 
+func TestHistoryRuntimeDedicatedRPCRequiresBothWitnessesWithoutOnlineFallback(t *testing.T) {
+	for _, matching := range []bool{true, false} {
+		name := "disagreeing witness"
+		if matching {
+			name = "matching witnesses"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Config.State.Path = t.TempDir()
+			ch := &cfg.Config.Chains[0]
+			var onlineCalls atomic.Int32
+			online := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				onlineCalls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer online.Close()
+			ch.RPCURLs = []string{online.URL}
+			ch.RPCRateLimit = &config.RPCRateLimitConfig{RequestsPerSecond: 1, Burst: 16}
+			var primaryReads, witnessReads atomic.Int32
+			archive := func(reads *atomic.Int32, hash string) *httptest.Server {
+				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req struct {
+						Method string
+						Params []json.RawMessage
+					}
+					var result any
+					if json.NewDecoder(r.Body).Decode(&req) != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					switch req.Method {
+					case "eth_chainId":
+						result = "0x7a69"
+					case "eth_getBlockByNumber":
+						var tag string
+						_ = json.Unmarshal(req.Params[0], &tag)
+						if tag == "0x0" {
+							result = map[string]any{"hash": ch.Genesis}
+						} else {
+							reads.Add(1)
+							result = map[string]any{
+								"number": tag, "hash": hash, "parentHash": ch.Genesis, "timestamp": "0x64",
+								"transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+							}
+						}
+					default:
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+				}))
+			}
+			hash := "0x" + strings.Repeat("aa", 32)
+			witnessHash := hash
+			if !matching {
+				witnessHash = "0x" + strings.Repeat("bb", 32)
+			}
+			primary, witness := archive(&primaryReads, hash), archive(&witnessReads, witnessHash)
+			defer primary.Close()
+			defer witness.Close()
+			cfg.Config.History.EVMRPCURLs = map[string][]string{ch.Key: {primary.URL, witness.URL}}
+			s, err := NewWithSource(cfg, historySnapshotSource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			onlineRPC, err := newChainRPC(*ch, time.Second, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer onlineRPC.HTTP.CloseIdleConnections()
+			s.adapters[ch.Key] = &evm.Adapter{Client: onlineRPC, Chain: *ch}
+			history, err := s.NewChainHistoryRuntime(ch.Key, &HistoryScheduler{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
+			ctx := context.Background()
+			if err = history.Enqueue(ctx, []domain.Gap{{From: 1, To: 1}}); err != nil {
+				t.Fatal(err)
+			}
+			if worked, err := history.Tick(ctx); !worked || (err == nil) != matching {
+				t.Fatal(worked, err)
+			}
+			status, err := history.SourceStatus(ctx)
+			if err != nil || (status.Queue.FactBlocks == 1) != matching || status.RPCSource != "dedicated_history_endpoints" || len(status.ProviderObservations) != 2 {
+				t.Fatal(status, err)
+			}
+			if primaryReads.Load() == 0 || witnessReads.Load() == 0 || onlineCalls.Load() != 0 {
+				t.Fatal("incorrect historical sources used", primaryReads.Load(), witnessReads.Load(), onlineCalls.Load())
+			}
+		})
+	}
+}
+
 func TestHistoryRuntimeSharedSchedulerPreventsOverlappingSources(t *testing.T) {
 	scheduler := &HistoryScheduler{}
 	entered := make(chan struct{})

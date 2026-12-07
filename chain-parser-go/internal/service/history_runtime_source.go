@@ -23,8 +23,8 @@ import (
 // NewChainHistoryRuntime creates the normal public RPC runner. Call once per
 // chain after opening the owner Store, passing the same Scheduler for all chains.
 // No RPC occurs here. Start/Tick verification failures persist as retry later.
-// The history client keeps its own recorder, archive, and DLQ alongside the
-// normal endpoint rate budgets.
+// The history client keeps its own recorder, archive and DLQ. A dedicated
+// endpoint set also owns separate rate budgets and qualification state.
 func (s *Service) NewChainHistoryRuntime(key string, scheduler *HistoryScheduler) (*HistoryRuntime, error) {
 	return s.newChainHistoryRuntime(key, scheduler, nil)
 }
@@ -99,7 +99,11 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 		runtime.updateScope = historyScopeUpdater(queue, nil, chain)
 		return runtime, nil
 	}
-	if len(chain.RPCURLs) == 0 || len(chain.RPCURLs) > 8 {
+	endpoints, dedicated := opts.Config.EVMRPCURLs[key]
+	if !dedicated {
+		endpoints = chain.RPCURLs
+	}
+	if len(endpoints) == 0 || len(endpoints) > config.MaxEVMHistoryRPCSources || dedicated && len(endpoints) < 2 {
 		return nil, errors.New("HISTORY_SOURCE_COUNT_BUDGET")
 	}
 	maxBytes := s.cfg.Config.Journal.MaxBytes
@@ -107,10 +111,12 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 		maxBytes = 4 << 20
 	}
 	var client *rpc.Client
-	if adapter := s.adapters[key]; adapter != nil && chain.RPCRateLimit != nil {
+	if adapter := s.adapters[key]; !dedicated && adapter != nil && chain.RPCRateLimit != nil {
 		client = adapter.Client.WithSeparateReadLimits(timeout, maxBytes)
 	} else {
-		client, e = newChainRPC(chain, timeout, maxBytes)
+		transport := chain
+		transport.RPCURLs = endpoints
+		client, e = newChainRPC(transport, timeout, maxBytes)
 		if e != nil {
 			return nil, e
 		}
@@ -164,6 +170,11 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 		return nil, e
 	}
 	runtime.updateScope = historyScopeUpdater(queue, source, chain)
+	runtime.rpcSource = "online_endpoints"
+	if dedicated {
+		runtime.rpcSource = "dedicated_history_endpoints"
+	}
+	runtime.providerObservations = client.Providers
 	runtime.afterCommit = func(group string) {
 		source.mu.Lock()
 		if source.identityPending {

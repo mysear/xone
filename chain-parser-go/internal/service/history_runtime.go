@@ -13,6 +13,7 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/reducer"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 var ErrHistoryClosed = errors.New("HISTORY_CLOSED")
@@ -117,6 +118,8 @@ type HistoryRuntimeStatus struct {
 	LastCompletedAt                  time.Time
 	RepairETASeconds                 *float64 `json:",omitempty"`
 	Queue                            reducer.HistoryQueueStatus
+	RPCSource                        string                    `json:"rpc_source,omitempty"`
+	ProviderObservations             []rpc.ProviderObservation `json:"provider_observations,omitempty"`
 }
 type HistoryRuntime struct {
 	afterCommit             func(string)
@@ -126,6 +129,8 @@ type HistoryRuntime struct {
 	recoveryCursor          string
 	recoveryPassFailed      bool
 	closeSource             func()
+	rpcSource               string
+	providerObservations    func() []rpc.ProviderObservation
 	closeOnce               sync.Once
 	mu                      sync.Mutex
 	wg                      sync.WaitGroup
@@ -450,6 +455,10 @@ func (r *HistoryRuntime) SourceStatus(ctx context.Context) (HistoryRuntimeStatus
 		st.LastError = r.rawRecoveryError
 	}
 	r.mu.Unlock()
+	st.RPCSource = r.rpcSource
+	if r.providerObservations != nil {
+		st.ProviderObservations = r.providerObservations()
+	}
 	var e error
 	st.Queue, e = r.sink.Status(ctx)
 	if pending {

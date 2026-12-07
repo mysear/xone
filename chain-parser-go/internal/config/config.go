@@ -33,10 +33,11 @@ type Startup struct {
 	MaxTail       uint64 `json:"max_tail_blocks"`
 }
 type History struct {
-	Enabled     bool    `json:"enabled"`
-	Namespace   string  `json:"namespace"`
-	OnlineWrite bool    `json:"online_write_permission"`
-	MaxShare    float64 `json:"max_worker_share"`
+	Enabled     bool                `json:"enabled"`
+	Namespace   string              `json:"namespace"`
+	OnlineWrite bool                `json:"online_write_permission"`
+	MaxShare    float64             `json:"max_worker_share"`
+	EVMRPCURLs  map[string][]string `json:"evm_rpc_urls,omitempty"`
 }
 type Logging struct {
 	Level    string `json:"level"`
@@ -607,6 +608,9 @@ func (c Config) Validate(expected string) error {
 	}
 	if c.Startup.Mode != "HEAD_FIRST" || c.Startup.Resume || c.Startup.HistoryBlocks || c.Startup.MaxAge == 0 || c.Startup.MaxTail == 0 || c.History.OnlineWrite || c.History.Namespace != "history" || c.History.MaxShare < 0 || c.History.MaxShare > 0.25 {
 		return invalid()
+	}
+	if err := c.validateEVMHistoryRPC(expected); err != nil {
+		return err
 	}
 	if c.Logging.Format != "json" || (c.Logging.Level != "debug" && c.Logging.Level != "info" && c.Logging.Level != "warn" && c.Logging.Level != "error") || c.Logging.Queue <= 0 || c.Logging.Queue > 65536 || c.Logging.MaxBytes < 512 || c.Logging.MaxBytes > 65536 {
 		return invalid()

@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Go Parser 可按 EVM 链使用专用历史 RPC。回补按原链身份、完整回执见证和区块锚点校验，专用来源与在线读取各有连接、限流和来源资格。历史状态披露来源模式及观测，回补失败留在历史队列重试。 [配置和运行边界](chain-parser-go/README.md) · [接线](chain-parser-go/internal/service/history_runtime_source.go)
+
 - ExactIn 和 ExactOut 的共享前缀、后缀或 DAG 经独立本地仿真且在费用后目标上胜出时，`INDICATIVE` 报价按获胜方案返回实测金额、滑点界限、费用及物理池执行步骤。默认仿真和构建重放同一 `executionSelectionHash`，并复核费用、金额、资金上限和报价绑定。原有序方案可从报价质量证据核对，`VERIFIED` 报价继续采用已获验证的方案。报价策略更新为 `/111`。 [报价契约](dex-router/README.md) · [选择与复核](dex-router/crates/quote-api/src/candidate_costs.rs)
 
 - Solana Yellowstone 活动 WAL 在首个 Bank 提交前耗尽容量时，Parser 在原有配额和引用保护下封存已写入的原始帧，随后开启新来源会话。断点重试核对封存摘要，离线审计复验帧哈希链、末尾游标和会话。首次成功提交仍保留历史覆盖缺口。 [轮换接续](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [归档审计](chain-parser-rust/docs/normal-yellowstone-recovery.md)

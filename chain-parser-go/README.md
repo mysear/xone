@@ -20,6 +20,22 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供owner池状态和版本；链ID包含冒号，例如 evm:1。历史与在线namespace分离；本地旧cursor不能直接使服务ready。解析服务不生成路由/用户兑换量。
 
+可在 Go Parser 的 `history.evm_rpc_urls` 为指定链配置专用历史来源。每链使用 2 至 8 个 HTTP 或 HTTPS 地址，历史地址的主机和端口须彼此区分，并与该链在线和状态证明 RPC 区分。回补使用独立连接、限流和来源资格，继续核对链 ID、创世块、区块与完整回执。专用来源不足或见证不一致时，任务按原规则重试。未配置该项的链继续复用在线端点和先前的限流设置。
+
+```yaml
+history:
+  enabled: true
+  namespace: history
+  online_write_permission: false
+  max_worker_share: 0.15
+  evm_rpc_urls:
+    "evm:1":
+      - https://archive-a.example.invalid
+      - https://archive-b.example.invalid
+```
+
+认证的来源状态接口通过 `history.rpc_source` 与 `history.provider_observations` 报告回补模式和各来源的请求观测。地址区别由配置校验，实际提供商故障域仍需部署验收。
+
 正式 analytics 入口仅接受 `service.role=analytics`、`service.mode=journal`，按 `chains[].analysis_interval_ms` 读取分析间隔；离线事件回放通过独立的 `bin/fixture-parser-go --replay <events.json> --output <result.json>` 调试入口执行。
 
 ## 范围与证据
