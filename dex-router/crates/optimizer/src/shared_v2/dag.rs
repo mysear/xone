@@ -181,19 +181,19 @@ impl<'a> Graph<'a> {
         funds: Option<Funds<'_>>,
         remaining: &mut usize,
         can_continue: &impl Fn() -> bool,
-    ) -> bool {
+    ) {
         if shares.len() < 2 || *remaining / shares.len() < 2 {
-            return false;
+            return;
         }
         let branches = shares
             .iter()
             .map(|(index, _)| self.branch(*index, funds.is_some()))
             .collect::<Vec<_>>();
         let Some((join, _)) = branches.first() else {
-            return false;
+            return;
         };
         if branches.iter().any(|(end, _)| end != join) {
-            return false;
+            return;
         }
         let paths = branches
             .iter()
@@ -212,12 +212,11 @@ impl<'a> Graph<'a> {
             remaining,
             can_continue,
         ) else {
-            return false;
+            return;
         };
         for ((_, share), units) in shares.iter_mut().zip(units) {
             *share = units;
         }
-        true
     }
 
     fn finish(
@@ -244,20 +243,6 @@ impl<'a> Graph<'a> {
             steps,
         })
     }
-}
-
-fn select_flow(
-    replay: impl Fn(usize, &mut bool) -> Option<SharedFlowQuote>,
-    exact_out: bool,
-) -> Option<SharedFlowQuote> {
-    let mut changed = false;
-    let adjusted = replay(split::BRANCH_EVALUATIONS, &mut changed);
-    if !changed {
-        return adjusted;
-    }
-    // Rounding or an execution limit elsewhere in the graph can erase
-    // a local gain. Keep the better complete, executable flow.
-    preferred_flow(replay(0, &mut changed), adjusted, exact_out)
 }
 
 type FlowPartition<'a> =
@@ -293,28 +278,24 @@ fn optimize_flow(
     replay: impl Fn(&mut FlowPartition<'_>) -> Option<SharedFlowQuote>,
 ) -> Option<SharedFlowQuote> {
     let exact_out = funds.is_some();
-    let incumbent = select_flow(
-        |mut budget, changed| {
-            replay(&mut |quantity, arcs, pools| {
-                let mut shares: Vec<_> = graph.partition(quantity, arcs, None).collect();
-                *changed |= graph.refine_branches(
-                    quantity,
-                    &mut shares,
-                    pools,
-                    funds,
-                    &mut budget,
-                    can_continue,
-                );
-                Some(shares)
-            })
-        },
-        exact_out,
-    );
+    // Store a complete replay before optional work can spend the deadline.
+    let baseline = replay(&mut |quantity, arcs, _| {
+        Some(graph.partition(quantity, arcs, None).collect())
+    });
     let (best, exhaustive) =
-        enumerate_integer_flows(amount, incumbent, exact_out, can_continue, &replay);
-    if exhaustive {
+        enumerate_integer_flows(amount, baseline, exact_out, can_continue, &replay);
+    if exhaustive || !can_continue() {
         return best;
     }
+    let mut budget = split::BRANCH_EVALUATIONS;
+    let adjusted = replay(&mut |quantity, arcs, pools| {
+        let mut shares: Vec<_> = graph.partition(quantity, arcs, None).collect();
+        graph.refine_branches(quantity, &mut shares, pools, funds, &mut budget, can_continue);
+        Some(shares)
+    });
+    // A local gain still has to improve the full flow after integer
+    // settlement and execution limits at the other nodes.
+    let best = preferred_flow(best, adjusted, exact_out);
     refine_flow(graph, best, exact_out, can_continue, |weights| {
         replay(&mut |quantity, arcs, _| {
             Some(graph.partition(quantity, arcs, Some(weights)).collect())
@@ -729,26 +710,47 @@ mod tests {
     }
 
     #[test]
-    fn refinement_keeps_a_better_or_only_feasible_proportional_flow() {
-        for (adjusted, expected) in [(Some(9), 10), (None, 10), (Some(11), 11)] {
-            let selected = select_flow(
-                |budget, changed| {
-                    let buy = if budget == 0 {
-                        10
-                    } else {
-                        *changed = true;
-                        adjusted?
-                    };
-                    Some(SharedFlowQuote {
-                        sell_amount: "12".parse().unwrap(),
-                        buy_amount: buy.to_string().parse().unwrap(),
-                        steps: Vec::new(),
-                    })
-                },
-                false,
-            )
-            .unwrap();
-            assert_eq!(selected.buy_amount.to_string(), expected.to_string());
+    fn keeps_the_verified_proportional_flow_if_branch_refinement_times_out() {
+        use std::cell::Cell;
+
+        let first = path(&["a", "b", "d", "e"]);
+        let second = path(&["a", "b", "c", "d", "e"]);
+        let amount: Amount = "100".parse().unwrap();
+        let graph = Graph::new(
+            &[(&first.0, &first.1), (&second.0, &second.1)],
+            &[&amount, &amount],
+        ).unwrap();
+        let state = BTreeMap::new();
+        let funds = Funds { sender: "a", recipient: "e" };
+        for (funds, decision) in [
+            (None, &graph.nodes["b"].outgoing),
+            (Some(funds), &graph.nodes["d"].incoming),
+        ] {
+            let partitioning = Cell::new(false);
+            let expired = Cell::new(false);
+            let can_continue = || {
+                // Only optional branch work checks the clock while this
+                // replay callback is partitioning the node.
+                expired.set(expired.get() || partitioning.get());
+                !expired.get()
+            };
+            let baseline = SharedFlowQuote {
+                sell_amount: amount.clone(),
+                buy_amount: amount.clone(),
+                steps: Vec::new(),
+            };
+            let selected = optimize_flow(&graph, &amount, funds, &can_continue, |partition| {
+                partitioning.set(true);
+                let shares = partition(&amount, decision, &state);
+                partitioning.set(false);
+                let shares = shares?;
+                assert_eq!(shares.len(), 2);
+                let assigned = shares.into_iter().map(|(_, quantity)| quantity).sum::<BigUint>();
+                assert_eq!(assigned, amount.0);
+                can_continue().then(|| baseline.clone())
+            });
+            assert!(expired.get());
+            assert_eq!(selected, Some(baseline));
         }
     }
 
