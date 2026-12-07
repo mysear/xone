@@ -470,6 +470,65 @@ fn per_hop_limit_leaves_a_continuation_when_direct_pools_only_fill_shards() {
 }
 
 #[test]
+fn per_hop_limit_keeps_the_measured_best_continuation_in_both_directions() {
+    const NEXT: &str = "0x0000000000000000000000000000000000000005";
+    const REVERSE_DEAD_END: &str = "0x0000000000000000000000000000000000000004";
+    let pools = [
+        pool(8, SELL, MID, 2_000_000),
+        pool(9, REVERSE_DEAD_END, BUY, 2_000_000),
+        pool(10, SELL, NEXT, 800_000),
+        pool(11, SELL, NEXT, 1_250_000),
+        pool(12, NEXT, BUY, 750_000),
+        pool(13, NEXT, BUY, 1_200_000),
+    ];
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        split_parts: 1,
+        max_hops: 2,
+        max_candidates: 8,
+        max_expansions: 32,
+    };
+    let execution = || SearchExecution {
+        max_pools_per_hop: Some(1),
+        control: None,
+        funds: Some(FUNDS),
+    };
+    let amount: Amount = "1000".parse().unwrap();
+    let max_input: Amount = "3000".parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let input = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &amount,
+        budget,
+        execution(),
+        deadline,
+    )
+    .unwrap();
+    let output = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&amount, &max_input),
+        budget,
+        execution(),
+        deadline,
+    )
+    .unwrap();
+    assert!(input.pool_limit_hit && output.pool_limit_hit);
+    assert!(input.budget_exhausted && output.budget_exhausted);
+    assert_eq!(input.candidates.len(), 1);
+    assert_eq!(output.candidates.len(), 1);
+    for edges in [&input.candidates[0].edges, &output.candidates[0].edges] {
+        assert_eq!(edges[0].pool_id, pools[3].pool_id);
+        assert_eq!(edges[1].pool_id, pools[5].pool_id);
+    }
+    assert_eq!(input.candidates[0].amount_in, amount);
+    assert_eq!(output.candidates[0].output_target(), &amount);
+}
+
+#[test]
 fn per_hop_limit_keeps_a_small_pool_and_the_full_order_fallback() {
     let pools = [
         pool(10, SELL, BUY, 1_000_000),

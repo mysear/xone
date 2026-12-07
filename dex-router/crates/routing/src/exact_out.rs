@@ -15,7 +15,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V55";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V56";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -1291,10 +1291,14 @@ fn search_candidates_inner(
     let mut split_rate_budget = crate::SplitRateProbeBudget::default();
     let mut hop_group = 0;
     let mut continuation_counts = BTreeMap::new();
+    enum Continuation {
+        Priced(ExactOutPathQuote, Option<ExactOutPathQuote>),
+        NativeOnly(Vec<Edge>, Vec<String>),
+    }
     'search: while let Some((token, edges, tokens, requires_native_pair)) = queue.pop_front() {
         hop_group += 1;
         execution.check_deadline()?;
-        let mut hop_pools = BTreeSet::new();
+        let mut continuations = Vec::new();
         let mut terminal_pools = BTreeSet::new();
         let mut full_terminal = false;
         let neighbors = graph
@@ -1373,17 +1377,23 @@ fn search_candidates_inner(
             if requires_native_pair && !can_pair {
                 continue;
             }
-            if let Some(limit) = execution.max_pools_per_hop {
-                if from != sell {
-                    // Preserve one continuation when terminal pools can only
-                    // fill shards. Charge it against the same physical-pool cap.
-                    let terminal_slots = if full_terminal { limit } else { limit - 1 };
-                    let used = terminal_pools.len().min(terminal_slots) + hop_pools.len();
-                    if used >= limit && !hop_pools.contains(edge.pool_id.as_str()) {
-                        pool_limit_hit = true;
-                        continue;
-                    }
-                }
+            if execution
+                .max_pools_per_hop
+                .is_some_and(|limit| from != sell && full_terminal && terminal_pools.len() >= limit)
+            {
+                pool_limit_hit = true;
+                continue;
+            }
+            if execution.max_pools_per_hop.is_some()
+                && from != sell
+                && edges.len() + 2 == budget.max_hops
+                && !graph.edges_between(sell, from).any(|first| {
+                    first.pool_id != edge.pool_id
+                        && !excluded.contains_key(&first.pool_id)
+                        && edges.iter().all(|edge| edge.pool_id != first.pool_id)
+                })
+            {
+                continue;
             }
             let mut next_edges = Vec::with_capacity(edges.len() + 1);
             next_edges.push(edge.clone());
@@ -1649,11 +1659,78 @@ fn search_candidates_inner(
                         break 'search;
                     }
                 } else if let Some(label) = proposed {
-                    if execution.max_pools_per_hop.is_some() {
-                        // Viable reverse probes occupy a continuation slot.
-                        hop_pools.insert(edge.pool_id.as_str());
-                        continuation_counts.insert(hop_group, hop_pools.len());
+                    continuations.push((from, edge, Continuation::Priced(label, full)));
+                } else if !requires_native_pair
+                    && edges.len() + 2 <= budget.max_hops
+                    && next_edges.first().is_some_and(|first| {
+                        !first.orca_two_hop
+                            && first.from_token.is_none()
+                            && xone_domain::orca::supports_swap_profile(&first.protocol)
+                            && (edges.len() + 2 < budget.max_hops
+                                || graph.edges_between(sell, from).any(|previous| {
+                                    !excluded.contains_key(&previous.pool_id)
+                                        && next_edges
+                                            .iter()
+                                            .all(|edge| edge.pool_id != previous.pool_id)
+                                        && crate::can_quote_orca_pair(&state, previous, first)
+                                }))
+                    })
+                {
+                    // An unfunded intermediate account can prevent this suffix
+                    // from quoting alone. The preceding Orca hop may transfer
+                    // directly between the vaults of the same two-hop instruction.
+                    let path_tokens = std::iter::once(from.clone())
+                        .chain(tokens.iter().cloned())
+                        .collect();
+                    continuations.push((
+                        from,
+                        edge,
+                        Continuation::NativeOnly(next_edges, path_tokens),
+                    ));
+                }
+                if exhausted || refinement_deadline_hit {
+                    break 'search;
+                }
+            }
+        }
+        if exhausted {
+            break;
+        }
+        let retained = execution.max_pools_per_hop.map(|limit| {
+            let terminal_slots = if full_terminal { limit } else { limit - 1 };
+            let (retained, limited) = crate::retain_continuation_pools(
+                continuations.iter().map(|(from, edge, continuation)| {
+                    let (full_amount, rate) = match continuation {
+                        Continuation::Priced(label, full) => (
+                            full.as_ref().map(|q| &q.amount_in),
+                            Some((label.output_target(), &label.amount_in)),
+                        ),
+                        Continuation::NativeOnly(..) => (None, None),
+                    };
+                    crate::ContinuationProbe {
+                        token: from,
+                        pool: &edge.pool_id,
+                        full_amount,
+                        rate,
+                        native_only: rate.is_none(),
                     }
+                }),
+                limit - terminal_pools.len().min(terminal_slots),
+                true,
+            );
+            pool_limit_hit |= limited;
+            continuation_counts.insert(hop_group, retained.len());
+            retained
+        });
+        for (from, edge, continuation) in continuations {
+            if retained
+                .as_ref()
+                .is_some_and(|pools| !pools.contains(&edge.pool_id))
+            {
+                continue;
+            }
+            match continuation {
+                Continuation::Priced(label, full) => {
                     if let Some(full) = full {
                         if full_order_suffixes
                             .get(from)
@@ -1666,7 +1743,6 @@ fn search_candidates_inner(
                         next_tokens.push(from.clone());
                         Vec::new()
                     });
-                    // Rate comparisons are meaningful within this token and hop count.
                     let position = labels
                         .partition_point(|existing| !compare_input_rates(existing, &label).is_gt());
                     if position < label_limit {
@@ -1678,46 +1754,20 @@ fn search_candidates_inner(
                     } else {
                         dropped_labels += 1;
                     }
-                } else if !requires_native_pair && edges.len() + 2 <= budget.max_hops
-                    && next_edges.first().is_some_and(|first| {
-                        !first.orca_two_hop && first.from_token.is_none()
-                            && xone_domain::orca::supports_swap_profile(&first.protocol)
-                            && (edges.len() + 2 < budget.max_hops
-                                || graph.edges_between(sell, from).any(|previous| {
-                                    !excluded.contains_key(&previous.pool_id)
-                                        && next_edges.iter().all(|edge| edge.pool_id != previous.pool_id)
-                                        && crate::can_quote_orca_pair(&state, previous, first)
-                                }))
-                    })
-                {
-                    // An unfunded intermediate account can prevent this suffix
-                    // from quoting alone. The preceding Orca hop may transfer
-                    // directly between the vaults of the same two-hop instruction.
+                }
+                Continuation::NativeOnly(edges, tokens) => {
                     let suffixes = native_suffixes.entry(from.clone()).or_default();
                     if suffixes.len() < label_limit {
-                        let path_tokens = std::iter::once(from.clone())
-                            .chain(tokens.iter().cloned())
-                            .collect();
-                        suffixes.push((next_edges, path_tokens));
+                        suffixes.push((edges, tokens));
                         next_labels.entry(from.clone()).or_insert_with(|| {
                             next_tokens.push(from.clone());
                             Vec::new()
                         });
-                        if execution.max_pools_per_hop.is_some() {
-                            hop_pools.insert(edge.pool_id.as_str());
-                            continuation_counts.insert(hop_group, hop_pools.len());
-                        }
                     } else {
                         dropped_labels += 1;
                     }
                 }
-                if exhausted || refinement_deadline_hit {
-                    break 'search;
-                }
             }
-        }
-        if exhausted {
-            break;
         }
         if queue.is_empty() {
             for token in next_tokens.drain(..) {

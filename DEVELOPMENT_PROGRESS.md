@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 的每跳池限额在原探测预算内按实测报价选取中间路线。同一中间币优先保留可完成整单的最佳池，剩余名额比较拆单兑换率，并保留只能通过原生两跳指令结算的候选。不同中间币轮流获得名额，限额仍按物理池计数。新增双向中间池回归，报价策略更新为 `/138`，功能测试待统一执行。 [正向搜索](dex-router/crates/routing/src/lib.rs) · [反向搜索](dex-router/crates/routing/src/exact_out.rs)
+
 - Solana 补扫在领取时固定同数据集、同规范修订的两侧已提交页边界。区块枚举、首尾区块和后继头读取都核对已有槽位、哈希及区块高度。来源首次读取的 finalized 头或页边界发生冲突时，在原时限和读取字节额度内尝试备用源；末次读取若发现头改变则拒绝该页。缩短的页证明自己的后继边界，提交时继续按最新修订复核两侧。功能测试待统一执行。 [补扫读取](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [页领取与提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
 
 - 历史 OP Mainnet 和 Base 的标准 V2 共享前缀、共享后缀和共享 DAG 接入同一签名费用审计。构建和仿真以已发布的候选哈希绑定执行器、交易和金额，独立 Worker 复核池次序、执行器中间余额与实际到账。ExactIn、ExactOut 的签名比较可选择同一报价的多个共享候选，用同一价格簿按实际净额排序。报价策略更新为 `/137`。功能测试待统一执行。 [构建与仿真](dex-router/crates/quote-api/src/local_simulation.rs) · [候选比较](dex-router/crates/quote-api/src/signed_op_comparison.rs)

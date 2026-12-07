@@ -448,7 +448,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V30";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V31";
 pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
@@ -947,6 +947,90 @@ struct PrefixScore {
     rate: Option<(Amount, Amount)>,
     full_order_output: Option<Amount>,
     limited: bool,
+}
+
+struct ContinuationProbe<'a> {
+    token: &'a str,
+    pool: &'a str,
+    full_amount: Option<&'a Amount>,
+    rate: Option<(&'a Amount, &'a Amount)>,
+    native_only: bool,
+}
+
+fn retain_continuation_pools<'a>(
+    probes: impl Iterator<Item = ContinuationProbe<'a>>,
+    limit: usize,
+    exact_out: bool,
+) -> (BTreeSet<String>, bool) {
+    let mut groups = BTreeMap::<&str, Vec<_>>::new();
+    let mut tokens = Vec::new();
+    let mut pools = BTreeSet::new();
+    for probe in probes {
+        pools.insert(probe.pool);
+        groups
+            .entry(probe.token)
+            .or_insert_with(|| {
+                tokens.push(probe.token);
+                Vec::new()
+            })
+            .push(probe);
+    }
+    let truncated = pools.len() > limit;
+    if !truncated || limit == 0 {
+        let selected = if limit == 0 {
+            BTreeSet::new()
+        } else {
+            pools.into_iter().map(str::to_owned).collect()
+        };
+        return (selected, truncated);
+    }
+    let mut groups = tokens
+        .into_iter()
+        .map(|token| {
+            let mut probes = groups.remove(token).unwrap_or_default();
+            // Amounts from different intermediate tokens have unrelated units.
+            // Rank within one token before distributing the physical pool slots.
+            probes.sort_by(|a, b| match (a.rate, b.rate) {
+                (Some(a), Some(b)) => compare_output_rates(a, b),
+                _ => b
+                    .rate
+                    .is_some()
+                    .cmp(&a.rate.is_some())
+                    .then_with(|| b.native_only.cmp(&a.native_only)),
+            });
+            let best_full = probes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, probe)| probe.full_amount.map(|amount| (index, amount)))
+                .min_by(|(a_index, a), (b_index, b)| {
+                    (if exact_out { a.cmp(b) } else { b.cmp(a) }).then_with(|| a_index.cmp(b_index))
+                });
+            if let Some((index, _)) = best_full {
+                probes[..=index].rotate_right(1);
+            }
+            let mut seen = BTreeSet::new();
+            probes.retain(|probe| seen.insert(probe.pool));
+            if let Some(index) = probes
+                .iter()
+                .position(|probe| probe.native_only)
+                .filter(|&index| index > 1)
+            {
+                probes[1..=index].rotate_right(1);
+            }
+            probes.into_iter()
+        })
+        .collect::<VecDeque<_>>();
+    let mut selected = BTreeSet::new();
+    while let Some(mut group) = groups.pop_front() {
+        if let Some(probe) = group.find(|probe| !selected.contains(probe.pool)) {
+            selected.insert(probe.pool.to_owned());
+            if selected.len() == limit {
+                break;
+            }
+            groups.push_back(group);
+        }
+    }
+    (selected, true)
 }
 
 pub fn compare_output_rates(
@@ -1991,7 +2075,7 @@ fn search_candidates_inner(
     'search: while let Some(PathPrefix { tokens, edges, .. }) = queue.pop_front() {
         hop_group += 1;
         execution.check_deadline()?;
-        let mut hop_pools = BTreeSet::new();
+        let mut continuations = Vec::new();
         let mut terminal_pools = BTreeSet::new();
         let mut full_terminal = false;
         let source = tokens.last().ok_or_else(|| err("INVALID_PATH"))?;
@@ -2030,17 +2114,23 @@ fn search_candidates_inner(
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
             }
-            if let Some(limit) = execution.max_pools_per_hop {
-                if e.to != buy {
-                    // Preserve one continuation when terminal pools can only
-                    // fill shards. Charge it against the same physical-pool cap.
-                    let terminal_slots = if full_terminal { limit } else { limit - 1 };
-                    let used = terminal_pools.len().min(terminal_slots) + hop_pools.len();
-                    if used >= limit && !hop_pools.contains(e.pool_id.as_str()) {
-                        pool_limit_hit = true;
-                        continue;
-                    }
-                }
+            if execution
+                .max_pools_per_hop
+                .is_some_and(|limit| e.to != buy && full_terminal && terminal_pools.len() >= limit)
+            {
+                pool_limit_hit = true;
+                continue;
+            }
+            if execution.max_pools_per_hop.is_some()
+                && e.to != buy
+                && edges.len() + 2 == budget.max_hops
+                && !graph.edges_between(&e.to, buy).any(|last| {
+                    last.pool_id != e.pool_id
+                        && !blocked.contains_key(&last.pool_id)
+                        && edges.iter().all(|edge| edge.pool_id != last.pool_id)
+                })
+            {
+                continue;
             }
             let mut next = edges.clone();
             next.push(e.clone());
@@ -2325,28 +2415,63 @@ fn search_candidates_inner(
                         if score.rate.is_none() && !score.limited && !can_start_native_two_hop {
                             continue;
                         }
-                        hop_pools.insert(e.pool_id.as_str());
-                        continuation_counts.insert(hop_group, hop_pools.len());
                         Some(score)
                     } else {
                         None
                     };
-                    prefixes
-                        .entry(e.to.clone())
-                        .or_insert_with(|| {
-                            next_tokens_by_order.push(e.to.clone());
-                            Vec::new()
-                        })
-                        .push(PathPrefix {
+                    continuations.push((
+                        e,
+                        PathPrefix {
                             tokens: next_tokens.clone(),
                             edges: next,
                             score,
-                        });
+                        },
+                    ));
                 }
             }
         }
         if exhausted {
             break;
+        }
+        let retained = execution.max_pools_per_hop.map(|limit| {
+            // Partial terminal pools leave space for one continuation.
+            let terminal_slots = if full_terminal { limit } else { limit - 1 };
+            let (retained, limited) = retain_continuation_pools(
+                continuations.iter().map(|(edge, prefix)| {
+                    let score = prefix.score.as_ref();
+                    let rate = score.and_then(|score| {
+                        score.rate.as_ref().map(|(output, input)| (output, input))
+                    });
+                    ContinuationProbe {
+                        token: &edge.to,
+                        pool: &edge.pool_id,
+                        full_amount: score.and_then(|score| score.full_order_output.as_ref()),
+                        rate,
+                        native_only: rate.is_none()
+                            && can_continue_as_native_pair(&prefix.edges, &edge.to),
+                    }
+                }),
+                limit - terminal_pools.len().min(terminal_slots),
+                false,
+            );
+            pool_limit_hit |= limited;
+            continuation_counts.insert(hop_group, retained.len());
+            retained
+        });
+        for (edge, prefix) in continuations {
+            if retained
+                .as_ref()
+                .is_some_and(|pools| !pools.contains(&edge.pool_id))
+            {
+                continue;
+            }
+            prefixes
+                .entry(edge.to.clone())
+                .or_insert_with(|| {
+                    next_tokens_by_order.push(edge.to.clone());
+                    Vec::new()
+                })
+                .push(prefix);
         }
         if queue.is_empty() {
             for token in next_tokens_by_order.drain(..) {
