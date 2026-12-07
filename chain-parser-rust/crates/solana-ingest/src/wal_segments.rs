@@ -1,7 +1,7 @@
-//! Whole-segment retention. Rotation is allowed only at a complete owner-committed
-//! boundary. Later raw frames may be retained as an uncommitted suffix.
-//! The sole writer is CLOSED before rename.
+//! Whole-segment retention for owner-committed captures and raw-only segments.
+//! The sole writer is closed before rename.
 use crate::owner_scope::CommittedWal;
+use crate::stream::{FrameWal, FrameWalLimits, WalCursor};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -10,6 +10,8 @@ use std::{
 };
 use xone_domain::{err, Result};
 const MAX_OWNER_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const FRAME_ONLY_MANIFEST: &str = "FRAME_ONLY_SEGMENT.json";
+const FRAME_ONLY_TEMP: &str = "FRAME_ONLY_SEGMENT.tmp";
 
 pub(crate) fn configured_wal_path(config: &xone_config::ConfigSnapshot, chain: &str) -> PathBuf {
     config
@@ -66,6 +68,135 @@ pub(crate) struct Manifest {
     pub native_refs: Vec<crate::owner_scope::NativeManifestRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncommitted_end: Option<crate::stream::WalCursor>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FrameOnlyManifest {
+    pub version: u32,
+    pub chain: String,
+    pub sessions: BTreeSet<String>,
+    pub last_cursor: WalCursor,
+    pub last_frame_generation: u64,
+    pub wal_bytes: usize,
+    pub checksum: String,
+}
+
+pub(crate) fn is_frame_only(path: &Path) -> Result<bool> {
+    path.join(FRAME_ONLY_MANIFEST)
+        .try_exists()
+        .map_err(|_| err("WAL_SEGMENT_READ"))
+}
+
+pub(crate) fn frame_only_rotation_pending(path: &Path) -> Result<bool> {
+    Ok(is_frame_only(path)?
+        || path
+            .join(FRAME_ONLY_TEMP)
+            .try_exists()
+            .map_err(|_| err("WAL_SEGMENT_READ"))?)
+}
+
+fn read_frame_only_manifest(path: &Path, max_bytes: u64) -> Result<FrameOnlyManifest> {
+    let mut manifest: FrameOnlyManifest = crate::bank_manifest::read_bounded(
+        &path.join(FRAME_ONLY_MANIFEST),
+        usize::try_from(max_bytes.min(MAX_OWNER_MANIFEST_BYTES))
+            .map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?,
+    )?;
+    let checksum = std::mem::take(&mut manifest.checksum);
+    if xone_domain::hash(&manifest)? != checksum {
+        return Err(err("WAL_SEGMENT_CHECKSUM"));
+    }
+    manifest.checksum = checksum;
+    if manifest.version != 1 || manifest.last_cursor.sequence == 0 || manifest.sessions.is_empty() {
+        return Err(err("WAL_SEGMENT_SCHEMA"));
+    }
+    Ok(manifest)
+}
+
+fn inspect_frame_only_wal(
+    path: &Path,
+    chain: &str,
+    limits: FrameWalLimits,
+) -> Result<FrameOnlyManifest> {
+    let wal = FrameWal::open_sealed(path, chain, limits)?;
+    if wal.is_empty() || wal.recovery_cursor() != WalCursor::start() {
+        return Err(err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"));
+    }
+    let mut sessions = BTreeSet::new();
+    let mut last = None;
+    wal.replay_from(&WalCursor::start(), |record| {
+        sessions.insert(record.frame.source.session_id);
+        last = Some((record.cursor, record.wal_generation));
+        Ok(())
+    })?;
+    let (last_cursor, last_frame_generation) =
+        last.ok_or_else(|| err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"))?;
+    let mut manifest = FrameOnlyManifest {
+        version: 1,
+        chain: chain.to_owned(),
+        sessions,
+        last_cursor,
+        last_frame_generation,
+        wal_bytes: wal.retained_bytes(),
+        checksum: String::new(),
+    };
+    manifest.checksum = xone_domain::hash(&manifest)?;
+    Ok(manifest)
+}
+
+pub(crate) fn verify_frame_only_archive(
+    path: &Path,
+    chain: &str,
+    limits: FrameWalLimits,
+    max_bytes: u64,
+    expected_checksum: &str,
+) -> Result<FrameOnlyManifest> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+        || path.join("OWNER_SEGMENT.json").exists()
+        || path.join("NATIVE_MANIFESTS").exists()
+    {
+        return Err(err("WAL_SEGMENT_LAYOUT"));
+    }
+    if size(path)? > max_bytes {
+        return Err(err("WAL_SEGMENT_BYTE_LIMIT"));
+    }
+    let expected = read_frame_only_manifest(path, max_bytes)?;
+    if expected.checksum != expected_checksum {
+        return Err(err("WAL_SEGMENT_EXPECTED_CHECKSUM"));
+    }
+    let observed = inspect_frame_only_wal(path, chain, limits)?;
+    if observed != expected {
+        return Err(err("WAL_FRAME_ONLY_MANIFEST_BINDING"));
+    }
+    Ok(observed)
+}
+
+pub(crate) fn rotate_frame_only(
+    active: &Path,
+    chain: &str,
+    limits: FrameWalLimits,
+    protected: &BTreeSet<String>,
+    max_segments: usize,
+    max_bytes: u64,
+) -> Result<()> {
+    if active.join("OWNER_SEGMENT.json").exists() || active.join("NATIVE_MANIFESTS").exists() {
+        return Err(err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"));
+    }
+    let manifest = inspect_frame_only_wal(active, chain, limits)?;
+    if !manifest.sessions.is_disjoint(protected) {
+        return Err(err("WAL_SEGMENT_REFERENCES_PROTECTED"));
+    }
+    if is_frame_only(active)? && read_frame_only_manifest(active, max_bytes)? != manifest {
+        return Err(err("WAL_FRAME_ONLY_MANIFEST_BINDING"));
+    }
+    write_segment_manifest(active, FRAME_ONLY_MANIFEST, FRAME_ONLY_TEMP, &manifest, max_bytes)?;
+    archive_sealed_segment(
+        active,
+        &format!("frames-{}", manifest.checksum),
+        protected,
+        max_segments,
+        max_bytes,
+    )
 }
 pub(crate) fn size(path: &Path) -> Result<u64> {
     let mut total = 0u64;
@@ -148,13 +279,22 @@ pub(crate) fn recover_rotated_refs(
     {
         return Err(err("WAL_SEGMENT_OWNER_BINDING"));
     }
+    sync_archive_handoff(active)?;
+    Ok(manifest.native_refs)
+}
+
+pub(crate) fn sync_archive_handoff(active: &Path) -> Result<()> {
     // A previous process may have crashed after rename and before directory fsync.
+    let root = active.with_extension("archives");
+    if !root.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+        return Ok(());
+    }
     for directory in [Some(root.as_path()), active.parent()].into_iter().flatten() {
         std::fs::File::open(directory)
             .and_then(|file| file.sync_all())
             .map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
     }
-    Ok(manifest.native_refs)
+    Ok(())
 }
 
 pub(crate) fn persist_catalog(
@@ -235,8 +375,6 @@ pub(crate) fn rotate(
             sessions.insert(wal.read(sequence)?.frame.source.session_id);
         }
     }
-    let root = active.with_extension("archives");
-    std::fs::create_dir_all(&root).map_err(|_| err("WAL_SEGMENT_WRITE"))?;
     let native_archive = active.join("NATIVE_MANIFESTS");
     std::fs::create_dir_all(&native_archive).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
     let mut checked_catalogs = BTreeSet::new();
@@ -291,23 +429,6 @@ pub(crate) fn rotate(
     if bytes > max_bytes {
         return Err(err("WAL_SEGMENT_BYTE_LIMIT"));
     }
-    let mut old = vec![];
-    let mut total = 0u64;
-    for entry in std::fs::read_dir(&root).map_err(|_| err("WAL_SEGMENT_READ"))? {
-        let p = entry.map_err(|_| err("WAL_SEGMENT_READ"))?.path();
-        if !p.is_dir() {
-            return Err(err("WAL_SEGMENT_LAYOUT"));
-        }
-        let m = read_manifest(&p, max_bytes)?;
-        let stored = size(&p)?;
-        total = total
-            .checked_add(stored)
-            .ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))?;
-        old.push((p, m, stored));
-        if old.len() > max_segments {
-            return Err(err("WAL_SEGMENT_COUNT_LIMIT"));
-        }
-    }
     let mut manifest = Manifest {
         version: 1,
         commit: serde_json::to_value(&proof).map_err(|_| err("WAL_SEGMENT_ENCODING"))?,
@@ -318,39 +439,99 @@ pub(crate) fn rotate(
         uncommitted_end,
     };
     manifest.checksum = xone_domain::hash(&manifest)?;
-    let data = serde_json::to_vec(&manifest).map_err(|_| err("WAL_SEGMENT_ENCODING"))?;
+    write_segment_manifest(
+        active,
+        "OWNER_SEGMENT.json",
+        "OWNER_SEGMENT.tmp",
+        &manifest,
+        max_bytes,
+    )?;
+    archive_sealed_segment(
+        active,
+        &format!("{}-{}", proof.session_id, proof.cursor.sequence),
+        protected,
+        max_segments,
+        max_bytes,
+    )
+}
+
+fn write_segment_manifest(
+    active: &Path,
+    filename: &str,
+    temporary: &str,
+    manifest: &impl Serialize,
+    max_bytes: u64,
+) -> Result<()> {
+    let data = serde_json::to_vec(manifest).map_err(|_| err("WAL_SEGMENT_ENCODING"))?;
     if data.len() as u64 > max_bytes.min(MAX_OWNER_MANIFEST_BYTES) {
         return Err(err("WAL_SEGMENT_MANIFEST_LIMIT"));
     }
-    let temp = active.join("OWNER_SEGMENT.tmp");
+    let temp = active.join(temporary);
     let mut file = std::fs::File::create(&temp).map_err(|_| err("WAL_SEGMENT_WRITE"))?;
     file.write_all(&data)
         .and_then(|_| file.sync_all())
         .map_err(|_| err("WAL_SEGMENT_WRITE"))?;
-    std::fs::rename(&temp, active.join("OWNER_SEGMENT.json"))
+    std::fs::rename(&temp, active.join(filename))
         .map_err(|_| err("WAL_SEGMENT_WRITE"))?;
     std::fs::File::open(active)
         .and_then(|f| f.sync_all())
-        .map_err(|_| err("WAL_SEGMENT_WRITE"))?;
-    // Account for the owner manifest itself before choosing any GC victims.
+        .map_err(|_| err("WAL_SEGMENT_WRITE"))
+}
+
+fn archive_sealed_segment(
+    active: &Path,
+    name: &str,
+    protected: &BTreeSet<String>,
+    max_segments: usize,
+    max_bytes: u64,
+) -> Result<()> {
+    if max_segments == 0 || max_bytes == 0 {
+        return Err(err("WAL_SEGMENT_BUDGET"));
+    }
+    let root = active.with_extension("archives");
+    std::fs::create_dir_all(&root).map_err(|_| err("WAL_SEGMENT_WRITE"))?;
+    let destination = root.join(name);
+    if destination.exists() {
+        return Err(err("WAL_SEGMENT_ALREADY_EXISTS"));
+    }
+    let mut old = Vec::new();
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(&root).map_err(|_| err("WAL_SEGMENT_READ"))? {
+        let entry = entry.map_err(|_| err("WAL_SEGMENT_READ"))?;
+        if !entry.file_type().map_err(|_| err("WAL_SEGMENT_READ"))?.is_dir() {
+            return Err(err("WAL_SEGMENT_LAYOUT"));
+        }
+        let path = entry.path();
+        let stored = size(&path)?;
+        let sessions = if is_frame_only(&path)? {
+            if path.join("OWNER_SEGMENT.json").exists() {
+                return Err(err("WAL_SEGMENT_LAYOUT"));
+            }
+            read_frame_only_manifest(&path, max_bytes)?.sessions
+        } else {
+            read_manifest(&path, max_bytes)?.sessions
+        };
+        total = total.checked_add(stored).ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))?;
+        old.push((path, sessions, stored));
+        if old.len() > max_segments {
+            return Err(err("WAL_SEGMENT_COUNT_LIMIT"));
+        }
+    }
+    // Account for the manifest itself before choosing any GC victims.
     let sealed_bytes = size(active)?;
     if sealed_bytes > max_bytes {
         return Err(err("WAL_SEGMENT_BYTE_LIMIT"));
     }
-    let destination = root.join(format!("{}-{}", proof.session_id, proof.cursor.sequence));
-    if destination.exists() {
-        return Err(err("WAL_SEGMENT_ALREADY_EXISTS"));
-    }
     old.sort_by(|a, b| a.0.cmp(&b.0));
     let mut retained_count = old.len();
     let mut evictions = Vec::new();
-    for (path, segment, stored) in old {
+    for (path, sessions, stored) in old {
         if retained_count < max_segments
             && total.checked_add(sealed_bytes).is_some_and(|n| n <= max_bytes)
         {
             break;
         }
-        if segment.sessions.is_disjoint(protected) {
+        if sessions.is_disjoint(protected) {
             evictions.push(path);
             retained_count -= 1;
             total -= stored;
@@ -368,15 +549,7 @@ pub(crate) fn rotate(
             .map_err(|_| err("WAL_SEGMENT_GC_UNKNOWN"))?;
     }
     std::fs::rename(active, &destination).map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
-    std::fs::File::open(&root)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
-    if let Some(parent) = active.parent() {
-        std::fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| err("WAL_SEGMENT_RENAME_UNKNOWN"))?;
-    }
-    Ok(())
+    sync_archive_handoff(active)
 }
 
 #[cfg(test)]

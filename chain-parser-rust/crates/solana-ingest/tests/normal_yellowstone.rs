@@ -1708,6 +1708,73 @@ async fn normal_finalized_owner_does_not_request_unfinalized_bank_manifests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_wal_before_first_bank_preserves_raw_frames_and_reopens_ingestion() {
+    use xone_solana_ingest::{verify_archived_bank, verify_archived_segment};
+
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.max_wal_records = 6;
+    cfg.max_replay_records = 4;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    for _ in 0..=6 {
+        first.send.send(Ok(bytes(9, &[8, 1]))).await.unwrap();
+    }
+    let next = h.connection().await;
+    assert_ne!(next.session, first.session);
+    assert_eq!(next.request.from_slot, None);
+    assert!(!baseline(&url).await.status().is_success());
+
+    let archive = h
+        .directory
+        .0
+        .join("state/yellowstone/solana-localnet.archives");
+    let segment = std::fs::read_dir(archive)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!segment.join("OWNER_SEGMENT.json").exists());
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(segment.join("FRAME_ONLY_SEGMENT.json")).unwrap(),
+    )
+    .unwrap();
+    let checksum = manifest["checksum"].as_str().unwrap();
+    let audit = verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum).unwrap();
+    assert_eq!(audit["scope"], "offline-frame-only-wal-segment");
+    assert_eq!(audit["verified_frames"], 6);
+    assert_eq!(audit["sessions"], json!([first.session]));
+    assert_eq!(audit["last_cursor"], manifest["last_cursor"]);
+    assert_eq!(
+        verify_archived_bank(&h.cfg, "solana:localnet", &segment, checksum, 110, &blockhash(110))
+            .unwrap_err()
+            .0,
+        "WAL_ARCHIVED_BANK_NOT_FOUND"
+    );
+
+    h.save_manifest(&h.manifest(&next, 110));
+    h.send_block(&next, 110, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.committed_cursor == 2).await;
+    let snapshot: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 110);
+    assert_eq!(
+        snapshot["history_gaps"],
+        json!([{"from": 1, "to": 109, "reason": "HEAD_FIRST_CURRENT_BANK_BASELINE"}])
+    );
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_owner_rotates_only_committed_segments_and_never_restores_archived_session_ready() {
     let mut h = Harness::new().await;
     let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();

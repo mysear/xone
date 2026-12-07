@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana Yellowstone 活动 WAL 在首个 Bank 提交前耗尽容量时，Parser 在原有配额和引用保护下封存已写入的原始帧，随后开启新来源会话。断点重试核对封存摘要，离线审计复验帧哈希链、末尾游标和会话。首次成功提交仍保留历史覆盖缺口。 [轮换接续](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [归档审计](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
 - ExactIn 和 ExactOut 保留同一 V2 共享模板下的不同合并方案，按零费用目标界排列，再以独立仿真的费用后金额选择。费用名额允许时为共享方案预留多次仿真，普通方案仍至少保留两次。报价披露替代候选的比较结果，仿真和构建按被选中的候选哈希及其基础计划复算。报价策略更新为 `/110`。 [候选保留](dex-router/crates/quote-api/src/shared_candidates.rs) · [费用竞争](dex-router/crates/quote-api/src/candidate_costs.rs)
 
 - Solana Parser 可一次验证同一 Yellowstone 封存段中的两个相邻 Bank，核对父槽、父块哈希和池范围后，按父子顺序返回两份独立证据。在线采集优先使用成对读取；Bank 分布在不同封存段时分别固定。每份证据保留原报告上限，展开账户和交易时检查请求取消。 [Parser 归档校验](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs) · [在线采集](integration/tools/acceptance/r01_public_catalog_solana_bank.py)

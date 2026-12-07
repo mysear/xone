@@ -593,7 +593,12 @@ A protected-capacity conflict fails closed. Rotation also uses a conservative
 combined raw/native byte threshold and a completed-bank-count threshold.
 Restart retries an interrupted seal before subscribing again. If the rename
 completed, restart verifies the archived owner receipt before clearing active
-manifest references.
+manifest references. If the active WAL reaches capacity before its first Bank
+commit, the parser seals the durable raw frames with `FRAME_ONLY_SEGMENT.json`
+and opens a fresh source session. Raw-only segments share the same retention
+limits and session protections. The parser resumes from the last published
+Bank when replay is available, or acquires a fresh head and records the
+unproven history interval.
 Owner ledger retention derives from max_catalog_pools and max_wal_records;
 account/snapshot budgets derive from max_stream_bytes. These are explicit caps,
 not RSS or throughput measurements. RocksDB physical amplification remains an
@@ -610,9 +615,9 @@ explicit directory budget instead of deleting unknown references.
 ### Offline verification of a sealed segment
 
 Use `--verify-segment` against a closed, immutable archive with the original
-source configuration, captured pool scope and admitted catalog revision. Supply
-the `OWNER_SEGMENT.json` checksum from a trusted record kept separately from the
-archive.
+source configuration. Committed Bank archives also require the captured pool
+scope and admitted catalog revision. Supply the manifest checksum from a
+trusted record kept separately from the archive.
 
 ```sh
 source-evidence-rust --verify-segment --config parser.yaml --chain solana:mainnet \
@@ -620,7 +625,9 @@ source-evidence-rust --verify-segment --config parser.yaml --chain solana:mainne
 ```
 
 The command opens RocksDB read-only and verifies the raw frame hash chain,
-recovery cursor, source sessions and native manifest inventory. It projects the
+recovery cursor and source sessions. For `FRAME_ONLY_SEGMENT.json` it reports
+the verified frame count, last cursor and source sessions as raw capture evidence.
+For `OWNER_SEGMENT.json` it also checks the native manifest inventory, projects the
 recorded Yellowstone frames and runs the normal Bank assembler in replay mode,
 using the archived parent account and write proofs within each source session
 and WAL generation. The last reconstructed Bank must match the sealed owner

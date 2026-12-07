@@ -522,6 +522,40 @@ pub fn verify_archived_segment(
     segment: &Path,
     expected_checksum: &str,
 ) -> Result<Value> {
+    if wal_segments::is_frame_only(segment)? {
+        let cfg = config
+            .config
+            .yellowstone
+            .get(chain_key)
+            .ok_or_else(|| err("YELLOWSTONE_CONFIG_REQUIRED"))?;
+        let limits = FrameWalLimits {
+            max_frame_bytes: cfg.max_frame_bytes,
+            max_total_bytes: cfg.max_wal_bytes,
+            max_records: cfg.max_wal_records,
+        };
+        let max_bytes = cfg
+            .archive_retention
+            .as_ref()
+            .map_or(cfg.max_wal_bytes as u64, |retention| retention.max_bytes);
+        let frames = wal_segments::verify_frame_only_archive(
+            segment,
+            chain_key,
+            limits,
+            max_bytes,
+            expected_checksum,
+        )?;
+        return Ok(json!({
+            "scope": "offline-frame-only-wal-segment",
+            "evidence_only": true,
+            "chain": chain_key,
+            "checksum": frames.checksum,
+            "verified_frames": frames.last_cursor.sequence,
+            "last_cursor": frames.last_cursor,
+            "last_frame_generation": frames.last_frame_generation,
+            "wal_bytes": frames.wal_bytes,
+            "sessions": frames.sessions,
+        }));
+    }
     let audit = replay_archived_segment(config, chain_key, segment, expected_checksum, &[], &|| false)?;
     Ok(audit.summary)
 }
@@ -674,6 +708,9 @@ fn replay_archived_segment(
 ) -> Result<SegmentAudit> {
     if cancelled() {
         return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
+    }
+    if wal_segments::is_frame_only(segment)? {
+        return Err(err("WAL_ARCHIVED_BANK_NOT_FOUND"));
     }
     let chain = config
         .config

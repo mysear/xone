@@ -239,6 +239,7 @@ impl Parser {
             try_replay = match result.as_ref().err().map(|error| error.0.as_str()) {
                 Some(
                     "STREAM_WAL_SEGMENT_ROTATED"
+                    | "STREAM_FRAME_ONLY_SEGMENT_ROTATED"
                     | "YELLOWSTONE_CONNECT"
                     | "YELLOWSTONE_CONNECT_DEADLINE"
                     | "YELLOWSTONE_NOT_READY"
@@ -265,7 +266,9 @@ impl Parser {
             let mut store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            if !store.active_manifest_refs()?.is_empty() {
+            if store.active_manifest_refs()?.is_empty() {
+                crate::wal_segments::sync_archive_handoff(&path)?;
+            } else {
                 let proof = store.recover_committed_wal()?;
                 let max_bytes = cfg
                     .archive_retention
@@ -283,50 +286,57 @@ impl Parser {
             max_slots: cfg.max_stream_slots,
             max_updates: cfg.max_stream_updates,
         };
-        let mut wal = FrameWal::open(
-            &path,
-            &chain.key,
-            FrameWalLimits {
-                max_frame_bytes: cfg.max_frame_bytes,
-                max_total_bytes: cfg.max_wal_bytes,
-                max_records: cfg.max_wal_records,
-            },
-        )?;
+        let wal_limits = FrameWalLimits {
+            max_frame_bytes: cfg.max_frame_bytes,
+            max_total_bytes: cfg.max_wal_bytes,
+            max_records: cfg.max_wal_records,
+        };
+        let mut wal = FrameWal::open(&path, &chain.key, wal_limits)?;
         let (durable_commit, budget_reached) = {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
             let refs = store.active_manifest_refs()?;
-            if refs.is_empty() {
-                (None, wal.len() >= cfg.max_wal_records as u64)
+            let proof = if refs.is_empty() {
+                None
             } else {
                 let proof = store.recover_committed_wal()?;
                 wal.commit_checkpoint(&proof)?;
-                let budget_reached = crate::wal_segments::rotation_needed(
+                Some(proof)
+            };
+            let budget_reached = !wal.is_empty()
+                && crate::wal_segments::rotation_needed(
                     cfg,
                     wal.len(),
                     &refs,
                     wal.retained_bytes() as u64,
                     crate::wal_segments::catalog_bytes(&path)?,
                 )?;
-                (Some(proof), budget_reached)
-            }
+            (proof, budget_reached)
         };
         let recovered = wal.recovery_cursor();
         let interrupted_rotation = path
             .join("NATIVE_MANIFESTS")
             .try_exists()
             .map_err(|_| err("WAL_SEGMENT_READ"))?;
-        if interrupted_rotation || budget_reached {
+        let frame_only_pending = crate::wal_segments::frame_only_rotation_pending(&path)?;
+        if interrupted_rotation || frame_only_pending || budget_reached {
             let _actor = self.chain_actors[&chain.key].lock().await;
-            let proof = durable_commit.ok_or_else(|| err("SCOPE_COMMIT_PROOF_MISSING"))?;
-            if proof.cursor != recovered {
-                return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
-            }
+            let code = if let Some(proof) = durable_commit.as_ref() {
+                if frame_only_pending || proof.cursor != recovered {
+                    return Err(err("WAL_SEGMENT_UNCOMMITTED_TAIL"));
+                }
+                "STREAM_WAL_SEGMENT_ROTATED"
+            } else {
+                if interrupted_rotation || recovered != WalCursor::start() {
+                    return Err(err("SCOPE_COMMIT_PROOF_MISSING"));
+                }
+                "STREAM_FRAME_ONLY_SEGMENT_ROTATED"
+            };
             drop(wal);
-            self.rotate_stream_wal(chain, cfg, &path, proof).await?;
-            return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
+            self.rotate_stream_wal(chain, cfg, &path, durable_commit).await?;
+            return Err(err(code));
         }
         let pending = wal.len().saturating_sub(recovered.sequence);
         let mut replay_records = 0;
@@ -383,7 +393,9 @@ impl Parser {
         self.stream_update(&chain.key, |s| {
             s.session_id = session_id.clone();
             s.wal_generation = generation;
+            s.captured_cursor = wal.len();
             s.committed_cursor = recovered.sequence;
+            s.source_sequence = 0;
             s.replay_records = replay_records;
             s.replay_sufficient = false;
             s.requested_from_slot = from;
@@ -818,14 +830,25 @@ impl Parser {
         if rotation.is_some() || capacity_reached {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let proof = match rotation {
-                Some(proof) => proof,
-                None => self.stores[&chain.key]
-                    .lock()
-                    .map_err(|_| err("STATE_LOCK_POISONED"))?
-                    .recover_committed_wal()?,
+                Some(proof) => Some(proof),
+                None => {
+                    let store = self.stores[&chain.key]
+                        .lock()
+                        .map_err(|_| err("STATE_LOCK_POISONED"))?;
+                    if store.active_manifest_refs()?.is_empty() {
+                        None
+                    } else {
+                        Some(store.recover_committed_wal()?)
+                    }
+                }
+            };
+            let code = if proof.is_some() {
+                "STREAM_WAL_SEGMENT_ROTATED"
+            } else {
+                "STREAM_FRAME_ONLY_SEGMENT_ROTATED"
             };
             self.rotate_stream_wal(chain, cfg, &path, proof).await?;
-            return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
+            return Err(err(code));
         }
         result
     }
@@ -836,7 +859,7 @@ impl Parser {
         chain: &Chain,
         cfg: &YellowstoneConfig,
         path: &std::path::Path,
-        proof: crate::owner_scope::CommittedWal,
+        proof: Option<crate::owner_scope::CommittedWal>,
     ) -> Result<()> {
         let (protected, native_refs) = {
             let store = self.stores[&chain.key]
@@ -855,19 +878,41 @@ impl Parser {
             .archive_retention
             .as_ref()
             .map_or(cfg.max_wal_bytes as u64, |a| a.max_bytes);
+        let limits = FrameWalLimits {
+            max_frame_bytes: cfg.max_frame_bytes,
+            max_total_bytes: cfg.max_wal_bytes,
+            max_records: cfg.max_wal_records,
+        };
+        let chain_key = chain.key.clone();
         tokio::task::spawn_blocking(move || {
-            crate::wal_segments::rotate(
-                &archive_path,
-                proof,
-                &protected,
-                max_segments,
-                max_bytes,
-                &native_directory,
-                &native_refs,
-            )
+            if let Some(proof) = proof {
+                crate::wal_segments::rotate(
+                    &archive_path,
+                    proof,
+                    &protected,
+                    max_segments,
+                    max_bytes,
+                    &native_directory,
+                    &native_refs,
+                )
+            } else if native_refs.is_empty() {
+                crate::wal_segments::rotate_frame_only(
+                    &archive_path,
+                    &chain_key,
+                    limits,
+                    &protected,
+                    max_segments,
+                    max_bytes,
+                )
+            } else {
+                Err(err("WAL_FRAME_ONLY_UNCOMMITTED_REQUIRED"))
+            }
         })
         .await
         .map_err(|_| err("WAL_SEGMENT_WORKER"))??;
+        if completed_refs.is_empty() {
+            return Ok(());
+        }
         self.stores[&chain.key]
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?
