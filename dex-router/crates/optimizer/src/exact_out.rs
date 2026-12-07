@@ -11,7 +11,7 @@ use crate::{
         expand_split_route_neighbors, integer_split_neighbors, merge_split_route_neighbors,
         off_grid_proposals, on_grid,
         proposal_count, shared_pool_pairs, shared_split_order_neighbors, split_route_replacements,
-        split_topology,
+        split_refinement_evaluation_end, split_topology,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -1247,6 +1247,7 @@ fn optimize_inner<'a>(
     let mut grid_exhaustive = false;
     let mut attained_amount_bound = None;
     let mut off_grid = Vec::new().into_iter();
+    let mut postponed = Vec::new();
     let mut off_grid_seeds = BTreeSet::new();
     let mut completed = BTreeSet::new();
     let count = proposal_count(
@@ -1435,12 +1436,27 @@ fn optimize_inner<'a>(
         let initial_step = (&output.0 / limits.parts / 2u8).max(BigUint::one());
         let mut step = initial_step.clone();
         let mut finished = BTreeSet::new();
+        let mut evaluation_end = None;
         while solver.execution.refinement_until.is_some()
             && off_grid.len() == 0
             && finished.len() < MAX_SPLIT_REFINEMENT_STARTS
         {
             let Some(center) = solver.local_off_grid_center(&finished)? else {
                 break;
+            };
+            let end = match evaluation_end {
+                Some(end) => end,
+                None => {
+                    let mut alternatives = finished.clone();
+                    alternatives.insert(split_topology(&center));
+                    let end = split_refinement_evaluation_end(
+                        solver.evaluations,
+                        limits.max_evaluations,
+                        solver.local_off_grid_center(&alternatives)?.is_some(),
+                    );
+                    evaluation_end = Some(end);
+                    end
+                }
             };
             let replacing = step.is_zero();
             off_grid = if replacing {
@@ -1472,6 +1488,7 @@ fn optimize_inner<'a>(
                 if replacing {
                     finished.insert(split_topology(&center));
                     step.clone_from(&initial_step);
+                    evaluation_end = None;
                 } else {
                     step >>= 1;
                 }
@@ -1480,13 +1497,26 @@ fn optimize_inner<'a>(
             if solver.evaluations == limits.max_evaluations {
                 break;
             }
-            solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, replacing)?;
+            solver.evaluate_integer_candidates(&mut off_grid, end, replacing)?;
+            if solver.evaluations == end && end < limits.max_evaluations {
+                solver.exhausted = true;
+                postponed.extend(off_grid.by_ref());
+                finished.insert(split_topology(&center));
+                step.clone_from(&initial_step);
+                evaluation_end = None;
+                continue;
+            }
             if replacing && off_grid.len() == 0 {
                 if solver.local_off_grid_center(&finished)?.is_none_or(|next| next == center) {
                     finished.insert(split_topology(&center));
+                    evaluation_end = None;
                 }
                 step.clone_from(&initial_step);
             }
+        }
+        if off_grid.len() == 0 && !postponed.is_empty() {
+            off_grid = std::mem::take(&mut postponed).into_iter();
+            solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, true)?;
         }
         Ok(())
     });
@@ -1502,7 +1532,7 @@ fn optimize_inner<'a>(
         || work_exhausted
         || candidate_checks_interrupted
         || solver.repricing_limit_hit
-        || (off_grid.len() != 0 && attained_amount_bound.is_none());
+        || ((off_grid.len() != 0 || !postponed.is_empty()) && attained_amount_bound.is_none());
     let allocation = solver.best.ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"
@@ -1522,6 +1552,7 @@ fn optimize_inner<'a>(
         off_grid
             .as_slice()
             .iter()
+            .chain(&postponed)
             .filter(|plan| !on_grid(output, limits.parts, plan.iter().map(|(_, amount)| amount)))
             .count()
     } else {

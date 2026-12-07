@@ -266,6 +266,9 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		deadline, _ := ctx.Deadline() // Tick always sets a step deadline.
 		recovery, cancel := context.WithTimeout(ctx, min(time.Until(deadline)/4, time.Second))
 		_, recoveryErr := r.RecoverRawPins(recovery, 16)
+		if recovery.Err() == nil {
+			recoveryErr = errors.Join(recoveryErr, r.options.Queue.BackfillReplayInputs(recovery, evm.NativeHistoryArchiveKind, 16))
+		}
 		cancel()
 		if recoveryErr != nil {
 			defer func() {

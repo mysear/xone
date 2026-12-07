@@ -1003,8 +1003,11 @@ func TestHistoryDatasetRebindDefersOverflowUntilClaimCapacityReturns(t *testing.
 			t.Fatal(claim, claimErr)
 		}
 		group, _ := domain.Hash(claim)
-		ref := ingest.RawRef{ID: group, Digest: group, Owner: ingest.Owner{Chain: q.Chain(), Height: height}}
-		input := HistoryRawGroup{ID: group, Pins: []HistoryRawPin{{Raw: ref, Reference: group}}, ReplayInput: ref.ID}
+		ref := ingest.RawRef{ID: group, Digest: group, Owner: ingest.Owner{Chain: q.Chain(), Height: height, ProviderID: "native-history"}}
+		input := HistoryRawGroup{ID: group, Pins: []HistoryRawPin{{Raw: ref, Reference: group}}}
+		if height == 3 {
+			input.ReplayInput = ref.ID
+		}
 		if err = q.Complete(ctx, claim, historyBatch(height), nil, input); err != nil {
 			t.Fatal(err)
 		}
@@ -1025,6 +1028,13 @@ func TestHistoryDatasetRebindDefersOverflowUntilClaimCapacityReturns(t *testing.
 	if _, err = q.FactsAt(ctx, old.DatasetID, old.Revision, 5); err != nil {
 		t.Fatal("previous dataset facts were lost", err)
 	}
+	if err = q.BackfillReplayInputs(ctx, "native-history", 1); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := q.load(true)
+	if err != nil || migration.ReplayBackfillAfter == "" || migration.ReplayBackfillDone {
+		t.Fatal("migration did not checkpoint the first receipt", err)
+	}
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1036,6 +1046,17 @@ func TestHistoryDatasetRebindDefersOverflowUntilClaimCapacityReturns(t *testing.
 	q, err = reopened.OpenHistoryQueue(HistoryQueueOptions{Chain: "evm:31337", DatasetID: dataset, MaxJobs: 1})
 	if err != nil {
 		t.Fatal(err)
+	}
+	restoredMigration, err := q.load(true)
+	if err != nil || restoredMigration.ReplayBackfillAfter != migration.ReplayBackfillAfter {
+		t.Fatal("migration cursor was lost", err)
+	}
+	if err = q.BackfillReplayInputs(ctx, "native-history", 16); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := q.load(true)
+	if err != nil || !finished.ReplayBackfillDone || finished.ReplayBackfillAfter != "" {
+		t.Fatal("migration did not reach the end", err)
 	}
 	for i, height := range []uint64{1, 3, 5} {
 		claim, claimErr := q.Claim(ctx, time.Now())

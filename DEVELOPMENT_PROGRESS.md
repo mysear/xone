@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 历史 worker 为升级前已提交的原生证据补建按高度查询的索引。每轮维护只扫描有限数量的 owner 回执，原子保存已验证索引和续扫游标，重启可继续。原始取证缺失或与新规范锚点不匹配时仍可通过 RPC 回补。 [归档索引迁移](chain-parser-go/internal/reducer/history_queue.go) · [维护调度](chain-parser-go/internal/service/history_runtime.go)
+
+- ExactIn 和 ExactOut 在还有其他可用拆单起点时，为后续起点预留最多一半剩余评估次数。当前起点暂缓的候选可在各起点得到细化机会后用剩余预算回放，未评估候选仍计入截断披露。报价策略更新为 `/99`。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
+
 - EVM 新增池或工厂后的历史回补可复用已提交的原生收据。旧覆盖仍绑定其 owner 回执和原数据集，worker 重新验证同一块的原生证明、见证和规范锚点，并按新范围重新生成事实和目录投影。离线原归档校验仍按原覆盖范围执行。 [原生归档身份](chain-parser-go/internal/chain/evm/chain_receipts_history.go) · [新版投影](chain-parser-go/internal/chain/evm/history_facts.go)
 
 - ExactIn 和 ExactOut 分别保留至多四个执行路径顺序不同的候选，按现行费用目标或原始金额排序。同一执行路径顺序只保留最佳金额分配。当前方案的邻域耗尽后，可用剩余请求预算细化下一方案。报价策略更新为 `/98`。 [拆单候选排序](dex-router/crates/optimizer/src/cost_scoring.rs)

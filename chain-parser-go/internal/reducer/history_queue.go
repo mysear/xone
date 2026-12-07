@@ -169,7 +169,9 @@ type historyQueueDisk struct {
 	OwnerGeneration                                      uint64 `json:",omitempty"`
 	Jobs                                                 []HistoryJob
 	FactBlocks                                           uint64
-	Bytes                                                int // all retained datasets/revisions, receipts and manifests
+	Bytes                                                int    // all retained datasets/revisions, receipts and manifests
+	ReplayBackfillAfter                                  string `json:",omitempty"`
+	ReplayBackfillDone                                   bool   `json:",omitempty"`
 }
 type HistoryQueue struct {
 	store   *Store
@@ -328,6 +330,9 @@ func (q *HistoryQueue) load(fence bool) (historyQueueDisk, error) {
 
 func validateHistoryDisk(d historyQueueDisk) error {
 	if len(d.Jobs) > maxHistoryJobRecords {
+		return ErrHistoryState
+	}
+	if d.ReplayBackfillAfter != "" && (d.ReplayBackfillDone || !validHistoryID(d.ReplayBackfillAfter)) {
 		return ErrHistoryState
 	}
 	if d.Version == 2 && (!validHistoryID(d.DatasetID) || !validHistoryID(d.Revision)) {
@@ -1105,7 +1110,10 @@ func historyFactKey(dataset, revision string, n uint64) []byte {
 func historyCandidateKey(dataset, revision string, n uint64) []byte {
 	return []byte(fmt.Sprintf("history/catalog/%s/%s/%020d", dataset, revision, n))
 }
-func historyReceiptKey(group string) []byte { return []byte("history/raw-receipts/" + group) }
+
+const historyReceiptPrefix = "history/raw-receipts/"
+
+func historyReceiptKey(group string) []byte { return []byte(historyReceiptPrefix + group) }
 
 func historyReplayKey(height uint64) []byte {
 	return []byte(fmt.Sprintf("history/replay-input/%020d", height))
@@ -1706,7 +1714,7 @@ func (q *HistoryQueue) RawReceipt(ctx context.Context, group string) (HistoryRaw
 }
 
 // PreviousReplayInput resolves a raw input only through its durable owner
-// receipt. Older queues without an input index continue reading the source.
+// receipt. Heights without an indexed receipt continue reading the source.
 func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryClaim) (HistoryRawReceipt, ingest.RawRef, error) {
 	var receipt HistoryRawReceipt
 	var raw ingest.RawRef
@@ -1738,6 +1746,97 @@ func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryCla
 		}
 	}
 	return receipt, raw, errors.New("HISTORY_RAW_REPLAY_INDEX")
+}
+
+// BackfillReplayInputs indexes owner receipts committed before the replay
+// index existed. Existing entries win, including ones staged in this batch.
+func (q *HistoryQueue) BackfillReplayInputs(ctx context.Context, kind string, limit int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if kind == "" || limit < 1 || limit > 128 {
+		return errors.New("HISTORY_RAW_PAGE")
+	}
+	q.store.mu.Lock()
+	defer q.store.mu.Unlock()
+	d, err := q.load(true)
+	if err != nil || d.ReplayBackfillDone {
+		return err
+	}
+	iter, err := q.store.db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte(historyReceiptPrefix), UpperBound: []byte("history/raw-receipts0"),
+	})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+	batch := q.store.db.NewIndexedBatch()
+	defer batch.Close()
+	more := iter.First()
+	if d.ReplayBackfillAfter != "" {
+		more = iter.SeekGE(append(historyReceiptKey(d.ReplayBackfillAfter), 0))
+	}
+	for scanned := 0; more && scanned < limit; scanned++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		group := strings.TrimPrefix(string(iter.Key()), historyReceiptPrefix)
+		var row struct {
+			Block domain.BlockRef
+			Pins  []HistoryRawPin
+		}
+		if !validHistoryID(group) || json.Unmarshal(iter.Value(), &row) != nil {
+			return errors.New("HISTORY_RAW_PROOF_CORRUPT")
+		}
+		if err = q.indexLegacyReplayInput(batch, &d, group, row.Block.Number, row.Pins, kind); err != nil {
+			return err
+		}
+		d.ReplayBackfillAfter = group
+		more = iter.Next()
+	}
+	if err = iter.Error(); err != nil {
+		return err
+	}
+	if !more {
+		d.ReplayBackfillAfter = ""
+		d.ReplayBackfillDone = true
+	}
+	return q.save(ctx, d, batch)
+}
+
+func (q *HistoryQueue) indexLegacyReplayInput(batch *pebble.Batch, d *historyQueueDisk, group string, height uint64, pins []HistoryRawPin, kind string) error {
+	for _, pin := range pins {
+		if pin.Raw.Owner.ProviderID != kind || pin.Raw.Owner.Height != height || pin.Raw.Owner.Chain != d.Chain {
+			continue
+		}
+		key := historyReplayKey(height)
+		_, closer, err := batch.Get(key)
+		if err == nil {
+			return closer.Close()
+		}
+		if !errors.Is(err, pebble.ErrNotFound) {
+			return err
+		}
+		value, err := json.Marshal(historyReplayInput{Group: group, RawID: pin.Raw.ID})
+		if err != nil {
+			return err
+		}
+		bytes := len(key) + len(value)
+		if bytes > q.options.MaxBytes-d.Bytes {
+			return nil
+		}
+		// Verify the immutable receipt and both projections before exposing
+		// any input to the history worker. It checks the raw archive on use.
+		if _, err = q.rawReceiptLocked(group); err != nil {
+			return err
+		}
+		if err = batch.Set(key, value, nil); err != nil {
+			return err
+		}
+		d.Bytes += bytes
+		return nil
+	}
+	return nil
 }
 
 func checkHistoryAnchor(block, anchor domain.BlockRef) error {
@@ -1781,7 +1880,7 @@ func (q *HistoryQueue) RawReceiptPage(ctx context.Context, after string, limit i
 	if _, e := q.load(true); e != nil {
 		return nil, "", e
 	}
-	it, e := q.store.db.NewIter(&pebble.IterOptions{LowerBound: []byte("history/raw-receipts/"), UpperBound: []byte("history/raw-receipts0")})
+	it, e := q.store.db.NewIter(&pebble.IterOptions{LowerBound: []byte(historyReceiptPrefix), UpperBound: []byte("history/raw-receipts0")})
 	if e != nil {
 		return nil, "", e
 	}
@@ -1795,7 +1894,7 @@ func (q *HistoryQueue) RawReceiptPage(ctx context.Context, after string, limit i
 		if e := ctx.Err(); e != nil {
 			return nil, "", e
 		}
-		group := strings.TrimPrefix(string(it.Key()), "history/raw-receipts/")
+		group := strings.TrimPrefix(string(it.Key()), historyReceiptPrefix)
 		next = group
 		scanned++
 		ack, c, e := q.store.db.Get([]byte("history/raw-acks/" + group))
