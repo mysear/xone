@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 历史队列切换解码版本或规范世代后，按活跃任务上限分批补扫旧覆盖区间。超出配额的区间持久保留，重启后会随空闲名额和规范链高度推进继续领取。旧数据集事实保留，补扫状态和指标披露待调度任务及区块数。 [历史队列](chain-parser-go/internal/reducer/history_queue.go) · [补扫指标](chain-parser-go/internal/service/recovery_metrics.go)
+
+- ExactIn 和 ExactOut 可将一条支路的全部金额转给另一条支路。候选保留其余支路的执行顺序，并沿用路线资格、完整复算、费用评分和评估预算。每个八路方案最多生成 56 个合并候选。报价策略更新为 `/95`。 [拆单细化](dex-router/crates/optimizer/src/search.rs) · [报价策略](dex-router/crates/quote-api/src/state_policy.rs)
+
 - 原生 EVM 历史回补在已支持的 V3 类池范围内记录 Initialize 和 Swap 后的价格、tick 与活跃流动性。新解码版本使用独立数据集身份，旧归档仍用原解码版本与作用范围重放。流动性分页识别新版本。 [历史解码](chain-parser-go/internal/chain/evm/history_facts.go)
 
 - ExactIn 和 ExactOut 的局部细化会比较共享池或会计状态的支路交换顺序。每个最多八支路的方案最多生成 28 个顺序候选。复算继续执行首路约束，保留完整交易总额，只有更优方案才进入下一次金额细化。报价策略更新为 `/94`。 [有序邻域](dex-router/crates/optimizer/src/search.rs)

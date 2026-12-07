@@ -135,6 +135,7 @@ type HistoryJob struct {
 	CanonicalEpoch             uint64
 	From, To, Next             uint64
 	Done                       bool
+	Deferred                   bool `json:",omitempty"`
 	Attempts                   uint64
 	RetryAt                    time.Time
 	LastError, LastHash, Token string
@@ -158,6 +159,8 @@ type HistoryQueueStatus struct {
 	Bytes                                                                                         int
 	MaxJobs, MaxBytes                                                                             int
 	ActiveJobs, RetainedJobLimit                                                                  int
+	DeferredJobs                                                                                  int
+	DeferredBlocks                                                                                uint64
 }
 type historyQueueDisk struct {
 	Version                                              int
@@ -267,6 +270,7 @@ func (s *Store) OpenHistoryQueue(o HistoryQueueOptions) (*HistoryQueue, error) {
 		d.Jobs[i].Token = ""
 		d.Jobs[i].Until = time.Time{}
 	}
+	q.limitHistoryJobs(&d)
 	// Reconstruct declarations, including baseline H itself, after crash-before-hook.
 	if saved := s.durable; saved.Block.ChainKey != "" {
 		if saved.Block.ChainKey != o.Chain || saved.OwnerService != s.owner || saved.OwnerAssignmentVersion > s.assignment {
@@ -336,6 +340,9 @@ func validateHistoryDisk(d historyQueueDisk) error {
 			return ErrHistoryState
 		}
 		if job.Done != (job.Next > job.To) {
+			return ErrHistoryState
+		}
+		if job.Deferred && (job.Done || job.Token != "") {
 			return ErrHistoryState
 		}
 		if job.Baseline.ChainKey != "" && job.Baseline.ChainKey != d.Chain {
@@ -414,6 +421,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 		for _, j := range d.Jobs {
 			j.Next = j.From
 			j.Done = false
+			j.Deferred = false
 			j.Attempts = 0
 			j.RetryAt = time.Time{}
 			j.LastError = ""
@@ -438,6 +446,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 		if e := q.restoreHistoryCoverage(d, dataset, revision, nil); e != nil {
 			return e
 		}
+		q.limitHistoryJobs(d)
 	}
 	if changed || d.OwnerScope != q.store.durable.ScopeHash || d.OwnerGeneration != q.store.durable.OnlineGeneration {
 		for i := range d.Jobs {
@@ -895,11 +904,58 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 func activeHistoryJobs(jobs []HistoryJob) int {
 	active := 0
 	for _, job := range jobs {
-		if !job.Done {
+		if !job.Done && !job.Deferred {
 			active++
 		}
 	}
 	return active
+}
+
+// A dataset or owner change can make many formerly complete ranges runnable.
+// Retain their declarations and admit only as many jobs as the active limit.
+func (q *HistoryQueue) limitHistoryJobs(d *historyQueueDisk) {
+	available := q.options.MaxJobs
+	head := q.store.durable.Block
+	for i := range d.Jobs {
+		job := &d.Jobs[i]
+		if job.Done {
+			continue
+		}
+		job.Deferred = available == 0 || (head.ChainKey != "" && job.Next > head.Number)
+		if !job.Deferred {
+			available--
+		}
+	}
+}
+
+func (q *HistoryQueue) refreshHistoryAdmission(d *historyQueueDisk) bool {
+	head := q.store.durable.Block
+	changed := false
+	if head.ChainKey != "" {
+		for i := range d.Jobs {
+			job := &d.Jobs[i]
+			if !job.Done && !job.Deferred && job.Next > head.Number {
+				job.Deferred = true
+				job.Token = ""
+				job.Until = time.Time{}
+				changed = true
+			}
+		}
+	}
+	available := q.options.MaxJobs - activeHistoryJobs(d.Jobs)
+	for i := range d.Jobs {
+		if available <= 0 {
+			break
+		}
+		job := &d.Jobs[i]
+		if !job.Deferred || (head.ChainKey != "" && job.Next > head.Number) {
+			continue
+		}
+		job.Deferred = false
+		available--
+		changed = true
+	}
+	return changed
 }
 
 func compactCompletedHistoryJobs(d *historyQueueDisk) {
@@ -950,6 +1006,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 			return HistoryClaim{}, ErrHistoryIdle
 		}
 	}
+	admissionChanged := q.refreshHistoryAdmission(&d)
 	pending, e := q.store.pendingHistoryBaseline()
 	if e != nil {
 		return HistoryClaim{}, e
@@ -978,7 +1035,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	var overdue time.Time
 	retryPriorityBefore := now.Add(-q.options.ClaimTTL)
 	for i, j := range d.Jobs {
-		if j.Done || now.Before(j.RetryAt) {
+		if j.Done || j.Deferred || now.Before(j.RetryAt) {
 			continue
 		}
 		if q.store.durable.Block.ChainKey != "" && j.Next > q.store.durable.Block.Number {
@@ -1013,7 +1070,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		c := HistoryClaim{Height: j.Next, From: j.From, Attempts: &attempts, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
 		return c, q.save(ctx, d, b)
 	}
-	if switched || registered {
+	if switched || admissionChanged || registered {
 		if e = q.save(ctx, d, b); e != nil {
 			return HistoryClaim{}, e
 		}
@@ -1256,6 +1313,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 		if st.ScopeStale {
 			j.Next = j.From
 			j.Done = false
+			j.Deferred = true
 		}
 		if st.ScopeStale || d.OwnerGeneration != q.store.durable.OnlineGeneration {
 			j.Token = ""
@@ -1266,7 +1324,12 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 			st.Covered = append(st.Covered, domain.Gap{From: j.From, To: j.Next - 1})
 		}
 		if !j.Done {
-			st.ActiveJobs++
+			if j.Deferred {
+				st.DeferredJobs++
+				st.DeferredBlocks = addHistoryRangeCount(st.DeferredBlocks, j.Next, j.To)
+			} else {
+				st.ActiveJobs++
+			}
 			reason := j.LastError
 			if reason == "" {
 				reason = j.Reason

@@ -986,6 +986,73 @@ func TestHistoryQueueRepeatedDatasetBindingRetainsOneCopy(t *testing.T) {
 	}
 }
 
+func TestHistoryDatasetRebindDefersOverflowUntilClaimCapacityReturns(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := historyQueue(t, s, 1)
+	for _, height := range []uint64{1, 3, 5} {
+		if err = q.Enqueue(ctx, []domain.Gap{{From: height, To: height}}); err != nil {
+			t.Fatal(err)
+		}
+		claim, claimErr := q.Claim(ctx, time.Now())
+		if claimErr != nil || claim.Height != height {
+			t.Fatal(claim, claimErr)
+		}
+		if err = q.Complete(ctx, claim, historyBatch(height), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, err := q.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataset, _ := domain.Hash("new historical event projection")
+	if err = q.BindDataset(ctx, dataset, domain.LegacyV2SwapDecoder, s.DurableRef()); err != nil {
+		t.Fatal(err)
+	}
+	status, err := q.Status(ctx)
+	if err != nil || status.ActiveJobs != 1 || status.DeferredJobs != 2 ||
+		status.DeferredBlocks != 2 || status.BacklogBlocks != 3 || status.FactBlocks != 0 {
+		t.Fatal(status, err)
+	}
+	if _, err = q.FactsAt(ctx, old.DatasetID, old.Revision, 5); err != nil {
+		t.Fatal("previous dataset facts were lost", err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	q, err = reopened.OpenHistoryQueue(HistoryQueueOptions{Chain: "evm:31337", DatasetID: dataset, MaxJobs: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, height := range []uint64{1, 3, 5} {
+		claim, claimErr := q.Claim(ctx, time.Now())
+		if claimErr != nil || claim.Height != height {
+			t.Fatal(claim, claimErr)
+		}
+		status, err = q.Status(ctx)
+		if err != nil || status.ActiveJobs != 1 || status.DeferredJobs != 2-i {
+			t.Fatal(status, err)
+		}
+		if err = q.Complete(ctx, claim, historyBatch(height), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, err = q.Status(ctx)
+	if err != nil || !status.Complete || status.FactBlocks != 3 || status.BacklogBlocks != 0 {
+		t.Fatal(status, err)
+	}
+}
+
 func TestHistoryReviewBaselineHIsIndependentAndNeverSnapshotFactProof(t *testing.T) {
 	dir := t.TempDir()
 	s, e := Open(dir, "chain-parser-go", 1, 128)

@@ -19,6 +19,7 @@ pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
 pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
 pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
 pub const MAX_LOCAL_SPLIT_ORDER_SWAPS: usize = MAX_SPLITS * (MAX_SPLITS - 1) / 2;
+pub const MAX_LOCAL_SPLIT_MERGES: usize = MAX_SPLITS * (MAX_SPLITS - 1);
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
@@ -538,6 +539,36 @@ fn novel_off_grid_order(
     seen.insert(candidate.clone()).then_some(candidate)
 }
 
+pub(super) fn merge_split_route_neighbors(
+    total: &Amount,
+    parts: usize,
+    plan: &[(usize, BigUint)],
+    seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    mut qualify: impl FnMut(&mut [(usize, BigUint)]) -> Result<bool>,
+) -> Result<Vec<Vec<(usize, BigUint)>>> {
+    // Full single routes already compete under the single-route budget.
+    if plan.len() < 3 || total.0 <= BigUint::from(parts) {
+        return Ok(Vec::new());
+    }
+    let mut candidates = Vec::new();
+    for (donor, (_, quantity)) in plan.iter().enumerate() {
+        for (recipient, (path, _)) in plan.iter().enumerate() {
+            if donor == recipient {
+                continue;
+            }
+            let mut candidate = plan.to_vec();
+            candidate[recipient].1 += quantity;
+            candidate.remove(donor);
+            if qualify(&mut candidate)? {
+                if let Some(candidate) = novel_off_grid_order(total, parts, candidate, *path, seen) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 pub(super) fn shared_split_order_neighbors<'a>(
     total: &Amount,
     parts: usize,
@@ -584,6 +615,26 @@ pub(super) fn shared_split_order_neighbors<'a>(
         }
     }
     Ok(candidates)
+}
+
+#[test]
+fn merge_split_neighbors_preserve_total_and_survivor_order() {
+    let total = Amount(BigUint::from(20u64));
+    let plan = [(0, 5u64.into()), (1, 6u64.into()), (2, 9u64.into())];
+    let mut seen = BTreeSet::new();
+    let candidates =
+        merge_split_route_neighbors(&total, 4, &plan, &mut seen, |_| Ok(true)).unwrap();
+
+    assert!(candidates.contains(&vec![(0, 14u64.into()), (1, 6u64.into())]));
+    assert!(candidates.len() <= plan.len() * (plan.len() - 1));
+    for candidate in candidates {
+        assert_eq!(candidate.len(), 2);
+        assert!(candidate[0].0 < candidate[1].0);
+        assert_eq!(
+            candidate.iter().map(|(_, amount)| amount).sum::<BigUint>(),
+            total.0
+        );
+    }
 }
 
 #[test]
@@ -1770,14 +1821,18 @@ fn optimize_inner<'a>(
             };
             let replacing = step.is_zero();
             off_grid = if replacing {
-                let mut neighbors = shared_split_order_neighbors(
-                    input, limits.parts, &center, pools, |index| &paths[index].edges,
-                    &mut off_grid_seeds, |_| solver.check_time().map(|()| true),
+                let qualify = |_: &mut [(usize, BigUint)]| solver.check_time().map(|()| true);
+                let mut neighbors = merge_split_route_neighbors(
+                    input, limits.parts, &center, &mut off_grid_seeds, qualify,
                 )?;
+                neighbors.extend(shared_split_order_neighbors(
+                    input, limits.parts, &center, pools, |index| &paths[index].edges,
+                    &mut off_grid_seeds, qualify,
+                )?);
                 let alternatives = (0..paths.len()).filter(|&path| solver.can_split[path]);
-                neighbors.extend(split_route_replacements(input, limits.parts, &center, alternatives, &mut off_grid_seeds, |_| {
-                    solver.check_time().map(|()| true)
-                })?);
+                neighbors.extend(split_route_replacements(
+                    input, limits.parts, &center, alternatives, &mut off_grid_seeds, qualify,
+                )?);
                 neighbors
             } else {
                 integer_split_neighbors(input, limits.parts, &center, &step, &mut off_grid_seeds)

@@ -9,7 +9,7 @@ pub mod shared_v2;
 pub use search::{
     optimize_with_candidate_checks, optimize_with_costs, optimize_with_costs_and_refinement,
     optimize_with_limits, optimize_with_refinement_cutoff, OptimizationLimits, OptimizationResult,
-    EXACT_IN_GRID_PREFIXES_PER_CELL, MAX_LOCAL_SPLIT_ORDER_SWAPS,
+    EXACT_IN_GRID_PREFIXES_PER_CELL, MAX_LOCAL_SPLIT_MERGES, MAX_LOCAL_SPLIT_ORDER_SWAPS,
     MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS, MAX_SPLITS,
 };
 use serde::{Deserialize, Serialize};
@@ -325,7 +325,7 @@ impl AllocationExecution<'_> {
 }
 
 pub const GRID_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_GRID_PROBES_V1";
-pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V31";
+pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V32";
 pub const SPLIT_SEED_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_ORDERED_SPLIT_SEEDS_V1";
 
 /// Number of ordered grid plans, capped at one above the evaluation budget.
