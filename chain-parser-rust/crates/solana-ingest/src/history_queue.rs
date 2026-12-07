@@ -238,6 +238,8 @@ pub struct HistoryClaim {
     pub(crate) deferred_rpc_source_fingerprint: Option<String>,
     #[serde(skip)]
     pub(crate) first_block_hint: Option<history_runtime::HistoryEdge>,
+    #[serde(skip)]
+    pub(crate) last_block_hint: Option<history_runtime::HistoryEdge>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RpcReceipt {
@@ -818,6 +820,7 @@ impl State {
             preferred_rpc_source_fingerprint: job.preferred_rpc_source_fingerprint.clone(),
             deferred_rpc_source_fingerprint: job.deferred_rpc_source_fingerprint.clone(),
             first_block_hint: None,
+            last_block_hint: None,
         })
     }
 
@@ -1046,10 +1049,7 @@ fn merge_boundary(
     stored: &history_runtime::HistoryEdge,
     observed: &history_runtime::HistoryEdge,
 ) -> Result<Option<history_runtime::HistoryEdge>> {
-    if stored.predecessor != observed.predecessor
-        || matches!((&stored.successor, &observed.successor), (Some(a), Some(b)) if a != b)
-        || matches!((stored.successor_height, observed.successor_height), (Some(a), Some(b)) if a != b)
-    {
+    if !stored.agrees_with(observed) {
         return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
     }
     if (stored.successor.is_none() && observed.successor.is_some())
@@ -2389,20 +2389,17 @@ impl HistoryQueue {
         batch.put(KEY, encoded);
         let revision = format!("{}/{:020}", hash(&s.dataset)?, s.canonical_revision);
         for claim in &mut claims {
-            let key = format!("history_boundary/v1/{revision}/{:020}", claim.from);
-            if let Some(raw) = db
-                .db
-                .get_pinned(key.as_bytes())
-                .map_err(|_| err("HISTORY_READ"))?
-            {
-                let edge: history_runtime::HistoryEdge =
-                    serde_json::from_slice(&raw).map_err(|_| err("HISTORY_CORRUPT"))?;
-                if edge
-                    .successor
-                    .as_ref()
-                    .is_some_and(|(slot, _)| (claim.from..=claim.to).contains(slot))
+            for (boundary, hint) in [
+                (claim.from, &mut claim.first_block_hint),
+                (claim.to + 1, &mut claim.last_block_hint),
+            ] {
+                let key = format!("history_boundary/v1/{revision}/{boundary:020}");
+                if let Some(raw) = db
+                    .db
+                    .get_pinned(key.as_bytes())
+                    .map_err(|_| err("HISTORY_READ"))?
                 {
-                    claim.first_block_hint = Some(edge);
+                    *hint = Some(serde_json::from_slice(&raw).map_err(|_| err("HISTORY_CORRUPT"))?);
                 }
             }
         }

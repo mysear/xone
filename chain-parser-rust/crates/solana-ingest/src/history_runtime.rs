@@ -783,6 +783,7 @@ fn can_probe_retention(error: &xone_domain::Error) -> bool {
 
 fn source_retry_priority(error: &xone_domain::Error) -> u8 {
     match error.0.as_str() {
+        PINNED_BOUNDARY_MISMATCH | PINNED_HEAD_MISMATCH => 6,
         "HISTORY_RESPONSE_BUDGET" | RPC_RESPONSE_LIMIT => 5,
         // These observations can trigger a retention-floor probe.
         "HISTORY_RPC_PRUNED" => 4,
@@ -1088,7 +1089,23 @@ pub(crate) struct HistoryEdge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor_height: Option<u64>,
 }
+const PINNED_BOUNDARY_MISMATCH: &str = "HISTORY_PINNED_BOUNDARY_MISMATCH";
+const PINNED_HEAD_MISMATCH: &str = "HISTORY_PINNED_HEAD_MISMATCH";
+
 impl HistoryEdge {
+    pub(crate) fn agrees_with(&self, observed: &Self) -> bool {
+        self.predecessor == observed.predecessor
+            && !matches!((&self.successor, &observed.successor), (Some(a), Some(b)) if a != b)
+            && !matches!((self.successor_height, observed.successor_height), (Some(a), Some(b)) if a != b)
+    }
+
+    fn require_pin(&self, observed: &Self) -> Result<()> {
+        if !self.agrees_with(observed) {
+            return Err(err(PINNED_BOUNDARY_MISMATCH));
+        }
+        Ok(())
+    }
+
     fn from_block(block: &HistoryBlock) -> Self {
         Self {
             predecessor: (block.parent_slot, block.parent_hash.clone()),
@@ -1167,6 +1184,9 @@ pub(crate) fn validate_page(
     if let Some(hint) = &c.first_block_hint {
         extend_boundary_height(hint, &mut left, &mut right, p.produced.len())?;
     }
+    if let Some(hint) = c.last_block_hint.as_ref().filter(|_| p.to == c.to) {
+        backfill_boundary_height(hint, &mut left, &mut right, p.produced.len())?;
+    }
     Ok((left, right, bytes))
 }
 
@@ -1176,7 +1196,7 @@ pub(crate) fn extend_boundary_height(
     right: &mut HistoryEdge,
     produced: usize,
 ) -> Result<()> {
-    if prior.successor != left.successor || prior.predecessor != left.predecessor {
+    if !prior.agrees_with(left) {
         return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
     }
     if let Some(height) = prior.successor_height {
@@ -1199,7 +1219,7 @@ pub(crate) fn backfill_boundary_height(
     right: &mut HistoryEdge,
     produced: usize,
 ) -> Result<()> {
-    if right.successor != next.successor || right.predecessor != next.predecessor {
+    if !next.agrees_with(right) {
         return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
     }
     if let Some(height) = next.successor_height {
@@ -1903,6 +1923,7 @@ async fn closing_head_reads_share_only_pages_ready_before_dispatch() {
         preferred_rpc_source_fingerprint: None,
         deferred_rpc_source_fingerprint: None,
         first_block_hint: None,
+        last_block_hint: None,
     };
     let source = || PublicSource {
         http: reqwest::Client::new(),
@@ -2245,18 +2266,14 @@ impl PublicSource {
     async fn hinted_block(
         &self,
         slot: u64,
-        hash: &str,
         edge: &HistoryEdge,
         deadline: tokio::time::Instant,
     ) -> Result<Option<BlockEvidence>> {
         let result = self.block_evidence_before(slot, deadline).await?;
-        if result.as_ref().is_some_and(|read| {
-            read.block.hash != hash
-                || read.block.parent_slot != edge.predecessor.0
-                || read.block.parent_hash != edge.predecessor.1
-                || matches!((edge.successor_height, read.height), (Some(a), Some(b)) if a != b)
-        }) {
-            return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"));
+        if let Some(read) = &result {
+            let mut observed = HistoryEdge::from_block(&read.block);
+            observed.successor_height = read.height;
+            edge.require_pin(&observed)?;
         }
         Ok(result)
     }
@@ -2297,9 +2314,18 @@ impl PublicSource {
         heads: Option<&BatchHeads<'_>>,
         phase: HeadReadPhase,
     ) -> Result<HeadEvidence> {
-        match heads {
+        let result = match heads {
             Some(heads) => heads.read(self, claim, phase).await,
             None => self.head_receipts(claim).await,
+        };
+        match result {
+            Err(error)
+                if matches!(phase, HeadReadPhase::Opening)
+                    && error.0 == "HISTORY_CANONICAL_HEAD_CHANGED" =>
+            {
+                Err(err(PINNED_HEAD_MISMATCH))
+            }
+            result => result,
         }
     }
 
@@ -2559,12 +2585,7 @@ impl PublicSource {
         })
     }
 
-    async fn successor_lookup(
-        &self,
-        to: u64,
-        head: u64,
-        expected: Option<u64>,
-    ) -> Result<(RpcReceipt, u64)> {
+    async fn successor_lookup(&self, to: u64, head: u64) -> Result<(RpcReceipt, u64)> {
         let lookup = self
             .receipt(
                 "getBlocksWithLimit",
@@ -2579,7 +2600,7 @@ impl PublicSource {
             [] => return Err(err("HISTORY_RPC_UNAVAILABLE")),
             [row] => row
                 .as_u64()
-                .filter(|s| to < *s && *s <= head && expected.is_none_or(|slot| *s == slot))
+                .filter(|s| to < *s && *s <= head)
                 .ok_or_else(|| err("HISTORY_SUCCESSOR_UNKNOWN"))?,
             _ => return Err(err("HISTORY_SUCCESSOR_UNKNOWN")),
         };
@@ -2591,36 +2612,61 @@ impl PublicSource {
         c: &HistoryClaim,
         to: u64,
         head_parent: u64,
+        head_height: Option<u64>,
         expected: Option<u64>,
-    ) -> Result<(Vec<RpcReceipt>, (u64, String))> {
-        let anchored_parent = || (head_parent, c.head.parent_hash.clone());
+    ) -> Result<(Vec<RpcReceipt>, HistoryEdge)> {
+        let pin = c.last_block_hint.as_ref().filter(|_| to == c.to);
+        let pinned_slot = pin.and_then(|edge| edge.successor.as_ref().map(|(slot, _)| *slot));
+        let check_pin = |observed: HistoryEdge| -> Result<HistoryEdge> {
+            if let Some(pin) = pin {
+                pin.require_pin(&observed)?;
+            }
+            Ok(observed)
+        };
+        let anchored = || {
+            check_pin(HistoryEdge {
+                predecessor: (head_parent, c.head.parent_hash.clone()),
+                successor: Some((c.head.slot, c.head.hash.clone())),
+                successor_height: head_height,
+            })
+        };
         if head_parent <= to {
             if expected.is_some() {
                 return Err(err("HISTORY_SUCCESSOR_UNKNOWN"));
             }
-            return Ok((Vec::new(), anchored_parent()));
+            return Ok((Vec::new(), anchored()?));
         }
-        // A shortened page has an exact hint from its original listing.
-        // A complete page can start with the adjacent slot, but only the
-        // fresh lookup decides which header belongs in the proof.
+        let expected = expected.or(pinned_slot);
         let candidate = expected.unwrap_or(to + 1);
+        if candidate > c.head.slot {
+            return Err(err(PINNED_BOUNDARY_MISMATCH));
+        }
+        let lookup = async {
+            let (receipt, slot) = self.successor_lookup(to, c.head.slot).await?;
+            if expected.is_some_and(|expected| slot != expected) {
+                return Err(err(if pinned_slot.is_some() {
+                    PINNED_BOUNDARY_MISMATCH
+                } else {
+                    "HISTORY_SUCCESSOR_UNKNOWN"
+                }));
+            }
+            Ok((receipt, slot))
+        };
         if candidate == c.head.slot {
             // Any earlier slot would disagree with the expected successor.
             // The finalized head already has opening and closing receipts.
-            let (lookup, _) = self
-                .successor_lookup(to, c.head.slot, Some(candidate))
-                .await?;
-            return Ok((vec![lookup], anchored_parent()));
+            let (receipt, _) = lookup.await?;
+            return Ok((vec![receipt], anchored()?));
         }
         let ((lookup, slot), matched_header) = {
-            let mut lookup = std::pin::pin!(self.successor_lookup(to, c.head.slot, expected));
+            let mut lookup = std::pin::pin!(lookup);
             let mut candidate_read = std::pin::pin!(self.header_receipt(candidate));
             let (found, candidate_result) = tokio::select! {
                 found = &mut lookup => (found?, None),
                 result = &mut candidate_read => (lookup.await?, Some(result)),
             };
             if found.1 == c.head.slot {
-                return Ok((vec![found.0], anchored_parent()));
+                return Ok((vec![found.0], anchored()?));
             }
             let matched_header = if found.1 == candidate {
                 Some(match candidate_result {
@@ -2637,8 +2683,14 @@ impl PublicSource {
             Some(block) => block,
             None => self.header_receipt(slot).await?,
         };
-        let (_, parent, parent_hash) = header(slot, &value(&block)?, xone_observability::now_ms())?;
-        Ok((vec![lookup, block], (parent, parent_hash)))
+        let observed = value(&block)?;
+        let (hash, parent, parent_hash) = header(slot, &observed, xone_observability::now_ms())?;
+        let edge = check_pin(HistoryEdge {
+            predecessor: (parent, parent_hash),
+            successor: Some((slot, hash)),
+            successor_height: block_time_and_height(&observed).1,
+        })?;
+        Ok((vec![lookup, block], edge))
     }
 
     async fn enumerate_range(&self, from: u64, to: u64) -> Result<RpcReceipt> {
@@ -2674,14 +2726,16 @@ impl PublicSource {
         let start = tokio::time::Instant::now();
         let initial_budget = self.remaining.load(Ordering::Relaxed);
         self.proof_reserve = (initial_budget / 8).min(MAX_PAGE_PROOF_RESERVE_BYTES);
-        let hint = c.first_block_hint.as_ref().and_then(|edge| {
-            edge.successor
-                .as_ref()
-                .map(|(slot, hash)| (edge, *slot, hash.as_str()))
-        });
-        let mut first_read: Option<BlockRead<'_>> = hint.map(|(edge, slot, hash)| {
-            Box::pin(self.hinted_block(slot, hash, edge, deadline)) as BlockRead<'_>
-        });
+        let left_slot = c
+            .first_block_hint
+            .as_ref()
+            .and_then(|edge| edge.successor.as_ref().map(|(slot, _)| *slot));
+        let hint = c
+            .first_block_hint
+            .as_ref()
+            .zip(left_slot.filter(|slot| (c.from..=c.to).contains(slot)));
+        let mut first_read: Option<BlockRead<'_>> = hint
+            .map(|(edge, slot)| Box::pin(self.hinted_block(slot, edge, deadline)) as BlockRead<'_>);
         let mut open = std::pin::pin!(async {
             let mut head = std::pin::pin!(self.check_head(c, heads, HeadReadPhase::Opening));
             let mut listing = std::pin::pin!(self.enumerate_range(c.from, c.to));
@@ -2708,12 +2762,19 @@ impl PublicSource {
         let head_time_and_height = opening.time_and_height;
         let mut opening = opening.receipts;
         let slots = self.enumerated_slots(c.from, c.to, &initial_listing)?;
-        if let Some((_, expected, _)) = hint {
-            match slots.first() {
-                Some(slot) if *slot == expected => {}
-                None => return Err(err("HISTORY_COVERAGE_UNKNOWN")),
-                Some(_) => return Err(err("HISTORY_ADJACENT_PAGE_CONFLICT")),
-            }
+        let left_expected = left_slot.filter(|slot| *slot <= c.to);
+        let right_expected = c
+            .last_block_hint
+            .as_ref()
+            .map(|edge| (edge.predecessor.0 >= c.from).then_some(edge.predecessor.0));
+        if slots.is_empty() && (left_expected.is_some() || right_expected.flatten().is_some()) {
+            return Err(err("HISTORY_COVERAGE_UNKNOWN"));
+        }
+        let left_listing_conflict = left_slot.is_some() && slots.first().copied() != left_expected;
+        let right_listing_conflict =
+            right_expected.is_some_and(|slot| slots.last().copied() != slot);
+        if left_listing_conflict || right_listing_conflict {
+            return Err(err(PINNED_BOUNDARY_MISMATCH));
         }
         // A shortened page needs a range proof and then a second head check.
         // Use two metadata rounds at the observed opening pace as an estimate.
@@ -2732,7 +2793,7 @@ impl PublicSource {
         // The listing has confirmed the hinted first slot. Seed the height
         // check from its durable boundary even if the fresh RPC omits it.
         let mut last_height = hint
-            .and_then(|(edge, _, _)| edge.successor_height)
+            .and_then(|(edge, _)| edge.successor_height)
             .map(|height| (0, height));
         let mut block_evidence = Vec::with_capacity(2 * slots.len());
         let mut retained_bytes = opening.iter_mut().try_fold(0usize, |len, receipt| {
@@ -2761,44 +2822,52 @@ impl PublicSource {
             } else {
                 deadline
             };
-            let reads =
-                if slots.len() == 1 {
-                    // The exact listing has fixed the boundary of any successful
-                    // page. Prove it during the block read, then recheck the head.
-                    let (block, successor) = tokio::try_join!(
-                        self.await_block_read(batch[0], block_deadline, first_read.take()),
-                        self.successor_receipts(c, c.to, head_parent, None),
-                    )?;
-                    full_successor = Some(Ok(successor));
-                    Ok(block.into_iter().collect())
-                } else {
-                    let mut reads = std::pin::pin!(self.block_wave_before(
-                        batch,
-                        block_deadline,
-                        minimum_tail_wait,
-                        first_read.take(),
-                    ));
-                    if batch.len() == tail.len() && head_parent > c.to {
-                        let successor = pending_successor.insert(Box::pin(
-                            self.successor_receipts(c, c.to, head_parent, None),
-                        ));
-                        tokio::select! {
-                            biased;
-                            // Start the block reads first. The successor can use
-                            // a permit as soon as one response finishes.
-                            result = &mut reads => result,
-                            proof = successor => {
-                                full_successor = Some(proof);
-                                reads.await
-                            }
+            let reads = if slots.len() == 1 {
+                // The exact listing has fixed the boundary of any successful
+                // page. Prove it during the block read, then recheck the head.
+                let (block, successor) = tokio::try_join!(
+                    self.await_block_read(batch[0], block_deadline, first_read.take()),
+                    self.successor_receipts(c, c.to, head_parent, head_time_and_height.1, None),
+                )?;
+                full_successor = Some(Ok(successor));
+                Ok(block.into_iter().collect())
+            } else {
+                let mut reads = std::pin::pin!(self.block_wave_before(
+                    batch,
+                    block_deadline,
+                    minimum_tail_wait,
+                    first_read.take(),
+                ));
+                if batch.len() == tail.len() && head_parent > c.to {
+                    let successor = pending_successor.insert(Box::pin(self.successor_receipts(
+                        c,
+                        c.to,
+                        head_parent,
+                        head_time_and_height.1,
+                        None,
+                    )));
+                    tokio::select! {
+                        biased;
+                        // Start the block reads first. The successor can use
+                        // a permit as soon as one response finishes.
+                        result = &mut reads => result,
+                        proof = successor => {
+                            full_successor = Some(match proof {
+                                Err(error) if error.0 == PINNED_BOUNDARY_MISMATCH => return Err(error),
+                                proof => proof,
+                            });
+                            reads.await
                         }
-                    } else {
-                        reads.await
                     }
-                };
+                } else {
+                    reads.await
+                }
+            };
             let wave = match reads {
                 Ok(receipts) => receipts,
-                Err(error) if !produced.is_empty() && source_budget_or_availability_error(&error) => {
+                Err(error)
+                    if !produced.is_empty() && source_budget_or_availability_error(&error) =>
+                {
                     deferred_slot = Some(batch[0]);
                     break;
                 }
@@ -2813,7 +2882,24 @@ impl PublicSource {
             }
             longest_wave = longest_wave.max(wave_started.elapsed());
             deferred_slot = batch.get(wave.len()).copied();
-            for BlockEvidence { block, height, mut receipts } in wave {
+            for BlockEvidence {
+                block,
+                height,
+                mut receipts,
+            } in wave
+            {
+                if produced.is_empty() {
+                    if let Some(pin) = &c.first_block_hint {
+                        let mut observed = HistoryEdge::from_block(&block);
+                        observed.successor_height = height;
+                        pin.require_pin(&observed)?;
+                    }
+                }
+                if c.last_block_hint.as_ref().is_some_and(|edge| {
+                    edge.predecessor.0 == block.slot && edge.predecessor.1 != block.hash
+                }) {
+                    return Err(err(PINNED_BOUNDARY_MISMATCH));
+                }
                 retained_bytes += receipts.iter_mut().try_fold(0usize, |len, receipt| {
                     receipt.encoded_len().map(|size| len + size + 1)
                 })?;
@@ -2884,12 +2970,18 @@ impl PublicSource {
             let retained = &slots[..page.produced.len()];
             // The selected prefix determines the only successor that the
             // page must prove. An unread tail is outside that boundary.
-            let (mut enumeration, (mut successor, (right_parent, right_parent_hash))) =
+            let (mut enumeration, (mut successor, right)) =
                 if let Some(&next) = slots.get(retained.len()) {
                     page.to = next - 1;
                     let evidence = tokio::try_join!(
                         self.enumerate_range(c.from, page.to),
-                        self.successor_receipts(c, page.to, head_parent, Some(next)),
+                        self.successor_receipts(
+                            c,
+                            page.to,
+                            head_parent,
+                            head_time_and_height.1,
+                            Some(next)
+                        ),
                     )?;
                     if self.enumerated_slots(c.from, page.to, &evidence.0)? != retained {
                         return Err(err("HISTORY_ENUMERATION_INCOMPLETE"));
@@ -2900,8 +2992,14 @@ impl PublicSource {
                         (Some(proof), _) => proof?,
                         (None, Some(read)) => read.await?,
                         (None, None) => {
-                            self.successor_receipts(c, page.to, head_parent, None)
-                                .await?
+                            self.successor_receipts(
+                                c,
+                                page.to,
+                                head_parent,
+                                head_time_and_height.1,
+                                None,
+                            )
+                            .await?
                         }
                     };
                     let enumeration = initial_listing
@@ -2909,9 +3007,24 @@ impl PublicSource {
                         .ok_or_else(|| err("HISTORY_ENUMERATION_MISSING"))?;
                     (enumeration, successor)
                 };
+            if page.produced.is_empty() {
+                if let Some(pin) = &c.first_block_hint {
+                    pin.require_pin(&right)?;
+                }
+            }
+            if let Some(height) = c
+                .last_block_hint
+                .as_ref()
+                .filter(|_| page.to == c.to)
+                .and_then(|pin| pin.successor_height)
+            {
+                verify_block_height(&mut last_height, page.produced.len(), Some(height))
+                    .map_err(|_| err(PINNED_BOUNDARY_MISMATCH))?;
+            }
             match page.produced.last() {
-                Some(last) if last.slot == right_parent && last.hash == right_parent_hash => {}
-                None if right_parent < page.from => {}
+                Some(last)
+                    if last.slot == right.predecessor.0 && last.hash == right.predecessor.1 => {}
+                None if right.predecessor.0 < page.from => {}
                 _ if head_parent <= page.to => {
                     return Err(err("HISTORY_ENUMERATION_HEAD_PARENT"));
                 }
@@ -2958,6 +3071,113 @@ impl PublicSource {
             });
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_durable_successor_qualifies_the_entire_history_read() {
+    use axum::{routing::post, Json, Router};
+
+    fn hash(byte: u8) -> String {
+        bs58::encode([byte; 32]).into_string()
+    }
+
+    let different_successor = Arc::new(AtomicBool::new(true));
+    let source_state = different_successor.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let wrong = source_state.load(Ordering::Relaxed);
+            async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "getGenesisHash" => json!(hash(99)),
+                    "getSlot" => json!(16),
+                    "getBlocks" => json!([12]),
+                    "getBlocksWithLimit" => json!([14]),
+                    "getBlock" => {
+                        let slot = request["params"][0].as_u64().unwrap();
+                        let parent = if slot == 14 { 12 } else { slot - 1 };
+                        let byte = if slot == 14 && wrong { 42 } else { slot as u8 };
+                        let height = if slot >= 14 { slot - 1 } else { slot };
+                        let mut block = json!({"blockhash":hash(byte),"parentSlot":parent,
+                        "previousBlockhash":hash(parent as u8),"blockTime":1,"blockHeight":height});
+                        match request["params"][1]["transactionDetails"].as_str().unwrap() {
+                            "full" => block["transactions"] = json!([]),
+                            "signatures" => block["signatures"] = json!([]),
+                            "none" => (),
+                            _ => unreachable!(),
+                        }
+                        block
+                    }
+                    _ => unreachable!(),
+                };
+                Json(json!({"jsonrpc":"2.0","id":1,"result":result}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let claim = HistoryClaim {
+        id: "pin".into(),
+        epoch: "epoch".into(),
+        session: 1,
+        attempt: 1,
+        lease_until_ms: 0,
+        dataset: HistoryDataset {
+            chain_key: "solana:localnet".into(),
+            genesis_hash: hash(99),
+            scope_hash: "scope".into(),
+            decoder_hash: "decoder".into(),
+            source_fingerprint: "source".into(),
+        },
+        canonical_revision: 1,
+        from: 12,
+        to: 13,
+        head: HistoryHead {
+            slot: 16,
+            hash: hash(16),
+            parent_hash: hash(15),
+            timestamp_ms: 1000,
+        },
+        last_rpc_source_fingerprint: None,
+        preferred_rpc_source_fingerprint: None,
+        deferred_rpc_source_fingerprint: None,
+        first_block_hint: None,
+        last_block_hint: Some(HistoryEdge {
+            predecessor: (12, hash(12)),
+            successor: Some((14, hash(14))),
+            successor_height: Some(13),
+        }),
+    };
+    let source = || PublicSource {
+        http: reqwest::Client::new(),
+        source: HistorySource {
+            url: url.clone(),
+            fingerprint: HistoryRegistration::rpc_fingerprint(&url).unwrap(),
+            retry_at: Arc::default(),
+        },
+        limits: HistoryLimits::default(),
+        remaining: Arc::new(AtomicUsize::new(64 << 10)),
+        proof_reserve: 0,
+        rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
+    };
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(3);
+    let rejected = source().fetch(&claim, deadline(), None).await;
+    assert_eq!(rejected.err().unwrap().0, PINNED_BOUNDARY_MISMATCH);
+    different_successor.store(false, Ordering::Relaxed);
+    let read = source().fetch(&claim, deadline(), None).await.unwrap();
+    let (_, right, _) = validate_page(
+        &claim,
+        &read.page,
+        &HistoryLimits::default(),
+        xone_observability::now_ms(),
+        false,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(right, claim.last_block_hint.unwrap());
+    server.abort();
 }
 
 #[cfg(test)]
@@ -3770,6 +3990,8 @@ impl HistoryRuntime {
                         || matches!(
                             e.0.as_str(),
                             "HISTORY_COVERAGE_UNKNOWN"
+                                | PINNED_BOUNDARY_MISMATCH
+                                | PINNED_HEAD_MISMATCH
                                 | "HISTORY_RETENTION_UNKNOWN"
                                 | "HISTORY_FINALIZED_HEAD_UNKNOWN"
                                 | "HISTORY_SOURCE_DEADLINE"
@@ -3819,6 +4041,12 @@ impl HistoryRuntime {
             .await
         {
             Ok(page) => Ok(HistoryRead::Page(Box::new(page))),
+            Err(error) if error.0 == PINNED_BOUNDARY_MISMATCH => {
+                Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"))
+            }
+            Err(error) if error.0 == PINNED_HEAD_MISMATCH => {
+                Err(err("HISTORY_CANONICAL_HEAD_CHANGED"))
+            }
             Err(cause)
                 if (can_probe_retention(&cause)
                     || source_budget_or_availability_error(&cause)

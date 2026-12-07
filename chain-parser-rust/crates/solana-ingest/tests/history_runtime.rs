@@ -3319,9 +3319,23 @@ async fn history_proves_the_retained_prefix_when_the_unused_tail_is_unavailable(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_pipelines_within_a_wave_and_across_a_committed_boundary() {
-    for (mode, head) in [(72, 103), (73, 130), (74, 130)] {
+    for (mode, head, use_backup) in [
+        (72, 103, false),
+        (73, 130, false),
+        (74, 130, false),
+        (74, 130, true),
+    ] {
         let (mut h, source, server) = setup(mode).await;
         source.head.store(head, Ordering::SeqCst);
+        let backup = if use_backup {
+            let chain = &mut h.cfg.config.chains[0];
+            let (url, source, task) = history_rpc(&chain.genesis_hash, "backup", 73).await;
+            source.head.store(head, Ordering::SeqCst);
+            chain.rpc_urls.push(url);
+            Some((source, task))
+        } else {
+            None
+        };
         h.cfg.config.history.solana_archive_max_pages = Some(if mode == 72 { 1 } else { 2 });
         h.cfg.config.history.solana_rpc_read_timeout_ms = Some(8000);
         h.cfg.config.startup.max_baseline_age_ms = 15000;
@@ -3351,6 +3365,7 @@ async fn history_pipelines_within_a_wave_and_across_a_committed_boundary() {
             match mode {
                 72 => q["records"] == 1,
                 73 => q["records"] == 2,
+                74 if use_backup => q["records"] == 2,
                 _ => q["last_error"] == "HISTORY_ADJACENT_PAGE_CONFLICT",
             }
         })
@@ -3363,6 +3378,7 @@ async fn history_pipelines_within_a_wave_and_across_a_committed_boundary() {
             match mode {
                 72 => 102,
                 73 => 129,
+                74 if use_backup => 129,
                 _ => 128,
             }
         );
@@ -3381,6 +3397,14 @@ async fn history_pipelines_within_a_wave_and_across_a_committed_boundary() {
             reads, 1,
             "one downloaded block should serve the verified page"
         );
+        if let Some((backup, task)) = backup {
+            assert!(backup.calls.lock().unwrap().iter().any(|call| {
+                call["method"] == "getBlock"
+                    && call["params"][0] == 129
+                    && call["params"][1]["transactionDetails"] == "full"
+            }));
+            task.abort();
+        }
         assert!(baseline(&url).await.status().is_success());
         parser.close().await;
         http.abort();
