@@ -575,7 +575,7 @@ impl Api {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
         let mut identity =
-            json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires});
+            json!({"request_hash":request_hash,"expires":expires});
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
         let path_policy = BTreeMap::from([
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
@@ -796,7 +796,6 @@ impl Api {
                 };
                 cached.plan = replacement.plan;
                 cached.shared_basis.clear();
-                identity["plan_hash"] = cached.plan.plan_hash.clone().into();
             }
             cached.quote_verification_evidence = evidence;
         }
@@ -809,6 +808,7 @@ impl Api {
                 &mut cached.response,
             )?);
         }
+        identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(
             &view,

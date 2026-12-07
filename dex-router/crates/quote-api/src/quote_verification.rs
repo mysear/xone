@@ -117,29 +117,70 @@ impl<'a> VerifiedRouteScope<'a> {
 }
 
 pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<String> {
+    let bad = || err("QUOTE_EXECUTION_BINDING_MISMATCH");
+    let plan_hash = quote["planHash"].as_str().filter(|hash| !hash.is_empty()).ok_or_else(bad)?;
+    if identity["plan_hash"] != plan_hash || identity["request_hash"] != quote["requestHash"]
+        || identity["expires"] != quote["validity"]["expiresAtMs"]
+    {
+        return Err(bad());
+    }
+    let exact_out = quote["kind"] == "EXACT_OUT";
+    let mut settlement_basis = &*quote;
     if let Some(selected) = quote.get("executionSelectionHash") {
+        let selection = &quote["quality"]["costRanking"]["executionSelection"];
         if !selected.is_string()
-            || quote["quality"]["costRanking"]["executionSelection"]["selectionHash"] != *selected
+            || selection["selectionHash"] != *selected
+            || selection["basisPlanHash"] != plan_hash
         {
             return Err(err("EXECUTION_SELECTION_HASH_MISMATCH"));
         }
         identity["execution_selection_hash"] = selected.clone();
+        settlement_basis = quote["quality"].get("orderedExecution")
+            .or_else(|| quote["quality"].get("sharedBasis"))
+            .filter(|basis| basis["planHash"] == plan_hash)
+            .ok_or_else(bad)?;
+        if quote.get("routeSettlementHash").is_some() || quote.get("routeSettlements").is_some() {
+            return Err(bad());
+        }
+    }
+    match (settlement_basis.get("routeSettlements"), settlement_basis.get("routeSettlementHash")) {
+        (Some(settlements), Some(digest)) if settlements.is_array() => {
+            let expected = if exact_out {
+                super::exact_out::settlement_hash(plan_hash, settlements)?
+            } else {
+                super::exact_in_settlement_hash(plan_hash, settlements)?
+            };
+            if *digest != expected {
+                return Err(bad());
+            }
+            identity["route_settlement_hash"] = expected.into();
+        }
+        (None, None) if !exact_out => {}
+        _ => return Err(bad()),
     }
     if quote["verification"]["level"] == "VERIFIED" {
-        let execution_block = &quote["verification"]["executionContextBlockHash"];
+        let verification = &quote["verification"];
+        let execution_block = &verification["executionContextBlockHash"];
         if !execution_block.is_string()
+            || verification["planHash"] != plan_hash
+            || verification["executionSelectionHash"] != quote["executionSelectionHash"]
             || identity.get("execution_selection_hash").is_some()
                 && quote["quality"]["costRanking"]["executionSelection"]["executionBlockHash"] != *execution_block
         {
             return Err(err("EXECUTION_SELECTION_HASH_MISMATCH"));
         }
         identity["verified_execution_block_hash"] = execution_block.clone();
-        if solana_simulation::is_verified_quote(quote) {
-            identity["verified_solana_evidence_id"] = quote["verification"]["evidenceId"].clone();
-        }
+        let evidence_id = verification["evidenceId"].as_str()
+            .filter(|id| !id.is_empty()).ok_or_else(bad)?;
+        let evidence_key = if solana_simulation::is_verified_quote(quote) {
+            "verified_solana_evidence_id"
+        } else {
+            "verified_evm_evidence_id"
+        };
+        identity[evidence_key] = evidence_id.into();
     }
     let digest = hash(&identity)?;
-    let id = if quote["kind"] == "EXACT_OUT" {
+    let id = if exact_out {
         format!("xo-{digest}")
     } else {
         digest
@@ -148,15 +189,39 @@ pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<St
     Ok(id)
 }
 
+#[cfg(test)]
+fn settlement_quote(kind: &str) -> Value {
+    let settlements = json!([{"routeIndex":0}]);
+    let digest = if kind == "EXACT_OUT" {
+        super::exact_out::settlement_hash("same plan", &settlements)
+    } else {
+        super::exact_in_settlement_hash("same plan", &settlements)
+    }.unwrap();
+    json!({
+        "kind":kind,"planHash":"same plan","requestHash":"same request",
+        "validity":{"expiresAtMs":1000},
+        "routeSettlements":settlements,"routeSettlementHash":digest,
+    })
+}
+
 #[test]
 fn quote_ids_bind_the_final_selection_for_both_amount_directions() {
     let identity = json!({"plan_hash":"same plan", "expires":1000, "request_hash":"same request"});
     for (kind, prefix) in [("EXACT_IN", ""), ("EXACT_OUT", "xo-")] {
-        let mut ordered = json!({"kind":kind});
+        let mut ordered = settlement_quote(kind);
         let ordered_id = bind_quote_id(identity.clone(), &mut ordered).unwrap();
-        assert_eq!(ordered_id, format!("{prefix}{}", hash(&identity).unwrap()));
-        let mut shared = json!({"kind":kind,"executionSelectionHash":"first",
-            "quality":{"costRanking":{"executionSelection":{"selectionHash":"first"}}}});
+        let mut with_settlement = identity.clone();
+        with_settlement["route_settlement_hash"] = ordered["routeSettlementHash"].clone();
+        assert_eq!(ordered_id, format!("{prefix}{}", hash(&with_settlement).unwrap()));
+        let mut shared = ordered.clone();
+        let fields = shared.as_object_mut().unwrap();
+        let settlements = fields.remove("routeSettlements").unwrap();
+        let digest = fields.remove("routeSettlementHash").unwrap();
+        shared["executionSelectionHash"] = "first".into();
+        shared["quality"] = json!({
+            "orderedExecution":{"planHash":"same plan","routeSettlements":settlements,"routeSettlementHash":digest},
+            "costRanking":{"executionSelection":{"selectionHash":"first","basisPlanHash":"same plan"}},
+        });
         let first_id = bind_quote_id(identity.clone(), &mut shared).unwrap();
         assert_ne!(first_id, ordered_id);
         assert_eq!(shared["quoteId"], first_id);
@@ -170,6 +235,14 @@ fn quote_ids_bind_the_final_selection_for_both_amount_directions() {
         let second_id = bind_quote_id(identity.clone(), &mut shared).unwrap();
         assert_ne!(second_id, first_id);
         assert_eq!(shared["quoteId"], second_id);
+        shared["quality"]["sharedBasis"] = shared["quality"].as_object_mut().unwrap()
+            .remove("orderedExecution").unwrap();
+        assert_eq!(bind_quote_id(identity.clone(), &mut shared).unwrap(), second_id);
+
+        shared["quality"]["sharedBasis"]["routeSettlements"][0]["routeIndex"] = 1.into();
+        assert_eq!(bind_quote_id(identity.clone(), &mut shared).unwrap_err().0, "QUOTE_EXECUTION_BINDING_MISMATCH");
+        ordered["planHash"] = "superseded plan".into();
+        assert_eq!(bind_quote_id(identity.clone(), &mut ordered).unwrap_err().0, "QUOTE_EXECUTION_BINDING_MISMATCH");
     }
 }
 
@@ -177,23 +250,31 @@ fn quote_ids_bind_the_final_selection_for_both_amount_directions() {
 fn verified_quote_ids_bind_the_observed_successor_for_ordered_and_shared_execution() {
     let identity = json!({"plan_hash":"same plan", "expires":1000, "request_hash":"same request"});
     for kind in ["EXACT_IN", "EXACT_OUT"] {
-        let mut quote = json!({
-            "kind":kind,
-            "verification":{"level":"VERIFIED","executionContextBlockHash":"first"},
-        });
+        let mut quote = settlement_quote(kind);
+        quote["verification"] = json!({"level":"VERIFIED","planHash":"same plan",
+            "executionContextBlockHash":"first","evidenceId":"proof"});
         let first = bind_quote_id(identity.clone(), &mut quote).unwrap();
         quote["verification"]["executionContextBlockHash"] = "second".into();
         let second = bind_quote_id(identity.clone(), &mut quote).unwrap();
         assert_ne!(first, second);
+        quote["verification"]["evidenceId"] = "other proof".into();
+        assert_ne!(bind_quote_id(identity.clone(), &mut quote).unwrap(), second);
 
         quote["executionSelectionHash"] = "shared".into();
+        let fields = quote.as_object_mut().unwrap();
+        let settlements = fields.remove("routeSettlements").unwrap();
+        let digest = fields.remove("routeSettlementHash").unwrap();
+        quote["quality"]["orderedExecution"] =
+            json!({"planHash":"same plan","routeSettlements":settlements,"routeSettlementHash":digest});
         quote["quality"]["costRanking"]["executionSelection"] =
-            json!({"selectionHash":"shared","executionBlockHash":"first"});
+            json!({"selectionHash":"shared","executionBlockHash":"first","basisPlanHash":"same plan"});
         assert_eq!(
             bind_quote_id(identity.clone(), &mut quote).unwrap_err().0,
             "EXECUTION_SELECTION_HASH_MISMATCH"
         );
         quote["quality"]["costRanking"]["executionSelection"]["executionBlockHash"] = "second".into();
+        assert_eq!(bind_quote_id(identity.clone(), &mut quote).unwrap_err().0, "EXECUTION_SELECTION_HASH_MISMATCH");
+        quote["verification"]["executionSelectionHash"] = "shared".into();
         assert_ne!(bind_quote_id(identity.clone(), &mut quote).unwrap(), second);
     }
 }
@@ -621,6 +702,7 @@ impl Api {
             "planHash":plan_hash,"snapshotRef":selected.view().reference,
             "requestHash":quote["requestHash"],"workerHash":replay["workerHash"],
             "bundleHash":replay["bundleHash"],"simulatorVersion":simulator_version,
+            "transactionCommitment":transaction_commitment(&replay)?,
             "nodeSimulation":native,
         });
         if let Some(hash) = execution_selection {
@@ -680,6 +762,79 @@ impl Api {
             return Err(err("QUOTE_EXPIRED"));
         }
         Ok(())
+    }
+}
+
+fn transaction_commitment(replay: &Value) -> Result<String> {
+    let transaction = replay.get("transaction").filter(|value| value.is_object())
+        .ok_or_else(|| err("SIMULATION_FAILED"))?;
+    hash(&(transaction, &replay["transactionContext"]))
+}
+
+pub(super) fn recheck_execution_evidence(
+    quote: &Value,
+    stored: &Value,
+    replay: &Value,
+    context: &xone_execution_plan::Context,
+) -> Result<()> {
+    let verification = &quote["verification"];
+    if stored["planHash"] != quote["planHash"]
+        || stored["requestHash"] != quote["requestHash"]
+        || stored["snapshotRef"] != quote["snapshotRef"]
+        || stored["nodeSimulation"] != replay["nodeSimulation"]
+        || stored["nodeSimulation"]["bindingHash"] != replay["bindingHash"]
+        || stored["bundleHash"] != replay["bundleHash"]
+        || stored["workerHash"] != replay["workerHash"]
+        || stored["executionSelectionHash"] != replay["executionSelectionHash"]
+        || quote["executionSelectionHash"] != replay["executionSelectionHash"]
+        || verification["executionSelectionHash"] != replay["executionSelectionHash"]
+        || stored["routeLimits"] != replay["routeLimits"]
+        || verification["routeLimits"] != replay["routeLimits"]
+        || stored["transactionCommitment"] != transaction_commitment(replay)?
+        || verification["evidenceId"] != hash(stored)?
+    {
+        return Err(err("SIMULATION_FAILED"));
+    }
+    if replay["executionSelectionHash"].is_null() {
+        candidate_costs::recheck_ordered_fee(quote, replay, context)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_replay_binds_transaction_context_and_limits() {
+    let context = xone_execution_plan::Context {
+        chain_key: "evm:1".into(), caller: "caller".into(), recipient: "recipient".into(),
+        sell_token: "sell".into(), buy_token: "buy".into(), deadline_ms: 1000, slippage_bps: 10,
+    };
+    let replay = json!({
+        "transaction":{"data":"0x01"},"transactionContext":{"gasLimit":200},
+        "routeLimits":[{"minBuyAmount":"50"}],"nodeSimulation":{"bindingHash":"binding"},
+        "bindingHash":"binding","bundleHash":"bundle","workerHash":"worker",
+    });
+    let stored = json!({
+        "planHash":"plan","requestHash":"request","snapshotRef":{"block":"source"},
+        "nodeSimulation":replay["nodeSimulation"],"bundleHash":replay["bundleHash"],
+        "workerHash":replay["workerHash"],"routeLimits":replay["routeLimits"],
+        "transactionCommitment":transaction_commitment(&replay).unwrap(),
+    });
+    let quote = json!({
+        "kind":"EXACT_OUT","planHash":"plan","requestHash":"request","snapshotRef":stored["snapshotRef"],
+        "verification":{"routeLimits":stored["routeLimits"],"evidenceId":hash(&stored).unwrap()},
+    });
+    assert!(recheck_execution_evidence(&quote, &stored, &replay, &context).is_ok());
+    for (field, changed) in [
+        ("transaction", json!({"data":"0x02"})),
+        ("transactionContext", json!({"gasLimit":201})),
+        ("routeLimits", json!([{"minBuyAmount":"49"}])),
+        ("bindingHash", json!("other binding")),
+    ] {
+        let mut mismatched = replay.clone();
+        mismatched[field] = changed;
+        assert_eq!(
+            recheck_execution_evidence(&quote, &stored, &mismatched, &context).unwrap_err().0,
+            "SIMULATION_FAILED",
+        );
     }
 }
 

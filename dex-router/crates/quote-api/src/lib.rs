@@ -1066,13 +1066,10 @@ impl Api {
             return Err(err("BUDGET_EXHAUSTED"));
         }
         let mut identity =
-            json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires});
+            json!({"request_hash":request_hash,"expires":expires});
         let route_settlement_hash = route_settlements.as_ref()
             .map(|settlements| exact_in_settlement_hash(&plan.plan_hash, settlements))
             .transpose()?;
-        if let Some(digest) = &route_settlement_hash {
-            identity["route_settlement_hash"] = digest.clone().into();
-        }
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
         let protocol_view_ids = view.protocol_bindings(
             plan.allocation
@@ -1193,12 +1190,6 @@ impl Api {
                 };
                 cached.plan = replacement.plan;
                 cached.shared_basis.clear();
-                identity["plan_hash"] = cached.plan.plan_hash.clone().into();
-                if let Some(settlement) = cached.response.get("routeSettlementHash") {
-                    identity["route_settlement_hash"] = settlement.clone();
-                } else if let Some(fields) = identity.as_object_mut() {
-                    fields.remove("route_settlement_hash");
-                }
             }
             cached.quote_verification_evidence = evidence;
         }
@@ -1211,6 +1202,7 @@ impl Api {
                 &mut cached.response,
             )?);
         }
+        identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         let quote_id = quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(
             &view,
@@ -2721,15 +2713,9 @@ async fn run_simulation(
         let stored = cached
             .quote_verification_evidence()
             .ok_or_else(|| failure(err("SIMULATION_FAILED")))?;
-        if stored["nodeSimulation"] != response["nodeSimulation"]
-            || stored["bundleHash"] != response["bundleHash"]
-            || stored["workerHash"] != response["workerHash"]
-            || stored["executionSelectionHash"] != response["executionSelectionHash"]
-            || verification["executionSelectionHash"] != response["executionSelectionHash"]
-            || verification["evidenceId"] != xone_domain::hash(stored).map_err(failure)?
-        {
-            return Err(failure(err("SIMULATION_FAILED")));
-        }
+        quote_verification::recheck_execution_evidence(
+            cached.response(), stored, &response, cached.context(),
+        ).map_err(failure)?;
         api.recheck_verified_quote(Some(stored), cached.view(), cached.expires(), deadline)
             .await
             .map_err(failure)?;

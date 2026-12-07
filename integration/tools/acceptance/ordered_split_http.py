@@ -512,7 +512,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                                 'expires': quote['validity']['expiresAtMs'],
                                 'execution_selection_hash': choice['selectionHash']}
                     ordered_settlement = quote['quality']['orderedExecution'].get('routeSettlementHash')
-                    if not exact_out and ordered_settlement:
+                    if ordered_settlement:
                         identity['route_settlement_hash'] = ordered_settlement
                     require(quote['quoteId'] == ('xo-' if exact_out else '') + digest(identity),
                             'quote ID did not bind the selected execution')
@@ -676,6 +676,10 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         and verified_build['nodeSimulation'] == baseline
                         and verified_build['bindingHash'] == baseline['bindingHash']
                         and verified_build['planHash'] == verified['planHash']
+                        and verified_build.get('routeLimits') == proof.get('routeLimits')
+                        and proof['transactionCommitment'] == digest([
+                            verified_build['transaction'], verified_build.get('transactionContext')
+                        ])
                         and verified_build['requiresSignature'] and not verified_build['ready'], str(verified_build))
                 if quote.get('executionSelectionHash'):
                     choice = verified['quality']['costRanking']['executionSelection']
