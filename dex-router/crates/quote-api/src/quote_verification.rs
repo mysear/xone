@@ -312,29 +312,52 @@ impl Api {
         }
         let needs_gross_comparison = response["quality"]["costRanking"]["costAdjustmentApplied"] == false
             && (comparison.ranked.is_empty() || comparison.valuation_incomplete);
-        if supports_shared && needs_gross_comparison {
+        let remaining_shared = MAX_VERIFIED_SHARED_EXECUTIONS.saturating_sub(comparison.ranked.len());
+        let can_try_unpriced = remaining_shared > 0 && !comparison.unpriced.is_empty();
+        if supports_shared && (needs_gross_comparison || can_try_unpriced) {
             let candidate_backend = backend.clone();
             let candidate_basis = selected.clone();
             let config = self.config.clone();
             let cutoff = state_policy::candidate_refinement_cutoff(deadline);
+            let rejected = comparison.rejected.clone();
+            let unpriced = comparison.unpriced.clone();
+            let limit = if needs_gross_comparison {
+                MAX_VERIFIED_SHARED_EXECUTIONS
+            } else {
+                remaining_shared
+            };
             let search = tokio::task::spawn_blocking(move || {
                 candidate_costs::rank_gross_shared_executions(
-                    &config, &candidate_backend, &candidate_basis, cutoff, MAX_VERIFIED_SHARED_EXECUTIONS,
+                    &config, &candidate_backend, &candidate_basis, cutoff, limit,
+                    |hash| !rejected.contains(hash) && (needs_gross_comparison || unpriced.contains(hash)),
                 )
             });
-            let timed_out = comparison.refinement_deadline_hit;
-            comparison = tokio::time::timeout_at(deadline.into(), search)
-                .await.map_err(|_| err("BUDGET_EXHAUSTED"))?
-                .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
-            comparison.refinement_deadline_hit |= timed_out;
+            let join_until = if needs_gross_comparison { deadline } else { cutoff };
+            match tokio::time::timeout_at(join_until.into(), search).await {
+                Ok(gross) => {
+                    let gross = gross.map_err(|_| err("COMPUTE_TASK_FAILED"))??;
+                    comparison.refinement_deadline_hit |= gross.refinement_deadline_hit;
+                    if needs_gross_comparison {
+                        comparison.ranked = gross.ranked;
+                        comparison.comparable_count = gross.comparable_count;
+                    } else {
+                        comparison.gross_fallback = gross.ranked;
+                        comparison.comparable_count += gross.comparable_count;
+                    }
+                }
+                Err(_) if !needs_gross_comparison => comparison.refinement_deadline_hit = true,
+                Err(_) => return Err(err("BUDGET_EXHAUSTED")),
+            }
         }
-        if !ordered_execution_available && comparison.ranked.is_empty() {
+        if !ordered_execution_available && comparison.ranked.is_empty() && comparison.gross_fallback.is_empty() {
             let budget_hit = comparison.refinement_deadline_hit
                 || response["quality"]["budgetExhausted"] == true
                 || response["quality"]["optionalEvidenceDeadlineHit"] == true;
             return Err(err(if budget_hit { "BUDGET_EXHAUSTED" } else { "INDEPENDENT_SIMULATION_UNAVAILABLE" }));
         }
-        if comparison.ranked.is_empty() && ordered.is_empty() && !comparison.refinement_deadline_hit {
+        if comparison.ranked.is_empty() && comparison.gross_fallback.is_empty()
+            && ordered.is_empty() && !comparison.refinement_deadline_hit
+        {
             return self
                 .verify_execution(&backend, &selected, response, deadline)
                 .await
@@ -405,12 +428,14 @@ impl Api {
         response: &mut Value,
         deadline: Instant,
     ) -> Result<(Value, Option<local_simulation::Selection>)> {
-        let preference = if ordered_execution_available {
-            comparison.with_ordered(&ordered, matches!(selected, local_simulation::Selection::ExactOut(_)))
-        } else {
-            comparison.ranked.iter().map(VerificationCandidate::Shared).collect()
-        };
-        let candidate_limit_hit = comparison.comparable_count > comparison.ranked.len() || ordered.limit_hit();
+        let preference = comparison.verification_candidates(
+            &ordered,
+            ordered_execution_available,
+            matches!(selected, local_simulation::Selection::ExactOut(_)),
+        );
+        let candidate_limit_hit =
+            comparison.comparable_count > comparison.ranked.len() + comparison.gross_fallback.len()
+                || ordered.limit_hit();
         let total_attempts = preference.len();
         let mut attempts = Vec::with_capacity(total_attempts);
         let mut deadline_hit = comparison.refinement_deadline_hit;
@@ -423,12 +448,17 @@ impl Api {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
             let attempt_deadline = start + (deadline - start) / (total_attempts - index) as u32;
-            let shared = matches!(&candidate, VerificationCandidate::Shared(_));
+            let gross_fallback = matches!(&candidate, VerificationCandidate::GrossFallback(_));
+            let shared = matches!(&candidate, VerificationCandidate::Shared(_) | VerificationCandidate::GrossFallback(_));
             let mut attempt = json!({"kind": if shared { "SHARED" } else { "ORDERED" }, "planHash": response["planHash"]});
             let (mut promoted, replacement) = match candidate {
                 VerificationCandidate::Primary => (None, None),
-                VerificationCandidate::Shared(candidate) => {
+                VerificationCandidate::Shared(candidate) | VerificationCandidate::GrossFallback(candidate) => {
                     let mut candidate_quote = response.clone();
+                    if gross_fallback {
+                        use_gross_verification_objective(&mut candidate_quote)?;
+                        attempt["feeRankedFallback"] = true.into();
+                    }
                     candidate.apply(selected, &mut candidate_quote)?;
                     attempt["candidateHash"] = candidate.candidate_hash().clone();
                     (Some(candidate_quote), None)
@@ -634,6 +664,58 @@ impl Api {
             return Err(err("QUOTE_EXPIRED"));
         }
         Ok(())
+    }
+}
+
+fn use_gross_verification_objective(quote: &mut Value) -> Result<()> {
+    let exact_out = quote["kind"] == "EXACT_OUT";
+    let ranking = quote["quality"]["costRanking"].as_object_mut()
+        .ok_or_else(|| err("CANDIDATE_COST_DISCLOSURE_BINDING"))?;
+    let mut prior = serde_json::Map::new();
+    for key in [
+        "scope", "objective", "costAdjustmentApplied", "chainFeeCompleteness",
+        "optimizer", "selectedExecution",
+    ] {
+        if let Some(value) = ranking.remove(key) {
+            prior.insert(key.into(), value);
+        }
+    }
+    ranking.insert("feeRankedPrimary".into(), prior.into());
+    ranking.insert("costAdjustmentApplied".into(), false.into());
+    ranking.insert("scope".into(), "GROSS_AFTER_FEE_RANKED_VERIFICATION_REJECTION".into());
+    ranking.insert("chainFeeCompleteness".into(), "UNAVAILABLE".into());
+    ranking.insert("objective".into(), if exact_out {
+        "MINIMUM_REQUIRED_SELL_AMOUNT"
+    } else {
+        "MAXIMUM_GROSS_BUY_AMOUNT"
+    }.into());
+    Ok(())
+}
+
+#[test]
+fn gross_verification_fallback_keeps_previous_fee_evidence_separate() {
+    for (kind, objective) in [
+        ("EXACT_IN", "MAXIMUM_GROSS_BUY_AMOUNT"),
+        ("EXACT_OUT", "MINIMUM_REQUIRED_SELL_AMOUNT"),
+    ] {
+        let mut trial = json!({
+            "kind":kind,
+            "quality":{"costRanking":{
+                "costAdjustmentApplied":true,
+                "objective":"FEE_ADJUSTED",
+                "optimizer":{"selected_cost_token_units":"42"},
+                "selectedExecution":{"bindingHash":"old"},
+                "simulationAttempts":3,
+            }},
+        });
+        use_gross_verification_objective(&mut trial).unwrap();
+        let ranking = &trial["quality"]["costRanking"];
+        assert_eq!(ranking["objective"], objective);
+        assert_eq!(ranking["costAdjustmentApplied"], false);
+        assert_eq!(ranking["simulationAttempts"], 3);
+        assert!(ranking["selectedExecution"].is_null());
+        assert_eq!(ranking["feeRankedPrimary"]["selectedExecution"]["bindingHash"], "old");
+        assert_eq!(ranking["feeRankedPrimary"]["optimizer"]["selected_cost_token_units"], "42");
     }
 }
 

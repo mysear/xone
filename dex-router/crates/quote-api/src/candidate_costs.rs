@@ -10,7 +10,7 @@ use num_bigint::BigInt;
 use serde_json::{json, Value};
 use std::{
     cmp::Ordering as RankOrder,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1024,6 +1024,7 @@ pub(super) enum VerificationCandidate<'a> {
     Primary,
     Shared(&'a PreferredShared),
     Ordered(&'a PreferredOrdered),
+    GrossFallback(&'a PreferredShared),
 }
 
 impl PreferredShared {
@@ -1050,6 +1051,9 @@ pub(super) struct SharedComparisonResult {
     pub(super) comparable_count: usize,
     pub(super) refinement_deadline_hit: bool,
     pub(super) valuation_incomplete: bool,
+    pub(super) rejected: BTreeSet<String>,
+    pub(super) unpriced: BTreeSet<String>,
+    pub(super) gross_fallback: Vec<PreferredShared>,
 }
 
 impl SharedComparisonResult {
@@ -1061,11 +1065,17 @@ impl SharedComparisonResult {
         preference
     }
 
-    pub(super) fn with_ordered<'a>(
+    pub(super) fn verification_candidates<'a>(
         &'a self,
         ordered: &'a OrderedComparison,
+        ordered_available: bool,
         exact_out: bool,
     ) -> Vec<VerificationCandidate<'a>> {
+        if !ordered_available {
+            return self.ranked.iter().map(VerificationCandidate::Shared)
+                .chain(self.gross_fallback.iter().map(VerificationCandidate::GrossFallback))
+                .collect();
+        }
         let mut fallbacks = ordered.ranked.iter().peekable();
         let mut after_primary = false;
         let mut result = Vec::with_capacity(self.ranked.len() + ordered.ranked.len() + 1);
@@ -1085,6 +1095,7 @@ impl SharedComparisonResult {
             }
         }
         result.extend(fallbacks.map(VerificationCandidate::Ordered));
+        result.extend(self.gross_fallback.iter().map(VerificationCandidate::GrossFallback));
         result
     }
 
@@ -1098,6 +1109,17 @@ impl SharedComparisonResult {
         self.ranked.insert(index, candidate);
         self.ranked.truncate(limit);
     }
+
+    fn observe_fee_status(&mut self, candidate_hash: &str, status: &str) {
+        if status == "SHARED_EXECUTION_REJECTED" || status.ends_with("_EXECUTOR_UNAVAILABLE") {
+            self.rejected.insert(candidate_hash.to_owned());
+        } else if status.ends_with("_VALUATION_UNAVAILABLE")
+            || matches!(status, "SIMULATION_BUDGET_EXHAUSTED" | "SIMULATION_DEADLINE_EXHAUSTED")
+        {
+            self.unpriced.insert(candidate_hash.to_owned());
+        }
+        self.valuation_incomplete |= status.ends_with("_VALUATION_UNAVAILABLE");
+    }
 }
 
 pub(super) fn rank_gross_shared_executions(
@@ -1106,6 +1128,7 @@ pub(super) fn rank_gross_shared_executions(
     selected: &Selection,
     deadline: Instant,
     limit: usize,
+    eligible: impl Fn(&str) -> bool,
 ) -> Result<SharedComparisonResult> {
     let quote = selected.response();
     let exact_out = matches!(selected, Selection::ExactOut(_));
@@ -1124,6 +1147,9 @@ pub(super) fn rank_gross_shared_executions(
         let evidence = candidate.evidence;
         let bad = || err("CANDIDATE_COST_DISCLOSURE_BINDING");
         let candidate_hash = evidence["candidateHash"].as_str().ok_or_else(bad)?;
+        if !eligible(candidate_hash) {
+            continue;
+        }
         let binding = match shared_binding(config, backend, selected, candidate.flow, candidate_hash) {
             Ok(Some(binding)) => binding,
             Ok(None) => continue,
@@ -1228,8 +1254,11 @@ pub(super) async fn disclose_shared_comparisons(
                 SharedFlow::Dag => ("sharedDagComparison", "SHARED_DAG"),
             };
             let outranks_ordered = !ordered_available || comparison["preferred"] == kind;
-            result.valuation_incomplete |=
-                comparison["status"].as_str().is_some_and(|status| status.ends_with("_VALUATION_UNAVAILABLE"));
+            if let (Some(hash), Some(status)) =
+                (comparison["candidateHash"].as_str(), comparison["status"].as_str())
+            {
+                result.observe_fee_status(hash, status);
+            }
             if (!ordered_available || ordered_fees_complete) && comparison["status"] == "COMPARED"
                 && (outranks_ordered || verified_limit.is_some())
             {
@@ -1774,7 +1803,7 @@ async fn compare_shared(
             ))
         }
     };
-    let shared_fee = audited_cost(
+    let shared_fee = assess_evm_execution(
         &shared,
         &shared_hash,
         context,
@@ -1782,12 +1811,17 @@ async fn compare_shared(
         &shared_output,
         exact_out,
     )?;
+    if matches!(shared_fee, CandidateCost::ExecutionRejected) {
+        return Ok(Some(
+            json!({"status":"SHARED_EXECUTION_REJECTED","candidateHash":candidate_hash,"attempts":1}),
+        ));
+    }
     if shared["verification"]["success"] != true {
         return Ok(Some(
             json!({"status":format!("{preferred_shared}_EXECUTION_UNAVAILABLE"),"candidateHash":candidate_hash,"attempts":1}),
         ));
     }
-    let Some(shared_fee) = shared_fee else {
+    let CandidateCost::Priced(shared_fee) = shared_fee else {
         return Ok(Some(
             json!({"status":format!("{preferred_shared}_VALUATION_UNAVAILABLE"),"candidateHash":candidate_hash,"attempts":1}),
         ));
@@ -2474,6 +2508,42 @@ mod tests {
                 candidate.map_or("ordered", |shared| shared.candidate_hash().as_str().unwrap())
             }).collect();
             assert_eq!(order, ["best", "next", "ordered", "lower"]);
+        }
+    }
+
+    #[test]
+    fn verified_shared_gross_fallback_follows_fee_ranked_execution() {
+        let shared = |name: &str, outranks_ordered: bool| {
+            let amount = Amount(100u32.into());
+            PreferredShared {
+                score: SharedObjective::new(amount.clone(), amount, &Amount::zero(), false),
+                outranks_ordered,
+                choice: json!({"candidateHash": name}),
+                execution: Value::Null,
+            }
+        };
+        let mut comparison = SharedComparisonResult::default();
+        comparison.observe_fee_status("reverted", "SHARED_EXECUTION_REJECTED");
+        comparison.observe_fee_status("valuation", "SHARED_DAG_VALUATION_UNAVAILABLE");
+        comparison.observe_fee_status("budget", "SIMULATION_BUDGET_EXHAUSTED");
+        comparison.observe_fee_status("unknown", "SHARED_PREFIX_EXECUTION_UNAVAILABLE");
+        assert_eq!(comparison.rejected, BTreeSet::from(["reverted".into()]));
+        assert_eq!(comparison.unpriced, BTreeSet::from(["budget".into(), "valuation".into()]));
+        assert!(comparison.valuation_incomplete);
+        comparison.ranked = vec![shared("best", true), shared("lower", false)];
+        comparison.gross_fallback.push(shared("valuation", true));
+        let ordered = OrderedComparison::default();
+        for exact_out in [false, true] {
+            let order = comparison.verification_candidates(&ordered, true, exact_out)
+                .into_iter()
+                .map(|candidate| match candidate {
+                    VerificationCandidate::Primary => "ordered",
+                    VerificationCandidate::Shared(c) => c.candidate_hash().as_str().unwrap(),
+                    VerificationCandidate::GrossFallback(c) => c.candidate_hash().as_str().unwrap(),
+                    VerificationCandidate::Ordered(_) => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(order, ["best", "ordered", "lower", "valuation"]);
         }
     }
 
