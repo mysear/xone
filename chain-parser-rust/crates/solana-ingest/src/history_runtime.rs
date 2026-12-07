@@ -3962,7 +3962,9 @@ impl HistoryRuntime {
                         let possible = if parent == older_slot {
                             1..=1
                         } else {
-                            2..=parent - older_slot + 1
+                            let known = parents.range((older_slot + 1)..=parent).count() as u64;
+                            let unlisted_parent = u64::from(!parents.contains_key(&parent));
+                            (1 + known + unlisted_parent)..=parent - older_slot + 1
                         };
                         if !distance.is_some_and(|count| possible.contains(&count)) {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
