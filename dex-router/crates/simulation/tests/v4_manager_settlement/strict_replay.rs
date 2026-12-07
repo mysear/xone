@@ -401,6 +401,7 @@ pub(super) fn verify(
                 gross_buy_amount: output.clone(),
                 net_buy_amount: output.clone(),
                 refund: Amount::zero(),
+                route_amounts: vec![],
                 routes: vec![AllocatedRoute {
                     path,
                     amount_in: amount.clone(),

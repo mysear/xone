@@ -679,6 +679,7 @@ impl Solver<'_, '_, '_> {
             routes,
             self.cost,
             self.execution.runtime.funds,
+            complete,
         ) {
             Ok(allocation) => allocation,
             Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {

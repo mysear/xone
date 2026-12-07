@@ -18,7 +18,9 @@ use std::{
     time::Instant,
 };
 use xone_domain::{err, Amount, Pool, Result};
-use xone_routing::{evaluate_path_owned, Funds, PathQuote};
+use xone_routing::{
+    evaluate_path_owned, evaluate_path_owned_with_trace, ExactInAmountTrace, Funds, PathQuote,
+};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AllocatedRoute {
     pub path: PathQuote,
@@ -32,13 +34,17 @@ pub struct Allocation {
     pub net_buy_amount: Amount,
     pub refund: Amount,
     pub routes: Vec<AllocatedRoute>,
+    // Evidence comes from the same ordered replay as the allocation. The
+    // execution-plan wire format and commitment keep their existing fields.
+    #[serde(skip)]
+    pub route_amounts: Vec<ExactInAmountTrace>,
 }
 pub fn evaluate_allocation(
     pools: &[Pool],
     routes: &[AllocatedRoute],
     activation_cost: &Amount,
 ) -> Result<Allocation> {
-    evaluate_allocation_context(pools, routes, activation_cost, None)
+    evaluate_allocation_context(pools, routes, activation_cost, None, true)
 }
 pub fn evaluate_allocation_with_funds(
     pools: &[Pool],
@@ -46,7 +52,7 @@ pub fn evaluate_allocation_with_funds(
     activation_cost: &Amount,
     funds: Funds<'_>,
 ) -> Result<Allocation> {
-    evaluate_allocation_context(pools, routes, activation_cost, Some(funds))
+    evaluate_allocation_context(pools, routes, activation_cost, Some(funds), true)
 }
 fn validate_path_tokens(state: &BTreeMap<String, Pool>, path: &PathQuote) -> Result<()> {
     validate_token_binding(&path.edges, &path.tokens, |id| state.get(id))
@@ -104,6 +110,7 @@ fn evaluate_allocation_context(
     routes: &[AllocatedRoute],
     activation_cost: &Amount,
     funds: Option<Funds<'_>>,
+    complete: bool,
 ) -> Result<Allocation> {
     xone_domain::validate_pool_dependencies(pools.iter())?;
     if routes.is_empty() {
@@ -128,6 +135,17 @@ fn evaluate_allocation_context(
     let mut out = BigUint::zero();
     let mut total = BigUint::zero();
     let mut recomputed = Vec::new();
+    let record_amounts = complete
+        && (routes.len() > 1
+            || routes.iter().any(|route| {
+                route.path.edges.len() > 1
+                    || route
+                        .path
+                        .edges
+                        .iter()
+                        .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+            }));
+    let mut route_amounts = Vec::with_capacity(if record_amounts { routes.len() } else { 0 });
     if state.len() != pools.len() {
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
@@ -152,8 +170,19 @@ fn evaluate_allocation_context(
         if route.path.tokens.first() != Some(sell) || route.path.tokens.last() != Some(buy) {
             return Err(err("ALLOCATION_TOKEN_MISMATCH"));
         }
-        let (result, next_state) =
-            evaluate_path_owned(state, &route.path.edges, &route.amount_in, funds)?;
+        let (result, next_state) = if record_amounts {
+            let (trace, next_state) =
+                evaluate_path_owned_with_trace(state, &route.path.edges, &route.amount_in, funds)?;
+            let result = trace
+                .amounts
+                .last()
+                .cloned()
+                .ok_or_else(|| err("EXECUTION_ALLOCATION_MISMATCH"))?;
+            route_amounts.push(trace);
+            (result, next_state)
+        } else {
+            evaluate_path_owned(state, &route.path.edges, &route.amount_in, funds)?
+        };
         state = next_state;
         out += &result.0;
         total += &route.amount_in.0;
@@ -181,6 +210,7 @@ fn evaluate_allocation_context(
         net_buy_amount: Amount::checked(net)?,
         refund: Amount::zero(),
         routes: recomputed,
+        route_amounts,
     })
 }
 /// Replays each proposal against shared physical state in execution order.

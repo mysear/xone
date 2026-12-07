@@ -133,6 +133,7 @@ fn singleton_plans_commit_executable_signed_delta_limits() {
             gross_buy_amount: output.clone(),
             net_buy_amount: output.clone(),
             refund: Amount::zero(),
+            route_amounts: vec![],
             routes: vec![AllocatedRoute {
                 path: PathQuote {
                     edges: route.edges.clone(),

@@ -889,7 +889,7 @@ fn replay_owned_with_amounts(
     replay_exact_in(Cow::Owned(pools), &blocked, path, input, funds, amounts)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExactInAmountTrace {
     pub amounts: Vec<Amount>,
@@ -921,7 +921,10 @@ pub fn evaluate_path_owned_with_trace(
     }));
     amount_units.push("token-atom");
     let mut amounts = vec![input.clone()];
-    let (_, next) = replay_owned_with_amounts(pools, path, input, funds, Some(&mut amounts))?;
+    let (output, next) = replay_owned_with_amounts(pools, path, input, funds, Some(&mut amounts))?;
+    if amounts.len() != amount_units.len() || amounts.last() != Some(&output) {
+        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+    }
     Ok((
         ExactInAmountTrace {
             amounts,

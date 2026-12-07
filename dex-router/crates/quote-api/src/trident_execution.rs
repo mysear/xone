@@ -152,7 +152,7 @@ pub(super) async fn build(
         };
         let context = &quote.plan.context;
         let (bound, settlement) = api.replay_for_build(deadline, || {
-            let settlements = super::exact_in_settlements(
+            let settlements = super::replay_exact_in_settlements(
                 &quote.view.pools,
                 &quote.plan.allocation,
                 Some(xone_routing::Funds {

@@ -21,6 +21,63 @@ fn deterministic_hash() {
         hash(&serde_json::json!({"a":"2","z":"1"})).unwrap()
     );
 }
+
+#[test]
+fn settlement_checks_last_pair_sync_against_committed_reserves() {
+    let mut snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    snapshot.reference.block.chain_key = "evm:43114".into();
+    snapshot.pools.truncate(1);
+    let pool = &mut snapshot.pools[0];
+    pool.chain_key = snapshot.reference.block.chain_key.clone();
+    pool.token0 = format!("0x{}", "01".repeat(20));
+    pool.token1 = format!("0x{}", "02".repeat(20));
+    let first = snapshot.reference.block.clone();
+    let mut tip = first.clone();
+    tip.number_or_slot += 1;
+    tip.parent_hash = first.hash.clone();
+    tip.hash = format!("0x{}", "cc".repeat(32));
+    snapshot.reference.block = tip.clone();
+    let sync = |block: &BlockRef, amount0: Amount| facts::LiquidityFact {
+        concentrated: None,
+        event_id: format!("{}/{}/0/0", block.chain_key, block.hash),
+        tx_hash: format!("0x{}", "bb".repeat(32)),
+        tx_index: 0,
+        log_index: 0,
+        pool_id: pool.pool_id.clone(),
+        token0: pool.token0.clone(),
+        token1: pool.token1.clone(),
+        kind: "SYNC".into(),
+        sender: String::new(),
+        recipient: String::new(),
+        amount0,
+        amount1: pool.reserve1.clone(),
+        amount_unit: "token-atom".into(),
+    };
+    let mut batch = facts::FactBatch {
+        schema_version: 1,
+        decoder_version: "avalanche-settled-swaps/1+pair-liquidity/1".into(),
+        blocks: vec![
+            facts::FactBlock {
+                liquidity: vec![sync(&first, "1".parse().unwrap())],
+                block: first,
+                swaps: vec![],
+            },
+            facts::FactBlock {
+                liquidity: vec![sync(&tip, pool.reserve0.clone())],
+                block: tip,
+                swaps: vec![],
+            },
+        ],
+        reverted_blocks: vec![],
+    };
+    batch.validate("BLOCK_COMMIT", &snapshot).unwrap();
+    batch.blocks[1].liquidity.clear();
+    assert_eq!(
+        batch.validate("BLOCK_COMMIT", &snapshot).unwrap_err().0,
+        "V2_SYNC_RESERVE_MISMATCH"
+    );
+}
 #[test]
 fn cross_language_golden_protobuf_and_snapshot() {
     use prost::Message;

@@ -239,11 +239,7 @@ fn calculate_inner(
             })?;
             let allocation = result.allocation;
             let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
-            let route_settlements = super::state_policy::optional_evidence(cancelled, evidence_cutoff, || {
-                super::exact_in_settlements(&view.pools, &allocation, funds, || {
-                    super::state_policy::optional_evidence_budget_available(cancelled, evidence_cutoff)
-                })
-            })?;
+            let route_settlements = super::exact_in_settlements(&allocation, &allocation.route_amounts)?;
             let bounds = objective_bounds::evaluate(
                 view,
                 endpoints,
@@ -325,8 +321,6 @@ fn calculate_inner(
             });
             if let Some(settlements) = route_settlements {
                 response["routeSettlements"] = settlements;
-            } else if allocation.routes.iter().any(super::exact_in_needs_trace) {
-                response["quality"]["routeSettlementStatus"] = "EVIDENCE_BUDGET_EXHAUSTED".into();
             }
             response["quality"]["candidateScope"] = json!(view.pools.iter()
                 .filter(|pool| !candidates.excluded_pools.contains_key(&pool.pool_id))

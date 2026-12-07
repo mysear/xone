@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 在线日志在 Go 写入端和 Rust 消费端按区块及日志顺序复核每个池在提交区间内的最后一次状态更新。V2、Aerodrome、Velodrome 和 Trident 的 Sync 分别核对代币储备或 BentoBox 份额，Avalanche LFJ 的末次逐 bin Swap 核对块末活跃 bin。区间末块没有相关事件时仍使用区间内最后一条。 [Go 日志校验](chain-parser-go/internal/journal/facts_wire.go) · [Rust 日志校验](dex-router/crates/domain/src/facts.rs)
+
+- ExactIn 多跳、多路及 Trident 正式报价与估价直接使用同一次有序分配重算记录的逐跳金额。报价继续将记录摘要绑定到报价标识，Trident 构建仍独立重放核对。 [重算记录](dex-router/crates/optimizer/src/lib.rs) · [报价绑定](dex-router/crates/quote-api/src/lib.rs)
+
 - Solana 同批历史页先遵守首个未读槽位的来源延后规则，再按已分配的页数平衡可用 RPC。继承的首选来源仅用于负载相同时的选择，实际发起读取时保留该分配。回退沿用原页期限与字节预算。 [历史页来源分配](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
 
 - ExactIn 与 ExactOut 在取得可用整量报价后，为改善价格排序而执行的分片探测共用更小的遍历上限，其余工作供后续整量候选使用。分片探测触顶会披露遍历截断，保留已验证的整量报价。报价策略版本更新为 `/85`。 [候选遍历预算](dex-router/crates/routing/src/lib.rs)

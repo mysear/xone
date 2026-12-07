@@ -222,6 +222,41 @@ func TestAvalancheSettlementJournalBindsIntermediateBlocks(t *testing.T) {
 	}
 }
 
+func TestSettlementChecksLastPairSyncAgainstCommittedReserves(t *testing.T) {
+	s := fixture(t)
+	s.Reference.Block.ChainKey = "evm:43114"
+	s.Pools = s.Pools[:1]
+	pool := &s.Pools[0]
+	pool.ChainKey = s.Reference.Block.ChainKey
+	pool.Token0, pool.Token1 = "0x"+strings.Repeat("01", 20), "0x"+strings.Repeat("02", 20)
+	first := s.Reference.Block
+	tip := first
+	tip.Number++
+	tip.ParentHash, tip.Hash = first.Hash, "0x"+strings.Repeat("c", 64)
+	s.Reference.Block = tip
+	sync := func(block domain.BlockRef, amount domain.Amount) domain.LiquidityFact {
+		return domain.LiquidityFact{
+			EventID: domain.SwapEventID(block, 0, 0), TxHash: "0x" + strings.Repeat("b", 64),
+			PoolID: pool.PoolID, Token0: pool.Token0, Token1: pool.Token1,
+			Kind: "SYNC", AmountUnit: domain.TokenAtomAmountUnit, Amount0: amount, Amount1: pool.Reserve1,
+		}
+	}
+	u := Unit{Kind: "BLOCK_COMMIT", Snapshot: s, NormalizedFacts: &domain.FactBatch{
+		SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder + domain.PairLiquidityDecoderSuffix,
+		Blocks: []domain.FactBlock{
+			{Block: first, Liquidity: []domain.LiquidityFact{sync(first, "1")}},
+			{Block: tip, Liquidity: []domain.LiquidityFact{sync(tip, pool.Reserve0)}},
+		},
+	}}
+	if err := u.ValidateFacts(); err != nil {
+		t.Fatal(err)
+	}
+	u.NormalizedFacts.Blocks[1].Liquidity = nil
+	if err := u.ValidateFacts(); err == nil || err.Error() != "V2_SYNC_RESERVE_MISMATCH" {
+		t.Fatal("last sync before the tip must match committed reserves", err)
+	}
+}
+
 func TestProtocNormalizedFactsGolden(t *testing.T) {
 	raw, e := os.ReadFile("../../test/contracts/normalized-facts.json")
 	if e != nil {

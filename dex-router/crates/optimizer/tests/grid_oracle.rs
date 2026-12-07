@@ -650,6 +650,11 @@ fn one_evaluation_can_verify_a_balanced_split_of_partial_routes() {
     assert_eq!(limited.evaluations, 1);
     assert_eq!(limited.allocation.routes.len(), 2);
     assert_eq!(limited.allocation.sell_amount, input);
+    assert_eq!(limited.allocation.route_amounts.len(), 2);
+    for (trace, route) in limited.allocation.route_amounts.iter().zip(&limited.allocation.routes) {
+        assert_eq!(trace.amounts, [route.amount_in.clone(), route.amount_out.clone()]);
+        assert_eq!(trace.amount_units, ["token-atom", "token-atom"]);
+    }
     assert!(limited.budget_exhausted && !limited.grid_exhaustive);
     let complete = optimize_with_limits(
         &pools,

@@ -838,14 +838,7 @@ impl Api {
                     &policy,
                 )?;
                 let evidence_cutoff = state_policy::optional_evidence_cutoff(deadline);
-                let route_settlements = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                    exact_in_settlements(
-                        &worker_view.pools,
-                        &plan.allocation,
-                        Some(funds),
-                        || state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff),
-                    )
-                })?;
+                let route_settlements = exact_in_settlements(&plan.allocation, &plan.allocation.route_amounts)?;
                 let objective_bounds = objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
@@ -1030,8 +1023,6 @@ impl Api {
         if let Some(settlements) = route_settlements {
             response["routeSettlements"] = settlements;
             response["routeSettlementHash"] = json!(route_settlement_hash);
-        } else if plan.allocation.routes.iter().any(exact_in_needs_trace) {
-            response["quality"]["routeSettlementStatus"] = "EVIDENCE_BUDGET_EXHAUSTED".into();
         }
         response["quality"]["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         response["searchPolicyHash"] = json!(search_policy_hash);
@@ -1834,73 +1825,64 @@ async fn quote(
         }
     }
 }
-fn exact_in_needs_trace(route: &xone_optimizer::AllocatedRoute) -> bool {
-    route.path.edges.len() > 1
-        || route
-            .path
-            .edges
-            .iter()
-            .any(|edge| edge.protocol == xone_domain::trident::PROFILE)
-}
-
 fn exact_in_settlement_hash(plan_hash: &str, settlements: &Value) -> Result<String> {
     hash(&("exact-in-route-settlement/v1", plan_hash, settlements))
 }
 
 fn exact_in_settlements(
+    allocation: &xone_optimizer::Allocation,
+    traces: &[xone_routing::ExactInAmountTrace],
+) -> Result<Option<Value>> {
+    if traces.is_empty() {
+        return Ok(None);
+    }
+    if traces.len() != allocation.routes.len() {
+        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+    }
+    let mut settlements = Vec::with_capacity(traces.len());
+    for (index, (route, trace)) in allocation.routes.iter().zip(traces).enumerate() {
+        if trace.amounts.len() != route.path.tokens.len()
+            || trace.amount_units.len() != trace.amounts.len()
+            || trace.amounts.first() != Some(&route.amount_in)
+            || trace.amounts.last() != Some(&route.amount_out)
+        {
+            return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+        }
+        settlements.push(json!({
+            "routeIndex": index,
+            "tokens": route.path.tokens,
+            "amounts": trace.amounts,
+            "amountUnits": trace.amount_units,
+        }));
+    }
+    Ok(Some(json!(settlements)))
+}
+
+fn replay_exact_in_settlements(
     pools: &[Pool],
     allocation: &xone_optimizer::Allocation,
     funds: Option<xone_routing::Funds<'_>>,
     can_continue: impl Fn() -> bool,
 ) -> Result<Option<Value>> {
-    if !allocation.routes.iter().any(exact_in_needs_trace) || !can_continue() {
+    if !can_continue() {
         return Ok(None);
     }
     let mut state = pools
         .iter()
         .map(|pool| (pool.pool_id.clone(), pool.clone()))
         .collect();
-    let mut settlements = Vec::new();
-    for (index, route) in allocation.routes.iter().enumerate() {
+    let mut traces = Vec::with_capacity(allocation.routes.len());
+    for route in &allocation.routes {
         if !can_continue() {
             return Ok(None);
         }
-        if exact_in_needs_trace(route) {
-            let (trace, next) = xone_routing::evaluate_path_owned_with_trace(
-                state,
-                &route.path.edges,
-                &route.amount_in,
-                funds,
-            )?;
-            if trace.amounts.len() != route.path.tokens.len()
-                || trace.amount_units.len() != trace.amounts.len()
-                || trace.amounts.first() != Some(&route.amount_in)
-                || trace.amounts.last() != Some(&route.amount_out)
-            {
-                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-            }
-            settlements.push(json!({"routeIndex": index, "tokens": route.path.tokens, "amounts": trace.amounts, "amountUnits": trace.amount_units}));
-            state = next;
-        } else {
-            let (amount_out, next) = xone_routing::evaluate_path_owned(
-                state,
-                &route.path.edges,
-                &route.amount_in,
-                funds,
-            )?;
-            if amount_out != route.amount_out {
-                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-            }
-            settlements.push(json!({
-                "routeIndex": index,
-                "tokens": route.path.tokens,
-                "amounts": [&route.amount_in, &route.amount_out],
-                "amountUnits": ["token-atom", "token-atom"],
-            }));
-            state = next;
-        }
+        let (trace, next) = xone_routing::evaluate_path_owned_with_trace(
+            state, &route.path.edges, &route.amount_in, funds,
+        )?;
+        traces.push(trace);
+        state = next;
     }
-    Ok(Some(json!(settlements)))
+    exact_in_settlements(allocation, &traces)
 }
 
 fn shared_suffix_evidence(

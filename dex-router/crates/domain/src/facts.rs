@@ -222,6 +222,8 @@ impl FactBatch {
             return Err(err("FACT_POOL_SCOPE"));
         }
         let mut seen = BTreeSet::new();
+        let mut last_sync = BTreeMap::new();
+        let mut last_bin = BTreeMap::new();
         for (i, b) in self.blocks.iter().enumerate() {
             if !valid_block(&b.block, &tip.chain_key) {
                 return Err(err("FACT_BLOCK_IDENTITY"));
@@ -233,7 +235,6 @@ impl FactBatch {
                 }
             }
             let mut indices = BTreeSet::new();
-            let mut trident_tip_reserves = BTreeMap::new();
             for (index, event) in b.liquidity.iter().enumerate() {
                 let id = format!(
                     "{}/{}/{}/{}",
@@ -335,16 +336,8 @@ impl FactBatch {
                 }
                 event.amount0.to_be_bytes()?;
                 event.amount1.to_be_bytes()?;
-                if &b.block == tip && trident_event && event.kind == "SYNC" {
-                    let state = pool.trident_constant_product.as_ref().expect("checked pool scope");
-                    trident_tip_reserves.insert(&event.pool_id, (event, state));
-                }
-            }
-            for (event, state) in trident_tip_reserves.into_values() {
-                if event.amount0 != state.tokens[0].reserve_shares
-                    || event.amount1 != state.tokens[1].reserve_shares
-                {
-                    return Err(err("TRIDENT_SYNC_RESERVE_MISMATCH"));
+                if event.kind == "SYNC" {
+                    last_sync.insert(&event.pool_id, (event, pool));
                 }
             }
             for (j, s) in b.swaps.iter().enumerate() {
@@ -417,10 +410,36 @@ impl FactBatch {
                 for amount in [&s.amount0_in, &s.amount1_in, &s.amount0_out, &s.amount1_out] {
                     amount.to_be_bytes()?;
                 }
+                if let Some(bin) = s.lfj_bin_id {
+                    let state = pool.lfj.as_ref().ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                    last_bin.insert(&s.pool_id, (bin, state));
+                }
             }
         }
         if self.blocks.last().is_some_and(|b| &b.block != tip) {
             return Err(err("FACT_TIP_MISMATCH"));
+        }
+        // Logs are ordered within each block, and block indices reset at each
+        // settlement boundary. Compare only the last update for each pool.
+        for (event, pool) in last_sync.into_values() {
+            if event.amount_unit == "bentobox-share" {
+                let state = pool
+                    .trident_constant_product
+                    .as_ref()
+                    .ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                if event.amount0 != state.tokens[0].reserve_shares
+                    || event.amount1 != state.tokens[1].reserve_shares
+                {
+                    return Err(err("TRIDENT_SYNC_RESERVE_MISMATCH"));
+                }
+            } else if event.amount0 != pool.reserve0 || event.amount1 != pool.reserve1 {
+                return Err(err("V2_SYNC_RESERVE_MISMATCH"));
+            }
+        }
+        for (bin, state) in last_bin.into_values() {
+            if u64::from(bin) != crate::lfj::field(&state.parameters, 232, 24) {
+                return Err(err("LFJ_SWAP_ACTIVE_BIN_MISMATCH"));
+            }
         }
         for (i, b) in self.reverted_blocks.iter().enumerate() {
             if !valid_block(b, &tip.chain_key) {

@@ -211,6 +211,10 @@ func (u Unit) ValidateFacts() error {
 	if nativeBNB && !pancakeScope || pancakeV3 && !pancakeV3Scope || nativeEthereum && !ethereumScope || uniswapV3 && !uniswapV3Scope || opStack && !opStackScope || slipstream && !slipstreamScope || lfj && !lfjScope || sushi && !sushiScope {
 		return errors.New("FACT_POOL_SCOPE")
 	}
+	// Fact validation has already checked block continuity and log order.
+	// Keep the latest state-bearing event in the entire committed interval.
+	lastSync := make(map[string]domain.LiquidityFact)
+	lastBin := make(map[string]uint32)
 	for _, b := range u.NormalizedFacts.Blocks {
 		for _, f := range b.Liquidity {
 			p, ok := pools[f.PoolID]
@@ -242,6 +246,9 @@ func (u Unit) ValidateFacts() error {
 			if f.Kind == "SYNC" && !opPair && (f.Amount0.Big().BitLen() > 112 || f.Amount1.Big().BitLen() > 112) {
 				return errors.New("FACT_LIQUIDITY_AMOUNT")
 			}
+			if f.Kind == "SYNC" {
+				lastSync[f.PoolID] = f
+			}
 		}
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
@@ -266,6 +273,24 @@ func (u Unit) ValidateFacts() error {
 				p.Token0 != f.Token0 || p.Token1 != f.Token1 {
 				return errors.New("FACT_POOL_SCOPE")
 			}
+			if f.LFJBinID != nil {
+				lastBin[f.PoolID] = *f.LFJBinID
+			}
+		}
+	}
+	for poolID, sync := range lastSync {
+		pool := pools[poolID]
+		if sync.AmountUnit == domain.BentoBoxShareAmountUnit {
+			if state := pool.TridentConstantProduct; sync.Amount0 != state.Tokens[0].ReserveShares || sync.Amount1 != state.Tokens[1].ReserveShares {
+				return errors.New("TRIDENT_SYNC_RESERVE_MISMATCH")
+			}
+		} else if sync.Amount0 != pool.Reserve0 || sync.Amount1 != pool.Reserve1 {
+			return errors.New("V2_SYNC_RESERVE_MISMATCH")
+		}
+	}
+	for poolID, bin := range lastBin {
+		if domain.LfjField(pools[poolID].Lfj.Parameters, 232, 24) != uint64(bin) {
+			return errors.New("LFJ_SWAP_ACTIVE_BIN_MISMATCH")
 		}
 	}
 	return nil
