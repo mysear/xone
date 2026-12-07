@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 历史普通提交从边界记录或旧版本地历史页读取相邻证据，按区间内实际产块数推导两侧块高。持久化的边界和归档索引使用同一结果，证据冲突时拒绝提交。新增旧页补齐双侧块高的回归，功能测试待统一执行。 [历史页提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
 - Solana ExactIn 与 ExactOut 在搜索前复用交易编码的付款人公钥校验。无法签名的付款地址在请求入口拒绝，收款地址仍按公钥格式核对。个别候选的最终金额超过 Solana 链上整数宽度时退出排名，保留其他可行候选。调整 Meteora 测试付款地址并补充双向拒绝回归。报价策略更新为 `/152`，功能测试待统一执行。 [请求校验](dex-router/crates/quote-api/src/estimate.rs) · [付款人校验](dex-router/crates/execution-plan/src/solana_unsigned.rs)
 
 - Solana 历史页已验证后遇到 owner 锁竞争，复用原编码，在原领取租约内重试提交，收到撤权即停止。RPC 读取给有序提交保留最多一秒，提交时仍复核租约和相邻边界。进程重启后未落盘的页由持久游标重新领取。补充锁竞争后复用已验证页的回归，功能测试待统一执行。 [回补调度](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [队列提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)

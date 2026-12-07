@@ -2828,65 +2828,58 @@ impl HistoryQueue {
         }
         let mut batch = WriteBatch::default();
         let mut stored_bytes = bytes.len() as u64;
-        // Either neighbor may commit first and supply a height missing
-        // from this page's RPC evidence.
-        if left.successor_height.is_none() {
-            for (boundary, predecessor) in [(c.from, true), (to + 1, false)] {
-                let key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
-                let Some(raw) = db
-                    .db
-                    .get_pinned(key.as_bytes())
-                    .map_err(|_| err("HISTORY_READ"))?
-                else {
-                    continue;
-                };
-                let anchor: history_runtime::HistoryEdge =
-                    serde_json::from_slice(&raw).map_err(|_| err("HISTORY_CORRUPT"))?;
-                if anchor.successor.is_none() || anchor.successor_height.is_none() {
-                    continue;
-                }
-                if predecessor {
-                    history_runtime::extend_boundary_height(&anchor, &mut left, &mut right, produced)?;
-                } else {
-                    history_runtime::backfill_boundary_height(
-                        &anchor, &mut left, &mut right, produced,
-                    )?;
-                }
-                break;
-            }
-        }
-        for (boundary, edge, previous_page) in [(c.from, &left, true), (to + 1, &right, false)] {
-            let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
-            if let Some(row) = db
+        let load_boundary = |boundary: u64, previous_page| -> Result<_> {
+            let key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
+            let stored = if let Some(row) = db
                 .db
-                .get_pinned(edge_key.as_bytes())
+                .get_pinned(key.as_bytes())
                 .map_err(|_| err("HISTORY_READ"))?
             {
-                let stored: history_runtime::HistoryEdge =
-                    serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
-                if let Some(merged) = merge_boundary(&stored, edge)? {
-                    let encoded = serde_json::to_vec(&merged).map_err(|_| err("HISTORY_ENCODING"))?;
-                    stored_bytes += encoded.len().saturating_sub(row.len()) as u64;
-                    batch.put(edge_key, encoded);
-                }
-                continue;
-            }
-            let mut archived = None;
-            if s.covered.iter().any(|range| {
+                let edge = serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
+                Some((edge, row.len()))
+            } else if s.covered.iter().any(|range| {
                 if previous_page {
                     range.to.checked_add(1) == Some(boundary)
                 } else {
                     range.from == boundary
                 }
             }) {
-                let stored =
-                    archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
-                archived = merge_boundary(edge, &stored)?;
+                let edge = archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
+                Some((edge, 0))
+            } else {
+                None
+            };
+            Ok((key, stored))
+        };
+        let (left_key, prior) = load_boundary(c.from, true)?;
+        let (right_key, next) = load_boundary(to + 1, false)?;
+        // Reconcile both edges before writing the boundary rows and archive
+        // index. Legacy local pages can supply the same height evidence.
+        for (stored, edge) in [(&prior, &mut left), (&next, &mut right)] {
+            if let Some((stored, _)) = stored {
+                if let Some(merged) = merge_boundary(edge, stored)? {
+                    *edge = merged;
+                }
             }
-            let encoded = serde_json::to_vec(archived.as_ref().unwrap_or(edge))
-                .map_err(|_| err("HISTORY_ENCODING"))?;
-            stored_bytes += encoded.len() as u64;
-            batch.put(edge_key, encoded);
+        }
+        if left.successor_height.is_some() {
+            history_runtime::extend_boundary_height(&left.clone(), &mut left, &mut right, produced)?;
+        } else if right.successor_height.is_some() {
+            history_runtime::backfill_boundary_height(
+                &right.clone(), &mut left, &mut right, produced,
+            )?;
+        }
+        for (key, edge, stored) in [(left_key, &left, prior), (right_key, &right, next)] {
+            let mut previous_bytes = 0;
+            if let Some((previous, len)) = stored {
+                if len != 0 && previous == *edge {
+                    continue;
+                }
+                previous_bytes = len;
+            }
+            let encoded = serde_json::to_vec(edge).map_err(|_| err("HISTORY_ENCODING"))?;
+            stored_bytes += encoded.len().saturating_sub(previous_bytes) as u64;
+            batch.put(key, encoded);
         }
         let index = serde_json::to_vec(&HistoryArchiveIndex {
             manifest: HistoryArchiveManifest {
@@ -3325,6 +3318,102 @@ mod state_tests {
         let other = queue.claim_pages(due, 4).unwrap();
         assert_eq!(other.len(), 1);
         assert_eq!((other[0].from, other[0].to), (5, 5));
+        drop(queue);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_neighbor_height_is_written_to_both_boundaries_and_archive_index() {
+        use serde_json::json;
+        let path = std::env::temp_dir().join(format!("xone-legacy-height-{}", std::process::id()));
+        let db = Arc::new(Mutex::new(
+            Store::open(&path, "chain-parser-rust", 1).unwrap(),
+        ));
+        let limits = HistoryLimits::default();
+        let registration =
+            HistoryRegistration::new("solana:test", "genesis", "rpc", true, limits.clone())
+                .unwrap();
+        let mut initial = state();
+        initial.dataset.source_fingerprint = registration.source_fingerprint.clone();
+        initial.head.hash = bs58::encode([1; 32]).into_string();
+        initial.head.parent_hash = bs58::encode([2; 32]).into_string();
+        let job = initial.jobs.get_mut("job").unwrap();
+        job.from = 3;
+        job.to = 4;
+        job.next = Some(3);
+        job.bound_head = initial.head.clone();
+        initial.tail_from = initial.head.slot;
+        let head = &initial.head;
+        let receipt = |method: &str, params, result| RpcReceipt {
+            method: method.into(),
+            params,
+            response: serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":result})).unwrap(),
+        };
+        let page = |from, to, height: Option<u64>| {
+            let mut raw = vec![
+                receipt("getGenesisHash", json!([]), json!(initial.dataset.genesis_hash)),
+                receipt("getSlot", json!([{"commitment":"finalized"}]), json!(head.slot)),
+                receipt(
+                    "getBlock",
+                    json!([head.slot,{"commitment":"finalized","encoding":"json","transactionDetails":"none"}]),
+                    json!({
+                        "blockhash":head.hash,"previousBlockhash":head.parent_hash,"parentSlot":0,
+                        "blockHeight":height,
+                    }),
+                ),
+                receipt("getBlocks", json!([from,to,{"commitment":"finalized"}]), json!([])),
+            ];
+            raw.extend_from_within(..3);
+            HistoryPage {
+                dataset: initial.dataset.clone(),
+                canonical_revision: initial.canonical_revision,
+                history_epoch: initial.epoch.clone(),
+                verification: "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_SIGNATURES_RAW_V2".into(),
+                historical_accounts_complete: false,
+                skipped: history_runtime::skipped_ranges(from, to, &[]),
+                genesis_hash: initial.dataset.genesis_hash.clone(),
+                source_fingerprint: initial.dataset.source_fingerprint.clone(),
+                rpc_source_fingerprint: None,
+                from,
+                to,
+                head: head.clone(),
+                produced: vec![],
+                raw,
+            }
+        };
+        let prior = page(1, 2, Some(8));
+        let current = page(3, 4, None);
+        let revision = format!(
+            "{}/{:020}", hash(&initial.dataset).unwrap(), initial.canonical_revision,
+        );
+        let prior_bytes = serde_json::to_vec(&prior).unwrap();
+        initial.records = 1;
+        initial.bytes = prior_bytes.len() as u64;
+        merge_covered(&mut initial.covered, prior.from, prior.to);
+        let queue = HistoryQueue::open(db.clone(), registration).unwrap();
+        {
+            let mut db = db.lock().unwrap();
+            let key = format!("{PAGE_PREFIX}{revision}/{:020}-{:020}", prior.from, prior.to);
+            db.db.put(key, prior_bytes).unwrap();
+            initial.session = db.scope_session;
+            save(&mut db, &initial, &limits).unwrap();
+        }
+
+        let now = xone_observability::now_ms();
+        let claim = queue.claim(now).unwrap().unwrap();
+        let prepared = queue.prepare_page(&claim, current, now, HistoryPageOrigin::Caller).unwrap();
+        assert_eq!(prepared.left.successor_height, None);
+        assert_eq!(prepared.right.successor_height, None);
+        let committed = queue.commit_prepared_page(prepared, now).unwrap();
+        let index: HistoryArchiveIndex = serde_json::from_slice(&committed.index.unwrap()).unwrap();
+        for (boundary, archived) in [3, 5].into_iter().zip(index.edges) {
+            let key = format!("history_boundary/v1/{revision}/{boundary:020}");
+            let raw = db.lock().unwrap().db.get(key).unwrap().unwrap();
+            let persisted: history_runtime::HistoryEdge = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(persisted, archived);
+            assert_eq!(persisted.successor_height, Some(8));
+        }
         drop(queue);
         drop(db);
         std::fs::remove_dir_all(path).unwrap();
