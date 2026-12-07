@@ -16,6 +16,7 @@ pub(super) fn route_settlements(allocation: &ExactOutAllocation) -> Result<Value
         {
             return Err(err("EXACT_OUT_SETTLEMENT_MISMATCH"));
         }
+        route.validate_intermediate_transfer_fees()?;
         let zero = Amount::zero();
         let unit = |index| route.amount_units.get(index).map_or("token-atom", String::as_str);
         let mut hops = Vec::with_capacity(route.edges.len());
@@ -33,15 +34,27 @@ pub(super) fn route_settlements(allocation: &ExactOutAllocation) -> Result<Value
             } else {
                 &zero
             };
-            let delivered = Amount::checked(&onward.0 + &surplus.0)?;
+            let fee = route.intermediate_transfer_fees.get(&index);
+            let delivered = if let Some(fee) = fee {
+                Amount::checked(&onward.0 - &fee.0)?
+            } else {
+                Amount::checked(&onward.0 + &surplus.0)?
+            };
             let mut hop = json!({
                 "poolId":edge.pool_id, "tokenIn":route.tokens[index], "tokenOut":token,
                 "amountIn":route.amounts[index], "amountDelivered":delivered,
                 "inputUnit":unit(index), "outputUnit":unit(next),
             });
             if !final_hop {
-                hop["nextHopInput"] = json!(onward);
+                hop["nextHopInput"] = if fee.is_some() { json!(delivered) } else { json!(onward) };
                 hop["intermediateSurplus"] = json!(surplus);
+            }
+            if let Some(fee) = fee {
+                hop["amountDebited"] = json!(onward);
+                hop["intermediateTransferFee"] = json!(fee);
+            }
+            if let Some(prior_fee) = index.checked_sub(1).and_then(|hop| route.intermediate_transfer_fees.get(&hop)) {
+                hop["amountInAfterTransferFee"] = json!(Amount::checked(&route.amounts[index].0 - &prior_fee.0)?);
             }
             hops.push(hop);
         }

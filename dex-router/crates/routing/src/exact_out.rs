@@ -31,11 +31,29 @@ pub struct ExactOutPathQuote {
     /// Output delivered by an intermediate Pair beyond the next hop's input.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub intermediate_surplus: BTreeMap<String, Amount>,
+    /// Native vault-to-vault transfer fees keyed by the sending hop index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermediate_transfer_fees: BTreeMap<usize, Amount>,
     pub factory: String,
 }
 impl ExactOutPathQuote {
     pub fn output_target(&self) -> &Amount {
         self.target_output.as_ref().unwrap_or(&self.amount_out)
+    }
+
+    pub fn validate_intermediate_transfer_fees(&self) -> Result<()> {
+        for (&hop, fee) in &self.intermediate_transfer_fees {
+            if !self.edges.get(hop).is_some_and(|edge| edge.orca_two_hop)
+                || hop == self.edges.len() - 1
+                || fee.0.is_zero()
+                || self.amounts.get(hop + 1).is_none_or(|gross| fee >= gross)
+                || self.tokens.get(hop + 1).is_none_or(|token| self.intermediate_surplus.contains_key(token))
+                || self.amount_units.get(hop + 1).is_some_and(|unit| unit != "token-atom")
+            {
+                return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_TRANSFER_FEE"));
+            }
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Debug)]
@@ -853,18 +871,22 @@ fn replay_exact_out_attempt(
         }
         let factory = factory.unwrap_or_default().to_owned();
         let mut candidate = pools.into_owned();
-        let mut amounts = vec![input.clone()];
-        let delivered = crate::evaluate_path_in_place(&mut candidate, edges, &input, funds, Some(&mut amounts))?;
+        let mut trace = crate::ExactInAmountTrace {
+            amounts: vec![input.clone()],
+            amount_units: Vec::new(),
+            intermediate_transfer_fees: BTreeMap::new(),
+        };
+        let delivered = crate::evaluate_path_in_place(&mut candidate, edges, &input, funds, Some(&mut trace))?;
         if &delivered < output {
             return Err(err("EXACT_OUT_REPLAY_AMOUNTS_CHANGED"));
         }
-        let mut amount_units = vec!["bentobox-share".to_owned(); amounts.len()];
+        let mut amount_units = vec!["bentobox-share".to_owned(); trace.amounts.len()];
         amount_units[0] = "token-atom".into();
         amount_units[edges.len()] = "token-atom".into();
         return Ok((ExactOutPathQuote {
-            edges: edges.to_vec(), tokens, amounts, amount_units, amount_in: input,
+            edges: edges.to_vec(), tokens, amounts: trace.amounts, amount_units, amount_in: input,
             target_output: (&delivered != output).then(|| output.clone()), amount_out: delivered,
-            intermediate_surplus: BTreeMap::new(), factory,
+            intermediate_surplus: BTreeMap::new(), intermediate_transfer_fees: BTreeMap::new(), factory,
         }, candidate));
     }
     let mut amounts = vec![Amount::zero(); edges.len() + 1];
@@ -926,6 +948,7 @@ fn replay_exact_out_attempt(
         .to_owned();
     let mut candidate = pools.into_owned();
     let mut intermediate_surplus = BTreeMap::<String, Amount>::new();
+    let mut intermediate_transfer_fees = BTreeMap::new();
     let mut native_second = None;
     let mut curve_base_written = false;
     for (i, edge) in edges.iter().enumerate() {
@@ -940,6 +963,9 @@ fn replay_exact_out_attempt(
                 Some(pair) => pair,
                 None => native_pair(&candidate, i, &amounts[i + 2])?,
             };
+            if pair.intermediate_fee != 0 {
+                intermediate_transfer_fees.insert(i, Amount(pair.intermediate_fee.into()));
+            }
             native_second = Some(xone_protocol_math::ExactOutSwap {
                 amount_in: pair.second.consumed_in,
                 amount_out: pair.second.amount_out,
@@ -1031,6 +1057,7 @@ fn replay_exact_out_attempt(
         amounts,
         amount_units: Vec::new(),
         intermediate_surplus,
+        intermediate_transfer_fees,
         factory,
     };
     Ok((result, candidate))

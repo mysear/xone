@@ -1841,19 +1841,41 @@ fn exact_in_settlements(
     }
     let mut settlements = Vec::with_capacity(traces.len());
     for (index, (route, trace)) in allocation.routes.iter().zip(traces).enumerate() {
-        if trace.amounts.len() != route.path.tokens.len()
+        if trace.amounts.len() != route.path.edges.len() + 1
+            || trace.amounts.len() != route.path.tokens.len()
             || trace.amount_units.len() != trace.amounts.len()
             || trace.amounts.first() != Some(&route.amount_in)
             || trace.amounts.last() != Some(&route.amount_out)
         {
             return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
         }
-        settlements.push(json!({
+        let mut settlement = json!({
             "routeIndex": index,
             "tokens": route.path.tokens,
             "amounts": trace.amounts,
             "amountUnits": trace.amount_units,
-        }));
+        });
+        if !trace.intermediate_transfer_fees.is_empty() {
+            let mut transfers = Vec::with_capacity(trace.intermediate_transfer_fees.len());
+            for (&hop, fee) in &trace.intermediate_transfer_fees {
+                if !route.path.edges.get(hop).is_some_and(|edge| edge.orca_two_hop)
+                    || hop == route.path.edges.len() - 1
+                {
+                    return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+                }
+                let gross = &trace.amounts[hop + 1];
+                if fee == &Amount::zero() || fee >= gross || trace.amount_units[hop + 1] != "token-atom" {
+                    return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+                }
+                transfers.push(json!({
+                    "hopIndex": hop, "token": route.path.tokens[hop + 1],
+                    "amountDebited": gross, "transferFee": fee,
+                    "amountDelivered": Amount::checked(&gross.0 - &fee.0)?,
+                }));
+            }
+            settlement["intermediateTransfers"] = json!(transfers);
+        }
+        settlements.push(settlement);
     }
     Ok(Some(json!(settlements)))
 }

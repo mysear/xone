@@ -169,6 +169,16 @@ fn orca_native_pair_competes_with_sequential_swaps_in_both_candidate_searches() 
     let sequential = &exact_in.candidates[1];
     assert!(native.edges[0].orca_two_hop && !sequential.edges[0].orca_two_hop);
     assert!(native.amount_out > sequential.amount_out);
+    let pair = xone_protocol_math::orca_two_hop::quote_exact_in(
+        (&pools[0], true), (&pools[1], false), &input,
+    ).unwrap();
+    assert!(pair.intermediate_fee > 0);
+    let (trace, _) = xone_routing::evaluate_path_owned_with_trace(
+        pools.iter().cloned().map(|pool| (pool.pool_id.clone(), pool)).collect(),
+        &native.edges, &input, None,
+    ).unwrap();
+    assert_eq!(trace.intermediate_transfer_fees[&0], Amount(pair.intermediate_fee.into()));
+    assert_eq!(trace.amounts[1], Amount(pair.intermediate_gross.into()));
     assert_eq!(
         serde_json::to_value(&native.edges[0]).unwrap()["orca_two_hop"],
         true
@@ -203,6 +213,12 @@ fn orca_native_pair_competes_with_sequential_swaps_in_both_candidate_searches() 
     assert!(native.edges[0].orca_two_hop && !sequential.edges[0].orca_two_hop);
     assert!(native.amount_in < sequential.amount_in);
     assert_eq!(native.amount_out, target);
+    let pair = xone_protocol_math::orca_two_hop::quote_exact_out(
+        (&pools[0], true), (&pools[1], false), &target,
+    ).unwrap();
+    assert_eq!(native.intermediate_transfer_fees[&0], Amount(pair.intermediate_fee.into()));
+    assert_eq!(native.amounts[1], Amount(pair.intermediate_gross.into()));
+    assert!(sequential.intermediate_transfer_fees.is_empty());
     let mut state = pools
         .into_iter()
         .map(|pool| (pool.pool_id.clone(), pool))

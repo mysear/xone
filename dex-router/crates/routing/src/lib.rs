@@ -881,7 +881,7 @@ fn replay_owned_with_amounts(
     path: &[Edge],
     input: &Amount,
     funds: Option<Funds<'_>>,
-    amounts: Option<&mut Vec<Amount>>,
+    amounts: Option<&mut ExactInAmountTrace>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
     xone_domain::validate_pool_dependencies(pools.values())?;
     validate_exact_in_funds(has_managed_v2(&pools), funds)?;
@@ -894,6 +894,9 @@ fn replay_owned_with_amounts(
 pub struct ExactInAmountTrace {
     pub amounts: Vec<Amount>,
     pub amount_units: Vec<&'static str>,
+    /// Transfer fees keyed by the index of the sending hop.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermediate_transfer_fees: BTreeMap<usize, Amount>,
 }
 
 pub fn evaluate_path_owned_with_trace(
@@ -920,18 +923,16 @@ pub fn evaluate_path_owned_with_trace(
         }
     }));
     amount_units.push("token-atom");
-    let mut amounts = vec![input.clone()];
-    let (output, next) = replay_owned_with_amounts(pools, path, input, funds, Some(&mut amounts))?;
-    if amounts.len() != amount_units.len() || amounts.last() != Some(&output) {
+    let mut trace = ExactInAmountTrace {
+        amounts: vec![input.clone()],
+        amount_units,
+        intermediate_transfer_fees: BTreeMap::new(),
+    };
+    let (output, next) = replay_owned_with_amounts(pools, path, input, funds, Some(&mut trace))?;
+    if trace.amounts.len() != trace.amount_units.len() || trace.amounts.last() != Some(&output) {
         return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
     }
-    Ok((
-        ExactInAmountTrace {
-            amounts,
-            amount_units,
-        },
-        next,
-    ))
+    Ok((trace, next))
 }
 
 fn has_managed_v2(pools: &BTreeMap<String, Pool>) -> bool {
@@ -1016,7 +1017,7 @@ fn replay_exact_in(
     path: &[Edge],
     input: &Amount,
     funds: Option<Funds<'_>>,
-    trace: Option<&mut Vec<Amount>>,
+    trace: Option<&mut ExactInAmountTrace>,
 ) -> Result<(Amount, BTreeMap<String, Pool>)> {
     if path.is_empty() || input == &Amount::zero() {
         return Err(err("INVALID_PATH"));
@@ -1165,7 +1166,7 @@ fn evaluate_path_in_place(
     path: &[Edge],
     input: &Amount,
     funds: Option<Funds<'_>>,
-    mut amounts: Option<&mut Vec<Amount>>,
+    mut trace: Option<&mut ExactInAmountTrace>,
 ) -> Result<Amount> {
     if let Some(funds) = funds {
         validate_funded_trident_path(pools, path, funds)?;
@@ -1226,6 +1227,11 @@ fn evaluate_path_in_place(
                 (next_pool, next.zero_for_one),
                 &amount,
             )?;
+            if pair.intermediate_fee != 0 {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.intermediate_transfer_fees.insert(hop, Amount(pair.intermediate_fee.into()));
+                }
+            }
             native_second = Some(pair.second);
             pair.first.amount_out = Amount(pair.intermediate_gross.into());
             pair.first
@@ -1311,8 +1317,8 @@ fn evaluate_path_in_place(
         shared_vault::propagate(pools, &q.next_pool)?;
         propagate_curve_meta_base(pools, &q.next_pool);
         amount = q.amount_out;
-        if let Some(trace) = &mut amounts {
-            trace.push(amount.clone());
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.amounts.push(amount.clone());
         }
         propagate_bin_currency(pools, &q.next_pool);
         let hop_funds = funds.map(|f| Funds {

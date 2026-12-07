@@ -23,6 +23,37 @@ func baseline(t *testing.T) domain.Snapshot {
 	}
 	return s
 }
+
+func TestPositionBoundaryMismatchRejectsCommitEvenAfterSwap(t *testing.T) {
+	prior := &domain.V3State{
+		TickSpacing: 60,
+		TickWords:   []domain.V3BitmapWord{{WordPos: 0, Bitmap: "6"}},
+		Ticks: []domain.V3Tick{
+			{Tick: 60, LiquidityGross: "10", LiquidityNet: "10"},
+			{Tick: 120, LiquidityGross: "10", LiquidityNet: "-10"},
+		},
+	}
+	next := *prior
+	next.Ticks = []domain.V3Tick{
+		{Tick: 60, LiquidityGross: "13", LiquidityNet: "13"},
+		{Tick: 120, LiquidityGross: "13", LiquidityNet: "-13"},
+	}
+	parent := domain.Snapshot{Pools: []domain.Pool{{PoolID: "pool", V3: prior}}}
+	child := domain.Snapshot{Pools: []domain.Pool{{PoolID: "pool", V3: &next}}}
+	blocks := []domain.FactBlock{{
+		Swaps: []domain.SwapFact{{PoolID: "pool"}},
+		Liquidity: []domain.LiquidityFact{{PoolID: "pool", Kind: "MINT", Concentrated: &domain.ConcentratedLiquidityChange{
+			TickLower: 60, TickUpper: 120, Liquidity: "3",
+		}}},
+	}}
+	if err := validateLiquidityTransition(parent, child, blocks); err != nil {
+		t.Fatal(err)
+	}
+	next.Ticks[1].LiquidityNet = "-12"
+	if err := validateLiquidityTransition(parent, child, blocks); err == nil || err.Error() != "V3_PARENT_TICK_LIQUIDITY_MISMATCH" {
+		t.Fatal("stale tick liquidity survived a swap", err)
+	}
+}
 func TestAtomicReplayFencingAndHistoryIsolation(t *testing.T) {
 	s := baseline(t)
 	store, e := Open(t.TempDir(), "chain-parser-go", 1, 128)

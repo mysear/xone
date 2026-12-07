@@ -1,6 +1,33 @@
 use crate::{err, wire, Amount, BlockRef, Pool, Result, Snapshot};
+use num_bigint::{BigInt, Sign};
+use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn concentrated_states(pools: &[Pool]) -> BTreeMap<&str, &crate::v3::V3State> {
+    pools.iter().filter_map(|pool| {
+        pool.concentrated_core().map(|state| (pool.pool_id.as_str(), state))
+    }).collect()
+}
+
+fn covers_position_tick(state: &crate::v3::V3State, tick: i32) -> bool {
+    if state.tick_spacing <= 0 || tick % state.tick_spacing != 0 {
+        return false;
+    }
+    let word = (tick / state.tick_spacing).div_euclid(256);
+    state.tick_words.binary_search_by_key(&word, |row| row.word_pos).is_ok()
+}
+
+fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigInt, BigInt)> {
+    let Ok(index) = state.ticks.binary_search_by_key(&tick, |row| row.tick) else {
+        return Ok((BigInt::default(), BigInt::default()));
+    };
+    let row = &state.ticks[index];
+    Ok((
+        BigInt::from(row.liquidity_gross.0.clone()),
+        BigInt::from(crate::v3::parse_liquidity_net(&row.liquidity_net)?),
+    ))
+}
 
 impl Pool {
     pub fn concentrated_core(&self) -> Option<&crate::v3::V3State> {
@@ -89,6 +116,61 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
         && b.timestamp_ms > 0
 }
 impl FactBatch {
+    /// Replay position boundaries covered by both validated bitmap snapshots.
+    /// Crossings change active liquidity, but leave tick gross and net intact.
+    pub fn validate_tick_transition(&self, parent: &[Pool], child: &[Pool]) -> Result<()> {
+        let mut positions = self.blocks.iter().flat_map(|block| {
+            block.liquidity.iter().filter_map(|event| {
+                event.concentrated.as_ref().map(|change| (event, change))
+            })
+        }).peekable();
+        if positions.peek().is_none() {
+            return Ok(());
+        }
+        let before = concentrated_states(parent);
+        let after = concentrated_states(child);
+        let mut boundaries = BTreeMap::new();
+        for (event, change) in positions {
+            let id = event.pool_id.as_str();
+            let Some((prior, next)) = before.get(id).zip(after.get(id)) else {
+                continue;
+            };
+            if prior.tick_spacing != next.tick_spacing {
+                return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+            }
+            let sign = if event.kind == "BURN" { Sign::Minus } else { Sign::Plus };
+            let delta = BigInt::from_biguint(sign, change.liquidity.0.clone());
+            for (upper, tick) in [(false, change.tick_lower), (true, change.tick_upper)] {
+                let (gross, net) = match boundaries.entry((id, tick)) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        if !covers_position_tick(prior, tick) || !covers_position_tick(next, tick) {
+                            continue;
+                        }
+                        entry.insert(position_tick_amounts(prior, tick)?)
+                    }
+                };
+                *gross += &delta;
+                if upper {
+                    *net -= &delta;
+                } else {
+                    *net += &delta;
+                }
+                if gross.sign() == Sign::Minus || gross.bits() > 128
+                    || net.magnitude() > gross.magnitude() || net.to_i128().is_none()
+                {
+                    return Err(err("V3_PARENT_TICK_LIQUIDITY_WIDTH"));
+                }
+            }
+        }
+        for ((id, tick), expected) in boundaries {
+            if position_tick_amounts(after[id], tick)? != expected {
+                return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_avalanche_settlement(&self) -> bool {
         let version = self.decoder_version.as_str();
         let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);

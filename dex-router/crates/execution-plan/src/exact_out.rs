@@ -449,6 +449,7 @@ pub fn build(
             xone_domain::raydium::validate_pubkey(&route.edges[0].pool_id)?;
         }
         targeted += &route.output_target().0;
+        route.validate_intermediate_transfer_fees()?;
         for (token, surplus) in &route.intermediate_surplus {
             let Some(index) = route.tokens.iter().position(|intermediate| intermediate == token)
             else {
