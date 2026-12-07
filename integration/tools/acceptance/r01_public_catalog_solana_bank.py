@@ -1425,6 +1425,11 @@ def read_retained_bank_pair(owner_url, token, chain, segment_id, checksum, pins,
                                 missing_route=True)
 
 
+def read_retained_bank_pair_across_segments(owner_url, token, chain, first, second, timeout):
+    parts = (chain, 'history-native-bank-pair', *first, *second)
+    return read_retained_report(owner_url, token, parts, timeout, 2 * MAX_OWNER_REPORT_BYTES + 3)
+
+
 def read_retained_report(owner_url, token, parts, timeout, limit, *, missing_route=False):
     from joint_quote_window import NoRedirect
 
@@ -1552,6 +1557,38 @@ def select_retained_pair(receipts, pins, observations, read, unavailable):
     return None, retry
 
 
+def select_cross_segment_pair(receipts, pins, observations, read, unavailable):
+    eligible = [[(segment, receipt) for segment, receipt in receipts
+                 if receipt_contains_bank(receipt, *pin)] for pin in pins]
+    retry = False
+    for first, first_receipt in eligible[0]:
+        for second, second_receipt in eligible[1]:
+            if first == second:
+                continue
+            key = ((first.name, first_receipt['checksum'], *pins[0]),
+                   (second.name, second_receipt['checksum'], *pins[1]))
+            if key in unavailable:
+                continue
+            chain = first_receipt['commit']['chain']
+            require(chain == second_receipt['commit']['chain'], 'native-capture-bank-chain')
+            reports = read(chain, *key)
+            if reports is RETRY_RETAINED_BANK:
+                retry = True
+                continue
+            if reports is None:
+                unavailable.add(key)
+                continue
+            require(isinstance(reports, list) and len(reports) == 2, 'native-capture-owner-pair-shape')
+            pair = tuple(captured_owner_bank(segment, receipt, slot, blockhash, report, row['snapshot_ref'])
+                         for segment, receipt, (slot, blockhash), report, row in zip(
+                             (first, second), (first_receipt, second_receipt), pins, reports, observations,
+                             strict=True))
+            if all(pair):
+                return pair, False
+            unavailable.add(key)
+    return None, retry
+
+
 def consecutive_live_banks(parent, child):
     first, second = parent['block'], child['block']
     scope_fields = ('canonical_epoch', 'schema_version', 'adapter_set_hash', 'online_generation',
@@ -1570,7 +1607,6 @@ def capture_sealed_archive(parser, config, archives, log, timeout, observe=None,
     owner_url = 'http://' + owner['api']['listen']
     deadline = time.monotonic() + timeout
     missing = set()
-    pinned = {}
     missing_pairs = set()
 
     def read_timeout():
@@ -1583,6 +1619,9 @@ def capture_sealed_archive(parser, config, archives, log, timeout, observe=None,
 
     def read_pair(chain, segment_id, checksum, pins):
         return read_retained_bank_pair(owner_url, token, chain, segment_id, checksum, pins, read_timeout())
+
+    def read_pair_across(chain, first, second):
+        return read_retained_bank_pair_across_segments(owner_url, token, chain, first, second, read_timeout())
 
     with capture_process(parser, config, log) as child:
         while True:
@@ -1602,26 +1641,17 @@ def capture_sealed_archive(parser, config, archives, log, timeout, observe=None,
                 latest_sealed = receipts[0][1]['commit']['bank']['slot'] if receipts else -1
                 refs = [observation['snapshot_ref']['block'] for observation in observations]
                 keys = tuple((ref['number_or_slot'], ref['hash']) for ref in refs)
-                pinned = {key: pinned[key] for key in keys if key in pinned}
-                pair, pending = (None, False) if pinned else select_retained_pair(
+                pair, pending = select_retained_pair(
                     receipts, keys, observations, read_pair, missing_pairs)
+                if pair is None and not pending:
+                    pair, pending = select_cross_segment_pair(receipts, keys, observations,
+                                                              read_pair_across, missing_pairs)
                 if pair is not None:
                     return pair
-                if not pending:
-                    dropped = []
-                    for key, observation in zip(keys, observations, strict=True):
-                        if key in pinned:
-                            continue
-                        bank, retry = select_retained_bank(receipts, [observation], read, missing)
-                        if bank is not None:
-                            pinned[key] = bank
-                        elif not retry and latest_sealed >= key[0]:
-                            dropped.append(key)
-                    if len(pinned) == 2:
-                        return tuple(pinned[key] for key in keys)
-                    if dropped:
-                        # Reuse the newest observation as predecessor if its Bank is still eligible.
-                        observations[:] = observations[-1:] if keys[-1] not in dropped else []
+                if not pending and latest_sealed >= keys[-1][0]:
+                    # A later capture can use the newest observation while its archive is retained.
+                    retain_latest = any(receipt_contains_bank(receipt, *keys[-1]) for _, receipt in receipts)
+                    observations[:] = observations[-1:] if retain_latest else []
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
 

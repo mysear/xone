@@ -1940,6 +1940,55 @@ async fn normal_owner_rotates_only_committed_segments_and_never_restores_archive
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_bank_pair_rechecks_parent_state_across_sealed_segments() {
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.max_stream_slots = 1;
+    cfg.archive_retention = Some(xone_config::ArchiveRetention { max_segments: 4, max_bytes: 32 << 20 });
+    h.cfg.token = "test-native-bank-pair".into();
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let mut connection = h.connection().await;
+    let mut pins = BTreeMap::new();
+    for slot in 100..=102 {
+        let mut manifest = h.manifest(&connection, slot);
+        if slot == 102 {
+            // The next session can replay its own bytes, but its parent
+            // account state no longer agrees with the previous archive.
+            manifest.parent_accounts[0].lamports += 1;
+        }
+        let segment = format!("{}-2", connection.session);
+        h.save_manifest(&manifest);
+        h.send_block(&connection, slot, true).await;
+        connection = h.connection().await;
+        let archive = h.directory.0.join("state/yellowstone/solana-localnet.archives").join(&segment);
+        let receipt: Value = serde_json::from_slice(&std::fs::read(archive.join("OWNER_SEGMENT.json")).unwrap()).unwrap();
+        let checksum = receipt["checksum"].as_str().unwrap();
+        pins.insert(slot, format!("{segment}/{checksum}/{slot}/{}", blockhash(slot)));
+    }
+    let (url, http) = api(&parser).await;
+    let root = format!("{url}/internal/chains/solana:localnet");
+    let pair_url = |first, second| format!("{root}/history-native-bank-pair/{}/{}", pins[&first], pins[&second]);
+    let client = reqwest::Client::new();
+    let pair = pair_url(100, 101);
+    assert_eq!(client.get(&pair).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+    let reports: Vec<Value> = client.get(&pair).bearer_auth(&h.cfg.token).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_ne!(reports[0]["checksum"], reports[1]["checksum"]);
+    assert_eq!(reports[0]["bank_evidence"]["selected"]["block"]["hash"], blockhash(100));
+    assert_eq!(reports[1]["bank_evidence"]["selected"]["block"]["parent_hash"], blockhash(100));
+    let standalone = client.get(format!("{root}/history-native-bank/{}", pins[&102]))
+        .bearer_auth(&h.cfg.token).send().await.unwrap();
+    assert_eq!(standalone.status(), reqwest::StatusCode::OK);
+    let conflict = client.get(pair_url(101, 102)).bearer_auth(&h.cfg.token).send().await.unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(conflict.json::<Value>().await.unwrap()["error"], "WAL_ARCHIVED_BANK_DISCONTINUITY");
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_public_bank_observer_exports_completion_into_real_grpc_owner_scope() {
     use xone_bank_source::{FrozenAccount, NativeIdentity, Observer, SourceConfig};
     let mut h = Harness::new().await;

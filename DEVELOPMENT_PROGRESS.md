@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana Parser 可在一次鉴权请求中读取跨 WAL 封存段的父子 Bank。两段各自核对封存摘要并重放，联合校验父槽、块哈希、池范围、适配器和完整父账户状态。联验工具用联合读取固定跨段的两份报告。 [归档重放与连续性](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs) · [联验入口](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
 - ExactIn 和 ExactOut 的 `VERIFIED` 报价在费用比较关闭或缺少可靠费用换算时，按实际毛额保留最多两个有序备选。获准方案沿用独立节点的执行验证与计划绑定。已核实的原生币 Gas 单独披露，保留估值缺失状态。报价策略更新为 `/117`。 [备选收集](dex-router/crates/quote-api/src/candidate_costs.rs) · [原生费用披露](dex-router/crates/quote-api/src/cost_fallback.rs)
 
 - Solana Yellowstone 单来源订阅也使用 Bank 提交进度截止时间。只有心跳时会结束停滞会话，从上一个已提交 Bank 请求回放，回放仍缺少完整 Bank 时回到 HEAD_FIRST。状态分别披露已接收、已组装和已提交的 Bank 槽位及最近一次提交的采集延迟。 [普通订阅](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [状态契约](chain-parser-rust/docs/normal-yellowstone-recovery.md)

@@ -789,10 +789,14 @@ coverage rows to the launch window report.
 
 For two Banks retained in the same segment, the capture reads both through
 `GET /internal/chains/{chain}/history-native-bank-pair/{segment}/{checksum}/{first_slot}/{first_hash}/{second_slot}/{second_hash}`.
-The authenticated request verifies the segment once, checks the parent link and
-pool scope, and returns two ordinary Bank reports in parent-first order. Each
-report has a 32 MiB budget. When the Banks are in different segments, capture
-pins each through its own retained-segment request.
+The authenticated request verifies the segment once and returns two ordinary
+Bank reports in parent-first order. For Banks in different segments, capture uses
+`GET /internal/chains/{chain}/history-native-bank-pair/{first_segment}/{first_checksum}/{first_slot}/{first_hash}/{second_segment}/{second_checksum}/{second_slot}/{second_hash}`.
+The Parser verifies both pinned segments under the same request deadline. Pair
+reads check the parent slot and hash, pool scope, adapter set, and the child
+manifest's complete parent account bytes against the preceding Bank. Native
+write versions remain scoped to their source sessions. Each report has a 32 MiB
+budget.
 
 The Parser can also return the retained native Bank report through an authenticated
 internal request. Use `GET /internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}`

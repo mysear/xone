@@ -47,7 +47,7 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             observations.append({'snapshot_ref': reference})
         return (first, second), observations
 
-    def test_live_window_keeps_first_bank_pinned_while_second_read_retries(self):
+    def test_live_window_retries_joint_read_for_distinct_segments(self):
         reports, observations = self.consecutive_reports()
         receipts = []
         for report, observation in zip(reports, observations, strict=True):
@@ -63,15 +63,20 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             config = root / 'config.json'
             config.write_text(json.dumps({'api': {'auth_token': 'test', 'listen': '127.0.0.1:9001'}}))
             with (patch.object(bank, 'capture_process') as process,
-                  patch.object(bank, 'capture_receipts', side_effect=[receipts, receipts[:1]]),
-                  patch.object(bank, 'read_retained_bank', side_effect=[reports[0], bank.RETRY_RETAINED_BANK,
-                                                                      reports[1]]) as read,
+                  patch.object(bank, 'capture_receipts', return_value=receipts),
+                  patch.object(bank, 'read_retained_bank_pair_across_segments',
+                               side_effect=[bank.RETRY_RETAINED_BANK, reports]) as read,
+                  patch.object(bank, 'read_retained_bank') as read_single,
                   patch.object(bank.time, 'sleep')):
                 process.return_value.__enter__.return_value.poll.return_value = None
                 pinned = bank.capture_sealed_archive(Path('parser'), config, root, root / 'parser.log', 5,
                                                      observations=observations)
             self.assertEqual(tuple(captured.report for captured in pinned), reports)
-            self.assertEqual([call.args[5] for call in read.call_args_list], [42, 44, 44])
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(read.call_args.args[2:5], (reports[0]['chain'],
+                              ('segment-first', 'a' * 64, 42, 'first'),
+                              ('segment-second', 'b' * 64, 44, 'second')))
+            read_single.assert_not_called()
 
     def test_live_window_reads_both_pins_with_one_request_when_they_share_a_segment(self):
         reports, observations = self.consecutive_reports()

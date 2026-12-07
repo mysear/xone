@@ -671,6 +671,10 @@ impl Parser {
                 "/internal/chains/{chain}/history-native-bank-pair/{segment}/{checksum}/{first_slot}/{first_hash}/{second_slot}/{second_hash}",
                 get(history_native_bank_pair),
             )
+            .route(
+                "/internal/chains/{chain}/history-native-bank-pair/{first_segment}/{first_checksum}/{first_slot}/{first_hash}/{second_segment}/{second_checksum}/{second_slot}/{second_hash}",
+                get(history_native_bank_pair_across_segments),
+            )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
             .route("/internal/chains/{chain}/baseline", get(baseline))
             .route("/internal/chains/{chain}/quote-head", get(quote_head))
@@ -1502,7 +1506,11 @@ async fn history_native_bank(
     Path((chain, segment, checksum, slot, blockhash)): Path<(String, String, String, u64, String)>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    history_native_banks(s, chain, segment, checksum, vec![(slot, blockhash)], headers).await
+    history_native_banks(
+        s, chain,
+        vec![crate::segment_audit::RetainedBankPin { segment, checksum, slot, blockhash }],
+        headers,
+    ).await
 }
 
 async fn history_native_bank_pair(
@@ -1515,20 +1523,45 @@ async fn history_native_bank_pair(
     history_native_banks(
         s,
         chain,
-        segment,
-        checksum,
-        vec![(first_slot, first_hash), (second_slot, second_hash)],
+        vec![
+            crate::segment_audit::RetainedBankPin {
+                segment: segment.clone(), checksum: checksum.clone(), slot: first_slot, blockhash: first_hash,
+            },
+            crate::segment_audit::RetainedBankPin {
+                segment, checksum, slot: second_slot, blockhash: second_hash,
+            },
+        ],
         headers,
     )
     .await
 }
 
+async fn history_native_bank_pair_across_segments(
+    State(s): State<Parser>,
+    Path((chain, first_segment, first_checksum, first_slot, first_hash, second_segment, second_checksum, second_slot, second_hash)): Path<(
+        String, String, String, u64, String, String, String, u64, String,
+    )>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    history_native_banks(
+        s,
+        chain,
+        vec![
+            crate::segment_audit::RetainedBankPin {
+                segment: first_segment, checksum: first_checksum, slot: first_slot, blockhash: first_hash,
+            },
+            crate::segment_audit::RetainedBankPin {
+                segment: second_segment, checksum: second_checksum, slot: second_slot, blockhash: second_hash,
+            },
+        ],
+        headers,
+    ).await
+}
+
 async fn history_native_banks(
     s: Parser,
     chain: String,
-    segment: String,
-    checksum: String,
-    targets: Vec<(u64, String)>,
+    pins: Vec<crate::segment_audit::RetainedBankPin>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     if s.config.token.is_empty() {
@@ -1553,13 +1586,7 @@ async fn history_native_banks(
         let cancelled = || {
             tokio::time::Instant::now() >= deadline || active.has_changed().is_err() || *stop.borrow()
         };
-        let pins = targets
-            .iter()
-            .map(|(slot, hash)| (*slot, hash.as_str()))
-            .collect::<Vec<_>>();
-        crate::segment_audit::retained_bank_reports(
-            &config, &chain, &segment, &checksum, &pins, &cancelled,
-        )
+        crate::segment_audit::retained_bank_reports(&config, &chain, &pins, &cancelled)
     });
     match tokio::time::timeout_at(deadline, audit).await {
         Ok(Ok(Ok(body))) => ([(CONTENT_TYPE, "application/json")], body).into_response(),

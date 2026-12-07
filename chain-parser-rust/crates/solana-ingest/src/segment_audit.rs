@@ -3,7 +3,7 @@ use crate::{
     bank_manifest::{AdmittedCatalog, BankManifest},
     owner_scope::NativeManifestRef,
     stream::{
-        account_fingerprint, project_yellowstone, Admission, BankId, CapturedFrame, CommittedBank,
+        account_fingerprint, project_yellowstone, AccountUpdate, Admission, BankId, CapturedFrame, CommittedBank,
         FrameWal, FrameWalLimits, ProjectedEvent, SkippedRangeProof, SourceSession,
         StreamAssembler, StreamLimits, WalCursor,
     },
@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use xone_config::{Chain, ConfigSnapshot, YellowstoneConfig};
 use xone_domain::{err, Result};
@@ -74,6 +75,7 @@ struct PendingBank {
     retained_bytes: usize,
     timestamp_ms: u64,
     pool_ids: Vec<String>,
+    parent_state: Option<[u8; 32]>,
 }
 #[derive(Serialize)]
 struct ReplayedBank {
@@ -232,6 +234,8 @@ struct Replay<'a> {
 struct SelectedBank {
     catalog_identity: String,
     evidence: ArchivedBankEvidence,
+    parent_state: [u8; 32],
+    state: [u8; 32],
 }
 
 struct SegmentAudit {
@@ -253,9 +257,11 @@ fn bank_report(mut summary: Value, genesis_hash: &str, selected: SelectedBank) -
 }
 
 fn check_bank_continuity(
-    first: &ArchivedBankEvidence,
-    second: &ArchivedBankEvidence,
+    parent: &SelectedBank,
+    child: &SelectedBank,
 ) -> Result<()> {
+    let first = &parent.evidence;
+    let second = &child.evidence;
     // Bank IDs are scoped to a source session. Across reconnects the verified
     // parent slot and block hash identify the predecessor.
     if second.parent_bank.slot != first.bank.slot
@@ -263,11 +269,39 @@ fn check_bank_continuity(
         || second.block.timestamp_ms < first.block.timestamp_ms
         || second.scope_hash != first.scope_hash
         || second.adapter_set_hash != first.adapter_set_hash
-        || (second.session_id == first.session_id && second.parent_bank != first.bank)
+        || parent.state != child.parent_state
+        || first.block_height.zip(second.block_height)
+            .is_some_and(|(first, second)| first.checked_add(1) != Some(second))
+        || (second.source_id == first.source_id && second.session_id == first.session_id
+            && second.parent_bank != first.bank)
     {
         return Err(err("WAL_ARCHIVED_BANK_DISCONTINUITY"));
     }
     Ok(())
+}
+
+fn bank_state_fingerprint(
+    accounts: &BTreeMap<crate::stream::Pubkey, Arc<AccountUpdate>>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    digest.update(b"xone/solana/bank-account-state-v1\0");
+    digest.update((accounts.len() as u64).to_be_bytes());
+    for (key, account) in accounts {
+        if cancelled() {
+            return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
+        }
+        // The Bank, write version and notifier transaction belong to the
+        // source session. Compare the account state bytes across providers.
+        digest.update(key);
+        digest.update(account.owner);
+        digest.update(account.lamports.to_be_bytes());
+        digest.update([u8::from(account.executable)]);
+        digest.update(account.rent_epoch.to_be_bytes());
+        digest.update((account.data.len() as u64).to_be_bytes());
+        digest.update(&account.data);
+    }
+    Ok(digest.finalize().into())
 }
 
 fn archived_chain(catalog: &AdmittedCatalog, boot: &Chain, pool_ids: &[String]) -> Result<Chain> {
@@ -317,7 +351,7 @@ impl Replay<'_> {
         if let Some(bank) = event.bank() {
             if !self.pending.contains_key(bank) {
                 if let Some(reference) = refs.get(bank) {
-                    self.load_bank(&record, bank, reference.clone())?;
+                    self.load_bank(&record, bank, reference.clone(), cancelled)?;
                 } else if self.assembler.is_some() {
                     return Err(err("WAL_NATIVE_MANIFEST_REQUIRED"));
                 }
@@ -370,6 +404,8 @@ impl Replay<'_> {
                     pin,
                     SelectedBank {
                         catalog_identity: catalog_identity.clone(),
+                        parent_state: proof.parent_state.ok_or_else(|| err("WAL_NATIVE_MANIFEST_REQUIRED"))?,
+                        state: bank_state_fingerprint(&bank.accounts, cancelled)?,
                         evidence: materialize_bank(
                             &chain,
                             &bank,
@@ -410,6 +446,7 @@ impl Replay<'_> {
         record: &CapturedFrame,
         bank: &BankId,
         reference: NativeManifestRef,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         if self.pending.len() >= self.limits.max_slots {
             return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
@@ -455,6 +492,9 @@ impl Replay<'_> {
         {
             return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
         }
+        let parent_state = self.target_banks.iter().any(|(slot, hash)| {
+            *slot == bank.slot && *hash == reference.blockhash
+        }).then(|| bank_state_fingerprint(&proof.parent.accounts, cancelled)).transpose()?;
         if self.assembler.is_none() {
             let mut assembler = StreamAssembler::new(self.limits)?;
             assembler.anchor_accounts(
@@ -489,6 +529,7 @@ impl Replay<'_> {
                 retained_bytes: proof.retained_bytes,
                 timestamp_ms: proof.manifest.timestamp_ms,
                 pool_ids: reference.pool_ids,
+                parent_state,
             },
         );
         Ok(())
@@ -568,72 +609,81 @@ pub fn verify_archived_bank(
     bank_report(audit.summary, &audit.genesis_hash, selected)
 }
 
-/// Read one Bank or a parent/child pair from a single verification pass over
-/// the owner's retained segment. Each report uses the offline audit format.
+pub(crate) struct RetainedBankPin {
+    pub(crate) segment: String,
+    pub(crate) checksum: String,
+    pub(crate) slot: u64,
+    pub(crate) blockhash: String,
+}
+
+impl RetainedBankPin {
+    fn valid(&self) -> bool {
+        !self.segment.is_empty()
+            && self.segment.len() <= 256
+            && self.segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            && xone_domain::native_valuation::canonical_hex(&self.checksum, 32)
+            && xone_domain::raydium::validate_pubkey(&self.blockhash).is_ok()
+    }
+
+    fn target(&self) -> (u64, &str) {
+        (self.slot, &self.blockhash)
+    }
+}
+
+/// A pair can span sealed segments. Each segment is verified once, then the
+/// selected Banks are checked before returning either evidence report.
 pub(crate) fn retained_bank_reports(
     config: &ConfigSnapshot,
     chain: &str,
-    segment_id: &str,
-    checksum: &str,
-    targets: &[(u64, &str)],
+    pins: &[RetainedBankPin],
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
-    if segment_id.is_empty()
-        || segment_id.len() > 256
-        || !segment_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        || !xone_domain::native_valuation::canonical_hex(checksum, 32)
-        || !matches!(targets, [_] | [_, _])
-        || targets.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-        || targets
-            .iter()
-            .any(|(_, hash)| xone_domain::raydium::validate_pubkey(hash).is_err())
-    {
+    if !matches!(pins, [_] | [_, _]) || pins.windows(2).any(|pair| pair[0].slot >= pair[1].slot)
+        || pins.iter().any(|pin| !pin.valid()) {
         return Err(err("WAL_ARCHIVED_BANK_PIN"));
     }
-    let path = wal_segments::configured_wal_path(config, chain)
-        .with_extension("archives")
-        .join(segment_id);
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(err("WAL_ARCHIVED_SEGMENT_NOT_FOUND"));
+    let root = wal_segments::configured_wal_path(config, chain).with_extension("archives");
+    let read = |pin: &RetainedBankPin, targets: &[(u64, &str)]| {
+        let path = root.join(&pin.segment);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(err("WAL_ARCHIVED_SEGMENT_NOT_FOUND"));
+            }
+            _ => return Err(err("WAL_SEGMENT_LAYOUT")),
         }
-        _ => return Err(err("WAL_SEGMENT_LAYOUT")),
-    }
-    let SegmentAudit {
-        summary,
-        genesis_hash,
-        selected,
-    } = replay_archived_segment(config, chain, &path, checksum, targets, cancelled)?;
+        replay_archived_segment(config, chain, &path, &pin.checksum, targets, cancelled)
+    };
+    let audits = match pins {
+        [first, second] if first.segment == second.segment => {
+            if first.checksum != second.checksum {
+                return Err(err("WAL_SEGMENT_EXPECTED_CHECKSUM"));
+            }
+            vec![read(first, &[first.target(), second.target()])?]
+        }
+        [first, second] => vec![read(first, &[first.target()])?, read(second, &[second.target()])?],
+        [first] => vec![read(first, &[first.target()])?],
+        _ => return Err(err("WAL_ARCHIVED_BANK_PIN")),
+    };
+    let mut banks = audits.into_iter().flat_map(|audit| {
+        audit.selected.into_iter().map(move |bank| (audit.summary.clone(), audit.genesis_hash.clone(), bank))
+    });
+    let (summary, genesis, first) = banks.next().ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
     let mut bytes = Vec::new();
-    let mut selected = selected.into_iter();
-    let first = selected
-        .next()
-        .ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
-    if let Some(second) = selected.next() {
-        check_bank_continuity(&first.evidence, &second.evidence)?;
+    if pins.len() == 2 {
+        let (next_summary, next_genesis, second) = banks.next().ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
+        if genesis != next_genesis {
+            return Err(err("WAL_ARCHIVED_BANK_DISCONTINUITY"));
+        }
+        check_bank_continuity(&first, &second)?;
         bytes.push(b'[');
-        write_bank_report(
-            &mut bytes,
-            bank_report(summary.clone(), &genesis_hash, first)?,
-            cancelled,
-        )?;
+        write_bank_report(&mut bytes, bank_report(summary, &genesis, first)?, cancelled)?;
         bytes.push(b',');
-        write_bank_report(
-            &mut bytes,
-            bank_report(summary, &genesis_hash, second)?,
-            cancelled,
-        )?;
+        write_bank_report(&mut bytes, bank_report(next_summary, &next_genesis, second)?, cancelled)?;
         bytes.push(b']');
-    } else {
-        write_bank_report(
-            &mut bytes,
-            bank_report(summary, &genesis_hash, first)?,
-            cancelled,
-        )?;
+        return Ok(bytes);
     }
+    write_bank_report(&mut bytes, bank_report(summary, &genesis, first)?, cancelled)?;
     Ok(bytes)
 }
 
