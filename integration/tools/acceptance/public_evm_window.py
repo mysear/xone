@@ -422,6 +422,12 @@ def verify_pool_witness(target, chain, check, records):
     require(seen == len(records) and result == check, 'PUBLIC_WINDOW_POOL_WITNESS_PROJECTION')
 
 
+def fact_decoder_base(version):
+    for suffix in ('+cl-initialize/1', '+cl-swap-state/1', '+cl-liquidity/1', '+pair-liquidity/1'):
+        version = version.removesuffix(suffix)
+    return version
+
+
 def verify_journal(first, last, records, minimum):
     start = first['reference']
     require(start['journal_seq'] == 1 and len(records) > minimum and records[0]['kind'] == 'ONLINE_BASELINE_COMMIT'
@@ -434,7 +440,7 @@ def verify_journal(first, last, records, minimum):
             prior = previous['block']
             facts = record.get('normalized_facts') or {}
             blocks = [block]
-            decoder = facts.get('decoder_version', '').removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1')
+            decoder = fact_decoder_base(facts.get('decoder_version', ''))
             if block['chain_key'] == 'evm:43114' and decoder in (
                 'avalanche-settled-swaps/1', 'avalanche-lfj-v21-settled-swaps/1', 'avalanche-lfj-v21-settled-swaps/2',
             ):
@@ -995,6 +1001,7 @@ def verify_swap_witness(target, records, observations):
         require((raw['number'], raw['hash'], raw['parentHash'], int(raw['timestamp'], 16) * 1000)
                 == (number, anchor['hash'], anchor['parent_hash'], anchor['timestamp_ms']), 'V2_SWAP_WITNESS_BLOCK')
     expected = defaultdict(list)
+    concentrated = {}
     events = set()
     data_words = {V2_SWAP_TOPIC: 4, OP_STACK_V2_SWAP_TOPIC: 4, UNISWAP_V3_SWAP_TOPIC: 5, PANCAKE_V3_SWAP_TOPIC: 7}[topic]
     for log in logs:
@@ -1019,6 +1026,11 @@ def verify_swap_witness(target, records, observations):
             delta0, delta1 = (int.from_bytes(word, 'big', signed=True) for word in words[:2])
             require(delta0 * delta1 <= 0, 'V3_SWAP_WITNESS_AMOUNTS')
             amounts = (max(delta0, 0), max(delta1, 0), max(-delta0, 0), max(-delta1, 0))
+            concentrated[height, index] = dict(
+                sqrt_price_x96=str(int.from_bytes(words[2], 'big')),
+                liquidity=str(int.from_bytes(words[3], 'big')),
+                tick=int.from_bytes(words[4], 'big', signed=True),
+            )
         else:
             amounts = (int.from_bytes(word, 'big') for word in words)
         expected[height].append(dict(
@@ -1029,10 +1041,16 @@ def verify_swap_witness(target, records, observations):
     verified = []
     for record in records[1:]:
         block = record['reference']['block']
-        swaps = sorted(expected[block['number_or_slot']], key=lambda event: event['log_index'])
+        height = block['number_or_slot']
+        swaps = sorted(expected[height], key=lambda event: event['log_index'])
         batch = record.get('normalized_facts') or {}
-        require(batch.get('schema_version') == 1 and batch.get('decoder_version') == decoder_version
-                and not batch.get('reverted_blocks') and batch.get('blocks') == [dict(block=block, swaps=swaps)],
+        version = batch.get('decoder_version', '')
+        if '+cl-swap-state/1' in version and topic in (UNISWAP_V3_SWAP_TOPIC, PANCAKE_V3_SWAP_TOPIC):
+            swaps = [dict(swap, concentrated=concentrated[height, swap['log_index']]) for swap in swaps]
+        fact_blocks = batch.get('blocks', [])
+        require(batch.get('schema_version') == 1 and fact_decoder_base(version) == decoder_version
+                and not batch.get('reverted_blocks') and len(fact_blocks) == 1
+                and fact_blocks[0]['block'] == block and fact_blocks[0]['swaps'] == swaps,
                 'V2_SWAP_WITNESS_FACTS')
         verified.extend(swaps)
     report = swap_witness_report(endpoint, verified)

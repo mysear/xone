@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- 原生 EVM 历史回补在已支持的 V3 类池范围内记录 Initialize 和 Swap 后的价格、tick 与活跃流动性。新解码版本使用独立数据集身份，旧归档仍用原解码版本与作用范围重放。流动性分页识别新版本。 [历史解码](chain-parser-go/internal/chain/evm/history_facts.go)
+
+- ExactIn 和 ExactOut 的局部细化会比较共享池或会计状态的支路交换顺序。每个最多八支路的方案最多生成 28 个顺序候选。复算继续执行首路约束，保留完整交易总额，只有更优方案才进入下一次金额细化。报价策略更新为 `/94`。 [有序邻域](dex-router/crates/optimizer/src/search.rs)
+
 - Solana 冷恢复把归档清单、当前 finalized 锚点、来源指纹及区块回执摘要原子写入历史索引。带有交易主签名核验的块同时记录有序签名摘要。按归档区间可读取首次恢复证据，重复导入保留原取证，索引计入历史配额。 [存储及读取](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
 
 - ExactIn 和 ExactOut 完成当前拆单的金额细化后，可在同一评估预算内用其他可拆路线替换其中一路。每次最多为当前方案生成 32 个替换候选，检查路线资格和执行顺序后完整重放。替换改善结果时从新方案继续细化金额，报价策略更新为 `/93`。 [替换和复算](dex-router/crates/optimizer/src/search.rs)

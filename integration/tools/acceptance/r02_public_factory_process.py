@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 from configuration import ROOT, config_for, save_config, service_command
-from public_evm_window import V3_QUOTERS
+from public_evm_window import V3_QUOTERS, fact_decoder_base
 from public_rpc_smoke import pool_amount_out, rpc, rpc_reply, volatile_minimum_input
 from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port, read_http
@@ -1255,7 +1255,7 @@ def run_slipstream_proof_window(out, parser_binary, router_binary, proof_rpc, pr
                 require(delta['reference'] == ref, 'SLIPSTREAM_PROOF_WINDOW_JOURNAL_SNAPSHOT')
                 if height == 65037273:
                     batch = delta['normalized_facts']
-                    require(batch['decoder_version'].removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1') == 'base-slipstream-swaps/1' and any(
+                    require(fact_decoder_base(batch['decoder_version']) == 'base-slipstream-swaps/1' and any(
                         b['block'] == ref['block'] and any(
                             s['pool_id'] == pool['id'] and s['tx_hash'] == '0xf33bf9c3caca3af44d058b873a4d08b96b3f7106d684a065cf0a2ddcdd95699b'
                             and s['tx_index'] == 20 and s['log_index'] == 120 and s['amount1_in'] == '223755488'
@@ -1575,7 +1575,7 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
                 batch = record['normalized_facts']
                 pool, = record['pools']
                 require(pool['pool_id'] == LFJ_POOL['id'] and len(pool['lfj']['bins']) == 1209, 'LFJ_WINDOW_POOL')
-                require(batch['decoder_version'].removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1') == 'avalanche-lfj-v21-settled-swaps/2'
+                require(fact_decoder_base(batch['decoder_version']) == 'avalanche-lfj-v21-settled-swaps/2'
                         and [b['block']['number_or_slot'] for b in batch['blocks']] == list(range(first, execution + 1))
                         and [(b['block']['number_or_slot'], swap) for b in batch['blocks'] for swap in b['swaps']] == expected_swaps,
                         'LFJ_WINDOW_FACTS')
@@ -1731,8 +1731,9 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
                 require(record['reference'] == snapshot and snapshot['journal_seq'] == previous['journal_seq'] + 1
                         and snapshot['online_generation'] == previous['online_generation']
                         and snapshot['block']['parent_hash'] == previous['block']['hash']
-                        and batch['decoder_version'] == window.decoder
-                        and batch['blocks'] == [dict(block=snapshot['block'], swaps=expected.get(height, []))],
+                        and fact_decoder_base(batch['decoder_version']) == window.decoder
+                        and len(batch['blocks']) == 1 and batch['blocks'][0]['block'] == snapshot['block']
+                        and batch['blocks'][0]['swaps'] == expected.get(height, []),
                         'V2_WINDOW_FACTS')
                 item['facts'] = batch
             results.append(item)
@@ -1962,14 +1963,15 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 record, = response['body']
                 batch = record.get('normalized_facts') or {}
                 require(record['reference'] == current
-                        and batch.get('decoder_version', '').removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1') == 'base-slipstream-swaps/1'
+                        and fact_decoder_base(batch.get('decoder_version', '')) == 'base-slipstream-swaps/1'
                         and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
                         and any(p['pool_id'] == case.new_pool and p['protocol'] == 'aerodrome-slipstream-context'
                                 for p in record['pools']), 'SLIPSTREAM_SUCCESSOR_FACT_SCOPE')
                 expected = [dict(swap, pool_id=case.new_pool, token0=case.new_token, token1=case.base_token,
                                  event_id=f"{case.chain}/{successor.quote_hash}/{swap['tx_index']}/{swap['log_index']}")
                             for height, swap in case.expected_slipstream_swaps if height == successor.quote_height]
-                observed = [swap for swap in batch['blocks'][0]['swaps'] if swap['pool_id'] == case.new_pool]
+                observed = [{field: value for field, value in swap.items() if field != 'concentrated'}
+                            for swap in batch['blocks'][0]['swaps'] if swap['pool_id'] == case.new_pool]
                 require(observed == expected, 'SLIPSTREAM_SUCCESSOR_SWAP_FACTS')
             if sushi or polygon_v3:
                 response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
@@ -1977,7 +1979,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 record, = response['body']
                 batch = record.get('normalized_facts') or {}
                 decoder = 'arbitrum-sushiswap-v2-swaps/1' if sushi else 'uniswap-v2-v3-swaps/1'
-                require(record['reference'] == current and batch.get('decoder_version') == decoder
+                require(record['reference'] == current and fact_decoder_base(batch.get('decoder_version', '')) == decoder
                         and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
                         and {p['pool_id']: p['protocol'] for p in record['pools']}
                         == {case.static_pool['id']: case.static_pool['protocol'], case.new_pool: 'uniswap-v3'},
@@ -1988,7 +1990,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 record, = response['body']
                 batch = record.get('normalized_facts') or {}
                 require(record['reference'] == current
-                        and batch.get('decoder_version', '').removesuffix('+cl-liquidity/1').removesuffix('+pair-liquidity/1') == 'avalanche-lfj-v21-settled-swaps/2'
+                        and fact_decoder_base(batch.get('decoder_version', '')) == 'avalanche-lfj-v21-settled-swaps/2'
                         and len(batch.get('blocks', [])) == 1 and batch['blocks'][0]['block'] == current['block']
                         and any(p['pool_id'] == case.new_pool and p['protocol'] == 'lfj-lb-v21'
                                 for p in record['pools']), 'LFJ_SUCCESSOR_FACT_SCOPE')

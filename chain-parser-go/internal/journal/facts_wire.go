@@ -223,8 +223,7 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	decoder, clInit := strings.CutSuffix(u.NormalizedFacts.DecoderVersion, domain.CLInitializationDecoderSuffix)
-	decoder, clSwap := strings.CutSuffix(decoder, domain.CLSwapStateDecoderSuffix)
+	decoder, clSwap, clInit := domain.SplitConcentratedStateDecoder(u.NormalizedFacts.DecoderVersion)
 	decoder, clLiquidity := strings.CutSuffix(decoder, domain.CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)
 	version, trident := domain.SplitTridentSwapDecoder(decoder)

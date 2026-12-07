@@ -113,7 +113,11 @@ func baseSwapDecoderVersion(chain config.Chain) string {
 
 // HistorySwapDecoderVersion identifies the closed pool scope used by history and replay.
 func HistorySwapDecoderVersion(chain config.Chain) string {
-	return withLiquidityDecoders(chain, historySwapDecoderBase(chain))
+	version := withLiquidityDecoders(chain, historySwapDecoderBase(chain))
+	if strings.HasSuffix(version, domain.CLLiquidityDecoderSuffix) {
+		version += domain.CLSwapStateDecoderSuffix + domain.CLInitializationDecoderSuffix
+	}
+	return version
 }
 
 func withLiquidityDecoders(chain config.Chain, version string) string {
@@ -217,8 +221,7 @@ func slipstreamFactPool(chain string, pool config.PoolConfig) bool {
 }
 
 func swapFactPool(chain string, pool config.PoolConfig, version string) bool {
-	version = strings.TrimSuffix(version, domain.CLLiquidityDecoderSuffix)
-	version = strings.TrimSuffix(version, domain.PairLiquidityDecoderSuffix)
+	version = domain.SettlementDecoderBase(version)
 	version, trident := domain.SplitTridentSwapDecoder(version)
 	if pool.Protocol == domain.TridentProtocol {
 		return trident && pool.TridentConstantProduct != nil
@@ -372,14 +375,14 @@ func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string 
 }
 
 func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
-	return decodeSwapFactsContext(context.Background(), block, receipts, pools, version, false)
+	version, clSwap, _ := domain.SplitConcentratedStateDecoder(version)
+	return decodeSwapFactsContext(context.Background(), block, receipts, pools, version, clSwap)
 }
 
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
-	version, clInit := strings.CutSuffix(version, domain.CLInitializationDecoderSuffix)
-	version, clSwap := strings.CutSuffix(version, domain.CLSwapStateDecoderSuffix)
+	version, clSwap, clInit := domain.SplitConcentratedStateDecoder(version)
 	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityDecoderSuffix)
 	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityDecoderSuffix)
 	facts.Swaps, err = decodeSwapFactsContext(ctx, block, receipts, pools, version, clSwap)

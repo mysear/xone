@@ -230,34 +230,47 @@ func HistoryDatasetID(chain config.Chain) (string, error) {
 	return historyDatasetID(chain, HistorySwapDecoderVersion(chain))
 }
 
+func historyDecoderInScope(chain config.Chain, version string) bool {
+	current := HistorySwapDecoderVersion(chain)
+	withoutState, _, _ := domain.SplitConcentratedStateDecoder(current)
+	withoutCL := strings.TrimSuffix(withoutState, domain.CLLiquidityDecoderSuffix)
+	withoutLiquidity := strings.TrimSuffix(withoutCL, domain.PairLiquidityDecoderSuffix)
+	base, trident := strings.CutSuffix(withoutLiquidity, domain.TridentLiquidityDecoderSuffix)
+	if version == domain.LegacyV2SwapDecoder || trident && version == base+domain.TridentShareDecoderSuffix {
+		return true
+	}
+	for _, decoder := range []string{current, withoutState, withoutCL, withoutLiquidity} {
+		if version == decoder ||
+			base == domain.AvalancheLFJHistoryDecoder && version == domain.AvalancheLFJLegacyHistoryDecoder+strings.TrimPrefix(decoder, base) {
+			return true
+		}
+	}
+	return false
+}
+
 func historyDatasetID(chain config.Chain, version string) (string, error) {
 	if domain.ValidateChain(chain.Key) != nil || len(chain.Pools) > 100000 {
 		return "", errors.New("HISTORY_SCOPE_LIMIT")
 	}
-	current := HistorySwapDecoderVersion(chain)
-	withoutCL := strings.TrimSuffix(current, domain.CLLiquidityDecoderSuffix)
-	withoutLiquidity := strings.TrimSuffix(withoutCL, domain.PairLiquidityDecoderSuffix)
-	base, trident := strings.CutSuffix(withoutLiquidity, domain.TridentLiquidityDecoderSuffix)
-	supported := version == domain.LegacyV2SwapDecoder ||
-		trident && version == base+domain.TridentShareDecoderSuffix
-	for _, decoder := range []string{current, withoutCL, withoutLiquidity} {
-		supported = supported || version == decoder
-		if base == domain.AvalancheLFJHistoryDecoder {
-			supported = supported || version == domain.AvalancheLFJLegacyHistoryDecoder+strings.TrimPrefix(decoder, base)
-		}
-	}
-	if !supported {
+	if !historyDecoderInScope(chain, version) {
 		// Replay each prior decoder against its original pool coverage.
 		previous := chain
-		switch version {
+		base, _ := domain.SplitTridentSwapDecoder(domain.SettlementDecoderBase(version))
+		switch base {
 		case domain.NativeAvalancheV3HistoryDecoder:
 			previous.LfjV21Journal = false
 		case domain.NativeUniswapV3SwapDecoder:
 			previous.SushiV2Journal = false
+			previous.OPStackSwapJournal = false
+			previous.SlipstreamJournal = false
+		case domain.NativeOPStackSwapDecoder:
+			previous.SlipstreamJournal = false
+		case domain.NativeBNBV2SwapDecoder:
+			previous.PancakeV3Journal = false
 		default:
 			return "", errors.New("HISTORY_SWAP_DECODER_SCOPE")
 		}
-		if version != historySwapDecoderBase(previous) {
+		if !historyDecoderInScope(previous, version) {
 			return "", errors.New("HISTORY_SWAP_DECODER_SCOPE")
 		}
 	}

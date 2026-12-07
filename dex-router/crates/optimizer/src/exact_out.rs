@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_grid_scope, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs, split_route_replacements,
+        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_grid_scope, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs, shared_split_order_neighbors, split_route_replacements,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -1410,11 +1410,19 @@ fn optimize_inner<'a>(
             };
             let replacing = step.is_zero();
             off_grid = if replacing {
+                let mut neighbors = shared_split_order_neighbors(
+                    output, limits.parts, &center, pools, |index| &paths[index].edges,
+                    &mut off_grid_seeds, |plan| {
+                        solver.check()?;
+                        Ok(solver.order_split(plan))
+                    },
+                )?;
                 let alternatives = (0..paths.len()).filter(|&path| solver.can_split[path]);
-                split_route_replacements(output, limits.parts, &center, alternatives, &mut off_grid_seeds, |plan| {
+                neighbors.extend(split_route_replacements(output, limits.parts, &center, alternatives, &mut off_grid_seeds, |plan| {
                     solver.check()?;
                     Ok(solver.order_split(plan))
-                })?
+                })?);
+                neighbors
             } else {
                 integer_split_neighbors(output, limits.parts, &center, &step, &mut off_grid_seeds)
             }.into_iter();

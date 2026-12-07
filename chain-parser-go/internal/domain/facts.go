@@ -32,14 +32,19 @@ func IsAvalancheSettlementDecoder(version string) bool {
 }
 
 func SettlementDecoderBase(version string) string {
-	version = strings.TrimSuffix(version, CLInitializationDecoderSuffix)
-	version = strings.TrimSuffix(version, CLSwapStateDecoderSuffix)
+	version, _, _ = SplitConcentratedStateDecoder(version)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
 	return strings.TrimSuffix(version, PairLiquidityDecoderSuffix)
 }
 
 const CLSwapStateDecoderSuffix = "+cl-swap-state/1"
 const CLInitializationDecoderSuffix = "+cl-initialize/1"
+
+func SplitConcentratedStateDecoder(version string) (base string, swapState, initialization bool) {
+	base, initialization = strings.CutSuffix(version, CLInitializationDecoderSuffix)
+	base, swapState = strings.CutSuffix(base, CLSwapStateDecoderSuffix)
+	return base, swapState, initialization
+}
 
 func NativeAvalancheLFJFactPool(pool Pool) bool {
 	return pool.ChainKey == "evm:43114" && pool.Protocol == LfjProtocol && pool.Lfj != nil
@@ -200,8 +205,7 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	decoder, clInit := strings.CutSuffix(f.DecoderVersion, CLInitializationDecoderSuffix)
-	decoder, clSwap := strings.CutSuffix(decoder, CLSwapStateDecoderSuffix)
+	decoder, clSwap, clInit := SplitConcentratedStateDecoder(f.DecoderVersion)
 	decoder, clLiquidity := strings.CutSuffix(decoder, CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, PairLiquidityDecoderSuffix)
 	version, trident := SplitTridentSwapDecoder(decoder)

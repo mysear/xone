@@ -95,12 +95,13 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 		write(w, http.StatusConflict, map[string]string{"error": "HISTORY_BLOCK_CHANGED"})
 		return
 	}
-	decoder, clLiquidity := strings.CutSuffix(view.Facts.DecoderVersion, domain.CLLiquidityDecoderSuffix)
+	decoder, _, initialization := domain.SplitConcentratedStateDecoder(view.Facts.DecoderVersion)
+	decoder, clLiquidity := strings.CutSuffix(decoder, domain.CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)
 	page := liquidityHistoryPage{
 		DatasetID: view.DatasetID, Revision: view.Revision, Decoder: view.Facts.DecoderVersion,
 		Block: block.Block, PoolID: poolID, Events: []domain.LiquidityFact{},
-		LiquidityDecoded: clLiquidity || pairLiquidity || strings.HasSuffix(decoder, domain.TridentLiquidityDecoderSuffix),
+		LiquidityDecoded: initialization || clLiquidity || pairLiquidity || strings.HasSuffix(decoder, domain.TridentLiquidityDecoderSuffix),
 	}
 	start := 0
 	if hasAfter {

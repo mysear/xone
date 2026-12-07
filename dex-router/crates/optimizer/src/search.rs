@@ -18,6 +18,7 @@ pub const MAX_SPLITS: usize = 8;
 pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
 pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
 pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
+pub const MAX_LOCAL_SPLIT_ORDER_SWAPS: usize = MAX_SPLITS * (MAX_SPLITS - 1) / 2;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
@@ -483,7 +484,6 @@ pub(super) fn split_route_replacements(
         return Ok(Vec::new());
     }
     let selected = plan.iter().map(|(path, _)| *path).collect::<BTreeSet<_>>();
-    let atom = BigUint::one();
     let mut candidates = Vec::new();
     for alternative in alternatives {
         if selected.contains(&alternative) {
@@ -495,33 +495,9 @@ pub(super) fn split_route_replacements(
             if !qualify(&mut candidate)? {
                 continue;
             }
-            if on_grid(total, parts, candidate.iter().map(|(_, n)| n)) {
-                // Grid plans already had a pass. Move one atom to or from
-                // the replacement so it can compete at a new allocation.
-                let replacement = candidate
-                    .iter()
-                    .position(|(path, _)| *path == alternative)
-                    .ok_or_else(|| err("SPLIT_REPLACEMENT_PATH_MISSING"))?;
-                let adjusted = (0..candidate.len())
-                    .filter(|&other| other != replacement)
-                    .flat_map(|other| [(other, replacement), (replacement, other)])
-                    .filter(|&(donor, _)| candidate[donor].1 > atom)
-                    .map(|(donor, recipient)| {
-                        let mut adjusted = candidate.clone();
-                        adjusted[donor].1 -= &atom;
-                        adjusted[recipient].1 += &atom;
-                        adjusted
-                    })
-                    .find(|adjusted| {
-                        !on_grid(total, parts, adjusted.iter().map(|(_, n)| n))
-                            && !seen.contains(adjusted)
-                    });
-                let Some(adjusted) = adjusted else {
-                    continue;
-                };
-                candidate = adjusted;
-            }
-            if seen.insert(candidate.clone()) {
+            if let Some(candidate) =
+                novel_off_grid_order(total, parts, candidate, alternative, seen)
+            {
                 candidates.push(candidate);
                 if candidates.len() == MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS {
                     return Ok(candidates);
@@ -530,6 +506,116 @@ pub(super) fn split_route_replacements(
         }
     }
     Ok(candidates)
+}
+
+fn novel_off_grid_order(
+    total: &Amount,
+    parts: usize,
+    candidate: Vec<(usize, BigUint)>,
+    pivot: usize,
+    seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+) -> Option<Vec<(usize, BigUint)>> {
+    let off_grid = |plan: &[(usize, BigUint)]| !on_grid(total, parts, plan.iter().map(|(_, n)| n));
+    let candidate = if off_grid(&candidate) {
+        candidate
+    } else {
+        // Grid plans had a separate search pass. Move one atom to or from
+        // the changed route to give this execution order a new allocation.
+        let pivot = candidate.iter().position(|(path, _)| *path == pivot)?;
+        let atom = BigUint::one();
+        (0..candidate.len())
+            .filter(|&other| other != pivot)
+            .flat_map(|other| [(other, pivot), (pivot, other)])
+            .filter(|&(donor, _)| candidate[donor].1 > atom)
+            .map(|(donor, recipient)| {
+                let mut adjusted = candidate.clone();
+                adjusted[donor].1 -= &atom;
+                adjusted[recipient].1 += &atom;
+                adjusted
+            })
+            .find(|adjusted| off_grid(adjusted) && !seen.contains(adjusted))?
+    };
+    seen.insert(candidate.clone()).then_some(candidate)
+}
+
+pub(super) fn shared_split_order_neighbors<'a>(
+    total: &Amount,
+    parts: usize,
+    plan: &[(usize, BigUint)],
+    pools: &'a [Pool],
+    edges: impl Fn(usize) -> &'a [Edge],
+    seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    mut qualify: impl FnMut(&mut [(usize, BigUint)]) -> Result<bool>,
+) -> Result<Vec<Vec<(usize, BigUint)>>> {
+    if total.0 <= BigUint::from(parts) {
+        return Ok(Vec::new());
+    }
+    let pools = pools
+        .iter()
+        .map(|pool| (pool.pool_id.as_str(), pool))
+        .collect::<BTreeMap<_, _>>();
+    let access = plan
+        .iter()
+        .map(|&(path, _)| {
+            xone_routing::route_state_access(edges(path), |id| pools.get(id).copied())
+        })
+        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    for right in 1..plan.len() {
+        for left in (0..right).rev() {
+            if !xone_routing::route_state_conflicts(&access[left], &access[right]) {
+                continue;
+            }
+            let mut candidate = plan.to_vec();
+            candidate.swap(left, right);
+            if !qualify(&mut candidate)?
+                || candidate
+                    .iter()
+                    .map(|(path, _)| path)
+                    .eq(plan.iter().map(|(path, _)| path))
+            {
+                continue;
+            }
+            if let Some(candidate) =
+                novel_off_grid_order(total, parts, candidate, plan[right].0, seen)
+            {
+                candidates.push(candidate);
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+#[test]
+fn split_order_neighbors_only_move_routes_with_shared_state() {
+    let edge = |pool: &str| Edge {
+        pool_id: pool.to_owned(),
+        protocol: "uniswap-v2".into(),
+        zero_for_one: true,
+        to: "B".into(),
+        from_token: None,
+        orca_two_hop: false,
+    };
+    let routes = [vec![edge("a")], vec![edge("a"), edge("b")], vec![edge("c")]];
+    let plan = [
+        (0, BigUint::from(9u8)),
+        (1, BigUint::from(7u8)),
+        (2, BigUint::from(4u8)),
+    ];
+    let candidates = shared_split_order_neighbors(
+        &Amount(BigUint::from(20u8)),
+        4,
+        &plan,
+        &[],
+        |index| &routes[index],
+        &mut BTreeSet::new(),
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(
+        candidates,
+        vec![vec![plan[1].clone(), plan[0].clone(), plan[2].clone()]]
+    );
 }
 
 #[test]
@@ -1684,10 +1770,15 @@ fn optimize_inner<'a>(
             };
             let replacing = step.is_zero();
             off_grid = if replacing {
+                let mut neighbors = shared_split_order_neighbors(
+                    input, limits.parts, &center, pools, |index| &paths[index].edges,
+                    &mut off_grid_seeds, |_| solver.check_time().map(|()| true),
+                )?;
                 let alternatives = (0..paths.len()).filter(|&path| solver.can_split[path]);
-                split_route_replacements(input, limits.parts, &center, alternatives, &mut off_grid_seeds, |_| {
+                neighbors.extend(split_route_replacements(input, limits.parts, &center, alternatives, &mut off_grid_seeds, |_| {
                     solver.check_time().map(|()| true)
-                })?
+                })?);
+                neighbors
             } else {
                 integer_split_neighbors(input, limits.parts, &center, &step, &mut off_grid_seeds)
             }.into_iter();

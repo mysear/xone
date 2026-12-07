@@ -1,8 +1,10 @@
 package evm
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"xone/chain-parser-go/internal/config"
@@ -58,15 +60,15 @@ func TestPancakeV3FactABIAndMixedScope(t *testing.T) {
 	v2 := config.PoolConfig{Protocol: "pancake-v2", V2: &config.V2PoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: strings.Repeat("a", 64)}}
 	v3 := config.PoolConfig{Protocol: "pancake-v3", V3: &config.V3PoolConfig{ExpectedFactory: factory, ExpectedCodeSHA256: strings.Repeat("b", 64)}}
 	chain := config.Chain{Key: "evm:56", BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{v2, v3}}
-	if version := swapDecoderVersion(chain); version != domain.NativeBNBV2SwapDecoder {
+	if version := swapDecoderVersion(chain); domain.SettlementDecoderBase(version) != domain.NativeBNBV2SwapDecoder {
 		t.Fatal(version)
 	}
 	chain.PancakeV3Journal = true
 	version := swapDecoderVersion(chain)
-	if version != domain.NativeBNBPancakeSwapDecoder || !swapFactPool(chain.Key, v2, version) || !swapFactPool(chain.Key, v3, version) {
+	if domain.SettlementDecoderBase(version) != domain.NativeBNBPancakeSwapDecoder || !swapFactPool(chain.Key, v2, version) || !swapFactPool(chain.Key, v3, version) {
 		t.Fatal("mixed V2/V3 coverage", version)
 	}
-	if swap := SwapJournalDecoder(chain, []domain.Pool{{ChainKey: chain.Key, Protocol: v2.Protocol, V2: &domain.V2State{}}, {ChainKey: chain.Key, Protocol: v3.Protocol, V3: &domain.V3State{}}}); swap != version {
+	if swap := SwapJournalDecoder(chain, []domain.Pool{{ChainKey: chain.Key, Protocol: v2.Protocol, V2: &domain.V2State{}}, {ChainKey: chain.Key, Protocol: v3.Protocol, V3: &domain.V3State{}}}); swap != domain.NativeBNBPancakeSwapDecoder {
 		t.Fatal("journal uses a different fact version", swap)
 	}
 	chain.Key = "evm:1"
@@ -105,18 +107,18 @@ func TestUniswapV3JournalPreservesLegacyScopeAndIncludesCompleteV2(t *testing.T)
 	}
 	chain.UniswapV3Journal = true
 	version := HistorySwapDecoderVersion(chain)
-	if version != domain.NativeUniswapV3SwapDecoder || !swapFactPool(chain.Key, v3, version) || !swapFactPool(chain.Key, chain.Pools[0], version) {
+	if domain.SettlementDecoderBase(version) != domain.NativeUniswapV3SwapDecoder || !swapFactPool(chain.Key, v3, version) || !swapFactPool(chain.Key, chain.Pools[0], version) {
 		t.Fatal("new scope did not cover both admitted protocols", version)
 	}
 	facts := []domain.FactBlock{{Swaps: []domain.SwapFact{{PoolID: "v2"}, {PoolID: "v3"}}}}
 	for _, ordered := range [][]domain.Pool{pools, {poolV3, poolV2}} {
 		batch := SwapJournalFacts(chain, ordered, facts, nil)
-		if batch == nil || batch.DecoderVersion != version || len(batch.Blocks[0].Swaps) != 2 {
+		if batch == nil || batch.DecoderVersion != domain.NativeUniswapV3SwapDecoder || len(batch.Blocks[0].Swaps) != 2 {
 			t.Fatalf("mixed journal scope depends on pool order: %+v", batch)
 		}
 	}
 	chain.Key = "evm:43114"
-	if got := HistorySwapDecoderVersion(chain); got != domain.NativeAvalancheV3HistoryDecoder {
+	if got := HistorySwapDecoderVersion(chain); domain.SettlementDecoderBase(got) != domain.NativeAvalancheV3HistoryDecoder {
 		t.Fatal("settlement history version changed", got)
 	}
 }
@@ -141,7 +143,7 @@ func TestOPStackSwapJournalPreservesUniswapV3InMixedPoolScope(t *testing.T) {
 	}
 	chain.OPStackSwapJournal = true
 	version := HistorySwapDecoderVersion(chain)
-	if version != domain.NativeOPStackSwapDecoder || SwapJournalDecoder(chain, pools) != version ||
+	if domain.SettlementDecoderBase(version) != domain.NativeOPStackSwapDecoder || SwapJournalDecoder(chain, pools) != domain.NativeOPStackSwapDecoder ||
 		!swapFactPool(chain.Key, stable, version) || !swapFactPool(chain.Key, v3, version) ||
 		swapFactPool("evm:10", stable, version) {
 		t.Fatalf("unexpected combined scope: %s", version)
@@ -168,7 +170,7 @@ func TestSlipstreamJournalRequiresAdmittedBasePoolAndKeepsMixedFacts(t *testing.
 	}
 	chain.SlipstreamJournal = true
 	version := HistorySwapDecoderVersion(chain)
-	if version != domain.NativeSlipstreamSwapDecoder || SwapJournalDecoder(chain, pools) != version ||
+	if domain.SettlementDecoderBase(version) != domain.NativeSlipstreamSwapDecoder || SwapJournalDecoder(chain, pools) != domain.NativeSlipstreamSwapDecoder ||
 		!swapFactPool(chain.Key, stable, version) || !swapFactPool(chain.Key, pool, version) || swapFactPool("evm:10", pool, version) {
 		t.Fatalf("unexpected Slipstream scope: %s", version)
 	}
@@ -179,7 +181,7 @@ func TestSlipstreamJournalRequiresAdmittedBasePoolAndKeepsMixedFacts(t *testing.
 		t.Fatalf("missing core state admitted to journal: %s", got)
 	}
 	pools[0].SlipstreamContext.Core = &domain.V3State{}
-	if got := SwapJournalDecoder(chain, pools); got != version {
+	if got := SwapJournalDecoder(chain, pools); got != domain.NativeSlipstreamSwapDecoder {
 		t.Fatalf("context profile missing from journal: %s", got)
 	}
 	pool.V3.ExpectedFactoryCodeSHA256 = ""
@@ -214,7 +216,7 @@ func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
 		V3: &config.V3PoolConfig{ExpectedFactory: "0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad", ExpectedCodeSHA256: "c1df88e5f52f9cec10ef7881b4d75c8bce5cebc06d528cc2aa9d91eadbf38eaa"}}}
 	version := HistorySwapDecoderVersion(chain)
 	newID, err := HistoryDatasetID(chain)
-	if err != nil || newID == legacyID || version != domain.NativeAvalancheV3HistoryDecoder {
+	if err != nil || newID == legacyID || domain.SettlementDecoderBase(version) != domain.NativeAvalancheV3HistoryDecoder {
 		t.Fatalf("unexpected version or scope %s %s %v", version, newID, err)
 	}
 	if oldID, err := historyDatasetID(chain, domain.LegacyV2SwapDecoder); err != nil || oldID != legacyID {
@@ -235,6 +237,30 @@ func TestAvalancheV3HistorySwapAmountsAndScope(t *testing.T) {
 	if swap := facts[0]; swap.EventID != domain.SwapEventID(block, 2, 5) || swap.Amount0In != "80128927665078019517" ||
 		swap.Amount1Out != "515094154" || swap.Amount1In != "0" || swap.Amount0Out != "0" {
 		t.Fatal(swap)
+	}
+	if state := facts[0].Concentrated; state == nil || state.Tick != -257713 ||
+		state.Liquidity != domain.Amount(new(big.Int).SetUint64(0x137d9666551dfdbe).String()) {
+		t.Fatal("historical swap lost its concentrated state", state)
+	}
+	previousVersion, _, _ := domain.SplitConcentratedStateDecoder(version)
+	previousID, err := historyDatasetID(chain, previousVersion)
+	if err != nil || previousID == newID {
+		t.Fatal("previous history dataset lost its identity", previousID, err)
+	}
+	init := log
+	init.Topics = []string{v3InitializeTopic}
+	init.Index = "0x4"
+	init.Data = "0x" + fmt.Sprintf("%064x%064x", new(big.Int).Lsh(big.NewInt(1), 96), 0)
+	receipts[0].TxHash = log.TxHash
+	receipts[0].Logs = []Log{init, log}
+	decoded, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, version)
+	if err != nil || len(decoded.Liquidity) != 1 ||
+		decoded.Liquidity[0].Initialization == nil || decoded.Liquidity[0].Initialization.Liquidity != "0" {
+		t.Fatal("historical initialization was not projected", decoded.Liquidity, err)
+	}
+	legacy, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, previousVersion)
+	if err != nil || len(legacy.Liquidity) != 0 || len(legacy.Swaps) != 1 || legacy.Swaps[0].Concentrated != nil {
+		t.Fatal("replay changed the old projection", legacy, err)
 	}
 	reverse, err := hex.DecodeString(reversePayload)
 	if err != nil {
@@ -266,6 +292,7 @@ func TestSushiV2JournalExtendsArbitrumScopeWithoutChangingTheOldDataset(t *testi
 	chain.Genesis, _ = knownBodyGenesis(chain.Key)
 	pools := []domain.Pool{{ChainKey: chain.Key, PoolID: sushi.ID, Protocol: sushi.Protocol, V2: &domain.V2State{Factory: factory, CodeSHA256: code}},
 		{ChainKey: chain.Key, PoolID: v3.ID, Protocol: v3.Protocol, V3: &domain.V3State{}}}
+	previousVersion := HistorySwapDecoderVersion(chain)
 	legacy, err := HistoryDatasetID(chain)
 	if err != nil || SwapJournalDecoder(chain, pools) != domain.NativeUniswapV3SwapDecoder ||
 		swapFactPool(chain.Key, sushi, domain.NativeUniswapV3SwapDecoder) {
@@ -274,11 +301,11 @@ func TestSushiV2JournalExtendsArbitrumScopeWithoutChangingTheOldDataset(t *testi
 	chain.SushiV2Journal = true
 	version := HistorySwapDecoderVersion(chain)
 	current, err := HistoryDatasetID(chain)
-	if err != nil || current == legacy || version != domain.NativeArbitrumSushiSwapDecoder || SwapJournalDecoder(chain, pools) != version ||
+	if err != nil || current == legacy || domain.SettlementDecoderBase(version) != domain.NativeArbitrumSushiSwapDecoder || SwapJournalDecoder(chain, pools) != domain.NativeArbitrumSushiSwapDecoder ||
 		!swapFactPool(chain.Key, sushi, version) || !swapFactPool(chain.Key, v3, version) {
 		t.Fatalf("incorrect mixed Sushi coverage: %v", err)
 	}
-	previous, err := historyDatasetID(chain, domain.NativeUniswapV3SwapDecoder)
+	previous, err := historyDatasetID(chain, previousVersion)
 	if err != nil || previous != legacy {
 		t.Fatalf("prior dataset changed: %s %v", previous, err)
 	}
@@ -345,18 +372,19 @@ func TestLFJV21HistoryExpansionPreservesAvalancheV3Dataset(t *testing.T) {
 			ExpectedImplementation: address("5"), ExpectedImplementationCodeSHA256: code,
 		}},
 	}
+	oldVersion := HistorySwapDecoderVersion(chain)
 	old, err := HistoryDatasetID(chain)
-	if err != nil || HistorySwapDecoderVersion(chain) != domain.NativeAvalancheV3HistoryDecoder ||
+	if err != nil || domain.SettlementDecoderBase(oldVersion) != domain.NativeAvalancheV3HistoryDecoder ||
 		AvalancheSettlementSwapDecoder(chain) != domain.AvalancheSettlementDecoder {
 		t.Fatalf("old coverage changed: %v", err)
 	}
 	chain.LfjV21Journal = true
 	current, err := HistoryDatasetID(chain)
-	if err != nil || current == old || HistorySwapDecoderVersion(chain) != domain.AvalancheLFJHistoryDecoder ||
+	if err != nil || current == old || domain.SettlementDecoderBase(HistorySwapDecoderVersion(chain)) != domain.AvalancheLFJHistoryDecoder ||
 		AvalancheSettlementSwapDecoder(chain) != domain.AvalancheLFJSettlementDecoder {
 		t.Fatalf("LFJ coverage did not expand: %v", err)
 	}
-	replay, err := historyDatasetID(chain, domain.NativeAvalancheV3HistoryDecoder)
+	replay, err := historyDatasetID(chain, oldVersion)
 	if err != nil || replay != old {
 		t.Fatalf("existing Avalanche V3 archive cannot be read: %s %v", replay, err)
 	}
