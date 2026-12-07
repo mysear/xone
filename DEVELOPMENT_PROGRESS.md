@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 的两路组合搜索会复算已保留的容量拆单，并在相同预算和快照下继续比较其他独立组合。ExactOut 即使缺少整单备用路线，也会按组合复算后的总输入执行上限检查。保留可比组合中更优的一组，随后仍走优化器整单复算和执行准入。补充容量组合替换、现有组合更优和超输入上限回归。报价策略更新为 `/171`，功能测试待统一执行。 [组合复算](dex-router/crates/routing/src/lib.rs)
+
 - Rust 报价副本应用连续区块前，复用 V3 报价数学核对静态费 Uniswap V3、Pancake V3 的原始成交金额。按日志顺序应用 Mint/Burn，复算父位图覆盖内各步本金、费用及输出，处理空字边界和收尾取整。保留原来的活跃流动性检查和覆盖边界。加入独立 SDK 向量及先 Mint 后 Swap 的副本入口回归，功能测试待统一执行。 [复算入口](dex-router/crates/state-replica/src/liquidity_transition.rs) · [共享整数数学](dex-router/crates/protocol-math/src/v3/receipt.rs)
 
 - Go 提交端把静态费 Uniswap V3、Pancake V3 的金额复算扩展到父位图完整覆盖的跨 tick 成交。按先前 Mint/Burn 更新初始化位图，逐步计算本金、手续费与输出，处理空位图字边界、净流动性为零的初始化点、零活跃流动性和到达边界后的费用余量。未覆盖区间沿用现有状态校验。加入独立 SDK 向量和位图回归，功能测试待统一执行。 [跨 tick 金额回放](chain-parser-go/internal/reducer/v3_bitmap_replay.go)

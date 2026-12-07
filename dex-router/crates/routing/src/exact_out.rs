@@ -2035,14 +2035,13 @@ fn search_candidates_inner(
                 Ok(_) => {}
             }
         }
-        if let Some(full) = fallback.as_ref().filter(|_| {
-            retained_cover.is_empty() && !refinement_deadline_hit
-        }) {
+        if !refinement_deadline_hit {
             let (cover, comparisons_limited) = crate::best_disjoint_pair(
-                (&full.edges, &full.amount_in),
+                fallback.as_ref().map(|full| (full.edges.as_slice(), &full.amount_in)),
+                &retained_cover,
                 candidates.iter().map(|candidate| (candidate.edges.as_slice(), candidate.output_target())),
                 &state,
-                output,
+                (output, refinement.map(|(_, limit)| limit)),
                 funds,
                 remaining,
                 |total, best| total < best,
@@ -2071,9 +2070,11 @@ fn search_candidates_inner(
             )?;
             search_work_limit_hit |= comparisons_limited;
             refinement_deadline_hit |= capacity_cutoff();
-            retained_cover = cover;
-            if truncated && !retained_cover.is_empty() {
-                candidates.sort_by_key(|candidate| !retained_cover.contains_key(&candidate.edges));
+            if let Some(cover) = cover {
+                retained_cover = cover;
+                if truncated {
+                    candidates.sort_by_key(|candidate| !retained_cover.contains_key(&candidate.edges));
+                }
             }
         }
     }

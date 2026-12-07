@@ -527,23 +527,24 @@ pub fn route_state_conflicts(
     })
 }
 
-/// Compare verified two-route splits while preserving the full-order fallback.
+/// Compare verified two-route splits with the full order and any retained cover.
 fn best_disjoint_pair<'a>(
-    fallback: (&'a [Edge], &Amount),
+    fallback: Option<(&'a [Edge], &Amount)>,
+    retained: &'a BTreeMap<Vec<Edge>, Amount>,
     candidates: impl Iterator<Item = (&'a [Edge], &'a Amount)>,
     pools: &BTreeMap<String, Pool>,
-    target: &'a Amount,
+    (target, max_total): (&'a Amount, Option<&Amount>),
     funds: Option<Funds<'_>>,
     other_slots: usize,
     improves: impl Fn(&Amount, &Amount) -> bool,
     check_deadline: impl Fn() -> Result<bool>,
     mut quote: impl FnMut(&[Edge], &Amount) -> Result<Option<Amount>>,
-) -> Result<(BTreeMap<Vec<Edge>, Amount>, bool)> {
+) -> Result<(Option<BTreeMap<Vec<Edge>, Amount>>, bool)> {
     let half = &target.0 / 2u8;
     if half.is_zero() || other_slots == 0 {
-        return Ok((BTreeMap::new(), false));
+        return Ok((None, false));
     }
-    let routes = std::iter::once((fallback.0, target))
+    let routes = fallback.into_iter().map(|(edges, _)| (edges, target))
         .chain(candidates.take(MAX_SPLIT_CAPACITY_ROUTES))
         .map(|(edges, capacity)| {
             let eligible = !capacity.0.is_zero() && (funds.is_none()
@@ -556,21 +557,41 @@ fn best_disjoint_pair<'a>(
     } else {
         256
     };
-    let mut quotes = BTreeMap::<(usize, Amount), Option<Amount>>::new();
-    let mut cached_quote = |index: usize, amount: &Amount| -> Result<Option<Amount>> {
-        match quotes.entry((index, amount.clone())) {
+    let mut quotes = BTreeMap::<(&[Edge], Amount), Option<Amount>>::new();
+    let mut cached_quote = |edges: &'a [Edge], amount: &Amount| -> Result<Option<Amount>> {
+        match quotes.entry((edges, amount.clone())) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let price = quote(routes[index].0, amount)?;
+                let price = quote(edges, amount)?.filter(|price| !price.0.is_zero());
                 Ok(entry.insert(price).clone())
             }
         }
     };
-    let fallback_pairs = (1..routes.len()).map(|right| (0, right));
-    let other_pairs = (2..routes.len()).flat_map(|right| (1..right).map(move |left| (left, right)));
+    let fundable = |total: &Amount| total.0.bits() <= amount_bits && max_total.is_none_or(|limit| total <= limit);
+    let mut best_amount = fallback.map(|(_, amount)| amount.clone());
+    if !retained.is_empty() {
+        let mut total = Amount::zero();
+        let mut priced = true;
+        for (edges, quantity) in retained {
+            if !check_deadline()? {
+                return Ok((None, false));
+            }
+            let Some(price) = cached_quote(edges, quantity)? else {
+                priced = false;
+                break;
+            };
+            total.0 += price.0;
+        }
+        if priced && fundable(&total) && best_amount.as_ref().is_none_or(|best| improves(&total, best)) {
+            best_amount = Some(total);
+        }
+    }
+    let first_other = usize::from(fallback.is_some());
+    let fallback_pairs = (1..routes.len()).take_while(|_| fallback.is_some()).map(|right| (0, right));
+    let other_pairs = (first_other + 1..routes.len())
+        .flat_map(|right| (first_other..right).map(move |left| (left, right)));
     let pairs = fallback_pairs.chain(other_pairs.take_while(|_| other_slots >= 2));
-    let mut best_amount = fallback.1.clone();
-    let mut best = BTreeMap::new();
+    let mut best = None;
     for (checks, (left, right)) in pairs.enumerate() {
         if !check_deadline()? {
             break;
@@ -597,23 +618,55 @@ fn best_disjoint_pair<'a>(
             if &left_amount > *left_capacity || &right_amount > *right_capacity {
                 continue;
             }
-            let Some(left_price) = cached_quote(left, &left_amount)? else {
+            let Some(left_price) = cached_quote(routes[left].0, &left_amount)? else {
                 continue;
             };
-            let Some(right_price) = cached_quote(right, &right_amount)? else {
+            let Some(right_price) = cached_quote(routes[right].0, &right_amount)? else {
                 continue;
             };
             let total = Amount(&left_price.0 + &right_price.0);
-            if total.0.bits() <= amount_bits && improves(&total, &best_amount) {
-                best_amount = total;
-                best = BTreeMap::from([
+            if fundable(&total) && best_amount.as_ref().is_none_or(|best| improves(&total, best)) {
+                best_amount = Some(total);
+                best = Some(BTreeMap::from([
                     (routes[left].0.to_vec(), left_amount),
                     (routes[right].0.to_vec(), right_amount),
-                ]);
+                ]));
             }
         }
     }
     Ok((best, false))
+}
+
+#[test]
+fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
+    let routes = ["a", "b", "c", "d", "e"].map(|pool| vec![Edge {
+        pool_id: pool.into(), protocol: "uniswap-v2".into(), from_token: None,
+        to: "buy".into(), zero_for_one: true, orca_two_hop: false,
+    }]);
+    let amount = |value: u32| Amount(value.into());
+    let capacities = [40, 40, 40, 50, 50].map(amount);
+    let retained = BTreeMap::from([
+        (routes[0].clone(), amount(40)), (routes[1].clone(), amount(30)), (routes[2].clone(), amount(30)),
+    ]);
+    let target = amount(100);
+    let expected = BTreeMap::from([(routes[3].clone(), amount(50)), (routes[4].clone(), amount(50))]);
+
+    let exact_in = best_disjoint_pair(
+        None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
+        &BTreeMap::new(), (&target, None), None, 5, |a, b| a > b, || Ok(true),
+        |route, _| Ok(Some(amount(if route[0].pool_id.as_str() >= "d" { 45 } else { 28 }))),
+    ).unwrap();
+    assert_eq!(exact_in, (Some(expected.clone()), false));
+
+    for (pair_price, input_cap, improves) in [(28, 60, true), (32, 70, false), (28, 55, false)] {
+        let limit = amount(input_cap);
+        let exact_out = best_disjoint_pair(
+            None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
+            &BTreeMap::new(), (&target, Some(&limit)), None, 5, |a, b| a < b, || Ok(true),
+            |route, _| Ok(Some(amount(if route[0].pool_id.as_str() >= "d" { pair_price } else { 20 }))),
+        ).unwrap();
+        assert_eq!(exact_out, (improves.then(|| expected.clone()), false));
+    }
 }
 
 /// Keep price ordering when disjoint leading probes cover the target.
@@ -2934,14 +2987,13 @@ fn search_candidates_inner(
                 Ok(_) => {}
             }
         }
-        if let Some((_, fallback)) = fallback.as_ref().filter(|_| {
-            split_enabled && retained_cover.is_empty() && !refinement_deadline_hit
-        }) {
+        if split_enabled && !refinement_deadline_hit {
             let (cover, comparisons_limited) = best_disjoint_pair(
-                (&fallback.0.edges, &fallback.0.amount_out),
+                fallback.as_ref().map(|(_, full)| (full.0.edges.as_slice(), &full.0.amount_out)),
+                &retained_cover,
                 found.iter().map(|candidate| (candidate.0.edges.as_slice(), &candidate.0.amount_in)),
                 &base,
-                input,
+                (input, None),
                 funds,
                 remaining,
                 |total, best| total > best,
@@ -2968,9 +3020,11 @@ fn search_candidates_inner(
             )?;
             search_work_limit_hit |= comparisons_limited;
             refinement_deadline_hit |= capacity_cutoff_reached();
-            retained_cover = cover;
-            if truncated && !retained_cover.is_empty() {
-                found.sort_by_key(|candidate| !retained_cover.contains_key(&candidate.0.edges));
+            if let Some(cover) = cover {
+                retained_cover = cover;
+                if truncated {
+                    found.sort_by_key(|candidate| !retained_cover.contains_key(&candidate.0.edges));
+                }
             }
         }
         found.truncate(remaining);
