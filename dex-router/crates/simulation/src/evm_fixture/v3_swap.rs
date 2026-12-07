@@ -5,7 +5,7 @@ use xone_domain::SnapshotRef;
 use xone_execution_plan::{mixed_v2_v3, v3_swap};
 
 pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v3";
-pub const MIXED_V2_V3_SIMULATOR_VERSION: &str = "provided-local-state/mixed-v2-v3-swap-v2";
+pub const MIXED_V2_V3_SIMULATOR_VERSION: &str = "provided-local-state/mixed-v2-v3-swap-v3";
 
 #[derive(Clone, Copy)]
 pub(crate) enum ConcentratedSwap<'a> {
@@ -291,7 +291,7 @@ pub(crate) fn simulate_concentrated_swap(
         }?
         .ok_or_else(invalid_settlement)?;
         matches_amounts
-            && check_v3_projection(pools, actual.result.logs(), exact_out, &runner.control)?
+            && check_pool_projections(pools, actual.result.logs(), exact_out, &runner.control)?
     } else {
         if !spent.is_zero() || !bought.is_zero() {
             return Err(invalid_settlement());
@@ -379,19 +379,23 @@ pub(crate) fn simulate_concentrated_swap(
     Ok(outcome)
 }
 
-fn check_v3_projection(
+fn check_pool_projections(
     pools: &[Pool],
     logs: &[Log],
     exact_out: bool,
     control: &core::ExecutionControl,
 ) -> Result<bool> {
-    let topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
+    let v3_swap_topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
+    let v2_swap_topic = keccak256("Swap(address,uint256,uint256,uint256,uint256,address)");
+    let v2_sync_topic = keccak256("Sync(uint112,uint112)");
     let mut updated = BTreeMap::<String, Pool>::new();
-    for log in logs
-        .iter()
-        .filter(|log| log.data.topics().first() == Some(&topic))
-    {
-        control_check(control, "v3_post_swap_state")?;
+    for (index, log) in logs.iter().enumerate() {
+        let topic = log.data.topics().first();
+        let v3 = topic == Some(&v3_swap_topic);
+        if !v3 && topic != Some(&v2_swap_topic) {
+            continue;
+        }
+        control_check(control, "post_swap_state")?;
         let pool_id = format!("{:#x}", log.address);
         let Some(pool) = updated
             .get(&pool_id)
@@ -400,21 +404,39 @@ fn check_v3_projection(
             return Ok(false);
         };
         let data = log.data.data.as_ref();
-        if data.len() != 160 {
+        if data.len() != if v3 { 160 } else { 128 } {
             return Ok(false);
         }
         // Settlement has already checked the signs, pool and recipient.
-        let zero_for_one = data[0] & 0x80 == 0;
+        let word = |offset| U256::from_be_slice(&data[offset..offset + 32]);
+        let zero_for_one = if v3 {
+            data[0] & 0x80 == 0
+        } else {
+            word(32).is_zero()
+        };
         let input_offset = if zero_for_one { 0 } else { 32 };
         let output_offset = 32 - input_offset;
-        let word = |offset| U256::from_be_slice(&data[offset..offset + 32]);
         let paid = as_amount(word(input_offset))?;
-        let received = as_amount(U256::ZERO.wrapping_sub(word(output_offset)))?;
+        let received = as_amount(if v3 {
+            U256::ZERO.wrapping_sub(word(output_offset))
+        } else {
+            word(64 + output_offset)
+        })?;
         let calculate = || {
-            if exact_out {
-                xone_protocol_math::v3::quote_exact_out(pool, &received, zero_for_one)
-            } else {
-                xone_protocol_math::v3::quote_exact_in(pool, &paid, zero_for_one)
+            use xone_protocol_math::{v2_complete, v3};
+            match (v3, exact_out) {
+                (true, true) => v3::quote_exact_out(pool, &received, zero_for_one),
+                (true, false) => v3::quote_exact_in(pool, &paid, zero_for_one),
+                (false, false) => v2_complete::quote_exact_in(pool, &paid, zero_for_one),
+                (false, true) => {
+                    let clock = pool
+                        .v2
+                        .as_ref()
+                        .and_then(|state| state.swap.as_ref())
+                        .ok_or_else(|| xone_domain::err("V2_SWAP_STATE_REQUIRED"))?
+                        .bank_unix_timestamp;
+                    v2_complete::quote_exact_out(pool, &received, zero_for_one, clock)
+                }
             }
         };
         let projection = if let Some(deadline) = control.deadline {
@@ -422,22 +444,39 @@ fn check_v3_projection(
         } else {
             calculate()
         };
-        control_check(control, "v3_post_swap_state")?;
+        control_check(control, "post_swap_state")?;
         let Ok(projection) = projection else {
             return Ok(false);
         };
-        let Some(state) = projection.next_pool.v3.as_ref() else {
+        if projection.consumed_in != paid || projection.amount_out != received {
             return Ok(false);
-        };
-        let mut tick = [if state.tick < 0 { 0xff } else { 0 }; 32];
-        tick[28..].copy_from_slice(&state.tick.to_be_bytes());
-        if projection.consumed_in != paid
-            || projection.amount_out != received
-            || word(64) != amount(&state.sqrt_price_x96)?
-            || word(96) != amount(&state.liquidity)?
-            || data[128..] != tick
-        {
-            return Ok(false);
+        }
+        if v3 {
+            let Some(state) = projection.next_pool.v3.as_ref() else {
+                return Ok(false);
+            };
+            let mut tick = [if state.tick < 0 { 0xff } else { 0 }; 32];
+            tick[28..].copy_from_slice(&state.tick.to_be_bytes());
+            if word(64) != amount(&state.sqrt_price_x96)?
+                || word(96) != amount(&state.liquidity)?
+                || data[128..] != tick
+            {
+                return Ok(false);
+            }
+        } else {
+            // Original Pair.swap emits Sync from _update immediately before Swap.
+            let Some(sync) = index.checked_sub(1).and_then(|previous| logs.get(previous)) else {
+                return Ok(false);
+            };
+            let reserves = sync.data.data.as_ref();
+            if sync.address != log.address
+                || sync.data.topics() != [v2_sync_topic]
+                || reserves.len() != 64
+                || U256::from_be_slice(&reserves[..32]) != amount(&projection.next_pool.reserve0)?
+                || U256::from_be_slice(&reserves[32..]) != amount(&projection.next_pool.reserve1)?
+            {
+                return Ok(false);
+            }
         }
         // Splits can touch a pool again in a later leg.
         updated.insert(pool_id, projection.next_pool);
@@ -660,6 +699,92 @@ mod tests {
     use xone_execution_plan::v3_swap::{BoundSwap, Executor, Hop, Leg};
 
     #[test]
+    fn verifies_v2_reserves_in_swap_order_against_original_execution() {
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../test/contracts/v2-complete.json")).unwrap();
+        let cases = corpus["cases"].as_array().unwrap();
+        let load_case = |name| cases.iter().find(|case| case["name"] == name).unwrap();
+        let first = load_case("sync-0-to-1");
+        let second = load_case("sync-1-to-0");
+        let pool: Pool = serde_json::from_value(first["pool"].clone()).unwrap();
+        let read_logs = |case: &serde_json::Value| {
+            case["evidence"]["receipt"]["logs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let topics = row["topics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|topic| topic.as_str().unwrap().parse::<B256>().unwrap())
+                        .collect();
+                    let data = hex::decode(&row["data"].as_str().unwrap()[2..]).unwrap();
+                    Log::new_unchecked(
+                        address(row["address"].as_str().unwrap()).unwrap(),
+                        topics,
+                        data.into(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut logs = read_logs(first);
+        let first_sync = logs[logs.len() - 2].clone();
+        logs.extend(read_logs(second));
+        let control = core::ExecutionControl::default();
+        let pools = std::slice::from_ref(&pool);
+        assert!(check_pool_projections(pools, &logs, false, &control).unwrap());
+        let second_sync_index = logs.len() - 2;
+        logs[second_sync_index] = first_sync;
+        assert!(!check_pool_projections(pools, &logs, false, &control).unwrap());
+        logs.remove(second_sync_index);
+        assert!(!check_pool_projections(pools, &logs, false, &control).unwrap());
+    }
+
+    #[test]
+    fn verifies_v2_exact_out_reserves_and_rounded_input() {
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../test/contracts/v2-exact-out.json")).unwrap();
+        let case = &corpus["cases"][3];
+        let pools: Vec<Pool> = serde_json::from_value(case["pools"].clone()).unwrap();
+        let after: Vec<Pool> = serde_json::from_value(case["expected_pools"].clone()).unwrap();
+        let sell = case["path"][0].as_str().unwrap();
+        let buy = case["path"][1].as_str().unwrap();
+        let pool = pools
+            .iter()
+            .find(|p| (p.token0 == sell && p.token1 == buy) || (p.token1 == sell && p.token0 == buy))
+            .unwrap();
+        let post = after.iter().find(|p| p.pool_id == pool.pool_id).unwrap();
+        let paid: Amount = case["expected"]["required_input"].as_str().unwrap().parse().unwrap();
+        let received: Amount = case["amount_out"].as_str().unwrap().parse().unwrap();
+        let encode = |words: &[&Amount]| {
+            words
+                .iter()
+                .flat_map(|word| word.to_be_bytes().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let pair = address(&pool.pool_id).unwrap();
+        let sync = Log::new_unchecked(
+            pair,
+            vec![keccak256("Sync(uint112,uint112)")],
+            encode(&[&post.reserve0, &post.reserve1]).into(),
+        );
+        let zero = Amount::zero();
+        let words = if pool.token0 == sell {
+            [&paid, &zero, &zero, &received]
+        } else {
+            [&zero, &paid, &received, &zero]
+        };
+        let swap = Log::new_unchecked(
+            pair,
+            vec![keccak256("Swap(address,uint256,uint256,uint256,uint256,address)")],
+            encode(&words).into(),
+        );
+        let control = core::ExecutionControl::default();
+        assert!(check_pool_projections(&pools, &[sync, swap], true, &control).unwrap());
+    }
+
+    #[test]
     fn verifies_v3_state_after_each_swap_in_both_amount_directions() {
         let pool: Pool =
             serde_json::from_str(include_str!("../../../../test/contracts/v3-state.json")).unwrap();
@@ -698,11 +823,11 @@ mod tests {
             let (second, _) = make_step(&after_first, exact_out);
             let pools = std::slice::from_ref(&pool);
             assert!(
-                check_v3_projection(pools, &[first.clone(), second], exact_out, &control)
+                check_pool_projections(pools, &[first.clone(), second], exact_out, &control)
                     .unwrap()
             );
             assert!(
-                !check_v3_projection(pools, &[first.clone(), first], exact_out, &control)
+                !check_pool_projections(pools, &[first.clone(), first], exact_out, &control)
                     .unwrap()
             );
         }
