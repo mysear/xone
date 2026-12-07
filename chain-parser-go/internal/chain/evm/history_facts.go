@@ -124,7 +124,17 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 	if len(sources) == 0 {
 		return out, ctx.Err()
 	}
+	if cfg.MaxReceipts > 0 && len(receipts) > cfg.MaxReceipts {
+		return nil, errors.New("HISTORY_CATALOG_BUDGET")
+	}
+	remainingLogs := cfg.MaxLogs
 	for _, receipt := range receipts {
+		if cfg.MaxLogs > 0 {
+			if len(receipt.Logs) > remainingLogs {
+				return nil, errors.New("HISTORY_CATALOG_BUDGET")
+			}
+			remainingLogs -= len(receipt.Logs)
+		}
 		for _, log := range receipt.Logs {
 			if e := ctx.Err(); e != nil {
 				return nil, e
