@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- EVM 历史回补确认旧归档需要重新取证后，将决定保存在当前区块的任务里。换源限流、其他重试原因或进程重启后仍重新读取，游标推进后可继续复用下一块已有的归档。保留旧版队列中相同重试码的行为。新增限流、重启与游标推进回归，功能测试待统一执行。 [历史任务持久化](chain-parser-go/internal/reducer/history_queue.go) · [回补读取](chain-parser-go/internal/service/native_history_proof.go)
+
 - ExactIn 正式报价和免地址估算沿用路径裁剪保留的各腿整数输入量，在剩余预算内优先整单回放。回放按原池状态核对输入守恒、实际输出和执行准入。新增候选裁剪后只剩一次拆单评估的回归。报价策略更新为 `/155`，功能测试待统一执行。 [路径搜索](dex-router/crates/routing/src/lib.rs) · [分配回放](dex-router/crates/optimizer/src/search.rs)
 
 - ExactOut 在裁剪候选后保留容量搜索选中的各腿整数目标，优化器优先用原池状态回放这一组合，再复核整单输入上限、到账量和执行准入。新增末腿缩量保留和低评估预算整单回放回归。报价策略更新为 `/154`，功能测试待统一执行。 [候选搜索](dex-router/crates/routing/src/exact_out.rs) · [整单重放](dex-router/crates/optimizer/src/exact_out.rs)

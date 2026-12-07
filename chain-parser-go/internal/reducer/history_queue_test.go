@@ -161,6 +161,85 @@ func TestHistoryQueueOverlapCapacityCancelRetryAndFencing(t *testing.T) {
 	}
 }
 
+func TestHistoryQueueKeepsFreshReadUntilTheFailedHeightAdvances(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	queue := historyQueue(t, store, 8)
+	if err = queue.Enqueue(ctx, []domain.Gap{{From: 1, To: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	for height := uint64(1); height <= 2; height++ {
+		claim, err := queue.Claim(ctx, time.Now())
+		if err != nil || claim.Height != height {
+			t.Fatal(claim, err)
+		}
+		group, _ := domain.Hash(claim)
+		ref := ingest.RawRef{ID: group, Digest: group, Owner: ingest.Owner{
+			Chain: queue.Chain(), Height: height, ProviderID: "native-history",
+		}}
+		raw := HistoryRawGroup{ID: group, Pins: []HistoryRawPin{{Raw: ref, Reference: group}}, ReplayInput: ref.ID}
+		if err = queue.Complete(ctx, claim, historyBatch(height), nil, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataset, _ := domain.Hash("history fresh-read retry projection")
+	if err = queue.BindDataset(ctx, dataset, domain.LegacyV2SwapDecoder, store.DurableRef()); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := queue.Claim(ctx, time.Now())
+	if err != nil || claim.Height != 1 {
+		t.Fatal(claim, err)
+	}
+	if _, ref, err := queue.PreviousReplayInput(ctx, claim); err != nil || ref.ID == "" {
+		t.Fatalf("previous input was not available: %v, %v", ref, err)
+	}
+	if err = queue.Retry(ctx, claim, time.Now(), HistoryArchiveReprojectionRetry); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim(ctx, time.Now())
+	if err != nil || claim.Height != 1 {
+		t.Fatal(claim, err)
+	}
+	const rateLimited = "HISTORY_SOURCE_RATE_LIMITED"
+	if err = queue.Retry(ctx, claim, time.Now(), rateLimited); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = reopened
+	queue, err = store.OpenHistoryQueue(HistoryQueueOptions{Chain: "evm:31337", DatasetID: dataset, MaxJobs: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim(ctx, time.Now())
+	if err != nil || claim.Height != 1 || claim.PreviousError != rateLimited {
+		t.Fatal(claim, err)
+	}
+	if _, ref, err := queue.PreviousReplayInput(ctx, claim); err != nil || ref.ID != "" {
+		t.Fatalf("old input was reused after the rate limit and reopen: %v, %v", ref, err)
+	}
+	if err = queue.Complete(ctx, claim, historyBatch(1), nil); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = queue.Claim(ctx, time.Now())
+	if err != nil || claim.Height != 2 {
+		t.Fatal(claim, err)
+	}
+	if _, ref, err := queue.PreviousReplayInput(ctx, claim); err != nil || ref.ID == "" || ref.Owner.Height != 2 {
+		t.Fatalf("next height lost its replay input: %v, %v", ref, err)
+	}
+}
+
 func TestHistoryQueueRejectsCorruptPersistedJobState(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir, "chain-parser-go", 1, 128)

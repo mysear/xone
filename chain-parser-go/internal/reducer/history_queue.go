@@ -138,6 +138,7 @@ type HistoryJob struct {
 	From, To, Next             uint64
 	Done                       bool
 	Deferred                   bool `json:",omitempty"`
+	FreshRead                  bool `json:",omitempty"`
 	Attempts                   uint64
 	RetryAt                    time.Time
 	LastError, LastHash, Token string
@@ -146,7 +147,7 @@ type HistoryJob struct {
 type HistoryClaim struct {
 	Height, From uint64
 	Attempts     *uint64 `json:"Attempts,omitempty"`
-	// PreviousError guides this attempt. The job owns the persisted retry code.
+	// PreviousError is the most recent retry code, omitted from receipts.
 	PreviousError                                 string `json:"-"`
 	Epoch, Token, DatasetID, Revision, OwnerScope string
 }
@@ -433,6 +434,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 			j.Next = j.From
 			j.Done = false
 			j.Deferred = false
+			j.FreshRead = false
 			j.Attempts = 0
 			j.RetryAt = time.Time{}
 			j.LastError = ""
@@ -592,6 +594,10 @@ func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revi
 		}
 		job.LastHash = last.Hash
 		job.Done = job.Next > job.To
+		job.FreshRead = false
+		if job.LastError == HistoryArchiveReprojectionRetry {
+			job.LastError = ""
+		}
 		d.FactBlocks += job.Next - start
 	}
 	compactCompletedHistoryJobs(d)
@@ -817,7 +823,7 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 				sameAnchor := baseline == nil ||
 					(job.Baseline == baseline.Block && job.CanonicalEpoch == baseline.CanonicalEpoch)
 				if job.From == to+1 && job.Next == job.From && job.Token == "" &&
-					job.Attempts == 0 && job.LastError == "" && job.RetryAt.IsZero() &&
+					!job.FreshRead && job.Attempts == 0 && job.LastError == "" && job.RetryAt.IsZero() &&
 					job.Reason == g.Reason && sameAnchor {
 					prepends[right] = from
 					return nil
@@ -1313,6 +1319,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	j.Until = time.Time{}
 	j.RetryAt = time.Time{}
 	j.LastError = ""
+	j.FreshRead = false
 	j.Attempts = 0
 	j.Done = j.Next == j.To
 	j.Next++
@@ -1328,7 +1335,15 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	return q.save(ctx, d, b)
 }
 
-const HistoryCanceledRetry = "HISTORY_CANCELED_RETRY"
+const (
+	HistoryCanceledRetry            = "HISTORY_CANCELED_RETRY"
+	HistoryArchiveReprojectionRetry = "HISTORY_ARCHIVE_REPROJECTION_RETRY"
+)
+
+func (j HistoryJob) requiresFreshRead() bool {
+	// Older queues stored the first reprojection failure as the retry code.
+	return j.FreshRead || j.LastError == HistoryArchiveReprojectionRetry
+}
 
 func (q *HistoryQueue) Retry(ctx context.Context, c HistoryClaim, at time.Time, code string) error {
 	if e := ctx.Err(); e != nil {
@@ -1351,6 +1366,7 @@ func (q *HistoryQueue) Retry(ctx context.Context, c HistoryClaim, at time.Time, 
 		j.Attempts++
 	}
 	j.RetryAt = at
+	j.FreshRead = j.requiresFreshRead() || code == HistoryArchiveReprojectionRetry
 	j.LastError = code
 	j.Token = ""
 	j.Until = time.Time{}
@@ -1849,8 +1865,8 @@ func (q *HistoryQueue) RawReceipt(ctx context.Context, group string) (HistoryRaw
 	return q.rawReceiptLocked(group)
 }
 
-// PreviousReplayInput resolves a raw input only through its durable owner
-// receipt. Heights without an indexed receipt continue reading the source.
+// PreviousReplayInput resolves a raw input through its durable owner receipt.
+// A fresh-read retry or an absent index sends the claim back to the source.
 func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryClaim) (HistoryRawReceipt, ingest.RawRef, error) {
 	var receipt HistoryRawReceipt
 	var raw ingest.RawRef
@@ -1863,8 +1879,12 @@ func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryCla
 	if err != nil {
 		return receipt, raw, err
 	}
-	if _, err = q.claimed(&d, claim, true); err != nil {
+	job, err := q.claimed(&d, claim, true)
+	if err != nil {
 		return receipt, raw, err
+	}
+	if job.requiresFreshRead() {
+		return receipt, raw, nil
 	}
 	var input historyReplayInput
 	if err := q.readLocked(historyReplayKey(claim.Height), &input); err != nil {

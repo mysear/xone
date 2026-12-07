@@ -17,7 +17,7 @@ import (
 
 type nativeHistoryArchive = evm.NativeHistoryArchive
 
-var errHistoryArchiveReprojection = errors.New("HISTORY_ARCHIVE_REPROJECTION_RETRY")
+var errHistoryArchiveReprojection = errors.New(reducer.HistoryArchiveReprojectionRetry)
 
 // Install at source construction; scope copies retain the same responsibility
 // sink. The artifact has its own kind, so no derived proof is presented as an
@@ -144,8 +144,7 @@ func readNativeHistoryEvidence(ctx context.Context, archive *ingest.Archive, ref
 
 func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter *evm.Adapter, claim reducer.HistoryClaim, height uint64) (domain.FactBatch, []ingest.FactoryCandidate, error) {
 	tag := fmt.Sprintf("0x%x", height)
-	if h.queue == nil || claim.Token == "" || adapter.Chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 ||
-		claim.PreviousError == errHistoryArchiveReprojection.Error() {
+	if h.queue == nil || claim.Token == "" || adapter.Chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 {
 		return adapter.ReadFactsAndCatalog(ctx, tag)
 	}
 	previous, ref, err := h.queue.PreviousReplayInput(ctx, claim)
