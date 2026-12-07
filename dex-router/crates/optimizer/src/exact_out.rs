@@ -754,10 +754,12 @@ impl Solver<'_, '_, '_> {
         let mut scored_prefixes = BTreeMap::new();
         for splits in 3..=max_splits {
             let remaining_budget = ceiling.saturating_sub(self.evaluations);
-            if remaining_budget < splits {
+            if remaining_budget == 0 || (remaining_budget < splits && scored_prefixes.is_empty()) {
                 break;
             }
-            let quota = (remaining_budget / (max_splits - splits + 1)).max(splits);
+            let quota = (remaining_budget / (max_splits - splits + 1))
+                .max(splits)
+                .min(remaining_budget);
             let end = self.evaluations + quota;
             let mut beam = vec![Vec::new()];
             for depth in 0..splits {
