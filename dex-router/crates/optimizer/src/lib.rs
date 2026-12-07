@@ -294,7 +294,8 @@ impl AllocationExecution<'_> {
 }
 
 pub const GRID_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_GRID_PROBES_V1";
-pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V21";
+pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V22";
+pub const SPLIT_SEED_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_ORDERED_SPLIT_SEEDS_V1";
 
 /// Number of ordered grid plans, capped at one above the evaluation budget.
 /// The returned count excludes partial probes and off-grid refinements.
@@ -324,6 +325,50 @@ fn with_grid_traversal_budget<T>(calculate: impl FnOnce() -> T) -> (T, bool) {
     let remaining = usage.limit.saturating_sub(usage.consumed);
     let (result, phase) = with_traversal_phase(remaining / 2, calculate);
     (result, phase.is_some_and(|usage| usage.exhausted))
+}
+
+// Balanced shared-pool orders and large-split prefixes are optional. Leave
+// traversal work for the ordered allocation grid, including a retry of any
+// seed that could not finish under this phase's smaller cap.
+fn with_split_seed_traversal_budget(calculate: impl FnOnce() -> Result<()>) -> Result<()> {
+    use xone_protocol_math::work_budget::{traversal_usage, with_traversal_phase};
+
+    let Some(outer) = traversal_usage() else {
+        return calculate();
+    };
+    let remaining = outer.limit.saturating_sub(outer.consumed);
+    let (result, phase) = with_traversal_phase(remaining / 2, calculate);
+    match result {
+        Err(error)
+            if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED"
+                && phase.is_some_and(|usage| usage.exhausted && usage.limit < outer.limit) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[test]
+fn ordered_split_seed_leaves_traversal_work_for_the_grid() {
+    use xone_protocol_math::{v3::quote_exact_in, work_budget::with_traversal_budget};
+
+    let pool: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    let amount: Amount = "1000".parse().unwrap();
+    let seed = || quote_exact_in(&pool, &amount, false).map(|_| ());
+    let (grid, usage) = with_traversal_budget(1, || {
+        with_split_seed_traversal_budget(seed)?;
+        seed()
+    })
+    .unwrap();
+    grid.unwrap();
+    assert_eq!(usage.consumed, 1);
+    assert!(!usage.exhausted);
+
+    let (grid, usage) = with_traversal_budget(0, || with_split_seed_traversal_budget(seed)).unwrap();
+    assert_eq!(grid.unwrap_err().0, "TRAVERSAL_BUDGET_EXHAUSTED");
+    assert!(usage.exhausted);
 }
 
 pub fn optimize_bounded(

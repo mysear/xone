@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 旧重组提交缺少事实批次和独立的替换分支记录时，目录工作线程可用留存的撤销快照与旧分支日志，在配置的重组窗口内找到共同祖先并恢复替换区块顺序。若留存证据不足，保留覆盖缺口。 [旧重组恢复](chain-parser-go/internal/service/runtime_sources_discovery.go)
+
+- ExactIn 和 ExactOut 的共享池顺序探测和多路拆单种子共用一半剩余遍历额度。探测中断的组合可用正式有序分配的额度重放，已完整验证的结果继续参与比较。搜索策略公开该额度规则，版本更新为 `/84`。 [拆单配额](dex-router/crates/optimizer/src/lib.rs) · [报价策略](dex-router/crates/quote-api/src/state_policy.rs)
+
 - EVM 替换分支提交后，在线工厂目录按已提交的区块身份逐块检查完整回执，并在当前锚点重新准入发现的池。替换分支处理中断可从上一已处理区块续扫。规范日志不含事实批次时，新提交原子保存替换分支身份。暂存期间不调用在线目录，重组记录中已核对的孤块统一撤销。缺少替换分支证据的旧提交仍会报告发现缺口。 [重组提交](chain-parser-go/internal/reducer/store.go) · [目录续扫](chain-parser-go/internal/service/runtime_sources_discovery.go)
 
 - 以太坊共享 Curve 基础池的免地址 ExactOut 估价，在现有重算上限内继续尝试降低后续跳目标。每次降量都完整有序重放，只在实际比较更优时替换现有方案。达到预算上限时保留已复算的可行方案，报价策略版本更新为 `/83`。 [共享池重放](dex-router/crates/routing/src/exact_out.rs)

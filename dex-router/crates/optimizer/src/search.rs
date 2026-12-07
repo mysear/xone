@@ -1031,8 +1031,11 @@ impl Solver<'_, '_, '_> {
             if self.evaluations >= evaluation_end {
                 break;
             }
-            if completed.insert(plan.to_vec()) {
+            if !completed.contains(plan.as_slice()) {
+                xone_protocol_math::work_budget::check_traversal_budget()?;
                 self.evaluate(&plan)?;
+                xone_protocol_math::work_budget::check_traversal_budget()?;
+                completed.insert(plan.to_vec());
             }
         }
         Ok(())
@@ -1065,6 +1068,7 @@ impl Solver<'_, '_, '_> {
                     self.evaluations + end.saturating_sub(self.evaluations) / (splits - depth);
                 for (prefix, _) in &beam {
                     self.check_time()?;
+                    xone_protocol_math::work_budget::check_traversal_budget()?;
                     for index in 0..self.paths.len() {
                         if self.exhausted {
                             break;
@@ -1077,16 +1081,20 @@ impl Solver<'_, '_, '_> {
                         if depth + 1 == splits {
                             if self.evaluations < layer_end && !completed.contains(&proposal) {
                                 self.evaluate(&proposal)?;
+                                xone_protocol_math::work_budget::check_traversal_budget()?;
                                 completed.insert(proposal);
                             }
                         } else {
                             let score = match scored_prefixes.entry(proposal.clone()) {
                                 Entry::Occupied(entry) => entry.into_mut(),
                                 Entry::Vacant(_) if self.evaluations >= layer_end => continue,
-                                Entry::Vacant(entry) => entry.insert(
-                                    self.evaluate(&proposal)?
-                                        .map(|allocation| allocation.net_buy_amount.0),
-                                ),
+                                Entry::Vacant(entry) => {
+                                    let allocation = self.evaluate(&proposal)?;
+                                    xone_protocol_math::work_budget::check_traversal_budget()?;
+                                    entry.insert(
+                                        allocation.map(|allocation| allocation.net_buy_amount.0),
+                                    )
+                                }
                             };
                             if let Some(net) = score {
                                 next.push((proposal, net.clone()));
@@ -1500,10 +1508,10 @@ fn optimize_inner<'a>(
         }
         if !used_independent_grid && !solver.exhausted {
             if count > limits.max_evaluations && grid_splits >= 2 {
-                solver.seed_shared_pair_orders(&mut completed)?;
-            }
-            if count > limits.max_evaluations && grid_splits >= 3 {
-                solver.seed_large_splits(grid_splits, &mut completed)?;
+                super::with_split_seed_traversal_budget(|| {
+                    solver.seed_shared_pair_orders(&mut completed)?;
+                    solver.seed_large_splits(grid_splits, &mut completed)
+                })?;
             }
             for k in 2..=grid_splits {
                 solver.enumerate(&mut Vec::new(), limits.parts, k, &completed)?;

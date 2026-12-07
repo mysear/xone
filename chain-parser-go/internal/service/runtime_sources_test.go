@@ -718,13 +718,21 @@ func TestRuntimeSourcesDiscoversCommittedReplacementBranchAndResumesAtFailedBloc
 	if err := store.Commit(old); err != nil {
 		t.Fatal(err)
 	}
+	oldParent := old.Reference.Block
+	old.Reference.JournalSeq++
+	old.Reference.Block.Number++
+	old.Reference.Block.ParentHash = oldParent.Hash
+	old.Reference.Block.Hash = runtimeHash("7")
+	if err := store.Commit(old); err != nil {
+		t.Fatal(err)
+	}
 	begin := old
 	begin.Reference.JournalSeq++
 	begin.Reference.CanonicalEpoch++
 	if err := store.ApplyLocal(journal.Unit{Kind: "REORG_BEGIN", Snapshot: begin}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.revokeRuntimeSources(ctx, ch, []string{old.Reference.Block.Hash}); err != nil {
+	if err := s.revokeRuntimeSources(ctx, ch, []string{old.Reference.Block.Hash, oldParent.Hash}); err != nil {
 		t.Fatal(err)
 	}
 	ancestor := snap
@@ -754,6 +762,10 @@ func TestRuntimeSourcesDiscoversCommittedReplacementBranchAndResumesAtFailedBloc
 	tip := branch[len(branch)-1]
 	if err = store.ApplyLocal(journal.Unit{Kind: "REORG_COMMIT", Snapshot: tip}); err != nil {
 		t.Fatal(err)
+	}
+	legacy, err := s.legacyRuntimeReorgBlocks(ctx, ch, tip.Reference)
+	if err != nil || len(legacy) != 2 || legacy[0] != branch[1].Reference.Block || legacy[1] != tip.Reference.Block {
+		t.Fatal("legacy journal and undo did not recover the exact replacement range", legacy, err)
 	}
 	adapter := s.adapters[ch.Key]
 	complete := adapter.OnComplete

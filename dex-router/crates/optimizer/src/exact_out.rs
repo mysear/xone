@@ -745,8 +745,11 @@ impl Solver<'_, '_, '_> {
                 break;
             }
             let plan = [(first, width), (second, parts)];
-            if !self.requires_first_route[second] && completed.insert(plan.to_vec()) {
+            if !self.requires_first_route[second] && !completed.contains(plan.as_slice()) {
+                xone_protocol_math::work_budget::check_traversal_budget()?;
                 self.evaluate_grid_plan(&plan)?;
+                xone_protocol_math::work_budget::check_traversal_budget()?;
+                completed.insert(plan.to_vec());
             }
         }
         Ok(())
@@ -819,6 +822,7 @@ impl Solver<'_, '_, '_> {
                 let mut next = Vec::new();
                 'prefixes: for prefix in beam {
                     self.check()?;
+                    xone_protocol_math::work_budget::check_traversal_budget()?;
                     for index in 0..self.paths.len() {
                         if self.exhausted {
                             break 'prefixes;
@@ -834,6 +838,7 @@ impl Solver<'_, '_, '_> {
                         if depth + 1 == splits {
                             if self.evaluations < layer_end && !completed.contains(&plan) {
                                 self.evaluate_grid_plan(&plan)?;
+                                xone_protocol_math::work_budget::check_traversal_budget()?;
                                 completed.insert(plan);
                             }
                         } else {
@@ -841,7 +846,9 @@ impl Solver<'_, '_, '_> {
                                 Entry::Occupied(entry) => entry.into_mut(),
                                 Entry::Vacant(_) if self.evaluations >= layer_end => continue,
                                 Entry::Vacant(entry) => {
-                                    entry.insert(self.evaluate_grid_plan(&plan)?.map(|allocation| {
+                                    let allocation = self.evaluate_grid_plan(&plan)?;
+                                    xone_protocol_math::work_budget::check_traversal_budget()?;
+                                    entry.insert(allocation.map(|allocation| {
                                         let gross = allocation.gross_output().clone();
                                         (allocation.required_input, gross)
                                     }))
@@ -1310,10 +1317,10 @@ fn optimize_inner<'a>(
         }
         if !used_independent_grid && !solver.exhausted {
             if grid_splits >= 2 && count > limits.max_evaluations {
-                solver.seed_shared_pair_orders(&mut completed)?;
-            }
-            if grid_splits >= 3 && count > limits.max_evaluations {
-                solver.seed_large_splits(grid_splits, &mut completed)?;
+                super::with_split_seed_traversal_budget(|| {
+                    solver.seed_shared_pair_orders(&mut completed)?;
+                    solver.seed_large_splits(grid_splits, &mut completed)
+                })?;
             }
             for depth in 2..=grid_splits {
                 if solver.exhausted {

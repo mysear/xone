@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/cockroachdb/pebble"
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
@@ -15,7 +18,7 @@ import (
 
 // runtimeDiscoveryBlock selects one durable block at a time from a journal
 // record. A replacement branch can span multiple worker deadlines.
-func (s *Service) runtimeDiscoveryBlock(record domain.Record, processed int) (domain.BlockRef, bool, error) {
+func (s *Service) runtimeDiscoveryBlock(ctx context.Context, ch config.Chain, record domain.Record, processed int) (domain.BlockRef, bool, error) {
 	if record.Kind != "REORG_COMMIT" {
 		if processed != 0 {
 			return domain.BlockRef{}, false, ingest.ErrCorrupt
@@ -34,7 +37,10 @@ func (s *Service) runtimeDiscoveryBlock(record domain.Record, processed int) (do
 		}
 		return facts.Blocks[processed].Block, processed+1 == len(facts.Blocks), nil
 	}
-	blocks, err := s.stores[record.Reference.Block.ChainKey].ReorgDiscoveryBlocks(record.Reference)
+	blocks, err := s.stores[ch.Key].ReorgDiscoveryBlocks(record.Reference)
+	if errors.Is(err, pebble.ErrNotFound) {
+		blocks, err = s.legacyRuntimeReorgBlocks(ctx, ch, record.Reference)
+	}
 	if err != nil {
 		return domain.BlockRef{}, false, errors.Join(ErrRuntimeDiscoveryGap, err)
 	}
@@ -45,6 +51,74 @@ func (s *Service) runtimeDiscoveryBlock(record domain.Record, processed int) (do
 		return domain.BlockRef{}, false, ingest.ErrCorrupt
 	}
 	return blocks[processed], processed+1 == len(blocks), nil
+}
+
+// Legacy commits may have only a staged branch's surviving undo states and
+// the original branch's journal. Recover the shared ancestor without querying
+// the live head or treating an unverified height range as covered.
+func (s *Service) legacyRuntimeReorgBlocks(ctx context.Context, ch config.Chain, tip domain.SnapshotRef) ([]domain.BlockRef, error) {
+	if tip.JournalSeq < 2 {
+		return nil, ErrRuntimeDiscoveryGap
+	}
+	store := s.stores[ch.Key]
+	previous, err := store.Records(tip.JournalSeq-2, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(previous) != 1 || previous[0].Kind != "REORG_BEGIN" {
+		return nil, ErrRuntimeDiscoveryGap
+	}
+	begin := previous[0].Reference
+	expected := tip
+	expected.JournalSeq--
+	expected.Block = begin.Block
+	if begin != expected || begin.Block.ChainKey != ch.Key {
+		return nil, ErrRuntimeDiscoveryGap
+	}
+	window := runtimeDiscoveryReorgWindow(ch)
+	original := runtimeCanonicalView{
+		service: s, chain: ch.Key, lowest: domain.Snapshot{Reference: begin},
+		journalBefore: begin.JournalSeq - 1, journalBudget: max(1000, 4*window),
+		minHeight:      begin.Block.Number - min(begin.Block.Number, window),
+		journalParents: make(map[string]domain.BlockRef),
+	}
+	var replacements []domain.BlockRef
+	latest := domain.Snapshot{Reference: tip}
+	old := begin.Block
+	for latest.Reference.Block != old {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		current := latest.Reference.Block
+		if current.Number >= old.Number {
+			if uint64(len(replacements)) == window || current.Hash == old.Hash {
+				return nil, ErrRuntimeDiscoveryGap
+			}
+			parent, err := store.UndoParent(latest)
+			if err != nil {
+				return nil, err
+			}
+			replacements = append(replacements, current)
+			latest = parent
+			continue
+		}
+		if old.Number <= original.minHeight {
+			return nil, ErrRuntimeDiscoveryGap
+		}
+		if old.Extends(current) {
+			break
+		}
+		parent, ok, err := original.journalParent(ctx, old)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || !old.Extends(parent) {
+			return nil, ErrRuntimeDiscoveryGap
+		}
+		old = parent
+	}
+	slices.Reverse(replacements)
+	return replacements, nil
 }
 
 func (s *Service) discoverRuntimeCommittedBlock(ctx context.Context, ch config.Chain, owner domain.SnapshotRef, committed domain.BlockRef, q runtimeDiscoveryQueue) error {
@@ -179,18 +253,19 @@ type runtimeCanonicalView struct {
 	journalParents map[string]domain.BlockRef
 }
 
+func runtimeDiscoveryReorgWindow(ch config.Chain) uint64 {
+	if ch.ReorgWindow == 0 {
+		return 128
+	}
+	return min(ch.ReorgWindow, 1024)
+}
+
 func (s *Service) runtimeCanonicalView(ch config.Chain) (*runtimeCanonicalView, error) {
 	current, ok := s.stores[ch.Key].Current()
 	if !ok {
 		return nil, ErrRuntimeDiscoveryGap
 	}
-	limit := ch.ReorgWindow
-	if limit == 0 {
-		limit = 128
-	}
-	if limit > 1024 {
-		limit = 1024
-	}
+	limit := runtimeDiscoveryReorgWindow(ch)
 	head := current.Reference
 	return &runtimeCanonicalView{
 		service: s, chain: ch.Key, lowest: current,
@@ -238,6 +313,17 @@ func (v *runtimeCanonicalView) journalParent(ctx context.Context, child domain.B
 			if record.NormalizedFacts != nil && (record.Kind == "REORG_COMMIT" || domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion)) {
 				for _, fact := range record.NormalizedFacts.Blocks {
 					if err = remember(fact.Block); err != nil {
+						return domain.BlockRef{}, false, err
+					}
+				}
+			}
+			if record.Kind == "REORG_COMMIT" && record.NormalizedFacts == nil && record.Reference.Block.Number >= v.minHeight {
+				blocks, err := v.service.stores[v.chain].ReorgDiscoveryBlocks(record.Reference)
+				if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+					return domain.BlockRef{}, false, err
+				}
+				for _, block := range blocks {
+					if err = remember(block); err != nil {
 						return domain.BlockRef{}, false, err
 					}
 				}

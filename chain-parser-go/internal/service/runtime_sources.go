@@ -1158,7 +1158,7 @@ func (s *Service) drainRuntimeDiscovery(ctx context.Context, ch config.Chain, ow
 			return ErrRuntimeDiscoveryGap
 		}
 		record := records[0]
-		committed, finished, err := s.runtimeDiscoveryBlock(record, q.ReorgProcessed)
+		committed, finished, err := s.runtimeDiscoveryBlock(ctx, ch, record, q.ReorgProcessed)
 		if err != nil {
 			return err
 		}
