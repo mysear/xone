@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- PancakeSwap V1 标准代币储备快照接入免钱包 ExactOut。按原版 Router 的 `998/1000` 费率和整除也加一的规则计算输入，在 BSC 候选图中与 V2、V3 竞争并参与拆单。池储备边界、整单最大输入和执行准入沿用现有校验。新增跨工厂 V1→V2 整数回放及 HTTP 双向报价回归，报价策略更新为 `/178`，功能测试待统一执行。 [ExactOut 数学](dex-router/crates/protocol-math/src/exact_out.rs) · [原版 PancakeLibrary](https://github.com/pancakeswap/pancake-swap-periphery/blob/master/contracts/libraries/PancakeLibrary.sol)
+
 - Solana Yellowstone 投影用与 Agave v4.3.0 对齐的 SDK 还原 Legacy、v0、v1 原生签名消息，按静态账户顺序验全部 Ed25519 签名。单笔交易、完整区块及原帧重放共用校验，原始交易和回执字节继续落盘。新增替换区块哈希、修改 v1 内联配置及替换第二签名的回归，功能测试待统一执行。 [消息还原和验签](chain-parser-rust/crates/solana-ingest/src/stream/transaction_message.rs)
 
 - ExactIn 和 ExactOut 的共享池容量拆单在原顺序和逆序之外，优先尝试会改变共享状态的相对顺序。每组最多提供八个顺序，不同路线组轮流复算。换序保留每腿整数金额，ExactOut 的首位限制和整单输入上限继续参与校验。新增三腿换序及首位限制回归，报价策略更新为 `/177`，功能测试待统一执行。 [共享池容量拆单](dex-router/crates/optimizer/src/search.rs)

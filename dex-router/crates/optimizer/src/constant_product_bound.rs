@@ -549,7 +549,7 @@ enum Scope {
     StandardUniswapV2,
     WithReserveV2,
     WithPancakeV2,
-    WithReserveAndPancakeV2,
+    WithSupportedV2,
     WithVolatilePools,
     WithRaydiumCpmm,
     WithConcentratedPools,
@@ -574,7 +574,7 @@ impl Scope {
     fn has_reserve_curve(self) -> bool {
         matches!(
             self,
-            Self::StandardUniswapV2 | Self::WithReserveV2 | Self::WithPancakeV2
+            Self::StandardUniswapV2 | Self::WithReserveV2 | Self::WithPancakeV2 | Self::WithSupportedV2
         )
     }
 }
@@ -739,13 +739,13 @@ fn evaluate_index<'a>(
         Scope::StandardUniswapV2
             | Scope::WithReserveV2
             | Scope::WithPancakeV2
-            | Scope::WithReserveAndPancakeV2
+            | Scope::WithSupportedV2
     );
     let scope = match coverage {
         Coverage::Graph if v2_v3_only && scope == Scope::WithConcentratedPools => {
             "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_V3_GRAPH"
         }
-        Coverage::Graph if scope <= Scope::WithReserveAndPancakeV2 => {
+        Coverage::Graph if scope <= Scope::WithSupportedV2 => {
             "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_V2_GRAPH"
         }
         Coverage::Graph => "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_GRAPH",
@@ -755,7 +755,7 @@ fn evaluate_index<'a>(
                 "RETAINED_SUPPORTED_UNISWAP_V2_AND_SUSHISWAP_V2_PATHS_AT_SNAPSHOT"
             }
             Scope::WithPancakeV2 => "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
-            Scope::WithReserveAndPancakeV2 => "RETAINED_SUPPORTED_V2_PATHS_AT_SNAPSHOT",
+            Scope::WithSupportedV2 => "RETAINED_SUPPORTED_V2_PATHS_AT_SNAPSHOT",
             Scope::WithVolatilePools => "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT",
             Scope::WithRaydiumCpmm => "RETAINED_SUPPORTED_PATHS_INCLUDING_RAYDIUM_CPMM_AT_SNAPSHOT",
             Scope::WithConcentratedPools => "RETAINED_SUPPORTED_V2_AND_V3_PATHS_AT_SNAPSHOT",
@@ -881,14 +881,14 @@ fn max_path_rate<'a>(
             .values()
             .any(|(_, _, edge_scope)| *edge_scope == Scope::WithReserveV2)
     {
-        scope = Scope::WithReserveAndPancakeV2;
+        scope = Scope::WithSupportedV2;
     }
     best.map(|(output, input)| PathRates {
         output,
         input,
         scope,
         v2_v3_only: rates.values().all(|(_, _, scope)| {
-            *scope <= Scope::WithReserveAndPancakeV2 || *scope == Scope::WithConcentratedPools
+            *scope <= Scope::WithSupportedV2 || *scope == Scope::WithConcentratedPools
         }),
         effective_input_reserve,
         curves,
@@ -1189,12 +1189,17 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
         return Some((output, input, Scope::WithWeightedTwoToken));
     }
     let (fee_factor, fee_denominator, scope) = match pool.protocol.as_str() {
-        "uniswap-v2" | "sushiswap-v2" => {
+        "uniswap-v2" | "sushiswap-v2" | "pancake-v1" | "pancake-v2" => {
             pool.validate().ok()?;
+            let scope = match pool.protocol.as_str() {
+                "pancake-v1" => Scope::WithSupportedV2,
+                "pancake-v2" => Scope::WithPancakeV2,
+                _ => Scope::WithReserveV2,
+            };
             (
                 pool.fee_denominator - pool.fee_numerator,
                 pool.fee_denominator,
-                Scope::WithReserveV2,
+                scope,
             )
         }
         v2_swap::PROFILE => {
@@ -1203,14 +1208,6 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
                 return None;
             }
             (997, 1000, Scope::StandardUniswapV2)
-        }
-        "pancake-v2" => {
-            pool.validate().ok()?;
-            (
-                pool.fee_denominator - pool.fee_numerator,
-                pool.fee_denominator,
-                Scope::WithPancakeV2,
-            )
         }
         "aerodrome-v2-volatile" | "velodrome-v2-volatile" if !exact_out => {
             pool.validate().ok()?;

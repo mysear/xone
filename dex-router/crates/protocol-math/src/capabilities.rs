@@ -1,7 +1,7 @@
 //! Versioned capabilities describe admitted kernels, not live RPC/account readiness.
 use serde::{Deserialize, Serialize};
 use xone_domain::{Pool, Result};
-pub const VERSION: &str = "xone-protocol-capabilities/39";
+pub const VERSION: &str = "xone-protocol-capabilities/40";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtocolCapabilities {
@@ -87,6 +87,8 @@ fn describe_model(protocol: &str, adapter: &str, token_behavior: &str) -> Protoc
                 "SINGLE_POOL_OR_MIXED_CLASSIC_SOLANA_ESTIMATE"
             } else if protocol == "aerodrome-slipstream" {
                 "WALLET_FREE_SINGLE_POOL_OR_BASE_MIXED_SIMPLE_PATH"
+            } else if protocol == "pancake-v1" {
+                "WALLET_FREE_SIMPLE_PATH"
             } else if protocol == xone_domain::v2_swap::PROFILE
                 || crate::aerodrome::is_stable_profile(protocol)
                 || crate::v3::supports_exact_out(protocol)

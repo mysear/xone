@@ -46,6 +46,7 @@ pub fn supports_protocol(protocol: &str) -> bool {
             | xone_domain::trident::PROFILE
             | "uniswap-v2"
             | "sushiswap-v2"
+            | "pancake-v1"
             | "pancake-v2"
             | "aerodrome-slipstream"
             | xone_domain::raydium::PROFILE
@@ -108,7 +109,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
     }
     if matches!(
         pool.protocol.as_str(),
-        "uniswap-v2" | "sushiswap-v2" | "pancake-v2"
+        "uniswap-v2" | "sushiswap-v2" | "pancake-v1" | "pancake-v2"
     ) {
         return v2_reserve_exact_out(pool, output, zero);
     }
@@ -369,8 +370,8 @@ fn v2_reserve_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exac
     }
     let numerator = reserve_in * &output.0 * pool.fee_denominator;
     let denominator = (reserve_out - &output.0) * (pool.fee_denominator - pool.fee_numerator);
-    let amount_in = if pool.protocol == "pancake-v2" {
-        // PancakeSwap Router02 adds one even on exact division.
+    let amount_in = if matches!(pool.protocol.as_str(), "pancake-v1" | "pancake-v2") {
+        // Both PancakeSwap routers add one even on exact division.
         numerator / denominator + 1u8
     } else {
         (numerator + &denominator - 1u8) / denominator

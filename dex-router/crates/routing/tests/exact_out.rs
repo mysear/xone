@@ -101,6 +101,86 @@ fn pancake_v2_estimates_match_router_at_bsc_136531065() {
 }
 
 #[test]
+fn pancake_v1_uses_router_rounding_in_a_mixed_bsc_path() {
+    let fixture = data();
+    let template: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone()).unwrap();
+    let token = |id| format!("0x{id:040x}");
+    let pools = [("pancake-v1", 998, 1001), ("pancake-v2", 1000, 5001)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (protocol, reserve0, reserve1))| {
+            let profile = xone_domain::protocols::protocol(protocol).unwrap();
+            let mut pool = template.clone();
+            pool.chain_key = "evm:56".into();
+            pool.pool_id = token(index + 10);
+            pool.token0 = token(index + 1);
+            pool.token1 = token(index + 2);
+            pool.protocol = protocol.into();
+            pool.adapter_version = profile.adapter.into();
+            pool.fee_numerator = profile.fee_numerator;
+            pool.fee_denominator = profile.fee_denominator;
+            pool.reserve0 = format!("{reserve0}").parse().unwrap();
+            pool.reserve1 = format!("{reserve1}").parse().unwrap();
+            let state = pool.v2.as_mut().unwrap();
+            state.swap = None;
+            state.factory = token(index + 20);
+            pool
+        })
+        .collect::<Vec<_>>();
+    let target = "1".parse().unwrap();
+    let budget = Budget {
+        max_hops: 2,
+        max_candidates: 8,
+        max_expansions: 20,
+        split_parts: 1,
+    };
+    let graph = Graph::build(&pools).unwrap();
+    let result = xone_routing::exact_out::search(
+        &graph,
+        &pools,
+        &pools[0].token0,
+        &pools[1].token1,
+        &target,
+        budget,
+        SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(result.candidates.len(), 1);
+    let best = &result.candidates[0];
+    assert_eq!(
+        best.amounts,
+        ["2".parse().unwrap(), target.clone(), target.clone()]
+    );
+    assert_eq!(best.edges[0].protocol, "pancake-v1");
+    assert_eq!(best.edges[1].protocol, "pancake-v2");
+
+    let mut state = pools
+        .iter()
+        .map(|pool| (pool.pool_id.clone(), pool.clone()))
+        .collect();
+    let settled =
+        xone_routing::exact_out::evaluate_path_context(&mut state, &best.edges, &target, None)
+            .unwrap();
+    assert_eq!(settled.amounts, best.amounts);
+    assert_eq!(state[&pools[0].pool_id].reserve0.to_string(), "1000");
+    assert_eq!(state[&pools[0].pool_id].reserve1.to_string(), "1000");
+    assert_eq!(state[&pools[1].pool_id].reserve0.to_string(), "1001");
+    assert_eq!(state[&pools[1].pool_id].reserve1.to_string(), "5000");
+    assert_eq!(
+        xone_protocol_math::exact_out::quote_exact_out_with_limit(
+            &pools[0], &target, &target, true
+        )
+        .unwrap_err()
+        .0,
+        "EXACT_OUT_MAX_INPUT"
+    );
+}
+
+#[test]
 fn reserve_only_v2_uses_the_minimum_whole_input_without_funds() {
     let fixture = data();
     let mut pool: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone()).unwrap();

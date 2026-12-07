@@ -241,18 +241,41 @@ async fn actual_quote_uses_three_physical_routes_and_reports_grid_search() {
 }
 
 #[tokio::test]
+async fn pancake_v1_estimates_publish_both_amount_bounds_in_both_directions() {
+    pancake_estimates_publish_both_amount_bounds_in_both_directions(
+        "pancake-v1",
+        "RETAINED_SUPPORTED_V2_PATHS_AT_SNAPSHOT",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
+    pancake_estimates_publish_both_amount_bounds_in_both_directions(
+        "pancake-v2",
+        "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
+    )
+    .await;
+}
+
+async fn pancake_estimates_publish_both_amount_bounds_in_both_directions(
+    protocol: &str,
+    bound_scope: &str,
+) {
     let api = Api::new(config()).unwrap();
     let mut snapshot = baseline();
     let mut pool = snapshot.pools.remove(0);
-    pool.protocol = "pancake-v2".into();
-    pool.adapter_version = "pancake-v2/core-1".into();
+    let profile = xone_domain::protocols::protocol(protocol).unwrap();
+    pool.protocol = protocol.into();
+    pool.adapter_version = profile.adapter.into();
     let token0 = format!("0x{:040x}", 31);
     let token1 = format!("0x{:040x}", 32);
     pool.token0.clone_from(&token0);
     pool.token1.clone_from(&token1);
-    pool.fee_numerator = 25;
-    pool.fee_denominator = 10_000;
+    pool.fee_numerator = profile.fee_numerator;
+    pool.fee_denominator = profile.fee_denominator;
+    let denominator = u64::from(profile.fee_denominator);
+    let fee_factor = denominator - u64::from(profile.fee_numerator);
     pool.reserve1 = "2000000".parse().unwrap();
     pool.v2 = Some(xone_domain::protocols::V2State {
         swap: None,
@@ -292,8 +315,8 @@ async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
                 .unwrap(),
         )
         .unwrap();
-        let after_fee = 10_003 * 9_975;
-        let output = after_fee * reserve_out / (reserve_in * 10_000 + after_fee);
+        let after_fee = 10_003 * fee_factor;
+        let output = after_fee * reserve_out / (reserve_in * denominator + after_fee);
         let limit = output;
         assert_eq!(quote["estimateOnly"], true);
         assert_eq!(quote["grossBuyAmount"], output.to_string());
@@ -312,7 +335,7 @@ async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
         assert_eq!(
             quote["quality"]["objectiveBound"],
             json!({
-                "scope": "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
+                "scope": bound_scope,
                 "objective": "GROSS_OUTPUT_UPPER_BOUND",
                 "candidatePaths": 1,
                 "limitAtoms": limit.to_string(),
@@ -343,9 +366,9 @@ async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
                 .unwrap(),
         )
         .unwrap();
-        let numerator = reserve_in * output * 10_000;
-        let required = numerator / ((reserve_out - output) * 9_975) + 1;
-        let limit = numerator.div_ceil((reserve_out - output) * 9_975);
+        let numerator = reserve_in * output * denominator;
+        let required = numerator / ((reserve_out - output) * fee_factor) + 1;
+        let limit = numerator.div_ceil((reserve_out - output) * fee_factor);
         assert_eq!(quote["estimateOnly"], true);
         assert_eq!(quote["requiredSellAmount"], required.to_string());
         let scope = &quote["quality"]["retainedAllocationScope"];
@@ -365,7 +388,7 @@ async fn pancake_v2_estimates_publish_both_amount_bounds_in_both_directions() {
         assert_eq!(
             quote["quality"]["objectiveBound"],
             json!({
-                "scope": "RETAINED_STANDARD_UNISWAP_V2_AND_PANCAKE_V2_PATHS_AT_SNAPSHOT",
+                "scope": bound_scope,
                 "objective": "REQUIRED_INPUT_LOWER_BOUND",
                 "candidatePaths": 1,
                 "limitAtoms": limit.to_string(),

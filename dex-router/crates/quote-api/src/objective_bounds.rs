@@ -237,7 +237,10 @@ pub(super) fn evaluate<'a>(
     };
     let retained_pool_state_hash = if paths.len() <= 16
         && paths.iter().flat_map(|path| path.iter()).all(|edge| {
-            matches!(edge.protocol.as_str(), "uniswap-v2" | "pancake-v2" | "sushiswap-v2")
+            matches!(
+                edge.protocol.as_str(),
+                "uniswap-v2" | "pancake-v1" | "pancake-v2" | "sushiswap-v2"
+            )
         })
     {
         let ids: std::collections::BTreeSet<_> = paths

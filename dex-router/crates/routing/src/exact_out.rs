@@ -16,7 +16,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V60";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V61";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -109,7 +109,7 @@ pub fn mixed_estimate_protocol(chain: &str, protocol: &str) -> bool {
             | ("evm:137", xone_domain::trident::PROFILE)
             | (
                 "evm:56",
-                "pancake-v2" | "pancake-v3"
+                "pancake-v1" | "pancake-v2" | "pancake-v3"
                     | xone_domain::pancake_bsc_lm::PROFILE
                     | xone_domain::pancake_lm::PROFILE
             )
@@ -161,8 +161,10 @@ fn balancer_static_estimate(protocol: &str) -> bool {
 }
 
 pub fn estimate_only_protocol(protocol: &str) -> bool {
-    matches!(protocol, "uniswap-v2" | "sushiswap-v2" | "pancake-v2" | "aerodrome-slipstream")
-        || xone_protocol_math::aerodrome::supports_exact_out(protocol)
+    matches!(
+        protocol,
+        "uniswap-v2" | "sushiswap-v2" | "pancake-v1" | "pancake-v2" | "aerodrome-slipstream"
+    ) || xone_protocol_math::aerodrome::supports_exact_out(protocol)
 }
 
 pub fn curve_meta_underlying_edge(edge: &Edge) -> bool {
