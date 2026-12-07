@@ -33,12 +33,17 @@ impl Shared {
 }
 enum Operation {
     Capture(RawFrame),
+    Read(u64),
     Checkpoint(WalCursor),
     Committed(crate::owner_scope::CommittedWal),
 }
 enum Command {
     Capture {
         frame: RawFrame,
+        reply: oneshot::Sender<Result<CapturedFrame>>,
+    },
+    Read {
+        sequence: u64,
         reply: oneshot::Sender<Result<CapturedFrame>>,
     },
     Checkpoint {
@@ -72,6 +77,7 @@ impl StreamWalWriter {
                     let cursor = wal.capture(frame)?;
                     wal.read(cursor.sequence).map(Some)
                 }
+                Operation::Read(sequence) => wal.read(sequence).map(Some),
                 Operation::Committed(proof) => {
                     wal.commit_checkpoint(&proof)?;
                     Ok(None)
@@ -132,6 +138,7 @@ impl StreamWalWriter {
         Self::start(
             move |operation| match operation {
                 Operation::Capture(frame) => capture(frame).map(Some),
+                Operation::Read(_) => Err(err("STREAM_WAL_RECORDED_FRAME_REQUIRED")),
                 Operation::Checkpoint(_) | Operation::Committed(_) => Ok(None),
             },
             write_timeout_ms,
@@ -144,6 +151,12 @@ impl StreamWalWriter {
 
     pub async fn capture(&self, frame: RawFrame) -> Result<CapturedFrame> {
         self.reserve()?.capture(frame).await
+    }
+
+    /// Read a receipt captured ahead of assembly. This neither appends a new
+    /// frame nor advances the owner checkpoint.
+    pub(crate) async fn read_captured(&self, sequence: u64) -> Result<CapturedFrame> {
+        self.reserve()?.receipt(|reply| Command::Read { sequence, reply }).await
     }
 
     /// Called only AFTER the owner prepared journal has committed. Uses the same
@@ -256,7 +269,14 @@ impl CaptureReservation<'_> {
         }
     }
 
-    pub(crate) async fn capture(mut self, frame: RawFrame) -> Result<CapturedFrame> {
+    pub(crate) async fn capture(self, frame: RawFrame) -> Result<CapturedFrame> {
+        self.receipt(|reply| Command::Capture { frame, reply }).await
+    }
+
+    async fn receipt(
+        mut self,
+        command: impl FnOnce(oneshot::Sender<Result<CapturedFrame>>) -> Command,
+    ) -> Result<CapturedFrame> {
         if self.writer.is_sealed() {
             return Err(err("STREAM_WAL_WRITER_SEALED"));
         }
@@ -264,7 +284,7 @@ impl CaptureReservation<'_> {
         let (reply, receiver) = oneshot::channel();
         self.writer
             .sender
-            .try_send(Command::Capture { frame, reply })
+            .try_send(command(reply))
             .map_err(|_| err("STREAM_WAL_WRITER_STOPPED"))?;
         let record = wait_capture_result(deadline, receiver, self.cancelled()).await?;
         // timeout polls its inner future first. If scheduling resumes with both
@@ -330,8 +350,9 @@ fn run_worker(
     shared: &Shared,
 ) {
     while let Some(command) = receiver.blocking_recv() {
-        let (frame, reply) = match command {
-            Command::Capture { frame, reply } => (frame, reply),
+        let (operation, reply) = match command {
+            Command::Capture { frame, reply } => (Operation::Capture(frame), reply),
+            Command::Read { sequence, reply } => (Operation::Read(sequence), reply),
             Command::Committed { proof, reply } => {
                 if shared.is_sealed() {
                     let _ = reply.send(Err(err("STREAM_WAL_WRITER_SEALED")));
@@ -366,7 +387,7 @@ fn run_worker(
             let _ = reply.send(Err(err("STREAM_WAL_WRITER_SEALED")));
             return;
         }
-        match capture(Operation::Capture(frame))
+        match capture(operation)
             .and_then(|r| r.ok_or_else(|| err("STREAM_WAL_WRITER_STOPPED")))
         {
             Err(error) => {

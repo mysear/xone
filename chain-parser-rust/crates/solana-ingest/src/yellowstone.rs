@@ -355,15 +355,25 @@ impl Subscription {
     /// callers must invalidate readiness and establish a fresh source session.
     pub async fn capture_next(&mut self, writer: &StreamWalWriter) -> Result<CapturedFrame> {
         let reservation = writer.reserve()?;
-        let idle_deadline = tokio::time::Instant::now() + self.idle;
-        let raw = tokio::select! {
+        let frame = tokio::select! {
             biased;
             _ = reservation.cancelled() => return Err(err("STREAM_WAL_WRITER_SEALED")),
-            result = tokio::time::timeout_at(idle_deadline, self.stream.message()) => result
-                .map_err(|_| err("YELLOWSTONE_IDLE_DEADLINE"))?
-                .map_err(|_| err("YELLOWSTONE_STREAM"))?
-                .ok_or_else(|| err("YELLOWSTONE_DISCONNECTED"))?,
+            result = self.receive_raw_frame() => result?,
         };
+        reservation.capture(frame).await
+    }
+
+    /// Probes for a frame while an already durable receipt awaits its proof.
+    /// Tonic keeps pending decode state in the stream. Cancellation while
+    /// waiting leaves the sequence unchanged. The owner must persist a
+    /// returned frame before receiving or projecting anything else.
+    pub(crate) async fn receive_raw_frame(&mut self) -> Result<RawFrame> {
+        let idle_deadline = tokio::time::Instant::now() + self.idle;
+        let raw = tokio::time::timeout_at(idle_deadline, self.stream.message())
+            .await
+            .map_err(|_| err("YELLOWSTONE_IDLE_DEADLINE"))?
+            .map_err(|_| err("YELLOWSTONE_STREAM"))?
+            .ok_or_else(|| err("YELLOWSTONE_DISCONNECTED"))?;
         // timeout polls its inner future first. A late ready frame must still
         // fail the original receive deadline before sequence or WAL admission.
         if tokio::time::Instant::now() >= idle_deadline {
@@ -376,12 +386,11 @@ impl Subscription {
             .sequence
             .checked_add(1)
             .ok_or_else(|| err("YELLOWSTONE_SEQUENCE_OVERFLOW"))?;
-        let frame = RawFrame {
+        Ok(RawFrame {
             source: self.source.clone(),
             sequence: self.sequence,
             receive_timestamp_ms: xone_observability::now_ms(),
             protobuf: raw,
-        };
-        reservation.capture(frame).await
+        })
     }
 }

@@ -2514,6 +2514,20 @@ fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
         entries,
     })
 }
+/// Check control messages while account/transaction projection is stalled.
+/// Inspect only the outer envelope of a buffered block, and apply the ordinary
+/// strict projector before using a ping or a finalized slot as a signal.
+pub(crate) fn buffered_control_event(
+    record: &CapturedFrame,
+    limits: StreamLimits,
+) -> Result<Option<YellowstoneEvent>> {
+    let header = fields(&record.frame.protobuf, limits)?;
+    if header.0.iter().any(|(tag, _)| matches!(*tag, 3 | 6)) {
+        return project_yellowstone(record, limits).map(Some);
+    }
+    Ok(None)
+}
+
 /// Decode the pinned Yellowstone interface AFTER exact raw reception is durable.
 /// A bounded wire reader checks list sizes before allocating projected messages,
 /// preserves transaction/meta submessage bytes, rejects ambiguous oneofs and

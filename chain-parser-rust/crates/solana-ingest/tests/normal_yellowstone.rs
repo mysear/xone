@@ -1696,10 +1696,13 @@ async fn live_owner_keeps_the_durable_frame_while_a_native_manifest_is_late() {
     let chain = "solana:localnet";
     for (slot, prior_cursor) in [(100, 0), (101, 2)] {
         h.send_block(&c, slot, true).await;
-        wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
+        wait(&parser, |s| {
+            s.phase == "AWAITING_NATIVE_MANIFEST" && s.buffered_frames == 1
+        })
+        .await;
         let pending = parser.stream_status(chain).unwrap();
         assert_eq!(pending.session_id, c.session);
-        assert_eq!(pending.captured_cursor, prior_cursor + 1);
+        assert_eq!(pending.captured_cursor, prior_cursor + 2);
         assert_eq!(pending.committed_cursor, prior_cursor);
         assert!(!baseline(&url).await.status().is_success());
 
@@ -1728,6 +1731,49 @@ async fn live_owner_keeps_the_durable_frame_while_a_native_manifest_is_late() {
         "STREAM_NATIVE_MANIFEST_TIMEOUT"
     );
     assert!(!baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_buffered_finalized_boundary_keeps_the_intermediate_bank_unpublished() {
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.connect_timeout_ms = 2_000;
+    cfg.idle_timeout_ms = 2_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+
+    h.send_block(&c, 101, true).await;
+    wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
+    h.send_block(&c, 102, true).await;
+    wait(&parser, |s| s.captured_cursor == 6 && s.buffered_frames == 3).await;
+    assert!(!baseline(&url).await.status().is_success());
+
+    h.save_manifest(&h.manifest(&c, 101));
+    wait(&parser, |s| {
+        s.received_bank_slot == Some(102)
+            && s.complete_bank_slot == Some(101)
+            && s.phase == "AWAITING_NATIVE_MANIFEST"
+    })
+    .await;
+    let pending = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(pending.published_bank_slot, Some(100));
+    assert_eq!(pending.committed_cursor, 2);
+    assert!(!baseline(&url).await.status().is_success());
+
+    h.save_manifest(&h.manifest(&c, 102));
+    wait(&parser, |s| s.phase == "LIVE" && s.committed_cursor == 6).await;
+    let current = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(current.session_id, c.session);
+    assert_eq!(current.buffered_frames, 0);
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 102);
     parser.close().await;
     http.close().await;
 }

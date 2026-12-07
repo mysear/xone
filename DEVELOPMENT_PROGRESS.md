@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana Yellowstone 等待原生 Bank 清单时继续在当前会话有界写入 WAL。收到的帧先落盘，组块端逐游标读回。更高的已缓冲 finalized 边界会阻止中间 Bank 恢复报价。HEAD_FIRST 可用同会话较高 Bank 的已验证清单建立基线，较旧原始帧留作历史证据。选择了保留回放的会话仍逐个验证父 Bank 转换。状态接口报告 `buffered_frames`，新增迟到清单和更高边界回归，功能测试与主网联验待统一执行。 [Solana 运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
 - 新增 `MixedV2V3Swap`，为标准 ERC-20 的 Uniswap 完整 V2 和原版 V3 提供 ExactIn、ExactOut 混合路径及有序拆单。ExactOut 由后一池请求前一池的准确到账量，整单付款受上限约束，跨腿复用池按执行顺序更新。Router 对执行器、两工厂、代币和池代码作绑定，并逐腿核对实际交易日志、中间币守恒及钱包结算。报价、独立节点复核和构建已共用该入口，策略更新为 `/131`。Solidity 和 Rust 编译检查通过。真实部署和功能联验待统一执行。 [执行合约](dex-router/evm/MixedV2V3Swap.sol) · [V2 Pair](https://github.com/Uniswap/v2-core/blob/master/contracts/UniswapV2Pair.sol) · [V3 Swap 接口](https://github.com/Uniswap/v3-core/blob/main/contracts/interfaces/pool/IUniswapV3PoolActions.sol)
 
 - 原版 Uniswap V3 SwapRouter 的 ExactIn 和 ExactOut 已接入同工厂原子拆单。每腿最多八跳、整笔最多八腿，允许不同腿按顺序复用物理池。整单滑点额度按整数累计份额分给各腿。Worker 核对各腿的池日志、接收方、收付与 ABI 返回值，再对账钱包和费用。单路与拆单可进入同块候选费用排序。验证报价和构建结果公开各腿限额。本轮报价策略更新为 `/130`，计划及仿真证据更新至 V3 执行模型第 2 版。跨协议独立执行及功能联验仍待补齐。 [绑定实现](dex-router/crates/execution-plan/src/v3_swap.rs) · [原版 Multicall](https://github.com/Uniswap/v3-periphery/blob/main/contracts/base/Multicall.sol)

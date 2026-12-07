@@ -19,6 +19,7 @@ pub struct StreamStatus {
     pub session_id: String,
     pub wal_generation: u64,
     pub captured_cursor: u64,
+    pub buffered_frames: u64,
     pub committed_cursor: u64,
     pub source_sequence: u64,
     pub replay_records: u64,
@@ -515,6 +516,7 @@ impl Parser {
             s.session_id = session_id.clone();
             s.wal_generation = generation;
             s.captured_cursor = wal.len();
+            s.buffered_frames = 0;
             s.committed_cursor = recovered.sequence;
             s.source_sequence = 0;
             s.replay_records = replay_records;
@@ -575,18 +577,29 @@ impl Parser {
             let mut replay_sufficient = false;
             let mut initial_parent = None;
             let mut finalized_block_deadline = None;
+            // Only cursors are held here. The exact buffered frames already
+            // belong to this source session in the same bounded WAL.
+            let mut buffered = 0..0u64;
+            let mut buffered_finalized: Option<BankId> = None;
+            let max_buffered = cfg.max_replay_records.min(cfg.max_stream_updates) as u64;
             let bank_progress_window = Duration::from_millis(cfg.idle_timeout_ms.max(cfg.connect_timeout_ms));
             let mut bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
             let has_failover = !cfg.failover_sources.is_empty();
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
+            'receive_session: loop {
                 if *stop.borrow() {
                     return Ok(());
                 }
                 native_request.refresh()?;
+                let buffered_sequence = buffered.next();
                 let record = {
-                    let capture = subscription.capture_next(&writer);
+                    let capture = async {
+                        match buffered_sequence {
+                            Some(sequence) => writer.read_captured(sequence).await,
+                            None => subscription.capture_next(&writer).await,
+                        }
+                    };
                     tokio::pin!(capture);
                     let (deadline, reason) = stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover);
                     loop {
@@ -599,14 +612,26 @@ impl Parser {
                         }
                     }
                 };
-                retained_estimate=retained_estimate.saturating_add(record.frame.protobuf.len() as u64+4096);
+                if let Some(sequence) = buffered_sequence {
+                    if record.cursor.sequence != sequence || record.wal_generation != generation
+                        || record.frame.source.session_id != session_id
+                        || record.frame.source.source_id != source.source_id
+                    {
+                        return Err(err("STREAM_BUFFERED_FRAME_IDENTITY"));
+                    }
+                } else {
+                    retained_estimate = retained_estimate.saturating_add(record.frame.protobuf.len() as u64 + 4096);
+                }
                 self.stream_update(&chain.key, |s| {
-                    s.captured_cursor = record.cursor.sequence;
-                    s.source_sequence = record.frame.sequence;
+                    s.captured_cursor = s.captured_cursor.max(record.cursor.sequence);
+                    s.source_sequence = s.source_sequence.max(record.frame.sequence);
+                    s.buffered_frames = buffered.end - buffered.start;
                 });
                 // The only projector input comes from a durable live ACK.
                 let event = project_yellowstone(&record, limits)?;
-                subscription.respond_to_ping(&record)?;
+                if buffered_sequence.is_none() {
+                    subscription.respond_to_ping(&record)?;
+                }
                 if AdmittedCatalog::load(&catalog_path, chain, cfg)?.identity()? != identity {
                     return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
                 }
@@ -653,7 +678,7 @@ impl Parser {
                         };
                         let manifest_deadline = tokio::time::Instant::now()
                             + Duration::from_millis(manifest_budget);
-                        let (proof_deadline, proof_timeout) = match stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover) {
+                        let (mut proof_deadline, mut proof_timeout) = match stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover) {
                             (deadline, reason) if deadline <= manifest_deadline => (deadline, reason),
                             _ => (manifest_deadline, manifest_timeout),
                         };
@@ -672,6 +697,38 @@ impl Parser {
                             if let Some(proof) = proof {
                                 break proof;
                             }
+                            // HEAD_FIRST may qualify a newer finalized Bank as
+                            // the initial anchor. Retained replay and an active
+                            // assembler still require every parent transition.
+                            if let Some(later) = buffered_finalized.as_ref()
+                                .filter(|later| assembler.is_none() && from.is_none() && later.slot > bank.slot)
+                            {
+                                let later_path = self.config.resolve(&source.manifest_directory).join(
+                                    format!("{}-{}-{}.json", session_id, later.slot, later.bank_id),
+                                );
+                                match BankManifest::load(
+                                    &later_path, cfg, &target, &catalog, &record.frame.source, later,
+                                ) {
+                                    Ok(later_proof) => {
+                                        require_fresh(self, later_proof.manifest.timestamp_ms)?;
+                                        for sequence in buffered.clone() {
+                                            let queued = tokio::select! {
+                                                biased;
+                                                _ = stop.changed() => return Ok(()),
+                                                _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
+                                                result = writer.read_captured(sequence) => result?,
+                                            };
+                                            if project_yellowstone(&queued, limits)?.bank() == Some(later) {
+                                                buffered.start = sequence;
+                                                continue 'receive_session;
+                                            }
+                                        }
+                                        return Err(err("STREAM_BUFFERED_FRAME_IDENTITY"));
+                                    }
+                                    Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
                             // Keep the same durable frame. A native manifest can arrive
                             // after either a live finalized frame or a replayed one.
                             if !awaiting {
@@ -686,11 +743,64 @@ impl Parser {
                                 awaiting = true;
                             }
                             native_request.refresh()?;
-                            tokio::select! {
+                            let can_buffer = buffered.end - buffered.start < max_buffered
+                                && record.cursor.sequence.max(buffered.end.saturating_sub(1)) < wal_limits.max_records as u64
+                                && retained_estimate.saturating_add(cfg.max_frame_bytes as u64 + 4096)
+                                    <= max_capture_bytes.min(wal_limits.max_total_bytes as u64);
+                            let raw = tokio::select! {
                                 biased;
                                 _ = stop.changed() => return Ok(()),
                                 _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
-                                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                                _ = tokio::time::sleep(Duration::from_millis(20)) => None,
+                                result = subscription.receive_raw_frame(), if can_buffer => match result {
+                                    Ok(raw) => Some(raw),
+                                    Err(error) if error.0 == "YELLOWSTONE_IDLE_DEADLINE" => None,
+                                    Err(error) => return Err(error),
+                                },
+                            };
+                            if let Some(raw) = raw {
+                                // Submit the already received bytes before
+                                // observing cancellation or the proof deadline.
+                                let captured = tokio::select! {
+                                    biased;
+                                    result = writer.capture(raw) => result?,
+                                    _ = stop.changed() => return Ok(()),
+                                    _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
+                                };
+                                if tokio::time::Instant::now() >= proof_deadline {
+                                    return Err(err(proof_timeout));
+                                }
+                                let sequence = captured.cursor.sequence;
+                                if buffered.is_empty() {
+                                    buffered.start = sequence;
+                                } else if sequence != buffered.end {
+                                    return Err(err("STREAM_BUFFERED_FRAME_SEQUENCE"));
+                                }
+                                buffered.end = sequence.checked_add(1).ok_or_else(|| err("STREAM_BUFFERED_FRAME_SEQUENCE"))?;
+                                retained_estimate = retained_estimate.saturating_add(captured.frame.protobuf.len() as u64 + 4096);
+                                self.stream_update(&chain.key, |s| {
+                                    s.captured_cursor = sequence;
+                                    s.source_sequence = captured.frame.sequence;
+                                    s.buffered_frames = buffered.end - buffered.start;
+                                });
+                                match buffered_control_event(&captured, limits)? {
+                                    Some(YellowstoneEvent::Heartbeat) => subscription.respond_to_ping(&captured)?,
+                                    Some(YellowstoneEvent::Slot(slot)) if slot.status == SlotStatus::Finalized => {
+                                        if slot.bank.slot > bank.slot {
+                                            let boundary = *finalized_block_deadline.get_or_insert_with(|| {
+                                                tokio::time::Instant::now() + Duration::from_millis(cfg.idle_timeout_ms)
+                                            });
+                                            if boundary < proof_deadline {
+                                                proof_deadline = boundary;
+                                                proof_timeout = "STREAM_FINALIZED_BLOCK_DEADLINE";
+                                            }
+                                        }
+                                        if buffered_finalized.as_ref().is_none_or(|prior| prior.slot < slot.bank.slot) {
+                                            buffered_finalized = Some(slot.bank);
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
                         };
                         if proofs
@@ -781,7 +891,7 @@ impl Parser {
                     captured_manifest_bytes += captured_bytes;
                     // A complete intermediate bank cannot reopen owner scope
                     // or reset its deadline while a higher boundary lacks evidence.
-                    if !a.ready() {
+                    if !a.ready() || buffered_finalized.as_ref().is_some_and(|bank| bank.slot > committed.bank.slot) {
                         intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
                             filename,
                             blockhash: committed.blockhash,
@@ -950,7 +1060,7 @@ impl Parser {
                     bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
                     let publish_timestamp_ms = now_ms();
                     let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
-                    let should_rotate = proofs.is_empty()
+                    let should_rotate = buffered.is_empty() && proofs.is_empty()
                         && crate::wal_segments::rotation_needed(
                             cfg, record.cursor.sequence, &native_refs, retained_estimate, catalog_bytes,
                         )?;
@@ -985,7 +1095,10 @@ impl Parser {
         }.await;
         // Seal live visibility before any bounded drain wait: an unacknowledged
         // write may still finish durably, but can no longer sustain online scope.
-        self.stream_update(&chain.key, |s| s.phase = "DRAIN_AND_MARK_UNCERTAIN".into());
+        self.stream_update(&chain.key, |s| {
+            s.phase = "DRAIN_AND_MARK_UNCERTAIN".into();
+            s.buffered_frames = 0;
+        });
         // Never open a replacement while the previous worker still owns RocksDB.
         writer.close().await?;
         self.ingest_refs[&chain.key]

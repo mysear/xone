@@ -29,7 +29,18 @@ banks can be re-attested for a new receipt session. The producer bank/byte windo
 must cover validator finality lag and receiver buffering. A durable finalized
 frame can arrive ahead of its native manifest during startup, steady-state
 ingestion or replay. The Parser holds the exact frame and suspends any published
-scope while waiting for the matching manifest in the same session. Live waits
+scope while waiting for the matching manifest in the same session. It can keep
+appending subsequent frames to the WAL up to the configured byte and record
+budgets. Only their cursors are retained by the wait loop. The parser reads
+them back in order after the required proof is available. Buffered frames can
+answer validated pings and advertise a newer finalized boundary, but remain
+ineligible for assembly until their turn. A newer finalized boundary withholds
+publication of intermediate Banks.
+
+During HEAD_FIRST startup, a newer buffered finalized Bank with a matching
+native manifest can supply the initial anchor. Earlier unqualified frames remain
+in the WAL and their slots remain eligible for historical repair. An admitted
+replay still needs every intervening parent transition. Live waits
 use the smaller of the connection and idle timeouts, and any earlier finalized
 boundary deadline takes precedence. An expired wait requires a new session.
 Proof identity, signature and authority read failures stop the attempt.
@@ -71,7 +82,9 @@ slot and blockhash against the last published Bank before using replay to close
 the gap. If replay cannot establish continuity, the parser can obtain a fresh
 finalized baseline and record the uncovered slots as a history gap. The stream
 status reports the current `source_id` and `source_switches`. Within each
-session `received_bank_slot` tracks durable frames and `complete_bank_slot`
+session `captured_cursor` tracks durable frames and `buffered_frames` reports
+receipts waiting to enter projection. `received_bank_slot` tracks the Bank
+identities encountered in ordered projection and `complete_bank_slot`
 tracks assembly that passed the finalized proof barrier. `published_bank_slot`
 advances after the owner commit and WAL checkpoint. `source_to_receive_ms`
 and `receive_to_publish_ms` describe the most recently published Bank, measured
