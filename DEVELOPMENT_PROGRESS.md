@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 原生 EVM 解析在回执集完整时，逐池核对没有 Sync 的原版 V2 池仍保留父块储备、储备时间戳和累计价格。普通追块、并行暂存提交、重组分支、在线修复及离线重建均使用相邻父状态。允许 ERC-20 直接入账改变实际余额，兼容原暂存和 journal 格式。新增无 Sync 状态变更、其他池 Sync 和直接入账回归，功能测试待统一执行。 [连续性校验](chain-parser-go/internal/chain/evm/v2_complete_receipts.go)
+
 - ExactIn 与 ExactOut 的候选搜索先比较独立池的均分方案，再在每对路线的可成交整数区间复算四分位与两端。浅池只在较小分片上改善整单时，也可保留拆单候选。沿用原路径、比较、时限及遍历上限，整单仍走优化器复算并核对 ExactOut 输入上限。新增不等量拆单双模式回归，报价策略更新为 `/172`，功能测试待统一执行。 [双向候选复算](dex-router/crates/routing/src/lib.rs)
 
 - Go 离线重建的签名 Ethereum 窗口和编号 EVM 窗口均读取完整区块事实，复用在线暂存格式计算摘要。编号窗口用经独立回执证据核验的历史事实重建线上发布批次，核对 Swap、Sync、Mint、Burn 及集中流动性事件。旧暂存记录没有流动性事件时沿用原字节格式。新增摘要与缺失或变更 Sync 的回归，功能测试待统一执行。 [编号重建](chain-parser-go/cmd/replay-beacon-window/provider_window.go) · [签名窗口重建](chain-parser-go/cmd/replay-beacon-window/main.go)

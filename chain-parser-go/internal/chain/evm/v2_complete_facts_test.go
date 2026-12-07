@@ -11,6 +11,43 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+func TestNativeV2QuietTransitionBindsPersistedStatePerPair(t *testing.T) {
+	chain := config.Chain{Key: "evm:1", BlockIntegrity: ChainNativeCommitmentsV2}
+	pool := func(id string) domain.Pool {
+		return domain.Pool{PoolID: id, Protocol: domain.V2CompleteProtocol, Reserve0: "100", Reserve1: "200",
+			V2: &domain.V2State{Swap: &domain.V2SwapState{RawBalance0: "100", RawBalance1: "200",
+				BlockTimestampLast: 10, Price0CumulativeLast: "30", Price1CumulativeLast: "40"}}}
+	}
+	parent := []domain.Pool{pool("pair"), pool("other")}
+	for _, tc := range []struct {
+		name   string
+		change func(*domain.Pool)
+		want   string
+	}{
+		{"donation and bank progress", func(p *domain.Pool) {
+			p.V2.Swap.RawBalance0 = "111"
+			p.V2.Swap.BankBlockNumber++
+		}, ""},
+		{"reserve", func(p *domain.Pool) { p.Reserve0 = "111" }, "V2_COMPLETE_RESERVES_CHANGED_WITHOUT_SYNC"},
+		{"reserve timestamp", func(p *domain.Pool) { p.V2.Swap.BlockTimestampLast++ }, "V2_COMPLETE_CLOCK_CHANGED_WITHOUT_SYNC"},
+		{"price accumulator", func(p *domain.Pool) { p.V2.Swap.Price1CumulativeLast = "41" }, "V2_COMPLETE_CLOCK_CHANGED_WITHOUT_SYNC"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := []domain.Pool{pool("pair"), pool("other"), pool("new")}
+			tc.change(&child[0])
+			facts := domain.FactBlock{Liquidity: []domain.LiquidityFact{{Kind: "SYNC", PoolID: "other"}}}
+			err := VerifyNativeV2QuietTransition(chain, parent, child, facts)
+			if (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || err.Error() != tc.want)) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			facts.Liquidity = append(facts.Liquidity, domain.LiquidityFact{Kind: "SYNC", PoolID: "pair"})
+			if err = VerifyNativeV2QuietTransition(chain, parent, child, facts); err != nil {
+				t.Fatalf("Sync-covered transition belongs to the positive event validator: %v", err)
+			}
+		})
+	}
+}
+
 func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 	raw, e := os.ReadFile("../../../test/contracts/v2-complete.json")
 	if e != nil {

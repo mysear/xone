@@ -145,6 +145,10 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				if !data.Block.Extends(actual.Reference.Block) {
 					return errors.New("INGEST_BLOCK_CONTINUITY")
 				}
+				facts := data.Facts()
+				if e := evm.VerifyNativeV2QuietTransition(ch, actual.Pools, data.Pools, facts); e != nil {
+					return e
+				}
 				next := current
 				next.Reference.Block = data.Block
 				next.Reference.JournalSeq++
@@ -154,7 +158,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 					return e
 				}
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{data.Facts()}, nil)}
+					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
 				if s.rawMaintenance != nil {
 					if e := s.rawMaintenance.PublishStaged(ctx, unit, selection); e != nil {
 						return e

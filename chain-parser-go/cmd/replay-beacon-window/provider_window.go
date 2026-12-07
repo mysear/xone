@@ -140,6 +140,11 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 		if parlia != nil && !parlia.CoversFinalized(block.Number, common.HexToHash(block.Hash)) {
 			return nil, fmt.Errorf("REPLAY_PARLIA_BLOCK_HASH at %d", block.Number)
 		}
+		if chain.Key != "evm:43114" {
+			if err := evm.VerifyNativeV2QuietTransition(chain, current.Pools, pools, decoded); err != nil {
+				return nil, fmt.Errorf("decode %d: %w", height, err)
+			}
+		}
 		previous := current.Reference.Block
 		after := current.Reference.JournalSeq
 		current.Reference.Block = block

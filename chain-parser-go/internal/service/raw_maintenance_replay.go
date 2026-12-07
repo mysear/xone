@@ -342,8 +342,14 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 		if e := gate(); e != nil {
 			return ingest.CommitReceipt{}, e
 		}
+		facts := domain.FactBlock{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps, Liquidity: result.Liquidity}
+		if i.Spec.Namespace == ingest.NamespaceOnline {
+			if e := evm.VerifyNativeV2QuietTransition(chain, current.Pools, result.Snapshot.Pools, facts); e != nil {
+				return ingest.CommitReceipt{}, e
+			}
+		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: result.Snapshot,
-			NormalizedFacts: evm.SwapJournalFacts(chain, result.Snapshot.Pools, []domain.FactBlock{{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps, Liquidity: result.Liquidity}}, nil)}
+			NormalizedFacts: evm.SwapJournalFacts(chain, result.Snapshot.Pools, []domain.FactBlock{facts}, nil)}
 		kind := "BLOCK_COMMIT"
 		commitID, e := unit.CanonicalHash()
 		if i.Spec.Namespace == ingest.NamespaceHistory {

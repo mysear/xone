@@ -109,6 +109,7 @@ func replay(ctx context.Context, cfg *config.Snapshot, base, last uint64) (*wind
 		expected[h-1] = ref.ParentHash
 	}
 	var rows []observation
+	var previous []domain.Pool
 	for h := base; ; h++ {
 		block, pools, facts, err := adapter.ReadCompleteFacts(ctx, fmt.Sprintf("0x%x", h))
 		if err != nil {
@@ -117,11 +118,15 @@ func replay(ctx context.Context, cfg *config.Snapshot, base, last uint64) (*wind
 		if block.Number != h || block.Hash != expected[h] {
 			return nil, errors.New("REPLAY_BLOCK")
 		}
+		if err := evm.VerifyNativeV2QuietTransition(chain, previous, pools, facts); err != nil {
+			return nil, fmt.Errorf("decode %d: %w", h, err)
+		}
 		digest, err := stagedDigest(pools, facts)
 		if err != nil {
 			return nil, err
 		}
 		rows = append(rows, observation{block, digest})
+		previous = pools
 		if h == last {
 			break
 		}

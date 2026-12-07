@@ -841,6 +841,9 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if expected, pinned := tail[h]; pinned && block != expected {
 			return recoverRead(errObservedHeadChanged)
 		}
+		if e := evm.VerifyNativeV2QuietTransition(ch, current.Pools, pools, facts); e != nil {
+			return recoverRead(e)
+		}
 		next := current
 		next.Reference.Block = block
 		next.Reference.JournalSeq++

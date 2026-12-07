@@ -13,6 +13,46 @@ import (
 
 type pairReserves [2]*big.Int
 
+// VerifyNativeV2QuietTransition checks consecutive observations after the
+// native reader has decoded the complete child receipt set. Only Pair._update
+// writes persisted reserves and accumulators, and every _update emits Sync.
+func VerifyNativeV2QuietTransition(chain config.Chain, parent, child []domain.Pool, facts domain.FactBlock) error {
+	if chain.BlockIntegrity != ChainNativeCommitmentsV2 {
+		return nil
+	}
+	previous := make(map[string]*domain.Pool)
+	for i := range parent {
+		pool := &parent[i]
+		if pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil {
+			previous[pool.PoolID] = pool
+		}
+	}
+	if len(previous) == 0 {
+		return nil
+	}
+	for _, event := range facts.Liquidity {
+		if event.Kind == "SYNC" {
+			delete(previous, event.PoolID)
+		}
+	}
+	for _, pool := range child {
+		prior := previous[pool.PoolID]
+		if prior == nil || pool.Protocol != domain.V2CompleteProtocol || pool.V2 == nil || pool.V2.Swap == nil {
+			continue
+		}
+		if prior.Reserve0 != pool.Reserve0 || prior.Reserve1 != pool.Reserve1 {
+			return errors.New("V2_COMPLETE_RESERVES_CHANGED_WITHOUT_SYNC")
+		}
+		// Raw ERC-20 balances and the bank reference can advance independently.
+		before, after := prior.V2.Swap, pool.V2.Swap
+		if before.BlockTimestampLast != after.BlockTimestampLast || before.Price0CumulativeLast != after.Price0CumulativeLast ||
+			before.Price1CumulativeLast != after.Price1CumulativeLast {
+			return errors.New("V2_COMPLETE_CLOCK_CHANGED_WITHOUT_SYNC")
+		}
+	}
+	return nil
+}
+
 const (
 	pairLPTransferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 	pairZeroTopic       = "0x0000000000000000000000000000000000000000000000000000000000000000"
