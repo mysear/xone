@@ -615,6 +615,9 @@ impl Solver<'_, '_, '_> {
     }
 
     fn replay(&mut self, proposals: &[(usize, usize)]) -> Result<Option<Allocation>> {
+        if proposals.len() > 1 && self.has_funded_trident(proposals.iter().map(|&(index, _)| index)) {
+            return Ok(None);
+        }
         if self.evaluations >= self.limits.max_evaluations {
             self.exhausted = true;
             return Ok(None);
@@ -637,6 +640,13 @@ impl Solver<'_, '_, '_> {
             });
         }
         self.evaluate_routes(&routes, used == self.limits.parts)
+    }
+
+    fn has_funded_trident(&self, mut paths: impl Iterator<Item = usize>) -> bool {
+        self.execution.runtime.funds.is_some()
+            && paths.any(|index| {
+                self.paths[index].edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+            })
     }
 
     fn evaluate_routes(
@@ -706,6 +716,10 @@ impl Solver<'_, '_, '_> {
                 break;
             };
             self.check_time()?;
+            if proposal.len() > 1 && self.has_funded_trident(proposal.iter().map(|(index, _)| *index)) {
+                candidates.next();
+                continue;
+            }
             let routes = proposal
                 .iter()
                 .map(|(index, input)| {
