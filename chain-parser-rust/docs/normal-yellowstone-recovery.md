@@ -61,14 +61,22 @@ and read requests and write Bank manifests in the directory configured for their
 own source. A deployment still qualifies the actual provider fault domains.
 
 The parser retries a failing source once before advancing to the next one and
-keeps using a backup while it continues to publish verified Banks. With a
-backup configured, each subscription must commit a Bank within the larger of
-its connection and idle limits. Heartbeats leave that deadline unchanged.
+keeps using a backup while it continues to publish verified Banks. Every
+subscription has a Bank progress deadline based on the larger of its
+connection and idle limits. Heartbeats leave that deadline unchanged. On a
+single source the fixed completion deadline takes over while a finalized
+boundary is pending. When a backup is available, the earlier deadline applies.
 Every retry starts a new session. The parser checks the backup's native parent
 slot and blockhash against the last published Bank before using replay to close
 the gap. If replay cannot establish continuity, the parser can obtain a fresh
 finalized baseline and record the uncovered slots as a history gap. The stream
-status reports the current `source_id` and `source_switches`.
+status reports the current `source_id` and `source_switches`. Within each
+session `received_bank_slot` tracks durable frames and `complete_bank_slot`
+tracks assembly that passed the finalized proof barrier. `published_bank_slot`
+advances after the owner commit and WAL checkpoint. `source_to_receive_ms`
+and `receive_to_publish_ms` describe the most recently published Bank, measured
+from its verified manifest time, first captured Bank frame and completed
+checkpoint. A latency is null if the corresponding clocks are out of order.
 
 ## Finalized HTTP account batching
 

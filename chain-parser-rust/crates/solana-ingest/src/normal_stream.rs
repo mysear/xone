@@ -26,8 +26,18 @@ pub struct StreamStatus {
     pub session_committed: bool,
     pub requested_from_slot: Option<u64>,
     pub replay_first_available_slot: Option<u64>,
+    pub received_bank_slot: Option<u64>,
+    pub complete_bank_slot: Option<u64>,
+    pub published_bank_slot: Option<u64>,
+    pub source_to_receive_ms: Option<u64>,
+    pub receive_to_publish_ms: Option<u64>,
     pub catalog_identity: String,
     pub last_error: String,
+}
+
+struct PendingBank {
+    proof: VerifiedManifest,
+    receive_timestamp_ms: u64,
 }
 /// Stored inside Snapshot.source so the existing prepared Unit, local owner DB,
 /// Kafka JournalUnit and bootstrap all bind the same immutable evidence hashes.
@@ -203,6 +213,8 @@ impl Parser {
             self.stream_update(&chain.key, |s| {
                 s.phase = "CONNECTING".into();
                 s.session_committed = false;
+                s.received_bank_slot = None;
+                s.complete_bank_slot = None;
                 s.source_id = source.source_id.clone();
             });
             let result = self
@@ -478,16 +490,16 @@ impl Parser {
             });
             let mut assembler: Option<StreamAssembler> = None;
             let mut assembly_scope = std::collections::BTreeSet::new();
-            let mut proofs = BTreeMap::<BankId, VerifiedManifest>::new();
+            let mut proofs = BTreeMap::<BankId, PendingBank>::new();
             let mut intermediate_manifests = Vec::<crate::owner_scope::NativeManifestRef>::new();
             let mut published_in_session = false;
             let mut archived_catalog_bytes = None;
             let mut replay_sufficient = false;
             let mut replay_parent = None;
             let mut finalized_block_deadline = None;
-            let bank_progress_window = (!cfg.failover_sources.is_empty())
-                .then(|| Duration::from_millis(cfg.idle_timeout_ms.max(cfg.connect_timeout_ms)));
-            let mut bank_progress_deadline = bank_progress_window.map(|window| tokio::time::Instant::now() + window);
+            let bank_progress_window = Duration::from_millis(cfg.idle_timeout_ms.max(cfg.connect_timeout_ms));
+            let mut bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
+            let has_failover = !cfg.failover_sources.is_empty();
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -498,19 +510,12 @@ impl Parser {
                 let record = {
                     let capture = subscription.capture_next(&writer);
                     tokio::pin!(capture);
-                    let deadline = stream_bank_deadline(finalized_block_deadline, bank_progress_deadline);
+                    let (deadline, reason) = stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover);
                     loop {
                         tokio::select! {
                             biased;
                             _ = stop.changed() => { return Ok(()); }
-                            reason = async {
-                                let (time, reason) = match deadline {
-                                    Some(deadline) => deadline,
-                                    None => std::future::pending().await,
-                                };
-                                tokio::time::sleep_until(time).await;
-                                reason
-                            } => return Err(err(reason)),
+                            _ = tokio::time::sleep_until(deadline) => return Err(err(reason)),
                             _ = refresh.tick() => native_request.refresh()?,
                             result = &mut capture => break result?,
                         }
@@ -545,6 +550,9 @@ impl Parser {
                 }
                 let bank = event.bank().cloned();
                 if let Some(bank) = bank {
+                    self.stream_update(&chain.key, |s| {
+                        s.received_bank_slot = s.received_bank_slot.max(Some(bank.slot));
+                    });
                     if !published_in_session
                         && from.is_some_and(|from| bank.slot.saturating_sub(from) >= cfg.max_replay_slots)
                     {
@@ -567,8 +575,8 @@ impl Parser {
                         };
                         let manifest_deadline = tokio::time::Instant::now()
                             + Duration::from_millis(manifest_budget);
-                        let (proof_deadline, proof_timeout) = match stream_bank_deadline(finalized_block_deadline, bank_progress_deadline) {
-                            Some((deadline, reason)) if deadline <= manifest_deadline => (deadline, reason),
+                        let (proof_deadline, proof_timeout) = match stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover) {
+                            (deadline, reason) if deadline <= manifest_deadline => (deadline, reason),
                             _ => (manifest_deadline, manifest_timeout),
                         };
                         let mut awaiting = false;
@@ -609,7 +617,7 @@ impl Parser {
                         };
                         if proofs
                             .values()
-                            .map(|p| p.retained_bytes)
+                            .map(|pending| pending.proof.retained_bytes)
                             .sum::<usize>()
                             .checked_add(proof.retained_bytes)
                             .is_none_or(|n| n > cfg.max_stream_bytes)
@@ -650,9 +658,12 @@ impl Parser {
                         }
                         a.seal_native_versions(&record.frame.source,std::mem::take(&mut proof.native_writes))?;
                         a.seal_accounts(&record.frame.source, proof.completion.clone())?;
-                        proofs.insert(bank, proof);
+                        proofs.insert(bank, PendingBank {
+                            proof,
+                            receive_timestamp_ms: record.frame.receive_timestamp_ms,
+                        });
                         *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values()
-                            .flat_map(|p|[p.manifest.bank.blockhash.clone(),p.manifest.parent.blockhash.clone()])
+                            .flat_map(|pending|[pending.proof.manifest.bank.blockhash.clone(),pending.proof.manifest.parent.blockhash.clone()])
                             .chain(intermediate_manifests.iter().map(|reference| reference.blockhash.clone()))
                             .collect();
                     }
@@ -661,14 +672,17 @@ impl Parser {
                     continue;
                 };
                 a.admit_captured(&record, event)?;
-                if proofs.values().map(|p|p.retained_bytes).sum::<usize>().checked_add(a.usage().bytes).is_none_or(|n|n>cfg.max_stream_bytes){return Err(err("STREAM_COMBINED_BUFFER_LIMIT"));}
+                if proofs.values().map(|pending|pending.proof.retained_bytes).sum::<usize>().checked_add(a.usage().bytes).is_none_or(|n|n>cfg.max_stream_bytes){return Err(err("STREAM_COMBINED_BUFFER_LIMIT"));}
                 if a.pending_barrier() {
                     self.stream_update(&chain.key, |s| s.phase = "ASSEMBLING_UNCERTAIN".into());
                 }
                 while let Some(committed) = a.commit_next()? {
-                    let proof = proofs
+                    let PendingBank { proof, receive_timestamp_ms } = proofs
                         .remove(&committed.bank)
                         .ok_or_else(|| err("BANK_MANIFEST_REQUIRED"))?;
+                    self.stream_update(&chain.key, |s| {
+                        s.complete_bank_slot = Some(committed.bank.slot);
+                    });
                     let filename = format!(
                         "{}-{}-{}.json",
                         record.frame.source.session_id, committed.bank.slot, committed.bank.bank_id
@@ -814,7 +828,7 @@ impl Parser {
                     };
                     let mut material=material;material.source=snapshot.source.clone();
                     self.commit_snapshot(&target,snapshot.clone(),false,Some(material.clone())).await?;
-                    *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values().flat_map(|p|[p.manifest.bank.blockhash.clone(),p.manifest.parent.blockhash.clone()]).collect();
+                    *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values().flat_map(|pending|[pending.proof.manifest.bank.blockhash.clone(),pending.proof.manifest.parent.blockhash.clone()]).collect();
                     // Checkpoint belongs to the committed owner state. Failed or
                     // ambiguous checkpoints force revocation and a new session.
                     let committed_wal=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.committed_wal()?;
@@ -831,7 +845,8 @@ impl Parser {
                             .insert(chain.key.clone(), material);
                     }
                     published_in_session = true;
-                    bank_progress_deadline = bank_progress_window.map(|window| tokio::time::Instant::now() + window);
+                    bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
+                    let publish_timestamp_ms = now_ms();
                     let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
                     let should_rotate = proofs.is_empty()
                         && crate::wal_segments::rotation_needed(
@@ -845,6 +860,9 @@ impl Parser {
                         s.replay_sufficient = replay_sufficient;
                         s.last_error.clear();
                         s.committed_cursor = committed_wal.cursor.sequence;
+                        s.published_bank_slot = Some(committed_wal.bank.slot);
+                        s.source_to_receive_ms = receive_timestamp_ms.checked_sub(proof.manifest.timestamp_ms);
+                        s.receive_to_publish_ms = publish_timestamp_ms.checked_sub(receive_timestamp_ms);
                         s.catalog_identity = identity.clone();
                     });
                     if should_rotate {
@@ -992,15 +1010,15 @@ fn failover_eligible(code: &str) -> bool {
 
 fn stream_bank_deadline(
     finalized: Option<tokio::time::Instant>,
-    progress: Option<tokio::time::Instant>,
-) -> Option<(tokio::time::Instant, &'static str)> {
-    [
-        finalized.map(|time| (time, "STREAM_FINALIZED_BLOCK_DEADLINE")),
-        progress.map(|time| (time, "STREAM_BANK_PROGRESS_DEADLINE")),
-    ]
-    .into_iter()
-    .flatten()
-    .min_by_key(|(time, _)| *time)
+    progress: tokio::time::Instant,
+    has_failover: bool,
+) -> (tokio::time::Instant, &'static str) {
+    // A single source already has a fixed deadline once a finalized
+    // boundary is pending. With a backup, preserve the earlier switch point.
+    match finalized {
+        Some(time) if !has_failover || time <= progress => (time, "STREAM_FINALIZED_BLOCK_DEADLINE"),
+        _ => (progress, "STREAM_BANK_PROGRESS_DEADLINE"),
+    }
 }
 
 fn replay_extends(previous: Option<&SnapshotRef>, from: u64, parent: Option<&BankAnchor>) -> bool {

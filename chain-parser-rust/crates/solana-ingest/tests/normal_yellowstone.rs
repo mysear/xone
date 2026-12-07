@@ -1392,6 +1392,57 @@ async fn public_geyser_ping_is_durable_before_keepalive_request_and_grants_no_re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_source_heartbeats_cannot_hold_a_stalled_replay_session() {
+    let mut h = Harness::new().await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .max_replay_records = 100;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+
+    let pulse = |connection: Connection| {
+        tokio::spawn(async move {
+            while connection.send.send(Ok(bytes(9, &[8, 1]))).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+    };
+    let first_pulse = pulse(first);
+    let replay = h.connection().await;
+    first_pulse.abort();
+    assert_eq!(replay.request.from_slot, Some(101));
+    let status = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(status.last_error, "STREAM_BANK_PROGRESS_DEADLINE");
+    assert_eq!(status.received_bank_slot, None);
+    assert_eq!(status.complete_bank_slot, None);
+    assert_eq!(status.published_bank_slot, Some(100));
+    assert!(!baseline(&url).await.status().is_success());
+
+    let replay_pulse = pulse(replay);
+    let head = h.connection().await;
+    replay_pulse.abort();
+    assert_eq!(head.request.from_slot, None);
+    assert!(!baseline(&url).await.status().is_success());
+    h.save_manifest(&h.manifest(&head, 102));
+    h.send_block(&head, 102, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(102)).await;
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["history_gaps"][1]["from"], 101);
+    assert_eq!(snapshot["history_gaps"][1]["to"], 101);
+    assert_eq!(snapshot["history_gaps"][1]["reason"], "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN");
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_higher_finalized_incomplete_bank_revokes_previous_scope_until_completion() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
@@ -1409,6 +1460,11 @@ async fn normal_higher_finalized_incomplete_bank_revokes_previous_scope_until_co
         s.captured_cursor >= 3 && s.phase == "ASSEMBLING_UNCERTAIN"
     })
     .await;
+    let status = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(status.received_bank_slot, Some(101));
+    assert_eq!(status.complete_bank_slot, Some(100));
+    assert_eq!(status.published_bank_slot, Some(100));
+    assert!(status.receive_to_publish_ms.is_some());
     assert!(
         !baseline(&url).await.status().is_success(),
         "higher finalized bank without dependencies must suppress previous ready scope"
