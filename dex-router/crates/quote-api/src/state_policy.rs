@@ -63,7 +63,7 @@ impl Api {
 
 pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Value {
     let config = &config.config;
-    json!({
+    let mut limits = json!({
         "maxHops": config.routing.max_hops,
         "maxSplits": config.routing.max_splits,
         "maxCandidates": config.routing.max_candidates,
@@ -106,12 +106,17 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostMaxPlans": config.simulation.solana_candidate_cost_max_plans,
         "evmCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, false),
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
-    })
+    });
+    limits["sharedV2DagIntegerSearch"] = json!({
+        "maxOrderAtoms": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_ATOMS,
+        "maxReplays": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_REPLAYS,
+    });
+    limits
 }
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/134",
+        "version": "quote-search-policy/135",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

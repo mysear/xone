@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use xone_domain::{Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
-pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/4";
+pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/5";
+pub const MAX_INTEGER_FLOW_ATOMS: usize = 32;
+pub const MAX_INTEGER_FLOW_REPLAYS: usize = 64;
 
 struct Arc<'a> {
     from: &'a str,
@@ -258,6 +260,97 @@ fn select_flow(
     preferred_flow(replay(0, &mut changed), adjusted, exact_out)
 }
 
+type FlowPartition<'a> =
+    dyn FnMut(&Amount, &[usize], &BTreeMap<String, Pool>) -> Option<Vec<(usize, BigUint)>> + 'a;
+
+fn optimize_flow(
+    graph: &Graph<'_>,
+    amount: &Amount,
+    funds: Option<Funds<'_>>,
+    can_continue: &impl Fn() -> bool,
+    replay: impl Fn(&mut FlowPartition<'_>) -> Option<SharedFlowQuote>,
+) -> Option<SharedFlowQuote> {
+    let exact_out = funds.is_some();
+    let incumbent = select_flow(
+        |mut budget, changed| {
+            replay(&mut |quantity, arcs, pools| {
+                let mut shares: Vec<_> = graph.partition(quantity, arcs, None).collect();
+                *changed |= graph.refine_branches(
+                    quantity,
+                    &mut shares,
+                    pools,
+                    funds,
+                    &mut budget,
+                    can_continue,
+                );
+                Some(shares)
+            })
+        },
+        exact_out,
+    );
+    let (best, exhaustive) =
+        enumerate_integer_flows(amount, incumbent, exact_out, can_continue, &replay);
+    if exhaustive {
+        return best;
+    }
+    refine_flow(graph, best, exact_out, can_continue, |weights| {
+        replay(&mut |quantity, arcs, _| {
+            Some(graph.partition(quantity, arcs, Some(weights)).collect())
+        })
+    })
+}
+
+// The balances at later decision nodes depend on earlier choices. Replay
+// each decision prefix and enumerate partitions of the actual local amount.
+fn enumerate_integer_flows(
+    amount: &Amount,
+    mut best: Option<SharedFlowQuote>,
+    exact_out: bool,
+    can_continue: &impl Fn() -> bool,
+    replay: impl Fn(&mut FlowPartition<'_>) -> Option<SharedFlowQuote>,
+) -> (Option<SharedFlowQuote>, bool) {
+    if amount.0 > BigUint::from(MAX_INTEGER_FLOW_ATOMS) {
+        return (best, false);
+    }
+    let mut complete = true;
+    let mut pending = vec![Vec::<Vec<BigUint>>::new()];
+    for remaining in (0..MAX_INTEGER_FLOW_REPLAYS).rev() {
+        if !can_continue() {
+            return (best, false);
+        }
+        let Some(prefix) = pending.pop() else {
+            break;
+        };
+        let mut choices = prefix.iter();
+        let mut missing = None;
+        let candidate = replay(&mut |quantity, arcs, _| {
+            if let [arc] = arcs {
+                return Some(vec![(*arc, quantity.0.clone())]);
+            }
+            if let Some(shares) = choices.next() {
+                return Some(arcs.iter().copied().zip(shares.iter().cloned()).collect());
+            }
+            missing = Some((quantity.0.clone(), arcs.len()));
+            None
+        });
+        if let Some((quantity, branches)) = missing {
+            let capacity = remaining.saturating_sub(pending.len());
+            let Some(splits) = split::exhaustive_splits(&quantity, branches, capacity) else {
+                complete = false;
+                continue;
+            };
+            for shares in splits.into_iter().rev() {
+                let mut next = prefix.clone();
+                next.push(shares);
+                pending.push(next);
+            }
+        } else {
+            best = preferred_flow(best, candidate, exact_out);
+        }
+    }
+    (best, complete && pending.is_empty() && can_continue())
+}
+
 // Reprice the entire graph after transferring amounts between incident arcs.
 // Other nodes retain their incumbent proportions as amounts change.
 fn refine_flow(
@@ -381,36 +474,12 @@ pub fn quote_exact_in_with_budget(
     }
     let graph = Graph::new(&paths, &weights)?;
     let state = validated_state(pools, &paths)?;
-    let incumbent = select_flow(
-        |budget, changed| {
-            replay_exact_in(
-                &graph,
-                state.clone(),
-                allocation,
-                budget,
-                changed,
-                None,
-                can_continue,
-            )
-        },
-        false,
-    );
-    refine_flow(
+    optimize_flow(
         &graph,
-        incumbent,
-        false,
+        &allocation.sell_amount,
+        None,
         can_continue,
-        |weights| {
-            replay_exact_in(
-                &graph,
-                state.clone(),
-                allocation,
-                0,
-                &mut false,
-                Some(weights),
-                can_continue,
-            )
-        },
+        |partition| replay_exact_in(&graph, state.clone(), allocation, partition, can_continue),
     )
 }
 
@@ -418,20 +487,14 @@ fn replay_exact_in(
     graph: &Graph<'_>,
     mut state: BTreeMap<String, Pool>,
     allocation: &Allocation,
-    mut budget: usize,
-    changed: &mut bool,
-    weights: Option<&[BigUint]>,
+    partition: &mut FlowPartition<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
     let mut steps = (0..graph.arcs.len()).map(|_| None).collect::<Vec<_>>();
     let mut balances = BTreeMap::from([(graph.sell, allocation.sell_amount.0.clone())]);
     for &token in &graph.order[..graph.order.len() - 1] {
         let input = Amount::checked(balances.remove(token)?).ok()?;
-        let mut shares: Vec<_> = graph
-            .partition(&input, &graph.nodes[token].outgoing, weights)
-            .collect();
-        *changed |=
-            graph.refine_branches(&input, &mut shares, &state, None, &mut budget, can_continue);
+        let shares = partition(&input, &graph.nodes[token].outgoing, &state)?;
         if !can_continue() {
             return None;
         }
@@ -492,38 +555,12 @@ pub fn quote_exact_out_with_budget(
     }
     let graph = Graph::new(&paths, &weights)?;
     let state = validated_state(pools, &paths)?;
-    let incumbent = select_flow(
-        |budget, changed| {
-            replay_exact_out(
-                &graph,
-                state.clone(),
-                allocation,
-                funds,
-                budget,
-                changed,
-                None,
-                can_continue,
-            )
-        },
-        true,
-    );
-    refine_flow(
+    optimize_flow(
         &graph,
-        incumbent,
-        true,
+        &allocation.target_output,
+        Some(funds),
         can_continue,
-        |weights| {
-            replay_exact_out(
-                &graph,
-                state.clone(),
-                allocation,
-                funds,
-                0,
-                &mut false,
-                Some(weights),
-                can_continue,
-            )
-        },
+        |partition| replay_exact_out(&graph, state.clone(), allocation, funds, partition, can_continue),
     )
 }
 
@@ -532,26 +569,14 @@ fn replay_exact_out(
     mut state: BTreeMap<String, Pool>,
     allocation: &ExactOutAllocation,
     funds: Funds<'_>,
-    mut budget: usize,
-    changed: &mut bool,
-    weights: Option<&[BigUint]>,
+    partition: &mut FlowPartition<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
     let mut steps = (0..graph.arcs.len()).map(|_| None).collect::<Vec<_>>();
     let mut demand = BTreeMap::from([(graph.buy, allocation.target_output.0.clone())]);
     for &token in graph.order[1..].iter().rev() {
         let wanted = Amount::checked(demand.remove(token)?).ok()?;
-        let mut shares: Vec<_> = graph
-            .partition(&wanted, &graph.nodes[token].incoming, weights)
-            .collect();
-        *changed |= graph.refine_branches(
-            &wanted,
-            &mut shares,
-            &state,
-            Some(funds),
-            &mut budget,
-            can_continue,
-        );
+        let shares = partition(&wanted, &graph.nodes[token].incoming, &state)?;
         if !can_continue() {
             return None;
         }
@@ -659,6 +684,41 @@ mod tests {
             )
             .unwrap();
             assert_eq!(selected.buy_amount.to_string(), expected.to_string());
+        }
+    }
+
+    #[test]
+    fn integer_flow_search_combines_decisions_with_changing_local_totals() {
+        use num_traits::ToPrimitive;
+        use std::cell::RefCell;
+
+        let amount: Amount = "5".parse().unwrap();
+        for exact_out in [false, true] {
+            let examined = RefCell::new(BTreeSet::new());
+            let (best, complete) = enumerate_integer_flows(&amount, None, exact_out, &|| true, |split| {
+                let state = BTreeMap::new();
+                let first = split(&amount, &[0, 1], &state)?;
+                let first_share = first[0].1.to_u32()?;
+                let local_total = Amount(&first[0].1 + 3u8);
+                let second = split(&local_total, &[2, 3], &state)?;
+                assert_eq!(&second[0].1 + &second[1].1, local_total.0);
+                let second_share = second[0].1.to_u32()?;
+                assert!(examined.borrow_mut().insert((first_share, second_share)));
+                let joint_gain = u8::from(first_share == 3 && second_share == 2);
+                Some(SharedFlowQuote {
+                    sell_amount: if exact_out { Amount((10 - joint_gain).into()) } else { amount.clone() },
+                    buy_amount: if exact_out { amount.clone() } else { Amount((10 + joint_gain).into()) },
+                    steps: Vec::new(),
+                })
+            });
+            assert!(complete);
+            assert_eq!(examined.into_inner().len(), 18);
+            let best = best.unwrap();
+            if exact_out {
+                assert_eq!(best.sell_amount.to_string(), "9");
+            } else {
+                assert_eq!(best.buy_amount.to_string(), "11");
+            }
         }
     }
 }

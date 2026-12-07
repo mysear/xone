@@ -45,6 +45,24 @@ fn integer_splits(amount: &BigUint, parts: usize, branches: usize) -> Vec<Vec<Bi
     out
 }
 
+pub(super) fn exhaustive_splits(
+    amount: &BigUint,
+    branches: usize,
+    limit: usize,
+) -> Option<Vec<Vec<BigUint>>> {
+    let parts = amount.to_usize()?;
+    if parts < branches {
+        return Some(Vec::new());
+    }
+    if !(2..=crate::MAX_SPLITS).contains(&branches)
+        || parts > LARGE_BRANCH_PARTS
+        || split_count(parts, branches) > limit
+    {
+        return None;
+    }
+    Some(integer_splits(amount, parts, branches))
+}
+
 pub(super) fn ordered_grid(amount: &BigUint, branches: usize) -> Vec<Vec<BigUint>> {
     if !(2..=crate::MAX_SPLITS).contains(&branches) {
         return Vec::new();
