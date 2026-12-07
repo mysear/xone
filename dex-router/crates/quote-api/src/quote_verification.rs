@@ -53,7 +53,7 @@ impl<'a> VerifiedRouteScope<'a> {
         let mut admitted = BTreeMap::new();
         for pool in pools {
             let scope = if v3.is_some_and(|executor| executor.supports_pool(pool)) {
-                PoolExecutionScope { direct: true, multihop: true, split: false }
+                PoolExecutionScope { direct: true, multihop: true, split: true }
             } else if bundle.executor.is_none() {
                 // The Cancun worker with no Router02 executor uses its
                 // single-pool singleton adapter.
@@ -89,11 +89,15 @@ impl<'a> VerifiedRouteScope<'a> {
         &self,
         mut paths: impl ExactSizeIterator<Item = &'e [Edge]>,
     ) -> bool {
-        let split = paths.len() > 1;
-        paths.len() > 0
+        let leg_count = paths.len();
+        let split = leg_count > 1;
+        let mut v3_order = None;
+        leg_count > 0
             && paths.all(|path| {
-                if path.iter().any(|edge| edge.protocol == v3_swap::PROFILE)
-                    && (split || path.iter().any(|edge| edge.protocol != v3_swap::PROFILE))
+                let v3 = path.iter().any(|edge| edge.protocol == v3_swap::PROFILE);
+                if *v3_order.get_or_insert(v3) != v3
+                    || v3 && (leg_count > v3_swap::MAX_LEGS
+                        || path.iter().any(|edge| edge.protocol != v3_swap::PROFILE))
                 {
                     return false;
                 }
@@ -572,11 +576,17 @@ impl Api {
         if let Some(hash) = execution_selection {
             evidence["executionSelectionHash"] = hash.into();
         }
+        if let Some(limits) = replay.get("routeLimits") {
+            evidence["routeLimits"] = limits.clone();
+        }
         let mut verification = json!({
             "level":"VERIFIED","success":true,"planHash":plan_hash,
             "executionContextBlockHash":verified_execution_block,
             "simulatorVersion":simulator_version,"evidenceId":hash(&evidence)?,
         });
+        if let Some(limits) = evidence.get("routeLimits") {
+            verification["routeLimits"] = limits.clone();
+        }
         if let Some(hash) = execution_selection {
             verification["executionSelectionHash"] = hash.into();
             if choice["scope"] == candidate_costs::SHARED_GROSS_SCOPE {

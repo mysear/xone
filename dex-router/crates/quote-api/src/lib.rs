@@ -2138,6 +2138,7 @@ async fn build_transaction(
             "executionSelectionHash",
             "nodeSimulation",
             "quoteVerificationEvidenceId",
+            "routeLimits",
         ] {
             if let Some(value) = evidence.get(field) {
                 response[field] = value.clone();

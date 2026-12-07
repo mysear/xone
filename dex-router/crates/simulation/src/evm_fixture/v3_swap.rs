@@ -1,8 +1,8 @@
 use super::*;
 use xone_domain::SnapshotRef;
-use xone_execution_plan::v3_swap::BoundSwap;
+use xone_execution_plan::v3_swap::{encode_bytes_array, BoundSwap};
 
-pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v1";
+pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v2";
 
 pub(crate) fn simulate_v3_swap(
     bound: &BoundSwap,
@@ -141,22 +141,35 @@ pub(crate) fn simulate_v3_swap(
         .output()
         .map_or(&[][..], |bytes| bytes.as_ref());
     let success = status == EvmStatus::Success;
-    let settled = if bound.exact_out { spent } else { bought };
-    if success
-        && (returned.len() != 32
-            || U256::from_be_slice(returned) != settled
-            || spent > U256::from_be_slice(&allowance)
-            || bought < amount(&bound.min_output)?
-            || (!bound.exact_out && !unused.is_zero())
-            || !swaps_match(bound, &actual.result, router, spent, bought)?)
-        || !success && (!spent.is_zero() || !bought.is_zero())
-    {
-        return Err(runner.error(
+    let invalid_settlement = || {
+        runner.error(
             SimulationObservationMismatch,
             "v3_settlement",
             "return data, limits, or swap events disagree with wallet balances",
-        ));
-    }
+        )
+    };
+    let matches_legs = if success {
+        if spent > U256::from_be_slice(&allowance)
+            || bought < amount(&bound.min_output)?
+            || (!bound.exact_out && !unused.is_zero())
+        {
+            return Err(invalid_settlement());
+        }
+        check_settlement(
+            bound,
+            &actual.result,
+            router,
+            address(&context.recipient)?,
+            spent,
+            bought,
+        )?
+        .ok_or_else(invalid_settlement)?
+    } else {
+        if !spent.is_zero() || !bought.is_zero() {
+            return Err(invalid_settlement());
+        }
+        false
+    };
     let gas_used = actual.result.gas_used();
     let native_fees = runner.native_fees(&pre, &post, gas_used)?;
     let mut outcome = SimulationOutcome {
@@ -173,7 +186,9 @@ pub(crate) fn simulate_v3_swap(
             gas_used,
             gas_refunded,
             output: format!("0x{}", hex::encode(returned)),
-            return_classification: if success {
+            return_classification: if success && bound.legs.len() > 1 {
+                "ABI_BYTES_ARRAY"
+            } else if success {
                 "ABI_UINT256"
             } else if returned.is_empty() {
                 "EMPTY"
@@ -186,7 +201,7 @@ pub(crate) fn simulate_v3_swap(
             sender_nonce_after: runner.tx_caller(&post)?.1,
             post_state_digest: delta_hash(&actual.state)?,
         },
-        matches_plan: success
+        matches_plan: matches_legs
             && spent == amount(&bound.quoted_input)?
             && bought == amount(&bound.quoted_output)?,
         balances: BalanceMeasurements {
@@ -212,13 +227,14 @@ pub(crate) fn simulate_v3_swap(
     Ok(outcome)
 }
 
-fn swaps_match(
+fn check_settlement(
     bound: &BoundSwap,
     result: &ExecutionResult,
     router: Address,
+    recipient: Address,
     spent: U256,
     bought: U256,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
     let mut swaps = result
         .logs()
@@ -226,34 +242,190 @@ fn swaps_match(
         .filter(|log| log.data.topics().first() == Some(&topic));
     // Exact output invokes upstream swaps from callbacks. Each pool emits
     // after its callback returns, so both order kinds emit in path order.
-    let mut input = spent;
-    for hop in &bound.hops {
-        let Some(log) = swaps.next() else {
-            return Ok(false);
-        };
-        let topics = log.data.topics();
-        let data = log.data.data.as_ref();
-        if log.address != address(&hop.pool_id)?
-            || topics.len() != 3
-            || topics[1][..12] != [0; 12]
-            || topics[1][12..] != router[..]
-            || data.len() != 160
-        {
-            return Ok(false);
+    let mut total_input = U256::ZERO;
+    let mut total_output = U256::ZERO;
+    let mut matches_legs = true;
+    let mut returns = Vec::<[u8; 32]>::with_capacity(bound.legs.len());
+    for leg in &bound.legs {
+        let mut input = U256::ZERO;
+        let mut output = U256::ZERO;
+        for (index, hop) in leg.hops.iter().enumerate() {
+            let Some(log) = swaps.next() else {
+                return Ok(None);
+            };
+            let topics = log.data.topics();
+            let data = log.data.data.as_ref();
+            let hop_recipient = match leg.hops.get(index + 1) {
+                Some(next) if bound.exact_out => address(&next.pool_id)?,
+                Some(_) => router,
+                None => recipient,
+            };
+            if log.address != address(&hop.pool_id)?
+                || topics.len() != 3
+                || topics[1][..12] != [0; 12]
+                || topics[1][12..] != router[..]
+                || topics[2][..12] != [0; 12]
+                || topics[2][12..] != hop_recipient[..]
+                || data.len() != 160
+            {
+                return Ok(None);
+            }
+            let (positive, negative) = if hop.zero_for_one {
+                (&data[..32], &data[32..64])
+            } else {
+                (&data[32..64], &data[..32])
+            };
+            let paid = U256::from_be_slice(positive);
+            if paid.is_zero() || positive[0] & 0x80 != 0 || negative[0] & 0x80 == 0 {
+                return Ok(None);
+            }
+            if index == 0 {
+                input = paid;
+            } else if paid != output {
+                return Ok(None);
+            }
+            output = U256::ZERO.wrapping_sub(U256::from_be_slice(negative));
         }
-        let (positive, negative) = if hop.zero_for_one {
-            (&data[..32], &data[32..64])
+        let input_limit = amount(&leg.input_limit)?;
+        let min_output = amount(&leg.min_output)?;
+        let (within_limits, result_word) = if bound.exact_out {
+            (input <= input_limit && output == min_output, input)
         } else {
-            (&data[32..64], &data[..32])
+            (input == input_limit && output >= min_output, output)
         };
-        if input.is_zero()
-            || positive[0] & 0x80 != 0
-            || negative[0] & 0x80 == 0
-            || U256::from_be_slice(positive) != input
-        {
-            return Ok(false);
+        if !within_limits {
+            return Ok(None);
         }
-        input = U256::ZERO.wrapping_sub(U256::from_be_slice(negative));
+        let Some(next_input) = total_input.checked_add(input) else {
+            return Ok(None);
+        };
+        let Some(next_output) = total_output.checked_add(output) else {
+            return Ok(None);
+        };
+        total_input = next_input;
+        total_output = next_output;
+        matches_legs &=
+            input == amount(&leg.quoted_input)? && output == amount(&leg.quoted_output)?;
+        returns.push(result_word.to_be_bytes());
     }
-    Ok(input == bought && swaps.next().is_none())
+    let expected_return = if let [single] = returns.as_slice() {
+        single.to_vec()
+    } else {
+        encode_bytes_array(&returns)
+    };
+    if total_input != spent
+        || total_output != bought
+        || swaps.next().is_some()
+        || result
+            .output()
+            .is_none_or(|output| output.as_ref() != expected_return)
+    {
+        return Ok(None);
+    }
+    Ok(Some(matches_legs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revm::primitives::{Log, Output, SuccessReason};
+    use xone_execution_plan::v3_swap::{Executor, Hop, Leg};
+
+    #[test]
+    fn repeated_pool_legs_reconcile_in_order_even_when_wallet_totals_agree() {
+        let router = Address::repeat_byte(1);
+        let recipient = Address::repeat_byte(2);
+        let pool = Address::repeat_byte(3);
+        let swap = |outputs: [u64; 2]| {
+            let logs = [5, 7]
+                .into_iter()
+                .zip(outputs)
+                .map(|(input, output)| {
+                    let mut data = vec![0; 160];
+                    data[..32].copy_from_slice(&U256::from(input).to_be_bytes::<32>());
+                    data[32..64].copy_from_slice(
+                        &U256::ZERO
+                            .wrapping_sub(U256::from(output))
+                            .to_be_bytes::<32>(),
+                    );
+                    let indexed_address = |address: Address| {
+                        let mut word = [0; 32];
+                        word[12..].copy_from_slice(address.as_slice());
+                        B256::from(word)
+                    };
+                    Log::new_unchecked(
+                        pool,
+                        vec![
+                            keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)"),
+                            indexed_address(router),
+                            indexed_address(recipient),
+                        ],
+                        Bytes::from(data),
+                    )
+                })
+                .collect();
+            // The offsets are relative to the start of the elements' head.
+            let output = [32, 2, 64, 128, 32, outputs[0], 32, outputs[1]]
+                .into_iter()
+                .flat_map(|value| U256::from(value).to_be_bytes::<32>())
+                .collect::<Vec<_>>();
+            ExecutionResult::Success {
+                reason: SuccessReason::Return,
+                gas_used: 100_000,
+                gas_refunded: 0,
+                logs,
+                output: Output::Call(output.into()),
+            }
+        };
+        let amount = |n: u64| Amount(n.into());
+        let leg = |input, output| Leg {
+            hops: vec![Hop {
+                pool_id: format!("{pool:#x}"),
+                zero_for_one: true,
+                state_hash: String::new(),
+            }],
+            input_limit: amount(input),
+            min_output: amount(output - 1),
+            quoted_input: amount(input),
+            quoted_output: amount(output),
+        };
+        let bound = BoundSwap {
+            transaction: xone_execution_plan::Transaction {
+                chain_key: "evm:1".into(),
+                from: String::new(),
+                to: format!("{router:#x}"),
+                data: String::new(),
+                value: Amount::zero(),
+            },
+            executor: Executor {
+                target: format!("{router:#x}"),
+                code_sha256: String::new(),
+                factory: String::new(),
+                factory_code_sha256: String::new(),
+                token_code_sha256: BTreeMap::new(),
+            },
+            legs: vec![leg(5, 11), leg(7, 17)],
+            code_dependencies: BTreeMap::new(),
+            input_limit: amount(12),
+            min_output: amount(26),
+            quoted_input: amount(12),
+            quoted_output: amount(28),
+            exact_out: false,
+            binding_hash: String::new(),
+        };
+        let check = |outputs| {
+            check_settlement(
+                &bound,
+                &swap(outputs),
+                router,
+                recipient,
+                U256::from(12),
+                U256::from(28),
+            )
+            .unwrap()
+        };
+        assert_eq!(check([11, 17]), Some(true));
+        assert_eq!(check([10, 18]), Some(false));
+        assert_eq!(check([9, 19]), None);
+    }
 }

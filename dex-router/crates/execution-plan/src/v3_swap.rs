@@ -1,4 +1,4 @@
-//! Binds a standard Uniswap V3 path to the original SwapRouter ABI.
+//! Binds ordered standard Uniswap V3 routes to the original SwapRouter ABI.
 use crate::{
     address,
     bound_v2::{code_hash, nonzero_address},
@@ -13,6 +13,7 @@ use xone_domain::{err, hash, Amount, Pool, Result, SnapshotRef};
 use xone_routing::Edge;
 
 pub const PROFILE: &str = "uniswap-v3";
+pub const MAX_LEGS: usize = 8;
 const INIT_CODE_HASH: &str = "e34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,10 +69,19 @@ pub struct Hop {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct Leg {
+    pub hops: Vec<Hop>,
+    pub input_limit: Amount,
+    pub min_output: Amount,
+    pub quoted_input: Amount,
+    pub quoted_output: Amount,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct BoundSwap {
     pub transaction: Transaction,
     pub executor: Executor,
-    pub hops: Vec<Hop>,
+    pub legs: Vec<Leg>,
     pub code_dependencies: BTreeMap<String, String>,
     pub input_limit: Amount,
     pub min_output: Amount,
@@ -88,29 +98,34 @@ struct Amounts<'a> {
     output: &'a Amount,
 }
 
+struct Route<'a> {
+    edges: &'a [Edge],
+    input: &'a Amount,
+    output: &'a Amount,
+}
+
 pub fn bind_exact_in(plan: &Plan, pools: &[Pool], executor: &Executor) -> Result<BoundSwap> {
     verify_plan_hash(plan)?;
-    let [route] = plan.allocation.routes.as_slice() else {
-        return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
-    };
-    if route.amount_in != plan.allocation.sell_amount
-        || route.amount_out != plan.allocation.gross_buy_amount
-        || plan.allocation.refund != Amount::zero()
-    {
+    if plan.allocation.refund != Amount::zero() {
         return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
     }
+    let routes = plan.allocation.routes.iter().map(|route| Route {
+        edges: &route.path.edges,
+        input: &route.amount_in,
+        output: &route.amount_out,
+    });
     bind(
         &plan.context,
         &plan.snapshot,
         &plan.plan_hash,
         pools,
-        &route.path.edges,
+        routes,
         executor,
         Amounts {
-            input_limit: &route.amount_in,
+            input_limit: &plan.allocation.sell_amount,
             min_output: &plan.min_buy_amount,
-            input: &route.amount_in,
-            output: &route.amount_out,
+            input: &plan.allocation.sell_amount,
+            output: &plan.allocation.gross_buy_amount,
         },
         false,
     )
@@ -122,41 +137,44 @@ pub fn bind_exact_out(
     executor: &Executor,
 ) -> Result<BoundSwap> {
     exact_out::verify(plan)?;
-    let [route] = plan.allocation.routes.as_slice() else {
-        return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
-    };
-    if route.amount_in != plan.allocation.required_input
-        || route.amount_out != plan.allocation.target_output
-        || route.output_target() != &plan.allocation.target_output
-        || !route.intermediate_surplus.is_empty()
-        || !route.intermediate_transfer_fees.is_empty()
+    if plan.allocation.gross_output() != &plan.allocation.target_output
+        || plan.allocation.routes.iter().any(|route| {
+            route.output_target() != &route.amount_out
+                || !route.intermediate_surplus.is_empty()
+                || !route.intermediate_transfer_fees.is_empty()
+        })
     {
         return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
     }
+    let routes = plan.allocation.routes.iter().map(|route| Route {
+        edges: &route.edges,
+        input: &route.amount_in,
+        output: &route.amount_out,
+    });
     bind(
         &plan.context,
         &plan.snapshot,
         &plan.plan_hash,
         pools,
-        &route.edges,
+        routes,
         executor,
         Amounts {
             input_limit: &plan.max_sell_amount,
-            min_output: &route.amount_out,
-            input: &route.amount_in,
-            output: &route.amount_out,
+            min_output: &plan.allocation.target_output,
+            input: &plan.allocation.required_input,
+            output: &plan.allocation.target_output,
         },
         true,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bind(
+fn bind<'a>(
     context: &Context,
     snapshot: &SnapshotRef,
     plan_hash: &str,
     pools: &[Pool],
-    edges: &[Edge],
+    routes: impl ExactSizeIterator<Item = Route<'a>>,
     executor: &Executor,
     amounts: Amounts<'_>,
     exact_out: bool,
@@ -164,7 +182,7 @@ fn bind(
     executor.validate()?;
     if !context.chain_key.starts_with("evm:")
         || context.chain_key != snapshot.block.chain_key
-        || !(1..=8).contains(&edges.len())
+        || !(1..=MAX_LEGS).contains(&routes.len())
     {
         return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
     }
@@ -177,13 +195,105 @@ fn bind(
     ] {
         nonzero_address(value).map_err(|_| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
     }
-    if context.recipient == executor.target
-        || amounts.input.0.bits() > 255
-        || amounts.output.0.bits() > 255
-        || amounts.input == &Amount::zero()
-        || amounts.output == &Amount::zero()
-        || amounts.input > amounts.input_limit
-        || amounts.output < amounts.min_output
+    if context.recipient == executor.target {
+        return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
+    }
+    let mut code_dependencies = BTreeMap::new();
+    let mut legs = Vec::with_capacity(routes.len());
+    let mut calls = Vec::with_capacity(routes.len());
+    let (basis, slack) = if exact_out {
+        (&amounts.input.0, &amounts.input_limit.0 - &amounts.input.0)
+    } else {
+        (&amounts.output.0, &amounts.output.0 - &amounts.min_output.0)
+    };
+    let mut prefix = Amount::zero().0;
+    let mut apportioned = Amount::zero().0;
+    for route in routes {
+        // Difference of cumulative shares assigns every atom of slippage
+        // once and keeps each limit on the allowed side of its quote.
+        prefix += if exact_out {
+            &route.input.0
+        } else {
+            &route.output.0
+        };
+        let next = &slack * &prefix / basis;
+        let share = &next - &apportioned;
+        apportioned = next;
+        let (input_limit, min_output) = if exact_out {
+            (
+                Amount::checked(&route.input.0 + share)?,
+                route.output.clone(),
+            )
+        } else {
+            (
+                route.input.clone(),
+                Amount::checked(&route.output.0 - share)?,
+            )
+        };
+        let (hops, path) = bind_path(
+            context,
+            pools,
+            executor,
+            &route,
+            &mut code_dependencies,
+            exact_out,
+        )?;
+        calls.push(encode_swap(
+            context,
+            path,
+            &input_limit,
+            &min_output,
+            exact_out,
+        )?);
+        legs.push(Leg {
+            hops,
+            input_limit,
+            min_output,
+            quoted_input: route.input.clone(),
+            quoted_output: route.output.clone(),
+        });
+    }
+    let data = if calls.len() == 1 {
+        calls
+            .pop()
+            .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?
+    } else {
+        let mut data = vec![0xac, 0x96, 0x50, 0xd8]; // multicall(bytes[])
+        data.extend(encode_bytes_array(&calls));
+        data
+    };
+    let mut swap = BoundSwap {
+        transaction: Transaction {
+            chain_key: context.chain_key.clone(),
+            from: context.caller.clone(),
+            to: executor.target.clone(),
+            data: format!("0x{}", hex::encode(data)),
+            value: Amount::zero(),
+        },
+        executor: executor.clone(),
+        legs,
+        code_dependencies,
+        input_limit: amounts.input_limit.clone(),
+        min_output: amounts.min_output.clone(),
+        quoted_input: amounts.input.clone(),
+        quoted_output: amounts.output.clone(),
+        exact_out,
+        binding_hash: String::new(),
+    };
+    swap.binding_hash = hash(&("uniswap-v3-swap-router/2", plan_hash, snapshot, &swap))?;
+    Ok(swap)
+}
+
+fn bind_path(
+    context: &Context,
+    pools: &[Pool],
+    executor: &Executor,
+    route: &Route<'_>,
+    code_dependencies: &mut BTreeMap<String, String>,
+    exact_out: bool,
+) -> Result<(Vec<Hop>, Vec<u8>)> {
+    let edges = route.edges;
+    if !(1..=8).contains(&edges.len()) || route.input.0.bits() > 255 || route.output.0.bits() > 255
     {
         return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
     }
@@ -192,7 +302,6 @@ fn bind(
     let mut fees = Vec::with_capacity(edges.len());
     let mut seen = BTreeSet::new();
     let mut hops = Vec::with_capacity(edges.len());
-    let mut code_dependencies = BTreeMap::new();
     for edge in edges {
         let pool = pools
             .iter()
@@ -249,6 +358,16 @@ fn bind(
         path.extend_from_slice(&fee.to_be_bytes()[1..]);
         path.extend_from_slice(&token);
     }
+    Ok((hops, path))
+}
+
+fn encode_swap(
+    context: &Context,
+    path: Vec<u8>,
+    input_limit: &Amount,
+    min_output: &Amount,
+    exact_out: bool,
+) -> Result<Vec<u8>> {
     let mut data = if exact_out {
         [0xf2, 0x8c, 0x04, 0x98]
     } else {
@@ -260,35 +379,35 @@ fn bind(
     data.extend_from_slice(&address_word(address(&context.recipient)?));
     data.extend_from_slice(&word(context.deadline_ms / 1000));
     for n in if exact_out {
-        [amounts.min_output, amounts.input_limit]
+        [min_output, input_limit]
     } else {
-        [amounts.input_limit, amounts.min_output]
+        [input_limit, min_output]
     } {
         data.extend_from_slice(&n.to_be_bytes()?);
     }
     data.extend_from_slice(&word(path.len() as u64));
     data.extend_from_slice(&path);
     data.resize(4 + (data.len() - 4).div_ceil(32) * 32, 0);
-    let mut swap = BoundSwap {
-        transaction: Transaction {
-            chain_key: context.chain_key.clone(),
-            from: context.caller.clone(),
-            to: executor.target.clone(),
-            data: format!("0x{}", hex::encode(data)),
-            value: Amount::zero(),
-        },
-        executor: executor.clone(),
-        hops,
-        code_dependencies,
-        input_limit: amounts.input_limit.clone(),
-        min_output: amounts.min_output.clone(),
-        quoted_input: amounts.input.clone(),
-        quoted_output: amounts.output.clone(),
-        exact_out,
-        binding_hash: String::new(),
-    };
-    swap.binding_hash = hash(&("uniswap-v3-swap-router/1", plan_hash, snapshot, &swap))?;
-    Ok(swap)
+    Ok(data)
+}
+
+/// ABI tuple with one bytes[] argument or return value.
+pub fn encode_bytes_array(values: &[impl AsRef<[u8]>]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&word(32));
+    data.extend_from_slice(&word(values.len() as u64));
+    let mut offset = values.len() * 32;
+    for value in values {
+        data.extend_from_slice(&word(offset as u64));
+        offset += 32 + value.as_ref().len().div_ceil(32) * 32;
+    }
+    for value in values {
+        let bytes = value.as_ref();
+        data.extend_from_slice(&word(bytes.len() as u64));
+        data.extend_from_slice(bytes);
+        data.resize(data.len().div_ceil(32) * 32, 0);
+    }
+    data
 }
 
 fn matches_pool_address(pool: &Pool, factory: &str, fee: u32) -> Result<bool> {

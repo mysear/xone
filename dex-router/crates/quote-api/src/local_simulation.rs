@@ -401,6 +401,7 @@ struct StandaloneCommitment {
     fixture_hash: String,
     budget: SimulationBudget,
     signed_transaction_hash: Option<String>,
+    route_limits: Option<Value>,
 }
 struct PreparedExecution {
     input: Vec<u8>,
@@ -595,12 +596,16 @@ impl PreparedExecution {
                 spender: bound.transaction.to.clone(),
                 input: bound.quoted_input.clone(),
             });
+            let route_limits = bound.legs.iter().map(|leg| {
+                json!({"maxInput":leg.input_limit,"minOutput":leg.min_output})
+            }).collect::<Vec<_>>();
             standalone_commitment = Some(StandaloneCommitment {
                 simulator_version: V3_SWAP_SIMULATOR_VERSION,
                 context: context.clone(),
                 fixture_hash: hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "fixture"))?,
                 budget: request.budget.clone(),
                 signed_transaction_hash: None,
+                route_limits: Some(json!(route_limits)),
             });
             (bound.binding_hash, bound.transaction, json!(bound.executor), kind)
         } else if let Some(trident) =
@@ -634,6 +639,7 @@ impl PreparedExecution {
                 fixture_hash: hash(&request.fixture).map_err(|_| invalid())?,
                 budget: request.budget.clone(),
                 signed_transaction_hash: None,
+                route_limits: None,
             });
             (
                 bound.binding_hash,
@@ -670,6 +676,7 @@ impl PreparedExecution {
                     .signed_transaction
                     .as_ref()
                     .map(|signed| signed.transaction_hash.clone()),
+                route_limits: None,
             });
             let executor = json!({"target":bound.transaction.to,"code_sha256":bound.executor_code_sha256,
                 "manager":bound.manager,"manager_code_sha256":bound.manager_code_sha256,"infinity":bound.infinity});
@@ -2459,6 +2466,9 @@ fn diagnostic_response(
         "fees":{"evmGasUsed":gas,"gasPriceWei":model.effective_gas_price,"evmFeeWei":model.execution_fee,"chainFeeCompleteness":"LOCAL_EVM_ONLY"},"costs":costs});
     if let Some(executor) = &commitment.split_executor {
         result["splitExecutor"] = json!(executor);
+    }
+    if let Some(limits) = commitment.standalone.as_ref().and_then(|entry| entry.route_limits.as_ref()) {
+        result["routeLimits"] = limits.clone();
     }
     Ok(result)
 }
