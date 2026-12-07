@@ -1064,6 +1064,39 @@ fn merge_boundary(
     }
 }
 
+fn reconcile_restore_heights(
+    pages: &mut [RestorePage],
+    blocks: &BTreeMap<u64, RestoreBlockWitness>,
+) -> Result<()> {
+    let mut next: Option<(u64, history_runtime::HistoryEdge)> = None;
+    for page in pages.iter_mut().rev() {
+        let manifest = &page.receipt.manifest;
+        let mut right = page.right.clone();
+        if let Some((_, edge)) = next.as_ref().filter(|(from, _)| *from == manifest.to + 1) {
+            if let Some(merged) = merge_boundary(&right, edge)? {
+                right = merged;
+            }
+        }
+        let count = blocks.range(manifest.from..=manifest.to).count();
+        history_runtime::backfill_boundary_height(&right, &mut page.left, &mut page.right, count)?;
+        next = Some((manifest.from, page.left.clone()));
+    }
+    let mut prior: Option<(u64, history_runtime::HistoryEdge)> = None;
+    for page in pages {
+        let manifest = &page.receipt.manifest;
+        let mut left = page.left.clone();
+        if let Some((_, edge)) = prior.as_ref().filter(|(end, _)| *end == manifest.from) {
+            if let Some(merged) = merge_boundary(&left, edge)? {
+                left = merged;
+            }
+        }
+        let count = blocks.range(manifest.from..=manifest.to).count();
+        history_runtime::extend_boundary_height(&left, &mut page.left, &mut page.right, count)?;
+        prior = Some((manifest.to + 1, page.right.clone()));
+    }
+    Ok(())
+}
+
 fn prune_completed(s: &mut State, limits: &HistoryLimits) {
     while encode(s, limits).is_err() {
         let Some(id) = s
@@ -1743,7 +1776,7 @@ impl HistoryQueue {
     pub(crate) fn restore_archives(
         &self,
         target: &RestoreTarget,
-        pages: Vec<RestorePage>,
+        mut pages: Vec<RestorePage>,
         proofs: RestoreProofs,
         now: u64,
         expired: impl Fn() -> bool,
@@ -1774,16 +1807,9 @@ impl HistoryQueue {
         }
         let dataset_revision = format!("{}/{revision:020}", hash(&state.dataset)?);
         let page_prefix = format!("{PAGE_PREFIX}{dataset_revision}/");
-        let mut batch = WriteBatch::default();
-        let mut staged_edges = BTreeMap::<u64, (history_runtime::HistoryEdge, usize)>::new();
-        let mut restored = 0;
-        let mut restored_ranges = Vec::new();
-        let mut added_bytes = 0u64;
-        let mut replaced_bytes = 0u64;
-        let mut seen_ranges = BTreeSet::new();
-        let limits = &self.registration.limits;
-
-        for page in pages {
+        let mut stored_edges = BTreeMap::new();
+        let mut previous_to = None;
+        for page in &mut pages {
             if expired() {
                 return Err(err("HISTORY_RESTORE_DEADLINE"));
             }
@@ -1792,10 +1818,58 @@ impl HistoryQueue {
                 || manifest.canonical_revision != revision
                 || manifest.from > manifest.to
                 || manifest.to >= target.head.slot
-                || !seen_ranges.insert((manifest.from, manifest.to))
+                || previous_to.is_some_and(|to| to >= manifest.from)
             {
                 return Err(err("HISTORY_ARCHIVE_IDENTITY"));
             }
+            previous_to = Some(manifest.to);
+            for (boundary, edge, previous_page) in [
+                (manifest.from, &mut page.left, true),
+                (manifest.to + 1, &mut page.right, false),
+            ] {
+                let key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
+                if let Some(row) = db
+                    .db
+                    .get_pinned(key.as_bytes())
+                    .map_err(|_| err("HISTORY_READ"))?
+                {
+                    let stored = serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
+                    if let Some(merged) = merge_boundary(edge, &stored)? {
+                        *edge = merged;
+                    }
+                    stored_edges.insert(boundary, (stored, row.len()));
+                } else if state.covered.iter().any(|r| {
+                    if previous_page {
+                        r.to + 1 == boundary
+                    } else {
+                        r.from == boundary
+                    }
+                }) {
+                    let stored =
+                        archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
+                    if let Some(merged) = merge_boundary(edge, &stored)? {
+                        *edge = merged;
+                    }
+                }
+            }
+        }
+        // A page with omitted RPC heights can still be checked and completed
+        // using the committed edges from earlier imports of the same revision.
+        reconcile_restore_heights(&mut pages, &proofs.blocks)?;
+
+        let mut batch = WriteBatch::default();
+        let mut staged_edges = BTreeSet::new();
+        let mut restored = 0;
+        let mut restored_ranges = Vec::new();
+        let mut added_bytes = 0u64;
+        let mut replaced_bytes = 0u64;
+        let limits = &self.registration.limits;
+
+        for page in pages {
+            if expired() {
+                return Err(err("HISTORY_RESTORE_DEADLINE"));
+            }
+            let manifest = &page.receipt.manifest;
             let suffix = format!(
                 "{dataset_revision}/{:020}-{:020}",
                 manifest.from, manifest.to
@@ -1872,53 +1946,23 @@ impl HistoryQueue {
                 added_bytes += bytes.len() as u64;
                 batch.put(evidence_key, bytes);
             }
-            for (boundary, edge, previous_page) in [
-                (manifest.from, page.left, true),
-                (manifest.to + 1, page.right, false),
-            ] {
-                let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
-                if let Some((staged, previous_bytes)) = staged_edges.get_mut(&boundary) {
-                    if let Some(merged) = merge_boundary(staged, &edge)? {
-                        let encoded = serde_json::to_vec(&merged).map_err(|_| err("HISTORY_ENCODING"))?;
-                        added_bytes += encoded.len().saturating_sub(*previous_bytes) as u64;
-                        *previous_bytes = encoded.len();
-                        *staged = merged;
-                        batch.put(edge_key, encoded);
-                    }
+            for (boundary, edge) in [(manifest.from, page.left), (manifest.to + 1, page.right)] {
+                if !staged_edges.insert(boundary) {
                     continue;
                 }
-                if let Some(row) = db
-                    .db
-                    .get_pinned(edge_key.as_bytes())
-                    .map_err(|_| err("HISTORY_READ"))?
-                {
-                    let stored: history_runtime::HistoryEdge =
-                        serde_json::from_slice(&row).map_err(|_| err("HISTORY_CORRUPT"))?;
-                    if let Some(merged) = merge_boundary(&stored, &edge)? {
-                        let encoded = serde_json::to_vec(&merged).map_err(|_| err("HISTORY_ENCODING"))?;
-                        added_bytes += encoded.len().saturating_sub(row.len()) as u64;
-                        staged_edges.insert(boundary, (merged, encoded.len()));
-                        batch.put(edge_key, encoded);
-                    }
-                    continue;
-                }
-                let mut edge = edge;
-                if state.covered.iter().any(|r| {
-                    if previous_page {
-                        r.to + 1 == boundary
-                    } else {
-                        r.from == boundary
-                    }
-                }) {
-                    let stored =
-                        archived_neighbor_edge(&db, &page_prefix, boundary, previous_page, now)?;
-                    if let Some(merged) = merge_boundary(&edge, &stored)? {
-                        edge = merged;
-                    }
-                }
+                let edge = match stored_edges.get(&boundary) {
+                    Some((stored, bytes)) => match merge_boundary(stored, &edge)? {
+                        Some(merged) => {
+                            replaced_bytes += *bytes as u64;
+                            merged
+                        }
+                        None => continue,
+                    },
+                    None => edge,
+                };
                 let encoded = serde_json::to_vec(&edge).map_err(|_| err("HISTORY_ENCODING"))?;
                 added_bytes += encoded.len() as u64;
-                staged_edges.insert(boundary, (edge, encoded.len()));
+                let edge_key = format!("history_boundary/v1/{dataset_revision}/{boundary:020}");
                 batch.put(edge_key, encoded);
             }
             if !already_archived {
@@ -2980,6 +3024,133 @@ mod state_tests {
             bytes: 0,
             last_error: String::new(),
             source_status: "READY".into(),
+        }
+    }
+
+    #[test]
+    fn archive_restore_checks_committed_heights_across_later_imports() {
+        for right_height in [23, 24] {
+            let path = std::env::temp_dir().join(format!(
+                "xone-restore-committed-heights-{}-{right_height}",
+                std::process::id()
+            ));
+            let db = Arc::new(Mutex::new(
+                Store::open(&path, "chain-parser-rust", 1).unwrap(),
+            ));
+            let limits = HistoryLimits::default();
+            let registration =
+                HistoryRegistration::new("solana:test", "genesis", "rpc", true, limits.clone())
+                    .unwrap();
+            let mut initial = state();
+            initial.paused = true;
+            initial.dataset.source_fingerprint = registration.source_fingerprint.clone();
+            let queue = HistoryQueue::open(db.clone(), registration).unwrap();
+            {
+                let mut db = db.lock().unwrap();
+                initial.session = db.scope_session;
+                save(&mut db, &initial, &limits).unwrap();
+            }
+            let dataset_hash = hash(&initial.dataset).unwrap();
+            let digest = "a".repeat(64);
+            let parent_slot = |slot: u64| if slot == 5 { 3 } else { slot - 1 };
+            let edge = |slot, height| history_runtime::HistoryEdge {
+                predecessor: (parent_slot(slot), format!("block-{}", parent_slot(slot))),
+                successor: Some((slot, format!("block-{slot}"))),
+                successor_height: height,
+            };
+            let page = |from, to, next, left_height, right_height| RestorePage {
+                receipt: HistoryArchiveReceipt {
+                    manifest: HistoryArchiveManifest {
+                        version: 1,
+                        dataset: initial.dataset.clone(),
+                        canonical_revision: 1,
+                        from,
+                        to,
+                        page_sha256: digest.clone(),
+                        page_bytes: 1,
+                    },
+                    page_url: String::new(),
+                    manifest_url: String::new(),
+                    manifest_sha256: digest.clone(),
+                },
+                archived_head_slot: 10,
+                left: edge(from, left_height),
+                right: edge(next, right_height),
+            };
+            let proofs = |slots: &[u64]| RestoreProofs {
+                checked_at_ms: 1,
+                sources: BTreeMap::from([(
+                    digest.clone(),
+                    RestoreHeadWitness {
+                        opening_response_sha256: digest.clone(),
+                        closing_response_sha256: digest.clone(),
+                    },
+                )]),
+                blocks: slots
+                    .iter()
+                    .map(|&slot| {
+                        (
+                            slot,
+                            RestoreBlockWitness {
+                                slot,
+                                block_hash: format!("block-{slot}"),
+                                parent_slot: parent_slot(slot),
+                                parent_hash: format!("block-{}", parent_slot(slot)),
+                                block_height: None,
+                                ordered_primary_signatures_sha256: Some(digest.clone()),
+                                transaction_projection_sha256: Some(digest.clone()),
+                                source_fingerprint: digest.clone(),
+                                response_sha256: digest.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            let now = xone_observability::now_ms();
+            let first = queue
+                .restore_archives(
+                    &queue.restore_target().unwrap(),
+                    vec![
+                        page(1, 2, 3, Some(18), Some(20)),
+                        page(7, 8, 9, Some(right_height), Some(right_height + 2)),
+                    ],
+                    proofs(&[1, 2, 3, 7, 8, 9]),
+                    now,
+                    || false,
+                )
+                .unwrap();
+            assert_eq!(first.restored, 2);
+
+            let bridge = queue.restore_archives(
+                &queue.restore_target().unwrap(),
+                vec![page(3, 4, 5, None, None), page(5, 6, 7, None, None)],
+                proofs(&[3, 5, 6, 7]),
+                now,
+                || false,
+            );
+            if right_height == 23 {
+                let result = bridge.unwrap();
+                assert_eq!(result.restored, 2);
+                assert_eq!(result.covered_ranges.len(), 1);
+                assert_eq!(
+                    (result.covered_ranges[0].from, result.covered_ranges[0].to),
+                    (1, 8)
+                );
+                let key = format!("history_boundary/v1/{dataset_hash}/{:020}/{:020}", 1, 5);
+                let row = db.lock().unwrap().db.get(&key).unwrap().unwrap();
+                let boundary: history_runtime::HistoryEdge = serde_json::from_slice(&row).unwrap();
+                assert_eq!(boundary.successor_height, Some(21));
+            } else {
+                assert!(matches!(bridge, Err(error) if error.0 == "HISTORY_BLOCK_HEIGHT_CONFLICT"));
+                assert_eq!(queue.restore_target().unwrap().records, 2);
+                assert_eq!(
+                    queue.archive_receipt(&dataset_hash, 1, 3, 4).unwrap_err().0,
+                    "HISTORY_ARCHIVE_NOT_FOUND"
+                );
+            }
+            drop(queue);
+            drop(db);
+            std::fs::remove_dir_all(path).unwrap();
         }
     }
 
