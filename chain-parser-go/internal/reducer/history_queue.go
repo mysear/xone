@@ -623,6 +623,15 @@ func (q *HistoryQueue) save(ctx context.Context, d historyQueueDisk, b *pebble.B
 	if e := ctx.Err(); e != nil {
 		return e
 	}
+	if e := validateHistoryDisk(d); e != nil {
+		return e
+	}
+	if d.Bytes < 0 {
+		return ErrHistoryState
+	}
+	if d.Bytes > q.options.MaxBytes {
+		return ErrHistoryCapacity
+	}
 	raw, e := json.Marshal(d)
 	if e != nil {
 		return e
