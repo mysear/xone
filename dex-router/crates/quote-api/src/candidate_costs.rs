@@ -376,16 +376,26 @@ impl Model {
             return Ok(CandidateCost::ExecutionRejected);
         }
         let amount = if exact_out { input } else { output };
+        let retain_pending = self.retain_ordered && self.op_fee_reserves.is_none();
         if self.unavailable.is_empty()
             && self.ordinary_fee_bounds.as_ref().is_some_and(|bounds| {
                 bounds.dominates(amount, exact_out, single)
             })
         {
-            // Nonnegative fees cannot close this gap. The incumbent also
-            // beats the candidate on gross amounts if valuation later fails.
+            // Skip pricing. The fee bound assumes the incumbent can execute,
+            // so keep a bounded fallback for independent verification.
+            if retain_pending {
+                self.assessed_plans
+                    .insert(plan_hash.clone(), CandidateCost::ZeroFeeBoundDominated);
+                self.retain_gross_ordered(
+                    Arc::new(selection),
+                    SharedObjective::new(input.clone(), output.clone(), &Amount::zero(), exact_out),
+                    exact_out,
+                    true,
+                );
+            }
             return Ok(CandidateCost::ZeroFeeBoundDominated);
         }
-        let retain_pending = self.retain_ordered && self.op_fee_reserves.is_none();
         let shared_basis_after_fee_budget =
             self.ordinary_fee_budget_exhausted && self.shared_candidates_available;
         if shared_basis_after_fee_budget && !retain_pending {
@@ -437,15 +447,12 @@ impl Model {
                     | CandidateCost::Unavailable
                     | CandidateCost::PendingIndependentVerification
             ) {
-                let candidate = PreferredOrdered {
+                self.retain_gross_ordered(
                     selection,
-                    fee: None,
-                    score: SharedObjective::new(input.clone(), output.clone(), &Amount::zero(), exact_out),
-                };
-                if matches!(assessment, CandidateCost::PendingIndependentVerification) {
-                    self.pending_ordered.consider(candidate.clone(), exact_out);
-                }
-                self.gross_ordered.consider(candidate, exact_out);
+                    SharedObjective::new(input.clone(), output.clone(), &Amount::zero(), exact_out),
+                    exact_out,
+                    matches!(assessment, CandidateCost::PendingIndependentVerification),
+                );
             }
         }
         if !matches!(
@@ -457,6 +464,20 @@ impl Model {
             self.assessed_plans.insert(plan_hash, assessment.clone());
         }
         Ok(assessment)
+    }
+
+    fn retain_gross_ordered(
+        &mut self,
+        selection: Arc<Selection>,
+        score: SharedObjective,
+        exact_out: bool,
+        pending: bool,
+    ) {
+        let candidate = PreferredOrdered { selection, fee: None, score };
+        if pending {
+            self.pending_ordered.consider(candidate.clone(), exact_out);
+        }
+        self.gross_ordered.consider(candidate, exact_out);
     }
 
     fn evaluate_plan(
