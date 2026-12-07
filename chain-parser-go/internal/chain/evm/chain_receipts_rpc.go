@@ -338,7 +338,10 @@ func (r *nativeProofReader) decodeFullBlock(tag string, raw json.RawMessage) (Ch
 	return proof, ExecutionReceiptBlock{Header: header, TransactionsJSON: txs}, nil
 }
 func (r *nativeProofReader) prepareBody(header ChainHeaderCommitment, block *ExecutionReceiptBlock, retainEncoded bool) error {
-	if block.TransactionsJSON == nil && block.RawTransactions == nil {
+	if block.RawTransactions != nil {
+		return nil
+	}
+	if block.TransactionsJSON == nil {
 		raws := make([]string, len(header.Block.Transactions))
 		for i, hash := range header.Block.Transactions {
 			raw, err := r.readRawTransaction(hash)
@@ -553,10 +556,13 @@ func (r *nativeProofReader) readReceiptCoverage(target RawBlock, mode string, ca
 		}
 		return r.readBorReceiptCoverage(header.Block, body, mode)
 	}
-	if err = r.prepareBody(header, &body, false); err != nil {
+	sae := r.chainKey == "evm:43114" && header.SettledHeight != nil
+	// Reuse the signed encodings during window verification. The verifier
+	// still checks each block's transaction root against its committed header.
+	if err = r.prepareBody(header, &body, sae); err != nil {
 		return empty, err
 	}
-	if r.chainKey == "evm:43114" && header.SettledHeight != nil {
+	if sae {
 		return r.saeCoverage(target, header, body, mode)
 	}
 	receipts, err := r.receipts(header.Block, mode)
@@ -661,7 +667,7 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 			if known, ok := decoded[n]; ok && known.Block.Hash != header.Block.Hash {
 				return empty, errors.New("SAE_WINDOW_REORG")
 			}
-			if err = r.prepareBody(header, &block, false); err != nil {
+			if err = r.prepareBody(header, &block, true); err != nil {
 				return empty, err
 			}
 			headers[n] = block.Header
