@@ -29,12 +29,13 @@ use xone_execution_plan::{
 use xone_simulation::{
     evm_fixture::{
         FixtureState, NativeFeeMeasurements, SimulationBudget, TransactionContext,
-        SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
+        MIXED_V2_V3_SIMULATOR_VERSION, SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
+        V3_SWAP_SIMULATOR_VERSION,
     },
     revm_backend::StateImage,
     worker::{
         executable_sha256, LocalSimulationBundle, SignedEvmTransaction, SingletonOrder,
-        WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedDag,
+        WorkerMixed, WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedDag,
         WorkerSharedPrefix, WorkerSharedSuffix, WorkerSingleton, WorkerSplit, WorkerTrident, WorkerV3,
         MAX_WORKER_INPUT_BYTES, MAX_WORKER_OUTPUT_BYTES, WORKER_PROTOCOL,
     },
@@ -140,12 +141,21 @@ impl From<ExactOutCached> for Selection {
 }
 impl Selection {
     pub(super) fn uses_uniswap_v3(&self) -> bool {
-        let contains_v3 = |edges: &[xone_routing::Edge]| {
-            edges.iter().any(|edge| edge.protocol == xone_execution_plan::v3_swap::PROFILE)
-        };
+        self.paths().iter().flat_map(|edges| edges.iter())
+            .any(|edge| edge.protocol == xone_execution_plan::v3_swap::PROFILE)
+    }
+
+    fn paths(&self) -> Vec<&[xone_routing::Edge]> {
         match self {
-            Self::ExactIn(c) => c.plan.allocation.routes.iter().any(|route| contains_v3(&route.path.edges)),
-            Self::ExactOut(c) => c.plan.allocation.routes.iter().any(|route| contains_v3(&route.edges)),
+            Self::ExactIn(c) => c.plan.allocation.routes.iter().map(|route| route.path.edges.as_slice()).collect(),
+            Self::ExactOut(c) => c.plan.allocation.routes.iter().map(|route| route.edges.as_slice()).collect(),
+        }
+    }
+
+    fn standalone_order(&self) -> SingletonOrder {
+        match self {
+            Self::ExactIn(c) => SingletonOrder::ExactIn(Box::new(c.plan.clone())),
+            Self::ExactOut(c) => SingletonOrder::ExactOut(Box::new(c.plan.clone())),
         }
     }
 
@@ -588,7 +598,27 @@ impl PreparedExecution {
             });
         let mut standalone_commitment = None;
         let v3 = request.check_v3_binding().map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "v3_swap"))?;
-        let (binding_hash, transaction, executor, quote_kind) = if let Some((v3, bound)) = v3 {
+        let mixed = request.check_mixed_binding().map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "mixed_swap"))?;
+        let (binding_hash, transaction, executor, quote_kind) = if let Some((mixed, bound)) = mixed {
+            let (context, _, kind) = mixed.plan.scope();
+            let input = Amount::checked(bound.legs.iter().map(|leg| &leg.quoted_input.0).sum())
+                .map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "mixed_swap"))?;
+            approval = Some(crate::evm_approval::Requirement {
+                token: context.sell_token.clone(),
+                owner: context.caller.clone(),
+                spender: bound.transaction.to.clone(),
+                input,
+            });
+            standalone_commitment = Some(StandaloneCommitment {
+                simulator_version: MIXED_V2_V3_SIMULATOR_VERSION,
+                context: context.clone(),
+                fixture_hash: hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "fixture"))?,
+                budget: request.budget.clone(),
+                signed_transaction_hash: None,
+                route_limits: None,
+            });
+            (bound.binding_hash, bound.transaction, json!(bound.executor), kind)
+        } else if let Some((v3, bound)) = v3 {
             let (context, _, kind) = v3.scope();
             approval = Some(crate::evm_approval::Requirement {
                 token: context.sell_token.clone(),
@@ -848,6 +878,24 @@ impl LocalSimulation {
             })
     }
 
+    pub(super) fn covers_mixed_pool(&self, pool: &xone_domain::Pool) -> bool {
+        let Some(executor) = self.bundle.mixed_executor.as_ref()
+            .filter(|executor| executor.supports_pool(pool))
+        else {
+            return false;
+        };
+        let digest = pool.v2.as_ref().map(|state| &state.code_sha256)
+            .or_else(|| pool.v3.as_ref().map(|state| &state.code_sha256));
+        self.fixture_code_matches(&executor.target, &executor.code_sha256)
+            && [&executor.v2_factory, &executor.v3_factory].iter().all(|factory| {
+                self.fixture_code_matches(&factory.address, &factory.code_sha256)
+            })
+            && digest.is_some_and(|digest| self.fixture_code_matches(&pool.pool_id, digest))
+            && [&pool.token0, &pool.token1].into_iter().all(|token| {
+                self.fixture_code_matches(token, &executor.token_code_sha256[token])
+            })
+    }
+
     fn fixture_code_matches(&self, address: &str, expected: &str) -> bool {
         use sha2::{Digest, Sha256};
         self.fixture().accounts.iter()
@@ -1021,8 +1069,18 @@ impl LocalSimulation {
                 return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
             }
         }
+        if let Some(mixed) = &bundle.mixed_executor {
+            mixed.validate()?;
+            if !allowed.contains(&mixed.target) {
+                return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
+            }
+            if env.atomic_v2_simulator_version().is_none() || env.parent_beacon_block_root.is_none() {
+                return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+            }
+        }
         if bundle.executor.as_ref().is_some_and(|executor| !allowed.contains(&executor.target))
-            || (env.fork != "cancun" && bundle.executor.is_none() && bundle.v3_executor.is_none())
+            || (env.fork != "cancun" && bundle.executor.is_none() && bundle.v3_executor.is_none()
+                && bundle.mixed_executor.is_none())
         {
             return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
         }
@@ -1159,6 +1217,9 @@ impl LocalSimulation {
         cached: &Selection,
     ) -> Result<String> {
         let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
+        if let Some(mixed) = self.mixed_order(cached, allowed) {
+            return Ok(mixed.bind(&cached.view().pools)?.binding_hash);
+        }
         if let Some(v3) = self.v3_order(cached, allowed)? {
             return Ok(v3.bind(&cached.view().pools)?.binding_hash);
         }
@@ -1177,6 +1238,30 @@ impl LocalSimulation {
             .to_owned())
     }
 
+    fn mixed_order(&self, cached: &Selection, allowed: &[String]) -> Option<WorkerMixed> {
+        let executor = self.bundle.mixed_executor.as_ref().filter(|executor| allowed.contains(&executor.target))?;
+        let paths = cached.paths();
+        let v2 = if paths.len() > 1 {
+            self.bundle.split_executor.as_ref()
+                .filter(|split| allowed.contains(&split.target) && allowed.contains(&split.router.target))
+                .map(|split| &split.router)
+        } else {
+            self.bundle.executor.as_ref().filter(|router| allowed.contains(&router.target))
+        };
+        let v3 = self.bundle.v3_executor.as_ref().filter(|router| allowed.contains(&router.target));
+        let mut native_v2 = v2.is_some();
+        let mut native_v3 = v3.is_some();
+        for edge in paths.into_iter().flatten() {
+            let pool = cached.view().pools.iter().find(|pool| pool.pool_id == edge.pool_id)?;
+            if !executor.supports_pool(pool) {
+                return None;
+            }
+            native_v2 &= v2.is_some_and(|router| router.supports_pool(pool, false));
+            native_v3 &= v3.is_some_and(|router| router.supports_pool(pool));
+        }
+        (!native_v2 && !native_v3).then(|| WorkerMixed { plan: cached.standalone_order(), executor: executor.clone() })
+    }
+
     fn v3_order(&self, cached: &Selection, allowed: &[String]) -> Result<Option<WorkerV3>> {
         if !cached.uses_uniswap_v3() {
             return Ok(None);
@@ -1184,10 +1269,7 @@ impl LocalSimulation {
         let executor = self.bundle.v3_executor.as_ref()
             .filter(|executor| allowed.contains(&executor.target))
             .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
-        let plan = match cached {
-            Selection::ExactIn(c) => SingletonOrder::ExactIn(Box::new(c.plan.clone())),
-            Selection::ExactOut(c) => SingletonOrder::ExactOut(Box::new(c.plan.clone())),
-        };
+        let plan = cached.standalone_order();
         Ok(Some(WorkerV3 { plan, executor: executor.clone() }))
     }
 
@@ -1609,17 +1691,19 @@ impl LocalSimulation {
     ) -> std::result::Result<WorkerRequest, Failure> {
         self.validate_price_identity(cached)?;
         let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
-        let v3 = if shared_candidate.is_none() {
+        let mixed = if shared_candidate.is_none() { self.mixed_order(cached, allowed) } else { None };
+        let v3 = if shared_candidate.is_none() && mixed.is_none() {
             self.v3_order(cached, allowed).map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
             None
         };
-        let trident = if shared_candidate.is_none() && v3.is_none() {
+        let trident = if shared_candidate.is_none() && mixed.is_none() && v3.is_none() {
             trident_order(config, cached).map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
             None
         };
-        let singleton = (shared_candidate.is_none() && v3.is_none() && trident.is_none() && self.uses_singleton_cancun())
+        let singleton = (shared_candidate.is_none() && mixed.is_none() && v3.is_none()
+            && trident.is_none() && self.uses_singleton_cancun())
             .then(|| singleton_order(config, cached))
             .transpose()
             .map_err(|e| Failure::new(&e.0, "binding"))?;
@@ -1655,7 +1739,7 @@ impl LocalSimulation {
         } else {
             None
         };
-        let split = if shared_candidate.is_none() && v3.is_none() && trident.is_none() {
+        let split = if shared_candidate.is_none() && mixed.is_none() && v3.is_none() && trident.is_none() {
             self.split_binding(cached, allowed)
                 .map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
@@ -1665,6 +1749,7 @@ impl LocalSimulation {
             || singleton.is_some()
             || trident.is_some()
             || v3.is_some()
+            || mixed.is_some()
             || shared_candidate.is_some()
         {
             if prepared.is_some() || signed.is_some() || self.has_op_source() {
@@ -1696,7 +1781,7 @@ impl LocalSimulation {
                 ))
             }
         };
-        let wrap_model = if shared_candidate.is_none() && v3.is_none() && trident.is_none() {
+        let wrap_model = if shared_candidate.is_none() && mixed.is_none() && v3.is_none() && trident.is_none() {
             self.wrap_model(cached, split.is_some())
         } else {
             None
@@ -1737,6 +1822,7 @@ impl LocalSimulation {
                 .unwrap_or_else(|| self.bundle.transaction_context.clone())
         };
         let request = WorkerRequest {
+            mixed,
             v3,
             trident,
             singleton,
@@ -2330,15 +2416,11 @@ fn diagnostic_response(
         "deductedFromQuoteOutput":false,"chainFeeCompleteness":"LOCAL_EVM_ONLY"
     });
     if let Some(requirement) = &commitment.approval {
-        let phase = if commitment.standalone.as_ref().is_some_and(|entry| entry.simulator_version == V3_SWAP_SIMULATOR_VERSION) {
-            Some("v3_caller_allowance_before")
-        } else if commitment.split_executor.is_some() {
-            Some("split_caller_allowance_before")
-        } else {
-            commitment
-                .wrap
-                .as_ref()
-                .map(|_| "direct_caller_allowance_before")
+        let phase = match commitment.standalone.as_ref().map(|entry| entry.simulator_version) {
+            Some(V3_SWAP_SIMULATOR_VERSION) => Some("v3_caller_allowance_before"),
+            Some(MIXED_V2_V3_SIMULATOR_VERSION) => Some("mixed_caller_allowance_before"),
+            _ if commitment.split_executor.is_some() => Some("split_caller_allowance_before"),
+            _ => commitment.wrap.as_ref().map(|_| "direct_caller_allowance_before"),
         };
         let allowance = phase
             .map(|p| requirement.observed_allowance(&outcome, p))
@@ -3368,6 +3450,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            mixed: None,
             v3: None,
             trident: None,
             singleton: None,
@@ -3714,6 +3797,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            mixed: None,
             v3: None,
             trident: None,
             singleton: None,

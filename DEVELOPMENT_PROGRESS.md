@@ -8,7 +8,7 @@
 
 第一优先级是首批支持链的区块解析和精确兑换量计算。下单、签名广播与分析功能排在本批验收之后。
 
-2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。绑定核对池地址推导、工厂及合约代码摘要、报价快照、期限和结算限额。独立 EVM Worker 复核授权、逐池 Swap 事件、各腿实扣实收与原生费。报价费用排序、规范节点复核及已验证报价的构建入口共用该绑定。混合协议路径的独立执行仍待补齐，真实部署差分留到两部分代码补齐后统一运行。
+2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署差分留到两部分代码补齐后统一运行。
 
 Solana 历史积压仍可在在线范围撤销后查看。调度器在撤权期间将补扫标记为未运行。
 数据源切换期间，Solana 补扫调度、领取和冷恢复共用已登记来源校验。等待队列重新绑定时，旧数据集不占用补扫调度配额。
@@ -8054,6 +8054,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
+
+- 新增 `MixedV2V3Swap`，为标准 ERC-20 的 Uniswap 完整 V2 和原版 V3 提供 ExactIn、ExactOut 混合路径及有序拆单。ExactOut 由后一池请求前一池的准确到账量，整单付款受上限约束，跨腿复用池按执行顺序更新。Router 对执行器、两工厂、代币和池代码作绑定，并逐腿核对实际交易日志、中间币守恒及钱包结算。报价、独立节点复核和构建已共用该入口，策略更新为 `/131`。Solidity 和 Rust 编译检查通过。真实部署和功能联验待统一执行。 [执行合约](dex-router/evm/MixedV2V3Swap.sol) · [V2 Pair](https://github.com/Uniswap/v2-core/blob/master/contracts/UniswapV2Pair.sol) · [V3 Swap 接口](https://github.com/Uniswap/v3-core/blob/main/contracts/interfaces/pool/IUniswapV3PoolActions.sol)
 
 - 原版 Uniswap V3 SwapRouter 的 ExactIn 和 ExactOut 已接入同工厂原子拆单。每腿最多八跳、整笔最多八腿，允许不同腿按顺序复用物理池。整单滑点额度按整数累计份额分给各腿。Worker 核对各腿的池日志、接收方、收付与 ABI 返回值，再对账钱包和费用。单路与拆单可进入同块候选费用排序。验证报价和构建结果公开各腿限额。本轮报价策略更新为 `/130`，计划及仿真证据更新至 V3 执行模型第 2 版。跨协议独立执行及功能联验仍待补齐。 [绑定实现](dex-router/crates/execution-plan/src/v3_swap.rs) · [原版 Multicall](https://github.com/Uniswap/v3-periphery/blob/main/contracts/base/Multicall.sol)
 

@@ -419,10 +419,13 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 }
             }
         }
+        let mixed_v2_v3 = !solana && route.edges.len() <= 8
+            && xone_routing::exact_out::mixed_v2_v3_path(&route.edges);
         if route
             .edges
             .iter()
             .any(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3"))
+            && !mixed_v2_v3
             && (solana
                 || route
                     .edges
@@ -553,7 +556,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         for token in &route.tokens {
             validate_chain_address(&context.chain_key, token)?;
         }
-        if atomic_programs.is_none() || !route.factory.is_empty() {
+        if mixed_v2_v3 {
+            if !route.factory.is_empty() {
+                return Err(err("EXACT_OUT_INVALID_PLAN"));
+            }
+        } else if atomic_programs.is_none() || !route.factory.is_empty() {
             validate_chain_address(&context.chain_key, &route.factory)?;
         }
         input += &route.amount_in.0;

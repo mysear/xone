@@ -2085,7 +2085,8 @@ async fn build_transaction(
                 request.execution_selection_hash = effective.map(str::to_owned);
             }
             verified_router = backend.fixture().execution_environment.atomic_v2_simulator_version().is_some()
-                && (effective.is_some() || !backend.uses_singleton_cancun() || cached.uses_uniswap_v3())
+                && (effective.is_some() || !backend.uses_singleton_cancun() || cached.uses_uniswap_v3()
+                    || cached.response()["verification"]["simulatorVersion"] == xone_simulation::evm_fixture::MIXED_V2_V3_SIMULATOR_VERSION)
                 && request.execution_selection_hash.as_deref() == effective
                 && quote_verification::is_verified_router_execution(cached.response());
         }
@@ -3015,9 +3016,9 @@ async fn quote_options(
                     && evm_backend.is_some_and(|backend| {
                         backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                     });
-                let v3_local = available && evm_backend.is_some_and(|backend| {
+                let concentrated_local = available && evm_backend.is_some_and(|backend| {
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
-                        && backend.covers_v3_pool(pool)
+                        && (backend.covers_v3_pool(pool) || backend.covers_mixed_pool(pool))
                 });
                 let v4_template = available && v4_execution::configured(&api, pool);
                 let curve_ng_template =
@@ -3062,7 +3063,7 @@ async fn quote_options(
                         && api.solana_sbf.as_ref().is_some_and(|engine| engine.uses_rpc_capture()))
                     .into();
                 entry["execution"]["solanaVerifiedQuote"] = (solana_verified_bank && local_sbf).into();
-                if v3_local {
+                if concentrated_local {
                     entry["execution"]["evmIndependentLocalSimulation"] = true.into();
                     if evm_backend.is_some_and(|backend| {
                         api.config.config.simulation.evm_fork_verified(

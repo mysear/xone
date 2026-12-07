@@ -10,7 +10,7 @@ use xone_domain::{singleton::ZERO_ADDRESS, Pool};
 use xone_execution_plan::ordered_v2::SplitExecutor;
 use xone_execution_plan::v3_swap;
 use xone_routing::Edge;
-use xone_simulation::evm_fixture::V3_SWAP_SIMULATOR_VERSION;
+use xone_simulation::evm_fixture::{MIXED_V2_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION};
 use xone_simulation::worker::LocalSimulationBundle;
 
 pub(super) const MAX_VERIFIED_SHARED_EXECUTIONS: usize = 4;
@@ -20,6 +20,7 @@ struct PoolExecutionScope {
     direct: bool,
     multihop: bool,
     split: bool,
+    mixed: bool,
 }
 
 pub(super) struct VerifiedRouteScope<'a> {
@@ -49,11 +50,12 @@ impl<'a> VerifiedRouteScope<'a> {
         .collect();
         let direct = bundle.executor.as_ref().filter(|executor| allowed.contains(&executor.target));
         let v3 = bundle.v3_executor.as_ref().filter(|executor| allowed.contains(&executor.target));
+        let mixed = bundle.mixed_executor.as_ref().filter(|executor| allowed.contains(&executor.target));
         let split = bundle.split_executor.as_ref().filter(|executor| enabled_split(executor));
         let mut admitted = BTreeMap::new();
         for pool in pools {
-            let scope = if v3.is_some_and(|executor| executor.supports_pool(pool)) {
-                PoolExecutionScope { direct: true, multihop: true, split: true }
+            let mut scope = if v3.is_some_and(|executor| executor.supports_pool(pool)) {
+                PoolExecutionScope { direct: true, multihop: true, split: true, mixed: false }
             } else if bundle.executor.is_none() {
                 // The Cancun worker with no Router02 executor uses its
                 // single-pool singleton adapter.
@@ -68,10 +70,13 @@ impl<'a> VerifiedRouteScope<'a> {
                     direct: direct.is_some_and(|executor| executor.supports_pool(pool, !exact_out)),
                     multihop: direct.is_some_and(|executor| executor.supports_pool(pool, false)),
                     split: split.is_some_and(|executor| executor.router.supports_pool(pool, false)),
+                    mixed: false,
                 }
             };
+            scope.mixed = mixed.is_some_and(|executor| executor.supports_pool(pool));
             if scope.direct
                 || scope.split
+                || scope.mixed
                 || shared_routers.iter().any(|router| router.supports_pool(pool, false))
             {
                 admitted.insert(pool.pool_id.as_str(), scope);
@@ -87,32 +92,27 @@ impl<'a> VerifiedRouteScope<'a> {
 
     pub(super) fn admits_ordered<'e>(
         &self,
-        mut paths: impl ExactSizeIterator<Item = &'e [Edge]>,
+        paths: impl ExactSizeIterator<Item = &'e [Edge]>,
     ) -> bool {
         let leg_count = paths.len();
         let split = leg_count > 1;
         let mut v3_order = None;
-        leg_count > 0
-            && paths.all(|path| {
-                let v3 = path.iter().any(|edge| edge.protocol == v3_swap::PROFILE);
-                if *v3_order.get_or_insert(v3) != v3
-                    || v3 && (leg_count > v3_swap::MAX_LEGS
-                        || path.iter().any(|edge| edge.protocol != v3_swap::PROFILE))
-                {
-                    return false;
-                }
-                (1..=8).contains(&path.len()) && path.iter().all(|edge| {
-                    self.pools.get(edge.pool_id.as_str()).is_some_and(|scope| {
-                        if split {
-                            scope.split
-                        } else if path.len() > 1 {
-                            scope.multihop
-                        } else {
-                            scope.direct
-                        }
-                    })
-                })
-            })
+        let mut ordinary = leg_count > 0;
+        let mut mixed = (1..=8).contains(&leg_count);
+        for path in paths {
+            if !(1..=8).contains(&path.len()) {
+                return false;
+            }
+            for edge in path {
+                let Some(scope) = self.pools.get(edge.pool_id.as_str()) else { return false; };
+                let v3 = edge.protocol == v3_swap::PROFILE;
+                ordinary &= *v3_order.get_or_insert(v3) == v3
+                    && (!v3 || leg_count <= v3_swap::MAX_LEGS)
+                    && if split { scope.split } else if path.len() > 1 { scope.multihop } else { scope.direct };
+                mixed &= scope.mixed;
+            }
+        }
+        ordinary || mixed
     }
 }
 
@@ -205,6 +205,7 @@ pub(super) fn is_verified_router_execution(quote: &Value) -> bool {
             Some(xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
                 | xone_simulation::evm_fixture::ATOMIC_V2_PRAGUE_SIMULATOR_VERSION
                 | xone_simulation::evm_fixture::ATOMIC_V2_OSAKA_SIMULATOR_VERSION
+                | MIXED_V2_V3_SIMULATOR_VERSION
                 | V3_SWAP_SIMULATOR_VERSION))
         && verification["executionSelectionHash"] == quote["executionSelectionHash"]
 }
@@ -549,7 +550,9 @@ impl Api {
         let verified_execution_block = &backend.fixture().execution_environment.block_hash;
         let env = &backend.fixture().execution_environment;
         let simulator = replay["outcome"]["simulator_version"].as_str();
-        let supported_simulator = if selected.uses_uniswap_v3() {
+        let supported_simulator = if simulator == Some(MIXED_V2_V3_SIMULATOR_VERSION) {
+            execution_selection.is_none()
+        } else if selected.uses_uniswap_v3() {
             execution_selection.is_none() && simulator == Some(V3_SWAP_SIMULATOR_VERSION)
         } else if execution_selection.is_some() || env.fork != "cancun" {
             simulator == env.atomic_v2_simulator_version()

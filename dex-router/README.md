@@ -48,6 +48,8 @@ Ethereum 主网的 Prague 历史区间可在 `evm:1` 配置 `prague_verified` �
 
 Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并在 `evm:1` 配置 `osaka_verified` 和可选的 `osaka_rpc_state`。同一执行器按后继块时间选择 blob 参数，核对父块到后继块的 excess blob gas 转换，并执行 Osaka 的交易 Gas 上限、`CLZ`、`MODEXP` 及 P-256 规则。 [Osaka 执行规范](https://ethereum.github.io/execution-specs/src/ethereum/forks/osaka/index.html) · [BPO 生效时间](https://blog.ethereum.org/2025/11/06/fusaka-mainnet-announcement) · [Blob 费用转换](https://eips.ethereum.org/EIPS/eip-7918)
 
+`mixed_executor` 绑定 [MixedV2V3Swap](evm/MixedV2V3Swap.sol)。部署时传入固定的 V2 和 V3 工厂。状态文件配置 `target`、`code_sha256`、`v2_factory`、`v3_factory` 和 `token_code_sha256`。工厂配置各含 `address` 和 `code_sha256`，摘要取自对应部署的运行时代码。将执行器目标加入该链的 `allowed_targets`，并在源状态中提供两家工厂、所触及的池、标准 ERC-20 及钱包账户。混合订单最多八腿、每腿最多八跳，V2 池需要完整的标准 Pair 状态且链上余额和储备相等。ExactIn 使用整单最低到账，ExactOut 使用整单最大付款。已配置的原版单协议执行器优先承载它支持的同构路线。
+
 配置标准 V2 共享后缀执行器时，`POST /v1/quotes/{id}/build` 可接收报价 `quality.sharedSuffix.candidateHash` 对应的 `sharedSuffixCandidateHash`。服务按报价快照重放选中的 ExactIn 或 ExactOut 候选，校验授权和成交后返回绑定报价、候选、仿真证据和 calldata 的未签名交易模板。模板的权威为 `PROVIDED_LOCAL_STATE`，`ready` 和 `verified` 均为 `false`。
 
 配置费用比较及共享执行器后，经本地独立仿真且在费用后目标上胜出的共享前缀、后缀或 DAG 可用于 `INDICATIVE` 报价。获准的共享方案发布实际金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额、路线和金额比较可在 `quality.orderedExecution` 核对。共享方案的 `quoteId` 绑定最终 `executionSelectionHash`。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。

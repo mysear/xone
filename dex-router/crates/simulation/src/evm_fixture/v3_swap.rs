@@ -1,11 +1,19 @@
 use super::*;
+use revm::primitives::Log;
 use xone_domain::SnapshotRef;
-use xone_execution_plan::v3_swap::{encode_bytes_array, BoundSwap};
+use xone_execution_plan::{mixed_v2_v3, v3_swap};
 
 pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v2";
+pub const MIXED_V2_V3_SIMULATOR_VERSION: &str = "provided-local-state/mixed-v2-v3-swap-v1";
 
-pub(crate) fn simulate_v3_swap(
-    bound: &BoundSwap,
+#[derive(Clone, Copy)]
+pub(crate) enum ConcentratedSwap<'a> {
+    V3(&'a v3_swap::BoundSwap),
+    Mixed(&'a mixed_v2_v3::BoundSwap),
+}
+
+pub(crate) fn simulate_concentrated_swap(
+    bound: ConcentratedSwap<'_>,
     context: &xone_execution_plan::Context,
     snapshot: &SnapshotRef,
     fixture: &FixtureState,
@@ -43,16 +51,49 @@ pub(crate) fn simulate_v3_swap(
     }
     let pre = singleton::apply_beacon_root(fixture, fixture.to_image(budget)?)?;
     let pre = apply_block_hash_history(fixture, pre)?;
-    let target = &bound.transaction.to;
-    let executor = &bound.executor;
-    code_check(&pre, target, &executor.code_sha256)?;
-    code_check(&pre, &executor.factory, &executor.factory_code_sha256)?;
-    for (contract, digest) in &bound.code_dependencies {
+    let (
+        template,
+        dependencies,
+        max_input,
+        min_output,
+        exact_out,
+        binding,
+        version,
+        allowance_phase,
+    ) = match bound {
+        ConcentratedSwap::V3(swap) => {
+            let executor = &swap.executor;
+            code_check(&pre, &executor.target, &executor.code_sha256)?;
+            code_check(&pre, &executor.factory, &executor.factory_code_sha256)?;
+            (
+                &swap.transaction,
+                &swap.code_dependencies,
+                &swap.input_limit,
+                &swap.min_output,
+                swap.exact_out,
+                &swap.binding_hash,
+                V3_SWAP_SIMULATOR_VERSION,
+                "v3_caller_allowance_before",
+            )
+        }
+        ConcentratedSwap::Mixed(swap) => (
+            &swap.transaction,
+            &swap.code_dependencies,
+            &swap.max_input,
+            &swap.min_output,
+            swap.exact_out,
+            &swap.binding_hash,
+            MIXED_V2_V3_SIMULATOR_VERSION,
+            "mixed_caller_allowance_before",
+        ),
+    };
+    for (contract, digest) in dependencies {
         code_check(&pre, contract, digest)?;
     }
+    let target = &template.to;
     let caller = address(&context.caller)?;
     let router = address(target)?;
-    let data = hex::decode(&bound.transaction.data[2..])
+    let data = hex::decode(&template.data[2..])
         .map_err(|error| failure(SimulationBindingMismatch, "transaction_input", error))?;
     let transaction = TxEnv {
         caller,
@@ -77,7 +118,33 @@ pub(crate) fn simulate_v3_swap(
         op: None,
         op_fees: None,
     };
-    runner.expect_address(pre.clone(), target, "factory()", &[], &executor.factory)?;
+    match bound {
+        ConcentratedSwap::V3(swap) => {
+            runner.expect_address(
+                pre.clone(),
+                target,
+                "factory()",
+                &[],
+                &swap.executor.factory,
+            )?;
+        }
+        ConcentratedSwap::Mixed(swap) => {
+            runner.expect_address(
+                pre.clone(),
+                target,
+                "v2Factory()",
+                &[],
+                &swap.executor.v2_factory.address,
+            )?;
+            runner.expect_address(
+                pre.clone(),
+                target,
+                "v3Factory()",
+                &[],
+                &swap.executor.v3_factory.address,
+            )?;
+        }
+    }
     let allowance = runner.probe(
         pre.clone(),
         &context.sell_token,
@@ -85,7 +152,7 @@ pub(crate) fn simulate_v3_swap(
             "allowance(address,address)",
             &[address_word(&context.caller)?, address_word(target)?],
         ),
-        "v3_caller_allowance_before",
+        allowance_phase,
         32,
     )?;
     let sell_before = runner.balance(
@@ -128,7 +195,7 @@ pub(crate) fn simulate_v3_swap(
     };
     let spent = sell_before.checked_sub(sell_after).ok_or_else(direction)?;
     let bought = buy_after.checked_sub(buy_before).ok_or_else(direction)?;
-    let unused = amount(&bound.input_limit)?
+    let unused = amount(max_input)?
         .checked_sub(spent)
         .ok_or_else(direction)?;
     let (status, gas_refunded, halt_reason) = match &actual.result {
@@ -150,19 +217,20 @@ pub(crate) fn simulate_v3_swap(
     };
     let matches_legs = if success {
         if spent > U256::from_be_slice(&allowance)
-            || bought < amount(&bound.min_output)?
-            || (!bound.exact_out && !unused.is_zero())
+            || bought < amount(min_output)?
+            || (!exact_out && !unused.is_zero())
         {
             return Err(invalid_settlement());
         }
-        check_settlement(
-            bound,
-            &actual.result,
-            router,
-            address(&context.recipient)?,
-            spent,
-            bought,
-        )?
+        let recipient = address(&context.recipient)?;
+        match bound {
+            ConcentratedSwap::V3(swap) => {
+                check_settlement(swap, &actual.result, router, recipient, spent, bought)
+            }
+            ConcentratedSwap::Mixed(swap) => {
+                check_mixed_settlement(swap, &actual.result, router, recipient, spent, bought)
+            }
+        }?
         .ok_or_else(invalid_settlement)?
     } else {
         if !spent.is_zero() || !bought.is_zero() {
@@ -186,10 +254,12 @@ pub(crate) fn simulate_v3_swap(
             gas_used,
             gas_refunded,
             output: format!("0x{}", hex::encode(returned)),
-            return_classification: if success && bound.legs.len() > 1 {
-                "ABI_BYTES_ARRAY"
-            } else if success {
-                "ABI_UINT256"
+            return_classification: if success {
+                match bound {
+                    ConcentratedSwap::V3(swap) if swap.legs.len() > 1 => "ABI_BYTES_ARRAY",
+                    ConcentratedSwap::V3(_) => "ABI_UINT256",
+                    ConcentratedSwap::Mixed(_) => "ABI_UINT256_PAIR",
+                }
             } else if returned.is_empty() {
                 "EMPTY"
             } else {
@@ -201,9 +271,7 @@ pub(crate) fn simulate_v3_swap(
             sender_nonce_after: runner.tx_caller(&post)?.1,
             post_state_digest: delta_hash(&actual.state)?,
         },
-        matches_plan: matches_legs
-            && spent == amount(&bound.quoted_input)?
-            && bought == amount(&bound.quoted_output)?,
+        matches_plan: matches_legs,
         balances: BalanceMeasurements {
             caller_sell_before: as_amount(sell_before)?,
             caller_sell_after: as_amount(sell_after)?,
@@ -212,23 +280,23 @@ pub(crate) fn simulate_v3_swap(
         },
         actual_input_consumed: as_amount(spent)?,
         refund: Amount::zero(),
-        unused_input_budget: bound.exact_out.then(|| as_amount(unused)).transpose()?,
+        unused_input_budget: exact_out.then(|| as_amount(unused)).transpose()?,
         actual_buy_amount: as_amount(bought)?,
         native_fees: Some(native_fees),
         op_fees: None,
         observations: std::mem::take(&mut runner.observations),
         usage: runner.usage.clone(),
         source_fixture_hash: canonical_hash(fixture)?,
-        simulator_version: V3_SWAP_SIMULATOR_VERSION.into(),
+        simulator_version: version.into(),
         receipt_hash: String::new(),
     };
-    outcome.receipt_hash = canonical_hash(&(&bound.binding_hash, tx, budget, &outcome))?;
+    outcome.receipt_hash = canonical_hash(&(binding, tx, budget, &outcome))?;
     control_check(&runner.control, "receipt").map_err(|error| runner.observe_error(error))?;
     Ok(outcome)
 }
 
 fn check_settlement(
-    bound: &BoundSwap,
+    bound: &v3_swap::BoundSwap,
     result: &ExecutionResult,
     router: Address,
     recipient: Address,
@@ -253,38 +321,27 @@ fn check_settlement(
             let Some(log) = swaps.next() else {
                 return Ok(None);
             };
-            let topics = log.data.topics();
-            let data = log.data.data.as_ref();
             let hop_recipient = match leg.hops.get(index + 1) {
                 Some(next) if bound.exact_out => address(&next.pool_id)?,
                 Some(_) => router,
                 None => recipient,
             };
-            if log.address != address(&hop.pool_id)?
-                || topics.len() != 3
-                || topics[1][..12] != [0; 12]
-                || topics[1][12..] != router[..]
-                || topics[2][..12] != [0; 12]
-                || topics[2][12..] != hop_recipient[..]
-                || data.len() != 160
-            {
+            let Some((paid, received)) = pool_transfer(
+                log,
+                address(&hop.pool_id)?,
+                router,
+                hop_recipient,
+                true,
+                hop.zero_for_one,
+            ) else {
                 return Ok(None);
-            }
-            let (positive, negative) = if hop.zero_for_one {
-                (&data[..32], &data[32..64])
-            } else {
-                (&data[32..64], &data[..32])
             };
-            let paid = U256::from_be_slice(positive);
-            if paid.is_zero() || positive[0] & 0x80 != 0 || negative[0] & 0x80 == 0 {
-                return Ok(None);
-            }
             if index == 0 {
                 input = paid;
             } else if paid != output {
                 return Ok(None);
             }
-            output = U256::ZERO.wrapping_sub(U256::from_be_slice(negative));
+            output = received;
         }
         let input_limit = amount(&leg.input_limit)?;
         let min_output = amount(&leg.min_output)?;
@@ -311,7 +368,7 @@ fn check_settlement(
     let expected_return = if let [single] = returns.as_slice() {
         single.to_vec()
     } else {
-        encode_bytes_array(&returns)
+        v3_swap::encode_bytes_array(&returns)
     };
     if total_input != spent
         || total_output != bought
@@ -325,11 +382,132 @@ fn check_settlement(
     Ok(Some(matches_legs))
 }
 
+fn check_mixed_settlement(
+    bound: &mixed_v2_v3::BoundSwap,
+    result: &ExecutionResult,
+    executor: Address,
+    recipient: Address,
+    spent: U256,
+    bought: U256,
+) -> Result<Option<bool>> {
+    let v2_topic = keccak256("Swap(address,uint256,uint256,uint256,uint256,address)");
+    let v3_topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
+    let mut events = result.logs().iter().filter(|log| {
+        log.data
+            .topics()
+            .first()
+            .is_some_and(|topic| *topic == v2_topic || *topic == v3_topic)
+    });
+    let mut paid_total = U256::ZERO;
+    let mut received_total = U256::ZERO;
+    let mut matches_legs = true;
+    for leg in &bound.legs {
+        let mut paid = U256::ZERO;
+        let mut received = U256::ZERO;
+        for (index, hop) in leg.hops.iter().enumerate() {
+            let Some(event) = events.next() else {
+                return Ok(None);
+            };
+            let expected_topic = if hop.v3 { v3_topic } else { v2_topic };
+            let destination = match leg.hops.get(index + 1) {
+                Some(next) if bound.exact_out => address(&next.pool)?,
+                Some(_) => executor,
+                None => recipient,
+            };
+            if event.data.topics().first() != Some(&expected_topic) {
+                return Ok(None);
+            }
+            let Some((input, output)) = pool_transfer(
+                event,
+                address(&hop.pool)?,
+                executor,
+                destination,
+                hop.v3,
+                hop.token_in < hop.token_out,
+            ) else {
+                return Ok(None);
+            };
+            if index == 0 {
+                paid = input;
+            } else if received != input {
+                return Ok(None);
+            }
+            received = output;
+        }
+        let quoted_input = amount(&leg.quoted_input)?;
+        let quoted_output = amount(&leg.quoted_output)?;
+        if (bound.exact_out && received != quoted_output)
+            || (!bound.exact_out && paid != quoted_input)
+        {
+            return Ok(None);
+        }
+        matches_legs &= paid == quoted_input && received == quoted_output;
+        let Some(next_paid) = paid_total.checked_add(paid) else {
+            return Ok(None);
+        };
+        let Some(next_received) = received_total.checked_add(received) else {
+            return Ok(None);
+        };
+        paid_total = next_paid;
+        received_total = next_received;
+    }
+    let Some(output) = result.output().filter(|bytes| bytes.len() == 64) else {
+        return Ok(None);
+    };
+    if paid_total != spent
+        || received_total != bought
+        || events.next().is_some()
+        || U256::from_be_slice(&output[..32]) != spent
+        || U256::from_be_slice(&output[32..]) != bought
+    {
+        return Ok(None);
+    }
+    Ok(Some(matches_legs))
+}
+
+fn pool_transfer(
+    log: &Log,
+    pool: Address,
+    sender: Address,
+    receiver: Address,
+    v3: bool,
+    zero_for_one: bool,
+) -> Option<(U256, U256)> {
+    let topics = log.data.topics();
+    let data = log.data.data.as_ref();
+    if log.address != pool
+        || topics.len() != 3
+        || topics[1][..12] != [0; 12]
+        || topics[1][12..] != sender[..]
+        || topics[2][..12] != [0; 12]
+        || topics[2][12..] != receiver[..]
+        || data.len() != if v3 { 160 } else { 128 }
+    {
+        return None;
+    }
+    let input_offset = if zero_for_one { 0 } else { 32 };
+    let other_offset = 32 - input_offset;
+    let word = |offset| U256::from_be_slice(&data[offset..offset + 32]);
+    let input = word(input_offset);
+    let output = if v3 {
+        if data[input_offset] & 0x80 != 0 || data[other_offset] & 0x80 == 0 {
+            return None;
+        }
+        U256::ZERO.wrapping_sub(word(other_offset))
+    } else {
+        if !word(other_offset).is_zero() || !word(64 + input_offset).is_zero() {
+            return None;
+        }
+        word(64 + other_offset)
+    };
+    (!input.is_zero() && !output.is_zero()).then_some((input, output))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use revm::primitives::{Log, Output, SuccessReason};
-    use xone_execution_plan::v3_swap::{Executor, Hop, Leg};
+    use xone_execution_plan::v3_swap::{BoundSwap, Executor, Hop, Leg};
 
     #[test]
     fn repeated_pool_legs_reconcile_in_order_even_when_wallet_totals_agree() {

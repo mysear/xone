@@ -7,6 +7,7 @@ pub mod solana_wsol;
 pub mod trident;
 pub mod v4_single;
 pub mod v3_swap;
+pub mod mixed_v2_v3;
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

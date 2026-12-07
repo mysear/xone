@@ -628,6 +628,7 @@ fn signed_worker_request(c: &Case) -> xone_simulation::worker::WorkerRequest {
     use xone_simulation::worker::*;
     let e = c.op.transaction.environment();
     WorkerRequest {
+        mixed: None,
         v3: None,
         trident: None,
         singleton: None,

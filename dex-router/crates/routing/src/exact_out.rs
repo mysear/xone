@@ -124,6 +124,20 @@ pub fn mixed_estimate_protocol(chain: &str, protocol: &str) -> bool {
         && (xone_domain::protocols::curve_exact_out(protocol) || balancer_static_estimate(protocol)))
 }
 
+/// Ordered mixed V2/V3 executor paths use native exact-output math at each hop.
+pub fn mixed_v2_v3_path(edges: &[Edge]) -> bool {
+    let mut v2 = false;
+    let mut v3 = false;
+    for edge in edges {
+        match edge.protocol.as_str() {
+            xone_domain::v2_swap::PROFILE => v2 = true,
+            "uniswap-v3" => v3 = true,
+            _ => return false,
+        }
+    }
+    v2 && v3
+}
+
 fn mixed_estimate_singleton(chain: &str, protocol: &str) -> bool {
     matches!(
         (chain, protocol),
@@ -618,6 +632,8 @@ fn replay_exact_out_attempt(
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
     crate::validate_orca_two_hop_edges(edges)?;
+    let mixed_v2_v3 = chain.is_some_and(|key| key.starts_with("evm:"))
+        && edges.len() <= 8 && mixed_v2_v3_path(edges);
     let aerodrome_estimate = funds.is_none()
         && edges.iter().all(|edge| {
             matches!(
@@ -689,6 +705,7 @@ fn replay_exact_out_attempt(
             }));
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
+    let (mut v2_factory, mut v3_factory) = (None, None);
     for edge in edges {
         if !seen.insert(&edge.pool_id) {
             return Err(err("EXACT_OUT_REPEATED_PHYSICAL_POOL"));
@@ -700,6 +717,9 @@ fn replay_exact_out_attempt(
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
         pool.validate()?;
+        if mixed_v2_v3 && pool.token_behavior != "standard" {
+            return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
+        }
         if funds.is_some() && estimate_only_protocol(&pool.protocol) {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
@@ -786,6 +806,7 @@ fn replay_exact_out_attempt(
         }
         if xone_protocol_math::v3::supports_exact_out(&pool.protocol)
             && !launch_evm_estimate
+            && !mixed_v2_v3
             && edges.iter().any(|e| e.protocol != pool.protocol)
         {
             return Err(err("EXACT_OUT_V3_PATH_FAMILY_UNSUPPORTED"));
@@ -851,7 +872,17 @@ fn replay_exact_out_attempt(
         } else {
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
-        if factory.is_some_and(|f| f != current) {
+        if mixed_v2_v3 {
+            let family_factory = if pool.protocol == xone_domain::v2_swap::PROFILE {
+                &mut v2_factory
+            } else {
+                &mut v3_factory
+            };
+            if *family_factory.get_or_insert(current) != current {
+                return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
+            }
+            factory = Some("");
+        } else if factory.is_some_and(|f| f != current) {
             if !aerodrome_estimate && !launch_evm_estimate && !launch_solana_estimate && !atomic_solana && !trident_share_path
             {
                 return Err(err("EXACT_OUT_CROSS_FACTORY_UNSUPPORTED"));
