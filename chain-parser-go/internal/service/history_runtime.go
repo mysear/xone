@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
@@ -352,6 +353,8 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		code = "HISTORY_SOURCE_DEADLINE"
 	case errors.Is(e, reducer.ErrHistoryCapacity):
 		code = "HISTORY_CAPACITY_RETRY"
+	case errors.Is(e, evm.ErrHistoryCatalogBudget):
+		code = evm.ErrHistoryCatalogBudget.Error()
 	case errors.Is(e, reducer.ErrHistoryParentDiscontinuity):
 		code = reducer.ErrHistoryParentDiscontinuity.Error()
 	case errors.Is(e, reducer.ErrHistoryTimestampDiscontinuity):

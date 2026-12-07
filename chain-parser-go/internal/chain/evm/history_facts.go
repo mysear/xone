@@ -11,6 +11,8 @@ import (
 	"xone/chain-parser-go/internal/ingest"
 )
 
+var ErrHistoryCatalogBudget = errors.New("HISTORY_CATALOG_BUDGET")
+
 // ReadFacts reads public execution facts for an explicit historical height.
 // It never calls eth_call, getStorageAt or historical account APIs. Coverage is
 // the configured swap decoder and pool scope.
@@ -113,7 +115,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		return nil, nil
 	}
 	if cfg.MaxCandidates < 1 || len(cfg.Sources) > 256 {
-		return nil, errors.New("HISTORY_CATALOG_BUDGET")
+		return nil, ErrHistoryCatalogBudget
 	}
 	if cfg.TimeoutMS > 0 {
 		var cancel context.CancelFunc
@@ -139,7 +141,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		return out, ctx.Err()
 	}
 	if cfg.MaxReceipts > 0 && len(receipts) > cfg.MaxReceipts {
-		return nil, errors.New("HISTORY_CATALOG_BUDGET")
+		return nil, ErrHistoryCatalogBudget
 	}
 	remainingLogs := cfg.MaxLogs
 	remainingBytes := int64(cfg.MaxBytes)
@@ -149,7 +151,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		}
 		if cfg.MaxLogs > 0 {
 			if len(receipt.Logs) > remainingLogs {
-				return nil, errors.New("HISTORY_CATALOG_BUDGET")
+				return nil, ErrHistoryCatalogBudget
 			}
 			remainingLogs -= len(receipt.Logs)
 		}
@@ -163,7 +165,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 					cost += int64(len(topic))
 				}
 				if cost > remainingBytes {
-					return nil, errors.New("HISTORY_CATALOG_BUDGET")
+					return nil, ErrHistoryCatalogBudget
 				}
 				remainingBytes -= cost
 			}
@@ -195,7 +197,7 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			}
 			c.ID = domain.SwapEventID(ref, tx, index)
 			if len(out) >= max {
-				return nil, errors.New("HISTORY_CATALOG_BUDGET")
+				return nil, ErrHistoryCatalogBudget
 			}
 			out = append(out, c)
 		}

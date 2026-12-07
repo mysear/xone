@@ -322,7 +322,11 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 			return domain.FactBatch{}, nil, err
 		}
 		// Persist only a fixed, non-sensitive code; recorder/DLQ never touch online.
-		if e := h.recorder.quarantine("HISTORY_SOURCE_RETRY", "history"); e != nil {
+		code := "HISTORY_SOURCE_RETRY"
+		if errors.Is(err, evm.ErrHistoryCatalogBudget) {
+			code = evm.ErrHistoryCatalogBudget.Error()
+		}
+		if e := h.recorder.quarantine(code, "history"); e != nil {
 			err = errors.Join(err, e)
 		}
 		return domain.FactBatch{}, nil, err
