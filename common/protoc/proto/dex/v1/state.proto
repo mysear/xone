@@ -223,6 +223,7 @@ message SwapFact {
  Amount amount0_in = 8; Amount amount1_in = 9; Amount amount0_out = 10; Amount amount1_out = 11;
  string amount_unit = 12; reserved 13 to 19;
  optional uint32 lfj_bin_id = 20;
+ ConcentratedSwapState concentrated = 21;
 }
 message ConcentratedLiquidityChange {
  string owner = 1; sint32 tick_lower = 2; sint32 tick_upper = 3; Amount liquidity = 4;
@@ -807,4 +808,7 @@ message TridentConstantProductState {
  optional uint32 block_timestamp_last = 8;
  bytes block_hash = 9; optional uint64 timestamp_ms = 10;
  reserved 11 to 19;
+}
+message ConcentratedSwapState {
+ Amount sqrt_price_x96 = 1; sint32 tick = 2; Amount liquidity = 3;
 }

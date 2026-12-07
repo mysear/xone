@@ -670,6 +670,8 @@ pub struct SwapFact {
     pub amount_unit: ::prost::alloc::string::String,
     #[prost(uint32, optional, tag = "20")]
     pub lfj_bin_id: ::core::option::Option<u32>,
+    #[prost(message, optional, tag = "21")]
+    pub concentrated: ::core::option::Option<ConcentratedSwapState>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConcentratedLiquidityChange {
@@ -2042,4 +2044,13 @@ pub struct TridentConstantProductState {
     pub block_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint64, optional, tag = "10")]
     pub timestamp_ms: ::core::option::Option<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ConcentratedSwapState {
+    #[prost(message, optional, tag = "1")]
+    pub sqrt_price_x96: ::core::option::Option<Amount>,
+    #[prost(sint32, tag = "2")]
+    pub tick: i32,
+    #[prost(message, optional, tag = "3")]
+    pub liquidity: ::core::option::Option<Amount>,
 }

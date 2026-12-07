@@ -32,9 +32,12 @@ func IsAvalancheSettlementDecoder(version string) bool {
 }
 
 func SettlementDecoderBase(version string) string {
+	version = strings.TrimSuffix(version, CLSwapStateDecoderSuffix)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
 	return strings.TrimSuffix(version, PairLiquidityDecoderSuffix)
 }
+
+const CLSwapStateDecoderSuffix = "+cl-swap-state/1"
 
 func NativeAvalancheLFJFactPool(pool Pool) bool {
 	return pool.ChainKey == "evm:43114" && pool.Protocol == LfjProtocol && pool.Lfj != nil
@@ -101,19 +104,26 @@ func NativeArbitrumSushiFactPool(pool Pool) bool {
 }
 
 type SwapFact struct {
-	LFJBinID   *uint32 `json:"lfj_bin_id,omitempty"`
-	AmountUnit string  `json:"amount_unit,omitempty"`
-	EventID    string  `json:"event_id"`
-	TxHash     string  `json:"tx_hash"`
-	TxIndex    uint64  `json:"tx_index"`
-	LogIndex   uint64  `json:"log_index"`
-	PoolID     string  `json:"pool_id"`
-	Token0     string  `json:"token0"`
-	Token1     string  `json:"token1"`
-	Amount0In  Amount  `json:"amount0_in"`
-	Amount1In  Amount  `json:"amount1_in"`
-	Amount0Out Amount  `json:"amount0_out"`
-	Amount1Out Amount  `json:"amount1_out"`
+	Concentrated *ConcentratedSwapState `json:"concentrated,omitempty"`
+	LFJBinID     *uint32                `json:"lfj_bin_id,omitempty"`
+	AmountUnit   string                 `json:"amount_unit,omitempty"`
+	EventID      string                 `json:"event_id"`
+	TxHash       string                 `json:"tx_hash"`
+	TxIndex      uint64                 `json:"tx_index"`
+	LogIndex     uint64                 `json:"log_index"`
+	PoolID       string                 `json:"pool_id"`
+	Token0       string                 `json:"token0"`
+	Token1       string                 `json:"token1"`
+	Amount0In    Amount                 `json:"amount0_in"`
+	Amount1In    Amount                 `json:"amount1_in"`
+	Amount0Out   Amount                 `json:"amount0_out"`
+	Amount1Out   Amount                 `json:"amount1_out"`
+}
+
+type ConcentratedSwapState struct {
+	SqrtPriceX96 Amount `json:"sqrt_price_x96"`
+	Tick         int32  `json:"tick"`
+	Liquidity    Amount `json:"liquidity"`
 }
 
 const BentoBoxShareAmountUnit = "bentobox-share"
@@ -177,7 +187,8 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	decoder, clLiquidity := strings.CutSuffix(f.DecoderVersion, CLLiquidityDecoderSuffix)
+	decoder, clSwap := strings.CutSuffix(f.DecoderVersion, CLSwapStateDecoderSuffix)
+	decoder, clLiquidity := strings.CutSuffix(decoder, CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, PairLiquidityDecoderSuffix)
 	version, trident := SplitTridentSwapDecoder(decoder)
 	nativeBNB := (version == NativeBNBV2SwapDecoder || version == NativeBNBPancakeSwapDecoder) && tip.ChainKey == "evm:56"
@@ -225,6 +236,14 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			}
 			if s.LFJBinID != nil && ((version != AvalancheLFJHistoryDecoder && version != AvalancheLFJSettlementDecoder) || *s.LFJBinID > 0xffffff) {
 				return errors.New("FACT_LFJ_BIN_ID")
+			}
+			if state := s.Concentrated; state != nil {
+				price, priceErr := ParseAmount(string(state.SqrtPriceX96))
+				liquidity, liquidityErr := ParseAmount(string(state.Liquidity))
+				if !clSwap || priceErr != nil || liquidityErr != nil || liquidity.Big().BitLen() > 128 ||
+					ValidateV3PriceTick(price.Big(), state.Tick) != nil {
+					return errors.New("FACT_CL_SWAP_STATE")
+				}
 			}
 			if s.AmountUnit != "" && (s.AmountUnit != BentoBoxShareAmountUnit || !trident) {
 				return errors.New("FACT_AMOUNT_UNIT")

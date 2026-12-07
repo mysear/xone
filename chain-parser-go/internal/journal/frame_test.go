@@ -257,6 +257,52 @@ func TestSettlementChecksLastPairSyncAgainstCommittedReserves(t *testing.T) {
 	}
 }
 
+func TestConcentratedSwapStateBindsTipAfterLaterMint(t *testing.T) {
+	s := fixture(t)
+	s.Reference.Block.ChainKey = "evm:43114"
+	s.Pools = s.Pools[:1]
+	p := &s.Pools[0]
+	p.ChainKey, p.Protocol = "evm:43114", "uniswap-v3"
+	p.Token0, p.Token1 = "0x"+strings.Repeat("01", 20), "0x"+strings.Repeat("02", 20)
+	price, err := domain.SqrtRatioAtTick(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.V3 = &domain.V3State{TickSpacing: 60, SqrtPriceX96: domain.Amount(price.String()), Liquidity: "15"}
+	first := s.Reference.Block
+	tip := first
+	tip.Number++
+	tip.ParentHash, tip.Hash = first.Hash, "0x"+strings.Repeat("c", 64)
+	s.Reference.Block = tip
+	swap := domain.SwapFact{EventID: domain.SwapEventID(first, 0, 7), TxHash: first.Hash, LogIndex: 7,
+		PoolID: p.PoolID, Token0: p.Token0, Token1: p.Token1, Amount0In: "1", Amount1In: "0", Amount0Out: "0", Amount1Out: "1",
+		Concentrated: &domain.ConcentratedSwapState{SqrtPriceX96: p.V3.SqrtPriceX96, Liquidity: "10"}}
+	mint := domain.LiquidityFact{EventID: domain.SwapEventID(tip, 0, 0), TxHash: tip.Hash,
+		PoolID: p.PoolID, Token0: p.Token0, Token1: p.Token1, Kind: "MINT", Sender: p.Token0,
+		AmountUnit: domain.TokenAtomAmountUnit, Amount0: "0", Amount1: "0",
+		Concentrated: &domain.ConcentratedLiquidityChange{Owner: p.Token1, TickLower: -60, TickUpper: 60, Liquidity: "5"}}
+	u := Unit{Kind: "BLOCK_COMMIT", Snapshot: s, NormalizedFacts: &domain.FactBatch{
+		SchemaVersion:  1,
+		DecoderVersion: domain.AvalancheSettlementDecoder + domain.CLLiquidityDecoderSuffix + domain.CLSwapStateDecoderSuffix,
+		Blocks:         []domain.FactBlock{{Block: first, Swaps: []domain.SwapFact{swap}}, {Block: tip, Liquidity: []domain.LiquidityFact{mint}}},
+	}}
+	if err = u.ValidateFacts(); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := factsToProto(u.NormalizedFacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.NormalizedFacts, err = factsFromProto(wire)
+	if err != nil || u.NormalizedFacts.Blocks[0].Swaps[0].Concentrated == nil || *u.NormalizedFacts.Blocks[0].Swaps[0].Concentrated != *swap.Concentrated {
+		t.Fatal("lost concentrated swap state on the wire", err)
+	}
+	p.V3.Liquidity = "10"
+	if err = u.ValidateFacts(); err == nil || err.Error() != "V3_ACTIVE_LIQUIDITY_MISMATCH" {
+		t.Fatal("unreplayed liquidity was accepted", err)
+	}
+}
+
 func TestProtocNormalizedFactsGolden(t *testing.T) {
 	raw, e := os.ReadFile("../../test/contracts/normalized-facts.json")
 	if e != nil {

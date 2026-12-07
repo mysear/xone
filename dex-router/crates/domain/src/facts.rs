@@ -43,6 +43,8 @@ impl Pool {
 #[serde(deny_unknown_fields)]
 pub struct SwapFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concentrated: Option<ConcentratedSwapState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lfj_bin_id: Option<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub amount_unit: String,
@@ -58,6 +60,46 @@ pub struct SwapFact {
     pub amount0_out: Amount,
     pub amount1_out: Amount,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConcentratedSwapState {
+    pub sqrt_price_x96: Amount,
+    pub tick: i32,
+    pub liquidity: Amount,
+}
+impl ConcentratedSwapState {
+    fn validate(&self) -> Result<()> {
+        use crate::v3::{sqrt_ratio_at_tick, MAX_TICK, MIN_TICK};
+        if !(MIN_TICK..MAX_TICK).contains(&self.tick) || self.liquidity.0.bits() > 128 {
+            return Err(err("FACT_CL_SWAP_STATE"));
+        }
+        let upper = sqrt_ratio_at_tick(self.tick + 1)?;
+        if self.sqrt_price_x96.0 < sqrt_ratio_at_tick(self.tick)?
+            || self.sqrt_price_x96.0 > upper
+            || (self.tick + 1 == MAX_TICK && self.sqrt_price_x96.0 == upper)
+        {
+            return Err(err("FACT_CL_SWAP_STATE"));
+        }
+        Ok(())
+    }
+
+    fn to_proto(&self) -> Result<wire::ConcentratedSwapState> {
+        Ok(wire::ConcentratedSwapState {
+            sqrt_price_x96: Some(to_amount(&self.sqrt_price_x96)?),
+            tick: self.tick,
+            liquidity: Some(to_amount(&self.liquidity)?),
+        })
+    }
+
+    fn from_proto(state: wire::ConcentratedSwapState) -> Result<Self> {
+        Ok(Self {
+            sqrt_price_x96: from_amount(state.sqrt_price_x96)?,
+            tick: state.tick,
+            liquidity: from_amount(state.liquidity)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FactBlock {
@@ -173,6 +215,7 @@ impl FactBatch {
 
     pub fn is_avalanche_settlement(&self) -> bool {
         let version = self.decoder_version.as_str();
+        let version = version.strip_suffix("+cl-swap-state/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);
         matches!(
             version.strip_suffix("+pair-liquidity/1").unwrap_or(version),
@@ -186,8 +229,11 @@ impl FactBatch {
     }
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
-        let cl_decoder = self.decoder_version.strip_suffix("+cl-liquidity/1");
-        let decoder = cl_decoder.unwrap_or(&self.decoder_version);
+        let version = self.decoder_version.as_str();
+        let cl_swap = version.strip_suffix("+cl-swap-state/1");
+        let decoder = cl_swap.unwrap_or(version);
+        let cl_decoder = decoder.strip_suffix("+cl-liquidity/1");
+        let decoder = cl_decoder.unwrap_or(decoder);
         let pair_decoder = decoder.strip_suffix("+pair-liquidity/1");
         let decoder = pair_decoder.unwrap_or(decoder);
         let liquidity_decoder = decoder.strip_suffix("+trident-shares/2");
@@ -472,6 +518,12 @@ impl FactBatch {
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
+                if s.concentrated.is_some() != (cl_swap.is_some() && pool.concentrated_core().is_some()) {
+                    return Err(err("FACT_CL_SWAP_STATE"));
+                }
+                if let Some(state) = &s.concentrated {
+                    state.validate()?;
+                }
                 if s.lfj_bin_id.is_some() != (lfj_bin_facts && lfj_scope(pool))
                     || s.lfj_bin_id.is_some_and(|id| id > 0xff_ffff)
                 {
@@ -549,8 +601,60 @@ impl FactBatch {
                 return Err(err("FACT_REORG_ANCESTOR"));
             }
         }
+        if cl_swap.is_some() {
+            self.validate_concentrated_swap_snapshots(pools)?;
+        }
         Ok(())
     }
+
+    fn validate_concentrated_swap_snapshots(&self, pools: &[Pool]) -> Result<()> {
+        let cores = pools.iter().filter_map(|pool| {
+            pool.concentrated_core().map(|core| (pool.pool_id.as_str(), core))
+        }).collect::<BTreeMap<_, _>>();
+        let mut last = BTreeMap::new();
+        for block in &self.blocks {
+            // Later swaps in the same block supersede previous anchors.
+            for swap in &block.swaps {
+                if let Some(state) = &swap.concentrated {
+                    last.insert(swap.pool_id.as_str(), (state, block.block.number_or_slot, swap.log_index, state.liquidity.0.clone()));
+                }
+            }
+            for event in &block.liquidity {
+                let Some((state, number, index, liquidity)) = last.get_mut(event.pool_id.as_str()) else {
+                    continue;
+                };
+                let Some(change) = &event.concentrated else {
+                    continue;
+                };
+                if (*number == block.block.number_or_slot && event.log_index <= *index)
+                    || !(change.tick_lower..change.tick_upper).contains(&state.tick)
+                {
+                    continue;
+                }
+                if event.kind == "MINT" {
+                    *liquidity += &change.liquidity.0;
+                } else if *liquidity >= change.liquidity.0 {
+                    *liquidity -= &change.liquidity.0;
+                } else {
+                    return Err(err("V3_ACTIVE_LIQUIDITY_WIDTH"));
+                }
+                if liquidity.bits() > 128 {
+                    return Err(err("V3_ACTIVE_LIQUIDITY_WIDTH"));
+                }
+            }
+        }
+        for (id, (state, _, _, liquidity)) in last {
+            let core = cores.get(id).ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+            if core.sqrt_price_x96 != state.sqrt_price_x96 || core.tick != state.tick {
+                return Err(err("V3_PRICE_EVENT_MISMATCH"));
+            }
+            if core.liquidity.0 != liquidity {
+                return Err(err("V3_ACTIVE_LIQUIDITY_MISMATCH"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_proto(&self) -> Result<wire::FactBatch> {
         let blocks = self
             .blocks
@@ -568,6 +672,7 @@ impl FactBatch {
                         .iter()
                         .map(|s| {
                             Ok(wire::SwapFact {
+                                concentrated: s.concentrated.as_ref().map(ConcentratedSwapState::to_proto).transpose()?,
                                 lfj_bin_id: s.lfj_bin_id,
                                 amount_unit: s.amount_unit.clone(),
                                 event_id: s.event_id.clone(),
@@ -619,6 +724,7 @@ impl FactBatch {
                                 return Err(err("FACT_TX_WIDTH"));
                             }
                             Ok(SwapFact {
+                                concentrated: s.concentrated.map(ConcentratedSwapState::from_proto).transpose()?,
                                 lfj_bin_id: s.lfj_bin_id,
                                 amount_unit: s.amount_unit,
                                 event_id: s.event_id,

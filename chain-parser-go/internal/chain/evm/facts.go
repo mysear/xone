@@ -338,8 +338,11 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 
 func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string {
 	base, trident := domain.SplitTridentSwapDecoder(version)
-	var pairLiquidity, clLiquidity bool
+	var pairLiquidity, clLiquidity, clSwap bool
 	for _, block := range blocks {
+		for _, swap := range block.Swaps {
+			clSwap = clSwap || swap.Concentrated != nil
+		}
 		for _, event := range block.Liquidity {
 			switch event.AmountUnit {
 			case domain.TokenAtomAmountUnit:
@@ -358,19 +361,23 @@ func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string 
 	if clLiquidity {
 		version += domain.CLLiquidityDecoderSuffix
 	}
+	if clSwap {
+		version += domain.CLSwapStateDecoderSuffix
+	}
 	return version
 }
 
 func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
-	return decodeSwapFactsContext(context.Background(), block, receipts, pools, version)
+	return decodeSwapFactsContext(context.Background(), block, receipts, pools, version, false)
 }
 
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
+	version, clSwap := strings.CutSuffix(version, domain.CLSwapStateDecoderSuffix)
 	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityDecoderSuffix)
 	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityDecoderSuffix)
-	facts.Swaps, err = decodeSwapFactsContext(ctx, block, receipts, pools, version)
+	facts.Swaps, err = decodeSwapFactsContext(ctx, block, receipts, pools, version, clSwap)
 	if err == nil {
 		if strings.HasSuffix(version, domain.TridentLiquidityDecoderSuffix) {
 			facts.Liquidity, err = DecodeTridentLiquidityFacts(ctx, block, receipts, pools)
@@ -398,7 +405,7 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 	return facts, err
 }
 
-func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) ([]domain.SwapFact, error) {
+func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string, clSwap bool) ([]domain.SwapFact, error) {
 	base, _ := domain.SplitTridentSwapDecoder(version)
 	scope := map[string]config.PoolConfig{}
 	for _, p := range pools {
@@ -458,6 +465,18 @@ func decodeSwapFactsContext(ctx context.Context, block domain.BlockRef, receipts
 				return nil, e
 			}
 			fact := domain.SwapFact{EventID: domain.SwapEventID(block, tx, index), TxHash: log.TxHash, TxIndex: tx, LogIndex: index, PoolID: p.ID, Token0: p.Token0, Token1: p.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]}
+			if clSwap && (topic == v3SwapTopic || topic == pancakeV3SwapTopic) {
+				// Amount decoding already checked the layout and sign extension.
+				tick, err := wordInt(raw[128:160], 24)
+				if err != nil {
+					return nil, err
+				}
+				fact.Concentrated = &domain.ConcentratedSwapState{
+					SqrtPriceX96: domain.Amount(new(big.Int).SetBytes(raw[64:96]).String()),
+					Tick:         int32(tick.Int64()),
+					Liquidity:    domain.Amount(new(big.Int).SetBytes(raw[96:128]).String()),
+				}
+			}
 			if topic == lfjV21SwapTopic && (base == domain.AvalancheLFJHistoryDecoder || base == domain.AvalancheLFJSettlementDecoder) {
 				// The ABI decoder has already checked that this word is uint24.
 				bin := uint32(raw[29])<<16 | uint32(raw[30])<<8 | uint32(raw[31])

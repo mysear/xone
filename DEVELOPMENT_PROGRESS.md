@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 在线日志通过 `+cl-swap-state/1` 保留 V3 类 Swap 后的价格、tick 与活跃流动性。Go 写入端和 Rust 消费端用最后一次 Swap 加上后续 Mint、Burn 对账提交末端；旧解码版本及历史事实保持原格式。 [在线解码](chain-parser-go/internal/chain/evm/facts.go) · [Rust 核对](dex-router/crates/domain/src/facts.rs)
+
+- ExactOut 独立池整数分配保留每个前缀的实际到账量，用于同输入量方案的比较。最终完整重放核对总输入和到账；若位宽使单个前缀不足以代表全部可行方案，则继续有序搜索。报价策略版本更新为 `/86`。 [独立池分配](dex-router/crates/optimizer/src/exact_out.rs)
+
 - Go 写入端和 Rust 报价副本从父快照按日志顺序复算 V3 类头寸的上下边界。父子快照都覆盖对应 bitmap word 时，核对 tick 的 gross 与 net liquidity，包含同区块存在 Swap 的情况。 [Go 头寸复算](chain-parser-go/internal/reducer/liquidity_transition.go) · [Rust 头寸复算](dex-router/crates/domain/src/facts.rs)
 
 - Orca Token-2022 原生两跳的 ExactIn 与 ExactOut 报价分别披露中间代币的金库扣款、单次转账费和实际到账。金额来自有序重放；ExactOut 执行计划与报价摘要绑定该费用记录。 [两跳重放](dex-router/crates/routing/src/exact_out.rs) · [ExactOut 结算](dex-router/crates/quote-api/src/exact_out.rs)

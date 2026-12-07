@@ -72,6 +72,9 @@ fn lfj_minimum_input_scores_actual_surplus_and_keeps_target_conservation() {
         )
         .unwrap();
         assert!(q.grid_exhaustive);
+        if target.to_string() == "7" {
+            assert!(q.used_independent_grid);
+        }
         assert_eq!(q.allocation.required_input.to_string(), expected_in);
         assert_eq!(q.allocation.gross_output().to_string(), expected_out);
         assert_eq!(q.allocation.target_output, target);

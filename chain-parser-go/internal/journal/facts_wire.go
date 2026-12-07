@@ -3,6 +3,7 @@ package journal
 import (
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"strings"
 	"xone/chain-parser-go/internal/domain"
 	pb "xone/common/protoc/golang/dexpb"
@@ -49,7 +50,19 @@ func factsToProto(f *domain.FactBatch) (*pb.FactBatch, error) {
 				}
 				amounts = append(amounts, &pb.Amount{Uint256Be: raw})
 			}
-			entry.Swaps = append(entry.Swaps, &pb.SwapFact{LfjBinId: s.LFJBinID, AmountUnit: s.AmountUnit, EventId: s.EventID, TxHash: tx, TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolId: s.PoolID, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+			var state *pb.ConcentratedSwapState
+			if cl := s.Concentrated; cl != nil {
+				price, err := cl.SqrtPriceX96.Bytes()
+				if err != nil {
+					return nil, err
+				}
+				liquidity, err := cl.Liquidity.Bytes()
+				if err != nil {
+					return nil, err
+				}
+				state = &pb.ConcentratedSwapState{SqrtPriceX96: &pb.Amount{Uint256Be: price}, Tick: cl.Tick, Liquidity: &pb.Amount{Uint256Be: liquidity}}
+			}
+			entry.Swaps = append(entry.Swaps, &pb.SwapFact{Concentrated: state, LfjBinId: s.LFJBinID, AmountUnit: s.AmountUnit, EventId: s.EventID, TxHash: tx, TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolId: s.PoolID, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
 		}
 		for _, event := range block.Liquidity {
 			tx, err := hex.DecodeString(strings.TrimPrefix(event.TxHash, "0x"))
@@ -118,7 +131,22 @@ func factsFromProto(f *pb.FactBatch) (*domain.FactBatch, error) {
 				}
 				amounts = append(amounts, v)
 			}
-			entry.Swaps = append(entry.Swaps, domain.SwapFact{LFJBinID: s.LfjBinId, AmountUnit: s.AmountUnit, EventID: s.EventId, TxHash: "0x" + hex.EncodeToString(s.TxHash), TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolID: s.PoolId, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
+			var state *domain.ConcentratedSwapState
+			if cl := s.Concentrated; cl != nil {
+				if cl.SqrtPriceX96 == nil || cl.Liquidity == nil {
+					return nil, errors.New("FACT_AMOUNT_REQUIRED")
+				}
+				price, err := domain.AmountFromBytes(cl.SqrtPriceX96.Uint256Be)
+				if err != nil {
+					return nil, err
+				}
+				liquidity, err := domain.AmountFromBytes(cl.Liquidity.Uint256Be)
+				if err != nil {
+					return nil, err
+				}
+				state = &domain.ConcentratedSwapState{SqrtPriceX96: price, Tick: cl.Tick, Liquidity: liquidity}
+			}
+			entry.Swaps = append(entry.Swaps, domain.SwapFact{Concentrated: state, LFJBinID: s.LfjBinId, AmountUnit: s.AmountUnit, EventID: s.EventId, TxHash: "0x" + hex.EncodeToString(s.TxHash), TxIndex: s.TxIndex, LogIndex: s.LogIndex, PoolID: s.PoolId, Token0: s.Token0, Token1: s.Token1, Amount0In: amounts[0], Amount1In: amounts[1], Amount0Out: amounts[2], Amount1Out: amounts[3]})
 		}
 		for _, event := range b.Liquidity {
 			if event == nil || len(event.TxHash) != 32 {
@@ -171,7 +199,8 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	decoder, clLiquidity := strings.CutSuffix(u.NormalizedFacts.DecoderVersion, domain.CLLiquidityDecoderSuffix)
+	decoder, clSwap := strings.CutSuffix(u.NormalizedFacts.DecoderVersion, domain.CLSwapStateDecoderSuffix)
+	decoder, clLiquidity := strings.CutSuffix(decoder, domain.CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)
 	version, trident := domain.SplitTridentSwapDecoder(decoder)
 	if version == domain.NativeAvalancheV3HistoryDecoder || version == domain.AvalancheLFJHistoryDecoder ||
@@ -252,6 +281,9 @@ func (u Unit) ValidateFacts() error {
 		}
 		for _, f := range b.Swaps {
 			p, ok := pools[f.PoolID]
+			if (f.Concentrated != nil) != (clSwap && p.ConcentratedCore() != nil) {
+				return errors.New("FACT_CL_SWAP_STATE")
+			}
 			if (f.LFJBinID != nil) != (lfjBinFacts && domain.NativeAvalancheLFJFactPool(p)) {
 				return errors.New("FACT_LFJ_BIN_ID")
 			}
@@ -291,6 +323,53 @@ func (u Unit) ValidateFacts() error {
 	for poolID, bin := range lastBin {
 		if domain.LfjField(pools[poolID].Lfj.Parameters, 232, 24) != uint64(bin) {
 			return errors.New("LFJ_SWAP_ACTIVE_BIN_MISMATCH")
+		}
+	}
+	if clSwap {
+		return validateConcentratedSwapSnapshots(u.NormalizedFacts.Blocks, pools)
+	}
+	return nil
+}
+
+func validateConcentratedSwapSnapshots(blocks []domain.FactBlock, pools map[string]domain.Pool) error {
+	type anchor struct {
+		state        *domain.ConcentratedSwapState
+		block, index uint64
+		liquidity    *big.Int
+	}
+	last := make(map[string]anchor)
+	for _, block := range blocks {
+		// Only events after the last swap in this block can change its
+		// reported state. A later block may have only position changes.
+		for _, swap := range block.Swaps {
+			if state := swap.Concentrated; state != nil {
+				last[swap.PoolID] = anchor{state, block.Block.Number, swap.LogIndex, state.Liquidity.Big()}
+			}
+		}
+		for _, event := range block.Liquidity {
+			update, ok := last[event.PoolID]
+			change := event.Concentrated
+			if !ok || change == nil || (update.block == block.Block.Number && event.LogIndex <= update.index) ||
+				update.state.Tick < change.TickLower || update.state.Tick >= change.TickUpper {
+				continue
+			}
+			if event.Kind == "MINT" {
+				update.liquidity.Add(update.liquidity, change.Liquidity.Big())
+			} else {
+				update.liquidity.Sub(update.liquidity, change.Liquidity.Big())
+			}
+			if update.liquidity.Sign() < 0 || update.liquidity.BitLen() > 128 {
+				return errors.New("V3_ACTIVE_LIQUIDITY_WIDTH")
+			}
+		}
+	}
+	for poolID, update := range last {
+		core := pools[poolID].ConcentratedCore()
+		if core == nil || core.SqrtPriceX96 != update.state.SqrtPriceX96 || core.Tick != update.state.Tick {
+			return errors.New("V3_PRICE_EVENT_MISMATCH")
+		}
+		if core.Liquidity != domain.Amount(update.liquidity.String()) {
+			return errors.New("V3_ACTIVE_LIQUIDITY_MISMATCH")
 		}
 	}
 	return nil

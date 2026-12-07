@@ -504,8 +504,8 @@ impl Solver<'_, '_, '_> {
                         && candidate.routes.len() < old.routes.len())))
     }
 
-    /// For a given subset and cumulative target, only the smallest input
-    /// can improve a completion when the independent paths settle exactly.
+    /// Rank an independent prefix by required input, then actual delivery.
+    /// If delivery hits a width limit, a discarded prefix may still fit.
     fn independent_grid(
         &mut self,
         splits: usize,
@@ -516,6 +516,7 @@ impl Solver<'_, '_, '_> {
         #[derive(Clone)]
         struct Cell {
             input: BigUint,
+            gross: BigUint,
             previous: Option<(usize, usize, usize)>,
         }
         let base: BTreeMap<_, _> = self
@@ -524,6 +525,7 @@ impl Solver<'_, '_, '_> {
             .map(|pool| (pool.pool_id.clone(), pool.clone()))
             .collect();
         let snapshot = ExactOutSnapshot::new(&base, self.funds)?;
+        let output_bits = if self.pools.first().is_some_and(|pool| pool.chain_key.starts_with("solana:")) { 64 } else { 256 };
         let parts = self.limits.parts;
         let boundaries = &self.boundaries;
         let width = parts + 1;
@@ -532,9 +534,10 @@ impl Solver<'_, '_, '_> {
         let mut cells = vec![None; count * width];
         cells[0] = Some(Cell {
             input: BigUint::zero(),
+            gross: BigUint::zero(),
             previous: None,
         });
-        let mut quotes = BTreeMap::<(usize, BigUint), Option<Amount>>::new();
+        let mut quotes = BTreeMap::<(usize, BigUint), Option<(Amount, Amount)>>::new();
         let mut best_mask: Option<usize> = None;
         let mut needs_ordered_replay = false;
         let mut grid_evaluation_limit = false;
@@ -560,6 +563,7 @@ impl Solver<'_, '_, '_> {
                     self.execution
                         .check(self.best.is_some() || best_mask.is_some())?;
                     let current_input = current.input.clone();
+                    let current_gross = current.gross.clone();
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
                             continue;
@@ -582,7 +586,7 @@ impl Solver<'_, '_, '_> {
                                 Entry::Occupied(entry) => entry.into_mut(),
                                 Entry::Vacant(entry) => {
                                     if needs_ordered_replay {
-                                        // Finish strict-delivery combinations from the cache
+                                        // Finish combinations from the cache
                                         // and leave further probes to ordered replay.
                                         continue;
                                     }
@@ -605,20 +609,20 @@ impl Solver<'_, '_, '_> {
                                         Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
                                         Err(_) => None,
                                     };
-                                    if quote.as_ref().is_some_and(|quote| quote.amount_out > target) {
-                                        // Gross output is a tie-breaker and has a width limit.
-                                        // One minimum-input cell cannot represent both constraints.
-                                        needs_ordered_replay = true;
-                                    }
-                                    let quote = quote.filter(|quote| quote.amount_out == target);
-                                    entry.insert(quote.map(|quote| quote.amount_in))
+                                    let quote = quote.filter(|quote| quote.amount_out >= target);
+                                    entry.insert(quote.map(|quote| (quote.amount_in, quote.amount_out)))
                                 }
                             };
-                            let Some(quote) = quote.as_ref() else {
+                            let Some((required, delivered)) = quote.as_ref() else {
                                 continue;
                             };
-                            let input = &current_input + &quote.0;
+                            let input = &current_input + &required.0;
                             if input.bits() > 256 {
+                                continue;
+                            }
+                            let gross = &current_gross + &delivered.0;
+                            if gross.bits() > output_bits {
+                                needs_ordered_replay = true;
                                 continue;
                             }
                             if input > self.max_input.0 {
@@ -633,24 +637,26 @@ impl Solver<'_, '_, '_> {
                             let position = next_mask * width + end;
                             if cells[position]
                                 .as_ref()
-                                .is_some_and(|cell| cell.input <= input)
+                                .is_some_and(|cell| {
+                                    cell.input < input || (cell.input == input && cell.gross >= gross)
+                                })
                             {
                                 continue;
                             }
                             if end == parts {
                                 if best_mask.is_none_or(|best| {
-                                    let best_input = &cells[best * width + parts]
+                                    let incumbent = cells[best * width + parts]
                                         .as_ref()
-                                        .expect("winning cell")
-                                        .input;
-                                    (&input, next_mask.count_ones())
-                                        < (best_input, best.count_ones())
+                                        .expect("winning cell");
+                                    (&input, std::cmp::Reverse(&gross), next_mask.count_ones())
+                                        < (&incumbent.input, std::cmp::Reverse(&incumbent.gross), best.count_ones())
                                 }) {
                                     best_mask = Some(next_mask);
                                 }
                             }
                             cells[position] = Some(Cell {
                                 input,
+                                gross,
                                 previous: Some((mask, used, index)),
                             });
                         }
@@ -664,10 +670,9 @@ impl Solver<'_, '_, '_> {
         // unaffordable allocation exists. Leave that case to ordered replay.
         let needs_input_check = input_pruned && best_mask.is_none() && !self.over_budget;
         if let Some(mut mask) = best_mask {
-            let expected = &cells[mask * width + parts]
+            let expected = cells[mask * width + parts]
                 .as_ref()
-                .expect("winning cell")
-                .input;
+                .expect("winning cell");
             let mut end = parts;
             let mut proposals = Vec::new();
             let mut plan = Vec::new();
@@ -710,7 +715,7 @@ impl Solver<'_, '_, '_> {
                 }
                 Err(error) => return Err(error),
             };
-            if &allocation.required_input.0 != expected || allocation.gross_output() != self.output
+            if allocation.required_input.0 != expected.input || allocation.gross_output().0 != expected.gross
             {
                 return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
             }

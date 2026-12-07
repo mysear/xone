@@ -363,7 +363,7 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 		}
 		completedReceipts = receipts
 		if completeBlock {
-			facts, e = decodeBlockFacts(ctx, ref, receipts, a.Chain.Pools, swapDecoderVersion(a.Chain))
+			facts, e = decodeBlockFacts(ctx, ref, receipts, a.Chain.Pools, swapDecoderVersion(a.Chain)+domain.CLSwapStateDecoderSuffix)
 			if e != nil {
 				return ref, nil, domain.FactBlock{}, e
 			}
