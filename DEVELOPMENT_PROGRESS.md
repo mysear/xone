@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- FAST 报价的 ExactIn 和 ExactOut 在候选已通过执行计划构建后，用其零费用金额与已核实费用的同快照候选比较。严格落后的候选跳过普通费用仿真，仍保留整数结果用于拆单细化与共享执行。单路独立维护费用基准，金额相等的候选继续比较，VERIFIED 沿用完整独立验证候选。质量字段单独披露跳过数量，报价策略更新为 `/141`，功能测试待统一执行。 [费用界](dex-router/crates/quote-api/src/candidate_costs.rs) · [优化器计数](dex-router/crates/optimizer/src/cost_scoring.rs)
+
 - Go 的写者租约绑定链归属和 assignment 版本。PostgreSQL 在续约、基线分配、Kafka 提交检查和已提交水位更新时复核当前归属。Go 在 Kafka 写入帧前和事务提交前复核快照时效、目录及来源条件，原有撤权记录仍可为已过期的快照发布。Solana 的 Yellowstone 发布也在这两个边界复核取消、目录身份和 Bank 时效。新增未过期租约被重分配撤权、帧已发送但提交门禁拒绝的回归，功能测试待统一执行。 [租约](chain-parser-go/internal/control/lease.go) · [Go 发布](chain-parser-go/internal/service/session.go) · [Solana 发布](chain-parser-rust/crates/solana-ingest/src/session.rs)
 
 - ExactIn 和 ExactOut 在网格被截断后，换路和调整共享池的支路顺序时优先复算尚未覆盖的精确整数分配。合并与增路也查同一已评估记录，紧凑到每份一个原子单位的请求仍可用剩余预算比较拓扑。沿用完整重放、费用评分和期限，网格内复算保留原分类。报价策略更新为 `/140`，新增双向网格记录格式的回归，功能测试待统一执行。 [整数分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)

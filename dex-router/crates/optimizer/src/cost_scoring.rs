@@ -27,6 +27,8 @@ pub struct CostRanking {
     pub execution_rejected_candidates: usize,
     pub interrupted_candidates: usize,
     #[serde(skip_serializing_if = "is_zero")]
+    pub zero_fee_dominated_candidates: usize,
+    #[serde(skip_serializing_if = "is_zero")]
     pub fee_topology_probes: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub fee_topology_candidates: usize,
@@ -63,6 +65,10 @@ pub struct CostOptimization<T> {
 pub enum CandidateCost {
     Priced(Amount),
     Unavailable,
+    /// An already priced candidate strictly beats this candidate even at zero
+    /// fees. Its mathematical replay can still seed refinements or shared
+    /// execution without entering the priced set.
+    ZeroFeeBoundDominated,
     /// Independent execution evidence is required and was unavailable.
     ExecutionUnverified,
     ExecutionRejected,
@@ -240,6 +246,7 @@ pub(crate) struct Scorer<'a, A> {
     unverified: usize,
     rejected: usize,
     interrupted: usize,
+    zero_fee_dominated: usize,
     pub(crate) fee_topology_probes: usize,
     pub(crate) fee_topology_candidates: usize,
 }
@@ -262,6 +269,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             unverified: 0,
             rejected: 0,
             interrupted: 0,
+            zero_fee_dominated: 0,
             fee_topology_probes: 0,
             fee_topology_candidates: 0,
         }
@@ -298,7 +306,8 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         else {
             return None;
         };
-        let remaining = max_plans.saturating_sub(self.evaluated + self.interrupted);
+        let remaining =
+            max_plans.saturating_sub(self.evaluated - self.zero_fee_dominated + self.interrupted);
         if *max_plans >= count || remaining < 2 {
             return None;
         }
@@ -346,6 +355,11 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             CandidateCost::Unavailable => {
                 self.evaluated += 1;
                 self.unavailable += 1;
+                return Ok(Admission::Ordered);
+            }
+            CandidateCost::ZeroFeeBoundDominated => {
+                self.evaluated += 1;
+                self.zero_fee_dominated += 1;
                 return Ok(Admission::Ordered);
             }
             CandidateCost::ExecutionRejected => {
@@ -399,7 +413,11 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         Ok(Admission::Ordered)
     }
     pub(crate) fn finish(self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
-        let priced = self.evaluated - self.unavailable - self.unverified - self.rejected;
+        let priced = self.evaluated
+            - self.unavailable
+            - self.unverified
+            - self.rejected
+            - self.zero_fee_dominated;
         let best_split = self.best_splits.entries.into_iter().next();
         let selected = if self.unavailable != 0 {
             None
@@ -416,7 +434,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         };
         let applied = selected.is_some();
         let mut ranking = CostRanking {
-            model_version: "xone-candidate-cost-ranking/4",
+            model_version: "xone-candidate-cost-ranking/5",
             scope: if evaluated_off_grid {
                 "EVALUATED_COMPLETE_ALLOCATIONS_ON_AND_OFF_ORDERED_GRID"
             } else {
@@ -433,6 +451,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             unverified_candidates: self.unverified,
             execution_rejected_candidates: self.rejected,
             interrupted_candidates: self.interrupted,
+            zero_fee_dominated_candidates: self.zero_fee_dominated,
             fee_topology_probes: self.fee_topology_probes,
             fee_topology_candidates: self.fee_topology_candidates,
             cost_adjustment_applied: applied,

@@ -6,6 +6,7 @@ use crate::{
     shared_candidates::{Flow as SharedFlow, FLOWS},
     Cached,
 };
+use num_bigint::BigInt;
 use serde_json::{json, Value};
 use std::{
     cmp::Ordering as RankOrder,
@@ -62,6 +63,66 @@ pub(super) const MIN_ORDINARY_FEE_PLANS: usize = 2;
 pub(super) const MAX_VERIFIED_ORDERED_FALLBACKS: usize = 2;
 pub(super) const SHARED_GROSS_SCOPE: &str = "GROSS_AMOUNTS";
 
+#[derive(Default)]
+struct OrdinaryFeeBounds {
+    best: Option<BigInt>,
+    best_single: Option<BigInt>,
+}
+
+impl OrdinaryFeeBounds {
+    fn improves(score: &BigInt, incumbent: &BigInt, exact_out: bool) -> bool {
+        if exact_out {
+            score < incumbent
+        } else {
+            score > incumbent
+        }
+    }
+
+    fn record(&mut self, amount: &Amount, fee: &Amount, exact_out: bool, single: bool) {
+        let score = fee_adjusted_objective(amount, fee, exact_out);
+        if single
+            && self.best_single.as_ref().is_none_or(|old| Self::improves(&score, old, exact_out))
+        {
+            self.best_single = Some(score.clone());
+        }
+        if self.best.as_ref().is_none_or(|old| Self::improves(&score, old, exact_out)) {
+            self.best = Some(score);
+        }
+    }
+
+    fn dominates(&self, amount: &Amount, exact_out: bool, single: bool) -> bool {
+        // Keep the independently priced single-route baseline even if a
+        // split has already improved the overall economic objective.
+        let incumbent = if single { &self.best_single } else { &self.best };
+        incumbent.as_ref().is_some_and(|old| {
+            let optimistic = fee_adjusted_objective(amount, &Amount::zero(), exact_out);
+            Self::improves(old, &optimistic, exact_out)
+        })
+    }
+}
+
+#[test]
+fn zero_fee_bounds_preserve_exact_amount_ties_and_the_single_route_baseline() {
+    let amount = |value: u64| Amount::checked(value.into()).unwrap();
+    let mut exact_in = OrdinaryFeeBounds::default();
+    exact_in.record(&amount(120), &amount(3), false, false);
+    assert!(exact_in.dominates(&amount(116), false, false));
+    assert!(!exact_in.dominates(&amount(117), false, false));
+    assert!(!exact_in.dominates(&amount(116), false, true));
+    exact_in.record(&amount(115), &amount(4), false, true);
+    assert!(exact_in.dominates(&amount(110), false, true));
+    assert!(!exact_in.dominates(&amount(111), false, true));
+
+    let mut exact_out = OrdinaryFeeBounds::default();
+    exact_out.record(&amount(90), &amount(5), true, false);
+    assert!(exact_out.dominates(&amount(96), true, false));
+    assert!(!exact_out.dominates(&amount(95), true, false));
+    assert!(!exact_out.dominates(&amount(96), true, true));
+    exact_out.record(&amount(100), &amount(3), true, true);
+    assert!(exact_out.dominates(&amount(104), true, true));
+    assert!(!exact_out.dominates(&amount(103), true, true));
+}
+
 pub(crate) struct Model {
     config: Arc<ConfigSnapshot>,
     backend: Option<Arc<LocalSimulation>>,
@@ -86,6 +147,7 @@ pub(crate) struct Model {
     require_solana_execution: bool,
     ordered: OrderedComparison,
     gross_ordered: OrderedComparison,
+    ordinary_fee_bounds: Option<OrdinaryFeeBounds>,
     op_fee_reserves: Option<OpFeeReserves>,
 }
 
@@ -145,6 +207,7 @@ impl Model {
             require_solana_execution: verified_quote && solana,
             ordered: OrderedComparison::default(),
             gross_ordered: OrderedComparison::default(),
+            ordinary_fee_bounds: (!verified_quote).then(OrdinaryFeeBounds::default),
             op_fee_reserves,
         }
     }
@@ -297,12 +360,22 @@ impl Model {
         exact_out: bool,
     ) -> Result<CandidateCost> {
         self.check_request()?;
-        let plan_hash = match &selection {
-            Selection::ExactIn(c) => &c.plan.plan_hash,
-            Selection::ExactOut(c) => &c.plan.plan_hash,
+        let (plan_hash, single) = match &selection {
+            Selection::ExactIn(c) => (&c.plan.plan_hash, c.plan.allocation.routes.len() == 1),
+            Selection::ExactOut(c) => (&c.plan.plan_hash, c.plan.allocation.routes.len() == 1),
         };
         if let Some(assessment) = self.assessed_plans.get(plan_hash) {
             return Ok(assessment.clone());
+        }
+        let amount = if exact_out { input } else { output };
+        if self.unavailable.is_empty()
+            && self.ordinary_fee_bounds.as_ref().is_some_and(|bounds| {
+                bounds.dominates(amount, exact_out, single)
+            })
+        {
+            // Nonnegative fees cannot close this gap. The incumbent also
+            // beats the candidate on gross amounts if valuation later fails.
+            return Ok(CandidateCost::ZeroFeeBoundDominated);
         }
         if self.ordinary_fee_budget_exhausted && self.shared_candidates_available {
             return Ok(CandidateCost::SharedBasisAfterFeeBudget);
@@ -318,6 +391,11 @@ impl Model {
         } else {
             assessment
         };
+        if let (Some(bounds), CandidateCost::Priced(fee)) =
+            (&mut self.ordinary_fee_bounds, &assessment)
+        {
+            bounds.record(amount, fee, exact_out, single);
+        }
         if let Some(selection) = alternate {
             if let CandidateCost::Priced(fee) = &assessment {
                 self.ordered.consider(PreferredOrdered {

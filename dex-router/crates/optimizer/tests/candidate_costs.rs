@@ -80,6 +80,42 @@ fn execution() -> OptimizationExecution<'static> {
 }
 
 #[test]
+fn zero_fee_bound_skip_is_distinct_from_pricing_and_execution_rejection() {
+    let pools = [bound_pool(1, 1000, 3000), bound_pool(2, 1000, 2000)];
+    let input = amount(100);
+    let paths = paths_for_pair(&pools, SELL, BUY, 100, 1);
+    let first = &pools[0].pool_id;
+    let priced = xone_optimizer::optimize_with_candidate_checks(
+        &pools,
+        &paths,
+        &input,
+        limits(1, 1, 16),
+        RefinementExecution {
+            execution: execution(),
+            refine_until: Instant::now() + Duration::from_secs(10),
+        },
+        &mut |plan| {
+            Ok(if &plan.routes[0].path.edges[0].pool_id == first {
+                CandidateCost::Priced(amount(1))
+            } else {
+                CandidateCost::ZeroFeeBoundDominated
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        &priced.optimization.allocation.routes[0].path.edges[0].pool_id,
+        first
+    );
+    assert_eq!(priced.ranking.evaluated_candidates, 2);
+    assert_eq!(priced.ranking.priced_candidates, 1);
+    assert_eq!(priced.ranking.zero_fee_dominated_candidates, 1);
+    assert_eq!(priced.ranking.execution_rejected_candidates, 0);
+    assert_eq!(priced.ranking.unavailable_candidates, 0);
+    assert!(priced.ranking.cost_adjustment_applied);
+}
+
+#[test]
 fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
     let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 2000)];
     let input = amount(400);
