@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
@@ -106,6 +107,11 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 	if cfg.MaxCandidates < 1 || len(cfg.Sources) > 256 {
 		return nil, errors.New("HISTORY_CATALOG_BUDGET")
 	}
+	if cfg.TimeoutMS > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(cfg.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
 	max := cfg.MaxCandidates
 	if max > 1024 {
 		max = 1024
@@ -128,7 +134,11 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		return nil, errors.New("HISTORY_CATALOG_BUDGET")
 	}
 	remainingLogs := cfg.MaxLogs
+	remainingBytes := int64(cfg.MaxBytes)
 	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if cfg.MaxLogs > 0 {
 			if len(receipt.Logs) > remainingLogs {
 				return nil, errors.New("HISTORY_CATALOG_BUDGET")
@@ -138,6 +148,16 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		for _, log := range receipt.Logs {
 			if e := ctx.Err(); e != nil {
 				return nil, e
+			}
+			if cfg.MaxBytes > 0 {
+				cost := int64(len(log.Address) + len(log.BlockHash) + len(log.TxHash) + len(log.Data) + 64)
+				for _, topic := range log.Topics {
+					cost += int64(len(topic))
+				}
+				if cost > remainingBytes {
+					return nil, errors.New("HISTORY_CATALOG_BUDGET")
+				}
+				remainingBytes -= cost
 			}
 			source, ok := sources[strings.ToLower(log.Address)]
 			if !ok || len(log.Topics) == 0 || strings.ToLower(log.Topics[0]) != source.topic {
