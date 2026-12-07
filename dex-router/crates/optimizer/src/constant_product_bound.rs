@@ -114,6 +114,10 @@ impl<'a> PoolIndex<'a> {
         (by_id.len() == pools.len()).then_some(Self { by_id })
     }
 
+    pub(super) fn pools_by_id(&self) -> &BTreeMap<&'a str, &'a Pool> {
+        &self.by_id
+    }
+
     pub fn evaluate<'path>(
         &self,
         paths: impl IntoIterator<Item = &'path [Edge]>,

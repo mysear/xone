@@ -463,10 +463,7 @@ pub(super) fn off_grid_proposals<'a>(
     let Some(index) = constant_product_bound::PoolIndex::new(pools) else {
         return Vec::new();
     };
-    let by_id: BTreeMap<_, _> = pools
-        .iter()
-        .map(|pool| (pool.pool_id.as_str(), pool))
-        .collect();
+    let by_id = index.pools_by_id();
     let candidates = paths
         .enumerate()
         .take_while(|_| can_continue())
@@ -476,7 +473,7 @@ pub(super) fn off_grid_proposals<'a>(
             }
             let (reserve_only, has_reserve) = edges.iter().try_fold((true, false), |(reserve_only, has_reserve), edge| {
                 let pool = by_id.get(edge.pool_id.as_str())?;
-                if !isolated_pool_accounting(pool) || transfers_managed_bpt(pool, &by_id) {
+                if !isolated_pool_accounting(pool) || transfers_managed_bpt(pool, by_id) {
                     return None;
                 }
                 let reserve = index.split_edge_uses_reserves(edge, quantity)?;
@@ -527,7 +524,7 @@ pub(super) fn off_grid_proposals<'a>(
             || !tried_subsets.insert(
                 selected.iter().map(|(position, _, _, _)| *position).collect::<Vec<_>>(),
             )
-            || !independent_paths_indexed(&by_id, paths())
+            || !independent_paths_indexed(by_id, paths())
         {
             continue;
         }
