@@ -1155,16 +1155,18 @@ fn optimize_inner<'a>(
             // Full replay enforces the input cap on the actual shard sizes.
             let first_only = solver.requires_first_route.clone();
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
-            let seeds = capacity_seeds(&by_id, output, splits, Some(max_input), false, &first_only, probes())
+            let execution = solver.execution;
+            let can_continue = move || execution.check_deadline().is_ok();
+            let seeds = capacity_seeds(&by_id, output, splits, Some(max_input), false, &first_only, probes(), can_continue)
                 .chain(capacity_seeds(
-                    &by_id, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(),
+                    &by_id, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(), can_continue,
                 ))
                 .chain(capacity_seeds(
-                    &by_id, output, splits, Some(max_input), true, &first_only, probes().chain(oversized_probes.clone()),
+                    &by_id, output, splits, Some(max_input), true, &first_only, probes().chain(oversized_probes.clone()), can_continue,
                 ))
                 .chain(capacity_seeds(
                     &by_id, output, splits, Some(max_input), true, &first_only,
-                    cheap_probes.iter().copied().chain(oversized_probes),
+                    cheap_probes.iter().copied().chain(oversized_probes), can_continue,
                 ));
             for mut seed in seeds {
                 if solver.evaluations == limits.max_evaluations

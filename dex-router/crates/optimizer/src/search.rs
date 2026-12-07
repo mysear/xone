@@ -236,7 +236,9 @@ pub(super) fn capacity_seeds<'a>(
     allow_shrunk_final: bool,
     first_only: &'a [bool],
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
+    can_continue: impl Fn() -> bool + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
+    let probes = probes.take_while(move |_| can_continue());
     let (complete, first) = greedy_capacity_seed(
         by_id, target, max_splits, input_limit, allow_shrunk_final, false, first_only, probes.clone(),
     );
@@ -355,7 +357,7 @@ fn capacity_seed_can_skip_a_route_blocking_two_disjoint_shards() {
     let target: Amount = "10".parse().unwrap();
     let seed = capacity_seeds(&BTreeMap::new(), &target, 2, Some(&target), false, &[], paths.iter().enumerate().map(
         |(index, path)| (index, &half, &half, path.as_slice()),
-    )).next();
+    ), || true).next();
     assert_eq!(seed, Some(vec![(1, 5u32.into()), (2, 5u32.into())]));
 }
 
@@ -370,7 +372,7 @@ fn capacity_seed_keeps_the_last_slot_for_a_shard_that_can_finish() {
     let probes = paths.iter().zip(&amounts).enumerate().map(|(index, (path, amount))| {
         (index, amount, amount, path.as_slice())
     });
-    let seed = capacity_seeds(&BTreeMap::new(), &target, 2, None, false, &[], probes).next();
+    let seed = capacity_seeds(&BTreeMap::new(), &target, 2, None, false, &[], probes, || true).next();
     assert_eq!(seed, Some(vec![(0, 4u32.into()), (3, 6u32.into())]));
 }
 
@@ -1359,10 +1361,12 @@ fn optimize_inner<'a>(
                 .then_with(|| right.amount_in.cmp(&left.amount_in))
             });
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
+            let execution = solver.execution;
+            let can_continue = move || execution.check_deadline().is_ok();
             let seeds = capacity_seeds(
-                &by_id, input, splits, None, false, &[], efficient_probes.iter().copied(),
+                &by_id, input, splits, None, false, &[], efficient_probes.iter().copied(), can_continue,
             )
-            .chain(capacity_seeds(&by_id, input, splits, None, false, &[], probes));
+            .chain(capacity_seeds(&by_id, input, splits, None, false, &[], probes, can_continue));
             for seed in seeds {
                 if solver.evaluations == limits.max_evaluations
                     || (solver.best.is_some() && solver.evaluations >= improvement_limit)

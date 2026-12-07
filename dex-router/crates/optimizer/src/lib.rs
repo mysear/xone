@@ -196,6 +196,7 @@ pub fn optimize(
 ) -> Result<Allocation> {
     optimize_bounded(pools, paths, input, parts, max_splits, cost, None)
 }
+#[derive(Clone, Copy)]
 pub struct OptimizationExecution<'a> {
     pub budget: Option<(&'a AtomicBool, Instant)>,
     pub funds: Option<Funds<'a>>,
@@ -208,6 +209,7 @@ pub struct RefinementExecution<'a> {
 
 const REFINEMENT_CUTOFF: &str = "OPTIMIZER_REFINEMENT_CUTOFF";
 
+#[derive(Clone, Copy)]
 struct AllocationExecution<'a> {
     runtime: OptimizationExecution<'a>,
     refinement_until: Option<Instant>,
