@@ -1,7 +1,9 @@
 package reducer
 
 import (
+	"encoding/json"
 	"math/big"
+	"os"
 	"testing"
 
 	"xone/chain-parser-go/internal/domain"
@@ -35,6 +37,104 @@ func TestV3SameBucketSwapBindsParentPriceFeeAndAmounts(t *testing.T) {
 			t.Fatalf("input %s output %s: %v", tc.input, tc.output, err)
 		}
 	}
+}
+
+func TestV3CoveredCrossingReplaysUniswapSDKAmounts(t *testing.T) {
+	raw, err := os.ReadFile("../../../dex-router/test/contracts/v3-quotes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bank struct {
+		Cases []struct {
+			Name       string      `json:"name"`
+			Pool       domain.Pool `json:"pool"`
+			ZeroForOne bool        `json:"zero_for_one"`
+			Expected   struct {
+				domain.ConcentratedSwapState
+				Consumed domain.Amount `json:"consumed_in"`
+				Output   domain.Amount `json:"amount_out"`
+			} `json:"expected"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &bank); err != nil {
+		t.Fatal(err)
+	}
+	wanted := map[string]bool{
+		"case-0-true-1":         true, // Cross at the current price, then pay only fee.
+		"case-0-true-20000000":  true,
+		"case-0-false-30000000": true,
+		"case-2-false-10000000": true,
+		"case-5-true-1000000":   true, // Cross a range with zero active liquidity.
+		"case-5-false-10000000": true,
+	}
+	for _, vector := range bank.Cases {
+		if !wanted[vector.Name] {
+			continue
+		}
+		delete(wanted, vector.Name)
+		t.Run(vector.Name, func(t *testing.T) {
+			parent := domain.Snapshot{Pools: []domain.Pool{vector.Pool}}
+			swap := domain.SwapFact{PoolID: vector.Pool.PoolID, Concentrated: &vector.Expected.ConcentratedSwapState,
+				Amount0In: "0", Amount1In: vector.Expected.Consumed, Amount0Out: vector.Expected.Output, Amount1Out: "0"}
+			if vector.ZeroForOne {
+				swap.Amount0In, swap.Amount1In, swap.Amount0Out, swap.Amount1Out = vector.Expected.Consumed, "0", "0", vector.Expected.Output
+			}
+			verify := func() error {
+				return validateSwapCrossings(parent, []domain.FactBlock{{Swaps: []domain.SwapFact{swap}}})
+			}
+			if err := verify(); err != nil {
+				t.Fatal(err)
+			}
+			wrong := vector.Expected.Output.Big()
+			wrong.Add(wrong, big.NewInt(1))
+			if vector.ZeroForOne {
+				swap.Amount1Out = domain.Amount(wrong.String())
+			} else {
+				swap.Amount0Out = domain.Amount(wrong.String())
+			}
+			if err := verify(); err != errV3StepAmount {
+				t.Fatalf("wrong output accepted at the same post-state: %v", err)
+			}
+		})
+	}
+	if len(wanted) != 0 {
+		t.Fatalf("missing SDK vectors: %v", wanted)
+	}
+}
+
+func TestV3ReplayBitmapKeepsEmptyWordBoundariesAndZeroNetPositions(t *testing.T) {
+	bitmap := newV3ReplayBitmap(&domain.V3State{TickSpacing: 1,
+		TickWords: []domain.V3BitmapWord{{WordPos: -1, Bitmap: "0"}, {WordPos: 0, Bitmap: "0"}},
+	})
+	assertBoundary := func(start int32, zeroForOne bool, expected int32, live bool) {
+		t.Helper()
+		if tick, initialized, covered := bitmap.nextBoundary(start, zeroForOne); !covered || tick != expected || initialized != live {
+			t.Fatalf("boundary: %d initialized=%t covered=%t", tick, initialized, covered)
+		}
+	}
+	assertBoundary(-1, true, -256, false)
+	assertBoundary(-1, false, 255, false)
+	for _, upper := range []bool{false, true} {
+		if err := bitmap.applyPosition(4, big.NewInt(10), upper); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertBoundary(-1, false, 4, true)
+	active := big.NewInt(5)
+	position, err := bitmap.position(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	position.Cross(active, false)
+	if active.Int64() != 5 {
+		t.Fatal("net-zero position changed active liquidity")
+	}
+	for _, upper := range []bool{false, true} {
+		if err := bitmap.applyPosition(4, big.NewInt(-10), upper); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertBoundary(-1, false, 255, false)
 }
 
 func TestV3SwapStepAllowsExactOutCapAndExactInFeeRemainder(t *testing.T) {

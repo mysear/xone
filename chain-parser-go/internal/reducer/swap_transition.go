@@ -19,6 +19,7 @@ type v3SwapReplay struct {
 	liquidity *big.Int
 	price     *big.Int
 	feePips   uint64
+	bitmap    *v3ReplayBitmap
 }
 
 func newV3SwapReplay(parent *domain.V3State) *v3SwapReplay {
@@ -111,6 +112,11 @@ func (r *v3SwapReplay) applySwap(fact domain.SwapFact) error {
 		if delta.Add(delta, r.liquidity).Cmp(liquidity) != 0 {
 			return errors.New("V3_SWAP_CROSSING_LIQUIDITY_MISMATCH")
 		}
+		if r.bitmap != nil {
+			if err := r.validateCrossingAmounts(fact); err != nil {
+				return err
+			}
+		}
 	}
 	r.tick, r.liquidity = swap.Tick, liquidity
 	if r.price != nil {
@@ -124,6 +130,14 @@ func (r *v3SwapReplay) applyPosition(event domain.LiquidityFact) error {
 	delta := change.Liquidity.Big()
 	if event.Kind == "BURN" {
 		delta.Neg(delta)
+	}
+	if r.bitmap != nil {
+		if err := r.bitmap.applyPosition(change.TickLower, delta, false); err != nil {
+			return err
+		}
+		if err := r.bitmap.applyPosition(change.TickUpper, delta, true); err != nil {
+			return err
+		}
 	}
 	if change.TickLower <= r.tick && r.tick < change.TickUpper {
 		r.liquidity.Add(r.liquidity, delta)
@@ -157,6 +171,9 @@ func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) er
 			if (pool.Protocol == "uniswap-v3" || pool.Protocol == "pancake-v3") &&
 				pool.TokenBehavior == "standard" && pool.FeeDenominator == 1_000_000 && pool.FeeNumerator < pool.FeeDenominator {
 				replay.price, replay.feePips = core.SqrtPriceX96.Big(), pool.FeeNumerator
+				if replay.price != nil {
+					replay.bitmap = newV3ReplayBitmap(core)
+				}
 			}
 			selected[pool.PoolID] = replay
 		}

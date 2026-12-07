@@ -87,6 +87,18 @@ func (v *V3TickLiquidity) Matches(state *V3State, tick int32) (bool, error) {
 	return v.gross.Cmp(&actual.gross) == 0 && v.net.Cmp(&actual.net) == 0, nil
 }
 
+func (v *V3TickLiquidity) Initialized() bool {
+	return v.gross.Sign() > 0
+}
+
+func (v *V3TickLiquidity) Cross(active *big.Int, zeroForOne bool) {
+	if zeroForOne {
+		active.Sub(active, &v.net)
+	} else {
+		active.Add(active, &v.net)
+	}
+}
+
 func (p Pool) ConcentratedCore() *V3State {
 	switch {
 	case p.PancakeBscLm != nil:
