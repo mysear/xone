@@ -1096,22 +1096,16 @@ impl Api {
         {
             cached.response["quality"]["sharedDag"]["executionSupported"] = true.into();
         }
-        if let Some(backend) = verified_backend {
-            let (verification, evidence) = self
-                .verify_quote(backend, cached.clone().into(), deadline)
+        if verified_backend.is_some() || cost_backend.is_some() {
+            cached.quote_verification_evidence = self
+                .finalize_quote_execution(
+                    verified_backend,
+                    cost_backend.as_ref(),
+                    cached.clone().into(),
+                    &mut cached.response,
+                    deadline,
+                )
                 .await?;
-            cached.response["verification"] = verification;
-            cached.quote_verification_evidence = Some(evidence);
-        }
-        if let Some(backend) = &cost_backend {
-            candidate_costs::disclose_shared_comparisons(
-                &self.config,
-                backend,
-                cached.clone().into(),
-                state_policy::allocation_refinement_cutoff(deadline),
-                &mut cached.response,
-            )
-            .await?;
         }
         self.apply_state_policy(
             &view,
@@ -1976,29 +1970,22 @@ async fn build_transaction(
     ]) {
         return Err(failure(err("INVALID_BUILD_REQUEST")));
     }
-    let explicit_shared = request.shared_prefix_candidate_hash.is_some()
+    let explicit_candidate = request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
-        || request.shared_dag_candidate_hash.is_some()
-        || request.execution_selection_hash.is_some();
-    if !explicit_shared && api.local_simulation.is_some() {
+        || request.shared_dag_candidate_hash.is_some();
+    let mut verified_v2 = false;
+    if let Some(backend) = api.local_simulation.as_ref().filter(|_| !explicit_candidate) {
         let cached = load_simulation_quote(&api, &id)?;
-        request.execution_selection_hash = cached.response()["executionSelectionHash"]
-            .as_str()
-            .map(str::to_owned);
+        let effective = cached.response()["executionSelectionHash"].as_str();
+        if request.execution_selection_hash.is_none() {
+            request.execution_selection_hash = effective.map(str::to_owned);
+        }
+        verified_v2 = backend.fixture().execution_environment.fork == "cancun"
+            && (effective.is_some() || !backend.uses_singleton_cancun())
+            && request.execution_selection_hash.as_deref() == effective
+            && quote_verification::is_verified_v2_execution(cached.response());
     }
-    let shared = explicit_shared || request.execution_selection_hash.is_some();
-    let verified_v2 = !shared
-        && api.local_simulation.as_ref().is_some_and(|backend| {
-            backend.fixture().execution_environment.fork == "cancun"
-                && !backend.uses_singleton_cancun()
-        })
-        && {
-            let cached = load_simulation_quote(&api, &id)?;
-            let verification = &cached.response()["verification"];
-            verification["level"] == "VERIFIED"
-                && verification["simulatorVersion"]
-                    == xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
-        };
+    let shared = explicit_candidate || request.execution_selection_hash.is_some();
     if request.check_evm_simulation && !shared && !verified_v2 {
         let cached = load_simulation_quote(&api, &id)?;
         if !cached.is_trident() || cached.context().chain_key != "evm:137" {
@@ -2383,16 +2370,6 @@ async fn run_simulation(
     } else {
         None
     };
-    if simulation_request.verified_v2_build {
-        api.recheck_verified_quote(
-            cached.quote_verification_evidence(),
-            cached.view(),
-            cached.expires(),
-            deadline,
-        )
-        .await
-        .map_err(failure)?;
-    }
     api.metrics
         .simulation_started
         .fetch_add(1, Ordering::Relaxed);
@@ -2431,19 +2408,32 @@ async fn run_simulation(
             if choice["selectionHash"].as_str() != Some(selection_hash.as_str()) {
                 return Err(bad());
             }
-            let hash = choice["candidateHash"].as_str().ok_or_else(bad)?.to_owned();
-            shared_candidate = Some(match choice["kind"].as_str() {
-                Some("SHARED_DAG") => local_simulation::SharedCandidate::Dag(hash),
-                Some("SHARED_PREFIX") => local_simulation::SharedCandidate::Prefix(hash),
-                Some("SHARED_SUFFIX") => local_simulation::SharedCandidate::Suffix(hash),
-                _ => return Err(bad()),
-            });
+            shared_candidate = Some(
+                local_simulation::SharedCandidate::from_execution_selection(choice)
+                    .map_err(failure)?,
+            );
             Some((selection_hash, choice))
         } else {
             None
         };
-    let backend = if simulation_request.check_evm_simulation
-        && (shared_candidate.is_some() || simulation_request.verified_v2_build)
+    let verified_execution = simulation_request.verified_v2_build
+        || execution_selection.as_ref().is_some_and(|(selection_hash, _)| {
+            cached.response()["executionSelectionHash"] == *selection_hash
+                && quote_verification::is_verified_v2_execution(cached.response())
+        });
+    if verified_execution {
+        api.recheck_verified_quote(
+            cached.quote_verification_evidence(),
+            cached.view(),
+            cached.expires(),
+            deadline,
+        )
+        .await
+        .map_err(failure)?;
+    }
+    let check_evm_simulation = simulation_request.check_evm_simulation || verified_execution;
+    let backend = if check_evm_simulation
+        && (shared_candidate.is_some() || verified_execution)
         && api.config.config.simulation.evm_cancun_verified_rpc_state
         && api.config.config.simulation.evm_cancun_verified_chain == cached.context().chain_key
         && backend.fixture().execution_environment.fork == "cancun"
@@ -2484,9 +2474,7 @@ async fn run_simulation(
             )));
         }
     }
-    let native_backend = simulation_request
-        .check_evm_simulation
-        .then(|| backend.clone());
+    let native_backend = check_evm_simulation.then(|| backend.clone());
     let trident_context_backend = simulation_request
         .check_trident_execution_context
         .then(|| backend.clone());
@@ -2601,13 +2589,16 @@ async fn run_simulation(
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
-    if simulation_request.verified_v2_build {
+    if verified_execution {
         let verification = &cached.response()["verification"];
         let stored = cached
             .quote_verification_evidence()
             .ok_or_else(|| failure(err("SIMULATION_FAILED")))?;
         if stored["nodeSimulation"] != response["nodeSimulation"]
             || stored["bundleHash"] != response["bundleHash"]
+            || stored["workerHash"] != response["workerHash"]
+            || stored["executionSelectionHash"] != response["executionSelectionHash"]
+            || verification["executionSelectionHash"] != response["executionSelectionHash"]
             || verification["evidenceId"] != xone_domain::hash(stored).map_err(failure)?
         {
             return Err(failure(err("SIMULATION_FAILED")));

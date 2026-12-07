@@ -686,13 +686,30 @@ async fn await_execution(
     }
 }
 
-pub(crate) async fn disclose_shared_comparisons(
+pub(super) struct PreferredShared {
+    choice: Value,
+    execution: Value,
+}
+
+impl PreferredShared {
+    pub(super) fn apply(&self, selected: &Selection, quote: &mut Value) -> Result<()> {
+        apply_shared_selection(
+            selected,
+            quote,
+            &self.choice,
+            &self.execution,
+            matches!(selected, Selection::ExactOut(_)),
+        )
+    }
+}
+
+pub(super) async fn disclose_shared_comparisons(
     config: &Arc<ConfigSnapshot>,
     backend: &Arc<LocalSimulation>,
     selected: Selection,
     deadline: Instant,
     response: &mut Value,
-) -> Result<()> {
+) -> Result<Option<PreferredShared>> {
     let mut additional_attempts = 0;
     let exact_out = matches!(selected, Selection::ExactOut(_));
     let ordered_fees_complete =
@@ -822,13 +839,10 @@ pub(crate) async fn disclose_shared_comparisons(
         response["quality"]["budgetExhausted"] = true.into();
     }
     backend.check_current_prices()?;
-    if let Some((_, choice, execution)) = best {
-        if response["verification"]["level"] != "VERIFIED" {
-            apply_shared_selection(&selected, response, &choice, &execution, exact_out)?;
-        }
-        response["quality"]["costRanking"]["executionSelection"] = choice;
-    }
-    Ok(())
+    Ok(best.map(|(_, choice, execution)| {
+        response["quality"]["costRanking"]["executionSelection"] = choice.clone();
+        PreferredShared { choice, execution }
+    }))
 }
 
 fn apply_shared_selection(
@@ -879,6 +893,17 @@ fn apply_shared_selection(
         }
     }
     ordered.insert("planHash".into(), quote["planHash"].clone());
+    let mut bounds = serde_json::Map::new();
+    if let Some(quality) = quote["quality"].as_object_mut() {
+        for key in ["objectiveBound", "graphObjectiveBound", "singleRouteBaseline"] {
+            if let Some(value) = quality.remove(key) {
+                bounds.insert(key.into(), value);
+            }
+        }
+    }
+    if !bounds.is_empty() {
+        ordered.insert("amountComparison".into(), bounds.into());
+    }
     let mut costs = execution["costs"].clone();
     for field in [
         "proposalActivationCostBuyToken",

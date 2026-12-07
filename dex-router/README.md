@@ -38,11 +38,11 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 新报价计算中若恰遇正常快照前进，Router 可在原请求期限内用新视图完整重算一次。重算需要相同的链、解析权威、writer epoch、canonical epoch、池范围和适配器版本，并核对区块和日志水位前进。相邻区块还须核对父哈希。回滚、下线及权威切换沿用原拒绝语义。`/metrics` 的 `xone_quote_refresh_retries_total` 统计触发的重算次数。
 
-VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}/build在先校验有效期/重组后拒绝缺少独立仿真的计划。GET /internal/quotes/{id}/evidence可查看计划与版本证据。不能将该接口用于真实资金可执行报价。
+`VERIFIED` 需要当前链和固定块具备已配置的独立仿真。缺少所需验证时返回 `INDEPENDENT_SIMULATION_UNAVAILABLE`。构建前复核报价有效期、规范链锚点和原验证证据。通过 `GET /internal/quotes/{id}/evidence` 可核对计划及验证记录。
 
 配置标准 V2 共享后缀执行器时，`POST /v1/quotes/{id}/build` 可接收报价 `quality.sharedSuffix.candidateHash` 对应的 `sharedSuffixCandidateHash`。服务按报价快照重放选中的 ExactIn 或 ExactOut 候选，校验授权和成交后返回绑定报价、候选、仿真证据和 calldata 的未签名交易模板。模板的权威为 `PROVIDED_LOCAL_STATE`，`ready` 和 `verified` 均为 `false`。
 
-配置费用比较及共享执行器后，已通过本地独立仿真的共享前缀、后缀或 DAG 若在费用后目标上胜出，`INDICATIVE` 报价会发布该方案的金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额和路线可在 `quality.orderedExecution` 核对。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。`VERIFIED` 报价继续使用其独立验证所覆盖的方案。
+配置费用比较及共享执行器后，经本地独立仿真且在费用后目标上胜出的共享前缀、后缀或 DAG 可用于 `INDICATIVE` 报价。`VERIFIED` 报价还会通过独立节点核对同一交易的结果。共享方案验证不通过时，剩余预算可用于验证原有序方案。获准报价发布该方案的金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额、路线和金额比较可在 `quality.orderedExecution` 核对。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。
 
 内部状态源由本项目配置的journal.source_urls指定。开发源使用同一个内部测试凭据；生产多租户/隔离凭据和Kafka尚未接通。跨项目联调工具会自动生成临时凭据。
 

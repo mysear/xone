@@ -697,22 +697,16 @@ impl Api {
         {
             cached.response["quality"]["sharedDag"]["executionSupported"] = true.into();
         }
-        if let Some(backend) = verified_backend {
-            let (verification, evidence) = self
-                .verify_quote(backend, cached.clone().into(), deadline)
+        if verified_backend.is_some() || cost_backend.is_some() {
+            cached.quote_verification_evidence = self
+                .finalize_quote_execution(
+                    verified_backend,
+                    cost_backend.as_ref(),
+                    cached.clone().into(),
+                    &mut cached.response,
+                    deadline,
+                )
                 .await?;
-            cached.response["verification"] = verification;
-            cached.quote_verification_evidence = Some(evidence);
-        }
-        if let Some(backend) = &cost_backend {
-            candidate_costs::disclose_shared_comparisons(
-                &self.config,
-                backend,
-                cached.clone().into(),
-                crate::state_policy::allocation_refinement_cutoff(deadline),
-                &mut cached.response,
-            )
-            .await?;
         }
         self.apply_state_policy(
             &view,

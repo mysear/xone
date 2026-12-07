@@ -651,7 +651,10 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 status, record = post(f"/internal/quotes/{verified['quoteId']}/evidence")
                 proof = record['quote_verification_evidence']
                 baseline = proof['nodeSimulation']
+                selection_hash = verified.get('executionSelectionHash')
                 require(status == 200 and proof['planHash'] == verified['planHash']
+                        and proof.get('executionSelectionHash') == selection_hash
+                        and verified['verification'].get('executionSelectionHash') == selection_hash
                         and baseline['sourceStateRoot'] == node[1]
                         and baseline['settlement']['actualInputConsumed'] == verified['consumedIn']
                         and baseline['settlement']['actualBuyAmount'] == verified['grossBuyAmount']
@@ -666,6 +669,24 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         and verified_build['bindingHash'] == baseline['bindingHash']
                         and verified_build['planHash'] == verified['planHash']
                         and verified_build['requiresSignature'] and not verified_build['ready'], str(verified_build))
+                if quote.get('executionSelectionHash'):
+                    choice = verified['quality']['costRanking']['executionSelection']
+                    require(selection_hash and choice['selectionHash'] == selection_hash
+                            and verified['routeKind'] == quote['routeKind']
+                            and verified['routes'] == quote['routes']
+                            and verified['consumedIn'] == quote['consumedIn']
+                            and verified['grossBuyAmount'] == quote['grossBuyAmount']
+                            and verified_build['executionSelectionHash'] == selection_hash
+                            and baseline['bindingHash'] == choice['bindingHash'],
+                            'verified quote did not promote the independently verified shared plan')
+                if selection_hash:
+                    verified_simulate_path = f"/v1/quotes/{verified['quoteId']}/simulate"
+                    status, verified_simulation = post(verified_simulate_path, {})
+                    require(status == 200 and verified_simulation['executionSelectionHash'] == selection_hash
+                            and verified_simulation['quoteVerificationEvidenceId'] == verified['verification']['evidenceId']
+                            and verified_simulation['nodeSimulation'] == baseline, str(verified_simulation))
+                    status, explicit_build = post(verified_build_path, {'executionSelectionHash': selection_hash})
+                    require(status == 200 and explicit_build == verified_build, str(explicit_build))
                 (output / 'verified-quote.json').write_text(json.dumps(verified) + '\n')
                 (output / 'verified-build.json').write_text(json.dumps(verified_build) + '\n')
             if rewind:

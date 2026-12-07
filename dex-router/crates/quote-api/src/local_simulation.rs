@@ -47,6 +47,21 @@ pub(crate) enum SharedCandidate {
 }
 
 impl SharedCandidate {
+    pub(crate) fn from_execution_selection(choice: &Value) -> Result<Self> {
+        let invalid = || err("EXECUTION_SELECTION_HASH_MISMATCH");
+        let hash = choice["candidateHash"]
+            .as_str()
+            .filter(|hash| super::valid_candidate_hash(hash))
+            .ok_or_else(invalid)?
+            .to_owned();
+        match choice["kind"].as_str() {
+            Some("SHARED_DAG") => Ok(Self::Dag(hash)),
+            Some("SHARED_PREFIX") => Ok(Self::Prefix(hash)),
+            Some("SHARED_SUFFIX") => Ok(Self::Suffix(hash)),
+            _ => Err(invalid()),
+        }
+    }
+
     pub(crate) fn quality_field(&self) -> &'static str {
         match self {
             Self::Dag(_) => "sharedDag",
