@@ -323,8 +323,8 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 		}
 		// Persist only a fixed, non-sensitive code; recorder/DLQ never touch online.
 		code := "HISTORY_SOURCE_RETRY"
-		if errors.Is(err, evm.ErrHistoryCatalogBudget) {
-			code = evm.ErrHistoryCatalogBudget.Error()
+		if catalogFailure := historyCatalogFailureCode(err); catalogFailure != "" {
+			code = catalogFailure
 		}
 		if e := h.recorder.quarantine(code, "history"); e != nil {
 			err = errors.Join(err, e)

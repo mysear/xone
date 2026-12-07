@@ -18,6 +18,15 @@ import (
 var ErrHistoryClosed = errors.New("HISTORY_CLOSED")
 var ErrHistoryBusy = errors.New("HISTORY_BUSY")
 
+func historyCatalogFailureCode(err error) string {
+	for _, failure := range []error{evm.ErrHistoryCatalogBudget, evm.ErrHistoryCatalogDeadline} {
+		if errors.Is(err, failure) {
+			return failure.Error()
+		}
+	}
+	return ""
+}
+
 // HistorySink is the worker's entire write capability. In particular it cannot
 // install snapshots, commit online records, publish or change ready/generation.
 type HistorySink interface {
@@ -346,6 +355,7 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		return true, nil
 	}
 	code := "HISTORY_SOURCE_RETRY"
+	catalogFailure := historyCatalogFailureCode(e)
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(e, context.Canceled):
 		code = reducer.HistoryCanceledRetry
@@ -353,8 +363,8 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		code = "HISTORY_SOURCE_DEADLINE"
 	case errors.Is(e, reducer.ErrHistoryCapacity):
 		code = "HISTORY_CAPACITY_RETRY"
-	case errors.Is(e, evm.ErrHistoryCatalogBudget):
-		code = evm.ErrHistoryCatalogBudget.Error()
+	case catalogFailure != "":
+		code = catalogFailure
 	case errors.Is(e, reducer.ErrHistoryParentDiscontinuity):
 		code = reducer.ErrHistoryParentDiscontinuity.Error()
 	case errors.Is(e, reducer.ErrHistoryTimestampDiscontinuity):

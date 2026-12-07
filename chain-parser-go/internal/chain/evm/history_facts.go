@@ -12,6 +12,7 @@ import (
 )
 
 var ErrHistoryCatalogBudget = errors.New("HISTORY_CATALOG_BUDGET")
+var ErrHistoryCatalogDeadline = errors.New("HISTORY_CATALOG_DEADLINE")
 
 // ReadFacts reads public execution facts for an explicit historical height.
 // It never calls eth_call, getStorageAt or historical account APIs. Coverage is
@@ -109,7 +110,7 @@ func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatal
 	return batch, candidates, nil
 }
 
-func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, receipts []Receipt) ([]ingest.FactoryCandidate, error) {
+func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, receipts []Receipt) (_ []ingest.FactoryCandidate, err error) {
 	cfg := a.Chain.DynamicCatalog
 	if cfg == nil {
 		return nil, nil
@@ -118,9 +119,15 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		return nil, ErrHistoryCatalogBudget
 	}
 	if cfg.TimeoutMS > 0 {
+		parent := ctx
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(cfg.TimeoutMS)*time.Millisecond)
 		defer cancel()
+		defer func() {
+			if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
+				err = errors.Join(ErrHistoryCatalogDeadline, err)
+			}
+		}()
 	}
 	max := cfg.MaxCandidates
 	if max > 1024 {
