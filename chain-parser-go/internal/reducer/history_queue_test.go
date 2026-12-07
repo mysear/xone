@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/cockroachdb/pebble"
 	"os"
 	"os/exec"
@@ -803,6 +804,85 @@ func TestHistoryProofCannotCrossAConflictWithANonAdjacentCommittedBlock(t *testi
 	group.ProofBlocks[0] = committed
 	if err = queue.Complete(ctx, first, historyBatch(1), nil, group); err != nil {
 		t.Fatal("failed commit advanced the cursor", err)
+	}
+}
+
+func TestHistoryProofMustLinkToAnAdjacentCommittedFact(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		target, proof, fact uint64
+	}{
+		{"boundary after the target neighbor", 1, 2, 3},
+		{"committed child beyond the target", 1, 3, 4},
+		{"committed parent before the target", 5, 3, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			batch := func(height uint64) domain.FactBatch {
+				facts := historyBatch(height)
+				facts.Blocks[0].Block.Hash = fmt.Sprintf("0x%064x", height)
+				facts.Blocks[0].Block.ParentHash = fmt.Sprintf("0x%064x", height-1)
+				facts.Blocks[0].Block.TimestampMS = height * 1000
+				return facts
+			}
+			ctx := t.Context()
+			queue := historyQueue(t, store, 8)
+			now := time.Now()
+			if err = queue.Enqueue(ctx, []domain.Gap{{From: tc.fact, To: tc.fact}}); err != nil {
+				t.Fatal(err)
+			}
+			neighbor, err := queue.Claim(ctx, now)
+			if err != nil || neighbor.Height != tc.fact {
+				t.Fatal(neighbor, err)
+			}
+			if err = queue.Complete(ctx, neighbor, batch(tc.fact), nil); err != nil {
+				t.Fatal(err)
+			}
+			if err = queue.Enqueue(ctx, []domain.Gap{{From: tc.target, To: tc.target}}); err != nil {
+				t.Fatal(err)
+			}
+			first, err := queue.Claim(ctx, now)
+			if err != nil || first.Height != tc.target {
+				t.Fatal(first, err)
+			}
+			check, err := queue.ClaimBlockCheck(ctx, first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			supporting := batch(tc.proof).Blocks[0].Block
+			conflicting := supporting
+			if tc.fact > tc.proof {
+				conflicting.Hash = "0x" + strings.Repeat("cd", 32)
+			} else {
+				conflicting.ParentHash = "0x" + strings.Repeat("cd", 32)
+			}
+			if err = check(conflicting); !errors.Is(err, ErrHistoryParentDiscontinuity) {
+				t.Fatal("read accepted a proof crossing a committed boundary", err)
+			}
+			if err = check(supporting); err != nil {
+				t.Fatal("read rejected a linking proof header", err)
+			}
+			groupID := strings.Repeat("ca", 32)
+			raw := ingest.RawRef{ID: groupID, Digest: groupID, Owner: ingest.Owner{Chain: queue.Chain(), Height: tc.target}}
+			group := HistoryRawGroup{
+				ID: groupID, Pins: []HistoryRawPin{{Raw: raw, Reference: groupID}}, ReplayInput: raw.ID,
+				ProofBlocks: []domain.BlockRef{conflicting},
+			}
+			if err = queue.Complete(ctx, first, batch(tc.target), nil, group); !errors.Is(err, ErrHistoryParentDiscontinuity) {
+				t.Fatal("commit accepted a proof crossing a committed boundary", err)
+			}
+			if _, err = queue.RawReceipt(ctx, groupID); !errors.Is(err, pebble.ErrNotFound) {
+				t.Fatal("rejected proof became durable", err)
+			}
+			group.ProofBlocks[0] = supporting
+			if err = queue.Complete(ctx, first, batch(tc.target), nil, group); err != nil {
+				t.Fatal("linking proof failed to commit", err)
+			}
+		})
 	}
 }
 

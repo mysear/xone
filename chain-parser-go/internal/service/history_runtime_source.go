@@ -312,10 +312,13 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 			return batch, nil, err
 		}
 		ctx = evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
-			if err := check(ref); err != nil {
+			err := check(ref)
+			if errors.Is(err, reducer.ErrHistoryParentDiscontinuity) ||
+				errors.Is(err, reducer.ErrHistoryTimestampDiscontinuity) ||
+				errors.Is(err, reducer.ErrHistoryBaselineAnchor) {
 				return errors.Join(evm.ErrPinnedBlockMismatch, err)
 			}
-			return nil
+			return err
 		})
 	}
 	// Keep prior identity evidence as a parent when refreshing. A local rate

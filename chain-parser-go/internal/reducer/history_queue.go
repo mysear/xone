@@ -1251,6 +1251,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	if e = anchors.check(block); e != nil {
 		return e
 	}
+	lookupProofNeighbor := q.historyProofLookup(d)
 	for _, supporting := range proofBlocks {
 		if e = ctx.Err(); e != nil {
 			return e
@@ -1258,12 +1259,8 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 		if e = anchors.checkProofHeader(supporting); e != nil {
 			return e
 		}
-		if anchors.outsideNeighbors(supporting.Number) {
-			known, err := q.historyNeighbor(d, supporting.Number)
-			if err != nil {
-				return err
-			}
-			if err = checkCommittedProofHeader(supporting, known); err != nil {
+		if supporting.Number != block.Number {
+			if err := checkHistoryProofNeighbors(supporting, lookupProofNeighbor); err != nil {
 				return err
 			}
 		}
@@ -1685,30 +1682,22 @@ func (q *HistoryQueue) ClaimBlockCheck(ctx context.Context, claim HistoryClaim) 
 	}
 	identity := historyQueueDisk{Chain: d.Chain, DatasetID: d.DatasetID, Revision: d.Revision}
 	var checkMu sync.Mutex
-	knownBlocks := make(map[uint64]domain.BlockRef)
+	lookup := q.historyProofLookup(identity)
 	return func(block domain.BlockRef) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := anchors.checkProofHeader(block); err != nil || !anchors.outsideNeighbors(block.Number) {
+		if err := anchors.checkProofHeader(block); err != nil || block.Number == anchors.height {
 			return err
 		}
 		checkMu.Lock()
 		defer checkMu.Unlock()
-		if known, ok := knownBlocks[block.Number]; ok {
-			return checkCommittedProofHeader(block, known)
-		}
 		q.store.mu.RLock()
 		defer q.store.mu.RUnlock()
 		if q.store.closed || q.store.failed {
 			return ErrOwnerReopenRequired
 		}
-		known, err := q.historyNeighbor(identity, block.Number)
-		if err != nil {
-			return err
-		}
-		knownBlocks[block.Number] = known
-		return checkCommittedProofHeader(block, known)
+		return checkHistoryProofNeighbors(block, lookup)
 	}, nil
 }
 
@@ -1748,6 +1737,63 @@ func (q *HistoryQueue) historyNeighbor(d historyQueueDisk, height uint64) (domai
 	return saved.Blocks[0].Block, nil
 }
 
+// Facts in this revision are immutable. Cache hits only: a concurrent claim
+// can commit a previously missing neighbor while the proof is being fetched.
+// The caller holds the store lock and serializes access to the lookup.
+func (q *HistoryQueue) historyProofLookup(d historyQueueDisk) func(uint64) (domain.BlockRef, error) {
+	known := make(map[uint64]domain.BlockRef)
+	return func(height uint64) (domain.BlockRef, error) {
+		if block, ok := known[height]; ok {
+			return block, nil
+		}
+		block, err := q.historyNeighbor(d, height)
+		if err == nil && block.ChainKey != "" {
+			known[height] = block
+		}
+		return block, err
+	}
+}
+
+func checkHistoryProofNeighbors(block domain.BlockRef, lookup func(uint64) (domain.BlockRef, error)) error {
+	known, err := lookup(block.Number)
+	if err != nil {
+		return err
+	}
+	if err = checkCommittedProofHeader(block, known); err != nil {
+		return err
+	}
+	if block.Number > 0 {
+		parent, err := lookup(block.Number - 1)
+		if err != nil {
+			return err
+		}
+		if err = checkHistoryLink(parent, block); err != nil {
+			return err
+		}
+	}
+	if block.Number < ^uint64(0) {
+		child, err := lookup(block.Number + 1)
+		if err != nil {
+			return err
+		}
+		return checkHistoryLink(block, child)
+	}
+	return nil
+}
+
+func checkHistoryLink(parent, child domain.BlockRef) error {
+	if parent.ChainKey == "" || child.ChainKey == "" {
+		return nil
+	}
+	if child.ChainKey != parent.ChainKey || child.ParentHash != parent.Hash {
+		return ErrHistoryParentDiscontinuity
+	}
+	if child.TimestampMS < parent.TimestampMS {
+		return ErrHistoryTimestampDiscontinuity
+	}
+	return nil
+}
+
 func (a historyReadAnchors) check(block domain.BlockRef) error {
 	if block.ChainKey != a.chain || block.Number != a.height {
 		return ErrHistoryClaim
@@ -1763,19 +1809,10 @@ func (a historyReadAnchors) check(block domain.BlockRef) error {
 			return err
 		}
 	}
-	for _, pair := range [][2]domain.BlockRef{{block, a.successor}, {a.predecessor, block}} {
-		parent, child := pair[0], pair[1]
-		if parent.ChainKey == "" || child.ChainKey == "" {
-			continue
-		}
-		if child.ChainKey != parent.ChainKey || child.ParentHash != parent.Hash {
-			return ErrHistoryParentDiscontinuity
-		}
-		if child.TimestampMS < parent.TimestampMS {
-			return ErrHistoryTimestampDiscontinuity
-		}
+	if err := checkHistoryLink(block, a.successor); err != nil {
+		return err
 	}
-	return nil
+	return checkHistoryLink(a.predecessor, block)
 }
 
 func (a historyReadAnchors) checkProofHeader(block domain.BlockRef) error {
@@ -1798,10 +1835,6 @@ func (a historyReadAnchors) checkProofHeader(block domain.BlockRef) error {
 		}
 	}
 	return nil
-}
-
-func (a historyReadAnchors) outsideNeighbors(height uint64) bool {
-	return (height < a.height && a.height-height > 1) || (height > a.height && height-a.height > 1)
 }
 
 func checkCommittedProofHeader(block, known domain.BlockRef) error {
