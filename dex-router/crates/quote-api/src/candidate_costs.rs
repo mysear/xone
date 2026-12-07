@@ -60,6 +60,7 @@ struct OpFeeReserves {
 pub(super) const SHARED_FEE_RESERVE_DIVISOR: usize = 3;
 pub(super) const MIN_ORDINARY_FEE_PLANS: usize = 2;
 pub(super) const MAX_VERIFIED_ORDERED_FALLBACKS: usize = 2;
+pub(super) const SHARED_GROSS_SCOPE: &str = "GROSS_AMOUNTS";
 
 pub(crate) struct Model {
     config: Arc<ConfigSnapshot>,
@@ -939,6 +940,7 @@ impl PreferredShared {
 pub(super) struct SharedComparisonResult {
     pub(super) ranked: Vec<PreferredShared>,
     pub(super) comparable_count: usize,
+    pub(super) refinement_deadline_hit: bool,
 }
 
 impl SharedComparisonResult {
@@ -987,6 +989,65 @@ impl SharedComparisonResult {
         self.ranked.insert(index, candidate);
         self.ranked.truncate(limit);
     }
+}
+
+pub(super) fn rank_gross_shared_executions(
+    config: &ConfigSnapshot,
+    backend: &LocalSimulation,
+    selected: &Selection,
+    deadline: Instant,
+    limit: usize,
+) -> Result<SharedComparisonResult> {
+    let quote = selected.response();
+    let exact_out = matches!(selected, Selection::ExactOut(_));
+    let ordered = match selected {
+        Selection::ExactIn(c) => (&c.plan.allocation.sell_amount, &c.plan.allocation.gross_buy_amount),
+        Selection::ExactOut(c) => (&c.plan.allocation.required_input, c.plan.allocation.gross_output()),
+    };
+    let ordered_score = SharedObjective::new(ordered.0.clone(), ordered.1.clone(), &Amount::zero(), exact_out);
+    let flows = shared_fee_order(&quote["quality"], exact_out, |flow| backend.supports_shared_scope(selected, flow))?;
+    let mut result = SharedComparisonResult::default();
+    for candidate in flows.into_iter().filter(|candidate| candidate.supported) {
+        if Instant::now() >= deadline {
+            result.refinement_deadline_hit = true;
+            break;
+        }
+        let evidence = candidate.evidence;
+        let bad = || err("CANDIDATE_COST_DISCLOSURE_BINDING");
+        let candidate_hash = evidence["candidateHash"].as_str().ok_or_else(bad)?;
+        let binding = match shared_binding(config, backend, selected, candidate.flow, candidate_hash) {
+            Ok(Some(binding)) => binding,
+            Ok(None) => continue,
+            Err(error) if shared_binding_outside_scope(&error.0) => continue,
+            Err(error) => return Err(error),
+        };
+        if Instant::now() >= deadline {
+            result.refinement_deadline_hit = true;
+            break;
+        }
+        if binding.input != candidate.optimistic.input || binding.output != candidate.optimistic.output {
+            return Err(bad());
+        }
+        let score = candidate.optimistic;
+        let rank = result.rank(&score, exact_out);
+        // The zero-fee amounts are the ranking basis, so the remaining
+        // candidates cannot beat a full shortlist in this order.
+        if rank >= limit {
+            break;
+        }
+        let outranks_ordered = score.compare(&ordered_score, exact_out).is_gt();
+        let mut choice = json!({
+            "kind":shared_kind(candidate.flow), "basisPlanHash":quote["planHash"],
+            "sharedBasisPlanHash":evidence["basisPlanHash"], "candidateHash":candidate_hash,
+            "bindingHash":binding.hash, "input":binding.input, "output":binding.output,
+            "objectiveAtoms":score.net.to_string(), "maxSellAmount":binding.max_sell,
+            "minBuyAmount":binding.min_buy, "executionBlockHash":backend.fixture().execution_environment.block_hash,
+            "scope":SHARED_GROSS_SCOPE, "steps":evidence["candidate"]["steps"],
+        });
+        choice["selectionHash"] = xone_domain::hash(&choice)?.into();
+        result.retain(rank, limit, PreferredShared { score, outranks_ordered, choice, execution: Value::Null });
+    }
+    Ok(result)
 }
 
 pub(super) async fn disclose_shared_comparisons(
@@ -1157,8 +1218,15 @@ fn apply_shared_selection(
     execution: &Value,
     exact_out: bool,
 ) -> Result<()> {
-    recheck_execution_selection(choice, execution, selected.context(), exact_out)?;
     let bad = || err("CANDIDATE_COST_DISCLOSURE_BINDING");
+    let gross = choice["scope"] == SHARED_GROSS_SCOPE;
+    if gross {
+        if quote["quality"]["costRanking"]["costAdjustmentApplied"] != false || !execution.is_null() {
+            return Err(bad());
+        }
+    } else {
+        recheck_execution_selection(choice, execution, selected.context(), exact_out)?;
+    }
     let input: Amount = serde_json::from_value(choice["input"].clone()).map_err(|_| bad())?;
     let output: Amount = serde_json::from_value(choice["output"].clone()).map_err(|_| bad())?;
     let steps = choice["steps"]
@@ -1209,33 +1277,40 @@ fn apply_shared_selection(
     if !bounds.is_empty() {
         ordered.insert("amountComparison".into(), bounds.into());
     }
-    let mut costs = execution["costs"].clone();
-    for field in [
-        "proposalActivationCostBuyToken",
-        "ignoredConfiguredActivationCostBuyToken",
-        "configuredActivationCostApplied",
-    ] {
-        costs[field] = ordered["costs"][field].clone();
-    }
-    costs["scope"] = "SELECTED_LOCAL_SHARED_TRANSACTION".into();
+    let mut costs = if gross {
+        let activation = ordered["costs"]["ignoredConfiguredActivationCostBuyToken"]
+            .as_str().and_then(|value| value.parse().ok()).ok_or_else(bad)?;
+        super::cost_fallback::costs(&activation)
+    } else {
+        let mut costs = execution["costs"].clone();
+        for field in [
+            "proposalActivationCostBuyToken",
+            "ignoredConfiguredActivationCostBuyToken",
+            "configuredActivationCostApplied",
+        ] {
+            costs[field] = ordered["costs"][field].clone();
+        }
+        costs["scope"] = "SELECTED_LOCAL_SHARED_TRANSACTION".into();
+        costs["tokenValuationStatus"] = "CONFIGURED_ORACLE_AUTHORIZED_WITH_PER_SIDE_AVAILABILITY".into();
+        costs["rankingObjective"] = json!({
+            "token": cost_token(selected.context(), exact_out),
+            "signedAmountAtoms": choice["objectiveAtoms"],
+            "feeAtoms": choice["feeAtoms"],
+            "chainFeeCompleteness": costs["chainFeeCompleteness"],
+        });
+        costs["sourceEvidence"] = json!({
+            "kind":"SAME_SELECTED_SHARED_LOCAL_EXECUTION", "planHash":quote["planHash"],
+            "candidateHash":choice["candidateHash"], "sharedBasisPlanHash":choice["sharedBasisPlanHash"],
+            "bindingHash":choice["bindingHash"], "bundleHash":execution["bundleHash"],
+            "workerHash":execution["workerHash"], "quoteViewId":quote["quoteViewId"],
+            "snapshotRef":quote["snapshotRef"], "priceBookHash":choice["priceBookHash"],
+            "publicationRevision":choice["publicationRevision"], "productionVerified":false,
+        });
+        costs
+    };
     costs["executionSelectionHash"] = choice["selectionHash"].clone();
     costs["completeQuoteCosts"] = false.into();
-    costs["quoteRankingApplied"] = true.into();
-    costs["tokenValuationStatus"] = "CONFIGURED_ORACLE_AUTHORIZED_WITH_PER_SIDE_AVAILABILITY".into();
-    costs["rankingObjective"] = json!({
-        "token": cost_token(selected.context(), exact_out),
-        "signedAmountAtoms": choice["objectiveAtoms"],
-        "feeAtoms": choice["feeAtoms"],
-        "chainFeeCompleteness": costs["chainFeeCompleteness"],
-    });
-    costs["sourceEvidence"] = json!({
-        "kind":"SAME_SELECTED_SHARED_LOCAL_EXECUTION", "planHash":quote["planHash"],
-        "candidateHash":choice["candidateHash"], "sharedBasisPlanHash":choice["sharedBasisPlanHash"],
-        "bindingHash":choice["bindingHash"], "bundleHash":execution["bundleHash"],
-        "workerHash":execution["workerHash"], "quoteViewId":quote["quoteViewId"],
-        "snapshotRef":quote["snapshotRef"], "priceBookHash":choice["priceBookHash"],
-        "publicationRevision":choice["publicationRevision"], "productionVerified":false,
-    });
+    costs["quoteRankingApplied"] = (!gross).into();
     if exact_out {
         let budget: Amount =
             serde_json::from_value(quote["inputBudget"].clone()).map_err(|_| bad())?;
@@ -1259,10 +1334,16 @@ fn apply_shared_selection(
     quote["routeKind"] = choice["kind"].clone();
     quote["executionSelectionHash"] = choice["selectionHash"].clone();
     quote["costs"] = costs;
-    quote["verification"]["reason"] = "SHARED_EXECUTION_SIMULATED_WITH_LOCAL_STATE".into();
+    if !gross {
+        quote["verification"]["reason"] = "SHARED_EXECUTION_SIMULATED_WITH_LOCAL_STATE".into();
+    }
     quote["quality"]["orderedExecution"] = ordered.into();
     quote["quality"]["optimalityClaim"] =
-        "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS".into();
+        if gross {
+            "GROSS_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
+        } else {
+            "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS"
+        }.into();
     let ranking = &mut quote["quality"]["costRanking"];
     for field in ["sharedSuffixComparison", "sharedPrefixComparison", "sharedDagComparison"] {
         if ranking[field]["candidateHash"] == choice["candidateHash"] {
@@ -1365,6 +1446,66 @@ struct SharedFeeBudget {
     has_alternative: bool,
 }
 
+fn shared_kind(flow: SharedFlow) -> &'static str {
+    match flow {
+        SharedFlow::Prefix => "SHARED_PREFIX",
+        SharedFlow::Suffix => "SHARED_SUFFIX",
+        SharedFlow::Dag => "SHARED_DAG",
+    }
+}
+
+struct SharedBinding {
+    hash: String,
+    input: Amount,
+    output: Amount,
+    max_sell: Amount,
+    min_buy: Amount,
+}
+
+fn shared_binding(
+    config: &ConfigSnapshot,
+    backend: &LocalSimulation,
+    selected: &Selection,
+    flow: SharedFlow,
+    candidate_hash: &str,
+) -> Result<Option<SharedBinding>> {
+    match flow {
+        SharedFlow::Prefix => backend.shared_prefix_binding(config, selected, candidate_hash).map(|binding| {
+            binding.map(|binding| SharedBinding {
+                hash: binding.bound.binding_hash,
+                input: binding.bound.sell_amount,
+                output: binding.bound.buy_amount,
+                max_sell: binding.bound.max_sell_amount,
+                min_buy: binding.bound.min_buy_amount,
+            })
+        }),
+        SharedFlow::Suffix => backend.shared_suffix_binding(config, selected, candidate_hash).map(|binding| {
+            binding.map(|binding| SharedBinding {
+                hash: binding.bound.binding_hash,
+                input: binding.bound.sell_amount,
+                output: binding.bound.buy_amount,
+                max_sell: binding.bound.max_sell_amount,
+                min_buy: binding.bound.min_buy_amount,
+            })
+        }),
+        SharedFlow::Dag => backend.shared_dag_binding(config, selected, candidate_hash).map(|binding| {
+            binding.map(|binding| SharedBinding {
+                hash: binding.bound.binding_hash,
+                input: binding.bound.sell_amount,
+                output: binding.bound.buy_amount,
+                max_sell: binding.bound.max_sell_amount,
+                min_buy: binding.bound.min_buy_amount,
+            })
+        }),
+    }
+}
+
+fn shared_binding_outside_scope(code: &str) -> bool {
+    executor_outside_scope(code) || matches!(code,
+        "EXECUTION_TARGET_NOT_ALLOWED" | "EXECUTION_FUNDS_CONTEXT"
+            | "EXECUTION_FACTORY_CODE_MISMATCH" | "EXECUTION_PATH_MISMATCH")
+}
+
 async fn compare_shared(
     config: &Arc<ConfigSnapshot>,
     backend: &Arc<LocalSimulation>,
@@ -1379,11 +1520,7 @@ async fn compare_shared(
 ) -> Result<Option<Value>> {
     let quote = selected.response();
     let flow = ranked.flow;
-    let preferred_shared = match flow {
-        SharedFlow::Prefix => "SHARED_PREFIX",
-        SharedFlow::Suffix => "SHARED_SUFFIX",
-        SharedFlow::Dag => "SHARED_DAG",
-    };
+    let preferred_shared = shared_kind(flow);
     let candidate = ranked.evidence;
     let Some(candidate_hash) = candidate["candidateHash"].as_str() else {
         return Ok(None);
@@ -1415,48 +1552,8 @@ async fn compare_shared(
     if remaining_attempts == 0 {
         return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
     }
-    let binding = match flow {
-        SharedFlow::Prefix => backend
-            .shared_prefix_binding(config, selected, candidate_hash)
-            .map(|v| {
-                v.map(|v| {
-                    (
-                        v.bound.binding_hash,
-                        v.bound.sell_amount,
-                        v.bound.buy_amount,
-                        v.bound.max_sell_amount,
-                        v.bound.min_buy_amount,
-                    )
-                })
-            }),
-        SharedFlow::Suffix => backend
-            .shared_suffix_binding(config, selected, candidate_hash)
-            .map(|v| {
-                v.map(|v| {
-                    (
-                        v.bound.binding_hash,
-                        v.bound.sell_amount,
-                        v.bound.buy_amount,
-                        v.bound.max_sell_amount,
-                        v.bound.min_buy_amount,
-                    )
-                })
-            }),
-        SharedFlow::Dag => backend
-            .shared_dag_binding(config, selected, candidate_hash)
-            .map(|v| {
-                v.map(|v| {
-                    (
-                        v.bound.binding_hash,
-                        v.bound.sell_amount,
-                        v.bound.buy_amount,
-                        v.bound.max_sell_amount,
-                        v.bound.min_buy_amount,
-                    )
-                })
-            }),
-    };
-    let (shared_hash, shared_input, shared_output, max_sell, min_buy) = match binding {
+    let binding = shared_binding(config, backend, selected, flow, candidate_hash);
+    let SharedBinding { hash: shared_hash, input: shared_input, output: shared_output, max_sell, min_buy } = match binding {
         Ok(Some(binding)) => binding,
         Ok(None) => {
             return Ok(Some(status(&format!(
@@ -1464,9 +1561,7 @@ async fn compare_shared(
             ))))
         }
         Err(e) if executor_outside_scope(&e.0)
-            || (ranked.alternative_index.is_some() && matches!(e.0.as_str(),
-                "EXECUTION_TARGET_NOT_ALLOWED" | "EXECUTION_FUNDS_CONTEXT"
-                    | "EXECUTION_FACTORY_CODE_MISMATCH" | "EXECUTION_PATH_MISMATCH")) => {
+            || (ranked.alternative_index.is_some() && shared_binding_outside_scope(&e.0)) => {
             let mut unavailable = status(&format!("{preferred_shared}_EXECUTOR_UNAVAILABLE"));
             unavailable["reason"] = e.0.into();
             return Ok(Some(unavailable));
@@ -1672,8 +1767,18 @@ pub(crate) fn recheck_execution_selection(
         return Err(bad());
     }
     let fee = audited_cost(response, binding, context, &input, &output, exact_out)
-        .map_err(|_| bad())?
-        .ok_or_else(bad)?;
+        .map_err(|_| bad())?;
+    if choice["scope"] == SHARED_GROSS_SCOPE {
+        if response["verification"]["success"] != true
+            || !choice["feeAtoms"].is_null()
+            || !choice["priceBookHash"].is_null()
+            || choice["objectiveAtoms"] != if exact_out { input.to_string() } else { output.to_string() }
+        {
+            return Err(bad());
+        }
+        return Ok(());
+    }
+    let fee = fee.ok_or_else(bad)?;
     let costs = &response["costs"];
     if !valuation_matches(choice, &costs["transactionEconomics"]) {
         return Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED"));
@@ -2513,6 +2618,34 @@ mod tests {
                 "transactionEconomics":{"bindingHash":"binding","recipient":"recipient","payerNetNativeDebit":"3","actualInput":"12","actualOutput":"10","costBasis":"SOURCE_AUDITED_PAYER_NET_NATIVE_DEBIT","buyTokenFee":fee,"sellTokenFee":fee}}});
         (context, response)
     }
+
+    #[test]
+    fn gross_shared_selection_requires_the_bound_settlement_without_price_atoms() {
+        let (context, mut response) = record("4");
+        response["costs"]["transactionEconomics"] = Value::Null;
+        for exact_out in [false, true] {
+            let mut choice = json!({
+                "scope": SHARED_GROSS_SCOPE, "bindingHash":"binding", "input":"12", "output":"10",
+                "maxSellAmount":if exact_out { "13" } else { "12" },
+                "minBuyAmount":if exact_out { "10" } else { "9" },
+                "objectiveAtoms":if exact_out { "12" } else { "10" },
+            });
+            let mut replay = response.clone();
+            if exact_out {
+                replay["outcome"]["unused_input_budget"] = "1".into();
+            }
+            recheck_execution_selection(&choice, &replay, &context, exact_out).unwrap();
+            choice["feeAtoms"] = "0".into();
+            assert!(recheck_execution_selection(&choice, &replay, &context, exact_out).is_err());
+            choice["feeAtoms"] = Value::Null;
+            replay["outcome"]["actual_buy_amount"] = "11".into();
+            assert!(recheck_execution_selection(&choice, &replay, &context, exact_out).is_err());
+            replay["outcome"]["actual_buy_amount"] = "10".into();
+            replay["verification"]["success"] = false.into();
+            assert!(recheck_execution_selection(&choice, &replay, &context, exact_out).is_err());
+        }
+    }
+
     #[test]
     fn execution_selection_rejects_changed_fees_or_objective() {
         let (context, mut response) = record("4");

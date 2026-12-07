@@ -191,7 +191,9 @@ impl Api {
         response: &mut Value,
         deadline: Instant,
     ) -> Result<(Option<Value>, Option<local_simulation::Selection>)> {
-        let comparison = if let Some(backend) = cost_backend {
+        let mut comparison = if let Some(backend) = cost_backend.filter(|_| {
+            verified_backend.is_none() || response["quality"]["costRanking"]["costAdjustmentApplied"] == true
+        }) {
             let verified_limit = verified_backend
                 .as_ref()
                 .map(|_| MAX_VERIFIED_SHARED_EXECUTIONS);
@@ -255,7 +257,23 @@ impl Api {
             }
             backend
         };
-        if comparison.ranked.is_empty() && ordered.is_empty() {
+        if response["quality"]["costRanking"]["costAdjustmentApplied"] == false
+            && backend.has_shared_executor(true, true, true)
+        {
+            let candidate_backend = backend.clone();
+            let candidate_basis = selected.clone();
+            let config = self.config.clone();
+            let cutoff = state_policy::candidate_refinement_cutoff(deadline);
+            let search = tokio::task::spawn_blocking(move || {
+                candidate_costs::rank_gross_shared_executions(
+                    &config, &candidate_backend, &candidate_basis, cutoff, MAX_VERIFIED_SHARED_EXECUTIONS,
+                )
+            });
+            comparison = tokio::time::timeout_at(deadline.into(), search)
+                .await.map_err(|_| err("BUDGET_EXHAUSTED"))?
+                .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
+        }
+        if comparison.ranked.is_empty() && ordered.is_empty() && !comparison.refinement_deadline_hit {
             return self
                 .verify_execution(&backend, &selected, response, deadline)
                 .await
@@ -279,7 +297,7 @@ impl Api {
         let candidate_limit_hit = comparison.comparable_count > comparison.ranked.len() || ordered.limit_hit();
         let total_attempts = preference.len();
         let mut attempts = Vec::with_capacity(total_attempts);
-        let mut deadline_hit = false;
+        let mut deadline_hit = comparison.refinement_deadline_hit;
         let mut failure = None;
         let mut shared_failure: Option<String> = None;
 
@@ -378,7 +396,15 @@ impl Api {
                 &replay,
                 selected.context(),
                 matches!(selected, local_simulation::Selection::ExactOut(_)),
-            )?;
+            ).map_err(|error| {
+                if choice["scope"] == candidate_costs::SHARED_GROSS_SCOPE && error.0 == "EXECUTION_SELECTION_HASH_MISMATCH" {
+                    // A locally proposed binding may settle differently. Try
+                    // the next candidate within the original request budget.
+                    err("SIMULATION_FAILED")
+                } else {
+                    error
+                }
+            })?;
             replay
         } else {
             let replay = backend
@@ -426,6 +452,9 @@ impl Api {
         });
         if let Some(hash) = execution_selection {
             verification["executionSelectionHash"] = hash.into();
+            if choice["scope"] == candidate_costs::SHARED_GROSS_SCOPE {
+                super::cost_fallback::publish_verified_native_fee(quote, &native);
+            }
         } else {
             super::cost_fallback::publish_verified_native_fee(quote, &native);
         }

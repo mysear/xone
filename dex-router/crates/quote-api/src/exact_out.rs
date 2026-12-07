@@ -342,17 +342,16 @@ impl Api {
                 let refine_until = crate::state_policy::allocation_refinement_cutoff(deadline);
                 let mut gross_candidates = (worker_verifier.is_some() && cost_model.is_none())
                     .then(candidate_costs::GrossOrderedCandidates::new);
-                let (optimized, cost_ranking, ordered_alternatives) = if let Some(mut model) = cost_model.take() {
-                    model.reserve_shared_attempts(
-                        candidates.candidates.iter().map(|path| path.edges.as_slice()),
-                        allocation_limits.max_splits,
-                    );
-                    model.set_allocation_cutoff(
-                        refine_until,
-                        candidates.candidates.len(),
-                        allocation_limits.max_evaluations,
-                    );
-                    let plan_budget = model.ordinary_plan_budget();
+                let (optimized, cost_ranking, ordered_alternatives) = if cost_model.is_some() || gross_candidates.is_some() {
+                    let mut model = cost_model.take();
+                    let plan_budget = model.as_mut().map(|model| {
+                        model.reserve_shared_attempts(
+                            candidates.candidates.iter().map(|path| path.edges.as_slice()),
+                            allocation_limits.max_splits,
+                        );
+                        model.set_allocation_cutoff(refine_until, candidates.candidates.len(), allocation_limits.max_evaluations);
+                        model.ordinary_plan_budget()
+                    });
                     let scored = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
                         &worker_view.pools,
                         &candidates.candidates,
@@ -367,18 +366,33 @@ impl Api {
                             refine_until,
                         },
                         xone_optimizer::cost_scoring::CandidateChecks {
-                            max_plans: Some(plan_budget),
+                            max_plans: plan_budget,
                             evaluate: &mut |allocation| {
+                                use xone_optimizer::cost_scoring::CandidateCost;
                                 if !admits_ordered(allocation) {
-                                    return Ok(xone_optimizer::cost_scoring::CandidateCost::SharedBasisOnly);
+                                    return Ok(CandidateCost::SharedBasisOnly);
                                 }
+                                let Some(model) = model.as_mut() else {
+                                    let admitted = super::admit_quote_plan(plan::validate_candidate(
+                                        &context, allocation, &worker_view.reference,
+                                    ))?.is_some();
+                                    if let Some(gross) = gross_candidates.as_mut().filter(|_| admitted) {
+                                        gross.consider(allocation, &allocation.required_input, allocation.gross_output(), true,
+                                            |retained: &xone_optimizer::exact_out::ExactOutAllocation| {
+                                                retained.routes.iter().map(|r| (&r.edges, r.output_target()))
+                                                    .eq(allocation.routes.iter().map(|r| (&r.edges, r.output_target())))
+                                            },
+                                        );
+                                    }
+                                    return Ok(if admitted { CandidateCost::Unavailable } else { CandidateCost::ExecutionRejected });
+                                };
                                 let Some(plan) = super::admit_quote_plan(plan::build(
                                     &context,
                                     allocation,
                                     &worker_view.reference,
                                     &policy,
                                 ))? else {
-                                    return Ok(xone_optimizer::cost_scoring::CandidateCost::ExecutionRejected);
+                                    return Ok(CandidateCost::ExecutionRejected);
                                 };
                                 model.exact_out(plan)
                             },
@@ -391,14 +405,14 @@ impl Api {
                             candidates.traversal_limit_hit,
                         )
                     })?;
-                    let selected = plan::build(
-                        &context,
-                        &scored.optimization.allocation,
-                        &worker_view.reference,
-                        &policy,
-                    )?;
-                    let (ranking, ordered) = model.finish(&scored.ranking, &selected.plan_hash);
-                    (scored.optimization, Some(ranking), ordered)
+                    let (ranking, ordered) = if let Some(model) = model {
+                        let selected = plan::build(&context, &scored.optimization.allocation, &worker_view.reference, &policy)?;
+                        let (ranking, ordered) = model.finish(&scored.ranking, &selected.plan_hash);
+                        (Some(ranking), ordered)
+                    } else {
+                        (None, candidate_costs::OrderedComparison::default())
+                    };
+                    (scored.optimization, ranking, ordered)
                 } else {
                     let optimized = xone_optimizer::exact_out::optimize_with_admission(
                         &worker_view.pools,
@@ -414,21 +428,9 @@ impl Api {
                             refine_until,
                         },
                         &mut |allocation| {
-                            if !admits_ordered(allocation) {
-                                return Ok(false);
-                            }
-                            let admitted = super::admit_quote_plan(plan::validate_candidate(
+                            super::admit_quote_plan(plan::validate_candidate(
                                 &context, allocation, &worker_view.reference,
-                            ))?.is_some();
-                            if let Some(gross) = gross_candidates.as_mut().filter(|_| admitted) {
-                                gross.consider(allocation, &allocation.required_input, allocation.gross_output(), true,
-                                    |retained: &xone_optimizer::exact_out::ExactOutAllocation| {
-                                        retained.routes.iter().map(|r| (&r.edges, r.output_target()))
-                                            .eq(allocation.routes.iter().map(|r| (&r.edges, r.output_target())))
-                                    },
-                                );
-                            }
-                            Ok(admitted)
+                            )).map(|admitted| admitted.is_some())
                         },
                     )
                     .map_err(|error| {
