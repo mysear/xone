@@ -1371,7 +1371,7 @@ fn search_candidates_inner(
                     expansions += 1;
                 }
                 evaluations += 1;
-                let singleton = from == sell && split_parts > 1 && has_singleton_cl(&next_edges);
+                let singleton = split_parts > 1 && has_singleton_cl(&next_edges);
                 let mut singleton_limit: Option<&Amount> = None;
                 let full = match probe_path(&next_edges, output) {
                     Ok(quote) => Some(quote),
@@ -1456,7 +1456,7 @@ fn search_candidates_inner(
                             proposed = Some(partial);
                         }
                         if !full_is_usable {
-                            if singleton {
+                            if singleton && from == sell {
                                 let upper = singleton_limit.unwrap_or(output);
                                 let refined = refine_singleton_capacity(target, upper, |probe| {
                                     if evaluations >= budget.max_expansions {
@@ -1523,10 +1523,14 @@ fn search_candidates_inner(
                         }
                         break;
                     }
+                    let within_input_limit = |quote: &ExactOutPathQuote| {
+                        from != sell
+                            || refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input)
+                    };
                     if let Some(upper) = singleton_limit.filter(|_| {
-                        !exhausted && !refinement_deadline_hit && proposed.as_ref().is_none_or(|candidate| {
-                            refinement.is_some_and(|(_, max_input)| &candidate.amount_in > max_input)
-                        })
+                        !exhausted
+                            && !refinement_deadline_hit
+                            && !proposed.as_ref().is_some_and(within_input_limit)
                     }) {
                         let found = refine_singleton_capacity(&Amount::zero(), upper, |probe| {
                             if evaluations >= budget.max_expansions {
@@ -1540,7 +1544,7 @@ fn search_candidates_inner(
                             execution.check_deadline()?;
                             evaluations += 1;
                             Ok(match split_rate_budget.probe(|| probe_path(&next_edges, probe)) {
-                                Ok(quote) if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) => {
+                                Ok(quote) if within_input_limit(&quote) => {
                                     SingletonCapacityProbe::Filled(quote)
                                 }
                                 Ok(_) => SingletonCapacityProbe::Limit,

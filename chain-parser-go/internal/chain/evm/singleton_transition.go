@@ -53,7 +53,7 @@ func singletonPosition(event *domain.LiquidityFact) *domain.SingletonPositionCha
 
 // replaySingletonFacts compares only state established by the receipts. For
 // existing pools, a swap that crosses ticks supplies a new liquidity anchor.
-func replaySingletonFacts(ctx context.Context, blocks []domain.FactBlock) (map[string]domain.ConcentratedSwapState, error) {
+func replaySingletonFacts(ctx context.Context, blocks []domain.FactBlock, snapshots map[string]*domain.SingletonCLState) error {
 	streams := make(map[string][]singletonReceiptEvent)
 	for _, block := range blocks {
 		events := make([]singletonReceiptEvent, 0)
@@ -72,7 +72,7 @@ func replaySingletonFacts(ctx context.Context, blocks []domain.FactBlock) (map[s
 		sort.Slice(events, func(i, j int) bool { return events[i].log < events[j].log })
 		for _, event := range events {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
 			}
 			if event.swap != nil {
 				streams[event.swap.PoolID] = append(streams[event.swap.PoolID], event)
@@ -81,30 +81,27 @@ func replaySingletonFacts(ctx context.Context, blocks []domain.FactBlock) (map[s
 			}
 		}
 	}
-	last := make(map[string]domain.ConcentratedSwapState)
 	for pool, stream := range streams {
-		state, err := replaySingletonPool(ctx, stream)
-		if err != nil {
-			return nil, err
-		}
-		if state != nil {
-			last[pool] = *state
+		if err := replaySingletonPool(ctx, stream, snapshots[pool]); err != nil {
+			return err
 		}
 	}
-	return last, ctx.Err()
+	return ctx.Err()
 }
 
-func replaySingletonPool(ctx context.Context, stream []singletonReceiptEvent) (*domain.ConcentratedSwapState, error) {
+func replaySingletonPool(ctx context.Context, stream []singletonReceiptEvent, snapshot *domain.SingletonCLState) error {
 	var state *domain.ConcentratedSwapState
 	var ticks *singletonTickDeltas
 	var positions map[singletonPositionKey]*big.Int
+	var covered *domain.V3State
+	var boundaries map[int32]*domain.V3TickLiquidity
 	for i, row := range stream {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if swap := row.swap; swap != nil {
 			if err := checkSingletonSwap(state, swap, ticks); err != nil {
-				return nil, err
+				return err
 			}
 			next := *swap.Concentrated
 			state = &next
@@ -112,12 +109,12 @@ func replaySingletonPool(ctx context.Context, stream []singletonReceiptEvent) (*
 		}
 		if initial := row.event.Initialization; initial != nil {
 			if i != 0 {
-				return nil, errors.New("SINGLETON_INITIALIZATION_ORDER")
+				return errors.New("SINGLETON_INITIALIZATION_ORDER")
 			}
 			var endpoints []int32
 			for _, later := range stream[1:] {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return err
 				}
 				if later.event != nil {
 					if position := singletonPosition(later.event); position != nil {
@@ -129,6 +126,11 @@ func replaySingletonPool(ctx context.Context, stream []singletonReceiptEvent) (*
 			endpoints = slices.Compact(endpoints)
 			ticks = &singletonTickDeltas{ticks: endpoints, sums: make([]big.Int, len(endpoints)+1)}
 			positions = make(map[singletonPositionKey]*big.Int)
+			if snapshot != nil {
+				core := &snapshot.Core
+				covered = &domain.V3State{TickSpacing: core.TickSpacing, TickWords: core.TickWords, Ticks: core.Ticks}
+				boundaries = make(map[int32]*domain.V3TickLiquidity)
+			}
 			next := *initial
 			state = &next
 			continue
@@ -136,7 +138,7 @@ func replaySingletonPool(ctx context.Context, stream []singletonReceiptEvent) (*
 		change := singletonPosition(row.event)
 		delta, ok := new(big.Int).SetString(change.LiquidityDelta, 10)
 		if !ok {
-			return nil, errors.New("SINGLETON_POSITION_DELTA")
+			return errors.New("SINGLETON_POSITION_DELTA")
 		}
 		if ticks != nil {
 			key := singletonPositionKey{change.Owner, change.Salt, change.TickLower, change.TickUpper}
@@ -146,20 +148,55 @@ func replaySingletonPool(ctx context.Context, stream []singletonReceiptEvent) (*
 			balance := positions[key]
 			balance.Add(balance, delta)
 			if balance.Sign() < 0 || balance.BitLen() > 128 {
-				return nil, errors.New("SINGLETON_POSITION_LIQUIDITY")
+				return errors.New("SINGLETON_POSITION_LIQUIDITY")
 			}
 			ticks.add(change.TickLower, delta)
 			ticks.add(change.TickUpper, new(big.Int).Neg(delta))
 		}
+		if covered != nil {
+			for side, tick := range [2]int32{change.TickLower, change.TickUpper} {
+				if !covered.CoversPositionTick(tick) {
+					continue
+				}
+				if boundaries[tick] == nil {
+					boundaries[tick] = new(domain.V3TickLiquidity)
+				}
+				if !boundaries[tick].Apply(delta, side == 1) {
+					return errors.New("SINGLETON_TICK_LIQUIDITY_WIDTH")
+				}
+			}
+		}
 		if state != nil && state.Tick >= change.TickLower && state.Tick < change.TickUpper {
 			active := new(big.Int).Add(state.Liquidity.Big(), delta)
 			if active.Sign() < 0 || active.BitLen() > 128 {
-				return nil, errors.New("SINGLETON_ACTIVE_LIQUIDITY")
+				return errors.New("SINGLETON_ACTIVE_LIQUIDITY")
 			}
 			state.Liquidity = domain.Amount(active.String())
 		}
 	}
-	return state, nil
+	if state != nil && snapshot != nil {
+		core := &snapshot.Core
+		if core.SqrtPriceX96 != state.SqrtPriceX96 || core.Tick != state.Tick || core.Liquidity != state.Liquidity {
+			return errors.New("SINGLETON_SNAPSHOT_RECEIPT_MISMATCH")
+		}
+	}
+	if covered != nil {
+		for _, row := range covered.Ticks {
+			if boundaries[row.Tick] == nil {
+				return errors.New("SINGLETON_SNAPSHOT_TICK_MISMATCH")
+			}
+		}
+		for tick, expected := range boundaries {
+			matches, err := expected.Matches(covered, tick)
+			if err != nil {
+				return err
+			}
+			if !matches {
+				return errors.New("SINGLETON_SNAPSHOT_TICK_MISMATCH")
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 func checkSingletonSwap(previous *domain.ConcentratedSwapState, swap *domain.SwapFact, ticks *singletonTickDeltas) error {
@@ -206,15 +243,5 @@ func (a *Adapter) verifySingletonSnapshots(ctx context.Context, blocks []domain.
 			return err
 		}
 	}
-	last, err := replaySingletonFacts(ctx, window)
-	if err != nil {
-		return err
-	}
-	for pool, state := range last {
-		core := scope[pool].Core
-		if core.SqrtPriceX96 != state.SqrtPriceX96 || core.Tick != state.Tick || core.Liquidity != state.Liquidity {
-			return errors.New("SINGLETON_SNAPSHOT_RECEIPT_MISMATCH")
-		}
-	}
-	return nil
+	return replaySingletonFacts(ctx, window, scope)
 }

@@ -1865,6 +1865,10 @@ fn search_candidates_inner(
                         split_rate_budget: &mut SplitRateProbeBudget|
      -> Result<PrefixScore> {
         let mut score = PrefixScore::default();
+        let singleton = split_parts > 1 && has_singleton_cl(edges);
+        let mut singleton_limit: Option<&Amount> = None;
+        let max_prefix_evaluations = (budget.max_expansions / 2)
+            .min(budget.max_expansions.saturating_sub(evaluations));
         for index in 0..probes.len() {
             // A prefix that cannot carry the whole order is more useful when
             // it can carry a meaningful shard. Try balanced shards first,
@@ -1878,9 +1882,7 @@ fn search_candidates_inner(
             if cutoff_reached(has_full_path) {
                 return Err(err(CAPACITY_REFINEMENT_CUTOFF));
             }
-            if *prefix_evaluations >= (budget.max_expansions / 2)
-                .min(budget.max_expansions.saturating_sub(evaluations))
-            {
+            if *prefix_evaluations >= max_prefix_evaluations {
                 score.limited = true;
                 break;
             }
@@ -1897,7 +1899,14 @@ fn search_candidates_inner(
                     score.limited = true;
                     break;
                 }
-                Err(_) => continue,
+                Err(error) => {
+                    if singleton && singleton_capacity_limited(&error) {
+                        singleton_limit = Some(
+                            singleton_limit.map_or(amount, |previous| previous.min(amount)),
+                        );
+                    }
+                    continue;
+                }
             };
             if amount == input {
                 score.full_order_output = Some(output.clone());
@@ -1910,6 +1919,28 @@ fn search_candidates_inner(
             if amount != input {
                 break;
             }
+        }
+        if let Some(upper) = singleton_limit.filter(|_| score.rate.is_none() && !score.limited) {
+            let verified = refine_singleton_capacity(&Amount::zero(), upper, |amount| {
+                execution.check_deadline()?;
+                if cutoff_reached(has_full_path) {
+                    return Err(err(CAPACITY_REFINEMENT_CUTOFF));
+                }
+                if *prefix_evaluations >= max_prefix_evaluations {
+                    score.limited = true;
+                    return Ok(SingletonCapacityProbe::Stop);
+                }
+                *prefix_evaluations += 1;
+                Ok(match split_rate_budget.probe(|| probe_path(edges, amount, prefix_funds)) {
+                    Ok(output) => SingletonCapacityProbe::Filled(output),
+                    Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                        score.limited = true;
+                        SingletonCapacityProbe::Stop
+                    }
+                    Err(error) => singleton_probe_error(&error),
+                })
+            })?;
+            score.rate = verified.map(|(amount, output)| (output, amount));
         }
         Ok(score)
     };

@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- 原生 EVM 单例池在初始化落于已验证收据窗口时，从零复算报价快照覆盖范围内每个 tick 的 gross 与 net liquidity。收据没有解释的快照 tick 或边界金额不一致会阻止快照发布。 [收据复算](chain-parser-go/internal/chain/evm/singleton_transition.go)
+
+- 含单例 CL 池的中间子路径在网格金额上超出容量时，ExactIn 可在既有前缀预算中验证更小的输入，ExactOut 反向搜索可验证更小的输出。找到可成交分片后继续扩展，输入上限在整条 ExactOut 路线使用卖出币计量时检查。报价策略更新为 `/104`。 [ExactIn](dex-router/crates/routing/src/lib.rs) · [ExactOut](dex-router/crates/routing/src/exact_out.rs)
+
 - 已配置的无 hook 静态费 Uniswap V4 和 Pancake Infinity CL 池按日志顺序复核初始化、仓位变更和成交。初始化落在收据范围内时，可复算每次跨 tick 后的活跃流动性。较早初始化的池从已知成交状态开始复核价格方向和同 tick 的流动性。原生 EVM 在线快照和 Avalanche 结算快照发布前，须与收据可复算的末端价格、tick 和活跃流动性一致。新版历史归档使用 `+singleton-transitions/1`，既有归档仍按原版本重放。 [收据复算](chain-parser-go/internal/chain/evm/singleton_transition.go)
 
 - Go 解析器新增内部历史成交分页 `GET /internal/chains/{chain}/history/swaps`。按区块和可选池标识返回规范成交，读取后续页时携带数据集、修订及块哈希。沿用内部授权及流动性分页的读取规则，重组或数据集换版后，旧游标会收到冲突响应。 [历史事件接口](chain-parser-go/internal/service/history_events.go)

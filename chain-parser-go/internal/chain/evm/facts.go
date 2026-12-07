@@ -437,7 +437,7 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 		})
 	}
 	if err == nil && verifySingleton {
-		_, err = replaySingletonFacts(ctx, []domain.FactBlock{facts})
+		err = replaySingletonFacts(ctx, []domain.FactBlock{facts}, nil)
 	}
 	return facts, err
 }

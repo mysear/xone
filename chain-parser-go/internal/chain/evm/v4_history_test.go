@@ -66,12 +66,28 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 	pools := []domain.Pool{{
 		PoolID: pool.ID, Protocol: pool.Protocol,
 		SingletonCL: &domain.SingletonCLState{
-			Core: domain.ConcentratedState{SqrtPriceX96: domain.Amount(price.String()), Tick: 0, Liquidity: "50"},
+			Core: domain.ConcentratedState{
+				SqrtPriceX96: domain.Amount(price.String()), Tick: 0, Liquidity: "50", TickSpacing: 60,
+				TickWords: []domain.V3BitmapWord{
+					{WordPos: -1, Bitmap: "57896044618658097711785492504343953926634992332820282019728792003956564819968"},
+					{WordPos: 0, Bitmap: "4"},
+				},
+				Ticks: []domain.V3Tick{
+					{Tick: -60, LiquidityGross: "50", LiquidityNet: "50"},
+					{Tick: 120, LiquidityGross: "50", LiquidityNet: "-50"},
+				},
+			},
 		},
 	}}
 	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err != nil {
 		t.Fatal(err)
 	}
+	pools[0].SingletonCL.Core.Ticks[1].LiquidityNet = "-49"
+	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err == nil ||
+		err.Error() != "SINGLETON_SNAPSHOT_TICK_MISMATCH" {
+		t.Fatal(err)
+	}
+	pools[0].SingletonCL.Core.Ticks[1].LiquidityNet = "-50"
 	pools[0].SingletonCL.Core.Liquidity = "51"
 	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err == nil ||
 		err.Error() != "SINGLETON_SNAPSHOT_RECEIPT_MISMATCH" {

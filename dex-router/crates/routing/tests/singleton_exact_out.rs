@@ -1,7 +1,10 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use xone_domain::{Amount, Pool};
-use xone_routing::{exact_out::evaluate_path, Edge, Funds};
+use xone_routing::{
+    exact_out, exact_out::evaluate_path, Budget, Edge, Funds, Graph, SearchExecution,
+};
 fn corpus() -> Value {
     serde_json::from_slice(
         &std::fs::read(concat!(
@@ -88,4 +91,81 @@ fn singleton_output_rejects_internal_manager_and_multihop_without_mutation() {
     let before = state.clone();
     assert!(evaluate_path(&mut state, &[e, edge(&second, 0, 1)], &target, funds()).is_err());
     assert_eq!(state, before);
+}
+
+#[test]
+fn split_discovery_keeps_singleton_prefix_and_suffix_below_the_grid() {
+    let mut singleton: Pool = serde_json::from_value(corpus()["cases"][0]["pool"].clone()).unwrap();
+    singleton.chain_key = "evm:1".into();
+    singleton.singleton_cl.as_mut().unwrap().core.max_steps = 1;
+    let token0 = singleton.token0.clone();
+    let token1 = singleton.token1.clone();
+    let outer = "0x0303030303030303030303030303030303030303";
+    let v2 = |id, token: &str| -> Pool {
+        serde_json::from_value(serde_json::json!({
+            "chain_key": "evm:1",
+            "pool_id": format!("0x{id:040x}"),
+            "protocol": "uniswap-v2",
+            "adapter_version": "uniswap-v2/1",
+            "token0": token,
+            "token1": outer,
+            "reserve0": "1000000000000",
+            "reserve1": "1000000000000",
+            "fee_numerator": 3,
+            "fee_denominator": 1000,
+            "token_behavior": "standard",
+            "v2": {
+                "factory": format!("0x{:040x}", 250),
+                "code_sha256": "1".repeat(64)
+            }
+        }))
+        .unwrap()
+    };
+    let amount: Amount = "44000000".parse().unwrap();
+    let smallest_grid_shard: Amount = "22000000".parse().unwrap();
+    let budget = Budget {
+        split_parts: 2,
+        max_hops: 2,
+        max_candidates: 4,
+        max_expansions: 64,
+    };
+    let execution = || SearchExecution {
+        max_pools_per_hop: Some(2),
+        control: None,
+        funds: None,
+    };
+
+    let pools = [singleton.clone(), v2(16, &token0)];
+    let graph = Graph::build(&pools).unwrap();
+    let exact_in = xone_routing::search_bounded_with_funds(
+        &graph,
+        &pools,
+        &token1,
+        outer,
+        &amount,
+        budget,
+        execution(),
+    )
+    .unwrap();
+    assert!(exact_in
+        .candidates
+        .iter()
+        .any(|path| { path.edges.len() == 2 && path.amount_in < smallest_grid_shard }));
+
+    let pools = [singleton, v2(17, &token1)];
+    let graph = Graph::build(&pools).unwrap();
+    let exact_out = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (outer, &token0),
+        (&amount, &amount),
+        budget,
+        execution(),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    assert!(exact_out
+        .candidates
+        .iter()
+        .any(|path| { path.edges.len() == 2 && path.output_target() < &smallest_grid_shard }));
 }
