@@ -352,7 +352,12 @@ impl Api {
                         model.set_allocation_cutoff(refine_until, candidates.candidates.len(), allocation_limits.max_evaluations);
                         model.ordinary_plan_budget()
                     });
-                    let scored = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
+                    let optimize = if worker_verifier.as_ref().is_some_and(|verifier| verifier.has_shared_executor(true, true, true)) {
+                        xone_optimizer::exact_out::optimize_with_shared_candidate_checks
+                    } else {
+                        xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks
+                    };
+                    let scored = optimize(
                         &worker_view.pools,
                         &candidates.candidates,
                         &req.buy_amount,
@@ -406,7 +411,9 @@ impl Api {
                         )
                     })?;
                     let (ranking, ordered) = if let Some(model) = model {
-                        let selected = plan::build(&context, &scored.optimization.allocation, &worker_view.reference, &policy)?;
+                        let selected = plan::build_shared_basis(
+                            &context, &scored.optimization.allocation, &worker_view.reference, &policy,
+                        )?;
                         let (ranking, ordered) = model.finish(&scored.ranking, &selected.plan_hash);
                         (Some(ranking), ordered)
                     } else {
@@ -442,7 +449,7 @@ impl Api {
                     })?;
                     (optimized, None, candidate_costs::OrderedComparison::default())
                 };
-                let commitment = plan::build(
+                let commitment = plan::build_shared_basis(
                     &context,
                     &optimized.allocation,
                     &worker_view.reference,
@@ -464,6 +471,15 @@ impl Api {
                     &worker_view.pools, &commitment, &optimized.shared_split_candidates,
                     funds, &can_refine_shared,
                 )?;
+                if commitment.allocation.required_input > commitment.allocation.input_budget
+                    && shared.is_empty()
+                {
+                    return Err(err(if optimized.budget_exhausted || !can_refine_shared() {
+                        "BUDGET_EXHAUSTED"
+                    } else {
+                        "EXACT_OUT_MAX_INPUT"
+                    }));
+                }
                 let objective_bounds = crate::objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),

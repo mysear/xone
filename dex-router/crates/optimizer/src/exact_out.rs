@@ -149,7 +149,7 @@ fn evaluate_allocation_context(
 
 enum AllocationEvaluation {
     Affordable(ExactOutAllocation),
-    OverBudget(Amount),
+    OverBudget(ExactOutAllocation),
 }
 
 fn evaluate_allocation_candidate(
@@ -243,15 +243,14 @@ fn evaluate_allocation_candidate(
     if targeted != output.0 || delivered < targeted {
         return Err(err("EXACT_OUT_TARGET_NOT_CONSERVED"));
     }
-    if input > max_input.0 {
-        return Ok(AllocationEvaluation::OverBudget(Amount(input)));
-    }
+    let over_budget = input > max_input.0;
+    let unused = if over_budget { BigUint::zero() } else { &max_input.0 - &input };
     let allocation = ExactOutAllocation {
         required_input: Amount::checked(input.clone())?,
         target_output: output.clone(),
         gross_buy_amount: (delivered != output.0).then_some(Amount(delivered)),
         input_budget: max_input.clone(),
-        unused_input_budget: Amount::checked(&max_input.0 - input)?,
+        unused_input_budget: Amount::checked(unused)?,
         routes,
     };
     // A split can combine surplus from several routes in the same token.
@@ -262,7 +261,11 @@ fn evaluate_allocation_candidate(
     if solana && intermediate.values().any(|amount| amount.0.bits() > 64) {
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
-    Ok(AllocationEvaluation::Affordable(allocation))
+    Ok(if over_budget {
+        AllocationEvaluation::OverBudget(allocation)
+    } else {
+        AllocationEvaluation::Affordable(allocation)
+    })
 }
 
 fn unsupported_funded_split(proposals: &[ExactOutProposal], funds: Option<Funds<'_>>) -> bool {
@@ -294,6 +297,7 @@ struct Solver<'a, 's, 'e> {
     best: Option<ExactOutAllocation>,
     best_splits: SplitLeaders<ExactOutAllocation>,
     shared_splits: SplitLeaders<ExactOutAllocation>,
+    over_budget_shared_splits: Option<SplitLeaders<ExactOutAllocation>>,
     over_budget_splits: SplitLeaders<OverBudgetSplit>,
     single_route_baseline: Option<ExactOutAllocation>,
     exhausted: bool,
@@ -378,7 +382,9 @@ fn settlement_split_limit(
 
 impl Solver<'_, '_, '_> {
     fn has_proposal(&self) -> bool {
-        self.best.is_some() || self.shared_splits.iter().next().is_some()
+        self.best.is_some()
+            || self.shared_splits.iter().next().is_some()
+            || self.over_budget_shared_splits.as_ref().is_some_and(|leaders| leaders.iter().next().is_some())
     }
 
     fn check(&self) -> Result<()> {
@@ -433,11 +439,11 @@ impl Solver<'_, '_, '_> {
                 self.keep_best(candidate);
                 Ok(None)
             }
-            Ok(AllocationEvaluation::OverBudget(required_input)) => {
+            Ok(AllocationEvaluation::OverBudget(candidate)) => {
                 if complete {
                     self.over_budget = true;
                     if proposals.len() > 1 && self.execution.refinement_until.is_some() {
-                        self.keep_over_budget_split(proposals, required_input)?;
+                        self.keep_over_budget_split(proposals, candidate)?;
                     }
                 }
                 Ok(None)
@@ -455,7 +461,7 @@ impl Solver<'_, '_, '_> {
     fn keep_over_budget_split(
         &mut self,
         proposals: &[ExactOutProposal],
-        required_input: Amount,
+        candidate: ExactOutAllocation,
     ) -> Result<()> {
         let shares = proposals.iter().map(|route| {
             let index = self.paths.iter().position(|path| path.edges == route.edges)
@@ -463,11 +469,18 @@ impl Solver<'_, '_, '_> {
             Ok((index, route.amount_out.0.clone()))
         }).collect::<Result<Vec<_>>>()?;
         self.over_budget_splits.consider(
-            &OverBudgetSplit { required_input, shares },
+            &OverBudgetSplit { required_input: candidate.required_input.clone(), shares },
             |candidate, previous| previous.required_input.cmp(&candidate.required_input),
             |left, right| left.shares.iter().map(|(path, _)| path)
                 .eq(right.shares.iter().map(|(path, _)| path)),
         );
+        if let Some(leaders) = self.over_budget_shared_splits.as_mut() {
+            if candidate.gross_buy_amount.is_none()
+                && crate::shared_v2::shares_pool(candidate.routes.iter().map(|route| route.edges.as_slice()))
+            {
+                leaders.consider(&candidate, Candidate::compare_raw, Candidate::same_split_topology);
+            }
+        }
         Ok(())
     }
 
@@ -904,11 +917,11 @@ impl Solver<'_, '_, '_> {
                         needs_ordered_replay = true;
                     }
                 }
-                AllocationEvaluation::OverBudget(required_input) => {
-                    if best_mask.is_some() || required_input.0 != expected.input {
+                AllocationEvaluation::OverBudget(candidate) => {
+                    if best_mask.is_some() || candidate.required_input.0 != expected.input {
                         return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
                     }
-                    self.keep_over_budget_split(&proposals, required_input)?;
+                    self.keep_over_budget_split(&proposals, candidate)?;
                 }
             }
             completed.insert(&plan);
@@ -1119,6 +1132,7 @@ pub fn optimize_with_limits(
             refinement_until: None,
         },
         None,
+        false,
     )
 }
 
@@ -1143,6 +1157,7 @@ pub fn optimize_with_refinement_cutoff(
             refinement_until: Some(refine_until),
         },
         None,
+        false,
     )
 }
 
@@ -1171,6 +1186,7 @@ pub fn optimize_with_costs(
             evaluate: &mut |allocation| evaluator(allocation).map(CandidateCost::from),
             max_plans: None,
         },
+        false,
     )
 }
 
@@ -1237,6 +1253,28 @@ pub fn optimize_with_budgeted_candidate_checks(
             refinement_until: Some(refinement.refine_until),
         },
         checks,
+        false,
+    )
+}
+
+/// Permit over-budget ordered allocations to seed a separately bound shared
+/// execution. The ordinary evaluator never sees those allocations.
+pub fn optimize_with_shared_candidate_checks(
+    pools: &[Pool],
+    paths: &[ExactOutPathQuote],
+    output: &Amount,
+    max_input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    checks: CandidateChecks<'_, ExactOutAllocation>,
+) -> Result<CostOptimization<ExactOutOptimization>> {
+    optimize_costed(
+        pools, paths, output, max_input, limits,
+        AllocationExecution {
+            runtime: refinement.execution,
+            refinement_until: Some(refinement.refine_until),
+        },
+        checks, true,
     )
 }
 
@@ -1262,6 +1300,7 @@ pub fn optimize_with_admission(
             refinement_until: Some(refinement.refine_until),
         },
         Some(&mut scorer),
+        false,
     )
 }
 
@@ -1273,6 +1312,7 @@ fn optimize_costed(
     limits: OptimizationLimits,
     execution: AllocationExecution<'_>,
     checks: CandidateChecks<'_, ExactOutAllocation>,
+    shared_over_budget: bool,
 ) -> Result<CostOptimization<ExactOutOptimization>> {
     let mut scorer = Scorer::new(checks);
     let mut optimized = optimize_inner(
@@ -1283,6 +1323,7 @@ fn optimize_costed(
         limits,
         execution,
         Some(&mut scorer),
+        shared_over_budget,
     )?;
     let (allocation, ranking) =
         scorer.finish(optimized.allocation, optimized.off_grid_evaluations > 0);
@@ -1310,6 +1351,7 @@ fn optimize_inner<'a>(
     limits: OptimizationLimits,
     execution: AllocationExecution<'a>,
     scorer: Option<&mut Scorer<'_, ExactOutAllocation>>,
+    shared_over_budget: bool,
 ) -> Result<ExactOutOptimization> {
     let funds = execution.runtime.funds;
     if pools
@@ -1377,6 +1419,7 @@ fn optimize_inner<'a>(
         best: None,
         best_splits: SplitLeaders::new(),
         shared_splits: SplitLeaders::new(),
+        over_budget_shared_splits: shared_over_budget.then(SplitLeaders::new),
         over_budget_splits: SplitLeaders::new(),
         single_route_baseline: None,
         exhausted: false,
@@ -1745,7 +1788,10 @@ fn optimize_inner<'a>(
         || solver.repricing_limit_hit
         || ((off_grid.len() != 0 || !postponed.is_empty()) && attained_amount_bound.is_none());
     let ordered_execution_available = solver.best.is_some();
-    let shared_split_candidates = solver.shared_splits.into_entries();
+    let mut shared_split_candidates = solver.shared_splits.into_entries();
+    if let Some(leaders) = solver.over_budget_shared_splits {
+        shared_split_candidates.extend(leaders.into_entries());
+    }
     let allocation = solver.best.or_else(|| shared_split_candidates.first().cloned()).ok_or_else(|| {
         err(if solver.exhausted {
             "BUDGET_EXHAUSTED"

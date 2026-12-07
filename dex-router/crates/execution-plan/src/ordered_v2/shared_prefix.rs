@@ -38,7 +38,7 @@ pub fn bind(
     executor: &SplitExecutor,
     allowed: &[String],
 ) -> Result<BoundSharedPrefix> {
-    let basis = super::bind(plan, pools, executor, allowed)?;
+    let pool_state_hash = super::bind_shared_pool_state(plan, pools, executor, allowed)?;
     let (candidate, context, plan_hash, paths, budget) = match plan {
         SplitPlan::ExactIn(plan) => {
             if plan.allocation.gross_buy_amount != plan.allocation.net_buy_amount {
@@ -140,7 +140,7 @@ pub fn bind(
         "xone-bound-shared-v2-prefix/1",
         &candidate_hash,
         executor,
-        &basis.pool_state_hash,
+        &pool_state_hash,
         &transaction,
         &step_pools,
     ))?;
@@ -156,7 +156,7 @@ pub fn bind(
         max_sell_amount,
         min_buy_amount,
         candidate_hash,
-        pool_state_hash: basis.pool_state_hash,
+        pool_state_hash,
         binding_hash,
     })
 }

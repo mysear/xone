@@ -48,6 +48,10 @@ pub(super) struct SharedCandidates<P> {
 }
 
 impl<P> SharedCandidates<P> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.iter().all(Vec::is_empty)
+    }
+
     pub(super) fn publish(self, quality: &mut Value) -> Result<BTreeMap<String, Arc<P>>> {
         let mut bases = BTreeMap::new();
         let mut alternatives = Vec::new();
@@ -224,7 +228,7 @@ pub(super) fn exact_out(
             }
         },
         |allocation| {
-            super::admit_quote_plan(xone_execution_plan::exact_out::build(
+            super::admit_quote_plan(xone_execution_plan::exact_out::build_shared_basis(
                 &plan.context,
                 allocation,
                 &plan.snapshot,

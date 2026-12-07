@@ -180,6 +180,38 @@ fn shared_suffix_binding_matches_mined_calldata_balances_and_pool_order() {
     }
 }
 
+#[test]
+fn shared_exact_out_binds_actual_payment_when_its_ordered_basis_exceeds_the_budget() {
+    let report = shared_replay_report("suffix-exact-out-bank");
+    let (plan, pools, executor, _) = fixture_from_bank(&report["binding"], 0);
+    let allowed = [executor.target.clone(), executor.router.target.clone()];
+    let shared = shared_suffix::bind(&plan, &pools, &executor, &allowed).unwrap();
+    let SplitPlan::ExactOut(plan) = plan else { panic!("expected exact-output fixture") };
+    let mut allocation = plan.allocation;
+    assert!(shared.sell_amount < allocation.required_input);
+    allocation.input_budget = shared.sell_amount.clone();
+    allocation.unused_input_budget = Amount::zero();
+
+    assert!(exact_out::build(&plan.context, &allocation, &plan.snapshot, "split-policy").is_err());
+    let basis = exact_out::build_shared_basis(
+        &plan.context, &allocation, &plan.snapshot, "split-policy",
+    ).unwrap();
+    assert!(exact_out::verify(&basis).is_err());
+    let basis = SplitPlan::ExactOut(basis);
+    assert!(bind(&basis, &pools, &executor, &allowed).is_err());
+    let tight = shared_suffix::bind(&basis, &pools, &executor, &allowed).unwrap();
+    assert_eq!(tight.sell_amount, shared.sell_amount);
+    assert_eq!(tight.max_sell_amount, allocation.input_budget);
+    assert_eq!(tight.buy_amount, allocation.target_output);
+    shared_suffix::validate(&tight, &pools, &executor, &allowed).unwrap();
+
+    allocation.input_budget = Amount::checked(&allocation.input_budget.0 - 1u8).unwrap();
+    let too_tight = exact_out::build_shared_basis(
+        &plan.context, &allocation, &plan.snapshot, "split-policy",
+    ).unwrap();
+    assert!(shared_suffix::bind(&SplitPlan::ExactOut(too_tight), &pools, &executor, &allowed).is_err());
+}
+
 fn shared_replay_report(flow: &str) -> Value {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let report = std::env::temp_dir().join(format!(

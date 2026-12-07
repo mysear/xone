@@ -8,6 +8,7 @@ use xone_domain::{err, hash, v2_swap, Amount, Result, SnapshotRef};
 use xone_optimizer::exact_out::ExactOutAllocation;
 
 pub const ENGINE: &str = "xone-router-exact-out/0.1";
+const SHARED_BASIS_ENGINE: &str = "xone-router-exact-out-shared-basis/1";
 
 fn managed_pool(protocol: &str) -> bool {
     matches!(
@@ -71,6 +72,59 @@ pub fn build(
         economic_policy_hash: policy.into(),
         plan_hash: commitment,
     })
+}
+
+/// Bind a mathematical basis to the request's real budget. An over-budget
+/// basis can be replayed by a shared executor but cannot build an ordered call.
+pub fn build_shared_basis(
+    context: &Context,
+    allocation: &ExactOutAllocation,
+    snapshot: &SnapshotRef,
+    policy: &str,
+) -> Result<ExactOutPlan> {
+    if allocation.required_input <= allocation.input_budget {
+        return build(context, allocation, snapshot, policy);
+    }
+    if !context.chain_key.starts_with("evm:")
+        || allocation.routes.len() < 2
+        || allocation.input_budget == Amount::zero()
+        || allocation.unused_input_budget != Amount::zero()
+        || allocation.gross_buy_amount.is_some()
+        || allocation.routes.iter().any(|route| {
+            route.target_output.is_some() || route.edges.iter().any(|edge| edge.protocol != v2_swap::PROFILE)
+        })
+    {
+        return Err(err("EXACT_OUT_INVALID_PLAN"));
+    }
+    let mut plan = build(context, &funded_basis(allocation), snapshot, policy)?;
+    plan.engine = SHARED_BASIS_ENGINE.into();
+    plan.allocation = allocation.clone();
+    plan.max_sell_amount = allocation.input_budget.clone();
+    plan.plan_hash = hash(&(SHARED_BASIS_ENGINE, context, snapshot, allocation, policy))?;
+    Ok(plan)
+}
+
+fn funded_basis(allocation: &ExactOutAllocation) -> ExactOutAllocation {
+    let mut basis = allocation.clone();
+    basis.input_budget = basis.required_input.clone();
+    basis
+}
+
+// The ordinary binder is reused privately to recheck path and pool identity,
+// and to reproduce the ordered mathematical allocation without a funding cap.
+pub(super) fn replayable_shared_basis(plan: &ExactOutPlan) -> Result<Option<ExactOutPlan>> {
+    if plan.engine != SHARED_BASIS_ENGINE {
+        return Ok(None);
+    }
+    let expected = build_shared_basis(
+        &plan.context, &plan.allocation, &plan.snapshot, &plan.economic_policy_hash,
+    )?;
+    if hash(&expected)? != hash(plan)? {
+        return Err(err("PLAN_HASH_MISMATCH"));
+    }
+    build(
+        &plan.context, &funded_basis(&plan.allocation), &plan.snapshot, &plan.economic_policy_hash,
+    ).map(Some)
 }
 
 /// Check an allocation against the same rules used to make its commitment.

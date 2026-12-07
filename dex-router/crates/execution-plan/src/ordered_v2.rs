@@ -245,6 +245,21 @@ fn check_count(count: usize) -> Result<()> {
     Ok(())
 }
 
+fn bind_shared_pool_state(
+    plan: &SplitPlan,
+    pools: &[Pool],
+    executor: &SplitExecutor,
+    allowed: &[String],
+) -> Result<String> {
+    if let SplitPlan::ExactOut(exact) = plan {
+        if let Some(replayable) = exact_out::replayable_shared_basis(exact)? {
+            return bind(&SplitPlan::ExactOut(replayable), pools, executor, allowed)
+                .map(|bound| bound.pool_state_hash);
+        }
+    }
+    bind(plan, pools, executor, allowed).map(|bound| bound.pool_state_hash)
+}
+
 pub fn validate(
     bound: &BoundSplit,
     pools: &[Pool],
