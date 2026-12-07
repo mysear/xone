@@ -829,6 +829,11 @@ impl Solver<'_, '_, '_> {
                             }
                             let key = (index, input.clone());
                             if !quotes.contains_key(&key) {
+                                if amount_limit_reached {
+                                    // Use cached quotes for the rest of this pass.
+                                    // Preserve new evaluations for ordered replay.
+                                    continue;
+                                }
                                 self.execution
                                     .check(self.best.is_some() || best_cell.is_some())?;
                                 if self.evaluations.saturating_add(1) >= self.limits.max_evaluations
