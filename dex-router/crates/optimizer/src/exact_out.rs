@@ -405,7 +405,9 @@ impl Solver<'_, '_, '_> {
         self.check()?;
         let mut candidates = off_grid_proposals(
             self.pools,
-            self.paths.iter().map(|path| path.edges.as_slice()),
+            self.paths.iter().enumerate().filter_map(|(index, path)| {
+                self.can_split[index].then_some((index, path.edges.as_slice()))
+            }),
             self.output,
             self.limits,
             Quantity::Output,
@@ -1176,7 +1178,9 @@ fn optimize_inner<'a>(
             // of the budget for grid and off-grid refinement.
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
-            let affordable = || paths.iter().enumerate()
+            let can_split = solver.can_split.clone();
+            let eligible_probes = || paths.iter().enumerate().filter(|(index, _)| can_split[*index]);
+            let affordable = || eligible_probes()
                 .filter(|(_, path)| &path.amount_in <= max_input);
             let probes = || affordable()
                 // A full-order probe cannot start a split. Leave it available
@@ -1184,7 +1188,7 @@ fn optimize_inner<'a>(
                 .filter(|(_, path)| path.output_target() < output)
                 .chain(affordable().filter(|(_, path)| path.output_target() >= output))
                 .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
-            let oversized_probes = paths.iter().enumerate()
+            let oversized_probes = eligible_probes()
                 .filter(|(_, path)| &path.amount_in > max_input)
                 .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
             let mut cheap_probes = probes().collect::<Vec<_>>();

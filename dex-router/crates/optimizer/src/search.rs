@@ -452,7 +452,7 @@ pub(super) fn integer_split_neighbors(
 
 pub(super) fn off_grid_proposals<'a>(
     pools: &[Pool],
-    paths: impl Iterator<Item = &'a [Edge]>,
+    paths: impl Iterator<Item = (usize, &'a [Edge])>,
     total: &Amount,
     limits: OptimizationLimits,
     quantity: Quantity,
@@ -467,7 +467,6 @@ pub(super) fn off_grid_proposals<'a>(
     };
     let by_id = index.pools_by_id();
     let candidates = paths
-        .enumerate()
         .take_while(|_| can_continue())
         .filter_map(|(position, edges)| {
             if edges.is_empty() {
@@ -691,7 +690,9 @@ impl Solver<'_, '_, '_> {
         self.check_time()?;
         let candidates = off_grid_proposals(
             self.pools,
-            self.paths.iter().map(|path| path.edges.as_slice()),
+            self.paths.iter().enumerate().filter_map(|(index, path)| {
+                self.can_split[index].then_some((index, path.edges.as_slice()))
+            }),
             self.input,
             OptimizationLimits {
                 max_splits: splits,
@@ -1372,8 +1373,9 @@ fn optimize_inner<'a>(
             // a full order when used for only part of the input.
             let improvement_limit = solver.evaluations
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
-            let probes = paths.iter().enumerate().map(|(index, path)| {
-                (index, &path.amount_in, &path.amount_in, path.edges.as_slice())
+            let can_split = solver.can_split.clone();
+            let probes = paths.iter().enumerate().filter_map(|(index, path)| {
+                can_split[index].then_some((index, &path.amount_in, &path.amount_in, path.edges.as_slice()))
             });
             let mut efficient_probes = probes.clone().collect::<Vec<_>>();
             efficient_probes.sort_by(|(left, _, _, _), (right, _, _, _)| {
