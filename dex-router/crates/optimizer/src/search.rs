@@ -238,51 +238,54 @@ pub(super) fn capacity_seeds<'a>(
     probes: impl Iterator<Item = (usize, &'a Amount, &'a Amount, &'a [Edge])> + Clone + 'a,
     can_continue: impl Fn() -> bool + Clone + 'a,
 ) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
-    let probes = probes.take_while(move |_| can_continue());
-    let (complete, first) = greedy_capacity_seed(
-        by_id, target, max_splits, input_limit, allow_shrunk_final, false, first_only, probes.clone(),
-    );
-    // Shared probes are useful starting quantities, but their independent
-    // capacities cannot prove a fill. The caller replays each order in full.
-    let (shared_complete, shared) = greedy_capacity_seed(
-        by_id, target, max_splits, input_limit, allow_shrunk_final, true, first_only, probes.clone(),
-    );
-    // Spend alternate attempts on routes that actually consumed capacity
-    // or occupied pools in the first attempt.
-    let skipped = first
-        .iter()
-        .take(4)
-        .map(|(index, _)| *index)
-        .collect::<Vec<_>>();
-    let shared_skipped = shared.iter().take(4).map(|(index, _)| *index)
-        .collect::<Vec<_>>();
-    let shared_orders = shared_complete.then(|| {
-        let reverse = shared.iter().rev().cloned().collect();
-        [shared, reverse]
-    });
-    // A shared seed that fails replay can be blocked by the first route's
-    // state changes. Try replacing leading participants as well as reversing.
-    let replacement = move |skip, allow_shared| {
-        let (complete, proposal) = greedy_capacity_seed(
-            by_id,
-            target,
-            max_splits,
-            input_limit,
-            allow_shrunk_final,
-            allow_shared,
-            first_only,
-            probes.clone().filter(|(index, _, _, _)| *index != skip),
+    std::iter::once_with(move || {
+        let probes = probes.take_while(move |_| can_continue());
+        let (complete, first) = greedy_capacity_seed(
+            by_id, target, max_splits, input_limit, allow_shrunk_final, false, first_only, probes.clone(),
         );
-        let reverse = (complete && allow_shared).then(|| proposal.iter().rev().cloned().collect());
-        [complete.then_some(proposal), reverse].into_iter().flatten()
-    };
-    let disjoint_replacement = replacement.clone();
-    complete
-        .then_some(first)
-        .into_iter()
-        .chain(skipped.into_iter().flat_map(move |skip| disjoint_replacement(skip, false)))
-        .chain(shared_orders.into_iter().flatten())
-        .chain(shared_skipped.into_iter().flat_map(move |skip| replacement(skip, true)))
+        // Shared probes are useful starting quantities, but their independent
+        // capacities cannot prove a fill. The caller replays each order in full.
+        let (shared_complete, shared) = greedy_capacity_seed(
+            by_id, target, max_splits, input_limit, allow_shrunk_final, true, first_only, probes.clone(),
+        );
+        // Spend alternate attempts on routes that actually consumed capacity
+        // or occupied pools in the first attempt.
+        let skipped = first
+            .iter()
+            .take(4)
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>();
+        let shared_skipped = shared.iter().take(4).map(|(index, _)| *index)
+            .collect::<Vec<_>>();
+        let shared_orders = shared_complete.then(|| {
+            let reverse = shared.iter().rev().cloned().collect();
+            [shared, reverse]
+        });
+        // A shared seed that fails replay can be blocked by the first route's
+        // state changes. Try replacing leading participants as well as reversing.
+        let replacement = move |skip, allow_shared| {
+            let (complete, proposal) = greedy_capacity_seed(
+                by_id,
+                target,
+                max_splits,
+                input_limit,
+                allow_shrunk_final,
+                allow_shared,
+                first_only,
+                probes.clone().filter(|(index, _, _, _)| *index != skip),
+            );
+            let reverse = (complete && allow_shared).then(|| proposal.iter().rev().cloned().collect());
+            [complete.then_some(proposal), reverse].into_iter().flatten()
+        };
+        let disjoint_replacement = replacement.clone();
+        complete
+            .then_some(first)
+            .into_iter()
+            .chain(skipped.into_iter().flat_map(move |skip| disjoint_replacement(skip, false)))
+            .chain(shared_orders.into_iter().flatten())
+            .chain(shared_skipped.into_iter().flat_map(move |skip| replacement(skip, true)))
+    })
+    .flatten()
 }
 
 fn greedy_capacity_seed<'a>(
