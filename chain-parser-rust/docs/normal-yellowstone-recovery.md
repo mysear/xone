@@ -621,8 +621,12 @@ file bytes use max_wal_bytes. Native sidecars count toward that physical budget.
 A protected-capacity conflict fails closed. Rotation also uses a conservative
 combined raw/native byte threshold and a completed-bank-count threshold.
 Restart retries an interrupted seal before subscribing again. If the rename
-completed, restart verifies the archived owner receipt before clearing active
-manifest references. If the active WAL reaches capacity before its first Bank
+completed, recovery checks the archived owner receipt against the active
+manifest references, reopens the sealed WAL read-only, and verifies its frame
+chain, session inventory, checkpoint and uncommitted tail. It also verifies
+the exact Bank manifest inventory, digests and referenced catalogs before
+clearing the active references. Failed verification preserves those references.
+If the active WAL reaches capacity before its first Bank
 commit, the parser seals the durable raw frames with `FRAME_ONLY_SEGMENT.json`
 and opens a fresh source session. Raw-only segments share the same retention
 limits and session protections. The parser resumes from the last published

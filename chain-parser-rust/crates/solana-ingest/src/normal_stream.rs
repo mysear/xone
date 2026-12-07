@@ -303,35 +303,43 @@ impl Parser {
             let _actor = self.chain_actors[&chain.key].lock().await;
             self.recover_prepared_owner(chain, false).await?;
         }
+        let wal_limits = FrameWalLimits {
+            max_frame_bytes: cfg.max_frame_bytes,
+            max_total_bytes: cfg.max_wal_bytes,
+            max_records: cfg.max_wal_records,
+        };
         if !path.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
             let _actor = self.chain_actors[&chain.key].lock().await;
-            let mut store = self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            if store.active_manifest_refs()?.is_empty() {
-                crate::wal_segments::sync_archive_handoff(&path)?;
-            } else {
-                let proof = store.recover_committed_wal()?;
-                let max_bytes = cfg
-                    .archive_retention
-                    .as_ref()
+            let retired = {
+                let store = self.stores[&chain.key]
+                    .lock()
+                    .map_err(|_| err("STATE_LOCK_POISONED"))?;
+                let refs = store.active_manifest_refs()?;
+                if refs.is_empty() { None } else { Some((store.recover_committed_wal()?, refs)) }
+            };
+            if let Some((proof, refs)) = retired {
+                let archive = path.clone();
+                let shutdown = stop.clone();
+                let max_bytes = cfg.archive_retention.as_ref()
                     .map_or(cfg.max_wal_bytes as u64, |retention| retention.max_bytes);
-                let archived = crate::wal_segments::recover_rotated_refs(&path, &proof, max_bytes)?;
-                if archived.is_empty() {
-                    return Err(err("WAL_SEGMENT_COMMITTED_ARCHIVE_MISSING"));
-                }
-                store.release_manifest_refs(&archived)?;
+                let archived = tokio::task::spawn_blocking(move || {
+                    crate::wal_segments::recover_rotated_refs(
+                        &archive, &proof, &refs, wal_limits, max_bytes, &|| *shutdown.borrow(),
+                    )?;
+                    Ok::<_, xone_domain::Error>(refs)
+                }).await.map_err(|_| err("WAL_SEGMENT_WORKER"))??;
+                self.stores[&chain.key]
+                    .lock()
+                    .map_err(|_| err("STATE_LOCK_POISONED"))?
+                    .release_manifest_refs(&archived)?;
+            } else {
+                crate::wal_segments::sync_archive_handoff(&path)?;
             }
         }
         let limits = StreamLimits {
             max_bytes: cfg.max_stream_bytes,
             max_slots: cfg.max_stream_slots,
             max_updates: cfg.max_stream_updates,
-        };
-        let wal_limits = FrameWalLimits {
-            max_frame_bytes: cfg.max_frame_bytes,
-            max_total_bytes: cfg.max_wal_bytes,
-            max_records: cfg.max_wal_records,
         };
         let mut wal = FrameWal::open(&path, &chain.key, wal_limits)?;
         let (durable_commit, budget_reached, mut captured_manifest_bytes) = {
