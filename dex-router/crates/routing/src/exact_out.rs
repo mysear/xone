@@ -1,8 +1,8 @@
 //! Amount-specific exact-output paths for the fixed original Router02 template.
 use crate::{Budget, Edge, Funds, Graph, SearchExecution};
 use crate::{
-    has_singleton_cl, refine_singleton_capacity, singleton_capacity_limited, singleton_probe_error,
-    uses_singleton_signed_execution, validate_singleton_execution_amount, SingletonCapacityProbe,
+    capacity_limited, capacity_probe_error, refine_capacity, uses_singleton_signed_execution,
+    validate_singleton_execution_amount, CapacityProbe,
     SINGLETON_EXECUTION_AMOUNT_RANGE,
 };
 use num_bigint::BigUint;
@@ -1432,19 +1432,17 @@ fn search_candidates_inner(
                 let signed = from == sell
                     && funds.is_some()
                     && uses_singleton_signed_execution(&next_edges);
-                let mut singleton = split_parts > 1 && has_singleton_cl(&next_edges);
                 let probe = |amount: &Amount| probe_path(&next_edges, amount, signed);
-                let mut singleton_limit: Option<&Amount> = None;
+                let mut capacity_limit: Option<&Amount> = None;
                 let full = match probe(output) {
                     Ok(quote) => Some(quote),
                     Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => continue,
                     Err(error) => {
                         if error.0 == SINGLETON_EXECUTION_AMOUNT_RANGE {
                             signed_limit_hit = true;
-                            singleton |= split_parts > 1;
                         }
-                        if singleton && singleton_capacity_limited(&error) {
-                            singleton_limit = Some(output);
+                        if split_parts > 1 && capacity_limited(&error) {
+                            capacity_limit = Some(output);
                         }
                         None
                     }
@@ -1457,8 +1455,8 @@ fn search_candidates_inner(
                         from != sell
                             || refinement.is_none_or(|(_, max_input)| &path.amount_in <= max_input)
                     });
-                    if singleton && !full_is_usable && full.is_some() {
-                        singleton_limit = Some(output);
+                    if split_parts > 1 && !full_is_usable && full.is_some() {
+                        capacity_limit = Some(output);
                     }
                     let mut small = interior_targets.iter();
                     let mut balanced = balanced_targets.iter().copied();
@@ -1492,8 +1490,8 @@ fn search_candidates_inner(
                             Ok(quote) => quote,
                             Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => break,
                             Err(error) => {
-                                if singleton && singleton_capacity_limited(&error) {
-                                    singleton_limit = Some(singleton_limit.map_or(target, |previous| previous.min(target)));
+                                if split_parts > 1 && capacity_limited(&error) {
+                                    capacity_limit = Some(capacity_limit.map_or(target, |previous| previous.min(target)));
                                 }
                                 continue;
                             }
@@ -1502,8 +1500,8 @@ fn search_candidates_inner(
                             && refinement
                                 .is_some_and(|(_, max_input)| &partial.amount_in > max_input)
                         {
-                            if singleton {
-                                singleton_limit = Some(singleton_limit.map_or(target, |previous| previous.min(target)));
+                            if split_parts > 1 {
+                                capacity_limit = Some(capacity_limit.map_or(target, |previous| previous.min(target)));
                             }
                             // A valid quote can still exceed the order's funding cap.
                             // Keep looking for a smaller executable allocation.
@@ -1522,25 +1520,24 @@ fn search_candidates_inner(
                             proposed = Some(partial);
                         }
                         if !full_is_usable {
-                            if singleton && from == sell {
-                                let upper = singleton_limit.unwrap_or(output);
-                                let refined = refine_singleton_capacity(target, upper, |amount| {
+                            if let Some(upper) = capacity_limit.filter(|&upper| from == sell && upper > target) {
+                                let refined = refine_capacity(target, upper, |amount| {
                                     if evaluations >= budget.max_expansions {
                                         exhausted = true;
-                                        return Ok(SingletonCapacityProbe::Stop);
+                                        return Ok(CapacityProbe::Stop);
                                     }
                                     if cutoff_reached(fallback.as_ref()) {
                                         refinement_deadline_hit = true;
-                                        return Ok(SingletonCapacityProbe::Stop);
+                                        return Ok(CapacityProbe::Stop);
                                     }
                                     execution.check_deadline()?;
                                     evaluations += 1;
                                     Ok(match split_rate_budget.probe(|| probe(amount)) {
                                         Ok(quote) if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) => {
-                                            SingletonCapacityProbe::Filled(quote)
+                                            CapacityProbe::Filled(quote)
                                         }
-                                        Ok(_) => SingletonCapacityProbe::Limit,
-                                        Err(error) => singleton_probe_error(&error),
+                                        Ok(_) => CapacityProbe::Limit,
+                                        Err(error) => capacity_probe_error(&error),
                                     })
                                 })?;
                                 if let Some((_, quote)) = refined {
@@ -1593,28 +1590,28 @@ fn search_candidates_inner(
                         from != sell
                             || refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input)
                     };
-                    if let Some(upper) = singleton_limit.filter(|_| {
+                    if let Some(upper) = capacity_limit.filter(|_| {
                         !exhausted
                             && !refinement_deadline_hit
                             && !proposed.as_ref().is_some_and(within_input_limit)
                     }) {
-                        let found = refine_singleton_capacity(&Amount::zero(), upper, |amount| {
+                        let found = refine_capacity(&Amount::zero(), upper, |amount| {
                             if evaluations >= budget.max_expansions {
                                 exhausted = true;
-                                return Ok(SingletonCapacityProbe::Stop);
+                                return Ok(CapacityProbe::Stop);
                             }
                             if cutoff_reached(fallback.as_ref()) {
                                 refinement_deadline_hit = true;
-                                return Ok(SingletonCapacityProbe::Stop);
+                                return Ok(CapacityProbe::Stop);
                             }
                             execution.check_deadline()?;
                             evaluations += 1;
                             Ok(match split_rate_budget.probe(|| probe(amount)) {
                                 Ok(quote) if within_input_limit(&quote) => {
-                                    SingletonCapacityProbe::Filled(quote)
+                                    CapacityProbe::Filled(quote)
                                 }
-                                Ok(_) => SingletonCapacityProbe::Limit,
-                                Err(error) => singleton_probe_error(&error),
+                                Ok(_) => CapacityProbe::Limit,
+                                Err(error) => capacity_probe_error(&error),
                             })
                         })?;
                         if let Some((_, quote)) = found {

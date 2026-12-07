@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 搜索遇到 V3、Orca、Raydium CLMM 的已知容量或状态覆盖边界时，在原评估、遍历和时限内继续探测可成交分片。两路组合也复算已验证分片和整单之间的差额，覆盖两笔已知分片拼不满、稍微调整就能成交的组合。完整 ExactOut 仍核对输入上限。新增 V3 双路正常搜索和两路差额回归，报价策略更新为 `/175`，功能测试待统一执行。 [双向容量探测](dex-router/crates/routing/src/lib.rs) · [ExactOut 搜索](dex-router/crates/routing/src/exact_out.rs)
+
 - Go 提交端与 Rust 报价副本从新池的 Initialize 日志建立价格和空位图，按顺序应用随后的仓位与成交。集中流动性跨 tick 时校验活跃流动性，静态费 Uniswap V3、Pancake V3 继续复算原始代币金额。只用子块池的协议和配置确定复算规则，初始仓位来自回执。新增首笔跨 tick 成交及金额和流动性篡改回归，功能测试待统一执行。 [Go 回放](chain-parser-go/internal/reducer/swap_transition.go) · [Rust 金额回放](dex-router/crates/protocol-math/src/v3/receipt.rs)
 
 - ExactOut 候选筛选与优化器统一使用 Curve StableSwap NG 外部状态的执行顺序约束。容量保留和两路组合比较都只允许一条依赖外部费率、ERC-4626 或 rebasing 状态的路线占用首位，避免候选上限淘汰可完成整单的路线。优化器仍将该路线安排在第一腿并复算成交金额。新增候选截断与两路替换回归，报价策略更新为 `/174`，功能测试待统一执行。 [ExactOut 搜索](dex-router/crates/routing/src/exact_out.rs) · [容量筛选](dex-router/crates/routing/src/lib.rs)
