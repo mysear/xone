@@ -2293,7 +2293,7 @@ fn optimize_inner<'a>(
             solver.can_split.get(*path) == Some(&true) && !amount.0.is_zero() && seen.insert(*path)
         })
         && split_seed.iter().map(|(_, amount)| &amount.0).sum::<BigUint>() == input.0)
-        .then(|| split_seed.iter().map(|(path, amount)| (*path, amount.0.clone())).collect());
+        .then(|| split_seed.iter().map(|(path, amount)| (*path, amount.0.clone())).collect::<Vec<_>>());
     let seed_limit = limits.single_route_seed_limit(paths.len(), splits, full_probes);
     let seed_limit = solver.scorer.as_ref().map_or(seed_limit, |scorer| {
         scorer.single_route_seed_limit(seed_limit, splits)
@@ -2330,13 +2330,24 @@ fn optimize_inner<'a>(
             grid_exhaustive = !seed_limited && !solver.exhausted;
             return Ok(());
         }
-        if (seed_limited || solver.execution.refinement_until.is_some())
-            && (!split_seed.is_empty() || paths.iter().any(|path| &path.amount_in < input))
+        let improvement_limit = solver.evaluations
+            + (limits.max_evaluations - solver.evaluations).div_ceil(3);
+        // The retained allocation has known quantities. Let it compete before
+        // the grid reserves the remaining evaluations for its own proposals.
+        if let Some(seed) = retained_seed {
+            off_grid_seeds.insert(seed.clone());
+            solver.evaluate_integer_candidates(
+                &mut vec![seed].into_iter(),
+                limits.max_evaluations,
+                Some(&mut completed),
+            )?;
+        }
+        if solver.evaluations < limits.max_evaluations
+            && (seed_limited || solver.execution.refinement_until.is_some())
+            && paths.iter().any(|path| &path.amount_in < input)
         {
             // A path with limited capacity may still improve the output of
             // a full order when used for only part of the input.
-            let improvement_limit = solver.evaluations
-                + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let can_split = solver.can_split.clone();
             let probes = paths.iter().enumerate().filter_map(|(index, path)| {
                 can_split[index].then_some((index, &path.amount_in, &path.amount_in, path.edges.as_slice()))
@@ -2354,9 +2365,9 @@ fn optimize_inner<'a>(
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
             let can_continue = move || execution.check_deadline().is_ok();
-            let mut seeds = retained_seed.into_iter().chain(capacity_seeds(
+            let mut seeds = capacity_seeds(
                 &by_id, input, splits, None, false, &[], efficient_probes.iter().copied(), can_continue,
-            ))
+            )
             .chain(capacity_seeds(&by_id, input, splits, None, false, &[], probes, can_continue));
             while solver.evaluations < limits.max_evaluations
                 && (solver.best.is_none() || solver.evaluations < improvement_limit)
