@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 冷恢复把归档清单、当前 finalized 锚点、来源指纹及区块回执摘要原子写入历史索引。带有交易主签名核验的块同时记录有序签名摘要。按归档区间可读取首次恢复证据，重复导入保留原取证，索引计入历史配额。 [存储及读取](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
+- ExactIn 和 ExactOut 完成当前拆单的金额细化后，可在同一评估预算内用其他可拆路线替换其中一路。每次最多为当前方案生成 32 个替换候选，检查路线资格和执行顺序后完整重放。替换改善结果时从新方案继续细化金额，报价策略更新为 `/93`。 [替换和复算](dex-router/crates/optimizer/src/search.rs)
+
 - Solana 冷恢复从已验证的归档页提取每个产出块的有序交易主签名，逐块与已登记的 finalized RPC 返回值核对。页内槽位与边界锚点共用现有期限、流量预算和多来源续验，任一签名顺序或数量冲突会拒绝整批写入。 [冷恢复核验](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
 
 - ExactIn 和 ExactOut 分别保留最佳单路和最佳拆单。单路暂时领先时，剩余预算仍可用来调整最佳可行拆单。费用排序有效时按实际候选费用选细化起点，最后用同一目标比较完整方案。报价策略更新为 `/92`。 [费用排序](dex-router/crates/optimizer/src/cost_scoring.rs)

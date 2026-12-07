@@ -21,6 +21,7 @@ const PAGE_COMMIT_RESERVE_BYTES: u64 = PAGE_BOUNDARY_RESERVE_BYTES + MAX_ARCHIVE
 const PAGE_PREFIX: &str = "history_replay/v1/";
 const ARCHIVE_PREFIX: &str = "history_archive/v1/";
 const ARCHIVE_INDEX_PREFIX: &str = "history_archive_index/v1/";
+const RESTORE_EVIDENCE_PREFIX: &str = "history_restore_evidence/v1/";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryLimits {
     pub max_jobs: usize,
@@ -509,8 +510,94 @@ fn accepts_restore_revision(current: u64, records: u64, incoming: u64) -> bool {
 
 pub(crate) struct RestorePage {
     pub receipt: HistoryArchiveReceipt,
+    pub archived_head_slot: u64,
     pub left: history_runtime::HistoryEdge,
     pub right: history_runtime::HistoryEdge,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreHeadWitness {
+    pub opening_response_sha256: String,
+    pub closing_response_sha256: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreBlockWitness {
+    pub slot: u64,
+    pub block_hash: String,
+    pub parent_slot: u64,
+    pub parent_hash: String,
+    pub block_height: Option<u64>,
+    pub ordered_primary_signatures_sha256: Option<String>,
+    pub source_fingerprint: String,
+    pub response_sha256: String,
+}
+
+pub(crate) struct RestoreProofs {
+    pub checked_at_ms: u64,
+    pub sources: BTreeMap<String, RestoreHeadWitness>,
+    pub blocks: BTreeMap<u64, RestoreBlockWitness>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryRestoreEvidence {
+    pub version: u32,
+    pub manifest_sha256: String,
+    pub page_sha256: String,
+    pub finalized_head: HistoryHead,
+    pub checked_at_ms: u64,
+    pub sources: BTreeMap<String, RestoreHeadWitness>,
+    pub blocks: Vec<RestoreBlockWitness>,
+}
+
+impl HistoryRestoreEvidence {
+    const MAX_BYTES: usize = 128 << 10;
+
+    fn validate(&self, receipt: &HistoryArchiveReceipt) -> Result<()> {
+        if self.version != 1
+            || self.manifest_sha256 != receipt.manifest_sha256
+            || self.page_sha256 != receipt.manifest.page_sha256
+            || self.finalized_head.slot <= receipt.manifest.to
+            || self.checked_at_ms == 0
+            || self.sources.is_empty()
+            || self.sources.iter().any(|(source, witness)| {
+                !is_sha256(source)
+                    || !is_sha256(&witness.opening_response_sha256)
+                    || !is_sha256(&witness.closing_response_sha256)
+            })
+            || self
+                .blocks
+                .windows(2)
+                .any(|pair| pair[0].slot >= pair[1].slot)
+            || self.blocks.iter().any(|block| {
+                block.slot >= self.finalized_head.slot
+                    || block.parent_slot > block.slot
+                    || !self.sources.contains_key(&block.source_fingerprint)
+                    || !is_sha256(&block.response_sha256)
+                    || block
+                        .ordered_primary_signatures_sha256
+                        .as_deref()
+                        .is_some_and(|digest| !is_sha256(digest))
+                    || ((receipt.manifest.from..=receipt.manifest.to).contains(&block.slot)
+                        && block.ordered_primary_signatures_sha256.is_none())
+            })
+        {
+            return Err(err("HISTORY_RESTORE_EVIDENCE_IDENTITY"));
+        }
+        Ok(())
+    }
+
+    fn decode(bytes: &[u8], receipt: &HistoryArchiveReceipt) -> Result<Self> {
+        if bytes.len() > Self::MAX_BYTES {
+            return Err(err("HISTORY_RESTORE_EVIDENCE_IDENTITY"));
+        }
+        let evidence: Self = serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
+        evidence.validate(receipt)?;
+        Ok(evidence)
+    }
 }
 
 #[derive(Serialize)]
@@ -1628,10 +1715,29 @@ impl HistoryQueue {
         })
     }
 
+    pub(crate) fn restore_evidence(
+        &self,
+        dataset: &str,
+        revision: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<HistoryRestoreEvidence> {
+        let receipt = self.archive_receipt(dataset, revision, from, to)?;
+        let key = format!("{RESTORE_EVIDENCE_PREFIX}{dataset}/{revision:020}/{from:020}-{to:020}");
+        let db = self.lock()?;
+        let bytes = db
+            .db
+            .get_pinned(key.as_bytes())
+            .map_err(|_| err("HISTORY_READ"))?
+            .ok_or_else(|| err("HISTORY_RESTORE_EVIDENCE_NOT_FOUND"))?;
+        HistoryRestoreEvidence::decode(&bytes, &receipt)
+    }
+
     pub(crate) fn restore_archives(
         &self,
         target: &RestoreTarget,
         pages: Vec<RestorePage>,
+        proofs: RestoreProofs,
         now: u64,
         expired: impl Fn() -> bool,
     ) -> Result<HistoryRestoreResult> {
@@ -1718,6 +1824,46 @@ impl HistoryQueue {
                 && state.covered.iter().any(|r| r.from <= manifest.to && r.to >= manifest.from)
             {
                 return Err(err("HISTORY_ARCHIVE_OVERLAP"));
+            }
+            let evidence_key = format!("{RESTORE_EVIDENCE_PREFIX}{suffix}");
+            if let Some(row) = db.db.get_pinned(evidence_key.as_bytes()).map_err(|_| err("HISTORY_READ"))? {
+                if !already_archived {
+                    return Err(err("HISTORY_CORRUPT"));
+                }
+                // Keep the evidence of the first independently witnessed
+                // restore. An idempotent import cannot rewrite provenance.
+                HistoryRestoreEvidence::decode(&row, &page.receipt)?;
+            } else {
+                let mut slots = proofs.blocks.range(manifest.from..=manifest.to)
+                    .map(|(&slot, _)| slot)
+                    .collect::<BTreeSet<_>>();
+                slots.insert(page.archived_head_slot);
+                for edge in [&page.left, &page.right] {
+                    let (slot, _) = edge.successor.as_ref()
+                        .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
+                    slots.insert(*slot);
+                }
+                slots.remove(&target.head.slot);
+                let blocks = slots.into_iter().map(|slot| {
+                    proofs.blocks.get(&slot).cloned()
+                        .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))
+                }).collect::<Result<Vec<_>>>()?;
+                let evidence = HistoryRestoreEvidence {
+                    version: 1,
+                    manifest_sha256: page.receipt.manifest_sha256.clone(),
+                    page_sha256: manifest.page_sha256.clone(),
+                    finalized_head: target.head.clone(),
+                    checked_at_ms: proofs.checked_at_ms,
+                    sources: proofs.sources.clone(),
+                    blocks,
+                };
+                evidence.validate(&page.receipt)?;
+                let bytes = serde_json::to_vec(&evidence).map_err(|_| err("HISTORY_ENCODING"))?;
+                if bytes.len() > HistoryRestoreEvidence::MAX_BYTES {
+                    return Err(err("HISTORY_RESTORE_EVIDENCE_IDENTITY"));
+                }
+                added_bytes += bytes.len() as u64;
+                batch.put(evidence_key, bytes);
             }
             for (boundary, edge, previous_page) in [
                 (manifest.from, page.left, true),

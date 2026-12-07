@@ -632,6 +632,10 @@ impl Parser {
                 get(history_archive_receipt),
             )
             .route(
+                "/internal/chains/{chain}/history-archive/{dataset}/{revision}/{from}/{to}/restore-evidence",
+                get(history_restore_evidence),
+            )
+            .route(
                 "/internal/chains/{chain}/history-restore",
                 post(history_restore),
             )
@@ -1412,6 +1416,31 @@ async fn history_archive_receipt(
         Err(e) => failure(e),
     }
 }
+async fn history_restore_evidence(
+    State(s): State<Parser>,
+    Path((chain, dataset, revision, from, to)): Path<(String, String, u64, u64, u64)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(e) = s.authorize(&headers) {
+        return failure(e);
+    }
+    match s
+        .history
+        .restore_evidence(&chain, &dataset, revision, from, to)
+    {
+        Ok(evidence) => (StatusCode::OK, Json(json!(evidence))),
+        Err(e)
+            if matches!(
+                e.0.as_str(),
+                "HISTORY_ARCHIVE_NOT_FOUND" | "HISTORY_RESTORE_EVIDENCE_NOT_FOUND"
+            ) =>
+        {
+            (StatusCode::NOT_FOUND, Json(json!({"error":e.0})))
+        }
+        Err(e) => failure(e),
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryRestore {

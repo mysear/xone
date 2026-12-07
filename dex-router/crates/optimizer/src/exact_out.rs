@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_grid_scope, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
+        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_grid_scope, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs, split_route_replacements,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -1402,15 +1402,26 @@ fn optimize_inner<'a>(
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
-        let mut step = (&output.0 / limits.parts / 2u8).max(BigUint::one());
-        while solver.execution.refinement_until.is_some() && off_grid.len() == 0 && !step.is_zero() {
+        let initial_step = (&output.0 / limits.parts / 2u8).max(BigUint::one());
+        let mut step = initial_step.clone();
+        while solver.execution.refinement_until.is_some() && off_grid.len() == 0 {
             let Some(center) = solver.local_off_grid_center()? else {
                 break;
             };
-            off_grid =
+            let replacing = step.is_zero();
+            off_grid = if replacing {
+                let alternatives = (0..paths.len()).filter(|&path| solver.can_split[path]);
+                split_route_replacements(output, limits.parts, &center, alternatives, &mut off_grid_seeds, |plan| {
+                    solver.check()?;
+                    Ok(solver.order_split(plan))
+                })?
+            } else {
                 integer_split_neighbors(output, limits.parts, &center, &step, &mut off_grid_seeds)
-                    .into_iter();
+            }.into_iter();
             if off_grid.len() == 0 {
+                if replacing {
+                    break;
+                }
                 step >>= 1;
                 continue;
             }
@@ -1418,6 +1429,12 @@ fn optimize_inner<'a>(
                 break;
             }
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            if replacing && off_grid.len() == 0 {
+                if solver.local_off_grid_center()?.is_none_or(|next| next == center) {
+                    break;
+                }
+                step.clone_from(&initial_step);
+            }
         }
         Ok(())
     });

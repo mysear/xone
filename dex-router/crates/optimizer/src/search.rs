@@ -17,6 +17,7 @@ use xone_routing::{Edge, PathQuote};
 pub const MAX_SPLITS: usize = 8;
 pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
 pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
+pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
@@ -468,6 +469,101 @@ pub(super) fn integer_split_neighbors(
         }
     }
     candidates
+}
+
+pub(super) fn split_route_replacements(
+    total: &Amount,
+    parts: usize,
+    plan: &[(usize, BigUint)],
+    alternatives: impl IntoIterator<Item = usize>,
+    seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    mut qualify: impl FnMut(&mut [(usize, BigUint)]) -> Result<bool>,
+) -> Result<Vec<Vec<(usize, BigUint)>>> {
+    if total.0 <= BigUint::from(parts) {
+        return Ok(Vec::new());
+    }
+    let selected = plan.iter().map(|(path, _)| *path).collect::<BTreeSet<_>>();
+    let atom = BigUint::one();
+    let mut candidates = Vec::new();
+    for alternative in alternatives {
+        if selected.contains(&alternative) {
+            continue;
+        }
+        for replaced in 0..plan.len() {
+            let mut candidate = plan.to_vec();
+            candidate[replaced].0 = alternative;
+            if !qualify(&mut candidate)? {
+                continue;
+            }
+            if on_grid(total, parts, candidate.iter().map(|(_, n)| n)) {
+                // Grid plans already had a pass. Move one atom to or from
+                // the replacement so it can compete at a new allocation.
+                let replacement = candidate
+                    .iter()
+                    .position(|(path, _)| *path == alternative)
+                    .ok_or_else(|| err("SPLIT_REPLACEMENT_PATH_MISSING"))?;
+                let adjusted = (0..candidate.len())
+                    .filter(|&other| other != replacement)
+                    .flat_map(|other| [(other, replacement), (replacement, other)])
+                    .filter(|&(donor, _)| candidate[donor].1 > atom)
+                    .map(|(donor, recipient)| {
+                        let mut adjusted = candidate.clone();
+                        adjusted[donor].1 -= &atom;
+                        adjusted[recipient].1 += &atom;
+                        adjusted
+                    })
+                    .find(|adjusted| {
+                        !on_grid(total, parts, adjusted.iter().map(|(_, n)| n))
+                            && !seen.contains(adjusted)
+                    });
+                let Some(adjusted) = adjusted else {
+                    continue;
+                };
+                candidate = adjusted;
+            }
+            if seen.insert(candidate.clone()) {
+                candidates.push(candidate);
+                if candidates.len() == MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS {
+                    return Ok(candidates);
+                }
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+#[test]
+fn split_replacements_preserve_total_and_apply_order_before_grid_check() {
+    let total = Amount(BigUint::from(20u8));
+    let plan = [(0, BigUint::from(10u8)), (1, BigUint::from(10u8))];
+    let candidates = split_route_replacements(
+        &total,
+        4,
+        &plan,
+        [0, 2, 3],
+        &mut BTreeSet::new(),
+        |candidate| {
+            if candidate.iter().any(|(path, _)| *path == 3) {
+                return Ok(false);
+            }
+            if candidate[1].0 == 2 {
+                candidate.rotate_right(1);
+            }
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(candidates.len(), 2);
+    for candidate in candidates {
+        assert_eq!(candidate[0].0, 2);
+        assert_ne!(candidate[1].0, 2);
+        assert_eq!(&candidate[0].1 + &candidate[1].1, total.0);
+        assert!(!on_grid(
+            &total,
+            4,
+            candidate.iter().map(|(_, quantity)| quantity)
+        ));
+    }
 }
 
 pub(super) fn off_grid_proposals<'a>(
@@ -1580,15 +1676,25 @@ fn optimize_inner<'a>(
         // The grid's probe allowance can end before the request's allowance.
         // Pending splits can still use any remaining evaluations and steps.
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
-        let mut step = (&input.0 / limits.parts / 2u8).max(BigUint::one());
-        while solver.execution.refinement_until.is_some() && off_grid.len() == 0 && !step.is_zero() {
+        let initial_step = (&input.0 / limits.parts / 2u8).max(BigUint::one());
+        let mut step = initial_step.clone();
+        while solver.execution.refinement_until.is_some() && off_grid.len() == 0 {
             let Some(center) = solver.local_off_grid_center()? else {
                 break;
             };
-            off_grid =
+            let replacing = step.is_zero();
+            off_grid = if replacing {
+                let alternatives = (0..paths.len()).filter(|&path| solver.can_split[path]);
+                split_route_replacements(input, limits.parts, &center, alternatives, &mut off_grid_seeds, |_| {
+                    solver.check_time().map(|()| true)
+                })?
+            } else {
                 integer_split_neighbors(input, limits.parts, &center, &step, &mut off_grid_seeds)
-                    .into_iter();
+            }.into_iter();
             if off_grid.len() == 0 {
+                if replacing {
+                    break;
+                }
                 step >>= 1;
                 continue;
             }
@@ -1596,6 +1702,12 @@ fn optimize_inner<'a>(
                 break;
             }
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            if replacing && off_grid.len() == 0 {
+                if solver.local_off_grid_center()?.is_none_or(|next| next == center) {
+                    break;
+                }
+                step.clone_from(&initial_step);
+            }
         }
         Ok(())
     });

@@ -471,16 +471,20 @@ The owner verifies all pinned manifest digests and the aggregate declared
 page size before downloading payloads. Manifest reads and payload reads
 each run with up to four concurrent requests. Every page has an exact
 manifest byte bound and SHA-256 check. The owner replays the stored RPC
-evidence, then checks the live head, archived heads and terminal slot links
-against one configured finalized RPC source. Anchor reads run up to four
-at a time, with one header request per unique slot in each attempt.
-An unavailable source
-causes the entire anchor check to retry on a backup within the same deadline.
-An anchor conflict rejects the import even when another request in the
-same attempt reports unavailability. All receipts, boundaries
-and coverage for one request commit together. Repeating a completed import
-is idempotent. When history resumes, the queue fills holes from the first
-recovered slot through the current finalized head and skips recovered
+evidence, then checks archived heads, terminal slot links and each produced
+block's ordered primary signatures against configured finalized RPC sources.
+The owner opens and closes each source's read at the same current finalized
+anchor. A backup can check missing slots within the original deadline once
+the preceding source's checks are closed. Up to four slot reads run at a
+time. Any observed conflict rejects the import.
+
+Receipts, boundaries, coverage and the first restore's evidence commit
+together. Read evidence for a restored range by appending
+`/restore-evidence` to the authenticated archive receipt endpoint. It includes
+the finalized anchor, source fingerprints, RPC response digests and ordered
+signature digests. Evidence counts toward the retained history byte quota.
+Repeating the import preserves the original evidence. When history resumes,
+the queue fills gaps through the current finalized head and skips recovered
 coverage. Online readiness continues to come from the live baseline.
 
 ## Same owner RocksDB transaction

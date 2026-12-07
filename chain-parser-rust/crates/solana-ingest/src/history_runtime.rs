@@ -894,7 +894,8 @@ struct RestoreAnchor {
 #[derive(Default)]
 struct RestoreWitnesses {
     head: Option<(u64, BlockTimeAndHeight)>,
-    blocks: BTreeMap<u64, (u64, Option<u64>)>,
+    sources: BTreeMap<String, RestoreHeadWitness>,
+    blocks: BTreeMap<u64, RestoreBlockWitness>,
 }
 
 struct VerifiedHistoryHead {
@@ -2285,7 +2286,7 @@ impl PublicSource {
         &self,
         slot: u64,
         expected: &RestoreAnchor,
-    ) -> Result<(u64, BlockTimeAndHeight)> {
+    ) -> Result<(RestoreBlockWitness, BlockTimeAndHeight)> {
         let receipt = if expected.signatures.is_some() {
             self.receipt(
                 "getBlock",
@@ -2312,7 +2313,19 @@ impl PublicSource {
                 return Err(err("HISTORY_RESTORE_SIGNATURE_CONFLICT"));
             }
         }
-        Ok((parent, facts))
+        Ok((
+            RestoreBlockWitness {
+                slot,
+                block_hash: observed,
+                parent_slot: parent,
+                parent_hash: previous,
+                block_height: facts.1,
+                ordered_primary_signatures_sha256: expected.signatures.map(hex::encode),
+                source_fingerprint: self.source.fingerprint.clone(),
+                response_sha256: hex::encode(Sha256::digest(&receipt.response)),
+            },
+            facts,
+        ))
     }
 
     async fn verify_restore_anchors(
@@ -2362,8 +2375,8 @@ impl PublicSource {
             let check_until =
                 deadline - deadline.saturating_duration_since(tokio::time::Instant::now()) / 4;
             let mut checks = pending.into_iter().map(|(&slot, anchor)| async move {
-                let (parent, (_, height)) = self.verify_restore_anchor(slot, anchor).await?;
-                Ok::<_, xone_domain::Error>((slot, parent, height))
+                let (block, _) = self.verify_restore_anchor(slot, anchor).await?;
+                Ok::<_, xone_domain::Error>(block)
             });
             let mut reads = stream::FuturesUnordered::new();
             reads.extend(checks.by_ref().take(RESTORE_PARALLEL_READS));
@@ -2380,8 +2393,8 @@ impl PublicSource {
                     }
                 };
                 match result {
-                    Ok((slot, parent, height)) => {
-                        blocks.insert(slot, (parent, height));
+                    Ok(block) => {
+                        blocks.insert(block.slot, block);
                     }
                     Err(error) => {
                         if !can_shorten_transaction_read(&error) {
@@ -2405,26 +2418,30 @@ impl PublicSource {
                 }
             }
         }
-        let (head_parent, mut head_metadata) = opening;
-        if anchors.len() > 1 {
-            let (closing_parent, closing_metadata) =
-                self.verify_restore_anchor(current, expected).await?;
-            if closing_parent != head_parent {
-                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-            }
-            head_metadata.1 = reconcile_block_height(head_metadata, closing_metadata)
-                .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?;
+        let (opening, mut head_metadata) = opening;
+        let (closing, closing_metadata) = self.verify_restore_anchor(current, expected).await?;
+        if opening.parent_slot != closing.parent_slot {
+            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
         }
+        head_metadata.1 = reconcile_block_height(head_metadata, closing_metadata)
+            .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?;
         {
             let mut witnessed = witnesses.lock().map_err(|_| err("HISTORY_READ"))?;
             if let Some((prior_parent, prior_metadata)) = witnessed.head {
-                if prior_parent != head_parent {
+                if prior_parent != opening.parent_slot {
                     return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                 }
                 head_metadata.1 = reconcile_block_height(prior_metadata, head_metadata)
                     .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?;
             }
-            witnessed.head = Some((head_parent, head_metadata));
+            witnessed.head = Some((opening.parent_slot, head_metadata));
+            witnessed.sources.insert(
+                opening.source_fingerprint,
+                RestoreHeadWitness {
+                    opening_response_sha256: opening.response_sha256,
+                    closing_response_sha256: closing.response_sha256,
+                },
+            );
             witnessed.blocks.extend(blocks);
             if witnessed.blocks.len() + 1 == anchors.len() {
                 return Ok(());
@@ -3583,6 +3600,20 @@ impl HistoryRuntime {
             .archive_receipt(dataset, revision, from, to)
     }
 
+    pub(crate) fn restore_evidence(
+        &self,
+        key: &str,
+        dataset: &str,
+        revision: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<HistoryRestoreEvidence> {
+        self.queues
+            .get(key)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?
+            .restore_evidence(dataset, revision, from, to)
+    }
+
     fn source_order<'a>(
         &'a self,
         key: &str,
@@ -3842,7 +3873,7 @@ impl HistoryRuntime {
             ) => result.map_err(|_| err("HISTORY_RESTORE_DEADLINE"))?
                 .map_err(|_| err("HISTORY_WORKER_JOIN"))??,
         };
-        let pages = tokio::select! {
+        let (pages, proofs) = tokio::select! {
             biased;
             _ = changes.changed() => return Err(err("HISTORY_RESTORE_STALE")),
             result = tokio::time::timeout_at(
@@ -3859,7 +3890,7 @@ impl HistoryRuntime {
             let _gate = gate;
             let stale = || changes.has_changed().unwrap_or(true);
             queue
-                .restore_archives(&target, pages, xone_observability::now_ms(), || {
+                .restore_archives(&target, pages, proofs, xone_observability::now_ms(), || {
                     tokio::time::Instant::now() >= deadline || active.has_changed().is_err() || stale()
                 })
                 .map_err(|error| {
@@ -3882,7 +3913,7 @@ impl HistoryRuntime {
         pins: &[HistoryArchivePin],
         deadline: tokio::time::Instant,
         gate: &Arc<tokio::sync::OwnedMutexGuard<()>>,
-    ) -> Result<Vec<RestorePage>> {
+    ) -> Result<(Vec<RestorePage>, RestoreProofs)> {
         let mut manifests = Vec::with_capacity(pins.len());
         for pin in pins {
             manifests.push(remote.load_history_manifest(pin, self.limits.max_batch_bytes));
@@ -3993,6 +4024,7 @@ impl HistoryRuntime {
                             error
                         }
                     })?;
+                    let archived_head_slot = page.head.slot;
                     Ok((
                         (page.head, verified_head),
                         page.produced
@@ -4007,6 +4039,7 @@ impl HistoryRuntime {
                             .collect::<BTreeMap<_, _>>(),
                         RestorePage {
                             receipt,
+                            archived_head_slot,
                             left,
                             right,
                         },
@@ -4129,8 +4162,11 @@ impl HistoryRuntime {
         )
         .await?;
 
-        let RestoreWitnesses { head, blocks } =
-            verified.into_inner().map_err(|_| err("HISTORY_READ"))?;
+        let RestoreWitnesses {
+            head,
+            sources,
+            blocks,
+        } = verified.into_inner().map_err(|_| err("HISTORY_READ"))?;
         let current = target.head.slot;
         let (head_parent, (_, head_height)) =
             head.ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
@@ -4142,9 +4178,9 @@ impl HistoryRuntime {
         if let Some(height) = head_height {
             heights.insert(current, height);
         }
-        for (slot, (parent, height)) in blocks {
-            parents.insert(slot, parent);
-            if let Some(height) = height {
+        for (&slot, block) in &blocks {
+            parents.insert(slot, block.parent_slot);
+            if let Some(height) = block.block_height {
                 heights.insert(slot, height);
             }
         }
@@ -4263,7 +4299,14 @@ impl HistoryRuntime {
                 }
             }
         }
-        Ok(pages)
+        Ok((
+            pages,
+            RestoreProofs {
+                checked_at_ms: xone_observability::now_ms(),
+                sources,
+                blocks,
+            },
+        ))
     }
 
     pub async fn pause(&self, key: &str, paused: bool) -> Result<()> {

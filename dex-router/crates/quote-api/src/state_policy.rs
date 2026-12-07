@@ -76,6 +76,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "independentGridTraversalPolicy": xone_optimizer::GRID_TRAVERSAL_POLICY,
         "exactInIndependentGridPrefixesPerCell": xone_optimizer::EXACT_IN_GRID_PREFIXES_PER_CELL,
         "exactOutIndependentGridPrefixesPerCell": xone_optimizer::exact_out::EXACT_OUT_GRID_PREFIXES_PER_CELL,
+        "maxRouteReplacementsPerRefinementStep": xone_optimizer::MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS,
         "splitEvaluationPolicy": xone_optimizer::SPLIT_EVALUATION_POLICY,
         "orderedSplitSeedTraversalPolicy": xone_optimizer::SPLIT_SEED_TRAVERSAL_POLICY,
         "maxSharedCurveRepricings": xone_routing::exact_out::MAX_SHARED_CURVE_REPRICINGS,
@@ -90,7 +91,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/92",
+        "version": "quote-search-policy/93",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

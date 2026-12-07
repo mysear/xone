@@ -2024,6 +2024,21 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     assert_eq!(result["restored"], 2);
     assert_eq!(result["covered_ranges"][0]["from"], 1);
     assert_eq!(result["covered_ranges"][0]["to"], 100);
+    let evidence_path = format!("{receipt_path}/restore-evidence");
+    let evidence = client.get(format!("{url}{evidence_path}"))
+        .bearer_auth(&h.cfg.token)
+        .send().await.unwrap()
+        .error_for_status().unwrap()
+        .json::<Value>().await.unwrap();
+    assert_eq!(evidence["manifest_sha256"], receipt["manifest_sha256"]);
+    assert_eq!(evidence["finalized_head"]["slot"], 102);
+    let block = evidence["blocks"].as_array().unwrap().iter()
+        .find(|block| block["slot"] == 98).unwrap();
+    assert_eq!(block["ordered_primary_signatures_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(block["response_sha256"].as_str().unwrap().len(), 64);
+    let witness = &evidence["sources"][block["source_fingerprint"].as_str().unwrap()];
+    assert_eq!(witness["opening_response_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(witness["closing_response_sha256"].as_str().unwrap().len(), 64);
     let mut slots: Vec<_> = backup
         .calls
         .lock()
@@ -2115,6 +2130,11 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     let (url, http) = api(&resumed).await;
     let state = wait_history(&url, |s| s["queue"]["covered_ranges"][0]["to"] == 102).await;
     assert_eq!(state["queue"]["covered_ranges"][0]["from"], 1);
+    let persisted = client.get(format!("{url}{evidence_path}"))
+        .send().await.unwrap()
+        .error_for_status().unwrap()
+        .json::<Value>().await.unwrap();
+    assert_eq!(persisted, evidence);
     let ranges = source.calls.lock().unwrap()[call_count..]
         .iter()
         .filter(|r| r["method"] == "getBlocks")
