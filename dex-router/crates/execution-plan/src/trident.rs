@@ -219,8 +219,11 @@ fn bind(
             }
         }
         for (address, token) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
-            if let Some(implementation) = &token.implementation {
-                token_implementations.insert(address.clone(), implementation.clone());
+            if token_implementations
+                .insert(address, token.implementation.as_ref())
+                .is_some_and(|previous| previous != token.implementation.as_ref())
+            {
+                return Err(err("TRIDENT_EXECUTION_IDENTITY"));
             }
         }
         pool_state_hashes.push(hash(pool)?);
@@ -242,7 +245,9 @@ fn bind(
         sell_token: context.sell_token.clone(),
         pool_state_hashes,
         code_dependencies,
-        token_implementations,
+        token_implementations: token_implementations.into_iter().filter_map(|(address, identity)| {
+            identity.map(|identity| (address.clone(), identity.clone()))
+        }).collect(),
         input: input.clone(),
         min_output: minimum.clone(),
         quoted_input: quoted_input.clone(),
