@@ -766,7 +766,7 @@ impl Api {
                 };
                 let refine_until = state_policy::allocation_refinement_cutoff(deadline);
                 let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
-                    model.reserve_shared_attempt(
+                    model.reserve_shared_attempts(
                         candidates.candidates.iter().map(|path| path.edges.as_slice()),
                         allocation_limits.max_splits,
                     );
@@ -2474,7 +2474,9 @@ async fn run_simulation(
     let executed = if let Some(candidate) = shared_candidate {
         let field = candidate.response_field();
         let digest = candidate.hash().to_owned();
-        let basis = cached.response()["quality"][candidate.quality_field()]["basisPlanHash"].clone();
+        let basis = shared_candidates::find_evidence(
+            &cached.response()["quality"], candidate.quality_field(), &digest,
+        ).map_or(Value::Null, |row| row["basisPlanHash"].clone());
         backend
             .execute_shared(api.config.clone(), cached.clone(), deadline, candidate)
             .await
@@ -2630,8 +2632,8 @@ fn record_simulation_evidence(
     ] {
         if let Some(candidate) = response.get(field) {
             let hash = candidate.as_str().ok_or_else(|| failure(err(mismatch)))?;
-            if quote["quality"][candidate_kind]["candidateHash"] != *candidate
-                || quote["quality"][candidate_kind]["basisPlanHash"] != response["sharedBasisPlanHash"]
+            if shared_candidates::find_evidence(&quote["quality"], candidate_kind, hash)
+                .is_none_or(|row| row["basisPlanHash"] != response["sharedBasisPlanHash"])
             {
                 return Err(failure(err(mismatch)));
             }

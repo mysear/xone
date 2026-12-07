@@ -3,6 +3,7 @@
 use crate::{
     exact_out::ExactOutCached,
     local_simulation::{LocalSimulation, Selection, SharedCandidate},
+    shared_candidates::{Flow as SharedFlow, FLOWS},
     Cached,
 };
 use serde_json::{json, Value};
@@ -55,6 +56,9 @@ struct OpFeeReserves {
     unavailable: BTreeMap<String, usize>,
     by_plan: BTreeMap<String, Value>,
 }
+
+pub(super) const SHARED_FEE_RESERVE_DIVISOR: usize = 3;
+pub(super) const MIN_ORDINARY_FEE_PLANS: usize = 2;
 
 pub(crate) struct Model {
     config: Arc<ConfigSnapshot>,
@@ -151,12 +155,12 @@ impl Model {
         );
     }
 
-    pub(crate) fn reserve_shared_attempt<'a>(
+    pub(crate) fn reserve_shared_attempts<'a>(
         &mut self,
         paths: impl IntoIterator<Item = &'a [xone_routing::Edge]>,
         max_splits: usize,
     ) {
-        if self.max_plans < 3 || max_splits < 2 || self.op_fee_reserves.is_some() {
+        if self.max_plans < SHARED_FEE_RESERVE_DIVISOR || max_splits < 2 || self.op_fee_reserves.is_some() {
             return;
         }
         let Some(backend) = self.backend.as_ref() else {
@@ -180,7 +184,9 @@ impl Model {
                 .iter()
                 .any(|edge| !all_edges.insert((edge.pool_id.as_str(), edge.zero_for_one)));
             if backend.has_shared_executor(prefix, suffix, dag) {
-                self.shared_plan_reserve = 1;
+                self.shared_plan_reserve = self.max_plans.div_ceil(SHARED_FEE_RESERVE_DIVISOR)
+                    .min(self.max_plans - MIN_ORDINARY_FEE_PLANS)
+                    .min(xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS);
                 return;
             }
         }
@@ -691,22 +697,26 @@ pub(crate) async fn disclose_shared_comparisons(
     let exact_out = matches!(selected, Selection::ExactOut(_));
     let ordered_fees_complete =
         selected.response()["quality"]["costRanking"]["costAdjustmentApplied"] == true;
-    let mut best = None;
-    let flows = shared_fee_order(&selected.response()["quality"], exact_out)?;
+    let mut best: Option<(SharedObjective, Value)> = None;
+    let flows = shared_fee_order(&selected.response()["quality"], exact_out, |flow| {
+        backend.supports_shared_scope(&selected, flow)
+    })?;
+    let mut alternative_comparisons = Vec::new();
     let mut shared_attempt_deadline_hits = 0;
-    for (index, &(flow, _)) in flows.iter().enumerate() {
-        let has_alternative = flows[index + 1..].iter().any(|&(_, supported)| supported);
-        if let Some(comparison) = compare_shared(
-            config,
-            backend,
-            &selected,
-            deadline,
-            flow,
-            additional_attempts,
-            has_alternative,
-        )
-        .await?
-        {
+    for (index, candidate) in flows.iter().enumerate() {
+        let has_alternative = flows[index + 1..].iter().any(|candidate| candidate.supported);
+        let dominated = candidate.supported && best.as_ref().is_some_and(|(current, _)| {
+            candidate.optimistic.compare(current, exact_out).is_lt()
+        });
+        let comparison = if dominated {
+            Some(json!({"status":"SHARED_ZERO_FEE_BOUND_DOMINATED",
+                        "candidateHash":candidate.evidence["candidateHash"],"attempts":0}))
+        } else {
+            compare_shared(
+                config, backend, &selected, deadline, candidate, additional_attempts, has_alternative,
+            ).await?
+        };
+        if let Some(mut comparison) = comparison {
             additional_attempts += comparison["attempts"].as_u64().unwrap_or(0);
             if comparison["status"] == "SIMULATION_BUDGET_EXHAUSTED" {
                 response["quality"]["costRanking"]["sharedSimulationBudgetExhausted"] = true.into();
@@ -723,10 +733,10 @@ pub(crate) async fn disclose_shared_comparisons(
             {
                 response["quality"]["costRanking"]["sharedSimulationRetryable"] = true.into();
             }
-            let (field, kind, quality_field) = match flow {
-                SharedFlow::Suffix => ("sharedSuffixComparison", "SHARED_SUFFIX", "sharedSuffix"),
-                SharedFlow::Prefix => ("sharedPrefixComparison", "SHARED_PREFIX", "sharedPrefix"),
-                SharedFlow::Dag => ("sharedDagComparison", "SHARED_DAG", "sharedDag"),
+            let (field, kind) = match candidate.flow {
+                SharedFlow::Suffix => ("sharedSuffixComparison", "SHARED_SUFFIX"),
+                SharedFlow::Prefix => ("sharedPrefixComparison", "SHARED_PREFIX"),
+                SharedFlow::Dag => ("sharedDagComparison", "SHARED_DAG"),
             };
             if ordered_fees_complete && comparison["preferred"] == kind {
                 let shared = &comparison["shared"];
@@ -763,13 +773,32 @@ pub(crate) async fn disclose_shared_comparisons(
                         "priceBookHash":comparison["priceBookHash"],
                         "publicationRevision":comparison["publicationRevision"],
                         "scope":comparison["scope"],
-                        "steps":selected.response()["quality"][quality_field]["candidate"]["steps"],
+                        "steps":candidate.evidence["candidate"]["steps"],
                     });
                     choice["selectionHash"] = xone_domain::hash(&choice)?.into();
                     best = Some((score, choice));
                 }
             }
-            response["quality"]["costRanking"][field] = comparison;
+            if let Some(index) = candidate.alternative_index {
+                let support = match comparison["status"].as_str() {
+                    Some("COMPARED") => Some(true),
+                    Some(status) if status.ends_with("_EXECUTOR_UNAVAILABLE") => Some(false),
+                    _ => None,
+                };
+                if let Some(supported) = support {
+                    response["quality"]["sharedExecutionCandidates"][index]["executionSupported"] = supported.into();
+                }
+                comparison["flow"] = candidate.flow.quality_field().into();
+                comparison["sharedBasisPlanHash"] = candidate.evidence["basisPlanHash"].clone();
+                if let Some(shared) = comparison.get_mut("shared").and_then(Value::as_object_mut) {
+                    if let Some(execution) = shared.remove("execution") {
+                        shared.insert("executionEvidenceHash".into(), xone_domain::hash(&execution)?.into());
+                    }
+                }
+                alternative_comparisons.push(comparison);
+            } else {
+                response["quality"]["costRanking"][field] = comparison;
+            }
         }
     }
     if additional_attempts > 0 {
@@ -780,6 +809,9 @@ pub(crate) async fn disclose_shared_comparisons(
             shared_attempt_deadline_hits.into();
     }
     let ranking = &mut response["quality"]["costRanking"];
+    if !alternative_comparisons.is_empty() {
+        ranking["sharedAlternativeComparisons"] = alternative_comparisons.into();
+    }
     if shared_attempt_deadline_hits > 0
         || ranking["sharedSimulationBudgetExhausted"] == true
         || ranking["sharedSimulationDeadlineHit"] == true
@@ -792,23 +824,6 @@ pub(crate) async fn disclose_shared_comparisons(
         response["quality"]["costRanking"]["executionSelection"] = choice;
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum SharedFlow {
-    Suffix,
-    Prefix,
-    Dag,
-}
-
-impl SharedFlow {
-    fn quality_field(self) -> &'static str {
-        match self {
-            Self::Prefix => "sharedPrefix",
-            Self::Suffix => "sharedSuffix",
-            Self::Dag => "sharedDag",
-        }
-    }
 }
 
 struct SharedObjective {
@@ -838,38 +853,57 @@ impl SharedObjective {
     }
 }
 
-fn shared_fee_order(quality: &Value, exact_out: bool) -> Result<Vec<(SharedFlow, bool)>> {
+struct SharedFeeCandidate<'a> {
+    flow: SharedFlow,
+    evidence: &'a Value,
+    alternative_index: Option<usize>,
+    supported: bool,
+    optimistic: SharedObjective,
+}
+
+fn shared_fee_order(
+    quality: &Value,
+    exact_out: bool,
+    supports_scope: impl Fn(SharedFlow) -> bool,
+) -> Result<Vec<SharedFeeCandidate<'_>>> {
     let mut candidates = Vec::new();
-    for flow in [SharedFlow::Suffix, SharedFlow::Prefix, SharedFlow::Dag] {
-        let row = &quality[flow.quality_field()];
-        if !row["candidateHash"].is_string() {
-            continue;
-        }
-        let parse_amount = |field: &str| -> Result<Amount> {
-            row["candidate"][field]
-                .as_str()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| err("CANDIDATE_COST_DISCLOSURE_BINDING"))
-        };
-        let score = SharedObjective::new(
-            parse_amount("sellAmount")?,
-            parse_amount("buyAmount")?,
-            &Amount::zero(),
-            exact_out,
+    let alternatives = quality["sharedExecutionCandidates"].as_array();
+    for flow in FLOWS {
+        let field = flow.quality_field();
+        let scope_supported = supports_scope(flow);
+        let rows = std::iter::once((None, &quality[field])).chain(
+            alternatives.into_iter().flatten().enumerate()
+                .filter(|(_, row)| row["flow"] == field)
+                .map(|(index, row)| (Some(index), row)),
         );
-        candidates.push((flow, row["executionSupported"] != false, score));
+        for (alternative_index, row) in rows {
+            if !row["candidateHash"].is_string() {
+                continue;
+            }
+            let parse_amount = |field: &str| -> Result<Amount> {
+                row["candidate"][field]
+                    .as_str()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| err("CANDIDATE_COST_DISCLOSURE_BINDING"))
+            };
+            candidates.push(SharedFeeCandidate {
+                flow,
+                evidence: row,
+                alternative_index,
+                supported: row["executionSupported"] != false && scope_supported,
+                optimistic: SharedObjective::new(
+                    parse_amount("sellAmount")?, parse_amount("buyAmount")?, &Amount::zero(), exact_out,
+                ),
+            });
+        }
     }
     // A zero-fee objective bounds every candidate's actual score. Use it to
     // spend simulation budget, then rank only with audited execution fees.
-    candidates.sort_by(|(_, left_supported, left), (_, right_supported, right)| {
-        right_supported
-            .cmp(left_supported)
-            .then_with(|| right.compare(left, exact_out))
+    candidates.sort_by(|left, right| {
+        right.supported.cmp(&left.supported)
+            .then_with(|| right.optimistic.compare(&left.optimistic, exact_out))
     });
-    Ok(candidates
-        .into_iter()
-        .map(|(flow, supported, _)| (flow, supported))
-        .collect())
+    Ok(candidates)
 }
 
 async fn compare_shared(
@@ -877,17 +911,18 @@ async fn compare_shared(
     backend: &Arc<LocalSimulation>,
     selected: &Selection,
     deadline: Instant,
-    flow: SharedFlow,
+    ranked: &SharedFeeCandidate<'_>,
     additional_attempts: u64,
     has_alternative: bool,
 ) -> Result<Option<Value>> {
     let quote = selected.response();
+    let flow = ranked.flow;
     let preferred_shared = match flow {
         SharedFlow::Prefix => "SHARED_PREFIX",
         SharedFlow::Suffix => "SHARED_SUFFIX",
         SharedFlow::Dag => "SHARED_DAG",
     };
-    let candidate = &quote["quality"][flow.quality_field()];
+    let candidate = ranked.evidence;
     let Some(candidate_hash) = candidate["candidateHash"].as_str() else {
         return Ok(None);
     };
@@ -900,7 +935,7 @@ async fn compare_shared(
     if ordered["verification"]["success"] != true {
         return Ok(Some(status("ORDERED_EXECUTION_UNAVAILABLE")));
     }
-    if candidate["executionSupported"] == false {
+    if !ranked.supported {
         return Ok(Some(status(&format!(
             "{preferred_shared}_EXECUTOR_UNAVAILABLE"
         ))));
@@ -960,10 +995,13 @@ async fn compare_shared(
                 "{preferred_shared}_EXECUTOR_UNAVAILABLE"
             ))))
         }
-        Err(e) if executor_outside_scope(&e.0) => {
-            return Ok(Some(status(&format!(
-                "{preferred_shared}_EXECUTOR_UNAVAILABLE"
-            ))));
+        Err(e) if executor_outside_scope(&e.0)
+            || (ranked.alternative_index.is_some() && matches!(e.0.as_str(),
+                "EXECUTION_TARGET_NOT_ALLOWED" | "EXECUTION_FUNDS_CONTEXT"
+                    | "EXECUTION_FACTORY_CODE_MISMATCH" | "EXECUTION_PATH_MISMATCH")) => {
+            let mut unavailable = status(&format!("{preferred_shared}_EXECUTOR_UNAVAILABLE"));
+            unavailable["reason"] = e.0.into();
+            return Ok(Some(unavailable));
         }
         Err(e) => return Err(e),
     };
@@ -1083,6 +1121,9 @@ async fn compare_shared(
     let preferred = match shared_objective.compare(&ordered_objective, exact_out) {
         RankOrder::Equal => "TIED",
         RankOrder::Greater => preferred_shared,
+        RankOrder::Less if quote["routes"].as_array().is_some_and(|routes| routes.len() == 1) => {
+            "ORDERED_SINGLE_ROUTE"
+        }
         RankOrder::Less => "ORDERED_SPLIT",
     };
     Ok(Some(json!({
@@ -1657,11 +1698,11 @@ mod tests {
             (false, ["sharedPrefix", "sharedSuffix", "sharedDag"]),
             (true, ["sharedSuffix", "sharedPrefix", "sharedDag"]),
         ] {
-            let order = shared_fee_order(&quality, exact_out).unwrap();
+            let order = shared_fee_order(&quality, exact_out, |_| true).unwrap();
             assert_eq!(
                 order
                     .into_iter()
-                    .map(|(flow, _)| flow.quality_field())
+                    .map(|candidate| candidate.flow.quality_field())
                     .collect::<Vec<_>>(),
                 expected
             );
@@ -1686,6 +1727,36 @@ mod tests {
         assert!(objective("90", "110", "22", true)
             .compare(&objective("100", "110", "10", true), true)
             .is_lt());
+    }
+
+    #[test]
+    fn shared_fee_queue_keeps_same_template_candidates_for_net_comparison() {
+        let quality = json!({
+            "sharedPrefix": {"candidateHash":"primary","candidate":{"sellAmount":"90","buyAmount":"110"}},
+            "sharedExecutionCandidates": [
+                {"flow":"sharedPrefix","candidateHash":"secondary","candidate":{"sellAmount":"94","buyAmount":"106"}}
+            ]
+        });
+        for exact_out in [false, true] {
+            let queue = shared_fee_order(&quality, exact_out, |_| true).unwrap();
+            assert_eq!(queue.len(), 2);
+            assert_eq!(queue[0].evidence["candidateHash"], "primary");
+            assert_eq!(queue[1].evidence["candidateHash"], "secondary");
+            assert!(queue[1].supported);
+            let score = |candidate: &SharedFeeCandidate<'_>, fee: &str| {
+                SharedObjective::new(
+                    candidate.optimistic.input.clone(), candidate.optimistic.output.clone(),
+                    &fee.parse().unwrap(), exact_out,
+                )
+            };
+            let first = score(&queue[0], "12");
+            let second = score(&queue[1], "1");
+            assert!(queue[1].optimistic.compare(&first, exact_out).is_gt());
+            assert!(second.compare(&first, exact_out).is_gt());
+            assert_eq!(crate::shared_candidates::find_evidence(&quality, "sharedPrefix", "secondary"),
+                       Some(queue[1].evidence));
+            assert!(crate::shared_candidates::find_evidence(&quality, "sharedDag", "secondary").is_none());
+        }
     }
 
     #[test]

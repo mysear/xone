@@ -328,7 +328,7 @@ impl Api {
                 };
                 let refine_until = crate::state_policy::allocation_refinement_cutoff(deadline);
                 let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
-                    model.reserve_shared_attempt(
+                    model.reserve_shared_attempts(
                         candidates.candidates.iter().map(|path| path.edges.as_slice()),
                         allocation_limits.max_splits,
                     );

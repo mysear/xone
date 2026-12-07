@@ -184,10 +184,9 @@ impl Selection {
     }
 
     fn shared_basis(&self, field: &str, candidate_hash: &str, mismatch: &str) -> Result<SplitPlan> {
-        let evidence = &self.response()["quality"][field];
-        if evidence["candidateHash"].as_str() != Some(candidate_hash) {
-            return Err(err(mismatch));
-        }
+        let evidence = super::shared_candidates::find_evidence(
+            &self.response()["quality"], field, candidate_hash,
+        ).ok_or_else(|| err(mismatch))?;
         match self {
             Self::ExactIn(cached) => {
                 let basis = cached.shared_basis.get(candidate_hash).map(Arc::as_ref).unwrap_or(&cached.plan);
@@ -1141,19 +1140,25 @@ impl LocalSimulation {
             || (dag && self.bundle.shared_dag_executor.is_some())
     }
 
-    pub(crate) fn supports_shared_suffix(
-        &self,
-        config: &ConfigSnapshot,
-        selected: &Selection,
-    ) -> bool {
+    pub(super) fn supports_shared_scope(&self, selected: &Selection, flow: super::shared_candidates::Flow) -> bool {
+        use super::shared_candidates::Flow;
         let anchor = &self.bundle.fixture.state_anchor;
         let block = &selected.snapshot().block;
-        self.bundle.shared_suffix_executor.is_some()
+        self.has_shared_executor(matches!(flow, Flow::Prefix), matches!(flow, Flow::Suffix), matches!(flow, Flow::Dag))
+            && !self.has_op_source()
             && anchor.chain_key == block.chain_key
             && anchor.block_number == block.number_or_slot
             && anchor.block_hash == block.hash
             && anchor.parent_hash == block.parent_hash
             && anchor.timestamp.checked_mul(1000) == Some(block.timestamp_ms)
+    }
+
+    pub(crate) fn supports_shared_suffix(
+        &self,
+        config: &ConfigSnapshot,
+        selected: &Selection,
+    ) -> bool {
+        self.supports_shared_scope(selected, super::shared_candidates::Flow::Suffix)
             && selected.response()["quality"]["sharedSuffix"]["candidateHash"]
                 .as_str()
                 .is_some_and(|hash| {
@@ -1169,14 +1174,7 @@ impl LocalSimulation {
         config: &ConfigSnapshot,
         selected: &Selection,
     ) -> bool {
-        let anchor = &self.bundle.fixture.state_anchor;
-        let block = &selected.snapshot().block;
-        self.bundle.shared_prefix_executor.is_some()
-            && anchor.chain_key == block.chain_key
-            && anchor.block_number == block.number_or_slot
-            && anchor.block_hash == block.hash
-            && anchor.parent_hash == block.parent_hash
-            && anchor.timestamp.checked_mul(1000) == Some(block.timestamp_ms)
+        self.supports_shared_scope(selected, super::shared_candidates::Flow::Prefix)
             && selected.response()["quality"]["sharedPrefix"]["candidateHash"]
                 .as_str()
                 .is_some_and(|hash| {
@@ -1217,14 +1215,7 @@ impl LocalSimulation {
         config: &ConfigSnapshot,
         selected: &Selection,
     ) -> bool {
-        let anchor = &self.bundle.fixture.state_anchor;
-        let block = &selected.snapshot().block;
-        self.bundle.shared_dag_executor.is_some()
-            && anchor.chain_key == block.chain_key
-            && anchor.block_number == block.number_or_slot
-            && anchor.block_hash == block.hash
-            && anchor.parent_hash == block.parent_hash
-            && anchor.timestamp.checked_mul(1000) == Some(block.timestamp_ms)
+        self.supports_shared_scope(selected, super::shared_candidates::Flow::Dag)
             && selected.response()["quality"]["sharedDag"]["candidateHash"]
                 .as_str()
                 .is_some_and(|hash| {

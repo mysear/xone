@@ -6,13 +6,36 @@ use xone_optimizer::{exact_out::ExactOutAllocation, shared_v2, Allocation};
 use xone_routing::Funds;
 
 #[derive(Clone, Copy)]
-enum Flow {
+pub(super) enum Flow {
     Suffix,
     Prefix,
     Dag,
 }
 
-const FLOWS: [Flow; 3] = [Flow::Suffix, Flow::Prefix, Flow::Dag];
+pub(super) const FLOWS: [Flow; 3] = [Flow::Suffix, Flow::Prefix, Flow::Dag];
+
+impl Flow {
+    pub(super) fn quality_field(self) -> &'static str {
+        match self {
+            Self::Suffix => "sharedSuffix",
+            Self::Prefix => "sharedPrefix",
+            Self::Dag => "sharedDag",
+        }
+    }
+}
+
+pub(super) fn find_evidence<'a>(quality: &'a Value, field: &str, hash: &str) -> Option<&'a Value> {
+    let primary = &quality[field];
+    if primary["candidateHash"].as_str() == Some(hash) {
+        return Some(primary);
+    }
+    quality["sharedExecutionCandidates"]
+        .as_array()?
+        .iter()
+        .find(|candidate| {
+            candidate["flow"] == field && candidate["candidateHash"].as_str() == Some(hash)
+        })
+}
 
 struct Candidate<P> {
     quote: shared_v2::SharedFlowQuote,
@@ -21,39 +44,52 @@ struct Candidate<P> {
 }
 
 pub(super) struct SharedCandidates<P> {
-    entries: [Option<Candidate<P>>; FLOWS.len()],
+    entries: [Vec<Candidate<P>>; FLOWS.len()],
 }
 
 impl<P> SharedCandidates<P> {
     pub(super) fn publish(self, quality: &mut Value) -> Result<BTreeMap<String, Arc<P>>> {
         let mut bases = BTreeMap::new();
-        for (flow, candidate) in FLOWS.into_iter().zip(self.entries) {
-            let Some(Candidate {
-                quote,
-                basis_hash,
-                alternate_basis,
-            }) = candidate
-            else {
-                continue;
-            };
-            let (field, evidence) = match flow {
-                Flow::Suffix => (
-                    "sharedSuffix",
-                    super::shared_suffix_evidence(&basis_hash, quote)?,
-                ),
-                Flow::Prefix => (
-                    "sharedPrefix",
-                    super::shared_prefix_evidence(&basis_hash, quote)?,
-                ),
-                Flow::Dag => ("sharedDag", super::shared_dag_evidence(&basis_hash, quote)?),
-            };
-            if let Some(basis) = alternate_basis {
-                let hash = evidence["candidateHash"]
-                    .as_str()
-                    .ok_or_else(|| err("EXECUTION_SHARED_CANDIDATE_HASH"))?;
-                bases.insert(hash.to_owned(), basis);
+        let mut alternatives = Vec::new();
+        for (flow, candidates) in FLOWS.into_iter().zip(self.entries) {
+            let field = flow.quality_field();
+            let mut seen = std::collections::BTreeSet::new();
+            for (
+                index,
+                Candidate {
+                    quote,
+                    basis_hash,
+                    alternate_basis,
+                },
+            ) in candidates.into_iter().enumerate()
+            {
+                let mut evidence = match flow {
+                    Flow::Suffix => super::shared_suffix_evidence(&basis_hash, quote)?,
+                    Flow::Prefix => super::shared_prefix_evidence(&basis_hash, quote)?,
+                    Flow::Dag => super::shared_dag_evidence(&basis_hash, quote)?,
+                };
+                // Within one template, equal committed steps produce the same
+                // execution for this request even if their ordered bases differ.
+                if !seen.insert(xone_domain::hash(&evidence["candidate"])?) {
+                    continue;
+                }
+                if let Some(basis) = alternate_basis {
+                    let hash = evidence["candidateHash"]
+                        .as_str()
+                        .ok_or_else(|| err("EXECUTION_SHARED_CANDIDATE_HASH"))?;
+                    bases.insert(hash.to_owned(), basis);
+                }
+                if index == 0 {
+                    quality[field] = evidence;
+                } else {
+                    evidence["flow"] = field.into();
+                    evidence["executionSupported"] = Value::Null;
+                    alternatives.push(evidence);
+                }
             }
-            quality[field] = evidence;
+        }
+        if !alternatives.is_empty() {
+            quality["sharedExecutionCandidates"] = alternatives.into();
         }
         Ok(bases)
     }
@@ -83,11 +119,14 @@ fn collect<P, A>(
         })
     };
     let mut entries = replay_all(selected.0).map(|quote| {
-        quote.map(|quote| Candidate {
-            quote,
-            basis_hash: selected.1.to_owned(),
-            alternate_basis: None,
-        })
+        quote
+            .into_iter()
+            .map(|quote| Candidate {
+                quote,
+                basis_hash: selected.1.to_owned(),
+                alternate_basis: None,
+            })
+            .collect::<Vec<_>>()
     });
     for allocation in alternatives {
         if !can_continue() {
@@ -100,33 +139,28 @@ fn collect<P, A>(
             continue;
         }
         let proposals = replay_all(allocation);
-        let improves = |proposal: &shared_v2::SharedFlowQuote, current: &Candidate<P>| {
-            if exact_out {
-                proposal.sell_amount < current.quote.sell_amount
-            } else {
-                proposal.buy_amount > current.quote.buy_amount
-            }
-        };
-        let better: [bool; FLOWS.len()] = std::array::from_fn(|index| {
-            proposals[index].as_ref().is_some_and(|quote| {
-                entries[index]
-                    .as_ref()
-                    .is_none_or(|old| improves(quote, old))
-            })
-        });
-        if !better.contains(&true) {
+        if proposals.iter().all(Option::is_none) {
             continue;
         }
         let basis = Arc::new(basis);
-        for ((entry, proposal), replace) in entries.iter_mut().zip(proposals).zip(better) {
-            if replace {
-                *entry = proposal.map(|quote| Candidate {
+        for (entry, proposal) in entries.iter_mut().zip(proposals) {
+            if let Some(quote) = proposal {
+                entry.push(Candidate {
                     quote,
                     basis_hash: basis_hash.clone(),
                     alternate_basis: Some(basis.clone()),
                 });
             }
         }
+    }
+    for candidates in &mut entries {
+        candidates.sort_by(|left, right| {
+            if exact_out {
+                left.quote.sell_amount.cmp(&right.quote.sell_amount)
+            } else {
+                right.quote.buy_amount.cmp(&left.quote.buy_amount)
+            }
+        });
     }
     Ok(SharedCandidates { entries })
 }
