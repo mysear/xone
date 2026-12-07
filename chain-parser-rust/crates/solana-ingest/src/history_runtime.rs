@@ -2948,6 +2948,7 @@ impl ReplayWindow {
 
 struct ReplayTurn<'a> {
     window: &'a mut ReplayWindow,
+    remaining_pages: u8,
     meter: Option<&'a HistoryTurnWork>,
     archive: Option<&'a mpsc::Sender<HistoryArchiveCandidate>>,
 }
@@ -4341,9 +4342,10 @@ impl HistoryRuntime {
         stop: &watch::Receiver<bool>,
         changes: &watch::Receiver<u64>,
         turn: ReplayTurn<'_>,
-    ) -> Result<bool> {
+    ) -> Result<(u8, bool)> {
         let ReplayTurn {
             window,
+            remaining_pages,
             meter,
             archive,
         } = turn;
@@ -4353,7 +4355,7 @@ impl HistoryRuntime {
             !sources.is_empty() && sources.iter().all(|source| source.cooling(now))
         };
         if sources_cooling() {
-            return Ok(false);
+            return Ok((0, false));
         }
         let reader = queue.clone();
         // Reserve capacity before leasing ranges so contending chains do not
@@ -4366,16 +4368,16 @@ impl HistoryRuntime {
         let mut slot_changes = changes.clone();
         let mut slots = tokio::select! {
             biased;
-            _ = slot_stop.changed() => return Ok(false),
-            _ = slot_changes.changed() => return Ok(false),
+            _ = slot_stop.changed() => return Ok((0, false)),
+            _ = slot_changes.changed() => return Ok((0, false)),
             slots = self.replay_page_slots.acquire() => {
                 slots.map_err(|_| err("HISTORY_WORKER_JOIN"))?
             }
         };
         if self.history_cancelled(stop, changes) || sources_cooling() {
-            return Ok(false);
+            return Ok((0, false));
         }
-        for _ in 1..window.limit {
+        for _ in 1..remaining_pages.min(window.limit) {
             let Ok(extra) = self.replay_page_slots.try_acquire() else {
                 break;
             };
@@ -4397,7 +4399,7 @@ impl HistoryRuntime {
             drop(slots.split(unused));
         }
         let Some(first) = claims.first() else {
-            return Ok(false);
+            return Ok((0, false));
         };
         let now = tokio::time::Instant::now();
         let sources = self
@@ -4406,9 +4408,10 @@ impl HistoryRuntime {
             .map(|source| source.fingerprint.as_str())
             .collect::<Vec<_>>();
         let mut unassigned = sources.clone();
-        // Single-page turns leave their page for the next turn, where its
-        // upload can overlap the next history read.
-        let archive = archive.filter(|_| claims.len() > 1);
+        // Single-page windows leave their page for the next turn, where its
+        // upload can overlap the next history read. A partial batch from a
+        // wider window can use the current turn's spare archive capacity.
+        let archive = archive.filter(|_| window.limit > 1);
         let heads = (claims.len() > 1)
             .then(|| BatchHeads::new(&self.workers[key].shared_closing_head_reads));
         let heads = heads.as_ref();
@@ -4494,7 +4497,7 @@ impl HistoryRuntime {
                 full_pages == count && committed == count,
             );
         }
-        result.map(|()| committed != 0)
+        result.map(|()| (count as u8, committed != 0))
     }
 
     async fn fetch_claim(
@@ -4781,9 +4784,10 @@ impl HistoryRuntime {
                     .await
                 },
                 async {
-                    let mut replayed = Ok(false);
+                    let mut replayed = false;
                     let mut attempted = false;
-                    loop {
+                    let mut remaining_pages = replay_window.limit;
+                    while remaining_pages > 0 {
                         let quota_open =
                             (!wait_for_archive && !attempted) || quota.recv().await.is_some();
                         // If no receipt landed, still let the queue report
@@ -4795,7 +4799,7 @@ impl HistoryRuntime {
                             break;
                         }
                         attempted = true;
-                        replayed = HistoryTurnWork::active(
+                        let (claimed, saved) = HistoryTurnWork::active(
                             meter,
                             self.replay_pages(
                                 key,
@@ -4804,18 +4808,18 @@ impl HistoryRuntime {
                                 &changes,
                                 ReplayTurn {
                                     window: &mut replay_window,
+                                    remaining_pages,
                                     meter,
                                     archive: remote.map(|_| &committed),
                                 },
                             ),
                         )
-                        .await;
-                        if !matches!(replayed, Ok(false)) {
-                            break;
-                        }
+                        .await?;
+                        remaining_pages -= claimed;
+                        replayed |= saved;
                     }
                     drop(committed);
-                    replayed
+                    Ok(replayed)
                 },
             );
             let finished = Instant::now();
