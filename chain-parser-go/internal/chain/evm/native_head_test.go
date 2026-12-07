@@ -123,10 +123,10 @@ func TestAvalancheFinalizedHeaderReadsSettledReferenceWithoutBody(t *testing.T) 
 	}
 }
 
-func updateRetainedCorethHeader(t *testing.T, f *normalNativeFixture, field string, value any) {
+func updateRetainedCorethHeader(t *testing.T, headerJSON json.RawMessage, field string, value any) json.RawMessage {
 	t.Helper()
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(f.headers[f.observed], &fields); err != nil {
+	if err := json.Unmarshal(headerJSON, &fields); err != nil {
 		t.Fatal(err)
 	}
 	encodedValue, err := json.Marshal(value)
@@ -147,10 +147,11 @@ func updateRetainedCorethHeader(t *testing.T, f *normalNativeFixture, field stri
 		t.Fatal(err)
 	}
 	fields["hash"], _ = json.Marshal(crypto.Keccak256Hash(encoded))
-	f.headers[f.observed], err = json.Marshal(fields)
+	raw, err = json.Marshal(fields)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return raw
 }
 
 func TestAvalanchePinnedSuccessorSkipsAnotherSettlementBranch(t *testing.T) {
@@ -174,7 +175,7 @@ func TestAvalanchePinnedSuccessorSkipsAnotherSettlementBranch(t *testing.T) {
 				ctx = WithPinnedBlockReference(ctx, successor)
 			}
 			other := newNormalNativeFixture(t, "avalanche-current")
-			updateRetainedCorethHeader(t, other, "mixHash", common.Hash{1})
+			other.headers[other.observed] = updateRetainedCorethHeader(t, other.headers[other.observed], "mixHash", common.Hash{1})
 			urls := []string{other.serve(t).URL, canonicalURL}
 			if tc.secondSource {
 				peer := newNormalNativeFixture(t, "avalanche-current")
@@ -198,7 +199,7 @@ func TestAvalanchePinnedSuccessorSkipsAnotherSettlementBranch(t *testing.T) {
 
 func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
 	f := newNormalNativeFixture(t, "avalanche-current")
-	updateRetainedCorethHeader(t, f, "parentHash", common.Hash{1})
+	f.headers[f.observed] = updateRetainedCorethHeader(t, f.headers[f.observed], "parentHash", common.Hash{1})
 	a := &Adapter{Client: rpc.New([]string{f.serve(t).URL}, 5*time.Second, 16<<20), Chain: f.chain}
 	_, err := a.ReadNativeSettledBlockProof(context.Background(), "latest", nativeProofTestLimits())
 	if err == nil || err.Error() != "NATIVE_HEAD_SETTLEMENT_ANCESTRY" {
@@ -209,6 +210,33 @@ func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
 	}
 	if f.fullReads.Load() != 0 {
 		t.Fatal("read execution body before verifying its ancestry")
+	}
+}
+
+func TestAvalancheMovingHeadKeepsSettlementBranchAfterBodyRead(t *testing.T) {
+	primary := newNormalNativeFixture(t, "avalanche-current")
+	backup := newNormalNativeFixture(t, "avalanche-current")
+	witness := newNormalNativeFixture(t, "avalanche-current")
+	urls := []string{primary.serve(t).URL, backup.serve(t).URL, witness.serve(t).URL}
+	a := &Adapter{Client: rpc.New(urls, 5*time.Second, 16<<20), Chain: primary.chain}
+	ctx := t.Context()
+	block, err := a.Block(ctx, "finalized")
+	if err != nil || primary.tagReads.Load() != 1 {
+		t.Fatalf("primary moving head: %v, tag reads=%d", err, primary.tagReads.Load())
+	}
+	// The settled execution block remains the same while the provider changes
+	// its settling tip after opening the body session.
+	other := updateRetainedCorethHeader(t, primary.headers[primary.observed], "mixHash", common.Hash{1})
+	primary.observedOverride.Store(&other)
+	block, _, err = a.ReadQualifiedReceipts(ctx, block, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.RecheckQualifiedBlock(ctx, block); err != nil {
+		t.Fatal(err)
+	}
+	if primary.receiptReads.Load() != 0 || backup.receiptReads.Load() == 0 || witness.receiptReads.Load() == 0 {
+		t.Fatalf("receipt reads primary=%d backup=%d witness=%d", primary.receiptReads.Load(), backup.receiptReads.Load(), witness.receiptReads.Load())
 	}
 }
 

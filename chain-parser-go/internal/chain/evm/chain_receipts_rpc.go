@@ -945,6 +945,13 @@ func (a *Adapter) ReadNativeSettledBlockProof(ctx context.Context, tag string, l
 		}
 		observed := pinned.tip.Block
 		proof.ObservedHead = &observed
+		if len(pinned.successors) > 0 {
+			settled, err := blockReference(a.Chain.Key, pinned.settled)
+			if err != nil {
+				return empty, err
+			}
+			proof.observedSettlement = append(pinned.successors, settled)
+		}
 		proof.ProofBytesUsed = r.limits.MaxBytes - r.budget.remaining
 		return proof, nil
 	})

@@ -108,6 +108,13 @@ func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, req
 	return a.readQualifiedReceipts(ctx, block, requireState, nil)
 }
 
+func (p *ChainBlockBodyProof) withObservedSettlement(ctx context.Context) context.Context {
+	for _, ref := range p.observedSettlement {
+		ctx = WithPinnedBlockReference(ctx, ref)
+	}
+	return ctx
+}
+
 func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, requireState bool, archived *NativeReceiptEvidence) (_ RawBlock, _ []Receipt, err error) {
 	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
 		receipts, err := a.ReadReceiptsWithMode(ctx, block, a.Chain.ReceiptsMode)
@@ -130,11 +137,12 @@ func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, req
 		return block, nil, err
 	}
 	defer session.rejectOnError(&err)
+	proofCtx := block.NativeBodyProof.withObservedSettlement(ctx)
 	var coverage VerifiedReceiptCoverage
 	if archived != nil {
 		coverage, err = VerifyNativeReceiptEvidence(ctx, a.Chain.Key, block, *archived, limits)
 	} else {
-		coverage, err = a.readNativeReceiptCoverageCached(ctx, block, a.Chain.ReceiptsMode, limits, block.NativeBodyProof)
+		coverage, err = a.readNativeReceiptCoverageCached(proofCtx, block, a.Chain.ReceiptsMode, limits, block.NativeBodyProof)
 	}
 	if err != nil {
 		return block, nil, err
@@ -149,7 +157,7 @@ func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, req
 	if err != nil {
 		return block, nil, err
 	}
-	witnessBytes, err := a.VerifyNativeReceiptWitnessesUsage(ctx, coverage, a.Chain.ReceiptsMode, limits)
+	witnessBytes, err := a.VerifyNativeReceiptWitnessesUsage(proofCtx, coverage, a.Chain.ReceiptsMode, limits)
 	if err != nil {
 		return block, nil, err
 	}
@@ -229,6 +237,7 @@ func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (_ RawBlock,
 		return RawBlock{}, err
 	}
 	defer session.rejectOnError(&err)
+	ctx = block.NativeBodyProof.withObservedSettlement(ctx)
 	var observed RawBlock
 	var used int
 	if block.NativeBodyProof.TransactionEncodingAuthority == nativeRawTransactionAuthority {

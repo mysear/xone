@@ -26,6 +26,7 @@ type normalNativeFixture struct {
 	full                map[string]json.RawMessage
 	receipts            map[string][]Receipt
 	observed            string
+	observedOverride    atomic.Pointer[json.RawMessage]
 	corruptSettling     atomic.Bool
 	unavailableIdentity bool
 	unavailableTag      bool
@@ -107,6 +108,9 @@ func (f *normalNativeFixture) serve(t *testing.T) *httptest.Server {
 						return
 					}
 					raw := f.headers[tag]
+					if override := f.observedOverride.Load(); tag == f.observed && override != nil {
+						raw = *override
+					}
 					if f.corruptSettling.Load() && tag == f.observed {
 						var h map[string]json.RawMessage
 						json.Unmarshal(raw, &h)

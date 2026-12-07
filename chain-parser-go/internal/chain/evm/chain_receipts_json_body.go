@@ -13,12 +13,14 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
+	"xone/chain-parser-go/internal/domain"
 )
 
 const ChainNativeCommitmentsV2 = "known-evm-native-commitments-v2"
 
 type ChainBlockBodyProof struct {
 	verifiedRPCBodyDigest           [32]byte                   // Local read only. Never accepted from serialized evidence.
+	observedSettlement              []domain.BlockRef          // Local branch pins from the moving-head observation.
 	ObservedHead                    *RawBlock                  `json:"observed_head,omitempty"`
 	CanonicalBlock                  RawBlock                   `json:"canonical_block"`
 	UncommittedSystemTransactionIDs []string                   `json:"uncommitted_system_transaction_ids"`

@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Avalanche 冷启动通过移动链头打开执行块时，在原生会话保留已结算执行块和后继头身份。后续回执、独立见证和末次复核沿用该分支，主源换到其他后继分支时可使用满足见证条件的备用源。新增主源在打开执行块后切换后继头的回归，功能测试待统一执行。 [原生读取会话](chain-parser-go/internal/chain/evm/native_runtime.go)
+
 - Avalanche 延迟结算保留从已结算执行块到已观测 finalized 头的后继头身份。在线解析、固定基线与短重组的结算读取及末次复核使用同一组身份。配置多个来源时，仍须取得两份完整见证。首次读取落在另一条后继分支的来源不计入见证，已见证的来源若在末次复核改变锚点，继续拒绝发布。新增同执行块、不同后继头的主备回归，功能测试待统一执行。 [结算头读取](chain-parser-go/internal/chain/evm/native_head.go) · [结算见证](chain-parser-go/internal/chain/evm/chain_receipts_witness.go)
 
 - 历史 OP Mainnet 和 Base 的标准 V2 顺序拆单接入签名费用审计。正常构建给出绑定拆单执行器的交易模板与费用预留，签名仿真复核实际交易、池执行次序、逐腿到账、付款人扣款和原生费用。ExactIn、ExactOut 的有序拆单可与单路在同快照比较净额。报价策略更新为 `/136`。授权须在快照中已有，范围为单笔签名的历史本地仿真，功能测试待统一执行。 [签名费用审计](dex-router/crates/simulation/src/worker_op.rs) · [构建与仿真](dex-router/crates/quote-api/src/local_simulation.rs)
