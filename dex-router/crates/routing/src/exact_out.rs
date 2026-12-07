@@ -15,7 +15,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V57";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V58";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -1908,13 +1908,14 @@ fn search_candidates_inner(
         candidates.remove(rank);
     }
     let remaining = budget.max_candidates - usize::from(fallback.is_some());
-    let search_work_limit_hit = exhausted || repricing_limit_hit.get();
+    let mut search_work_limit_hit = exhausted || repricing_limit_hit.get();
     let candidate_limit_dropped = candidates.len().saturating_sub(remaining);
     if candidate_limit_dropped > 0 {
         exhausted = true;
         if split_parts > 1 && remaining > 0 && cutoff_reached(fallback.as_ref()) {
             refinement_deadline_hit = true;
         } else if split_parts > 1 && remaining > 0 {
+            let mut partial_inputs = BTreeMap::new();
             let capacity = crate::prioritize_split_capacity(
                 &mut candidates,
                 &state,
@@ -1935,6 +1936,31 @@ fn search_candidates_inner(
                     }
                     Ok(())
                 },
+                |candidate, amount, available| {
+                    let key = (candidate.edges.clone(), amount.clone());
+                    if let Some(input) = partial_inputs.get(&key) {
+                        return Ok(matches!(input, Some(input) if input <= available));
+                    }
+                    if evaluations >= budget.max_expansions {
+                        // The optimizer will replay the tentative retained
+                        // combination within its own evaluation budget.
+                        search_work_limit_hit = true;
+                        return Ok(true);
+                    }
+                    evaluations += 1;
+                    let signed = funds.is_some() && uses_singleton_signed_execution(&candidate.edges);
+                    let input = match probe_path(&candidate.edges, &Amount(amount.clone()), signed) {
+                        Ok(quote) => Some(quote.amount_in.0),
+                        Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                            split_rate_budget.limited = true;
+                            return Ok(true);
+                        }
+                        Err(_) => None,
+                    };
+                    let fits = input.as_ref().is_some_and(|input| input <= available);
+                    partial_inputs.insert(key, input);
+                    Ok(fits)
+                },
             );
             match capacity {
                 Err(error) if error.0 == crate::CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
@@ -1950,7 +1976,7 @@ fn search_candidates_inner(
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
         candidate_limit_dropped,
-        search_work_limit_hit,
+        search_work_limit_hit: search_work_limit_hit || repricing_limit_hit.get(),
         pool_limit_hit,
         traversal_limit_hit: split_rate_budget.limited,
         traversal: None,

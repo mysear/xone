@@ -317,7 +317,7 @@ pub(super) fn capacity_seeds<'a>(
         });
         let bounded_probes = probes.clone();
         let bounded = std::iter::once_with(move || {
-            if complete || allow_shrunk_final {
+            if complete {
                 return None;
             }
             xone_routing::bounded_split_capacity(
@@ -339,6 +339,7 @@ pub(super) fn capacity_seeds<'a>(
                         Err(err(REFINEMENT_CUTOFF))
                     }
                 },
+                |_, _, _| Ok(allow_shrunk_final),
             )
             .ok()
             .flatten()
@@ -500,6 +501,33 @@ fn capacity_seed_skips_multiple_conflicts_and_keeps_the_first_only_path_first() 
     )
     .next();
     assert_eq!(seed, Some(vec![(3, 5u32.into()), (2, 5u32.into())]));
+}
+
+#[test]
+fn exact_out_capacity_seed_reduces_an_over_budget_terminal_after_overlapping_probes() {
+    let edge = |pool: &str| Edge {
+        pool_id: pool.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "target".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let amount = |value: u32| Amount(value.into());
+    let paths = [
+        (amount(90), amount(85), vec![edge("a"), edge("b"), edge("one")]),
+        (amount(89), amount(84), vec![edge("a"), edge("b"), edge("two")]),
+        (amount(60), amount(50), vec![edge("a")]),
+        (amount(70), amount(110), vec![edge("b")]),
+    ];
+    let target = amount(100);
+    let probes = paths.iter().enumerate().map(|(path, (output, input, edges))| {
+        (path, output, input, edges.as_slice())
+    });
+    let seeds = capacity_seeds(
+        &BTreeMap::new(), &target, 2, Some(&target), true, &[], probes, || true,
+    ).collect::<Vec<_>>();
+    assert!(seeds.contains(&vec![(2, 60u32.into()), (3, 40u32.into())]));
 }
 
 pub(super) fn on_grid<'a>(

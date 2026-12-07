@@ -31,6 +31,7 @@ pub fn bounded_split_capacity<'a>(
     max_splits: usize,
     lookup: impl Fn(&str) -> Option<&'a Pool>,
     check_deadline: impl Fn() -> Result<()>,
+    check_partial_input: impl FnMut(usize, &BigUint, &BigUint) -> Result<bool>,
 ) -> Result<Option<Vec<(usize, BigUint)>>> {
     let max_splits = max_splits.min(MAX_SPLIT_PATHS);
     if max_splits < 2 || target.0.is_zero() {
@@ -39,7 +40,7 @@ pub fn bounded_split_capacity<'a>(
     let mut candidates = Vec::new();
     for probe in probes.into_iter().take(MAX_SPLIT_CAPACITY_ROUTES) {
         check_deadline()?;
-        if probe.amount.0.is_zero() || input_limit.is_some_and(|limit| probe.input > limit) {
+        if probe.amount.0.is_zero() {
             continue;
         }
         candidates.push(Candidate {
@@ -62,6 +63,7 @@ pub fn bounded_split_capacity<'a>(
         max_splits,
         checks_left: MAX_SPLIT_CAPACITY_CHECKS,
         check_deadline,
+        check_partial_input,
         chosen: Vec::with_capacity(max_splits),
     };
     if !search.find(0, &target.0, &BigUint::zero(), false)? {
@@ -83,16 +85,21 @@ pub fn bounded_split_capacity<'a>(
     Ok(Some(split))
 }
 
-struct CapacitySearch<'a, 'b, F> {
+struct CapacitySearch<'a, 'b, F, P> {
     candidates: &'b [Candidate<'a>],
     input_limit: Option<&'b Amount>,
     max_splits: usize,
     checks_left: usize,
     check_deadline: F,
+    check_partial_input: P,
     chosen: Vec<usize>,
 }
 
-impl<F: Fn() -> Result<()>> CapacitySearch<'_, '_, F> {
+impl<F, P> CapacitySearch<'_, '_, F, P>
+where
+    F: Fn() -> Result<()>,
+    P: FnMut(usize, &BigUint, &BigUint) -> Result<bool>,
+{
     fn find(
         &mut self,
         from: usize,
@@ -101,19 +108,23 @@ impl<F: Fn() -> Result<()>> CapacitySearch<'_, '_, F> {
         has_first_only: bool,
     ) -> Result<bool> {
         let open_slots = self.max_splits - self.chosen.len();
-        for index in from..self.candidates.len() {
+        let candidates = self.candidates;
+        let later = (from..candidates.len()).take_while(|&index| {
+            candidates[index].max_remaining * open_slots >= *remaining
+        });
+        // Nonterminal shards are visited once per combination. Its terminal
+        // shard can also be an earlier probe when it needs a smaller target.
+        for index in later.chain(0..from) {
             if self.checks_left == 0 {
                 break;
             }
             self.checks_left -= 1;
             (self.check_deadline)()?;
             let candidate = &self.candidates[index];
-            if candidate.max_remaining * open_slots < *remaining {
-                break;
-            }
             let probe = &candidate.probe;
             let fills = probe.amount.0 >= *remaining;
-            if (fills && self.chosen.is_empty())
+            if (index < from && probe.amount.0 <= *remaining)
+                || (fills && self.chosen.is_empty())
                 || (!fills && open_slots == 1)
                 || (probe.first_only && has_first_only)
                 || self.chosen.iter().any(|&old| {
@@ -125,8 +136,14 @@ impl<F: Fn() -> Result<()>> CapacitySearch<'_, '_, F> {
                 continue;
             }
             let input = used_input + &probe.input.0;
-            if self.input_limit.is_some_and(|limit| input > limit.0) {
-                continue;
+            if let Some(limit) = self.input_limit.filter(|limit| input > limit.0) {
+                if probe.amount.0 <= *remaining || used_input >= &limit.0 {
+                    continue;
+                }
+                let available = &limit.0 - used_input;
+                if !(self.check_partial_input)(probe.path, remaining, &available)? {
+                    continue;
+                }
             }
             let first_only = has_first_only || probe.first_only;
             self.chosen.push(index);

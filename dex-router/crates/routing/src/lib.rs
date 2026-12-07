@@ -526,7 +526,7 @@ pub fn route_state_conflicts(
 
 /// Keep price ordering when disjoint leading probes cover the target.
 /// Overlapping probes alone do not establish aggregate capacity.
-fn prioritize_split_capacity<T>(
+fn prioritize_split_capacity<T, P>(
     candidates: &mut [T],
     pools: &BTreeMap<String, Pool>,
     (limit, max_splits): (usize, usize),
@@ -535,12 +535,16 @@ fn prioritize_split_capacity<T>(
     probe: impl Fn(&T) -> Option<(&Amount, &Amount)>,
     edges: impl Fn(&T) -> &[Edge],
     check_deadline: impl Fn() -> Result<()>,
-) -> Result<()> {
+    mut check_partial_input: P,
+) -> Result<()>
+where
+    P: FnMut(&T, &num_bigint::BigUint, &num_bigint::BigUint) -> Result<bool>,
+{
     let cover_limit = limit.min(max_splits);
     if cover_limit <= 1 || candidates.len() <= limit {
         return Ok(());
     }
-    let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>, allow_shrunk_final| {
+    let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>, allow_shrunk_final, reprice: &mut P| {
         let mut used = BTreeMap::new();
         let mut total = num_bigint::BigUint::default();
         let mut used_input = num_bigint::BigUint::default();
@@ -560,13 +564,17 @@ fn prioritize_split_capacity<T>(
             }
             if let Some(cap) = max_input {
                 let next_input = &used_input + &input.0;
-                if next_input > cap.0
-                    && !(allow_shrunk_final
+                if next_input > cap.0 {
+                    if !(allow_shrunk_final
                         && used_input < cap.0
                         && !selected.is_empty()
                         && &total + &amount.0 > target.0)
-                {
-                    continue;
+                    {
+                        continue;
+                    }
+                    if !reprice(candidate, &(&target.0 - &total), &(&cap.0 - &used_input))? {
+                        continue;
+                    }
                 }
                 used_input = next_input;
             }
@@ -582,10 +590,10 @@ fn prioritize_split_capacity<T>(
         }
         Ok(None)
     };
-    if disjoint_cover(&mut candidates[..limit].iter(), false)?.is_some() {
+    if disjoint_cover(&mut candidates[..limit].iter(), false, &mut check_partial_input)?.is_some() {
         return Ok(());
     }
-    if let Some(cover) = disjoint_cover(&mut candidates.iter(), false)? {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter(), false, &mut check_partial_input)? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return Ok(());
     }
@@ -597,7 +605,7 @@ fn prioritize_split_capacity<T>(
         let right = probe(b).filter(funded).map(|(amount, _)| amount);
         right.cmp(&left)
     });
-    if let Some(cover) = disjoint_cover(&mut candidates.iter(), false)? {
+    if let Some(cover) = disjoint_cover(&mut candidates.iter(), false, &mut check_partial_input)? {
         candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
         return Ok(());
     }
@@ -610,6 +618,7 @@ fn prioritize_split_capacity<T>(
                 .enumerate()
                 .filter_map(|(index, candidate)| (index != skip).then_some(candidate)),
             false,
+            &mut check_partial_input,
         )? {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
             return Ok(());
@@ -625,7 +634,9 @@ fn prioritize_split_capacity<T>(
             .filter_map(|candidate| probe(candidate).map(|(_, input)| (input, candidate)))
             .collect();
         affordable.sort_by_key(|(input, _)| *input);
-        if let Some(cover) = disjoint_cover(&mut affordable.iter().map(|(_, route)| *route), false)? {
+        if let Some(cover) = disjoint_cover(
+            &mut affordable.iter().map(|(_, route)| *route), false, &mut check_partial_input,
+        )? {
             candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
             return Ok(());
         }
@@ -645,6 +656,7 @@ fn prioritize_split_capacity<T>(
         cover_limit,
         |id| pools.get(id),
         &check_deadline,
+        |path, amount, available| check_partial_input(&candidates[path], amount, available),
     )? {
         let routes: BTreeSet<_> = cover
             .into_iter()
@@ -655,12 +667,11 @@ fn prioritize_split_capacity<T>(
     }
     if max_input.is_some() {
         let ordered = || affordable.iter().map(|(_, route)| *route);
-        let mut cover = disjoint_cover(&mut candidates.iter(), true)?;
+        let mut cover = disjoint_cover(&mut candidates.iter(), true, &mut check_partial_input)?;
         if cover.is_none() {
-            cover = disjoint_cover(&mut ordered(), true)?;
+            cover = disjoint_cover(&mut ordered(), true, &mut check_partial_input)?;
         }
-        // A tentative final shard can be affordable at the remaining
-        // amount even if every full-probe cover exceeds the input cap.
+        // Continue to consider routes outside the bounded combination search.
         for skip in 0..limit.min(4) {
             if cover.is_some() {
                 break;
@@ -670,6 +681,7 @@ fn prioritize_split_capacity<T>(
                     .enumerate()
                     .filter_map(|(index, route)| (index != skip).then_some(route)),
                 true,
+                &mut check_partial_input,
             )?;
         }
         if let Some(cover) = cover {
@@ -704,6 +716,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
         || Ok(()),
+        |_, _, _| Ok(false),
     )
     .unwrap();
     assert_eq!(probes[0].1[1].pool_id, "first");
@@ -726,6 +739,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
         || Ok(()),
+        |_, _, _| Ok(false),
     )
     .unwrap();
     assert_eq!(probes[0].1, [edge("first")]);
@@ -748,6 +762,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
         || Ok(()),
+        |_, _, _| Ok(false),
     )
     .unwrap();
     assert_eq!(probes[0].1, [edge("first"), edge("second")]);
@@ -781,6 +796,7 @@ fn capacity_truncation_checks_combined_exact_out_input() {
         |probe| Some((&probe.0, &probe.1)),
         |probe| &probe.2,
         || Ok(()),
+        |_, _, _| Ok(false),
     )
     .unwrap();
     assert_eq!(probes[0].2[0].pool_id, "second");
@@ -800,6 +816,11 @@ fn capacity_truncation_checks_combined_exact_out_input() {
         |probe| Some((&probe.0, &probe.1)),
         |probe| &probe.2,
         || Ok(()),
+        |candidate, remaining, available| {
+            Ok(candidate.2[0].pool_id == "final"
+                && *remaining == 40u32.into()
+                && *available == 50u32.into())
+        },
     )
     .unwrap();
     assert_eq!(probes[0].2[0].pool_id, "prefix");
@@ -837,11 +858,51 @@ fn capacity_truncation_can_pass_multiple_overlapping_leaders() {
             |probe| Some((probe.0, probe.1)),
             |probe| &probe.2,
             || Ok(()),
+            |_, _, _| Ok(false),
         )
         .unwrap();
         assert_eq!(probes[0].2, [edge("a")]);
         assert_eq!(probes[1].2, [edge("b")]);
     }
+}
+
+#[test]
+fn exact_out_capacity_reprices_an_earlier_terminal_probe_after_overlapping_paths() {
+    let edge = |pool: &str| Edge {
+        pool_id: pool.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "buy".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let amount = |value: u32| Amount(value.into());
+    let mut probes = [
+        (amount(90), amount(85), vec![edge("a"), edge("b"), edge("one")]),
+        (amount(89), amount(84), vec![edge("a"), edge("b"), edge("two")]),
+        (amount(87), amount(82), vec![edge("a"), edge("b"), edge("three")]),
+        (amount(70), amount(95), vec![edge("b")]),
+        (amount(60), amount(50), vec![edge("a")]),
+    ];
+    let target = amount(100);
+    prioritize_split_capacity(
+        &mut probes,
+        &BTreeMap::new(),
+        (2, 2),
+        &target,
+        Some(&target),
+        |probe| Some((&probe.0, &probe.1)),
+        |probe| &probe.2,
+        || Ok(()),
+        |candidate, remaining, available| {
+            Ok(candidate.2 == [edge("b")]
+                && *remaining == 40u32.into()
+                && *available == 50u32.into())
+        },
+    )
+    .unwrap();
+    assert_eq!(probes[0].2, [edge("b")]);
+    assert_eq!(probes[1].2, [edge("a")]);
 }
 
 fn retain_unique_ranked_routes<T>(
@@ -2726,6 +2787,7 @@ fn search_candidates_inner(
                     }
                     Ok(())
                 },
+                |_, _, _| Ok(false),
             );
             match capacity {
                 Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
