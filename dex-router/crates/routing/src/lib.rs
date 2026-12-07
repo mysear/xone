@@ -537,6 +537,7 @@ fn best_disjoint_pair<'a>(
     (target, max_total): (&'a Amount, Option<&Amount>),
     funds: Option<Funds<'_>>,
     other_slots: usize,
+    requires_first: impl Fn(&[Edge]) -> bool,
     improves: impl Fn(&Amount, &Amount) -> bool,
     check_deadline: impl Fn() -> Result<bool>,
     mut quote: impl FnMut(&[Edge], &Amount) -> Result<Option<Amount>>,
@@ -550,7 +551,12 @@ fn best_disjoint_pair<'a>(
         .map(|(edges, capacity)| {
             let eligible = !capacity.0.is_zero() && (funds.is_none()
                 || edges.iter().all(|edge| edge.protocol != xone_domain::trident::PROFILE));
-            (edges, capacity, eligible.then(|| route_state_access(edges, |id| pools.get(id))))
+            (
+                edges,
+                capacity,
+                eligible.then(|| route_state_access(edges, |id| pools.get(id))),
+                requires_first(edges),
+            )
         })
         .collect::<Vec<_>>();
     let amount_bits = if pools.values().next().is_some_and(|pool| pool.chain_key.starts_with("solana:")) {
@@ -625,13 +631,13 @@ fn best_disjoint_pair<'a>(
             comparisons_limited = true;
             break;
         }
-        let (_, left_capacity, Some(left_access)) = &routes[left] else {
+        let (_, left_capacity, Some(left_access), left_first) = &routes[left] else {
             continue;
         };
-        let (_, right_capacity, Some(right_access)) = &routes[right] else {
+        let (_, right_capacity, Some(right_access), right_first) = &routes[right] else {
             continue;
         };
-        if route_state_conflicts(left_access, right_access) {
+        if (*left_first && *right_first) || route_state_conflicts(left_access, right_access) {
             continue;
         }
         let min = (&target.0 - (&right_capacity.0).min(&target.0)).max(one.clone());
@@ -681,7 +687,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
 
     let exact_in = best_disjoint_pair(
         None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
-        &BTreeMap::new(), (&target, None), None, 5, |a, b| a > b, || Ok(true),
+        &BTreeMap::new(), (&target, None), None, 5, |_| false, |a, b| a > b, || Ok(true),
         |route, _| Ok(Some(amount(if route[0].pool_id.as_str() >= "d" { 45 } else { 28 }))),
     ).unwrap();
     assert_eq!(exact_in, (Some(expected.clone()), false));
@@ -690,7 +696,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
         let limit = amount(input_cap);
         let exact_out = best_disjoint_pair(
             None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
-            &BTreeMap::new(), (&target, Some(&limit)), None, 5, |a, b| a < b, || Ok(true),
+            &BTreeMap::new(), (&target, Some(&limit)), None, 5, |_| false, |a, b| a < b, || Ok(true),
             |route, _| Ok(Some(amount(if route[0].pool_id.as_str() >= "d" { pair_price } else { 20 }))),
         ).unwrap();
         assert_eq!(exact_out, (improves.then(|| expected.clone()), false));
@@ -698,7 +704,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
 }
 
 /// Keep price ordering when disjoint leading probes cover the target.
-/// Overlapping probes alone do not establish aggregate capacity.
+/// Reject overlapping state and covers that need multiple routes to settle first.
 fn prioritize_split_capacity<T, P>(
     candidates: &mut [T],
     pools: &BTreeMap<String, Pool>,
@@ -707,6 +713,7 @@ fn prioritize_split_capacity<T, P>(
     max_input: Option<&Amount>,
     probe: impl Fn(&T) -> Option<(&Amount, &Amount)>,
     edges: impl Fn(&T) -> &[Edge],
+    requires_first: impl Fn(&[Edge]) -> bool,
     check_deadline: impl Fn() -> Result<()>,
     mut check_partial_input: P,
 ) -> Result<Option<BTreeMap<Vec<Edge>, Amount>>>
@@ -726,6 +733,7 @@ where
         let mut total = num_bigint::BigUint::default();
         let mut used_input = num_bigint::BigUint::default();
         let mut selected = BTreeMap::new();
+        let mut has_first_only = false;
         for candidate in probes {
             check_deadline()?;
             let Some((amount, input)) = probe(candidate) else {
@@ -737,6 +745,10 @@ where
                 continue;
             }
             let route = edges(candidate);
+            let first_only = requires_first(route);
+            if first_only && has_first_only {
+                continue;
+            }
             let resources = route_state_access(route, |id| pools.get(id));
             if route_state_conflicts(&resources, &used) {
                 continue;
@@ -758,6 +770,7 @@ where
                 used_input = next_input;
             }
             used.extend(resources);
+            has_first_only |= first_only;
             let shard = amount.0.clone().min(&target.0 - &total);
             total += &shard;
             selected.insert(route.to_vec(), Amount(shard));
@@ -828,7 +841,7 @@ where
                 amount,
                 input,
                 edges: edges(candidate),
-                first_only: false,
+                first_only: requires_first(edges(candidate)),
             })
         }),
         target,
@@ -896,6 +909,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         None,
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
+        |_| false,
         || Ok(()),
         |_, _, _| Ok(false),
     )
@@ -919,6 +933,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         None,
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
+        |_| false,
         || Ok(()),
         |_, _, _| Ok(false),
     )
@@ -942,6 +957,7 @@ fn capacity_truncation_reserves_disjoint_shards_when_rates_overlap() {
         None,
         |probe| Some((&probe.0, &probe.0)),
         |probe| &probe.1,
+        |_| false,
         || Ok(()),
         |_, _, _| Ok(false),
     )
@@ -976,6 +992,7 @@ fn capacity_truncation_checks_combined_exact_out_input() {
         Some(&cap),
         |probe| Some((&probe.0, &probe.1)),
         |probe| &probe.2,
+        |_| false,
         || Ok(()),
         |_, _, _| Ok(false),
     )
@@ -996,6 +1013,7 @@ fn capacity_truncation_checks_combined_exact_out_input() {
         Some(&cap),
         |probe| Some((&probe.0, &probe.1)),
         |probe| &probe.2,
+        |_| false,
         || Ok(()),
         |candidate, remaining, available| {
             Ok(candidate.2[0].pool_id == "final"
@@ -1038,6 +1056,7 @@ fn capacity_truncation_can_pass_multiple_overlapping_leaders() {
             maximum,
             |probe| Some((probe.0, probe.1)),
             |probe| &probe.2,
+            |_| false,
             || Ok(()),
             |_, _, _| Ok(false),
         )
@@ -1074,6 +1093,7 @@ fn exact_out_capacity_reprices_an_earlier_terminal_probe_after_overlapping_paths
         Some(&target),
         |probe| Some((&probe.0, &probe.1)),
         |probe| &probe.2,
+        |_| false,
         || Ok(()),
         |candidate, remaining, available| {
             Ok(candidate.2 == [edge("b")]
@@ -1087,6 +1107,71 @@ fn exact_out_capacity_reprices_an_earlier_terminal_probe_after_overlapping_paths
     assert_eq!(probes[1].2, [edge("a")]);
     assert_eq!(cover.get(probes[0].2.as_slice()), Some(&amount(40)));
     assert_eq!(cover.get(probes[1].2.as_slice()), Some(&amount(60)));
+}
+
+#[test]
+fn exact_out_candidate_truncation_retains_a_cover_that_can_settle_in_order() {
+    let route = |pool: &str| vec![Edge {
+        pool_id: pool.into(),
+        protocol: "test".into(),
+        from_token: None,
+        to: "buy".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    }];
+    let first = route("external-a");
+    let second = route("external-b");
+    let ordinary = route("ordinary");
+    let requires_first = |path: &[Edge]| path[0].pool_id.starts_with("external-");
+    let amount = |value: u32| Amount(value.into());
+    let target = amount(100);
+    let max_input = amount(70);
+    let mut probes = [
+        (first.clone(), amount(50), amount(10)),
+        (second.clone(), amount(50), amount(20)),
+        (ordinary.clone(), amount(50), amount(30)),
+    ];
+    let pools = BTreeMap::new();
+    let cover = prioritize_split_capacity(
+        &mut probes,
+        &pools,
+        (2, 2),
+        &target,
+        Some(&max_input),
+        |probe| Some((&probe.1, &probe.2)),
+        |probe| &probe.0,
+        requires_first,
+        || Ok(()),
+        |_, _, _| Ok(false),
+    )
+    .unwrap()
+    .unwrap();
+    let expected = BTreeMap::from([(first.clone(), amount(50)), (ordinary.clone(), amount(50))]);
+    assert_eq!(cover, expected);
+    assert_eq!(probes[0].0, first);
+    assert_eq!(probes[1].0, ordinary);
+
+    let (improvement, limited) = best_disjoint_pair(
+        None,
+        &cover,
+        probes.iter().map(|(edges, capacity, _)| (edges.as_slice(), capacity)),
+        &pools,
+        (&target, Some(&max_input)),
+        None,
+        2,
+        requires_first,
+        |total, best| total < best,
+        || Ok(true),
+        |edges, _| {
+            Ok(probes
+                .iter()
+                .find(|probe| probe.0.as_slice() == edges)
+                .map(|probe| probe.2.clone()))
+        },
+    )
+    .unwrap();
+    assert!(improvement.is_none());
+    assert!(!limited);
 }
 
 fn retain_unique_ranked_routes<T>(
@@ -2976,6 +3061,7 @@ fn search_candidates_inner(
                     .then(|| (&candidate.0.amount_in, &candidate.0.amount_in))
                 },
                 |candidate| &candidate.0.edges,
+                |_| false,
                 || {
                     execution.check_deadline()?;
                     if capacity_cutoff_reached() {
@@ -3024,6 +3110,7 @@ fn search_candidates_inner(
                 (input, None),
                 funds,
                 remaining,
+                |_| false,
                 |total, best| total > best,
                 || {
                     execution.check_deadline()?;

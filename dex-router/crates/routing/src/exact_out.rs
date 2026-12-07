@@ -1924,6 +1924,11 @@ fn search_candidates_inner(
     let refine_split = candidates.len() + usize::from(fallback.is_some()) > 1 && refinement.is_some();
     exhausted |= truncated;
     if split_enabled && (truncated || refine_split) {
+        let requires_first = |edges: &[Edge]| {
+            edges.iter().any(|edge| {
+                state.get(&edge.pool_id).is_some_and(curve_ng_uses_external_state)
+            })
+        };
         let capacity_cutoff = || {
             (fallback.is_some() || !truncated)
                 && refinement.is_some_and(|(limits, _)| Instant::now() >= limits.cutoff)
@@ -1945,6 +1950,7 @@ fn search_candidates_inner(
                     .then(|| (candidate.output_target(), &candidate.amount_in))
                 },
                 |candidate| &candidate.edges,
+                requires_first,
                 || {
                     execution.check_deadline()?;
                     if capacity_cutoff() {
@@ -2044,6 +2050,7 @@ fn search_candidates_inner(
                 (output, refinement.map(|(_, limit)| limit)),
                 funds,
                 remaining,
+                requires_first,
                 |total, best| total < best,
                 || {
                     execution.check_deadline()?;

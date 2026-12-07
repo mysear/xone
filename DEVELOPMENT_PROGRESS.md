@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactOut 候选筛选与优化器统一使用 Curve StableSwap NG 外部状态的执行顺序约束。容量保留和两路组合比较都只允许一条依赖外部费率、ERC-4626 或 rebasing 状态的路线占用首位，避免候选上限淘汰可完成整单的路线。优化器仍将该路线安排在第一腿并复算成交金额。新增候选截断与两路替换回归，报价策略更新为 `/174`，功能测试待统一执行。 [ExactOut 搜索](dex-router/crates/routing/src/exact_out.rs) · [容量筛选](dex-router/crates/routing/src/lib.rs)
+
 - Go 提交端和 Rust 报价副本使用父块价格及前序 Swap 的结束价格，复算静态费 Uniswap V3、Pancake V3 的 Mint 与 Burn 原始代币金额。覆盖无 Swap 区块、价格在仓位区间内外、Mint 向上取整、Burn 向下取整和零流动性 Burn。历史 Swap 缺少结束状态时暂停该池后续回执复算。新增金额篡改与取整回归，功能测试待统一执行。 [Go 复算](chain-parser-go/internal/reducer/v3_amount_transition.go) · [Rust 复算](dex-router/crates/protocol-math/src/v3/receipt.rs)
 
 - Solana Yellowstone 交易入块前，按实际静态和动态账户核对前后原生币余额、SPL 代币索引及整数金额，并验证日志与返回数据。在线组块和封存审计共用回执解码，合法回执沿用原见证摘要；保留执行前失败且两组余额均未记录的历史格式。新增缺失余额、重复代币索引、金额溢出、无效日志和返回数据回归，功能测试待统一执行。 [回执解码](chain-parser-rust/crates/solana-ingest/src/stream/transaction_metadata.rs)
