@@ -152,6 +152,39 @@ func (k *Kafka) offset(ctx context.Context, leader int32, timestamp int64) (int6
 // Tail scans a finite read_committed window after fencing, including aborted/control offsets.
 // The exported Kafka parser returns the physical next offset even for filtered control batches.
 func (k *Kafka) Tail(ctx context.Context) (*Unit, Cursor, error) {
+	return k.tail(ctx, nil)
+}
+
+type TailMatch struct {
+	Unit   Unit
+	Cursor Cursor
+}
+
+// TailWithSequence finds a prepared unit's sequence inside the same bounded
+// committed window used to establish the writer's latest journal floor.
+func (k *Kafka) TailWithSequence(ctx context.Context, sequence uint64) (*Unit, Cursor, *TailMatch, error) {
+	var match *TailMatch
+	latest, cursor, err := k.tail(ctx, func(unit *Unit, cursor Cursor) error {
+		if unit.Snapshot.Reference.JournalSeq != sequence {
+			return nil
+		}
+		if match != nil {
+			a, errA := match.Unit.CanonicalHash()
+			b, errB := unit.CanonicalHash()
+			if errA != nil || errB != nil || a != b {
+				return errors.New("KAFKA_TAIL_SEQUENCE_CONFLICT")
+			}
+		}
+		match = &TailMatch{Unit: *unit, Cursor: cursor}
+		return nil
+	})
+	if err != nil {
+		return nil, Cursor{}, nil, err
+	}
+	return latest, cursor, match, nil
+}
+
+func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*Unit, Cursor, error) {
 	leader, e := k.leader(ctx)
 	if e != nil {
 		return nil, Cursor{}, e
@@ -210,6 +243,11 @@ func (k *Kafka) Tail(ctx context.Context) (*Unit, Cursor, error) {
 			if unit != nil {
 				latest = unit
 				cursor.Offset = record.Offset + 1
+				if observe != nil {
+					if err := observe(unit, cursor); err != nil {
+						return nil, Cursor{}, err
+					}
+				}
 			}
 		}
 		if next <= at {

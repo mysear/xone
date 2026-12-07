@@ -263,6 +263,87 @@ func TestPreparedIsDurableAndNotReady(t *testing.T) {
 		t.Fatal("prepared not removed")
 	}
 }
+func TestRecoverPreparedBlockRetainsUndoWithoutActivating(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { store.Close() }()
+	base := baseline(t)
+	if err = store.InstallBaseline(base); err != nil {
+		t.Fatal(err)
+	}
+	next := clone(base)
+	next.Reference.JournalSeq++
+	next.Reference.Block.Number++
+	next.Reference.Block.ParentHash = base.Reference.Block.Hash
+	next.Reference.Block.Hash = "0x2222222222222222222222222222222222222222222222222222222222222222"
+	unit := journal.Unit{
+		Kind:     "BLOCK_COMMIT",
+		Snapshot: next,
+		NormalizedFacts: &domain.FactBatch{
+			SchemaVersion:  1,
+			DecoderVersion: "uniswap-v2/1",
+			Blocks:         []domain.FactBlock{{Block: next.Reference.Block}},
+		},
+	}
+	if err = store.Prepare(unit); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	reopened, err := Open(dir, "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = reopened
+
+	cursor := journal.Cursor{Topic: "canonical.test", Offset: 12}
+	conflict := unit
+	facts := *unit.NormalizedFacts
+	facts.DecoderVersion = "uniswap-v2/2"
+	conflict.NormalizedFacts = &facts
+	if err = store.RecoverPrepared(conflict, cursor); err == nil || err.Error() != "PREPARED_JOURNAL_CONFLICT" {
+		t.Fatalf("conflicting unit recovery = %v", err)
+	}
+	if pending, err := store.Prepared(); err != nil || pending == nil || store.DurableRef() != base.Reference {
+		t.Fatalf("conflict changed durable state: %v", err)
+	}
+
+	raw, err := journal.EncodeUnit(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed, err := journal.DecodeUnit(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.RecoverPrepared(committed, cursor); err != nil {
+		t.Fatal(err)
+	}
+	if _, ready := store.CurrentReference(); ready {
+		t.Fatal("recovery activated the historical snapshot")
+	}
+	if _, err = store.Bootstrap(); err == nil {
+		t.Fatal("recovery served the historical snapshot as a bootstrap")
+	}
+	if store.DurableRef() != next.Reference || store.cursor == nil || *store.cursor != cursor {
+		t.Fatal("committed snapshot and cursor were not restored together")
+	}
+	if pending, err := store.Prepared(); err != nil || pending != nil {
+		t.Fatalf("prepare survived recovery: %v", err)
+	}
+	parent, err := store.UndoParent(next)
+	if err != nil || parent.Reference != base.Reference {
+		t.Fatalf("recovered block lost its parent undo: %v", err)
+	}
+	records, err := store.Records(base.Reference.JournalSeq, 1)
+	if err != nil || len(records) != 1 || records[0].NormalizedFacts == nil ||
+		len(records[0].NormalizedFacts.Blocks) != 1 || records[0].NormalizedFacts.Blocks[0].Block != next.Reference.Block {
+		t.Fatalf("recovered block lost its committed facts: %v", err)
+	}
+}
+
 func TestExpiredAuthorityCannotBecomeReadyAfterPause(t *testing.T) {
 	s := baseline(t)
 	store, e := Open(t.TempDir(), "chain-parser-go", 1, 128)

@@ -192,6 +192,10 @@ func (s *Store) persist(snapshot domain.Snapshot, kind string, undo *domain.Snap
 	return s.persistScope(journal.Unit{Kind: kind, Snapshot: snapshot}, undo, cursor, nil, nil)
 }
 func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *journal.Cursor, scope *preparedScope, gate func() error) error {
+	return s.persistScopeWithVisibility(unit, undo, cursor, scope, gate, true)
+}
+
+func (s *Store) persistScopeWithVisibility(unit journal.Unit, undo *domain.Snapshot, cursor *journal.Cursor, scope *preparedScope, gate func() error, publish bool) error {
 	if s.closed || s.failed {
 		return ErrOwnerReopenRequired
 	}
@@ -418,14 +422,16 @@ func (s *Store) persistScope(unit journal.Unit, undo *domain.Snapshot, cursor *j
 		return e
 	}
 	next := clone(snapshot)
-	s.current = &next
+	s.current = nil
 	if kind == "REORG_BEGIN" || kind == "ONLINE_SCOPE_REVOKED" {
 		s.reorgKind = kind
 		s.reorg = &next
-		s.current = nil
 	} else {
 		s.reorg = nil
 		s.reorgKind = ""
+		if publish {
+			s.current = &next
+		}
 	}
 	s.durable = next.Reference
 	s.durableGaps = next.HistoryGaps
@@ -527,9 +533,7 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 			return errors.New("BASELINE_REQUIRED")
 		}
 		old := s.current.Reference
-		if r.JournalSeq != old.JournalSeq+1 || !u.Extends(old.Block) || r.OnlineGeneration != old.OnlineGeneration ||
-			r.CanonicalEpoch != old.CanonicalEpoch || r.WriterEpoch < old.WriterEpoch ||
-			r.ScopeHash != old.ScopeHash || r.AdapterSetHash != old.AdapterSetHash {
+		if !preparedBlockExtends(u, old) {
 			return errors.New("NON_CONTIGUOUS_BLOCK")
 		}
 		if facts := u.NormalizedFacts; facts != nil {
@@ -736,6 +740,23 @@ func (s *Store) ApplyPrepared(cursor journal.Cursor) error {
 	return s.ApplyPreparedScope(cursor, nil)
 }
 func (s *Store) ApplyPreparedScope(cursor journal.Cursor, gate func() error) error {
+	return s.applyPreparedScope(cursor, gate, nil)
+}
+
+// RecoverPrepared applies a Kafka-committed unit without activating a quote
+// baseline. Recovery retains the previous durable snapshot as block undo.
+func (s *Store) RecoverPrepared(committed journal.Unit, cursor journal.Cursor) error {
+	return s.applyPreparedScope(cursor, nil, &committed)
+}
+
+func preparedBlockExtends(unit journal.Unit, old domain.SnapshotRef) bool {
+	r := unit.Snapshot.Reference
+	return old.JournalSeq != ^uint64(0) && r.JournalSeq == old.JournalSeq+1 && unit.Extends(old.Block) &&
+		r.OnlineGeneration == old.OnlineGeneration && r.CanonicalEpoch == old.CanonicalEpoch &&
+		r.WriterEpoch >= old.WriterEpoch && r.ScopeHash == old.ScopeHash && r.AdapterSetHash == old.AdapterSetHash
+}
+
+func (s *Store) applyPreparedScope(cursor journal.Cursor, gate func() error, committed *journal.Unit) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, e := s.prepared()
@@ -749,11 +770,30 @@ func (s *Store) ApplyPreparedScope(cursor journal.Cursor, gate func() error) err
 		return errors.New("JOURNAL_CURSOR_INVALID")
 	}
 	var undo *domain.Snapshot
-	if u.Kind == "BLOCK_COMMIT" && s.current != nil {
+	if committed != nil {
+		a, errA := u.CanonicalHash()
+		b, errB := committed.CanonicalHash()
+		if u.Snapshot.Reference != committed.Snapshot.Reference || errA != nil || errB != nil || a != b {
+			return errors.New("PREPARED_JOURNAL_CONFLICT")
+		}
+		if u.Kind == "BLOCK_COMMIT" {
+			raw, closer, err := s.db.Get([]byte("online/current"))
+			if err != nil {
+				return err
+			}
+			var previous domain.Snapshot
+			err = json.Unmarshal(raw, &previous)
+			closer.Close()
+			if err != nil || previous.Reference != s.durable || !preparedBlockExtends(*u, previous.Reference) {
+				return errors.New("PREPARED_DURABLE_PARENT_CONFLICT")
+			}
+			undo = &previous
+		}
+	} else if u.Kind == "BLOCK_COMMIT" && s.current != nil {
 		copy := clone(*s.current)
 		undo = &copy
 	}
-	return s.persistScope(*u, undo, &cursor, nil, gate)
+	return s.persistScopeWithVisibility(*u, undo, &cursor, nil, gate, committed == nil)
 }
 func (s *Store) Bootstrap() (journal.Bootstrap, error) {
 	s.mu.RLock()

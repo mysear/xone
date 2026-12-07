@@ -242,6 +242,14 @@ func TestRealNormalizedFactPreparedWireRecovery(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	latest := clone(next)
+	latest.Reference.JournalSeq++
+	latest.Reference.OnlineGeneration++
+	latest.Reference.WriterEpoch++
+	latestProof, e := producer.Publish(ctx, journal.Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: latest}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
 	state.Close()
 	state, e = Open(dir, "chain-parser-go", 1, 128)
 	if e != nil {
@@ -251,23 +259,30 @@ func TestRealNormalizedFactPreparedWireRecovery(t *testing.T) {
 	if e != nil || pending == nil {
 		t.Fatal(e)
 	}
-	committed, proof, e := producer.Tail(ctx)
-	if e != nil || committed == nil || proof != cursor {
-		t.Fatal(e)
+	tail, proof, match, e := producer.TailWithSequence(ctx, pending.Snapshot.Reference.JournalSeq)
+	if e != nil || tail == nil || tail.Snapshot.Reference != latest.Reference || proof != latestProof ||
+		match == nil || match.Cursor != cursor {
+		t.Fatalf("expected distinct latest and prepared cursors: %v", e)
 	}
 	a, e := pending.CanonicalHash()
 	if e != nil {
 		t.Fatal(e)
 	}
-	b, e := committed.CanonicalHash()
+	b, e := match.Unit.CanonicalHash()
 	if e != nil || a != b {
 		t.Fatal("protobuf nil-list roundtrip falsely conflicts", e)
 	}
-	if e = state.ApplyPrepared(proof); e != nil {
+	if e = state.RecoverPrepared(match.Unit, match.Cursor); e != nil {
 		t.Fatal(e)
 	}
-	boot, e := state.Bootstrap()
-	if e != nil || boot.Snapshot.Reference != next.Reference {
-		t.Fatal(e)
+	if state.DurableRef() != next.Reference || state.cursor == nil || *state.cursor != cursor {
+		t.Fatal("recovered state did not retain the prepared unit's cursor")
+	}
+	if _, e = state.Bootstrap(); e == nil {
+		t.Fatal("recovery exposed an older baseline")
+	}
+	parent, e := state.UndoParent(next)
+	if e != nil || parent.Reference != s.Reference {
+		t.Fatalf("recovered block lost its parent undo: %v", e)
 	}
 }

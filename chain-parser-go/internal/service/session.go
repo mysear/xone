@@ -45,6 +45,8 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	if e != nil {
 		return nil, e
 	}
+	store := s.stores[ch.Key]
+	store.Suspend()
 	initialized := false
 	defer func() {
 		if initialized {
@@ -52,7 +54,6 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		}
 		// Acquisition succeeded but no usable session was returned. The caller
 		// cannot close it, and its source context may already be canceled.
-		s.stores[ch.Key].Suspend()
 		cleanup, stop := context.WithTimeout(context.Background(), time.Second)
 		defer stop()
 		_ = pg.Release(cleanup, lease)
@@ -69,8 +70,18 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 			producer.Close()
 		}
 	}()
-	session := &writerSession{pg: pg, lease: lease, kafka: producer, store: s.stores[ch.Key], cfg: s.cfg, chain: ch, takeover: true, renewed: acquireStarted}
-	latest, cursor, e := producer.Tail(kctx)
+	session := &writerSession{pg: pg, lease: lease, kafka: producer, store: store, cfg: s.cfg, chain: ch, takeover: true, renewed: acquireStarted}
+	pending, e := store.Prepared()
+	if e != nil {
+		return nil, e
+	}
+	var latest *journal.Unit
+	var matched *journal.TailMatch
+	if pending == nil {
+		latest, _, e = producer.Tail(kctx)
+	} else {
+		latest, _, matched, e = producer.TailWithSequence(kctx, pending.Snapshot.Reference.JournalSeq)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -78,7 +89,7 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	session.floor = session.store.DurableRef()
 	if latest != nil {
 		ref := latest.Snapshot.Reference
-		if ref.OwnerService != ch.Owner || ref.OwnerAssignmentVersion != ch.Assignment {
+		if ref.Block.ChainKey != ch.Key || ref.OwnerService != ch.Owner || ref.OwnerAssignmentVersion != ch.Assignment {
 			return nil, errors.New("JOURNAL_OWNER_MISMATCH")
 		}
 		session.floor = ref
@@ -86,24 +97,22 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 			session.reorgUnresolved = latest.Kind
 		}
 	}
-	pending, e := session.store.Prepared()
-	if e != nil {
-		return nil, e
-	}
 	if pending != nil {
-		if latest != nil && pending.Snapshot.Reference == latest.Snapshot.Reference {
-			a, ae := pending.CanonicalHash()
-			b, be := latest.CanonicalHash()
-			if ae != nil || be != nil || a != b {
-				return nil, errors.New("PREPARED_JOURNAL_CONFLICT")
+		if matched != nil {
+			ref := matched.Unit.Snapshot.Reference
+			if ref.Block.ChainKey != ch.Key || ref.OwnerService != ch.Owner || ref.OwnerAssignmentVersion != ch.Assignment {
+				return nil, errors.New("JOURNAL_OWNER_MISMATCH")
 			}
-			if e = session.store.ApplyPrepared(cursor); e != nil {
+		}
+		// A new writer can legitimately reuse an uncommitted sequence. A
+		// committed unit from the old writer must match the exact prepare.
+		if matched != nil && matched.Unit.Snapshot.Reference.WriterEpoch <= pending.Snapshot.Reference.WriterEpoch {
+			if e = store.RecoverPrepared(matched.Unit, matched.Cursor); e != nil {
 				return nil, e
 			}
-		} else if e = session.store.DiscardPrepared(); e != nil {
+		} else if e = store.DiscardPrepared(); e != nil {
 			return nil, e
 		}
-		session.store.Suspend()
 	}
 	initialized = true
 	return session, nil
