@@ -115,6 +115,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         xone_execution_plan::solana_unsigned::MAX_INSTRUCTIONS.into();
     limits["maxSplitCapacityRoutes"] = xone_routing::MAX_SPLIT_CAPACITY_ROUTES.into();
     limits["maxSplitCapacityChecks"] = xone_routing::MAX_SPLIT_CAPACITY_CHECKS.into();
+    limits["candidatePairProbePolicy"] = xone_routing::CANDIDATE_PAIR_PROBE_POLICY.into();
     limits["ordinaryFeeDominancePolicy"] =
         "FAST_STRICT_ZERO_FEE_BOUND_PRESERVES_GROSS_FALLBACK_AND_SINGLE_ROUTE_BASELINE".into();
     limits["verifiedGrossFallbackPolicy"] =
@@ -140,7 +141,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/171",
+        "version": "quote-search-policy/172",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

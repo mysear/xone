@@ -458,6 +458,7 @@ pub struct SearchResult {
 }
 pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V34";
 pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
+pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_AND_BOUNDS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -592,12 +593,37 @@ fn best_disjoint_pair<'a>(
         .flat_map(|right| (first_other..right).map(move |left| (left, right)));
     let pairs = fallback_pairs.chain(other_pairs.take_while(|_| other_slots >= 2));
     let mut best = None;
+    let mut price_pair = |left: usize, right: usize, left_amount: &num_bigint::BigUint| -> Result<()> {
+        let left_amount = Amount(left_amount.clone());
+        let right_amount = Amount(&target.0 - &left_amount.0);
+        let Some(left_price) = cached_quote(routes[left].0, &left_amount)? else {
+            return Ok(());
+        };
+        let Some(right_price) = cached_quote(routes[right].0, &right_amount)? else {
+            return Ok(());
+        };
+        let total = Amount(&left_price.0 + &right_price.0);
+        if fundable(&total) && best_amount.as_ref().is_none_or(|best| improves(&total, best)) {
+            best_amount = Some(total);
+            best = Some(BTreeMap::from([
+                (routes[left].0.to_vec(), left_amount),
+                (routes[right].0.to_vec(), right_amount),
+            ]));
+        }
+        Ok(())
+    };
+    let one = num_bigint::BigUint::from(1u8);
+    let last = &target.0 - &one;
+    let upper_half = &target.0 - &half;
+    let mut alternative_amounts = Vec::new();
+    let mut comparisons_limited = false;
     for (checks, (left, right)) in pairs.enumerate() {
         if !check_deadline()? {
-            break;
+            return Ok((best, comparisons_limited));
         }
         if checks == MAX_SPLIT_CAPACITY_CHECKS {
-            return Ok((best, true));
+            comparisons_limited = true;
+            break;
         }
         let (_, left_capacity, Some(left_access)) = &routes[left] else {
             continue;
@@ -608,33 +634,35 @@ fn best_disjoint_pair<'a>(
         if route_state_conflicts(left_access, right_access) {
             continue;
         }
-        // Either leg can supply its available shard up to half the order.
-        // Test the actual integer remainder on the other leg.
-        let left_shard = Amount(left_capacity.0.clone().min(half.clone()));
-        let left_remainder = Amount(&target.0 - right_capacity.0.clone().min(half.clone()));
-        let second = (left_shard != left_remainder).then_some(left_shard);
-        for left_amount in std::iter::once(left_remainder).chain(second) {
-            let right_amount = Amount(&target.0 - &left_amount.0);
-            if &left_amount > *left_capacity || &right_amount > *right_capacity {
-                continue;
-            }
-            let Some(left_price) = cached_quote(routes[left].0, &left_amount)? else {
-                continue;
-            };
-            let Some(right_price) = cached_quote(routes[right].0, &right_amount)? else {
-                continue;
-            };
-            let total = Amount(&left_price.0 + &right_price.0);
-            if fundable(&total) && best_amount.as_ref().is_none_or(|best| improves(&total, best)) {
-                best_amount = Some(total);
-                best = Some(BTreeMap::from([
-                    (routes[left].0.to_vec(), left_amount),
-                    (routes[right].0.to_vec(), right_amount),
-                ]));
-            }
+        let min = (&target.0 - (&right_capacity.0).min(&target.0)).max(one.clone());
+        let max = (&left_capacity.0).min(&last);
+        if &min > max {
+            continue;
+        }
+        // First compare the closest-to-balanced integer allocations of every
+        // eligible pair, so extra probes cannot crowd out later pairs.
+        let high = (&upper_half).clamp(&min, max);
+        let low = (&half).clamp(&min, max);
+        price_pair(left, right, high)?;
+        if high != low {
+            price_pair(left, right, low)?;
+        }
+        if &min < max {
+            alternative_amounts.push((left, right, min, max.clone()));
         }
     }
-    Ok((best, false))
+    for (left, right, min, max) in alternative_amounts {
+        if !check_deadline()? {
+            break;
+        }
+        // A shallow pool can improve a small portion without improving an
+        // even split. Use the legal interval to price skewed integer sizes.
+        let quarter = (&max - &min) / 4u8;
+        for amount in [&min + &quarter, &max - &quarter, min, max] {
+            price_pair(left, right, &amount)?;
+        }
+    }
+    Ok((best, comparisons_limited))
 }
 
 #[test]

@@ -109,6 +109,51 @@ fn retained_pair_can_use_two_routes_other_than_the_whole_order_fallback() {
 }
 
 #[test]
+fn retained_uneven_splits_improve_when_even_splits_do_not() {
+    let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
+    let deep = with_even_reserves(&template, 1000);
+    let mut shallow = with_reserves(&template, 54, 74);
+    shallow.pool_id = format!("0x{:040x}", 0x4321);
+    let pools = [deep, shallow];
+    let graph = Graph::build(&pools).unwrap();
+    let endpoints = (pools[0].token0.as_str(), pools[0].token1.as_str());
+    let amount = |value: u64| Amount(value.into());
+    let total = amount(100);
+    let max_input = amount(250);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let refinement = xone_routing::SplitRefinement { cutoff: deadline, max_splits: 2 };
+    let budget = Budget { split_parts: 2, max_hops: 1, max_candidates: 2, max_expansions: 128 };
+    let execution = || SearchExecution { control: None, funds: None, max_pools_per_hop: None };
+    let optimization = || OptimizationExecution { budget: None, funds: None };
+    let limits = OptimizationLimits { parts: 1, max_splits: 2, max_evaluations: 2 };
+
+    let search_in = xone_routing::search_with_refinement_cutoff(
+        &graph, &pools, endpoints, &total, budget, execution(), refinement,
+    ).unwrap();
+    assert!(search_in.split_seed.iter().any(|(index, input)| {
+        search_in.candidates[*index].edges[0].pool_id == pools[1].pool_id && *input == amount(25)
+    }));
+    let exact_in = xone_optimizer::optimize_with_refinement_cutoff(
+        &pools, xone_optimizer::ExactInCandidates::from_search(&search_in), &total,
+        &Amount::zero(), limits, optimization(), deadline,
+    ).unwrap();
+    assert_eq!(exact_in.single_route_baseline.unwrap().gross_buy_amount, amount(90));
+    assert_eq!(exact_in.allocation.gross_buy_amount, amount(92));
+
+    let search_out = xone_routing::exact_out::search_with_refinement_cutoff(
+        &graph, &pools, endpoints, (&total, &max_input), budget, execution(), refinement,
+    ).unwrap();
+    assert!(search_out.candidates.iter().any(|candidate| {
+        candidate.edges[0].pool_id == pools[1].pool_id && candidate.split_seed_output == Some(amount(13))
+    }));
+    let exact_out = optimize_with_refinement_cutoff(
+        &pools, &search_out.candidates, &total, &max_input, limits, optimization(), deadline,
+    ).unwrap();
+    assert_eq!(exact_out.single_route_baseline.unwrap().required_input, amount(112));
+    assert_eq!(exact_out.allocation.required_input, amount(108));
+}
+
+#[test]
 fn retained_splits_compete_when_single_routes_would_fill_the_grid_budget() {
     let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
     let pools = [0x1000, 0x2000, 0x3000].map(|id| {
