@@ -531,6 +531,8 @@ pub struct RestoreBlockWitness {
     pub parent_hash: String,
     pub block_height: Option<u64>,
     pub ordered_primary_signatures_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_projection_sha256: Option<String>,
     pub source_fingerprint: String,
     pub response_sha256: String,
 }
@@ -557,7 +559,7 @@ impl HistoryRestoreEvidence {
     const MAX_BYTES: usize = 128 << 10;
 
     fn validate(&self, receipt: &HistoryArchiveReceipt) -> Result<()> {
-        if self.version != 1
+        if !matches!(self.version, 1 | 2)
             || self.manifest_sha256 != receipt.manifest_sha256
             || self.page_sha256 != receipt.manifest.page_sha256
             || self.finalized_head.slot <= receipt.manifest.to
@@ -581,8 +583,13 @@ impl HistoryRestoreEvidence {
                         .ordered_primary_signatures_sha256
                         .as_deref()
                         .is_some_and(|digest| !is_sha256(digest))
+                    || block
+                        .transaction_projection_sha256
+                        .as_deref()
+                        .is_some_and(|digest| !is_sha256(digest))
                     || ((receipt.manifest.from..=receipt.manifest.to).contains(&block.slot)
-                        && block.ordered_primary_signatures_sha256.is_none())
+                        && (block.ordered_primary_signatures_sha256.is_none()
+                            || (self.version == 2 && block.transaction_projection_sha256.is_none())))
             })
         {
             return Err(err("HISTORY_RESTORE_EVIDENCE_IDENTITY"));
@@ -1849,7 +1856,7 @@ impl HistoryQueue {
                         .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))
                 }).collect::<Result<Vec<_>>>()?;
                 let evidence = HistoryRestoreEvidence {
-                    version: 1,
+                    version: 2,
                     manifest_sha256: page.receipt.manifest_sha256.clone(),
                     page_sha256: manifest.page_sha256.clone(),
                     finalized_head: target.head.clone(),

@@ -94,6 +94,15 @@ mod transaction_version_tests {
             .expect("decode the compact proof from the same receipt");
         let compact_transactions = block_transactions(&receipt.params[1], &compact).unwrap();
         assert_eq!(compact_transactions.len(), transactions.len());
+        let original = restore_block_contents(transactions, &|| false).unwrap();
+        let projected = restore_block_contents(compact_transactions, &|| false).unwrap();
+        assert!(original == projected);
+        let mut changed = compact_transactions.to_vec();
+        let fee = changed[0]["meta"]["fee"].as_u64().unwrap();
+        changed[0]["meta"]["fee"] = json!(fee + 1);
+        let changed = restore_block_contents(&changed, &|| false).unwrap();
+        assert_eq!(changed.signatures, original.signatures);
+        assert_ne!(changed.transactions, original.transactions);
         let mut mismatched_lookup = compact.clone();
         let loaded = mismatched_lookup["transactions"]
             .as_array_mut()
@@ -643,21 +652,34 @@ fn verify_block_signatures_with_cancel(
     Ok(())
 }
 
-fn restore_signature_digest(signatures: &Value, cancelled: &impl Fn() -> bool) -> Result<[u8; 32]> {
-    let conflict = || err("HISTORY_RESTORE_SIGNATURE_CONFLICT");
-    let mut digest = Sha256::new();
-    for signature in signatures.as_array().ok_or_else(conflict)? {
+fn restore_block_contents(
+    transactions: &[Value],
+    cancelled: &impl Fn() -> bool,
+) -> Result<RestoreBlockContents> {
+    let mut signatures = Sha256::new();
+    let mut projection = Sha256::new();
+    projection.update(b"solana-history-transaction-projection/1");
+    for transaction in transactions {
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
         }
-        let signature = signature
+        let signature = transaction["transaction"]["signatures"][0]
             .as_str()
             .filter(|signature| signature.len() <= 88)
-            .ok_or_else(conflict)?;
-        digest.update([signature.len() as u8]);
-        digest.update(signature.as_bytes());
+            .ok_or_else(|| err("HISTORY_RESTORE_SIGNATURE_CONFLICT"))?;
+        signatures.update([signature.len() as u8]);
+        signatures.update(signature.as_bytes());
+        let transaction = history_projection::restore_transaction(transaction)
+            .map_err(|_| err("HISTORY_RESTORE_TRANSACTION_PROJECTION"))?;
+        let encoded = serde_json::to_vec(&transaction)
+            .map_err(|_| err("HISTORY_RESTORE_TRANSACTION_PROJECTION"))?;
+        projection.update((encoded.len() as u64).to_be_bytes());
+        projection.update(encoded);
     }
-    Ok(digest.finalize().into())
+    Ok(RestoreBlockContents {
+        signatures: signatures.finalize().into(),
+        transactions: projection.finalize().into(),
+    })
 }
 
 fn value(r: &RpcReceipt) -> Result<Value> {
@@ -883,12 +905,19 @@ fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
 
 type BlockTimeAndHeight = (Option<u64>, Option<u64>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RestoreBlockContents {
+    signatures: [u8; 32],
+    transactions: [u8; 32],
+}
+
+#[derive(Clone)]
 struct RestoreAnchor {
     hash: String,
     parent: Option<u64>,
     parent_hash: String,
     height: Option<u64>,
-    signatures: Option<[u8; 32]>,
+    contents: Option<RestoreBlockContents>,
 }
 
 #[derive(Default)]
@@ -918,13 +947,13 @@ fn add_restore_anchor(
                 || stored.parent_hash != observed.parent_hash
                 || matches!((stored.parent, observed.parent), (Some(a), Some(b)) if a != b)
                 || matches!((stored.height, observed.height), (Some(a), Some(b)) if a != b)
-                || matches!((stored.signatures, observed.signatures), (Some(a), Some(b)) if a != b)
+                || matches!((stored.contents, observed.contents), (Some(a), Some(b)) if a != b)
             {
                 return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
             }
             stored.parent = stored.parent.or(observed.parent);
             stored.height = stored.height.or(observed.height);
-            stored.signatures = stored.signatures.or(observed.signatures);
+            stored.contents = stored.contents.or(observed.contents);
         }
     }
     Ok(())
@@ -1191,7 +1220,7 @@ fn validate_page_evidence_with_cancel(
     l: &HistoryLimits,
     now: u64,
     cancelled: &impl Fn() -> bool,
-    mut observe_block: impl FnMut(&HistoryBlock, Option<u64>, &Value) -> Result<()>,
+    mut observe_block: impl FnMut(&HistoryBlock, Option<u64>, &[Value]) -> Result<()>,
 ) -> Result<(HistoryEdge, HistoryEdge, usize, VerifiedHistoryHead)> {
     if p.verification != PAGE_VERIFICATION
         || p.historical_accounts_complete
@@ -1451,13 +1480,11 @@ fn validate_page_evidence_with_cancel(
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
         let height = reconcile_block_height(*block_time_and_height, *witness_time_and_height)?;
-        verify_block_signatures_with_cancel(
-            b.transactions
-                .as_array()
-                .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?,
-            signatures,
-            cancelled,
-        )?;
+        let transactions = b
+            .transactions
+            .as_array()
+            .ok_or_else(|| err("HISTORY_TRANSACTIONS_UNKNOWN"))?;
+        verify_block_signatures_with_cancel(transactions, signatures, cancelled)?;
         if provided.slot != b.slot
             || provided.hash != b.hash
             || provided.parent_slot != b.parent_slot
@@ -1468,7 +1495,7 @@ fn validate_page_evidence_with_cancel(
         }
         verify_block_parent(b, previous, p.from)?;
         verify_block_height(&mut last_height, index, height)?;
-        observe_block(b, height, signatures)?;
+        observe_block(b, height, transactions)?;
         previous = Some(b);
     }
     verify_block_height(&mut last_height, p.produced.len(), right.successor_height)?;
@@ -2105,16 +2132,21 @@ impl PublicSource {
         value(&self.receipt(method, params).await?)
     }
 
-    async fn block_receipts(&self, slot: u64) -> Result<[RpcReceipt; 2]> {
-        let params = |details| {
+    async fn transaction_block_receipt(&self, slot: u64, details: &str) -> Result<RpcReceipt> {
+        self.receipt(
+            "getBlock",
             json!([slot, {
                 "encoding":"json", "transactionDetails":details, "rewards":false,
                 "commitment":"finalized", "maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
-            }])
-        };
+            }]),
+        )
+        .await
+    }
+
+    async fn block_receipts(&self, slot: u64) -> Result<[RpcReceipt; 2]> {
         let (full, signatures) = tokio::try_join!(
-            self.receipt("getBlock", params("full")),
-            self.receipt("getBlock", params("signatures")),
+            self.transaction_block_receipt(slot, "full"),
+            self.transaction_block_receipt(slot, "signatures"),
         )?;
         Ok([full, signatures])
     }
@@ -2286,46 +2318,73 @@ impl PublicSource {
         &self,
         slot: u64,
         expected: &RestoreAnchor,
+        deadline: tokio::time::Instant,
+        gate: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(RestoreBlockWitness, BlockTimeAndHeight)> {
-        let receipt = if expected.signatures.is_some() {
-            self.receipt(
-                "getBlock",
-                json!([slot, {
-                    "encoding":"json","transactionDetails":"signatures","rewards":false,
-                    "commitment":"finalized","maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
-                }]),
-            ).await?
+        let full = expected.contents.is_some();
+        let receipt = if full {
+            self.transaction_block_receipt(slot, "full").await?
         } else {
             self.header_receipt(slot).await?
         };
-        let block = value(&receipt)?;
-        let (observed, parent, previous) = header(slot, &block, xone_observability::now_ms())?;
-        let facts = block_time_and_height(&block);
-        if observed != expected.hash
-            || previous != expected.parent_hash
-            || expected.parent.is_some_and(|slot| slot != parent)
-            || matches!((expected.height, facts.1), (Some(a), Some(b)) if a != b)
-        {
-            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-        }
-        if let Some(signature_digest) = expected.signatures {
-            if restore_signature_digest(&block["signatures"], &|| false)? != signature_digest {
-                return Err(err("HISTORY_RESTORE_SIGNATURE_CONFLICT"));
+        let expected = expected.clone();
+        let source_fingerprint = self.source.fingerprint.clone();
+        let check = move || {
+            let cancelled = || tokio::time::Instant::now() >= deadline;
+            if cancelled() {
+                return Err(err("HISTORY_SOURCE_DEADLINE"));
             }
+            let block = if full { projected_block_value(&receipt)? } else { value(&receipt)? };
+            let (observed, parent, previous) = header(slot, &block, xone_observability::now_ms())?;
+            let facts = block_time_and_height(&block);
+            if observed != expected.hash
+                || previous != expected.parent_hash
+                || expected.parent.is_some_and(|slot| slot != parent)
+                || matches!((expected.height, facts.1), (Some(a), Some(b)) if a != b)
+            {
+                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+            }
+            if let Some(contents) = expected.contents {
+                let read = || {
+                    let transactions = block_transactions_with_cancel(&receipt.params[1], &block, &cancelled)?;
+                    restore_block_contents(transactions, &cancelled)
+                };
+                let read = read().map_err(|error| {
+                    if cancelled() { err("HISTORY_SOURCE_DEADLINE") } else { error }
+                })?;
+                if read.signatures != contents.signatures {
+                    return Err(err("HISTORY_RESTORE_SIGNATURE_CONFLICT"));
+                }
+                if read.transactions != contents.transactions {
+                    return Err(err("HISTORY_RESTORE_TRANSACTION_CONFLICT"));
+                }
+            }
+            Ok((
+                RestoreBlockWitness {
+                    slot,
+                    block_hash: observed,
+                    parent_slot: parent,
+                    parent_hash: previous,
+                    block_height: facts.1,
+                    ordered_primary_signatures_sha256: expected.contents.map(|c| hex::encode(c.signatures)),
+                    transaction_projection_sha256: expected.contents.map(|c| hex::encode(c.transactions)),
+                    source_fingerprint,
+                    response_sha256: hex::encode(Sha256::digest(&receipt.response)),
+                },
+                facts,
+            ))
+        };
+        if full {
+            let gate = gate.clone();
+            tokio::task::spawn_blocking(move || {
+                let _gate = gate;
+                check()
+            })
+            .await
+            .map_err(|_| err("HISTORY_READ"))?
+        } else {
+            check()
         }
-        Ok((
-            RestoreBlockWitness {
-                slot,
-                block_hash: observed,
-                parent_slot: parent,
-                parent_hash: previous,
-                block_height: facts.1,
-                ordered_primary_signatures_sha256: expected.signatures.map(hex::encode),
-                source_fingerprint: self.source.fingerprint.clone(),
-                response_sha256: hex::encode(Sha256::digest(&receipt.response)),
-            },
-            facts,
-        ))
     }
 
     async fn verify_restore_anchors(
@@ -2334,6 +2393,7 @@ impl PublicSource {
         anchors: &BTreeMap<u64, RestoreAnchor>,
         witnesses: &Mutex<RestoreWitnesses>,
         deadline: tokio::time::Instant,
+        gate: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<()> {
         let genesis = async {
             if self.call("getGenesisHash", json!([])).await?.as_str()
@@ -2358,7 +2418,7 @@ impl PublicSource {
         let expected = anchors
             .get(&current)
             .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
-        let opening = self.verify_restore_anchor(current, expected).await?;
+        let opening = self.verify_restore_anchor(current, expected, deadline, gate).await?;
         let pending = {
             let witnessed = witnesses.lock().map_err(|_| err("HISTORY_READ"))?;
             anchors
@@ -2375,7 +2435,7 @@ impl PublicSource {
             let check_until =
                 deadline - deadline.saturating_duration_since(tokio::time::Instant::now()) / 4;
             let mut checks = pending.into_iter().map(|(&slot, anchor)| async move {
-                let (block, _) = self.verify_restore_anchor(slot, anchor).await?;
+                let (block, _) = self.verify_restore_anchor(slot, anchor, check_until, gate).await?;
                 Ok::<_, xone_domain::Error>(block)
             });
             let mut reads = stream::FuturesUnordered::new();
@@ -2397,7 +2457,7 @@ impl PublicSource {
                         blocks.insert(block.slot, block);
                     }
                     Err(error) => {
-                        if !can_shorten_transaction_read(&error) {
+                        if !source_read_unavailable(&error) {
                             return Err(error);
                         }
                         // A pruned slot describes an individual gap. A
@@ -2419,7 +2479,7 @@ impl PublicSource {
             }
         }
         let (opening, mut head_metadata) = opening;
-        let (closing, closing_metadata) = self.verify_restore_anchor(current, expected).await?;
+        let (closing, closing_metadata) = self.verify_restore_anchor(current, expected, deadline, gate).await?;
         if opening.parent_slot != closing.parent_slot {
             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
         }
@@ -3959,7 +4019,7 @@ impl HistoryRuntime {
                 parent: None,
                 parent_hash: target.head.parent_hash.clone(),
                 height: None,
-                signatures: None,
+                contents: None,
             },
         )]);
         // Keep downloads and blocking validation in the same bounded
@@ -4001,7 +4061,7 @@ impl HistoryRuntime {
                         &limits,
                         xone_observability::now_ms(),
                         &cancelled,
-                        |block, height, signatures| {
+                        |block, height, transactions| {
                             produced_anchors.insert(
                                 block.slot,
                                 RestoreAnchor {
@@ -4009,9 +4069,7 @@ impl HistoryRuntime {
                                     parent: Some(block.parent_slot),
                                     parent_hash: block.parent_hash.clone(),
                                     height,
-                                    signatures: Some(restore_signature_digest(
-                                        signatures, &cancelled,
-                                    )?),
+                                    contents: Some(restore_block_contents(transactions, &cancelled)?),
                                 },
                             );
                             Ok(())
@@ -4092,7 +4150,7 @@ impl HistoryRuntime {
                     parent: Some(verified_head.parent),
                     parent_hash: head.parent_hash,
                     height: verified_head.height,
-                    signatures: None,
+                    contents: None,
                 },
             )?;
             for edge in [&restored.left, &restored.right] {
@@ -4109,7 +4167,7 @@ impl HistoryRuntime {
                         parent: Some(*parent),
                         parent_hash: parent_hash.clone(),
                         height: edge.successor_height,
-                        signatures: None,
+                        contents: None,
                     },
                 )?;
             }
@@ -4147,7 +4205,14 @@ impl HistoryRuntime {
         let anchors = &anchors;
         let verified = Mutex::new(RestoreWitnesses::default());
         let witnesses = &verified;
-        let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
+        // Preserve the configured per-page allowance while capping the whole
+        // restore, including retries across sources.
+        let witness_budget = self
+            .limits
+            .max_batch_bytes
+            .saturating_mul(pages.len())
+            .min(RESTORE_MAX_BYTES);
+        let remaining = Arc::new(AtomicUsize::new(witness_budget));
         self.try_sources(
             key,
             None,
@@ -4156,7 +4221,7 @@ impl HistoryRuntime {
             &remaining,
             |source, end| async move {
                 source
-                    .verify_restore_anchors(target, anchors, witnesses, end)
+                    .verify_restore_anchors(target, anchors, witnesses, end, gate)
                     .await
             },
         )

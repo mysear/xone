@@ -685,10 +685,10 @@ async fn public_history_rpc(
                     s.release_other_blocks.acquire().await.unwrap().forget();
                 }
             }
-            if mode == 59 && matches!((slot, details), (100, "signatures") | (101, "none")) {
+            if mode == 59 && matches!((slot, details), (100, "full") | (101, "none")) {
                 s.boundary_wave.wait().await;
             }
-            if matches!((mode, slot, details), (76, 100, "signatures") | (77, 101, "none")) {
+            if matches!((mode, slot, details), (76, 100, "full") | (77, 101, "none")) {
                 return (
                     axum::http::StatusCode::OK,
                     axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32001}})),
@@ -701,7 +701,7 @@ async fn public_history_rpc(
                     axum::Json(json!({})),
                 );
             }
-            if mode == 60 && slot == 100 && details == "signatures" {
+            if mode == 60 && slot == 100 && details == "full" {
                 s.pending
                     .subscribe()
                     .wait_for(|unavailable| *unavailable)
@@ -833,6 +833,15 @@ async fn public_history_rpc(
                 if mode == 75 && slot == 99 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat((4 << 20) + 1024)]);
                 }
+                if slot == 98 && details == "full" {
+                    if mode == 78 {
+                        transactions[0]["transaction"]["signatures"][0] =
+                            json!(bs58::encode([77u8; 64]).into_string());
+                    }
+                    if mode == 79 {
+                        transactions[0]["meta"]["fee"] = json!(5001);
+                    }
+                }
                 if matches!(mode, 25 | 26 | 57) && slot >= 98 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat(4 << 20)]);
                 }
@@ -862,7 +871,7 @@ async fn public_history_rpc(
                 } else {
                     blockhash(slot)
                 };
-                let block_time = if matches!(mode, 59 | 76..=78) {
+                let block_time = if matches!(mode, 59 | 76..=79) {
                     1_700_000_000
                 } else {
                     xone_observability::now_ms() / 1000 + if mode == 6 { 60 } else { 0 }
@@ -872,9 +881,6 @@ async fn public_history_rpc(
                 match details {
                     "full" => {
                         block["transactions"] = if mode == 12 { json!([]) } else { transactions }
-                    }
-                    "signatures" if mode == 78 && slot == 99 => {
-                        block["signatures"] = json!([bs58::encode([77u8; 64]).into_string()]);
                     }
                     "signatures" if mode != 14 => {
                         block["signatures"] = json!(transactions
@@ -1995,6 +2001,16 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
         .unwrap();
     assert_eq!(conflicting_signatures["error"], "HISTORY_RESTORE_SIGNATURE_CONFLICT");
     assert!(backup.calls.lock().unwrap().is_empty());
+    source.mode.store(79, Ordering::SeqCst);
+    let conflicting_metadata = restore(pins.clone())
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(conflicting_metadata["error"], "HISTORY_RESTORE_TRANSACTION_CONFLICT");
+    assert!(backup.calls.lock().unwrap().is_empty());
     let still_empty = client
         .get(&status_url)
         .bearer_auth(&h.cfg.token)
@@ -2035,6 +2051,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     let block = evidence["blocks"].as_array().unwrap().iter()
         .find(|block| block["slot"] == 98).unwrap();
     assert_eq!(block["ordered_primary_signatures_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(block["transaction_projection_sha256"].as_str().unwrap().len(), 64);
     assert_eq!(block["response_sha256"].as_str().unwrap().len(), 64);
     let witness = &evidence["sources"][block["source_fingerprint"].as_str().unwrap()];
     assert_eq!(witness["opening_response_sha256"].as_str().unwrap().len(), 64);

@@ -20,6 +20,7 @@ pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
 pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
 pub const MAX_LOCAL_SPLIT_ORDER_SWAPS: usize = MAX_SPLITS * (MAX_SPLITS - 1) / 2;
 pub const MAX_LOCAL_SPLIT_MERGES: usize = MAX_SPLITS * (MAX_SPLITS - 1);
+pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
@@ -562,6 +563,43 @@ pub(super) fn merge_split_route_neighbors(
     Ok(candidates)
 }
 
+pub(super) fn expand_split_route_neighbors(
+    plan: &[(usize, BigUint)],
+    max_splits: usize,
+    alternatives: impl IntoIterator<Item = usize>,
+    seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    mut qualify: impl FnMut(&mut [(usize, BigUint)]) -> Result<bool>,
+) -> Result<Vec<Vec<(usize, BigUint)>>> {
+    if plan.len() >= max_splits {
+        return Ok(Vec::new());
+    }
+    let selected = plan.iter().map(|(path, _)| *path).collect::<BTreeSet<_>>();
+    let mut candidates = Vec::new();
+    for path in alternatives.into_iter().filter(|path| !selected.contains(path)) {
+        for (donor, (_, quantity)) in plan.iter().enumerate() {
+            if quantity <= &BigUint::one() {
+                continue;
+            }
+            let half = quantity >> 1usize;
+            let quarter = &half >> 1usize;
+            for amount in [half, quarter, BigUint::one()].iter().filter(|amount| !amount.is_zero()) {
+                for position in [donor, donor + 1] {
+                    let mut candidate = plan.to_vec();
+                    candidate[donor].1 -= amount;
+                    candidate.insert(position, (path, amount.clone()));
+                    if qualify(&mut candidate)? && seen.insert(candidate.clone()) {
+                        candidates.push(candidate);
+                        if candidates.len() == MAX_LOCAL_SPLIT_EXPANSIONS {
+                            return Ok(candidates);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 pub(super) fn shared_split_order_neighbors<'a>(
     total: &Amount,
     parts: usize,
@@ -608,6 +646,21 @@ pub(super) fn shared_split_order_neighbors<'a>(
         }
     }
     Ok(candidates)
+}
+
+#[test]
+fn split_expansion_places_new_route_on_both_sides_of_donor() {
+    let plan = [(0, 5u64.into()), (1, 1u64.into())];
+    let mut seen = BTreeSet::new();
+    let candidates =
+        expand_split_route_neighbors(&plan, 3, [0, 2], &mut seen, |_| Ok(true)).unwrap();
+    assert!(candidates.contains(&vec![(0, 3u64.into()), (2, 2u64.into()), (1, 1u64.into())]));
+    assert!(candidates.contains(&vec![(2, 2u64.into()), (0, 3u64.into()), (1, 1u64.into())]));
+    assert!(candidates.iter().all(|candidate| candidate.len() == 3
+        && candidate.iter().map(|(_, n)| n).sum::<BigUint>() == BigUint::from(6u64)));
+    assert!(expand_split_route_neighbors(&plan, 2, [2], &mut seen, |_| Ok(true))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -1828,18 +1881,22 @@ fn optimize_inner<'a>(
             let replacing = step.is_zero();
             off_grid = if replacing {
                 let qualify = |_: &mut [(usize, BigUint)]| solver.check_time().map(|()| true);
-                let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, |plan| {
+                let uncovered = |plan: &mut [(usize, BigUint)]| {
                     solver.check_time()?;
                     Ok(!split_grid_exhaustive
                         || !on_grid(input, limits.parts, plan.iter().map(|(_, amount)| amount)))
-                })?;
+                };
+                let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, uncovered)?;
                 neighbors.extend(shared_split_order_neighbors(
                     input, limits.parts, &center, pools, |index| &paths[index].edges,
                     &mut off_grid_seeds, qualify,
                 )?);
-                let alternatives = (0..paths.len()).filter(|&path| solver.can_split[path]);
+                let alternatives = || (0..paths.len()).filter(|&path| solver.can_split[path]);
+                neighbors.extend(expand_split_route_neighbors(
+                    &center, splits, alternatives(), &mut off_grid_seeds, uncovered,
+                )?);
                 neighbors.extend(split_route_replacements(
-                    input, limits.parts, &center, alternatives, &mut off_grid_seeds, qualify,
+                    input, limits.parts, &center, alternatives(), &mut off_grid_seeds, qualify,
                 )?);
                 neighbors
             } else {

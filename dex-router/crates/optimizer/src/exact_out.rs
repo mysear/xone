@@ -5,7 +5,8 @@ use crate::{
     reserve_curve_bound::Quantity,
     search::{
         balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_grid_scope,
-        integer_split_neighbors, merge_split_route_neighbors, off_grid_proposals, on_grid,
+        expand_split_route_neighbors, integer_split_neighbors, merge_split_route_neighbors,
+        off_grid_proposals, on_grid,
         proposal_count, shared_pool_pairs, shared_split_order_neighbors, split_route_replacements,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
@@ -1428,17 +1429,21 @@ fn optimize_inner<'a>(
                     solver.check()?;
                     Ok(solver.order_split(plan))
                 };
-                let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, |plan| {
+                let uncovered = |plan: &mut [(usize, BigUint)]| {
                     Ok(qualify(plan)? && (!split_grid_exhaustive
                         || !on_grid(output, limits.parts, plan.iter().map(|(_, amount)| amount))))
-                })?;
+                };
+                let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, uncovered)?;
                 neighbors.extend(shared_split_order_neighbors(
                     output, limits.parts, &center, pools, |index| &paths[index].edges,
                     &mut off_grid_seeds, qualify,
                 )?);
-                let alternatives = (0..paths.len()).filter(|&path| solver.can_split[path]);
+                let alternatives = || (0..paths.len()).filter(|&path| solver.can_split[path]);
+                neighbors.extend(expand_split_route_neighbors(
+                    &center, splits, alternatives(), &mut off_grid_seeds, uncovered,
+                )?);
                 neighbors.extend(split_route_replacements(
-                    output, limits.parts, &center, alternatives, &mut off_grid_seeds, qualify,
+                    output, limits.parts, &center, alternatives(), &mut off_grid_seeds, qualify,
                 )?);
                 neighbors
             } else {

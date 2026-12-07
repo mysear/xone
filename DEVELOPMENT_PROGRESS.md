@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 冷恢复对每个归档产出块读取 finalized 完整交易视图，校验有序主签名以及交易消息、余额、指令和执行元数据的投影摘要。相同签名下的执行内容差异会阻止整批提交。新恢复证据记录两种摘要，已落盘的旧证据仍可读。恢复沿用单响应限制、并发上限和总期限，批次 RPC 流量上限为 64 MiB。 [冷恢复核验](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [取证存储](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
+- ExactIn 和 ExactOut 在有剩余支路名额时，可从当前拆单的一路划出整数金额给尚未使用的路线。每轮拓扑调整最多生成 32 个扩展候选，沿用原有顺序约束、网格去重、完整复算和费用评分。报价策略更新为 `/97`。 [拆单扩展](dex-router/crates/optimizer/src/search.rs)
+
 - EVM 历史回补将原生收据归档索引与事实、目录投影和 owner 回执同批提交。后续解码版本或规范修订可定位上一份兼容证据，重验区块、收据见证和结算锚点后重新生成当前投影。新回执保留原取证依赖。老队列缺少索引、原始数据已回收或取证与当前锚点不匹配时继续走 RPC 读取。 [原生历史取证](chain-parser-go/internal/service/native_history_proof.go) · [原子索引](chain-parser-go/internal/reducer/history_queue.go)
 
 - ExactIn 与 ExactOut 保留合并时转移的完整整数金额。合并落回已完成搜索的网格时复用搜索覆盖，网格尚未完成时可用剩余额度复算精确候选。网格内候选计入总额，网格外计数按实际金额统计。报价策略更新为 `/96`。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)

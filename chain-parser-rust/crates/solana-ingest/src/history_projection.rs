@@ -42,6 +42,17 @@ pub(super) fn complete_block_reply(bytes: &[u8]) -> serde_json::Result<Value> {
     decode_reply(bytes, Fields::Complete)
 }
 
+pub(super) fn restore_transaction(transaction: &Value) -> serde_json::Result<Value> {
+    let mut projection = Fields::Transaction.deserialize(transaction)?;
+    if let Some(meta) = projection["meta"].as_object_mut() {
+        // The validator already checked status against err. Null and absent
+        // optional metadata both represent unavailable details.
+        meta.retain(|field, value| field != "status" && (field == "err" || !value.is_null()));
+    }
+    projection.sort_all_objects();
+    Ok(projection)
+}
+
 fn decode_reply(bytes: &[u8], fields: Fields) -> serde_json::Result<Value> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let reply = fields.deserialize(&mut decoder)?;
