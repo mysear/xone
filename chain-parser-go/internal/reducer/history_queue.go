@@ -38,6 +38,7 @@ const HistoryBaselineFactsGap = "BASELINE_BLOCK_FACTS_NOT_COLLECTED"
 var historyPendingBaselineKey = []byte("history/pending-baseline")
 
 const maxHistoryJobRecords = 4096
+const maxHistoryMetadataBytes = 4 << 20
 
 type pendingHistoryBaseline struct {
 	domain.SnapshotRef
@@ -294,7 +295,7 @@ func (q *HistoryQueue) load(fence bool) (historyQueueDisk, error) {
 		return d, e
 	}
 	defer c.Close()
-	if len(b) > 4<<20 || json.Unmarshal(b, &d) != nil || (d.Version != 1 && d.Version != 2) || d.Chain != q.options.Chain || d.Owner != q.store.owner || d.Assignment > q.store.assignment || d.Bytes < 0 {
+	if len(b) > maxHistoryMetadataBytes || json.Unmarshal(b, &d) != nil || (d.Version != 1 && d.Version != 2) || d.Chain != q.options.Chain || d.Owner != q.store.owner || d.Assignment > q.store.assignment || d.Bytes < 0 {
 		return d, errors.New("HISTORY_QUEUE_IDENTITY")
 	}
 	if e := validateHistoryDisk(d); e != nil {
@@ -369,7 +370,7 @@ func (q *HistoryQueue) bind(d *historyQueueDisk, dataset string, b *pebble.Batch
 			var prior historyQueueDisk
 			if raw, closer, err := q.store.db.Get(key); err == nil {
 				priorSize = len(raw)
-				valid := priorSize <= 4<<20 && json.Unmarshal(raw, &prior) == nil
+				valid := priorSize <= maxHistoryMetadataBytes && json.Unmarshal(raw, &prior) == nil
 				closer.Close()
 				if !valid || prior.Version != d.Version || prior.DatasetID != d.DatasetID ||
 					prior.Revision != d.Revision || prior.Chain != d.Chain || prior.Owner != d.Owner ||
@@ -481,7 +482,7 @@ func archiveHistoryCoverage(d historyQueueDisk, prior []HistoryJob) ([]byte, err
 		return nil, ErrHistoryCapacity
 	}
 	raw, err := json.Marshal(d)
-	if len(raw) > 4<<20 {
+	if len(raw) > maxHistoryMetadataBytes {
 		return nil, ErrHistoryCapacity
 	}
 	return raw, err
@@ -491,14 +492,16 @@ func archiveHistoryCoverage(d historyQueueDisk, prior []HistoryJob) ([]byte, err
 // from a manifest of the exact dataset and canonical revision.
 func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revision string, verifiedJob *HistoryJob) error {
 	var saved historyQueueDisk
-	err := q.readLocked([]byte("history/manifests/"+dataset+"/"+revision), &saved)
+	raw, closer, err := q.store.db.Get([]byte("history/manifests/" + dataset + "/" + revision))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if saved.DatasetID != dataset || saved.Revision != revision || saved.Chain != d.Chain ||
+	valid := len(raw) <= maxHistoryMetadataBytes && json.Unmarshal(raw, &saved) == nil
+	closer.Close()
+	if !valid || saved.Version != 2 || saved.DatasetID != dataset || saved.Revision != revision || saved.Chain != d.Chain ||
 		saved.Owner != d.Owner || saved.Assignment > q.store.assignment {
 		return ErrHistoryState
 	}
@@ -595,7 +598,7 @@ func (q *HistoryQueue) save(ctx context.Context, d historyQueueDisk, b *pebble.B
 	if e != nil {
 		return e
 	}
-	if len(raw) > 4<<20 {
+	if len(raw) > maxHistoryMetadataBytes {
 		return ErrHistoryCapacity
 	}
 	if b == nil {
