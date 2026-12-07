@@ -80,6 +80,62 @@ fn tx_meta() -> Vec<u8> {
     [bytes(1, &bytes(1, &[0, 0, 0, 0])), scalar(2, 5000), scalar(16, 42)].concat()
 }
 
+fn project_receipt(transaction: &[u8], meta: &[u8]) -> xone_domain::Result<YellowstoneEvent> {
+    let info = [
+        bytes(1, &[4; 64]),
+        bytes(3, transaction),
+        bytes(4, meta),
+    ].concat();
+    project_yellowstone(
+        &record(bytes(4, &[bytes(1, &info), scalar(2, 11), scalar(3, 123)].concat())),
+        limits(),
+    )
+}
+
+#[test]
+fn native_receipt_checks_balances_logs_and_return_data_before_assembly() {
+    let base = [scalar(2, 5), scalar(3, 100), bytes(4, &varint(95))].concat();
+    let token = |index, amount: &[u8]| {
+        bytes(7, &[
+            scalar(1, index),
+            bytes(2, hash(2).as_bytes()),
+            bytes(3, &[scalar(2, 6), bytes(3, amount)].concat()),
+        ].concat())
+    };
+    let log = bytes(6, b"Program log: valid");
+    let returned = bytes(14, &[bytes(1, &[1; 32]), bytes(2, b"result")].concat());
+    let valid = [base.clone(), token(0, b"18446744073709551615"), log.clone(), returned.clone()].concat();
+    let transaction = signed_transaction(4);
+    assert!(matches!(project_receipt(&transaction, &valid).unwrap(), YellowstoneEvent::Transaction(_)));
+
+    for (meta, reason) in [
+        (scalar(3, 100), "STREAM_TRANSACTION_LAMPORT_BALANCES"),
+        ([base.clone(), scalar(4, 0)].concat(), "STREAM_TRANSACTION_LAMPORT_BALANCES"),
+        ([base.clone(), token(1, b"0")].concat(), "STREAM_TRANSACTION_TOKEN_BALANCES"),
+        ([base.clone(), token(0, b"0"), token(0, b"1")].concat(), "STREAM_TRANSACTION_TOKEN_BALANCES"),
+        ([base.clone(), token(0, b"01")].concat(), "STREAM_TRANSACTION_TOKEN_BALANCES"),
+        ([base.clone(), token(0, b"18446744073709551616")].concat(), "STREAM_TRANSACTION_TOKEN_BALANCES"),
+        ([base.clone(), bytes(6, &[0xff])].concat(), "STREAM_TRANSACTION_LOG_MESSAGES"),
+        ([base.clone(), log, scalar(11, 1)].concat(), "STREAM_TRANSACTION_LOG_MESSAGES"),
+        ([base.clone(), bytes(14, &bytes(1, &[1; 31]))].concat(), "STREAM_TRANSACTION_RETURN_DATA"),
+        ([base, returned, scalar(15, 1)].concat(), "STREAM_TRANSACTION_RETURN_DATA"),
+    ] {
+        assert_eq!(project_receipt(&transaction, &meta).unwrap_err().0, reason);
+    }
+    assert!(project_receipt(&transaction, &tx_meta()).is_ok(), "preserve fee-only receipts with no recorded balances");
+
+    let address_lookup = [bytes(1, &[12; 32]), bytes(2, &[0])].concat();
+    let message = [bytes(1, &scalar(1, 1)), bytes(2, &[9; 32]), bytes(3, &[11; 32]),
+        scalar(5, 1), bytes(6, &address_lookup)].concat();
+    let versioned = [bytes(1, &[4; 64]), bytes(2, &message)].concat();
+    let loaded = bytes(12, &[13; 32]);
+    let balances = [bytes(3, &[100, 0]), bytes(4, &[95, 0]), loaded.clone(), token(1, b"1")].concat();
+    assert!(project_receipt(&versioned, &balances).is_ok());
+    let missing_loaded_balance = [bytes(3, &[100]), bytes(4, &[95]), loaded].concat();
+    assert_eq!(project_receipt(&versioned, &missing_loaded_balance).unwrap_err().0,
+        "STREAM_TRANSACTION_LAMPORT_BALANCES");
+}
+
 fn project_instruction_receipt(
     failure: &[u8],
     groups: &[(u64, &[Option<u64>])],
@@ -100,7 +156,12 @@ fn project_instruction_receipt(
         message.extend(bytes(6, &[bytes(1, &[12; 32]), bytes(2, &[0])].concat()));
     }
     let transaction = [bytes(1, &[4; 64]), bytes(2, &message)].concat();
-    let mut meta = [bytes(1, &bytes(1, failure)), scalar(2, 5000)].concat();
+    let mut meta = [
+        bytes(1, &bytes(1, failure)),
+        scalar(2, 5000),
+        bytes(3, &[1, 0]),
+        bytes(4, &[1, 0]),
+    ].concat();
     for (index, heights) in groups {
         let mut group = scalar(1, *index);
         for height in *heights {

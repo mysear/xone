@@ -7,6 +7,8 @@
 //! versioned-bank account manifest is required to seal the subscribed scope. Native
 //! Yellowstone metadata alone MUST map to `UnknownYellowstoneMetadata`, never to
 //! `VersionedBankManifest`. This module supplies no such external bank authority.
+mod transaction_metadata;
+
 use rocksdb::{DBRecoveryMode, IteratorMode, Options, WriteBatch, WriteOptions, DB};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -2196,11 +2198,13 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     let meta = f.bytes(4)?;
     let status = fields(meta, limits)?;
     let failure = project_transaction_failure(&status, limits)?;
-    let (instruction_count, inner_instruction_count) = project_transaction_instructions(
-        &message,
+    let error = failure.as_ref().map(|failure| &failure.error);
+    let (instruction_count, inner_instruction_count, account_count) =
+        project_transaction_layout(&message, &status, static_keys, error, limits)?;
+    transaction_metadata::decode(
         &status,
-        static_keys,
-        failure.as_ref().map(|failure| &failure.error),
+        account_count,
+        failed_before_execution(error, &status),
         limits,
     )?;
     Ok(TransactionUpdate {
@@ -2310,13 +2314,18 @@ pub(crate) fn advance_inner_stack_height(height_limit: &mut u64, height: Option<
     true
 }
 
-fn project_transaction_instructions(
+fn failed_before_execution(failure: Option<&TransactionError>, status: &Fields<'_>) -> bool {
+    failure.is_some_and(|error| !matches!(error, TransactionError::InstructionError(_, _)))
+        && status.repeated(5).next().is_none()
+}
+
+fn project_transaction_layout(
     message: &Fields<'_>,
     status: &Fields<'_>,
     static_keys: u64,
     failure: Option<&TransactionError>,
     limits: StreamLimits,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, usize)> {
     let versioned = message.boolean(5)?;
     let has_config = transaction_config(message, limits)?.is_some();
     let mut expected_loaded = [0u64; 2];
@@ -2347,9 +2356,7 @@ fn project_transaction_instructions(
         _ => None,
     };
     // A fee-only failure can stop before lookup accounts are loaded.
-    let before_execution = failure.is_some()
-        && failed_instruction.is_none()
-        && status.repeated(5).next().is_none();
+    let before_execution = failed_before_execution(failure, status);
     if actual_loaded != expected_loaded && !(before_execution && actual_loaded == [0, 0]) {
         return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
     }
@@ -2397,7 +2404,7 @@ fn project_transaction_instructions(
             inner += 1;
         }
     }
-    Ok((instructions, inner))
+    Ok((instructions, inner, actual_keys as usize))
 }
 
 /// Project archived transaction details for comparison with a finalized JSON RPC witness.
@@ -2408,9 +2415,17 @@ pub(crate) fn transaction_witness_projection(
     let tx = fields(&update.transaction, limits)?;
     let message = fields(tx.bytes(2)?, limits)?;
     let status = fields(&update.meta, limits)?;
-    let error = project_transaction_failure(&status, limits)?
-        .map(TransactionFailure::into_rpc_error)
-        .transpose()?;
+    let failure = project_transaction_failure(&status, limits)?;
+    let account_count = message.repeated(2).count()
+        + status.repeated(12).count()
+        + status.repeated(13).count();
+    let receipt = transaction_metadata::decode(
+        &status,
+        account_count,
+        failed_before_execution(failure.as_ref().map(|failure| &failure.error), &status),
+        limits,
+    )?;
+    let error = failure.map(TransactionFailure::into_rpc_error).transpose()?;
     let mut digest = Sha256::new();
     digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V5\0");
     let config = transaction_config(&message, limits)?;
@@ -2454,31 +2469,7 @@ pub(crate) fn transaction_witness_projection(
         digest.update(group.number(1)?.to_le_bytes());
         hash_projection_instructions(&mut digest, &group, 2, true, limits)?;
     }
-    hash_projection_balances(&mut digest, &status, limits)?;
-    let log_count = status.repeated(6).count();
-    if status.boolean(11)? && log_count != 0 {
-        return Err(proto_error());
-    }
-    digest.update((log_count as u64).to_le_bytes());
-    for line in status.repeated(6) {
-        let line = line?;
-        std::str::from_utf8(line).map_err(|_| proto_error())?;
-        hash_projection_bytes(&mut digest, line);
-    }
-    let return_data = status.optional_bytes(14)?;
-    if status.boolean(15)? && return_data.is_some() {
-        return Err(proto_error());
-    }
-    digest.update([u8::from(return_data.is_some())]);
-    if let Some(data) = return_data {
-        let data = fields(data, limits)?;
-        let program = data.bytes(1)?;
-        if program.len() != 32 {
-            return Err(proto_error());
-        }
-        hash_projection_bytes(&mut digest, program);
-        hash_projection_bytes(&mut digest, data.optional_bytes(2)?.unwrap_or_default());
-    }
+    receipt.update_digest(&mut digest);
     Ok((hex::encode(digest.finalize()), error))
 }
 
@@ -2499,52 +2490,6 @@ fn transaction_config(
         }
     }
     Ok(Some(values))
-}
-
-fn hash_projection_balances(
-    digest: &mut Sha256,
-    status: &Fields<'_>,
-    limits: StreamLimits,
-) -> Result<()> {
-    for field in [3, 4] {
-        let mut balances = Vec::new();
-        for (_, value) in status.0.iter().filter(|(number, _)| *number == field) {
-            match value {
-                Wire::Number(amount) => balances.push(*amount),
-                Wire::Bytes(mut packed) => {
-                    while !packed.is_empty() {
-                        balances.push(varint(&mut packed)?);
-                        if balances.len() > 256 {
-                            return Err(proto_error());
-                        }
-                    }
-                }
-                Wire::Fixed => return Err(proto_error()),
-            }
-            if balances.len() > 256 {
-                return Err(proto_error());
-            }
-        }
-        digest.update((balances.len() as u64).to_le_bytes());
-        for balance in balances {
-            digest.update(balance.to_le_bytes());
-        }
-    }
-    for field in [7, 8] {
-        digest.update((status.repeated(field).count() as u64).to_le_bytes());
-        for balance in status.repeated(field) {
-            let balance = fields(balance?, limits)?;
-            digest.update(balance.number(1)?.to_le_bytes());
-            hash_projection_bytes(digest, balance.bytes(2)?);
-            for field in [4, 5] {
-                hash_projection_bytes(digest, balance.optional_bytes(field)?.unwrap_or_default());
-            }
-            let amount = fields(balance.bytes(3)?, limits)?;
-            digest.update(amount.number(2)?.to_le_bytes());
-            hash_projection_bytes(digest, amount.bytes(3)?);
-        }
-    }
-    Ok(())
 }
 
 fn hash_projection_bytes(digest: &mut Sha256, bytes: &[u8]) {
