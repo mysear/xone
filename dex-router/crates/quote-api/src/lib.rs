@@ -948,7 +948,8 @@ impl Api {
                     state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff)
                 };
                 let shared = shared_candidates::exact_in(
-                    &worker_view.pools, &plan, &optimized.shared_split_candidates, &can_refine_shared,
+                    &worker_view.pools, &plan, &optimized.shared_split_candidates,
+                    evidence_cutoff, &can_refine_shared,
                 )?;
                 let objective_bounds = objective_bounds::evaluate(
                     &worker_view,
@@ -1018,7 +1019,7 @@ impl Api {
                             candidates.candidates.len(),
                         )
                     });
-                let optional_evidence_deadline_hit = Instant::now() >= evidence_cutoff;
+                let optional_evidence_deadline_hit = shared.deadline_hit || Instant::now() >= evidence_cutoff;
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
                 }

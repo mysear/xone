@@ -121,6 +121,8 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "AVAILABLE_ORDERED_AND_SHARED_SLOTS_AFTER_FEE_RANKED_CANDIDATES".into();
     limits["verifiedAttemptTimePolicy"] =
         "EQUAL_REMAINING_RANKED_SHARES_WITH_ONE_SHARE_FOR_GROSS_FALLBACKS".into();
+    limits["sharedCandidateTimePolicy"] =
+        "EQUAL_REMAINING_TEMPLATE_SHARES_WITH_ONE_SHARE_FOR_ALTERNATE_BASES".into();
     limits["feeTopologySeed"] = json!({
         "policy": "BALANCED_PROBES_THEN_GROSS_AND_UNTRIED_ROUTES",
         "maxProbes": xone_optimizer::cost_scoring::MAX_FEE_TOPOLOGY_PROBES,
@@ -136,7 +138,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/158",
+        "version": "quote-search-policy/159",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

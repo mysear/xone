@@ -495,12 +495,12 @@ impl Api {
                 };
                 let shared = crate::shared_candidates::exact_out(
                     &worker_view.pools, &commitment, &optimized.shared_split_candidates,
-                    funds, &can_refine_shared,
+                    funds, evidence_cutoff, &can_refine_shared,
                 )?;
                 if commitment.allocation.required_input > commitment.allocation.input_budget
                     && shared.is_empty()
                 {
-                    return Err(err(if optimized.budget_exhausted || !can_refine_shared() {
+                    return Err(err(if optimized.budget_exhausted || shared.deadline_hit || !can_refine_shared() {
                         "BUDGET_EXHAUSTED"
                     } else {
                         "EXACT_OUT_MAX_INPUT"
@@ -536,7 +536,7 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
-                let optional_evidence_deadline_hit = Instant::now() >= evidence_cutoff;
+                let optional_evidence_deadline_hit = shared.deadline_hit || Instant::now() >= evidence_cutoff;
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
                 }

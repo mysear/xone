@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{cell::Cell, collections::BTreeMap, sync::Arc, time::Instant};
 use xone_domain::{err, Pool, Result};
 use xone_execution_plan::{exact_out::ExactOutPlan, Plan};
 use xone_optimizer::{exact_out::ExactOutAllocation, shared_v2, Allocation};
@@ -45,6 +45,13 @@ struct Candidate<P> {
 
 pub(super) struct SharedCandidates<P> {
     entries: [Vec<Candidate<P>>; FLOWS.len()],
+    pub(super) deadline_hit: bool,
+}
+
+struct EvidenceBudget<'a> {
+    cutoff: Instant,
+    now: &'a dyn Fn() -> Instant,
+    available: &'a dyn Fn() -> bool,
 }
 
 impl<P> SharedCandidates<P> {
@@ -102,20 +109,35 @@ impl<P> SharedCandidates<P> {
 fn collect<P, A>(
     selected: (&A, &str),
     alternatives: &[A],
-    can_continue: &impl Fn() -> bool,
-    replay: impl Fn(Flow, &A) -> Option<shared_v2::SharedFlowQuote>,
+    budget: EvidenceBudget<'_>,
+    replay: impl Fn(Flow, &A, &dyn Fn() -> bool) -> Option<shared_v2::SharedFlowQuote>,
     build: impl Fn(&A) -> Result<Option<(String, P)>>,
     exact_out: bool,
 ) -> Result<SharedCandidates<P>> {
-    let replay_all = |allocation: &A| {
-        FLOWS.map(|flow| {
-            if !can_continue() {
+    let deadline_hit = Cell::new(false);
+    let time_left = |cutoff| {
+        if (budget.now)() >= cutoff {
+            deadline_hit.set(true);
+            false
+        } else {
+            (budget.available)()
+        }
+    };
+    let replay_all = |allocation: &A, reserved_shares: usize| {
+        std::array::from_fn(|index| {
+            if !time_left(budget.cutoff) {
                 return None;
             }
-            replay(flow, allocation)
+            let start = (budget.now)();
+            let remaining = budget.cutoff.saturating_duration_since(start);
+            let shares = FLOWS.len() - index + reserved_shares;
+            let attempt_cutoff = (start + remaining / shares as u32).min(budget.cutoff);
+            replay(FLOWS[index], allocation, &|| time_left(attempt_cutoff))
         })
     };
-    let mut entries = replay_all(selected.0).map(|quote| {
+    // Give the selected basis priority while reserving one share for the
+    // entire alternative group. Unused time then follows the remaining work.
+    let mut entries = replay_all(selected.0, usize::from(!alternatives.is_empty())).map(|quote| {
         quote
             .into_iter()
             .map(|quote| Candidate {
@@ -125,8 +147,8 @@ fn collect<P, A>(
             })
             .collect::<Vec<_>>()
     });
-    for allocation in alternatives {
-        if !can_continue() {
+    for (index, allocation) in alternatives.iter().enumerate() {
+        if !time_left(budget.cutoff) {
             break;
         }
         let Some((basis_hash, basis)) = build(allocation)? else {
@@ -135,7 +157,8 @@ fn collect<P, A>(
         if basis_hash == selected.1 {
             continue;
         }
-        let proposals = replay_all(allocation);
+        let reserved_shares = (alternatives.len() - index - 1) * FLOWS.len();
+        let proposals: [_; FLOWS.len()] = replay_all(allocation, reserved_shares);
         if proposals.iter().all(Option::is_none) {
             continue;
         }
@@ -159,24 +182,26 @@ fn collect<P, A>(
             }
         });
     }
-    Ok(SharedCandidates { entries })
+    Ok(SharedCandidates { entries, deadline_hit: deadline_hit.get() })
 }
 
 pub(super) fn exact_in(
     pools: &[Pool],
     plan: &Plan,
     alternatives: &[Allocation],
+    cutoff: Instant,
     can_continue: &impl Fn() -> bool,
 ) -> Result<SharedCandidates<Plan>> {
     collect(
         (&plan.allocation, &plan.plan_hash),
         alternatives,
-        can_continue,
-        |flow, allocation| match flow {
-            Flow::Suffix => shared_v2::quote_suffix_with_budget(pools, allocation, can_continue),
-            Flow::Prefix => shared_v2::quote_prefix_with_budget(pools, allocation, can_continue),
-            Flow::Dag => {
-                shared_v2::dag::quote_exact_in_with_budget(pools, allocation, can_continue)
+        EvidenceBudget { cutoff, now: &Instant::now, available: can_continue },
+        |flow, allocation, within_budget| {
+            let check = || within_budget();
+            match flow {
+                Flow::Suffix => shared_v2::quote_suffix_with_budget(pools, allocation, &check),
+                Flow::Prefix => shared_v2::quote_prefix_with_budget(pools, allocation, &check),
+                Flow::Dag => shared_v2::dag::quote_exact_in_with_budget(pools, allocation, &check),
             }
         },
         |allocation| {
@@ -197,27 +222,19 @@ pub(super) fn exact_out(
     plan: &ExactOutPlan,
     alternatives: &[ExactOutAllocation],
     funds: Funds<'_>,
+    cutoff: Instant,
     can_continue: &impl Fn() -> bool,
 ) -> Result<SharedCandidates<ExactOutPlan>> {
     collect(
         (&plan.allocation, &plan.plan_hash),
         alternatives,
-        can_continue,
-        |flow, allocation| match flow {
-            Flow::Suffix => shared_v2::quote_suffix_exact_out_with_budget(
-                pools,
-                allocation,
-                funds,
-                can_continue,
-            ),
-            Flow::Prefix => shared_v2::quote_prefix_exact_out_with_budget(
-                pools,
-                allocation,
-                funds,
-                can_continue,
-            ),
-            Flow::Dag => {
-                shared_v2::dag::quote_exact_out_with_budget(pools, allocation, funds, can_continue)
+        EvidenceBudget { cutoff, now: &Instant::now, available: can_continue },
+        |flow, allocation, within_budget| {
+            let check = || within_budget();
+            match flow {
+                Flow::Suffix => shared_v2::quote_suffix_exact_out_with_budget(pools, allocation, funds, &check),
+                Flow::Prefix => shared_v2::quote_prefix_exact_out_with_budget(pools, allocation, funds, &check),
+                Flow::Dag => shared_v2::dag::quote_exact_out_with_budget(pools, allocation, funds, &check),
             }
         },
         |allocation| {
@@ -231,4 +248,55 @@ pub(super) fn exact_out(
         },
         true,
     )
+}
+
+#[test]
+fn slow_shared_refinement_leaves_time_for_other_templates_and_bases() {
+    use std::{cell::RefCell, time::Duration};
+    use xone_domain::Amount;
+
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let cutoff = start + Duration::from_millis(120);
+    let attempts = RefCell::new(Vec::new());
+    let selected = 0;
+    let alternatives = [1, 2];
+    let result = collect(
+        (&selected, "primary"),
+        &alternatives,
+        EvidenceBudget { cutoff, now: &|| clock.get(), available: &|| true },
+        |flow, &basis, can_continue| {
+            assert!(can_continue());
+            attempts.borrow_mut().push((flow.quality_field(), basis));
+            if (basis == 0 || basis == 1) && matches!(flow, Flow::Suffix) {
+                while can_continue() {
+                    clock.set(clock.get() + Duration::from_millis(1));
+                }
+                if basis == 0 {
+                    assert_eq!(clock.get() - start, Duration::from_millis(30));
+                }
+            }
+            // These amounts represent completed replays, including the
+            // incumbent retained by a search whose refinement stopped.
+            Some(shared_v2::SharedFlowQuote {
+                sell_amount: "10".parse::<Amount>().unwrap(),
+                buy_amount: (10 + basis).to_string().parse().unwrap(),
+                steps: Vec::new(),
+            })
+        },
+        |basis| Ok(Some((format!("basis-{basis}"), *basis))),
+        false,
+    ).unwrap();
+
+    assert!(result.deadline_hit);
+    assert_eq!(attempts.into_inner(), [
+        ("sharedSuffix", 0), ("sharedPrefix", 0), ("sharedDag", 0),
+        ("sharedSuffix", 1), ("sharedPrefix", 1), ("sharedDag", 1),
+        ("sharedSuffix", 2), ("sharedPrefix", 2), ("sharedDag", 2),
+    ]);
+    for candidates in &result.entries {
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].basis_hash, "basis-2");
+        assert_eq!(candidates[2].basis_hash, "primary");
+    }
 }
