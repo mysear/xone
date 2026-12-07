@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 在候选数未触及裁剪上限时，也会在原搜索及遍历预算内复算最佳整单路径和独立备选的两段整数数量，保留确实改善输出或所需输入的拆单。候选原有顺序保留，拆单继续交给优化器按同一快照复算和执行准入。双模式回归增加无裁剪场景，报价策略更新为 `/169`，功能测试待统一执行。 [ExactIn 候选](dex-router/crates/routing/src/lib.rs) · [ExactOut 候选](dex-router/crates/routing/src/exact_out.rs)
+
 - ExactIn 与 ExactOut 在已有可成交单路线时，也会在网格枚举前复算路由器保留的完整整数拆单。复算沿用原快照、预算和执行准入，ExactOut 继续核对最大输入。网格未枚举完时保留截断标志。补充两次评估额度下单路线与网格外拆单的双模式回归，报价策略更新为 `/168`，功能测试待统一执行。 [ExactIn 分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut 分配](dex-router/crates/optimizer/src/exact_out.rs)
 
 - Solana 离线 Bank 审计报告保留每笔交易从原始 Yellowstone 回执解码的失败原因。独立 finalized RPC 全量交易见证逐项核对失败位置及错误载荷，包括自定义错误码和旧版 Borsh 文本。旧报告仍可做签名见证，完整回执见证可从原归档重新导出。补充同为失败但错误码、失败位置或 JSON 类型不同的回归，功能测试待统一执行。 [归档审计](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs) · [独立见证](integration/tools/acceptance/r01_public_catalog_solana_bank.py)

@@ -2824,12 +2824,11 @@ fn search_candidates_inner(
     let mut search_work_limit_hit = exhausted || prefix_budget_exhausted;
     let candidate_limit_dropped = found.len().saturating_sub(budget.max_candidates);
     let truncated = candidate_limit_dropped > 0;
-    let find_complete_split = !truncated
-        && found.len() > 1
-        && !found.iter().any(|candidate| candidate.0.amount_in == *input)
-        && refinement.is_some_and(|limits| Instant::now() < limits.cutoff);
+    let max_splits = refinement.map_or(usize::MAX, |limits| limits.max_splits);
+    let split_enabled = split_parts > 1 && max_splits > 1 && budget.max_candidates > 1;
+    let refine_split = split_enabled && found.len() > 1 && refinement.is_some();
     let mut retained_cover = BTreeMap::new();
-    if truncated || find_complete_split {
+    if truncated || refine_split {
         // Small-capacity probes may have a better average rate while being
         // unable to fill the order together. Never evict the best already
         // proven full-order fallback solely because of those probe rates.
@@ -2842,20 +2841,17 @@ fn search_candidates_inner(
         let fallback = fallback_rank.map(|index| (index, found.remove(index)));
         let remaining = budget.max_candidates - usize::from(fallback.is_some());
         let capacity_cutoff_reached = || {
-            (fallback.is_some() || find_complete_split)
+            (fallback.is_some() || !truncated)
                 && refinement.is_some_and(|limits| Instant::now() >= limits.cutoff)
         };
-        if split_parts > 1 && remaining > 0 && capacity_cutoff_reached() {
+        if split_enabled && capacity_cutoff_reached() {
             refinement_deadline_hit = true;
-        } else if split_parts > 1 && remaining > 0 {
+        } else if split_enabled && (truncated || fallback.is_none()) {
             let mut shortened_probes = BTreeMap::new();
             let capacity = prioritize_split_capacity(
                 &mut found,
                 &base,
-                (
-                    remaining,
-                    refinement.map_or(usize::MAX, |limits| limits.max_splits),
-                ),
+                (remaining, max_splits),
                 input,
                 // For input allocations the limit equals the total amount.
                 // This reprices a final leg below its recorded probe size.
@@ -2908,7 +2904,7 @@ fn search_candidates_inner(
             }
         }
         if let Some((_, fallback)) = fallback.as_ref().filter(|_| {
-            split_parts > 1 && remaining > 0 && retained_cover.is_empty() && !refinement_deadline_hit
+            split_enabled && retained_cover.is_empty() && !refinement_deadline_hit
         }) {
             if let Some((index, shard)) = best_fallback_companion(
                 (&fallback.0.edges, &fallback.0.amount_out),
@@ -2936,7 +2932,9 @@ fn search_candidates_inner(
             )? {
                 retained_cover.insert(fallback.0.edges.clone(), Amount(&input.0 - &shard.0));
                 retained_cover.insert(found[index].0.edges.clone(), shard);
-                found[..=index].rotate_right(1);
+                if truncated {
+                    found[..=index].rotate_right(1);
+                }
             }
         }
         found.truncate(remaining);

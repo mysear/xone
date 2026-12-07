@@ -1919,27 +1919,23 @@ fn search_candidates_inner(
     let candidate_limit_dropped = candidates.len().saturating_sub(remaining);
     let mut retained_cover = BTreeMap::new();
     let truncated = candidate_limit_dropped > 0;
-    let find_fundable_split = !truncated
-        && fallback.is_none()
-        && candidates.len() >= 2
-        && refinement.is_some_and(|(limits, _)| Instant::now() < limits.cutoff);
+    let max_splits = refinement.map_or(usize::MAX, |(limits, _)| limits.max_splits);
+    let split_enabled = split_parts > 1 && max_splits > 1 && budget.max_candidates > 1;
+    let refine_split = candidates.len() + usize::from(fallback.is_some()) > 1 && refinement.is_some();
     exhausted |= truncated;
-    if (truncated || find_fundable_split) && split_parts > 1 && remaining > 0 {
+    if split_enabled && (truncated || refine_split) {
         let capacity_cutoff = || {
-            cutoff_reached(fallback.as_ref()) || find_fundable_split
+            (fallback.is_some() || !truncated)
                 && refinement.is_some_and(|(limits, _)| Instant::now() >= limits.cutoff)
         };
         if capacity_cutoff() {
             refinement_deadline_hit = true;
-        } else {
+        } else if truncated || fallback.is_none() {
             let mut partial_inputs = BTreeMap::new();
             let capacity = crate::prioritize_split_capacity(
                 &mut candidates,
                 &state,
-                (
-                    remaining,
-                    refinement.map_or(usize::MAX, |(limits, _)| limits.max_splits),
-                ),
+                (remaining, max_splits),
                 output,
                 refinement.map(|(_, max_input)| max_input),
                 |candidate| {
@@ -1986,7 +1982,7 @@ fn search_candidates_inner(
                 Err(error) if error.0 == crate::CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
                 Err(error) => return Err(error),
                 Ok(Some(cover)) if cover.len() > 1 => {
-                    let fits = if let Some((_, limit)) = refinement.filter(|_| find_fundable_split) {
+                    let fits = if let Some((_, limit)) = refinement.filter(|_| !truncated) {
                         let mut total = BigUint::zero();
                         let mut fits = true;
                         for candidate in &candidates {
@@ -2040,7 +2036,7 @@ fn search_candidates_inner(
             }
         }
         if let Some(full) = fallback.as_ref().filter(|_| {
-            split_parts > 1 && remaining > 0 && retained_cover.is_empty() && !refinement_deadline_hit
+            retained_cover.is_empty() && !refinement_deadline_hit
         }) {
             if let Some((index, shard)) = crate::best_fallback_companion(
                 (&full.edges, &full.amount_in),
@@ -2051,7 +2047,7 @@ fn search_candidates_inner(
                 |total, best| total < best,
                 |edges, amount| {
                     execution.check_deadline()?;
-                    if cutoff_reached(fallback.as_ref()) {
+                    if capacity_cutoff() {
                         refinement_deadline_hit = true;
                         return Ok(None);
                     }
@@ -2070,7 +2066,9 @@ fn search_candidates_inner(
             )? {
                 retained_cover.insert(full.edges.clone(), Amount(&output.0 - &shard.0));
                 retained_cover.insert(candidates[index].edges.clone(), shard);
-                candidates[..=index].rotate_right(1);
+                if truncated {
+                    candidates[..=index].rotate_right(1);
+                }
             }
         }
     }
@@ -2092,6 +2090,7 @@ fn search_candidates_inner(
         candidates,
         excluded_pools: excluded,
         budget_exhausted: exhausted
+            || search_work_limit_hit
             || repricing_limit_hit.get()
             || pool_limit_hit
             || dropped_labels > 0
