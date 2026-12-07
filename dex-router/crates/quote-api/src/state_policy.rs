@@ -119,6 +119,8 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "FAST_STRICT_ZERO_FEE_BOUND_PRESERVES_GROSS_FALLBACK_AND_SINGLE_ROUTE_BASELINE".into();
     limits["verifiedGrossFallbackPolicy"] =
         "AVAILABLE_ORDERED_AND_SHARED_SLOTS_AFTER_FEE_RANKED_CANDIDATES".into();
+    limits["verifiedSharedBindingDeadlinePolicy"] =
+        "KEEP_COMPLETED_BINDINGS_AND_RESERVE_TIME_FOR_INDEPENDENT_VERIFICATION".into();
     limits["verifiedAttemptTimePolicy"] =
         "EQUAL_REMAINING_RANKED_SHARES_WITH_ONE_SHARE_FOR_GROSS_FALLBACKS".into();
     limits["sharedCandidateTimePolicy"] =
@@ -138,7 +140,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/159",
+        "version": "quote-search-policy/160",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

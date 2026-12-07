@@ -409,28 +409,24 @@ impl Api {
             } else {
                 remaining_shared
             };
+            let (bound, completed) = std::sync::mpsc::sync_channel(limit);
             let search = tokio::task::spawn_blocking(move || {
                 candidate_costs::rank_gross_shared_executions(
                     &config, &candidate_backend, &candidate_basis, cutoff, limit,
                     |hash| !rejected.contains(hash) && (needs_gross_comparison || unpriced.contains(hash)),
+                    |candidate| bound.try_send(candidate).is_ok(),
                 )
             });
-            let shared_required = needs_gross_comparison && !ordered_execution_available;
-            let join_until = if shared_required { deadline } else { cutoff };
-            match tokio::time::timeout_at(join_until.into(), search).await {
-                Ok(gross) => {
-                    let gross = gross.map_err(|_| err("COMPUTE_TASK_FAILED"))??;
-                    comparison.refinement_deadline_hit |= gross.refinement_deadline_hit;
-                    if needs_gross_comparison {
-                        comparison.ranked = gross.ranked;
-                        comparison.comparable_count = gross.comparable_count;
-                    } else {
-                        comparison.gross_fallback = gross.ranked;
-                        comparison.comparable_count += gross.comparable_count;
-                    }
-                }
-                Err(_) if !shared_required => comparison.refinement_deadline_hit = true,
-                Err(_) => return Err(err("BUDGET_EXHAUSTED")),
+            let (ranked, gross) = candidate_costs::collect_gross_shared_executions(search, completed, cutoff).await?;
+            comparison.refinement_deadline_hit |= gross.deadline_hit;
+            comparison.gross_fallback_limit_hit |= gross.candidate_limit_hit;
+            let comparable = ranked.len() + usize::from(gross.candidate_limit_hit);
+            if needs_gross_comparison {
+                comparison.ranked = ranked;
+                comparison.comparable_count = comparable;
+            } else {
+                comparison.gross_fallback = ranked;
+                comparison.comparable_count += comparable;
             }
         }
         if !ordered_execution_available && comparison.ranked.is_empty() && comparison.gross_fallback.is_empty() {
@@ -617,6 +613,9 @@ impl Api {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if deadline_hit || candidate_limit_hit {
+            return Err(err("BUDGET_EXHAUSTED"));
         }
         Err(failure.unwrap_or_else(|| err("INDEPENDENT_SIMULATION_UNAVAILABLE")))
     }

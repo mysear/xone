@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- VERIFIED 报价按毛额准备共享执行候选时，逐个移交已完成绑定的方案。后续绑定到期时保留已有候选，预留的时间用于独立执行和同块节点校验。验证尝试全部结束且仍有方案因时间或数量上限未验证时，返回预算耗尽。报价策略更新为 `/160`，新增绑定超时保留候选回归，功能测试待统一执行。 [共享候选绑定](dex-router/crates/quote-api/src/candidate_costs.rs) · [独立验证入口](dex-router/crates/quote-api/src/quote_verification.rs)
+
 - EVM 历史回补只在归档证明不兼容、结算锚点变化或独立验证得出明确冲突时标记重新取证。临时见证不可用和本地事实读取错误保留可重试的归档。明确的换新决定可与 RPC 冷却同时保存。新增见证恢复后复用原归档、旧证明需要换新和冷却持久化回归，功能测试待统一执行。 [证据复算](chain-parser-go/internal/chain/evm/history_facts.go) · [重试调度](chain-parser-go/internal/service/history_runtime.go)
 
 - EVM 历史回补的辅助区块头在读取和提交时，均核对已提交的同高度事实及相邻父子块。父哈希或时间不连续时拒绝该证明；本地事实读取错误也会中断验证。辅助高度的缓存只保留已提交事实，后续读取可发现新入库的邻块。新增前后边界的回归，功能测试待统一执行。 [历史回补闸门](chain-parser-go/internal/reducer/history_queue.go)

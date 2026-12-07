@@ -1196,6 +1196,12 @@ impl SharedComparisonResult {
     }
 }
 
+#[derive(Default)]
+pub(super) struct GrossSharedSearch {
+    pub(super) candidate_limit_hit: bool,
+    pub(super) deadline_hit: bool,
+}
+
 pub(super) fn rank_gross_shared_executions(
     config: &ConfigSnapshot,
     backend: &LocalSimulation,
@@ -1203,7 +1209,8 @@ pub(super) fn rank_gross_shared_executions(
     deadline: Instant,
     limit: usize,
     eligible: impl Fn(&str) -> bool,
-) -> Result<SharedComparisonResult> {
+    mut retain: impl FnMut(PreferredShared) -> bool,
+) -> Result<GrossSharedSearch> {
     let quote = selected.response();
     let exact_out = matches!(selected, Selection::ExactOut(_));
     let ordered = match selected {
@@ -1212,10 +1219,11 @@ pub(super) fn rank_gross_shared_executions(
     };
     let ordered_score = SharedObjective::new(ordered.0.clone(), ordered.1.clone(), &Amount::zero(), exact_out);
     let flows = shared_fee_order(&quote["quality"], exact_out, |flow| !backend.has_op_source() && backend.supports_shared_scope(selected, flow))?;
-    let mut result = SharedComparisonResult::default();
+    let mut result = GrossSharedSearch::default();
+    let mut retained = 0;
     for candidate in flows.into_iter().filter(|candidate| candidate.supported) {
         if Instant::now() >= deadline {
-            result.refinement_deadline_hit = true;
+            result.deadline_hit = true;
             break;
         }
         let evidence = candidate.evidence;
@@ -1231,17 +1239,18 @@ pub(super) fn rank_gross_shared_executions(
             Err(error) => return Err(error),
         };
         if Instant::now() >= deadline {
-            result.refinement_deadline_hit = true;
+            result.deadline_hit = true;
             break;
         }
         if binding.input != candidate.optimistic.input || binding.output != candidate.optimistic.output {
             return Err(bad());
         }
         let score = candidate.optimistic;
-        let rank = result.rank(&score, exact_out);
         // The zero-fee amounts are the ranking basis, so the remaining
-        // candidates cannot beat a full shortlist in this order.
-        if rank >= limit {
+        // candidates cannot beat a full shortlist in this order. Deliver
+        // each bound result before starting the next binding.
+        if retained >= limit {
+            result.candidate_limit_hit = true;
             break;
         }
         let outranks_ordered = score.compare(&ordered_score, exact_out).is_gt();
@@ -1254,9 +1263,53 @@ pub(super) fn rank_gross_shared_executions(
             "scope":SHARED_GROSS_SCOPE, "steps":evidence["candidate"]["steps"],
         });
         choice["selectionHash"] = xone_domain::hash(&choice)?.into();
-        result.retain(rank, limit, PreferredShared { score, outranks_ordered, choice, execution: Value::Null });
+        if Instant::now() >= deadline {
+            result.deadline_hit = true;
+            break;
+        }
+        if !retain(PreferredShared { score, outranks_ordered, choice, execution: Value::Null }) {
+            break;
+        }
+        retained += 1;
     }
     Ok(result)
+}
+
+pub(super) async fn collect_gross_shared_executions(
+    mut search: tokio::task::JoinHandle<Result<GrossSharedSearch>>,
+    completed: std::sync::mpsc::Receiver<PreferredShared>,
+    cutoff: Instant,
+) -> Result<(Vec<PreferredShared>, GrossSharedSearch)> {
+    let status = match tokio::time::timeout_at(cutoff.into(), &mut search).await {
+        Ok(result) => result.map_err(|_| err("COMPUTE_TASK_FAILED"))??,
+        Err(_) => {
+            search.abort();
+            GrossSharedSearch { deadline_hit: true, ..Default::default() }
+        }
+    };
+    Ok((completed.try_iter().collect(), status))
+}
+
+#[tokio::test]
+async fn slow_gross_binding_keeps_the_completed_verification_shortlist() {
+    let (sender, completed) = std::sync::mpsc::sync_channel(2);
+    for (id, output) in [("highest", "120"), ("next", "110")] {
+        assert!(sender.try_send(PreferredShared {
+            score: SharedObjective::new("100".parse().unwrap(), output.parse().unwrap(), &Amount::zero(), false),
+            outranks_ordered: true,
+            choice: json!({"candidateHash": id}),
+            execution: Value::Null,
+        }).is_ok());
+    }
+    let slow_binding = tokio::spawn(std::future::pending::<Result<GrossSharedSearch>>());
+    let (ranked, status) = collect_gross_shared_executions(slow_binding, completed, Instant::now())
+        .await.unwrap();
+    assert!(status.deadline_hit);
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked[0].candidate_hash(), "highest");
+    assert_eq!(ranked[1].candidate_hash(), "next");
+    assert!(matches!(sender.try_send(ranked.into_iter().next().unwrap()),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_))));
 }
 
 pub(super) async fn disclose_shared_comparisons(
