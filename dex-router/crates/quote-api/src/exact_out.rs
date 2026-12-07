@@ -105,21 +105,14 @@ impl ExactOutRequest {
         {
             return Err(err("INVALID_REQUEST"));
         }
-        let funded =
-            estimate::validate_addresses(&self.caller, &self.recipient, &self.verification)?;
         if self.chain_key.starts_with("solana:")
             && (self.buy_amount.0.bits() > 64 || self.max_sell_amount.0.bits() > 64)
         {
             return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
         }
-        if funded
-            && self.chain_key.starts_with("solana:")
-            && [&self.caller, &self.recipient]
-                .into_iter()
-                .any(|a| xone_domain::raydium::validate_pubkey(a).is_err())
-        {
-            return Err(err("INVALID_REQUEST"));
-        }
+        let funded = estimate::validate_addresses(
+            &self.chain_key, &self.caller, &self.recipient, &self.verification,
+        )?;
         for address in [&self.sell_token, &self.buy_token] {
             plan::validate_chain_address(&self.chain_key, address)?;
         }

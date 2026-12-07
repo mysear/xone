@@ -7,6 +7,7 @@ use xone_optimizer::{
 use xone_routing::{Budget, SearchControl, SearchExecution};
 
 pub(super) fn validate_addresses(
+    chain_key: &str,
     caller: &str,
     recipient: &str,
     verification: &str,
@@ -17,6 +18,12 @@ pub(super) fn validate_addresses(
     }
     if !funded && verification == "VERIFIED" {
         return Err(err("QUOTE_ADDRESSES_REQUIRED"));
+    }
+    if funded && chain_key.starts_with("solana:") {
+        xone_execution_plan::solana_unsigned::validate_payer(caller)
+            .map_err(|_| err("INVALID_REQUEST"))?;
+        xone_domain::raydium::validate_pubkey(recipient)
+            .map_err(|_| err("INVALID_REQUEST"))?;
     }
     Ok(funded)
 }

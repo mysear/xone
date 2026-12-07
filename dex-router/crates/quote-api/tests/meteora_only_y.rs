@@ -68,7 +68,7 @@ fn request(s: &Snapshot, step: &Value) -> Value {
     } else {
         (&p.token1, &p.token0)
     };
-    json!({"chainKey":p.chain_key,"kind":"EXACT_IN","sellToken":a,"buyToken":b,"sellAmount":step["specified_amount"],"caller":"6JdEP7ezaY73fdFvpsTFhtPnvNEBe2UP6r47gMajzs2n","recipient":"HBjwLMmNpKkXR2w2qoyG6TUXeFC4r6DREQs1n3bYLj3S","slippageBps":50,"verification":"FAST"})
+    json!({"chainKey":p.chain_key,"kind":"EXACT_IN","sellToken":a,"buyToken":b,"sellAmount":step["specified_amount"],"caller":"9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso","recipient":"HBjwLMmNpKkXR2w2qoyG6TUXeFC4r6DREQs1n3bYLj3S","slippageBps":50,"verification":"FAST"})
 }
 #[tokio::test]
 async fn only_y_exact_input_and_output_http_use_the_declared_fee_policy() {

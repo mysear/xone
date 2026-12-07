@@ -123,6 +123,11 @@ async fn meteora_exact_output_rejects_budget_width_funding_wrong_chain_and_stale
     let req = request(&s, &f["cases"][8]["steps"][0]);
     let (code, q) = call(&api, "/v1/quote-exact-out", req.clone()).await;
     assert_eq!(code, StatusCode::OK, "{q}");
+    let mut off_curve = req.clone();
+    off_curve["caller"] = "6JdEP7ezaY73fdFvpsTFhtPnvNEBe2UP6r47gMajzs2n".into();
+    let (code, response) = call(&api, "/v1/quote-exact-out", off_curve).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["error"], "INVALID_REQUEST");
     for (key, value) in [
         ("maxSellAmount", "1"),
         ("maxSellAmount", "18446744073709551616"),

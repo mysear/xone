@@ -51,6 +51,17 @@ fn sv(n: usize, out: &mut Vec<u8>) -> Result<()> {
 pub fn compile_message(payer: &str, blockhash: &str, ix: &SolanaInstruction) -> Result<Vec<u8>> {
     compile_message_many(payer, blockhash, std::slice::from_ref(ix))
 }
+
+pub fn validate_payer(payer: &str) -> Result<()> {
+    if curve25519_dalek::edwards::CompressedEdwardsY(pubkey(payer)?)
+        .decompress()
+        .is_none()
+    {
+        return Err(err("SOLANA_UNSIGNED_SIGNER_OFF_CURVE"));
+    }
+    Ok(())
+}
+
 pub fn compile_message_many(
     payer: &str,
     blockhash: &str,
@@ -59,12 +70,7 @@ pub fn compile_message_many(
     if instructions.is_empty() || instructions.len() > MAX_INSTRUCTIONS {
         return Err(bad());
     }
-    if curve25519_dalek::edwards::CompressedEdwardsY(pubkey(payer)?)
-        .decompress()
-        .is_none()
-    {
-        return Err(err("SOLANA_UNSIGNED_SIGNER_OFF_CURVE"));
-    }
+    validate_payer(payer)?;
     let mut flags = BTreeMap::<String, (bool, bool)>::from([(payer.to_string(), (true, true))]);
     for ix in instructions {
         flags.entry(ix.program_id.clone()).or_default();

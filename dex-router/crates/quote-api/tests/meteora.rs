@@ -68,7 +68,7 @@ fn request(s: &Snapshot, step: &Value) -> Value {
     } else {
         (&p.token1, &p.token0)
     };
-    json!({"chainKey":p.chain_key,"kind":"EXACT_IN","sellToken":a,"buyToken":b,"sellAmount":step["input"],"caller":"6JdEP7ezaY73fdFvpsTFhtPnvNEBe2UP6r47gMajzs2n","recipient":"HBjwLMmNpKkXR2w2qoyG6TUXeFC4r6DREQs1n3bYLj3S","slippageBps":50,"verification":"FAST"})
+    json!({"chainKey":p.chain_key,"kind":"EXACT_IN","sellToken":a,"buyToken":b,"sellAmount":step["input"],"caller":"9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso","recipient":"HBjwLMmNpKkXR2w2qoyG6TUXeFC4r6DREQs1n3bYLj3S","slippageBps":50,"verification":"FAST"})
 }
 #[tokio::test]
 async fn http_quote_amounts_plans_and_source_scope_match_original_meteora_banks() {
@@ -123,6 +123,11 @@ async fn pool_funding_and_reorg_cache_invalidation_fail_closed() {
     let req = request(&s, &f["cases"][3]["steps"][0]);
     let (code, q) = call(&api, "/v1/quote", req.clone()).await;
     assert_eq!(code, StatusCode::OK, "{q}");
+    let mut off_curve = req.clone();
+    off_curve["caller"] = "6JdEP7ezaY73fdFvpsTFhtPnvNEBe2UP6r47gMajzs2n".into();
+    let (code, response) = call(&api, "/v1/quote", off_curve).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["error"], "INVALID_REQUEST");
     let mut invalid = req.clone();
     invalid["recipient"] = s.pools[0].pool_id.clone().into();
     let (code, _) = call(&api, "/v1/quote", invalid).await;

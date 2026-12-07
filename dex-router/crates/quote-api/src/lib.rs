@@ -116,7 +116,9 @@ impl QuoteRequest {
         if !["FAST", "VERIFIED"].contains(&self.verification.as_str()) {
             return Err(err("VERIFICATION_UNSUPPORTED"));
         }
-        estimate::validate_addresses(&self.caller, &self.recipient, &self.verification)?;
+        estimate::validate_addresses(
+            &self.chain_key, &self.caller, &self.recipient, &self.verification,
+        )?;
         check_quote_sources(self.constraints.as_ref())
     }
 }
@@ -3175,7 +3177,10 @@ fn admit_quote_plan<T>(plan: Result<T>) -> Result<Option<T>> {
         Ok(plan) => Ok(Some(plan)),
         Err(error) if matches!(
             error.0.as_str(),
-            "V4_SINGLE_AMOUNT_RANGE" | "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"
+            "V4_SINGLE_AMOUNT_RANGE"
+                | "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"
+                | "EXACT_IN_SOLANA_AMOUNT_WIDTH"
+                | "EXACT_OUT_SOLANA_AMOUNT_WIDTH"
         ) => Ok(None),
         Err(error) => Err(error),
     }
@@ -3183,7 +3188,12 @@ fn admit_quote_plan<T>(plan: Result<T>) -> Result<Option<T>> {
 
 #[test]
 fn quote_admission_filters_plan_specific_errors_and_propagates_invariant_failures() {
-    for code in ["V4_SINGLE_AMOUNT_RANGE", "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"] {
+    for code in [
+        "V4_SINGLE_AMOUNT_RANGE",
+        "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS",
+        "EXACT_IN_SOLANA_AMOUNT_WIDTH",
+        "EXACT_OUT_SOLANA_AMOUNT_WIDTH",
+    ] {
         assert!(admit_quote_plan::<()>(Err(err(code))).unwrap().is_none());
     }
     assert_eq!(
