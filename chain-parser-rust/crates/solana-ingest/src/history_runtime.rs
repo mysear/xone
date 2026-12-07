@@ -1520,6 +1520,45 @@ impl HistorySource {
     }
 }
 
+fn assign_ready_history_source<'a>(
+    sources: &mut [(&'a str, usize)],
+    preferred: Option<&str>,
+    deferred: Option<&str>,
+) -> Option<&'a str> {
+    let (source, assigned) = sources
+        .iter_mut()
+        .min_by_key(|(source, assigned)| {
+            (
+                Some(*source) == deferred,
+                *assigned,
+                Some(*source) != preferred,
+            )
+        })?;
+    *assigned += 1;
+    Some(*source)
+}
+
+#[test]
+fn replay_affinity_does_not_concentrate_parallel_pages_on_one_source() {
+    let mut ready = [("primary", 0), ("backup", 0)];
+    assert_eq!(
+        assign_ready_history_source(&mut ready, Some("primary"), None),
+        Some("primary")
+    );
+    assert_eq!(
+        assign_ready_history_source(&mut ready, Some("primary"), None),
+        Some("backup")
+    );
+    assert_eq!(
+        assign_ready_history_source(&mut ready, Some("primary"), Some("primary")),
+        Some("backup")
+    );
+    assert_eq!(
+        assign_ready_history_source(&mut ready, Some("backup"), None),
+        Some("primary")
+    );
+}
+
 fn history_attempt_deadline(
     deadline: tokio::time::Instant,
     sources: &[&HistorySource],
@@ -4402,12 +4441,11 @@ impl HistoryRuntime {
             return Ok((0, false));
         };
         let now = tokio::time::Instant::now();
-        let sources = self
+        let mut ready_sources = self
             .source_order(key, first.last_rpc_source_fingerprint.as_deref(), None)
             .filter(|source| !source.cooling(now))
-            .map(|source| source.fingerprint.as_str())
+            .map(|source| (source.fingerprint.as_str(), 0))
             .collect::<Vec<_>>();
-        let mut unassigned = sources.clone();
         // Single-page windows leave their page for the next turn, where its
         // upload can overlap the next history read. A partial batch from a
         // wider window can use the current turn's spare archive capacity.
@@ -4417,20 +4455,11 @@ impl HistoryRuntime {
         let heads = heads.as_ref();
         let reads = claims.into_iter().map(|claim| {
             let slot = slots.split(1).expect("one permit per admitted history page");
-            if unassigned.is_empty() {
-                unassigned.clone_from(&sources);
-            }
-            let preferred = if unassigned.is_empty() {
-                None
-            } else {
-                let deferred = claim.deferred_rpc_source_fingerprint.as_deref();
-                let retained = claim.preferred_rpc_source_fingerprint.as_deref();
-                let index = unassigned
-                    .iter()
-                    .position(|source| Some(*source) == retained)
-                    .or_else(|| unassigned.iter().position(|source| Some(*source) != deferred));
-                Some(unassigned.remove(index.unwrap_or(0)))
-            };
+            let preferred = assign_ready_history_source(
+                &mut ready_sources,
+                claim.preferred_rpc_source_fingerprint.as_deref(),
+                claim.deferred_rpc_source_fingerprint.as_deref(),
+            );
             async move {
                 let outcome = self
                     .fetch_claim(
@@ -4520,15 +4549,10 @@ impl HistoryRuntime {
             return Err(err("HISTORY_STALE_CLAIM"));
         }
         let deadline = source_started + self.rpc_read_timeout.min(lease_remaining);
-        let preferred = claim
-            .preferred_rpc_source_fingerprint
-            .as_deref()
-            .filter(|source| {
-                self.sources[key]
-                    .iter()
-                    .any(|entry| entry.fingerprint == *source)
-            })
-            .or(preferred)
+        // The batch's ready-source assignment already used affinity as a
+        // tie-breaker. Reapplying affinity here would undo the distribution.
+        let preferred = preferred
+            .or(claim.preferred_rpc_source_fingerprint.as_deref())
             .or(claim.last_rpc_source_fingerprint.as_deref());
         let outcome = tokio::select! {
             biased;

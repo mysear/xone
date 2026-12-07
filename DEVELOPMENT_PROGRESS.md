@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 同批历史页先遵守首个未读槽位的来源延后规则，再按已分配的页数平衡可用 RPC。继承的首选来源仅用于负载相同时的选择，实际发起读取时保留该分配。回退沿用原页期限与字节预算。 [历史页来源分配](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
+
+- ExactIn 与 ExactOut 在取得可用整量报价后，为改善价格排序而执行的分片探测共用更小的遍历上限，其余工作供后续整量候选使用。分片探测触顶会披露遍历截断，保留已验证的整量报价。报价策略版本更新为 `/85`。 [候选遍历预算](dex-router/crates/routing/src/lib.rs)
+
 - EVM 旧重组提交缺少事实批次和独立的替换分支记录时，目录工作线程可用留存的撤销快照与旧分支日志，在配置的重组窗口内找到共同祖先并恢复替换区块顺序。若留存证据不足，保留覆盖缺口。 [旧重组恢复](chain-parser-go/internal/service/runtime_sources_discovery.go)
 
 - ExactIn 和 ExactOut 的共享池顺序探测和多路拆单种子共用一半剩余遍历额度。探测中断的组合可用正式有序分配的额度重放，已完整验证的结果继续参与比较。搜索策略公开该额度规则，版本更新为 `/84`。 [拆单配额](dex-router/crates/optimizer/src/lib.rs) · [报价策略](dex-router/crates/quote-api/src/state_policy.rs)

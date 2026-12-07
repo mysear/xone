@@ -218,8 +218,9 @@ keeps its original primary-endpoint fingerprint. Within that dataset, the
 last endpoint to commit a page is preferred after restart if still configured.
 Status exposes its fingerprint as `last_rpc_source_fingerprint`.
 
-With multiple leased pages, initial attempts cycle through the ready URLs,
-starting with the normal preference for the earliest page.
+With multiple leased pages, initial attempts favor ready URLs with the fewest
+assigned pages. The retained source breaks a tie. A source deferred for the
+first unread slot is used after the other ready URLs.
 Each page can still retry on another endpoint within its own deadline and
 decoded-response budget. The later result still commits after the earlier
 attempt settles, with adjacent finalized block links checked at commit.

@@ -1110,7 +1110,7 @@ fn search_candidates(
         )
     });
     result.map(|mut result| {
-        result.traversal_limit_hit = traversal.is_some_and(|phase| phase.exhausted);
+        result.traversal_limit_hit |= traversal.is_some_and(|phase| phase.exhausted);
         result.traversal = traversal;
         result.budget_exhausted |= result.traversal_limit_hit;
         result
@@ -1216,6 +1216,7 @@ fn search_candidates_inner(
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut pool_limit_hit = false;
     let mut full_quote_over_input_limit = false;
+    let mut split_rate_budget = crate::SplitRateProbeBudget::default();
     let mut hop_group = 0;
     let mut continuation_counts = BTreeMap::new();
     'search: while let Some((token, edges, tokens, requires_native_pair)) = queue.pop_front() {
@@ -1374,7 +1375,13 @@ fn search_candidates_inner(
                             break;
                         }
                         evaluations += 1;
-                        let partial = match probe_path(&next_edges, target) {
+                        let quote = || probe_path(&next_edges, target);
+                        let result = if full_is_usable {
+                            split_rate_budget.probe(quote)
+                        } else {
+                            quote()
+                        };
+                        let partial = match result {
                             Ok(quote) => quote,
                             Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => break,
                             Err(_) => continue,
@@ -1733,7 +1740,7 @@ fn search_candidates_inner(
         candidate_limit_dropped,
         search_work_limit_hit,
         pool_limit_hit,
-        traversal_limit_hit: false,
+        traversal_limit_hit: split_rate_budget.limited,
         traversal: None,
         candidates,
         excluded_pools: excluded,

@@ -1554,7 +1554,59 @@ pub fn search_with_refinement_cutoff_and_exclusions(
 
 // The protocol math enforces the phase ceiling. Search can still consider
 // paths that need no tick or bin traversal under its own expansion budget.
-pub const CANDIDATE_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_ALLOW_ZERO_TRAVERSAL_PATHS_V2";
+pub const CANDIDATE_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_WITH_OPTIONAL_SPLIT_PROBE_CAP_V3";
+
+#[derive(Default)]
+struct SplitRateProbeBudget {
+    ceiling: Option<u64>,
+    limited: bool,
+}
+
+impl SplitRateProbeBudget {
+    fn probe<T>(&mut self, quote: impl FnOnce() -> Result<T>) -> Result<T> {
+        use xone_protocol_math::work_budget::{traversal_usage, with_traversal_phase};
+
+        let Some(usage) = traversal_usage() else {
+            return quote();
+        };
+        // Once an amount is already verified, reserve work for full quotes
+        // on other paths. Optional probes share this ceiling across the search.
+        let ceiling = *self.ceiling.get_or_insert_with(|| {
+            usage.consumed + usage.limit.saturating_sub(usage.consumed) / 2
+        });
+        let (result, phase) = with_traversal_phase(ceiling.saturating_sub(usage.consumed), quote);
+        self.limited |= phase.is_some_and(|usage| usage.exhausted);
+        result
+    }
+}
+
+#[test]
+fn optional_split_probes_leave_work_for_unpriced_paths() {
+    use xone_protocol_math::{v3::quote_exact_in, work_budget::with_traversal_budget};
+
+    let pool: Pool =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+    let amount: Amount = "1000".parse().unwrap();
+    let mut rate_budget = SplitRateProbeBudget::default();
+    let (full, usage) = with_traversal_budget(3, || {
+        quote_exact_in(&pool, &amount, false)?;
+        rate_budget.probe(|| quote_exact_in(&pool, &amount, false))?;
+        assert_eq!(
+            rate_budget
+                .probe(|| quote_exact_in(&pool, &amount, false))
+                .err()
+                .unwrap()
+                .0,
+            "TRAVERSAL_BUDGET_EXHAUSTED"
+        );
+        quote_exact_in(&pool, &amount, false)
+    })
+    .unwrap();
+    assert!(full.is_ok());
+    assert!(rate_budget.limited);
+    assert_eq!(usage.consumed, 3);
+    assert!(!usage.exhausted);
+}
 
 fn with_candidate_traversal_limit<T>(
     search: impl FnOnce() -> T,
@@ -1597,7 +1649,7 @@ fn search_candidates(
         )
     });
     result.map(|mut result| {
-        result.traversal_limit_hit = traversal.is_some_and(|phase| phase.exhausted);
+        result.traversal_limit_hit |= traversal.is_some_and(|phase| phase.exhausted);
         result.traversal = traversal;
         result.budget_exhausted |= result.traversal_limit_hit;
         result
@@ -1669,6 +1721,7 @@ fn search_candidates_inner(
     let mut dropped_labels = 0;
     let mut prefix_evaluations = 0;
     let mut prefix_budget_exhausted = false;
+    let mut split_rate_budget = SplitRateProbeBudget::default();
     let mut found = Vec::new();
     let mut expansions = 0;
     let mut exhausted = false;
@@ -1697,8 +1750,12 @@ fn search_candidates_inner(
         sender: funds.sender,
         recipient: funds.sender,
     });
-    let probe_prefix = |edges: &[Edge], evaluations: usize, prefix_evaluations: &mut usize,
-                        has_full_path: bool| -> Result<PrefixScore> {
+    let probe_prefix = |edges: &[Edge],
+                        evaluations: usize,
+                        prefix_evaluations: &mut usize,
+                        has_full_path: bool,
+                        split_rate_budget: &mut SplitRateProbeBudget|
+     -> Result<PrefixScore> {
         let mut score = PrefixScore::default();
         for index in 0..probes.len() {
             // A prefix that cannot carry the whole order is more useful when
@@ -1720,7 +1777,13 @@ fn search_candidates_inner(
                 break;
             }
             *prefix_evaluations += 1;
-            let output = match probe_path(edges, amount, prefix_funds) {
+            let quote = || probe_path(edges, amount, prefix_funds);
+            let result = if score.full_order_output.is_some() {
+                split_rate_budget.probe(quote)
+            } else {
+                quote()
+            };
+            let output = match result {
                 Ok(output) => output,
                 Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
                     score.limited = true;
@@ -1845,7 +1908,13 @@ fn search_candidates_inner(
                             break;
                         }
                         evaluations += 1;
-                        match probe_path(&next, amount, funds) {
+                        let quote = || probe_path(&next, amount, funds);
+                        let result = if candidate.is_some() {
+                            split_rate_budget.probe(quote)
+                        } else {
+                            quote()
+                        };
+                        match result {
                             Ok(out) => {
                                 has_full_path |= amount == input;
                                 if rate.as_ref().is_none_or(|(output, input)| {
@@ -1993,7 +2062,10 @@ fn search_candidates_inner(
                     }
                 } else if next.len() < budget.max_hops {
                     let score = if execution.max_pools_per_hop.is_some() {
-                        let score = match probe_prefix(&next, evaluations, &mut prefix_evaluations, has_full_path) {
+                        let score = match probe_prefix(
+                            &next, evaluations, &mut prefix_evaluations, has_full_path,
+                            &mut split_rate_budget,
+                        ) {
                             Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => {
                                 refinement_deadline_hit = true;
                                 break 'search;
@@ -2045,7 +2117,13 @@ fn search_candidates_inner(
                 let mut scored = Vec::with_capacity(labels.len());
                 for mut prefix in labels {
                     let score = match prefix.score.take().map(Ok).unwrap_or_else(|| {
-                        probe_prefix(&prefix.edges, evaluations, &mut prefix_evaluations, has_full_path)
+                        probe_prefix(
+                            &prefix.edges,
+                            evaluations,
+                            &mut prefix_evaluations,
+                            has_full_path,
+                            &mut split_rate_budget,
+                        )
                     }) {
                         Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => {
                             refinement_deadline_hit = true;
@@ -2222,7 +2300,7 @@ fn search_candidates_inner(
         candidate_limit_dropped,
         search_work_limit_hit,
         pool_limit_hit,
-        traversal_limit_hit: false,
+        traversal_limit_hit: split_rate_budget.limited,
         traversal: None,
         candidates: found.into_iter().map(|p| p.0).collect(),
         budget_exhausted: exhausted
