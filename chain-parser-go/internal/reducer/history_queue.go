@@ -1446,8 +1446,22 @@ func (q *HistoryQueue) Candidates(ctx context.Context, n uint64) ([]HistoryCandi
 	if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
 		return nil, ErrHistoryRevision
 	}
-	if head := q.store.durable.Block; head.ChainKey != "" && n > head.Number {
-		return nil, pebble.ErrNotFound
+	if head := q.store.durable.Block; head.ChainKey != "" {
+		if n > head.Number {
+			return nil, pebble.ErrNotFound
+		}
+		if head.Number-n <= 1 {
+			var facts historyBlockHeader
+			if e = q.readLocked(historyFactKey(d.DatasetID, d.Revision, n), &facts); e != nil {
+				return nil, e
+			}
+			if len(facts.Blocks) != 1 || facts.Blocks[0].Block.Number != n {
+				return nil, ErrHistoryState
+			}
+			if e = checkHistoryAnchor(facts.Blocks[0].Block, head); e != nil {
+				return nil, errors.Join(ErrHistoryRevision, e)
+			}
+		}
 	}
 	e = q.readLocked(historyCandidateKey(d.DatasetID, d.Revision, n), &out)
 	return out, e
