@@ -229,6 +229,11 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			if s.AmountUnit != "" && (s.AmountUnit != BentoBoxShareAmountUnit || !trident) {
 				return errors.New("FACT_AMOUNT_UNIT")
 			}
+			if s.AmountUnit == BentoBoxShareAmountUnit &&
+				!(s.Amount1In == "0" && s.Amount0Out == "0") &&
+				!(s.Amount0In == "0" && s.Amount1Out == "0") {
+				return errors.New("FACT_TRIDENT_SWAP_DIRECTION")
+			}
 			for _, amount := range []Amount{s.Amount0In, s.Amount1In, s.Amount0Out, s.Amount1Out} {
 				if _, e := ParseAmount(string(amount)); e != nil {
 					return e

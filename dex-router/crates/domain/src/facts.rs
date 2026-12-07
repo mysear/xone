@@ -396,6 +396,12 @@ impl FactBatch {
                 {
                     return Err(err("FACT_AMOUNT_UNIT"));
                 }
+                if s.amount_unit == "bentobox-share"
+                    && !(s.amount1_in == Amount::zero() && s.amount0_out == Amount::zero())
+                    && !(s.amount0_in == Amount::zero() && s.amount1_out == Amount::zero())
+                {
+                    return Err(err("FACT_TRIDENT_SWAP_DIRECTION"));
+                }
                 for amount in [&s.amount0_in, &s.amount1_in, &s.amount0_out, &s.amount1_out] {
                     amount.to_be_bytes()?;
                 }
