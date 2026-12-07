@@ -16,13 +16,18 @@ import (
 // the configured swap decoder and pool scope.
 // The outer deadline includes all receipts, witnesses and the final anchor read.
 func (a *Adapter) ReadFacts(ctx context.Context, tag string) (domain.FactBatch, error) {
-	facts, _, err := a.ReadFactsAndCatalog(ctx, tag)
+	// Native evidence commits both the facts and the factory projection.
+	facts, _, err := a.readHistoryBlock(ctx, tag, a.Chain.BlockIntegrity == ChainNativeCommitmentsV2)
 	return facts, err
 }
 
 // ReadFactsAndCatalog also returns creation-event hints from configured factory
 // deployments. These are history candidates, not admitted current pool states.
 func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.FactBatch, []ingest.FactoryCandidate, error) {
+	return a.readHistoryBlock(ctx, tag, true)
+}
+
+func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatalog bool) (domain.FactBatch, []ingest.FactoryCandidate, error) {
 	var empty domain.FactBatch
 	if _, e := canonicalIndex(tag); e != nil {
 		return empty, nil, errors.New("HISTORY_EXPLICIT_HEIGHT_REQUIRED")
@@ -67,9 +72,12 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	if e = batch.Validate("BLOCK_COMMIT", ref); e != nil {
 		return empty, nil, e
 	}
-	candidates, e := a.historyCandidates(ctx, ref, receipts)
-	if e != nil {
-		return empty, nil, e
+	var candidates []ingest.FactoryCandidate
+	if includeCatalog {
+		candidates, e = a.historyCandidates(ctx, ref, receipts)
+		if e != nil {
+			return empty, nil, e
+		}
 	}
 	after, e := a.recheckBlock(ctx, b)
 	if e != nil {
