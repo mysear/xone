@@ -163,7 +163,13 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 		}
 	}
 	sortHistoryCandidates(out)
-	return out, nil
+	for i := 1; i < len(out); i++ {
+		if out[i].LogIndex == out[i-1].LogIndex ||
+			out[i].TransactionIndex < out[i-1].TransactionIndex {
+			return nil, errors.New("HISTORY_CATALOG_EVENT_POSITION")
+		}
+	}
+	return out, ctx.Err()
 }
 
 func sortHistoryCandidates(candidates []ingest.FactoryCandidate) {
