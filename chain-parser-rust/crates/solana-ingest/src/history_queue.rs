@@ -1377,6 +1377,11 @@ impl HistoryQueue {
         Ok(Some(self.backlog_for(&state)))
     }
 
+    fn matches_registered_source(&self, dataset: &HistoryDataset) -> bool {
+        dataset.genesis_hash == self.registration.genesis_hash
+            && dataset.source_fingerprint == self.registration.source_fingerprint
+    }
+
     fn backlog_for(&self, state: &State) -> HistoryBacklog {
         let pending: Vec<_> = state.jobs.values().filter_map(|job| job.next.map(|next| (next, job.to))).collect();
         let gap_count = pending.len();
@@ -1409,7 +1414,11 @@ impl HistoryQueue {
         }
         HistoryBacklog {
             epoch: state.epoch.clone(),
-            repair_active: self.registration.enabled && state.enabled && !state.paused && !state.revoked
+            repair_active: self.registration.enabled
+                && state.enabled
+                && !state.paused
+                && !state.revoked
+                && self.matches_registered_source(&state.dataset)
                 && !state.quota_blocked(&self.registration.limits),
             jobs: state.jobs.len(),
             job_limit: self.registration.limits.max_jobs,
@@ -1518,9 +1527,7 @@ impl HistoryQueue {
         if !state.paused || state.revoked {
             return Err(err("HISTORY_RESTORE_REQUIRES_PAUSED"));
         }
-        if state.dataset.genesis_hash != self.registration.genesis_hash
-            || state.dataset.source_fingerprint != self.registration.source_fingerprint
-        {
+        if !self.matches_registered_source(&state.dataset) {
             return Err(err("HISTORY_DATASET_CHANGED"));
         }
         Ok(RestoreTarget {
@@ -2002,9 +2009,7 @@ impl HistoryQueue {
         if !self.registration.enabled || !s.enabled || s.paused || s.revoked {
             return Ok(Vec::new());
         }
-        if s.dataset.genesis_hash != self.registration.genesis_hash
-            || s.dataset.source_fingerprint != self.registration.source_fingerprint
-        {
+        if !self.matches_registered_source(&s.dataset) {
             return Err(err("HISTORY_DATASET_CHANGED"));
         }
         let limits = &self.registration.limits;
