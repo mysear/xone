@@ -3944,12 +3944,20 @@ impl HistoryRuntime {
                 for (slot, height) in heights {
                     if let Some((older_slot, older_height)) = prior {
                         let distance = height.checked_sub(older_height);
-                        let max_distance = if anchors[&slot].parent == Some(older_slot) {
-                            1
+                        let parent = if slot == current {
+                            Some(opening.0)
                         } else {
-                            slot - older_slot
+                            anchors[&slot].parent
                         };
-                        if !distance.is_some_and(|count| (1..=max_distance).contains(&count)) {
+                        let possible = match parent {
+                            Some(parent) if parent < older_slot => {
+                                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                            }
+                            Some(parent) if parent == older_slot => 1..=1,
+                            Some(parent) => 2..=parent - older_slot + 1,
+                            None => 1..=slot - older_slot,
+                        };
+                        if !distance.is_some_and(|count| possible.contains(&count)) {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                         }
                     }
