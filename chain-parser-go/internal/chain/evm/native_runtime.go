@@ -362,6 +362,9 @@ func (reader *nativeProofReader) recheckSettlingHeader(headers []json.RawMessage
 	if err != nil {
 		return err
 	}
+	if err = checkBlockReference(reader.ctx, reader.chainKey, actual.Block); err != nil {
+		return err
+	}
 	if !sameReceiptAnchor(expected.Block, actual.Block) {
 		return errors.New("SAE_SETTLING_ANCHOR_CHANGED")
 	}

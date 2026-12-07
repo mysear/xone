@@ -611,13 +611,19 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	var reader interface {
 		Header(context.Context, string) (domain.BlockRef, error)
 	} = a
-	if ch.OPOrigin != nil {
+	settlement := ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && tag == "finalized"
+	var avalancheHead *avalancheHeadReader
+	if settlement {
+		avalancheHead = &avalancheHeadReader{adapter: a}
+		reader = avalancheHead
+	} else if ch.OPOrigin != nil {
 		reader = evm.OPCurrentHeaderReader{Adapter: a, Current: current.Reference.Block}
 	}
 	head, e := s.readObservedHeader(ctx, ch, reader, tag)
 	if e != nil {
 		return e
 	}
+	stateCtx := avalancheHead.withSuccessors(ctx)
 	if beaconView != nil {
 		if err := beaconView.check(head); err != nil {
 			return err
@@ -684,7 +690,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 				if err = s.ensureRuntimeCatalogAnchor(ctx, ch, ref); err != nil {
 					return err
 				}
-				return s.reanchorScopeAt(ctx, ch, false, nil, &head)
+				return s.reanchorScopeAt(stateCtx, ch, false, nil, &head)
 			}
 		}
 		// Revoke the old scope before admitting a new baseline. Reanchor
@@ -692,7 +698,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if e := s.revokeScope(ctx, ch, current); e != nil {
 			return e
 		}
-		return s.reanchorScopeAt(ctx, ch, false, nil, &head)
+		return s.reanchorScopeAt(stateCtx, ch, false, nil, &head)
 	}
 	if head.Number > current.Reference.Block.Number && head.Number-current.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
 		return reanchorHead()
@@ -777,8 +783,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	if tailErr != nil {
 		return recoverRead(tailErr)
 	}
-	settlement := ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && tag == "finalized"
-	readCtx := evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+	readCtx := evm.WithBlockReferenceCheck(stateCtx, func(ref domain.BlockRef) error {
 		if ref.ChainKey != ch.Key || ref.Number <= published.Number || ref.Number > head.Number {
 			return nil
 		}

@@ -99,8 +99,14 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	}
 	var head domain.BlockRef
 	var e error
-	if reader, ok := a.(forkHeaderReader); ok {
-		head, e = reader.Header(ctx, ch.Confirmation)
+	headReader, _ := a.(forkHeaderReader)
+	var avalancheHead *avalancheHeadReader
+	if adapter, ok := a.(*evm.Adapter); settlement != nil && ok {
+		avalancheHead = &avalancheHeadReader{adapter: adapter}
+		headReader = avalancheHead
+	}
+	if headReader != nil {
+		head, e = headReader.Header(ctx, ch.Confirmation)
 	} else {
 		head, _, e = a.ReadState(ctx, ch.Confirmation, false)
 	}
@@ -122,6 +128,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e = s.verifyRuntimeAnchor(ctx, ch, head); e != nil {
 		return e
 	}
+	stateCtx := avalancheHead.withSuccessors(ctx)
 	// Only ancestry proved from the confirmed head can select a rollback
 	// point. An individual numeric lookup may still be on the old branch.
 	writer := s.session(ch.Key)
@@ -159,7 +166,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 			if e != nil {
 				return e
 			}
-			matched, err := matchReorgAncestor(ctx, a, settlement, ancestor, pinned)
+			matched, err := matchReorgAncestor(stateCtx, a, settlement, ancestor, pinned)
 			if err != nil {
 				return err
 			}
@@ -229,7 +236,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		return e
 	}
 	factBytes := len(revertedBytes)
-	replacementCtx := evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+	replacementCtx := evm.WithBlockReferenceCheck(stateCtx, func(ref domain.BlockRef) error {
 		if expected, ok := tail[ref.Number]; ok && ref.ChainKey == head.ChainKey && ref != expected {
 			return evm.ErrPinnedBlockMismatch
 		}

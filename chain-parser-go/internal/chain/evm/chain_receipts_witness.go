@@ -76,9 +76,10 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 		*remaining = reader.budget.remaining
 		if err != nil {
 			var witnessErr *NativeWitnessError
-			if errors.Is(err, ErrPinnedBlockMismatch) && errors.As(err, &witnessErr) && witnessErr.Phase == "body" {
-				// A provider that opens on another pinned branch supplies
-				// no witness. Require the same two full proofs from peers.
+			if errors.Is(err, ErrPinnedBlockMismatch) && errors.As(err, &witnessErr) &&
+				(witnessErr.Phase == "body" || witnessErr.Phase == "receipts" && errors.Is(err, errPinnedSAELookaheadMismatch)) {
+				// A provider that first sees another pinned branch cannot
+				// witness it. Closing reads still reject changed anchors.
 				continue
 			}
 			return err

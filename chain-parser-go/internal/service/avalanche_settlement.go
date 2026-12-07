@@ -21,6 +21,41 @@ type settlementReader interface {
 	ReadSettlement(context.Context, uint64, domain.BlockRef) (domain.BlockRef, []domain.Pool, *domain.FactBatch, error)
 }
 
+// One polling or recovery attempt owns this observation. Numeric diagnostic
+// reads leave its finalized successor path untouched.
+type avalancheHeadReader struct {
+	adapter    *evm.Adapter
+	successors map[uint64]domain.BlockRef
+}
+
+func (r *avalancheHeadReader) Header(ctx context.Context, tag string) (domain.BlockRef, error) {
+	if tag != "finalized" {
+		return r.adapter.Header(ctx, tag)
+	}
+	view, err := r.adapter.ReadAvalancheFinalizedView(ctx)
+	if err != nil {
+		return domain.BlockRef{}, err
+	}
+	r.successors = make(map[uint64]domain.BlockRef, len(view.Successors))
+	for _, ref := range view.Successors {
+		r.successors[ref.Number] = ref
+	}
+	return view.Settled, nil
+}
+
+func (r *avalancheHeadReader) withSuccessors(ctx context.Context) context.Context {
+	if r == nil || len(r.successors) == 0 {
+		return ctx
+	}
+	successors := r.successors
+	return evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+		if expected, ok := successors[ref.Number]; ok && ref.ChainKey == expected.ChainKey && ref != expected {
+			return evm.ErrPinnedBlockMismatch
+		}
+		return nil
+	})
+}
+
 func (s *Service) syncAvalancheSettlement(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, adapter *evm.Adapter, selection *RuntimeScopeSelection, tail map[uint64]domain.BlockRef) error {
 	for current.Reference.Block.Number < head.Number {
 		next, err := s.publishAvalancheSettlement(ctx, chain, current, head, adapter, selection, tail)

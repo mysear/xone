@@ -123,13 +123,17 @@ func TestAvalancheFinalizedHeaderReadsSettledReferenceWithoutBody(t *testing.T) 
 	}
 }
 
-func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
-	f := newNormalNativeFixture(t, "avalanche-current")
+func updateRetainedCorethHeader(t *testing.T, f *normalNativeFixture, field string, value any) {
+	t.Helper()
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(f.headers[f.observed], &fields); err != nil {
 		t.Fatal(err)
 	}
-	fields["parentHash"], _ = json.Marshal(common.Hash{1})
+	encodedValue, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields[field] = encodedValue
 	raw, err := json.Marshal(fields)
 	if err != nil {
 		t.Fatal(err)
@@ -147,8 +151,56 @@ func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestAvalanchePinnedSuccessorSkipsAnotherSettlementBranch(t *testing.T) {
+	canonical := newNormalNativeFixture(t, "avalanche-current")
+	canonicalURL := canonical.serve(t).URL
+	observer := &Adapter{Client: rpc.New([]string{canonicalURL}, 5*time.Second, 16<<20), Chain: canonical.chain}
+	view, err := observer.ReadAvalancheFinalizedView(t.Context())
+	if err != nil || len(view.Successors) == 0 || view.Successors[len(view.Successors)-1].ParentHash != view.Settled.Hash {
+		t.Fatalf("unlinked settlement view: %+v, %v", view, err)
+	}
+	for _, tc := range []struct {
+		name         string
+		secondSource bool
+	}{
+		{name: "two-eligible-witnesses", secondSource: true},
+		{name: "one-eligible-witness"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			for _, successor := range view.Successors {
+				ctx = WithPinnedBlockReference(ctx, successor)
+			}
+			other := newNormalNativeFixture(t, "avalanche-current")
+			updateRetainedCorethHeader(t, other, "mixHash", common.Hash{1})
+			urls := []string{other.serve(t).URL, canonicalURL}
+			if tc.secondSource {
+				peer := newNormalNativeFixture(t, "avalanche-current")
+				urls = append(urls, peer.serve(t).URL)
+			}
+			a := &Adapter{Client: rpc.New(urls, 5*time.Second, 16<<20), Chain: canonical.chain}
+			ref, _, facts, err := a.ReadSettlement(ctx, view.Settled.Number, view.Settled)
+			if tc.secondSource {
+				if err != nil || ref != view.Settled || facts == nil || len(facts.Blocks) != 1 || facts.Blocks[0].Block != view.Settled {
+					t.Fatalf("pinned settlement block: %+v, %v", ref, err)
+				}
+			} else if err == nil || err.Error() != "RECEIPT_WITNESS_SOURCE_REQUIRED" {
+				t.Fatalf("expected two eligible witnesses: %+v, %v", ref, err)
+			}
+			if other.fullReads.Load() == 0 || other.receiptReads.Load() != 0 {
+				t.Fatalf("other branch reads full=%d receipts=%d", other.fullReads.Load(), other.receiptReads.Load())
+			}
+		})
+	}
+}
+
+func TestNativeSettledHeadRejectsDisconnectedExecution(t *testing.T) {
+	f := newNormalNativeFixture(t, "avalanche-current")
+	updateRetainedCorethHeader(t, f, "parentHash", common.Hash{1})
 	a := &Adapter{Client: rpc.New([]string{f.serve(t).URL}, 5*time.Second, 16<<20), Chain: f.chain}
-	_, err = a.ReadNativeSettledBlockProof(context.Background(), "latest", nativeProofTestLimits())
+	_, err := a.ReadNativeSettledBlockProof(context.Background(), "latest", nativeProofTestLimits())
 	if err == nil || err.Error() != "NATIVE_HEAD_SETTLEMENT_ANCESTRY" {
 		t.Fatalf("expected disconnected settlement rejection, got %v", err)
 	}

@@ -49,8 +49,9 @@ func (p *nativeHeadProbe) header(tag string) (ChainHeaderCommitment, error) {
 }
 
 type nativeHeadView struct {
-	tip     ChainHeaderCommitment
-	settled RawBlock
+	tip        ChainHeaderCommitment
+	settled    RawBlock
+	successors []domain.BlockRef
 }
 
 // Two verified observations at one height must agree, even when a server
@@ -89,37 +90,44 @@ func (p *nativeHeadProbe) observe(tag string) (nativeHeadView, error) {
 		return view, err
 	}
 	if tip.SettledHeight != nil {
-		settled, err := p.settledAncestor(tip)
+		settled, successors, err := p.settledAncestor(tip)
 		if err != nil {
 			return view, err
 		}
 		view.settled = settled
+		view.successors = successors
 		return view, check(settled)
 	}
 	return view, nil
 }
 
-func (p *nativeHeadProbe) settledAncestor(tip ChainHeaderCommitment) (RawBlock, error) {
+func (p *nativeHeadProbe) settledAncestor(tip ChainHeaderCommitment) (RawBlock, []domain.BlockRef, error) {
 	height, _ := canonicalIndex(tip.Block.Number)
 	target := *tip.SettledHeight
-	if height-target > p.reader.limits.MaxLookahead {
-		return RawBlock{}, errors.New("NATIVE_HEAD_SETTLEMENT_LOOKAHEAD")
+	if target > height || height-target > p.reader.limits.MaxLookahead {
+		return RawBlock{}, nil, errors.New("NATIVE_HEAD_SETTLEMENT_LOOKAHEAD")
 	}
 	child := tip.Block
+	successors := make([]domain.BlockRef, 0, height-target)
 	for height > target {
+		ref, err := blockReference(p.reader.chainKey, child)
+		if err != nil {
+			return RawBlock{}, nil, err
+		}
+		successors = append(successors, ref)
 		height--
 		parent, err := p.header(fmt.Sprintf("0x%x", height))
 		if err != nil {
-			return RawBlock{}, err
+			return RawBlock{}, nil, err
 		}
 		childTime, _ := checkedEVMTimestampMS(child.Timestamp)
 		parentTime, _ := checkedEVMTimestampMS(parent.Block.Timestamp)
 		if child.ParentHash != parent.Block.Hash || parentTime > childTime {
-			return RawBlock{}, errors.New("NATIVE_HEAD_SETTLEMENT_ANCESTRY")
+			return RawBlock{}, nil, errors.New("NATIVE_HEAD_SETTLEMENT_ANCESTRY")
 		}
 		child = parent.Block
 	}
-	return child, nil
+	return child, successors, nil
 }
 
 func (p *nativeHeadProbe) confirm(number, hash string) error {
@@ -206,21 +214,35 @@ func (p *nativeHeadProbe) selectView(r *nativeProofReader, tag string) (nativeHe
 	return view, nil
 }
 
-// A finalized Avalanche poll only needs the settled reference. Settlement
-// staging independently verifies the full execution bodies before publishing.
-func (a *Adapter) avalancheFinalizedHeader(ctx context.Context) (domain.BlockRef, error) {
+// AvalancheFinalizedView retains the bounded header path observed beyond the
+// settled execution block. The finalized descendant commits the settlement.
+type AvalancheFinalizedView struct {
+	Settled    domain.BlockRef
+	Successors []domain.BlockRef
+}
+
+func (a *Adapter) ReadAvalancheFinalizedView(ctx context.Context) (AvalancheFinalizedView, error) {
+	if a.Chain.Key != "evm:43114" || a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
+		return AvalancheFinalizedView{}, errors.New("SAE_SETTLEMENT_SCOPE")
+	}
 	limits, err := NativeRuntimeLimits(a.Chain)
 	if err != nil {
-		return domain.BlockRef{}, err
+		return AvalancheFinalizedView{}, err
 	}
 	probe := newNativeHeadProbe(limits, "finalized", a.OnlineMaxAgeMS)
-	return readNativeProofByProvider(ctx, a, limits, func(reader *nativeProofReader) (domain.BlockRef, error) {
+	return readNativeProofByProvider(ctx, a, limits, func(reader *nativeProofReader) (AvalancheFinalizedView, error) {
 		view, err := probe.selectView(reader, "finalized")
 		if err != nil {
-			return domain.BlockRef{}, err
+			return AvalancheFinalizedView{}, err
 		}
-		return blockReference(a.Chain.Key, view.settled)
+		settled, err := blockReference(a.Chain.Key, view.settled)
+		return AvalancheFinalizedView{Settled: settled, Successors: view.successors}, err
 	})
+}
+
+func (a *Adapter) avalancheFinalizedHeader(ctx context.Context) (domain.BlockRef, error) {
+	view, err := a.ReadAvalancheFinalizedView(ctx)
+	return view.Settled, err
 }
 
 // QuoteHead reads latest and checks the published block at its fixed height.

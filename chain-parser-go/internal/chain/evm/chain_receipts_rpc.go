@@ -635,6 +635,8 @@ func (r *nativeProofReader) readBorReceiptCoverage(block RawBlock, body Executio
 	return r.accountVerifiedCoverage(VerifyBorReceiptCoverage(r.ctx, block, receipts, proof, limits))
 }
 
+var errPinnedSAELookaheadMismatch = errors.New("SAE_PINNED_LOOKAHEAD_MISMATCH")
+
 func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeaderCommitment, targetBody ExecutionReceiptBlock, mode string) (VerifiedReceiptCoverage, error) {
 	var empty VerifiedReceiptCoverage
 	height, _ := canonicalIndex(target.Number)
@@ -658,6 +660,9 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 			return empty, err
 		}
 		if err := checkBlockReference(r.ctx, r.chainKey, next.Block); err != nil {
+			if errors.Is(err, ErrPinnedBlockMismatch) {
+				return empty, errors.Join(errPinnedSAELookaheadMismatch, err)
+			}
 			return empty, err
 		}
 		if next.Block.Number != fmt.Sprintf("0x%x", height+ahead) || !validSAEHeaderLink(previous, next) {

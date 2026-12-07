@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Avalanche 延迟结算保留从已结算执行块到已观测 finalized 头的后继头身份。在线解析、固定基线与短重组的结算读取及末次复核使用同一组身份。配置多个来源时，仍须取得两份完整见证。首次读取落在另一条后继分支的来源不计入见证，已见证的来源若在末次复核改变锚点，继续拒绝发布。新增同执行块、不同后继头的主备回归，功能测试待统一执行。 [结算头读取](chain-parser-go/internal/chain/evm/native_head.go) · [结算见证](chain-parser-go/internal/chain/evm/chain_receipts_witness.go)
+
 - 历史 OP Mainnet 和 Base 的标准 V2 顺序拆单接入签名费用审计。正常构建给出绑定拆单执行器的交易模板与费用预留，签名仿真复核实际交易、池执行次序、逐腿到账、付款人扣款和原生费用。ExactIn、ExactOut 的有序拆单可与单路在同快照比较净额。报价策略更新为 `/136`。授权须在快照中已有，范围为单笔签名的历史本地仿真，功能测试待统一执行。 [签名费用审计](dex-router/crates/simulation/src/worker_op.rs) · [构建与仿真](dex-router/crates/quote-api/src/local_simulation.rs)
 
 - EVM 历史任务在读取前固定领取时的同版本相邻事实、任务基线和当前 owner 锚点。主源返回的目标块若不符合父子哈希或时间边界，在原读取预算内尝试匹配的备用源。原生回执见证和归档规则继续适用，写入时重新核对最新修订与边界。新增历史补洞主备与基线边界回归，功能测试待统一执行。 [历史队列](chain-parser-go/internal/reducer/history_queue.go) · [RPC 读取](chain-parser-go/internal/service/history_runtime_source.go)
