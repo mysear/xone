@@ -489,11 +489,13 @@ impl Solver<'_, '_, '_> {
 
     fn supports_independent_grid(&self) -> bool {
         self.scorer.is_none()
-            && self.paths.len() <= MAX_SPLITS
+            && self.can_split.iter().filter(|&&eligible| eligible).count() <= MAX_SPLITS
             && self.limits.parts <= MAX_INDEPENDENT_GRID_PARTS
             && independent_paths(
                 self.pools,
-                self.paths.iter().map(|path| path.edges.as_slice()),
+                self.paths.iter().zip(&self.can_split).filter_map(|(path, &eligible)| {
+                    eligible.then_some(path.edges.as_slice())
+                }),
             )
     }
 
@@ -518,7 +520,9 @@ impl Solver<'_, '_, '_> {
         let parts = self.limits.parts;
         let boundaries = &self.boundaries;
         let width = parts + 1;
-        let count = 1usize << self.paths.len();
+        let indices: Vec<_> = self.can_split.iter().enumerate()
+            .filter_map(|(index, &eligible)| eligible.then_some(index)).collect();
+        let count = 1usize << indices.len();
         let mut cells = vec![None; count * width];
         cells[0] = Some(Cell {
             input: BigUint::zero(),
@@ -550,10 +554,11 @@ impl Solver<'_, '_, '_> {
                     self.execution
                         .check(self.best.is_some() || best_mask.is_some())?;
                     let current_input = current.input.clone();
-                    for (index, path) in self.paths.iter().enumerate() {
-                        if mask & (1 << index) != 0 {
+                    for (bit, &index) in indices.iter().enumerate() {
+                        if mask & (1 << bit) != 0 {
                             continue;
                         }
+                        let path = &self.paths[index];
                         let first_end = if used_routes + 1 == splits {
                             parts
                         } else {
@@ -618,7 +623,7 @@ impl Solver<'_, '_, '_> {
                                 }
                                 continue;
                             }
-                            let next_mask = mask | (1 << index);
+                            let next_mask = mask | (1 << bit);
                             let position = next_mask * width + end;
                             if cells[position]
                                 .as_ref()

@@ -785,11 +785,13 @@ impl Solver<'_, '_, '_> {
 
     fn supports_independent_grid(&self) -> bool {
         self.scorer.is_none()
-            && self.paths.len() <= MAX_SPLITS
+            && self.can_split.iter().filter(|&&eligible| eligible).count() <= MAX_SPLITS
             && self.limits.parts <= MAX_INDEPENDENT_GRID_PARTS
             && independent_paths(
                 self.pools,
-                self.paths.iter().map(|path| path.edges.as_slice()),
+                self.paths.iter().zip(&self.can_split).filter_map(|(path, &eligible)| {
+                    eligible.then_some(path.edges.as_slice())
+                }),
             )
     }
 
@@ -819,7 +821,9 @@ impl Solver<'_, '_, '_> {
         let boundaries: Vec<_> = (0..width)
             .map(|part| &self.input.0 * part / self.limits.parts)
             .collect();
-        let count = 1usize << self.paths.len();
+        let indices: Vec<_> = self.can_split.iter().enumerate()
+            .filter_map(|(index, &eligible)| eligible.then_some(index)).collect();
+        let count = 1usize << indices.len();
         let mut cells: Vec<Option<Cell>> = vec![None; count * width];
         cells[0] = Some(Cell {
             gross: BigUint::zero(),
@@ -842,8 +846,8 @@ impl Solver<'_, '_, '_> {
                     };
                     self.execution
                         .check(self.best.is_some() || best_cell.is_some())?;
-                    for index in 0..self.paths.len() {
-                        if mask & (1 << index) != 0 {
+                    for (bit, &index) in indices.iter().enumerate() {
+                        if mask & (1 << bit) != 0 {
                             continue;
                         }
                         let first_end = if used_routes + 1 == splits {
@@ -897,7 +901,7 @@ impl Solver<'_, '_, '_> {
                                 amount_limit_reached = true;
                                 continue;
                             }
-                            let next_mask = mask | (1 << index);
+                            let next_mask = mask | (1 << bit);
                             let position = next_mask * width + end;
                             if cells[position].as_ref().is_none_or(|c| gross > c.gross) {
                                 cells[position] = Some(Cell {
