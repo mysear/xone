@@ -27,8 +27,9 @@ import (
 )
 
 type rawMaintenanceRPCState struct {
-	Head, Receipts    atomic.Int64
-	Genesis, BaseHash string
+	Head, Receipts, StalePrimaryReads atomic.Int64
+	StalePrimaryNext                  atomic.Bool
+	Genesis, BaseHash                 string
 }
 
 func maintenanceFixture(t *testing.T, changes ...func(*config.RawMaintenanceConfig)) (*Service, *RawMaintenance, string, *rawMaintenanceRPCState) {
@@ -72,7 +73,9 @@ func maintenanceFixtureWithConfig(t *testing.T, configure func(*config.Config, *
 	receipt.Bloom = types.CreateBloom(receipt)
 	next.TxHash = types.DeriveSha(types.Transactions{tx}, trie.NewStackTrie(nil))
 	next.ReceiptHash = types.DeriveSha(types.Receipts{receipt}, trie.NewStackTrie(nil))
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	staleNext := mk(101, base.Hash())
+	staleNext.Root = common.HexToHash("0x2")
+	handler := func(w http.ResponseWriter, r *http.Request, primary bool) {
 		var q struct {
 			Method string
 			Params []json.RawMessage
@@ -118,6 +121,10 @@ func maintenanceFixtureWithConfig(t *testing.T, configure func(*config.Config, *
 			} else if tag == "0x65" || (tag != "0x64" && head.Load() == 101) {
 				h = next
 			}
+			if primary && tag == "0x65" && rpcState.StalePrimaryNext.Load() {
+				h = staleNext
+				rpcState.StalePrimaryReads.Add(1)
+			}
 			raw, _ := json.Marshal(h)
 			var fields map[string]any
 			_ = json.Unmarshal(raw, &fields)
@@ -160,9 +167,14 @@ func maintenanceFixtureWithConfig(t *testing.T, configure func(*config.Config, *
 			t.Errorf("unexpected RPC %s", q.Method)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, true)
 	}))
 	t.Cleanup(server.Close)
-	second := httptest.NewServer(server.Config.Handler)
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, false)
+	}))
 	t.Cleanup(second.Close)
 	ch := &cfg.Config.Chains[0]
 	ch.Key = "evm:1"

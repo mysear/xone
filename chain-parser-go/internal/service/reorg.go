@@ -367,12 +367,7 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 	if pinned != previous {
 		return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
 	}
-	source := evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
-		if ref.ChainKey == pinned.ChainKey && ref.Number == pinned.Number && ref != pinned {
-			return evm.ErrPinnedBlockMismatch
-		}
-		return nil
-	})
+	source := evm.WithPinnedBlockReference(ctx, pinned)
 	block, pools, err := reader.ReadState(source, fmt.Sprintf("0x%x", previous.Number), false)
 	if settlement != nil && errors.Is(err, evm.ErrExecutionStateNotDirectlySettled) {
 		return false, nil

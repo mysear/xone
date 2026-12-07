@@ -621,6 +621,32 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	}
 }
 
+func TestFixedBaselineReadsTheQualifiedBlockFromTheBackup(t *testing.T) {
+	s, _, key, source := maintenanceFixture(t)
+	s.historyRuntime[key].Pause(true)
+	ctx := context.Background()
+	chain := s.cfg.Config.Chains[0]
+	before, ready := s.stores[key].Current()
+	if !ready {
+		t.Fatal("initial baseline missing")
+	}
+	source.Head.Store(101)
+	head, err := s.readObservedHeader(ctx, chain, s.adapters[key], chain.Confirmation)
+	if err != nil || !head.Extends(before.Reference.Block) {
+		t.Fatal("missing observed successor", head, err)
+	}
+	source.StalePrimaryNext.Store(true)
+	if err = s.reanchorScopeAt(ctx, chain, false, nil, &head); err != nil {
+		t.Fatal("fixed baseline did not fall back inside reference validation", err)
+	}
+	after, ready := s.stores[key].Current()
+	if source.StalePrimaryReads.Load() == 0 || !ready || after.Reference.Block != head ||
+		after.Reference.OnlineGeneration <= before.Reference.OnlineGeneration ||
+		after.Reference.CanonicalEpoch != before.Reference.CanonicalEpoch {
+		t.Fatal("replacement baseline lost its observed block", source.StalePrimaryReads.Load(), after.Reference, ready)
+	}
+}
+
 func TestNormalLifecycleDuplicateStartAndClosedTickDoNotReenterSources(t *testing.T) {
 	cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {

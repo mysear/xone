@@ -417,7 +417,11 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 		if e := a.Client.VerifyEVM(ctx, chain.Key, chain.Genesis); e != nil {
 			return e
 		}
-		block, pools, e := a.ReadState(ctx, anchorTag, false)
+		stateCtx := ctx
+		if fixed != nil {
+			stateCtx = evm.WithPinnedBlockReference(ctx, *fixed)
+		}
+		block, pools, e := a.ReadState(stateCtx, anchorTag, false)
 		if e != nil {
 			return e
 		}
@@ -688,10 +692,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if e := s.revokeScope(ctx, ch, current); e != nil {
 			return e
 		}
-		if tag == "finalized" {
-			return s.reanchorScopeAt(ctx, ch, false, nil, &head)
-		}
-		return s.reanchor(ctx, ch, false)
+		return s.reanchorScopeAt(ctx, ch, false, nil, &head)
 	}
 	if head.Number > current.Reference.Block.Number && head.Number-current.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
 		return reanchorHead()
@@ -717,6 +718,20 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	}
 	if head.Number == current.Reference.Block.Number {
 		return nil
+	}
+	tail := map[uint64]domain.BlockRef{head.Number: head}
+	var tailErr error
+	if beaconView == nil && parliaView == nil {
+		// A directory qualification can fail before pool state is read.
+		// Decide a proven fork from the head's own ancestry, even when the
+		// old anchor still appears in a lagging source's numeric lookup.
+		tail, tailErr = s.readObservedTail(ctx, ch, a, published, head)
+		if errors.Is(tailErr, errObservedTailFork) {
+			return s.recoverFork(ctx, ch, current, nil)
+		}
+		if errors.Is(tailErr, rpc.ErrRecordingFailed) {
+			return tailErr
+		}
 	}
 	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)
 	if err != nil {
@@ -759,17 +774,10 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		}
 		return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, cause)
 	}
-	settlement := ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && tag == "finalized"
-	tail := map[uint64]domain.BlockRef{head.Number: head}
-	if beaconView == nil && parliaView == nil {
-		tail, err = s.readObservedTail(ctx, ch, a, published, head)
-		if errors.Is(err, errObservedTailFork) {
-			return s.recoverFork(ctx, ch, current, a)
-		}
-		if err != nil {
-			return recoverRead(err)
-		}
+	if tailErr != nil {
+		return recoverRead(tailErr)
 	}
+	settlement := ch.Key == "evm:43114" && ch.BlockIntegrity == evm.ChainNativeCommitmentsV2 && tag == "finalized"
 	readCtx := evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
 		if ref.ChainKey != ch.Key || ref.Number <= published.Number || ref.Number > head.Number {
 			return nil

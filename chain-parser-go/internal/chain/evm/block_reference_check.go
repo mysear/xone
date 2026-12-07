@@ -29,6 +29,17 @@ func WithBlockReferenceCheck(ctx context.Context, check func(domain.BlockRef) er
 	return context.WithValue(ctx, blockReferenceCheckKey{}, check)
 }
 
+// WithPinnedBlockReference qualifies reads at the expected chain and height
+// while leaving separate parent and settlement lookahead reads available.
+func WithPinnedBlockReference(ctx context.Context, expected domain.BlockRef) context.Context {
+	return WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+		if ref.ChainKey == expected.ChainKey && ref.Number == expected.Number && ref != expected {
+			return ErrPinnedBlockMismatch
+		}
+		return nil
+	})
+}
+
 func checkBlockReference(ctx context.Context, chain string, block RawBlock) error {
 	check := blockReferenceCheck(ctx)
 	if check == nil {
