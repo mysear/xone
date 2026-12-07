@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- EVM ExactIn 与 ExactOut 的 VERIFIED 报价复用本次费用排序已完成的本地执行。常规路线复核最终计划和交易绑定，共享前缀、后缀和 DAG 复核已选共享绑定；两者都校验工作进程、执行状态包和实际结算金额，再由独立节点按固定块复验。缺少可复用结果时按剩余预算执行。报价策略更新为 `/148`，统一功能测试待执行。 [报价验证](dex-router/crates/quote-api/src/quote_verification.rs) · [双向验收入口](integration/tools/acceptance/ordered_split_http.py)
+
 - Solana 历史归档分批恢复时，将同一数据集和规范链版本已提交的边界纳入连续页复核。按实际产块数在相邻页间双向推导缺失块高；两端证据冲突时整批回滚，保留原归档和覆盖范围。新增跨请求续接、跳过 slot 和冲突回滚的队列回归，功能测试待统一执行。 [历史归档提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
 
 - EVM 共享前缀、后缀和 DAG 的 ExactIn、ExactOut 绑定已选候选的整数分配。交易构建和独立仿真按同一池快照逐步复算已提交的金额、依赖和资金限制，然后核对步骤与 calldata。搜索到期时保留已完整复算的方案；旧版执行绑定仍可按原路径读取。报价策略更新为 `/147`，功能测试待统一执行。 [共享分配与复算](dex-router/crates/optimizer/src/shared_v2.rs) · [报价执行绑定](dex-router/crates/quote-api/src/local_simulation.rs)

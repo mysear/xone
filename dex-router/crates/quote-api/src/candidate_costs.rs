@@ -1085,6 +1085,10 @@ impl PreferredShared {
         &self.choice["candidateHash"]
     }
 
+    pub(super) fn local_execution(&self) -> Option<&Value> {
+        self.execution.is_object().then_some(&self.execution)
+    }
+
     pub(super) fn apply(&self, selected: &Selection, quote: &mut Value) -> Result<()> {
         apply_shared_selection(
             selected,

@@ -4,7 +4,7 @@ use super::{
     Instant, QuoteView, Result, Value,
 };
 use super::candidate_costs::{OrderedComparison, VerificationCandidate};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use xone_config::ConfigSnapshot;
 use xone_domain::{singleton::ZERO_ADDRESS, Pool};
 use xone_execution_plan::ordered_v2::SplitExecutor;
@@ -443,7 +443,7 @@ impl Api {
             && ordered.is_empty() && !comparison.refinement_deadline_hit
         {
             return self
-                .verify_execution(&backend, &selected, response, deadline)
+                .verify_execution(&backend, &selected, response, None, deadline)
                 .await
                 .map(|evidence| (Some(evidence), None));
         }
@@ -543,8 +543,8 @@ impl Api {
             if gross_fallback {
                 attempt["feeRankedFallback"] = true.into();
             }
-            let (mut promoted, replacement) = match candidate {
-                VerificationCandidate::Primary => (None, None),
+            let (mut promoted, replacement, shared_replay) = match candidate {
+                VerificationCandidate::Primary => (None, None, None),
                 VerificationCandidate::Shared(candidate) | VerificationCandidate::GrossFallback(candidate) => {
                     let mut candidate_quote = response.clone();
                     if gross_fallback {
@@ -552,7 +552,7 @@ impl Api {
                     }
                     candidate.apply(selected, &mut candidate_quote)?;
                     attempt["candidateHash"] = candidate.candidate_hash().clone();
-                    (Some(candidate_quote), None)
+                    (Some(candidate_quote), None, candidate.local_execution())
                 }
                 VerificationCandidate::Ordered(candidate) | VerificationCandidate::GrossOrdered(candidate) => {
                     let mut candidate_quote = response.clone();
@@ -561,12 +561,15 @@ impl Api {
                     }
                     let replacement = candidate.promote(&mut candidate_quote, &self.config.config.routing.route_activation_cost)?;
                     attempt["planHash"] = candidate.plan_hash().into();
-                    (Some(candidate_quote), Some(replacement))
+                    (Some(candidate_quote), Some(replacement), None)
                 }
             };
             let trial = promoted.as_mut().unwrap_or(&mut *response);
             let execution = replacement.as_ref().unwrap_or(selected);
-            match self.verify_execution(backend, execution, trial, attempt_deadline).await {
+            match self
+                .verify_execution(backend, execution, trial, shared_replay, attempt_deadline)
+                .await
+            {
                 Ok(evidence) => {
                     if let Some(promoted) = promoted {
                         *response = promoted;
@@ -623,11 +626,26 @@ impl Api {
         backend: &Arc<local_simulation::LocalSimulation>,
         selected: &local_simulation::Selection,
         quote: &mut Value,
+        shared_replay: Option<&Value>,
         deadline: Instant,
     ) -> Result<Value> {
         self.check_verified_view(selected.view(), selected.expires())?;
         let execution_selection = quote["executionSelectionHash"].as_str();
-        let choice = &quote["quality"]["costRanking"]["executionSelection"];
+        let ranking = &quote["quality"]["costRanking"];
+        let choice = &ranking["executionSelection"];
+        let chain = self
+            .config
+            .config
+            .chains
+            .iter()
+            .find(|chain| chain.key == selected.context().chain_key)
+            .ok_or_else(|| err("CHAIN_NOT_CONFIGURED"))?;
+        let matches_fixture =
+            backend.matches_snapshot(&selected.view().reference, &chain.genesis_hash);
+        let reusable = |replay: &Value| {
+            matches_fixture
+                && replay_matches_worker(replay, quote, &backend.bundle_sha256, &backend.worker_sha256)
+        };
         let replay = if let Some(selection_hash) = execution_selection {
             if choice["selectionHash"] != selection_hash {
                 return Err(err("EXECUTION_SELECTION_HASH_MISMATCH"));
@@ -636,11 +654,19 @@ impl Api {
                 return Err(err("SNAPSHOT_REORGED"));
             }
             let shared = local_simulation::SharedCandidate::from_execution_selection(choice)?;
-            let replay = backend
-                .clone()
-                .execute_shared(self.config.clone(), selected.clone(), deadline, shared, None)
-                .await
-                .map_err(verification_error)?;
+            let replay = if let Some(replay) = shared_replay.filter(|replay| {
+                reusable(replay) && replay["bindingHash"] == choice["bindingHash"]
+            }) {
+                Cow::Borrowed(replay)
+            } else {
+                Cow::Owned(
+                    backend
+                        .clone()
+                        .execute_shared(self.config.clone(), selected.clone(), deadline, shared, None)
+                        .await
+                        .map_err(verification_error)?,
+                )
+            };
             candidate_costs::recheck_execution_selection(
                 choice,
                 &replay,
@@ -657,14 +683,27 @@ impl Api {
             })?;
             replay
         } else {
-            let replay = backend
-                .clone()
-                .execute(self.config.clone(), selected.clone(), deadline)
-                .await
-                .map_err(verification_error)?;
+            let retained = &ranking["candidateExecutions"][selected.plan_hash()];
+            let replay = if reusable(retained)
+                && quote["planHash"] == selected.plan_hash()
+                && backend
+                    .candidate_binding(&self.config, selected)
+                    .is_ok_and(|binding| retained["bindingHash"] == binding)
+            {
+                Cow::Borrowed(retained)
+            } else {
+                Cow::Owned(
+                    backend
+                        .clone()
+                        .execute(self.config.clone(), selected.clone(), deadline)
+                        .await
+                        .map_err(verification_error)?,
+                )
+            };
             candidate_costs::recheck_ordered_fee(quote, &replay, selected.context())?;
             replay
         };
+        let reused_local_execution = matches!(replay, Cow::Borrowed(_));
         let native = evm_receipt::compare_simulation(
             self,
             backend.fixture(),
@@ -715,6 +754,7 @@ impl Api {
             "level":"VERIFIED","success":true,"planHash":plan_hash,
             "executionContextBlockHash":verified_execution_block,
             "simulatorVersion":simulator_version,"evidenceId":hash(&evidence)?,
+            "reusedLocalExecution":reused_local_execution,
         });
         if let Some(limits) = evidence.get("routeLimits") {
             verification["routeLimits"] = limits.clone();
@@ -762,6 +802,50 @@ impl Api {
             return Err(err("QUOTE_EXPIRED"));
         }
         Ok(())
+    }
+}
+
+// Only reuse a completed local outcome within the request that produced it.
+// The independent node still checks the same transaction at the pinned block.
+fn replay_matches_worker(replay: &Value, quote: &Value, bundle: &str, worker: &str) -> bool {
+    replay["bundleHash"] == bundle
+        && replay["workerHash"] == worker
+        && replay["quoteKind"] == quote["kind"]
+        && replay["verification"]["success"] == true
+        && replay["outcome"]["matches_plan"] == true
+        && replay["outcome"]["execution"]["status"] == "SUCCESS"
+        && replay["outcome"]["actual_input_consumed"] == quote["consumedIn"]
+        && replay["outcome"]["actual_buy_amount"] == quote["grossBuyAmount"]
+}
+
+#[test]
+fn local_replay_reuse_requires_the_worker_bundle_and_complete_settlement() {
+    for kind in ["EXACT_IN", "EXACT_OUT"] {
+        let quote = json!({"kind":kind,"consumedIn":"100","grossBuyAmount":"92"});
+        let replay = json!({
+            "bundleHash":"bundle","workerHash":"worker","quoteKind":kind,
+            "verification":{"success":true},
+            "outcome":{"matches_plan":true,"actual_input_consumed":"100","actual_buy_amount":"92",
+                "execution":{"status":"SUCCESS"}},
+        });
+        assert!(replay_matches_worker(&replay, &quote, "bundle", "worker"));
+        for (field, changed) in [
+            ("/bundleHash", json!("other-bundle")),
+            ("/workerHash", json!("other-worker")),
+            ("/quoteKind", Value::Null),
+            ("/verification/success", json!(false)),
+            ("/outcome/matches_plan", json!(false)),
+            ("/outcome/execution/status", json!("REVERT")),
+            ("/outcome/actual_input_consumed", json!("99")),
+            ("/outcome/actual_buy_amount", json!("91")),
+        ] {
+            let mut wrong = replay.clone();
+            *wrong.pointer_mut(field).unwrap() = changed;
+            assert!(
+                !replay_matches_worker(&wrong, &quote, "bundle", "worker"),
+                "{field}"
+            );
+        }
     }
 }
 

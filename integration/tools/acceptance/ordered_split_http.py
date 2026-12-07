@@ -692,6 +692,9 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and baseline['bindingHash'] == choice['bindingHash'],
                             'verified quote did not promote the independently verified shared plan')
                 if selection_hash:
+                    selection = verified['quality']['costRanking']['executionSelection']
+                    require(verified['verification']['reusedLocalExecution'] == (selection['scope'] != 'GROSS_AMOUNTS'),
+                            'completed shared executions must be reused for independent validation')
                     verification_search = verified['quality']['verifiedExecutionSearch']
                     verified_attempt = verification_search['attempts'][-1]
                     require(verified_attempt['status'] == 'VERIFIED' and verified_attempt['kind'] == 'SHARED'
@@ -707,6 +710,11 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and verified_simulation['nodeSimulation'] == baseline, str(verified_simulation))
                     status, explicit_build = post(verified_build_path, {'executionSelectionHash': selection_hash})
                     require(status == 200 and explicit_build == verified_build, str(explicit_build))
+                else:
+                    ranking = verified['quality']['costRanking']
+                    replay = ranking.get('candidateExecutions', {}).get(verified['planHash']) or {}
+                    require(verified['verification']['reusedLocalExecution'] == replay.get('verification', {}).get('success', False),
+                            'the selected ordered execution must be reused when already completed')
                 (output / 'verified-quote.json').write_text(json.dumps(verified) + '\n')
                 (output / 'verified-build.json').write_text(json.dumps(verified_build) + '\n')
             if rewind:
