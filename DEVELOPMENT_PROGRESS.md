@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 的独立池网格在保留整单候选前扣除已复算的同金额、同执行顺序方案。执行准入模式在每格配额内保留可能有不同执行结果的前缀，必要时交给原有序枚举继续复算。新增已拒绝的均分种子只检查一次、反向顺序仍可入选的双模式回归。报价策略更新为 `/173`，功能测试待统一执行。 [ExactIn 网格](dex-router/crates/optimizer/src/search.rs) · [ExactOut 网格](dex-router/crates/optimizer/src/exact_out.rs)
+
 - Solana Yellowstone 短缺口回放遇到较远后继 Bank 先到时，在原会话、WAL 和时限内等候直接连接持久父 Bank 的原生清单。按父块身份及账户摘要建立起点，再按原 WAL 帧顺序组块。封存段审计从清单中最早已提交 Bank 的父状态重建相同顺序。新增从后继帧开始的追块与封存复验回归，功能测试待统一执行。 [在线回放](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [归档审计](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs)
 
 - Solana Yellowstone 在线组块和归档回放可在父 Bank 完成前暂存后继的原生跳槽证明。每段证明绑定准确父 Bank 和同一来源会话，重叠或端点冲突时撤销；待用证明与实块共用组块容量。父 Bank 按顺序验证后才应用后续证明，待更高已终结 Bank 验证完成后恢复报价。新增乱序、多段预算、冲突和正常解析入口回归，功能测试待统一执行。 [Bank 组块](chain-parser-rust/crates/solana-ingest/src/stream.rs)

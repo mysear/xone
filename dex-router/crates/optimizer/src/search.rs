@@ -29,6 +29,7 @@ pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 pub const GRID_ADMISSION_EVALUATION_DIVISOR: usize = 2;
 pub const MAX_INDEPENDENT_GRID_REPLAYS: usize = 4;
+pub const INDEPENDENT_GRID_REPLAY_POLICY: &str = "UNTRIED_ORDERED_PLANS_WITH_ADMISSION_ALTERNATIVES";
 
 pub(super) fn independent_grid_replay_limit(remaining: usize, admission: bool) -> usize {
     // Most of the phase remains available for new shard prices.
@@ -699,18 +700,24 @@ pub(super) fn select_fee_topologies<A: Candidate>(
 pub(super) struct GridReplays(HashSet<u128>);
 
 impl GridReplays {
+    pub(super) fn extend_key(key: u128, path: usize, point: usize) -> u128 {
+        // Each leg has one byte for the path and one nonzero byte for its
+        // width or cumulative boundary, so ordered plans have distinct keys.
+        debug_assert!(path <= 255 && (1..=100).contains(&point));
+        (key << 16) | ((path as u128) << 8) | point as u128
+    }
+
     fn key(plan: &[(usize, usize)]) -> u128 {
         debug_assert!(plan.len() <= MAX_SPLITS);
-        // Each of the eight legs needs one byte for a path index and one
-        // nonzero byte for its grid width or cumulative boundary.
-        plan.iter().fold(0, |key, &(path, point)| {
-            debug_assert!(path <= 255 && (1..=100).contains(&point));
-            (key << 16) | ((path as u128) << 8) | point as u128
-        })
+        plan.iter().fold(0, |key, &(path, point)| Self::extend_key(key, path, point))
+    }
+
+    pub(super) fn contains_key(&self, key: u128) -> bool {
+        self.0.contains(&key)
     }
 
     pub(super) fn contains(&self, plan: &[(usize, usize)]) -> bool {
-        self.0.contains(&Self::key(plan))
+        self.contains_key(Self::key(plan))
     }
 
     pub(super) fn insert(&mut self, plan: &[(usize, usize)]) {
@@ -1641,6 +1648,7 @@ impl Solver<'_, '_, '_> {
         #[derive(Clone)]
         struct Prefix {
             gross: BigUint,
+            key: u128,
             previous: Option<(usize, usize, usize, usize)>,
         }
         struct Completion {
@@ -1673,12 +1681,14 @@ impl Solver<'_, '_, '_> {
         let mut cells = vec![Cell::default(); count * width];
         cells[0].prefixes.push(Prefix {
             gross: BigUint::zero(),
+            key: 0,
             previous: None,
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
+        let admission = self.scorer.is_some();
         let replay_limit = independent_grid_replay_limit(
             evaluation_end.saturating_sub(self.evaluations),
-            self.scorer.is_some(),
+            admission,
         );
         let mut completions = Vec::<Completion>::with_capacity(replay_limit);
         let mut needs_ordered_replay = false;
@@ -1755,7 +1765,7 @@ impl Solver<'_, '_, '_> {
                                 // If the largest fits, all discarded prefixes
                                 // fit and remain dominated for this extension.
                                 // If it overflows, a discarded value could win.
-                                if (&current.prefixes[0].gross + output).bits() > amount_bits {
+                                if admission || (&current.prefixes[0].gross + output).bits() > amount_bits {
                                     needs_ordered_replay = true;
                                 } else {
                                     cell.pruned = true;
@@ -1766,8 +1776,15 @@ impl Solver<'_, '_, '_> {
                                 if gross.bits() > amount_bits {
                                     continue;
                                 }
+                                let key = GridReplays::extend_key(prefix.key, index, end - used);
                                 let previous = Some((mask, used, variant, index));
                                 if end == self.limits.parts {
+                                    if completed.contains_key(key) {
+                                        // A prior admission rejection can leave numerically
+                                        // dominated plans worth trying in ordered search.
+                                        needs_ordered_replay |= admission;
+                                        continue;
+                                    }
                                     let cost = &self.cost.0 * next_mask.count_ones();
                                     let net = if gross > cost {
                                         &gross - cost
@@ -1776,7 +1793,7 @@ impl Solver<'_, '_, '_> {
                                     };
                                     retain_grid_completion(
                                         &mut completions,
-                                        Completion { net, mask: next_mask, prefix: Prefix { gross, previous } },
+                                        Completion { net, mask: next_mask, prefix: Prefix { gross, key, previous } },
                                         replay_limit,
                                         |left, right| {
                                             (&right.net, &right.prefix.gross)
@@ -1791,12 +1808,16 @@ impl Solver<'_, '_, '_> {
                                 }
                                 let Err(slot) = cell
                                     .prefixes
-                                    .binary_search_by(|old| gross.cmp(&old.gross))
+                                    .binary_search_by(|old| {
+                                        gross.cmp(&old.gross).then_with(|| {
+                                            if admission { old.key.cmp(&key) } else { std::cmp::Ordering::Equal }
+                                        })
+                                    })
                                 else {
                                     continue;
                                 };
                                 if slot < EXACT_IN_GRID_PREFIXES_PER_CELL {
-                                    cell.prefixes.insert(slot, Prefix { gross, previous });
+                                    cell.prefixes.insert(slot, Prefix { gross, key, previous });
                                 } else {
                                     cell.pruned = true;
                                 }

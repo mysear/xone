@@ -45,6 +45,7 @@ struct GridPrefix {
     input: BigUint,
     gross: BigUint,
     surplus: BTreeMap<String, Amount>,
+    key: u128,
     previous: Option<(usize, usize, usize, usize)>,
 }
 
@@ -797,12 +798,14 @@ impl Solver<'_, '_, '_> {
             input: BigUint::zero(),
             gross: BigUint::zero(),
             surplus: BTreeMap::new(),
+            key: 0,
             previous: None,
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<ShardQuote>>::new();
+        let admission = self.scorer.is_some();
         let replay_limit = independent_grid_replay_limit(
             evaluation_end.saturating_sub(self.evaluations),
-            self.scorer.is_some(),
+            admission,
         );
         let mut completions = Vec::<(usize, GridPrefix)>::with_capacity(replay_limit);
         let mut cheapest_over_budget: Option<GridPrefix> = None;
@@ -913,10 +916,16 @@ impl Solver<'_, '_, '_> {
                             }
                             let next_mask = mask | (1 << bit);
                             let position = next_mask * width + end;
+                            let key = GridReplays::extend_key(current.key, index, end);
+                            if end == parts && completed.contains_key(key) {
+                                needs_ordered_replay |= admission;
+                                continue;
+                            }
                             let next = GridPrefix {
                                 input,
                                 gross,
                                 surplus,
+                                key,
                                 previous: Some((mask, used, variant, index)),
                             };
                             if next.input > self.max_input.0 {
@@ -941,10 +950,12 @@ impl Solver<'_, '_, '_> {
                                 continue;
                             }
                             let cell = &mut cells[position];
-                            if cell.iter().any(|old| old.dominates(&next)) {
-                                continue;
+                            if !admission {
+                                if cell.iter().any(|old| old.dominates(&next)) {
+                                    continue;
+                                }
+                                cell.retain(|old| !next.dominates(old));
                             }
-                            cell.retain(|old| !next.dominates(old));
                             let index = cell.partition_point(|old| !next.quality(old).is_lt());
                             cell.insert(index, next);
                             if cell.len() > EXACT_OUT_GRID_PREFIXES_PER_CELL {

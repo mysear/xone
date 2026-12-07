@@ -245,6 +245,62 @@ fn both_admission_paths_replay_a_ranked_grid_alternative_before_ordered_search()
 }
 
 #[test]
+fn both_independent_grids_skip_a_rejected_seed_and_try_another_execution_order() {
+    let pools = [bound_pool(10, 3, 12), bound_pool(11, 3, 12)];
+    let graph = Graph::build(&pools).unwrap();
+    let limits = OptimizationLimits { parts: 4, max_splits: 2, max_evaluations: 64 };
+    let budget = Budget { split_parts: limits.parts, max_hops: 1, max_candidates: 2, max_expansions: 64 };
+    let total = amount(4);
+    let refinement = || xone_optimizer::RefinementExecution {
+        execution: OptimizationExecution { budget: None, funds: None },
+        refine_until: Instant::now() + Duration::from_secs(30),
+    };
+
+    let mut paths = xone_routing::search(&graph, &pools, SELL, BUY, &total, budget).unwrap();
+    paths.split_seed = vec![(0, amount(2)), (1, amount(2))];
+    let rejected = paths.candidates[0].edges[0].pool_id.clone();
+    let mut seed_checks = 0;
+    let exact_in = xone_optimizer::optimize_with_admission(
+        &pools, xone_optimizer::ExactInCandidates::from_search(&paths), &total, limits, refinement(),
+        &mut |allocation| {
+            let first = &allocation.routes[0];
+            let balanced = allocation.routes.len() == 2 && first.amount_in == amount(2);
+            let seed = balanced && first.path.edges[0].pool_id == rejected;
+            seed_checks += usize::from(seed);
+            Ok(balanced && !seed)
+        },
+    ).unwrap();
+    assert_eq!(seed_checks, 1);
+    assert!(exact_in.independent_grid_evaluations > 0);
+    assert_eq!(exact_in.allocation.gross_buy_amount, amount(8));
+    assert_ne!(exact_in.allocation.routes[0].path.edges[0].pool_id, rejected);
+
+    let mut paths = xone_routing::exact_out::search(
+        &graph, &pools, SELL, BUY, &total, budget,
+        xone_routing::SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+    ).unwrap().candidates;
+    for path in &mut paths {
+        path.split_seed_output = Some(amount(2));
+    }
+    let rejected = paths[0].edges[0].pool_id.clone();
+    let mut seed_checks = 0;
+    let exact_out = xone_optimizer::exact_out::optimize_with_admission(
+        &pools, &paths, &total, &amount(10), limits, refinement(),
+        &mut |allocation| {
+            let first = &allocation.routes[0];
+            let balanced = allocation.routes.len() == 2 && first.output_target() == &amount(2);
+            let seed = balanced && first.edges[0].pool_id == rejected;
+            seed_checks += usize::from(seed);
+            Ok(balanced && !seed)
+        },
+    ).unwrap();
+    assert_eq!(seed_checks, 1);
+    assert!(exact_out.independent_grid_evaluations > 0);
+    assert_eq!(exact_out.allocation.required_input, amount(2));
+    assert_ne!(exact_out.allocation.routes[0].edges[0].pool_id, rejected);
+}
+
+#[test]
 fn fallback_companion_survives_tight_candidate_and_allocation_limits() {
     let pools = [
         bound_pool(10, 1100, 1100),

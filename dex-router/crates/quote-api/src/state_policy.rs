@@ -108,6 +108,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
     limits["maxIndependentGridReplays"] = xone_optimizer::MAX_INDEPENDENT_GRID_REPLAYS.into();
+    limits["independentGridReplayPolicy"] = xone_optimizer::INDEPENDENT_GRID_REPLAY_POLICY.into();
     limits["solanaAtomicPacketAdmission"] =
         "SWAP_AND_REQUIRED_COMPUTE_INSTRUCTIONS_WITH_EXISTING_ACCOUNTS".into();
     limits["maxSolanaPacketBytes"] = xone_execution_plan::solana_unsigned::MAX_PACKET_BYTES.into();
@@ -141,7 +142,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/172",
+        "version": "quote-search-policy/173",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
