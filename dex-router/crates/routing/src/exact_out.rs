@@ -2038,13 +2038,18 @@ fn search_candidates_inner(
         if let Some(full) = fallback.as_ref().filter(|_| {
             retained_cover.is_empty() && !refinement_deadline_hit
         }) {
-            if let Some((index, shard)) = crate::best_fallback_companion(
+            let (cover, comparisons_limited) = crate::best_disjoint_pair(
                 (&full.edges, &full.amount_in),
                 candidates.iter().map(|candidate| (candidate.edges.as_slice(), candidate.output_target())),
                 &state,
                 output,
                 funds,
+                remaining,
                 |total, best| total < best,
+                || {
+                    execution.check_deadline()?;
+                    Ok(!capacity_cutoff())
+                },
                 |edges, amount| {
                     execution.check_deadline()?;
                     if capacity_cutoff() {
@@ -2063,12 +2068,12 @@ fn search_candidates_inner(
                         _ => Ok(None),
                     }
                 },
-            )? {
-                retained_cover.insert(full.edges.clone(), Amount(&output.0 - &shard.0));
-                retained_cover.insert(candidates[index].edges.clone(), shard);
-                if truncated {
-                    candidates[..=index].rotate_right(1);
-                }
+            )?;
+            search_work_limit_hit |= comparisons_limited;
+            refinement_deadline_hit |= capacity_cutoff();
+            retained_cover = cover;
+            if truncated && !retained_cover.is_empty() {
+                candidates.sort_by_key(|candidate| !retained_cover.contains_key(&candidate.edges));
             }
         }
     }

@@ -42,14 +42,70 @@ fn path_edges(pools: &[Pool], tokens: &serde_json::Value) -> Vec<Edge> {
 }
 
 fn with_even_reserves(pool: &Pool, value: u64) -> Pool {
+    with_reserves(pool, value, value)
+}
+
+fn with_reserves(pool: &Pool, left: u64, right: u64) -> Pool {
     let mut pool = pool.clone();
-    let balance = Amount::checked(value.into()).unwrap();
-    pool.reserve0 = balance.clone();
-    pool.reserve1 = balance.clone();
+    pool.reserve0 = Amount(left.into());
+    pool.reserve1 = Amount(right.into());
     let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
-    swap.raw_balance0 = balance.clone();
-    swap.raw_balance1 = balance;
+    swap.raw_balance0 = pool.reserve0.clone();
+    swap.raw_balance1 = pool.reserve1.clone();
     pool
+}
+
+#[test]
+fn retained_pair_can_use_two_routes_other_than_the_whole_order_fallback() {
+    let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
+    let pools = [(1000, 1000), (70, 145), (70, 145), (1000, 500)]
+        .into_iter().enumerate().map(|(i, (left, right))| {
+            let mut pool = with_reserves(&template, left, right);
+            pool.pool_id = format!("0x{:040x}", 0x1000 + i);
+            pool
+        }).collect::<Vec<_>>();
+    let graph = Graph::build(&pools).unwrap();
+    let endpoints = (pools[0].token0.as_str(), pools[0].token1.as_str());
+    let total = Amount(100u64.into());
+    let max_input = Amount(250u64.into());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let refinement = xone_routing::SplitRefinement { cutoff: deadline, max_splits: 2 };
+    let execution = || SearchExecution { control: None, funds: None, max_pools_per_hop: None };
+    let optimization = || OptimizationExecution { budget: None, funds: None };
+    let limits = OptimizationLimits { parts: 1, max_splits: 2, max_evaluations: 2 };
+    let best_pools = BTreeSet::from([pools[1].pool_id.as_str(), pools[2].pool_id.as_str()]);
+
+    for max_candidates in [3, 4] {
+        let budget = Budget { split_parts: 2, max_hops: 1, max_candidates, max_expansions: 128 };
+        let search_in = xone_routing::search_with_refinement_cutoff(
+            &graph, &pools, endpoints, &total, budget, execution(), refinement,
+        ).unwrap();
+        assert_eq!(search_in.candidate_limit_dropped, 4 - max_candidates);
+        let exact_in = xone_optimizer::optimize_with_refinement_cutoff(
+            &pools, xone_optimizer::ExactInCandidates::from_search(&search_in), &total,
+            &Amount::zero(), limits, optimization(), deadline,
+        ).unwrap();
+        assert_eq!(exact_in.single_route_baseline.unwrap().routes[0].path.edges[0].pool_id, pools[0].pool_id);
+        assert_eq!(exact_in.allocation.gross_buy_amount, Amount(120u64.into()));
+        assert_eq!(
+            exact_in.allocation.routes.iter().map(|route| route.path.edges[0].pool_id.as_str()).collect::<BTreeSet<_>>(),
+            best_pools,
+        );
+
+        let search_out = xone_routing::exact_out::search_with_refinement_cutoff(
+            &graph, &pools, endpoints, (&total, &max_input), budget, execution(), refinement,
+        ).unwrap();
+        assert_eq!(search_out.candidate_limit_dropped, 4 - max_candidates);
+        let exact_out = optimize_with_refinement_cutoff(
+            &pools, &search_out.candidates, &total, &max_input, limits, optimization(), deadline,
+        ).unwrap();
+        assert_eq!(exact_out.single_route_baseline.unwrap().routes[0].edges[0].pool_id, pools[0].pool_id);
+        assert_eq!(exact_out.allocation.required_input, Amount(74u64.into()));
+        assert_eq!(
+            exact_out.allocation.routes.iter().map(|route| route.edges[0].pool_id.as_str()).collect::<BTreeSet<_>>(),
+            best_pools,
+        );
+    }
 }
 
 #[test]
