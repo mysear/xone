@@ -20,6 +20,7 @@ const ChainNativeCommitmentsV2 = "known-evm-native-commitments-v2"
 
 type ChainBlockBodyProof struct {
 	verifiedRPCBodyDigest           [32]byte                   // Local read only. Never accepted from serialized evidence.
+	bodyProvider                    [32]byte                   // Local endpoint identity for receipt-source qualification.
 	observedSettlement              []domain.BlockRef          // Local branch pins from the moving-head observation.
 	ObservedHead                    *RawBlock                  `json:"observed_head,omitempty"`
 	CanonicalBlock                  RawBlock                   `json:"canonical_block"`

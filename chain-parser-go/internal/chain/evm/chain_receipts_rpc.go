@@ -494,9 +494,10 @@ func (a *Adapter) ReadNativeReceiptCoverage(ctx context.Context, target RawBlock
 }
 func (a *Adapter) readNativeReceiptCoverageCached(ctx context.Context, target RawBlock, mode string, limits ReceiptProofLimits, cached *ChainBlockBodyProof) (VerifiedReceiptCoverage, error) {
 	return readNativeProofByProvider(ctx, a, limits, func(r *nativeProofReader) (VerifiedReceiptCoverage, error) {
-		// A cached body may have come from another provider. Qualify this
-		// endpoint at the pinned height before asking it for receipts.
-		if cached != nil && blockReferenceCheck(ctx) != nil {
+		// A cached body may have come from another provider. Qualify that
+		// endpoint before asking it for receipts, or recheck an explicitly
+		// pinned height even on the original endpoint.
+		if cached != nil && (blockReferenceCheck(ctx) != nil || cached.bodyProvider != r.providerDigest()) {
 			header, _, err := r.blockHashList(target.Number)
 			if err != nil {
 				return VerifiedReceiptCoverage{}, err
@@ -814,7 +815,17 @@ func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body Executi
 	if r.chainKey == "evm:137" && height < 80084800 {
 		scope = "canonical-header-transactions/system-observations-isolated"
 	}
-	return ChainBlockBodyProof{verifiedRPCBodyDigest: r.fullBodyDigest, Block: header.Block, CanonicalBlock: canonical, Header: body.Header, HeaderCommitment: header, RawTransactions: body.RawTransactions, UncommittedSystemTransactionIDs: system, BodyCoverageScope: scope, NativeSemantics: &sem, ProofBytesUsed: r.limits.MaxBytes - r.budget.remaining, TransactionEncodingAuthority: encodingAuthority}, nil
+	return ChainBlockBodyProof{
+		verifiedRPCBodyDigest: r.fullBodyDigest, bodyProvider: r.providerDigest(),
+		Block: header.Block, CanonicalBlock: canonical, Header: body.Header, HeaderCommitment: header,
+		RawTransactions: body.RawTransactions, UncommittedSystemTransactionIDs: system,
+		BodyCoverageScope: scope, NativeSemantics: &sem, ProofBytesUsed: r.limits.MaxBytes - r.budget.remaining,
+		TransactionEncodingAuthority: encodingAuthority,
+	}, nil
+}
+
+func (r *nativeProofReader) providerDigest() [32]byte {
+	return sha256.Sum256([]byte(r.client.URLs[0]))
 }
 
 // prepareCanonicalBody prepares signed encodings for the body verifier. Bor's

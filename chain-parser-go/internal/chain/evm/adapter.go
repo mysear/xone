@@ -357,8 +357,12 @@ func (a *Adapter) ReadCommittedReceipts(ctx context.Context, expected domain.Blo
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
+	ctx = WithPinnedBlockReference(ctx, expected)
 	block, err := a.readBlock(ctx, fmt.Sprintf("0x%x", expected.Number), true)
 	if err != nil {
+		if errors.Is(err, ErrPinnedBlockMismatch) {
+			return RawBlock{}, nil, errors.Join(ErrCommittedReceiptAnchor, err)
+		}
 		return RawBlock{}, nil, err
 	}
 	if observed, err := blockReference(a.Chain.Key, block); err != nil || observed != expected {

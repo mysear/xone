@@ -166,6 +166,54 @@ func TestPinnedTailReadSkipsAnotherBranchAndRequiresTwoReceiptWitnesses(t *testi
 	}
 }
 
+func TestCommittedReceiptRecoveryPinsTheJournalBlockBeforeProviderSelection(t *testing.T) {
+	wrong := newNativeHeadEndpoint()
+	first := newNativeHeadEndpoint()
+	second := newNativeHeadEndpoint()
+	parent := common.HexToHash(first.chain.Genesis)
+	stamp := time.Now().Unix() - 2
+	addHeadTestBlock(t, wrong, 25000001, parent, stamp-1)
+	_, hash := addHeadTestBlock(t, first, 25000001, parent, stamp)
+	addHeadTestBlock(t, second, 25000001, parent, stamp)
+	expected := domain.BlockRef{ChainKey: first.chain.Key, Number: 25000001, Hash: hash.Hex(),
+		ParentHash: parent.Hex(), TimestampMS: uint64(stamp * 1000)}
+	adapter := &Adapter{
+		Client: rpc.New([]string{wrong.serve(t).URL, first.serve(t).URL, second.serve(t).URL}, 5*time.Second, 16<<20),
+		Chain:  first.chain,
+	}
+	block, receipts, err := adapter.ReadCommittedReceipts(t.Context(), expected, 16)
+	if err != nil || block.Hash != expected.Hash || block.NativeCoverage == nil || len(receipts) != 0 {
+		t.Fatalf("committed block was not recovered: hash=%s, receipts=%d, err=%v", block.Hash, len(receipts), err)
+	}
+	if wrong.fullReads.Load() == 0 || wrong.receiptReads.Load() != 0 ||
+		first.receiptReads.Load() == 0 || second.receiptReads.Load() == 0 {
+		t.Fatal("receipt witnesses were not selected from the committed branch")
+	}
+}
+
+func TestCachedBodyRejectsAnAlternateBranchBeforeReadingReceipts(t *testing.T) {
+	opening := newNativeHeadEndpoint()
+	alternate := newNativeHeadEndpoint()
+	parent := common.HexToHash(opening.chain.Genesis)
+	stamp := time.Now().Unix() - 2
+	tag, _ := addHeadTestBlock(t, opening, 25000001, parent, stamp)
+	addHeadTestBlock(t, alternate, 25000001, parent, stamp-1)
+	limits, err := NativeRuntimeLimits(opening.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &Adapter{Client: rpc.New([]string{opening.serve(t).URL}, 5*time.Second, 16<<20), Chain: opening.chain}
+	proof, err := reader.ReadNativeBlockProof(t.Context(), tag, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.Client = rpc.New([]string{alternate.serve(t).URL}, 5*time.Second, 16<<20)
+	_, err = reader.readNativeReceiptCoverageCached(t.Context(), proof.Block, "bulk-auto", limits, &proof)
+	if err == nil || err.Error() != "NATIVE_PROOF_TARGET_IDENTITY" || alternate.receiptReads.Load() != 0 {
+		t.Fatalf("alternate fork reached receipt reads: err=%v, reads=%d", err, alternate.receiptReads.Load())
+	}
+}
+
 func TestAvalancheFinalizedHeaderReadsSettledReferenceWithoutBody(t *testing.T) {
 	f := newNormalNativeFixture(t, "avalanche-current")
 	f.full = nil
