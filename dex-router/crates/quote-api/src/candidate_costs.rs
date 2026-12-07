@@ -697,7 +697,7 @@ pub(crate) async fn disclose_shared_comparisons(
     let exact_out = matches!(selected, Selection::ExactOut(_));
     let ordered_fees_complete =
         selected.response()["quality"]["costRanking"]["costAdjustmentApplied"] == true;
-    let mut best: Option<(SharedObjective, Value)> = None;
+    let mut best: Option<(SharedObjective, Value, Value)> = None;
     let flows = shared_fee_order(&selected.response()["quality"], exact_out, |flow| {
         backend.supports_shared_scope(&selected, flow)
     })?;
@@ -705,7 +705,7 @@ pub(crate) async fn disclose_shared_comparisons(
     let mut shared_attempt_deadline_hits = 0;
     for (index, candidate) in flows.iter().enumerate() {
         let has_alternative = flows[index + 1..].iter().any(|candidate| candidate.supported);
-        let dominated = candidate.supported && best.as_ref().is_some_and(|(current, _)| {
+        let dominated = candidate.supported && best.as_ref().is_some_and(|(current, _, _)| {
             candidate.optimistic.compare(current, exact_out).is_lt()
         });
         let comparison = if dominated {
@@ -754,7 +754,7 @@ pub(crate) async fn disclose_shared_comparisons(
                 );
                 if best
                     .as_ref()
-                    .is_none_or(|(current, _)| score.compare(current, exact_out).is_gt())
+                    .is_none_or(|(current, _, _)| score.compare(current, exact_out).is_gt())
                 {
                     let costs = &shared["execution"]["costs"];
                     let mut choice = json!({
@@ -767,6 +767,8 @@ pub(crate) async fn disclose_shared_comparisons(
                         "output":shared["output"],
                         "objectiveAtoms":shared["objectiveAtoms"],
                         "feeAtoms":shared["feeAtoms"],
+                        "maxSellAmount":shared["maxSellAmount"],
+                        "minBuyAmount":shared["minBuyAmount"],
                         "executionBlockHash":backend.fixture().execution_environment.block_hash,
                         "executionFeeNative":costs["gasNative"],
                         "payerNetNativeDebit":costs["payerNetNativeDebit"],
@@ -776,7 +778,7 @@ pub(crate) async fn disclose_shared_comparisons(
                         "steps":candidate.evidence["candidate"]["steps"],
                     });
                     choice["selectionHash"] = xone_domain::hash(&choice)?.into();
-                    best = Some((score, choice));
+                    best = Some((score, choice, shared["execution"].clone()));
                 }
             }
             if let Some(index) = candidate.alternative_index {
@@ -820,8 +822,129 @@ pub(crate) async fn disclose_shared_comparisons(
         response["quality"]["budgetExhausted"] = true.into();
     }
     backend.check_current_prices()?;
-    if let Some((_, choice)) = best {
+    if let Some((_, choice, execution)) = best {
+        if response["verification"]["level"] != "VERIFIED" {
+            apply_shared_selection(&selected, response, &choice, &execution, exact_out)?;
+        }
         response["quality"]["costRanking"]["executionSelection"] = choice;
+    }
+    Ok(())
+}
+
+fn apply_shared_selection(
+    selected: &Selection,
+    quote: &mut Value,
+    choice: &Value,
+    execution: &Value,
+    exact_out: bool,
+) -> Result<()> {
+    recheck_execution_selection(choice, execution, selected.context(), exact_out)?;
+    let bad = || err("CANDIDATE_COST_DISCLOSURE_BINDING");
+    let input: Amount = serde_json::from_value(choice["input"].clone()).map_err(|_| bad())?;
+    let output: Amount = serde_json::from_value(choice["output"].clone()).map_err(|_| bad())?;
+    let steps = choice["steps"]
+        .as_array()
+        .filter(|steps| !steps.is_empty())
+        .ok_or_else(bad)?;
+    let mut pool_ids = Vec::new();
+    for step in steps {
+        let edges = step["edges"]
+            .as_array()
+            .filter(|edges| !edges.is_empty())
+            .ok_or_else(bad)?;
+        for edge in edges {
+            pool_ids.push(edge["pool_id"].as_str().ok_or_else(bad)?);
+        }
+    }
+    let protocols = selected.view().protocol_bindings(pool_ids)?;
+    let fields = quote.as_object_mut().ok_or_else(bad)?;
+    let mut ordered = serde_json::Map::new();
+    for field in [
+        "consumedIn",
+        "grossBuyAmount",
+        "minBuyAmount",
+        "costs",
+        "routes",
+        "protocolViewIds",
+        "routeSettlements",
+        "routeSettlementHash",
+        "requiredSellAmount",
+        "maxSellAmount",
+        "unusedInputBudget",
+        "outputSurplus",
+        "intermediateSurplus",
+    ] {
+        if let Some(value) = fields.remove(field) {
+            ordered.insert(field.into(), value);
+        }
+    }
+    ordered.insert("planHash".into(), quote["planHash"].clone());
+    let mut costs = execution["costs"].clone();
+    for field in [
+        "proposalActivationCostBuyToken",
+        "ignoredConfiguredActivationCostBuyToken",
+        "configuredActivationCostApplied",
+    ] {
+        costs[field] = ordered["costs"][field].clone();
+    }
+    costs["scope"] = "SELECTED_LOCAL_SHARED_TRANSACTION".into();
+    costs["executionSelectionHash"] = choice["selectionHash"].clone();
+    costs["completeQuoteCosts"] = false.into();
+    costs["quoteRankingApplied"] = true.into();
+    costs["tokenValuationStatus"] = "CONFIGURED_ORACLE_AUTHORIZED_WITH_PER_SIDE_AVAILABILITY".into();
+    costs["rankingObjective"] = json!({
+        "token": cost_token(selected.context(), exact_out),
+        "signedAmountAtoms": choice["objectiveAtoms"],
+        "feeAtoms": choice["feeAtoms"],
+        "chainFeeCompleteness": costs["chainFeeCompleteness"],
+    });
+    costs["sourceEvidence"] = json!({
+        "kind":"SAME_SELECTED_SHARED_LOCAL_EXECUTION", "planHash":quote["planHash"],
+        "candidateHash":choice["candidateHash"], "sharedBasisPlanHash":choice["sharedBasisPlanHash"],
+        "bindingHash":choice["bindingHash"], "bundleHash":execution["bundleHash"],
+        "workerHash":execution["workerHash"], "quoteViewId":quote["quoteViewId"],
+        "snapshotRef":quote["snapshotRef"], "priceBookHash":choice["priceBookHash"],
+        "publicationRevision":choice["publicationRevision"], "productionVerified":false,
+    });
+    if exact_out {
+        let budget: Amount =
+            serde_json::from_value(quote["inputBudget"].clone()).map_err(|_| bad())?;
+        let target: Amount = serde_json::from_value(quote["buyAmount"].clone()).map_err(|_| bad())?;
+        if input > budget || output < target {
+            return Err(bad());
+        }
+        quote["requiredSellAmount"] = choice["input"].clone();
+        quote["maxSellAmount"] = choice["maxSellAmount"].clone();
+        quote["unusedInputBudget"] = Amount(budget.0 - &input.0).to_string().into();
+        quote["outputSurplus"] = Amount(&output.0 - target.0).to_string().into();
+        quote["intermediateSurplus"] = json!({});
+    } else if quote["sellAmount"] != choice["input"] || quote["refund"] != "0" {
+        return Err(bad());
+    }
+    quote["consumedIn"] = choice["input"].clone();
+    quote["grossBuyAmount"] = choice["output"].clone();
+    quote["minBuyAmount"] = choice["minBuyAmount"].clone();
+    quote["protocolViewIds"] = json!(protocols);
+    quote["routes"] = choice["steps"].clone();
+    quote["routeKind"] = choice["kind"].clone();
+    quote["executionSelectionHash"] = choice["selectionHash"].clone();
+    quote["costs"] = costs;
+    quote["verification"]["reason"] = "SHARED_EXECUTION_SIMULATED_WITH_LOCAL_STATE".into();
+    quote["quality"]["orderedExecution"] = ordered.into();
+    quote["quality"]["optimalityClaim"] =
+        "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS".into();
+    let ranking = &mut quote["quality"]["costRanking"];
+    for field in ["sharedSuffixComparison", "sharedPrefixComparison", "sharedDagComparison"] {
+        if ranking[field]["candidateHash"] == choice["candidateHash"] {
+            ranking[field]["appliedToQuote"] = true.into();
+        }
+    }
+    if let Some(alternatives) = ranking["sharedAlternativeComparisons"].as_array_mut() {
+        for comparison in alternatives {
+            if comparison["candidateHash"] == choice["candidateHash"] {
+                comparison["appliedToQuote"] = true.into();
+            }
+        }
     }
     Ok(())
 }
@@ -962,6 +1085,8 @@ async fn compare_shared(
                         v.bound.binding_hash,
                         v.bound.sell_amount,
                         v.bound.buy_amount,
+                        v.bound.max_sell_amount,
+                        v.bound.min_buy_amount,
                     )
                 })
             }),
@@ -973,6 +1098,8 @@ async fn compare_shared(
                         v.bound.binding_hash,
                         v.bound.sell_amount,
                         v.bound.buy_amount,
+                        v.bound.max_sell_amount,
+                        v.bound.min_buy_amount,
                     )
                 })
             }),
@@ -984,11 +1111,13 @@ async fn compare_shared(
                         v.bound.binding_hash,
                         v.bound.sell_amount,
                         v.bound.buy_amount,
+                        v.bound.max_sell_amount,
+                        v.bound.min_buy_amount,
                     )
                 })
             }),
     };
-    let (shared_hash, shared_input, shared_output) = match binding {
+    let (shared_hash, shared_input, shared_output, max_sell, min_buy) = match binding {
         Ok(Some(binding)) => binding,
         Ok(None) => {
             return Ok(Some(status(&format!(
@@ -1135,6 +1264,7 @@ async fn compare_shared(
         "ordered":{"bindingHash":hash,"input":ordered_input,"output":ordered_output,
             "feeAtoms":ordered_fee,"objectiveAtoms":ordered_objective.net.to_string()},
         "shared":{"bindingHash":shared_hash,"input":shared_input,"output":shared_output,
+            "maxSellAmount":max_sell,"minBuyAmount":min_buy,
             "feeAtoms":shared_fee,"objectiveAtoms":shared_objective.net.to_string(),"execution":shared},
     })))
 }
@@ -1163,6 +1293,20 @@ pub(crate) fn recheck_execution_selection(
     let binding = choice["bindingHash"].as_str().ok_or_else(bad)?;
     let input = parse("input")?;
     let output = parse("output")?;
+    let maximum = parse("maxSellAmount")?;
+    let minimum = parse("minBuyAmount")?;
+    if input > maximum || output < minimum {
+        return Err(bad());
+    }
+    if exact_out {
+        if response["outcome"]["unused_input_budget"] != Amount(maximum.0 - &input.0).to_string()
+            || output != minimum
+        {
+            return Err(bad());
+        }
+    } else if input != maximum {
+        return Err(bad());
+    }
     let fee = audited_cost(response, binding, context, &input, &output, exact_out)
         .map_err(|_| bad())?
         .ok_or_else(bad)?;
@@ -1959,12 +2103,24 @@ mod tests {
         response["costs"]["transactionEconomics"]["priceBookHash"] = "prices".into();
         response["costs"]["transactionEconomics"]["publicationRevision"] = 1.into();
         for (exact_out, objective) in [(false, "6"), (true, "16")] {
+            response["outcome"]["unused_input_budget"] =
+                if exact_out { "1".into() } else { Value::Null };
             let choice = json!({
                 "bindingHash":"binding", "input":"12", "output":"10",
+                "maxSellAmount":if exact_out { "13" } else { "12" },
+                "minBuyAmount":if exact_out { "10" } else { "9" },
                 "feeAtoms":"4", "objectiveAtoms":objective, "executionFeeNative":"5",
                 "payerNetNativeDebit":"3", "priceBookHash":"prices", "publicationRevision":1,
             });
             recheck_execution_selection(&choice, &response, &context, exact_out).unwrap();
+            let mut changed_choice = choice.clone();
+            changed_choice["maxSellAmount"] = "14".into();
+            assert_eq!(
+                recheck_execution_selection(&changed_choice, &response, &context, exact_out)
+                    .unwrap_err()
+                    .0,
+                "EXECUTION_SELECTION_HASH_MISMATCH"
+            );
             let mut changed = response.clone();
             changed["costs"]["gasNative"] = "6".into();
             assert_eq!(

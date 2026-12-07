@@ -137,6 +137,7 @@ def scenario(binary, bank_path, report, directory, mode):
                     q = json.load(response)
                 (directory / (endpoint + '.json')).write_text(json.dumps(q) + '\n')
                 ranking = q['quality']['costRanking']
+                q = q | q['quality'].get('orderedExecution', {})
                 rows = ranking['candidateExecutions']
                 require(len(q['routes']) == 2 and len({r.get('path', r)['edges'][-1]['pool_id'] for r in q['routes']}) == 1, 'expected shared final pool')
                 audit_shared_suffix(q, binding['pools'], exact)
@@ -432,10 +433,11 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             status, quote = post('/v1/' + endpoint, info[key])
             require(status == 200, str(quote))
             candidate = quote['quality'][quality_field]
+            ordered_quote = quote | quote['quality'].get('orderedExecution', {})
             if flow == 'suffix':
-                audit_shared_suffix(quote, report['binding']['pools'], exact_out)
+                audit_shared_suffix(ordered_quote, report['binding']['pools'], exact_out)
             else:
-                version = {'prefix': '2', 'dag': '3'}[flow]
+                version = {'prefix': '3', 'dag': '4'}[flow]
                 require(candidate['executionSupported'] == (mode != 'missing-executor')
                         and candidate['basisPlanHash'] == quote['planHash']
                         and candidate['candidateHash'] == digest([
@@ -443,7 +445,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         ]), f'{flow} evidence or execution availability mismatch')
                 steps = candidate['candidate']['steps']
                 if flow == 'prefix':
-                    require(len(steps) == len(quote['routes']) + 1 and
+                    require(len(steps) == len(ordered_quote['routes']) + 1 and
                             int(steps[0]['amountOut']) == sum(int(step['amountIn']) for step in steps[1:]),
                             'shared prefix amount conservation')
                 else:
@@ -469,7 +471,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             str(comparison))
                     (output / 'quote.json').write_text(json.dumps(quote) + '\n')
                     return
-                require(comparison['status'] == 'COMPARED' and not comparison['appliedToQuote'], str(comparison))
+                require(comparison['status'] == 'COMPARED', str(comparison))
                 require(comparison['candidateHash'] == candidate['candidateHash'] and
                         comparison['basisPlanHash'] == quote['planHash'] and
                         comparison['priceBookHash'] == ranking['priceBookHash'] and
@@ -506,8 +508,24 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     require(choice['selectionHash'] == digest({
                         key: value for key, value in choice.items() if key != 'selectionHash'
                     }), 'selected shared plan hash mismatch')
+                    require(comparison['appliedToQuote']
+                            and quote['executionSelectionHash'] == choice['selectionHash']
+                            and quote['routeKind'] == choice['kind']
+                            and quote['consumedIn'] == choice['input']
+                            and quote['grossBuyAmount'] == choice['output']
+                            and quote['minBuyAmount'] == choice['minBuyAmount']
+                            and quote['routes'] == choice['steps']
+                            and quote['costs']['bindingHash'] == choice['bindingHash']
+                            and quote['costs']['rankingObjective']['signedAmountAtoms'] == choice['objectiveAtoms'],
+                            'quote did not publish the selected amounts, topology and fees')
+                    if exact_out:
+                        require(quote['requiredSellAmount'] == choice['input']
+                                and quote['maxSellAmount'] == choice['maxSellAmount']
+                                and int(quote['unusedInputBudget']) == int(quote['inputBudget']) - int(choice['input']),
+                                'selected ExactOut limits do not match the quote')
                 else:
-                    require(choice is None, 'ordered split remained preferable')
+                    require(choice is None and not comparison['appliedToQuote']
+                            and 'executionSelectionHash' not in quote, 'ordered split remained preferable')
             path = f"/v1/quotes/{quote['quoteId']}/simulate"
             status, replay = post(path, {candidate_field: candidate['candidateHash']})
             require(status == 200 and replay['verification']['success'], str(replay))
@@ -532,8 +550,9 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 requests = [{candidate_field: candidate['candidateHash']}]
                 if selection:
                     requests.append({'executionSelectionHash': selection['selectionHash']})
-                status, invalid = post(build_path, {'checkEvmSimulation': True})
-                require(status == 400 and invalid['error'] == 'INVALID_BUILD_REQUEST', str(invalid))
+                if not quote.get('executionSelectionHash'):
+                    status, invalid = post(build_path, {'checkEvmSimulation': True})
+                    require(status == 400 and invalid['error'] == 'INVALID_BUILD_REQUEST', str(invalid))
                 for selected in requests:
                     request = selected | {'checkEvmSimulation': True}
                     status, checked = post(path, request)
@@ -609,9 +628,14 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and selected_build['transaction'] == built['transaction']
                             and selected_build['bindingHash'] == chosen['bindingHash']
                             and selected_build['simulationEvidenceHash'] == digest(selected_replay), str(selected_build))
+                    if quote.get('executionSelectionHash'):
+                        status, default_replay = post(path, {})
+                        require(status == 200 and default_replay == selected_replay, str(default_replay))
+                        status, default_build = post(build_path, {})
+                        require(status == 200 and default_build == selected_build, str(default_build))
             status, invalid = post(build_path, {candidate_field: '0' * 64})
             require(status == 422 and invalid['error'] == mismatch, str(invalid))
-            if not compare or flow == 'suffix':
+            if not quote.get('executionSelectionHash') and (not compare or flow == 'suffix'):
                 status, invalid = post(build_path, {})
                 default_error = 'EXECUTION_ADAPTER_UNSUPPORTED' if exact_out else 'INDEPENDENT_SIMULATION_UNAVAILABLE'
                 require(status == 422 and invalid['error'] == default_error, str(invalid))

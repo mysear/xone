@@ -42,6 +42,8 @@ VERIFIED返回INDEPENDENT_SIMULATION_UNAVAILABLE（422）；POST /v1/quotes/{id}
 
 配置标准 V2 共享后缀执行器时，`POST /v1/quotes/{id}/build` 可接收报价 `quality.sharedSuffix.candidateHash` 对应的 `sharedSuffixCandidateHash`。服务按报价快照重放选中的 ExactIn 或 ExactOut 候选，校验授权和成交后返回绑定报价、候选、仿真证据和 calldata 的未签名交易模板。模板的权威为 `PROVIDED_LOCAL_STATE`，`ready` 和 `verified` 均为 `false`。
 
+配置费用比较及共享执行器后，已通过本地独立仿真的共享前缀、后缀或 DAG 若在费用后目标上胜出，`INDICATIVE` 报价会发布该方案的金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额和路线可在 `quality.orderedExecution` 核对。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。`VERIFIED` 报价继续使用其独立验证所覆盖的方案。
+
 内部状态源由本项目配置的journal.source_urls指定。开发源使用同一个内部测试凭据；生产多租户/隔离凭据和Kafka尚未接通。跨项目联调工具会自动生成临时凭据。
 
 配置历史 OP 仿真、授权原生币估值和至少两个候选的比较预算后，先用 `POST /v1/quotes/{id}/simulate` 的 `signedOpTransaction` 为各候选保存同一快照的签名仿真结果，再调用 `POST /v1/quotes/{id}/compare-signed-op`，请求体为 `{"alternateQuoteIds":["<其他报价 ID>"]}`。各报价须有相同的调用方、收款方、买卖币、滑点和订单金额约束。结果返回 `preferredQuoteId`、逐候选费用、交易与回执摘要及 `comparisonHash`。范围为请求列出的本地已签名交易的链费，授权或资金准备等额外操作另行评估。

@@ -87,7 +87,8 @@ function tokenHopLowerBound(destinations, sellToken, buyToken, limit) {
 }
 export function routeView(route, settlement) {
   const path = route.path || route;
-  const tokens = path.tokens || [];
+  const edges = path.edges || [];
+  const tokens = path.tokens || [edges[0]?.from_token, ...edges.map(edge => edge.to)].filter(Boolean);
   const amounts = settlement?.amounts ?? path.amounts;
   const suppliedUnits = settlement?.amountUnits ?? path.amount_units;
   const units = Array.isArray(amounts) && (suppliedUnits == null
@@ -98,8 +99,8 @@ export function routeView(route, settlement) {
     && tokens.length === units.length && units.every(unit => ['token-atom', 'bentobox-share'].includes(unit));
   return {
     tokens,
-    pools: (path.edges || []).map(e => e.pool_id || e.poolId),
-    protocols: [...new Set((path.edges || []).map(e => e.protocol))],
+    pools: edges.map(e => e.pool_id || e.poolId),
+    protocols: [...new Set(edges.map(e => e.protocol))],
     input: route.amount_in ?? route.amountIn ?? path.amount_in ?? '—',
     output: route.amount_out ?? route.amountOut ?? path.amount_out ?? '—',
     ...(hasTrace ? {settlements: amounts.map((amount, i) => {

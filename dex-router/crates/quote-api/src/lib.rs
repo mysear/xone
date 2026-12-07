@@ -1966,7 +1966,7 @@ async fn build_transaction(
         Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
     api.authorize(&headers).map_err(failure)?;
     api.rate_limit().map_err(failure)?;
-    let request: BuildRequest =
+    let mut request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
     if !valid_shared_candidate_request([
         request.shared_prefix_candidate_hash.as_deref(),
@@ -1976,10 +1976,17 @@ async fn build_transaction(
     ]) {
         return Err(failure(err("INVALID_BUILD_REQUEST")));
     }
-    let shared = request.shared_prefix_candidate_hash.is_some()
+    let explicit_shared = request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some()
         || request.execution_selection_hash.is_some();
+    if !explicit_shared && api.local_simulation.is_some() {
+        let cached = load_simulation_quote(&api, &id)?;
+        request.execution_selection_hash = cached.response()["executionSelectionHash"]
+            .as_str()
+            .map(str::to_owned);
+    }
+    let shared = explicit_shared || request.execution_selection_hash.is_some();
     let verified_v2 = !shared
         && api.local_simulation.as_ref().is_some_and(|backend| {
             backend.fixture().execution_environment.fork == "cancun"
@@ -2405,8 +2412,20 @@ async fn run_simulation(
                 .shared_suffix_candidate_hash
                 .map(local_simulation::SharedCandidate::Suffix)
         });
+    let selection_hash = simulation_request.execution_selection_hash.or_else(|| {
+        if shared_candidate.is_some()
+            || simulation_request.signed_evm_transaction.is_some()
+            || simulation_request.signed_op_transaction.is_some()
+            || simulation_request.check_trident_source_state
+        {
+            return None;
+        }
+        cached.response()["executionSelectionHash"]
+            .as_str()
+            .map(str::to_owned)
+    });
     let execution_selection =
-        if let Some(selection_hash) = simulation_request.execution_selection_hash {
+        if let Some(selection_hash) = selection_hash {
             let choice = &cached.response()["quality"]["costRanking"]["executionSelection"];
             let bad = || failure(err("EXECUTION_SELECTION_HASH_MISMATCH"));
             if choice["selectionHash"].as_str() != Some(selection_hash.as_str()) {
