@@ -1782,6 +1782,52 @@ async fn head_first_keeps_the_session_through_expired_direct_and_buffered_banks(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_first_assembles_a_buffered_bank_while_the_latest_manifest_is_missing() {
+    let mut h = Harness::new().await;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.connect_timeout_ms = 2_000;
+    cfg.idle_timeout_ms = 2_000;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let c = h.connection().await;
+    assert_eq!(c.request.from_slot, None);
+
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
+    h.send_block(&c, 101, true).await;
+    h.send_block(&c, 102, true).await;
+    wait(&parser, |s| s.captured_cursor == 6 && s.buffered_frames == 5).await;
+
+    h.save_manifest(&h.manifest(&c, 101));
+    wait(&parser, |s| {
+        s.complete_bank_slot == Some(101)
+            && s.received_bank_slot == Some(102)
+            && s.phase == "AWAITING_NATIVE_MANIFEST"
+    })
+    .await;
+    let pending = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(pending.session_id, c.session);
+    assert_eq!(pending.published_bank_slot, None);
+    assert_eq!(pending.committed_cursor, 0);
+    assert!(!baseline(&url).await.status().is_success());
+
+    h.save_manifest(&h.manifest(&c, 102));
+    wait(&parser, |s| s.phase == "LIVE" && s.committed_cursor == 6).await;
+    let current = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(current.session_id, c.session);
+    assert_eq!(current.buffered_frames, 0);
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 102);
+    let evidence: Value = serde_json::from_str(snapshot["source"].as_str().unwrap()).unwrap();
+    let intermediate = evidence["intermediate_manifests"].as_array().unwrap();
+    assert_eq!(intermediate.len(), 1);
+    assert_eq!(intermediate[0]["blockhash"], blockhash(101));
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_buffered_finalized_boundary_keeps_the_intermediate_bank_unpublished() {
     let mut h = Harness::new().await;
     let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();

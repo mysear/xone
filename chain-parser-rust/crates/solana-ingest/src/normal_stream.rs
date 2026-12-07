@@ -8,6 +8,7 @@ use crate::{
     yellowstone::{Subscription, TransportConfig},
 };
 use serde::{Deserialize, Serialize};
+use std::ops::Bound::{Excluded, Unbounded};
 use xone_config::{YellowstoneConfig, YellowstoneSourceConfig};
 use xone_domain::SnapshotRef;
 
@@ -682,7 +683,8 @@ impl Parser {
                             "{}-{}-{}.json",
                             record.frame.source.session_id, bank.slot, bank.bank_id
                         );
-                        let path = self.config.resolve(&source.manifest_directory).join(filename);
+                        let manifest_dir = self.config.resolve(&source.manifest_directory);
+                        let path = manifest_dir.join(filename);
                         let replay_anchor = !published_in_session && from.is_some();
                         let (manifest_budget, manifest_timeout) = if replay_anchor {
                             (cfg.connect_timeout_ms, "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT")
@@ -729,40 +731,48 @@ impl Parser {
                                 }
                                 break proof;
                             }
-                            // HEAD_FIRST may qualify a newer finalized Bank as
-                            // the initial anchor. Retained replay and an active
-                            // assembler still require every parent transition.
-                            if let Some(later) = finalized_notices.last_key_value()
-                                .map(|(_, notice)| &notice.bank)
-                                .filter(|later| head_first && later.slot > bank.slot)
-                            {
-                                let later_path = self.config.resolve(&source.manifest_directory).join(
-                                    format!("{}-{}-{}.json", session_id, later.slot, later.bank_id),
-                                );
-                                match BankManifest::load(
-                                    &later_path, cfg, &target, &catalog, &record.frame.source, later,
-                                ) {
-                                    Ok(later_proof) => {
-                                        if skip_expired_anchor(&later_proof) {
+                            // HEAD_FIRST can start assembling from any proven
+                            // buffered anchor. The newest notice can still be
+                            // waiting for a manifest while its parent is ready.
+                            if head_first {
+                                for (_, notice) in finalized_notices.range((Excluded(bank.slot), Unbounded)).rev() {
+                                    if *stop.borrow() {
+                                        return Ok(());
+                                    }
+                                    if tokio::time::Instant::now() >= proof_deadline {
+                                        return Err(err(proof_timeout));
+                                    }
+                                    let later = &notice.bank;
+                                    let later_path = manifest_dir.join(
+                                        format!("{}-{}-{}.json", session_id, later.slot, later.bank_id),
+                                    );
+                                    let later_proof = match BankManifest::load(
+                                        &later_path, cfg, &target, &catalog, &record.frame.source, later,
+                                    ) {
+                                        Ok(proof) => proof,
+                                        Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => continue,
+                                        Err(error) => return Err(error),
+                                    };
+                                    if tokio::time::Instant::now() >= proof_deadline {
+                                        return Err(err(proof_timeout));
+                                    }
+                                    if skip_expired_anchor(&later_proof) {
+                                        continue 'receive_session;
+                                    }
+                                    require_fresh(self, later_proof.manifest.timestamp_ms)?;
+                                    for sequence in buffered.clone() {
+                                        let queued = tokio::select! {
+                                            biased;
+                                            _ = stop.changed() => return Ok(()),
+                                            _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
+                                            result = writer.read_captured(sequence) => result?,
+                                        };
+                                        if project_yellowstone(&queued, limits)?.bank() == Some(later) {
+                                            buffered.start = sequence;
                                             continue 'receive_session;
                                         }
-                                        require_fresh(self, later_proof.manifest.timestamp_ms)?;
-                                        for sequence in buffered.clone() {
-                                            let queued = tokio::select! {
-                                                biased;
-                                                _ = stop.changed() => return Ok(()),
-                                                _ = tokio::time::sleep_until(proof_deadline) => return Err(err(proof_timeout)),
-                                                result = writer.read_captured(sequence) => result?,
-                                            };
-                                            if project_yellowstone(&queued, limits)?.bank() == Some(later) {
-                                                buffered.start = sequence;
-                                                continue 'receive_session;
-                                            }
-                                        }
-                                        return Err(err("STREAM_BUFFERED_FRAME_IDENTITY"));
                                     }
-                                    Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => {}
-                                    Err(error) => return Err(error),
+                                    return Err(err("STREAM_BUFFERED_FRAME_IDENTITY"));
                                 }
                             }
                             // Keep the same durable frame. A native manifest can arrive

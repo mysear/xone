@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana HEAD_FIRST 按从新到旧顺序检查缓冲中已 finalized 的 Bank。较新的清单尚未到达时，可以先装配已取证的中间 Bank，保留同会话的原始帧和原生清单。更高的 finalized 边界补齐证明后才发布基线。新增连续两块缺清单、较低块先取得证明的回归，功能测试待统一执行。 [连续流恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [回归用例](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+
 - 独立池网格为 ExactIn 和 ExactOut 按原金额规则保留最多四个完整拆单。数学排名第一的组合未通过交易准入时，在网格评估预算内按排名整单回放备选，核对原池状态和精确数量。仍为后续有序搜索保留预算。报价策略更新为 `/156`，两种方向的准入回归待统一执行。 [ExactIn 网格](dex-router/crates/optimizer/src/search.rs) · [ExactOut 网格](dex-router/crates/optimizer/src/exact_out.rs)
 
 - Solana HEAD_FIRST 在同一 Yellowstone 会话内跳过已过期的 Bank，原始帧继续留在 WAL，新鲜 Bank 验证完成后才发布基线。缓冲中发现的过期 Bank 同样处理，连续回放仍逐段核对父链。新增直接帧和缓冲帧过期后发布同会话新基线的回归，功能测试待统一执行。 [连续流恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
