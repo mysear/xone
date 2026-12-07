@@ -941,6 +941,7 @@ pub(super) struct SharedComparisonResult {
     pub(super) ranked: Vec<PreferredShared>,
     pub(super) comparable_count: usize,
     pub(super) refinement_deadline_hit: bool,
+    pub(super) valuation_incomplete: bool,
 }
 
 impl SharedComparisonResult {
@@ -1057,6 +1058,7 @@ pub(super) async fn disclose_shared_comparisons(
     deadline: Instant,
     response: &mut Value,
     verified_limit: Option<usize>,
+    ordered_available: bool,
 ) -> Result<SharedComparisonResult> {
     let mut additional_attempts = 0;
     let exact_out = matches!(selected, Selection::ExactOut(_));
@@ -1091,6 +1093,7 @@ pub(super) async fn disclose_shared_comparisons(
                     has_alternative,
                 },
                 verified_limit.is_some(),
+                ordered_available,
             ).await?
         };
         if let Some(mut comparison) = comparison {
@@ -1100,6 +1103,7 @@ pub(super) async fn disclose_shared_comparisons(
             }
             if comparison["status"] == "SIMULATION_DEADLINE_EXHAUSTED" {
                 response["quality"]["costRanking"]["sharedSimulationDeadlineHit"] = true.into();
+                result.refinement_deadline_hit = true;
             }
             if comparison["reason"] == "SIMULATION_ATTEMPT_DEADLINE" {
                 shared_attempt_deadline_hits += 1;
@@ -1115,8 +1119,10 @@ pub(super) async fn disclose_shared_comparisons(
                 SharedFlow::Prefix => ("sharedPrefixComparison", "SHARED_PREFIX"),
                 SharedFlow::Dag => ("sharedDagComparison", "SHARED_DAG"),
             };
-            let outranks_ordered = comparison["preferred"] == kind;
-            if ordered_fees_complete && comparison["status"] == "COMPARED"
+            let outranks_ordered = !ordered_available || comparison["preferred"] == kind;
+            result.valuation_incomplete |=
+                comparison["status"].as_str().is_some_and(|status| status.ends_with("_VALUATION_UNAVAILABLE"));
+            if (!ordered_available || ordered_fees_complete) && comparison["status"] == "COMPARED"
                 && (outranks_ordered || verified_limit.is_some())
             {
                 let shared = &comparison["shared"];
@@ -1205,9 +1211,6 @@ pub(super) async fn disclose_shared_comparisons(
         response["quality"]["budgetExhausted"] = true.into();
     }
     backend.check_current_prices()?;
-    if let Some(preferred) = result.ranked.first().filter(|candidate| candidate.outranks_ordered) {
-        response["quality"]["costRanking"]["executionSelection"] = preferred.choice.clone();
-    }
     Ok(result)
 }
 
@@ -1345,6 +1348,18 @@ fn apply_shared_selection(
             "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS"
         }.into();
     let ranking = &mut quote["quality"]["costRanking"];
+    if choice["scope"] == SHARED_ONLY_FEE_SCOPE {
+        ranking["scope"] = SHARED_ONLY_FEE_SCOPE.into();
+        ranking["costAdjustmentApplied"] = true.into();
+        ranking["chainFeeCompleteness"] = "LOCAL_EVM_ONLY".into();
+        ranking["priceBookHash"] = choice["priceBookHash"].clone();
+        ranking["publicationRevision"] = choice["publicationRevision"].clone();
+        ranking["objective"] = if exact_out {
+            "MINIMUM_INPUT_PLUS_CANDIDATE_COST"
+        } else {
+            "MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST"
+        }.into();
+    }
     for field in ["sharedSuffixComparison", "sharedPrefixComparison", "sharedDagComparison"] {
         if ranking[field]["candidateHash"] == choice["candidateHash"] {
             ranking[field]["appliedToQuote"] = true.into();
@@ -1506,6 +1521,8 @@ fn shared_binding_outside_scope(code: &str) -> bool {
             | "EXECUTION_FACTORY_CODE_MISMATCH" | "EXECUTION_PATH_MISMATCH")
 }
 
+const SHARED_ONLY_FEE_SCOPE: &str = "LOCAL_EVM_SHARED_EXECUTION_FEES";
+
 async fn compare_shared(
     config: &Arc<ConfigSnapshot>,
     backend: &Arc<LocalSimulation>,
@@ -1517,6 +1534,7 @@ async fn compare_shared(
         has_alternative,
     }: SharedFeeBudget,
     compare_below_ordered: bool,
+    ordered_available: bool,
 ) -> Result<Option<Value>> {
     let quote = selected.response();
     let flow = ranked.flow;
@@ -1531,7 +1549,7 @@ async fn compare_shared(
     let ranking = &quote["quality"]["costRanking"];
     let ordered = &ranking["selectedExecution"];
     let status = |code: &str| json!({"status":code,"candidateHash":candidate_hash,"attempts":0});
-    if ordered["verification"]["success"] != true {
+    if ordered_available && ordered["verification"]["success"] != true {
         return Ok(Some(status("ORDERED_EXECUTION_UNAVAILABLE")));
     }
     if !ranked.supported {
@@ -1542,13 +1560,10 @@ async fn compare_shared(
     if Instant::now() >= deadline {
         return Ok(Some(status("SIMULATION_DEADLINE_EXHAUSTED")));
     }
+    let prior_attempts = ranking["simulationAttempts"].as_u64()
+        .unwrap_or(if ordered_available { u64::MAX } else { 0 });
     let remaining_attempts = (config.config.simulation.candidate_cost_max_plans as u64)
-        .saturating_sub(
-            ranking["simulationAttempts"]
-                .as_u64()
-                .unwrap_or(u64::MAX)
-                .saturating_add(additional_attempts),
-        );
+        .saturating_sub(prior_attempts.saturating_add(additional_attempts));
     if remaining_attempts == 0 {
         return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
     }
@@ -1568,7 +1583,7 @@ async fn compare_shared(
         }
         Err(e) => return Err(e),
     };
-    if ordered["costs"]["scope"] != "DECLARED_LOCAL_EVM_TRANSACTION" {
+    if ordered_available && ordered["costs"]["scope"] != "DECLARED_LOCAL_EVM_TRANSACTION" {
         return Ok(Some(status("ORDERED_FEE_SCOPE_UNSUPPORTED")));
     }
     let context = selected.context();
@@ -1584,33 +1599,29 @@ async fn compare_shared(
             true,
         ),
     };
-    let hash = backend.candidate_binding(config, selected)?;
-    let Some(ordered_fee) = audited_cost(
-        ordered,
-        &hash,
-        context,
-        ordered_input,
-        ordered_output,
-        exact_out,
-    )?
-    else {
-        return Ok(Some(status("ORDERED_VALUATION_UNAVAILABLE")));
+    let Some((price_book, revision)) = backend.price_identity() else {
+        return Ok(Some(status(&format!("{preferred_shared}_VALUATION_UNAVAILABLE"))));
     };
-    let ordered_objective = SharedObjective::new(
-        ordered_input.clone(),
-        ordered_output.clone(),
-        &ordered_fee,
-        exact_out,
-    );
-    let best_possible_shared = SharedObjective::new(
-        shared_input.clone(),
-        shared_output.clone(),
-        &Amount::zero(),
-        exact_out,
-    );
-    if !compare_below_ordered && best_possible_shared.compare(&ordered_objective, exact_out).is_lt() {
-        return Ok(Some(status("SHARED_ZERO_FEE_BOUND_DOMINATED")));
-    }
+    let valuation = json!({"priceBookHash":price_book,"publicationRevision":revision});
+    let baseline = if ordered_available {
+        let hash = backend.candidate_binding(config, selected)?;
+        let Some(fee) = audited_cost(ordered, &hash, context, ordered_input, ordered_output, exact_out)? else {
+            return Ok(Some(status("ORDERED_VALUATION_UNAVAILABLE")));
+        };
+        if !valuation_matches(&valuation, ranking)
+            || !valuation_matches(&valuation, &ordered["costs"]["transactionEconomics"])
+        {
+            return Err(err("CANDIDATE_COST_VALUATION_BINDING"));
+        }
+        let objective = SharedObjective::new(ordered_input.clone(), ordered_output.clone(), &fee, exact_out);
+        let upper_bound = SharedObjective::new(shared_input.clone(), shared_output.clone(), &Amount::zero(), exact_out);
+        if !compare_below_ordered && upper_bound.compare(&objective, exact_out).is_lt() {
+            return Ok(Some(status("SHARED_ZERO_FEE_BOUND_DOMINATED")));
+        }
+        Some((hash, fee, objective))
+    } else {
+        None
+    };
     let execution_deadline = fee_attempt_deadline(
         Instant::now(),
         deadline,
@@ -1654,25 +1665,26 @@ async fn compare_shared(
             ))
         }
     };
-    let Some(shared_fee) = audited_cost(
+    let shared_fee = audited_cost(
         &shared,
         &shared_hash,
         context,
         &shared_input,
         &shared_output,
         exact_out,
-    )?
-    else {
+    )?;
+    if shared["verification"]["success"] != true {
+        return Ok(Some(
+            json!({"status":format!("{preferred_shared}_EXECUTION_UNAVAILABLE"),"candidateHash":candidate_hash,"attempts":1}),
+        ));
+    }
+    let Some(shared_fee) = shared_fee else {
         return Ok(Some(
             json!({"status":format!("{preferred_shared}_VALUATION_UNAVAILABLE"),"candidateHash":candidate_hash,"attempts":1}),
         ));
     };
     let economics = &shared["costs"]["transactionEconomics"];
-    let ordered_economics = &ordered["costs"]["transactionEconomics"];
-    if !ranking["priceBookHash"].is_string()
-        || !valuation_matches(ranking, economics)
-        || !valuation_matches(ranking, ordered_economics)
-    {
+    if !valuation_matches(&valuation, economics) {
         return Err(err("CANDIDATE_COST_VALUATION_BINDING"));
     }
     let shared_objective = SharedObjective::new(
@@ -1681,26 +1693,29 @@ async fn compare_shared(
         &shared_fee,
         exact_out,
     );
-    let preferred = match shared_objective.compare(&ordered_objective, exact_out) {
-        RankOrder::Equal => "TIED",
-        RankOrder::Greater => preferred_shared,
-        RankOrder::Less if quote["routes"].as_array().is_some_and(|routes| routes.len() == 1) => {
-            "ORDERED_SINGLE_ROUTE"
-        }
-        RankOrder::Less => "ORDERED_SPLIT",
+    let preferred = match baseline.as_ref().map(|(_, _, objective)| shared_objective.compare(objective, exact_out)) {
+        Some(RankOrder::Equal) => "TIED",
+        Some(RankOrder::Less) if quote["routes"].as_array().is_some_and(|routes| routes.len() == 1) => "ORDERED_SINGLE_ROUTE",
+        Some(RankOrder::Less) => "ORDERED_SPLIT",
+        _ => preferred_shared,
     };
-    Ok(Some(json!({
+    let mut comparison = json!({
         "status":"COMPARED", "candidateHash":candidate_hash, "basisPlanHash":quote["planHash"],
         "sharedBasisPlanHash":candidate_basis_hash,
-        "scope":"LOCAL_EVM_EXECUTION_FEES", "appliedToQuote":false, "attempts":1,
-        "preferred":preferred, "priceBookHash":ranking["priceBookHash"],
-        "publicationRevision":ranking["publicationRevision"],
-        "ordered":{"bindingHash":hash,"input":ordered_input,"output":ordered_output,
-            "feeAtoms":ordered_fee,"objectiveAtoms":ordered_objective.net.to_string()},
+        "scope":if ordered_available {"LOCAL_EVM_EXECUTION_FEES"} else {SHARED_ONLY_FEE_SCOPE},
+        "appliedToQuote":false, "attempts":1, "preferred":preferred,
+        "priceBookHash":price_book,"publicationRevision":revision,
         "shared":{"bindingHash":shared_hash,"input":shared_input,"output":shared_output,
             "maxSellAmount":max_sell,"minBuyAmount":min_buy,
             "feeAtoms":shared_fee,"objectiveAtoms":shared_objective.net.to_string(),"execution":shared},
-    })))
+    });
+    if let Some((hash, fee, objective)) = baseline {
+        comparison["ordered"] = json!({
+            "bindingHash":hash,"input":ordered_input,"output":ordered_output,
+            "feeAtoms":fee,"objectiveAtoms":objective.net.to_string(),
+        });
+    }
+    Ok(Some(comparison))
 }
 
 fn valuation_matches(ranking: &Value, economics: &Value) -> bool {
@@ -2656,6 +2671,7 @@ mod tests {
             response["outcome"]["unused_input_budget"] =
                 if exact_out { "1".into() } else { Value::Null };
             let choice = json!({
+                "scope":SHARED_ONLY_FEE_SCOPE,
                 "bindingHash":"binding", "input":"12", "output":"10",
                 "maxSellAmount":if exact_out { "13" } else { "12" },
                 "minBuyAmount":if exact_out { "10" } else { "9" },
@@ -2663,6 +2679,12 @@ mod tests {
                 "payerNetNativeDebit":"3", "priceBookHash":"prices", "publicationRevision":1,
             });
             recheck_execution_selection(&choice, &response, &context, exact_out).unwrap();
+            let mut stale_prices = response.clone();
+            stale_prices["costs"]["transactionEconomics"]["publicationRevision"] = 2.into();
+            assert_eq!(
+                recheck_execution_selection(&choice, &stale_prices, &context, exact_out).unwrap_err().0,
+                "NATIVE_VALUATION_QUOTE_PRICE_CHANGED"
+            );
             let mut changed_choice = choice.clone();
             changed_choice["maxSellAmount"] = "14".into();
             assert_eq!(

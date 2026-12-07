@@ -193,7 +193,9 @@ impl Api {
         deadline: Instant,
     ) -> Result<(Option<Value>, Option<local_simulation::Selection>)> {
         let mut comparison = if let Some(backend) = cost_backend.filter(|_| {
-            verified_backend.is_none() || response["quality"]["costRanking"]["costAdjustmentApplied"] == true
+            ordered_execution_available
+                && (verified_backend.is_none()
+                    || response["quality"]["costRanking"]["costAdjustmentApplied"] == true)
         }) {
             let verified_limit = verified_backend
                 .as_ref()
@@ -210,6 +212,7 @@ impl Api {
                 cost_deadline,
                 response,
                 verified_limit,
+                true,
             )
             .await?
         } else {
@@ -224,6 +227,8 @@ impl Api {
             }
             return Ok((None, None));
         };
+        // Fee ranking and verification use the same pinned valuation.
+        let backend = cost_backend.cloned().unwrap_or(backend);
         let chain = self
             .config
             .config
@@ -261,9 +266,23 @@ impl Api {
             }
             backend
         };
-        if response["quality"]["costRanking"]["costAdjustmentApplied"] == false
-            && backend.has_shared_executor(true, true, true)
+        let supports_shared = backend.has_shared_executor(true, true, true);
+        if !ordered_execution_available && supports_shared
+            && cost_backend.is_some() && backend.price_identity().is_some()
         {
+            comparison = candidate_costs::disclose_shared_comparisons(
+                &self.config,
+                &backend,
+                selected.clone(),
+                state_policy::candidate_refinement_cutoff(deadline),
+                response,
+                Some(MAX_VERIFIED_SHARED_EXECUTIONS),
+                false,
+            ).await?;
+        }
+        let needs_gross_comparison = response["quality"]["costRanking"]["costAdjustmentApplied"] == false
+            && (comparison.ranked.is_empty() || comparison.valuation_incomplete);
+        if supports_shared && needs_gross_comparison {
             let candidate_backend = backend.clone();
             let candidate_basis = selected.clone();
             let config = self.config.clone();
@@ -273,9 +292,11 @@ impl Api {
                     &config, &candidate_backend, &candidate_basis, cutoff, MAX_VERIFIED_SHARED_EXECUTIONS,
                 )
             });
+            let timed_out = comparison.refinement_deadline_hit;
             comparison = tokio::time::timeout_at(deadline.into(), search)
                 .await.map_err(|_| err("BUDGET_EXHAUSTED"))?
                 .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
+            comparison.refinement_deadline_hit |= timed_out;
         }
         if !ordered_execution_available && comparison.ranked.is_empty() {
             let budget_hit = comparison.refinement_deadline_hit

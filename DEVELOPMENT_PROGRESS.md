@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 与 ExactOut 的 `VERIFIED` 在只有共享执行器时，使用同一份价格簿和请求内的费用评估预算比较共享步骤。候选具备一致估值时，分别按扣费后输出或含费输入排序；估值缺失时按毛额比较。入选方案仍须通过独立节点复核，复算和构建继续使用同一执行绑定。报价策略更新为 `/120`。 [费用比较](dex-router/crates/quote-api/src/candidate_costs.rs) · [独立验证](dex-router/crates/quote-api/src/quote_verification.rs)
+
 - Solana Parser 在封存改名后中断时，将旧提交凭证及 Bank 证明引用原子转入独立的持久交接记录，在线解析可从新基线恢复。独立任务复核归档后才解除保护。失败记录可重试，待处理段仍受保留配额约束，状态接口分别报告积压和历史校验错误。 [在线恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [持久交接](chain-parser-rust/crates/solana-ingest/src/owner_scope.rs)
 
 - Solana 封存交接逐项核对 owner 引用、只读 WAL 哈希链、会话清单、提交游标和未提交尾部，并复核 Bank 证明及目录摘要。 [交接校验](chain-parser-rust/crates/solana-ingest/src/wal_segments.rs)
