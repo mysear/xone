@@ -1438,6 +1438,9 @@ impl HistoryQueue {
         }
         let db = self.lock()?;
         let state = self.state(&db)?;
+        if !self.matches_registered_source(&state.dataset) {
+            return Err(err("HISTORY_DATASET_CHANGED"));
+        }
         let prefix = format!(
             "{PAGE_PREFIX}{}/{:020}/",
             hash(&state.dataset)?,
@@ -1445,12 +1448,16 @@ impl HistoryQueue {
         );
         let mut stored = Vec::new();
         let mut bytes = 0usize;
-        for row in db.db.iterator(rocksdb::IteratorMode::From(
-            prefix.as_bytes(),
-            rocksdb::Direction::Forward,
-        )) {
+        for row in db
+            .db
+            .iterator(rocksdb::IteratorMode::From(
+                prefix.as_bytes(),
+                rocksdb::Direction::Forward,
+            ))
+            .take(limit)
+        {
             let (key, value) = row.map_err(|_| err("HISTORY_READ"))?;
-            if !key.starts_with(prefix.as_bytes()) || stored.len() >= limit {
+            if !key.starts_with(prefix.as_bytes()) {
                 break;
             }
             bytes = bytes
