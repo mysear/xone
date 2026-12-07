@@ -639,90 +639,99 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 		if err := catalog.ValidateFrozen(ctx, selection.Frozen); err != nil {
 			return err
 		}
-		pools := map[string]domain.Pool{}
-		for _, p := range target.Pools {
-			if _, exists := pools[p.PoolID]; exists {
-				return ingest.ErrFactoryAdmission
-			}
-			pools[p.PoolID] = p
-		}
-		for _, entry := range selection.Frozen.Entries {
-			p, ok := pools[entry.Config.ID]
-			if !ok || p.ChainKey != selection.Chain || p.Protocol != entry.Config.Protocol || p.Token0 != entry.Config.Token0 || p.Token1 != entry.Config.Token1 || p.AdapterVersion != entry.Pool.AdapterVersion || p.FeeDenominator != entry.Pool.FeeDenominator {
-				return ingest.ErrFactoryAdmission
-			}
-			// The stable adapter reads the factory fee at the target block.
-			// Reusing the admission block still requires its original fee.
-			allowsFeeRefresh := entry.Config.Stable != nil && ref.Block.Number > selection.Frozen.Anchor.Height
-			if p.FeeNumerator != entry.Pool.FeeNumerator && !allowsFeeRefresh {
-				return ingest.ErrFactoryAdmission
-			}
-			if err := p.Validate(); err != nil {
-				return err
-			}
-			if v := entry.Config.V2; v != nil {
-				if p.V2 == nil || p.V2.Factory != v.ExpectedFactory || p.V2.CodeSHA256 != v.ExpectedCodeSHA256 {
-					return ingest.ErrFactoryAdmission
-				}
-			}
-			if v := entry.Config.V3; v != nil {
-				if p.V3 == nil || p.V3.Factory != v.ExpectedFactory || p.V3.CodeSHA256 != v.ExpectedCodeSHA256 || p.V3.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 || entry.Pool.V3 == nil || p.V3.TickSpacing != entry.Pool.V3.TickSpacing {
-					return ingest.ErrFactoryAdmission
-				}
-			}
-			if v := entry.Config.PancakeBscLm; v != nil && !matchesCatalogPancakeBscLm(p.PancakeBscLm, entry.Pool.PancakeBscLm, v) {
-				return ingest.ErrFactoryAdmission
-			}
-			if v := entry.Config.Stable; v != nil {
-				state := p.Stable
-				if state == nil || state.Factory != v.ExpectedFactory ||
-					state.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
-					state.CodeSHA256 != v.ExpectedCodeSHA256 ||
-					state.Implementation != v.ExpectedImplementation ||
-					state.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 {
-					return ingest.ErrFactoryAdmission
-				}
-			}
-			if v := entry.Config.Lfj; v != nil {
-				state := p.Lfj
-				if state == nil || state.Factory != v.ExpectedFactory ||
-					state.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
-					state.CodeSHA256 != v.ExpectedCodeSHA256 || state.BinStep != v.BinStep ||
-					state.Implementation != v.ExpectedImplementation ||
-					state.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 ||
-					state.Token0CodeSHA256 != v.ExpectedToken0CodeSHA256 ||
-					state.Token1CodeSHA256 != v.ExpectedToken1CodeSHA256 {
-					return ingest.ErrFactoryAdmission
-				}
-			}
-			if v := entry.Config.SlipstreamContext; v != nil {
-				state, admitted := p.SlipstreamContext, entry.Pool.SlipstreamContext
-				if state == nil || state.Core == nil || admitted == nil || admitted.Core == nil ||
-					state.Core.Factory != v.ExpectedFactory ||
-					state.Core.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
-					state.Core.CodeSHA256 != v.ExpectedCodeSHA256 ||
-					state.Core.Implementation != v.ExpectedImplementation ||
-					state.Core.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 ||
-					state.Core.TickSpacing != admitted.Core.TickSpacing ||
-					state.Token0CodeSHA256 != v.ExpectedToken0CodeSHA256 ||
-					state.Token1CodeSHA256 != v.ExpectedToken1CodeSHA256 {
-					return ingest.ErrFactoryAdmission
-				}
-			}
-		}
-		return nil
+		return validateRuntimeScopePools(selection, target, ref.Block.Number > selection.Frozen.Anchor.Height)
 	}
+}
+
+func validateRuntimeScopePools(selection *RuntimeScopeSelection, target domain.Snapshot, allowStableFeeRefresh bool) error {
+	pools := map[string]domain.Pool{}
+	for _, p := range target.Pools {
+		if _, exists := pools[p.PoolID]; exists {
+			return ingest.ErrFactoryAdmission
+		}
+		pools[p.PoolID] = p
+	}
+	for _, entry := range selection.Frozen.Entries {
+		p, ok := pools[entry.Config.ID]
+		if !ok || p.ChainKey != selection.Chain || p.Protocol != entry.Config.Protocol || p.Token0 != entry.Config.Token0 || p.Token1 != entry.Config.Token1 || p.AdapterVersion != entry.Pool.AdapterVersion || p.FeeDenominator != entry.Pool.FeeDenominator {
+			return ingest.ErrFactoryAdmission
+		}
+		// The stable adapter reads the factory fee at the target block.
+		allowsFeeRefresh := entry.Config.Stable != nil && allowStableFeeRefresh
+		if p.FeeNumerator != entry.Pool.FeeNumerator && !allowsFeeRefresh {
+			return ingest.ErrFactoryAdmission
+		}
+		if err := p.Validate(); err != nil {
+			return err
+		}
+		if v := entry.Config.V2; v != nil {
+			if p.V2 == nil || p.V2.Factory != v.ExpectedFactory || p.V2.CodeSHA256 != v.ExpectedCodeSHA256 {
+				return ingest.ErrFactoryAdmission
+			}
+		}
+		if v := entry.Config.V3; v != nil {
+			if p.V3 == nil || p.V3.Factory != v.ExpectedFactory || p.V3.CodeSHA256 != v.ExpectedCodeSHA256 || p.V3.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 || entry.Pool.V3 == nil || p.V3.TickSpacing != entry.Pool.V3.TickSpacing {
+				return ingest.ErrFactoryAdmission
+			}
+		}
+		if v := entry.Config.PancakeBscLm; v != nil && !matchesCatalogPancakeBscLm(p.PancakeBscLm, entry.Pool.PancakeBscLm, v) {
+			return ingest.ErrFactoryAdmission
+		}
+		if v := entry.Config.Stable; v != nil {
+			state := p.Stable
+			if state == nil || state.Factory != v.ExpectedFactory ||
+				state.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
+				state.CodeSHA256 != v.ExpectedCodeSHA256 ||
+				state.Implementation != v.ExpectedImplementation ||
+				state.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 {
+				return ingest.ErrFactoryAdmission
+			}
+		}
+		if v := entry.Config.Lfj; v != nil {
+			state := p.Lfj
+			if state == nil || state.Factory != v.ExpectedFactory ||
+				state.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
+				state.CodeSHA256 != v.ExpectedCodeSHA256 || state.BinStep != v.BinStep ||
+				state.Implementation != v.ExpectedImplementation ||
+				state.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 ||
+				state.Token0CodeSHA256 != v.ExpectedToken0CodeSHA256 ||
+				state.Token1CodeSHA256 != v.ExpectedToken1CodeSHA256 {
+				return ingest.ErrFactoryAdmission
+			}
+		}
+		if v := entry.Config.SlipstreamContext; v != nil {
+			state, admitted := p.SlipstreamContext, entry.Pool.SlipstreamContext
+			if state == nil || state.Core == nil || admitted == nil || admitted.Core == nil ||
+				state.Core.Factory != v.ExpectedFactory ||
+				state.Core.FactoryCodeSHA256 != v.ExpectedFactoryCodeSHA256 ||
+				state.Core.CodeSHA256 != v.ExpectedCodeSHA256 ||
+				state.Core.Implementation != v.ExpectedImplementation ||
+				state.Core.ImplementationCodeSHA256 != v.ExpectedImplementationCodeSHA256 ||
+				state.Core.TickSpacing != admitted.Core.TickSpacing ||
+				state.Token0CodeSHA256 != v.ExpectedToken0CodeSHA256 ||
+				state.Token1CodeSHA256 != v.ExpectedToken1CodeSHA256 {
+				return ingest.ErrFactoryAdmission
+			}
+		}
+	}
+	return nil
 }
 
 // runtimeScopeAdapter replaces adapterForCurrentScope in the normal reader.
 // Missing dynamic identities fail closed instead of silently shrinking scope.
 func (s *Service) runtimeScopeAdapter(ctx context.Context, ch config.Chain, current domain.Snapshot) (*evm.Adapter, *RuntimeScopeSelection, error) {
+	return s.scopeAdapter(ctx, ch, current, true)
+}
+
+func (s *Service) scopeAdapter(ctx context.Context, ch config.Chain, current domain.Snapshot, canonical bool) (*evm.Adapter, *RuntimeScopeSelection, error) {
 	base := s.adapters[ch.Key]
 	if base == nil {
 		return nil, nil, errors.New("RUNTIME_NORMAL_ADAPTER_REQUIRED")
 	}
-	if err := s.verifyRuntimeAnchor(ctx, ch, current.Reference.Block); err != nil {
-		return nil, nil, err
+	if canonical {
+		if err := s.verifyRuntimeAnchor(ctx, ch, current.Reference.Block); err != nil {
+			return nil, nil, err
+		}
 	}
 	selected := ch
 	selectCurrent := func() bool {
@@ -741,7 +750,7 @@ func (s *Service) runtimeScopeAdapter(ctx context.Context, ch config.Chain, curr
 		return true
 	}
 	if !selectCurrent() {
-		if s.catalogRuntime[ch.Key] == nil {
+		if !canonical || s.catalogRuntime[ch.Key] == nil {
 			return nil, nil, bootstrap.ErrUnknownPool
 		}
 		// The next block can arrive before the sidecar has qualified the fence

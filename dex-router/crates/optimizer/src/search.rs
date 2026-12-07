@@ -16,6 +16,7 @@ use xone_routing::{Edge, PathQuote};
 
 pub const MAX_SPLITS: usize = 8;
 pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
+pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 
@@ -817,9 +818,14 @@ impl Solver<'_, '_, '_> {
         completed: &mut BTreeSet<Vec<(usize, usize)>>,
     ) -> Result<bool> {
         #[derive(Clone)]
-        struct Cell {
+        struct Prefix {
             gross: BigUint,
-            previous: Option<(usize, usize, usize)>,
+            previous: Option<(usize, usize, usize, usize)>,
+        }
+        #[derive(Clone, Default)]
+        struct Cell {
+            prefixes: Vec<Prefix>,
+            pruned: bool,
         }
         let pools = self
             .pools
@@ -838,26 +844,29 @@ impl Solver<'_, '_, '_> {
             .collect();
         let count = 1usize << indices.len();
         let splits = splits.min(indices.len());
-        let mut cells: Vec<Option<Cell>> = vec![None; count * width];
-        cells[0] = Some(Cell {
+        let mut cells = vec![Cell::default(); count * width];
+        cells[0].prefixes.push(Prefix {
             gross: BigUint::zero(),
             previous: None,
         });
         let mut quotes = BTreeMap::<(usize, BigUint), Option<BigUint>>::new();
         let mut best_cell: Option<(BigUint, BigUint, usize)> = None;
-        let mut amount_limit_reached = false;
+        let mut needs_ordered_replay = false;
         let mut grid_evaluation_limit = false;
         let mut probe_traversal_stopped = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
+            // A new shard always increases the mask, so the predecessor
+            // variants are stable by the time a transition refers to them.
             for mask in 0..count {
                 let used_routes = mask.count_ones() as usize;
                 if used_routes >= splits {
                     continue;
                 }
                 for used in 0..self.limits.parts {
-                    let Some(current) = cells[mask * width + used].clone() else {
+                    let current = cells[mask * width + used].clone();
+                    if current.prefixes.is_empty() {
                         continue;
-                    };
+                    }
                     self.execution
                         .check(self.best.is_some() || best_cell.is_some())?;
                     for (bit, &index) in indices.iter().enumerate() {
@@ -879,7 +888,7 @@ impl Solver<'_, '_, '_> {
                             }
                             let key = (index, input.clone());
                             if !quotes.contains_key(&key) {
-                                if amount_limit_reached || probe_traversal_stopped {
+                                if probe_traversal_stopped {
                                     // Use cached quotes for the rest of this pass.
                                     // Preserve new evaluations for ordered replay.
                                     continue;
@@ -908,21 +917,29 @@ impl Solver<'_, '_, '_> {
                             let Some(output) = quotes.get(&key).and_then(|q| q.as_ref()) else {
                                 continue;
                             };
-                            let gross = &current.gross + output;
-                            if gross.bits() > amount_bits {
-                                // A smaller prefix could fit this transition.
-                                // Keep other valid cells and allow ordered replay.
-                                amount_limit_reached = true;
-                                continue;
-                            }
                             let next_mask = mask | (1 << bit);
                             let position = next_mask * width + end;
-                            if cells[position].as_ref().is_none_or(|c| gross > c.gross) {
-                                cells[position] = Some(Cell {
-                                    gross: gross.clone(),
-                                    previous: Some((mask, used, index)),
-                                });
+                            let cell = &mut cells[position];
+                            if current.pruned {
+                                // If the largest fits, all discarded prefixes
+                                // fit and remain dominated for this extension.
+                                // If it overflows, a discarded value could win.
+                                if (&current.prefixes[0].gross + output).bits() > amount_bits {
+                                    needs_ordered_replay = true;
+                                } else {
+                                    cell.pruned = true;
+                                }
+                            }
+                            for (variant, prefix) in current.prefixes.iter().enumerate() {
+                                let gross = &prefix.gross + output;
+                                if gross.bits() > amount_bits {
+                                    continue;
+                                }
+                                let previous = Some((mask, used, variant, index));
                                 if end == self.limits.parts {
+                                    if cell.prefixes.first().is_some_and(|old| old.gross >= gross) {
+                                        break;
+                                    }
                                     let cost = &self.cost.0 * next_mask.count_ones();
                                     let net = if gross > cost {
                                         &gross - cost
@@ -938,8 +955,26 @@ impl Solver<'_, '_, '_> {
                                                 .is_gt()
                                         })
                                     {
-                                        best_cell = Some((net, gross, next_mask));
+                                        best_cell = Some((net, gross.clone(), next_mask));
                                     }
+                                    cell.prefixes.clear();
+                                    cell.prefixes.push(Prefix { gross, previous });
+                                    break;
+                                }
+                                let Err(slot) = cell
+                                    .prefixes
+                                    .binary_search_by(|old| gross.cmp(&old.gross))
+                                else {
+                                    continue;
+                                };
+                                if slot < EXACT_IN_GRID_PREFIXES_PER_CELL {
+                                    cell.prefixes.insert(slot, Prefix { gross, previous });
+                                } else {
+                                    cell.pruned = true;
+                                }
+                                if cell.prefixes.len() > EXACT_IN_GRID_PREFIXES_PER_CELL {
+                                    cell.prefixes.pop();
+                                    cell.pruned = true;
                                 }
                             }
                         }
@@ -951,13 +986,15 @@ impl Solver<'_, '_, '_> {
         let refinement_cutoff = self.execution.finish(refinement)?;
         if let Some((_, expected, mut mask)) = best_cell {
             let mut used = self.limits.parts;
+            let mut variant = 0;
             let mut proposal = Vec::new();
-            while let Some((previous_mask, previous_used, path)) =
-                cells[mask * width + used].as_ref().and_then(|c| c.previous)
+            while let Some((previous_mask, previous_used, previous_variant, path)) =
+                cells[mask * width + used].prefixes[variant].previous
             {
                 proposal.push((path, used - previous_used));
                 mask = previous_mask;
                 used = previous_used;
+                variant = previous_variant;
             }
             proposal.reverse();
             if !self.replay(&proposal)?.is_some_and(|allocation| {
@@ -973,7 +1010,7 @@ impl Solver<'_, '_, '_> {
         }
         // Preserve the replayed grid winner. If the probe cap left no winner,
         // the ordered search can still use the evaluation reserved for replay.
-        Ok(!amount_limit_reached
+        Ok(!needs_ordered_replay
             && !probe_traversal_stopped
             && !grid_traversal_exhausted
             && !grid_evaluation_limit)

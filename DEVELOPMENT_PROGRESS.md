@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 浅重组可以沿用已准入动态池的配置。先保存在线准入身份再撤销对外视图，定位共同祖先时先读区块头，通过后才补读池状态。只有保留的创建区块和共同祖先均通过来源复核，且池身份与替换状态匹配，才提交同范围替换。资料不足时沿用当前基线重建。 [重组恢复](chain-parser-go/internal/service/reorg.go)
+
+- ExactIn 独立池网格在每个池子集和份额保留最多四种不同的累计输出。某个前缀超出金额位宽时，继续用可用前缀和缓存分片比较。只有被裁剪的前缀可能改善结果时才因位宽转入有序搜索。入选方案仍须完整重放。报价搜索策略更新为 `/89`。 [拆单分配](dex-router/crates/optimizer/src/search.rs)
+
 - V3 类池在日志包含 Initialize 时，按顺序从零复算末端 bitmap 覆盖的头寸边界，校验 tick 的 gross 与 net liquidity，以及未被任何头寸变动解释的初始化 tick。重复初始化以及初始化前的成交或头寸变动会阻止提交。 [Go 日志](chain-parser-go/internal/journal/facts_wire.go) · [Rust 日志](dex-router/crates/domain/src/facts.rs)
 
 - ExactOut 独立池网格在每个池子集和目标份额下最多保留四个前缀，比较所需输入、实际到账和各代币的中间余量。位宽超限的组合被跳过，淘汰仍可能影响结果的前缀时继续尝试有序搜索。选中方案必须完整重放。报价搜索策略更新为 `/88`。 [拆单分配](dex-router/crates/optimizer/src/exact_out.rs)

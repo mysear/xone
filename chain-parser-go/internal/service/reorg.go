@@ -10,6 +10,7 @@ import (
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
 )
 
@@ -21,6 +22,10 @@ type forkReader interface {
 
 type settlementForkReader interface {
 	settlementReader
+	forkHeaderReader
+}
+
+type forkHeaderReader interface {
 	Header(context.Context, string) (domain.BlockRef, error)
 }
 
@@ -29,15 +34,36 @@ type runtimeReorgReplacementKey struct{}
 // recoverFork publishes a revocation barrier before doing bounded rollback and
 // replacement reads. Intermediate branch states never become Current/Bootstrap.
 func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.Snapshot, a forkReader) error {
-	barrierErr := s.revokeScope(ctx, ch, old)
 	if ch.BeaconFinality != nil {
-		return errors.Join(errors.New("BEACON_FINALITY_PARENT_CONFLICT"), barrierErr)
+		return errors.Join(errors.New("BEACON_FINALITY_PARENT_CONFLICT"), s.revokeScope(ctx, ch, old))
 	}
 	if ch.ParliaFinality != nil {
-		return errors.Join(errors.New("PARLIA_FINALITY_PARENT_CONFLICT"), barrierErr)
+		return errors.Join(errors.New("PARLIA_FINALITY_PARENT_CONFLICT"), s.revokeScope(ctx, ch, old))
 	}
+	// Keep only the identities that were admitted while the old scope was
+	// live. The old catalog is revoked before any branch reads, and these
+	// identities must prove they belong to the shared ancestor.
+	selected := ch
+	var selection *RuntimeScopeSelection
+	var selectionErr error
+	if a == nil {
+		var adapter *evm.Adapter
+		adapter, selection, selectionErr = s.scopeAdapter(ctx, ch, old, false)
+		if selectionErr == nil {
+			a, selected = adapter, adapter.Chain
+		}
+	} else {
+		if adapter, ok := a.(*evm.Adapter); ok {
+			selected = adapter.Chain
+		}
+		selection, selectionErr = s.freezeRuntimeScope(ctx, selected)
+	}
+	if selection != nil && selection.Base != old.Reference {
+		selectionErr = ingest.ErrFactoryStale
+	}
+	barrierErr := s.revokeScope(ctx, ch, old)
 	cleanupErr := s.revokeRuntimeSources(ctx, ch, nil)
-	if err := errors.Join(barrierErr, cleanupErr); err != nil {
+	if err := errors.Join(barrierErr, cleanupErr, selectionErr); err != nil {
 		return err
 	}
 	var settlement settlementForkReader
@@ -71,18 +97,13 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		ctx, endCapture = captured, finish
 		defer finish()
 	}
-	selected := ch
-	if adapter, ok := a.(*evm.Adapter); ok {
-		// Validate the actual reader's identities. A root static config omits
-		// discovered pools; treating that root as the replacement scope could
-		// bypass requalification after the catalogue revocation above.
-		selected = adapter.Chain
+	var head domain.BlockRef
+	var e error
+	if reader, ok := a.(forkHeaderReader); ok {
+		head, e = reader.Header(ctx, ch.Confirmation)
+	} else {
+		head, _, e = a.ReadState(ctx, ch.Confirmation, false)
 	}
-	selection, e := s.freezeRuntimeScope(ctx, selected)
-	if e != nil {
-		return e
-	}
-	head, _, e := a.ReadState(ctx, ch.Confirmation, false)
 	if e != nil {
 		return e
 	}
@@ -96,6 +117,9 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		return e
 	}
 	if e = a.ConfirmBlock(ctx, head); e != nil {
+		return e
+	}
+	if e = s.verifyRuntimeAnchor(ctx, ch, head); e != nil {
 		return e
 	}
 	ancestor := old
@@ -139,12 +163,20 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if head.Number-ancestor.Reference.Block.Number > ch.ReorgWindow || head.Number-ancestor.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
 		return errors.New("REORG_REPLACEMENT_LIMIT")
 	}
+	if e = a.ConfirmBlock(ctx, ancestor.Reference.Block); e != nil {
+		return e
+	}
 	if s.catalogRuntime[ch.Key] != nil && len(reverted) != 0 {
 		hashes := make([]string, 0, len(reverted))
 		for _, block := range reverted {
 			hashes = append(hashes, block.Hash)
 		}
 		if e = s.revokeRuntimeSources(ctx, ch, hashes); e != nil {
+			return e
+		}
+	}
+	if selection != nil {
+		if e = s.verifyReorgCatalog(ctx, a, ancestor, selection); e != nil {
 			return e
 		}
 	}
@@ -249,7 +281,16 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e != nil {
 		return e
 	}
-	gate := s.runtimeScopeGate(ctx, selection, next)
+	gate := s.runtimeScopeGate(ctx, nil, next)
+	if selection != nil {
+		sourceGate := gate
+		gate = func() error {
+			if err := sourceGate(); err != nil {
+				return err
+			}
+			return validateReorgScopePools(selection, next)
+		}
+	}
 	var records map[string]json.RawMessage
 	if s.rawMaintenance != nil {
 		records, e = s.rawMaintenance.OwnerUnitRecords(ctx, unit)
@@ -285,8 +326,8 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settlementForkReader, ancestor domain.Snapshot) (bool, error) {
 	previous := ancestor.Reference.Block
 	tag := fmt.Sprintf("0x%x", previous.Number)
-	if settlement != nil {
-		observed, err := settlement.Header(ctx, tag)
+	if header, ok := reader.(forkHeaderReader); ok {
+		observed, err := header.Header(ctx, tag)
 		if err != nil {
 			return false, err
 		}
@@ -325,6 +366,53 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 		return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
 	}
 	return true, nil
+}
+
+func validateReorgScopePools(selection *RuntimeScopeSelection, target domain.Snapshot) error {
+	// A stable pool's fee is pinned to the newly read block. Only the
+	// exact admission anchor must reuse the saved fee.
+	return validateRuntimeScopePools(selection, target, target.Reference.Block.Hash != selection.Frozen.Anchor.Hash)
+}
+
+func (s *Service) verifyReorgCatalog(ctx context.Context, reader forkReader, ancestor domain.Snapshot, selection *RuntimeScopeSelection) error {
+	header, ok := reader.(forkHeaderReader)
+	if !ok {
+		return ingest.ErrFactoryStale
+	}
+	if err := validateReorgScopePools(selection, ancestor); err != nil {
+		return err
+	}
+	common := ancestor.Reference.Block
+	confirmed := map[uint64]string{common.Number: common.Hash}
+	for _, entry := range selection.Frozen.Entries {
+		creation := entry.Admission.Candidate
+		if creation.Chain != selection.Chain || creation.Height > common.Number {
+			return ingest.ErrFactoryStale
+		}
+		if hash, found := confirmed[creation.Height]; found {
+			if hash != creation.BlockHash {
+				return ingest.ErrFactoryStale
+			}
+			continue
+		}
+		if writer := s.session(selection.Chain); writer != nil {
+			if err := writer.heartbeat(ctx); err != nil {
+				return err
+			}
+		}
+		block, err := header.Header(ctx, fmt.Sprintf("0x%x", creation.Height))
+		if err != nil {
+			return err
+		}
+		if block.ChainKey != selection.Chain || block.Number != creation.Height || block.Hash != creation.BlockHash {
+			return ingest.ErrFactoryStale
+		}
+		if err = reader.ConfirmBlock(ctx, block); err != nil {
+			return err
+		}
+		confirmed[block.Number] = block.Hash
+	}
+	return nil
 }
 
 func (s *Service) readReorgReplacement(ctx context.Context, key string, reader forkReader, settlement settlementForkReader, settlementDecoder string, first uint64, head domain.BlockRef) (domain.BlockRef, []domain.Pool, []domain.FactBlock, error) {

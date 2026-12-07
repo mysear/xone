@@ -485,10 +485,12 @@ func (p *ProviderRuntime) VerifyAnchor(ctx context.Context, a ingest.CatalogAnch
 		p.mu.Lock()
 		cached, exists := p.anchorChecks[obs.ID]
 		p.mu.Unlock()
-		if exists && cached.Error == nil && cached.Anchor.Chain == a.Chain && cached.Anchor.Height == a.Height && rpc.SameEVMHash(cached.Anchor.Hash, a.Hash) && time.Since(cached.CheckedAt) < time.Second {
+		sameAnchor := exists && cached.Anchor.Chain == a.Chain &&
+			cached.Anchor.Height == a.Height && rpc.SameEVMHash(cached.Anchor.Hash, a.Hash)
+		if sameAnchor && cached.Error == nil && time.Since(cached.CheckedAt) < time.Second {
 			return p.Gate(a)
 		}
-		if exists && time.Now().Before(cached.RetryAt) {
+		if sameAnchor && time.Now().Before(cached.RetryAt) {
 			last = cached.Error
 			continue
 		}

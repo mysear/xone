@@ -713,15 +713,32 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		// qualify its new fence even if the scope request's deadline elapsed.
 		return s.verifyRuntimeAnchor(ctx, ch, head)
 	}
-	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)
-	if err != nil {
-		return err
-	}
 	if head.Number < current.Reference.Block.Number || head.Number == current.Reference.Block.Number && head.Hash != current.Reference.Block.Hash {
-		return s.recoverFork(ctx, ch, current, a)
+		return s.recoverFork(ctx, ch, current, nil)
 	}
 	if head.Number == current.Reference.Block.Number {
 		return nil
+	}
+	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)
+	if err != nil {
+		// A newly orphaned anchor can fail qualification before any
+		// replacement state is read. Check its identity while the old
+		// snapshot is still available for a bounded reorg.
+		if !errors.Is(err, ingest.ErrFactoryStale) {
+			return err
+		}
+		anchor, check := s.readObservedHeader(ctx, ch, reader, fmt.Sprintf("0x%x", published.Number))
+		if check != nil {
+			return err
+		}
+		if anchor.ChainKey != published.ChainKey || anchor.Number != published.Number ||
+			(anchor.Hash == published.Hash && anchor != published) {
+			return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
+		}
+		if anchor.Hash != published.Hash {
+			return s.recoverFork(ctx, ch, current, nil)
+		}
+		return err
 	}
 	recoverRead := func(cause error) error {
 		if errors.Is(cause, bootstrap.ErrBaselineTooOld) && head.Number > current.Reference.Block.Number {

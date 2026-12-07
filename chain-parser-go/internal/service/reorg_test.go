@@ -109,6 +109,35 @@ func TestBoundedForkPublishesOnlyBeginAndCompleteBranch(t *testing.T) {
 	}
 }
 
+type headerFirstForkFixture struct {
+	*forkFixture
+	stateReads []string
+}
+
+func (f *headerFirstForkFixture) Header(ctx context.Context, tag string) (domain.BlockRef, error) {
+	block, _, err := f.forkFixture.ReadState(ctx, tag, false)
+	return block, err
+}
+
+func (f *headerFirstForkFixture) ReadState(ctx context.Context, tag string, complete bool) (domain.BlockRef, []domain.Pool, error) {
+	f.stateReads = append(f.stateReads, tag)
+	if tag == "0x65" || tag == "0x66" {
+		return domain.BlockRef{}, nil, errors.New("unexpected state read at replaced height")
+	}
+	return f.forkFixture.ReadState(ctx, tag, complete)
+}
+
+func TestForkReadsPoolStateOnlyAtMatchingAncestor(t *testing.T) {
+	s, ch, tip, fixture := forkService(t)
+	reader := &headerFirstForkFixture{forkFixture: fixture}
+	if err := s.recoverFork(context.Background(), ch, tip, reader); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reader.stateReads, []string{"0x64"}) {
+		t.Fatalf("unexpected state reads while finding the ancestor: %v", reader.stateReads)
+	}
+}
+
 type settlementForkFixture struct {
 	*forkFixture
 	ends map[uint64]bool
