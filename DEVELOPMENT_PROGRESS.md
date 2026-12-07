@@ -8053,11 +8053,15 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
-- 原生 EVM 历史回补新增已配置 Uniswap V4 池的仓位变化。按 PoolManager、PoolId、仓位所有者、tick 区间和 salt 记录有符号流动性增量，并保留零增量操作。事件正文没有两种代币的转账量，分页省略这两个字段。旧归档继续按原解码版本重放。 [历史解码](chain-parser-go/internal/chain/evm/v4_history.go) · [固定版本 ABI](https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/src/interfaces/IPoolManager.sol)
+- EVM 原生历史回补支持已配置的 Pancake Infinity CL 无 hook 静态费池。解码 CLPoolManager 的初始化、仓位变更和成交，并核对池参数、方向协议费和合并费。历史成交保留两个费用值，与 Uniswap V4 原归档版本兼容。 [历史解析](chain-parser-go/internal/chain/evm/singleton_history.go) · [固定版本 ABI](https://github.com/pancakeswap/infinity-core/blob/3c5ef1be1f71442d8bc60cc6fd11f9c677b714df/src/pool-cl/interfaces/ICLPoolManager.sol)
+
+- 单跳单例 CL 路线无法满足整单、但已有可用分片时，ExactIn 和 ExactOut 在已验证分片与整单之间最多增加四次探测。只保留实际完成复算的金额，使用原遍历、候选及时间预算，ExactOut 同时受用户最大支付量约束。报价策略更新为 `/102`。 [候选容量](dex-router/crates/routing/src/lib.rs)
+
+- 原生 EVM 历史回补新增已配置 Uniswap V4 池的仓位变化。按 PoolManager、PoolId、仓位所有者、tick 区间和 salt 记录有符号流动性增量，并保留零增量操作。事件正文没有两种代币的转账量，分页省略这两个字段。旧归档继续按原解码版本重放。 [历史解码](chain-parser-go/internal/chain/evm/singleton_history.go) · [固定版本 ABI](https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/src/interfaces/IPoolManager.sol)
 
 - 无交换 hook 的 Uniswap V4 与 Infinity CL 报价金额界纳入快照内的方向协议费与 LP 费，计算沿用报价内核的整数合并规则。对已有固定模型的 hook 继续使用费前边际率作为保守界。报价策略更新为 `/101`。 [报价金额界](dex-router/crates/optimizer/src/constant_product_bound.rs)
 
-- EVM 原生历史回补支持已配置的 Uniswap V4 无 hook 静态费池。按 PoolManager 地址和 PoolId 解析初始化及成交，保留实际方向、金额、价格、tick 和活跃流动性，并在独立解码版本下使用原始收据重放。流动性分页支持单例池标识。 [解析器](chain-parser-go/internal/chain/evm/v4_history.go) · [固定版本 ABI](https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/src/interfaces/IPoolManager.sol)
+- EVM 原生历史回补支持已配置的 Uniswap V4 无 hook 静态费池。按 PoolManager 地址和 PoolId 解析初始化及成交，保留实际方向、金额、价格、tick 和活跃流动性，并在独立解码版本下使用原始收据重放。流动性分页支持单例池标识。 [解析器](chain-parser-go/internal/chain/evm/singleton_history.go) · [固定版本 ABI](https://github.com/Uniswap/v4-core/blob/bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6/src/interfaces/IPoolManager.sol)
 
 - Uniswap V4 与 Pancake Infinity CL 报价对齐原合约的区间内 ExactIn 净输入及 ExactOut 剩余输出。100% 费率可先跨过不消耗输入的 tick 边界，再按原规则耗尽输入。报价策略更新为 `/100`。 [ExactIn](dex-router/crates/protocol-math/src/singleton.rs) · [ExactOut](dex-router/crates/protocol-math/src/singleton_exact_out.rs)
 

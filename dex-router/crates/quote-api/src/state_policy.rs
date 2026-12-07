@@ -73,6 +73,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "maxTouchedTicks": config.routing.max_touched_ticks,
         "traversalCounting": xone_protocol_math::work_budget::COUNTING_RULE,
         "candidateTraversalPolicy": xone_routing::CANDIDATE_TRAVERSAL_POLICY,
+        "maxSingletonCapacityProbes": xone_routing::MAX_SINGLETON_CAPACITY_PROBES,
         "independentGridTraversalPolicy": xone_optimizer::GRID_TRAVERSAL_POLICY,
         "exactInIndependentGridPrefixesPerCell": xone_optimizer::EXACT_IN_GRID_PREFIXES_PER_CELL,
         "exactOutIndependentGridPrefixesPerCell": xone_optimizer::exact_out::EXACT_OUT_GRID_PREFIXES_PER_CELL,
@@ -96,7 +97,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/101",
+        "version": "quote-search-policy/102",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

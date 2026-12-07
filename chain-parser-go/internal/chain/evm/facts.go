@@ -118,10 +118,18 @@ func HistorySwapDecoderVersion(chain config.Chain) string {
 		version += domain.CLSwapStateDecoderSuffix + domain.CLInitializationDecoderSuffix
 	}
 	if chain.BlockIntegrity == ChainNativeCommitmentsV2 {
+		var v4, infinity bool
 		for _, pool := range chain.Pools {
-			if v4HistoryPool(pool) {
-				return version + domain.V4HistoryDecoderSuffix
+			if singletonHistoryPool(pool) {
+				v4 = v4 || pool.Protocol == "uniswap-v4"
+				infinity = infinity || pool.Protocol == "pancake-infinity-cl"
 			}
+		}
+		if v4 {
+			version += domain.V4HistoryDecoderSuffix
+		}
+		if infinity {
+			version += domain.InfinityCLHistoryDecoderSuffix
 		}
 	}
 	return version
@@ -389,7 +397,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
-	version, v4 := domain.SplitV4HistoryDecoder(version)
+	version, v4, infinity := domain.SplitSingletonHistoryDecoder(version)
 	version, clSwap, clInit := domain.SplitConcentratedStateDecoder(version)
 	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityDecoderSuffix)
 	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityDecoderSuffix)
@@ -413,13 +421,13 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 		}
 		facts.Liquidity = append(facts.Liquidity, positions...)
 	}
-	if err == nil && v4 != 0 {
-		err = decodeV4History(ctx, &facts, receipts, pools, v4 >= 2)
+	if err == nil && (v4 != 0 || infinity) {
+		err = decodeSingletonHistory(ctx, &facts, receipts, pools, v4, infinity)
 		sort.Slice(facts.Swaps, func(i, j int) bool {
 			return facts.Swaps[i].LogIndex < facts.Swaps[j].LogIndex
 		})
 	}
-	if pairLiquidity || clLiquidity || clInit || v4 != 0 {
+	if pairLiquidity || clLiquidity || clInit || v4 != 0 || infinity {
 		sort.Slice(facts.Liquidity, func(i, j int) bool {
 			return facts.Liquidity[i].LogIndex < facts.Liquidity[j].LogIndex
 		})

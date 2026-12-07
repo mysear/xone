@@ -34,7 +34,7 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 	query := r.URL.Query()
 	height, err := strconv.ParseUint(query.Get("height"), 10, 64)
 	poolID := query.Get("pool_id")
-	if err != nil || (poolID != "" && domain.ValidateEVMAddress(poolID) != nil && !domain.ValidV4HistoryPoolID(poolID)) {
+	if err != nil || (poolID != "" && domain.ValidateEVMAddress(poolID) != nil && !domain.ValidSingletonHistoryPoolID(poolID)) {
 		write(w, http.StatusBadRequest, map[string]string{"error": "INVALID_HISTORY_POSITION"})
 		return
 	}
@@ -95,7 +95,7 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 		write(w, http.StatusConflict, map[string]string{"error": "HISTORY_BLOCK_CHANGED"})
 		return
 	}
-	decoder, v4 := domain.SplitV4HistoryDecoder(view.Facts.DecoderVersion)
+	decoder, v4, infinity := domain.SplitSingletonHistoryDecoder(view.Facts.DecoderVersion)
 	decoder, _, initialization := domain.SplitConcentratedStateDecoder(decoder)
 	decoder, clLiquidity := strings.CutSuffix(decoder, domain.CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)
@@ -103,7 +103,7 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 		DatasetID: view.DatasetID, Revision: view.Revision, Decoder: view.Facts.DecoderVersion,
 		Block: block.Block, PoolID: poolID, Events: []domain.LiquidityFact{},
 		LiquidityDecoded: initialization || clLiquidity || pairLiquidity || strings.HasSuffix(decoder, domain.TridentLiquidityDecoderSuffix) ||
-			v4 != 0 && (poolID == "" || domain.ValidV4HistoryPoolID(poolID)),
+			(v4 != 0 || infinity) && (poolID == "" || domain.ValidSingletonHistoryPoolID(poolID)),
 	}
 	start := 0
 	if hasAfter {

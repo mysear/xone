@@ -430,7 +430,8 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V27";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V28";
+pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -800,6 +801,68 @@ fn balanced_split_probes<'a>(
         (Some(_), None) => below.next(),
         (None, _) => above.next(),
     })
+}
+
+enum SingletonCapacityProbe<T> {
+    Filled(T),
+    Limit,
+    Stop,
+}
+
+fn single_cl_pool(edges: &[Edge]) -> bool {
+    matches!(edges, [edge] if xone_protocol_math::singleton::supports_exact_out(&edge.protocol))
+}
+
+fn singleton_capacity_limited(error: &xone_domain::Error) -> bool {
+    matches!(
+        error.0.as_str(),
+        "SINGLETON_TICK_RANGE_INCOMPLETE"
+            | "SINGLETON_MAX_STEPS"
+            | "SINGLETON_PRICE_LIMIT_REACHED"
+            | "SINGLETON_INPUT_INT256_RANGE"
+            | "SINGLETON_OUTPUT_INT256_RANGE"
+    )
+}
+
+fn refine_singleton_capacity<T>(
+    filled: &Amount,
+    requested: &Amount,
+    mut probe: impl FnMut(&Amount) -> Result<SingletonCapacityProbe<T>>,
+) -> Result<Option<(Amount, T)>> {
+    let mut lower = filled.clone();
+    let mut upper = requested.clone();
+    let mut best = None;
+    for _ in 0..MAX_SINGLETON_CAPACITY_PROBES {
+        let midpoint = Amount::checked((&lower.0 + &upper.0) >> 1usize)?;
+        if midpoint <= lower || midpoint >= upper {
+            break;
+        }
+        match probe(&midpoint)? {
+            SingletonCapacityProbe::Filled(quote) => {
+                lower = midpoint.clone();
+                best = Some((midpoint, quote));
+            }
+            SingletonCapacityProbe::Limit => upper = midpoint,
+            SingletonCapacityProbe::Stop => break,
+        }
+    }
+    Ok(best)
+}
+
+#[test]
+fn singleton_capacity_refinement_keeps_the_largest_verified_midpoint() {
+    let first: Amount = "500".parse().unwrap();
+    let requested: Amount = "1000".parse().unwrap();
+    let limit: Amount = "820".parse().unwrap();
+    let best = refine_singleton_capacity(&first, &requested, |mid| {
+        Ok(if mid <= &limit {
+            SingletonCapacityProbe::Filled(mid.clone())
+        } else {
+            SingletonCapacityProbe::Limit
+        })
+    }).unwrap().unwrap();
+    assert_eq!(best.0.to_string(), "812");
+    assert_eq!(best.0, best.1);
 }
 
 struct PathPrefix {
@@ -1946,6 +2009,35 @@ fn search_candidates_inner(
                                     if let Some(path) =
                                         candidate.as_mut().filter(|path| path.amount_in != *input)
                                     {
+                                        if single_cl_pool(&next) {
+                                            let refined = refine_singleton_capacity(amount, input, |probe| {
+                                                if evaluations + prefix_evaluations >= budget.max_expansions {
+                                                    exhausted = true;
+                                                    return Ok(SingletonCapacityProbe::Stop);
+                                                }
+                                                if cutoff_reached(has_full_path) {
+                                                    refinement_deadline_hit = true;
+                                                    return Ok(SingletonCapacityProbe::Stop);
+                                                }
+                                                execution.check_deadline()?;
+                                                evaluations += 1;
+                                                Ok(match split_rate_budget.probe(|| probe_path(&next, probe, funds)) {
+                                                    Ok(output) => SingletonCapacityProbe::Filled(output),
+                                                    Err(error) if singleton_capacity_limited(&error) => SingletonCapacityProbe::Limit,
+                                                    Err(_) => SingletonCapacityProbe::Stop,
+                                                })
+                                            })?;
+                                            if let Some((larger, output)) = refined {
+                                                if rate.as_ref().is_none_or(|(old_output, old_input)| {
+                                                    &output.0 * &old_input.0 > &old_output.0 * &larger.0
+                                                }) {
+                                                    rate = Some((output.clone(), larger.clone()));
+                                                }
+                                                path.amount_in = larger;
+                                                path.amount_out = output;
+                                            }
+                                            break;
+                                        }
                                         let partial = &probes[1..];
                                         let index = partial.partition_point(|probe| probe <= amount);
                                         if let Some(larger) = partial.get(index) {

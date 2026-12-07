@@ -223,7 +223,7 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	if _, v4 := domain.SplitV4HistoryDecoder(u.NormalizedFacts.DecoderVersion); v4 != 0 {
+	if _, v4, infinity := domain.SplitSingletonHistoryDecoder(u.NormalizedFacts.DecoderVersion); v4 != 0 || infinity {
 		return errors.New("FACT_POOL_SCOPE")
 	}
 	decoder, clSwap, clInit := domain.SplitConcentratedStateDecoder(u.NormalizedFacts.DecoderVersion)

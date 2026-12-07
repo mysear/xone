@@ -1,5 +1,6 @@
 //! Amount-specific exact-output paths for the fixed original Router02 template.
 use crate::{Budget, Edge, Funds, Graph, SearchExecution};
+use crate::{refine_singleton_capacity, single_cl_pool, singleton_capacity_limited, SingletonCapacityProbe};
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,7 +11,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V52";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V53";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -1434,6 +1435,35 @@ fn search_candidates_inner(
                             proposed = Some(partial);
                         }
                         if !full_is_usable {
+                            if from == sell && single_cl_pool(&next_edges) {
+                                let refined = refine_singleton_capacity(target, output, |probe| {
+                                    if evaluations >= budget.max_expansions {
+                                        exhausted = true;
+                                        return Ok(SingletonCapacityProbe::Stop);
+                                    }
+                                    if cutoff_reached(fallback.as_ref()) {
+                                        refinement_deadline_hit = true;
+                                        return Ok(SingletonCapacityProbe::Stop);
+                                    }
+                                    execution.check_deadline()?;
+                                    evaluations += 1;
+                                    Ok(match split_rate_budget.probe(|| probe_path(&next_edges, probe)) {
+                                        Ok(quote) if refinement.is_none_or(|(_, max_input)| &quote.amount_in <= max_input) => {
+                                            SingletonCapacityProbe::Filled(quote)
+                                        }
+                                        Ok(_) => SingletonCapacityProbe::Limit,
+                                        Err(error) if singleton_capacity_limited(&error) => SingletonCapacityProbe::Limit,
+                                        Err(_) => SingletonCapacityProbe::Stop,
+                                    })
+                                })?;
+                                if let Some((_, quote)) = refined {
+                                    if proposed.as_ref().is_some_and(|smaller| compare_input_rates(smaller, &quote).is_lt()) {
+                                        rate_probe = proposed.take();
+                                    }
+                                    proposed = Some(quote);
+                                }
+                                break;
+                            }
                             // A balanced shard establishes feasibility. One
                             // larger probe can reveal capacity needed for an
                             // uneven split without a linear search of the grid.
