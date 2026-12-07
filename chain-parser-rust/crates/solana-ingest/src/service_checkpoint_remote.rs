@@ -136,6 +136,15 @@ impl Remote {
                 Err(err("CHECKPOINT_REMOTE_CONFLICT"))
             };
         }
+        self.create_with_readback(url, raw, body).await
+    }
+
+    async fn create_with_readback(
+        &self,
+        url: &str,
+        raw: &[u8],
+        body: impl FnOnce() -> reqwest::Body,
+    ) -> Result<()> {
         let response = self
             .request(reqwest::Method::PUT, url)
             .header("If-None-Match", "*")
@@ -206,9 +215,22 @@ impl Remote {
         let root = self.history_root(&page.manifest.page_sha256);
         let page_url = format!("{root}/page.json");
         let manifest_url = format!("{root}/manifest.json");
-        self.put_with_body(&page_url, &page.payload, || page.payload.clone().into())
-            .await?;
-        self.put(&manifest_url, &raw).await?;
+        let (stored_page, stored_manifest) = tokio::try_join!(
+            self.matches_remote(&page_url, &page.payload),
+            self.matches_remote(&manifest_url, &raw),
+        )?;
+        if stored_page == Some(false) || stored_manifest == Some(false) {
+            return Err(err("CHECKPOINT_REMOTE_CONFLICT"));
+        }
+        if stored_page.is_none() {
+            self.create_with_readback(&page_url, &page.payload, || page.payload.clone().into())
+                .await?;
+        }
+        // Publish the manifest only after the exact payload is readable.
+        if stored_manifest.is_none() {
+            self.create_with_readback(&manifest_url, &raw, || raw.clone().into())
+                .await?;
+        }
         Ok(HistoryArchiveReceipt {
             manifest: page.manifest.clone(),
             page_url,
@@ -263,12 +285,25 @@ impl Remote {
             "{}/page.json",
             self.history_root(&receipt.manifest.page_sha256)
         );
-        let bytes = self
-            .get(&url, receipt.manifest.page_bytes)
+        let expected = receipt.manifest.page_bytes;
+        let mut response = self
+            .get_bounded(&url, expected)
             .await?
             .ok_or_else(|| err("HISTORY_ARCHIVE_NOT_FOUND"))?;
-        if bytes.len() != receipt.manifest.page_bytes
-            || hex::encode(Sha256::digest(&bytes)) != receipt.manifest.page_sha256
+        let mut bytes = Vec::new();
+        let mut digest = Sha256::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| err("CHECKPOINT_REMOTE_NETWORK"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > expected {
+                return Err(err("CHECKPOINT_REMOTE_READ_LIMIT"));
+            }
+            digest.update(&chunk);
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != expected || hex::encode(digest.finalize()) != receipt.manifest.page_sha256
         {
             return Err(err("HISTORY_ARCHIVE_DIGEST"));
         }

@@ -1430,7 +1430,8 @@ async fn fresh_history_archives_upload_together_and_reclaim_in_slot_order() {
     .await
     .expect("the later newly committed manifest uploads before the held one finishes");
     let held = wait_history_within(&url, Duration::from_secs(2), |status| {
-        status["queue"]["covered_ranges"][0]["to"]
+        status["queue"]["archived_records"] == 1
+            && status["queue"]["covered_ranges"][0]["to"]
             .as_u64()
             .is_some_and(|end| end >= 3)
     })
@@ -1454,7 +1455,7 @@ async fn fresh_history_archives_upload_together_and_reclaim_in_slot_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_history_archives_upload_together_and_reclaim_in_slot_order() {
+async fn later_history_archive_reclaims_quota_while_earlier_upload_waits() {
     use std::sync::Arc;
 
     let (mut h, source, server) = setup(23).await;
@@ -1513,9 +1514,8 @@ async fn two_history_archives_upload_together_and_reclaim_in_slot_order() {
     })
     .await
     .expect("the later manifest must upload while the earlier manifest is held");
-    let held = history_status(&url).await;
-    assert_eq!(held["queue"]["local_records"], 2);
-    assert_eq!(held["queue"]["archived_records"], 0);
+    let held = wait_history_within(&url, window, |s| s["queue"]["archived_records"] == 1).await;
+    assert_eq!(held["queue"]["local_records"], 1);
     release.add_permits(1);
 
     let archived = wait_history_within(&url, window, |s| s["queue"]["archived_records"] == 2).await;
