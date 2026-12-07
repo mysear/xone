@@ -384,7 +384,19 @@ pub struct HistoryArchiveReceipt {
 impl HistoryArchiveReceipt {
     const MAX_STORED_BYTES: usize = 16 << 10;
 
+    fn valid_content(&self) -> bool {
+        let manifest = &self.manifest;
+        manifest.version == 1
+            && manifest.from <= manifest.to
+            && (1..=MAX_HISTORY_BATCH_BYTES).contains(&manifest.page_bytes)
+            && is_sha256(&manifest.page_sha256)
+            && is_sha256(&self.manifest_sha256)
+    }
+
     fn encode_stored(&self) -> Result<Vec<u8>> {
+        if !self.valid_content() {
+            return Err(err("HISTORY_ARCHIVE_IDENTITY"));
+        }
         let bytes = serde_json::to_vec(self).map_err(|_| err("HISTORY_ENCODING"))?;
         if bytes.len() > Self::MAX_STORED_BYTES {
             return Err(err("HISTORY_ARCHIVE_IDENTITY"));
@@ -396,7 +408,11 @@ impl HistoryArchiveReceipt {
         if bytes.len() > Self::MAX_STORED_BYTES {
             return Err(err("HISTORY_CORRUPT"));
         }
-        serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))
+        let receipt: Self = serde_json::from_slice(bytes).map_err(|_| err("HISTORY_CORRUPT"))?;
+        if !receipt.valid_content() {
+            return Err(err("HISTORY_CORRUPT"));
+        }
+        Ok(receipt)
     }
 
     fn same_content(&self, other: &Self) -> bool {
@@ -1528,13 +1544,9 @@ impl HistoryQueue {
             .ok_or_else(|| err("HISTORY_ARCHIVE_NOT_FOUND"))?;
         let receipt = HistoryArchiveReceipt::decode_stored(&row)?;
         let manifest = &receipt.manifest;
-        if manifest.version != 1
-            || manifest.dataset.chain_key != self.registration.chain_key
+        if manifest.dataset.chain_key != self.registration.chain_key
             || hash(&manifest.dataset)? != dataset
             || (manifest.canonical_revision, manifest.from, manifest.to) != (revision, from, to)
-            || !(1..=MAX_HISTORY_BATCH_BYTES).contains(&manifest.page_bytes)
-            || !is_sha256(&manifest.page_sha256)
-            || !is_sha256(&receipt.manifest_sha256)
         {
             return Err(err("HISTORY_CORRUPT"));
         }
