@@ -3975,26 +3975,6 @@ impl HistoryRuntime {
                         heights.insert(current, height);
                     }
                 }
-                // A page certifies an exact block count between its boundaries.
-                // Carry newly observed heights through adjacent pages before
-                // applying the looser bounds across uncovered slots.
-                let height_conflict = || err("HISTORY_RESTORE_CANONICAL_CONFLICT");
-                for &(left, right, produced) in page_height_spans.iter().rev() {
-                    if let Some(&end) = heights.get(&right) {
-                        let start = end.checked_sub(produced).ok_or_else(height_conflict)?;
-                        if heights.insert(left, start).is_some_and(|old| old != start) {
-                            return Err(height_conflict());
-                        }
-                    }
-                }
-                for &(left, right, produced) in page_height_spans {
-                    if let Some(&start) = heights.get(&left) {
-                        let end = start.checked_add(produced).ok_or_else(height_conflict)?;
-                        if heights.insert(right, end).is_some_and(|old| old != end) {
-                            return Err(height_conflict());
-                        }
-                    }
-                }
                 let mut previous_slot = None;
                 for (&slot, &parent) in &parents {
                     if let Some(older) = previous_slot {
@@ -4005,6 +3985,38 @@ impl HistoryRuntime {
                         }
                     }
                     previous_slot = Some(slot);
+                }
+                // Both an archived span and a direct parent link certify an
+                // exact height difference. Propagate evidence in both directions.
+                let mut neighbors = BTreeMap::<_, Vec<_>>::new();
+                for (left, right, count) in page_height_spans.iter().copied().chain(
+                    parents.iter().filter_map(|(&child, &parent)| {
+                        (child > parent).then_some((parent, child, 1))
+                    }),
+                ) {
+                    neighbors.entry(left).or_default().push((right, count, true));
+                    neighbors.entry(right).or_default().push((left, count, false));
+                }
+                let height_conflict = || err("HISTORY_RESTORE_CANONICAL_CONFLICT");
+                let mut pending: Vec<_> = heights.keys().copied().collect();
+                while let Some(slot) = pending.pop() {
+                    let height = heights[&slot];
+                    for &(other, count, forward) in neighbors.get(&slot).into_iter().flatten() {
+                        let expected = if forward {
+                            height.checked_add(count)
+                        } else {
+                            height.checked_sub(count)
+                        }
+                        .ok_or_else(height_conflict)?;
+                        if let Some(&known) = heights.get(&other) {
+                            if known != expected {
+                                return Err(height_conflict());
+                            }
+                        } else {
+                            heights.insert(other, expected);
+                            pending.push(other);
+                        }
+                    }
                 }
                 // Across gaps the exact produced count can be unknown, but
                 // each newer produced block advances height by at least one
