@@ -800,10 +800,10 @@ pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Resu
         let transactions = block_transactions(&receipt.params[1], &body)?;
         let signatures = value(witness)?;
         if header(slot, &signatures, now)? != (hash, parent_slot, parent_hash)
-            || block_time_and_height(&signatures) != block_time_and_height(&body)
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
+        reconcile_block_height(block_time_and_height(&body), block_time_and_height(&signatures))?;
         verify_block_signatures(transactions, &signatures["signatures"])?;
         if block.transactions.is_null() {
             block.transactions = body["transactions"].take();
@@ -904,6 +904,16 @@ fn add_restore_anchor(
 
 fn block_time_and_height(block: &Value) -> BlockTimeAndHeight {
     (block["blockTime"].as_u64(), block["blockHeight"].as_u64())
+}
+
+fn reconcile_block_height(
+    body: BlockTimeAndHeight,
+    witness: BlockTimeAndHeight,
+) -> Result<Option<u64>> {
+    if body.0 != witness.0 || matches!((body.1, witness.1), (Some(a), Some(b)) if a != b) {
+        return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
+    }
+    Ok(body.1.or(witness.1))
 }
 
 fn verify_block_parent(
@@ -1403,10 +1413,10 @@ fn validate_page_evidence_with_cancel(
         let (hash, parent_slot, parent_hash, witness_time_and_height, signatures) =
             &signature_witnesses[&slot];
         if hash != &b.hash || *parent_slot != b.parent_slot || parent_hash != &b.parent_hash
-            || witness_time_and_height != block_time_and_height
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
+        let height = reconcile_block_height(*block_time_and_height, *witness_time_and_height)?;
         verify_block_signatures_with_cancel(
             b.transactions
                 .as_array()
@@ -1423,7 +1433,7 @@ fn validate_page_evidence_with_cancel(
             return Err(err("HISTORY_FACT_MISMATCH"));
         }
         verify_block_parent(b, previous, p.from)?;
-        verify_block_height(&mut last_height, index, block_time_and_height.1)?;
+        verify_block_height(&mut last_height, index, height)?;
         previous = Some(b);
     }
     verify_block_height(&mut last_height, p.produced.len(), right.successor_height)?;
@@ -2051,13 +2061,13 @@ impl PublicSource {
         if signatures.hash != block.hash
             || signatures.parent_slot != block.parent_slot
             || signatures.parent_hash != block.parent_hash
-            || witness_time_and_height != block_time_and_height
         {
             return Err(err("HISTORY_TRANSACTION_SIGNATURE_MISMATCH"));
         }
+        let height = reconcile_block_height(block_time_and_height, witness_time_and_height)?;
         Ok(Some(BlockEvidence {
             block,
-            height: block_time_and_height.1,
+            height,
             receipts,
         }))
     }
