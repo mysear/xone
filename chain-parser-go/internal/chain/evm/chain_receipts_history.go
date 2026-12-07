@@ -177,7 +177,7 @@ func VerifyNativeHistoryEvidence(ctx context.Context, chain config.Chain, e Nati
 	if err != nil {
 		return empty, nil, err
 	}
-	if err = VerifyNativeBusinessCoverage(chain, coverage); err != nil {
+	if err = VerifyNativeBusinessCoverage(ctx, chain, coverage); err != nil {
 		return empty, nil, err
 	}
 	// Old archives may omit this additive projection. If present, it must be

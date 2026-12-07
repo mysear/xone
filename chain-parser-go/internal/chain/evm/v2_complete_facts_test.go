@@ -1,8 +1,11 @@
 package evm
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -22,7 +25,8 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 				Header  RawBlock `json:"execution_block_header"`
 			} `json:"evidence"`
 			Expected struct {
-				Status string `json:"status"`
+				Status string      `json:"status"`
+				After  domain.Pool `json:"pool_after"`
 				Event  *struct {
 					Amount0In  domain.Amount `json:"amount0_in"`
 					Amount1In  domain.Amount `json:"amount1_in"`
@@ -41,7 +45,13 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		p := config.PoolConfig{ID: c.Pool.PoolID, Protocol: domain.V2CompleteProtocol, Token0: c.Pool.Token0, Token1: c.Pool.Token1}
+		p := config.PoolConfig{ID: c.Pool.PoolID, Protocol: domain.V2CompleteProtocol, Token0: c.Pool.Token0, Token1: c.Pool.Token1,
+			V2: &config.V2PoolConfig{ExpectedCodeSHA256: domain.V2CompletePairCodeSHA256}}
+		before := Receipt{Logs: []Log{{Address: p.ID, Topics: []string{v2SyncTopic},
+			Data: fmt.Sprintf("0x%064x%064x", c.Pool.Reserve0.Big(), c.Pool.Reserve1.Big())}}}
+		if err := verifyCompleteV2ReceiptTransitions(t.Context(), []config.PoolConfig{p}, []Receipt{before}, []Receipt{c.Evidence.Receipt}); err != nil {
+			t.Fatalf("original V2 receipt transition %s: %v", c.Name, err)
+		}
 		facts, e := DecodeSwapFacts(ref, []Receipt{c.Evidence.Receipt}, []config.PoolConfig{p})
 		if e != nil {
 			t.Fatal(e)
@@ -63,9 +73,60 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 		if actual.EventID != domain.SwapEventID(ref, actual.TxIndex, actual.LogIndex) {
 			t.Fatal("wrong source event identity")
 		}
+		if c.Name == "sync-0-to-1" {
+			clock := c.Expected.After.V2.Swap
+			clock.BankBlockHash = ref.Hash
+			clock.BankUnixTimestamp = ref.TimestampMS / 1000
+			logs := qualifiedLogStream([]Receipt{c.Evidence.Receipt})
+			if err := verifyPairReserveEvents(t.Context(), logs, []domain.Pool{c.Expected.After}); err != nil {
+				t.Fatal(err)
+			}
+			clock.BlockTimestampLast++
+			if err := verifyPairReserveEvents(t.Context(), logs, []domain.Pool{c.Expected.After}); err == nil || err.Error() != "V2_SYNC_TIMESTAMP_MISMATCH" {
+				t.Fatalf("stale Sync clock was accepted: %v", err)
+			}
+		}
+		if c.Name == "donate-both-0-to-1" {
+			broken := c.Evidence.Receipt
+			broken.Logs = append([]Log(nil), broken.Logs...)
+			for i, log := range broken.Logs {
+				if precedingPairSync(log, p.ID) {
+					broken.Logs[i].Address = c.Pool.Token0
+				}
+			}
+			if err := verifyCompleteV2ReceiptTransitions(t.Context(), []config.PoolConfig{p}, []Receipt{before, broken}); err == nil || err.Error() != "V2_COMPLETE_EVENT_SYNC_REQUIRED" {
+				t.Fatalf("another contract's Sync was accepted: %v", err)
+			}
+		}
 		success++
 	}
 	if success != 20 || rejected != 4 {
 		t.Fatal("native fact inventory", success, rejected)
+	}
+}
+
+func TestV2CompleteReceiptTransitionsRejectImpossibleSwap(t *testing.T) {
+	pair := "0x" + strings.Repeat("12", 20)
+	pools := []config.PoolConfig{{ID: pair, Protocol: domain.V2CompleteProtocol,
+		V2: &config.V2PoolConfig{ExpectedCodeSHA256: domain.V2CompletePairCodeSHA256}}}
+	sync := func(a, b uint64) Log {
+		return Log{Address: pair, Topics: []string{v2SyncTopic}, Data: fmt.Sprintf("0x%064x%064x", a, b)}
+	}
+	party := "0x" + strings.Repeat("00", 12) + strings.Repeat("ab", 20)
+	swap := Log{Address: pair, Topics: []string{V2SwapTopic, party, party}}
+	before := Receipt{Logs: []Log{sync(1000, 1000)}}
+	for _, test := range []struct {
+		reported uint64
+		want     string
+	}{
+		{2, "V2_COMPLETE_SWAP_RESERVE_DELTA"},
+		{1, "V2_COMPLETE_SWAP_INVARIANT"},
+	} {
+		swap.Data = fmt.Sprintf("0x%064x%064x%064x%064x", test.reported, 0, 0, 50)
+		after := Receipt{Logs: []Log{sync(1001, 950), swap}}
+		err := verifyCompleteV2ReceiptTransitions(context.Background(), pools, []Receipt{before, after})
+		if err == nil || err.Error() != test.want {
+			t.Fatalf("input %d: want %s, got %v", test.reported, test.want, err)
+		}
 	}
 }

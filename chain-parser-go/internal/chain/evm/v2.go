@@ -26,20 +26,29 @@ func verifyPairReserveEvents(ctx context.Context, logs iter.Seq2[uint64, Log], p
 		amounts [2]domain.Amount
 		topic   string
 		width   int
+		clock   *domain.V2SwapState
 	}
 	scope := make(map[string]reserveState)
 	for _, pool := range pools {
 		amounts := [2]domain.Amount{pool.Reserve0, pool.Reserve1}
 		if profile, ok := domain.Protocol(pool.Protocol); ok && profile.Family == "v2" {
-			scope[pool.PoolID] = reserveState{amounts, v2SyncTopic, 112}
+			state := reserveState{amounts: amounts, topic: v2SyncTopic, width: 112}
+			if pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil {
+				state.clock = pool.V2.Swap
+			}
+			scope[pool.PoolID] = state
 		} else if domain.NativeOPStackV2FactPool(pool) {
-			scope[pool.PoolID] = reserveState{amounts, sync256Topic, 256}
+			scope[pool.PoolID] = reserveState{amounts: amounts, topic: sync256Topic, width: 256}
 		}
 	}
 	if len(scope) == 0 {
 		return nil
 	}
-	last := make(map[string][2]domain.Amount)
+	type syncObservation struct {
+		reserves [2]domain.Amount
+		hash     string
+	}
+	last := make(map[string]syncObservation)
 	for _, log := range logs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -49,26 +58,23 @@ func verifyPairReserveEvents(ctx context.Context, logs iter.Seq2[uint64, Log], p
 		if !exists || len(log.Topics) == 0 || !strings.EqualFold(log.Topics[0], state.topic) {
 			continue
 		}
-		if len(log.Topics) != 1 || !singletonHex(log.Data, 64) {
-			return errors.New("V2_SYNC_ABI")
-		}
-		data, err := hex.DecodeString(log.Data[2:])
+		decoded, err := decodePairSync(log, state.width)
 		if err != nil {
 			return err
 		}
-		var reserves [2]domain.Amount
-		for i := range reserves {
-			value, err := wordUint(data[32*i:32*(i+1)], state.width)
-			if err != nil {
-				return err
-			}
-			reserves[i] = domain.Amount(value.String())
+		last[poolID] = syncObservation{
+			reserves: [2]domain.Amount{domain.Amount(decoded[0].String()), domain.Amount(decoded[1].String())},
+			hash:     log.BlockHash,
 		}
-		last[poolID] = reserves
 	}
-	for id, reserves := range last {
-		if reserves != scope[id].amounts {
+	for id, observation := range last {
+		state := scope[id]
+		if observation.reserves != state.amounts {
 			return errors.New("V2_SYNC_RESERVE_MISMATCH")
+		}
+		if clock := state.clock; clock != nil && strings.EqualFold(observation.hash, clock.BankBlockHash) &&
+			clock.BlockTimestampLast != uint32(clock.BankUnixTimestamp) {
+			return errors.New("V2_SYNC_TIMESTAMP_MISMATCH")
 		}
 	}
 	return nil

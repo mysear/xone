@@ -125,6 +125,9 @@ func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, req
 		if err = a.verifyReceiptWitnesses(ctx, block, receipts); err != nil {
 			return block, nil, err
 		}
+		if err = verifyCompleteV2ReceiptTransitions(ctx, a.Chain.Pools, receipts); err != nil {
+			return block, nil, err
+		}
 		return block, receipts, nil
 	}
 	if block.NativeBodyProof == nil || block.nativeSession == nil || block.nativeSession.ctx != ctx {
@@ -151,7 +154,7 @@ func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, req
 	if err = session.consume(coverage.ProofBytesUsed); err != nil {
 		return block, nil, err
 	}
-	if err = VerifyNativeBusinessCoverage(a.Chain, coverage); err != nil {
+	if err = VerifyNativeBusinessCoverage(proofCtx, a.Chain, coverage); err != nil {
 		return block, nil, err
 	}
 	limits, err = session.available()
@@ -284,13 +287,22 @@ func (b RawBlock) NativeReadContext() context.Context { return b.nativeContext }
 
 // VerifyNativeBusinessCoverage binds replay qualification to the current closed
 // pool/factory scope without reclassifying uncommitted system observations.
-func VerifyNativeBusinessCoverage(chain config.Chain, coverage VerifiedReceiptCoverage) error {
+func VerifyNativeBusinessCoverage(ctx context.Context, chain config.Chain, coverage VerifiedReceiptCoverage) error {
 	addresses := nativeBusinessAddresses(chain, coverage.Block)
 	if len(addresses) == 0 {
 		return nil
 	}
-	_, err := coverage.SelectBusinessLogs(addresses, CanonicalTransactionEvents)
-	return err
+	if _, err := coverage.SelectBusinessLogs(addresses, CanonicalTransactionEvents); err != nil {
+		return err
+	}
+	if coverage.Evidence != nil && coverage.Evidence.SAE != nil {
+		groups := make([][]Receipt, 0, len(coverage.Evidence.SAE.Window))
+		for _, block := range coverage.Evidence.SAE.Window {
+			groups = append(groups, block.Receipts)
+		}
+		return verifyCompleteV2ReceiptTransitions(ctx, chain.Pools, groups...)
+	}
+	return verifyCompleteV2ReceiptTransitions(ctx, chain.Pools, coverage.CanonicalReceipts)
 }
 
 // RecheckQualifiedBlock is the final canonical check for normal Factory reads.
@@ -337,7 +349,7 @@ func (a *Adapter) verifyArchivedReceiptCoverage(ctx context.Context, block RawBl
 	if err = session.consume(coverage.ProofBytesUsed); err != nil {
 		return coverage, err
 	}
-	return coverage, VerifyNativeBusinessCoverage(a.Chain, coverage)
+	return coverage, VerifyNativeBusinessCoverage(ctx, a.Chain, coverage)
 }
 
 func (a *Adapter) recheckNativeSettling(ctx context.Context, coverage VerifiedReceiptCoverage, limits ReceiptProofLimits) (int, error) {
@@ -456,7 +468,7 @@ func (batch *accountProofBatch) read(address string, logicalKeys []string) (out 
 		if err = s.consume(coverage.ProofBytesUsed); err != nil {
 			return out, err
 		}
-		if err = VerifyNativeBusinessCoverage(a.Chain, coverage); err != nil {
+		if err = VerifyNativeBusinessCoverage(ctx, a.Chain, coverage); err != nil {
 			return out, err
 		}
 		anchor, err := coverage.TargetStateAnchor()

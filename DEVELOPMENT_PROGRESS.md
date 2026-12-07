@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- EVM 在线采集、见证和归档回放共用原版 V2 完整模型的回执校验。Swap、Mint、Burn 必须紧随同池 Sync。有已知前储备时按原 Pair 规则复核交换金额和手续费后乘积，保留两边未同步余额形成的原始输入事实。块末 Sync 继续与状态储备核对，同时核对同块的储备更新时间。补充原版回执、错配 Sync、金额不守恒和储备时间戳回归，功能测试待统一执行。 [回执检查](chain-parser-go/internal/chain/evm/v2_complete_receipts.go) · [块末状态](chain-parser-go/internal/chain/evm/v2.go)
+
 - 普通 V2 完整模型的单路、顺序拆单和共享步骤在独立执行中按实际顺序复算每次 Swap/Sync，区分本次付款与先前未同步的余额。使用执行块时间复算最终储备、代币余额、时间戳和累计价格，并与实际状态逐池核对。顺序拆单还逐腿对账。报价策略更新为 `/165`，未同步余额及累计价格回归待统一执行。补齐 Curve、Orca、Raydium CLMM 和 Infinity Bin 独立向量的遍历预算模块引用。 [V2 成交复算](dex-router/crates/simulation/src/evm_fixture/v2_projection.rs) · [执行后状态](dex-router/crates/simulation/src/evm_fixture.rs)
 
 - Solana 当前 Yellowstone 来源确认回放窗口已过期时，先用已提交 Bank 的同一游标尝试其他来源。备用回放仍须核对父槽、块哈希和完整父账户状态。可用来源都无法接续时才从当前合格 Bank 恢复并登记缺口。补充备用回放完整和主备窗口都过期的普通服务回归，功能测试待统一执行。 [回放调度](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [主备回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)

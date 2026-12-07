@@ -59,7 +59,7 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 		return errors.New("NATIVE_WITNESS_BUDGET")
 	}
 	*remaining -= expected.ProofBytesUsed
-	if err = VerifyNativeBusinessCoverage(a.Chain, expected); err != nil {
+	if err = VerifyNativeBusinessCoverage(ctx, a.Chain, expected); err != nil {
 		return err
 	}
 	digest, err := receiptDigest(ctx, expected.CanonicalBlock, expected.CanonicalReceipts)
@@ -174,7 +174,7 @@ func (r *nativeProofReader) verifyReceiptWitness(chain config.Chain, expected Ve
 	}
 	// Bor observations outside the transactions root can still affect business
 	// scope. Check eligibility on each witness before comparing canonical digests.
-	if err = VerifyNativeBusinessCoverage(chain, observed); err != nil {
+	if err = VerifyNativeBusinessCoverage(r.ctx, chain, observed); err != nil {
 		return err
 	}
 	encoded, err := json.Marshal(observed.Evidence)

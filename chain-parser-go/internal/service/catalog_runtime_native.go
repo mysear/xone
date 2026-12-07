@@ -71,7 +71,7 @@ func (r *CatalogRuntime) verifyFactoryHTTPProof(ctx context.Context, p factoryHT
 	}
 	chain.Pools = nil
 	chain.DynamicCatalog = &r.options.Config
-	if err = evm.VerifyNativeBusinessCoverage(chain, coverage); err != nil {
+	if err = evm.VerifyNativeBusinessCoverage(ctx, chain, coverage); err != nil {
 		return err
 	}
 	expectedReceipts, err := receiptsInTransactionOrder(coverage.CanonicalReceipts)
