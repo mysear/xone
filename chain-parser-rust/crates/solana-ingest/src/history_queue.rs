@@ -303,12 +303,13 @@ pub(crate) enum HistoryPageOrigin {
     },
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedHistoryPage {
     claim: HistoryClaim,
     to: u64,
     produced: usize,
     rpc_source_fingerprint: Option<String>,
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     page_sha256: String,
     left: history_runtime::HistoryEdge,
     right: history_runtime::HistoryEdge,
@@ -623,7 +624,7 @@ pub struct HistoryRestoreResult {
 #[derive(Debug)]
 pub(crate) struct HistoryArchiveCandidate {
     suffix: String,
-    payload: Vec<u8>,
+    payload: bytes::Bytes,
     index: Option<Vec<u8>>,
     committed: Option<u64>,
 }
@@ -2161,7 +2162,7 @@ impl HistoryQueue {
             } else {
                 pages.push(Ok(HistoryArchiveCandidate {
                     suffix: suffix.to_owned(),
-                    payload: raw.to_vec(),
+                    payload: bytes::Bytes::copy_from_slice(raw),
                     index: index.as_deref().map(<[u8]>::to_vec),
                     committed: None,
                 }));
@@ -2241,7 +2242,7 @@ impl HistoryQueue {
         }
         Ok(HistoryArchivePage {
             suffix,
-            payload: payload.into(),
+            payload,
             manifest,
             edges,
             index,
@@ -2755,7 +2756,7 @@ impl HistoryQueue {
             to: page.to,
             produced: page.produced.len(),
             rpc_source_fingerprint: page.rpc_source_fingerprint,
-            bytes,
+            bytes: bytes.into(),
             page_sha256,
             left,
             right,
@@ -3127,8 +3128,8 @@ mod state_tests {
         let queue = HistoryQueue::open(db.clone(), registration).unwrap();
         let second = queue.archive_candidates(1).unwrap().unwrap();
         let third = queue.archive_candidates(1).unwrap().unwrap();
-        assert_eq!(second.pages[0].as_ref().unwrap().payload, b"a");
-        assert_eq!(third.pages[0].as_ref().unwrap().payload, b"b");
+        assert_eq!(second.pages[0].as_ref().unwrap().payload.as_ref(), b"a");
+        assert_eq!(third.pages[0].as_ref().unwrap().payload.as_ref(), b"b");
         {
             let mut db = db.lock().unwrap();
             let mut current = read(&db).unwrap().unwrap();
@@ -3141,7 +3142,7 @@ mod state_tests {
         }
         let wrapped = queue.archive_candidates(2).unwrap().unwrap();
         assert!(wrapped.pages[0].is_err());
-        assert_eq!(wrapped.pages[1].as_ref().unwrap().payload, b"a");
+        assert_eq!(wrapped.pages[1].as_ref().unwrap().payload.as_ref(), b"a");
         {
             let db = db.lock().unwrap();
             let retained = read(&db).unwrap().unwrap();
@@ -3432,6 +3433,12 @@ mod state_tests {
         let prepared = queue
             .prepare_page(&replacement, page, now, HistoryPageOrigin::Caller)
             .unwrap();
+        let guard = db.lock().unwrap();
+        assert_eq!(
+            queue.commit_prepared_page(prepared.clone(), now).unwrap_err().0,
+            "HISTORY_OWNER_BUSY"
+        );
+        drop(guard);
         let fresh = queue.commit_prepared_page(prepared, now).unwrap();
         assert_eq!(queue.status().unwrap().records, 1);
         assert!(fresh.committed.is_some());
@@ -3445,7 +3452,9 @@ mod state_tests {
         assert_eq!(fresh.edges, retained.edges);
         assert_eq!(fresh.payload, retained.payload);
         let mut corrupt = queue.archive_candidates(1).unwrap().unwrap().pages.pop().unwrap().unwrap();
-        corrupt.payload[0] ^= 1;
+        let mut damaged = corrupt.payload.to_vec();
+        damaged[0] ^= 1;
+        corrupt.payload = damaged.into();
         assert_eq!(queue.prepare_archive(corrupt, now).err().unwrap().0, "HISTORY_CORRUPT");
         drop(queue);
         drop(db);

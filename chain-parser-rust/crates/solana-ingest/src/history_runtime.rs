@@ -4729,17 +4729,17 @@ impl HistoryRuntime {
         Ok(Some(UploadedHistory { page, receipt }))
     }
 
-    async fn archive_owner_operation<T: Send + 'static>(
+    async fn retry_owner_operation<T: Send + 'static>(
         &self,
         stop: &watch::Receiver<bool>,
         changes: &watch::Receiver<u64>,
+        deadline: tokio::time::Instant,
         operation: impl Fn() -> Result<T> + Send + Sync + 'static,
     ) -> Result<Option<T>> {
         let mut stop = stop.clone();
         let mut changes = changes.clone();
         let operation = Arc::new(operation);
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let retry = Duration::from_millis(self.limits.poll_ms);
+        let retry = Duration::from_millis(self.limits.poll_ms.min(50));
         while !self.history_cancelled(&stop, &changes) {
             let attempt = operation.clone();
             let result = tokio::task::spawn_blocking(move || attempt())
@@ -4777,13 +4777,18 @@ impl HistoryRuntime {
         let owner = queue.clone();
         let archive_stop = stop.clone();
         let archive_changes = changes.clone();
-        self.archive_owner_operation(stop, changes, move || {
-            owner.finish_archive(&page, &receipt, &|| {
-                *archive_stop.borrow()
-                    || archive_stop.has_changed().is_err()
-                    || archive_changes.has_changed().unwrap_or(true)
-            })
-        })
+        self.retry_owner_operation(
+            stop,
+            changes,
+            tokio::time::Instant::now() + self.timeout,
+            move || {
+                owner.finish_archive(&page, &receipt, &|| {
+                    *archive_stop.borrow()
+                        || archive_stop.has_changed().is_err()
+                        || archive_changes.has_changed().unwrap_or(true)
+                })
+            },
+        )
         .await
         .map(Option::unwrap_or_default)
     }
@@ -5059,7 +5064,11 @@ impl HistoryRuntime {
         if lease_remaining.is_zero() {
             return Err(err("HISTORY_STALE_CLAIM"));
         }
-        let deadline = source_started + self.rpc_read_timeout.min(lease_remaining);
+        // A slow read at the front of a batch must leave time for ordered
+        // settlement and for committing the pages that have finished behind it.
+        let commit_reserve = (lease_remaining / 4).min(Duration::from_secs(1));
+        let read_budget = lease_remaining - commit_reserve;
+        let deadline = source_started + self.rpc_read_timeout.min(read_budget);
         // The batch's ready-source assignment already used affinity as a
         // tie-breaker. Reapplying affinity here would undo the distribution.
         let preferred = preferred
@@ -5152,30 +5161,42 @@ impl HistoryRuntime {
             Ok(Some(read)) => {
                 let owner = queue.clone();
                 let job = claim.clone();
-                let stop = stop.clone();
-                let changes = changes.clone();
-                tokio::task::spawn_blocking(move || {
-                    let cancelled = || {
-                        *stop.borrow()
-                            || stop.has_changed().is_err()
-                            || changes.has_changed().unwrap_or(true)
-                    };
-                    if cancelled() {
-                        return Err(err("HISTORY_CANCELLED"));
-                    }
-                    let now = xone_observability::now_ms();
-                    match read {
-                        PreparedHistoryRead::Page(page) => owner
-                            .commit_prepared_page_with_cancel(*page, now, &cancelled)
-                            .map(Some),
-                        PreparedHistoryRead::RetentionFloor(floor) => owner
-                            .defer_retention(&job, floor.slot, Some(&floor.source), now, &cancelled)
-                            .map(|_| None),
-                    }
-                })
+                let commit_stop = stop.clone();
+                let commit_changes = changes.clone();
+                let lease_remaining = Duration::from_millis(
+                    claim.lease_until_ms.saturating_sub(xone_observability::now_ms()),
+                );
+                self.retry_owner_operation(
+                    stop,
+                    changes,
+                    tokio::time::Instant::now() + lease_remaining,
+                    move || {
+                        let cancelled = || {
+                            *commit_stop.borrow()
+                                || commit_stop.has_changed().is_err()
+                                || commit_changes.has_changed().unwrap_or(true)
+                        };
+                        if cancelled() {
+                            return Err(err("HISTORY_CANCELLED"));
+                        }
+                        let now = xone_observability::now_ms();
+                        if now >= job.lease_until_ms {
+                            return Err(err("HISTORY_STALE_CLAIM"));
+                        }
+                        match &read {
+                            PreparedHistoryRead::Page(page) => owner
+                                .commit_prepared_page_with_cancel((**page).clone(), now, &cancelled)
+                                .map(Some),
+                            PreparedHistoryRead::RetentionFloor(floor) => owner
+                                .defer_retention(
+                                    &job, floor.slot, Some(&floor.source), now, &cancelled,
+                                )
+                                .map(|_| None),
+                        }
+                    },
+                )
                 .await
-                .map_err(|_| err("HISTORY_WORKER_JOIN"))
-                .and_then(|result| result)
+                .and_then(|result| result.ok_or_else(|| err("HISTORY_CANCELLED")))
             }
             Ok(None) => {
                 self.settle(queue, &claim, true, "HISTORY_CANCELLED")
@@ -5204,6 +5225,12 @@ impl HistoryRuntime {
                 Ok(false)
             }
             Err(e) if e.0 == "HISTORY_STALE_CLAIM" => Ok(false),
+            Err(e)
+                if e.0 == "HISTORY_OWNER_BUSY"
+                    && xone_observability::now_ms() >= claim.lease_until_ms =>
+            {
+                Ok(false)
+            }
             Err(_) if self.history_cancelled(stop, changes) => {
                 self.settle(queue, &claim, true, "HISTORY_CANCELLED")
                     .await?;
@@ -5257,9 +5284,12 @@ impl HistoryRuntime {
                 if remote.is_some() {
                     let reader = queue.clone();
                     let parallel_pages = worker.parallel_pages;
-                    self.archive_owner_operation(&stop, &changes, move || {
-                        reader.archive_candidates(parallel_pages)
-                    })
+                    self.retry_owner_operation(
+                        &stop,
+                        &changes,
+                        tokio::time::Instant::now() + self.timeout,
+                        move || reader.archive_candidates(parallel_pages),
+                    )
                     .await
                     .map(Option::flatten)
                 } else {
