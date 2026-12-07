@@ -236,6 +236,27 @@ pub struct WorkerRequest {
     pub timeout_ms: u64,
 }
 impl WorkerRequest {
+    pub(crate) fn op_split(&self) -> Result<Option<&WorkerSplit>> {
+        let Some(split) = &self.split else { return Ok(None); };
+        if split.approval_sequence.is_some()
+            || split.wrap_sequence.is_some()
+            || self.direct_wrap.is_some()
+            || self.bound.is_some()
+            || self.exact_out_bound.is_some()
+            || self.prepared.is_some()
+            || self.singleton.is_some()
+            || self.trident.is_some()
+            || self.v3.is_some()
+            || self.mixed.is_some()
+            || self.shared_suffix.is_some()
+            || self.shared_prefix.is_some()
+            || self.shared_dag.is_some()
+        {
+            return Err(err("SIMULATION_WORKER_OP_BINDING"));
+        }
+        Ok(Some(split))
+    }
+
     pub fn check_v3_binding(&self) -> Result<Option<(&WorkerV3, v3_swap::BoundSwap)>> {
         let Some(v3) = &self.v3 else { return Ok(None); };
         if self.mixed.is_some() || !self.admits_concentrated(&v3.executor.target) {
@@ -508,11 +529,12 @@ pub fn run_stdio() -> Result<()> {
         if request.prepared.is_some() {
             return Err(err("SIMULATION_WORKER_OP_BINDING"));
         }
-        let caller = match (&request.bound, &request.exact_out_bound, &mixed, &v3) {
-            (Some(bound), None, None, None) => &bound.transaction.from,
-            (None, Some(bound), None, None) => &bound.transaction.from,
-            (None, None, Some((_, bound)), None) => &bound.transaction.from,
-            (None, None, None, Some((_, bound))) => &bound.transaction.from,
+        let caller = match (&request.bound, &request.exact_out_bound, &mixed, &v3, request.op_split()?) {
+            (Some(bound), None, None, None, None) => &bound.transaction.from,
+            (None, Some(bound), None, None, None) => &bound.transaction.from,
+            (None, None, Some((_, bound)), None, None) => &bound.transaction.from,
+            (None, None, None, Some((_, bound)), None) => &bound.transaction.from,
+            (None, None, None, None, Some(split)) => &split.bound.transaction.from,
             _ => return Err(err("SIMULATION_WORKER_OP_BINDING")),
         };
         let authenticated = op.authenticated_context(&request.fixture, caller, &request.budget)?;
@@ -680,22 +702,33 @@ pub fn run_stdio() -> Result<()> {
         if request.bound.is_some()
             || request.exact_out_bound.is_some()
             || request.prepared.is_some()
-            || op_context.is_some()
         {
             return Err(err("SIMULATION_WORKER_BINDING"));
         }
-        evm_fixture::simulate_bound_split(
-            &split.bound,
-            &split.expected_executor,
-            split.approval_sequence.as_ref(),
-            split.wrap_sequence.as_ref(),
-            &request.pools,
-            &request.allowed_targets,
-            &request.fixture,
-            &request.transaction_context,
-            &request.budget,
-            control,
-        )
+        match op_context.as_ref() {
+            Some(op) => evm_fixture::simulate_bound_op_user_split(
+                &split.bound,
+                &split.expected_executor,
+                &request.pools,
+                &request.allowed_targets,
+                &request.fixture,
+                op,
+                &request.budget,
+                control,
+            ),
+            None => evm_fixture::simulate_bound_split(
+                &split.bound,
+                &split.expected_executor,
+                split.approval_sequence.as_ref(),
+                split.wrap_sequence.as_ref(),
+                &request.pools,
+                &request.allowed_targets,
+                &request.fixture,
+                &request.transaction_context,
+                &request.budget,
+                control,
+            ),
+        }
         .map(Completed::Plain)
     } else {
         match (

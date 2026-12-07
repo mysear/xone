@@ -54,6 +54,8 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 在固定历史 OP Mainnet 或 Base 状态中，`v3_executor` 和 `mixed_executor` 可与 `op_attributes_calldata` 一起使用。仿真要求与当前报价绑定的完整签名交易，以及状态文件中的费用角色账户和原生属性。构建响应给出待签名模板和费用预留。签名仿真可取得实际执行费、数据费和适用的 operator fee，权限级别为历史本地执行。
 
+历史 OP Mainnet 和 Base 也可用 `split_executor` 对标准 V2 的顺序拆单执行同样的签名费用审计。状态文件须提供拆单执行器、Router02、池、代币及所需账户状态，付款人须已有授权。ExactIn 和 ExactOut 都核对池的实际执行顺序、逐腿到账和付款人余额，再使用实测链费参加同快照比较。
+
 配置标准 V2 共享后缀执行器时，`POST /v1/quotes/{id}/build` 可接收报价 `quality.sharedSuffix.candidateHash` 对应的 `sharedSuffixCandidateHash`。服务按报价快照重放选中的 ExactIn 或 ExactOut 候选，校验授权和成交后返回绑定报价、候选、仿真证据和 calldata 的未签名交易模板。模板的权威为 `PROVIDED_LOCAL_STATE`，`ready` 和 `verified` 均为 `false`。
 
 配置费用比较及共享执行器后，经本地独立仿真且在费用后目标上胜出的共享前缀、后缀或 DAG 可用于 `INDICATIVE` 报价。获准的共享方案发布实际金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额、路线和金额比较可在 `quality.orderedExecution` 核对。共享方案的 `quoteId` 绑定最终 `executionSelectionHash`。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。

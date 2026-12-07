@@ -1545,6 +1545,30 @@ pub fn simulate_bound_op_user_exact_out(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_bound_op_user_split(
+    bound: &BoundSplit,
+    executor: &SplitExecutor,
+    pools: &[Pool],
+    allowlist: &[String],
+    fixture: &FixtureState,
+    op: &OpTransactionContext,
+    budget: &SimulationBudget,
+    control: core::ExecutionControl,
+) -> Result<SimulationOutcome> {
+    simulate_execution(
+        BoundSource::Split(bound, executor, None, None),
+        pools,
+        allowlist,
+        fixture,
+        &op_context(op)?,
+        budget,
+        control,
+        None,
+        Some(op),
+    )
+}
+
 /// Revalidate a complete binding and replay local source H in the explicit H+1 environment.
 /// Every probe and swap shares remaining read/instruction/input/gas budgets and one control context.
 /// No input receipt or caller assertion is accepted as execution evidence.
@@ -1873,6 +1897,106 @@ impl<'a> BoundView<'a> {
     }
 }
 type SharedFlow<'a> = (&'a str, &'a [String], &'a [Vec<String>]);
+type SplitLogLeg<'a> = (Vec<(&'a str, bool)>, &'a Amount);
+
+fn ordered_v2_swap_logs_match<'a>(
+    result: &ExecutionResult,
+    legs: impl IntoIterator<Item = SplitLogLeg<'a>>,
+    router: &str,
+    recipient: &str,
+) -> Result<bool> {
+    let topic = keccak256("Swap(address,uint256,uint256,uint256,uint256,address)");
+    let router = B256::from(address_word(router)?);
+    let mut logs = result
+        .logs()
+        .iter()
+        .filter(|log| log.data.topics().first() == Some(&topic));
+    for (hops, expected_output) in legs {
+        for (index, &(pool, zero_for_one)) in hops.iter().enumerate() {
+            let Some(log) = logs.next() else {
+                return Ok(false);
+            };
+            let next = hops.get(index + 1);
+            let receiver = next.map_or(recipient, |(pool, _)| pool);
+            let receiver = B256::from(address_word(receiver)?);
+            let data = log.data.data.as_ref();
+            if log.address != address(pool)?
+                || log.data.topics() != [topic, router, receiver]
+                || data.len() != 128
+            {
+                return Ok(false);
+            }
+            let amount0_out = U256::from_be_slice(&data[64..96]);
+            let amount1_out = U256::from_be_slice(&data[96..128]);
+            let (opposite, output) = if zero_for_one {
+                (amount0_out, amount1_out)
+            } else {
+                (amount1_out, amount0_out)
+            };
+            if !opposite.is_zero()
+                || output.is_zero()
+                || (next.is_none() && output != amount(expected_output)?)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(logs.next().is_none())
+}
+
+#[test]
+fn signed_v2_split_checks_the_quote_for_each_leg_on_a_reused_pair() {
+    use revm::primitives::{Log, Output, SuccessReason};
+
+    let router = format!("{:#x}", Address::repeat_byte(1));
+    let recipient = format!("{:#x}", Address::repeat_byte(2));
+    let pair = Address::repeat_byte(3);
+    let pair_id = format!("{pair:#x}");
+    let path = vec![(pair_id.as_str(), true)];
+    let output1 = Amount(7u8.into());
+    let output2 = Amount(8u8.into());
+    let legs = [(path.clone(), &output1), (path, &output2)];
+    let receipt = |outputs: [u64; 2], last_recipient: &str| ExecutionResult::Success {
+        reason: SuccessReason::Stop,
+        gas_used: 100_000,
+        gas_refunded: 0,
+        logs: outputs
+            .into_iter()
+            .zip([recipient.as_str(), last_recipient])
+            .map(|(out, target)| {
+                let mut data = vec![0; 128];
+                data[..32].copy_from_slice(&U256::from(out + 1).to_be_bytes::<32>());
+                data[96..].copy_from_slice(&U256::from(out).to_be_bytes::<32>());
+                Log::new_unchecked(
+                    pair,
+                    vec![
+                        keccak256("Swap(address,uint256,uint256,uint256,uint256,address)"),
+                        B256::from(address_word(&router).unwrap()),
+                        B256::from(address_word(target).unwrap()),
+                    ],
+                    Bytes::from(data),
+                )
+            })
+            .collect(),
+        output: Output::Call(Bytes::new()),
+    };
+    for (outputs, receiver, matched) in [
+        ([7, 8], recipient.as_str(), true),
+        ([8, 7], recipient.as_str(), false),
+        ([7, 8], router.as_str(), false),
+    ] {
+        assert_eq!(
+            ordered_v2_swap_logs_match(
+                &receipt(outputs, receiver),
+                legs.clone(),
+                &router,
+                &recipient,
+            )
+            .unwrap(),
+            matched,
+        );
+    }
+}
 
 impl BoundSource<'_> {
     fn view(&self) -> BoundView<'_> {
@@ -2488,6 +2612,30 @@ fn simulate_execution(
             )
         }
     };
+    let op_split = op.is_some() && matches!(source, BoundSource::Split(..));
+    if let (true, true, BoundSource::Split(b, executor, _, _)) = (op_split, matches_plan, source) {
+        let router = &executor.router.target;
+        matches_plan = returned.is_empty() && match &b.plan {
+            SplitPlan::ExactIn(plan) => ordered_v2_swap_logs_match(
+                &actual.result,
+                plan.allocation.routes.iter().map(|route| {
+                    let hops = route.path.edges.iter().map(|edge| (edge.pool_id.as_str(), edge.zero_for_one)).collect();
+                    (hops, &route.amount_out)
+                }),
+                router,
+                &context.recipient,
+            )?,
+            SplitPlan::ExactOut(plan) => ordered_v2_swap_logs_match(
+                &actual.result,
+                plan.allocation.routes.iter().map(|route| {
+                    let hops = route.edges.iter().map(|edge| (edge.pool_id.as_str(), edge.zero_for_one)).collect();
+                    (hops, &route.amount_out)
+                }),
+                router,
+                &context.recipient,
+            )?,
+        };
+    }
     if let (Some((executor, intermediate, ordered_pools)), Some((sell, balances))) =
         (shared_flow, shared_balances)
     {
@@ -2533,7 +2681,7 @@ fn simulate_execution(
         authority: DataAuthority::ProvidedLocalState,
         plan_validation: "BOUND_REVALIDATED".into(),
         execution: EvmReceipt {
-            logs_hash: (shared_flow.is_some() || atomic_v2.is_some())
+            logs_hash: (shared_flow.is_some() || atomic_v2.is_some() || op_split)
                 .then(|| execution_logs_hash(&actual.result))
                 .transpose()?,
             status,

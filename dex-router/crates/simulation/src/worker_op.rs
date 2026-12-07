@@ -56,6 +56,19 @@ impl OpReceiptCommitment {
                 order.scope().1,
                 &bound.transaction,
             )
+        } else if let Some(split) = request.op_split()? {
+            use xone_execution_plan::ordered_v2::{self, SplitPlan};
+            ordered_v2::validate(
+                &split.bound,
+                &request.pools,
+                &split.expected_executor,
+                &request.allowed_targets,
+            )?;
+            let snapshot = match &split.bound.plan {
+                SplitPlan::ExactIn(plan) => &plan.snapshot,
+                SplitPlan::ExactOut(plan) => &plan.snapshot,
+            };
+            (json!(split.bound), snapshot, &split.bound.transaction)
         } else {
             match (&request.bound, &request.exact_out_bound) {
                 (Some(b), None) => {

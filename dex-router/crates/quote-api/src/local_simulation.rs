@@ -739,7 +739,7 @@ impl PreparedExecution {
                     "EXACT_OUT",
                 ),
                 (None, None, Some(s), None, None, None)
-                    if request.prepared.is_none() && op.is_none() =>
+                    if request.prepared.is_none() =>
                 {
                     let kind = match s.bound.plan {
                         SplitPlan::ExactIn(_) => "EXACT_IN",
@@ -1096,20 +1096,25 @@ impl LocalSimulation {
         {
             return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
         }
-        let mut split_targets = std::collections::BTreeSet::new();
-        for split in bundle
-            .split_executor
+        let shared_executors = bundle
+            .shared_suffix_executor
             .iter()
-            .chain(bundle.shared_suffix_executor.iter())
             .chain(bundle.shared_prefix_executor.iter())
-            .chain(bundle.shared_dag_executor.iter())
+            .chain(bundle.shared_dag_executor.iter());
+        if bundle.op_attributes_calldata.is_some()
+            && (shared_executors.clone().next().is_some()
+                || bundle.split_executor.is_some()
+                    && (bundle.wrap_replay.is_some() || bundle.approval_replay.is_some()))
         {
+            return Err(err("SIMULATION_SPLIT_EXECUTOR_MISMATCH"));
+        }
+        let mut split_targets = std::collections::BTreeSet::new();
+        for split in bundle.split_executor.iter().chain(shared_executors) {
             let router = bundle
                 .executor
                 .as_ref()
                 .ok_or_else(|| err("SIMULATION_SPLIT_EXECUTOR_MISMATCH"))?;
-            if bundle.op_attributes_calldata.is_some()
-                || !split_targets.insert(&split.target)
+            if !split_targets.insert(&split.target)
                 || hash(&split.router)? != hash(router)?
                 || !allowed.contains(&split.target)
             {
@@ -1543,7 +1548,12 @@ impl LocalSimulation {
         } else {
             None
         };
-        let direct = if mixed.is_none() && v3.is_none() {
+        let split = if mixed.is_none() && v3.is_none() {
+            self.split_binding(cached, allowed).map_err(binding_failure)?
+        } else {
+            None
+        };
+        let direct = if mixed.is_none() && v3.is_none() && split.is_none() {
             Some(self.direct_binding(cached, allowed).map_err(binding_failure)?)
         } else {
             None
@@ -1552,6 +1562,8 @@ impl LocalSimulation {
             (&mixed.transaction, mixed.binding_hash.as_str())
         } else if let Some(v3) = &v3 {
             (&v3.transaction, v3.binding_hash.as_str())
+        } else if let Some(split) = &split {
+            (&split.bound.transaction, split.bound.binding_hash.as_str())
         } else {
             direct.as_ref().ok_or_else(|| Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"))?.transaction()
         };
@@ -1775,8 +1787,8 @@ impl LocalSimulation {
         } else {
             None
         };
-        let concentrated = v3.is_some() || mixed.is_some();
-        if concentrated && self.has_op_source() && signed.is_none() {
+        let signed_op_supported = v3.is_some() || mixed.is_some() || split.is_some();
+        if signed_op_supported && self.has_op_source() && signed.is_none() {
             return Err(Failure::new("SIMULATION_OP_SIGNATURE_REQUIRED_OR_UNSUPPORTED", "op_authentication"));
         }
         let (bound, exact_out_bound) = if split.is_some()
@@ -1786,7 +1798,7 @@ impl LocalSimulation {
             || mixed.is_some()
             || shared_candidate.is_some()
         {
-            if prepared.is_some() || (!concentrated && (signed.is_some() || self.has_op_source())) {
+            if prepared.is_some() || (!signed_op_supported && (signed.is_some() || self.has_op_source())) {
                 return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"));
             }
             (None, None)
@@ -2161,9 +2173,12 @@ fn op_diagnostic_response(
             "missingComponents":["ADDITIONAL_APPROVAL_OR_FUNDING_OPERATIONS","TRUSTED_TOKEN_PRICE_CONVERSION"],
             "unavailableReason":"COMPLETE_QUOTE_ECONOMIC_COST_COVERAGE_UNAVAILABLE","deductedFromQuoteOutput":false});
     let standalone = commitment.standalone.as_ref();
+    let allowance_phase = standalone
+        .and_then(StandaloneCommitment::allowance_phase)
+        .or_else(|| commitment.split_executor.as_ref().map(|_| "split_caller_allowance_before"));
     if let (Some(approval), Some(phase)) = (
         &commitment.approval,
-        standalone.and_then(StandaloneCommitment::allowance_phase),
+        allowance_phase,
     ) {
         let allowance = approval.observed_allowance(&outcome, phase)
             .map_err(|error| Failure::new(&error.0, "caller_allowance"))?;

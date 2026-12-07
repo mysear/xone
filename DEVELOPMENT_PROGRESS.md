@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- 历史 OP Mainnet 和 Base 的标准 V2 顺序拆单接入签名费用审计。正常构建给出绑定拆单执行器的交易模板与费用预留，签名仿真复核实际交易、池执行次序、逐腿到账、付款人扣款和原生费用。ExactIn、ExactOut 的有序拆单可与单路在同快照比较净额。报价策略更新为 `/136`。授权须在快照中已有，范围为单笔签名的历史本地仿真，功能测试待统一执行。 [签名费用审计](dex-router/crates/simulation/src/worker_op.rs) · [构建与仿真](dex-router/crates/quote-api/src/local_simulation.rs)
+
 - EVM 历史任务在读取前固定领取时的同版本相邻事实、任务基线和当前 owner 锚点。主源返回的目标块若不符合父子哈希或时间边界，在原读取预算内尝试匹配的备用源。原生回执见证和归档规则继续适用，写入时重新核对最新修订与边界。新增历史补洞主备与基线边界回归，功能测试待统一执行。 [历史队列](chain-parser-go/internal/reducer/history_queue.go) · [RPC 读取](chain-parser-go/internal/service/history_runtime_source.go)
 
 - 标准 V2 共享 DAG 接入小额联合整数搜索。固定卖出量或目标买入量最多 32 个最小单位时，按各处分流或汇合的实际金额枚举，最多回放 64 个决策前缀。ExactIn 正向复算输出，ExactOut 反向核对精确到账及付款上限。超出联合搜索预算时继续比较已找到的方案和原有细化结果。正常报价、费用评估与构建绑定 DAG 候选版本 `/5`，报价策略更新为 `/135`。功能回归留待统一执行。 [联合搜索](dex-router/crates/optimizer/src/shared_v2/dag.rs)
