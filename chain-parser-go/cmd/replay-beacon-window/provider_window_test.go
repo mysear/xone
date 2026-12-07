@@ -54,8 +54,39 @@ func TestReplayProviderWindowRejectsMismatchedProfileBeforeReading(t *testing.T)
 func TestStagedDigestBindsTheSerializedStateAndFacts(t *testing.T) {
 	raw := `{"block":{"chain_key":"evm:56","number_or_slot":2,"hash":"block","parent_hash":"parent","timestamp_ms":12000},"pools":[],"swaps":[]}`
 	block := domain.BlockRef{ChainKey: "evm:56", Number: 2, Hash: "block", ParentHash: "parent", TimestampMS: 12000}
-	digest, err := stagedDigest(block, []domain.Pool{}, []domain.SwapFact{})
+	facts := domain.FactBlock{Block: block, Swaps: []domain.SwapFact{}}
+	digest, err := stagedDigest([]domain.Pool{}, facts)
 	if want := fmt.Sprintf("%x", sha256.Sum256([]byte(raw))); err != nil || digest != want {
 		t.Fatalf("digest = %s, error = %v, want %s", digest, err, want)
+	}
+	facts.Liquidity = []domain.LiquidityFact{{Kind: "SYNC", PoolID: "pool", Amount0: "127", Amount1: "250"}}
+	raw = raw[:len(raw)-1] + `,"liquidity":[{"event_id":"","tx_hash":"","tx_index":0,"log_index":0,"pool_id":"pool","token0":"","token1":"","kind":"SYNC","amount0":"127","amount1":"250"}]}`
+	digest, err = stagedDigest([]domain.Pool{}, facts)
+	if want := fmt.Sprintf("%x", sha256.Sum256([]byte(raw))); err != nil || digest != want {
+		t.Fatalf("liquidity digest = %s, error = %v, want %s", digest, err, want)
+	}
+}
+
+func TestMatchHistoricalJournalProjectsPairLiquidityAndBindsEveryEvent(t *testing.T) {
+	const id = "pair"
+	chain := config.Chain{Key: "evm:1", BlockIntegrity: evm.ChainNativeCommitmentsV2, V2CompleteJournal: true}
+	pools := []domain.Pool{{ChainKey: chain.Key, PoolID: id, Protocol: domain.V2CompleteProtocol, V2: &domain.V2State{Swap: &domain.V2SwapState{}}}}
+	block := domain.BlockRef{ChainKey: chain.Key, Number: 100}
+	liquidity := domain.LiquidityFact{PoolID: id, Kind: "SYNC", Amount0: "110", Amount1: "91", AmountUnit: domain.TokenAtomAmountUnit}
+	swap := domain.SwapFact{PoolID: id, Amount0In: "10", Amount1In: "0", Amount0Out: "0", Amount1Out: "9"}
+	historical := domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.LegacyV2SwapDecoder + domain.PairLiquidityDecoderSuffix,
+		Blocks: []domain.FactBlock{{Block: block, Swaps: []domain.SwapFact{swap}, Liquidity: []domain.LiquidityFact{liquidity}}}}
+	published := domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.NativeEthereumV2SwapDecoder + domain.PairLiquidityDecoderSuffix,
+		Blocks: []domain.FactBlock{{Block: block, Swaps: []domain.SwapFact{swap}, Liquidity: []domain.LiquidityFact{liquidity}}}, RevertedBlocks: []domain.BlockRef{}}
+	if _, err := matchHistoricalJournal(chain, pools, historical, published); err != nil {
+		t.Fatal(err)
+	}
+	published.Blocks[0].Liquidity[0].Amount1 = "92"
+	if _, err := matchHistoricalJournal(chain, pools, historical, published); err == nil {
+		t.Fatal("accepted a mismatched Sync")
+	}
+	published.Blocks[0].Liquidity = nil
+	if _, err := matchHistoricalJournal(chain, pools, historical, published); err == nil {
+		t.Fatal("accepted a dropped Sync")
 	}
 }

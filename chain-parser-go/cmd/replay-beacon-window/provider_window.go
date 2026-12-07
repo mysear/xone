@@ -126,13 +126,13 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 		height := current.Reference.Block.Number + 1
 		var block domain.BlockRef
 		var pools []domain.Pool
-		var swaps []domain.SwapFact
+		var decoded domain.FactBlock
 		var facts *domain.FactBatch
 		if chain.Key == "evm:43114" {
 			block, pools, facts, err = adapter.ReadSettlement(ctx, height, terminal)
 		} else {
-			block, pools, swaps, err = adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", height))
-			facts = evm.SwapJournalFacts(chain, pools, []domain.FactBlock{{Block: block, Swaps: swaps}}, nil)
+			block, pools, decoded, err = adapter.ReadCompleteFacts(ctx, fmt.Sprintf("0x%x", height))
+			facts = evm.SwapJournalFacts(chain, pools, []domain.FactBlock{decoded}, nil)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decode %d: %w", height, err)
@@ -150,18 +150,21 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 			return nil, errors.New("REPLAY_ANCESTRY")
 		}
 		var digest string
-		swapCount := len(swaps)
+		swapCount := len(decoded.Swaps)
+		if facts != nil {
+			swapCount = 0
+			for _, member := range facts.Blocks {
+				swapCount += len(member.Swaps)
+			}
+		}
 		if chain.Key == "evm:43114" {
 			raw, err := json.Marshal(unit)
 			if err != nil {
 				return nil, err
 			}
 			digest = fmt.Sprintf("%x", sha256.Sum256(raw))
-			for _, member := range facts.Blocks {
-				swapCount += len(member.Swaps)
-			}
 		} else {
-			digest, err = stagedDigest(block, pools, swaps)
+			digest, err = stagedDigest(pools, decoded)
 			if err != nil {
 				return nil, err
 			}
@@ -181,8 +184,8 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 			Block: block, Reference: record.Reference, Kind: record.Kind, RecordID: record.RecordID,
 			PayloadHash: record.PayloadHash, Digest: digest, SwapCount: swapCount, Facts: record.NormalizedFacts,
 		})
-		if (chain.Key == "evm:56" || chain.V2CompleteJournal || chain.UniswapV3Journal || chain.OPStackSwapJournal || chain.SlipstreamJournal || chain.SushiV2Journal) && len(swaps) != 0 && report.History == nil {
-			report.History, err = replayHistoricalSwaps(ctx, adapter, block, record.NormalizedFacts)
+		if chain.Key != "evm:43114" && (chain.Key == "evm:56" || chain.V2CompleteJournal || chain.UniswapV3Journal || chain.OPStackSwapJournal || chain.SlipstreamJournal || chain.SushiV2Journal) && record.NormalizedFacts != nil && swapCount != 0 && report.History == nil {
+			report.History, err = replayHistoricalSwaps(ctx, adapter, block, pools, record.NormalizedFacts)
 			if err != nil {
 				return nil, fmt.Errorf("decode history %d: %w", height, err)
 			}
@@ -199,7 +202,7 @@ func replayProviderWindow(ctx context.Context, cfg *config.Snapshot, first, last
 // Re-read a nonempty block through the history adapter against the sealed
 // responses. Verify its serialized native receipt evidence independently of
 // state storage, then compare the result to the persisted online fact batch.
-func replayHistoricalSwaps(ctx context.Context, adapter *evm.Adapter, block domain.BlockRef, published *domain.FactBatch) (*historyObservation, error) {
+func replayHistoricalSwaps(ctx context.Context, adapter *evm.Adapter, block domain.BlockRef, pools []domain.Pool, published *domain.FactBatch) (*historyObservation, error) {
 	if published == nil || len(published.RevertedBlocks) != 0 {
 		return nil, errors.New("REPLAY_HISTORY_FACTS_MISMATCH")
 	}
@@ -222,21 +225,6 @@ func replayHistoricalSwaps(ctx context.Context, adapter *evm.Adapter, block doma
 	if err != nil {
 		return nil, err
 	}
-	// The journal record materializes empty protobuf arrays. Historical
-	// acquisition uses nil for its empty list of reverted blocks.
-	normalized := *published
-	normalized.RevertedBlocks = nil
-	// Ethereum uses a versioned journal decoder while its history dataset
-	// keeps the original V2 decoder. Compare their independently decoded facts
-	// under the history version, preserving the verified dataset identity.
-	if history.Chain.V2CompleteJournal && normalized.DecoderVersion == domain.NativeEthereumV2SwapDecoder &&
-		facts.DecoderVersion == domain.LegacyV2SwapDecoder {
-		normalized.DecoderVersion = facts.DecoderVersion
-	}
-	live, err := domain.Hash(normalized)
-	if err != nil {
-		return nil, err
-	}
 	calculated, err := domain.Hash(batch)
 	if err != nil {
 		return nil, err
@@ -245,12 +233,38 @@ func replayHistoricalSwaps(ctx context.Context, adapter *evm.Adapter, block doma
 	if err != nil {
 		return nil, err
 	}
-	if live != calculated || live != verified || len(facts.Blocks) != 1 || facts.Blocks[0].Block != block {
+	if calculated != verified || len(facts.Blocks) != 1 || facts.Blocks[0].Block != block {
 		return nil, errors.New("REPLAY_HISTORY_FACTS_MISMATCH")
 	}
+	projected, err := matchHistoricalJournal(history.Chain, pools, facts, *published)
+	if err != nil {
+		return nil, err
+	}
 	return &historyObservation{
-		Block: block, SwapCount: len(facts.Blocks[0].Swaps), ScopeDatasetID: evidence.ScopeDatasetID,
+		Block: block, SwapCount: len(projected.Blocks[0].Swaps), ScopeDatasetID: evidence.ScopeDatasetID,
 		DatasetID: evidence.DatasetID, NativeSemanticsID: evidence.NativeSemanticsID,
 		Digest: fmt.Sprintf("%x", sha256.Sum256(raw)),
 	}, nil
+}
+
+func matchHistoricalJournal(chain config.Chain, pools []domain.Pool, historical, published domain.FactBatch) (*domain.FactBatch, error) {
+	// Project verified historical facts using the same scope and decoder as the
+	// owner. Keep the archive's configured decoder in its own evidence digest.
+	projected := evm.SwapJournalFacts(chain, pools, historical.Blocks, nil)
+	// The journal wire decoder materializes an empty reverted list.
+	if len(published.RevertedBlocks) == 0 {
+		published.RevertedBlocks = nil
+	}
+	projectedHash, err := domain.Hash(projected)
+	if err != nil {
+		return nil, err
+	}
+	publishedHash, err := domain.Hash(published)
+	if err != nil {
+		return nil, err
+	}
+	if projected == nil || projectedHash != publishedHash {
+		return nil, errors.New("REPLAY_HISTORY_FACTS_MISMATCH")
+	}
+	return projected, nil
 }

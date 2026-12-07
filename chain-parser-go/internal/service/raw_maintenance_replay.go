@@ -128,7 +128,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 	if e != nil {
 		return ingest.ReplayRecord{}, e
 	}
-	var original stagedState
+	var original ingest.StagedPoolState
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&original) != nil || original.Block.ChainKey != key || original.Block.Number != letter.Raw.Owner.Height || original.Block.Hash != letter.Raw.Owner.Hash {

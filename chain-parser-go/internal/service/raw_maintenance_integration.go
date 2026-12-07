@@ -17,7 +17,7 @@ package service
 //  4. Preserve staging.go's two-block Pipeline. For each window, before creating
 //     Pipeline.Fetch, wrap its local reader with
 //     m.ProtectReader(ch.Key, base.Reference, reader). Keep original OnComplete.
-//     This records complete stagedState bytes with acquisition generation/scope
+//     This records complete StagedPoolState bytes with acquisition generation/scope
 //     provenance, and pins every response in that same height/hash capture group.
 //     Fetch's existing Archive.Put is idempotent for the exact staged bytes.
 //     Each wrapped ReadComplete registers cancellation/wait ownership with

@@ -21,6 +21,7 @@ import (
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/provenance"
 	"xone/chain-parser-go/internal/rpc"
 )
@@ -55,12 +56,10 @@ func checkReplayEndpoints(chain config.Chain) error {
 	return nil
 }
 
-func stagedDigest(block domain.BlockRef, pools []domain.Pool, swaps []domain.SwapFact) (string, error) {
-	raw, err := json.Marshal(struct {
-		Block domain.BlockRef   `json:"block"`
-		Pools []domain.Pool     `json:"pools"`
-		Swaps []domain.SwapFact `json:"swaps"`
-	}{block, pools, swaps})
+func stagedDigest(pools []domain.Pool, facts domain.FactBlock) (string, error) {
+	raw, err := json.Marshal(ingest.StagedPoolState{
+		Block: facts.Block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity,
+	})
 	if err != nil {
 		return "", err
 	}
@@ -111,14 +110,14 @@ func replay(ctx context.Context, cfg *config.Snapshot, base, last uint64) (*wind
 	}
 	var rows []observation
 	for h := base; ; h++ {
-		block, pools, swaps, err := adapter.ReadComplete(ctx, fmt.Sprintf("0x%x", h))
+		block, pools, facts, err := adapter.ReadCompleteFacts(ctx, fmt.Sprintf("0x%x", h))
 		if err != nil {
 			return nil, fmt.Errorf("decode %d: %w", h, err)
 		}
 		if block.Number != h || block.Hash != expected[h] {
 			return nil, errors.New("REPLAY_BLOCK")
 		}
-		digest, err := stagedDigest(block, pools, swaps)
+		digest, err := stagedDigest(pools, facts)
 		if err != nil {
 			return nil, err
 		}

@@ -28,17 +28,6 @@ func readCompleteFacts(ctx context.Context, reader stateBlockReader, tag string)
 	return block, pools, domain.FactBlock{Block: block, Swaps: swaps}, err
 }
 
-type stagedState struct {
-	Block     domain.BlockRef        `json:"block"`
-	Pools     []domain.Pool          `json:"pools"`
-	Swaps     []domain.SwapFact      `json:"swaps"`
-	Liquidity []domain.LiquidityFact `json:"liquidity,omitempty"`
-}
-
-func (s stagedState) facts() domain.FactBlock {
-	return domain.FactBlock{Block: s.Block, Swaps: s.Swaps, Liquidity: s.Liquidity}
-}
-
 const rawStagedProvider = "derived-state-from-recorded-rpc"
 const rawStagedSwapProvider = "derived-state-from-recorded-rpc/v2"
 const rawStagedSwapDecoderVersion = "staged-state/public-adapter-v2"
@@ -118,7 +107,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				if e != nil {
 					return ingest.Fetched{}, e
 				}
-				raw, e := json.Marshal(stagedState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
+				raw, e := json.Marshal(ingest.StagedPoolState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
 				if e != nil {
 					return ingest.Fetched{}, errors.New("STAGING_ENCODING")
 				}
@@ -129,7 +118,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 			},
 			Decode: func(_ context.Context, fetched ingest.Fetched) ([]byte, error) { return fetched.Raw, nil },
 			Validate: func(ctx context.Context, fetched ingest.Fetched, raw []byte) error {
-				var data stagedState
+				var data ingest.StagedPoolState
 				if json.Unmarshal(raw, &data) != nil || data.Block.ChainKey != ch.Key || data.Block.Number != fetched.Height || data.Block.Hash != fetched.Hash || data.Block.ParentHash != fetched.ParentHash {
 					return errors.New("STAGING_IDENTITY")
 				}
@@ -149,7 +138,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				if !ok || actual.Reference != current.Reference || actual.Reference.Block.Number != expected.Height || actual.Reference.Block.Hash != expected.Hash {
 					return errors.New("STAGING_COMMIT_FENCED")
 				}
-				var data stagedState
+				var data ingest.StagedPoolState
 				if json.Unmarshal(block.Decoded, &data) != nil {
 					return errors.New("STAGING_ENCODING")
 				}
@@ -165,7 +154,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 					return e
 				}
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
-					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{data.facts()}, nil)}
+					NormalizedFacts: evm.SwapJournalFacts(ch, next.Pools, []domain.FactBlock{data.Facts()}, nil)}
 				if s.rawMaintenance != nil {
 					if e := s.rawMaintenance.PublishStaged(ctx, unit, selection); e != nil {
 						return e

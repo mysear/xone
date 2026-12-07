@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 离线重建的签名 Ethereum 窗口和编号 EVM 窗口均读取完整区块事实，复用在线暂存格式计算摘要。编号窗口用经独立回执证据核验的历史事实重建线上发布批次，核对 Swap、Sync、Mint、Burn 及集中流动性事件。旧暂存记录没有流动性事件时沿用原字节格式。新增摘要与缺失或变更 Sync 的回归，功能测试待统一执行。 [编号重建](chain-parser-go/cmd/replay-beacon-window/provider_window.go) · [签名窗口重建](chain-parser-go/cmd/replay-beacon-window/main.go)
+
 - Rust 报价副本应用连续区块时，用已提交父快照复算原版 Uniswap V2 的首笔 Swap 和 Mint。按日志顺序核对相邻 Sync 及每笔成交的储备变化和乘积，并复算储备时间戳和累计价格的整数回绕。支持携带 Sync 的现有事实格式。补充副本入口回归，功能测试待统一执行。 [回执复算](dex-router/crates/protocol-math/src/v2_complete/receipt.rs) · [副本入口](dex-router/crates/state-replica/src/liquidity_transition.rs)
 
 - ExactIn 和 ExactOut 的两路组合搜索会复算已保留的容量拆单，并在相同预算和快照下继续比较其他独立组合。ExactOut 即使缺少整单备用路线，也会按组合复算后的总输入执行上限检查。保留可比组合中更优的一组，随后仍走优化器整单复算和执行准入。补充容量组合替换、现有组合更优和超输入上限回归。报价策略更新为 `/171`，功能测试待统一执行。 [组合复算](dex-router/crates/routing/src/lib.rs)

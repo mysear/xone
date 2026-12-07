@@ -94,7 +94,7 @@ func (r maintenanceReader) ReadCompleteFacts(ctx context.Context, tag string) (d
 	if e != nil {
 		return block, pools, facts, e
 	}
-	raw, e := json.Marshal(stagedState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
+	raw, e := json.Marshal(ingest.StagedPoolState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
 	if e != nil || int64(len(raw)) > r.m.cfg.MaxRawBytes {
 		return block, nil, domain.FactBlock{}, ingest.ErrBudget
 	}
@@ -179,7 +179,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 		if e != nil {
 			return nil, e
 		}
-		var staged stagedState
+		var staged ingest.StagedPoolState
 		if json.Unmarshal(data, &staged) != nil || staged.Block != r.Block {
 			return nil, errors.New("RAW_CAPTURE_UNIT_IDENTITY")
 		}
@@ -201,7 +201,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 			chain.SlipstreamJournal = factDecoder == domain.NativeSlipstreamSwapDecoder
 			chain.SushiV2Journal = factDecoder == domain.NativeArbitrumSushiSwapDecoder
 		}
-		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{staged.facts()}, nil))
+		expected, _ := domain.Hash(evm.SwapJournalFacts(chain, staged.Pools, []domain.FactBlock{staged.Facts()}, nil))
 		actual, _ := domain.Hash(unit.NormalizedFacts)
 		if expected != actual {
 			return nil, errors.New("RAW_CAPTURE_UNIT_FACTS_CONFLICT")
