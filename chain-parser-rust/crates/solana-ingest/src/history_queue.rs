@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
     sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 use xone_domain::{err, hash, Gap, Result, Snapshot};
@@ -315,6 +316,18 @@ impl PreparedHistoryPage {
 }
 
 impl HistoryPage {
+    fn encode_for_commit(&self, limit: usize, cancelled: &impl Fn() -> bool) -> Result<Vec<u8>> {
+        let mut writer = HistoryPageWriter {
+            bytes: Vec::new(),
+            limit,
+            cancelled,
+            failure: None,
+        };
+        serde_json::to_writer(&mut writer, self)
+            .map_err(|_| err(writer.failure.unwrap_or("HISTORY_ENCODING")))?;
+        Ok(writer.bytes)
+    }
+
     fn can_add_observed_slot(
         &mut self,
         transferred: usize,
@@ -365,6 +378,35 @@ impl HistoryPage {
         Ok(page)
     }
 }
+struct HistoryPageWriter<'a, C> {
+    bytes: Vec<u8>,
+    limit: usize,
+    cancelled: &'a C,
+    failure: Option<&'static str>,
+}
+
+impl<C: Fn() -> bool> Write for HistoryPageWriter<'_, C> {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let failure = if (self.cancelled)() {
+            Some("HISTORY_CANCELLED")
+        } else if chunk.len() > self.limit - self.bytes.len() {
+            Some("HISTORY_PAGE_BUDGET")
+        } else {
+            None
+        };
+        if let Some(reason) = failure {
+            self.failure = Some(reason);
+            return Err(io::Error::other(reason));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryArchiveManifest {
@@ -2437,12 +2479,12 @@ impl HistoryQueue {
         for block in &mut page.produced {
             block.transactions = serde_json::Value::Null;
         }
-        let bytes = serde_json::to_vec(&page).map_err(|_| err("HISTORY_ENCODING"))?;
+        let limits = &self.registration.limits;
+        let bytes = page.encode_for_commit(limits.max_batch_bytes, cancelled)?;
         let page_sha256 = hex::encode(Sha256::digest(&bytes));
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
         }
-        let limits = &self.registration.limits;
         let can_widen = matches!(
             origin,
             HistoryPageOrigin::Rpc {
@@ -2905,6 +2947,27 @@ mod state_tests {
             produced: vec![],
             raw,
         };
+        let encoded = serde_json::to_vec(&page).unwrap();
+        assert_eq!(
+            page.encode_for_commit(encoded.len(), &|| false).unwrap(),
+            encoded
+        );
+        assert_eq!(
+            page.encode_for_commit(encoded.len() - 1, &|| false)
+                .unwrap_err()
+                .0,
+            "HISTORY_PAGE_BUDGET"
+        );
+        let writes = std::cell::Cell::new(0);
+        assert_eq!(
+            page.encode_for_commit(encoded.len(), &|| {
+                writes.set(writes.get() + 1);
+                writes.get() == 8
+            })
+            .unwrap_err()
+            .0,
+            "HISTORY_CANCELLED"
+        );
         let prepared = queue
             .prepare_page(&claim, page.clone(), now, HistoryPageOrigin::Caller)
             .unwrap();

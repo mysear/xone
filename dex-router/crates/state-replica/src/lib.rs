@@ -79,12 +79,12 @@ impl Replica {
             reorgs: RwLock::new(BTreeMap::new()),
         }
     }
-    fn validate(&self, s: &Snapshot) -> Result<()> {
+    fn validate_scope(&self, reference: &SnapshotRef, pools: &[Pool]) -> Result<()> {
         let (o, a) = self
             .owners
-            .get(&s.reference.block.chain_key)
+            .get(&reference.block.chain_key)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-        s.validate(o, *a)
+        Snapshot::validate_scope(reference, pools, o, *a)
     }
     /// Metadata only: the latest committed bank may be revoked or have no
     /// searchable edges. Quote/execution consumers must continue to use view().
@@ -140,7 +140,7 @@ impl Replica {
         self.install(s, true)
     }
     fn install(&self, s: Snapshot, checkpoint: bool) -> Result<()> {
-        self.validate(&s)?;
+        self.validate_scope(&s.reference, &s.pools)?;
         let mut views = self.views.write().map_err(|_| err("STATE_LOCK_POISONED"))?;
         let mut reorgs = self
             .reorgs
@@ -259,13 +259,7 @@ impl Replica {
             .reorgs
             .write()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        let snapshot = Snapshot {
-            reference: r.reference.clone(),
-            pools: r.pools.clone(),
-            source: old.source.clone(),
-            history_gaps: old.history_gaps.clone(),
-        };
-        self.validate(&snapshot)?;
+        self.validate_scope(&r.reference, &r.pools)?;
         if r.reference.writer_epoch < old.reference.writer_epoch {
             return Err(err("WRITER_FENCED"));
         }
@@ -458,7 +452,7 @@ impl Replica {
             graph_version,
             view_id,
             source: old.source.clone(),
-            history_gaps: snapshot.history_gaps,
+            history_gaps: old.history_gaps.clone(),
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
             applied_fact_digest: Some(applied_fact_digest),

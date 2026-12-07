@@ -187,6 +187,11 @@ impl Graph {
         Ok(Self::default().update(pools)?.unwrap_or_default())
     }
 
+    /// Whether at least one searchable edge belongs to this pool.
+    pub fn has_pool_edges(&self, pool_id: &str) -> bool {
+        self.pool_sources.contains_key(pool_id)
+    }
+
     /// Direct edges from one token to another in the graph's pool order.
     pub fn edges_between(&self, from: &str, to: &str) -> impl Iterator<Item = &Edge> {
         self.edges_between_entries(from, to)

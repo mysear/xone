@@ -1,7 +1,7 @@
 //! Immutable per-protocol projection of one committed parent QuoteView.
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -47,12 +47,6 @@ pub(super) fn partition(
             .or_default()
             .push(pool);
     }
-    let available: BTreeSet<&str> = graph
-        .adjacency
-        .values()
-        .flat_map(|edges| edges.iter())
-        .map(|e| e.pool_id.as_str())
-        .collect();
     let mut output = BTreeMap::new();
     for ((protocol, adapter), mut selected) in groups {
         selected.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
@@ -64,7 +58,7 @@ pub(super) fn partition(
         let pool_ids = selected.iter().map(|p| p.pool_id.clone()).collect();
         let available_pool_ids = selected
             .iter()
-            .filter(|p| available.contains(p.pool_id.as_str()))
+            .filter(|p| graph.has_pool_edges(&p.pool_id))
             .map(|p| p.pool_id.clone())
             .collect();
         let excluded_pools = selected
@@ -75,8 +69,7 @@ pub(super) fn partition(
                     .get(&p.pool_id)
                     .cloned()
                     .or_else(|| {
-                        (!available.contains(p.pool_id.as_str()))
-                            .then(|| "NO_SEARCHABLE_EDGE".into())
+                        (!graph.has_pool_edges(&p.pool_id)).then(|| "NO_SEARCHABLE_EDGE".into())
                     })
                     .map(|why| (p.pool_id.clone(), why))
             })

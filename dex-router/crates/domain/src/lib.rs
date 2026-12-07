@@ -617,8 +617,17 @@ pub fn scope_hash(pools: &[Pool]) -> Result<String> {
 }
 impl Snapshot {
     pub fn validate(&self, owner: &str, assignment: u64) -> Result<()> {
-        let r = &self.reference;
-        if self.pools.is_empty() {
+        Self::validate_scope(&self.reference, &self.pools, owner, assignment)
+    }
+
+    /// Validate the complete pool scope of a snapshot or an online journal record.
+    pub fn validate_scope(
+        r: &SnapshotRef,
+        pools: &[Pool],
+        owner: &str,
+        assignment: u64,
+    ) -> Result<()> {
+        if pools.is_empty() {
             return Err(err("EMPTY_POOL_SCOPE"));
         }
         if r.schema_version != SCHEMA_VERSION {
@@ -638,8 +647,8 @@ impl Snapshot {
             return Err(err("INVALID_SNAPSHOT"));
         }
         let mut seen = BTreeSet::new();
-        validate_pool_dependencies(self.pools.iter())?;
-        for p in &self.pools {
+        validate_pool_dependencies(pools.iter())?;
+        for p in pools {
             if let Some(stamp) = p
                 .multi_asset
                 .as_ref()
@@ -816,7 +825,7 @@ impl Snapshot {
                 return Err(err("POOL_SCOPE_MISMATCH"));
             }
         }
-        if scope_hash(&self.pools)? != r.scope_hash {
+        if scope_hash(pools)? != r.scope_hash {
             return Err(err("SCOPE_HASH_MISMATCH"));
         }
         Ok(())

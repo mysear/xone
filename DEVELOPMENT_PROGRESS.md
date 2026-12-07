@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 历史页在写入前按序列化字节数执行页预算。正在编码原始回执的工作线程可响应租约到期、停机或控制变更，并提前结束该页准备。 [历史页提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
+- 报价副本直接校验在线日志的池状态和区块引用，省去校验前对整批池状态的复制。协议视图复用路由图维护的池索引来识别可搜索池，省去逐区块重新遍历所有边。 [副本校验](dex-router/crates/state-replica/src/lib.rs) · [协议视图](dex-router/crates/state-replica/src/protocol_view.rs)
+
 - ExactOut 报价和估价展示每跳实际到账、下一跳消耗和中间余量，保留代币原子单位或 BentoBox 份额单位。正式报价用执行计划哈希绑定结算摘要，Trident 构建从有序复算结果重新生成并核对摘要。 [ExactOut 结算记录](dex-router/crates/quote-api/src/exact_out.rs)
 
 - ExactIn 报价提供逐跳结算记录时，同时保留同一拆单中的单跳支路，并将整组记录摘要绑定到报价标识。Trident 构建使用报价资金上下文重新计算所有跳的金额和单位，核对已经公开的结算记录及其摘要，并将复算记录收入构建结果。 [结算记录](dex-router/crates/quote-api/src/lib.rs) · [Trident 交易构建](dex-router/crates/quote-api/src/trident_execution.rs)
