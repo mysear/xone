@@ -73,6 +73,35 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             self.assertEqual(tuple(captured.report for captured in pinned), reports)
             self.assertEqual([call.args[5] for call in read.call_args_list], [42, 44, 44])
 
+    def test_live_window_reads_both_pins_with_one_request_when_they_share_a_segment(self):
+        reports, observations = self.consecutive_reports()
+        reports[0].update(checksum=reports[1]['checksum'], commit_id=reports[1]['commit_id'])
+        evidence = reports[0]['bank_evidence']
+        evidence['archive_checksum'] = reports[1]['checksum']
+        reports[0]['bank_evidence_sha256'] = bank.canonical_json_digest(evidence)
+        chain = reports[0]['chain']
+        checksum = reports[1]['checksum']
+        commit_id = reports[1]['commit_id']
+        receipt = {'checksum': checksum, 'commit': {'chain': chain, 'bank': {'slot': 44},
+                                                    'commit_id': commit_id, 'blockhash': 'second'},
+                   'native_refs': [{'filename': 'session-42-1.json', 'blockhash': 'first'}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.json'
+            config.write_text(json.dumps({'api': {'auth_token': 'test', 'listen': '127.0.0.1:9001'}}))
+            with (patch.object(bank, 'capture_process') as process,
+                  patch.object(bank, 'capture_receipts', return_value=[(Path('shared'), receipt)]),
+                  patch.object(bank, 'read_retained_bank_pair', return_value=list(reports)) as read_pair,
+                  patch.object(bank, 'read_retained_bank') as read_single):
+                process.return_value.__enter__.return_value.poll.return_value = None
+                pinned = bank.capture_sealed_archive(Path('parser'), config, root, root / 'parser.log', 5,
+                                                     observations=observations)
+            self.assertEqual(tuple(captured.report for captured in pinned), reports)
+            self.assertEqual(read_pair.call_count, 1)
+            self.assertEqual(read_pair.call_args.args[2:6],
+                             (chain, 'shared', checksum, ((42, 'first'), (44, 'second'))))
+            read_single.assert_not_called()
+
     def test_capture_reads_latest_exact_bank_before_stopping_its_parser(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

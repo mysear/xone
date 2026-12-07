@@ -649,6 +649,10 @@ impl Parser {
                 "/internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}",
                 get(history_native_bank),
             )
+            .route(
+                "/internal/chains/{chain}/history-native-bank-pair/{segment}/{checksum}/{first_slot}/{first_hash}/{second_slot}/{second_hash}",
+                get(history_native_bank_pair),
+            )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
             .route("/internal/chains/{chain}/baseline", get(baseline))
             .route("/internal/chains/{chain}/quote-head", get(quote_head))
@@ -1480,6 +1484,35 @@ async fn history_native_bank(
     Path((chain, segment, checksum, slot, blockhash)): Path<(String, String, String, u64, String)>,
     headers: HeaderMap,
 ) -> axum::response::Response {
+    history_native_banks(s, chain, segment, checksum, vec![(slot, blockhash)], headers).await
+}
+
+async fn history_native_bank_pair(
+    State(s): State<Parser>,
+    Path((chain, segment, checksum, first_slot, first_hash, second_slot, second_hash)): Path<(
+        String, String, String, u64, String, u64, String,
+    )>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    history_native_banks(
+        s,
+        chain,
+        segment,
+        checksum,
+        vec![(first_slot, first_hash), (second_slot, second_hash)],
+        headers,
+    )
+    .await
+}
+
+async fn history_native_banks(
+    s: Parser,
+    chain: String,
+    segment: String,
+    checksum: String,
+    targets: Vec<(u64, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
     if s.config.token.is_empty() {
         return failure(err("UNAUTHORIZED")).into_response();
     }
@@ -1502,8 +1535,12 @@ async fn history_native_bank(
         let cancelled = || {
             tokio::time::Instant::now() >= deadline || active.has_changed().is_err() || *stop.borrow()
         };
-        crate::segment_audit::retained_bank_report(
-            &config, &chain, &segment, &checksum, slot, &blockhash, &cancelled,
+        let pins = targets
+            .iter()
+            .map(|(slot, hash)| (*slot, hash.as_str()))
+            .collect::<Vec<_>>();
+        crate::segment_audit::retained_bank_reports(
+            &config, &chain, &segment, &checksum, &pins, &cancelled,
         )
     });
     match tokio::time::timeout_at(deadline, audit).await {
@@ -1512,7 +1549,7 @@ async fn history_native_bank(
             let status = match error.0.as_str() {
                 "WAL_ARCHIVED_BANK_PIN" => StatusCode::BAD_REQUEST,
                 "WAL_ARCHIVED_SEGMENT_NOT_FOUND" | "WAL_ARCHIVED_BANK_NOT_FOUND" => StatusCode::NOT_FOUND,
-                "WAL_SEGMENT_EXPECTED_CHECKSUM" => StatusCode::CONFLICT,
+                "WAL_SEGMENT_EXPECTED_CHECKSUM" | "WAL_ARCHIVED_BANK_DISCONTINUITY" => StatusCode::CONFLICT,
                 "WAL_ARCHIVED_BANK_REPORT_LIMIT" => StatusCode::PAYLOAD_TOO_LARGE,
                 "WAL_ARCHIVED_BANK_DEADLINE" => StatusCode::GATEWAY_TIMEOUT,
                 _ => return failure(error).into_response(),

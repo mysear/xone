@@ -2306,10 +2306,25 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
     let fetched = client.get(&endpoint).bearer_auth("test-native-bank-read").send().await.unwrap();
     assert!(fetched.status().is_success());
     assert_eq!(fetched.json::<Value>().await.unwrap(), historical);
+    let pair_prefix = format!("{retained_url}/internal/chains/solana:localnet/history-native-bank-pair/{segment_id}/{checksum}");
+    let earlier_hash = banks[0]["blockhash"].as_str().unwrap();
+    let last_hash = banks[2]["blockhash"].as_str().unwrap();
+    let first = verify_archived_bank(&h.cfg, "solana:localnet", &segment, checksum, 104, earlier_hash).unwrap();
+    let pair_url = format!("{pair_prefix}/104/{earlier_hash}/105/{selected_hash}");
+    assert_eq!(client.get(&pair_url).send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+    let pair = client.get(&pair_url).bearer_auth("test-native-bank-read").send().await.unwrap();
+    assert_eq!(pair.status(), reqwest::StatusCode::OK);
+    let reports = pair.json::<Vec<Value>>().await.unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0], first);
+    assert_eq!(reports[1], historical);
     for (url, expected) in [
         (format!("{prefix}/{segment_id}/{checksum}/104/{selected_hash}"), reqwest::StatusCode::NOT_FOUND),
         (format!("{prefix}/{segment_id}/{}/105/{selected_hash}", "0".repeat(64)), reqwest::StatusCode::CONFLICT),
         (format!("{prefix}/invalid%20segment/{checksum}/105/{selected_hash}"), reqwest::StatusCode::BAD_REQUEST),
+        (format!("{pair_prefix}/104/{earlier_hash}/106/{last_hash}"), reqwest::StatusCode::CONFLICT),
+        (format!("{pair_prefix}/106/{last_hash}/105/{selected_hash}"), reqwest::StatusCode::BAD_REQUEST),
+        (format!("{pair_prefix}/104/{earlier_hash}/106/{selected_hash}"), reqwest::StatusCode::NOT_FOUND),
     ] {
         assert_eq!(
             client.get(url).bearer_auth("test-native-bank-read").send().await.unwrap().status(),

@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana Parser 可一次验证同一 Yellowstone 封存段中的两个相邻 Bank，核对父槽、父块哈希和池范围后，按父子顺序返回两份独立证据。在线采集优先使用成对读取；Bank 分布在不同封存段时分别固定。每份证据保留原报告上限，展开账户和交易时检查请求取消。 [Parser 归档校验](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs) · [在线采集](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
 - ExactIn 和 ExactOut 单独保留已复算的标准 V2 共享池拆单。普通单路胜出时，共享前缀、后缀与图执行模板仍可从保留拆单生成候选。报价用原方案比较费用，并单独绑定共享候选的基础计划；仿真与构建按同一候选哈希复算。报价策略更新为 `/109`。 [候选回放](dex-router/crates/quote-api/src/shared_candidates.rs) · [执行绑定](dex-router/crates/quote-api/src/local_simulation.rs)
 
 - ExactIn 和 ExactOut 启用候选费用模型且有资格尝试拆单时，初批单路最多使用普通候选仿真名额的一半，向上取整。拆单先用其余名额，之后仍可比较尚未探测的单路。共享执行模板继续使用原有预留名额，费用评分仍基于完整复算方案。报价策略更新为 `/108`。 [费用候选调度](dex-router/crates/optimizer/src/cost_scoring.rs) · [报价策略](dex-router/crates/quote-api/src/state_policy.rs)

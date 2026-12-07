@@ -161,13 +161,17 @@ fn materialize_bank(
     proof: &PendingBank,
     record: &CapturedFrame,
     limits: StreamLimits,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<ArchivedBankEvidence> {
     let snapshot = crate::rpc::snapshot_from_archived_bank(chain, bank, proof.timestamp_ms)?;
     let accounts = bank
         .accounts
         .iter()
         .map(|(key, account)| {
-            (
+            if cancelled() {
+                return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
+            }
+            Ok((
                 bs58::encode(key).into_string(),
                 ArchivedAccountVersion {
                     write_bank: account.bank.clone(),
@@ -179,25 +183,33 @@ fn materialize_bank(
                         .map(|signature| bs58::encode(signature).into_string()),
                     account: crate::rpc::bank_account_value(account),
                 },
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let transactions = bank
         .transactions
         .iter()
-        .map(|(&index, transaction)| Ok(ArchivedTransaction {
-            index,
-            signature: bs58::encode(transaction.signature).into_string(),
-            failed: transaction.failed,
-            fee_lamports: transaction.fee_lamports,
-            compute_units_consumed: transaction.compute_units_consumed,
-            cost_units: transaction.cost_units,
-            instruction_count: transaction.instruction_count,
-            inner_instruction_count: transaction.inner_instruction_count,
-            transaction_sha256: hex::encode(Sha256::digest(&transaction.transaction)),
-            metadata_sha256: hex::encode(Sha256::digest(&transaction.meta)),
-            projection_sha256: crate::stream::transaction_projection_sha256(transaction, limits)?,
-        }))
+        .map(|(&index, transaction)| {
+            if cancelled() {
+                return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
+            }
+            Ok(ArchivedTransaction {
+                index,
+                signature: bs58::encode(transaction.signature).into_string(),
+                failed: transaction.failed,
+                fee_lamports: transaction.fee_lamports,
+                compute_units_consumed: transaction.compute_units_consumed,
+                cost_units: transaction.cost_units,
+                instruction_count: transaction.instruction_count,
+                inner_instruction_count: transaction.inner_instruction_count,
+                transaction_sha256: hex::encode(Sha256::digest(&transaction.transaction)),
+                metadata_sha256: hex::encode(Sha256::digest(&transaction.meta)),
+                projection_sha256: crate::stream::transaction_projection_sha256(
+                    transaction,
+                    limits,
+                )?,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(ArchivedBankEvidence {
         bank: bank.bank.clone(),
@@ -232,8 +244,49 @@ struct Replay<'a> {
     pending: BTreeMap<BankId, PendingBank>,
     banks: Vec<ReplayedBank>,
     unassembled_frames: u64,
-    target_bank: Option<(u64, &'a str)>,
-    selected_bank: Option<(String, ArchivedBankEvidence)>,
+    target_banks: &'a [(u64, &'a str)],
+    selected_banks: BTreeMap<(u64, &'a str), SelectedBank>,
+}
+
+struct SelectedBank {
+    catalog_identity: String,
+    evidence: ArchivedBankEvidence,
+}
+
+struct SegmentAudit {
+    summary: Value,
+    genesis_hash: String,
+    selected: Vec<SelectedBank>,
+}
+
+fn bank_report(mut summary: Value, genesis_hash: &str, selected: SelectedBank) -> Result<Value> {
+    summary["catalog_identity"] = selected.catalog_identity.into();
+    summary["bank_evidence"] = json!({
+        "archive_checksum": summary["checksum"],
+        "catalog_identity": summary["catalog_identity"],
+        "genesis_hash": genesis_hash,
+        "selected": selected.evidence,
+    });
+    summary["bank_evidence_sha256"] = xone_domain::hash(&summary["bank_evidence"])?.into();
+    Ok(summary)
+}
+
+fn check_bank_continuity(
+    first: &ArchivedBankEvidence,
+    second: &ArchivedBankEvidence,
+) -> Result<()> {
+    // Bank IDs are scoped to a source session. Across reconnects the verified
+    // parent slot and block hash identify the predecessor.
+    if second.parent_bank.slot != first.bank.slot
+        || second.block.parent_hash != first.block.hash
+        || second.block.timestamp_ms < first.block.timestamp_ms
+        || second.scope_hash != first.scope_hash
+        || second.adapter_set_hash != first.adapter_set_hash
+        || (second.session_id == first.session_id && second.parent_bank != first.bank)
+    {
+        return Err(err("WAL_ARCHIVED_BANK_DISCONTINUITY"));
+    }
+    Ok(())
 }
 
 fn archived_chain(catalog: &AdmittedCatalog, boot: &Chain, pool_ids: &[String]) -> Result<Chain> {
@@ -255,7 +308,7 @@ fn archived_chain(catalog: &AdmittedCatalog, boot: &Chain, pool_ids: &[String]) 
 }
 
 impl Replay<'_> {
-    fn admit(&mut self, record: CapturedFrame) -> Result<()> {
+    fn admit(&mut self, record: CapturedFrame, cancelled: &impl Fn() -> bool) -> Result<()> {
         let source = &record.frame.source;
         if !self.current.as_ref().is_some_and(|(active, generation)| {
             active == source && *generation == record.wal_generation
@@ -323,15 +376,29 @@ impl Replay<'_> {
             if bank.blockhash != proof.blockhash {
                 return Err(err("WAL_NATIVE_BLOCKHASH"));
             }
-            if self.target_bank == Some((bank.bank.slot, bank.blockhash.as_str())) {
-                if self.selected_bank.is_some() {
+            if let Some(pin) =
+                self.target_banks.iter().copied().find(|(slot, hash)| {
+                    *slot == bank.bank.slot && *hash == bank.blockhash.as_str()
+                })
+            {
+                if self.selected_banks.contains_key(&pin) {
                     return Err(err("WAL_ARCHIVED_BANK_AMBIGUOUS"));
                 }
                 let chain = archived_chain(catalog, self.chain, &proof.pool_ids)?;
-                self.selected_bank = Some((
-                    catalog_identity.clone(),
-                    materialize_bank(&chain, &bank, &proof, &record, self.limits)?,
-                ));
+                self.selected_banks.insert(
+                    pin,
+                    SelectedBank {
+                        catalog_identity: catalog_identity.clone(),
+                        evidence: materialize_bank(
+                            &chain,
+                            &bank,
+                            &proof,
+                            &record,
+                            self.limits,
+                            cancelled,
+                        )?,
+                    },
+                );
             }
             self.remaining
                 .get_mut(&source.session_id)
@@ -455,7 +522,8 @@ pub fn verify_archived_segment(
     segment: &Path,
     expected_checksum: &str,
 ) -> Result<Value> {
-    replay_archived_segment(config, chain_key, segment, expected_checksum, None, &|| false)
+    let audit = replay_archived_segment(config, chain_key, segment, expected_checksum, &[], &|| false)?;
+    Ok(audit.summary)
 }
 
 /// Recover one explicitly pinned historical Bank only after the entire owner
@@ -470,32 +538,42 @@ pub fn verify_archived_bank(
     blockhash: &str,
 ) -> Result<Value> {
     xone_domain::raydium::validate_pubkey(blockhash).map_err(|_| err("WAL_ARCHIVED_BANK_PIN"))?;
-    replay_archived_segment(
+    let mut audit = replay_archived_segment(
         config,
         chain_key,
         segment,
         expected_checksum,
-        Some((slot, blockhash)),
+        &[(slot, blockhash)],
         &|| false,
-    )
+    )?;
+    let selected = audit
+        .selected
+        .pop()
+        .ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
+    bank_report(audit.summary, &audit.genesis_hash, selected)
 }
 
-/// Read only the owner's retained archive directory. Return the same evidence
-/// as the offline auditor, with its existing 32 MiB report budget.
-pub(crate) fn retained_bank_report(
+/// Read one Bank or a parent/child pair from a single verification pass over
+/// the owner's retained segment. Each report uses the offline audit format.
+pub(crate) fn retained_bank_reports(
     config: &ConfigSnapshot,
     chain: &str,
     segment_id: &str,
     checksum: &str,
-    slot: u64,
-    blockhash: &str,
+    targets: &[(u64, &str)],
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
     if segment_id.is_empty()
         || segment_id.len() > 256
-        || !segment_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        || !segment_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         || !xone_domain::native_valuation::canonical_hex(checksum, 32)
-        || xone_domain::raydium::validate_pubkey(blockhash).is_err()
+        || !matches!(targets, [_] | [_, _])
+        || targets.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        || targets
+            .iter()
+            .any(|(_, hash)| xone_domain::raydium::validate_pubkey(hash).is_err())
     {
         return Err(err("WAL_ARCHIVED_BANK_PIN"));
     }
@@ -509,26 +587,72 @@ pub(crate) fn retained_bank_report(
         }
         _ => return Err(err("WAL_SEGMENT_LAYOUT")),
     }
-    let report = replay_archived_segment(config, chain, &path, checksum, Some((slot, blockhash)), cancelled)?;
-    let mut output = BoundedReport { bytes: Vec::new(), cancelled };
+    let SegmentAudit {
+        summary,
+        genesis_hash,
+        selected,
+    } = replay_archived_segment(config, chain, &path, checksum, targets, cancelled)?;
+    let mut bytes = Vec::new();
+    let mut selected = selected.into_iter();
+    let first = selected
+        .next()
+        .ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
+    if let Some(second) = selected.next() {
+        check_bank_continuity(&first.evidence, &second.evidence)?;
+        bytes.push(b'[');
+        write_bank_report(
+            &mut bytes,
+            bank_report(summary.clone(), &genesis_hash, first)?,
+            cancelled,
+        )?;
+        bytes.push(b',');
+        write_bank_report(
+            &mut bytes,
+            bank_report(summary, &genesis_hash, second)?,
+            cancelled,
+        )?;
+        bytes.push(b']');
+    } else {
+        write_bank_report(
+            &mut bytes,
+            bank_report(summary, &genesis_hash, first)?,
+            cancelled,
+        )?;
+    }
+    Ok(bytes)
+}
+
+fn write_bank_report(
+    bytes: &mut Vec<u8>,
+    report: Value,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    let start = bytes.len();
+    let mut output = BoundedReport {
+        bytes,
+        start,
+        cancelled,
+    };
     serde_json::to_writer(&mut output, &report).map_err(|_| {
         if cancelled() {
             err("WAL_ARCHIVED_BANK_DEADLINE")
         } else {
             err("WAL_ARCHIVED_BANK_REPORT_LIMIT")
         }
-    })?;
-    Ok(output.bytes)
+    })
 }
 
 struct BoundedReport<'a, F> {
-    bytes: Vec<u8>,
+    bytes: &'a mut Vec<u8>,
+    start: usize,
     cancelled: &'a F,
 }
 
 impl<F: Fn() -> bool> Write for BoundedReport<'_, F> {
     fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-        if (self.cancelled)() || chunk.len() > (32usize << 20).saturating_sub(self.bytes.len()) {
+        if (self.cancelled)()
+            || chunk.len() > (32usize << 20).saturating_sub(self.bytes.len() - self.start)
+        {
             return Err(std::io::ErrorKind::Other.into());
         }
         self.bytes.extend_from_slice(chunk);
@@ -545,9 +669,9 @@ fn replay_archived_segment(
     chain_key: &str,
     segment: &Path,
     expected_checksum: &str,
-    target_bank: Option<(u64, &str)>,
+    target_banks: &[(u64, &str)],
     cancelled: &impl Fn() -> bool,
-) -> Result<Value> {
+) -> Result<SegmentAudit> {
     if cancelled() {
         return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
     }
@@ -637,8 +761,8 @@ fn replay_archived_segment(
         pending: BTreeMap::new(),
         banks: Vec::new(),
         unassembled_frames: 0,
-        target_bank,
-        selected_bank: None,
+        target_banks,
+        selected_banks: BTreeMap::new(),
     };
     wal.replay_from(&WalCursor::start(), |record| {
         if cancelled() {
@@ -649,7 +773,7 @@ fn replay_archived_segment(
             replay.unassembled_frames += 1;
             return Ok(());
         }
-        replay.admit(record)
+        replay.admit(record, cancelled)
     })?;
     if replay.sessions != manifest.sessions {
         return Err(err("WAL_SEGMENT_SESSION_INVENTORY"));
@@ -670,7 +794,7 @@ fn replay_archived_segment(
     {
         return Err(err("WAL_SEGMENT_TERMINAL_BANK"));
     }
-    let mut report = json!({
+    let summary = json!({
         "scope":"offline-native-wal-segment",
         "evidence_only":true,
         "chain":chain_key,
@@ -682,15 +806,18 @@ fn replay_archived_segment(
         "frames_outside_assembled_ranges":replay.unassembled_frames,
         "banks":replay.banks,
     });
-    if target_bank.is_some() {
-        let (catalog_identity, selected) = replay
-            .selected_bank
-            .ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))?;
-        report["catalog_identity"] = catalog_identity.into();
-        let evidence = json!({"archive_checksum":manifest.checksum,"catalog_identity":report["catalog_identity"],
-            "genesis_hash":chain.genesis_hash,"selected":selected});
-        report["bank_evidence"] = evidence;
-        report["bank_evidence_sha256"] = xone_domain::hash(&report["bank_evidence"])?.into();
-    }
-    Ok(report)
+    let selected = target_banks
+        .iter()
+        .map(|pin| {
+            replay
+                .selected_banks
+                .remove(pin)
+                .ok_or_else(|| err("WAL_ARCHIVED_BANK_NOT_FOUND"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SegmentAudit {
+        summary,
+        genesis_hash: chain.genesis_hash.clone(),
+        selected,
+    })
 }

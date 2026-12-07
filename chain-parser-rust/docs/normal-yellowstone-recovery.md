@@ -746,6 +746,13 @@ predecessor report is stored as `owner-bank-predecessor.json` and its replay
 evidence appears under `consecutive_predecessor`. Each Bank contributes its own
 coverage rows to the launch window report.
 
+For two Banks retained in the same segment, the capture reads both through
+`GET /internal/chains/{chain}/history-native-bank-pair/{segment}/{checksum}/{first_slot}/{first_hash}/{second_slot}/{second_hash}`.
+The authenticated request verifies the segment once, checks the parent link and
+pool scope, and returns two ordinary Bank reports in parent-first order. Each
+report has a 32 MiB budget. When the Banks are in different segments, capture
+pins each through its own retained-segment request.
+
 The Parser can also return the retained native Bank report through an authenticated
 internal request. Use `GET /internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}`
 with the configured Bearer token. The segment is the directory name under that
