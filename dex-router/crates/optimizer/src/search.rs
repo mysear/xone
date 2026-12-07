@@ -104,21 +104,44 @@ fn transfers_managed_bpt(pool: &Pool, by_id: &BTreeMap<&str, &Pool>) -> bool {
     })
 }
 
-/// Pool identities and accounting must both be independent across all paths.
-/// Return false for a different token pair so a grid state can compare amounts
-/// without carrying a separate token-pair dimension.
-pub(super) fn independent_paths<'a>(
+/// Keep a bounded set whose pool identities and accounting are independent.
+/// The caller still needs ordered replay when the set excludes any split route.
+pub(super) fn independent_grid_scope<'a>(
     pools: &[Pool],
-    paths: impl IntoIterator<Item = &'a [Edge]>,
-) -> bool {
+    paths: impl Iterator<Item = (usize, &'a [Edge])>,
+    allow_partial: bool,
+    check: impl Fn() -> Result<()>,
+) -> Result<Option<(Vec<usize>, bool)>> {
     let by_id: BTreeMap<_, _> = pools
         .iter()
         .map(|pool| (pool.pool_id.as_str(), pool))
         .collect();
     if by_id.len() != pools.len() {
-        return false;
+        return Ok(None);
     }
-    independent_paths_indexed(&by_id, paths)
+    let mut selected = Vec::new();
+    let mut complete = true;
+    for (index, edges) in paths {
+        check()?;
+        if selected.len() == MAX_SPLITS {
+            complete = false;
+            break;
+        }
+        if independent_paths_indexed(
+            &by_id,
+            selected.iter().map(|&(_, path)| path).chain(std::iter::once(edges)),
+        ) {
+            selected.push((index, edges));
+        } else if allow_partial {
+            complete = false;
+        } else {
+            return Ok(None);
+        }
+    }
+    if selected.len() < 2 || (!complete && !allow_partial) {
+        return Ok(None);
+    }
+    Ok(Some((selected.into_iter().map(|(index, _)| index).collect(), complete)))
 }
 
 fn independent_paths_indexed<'a>(
@@ -784,22 +807,12 @@ impl Solver<'_, '_, '_> {
         Ok(integer_split_neighbors(self.input, self.limits.parts, &plan, seen))
     }
 
-    fn supports_independent_grid(&self) -> bool {
-        self.scorer.is_none()
-            && self.can_split.iter().filter(|&&eligible| eligible).count() <= MAX_SPLITS
-            && self.limits.parts <= MAX_INDEPENDENT_GRID_PARTS
-            && independent_paths(
-                self.pools,
-                self.paths.iter().zip(&self.can_split).filter_map(|(path, &eligible)| {
-                    eligible.then_some(path.edges.as_slice())
-                }),
-            )
-    }
-
     /// The subset and cumulative input boundary retain execution order and rounding.
     fn independent_grid(
         &mut self,
         splits: usize,
+        indices: &[usize],
+        evaluation_end: usize,
         completed: &mut BTreeSet<Vec<(usize, usize)>>,
     ) -> Result<bool> {
         #[derive(Clone)]
@@ -822,9 +835,8 @@ impl Solver<'_, '_, '_> {
         let boundaries: Vec<_> = (0..width)
             .map(|part| &self.input.0 * part / self.limits.parts)
             .collect();
-        let indices: Vec<_> = self.can_split.iter().enumerate()
-            .filter_map(|(index, &eligible)| eligible.then_some(index)).collect();
         let count = 1usize << indices.len();
+        let splits = splits.min(indices.len());
         let mut cells: Vec<Option<Cell>> = vec![None; count * width];
         cells[0] = Some(Cell {
             gross: BigUint::zero(),
@@ -873,7 +885,7 @@ impl Solver<'_, '_, '_> {
                                 }
                                 self.execution
                                     .check(self.best.is_some() || best_cell.is_some())?;
-                                if self.evaluations.saturating_add(1) >= self.limits.max_evaluations
+                                if self.evaluations.saturating_add(1) >= evaluation_end
                                 {
                                     grid_evaluation_limit = true;
                                     // Cached shard prices can still form a complete split.
@@ -1469,14 +1481,22 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if grid_splits >= 2
-            && limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
-            && solver.supports_independent_grid()
+        let remaining = limits.max_evaluations - solver.evaluations;
+        if grid_splits >= 2 && remaining >= MIN_INDEPENDENT_GRID_EVALUATIONS
+            && solver.scorer.is_none() && limits.parts <= MAX_INDEPENDENT_GRID_PARTS
         {
-            let before = solver.evaluations;
-            let grid = solver.independent_grid(grid_splits, &mut completed);
-            independent_grid_evaluations = solver.evaluations - before;
-            used_independent_grid = grid?;
+            let allow_partial = count > limits.max_evaluations
+                && remaining / 3 >= MIN_INDEPENDENT_GRID_EVALUATIONS;
+            let eligible = paths.iter().enumerate().filter_map(|(index, path)| {
+                solver.can_split[index].then_some((index, path.edges.as_slice()))
+            });
+            if let Some((indices, complete)) = independent_grid_scope(pools, eligible, allow_partial, || solver.check_time())? {
+                let before = solver.evaluations;
+                let evaluation_end = if complete { limits.max_evaluations } else { before + remaining / 3 };
+                let grid = solver.independent_grid(grid_splits, &indices, evaluation_end, &mut completed);
+                independent_grid_evaluations = solver.evaluations - before;
+                used_independent_grid = grid? && complete;
+            }
         }
         if !used_independent_grid && !solver.exhausted {
             if count > limits.max_evaluations && grid_splits >= 2 {

@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 在无法穷举整组拆单时，可从可执行路径中选出已核对独立性的子集，用最多三分之一剩余评估额度生成网格候选。其余额度继续用于按顺序复算完整候选范围，子集求解不标记为全范围穷举。 [ExactIn 分配](dex-router/crates/optimizer/src/search.rs) · [ExactOut 分配](dex-router/crates/optimizer/src/exact_out.rs)
+
 - Solana 对象归档并行核对远端页与清单是否已存在。新清单仍在原始页逐字节读回成功后才发布。冷恢复下载页时逐块计算 SHA-256，并同时执行清单声明的长度上限。 [对象归档与读回](chain-parser-rust/crates/solana-ingest/src/service_checkpoint_remote.rs)
 
 - Solana 新历史页提交时，同一 RocksDB 批次写入页摘要与已验证的首尾边界。重启或归档重试时先重算原始页摘要，再复用边界，省去归档前对整页的再次解码。旧页继续从原始回执提取边界。索引计入本地存储配额，与本地页在归档回执落盘时一并回收。 [页提交与归档](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)

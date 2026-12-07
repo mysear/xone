@@ -4,7 +4,7 @@ use crate::{
     cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
     reserve_curve_bound::Quantity,
     search::{
-        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_paths, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
+        balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_grid_scope, integer_split_neighbors, off_grid_proposals, on_grid, proposal_count, shared_pool_pairs,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -504,23 +504,13 @@ impl Solver<'_, '_, '_> {
                         && candidate.routes.len() < old.routes.len())))
     }
 
-    fn supports_independent_grid(&self) -> bool {
-        self.scorer.is_none()
-            && self.can_split.iter().filter(|&&eligible| eligible).count() <= MAX_SPLITS
-            && self.limits.parts <= MAX_INDEPENDENT_GRID_PARTS
-            && independent_paths(
-                self.pools,
-                self.paths.iter().zip(&self.can_split).filter_map(|(path, &eligible)| {
-                    eligible.then_some(path.edges.as_slice())
-                }),
-            )
-    }
-
     /// For a given subset and cumulative target, only the smallest input
     /// can improve a completion when the independent paths settle exactly.
     fn independent_grid(
         &mut self,
         splits: usize,
+        indices: &[usize],
+        evaluation_end: usize,
         completed: &mut BTreeSet<Vec<(usize, usize)>>,
     ) -> Result<bool> {
         #[derive(Clone)]
@@ -537,9 +527,8 @@ impl Solver<'_, '_, '_> {
         let parts = self.limits.parts;
         let boundaries = &self.boundaries;
         let width = parts + 1;
-        let indices: Vec<_> = self.can_split.iter().enumerate()
-            .filter_map(|(index, &eligible)| eligible.then_some(index)).collect();
         let count = 1usize << indices.len();
+        let splits = splits.min(indices.len());
         let mut cells = vec![None; count * width];
         cells[0] = Some(Cell {
             input: BigUint::zero(),
@@ -600,7 +589,7 @@ impl Solver<'_, '_, '_> {
                                     self.execution
                                         .check(self.best.is_some() || best_mask.is_some())?;
                                     // Keep an evaluation to replay the winner on the full snapshot.
-                                    if self.evaluations + 1 >= self.limits.max_evaluations {
+                                    if self.evaluations + 1 >= evaluation_end {
                                         grid_evaluation_limit = true;
                                         // Cached shard prices can still form a complete split.
                                         continue;
@@ -1302,14 +1291,22 @@ fn optimize_inner<'a>(
                 }
             }
         }
-        if grid_splits >= 2
-            && limits.max_evaluations - solver.evaluations >= MIN_INDEPENDENT_GRID_EVALUATIONS
-            && solver.supports_independent_grid()
+        let remaining = limits.max_evaluations - solver.evaluations;
+        if grid_splits >= 2 && remaining >= MIN_INDEPENDENT_GRID_EVALUATIONS
+            && solver.scorer.is_none() && limits.parts <= MAX_INDEPENDENT_GRID_PARTS
         {
-            let before = solver.evaluations;
-            let grid = solver.independent_grid(grid_splits, &mut completed);
-            independent_grid_evaluations = solver.evaluations - before;
-            used_independent_grid = grid?;
+            let allow_partial = count > limits.max_evaluations
+                && remaining / 3 >= MIN_INDEPENDENT_GRID_EVALUATIONS;
+            let eligible = paths.iter().enumerate().filter_map(|(index, path)| {
+                solver.can_split[index].then_some((index, path.edges.as_slice()))
+            });
+            if let Some((indices, complete)) = independent_grid_scope(pools, eligible, allow_partial, || solver.check())? {
+                let before = solver.evaluations;
+                let evaluation_end = if complete { limits.max_evaluations } else { before + remaining / 3 };
+                let grid = solver.independent_grid(grid_splits, &indices, evaluation_end, &mut completed);
+                independent_grid_evaluations = solver.evaluations - before;
+                used_independent_grid = grid? && complete;
+            }
         }
         if !used_independent_grid && !solver.exhausted {
             if grid_splits >= 2 && count > limits.max_evaluations {
