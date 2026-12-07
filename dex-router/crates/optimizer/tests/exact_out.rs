@@ -53,6 +53,54 @@ fn with_even_reserves(pool: &Pool, value: u64) -> Pool {
 }
 
 #[test]
+fn untruncated_split_gets_the_only_replay_when_whole_routes_are_over_budget() {
+    let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
+    let first = with_even_reserves(&template, 1000);
+    let mut second = first.clone();
+    second.pool_id = format!("0x{:040x}", 0x2000);
+    let pools = [first, second];
+    let output = Amount(100u64.into());
+    let max_input = Amount(106u64.into());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let search = xone_routing::exact_out::search_with_refinement_cutoff(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        (&pools[0].token0, &pools[0].token1),
+        (&output, &max_input),
+        Budget {
+            split_parts: 2,
+            max_hops: 1,
+            max_candidates: 4,
+            max_expansions: 64,
+        },
+        SearchExecution { control: None, funds: None, max_pools_per_hop: None },
+        xone_routing::SplitRefinement { cutoff: deadline, max_splits: 2 },
+    )
+    .unwrap();
+    assert_eq!(search.candidate_limit_dropped, 0);
+    assert_eq!(search.candidates.len(), 2);
+    assert!(search.candidates.iter().all(|route| {
+        route.split_seed_output == Some(Amount(50u64.into()))
+    }));
+    let result = optimize_with_refinement_cutoff(
+        &pools,
+        &search.candidates,
+        &output,
+        &max_input,
+        OptimizationLimits { parts: 1, max_splits: 2, max_evaluations: 1 },
+        OptimizationExecution { budget: None, funds: None },
+        deadline,
+    )
+    .unwrap();
+    assert!(result.ordered_execution_available && result.selected_outside_grid);
+    assert_eq!(result.evaluations, 1);
+    assert_eq!(result.single_route_evaluations, 0);
+    assert_eq!(result.allocation.required_input, max_input);
+    assert_eq!(result.allocation.target_output, output);
+    assert_eq!(result.allocation.routes.len(), 2);
+}
+
+#[test]
 fn retained_capacity_amounts_are_replayed_under_the_exact_out_budget() {
     let fixture = data();
     let template: Pool = serde_json::from_value(fixture["grid"]["pools"][0].clone()).unwrap();

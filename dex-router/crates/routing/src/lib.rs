@@ -601,8 +601,9 @@ fn prioritize_split_capacity<T, P>(
 where
     P: FnMut(&T, &num_bigint::BigUint, &num_bigint::BigUint) -> Result<bool>,
 {
+    let limit = limit.min(candidates.len());
     let cover_limit = limit.min(max_splits);
-    if cover_limit <= 1 || candidates.len() <= limit {
+    if cover_limit <= 1 {
         return Ok(None);
     }
     let promote = |candidates: &mut [T], cover: &BTreeMap<Vec<Edge>, Amount>| {

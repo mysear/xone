@@ -1524,14 +1524,38 @@ fn optimize_inner<'a>(
     let is_fundable_full_probe = |path: &ExactOutPathQuote| {
         path.output_target() == output && &path.amount_in <= max_input
     };
+    let fundable_full_probes = paths.iter().filter(|path| is_fundable_full_probe(path)).count();
+    let mut retained_seed: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| solver.can_split[*index])
+        .filter_map(|(index, path)| {
+            path.split_seed_output
+                .as_ref()
+                .filter(|amount| !amount.0.is_zero())
+                .map(|amount| (index, amount.0.clone()))
+        })
+        .collect();
+    let retained_seed = (retained_seed.len() >= 2
+        && retained_seed.len() <= splits
+        && retained_seed.iter().map(|(_, amount)| amount).sum::<BigUint>() == output.0
+        && solver.order_split(&mut retained_seed))
+        .then_some(retained_seed);
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
         splits,
-        paths.iter().filter(|path| is_fundable_full_probe(path)).count(),
+        fundable_full_probes,
     );
     let seed_limit = solver.scorer.as_ref().map_or(seed_limit, |scorer| {
         scorer.single_route_seed_limit(seed_limit, splits)
     });
+    // A retained fill deserves the first replay when none of the whole-order
+    // probes fits. The single routes can still compete in the deferred pass.
+    let seed_limit = if retained_seed.is_some() && fundable_full_probes == 0 {
+        0
+    } else {
+        seed_limit
+    };
     let mut seed_limited = seed_limit < paths.len();
     let mut seeds = paths.iter().collect::<Vec<_>>();
     seeds.sort_by(|a, b| {
@@ -1587,18 +1611,6 @@ fn optimize_inner<'a>(
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let can_split = solver.can_split.clone();
             let eligible_probes = || paths.iter().enumerate().filter(|(index, _)| can_split[*index]);
-            let retained_seed: Vec<_> = eligible_probes()
-                .filter_map(|(index, path)| {
-                    path.split_seed_output
-                        .as_ref()
-                        .filter(|amount| !amount.0.is_zero())
-                        .map(|amount| (index, amount.0.clone()))
-                })
-                .collect();
-            let retained_seed = (retained_seed.len() >= 2
-                && retained_seed.len() <= splits
-                && retained_seed.iter().map(|(_, amount)| amount).sum::<BigUint>() == output.0)
-                .then_some(retained_seed);
             let affordable = || eligible_probes()
                 .filter(|(_, path)| &path.amount_in <= max_input);
             let probes = || affordable()

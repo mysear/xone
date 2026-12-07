@@ -5,6 +5,7 @@ use crate::{
     uses_singleton_signed_execution, validate_singleton_execution_amount, SingletonCapacityProbe,
     SINGLETON_EXECUTION_AMOUNT_RANGE,
 };
+use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1917,11 +1918,20 @@ fn search_candidates_inner(
     let mut search_work_limit_hit = exhausted || repricing_limit_hit.get();
     let candidate_limit_dropped = candidates.len().saturating_sub(remaining);
     let mut retained_cover = BTreeMap::new();
-    if candidate_limit_dropped > 0 {
-        exhausted = true;
-        if split_parts > 1 && remaining > 0 && cutoff_reached(fallback.as_ref()) {
+    let truncated = candidate_limit_dropped > 0;
+    let find_fundable_split = !truncated
+        && fallback.is_none()
+        && candidates.len() >= 2
+        && refinement.is_some_and(|(limits, _)| Instant::now() < limits.cutoff);
+    exhausted |= truncated;
+    if (truncated || find_fundable_split) && split_parts > 1 && remaining > 0 {
+        let capacity_cutoff = || {
+            cutoff_reached(fallback.as_ref()) || find_fundable_split
+                && refinement.is_some_and(|(limits, _)| Instant::now() >= limits.cutoff)
+        };
+        if capacity_cutoff() {
             refinement_deadline_hit = true;
-        } else if split_parts > 1 && remaining > 0 {
+        } else {
             let mut partial_inputs = BTreeMap::new();
             let capacity = crate::prioritize_split_capacity(
                 &mut candidates,
@@ -1933,12 +1943,15 @@ fn search_candidates_inner(
                 output,
                 refinement.map(|(_, max_input)| max_input),
                 |candidate| {
-                    Some((candidate.output_target(), &candidate.amount_in))
+                    (funds.is_none() || !candidate.edges.iter().any(|edge| {
+                        edge.protocol == xone_domain::trident::PROFILE
+                    }))
+                    .then(|| (candidate.output_target(), &candidate.amount_in))
                 },
                 |candidate| &candidate.edges,
                 || {
                     execution.check_deadline()?;
-                    if cutoff_reached(fallback.as_ref()) {
+                    if capacity_cutoff() {
                         return Err(err(crate::CAPACITY_REFINEMENT_CUTOFF));
                     }
                     Ok(())
@@ -1952,7 +1965,7 @@ fn search_candidates_inner(
                         // The optimizer will replay the tentative retained
                         // combination within its own evaluation budget.
                         search_work_limit_hit = true;
-                        return Ok(true);
+                        return Ok(truncated);
                     }
                     evaluations += 1;
                     let signed = funds.is_some() && uses_singleton_signed_execution(&candidate.edges);
@@ -1960,7 +1973,7 @@ fn search_candidates_inner(
                         Ok(quote) => Some(quote.amount_in.0),
                         Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
                             split_rate_budget.limited = true;
-                            return Ok(true);
+                            return Ok(truncated);
                         }
                         Err(_) => None,
                     };
@@ -1972,7 +1985,57 @@ fn search_candidates_inner(
             match capacity {
                 Err(error) if error.0 == crate::CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
                 Err(error) => return Err(error),
-                Ok(Some(cover)) if cover.len() > 1 => retained_cover = cover,
+                Ok(Some(cover)) if cover.len() > 1 => {
+                    let fits = if let Some((_, limit)) = refinement.filter(|_| find_fundable_split) {
+                        let mut total = BigUint::zero();
+                        let mut fits = true;
+                        for candidate in &candidates {
+                            let Some(amount) = cover.get(&candidate.edges) else {
+                                continue;
+                            };
+                            let input = if amount == candidate.output_target() {
+                                Some(candidate.amount_in.0.clone())
+                            } else if let Some(input) =
+                                partial_inputs.get(&(candidate.edges.clone(), amount.0.clone()))
+                            {
+                                input.clone()
+                            } else if capacity_cutoff() {
+                                refinement_deadline_hit = true;
+                                None
+                            } else if evaluations >= budget.max_expansions {
+                                search_work_limit_hit = true;
+                                None
+                            } else {
+                                execution.check_deadline()?;
+                                evaluations += 1;
+                                let signed = funds.is_some() && uses_singleton_signed_execution(&candidate.edges);
+                                match split_rate_budget.probe(|| probe_path(&candidate.edges, amount, signed)) {
+                                    Ok(quote) => Some(quote.amount_in.0),
+                                    Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                                        split_rate_budget.limited = true;
+                                        None
+                                    }
+                                    Err(_) => None,
+                                }
+                            };
+                            let Some(input) = input else {
+                                fits = false;
+                                break;
+                            };
+                            total += input;
+                            if total > limit.0 {
+                                fits = false;
+                                break;
+                            }
+                        }
+                        fits
+                    } else {
+                        true
+                    };
+                    if fits {
+                        retained_cover = cover;
+                    }
+                }
                 Ok(_) => {}
             }
         }
