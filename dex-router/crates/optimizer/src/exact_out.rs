@@ -663,13 +663,25 @@ impl Solver<'_, '_, '_> {
             proposals.reverse();
             plan.reverse();
             self.evaluations += 1;
-            let allocation = evaluate_allocation_context(
+            let allocation = match evaluate_allocation_context(
                 self.pools,
                 &proposals,
                 self.output,
                 self.max_input,
                 self.funds,
-            )?;
+            ) {
+                Ok(allocation) => allocation,
+                Err(error) if error.0 == "EXACT_OUT_SOLANA_AMOUNT_WIDTH" => {
+                    // The grid tracks input but cannot constrain the sum of
+                    // intermediate surplus from different shards.
+                    completed.insert(plan);
+                    if refinement_cutoff {
+                        return Err(err(REFINEMENT_CUTOFF));
+                    }
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
             if &allocation.required_input.0 != expected || allocation.gross_output() != self.output
             {
                 return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
