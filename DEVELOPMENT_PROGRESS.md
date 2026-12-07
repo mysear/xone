@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Router 支持按链加载 EVM 仿真状态、允许的执行目标及原生币价格簿。ExactIn、ExactOut、独立仿真和构建按报价链选择配置。固定状态和 Cancun RPC 刷新按链启用，价格发布和重载按链操作。现有单链配置可继续使用。新增配置沿用原有执行规则和协议准入，报价策略更新为 `/126`。 [Router 配置说明](dex-router/README.md) · [仿真配置](dex-router/crates/config/src/lib.rs)
+
 - Solana 的 ExactIn 与 ExactOut 正式报价接入 `VERIFIED`。配置候选仿真额度、RPC 捕获型 SBF worker 和已终结的版本化 Bank 之后，只比较具有同 Bank 独立成交证据的候选。缺少可信单位换算时，可在已验证候选中按毛额选择。报价 ID 绑定选中证据，准备交易时复核同一消息、账户快照及消息费用。报价策略更新为 `/125`。主网连续 Bank 上的运行覆盖和费用排序仍待统一验收。 [报价证据](dex-router/crates/quote-api/src/solana_simulation.rs) · [候选准入](dex-router/crates/quote-api/src/candidate_costs.rs)
 
 - EVM 原生短尾和 Beacon 祖先读取在接受 RPC 响应前校验头部哈希与请求高度。首选节点返回无效头部时，可在原 RPC 预算内使用合格备用节点，补扫仍须通过完整父链核对。 [原生短尾读取](chain-parser-go/internal/chain/evm/beacon_ancestor.go)

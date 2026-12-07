@@ -31,7 +31,7 @@ impl<'a> VerifiedRouteScope<'a> {
         pools: &'a [Pool],
         exact_out: bool,
     ) -> Self {
-        let allowed = &config.config.simulation.allowed_targets;
+        let allowed = config.config.simulation.evm_allowed_targets(&bundle.fixture.state_anchor.chain_key);
         let enabled_split = |executor: &SplitExecutor| {
             allowed.contains(&executor.target) && allowed.contains(&executor.router.target)
         };
@@ -211,8 +211,8 @@ impl Api {
             }
             return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
         }
-        let backend = self.local_simulation.as_ref().filter(|backend| {
-            chain == self.config.config.simulation.evm_cancun_verified_chain
+        let backend = self.evm_simulation_for(chain).filter(|backend| {
+            self.config.config.simulation.evm_cancun_verified(chain)
                 && sell != ZERO_ADDRESS
                 && buy != ZERO_ADDRESS
                 && !backend.has_op_source()
@@ -350,7 +350,7 @@ impl Api {
         let chain = self.config.config.chains.iter()
             .find(|chain| chain.key == block.chain_key)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-        if !self.config.config.simulation.evm_cancun_verified_rpc_state {
+        if !self.config.config.simulation.evm_cancun_rpc_state(&chain.key) {
             if !backend.matches_snapshot(&view.reference, &chain.genesis_hash) {
                 return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
             }

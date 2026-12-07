@@ -269,7 +269,7 @@ pub(super) async fn build(
         )
         .await?;
         if let Some(expected) = verified_context {
-            let backend = api.local_simulation.as_ref()
+            let backend = api.evm_simulation_for(&view.reference.block.chain_key)
                 .ok_or_else(|| err("INDEPENDENT_SIMULATION_UNAVAILABLE"))?;
             let current = tokio::time::timeout_at(
                 deadline.into(),

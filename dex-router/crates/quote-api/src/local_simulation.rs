@@ -3,8 +3,9 @@ use crate::exact_out::ExactOutCached;
 use crate::{Cached, CancelOnDrop};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -262,7 +263,7 @@ fn trident_order(config: &ConfigSnapshot, cached: &Selection) -> Result<Option<W
             config
                 .config
                 .simulation
-                .allowed_targets
+                .evm_allowed_targets(&cached.context().chain_key)
                 .contains(&executor.contract.address)
         })
         .ok_or_else(|| err("EXECUTION_TARGET_NOT_ALLOWED"))?;
@@ -315,7 +316,7 @@ fn singleton_order(config: &ConfigSnapshot, cached: &Selection) -> Result<Worker
     if !config
         .config
         .simulation
-        .allowed_targets
+        .evm_allowed_targets(&cached.context().chain_key)
         .iter()
         .any(|target| target == executor.address)
     {
@@ -355,6 +356,12 @@ pub(crate) struct LocalSimulation {
     pub permits: Arc<Semaphore>,
     #[cfg(test)]
     test_launch: Option<TestLaunch>,
+}
+
+#[derive(Default)]
+pub(crate) struct ConfiguredSimulations {
+    pub legacy: Option<Arc<LocalSimulation>>,
+    pub by_chain: BTreeMap<String, Arc<LocalSimulation>>,
 }
 
 // These small values are taken from the exact request serialized to child stdin.
@@ -867,17 +874,37 @@ impl LocalSimulation {
             && source.parent_hash == block.parent_hash
             && source.timestamp.checked_mul(1000) == Some(block.timestamp_ms)
     }
-    pub fn load(config: &ConfigSnapshot) -> Result<Option<Arc<Self>>> {
+    pub fn load(config: &ConfigSnapshot) -> Result<ConfiguredSimulations> {
         let sim = &config.config.simulation;
         if sim.backend != "revm-fixture" {
-            return Ok(None);
+            return Ok(ConfiguredSimulations::default());
         }
-        let configured = PathBuf::from(&sim.state_file);
-        let path = if configured.is_absolute() {
-            configured
-        } else {
-            config.root.join(configured)
-        };
+        let worker_path =
+            std::env::current_exe().map_err(|_| err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE"))?;
+        let worker_sha256 = executable_sha256(&worker_path)?;
+        if sim.evm_profiles.is_empty() {
+            return Ok(ConfiguredSimulations {
+                legacy: Some(Self::load_file(config, &sim.state_file, None, &worker_path, &worker_sha256)?),
+                by_chain: BTreeMap::new(),
+            });
+        }
+        let mut by_chain = BTreeMap::new();
+        for (chain, profile) in &sim.evm_profiles {
+            let backend = Self::load_file(config, &profile.state_file, Some(chain), &worker_path, &worker_sha256)?;
+            by_chain.insert(chain.clone(), backend);
+        }
+        Ok(ConfiguredSimulations { legacy: None, by_chain })
+    }
+
+    fn load_file(
+        config: &ConfigSnapshot,
+        state_file: &str,
+        expected_chain: Option<&str>,
+        worker_path: &Path,
+        worker_sha256: &str,
+    ) -> Result<Arc<Self>> {
+        let sim = &config.config.simulation;
+        let path = config.resolve(state_file);
         let admitted = std::fs::metadata(&path).map_err(|_| err("SIMULATION_STATE_UNREADABLE"))?;
         if !admitted.is_file() || admitted.len() > sim.max_state_bytes {
             return Err(err("SIMULATION_STATE_LIMIT"));
@@ -908,13 +935,26 @@ impl LocalSimulation {
             )?;
         }
         let anchor = &bundle.fixture.state_anchor;
-        if !config
+        if expected_chain.is_some_and(|chain| {
+            let chain_id = chain.strip_prefix("evm:").and_then(|id| id.parse::<u64>().ok());
+            chain != anchor.chain_key
+                || chain_id != Some(bundle.fixture.execution_environment.chain_id)
+                || chain_id != Some(bundle.transaction_context.chain_id)
+        })
+            || !config
             .config
             .chains
             .iter()
             .any(|c| c.key == anchor.chain_key && c.genesis_hash == anchor.genesis_hash)
         {
             return Err(err("SIMULATION_STATE_CHAIN_MISMATCH"));
+        }
+        let allowed = sim.evm_allowed_targets(&anchor.chain_key);
+        if expected_chain.is_some() && sim.evm_cancun_verified(&anchor.chain_key)
+            && (bundle.fixture.execution_environment.fork != "cancun"
+                || bundle.fixture.execution_environment.parent_beacon_block_root.is_none())
+        {
+            return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
         }
         if bundle.fixture.execution_environment.fork == "cancun"
             && (bundle.wrap_replay.is_some()
@@ -927,7 +967,7 @@ impl LocalSimulation {
             && !bundle
                 .executor
                 .as_ref()
-                .is_some_and(|executor| sim.allowed_targets.contains(&executor.target))
+                .is_some_and(|executor| allowed.contains(&executor.target))
         {
             return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
         }
@@ -946,7 +986,7 @@ impl LocalSimulation {
             if bundle.op_attributes_calldata.is_some()
                 || !split_targets.insert(&split.target)
                 || hash(&split.router)? != hash(router)?
-                || !sim.allowed_targets.contains(&split.target)
+                || !allowed.contains(&split.target)
             {
                 return Err(err("SIMULATION_SPLIT_EXECUTOR_MISMATCH"));
             }
@@ -991,14 +1031,11 @@ impl LocalSimulation {
             .map_err(|_| err("SIMULATION_STATE_INVALID"))?;
         // Domain SHA-256 commits the canonical parsed bundle, independent of whitespace.
         let bundle_sha256 = hash(&bundle)?;
-        let worker_path =
-            std::env::current_exe().map_err(|_| err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE"))?;
-        let worker_sha256 = executable_sha256(&worker_path)?;
         let valuation_store =
             crate::transaction_economics::ValuationStore::load(config, &bundle.fixture)?
                 .map(Arc::new);
         let valuation = valuation_store.as_ref().map(|s| s.snapshot()).transpose()?;
-        Ok(Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             valuation,
             valuation_store,
             prices_pinned: false,
@@ -1006,13 +1043,13 @@ impl LocalSimulation {
             bundle: Arc::new(bundle),
             _image: image,
             bundle_sha256,
-            worker_sha256,
-            worker_path,
+            worker_sha256: worker_sha256.to_owned(),
+            worker_path: worker_path.to_owned(),
             budget,
             permits: Arc::new(Semaphore::new(sim.concurrency)),
             #[cfg(test)]
             test_launch: None,
-        })))
+        }))
     }
 
     fn wrap_model(
@@ -1066,7 +1103,7 @@ impl LocalSimulation {
         config: &ConfigSnapshot,
         cached: &Selection,
     ) -> Result<String> {
-        let allowed = &config.config.simulation.allowed_targets;
+        let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
         if self.uses_singleton_cancun() {
             return Ok(singleton_order(config, cached)?
                 .bind(&cached.view().pools)?
@@ -1117,7 +1154,7 @@ impl LocalSimulation {
             &plan,
             &cached.view().pools,
             executor,
-            &config.config.simulation.allowed_targets,
+            config.config.simulation.evm_allowed_targets(&cached.context().chain_key),
         )?;
         if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_SUFFIX_HASH_MISMATCH"));
@@ -1146,7 +1183,7 @@ impl LocalSimulation {
             &plan,
             &cached.view().pools,
             executor,
-            &config.config.simulation.allowed_targets,
+            config.config.simulation.evm_allowed_targets(&cached.context().chain_key),
         )?;
         if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_PREFIX_HASH_MISMATCH"));
@@ -1222,7 +1259,7 @@ impl LocalSimulation {
             &plan,
             &cached.view().pools,
             executor,
-            &config.config.simulation.allowed_targets,
+            config.config.simulation.evm_allowed_targets(&cached.context().chain_key),
         )?;
         if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_DAG_HASH_MISMATCH"));
@@ -1330,7 +1367,7 @@ impl LocalSimulation {
         }
         self.validate_price_identity(cached)?;
         let bound = self
-            .direct_binding(cached, &config.config.simulation.allowed_targets)
+            .direct_binding(cached, config.config.simulation.evm_allowed_targets(&cached.context().chain_key))
             .map_err(|e| Failure::new(&e.0, "binding"))?;
         let (transaction, binding) = bound.transaction();
         self.checked_genesis(config, cached)?;
@@ -1499,7 +1536,7 @@ impl LocalSimulation {
         timeout_ms: u64,
     ) -> std::result::Result<WorkerRequest, Failure> {
         self.validate_price_identity(cached)?;
-        let allowed = &config.config.simulation.allowed_targets;
+        let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
         let trident = if shared_candidate.is_none() {
             trident_order(config, cached).map_err(|e| Failure::new(&e.0, "binding"))?
         } else {
@@ -1634,7 +1671,7 @@ impl LocalSimulation {
             bound,
             exact_out_bound,
             pools: cached.view().pools.clone(),
-            allowed_targets: config.config.simulation.allowed_targets.clone(),
+            allowed_targets: allowed.to_vec(),
             fixture: self.bundle.fixture.clone(),
             transaction_context,
             prepared,
@@ -3094,6 +3131,46 @@ mod tests {
                 assert!(diagnostic_response(value, &commitment, "bundle", "worker").is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn evm_backends_are_loaded_only_for_their_configured_chain() {
+        let (legacy, _) = api_with_cached_quote().await;
+        let mut config = (*legacy.config).clone();
+        let first = legacy.evm_simulation_for("evm:31337").unwrap();
+        let mut second_bundle = (*first.bundle).clone();
+        let mut second_chain = config.config.chains.iter().find(|c| c.key == "evm:31337").unwrap().clone();
+        second_chain.key = "evm:31338".into();
+        second_bundle.fixture.state_anchor.chain_key = second_chain.key.clone();
+        second_bundle.fixture.execution_environment.chain_id = 31338;
+        second_bundle.transaction_context.chain_id = 31338;
+        config.config.chains.push(second_chain);
+
+        let mut first_file = tempfile::NamedTempFile::new().unwrap();
+        serde_json::to_writer(&mut first_file, &first.bundle.as_ref()).unwrap();
+        let mut second_file = tempfile::NamedTempFile::new().unwrap();
+        serde_json::to_writer(&mut second_file, &second_bundle).unwrap();
+        let sim = &mut config.config.simulation;
+        let targets = std::mem::take(&mut sim.allowed_targets);
+        sim.state_file.clear();
+        for (chain, file) in [("evm:31337", &first_file), ("evm:31338", &second_file)] {
+            sim.evm_profiles.insert(chain.into(), xone_config::EvmSimulationProfile {
+                state_file: file.path().to_string_lossy().into_owned(),
+                allowed_targets: targets.clone(),
+                cancun_verified: false,
+                cancun_rpc_state: false,
+                native_valuation: None,
+            });
+        }
+        let api = crate::Api::new(config.clone()).unwrap();
+        for chain in ["evm:31337", "evm:31338"] {
+            assert_eq!(api.evm_simulation_for(chain).unwrap().fixture().state_anchor.chain_key, chain);
+        }
+        assert!(api.evm_simulation_for("evm:1").is_none());
+
+        config.config.simulation.evm_profiles.get_mut("evm:31338").unwrap().state_file =
+            first_file.path().to_string_lossy().into_owned();
+        assert_eq!(crate::Api::new(config).err().unwrap().0, "SIMULATION_STATE_CHAIN_MISMATCH");
     }
 
     #[test]

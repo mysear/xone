@@ -101,8 +101,7 @@ impl ValuationStore {
         let policy = config
             .config
             .simulation
-            .native_valuation
-            .as_ref()
+            .evm_native_valuation(&fixture.state_anchor.chain_key)
             .ok_or_else(|| err("NATIVE_VALUATION_NOT_CONFIGURED"))?;
         let journal = if let Some(path) = &policy.publication_journal {
             let journal = Journal::open(&config.resolve(path), policy)?;
@@ -303,7 +302,7 @@ impl ValuationState {
         self.revision
     }
     pub(crate) fn load(config: &ConfigSnapshot, fixture: &FixtureState) -> Result<Option<Self>> {
-        let Some(policy) = &config.config.simulation.native_valuation else {
+        let Some(policy) = config.config.simulation.evm_native_valuation(&fixture.state_anchor.chain_key) else {
             return Ok(None);
         };
         policy.validate()?;

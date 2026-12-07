@@ -146,6 +146,8 @@ impl Routing {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evm_profiles: BTreeMap<String, EvmSimulationProfile>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub evm_cancun_verified_chain: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -174,6 +176,67 @@ pub struct Simulation {
     pub max_memory_bytes: u64,
     #[serde(default, skip_serializing_if = "simulation_zero_usize")]
     pub concurrency: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvmSimulationProfile {
+    pub state_file: String,
+    pub allowed_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancun_verified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancun_rpc_state: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_valuation: Option<xone_domain::native_valuation::NativeValuationConfig>,
+}
+impl Simulation {
+    pub fn evm_cancun_verified(&self, chain: &str) -> bool {
+        if self.evm_profiles.is_empty() {
+            !chain.is_empty() && self.evm_cancun_verified_chain == chain
+        } else {
+            self.evm_profiles.get(chain).is_some_and(|p| p.cancun_verified)
+        }
+    }
+
+    pub fn evm_cancun_rpc_state(&self, chain: &str) -> bool {
+        self.evm_cancun_verified(chain)
+            && if self.evm_profiles.is_empty() {
+                self.evm_cancun_verified_rpc_state
+            } else {
+                self.evm_profiles.get(chain).is_some_and(|p| p.cancun_rpc_state)
+            }
+    }
+
+    pub fn evm_allowed_targets(&self, chain: &str) -> &[String] {
+        if self.evm_profiles.is_empty() {
+            &self.allowed_targets
+        } else {
+            self.evm_profiles.get(chain).map_or(&[], |p| p.allowed_targets.as_slice())
+        }
+    }
+
+    pub fn evm_native_valuation(
+        &self,
+        chain: &str,
+    ) -> Option<&xone_domain::native_valuation::NativeValuationConfig> {
+        if self.evm_profiles.is_empty() {
+            self.native_valuation.as_ref()
+        } else {
+            self.evm_profiles.get(chain)?.native_valuation.as_ref()
+        }
+    }
+}
+fn valid_evm_state_file(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 4096 && !path.contains('\0')
+}
+fn valid_evm_targets(targets: &[String]) -> bool {
+    !targets.is_empty()
+        && targets.len() <= 64
+        && targets.iter().all(|target| {
+            xone_domain::protocols::validate_address(target).is_ok()
+                && target != xone_domain::singleton::ZERO_ADDRESS
+        })
+        && targets.iter().collect::<std::collections::BTreeSet<_>>().len() == targets.len()
 }
 fn simulation_zero_u64(value: &u64) -> bool {
     *value == 0
@@ -1166,7 +1229,8 @@ impl Config {
         if sim.candidate_cost_max_plans > 0
             && (expected != "dex-router"
                 || sim.backend != "revm-fixture"
-                || sim.native_valuation.is_none()
+                || (sim.native_valuation.is_none()
+                    && !sim.evm_profiles.values().any(|p| p.native_valuation.is_some()))
                 || sim.candidate_cost_max_plans > 16
                 || r.max_splits > 2)
         {
@@ -1226,28 +1290,50 @@ impl Config {
                 return Err(fail());
             }
         }
+        if !sim.evm_profiles.is_empty() {
+            if expected != "dex-router"
+                || sim.backend != "revm-fixture"
+                || sim.evm_profiles.len() > 8
+                || !sim.state_file.is_empty()
+                || !sim.allowed_targets.is_empty()
+                || !sim.evm_cancun_verified_chain.is_empty()
+                || sim.evm_cancun_verified_rpc_state
+                || sim.native_valuation.is_some()
+            {
+                return Err(fail());
+            }
+            let mut journals = std::collections::BTreeSet::new();
+            for (key, profile) in &sim.evm_profiles {
+                let chain = self.chains.iter().find(|chain| chain.key == *key).ok_or_else(fail)?;
+                if !key.starts_with("evm:")
+                    || !valid_evm_state_file(&profile.state_file)
+                    || !valid_evm_targets(&profile.allowed_targets)
+                    || (profile.cancun_verified && chain.rpc_urls.is_empty())
+                    || (profile.cancun_rpc_state && !profile.cancun_verified)
+                {
+                    return Err(fail());
+                }
+                if let Some(valuation) = &profile.native_valuation {
+                    valuation.validate()?;
+                    if valuation.policies.iter().any(|p| {
+                        p.chain_key != *key || p.genesis_hash != chain.genesis_hash
+                    }) || valuation.publication_journal.as_ref().is_some_and(|p| !journals.insert(p))
+                    {
+                        return Err(fail());
+                    }
+                }
+            }
+        }
         if sim.backend == "revm-fixture" {
             if expected != "dex-router"
                 || !sim.rpc_url.is_empty()
-                || sim.state_file.is_empty()
-                || sim.state_file.len() > 4096
-                || sim.state_file.contains('\0')
+                || (sim.evm_profiles.is_empty()
+                    && (!valid_evm_state_file(&sim.state_file)
+                        || !valid_evm_targets(&sim.allowed_targets)))
                 || !(1024..=16_777_216).contains(&sim.max_state_bytes)
                 || !(1..=100_000_000).contains(&sim.max_instructions)
                 || !(65_536..=67_108_864).contains(&sim.max_memory_bytes)
                 || !(1..=8).contains(&sim.concurrency)
-                || sim.allowed_targets.is_empty()
-                || sim.allowed_targets.len() > 64
-                || sim.allowed_targets.iter().any(|target| {
-                    xone_domain::protocols::validate_address(target).is_err()
-                        || target == &format!("0x{}", "0".repeat(40))
-                })
-                || sim
-                    .allowed_targets
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != sim.allowed_targets.len()
             {
                 return Err(fail());
             }

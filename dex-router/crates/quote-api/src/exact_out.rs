@@ -191,10 +191,12 @@ impl Api {
         if verified_solana && !solana_simulation::has_versioned_bank(&view) {
             return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
         }
-        let evm_costs = !solana_costs && self.config.config.simulation.candidate_cost_max_plans > 0;
+        let evm_backend = self.evm_simulation_for(&request.chain_key);
+        let sim = &self.config.config.simulation;
+        let evm_costs = !solana_costs && sim.candidate_cost_max_plans > 0
+            && sim.evm_native_valuation(&request.chain_key).is_some();
         let cost_backend = if evm_costs {
-            self.local_simulation
-                .as_ref()
+            evm_backend
                 .map(|b| b.pin_prices())
                 .transpose()?
         } else {
@@ -751,20 +753,20 @@ impl Api {
             evm_preparation: None,
         };
         if cached.response["quality"]["sharedSuffix"].is_object() {
-            let supported = self.local_simulation.as_ref().is_some_and(|backend| {
+            let supported = evm_backend.is_some_and(|backend| {
                 backend.supports_shared_suffix(&self.config, &cached.clone().into())
             });
             cached.response["quality"]["sharedSuffix"]["executionSupported"] = supported.into();
         }
         if cached.response["quality"]["sharedPrefix"].is_object()
-            && self.local_simulation.as_ref().is_some_and(|backend| {
+            && evm_backend.is_some_and(|backend| {
                 backend.supports_shared_prefix(&self.config, &cached.clone().into())
             })
         {
             cached.response["quality"]["sharedPrefix"]["executionSupported"] = true.into();
         }
         if cached.response["quality"]["sharedDag"].is_object()
-            && self.local_simulation.as_ref().is_some_and(|backend| {
+            && evm_backend.is_some_and(|backend| {
                 backend.supports_shared_dag(&self.config, &cached.clone().into())
             })
         {

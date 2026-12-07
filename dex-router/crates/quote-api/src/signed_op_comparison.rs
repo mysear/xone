@@ -218,9 +218,13 @@ pub(super) async fn compare(
     {
         return Err(failure(err("INVALID_SIGNED_OP_COMPARISON")));
     }
+    let selections = ids
+        .iter()
+        .map(|id| load_simulation_quote(&api, id))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let primary = &selections[0];
     let backend = api
-        .local_simulation
-        .as_ref()
+        .evm_simulation_for(&primary.context().chain_key)
         .filter(|backend| backend.has_op_source())
         .ok_or_else(|| failure(err("EXECUTION_ADAPTER_UNSUPPORTED")))?
         .pin_prices()
@@ -228,11 +232,6 @@ pub(super) async fn compare(
     let price = backend
         .price_identity()
         .ok_or_else(|| failure(err("SIGNED_OP_COMPARISON_PRICE_UNAVAILABLE")))?;
-    let selections = ids
-        .iter()
-        .map(|id| load_simulation_quote(&api, id))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let primary = &selections[0];
     let exact_out = Candidate::from(primary).exact_out.is_some();
     let mut plans = BTreeSet::new();
     let mut transactions = BTreeSet::new();

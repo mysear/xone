@@ -40,6 +40,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 `VERIFIED` 需要当前链和固定块具备已配置的独立仿真。缺少所需验证时返回 `INDEPENDENT_SIMULATION_UNAVAILABLE`。构建前复核报价有效期、规范链锚点和原验证证据。通过 `GET /internal/quotes/{id}/evidence` 可核对计划及验证记录。
 
+一个 Router 可在 `simulation.evm_profiles` 中按 `chainKey` 配置最多八个 EVM 仿真配置。每条链填写 `state_file`、`allowed_targets`，并可设置独立的 `native_valuation`。`cancun_verified` 启用该链的 Cancun 报价验证，`cancun_rpc_state` 启用同链 RPC 状态刷新。使用多链配置时，将顶层 `allowed_targets` 设为空数组，其余单链仿真字段留空。报价、仿真、构建及费用排序沿用报价所属链的配置。配置多条链后，原生币估值发布和重载的内部接口需要查询参数 `chainKey`，例如 `?chainKey=evm%3A1`。
+
 配置标准 V2 共享后缀执行器时，`POST /v1/quotes/{id}/build` 可接收报价 `quality.sharedSuffix.candidateHash` 对应的 `sharedSuffixCandidateHash`。服务按报价快照重放选中的 ExactIn 或 ExactOut 候选，校验授权和成交后返回绑定报价、候选、仿真证据和 calldata 的未签名交易模板。模板的权威为 `PROVIDED_LOCAL_STATE`，`ready` 和 `verified` 均为 `false`。
 
 配置费用比较及共享执行器后，经本地独立仿真且在费用后目标上胜出的共享前缀、后缀或 DAG 可用于 `INDICATIVE` 报价。获准的共享方案发布实际金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额、路线和金额比较可在 `quality.orderedExecution` 核对。共享方案的 `quoteId` 绑定最终 `executionSelectionHash`。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。

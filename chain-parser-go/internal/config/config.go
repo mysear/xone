@@ -113,23 +113,52 @@ type Routing struct {
 	TTL                      uint64        `json:"quote_ttl_ms"`
 }
 type Simulation struct {
-	CandidateCostMaxPlans       uint64                 `json:"candidate_cost_max_plans,omitempty"`
-	SolanaCandidateCostMaxPlans uint64                 `json:"solana_candidate_cost_max_plans,omitempty"`
-	NativeValuation             *NativeValuationConfig `json:"native_valuation,omitempty"`
-	Backend                     string                 `json:"backend"`
-	RPCURL                      string                 `json:"rpc_url"`
-	MaxGas                      uint64                 `json:"max_gas"`
-	MaxReads                    uint64                 `json:"max_state_reads"`
-	TimeoutMS                   uint64                 `json:"timeout_ms"`
-	AllowedTargets              []string               `json:"allowed_targets"`
-	StateFile                   string                 `json:"state_file,omitempty"`
-	MaxStateBytes               uint64                 `json:"max_state_bytes,omitempty"`
-	MaxInstructions             uint64                 `json:"max_instructions,omitempty"`
-	MaxMemoryBytes              uint64                 `json:"max_memory_bytes,omitempty"`
-	Concurrency                 uint64                 `json:"concurrency,omitempty"`
+	EVMProfiles                 map[string]EVMSimulationProfile `json:"evm_profiles,omitempty"`
+	EVMCancunVerifiedChain      string                          `json:"evm_cancun_verified_chain,omitempty"`
+	EVMCancunVerifiedRPCState   bool                            `json:"evm_cancun_verified_rpc_state,omitempty"`
+	CandidateCostMaxPlans       uint64                          `json:"candidate_cost_max_plans,omitempty"`
+	SolanaCandidateCostMaxPlans uint64                          `json:"solana_candidate_cost_max_plans,omitempty"`
+	NativeValuation             *NativeValuationConfig          `json:"native_valuation,omitempty"`
+	Backend                     string                          `json:"backend"`
+	RPCURL                      string                          `json:"rpc_url"`
+	MaxGas                      uint64                          `json:"max_gas"`
+	MaxReads                    uint64                          `json:"max_state_reads"`
+	TimeoutMS                   uint64                          `json:"timeout_ms"`
+	AllowedTargets              []string                        `json:"allowed_targets"`
+	StateFile                   string                          `json:"state_file,omitempty"`
+	MaxStateBytes               uint64                          `json:"max_state_bytes,omitempty"`
+	MaxInstructions             uint64                          `json:"max_instructions,omitempty"`
+	MaxMemoryBytes              uint64                          `json:"max_memory_bytes,omitempty"`
+	Concurrency                 uint64                          `json:"concurrency,omitempty"`
 
 	SolanaNativeValuation *SolanaNativeValuationConfig `json:"solana_native_valuation,omitempty"`
 }
+type EVMSimulationProfile struct {
+	StateFile       string                 `json:"state_file"`
+	AllowedTargets  []string               `json:"allowed_targets"`
+	CancunVerified  bool                   `json:"cancun_verified,omitempty"`
+	CancunRPCState  bool                   `json:"cancun_rpc_state,omitempty"`
+	NativeValuation *NativeValuationConfig `json:"native_valuation,omitempty"`
+}
+
+func validEVMStateFile(path string) bool {
+	return path != "" && len(path) <= 4096 && !strings.ContainsRune(path, '\x00')
+}
+
+func validEVMTargets(targets []string) bool {
+	if len(targets) == 0 || len(targets) > 64 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, target := range targets {
+		if domain.ValidateEVMAddress(target) != nil || target == "0x"+strings.Repeat("0", 40) || seen[target] {
+			return false
+		}
+		seen[target] = true
+	}
+	return true
+}
+
 type V3PoolConfig struct {
 	ExpectedImplementation           string `json:"expected_implementation,omitempty"`
 	ExpectedImplementationCodeSHA256 string `json:"expected_implementation_code_sha256,omitempty"`
@@ -674,7 +703,53 @@ func (c Config) Validate(expected string) error {
 		return invalid()
 	}
 	sim := c.Simulation
-	if sim.CandidateCostMaxPlans > 0 && (expected != "dex-router" || sim.Backend != "revm-fixture" || sim.NativeValuation == nil || sim.CandidateCostMaxPlans > 16 || c.Routing.MaxSplits > 2) {
+	hasEVMValuation := sim.NativeValuation != nil
+	if len(sim.EVMProfiles) > 0 {
+		if expected != "dex-router" || sim.Backend != "revm-fixture" || len(sim.EVMProfiles) > 8 || sim.StateFile != "" || len(sim.AllowedTargets) != 0 || sim.EVMCancunVerifiedChain != "" || sim.EVMCancunVerifiedRPCState || sim.NativeValuation != nil {
+			return invalid()
+		}
+		journals := map[string]bool{}
+		for key, profile := range sim.EVMProfiles {
+			var chain *Chain
+			for i := range c.Chains {
+				if c.Chains[i].Key == key {
+					chain = &c.Chains[i]
+					break
+				}
+			}
+			if chain == nil || !strings.HasPrefix(key, "evm:") || !validEVMStateFile(profile.StateFile) || !validEVMTargets(profile.AllowedTargets) || (profile.CancunVerified && len(chain.RPCURLs) == 0) || (profile.CancunRPCState && !profile.CancunVerified) {
+				return invalid()
+			}
+			if valuation := profile.NativeValuation; valuation != nil {
+				if !valuation.valid([]Chain{*chain}) {
+					return invalid()
+				}
+				if journal := valuation.PublicationJournal; journal != nil {
+					if journals[*journal] {
+						return invalid()
+					}
+					journals[*journal] = true
+				}
+				hasEVMValuation = true
+			}
+		}
+	}
+	if sim.EVMCancunVerifiedRPCState && sim.EVMCancunVerifiedChain == "" {
+		return invalid()
+	}
+	if key := sim.EVMCancunVerifiedChain; key != "" {
+		found := false
+		for _, chain := range c.Chains {
+			if chain.Key == key && len(chain.RPCURLs) > 0 {
+				found = true
+				break
+			}
+		}
+		if expected != "dex-router" || sim.Backend != "revm-fixture" || !strings.HasPrefix(key, "evm:") || !found {
+			return invalid()
+		}
+	}
+	if sim.CandidateCostMaxPlans > 0 && (expected != "dex-router" || sim.Backend != "revm-fixture" || !hasEVMValuation || sim.CandidateCostMaxPlans > 16 || c.Routing.MaxSplits > 2) {
 		return invalid()
 	}
 	if sim.SolanaCandidateCostMaxPlans > 0 {
@@ -696,15 +771,8 @@ func (c Config) Validate(expected string) error {
 		return invalid()
 	}
 	if sim.Backend == "revm-fixture" {
-		if expected != "dex-router" || sim.RPCURL != "" || sim.StateFile == "" || len(sim.StateFile) > 4096 || strings.ContainsRune(sim.StateFile, '\x00') || sim.MaxStateBytes < 1024 || sim.MaxStateBytes > 16777216 || sim.MaxInstructions == 0 || sim.MaxInstructions > 100000000 || sim.MaxMemoryBytes < 65536 || sim.MaxMemoryBytes > 67108864 || sim.Concurrency == 0 || sim.Concurrency > 8 || len(sim.AllowedTargets) == 0 || len(sim.AllowedTargets) > 64 {
+		if expected != "dex-router" || sim.RPCURL != "" || (len(sim.EVMProfiles) == 0 && (!validEVMStateFile(sim.StateFile) || !validEVMTargets(sim.AllowedTargets))) || sim.MaxStateBytes < 1024 || sim.MaxStateBytes > 16777216 || sim.MaxInstructions == 0 || sim.MaxInstructions > 100000000 || sim.MaxMemoryBytes < 65536 || sim.MaxMemoryBytes > 67108864 || sim.Concurrency == 0 || sim.Concurrency > 8 {
 			return invalid()
-		}
-		targets := map[string]bool{}
-		for _, target := range sim.AllowedTargets {
-			if domain.ValidateEVMAddress(target) != nil || target == "0x"+strings.Repeat("0", 40) || targets[target] {
-				return invalid()
-			}
-			targets[target] = true
 		}
 	} else if sim.StateFile != "" || sim.MaxStateBytes != 0 || sim.MaxInstructions != 0 || sim.MaxMemoryBytes != 0 || sim.Concurrency != 0 {
 		return invalid()

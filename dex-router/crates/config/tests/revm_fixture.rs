@@ -68,3 +68,45 @@ fn verified_rpc_state_requires_an_explicit_configured_evm_chain() {
     chain.rpc_urls = vec!["http://127.0.0.1:19999".into()];
     config.validate("dex-router").unwrap();
 }
+
+#[test]
+fn evm_simulation_profiles_bind_chain_targets_and_verification_policy() {
+    let mut config: Config = serde_json::from_value(configured()).unwrap();
+    let first = config.chains.iter_mut().find(|chain| chain.key == "evm:31337").unwrap();
+    first.genesis_hash = format!("0x{}", "ab".repeat(32));
+    first.rpc_urls = vec!["http://127.0.0.1:19999".into()];
+    let mut second = first.clone();
+    second.key = "evm:31338".into();
+    config.chains.push(second);
+
+    let sim = &mut config.simulation;
+    sim.state_file.clear();
+    let first = EvmSimulationProfile {
+        state_file: "fixtures/first.json".into(),
+        allowed_targets: std::mem::take(&mut sim.allowed_targets),
+        cancun_verified: true,
+        cancun_rpc_state: true,
+        native_valuation: None,
+    };
+    let second = EvmSimulationProfile {
+        state_file: "fixtures/second.json".into(),
+        allowed_targets: vec!["0x0000000000000000000000000000000000000002".into()],
+        cancun_verified: false,
+        cancun_rpc_state: false,
+        native_valuation: None,
+    };
+    sim.evm_profiles.insert("evm:31337".into(), first);
+    sim.evm_profiles.insert("evm:31338".into(), second);
+    config.validate("dex-router").unwrap();
+    let sim = &config.simulation;
+    assert!(sim.evm_cancun_rpc_state("evm:31337"));
+    assert!(!sim.evm_cancun_verified("evm:31338"));
+    assert_ne!(sim.evm_allowed_targets("evm:31337"), sim.evm_allowed_targets("evm:31338"));
+    assert!(sim.evm_allowed_targets("evm:99").is_empty());
+
+    let mut conflicting_legacy = config.clone();
+    conflicting_legacy.simulation.state_file = "fixtures/legacy.json".into();
+    assert!(conflicting_legacy.validate("dex-router").is_err());
+    config.simulation.evm_profiles.get_mut("evm:31338").unwrap().cancun_rpc_state = true;
+    assert!(config.validate("dex-router").is_err());
+}

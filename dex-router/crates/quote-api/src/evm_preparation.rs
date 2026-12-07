@@ -279,10 +279,9 @@ pub(super) async fn simulate(
         serde_json::from_value::<super::SimulationRequest>(value)
             .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?;
     }
-    let backend = api
-        .local_simulation
-        .clone()
-        .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
+    if !api.has_evm_simulation() {
+        return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
+    }
     let cached = if api.exact_out_execution(&id).map_err(failure)? {
         local_simulation::Selection::ExactOut(
             api.exact_out_cache
@@ -302,6 +301,8 @@ pub(super) async fn simulate(
                 .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?,
         )
     };
+    let backend = api.evm_simulation_for(&cached.context().chain_key).cloned()
+        .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
     if cached.expires() <= now_ms() {
         return Err(failure(err("QUOTE_EXPIRED")));
     }

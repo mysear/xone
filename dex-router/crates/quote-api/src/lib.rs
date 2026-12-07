@@ -33,7 +33,7 @@ mod recovery_metrics;
 mod state_policy;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -311,6 +311,7 @@ pub struct Api {
     permits: Arc<Semaphore>,
     chain_quote_permits: Arc<BTreeMap<String, Arc<Semaphore>>>,
     local_simulation: Option<Arc<local_simulation::LocalSimulation>>,
+    evm_simulations: Arc<BTreeMap<String, Arc<local_simulation::LocalSimulation>>>,
     solana_sbf: Option<Arc<xone_simulation::solana_sbf::Engine>>,
     preparations: Arc<Mutex<BTreeMap<String, solana_simulation::Prepared>>>,
     evm_preparation_budget: Arc<Semaphore>,
@@ -390,7 +391,8 @@ impl Api {
             exact_out_cache: Arc::new(Mutex::new(BTreeMap::new())),
             permits: Arc::new(Semaphore::new(concurrency)),
             chain_quote_permits: Arc::new(chain_quote_permits),
-            local_simulation,
+            local_simulation: local_simulation.legacy,
+            evm_simulations: Arc::new(local_simulation.by_chain),
             solana_sbf,
             preparations: Arc::new(Mutex::new(BTreeMap::new())),
             evm_preparation_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
@@ -398,6 +400,16 @@ impl Api {
             flights: Arc::new(flights),
             rate: Arc::new(Mutex::new((0, 0))),
             metrics: Arc::new(Metrics::default()),
+        })
+    }
+    fn has_evm_simulation(&self) -> bool {
+        self.local_simulation.is_some() || !self.evm_simulations.is_empty()
+    }
+
+    fn evm_simulation_for(&self, chain: &str) -> Option<&Arc<local_simulation::LocalSimulation>> {
+        self.evm_simulations.get(chain).or_else(|| {
+            self.local_simulation.as_ref()
+                .filter(|backend| backend.fixture().state_anchor.chain_key == chain)
         })
     }
     async fn lock_quote_flight(
@@ -630,10 +642,12 @@ impl Api {
         if verified_solana && !solana_simulation::has_versioned_bank(&view) {
             return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
         }
-        let evm_costs = !solana_costs && self.config.config.simulation.candidate_cost_max_plans > 0;
+        let evm_backend = self.evm_simulation_for(&request.chain_key);
+        let sim = &self.config.config.simulation;
+        let evm_costs = !solana_costs && sim.candidate_cost_max_plans > 0
+            && sim.evm_native_valuation(&request.chain_key).is_some();
         let cost_backend = if evm_costs {
-            self.local_simulation
-                .as_ref()
+            evm_backend
                 .map(|b| b.pin_prices())
                 .transpose()?
         } else {
@@ -1136,20 +1150,20 @@ impl Api {
             evm_preparation: None,
         };
         if cached.response["quality"]["sharedSuffix"].is_object() {
-            let supported = self.local_simulation.as_ref().is_some_and(|backend| {
+            let supported = evm_backend.is_some_and(|backend| {
                 backend.supports_shared_suffix(&self.config, &cached.clone().into())
             });
             cached.response["quality"]["sharedSuffix"]["executionSupported"] = supported.into();
         }
         if cached.response["quality"]["sharedPrefix"].is_object()
-            && self.local_simulation.as_ref().is_some_and(|backend| {
+            && evm_backend.is_some_and(|backend| {
                 backend.supports_shared_prefix(&self.config, &cached.clone().into())
             })
         {
             cached.response["quality"]["sharedPrefix"]["executionSupported"] = true.into();
         }
         if cached.response["quality"]["sharedDag"].is_object()
-            && self.local_simulation.as_ref().is_some_and(|backend| {
+            && evm_backend.is_some_and(|backend| {
                 backend.supports_shared_dag(&self.config, &cached.clone().into())
             })
         {
@@ -1222,21 +1236,30 @@ impl Api {
         Ok(response)
     }
     pub async fn reload_native_prices(&self) -> Result<Value> {
-        self.native_publication(transaction_economics::PublicationCommand::Reload)
+        self.native_publication(None, transaction_economics::PublicationCommand::Reload)
             .await
     }
     async fn native_publication(
         &self,
+        chain: Option<&str>,
         command: transaction_economics::PublicationCommand,
     ) -> Result<Value> {
         // Explicit mutation is unavailable on an anonymously configured server.
         if self.config.token.is_empty() {
             return Err(err("NATIVE_VALUATION_RELOAD_AUTH_REQUIRED"));
         }
-        let backend = self
-            .local_simulation
-            .clone()
+        let backend = match chain {
+            Some(chain) => self.evm_simulation_for(chain),
+            None if self.evm_simulations.len() > 1 => {
+                return Err(err("NATIVE_VALUATION_CHAIN_REQUIRED"));
+            }
+            None => self.local_simulation.as_ref().or_else(|| self.evm_simulations.values().next()),
+        }
+            .cloned()
             .ok_or_else(|| err("NATIVE_VALUATION_NOT_CONFIGURED"))?;
+        let chain = &backend.fixture().state_anchor.chain_key;
+        let durable = self.config.config.simulation.evm_native_valuation(chain)
+            .is_some_and(|valuation| valuation.publication_journal.is_some());
         let permit = backend
             .permits
             .clone()
@@ -1261,15 +1284,7 @@ impl Api {
         let result = tokio::time::timeout_at(deadline.into(), task)
             .await
             .map_err(|_| {
-                if mutates
-                    && self
-                        .config
-                        .config
-                        .simulation
-                        .native_valuation
-                        .as_ref()
-                        .is_some_and(|v| v.publication_journal.is_some())
-                {
+                if mutates && durable {
                     err("NATIVE_VALUATION_DURABLE_ACK_UNCERTAIN")
                 } else {
                     err("NATIVE_VALUATION_RELOAD_TIMEOUT")
@@ -1282,9 +1297,8 @@ impl Api {
     }
     fn check_quote_prices(&self, quote: &Value) -> Result<()> {
         if let Some(expected) = quote["quality"]["costRanking"]["priceBookHash"].as_str() {
-            let backend = self
-                .local_simulation
-                .as_ref()
+            let backend = quote["chainKey"].as_str()
+                .and_then(|chain| self.evm_simulation_for(chain))
                 .ok_or_else(|| err("NATIVE_VALUATION_NOT_CONFIGURED"))?
                 .pin_prices()?;
             if backend.price_identity().map(|p| p.0) != Some(expected) {
@@ -1783,6 +1797,7 @@ type HttpError = (StatusCode, Json<Value>);
 fn failure(e: xone_domain::Error) -> HttpError {
     let status = match e.0.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
+        "NATIVE_VALUATION_CHAIN_REQUIRED" => StatusCode::BAD_REQUEST,
         "NATIVE_VALUATION_PUBLICATION_PRECONDITION" => StatusCode::CONFLICT,
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "CHAIN_NOT_READY"
@@ -2062,16 +2077,18 @@ async fn build_transaction(
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some();
     let mut verified_v2 = false;
-    if let Some(backend) = api.local_simulation.as_ref().filter(|_| !explicit_candidate) {
+    if api.has_evm_simulation() && !explicit_candidate {
         let cached = load_simulation_quote(&api, &id)?;
-        let effective = cached.response()["executionSelectionHash"].as_str();
-        if request.execution_selection_hash.is_none() {
-            request.execution_selection_hash = effective.map(str::to_owned);
+        if let Some(backend) = api.evm_simulation_for(&cached.context().chain_key) {
+            let effective = cached.response()["executionSelectionHash"].as_str();
+            if request.execution_selection_hash.is_none() {
+                request.execution_selection_hash = effective.map(str::to_owned);
+            }
+            verified_v2 = backend.fixture().execution_environment.fork == "cancun"
+                && (effective.is_some() || !backend.uses_singleton_cancun())
+                && request.execution_selection_hash.as_deref() == effective
+                && quote_verification::is_verified_v2_execution(cached.response());
         }
-        verified_v2 = backend.fixture().execution_environment.fork == "cancun"
-            && (effective.is_some() || !backend.uses_singleton_cancun())
-            && request.execution_selection_hash.as_deref() == effective
-            && quote_verification::is_verified_v2_execution(cached.response());
     }
     let shared = explicit_candidate || request.execution_selection_hash.is_some();
     if request.check_evm_simulation && !shared && !verified_v2 {
@@ -2150,27 +2167,15 @@ async fn build_transaction(
     {
         return Ok(Json(response));
     }
-    if let Some(backend) = api.local_simulation.clone().filter(|b| b.has_op_source()) {
-        let selected = if api.exact_out_execution(&id).map_err(failure)? {
-            let cache = api
-                .exact_out_cache
-                .lock()
-                .map_err(|_| failure(err("CACHE_LOCK")))?;
-            local_simulation::Selection::ExactOut(
-                cache
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?,
-            )
-        } else {
-            let cache = api.cache.lock().map_err(|_| failure(err("CACHE_LOCK")))?;
-            local_simulation::Selection::ExactIn(
-                cache
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?,
-            )
-        };
+    let op_build = if api.has_evm_simulation() {
+        let selected = load_simulation_quote(&api, &id)?;
+        api.evm_simulation_for(&selected.context().chain_key)
+            .filter(|backend| backend.has_op_source())
+            .map(|backend| (backend.clone(), selected))
+    } else {
+        None
+    };
+    if let Some((backend, selected)) = op_build {
         if selected.expires() <= now_ms() {
             return Err(failure(err("QUOTE_EXPIRED")));
         }
@@ -2407,11 +2412,13 @@ async fn run_simulation(
     deadline: Instant,
     simulation_request: SimulationRequest,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let Some(backend) = api.local_simulation.clone() else {
+    if !api.has_evm_simulation() {
         api.exact_out_execution(id).map_err(failure)?;
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
-    };
+    }
     let cached = load_simulation_quote(api, id)?;
+    let backend = api.evm_simulation_for(&cached.context().chain_key).cloned()
+        .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
     if (simulation_request.check_trident_execution_context
         && (!simulation_request.check_trident_source_state || cached.context().chain_key != "evm:137"))
         || (simulation_request.check_evm_simulation
@@ -2532,8 +2539,7 @@ async fn run_simulation(
     let check_evm_simulation = simulation_request.check_evm_simulation || verified_execution;
     let backend = if check_evm_simulation
         && (shared_candidate.is_some() || verified_execution)
-        && api.config.config.simulation.evm_cancun_verified_rpc_state
-        && api.config.config.simulation.evm_cancun_verified_chain == cached.context().chain_key
+        && api.config.config.simulation.evm_cancun_rpc_state(&cached.context().chain_key)
         && backend.fixture().execution_environment.fork == "cancun"
         && backend.fixture().state_anchor.chain_key == cached.context().chain_key
     {
@@ -2905,6 +2911,7 @@ async fn quote_options(
     let mut chains = Vec::new();
     for configured in &api.config.config.chains {
         let view = api.replica.diagnostic_view(&configured.key).ok();
+        let evm_backend = api.evm_simulation_for(&configured.key);
         let mut pools = Vec::new();
         let mut tokens = std::collections::BTreeSet::new();
         let ready = view
@@ -3003,7 +3010,7 @@ async fn quote_options(
                                 && pool.v2.as_ref().is_some_and(|v| v.factory == p.factory)
                         });
                 let evm_local = evm_preparation
-                    && api.local_simulation.as_ref().is_some_and(|backend| {
+                    && evm_backend.is_some_and(|backend| {
                         backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                     });
                 let v4_template = available && v4_execution::configured(&api, pool);
@@ -3011,8 +3018,8 @@ async fn quote_options(
                     available && curve_ng_execution::executor(&api, pool).is_some();
                 let trident_template = available && trident_executor.is_some();
                 let trident_local = available && trident_executor.is_some_and(|executor| {
-                    api.config.config.simulation.allowed_targets.contains(&executor.contract.address)
-                        && api.local_simulation.as_ref().is_some_and(|backend| {
+                    api.config.config.simulation.evm_allowed_targets(&configured.key).contains(&executor.contract.address)
+                        && evm_backend.is_some_and(|backend| {
                             backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                                 && !backend.has_op_source()
                                 && backend.covers_trident_pool(pool, executor)
@@ -3238,14 +3245,20 @@ async fn config(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReloadNativeValuation {}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeValuationScope {
+    chain_key: Option<String>,
+}
 async fn native_publication(
     State(api): State<Api>,
     headers: HeaderMap,
+    Query(scope): Query<NativeValuationScope>,
     Json(command): Json<transaction_economics::PublicationCommand>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
     api.rate_limit().map_err(failure)?;
-    api.native_publication(command)
+    api.native_publication(scope.chain_key.as_deref(), command)
         .await
         .map(Json)
         .map_err(failure)
@@ -3253,11 +3266,13 @@ async fn native_publication(
 async fn reload_native_valuation(
     State(api): State<Api>,
     headers: HeaderMap,
+    Query(scope): Query<NativeValuationScope>,
     Json(_request): Json<ReloadNativeValuation>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
     api.rate_limit().map_err(failure)?;
-    api.reload_native_prices().await.map(Json).map_err(failure)
+    api.native_publication(scope.chain_key.as_deref(), transaction_economics::PublicationCommand::Reload)
+        .await.map(Json).map_err(failure)
 }
 async fn ready(State(api): State<Api>) -> impl IntoResponse {
     let ready = api.replica.chains().iter().any(|k| {
