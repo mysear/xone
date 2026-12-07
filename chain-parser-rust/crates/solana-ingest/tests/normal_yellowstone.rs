@@ -1528,6 +1528,42 @@ async fn normal_missing_finalized_block_replays_even_while_heartbeats_arrive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_rejects_conflicting_parent_accounts_even_with_matching_bank_hash() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    drop(first);
+
+    let mut retry = h.connection().await;
+    assert_eq!(retry.request.from_slot, Some(101));
+    for _ in 0..2 {
+        let mut bad = h.manifest(&retry, 101);
+        bad.parent_accounts[0].lamports += 1;
+        h.save_manifest(&bad);
+        h.send_block(&retry, 101, false).await;
+        retry = h.connection().await;
+        assert_eq!(retry.request.from_slot, None);
+        let status = parser.stream_status("solana:localnet").unwrap();
+        assert_eq!(status.last_error, "STREAM_FINALIZED_PARENT_STATE_CONFLICT");
+        assert_eq!(status.published_bank_slot, Some(100));
+        assert!(!baseline(&url).await.status().is_success());
+    }
+    h.save_manifest(&h.manifest(&retry, 102));
+    h.send_block(&retry, 102, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(102)).await;
+    assert!(!parser.stream_status("solana:localnet").unwrap().replay_sufficient);
+    let snapshot: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(snapshot["history_gaps"].as_array().unwrap().last().unwrap()["from"], 101);
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_keeps_the_durable_parent_when_a_higher_finalized_bank_waits() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
@@ -1960,22 +1996,38 @@ async fn retained_bank_pair_rechecks_parent_state_across_sealed_segments() {
     parser.start().await.unwrap();
     let mut connection = h.connection().await;
     let mut pins = BTreeMap::new();
-    for slot in 100..=102 {
-        let mut manifest = h.manifest(&connection, slot);
-        if slot == 102 {
-            // The next session can replay its own bytes, but its parent
-            // account state no longer agrees with the previous archive.
-            manifest.parent_accounts[0].lamports += 1;
-        }
+    let archive_root = h.directory.0.join("state/yellowstone/solana-localnet.archives");
+    for slot in 100..=101 {
+        let manifest = h.manifest(&connection, slot);
         let segment = format!("{}-2", connection.session);
         h.save_manifest(&manifest);
         h.send_block(&connection, slot, true).await;
         connection = h.connection().await;
-        let archive = h.directory.0.join("state/yellowstone/solana-localnet.archives").join(&segment);
+        let archive = archive_root.join(&segment);
         let receipt: Value = serde_json::from_slice(&std::fs::read(archive.join("OWNER_SEGMENT.json")).unwrap()).unwrap();
         let checksum = receipt["checksum"].as_str().unwrap();
         pins.insert(slot, format!("{segment}/{checksum}/{slot}/{}", blockhash(slot)));
     }
+    // Independently start from a Bank with a different parent account state.
+    // This archive is internally consistent but cannot extend the first owner.
+    let mut other = Harness::new().await;
+    other.cfg.config.yellowstone.get_mut("solana:localnet").unwrap().max_stream_slots = 1;
+    let other_parser = Parser::new(other.cfg.clone()).unwrap();
+    other_parser.start().await.unwrap();
+    let other_connection = other.connection().await;
+    let mut manifest = other.manifest(&other_connection, 102);
+    manifest.parent_accounts[0].lamports += 1;
+    other.save_manifest(&manifest);
+    other.send_block(&other_connection, 102, true).await;
+    let _other_next = other.connection().await;
+    other_parser.close().await;
+    let segment = format!("{}-2", other_connection.session);
+    let other_archive = other.directory.0.join("state/yellowstone/solana-localnet.archives").join(&segment);
+    let archive = archive_root.join(&segment);
+    std::fs::rename(other_archive, &archive).unwrap();
+    let receipt: Value = serde_json::from_slice(&std::fs::read(archive.join("OWNER_SEGMENT.json")).unwrap()).unwrap();
+    let checksum = receipt["checksum"].as_str().unwrap();
+    pins.insert(102, format!("{segment}/{checksum}/102/{}", blockhash(102)));
     let (url, http) = api(&parser).await;
     let root = format!("{url}/internal/chains/solana:localnet");
     let pair_url = |first, second| format!("{root}/history-native-bank-pair/{}/{}", pins[&first], pins[&second]);

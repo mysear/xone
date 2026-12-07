@@ -3,7 +3,7 @@ use crate::{
     bank_manifest::{AdmittedCatalog, BankManifest},
     owner_scope::NativeManifestRef,
     stream::{
-        account_fingerprint, project_yellowstone, AccountUpdate, Admission, BankId, CapturedFrame, CommittedBank,
+        account_fingerprint, bank_account_state, project_yellowstone, Admission, BankAccountState, BankId, CapturedFrame, CommittedBank,
         FrameWal, FrameWalLimits, ProjectedEvent, SkippedRangeProof, SourceSession,
         StreamAssembler, StreamLimits, WalCursor,
     },
@@ -16,7 +16,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 use xone_config::{Chain, ConfigSnapshot, YellowstoneConfig};
 use xone_domain::{err, Result};
@@ -75,7 +74,7 @@ struct PendingBank {
     retained_bytes: usize,
     timestamp_ms: u64,
     pool_ids: Vec<String>,
-    parent_state: Option<[u8; 32]>,
+    parent_state: Option<BankAccountState>,
 }
 #[derive(Serialize)]
 struct ReplayedBank {
@@ -233,8 +232,8 @@ struct Replay<'a> {
 struct SelectedBank {
     catalog_identity: String,
     evidence: ArchivedBankEvidence,
-    parent_state: [u8; 32],
-    state: [u8; 32],
+    parent_state: BankAccountState,
+    state: BankAccountState,
 }
 
 struct SegmentAudit {
@@ -282,28 +281,11 @@ fn check_bank_continuity(
     Ok(())
 }
 
-fn bank_state_fingerprint(
-    accounts: &BTreeMap<crate::stream::Pubkey, Arc<AccountUpdate>>,
-    cancelled: &impl Fn() -> bool,
-) -> Result<[u8; 32]> {
-    let mut digest = Sha256::new();
-    digest.update(b"xone/solana/bank-account-state-v1\0");
-    digest.update((accounts.len() as u64).to_be_bytes());
-    for (key, account) in accounts {
-        if cancelled() {
-            return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
-        }
-        // The Bank, write version and notifier transaction belong to the
-        // source session. Compare the account state bytes across providers.
-        digest.update(key);
-        digest.update(account.owner);
-        digest.update(account.lamports.to_be_bytes());
-        digest.update([u8::from(account.executable)]);
-        digest.update(account.rent_epoch.to_be_bytes());
-        digest.update((account.data.len() as u64).to_be_bytes());
-        digest.update(&account.data);
+fn check_archive_deadline(cancelled: &impl Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
     }
-    Ok(digest.finalize().into())
+    Ok(())
 }
 
 fn archived_chain(catalog: &AdmittedCatalog, boot: &Chain, pool_ids: &[String]) -> Result<Chain> {
@@ -403,8 +385,7 @@ impl Replay<'_> {
                     pin,
                     SelectedBank {
                         catalog_identity: catalog_identity.clone(),
-                        parent_state: proof.parent_state.ok_or_else(|| err("WAL_NATIVE_MANIFEST_REQUIRED"))?,
-                        state: bank_state_fingerprint(&bank.accounts, cancelled)?,
+                        state: bank_account_state(&bank.accounts, || check_archive_deadline(cancelled))?,
                         evidence: materialize_bank(
                             &chain,
                             &bank,
@@ -413,6 +394,7 @@ impl Replay<'_> {
                             self.limits,
                             cancelled,
                         )?,
+                        parent_state: proof.parent_state.ok_or_else(|| err("WAL_NATIVE_MANIFEST_REQUIRED"))?,
                     },
                 );
             }
@@ -490,7 +472,9 @@ impl Replay<'_> {
         }
         let parent_state = self.target_banks.iter().any(|(slot, hash)| {
             *slot == bank.slot && *hash == reference.blockhash
-        }).then(|| bank_state_fingerprint(&proof.parent.accounts, cancelled)).transpose()?;
+        }).then(|| {
+            bank_account_state(&proof.parent.accounts, || check_archive_deadline(cancelled))
+        }).transpose()?;
         if self.assembler.is_none() {
             let mut assembler = StreamAssembler::new(self.limits)?;
             assembler.anchor_accounts(

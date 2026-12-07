@@ -62,6 +62,8 @@ pub struct StreamEvidence {
     pub(crate) manifest_pool_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) intermediate_manifests: Vec<crate::owner_scope::NativeManifestRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bank_account_state: Option<BankAccountState>,
     pub catalog_revision: u64,
     pub catalog_identity: String,
 }
@@ -484,15 +486,18 @@ impl Parser {
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            let last = store.previous().filter(|r| {
-                now_ms().saturating_sub(r.block.timestamp_ms)
+            let last = store.persisted_snapshot()?.filter(|snapshot| {
+                now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
                     <= self.config.config.startup.max_baseline_age_ms
+                    && serde_json::from_str::<StreamEvidence>(&snapshot.source)
+                        .is_ok_and(|evidence| evidence.bank_account_state.is_some())
             });
             if let Some(last) = last {
+                let block = &last.reference.block;
                 let proof = store.recover_committed_wal()?;
                 if cfg.has_source(&proof.source_id)
-                    && proof.bank.slot == last.block.number_or_slot
-                    && proof.blockhash == last.block.hash
+                    && proof.bank.slot == block.number_or_slot
+                    && proof.blockhash == block.hash
                     && !store.archive_handoffs()?
                         .contains_key(&crate::wal_segments::owner_segment_name(&proof))
                 {
@@ -568,7 +573,7 @@ impl Parser {
             let mut published_in_session = false;
             let mut archived_catalog_bytes = None;
             let mut replay_sufficient = false;
-            let mut replay_parent = None;
+            let mut initial_parent = None;
             let mut finalized_block_deadline = None;
             let bank_progress_window = Duration::from_millis(cfg.idle_timeout_ms.max(cfg.connect_timeout_ms));
             let mut bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
@@ -699,16 +704,22 @@ impl Parser {
                         }
                         require_fresh(self, proof.manifest.timestamp_ms)?;
                         if assembler.is_none() {
-                            if let Some(from) = from {
-                                let previous = self.stores[&chain.key]
-                                    .lock()
-                                    .map_err(|_| err("STATE_LOCK_POISONED"))?
-                                    .previous();
-                                if !replay_extends(previous.as_ref(), from, Some(&proof.parent.anchor)) {
-                                    return Err(err("STREAM_REPLAY_PARENT_UNPROVEN"));
-                                }
-                                replay_parent = Some(proof.parent.anchor.clone());
-                            }
+                            let parent_state = bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?;
+                            let previous = self.stores[&chain.key]
+                                .lock()
+                                .map_err(|_| err("STATE_LOCK_POISONED"))?
+                                .persisted_snapshot()?;
+                            let previous_evidence = previous.as_ref().and_then(|snapshot| {
+                                serde_json::from_str::<StreamEvidence>(&snapshot.source).ok()
+                            });
+                            check_parent_state(
+                                previous.as_ref().map(|snapshot| &snapshot.reference),
+                                previous_evidence.as_ref().and_then(|evidence| evidence.bank_account_state.as_ref()),
+                                from,
+                                &proof.parent.anchor,
+                                &parent_state,
+                            )?;
+                            initial_parent = Some((proof.parent.anchor.clone(), parent_state));
                             let mut a = StreamAssembler::new(limits)?;
                             a.anchor_accounts(
                                 proof.parent.clone(),
@@ -807,6 +818,9 @@ impl Parser {
                         manifest_bytes:proof.source_bytes as u64,
                         manifest_pool_ids: proof.pool_ids.clone(),
                         intermediate_manifests: std::mem::take(&mut intermediate_manifests),
+                        bank_account_state: Some(bank_account_state(
+                            &material.bank.accounts, || check_account_state_stop(stop),
+                        )?),
                         catalog_revision: catalog.revision,
                         catalog_identity: identity.clone(),
                     };
@@ -844,8 +858,14 @@ impl Parser {
                         }) {
                             return Err(err("STREAM_FINALIZED_BANK_REGRESSION"));
                         }
-                        if let Some(previous) = store.persisted_snapshot()? {
-                            if let Ok(old) = serde_json::from_str::<StreamEvidence>(&previous.source) {
+                        let durable = store.persisted_snapshot()?;
+                        let durable_evidence = durable.as_ref().and_then(|previous| {
+                            serde_json::from_str::<StreamEvidence>(&previous.source).ok()
+                        });
+                        let durable_account_state = durable_evidence.as_ref()
+                            .and_then(|old| old.bank_account_state.as_ref());
+                        if let Some(previous) = &durable {
+                            if let Some(old) = &durable_evidence {
                                 if catalog.revision < old.catalog_revision
                                     || (catalog.revision == old.catalog_revision
                                         && identity != old.catalog_identity)
@@ -853,16 +873,25 @@ impl Parser {
                                     return Err(err("STREAM_CATALOG_REVISION_REGRESSION"));
                                 }
                             }
-                            snapshot.history_gaps = previous.history_gaps;
+                            if previous.reference.block == snapshot.reference.block
+                                && durable_account_state.zip(evidence.bank_account_state.as_ref())
+                                    .is_some_and(|(old, new)| old.scope_sha256 == new.scope_sha256 && old.state_sha256 != new.state_sha256)
+                            {
+                                return Err(err("STREAM_FINALIZED_BANK_STATE_CONFLICT"));
+                            }
+                            snapshot.history_gaps.clone_from(&previous.history_gaps);
                         }
                         if !published_in_session {
-                            if let Some(from) = from {
+                            let (parent, parent_state) = initial_parent.as_ref()
+                                .ok_or_else(|| err("STREAM_ANCHOR"))?;
+                            check_parent_state(
+                                durable.as_ref().map(|snapshot| &snapshot.reference),
+                                durable_account_state, from, parent, parent_state,
+                            )?;
+                            if from.is_some() {
                                 // The assembler proved every link from the initial
                                 // replay anchor, including complete intermediate
                                 // banks that could not reopen quotes by themselves.
-                                if !replay_extends(previous.as_ref(), from, replay_parent.as_ref()) {
-                                    return Err(err("STREAM_REPLAY_PARENT_UNPROVEN"));
-                                }
                                 replay_sufficient = true;
                             } else if let Some(old) = previous {
                                 let from = old.block.number_or_slot.saturating_add(1);
@@ -1090,7 +1119,9 @@ fn failover_eligible(code: &str) -> bool {
                 | "STREAM_REPLAY_WINDOW_INSUFFICIENT"
                 | "STREAM_REPLAY_PARENT_UNPROVEN"
                 | "STREAM_FINALIZED_PARENT_CONFLICT"
+                | "STREAM_FINALIZED_PARENT_STATE_CONFLICT"
                 | "STREAM_FINALIZED_BANK_REGRESSION"
+                | "STREAM_FINALIZED_BANK_STATE_CONFLICT"
         )
 }
 
@@ -1107,12 +1138,36 @@ fn stream_bank_deadline(
     }
 }
 
-fn replay_extends(previous: Option<&SnapshotRef>, from: u64, parent: Option<&BankAnchor>) -> bool {
-    previous.zip(parent).is_some_and(|(old, parent)| {
-        old.block.number_or_slot.checked_add(1) == Some(from)
-            && parent.bank.slot == old.block.number_or_slot
-            && parent.blockhash == old.block.hash
-    })
+fn check_parent_state(
+    previous: Option<&SnapshotRef>,
+    previous_state: Option<&BankAccountState>,
+    replay_from: Option<u64>,
+    parent: &BankAnchor,
+    parent_state: &BankAccountState,
+) -> Result<()> {
+    let same_bank = previous.is_some_and(|old| {
+        parent.bank.slot == old.block.number_or_slot && parent.blockhash == old.block.hash
+    });
+    if let Some(from) = replay_from {
+        if !same_bank || parent.bank.slot.checked_add(1) != Some(from) {
+            return Err(err("STREAM_REPLAY_PARENT_UNPROVEN"));
+        }
+    }
+    if let Some(old) = previous_state.filter(|old| same_bank && old.scope_sha256 == parent_state.scope_sha256) {
+        if old.state_sha256 != parent_state.state_sha256 {
+            return Err(err("STREAM_FINALIZED_PARENT_STATE_CONFLICT"));
+        }
+    } else if replay_from.is_some() {
+        return Err(err("STREAM_REPLAY_PARENT_STATE_UNPROVEN"));
+    }
+    Ok(())
+}
+
+fn check_account_state_stop(stop: &tokio::sync::watch::Receiver<bool>) -> Result<()> {
+    if *stop.borrow() {
+        return Err(err("STREAM_ACCOUNT_STATE_CANCELLED"));
+    }
+    Ok(())
 }
 
 fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {

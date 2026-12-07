@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana owner 提交绑定完整账户范围和状态摘要。重连回放同时核对父槽、块哈希和父账户内容；缺少旧摘要或范围变化时重新获取当前基线。即使采用 HEAD_FIRST，同一父 Bank 和同一范围的内容冲突仍会被拒绝。摘要忽略来源专属的 Bank ID 和写入版本，离线父子 Bank 校验复用同一算法。 [在线接续](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [状态摘要](chain-parser-rust/crates/solana-ingest/src/stream.rs)
+
 - ExactOut 可将整单复算后超过付款上限的拆单用作整数分片搜索起点。独立池网格和顺序复算共用原有评估上限。每个调整方案重新核对目标到账和原付款上限，通过后才参与排名。报价策略更新为 `/122`。 [分配求解](dex-router/crates/optimizer/src/exact_out.rs) · [共享池回归用例](dex-router/crates/optimizer/tests/exact_out.rs)
 
 - Solana 封存与离线回放复核完整 WAL 内每个会话的来源、代次及帧序号，包括未提交尾部和仅含原始帧的段。退役来源仍可依据封存凭证复验。旧段清单损坏时保留该段并继续计费，剩余配额充足时仍可轮换新段。 [封存检查](chain-parser-rust/crates/solana-ingest/src/wal_segments.rs) · [历史复验](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs)

@@ -579,6 +579,13 @@ budgets select a current-bank HEAD_FIRST baseline. There is no cross-session
 write_version comparison. Initial and reconnect history gaps remain explicit and
 never gate current scope readiness.
 
+Yellowstone transport replay checks the first manifest's parent slot, block
+hash and complete account state against the last committed owner receipt. Its
+state digest omits source-local write versions and Bank IDs. An older receipt
+without the digest, or a changed account scope, requires a HEAD_FIRST baseline.
+A manifest claiming the same parent Bank and account scope with different
+account contents is rejected even during HEAD_FIRST.
+
 ## WAL checkpoint and whole-segment retention
 
 Only `Store::committed_wal` can mint the normal committed capability from the

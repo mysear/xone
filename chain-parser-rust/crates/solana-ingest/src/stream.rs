@@ -161,6 +161,44 @@ pub fn account_fingerprint(account: &AccountUpdate) -> [u8; 32] {
     };
     h.finalize().into()
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BankAccountState {
+    pub(crate) scope_sha256: String,
+    pub(crate) state_sha256: String,
+}
+
+/// Account contents are comparable across providers for the same Bank even
+/// though write versions, Bank IDs and notifier transactions are source-local.
+pub(crate) fn bank_account_state(
+    accounts: &BTreeMap<Pubkey, Arc<AccountUpdate>>,
+    check: impl Fn() -> Result<()>,
+) -> Result<BankAccountState> {
+    let count = (accounts.len() as u64).to_be_bytes();
+    let mut scope = Sha256::new();
+    scope.update(b"xone/solana/bank-account-scope-v1\0");
+    scope.update(count);
+    let mut state = Sha256::new();
+    state.update(b"xone/solana/bank-account-state-v1\0");
+    state.update(count);
+    for (key, account) in accounts {
+        check()?;
+        scope.update(key);
+        state.update(key);
+        state.update(account.owner);
+        state.update(account.lamports.to_be_bytes());
+        state.update([u8::from(account.executable)]);
+        state.update(account.rent_epoch.to_be_bytes());
+        state.update((account.data.len() as u64).to_be_bytes());
+        state.update(&account.data);
+    }
+    Ok(BankAccountState {
+        scope_sha256: hex::encode(scope.finalize()),
+        state_sha256: hex::encode(state.finalize()),
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountCompletion {
     /// A trusted adapter's independently verified versioned bank manifest. The
