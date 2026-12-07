@@ -97,7 +97,17 @@ def main():
         assert bank['complete'] and bank['frozen']
         path = root/'manifests'/f"real-bank-{bank['slot']}-{bank['bank_id']}.json"
         m = json.loads(path.read_text())
-        assert m['version'] == 2 and m['expected_account_updates'] == expected_updates
+        assert m['version'] == 3 and m['expected_account_updates'] == expected_updates
+        blockhash = bank['blockhash'].encode()
+        transaction_digest = hashlib.sha256(b'xone/solana/frozen-bank-transactions-v1\0')
+        for value in (bank['slot'], bank['bank_id'], len(blockhash)):
+            transaction_digest.update(value.to_bytes(8, 'big'))
+        transaction_digest.update(blockhash)
+        transaction_digest.update((0).to_bytes(8, 'big'))
+        assert m['native_transactions'] == {
+            'transaction_count': 0,
+            'ordered_signatures_sha256': transaction_digest.hexdigest(),
+        }
         assert len(m['native_writes']) == expected_updates
         for key in ['slot', 'bank_id', 'blockhash']:
             assert m['bank'][key] == bank[key]

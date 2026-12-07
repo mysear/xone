@@ -92,6 +92,84 @@ fn frozen(o: &mut Observer, slot: u64) -> Vec<BankManifest> {
     .unwrap()
 }
 #[test]
+fn native_transactions_bind_order_fork_and_frozen_count() {
+    let dir = Temp::new();
+    let mut source = observer(&dir.0);
+    let freeze = |source: &mut Observer, slot, count| {
+        source
+            .frozen_with_transactions(
+                NativeIdentity {
+                    slot,
+                    bank_id: slot,
+                    blockhash: key(slot as u8),
+                    state_hash: key(90),
+                    parent_bank_id: (slot > 10).then_some(slot - 1),
+                    timestamp_ms: 1000 + slot,
+                },
+                count,
+                |id| {
+                    Ok(FrozenAccount {
+                        pubkey: id.into(),
+                        owner: key(2),
+                        lamports: 1,
+                        executable: false,
+                        rent_epoch: 0,
+                        data_base64: "AA==".into(),
+                    })
+                },
+            )
+            .unwrap()
+    };
+    source.observe(write(10)).unwrap();
+    freeze(&mut source, 10, 0);
+    source
+        .observe_transactions(11, 99, [(0, [5; 64].as_slice())])
+        .unwrap();
+    source
+        .observe_transactions(11, 11, [(1, [6; 64].as_slice())])
+        .unwrap();
+    assert!(
+        freeze(&mut source, 11, 2).is_empty(),
+        "the other fork cannot complete this Bank's indices"
+    );
+    source.drop_bank(99);
+
+    source
+        .observe_transactions(12, 12, [(1, [8; 64].as_slice())])
+        .unwrap();
+    source
+        .observe_transactions(12, 12, [(0, [7; 64].as_slice())])
+        .unwrap();
+    let manifests = freeze(&mut source, 12, 2);
+    let manifest = manifests
+        .iter()
+        .find(|manifest| manifest.bank.slot == 12)
+        .unwrap();
+    assert_eq!(manifest.version, 3);
+    let expected = NativeTransactionWitness {
+        transaction_count: 2,
+        ordered_signatures_sha256: ordered_transaction_digest(
+            12,
+            12,
+            &key(12),
+            2,
+            [[7; 64], [8; 64]],
+        ),
+    };
+    assert_eq!(manifest.native_transactions.as_ref(), Some(&expected));
+    assert_ne!(
+        expected.ordered_signatures_sha256,
+        ordered_transaction_digest(12, 12, &key(12), 2, [[8; 64], [7; 64]]),
+    );
+    request(&dir.0, "second");
+    let replay = freeze(&mut source, 13, 0);
+    assert!(replay.iter().any(|manifest| manifest.bank.slot == 12
+        && manifest.session_id == "second"
+        && manifest.native_transactions.as_ref() == Some(&expected)));
+    assert!(!replay.iter().any(|manifest| manifest.bank.slot == 11));
+}
+
+#[test]
 fn frozen_native_bank_can_be_rematerialized_for_a_new_receipt_session() {
     let dir = Temp::new();
     let mut o = observer(&dir.0);

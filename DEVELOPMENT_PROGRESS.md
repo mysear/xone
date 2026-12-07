@@ -8055,7 +8055,11 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
-- Solana 完整 Yellowstone 区块携带 Entry 时，按 Entry 索引核对累计起点和交易数，要求连续覆盖区块交易数，并校验 Entry 哈希宽度。允许传输乱序和零交易 tick，原始条目顺序仍用于 WAL 重放。补充区间重叠、越界、漏报、重复索引和哈希错误回归。独立 Bank 的交易序列见证仍待补齐，功能测试待统一执行。 [Entry 校验](chain-parser-rust/crates/solana-ingest/src/stream.rs)
+- Solana 原生 Bank 清单 v3 从 Agave 的已提交交易批次收集主签名和索引，并用冻结 Bank 的交易数核对完整性。摘要绑定 slot、BankId 和区块哈希。普通提交及封存重放在发布状态前核对交易数量与顺序。v1/v2 清单仍沿用账户校验。补充有序签名替换、乱序和已见证空块回归，原生验收入口可用 finalized RPC 的有序签名复算摘要。Agave 固定源码哈希和补丁应用检查通过，Rust 编译器在本机动态加载阶段停滞，编译待复验。功能测试待统一执行。 [原生采集](chain-parser-rust/crates/bank-source/src/lib.rs) · [清单校验](chain-parser-rust/crates/solana-ingest/src/bank_manifest.rs)
+
+- Go 在完整原生回执窗口内检查固定部署 V2 池的静默储备。Ethereum Uniswap V2、BSC Pancake V2、Arbitrum Sushi V2、Base Aerodrome V2 和 OP Mainnet Velodrome V2 在实际解码范围内且整个窗口没有该池的 Sync 时，子块储备必须与父块一致。普通追块和暂存使用实际选中的目录配置。旧修复及完整 V2 的时间戳、累计值继续沿用原规则。补充跨块 Sync、其他池 Sync、停用 Sushi journal 及 OP Stack 手续费独立变化回归，功能测试待统一执行。 [V2 连续性](chain-parser-go/internal/chain/evm/v2_complete_receipts.go)
+
+- Solana 完整 Yellowstone 区块携带 Entry 时，按 Entry 索引核对累计起点和交易数，要求连续覆盖区块交易数，并校验 Entry 哈希宽度。允许传输乱序和零交易 tick，原始条目顺序仍用于 WAL 重放。补充区间重叠、越界、漏报、重复索引和哈希错误回归，功能测试待统一执行。 [Entry 校验](chain-parser-rust/crates/solana-ingest/src/stream.rs)
 
 - Solana 历史 RPC 分页、归档物化和更换来源后的恢复用原生消息字节校验 Legacy、v0、v1 的全部签名。原有有序主签名见证继续约束交易集合，归档格式保持兼容。历史和 Yellowstone 共用验签，v1 编码前核对原生尺寸限制。补充原始主网区块三种消息正文篡改和超宽指令的回归，功能测试待统一执行。 [历史消息还原](chain-parser-rust/crates/solana-ingest/src/history_transaction.rs) · [共享验签](chain-parser-rust/crates/solana-ingest/src/transaction_signatures.rs)
 

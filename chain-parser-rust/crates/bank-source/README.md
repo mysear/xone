@@ -10,21 +10,30 @@ bank-aware account/status callbacks, but no complete frozen-Bank scope read.
 This crate therefore does NOT promote a provider's block counts, Completed,
 Rooted alone, getBlock or getMultipleAccounts context into a scope manifest.
 
-The supplied exact-version native patch installs three public open-source paths:
+The supplied exact-version native patch installs these authority paths:
 
 1. Native ledger initialization provides the actual GenesisConfig hash.
 2. AccountsUpdateNotifierImpl passes every native account callback synchronously
    before transport delivery. The observer keeps bounded per-bank write versions.
-3. Bank::freeze releases its commit-excluding write lock, then exports scope
+3. The native transaction status sender passes committed primary signatures
+   with their PoH or replay indices before sending to the status service.
+4. Bank::freeze releases its commit-excluding write lock, then exports scope
    bytes through the immutable Bank::get_account, native bank_id, PoH blockhash,
    state hash and actual parent Bank. Missing callbacks/current-byte conflicts,
    wrong genesis, resource exhaustion and unknown parents refuse export.
+   The native transaction indices must cover the frozen Bank's executed
+   transaction count. An incomplete Bank can seed account state without
+   certifying its transactions.
 
 The normal Parser writes bounded expiring `.request` session/scope records.
 The observer derives the requested public account keys from these records,
 reads the real frozen Bank and writes normal independent manifests atomically.
 The Parser still independently verifies its admitted dependency set, exact
 source/session/bank ancestry, final versions and finalized stream barrier.
+Version 3 also binds the ordered transaction signatures to the Bank's slot,
+ID and blockhash. The Parser verifies that commitment before online commit
+and when rebuilding a sealed segment. Formats 1 and 2 carry the older account
+proofs and provide no independent ordered transaction commitment.
 
 The first complete native frozen scope seeds parent state. For an unobserved account, zero in
 that parent snapshot is an anchor-state token rather than a claim about a
@@ -54,6 +63,10 @@ SourceConfig has `chain_key`, `genesis_hash`, `source_id`, `catalog_file`,
 `manifest_directory`, `max_bytes`, `max_updates`, `max_banks` (>=2), and
 `max_sessions`. Its paths must be shared with the normal Parser on the self-hosted
 node. Its source_id/genesis must match the configured Geyser chain exactly.
+Size `max_updates` and the Parser transaction budget for full Bank transaction
+counts as well as selected account writes. The patched validator's transaction
+status sender must be enabled for transaction-bearing Banks, as it is when its
+Geyser transaction notifications are enabled.
 
 This hook is synchronous and bounded. Select a small admitted scope; no node
 throughput claim follows from the controlled tests. The first parent seed and a

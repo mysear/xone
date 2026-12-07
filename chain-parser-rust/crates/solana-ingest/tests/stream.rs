@@ -79,6 +79,7 @@ fn seal(slot: u64, version: u64, count: u64) -> AccountCompletion {
         parent: parent(slot - 1),
         blockhash: format!("hash-{slot}"),
         expected_account_updates: count,
+        native_transactions: None,
         final_versions: BTreeMap::from([(
             [1; 32],
             ExpectedAccountVersion::of(&account(slot, version, version as u8)),
@@ -155,6 +156,72 @@ fn out_of_order_versions_counts_and_explicit_barrier_commit() {
     assert!(a.ready());
     assert_eq!(a.tip(), Some(&bank(11)));
 }
+#[test]
+fn native_transaction_witness_rejects_count_and_order_conflicts() {
+    use xone_bank_source::{ordered_transaction_digest, NativeTransactionWitness};
+
+    let first = tx(11);
+    let mut second = first.clone();
+    second.index = 1;
+    second.signature = [42; 64];
+    let ordered = [first.signature, second.signature];
+    for (count, signatures, expected) in [
+        (2, ordered, None),
+        (1, ordered, Some("STREAM_NATIVE_TRANSACTION_COUNT")),
+        (
+            2,
+            [ordered[1], ordered[0]],
+            Some("STREAM_NATIVE_TRANSACTION_DIGEST"),
+        ),
+    ] {
+        let mut assembler = fresh();
+        let mut metadata = meta(11);
+        metadata.executed_transaction_count = 2;
+        let mut completion = seal(11, 1, 1);
+        let AccountCompletion::VersionedBankManifest {
+            native_transactions,
+            ..
+        } = &mut completion
+        else {
+            panic!("expected independent account proof");
+        };
+        *native_transactions = Some(NativeTransactionWitness {
+            transaction_count: count,
+            ordered_signatures_sha256: ordered_transaction_digest(
+                metadata.bank.slot,
+                metadata.bank.bank_id,
+                &metadata.blockhash,
+                count,
+                signatures,
+            ),
+        });
+        for (index, event) in [
+            YellowstoneEvent::AccountsComplete(completion),
+            YellowstoneEvent::Account(account(11, 1, 1)),
+            YellowstoneEvent::Metadata(metadata),
+            YellowstoneEvent::Transaction(second.clone()),
+            YellowstoneEvent::Transaction(first.clone()),
+            YellowstoneEvent::Slot(SlotUpdate {
+                bank: bank(11),
+                parent_slot: Some(10),
+                status: SlotStatus::Finalized,
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            send(&mut assembler, index as u64 + 1, event).unwrap();
+        }
+        match expected {
+            Some(reason) => assert_eq!(assembler.commit_next().unwrap_err().0, reason),
+            None => assert_eq!(
+                assembler.commit_next().unwrap().unwrap().transactions.len(),
+                2
+            ),
+        }
+    }
+}
+
 #[test]
 fn transactions_and_metadata_never_prove_accounts_complete() {
     let mut a = fresh();

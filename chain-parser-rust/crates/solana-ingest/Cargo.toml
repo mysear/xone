@@ -6,6 +6,7 @@ rust-version.workspace = true
 [dependencies]
 xone-domain = { path = "../domain" }
 xone-config = { path = "../config" }
+xone-bank-source = { path = "../bank-source" }
 xone-observability = { path = "../observability" }
 hex.workspace = true
 httpdate = "1"
@@ -37,7 +38,6 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["all
 [dev-dependencies]
 flate2 = "1"
 ring = "0.17"
-xone-bank-source = {path="../bank-source"}
 
 [features]
 external-authority-tests = []

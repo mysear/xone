@@ -10,6 +10,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
+use xone_bank_source::NativeTransactionWitness;
 use xone_config::{Chain, PoolConfig, YellowstoneConfig};
 use xone_domain::{err, Result};
 
@@ -178,6 +179,8 @@ pub struct BankManifest {
     pub skipped_slots: Vec<u64>,
     #[serde(default)]
     pub native_writes: Vec<ManifestAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_transactions: Option<NativeTransactionWitness>,
 }
 pub struct VerifiedManifest {
     pub retained_bytes: usize,
@@ -200,7 +203,7 @@ impl BankManifest {
         bank: &BankId,
     ) -> Result<VerifiedManifest> {
         let (m, source_bytes): (Self, _) = read_bounded_with_len(path, config.max_manifest_bytes)?;
-        if !matches!(m.version, 1 | 2)
+        if !matches!(m.version, 1..=3)
             || m.chain_key != chain.key
             || m.genesis_hash != chain.genesis_hash
             || m.source_id != source.source_id
@@ -217,11 +220,16 @@ impl BankManifest {
         {
             return Err(err("BANK_MANIFEST_IDENTITY"));
         }
+        match (m.version, &m.native_transactions) {
+            (3, Some(witness)) if witness.valid(config.max_stream_updates) => {}
+            (1 | 2, None) => {}
+            _ => return Err(err("BANK_NATIVE_TRANSACTION_SCHEMA")),
+        }
         let requested = rpc::required_scope(chain)?
             .iter()
             .map(|id| key(id))
             .collect::<Result<BTreeSet<_>>>()?;
-        // V2 names every native write, so its count can be projected exactly.
+        // V2 and V3 name every native write, so its count can be projected exactly.
         // V1 only certifies one aggregate count: retain its explicitly declared
         // complete scope rather than inventing a per-key count. Neither version
         // requires accounts for unrequested catalog pools.
@@ -244,7 +252,7 @@ impl BankManifest {
         let mut accounts = BTreeMap::new();
         let mut finals = BTreeMap::new();
         for row in &m.parent_accounts {
-            if m.version == 2 && !scope.contains(&key(&row.pubkey)?) {
+            if m.version >= 2 && !scope.contains(&key(&row.pubkey)?) {
                 continue;
             }
             let a = row.account()?;
@@ -254,7 +262,7 @@ impl BankManifest {
             }
         }
         for row in &m.final_versions {
-            if m.version == 2 && !scope.contains(&key(&row.pubkey)?) {
+            if m.version >= 2 && !scope.contains(&key(&row.pubkey)?) {
                 continue;
             }
             let bytes = (0..row.account_sha256.len())
@@ -292,7 +300,7 @@ impl BankManifest {
                 .collect(),
         };
         let mut native_writes = Vec::new();
-        if m.version == 2 {
+        if m.version >= 2 {
             if m.native_writes.len() > config.max_stream_updates
                 || m.native_writes.len() as u64 != m.expected_account_updates
             {
@@ -337,12 +345,13 @@ impl BankManifest {
                 blockhash: m.parent.blockhash.clone(),
             },
             blockhash: m.bank.blockhash.clone(),
-            expected_account_updates: if m.version == 2 {
+            expected_account_updates: if m.version >= 2 {
                 native_writes.len() as u64
             } else {
                 m.expected_account_updates
             },
             final_versions: finals,
+            native_transactions: m.native_transactions.clone(),
         };
         let retained_bytes = serde_json::to_vec(&m)
             .map_err(|_| err("BANK_AUTHORITY_SCHEMA"))?

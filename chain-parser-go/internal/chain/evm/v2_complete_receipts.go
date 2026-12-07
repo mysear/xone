@@ -13,35 +13,87 @@ import (
 
 type pairReserves [2]*big.Int
 
-// VerifyNativeV2QuietTransition checks consecutive observations after the
-// native reader has decoded the complete child receipt set. Only Pair._update
-// writes persisted reserves and accumulators, and every _update emits Sync.
+// VerifyNativeV2QuietTransition preserves the complete Pair check for repair
+// records predating the complete native fact projection.
 func VerifyNativeV2QuietTransition(chain config.Chain, parent, child []domain.Pool, facts domain.FactBlock) error {
 	if chain.BlockIntegrity != ChainNativeCommitmentsV2 {
 		return nil
 	}
+	return verifyV2QuietTransitions(parent, child, []domain.FactBlock{facts}, completeV2Pool)
+}
+
+func completeV2Pool(pool *domain.Pool) bool {
+	return pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil
+}
+
+func verifyNativeV2Window(chain config.Chain, parent, child []domain.Pool, blocks []domain.FactBlock) error {
+	decoder := baseSwapDecoderVersion(chain)
+	opDeployment, opPinned := chain.OPStackV2ProofDeployment()
+	pinned := make(map[string]config.PoolConfig)
+	for _, pool := range chain.Pools {
+		if pool.Protocol == domain.V2CompleteProtocol || !pairLiquidityPool(chain.Key, pool, decoder) {
+			continue
+		}
+		if opPinned && opDeployment.MatchesPool(pool) {
+			pinned[strings.ToLower(pool.ID)] = pool
+		} else if _, err := nativeV2ProofDeployment(chain, pool); err == nil {
+			pinned[strings.ToLower(pool.ID)] = pool
+		}
+	}
+	return verifyV2QuietTransitions(parent, child, blocks, func(pool *domain.Pool) bool {
+		if completeV2Pool(pool) {
+			return true
+		}
+		configured, ok := pinned[pool.PoolID]
+		if !ok || pool.ChainKey != chain.Key || pool.Protocol != configured.Protocol ||
+			pool.Token0 != configured.Token0 || pool.Token1 != configured.Token1 {
+			return false
+		}
+		if v := configured.Stable; v != nil && opPinned && opDeployment.MatchesPool(configured) {
+			state := pool.Stable
+			return state != nil && state.Factory == v.ExpectedFactory && state.FactoryCodeSHA256 == v.ExpectedFactoryCodeSHA256 &&
+				state.Implementation == v.ExpectedImplementation && state.ImplementationCodeSHA256 == v.ExpectedImplementationCodeSHA256 &&
+				state.CodeSHA256 == v.ExpectedCodeSHA256
+		}
+		return configured.V2 != nil && pool.V2 != nil && pool.V2.Factory == configured.V2.ExpectedFactory &&
+			pool.V2.CodeSHA256 == configured.V2.ExpectedCodeSHA256
+	})
+}
+
+// The native reader already reconciles the last Sync with the child. A Pair
+// whose entire window has no Sync retains its parent's stored reserves.
+func verifyV2QuietTransitions(parent, child []domain.Pool, blocks []domain.FactBlock, inScope func(*domain.Pool) bool) error {
 	previous := make(map[string]*domain.Pool)
 	for i := range parent {
 		pool := &parent[i]
-		if pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil {
+		if inScope(pool) {
 			previous[pool.PoolID] = pool
 		}
 	}
 	if len(previous) == 0 {
 		return nil
 	}
-	for _, event := range facts.Liquidity {
-		if event.Kind == "SYNC" {
-			delete(previous, event.PoolID)
+	for _, block := range blocks {
+		for _, event := range block.Liquidity {
+			if event.Kind == "SYNC" {
+				delete(previous, event.PoolID)
+			}
 		}
 	}
-	for _, pool := range child {
+	for i := range child {
+		pool := &child[i]
 		prior := previous[pool.PoolID]
-		if prior == nil || pool.Protocol != domain.V2CompleteProtocol || pool.V2 == nil || pool.V2.Swap == nil {
+		if prior == nil || prior.Protocol != pool.Protocol || !inScope(pool) {
 			continue
 		}
 		if prior.Reserve0 != pool.Reserve0 || prior.Reserve1 != pool.Reserve1 {
-			return errors.New("V2_COMPLETE_RESERVES_CHANGED_WITHOUT_SYNC")
+			if completeV2Pool(pool) {
+				return errors.New("V2_COMPLETE_RESERVES_CHANGED_WITHOUT_SYNC")
+			}
+			return errors.New("V2_NATIVE_RESERVES_CHANGED_WITHOUT_SYNC")
+		}
+		if !completeV2Pool(pool) {
+			continue
 		}
 		// Raw ERC-20 balances and the bank reference can advance independently.
 		before, after := prior.V2.Swap, pool.V2.Swap

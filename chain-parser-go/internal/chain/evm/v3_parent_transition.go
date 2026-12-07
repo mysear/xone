@@ -25,8 +25,8 @@ func VerifyNativePoolTransitions(chain config.Chain, parent, child []domain.Pool
 	decoder := SwapJournalDecoder(chain, child)
 	if chain.Key == "evm:43114" {
 		decoder = AvalancheSettlementSwapDecoder(chain)
-	} else if len(blocks) == 1 {
-		if err := VerifyNativeV2QuietTransition(chain, parent, child, blocks[0]); err != nil {
+	} else {
+		if err := verifyNativeV2Window(chain, parent, child, blocks); err != nil {
 			return err
 		}
 	}

@@ -48,6 +48,110 @@ func TestNativeV2QuietTransitionBindsPersistedStatePerPair(t *testing.T) {
 	}
 }
 
+func TestNativeV2WindowBindsQuietPinnedReservePools(t *testing.T) {
+	tests := []struct {
+		chain, protocol, factory, codeHash string
+		fee, denominator                   uint64
+	}{
+		{"evm:1", "uniswap-v2", config.EthereumUniswapV2Factory, domain.V2CompletePairCodeSHA256, 3, 1000},
+		{"evm:56", "pancake-v2", config.BNBSmartChainPancakeV2Factory, config.PancakeV2PairCodeSHA256, 25, 10000},
+		{"evm:42161", "sushiswap-v2", domain.ArbitrumSushiV2Factory, domain.ArbitrumSushiV2PairSHA256, 3, 1000},
+	}
+	for _, tc := range tests {
+		t.Run(tc.protocol, func(t *testing.T) {
+			poolConfig := config.PoolConfig{
+				ID: "0x0000000000000000000000000000000000000010", Protocol: tc.protocol,
+				Token0: "0x0000000000000000000000000000000000000001", Token1: "0x0000000000000000000000000000000000000002",
+				FeeNumerator: tc.fee, FeeDenominator: tc.denominator,
+				V2: &config.V2PoolConfig{ExpectedFactory: tc.factory, ExpectedCodeSHA256: tc.codeHash},
+			}
+			chain := config.Chain{Key: tc.chain, BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{poolConfig}}
+			if tc.protocol == "sushiswap-v2" {
+				chain.Genesis = "0x7ee576b35482195fc49205cec9af72ce14f003b9ae69f6ba0faef4514be8b442"
+				chain.SushiV2Journal = true
+				chain.NativeProof = new(config.NativeProofConfig)
+			}
+			parent := domain.Pool{
+				ChainKey: tc.chain, PoolID: poolConfig.ID, Protocol: tc.protocol,
+				Token0: poolConfig.Token0, Token1: poolConfig.Token1, Reserve0: "100", Reserve1: "200",
+				V2: &domain.V2State{Factory: tc.factory, CodeSHA256: tc.codeHash},
+			}
+			child := parent
+			child.Reserve0 = "101"
+			facts := []domain.FactBlock{{Liquidity: []domain.LiquidityFact{{Kind: "SYNC", PoolID: "different-pair"}}}, {}}
+			verify := func(chain config.Chain, child domain.Pool) error {
+				return VerifyNativePoolTransitions(chain, []domain.Pool{parent}, []domain.Pool{child}, facts)
+			}
+			if err := verify(chain, parent); err != nil {
+				t.Fatalf("unchanged reserves: %v", err)
+			}
+			if err := verify(chain, child); err == nil || err.Error() != "V2_NATIVE_RESERVES_CHANGED_WITHOUT_SYNC" {
+				t.Fatalf("changed reserves with unrelated Sync: %v", err)
+			}
+			if err := VerifyNativeV2QuietTransition(chain, []domain.Pool{parent}, []domain.Pool{child}, facts[0]); err != nil {
+				t.Fatalf("old repair format must retain its original scope: %v", err)
+			}
+			if chain.SushiV2Journal {
+				withoutJournal := chain
+				withoutJournal.SushiV2Journal = false
+				if err := verify(withoutJournal, child); err != nil {
+					t.Fatalf("disabled Sushi decoder supplies no complete Sync evidence: %v", err)
+				}
+			}
+			facts[0].Liquidity = append(facts[0].Liquidity, domain.LiquidityFact{Kind: "SYNC", PoolID: child.PoolID})
+			if err := verify(chain, child); err != nil {
+				t.Fatalf("Sync in an earlier member of the window: %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeV2WindowBindsPinnedOPStackReservesIndependentlyOfFees(t *testing.T) {
+	for _, tc := range []struct{ chain, genesis, variant string }{
+		{"evm:8453", "0xf712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd", "-volatile"},
+		{"evm:10", "0x7ca38a1916c42007829c55e69d3e9a73265554b586a499015373241b8a3fa48b", "-stable"},
+	} {
+		t.Run(tc.chain, func(t *testing.T) {
+			chain := config.Chain{
+				Key: tc.chain, Genesis: tc.genesis, BlockIntegrity: ChainNativeCommitmentsV2,
+				OPStackSwapJournal: true, NativeProof: new(config.NativeProofConfig),
+			}
+			deployment, ok := chain.OPStackV2ProofDeployment()
+			if !ok {
+				t.Fatal("fixture must use a pinned OP Stack deployment")
+			}
+			pool := domain.Pool{
+				ChainKey: tc.chain, PoolID: "0x0000000000000000000000000000000000000010",
+				Protocol: deployment.Version + tc.variant,
+				Token0:   "0x0000000000000000000000000000000000000001", Token1: "0x0000000000000000000000000000000000000002",
+				Reserve0: "100", Reserve1: "200", FeeNumerator: 20,
+				Stable: &domain.StableState{
+					CodeSHA256: deployment.CloneSHA256, Factory: deployment.Factory, FactoryCodeSHA256: deployment.FactorySHA256,
+					Implementation: deployment.Implementation, ImplementationCodeSHA256: deployment.ImplementationSHA256,
+				},
+			}
+			chain.Pools = []config.PoolConfig{{
+				ID: pool.PoolID, Protocol: pool.Protocol, Token0: pool.Token0, Token1: pool.Token1,
+				Stable: &config.StablePoolConfig{
+					ExpectedCodeSHA256: deployment.CloneSHA256, ExpectedFactory: deployment.Factory, ExpectedFactoryCodeSHA256: deployment.FactorySHA256,
+					ExpectedImplementation: deployment.Implementation, ExpectedImplementationCodeSHA256: deployment.ImplementationSHA256,
+				},
+			}}
+			child := pool
+			child.FeeNumerator = 30
+			facts := []domain.FactBlock{{}}
+			if err := VerifyNativePoolTransitions(chain, []domain.Pool{pool}, []domain.Pool{child}, facts); err != nil {
+				t.Fatalf("a factory fee change does not change stored reserves: %v", err)
+			}
+			child.Reserve1 = "205"
+			err := VerifyNativePoolTransitions(chain, []domain.Pool{pool}, []domain.Pool{child}, facts)
+			if err == nil || err.Error() != "V2_NATIVE_RESERVES_CHANGED_WITHOUT_SYNC" {
+				t.Fatalf("a pinned pool's stored reserves changed without Sync: %v", err)
+			}
+		})
+	}
+}
+
 func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 	raw, e := os.ReadFile("../../../test/contracts/v2-complete.json")
 	if e != nil {

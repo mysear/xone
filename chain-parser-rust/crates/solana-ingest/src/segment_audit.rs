@@ -17,6 +17,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use xone_bank_source::NativeTransactionWitness;
 use xone_config::{Chain, ConfigSnapshot, YellowstoneConfig};
 use xone_domain::{err, Result};
 
@@ -75,6 +76,7 @@ struct PendingBank {
     timestamp_ms: u64,
     pool_ids: Vec<String>,
     parent_state: Option<BankAccountState>,
+    native_transactions: Option<NativeTransactionWitness>,
 }
 #[derive(Serialize)]
 struct ReplayedBank {
@@ -92,6 +94,8 @@ struct ReplayedBank {
     account_count: usize,
     account_version_count: usize,
     transaction_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_transactions: Option<NativeTransactionWitness>,
 }
 
 #[derive(Serialize)]
@@ -136,6 +140,8 @@ struct ArchivedBankEvidence {
     pools: Vec<xone_domain::Pool>,
     accounts: BTreeMap<String, ArchivedAccountVersion>,
     transactions: Vec<ArchivedTransaction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_transactions: Option<NativeTransactionWitness>,
 }
 
 fn materialize_bank(
@@ -209,6 +215,7 @@ fn materialize_bank(
         pools: snapshot.pools,
         accounts,
         transactions,
+        native_transactions: proof.native_transactions.clone(),
     })
 }
 
@@ -428,6 +435,7 @@ impl Replay<'_> {
                 account_count: bank.accounts.len(),
                 account_version_count: bank.account_versions.len(),
                 transaction_count: bank.transactions.len(),
+                native_transactions: proof.native_transactions,
             });
         }
         Ok(())
@@ -521,6 +529,7 @@ impl Replay<'_> {
                 timestamp_ms: proof.manifest.timestamp_ms,
                 pool_ids: reference.pool_ids,
                 parent_state,
+                native_transactions: proof.manifest.native_transactions,
             },
         );
         Ok(())

@@ -749,6 +749,7 @@ fn finalized_bank_checks_transaction_bound_writes_against_the_receipts() {
             parent: block.metadata.parent.clone(),
             blockhash: block.metadata.blockhash.clone(),
             expected_account_updates: 1,
+            native_transactions: None,
             final_versions: std::collections::BTreeMap::from([(
                 [1; 32],
                 ExpectedAccountVersion::of(&block.accounts[0]),
@@ -869,6 +870,7 @@ fn captured_real_frames_replay_with_independent_manifest_but_never_restore_live_
         },
         blockhash: hash(11),
         expected_account_updates: 1,
+        native_transactions: None,
         final_versions: std::collections::BTreeMap::from([(
             payer(),
             ExpectedAccountVersion::of(&expected),

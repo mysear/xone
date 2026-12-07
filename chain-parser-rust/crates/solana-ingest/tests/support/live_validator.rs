@@ -1100,7 +1100,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         let proof = manifests_by_block
             .remove(&(slot, blockhash.into()))
             .expect("replay bank is missing a native manifest");
-        assert_eq!(proof.version, 2);
+        assert_eq!(proof.version, 3);
         assert_eq!(proof.source_id, evidence.source_id);
         assert_eq!(proof.chain_key, chain.key);
         assert_eq!(proof.genesis_hash, chain.genesis_hash);
@@ -1116,12 +1116,32 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         }
         previous_bank = Some(proof.bank.anchor());
         let block = rpc.call(&rpc_url, "getBlock", json!([slot, {
-            "commitment":"finalized", "transactionDetails": if slot == replay_write_slot { "signatures" } else { "none" },
-            "rewards":false,
+            "commitment":"finalized", "transactionDetails":"signatures",
+            "maxSupportedTransactionVersion":1, "rewards":false,
         }])).await.unwrap();
         assert_eq!(block["blockhash"], blockhash);
         assert_eq!(block["parentSlot"], proof.parent.slot);
         assert_eq!(block["previousBlockhash"], proof.parent.blockhash);
+        let signatures = block["signatures"].as_array().unwrap();
+        let native = proof
+            .native_transactions
+            .as_ref()
+            .expect("missing frozen Bank transactions");
+        assert_eq!(native.transaction_count, signatures.len() as u64);
+        let ordered = signatures.iter().map(|signature| {
+            let mut bytes = [0; 64];
+            let count = bs58::decode(signature.as_str().unwrap())
+                .onto(&mut bytes[..])
+                .unwrap();
+            assert_eq!(count, bytes.len());
+            bytes
+        });
+        assert_eq!(
+            native.ordered_signatures_sha256,
+            xone_bank_source::ordered_transaction_digest(
+                slot, proof.bank.bank_id, blockhash, native.transaction_count, ordered,
+            )
+        );
         let parent = proof
             .parent_accounts
             .iter()

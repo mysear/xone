@@ -99,6 +99,7 @@ fn manifest(
         parent: parent(parent_slot),
         blockhash: format!("hash-{slot}"),
         expected_account_updates: updates,
+        native_transactions: None,
         final_versions: accounts
             .iter()
             .map(|(k, v)| (*k, ExpectedAccountVersion::of(v)))

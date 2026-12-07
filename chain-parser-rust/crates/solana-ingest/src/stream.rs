@@ -23,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use xone_bank_source::{ordered_transaction_digest, NativeTransactionWitness};
 use xone_domain::{err, Result};
 
 pub type Pubkey = [u8; 32];
@@ -220,6 +221,7 @@ pub enum AccountCompletion {
         blockhash: String,
         expected_account_updates: u64,
         final_versions: BTreeMap<Pubkey, ExpectedAccountVersion>,
+        native_transactions: Option<NativeTransactionWitness>,
     },
     UnknownYellowstoneMetadata {
         bank: BankId,
@@ -811,6 +813,7 @@ impl StreamAssembler {
                 final_versions,
                 expected_account_updates,
                 blockhash,
+                native_transactions,
             }) => {
                 self.check_parent(bank, parent)?;
                 if !valid_hash(blockhash) {
@@ -821,6 +824,12 @@ impl StreamAssembler {
                     || *expected_account_updates > self.limits.max_updates as u64
                 {
                     return Err(err("STREAM_ACCOUNT_MANIFEST"));
+                }
+                if native_transactions
+                    .as_ref()
+                    .is_some_and(|proof| !proof.valid(self.limits.max_updates))
+                {
+                    return Err(err("STREAM_NATIVE_TRANSACTION_SCHEMA"));
                 }
                 bank
             }
@@ -1192,6 +1201,7 @@ impl StreamAssembler {
                 parent,
                 expected_account_updates,
                 final_versions,
+                native_transactions,
                 ..
             }),
         ) = (&b.metadata, &b.completion)
@@ -1213,6 +1223,12 @@ impl StreamAssembler {
         if transactions > self.limits.max_updates as u64 {
             return Err(err("STREAM_TRANSACTION_COUNT"));
         }
+        if native_transactions
+            .as_ref()
+            .is_some_and(|proof| proof.transaction_count != transactions)
+        {
+            return Err(err("STREAM_NATIVE_TRANSACTION_COUNT"));
+        }
         if b.transactions.len() as u64 > transactions
             || b.versions.len() as u64 > *expected_account_updates
         {
@@ -1225,6 +1241,18 @@ impl StreamAssembler {
             || (b.versions.len() as u64) < *expected_account_updates
         {
             return Ok(None);
+        }
+        if let Some(proof) = native_transactions {
+            let digest = ordered_transaction_digest(
+                bank.slot,
+                bank.bank_id,
+                &metadata.blockhash,
+                transactions,
+                b.transactions.values().map(|transaction| transaction.signature),
+            );
+            if digest != proof.ordered_signatures_sha256 {
+                return Err(err("STREAM_NATIVE_TRANSACTION_DIGEST"));
+            }
         }
         transaction_metadata::verify_account_writes(&b.versions, &b.transactions, self.limits)?;
         let mut accounts = self.parent_accounts.clone();
@@ -1409,12 +1437,18 @@ fn retained_bytes(event: &YellowstoneEvent) -> Result<usize> {
             blockhash,
             parent,
             final_versions,
+            native_transactions,
             ..
         }) => final_versions
             .len()
             .checked_mul(128)
             .and_then(|n| n.checked_add(blockhash.capacity()))
             .and_then(|n| n.checked_add(parent.blockhash.capacity()))
+            .and_then(|n| {
+                n.checked_add(
+                    native_transactions.as_ref().map_or(0, |proof| proof.ordered_signatures_sha256.capacity()),
+                )
+            })
             .ok_or_else(|| err("STREAM_BUFFER_LIMIT"))?,
         _ => 0,
     };

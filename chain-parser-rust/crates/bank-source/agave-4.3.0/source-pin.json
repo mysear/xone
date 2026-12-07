@@ -46,7 +46,11 @@
     {
       "path": "core/src/replay_stage.rs",
       "upstream_sha256": "7e19ab5d282d0c1517fc8cd69a2650616fa8da3af6be831673684f0241c8a8e3"
+    },
+    {
+      "path": "runtime/src/transaction_execution.rs",
+      "upstream_sha256": "1c7dcdcd020e8e1138d438b578e2fee8ed0b8d799216f185d585a7c4ec4168de"
     }
   ],
-  "patch_sha256": "7aa27d59b5940f2a6d7bf1b157a38b41799522b2fea101a51faf2182e130bf4e"
+  "patch_sha256": "5873a69e489000b0828d9e41da56fde25862000e5224d5bcb38887f0dd98e092"
 }

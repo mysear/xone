@@ -68,6 +68,10 @@ func (s *Service) syncStaged(ctx context.Context, ch config.Chain, current domai
 	return s.syncStagedRuntime(ctx, ch, current, target, reader, headers, nil, nil)
 }
 func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, headers forkHeaderReader, selection *RuntimeScopeSelection, tail map[uint64]domain.BlockRef) error {
+	verificationChain := ch
+	if adapter, ok := reader.(*evm.Adapter); ok {
+		verificationChain = adapter.Chain
+	}
 	projectFacts := evm.SwapJournalFacts
 	if _, complete := reader.(completeFactReader); complete {
 		projectFacts = evm.NativeSwapJournalFacts
@@ -152,7 +156,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 					return errors.New("INGEST_BLOCK_CONTINUITY")
 				}
 				facts := data.Facts()
-				if e := evm.VerifyNativePoolTransitions(ch, actual.Pools, data.Pools, []domain.FactBlock{facts}); e != nil {
+				if e := evm.VerifyNativePoolTransitions(verificationChain, actual.Pools, data.Pools, []domain.FactBlock{facts}); e != nil {
 					return e
 				}
 				next := current

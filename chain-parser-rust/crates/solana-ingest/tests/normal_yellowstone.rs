@@ -296,6 +296,7 @@ impl Harness {
             final_versions,
             skipped_slots: vec![],
             native_writes: vec![],
+            native_transactions: None,
         }
     }
     fn save_manifest(&self, m: &BankManifest) {
