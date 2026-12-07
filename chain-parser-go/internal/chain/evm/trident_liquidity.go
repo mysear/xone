@@ -30,6 +30,9 @@ func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, rec
 		return facts, ctx.Err()
 	}
 	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for _, log := range receipt.Logs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -69,7 +72,9 @@ func verifyTridentReserveEvents(facts []domain.LiquidityFact, pools []domain.Poo
 	last := make(map[string]domain.LiquidityFact)
 	for _, fact := range facts {
 		if fact.Kind == "SYNC" && fact.AmountUnit == domain.BentoBoxShareAmountUnit {
-			last[fact.PoolID] = fact
+			if previous, ok := last[fact.PoolID]; !ok || previous.LogIndex < fact.LogIndex {
+				last[fact.PoolID] = fact
+			}
 		}
 	}
 	for _, pool := range pools {

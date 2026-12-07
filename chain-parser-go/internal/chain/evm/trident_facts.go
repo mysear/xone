@@ -38,7 +38,13 @@ func DecodeTridentSwapFacts(ctx context.Context, block domain.BlockRef, receipts
 		}
 	}
 	facts := []TridentSwapFact{}
+	if len(scope) == 0 {
+		return facts, ctx.Err()
+	}
 	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for _, log := range receipt.Logs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -115,21 +121,21 @@ func bindTridentLog(block domain.BlockRef, receipt Receipt, log Log) (uint64, ui
 	}
 	for _, field := range []string{receipt.BlockNumber, log.BlockNumber} {
 		if field != "" {
-			number, err := quantity(field)
+			number, err := canonicalIndex(field)
 			if err != nil || number != block.Number {
 				return 0, 0, errors.New("TRIDENT_EVENT_RECEIPT_BINDING")
 			}
 		}
 	}
-	tx, err := quantity(log.TxIndex)
+	tx, err := canonicalIndex(log.TxIndex)
 	if err != nil {
 		return 0, 0, err
 	}
-	receiptTx, err := quantity(receipt.TxIndex)
+	receiptTx, err := canonicalIndex(receipt.TxIndex)
 	if err != nil || receiptTx != tx {
 		return 0, 0, errors.New("TRIDENT_EVENT_RECEIPT_BINDING")
 	}
-	index, err := quantity(log.Index)
+	index, err := canonicalIndex(log.Index)
 	if err != nil {
 		return 0, 0, err
 	}
