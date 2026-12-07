@@ -3856,6 +3856,7 @@ impl HistoryRuntime {
             }
         }
         let mut page_height_spans = Vec::with_capacity(pages.len());
+        let mut archived_slots = Vec::new();
         for (page, blocks) in pages.iter().zip(archived_blocks) {
             let manifest = &page.receipt.manifest;
             for (slot, expected) in archived_parent_expectations.range(manifest.from..=manifest.to) {
@@ -3884,9 +3885,11 @@ impl HistoryRuntime {
             if previous.0 != *right {
                 page_height_spans.push((previous.0, *right, (blocks.len() - previous.1) as u64));
             }
+            archived_slots.extend(blocks.into_keys());
         }
         let anchors = &anchors;
         let page_height_spans = &page_height_spans;
+        let archived_slots = &archived_slots;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         self.try_sources(
             key,
@@ -3993,6 +3996,10 @@ impl HistoryRuntime {
                 }
                 let mut previous_slot = None;
                 for (&slot, &parent) in &parents {
+                    let next_archived = archived_slots.partition_point(|&archived| archived <= parent);
+                    if archived_slots.get(next_archived).is_some_and(|&archived| archived < slot) {
+                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                    }
                     if let Some(older) = previous_slot {
                         if parent < older
                             || (parent == older && anchors[&slot].parent_hash != anchors[&older].hash)
