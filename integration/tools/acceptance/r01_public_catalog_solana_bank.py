@@ -11,6 +11,7 @@ import base64
 import copy
 from contextlib import contextmanager
 import datetime
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode,bind_programdata,token_delta,programdata_pda,inspect_elf
@@ -564,17 +566,29 @@ def rpc_transaction_projection_sha256(signed, meta, version):
     return checksum.hexdigest()
 
 
+def owner_bank_at_pin(report, checksum, chain, slot, blockhash):
+    require(isinstance(report, dict) and report.get('scope') == 'offline-native-wal-segment'
+            and report.get('evidence_only') is True
+            and report.get('checksum') == checksum and report.get('chain') == chain, 'historical-bank-owner-segment')
+    evidence = report.get('bank_evidence')
+    catalog = report.get('catalog_identity')
+    require(isinstance(evidence, dict) and canonical_json_digest(evidence) == report.get('bank_evidence_sha256')
+            and evidence.get('archive_checksum') == checksum
+            and isinstance(catalog, str) and len(catalog) == 64
+            and evidence.get('catalog_identity') == catalog, 'historical-bank-evidence-binding')
+    selected = evidence.get('selected')
+    require(isinstance(selected, dict), 'historical-bank-scope')
+    ref = selected.get('block')
+    bank = selected.get('bank')
+    require(isinstance(ref, dict) and (ref.get('chain_key'), ref.get('number_or_slot'), ref.get('hash')) == (chain, slot, blockhash)
+            and isinstance(bank, dict) and bank.get('slot') == slot and selected.get('pools') and selected.get('accounts'),
+            'historical-bank-scope')
+    return evidence, selected, ref
+
+
 def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis_record, block_record,
                                  *, transaction_metadata=False):
-    require(report.get('scope') == 'offline-native-wal-segment' and report.get('evidence_only') is True
-            and report.get('checksum') == checksum and report.get('chain') == chain, 'historical-bank-owner-segment')
-    evidence = report['bank_evidence']
-    require(canonical_json_digest(evidence) == report['bank_evidence_sha256'] and evidence['archive_checksum'] == checksum
-            and evidence['catalog_identity'] == report['catalog_identity'], 'historical-bank-evidence-binding')
-    selected = evidence['selected']
-    ref = selected['block']
-    require((ref['chain_key'], ref['number_or_slot'], ref['hash']) == (chain, slot, blockhash)
-            and selected['bank']['slot'] == slot and selected['pools'] and selected['accounts'], 'historical-bank-scope')
+    evidence, selected, ref = owner_bank_at_pin(report, checksum, chain, slot, blockhash)
     for record, method, expected in [(genesis_record, 'getGenesisHash', []),
                                      (block_record, 'getBlock', archive_signature_params(slot, transaction_metadata))]:
         verify_rpc_record(record)
@@ -678,7 +692,7 @@ def read_replay_json(command, stage, maximum, timeout_seconds=45):
     return report
 
 
-def read_bounded_json(path, maximum, label):
+def read_bounded_json(path, maximum, label, *, expected_sha256=None):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as source:
@@ -688,6 +702,8 @@ def read_bounded_json(path, maximum, label):
     except OSError as error:
         raise VerificationError(label + '-file') from error
     require(len(raw) <= maximum, label + '-size')
+    if expected_sha256 is not None:
+        require(digest(raw) == expected_sha256, label + '-sha256')
     try:
         return json.loads(raw)
     except (UnicodeError, ValueError) as error:
@@ -701,11 +717,15 @@ def archived_quote_requests(path):
     return requests
 
 
-def verify_native_archive(auditor, config, segment, checksum, chain, slot, blockhash, witness_endpoint,
-                          *, transaction_metadata=False):
+def audit_native_archive(auditor, config, segment, checksum, chain, slot, blockhash):
     command = [str(auditor.resolve()), '--verify-segment', '--config', str(config), '--chain', chain,
                '--segment', str(segment), '--checksum', checksum, '--bank', str(slot), '--blockhash', blockhash]
-    report = read_replay_json(command, 'historical-bank-auditor', 32 << 20)
+    return read_replay_json(command, 'historical-bank-auditor', MAX_OWNER_REPORT_BYTES)
+
+
+def verify_native_archive(auditor, config, segment, checksum, chain, slot, blockhash, witness_endpoint,
+                          *, transaction_metadata=False):
+    report = audit_native_archive(auditor, config, segment, checksum, chain, slot, blockhash)
     return verify_native_report(report, checksum, chain, slot, blockhash, witness_endpoint,
                                 transaction_metadata=transaction_metadata)
 
@@ -1380,26 +1400,145 @@ def capture_process(binary, config, log):
         require(child.returncode == 0, 'native-capture-service-shutdown')
 
 
-def capture_sealed_archive(parser, config, archives, log, timeout, observe=None):
-    deadline = time.monotonic() + timeout
-    with capture_process(parser, config, log) as child:
-        while True:
-            require(child.poll() is None, 'native-capture-parser-exited')
-            require(time.monotonic() < deadline, 'native-capture-seal-timeout')
-            observed = observe is None or observe(deadline)
-            if observed and sealed_archive_paths(archives):
-                break
-            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
-    candidates = []
+@dataclass(frozen=True)
+class CapturedBank:
+    segment: Path
+    receipt: dict
+    slot: int
+    blockhash: str
+    report: dict
+
+
+RETRY_RETAINED_BANK = object()
+MAX_OWNER_REPORT_BYTES = 32 << 20
+
+
+def read_retained_bank(owner_url, token, chain, segment_id, checksum, slot, blockhash, timeout):
+    from joint_quote_window import NoRedirect
+
+    parts = (chain, 'history-native-bank', segment_id, checksum, slot, blockhash)
+    suffix = '/'.join(urllib.parse.quote(str(value), safe='') for value in parts)
+    request = urllib.request.Request(
+        f'{owner_url}/internal/chains/{suffix}',
+        headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(MAX_OWNER_REPORT_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        try:
+            code = json.loads(error.read(4096)).get('error')
+        except (ValueError, AttributeError):
+            code = None
+        if error.code == 404 and code in ('WAL_ARCHIVED_SEGMENT_NOT_FOUND', 'WAL_ARCHIVED_BANK_NOT_FOUND'):
+            return None
+        if error.code == 503 and code == 'WAL_ARCHIVED_BANK_READ_BUSY':
+            return RETRY_RETAINED_BANK
+        raise VerificationError(f'native-capture-owner-read-http-{error.code}') from error
+    except (urllib.error.URLError, TimeoutError):
+        return RETRY_RETAINED_BANK
+    require(len(raw) <= MAX_OWNER_REPORT_BYTES, 'native-capture-owner-report-size')
+    try:
+        return json.loads(raw)
+    except ValueError as error:
+        raise VerificationError('native-capture-owner-report-json') from error
+
+
+def capture_receipts(archives):
+    receipts = []
     for segment in sealed_archive_paths(archives):
-        receipt = read_bounded_json(segment / 'OWNER_SEGMENT.json', 4 << 20, 'native-capture-receipt')
+        manifest = segment / 'OWNER_SEGMENT.json'
+        try:
+            receipt = read_bounded_json(manifest, 4 << 20, 'native-capture-receipt')
+        except VerificationError:
+            if not manifest.is_file():
+                continue
+            raise
         commit = receipt['commit']
         slot = commit['bank']['slot']
         require(receipt.get('version') == 1 and type(slot) is int and slot >= 0,
                 'native-capture-receipt-shape')
-        candidates.append((slot, segment, receipt))
-    require(candidates, 'native-capture-segment-disappeared')
-    return max(candidates, key=lambda row: row[0])
+        receipts.append((segment, receipt))
+    return sorted(receipts, key=lambda row: row[1]['commit']['bank']['slot'], reverse=True)
+
+
+def receipt_contains_bank(receipt, slot, blockhash):
+    commit = receipt['commit']
+    if (commit['bank']['slot'], commit['blockhash']) == (slot, blockhash):
+        return True
+    for reference in receipt.get('native_refs', []):
+        fields = reference['filename'].removesuffix('.json').rsplit('-', 2)
+        if len(fields) == 3 and fields[1] == str(slot) and reference['blockhash'] == blockhash:
+            return True
+    return False
+
+
+def select_retained_bank(receipts, observations, read, missing):
+    retry = False
+    targets = (
+        [(ref['block']['number_or_slot'], ref['block']['hash'], ref)
+         for ref in (observation['snapshot_ref'] for observation in reversed(observations))]
+        if observations is not None else
+        [(receipt['commit']['bank']['slot'], receipt['commit']['blockhash'], None) for _, receipt in receipts]
+    )
+    for slot, blockhash, reference in targets:
+        for segment, receipt in receipts:
+            if not receipt_contains_bank(receipt, slot, blockhash):
+                continue
+            commit = receipt['commit']
+            checksum = receipt['checksum']
+            pin = segment.name, checksum, slot, blockhash
+            if pin in missing:
+                continue
+            report = read(commit['chain'], *pin)
+            if report is RETRY_RETAINED_BANK:
+                retry = True
+                continue
+            if report is None:
+                missing.add(pin)
+                continue
+            _, selected, block = owner_bank_at_pin(report, checksum, commit['chain'], slot, blockhash)
+            require(report.get('commit_id') == commit['commit_id'], 'native-capture-owner-identity')
+            if reference is not None and (
+                    reference['block'] != block or reference['scope_hash'] != selected['scope_hash']
+                    or reference['adapter_set_hash'] != selected['adapter_set_hash']):
+                missing.add(pin)
+                continue
+            return CapturedBank(segment, receipt, slot, blockhash, report), False
+    return None, retry
+
+
+def capture_sealed_archive(parser, config, archives, log, timeout, observe=None, observations=None):
+    owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
+    token = owner['api']['auth_token']
+    owner_url = 'http://' + owner['api']['listen']
+    deadline = time.monotonic() + timeout
+    missing = set()
+
+    def read(chain, segment_id, checksum, slot, blockhash):
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'native-capture-seal-timeout')
+        return read_retained_bank(owner_url, token, chain, segment_id, checksum, slot, blockhash,
+                                  min(remaining, 32))
+
+    with capture_process(parser, config, log) as child:
+        while True:
+            require(child.poll() is None, 'native-capture-parser-exited')
+            require(time.monotonic() < deadline, 'native-capture-seal-timeout')
+            if observe is not None:
+                observe(deadline)
+            if observations is None or len(observations) >= 2:
+                receipts = capture_receipts(archives)
+                bank, retry = select_retained_bank(receipts, observations, read, missing)
+                if bank is not None:
+                    return bank
+                if observations is not None and receipts and not retry:
+                    last_slot = observations[-1]['snapshot_ref']['block']['number_or_slot']
+                    if receipts[0][1]['commit']['bank']['slot'] >= last_slot:
+                        # The retained inventory passed the pin without a matching Bank.
+                        # Keep the first quote observation and replace the missed newer one.
+                        observations.pop()
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
 
 def capture_with_live_router(parser, config, archives, router, directory, requests, timeout):
@@ -1418,21 +1557,15 @@ def capture_with_live_router(parser, config, archives, router, directory, reques
     router_config['routing']['max_state_age_ms'] = owner['startup']['max_baseline_age_ms']
     router_url = 'http://' + router_config['api']['listen']
     observations = []
+    last_observed_slot = -1
 
     live_config = save_config(root, router_config)
     with capture_process(router, live_config, root / 'router.log') as child:
-        def any_seal_reaches_observed_bank():
-            minimum = observations[-1]['snapshot_ref']['block']['number_or_slot']
-            for segment in sealed_archive_paths(archives):
-                receipt = read_bounded_json(segment / 'OWNER_SEGMENT.json', 4 << 20, 'native-capture-receipt')
-                if receipt['commit']['bank']['slot'] >= minimum:
-                    return True
-            return False
-
         def observe(deadline):
+            nonlocal last_observed_slot
             require(child.poll() is None, 'native-capture-router-exited')
             if len(observations) >= 2:
-                return any_seal_reaches_observed_bank()
+                return
 
             def read(url, request=None):
                 remaining = deadline - time.monotonic()
@@ -1442,7 +1575,7 @@ def capture_with_live_router(parser, config, archives, router, directory, reques
             if baseline.get('http_status') != 200:
                 return False
             reference = baseline['body']['reference']
-            if observations and reference['block']['number_or_slot'] <= observations[-1]['snapshot_ref']['block']['number_or_slot']:
+            if reference['block']['number_or_slot'] <= last_observed_slot:
                 return False
             quotes = []
             for request in requests:
@@ -1463,34 +1596,11 @@ def capture_with_live_router(parser, config, archives, router, directory, reques
                             'native-capture-router-output-binding')
                 quotes.append(quote)
             observations.append({'snapshot_ref': reference, 'quotes': quotes})
-            return len(observations) >= 2 and any_seal_reaches_observed_bank()
+            last_observed_slot = reference['block']['number_or_slot']
 
-        sealed = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout, observe)
+        sealed = capture_sealed_archive(
+            parser, config, archives, directory / 'parser.log', timeout, observe, observations)
     return sealed, observations, live_config
-
-
-def find_archived_live_bank(auditor, config, archives, chain, observations):
-    live = {
-        (block['number_or_slot'], block['hash'])
-        for observation in observations
-        for block in [observation['snapshot_ref']['block']]
-    }
-    segments = []
-    for segment in sealed_archive_paths(archives):
-        receipt = read_bounded_json(segment / 'OWNER_SEGMENT.json', 4 << 20, 'native-capture-receipt')
-        if receipt['commit']['bank']['slot'] >= min(slot for slot, _ in live):
-            segments.append((segment, receipt))
-    for segment, receipt in sorted(segments, key=lambda item: item[1]['commit']['bank']['slot'], reverse=True):
-        command = [str(auditor.resolve()), '--verify-segment', '--config', str(config), '--chain', chain,
-                   '--segment', str(segment), '--checksum', receipt['checksum']]
-        report = read_replay_json(command, 'native-capture-live-bank-inventory', 32 << 20)
-        require(report.get('checksum') == receipt['checksum'] and report.get('chain') == chain,
-                'native-capture-live-bank-inventory-binding')
-        matches = live & {(row['bank']['slot'], row['blockhash']) for row in report['banks']}
-        if matches:
-            slot, blockhash = max(matches)
-            return segment, receipt, slot, blockhash
-    raise VerificationError('native-capture-live-bank-not-sealed')
 
 
 def quote_route_commitment(quote):
@@ -1567,18 +1677,16 @@ def require_independent_witness(source_endpoint, witness_endpoint):
 def capture_native_archive(parser, auditor, source_file, witness_endpoint, binary, router_config,
                            requests, directory, timeout, live_router=None, *, transaction_metadata=False):
     require(1 <= timeout <= 3600, 'native-capture-timeout-range')
-    for executable in (parser, auditor, binary, *([live_router] if live_router is not None else [])):
-        require(executable.is_file() and os.access(executable, os.X_OK), 'native-capture-binary')
+    for executable in (parser, auditor, binary, live_router):
+        if executable is not None:
+            require(executable.is_file() and os.access(executable, os.X_OK), 'native-capture-binary')
     require(router_config.is_file(), 'native-capture-router-config')
     request_rows = archived_quote_requests(requests)
     native_imports()
     directory = directory.resolve()
     directory.mkdir(mode=0o700)
-    port = 0
-    if live_router is not None:
-        from r01_public_catalog_solana_process import free_port
-        port = free_port()
-    config, archives, source, catalog = capture_owner_config(source_file, directory, port)
+    from r01_public_catalog_solana_process import free_port
+    config, archives, source, catalog = capture_owner_config(source_file, directory, free_port())
     require_independent_witness(source['endpoint'], witness_endpoint)
     chain = catalog['chain_key']
     require(all(row.get('chainKey') == chain for row in request_rows), 'native-capture-request-chain')
@@ -1587,19 +1695,17 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
     started = time.monotonic()
     observations = None
     if live_router is None:
-        slot, segment, receipt = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout)
-        blockhash = receipt['commit']['blockhash']
+        bank = capture_sealed_archive(parser, config, archives, directory / 'parser.log', timeout)
     else:
         require({row.get('kind') for row in request_rows} == {'EXACT_IN', 'EXACT_OUT'},
                 'native-capture-live-router-requires-both-quote-kinds')
-        _, observations, live_config = capture_with_live_router(
+        bank, observations, live_config = capture_with_live_router(
             parser, config, archives, live_router, directory, request_rows, timeout)
         observation_path = directory / 'live-router-quotes.json'
         observation_path.write_text(
             json.dumps({'request_sha256': canonical_json_digest(request_rows), 'banks': observations},
                        indent=2) + '\n', encoding='utf-8')
-        segment, receipt, slot, blockhash = find_archived_live_bank(
-            auditor, config, archives, chain, observations)
+    segment, receipt, slot, blockhash = bank.segment, bank.receipt, bank.slot, bank.blockhash
     commit = receipt['commit']
     require(commit['chain'] == chain and commit['source_id'] == source['source_id'], 'native-capture-owner-identity')
     capture = {'segment': str(segment.relative_to(directory)), 'chain': chain, 'slot': slot,
@@ -1609,10 +1715,17 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
                'source_fingerprint': digest(source['endpoint'].encode()),
                'request_sha256': canonical_json_digest(request_rows),
                'duration_ms': round((time.monotonic() - started) * 1000)}
-    # Keep the seal pin even if an RPC witness or the native transaction fails.
+    # Keep the owner response and its pin before the independent witness and replay.
+    encoded = json.dumps(bank.report, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    require(len(encoded) <= MAX_OWNER_REPORT_BYTES, 'native-capture-owner-report-size')
+    (directory / 'owner-bank.json').write_bytes(encoded)
+    capture['owner_report_sha256'] = digest(encoded)
     (directory / 'capture.json').write_text(json.dumps(capture, indent=2) + '\n', encoding='utf-8')
-    result = verify_native_archive(auditor, config, segment, receipt['checksum'], chain,
-                                   slot, blockhash, witness_endpoint, transaction_metadata=transaction_metadata)
+    if auditor is not None:
+        offline = audit_native_archive(auditor, config, segment, receipt['checksum'], chain, slot, blockhash)
+        require(offline == bank.report, 'native-capture-owner-offline-report-conflict')
+    result = verify_native_report(bank.report, receipt['checksum'], chain, slot, blockhash,
+                                  witness_endpoint, transaction_metadata=transaction_metadata)
     if observations is not None:
         attach_live_archived_comparison(result, binary, live_config, request_file, observation_path)
     attach_quote_replays(result, binary, router_config, request_file, native_route=True)
@@ -1633,14 +1746,21 @@ def replay_native_capture(directory, auditor, witness_endpoint, binary, router_c
     source = owner['yellowstone'][capture['chain']]['endpoint']
     require(digest(source.encode()) == capture['source_fingerprint'], 'native-capture-source-binding')
     require_independent_witness(source, witness_endpoint)
-    segment = (directory / capture['segment']).resolve(strict=True)
-    require(segment.is_relative_to(directory), 'native-capture-segment-path')
     requests = directory / 'requests.json'
     require(canonical_json_digest(archived_quote_requests(requests)) == capture['request_sha256'],
             'native-capture-request-binding')
-    result = verify_native_archive(
-        auditor, config, segment, capture['archive_checksum'], capture['chain'],
-        capture['slot'], capture['blockhash'], witness_endpoint, transaction_metadata=True)
+    pin = capture['archive_checksum'], capture['chain'], capture['slot'], capture['blockhash']
+    if 'owner_report_sha256' in capture:
+        expected = capture['owner_report_sha256']
+        require(isinstance(expected, str) and len(expected) == 64, 'native-capture-owner-report-pin')
+        report = read_bounded_json(directory / 'owner-bank.json', MAX_OWNER_REPORT_BYTES,
+                                   'native-capture-owner-report', expected_sha256=expected)
+        result = verify_native_report(report, *pin, witness_endpoint, transaction_metadata=True)
+    else:
+        require(auditor is not None, 'native-capture-legacy-auditor-required')
+        segment = (directory / capture['segment']).resolve(strict=True)
+        require(segment.is_relative_to(directory), 'native-capture-segment-path')
+        result = verify_native_archive(auditor, config, segment, *pin, witness_endpoint, transaction_metadata=True)
     attach_live_archived_comparison(
         result, binary, directory / 'live-router' / 'config-test.yaml', requests,
         directory / 'live-router-quotes.json')
@@ -1676,15 +1796,17 @@ def main():
                         help='compare each ordered allocation to original SBF in one local atomic transaction')
     window = subs.add_parser('capture-native-archive',
                              help='capture a fresh owner-sealed segment and run the RPC and native route checks')
-    for flag in ('parser', 'auditor', 'source', 'router-replay', 'router-config', 'quote-requests', 'output'):
+    for flag in ('parser', 'source', 'router-replay', 'router-config', 'quote-requests', 'output'):
         window.add_argument(f'--{flag}', type=Path, required=True)
+    window.add_argument('--auditor', type=Path, help='also compare the Parser report with an offline audit')
     window.add_argument('--witness-endpoint', required=True)
     window.add_argument('--timeout', type=int, default=180, help='seconds to wait for a sealed segment')
     window.add_argument('--live-router', type=Path, help='also verify normal Router quotes at two published banks')
     window.add_argument('--witness-transaction-metadata', action='store_true')
     replay = subs.add_parser('replay-native-capture', help='reverify a previously sealed live quote window')
-    for flag in ('capture-directory', 'auditor', 'router-replay', 'router-config', 'output'):
+    for flag in ('capture-directory', 'router-replay', 'router-config', 'output'):
         replay.add_argument(f'--{flag}', type=Path, required=True)
+    replay.add_argument('--auditor', type=Path, help='offline auditor for older captures without an owner report')
     replay.add_argument('--witness-endpoint', required=True)
     for command in (cap, run, verify):
         command.add_argument('--catalog', type=Path, default=CATALOG,

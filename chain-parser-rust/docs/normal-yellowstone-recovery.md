@@ -686,10 +686,10 @@ original source registration and Bank proof. Replay requires the catalog
 used at capture. Use `constraints.maxHops = 1` and a single-eligible-pool
 request scope for the native comparison.
 
-`capture-native-archive` starts an isolated normal Parser, waits for its WAL
-rotation to publish a sealed segment, stops that Parser, and verifies the
-latest sealed Bank through the finalized RPC witness and `--native-route`
-path. Supply the JSON object for one `yellowstone` source as `--source`.
+`capture-native-archive` starts an isolated normal Parser and waits for a
+sealed WAL segment. It reads the pinned native Bank from the running Parser
+before stopping it, then verifies the Bank through the finalized RPC witness
+and the native route comparison. Supply one `yellowstone` source as `--source`.
 Its `catalog_file`, `manifest_directory` and optional `token_file` paths are
 relative to that file. The source's same-node Bank exporter must be running and
 able to see registrations in the configured manifest directory. The witness
@@ -698,8 +698,8 @@ is an independently configured finalized HTTP RPC.
 Supply `--live-router /path/to/dex-router` to also require the normal Router
 to serve the supplied ExactIn and ExactOut requests at two increasing Parser
 published Bank references before ending capture. The live observations are
-saved in `live-router-quotes.json`. The archive auditor selects an observed
-Bank by exact slot and hash. After the independent RPC witness, the replay
+saved in `live-router-quotes.json`. Capture selects a Bank whose slot, blockhash
+and pool scope match one of those observations. After the independent RPC witness, the replay
 compares wallet-free live and historical amounts using the live Router's
 configuration, then checks the archived transaction on that same Bank.
 Use `verify-native-archive --live-quotes live-router-quotes.json
@@ -722,18 +722,21 @@ indices refer to accounts actually loaded for execution.
 
 ```sh
 python3 integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \
-  --parser /path/to/chain-parser-rust --auditor /path/to/source-evidence-rust \
+  --parser /path/to/chain-parser-rust \
   --source /path/to/yellowstone-source.json --witness-endpoint "$FINALIZED_WITNESS_RPC" \
   --router-replay /path/to/xone-historical-solana-quote --router-config /path/to/router.yaml \
   --quote-requests /path/to/requests.json --output /path/to/new-native-run --timeout 180
 ```
 
 The new output directory contains the isolated owner state, frozen catalog and
-requests, and Parser log. `capture.json` records the sealed archive and its
-checksum before replay, enabling `verify-native-archive` to resume verification
-if the witness or runtime fails. `evidence.json` is published after the witness
-and native route comparisons succeed. Each result covers the actual paths
-selected for the supplied requests.
+requests, and Parser log. `owner-bank.json` contains the pinned report and
+`capture.json` records its digest before the RPC witness and runtime comparison.
+`replay-native-capture` verifies that digest before reusing the report, including
+after the WAL segment is evicted. It uses the offline auditor for older captures
+without a saved owner report. Supply `--auditor` to capture if you also want to
+compare the online result with an offline audit of the same segment.
+`evidence.json` is published after the witness and native route comparisons
+succeed. Each result covers the actual paths selected for the supplied requests.
 
 The Parser can also return the retained native Bank report through an authenticated
 internal request. Use `GET /internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}`

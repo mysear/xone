@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 原生采集在 Parser 停止前，通过内部接口取得与在线报价的槽位、块哈希、池范围及适配器集合匹配的封存 Bank。采集先保存 owner 报告及校验和，再运行独立 finalized RPC 见证和双向兑换复算。后续可在 WAL 段轮换后复验该报告，旧版采集仍可通过离线审计器复现。 [采集与复算](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
 - Solana Parser 的内部接口可用归档段名、校验和、槽位和块哈希读取保留的 Yellowstone 原生 Bank。接口与离线工具执行同一套整段 WAL 校验，返回保留账户、池状态和交易证据，读取不依赖当前报价范围就绪。历史报价联验可接收该报告，继续核对独立 finalized RPC 后再复算。 [读取及联验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
 - 正式 ExactIn 和 ExactOut 在完整候选复算后使用最终交易承诺的同一套计划校验。遇到单例池执行器的有符号金额超限，或 Solana ExactOut 原子路径与付款人、收款人账户冲突时，跳过该计划并在请求预算内继续比较。独立网格为替代方案保留复算额度，有费用模型和无费用模型的正式报价均执行准入。报价策略更新为 `/106`。 [报价入口](dex-router/crates/quote-api/src/lib.rs) · [分配准入](dex-router/crates/optimizer/src/search.rs)

@@ -17,27 +17,111 @@ RECAPTURE = bank.BASE.relative_to(bank.ROOT) / 'solana-rebuild/recapture-2026-11
 
 
 class NativeArchiveWitnessTests(unittest.TestCase):
-    def test_capture_stops_its_parser_and_selects_latest_sealed_slot(self):
+    @staticmethod
+    def owner_report(chain, checksum, slot, blockhash, commit_id):
+        catalog = '2' * 64
+        selected = {'bank': {'slot': slot},
+                    'block': {'chain_key': chain, 'number_or_slot': slot, 'hash': blockhash},
+                    'scope_hash': '3' * 64, 'adapter_set_hash': '4' * 64,
+                    'pools': [{'pool_id': 'fixture'}], 'accounts': {'fixture': {}}}
+        evidence = {'archive_checksum': checksum, 'catalog_identity': catalog, 'selected': selected}
+        return {'scope': 'offline-native-wal-segment', 'evidence_only': True, 'checksum': checksum,
+                'chain': chain, 'commit_id': commit_id, 'catalog_identity': catalog, 'bank_evidence': evidence,
+                'bank_evidence_sha256': bank.canonical_json_digest(evidence)}
+
+    def test_capture_reads_latest_exact_bank_before_stopping_its_parser(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             archives = root / 'archives'
             parser = root / 'owner'
             parser.write_text(f'#!{sys.executable}\n' +
                               'import json, pathlib, signal, sys\n'
-                              'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n'
                               'root = pathlib.Path(sys.argv[2]).parent\n'
+                              'def stop(*_):\n'
+                              '    (root / "stopped").touch()\n'
+                              '    sys.exit(0)\n'
+                              'signal.signal(signal.SIGTERM, stop)\n'
                               'stage = root / "staged"\n'
                               'for name, slot in (("z-old", 100), ("a-new", 110)):\n'
                               '    segment = stage / name\n'
                               '    segment.mkdir(parents=True)\n'
-                              '    receipt = {"version": 1, "commit": {"bank": {"slot": slot}}}\n'
+                              '    receipt = {"version": 1, "checksum": "a" * 64,\n'
+                              '               "commit": {"bank": {"slot": slot}, "chain": "solana:localnet",\n'
+                              '                          "blockhash": str(slot), "commit_id": name}}\n'
                               '    (segment / "OWNER_SEGMENT.json").write_text(json.dumps(receipt))\n'
                               'stage.rename(root / "archives")\n'
                               'signal.pause()\n')
             parser.chmod(0o700)
-            slot, segment, receipt = bank.capture_sealed_archive(parser, root / 'config.json', archives,
-                                                                 root / 'parser.log', 5)
-            self.assertEqual((slot, segment.name, receipt['commit']['bank']['slot']), (110, 'a-new', 110))
+            config = root / 'config.json'
+            config.write_text(json.dumps({'api': {'auth_token': 'test-token', 'listen': '127.0.0.1:9001'}}))
+
+            def read(owner_url, token, chain, segment, checksum, slot, blockhash, timeout):
+                self.assertFalse((root / 'stopped').exists())
+                self.assertEqual((owner_url, token), ('http://127.0.0.1:9001', 'test-token'))
+                return self.owner_report(chain, checksum, slot, blockhash, segment)
+
+            with patch.object(bank, 'read_retained_bank', side_effect=read):
+                captured = bank.capture_sealed_archive(parser, config, archives, root / 'parser.log', 5)
+            self.assertTrue((root / 'stopped').exists())
+            self.assertEqual((captured.slot, captured.segment.name, captured.report['commit_id']),
+                             (110, 'a-new', 'a-new'))
+
+    def test_live_capture_checks_the_matching_bank_instead_of_the_highest_terminal_slot(self):
+        chain, slot, blockhash = 'solana:localnet', 105, 'wanted'
+        report = self.owner_report(chain, 'b' * 64, slot, blockhash, 'matching')
+        selected = report['bank_evidence']['selected']
+        observation = {'snapshot_ref': {'block': selected['block'], 'scope_hash': selected['scope_hash'],
+                                        'adapter_set_hash': selected['adapter_set_hash']}}
+        high = {'checksum': 'a' * 64,
+                'commit': {'chain': chain, 'bank': {'slot': 111}, 'blockhash': 'terminal', 'commit_id': 'ahead'},
+                'native_refs': [{'filename': 'session-105-1.json', 'blockhash': 'other-fork'}]}
+        matching = {'checksum': 'b' * 64,
+                    'commit': {'chain': chain, 'bank': {'slot': 109}, 'blockhash': 'later', 'commit_id': 'matching'},
+                    'native_refs': [{'filename': 'session-105-2.json', 'blockhash': blockhash}]}
+        requested = []
+
+        def read(*pin):
+            requested.append(pin)
+            return report
+
+        captured, retry = bank.select_retained_bank(
+            [(Path('ahead'), high), (Path('matching'), matching)], [observation], read, set())
+        self.assertFalse(retry)
+        self.assertEqual(captured.report, report)
+        self.assertEqual(requested, [(chain, 'matching', 'b' * 64, slot, blockhash)])
+
+    def test_saved_owner_report_replays_after_archive_expiration_and_hash_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chain = 'solana:localnet'
+            source = 'http://source.invalid:9000'
+            witness = 'http://witness.invalid:9000'
+            checksum = 'a' * 64
+            report = self.owner_report(chain, checksum, 42, 'selected', 'commit')
+            encoded = json.dumps(report).encode()
+            requests = [{'kind': 'EXACT_IN', 'chainKey': chain, 'sellToken': 'A',
+                         'buyToken': 'B', 'sellAmount': '10'}]
+            (root / 'requests.json').write_text(json.dumps(requests))
+            (root / 'config-test.yaml').write_text(json.dumps({'yellowstone': {chain: {'endpoint': source}}}))
+            (root / 'owner-bank.json').write_bytes(encoded)
+            (root / 'capture.json').write_text(json.dumps({
+                'chain': chain, 'source_fingerprint': bank.digest(source.encode()),
+                'request_sha256': bank.canonical_json_digest(requests), 'segment': 'expired',
+                'owner_report_sha256': bank.digest(encoded), 'archive_checksum': checksum,
+                'slot': 42, 'blockhash': 'selected',
+            }))
+            with (patch.object(bank, 'verify_native_report', return_value={'verification': {'verified': True}}) as verify,
+                  patch.object(bank, 'attach_live_archived_comparison'),
+                  patch.object(bank, 'attach_quote_replays')):
+                result = bank.replay_native_capture(root, None, witness, Path('router'), Path('router-config'),
+                                                    root / 'result')
+                self.assertTrue(result['verified'])
+                verify.assert_called_once_with(report, checksum, chain, 42, 'selected', witness,
+                                               transaction_metadata=True)
+                (root / 'owner-bank.json').write_bytes(encoded + b'\n')
+                with self.assertRaisesRegex(VerificationError, 'native-capture-owner-report-sha256'):
+                    bank.replay_native_capture(root, None, witness, Path('router'), Path('router-config'),
+                                               root / 'tampered-result')
 
     def test_router_replay_binds_the_exact_request_snapshot(self):
         rows = [{'kind': 'EXACT_IN', 'chainKey': 'solana:localnet',

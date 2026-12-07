@@ -331,8 +331,10 @@ def execute_window(name, command, directory, report_name, timeout, *, chain, req
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('output', 'evm-parser', 'router', 'solana-auditor', 'router-replay'):
+    for name in ('output', 'evm-parser', 'router', 'router-replay'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--solana-auditor', type=Path,
+                        help='optional offline cross-check or auditor for older Solana captures')
     for name in ('solana-parser', 'solana-source', 'router-config', 'solana-requests'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--solana-witness', required=True)
@@ -516,12 +518,14 @@ def main():
     for index, (source, router_config, requests) in enumerate(solana_windows):
         case = 'solana' if index == 0 else f'solana-{index + 1}'
         command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'capture-native-archive',
-                   '--parser', str(args.solana_parser.resolve()), '--auditor', str(args.solana_auditor.resolve()),
+                   '--parser', str(args.solana_parser.resolve()),
                    '--source', str(source.resolve()), '--witness-endpoint', args.solana_witness,
                    '--router-replay', str(args.router_replay.resolve()), '--router-config', str(router_config.resolve()),
                    '--quote-requests', str(requests.resolve()), '--live-router', str(args.router.resolve()),
                    '--witness-transaction-metadata',
                    '--output', str(directory / case), '--timeout', str(args.solana_capture_timeout)]
+        if args.solana_auditor is not None:
+            command.extend(('--auditor', str(args.solana_auditor.resolve())))
         outcome, rows = run_window(case, command, directory, 'evidence.json', args.case_timeout,
                                        chain='solana:mainnet-beta')
         outcomes.append(outcome)
@@ -529,9 +533,11 @@ def main():
     for index, (capture, router_config) in enumerate(args.archived_solana_window, start=1):
         case = f'solana-archive-{index}'
         command = [sys.executable, str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'replay-native-capture',
-                   '--capture-directory', str(capture.resolve()), '--auditor', str(args.solana_auditor.resolve()),
+                   '--capture-directory', str(capture.resolve()),
                    '--witness-endpoint', args.solana_witness, '--router-replay', str(args.router_replay.resolve()),
                    '--router-config', str(router_config.resolve()), '--output', str(directory / case)]
+        if args.solana_auditor is not None:
+            command.extend(('--auditor', str(args.solana_auditor.resolve())))
         outcome, rows = run_window(case, command, directory, 'evidence.json', args.case_timeout,
                                        chain='solana:mainnet-beta')
         outcomes.append(outcome)
