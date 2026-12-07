@@ -1073,8 +1073,12 @@ fn optimize_inner<'a>(
     )?;
     let requires_first_route =
         first_route_requirements(pools, paths.iter().map(|path| path.edges.as_slice()));
-    let first_only = requires_first_route.iter().filter(|&&required| required).count();
-    let splits = settlement_split_limit(limits, output, paths.len(), first_only);
+    let split_candidates = paths.iter().zip(&requires_first_route).filter(|(path, _)| {
+        funds.is_none() || !path.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+    });
+    let split_paths = split_candidates.clone().count();
+    let first_only = split_candidates.filter(|(_, required)| **required).count();
+    let splits = settlement_split_limit(limits, output, split_paths, first_only).max(1);
     let limits = OptimizationLimits {
         max_splits: splits,
         parts: limits.distinct_parts(output),
@@ -1142,12 +1146,12 @@ fn optimize_inner<'a>(
     let mut off_grid_seeds = BTreeSet::new();
     let mut completed = BTreeSet::new();
     let count = proposal_count(
-        paths.len(),
+        split_paths,
         first_only,
         limits.parts,
         grid_splits,
         limits.max_evaluations,
-    );
+    ) + (paths.len() - split_paths);
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             grid_exhaustive = !seed_limited && !solver.exhausted;

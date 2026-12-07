@@ -1318,15 +1318,17 @@ fn optimize_inner<'a>(
         exhausted: false,
         scorer,
     };
-    let splits = limits.off_grid_split_limit(input, paths.len());
+    let split_paths = paths.len()
+        - (0..paths.len()).filter(|&index| solver.has_funded_trident(std::iter::once(index))).count();
+    let splits = limits.off_grid_split_limit(input, split_paths).max(1);
     let grid_splits = splits.min(limits.parts);
     let count = proposal_count(
-        paths.len(),
+        split_paths,
         0,
         limits.parts,
         grid_splits,
         limits.max_evaluations,
-    );
+    ) + (paths.len() - split_paths);
     let seed_limit = limits.single_route_seed_limit(
         paths.len(),
         splits,
