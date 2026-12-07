@@ -417,6 +417,7 @@ fn calculate_inner(
                 "minBuyAmount": allocation.target_output,
                 "outputSurplus": Amount(&allocation.gross_output().0 - &allocation.target_output.0),
                 "intermediateSurplus": allocation.intermediate_surplus()?,
+                "routeSettlements": super::exact_out::route_settlements(&allocation)?,
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
                     "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,

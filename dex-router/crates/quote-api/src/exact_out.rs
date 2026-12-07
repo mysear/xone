@@ -1,6 +1,64 @@
 //! ExactOut has a separate request, commitment, cache and engine identity.
 use super::*;
 use xone_execution_plan::exact_out::{self as plan, ExactOutPlan, ENGINE};
+use xone_optimizer::exact_out::ExactOutAllocation;
+
+pub(super) fn route_settlements(allocation: &ExactOutAllocation) -> Result<Value> {
+    let mut settlements = Vec::with_capacity(allocation.routes.len());
+    for (route_index, route) in allocation.routes.iter().enumerate() {
+        if route.edges.is_empty()
+            || route.amounts.len() != route.edges.len() + 1
+            || route.tokens.len() != route.amounts.len()
+            || (!route.amount_units.is_empty() && route.amount_units.len() != route.amounts.len())
+            || route.amounts.first() != Some(&route.amount_in)
+            || route.amounts.last() != Some(&route.amount_out)
+            || route.output_target() > &route.amount_out
+        {
+            return Err(err("EXACT_OUT_SETTLEMENT_MISMATCH"));
+        }
+        let zero = Amount::zero();
+        let unit = |index| route.amount_units.get(index).map_or("token-atom", String::as_str);
+        let mut hops = Vec::with_capacity(route.edges.len());
+        let mut surplus_entries = 0;
+        for (index, edge) in route.edges.iter().enumerate() {
+            let next = index + 1;
+            let token = &route.tokens[next];
+            let onward = &route.amounts[next];
+            let final_hop = next == route.edges.len();
+            let surplus = if final_hop {
+                &zero
+            } else if let Some(surplus) = route.intermediate_surplus.get(token) {
+                surplus_entries += 1;
+                surplus
+            } else {
+                &zero
+            };
+            let delivered = Amount::checked(&onward.0 + &surplus.0)?;
+            let mut hop = json!({
+                "poolId":edge.pool_id, "tokenIn":route.tokens[index], "tokenOut":token,
+                "amountIn":route.amounts[index], "amountDelivered":delivered,
+                "inputUnit":unit(index), "outputUnit":unit(next),
+            });
+            if !final_hop {
+                hop["nextHopInput"] = json!(onward);
+                hop["intermediateSurplus"] = json!(surplus);
+            }
+            hops.push(hop);
+        }
+        if surplus_entries != route.intermediate_surplus.len() {
+            return Err(err("EXACT_OUT_SETTLEMENT_MISMATCH"));
+        }
+        settlements.push(json!({
+            "routeIndex":route_index, "hops":hops, "targetOutput":route.output_target(),
+            "outputSurplus":Amount::checked(&route.amount_out.0 - &route.output_target().0)?,
+        }));
+    }
+    Ok(json!(settlements))
+}
+
+pub(super) fn settlement_hash(plan_hash: &str, settlements: &Value) -> Result<String> {
+    hash(&("exact-out-route-settlement/v1", plan_hash, settlements))
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -575,6 +633,8 @@ impl Api {
                 .iter()
                 .flat_map(|r| r.edges.iter().map(|e| e.pool_id.as_str())),
         )?;
+        let settlements = route_settlements(&plan.allocation)?;
+        let settlement_hash = settlement_hash(&plan.plan_hash, &settlements)?;
         let mut response = json!({
             "protocolViewIds":protocol_view_ids,
             "quoteId": quote_id, "requestHash": request_hash, "kind": "EXACT_OUT",
@@ -593,6 +653,7 @@ impl Api {
             "unusedInputBudget": plan.allocation.unused_input_budget, "refund": "0",
             "netSellAmountEstimate": Value::Null, "costs": cost_fallback::costs(&self.config.config.routing.route_activation_cost),
             "routes": plan.allocation.routes, "planHash": plan.plan_hash,
+            "routeSettlements": settlements, "routeSettlementHash": settlement_hash,
             "verification": {"level": "INDICATIVE", "success": false, "reason": "INDEPENDENT_SIMULATION_UNAVAILABLE"},
             "validity": {"expiresAtMs": expires, "canonicalEpoch": view.reference.canonical_epoch},
             "quality": quality

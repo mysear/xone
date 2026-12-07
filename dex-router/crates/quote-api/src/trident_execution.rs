@@ -190,7 +190,7 @@ pub(super) async fn build(
             return Ok(None);
         };
         let context = &quote.plan.context;
-        let bound = api.replay_for_build(deadline, || {
+        let (bound, settlement) = api.replay_for_build(deadline, || {
             let replay = xone_optimizer::exact_out::evaluate_allocation(
                 &quote.view.pools,
                 &[xone_optimizer::exact_out::ExactOutProposal {
@@ -207,7 +207,15 @@ pub(super) async fn build(
             if hash(&replay)? != hash(allocation)? {
                 return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
             }
-            trident::bind_exact_out(&quote.plan, &quote.view.pools, executor)
+            let settlements = super::exact_out::route_settlements(&replay)?;
+            let digest = super::exact_out::settlement_hash(&quote.plan.plan_hash, &settlements)?;
+            if quote.response.get("routeSettlements").is_some_and(|stored| stored != &settlements)
+                || quote.response.get("routeSettlementHash").is_some_and(|stored| stored != &digest)
+            {
+                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+            }
+            let bound = trident::bind_exact_out(&quote.plan, &quote.view.pools, executor)?;
+            Ok((bound, (settlements, digest)))
         })?;
         (
             &quote.view,
@@ -216,7 +224,7 @@ pub(super) async fn build(
             quote.expires,
             &quote.plan.plan_hash,
             bound,
-            None,
+            Some(settlement),
         )
     } else {
         return Ok(None);
