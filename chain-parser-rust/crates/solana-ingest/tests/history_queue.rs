@@ -430,6 +430,7 @@ fn adjacent_pages_compare_both_block_hashes_after_reopen_in_either_order() {
 
 #[test]
 fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::json;
 
     let limits = HistoryLimits {
@@ -454,15 +455,20 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
     let claim = q.claim(now).unwrap().unwrap();
     let mut block = history_block(1, 1, 0, 0);
     block.hash = claim.head.parent_hash.clone();
+    let payer = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+    let mut message = vec![1, 0, 0, 1]; // One writable signer and one static account.
+    message.extend_from_slice(payer.public_key().as_ref());
+    message.extend_from_slice(&[2; 32]);
+    message.push(0); // No instructions.
     block.transactions = json!([{
         "version":"legacy",
         "meta":{"err":null,"fee":5000,"preBalances":[6000],"postBalances":[1000],
                 "logMessages":["S".repeat(24 << 10)]},
-        "transaction":{"signatures":[bs58::encode([9; 64]).into_string()],
+        "transaction":{"signatures":[bs58::encode(payer.sign(&message)).into_string()],
                        "message":{"header":{"numRequiredSignatures":1,
                                             "numReadonlySignedAccounts":0,
                                             "numReadonlyUnsignedAccounts":0},
-                                  "accountKeys":[bs58::encode([1u8;32]).into_string()],
+                                  "accountKeys":[bs58::encode(payer.public_key().as_ref()).into_string()],
                                   "instructions":[],
                                   "recentBlockhash":bs58::encode([2u8;32]).into_string()}},
     }]);
@@ -512,6 +518,22 @@ fn history_archives_keep_exact_response_bytes_within_the_page_budget() {
             .unwrap_err()
             .0,
         "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+    );
+    let mut changed_message = invalid.clone();
+    let full = changed_message
+        .raw
+        .iter_mut()
+        .find(|receipt| receipt.params[1]["transactionDetails"] == "full")
+        .unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&full.response).unwrap();
+    body["result"]["transactions"][0]["transaction"]["message"]["recentBlockhash"] =
+        json!(bs58::encode([3u8; 32]).into_string());
+    full.response = serde_json::to_vec(&body).unwrap();
+    assert_eq!(
+        HistoryPage::decode(&serde_json::to_vec(&changed_message).unwrap())
+            .unwrap_err()
+            .0,
+        "HISTORY_TRANSACTION_SIGNATURE_INVALID"
     );
     assert_eq!(
         q.complete(&claim, invalid, now).unwrap_err().0,

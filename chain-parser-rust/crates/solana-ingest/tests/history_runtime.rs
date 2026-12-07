@@ -313,6 +313,30 @@ fn write_json(path: &Path, value: &impl serde::Serialize) {
 fn blockhash(slot: u64) -> String {
     bs58::encode([slot as u8; 32]).into_string()
 }
+fn signed_history_v1() -> Value {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    static BODY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        let payer = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let mut message = vec![0x81, 1, 0, 0];
+        message.extend_from_slice(&4u32.to_le_bytes()); // Compute-unit limit only.
+        message.extend_from_slice(&[0; 32]); // Lifetime specifier.
+        message.extend_from_slice(&[0, 1]); // Zero instructions, one static account.
+        message.extend_from_slice(payer.public_key().as_ref());
+        message.extend_from_slice(&300_000u32.to_le_bytes());
+        json!({
+            "signatures": [bs58::encode(payer.sign(&message)).into_string()],
+            "message": {
+                "accountKeys": [bs58::encode(payer.public_key().as_ref()).into_string()],
+                "instructions": [], "recentBlockhash": blockhash(0),
+                "header": {"numRequiredSignatures": 1, "numReadonlySignedAccounts": 0,
+                           "numReadonlyUnsignedAccounts": 0},
+                "transactionConfig": {"computeUnitLimit": 300000}
+            }
+        })
+    });
+    BODY.clone()
+}
 fn varint(mut n: u64) -> Vec<u8> {
     let mut out = vec![];
     while n >= 128 {
@@ -820,14 +844,7 @@ async fn public_history_rpc(
                 {
                     json!([{
                         "version": if mode == 9 { 2 } else { 1 },
-                        "transaction": {
-                            "signatures": [bs58::encode([9u8; 64]).into_string()],
-                            "message": {"accountKeys":[blockhash(1)], "instructions":[], "recentBlockhash":blockhash(0),
-                                        "header":{"numRequiredSignatures":1,
-                                                  "numReadonlySignedAccounts":0,
-                                                  "numReadonlyUnsignedAccounts":0},
-                                        "transactionConfig":{"computeUnitLimit":300000}}
-                        },
+                        "transaction": signed_history_v1(),
                         "meta": {"fee":5000,"err":null,"preBalances":[6000],"postBalances":[1000]}
                     }])
                 } else {

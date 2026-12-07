@@ -38,5 +38,7 @@ mod token_program;
 #[path = "service_checkpoint_remote.rs"]
 mod checkpoint_remote;
 mod history_projection;
+mod history_transaction;
 pub mod history_queue;
 pub mod history_runtime;
+mod transaction_signatures;

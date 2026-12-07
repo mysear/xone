@@ -3,6 +3,7 @@ use crate::{
     checkpoint_remote::Remote,
     history_projection,
     history_queue::*,
+    history_transaction,
     rpc::{build_client, provider_deadline},
     store::Store,
     stream::advance_inner_stack_height,
@@ -44,18 +45,7 @@ fn supported_transaction_version(transaction: &Value, advertised: u64) -> bool {
         Some(version) => version.as_u64().is_some_and(|n| {
             n <= advertised
                 && if n == 1 {
-                    config.as_object().is_some_and(|fields| {
-                        fields.iter().all(|(name, value)| {
-                            let max = match name.as_str() {
-                                "priorityFee" => u64::MAX,
-                                "computeUnitLimit" | "loadedAccountsDataSizeLimit" | "heapSize" => {
-                                    u64::from(u32::MAX)
-                                }
-                                _ => return false,
-                            };
-                            value.is_null() || value.as_u64().is_some_and(|value| value <= max)
-                        })
-                    })
+                    history_transaction::config(config).is_some()
                 } else {
                     config.is_null()
                 }
@@ -205,6 +195,60 @@ mod transaction_version_tests {
             verify_block_signatures(transactions, &witnessed["signatures"]).unwrap();
             verify_block_signatures(compact_transactions, &witnessed["signatures"]).unwrap();
         }
+        let mut legacy_body = transactions
+            .iter()
+            .find(|tx| tx["version"] == "legacy")
+            .unwrap()
+            .clone();
+        legacy_body["transaction"]["message"]["recentBlockhash"] =
+            json!(bs58::encode([7; 32]).into_string());
+        let mut lookup_body = transactions
+            .iter()
+            .find(|tx| {
+                tx["version"] == 0
+                    && tx["transaction"]["message"]["addressTableLookups"]
+                        .as_array()
+                        .is_some_and(|lookups| !lookups.is_empty())
+            })
+            .unwrap()
+            .clone();
+        lookup_body["transaction"]["message"]["addressTableLookups"][0]["accountKey"] =
+            json!(bs58::encode([8; 32]).into_string());
+        let mut v1_body = transactions
+            .iter()
+            .find(|tx| tx["version"] == 1)
+            .unwrap()
+            .clone();
+        let config = &mut v1_body["transaction"]["message"]["transactionConfig"];
+        let priority = config["priorityFee"].as_u64().unwrap_or_default();
+        config["priorityFee"] = json!(priority ^ 1);
+        for changed in [legacy_body, lookup_body, v1_body] {
+            let signatures = json!([changed["transaction"]["signatures"][0]]);
+            assert_eq!(
+                verify_block_signatures(&[changed], &signatures)
+                    .unwrap_err()
+                    .0,
+                "HISTORY_TRANSACTION_SIGNATURE_INVALID"
+            );
+        }
+        let mut oversized = transactions
+            .iter()
+            .find(|tx| {
+                tx["version"] == 1
+                    && tx["transaction"]["message"]["instructions"]
+                        .as_array()
+                        .is_some_and(|instructions| !instructions.is_empty())
+            })
+            .unwrap()
+            .clone();
+        oversized["transaction"]["message"]["instructions"][0]["accounts"] = json!(vec![0; 256]);
+        let signatures = json!([oversized["transaction"]["signatures"][0]]);
+        assert_eq!(
+            verify_block_signatures(&[oversized], &signatures)
+                .unwrap_err()
+                .0,
+            "HISTORY_TRANSACTION_SIGNED_MESSAGE"
+        );
         let mut reordered: Vec<_> = transactions
             .iter()
             .map(|tx| tx["transaction"]["signatures"][0].clone())
@@ -231,7 +275,13 @@ mod transaction_version_tests {
             .clone();
         legacy.as_object_mut().unwrap().remove("version");
         let old_block = json!({"transactions": [legacy]});
-        assert_eq!(block_transactions(&json!({}), &old_block).unwrap().len(), 1);
+        let old_transactions = block_transactions(&json!({}), &old_block).unwrap();
+        assert_eq!(old_transactions.len(), 1);
+        verify_block_signatures(
+            old_transactions,
+            &json!([legacy["transaction"]["signatures"][0]]),
+        )
+        .unwrap();
         for version in [0, 2] {
             assert_eq!(
                 block_transactions(&json!({"maxSupportedTransactionVersion": version}), block)
@@ -770,6 +820,16 @@ fn verify_block_signatures_with_cancel(
             return Err(mismatch());
         }
     }
+    verify_transaction_bodies(transactions, cancelled)
+}
+
+fn verify_transaction_bodies(transactions: &[Value], cancelled: &impl Fn() -> bool) -> Result<()> {
+    for transaction in transactions {
+        if cancelled() {
+            return Err(err("HISTORY_CANCELLED"));
+        }
+        history_transaction::verify(transaction)?;
+    }
     Ok(())
 }
 
@@ -928,6 +988,8 @@ fn page_evidence_conflict(error: &xone_domain::Error) -> bool {
             | "HISTORY_TRANSACTIONS_UNKNOWN"
             | "HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"
             | "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+            | "HISTORY_TRANSACTION_SIGNATURE_INVALID"
+            | "HISTORY_TRANSACTION_SIGNED_MESSAGE"
             | "HISTORY_TRANSACTION_STATUS"
             | "HISTORY_TRANSACTION_EXECUTION_METADATA"
             | "HISTORY_TRANSACTION_INSTRUCTION"
@@ -2522,17 +2584,18 @@ impl PublicSource {
             if let Some(contents) = expected.contents {
                 let read = || {
                     let transactions = block_transactions_with_cancel(&receipt.params[1], &block, &cancelled)?;
-                    restore_block_contents(transactions, &cancelled)
+                    let read = restore_block_contents(transactions, &cancelled)?;
+                    if read.signatures != contents.signatures {
+                        return Err(err("HISTORY_RESTORE_SIGNATURE_CONFLICT"));
+                    }
+                    if read.transactions != contents.transactions {
+                        return Err(err("HISTORY_RESTORE_TRANSACTION_CONFLICT"));
+                    }
+                    verify_transaction_bodies(transactions, &cancelled)
                 };
-                let read = read().map_err(|error| {
+                read().map_err(|error| {
                     if cancelled() { err("HISTORY_SOURCE_DEADLINE") } else { error }
                 })?;
-                if read.signatures != contents.signatures {
-                    return Err(err("HISTORY_RESTORE_SIGNATURE_CONFLICT"));
-                }
-                if read.transactions != contents.transactions {
-                    return Err(err("HISTORY_RESTORE_TRANSACTION_CONFLICT"));
-                }
             }
             Ok((
                 RestoreBlockWitness {

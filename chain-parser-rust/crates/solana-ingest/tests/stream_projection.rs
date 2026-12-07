@@ -378,7 +378,11 @@ fn full_block() -> Vec<u8> {
 }
 
 fn full_block_with(account: &[u8], transaction: &[u8]) -> Vec<u8> {
-    [
+    full_block_with_entries(account, transaction, &[])
+}
+
+fn full_block_with_entries(account: &[u8], transaction: &[u8], entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut block = [
         scalar(1, 11),
         bytes(2, hash(11).as_bytes()),
         scalar(7, 10),
@@ -387,10 +391,14 @@ fn full_block_with(account: &[u8], transaction: &[u8]) -> Vec<u8> {
         bytes(6, transaction),
         scalar(10, 1),
         bytes(11, account),
-        scalar(12, 0),
+        scalar(12, entries.len() as u64),
         scalar(14, 123),
     ]
-    .concat()
+    .concat();
+    for entry in entries {
+        block.extend(bytes(13, entry));
+    }
+    block
 }
 #[test]
 fn pinned_account_and_transaction_fields_preserve_native_identity_and_nested_bytes() {
@@ -531,6 +539,48 @@ fn native_full_block_and_metadata_counts_project_without_making_a_scope_seal() {
         YellowstoneEvent::Metadata(_)
     ));
 }
+
+#[test]
+fn native_entry_ranges_cover_the_block_in_entry_index_order() {
+    let entry = |index, start, count, hash: &[u8]| {
+        [
+            scalar(1, 11),
+            scalar(2, index),
+            scalar(3, 0),
+            bytes(4, hash),
+            scalar(5, count),
+            scalar(6, start),
+            scalar(7, 123),
+        ]
+        .concat()
+    };
+    let data = entry(0, 0, 1, &[3; 32]);
+    let tick = entry(1, 1, 0, &[4; 32]);
+    let project = |entries: &[Vec<u8>]| {
+        let block = full_block_with_entries(&info(), &tx_info(), entries);
+        project_yellowstone(&record(bytes(5, &block)), limits())
+    };
+    let ordered = [tick.clone(), data.clone()];
+    let YellowstoneEvent::ProviderBlock(block) = project(&ordered).unwrap() else {
+        panic!("expected a full block");
+    };
+    assert_eq!(block.entries, ordered);
+
+    for changed in [
+        vec![entry(0, 1, 1, &[3; 32]), tick.clone()],
+        vec![data.clone(), entry(1, 0, 0, &[4; 32])],
+        vec![data.clone(), entry(1, 1, u64::MAX, &[4; 32])],
+        vec![entry(0, 0, 0, &[3; 32])],
+        vec![entry(0, 0, 1, &[3; 31])],
+    ] {
+        assert_eq!(project(&changed).unwrap_err().0, "STREAM_PROVIDER_ENTRY_LAYOUT");
+    }
+    assert_eq!(
+        project(&[data.clone(), data]).unwrap_err().0,
+        "STREAM_PROVIDER_BLOCK_CONFLICT"
+    );
+}
+
 #[test]
 fn missing_native_bank_identity_unknown_status_and_partial_tx_are_rejected() {
     for raw in [

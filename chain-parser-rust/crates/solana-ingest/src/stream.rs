@@ -2514,6 +2514,57 @@ fn project_block_time(block: &Fields<'_>, limits: StreamLimits) -> Result<Option
         .transpose()
 }
 
+fn project_block_entries(
+    block: &Fields<'_>,
+    metadata: &BlockMetadata,
+    limits: StreamLimits,
+) -> Result<Vec<Vec<u8>>> {
+    let mut ranges = BTreeMap::new();
+    let mut entries = Vec::new();
+    for raw in block.repeated(13) {
+        let raw = raw?;
+        let entry = fields(raw, limits)?;
+        entry.allowed(&[1, 2, 3, 4, 5, 6, 7])?;
+        let index = entry.number(2)?;
+        if entry.number(1)? != metadata.bank.slot
+            || entry.bank_id(7)? != metadata.bank.bank_id
+            || index >= metadata.entry_count
+        {
+            return Err(err("STREAM_PROVIDER_BLOCK_CONFLICT"));
+        }
+        let _num_hashes = entry.number(3)?;
+        if entry.bytes(4)?.len() != 32 {
+            return Err(err("STREAM_PROVIDER_ENTRY_LAYOUT"));
+        }
+        let count = entry.number(5)?;
+        let start = entry.number(6)?;
+        if ranges.insert(index, (start, count)).is_some() {
+            return Err(err("STREAM_PROVIDER_BLOCK_CONFLICT"));
+        }
+        entries.push(raw.to_vec());
+    }
+    // A zero entry_count remains readable for providers and archives that
+    // omit entries. Such a block supplies no entry coverage evidence.
+    if !entries.is_empty() {
+        // Protobuf rows can arrive out of order. In the validator's entry
+        // order, even a tick carries the cumulative transaction index.
+        let mut next = 0u64;
+        for (start, count) in ranges.into_values() {
+            if start != next {
+                return Err(err("STREAM_PROVIDER_ENTRY_LAYOUT"));
+            }
+            next = start
+                .checked_add(count)
+                .filter(|end| *end <= metadata.executed_transaction_count)
+                .ok_or_else(|| err("STREAM_PROVIDER_ENTRY_LAYOUT"))?;
+        }
+        if next != metadata.executed_transaction_count {
+            return Err(err("STREAM_PROVIDER_ENTRY_LAYOUT"));
+        }
+    }
+    Ok(entries)
+}
+
 fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     let f = fields(raw, limits)?;
     f.allowed(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;
@@ -2549,6 +2600,7 @@ fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     {
         return Err(err("STREAM_PROVIDER_BLOCK_COUNT"));
     }
+    let entries = project_block_entries(&f, &metadata, limits)?;
     let transactions = f
         .repeated(6)
         .map(|raw| project_tx_info(raw?, bank.clone(), limits))
@@ -2556,23 +2608,6 @@ fn project_block(raw: &[u8], limits: StreamLimits) -> Result<ProviderBlock> {
     let accounts = f
         .repeated(11)
         .map(|raw| project_account_info(raw?, bank.clone(), false, limits))
-        .collect::<Result<Vec<_>>>()?;
-    let mut indexes = BTreeSet::new();
-    let entries = f
-        .repeated(13)
-        .map(|raw| {
-            let raw = raw?;
-            let entry = fields(raw, limits)?;
-            entry.allowed(&[1, 2, 3, 4, 5, 6, 7])?;
-            if entry.number(1)? != bank.slot
-                || entry.bank_id(7)? != bank.bank_id
-                || entry.number(2)? >= metadata.entry_count
-                || !indexes.insert(entry.number(2)?)
-            {
-                return Err(err("STREAM_PROVIDER_BLOCK_CONFLICT"));
-            }
-            Ok(raw.to_vec())
-        })
         .collect::<Result<Vec<_>>>()?;
     Ok(ProviderBlock {
         metadata,

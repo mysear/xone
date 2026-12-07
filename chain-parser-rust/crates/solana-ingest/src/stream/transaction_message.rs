@@ -1,4 +1,5 @@
 use super::{fields, proto_error, transaction_config, Fields, StreamLimits};
+use crate::transaction_signatures::{self, SignatureError};
 use solana_message::{
     compiled_instruction::CompiledInstruction, v0, v1, Address, Hash, MessageHeader,
     VersionedMessage,
@@ -107,23 +108,17 @@ pub(super) fn verify_signatures(
     if signed.repeated(1).next().transpose()? != Some(primary.as_slice()) {
         return Err(err("STREAM_TRANSACTION_SIGNATURE_MISMATCH"));
     }
-    let header = message.header();
-    let required = usize::from(header.num_required_signatures);
-    let keys = message.static_account_keys();
-    if signed.repeated(1).count() != required
-        || usize::from(header.num_readonly_signed_accounts) >= required
-        || required + usize::from(header.num_readonly_unsigned_accounts) > keys.len()
-    {
+    if signed.repeated(1).count() != usize::from(message.header().num_required_signatures) {
         return Err(proto_error());
     }
-    let bytes = wincode::serialize(message).map_err(|_| proto_error())?;
-    for (raw, key) in signed.repeated(1).zip(keys) {
-        let raw: [u8; 64] = raw?.try_into().map_err(|_| proto_error())?;
-        if !Signature::from(raw).verify(key.as_ref(), &bytes) {
-            return Err(err("STREAM_TRANSACTION_SIGNATURE_INVALID"));
-        }
-    }
-    Ok(())
+    let signatures = signed.repeated(1).map(|raw| {
+        let raw: [u8; 64] = raw.ok()?.try_into().ok()?;
+        Some(Signature::from(raw))
+    });
+    transaction_signatures::verify(message, signatures).map_err(|error| match error {
+        SignatureError::Message => proto_error(),
+        SignatureError::Signature => err("STREAM_TRANSACTION_SIGNATURE_INVALID"),
+    })
 }
 
 fn byte_field(fields: &Fields<'_>, tag: u32) -> Result<u8> {
