@@ -33,9 +33,14 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 	otherPool := swap
 	otherPool.Index, otherPool.Data = "0x3", "0x"
 	otherPool.Topics = []string{v4HistorySwapTopic, block.Hash, swap.Topics[2]}
-	receipts := []Receipt{{TxHash: block.Hash, Logs: []Log{initialize, swap, otherPool}}}
+	position := Log{
+		Address: v.Manager, TxIndex: "0x0", Index: "0x4",
+		Topics: []string{v4HistoryModifyLiquidityTopic, v.PoolID, abiAddress(pool.Token0)},
+		Data:   "0x" + singletonTestInt(-60) + singletonTestInt(120) + singletonTestInt(-3) + block.Hash[2:],
+	}
+	receipts := []Receipt{{TxHash: block.Hash, Logs: []Log{initialize, swap, otherPool, position}}}
 	facts, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, version)
-	if err != nil || len(facts.Swaps) != 1 || len(facts.Liquidity) != 1 {
+	if err != nil || len(facts.Swaps) != 1 || len(facts.Liquidity) != 2 {
 		t.Fatal(facts, err)
 	}
 	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{facts}}
@@ -47,7 +52,21 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 		facts.Liquidity[0].Initialization == nil || facts.Liquidity[0].Initialization.Liquidity != "0" {
 		t.Fatal(facts)
 	}
+	change := facts.Liquidity[1]
+	if change.V4Position == nil || change.V4Position.Owner != pool.Token0 || change.V4Position.Salt != block.Hash ||
+		change.V4Position.LiquidityDelta != "-3" || change.V4Position.TickLower != -60 ||
+		change.V4Position.TickUpper != 120 || change.Amount0 != "" || change.Amount1 != "" {
+		t.Fatal(change)
+	}
 	legacyVersion := strings.TrimSuffix(version, domain.V4HistoryDecoderSuffix)
+	previousVersion := legacyVersion + domain.LegacyV4HistoryDecoderSuffix
+	previous, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, previousVersion)
+	if err != nil || len(previous.Swaps) != 1 || len(previous.Liquidity) != 1 {
+		t.Fatal(previous, err)
+	}
+	if _, err = historyDatasetID(chain, previousVersion); err != nil {
+		t.Fatal(err)
+	}
 	legacy, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, legacyVersion)
 	if err != nil || len(legacy.Swaps)+len(legacy.Liquidity) != 0 {
 		t.Fatal(legacy, err)

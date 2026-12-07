@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 )
 
@@ -32,7 +33,7 @@ func IsAvalancheSettlementDecoder(version string) bool {
 }
 
 func SettlementDecoderBase(version string) string {
-	version = strings.TrimSuffix(version, V4HistoryDecoderSuffix)
+	version, _ = SplitV4HistoryDecoder(version)
 	version, _, _ = SplitConcentratedStateDecoder(version)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
 	return strings.TrimSuffix(version, PairLiquidityDecoderSuffix)
@@ -40,7 +41,18 @@ func SettlementDecoderBase(version string) string {
 
 const CLSwapStateDecoderSuffix = "+cl-swap-state/1"
 const CLInitializationDecoderSuffix = "+cl-initialize/1"
-const V4HistoryDecoderSuffix = "+uniswap-v4-history/1"
+const LegacyV4HistoryDecoderSuffix = "+uniswap-v4-history/1"
+const V4HistoryDecoderSuffix = "+uniswap-v4-history/2"
+
+func SplitV4HistoryDecoder(version string) (string, uint8) {
+	if base, ok := strings.CutSuffix(version, V4HistoryDecoderSuffix); ok {
+		return base, 2
+	}
+	if base, ok := strings.CutSuffix(version, LegacyV4HistoryDecoderSuffix); ok {
+		return base, 1
+	}
+	return version, 0
+}
 
 func SplitConcentratedStateDecoder(version string) (base string, swapState, initialization bool) {
 	base, initialization = strings.CutSuffix(version, CLInitializationDecoderSuffix)
@@ -168,6 +180,7 @@ type FactBlock struct {
 type LiquidityFact struct {
 	Initialization *ConcentratedSwapState       `json:"initialization,omitempty"`
 	Concentrated   *ConcentratedLiquidityChange `json:"concentrated,omitempty"`
+	V4Position     *V4PositionChange            `json:"v4_position,omitempty"`
 	EventID        string                       `json:"event_id"`
 	TxHash         string                       `json:"tx_hash"`
 	TxIndex        uint64                       `json:"tx_index"`
@@ -178,9 +191,9 @@ type LiquidityFact struct {
 	Kind           string                       `json:"kind"`
 	Sender         string                       `json:"sender,omitempty"`
 	Recipient      string                       `json:"recipient,omitempty"`
-	Amount0        Amount                       `json:"amount0"`
-	Amount1        Amount                       `json:"amount1"`
-	AmountUnit     string                       `json:"amount_unit"`
+	Amount0        Amount                       `json:"amount0,omitempty"`
+	Amount1        Amount                       `json:"amount1,omitempty"`
+	AmountUnit     string                       `json:"amount_unit,omitempty"`
 }
 
 type ConcentratedLiquidityChange struct {
@@ -189,6 +202,30 @@ type ConcentratedLiquidityChange struct {
 	TickUpper int32  `json:"tick_upper"`
 	Liquidity Amount `json:"liquidity"`
 }
+
+type V4PositionChange struct {
+	Owner          string `json:"owner"`
+	Salt           string `json:"salt"`
+	TickLower      int32  `json:"tick_lower"`
+	TickUpper      int32  `json:"tick_upper"`
+	LiquidityDelta string `json:"liquidity_delta"`
+}
+
+func (p V4PositionChange) Validate() error {
+	if len(p.LiquidityDelta) > 40 {
+		return errors.New("FACT_V4_POSITION")
+	}
+	delta, ok := new(big.Int).SetString(p.LiquidityDelta, 10)
+	if !ok || delta.String() != p.LiquidityDelta ||
+		(delta.Sign() >= 0 && delta.BitLen() > 127) ||
+		(delta.Sign() < 0 && delta.Cmp(new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 127))) < 0) ||
+		ValidateEVMAddress(p.Owner) != nil || !rawEVMHash(p.Salt) ||
+		p.TickLower < MinV3Tick || p.TickUpper > MaxV3Tick || p.TickLower >= p.TickUpper {
+		return errors.New("FACT_V4_POSITION")
+	}
+	return nil
+}
+
 type FactBatch struct {
 	SchemaVersion  uint32      `json:"schema_version"`
 	DecoderVersion string      `json:"decoder_version"`
@@ -213,8 +250,8 @@ func ValidV4HistoryPoolID(id string) bool {
 }
 
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	historyDecoder, v4 := strings.CutSuffix(f.DecoderVersion, V4HistoryDecoderSuffix)
-	if v4 && kind != "BLOCK_COMMIT" {
+	historyDecoder, v4 := SplitV4HistoryDecoder(f.DecoderVersion)
+	if v4 != 0 && kind != "BLOCK_COMMIT" {
 		return errors.New("FACT_KIND")
 	}
 	decoder, clSwap, clInit := SplitConcentratedStateDecoder(historyDecoder)
@@ -268,7 +305,7 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 				return errors.New("FACT_LFJ_BIN_ID")
 			}
 			if state := s.Concentrated; state != nil {
-				if !clSwap && !(v4 && ValidV4HistoryPoolID(s.PoolID)) {
+				if !clSwap && !(v4 != 0 && ValidV4HistoryPoolID(s.PoolID)) {
 					return errors.New("FACT_CL_SWAP_STATE")
 				}
 				if err := state.Validate(); err != nil {
@@ -295,14 +332,16 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			cl := clLiquidity && position != nil && event.AmountUnit == TokenAtomAmountUnit
 			pair := position == nil && pairLiquidity && event.AmountUnit == TokenAtomAmountUnit
 			tridentEvent := strings.HasSuffix(decoder, TridentLiquidityDecoderSuffix) && event.AmountUnit == BentoBoxShareAmountUnit
-			v4Pool := v4 && ValidV4HistoryPoolID(event.PoolID)
+			v4Pool := v4 != 0 && ValidV4HistoryPoolID(event.PoolID)
 			init := (clInit || v4Pool) && event.Initialization != nil && position == nil && event.AmountUnit == TokenAtomAmountUnit
-			if (!pair && !tridentEvent && !cl && !init) || position != nil && !cl ||
+			v4Position := v4 >= 2 && v4Pool && event.V4Position != nil && position == nil && event.Initialization == nil
+			if (!pair && !tridentEvent && !cl && !init && !v4Position) || position != nil && !cl ||
+				(event.V4Position != nil) != v4Position ||
 				(event.Initialization != nil) != init || event.EventID != id ||
 				seen[id] || indices[event.LogIndex] || !rawEVMHash(event.TxHash) || event.Token0 >= event.Token1 {
 				return errors.New("FACT_LIQUIDITY_IDENTITY")
 			}
-			if !(v4Pool && init) && (ValidateEVMAddress(event.PoolID) != nil || event.PoolID == SingletonZeroAddress) {
+			if !(v4Pool && (init || v4Position)) && (ValidateEVMAddress(event.PoolID) != nil || event.PoolID == SingletonZeroAddress) {
 				return errors.New("FACT_LIQUIDITY_IDENTITY")
 			}
 			for _, address := range []string{event.Token0, event.Token1} {
@@ -313,7 +352,18 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			if j > 0 && (event.LogIndex <= b.Liquidity[j-1].LogIndex || event.TxIndex < b.Liquidity[j-1].TxIndex) {
 				return errors.New("FACT_EVENT_SEQUENCE")
 			}
-			if init {
+			if v4Position {
+				if event.Kind != "MODIFY_LIQUIDITY" || event.Sender != "" || event.Recipient != "" ||
+					event.Amount0 != "" || event.Amount1 != "" || event.AmountUnit != "" {
+					return errors.New("FACT_V4_POSITION")
+				}
+				if err := event.V4Position.Validate(); err != nil {
+					return err
+				}
+				seen[id] = true
+				indices[event.LogIndex] = true
+				continue
+			} else if init {
 				if event.Kind != "INITIALIZE" || event.Sender != "" || event.Recipient != "" ||
 					event.Amount0 != "0" || event.Amount1 != "0" || event.Initialization.Liquidity != "0" {
 					return errors.New("FACT_CL_INITIALIZATION")

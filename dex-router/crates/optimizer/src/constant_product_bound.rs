@@ -946,18 +946,35 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
         return Some((output * fee_factor, input * fee_denominator, scope));
     }
     let singleton = match pool.protocol.as_str() {
-        "uniswap-v4" | "pancake-infinity-cl" => pool.singleton_cl.as_ref(),
+        "uniswap-v4" | "pancake-infinity-cl" => pool.singleton_cl.as_ref().map(|state| (state, true)),
         "uniswap-v4-advanced" | "pancake-infinity-cl-advanced" => pool
             .singleton_advanced
             .as_ref()
-            .map(|state| &state.snapshot),
+            .map(|state| (&state.snapshot, state.hook_model.is_empty())),
         _ => None,
     };
-    if let Some(state) = singleton {
-        // The supported settlement hook charges both currencies. Ignoring all
-        // hook, protocol and LP fees therefore bounds the trader's rate.
+    if let Some((state, fixed_swap_fee)) = singleton {
         let (output, input) = concentrated_rate(&state.core.sqrt_price_x96, zero_for_one, 96)?;
-        return Some((output, input, Scope::WithSingletonCl));
+        if !fixed_swap_fee {
+            // The modeled hook can override the snapshot's LP fee. All of
+            // its modeled charges are nonnegative, so keep the fee-free bound.
+            return Some((output, input, Scope::WithSingletonCl));
+        }
+        let protocol_fee = if zero_for_one {
+            state.protocol_fee0
+        } else {
+            state.protocol_fee1
+        };
+        let fee = xone_protocol_math::singleton::combined_swap_fee(state.lp_fee, protocol_fee)?;
+        let factor = 1_000_000u64.checked_sub(fee)?;
+        if factor == 0 {
+            return None;
+        }
+        return Some((
+            output * factor,
+            input * 1_000_000u64,
+            Scope::WithSingletonCl,
+        ));
     }
     if orca::supports_swap_profile(&pool.protocol) {
         let state = pool.orca_whirlpool.as_ref()?;

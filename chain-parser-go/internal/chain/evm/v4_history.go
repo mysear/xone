@@ -14,6 +14,7 @@ import (
 // PoolManager events from Uniswap/v4-core bea7f6d1.
 var v4HistorySwapTopic = "0x" + hex.EncodeToString(singletonKeccak([]byte("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)")))
 var v4HistoryInitializeTopic = "0x" + hex.EncodeToString(singletonKeccak([]byte("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")))
+var v4HistoryModifyLiquidityTopic = "0x" + hex.EncodeToString(singletonKeccak([]byte("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)")))
 
 func v4HistoryPool(pool config.PoolConfig) bool {
 	v := pool.SingletonCL
@@ -26,7 +27,7 @@ func v4HistoryPool(pool config.PoolConfig) bool {
 	return err == nil && v.PoolID == id && pool.ID == v.Manager+"/"+id
 }
 
-func decodeV4History(ctx context.Context, facts *domain.FactBlock, receipts []Receipt, pools []config.PoolConfig) error {
+func decodeV4History(ctx context.Context, facts *domain.FactBlock, receipts []Receipt, pools []config.PoolConfig, positions bool) error {
 	scope := map[string]map[string]config.PoolConfig{}
 	for _, pool := range pools {
 		if err := ctx.Err(); err != nil {
@@ -50,7 +51,7 @@ func decodeV4History(ctx context.Context, facts *domain.FactBlock, receipts []Re
 				continue
 			}
 			topic := strings.ToLower(log.Topics[0])
-			if topic != v4HistorySwapTopic && topic != v4HistoryInitializeTopic {
+			if topic != v4HistorySwapTopic && topic != v4HistoryInitializeTopic && !(positions && topic == v4HistoryModifyLiquidityTopic) {
 				continue
 			}
 			if len(log.Topics) < 2 || !receiptHex(log.Topics[1], 32) {
@@ -90,10 +91,42 @@ func decodeV4History(ctx context.Context, facts *domain.FactBlock, receipts []Re
 					PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1, Initialization: post,
 					Kind: "INITIALIZE", Amount0: "0", Amount1: "0", AmountUnit: domain.TokenAtomAmountUnit,
 				})
+			case v4HistoryModifyLiquidityTopic:
+				change, err := decodeV4HistoryPosition(log, pool.SingletonCL.TickSpacing)
+				if err != nil {
+					return err
+				}
+				facts.Liquidity = append(facts.Liquidity, domain.LiquidityFact{
+					EventID: id, TxHash: receipt.TxHash, TxIndex: tx, LogIndex: index,
+					PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1,
+					Kind: "MODIFY_LIQUIDITY", V4Position: change,
+				})
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+func decodeV4HistoryPosition(log Log, spacing int32) (*domain.V4PositionChange, error) {
+	if len(log.Topics) != 3 || !receiptHex(log.Data, 128) {
+		return nil, errors.New("V4_HISTORY_POSITION_ABI")
+	}
+	raw, _ := hex.DecodeString(log.Data[2:])
+	lower, err0 := wordInt(raw[:32], 24)
+	upper, err1 := wordInt(raw[32:64], 24)
+	delta, err2 := wordInt(raw[64:96], 128)
+	if err0 != nil || err1 != nil || err2 != nil || spacing <= 0 ||
+		lower.Int64()%int64(spacing) != 0 || upper.Int64()%int64(spacing) != 0 {
+		return nil, errors.New("V4_HISTORY_POSITION_ABI")
+	}
+	change := &domain.V4PositionChange{
+		Owner: v4HistoryAddressWord(log.Topics[2]), Salt: "0x" + hex.EncodeToString(raw[96:]),
+		TickLower: int32(lower.Int64()), TickUpper: int32(upper.Int64()), LiquidityDelta: delta.String(),
+	}
+	if err := change.Validate(); err != nil {
+		return nil, err
+	}
+	return change, nil
 }
 
 func v4HistoryAddressWord(topic string) string {

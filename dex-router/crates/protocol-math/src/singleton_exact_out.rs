@@ -1,7 +1,7 @@
 //! Output-driven singleton CL swaps. The native delta sign differs from V3.
 use super::{
-    amount0_delta, amount1_delta, ceil_div, cross_liquidity, next_tick, SETTLEMENT_HOOK_FEE,
-    SETTLEMENT_HOOK_SPECIFIED, SETTLEMENT_HOOK_UNSPECIFIED,
+    amount0_delta, amount1_delta, ceil_div, combined_swap_fee, cross_liquidity, next_tick,
+    SETTLEMENT_HOOK_FEE, SETTLEMENT_HOOK_SPECIFIED, SETTLEMENT_HOOK_UNSPECIFIED,
 };
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
@@ -130,8 +130,8 @@ fn quote_core_exact_out(
     } else {
         singleton.protocol_fee1
     };
-    let combined = u64::from(protocol_fee) + u64::from(lp_fee)
-        - u64::from(protocol_fee) * u64::from(lp_fee) / 1_000_000;
+    let combined = combined_swap_fee(lp_fee, protocol_fee)
+        .ok_or_else(|| err("SINGLETON_LP_FEE_MISMATCH"))?;
     if combined >= 1_000_000 {
         return Err(err("SINGLETON_NO_OUTPUT_FEE"));
     }

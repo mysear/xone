@@ -258,9 +258,9 @@ func HistoryDatasetID(chain config.Chain) (string, error) {
 }
 
 func historyDecoderInScope(chain config.Chain, version string) bool {
-	current, v4 := strings.CutSuffix(HistorySwapDecoderVersion(chain), domain.V4HistoryDecoderSuffix)
-	version, wantsV4 := strings.CutSuffix(version, domain.V4HistoryDecoderSuffix)
-	if wantsV4 && !v4 {
+	current, v4 := domain.SplitV4HistoryDecoder(HistorySwapDecoderVersion(chain))
+	version, wantsV4 := domain.SplitV4HistoryDecoder(version)
+	if wantsV4 > v4 {
 		return false
 	}
 	withoutState, _, _ := domain.SplitConcentratedStateDecoder(current)
@@ -307,9 +307,9 @@ func historyDatasetID(chain config.Chain, version string) (string, error) {
 	}
 	pools := []config.PoolConfig{}
 	seen := map[string]bool{}
-	v4 := strings.HasSuffix(version, domain.V4HistoryDecoderSuffix)
+	_, v4 := domain.SplitV4HistoryDecoder(version)
 	for _, p := range chain.Pools {
-		if !swapFactPool(chain.Key, p, version) && !(v4 && v4HistoryPool(p)) {
+		if !swapFactPool(chain.Key, p, version) && !(v4 != 0 && v4HistoryPool(p)) {
 			continue
 		}
 		key := strings.ToLower(p.ID)

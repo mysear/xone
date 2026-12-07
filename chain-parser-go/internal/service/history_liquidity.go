@@ -95,7 +95,7 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 		write(w, http.StatusConflict, map[string]string{"error": "HISTORY_BLOCK_CHANGED"})
 		return
 	}
-	decoder, v4 := strings.CutSuffix(view.Facts.DecoderVersion, domain.V4HistoryDecoderSuffix)
+	decoder, v4 := domain.SplitV4HistoryDecoder(view.Facts.DecoderVersion)
 	decoder, _, initialization := domain.SplitConcentratedStateDecoder(decoder)
 	decoder, clLiquidity := strings.CutSuffix(decoder, domain.CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, domain.PairLiquidityDecoderSuffix)
@@ -103,7 +103,7 @@ func (s *Service) historyLiquidity(w http.ResponseWriter, r *http.Request, write
 		DatasetID: view.DatasetID, Revision: view.Revision, Decoder: view.Facts.DecoderVersion,
 		Block: block.Block, PoolID: poolID, Events: []domain.LiquidityFact{},
 		LiquidityDecoded: initialization || clLiquidity || pairLiquidity || strings.HasSuffix(decoder, domain.TridentLiquidityDecoderSuffix) ||
-			v4 && (poolID == "" || domain.ValidV4HistoryPoolID(poolID)),
+			v4 != 0 && (poolID == "" || domain.ValidV4HistoryPoolID(poolID)),
 	}
 	start := 0
 	if hasAfter {

@@ -9,6 +9,16 @@ use xone_domain::{
     Amount, Pool, Result,
 };
 
+/// PoolManager charges the protocol fee before applying the LP fee.
+pub fn combined_swap_fee(lp_fee: u32, protocol_fee: u32) -> Option<u64> {
+    if lp_fee > 1_000_000 || protocol_fee > 1_000_000 {
+        return None;
+    }
+    let lp_fee = u64::from(lp_fee);
+    let protocol_fee = u64::from(protocol_fee);
+    Some(protocol_fee + lp_fee - protocol_fee * lp_fee / 1_000_000)
+}
+
 fn ceil_div(n: BigUint, d: &BigUint) -> Result<BigUint> {
     if d.is_zero() {
         return Err(err("SINGLETON_DIVISION_BY_ZERO"));
@@ -206,8 +216,8 @@ fn quote_core(
     } else {
         singleton.protocol_fee1
     };
-    let combined = u64::from(protocol_fee) + u64::from(lp_fee)
-        - u64::from(protocol_fee) * u64::from(lp_fee) / 1_000_000;
+    let combined = combined_swap_fee(lp_fee, protocol_fee)
+        .ok_or_else(|| err("SINGLETON_LP_FEE_MISMATCH"))?;
     if combined > 1_000_000 || !advanced && combined == 1_000_000 {
         return Err(err("SINGLETON_NO_OUTPUT_FEE"));
     }

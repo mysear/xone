@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use xone_domain::{Amount, Pool};
 use xone_optimizer::{
+    constant_product_bound::{evaluate, Objective},
     exact_out::{evaluate_allocation, optimize, ExactOutProposal},
     OptimizationLimits,
 };
@@ -16,6 +17,37 @@ fn corpus() -> Value {
     )
     .unwrap()
 }
+
+#[test]
+fn singleton_bound_includes_directional_protocol_and_lp_fees() {
+    let mut pool: Pool = serde_json::from_value(corpus()["grids"][0]["pools"][0].clone()).unwrap();
+    let state = pool.singleton_cl.as_mut().unwrap();
+    state.protocol_fee0 = 200;
+    state.protocol_fee1 = 600;
+    let input: Amount = "1000000".parse().unwrap();
+    for (zero_for_one, output_bound) in [(true, "996800"), (false, "996401")] {
+        let edge = Edge {
+            orca_two_hop: false,
+            from_token: None,
+            protocol: pool.protocol.clone(),
+            pool_id: pool.pool_id.clone(),
+            zero_for_one,
+            to: if zero_for_one { pool.token1.clone() } else { pool.token0.clone() },
+        };
+        let output =
+            xone_protocol_math::quote_exact_in(&pool, &input, zero_for_one).unwrap().amount_out;
+        let bound = evaluate(
+            std::slice::from_ref(&pool),
+            [std::slice::from_ref(&edge)],
+            Objective::ExactIn { input: &input, selected_output: &output },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(serde_json::to_value(bound).unwrap()["limitAtoms"], output_bound);
+        assert!(output <= output_bound.parse().unwrap());
+    }
+}
+
 #[test]
 fn singleton_capacity_allocation_matches_native_grid() {
     let f = corpus();
