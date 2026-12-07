@@ -287,6 +287,10 @@ impl Parser {
         try_replay: bool,
     ) -> Result<()> {
         let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
+        {
+            let _actor = self.chain_actors[&chain.key].lock().await;
+            self.recover_prepared_owner(chain, false).await?;
+        }
         if !path.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let mut store = self.stores[&chain.key]
@@ -318,12 +322,13 @@ impl Parser {
             max_records: cfg.max_wal_records,
         };
         let mut wal = FrameWal::open(&path, &chain.key, wal_limits)?;
-        let (durable_commit, budget_reached) = {
+        let (durable_commit, budget_reached, mut captured_manifest_bytes) = {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
             let refs = store.active_manifest_refs()?;
+            let captured_bytes = crate::wal_segments::prune_captured_manifests(&path, &refs)?;
             let proof = if refs.is_empty() {
                 None
             } else {
@@ -339,7 +344,7 @@ impl Parser {
                     wal.retained_bytes() as u64,
                     crate::wal_segments::catalog_bytes(&path)?,
                 )?;
-            (proof, budget_reached)
+            (proof, budget_reached, captured_bytes)
         };
         let recovered = wal.recovery_cursor();
         let interrupted_rotation = path
@@ -428,6 +433,10 @@ impl Parser {
             s.replay_first_available_slot = None;
         });
         let mut retained_estimate = wal.retained_bytes() as u64;
+        let max_capture_bytes = cfg
+            .archive_retention
+            .as_ref()
+            .map_or(cfg.max_wal_bytes as u64, |retention| retention.max_bytes);
         let writer = StreamWalWriter::open(wal, cfg.wal_ack_timeout_ms)?;
         let mut rotation = None;
         let result = async {
@@ -660,16 +669,25 @@ impl Parser {
                     let proof = proofs
                         .remove(&committed.bank)
                         .ok_or_else(|| err("BANK_MANIFEST_REQUIRED"))?;
+                    let filename = format!(
+                        "{}-{}-{}.json",
+                        record.frame.source.session_id, committed.bank.slot, committed.bank.bank_id
+                    );
+                    let (manifest_sha256, captured_bytes) = crate::wal_segments::persist_bank_manifest(
+                        &path,
+                        &filename,
+                        &proof.manifest,
+                        cfg.max_manifest_bytes,
+                        max_capture_bytes.saturating_sub(captured_manifest_bytes),
+                    )?;
+                    captured_manifest_bytes += captured_bytes;
                     // A complete intermediate bank cannot reopen owner scope
                     // or reset its deadline while a higher boundary lacks evidence.
                     if !a.ready() {
                         intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
-                            filename: format!(
-                                "{}-{}-{}.json",
-                                record.frame.source.session_id, committed.bank.slot, committed.bank.bank_id
-                            ),
+                            filename,
                             blockhash: committed.blockhash,
-                            sha256: xone_domain::hash(&proof.manifest)?,
+                            sha256: manifest_sha256,
                             bytes: proof.source_bytes as u64,
                             pool_ids: proof.pool_ids,
                             load_pool_ids: Vec::new(),
@@ -698,7 +716,7 @@ impl Parser {
                         wal_generation: record.wal_generation,
                         wal_cursor: record.cursor.sequence,
                         wal_record_sha256: record.cursor.record_sha256.clone(),
-                        manifest_sha256: xone_domain::hash(&proof.manifest)?,
+                        manifest_sha256,
                         manifest_bytes:proof.source_bytes as u64,
                         manifest_pool_ids: proof.pool_ids.clone(),
                         intermediate_manifests: std::mem::take(&mut intermediate_manifests),
@@ -854,9 +872,9 @@ impl Parser {
             .lock()
             .map_err(|_| err("SOURCE_REFS_LOCK"))?
             .clear();
-        let capacity_reached = result
-            .as_ref()
-            .is_err_and(|error| error.0 == "STREAM_WAL_CAPACITY");
+        let capacity_reached = result.as_ref().is_err_and(|error| {
+            matches!(error.0.as_str(), "STREAM_WAL_CAPACITY" | "WAL_NATIVE_CAPTURE_CAPACITY")
+        });
         if rotation.is_some() || capacity_reached {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let proof = match rotation {
@@ -895,6 +913,9 @@ impl Parser {
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if store.prepared()?.is_some() {
+                return Err(err("WAL_SEGMENT_OWNER_RECONCILE_REQUIRED"));
+            }
             (store.protected_wal_sessions()?, store.active_manifest_refs()?)
         };
         let completed_refs = native_refs.clone();

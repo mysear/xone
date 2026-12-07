@@ -585,9 +585,13 @@ between committed Banks, the segment manifest binds the later raw frames by
 their terminal sequence and digest. Offline audit verifies the entire frame
 chain and assembles Banks only through the owner checkpoint. The single capture
 writer closes before the segment is verified and atomically renamed into an
-archive. Native observation manifests are copied, digest-checked and fsynced into the
-segment before releasing their active-segment references. New active segments use fresh
-source sessions; archive/checkpoint state cannot restore live scope by itself.
+archive. The parser saves a digest-bound copy of each native manifest in
+`CAPTURED_MANIFESTS` before preparing an owner Unit. On restart it reconciles any
+prepared Unit before pruning those copies. Sealing verifies the WAL session,
+manifest identity and digest, syncs the archive copy, then removes the staging
+copy. A pending seal can resume from files already transferred to `NATIVE_MANIFESTS`.
+Each new segment starts fresh source sessions, and the parser establishes live
+authority through a new owner publication.
 The transaction projector checks the notification signature against the first
 signature in the nested signed transaction. It retains the original transaction
 and status bytes. Selected Bank evidence includes the parsed failure flag, fee
@@ -654,9 +658,10 @@ assembled ranges, including the tail of an abandoned session. A Bank with
 missing evidence inside an assembled range fails verification. A change in
 captured scope requires an archive and configuration that describe that scope.
 One segment can contain validated Banks from different configured sources.
-Sealing resolves each manifest through the source recorded in the matching WAL
-session. Retain the source's manifest files until sealing finishes and keep
-those source IDs in the configuration used for offline replay.
+Sealing binds each saved manifest to the source recorded in its WAL session.
+Segments created before local capture can still require the manifest files in
+the original source directory. Keep the recorded source IDs in the configuration
+used for offline replay.
 
 This command produces historical evidence without opening a transport,
 publishing state or granting online readiness.

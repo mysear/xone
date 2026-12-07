@@ -1792,6 +1792,10 @@ async fn normal_failover_replays_from_the_committed_bank_and_seals_both_sources(
     primary.save_manifest(&primary.manifest(&first, 100));
     primary.send_block(&first, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE" && s.committed_cursor == 2).await;
+    let filename = format!("{}-100-200.json", first.session);
+    let active = primary.directory.0.join("state/yellowstone/solana-localnet");
+    assert!(active.join("CAPTURED_MANIFESTS").join(&filename).is_file());
+    std::fs::remove_file(primary.directory.0.join("manifests").join(filename)).unwrap();
     drop(first);
 
     let retry = primary.connection().await;
@@ -1820,6 +1824,7 @@ async fn normal_failover_replays_from_the_committed_bank_and_seals_both_sources(
     assert_eq!(restarted.request.from_slot, Some(102));
     let archive = primary.directory.0.join("state/yellowstone/solana-localnet.archives");
     let segment = std::fs::read_dir(archive).unwrap().next().unwrap().unwrap().path();
+    assert!(!segment.join("CAPTURED_MANIFESTS").exists());
     let manifest: Value = serde_json::from_slice(
         &std::fs::read(segment.join("OWNER_SEGMENT.json")).unwrap(),
     )

@@ -1,6 +1,7 @@
 //! Whole-segment retention for owner-committed captures and raw-only segments.
 //! The sole writer is closed before rename.
-use crate::owner_scope::CommittedWal;
+use crate::bank_manifest::BankManifest;
+use crate::owner_scope::{CommittedWal, NativeManifestRef};
 use crate::stream::{BankId, FrameWal, FrameWalLimits, WalCursor};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,6 +13,8 @@ use xone_domain::{err, Result};
 const MAX_OWNER_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const FRAME_ONLY_MANIFEST: &str = "FRAME_ONLY_SEGMENT.json";
 const FRAME_ONLY_TEMP: &str = "FRAME_ONLY_SEGMENT.tmp";
+const CAPTURED_MANIFESTS: &str = "CAPTURED_MANIFESTS";
+const NATIVE_MANIFEST_TEMP: &str = "manifest.tmp";
 
 pub(crate) fn configured_wal_path(config: &xone_config::ConfigSnapshot, chain: &str) -> PathBuf {
     config
@@ -189,6 +192,7 @@ pub(crate) fn rotate_frame_only(
     if is_frame_only(active)? && read_frame_only_manifest(active, max_bytes)? != manifest {
         return Err(err("WAL_FRAME_ONLY_MANIFEST_BINDING"));
     }
+    prune_captured_manifests(active, &[])?;
     write_segment_manifest(active, FRAME_ONLY_MANIFEST, FRAME_ONLY_TEMP, &manifest, max_bytes)?;
     archive_sealed_segment(
         active,
@@ -341,6 +345,113 @@ pub(crate) fn manifest_filename_key(filename: &str) -> Option<(&str, BankId)> {
         .then_some((session, bank))
 }
 
+/// Preserve the verified manifest before the owner can prepare a Unit referring to it.
+pub(crate) fn persist_bank_manifest(
+    active: &Path,
+    filename: &str,
+    manifest: &BankManifest,
+    max_manifest_bytes: usize,
+    remaining_bytes: u64,
+) -> Result<(String, u64)> {
+    let (session, bank) = manifest_filename_key(filename)
+        .ok_or_else(|| err("WAL_NATIVE_MANIFEST_PATH"))?;
+    if manifest.session_id != session || manifest.bank.anchor().bank != bank {
+        return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+    }
+    let digest = xone_domain::hash(manifest)?;
+    let directory = active.join(CAPTURED_MANIFESTS);
+    let destination = directory.join(filename);
+    if destination.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+        let stored: BankManifest =
+            crate::bank_manifest::read_bounded(&destination, max_manifest_bytes)?;
+        if xone_domain::hash(&stored)? != digest {
+            return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
+        }
+        sync_native_directory(&directory)?;
+        sync_native_directory(active)?;
+        return Ok((digest, 0));
+    }
+    let data = serde_json::to_vec(manifest).map_err(|_| err("WAL_NATIVE_MANIFEST_ENCODING"))?;
+    if data.len() > max_manifest_bytes {
+        return Err(err("WAL_NATIVE_MANIFEST_LIMIT"));
+    }
+    if data.len() as u64 > remaining_bytes {
+        return Err(err("WAL_NATIVE_CAPTURE_CAPACITY"));
+    }
+    std::fs::create_dir_all(&directory).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    write_native_manifest(&directory, filename, &data)?;
+    sync_native_directory(active)?;
+    Ok((digest, data.len() as u64))
+}
+
+/// Call only with a reconciled owner ledger and an exclusive chain actor.
+pub(crate) fn prune_captured_manifests(active: &Path, refs: &[NativeManifestRef]) -> Result<u64> {
+    let directory = active.join(CAPTURED_MANIFESTS);
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(err("WAL_SEGMENT_LAYOUT")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(err("WAL_SEGMENT_READ")),
+    }
+    let entries = std::fs::read_dir(&directory).map_err(|_| err("WAL_SEGMENT_READ"))?;
+    let retained: BTreeSet<_> = refs
+        .iter()
+        .map(|reference| reference.filename.as_str())
+        .collect();
+    let mut bytes = 0u64;
+    let mut changed = false;
+    for (index, entry) in entries.enumerate() {
+        if index >= 10_000 {
+            return Err(err("WAL_SEGMENT_FILE_LIMIT"));
+        }
+        let entry = entry.map_err(|_| err("WAL_SEGMENT_READ"))?;
+        let filename = entry.file_name().into_string().map_err(|_| err("WAL_SEGMENT_LAYOUT"))?;
+        if !entry
+            .file_type()
+            .map_err(|_| err("WAL_SEGMENT_READ"))?
+            .is_file()
+            || (filename != NATIVE_MANIFEST_TEMP && manifest_filename_key(&filename).is_none())
+        {
+            return Err(err("WAL_SEGMENT_LAYOUT"));
+        }
+        if retained.contains(filename.as_str()) {
+            let length = entry.metadata().map_err(|_| err("WAL_SEGMENT_READ"))?.len();
+            if length == 0 {
+                return Err(err("WAL_NATIVE_MANIFEST_LIMIT"));
+            }
+            bytes = bytes
+                .checked_add(length)
+                .ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))?;
+        } else {
+            std::fs::remove_file(entry.path()).map_err(|_| err("WAL_NATIVE_CAPTURE_GC_UNKNOWN"))?;
+            changed = true;
+        }
+    }
+    if bytes == 0 {
+        std::fs::remove_dir(&directory).map_err(|_| err("WAL_NATIVE_CAPTURE_GC_UNKNOWN"))?;
+        sync_native_directory(active)?;
+    } else if changed {
+        sync_native_directory(&directory)?;
+    }
+    Ok(bytes)
+}
+
+fn write_native_manifest(directory: &Path, filename: &str, data: &[u8]) -> Result<()> {
+    let temp = directory.join(NATIVE_MANIFEST_TEMP);
+    let mut file = std::fs::File::create(&temp).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    file.write_all(data)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    std::fs::rename(&temp, directory.join(filename)).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    sync_native_directory(directory)
+}
+
+fn sync_native_directory(directory: &Path) -> Result<()> {
+    std::fs::File::open(directory)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))
+}
+
 /// Caller supplies live references read from the SAME owner ledger after commit.
 /// Protected segments are never evicted to make a budget pass.
 pub(crate) fn rotate(
@@ -350,7 +461,7 @@ pub(crate) fn rotate(
     max_segments: usize,
     max_bytes: u64,
     native_directories: &BTreeMap<String, PathBuf>,
-    native_refs: &[crate::owner_scope::NativeManifestRef],
+    native_refs: &[NativeManifestRef],
 ) -> Result<()> {
     if max_segments == 0 || max_bytes == 0 || proof.cursor.sequence == 0 {
         return Err(err("WAL_SEGMENT_BUDGET"));
@@ -396,7 +507,10 @@ pub(crate) fn rotate(
         }
     }
     let native_archive = active.join("NATIVE_MANIFESTS");
+    let captured = active.join(CAPTURED_MANIFESTS);
     std::fs::create_dir_all(&native_archive).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    // The destination directory must survive before it can replace any captured proof.
+    sync_native_directory(active)?;
     let mut checked_catalogs = BTreeSet::new();
     let max_read_bytes =
         usize::try_from(max_bytes).map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?;
@@ -406,25 +520,35 @@ pub(crate) fn rotate(
         let source_id = sessions
             .get(session)
             .ok_or_else(|| err("WAL_SEGMENT_OWNER_BINDING"))?;
-        let native_directory = native_directories
-            .get(source_id)
-            .ok_or_else(|| err("WAL_SEGMENT_OWNER_BINDING"))?;
-        let source = native_directory.join(&reference.filename);
-        let manifest: crate::bank_manifest::BankManifest = crate::bank_manifest::read_bounded(
-            &source,
-            max_read_bytes,
-        )?;
-        if &manifest.source_id != source_id
-            || manifest.session_id != session
-            || manifest.bank.slot != bank.slot
-            || manifest.bank.bank_id != bank.bank_id
-            || manifest.bank.blockhash != reference.blockhash
-        {
-            return Err(err("WAL_SEGMENT_OWNER_BINDING"));
-        }
-        if xone_domain::hash(&manifest)? != reference.sha256 {
-            return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
-        }
+        let read = |path: &Path| -> Result<BankManifest> {
+            let manifest: BankManifest = crate::bank_manifest::read_bounded(path, max_read_bytes)?;
+            if &manifest.source_id != source_id
+                || manifest.session_id != session
+                || manifest.bank.anchor().bank != bank
+                || manifest.bank.blockhash != reference.blockhash
+            {
+                return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+            }
+            if xone_domain::hash(&manifest)? != reference.sha256 {
+                return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
+            }
+            Ok(manifest)
+        };
+        let local = captured.join(&reference.filename);
+        let destination = native_archive.join(&reference.filename);
+        let has_capture = local.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))?;
+        let (manifest, write) = if has_capture {
+            (read(&local)?, true)
+        } else if let Ok(manifest) = read(&destination) {
+            // A previous seal may have finished this entry before restarting.
+            (manifest, false)
+        } else {
+            // Owner receipts written before local capture still use their source directory.
+            let directory = native_directories
+                .get(source_id)
+                .ok_or_else(|| err("WAL_SEGMENT_OWNER_BINDING"))?;
+            (read(&directory.join(&reference.filename))?, true)
+        };
         let identity = &reference.catalog_identity;
         if !identity.is_empty() {
             if !xone_domain::native_valuation::canonical_hex(identity, 32)
@@ -443,17 +567,26 @@ pub(crate) fn rotate(
                 }
             }
         }
-        let data =
-            serde_json::to_vec(&manifest).map_err(|_| err("WAL_NATIVE_MANIFEST_ENCODING"))?;
-        let mut file = std::fs::File::create(native_archive.join(&reference.filename))
-            .map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
-        file.write_all(&data)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+        if write {
+            let data = serde_json::to_vec(&manifest).map_err(|_| err("WAL_NATIVE_MANIFEST_ENCODING"))?;
+            write_native_manifest(&native_archive, &reference.filename, &data)?;
+        } else {
+            std::fs::File::open(&destination)
+                .and_then(|file| file.sync_all())
+                .map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+        }
+        if has_capture {
+            std::fs::remove_file(local).map_err(|_| err("WAL_NATIVE_CAPTURE_GC_UNKNOWN"))?;
+            sync_native_directory(&captured)?;
+        }
     }
-    std::fs::File::open(&native_archive)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    match std::fs::remove_file(native_archive.join(NATIVE_MANIFEST_TEMP)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(err("WAL_NATIVE_CAPTURE_GC_UNKNOWN")),
+    }
+    sync_native_directory(&native_archive)?;
+    prune_captured_manifests(active, &[])?;
     let bytes = size(active)?;
     if bytes > max_bytes {
         return Err(err("WAL_SEGMENT_BYTE_LIMIT"));
@@ -689,5 +822,48 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn interrupted_seal_reuses_the_saved_manifest_without_a_source_directory() {
+        let dir = Temp::new();
+        let active = dir.0.join("active");
+        let protected = BTreeSet::from(["retained".into()]);
+        let roots = BTreeMap::new();
+        let first = seal(&active, "retained");
+        rotate(&active, first, &protected, 1, 1_000_000, &roots, &[]).unwrap();
+
+        let second = seal(&active, "next");
+        let filename = "next-10-10.json";
+        let manifest: BankManifest = serde_json::from_value(serde_json::json!({
+            "version":1,"chain_key":"solana:localnet","genesis_hash":"localnet",
+            "source_id":"public","session_id":"next","catalog_identity":"",
+            "parent":{"slot":9,"bank_id":9,"blockhash":"parent"},
+            "bank":{"slot":10,"bank_id":10,"blockhash":"bank"},
+            "timestamp_ms":1000,"parent_accounts":[],"expected_account_updates":0,
+            "final_versions":[],"skipped_slots":[]
+        })).unwrap();
+        let (sha256, bytes) = persist_bank_manifest(&active, filename, &manifest, 8192, 8192).unwrap();
+        let refs = [NativeManifestRef {
+            filename: filename.into(),
+            blockhash: "bank".into(),
+            sha256,
+            bytes,
+            catalog_identity: String::new(),
+            pool_ids: Vec::new(),
+            load_pool_ids: Vec::new(),
+        }];
+        assert_eq!(
+            rotate(&active, second.clone(), &protected, 1, 1_000_000, &roots, &refs)
+                .unwrap_err().0,
+            "WAL_SEGMENT_REFERENCES_PROTECTED"
+        );
+        assert!(!active.join(CAPTURED_MANIFESTS).exists());
+        assert!(active.join("NATIVE_MANIFESTS").join(filename).is_file());
+
+        rotate(&active, second, &BTreeSet::new(), 1, 1_000_000, &roots, &refs).unwrap();
+        let segment = active.with_extension("archives").join("next-1");
+        assert!(segment.join("NATIVE_MANIFESTS").join(filename).is_file());
+        assert_eq!(read_manifest(&segment, 1_000_000).unwrap().native_refs[0].sha256, refs[0].sha256);
     }
 }

@@ -190,19 +190,36 @@ impl Parser {
         Ok(())
     }
     async fn recover_revocation(&self, chain: &Chain) -> Result<()> {
+        self.recover_prepared_owner(chain, true).await
+    }
+
+    async fn recover_prepared_owner(&self, chain: &Chain, revocation_only: bool) -> Result<()> {
+        if !revocation_only && self.control.get().is_none() {
+            return self.reconcile_local_scope(chain);
+        }
         let (previous, pending) = {
             let mut store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if !revocation_only && store.is_uncertain() {
+                store.reopen()?;
+            }
             let pending = store.prepared()?;
-            if pending
-                .as_ref()
-                .is_none_or(|u| u.kind != "ONLINE_SCOPE_REVOKED")
-            {
+            let Some(unit) = pending else {
+                return Ok(());
+            };
+            if revocation_only && unit.kind != "ONLINE_SCOPE_REVOKED" {
                 return Ok(());
             }
             store.suspend();
-            (store.previous(), pending)
+            let previous = store.previous().unwrap_or_else(|| {
+                let mut reference = unit.snapshot.reference.clone();
+                reference.writer_epoch = 0;
+                reference.online_generation = 0;
+                reference.journal_seq = 0;
+                reference
+            });
+            (previous, unit)
         };
         let Some(pg) = self.control.get() else {
             return Err(err("REVOCATION_CONTROL_REQUIRED"));
@@ -212,14 +229,15 @@ impl Parser {
             old.close(pg, &self.config).await;
         }
         *writer = None;
-        let (opened, recovery) = Writer::open(pg, &self.config, chain, previous, pending).await?;
+        let (opened, recovery) =
+            Writer::open(pg, &self.config, chain, Some(previous), Some(pending)).await?;
         *writer = Some(
             self.reconcile_opened_writer(pg, chain, opened, recovery)
                 .await?,
         );
         self.logger.event(
             "warn",
-            "scope_revocation_reconciled",
+            if revocation_only { "scope_revocation_reconciled" } else { "stream_owner_reconciled" },
             json!({"chain_key":chain.key}),
         );
         Ok(())

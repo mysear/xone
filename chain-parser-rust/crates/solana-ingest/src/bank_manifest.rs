@@ -25,6 +25,10 @@ pub struct AdmittedCatalog {
     pub capture_execution_accounts: bool,
 }
 pub fn read_bounded<T: serde::de::DeserializeOwned>(path: &Path, max: usize) -> Result<T> {
+    read_bounded_with_len(path, max).map(|(value, _)| value)
+}
+
+fn read_bounded_with_len<T: serde::de::DeserializeOwned>(path: &Path, max: usize) -> Result<(T, usize)> {
     let file = std::fs::File::open(path).map_err(|error| {
         err(if error.kind() == std::io::ErrorKind::NotFound {
             "BANK_AUTHORITY_UNAVAILABLE"
@@ -46,7 +50,8 @@ pub fn read_bounded<T: serde::de::DeserializeOwned>(path: &Path, max: usize) -> 
     if bytes.len() > max {
         return Err(err("BANK_AUTHORITY_LIMIT"));
     }
-    serde_json::from_slice(&bytes).map_err(|_| err("BANK_AUTHORITY_SCHEMA"))
+    let value = serde_json::from_slice(&bytes).map_err(|_| err("BANK_AUTHORITY_SCHEMA"))?;
+    Ok((value, bytes.len()))
 }
 impl AdmittedCatalog {
     pub fn load(path: &Path, chain: &Chain, cfg: &YellowstoneConfig) -> Result<Self> {
@@ -194,7 +199,7 @@ impl BankManifest {
         source: &SourceSession,
         bank: &BankId,
     ) -> Result<VerifiedManifest> {
-        let m: Self = read_bounded(path, config.max_manifest_bytes)?;
+        let (m, source_bytes): (Self, _) = read_bounded_with_len(path, config.max_manifest_bytes)?;
         if !matches!(m.version, 1 | 2)
             || m.chain_key != chain.key
             || m.genesis_hash != chain.genesis_hash
@@ -356,12 +361,7 @@ impl BankManifest {
         }
         Ok(VerifiedManifest {
             retained_bytes,
-            source_bytes: usize::try_from(
-                std::fs::metadata(path)
-                    .map_err(|_| err("BANK_AUTHORITY_READ"))?
-                    .len(),
-            )
-            .map_err(|_| err("BANK_AUTHORITY_LIMIT"))?,
+            source_bytes,
             native_writes,
             manifest: m,
             parent,
