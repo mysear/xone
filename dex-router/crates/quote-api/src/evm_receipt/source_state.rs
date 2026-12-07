@@ -238,8 +238,23 @@ pub(crate) async fn verify_trident_execution_context(
         json!([height, false]),
     )
     .await?;
-    if block["hash"] != env.block_hash
-        || block["parentHash"] != anchor.block_hash
+    if block["hash"] != env.block_hash {
+        return Err(bad());
+    }
+    let blob_fields_committed = check_trident_environment(&block, fixture)?;
+    verify_bor_header(&block)?;
+    Ok(json!({
+        "scope":"H_PLUS_ONE_HEADER_FIELDS", "authority":"HASH_VERIFIED_BOR_HEADER",
+        "blockHash":env.block_hash,
+        "parentHash":env.parent_hash, "blockNumber":env.block_number,
+        "blobFieldsCommitted":blob_fields_committed,
+    }))
+}
+
+pub(super) fn check_trident_environment(block: &Value, fixture: &FixtureState) -> Result<bool> {
+    let bad = || err("TRIDENT_EXECUTION_CONTEXT_MISMATCH");
+    let env = &fixture.execution_environment;
+    if block["parentHash"] != fixture.state_anchor.block_hash
         || quantity_u64(&block["number"])? != env.block_number
         || quantity_u64(&block["timestamp"])? != env.timestamp
         || block["miner"] != env.coinbase
@@ -250,7 +265,6 @@ pub(crate) async fn verify_trident_execution_context(
     {
         return Err(bad());
     }
-    verify_bor_header(&block)?;
     let excess = &block["excessBlobGas"];
     let blob_fields_committed = !excess.is_null();
     if blob_fields_committed {
@@ -260,12 +274,7 @@ pub(crate) async fn verify_trident_execution_context(
     } else if !block["blobGasUsed"].is_null() || env.excess_blob_gas.is_some_and(|value| value != 0) {
         return Err(bad());
     }
-    Ok(json!({
-        "scope":"H_PLUS_ONE_HEADER_FIELDS", "authority":"HASH_VERIFIED_BOR_HEADER",
-        "blockHash":env.block_hash,
-        "parentHash":env.parent_hash, "blockNumber":env.block_number,
-        "blobFieldsCommitted":blob_fields_committed,
-    }))
+    Ok(blob_fields_committed)
 }
 
 pub(super) async fn refresh_accounts(

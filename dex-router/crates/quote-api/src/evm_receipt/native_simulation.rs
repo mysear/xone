@@ -1,7 +1,7 @@
 use super::{
     balance, balance_call, check_execution_context, err, hash, json, quantity, quantity_u64, rpc,
-    source_state, token_balance, verify_execution_header, Api, BalancePoint, Instant, Result,
-    Value,
+    source_state, token_balance, verify_bor_header, verify_execution_header, Api, BalancePoint,
+    Instant, Result, Value,
 };
 use crate::local_simulation::Failure;
 use xone_domain::singleton::ZERO_ADDRESS;
@@ -10,7 +10,7 @@ use xone_execution_plan::{Context, Transaction};
 use xone_execution_preparation::evm_native_cost::measured_native_cost;
 use xone_simulation::evm_fixture::{
     EvmStatus, FixtureState, SimulationOutcome, TransactionContext,
-    ATOMIC_V2_CANCUN_SIMULATOR_VERSION,
+    ATOMIC_V2_CANCUN_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
 };
 
 pub(crate) async fn compare(
@@ -18,6 +18,7 @@ pub(crate) async fn compare(
     fixture: &FixtureState,
     context: &Context,
     replay: &Value,
+    trident_source: Option<&Value>,
     deadline: Instant,
 ) -> std::result::Result<Value, Failure> {
     let _permit = api
@@ -25,7 +26,7 @@ pub(crate) async fn compare(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Failure::new("SIMULATION_BUSY", "node_simulation"))?;
-    tokio::time::timeout_at(deadline.into(), observe(api, fixture, context, replay))
+    tokio::time::timeout_at(deadline.into(), observe(api, fixture, context, replay, trident_source))
         .await
         .map_err(|_| Failure::new("SIMULATION_TIMEOUT", "node_simulation"))?
         .map_err(|error| Failure::new(&error.0, "node_simulation"))
@@ -91,7 +92,11 @@ async fn check_canonical(
     if current["hash"] != execution_hash || current["parentHash"] != source_hash {
         return Err(err("EVM_NODE_SIMULATION_REORGED"));
     }
-    verify_execution_header(&current, fork)
+    if chain == "evm:137" {
+        verify_bor_header(&current)
+    } else {
+        verify_execution_header(&current, fork)
+    }
 }
 
 async fn observe(
@@ -99,6 +104,7 @@ async fn observe(
     fixture: &FixtureState,
     context: &Context,
     replay: &Value,
+    trident_source: Option<&Value>,
 ) -> Result<Value> {
     let bad = || err("EVM_NODE_SIMULATION_MISMATCH");
     let unsupported = || err("EVM_NODE_SIMULATION_UNSUPPORTED");
@@ -111,10 +117,15 @@ async fn observe(
         serde_json::from_value(replay["transactionContext"].clone()).map_err(|_| unsupported())?;
     let local: SimulationOutcome =
         serde_json::from_value(replay["outcome"].clone()).map_err(|_| unsupported())?;
-    if !matches!(
-        (env.fork.as_str(), env.parent_beacon_block_root.as_ref()),
-        ("shanghai", None) | ("cancun", Some(_))
-    ) || source.chain_key != *chain
+    let trident = local.simulator_version == TRIDENT_SIMULATOR_VERSION;
+    if trident != trident_source.is_some()
+        || (trident
+            && (chain != "evm:137" || context.sell_token == ZERO_ADDRESS || context.buy_token == ZERO_ADDRESS))
+        || (!trident && !matches!(
+            (env.fork.as_str(), env.parent_beacon_block_root.as_ref()),
+            ("shanghai", None) | ("cancun", Some(_))
+        ))
+        || source.chain_key != *chain
         || transaction.chain_key != *chain
         || transaction.from != context.caller
         || tx.chain_id != env.chain_id
@@ -143,9 +154,18 @@ async fn observe(
     if execution["parentBeaconBlockRoot"] != json!(env.parent_beacon_block_root) {
         return Err(bad());
     }
-    check_execution_context(&execution, fixture).map_err(|_| bad())?;
-    verify_execution_header(&execution, &env.fork).map_err(|_| bad())?;
-    let state_root = source_state::verify(api, chain, fixture).await?;
+    let state_root = if let Some(proof) = trident_source {
+        if proof["blockHash"] != source.block_hash || proof["headerHashVerified"] != true {
+            return Err(bad());
+        }
+        source_state::check_trident_environment(&execution, fixture)?;
+        verify_bor_header(&execution)?;
+        proof["stateRoot"].clone()
+    } else {
+        check_execution_context(&execution, fixture).map_err(|_| bad())?;
+        verify_execution_header(&execution, &env.fork).map_err(|_| bad())?;
+        source_state::verify(api, chain, fixture).await?
+    };
 
     let mut call = json!({
         "chainId":chain_id,"from":transaction.from,"to":transaction.to,
@@ -190,18 +210,22 @@ async fn observe(
         }
     }
     let simulated = request("eth_simulateV1", requests[0].clone()).await?;
-    let outcome = check_swap(&simulated, fixture, &call, &local, 1)?;
+    let outcome = check_swap(&simulated, fixture, &call, &local, 1, trident)?;
     let mut settlement = Value::Null;
     if let [_, sell_request, buy_request] = requests.as_slice() {
-        let point = BalancePoint::Transaction(&env.block_hash, 0);
+        let point = if trident {
+            BalancePoint::Block(&source.block_hash, None)
+        } else {
+            BalancePoint::Transaction(&env.block_hash, 0)
+        };
         let (sell_before, buy_before, sell, buy) = tokio::try_join!(
             balance(api, context, &context.sell_token, &context.caller, point),
             balance(api, context, &context.buy_token, &context.recipient, point),
             request("eth_simulateV1", sell_request.clone()),
             request("eth_simulateV1", buy_request.clone()),
         )?;
-        check_swap(&sell, fixture, &call, &local, 2)?;
-        check_swap(&buy, fixture, &call, &local, 2)?;
+        check_swap(&sell, fixture, &call, &local, 2, trident)?;
+        check_swap(&buy, fixture, &call, &local, 2, trident)?;
         let sell_after = post_balance(&sell, sell_request)?;
         let buy_after = post_balance(&buy, buy_request)?;
         if sell_before != local.balances.caller_sell_before
@@ -225,13 +249,14 @@ async fn observe(
     )
     .await?;
     let mut evidence = json!({
-        "authority":"CANONICAL_RPC_SIMULATED","sourceBlockHash":source.block_hash,
+        "authority":if trident { "HASH_PINNED_BOR_RPC_SIMULATION" } else { "CANONICAL_RPC_SIMULATED" },
+        "sourceBlockHash":source.block_hash,
         "sourceStateRoot":state_root,"executionContextBlockHash":env.block_hash,
         "bindingHash":replay["bindingHash"],"requestHash":hash(&requests)?,
         "gasUsed":local.execution.gas_used,"logsHash":local.execution.logs_hash,
         "returnData":outcome["returnData"],"localReceiptHash":local.receipt_hash,"settlement":settlement,
     });
-    if env.fork == "shanghai" || local.simulator_version == ATOMIC_V2_CANCUN_SIMULATOR_VERSION {
+    if !trident && (env.fork == "shanghai" || local.simulator_version == ATOMIC_V2_CANCUN_SIMULATOR_VERSION) {
         let native = local.native_fees.as_ref().ok_or_else(unsupported)?;
         let gas_price = quantity(&simulated[0]["transactions"][0]["gasPrice"])?;
         let model = measured_native_cost(
@@ -265,13 +290,18 @@ fn check_swap<'a>(
     call: &Value,
     local: &SimulationOutcome,
     count: usize,
+    trident: bool,
 ) -> Result<&'a Value> {
     let bad = || err("EVM_NODE_SIMULATION_MISMATCH");
     let block = only(simulated).ok_or_else(bad)?;
-    check_execution_context(block, fixture).map_err(|_| bad())?;
+    if trident {
+        source_state::check_trident_environment(block, fixture).map_err(|_| bad())?;
+    } else {
+        check_execution_context(block, fixture).map_err(|_| bad())?;
+    }
     if block["parentBeaconBlockRoot"]
         != json!(fixture.execution_environment.parent_beacon_block_root)
-        || block.get("requestsHash").is_some()
+        || if trident { !block["requestsHash"].is_null() } else { block.get("requestsHash").is_some() }
     {
         return Err(bad());
     }

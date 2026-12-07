@@ -2322,14 +2322,15 @@ async fn run_simulation(
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
     };
     let cached = load_simulation_quote(api, id)?;
-    if simulation_request.check_trident_execution_context
-        && (!simulation_request.check_trident_source_state || cached.context().chain_key != "evm:137")
+    if (simulation_request.check_trident_execution_context
+        && (!simulation_request.check_trident_source_state || cached.context().chain_key != "evm:137"))
+        || (simulation_request.check_evm_simulation
+            && cached.is_trident() && !simulation_request.check_trident_execution_context)
     {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
     if simulation_request.check_trident_source_state
         && (!cached.is_trident()
-            || simulation_request.check_evm_simulation
             || simulation_request.check_evm_receipt
             || simulation_request.signed_evm_transaction.is_some()
             || simulation_request.signed_op_transaction.is_some()
@@ -2518,6 +2519,7 @@ async fn run_simulation(
             backend.fixture(),
             cached.context(),
             &response,
+            trident_source.as_ref(),
             deadline,
         )
         .await
