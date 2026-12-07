@@ -28,7 +28,7 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 整单候选的毛输出或所需输入达到保留路径的金额界，并且完整整数枚举超过评估额度时，纯金额排序可提前结束。`quality.allocationSearch.stoppedAtAmountBound` 标记此情形，`quality.objectiveBound` 给出该金额界和零差距。费用评分仍继续比较可行方案。
 
-对相互独立的储备型 V2 路径，限时求解器还会按共同边际价格生成少量网格外整数分配，并通过通常的金额回放和费用评估。`quality.allocationSearch.offGridEvaluations` 报告已评估的网格外分配数量，`selectedOutsideGrid` 标记最终选中方案的位置。`exhaustiveWithinGrid` 仍表示配置网格的覆盖情况。
+对具备有限流动性模型的独立路径，限时求解器按共同边际价格生成网格外整数分配，再逐跳复算实际成交并评估费用。模型涵盖原有储备型 V2，以及使用已验证 tick 窗口流动性上限的 Uniswap V3 和 Pancake V3。`quality.allocationSearch.offGridEvaluations` 报告已评估的网格外分配数量，`selectedOutsideGrid` 标记最终选中方案的位置。`exhaustiveWithinGrid` 仍表示配置网格的覆盖情况。
 
 当本次搜索找到可行的整单单路径时，`quality.singleRouteBaseline.selectedRawImprovement` 返回选中方案相对该基线的带符号金额差，以最小单位的十进制字符串表示。ExactIn 减去基线毛输出，ExactOut 用基线所需输入减去选中方案的所需输入。正值表示原始金额改善，负值可出现在按执行费用排名的报价中。`quality.allocationSearch.configuredMaxSplits` 是配置上限，`maxSplits` 是由保留路径数量和有效分配粒度进一步约束的上限。
 

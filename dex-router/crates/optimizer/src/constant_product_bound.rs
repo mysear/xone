@@ -1,6 +1,6 @@
 use crate::reserve_curve_bound::{self, Curve, Quantity};
 use num_bigint::BigUint;
-use num_traits::{One, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 use serde::Serialize;
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -614,11 +614,8 @@ impl PoolIndex<'_> {
         if pool.protocol != edge.protocol || pool.token_behavior != "standard" {
             return None;
         }
-        Some(
-            step_rate(pool, edge, matches!(quantity, Quantity::Output))?
-                .2
-                .has_reserve_curve(),
-        )
+        let (_, _, scope) = step_rate(pool, edge, matches!(quantity, Quantity::Output))?;
+        Some(scope.has_reserve_curve() || supports_v3_reserve_curve(pool))
     }
 
     pub(super) fn reserve_split_proposals<'a>(
@@ -807,7 +804,7 @@ fn max_path_rate<'a>(
     exact_out: bool,
     can_continue: impl Fn() -> bool,
 ) -> Option<PathRates> {
-    let mut rates: BTreeMap<&str, (&Edge, (BigUint, BigUint, Scope))> = BTreeMap::new();
+    let mut rates: BTreeMap<&str, (&Edge, Curve, Scope)> = BTreeMap::new();
     let mut best: Option<(BigUint, BigUint)> = None;
     let mut scope = Scope::StandardUniswapV2;
     let mut effective_input_reserve = Some(BigUint::zero());
@@ -830,13 +827,13 @@ fn max_path_rate<'a>(
             {
                 return None;
             }
-            let (prior_edge, (numerator, denominator, edge_scope)) =
+            let (prior_edge, step, edge_scope) =
                 match rates.entry(edge.pool_id.as_str()) {
                     Entry::Occupied(rate) => {
                         // Exiting can increase underlying balance per BPT
                         // when fees or rounding retain assets. Its initial
                         // slope is valid for a single fill in the allocation.
-                        let (_, (_, _, prior_scope)) = rate.get();
+                        let (_, _, prior_scope) = rate.get();
                         if *prior_scope == Scope::WithManagedV2Bpt
                             && edge.from_token.as_deref() == Some(pool.pool_id.as_str())
                         {
@@ -845,33 +842,19 @@ fn max_path_rate<'a>(
                         rate.into_mut()
                     }
                     Entry::Vacant(rate) => {
-                        let step = step_rate(pool, edge, exact_out)?;
-                        rate.insert((edge, step))
+                        let (output, input, scope) = step_rate(pool, edge, exact_out)?;
+                        let step = step_curve(pool, edge, output, input, scope, &can_continue);
+                        rate.insert((edge, step, scope))
                     }
                 };
             if *prior_edge != edge {
                 return None;
             }
-            // Compose with a linear upper bound for hops without a
-            // finite reserve model. Linear hops preserve the curvature
-            // already contributed by any preceding reserve hop.
-            curvature *= &*denominator;
-            if edge_scope.has_reserve_curve() {
-                // Coalescing same-direction fills at the starting reserves
-                // can only improve output: sequential fills keep fees in
-                // the input reserve and intermediate integer rounding
-                // reduces amounts passed to later hops.
-                // Composition of A*x/(B+C*x) with this hop gives
-                // (numerator*A)*x/(denominator*B+(denominator*C+fee_factor*A)*x).
-                let fee_factor = if *edge_scope == Scope::StandardUniswapV2 {
-                    997
-                } else {
-                    pool.fee_denominator - pool.fee_numerator
-                };
-                curvature += &output_rate * fee_factor;
-            }
-            output_rate *= &*numerator;
-            input_rate *= &*denominator;
+            // Compose a*x/(b+c*x) with A*x/(B+C*x). A linear hop
+            // has c=0 and keeps the preceding path's curvature.
+            curvature = &step.input * curvature + &step.curvature * &output_rate;
+            output_rate *= &step.output;
+            input_rate *= &step.input;
             scope = scope.max(*edge_scope);
         }
         if curvature.is_zero() {
@@ -896,7 +879,7 @@ fn max_path_rate<'a>(
     if scope == Scope::WithPancakeV2
         && rates
             .values()
-            .any(|(_, (_, _, edge_scope))| *edge_scope == Scope::WithReserveV2)
+            .any(|(_, _, edge_scope)| *edge_scope == Scope::WithReserveV2)
     {
         scope = Scope::WithReserveAndPancakeV2;
     }
@@ -904,12 +887,91 @@ fn max_path_rate<'a>(
         output,
         input,
         scope,
-        v2_v3_only: rates.values().all(|(_, (_, _, scope))| {
+        v2_v3_only: rates.values().all(|(_, _, scope)| {
             *scope <= Scope::WithReserveAndPancakeV2 || *scope == Scope::WithConcentratedPools
         }),
         effective_input_reserve,
         curves,
     })
+}
+
+fn supports_v3_reserve_curve(pool: &Pool) -> bool {
+    matches!(pool.protocol.as_str(), "uniswap-v3" | "pancake-v3")
+}
+
+fn step_curve(
+    pool: &Pool,
+    edge: &Edge,
+    mut output: BigUint,
+    mut input: BigUint,
+    scope: Scope,
+    can_continue: impl Fn() -> bool,
+) -> Curve {
+    let curvature = if scope.has_reserve_curve() {
+        // Coalescing same-direction fills at the original reserves relaxes
+        // fees retained in the input reserve and per-fill integer rounding.
+        if scope == Scope::StandardUniswapV2 {
+            997u64
+        } else {
+            pool.fee_denominator - pool.fee_numerator
+        }
+        .into()
+    } else if let Some((price, liquidity)) =
+        v3_liquidity_ceiling(pool, edge.zero_for_one, can_continue)
+    {
+        // Constant maximal liquidity from the starting sqrt price makes
+        // the price move slowest. This is a relaxation even after earlier
+        // fills in the same direction or zero-liquidity tick traversal.
+        // In X96 units, multiply the linear coefficients by liquidity and
+        // add Q96 * sqrtPriceX96 * feeFactor as the input curvature.
+        output *= liquidity;
+        input *= liquidity;
+        (price << 96usize) * (pool.fee_denominator - pool.fee_numerator)
+    } else {
+        BigUint::zero()
+    };
+    Curve {
+        output,
+        input,
+        curvature,
+    }
+}
+
+fn v3_liquidity_ceiling(
+    pool: &Pool,
+    zero_for_one: bool,
+    can_continue: impl Fn() -> bool,
+) -> Option<(&BigUint, u128)> {
+    if !supports_v3_reserve_curve(pool) || !can_continue() {
+        return None;
+    }
+    let state = pool.v3.as_ref()?;
+    // The bitmap, tick rows and their net changes must describe the entire
+    // captured window. Executable quotes cannot cross beyond that window.
+    state.validate().ok()?;
+    let mut active = state.liquidity.0.to_u128()?;
+    let mut ceiling = active;
+    let boundary = state.ticks.partition_point(|row| row.tick <= state.tick);
+    let (left, right) = state.ticks.split_at(boundary);
+    let ticks = left
+        .iter()
+        .rev()
+        .filter(|_| zero_for_one)
+        .chain(right.iter().filter(|_| !zero_for_one));
+    for tick in ticks {
+        if !can_continue() {
+            return None;
+        }
+        let net = xone_domain::v3::parse_liquidity_net(&tick.liquidity_net).ok()?;
+        let change = net.unsigned_abs();
+        active = if (net < 0) ^ zero_for_one {
+            active.checked_sub(change)?
+        } else {
+            active.checked_add(change)?
+        };
+        ceiling = ceiling.max(active);
+    }
+    (ceiling != 0).then_some((&state.sqrt_price_x96.0, ceiling))
 }
 
 fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigUint, Scope)> {
@@ -1968,10 +2030,9 @@ mod tests {
                     )
                     .unwrap()
                     .unwrap();
-                    assert_eq!(
-                        upper.limit_atoms,
-                        (&amount.0 * numerator * 997u16 / (denominator * 1000u16)).to_string()
-                    );
+                    let upper_limit = upper.limit_atoms.parse::<BigUint>().unwrap();
+                    let linear_upper = &amount.0 * numerator * 997u16 / (denominator * 1000u16);
+                    assert!(exact_in.amount_out.0 <= upper_limit && upper_limit <= linear_upper);
                     let lower = evaluate(
                         &pools,
                         [edges.as_slice()],
@@ -1984,11 +2045,16 @@ mod tests {
                     .unwrap();
                     let rate_numerator = numerator * 997u16;
                     let input_for_output = &amount.0 * denominator * 1000u16;
-                    assert_eq!(
-                        lower.limit_atoms,
-                        ((input_for_output + &rate_numerator - BigUint::one()) / rate_numerator)
-                            .to_string()
-                    );
+                    let lower_limit = lower.limit_atoms.parse::<BigUint>().unwrap();
+                    let linear_lower =
+                        (input_for_output + &rate_numerator - BigUint::one()) / rate_numerator;
+                    assert!(linear_lower <= lower_limit && lower_limit <= exact_out.consumed_in.0);
+                    if protocol == "aerodrome-slipstream" {
+                        assert_eq!(upper_limit, linear_upper);
+                        assert_eq!(lower_limit, linear_lower);
+                    } else if amount.0 == BigUint::from(32_000_000u32) {
+                        assert!(upper_limit < linear_upper && linear_lower < lower_limit);
+                    }
 
                     for exact_out in [false, true] {
                         let half = Amount(&amount.0 / 2u8);
@@ -2067,6 +2133,65 @@ mod tests {
                         } else {
                             assert!(selected.0 <= limit && limit <= expected);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v3_curve_uses_the_reachable_liquidity_and_proposes_off_grid_splits() {
+        let mut thin: Pool =
+            serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();
+        let state = thin.v3.as_mut().unwrap();
+        state.tick = 180;
+        state.sqrt_price_x96 = Amount(xone_domain::v3::sqrt_ratio_at_tick(state.tick).unwrap());
+        state.liquidity = "1000000000".parse().unwrap();
+        assert_eq!(
+            v3_liquidity_ceiling(&thin, true, || true).unwrap().1,
+            3_000_000_000
+        );
+        assert_eq!(
+            v3_liquidity_ceiling(&thin, false, || true).unwrap().1,
+            1_000_000_000
+        );
+
+        let mut deep = thin.clone();
+        deep.pool_id = format!("0x{:040x}", 19);
+        deep.v3.as_mut().unwrap().liquidity = "2000000000".parse().unwrap();
+        let pools = [thin, deep];
+        let edges = pools.each_ref().map(|pool| [edge(pool, false)]);
+        let total: Amount = "6000000".parse().unwrap();
+        for quantity in [Quantity::Input, Quantity::Output] {
+            let proposals = crate::search::off_grid_proposals(
+                &pools,
+                edges.iter().map(|path| path.as_slice()).enumerate(),
+                &total,
+                crate::search::OptimizationLimits {
+                    parts: 4,
+                    max_splits: 2,
+                    max_evaluations: 64,
+                },
+                quantity,
+                || true,
+            );
+            let proposal = proposals.first().expect("distinct V3 liquidity curves");
+            assert_eq!(
+                proposal.iter().map(|(_, amount)| amount).sum::<BigUint>(),
+                total.0
+            );
+            let (_, thin_share) = proposal.iter().find(|(index, _)| *index == 0).unwrap();
+            assert!(thin_share * 4u8 > total.0 && thin_share * 2u8 < total.0);
+            for (index, quantity_atoms) in proposal {
+                let amount = Amount(quantity_atoms.clone());
+                match quantity {
+                    Quantity::Input => {
+                        let swap = xone_protocol_math::v3::quote_exact_in(&pools[*index], &amount, false).unwrap();
+                        assert_eq!(swap.consumed_in, amount);
+                    }
+                    Quantity::Output => {
+                        let swap = xone_protocol_math::v3::quote_exact_out(&pools[*index], &amount, false).unwrap();
+                        assert_eq!(swap.amount_out, amount);
                     }
                 }
             }

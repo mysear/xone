@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Uniswap V3 与 Pancake V3 的金额界使用交易方向上已验证 tick 窗口内的最大活跃流动性，合成大额 ExactIn 输出上界和 ExactOut 输入下界。独立路径可用该曲线生成网格外整数分配，再按实际池状态、取整和费用逐跳复算。原有同向共享池约束继续生效，报价策略更新为 `/134`。跨 tick 和网格外分配回归待统一执行。 [金额界实现](dex-router/crates/optimizer/src/constant_product_bound.rs) · [求解入口](dex-router/crates/optimizer/src/search.rs)
+
 - Solana Yellowstone 的正常投影与 Bank 清单等待共用有界的 finalized 通知窗口。保留最近发布的槽位及待处理槽位，原始帧落盘后立即核对同槽位的 Bank 和父槽。冲突撤销当前接收会话，持久发布游标仍指向最后提交的 Bank，并按原策略重连或切源。新增重复通知和两类同槽冲突回归，功能测试待统一执行。 [断流恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
 - EVM `VERIFIED` 的 ExactIn、ExactOut、报价复核及构建使用同一账户刷新流程。启用 RPC 状态刷新时，按源块状态根补取模板外的付款人、收款人及后继块手续费接收方，校验账户存在性、余额、nonce 和字节码。新账户可进入同快照候选执行和费用比较。状态文件仍需覆盖实际执行读取的代币、授权和池存储槽位。报价策略更新为 `/133`。新增主网格式账户证明回归，功能测试待统一执行。 [状态刷新](dex-router/crates/quote-api/src/evm_receipt/rpc_fixture.rs) · [账户核验](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)
