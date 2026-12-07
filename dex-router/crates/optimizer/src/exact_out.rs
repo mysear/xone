@@ -103,6 +103,8 @@ impl ExactOutAllocation {
 #[derive(Clone, Debug)]
 pub struct ExactOutOptimization {
     pub allocation: ExactOutAllocation,
+    /// Ordered split bases for competing shared-pool execution templates.
+    pub shared_split_candidates: Vec<ExactOutAllocation>,
     /// Best feasible single route by required input in this evaluated set.
     pub single_route_baseline: Option<ExactOutAllocation>,
     pub single_route_evaluations: usize,
@@ -265,6 +267,7 @@ struct Solver<'a, 's, 'e> {
     off_grid_evaluations: usize,
     best: Option<ExactOutAllocation>,
     best_splits: SplitLeaders<ExactOutAllocation>,
+    shared_splits: SplitLeaders<ExactOutAllocation>,
     single_route_baseline: Option<ExactOutAllocation>,
     exhausted: bool,
     over_budget: bool,
@@ -566,6 +569,13 @@ impl Solver<'_, '_, '_> {
                 Candidate::compare_raw,
                 Candidate::same_split_topology,
             );
+            if crate::shared_v2::shares_pool(candidate.routes.iter().map(|route| route.edges.as_slice())) {
+                self.shared_splits.consider(
+                    &candidate,
+                    Candidate::compare_raw,
+                    Candidate::same_split_topology,
+                );
+            }
         }
         if self
             .best
@@ -1279,6 +1289,7 @@ fn optimize_inner<'a>(
         off_grid_evaluations: 0,
         best: None,
         best_splits: SplitLeaders::new(),
+        shared_splits: SplitLeaders::new(),
         single_route_baseline: None,
         exhausted: false,
         over_budget: false,
@@ -1683,6 +1694,7 @@ fn optimize_inner<'a>(
         );
     Ok(ExactOutOptimization {
         allocation,
+        shared_split_candidates: solver.shared_splits.into_entries(),
         single_route_baseline: solver.single_route_baseline,
         single_route_evaluations,
         evaluations: solver.evaluations,

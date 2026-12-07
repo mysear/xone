@@ -90,6 +90,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "splitEvaluationPolicy": xone_optimizer::SPLIT_EVALUATION_POLICY,
         "orderedSplitSeedTraversalPolicy": xone_optimizer::SPLIT_SEED_TRAVERSAL_POLICY,
         "singleRouteCostSeedPolicy": "AT_MOST_HALF_ORDINARY_EXECUTION_ATTEMPTS_WHEN_SPLITS_ELIGIBLE_ROUNDED_UP",
+        "maxAdditionalSharedV2Bases": xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS,
         "maxSharedCurveRepricings": xone_routing::exact_out::MAX_SHARED_CURVE_REPRICINGS,
         "splitParts": config.routing.split_parts,
         "quoteTimeoutMs": config.api.quote_timeout_ms,
@@ -102,7 +103,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/108",
+        "version": "quote-search-policy/109",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -124,21 +125,6 @@ pub(super) fn allocation_refinement_cutoff(request_deadline: Instant) -> Instant
 pub(super) fn optional_evidence_cutoff(request_deadline: Instant) -> Instant {
     let remaining = request_deadline.saturating_duration_since(Instant::now());
     request_deadline - remaining / 2
-}
-
-pub(super) fn optional_evidence<T>(
-    cancelled: &AtomicBool,
-    cutoff: Instant,
-    calculate: impl FnOnce() -> Result<Option<T>>,
-) -> Result<Option<T>> {
-    if !optional_evidence_budget_available(cancelled, cutoff) {
-        return Ok(None);
-    }
-    let result = calculate();
-    if !optional_evidence_budget_available(cancelled, cutoff) {
-        return Ok(None);
-    }
-    result
 }
 
 pub(super) fn optional_evidence_budget_available(cancelled: &AtomicBool, cutoff: Instant) -> bool {

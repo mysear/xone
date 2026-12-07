@@ -47,6 +47,14 @@ pub(crate) enum SharedCandidate {
 }
 
 impl SharedCandidate {
+    pub(crate) fn quality_field(&self) -> &'static str {
+        match self {
+            Self::Dag(_) => "sharedDag",
+            Self::Prefix(_) => "sharedPrefix",
+            Self::Suffix(_) => "sharedSuffix",
+        }
+    }
+
     pub(crate) fn response_field(&self) -> &'static str {
         match self {
             Self::Dag(_) => "sharedDagCandidateHash",
@@ -172,6 +180,40 @@ impl Selection {
         match self {
             Self::ExactIn(c) => &c.plan.context,
             Self::ExactOut(c) => &c.plan.context,
+        }
+    }
+
+    fn shared_basis(&self, field: &str, candidate_hash: &str, mismatch: &str) -> Result<SplitPlan> {
+        let evidence = &self.response()["quality"][field];
+        if evidence["candidateHash"].as_str() != Some(candidate_hash) {
+            return Err(err(mismatch));
+        }
+        match self {
+            Self::ExactIn(cached) => {
+                let basis = cached.shared_basis.get(candidate_hash).map(Arc::as_ref).unwrap_or(&cached.plan);
+                if evidence["basisPlanHash"] != basis.plan_hash
+                    || basis.context != cached.plan.context
+                    || basis.snapshot != cached.plan.snapshot
+                    || basis.economic_policy_hash != cached.plan.economic_policy_hash
+                    || basis.allocation.sell_amount != cached.plan.allocation.sell_amount
+                {
+                    return Err(err(mismatch));
+                }
+                Ok(SplitPlan::ExactIn(basis.clone()))
+            }
+            Self::ExactOut(cached) => {
+                let basis = cached.shared_basis.get(candidate_hash).map(Arc::as_ref).unwrap_or(&cached.plan);
+                if evidence["basisPlanHash"] != basis.plan_hash
+                    || basis.context != cached.plan.context
+                    || basis.snapshot != cached.plan.snapshot
+                    || basis.economic_policy_hash != cached.plan.economic_policy_hash
+                    || basis.allocation.input_budget != cached.plan.allocation.input_budget
+                    || basis.allocation.target_output != cached.plan.allocation.target_output
+                {
+                    return Err(err(mismatch));
+                }
+                Ok(SplitPlan::ExactOut(basis.clone()))
+            }
         }
     }
 }
@@ -1048,20 +1090,14 @@ impl LocalSimulation {
         let Some(executor) = &self.bundle.shared_suffix_executor else {
             return Ok(None);
         };
-        let plan = match cached {
-            Selection::ExactIn(c) => SplitPlan::ExactIn(c.plan.clone()),
-            Selection::ExactOut(c) => SplitPlan::ExactOut(c.plan.clone()),
-        };
+        let plan = cached.shared_basis("sharedSuffix", candidate_hash, "EXECUTION_SHARED_SUFFIX_HASH_MISMATCH")?;
         let bound = ordered_v2::shared_suffix::bind(
             &plan,
             &cached.view().pools,
             executor,
             &config.config.simulation.allowed_targets,
         )?;
-        if bound.candidate_hash != candidate_hash
-            || cached.response()["quality"]["sharedSuffix"]["candidateHash"].as_str()
-                != Some(candidate_hash)
-        {
+        if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_SUFFIX_HASH_MISMATCH"));
         }
         Ok(Some(WorkerSharedSuffix {
@@ -1083,20 +1119,14 @@ impl LocalSimulation {
         let Some(executor) = &self.bundle.shared_prefix_executor else {
             return Ok(None);
         };
-        let plan = match cached {
-            Selection::ExactIn(c) => SplitPlan::ExactIn(c.plan.clone()),
-            Selection::ExactOut(c) => SplitPlan::ExactOut(c.plan.clone()),
-        };
+        let plan = cached.shared_basis("sharedPrefix", candidate_hash, "EXECUTION_SHARED_PREFIX_HASH_MISMATCH")?;
         let bound = ordered_v2::shared_prefix::bind(
             &plan,
             &cached.view().pools,
             executor,
             &config.config.simulation.allowed_targets,
         )?;
-        if bound.candidate_hash != candidate_hash
-            || cached.response()["quality"]["sharedPrefix"]["candidateHash"].as_str()
-                != Some(candidate_hash)
-        {
+        if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_PREFIX_HASH_MISMATCH"));
         }
         Ok(Some(WorkerSharedPrefix {
@@ -1166,20 +1196,14 @@ impl LocalSimulation {
         let Some(executor) = &self.bundle.shared_dag_executor else {
             return Ok(None);
         };
-        let plan = match cached {
-            Selection::ExactIn(c) => SplitPlan::ExactIn(c.plan.clone()),
-            Selection::ExactOut(c) => SplitPlan::ExactOut(c.plan.clone()),
-        };
+        let plan = cached.shared_basis("sharedDag", candidate_hash, "EXECUTION_SHARED_DAG_HASH_MISMATCH")?;
         let bound = ordered_v2::shared_dag::bind(
             &plan,
             &cached.view().pools,
             executor,
             &config.config.simulation.allowed_targets,
         )?;
-        if bound.candidate_hash != candidate_hash
-            || cached.response()["quality"]["sharedDag"]["candidateHash"].as_str()
-                != Some(candidate_hash)
-        {
+        if bound.candidate_hash != candidate_hash {
             return Err(err("EXECUTION_SHARED_DAG_HASH_MISMATCH"));
         }
         Ok(Some(WorkerSharedDag {
@@ -1462,11 +1486,12 @@ impl LocalSimulation {
     ) -> std::result::Result<WorkerRequest, Failure> {
         self.validate_price_identity(cached)?;
         let allowed = &config.config.simulation.allowed_targets;
-        let trident = trident_order(config, cached).map_err(|e| Failure::new(&e.0, "binding"))?;
-        if trident.is_some() && shared_candidate.is_some() {
-            return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "trident"));
-        }
-        let singleton = (trident.is_none() && self.uses_singleton_cancun())
+        let trident = if shared_candidate.is_none() {
+            trident_order(config, cached).map_err(|e| Failure::new(&e.0, "binding"))?
+        } else {
+            None
+        };
+        let singleton = (shared_candidate.is_none() && trident.is_none() && self.uses_singleton_cancun())
             .then(|| singleton_order(config, cached))
             .transpose()
             .map_err(|e| Failure::new(&e.0, "binding"))?;

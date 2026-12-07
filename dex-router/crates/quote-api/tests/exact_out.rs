@@ -93,25 +93,30 @@ async fn call(
 
 #[tokio::test]
 async fn common_v2_prefix_replays_once_and_funds_both_branches() {
-    assert_shared_v2_flow(false, false).await;
+    assert_shared_v2_flow(false, false, false).await;
 }
 
 #[tokio::test]
 async fn common_v2_prefix_finds_the_best_atomic_split_of_two_branches() {
-    assert_shared_v2_flow(false, true).await;
+    assert_shared_v2_flow(false, true, false).await;
 }
 
 #[tokio::test]
 async fn shared_v2_dag_funds_branches_and_rejoins_before_the_last_swap() {
-    assert_shared_v2_flow(true, false).await;
+    assert_shared_v2_flow(true, false, false).await;
 }
 
 #[tokio::test]
 async fn shared_v2_dag_finds_the_best_atomic_split_of_two_branches() {
-    assert_shared_v2_flow(true, true).await;
+    assert_shared_v2_flow(true, true, false).await;
 }
 
-async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
+#[tokio::test]
+async fn single_route_winner_keeps_a_distinct_shared_prefix_candidate() {
+    assert_shared_v2_flow(false, false, true).await;
+}
+
+async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool) {
     let f = data();
     let mut snapshot = source(&f);
     let address = |i: u8| format!("0x{i:040x}");
@@ -124,6 +129,9 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
     ];
     if dag {
         definitions.push((14, 4, 5, "10000000"));
+    }
+    if direct_wins {
+        definitions.push((15, 1, 4, "10000000000"));
     }
     snapshot.pools = definitions
         .into_iter()
@@ -182,7 +190,18 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
             "routes: {}",
             quote["routes"]
         );
-        assert_eq!(flow["basisPlanHash"], quote["planHash"]);
+        let basis = &flow["basisPlanHash"];
+        assert!(basis.is_string());
+        if direct_wins {
+            assert_eq!(quote["routes"].as_array().unwrap().len(), 1);
+            let edges = if kind == "EXACT_IN" {
+                &quote["routes"][0]["path"]["edges"]
+            } else {
+                &quote["routes"][0]["edges"]
+            };
+            assert_eq!(edges[0]["pool_id"], address(15));
+            assert_ne!(basis, &quote["planHash"]);
+        }
         let candidate = &flow["candidate"];
         let steps = candidate["steps"].as_array().unwrap();
         assert_eq!(steps[0]["edges"][0]["pool_id"], address(10));
@@ -209,7 +228,7 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
             assert_eq!(tail["amountOut"], candidate["buyAmount"]);
             assert_eq!(
                 flow["candidateHash"],
-                hash(&("xone-shared-v2-dag/4", &quote["planHash"], candidate)).unwrap()
+                hash(&("xone-shared-v2-dag/4", basis, candidate)).unwrap()
             );
         } else {
             assert_eq!(steps.len(), 3);
@@ -219,7 +238,7 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool) {
             );
             assert_eq!(
                 flow["candidateHash"],
-                hash(&("xone-shared-v2-prefix/3", &quote["planHash"], candidate)).unwrap()
+                hash(&("xone-shared-v2-prefix/3", basis, candidate)).unwrap()
             );
         }
         for step in steps {

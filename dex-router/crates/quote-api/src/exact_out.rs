@@ -146,6 +146,7 @@ pub(super) struct ExactOutCached {
     pub(super) request_hash: String,
     pub(super) simulation_evidence: Option<Value>,
     pub(super) shared_node_evidence: BTreeMap<String, Value>,
+    pub(super) shared_basis: BTreeMap<String, Arc<ExactOutPlan>>,
     pub(super) quote_verification_evidence: Option<Value>,
     pub(super) evm_preparation: Option<evm_preparation::Prepared>,
 }
@@ -416,6 +417,13 @@ impl Api {
                     &policy,
                 )?;
                 let evidence_cutoff = crate::state_policy::optional_evidence_cutoff(deadline);
+                let can_refine_shared = || {
+                    crate::state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff)
+                };
+                let shared = crate::shared_candidates::exact_out(
+                    &worker_view.pools, &commitment, &optimized.shared_split_candidates,
+                    funds, &can_refine_shared,
+                )?;
                 let objective_bounds = crate::objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
@@ -446,47 +454,6 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
-                let can_refine_shared = || {
-                    crate::state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff)
-                };
-                let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
-                    (None, None, None)
-                } else {
-                    let shared_suffix = crate::state_policy::optional_evidence(
-                        &cancelled,
-                        evidence_cutoff,
-                        || {
-                            xone_optimizer::shared_v2::quote_suffix_exact_out_with_budget(
-                                &worker_view.pools, &commitment.allocation, funds, &can_refine_shared,
-                            )
-                            .map(|candidate| crate::shared_suffix_evidence(&commitment.plan_hash, candidate))
-                            .transpose()
-                        },
-                    )?;
-                    let shared_prefix = crate::state_policy::optional_evidence(
-                        &cancelled,
-                        evidence_cutoff,
-                        || {
-                            xone_optimizer::shared_v2::quote_prefix_exact_out_with_budget(
-                                &worker_view.pools, &commitment.allocation, funds, &can_refine_shared,
-                            )
-                            .map(|candidate| crate::shared_prefix_evidence(&commitment.plan_hash, candidate))
-                            .transpose()
-                        },
-                    )?;
-                    let shared_dag = crate::state_policy::optional_evidence(
-                        &cancelled,
-                        evidence_cutoff,
-                        || {
-                            xone_optimizer::shared_v2::dag::quote_exact_out_with_budget(
-                                &worker_view.pools, &commitment.allocation, funds, &can_refine_shared,
-                            )
-                            .map(|candidate| crate::shared_dag_evidence(&commitment.plan_hash, candidate))
-                            .transpose()
-                        },
-                    )?;
-                    (shared_suffix, shared_prefix, shared_dag)
-                };
                 let optional_evidence_deadline_hit = Instant::now() >= evidence_cutoff;
                 if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
                     return Err(err("BUDGET_EXHAUSTED"));
@@ -498,9 +465,7 @@ impl Api {
                     expires,
                     cost_ranking,
                     objective_bounds,
-                    shared_suffix,
-                    shared_prefix,
-                    shared_dag,
+                    shared,
                     optional_evidence_deadline_hit,
                 ))
             };
@@ -516,9 +481,7 @@ impl Api {
                 expires,
                 cost_ranking,
                 objective_bounds,
-                shared_suffix,
-                shared_prefix,
-                shared_dag,
+                shared,
                 optional_evidence_deadline_hit,
             ),
             traversal_usage,
@@ -645,15 +608,7 @@ impl Api {
         {
             quality["singleRouteBaseline"] = baseline;
         }
-        if let Some(candidate) = shared_suffix {
-            quality["sharedSuffix"] = candidate;
-        }
-        if let Some(candidate) = shared_prefix {
-            quality["sharedPrefix"] = candidate;
-        }
-        if let Some(candidate) = shared_dag {
-            quality["sharedDag"] = candidate;
-        }
+        let shared_basis = shared.publish(&mut quality)?;
         let protocol_view_ids = view.protocol_bindings(
             plan.allocation
                 .routes
@@ -718,6 +673,7 @@ impl Api {
             request_hash,
             simulation_evidence: None,
             shared_node_evidence: BTreeMap::new(),
+            shared_basis,
             quote_verification_evidence: None,
             evm_preparation: None,
         };

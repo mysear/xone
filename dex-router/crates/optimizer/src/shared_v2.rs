@@ -42,6 +42,18 @@ impl SharedFlowQuote {
 
 pub type SharedSuffixQuote = SharedFlowQuote;
 
+pub(crate) fn shares_pool<'a>(paths: impl IntoIterator<Item = &'a [Edge]>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut shared = false;
+    for edge in paths.into_iter().flatten() {
+        if edge.protocol != v2_swap::PROFILE {
+            return false;
+        }
+        shared |= !seen.insert((&edge.pool_id, edge.zero_for_one));
+    }
+    shared
+}
+
 /// Replay fan-in through a shared physical suffix on a private snapshot.
 /// Caller funds are partitioned among the prefixes, their outputs are spent
 /// once by the suffix, and any prefix pools used more than once advance in

@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 单独保留已复算的标准 V2 共享池拆单。普通单路胜出时，共享前缀、后缀与图执行模板仍可从保留拆单生成候选。报价用原方案比较费用，并单独绑定共享候选的基础计划；仿真与构建按同一候选哈希复算。报价策略更新为 `/109`。 [候选回放](dex-router/crates/quote-api/src/shared_candidates.rs) · [执行绑定](dex-router/crates/quote-api/src/local_simulation.rs)
+
 - ExactIn 和 ExactOut 启用候选费用模型且有资格尝试拆单时，初批单路最多使用普通候选仿真名额的一半，向上取整。拆单先用其余名额，之后仍可比较尚未探测的单路。共享执行模板继续使用原有预留名额，费用评分仍基于完整复算方案。报价策略更新为 `/108`。 [费用候选调度](dex-router/crates/optimizer/src/cost_scoring.rs) · [报价策略](dex-router/crates/quote-api/src/state_policy.rs)
 
 - EVM 动态池目录缺少已提交区块的观察记录或需要补录旧版证明时，按 owner journal 固定链、高度、块哈希、父哈希和时间。恢复在读取回执前核对身份及数量上限，保留原生块体、完整回执、来源见证和末次规范锚点检查。池创建事件仍在当前 owner 范围下准入，历史读取无需复用当前 OP 来源证明。 [目录恢复](chain-parser-go/internal/service/runtime_sources_discovery.go) · [回执核验](chain-parser-go/internal/chain/evm/adapter.go)

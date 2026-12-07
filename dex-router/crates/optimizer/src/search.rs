@@ -977,6 +977,8 @@ pub(super) fn off_grid_proposals<'a>(
 
 pub struct OptimizationResult {
     pub allocation: Allocation,
+    /// Ordered split bases for competing shared-pool execution templates.
+    pub shared_split_candidates: Vec<Allocation>,
     /// Best feasible single route by gross output in this evaluated set.
     pub single_route_baseline: Option<Allocation>,
     pub single_route_evaluations: usize,
@@ -1007,6 +1009,7 @@ struct Solver<'a, 's, 'e> {
     off_grid_evaluations: usize,
     best: Option<Allocation>,
     best_splits: SplitLeaders<Allocation>,
+    shared_splits: SplitLeaders<Allocation>,
     exhausted: bool,
     scorer: Option<&'s mut Scorer<'e, Allocation>>,
 }
@@ -1109,6 +1112,13 @@ impl Solver<'_, '_, '_> {
                 Self::compare_allocations,
                 Candidate::same_split_topology,
             );
+            if crate::shared_v2::shares_pool(allocation.routes.iter().map(|route| route.path.edges.as_slice())) {
+                self.shared_splits.consider(
+                    allocation,
+                    Self::compare_allocations,
+                    Candidate::same_split_topology,
+                );
+            }
         }
         if self.best.as_ref().is_none_or(|best| Self::improves(allocation, best)) {
             self.best = Some(allocation.clone());
@@ -1884,6 +1894,7 @@ fn optimize_inner<'a>(
         off_grid_evaluations: 0,
         best: None,
         best_splits: SplitLeaders::new(),
+        shared_splits: SplitLeaders::new(),
         exhausted: false,
         scorer,
     };
@@ -2247,6 +2258,7 @@ fn optimize_inner<'a>(
         );
     Ok(OptimizationResult {
         allocation,
+        shared_split_candidates: solver.shared_splits.into_entries(),
         single_route_baseline,
         single_route_evaluations,
         evaluations: solver.evaluations,

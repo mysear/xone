@@ -20,7 +20,7 @@ mod bound_v2;
 pub use bound_v2::{
     bind_v2_execution, validate_bound_execution, BoundEvmExecution, ExecutorIdentity,
 };
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
     pub chain_key: String,

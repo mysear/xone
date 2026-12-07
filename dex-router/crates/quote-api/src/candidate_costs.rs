@@ -257,6 +257,7 @@ impl Model {
             request_hash: String::new(),
             simulation_evidence: None,
             shared_node_evidence: BTreeMap::new(),
+            shared_basis: BTreeMap::new(),
             quote_verification_evidence: None,
             evm_preparation: None,
         });
@@ -273,6 +274,7 @@ impl Model {
             request_hash: String::new(),
             simulation_evidence: None,
             shared_node_evidence: BTreeMap::new(),
+            shared_basis: BTreeMap::new(),
             quote_verification_evidence: None,
             evm_preparation: None,
         });
@@ -748,6 +750,7 @@ pub(crate) async fn disclose_shared_comparisons(
                     let mut choice = json!({
                         "kind":kind,
                         "basisPlanHash":comparison["basisPlanHash"],
+                        "sharedBasisPlanHash":comparison["sharedBasisPlanHash"],
                         "candidateHash":comparison["candidateHash"],
                         "bindingHash":shared["bindingHash"],
                         "input":shared["input"],
@@ -888,6 +891,9 @@ async fn compare_shared(
     let Some(candidate_hash) = candidate["candidateHash"].as_str() else {
         return Ok(None);
     };
+    let candidate_basis_hash = candidate["basisPlanHash"]
+        .as_str()
+        .ok_or_else(|| err("CANDIDATE_COST_DISCLOSURE_BINDING"))?;
     let ranking = &quote["quality"]["costRanking"];
     let ordered = &ranking["selectedExecution"];
     let status = |code: &str| json!({"status":code,"candidateHash":candidate_hash,"attempts":0});
@@ -1081,6 +1087,7 @@ async fn compare_shared(
     };
     Ok(Some(json!({
         "status":"COMPARED", "candidateHash":candidate_hash, "basisPlanHash":quote["planHash"],
+        "sharedBasisPlanHash":candidate_basis_hash,
         "scope":"LOCAL_EVM_EXECUTION_FEES", "appliedToQuote":false, "attempts":1,
         "preferred":preferred, "priceBookHash":ranking["priceBookHash"],
         "publicationRevision":ranking["publicationRevision"],

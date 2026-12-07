@@ -16,6 +16,7 @@ mod objective_bounds;
 mod preparation;
 pub mod price_publication;
 mod remote_checkpoint;
+mod shared_candidates;
 mod signed_op_comparison;
 mod solana_simulation;
 mod solana_valuation;
@@ -261,6 +262,7 @@ struct Cached {
     request_hash: String,
     simulation_evidence: Option<Value>,
     shared_node_evidence: BTreeMap<String, Value>,
+    shared_basis: BTreeMap<String, Arc<Plan>>,
     quote_verification_evidence: Option<Value>,
     evm_preparation: Option<evm_preparation::Prepared>,
 }
@@ -852,6 +854,12 @@ impl Api {
                 )?;
                 let evidence_cutoff = state_policy::optional_evidence_cutoff(deadline);
                 let route_settlements = exact_in_settlements(&plan.allocation, &plan.allocation.route_amounts)?;
+                let can_refine_shared = || {
+                    state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff)
+                };
+                let shared = shared_candidates::exact_in(
+                    &worker_view.pools, &plan, &optimized.shared_split_candidates, &can_refine_shared,
+                )?;
                 let objective_bounds = objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
@@ -881,35 +889,6 @@ impl Api {
                     },
                     allocation_limits,
                 )?;
-                let can_refine_shared = || {
-                    state_policy::optional_evidence_budget_available(&cancelled, evidence_cutoff)
-                };
-                let (shared_suffix, shared_prefix, shared_dag) = if optimized.refinement_deadline_hit {
-                    (None, None, None)
-                } else {
-                    let shared_suffix = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                        xone_optimizer::shared_v2::quote_suffix_with_budget(
-                            &worker_view.pools, &plan.allocation, &can_refine_shared,
-                        )
-                            .map(|candidate| shared_suffix_evidence(&plan.plan_hash, candidate))
-                            .transpose()
-                    })?;
-                    let shared_prefix = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                        xone_optimizer::shared_v2::quote_prefix_with_budget(
-                            &worker_view.pools, &plan.allocation, &can_refine_shared,
-                        )
-                            .map(|candidate| shared_prefix_evidence(&plan.plan_hash, candidate))
-                            .transpose()
-                    })?;
-                    let shared_dag = state_policy::optional_evidence(&cancelled, evidence_cutoff, || {
-                        xone_optimizer::shared_v2::dag::quote_exact_in_with_budget(
-                            &worker_view.pools, &plan.allocation, &can_refine_shared,
-                        )
-                            .map(|candidate| shared_dag_evidence(&plan.plan_hash, candidate))
-                            .transpose()
-                    })?;
-                    (shared_suffix, shared_prefix, shared_dag)
-                };
                 let candidate_search = json!({
                     "strategy": search_strategy,
                     "retainedPaths": candidates.candidates.len(),
@@ -968,9 +947,7 @@ impl Api {
                     candidates.excluded_pools,
                     objective_bounds,
                     single_route_baseline,
-                    shared_suffix,
-                    shared_prefix,
-                    shared_dag,
+                    shared,
                     route_settlements,
                     optional_evidence_deadline_hit,
                 ))
@@ -996,9 +973,7 @@ impl Api {
                 excluded_pools,
                 objective_bounds,
                 single_route_baseline,
-                shared_suffix,
-                shared_prefix,
-                shared_dag,
+                shared,
                 route_settlements,
                 optional_evidence_deadline_hit,
             ),
@@ -1062,15 +1037,7 @@ impl Api {
         if let Some(baseline) = single_route_baseline {
             response["quality"]["singleRouteBaseline"] = baseline;
         }
-        if let Some(candidate) = shared_suffix {
-            response["quality"]["sharedSuffix"] = candidate;
-        }
-        if let Some(candidate) = shared_prefix {
-            response["quality"]["sharedPrefix"] = candidate;
-        }
-        if let Some(candidate) = shared_dag {
-            response["quality"]["sharedDag"] = candidate;
-        }
+        let shared_basis = shared.publish(&mut response["quality"])?;
         if let Some(ranking) = cost_ranking {
             if expires <= now_ms() {
                 return Err(err("QUOTE_EXPIRED"));
@@ -1105,6 +1072,7 @@ impl Api {
             request_hash,
             simulation_evidence: None,
             shared_node_evidence: BTreeMap::new(),
+            shared_basis,
             quote_verification_evidence: None,
             evm_preparation: None,
         };
@@ -2067,6 +2035,7 @@ async fn build_transaction(
             "sharedDagCandidateHash",
             "sharedPrefixCandidateHash",
             "sharedSuffixCandidateHash",
+            "sharedBasisPlanHash",
             "executionSelectionHash",
             "nodeSimulation",
             "quoteVerificationEvidenceId",
@@ -2505,12 +2474,19 @@ async fn run_simulation(
     let executed = if let Some(candidate) = shared_candidate {
         let field = candidate.response_field();
         let digest = candidate.hash().to_owned();
+        let basis = cached.response()["quality"][candidate.quality_field()]["basisPlanHash"].clone();
         backend
             .execute_shared(api.config.clone(), cached.clone(), deadline, candidate)
             .await
             .and_then(|mut response| {
                 response[field] = digest.into();
+                response["sharedBasisPlanHash"] = basis.clone();
                 if let Some((selection_hash, choice)) = execution_selection {
+                    if choice["sharedBasisPlanHash"] != basis {
+                        return Err(local_simulation::Failure::new(
+                            "EXECUTION_SELECTION_HASH_MISMATCH", "execution_selection",
+                        ));
+                    }
                     candidate_costs::recheck_execution_selection(
                         choice,
                         &response,
@@ -2654,7 +2630,9 @@ fn record_simulation_evidence(
     ] {
         if let Some(candidate) = response.get(field) {
             let hash = candidate.as_str().ok_or_else(|| failure(err(mismatch)))?;
-            if quote["quality"][candidate_kind]["candidateHash"] != *candidate {
+            if quote["quality"][candidate_kind]["candidateHash"] != *candidate
+                || quote["quality"][candidate_kind]["basisPlanHash"] != response["sharedBasisPlanHash"]
+            {
                 return Err(failure(err(mismatch)));
             }
             if let Some(node) = response.get("nodeSimulation") {

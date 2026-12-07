@@ -152,6 +152,10 @@ impl<A: Clone> SplitLeaders<A> {
         self.entries.iter()
     }
 
+    pub(crate) fn into_entries(self) -> Vec<A> {
+        self.entries
+    }
+
     pub(crate) fn consider(
         &mut self,
         candidate: &A,
