@@ -342,6 +342,8 @@ pub struct RaydiumCPMMConfig {
     pub expected_program_code_sha256: String,
     pub expected_deployed_slot: u64,
     pub expected_token_program_code_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_observation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_program_upgrade: Option<TokenProgramUpgradeConfig>,
 }

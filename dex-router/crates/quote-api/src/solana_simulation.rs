@@ -258,6 +258,9 @@ fn quote_bank_accounts(pool: &xone_domain::Pool) -> Result<BTreeSet<String>> {
             state.program_id.clone(),
             state.programdata.clone(),
         ]);
+        if state.observation.is_some() {
+            keys.insert(raydium::observation_address(&pool.pool_id)?);
+        }
     } else if let Some(state) = &pool.raydium_clmm {
         keys.extend([
             state.vault0.clone(),

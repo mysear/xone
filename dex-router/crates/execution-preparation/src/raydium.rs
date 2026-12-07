@@ -49,8 +49,7 @@ pub(super) fn leg_accounts(
         (&p.token1, &p.token0)
     };
     let addresses = classic_funding::Addresses::new(s, request, input, output)?;
-    let pool_key = m::pubkey(&p.pool_id)?;
-    let observation = m::pda(&[b"observation", &pool_key], r::PROGRAM_ID)?;
+    let observation = r::observation_address(&p.pool_id)?;
     let token_pd = m::pda(&[&m::pubkey(TOKEN)?], LOADER)?;
     let mut ids = vec![
         p.pool_id.clone(),
@@ -198,13 +197,7 @@ pub(super) fn verify_leg_bank(
         return Err(err("QUOTE_CLOCK_CHANGED"));
     }
     let obs = owned(bank, observation, r::PROGRAM_ID, 4075)?;
-    if obs[..8] != m::discriminator("ObservationState")
-        || obs[8] > 1
-        || m::u16_at(obs, 9) >= 100
-        || m::key(obs, 11) != p.pool_id
-    {
-        return Err(bad());
-    }
+    verify_observation(obs, &p.pool_id, &p.protocol, state.observation.as_ref())?;
     for (i, (mint, vault, balance, decimals)) in [
         (
             &p.token0,
@@ -236,6 +229,105 @@ pub(super) fn verify_leg_bank(
         }
     }
     Ok(())
+}
+
+fn verify_observation(
+    data: &[u8],
+    pool: &str,
+    protocol: &str,
+    expected: Option<&r::RaydiumCPMMObservationState>,
+) -> Result<()> {
+    const HEADER: usize = 43;
+    const ENTRY: usize = 40;
+    const TRAILER: usize = HEADER + r::CPMM_OBSERVATION_COUNT * ENTRY;
+    let index = m::u16_at(data, 9);
+    if data[..8] != m::discriminator("ObservationState")
+        || data[8] > 1
+        || usize::from(index) >= r::CPMM_OBSERVATION_COUNT
+        || m::key(data, 11) != pool
+    {
+        return Err(bad());
+    }
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let legacy = protocol == r::LEGACY_PROFILE;
+    let padding_offset = if legacy { TRAILER } else { TRAILER + 8 };
+    if (data[8] == 1) != expected.initialized
+        || u32::from(index) != expected.index
+        || m::u64_at(data, TRAILER) != expected.last_update_timestamp
+        || data[padding_offset..].iter().any(|byte| *byte != 0)
+        || expected.entries.len() != r::CPMM_OBSERVATION_COUNT
+    {
+        return Err(err("QUOTE_STATE_CHANGED"));
+    }
+    for (raw, entry) in data[HEADER..TRAILER]
+        .chunks_exact(ENTRY)
+        .zip(&expected.entries)
+    {
+        if m::u64_at(raw, 0) != entry.block_timestamp
+            || u128::try_from(&entry.cumulative_token_0_price_x32.0).ok() != Some(m::u128_at(raw, 8))
+            || u128::try_from(&entry.cumulative_token_1_price_x32.0).ok() != Some(m::u128_at(raw, 24))
+        {
+            return Err(err("QUOTE_STATE_CHANGED"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bank_checks_the_observation_ring_bound_to_the_quote() {
+        let pool = r::PROGRAM_DATA;
+        let row = 43 + 76 * 40;
+        let trailer = 43 + 100 * 40;
+        for protocol in [r::PROFILE, r::LEGACY_PROFILE] {
+            let last_update = if protocol == r::PROFILE { 11 } else { 0u64 };
+            let mut data = [0u8; 4075];
+            data[..8].copy_from_slice(&m::discriminator("ObservationState"));
+            data[8] = 1;
+            data[9..11].copy_from_slice(&9u16.to_le_bytes());
+            data[11..43].copy_from_slice(&m::pubkey(pool).unwrap());
+            data[row..row + 8].copy_from_slice(&7u64.to_le_bytes());
+            data[row + 8..row + 24].copy_from_slice(&12u128.to_le_bytes());
+            data[row + 24..row + 40].copy_from_slice(&17u128.to_le_bytes());
+            data[trailer..trailer + 8].copy_from_slice(&last_update.to_le_bytes());
+
+            let mut expected = r::RaydiumCPMMObservationState {
+                initialized: true,
+                index: 9,
+                last_update_timestamp: last_update,
+                entries: vec![
+                    r::RaydiumCPMMObservation {
+                        block_timestamp: 0,
+                        cumulative_token_0_price_x32: Amount::zero(),
+                        cumulative_token_1_price_x32: Amount::zero(),
+                    };
+                    r::CPMM_OBSERVATION_COUNT
+                ],
+            };
+            expected.entries[76] = r::RaydiumCPMMObservation {
+                block_timestamp: 7,
+                cumulative_token_0_price_x32: Amount::checked(12u128.into()).unwrap(),
+                cumulative_token_1_price_x32: Amount::checked(17u128.into()).unwrap(),
+            };
+            verify_observation(&data, pool, protocol, Some(&expected)).unwrap();
+            for offset in [8, 9, row, row + 8, row + 24, trailer, trailer + 8] {
+                data[offset] ^= 1;
+                verify_observation(&data, pool, protocol, None).unwrap();
+                assert_eq!(
+                    verify_observation(&data, pool, protocol, Some(&expected))
+                        .unwrap_err()
+                        .0,
+                    "QUOTE_STATE_CHANGED",
+                );
+                data[offset] ^= 1;
+            }
+        }
+    }
 }
 
 pub(super) fn swap_instruction(s: &SolanaQuote, leg: &LegAccounts) -> Result<Instruction> {

@@ -400,8 +400,13 @@ func (p Pool) Clone() Pool {
 		p.OrcaWhirlpool = &c
 	}
 	if p.RaydiumCPMM != nil {
-		copy := *p.RaydiumCPMM
-		p.RaydiumCPMM = &copy
+		state := *p.RaydiumCPMM
+		if state.Observation != nil {
+			observation := *state.Observation
+			observation.Entries = append([]RaydiumCPMMObservation(nil), observation.Entries...)
+			state.Observation = &observation
+		}
+		p.RaydiumCPMM = &state
 	}
 	if p.SingletonCL != nil {
 		c := *p.SingletonCL

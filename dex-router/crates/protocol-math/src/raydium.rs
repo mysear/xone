@@ -2,8 +2,13 @@
 //! Raw SPL balances and accrued fees, rather than the curve's temporary balances,
 //! define the next trade's net reserves. Token2022 and SBF execution are excluded.
 use crate::Swap;
-use xone_domain::{err, Amount, Pool, Result};
+use xone_domain::{
+    err,
+    raydium::{RaydiumCPMMObservation, RaydiumCPMMObservationState, CPMM_OBSERVATION_COUNT},
+    Amount, Pool, Result,
+};
 const M: u128 = 1_000_000;
+const OBSERVATION_INTERVAL: u64 = 15;
 fn fail() -> xone_domain::Error {
     err("RAYDIUM_ARITHMETIC")
 }
@@ -124,6 +129,86 @@ struct Settlement {
     creator_fee: u128,
     on_input: bool,
 }
+
+fn update_observation(
+    observation: &mut RaydiumCPMMObservationState,
+    timestamp: u64,
+    reserves: (u64, u64),
+    legacy: bool,
+) -> Result<()> {
+    // The admit path checks the native ring size and index before cloning it.
+    let current = observation.index as usize;
+    if !observation.initialized {
+        observation.initialized = true;
+        observation.entries[current] = RaydiumCPMMObservation {
+            block_timestamp: timestamp,
+            cumulative_token_0_price_x32: Amount::zero(),
+            cumulative_token_1_price_x32: Amount::zero(),
+        };
+        if !legacy {
+            observation.last_update_timestamp = timestamp;
+        }
+        return Ok(());
+    }
+
+    let last = &observation.entries[current];
+    let since_observation = timestamp.saturating_sub(last.block_timestamp);
+    let elapsed = if legacy {
+        if since_observation < OBSERVATION_INTERVAL {
+            return Ok(());
+        }
+        since_observation
+    } else {
+        // Creator keeps accumulating in the current row between rotations.
+        // The field was padding on accounts created by the previous program.
+        if observation.last_update_timestamp == 0 {
+            observation.last_update_timestamp = last.block_timestamp;
+        }
+        let since_update = timestamp.saturating_sub(observation.last_update_timestamp);
+        if since_update == 0 || since_observation == 0 {
+            return Ok(());
+        }
+        since_update
+    };
+
+    let cumulative = |previous: &Amount, numerator: u64, denominator: u64| -> Result<Amount> {
+        let previous =
+            u128::try_from(&previous.0).map_err(|_| err("RAYDIUM_OBSERVATION_STATE"))?;
+        let price_x32 = (u128::from(numerator) << 32) / u128::from(denominator);
+        let delta = price_x32
+            .checked_mul(u128::from(elapsed))
+            .ok_or_else(|| err("RAYDIUM_OBSERVATION_OVERFLOW"))?;
+        Amount::checked(previous.wrapping_add(delta).into())
+    };
+    let next = if since_observation >= OBSERVATION_INTERVAL {
+        (current + 1) % CPMM_OBSERVATION_COUNT
+    } else {
+        current
+    };
+    observation.entries[next] = RaydiumCPMMObservation {
+        block_timestamp: if next == current {
+            last.block_timestamp
+        } else {
+            timestamp
+        },
+        cumulative_token_0_price_x32: cumulative(
+            &last.cumulative_token_0_price_x32,
+            reserves.1,
+            reserves.0,
+        )?,
+        cumulative_token_1_price_x32: cumulative(
+            &last.cumulative_token_1_price_x32,
+            reserves.0,
+            reserves.1,
+        )?,
+    };
+    observation.index = next as u32;
+    if !legacy {
+        observation.last_update_timestamp = timestamp;
+    }
+    Ok(())
+}
+
 fn settle(pool: &Pool, zero: bool, values: Settlement) -> Result<Swap> {
     let Settlement {
         dx,
@@ -181,6 +266,14 @@ fn settle(pool: &Pool, zero: bool, values: Settlement) -> Result<Swap> {
         }
         n.raw_vault1 = add(n.raw_vault1, dx)?;
         n.raw_vault0 = n.raw_vault0.checked_sub(out).ok_or_else(fail)?;
+    }
+    if let Some(observation) = n.observation.as_mut() {
+        update_observation(
+            observation,
+            n.bank_unix_timestamp,
+            (r0, r1),
+            pool.protocol == xone_domain::raydium::LEGACY_PROFILE,
+        )?;
     }
     n.recent_epoch = n.bank_epoch;
     let (a, b) = n.net_reserves()?;

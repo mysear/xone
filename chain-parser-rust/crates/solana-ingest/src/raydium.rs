@@ -1,12 +1,19 @@
-//! Pinned CP-Swap creator layout with classic SPL Token and same-bank identity proofs.
+//! Pinned CP-Swap layouts with classic SPL Token and same-bank identity proofs.
 use crate::rpc::{CPMM_PROGRAM, TOKEN_PROGRAM};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use xone_config::{Chain, PoolConfig};
-use xone_domain::{err, raydium::RaydiumCPMMState, Amount, Pool, Result};
+use xone_config::{Chain, PoolConfig, RaydiumCPMMConfig};
+use xone_domain::{
+    err,
+    raydium::{
+        observation_address, RaydiumCPMMObservation, RaydiumCPMMObservationState, RaydiumCPMMState,
+        CPMM_OBSERVATION_COUNT, LEGACY_PROFILE, PROFILE,
+    },
+    Amount, Pool, Result,
+};
 
 pub const CLOCK: &str = "SysvarC1ock11111111111111111111111111111111";
 const SYSVAR_OWNER: &str = "Sysvar1111111111111111111111111111111111111";
@@ -15,6 +22,11 @@ const NATIVE_MINT: &str = "So11111111111111111111111111111111111111112";
 // raydium-io/raydium-cp-swap f4b9b263, src/lib.rs::AUTH_SEED.
 const AUTH_SEED: &[u8] = b"vault_and_lp_mint_auth_seed";
 const M: u64 = 1_000_000;
+const OBSERVATION_DISCRIMINATOR: [u8; 8] = [122, 174, 197, 53, 129, 9, 165, 132];
+const OBSERVATION_HEADER_LEN: usize = 43;
+const OBSERVATION_ENTRY_LEN: usize = 40;
+const OBSERVATION_TRAILER_OFFSET: usize =
+    OBSERVATION_HEADER_LEN + CPMM_OBSERVATION_COUNT * OBSERVATION_ENTRY_LEN;
 
 #[derive(Clone, Debug)]
 pub struct RpcAccount {
@@ -69,7 +81,9 @@ pub(crate) fn decode_rpc_account_data(value: &Value) -> Result<Vec<u8>> {
         .get("space")
         .map(|size| size.as_u64().ok_or_else(|| err("ACCOUNT_DATA_LENGTH")))
         .transpose()?;
-    let data = STANDARD.decode(encoded).map_err(|_| err("ACCOUNT_ENCODING"))?;
+    let data = STANDARD
+        .decode(encoded)
+        .map_err(|_| err("ACCOUNT_ENCODING"))?;
     if space.is_some_and(|size| size != data.len() as u64) {
         return Err(err("ACCOUNT_DATA_LENGTH"));
     }
@@ -79,7 +93,9 @@ pub(crate) fn decode_rpc_account_data(value: &Value) -> Result<Vec<u8>> {
 pub(crate) fn pubkey(s: &str) -> Result<[u8; 32]> {
     let mut bytes = [0; 32];
     if !(32..=44).contains(&s.len())
-        || !bs58::decode(s).onto(&mut bytes[..]).is_ok_and(|size| size == 32)
+        || !bs58::decode(s)
+            .onto(&mut bytes[..])
+            .is_ok_and(|size| size == 32)
         || bytes == [0; 32]
     {
         return Err(err("SOLANA_PUBKEY_IDENTITY"));
@@ -147,7 +163,70 @@ pub(crate) fn owned_data<'a>(
     Ok(&a.data)
 }
 
+fn captures_observation(
+    capture_execution: bool,
+    protocol: &str,
+    config: &RaydiumCPMMConfig,
+) -> bool {
+    config.capture_observation || (protocol == PROFILE && capture_execution)
+}
+
+fn decode_observation(
+    accounts: &BTreeMap<String, RpcAccount>,
+    address: &str,
+    pool_key: &[u8; 32],
+    legacy: bool,
+) -> Result<RaydiumCPMMObservationState> {
+    let data = owned_data(
+        accounts,
+        address,
+        CPMM_PROGRAM,
+        OBSERVATION_TRAILER_OFFSET + 32,
+    )?;
+    let index = u16::from_le_bytes(data[9..11].try_into().unwrap());
+    let reserved = if legacy {
+        OBSERVATION_TRAILER_OFFSET
+    } else {
+        OBSERVATION_TRAILER_OFFSET + 8
+    };
+    if data[..8] != OBSERVATION_DISCRIMINATOR
+        || data[8] > 1
+        || usize::from(index) >= CPMM_OBSERVATION_COUNT
+        || &data[11..OBSERVATION_HEADER_LEN] != pool_key
+        || data[reserved..].iter().any(|byte| *byte != 0)
+    {
+        return Err(err("RAYDIUM_OBSERVATION_STATE"));
+    }
+    let amount = |data: &[u8]| -> Result<Amount> {
+        Amount::checked(u128::from_le_bytes(data.try_into().unwrap()).into())
+    };
+    let entries = data[OBSERVATION_HEADER_LEN..OBSERVATION_TRAILER_OFFSET]
+        .chunks_exact(OBSERVATION_ENTRY_LEN)
+        .map(|entry| {
+            Ok(RaydiumCPMMObservation {
+                block_timestamp: u64_at(entry, 0),
+                cumulative_token_0_price_x32: amount(&entry[8..24])?,
+                cumulative_token_1_price_x32: amount(&entry[24..40])?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RaydiumCPMMObservationState {
+        initialized: data[8] == 1,
+        index: index.into(),
+        last_update_timestamp: if legacy {
+            0
+        } else {
+            u64_at(data, OBSERVATION_TRAILER_OFFSET)
+        },
+        entries,
+    })
+}
+
 pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
+    bank_accounts(p, false)
+}
+
+pub(crate) fn bank_accounts(p: &PoolConfig, capture_execution: bool) -> Result<Vec<String>> {
     if xone_domain::raydium::adapter(&p.protocol).is_none()
         || p.program_id != CPMM_PROGRAM
         || p.accounts.len() != 6
@@ -182,6 +261,9 @@ pub fn required_accounts(p: &PoolConfig) -> Result<Vec<String>> {
         CLOCK.into(),
     ]);
     crate::token_program::append_dependency(&mut ids, cfg.token_program_upgrade.as_ref())?;
+    if captures_observation(capture_execution, &p.protocol, cfg) {
+        ids.push(observation_address(&p.id)?);
+    }
     let mut seen = BTreeSet::new();
     for id in &ids {
         pubkey(id)?;
@@ -204,7 +286,7 @@ pub fn decode_raydium_cpmm(
     if ch.confirmation_tag != "finalized" {
         return Err(err("RAYDIUM_REQUIRES_FINALIZED"));
     }
-    required_accounts(p)?;
+    bank_accounts(p, ch.solana_capture_execution_accounts)?;
     let identity = p
         .raydium_cpmm
         .as_ref()
@@ -279,6 +361,7 @@ pub fn decode_raydium_cpmm(
     }
     let (authority, authority_bump) = pda(&[AUTH_SEED], &program_key)?;
     let pool_key = pubkey(&p.id)?;
+    let observation_key = observation_address(&p.id)?;
     let index = u16::from_le_bytes(cfg[10..12].try_into().unwrap()).to_be_bytes();
     let (config_key, config_bump) = pda(&[b"amm_config", &index], &program_key)?;
     if config_key != p.accounts[3]
@@ -287,7 +370,7 @@ pub fn decode_raydium_cpmm(
         || key_at(state, 8) != p.accounts[3]
         || state[330] != 9
         || key_at(state, 136) != pda(&[b"pool_lp_mint", &pool_key], &program_key)?.0
-        || key_at(state, 296) != pda(&[b"observation", &pool_key], &program_key)?.0
+        || key_at(state, 296) != observation_key
     {
         return Err(err("POOL_ACCOUNT_IDENTITY"));
     }
@@ -383,6 +466,20 @@ pub fn decode_raydium_cpmm(
         recent_epoch: u64_at(state, 381),
         mint0_decimals: state[331].into(),
         mint1_decimals: state[332].into(),
+        observation: captures_observation(
+            ch.solana_capture_execution_accounts,
+            &p.protocol,
+            identity,
+        )
+        .then(|| {
+            decode_observation(
+                accounts,
+                &observation_key,
+                &pool_key,
+                p.protocol == LEGACY_PROFILE,
+            )
+        })
+        .transpose()?,
     };
     let (reserve0, reserve1) = s.net_reserves()?;
     if reserve0 == 0 || reserve1 == 0 {

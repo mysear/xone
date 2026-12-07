@@ -79,6 +79,18 @@ message RaydiumCPMMState {
  uint32 mint0_decimals = 30;
  uint32 mint1_decimals = 31;
  reserved 32 to 49;
+ RaydiumCPMMObservationState observation = 50;
+}
+message RaydiumCPMMObservationState {
+ bool initialized = 1;
+ uint32 index = 2;
+ uint64 last_update_timestamp = 3;
+ repeated RaydiumCPMMObservation entries = 4;
+}
+message RaydiumCPMMObservation {
+ uint64 block_timestamp = 1;
+ Amount cumulative_token_0_price_x32 = 2;
+ Amount cumulative_token_1_price_x32 = 3;
 }
 message OrcaTick { sint32 tick = 1; Amount liquidity_gross = 2; bytes liquidity_net_i128_be = 3; Amount fee_growth_outside0 = 4; Amount fee_growth_outside1 = 5; repeated Amount reward_growths_outside = 20; reserved 6 to 19; }
 message OrcaTickArray { string address = 1; sint32 start_tick_index = 2; string layout = 3; Amount initialized_bitmap = 4; repeated OrcaTick ticks = 5; reserved 6 to 19; }

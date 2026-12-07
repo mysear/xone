@@ -13,6 +13,7 @@ const RaydiumCPMMProgram = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
 const RaydiumProgramData = "DMawCQzbgNTmbzaESc7o6pvL1KAeetY8zA7jNpzntHhU"
 const RaydiumTokenProgram = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 const SolanaClock = "SysvarC1ock11111111111111111111111111111111"
+const raydiumCPMMObservationCount = 100
 
 func ValidateSolanaPubkey(s string) error {
 	b, e := decode58(s)
@@ -22,38 +23,67 @@ func ValidateSolanaPubkey(s string) error {
 	return nil
 }
 
+type RaydiumCPMMObservation struct {
+	BlockTimestamp           uint64 `json:"block_timestamp"`
+	CumulativeToken0PriceX32 Amount `json:"cumulative_token_0_price_x32"`
+	CumulativeToken1PriceX32 Amount `json:"cumulative_token_1_price_x32"`
+}
+
+type RaydiumCPMMObservationState struct {
+	Initialized         bool                     `json:"initialized"`
+	Index               uint32                   `json:"index"`
+	LastUpdateTimestamp uint64                   `json:"last_update_timestamp"`
+	Entries             []RaydiumCPMMObservation `json:"entries"`
+}
+
+func (s *RaydiumCPMMObservationState) validateWire() error {
+	if len(s.Entries) != raydiumCPMMObservationCount || s.Index >= raydiumCPMMObservationCount {
+		return errors.New("RAYDIUM_OBSERVATION_STATE")
+	}
+	for _, entry := range s.Entries {
+		for _, value := range []Amount{entry.CumulativeToken0PriceX32, entry.CumulativeToken1PriceX32} {
+			amount, err := ParseAmount(string(value))
+			if err != nil || amount.Big().BitLen() > 128 {
+				return errors.New("RAYDIUM_OBSERVATION_STATE")
+			}
+		}
+	}
+	return nil
+}
+
 type RaydiumCPMMState struct {
-	ProgramID              string `json:"program_id"`
-	Programdata            string `json:"programdata"`
-	ProgramCodeSHA256      string `json:"program_code_sha256"`
-	DeployedSlot           uint64 `json:"deployed_slot"`
-	TokenProgramCodeSHA256 string `json:"token_program_code_sha256"`
-	Authority              string `json:"authority"`
-	AuthorityBump          uint32 `json:"authority_bump"`
-	AmmConfig              string `json:"amm_config"`
-	Vault0                 string `json:"vault0"`
-	Vault1                 string `json:"vault1"`
-	RawVault0              uint64 `json:"raw_vault0"`
-	RawVault1              uint64 `json:"raw_vault1"`
-	ProtocolFeeRate        uint64 `json:"protocol_fee_rate"`
-	FundFeeRate            uint64 `json:"fund_fee_rate"`
-	CreatorFeeRate         uint64 `json:"creator_fee_rate"`
-	CreatorFeeShareRate    uint64 `json:"creator_fee_share_rate"`
-	CreatorFeeOn           uint32 `json:"creator_fee_on"`
-	CreatorFeeEnabled      bool   `json:"creator_fee_enabled"`
-	ProtocolFees0          uint64 `json:"protocol_fees0"`
-	ProtocolFees1          uint64 `json:"protocol_fees1"`
-	FundFees0              uint64 `json:"fund_fees0"`
-	FundFees1              uint64 `json:"fund_fees1"`
-	CreatorFees0           uint64 `json:"creator_fees0"`
-	CreatorFees1           uint64 `json:"creator_fees1"`
-	BankSlot               uint64 `json:"bank_slot"`
-	BankUnixTimestamp      uint64 `json:"bank_unix_timestamp"`
-	BankEpoch              uint64 `json:"bank_epoch"`
-	OpenTime               uint64 `json:"open_time"`
-	RecentEpoch            uint64 `json:"recent_epoch"`
-	Mint0Decimals          uint32 `json:"mint0_decimals"`
-	Mint1Decimals          uint32 `json:"mint1_decimals"`
+	ProgramID              string                       `json:"program_id"`
+	Programdata            string                       `json:"programdata"`
+	ProgramCodeSHA256      string                       `json:"program_code_sha256"`
+	DeployedSlot           uint64                       `json:"deployed_slot"`
+	TokenProgramCodeSHA256 string                       `json:"token_program_code_sha256"`
+	Authority              string                       `json:"authority"`
+	AuthorityBump          uint32                       `json:"authority_bump"`
+	AmmConfig              string                       `json:"amm_config"`
+	Vault0                 string                       `json:"vault0"`
+	Vault1                 string                       `json:"vault1"`
+	RawVault0              uint64                       `json:"raw_vault0"`
+	RawVault1              uint64                       `json:"raw_vault1"`
+	ProtocolFeeRate        uint64                       `json:"protocol_fee_rate"`
+	FundFeeRate            uint64                       `json:"fund_fee_rate"`
+	CreatorFeeRate         uint64                       `json:"creator_fee_rate"`
+	CreatorFeeShareRate    uint64                       `json:"creator_fee_share_rate"`
+	CreatorFeeOn           uint32                       `json:"creator_fee_on"`
+	CreatorFeeEnabled      bool                         `json:"creator_fee_enabled"`
+	ProtocolFees0          uint64                       `json:"protocol_fees0"`
+	ProtocolFees1          uint64                       `json:"protocol_fees1"`
+	FundFees0              uint64                       `json:"fund_fees0"`
+	FundFees1              uint64                       `json:"fund_fees1"`
+	CreatorFees0           uint64                       `json:"creator_fees0"`
+	CreatorFees1           uint64                       `json:"creator_fees1"`
+	BankSlot               uint64                       `json:"bank_slot"`
+	BankUnixTimestamp      uint64                       `json:"bank_unix_timestamp"`
+	BankEpoch              uint64                       `json:"bank_epoch"`
+	OpenTime               uint64                       `json:"open_time"`
+	RecentEpoch            uint64                       `json:"recent_epoch"`
+	Mint0Decimals          uint32                       `json:"mint0_decimals"`
+	Mint1Decimals          uint32                       `json:"mint1_decimals"`
+	Observation            *RaydiumCPMMObservationState `json:"observation,omitempty"`
 }
 
 func (s RaydiumCPMMState) NetReserves() (uint64, uint64, error) {
@@ -92,6 +122,11 @@ func (s RaydiumCPMMState) validateWire() error {
 	if s.ProtocolFeeRate > 1000000 || s.FundFeeRate > 1000000 || s.ProtocolFeeRate+s.FundFeeRate > 1000000 || s.CreatorFeeRate > 1000000 || s.CreatorFeeShareRate > 1000000 {
 		return errors.New("RAYDIUM_FEE_RANGE")
 	}
+	if s.Observation != nil {
+		if e := s.Observation.validateWire(); e != nil {
+			return e
+		}
+	}
 	_, _, e := s.NetReserves()
 	return e
 }
@@ -106,6 +141,9 @@ func (s RaydiumCPMMState) Validate(p Pool) error {
 	if p.Protocol == "raydium-cpmm-legacy" && (s.CreatorFeeEnabled || s.CreatorFeeOn != 0 || s.CreatorFeeRate != 0 ||
 		s.CreatorFeeShareRate != 0 || s.CreatorFees0 != 0 || s.CreatorFees1 != 0) {
 		return errors.New("RAYDIUM_LEGACY_CREATOR_FIELDS")
+	}
+	if p.Protocol == "raydium-cpmm-legacy" && s.Observation != nil && s.Observation.LastUpdateTimestamp != 0 {
+		return errors.New("RAYDIUM_OBSERVATION_STATE")
 	}
 	seen := map[string]bool{}
 	for _, key := range []string{p.PoolID, p.Token0, p.Token1, s.ProgramID, s.Programdata, s.Authority, s.AmmConfig, s.Vault0, s.Vault1, RaydiumTokenProgram, SolanaClock} {

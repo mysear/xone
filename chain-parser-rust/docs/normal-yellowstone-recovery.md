@@ -770,10 +770,12 @@ The resulting fees and signature belong to the local replay.
 
 For new archives, set `"capture_execution_accounts": true` in the admitted
 Yellowstone catalog before collecting the segment. This includes the Raydium
-CPMM observation PDA and the additional program accounts needed for CLMM and
-Orca execution. The setting is part of the catalog digest and affects the
-original source registration and Bank proof. Replay requires the catalog
-used at capture. Use `constraints.maxHops = 1` and a single-eligible-pool
+CPMM creator observation PDA and the additional program accounts needed for
+CLMM and Orca execution. To capture the CPMM observation for a specific legacy
+or creator pool, set `raydium_cpmm.capture_observation` to `true` in that pool's
+catalog entry. The settings are part of the catalog digest and affect source
+registration and the Bank proof. Replay requires the catalog used at capture.
+Use `constraints.maxHops = 1` and a single-eligible-pool
 request scope for the native comparison.
 
 `capture-native-archive` starts an isolated normal Parser and waits for a

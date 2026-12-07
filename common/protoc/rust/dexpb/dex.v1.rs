@@ -188,7 +188,7 @@ pub struct SingletonClState {
     #[prost(message, optional, tag = "9")]
     pub core: ::core::option::Option<ConcentratedState>,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RaydiumCpmmState {
     #[prost(string, tag = "1")]
     pub program_id: ::prost::alloc::string::String,
@@ -252,6 +252,28 @@ pub struct RaydiumCpmmState {
     pub mint0_decimals: u32,
     #[prost(uint32, tag = "31")]
     pub mint1_decimals: u32,
+    #[prost(message, optional, tag = "50")]
+    pub observation: ::core::option::Option<RaydiumCpmmObservationState>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RaydiumCpmmObservationState {
+    #[prost(bool, tag = "1")]
+    pub initialized: bool,
+    #[prost(uint32, tag = "2")]
+    pub index: u32,
+    #[prost(uint64, tag = "3")]
+    pub last_update_timestamp: u64,
+    #[prost(message, repeated, tag = "4")]
+    pub entries: ::prost::alloc::vec::Vec<RaydiumCpmmObservation>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RaydiumCpmmObservation {
+    #[prost(uint64, tag = "1")]
+    pub block_timestamp: u64,
+    #[prost(message, optional, tag = "2")]
+    pub cumulative_token_0_price_x32: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "3")]
+    pub cumulative_token_1_price_x32: ::core::option::Option<Amount>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OrcaTick {

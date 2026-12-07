@@ -93,6 +93,60 @@ fn required_accounts_are_ten_unique_canonical_keys() {
 }
 
 #[test]
+fn observation_scope_preserves_legacy_archives_and_decodes_the_native_ring() {
+    use xone_solana_ingest::rpc::required_scope;
+
+    let mut f = Fixture::new();
+    let observation = bs58::encode(&f.accounts[&f.pool.id].data[296..328]).into_string();
+    let mut data = vec![0; 4075];
+    data[..8].copy_from_slice(&[122, 174, 197, 53, 129, 9, 165, 132]);
+    data[8] = 1;
+    data[9..11].copy_from_slice(&99u16.to_le_bytes());
+    put_key(&mut data, 11, &f.pool.id);
+    let head = 43 + 99 * 40;
+    put_u64(&mut data, head, 980);
+    data[head + 8..head + 24].copy_from_slice(&u128::MAX.to_le_bytes());
+    put_u64(&mut data, 4043, 990);
+    f.chain.solana_capture_execution_accounts = true;
+    assert!(required_scope(&f.chain).unwrap().contains(&observation));
+    assert!(f.decode().is_err());
+    f.accounts.insert(
+        observation.clone(),
+        RpcAccount {
+            owner: CPMM_PROGRAM.into(),
+            data,
+            executable: false,
+            lamports: 1,
+        },
+    );
+    let creator = f.decode().unwrap().raydium_cpmm.unwrap().observation.unwrap();
+    assert_eq!(
+        (creator.index, creator.entries.len(), creator.last_update_timestamp),
+        (99, 100, 990)
+    );
+    assert_eq!(
+        creator.entries[99].cumulative_token_0_price_x32.to_string(),
+        u128::MAX.to_string()
+    );
+
+    f.pool.protocol = xone_domain::raydium::LEGACY_PROFILE.into();
+    f.accounts.get_mut(&f.pool.id).unwrap().data[389..].fill(0);
+    f.accounts.get_mut(&f.pool.accounts[3]).unwrap().data[108..].fill(0);
+    f.chain.pools[0] = f.pool.clone();
+    assert!(!required_scope(&f.chain).unwrap().contains(&observation));
+    assert!(f.decode().unwrap().raydium_cpmm.unwrap().observation.is_none());
+
+    f.pool.raydium_cpmm.as_mut().unwrap().capture_observation = true;
+    f.chain.pools[0] = f.pool.clone();
+    assert!(required_scope(&f.chain).unwrap().contains(&observation));
+    assert!(f.decode().is_err());
+    f.accounts.get_mut(&observation).unwrap().data[4043..].fill(0);
+    let legacy = f.decode().unwrap().raydium_cpmm.unwrap().observation.unwrap();
+    assert_eq!(legacy.last_update_timestamp, 0);
+    assert_eq!(legacy.entries, creator.entries);
+}
+
+#[test]
 fn rpc_account_preserves_executable_and_lamports_and_rejects_malformed_rpc() {
     let good = json!({"owner": LOADER2, "data": [STANDARD.encode(b"code"), "base64"], "executable": true, "lamports": 99});
     let a = RpcAccount::decode(&good).unwrap();

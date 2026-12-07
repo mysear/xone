@@ -4,17 +4,25 @@ use std::collections::{BTreeMap, BTreeSet};
 struct PoolAccounts<'a> {
     pool: &'a Pool,
     writable: Vec<&'a str>,
+    cpmm_observation: Option<String>,
     read_only: Vec<&'a str>,
     mint_decimals: [u32; 2],
     spl_token_digest: &'a str,
     bank_clock: (u64, u64, u64),
 }
 
-fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
+impl PoolAccounts<'_> {
+    fn writable(&self) -> impl Iterator<Item = &str> {
+        self.writable
+            .iter()
+            .copied()
+            .chain(self.cpmm_observation.as_deref())
+    }
+}
+
+fn pool_accounts(pool: &Pool) -> crate::Result<Option<PoolAccounts<'_>>> {
     let (mut writable, mut read_only, mint_decimals, spl_token_digest, bank_clock) =
         if let Some(state) = &pool.raydium_cpmm {
-            // The observation PDA is derived from this pool's key and is not
-            // part of the CPMM quote state.
             (
                 vec![state.vault0.as_str(), &state.vault1],
                 vec![
@@ -95,8 +103,14 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
                 (state.bank_slot, state.bank_epoch, state.bank_unix_timestamp),
             )
         } else {
-            return None;
+            return Ok(None);
         };
+    let cpmm_observation = pool
+        .raydium_cpmm
+        .as_ref()
+        .and_then(|state| state.observation.as_ref())
+        .map(|_| raydium::observation_address(&pool.pool_id))
+        .transpose()?;
     writable.push(&pool.pool_id);
     read_only.extend([
         pool.token0.as_str(),
@@ -104,35 +118,40 @@ fn pool_accounts(pool: &Pool) -> Option<PoolAccounts<'_>> {
         raydium::CLOCK,
         raydium::TOKEN_PROGRAM,
     ]);
-    Some(PoolAccounts {
+    Ok(Some(PoolAccounts {
         pool,
         writable,
+        cpmm_observation,
         read_only,
         mint_decimals,
         spl_token_digest,
         bank_clock,
-    })
+    }))
 }
 
 pub(crate) fn quote_accounts(pool: &Pool) -> crate::Result<Vec<String>> {
     if let Some(state) = &pool.meteora {
         return state.internal_accounts(pool);
     }
-    Ok(pool_accounts(pool).map_or_else(Vec::new, |accounts| {
+    Ok(pool_accounts(pool)?.map_or_else(Vec::new, |accounts| {
         accounts
-            .writable
-            .into_iter()
-            .chain(accounts.read_only)
+            .writable()
+            .chain(accounts.read_only.iter().copied())
             .map(str::to_owned)
             .collect()
     }))
 }
 
-pub(crate) fn account_access(pool: &Pool) -> (Vec<&str>, Vec<&str>) {
-    pool_accounts(pool).map_or_else(
-        || (vec![pool.pool_id.as_str()], Vec::new()),
-        |accounts| (accounts.writable, accounts.read_only),
-    )
+pub(crate) fn account_access(pool: &Pool) -> crate::Result<(Vec<String>, Vec<&str>)> {
+    Ok(pool_accounts(pool)?.map_or_else(
+        || (vec![pool.pool_id.clone()], Vec::new()),
+        |accounts| {
+            (
+                accounts.writable().map(str::to_owned).collect(),
+                accounts.read_only,
+            )
+        },
+    ))
 }
 
 /// These adapters model each writable account through its owning pool.
@@ -140,16 +159,23 @@ pub(crate) fn account_access(pool: &Pool) -> (Vec<&str>, Vec<&str>) {
 pub(crate) fn blocked_pools<'a>(
     pools: impl IntoIterator<Item = &'a Pool>,
 ) -> BTreeMap<String, String> {
-    let accounts = pools
-        .into_iter()
-        .filter_map(pool_accounts)
-        .collect::<Vec<_>>();
+    let mut accounts = Vec::new();
+    let mut blocked = BTreeMap::new();
+    for pool in pools {
+        match pool_accounts(pool) {
+            Ok(Some(entry)) => accounts.push(entry),
+            Ok(None) => {}
+            Err(error) => {
+                blocked.insert(pool.pool_id.clone(), error.0);
+            }
+        }
+    }
     let mut writers = BTreeMap::new();
     let mut mint_bindings = BTreeMap::new();
     let mut conflicting_mints = BTreeSet::new();
     let mut bank_clocks = BTreeMap::new();
     let mut conflicting_clocks = BTreeSet::new();
-    let mut blocked = BTreeSet::new();
+    let mut conflicting_accounts = BTreeSet::new();
     for entry in &accounts {
         let id = entry.pool.pool_id.as_str();
         let chain = entry.pool.chain_key.as_str();
@@ -192,12 +218,12 @@ pub(crate) fn blocked_pools<'a>(
                 conflicting_mints.insert(key);
             }
         }
-        for &account in &entry.writable {
+        for account in entry.writable() {
             let writer = *writers
                 .entry((entry.pool.chain_key.as_str(), account))
                 .or_insert(id);
             if writer != id {
-                blocked.extend([writer, id]);
+                conflicting_accounts.extend([writer, id]);
             }
         }
     }
@@ -205,14 +231,15 @@ pub(crate) fn blocked_pools<'a>(
         let id = entry.pool.pool_id.as_str();
         for &account in &entry.read_only {
             if let Some(&writer) = writers.get(&(entry.pool.chain_key.as_str(), account)) {
-                blocked.extend([writer, id]);
+                conflicting_accounts.extend([writer, id]);
             }
         }
     }
-    let mut blocked: BTreeMap<_, _> = blocked
-        .into_iter()
-        .map(|id| (id.to_owned(), "SOLANA_POOL_ACCOUNT_CONFLICT".into()))
-        .collect();
+    blocked.extend(
+        conflicting_accounts
+            .into_iter()
+            .map(|id| (id.to_owned(), "SOLANA_POOL_ACCOUNT_CONFLICT".into())),
+    );
     for entry in &accounts {
         let pool = entry.pool;
         if conflicting_clocks.contains(pool.chain_key.as_str()) {

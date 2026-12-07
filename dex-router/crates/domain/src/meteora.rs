@@ -637,9 +637,9 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
             );
             mutable
         } else {
-            let (mutable, read_only) = crate::solana_pool_accounts::account_access(p);
+            let (mutable, read_only) = crate::solana_pool_accounts::account_access(p)?;
             readers.extend(read_only.into_iter().map(|account| (account.to_owned(), p)));
-            mutable.into_iter().map(str::to_owned).collect()
+            mutable
         };
         for account in mutable {
             if owners

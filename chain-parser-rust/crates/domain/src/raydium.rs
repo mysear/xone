@@ -26,7 +26,10 @@ pub(super) fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool
             state.deployed_slot,
             state.program_code_sha256.as_str(),
         );
-        if programs.insert(key, identity).is_some_and(|prior| prior != identity) {
+        if programs
+            .insert(key, identity)
+            .is_some_and(|prior| prior != identity)
+        {
             return Err(err("RAYDIUM_PROGRAM_VERSION_CONFLICT"));
         }
     }
@@ -36,6 +39,12 @@ pub const PROGRAM_ID: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 pub const PROGRAM_DATA: &str = "DMawCQzbgNTmbzaESc7o6pvL1KAeetY8zA7jNpzntHhU";
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const CLOCK: &str = "SysvarC1ock11111111111111111111111111111111";
+pub const CPMM_OBSERVATION_COUNT: usize = 100;
+
+pub fn observation_address(pool: &str) -> Result<String> {
+    crate::meteora::pda(&[b"observation", &validate_pubkey(pool)?], PROGRAM_ID)
+}
+
 pub fn validate_pubkey(s: &str) -> Result<[u8; 32]> {
     let bytes = bs58::decode(s)
         .into_vec()
@@ -48,6 +57,88 @@ pub fn validate_pubkey(s: &str) -> Result<[u8; 32]> {
     }
     Ok(out)
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RaydiumCPMMObservation {
+    pub block_timestamp: u64,
+    pub cumulative_token_0_price_x32: Amount,
+    pub cumulative_token_1_price_x32: Amount,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RaydiumCPMMObservationState {
+    pub initialized: bool,
+    pub index: u32,
+    pub last_update_timestamp: u64,
+    pub entries: Vec<RaydiumCPMMObservation>,
+}
+
+impl RaydiumCPMMObservationState {
+    fn validate_wire(&self) -> Result<()> {
+        if self.entries.len() != CPMM_OBSERVATION_COUNT
+            || self.index as usize >= CPMM_OBSERVATION_COUNT
+            || self.entries.iter().any(|entry| {
+                entry.cumulative_token_0_price_x32.0.bits() > 128
+                    || entry.cumulative_token_1_price_x32.0.bits() > 128
+            })
+        {
+            return Err(err("RAYDIUM_OBSERVATION_STATE"));
+        }
+        Ok(())
+    }
+
+    fn to_proto(&self) -> Result<wire::RaydiumCpmmObservationState> {
+        let amount = |value: &Amount| -> Result<Option<wire::Amount>> {
+            Ok(Some(wire::Amount {
+                uint256_be: value.to_be_bytes()?.to_vec(),
+            }))
+        };
+        Ok(wire::RaydiumCpmmObservationState {
+            initialized: self.initialized,
+            index: self.index,
+            last_update_timestamp: self.last_update_timestamp,
+            entries: self
+                .entries
+                .iter()
+                .map(|entry| {
+                    Ok(wire::RaydiumCpmmObservation {
+                        block_timestamp: entry.block_timestamp,
+                        cumulative_token_0_price_x32: amount(&entry.cumulative_token_0_price_x32)?,
+                        cumulative_token_1_price_x32: amount(&entry.cumulative_token_1_price_x32)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        })
+    }
+
+    fn from_proto(state: wire::RaydiumCpmmObservationState) -> Result<Self> {
+        let amount = |value: Option<wire::Amount>| -> Result<Amount> {
+            Amount::from_be_bytes(
+                &value
+                    .ok_or_else(|| err("RAYDIUM_OBSERVATION_STATE"))?
+                    .uint256_be,
+            )
+        };
+        Ok(Self {
+            initialized: state.initialized,
+            index: state.index,
+            last_update_timestamp: state.last_update_timestamp,
+            entries: state
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    Ok(RaydiumCPMMObservation {
+                        block_timestamp: entry.block_timestamp,
+                        cumulative_token_0_price_x32: amount(entry.cumulative_token_0_price_x32)?,
+                        cumulative_token_1_price_x32: amount(entry.cumulative_token_1_price_x32)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RaydiumCPMMState {
@@ -82,6 +173,8 @@ pub struct RaydiumCPMMState {
     pub recent_epoch: u64,
     pub mint0_decimals: u32,
     pub mint1_decimals: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<RaydiumCPMMObservationState>,
 }
 impl RaydiumCPMMState {
     pub fn net_reserves(&self) -> Result<(u64, u64)> {
@@ -147,6 +240,9 @@ impl RaydiumCPMMState {
             return Err(err("RAYDIUM_FEE_RANGE"));
         }
         self.net_reserves()?;
+        if let Some(observation) = &self.observation {
+            observation.validate_wire()?;
+        }
         Ok(())
     }
     pub fn validate(&self, p: &Pool) -> Result<()> {
@@ -173,6 +269,14 @@ impl RaydiumCPMMState {
                 || self.creator_fees1 != 0)
         {
             return Err(err("RAYDIUM_LEGACY_CREATOR_FIELDS"));
+        }
+        if p.protocol == LEGACY_PROFILE
+            && self
+                .observation
+                .as_ref()
+                .is_some_and(|state| state.last_update_timestamp != 0)
+        {
+            return Err(err("RAYDIUM_OBSERVATION_STATE"));
         }
         let mut seen = std::collections::BTreeSet::new();
         for key in [
@@ -238,6 +342,11 @@ impl RaydiumCPMMState {
             recent_epoch: self.recent_epoch,
             mint0_decimals: self.mint0_decimals,
             mint1_decimals: self.mint1_decimals,
+            observation: self
+                .observation
+                .as_ref()
+                .map(RaydiumCPMMObservationState::to_proto)
+                .transpose()?,
         })
     }
     pub fn from_proto(s: wire::RaydiumCpmmState) -> Result<Self> {
@@ -276,6 +385,10 @@ impl RaydiumCPMMState {
             recent_epoch: s.recent_epoch,
             mint0_decimals: s.mint0_decimals,
             mint1_decimals: s.mint1_decimals,
+            observation: s
+                .observation
+                .map(RaydiumCPMMObservationState::from_proto)
+                .transpose()?,
         };
         out.validate_wire()?;
         Ok(out)

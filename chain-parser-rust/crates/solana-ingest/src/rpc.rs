@@ -803,7 +803,10 @@ impl BaselineReader<'_> {
                     orca_oracles.insert(crate::orca::oracle_address(p)?);
                 }
                 xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => {
-                    creator_ids.extend(crate::raydium::required_accounts(p)?);
+                    creator_ids.extend(crate::raydium::bank_accounts(
+                        p,
+                        ch.solana_capture_execution_accounts,
+                    )?);
                 }
                 "raydium-cpmm"
                     if p.program_id == CPMM_PROGRAM
@@ -1366,11 +1369,10 @@ pub fn required_scope(ch: &Chain) -> Result<BTreeSet<String>> {
                 }
             }
             xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => {
-                ids.extend(crate::raydium::required_accounts(p)?);
-                if ch.solana_capture_execution_accounts && p.protocol == xone_domain::raydium::PROFILE {
-                    use crate::raydium::{pda, pubkey};
-                    ids.insert(pda(&[b"observation", &pubkey(&p.id)?], &pubkey(CPMM_PROGRAM)?)?.0);
-                }
+                ids.extend(crate::raydium::bank_accounts(
+                    p,
+                    ch.solana_capture_execution_accounts,
+                )?);
             }
             "raydium-cpmm"
                 if p.program_id == CPMM_PROGRAM
@@ -1493,7 +1495,7 @@ fn decode_bank_scope(
                 crate::raydium_clmm::decode_raydium_clmm(ch, p, &a, bank.bank.slot)?
             }
             xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => {
-                let a = crate::raydium::required_accounts(p)?
+                let a = crate::raydium::bank_accounts(p, ch.solana_capture_execution_accounts)?
                     .into_iter()
                     .map(|k| {
                         let decoded = crate::raydium::RpcAccount::decode(&values[&k])?;
