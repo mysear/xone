@@ -95,6 +95,15 @@ fn isolated_pool_accounting(pool: &Pool) -> bool {
     }
 }
 
+fn transfers_managed_bpt(pool: &Pool, by_id: &BTreeMap<&str, &Pool>) -> bool {
+    [&pool.token0, &pool.token1].into_iter().any(|token| {
+        by_id
+            .get(token.as_str())
+            .and_then(|issuer| issuer.multi_asset.as_ref())
+            .is_some_and(|state| state.managed_v2.is_some())
+    })
+}
+
 /// Pool identities and accounting must both be independent across all paths.
 /// Return false for a different token pair so a grid state can compare amounts
 /// without carrying a separate token-pair dimension.
@@ -139,12 +148,7 @@ pub(super) fn independent_paths<'a>(
             }
             // A transfer through an ordinary pair can also update the BPT
             // issuer's tracked wallets, even when no path swaps at the issuer.
-            if [&pool.token0, &pool.token1].into_iter().any(|token| {
-                by_id
-                    .get(token.as_str())
-                    .and_then(|issuer| issuer.multi_asset.as_ref())
-                    .is_some_and(|state| state.managed_v2.is_some())
-            }) {
+            if transfers_managed_bpt(pool, &by_id) {
                 return false;
             }
         }
@@ -465,7 +469,7 @@ pub(super) fn off_grid_proposals<'a>(
             }
             let (reserve_only, has_reserve) = edges.iter().try_fold((true, false), |(reserve_only, has_reserve), edge| {
                 let pool = by_id.get(edge.pool_id.as_str())?;
-                if !isolated_pool_accounting(pool) {
+                if !isolated_pool_accounting(pool) || transfers_managed_bpt(pool, &by_id) {
                     return None;
                 }
                 let reserve = index.split_edge_uses_reserves(edge, quantity)?;
