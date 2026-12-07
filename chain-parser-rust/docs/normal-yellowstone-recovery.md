@@ -735,6 +735,21 @@ if the witness or runtime fails. `evidence.json` is published after the witness
 and native route comparisons succeed. Each result covers the actual paths
 selected for the supplied requests.
 
+The Parser can also return the retained native Bank report through an authenticated
+internal request. Use `GET /internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}`
+with the configured Bearer token. The segment is the directory name under that
+chain's retained Yellowstone archives. The checksum pins `OWNER_SEGMENT.json`
+and the slot and blockhash select a Bank within the verified segment. The endpoint
+can read a retained segment while the current chain is still recovering. It runs
+the same complete audit as the offline command and returns an evidence-only
+report without publishing online state. An individual chain accepts one such read
+at a time, with a 30-second deadline and a 32 MiB response limit.
+
+Save that response and pass `--owner-report` to `verify-native-archive` with the
+same checksum, chain, slot and blockhash. The command still checks the independent
+finalized RPC witness before supplying the report to historical quote or native
+transaction replay.
+
 The `terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations` regression
 creates a sealed archive across two source sessions. Set
 `XONE_SOURCE_EVIDENCE_RUST` to the absolute path of the built binary when

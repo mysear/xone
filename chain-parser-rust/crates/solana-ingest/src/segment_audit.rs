@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write,
     path::{Path, PathBuf},
 };
 use xone_config::{Chain, ConfigSnapshot, YellowstoneConfig};
@@ -454,7 +455,7 @@ pub fn verify_archived_segment(
     segment: &Path,
     expected_checksum: &str,
 ) -> Result<Value> {
-    replay_archived_segment(config, chain_key, segment, expected_checksum, None)
+    replay_archived_segment(config, chain_key, segment, expected_checksum, None, &|| false)
 }
 
 /// Recover one explicitly pinned historical Bank only after the entire owner
@@ -475,7 +476,68 @@ pub fn verify_archived_bank(
         segment,
         expected_checksum,
         Some((slot, blockhash)),
+        &|| false,
     )
+}
+
+/// Read only the owner's retained archive directory. Return the same evidence
+/// as the offline auditor, with its existing 32 MiB report budget.
+pub(crate) fn retained_bank_report(
+    config: &ConfigSnapshot,
+    chain: &str,
+    segment_id: &str,
+    checksum: &str,
+    slot: u64,
+    blockhash: &str,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<u8>> {
+    if segment_id.is_empty()
+        || segment_id.len() > 256
+        || !segment_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        || !xone_domain::native_valuation::canonical_hex(checksum, 32)
+        || xone_domain::raydium::validate_pubkey(blockhash).is_err()
+    {
+        return Err(err("WAL_ARCHIVED_BANK_PIN"));
+    }
+    let path = wal_segments::configured_wal_path(config, chain)
+        .with_extension("archives")
+        .join(segment_id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(err("WAL_ARCHIVED_SEGMENT_NOT_FOUND"));
+        }
+        _ => return Err(err("WAL_SEGMENT_LAYOUT")),
+    }
+    let report = replay_archived_segment(config, chain, &path, checksum, Some((slot, blockhash)), cancelled)?;
+    let mut output = BoundedReport { bytes: Vec::new(), cancelled };
+    serde_json::to_writer(&mut output, &report).map_err(|_| {
+        if cancelled() {
+            err("WAL_ARCHIVED_BANK_DEADLINE")
+        } else {
+            err("WAL_ARCHIVED_BANK_REPORT_LIMIT")
+        }
+    })?;
+    Ok(output.bytes)
+}
+
+struct BoundedReport<'a, F> {
+    bytes: Vec<u8>,
+    cancelled: &'a F,
+}
+
+impl<F: Fn() -> bool> Write for BoundedReport<'_, F> {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if (self.cancelled)() || chunk.len() > (32usize << 20).saturating_sub(self.bytes.len()) {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn replay_archived_segment(
@@ -484,7 +546,11 @@ fn replay_archived_segment(
     segment: &Path,
     expected_checksum: &str,
     target_bank: Option<(u64, &str)>,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<Value> {
+    if cancelled() {
+        return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
+    }
     let chain = config
         .config
         .chains
@@ -513,7 +579,7 @@ fn replay_archived_segment(
     }
     let commit: ArchivedCommit =
         serde_json::from_value(manifest.commit).map_err(|_| err("WAL_SEGMENT_OWNER_BINDING"))?;
-    let wal = FrameWal::open_sealed(
+    let wal = FrameWal::open_sealed_with_cancel(
         segment,
         chain_key,
         FrameWalLimits {
@@ -521,7 +587,14 @@ fn replay_archived_segment(
             max_total_bytes: cfg.max_wal_bytes,
             max_records: cfg.max_wal_records,
         },
-    )?;
+        cancelled,
+    ).map_err(|error| {
+        if error.0 == "STREAM_WAL_VERIFY_CANCELLED" {
+            err("WAL_ARCHIVED_BANK_DEADLINE")
+        } else {
+            error
+        }
+    })?;
     let uncommitted_end = if wal.len() > commit.cursor.sequence {
         Some(wal.read(wal.len())?.cursor)
     } else {
@@ -568,6 +641,9 @@ fn replay_archived_segment(
         selected_bank: None,
     };
     wal.replay_from(&WalCursor::start(), |record| {
+        if cancelled() {
+            return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
+        }
         if record.cursor.sequence > commit.cursor.sequence {
             replay.sessions.insert(record.frame.source.session_id);
             replay.unassembled_frames += 1;

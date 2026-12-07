@@ -706,6 +706,12 @@ def verify_native_archive(auditor, config, segment, checksum, chain, slot, block
     command = [str(auditor.resolve()), '--verify-segment', '--config', str(config), '--chain', chain,
                '--segment', str(segment), '--checksum', checksum, '--bank', str(slot), '--blockhash', blockhash]
     report = read_replay_json(command, 'historical-bank-auditor', 32 << 20)
+    return verify_native_report(report, checksum, chain, slot, blockhash, witness_endpoint,
+                                transaction_metadata=transaction_metadata)
+
+
+def verify_native_report(report, checksum, chain, slot, blockhash, witness_endpoint,
+                         *, transaction_metadata=False):
     genesis = rpc_read(witness_endpoint, 'getGenesisHash', [], timeout=15)
     block = rpc_read(witness_endpoint, 'getBlock', archive_signature_params(slot, transaction_metadata), timeout=20)
     proof = verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genesis, block,
@@ -1651,8 +1657,10 @@ def main():
     run=subs.add_parser('run');run.add_argument('--sourcebank',type=Path,required=True);run.add_argument('--output',type=Path,required=True);run.add_argument('--amount',type=int,default=1000000)
     verify=subs.add_parser('verify');verify.add_argument('--sourcebank',type=Path,required=True);verify.add_argument('--evidence',type=Path,required=True)
     archive = subs.add_parser('verify-native-archive')
-    for flag in ('auditor', 'config', 'segment', 'output'):
-        archive.add_argument(f'--{flag}', type=Path, required=True)
+    for flag in ('auditor', 'config', 'segment'):
+        archive.add_argument(f'--{flag}', type=Path)
+    archive.add_argument('--owner-report', type=Path, help='JSON from the Parser historical native Bank endpoint')
+    archive.add_argument('--output', type=Path, required=True)
     for flag in ('checksum', 'chain', 'blockhash', 'witness-endpoint'):
         archive.add_argument(f'--{flag}', required=True)
     archive.add_argument('--slot', type=int, required=True)
@@ -1701,9 +1709,20 @@ def main():
         if (args.live_quotes or args.live_router_config) and not (
                 args.live_quotes and args.live_router_config and all(replay_args)):
             archive.error('--live-quotes and --live-router-config require the router replay arguments')
-        result = verify_native_archive(args.auditor, args.config, args.segment, args.checksum, args.chain,
-                                       args.slot, args.blockhash, args.witness_endpoint,
-                                       transaction_metadata=args.witness_transaction_metadata)
+        offline_args = (args.auditor, args.config, args.segment)
+        if args.owner_report:
+            if any(offline_args):
+                archive.error('--owner-report cannot be combined with --auditor, --config or --segment')
+            report = read_bounded_json(args.owner_report, 32 << 20, 'historical-bank-owner-report')
+            result = verify_native_report(
+                report, args.checksum, args.chain, args.slot, args.blockhash, args.witness_endpoint,
+                transaction_metadata=args.witness_transaction_metadata)
+        else:
+            if not all(offline_args):
+                archive.error('provide --owner-report or all of --auditor, --config and --segment')
+            result = verify_native_archive(
+                *offline_args, args.checksum, args.chain, args.slot, args.blockhash, args.witness_endpoint,
+                transaction_metadata=args.witness_transaction_metadata)
         if args.live_quotes:
             attach_live_archived_comparison(result, args.router_replay, args.live_router_config,
                                             args.quote_requests, args.live_quotes)

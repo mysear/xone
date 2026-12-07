@@ -3,9 +3,20 @@
 //! The sole writer is CLOSED before rename.
 use crate::owner_scope::CommittedWal;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io::Write, path::Path};
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Path, PathBuf},
+};
 use xone_domain::{err, Result};
 const MAX_OWNER_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn configured_wal_path(config: &xone_config::ConfigSnapshot, chain: &str) -> PathBuf {
+    config
+        .resolve(&config.config.state.path)
+        .join("yellowstone")
+        .join(chain.replace(':', "-"))
+}
 
 pub(crate) fn catalog_bytes(active: &Path) -> Result<u64> {
     let catalogs = active.join("NATIVE_CATALOGS");

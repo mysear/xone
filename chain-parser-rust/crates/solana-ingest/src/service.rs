@@ -3,7 +3,7 @@ use crate::source_wal::{configured_wal, Recorder, SourceWal};
 use crate::{rpc::Rpc, store::Store};
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -39,6 +39,7 @@ pub struct Parser {
     checkpoint_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     checkpoint_metrics: Arc<checkpoint::Metrics>,
     checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
+    archived_bank_reads: Arc<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     ingest_refs: Arc<BTreeMap<String, Mutex<BTreeSet<String>>>>,
     certified: Arc<Mutex<BTreeMap<String, ScopeMaterial>>>,
     stream_statuses: Arc<BTreeMap<String, Mutex<StreamStatus>>>,
@@ -111,6 +112,11 @@ impl Parser {
             checkpoint_task: Arc::new(tokio::sync::Mutex::new(None)),
             checkpoint_metrics: Arc::new(checkpoint::Metrics::default()),
             checkpoint_gate: Arc::new(tokio::sync::Mutex::new(())),
+            archived_bank_reads: Arc::new(
+                config.config.yellowstone.keys()
+                    .map(|key| (key.clone(), Arc::new(tokio::sync::Mutex::new(()))))
+                    .collect(),
+            ),
             ingest_refs: Arc::new(
                 config
                     .config
@@ -638,6 +644,10 @@ impl Parser {
             .route(
                 "/internal/chains/{chain}/history-restore",
                 post(history_restore),
+            )
+            .route(
+                "/internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}",
+                get(history_native_bank),
             )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
             .route("/internal/chains/{chain}/baseline", get(baseline))
@@ -1462,6 +1472,58 @@ async fn history_restore(
     match s.history.restore_archive(&chain, body.pages).await {
         Ok(result) => (StatusCode::OK, Json(json!(result))),
         Err(e) => failure(e),
+    }
+}
+
+async fn history_native_bank(
+    State(s): State<Parser>,
+    Path((chain, segment, checksum, slot, blockhash)): Path<(String, String, String, u64, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if s.config.token.is_empty() {
+        return failure(err("UNAUTHORIZED")).into_response();
+    }
+    if let Err(error) = s.authorize(&headers) {
+        return failure(error).into_response();
+    }
+    let Some(gate) = s.archived_bank_reads.get(&chain) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"WAL_ARCHIVED_SEGMENT_NOT_FOUND"}))).into_response();
+    };
+    let Ok(permit) = gate.clone().try_lock_owned() else {
+        return failure(err("WAL_ARCHIVED_BANK_READ_BUSY")).into_response();
+    };
+    let config = s.config.clone();
+    let stop = s.stream_stop.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (_request_lifetime, active) = tokio::sync::watch::channel(());
+    let audit = tokio::task::spawn_blocking(move || {
+        // A timed-out request keeps its permit until the reader exits.
+        let _permit = permit;
+        let cancelled = || {
+            tokio::time::Instant::now() >= deadline || active.has_changed().is_err() || *stop.borrow()
+        };
+        crate::segment_audit::retained_bank_report(
+            &config, &chain, &segment, &checksum, slot, &blockhash, &cancelled,
+        )
+    });
+    match tokio::time::timeout_at(deadline, audit).await {
+        Ok(Ok(Ok(body))) => ([(CONTENT_TYPE, "application/json")], body).into_response(),
+        Ok(Ok(Err(error))) => {
+            let status = match error.0.as_str() {
+                "WAL_ARCHIVED_BANK_PIN" => StatusCode::BAD_REQUEST,
+                "WAL_ARCHIVED_SEGMENT_NOT_FOUND" | "WAL_ARCHIVED_BANK_NOT_FOUND" => StatusCode::NOT_FOUND,
+                "WAL_SEGMENT_EXPECTED_CHECKSUM" => StatusCode::CONFLICT,
+                "WAL_ARCHIVED_BANK_REPORT_LIMIT" => StatusCode::PAYLOAD_TOO_LARGE,
+                "WAL_ARCHIVED_BANK_DEADLINE" => StatusCode::GATEWAY_TIMEOUT,
+                _ => return failure(error).into_response(),
+            };
+            (status, Json(json!({"error":error.0}))).into_response()
+        }
+        Ok(Err(_)) => failure(err("WAL_SEGMENT_WORKER")).into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error":"WAL_ARCHIVED_BANK_DEADLINE"})),
+        ).into_response(),
     }
 }
 #[derive(serde::Deserialize)]

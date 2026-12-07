@@ -2290,6 +2290,35 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
         historical["bank_evidence_sha256"],
         xone_domain::hash(evidence).unwrap()
     );
+    // The normal service can read a sealed Bank before recovering its current scope.
+    let mut read_config = h.cfg.clone();
+    read_config.token = "test-native-bank-read".into();
+    let retained_reader = Parser::new(read_config).unwrap();
+    let (retained_url, retained_http) = api(&retained_reader).await;
+    let segment_id = segment.file_name().and_then(|name| name.to_str()).unwrap();
+    let prefix = format!("{retained_url}/internal/chains/solana:localnet/history-native-bank");
+    let endpoint = format!("{prefix}/{segment_id}/{checksum}/105/{selected_hash}");
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client.get(&endpoint).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let fetched = client.get(&endpoint).bearer_auth("test-native-bank-read").send().await.unwrap();
+    assert!(fetched.status().is_success());
+    assert_eq!(fetched.json::<Value>().await.unwrap(), historical);
+    for (url, expected) in [
+        (format!("{prefix}/{segment_id}/{checksum}/104/{selected_hash}"), reqwest::StatusCode::NOT_FOUND),
+        (format!("{prefix}/{segment_id}/{}/105/{selected_hash}", "0".repeat(64)), reqwest::StatusCode::CONFLICT),
+        (format!("{prefix}/invalid%20segment/{checksum}/105/{selected_hash}"), reqwest::StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            client.get(url).bearer_auth("test-native-bank-read").send().await.unwrap().status(),
+            expected
+        );
+    }
+    retained_http.close().await;
+    retained_reader.close().await;
+    drop(retained_reader);
     assert_eq!(
         verify_archived_bank(
             &h.cfg,

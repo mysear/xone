@@ -259,11 +259,7 @@ impl Parser {
         stop: &mut tokio::sync::watch::Receiver<bool>,
         try_replay: bool,
     ) -> Result<()> {
-        let path = self
-            .config
-            .resolve(&self.config.config.state.path)
-            .join("yellowstone")
-            .join(chain.key.replace(':', "-"));
+        let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
         if !path.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let mut store = self.stores[&chain.key]

@@ -1453,14 +1453,29 @@ fn text(v: &Value, key: &str) -> Result<String> {
 }
 impl FrameWal {
     pub fn open(path: &Path, chain: &str, limits: FrameWalLimits) -> Result<Self> {
-        Self::open_db(path, chain, limits, false)
+        Self::open_db(path, chain, limits, false, &|| false)
     }
 
     pub(crate) fn open_sealed(path: &Path, chain: &str, limits: FrameWalLimits) -> Result<Self> {
-        Self::open_db(path, chain, limits, true)
+        Self::open_sealed_with_cancel(path, chain, limits, &|| false)
     }
 
-    fn open_db(path: &Path, chain: &str, limits: FrameWalLimits, read_only: bool) -> Result<Self> {
+    pub(crate) fn open_sealed_with_cancel(
+        path: &Path,
+        chain: &str,
+        limits: FrameWalLimits,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        Self::open_db(path, chain, limits, true, cancelled)
+    }
+
+    fn open_db(
+        path: &Path,
+        chain: &str,
+        limits: FrameWalLimits,
+        read_only: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self> {
         if !chain.starts_with("solana:")
             || chain.len() <= 7
             || chain.len() > 128
@@ -1509,7 +1524,7 @@ impl FrameWal {
                 record_sha256: text(&v, "cursor_hash")?,
             };
         }
-        wal.verify()?;
+        wal.verify(cancelled)?;
         wal.verify_head()?;
         if !read_only {
             wal.generation = wal.generation.checked_add(1).ok_or_else(corrupt)?;
@@ -1682,7 +1697,7 @@ impl FrameWal {
             text(&v, "previous_hash")?,
         ))
     }
-    fn verify(&self) -> Result<()> {
+    fn verify(&self, cancelled: &impl Fn() -> bool) -> Result<()> {
         if self.sequence > self.limits.max_records as u64
             || self.bytes > self.limits.max_total_bytes
         {
@@ -1691,6 +1706,9 @@ impl FrameWal {
         let (mut count, mut bytes, mut last_generation) = (0u64, 0usize, 0u64);
         let mut hash = ZERO_HASH.to_owned();
         for row in self.db.iterator(IteratorMode::Start) {
+            if cancelled() {
+                return Err(err("STREAM_WAL_VERIFY_CANCELLED"));
+            }
             let (key, raw) = row.map_err(|_| corrupt())?;
             if key.as_ref() == WAL_META {
                 continue;

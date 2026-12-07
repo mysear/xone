@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana Parser 的内部接口可用归档段名、校验和、槽位和块哈希读取保留的 Yellowstone 原生 Bank。接口与离线工具执行同一套整段 WAL 校验，返回保留账户、池状态和交易证据，读取不依赖当前报价范围就绪。历史报价联验可接收该报告，继续核对独立 finalized RPC 后再复算。 [读取及联验](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
 - 正式 ExactIn 和 ExactOut 在完整候选复算后使用最终交易承诺的同一套计划校验。遇到单例池执行器的有符号金额超限，或 Solana ExactOut 原子路径与付款人、收款人账户冲突时，跳过该计划并在请求预算内继续比较。独立网格为替代方案保留复算额度，有费用模型和无费用模型的正式报价均执行准入。报价策略更新为 `/106`。 [报价入口](dex-router/crates/quote-api/src/lib.rs) · [分配准入](dex-router/crates/optimizer/src/search.rs)
 
 - ExactIn 与 ExactOut 在有序网格超出评估预算且已有可行拆单时，在网格遍历前最多使用当下剩余评估次数和遍历步数的四分之一比较附近的非网格整数分配。双向搜索记录已复算的有序网格方案，让后续局部调整跳过重复的路线顺序和金额组合。候选沿用完整复算、资金约束、费用评分和请求期限。报价策略更新为 `/105`。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
