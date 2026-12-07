@@ -50,13 +50,18 @@ type NativeHistoryEvidence struct {
 // identities before accepting the serialized artifact. The native proof
 // itself must still be independently verified during replay.
 func (e NativeHistoryEvidence) ValidateEnvelope(chain config.Chain) (domain.BlockRef, error) {
-	var empty domain.BlockRef
 	// Legacy archives keep their original decoder and pool scope.
 	scope, err := historyDatasetID(chain, e.Facts.DecoderVersion)
-	if err != nil || e.SchemaVersion != 1 || scope != e.ScopeDatasetID {
-		return empty, errors.New("HISTORY_NATIVE_SCOPE_MISMATCH")
+	if err != nil || scope != e.ScopeDatasetID {
+		return domain.BlockRef{}, errors.New("HISTORY_NATIVE_SCOPE_MISMATCH")
 	}
-	if e.DatasetID == "" || e.NativeSemanticsID == "" || e.Evidence.NativeSemanticsID != e.NativeSemanticsID ||
+	return e.validateTarget(chain)
+}
+
+func (e NativeHistoryEvidence) validateTarget(chain config.Chain) (domain.BlockRef, error) {
+	var empty domain.BlockRef
+	if e.SchemaVersion != 1 || !receiptHex("0x"+e.ScopeDatasetID, 32) || !receiptHex("0x"+e.DatasetID, 32) ||
+		e.NativeSemanticsID == "" || e.Evidence.NativeSemanticsID != e.NativeSemanticsID ||
 		e.Evidence.ChainKey != chain.Key || !strings.EqualFold(e.Evidence.GenesisHash, chain.Genesis) {
 		return empty, errors.New("HISTORY_NATIVE_DATASET_MISMATCH")
 	}
@@ -90,6 +95,10 @@ func nativeHistoryDatasetID(chain config.Chain, coverage VerifiedReceiptCoverage
 	if err != nil {
 		return "", err
 	}
+	return nativeHistoryDatasetIDForScope(chain, coverage, scope)
+}
+
+func nativeHistoryDatasetIDForScope(chain config.Chain, coverage VerifiedReceiptCoverage, scope string) (string, error) {
 	if chain.BlockIntegrity != ChainNativeCommitmentsV2 || coverage.ChainKey != chain.Key || coverage.NativeSemanticsID == "" || coverage.NativeSemantics == nil {
 		return "", errors.New("HISTORY_NATIVE_SEMANTICS_REQUIRED")
 	}

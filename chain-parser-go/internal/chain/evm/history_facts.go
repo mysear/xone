@@ -31,14 +31,14 @@ func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.F
 	return a.readHistoryBlock(ctx, tag, true, nil)
 }
 
-// ReprojectHistory uses committed native receipt bytes under the active decoder.
-// It still opens and closes the live canonical block and checks the configured
-// receipt witnesses before deriving facts and recording a new archive.
+// ReprojectHistory uses committed native receipt bytes under the active pool,
+// factory and decoder scope. The caller must bind the archive to its original
+// owner receipt. Live canonical and witness checks qualify the raw data again.
 func (a *Adapter) ReprojectHistory(ctx context.Context, tag string, archived NativeHistoryEvidence) (domain.FactBatch, []ingest.FactoryCandidate, error) {
 	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
 		return domain.FactBatch{}, nil, errors.New("HISTORY_NATIVE_SEMANTICS_REQUIRED")
 	}
-	if _, err := archived.ValidateEnvelope(a.Chain); err != nil {
+	if _, err := archived.validateTarget(a.Chain); err != nil {
 		return domain.FactBatch{}, nil, err
 	}
 	return a.readHistoryBlock(ctx, tag, true, &archived)
@@ -78,7 +78,7 @@ func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatal
 		return empty, nil, e
 	}
 	if archived != nil {
-		dataset, err := nativeHistoryDatasetID(a.Chain, *b.NativeCoverage, archived.Facts.DecoderVersion)
+		dataset, err := nativeHistoryDatasetIDForScope(a.Chain, *b.NativeCoverage, archived.ScopeDatasetID)
 		if err != nil || dataset != archived.DatasetID || b.NativeCoverage.NativeSemanticsID != archived.NativeSemanticsID {
 			return empty, nil, errors.New("HISTORY_NATIVE_DATASET_MISMATCH")
 		}

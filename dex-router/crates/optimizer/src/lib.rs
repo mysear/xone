@@ -6,6 +6,7 @@ pub mod exact_out;
 mod reserve_curve_bound;
 mod search;
 pub mod shared_v2;
+pub use cost_scoring::MAX_SPLIT_REFINEMENT_STARTS;
 pub use search::{
     optimize_with_candidate_checks, optimize_with_costs, optimize_with_costs_and_refinement,
     optimize_with_limits, optimize_with_refinement_cutoff, OptimizationLimits, OptimizationResult,
@@ -326,7 +327,7 @@ impl AllocationExecution<'_> {
 }
 
 pub const GRID_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_GRID_PROBES_V1";
-pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V34";
+pub const SPLIT_EVALUATION_POLICY: &str = "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V35";
 pub const SPLIT_SEED_TRAVERSAL_POLICY: &str = "HALF_REMAINING_STEPS_FOR_ORDERED_SPLIT_SEEDS_V1";
 
 /// Number of ordered grid plans, capped at one above the evaluation budget.

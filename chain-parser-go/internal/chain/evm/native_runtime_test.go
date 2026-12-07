@@ -346,6 +346,28 @@ func TestNormalNativeHistoryExactHeightKeepsSuccessorEvidence(t *testing.T) {
 	if err = verifyHistoryProjection(batch, reprojected, "HISTORY_REPLAY_CHANGED"); err != nil {
 		t.Fatal(err)
 	}
+	nextChain := a.Chain
+	nextChain.Pools = append(append([]config.PoolConfig(nil), a.Chain.Pools...), config.PoolConfig{
+		ID: "0x" + strings.Repeat("ab", 20), Protocol: "uniswap-v2", Token0: "token0", Token1: "token1",
+	})
+	next := a.CopyWithChain(nextChain)
+	var expanded NativeHistoryEvidence
+	next.OnHistoryEvidence = func(ctx context.Context, e NativeHistoryEvidence) error {
+		expanded = e
+		_, _, err := VerifyNativeHistoryEvidence(ctx, nextChain, e)
+		return err
+	}
+	if _, err = archived.ValidateEnvelope(nextChain); err == nil {
+		t.Fatal("original facts accepted as an expanded history dataset")
+	}
+	readsBeforeReplay := f.receiptReads.Load()
+	if _, _, err = next.ReprojectHistory(historyCtx, archived.Block.Number, archived); err != nil {
+		t.Fatal(err)
+	}
+	if expanded.DatasetID == "" || expanded.DatasetID == archived.DatasetID ||
+		expanded.ScopeDatasetID == archived.ScopeDatasetID || f.receiptReads.Load() != readsBeforeReplay {
+		t.Fatal("expanded history did not bind a new dataset to the original receipts", expanded.DatasetID)
+	}
 	ctx := context.WithValue(context.Background(), nativeDutyKey{}, "baseline")
 	if _, _, err := a.ReadState(ctx, "0x5f06acc", false); err == nil || !strings.Contains(err.Error(), "EXECUTION_STATE_TARGET_NOT_DIRECTLY_SETTLED") {
 		t.Fatal("state read attributed multiwindow end state to the earlier exact height", err)

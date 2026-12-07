@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use xone_domain::{Amount, Result};
 
 pub(crate) const COST_BUDGET_EXHAUSTED: &str = "CANDIDATE_COST_BUDGET_EXHAUSTED";
+pub const MAX_SPLIT_REFINEMENT_STARTS: usize = 4;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CostRanking {
@@ -81,6 +82,7 @@ pub(crate) trait Candidate: Clone {
     fn compare_score(a: &BigInt, b: &BigInt) -> Ordering;
     fn compare_raw(&self, other: &Self) -> Ordering;
     fn single_route(&self) -> Option<&[xone_routing::Edge]>;
+    fn same_split_topology(&self, other: &Self) -> bool;
 }
 impl Candidate for Allocation {
     const OBJECTIVE: &'static str = "MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST";
@@ -99,6 +101,12 @@ impl Candidate for Allocation {
             [route] => Some(&route.path.edges),
             _ => None,
         }
+    }
+    fn same_split_topology(&self, other: &Self) -> bool {
+        self.routes
+            .iter()
+            .map(|route| &route.path.edges)
+            .eq(other.routes.iter().map(|route| &route.path.edges))
     }
 }
 impl Candidate for ExactOutAllocation {
@@ -123,12 +131,64 @@ impl Candidate for ExactOutAllocation {
             _ => None,
         }
     }
+    fn same_split_topology(&self, other: &Self) -> bool {
+        self.routes
+            .iter()
+            .map(|route| &route.edges)
+            .eq(other.routes.iter().map(|route| &route.edges))
+    }
+}
+
+pub(crate) struct SplitLeaders<A> {
+    entries: Vec<A>,
+}
+
+impl<A: Clone> SplitLeaders<A> {
+    pub(crate) fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &A> {
+        self.entries.iter()
+    }
+
+    pub(crate) fn consider(
+        &mut self,
+        candidate: &A,
+        compare: impl Fn(&A, &A) -> Ordering,
+        same_topology: impl Fn(&A, &A) -> bool,
+    ) {
+        if let Some(existing) = self.entries.iter().position(|old| same_topology(candidate, old)) {
+            if !compare(candidate, &self.entries[existing]).is_gt() {
+                return;
+            }
+            self.entries.remove(existing);
+        }
+        let position = self.entries.partition_point(|old| !compare(candidate, old).is_gt());
+        if position < MAX_SPLIT_REFINEMENT_STARTS {
+            self.entries.insert(position, candidate.clone());
+            self.entries.truncate(MAX_SPLIT_REFINEMENT_STARTS);
+        }
+    }
+}
+
+#[test]
+fn split_leaders_keep_one_best_allocation_per_topology() {
+    let mut leaders = SplitLeaders::new();
+    for candidate in [(1, 8), (1, 7), (2, 4), (3, 3), (4, 2), (5, 1), (2, 9)] {
+        leaders.consider(
+            &candidate,
+            |left, right| left.1.cmp(&right.1),
+            |left, right| left.0 == right.0,
+        );
+    }
+    assert_eq!(leaders.iter().copied().collect::<Vec<_>>(), [(2, 9), (1, 8), (3, 3), (4, 2)]);
 }
 
 pub(crate) type CostEvaluator<'a, A> = dyn FnMut(&A) -> Result<CandidateCost> + 'a;
 pub(crate) struct Scorer<'a, A> {
     evaluator: &'a mut CostEvaluator<'a, A>,
-    best_split: Option<(A, BigInt, Amount)>,
+    best_splits: SplitLeaders<(A, BigInt, Amount)>,
     best_single_route: Option<(A, BigInt, Amount)>,
     evaluated: usize,
     unavailable: usize,
@@ -139,7 +199,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn new(evaluator: &'a mut CostEvaluator<'a, A>) -> Self {
         Self {
             evaluator,
-            best_split: None,
+            best_splits: SplitLeaders::new(),
             best_single_route: None,
             evaluated: 0,
             unavailable: 0,
@@ -153,10 +213,11 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn had_interruption(&self) -> bool {
         self.interrupted > 0
     }
-    pub(crate) fn best_priced_split(&self) -> Option<&A> {
-        self.best_split
-            .as_ref()
-            .filter(|_| self.unavailable == 0)
+    pub(crate) fn priced_splits(&self) -> impl Iterator<Item = &A> {
+        let available = self.unavailable == 0;
+        self.best_splits
+            .iter()
+            .filter(move |_| available)
             .map(|(allocation, _, _)| allocation)
     }
     pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
@@ -193,32 +254,38 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         cost.to_be_bytes()?;
         self.evaluated += 1;
         let objective = allocation.objective(&cost);
-        let best = if allocation.single_route().is_some() {
-            &mut self.best_single_route
+        if allocation.single_route().is_some() {
+            if self.best_single_route.as_ref().is_none_or(|(old, score, _)| {
+                A::compare_score(&objective, score)
+                    .then_with(|| allocation.compare_raw(old))
+                    .is_gt()
+            }) {
+                self.best_single_route = Some((allocation.clone(), objective, cost));
+            }
         } else {
-            &mut self.best_split
-        };
-        if best.as_ref().is_none_or(|(old, score, _)| {
-            A::compare_score(&objective, score)
-                .then_with(|| allocation.compare_raw(old))
-                .is_gt()
-        }) {
-            *best = Some((allocation.clone(), objective, cost));
+            self.best_splits.consider(
+                &(allocation.clone(), objective, cost),
+                |(new, score, _), (old, previous, _)| {
+                    A::compare_score(score, previous).then_with(|| new.compare_raw(old))
+                },
+                |(new, _, _), (old, _, _)| new.same_split_topology(old),
+            );
         }
         Ok(true)
     }
-    pub(crate) fn finish(mut self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
+    pub(crate) fn finish(self, fallback: A, evaluated_off_grid: bool) -> (A, CostRanking) {
         let priced = self.evaluated - self.unavailable - self.rejected;
+        let best_split = self.best_splits.entries.into_iter().next();
         let selected = if self.unavailable != 0 {
             None
-        } else if self.best_split.as_ref().is_some_and(|(split, split_score, _)| {
+        } else if best_split.as_ref().is_some_and(|(split, split_score, _)| {
             self.best_single_route.as_ref().is_none_or(|(single, single_score, _)| {
                 A::compare_score(split_score, single_score)
                     .then_with(|| split.compare_raw(single))
                     .is_gt()
             })
         }) {
-            self.best_split.take()
+            best_split
         } else {
             self.best_single_route.clone()
         };

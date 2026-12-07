@@ -1,13 +1,17 @@
 //! Ordered output-target allocation with exact integer conservation.
 use crate::{
     constant_product_bound::{Bound, Objective},
-    cost_scoring::{CandidateCost, CostEvaluator, CostOptimization, Scorer},
+    cost_scoring::{
+        Candidate, CandidateCost, CostEvaluator, CostOptimization, Scorer, SplitLeaders,
+        MAX_SPLIT_REFINEMENT_STARTS,
+    },
     reserve_curve_bound::Quantity,
     search::{
         balanced_shared_pair_plans, capacity_grid_plan, capacity_seeds, independent_grid_scope,
         expand_split_route_neighbors, integer_split_neighbors, merge_split_route_neighbors,
         off_grid_proposals, on_grid,
         proposal_count, shared_pool_pairs, shared_split_order_neighbors, split_route_replacements,
+        split_topology,
         MAX_INDEPENDENT_GRID_PARTS, MIN_INDEPENDENT_GRID_EVALUATIONS,
     },
     AllocationExecution, OptimizationExecution, OptimizationLimits, RefinementExecution,
@@ -259,7 +263,7 @@ struct Solver<'a, 's, 'e> {
     evaluations: usize,
     off_grid_evaluations: usize,
     best: Option<ExactOutAllocation>,
-    best_split: Option<ExactOutAllocation>,
+    best_splits: SplitLeaders<ExactOutAllocation>,
     single_route_baseline: Option<ExactOutAllocation>,
     exhausted: bool,
     over_budget: bool,
@@ -510,30 +514,41 @@ impl Solver<'_, '_, '_> {
         Ok(())
     }
 
-    fn local_off_grid_center(&self) -> Result<Option<Vec<(usize, BigUint)>>> {
-        let priced_split = self.scorer.as_ref()
-            .and_then(|scorer| scorer.best_priced_split());
-        let Some(best) = priced_split.or(self.best_split.as_ref()) else {
-            return Ok(None);
-        };
+    fn local_off_grid_center(
+        &self,
+        finished: &BTreeSet<Vec<usize>>,
+    ) -> Result<Option<Vec<(usize, BigUint)>>> {
         if self.output.0 <= BigUint::from(self.limits.parts) {
             return Ok(None);
         }
-        self.check()?;
-        let plan = best.routes.iter().map(|route| {
-            let index = self.paths.iter().position(|path| path.edges == route.edges)
-                .ok_or_else(|| err("EXACT_OUT_REFINEMENT_PATH_MISSING"))?;
-            Ok((index, route.output_target().0.clone()))
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(Some(plan))
+        let leaders = self
+            .scorer
+            .iter()
+            .flat_map(|scorer| scorer.priced_splits())
+            .chain(self.best_splits.iter());
+        for best in leaders {
+            self.check()?;
+            let plan = best.routes.iter().map(|route| {
+                let index = self.paths.iter().position(|path| path.edges == route.edges)
+                    .ok_or_else(|| err("EXACT_OUT_REFINEMENT_PATH_MISSING"))?;
+                Ok((index, route.output_target().0.clone()))
+            }).collect::<Result<Vec<_>>>()?;
+            if !finished.contains(&split_topology(&plan)) {
+                return Ok(Some(plan));
+            }
+        }
+        Ok(None)
     }
 
     fn keep_best(&mut self, candidate: ExactOutAllocation) {
         if self.execution.refinement_until.is_some()
             && candidate.routes.len() > 1
-            && self.best_split.as_ref().is_none_or(|best| Self::improves(&candidate, best))
         {
-            self.best_split = Some(candidate.clone());
+            self.best_splits.consider(
+                &candidate,
+                Candidate::compare_raw,
+                Candidate::same_split_topology,
+            );
         }
         if self
             .best
@@ -1187,7 +1202,7 @@ fn optimize_inner<'a>(
         evaluations: 0,
         off_grid_evaluations: 0,
         best: None,
-        best_split: None,
+        best_splits: SplitLeaders::new(),
         single_route_baseline: None,
         exhausted: false,
         over_budget: false,
@@ -1419,8 +1434,12 @@ fn optimize_inner<'a>(
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         let initial_step = (&output.0 / limits.parts / 2u8).max(BigUint::one());
         let mut step = initial_step.clone();
-        while solver.execution.refinement_until.is_some() && off_grid.len() == 0 {
-            let Some(center) = solver.local_off_grid_center()? else {
+        let mut finished = BTreeSet::new();
+        while solver.execution.refinement_until.is_some()
+            && off_grid.len() == 0
+            && finished.len() < MAX_SPLIT_REFINEMENT_STARTS
+        {
+            let Some(center) = solver.local_off_grid_center(&finished)? else {
                 break;
             };
             let replacing = step.is_zero();
@@ -1451,9 +1470,11 @@ fn optimize_inner<'a>(
             }.into_iter();
             if off_grid.len() == 0 {
                 if replacing {
-                    break;
+                    finished.insert(split_topology(&center));
+                    step.clone_from(&initial_step);
+                } else {
+                    step >>= 1;
                 }
-                step >>= 1;
                 continue;
             }
             if solver.evaluations == limits.max_evaluations {
@@ -1461,8 +1482,8 @@ fn optimize_inner<'a>(
             }
             solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, replacing)?;
             if replacing && off_grid.len() == 0 {
-                if solver.local_off_grid_center()?.is_none_or(|next| next == center) {
-                    break;
+                if solver.local_off_grid_center(&finished)?.is_none_or(|next| next == center) {
+                    finished.insert(split_topology(&center));
                 }
                 step.clone_from(&initial_step);
             }
