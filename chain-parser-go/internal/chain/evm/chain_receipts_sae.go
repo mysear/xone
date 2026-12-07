@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -86,12 +87,19 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		if err = budget.charge(2*len(block.Header) + 256); err != nil {
 			return out, err
 		}
-		header, e := VerifyChainHeaderJSON(ctx, proof.ChainKey, block.Header)
-		if e != nil {
-			return out, e
+		if err = ctx.Err(); err != nil {
+			return out, err
 		}
-		if !sameReceiptAnchor(header.Block, headers[i].Block) {
-			return out, errors.New("SAE_WINDOW_BLOCK_IDENTITY")
+		header := headers[i]
+		if !bytes.Equal(block.Header, proof.Headers[i]) {
+			bodyHeader, e := VerifyChainHeaderJSON(ctx, proof.ChainKey, block.Header)
+			if e != nil {
+				return out, e
+			}
+			if !sameReceiptAnchor(bodyHeader.Block, header.Block) {
+				return out, errors.New("SAE_WINDOW_BLOCK_IDENTITY")
+			}
+			header = bodyHeader
 		}
 		transactions += len(header.Block.Transactions)
 		if transactions > limits.MaxTransactions {
@@ -108,7 +116,7 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 				return out, errors.New("RECEIPT_PROOF_BUDGET")
 			}
 		}
-		if e = verifyExecutionBody(ctx, proof.ChainKey, header, block, &budget); e != nil {
+		if e := verifyExecutionBody(ctx, proof.ChainKey, header, block, &budget); e != nil {
 			return out, e
 		}
 		values, e := canonicalReceiptEncodings(ctx, receiptCoreth, header.Block, block.Receipts)
