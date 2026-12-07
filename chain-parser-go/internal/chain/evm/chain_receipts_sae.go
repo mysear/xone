@@ -97,7 +97,13 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		if transactions > limits.MaxTransactions {
 			return out, errors.New("RECEIPT_PROOF_TRANSACTION_BUDGET")
 		}
+		if len(block.Receipts) != len(header.Block.Transactions) {
+			return out, errors.New("INCOMPLETE_RECEIPTS")
+		}
 		for _, receipt := range block.Receipts {
+			if err = ctx.Err(); err != nil {
+				return out, err
+			}
 			if !chargeReceipt(&budget.remaining, receipt) {
 				return out, errors.New("RECEIPT_PROOF_BUDGET")
 			}
@@ -111,6 +117,9 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		}
 		encoded = append(encoded, values...)
 		for _, r := range block.Receipts {
+			if err = ctx.Err(); err != nil {
+				return out, err
+			}
 			raw := common.FromHex(r.LogsBloom)
 			for j := range bloom {
 				bloom[j] |= raw[j]
@@ -120,7 +129,13 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 			targetReceipts = block.Receipts
 		}
 	}
+	if err = ctx.Err(); err != nil {
+		return out, err
+	}
 	root := types.DeriveSha(encoded, trie.NewStackTrie(nil))
+	if err = ctx.Err(); err != nil {
+		return out, err
+	}
 	if root != common.HexToHash(anchor.ReceiptsRoot) {
 		return out, errors.New("SAE_RECEIPT_ROOT_MISMATCH")
 	}
