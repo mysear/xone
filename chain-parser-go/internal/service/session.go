@@ -88,10 +88,15 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	}
 	session.store.SetAuthorityDeadline(acquireStarted.Add(time.Duration(s.cfg.Config.Control.LeaseTTLMS) * time.Millisecond))
 	session.floor = session.store.DurableRef()
+	if session.floor.JournalSeq != 0 {
+		if _, e = pg.CheckJournalAssignment(kctx, lease, session.floor); e != nil {
+			return nil, e
+		}
+	}
 	if latest != nil {
 		ref := latest.Snapshot.Reference
-		if ref.Block.ChainKey != ch.Key || ref.OwnerService != ch.Owner || ref.OwnerAssignmentVersion != ch.Assignment {
-			return nil, errors.New("JOURNAL_OWNER_MISMATCH")
+		if _, e = pg.CheckJournalAssignment(kctx, lease, ref); e != nil {
+			return nil, e
 		}
 		session.floor = ref
 		if latest.Kind == "REORG_BEGIN" || latest.Kind == "ONLINE_SCOPE_REVOKED" {
@@ -99,7 +104,11 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		}
 	}
 	if pending != nil {
-		if matched != nil {
+		current, err := pg.CheckJournalAssignment(kctx, lease, pending.Snapshot.Reference)
+		if err != nil {
+			return nil, err
+		}
+		if current && matched != nil {
 			ref := matched.Unit.Snapshot.Reference
 			if ref.Block.ChainKey != ch.Key || ref.OwnerService != ch.Owner || ref.OwnerAssignmentVersion != ch.Assignment {
 				return nil, errors.New("JOURNAL_OWNER_MISMATCH")
@@ -107,7 +116,7 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		}
 		// A new writer can legitimately reuse an uncommitted sequence. A
 		// committed unit from the old writer must match the exact prepare.
-		if matched != nil && matched.Unit.Snapshot.Reference.WriterEpoch <= pending.Snapshot.Reference.WriterEpoch {
+		if current && matched != nil && matched.Unit.Snapshot.Reference.WriterEpoch <= pending.Snapshot.Reference.WriterEpoch {
 			if e = store.RecoverPrepared(matched.Unit, matched.Cursor); e != nil {
 				return nil, e
 			}

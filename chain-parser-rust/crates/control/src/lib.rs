@@ -116,6 +116,30 @@ impl Postgres {
         }
         Ok(())
     }
+
+    /// An audited predecessor supplies recovery watermarks only.
+    pub async fn check_journal_assignment(&self, l: &Lease, r: &SnapshotRef) -> Result<bool> {
+        if r.block.chain_key != l.chain || r.owner_assignment_version == 0
+            || r.owner_assignment_version > l.assignment
+        {
+            return Err(err("JOURNAL_OWNER_MISMATCH"));
+        }
+        if r.owner_assignment_version == l.assignment {
+            if r.owner_service != l.owner_service {
+                return Err(err("JOURNAL_OWNER_MISMATCH"));
+            }
+            return Ok(true);
+        }
+        let row = self.client.query_one(
+            "SELECT xone.owner_assignment_precedes($1,$2,$3,$4,$5)",
+            &[&l.chain, &r.owner_service, &i(r.owner_assignment_version)?, &l.owner_service, &i(l.assignment)?],
+        ).await.map_err(|_| err("CONTROL_OWNER_MIGRATION_QUERY"))?;
+        if !row.get::<_, bool>(0) {
+            return Err(err("JOURNAL_OWNER_MISMATCH"));
+        }
+        Ok(false)
+    }
+
     pub async fn allocate_baseline(&self, l: &Lease, f: &SnapshotRef) -> Result<Lease> {
         let row = self.client.query_opt(
             "WITH owned AS (
@@ -280,10 +304,11 @@ mod tests {
         pg.committed(&lease, &reference).await.unwrap();
         pg.check_committed_reference(&lease, &reference).await.unwrap();
 
-        pg.client.execute(
-            "UPDATE xone.chain_registry SET assignment_version=2 WHERE chain_key=$1",
-            &[&chain],
+        let audit = pg.client.query_one(
+            "SELECT xone.migrate_owner_assignment($1,$2,$3,$2,$4,$5,$6)",
+            &[&chain, &owner, &1i64, &2i64, &"new-hash", &"next-release"],
         ).await.unwrap();
+        assert!(audit.get::<_, i64>(0) > 0);
         assert_eq!(pg.check(&lease, 0).await.unwrap_err().0, "LEASE_EXPIRED_OR_FENCED");
         assert_eq!(pg.renew(&lease, 120_000).await.unwrap_err().0, "LEASE_NOT_OWNED");
         assert_eq!(pg.allocate_baseline(&lease, &reference).await.unwrap_err().0, "LEASE_NOT_OWNED");
@@ -295,6 +320,7 @@ mod tests {
         assert_eq!(next.assignment, 2);
         assert_eq!(next.journal_seq, reference.journal_seq - 1);
         assert!(next.writer_epoch > lease.writer_epoch);
+        assert!(!pg.check_journal_assignment(&next, &reference).await.unwrap());
         pg.check(&next, 0).await.unwrap();
         pg.release(&next).await.unwrap();
     }

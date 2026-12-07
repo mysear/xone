@@ -79,7 +79,7 @@ func (p *Postgres) Acquire(ctx context.Context, chain, owner string, assignment 
 	if holder == "" || owner == "" || ttlMS < 1000 || ttlMS > 3600000 || assignment == 0 || assignment > math.MaxInt64 {
 		return Lease{}, errors.New("LEASE_ARGUMENT")
 	}
-	return scanLease(p.pool.QueryRow(ctx, `WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired`, chain, owner, int64(assignment), holder, int64(ttlMS)), Lease{Chain: chain, Holder: holder, Owner: owner, Assignment: assignment})
+	return scanLease(p.pool.QueryRow(ctx, `WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired`, chain, owner, int64(assignment), holder, int64(ttlMS)), Lease{Chain: chain, Holder: holder, Owner: owner, Assignment: assignment})
 }
 func (p *Postgres) Renew(ctx context.Context, l Lease, ttlMS uint64) (Lease, error) {
 	if ttlMS > 3600000 {
@@ -112,6 +112,31 @@ func (p *Postgres) Check(ctx context.Context, l Lease, minRemainingMS uint64) er
 	}
 	return nil
 }
+
+// CheckJournalAssignment admits a current assignment or an audited predecessor.
+// A predecessor contributes recovery watermarks and has no publication rights.
+func (p *Postgres) CheckJournalAssignment(ctx context.Context, l Lease, r domain.SnapshotRef) (current bool, err error) {
+	if r.Block.ChainKey != l.Chain || r.OwnerAssignmentVersion == 0 || r.OwnerAssignmentVersion > l.Assignment {
+		return false, errors.New("JOURNAL_OWNER_MISMATCH")
+	}
+	if r.OwnerAssignmentVersion == l.Assignment {
+		if r.OwnerService != l.Owner {
+			return false, errors.New("JOURNAL_OWNER_MISMATCH")
+		}
+		return true, nil
+	}
+	var predecessor bool
+	e := p.pool.QueryRow(ctx, "SELECT xone.owner_assignment_precedes($1,$2,$3,$4,$5)",
+		l.Chain, r.OwnerService, int64(r.OwnerAssignmentVersion), l.Owner, int64(l.Assignment)).Scan(&predecessor)
+	if e != nil {
+		return false, errors.New("CONTROL_OWNER_MIGRATION_QUERY")
+	}
+	if !predecessor {
+		return false, errors.New("JOURNAL_OWNER_MISMATCH")
+	}
+	return false, nil
+}
+
 func (p *Postgres) AllocateBaseline(ctx context.Context, l Lease, floor domain.SnapshotRef) (Lease, error) {
 	if floor.WriterEpoch >= math.MaxInt64 || floor.OnlineGeneration >= math.MaxInt64 || floor.JournalSeq >= math.MaxInt64 || floor.CanonicalEpoch > math.MaxInt64 {
 		return Lease{}, errors.New("CONTROL_VERSION_RANGE")

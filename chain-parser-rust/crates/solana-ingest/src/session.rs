@@ -83,18 +83,30 @@ impl Writer {
             .await
             .map_err(|_| err("KAFKA_INIT_TASK"))?;
             let (producer, latest, matched) = opened?;
-            let floor = if let Some(u) = &latest {
-                u.snapshot
-                    .validate(&chain.owner_service, chain.assignment_version)?;
-                if u.snapshot.reference.block.chain_key != chain.key {
-                    return Err(err("JOURNAL_CHAIN_MISMATCH"));
+            let (floor, pending) = tokio::time::timeout(budget, async {
+                if let Some(reference) = previous.as_ref().filter(|r| r.journal_seq != 0) {
+                    pg.check_journal_assignment(&lease, reference).await?;
                 }
-                u.snapshot.reference.clone()
-            } else {
-                previous
-                    .clone()
-                    .ok_or_else(|| err("EMPTY_JOURNAL_INITIAL_REFERENCE_REQUIRED"))?
-            };
+                let floor = if let Some(u) = &latest {
+                    let reference = &u.snapshot.reference;
+                    pg.check_journal_assignment(&lease, reference).await?;
+                    reference.clone()
+                } else {
+                    previous.ok_or_else(|| err("EMPTY_JOURNAL_INITIAL_REFERENCE_REQUIRED"))?
+                };
+                // A prepare from a previous assignment can never be applied
+                // or republished by the new assignment, even if it committed.
+                let pending = if let Some(intent) = pending {
+                    pg.check_journal_assignment(&lease, &intent.snapshot.reference)
+                        .await?
+                        .then_some(intent)
+                } else {
+                    None
+                };
+                Ok::<_, xone_domain::Error>((floor, pending))
+            })
+            .await
+            .map_err(|_| err("CONTROL_DEADLINE"))??;
             let mut recovery = None;
             let mut retry = None;
             if let Some(p) = pending {

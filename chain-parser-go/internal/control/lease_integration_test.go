@@ -5,6 +5,7 @@ package control
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -123,4 +124,58 @@ func TestOwnerAssignmentChangeFencesUnexpiredLease(t *testing.T) {
 	if next.Assignment != 2 || next.WriterEpoch <= lease.WriterEpoch || next.JournalSeq != lease.JournalSeq {
 		t.Fatalf("unexpected takeover after reassigning the owner: %+v", next)
 	}
+	if current, err := p.CheckJournalAssignment(ctx, next, ref); current || err == nil || err.Error() != "JOURNAL_OWNER_MISMATCH" {
+		t.Fatalf("a registry edit without migration audit admitted the old journal: %v %v", current, err)
+	}
+}
+
+func TestAuditedOwnerMigrationKeepsOnlyPreviousJournalWatermarks(t *testing.T) {
+	if *dsnFile == "" {
+		t.Fatal("dedicated integration test requires --control-test-dsn-file")
+	}
+	b, err := os.ReadFile(*dsnFile)
+	if err != nil {
+		t.Fatal("test DSN unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, err := Open(ctx, strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	chain := fmt.Sprintf("evm:%d", time.Now().UnixNano())
+	if err = p.Project(ctx, chain, "chain-parser-go", 1, "initial", "test"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := p.Acquire(ctx, chain, "chain-parser-go", 1, "old-writer", 120000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := domain.SnapshotRef{
+		Block: domain.BlockRef{ChainKey: chain}, OwnerService: old.Owner, OwnerAssignmentVersion: 1,
+		WriterEpoch: old.WriterEpoch, CanonicalEpoch: 2, OnlineGeneration: 3, JournalSeq: 4,
+	}
+	var auditID int64
+	if err = p.pool.QueryRow(ctx, "SELECT xone.migrate_owner_assignment($1,$2,$3,$4,$5,$6,$7)",
+		chain, old.Owner, int64(1), "chain-parser-rust", int64(2), "approved", "test-2").Scan(&auditID); err != nil || auditID < 1 {
+		t.Fatalf("migration did not produce an audit record: %v", err)
+	}
+	if err = p.Check(ctx, old, 0); err == nil || err.Error() != "LEASE_EXPIRED_OR_FENCED" {
+		t.Fatalf("old assignment retained publication authority: %v", err)
+	}
+	next, err := p.Acquire(ctx, chain, "chain-parser-rust", 2, "new-writer", 120000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Release(ctx, next) }()
+	if current, err := p.CheckJournalAssignment(ctx, next, floor); current || err != nil {
+		t.Fatalf("expected an audited predecessor, got current=%v err=%v", current, err)
+	}
+	allocated, err := p.AllocateBaseline(ctx, next, floor)
+	if err != nil || allocated.WriterEpoch <= floor.WriterEpoch || allocated.JournalSeq != floor.JournalSeq ||
+		allocated.CanonicalEpoch != floor.CanonicalEpoch || allocated.Generation <= floor.OnlineGeneration {
+		t.Fatalf("the new baseline did not preserve the migration floor: %+v %v", allocated, err)
+	}
+	next = allocated
 }

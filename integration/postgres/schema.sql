@@ -26,3 +26,80 @@ CREATE TABLE IF NOT EXISTS xone.control_audit (
  details jsonb NOT NULL DEFAULT '{}',
  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+CREATE TABLE IF NOT EXISTS xone.owner_assignment_migration (
+ chain_key text NOT NULL REFERENCES xone.chain_registry(chain_key),
+ old_owner text NOT NULL CHECK(old_owner IN ('chain-parser-go','chain-parser-rust')),
+ old_version bigint NOT NULL CHECK(old_version>0),
+ new_owner text NOT NULL CHECK(new_owner IN ('chain-parser-go','chain-parser-rust')),
+ new_version bigint NOT NULL CHECK(new_version-old_version=1),
+ audit_id bigint NOT NULL UNIQUE REFERENCES xone.control_audit(id),
+ PRIMARY KEY(chain_key,new_version)
+);
+
+-- Run the migration with the owner and configuration identity from the
+-- validated deployment. Parsers still project their own configuration.
+CREATE OR REPLACE FUNCTION xone.migrate_owner_assignment(
+ target_chain text, expected_owner text, expected_version bigint,
+ next_owner text, next_version bigint, next_config_hash text, next_release text
+) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE
+ current_row xone.chain_registry%ROWTYPE;
+ previous_writer bigint;
+ audit_record bigint;
+BEGIN
+ SELECT * INTO current_row
+ FROM xone.chain_registry WHERE chain_key=target_chain FOR UPDATE;
+ IF NOT FOUND OR current_row.owner_service IS DISTINCT FROM expected_owner
+    OR current_row.assignment_version IS DISTINCT FROM expected_version THEN
+  RAISE EXCEPTION 'CONTROL_OWNER_ASSIGNMENT_MISMATCH';
+ END IF;
+ IF next_version IS NULL OR next_version-expected_version<>1
+    OR next_config_hash IS NULL OR next_config_hash=''
+    OR next_release IS NULL OR next_release='' THEN
+  RAISE EXCEPTION 'CONTROL_OWNER_MIGRATION_INVALID';
+ END IF;
+
+ SELECT writer_epoch INTO previous_writer
+ FROM xone.chain_lease WHERE chain_key=target_chain FOR UPDATE;
+ INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch,details)
+ VALUES(target_chain,'OWNER_ASSIGNMENT_CHANGED',current_user,COALESCE(previous_writer,0),
+        jsonb_build_object('oldOwner',expected_owner,'oldVersion',expected_version,
+                           'newOwner',next_owner,'newVersion',next_version,
+                           'oldConfigHash',current_row.config_public_hash,'newConfigHash',next_config_hash,
+                           'oldRelease',current_row.config_release,'newRelease',next_release))
+ RETURNING id INTO audit_record;
+ INSERT INTO xone.owner_assignment_migration
+  (chain_key,old_owner,old_version,new_owner,new_version,audit_id)
+ VALUES(target_chain,expected_owner,expected_version,next_owner,next_version,audit_record);
+ UPDATE xone.chain_registry
+ SET owner_service=next_owner,assignment_version=next_version,
+     config_public_hash=next_config_hash,config_release=next_release
+ WHERE chain_key=target_chain;
+ UPDATE xone.chain_lease SET expires_at=clock_timestamp() WHERE chain_key=target_chain;
+ RETURN audit_record;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION xone.migrate_owner_assignment(text,text,bigint,text,bigint,text,text) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION xone.owner_assignment_precedes(
+ target_chain text, historical_owner text, historical_version bigint,
+ active_owner text, active_version bigint
+) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+ WITH RECURSIVE lineage(owner_service, version) AS (
+  SELECT historical_owner, historical_version WHERE historical_version<active_version
+  UNION ALL
+  SELECT m.new_owner,m.new_version
+  FROM lineage l JOIN xone.owner_assignment_migration m
+    ON m.chain_key=target_chain AND m.old_version=l.version AND m.old_owner=l.owner_service
+  WHERE m.new_version<=active_version
+ )
+ SELECT EXISTS (
+  SELECT 1 FROM lineage l JOIN xone.chain_registry r ON r.chain_key=target_chain
+  WHERE l.owner_service=active_owner AND l.version=active_version
+    AND r.owner_service=active_owner AND r.assignment_version=active_version
+ );
+$$;
