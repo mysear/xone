@@ -46,6 +46,46 @@ type NativeHistoryEvidence struct {
 	Candidates          []ingest.FactoryCandidate `json:"candidates"`
 }
 
+// SupportingBlockRefs projects the headers retained in a verified native
+// proof for the owner's final commit check. The target has its own fact row.
+func (e NativeHistoryEvidence) SupportingBlockRefs(ctx context.Context) ([]domain.BlockRef, error) {
+	var headers []json.RawMessage
+	if e.Evidence.SAE != nil {
+		headers = e.Evidence.SAE.Headers
+	} else if len(e.Evidence.OPFeeParent) != 0 {
+		headers = []json.RawMessage{e.Evidence.OPFeeParent}
+	} else if len(e.Evidence.EthereumFeeParent) != 0 {
+		headers = []json.RawMessage{e.Evidence.EthereumFeeParent}
+	}
+	refs := make([]domain.BlockRef, 0, len(headers))
+	for _, raw := range headers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var block struct {
+			Number     string `json:"number"`
+			Hash       string `json:"hash"`
+			ParentHash string `json:"parentHash"`
+			Timestamp  string `json:"timestamp"`
+		}
+		if err := json.Unmarshal(raw, &block); err != nil {
+			return nil, err
+		}
+		if block.Number == e.Block.Number {
+			continue
+		}
+		ref, err := blockReference(e.Evidence.ChainKey, RawBlock{
+			Number: block.Number, Hash: block.Hash,
+			ParentHash: block.ParentHash, Timestamp: block.Timestamp,
+		})
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
 // ValidateEnvelope checks the closed history scope and all projected target
 // identities before accepting the serialized artifact. The native proof
 // itself must still be independently verified during replay.

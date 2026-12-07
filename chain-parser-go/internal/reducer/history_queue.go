@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
@@ -39,6 +40,7 @@ var historyPendingBaselineKey = []byte("history/pending-baseline")
 
 const maxHistoryJobRecords = 4096
 const maxHistoryMetadataBytes = 4 << 20
+const maxHistoryProofBlocks = 512
 
 type pendingHistoryBaseline struct {
 	domain.SnapshotRef
@@ -189,6 +191,7 @@ type HistoryRawGroup struct {
 	ID          string
 	Pins        []HistoryRawPin
 	ReplayInput string
+	ProofBlocks []domain.BlockRef // Supporting headers bound by the raw replay input.
 }
 
 // HistoryRawReceipt is an immutable same-batch owner receipt. Ack is separate:
@@ -1175,9 +1178,11 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	var proof HistoryRawReceipt
 	var rawProof []byte
 	var replayInput historyReplayInput
+	var proofBlocks []domain.BlockRef
 	if len(groups) > 0 {
 		g := groups[0]
-		if !validHistoryID(g.ID) || len(g.Pins) == 0 || len(g.Pins) > 512 || len(g.Parents) > 16 {
+		if !validHistoryID(g.ID) || len(g.Pins) == 0 || len(g.Pins) > 512 || len(g.Parents) > 16 ||
+			len(g.ProofBlocks) > maxHistoryProofBlocks {
 			return errors.New("HISTORY_RAW_GROUP")
 		}
 		seen := map[string]bool{}
@@ -1190,9 +1195,10 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 				replayInput = historyReplayInput{Group: g.ID, RawID: p.Raw.ID}
 			}
 		}
-		if g.ReplayInput != "" && replayInput.RawID == "" {
+		if (g.ReplayInput != "" || len(g.ProofBlocks) > 0) && replayInput.RawID == "" {
 			return errors.New("HISTORY_RAW_REPLAY_INPUT")
 		}
+		proofBlocks = g.ProofBlocks
 		for _, parent := range g.Parents {
 			if !validHistoryID(parent) || parent == g.ID {
 				return errors.New("HISTORY_RAW_PARENT")
@@ -1238,6 +1244,23 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	}
 	if e = anchors.check(block); e != nil {
 		return e
+	}
+	for _, supporting := range proofBlocks {
+		if e = ctx.Err(); e != nil {
+			return e
+		}
+		if e = anchors.checkProofHeader(supporting); e != nil {
+			return e
+		}
+		if anchors.outsideNeighbors(supporting.Number) {
+			known, err := q.historyNeighbor(d, supporting.Number)
+			if err != nil {
+				return err
+			}
+			if err = checkCommittedProofHeader(supporting, known); err != nil {
+				return err
+			}
+		}
 	}
 	b := q.store.db.NewBatch()
 	defer b.Close()
@@ -1620,10 +1643,9 @@ type historyReadAnchors struct {
 	predecessor, successor domain.BlockRef
 }
 
-// ClaimBlockCheck freezes the target bounds and known neighboring headers for
-// an active claim. A proof can include additional heights, such as a settling
-// successor. Those headers must match any already committed identity at their
-// height. Complete loads the current bounds again before publishing facts.
+// ClaimBlockCheck freezes the target and its adjacent boundaries. While the
+// proof is read, compare farther headers with facts from the same revision.
+// Complete rechecks the selected proof under the owner's commit lock.
 func (q *HistoryQueue) ClaimBlockCheck(ctx context.Context, claim HistoryClaim) (func(domain.BlockRef) error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1642,7 +1664,36 @@ func (q *HistoryQueue) ClaimBlockCheck(ctx context.Context, claim HistoryClaim) 
 	if err != nil {
 		return nil, err
 	}
-	return anchors.checkProofHeader, ctx.Err()
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	identity := historyQueueDisk{Chain: d.Chain, DatasetID: d.DatasetID, Revision: d.Revision}
+	var checkMu sync.Mutex
+	knownBlocks := make(map[uint64]domain.BlockRef)
+	return func(block domain.BlockRef) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := anchors.checkProofHeader(block); err != nil || !anchors.outsideNeighbors(block.Number) {
+			return err
+		}
+		checkMu.Lock()
+		defer checkMu.Unlock()
+		if known, ok := knownBlocks[block.Number]; ok {
+			return checkCommittedProofHeader(block, known)
+		}
+		q.store.mu.RLock()
+		defer q.store.mu.RUnlock()
+		if q.store.closed || q.store.failed {
+			return ErrOwnerReopenRequired
+		}
+		known, err := q.historyNeighbor(identity, block.Number)
+		if err != nil {
+			return err
+		}
+		knownBlocks[block.Number] = known
+		return checkCommittedProofHeader(block, known)
+	}, nil
 }
 
 func (q *HistoryQueue) historyReadAnchors(d historyQueueDisk, j *HistoryJob, height uint64) (historyReadAnchors, error) {
@@ -1719,14 +1770,27 @@ func (a historyReadAnchors) checkProofHeader(block domain.BlockRef) error {
 		return a.check(block)
 	}
 	for _, anchor := range [...]domain.BlockRef{a.baseline, a.current} {
-		if anchor.ChainKey != "" && (block.Number == anchor.Number || block.Hash == anchor.Hash) && block != anchor {
-			return ErrHistoryBaselineAnchor
+		if err := checkHistoryAnchor(block, anchor); err != nil {
+			return err
 		}
 	}
 	for _, neighbor := range [...]domain.BlockRef{a.predecessor, a.successor} {
-		if neighbor.ChainKey != "" && (block.Number == neighbor.Number || block.Hash == neighbor.Hash) && block != neighbor {
-			return ErrHistoryParentDiscontinuity
+		if (block.Number == neighbor.Number || block.Hash == neighbor.Hash) && neighbor.ChainKey != "" {
+			if err := checkCommittedProofHeader(block, neighbor); err != nil {
+				return err
+			}
 		}
+	}
+	return nil
+}
+
+func (a historyReadAnchors) outsideNeighbors(height uint64) bool {
+	return (height < a.height && a.height-height > 1) || (height > a.height && height-a.height > 1)
+}
+
+func checkCommittedProofHeader(block, known domain.BlockRef) error {
+	if known.ChainKey != "" && block != known {
+		return ErrHistoryParentDiscontinuity
 	}
 	return nil
 }

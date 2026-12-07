@@ -660,6 +660,73 @@ func TestHistoryQueueRejectsBrokenBaselineAnchorAndAdjacentBlocks(t *testing.T) 
 		t.Fatal(e)
 	}
 }
+
+func TestHistoryProofCannotCrossAConflictWithANonAdjacentCommittedBlock(t *testing.T) {
+	store, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	queue := historyQueue(t, store, 8)
+	if err = queue.Enqueue(ctx, []domain.Gap{{From: 1, To: 1}, {From: 3, To: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	first, err := queue.Claim(ctx, now)
+	if err != nil || first.Height != 1 {
+		t.Fatal(first, err)
+	}
+	if err = queue.Retry(ctx, first, now.Add(time.Hour), "HISTORY_SOURCE_RETRY"); err != nil {
+		t.Fatal(err)
+	}
+	later, err := queue.Claim(ctx, now)
+	if err != nil || later.Height != 3 {
+		t.Fatal(later, err)
+	}
+	third := historyBatch(3)
+	third.Blocks[0].Block.Hash = "0x" + strings.Repeat("cd", 32)
+	if err = queue.Complete(ctx, later, third, nil); err != nil {
+		t.Fatal(err)
+	}
+	first, err = queue.Claim(ctx, now.Add(time.Hour))
+	if err != nil || first.Height != 1 {
+		t.Fatal(first, err)
+	}
+	check, err := queue.ClaimBlockCheck(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := third.Blocks[0].Block
+	conflict := committed
+	conflict.Hash = "0x" + strings.Repeat("ef", 32)
+	if err = check(conflict); !errors.Is(err, ErrHistoryParentDiscontinuity) {
+		t.Fatal("read accepted a conflicting settlement header", err)
+	}
+	if err = check(committed); err != nil {
+		t.Fatal("read rejected the committed settlement header", err)
+	}
+	groupID := strings.Repeat("ca", 32)
+	raw := ingest.RawRef{ID: groupID, Digest: groupID, Owner: ingest.Owner{Chain: queue.Chain(), Height: 1}}
+	group := HistoryRawGroup{
+		ID: groupID, Pins: []HistoryRawPin{{Raw: raw, Reference: groupID}}, ReplayInput: raw.ID,
+		ProofBlocks: []domain.BlockRef{conflict},
+	}
+	if err = queue.Complete(ctx, first, historyBatch(1), nil, group); !errors.Is(err, ErrHistoryParentDiscontinuity) {
+		t.Fatal("commit accepted a conflicting settlement header", err)
+	}
+	if _, err = queue.RawReceipt(ctx, groupID); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("rejected proof became durable", err)
+	}
+	if _, err = queue.CurrentFacts(ctx, 1); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("rejected facts became current", err)
+	}
+	group.ProofBlocks[0] = committed
+	if err = queue.Complete(ctx, first, historyBatch(1), nil, group); err != nil {
+		t.Fatal("failed commit advanced the cursor", err)
+	}
+}
+
 func TestManualHistoryRangeUsesTheOnlineBlockAsAnAnchor(t *testing.T) {
 	s, err := Open(t.TempDir(), "chain-parser-go", 1, 128)
 	if err != nil {

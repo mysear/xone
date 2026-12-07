@@ -47,6 +47,10 @@ func (h *historyPublicSource) captureNativeHistoryEvidence(ctx context.Context, 
 	if evidence.Block.Number != fmt.Sprintf("0x%x", target.Number) {
 		return errors.New("HISTORY_NATIVE_BLOCK_HEIGHT")
 	}
+	proofBlocks, err := evidence.SupportingBlockRefs(ctx)
+	if err != nil {
+		return err
+	}
 	raw, err := json.Marshal(nativeHistoryArchive{Kind: evm.NativeHistoryArchiveKind, Evidence: evidence})
 	if err != nil {
 		return err
@@ -87,6 +91,7 @@ func (h *historyPublicSource) captureNativeHistoryEvidence(ctx context.Context, 
 	group.Pins = append(group.Pins, RawPin{Raw: ref, Reference: pin})
 	if step, _ := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); step != nil {
 		step.ReplayInput = ref.ID
+		step.ProofBlocks = proofBlocks
 	}
 	recorder.mu.Lock()
 	recorder.recent = &ref

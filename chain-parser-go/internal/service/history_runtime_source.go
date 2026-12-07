@@ -199,6 +199,7 @@ type historyEvidenceContextKey struct{}
 type historyStepEvidence struct {
 	Parents     []string
 	ReplayInput string
+	ProofBlocks []domain.BlockRef
 }
 type historyRawReadKey struct {
 	capture *rawCapture
