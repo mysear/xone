@@ -306,6 +306,86 @@ mod transaction_version_tests {
     }
 
     #[test]
+    fn history_rejects_impossible_failure_positions_and_cpi_stack_changes() {
+        let account = |byte| bs58::encode([byte; 32]).into_string();
+        let instruction = |height| json!({
+            "programIdIndex": 1, "accounts": [0], "data": "", "stackHeight": height
+        });
+        let failure = json!({"InstructionError": [0, {"Custom": 7}]});
+        let good = json!({
+            "version": "legacy",
+            "transaction": {
+                "signatures": [bs58::encode([9u8; 64]).into_string()],
+                "message": {
+                    "accountKeys": [account(1), account(2)],
+                    "recentBlockhash": account(3),
+                    "header": {"numRequiredSignatures": 1, "numReadonlySignedAccounts": 0,
+                               "numReadonlyUnsignedAccounts": 1},
+                    "instructions": [instruction(json!(1)), instruction(Value::Null)],
+                }
+            },
+            "meta": {
+                "fee": 5000, "preBalances": [6000, 0], "postBalances": [1000, 0],
+                "err": failure, "status": {"Err": failure},
+                "innerInstructions": [{
+                    "index": 0, "instructions": [
+                        instruction(json!(2)), instruction(Value::Null),
+                        instruction(json!(4)), instruction(json!(2)),
+                    ],
+                }],
+            },
+        });
+        let validate = |transaction: &Value| {
+            let receipt = RpcReceipt {
+                method: "getBlock".into(),
+                params: json!([100, {"transactionDetails":"full","maxSupportedTransactionVersion":1}]),
+                response: serde_json::to_vec(&json!({
+                    "jsonrpc":"2.0", "id":1, "result":{"transactions":[transaction]},
+                })).unwrap(),
+            };
+            let body = value(&receipt).unwrap();
+            let projected = projected_block_value(&receipt).unwrap();
+            let full_error = block_transactions(&receipt.params[1], &body)
+                .err()
+                .map(|error| error.0);
+            let projected_error = block_transactions(&receipt.params[1], &projected)
+                .err()
+                .map(|error| error.0);
+            assert_eq!(full_error, projected_error);
+            full_error
+        };
+        assert_eq!(validate(&good), None);
+
+        for failure in [
+            json!("InstructionError"),
+            json!({"InstructionError": [2, {"Custom": 7}]}),
+            json!({"InstructionError": [-1, "InvalidArgument"]}),
+            json!({"InstructionError": [0, {"Custom": 4294967296u64}]}),
+            json!({"InstructionError": [0, {}]}),
+        ] {
+            let mut bad = good.clone();
+            bad["meta"]["err"] = failure.clone();
+            bad["meta"]["status"] = json!({"Err": failure});
+            assert_eq!(validate(&bad).as_deref(), Some("HISTORY_TRANSACTION_STATUS"));
+        }
+        for (path, value) in [
+            ("/meta/innerInstructions/0/index", json!(1)),
+            ("/meta/innerInstructions/0/instructions/0/stackHeight", json!(3)),
+            ("/meta/innerInstructions/0/instructions/1/stackHeight", json!(4)),
+            ("/meta/innerInstructions/0/instructions/2/stackHeight", json!(5)),
+            ("/transaction/message/instructions/0/stackHeight", json!(2)),
+        ] {
+            let mut bad = good.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert_eq!(
+                validate(&bad).as_deref(),
+                Some("HISTORY_TRANSACTION_INSTRUCTION"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn compact_decoder_validates_discarded_json() {
         let base = br#"{"jsonrpc":"2.0","id":1,"result":{"end":"#;
         let nesting = "[".repeat(150) + "0" + &"]".repeat(150) + "}}";
@@ -375,8 +455,14 @@ fn block_transactions_with_cancel<'a>(
         let (static_accounts, declared_accounts, actual_accounts) =
             transaction_account_layout(transaction)
                 .ok_or_else(|| err("HISTORY_TRANSACTION_ADDRESS_LOOKUPS"))?;
+        let instructions = transaction["transaction"]["message"]["instructions"]
+            .as_array()
+            .ok_or_else(|| err("HISTORY_TRANSACTION_INSTRUCTION"))?;
+        let failure = transaction_failure_index(meta, instructions.len())?;
         if !valid_transaction_instructions(
-            transaction,
+            instructions,
+            &meta["innerInstructions"],
+            failure,
             static_accounts,
             declared_accounts,
             actual_accounts,
@@ -386,9 +472,6 @@ fn block_transactions_with_cancel<'a>(
         if !valid_transaction_balances(transaction, actual_accounts) {
             return Err(err("HISTORY_TRANSACTION_BALANCES"));
         }
-        if !valid_transaction_status(meta) {
-            return Err(err("HISTORY_TRANSACTION_STATUS"));
-        }
         if !valid_execution_metadata(meta) {
             return Err(err("HISTORY_TRANSACTION_EXECUTION_METADATA"));
         }
@@ -396,26 +479,56 @@ fn block_transactions_with_cancel<'a>(
     Ok(tx)
 }
 
-fn valid_transaction_status(meta: &Value) -> bool {
+fn transaction_failure_index(meta: &Value, instructions: usize) -> Result<Option<u64>> {
+    let invalid = || err("HISTORY_TRANSACTION_STATUS");
     let error = &meta["err"];
-    // TransactionError is either a unit variant or a single tagged payload.
-    if !error.is_null()
-        && !error.as_str().is_some_and(|name| !name.is_empty())
-        && !error.as_object().is_some_and(|tagged| tagged.len() == 1)
+    if let Some(status) = meta.get("status") {
+        let status = status
+            .as_object()
+            .filter(|status| status.len() == 1)
+            .ok_or_else(invalid)?;
+        let matches = if error.is_null() {
+            status.get("Ok").is_some_and(Value::is_null)
+        } else {
+            status.get("Err") == Some(error)
+        };
+        if !matches {
+            return Err(invalid());
+        }
+    }
+    if error.is_null()
+        || error
+            .as_str()
+            .is_some_and(|name| !name.is_empty() && name != "InstructionError")
     {
-        return false;
+        return Ok(None);
     }
-    let Some(status) = meta.get("status") else {
-        return true;
+    let tagged = error
+        .as_object()
+        .filter(|tagged| tagged.len() == 1 && tagged.keys().all(|name| !name.is_empty()))
+        .ok_or_else(invalid)?;
+    let Some(failure) = tagged.get("InstructionError") else {
+        return Ok(None);
     };
-    let Some(status) = status.as_object().filter(|status| status.len() == 1) else {
-        return false;
+    let Some([index, reason]) = failure.as_array().map(Vec::as_slice) else {
+        return Err(invalid());
     };
-    if error.is_null() {
-        status.get("Ok").is_some_and(Value::is_null)
-    } else {
-        status.get("Err") == Some(error)
+    let index = index
+        .as_u64()
+        .filter(|index| *index <= u8::MAX as u64 && *index < instructions as u64)
+        .ok_or_else(invalid)?;
+    let valid_reason = reason.as_str().is_some_and(|name| !name.is_empty())
+        || reason.as_object().is_some_and(|tagged| {
+            tagged.len() == 1
+                && tagged.keys().all(|name| !name.is_empty())
+                && tagged.get("Custom").is_none_or(|number| {
+                    number.as_u64().is_some_and(|code| code <= u32::MAX as u64)
+                })
+        });
+    if !valid_reason {
+        return Err(invalid());
     }
+    Ok(Some(index))
 }
 
 fn valid_execution_metadata(meta: &Value) -> bool {
@@ -435,38 +548,49 @@ fn valid_execution_metadata(meta: &Value) -> bool {
 }
 
 fn valid_transaction_instructions(
-    transaction: &Value,
+    instructions: &[Value],
+    inner: &Value,
+    failed_instruction: Option<u64>,
     static_accounts: usize,
     declared_accounts: usize,
     actual_accounts: usize,
 ) -> bool {
-    let message = &transaction["transaction"]["message"];
-    let Some(instructions) = message["instructions"].as_array() else {
-        return false;
-    };
     if !instructions.iter().all(|instruction| {
         valid_compiled_instruction(instruction, 1..static_accounts, declared_accounts)
+            && (instruction["stackHeight"].is_null()
+                || instruction["stackHeight"].as_u64() == Some(1))
     }) {
         return false;
     }
-    let inner = &transaction["meta"]["innerInstructions"];
     // Older blocks can omit CPI recording.
     inner.is_null() || inner.as_array().is_some_and(|groups| {
         let mut previous = None;
         groups.iter().all(|group| {
             let Some(index) = group["index"].as_u64().filter(|index| {
-                *index < instructions.len() as u64 && previous.is_none_or(|last| *index > last)
+                *index < instructions.len() as u64
+                    && previous.is_none_or(|last| *index > last)
+                    && failed_instruction.is_none_or(|failed| *index <= failed)
             }) else {
                 return false;
             };
             previous = Some(index);
             group["instructions"].as_array().is_some_and(|rows| {
+                // CPI rows are in invocation order. Returns can unwind
+                // several frames, while each invocation can add only one.
+                // Unknown heights preserve a bound from the observed prefix.
+                let mut height_limit = 1u64;
                 rows.iter().all(|instruction| {
+                    height_limit += 1;
+                    if !instruction["stackHeight"].is_null() {
+                        let Some(height) = instruction["stackHeight"]
+                            .as_u64()
+                            .filter(|height| (2..=height_limit).contains(height))
+                        else {
+                            return false;
+                        };
+                        height_limit = height;
+                    }
                     valid_compiled_instruction(instruction, 0..actual_accounts, actual_accounts)
-                        && (instruction["stackHeight"].is_null()
-                            || instruction["stackHeight"]
-                                .as_u64()
-                                .is_some_and(|height| (2..=u32::MAX as u64).contains(&height)))
                 })
             })
         })
