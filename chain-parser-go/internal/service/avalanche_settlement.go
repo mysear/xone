@@ -115,6 +115,9 @@ func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.C
 	if !unit.Extends(current.Reference.Block) {
 		return current, errors.New("INGEST_PARENT_HASH_MISMATCH")
 	}
+	if err = evm.VerifyNativePoolTransitions(chain, current.Pools, pools, facts.Blocks); err != nil {
+		return current, err
+	}
 	if err = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); err != nil {
 		return current, err
 	}

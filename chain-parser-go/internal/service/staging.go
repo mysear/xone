@@ -146,7 +146,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 					return errors.New("INGEST_BLOCK_CONTINUITY")
 				}
 				facts := data.Facts()
-				if e := evm.VerifyNativeV2QuietTransition(ch, actual.Pools, data.Pools, facts); e != nil {
+				if e := evm.VerifyNativePoolTransitions(ch, actual.Pools, data.Pools, []domain.FactBlock{facts}); e != nil {
 					return e
 				}
 				next := current

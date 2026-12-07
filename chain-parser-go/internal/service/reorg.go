@@ -283,10 +283,8 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 				return errors.New("REORG_REPLACEMENT_BRANCH_CONFLICT")
 			}
 		}
-		if settlement == nil {
-			if e := evm.VerifyNativeV2QuietTransition(selected, previous.Pools, pools, facts[0]); e != nil {
-				return e
-			}
+		if e := evm.VerifyNativePoolTransitions(selected, previous.Pools, pools, facts); e != nil {
+			return e
 		}
 		next := previous
 		next.Reference.Block = nextBlock

@@ -118,7 +118,7 @@ func replay(ctx context.Context, cfg *config.Snapshot, base, last uint64) (*wind
 		if block.Number != h || block.Hash != expected[h] {
 			return nil, errors.New("REPLAY_BLOCK")
 		}
-		if err := evm.VerifyNativeV2QuietTransition(chain, previous, pools, facts); err != nil {
+		if err := evm.VerifyNativePoolTransitions(chain, previous, pools, []domain.FactBlock{facts}); err != nil {
 			return nil, fmt.Errorf("decode %d: %w", h, err)
 		}
 		digest, err := stagedDigest(pools, facts)

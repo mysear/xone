@@ -344,7 +344,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 		}
 		facts := domain.FactBlock{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps, Liquidity: result.Liquidity}
 		if i.Spec.Namespace == ingest.NamespaceOnline {
-			if e := evm.VerifyNativeV2QuietTransition(chain, current.Pools, result.Snapshot.Pools, facts); e != nil {
+			if e := evm.VerifyNativePoolTransitions(chain, current.Pools, result.Snapshot.Pools, []domain.FactBlock{facts}); e != nil {
 				return ingest.CommitReceipt{}, e
 			}
 		}
