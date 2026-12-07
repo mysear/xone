@@ -110,28 +110,30 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 	if max > 1024 {
 		max = 1024
 	}
-	sources := map[string]int{}
+	type activeSource struct {
+		index int
+		topic string
+	}
+	sources := map[string]activeSource{}
 	for i, s := range cfg.Sources {
-		sources[strings.ToLower(s.Address)] = i
+		if ref.Number >= s.Since && (s.Until == 0 || ref.Number <= s.Until) {
+			sources[strings.ToLower(s.Address)] = activeSource{i, ingest.FactoryCreationTopic(s.Version)}
+		}
 	}
 	out := []ingest.FactoryCandidate{}
+	if len(sources) == 0 {
+		return out, ctx.Err()
+	}
 	for _, receipt := range receipts {
 		for _, log := range receipt.Logs {
 			if e := ctx.Err(); e != nil {
 				return nil, e
 			}
-			i, ok := sources[strings.ToLower(log.Address)]
-			if !ok || len(log.Topics) == 0 {
+			source, ok := sources[strings.ToLower(log.Address)]
+			if !ok || len(log.Topics) == 0 || strings.ToLower(log.Topics[0]) != source.topic {
 				continue
 			}
-			s := cfg.Sources[i]
-			if ref.Number < s.Since || s.Until != 0 && ref.Number > s.Until {
-				continue
-			}
-			topic := strings.ToLower(log.Topics[0])
-			if topic != ingest.FactoryCreationTopic(s.Version) {
-				continue
-			}
+			s := cfg.Sources[source.index]
 			tx, txErr := canonicalIndex(log.TxIndex)
 			index, logErr := canonicalIndex(log.Index)
 			if txErr != nil || logErr != nil {
