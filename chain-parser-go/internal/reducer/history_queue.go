@@ -1357,6 +1357,9 @@ func (q *HistoryQueue) currentFacts(ctx context.Context, n uint64, dataset, revi
 		if dataset != "" && (dataset != d.DatasetID || revision != d.Revision) {
 			return ErrHistoryRevision
 		}
+		if head := q.store.durable.Block; head.ChainKey != "" && n > head.Number {
+			return pebble.ErrNotFound
+		}
 		decoder = q.options.DecoderVersion
 		raw, err = q.copyHistoryFactsLocked(d.DatasetID, d.Revision, n)
 		return err
@@ -1437,6 +1440,9 @@ func (q *HistoryQueue) Candidates(ctx context.Context, n uint64) ([]HistoryCandi
 	}
 	if q.store.reorg != nil || d.Revision != q.revision() || d.OwnerScope != q.store.durable.ScopeHash {
 		return nil, ErrHistoryRevision
+	}
+	if head := q.store.durable.Block; head.ChainKey != "" && n > head.Number {
+		return nil, pebble.ErrNotFound
 	}
 	e = q.readLocked(historyCandidateKey(d.DatasetID, d.Revision, n), &out)
 	return out, e
