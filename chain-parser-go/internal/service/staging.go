@@ -67,16 +67,22 @@ func stagedDecoderVersion(provider string) string {
 }
 
 // syncStaged runs under the chain actor. Source reads run concurrently; no
-// worker touches lease/session state. Each two-block window gets one immutable
-// source deadline with the existing commit/revocation reserve. Commits remain
-// the existing prepared+journal transaction and renew the authority in order.
+// worker touches lease/session state. Each window uses one source deadline
+// with the existing commit/revocation reserve.
 func (s *Service) syncStaged(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader) error {
-	return s.syncStagedRuntime(ctx, ch, current, target, reader, nil, nil)
+	var headers forkHeaderReader
+	if adapter, ok := reader.(*evm.Adapter); ok {
+		headers = evm.TailHeaderReader{Adapter: adapter}
+	}
+	return s.syncStagedRuntime(ctx, ch, current, target, reader, headers, nil, nil)
 }
-func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, selection *RuntimeScopeSelection, tail map[uint64]domain.BlockRef) error {
+func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, current domain.Snapshot, target uint64, reader stateBlockReader, headers forkHeaderReader, selection *RuntimeScopeSelection, tail map[uint64]domain.BlockRef) error {
 	tracker := s.rawSources[ch.Key]
 	if tracker == nil {
 		return errors.New("STAGING_RAW_ARCHIVE_REQUIRED")
+	}
+	if tail != nil && headers == nil {
+		return errors.New("STAGING_COMMIT_HEADER_READER_REQUIRED")
 	}
 	workers := int(ch.BlockStageWorkers)
 	if workers == 0 {
@@ -175,10 +181,49 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				return nil
 			},
 		}
-		_, e := pipe.Run(ctx, ingest.Cursor{Height: current.Reference.Block.Number, Hash: current.Reference.Block.Hash}, end)
+		cursor := ingest.Cursor{Height: current.Reference.Block.Number, Hash: current.Reference.Block.Hash}
+		var e error
+		if headers == nil {
+			_, e = pipe.Run(ctx, cursor, end)
+		} else {
+			_, e = pipe.RunChecked(ctx, cursor, end, func(source context.Context, block ingest.Block) error {
+				return s.recheckStagedAnchor(source, ch, headers, block)
+			})
+		}
 		if e != nil {
 			return e
 		}
 	}
 	return nil
+}
+
+// The staging worker may have validated this block before an earlier height
+// committed. Qualify the same reference again when it reaches the commit actor.
+func (s *Service) recheckStagedAnchor(ctx context.Context, ch config.Chain, headers forkHeaderReader, block ingest.Block) error {
+	var staged struct {
+		Block domain.BlockRef `json:"block"`
+	}
+	if json.Unmarshal(block.Decoded, &staged) != nil || staged.Block.ChainKey != ch.Key || staged.Block.Number != block.Height ||
+		staged.Block.Hash != block.Hash || staged.Block.ParentHash != block.ParentHash {
+		return errors.New("STAGING_IDENTITY")
+	}
+	// The actor may renew after a staging timeout. The fresh read still
+	// leaves the commit reserve and does not extend any running worker.
+	if writer := s.session(ch.Key); writer != nil {
+		if err := writer.heartbeat(ctx); err != nil {
+			return err
+		}
+	}
+	ctx = evm.WithPinnedBlockReference(ctx, staged.Block)
+	observed, err := s.readObservedHeader(ctx, ch, headers, fmt.Sprintf("0x%x", block.Height))
+	if errors.Is(err, evm.ErrPinnedBlockMismatch) {
+		return errors.Join(errObservedHeadChanged, err)
+	}
+	if err != nil {
+		return err
+	}
+	if observed != staged.Block {
+		return errObservedHeadChanged
+	}
+	return ctx.Err()
 }

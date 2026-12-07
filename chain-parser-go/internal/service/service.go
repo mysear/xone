@@ -802,7 +802,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if settlement {
 			err = s.syncAvalancheSettlement(readCtx, ch, current, head, a, selection, tail)
 		} else {
-			err = s.syncStagedRuntime(readCtx, ch, current, head.Number, a, selection, tail)
+			err = s.syncStagedRuntime(readCtx, ch, current, head.Number, a, evm.TailHeaderReader{Adapter: a}, selection, tail)
 		}
 		if err != nil {
 			applied, ok := store.Current()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type stageReader struct {
@@ -117,7 +119,7 @@ func TestStagedBlockOnAnotherBranchCannotPublishBeforeObservedHead(t *testing.T)
 	tail := map[uint64]domain.BlockRef{first.Number: first, head.Number: head}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err = s.syncStagedRuntime(ctx, ch, initial, head.Number, reader, nil, tail)
+	err = s.syncStagedRuntime(ctx, ch, initial, head.Number, reader, evm.TailHeaderReader{}, nil, tail)
 	if !errors.Is(err, errObservedHeadChanged) {
 		t.Fatal("unrelated staged block was not rejected", err)
 	}
@@ -125,6 +127,107 @@ func TestStagedBlockOnAnotherBranchCannotPublishBeforeObservedHead(t *testing.T)
 	records, err := s.stores[ch.Key].Records(initial.Reference.JournalSeq, 2)
 	if !ready || got.Reference != initial.Reference || err != nil || len(records) != 0 {
 		t.Fatal("a block outside the observed ancestry changed owner state", got.Reference, records, err)
+	}
+}
+
+func TestStagedCommitRechecksTheBlockAfterEarlierHeightCommits(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		backup bool
+	}{
+		{name: "another-source-still-matches", backup: true},
+		{name: "staged-branch-no-longer-available"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ch, initial, _ := forkService(t)
+			archive, err := ingest.OpenArchive(filepath.Join(t.TempDir(), "staging"), ingest.ArchiveLimits{
+				MaxBytes: 8 << 20, MaxRecords: 10, MaxRecordBytes: 1 << 20,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.rawSources = map[string]*rawRecorder{ch.Key: newRawRecorder(ch.Key, archive)}
+			ch.BlockStageWorkers = 2
+			base := initial.Reference.Block
+			timestamp := (base.TimestampMS/1000 + 1) * 1000
+			first := domain.BlockRef{ChainKey: ch.Key, Number: base.Number + 1,
+				Hash: fmt.Sprintf("0x%064x", 8001), ParentHash: base.Hash, TimestampMS: timestamp}
+			second := domain.BlockRef{ChainKey: ch.Key, Number: first.Number + 1,
+				Hash: fmt.Sprintf("0x%064x", 8002), ParentHash: first.Hash, TimestampMS: timestamp}
+			tail := map[uint64]domain.BlockRef{first.Number: first, second.Number: second}
+			startedSecond := make(chan struct{})
+			reader := budgetRawReader(func(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
+				height, err := strconv.ParseUint(strings.TrimPrefix(tag, "0x"), 16, 64)
+				if err != nil {
+					return domain.BlockRef{}, nil, nil, err
+				}
+				if height == second.Number {
+					close(startedSecond)
+				} else {
+					select {
+					case <-startedSecond:
+					case <-ctx.Done():
+						return domain.BlockRef{}, nil, nil, ctx.Err()
+					}
+				}
+				return tail[height], initial.Pools, nil, nil
+			})
+			server := func(replaced bool) string {
+				httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					var call struct {
+						Method string
+						Params []json.RawMessage
+					}
+					var tag string
+					if err := json.NewDecoder(req.Body).Decode(&call); err != nil || call.Method != "eth_getBlockByNumber" ||
+						len(call.Params) != 2 || string(call.Params[1]) != "false" || json.Unmarshal(call.Params[0], &tag) != nil {
+						t.Error("expected a numbered header request", call)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					height, _ := strconv.ParseUint(strings.TrimPrefix(tag, "0x"), 16, 64)
+					ref := tail[height]
+					if height == second.Number {
+						current, _ := s.stores[ch.Key].Current()
+						if current.Reference.Block != first {
+							t.Error("second header checked before first commit", current.Reference.Block)
+						}
+						if replaced {
+							ref.Hash = fmt.Sprintf("0x%064x", 9002)
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+						"number": tag, "hash": ref.Hash, "parentHash": ref.ParentHash,
+						"timestamp": fmt.Sprintf("0x%x", ref.TimestampMS/1000), "transactions": []string{},
+					}})
+				}))
+				t.Cleanup(httpServer.Close)
+				return httpServer.URL
+			}
+			urls := []string{server(true)}
+			if tc.backup {
+				urls = append(urls, server(false))
+			}
+			headers := evm.TailHeaderReader{Adapter: &evm.Adapter{
+				Chain: config.Chain{Key: ch.Key}, Client: rpc.New(urls, time.Second, 1<<20),
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err = s.syncStagedRuntime(ctx, ch, initial, second.Number, reader, headers, nil, tail)
+			current, ready := s.stores[ch.Key].Current()
+			if tc.backup {
+				if err != nil || !ready || current.Reference.Block != second {
+					t.Fatal("matching backup did not qualify the staged block", current.Reference.Block, err)
+				}
+			} else if !errors.Is(err, errObservedHeadChanged) || !ready || current.Reference.Block != first {
+				t.Fatal("unqualified staged block crossed the commit barrier", current.Reference.Block, err)
+			}
+			letters, err := archive.DeadLetters()
+			if err != nil || (tc.backup && len(letters) != 0) ||
+				(!tc.backup && (len(letters) != 1 || letters[0].Code != "COMMIT_PRECONDITION" || letters[0].Raw.Owner.Height != second.Number)) {
+				t.Fatal("unexpected retained failure evidence", letters, err)
+			}
+		})
 	}
 }
 

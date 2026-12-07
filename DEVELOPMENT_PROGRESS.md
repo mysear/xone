@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- 普通 EVM 并行 staging 在队首区块进入有序提交前，再读取固定高度的头并核对完整区块身份。主源与已验证分支冲突时在原 RPC 策略内使用匹配的备用源；复核失败的块进入现有死信记录，已提交前缀继续保留。提交仍受当前 owner 租约和目录屏障约束。新增同高分支切换及无匹配来源的回归，功能测试待统一执行。 [提交屏障](chain-parser-go/internal/service/staging.go)
+
 - ExactIn 和 ExactOut 的每跳池限额在原探测预算内按实测报价选取中间路线。同一中间币优先保留可完成整单的最佳池，剩余名额比较拆单兑换率，并保留只能通过原生两跳指令结算的候选。不同中间币轮流获得名额，限额仍按物理池计数。新增双向中间池回归，报价策略更新为 `/138`，功能测试待统一执行。 [正向搜索](dex-router/crates/routing/src/lib.rs) · [反向搜索](dex-router/crates/routing/src/exact_out.rs)
 
 - Solana 补扫在领取时固定同数据集、同规范修订的两侧已提交页边界。区块枚举、首尾区块和后继头读取都核对已有槽位、哈希及区块高度。来源首次读取的 finalized 头或页边界发生冲突时，在原时限和读取字节额度内尝试备用源；末次读取若发现头改变则拒绝该页。缩短的页证明自己的后继边界，提交时继续按最新修订复核两侧。功能测试待统一执行。 [补扫读取](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [页领取与提交](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
