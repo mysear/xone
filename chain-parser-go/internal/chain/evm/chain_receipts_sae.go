@@ -51,7 +51,7 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		if i == 0 {
 			firstHeight = height
 		} else {
-			if height != firstHeight+uint64(i) || header.Block.ParentHash != headers[i-1].Block.Hash || *header.SettledHeight < *headers[i-1].SettledHeight {
+			if height < firstHeight || height-firstHeight != uint64(i) || header.Block.ParentHash != headers[i-1].Block.Hash || *header.SettledHeight < *headers[i-1].SettledHeight {
 				return out, errors.New("SAE_HEADER_CHAIN_INVALID")
 			}
 			if *headers[i-1].SettledHeight < targetHeight && *header.SettledHeight >= targetHeight && i != len(proof.Headers)-1 {
@@ -67,7 +67,7 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		return out, errors.New("SAE_SETTLING_WINDOW_INVALID")
 	}
 	start, end := *parent.SettledHeight+1, *anchor.SettledHeight
-	if start != firstHeight || end < start || end-start+1 != uint64(len(proof.Window)) || end-start+1 > uint64(limits.MaxWindowBlocks) || targetHeight < start || targetHeight > end {
+	if start != firstHeight || end < start || end > anchorHeight || end-start+1 != uint64(len(proof.Window)) || end-start+1 > uint64(limits.MaxWindowBlocks) || targetHeight < start || targetHeight > end {
 		return out, errors.New("SAE_WINDOW_INCOMPLETE")
 	}
 	if !sameReceiptAnchor(target, headers[targetHeight-start].Block) {

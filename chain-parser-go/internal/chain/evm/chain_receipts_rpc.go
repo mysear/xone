@@ -616,7 +616,7 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 	var settling uint64
 	previous := targetHeader
 	for ahead := uint64(1); ahead <= r.limits.MaxLookahead; ahead++ {
-		if len(headers) >= r.limits.MaxHeaders {
+		if len(headers) >= r.limits.MaxHeaders || ahead > ^uint64(0)-height {
 			return empty, errors.New("SAE_HEADER_BUDGET")
 		}
 		raw, err := r.call("eth_getBlockByNumber", []any{fmt.Sprintf("0x%x", height+ahead), false})
@@ -645,7 +645,7 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 		return empty, errors.New("SAE_SETTLEMENT_NOT_YET_PROVEN")
 	}
 	start, end := *decoded[settling-1].SettledHeight+1, *decoded[settling].SettledHeight
-	if end < start || end-start+1 > uint64(r.limits.MaxWindowBlocks) || settling-start+1 > uint64(r.limits.MaxHeaders) {
+	if end < start || end > settling || end-start+1 > uint64(r.limits.MaxWindowBlocks) || settling-start+1 > uint64(r.limits.MaxHeaders) {
 		return empty, errors.New("SAE_WINDOW_BUDGET")
 	}
 	window := make([]ExecutionReceiptBlock, 0, end-start+1)
@@ -667,6 +667,9 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 			headers[n] = block.Header
 			decoded[n] = header
 		}
+		if n > start && header.Block.ParentHash != decoded[n-1].Block.Hash {
+			return empty, errors.New("SAE_HEADER_CHAIN_INVALID")
+		}
 		transactions += len(header.Block.Transactions)
 		if transactions > r.limits.MaxTransactions {
 			return empty, errors.New("RECEIPT_PROOF_TRANSACTION_BUDGET")
@@ -677,6 +680,9 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 		}
 		block.Receipts = receipts
 		window = append(window, block)
+		if n == end {
+			break
+		}
 	}
 	proof := SAEExecutionProof{ChainKey: r.chainKey, GenesisHash: r.genesis, Window: window}
 	for n := start; n <= settling; n++ {
@@ -685,6 +691,9 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 			return empty, errors.New("SAE_WINDOW_HEADER_MISSING")
 		}
 		proof.Headers = append(proof.Headers, raw)
+		if n == settling {
+			break
+		}
 	}
 	limits := r.limits
 	limits.MaxBytes = r.budget.remaining
