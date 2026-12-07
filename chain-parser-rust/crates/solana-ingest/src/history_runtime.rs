@@ -3763,7 +3763,10 @@ impl HistoryRuntime {
                     })?;
                     Ok((
                         (page.head, verified_head),
-                        page.produced.len(),
+                        page.produced
+                            .into_iter()
+                            .map(|block| (block.slot, (block.hash, block.parent_slot, block.parent_hash)))
+                            .collect::<BTreeMap<_, _>>(),
                         RestorePage {
                             receipt,
                             left,
@@ -3784,6 +3787,7 @@ impl HistoryRuntime {
             verified_pages.push(page);
         }
         verified_pages.sort_unstable_by_key(|(_, _, page)| page.receipt.manifest.from);
+        let mut archived_blocks = Vec::with_capacity(verified_pages.len());
         // Carry heights observed at the end of a contiguous run back through
         // any preceding pages whose receipts omit them.
         for index in (1..verified_pages.len()).rev() {
@@ -3793,7 +3797,7 @@ impl HistoryRuntime {
             if page.receipt.manifest.to.checked_add(1) != Some(next.receipt.manifest.from) {
                 continue;
             }
-            backfill_boundary_height(&next.left, &mut page.left, &mut page.right, *produced)?;
+            backfill_boundary_height(&next.left, &mut page.left, &mut page.right, produced.len())?;
         }
         let mut page_height_spans = Vec::with_capacity(verified_pages.len());
         for ((head, verified_head), produced, mut restored) in verified_pages {
@@ -3804,7 +3808,7 @@ impl HistoryRuntime {
                         &previous.right,
                         &mut restored.left,
                         &mut restored.right,
-                        produced,
+                        produced.len(),
                     )?;
                 }
             }
@@ -3837,8 +3841,23 @@ impl HistoryRuntime {
             }
             let (left, _) = restored.left.successor.as_ref().expect("checked boundary");
             let (right, _) = restored.right.successor.as_ref().expect("checked boundary");
-            page_height_spans.push((*left, *right, produced as u64));
+            page_height_spans.push((*left, *right, produced.len() as u64));
+            archived_blocks.push(produced);
             pages.push(restored);
+        }
+        for (page, blocks) in pages.iter().zip(archived_blocks) {
+            let manifest = &page.receipt.manifest;
+            for (slot, anchor) in anchors.range(manifest.from..=manifest.to) {
+                let Some((hash, parent, parent_hash)) = blocks.get(slot) else {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                };
+                if hash != &anchor.hash
+                    || parent_hash != &anchor.parent_hash
+                    || anchor.parent.is_some_and(|expected| expected != *parent)
+                {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+            }
         }
         let anchors = &anchors;
         let page_height_spans = &page_height_spans;
