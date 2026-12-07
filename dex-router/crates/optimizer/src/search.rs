@@ -25,6 +25,7 @@ pub const MAX_LOCAL_SPLIT_ORDER_SWAPS: usize = MAX_SPLITS * (MAX_SPLITS - 1) / 2
 pub const MAX_LOCAL_SPLIT_MERGES: usize = MAX_SPLITS * (MAX_SPLITS - 1);
 pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
 pub const MAX_OFF_GRID_CONFLICT_RETRIES: usize = 4;
+pub const MAX_SHARED_CAPACITY_ORDERS: usize = 8;
 pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
@@ -338,10 +339,7 @@ pub(super) fn capacity_seeds<'a>(
             .collect::<Vec<_>>();
         let shared_skipped = shared.iter().take(4).map(|(index, _)| *index)
             .collect::<Vec<_>>();
-        let shared_orders = shared_complete.then(|| {
-            let reverse = shared.iter().rev().cloned().collect();
-            [shared, reverse]
-        });
+        let shared_probes = probes.clone();
         let bounded_probes = probes.clone();
         let bounded = std::iter::once_with(move || {
             if complete {
@@ -373,7 +371,7 @@ pub(super) fn capacity_seeds<'a>(
         })
         .flatten();
         // A shared seed that fails replay can be blocked by the first route's
-        // state changes. Try replacing leading participants as well as reversing.
+        // state changes. Try replacing leading participants as well as reordering.
         let replacement = move |skip, allow_shared| {
             let (complete, proposal) = greedy_capacity_seed(
                 by_id,
@@ -385,19 +383,145 @@ pub(super) fn capacity_seeds<'a>(
                 first_only,
                 probes.clone().filter(|(index, _, _, _)| *index != skip),
             );
-            let reverse = (complete && allow_shared).then(|| proposal.iter().rev().cloned().collect());
-            [complete.then_some(proposal), reverse].into_iter().flatten()
+            if !complete {
+                Vec::new()
+            } else if allow_shared {
+                shared_capacity_orders(
+                    by_id,
+                    proposal,
+                    first_only,
+                    probes.clone().map(|(path, _, _, edges)| (path, edges)),
+                )
+            } else {
+                vec![proposal]
+            }
         };
         let disjoint_replacement = replacement.clone();
+        let shared_orders = std::iter::once_with(move || {
+            let mut batches = Vec::new();
+            if shared_complete {
+                batches.push(
+                    shared_capacity_orders(
+                        by_id,
+                        shared,
+                        first_only,
+                        shared_probes.map(|(path, _, _, edges)| (path, edges)),
+                    )
+                    .into_iter(),
+                );
+            }
+            for skip in shared_skipped {
+                batches.push(replacement(skip, true).into_iter());
+            }
+            interleave_unique(batches)
+        })
+        .flatten();
         complete
             .then_some(first)
             .into_iter()
             .chain(skipped.into_iter().flat_map(move |skip| disjoint_replacement(skip, false)))
             .chain(bounded)
-            .chain(shared_orders.into_iter().flatten())
-            .chain(shared_skipped.into_iter().flat_map(move |skip| replacement(skip, true)))
+            .chain(shared_orders)
     })
     .flatten()
+}
+
+fn shared_capacity_orders<'a>(
+    pools: &BTreeMap<&str, &'a Pool>,
+    mut plan: Vec<(usize, BigUint)>,
+    first_only: &[bool],
+    probes: impl Iterator<Item = (usize, &'a [Edge])>,
+) -> Vec<Vec<(usize, BigUint)>> {
+    let mut first_unpinned = 0;
+    if let Some(first) = plan
+        .iter()
+        .position(|(path, _)| first_only.get(*path) == Some(&true))
+    {
+        plan[..=first].rotate_right(1);
+        first_unpinned = 1;
+    }
+    let original = (0..plan.len()).collect::<Vec<_>>();
+    let mut reverse = original.clone();
+    reverse[first_unpinned..].reverse();
+    let mut orders = vec![original.clone()];
+    if reverse != original {
+        orders.push(reverse);
+    }
+
+    if plan.len() > 2 {
+        let paths = plan.iter().map(|(path, _)| *path).collect::<BTreeSet<_>>();
+        let access = probes
+            .filter(|(path, _)| paths.contains(path))
+            .map(|(path, edges)| {
+                (
+                    path,
+                    xone_routing::route_state_access(edges, |id| pools.get(id).copied()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut conflicts = Vec::new();
+        for right in first_unpinned + 1..plan.len() {
+            for left in first_unpinned..right {
+                if access
+                    .get(&plan[left].0)
+                    .zip(access.get(&plan[right].0))
+                    .is_some_and(|(a, b)| xone_routing::route_state_conflicts(a, b))
+                {
+                    conflicts.push((left, right));
+                }
+            }
+        }
+        let relative_order = |order: &[usize]| {
+            let mut positions = vec![0; plan.len()];
+            for (position, &route) in order.iter().enumerate() {
+                positions[route] = position;
+            }
+            conflicts
+                .iter()
+                .map(|&(left, right)| positions[left] < positions[right])
+                .collect::<Vec<_>>()
+        };
+        let mut seen = orders
+            .iter()
+            .map(|order| relative_order(order))
+            .collect::<BTreeSet<_>>();
+        // Move only routes whose ordering can change shared state. Each
+        // move keeps the original quantities and every other leg's order.
+        'variants: for (left, right) in conflicts.iter().copied() {
+            for move_right_first in [true, false] {
+                let mut moved = original.clone();
+                if move_right_first {
+                    moved[left..=right].rotate_right(1);
+                } else {
+                    moved[left..=right].rotate_left(1);
+                }
+                if seen.insert(relative_order(&moved)) {
+                    orders.push(moved);
+                    if orders.len() == MAX_SHARED_CAPACITY_ORDERS {
+                        break 'variants;
+                    }
+                }
+            }
+        }
+    }
+    orders
+        .into_iter()
+        .map(|order| order.into_iter().map(|route| plan[route].clone()).collect())
+        .collect()
+}
+
+fn interleave_unique<T: Clone + Ord>(mut batches: Vec<std::vec::IntoIter<T>>) -> Vec<T> {
+    let mut proposals = Vec::new();
+    let mut seen = BTreeSet::new();
+    while !batches.is_empty() {
+        batches.retain_mut(|batch| {
+            if let Some(proposal) = batch.find(|plan| seen.insert(plan.clone())) {
+                proposals.push(proposal);
+            }
+            batch.len() != 0
+        });
+    }
+    proposals
 }
 
 fn greedy_capacity_seed<'a>(
@@ -555,6 +679,71 @@ fn exact_out_capacity_seed_reduces_an_over_budget_terminal_after_overlapping_pro
         &BTreeMap::new(), &target, 2, Some(&target), true, &[], probes, || true,
     ).collect::<Vec<_>>();
     assert!(seeds.contains(&vec![(2, 60u32.into()), (3, 40u32.into())]));
+}
+
+#[test]
+fn shared_capacity_seeds_try_middle_first_with_the_same_atomic_amounts() {
+    let edge = |pool: &str| Edge {
+        pool_id: pool.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "target".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let paths = [
+        [edge("shared"), edge("a")],
+        [edge("shared"), edge("b")],
+        [edge("shared"), edge("c")],
+    ];
+    let volumes = [47u32, 31, 22].map(|n| Amount(n.into()));
+    let target = Amount(100u32.into());
+    let pools = BTreeMap::new();
+    let probes = || {
+        paths
+            .iter()
+            .zip(&volumes)
+            .enumerate()
+            .map(|(path, (edges, amount))| (path, amount, amount, edges.as_slice()))
+    };
+    let middle_first = vec![
+        (1, volumes[1].0.clone()),
+        (0, volumes[0].0.clone()),
+        (2, volumes[2].0.clone()),
+    ];
+    for max_input in [None, Some(&target)] {
+        let proposals = capacity_seeds(
+            &pools,
+            &target,
+            3,
+            max_input,
+            false,
+            &[],
+            probes(),
+            || true,
+        )
+        .collect::<Vec<_>>();
+        assert!(proposals.contains(&middle_first));
+        assert_eq!(proposals.len(), 6);
+        assert!(proposals.iter().all(|plan| {
+            plan.iter()
+                .all(|(route, amount)| amount == &volumes[*route].0)
+        }));
+    }
+
+    let pinned = capacity_seeds(
+        &pools,
+        &target,
+        3,
+        Some(&target),
+        false,
+        &[false, true, false],
+        probes(),
+        || true,
+    )
+    .collect::<Vec<_>>();
+    assert_eq!(pinned.len(), 2);
+    assert!(pinned.iter().all(|plan| plan[0].0 == 1));
 }
 
 pub(super) fn on_grid<'a>(
@@ -1312,19 +1501,9 @@ pub(super) fn off_grid_proposals<'a>(
             select_reserve_split_routes(ordered, reserve_only, Some(path), &can_continue);
         propose(selected);
     }
-    let mut proposals = Vec::new();
-    let mut seen = BTreeSet::new();
     // Give each subset one candidate before pricing more variants of any
     // subset. The caller applies the same complete replay budget to all.
-    while !batches.is_empty() {
-        batches.retain_mut(|batch| {
-            if let Some(proposal) = batch.find(|plan| seen.insert(plan.clone())) {
-                proposals.push(proposal);
-            }
-            batch.len() != 0
-        });
-    }
-    proposals
+    interleave_unique(batches)
 }
 
 #[test]
