@@ -545,17 +545,22 @@ func (q *HistoryQueue) restoreHistoryCoverage(d *historyQueueDisk, dataset, revi
 		if job.Next == start {
 			continue
 		}
-		if job.LastHash == "" {
-			var fact domain.FactBatch
-			if err = q.readLocked(historyFactKey(dataset, revision, job.Next-1), &fact); err != nil {
-				return err
-			}
-			if len(fact.Blocks) != 1 || fact.Blocks[0].Block.ChainKey != d.Chain ||
-				fact.Blocks[0].Block.Number != job.Next-1 {
-				return ErrHistoryState
-			}
-			job.LastHash = fact.Blocks[0].Block.Hash
+		var fact historyBlockHeader
+		if err = q.readLocked(historyFactKey(dataset, revision, job.Next-1), &fact); err != nil {
+			return err
 		}
+		if len(fact.Blocks) != 1 {
+			return ErrHistoryState
+		}
+		last := fact.Blocks[0].Block
+		if last.ChainKey != d.Chain || last.Number != job.Next-1 ||
+			(job.LastHash != "" && last.Hash != job.LastHash) {
+			return ErrHistoryState
+		}
+		if err = checkHistoryAnchor(last, q.store.durable.Block); err != nil {
+			return err
+		}
+		job.LastHash = last.Hash
 		job.Done = job.Next > job.To
 		d.FactBlocks += job.Next - start
 	}
@@ -1426,6 +1431,13 @@ func (q *HistoryQueue) Candidates(ctx context.Context, n uint64) ([]HistoryCandi
 	e = q.readLocked(historyCandidateKey(d.DatasetID, d.Revision, n), &out)
 	return out, e
 }
+
+type historyBlockHeader struct {
+	Blocks []struct {
+		Block domain.BlockRef `json:"block"`
+	} `json:"blocks"`
+}
+
 func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef) (bool, error) {
 	hasSuccessor := false
 	heights := make([]uint64, 0, 2)
@@ -1436,11 +1448,7 @@ func (q *HistoryQueue) checkNeighbors(d historyQueueDisk, block domain.BlockRef)
 		heights = append(heights, block.Number-1)
 	}
 	for _, n := range heights {
-		var saved struct {
-			Blocks []struct {
-				Block domain.BlockRef `json:"block"`
-			} `json:"blocks"`
-		}
+		var saved historyBlockHeader
 		e := q.readLocked(historyFactKey(d.DatasetID, d.Revision, n), &saved)
 		if errors.Is(e, pebble.ErrNotFound) {
 			continue
@@ -1487,11 +1495,7 @@ func (q *HistoryQueue) rawReceiptLocked(group string) (HistoryRawReceipt, error)
 		p.Block.Number != p.Claim.Height || p.Block.ChainKey != q.options.Chain {
 		return p, errors.New("HISTORY_RAW_PROOF_CORRUPT")
 	}
-	var header struct {
-		Blocks []struct {
-			Block domain.BlockRef `json:"block"`
-		} `json:"blocks"`
-	}
+	var header historyBlockHeader
 	for _, v := range []struct {
 		key      []byte
 		digest   string
