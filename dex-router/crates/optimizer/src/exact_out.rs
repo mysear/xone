@@ -198,7 +198,9 @@ fn evaluate_allocation_context(
     };
     // A split can combine surplus from several routes in the same token.
     // Validate the published total before the candidate can win the search.
-    let intermediate = allocation.intermediate_surplus()?;
+    let intermediate = allocation
+        .intermediate_surplus()
+        .map_err(|_| err("EXACT_OUT_INTERMEDIATE_SURPLUS_OVERFLOW"))?;
     if solana && intermediate.values().any(|amount| amount.0.bits() > 64) {
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
@@ -671,7 +673,12 @@ impl Solver<'_, '_, '_> {
                 self.funds,
             ) {
                 Ok(allocation) => allocation,
-                Err(error) if error.0 == "EXACT_OUT_SOLANA_AMOUNT_WIDTH" => {
+                Err(error)
+                    if matches!(
+                        error.0.as_str(),
+                        "EXACT_OUT_SOLANA_AMOUNT_WIDTH" | "EXACT_OUT_INTERMEDIATE_SURPLUS_OVERFLOW"
+                    ) =>
+                {
                     // The grid tracks input but cannot constrain the sum of
                     // intermediate surplus from different shards.
                     completed.insert(plan);
