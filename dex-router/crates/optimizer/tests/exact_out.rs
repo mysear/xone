@@ -53,6 +53,50 @@ fn with_even_reserves(pool: &Pool, value: u64) -> Pool {
 }
 
 #[test]
+fn retained_capacity_amounts_are_replayed_under_the_exact_out_budget() {
+    let fixture = data();
+    let template: Pool = serde_json::from_value(fixture["grid"]["pools"][0].clone()).unwrap();
+    let first = with_even_reserves(&template, 100);
+    let mut second = first.clone();
+    second.pool_id = format!("0x{:040x}", 0x2000);
+    let pools = [first, second];
+    let state = pools.iter().map(|pool| (pool.pool_id.clone(), pool.clone())).collect();
+    let snapshot = xone_routing::exact_out::ExactOutSnapshot::new(&state, None).unwrap();
+    let amount = |units: u32| Amount(units.into());
+    let mut cap = Amount::zero();
+    let paths = pools.iter().zip([60, 40]).map(|(pool, target)| {
+        let edge = Edge {
+            pool_id: pool.pool_id.clone(),
+            protocol: pool.protocol.clone(),
+            from_token: None,
+            to: pool.token1.clone(),
+            zero_for_one: true,
+            orca_two_hop: false,
+        };
+        let required = snapshot.quote(std::slice::from_ref(&edge), &amount(target)).unwrap().amount_in;
+        cap = Amount::checked(&cap.0 + &required.0).unwrap();
+        let mut path = snapshot.quote(&[edge], &amount(80)).unwrap();
+        path.split_seed_output = Some(amount(target));
+        path
+    }).collect::<Vec<_>>();
+    assert!(paths.iter().all(|path| path.amount_in > cap));
+    let limits = OptimizationLimits { parts: 1, max_splits: 2, max_evaluations: 2 };
+    let result = optimize_with_refinement_cutoff(
+        &pools, &paths, &amount(100), &cap, limits,
+        OptimizationExecution { budget: None, funds: None },
+        Instant::now() + Duration::from_secs(10),
+    ).unwrap();
+    assert!(result.selected_outside_grid);
+    assert_eq!(result.allocation.required_input, cap);
+    assert_eq!(result.evaluations, limits.max_evaluations);
+    assert_eq!(
+        result.allocation.routes.iter().map(|route| route.output_target().clone()).collect::<Vec<_>>(),
+        vec![amount(60), amount(40)],
+    );
+    assert!(result.allocation.routes.iter().all(|route| route.split_seed_output.is_none()));
+}
+
+#[test]
 fn over_budget_grid_splits_seed_affordable_integer_refinement() {
     let fixture = data();
     let grid = &fixture["grid"];

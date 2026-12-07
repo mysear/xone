@@ -6,6 +6,7 @@ pub use split_capacity::{
     bounded_split_capacity, SplitCapacityProbe, MAX_SPLIT_CAPACITY_CHECKS,
     MAX_SPLIT_CAPACITY_ROUTES, MAX_SPLIT_PATHS,
 };
+use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -536,25 +537,30 @@ fn prioritize_split_capacity<T, P>(
     edges: impl Fn(&T) -> &[Edge],
     check_deadline: impl Fn() -> Result<()>,
     mut check_partial_input: P,
-) -> Result<()>
+) -> Result<Option<BTreeMap<Vec<Edge>, Amount>>>
 where
     P: FnMut(&T, &num_bigint::BigUint, &num_bigint::BigUint) -> Result<bool>,
 {
     let cover_limit = limit.min(max_splits);
     if cover_limit <= 1 || candidates.len() <= limit {
-        return Ok(());
+        return Ok(None);
     }
+    let promote = |candidates: &mut [T], cover: &BTreeMap<Vec<Edge>, Amount>| {
+        candidates.sort_by_key(|candidate| !cover.contains_key(edges(candidate)));
+    };
     let disjoint_cover = |probes: &mut dyn Iterator<Item = &T>, allow_shrunk_final, reprice: &mut P| {
         let mut used = BTreeMap::new();
         let mut total = num_bigint::BigUint::default();
         let mut used_input = num_bigint::BigUint::default();
-        let mut selected = BTreeSet::new();
+        let mut selected = BTreeMap::new();
         for candidate in probes {
             check_deadline()?;
             let Some((amount, input)) = probe(candidate) else {
                 continue;
             };
-            if selected.len() + 1 == cover_limit && &total + &amount.0 < target.0 {
+            if amount.0.is_zero()
+                || (selected.len() + 1 == cover_limit && &total + &amount.0 < target.0)
+            {
                 continue;
             }
             let route = edges(candidate);
@@ -579,9 +585,10 @@ where
                 used_input = next_input;
             }
             used.extend(resources);
-            selected.insert(route.to_vec());
-            total += &amount.0;
-            if total >= target.0 {
+            let shard = amount.0.clone().min(&target.0 - &total);
+            total += &shard;
+            selected.insert(route.to_vec(), Amount(shard));
+            if total == target.0 {
                 return Ok(Some(selected));
             }
             if selected.len() == cover_limit {
@@ -590,12 +597,12 @@ where
         }
         Ok(None)
     };
-    if disjoint_cover(&mut candidates[..limit].iter(), false, &mut check_partial_input)?.is_some() {
-        return Ok(());
+    if let Some(cover) = disjoint_cover(&mut candidates[..limit].iter(), false, &mut check_partial_input)? {
+        return Ok(Some(cover));
     }
     if let Some(cover) = disjoint_cover(&mut candidates.iter(), false, &mut check_partial_input)? {
-        candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
-        return Ok(());
+        promote(candidates, &cover);
+        return Ok(Some(cover));
     }
     // Prefer fully fundable capacity when no cover has been found yet.
     // A larger, unaffordable probe can still compete as the final shard.
@@ -606,8 +613,8 @@ where
         right.cmp(&left)
     });
     if let Some(cover) = disjoint_cover(&mut candidates.iter(), false, &mut check_partial_input)? {
-        candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
-        return Ok(());
+        promote(candidates, &cover);
+        return Ok(Some(cover));
     }
     // A large route can use pools from several otherwise disjoint shards.
     // Give the top few capacity probes a chance to sit out the greedy pass.
@@ -620,8 +627,8 @@ where
             false,
             &mut check_partial_input,
         )? {
-            candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
-            return Ok(());
+            promote(candidates, &cover);
+            return Ok(Some(cover));
         }
     }
     let mut affordable = Vec::new();
@@ -637,8 +644,8 @@ where
         if let Some(cover) = disjoint_cover(
             &mut affordable.iter().map(|(_, route)| *route), false, &mut check_partial_input,
         )? {
-            candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
-            return Ok(());
+            promote(candidates, &cover);
+            return Ok(Some(cover));
         }
     }
     if let Some(cover) = bounded_split_capacity(
@@ -658,12 +665,12 @@ where
         &check_deadline,
         |path, amount, available| check_partial_input(&candidates[path], amount, available),
     )? {
-        let routes: BTreeSet<_> = cover
+        let routes: BTreeMap<_, _> = cover
             .into_iter()
-            .map(|(index, _)| edges(&candidates[index]).to_vec())
+            .map(|(index, amount)| (edges(&candidates[index]).to_vec(), Amount(amount)))
             .collect();
-        candidates.sort_by_key(|candidate| !routes.contains(edges(candidate)));
-        return Ok(());
+        promote(candidates, &routes);
+        return Ok(Some(routes));
     }
     if max_input.is_some() {
         let ordered = || affordable.iter().map(|(_, route)| *route);
@@ -685,10 +692,11 @@ where
             )?;
         }
         if let Some(cover) = cover {
-            candidates.sort_by_key(|candidate| !cover.contains(edges(candidate)));
+            promote(candidates, &cover);
+            return Ok(Some(cover));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[test]
@@ -885,7 +893,7 @@ fn exact_out_capacity_reprices_an_earlier_terminal_probe_after_overlapping_paths
         (amount(60), amount(50), vec![edge("a")]),
     ];
     let target = amount(100);
-    prioritize_split_capacity(
+    let cover = prioritize_split_capacity(
         &mut probes,
         &BTreeMap::new(),
         (2, 2),
@@ -900,9 +908,12 @@ fn exact_out_capacity_reprices_an_earlier_terminal_probe_after_overlapping_paths
                 && *available == 50u32.into())
         },
     )
+    .unwrap()
     .unwrap();
     assert_eq!(probes[0].2, [edge("b")]);
     assert_eq!(probes[1].2, [edge("a")]);
+    assert_eq!(cover.get(probes[0].2.as_slice()), Some(&amount(40)));
+    assert_eq!(cover.get(probes[1].2.as_slice()), Some(&amount(60)));
 }
 
 fn retain_unique_ranked_routes<T>(
@@ -2791,7 +2802,8 @@ fn search_candidates_inner(
             );
             match capacity {
                 Err(error) if error.0 == CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
-                result => result?,
+                Err(error) => return Err(error),
+                Ok(_) => {}
             }
         }
         found.truncate(remaining);

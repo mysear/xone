@@ -1570,7 +1570,7 @@ fn optimize_inner<'a>(
             return Ok(());
         }
         if (seed_limited || solver.execution.refinement_until.is_some())
-            && paths.iter().any(|path| path.output_target() < output)
+            && paths.iter().any(|path| path.split_seed_output.is_some() || path.output_target() < output)
         {
             // A capacity-limited route may supply the cheapest shard even
             // when another route can fill the entire order. Reserve the rest
@@ -1579,6 +1579,18 @@ fn optimize_inner<'a>(
                 + (limits.max_evaluations - solver.evaluations).div_ceil(3);
             let can_split = solver.can_split.clone();
             let eligible_probes = || paths.iter().enumerate().filter(|(index, _)| can_split[*index]);
+            let retained_seed: Vec<_> = eligible_probes()
+                .filter_map(|(index, path)| {
+                    path.split_seed_output
+                        .as_ref()
+                        .filter(|amount| !amount.0.is_zero())
+                        .map(|amount| (index, amount.0.clone()))
+                })
+                .collect();
+            let retained_seed = (retained_seed.len() >= 2
+                && retained_seed.len() <= splits
+                && retained_seed.iter().map(|(_, amount)| amount).sum::<BigUint>() == output.0)
+                .then_some(retained_seed);
             let affordable = || eligible_probes()
                 .filter(|(_, path)| &path.amount_in <= max_input);
             let probes = || affordable()
@@ -1596,14 +1608,14 @@ fn optimize_inner<'a>(
                     .cmp(&(*target_b >= output))
                     .then_with(|| compare_input_rates(&paths[*a], &paths[*b]))
             });
-            // First try a combination already inside the total input cap.
-            // An oversized probe may still fill the last, smaller shard.
-            // Full replay enforces the input cap on the actual shard sizes.
+            // Replay the retained amounts before constructing fresh capacity
+            // combinations. Recompute input and admission from the original pools.
             let first_only = solver.requires_first_route.clone();
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
             let can_continue = move || execution.check_deadline().is_ok();
-            let mut seeds = capacity_seeds(&by_id, output, splits, Some(max_input), false, &first_only, probes(), can_continue)
+            let mut seeds = retained_seed.into_iter()
+                .chain(capacity_seeds(&by_id, output, splits, Some(max_input), false, &first_only, probes(), can_continue))
                 .chain(capacity_seeds(
                     &by_id, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(), can_continue,
                 ))

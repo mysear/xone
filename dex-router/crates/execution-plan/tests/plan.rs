@@ -113,6 +113,7 @@ fn singleton_plans_commit_executable_signed_delta_limits() {
                 amount_in: cap.clone(),
                 amount_out: output.clone(),
                 target_output: None,
+                split_seed_output: None,
                 intermediate_surplus: Default::default(),
                 intermediate_transfer_fees: Default::default(),
                 factory: manager.clone(),

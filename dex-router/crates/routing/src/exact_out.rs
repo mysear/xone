@@ -15,7 +15,7 @@ use std::{
 };
 use xone_domain::{err, Amount, Pool, Result};
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V58";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V59";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -33,6 +33,10 @@ pub struct ExactOutPathQuote {
     /// Minimum target when physical Pair delivery includes explicit surplus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_output: Option<Amount>,
+    /// Target proposed for this leg by the retained split-capacity search.
+    /// The optimizer replays the entire allocation.
+    #[serde(skip)]
+    pub split_seed_output: Option<Amount>,
     /// Output delivered by an intermediate Pair beyond the next hop's input.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub intermediate_surplus: BTreeMap<String, Amount>,
@@ -922,6 +926,7 @@ fn replay_exact_out_attempt(
         return Ok((ExactOutPathQuote {
             edges: edges.to_vec(), tokens, amounts: trace.amounts, amount_units, amount_in: input,
             target_output: (&delivered != output).then(|| output.clone()), amount_out: delivered,
+            split_seed_output: None,
             intermediate_surplus: BTreeMap::new(), intermediate_transfer_fees: BTreeMap::new(), factory,
         }, candidate));
     }
@@ -1090,6 +1095,7 @@ fn replay_exact_out_attempt(
         amount_in: amounts[0].clone(),
         amount_out: amounts[edges.len()].clone(),
         target_output: (amounts[edges.len()] != *output).then(|| output.clone()),
+        split_seed_output: None,
         amounts,
         amount_units: Vec::new(),
         intermediate_surplus,
@@ -1964,7 +1970,13 @@ fn search_candidates_inner(
             );
             match capacity {
                 Err(error) if error.0 == crate::CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
-                result => result?,
+                Err(error) => return Err(error),
+                Ok(Some(mut cover)) if cover.len() > 1 => {
+                    for candidate in candidates.iter_mut().take(remaining) {
+                        candidate.split_seed_output = cover.remove(&candidate.edges);
+                    }
+                }
+                Ok(_) => {}
             }
         }
     }
