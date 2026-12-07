@@ -382,10 +382,10 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(e, context.Canceled):
 		code = reducer.HistoryCanceledRetry
-	case sourceCooldown != nil:
-		code = historySourceRateLimited
 	case errors.Is(e, errHistoryArchiveReprojection):
 		code = errHistoryArchiveReprojection.Error()
+	case sourceCooldown != nil:
+		code = historySourceRateLimited
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		code = "HISTORY_SOURCE_DEADLINE"
 	case errors.Is(e, reducer.ErrHistoryCapacity):

@@ -337,6 +337,51 @@ func TestNormalNativeUnrelatedSystemDoesNotGloballyStopProvedScope(t *testing.T)
 		t.Fatal(pools, f.stateReads.Load())
 	}
 }
+func TestNativeHistoryArchiveSurvivesUnavailableWitness(t *testing.T) {
+	primary := newNormalNativeFixture(t, "arbitrum")
+	unavailable := newNormalNativeFixture(t, "arbitrum")
+	unavailable.unavailableBody = 100
+	healthy := newNormalNativeFixture(t, "arbitrum")
+	primaryURL, unavailableURL, healthyURL := primary.serve(t).URL, unavailable.serve(t).URL, healthy.serve(t).URL
+	adapter := &Adapter{Chain: primary.chain, Client: rpc.New([]string{primaryURL}, 5*time.Second, 16<<20)}
+	var archived NativeHistoryEvidence
+	adapter.OnHistoryEvidence = func(_ context.Context, evidence NativeHistoryEvidence) error {
+		archived = evidence
+		return nil
+	}
+	ctx := t.Context()
+	tag := primary.target.Number
+	if _, _, err := adapter.ReadFactsAndCatalog(ctx, tag); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter.Client = rpc.New([]string{primaryURL, unavailableURL}, 5*time.Second, 16<<20)
+	if _, _, used, err := adapter.ReprojectHistory(ctx, tag, archived); err == nil || !used || errors.Is(err, ErrHistoryArchiveIncompatible) {
+		t.Fatalf("witness availability invalidated a usable archive: used=%v err=%v", used, err)
+	}
+
+	adapter.Client = rpc.New([]string{primaryURL, healthyURL}, 5*time.Second, 16<<20)
+	if _, _, used, err := adapter.ReprojectHistory(ctx, tag, archived); err != nil || !used {
+		t.Fatalf("same archive was not reusable after witness recovery: used=%v err=%v", used, err)
+	}
+
+	limits, err := NativeRuntimeLimits(adapter.Chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localFailure := errors.New("committed history lookup failed")
+	lookup := WithBlockReferenceCheck(ctx, func(domain.BlockRef) error { return localFailure })
+	if _, err = verifyHistoryArchiveReceipts(lookup, adapter.Chain.Key, archived.Block, archived.Evidence, limits); !errors.Is(err, localFailure) || errors.Is(err, ErrHistoryArchiveIncompatible) {
+		t.Fatalf("local read failure invalidated the archive: %v", err)
+	}
+
+	obsolete := archived
+	obsolete.Evidence.SchemaVersion = 0
+	if _, _, used, err := adapter.ReprojectHistory(ctx, tag, obsolete); !used || !errors.Is(err, ErrHistoryArchiveIncompatible) {
+		t.Fatalf("obsolete receipt evidence was not marked for replacement: used=%v err=%v", used, err)
+	}
+}
+
 func TestNormalNativeHistoryExactHeightKeepsSuccessorEvidence(t *testing.T) {
 	f := newNormalNativeFixture(t, "avalanche-current")
 	var proof SAEExecutionProof

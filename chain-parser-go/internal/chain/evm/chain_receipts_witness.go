@@ -10,6 +10,8 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
+var errNativeReceiptWitnessTargetDisagreement = errors.New("RECEIPT_PROVIDER_DISAGREEMENT")
+
 // VerifyNativeReceiptWitnesses independently reacquires native header/body,
 // canonical receipts and SAE successor commitments from healthy sources.
 // It never reapplies an own-header root to an SAE target. Uncommitted Bor
@@ -149,7 +151,7 @@ func (r *nativeProofReader) verifyReceiptWitness(chain config.Chain, expected Ve
 		return err
 	}
 	if !sameReceiptAnchor(expected.CanonicalBlock, observed.CanonicalBlock) || digest != observedDigest || observed.NativeSemanticsID != expected.NativeSemanticsID || observed.ReceiptRoot != expected.ReceiptRoot || observed.WindowStart != expected.WindowStart || observed.WindowEnd != expected.WindowEnd || !sameNativeStateAnchor(expected.StateAnchor, observed.StateAnchor) {
-		return errors.New("RECEIPT_PROVIDER_DISAGREEMENT")
+		return errNativeReceiptWitnessTargetDisagreement
 	}
 	if err = r.checkProviderIdentity(); err != nil {
 		return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body_recheck", index, tag, err)

@@ -14,9 +14,40 @@ import (
 var ErrHistoryCatalogBudget = errors.New("HISTORY_CATALOG_BUDGET")
 var ErrHistoryCatalogDeadline = errors.New("HISTORY_CATALOG_DEADLINE")
 
+// ErrHistoryArchiveIncompatible means a new receipt proof is needed for replay.
+var ErrHistoryArchiveIncompatible = errors.New("HISTORY_ARCHIVE_EVIDENCE_INCOMPATIBLE")
+
 type historyArchiveProjection struct {
 	evidence NativeHistoryEvidence
 	used     bool
+}
+
+type historyArchiveAnchorCheckError struct{ error }
+
+func (e *historyArchiveAnchorCheckError) Unwrap() error { return e.error }
+
+func verifyHistoryArchiveReceipts(ctx context.Context, chain string, block RawBlock, archived NativeReceiptEvidence, limits ReceiptProofLimits) (VerifiedReceiptCoverage, error) {
+	if check := blockReferenceCheck(ctx); check != nil {
+		ctx = context.WithValue(ctx, blockReferenceCheckKey{}, func(ref domain.BlockRef) error {
+			err := check(ref)
+			if err != nil && !errors.Is(err, ErrPinnedBlockMismatch) {
+				// Local lookup failures do not invalidate the archived proof.
+				return &historyArchiveAnchorCheckError{err}
+			}
+			return err
+		})
+	}
+	coverage, err := VerifyNativeReceiptEvidence(ctx, chain, block, archived, limits)
+	var local *historyArchiveAnchorCheckError
+	if errors.As(err, &local) {
+		return coverage, local.error
+	}
+	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// The archived proof did not satisfy the current verification rules
+		// or fit the allowance available after checking the opening block.
+		err = errors.Join(ErrHistoryArchiveIncompatible, err)
+	}
+	return coverage, err
 }
 
 // ReadFacts reads public execution facts for an explicit historical height.
@@ -45,7 +76,7 @@ func (a *Adapter) ReprojectHistory(ctx context.Context, tag string, archived Nat
 		return domain.FactBatch{}, nil, false, errors.New("HISTORY_NATIVE_SEMANTICS_REQUIRED")
 	}
 	if _, err := archived.validateTarget(a.Chain); err != nil {
-		return domain.FactBatch{}, nil, true, err
+		return domain.FactBatch{}, nil, true, errors.Join(ErrHistoryArchiveIncompatible, err)
 	}
 	projection := historyArchiveProjection{evidence: archived}
 	batch, candidates, err := a.readHistoryBlock(ctx, tag, true, &projection)
@@ -81,13 +112,16 @@ func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatal
 	}
 	b, receipts, e = a.readQualifiedReceipts(ctx, b, false, archivedReceipts)
 	if e != nil {
+		if archivedReceipts != nil && (errors.Is(e, errNativeReceiptWitnessTargetDisagreement) || errors.Is(e, errNativeSettlingAnchorChanged)) {
+			e = errors.Join(ErrHistoryArchiveIncompatible, e)
+		}
 		return empty, nil, e
 	}
 	if archivedReceipts != nil {
 		archived := &projection.evidence
 		dataset, err := nativeHistoryDatasetIDForScope(a.Chain, *b.NativeCoverage, archived.ScopeDatasetID)
 		if err != nil || dataset != archived.DatasetID || b.NativeCoverage.NativeSemanticsID != archived.NativeSemanticsID {
-			return empty, nil, errors.New("HISTORY_NATIVE_DATASET_MISMATCH")
+			return empty, nil, errors.Join(ErrHistoryArchiveIncompatible, errors.New("HISTORY_NATIVE_DATASET_MISMATCH"))
 		}
 	}
 	ref, e := blockReference(a.Chain.Key, b)
@@ -119,7 +153,12 @@ func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatal
 	after, e := a.recheckBlock(ctx, b)
 	if e != nil {
 		if errors.Is(e, errNativeAnchorReorged) {
-			return empty, nil, errors.New("HISTORY_ANCHOR_CHANGED")
+			e = errors.New("HISTORY_ANCHOR_CHANGED")
+			if archivedReceipts != nil {
+				e = errors.Join(ErrHistoryArchiveIncompatible, e)
+			}
+		} else if archivedReceipts != nil && errors.Is(e, errNativeSettlingAnchorChanged) {
+			e = errors.Join(ErrHistoryArchiveIncompatible, e)
 		}
 		return empty, nil, e
 	}

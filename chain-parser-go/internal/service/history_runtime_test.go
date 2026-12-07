@@ -546,6 +546,47 @@ func TestHistoryRuntimePausedBeforeOnlineFirstScope(t *testing.T) {
 		t.Fatal("paused history blocked online first scope")
 	}
 }
+func TestHistoryRuntimePersistsArchiveReplacementDuringSourceCooldown(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "temporary source failure"
+		if replace {
+			name = "archive incompatible"
+		}
+		t.Run(name, func(t *testing.T) {
+			q := runtimeHistoryQueue(t)
+			until := time.Now().Add(time.Minute)
+			var cause error
+			want := historySourceRateLimited
+			if replace {
+				cause = errHistoryArchiveReprojection
+				want = reducer.HistoryArchiveReprojectionRetry
+			}
+			r, err := NewHistoryRuntime(HistoryRuntimeOptions{
+				Queue: q, Config: config.History{Enabled: true, Namespace: "history", MaxShare: .15},
+				ReadFacts: func(context.Context, uint64) (domain.FactBatch, []reducer.HistoryCandidate, error) {
+					return domain.FactBatch{}, nil, &historySourceCooldown{until: until, cause: cause}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			ctx := t.Context()
+			if worked, err := r.Tick(ctx); !worked || err == nil {
+				t.Fatalf("expected a deferred attempt: worked=%v err=%v", worked, err)
+			}
+			status, err := q.Status(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := status.Jobs[0]
+			if job.RetryAt.Before(until) || job.LastError != want || job.FreshRead != replace {
+				t.Fatalf("archive or source backoff lost: %+v", job)
+			}
+		})
+	}
+}
+
 func TestHistoryRuntimeCapacityIsPersistentRetry(t *testing.T) {
 	store, e := reducer.Open(t.TempDir(), "chain-parser-go", 1, 128)
 	if e != nil {

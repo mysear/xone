@@ -11,6 +11,7 @@ import (
 )
 
 var errNativeAnchorReorged = errors.New("ANCHOR_REORGED")
+var errNativeSettlingAnchorChanged = errors.New("SAE_SETTLING_ANCHOR_CHANGED")
 
 type nativeReadSession struct {
 	mu        sync.Mutex
@@ -140,7 +141,7 @@ func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, req
 	proofCtx := block.NativeBodyProof.withObservedSettlement(ctx)
 	var coverage VerifiedReceiptCoverage
 	if archived != nil {
-		coverage, err = VerifyNativeReceiptEvidence(proofCtx, a.Chain.Key, block, *archived, limits)
+		coverage, err = verifyHistoryArchiveReceipts(proofCtx, a.Chain.Key, block, *archived, limits)
 	} else {
 		coverage, err = a.readNativeReceiptCoverageCached(proofCtx, block, a.Chain.ReceiptsMode, limits, block.NativeBodyProof)
 	}
@@ -375,7 +376,7 @@ func (reader *nativeProofReader) recheckSettlingHeader(headers []json.RawMessage
 		return err
 	}
 	if !sameReceiptAnchor(expected.Block, actual.Block) {
-		return errors.New("SAE_SETTLING_ANCHOR_CHANGED")
+		return errNativeSettlingAnchorChanged
 	}
 	return reader.ctx.Err()
 }

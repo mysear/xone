@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/reducer"
-	"xone/chain-parser-go/internal/rpc"
 )
 
 type nativeHistoryArchive = evm.NativeHistoryArchive
@@ -166,8 +164,7 @@ func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter
 	}
 	batch, candidates, usedArchive, err := adapter.ReprojectHistory(ctx, tag, evidence)
 	if err != nil {
-		if usedArchive && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, rpc.ErrRecordingFailed) &&
-			adapter.Client.ReceiptWitnessRetryAt(time.Now()).IsZero() && historyCatalogFailureCode(err) == "" {
+		if usedArchive && ctx.Err() == nil && errors.Is(err, evm.ErrHistoryArchiveIncompatible) {
 			// The next claim gets its full proof and capture budgets for fresh
 			// acquisition, including when the old settling successor moved.
 			err = errors.Join(errHistoryArchiveReprojection, err)
