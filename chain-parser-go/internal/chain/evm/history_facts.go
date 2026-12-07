@@ -259,8 +259,9 @@ func HistoryDatasetID(chain config.Chain) (string, error) {
 
 func historyDecoderInScope(chain config.Chain, version string) bool {
 	current, v4, infinity := domain.SplitSingletonHistoryDecoder(HistorySwapDecoderVersion(chain))
+	transitions := strings.HasSuffix(version, domain.SingletonHistoryTransitionsSuffix)
 	version, wantsV4, wantsInfinity := domain.SplitSingletonHistoryDecoder(version)
-	if wantsV4 > v4 || wantsInfinity && !infinity {
+	if wantsV4 > v4 || wantsInfinity && !infinity || transitions && (wantsV4 == 1 || wantsV4 == 0 && !wantsInfinity) {
 		return false
 	}
 	withoutState, _, _ := domain.SplitConcentratedStateDecoder(current)

@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- 已配置的无 hook 静态费 Uniswap V4 和 Pancake Infinity CL 池按日志顺序复核初始化、仓位变更和成交。初始化落在收据范围内时，可复算每次跨 tick 后的活跃流动性。较早初始化的池从已知成交状态开始复核价格方向和同 tick 的流动性。原生 EVM 在线快照和 Avalanche 结算快照发布前，须与收据可复算的末端价格、tick 和活跃流动性一致。新版历史归档使用 `+singleton-transitions/1`，既有归档仍按原版本重放。 [收据复算](chain-parser-go/internal/chain/evm/singleton_transition.go)
+
 - Go 解析器新增内部历史成交分页 `GET /internal/chains/{chain}/history/swaps`。按区块和可选池标识返回规范成交，读取后续页时携带数据集、修订及块哈希。沿用内部授权及流动性分页的读取规则，重组或数据集换版后，旧游标会收到冲突响应。 [历史事件接口](chain-parser-go/internal/service/history_events.go)
 
 - 含单例 CL 池的已准入路线在网格最小分片仍超出已知容量时，可继续向更小的金额或目标输出探测。ExactIn 与 ExactOut 的候选都由整条路线重新报价，ExactOut 同时检查最大支付量。每条路线继续受四次额外探测上限和原请求预算约束。报价策略更新为 `/103`。 [ExactIn](dex-router/crates/routing/src/lib.rs) · [ExactOut](dex-router/crates/routing/src/exact_out.rs)

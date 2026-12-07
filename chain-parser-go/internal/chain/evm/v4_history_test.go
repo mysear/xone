@@ -14,7 +14,8 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 	v := pool.SingletonCL
 	chain := config.Chain{Key: "evm:1", Genesis: "0x" + strings.Repeat("01", 32), BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{pool}}
 	version := HistorySwapDecoderVersion(chain)
-	if !strings.HasSuffix(version, domain.V4HistoryDecoderSuffix) {
+	legacyVersion, v4, infinity := domain.SplitSingletonHistoryDecoder(version)
+	if v4 != 2 || infinity || !strings.HasSuffix(version, domain.SingletonHistoryTransitionsSuffix) {
 		t.Fatal(version)
 	}
 	block := domain.BlockRef{ChainKey: chain.Key, Number: 1, Hash: "0x" + strings.Repeat("02", 32), ParentHash: chain.Genesis, TimestampMS: 1}
@@ -26,21 +27,24 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 		Data:   "0x" + singletonTestInt(3000) + singletonTestInt(60) + singletonTestInt(0) + singletonTestWord(price) + singletonTestInt(0),
 	}
 	swap := Log{
-		Address: v.Manager, TxIndex: "0x0", Index: "0x2",
+		Address: v.Manager, TxIndex: "0x0", Index: "0x3",
 		Topics: []string{v4HistorySwapTopic, v.PoolID, abiAddress(pool.Token0)},
 		Data:   "0x" + singletonTestInt(-50) + singletonTestInt(47) + singletonTestWord(price) + singletonTestInt(53) + singletonTestInt(0) + singletonTestInt(3007),
 	}
 	otherPool := swap
-	otherPool.Index, otherPool.Data = "0x3", "0x"
+	otherPool.Index, otherPool.Data = "0x4", "0x"
 	otherPool.Topics = []string{v4HistorySwapTopic, block.Hash, swap.Topics[2]}
 	position := Log{
-		Address: v.Manager, TxIndex: "0x0", Index: "0x4",
+		Address: v.Manager, TxIndex: "0x0", Index: "0x5",
 		Topics: []string{v4HistoryModifyLiquidityTopic, v.PoolID, abiAddress(pool.Token0)},
 		Data:   "0x" + singletonTestInt(-60) + singletonTestInt(120) + singletonTestInt(-3) + block.Hash[2:],
 	}
-	receipts := []Receipt{{TxHash: block.Hash, Logs: []Log{initialize, swap, otherPool, position}}}
+	mint := position
+	mint.Index = "0x2"
+	mint.Data = "0x" + singletonTestInt(-60) + singletonTestInt(120) + singletonTestInt(53) + block.Hash[2:]
+	receipts := []Receipt{{TxHash: block.Hash, Logs: []Log{initialize, mint, swap, otherPool, position}}}
 	facts, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, version)
-	if err != nil || len(facts.Swaps) != 1 || len(facts.Liquidity) != 2 {
+	if err != nil || len(facts.Swaps) != 1 || len(facts.Liquidity) != 3 {
 		t.Fatal(facts, err)
 	}
 	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{facts}}
@@ -52,13 +56,27 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 		facts.Liquidity[0].Initialization == nil || facts.Liquidity[0].Initialization.Liquidity != "0" {
 		t.Fatal(facts)
 	}
-	change := facts.Liquidity[1]
+	change := facts.Liquidity[2]
 	if change.V4Position == nil || change.V4Position.Owner != pool.Token0 || change.V4Position.Salt != block.Hash ||
 		change.V4Position.LiquidityDelta != "-3" || change.V4Position.TickLower != -60 ||
 		change.V4Position.TickUpper != 120 || change.Amount0 != "" || change.Amount1 != "" {
 		t.Fatal(change)
 	}
-	legacyVersion := strings.TrimSuffix(version, domain.V4HistoryDecoderSuffix)
+	adapter := Adapter{Chain: chain}
+	pools := []domain.Pool{{
+		PoolID: pool.ID, Protocol: pool.Protocol,
+		SingletonCL: &domain.SingletonCLState{
+			Core: domain.ConcentratedState{SqrtPriceX96: domain.Amount(price.String()), Tick: 0, Liquidity: "50"},
+		},
+	}}
+	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err != nil {
+		t.Fatal(err)
+	}
+	pools[0].SingletonCL.Core.Liquidity = "51"
+	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err == nil ||
+		err.Error() != "SINGLETON_SNAPSHOT_RECEIPT_MISMATCH" {
+		t.Fatal(err)
+	}
 	previousVersion := legacyVersion + domain.LegacyV4HistoryDecoderSuffix
 	previous, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, previousVersion)
 	if err != nil || len(previous.Swaps) != 1 || len(previous.Liquidity) != 1 {

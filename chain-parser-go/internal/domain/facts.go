@@ -44,8 +44,10 @@ const CLInitializationDecoderSuffix = "+cl-initialize/1"
 const LegacyV4HistoryDecoderSuffix = "+uniswap-v4-history/1"
 const V4HistoryDecoderSuffix = "+uniswap-v4-history/2"
 const InfinityCLHistoryDecoderSuffix = "+infinity-cl-history/1"
+const SingletonHistoryTransitionsSuffix = "+singleton-transitions/1"
 
 func SplitSingletonHistoryDecoder(version string) (string, uint8, bool) {
+	version = strings.TrimSuffix(version, SingletonHistoryTransitionsSuffix)
 	version, infinity := strings.CutSuffix(version, InfinityCLHistoryDecoderSuffix)
 	if base, ok := strings.CutSuffix(version, V4HistoryDecoderSuffix); ok {
 		return base, 2, infinity
@@ -261,6 +263,9 @@ func ValidSingletonHistoryPoolID(id string) bool {
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
 	historyDecoder, v4, infinity := SplitSingletonHistoryDecoder(f.DecoderVersion)
 	singleton := v4 != 0 || infinity
+	if strings.HasSuffix(f.DecoderVersion, SingletonHistoryTransitionsSuffix) && (!singleton || v4 == 1) {
+		return errors.New("FACT_SCHEMA_OR_LIMIT")
+	}
 	if singleton && kind != "BLOCK_COMMIT" {
 		return errors.New("FACT_KIND")
 	}

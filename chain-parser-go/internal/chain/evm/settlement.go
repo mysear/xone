@@ -114,6 +114,9 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if err = verifyLFJActiveBin(ctx, logs, pools); err != nil {
 		return empty, nil, nil, err
 	}
+	if err = a.verifySingletonSnapshots(ctx, blocks, receiptGroups, pools); err != nil {
+		return empty, nil, nil, err
+	}
 	if err = a.RecheckQualifiedBlock(ctx, stateBlock); err != nil {
 		return empty, nil, nil, err
 	}

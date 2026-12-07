@@ -131,6 +131,9 @@ func HistorySwapDecoderVersion(chain config.Chain) string {
 		if infinity {
 			version += domain.InfinityCLHistoryDecoderSuffix
 		}
+		if v4 || infinity {
+			version += domain.SingletonHistoryTransitionsSuffix
+		}
 	}
 	return version
 }
@@ -397,6 +400,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
+	verifySingleton := strings.HasSuffix(version, domain.SingletonHistoryTransitionsSuffix)
 	version, v4, infinity := domain.SplitSingletonHistoryDecoder(version)
 	version, clSwap, clInit := domain.SplitConcentratedStateDecoder(version)
 	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityDecoderSuffix)
@@ -431,6 +435,9 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 		sort.Slice(facts.Liquidity, func(i, j int) bool {
 			return facts.Liquidity[i].LogIndex < facts.Liquidity[j].LogIndex
 		})
+	}
+	if err == nil && verifySingleton {
+		_, err = replaySingletonFacts(ctx, []domain.FactBlock{facts})
 	}
 	return facts, err
 }

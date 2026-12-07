@@ -14,11 +14,13 @@ func TestInfinityCLHistoryParametersAndDirectionalFee(t *testing.T) {
 	v := pool.SingletonCL
 	chain := config.Chain{Key: "evm:56", Genesis: "0x" + strings.Repeat("01", 32), BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{pool}}
 	version := HistorySwapDecoderVersion(chain)
-	if !strings.HasSuffix(version, domain.InfinityCLHistoryDecoderSuffix) {
+	_, v4, infinity := domain.SplitSingletonHistoryDecoder(version)
+	if v4 != 0 || !infinity || !strings.HasSuffix(version, domain.SingletonHistoryTransitionsSuffix) {
 		t.Fatal(version)
 	}
 	block := domain.BlockRef{ChainKey: chain.Key, Number: 1, Hash: "0x" + strings.Repeat("02", 32), ParentHash: chain.Genesis, TimestampMS: 1}
 	price, _ := domain.SqrtRatioAtTick(0)
+	nextPrice, _ := domain.SqrtRatioAtTick(60)
 	abiAddress := func(address string) string { return "0x" + strings.Repeat("0", 24) + address[2:] }
 	logs := []Log{
 		{
@@ -36,10 +38,20 @@ func TestInfinityCLHistoryParametersAndDirectionalFee(t *testing.T) {
 			Topics: []string{infinityCLHistorySwapTopic, v.PoolID, abiAddress(pool.Token0)},
 			Data:   "0x" + singletonTestInt(42) + singletonTestInt(-45) + singletonTestWord(price) + singletonTestInt(53) + singletonTestInt(0) + singletonTestInt(4496) + singletonTestInt(1500),
 		},
+		{
+			Address: v.Manager, TxIndex: "0x0", Index: "0x4",
+			Topics: []string{v4HistoryModifyLiquidityTopic, v.PoolID, abiAddress(pool.Token1)},
+			Data:   "0x" + singletonTestInt(60) + singletonTestInt(120) + singletonTestInt(80) + block.Hash[2:],
+		},
+		{
+			Address: v.Manager, TxIndex: "0x0", Index: "0x5",
+			Topics: []string{infinityCLHistorySwapTopic, v.PoolID, abiAddress(pool.Token0)},
+			Data:   "0x" + singletonTestInt(42) + singletonTestInt(-45) + singletonTestWord(nextPrice) + singletonTestInt(80) + singletonTestInt(60) + singletonTestInt(4496) + singletonTestInt(1500),
+		},
 	}
 	receipts := []Receipt{{TxHash: block.Hash, Logs: logs}}
 	facts, err := decodeBlockFacts(context.Background(), block, receipts, chain.Pools, version)
-	if err != nil || len(facts.Swaps) != 1 || len(facts.Liquidity) != 2 {
+	if err != nil || len(facts.Swaps) != 2 || len(facts.Liquidity) != 3 {
 		t.Fatal(facts, err)
 	}
 	batch := domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{facts}}
@@ -56,5 +68,16 @@ func TestInfinityCLHistoryParametersAndDirectionalFee(t *testing.T) {
 	logs[2].Data = logs[2].Data[:len(logs[2].Data)-64] + singletonTestInt(1501)
 	if _, err = decodeBlockFacts(context.Background(), block, receipts, chain.Pools, version); err == nil {
 		t.Fatal("accepted an incorrect protocol fee")
+	}
+	logs[2].Data = logs[2].Data[:len(logs[2].Data)-64] + singletonTestInt(1500)
+	original := logs[4].Data
+	logs[4].Data = original[:2+3*64] + singletonTestInt(79) + original[2+4*64:]
+	if _, err = decodeBlockFacts(context.Background(), block, receipts, chain.Pools, version); err == nil ||
+		err.Error() != "SINGLETON_SWAP_ACTIVE_LIQUIDITY" {
+		t.Fatal(err)
+	}
+	previous := strings.TrimSuffix(version, domain.SingletonHistoryTransitionsSuffix)
+	if _, err = decodeBlockFacts(context.Background(), block, receipts, chain.Pools, previous); err != nil {
+		t.Fatal(err)
 	}
 }
