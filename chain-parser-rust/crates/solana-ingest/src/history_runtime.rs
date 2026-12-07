@@ -3844,9 +3844,25 @@ impl HistoryRuntime {
             archived_blocks.push(produced);
             pages.push(restored);
         }
+        let mut archived_parent_expectations = BTreeMap::new();
+        for (&slot, anchor) in &anchors {
+            if let Some(parent) = anchor.parent.filter(|&parent| parent < slot) {
+                if archived_parent_expectations
+                    .insert(parent, &anchor.parent_hash)
+                    .is_some_and(|hash| hash != &anchor.parent_hash)
+                {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+            }
+        }
         let mut page_height_spans = Vec::with_capacity(pages.len());
         for (page, blocks) in pages.iter().zip(archived_blocks) {
             let manifest = &page.receipt.manifest;
+            for (slot, expected) in archived_parent_expectations.range(manifest.from..=manifest.to) {
+                if !blocks.get(slot).is_some_and(|(_, hash, _, _)| hash == *expected) {
+                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                }
+            }
             let (left, _) = page.left.successor.as_ref().expect("checked boundary");
             let (right, _) = page.right.successor.as_ref().expect("checked boundary");
             let mut previous = (*left, 0);
