@@ -4,6 +4,7 @@ use xone_domain::{err, facts::FactBatch, Pool, Result};
 /// Reconcile position changes against the parent when no swap changed the
 /// pool's price or tick. A settlement batch may cover several executed blocks.
 pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Result<()> {
+    facts.validate_singleton_parent_transition(parent, child)?;
     facts.validate_swap_crossings(parent)?;
     facts.validate_tick_transition(parent, child)?;
     let positions = || {

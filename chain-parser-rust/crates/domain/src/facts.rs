@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod singleton;
-use self::singleton::{validate_singleton_event, validate_singleton_swap, validate_singleton_transitions};
+use self::singleton::{
+    singleton_pool_states, validate_singleton_event, validate_singleton_swap,
+    validate_singleton_transitions,
+};
 
 fn covers_position_tick(state: &crate::v3::V3State, tick: i32) -> bool {
     if state.tick_spacing <= 0 || tick % state.tick_spacing != 0 {
@@ -164,6 +167,17 @@ pub struct FactBatch {
     pub reverted_blocks: Vec<BlockRef>,
 }
 const SINGLETON_JOURNAL: &str = "+singleton-journal/1";
+const FULL_SINGLETON_JOURNAL: &str = "+singleton-journal/2";
+
+fn split_singleton_journal(version: &str) -> (&str, u8) {
+    if let Some(base) = version.strip_suffix(FULL_SINGLETON_JOURNAL) {
+        return (base, 2);
+    }
+    if let Some(base) = version.strip_suffix(SINGLETON_JOURNAL) {
+        return (base, 1);
+    }
+    (version, 0)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -223,9 +237,23 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
         && b.timestamp_ms > 0
 }
 impl FactBatch {
+    pub fn validate_singleton_parent_transition(&self, parent: &[Pool], child: &[Pool]) -> Result<()> {
+        let (_, revision) = split_singleton_journal(&self.decoder_version);
+        if revision == 0 {
+            return Ok(());
+        }
+        let snapshots = singleton_pool_states(child, None);
+        let mut parents = singleton_pool_states(parent, None);
+        parents.retain(|id, _| snapshots.contains_key(id));
+        if parents.is_empty() {
+            return Ok(());
+        }
+        validate_singleton_transitions(&self.blocks, &snapshots, &parents, revision >= 2)
+    }
+
     pub fn is_avalanche_settlement(&self) -> bool {
         let version = self.decoder_version.as_str();
-        let version = version.strip_suffix(SINGLETON_JOURNAL).unwrap_or(version);
+        let (version, _) = split_singleton_journal(version);
         let version = version.strip_suffix("+cl-initialize/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-swap-state/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);
@@ -241,9 +269,7 @@ impl FactBatch {
     }
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
-        let version = self.decoder_version.as_str();
-        let singleton = version.strip_suffix(SINGLETON_JOURNAL);
-        let version = singleton.unwrap_or(version);
+        let (version, singleton_revision) = split_singleton_journal(&self.decoder_version);
         let cl_init = version.strip_suffix("+cl-initialize/1");
         let version = cl_init.unwrap_or(version);
         let cl_swap = version.strip_suffix("+cl-swap-state/1");
@@ -365,18 +391,15 @@ impl FactBatch {
         {
             return Err(err("FACT_POOL_SCOPE"));
         }
-        let singleton_pools: BTreeMap<_, _> = pools.iter().filter_map(|pool| {
-            if singleton.is_some() && pool.chain_key == tip.chain_key
-                && matches!(pool.protocol.as_str(), "uniswap-v4" | "pancake-infinity-cl")
-            {
-                pool.singleton_cl.as_ref().map(|state| (pool.pool_id.as_str(), state))
-            } else {
-                None
+        let singleton_pools = if singleton_revision != 0 {
+            let states = singleton_pool_states(pools, Some(&tip.chain_key));
+            if states.is_empty() {
+                return Err(err("FACT_POOL_SCOPE"));
             }
-        }).collect();
-        if singleton.is_some() && singleton_pools.is_empty() {
-            return Err(err("FACT_POOL_SCOPE"));
-        }
+            states
+        } else {
+            BTreeMap::new()
+        };
         let mut seen = BTreeSet::new();
         for (i, b) in self.blocks.iter().enumerate() {
             if !valid_block(&b.block, &tip.chain_key) {
@@ -630,7 +653,7 @@ impl FactBatch {
             }
         }
         if !singleton_pools.is_empty() {
-            validate_singleton_transitions(&self.blocks, &singleton_pools)?;
+            validate_singleton_transitions(&self.blocks, &singleton_pools, &BTreeMap::new(), false)?;
         }
         if cl_swap.is_some() || cl_init.is_some() {
             self.validate_concentrated_swap_snapshots(pools)?;

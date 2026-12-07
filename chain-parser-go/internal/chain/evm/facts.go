@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
 	"xone/chain-parser-go/internal/config"
@@ -321,19 +322,15 @@ func baseSwapJournalDecoder(chain config.Chain, pools []domain.Pool) string {
 
 func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
 	version := SwapJournalDecoder(chain, pools)
+	fullSingleton := chain.BlockIntegrity == ChainNativeCommitmentsV2 && slices.ContainsFunc(pools, domain.SingletonFactPool)
 	base, _ := domain.SplitTridentSwapDecoder(version)
 	completeV2 := false
 	switch base {
 	case "":
-		for _, pool := range pools {
-			if chain.BlockIntegrity == ChainNativeCommitmentsV2 && domain.SingletonFactPool(pool) {
-				version = domain.LegacyV2SwapDecoder
-				break
-			}
-		}
-		if version == "" {
+		if !fullSingleton {
 			return nil
 		}
+		version = domain.LegacyV2SwapDecoder
 	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
 		completeV2 = true
 	}
@@ -361,11 +358,11 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 			}
 		}
 	}
-	version = projectLiquidityDecoders(version, blocks)
+	version = projectLiquidityDecoders(version, blocks, fullSingleton)
 	return &domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: blocks, RevertedBlocks: reverted}
 }
 
-func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string {
+func projectLiquidityDecoders(version string, blocks []domain.FactBlock, fullSingleton bool) string {
 	base, trident := domain.SplitTridentSwapDecoder(version)
 	var pairLiquidity, clLiquidity, clSwap, clInit, singleton bool
 	for _, block := range blocks {
@@ -405,7 +402,9 @@ func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string 
 	if clInit {
 		version += domain.CLInitializationDecoderSuffix
 	}
-	if singleton {
+	if fullSingleton {
+		version += domain.FullSingletonJournalDecoderSuffix
+	} else if singleton {
 		version += domain.SingletonJournalDecoderSuffix
 	}
 	return version

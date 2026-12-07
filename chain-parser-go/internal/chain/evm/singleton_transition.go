@@ -25,8 +25,11 @@ func (a *Adapter) verifySingletonSnapshots(ctx context.Context, blocks []domain.
 		return nil
 	}
 	covered := slices.DeleteFunc(slices.Clone(a.Chain.Pools), func(pool config.PoolConfig) bool {
-		return scope[pool.ID] == nil
+		return scope[pool.ID] == nil || !singletonHistoryPool(pool)
 	})
+	if len(covered) != len(scope) {
+		return errors.New("SINGLETON_RECEIPT_SCOPE")
+	}
 	window := make([]domain.FactBlock, len(blocks))
 	for i, block := range blocks {
 		window[i].Block = block.Block

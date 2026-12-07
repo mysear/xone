@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- `+singleton-journal/2` 在无单例池事件时也声明已验证的池范围。Go 正常提交和重组替换从实际父快照复算仓位及父位图覆盖的跨 tick 活跃流动性。Rust 报价副本在顺序提交时执行同样的父快照校验。新旧快照共覆盖的仓位边界须与事件一致，无事件的池仍核对价格、tick 和活跃流动性。旧版日志继续按已有事件范围读取。 [Go 复算](chain-parser-go/internal/domain/singleton_transition.go) · [Rust 复算](dex-router/crates/domain/src/facts/singleton.rs)
+
 - 原生 EVM 在线提交和重组替换现在通过 `+singleton-journal/1` 保留无 hook 静态费单例池的初始化、仓位与成交事实。共享 Protobuf 保留完整仓位 salt、带符号流动性增量和 Infinity CL 两项费用。Go 写入端和 Rust 读取端分别核对事件顺序、池身份和快照终态。 [Go 日志](chain-parser-go/internal/journal/facts_wire.go) · [Rust 校验](dex-router/crates/domain/src/facts/singleton.rs)
 
 - 原生 EVM 单例池在初始化落于已验证收据窗口时，从零复算报价快照覆盖范围内每个 tick 的 gross 与 net liquidity。收据没有解释的快照 tick 或边界金额不一致会阻止快照发布。 [收据复算](chain-parser-go/internal/chain/evm/singleton_transition.go)

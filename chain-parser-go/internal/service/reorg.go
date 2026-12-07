@@ -259,7 +259,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	}
 	facts := evm.SwapJournalFacts(selected, next.Pools, factBlocks, reverted)
 	if settlement != nil {
-		facts = evm.SettlementFactBatch(settlementDecoder, factBlocks, reverted)
+		facts = evm.SettlementFactBatch(settlementDecoder, factBlocks, reverted, next.Pools)
 	}
 	unit := journal.Unit{Kind: "REORG_COMMIT", Snapshot: next, NormalizedFacts: facts}
 	if s.session(ch.Key) != nil {

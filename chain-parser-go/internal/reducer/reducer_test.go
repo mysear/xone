@@ -46,12 +46,67 @@ func TestPositionBoundaryMismatchRejectsCommitEvenAfterSwap(t *testing.T) {
 			TickLower: 60, TickUpper: 120, Liquidity: "3",
 		}}},
 	}}
-	if err := validateLiquidityTransition(parent, child, blocks); err != nil {
+	if err := validateLiquidityTransition(parent, child, blocks, ""); err != nil {
 		t.Fatal(err)
 	}
 	next.Ticks[1].LiquidityNet = "-12"
-	if err := validateLiquidityTransition(parent, child, blocks); err == nil || err.Error() != "V3_PARENT_TICK_LIQUIDITY_MISMATCH" {
+	if err := validateLiquidityTransition(parent, child, blocks, ""); err == nil || err.Error() != "V3_PARENT_TICK_LIQUIDITY_MISMATCH" {
 		t.Fatal("stale tick liquidity survived a swap", err)
+	}
+}
+
+func TestSingletonParentReplayChecksFirstCrossingAndQuietBlocks(t *testing.T) {
+	startPrice, _ := domain.SqrtRatioAtTick(0)
+	endPrice, _ := domain.SqrtRatioAtTick(60)
+	parentCore := domain.ConcentratedState{
+		SqrtPriceX96: domain.Amount(startPrice.String()), Liquidity: "100", TickSpacing: 60,
+		TickWords: []domain.V3BitmapWord{{WordPos: -1}, {WordPos: 0}},
+		Ticks: []domain.V3Tick{
+			{Tick: -60, LiquidityGross: "100", LiquidityNet: "100"},
+			{Tick: 60, LiquidityGross: "140", LiquidityNet: "-60"},
+			{Tick: 120, LiquidityGross: "40", LiquidityNet: "-40"},
+		},
+	}
+	childCore := parentCore
+	childCore.SqrtPriceX96, childCore.Tick, childCore.Liquidity = domain.Amount(endPrice.String()), 60, "60"
+	childCore.Ticks = append([]domain.V3Tick(nil), parentCore.Ticks...)
+	childCore.Ticks[1] = domain.V3Tick{Tick: 60, LiquidityGross: "160", LiquidityNet: "-40"}
+	childCore.Ticks[2] = domain.V3Tick{Tick: 120, LiquidityGross: "60", LiquidityNet: "-60"}
+	poolID := "0x0101010101010101010101010101010101010101/0x0202020202020202020202020202020202020202020202020202020202020202"
+	asSnapshot := func(core domain.ConcentratedState) domain.Snapshot {
+		return domain.Snapshot{Pools: []domain.Pool{{
+			PoolID: poolID, Protocol: "uniswap-v4", SingletonCL: &domain.SingletonCLState{Core: core},
+		}}}
+	}
+	parent, child := asSnapshot(parentCore), asSnapshot(childCore)
+	swap := &domain.ConcentratedSwapState{SqrtPriceX96: childCore.SqrtPriceX96, Tick: childCore.Tick, Liquidity: "60"}
+	blocks := []domain.FactBlock{{
+		Liquidity: []domain.LiquidityFact{{PoolID: poolID, LogIndex: 1, V4Position: &domain.SingletonPositionChange{
+			TickLower: 60, TickUpper: 120, LiquidityDelta: "20",
+		}}},
+		Swaps: []domain.SwapFact{{PoolID: poolID, LogIndex: 2, Concentrated: swap,
+			Amount0In: "0", Amount1In: "50", Amount0Out: "47", Amount1Out: "0"}},
+	}}
+	decoder := domain.LegacyV2SwapDecoder + domain.FullSingletonJournalDecoderSuffix
+	if err := validateLiquidityTransition(parent, child, blocks, decoder); err != nil {
+		t.Fatal(err)
+	}
+	swap.Liquidity, child.Pools[0].SingletonCL.Core.Liquidity = "59", "59"
+	if err := validateLiquidityTransition(parent, child, blocks, decoder); err == nil ||
+		err.Error() != "SINGLETON_SWAP_CROSSING_LIQUIDITY_MISMATCH" {
+		t.Fatal(err)
+	}
+
+	quiet := asSnapshot(parentCore)
+	quiet.Pools[0].SingletonCL.Core.Ticks = append([]domain.V3Tick(nil), parentCore.Ticks...)
+	quiet.Pools[0].SingletonCL.Core.Ticks[1].LiquidityGross = "142"
+	if err := validateLiquidityTransition(parent, quiet, []domain.FactBlock{{}}, decoder); err == nil ||
+		err.Error() != "SINGLETON_SNAPSHOT_TICK_MISMATCH" {
+		t.Fatal(err)
+	}
+	legacy := domain.LegacyV2SwapDecoder + domain.SingletonJournalDecoderSuffix
+	if err := validateLiquidityTransition(parent, quiet, []domain.FactBlock{{}}, legacy); err != nil {
+		t.Fatal(err)
 	}
 }
 func TestSwapCrossingsUseLogOrderAcrossBlocks(t *testing.T) {

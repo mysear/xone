@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 
 	"xone/chain-parser-go/internal/domain"
 )
@@ -113,7 +114,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if err = a.verifySingletonSnapshots(ctx, blocks, receiptGroups, pools, true); err != nil {
 		return empty, nil, nil, err
 	}
-	facts := SettlementFactBatch(version, blocks, []domain.BlockRef{})
+	facts := SettlementFactBatch(version, blocks, []domain.BlockRef{}, pools)
 	if err = facts.Validate("BLOCK_COMMIT", tip); err != nil {
 		return empty, nil, nil, err
 	}
@@ -123,9 +124,9 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	return tip, pools, facts, nil
 }
 
-func SettlementFactBatch(version string, blocks []domain.FactBlock, reverted []domain.BlockRef) *domain.FactBatch {
+func SettlementFactBatch(version string, blocks []domain.FactBlock, reverted []domain.BlockRef, pools []domain.Pool) *domain.FactBatch {
 	return &domain.FactBatch{
-		SchemaVersion: 1, DecoderVersion: projectLiquidityDecoders(version, blocks),
+		SchemaVersion: 1, DecoderVersion: projectLiquidityDecoders(version, blocks, slices.ContainsFunc(pools, domain.SingletonFactPool)),
 		Blocks: blocks, RevertedBlocks: reverted,
 	}
 }

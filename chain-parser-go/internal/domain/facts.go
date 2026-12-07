@@ -33,7 +33,7 @@ func IsAvalancheSettlementDecoder(version string) bool {
 }
 
 func SettlementDecoderBase(version string) string {
-	version, _ = strings.CutSuffix(version, SingletonJournalDecoderSuffix)
+	version, _ = SplitSingletonJournalDecoder(version)
 	version, _, _ = SplitSingletonHistoryDecoder(version)
 	version, _, _ = SplitConcentratedStateDecoder(version)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
@@ -47,6 +47,17 @@ const V4HistoryDecoderSuffix = "+uniswap-v4-history/2"
 const InfinityCLHistoryDecoderSuffix = "+infinity-cl-history/1"
 const SingletonHistoryTransitionsSuffix = "+singleton-transitions/1"
 const SingletonJournalDecoderSuffix = "+singleton-journal/1"
+const FullSingletonJournalDecoderSuffix = "+singleton-journal/2"
+
+func SplitSingletonJournalDecoder(version string) (string, uint8) {
+	if base, ok := strings.CutSuffix(version, FullSingletonJournalDecoderSuffix); ok {
+		return base, 2
+	}
+	if base, ok := strings.CutSuffix(version, SingletonJournalDecoderSuffix); ok {
+		return base, 1
+	}
+	return version, 0
+}
 
 func SplitSingletonHistoryDecoder(version string) (string, uint8, bool) {
 	version = strings.TrimSuffix(version, SingletonHistoryTransitionsSuffix)
@@ -267,7 +278,8 @@ func SingletonFactPool(pool Pool) bool {
 }
 
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	decoderVersion, onlineSingleton := strings.CutSuffix(f.DecoderVersion, SingletonJournalDecoderSuffix)
+	decoderVersion, journalSingleton := SplitSingletonJournalDecoder(f.DecoderVersion)
+	onlineSingleton := journalSingleton != 0
 	historyDecoder, v4, infinity := SplitSingletonHistoryDecoder(decoderVersion)
 	singleton := v4 != 0 || infinity
 	if onlineSingleton && (singleton || decoderVersion != historyDecoder) {

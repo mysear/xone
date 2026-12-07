@@ -533,7 +533,7 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 			return errors.New("NON_CONTIGUOUS_BLOCK")
 		}
 		if facts := u.NormalizedFacts; facts != nil {
-			if e := validateLiquidityTransition(*s.current, u.Snapshot, facts.Blocks); e != nil {
+			if e := validateLiquidityTransition(*s.current, u.Snapshot, facts.Blocks, facts.DecoderVersion); e != nil {
 				return e
 			}
 		}
@@ -589,7 +589,7 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 				}
 				facts := u.NormalizedFacts.Blocks
 				for i, span := range spans {
-					if err = validateLiquidityTransition(branch[i], branch[i+1], facts[:len(span)]); err != nil {
+					if err = validateLiquidityTransition(branch[i], branch[i+1], facts[:len(span)], u.NormalizedFacts.DecoderVersion); err != nil {
 						return err
 					}
 					facts = facts[len(span):]
@@ -602,7 +602,7 @@ func (s *Store) prepareOwner(u journal.Unit, scope *preparedScope, records *owne
 					if block.Block != branch[i+1].Reference.Block {
 						return errors.New("REORG_STAGE_FACTS_CONFLICT")
 					}
-					if err = validateLiquidityTransition(branch[i], branch[i+1], facts.Blocks[i:i+1]); err != nil {
+					if err = validateLiquidityTransition(branch[i], branch[i+1], facts.Blocks[i:i+1], facts.DecoderVersion); err != nil {
 						return err
 					}
 				}

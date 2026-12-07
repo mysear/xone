@@ -279,7 +279,8 @@ func (u Unit) ValidateFacts() error {
 	if u.NormalizedFacts == nil {
 		return nil
 	}
-	decoder, singleton := strings.CutSuffix(u.NormalizedFacts.DecoderVersion, domain.SingletonJournalDecoderSuffix)
+	decoder, singletonVersion := domain.SplitSingletonJournalDecoder(u.NormalizedFacts.DecoderVersion)
+	singleton := singletonVersion != 0
 	if _, v4, infinity := domain.SplitSingletonHistoryDecoder(decoder); v4 != 0 || infinity {
 		return errors.New("FACT_POOL_SCOPE")
 	}

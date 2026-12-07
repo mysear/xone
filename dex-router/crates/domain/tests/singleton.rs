@@ -1,4 +1,9 @@
-use xone_domain::{facts::FactBatch, singleton::SingletonCLState, Pool, Snapshot};
+use xone_domain::{
+    facts::{ConcentratedSwapState, FactBatch, FactBlock, SwapFact},
+    singleton::SingletonCLState,
+    v3::{sqrt_ratio_at_tick, V3BitmapWord, V3Tick},
+    Amount, Pool, Snapshot,
+};
 fn pools() -> Vec<Pool> {
     let f: serde_json::Value =
         serde_json::from_str(include_str!("../../../test/contracts/singleton-state.json")).unwrap();
@@ -87,4 +92,97 @@ fn singleton_replacement_facts_bind_position_delta_to_snapshot() {
         decoded.validate("REORG_COMMIT", &snapshot).unwrap_err().0,
         "SINGLETON_SNAPSHOT_RECEIPT_MISMATCH"
     );
+}
+
+#[test]
+fn singleton_parent_scope_checks_first_swap_and_quiet_ticks() {
+    let prior_price = Amount(sqrt_ratio_at_tick(0).unwrap());
+    let next_price = Amount(sqrt_ratio_at_tick(60).unwrap());
+    let mut parent = pools().remove(0);
+    let prior = &mut parent.singleton_cl.as_mut().unwrap().core;
+    prior.sqrt_price_x96 = prior_price;
+    prior.tick = 0;
+    prior.liquidity = "100".parse().unwrap();
+    prior.tick_words = vec![V3BitmapWord {
+        word_pos: 0,
+        bitmap: "3".parse().unwrap(),
+    }];
+    prior.ticks = vec![
+        V3Tick {
+            tick: 0,
+            liquidity_gross: "100".parse().unwrap(),
+            liquidity_net: "100".into(),
+        },
+        V3Tick {
+            tick: 60,
+            liquidity_gross: "100".parse().unwrap(),
+            liquidity_net: "-100".into(),
+        },
+    ];
+    let mut child = parent.clone();
+    let next = &mut child.singleton_cl.as_mut().unwrap().core;
+    next.sqrt_price_x96 = next_price.clone();
+    next.tick = 60;
+    next.liquidity = Amount::zero();
+    let swap = SwapFact {
+        infinity_fee: None,
+        lfj_bin_id: None,
+        amount_unit: String::new(),
+        event_id: String::new(),
+        tx_hash: String::new(),
+        tx_index: 0,
+        log_index: 1,
+        pool_id: child.pool_id.clone(),
+        token0: child.token0.clone(),
+        token1: child.token1.clone(),
+        amount0_in: Amount::zero(),
+        amount1_in: "1".parse().unwrap(),
+        amount0_out: "1".parse().unwrap(),
+        amount1_out: Amount::zero(),
+        concentrated: Some(ConcentratedSwapState {
+            sqrt_price_x96: next_price,
+            tick: 60,
+            liquidity: Amount::zero(),
+        }),
+    };
+    let baseline: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let mut batch = FactBatch {
+        schema_version: 1,
+        decoder_version: "uniswap-v2/1+singleton-journal/2".into(),
+        blocks: vec![FactBlock {
+            block: baseline.reference.block,
+            swaps: vec![swap],
+            liquidity: vec![],
+        }],
+        reverted_blocks: vec![],
+    };
+    let verify = |batch: &FactBatch, child: &Pool| {
+        batch.validate_singleton_parent_transition(
+            std::slice::from_ref(&parent),
+            std::slice::from_ref(child),
+        )
+    };
+    verify(&batch, &child).unwrap();
+    let changed: Amount = "1".parse().unwrap();
+    batch.blocks[0].swaps[0]
+        .concentrated
+        .as_mut()
+        .unwrap()
+        .liquidity = changed.clone();
+    child.singleton_cl.as_mut().unwrap().core.liquidity = changed;
+    assert_eq!(
+        verify(&batch, &child).unwrap_err().0,
+        "SINGLETON_SWAP_CROSSING_LIQUIDITY_MISMATCH"
+    );
+
+    batch.blocks[0].swaps.clear();
+    let mut quiet = parent.clone();
+    quiet.singleton_cl.as_mut().unwrap().core.ticks[1].liquidity_gross = "101".parse().unwrap();
+    assert_eq!(
+        verify(&batch, &quiet).unwrap_err().0,
+        "SINGLETON_SNAPSHOT_TICK_MISMATCH"
+    );
+    batch.decoder_version = "uniswap-v2/1+singleton-journal/1".into();
+    verify(&batch, &quiet).unwrap();
 }

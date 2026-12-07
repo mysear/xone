@@ -84,12 +84,16 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 		t.Fatal(err)
 	}
 	onlineBatch := SwapJournalFacts(chain, pools, online, nil)
-	if onlineBatch == nil || !strings.HasSuffix(onlineBatch.DecoderVersion, domain.SingletonJournalDecoderSuffix) ||
+	if onlineBatch == nil || !strings.HasSuffix(onlineBatch.DecoderVersion, domain.FullSingletonJournalDecoderSuffix) ||
 		len(onlineBatch.Blocks[0].Swaps) != 1 || len(onlineBatch.Blocks[0].Liquidity) != 3 {
 		t.Fatalf("incomplete online projection: %+v", onlineBatch)
 	}
 	if err = onlineBatch.Validate("BLOCK_COMMIT", block); err != nil {
 		t.Fatal(err)
+	}
+	quiet := SwapJournalFacts(chain, pools, []domain.FactBlock{{Block: block}}, nil)
+	if quiet == nil || !strings.HasSuffix(quiet.DecoderVersion, domain.FullSingletonJournalDecoderSuffix) {
+		t.Fatalf("quiet block lost online scope: %+v", quiet)
 	}
 	pools[0].SingletonCL.Core.Ticks[1].LiquidityNet = "-49"
 	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools, false); err == nil ||

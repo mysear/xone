@@ -2,9 +2,14 @@ use super::{
     apply_position_tick, raw_hash, ConcentratedSwapState, FactBlock, LiquidityFact,
     SingletonPositionChange, SwapFact,
 };
-use crate::{err, singleton::SingletonCLState, Amount, Result};
+use crate::{
+    err,
+    singleton::{ConcentratedState, SingletonCLState},
+    v3::{parse_liquidity_net, V3Tick},
+    Amount, Pool, Result,
+};
 use num_bigint::BigInt;
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 pub(super) fn validate_singleton_swap(
     swap: &SwapFact,
@@ -116,8 +121,15 @@ enum Event<'a> {
 pub(super) fn validate_singleton_transitions(
     blocks: &[FactBlock],
     pools: &BTreeMap<&str, &SingletonCLState>,
+    parents: &BTreeMap<&str, &SingletonCLState>,
+    complete: bool,
 ) -> Result<()> {
     let mut streams = BTreeMap::<_, Vec<_>>::new();
+    if complete {
+        for id in parents.keys() {
+            streams.insert(*id, Vec::new());
+        }
+    }
     for block in blocks {
         let mut events = Vec::new();
         for swap in &block.swaps {
@@ -146,9 +158,27 @@ pub(super) fn validate_singleton_transitions(
         }
     }
     for (id, stream) in streams {
-        replay(&stream, pools[id])?;
+        replay(&stream, parents.get(id).copied(), pools[id])?;
     }
     Ok(())
+}
+
+pub(super) fn singleton_pool_states<'a>(
+    pools: &'a [Pool],
+    chain: Option<&str>,
+) -> BTreeMap<&'a str, &'a SingletonCLState> {
+    pools
+        .iter()
+        .filter(|pool| {
+            chain.is_none_or(|chain| chain == pool.chain_key)
+                && matches!(pool.protocol.as_str(), "uniswap-v4" | "pancake-infinity-cl")
+        })
+        .filter_map(|pool| {
+            pool.singleton_cl
+                .as_ref()
+                .map(|state| (pool.pool_id.as_str(), state))
+        })
+        .collect()
 }
 
 // Compressed tick indices keep the cost of each swap independent of the
@@ -159,8 +189,11 @@ struct TickDeltas {
 }
 
 impl TickDeltas {
-    fn new(stream: &[Event<'_>]) -> Self {
+    fn new(stream: &[Event<'_>], prior: Option<&ConcentratedState>) -> Result<Self> {
         let mut ticks = Vec::new();
+        if let Some(prior) = prior {
+            ticks.extend(prior.ticks.iter().map(|row| row.tick));
+        }
         for event in stream {
             if let Event::Position(position) = event {
                 ticks.extend([position.tick_lower, position.tick_upper]);
@@ -168,10 +201,19 @@ impl TickDeltas {
         }
         ticks.sort_unstable();
         ticks.dedup();
-        Self {
+        let mut replay = Self {
             sums: vec![BigInt::default(); ticks.len() + 1],
             ticks,
+        };
+        if let Some(prior) = prior {
+            for row in &prior.ticks {
+                replay.add(
+                    row.tick,
+                    &BigInt::from(parse_liquidity_net(&row.liquidity_net)?),
+                );
+            }
         }
+        Ok(replay)
     }
 
     fn add(&mut self, tick: i32, delta: &BigInt) {
@@ -193,21 +235,69 @@ impl TickDeltas {
     }
 }
 
-fn replay(stream: &[Event<'_>], pool: &SingletonCLState) -> Result<()> {
-    let mut anchor: Option<(&ConcentratedSwapState, BigInt)> = None;
+fn crossing_covered(prior: &ConcentratedState, before: i32, after: i32) -> bool {
+    let start = before.div_euclid(prior.tick_spacing);
+    let end = after.div_euclid(prior.tick_spacing);
+    let (low, high) = (start.min(end), start.max(end));
+    low == high
+        || prior
+            .tick_words
+            .first()
+            .zip(prior.tick_words.last())
+            .is_some_and(|(first, last)| {
+                low + 1 >= first.word_pos * 256 && high < (last.word_pos + 1) * 256
+            })
+}
+
+fn covers_position_tick(core: &ConcentratedState, tick: i32) -> bool {
+    let word = (tick / core.tick_spacing).div_euclid(256);
+    core.tick_words
+        .binary_search_by_key(&word, |row| row.word_pos)
+        .is_ok()
+}
+
+fn amounts(row: &V3Tick) -> Result<(BigInt, BigInt)> {
+    Ok((
+        BigInt::from(row.liquidity_gross.0.clone()),
+        BigInt::from(parse_liquidity_net(&row.liquidity_net)?),
+    ))
+}
+
+fn replay(
+    stream: &[Event<'_>],
+    parent: Option<&SingletonCLState>,
+    pool: &SingletonCLState,
+) -> Result<()> {
+    let prior = parent.map(|parent| &parent.core);
+    let mut anchor = prior.map(|core| {
+        (
+            &core.sqrt_price_x96,
+            core.tick,
+            BigInt::from(core.liquidity.0.clone()),
+        )
+    });
     let mut ticks = None;
-    let mut positions = BTreeMap::<_, BigInt>::new();
+    let mut positions = None;
     let mut boundaries = BTreeMap::<_, (BigInt, BigInt)>::new();
     let core = &pool.core;
+    if let Some(prior) = prior {
+        if prior.tick_spacing <= 0 || prior.tick_spacing != core.tick_spacing {
+            return Err(err("SINGLETON_PARENT_TICK_SPACING"));
+        }
+        if stream.iter().any(|event| matches!(event, Event::Swap(_))) {
+            ticks = Some(TickDeltas::new(stream, Some(prior))?);
+        }
+    }
     let zero = Amount::zero();
     for (index, event) in stream.iter().enumerate() {
         match event {
             Event::Initialize(state) => {
-                if index != 0 {
+                if index != 0 || prior.is_some() {
                     return Err(err("SINGLETON_INITIALIZATION_ORDER"));
                 }
-                anchor = Some((state, BigInt::default()));
-                ticks = Some(TickDeltas::new(stream));
+                anchor = Some((&state.sqrt_price_x96, state.tick, BigInt::default()));
+                ticks = Some(TickDeltas::new(stream, None)?);
+                positions = Some(BTreeMap::<_, BigInt>::new());
             }
             Event::Swap(swap) => {
                 let state = swap
@@ -215,27 +305,37 @@ fn replay(stream: &[Event<'_>], pool: &SingletonCLState) -> Result<()> {
                     .as_ref()
                     .ok_or_else(|| err("FACT_CL_SWAP_STATE"))?;
                 let active = BigInt::from(state.liquidity.0.clone());
-                if let Some((prior, previous_liquidity)) = &anchor {
-                    if (state.sqrt_price_x96 > prior.sqrt_price_x96
+                if let Some((price, tick, previous_liquidity)) = &anchor {
+                    let direction = state
+                        .sqrt_price_x96
+                        .cmp(price)
+                        .then_with(|| state.tick.cmp(tick));
+                    if (direction == Ordering::Greater
                         && (swap.amount0_in != zero || swap.amount1_out != zero))
-                        || (state.sqrt_price_x96 < prior.sqrt_price_x96
+                        || (direction == Ordering::Less
                             && (swap.amount1_in != zero || swap.amount0_out != zero))
                     {
                         return Err(err("SINGLETON_SWAP_PRICE_DIRECTION"));
                     }
-                    if ticks.as_ref().map_or_else(
-                        || prior.tick == state.tick && previous_liquidity != &active,
-                        |ticks| ticks.active(state.tick) != active,
-                    ) {
+                    if let Some(ticks) = &ticks {
+                        if prior.is_some_and(|prior| crossing_covered(prior, *tick, state.tick)) {
+                            if ticks.active(state.tick) - ticks.active(*tick) + previous_liquidity
+                                != active
+                            {
+                                return Err(err("SINGLETON_SWAP_CROSSING_LIQUIDITY_MISMATCH"));
+                            }
+                        } else if prior.is_none() && ticks.active(state.tick) != active {
+                            return Err(err("SINGLETON_SWAP_ACTIVE_LIQUIDITY"));
+                        }
+                    } else if *tick == state.tick && previous_liquidity != &active {
                         return Err(err("SINGLETON_SWAP_ACTIVE_LIQUIDITY"));
                     }
                 }
-                anchor = Some((state, active));
+                anchor = Some((&state.sqrt_price_x96, state.tick, active));
             }
             Event::Position(position) => {
-                let delta =
-                    BigInt::from(crate::v3::parse_liquidity_net(&position.liquidity_delta)?);
-                if let Some(ticks) = &mut ticks {
+                let delta = BigInt::from(parse_liquidity_net(&position.liquidity_delta)?);
+                if let Some(positions) = &mut positions {
                     let balance = positions
                         .entry((
                             &position.owner,
@@ -248,27 +348,39 @@ fn replay(stream: &[Event<'_>], pool: &SingletonCLState) -> Result<()> {
                     if balance.sign() == num_bigint::Sign::Minus || balance.bits() > 128 {
                         return Err(err("SINGLETON_POSITION_LIQUIDITY"));
                     }
+                }
+                if let Some(ticks) = &mut ticks {
                     ticks.add(position.tick_lower, &delta);
                     ticks.add(position.tick_upper, &(-&delta));
+                }
+                if prior.is_some() || positions.is_some() {
                     for (upper, tick) in [(false, position.tick_lower), (true, position.tick_upper)]
                     {
-                        let word = (tick / core.tick_spacing).div_euclid(256);
-                        if core
-                            .tick_words
-                            .binary_search_by_key(&word, |row| row.word_pos)
-                            .is_ok()
-                            && !apply_position_tick(
-                                boundaries.entry(tick).or_default(),
-                                &delta,
-                                upper,
-                            )
+                        if !covers_position_tick(core, tick)
+                            || prior.is_some_and(|prior| !covers_position_tick(prior, tick))
                         {
+                            continue;
+                        }
+                        let liquidity = match boundaries.entry(tick) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let row = prior.and_then(|prior| {
+                                    prior
+                                        .ticks
+                                        .binary_search_by_key(&tick, |row| row.tick)
+                                        .ok()
+                                        .map(|index| &prior.ticks[index])
+                                });
+                                entry.insert(row.map(amounts).transpose()?.unwrap_or_default())
+                            }
+                        };
+                        if !apply_position_tick(liquidity, &delta, upper) {
                             return Err(err("SINGLETON_TICK_LIQUIDITY_WIDTH"));
                         }
                     }
                 }
-                if let Some((state, active)) = &mut anchor {
-                    if (position.tick_lower..position.tick_upper).contains(&state.tick) {
+                if let Some((_, tick, active)) = &mut anchor {
+                    if (position.tick_lower..position.tick_upper).contains(tick) {
                         *active += &delta;
                         if active.sign() == num_bigint::Sign::Minus || active.bits() > 128 {
                             return Err(err("SINGLETON_ACTIVE_LIQUIDITY"));
@@ -278,21 +390,33 @@ fn replay(stream: &[Event<'_>], pool: &SingletonCLState) -> Result<()> {
             }
         }
     }
-    if let Some((state, active)) = anchor {
-        if core.tick != state.tick
-            || core.sqrt_price_x96 != state.sqrt_price_x96
+    if let Some((price, tick, active)) = anchor {
+        if core.tick != tick
+            || &core.sqrt_price_x96 != price
             || active != BigInt::from(core.liquidity.0.clone())
         {
             return Err(err("SINGLETON_SNAPSHOT_RECEIPT_MISMATCH"));
         }
     }
-    if ticks.is_some() {
+    if let Some(prior) = prior {
+        if boundaries.is_empty() && prior.ticks == core.ticks {
+            return Ok(());
+        }
+        for row in &prior.ticks {
+            if covers_position_tick(core, row.tick) {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    boundaries.entry(row.tick)
+                {
+                    entry.insert(amounts(row)?);
+                }
+            }
+        }
+    }
+    if prior.is_some() || positions.is_some() {
         for row in &core.ticks {
-            let actual = (
-                BigInt::from(row.liquidity_gross.0.clone()),
-                BigInt::from(crate::v3::parse_liquidity_net(&row.liquidity_net)?),
-            );
-            if boundaries.remove(&row.tick) != Some(actual) {
+            if prior.is_none_or(|prior| covers_position_tick(prior, row.tick))
+                && boundaries.remove(&row.tick) != Some(amounts(row)?)
+            {
                 return Err(err("SINGLETON_SNAPSHOT_TICK_MISMATCH"));
             }
         }
