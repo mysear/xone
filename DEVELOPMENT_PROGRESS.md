@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Solana 新历史页提交时，同一 RocksDB 批次写入页摘要与已验证的首尾边界。重启或归档重试时先重算原始页摘要，再复用边界，省去归档前对整页的再次解码。旧页继续从原始回执提取边界。索引计入本地存储配额，与本地页在归档回执落盘时一并回收。 [页提交与归档](chain-parser-rust/crates/solana-ingest/src/history_queue.rs)
+
 - Solana 历史回补仍按槽位顺序提交。对象归档按页完成远端读回校验后即可落盘回执、回收本地页配额，剩余归档额度可接收同一轮新提交的页。首批领取受存储配额限制时，已提交部分页面的同轮回补可使用随后释放的名额，累计领取量受本轮起始窗口上限约束。主网持续追赶速率等待统一验收。 [历史调度](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
 
 - Solana 冷恢复核对每页边界、页内重叠锚点、已验证的父块及跳槽约束，并用归档出块顺序校验区块高度。核验得到的页边界高度随恢复结果持久化。 [恢复实现](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
