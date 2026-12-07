@@ -2162,7 +2162,10 @@ impl HistoryQueue {
             || s.session != c.session
             || c.session != db.scope_session
             || s.dataset != c.dataset
+            || !self.matches_registered_source(&s.dataset)
             || s.canonical_revision != c.canonical_revision
+            || !self.registration.enabled
+            || !s.enabled
             || s.revoked
             || s.paused
         {
