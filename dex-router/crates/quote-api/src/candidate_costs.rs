@@ -306,6 +306,7 @@ impl Model {
     ) -> Result<CandidateCost> {
         match failure.0.as_str() {
             "SIMULATION_TIMEOUT"
+            | "SIMULATION_DEADLINE"
             | "SBF_SIMULATION_TIMEOUT"
             | "PREPARATION_RPC_TIMEOUT"
             | "BUDGET_EXHAUSTED"
@@ -831,6 +832,7 @@ fn retryable_worker_absence(code: &str) -> bool {
         code,
         "SIMULATION_BUSY"
             | "SIMULATION_TIMEOUT"
+            | "SIMULATION_DEADLINE"
             | "SIMULATION_ATTEMPT_DEADLINE"
             | "SIMULATION_WORKER_IO"
             | "SIMULATION_WORKER_SPAWN"
@@ -1070,6 +1072,12 @@ pub(super) enum VerificationCandidate<'a> {
     GrossOrdered(&'a PreferredOrdered),
 }
 
+impl VerificationCandidate<'_> {
+    pub(super) fn is_gross_fallback(&self) -> bool {
+        matches!(self, Self::GrossFallback(_) | Self::GrossOrdered(_))
+    }
+}
+
 impl PreferredShared {
     pub(super) fn candidate_hash(&self) -> &Value {
         &self.choice["candidateHash"]
@@ -1097,6 +1105,7 @@ pub(super) struct SharedComparisonResult {
     pub(super) rejected: BTreeSet<String>,
     pub(super) unpriced: BTreeSet<String>,
     pub(super) gross_fallback: Vec<PreferredShared>,
+    pub(super) gross_fallback_limit_hit: bool,
 }
 
 impl SharedComparisonResult {
@@ -1159,11 +1168,16 @@ impl SharedComparisonResult {
         self.ranked.truncate(limit);
     }
 
-    fn observe_fee_status(&mut self, candidate_hash: &str, status: &str) {
-        if status == "SHARED_EXECUTION_REJECTED" || status.ends_with("_EXECUTOR_UNAVAILABLE") {
+    fn observe_fee_status(&mut self, candidate_hash: &str, status: &str, reason: Option<&str>) {
+        let execution_unavailable = status.ends_with("_EXECUTION_UNAVAILABLE");
+        if status == "SHARED_EXECUTION_REJECTED"
+            || status.ends_with("_EXECUTOR_UNAVAILABLE")
+            || (execution_unavailable && reason.is_some_and(shared_binding_outside_scope))
+        {
             self.rejected.insert(candidate_hash.to_owned());
         } else if status.ends_with("_VALUATION_UNAVAILABLE")
             || matches!(status, "SIMULATION_BUDGET_EXHAUSTED" | "SIMULATION_DEADLINE_EXHAUSTED")
+            || (execution_unavailable && reason.is_some_and(retryable_worker_absence))
         {
             self.unpriced.insert(candidate_hash.to_owned());
         }
@@ -1306,7 +1320,7 @@ pub(super) async fn disclose_shared_comparisons(
             if let (Some(hash), Some(status)) =
                 (comparison["candidateHash"].as_str(), comparison["status"].as_str())
             {
-                result.observe_fee_status(hash, status);
+                result.observe_fee_status(hash, status, comparison["reason"].as_str());
             }
             if (!ordered_available || ordered_fees_complete) && comparison["status"] == "COMPARED"
                 && (outranks_ordered || verified_limit.is_some())
@@ -1835,13 +1849,17 @@ async fn compare_shared(
         .await
     {
         Ok(shared) => shared,
-        Err(failure) if failure.code == "SIMULATION_TIMEOUT" && execution_deadline == deadline => {
+        Err(failure)
+            if matches!(failure.code.as_str(), "SIMULATION_TIMEOUT" | "SIMULATION_DEADLINE")
+                && execution_deadline == deadline =>
+        {
             return Ok(Some(
                 json!({"status":"SIMULATION_DEADLINE_EXHAUSTED","candidateHash":candidate_hash,"attempts":1}),
             ));
         }
         Err(failure)
-            if failure.code == "SIMULATION_TIMEOUT" && Instant::now() >= execution_deadline =>
+            if matches!(failure.code.as_str(), "SIMULATION_TIMEOUT" | "SIMULATION_DEADLINE")
+                && Instant::now() >= execution_deadline =>
         {
             return Ok(Some(
                 json!({"status":format!("{preferred_shared}_EXECUTION_UNAVAILABLE"),"reason":"SIMULATION_ATTEMPT_DEADLINE","candidateHash":candidate_hash,"attempts":1}),
@@ -2573,12 +2591,23 @@ mod tests {
             }
         };
         let mut comparison = SharedComparisonResult::default();
-        comparison.observe_fee_status("reverted", "SHARED_EXECUTION_REJECTED");
-        comparison.observe_fee_status("valuation", "SHARED_DAG_VALUATION_UNAVAILABLE");
-        comparison.observe_fee_status("budget", "SIMULATION_BUDGET_EXHAUSTED");
-        comparison.observe_fee_status("unknown", "SHARED_PREFIX_EXECUTION_UNAVAILABLE");
-        assert_eq!(comparison.rejected, BTreeSet::from(["reverted".into()]));
-        assert_eq!(comparison.unpriced, BTreeSet::from(["budget".into(), "valuation".into()]));
+        comparison.observe_fee_status("reverted", "SHARED_EXECUTION_REJECTED", None);
+        comparison.observe_fee_status("valuation", "SHARED_DAG_VALUATION_UNAVAILABLE", None);
+        comparison.observe_fee_status("budget", "SIMULATION_BUDGET_EXHAUSTED", None);
+        comparison.observe_fee_status("unknown", "SHARED_PREFIX_EXECUTION_UNAVAILABLE", None);
+        for (name, reason) in [
+            ("attempt-timeout", "SIMULATION_ATTEMPT_DEADLINE"),
+            ("worker-deadline", "SIMULATION_DEADLINE"),
+            ("worker-busy", "SIMULATION_BUSY"),
+            ("wrong-factory", "EXECUTION_FACTORY_MISMATCH"),
+        ] {
+            comparison.observe_fee_status(name, "SHARED_PREFIX_EXECUTION_UNAVAILABLE", Some(reason));
+        }
+        assert_eq!(comparison.rejected, BTreeSet::from(["reverted".into(), "wrong-factory".into()]));
+        assert_eq!(comparison.unpriced, BTreeSet::from([
+            "attempt-timeout".into(), "budget".into(), "valuation".into(),
+            "worker-busy".into(), "worker-deadline".into(),
+        ]));
         assert!(comparison.valuation_incomplete);
         comparison.ranked = vec![shared("best", true), shared("lower", false)];
         comparison.gross_fallback.push(shared("valuation", true));

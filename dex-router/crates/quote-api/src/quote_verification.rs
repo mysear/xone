@@ -314,6 +314,8 @@ impl Api {
             && (comparison.ranked.is_empty() || comparison.valuation_incomplete);
         let remaining_shared = MAX_VERIFIED_SHARED_EXECUTIONS.saturating_sub(comparison.ranked.len());
         let can_try_unpriced = remaining_shared > 0 && !comparison.unpriced.is_empty();
+        comparison.gross_fallback_limit_hit = supports_shared && !needs_gross_comparison
+            && remaining_shared == 0 && !comparison.unpriced.is_empty();
         if supports_shared && (needs_gross_comparison || can_try_unpriced) {
             let candidate_backend = backend.clone();
             let candidate_basis = selected.clone();
@@ -332,7 +334,8 @@ impl Api {
                     |hash| !rejected.contains(hash) && (needs_gross_comparison || unpriced.contains(hash)),
                 )
             });
-            let join_until = if needs_gross_comparison { deadline } else { cutoff };
+            let shared_required = needs_gross_comparison && !ordered_execution_available;
+            let join_until = if shared_required { deadline } else { cutoff };
             match tokio::time::timeout_at(join_until.into(), search).await {
                 Ok(gross) => {
                     let gross = gross.map_err(|_| err("COMPUTE_TASK_FAILED"))??;
@@ -345,7 +348,7 @@ impl Api {
                         comparison.comparable_count += gross.comparable_count;
                     }
                 }
-                Err(_) if !needs_gross_comparison => comparison.refinement_deadline_hit = true,
+                Err(_) if !shared_required => comparison.refinement_deadline_hit = true,
                 Err(_) => return Err(err("BUDGET_EXHAUSTED")),
             }
         }
@@ -435,8 +438,11 @@ impl Api {
         );
         let candidate_limit_hit =
             comparison.comparable_count > comparison.ranked.len() + comparison.gross_fallback.len()
+                || comparison.gross_fallback_limit_hit
                 || ordered.limit_hit();
         let total_attempts = preference.len();
+        let prioritized_attempts = preference.iter().position(VerificationCandidate::is_gross_fallback)
+            .unwrap_or(total_attempts);
         let mut attempts = Vec::with_capacity(total_attempts);
         let mut deadline_hit = comparison.refinement_deadline_hit;
         let mut failure = None;
@@ -447,11 +453,10 @@ impl Api {
             if start >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
-            let attempt_deadline = start + (deadline - start) / (total_attempts - index) as u32;
-            let gross_fallback = matches!(
-                candidate,
-                VerificationCandidate::GrossFallback(_) | VerificationCandidate::GrossOrdered(_)
+            let attempt_deadline = verification_attempt_deadline(
+                start, deadline, index, prioritized_attempts, total_attempts,
             );
+            let gross_fallback = candidate.is_gross_fallback();
             let shared = matches!(&candidate, VerificationCandidate::Shared(_) | VerificationCandidate::GrossFallback(_));
             let mut attempt = json!({"kind": if shared { "SHARED" } else { "ORDERED" }, "planHash": response["planHash"]});
             if gross_fallback {
@@ -500,11 +505,13 @@ impl Api {
                     attempts.push(attempt);
                     response["quality"]["verifiedExecutionSearch"] = json!({
                         "comparableSharedCandidates": comparison.comparable_count,
+                        "unpricedSharedCandidates": comparison.unpriced.len(),
                         "comparableOrderedCandidates": ordered.comparable_count,
                         "pendingOrderedFallbackCandidates": ordered.pending_count,
                         "orderedExecutionAvailable": ordered_execution_available,
                         "orderingObjective": response["quality"]["costRanking"]["objective"],
                         "eligibleAttempts": total_attempts,
+                        "prioritizedAttempts": prioritized_attempts,
                         "candidateLimitHit": candidate_limit_hit,
                         "deadlineHit": deadline_hit,
                         "attempts": attempts,
@@ -674,6 +681,45 @@ impl Api {
         }
         Ok(())
     }
+}
+
+fn verification_attempt_deadline(
+    start: Instant,
+    deadline: Instant,
+    index: usize,
+    prioritized_attempts: usize,
+    total_attempts: usize,
+) -> Instant {
+    // Reserve one share for the entire gross fallback group while ranked
+    // attempts remain. Split the unused time among fallbacks on entry.
+    let shares = if index < prioritized_attempts && prioritized_attempts < total_attempts {
+        prioritized_attempts - index + 1
+    } else {
+        total_attempts - index
+    };
+    start + (deadline - start) / shares as u32
+}
+
+#[test]
+fn ranked_verification_reserves_one_share_for_all_gross_fallbacks() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let end = now + Duration::from_millis(120);
+    for total in [3, 4, 7] {
+        let first = verification_attempt_deadline(now, end, 0, 2, total);
+        assert_eq!(first - now, Duration::from_millis(40));
+        let second = verification_attempt_deadline(first, end, 1, 2, total);
+        assert_eq!(second - first, Duration::from_millis(40));
+        let first_fallback = verification_attempt_deadline(second, end, 2, 2, total);
+        assert_eq!(
+            first_fallback - second,
+            Duration::from_millis(40) / (total - 2) as u32,
+        );
+        assert_eq!(verification_attempt_deadline(second, end, total - 1, 2, total), end);
+    }
+    assert_eq!(verification_attempt_deadline(now, end, 0, 2, 2) - now, Duration::from_millis(60));
+    assert_eq!(verification_attempt_deadline(now, end, 0, 0, 1), end);
 }
 
 fn use_gross_verification_objective(quote: &mut Value) -> Result<()> {
