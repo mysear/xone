@@ -112,9 +112,7 @@ fn evaluate_allocation_context(
     {
         return Err(err("EXACT_OUT_INVALID_ALLOCATION"));
     }
-    if funds.is_some() && proposals.len() > 1 && proposals.iter().any(|proposal| {
-        proposal.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
-    }) {
+    if unsupported_funded_split(proposals, funds) {
         return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
     }
     let mut state = pools
@@ -205,6 +203,14 @@ fn evaluate_allocation_context(
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
     Ok(allocation)
+}
+
+fn unsupported_funded_split(proposals: &[ExactOutProposal], funds: Option<Funds<'_>>) -> bool {
+    funds.is_some()
+        && proposals.len() > 1
+        && proposals.iter().any(|proposal| {
+            proposal.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+        })
 }
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
@@ -309,6 +315,9 @@ impl Solver<'_, '_, '_> {
         target: &Amount,
     ) -> Result<Option<ExactOutAllocation>> {
         self.check()?;
+        if unsupported_funded_split(proposals, self.funds) {
+            return Ok(None);
+        }
         if self.evaluations >= self.limits.max_evaluations {
             self.exhausted = true;
             return Ok(None);
