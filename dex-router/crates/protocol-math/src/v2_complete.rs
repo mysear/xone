@@ -9,6 +9,10 @@ use xone_domain::{
     v2_swap::{V2SwapState, PROFILE},
     Amount, Pool, Result,
 };
+
+mod receipt;
+pub use receipt::validate_parent_receipts;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transition {
     pub reserve0: Amount,
@@ -60,6 +64,27 @@ pub fn settle_swap(
     {
         return Err(err("V2_SWAP_EXECUTION_TIME"));
     }
+    let [amount0_in, amount1_in] = swap_inputs(reserves, outputs, balances_after)?;
+    let mut next = source.clone();
+    next.raw_balance0 = balances_after[0].clone();
+    next.raw_balance1 = balances_after[1].clone();
+    update_price_accumulators(&mut next, reserves, execution_timestamp as u32);
+    Ok(Transition {
+        reserve0: balances_after[0].clone(),
+        reserve1: balances_after[1].clone(),
+        state: next,
+        amount0_in,
+        amount1_in,
+        amount0_out: outputs[0].clone(),
+        amount1_out: outputs[1].clone(),
+    })
+}
+
+fn swap_inputs(
+    reserves: [&Amount; 2],
+    outputs: [&Amount; 2],
+    balances_after: [&Amount; 2],
+) -> Result<[Amount; 2]> {
     for value in outputs.iter().chain(balances_after.iter()) {
         if value.0.bits() > 256 {
             return Err(err("V2_SWAP_UINT256_OVERFLOW"));
@@ -107,35 +132,26 @@ pub fn settle_swap(
     if balances_after.iter().any(|b| b.0.bits() > 112) {
         return Err(err("V2_SWAP_RESERVE_OVERFLOW"));
     }
-    let mut next = source.clone();
-    next.raw_balance0 = balances_after[0].clone();
-    next.raw_balance1 = balances_after[1].clone();
-    let timestamp = execution_timestamp as u32;
-    let elapsed = timestamp.wrapping_sub(source.block_timestamp_last);
+    Ok([Amount(incoming0), Amount(incoming1)])
+}
+
+fn update_price_accumulators(state: &mut V2SwapState, reserves: [&Amount; 2], timestamp: u32) {
+    let elapsed = timestamp.wrapping_sub(state.block_timestamp_last);
     if elapsed != 0 && !reserves[0].0.is_zero() && !reserves[1].0.is_zero() {
         let modulus = BigUint::one() << 256usize;
         let elapsed = BigUint::from(elapsed);
-        next.price0_cumulative_last = Amount(
-            (&source.price0_cumulative_last.0
+        state.price0_cumulative_last = Amount(
+            (&state.price0_cumulative_last.0
                 + ((&reserves[1].0 << 112usize) / &reserves[0].0) * &elapsed)
                 % &modulus,
         );
-        next.price1_cumulative_last = Amount(
-            (&source.price1_cumulative_last.0
+        state.price1_cumulative_last = Amount(
+            (&state.price1_cumulative_last.0
                 + ((&reserves[0].0 << 112usize) / &reserves[1].0) * &elapsed)
                 % &modulus,
         );
     }
-    next.block_timestamp_last = timestamp;
-    Ok(Transition {
-        reserve0: balances_after[0].clone(),
-        reserve1: balances_after[1].clone(),
-        state: next,
-        amount0_in: Amount(incoming0),
-        amount1_in: Amount(incoming1),
-        amount0_out: outputs[0].clone(),
-        amount1_out: outputs[1].clone(),
-    })
+    state.block_timestamp_last = timestamp;
 }
 /// Original Router getAmountOut followed by full standard-token Pair settlement.
 /// This explicit clock is for independent native comparison/execution contexts.

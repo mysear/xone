@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use xone_domain::{err, facts::FactBatch, Pool, Result};
 
-/// Reconcile position changes against the parent when no swap changed the
-/// pool's price or tick. A settlement batch may cover several executed blocks.
+/// Reconcile validated receipt facts against the committed parent snapshot.
 pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Result<()> {
+    xone_protocol_math::v2_complete::validate_parent_receipts(parent, child, facts)?;
     facts.validate_singleton_parent_transition(parent, child)?;
     facts.validate_swap_crossings(parent)?;
     xone_protocol_math::v3::validate_swap_event_amounts(parent, facts)?;
@@ -75,6 +75,95 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
         }
     }
     Ok(())
+}
+
+#[test]
+fn journal_checks_v2_swap_mint_and_wrapping_price_accumulators() {
+    use serde_json::json;
+    use xone_domain::Amount;
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/v2-complete-wire.json"
+    ))
+    .unwrap();
+    let snapshot = &fixture["cases"][0]["snapshot"];
+    let mut parent: Pool = serde_json::from_value(snapshot["pools"][0].clone()).unwrap();
+    let amount = |n: u32| Amount(n.into());
+    let one = amount(1).0;
+    parent.reserve0 = amount(1000);
+    parent.reserve1 = amount(1000);
+    let clock = parent.v2.as_mut().unwrap().swap.as_mut().unwrap();
+    clock.block_timestamp_last = u32::MAX;
+    clock.price0_cumulative_last = Amount((&one << 256usize) - (&one << 112usize));
+    clock.price1_cumulative_last = Amount::zero();
+
+    let mut child = parent.clone();
+    child.reserve0 = amount(1200);
+    child.reserve1 = amount(1110);
+    let clock = child.v2.as_mut().unwrap().swap.as_mut().unwrap();
+    clock.block_timestamp_last = 0;
+    clock.price0_cumulative_last = Amount::zero();
+    clock.price1_cumulative_last = Amount(one << 112usize);
+
+    let mut block = snapshot["reference"]["block"].clone();
+    block["timestamp_ms"] = json!((u64::from(u32::MAX) + 1) * 1000);
+    let liquidity = |kind, log_index, amount0, amount1| {
+        json!({
+            "event_id": format!("event-{log_index}"), "tx_hash": "receipt", "tx_index": 0,
+            "log_index": log_index, "pool_id": parent.pool_id,
+            "token0": parent.token0, "token1": parent.token1,
+            "kind": kind, "amount0": amount0, "amount1": amount1, "amount_unit": "RAW"
+        })
+    };
+    let mut facts: FactBatch = serde_json::from_value(json!({
+        "schema_version": 1, "decoder_version": "ethereum-uniswap-v2-swap/1+pair-liquidity/1",
+        "reverted_blocks": [],
+        "blocks": [{
+            "block": block,
+            "swaps": [{
+                "event_id": "event-2", "tx_hash": "receipt", "tx_index": 0, "log_index": 2,
+                "pool_id": parent.pool_id, "token0": parent.token0, "token1": parent.token1,
+                "amount0_in": "100", "amount1_in": "0", "amount0_out": "0", "amount1_out": "90"
+            }],
+            "liquidity": [liquidity("SYNC", 1, "1100", "910"),
+                liquidity("SYNC", 3, "1200", "1110"), liquidity("MINT", 4, "100", "200")]
+        }]
+    }))
+    .unwrap();
+    let prior = std::slice::from_ref(&parent);
+    let next = std::slice::from_ref(&child);
+    check(prior, next, &facts).unwrap();
+
+    facts.blocks[0].swaps[0].amount0_in = amount(101);
+    assert_eq!(
+        check(prior, next, &facts).unwrap_err().0,
+        "FACT_V2_COMPLETE_SWAP_INPUT"
+    );
+    facts.blocks[0].swaps[0].amount0_in = amount(100);
+    facts.blocks[0].liquidity[2].tx_index = 1;
+    assert_eq!(
+        check(prior, next, &facts).unwrap_err().0,
+        "FACT_V2_COMPLETE_SYNC_REQUIRED"
+    );
+    facts.blocks[0].liquidity[2].tx_index = 0;
+    facts.blocks[0].liquidity[2].amount1 = amount(201);
+    assert_eq!(
+        check(prior, next, &facts).unwrap_err().0,
+        "FACT_V2_COMPLETE_MINT_RESERVES"
+    );
+    facts.blocks[0].liquidity[2].amount1 = amount(200);
+    child
+        .v2
+        .as_mut()
+        .unwrap()
+        .swap
+        .as_mut()
+        .unwrap()
+        .block_timestamp_last = 1;
+    assert_eq!(
+        check(prior, &[child], &facts).unwrap_err().0,
+        "FACT_V2_COMPLETE_POST_CLOCK"
+    );
 }
 
 #[test]

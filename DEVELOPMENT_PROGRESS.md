@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Rust 报价副本应用连续区块时，用已提交父快照复算原版 Uniswap V2 的首笔 Swap 和 Mint。按日志顺序核对相邻 Sync 及每笔成交的储备变化和乘积，并复算储备时间戳和累计价格的整数回绕。支持携带 Sync 的现有事实格式。补充副本入口回归，功能测试待统一执行。 [回执复算](dex-router/crates/protocol-math/src/v2_complete/receipt.rs) · [副本入口](dex-router/crates/state-replica/src/liquidity_transition.rs)
+
 - ExactIn 和 ExactOut 的两路组合搜索会复算已保留的容量拆单，并在相同预算和快照下继续比较其他独立组合。ExactOut 即使缺少整单备用路线，也会按组合复算后的总输入执行上限检查。保留可比组合中更优的一组，随后仍走优化器整单复算和执行准入。补充容量组合替换、现有组合更优和超输入上限回归。报价策略更新为 `/171`，功能测试待统一执行。 [组合复算](dex-router/crates/routing/src/lib.rs)
 
 - Rust 报价副本应用连续区块前，复用 V3 报价数学核对静态费 Uniswap V3、Pancake V3 的原始成交金额。按日志顺序应用 Mint/Burn，复算父位图覆盖内各步本金、费用及输出，处理空字边界和收尾取整。保留原来的活跃流动性检查和覆盖边界。加入独立 SDK 向量及先 Mint 后 Swap 的副本入口回归，功能测试待统一执行。 [复算入口](dex-router/crates/state-replica/src/liquidity_transition.rs) · [共享整数数学](dex-router/crates/protocol-math/src/v3/receipt.rs)
