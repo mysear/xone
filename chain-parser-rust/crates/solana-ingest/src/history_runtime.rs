@@ -3817,22 +3817,23 @@ impl HistoryRuntime {
                     height: verified_head.height,
                 },
             )?;
-            let (slot, block) = restored
-                .right
-                .successor
-                .as_ref()
-                .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
-            let (parent, parent_hash) = &restored.right.predecessor;
-            add_restore_anchor(
-                &mut anchors,
-                *slot,
-                RestoreAnchor {
-                    hash: block.clone(),
-                    parent: Some(*parent),
-                    parent_hash: parent_hash.clone(),
-                    height: restored.right.successor_height,
-                },
-            )?;
+            for edge in [&restored.left, &restored.right] {
+                let (slot, block) = edge
+                    .successor
+                    .as_ref()
+                    .ok_or_else(|| err("HISTORY_COVERAGE_UNKNOWN"))?;
+                let (parent, parent_hash) = &edge.predecessor;
+                add_restore_anchor(
+                    &mut anchors,
+                    *slot,
+                    RestoreAnchor {
+                        hash: block.clone(),
+                        parent: Some(*parent),
+                        parent_hash: parent_hash.clone(),
+                        height: edge.successor_height,
+                    },
+                )?;
+            }
             pages.push(restored);
         }
         let anchors = &anchors;
