@@ -150,6 +150,15 @@ func TestHistoryQueueOverlapCapacityCancelRetryAndFencing(t *testing.T) {
 	if e != nil || status.Jobs[0].Attempts != 1 || status.Jobs[0].LastError != "SOURCE_UNAVAILABLE" {
 		t.Fatal(status, e)
 	}
+	retry, e := q2.Claim(ctx, now.Add(2*time.Hour))
+	if e != nil || retry.PreviousError != "SOURCE_UNAVAILABLE" {
+		t.Fatal(retry, e)
+	}
+	encoded, e := json.Marshal(retry)
+	var receiptClaim HistoryClaim
+	if e != nil || json.Unmarshal(encoded, &receiptClaim) != nil || receiptClaim.PreviousError != "" || receiptClaim.Token != retry.Token {
+		t.Fatal("runtime retry metadata changed the durable receipt claim", receiptClaim, e)
+	}
 }
 
 func TestHistoryQueueRejectsCorruptPersistedJobState(t *testing.T) {

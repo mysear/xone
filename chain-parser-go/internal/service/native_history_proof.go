@@ -17,6 +17,8 @@ import (
 
 type nativeHistoryArchive = evm.NativeHistoryArchive
 
+var errHistoryArchiveReprojection = errors.New("HISTORY_ARCHIVE_REPROJECTION_RETRY")
+
 // Install at source construction; scope copies retain the same responsibility
 // sink. The artifact has its own kind, so no derived proof is presented as an
 // actual JSON-RPC response.
@@ -137,7 +139,8 @@ func readNativeHistoryEvidence(ctx context.Context, archive *ingest.Archive, ref
 
 func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter *evm.Adapter, claim reducer.HistoryClaim, height uint64) (domain.FactBatch, []ingest.FactoryCandidate, error) {
 	tag := fmt.Sprintf("0x%x", height)
-	if h.queue == nil || claim.Token == "" || adapter.Chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 {
+	if h.queue == nil || claim.Token == "" || adapter.Chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 ||
+		claim.PreviousError == errHistoryArchiveReprojection.Error() {
 		return adapter.ReadFactsAndCatalog(ctx, tag)
 	}
 	previous, ref, err := h.queue.PreviousReplayInput(ctx, claim)
@@ -159,17 +162,17 @@ func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter
 		len(evidence.Facts.Blocks) != 1 || evidence.Facts.Blocks[0].Block != previous.Block {
 		return domain.FactBatch{}, nil, errors.New("HISTORY_NATIVE_REPLAY_OWNER_MISMATCH")
 	}
-	batch, candidates, err := adapter.ReprojectHistory(ctx, tag, evidence)
+	batch, candidates, usedArchive, err := adapter.ReprojectHistory(ctx, tag, evidence)
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, rpc.ErrRecordingFailed) ||
-			!adapter.Client.ReceiptWitnessRetryAt(time.Now()).IsZero() {
-			return domain.FactBatch{}, nil, err
+		if usedArchive && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, rpc.ErrRecordingFailed) &&
+			adapter.Client.ReceiptWitnessRetryAt(time.Now()).IsZero() && historyCatalogFailureCode(err) == "" {
+			// The next claim gets its full proof and capture budgets for fresh
+			// acquisition, including when the old settling successor moved.
+			err = errors.Join(errHistoryArchiveReprojection, err)
 		}
-		// The prior fork (including a settling successor) may no longer be
-		// canonical. Reacquire the block under the same claim and budgets.
-		return adapter.ReadFactsAndCatalog(ctx, tag)
+		return domain.FactBatch{}, nil, err
 	}
-	if step, _ := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); step != nil {
+	if step, _ := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); usedArchive && step != nil {
 		step.Parents = append(step.Parents, previous.Group)
 	}
 	return batch, candidates, nil

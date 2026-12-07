@@ -142,8 +142,10 @@ type HistoryJob struct {
 	Until                      time.Time
 }
 type HistoryClaim struct {
-	Height, From                                  uint64
-	Attempts                                      *uint64 `json:"Attempts,omitempty"`
+	Height, From uint64
+	Attempts     *uint64 `json:"Attempts,omitempty"`
+	// PreviousError guides this attempt. The job owns the persisted retry code.
+	PreviousError                                 string `json:"-"`
 	Epoch, Token, DatasetID, Revision, OwnerScope string
 }
 type HistoryQueueStatus struct {
@@ -1073,7 +1075,7 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 		j.Token = token
 		j.Until = now.Add(q.options.ClaimTTL)
 		j.Attempts = attempts
-		c := HistoryClaim{Height: j.Next, From: j.From, Attempts: &attempts, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
+		c := HistoryClaim{Height: j.Next, From: j.From, Attempts: &attempts, PreviousError: j.LastError, Epoch: q.epoch, Token: token, DatasetID: d.DatasetID, Revision: d.Revision, OwnerScope: d.OwnerScope}
 		return c, q.save(ctx, d, b)
 	}
 	if switched || admissionChanged || registered {

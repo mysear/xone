@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -373,8 +374,8 @@ func TestNormalNativeHistoryExactHeightKeepsSuccessorEvidence(t *testing.T) {
 		t.Fatal("history silently reanchored or lost evidence", batch, captured)
 	}
 	historyCtx := context.WithValue(context.Background(), nativeDutyKey{}, "history")
-	reprojected, _, err := a.ReprojectHistory(historyCtx, archived.Block.Number, archived)
-	if err != nil || captured != 2 {
+	reprojected, _, usedArchive, err := a.ReprojectHistory(historyCtx, archived.Block.Number, archived)
+	if err != nil || !usedArchive || captured != 2 {
 		t.Fatal("canonical archive did not reproject", captured, err)
 	}
 	if err = verifyHistoryProjection(batch, reprojected, "HISTORY_REPLAY_CHANGED"); err != nil {
@@ -395,12 +396,30 @@ func TestNormalNativeHistoryExactHeightKeepsSuccessorEvidence(t *testing.T) {
 		t.Fatal("original facts accepted as an expanded history dataset")
 	}
 	readsBeforeReplay := f.receiptReads.Load()
-	if _, _, err = next.ReprojectHistory(historyCtx, archived.Block.Number, archived); err != nil {
-		t.Fatal(err)
+	if _, _, usedArchive, err = next.ReprojectHistory(historyCtx, archived.Block.Number, archived); err != nil || !usedArchive {
+		t.Fatal(usedArchive, err)
 	}
 	if expanded.DatasetID == "" || expanded.DatasetID == archived.DatasetID ||
 		expanded.ScopeDatasetID == archived.ScopeDatasetID || f.receiptReads.Load() != readsBeforeReplay {
 		t.Fatal("expanded history did not bind a new dataset to the original receipts", expanded.DatasetID)
+	}
+	stale := archived
+	stale.Block.ParentHash = "0x" + strings.Repeat("bc", 32)
+	stale.Facts.Blocks = append([]domain.FactBlock(nil), archived.Facts.Blocks...)
+	stale.Facts.Blocks[0].Block.ParentHash = stale.Block.ParentHash
+	fullBefore := f.fullReads.Load()
+	if _, _, err := a.ReadFactsAndCatalog(historyCtx, stale.Block.Number); err != nil {
+		t.Fatal(err)
+	}
+	directFullReads := f.fullReads.Load() - fullBefore
+	fullBefore = f.fullReads.Load()
+	receiptsBefore := f.receiptReads.Load()
+	recovered, _, usedArchive, err := a.ReprojectHistory(historyCtx, stale.Block.Number, stale)
+	if err != nil || usedArchive || f.fullReads.Load()-fullBefore != directFullReads || f.receiptReads.Load() <= receiptsBefore {
+		t.Fatal("stale archive did not switch to fresh evidence within the opening session", usedArchive, err)
+	}
+	if err = verifyHistoryProjection(batch, recovered, "HISTORY_RECOVERY_CHANGED"); err != nil {
+		t.Fatal(err)
 	}
 	ctx := context.WithValue(context.Background(), nativeDutyKey{}, "baseline")
 	if _, _, err := a.ReadState(ctx, "0x5f06acc", false); err == nil || !strings.Contains(err.Error(), "EXECUTION_STATE_TARGET_NOT_DIRECTLY_SETTLED") {

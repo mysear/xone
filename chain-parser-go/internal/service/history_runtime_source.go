@@ -347,6 +347,8 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 		} else if until := adapter.Client.ReceiptWitnessRetryAt(time.Now()); !until.IsZero() && !errors.Is(err, rpc.ErrRecordingFailed) {
 			code = historySourceRateLimited
 			err = &historySourceCooldown{until: until, cause: err}
+		} else if errors.Is(err, errHistoryArchiveReprojection) {
+			code = errHistoryArchiveReprojection.Error()
 		}
 		if e := h.recorder.quarantine(code, "history"); e != nil {
 			err = errors.Join(err, e)
