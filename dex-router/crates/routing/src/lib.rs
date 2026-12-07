@@ -466,6 +466,19 @@ pub fn route_state_access<'a>(
                 resources.insert(SharedState::InfinityCurrency(&state.manager, token), true);
             }
         }
+        // Transferring a managed BPT also updates its issuer's wallet
+        // accounting through pools that do not belong to the issuer's vault.
+        for token in [edge.from_token.as_deref().unwrap_or(if edge.zero_for_one {
+            &pool.token0
+        } else {
+            &pool.token1
+        }), edge.to.as_str()] {
+            if let Some(state) = lookup(token).and_then(|issuer| issuer.multi_asset.as_ref()) {
+                if state.managed_v2.is_some() {
+                    resources.insert(SharedState::Vault(&state.vault), true);
+                }
+            }
+        }
     }
     resources
 }
