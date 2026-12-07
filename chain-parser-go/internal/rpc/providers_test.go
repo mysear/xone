@@ -41,15 +41,21 @@ func TestReceiptWitnessRetryAtDistinguishesQualifiedAndRecoverableEndpoints(t *t
 	client.state("http://c").budget.deferUntil(second)
 	client.state("http://d").obs.LastClass = IdentityMismatch
 	client.quarantined["http://d"] = true
-	if got := client.ReceiptWitnessRetryAt(now); !got.Equal(second) {
+	if got := client.ReceiptWitnessRetryAt(now, false); !got.Equal(second) {
 		t.Fatal("all qualified endpoints are required", got)
+	}
+	if got := client.ReceiptWitnessRetryAt(now, true); !got.Equal(first) {
+		t.Fatal("native receipt proof waits for its second witness only", got)
+	}
+	if got := client.ReceiptWitnessRetryAt(first, true); !got.IsZero() {
+		t.Fatal("native receipt proof waited for a third witness", got)
 	}
 	client.quarantined["http://b"] = true
 	client.quarantined["http://c"] = true
-	if got := client.ReceiptWitnessRetryAt(now); !got.Equal(first) {
+	if got := client.ReceiptWitnessRetryAt(now, false); !got.Equal(first) {
 		t.Fatal("one recoverable endpoint can fill the missing witness", got)
 	}
-	if got := client.ReceiptWitnessRetryAt(first); !got.IsZero() {
+	if got := client.ReceiptWitnessRetryAt(first, false); !got.IsZero() {
 		t.Fatal("the optional witness remains in cooldown", got)
 	}
 }

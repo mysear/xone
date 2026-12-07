@@ -706,10 +706,10 @@ func (c *Client) ProviderClients() (int, []*Client) {
 }
 
 // ReceiptWitnessRetryAt returns the earliest time at which endpoint cooldowns
-// allow a receipt read. The receipt reader requires all qualified witnesses
-// and at least two when multiple endpoints are configured. Recoverable
-// endpoints can fill a missing witness after identity qualification.
-func (c *Client) ReceiptWitnessRetryAt(now time.Time) time.Time {
+// allow a receipt read. At least two witnesses are needed when multiple
+// endpoints are configured. Readers that can skip unavailable endpoints wait
+// only for the minimum, including endpoints that can regain identity.
+func (c *Client) ReceiptWitnessRetryAt(now time.Time, allowUnavailable bool) time.Time {
 	seen := make(map[string]bool, len(c.URLs))
 	var retryAt time.Time
 	var cooling []time.Time
@@ -721,7 +721,7 @@ func (c *Client) ReceiptWitnessRetryAt(now time.Time) time.Time {
 		seen[url] = true
 		state := c.state(url)
 		until := state.budget.cooldownDeadline()
-		if !c.isQuarantined(url) {
+		if !allowUnavailable && !c.isQuarantined(url) {
 			eligible++
 			if until.After(retryAt) && until.After(now) {
 				retryAt = until

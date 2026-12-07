@@ -349,8 +349,9 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 		err = refreshErr
 	}
 	var candidates []ingest.FactoryCandidate
+	allowUnavailableWitness := adapter.Chain.BlockIntegrity == evm.ChainNativeCommitmentsV2
 	if err == nil {
-		if until := adapter.Client.ReceiptWitnessRetryAt(time.Now()); !until.IsZero() {
+		if until := adapter.Client.ReceiptWitnessRetryAt(time.Now(), allowUnavailableWitness); !until.IsZero() {
 			return domain.FactBatch{}, nil, &historySourceCooldown{until: until}
 		}
 		batch, candidates, err = h.readHistoryProjection(ctx, &adapter, claim, height)
@@ -363,7 +364,7 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 		code := "HISTORY_SOURCE_RETRY"
 		if catalogFailure := historyCatalogFailureCode(err); catalogFailure != "" {
 			code = catalogFailure
-		} else if until := adapter.Client.ReceiptWitnessRetryAt(time.Now()); !until.IsZero() && !errors.Is(err, rpc.ErrRecordingFailed) {
+		} else if until := adapter.Client.ReceiptWitnessRetryAt(time.Now(), allowUnavailableWitness); !until.IsZero() && !errors.Is(err, rpc.ErrRecordingFailed) {
 			code = historySourceRateLimited
 			err = &historySourceCooldown{until: until, cause: err}
 		} else if errors.Is(err, errHistoryArchiveReprojection) {

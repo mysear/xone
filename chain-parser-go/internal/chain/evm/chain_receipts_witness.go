@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/rpc"
@@ -36,8 +37,6 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 	if expected.ChainKey != a.Chain.Key || !expected.CanonicalBodyProven || !expected.CanonicalReceiptsProven || expected.Evidence == nil {
 		return errors.New("NATIVE_WITNESS_EXPECTED_PROOF_REQUIRED")
 	}
-	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
-	defer cancel()
 	configured, providers := a.Client.ProviderClients()
 	if configured < 2 {
 		return nil
@@ -45,8 +44,14 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 	if len(providers) < 2 {
 		return errors.New("RECEIPT_WITNESS_SOURCE_REQUIRED")
 	}
+	reader, _, err := newNativeProofScope(ctx, a, limits, "")
+	if err != nil {
+		return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", 0, expected.Block.Number, err)
+	}
+	defer reader.cancel()
+	ctx = reader.ctx
 	// Recheck the expected proof, so callers cannot upgrade serialized flags.
-	expected, err := VerifyNativeReceiptEvidence(ctx, a.Chain.Key, expected.Block, *expected.Evidence, limits)
+	expected, err = VerifyNativeReceiptEvidence(ctx, a.Chain.Key, expected.Block, *expected.Evidence, limits)
 	if err != nil {
 		return err
 	}
@@ -61,21 +66,31 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 	if err != nil {
 		return err
 	}
+	reader.budget.remaining = *remaining
+	defer func() { *remaining = reader.budget.remaining }()
+	deadline, _ := ctx.Deadline()
 	confirmed := 0
+	var unavailable error
 	for i, provider := range providers {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		current := limits
-		current.MaxBytes = *remaining
-		witness := Adapter{Client: provider, Chain: a.Chain}
-		reader, err := newNativeProofReader(ctx, &witness, current)
-		if err != nil {
-			return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", i, expected.Block.Number, err)
+		attempt := ctx
+		cancelAttempt := func() {}
+		if len(providers) > 2 {
+			attempt, cancelAttempt = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(providers)-i))
 		}
-		err = reader.verifyReceiptWitness(a.Chain, expected, digest, mode, i)
-		reader.cancel()
-		*remaining = reader.budget.remaining
+		reader.ctx = rpc.WithTransportFailureScope(attempt, ctx)
+		reader.limits.MaxBytes = reader.budget.remaining
+		reader.fullBodyDigest = [32]byte{}
+		err = reader.bindProvider(provider, nil)
+		if err != nil {
+			err = witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", i, expected.Block.Number, err)
+		} else {
+			err = reader.verifyReceiptWitness(a.Chain, expected, digest, mode, i)
+		}
+		attemptErr := attempt.Err()
+		cancelAttempt()
 		if err != nil {
 			var witnessErr *NativeWitnessError
 			if errors.Is(err, ErrPinnedBlockMismatch) && errors.As(err, &witnessErr) &&
@@ -84,14 +99,39 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 				// witness it. Closing reads still reject changed anchors.
 				continue
 			}
-			return err
+			cause := err
+			if errors.As(err, &witnessErr) {
+				cause = witnessErr.cause
+			}
+			if len(providers) == 2 || ctx.Err() != nil || !nativeWitnessCanFailOver(cause, attemptErr) {
+				return err
+			}
+			unavailable = err
+			continue
 		}
 		confirmed++
 	}
 	if confirmed < 2 {
+		if unavailable != nil {
+			return unavailable
+		}
 		return errors.New("RECEIPT_WITNESS_SOURCE_REQUIRED")
 	}
 	return nil
+}
+
+func nativeWitnessCanFailOver(err, attemptErr error) bool {
+	if errors.Is(err, rpc.ErrResponseLimit) {
+		return true
+	}
+	switch rpc.Classify(err) {
+	case rpc.Unavailable, rpc.Transient, rpc.RateLimited, rpc.AccessDenied, rpc.BudgetExceeded:
+		return true
+	case rpc.Deadline:
+		return errors.Is(attemptErr, context.DeadlineExceeded)
+	default:
+		return false
+	}
 }
 
 // One proof reader owns the endpoint, deadline and remaining byte allowance for

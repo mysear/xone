@@ -360,10 +360,21 @@ func TestNativeHistoryArchiveSurvivesUnavailableWitness(t *testing.T) {
 		t.Fatalf("witness availability invalidated a usable archive: used=%v err=%v", used, err)
 	}
 
-	adapter.Client = rpc.New([]string{primaryURL, healthyURL}, 5*time.Second, 16<<20)
+	adapter.Client = rpc.New([]string{primaryURL, unavailableURL, healthyURL}, 5*time.Second, 16<<20)
 	if _, _, used, err := adapter.ReprojectHistory(ctx, tag, archived); err != nil || !used {
-		t.Fatalf("same archive was not reusable after witness recovery: used=%v err=%v", used, err)
+		t.Fatalf("two available witnesses could not reproject the same archive: used=%v err=%v", used, err)
 	}
+	if healthy.fullReads.Load() != 2 {
+		t.Fatalf("backup witness did not complete its opening and closing reads: %d", healthy.fullReads.Load())
+	}
+
+	conflicting := newNormalNativeFixture(t, "arbitrum")
+	conflicting.receipts[conflicting.target.Hash][0].BlockNumber = "0x1"
+	adapter.Client = rpc.New([]string{primaryURL, healthyURL, conflicting.serve(t).URL}, 5*time.Second, 16<<20)
+	if _, _, used, err := adapter.ReprojectHistory(ctx, tag, archived); err == nil || !used {
+		t.Fatalf("two matching witnesses overruled invalid receipt evidence: used=%v err=%v", used, err)
+	}
+	adapter.Client = rpc.New([]string{primaryURL, healthyURL}, 5*time.Second, 16<<20)
 
 	limits, err := NativeRuntimeLimits(adapter.Chain)
 	if err != nil {
