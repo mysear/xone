@@ -758,6 +758,7 @@ fn validate_state(state: &State) -> Result<()> {
         }
         covered_to = Some(range.to);
     }
+    let mut pending = Vec::with_capacity(state.jobs.len());
     for (id, job) in &state.jobs {
         if id.is_empty()
             || job.id != *id
@@ -794,6 +795,13 @@ fn validate_state(state: &State) -> Result<()> {
         if !valid_lease {
             return Err(err("HISTORY_RECONCILE_REQUIRED"));
         }
+        if let Some(next) = job.next {
+            pending.push((next, job.to));
+        }
+    }
+    pending.sort_unstable();
+    if pending.windows(2).any(|pair| pair[1].0 <= pair[0].1) {
+        return Err(err("HISTORY_RECONCILE_REQUIRED"));
     }
     Ok(())
 }
