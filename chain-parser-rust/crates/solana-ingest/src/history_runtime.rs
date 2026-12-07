@@ -3765,7 +3765,10 @@ impl HistoryRuntime {
                         (page.head, verified_head),
                         page.produced
                             .into_iter()
-                            .map(|block| (block.slot, (block.hash, block.parent_slot, block.parent_hash)))
+                            .enumerate()
+                            .map(|(index, block)| {
+                                (block.slot, (index, block.hash, block.parent_slot, block.parent_hash))
+                            })
                             .collect::<BTreeMap<_, _>>(),
                         RestorePage {
                             receipt,
@@ -3799,7 +3802,6 @@ impl HistoryRuntime {
             }
             backfill_boundary_height(&next.left, &mut page.left, &mut page.right, produced.len())?;
         }
-        let mut page_height_spans = Vec::with_capacity(verified_pages.len());
         for ((head, verified_head), produced, mut restored) in verified_pages {
             if let Some(previous) = pages.last() {
                 if previous.receipt.manifest.to.checked_add(1) == Some(restored.receipt.manifest.from)
@@ -3839,16 +3841,17 @@ impl HistoryRuntime {
                     },
                 )?;
             }
-            let (left, _) = restored.left.successor.as_ref().expect("checked boundary");
-            let (right, _) = restored.right.successor.as_ref().expect("checked boundary");
-            page_height_spans.push((*left, *right, produced.len() as u64));
             archived_blocks.push(produced);
             pages.push(restored);
         }
+        let mut page_height_spans = Vec::with_capacity(pages.len());
         for (page, blocks) in pages.iter().zip(archived_blocks) {
             let manifest = &page.receipt.manifest;
+            let (left, _) = page.left.successor.as_ref().expect("checked boundary");
+            let (right, _) = page.right.successor.as_ref().expect("checked boundary");
+            let mut previous = (*left, 0);
             for (slot, anchor) in anchors.range(manifest.from..=manifest.to) {
-                let Some((hash, parent, parent_hash)) = blocks.get(slot) else {
+                let Some((index, hash, parent, parent_hash)) = blocks.get(slot) else {
                     return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                 };
                 if hash != &anchor.hash
@@ -3857,6 +3860,13 @@ impl HistoryRuntime {
                 {
                     return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                 }
+                if *slot != previous.0 {
+                    page_height_spans.push((previous.0, *slot, (*index - previous.1) as u64));
+                    previous = (*slot, *index);
+                }
+            }
+            if previous.0 != *right {
+                page_height_spans.push((previous.0, *right, (blocks.len() - previous.1) as u64));
             }
         }
         let anchors = &anchors;
