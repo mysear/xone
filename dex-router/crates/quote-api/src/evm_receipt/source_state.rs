@@ -281,6 +281,7 @@ pub(super) async fn refresh_accounts(
     api: &Api,
     fixture: &mut FixtureState,
     source: &Value,
+    wallets: [&str; 2],
 ) -> Result<()> {
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
     let anchor = &fixture.state_anchor;
@@ -315,6 +316,46 @@ pub(super) async fn refresh_accounts(
         account.balance = xone_domain::Amount::from_be_bytes(&proved.balance.to_be_bytes::<32>())?;
         account.nonce = proved.nonce;
         account.storage = storage;
+    }
+    // The quote's wallet roles and the successor's fee recipient can change
+    // independently of the template's contract and storage coverage.
+    let coinbase = fixture.execution_environment.coinbase.as_str();
+    xone_domain::protocols::validate_address(coinbase).map_err(|_| mismatch())?;
+    let selector = json!({"blockHash": anchor.block_hash, "requireCanonical": true});
+    for owner in wallets.into_iter().chain([coinbase]) {
+        if fixture.accounts.iter().any(|row| row.address == owner) {
+            continue;
+        }
+        let proof = rpc(
+            api,
+            &anchor.chain_key,
+            "eth_getProof",
+            json!([owner, [], selector]),
+        )
+        .await?;
+        let proved = verify_account(root, owner, None, &proof)?;
+        verify_storage(proved.unwrap_or_default().storage_root, &[], &proof)?;
+        let code = match proved {
+            Some(account) if account.code_hash.0 != keccak256(&[]) => {
+                let code = rpc(api, &anchor.chain_key, "eth_getCode", json!([owner, selector]))
+                    .await?;
+                let code = code.as_str().ok_or_else(mismatch)?;
+                if code_hash(code)? != account.code_hash.0 {
+                    return Err(mismatch());
+                }
+                code.to_owned()
+            }
+            _ => "0x".into(),
+        };
+        let account = proved.unwrap_or_default();
+        fixture.accounts.push(FixtureAccount {
+            address: owner.to_owned(),
+            exists: proved.is_some(),
+            balance: xone_domain::Amount::from_be_bytes(&account.balance.to_be_bytes::<32>())?,
+            nonce: account.nonce,
+            code,
+            storage: Vec::new(),
+        });
     }
     Ok(())
 }
@@ -405,6 +446,13 @@ pub(super) async fn verify(api: &Api, chain: &str, fixture: &FixtureState, execu
     }
     super::ancestors::verify(api, chain, fixture, &source).await?;
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
+    if anchor
+        .state_root
+        .as_deref()
+        .is_some_and(|captured_root| source["stateRoot"].as_str() != Some(captured_root))
+    {
+        return Err(mismatch());
+    }
     for account in &fixture.accounts {
         let (proved, proof) = account_proof(
             api,
@@ -438,4 +486,138 @@ pub(super) fn verify_blob_transition(fixture: &FixtureState, source: &Value, exe
         ).map_err(|_| err("EVM_NODE_SIMULATION_MISMATCH"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_trie::{proof::ProofRetainer, HashBuilder};
+    use axum::{routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    async fn refresh_proves_wallet_roles_and_a_new_contract_fee_recipient() {
+        let caller = "0x1000000000000000000000000000000000000001";
+        let recipient = "0x2000000000000000000000000000000000000002";
+        let coinbase = "0x3000000000000000000000000000000000000003";
+        let coinbase_code = "0x6000";
+        let path = |owner: &str| Nibbles::unpack(keccak256(&hex::decode(&owner[2..]).unwrap()));
+        let owners = [caller, recipient, coinbase];
+        let caller_account = TrieAccount {
+            balance: U256::from(250),
+            nonce: 7,
+            ..Default::default()
+        };
+        let coinbase_account = TrieAccount {
+            balance: U256::from(19),
+            code_hash: code_hash(coinbase_code).unwrap().into(),
+            ..Default::default()
+        };
+        let account_rows = [(caller, caller_account), (coinbase, coinbase_account)];
+        let mut leaves =
+            account_rows.map(|(owner, account)| (path(owner), alloy_rlp::encode(account)));
+        leaves.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut trie = HashBuilder::default()
+            .with_proof_retainer(ProofRetainer::new(owners.map(path).to_vec()));
+        for (key, value) in leaves {
+            trie.add_leaf(key, &value);
+        }
+        let root = trie.root();
+        let nodes = trie.take_proof_nodes();
+        let mut proofs = std::collections::BTreeMap::new();
+        for owner in owners {
+            let account = account_rows
+                .iter()
+                .find(|(key, _)| *key == owner)
+                .map(|(_, row)| *row)
+                .unwrap_or_default();
+            let account_proof: Vec<_> = nodes
+                .matching_nodes_sorted(&path(owner))
+                .into_iter()
+                .map(|(_, node)| format!("0x{}", hex::encode(node)))
+                .collect();
+            proofs.insert(owner, json!({
+                "address": owner, "nonce": format!("0x{:x}", account.nonce),
+                "balance": format!("{:#x}", account.balance), "storageHash": format!("{:#x}", account.storage_root),
+                "codeHash": format!("{:#x}", account.code_hash), "storageProof": [], "accountProof": account_proof,
+            }));
+        }
+
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../../../test/contracts/evm-execution.json"
+        ))
+        .unwrap();
+        let case = &corpus["cases"][0];
+        let mut fixture: FixtureState = serde_json::from_value(json!({
+            "schema_version": 1, "state_anchor": case["state_anchor"],
+            "execution_environment": case["execution_environment"], "accounts": [], "block_hashes": [],
+        })).unwrap();
+        fixture.execution_environment.coinbase = coinbase.into();
+        let anchor =
+            json!({"blockHash": fixture.state_anchor.block_hash, "requireCanonical": true});
+        let tamper_code = Arc::new(AtomicBool::new(false));
+        let router = Router::new().route(
+            "/",
+            post({
+                let tamper_code = tamper_code.clone();
+                move |Json(call): Json<Value>| {
+                    let owner = call["params"][0].as_str().unwrap();
+                    let result = match call["method"].as_str().unwrap() {
+                        "eth_getProof" => {
+                            assert_eq!(call["params"][1], json!([]));
+                            assert_eq!(call["params"][2], anchor);
+                            proofs[owner].clone()
+                        }
+                        "eth_getCode" => {
+                            assert_eq!(owner, coinbase);
+                            assert_eq!(call["params"][1], anchor);
+                            json!(if tamper_code.load(Ordering::Relaxed) {
+                                "0x6001"
+                            } else {
+                                coinbase_code
+                            })
+                        }
+                        method => panic!("unexpected RPC method {method}"),
+                    };
+                    async move { Json(json!({"jsonrpc": "2.0", "id": 1, "result": result})) }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.token = "explicit-evm-state-refresh-test-credential".into();
+        config
+            .config
+            .chains
+            .iter_mut()
+            .find(|chain| chain.key == fixture.state_anchor.chain_key)
+            .unwrap()
+            .rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+        let api = Api::new(config).unwrap();
+        let server = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
+        let source = json!({"stateRoot": format!("{root:#x}")});
+        let wallets = [caller, recipient];
+        refresh_accounts(&api, &mut fixture, &source, wallets)
+            .await
+            .unwrap();
+        assert_eq!(fixture.accounts.len(), 3);
+        assert_eq!(fixture.accounts[0].nonce, caller_account.nonce);
+        assert!(!fixture.accounts[1].exists);
+        assert_eq!(fixture.accounts[2].code, coinbase_code);
+        assert_eq!(fixture.accounts[2].balance.to_string(), "19");
+
+        fixture.accounts.clear();
+        tamper_code.store(true, Ordering::Relaxed);
+        assert_eq!(
+            refresh_accounts(&api, &mut fixture, &source, wallets)
+                .await
+                .unwrap_err()
+                .0,
+            mismatch().0
+        );
+        server.abort();
+    }
 }

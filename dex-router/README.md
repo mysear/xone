@@ -42,6 +42,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 一个 Router 可在 `simulation.evm_profiles` 中按 `chainKey` 配置最多八个 EVM 仿真配置。每条链填写 `state_file`、`allowed_targets`，并可设置独立的 `native_valuation`。`cancun_verified` 启用该链的 Cancun 报价验证，`cancun_rpc_state` 启用同链 RPC 状态刷新。使用多链配置时，将顶层 `allowed_targets` 设为空数组，其余单链仿真字段留空。报价、仿真、构建及费用排序沿用报价所属链的配置。配置多条链后，原生币估值发布和重载的内部接口需要查询参数 `chainKey`，例如 `?chainKey=evm%3A1`。
 
+开启 RPC 状态刷新时，Router 对模板外的付款人、收款人和后继块手续费接收方按源块哈希请求账户证明，并校验所用字节码的哈希。报价、复核和构建使用同一源块状态根。状态文件仍需覆盖执行实际读到的合约存储，包括代币余额、授权与池状态的相应槽位。
+
 状态文件可用 `v3_executor` 绑定原版 Uniswap V3 SwapRouter。填写 `target`、`code_sha256`、`factory`、`factory_code_sha256` 和按代币地址索引的 `token_code_sha256`，并将 `target` 列入所属链的 `allowed_targets`。状态文件需覆盖调用方、收款结算涉及的账户、执行块费用接收方以及 Router、工厂、池和代币的相关代码与存储。该入口在支持的 Cancun、Prague 或 Osaka 后继块上执行标准 ERC-20 的同工厂 ExactIn 和 ExactOut。拆单使用原版 `multicall`，各腿按计划顺序执行，最多八腿且每腿最多八跳。`routeLimits` 按腿列出整数化的最大输入和最低输出。调用方需要现有授权，`VERIFIED` 报价还需规范节点复算同一笔交易的结算、日志和费用。 [SwapRouter 接口](https://github.com/Uniswap/v3-periphery/blob/main/contracts/interfaces/ISwapRouter.sol) · [Multicall 实现](https://github.com/Uniswap/v3-periphery/blob/main/contracts/base/Multicall.sol)
 
 Ethereum 主网的 Prague 历史区间可在 `evm:1` 配置 `prague_verified` 和可选的 `prague_rpc_state`。状态文件需声明 `prague` 执行环境，并提供 Beacon Roots 和历史哈希合约在源块的状态。支持已有 V2 有序和共享执行模型。Router 在本地重放前应用两项系统写入，独立节点验证沿用同一源块与规范后继块。 [Prague 执行规范](https://ethereum.github.io/execution-specs/src/ethereum/forks/prague/index.html) · [历史哈希系统合约](https://eips.ethereum.org/EIPS/eip-2935)

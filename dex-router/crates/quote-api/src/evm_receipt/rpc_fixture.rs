@@ -13,6 +13,7 @@ pub(crate) async fn refresh(
     api: &Api,
     template: &FixtureState,
     block: &BlockRef,
+    wallets: [&str; 2],
     deadline: Instant,
 ) -> std::result::Result<FixtureState, Failure> {
     let _permit = api
@@ -20,14 +21,22 @@ pub(crate) async fn refresh(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Failure::new("SIMULATION_BUSY", "rpc_state"))?;
-    tokio::time::timeout_at(deadline.into(), load(api, template, block))
+    tokio::time::timeout_at(deadline.into(), load(api, template, block, wallets))
         .await
         .map_err(|_| Failure::new("SIMULATION_TIMEOUT", "rpc_state"))?
         .map_err(|error| Failure::new(&error.0, "rpc_state"))
 }
 
-async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<FixtureState> {
+async fn load(
+    api: &Api,
+    template: &FixtureState,
+    block: &BlockRef,
+    wallets: [&str; 2],
+) -> Result<FixtureState> {
     let unsupported = || err("EVM_NODE_SIMULATION_UNSUPPORTED");
+    for wallet in wallets {
+        xone_domain::protocols::validate_address(wallet).map_err(|_| err("INVALID_REQUEST"))?;
+    }
     let chain = &block.chain_key;
     let height = block
         .number_or_slot
@@ -68,6 +77,19 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
     {
         return Err(err("EVM_NODE_SIMULATION_REORGED"));
     }
+    let state_root = format!(
+        "0x{}",
+        hex::encode(receipt_bytes::<32>(&source["stateRoot"])?),
+    );
+    if template.state_anchor.block_hash == block.hash
+        && template
+            .state_anchor
+            .state_root
+            .as_ref()
+            .is_some_and(|expected| expected != &state_root)
+    {
+        return Err(err("EVM_NODE_RECEIPT_SOURCE_STATE_MISMATCH"));
+    }
     let field = |key: &str| {
         execution[key]
             .as_str()
@@ -82,7 +104,7 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
         block_hash: block.hash.clone(),
         parent_hash: block.parent_hash.clone(),
         timestamp,
-        state_root: None,
+        state_root: Some(state_root),
         base_fee_per_gas: Some(quantity(&source["baseFeePerGas"])?),
     };
     fixture.execution_environment = ExecutionEnvironment {
@@ -111,7 +133,7 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
         require_slots(&mut fixture, HISTORY_STORAGE_ADDRESS, &[slot])?;
     }
     fixture.block_hashes = ancestors(api, template, block, &source).await?;
-    source_state::refresh_accounts(api, &mut fixture, &source).await?;
+    source_state::refresh_accounts(api, &mut fixture, &source, wallets).await?;
     Ok(fixture)
 }
 

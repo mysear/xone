@@ -354,7 +354,7 @@ impl Api {
         verified_backend: Option<Arc<local_simulation::LocalSimulation>>,
         cost_backend: Option<&Arc<local_simulation::LocalSimulation>>,
         view: &QuoteView,
-        caller: &str,
+        wallets: [&str; 2],
         deadline: Instant,
     ) -> Result<Option<Arc<local_simulation::LocalSimulation>>> {
         let Some(backend) = verified_backend else {
@@ -377,10 +377,11 @@ impl Api {
         {
             return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
         }
-        let fixture = evm_receipt::refresh_simulation_fixture(self, backend.fixture(), block, deadline)
-            .await
-            .map_err(verification_error)?;
-        let caller = caller.to_owned();
+        let fixture =
+            evm_receipt::refresh_simulation_fixture(self, backend.fixture(), block, wallets, deadline)
+                .await
+                .map_err(verification_error)?;
+        let caller = wallets[0].to_owned();
         let prepared = tokio::task::spawn_blocking(move || backend.with_verified_fixture(fixture, &caller));
         let backend = tokio::time::timeout_at(deadline.into(), prepared)
             .await

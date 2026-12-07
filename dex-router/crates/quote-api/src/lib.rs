@@ -719,7 +719,11 @@ impl Api {
         }
         let _quote_permit = Arc::new(self.acquire_quote_capacity(&request.chain_key)?);
         let verified_backend = self.prepare_verified_backend(
-            verified_backend, cost_backend.as_ref(), &view, &request.caller, deadline,
+            verified_backend,
+            cost_backend.as_ref(),
+            &view,
+            [&request.caller, &request.recipient],
+            deadline,
         ).await?;
         let cost_backend = cost_backend.map(|backend| verified_backend.clone().unwrap_or(backend));
         let worker_permit = _quote_permit.clone();
@@ -2550,6 +2554,7 @@ async fn run_simulation(
             api,
             backend.fixture(),
             &cached.view().reference.block,
+            [&cached.context().caller, &cached.context().recipient],
             deadline,
         )
         .await
