@@ -5,6 +5,7 @@ use crate::{
     history_queue::*,
     rpc::{build_client, provider_deadline},
     store::Store,
+    stream::advance_inner_stack_height,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
@@ -580,17 +581,13 @@ fn valid_transaction_instructions(
                 // Unknown heights preserve a bound from the observed prefix.
                 let mut height_limit = 1u64;
                 rows.iter().all(|instruction| {
-                    height_limit += 1;
-                    if !instruction["stackHeight"].is_null() {
-                        let Some(height) = instruction["stackHeight"]
-                            .as_u64()
-                            .filter(|height| (2..=height_limit).contains(height))
-                        else {
-                            return false;
-                        };
-                        height_limit = height;
+                    let raw_height = &instruction["stackHeight"];
+                    let height = raw_height.as_u64();
+                    if height.is_none() && !raw_height.is_null() {
+                        return false;
                     }
-                    valid_compiled_instruction(instruction, 0..actual_accounts, actual_accounts)
+                    advance_inner_stack_height(&mut height_limit, height)
+                        && valid_compiled_instruction(instruction, 0..actual_accounts, actual_accounts)
                 })
             })
         })

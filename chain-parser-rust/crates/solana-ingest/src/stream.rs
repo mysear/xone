@@ -10,6 +10,8 @@
 use rocksdb::{DBRecoveryMode, IteratorMode, Options, WriteBatch, WriteOptions, DB};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use solana_instruction_error::InstructionError;
+use solana_transaction_error::TransactionError;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -2156,15 +2158,15 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     }
     let meta = f.bytes(4)?;
     let status = fields(meta, limits)?;
-    let failed = status.optional_bytes(1)?.is_some();
+    let failure = project_transaction_failure(&status, limits)?;
     let (instruction_count, inner_instruction_count) =
-        project_transaction_instructions(&message, &status, static_keys, failed, limits)?;
+        project_transaction_instructions(&message, &status, static_keys, failure.as_ref(), limits)?;
     Ok(TransactionUpdate {
         bank,
         index: f.number(5)?,
         is_vote: f.boolean(2)?,
         signature,
-        failed,
+        failed: failure.is_some(),
         fee_lamports: status.number(2)?,
         compute_units_consumed: status.optional_number(16)?,
         cost_units: status.optional_number(17)?,
@@ -2175,11 +2177,53 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     })
 }
 
+fn project_transaction_failure(
+    status: &Fields<'_>,
+    limits: StreamLimits,
+) -> Result<Option<TransactionError>> {
+    let Some(error) = status.optional_bytes(1)? else {
+        return Ok(None);
+    };
+    let invalid = || err("STREAM_TRANSACTION_ERROR_PAYLOAD");
+    let error = fields(error, limits)?;
+    error.allowed(&[1])?;
+    let mut payload = error.bytes(1).map_err(|_| invalid())?;
+    let decoded = wincode::deserialize_from::<TransactionError>(&mut payload).map_err(|_| invalid())?;
+    // Older validators attached a bincode string to BorshIoError. Validate
+    // its exact length and encoding without copying it or changing raw meta.
+    if payload.is_empty() {
+        return Ok(Some(decoded));
+    }
+    let legacy_borsh = matches!(
+        decoded,
+        TransactionError::InstructionError(_, InstructionError::BorshIoError)
+    );
+    let valid_message = payload.split_first_chunk::<8>().is_some_and(|(size, message)| {
+        u64::from_le_bytes(*size) == message.len() as u64 && std::str::from_utf8(message).is_ok()
+    });
+    if !legacy_borsh || !valid_message {
+        return Err(invalid());
+    }
+    Ok(Some(decoded))
+}
+
+/// Follow recorded invocations while allowing older receipts to omit heights.
+pub(crate) fn advance_inner_stack_height(height_limit: &mut u64, height: Option<u64>) -> bool {
+    *height_limit += 1;
+    if let Some(height) = height {
+        if !(2..=(*height_limit).min(u64::from(u32::MAX))).contains(&height) {
+            return false;
+        }
+        *height_limit = height;
+    }
+    true
+}
+
 fn project_transaction_instructions(
     message: &Fields<'_>,
     status: &Fields<'_>,
     static_keys: u64,
-    failed: bool,
+    failure: Option<&TransactionError>,
     limits: StreamLimits,
 ) -> Result<(u64, u64)> {
     let versioned = message.boolean(5)?;
@@ -2207,12 +2251,18 @@ fn project_transaction_instructions(
             actual_loaded[position] += 1;
         }
     }
+    let failed_instruction = match failure {
+        Some(TransactionError::InstructionError(index, _)) => Some(u64::from(*index)),
+        _ => None,
+    };
     // A fee-only failure can stop before lookup accounts are loaded.
-    if actual_loaded != expected_loaded && !(failed && actual_loaded == [0, 0]) {
+    let before_execution = failure.is_some()
+        && failed_instruction.is_none()
+        && status.repeated(5).next().is_none();
+    if actual_loaded != expected_loaded && !(before_execution && actual_loaded == [0, 0]) {
         return Err(err("STREAM_TRANSACTION_ACCOUNT_LAYOUT"));
     }
-    let check_instruction = |instruction, programs: std::ops::Range<u64>, accounts_limit, inner| {
-        let instruction = fields(instruction, limits)?;
+    let check_instruction = |instruction: &Fields<'_>, programs: std::ops::Range<u64>, accounts_limit| {
         if !programs.contains(&instruction.number(1)?)
             || instruction.optional_bytes(2)?.is_some_and(|accounts| {
                 accounts.iter().any(|index| u64::from(*index) >= accounts_limit)
@@ -2220,19 +2270,18 @@ fn project_transaction_instructions(
         {
             return Err(err("STREAM_TRANSACTION_INSTRUCTION_INDEX"));
         }
-        if inner
-            && instruction
-                .optional_number(4)?
-                .is_some_and(|height| !(2..=u64::from(u32::MAX)).contains(&height))
-        {
-            return Err(err("STREAM_TRANSACTION_INNER_STACK_HEIGHT"));
-        }
         Ok(())
     };
     let mut instructions = 0;
     for instruction in message.repeated(4) {
-        check_instruction(instruction?, 1..static_keys, keys, false)?;
+        check_instruction(&fields(instruction?, limits)?, 1..static_keys, keys)?;
         instructions += 1;
+    }
+    if failed_instruction.is_some_and(|index| index >= instructions) {
+        return Err(err("STREAM_TRANSACTION_FAILURE_INDEX"));
+    }
+    if status.boolean(10)? && status.repeated(5).next().is_some() {
+        return Err(err("STREAM_TRANSACTION_INNER_GROUP"));
     }
     let mut inner = 0;
     let actual_keys = static_keys + actual_loaded[0] + actual_loaded[1];
@@ -2240,12 +2289,20 @@ fn project_transaction_instructions(
     for group in status.repeated(5) {
         let group = fields(group?, limits)?;
         let index = group.number(1)?;
-        if index >= instructions || previous_group.is_some_and(|previous| index <= previous) {
+        if index >= instructions
+            || previous_group.is_some_and(|previous| index <= previous)
+            || failed_instruction.is_some_and(|failed| index > failed)
+        {
             return Err(err("STREAM_TRANSACTION_INNER_GROUP"));
         }
         previous_group = Some(index);
+        let mut height_limit = 1;
         for instruction in group.repeated(2) {
-            check_instruction(instruction?, 0..actual_keys, actual_keys, true)?;
+            let instruction = fields(instruction?, limits)?;
+            check_instruction(&instruction, 0..actual_keys, actual_keys)?;
+            if !advance_inner_stack_height(&mut height_limit, instruction.optional_number(4)?) {
+                return Err(err("STREAM_TRANSACTION_INNER_STACK_HEIGHT"));
+            }
             inner += 1;
         }
     }

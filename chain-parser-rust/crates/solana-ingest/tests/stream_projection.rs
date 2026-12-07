@@ -1,5 +1,7 @@
 //! Wire fixtures follow the pinned upstream geyser.proto tag numbers, independently
 //! of the parser implementation; no generated transaction re-encoding is involved.
+use solana_instruction_error::InstructionError;
+use solana_transaction_error::TransactionError;
 use xone_solana_ingest::stream::*;
 fn varint(mut n: u64) -> Vec<u8> {
     let mut out = vec![];
@@ -77,6 +79,113 @@ fn signed_transaction(signature_byte: u8) -> Vec<u8> {
 fn tx_meta() -> Vec<u8> {
     [bytes(1, &bytes(1, &[0, 0, 0, 0])), scalar(2, 5000), scalar(16, 42)].concat()
 }
+
+fn project_instruction_receipt(
+    failure: &[u8],
+    groups: &[(u64, &[Option<u64>])],
+    omitted: bool,
+    lookup: bool,
+) -> xone_domain::Result<YellowstoneEvent> {
+    let mut message = [
+        bytes(1, &scalar(1, 1)),
+        bytes(2, &[9; 32]),
+        bytes(2, &[10; 32]),
+        bytes(3, &[11; 32]),
+        bytes(4, &scalar(1, 1)),
+        bytes(4, &scalar(1, 1)),
+    ]
+    .concat();
+    if lookup {
+        message.extend(scalar(5, 1));
+        message.extend(bytes(6, &[bytes(1, &[12; 32]), bytes(2, &[0])].concat()));
+    }
+    let transaction = [bytes(1, &[4; 64]), bytes(2, &message)].concat();
+    let mut meta = [bytes(1, &bytes(1, failure)), scalar(2, 5000)].concat();
+    for (index, heights) in groups {
+        let mut group = scalar(1, *index);
+        for height in *heights {
+            let mut instruction = scalar(1, 1);
+            if let Some(height) = height {
+                instruction.extend(scalar(4, *height));
+            }
+            group.extend(bytes(2, &instruction));
+        }
+        meta.extend(bytes(5, &group));
+    }
+    if omitted {
+        meta.extend(scalar(10, 1));
+    }
+    let info = [bytes(1, &[4; 64]), bytes(3, &transaction), bytes(4, &meta)].concat();
+    let raw = bytes(4, &[bytes(1, &info), scalar(2, 11), scalar(3, 123)].concat());
+    project_yellowstone(&record(raw), limits())
+}
+
+#[test]
+fn failed_transaction_allows_recorded_cpi_through_the_failing_instruction() {
+    let failure = |index| {
+        wincode::serialize(&TransactionError::InstructionError(index, InstructionError::Custom(7)))
+            .unwrap()
+    };
+    let error = failure(0);
+    let YellowstoneEvent::Transaction(tx) =
+        project_instruction_receipt(&error, &[(0, &[None, Some(3), Some(2)])], false, false)
+            .unwrap()
+    else {
+        panic!()
+    };
+    assert!(tx.failed);
+    assert_eq!(tx.instruction_count, 2);
+    assert_eq!(tx.inner_instruction_count, 3);
+
+    for (groups, omitted, reason) in [
+        (&[(1, &[Some(2)][..])][..], false, "STREAM_TRANSACTION_INNER_GROUP"),
+        (
+            &[(0, &[Some(3)][..])][..],
+            false,
+            "STREAM_TRANSACTION_INNER_STACK_HEIGHT",
+        ),
+        (
+            &[(0, &[Some(2), Some(4)][..])][..],
+            false,
+            "STREAM_TRANSACTION_INNER_STACK_HEIGHT",
+        ),
+        (&[(0, &[Some(2)][..])][..], true, "STREAM_TRANSACTION_INNER_GROUP"),
+    ] {
+        assert_eq!(
+            project_instruction_receipt(&error, groups, omitted, false).unwrap_err().0,
+            reason
+        );
+    }
+    assert_eq!(
+        project_instruction_receipt(&failure(2), &[], true, false).unwrap_err().0,
+        "STREAM_TRANSACTION_FAILURE_INDEX"
+    );
+    assert_eq!(
+        project_instruction_receipt(&error, &[], true, true).unwrap_err().0,
+        "STREAM_TRANSACTION_ACCOUNT_LAYOUT"
+    );
+    let loading_failure = wincode::serialize(&TransactionError::AddressLookupTableNotFound).unwrap();
+    assert!(project_instruction_receipt(&loading_failure, &[], true, true).is_ok());
+}
+
+#[test]
+fn transaction_error_checks_payload_and_legacy_borsh_message() {
+    let mut error =
+        wincode::serialize(&TransactionError::InstructionError(0, InstructionError::BorshIoError))
+            .unwrap();
+    assert!(project_instruction_receipt(&error, &[], true, false).is_ok());
+    error.extend(3u64.to_le_bytes());
+    error.extend(b"old");
+    assert!(project_instruction_receipt(&error, &[], true, false).is_ok());
+    error.pop();
+    for invalid in [&[][..], &[0, 0, 0, 0, 1], &error] {
+        assert_eq!(
+            project_instruction_receipt(invalid, &[], true, false).unwrap_err().0,
+            "STREAM_TRANSACTION_ERROR_PAYLOAD"
+        );
+    }
+}
+
 fn full_block() -> Vec<u8> {
     [
         scalar(1, 11),
