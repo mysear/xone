@@ -3958,14 +3958,18 @@ impl HistoryRuntime {
                 for (slot, height) in heights {
                     if let Some((older_slot, older_height)) = prior {
                         let distance = height.checked_sub(older_height);
-                        let parent = parents[&slot];
-                        let possible = if parent == older_slot {
-                            1..=1
-                        } else {
-                            let known = parents.range((older_slot + 1)..=parent).count() as u64;
-                            let unlisted_parent = u64::from(!parents.contains_key(&parent));
-                            (1 + known + unlisted_parent)..=parent - older_slot + 1
-                        };
+                        let mut produced = BTreeSet::new();
+                        let mut skipped = 0;
+                        for (&child, &parent) in parents.range((older_slot + 1)..=slot) {
+                            produced.insert(child);
+                            if parent > older_slot {
+                                produced.insert(parent);
+                            }
+                            // An earlier ancestry pass rejected links that
+                            // skip another verified anchor. These gaps are disjoint.
+                            skipped += child - parent - 1;
+                        }
+                        let possible = produced.len() as u64..=slot - older_slot - skipped;
                         if !distance.is_some_and(|count| possible.contains(&count)) {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                         }
