@@ -311,10 +311,8 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 			return batch, nil, err
 		}
 		ctx = evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
-			if ref.ChainKey == adapter.Chain.Key && ref.Number == height {
-				if err := check(ref); err != nil {
-					return errors.Join(evm.ErrPinnedBlockMismatch, err)
-				}
+			if err := check(ref); err != nil {
+				return errors.Join(evm.ErrPinnedBlockMismatch, err)
 			}
 			return nil
 		})
@@ -372,11 +370,15 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 		}
 		return domain.FactBatch{}, nil, err
 	}
+	return batch, historyCandidateProjection(candidates), nil
+}
+
+func historyCandidateProjection(candidates []ingest.FactoryCandidate) []reducer.HistoryCandidate {
 	hints := make([]reducer.HistoryCandidate, 0, len(candidates))
 	for _, c := range candidates {
 		hints = append(hints, reducer.HistoryCandidate{PoolID: c.Pool, Protocol: c.Version, Token0: c.Token0, Token1: c.Token1, Factory: c.Factory})
 	}
-	return batch, hints, nil
+	return hints
 }
 
 // AddHistorySourceStatus augments the normal authenticated status response.

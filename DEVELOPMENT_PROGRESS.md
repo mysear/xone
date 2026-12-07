@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- EVM 历史补扫将已提交的相邻块、作业基线和当前基线固定到原生证明读链。Avalanche 的结算证明及 Ethereum、OP 的费用父块读取都复核遇到的固定区块，离线回放同样执行这些核对。重解码在读取旧归档索引时复核当前领取，并用原 owner 回执同时核对事实和工厂目录摘要。新增旧领取、后继锚点、归档目录篡改与空目录兼容的回归，功能测试待统一执行。 [领取边界](chain-parser-go/internal/reducer/history_queue.go) · [归档重放](chain-parser-go/internal/service/native_history_proof.go)
+
 - EVM 的 VERIFIED ExactIn 和 ExactOut 在有费用排序时，先独立验证已有费用证据的方案。若这些方案均未过关，可用剩余共享方案名额，对暂缺估值或费用仿真预算的候选按毛额依次独立验证。已有回滚、收付款不符或执行器不支持证据的候选排除在外。只有独立验证成功的方案可替换报价，原费用比较单独保留。报价策略更新为 `/142`，功能测试待统一执行。 [验证顺序](dex-router/crates/quote-api/src/quote_verification.rs) · [费用与资格](dex-router/crates/quote-api/src/candidate_costs.rs)
 
 - Solana 历史页通过原始交易正文、签名清单、槽位和两端边界的完整校验后才确定采集来源。正文或签名冲突时，在同一领取内换源重读整页，共用原有 RPC 期限与累计字节预算。取消时仍保留并发名额，直到已开始的校验退出。最终提交继续复核原领取和相邻已提交页。扩展常规服务回归覆盖块头一致但正文缺失及签名块头冲突，功能测试待统一执行。 [历史补扫](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [主备回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)

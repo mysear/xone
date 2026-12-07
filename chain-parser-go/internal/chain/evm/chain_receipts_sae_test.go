@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -70,6 +71,19 @@ func TestSAEActualSettlementProvesCurrentExecution(t *testing.T) {
 	}
 	if err := VerifyChainReceiptRoot(context.Background(), proof.ChainKey, target, coverage.CanonicalReceipts); err == nil {
 		t.Fatal("old own-header authority must remain unsupported-before")
+	}
+	successor, err := VerifyChainHeaderJSON(context.Background(), proof.ChainKey, proof.Headers[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := blockReference(proof.ChainKey, successor.Block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.Hash = "0x" + strings.Repeat("ab", 32)
+	ctx := WithPinnedBlockReference(context.Background(), ref)
+	if _, err = VerifySAEExecutionProof(ctx, target, proof, nativeProofTestLimits()); !errors.Is(err, ErrPinnedBlockMismatch) {
+		t.Fatal("an archived proof ignored the pinned successor", err)
 	}
 }
 func TestSAERejectsIncompleteOrTamperedSettlement(t *testing.T) {

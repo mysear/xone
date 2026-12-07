@@ -50,6 +50,9 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		if e != nil {
 			return out, e
 		}
+		if e = checkBlockReference(ctx, proof.ChainKey, header.Block); e != nil {
+			return out, e
+		}
 		height, _ := canonicalIndex(header.Block.Number)
 		if header.SettledHeight == nil {
 			return out, errors.New("SAE_ACTIVATION_REQUIRED")

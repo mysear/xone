@@ -140,7 +140,7 @@ func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, req
 	proofCtx := block.NativeBodyProof.withObservedSettlement(ctx)
 	var coverage VerifiedReceiptCoverage
 	if archived != nil {
-		coverage, err = VerifyNativeReceiptEvidence(ctx, a.Chain.Key, block, *archived, limits)
+		coverage, err = VerifyNativeReceiptEvidence(proofCtx, a.Chain.Key, block, *archived, limits)
 	} else {
 		coverage, err = a.readNativeReceiptCoverageCached(proofCtx, block, a.Chain.ReceiptsMode, limits, block.NativeBodyProof)
 	}

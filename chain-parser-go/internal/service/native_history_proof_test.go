@@ -11,9 +11,46 @@ import (
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/reducer"
 	"xone/chain-parser-go/internal/rpc"
 )
+
+func TestHistoryReplayOwnerBindsFactoryProjection(t *testing.T) {
+	block := domain.BlockRef{ChainKey: "evm:1", Number: 10}
+	evidence := evm.NativeHistoryEvidence{
+		ScopeDatasetID: "original-scope",
+		Facts:          domain.FactBatch{Blocks: []domain.FactBlock{{Block: block}}},
+		Candidates:     []ingest.FactoryCandidate{{Pool: "pool", Version: "uniswap-v2", Factory: "factory"}},
+	}
+	facts, err := domain.Hash(evidence.Facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := domain.Hash(historyCandidateProjection(evidence.Candidates))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := reducer.HistoryRawReceipt{
+		Block: block, DatasetID: evidence.ScopeDatasetID, FactsDigest: facts, CatalogDigest: catalog,
+	}
+	if err = validateHistoryReplayOwner(owner, evidence); err != nil {
+		t.Fatal(err)
+	}
+	evidence.Candidates[0].Factory = "other-factory"
+	if err = validateHistoryReplayOwner(owner, evidence); err == nil {
+		t.Fatal("changed factory projection matched the original receipt")
+	}
+	evidence.Candidates = nil
+	owner.CatalogDigest, err = domain.Hash([]reducer.HistoryCandidate(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = validateHistoryReplayOwner(owner, evidence); err != nil {
+		t.Fatal("legacy empty catalog could not be replayed", err)
+	}
+}
 
 func TestNativeHistoryActualPublicOwnedArchiveAndReplay(t *testing.T) {
 	f := nativeServicePublicFixture(t, "avalanche-current")

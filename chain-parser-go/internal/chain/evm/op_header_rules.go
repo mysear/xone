@@ -162,5 +162,8 @@ func verifyOPFeeParent(ctx context.Context, chainKey string, child ChainHeaderCo
 	if err != nil {
 		return err
 	}
+	if err = checkBlockReference(ctx, chainKey, parent.Block); err != nil {
+		return err
+	}
 	return verifyOPParentBaseFee(parent.opFeeHeader, child.opFeeHeader)
 }

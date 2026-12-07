@@ -623,6 +623,19 @@ func TestHistoryQueueRejectsBrokenBaselineAnchorAndAdjacentBlocks(t *testing.T) 
 	if e = check(historyBatch(2).Blocks[0].Block); !errors.Is(e, ErrHistoryBaselineAnchor) {
 		t.Fatal("read bounds missed the invalid baseline boundary", e)
 	}
+	ancestor := historyBatch(1).Blocks[0].Block
+	if e = check(ancestor); e != nil {
+		t.Fatal("committed predecessor could not qualify the proof", e)
+	}
+	ancestor.TimestampMS++
+	if e = check(ancestor); !errors.Is(e, ErrHistoryParentDiscontinuity) {
+		t.Fatal("proof accepted different metadata at a committed predecessor", e)
+	}
+	successor := snap.Reference.Block
+	successor.Hash = "0x" + strings.Repeat("ef", 32)
+	if e = check(successor); !errors.Is(e, ErrHistoryBaselineAnchor) {
+		t.Fatal("proof accepted another branch at the committed successor", e)
+	}
 	if e = q.Complete(ctx, c, historyBatch(2), nil); e == nil {
 		t.Fatal("accepted suffix not linking to declared online baseline")
 	}
@@ -1090,6 +1103,9 @@ func TestHistoryDatasetRebindDefersOverflowUntilClaimCapacityReturns(t *testing.
 		}
 		if err = q.Complete(ctx, claim, historyBatch(height), nil); err != nil {
 			t.Fatal(err)
+		}
+		if _, _, replayErr = q.PreviousReplayInput(ctx, claim); !errors.Is(replayErr, ErrHistoryClaim) {
+			t.Fatal("a completed claim could still resolve a replay input", replayErr)
 		}
 	}
 	status, err = q.Status(ctx)

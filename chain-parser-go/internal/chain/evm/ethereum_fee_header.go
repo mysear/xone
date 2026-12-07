@@ -26,6 +26,9 @@ func verifyEthereumFeeParent(ctx context.Context, child ChainHeaderCommitment, r
 	if err != nil {
 		return err
 	}
+	if err = checkBlockReference(ctx, "evm:1", parent.Block); err != nil {
+		return err
+	}
 	return verifyEthereumParentBaseFee(parent.ethFeeHeader, child.ethFeeHeader)
 }
 

@@ -1620,10 +1620,10 @@ type historyReadAnchors struct {
 	predecessor, successor domain.BlockRef
 }
 
-// ClaimBlockCheck captures only the immutable block references for an active
-// history claim. The returned check is safe to use during concurrent source
-// validation and never holds an owner lock during network work. Complete
-// checks the history revision and loads the current bounds again.
+// ClaimBlockCheck freezes the target bounds and known neighboring headers for
+// an active claim. A proof can include additional heights, such as a settling
+// successor. Those headers must match any already committed identity at their
+// height. Complete loads the current bounds again before publishing facts.
 func (q *HistoryQueue) ClaimBlockCheck(ctx context.Context, claim HistoryClaim) (func(domain.BlockRef) error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1642,7 +1642,7 @@ func (q *HistoryQueue) ClaimBlockCheck(ctx context.Context, claim HistoryClaim) 
 	if err != nil {
 		return nil, err
 	}
-	return anchors.check, ctx.Err()
+	return anchors.checkProofHeader, ctx.Err()
 }
 
 func (q *HistoryQueue) historyReadAnchors(d historyQueueDisk, j *HistoryJob, height uint64) (historyReadAnchors, error) {
@@ -1706,6 +1706,26 @@ func (a historyReadAnchors) check(block domain.BlockRef) error {
 		}
 		if child.TimestampMS < parent.TimestampMS {
 			return ErrHistoryTimestampDiscontinuity
+		}
+	}
+	return nil
+}
+
+func (a historyReadAnchors) checkProofHeader(block domain.BlockRef) error {
+	if block.ChainKey != a.chain {
+		return ErrHistoryClaim
+	}
+	if block.Number == a.height {
+		return a.check(block)
+	}
+	for _, anchor := range [...]domain.BlockRef{a.baseline, a.current} {
+		if anchor.ChainKey != "" && (block.Number == anchor.Number || block.Hash == anchor.Hash) && block != anchor {
+			return ErrHistoryBaselineAnchor
+		}
+	}
+	for _, neighbor := range [...]domain.BlockRef{a.predecessor, a.successor} {
+		if neighbor.ChainKey != "" && (block.Number == neighbor.Number || block.Hash == neighbor.Hash) && block != neighbor {
+			return ErrHistoryParentDiscontinuity
 		}
 	}
 	return nil
@@ -1775,6 +1795,13 @@ func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryCla
 	}
 	q.store.mu.RLock()
 	defer q.store.mu.RUnlock()
+	d, err := q.load(true)
+	if err != nil {
+		return receipt, raw, err
+	}
+	if _, err = q.claimed(&d, claim, true); err != nil {
+		return receipt, raw, err
+	}
 	var input historyReplayInput
 	if err := q.readLocked(historyReplayKey(claim.Height), &input); err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
@@ -1782,7 +1809,7 @@ func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryCla
 		}
 		return receipt, raw, err
 	}
-	receipt, err := q.rawReceiptLocked(input.Group)
+	receipt, err = q.rawReceiptLocked(input.Group)
 	if err != nil {
 		return receipt, raw, err
 	}

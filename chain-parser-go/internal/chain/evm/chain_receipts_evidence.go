@@ -85,6 +85,9 @@ func VerifyNativeReceiptEvidence(ctx context.Context, chainKey string, target Ra
 		if !sameReceiptAnchor(target, header.Block) {
 			return out, errors.New("NATIVE_EVIDENCE_TARGET_IDENTITY")
 		}
+		if err = checkBlockReference(ctx, chainKey, header.Block); err != nil {
+			return out, err
+		}
 		// Version 1 archives can predate parent retention.
 		if hasOPParent {
 			if err = budget.charge(len(evidence.OPFeeParent)); err != nil {

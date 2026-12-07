@@ -157,10 +157,8 @@ func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter
 	if err != nil {
 		return domain.FactBatch{}, nil, err
 	}
-	factsDigest, err := domain.Hash(evidence.Facts)
-	if err != nil || factsDigest != previous.FactsDigest || evidence.ScopeDatasetID != previous.DatasetID ||
-		len(evidence.Facts.Blocks) != 1 || evidence.Facts.Blocks[0].Block != previous.Block {
-		return domain.FactBatch{}, nil, errors.New("HISTORY_NATIVE_REPLAY_OWNER_MISMATCH")
+	if err = validateHistoryReplayOwner(previous, evidence); err != nil {
+		return domain.FactBatch{}, nil, err
 	}
 	batch, candidates, usedArchive, err := adapter.ReprojectHistory(ctx, tag, evidence)
 	if err != nil {
@@ -176,4 +174,26 @@ func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter
 		step.Parents = append(step.Parents, previous.Group)
 	}
 	return batch, candidates, nil
+}
+
+func validateHistoryReplayOwner(previous reducer.HistoryRawReceipt, evidence evm.NativeHistoryEvidence) error {
+	mismatch := errors.New("HISTORY_NATIVE_REPLAY_OWNER_MISMATCH")
+	factsDigest, err := domain.Hash(evidence.Facts)
+	if err != nil || factsDigest != previous.FactsDigest || evidence.ScopeDatasetID != previous.DatasetID ||
+		len(evidence.Facts.Blocks) != 1 || evidence.Facts.Blocks[0].Block != previous.Block {
+		return mismatch
+	}
+	catalog := historyCandidateProjection(evidence.Candidates)
+	catalogDigest, err := domain.Hash(catalog)
+	if err != nil {
+		return mismatch
+	}
+	if catalogDigest != previous.CatalogDigest && len(catalog) == 0 {
+		// Existing owner receipts may encode an empty projection as null.
+		catalogDigest, err = domain.Hash([]reducer.HistoryCandidate(nil))
+	}
+	if err != nil || catalogDigest != previous.CatalogDigest {
+		return mismatch
+	}
+	return nil
 }
