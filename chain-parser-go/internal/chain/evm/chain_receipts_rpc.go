@@ -684,6 +684,9 @@ func (r *nativeProofReader) saeCoverage(target RawBlock, targetHeader ChainHeade
 		if err != nil {
 			return empty, err
 		}
+		if err = validateReceiptsContext(r.ctx, header.Block, receipts); err != nil {
+			return empty, err
+		}
 		block.Receipts = receipts
 		window = append(window, block)
 		if n == end {
