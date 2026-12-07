@@ -1366,16 +1366,16 @@ fn optimize_inner<'a>(
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
             let can_continue = move || execution.check_deadline().is_ok();
-            let seeds = capacity_seeds(
+            let mut seeds = capacity_seeds(
                 &by_id, input, splits, None, false, &[], efficient_probes.iter().copied(), can_continue,
             )
             .chain(capacity_seeds(&by_id, input, splits, None, false, &[], probes, can_continue));
-            for seed in seeds {
-                if solver.evaluations == limits.max_evaluations
-                    || (solver.best.is_some() && solver.evaluations >= improvement_limit)
-                {
+            while solver.evaluations < limits.max_evaluations
+                && (solver.best.is_none() || solver.evaluations < improvement_limit)
+            {
+                let Some(seed) = seeds.next() else {
                     break;
-                }
+                };
                 if let Some(mut plan) = capacity_grid_plan(input, limits.parts, &seed) {
                     let mut start = 0;
                     for (_, width) in &mut plan {
