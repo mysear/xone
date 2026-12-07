@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Go 解析器新增内部历史成交分页 `GET /internal/chains/{chain}/history/swaps`。按区块和可选池标识返回规范成交，读取后续页时携带数据集、修订及块哈希。沿用内部授权及流动性分页的读取规则，重组或数据集换版后，旧游标会收到冲突响应。 [历史事件接口](chain-parser-go/internal/service/history_events.go)
+
+- 含单例 CL 池的已准入路线在网格最小分片仍超出已知容量时，可继续向更小的金额或目标输出探测。ExactIn 与 ExactOut 的候选都由整条路线重新报价，ExactOut 同时检查最大支付量。每条路线继续受四次额外探测上限和原请求预算约束。报价策略更新为 `/103`。 [ExactIn](dex-router/crates/routing/src/lib.rs) · [ExactOut](dex-router/crates/routing/src/exact_out.rs)
+
 - EVM 原生历史回补支持已配置的 Pancake Infinity CL 无 hook 静态费池。解码 CLPoolManager 的初始化、仓位变更和成交，并核对池参数、方向协议费和合并费。历史成交保留两个费用值，与 Uniswap V4 原归档版本兼容。 [历史解析](chain-parser-go/internal/chain/evm/singleton_history.go) · [固定版本 ABI](https://github.com/pancakeswap/infinity-core/blob/3c5ef1be1f71442d8bc60cc6fd11f9c677b714df/src/pool-cl/interfaces/ICLPoolManager.sol)
 
 - 单跳单例 CL 路线无法满足整单、但已有可用分片时，ExactIn 和 ExactOut 在已验证分片与整单之间最多增加四次探测。只保留实际完成复算的金额，使用原遍历、候选及时间预算，ExactOut 同时受用户最大支付量约束。报价策略更新为 `/102`。 [候选容量](dex-router/crates/routing/src/lib.rs)

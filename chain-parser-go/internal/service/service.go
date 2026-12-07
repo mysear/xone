@@ -867,6 +867,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/chains/{chain}/history/liquidity", func(w http.ResponseWriter, r *http.Request) {
 		s.historyLiquidity(w, r, write)
 	})
+	mux.HandleFunc("GET /internal/chains/{chain}/history/swaps", func(w http.ResponseWriter, r *http.Request) {
+		s.historySwaps(w, r, write)
+	})
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, r *http.Request) {
 		live := !s.closed.Load()
 		for _, store := range s.stores {

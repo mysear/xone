@@ -430,7 +430,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V28";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V29";
 pub const MAX_SINGLETON_CAPACITY_PROBES: usize = 4;
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
@@ -806,11 +806,14 @@ fn balanced_split_probes<'a>(
 enum SingletonCapacityProbe<T> {
     Filled(T),
     Limit,
+    BelowMinimum,
     Stop,
 }
 
-fn single_cl_pool(edges: &[Edge]) -> bool {
-    matches!(edges, [edge] if xone_protocol_math::singleton::supports_exact_out(&edge.protocol))
+fn has_singleton_cl(edges: &[Edge]) -> bool {
+    edges
+        .iter()
+        .any(|edge| xone_protocol_math::singleton::supports_exact_out(&edge.protocol))
 }
 
 fn singleton_capacity_limited(error: &xone_domain::Error) -> bool {
@@ -822,6 +825,19 @@ fn singleton_capacity_limited(error: &xone_domain::Error) -> bool {
             | "SINGLETON_INPUT_INT256_RANGE"
             | "SINGLETON_OUTPUT_INT256_RANGE"
     )
+}
+
+fn singleton_probe_error<T>(error: &xone_domain::Error) -> SingletonCapacityProbe<T> {
+    if singleton_capacity_limited(error) {
+        SingletonCapacityProbe::Limit
+    } else if matches!(
+        error.0.as_str(),
+        "INSUFFICIENT_OUTPUT" | "SINGLETON_HOOK_INPUT_TOO_SMALL" | "SINGLETON_HOOK_OUTPUT_TOO_SMALL"
+    ) {
+        SingletonCapacityProbe::BelowMinimum
+    } else {
+        SingletonCapacityProbe::Stop
+    }
 }
 
 fn refine_singleton_capacity<T>(
@@ -843,6 +859,7 @@ fn refine_singleton_capacity<T>(
                 best = Some((midpoint, quote));
             }
             SingletonCapacityProbe::Limit => upper = midpoint,
+            SingletonCapacityProbe::BelowMinimum => lower = midpoint,
             SingletonCapacityProbe::Stop => break,
         }
     }
@@ -863,6 +880,25 @@ fn singleton_capacity_refinement_keeps_the_largest_verified_midpoint() {
     }).unwrap().unwrap();
     assert_eq!(best.0.to_string(), "812");
     assert_eq!(best.0, best.1);
+}
+
+#[test]
+fn singleton_capacity_refinement_can_find_a_fill_below_the_smallest_grid_size() {
+    let grid_minimum: Amount = "500".parse().unwrap();
+    let minimum_fill: Amount = "300".parse().unwrap();
+    let maximum_fill: Amount = "340".parse().unwrap();
+    let best = refine_singleton_capacity(&Amount::zero(), &grid_minimum, |mid| {
+        Ok(if mid < &minimum_fill {
+            SingletonCapacityProbe::BelowMinimum
+        } else if mid > &maximum_fill {
+            SingletonCapacityProbe::Limit
+        } else {
+            SingletonCapacityProbe::Filled(mid.clone())
+        })
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(best.0.to_string(), "312");
 }
 
 struct PathPrefix {
@@ -1964,6 +2000,8 @@ fn search_candidates_inner(
                 if e.to == buy {
                     let mut candidate = None;
                     let mut rate: Option<(Amount, Amount)> = None;
+                    let singleton = split_parts > 1 && has_singleton_cl(&next);
+                    let mut singleton_limit: Option<&Amount> = None;
                     for probe_index in 0..probes.len() {
                         let amount = if probe_index == 0 || candidate.is_some() {
                             &probes[probe_index]
@@ -2009,8 +2047,9 @@ fn search_candidates_inner(
                                     if let Some(path) =
                                         candidate.as_mut().filter(|path| path.amount_in != *input)
                                     {
-                                        if single_cl_pool(&next) {
-                                            let refined = refine_singleton_capacity(amount, input, |probe| {
+                                        if singleton {
+                                            let upper = singleton_limit.unwrap_or(input);
+                                            let refined = refine_singleton_capacity(amount, upper, |probe| {
                                                 if evaluations + prefix_evaluations >= budget.max_expansions {
                                                     exhausted = true;
                                                     return Ok(SingletonCapacityProbe::Stop);
@@ -2023,8 +2062,7 @@ fn search_candidates_inner(
                                                 evaluations += 1;
                                                 Ok(match split_rate_budget.probe(|| probe_path(&next, probe, funds)) {
                                                     Ok(output) => SingletonCapacityProbe::Filled(output),
-                                                    Err(error) if singleton_capacity_limited(&error) => SingletonCapacityProbe::Limit,
-                                                    Err(_) => SingletonCapacityProbe::Stop,
+                                                    Err(error) => singleton_probe_error(&error),
                                                 })
                                             })?;
                                             if let Some((larger, output)) = refined {
@@ -2066,6 +2104,9 @@ fn search_candidates_inner(
                                 }
                             }
                             Err(e) => {
+                                if singleton && singleton_capacity_limited(&e) {
+                                    singleton_limit = Some(singleton_limit.map_or(amount, |previous| previous.min(amount)));
+                                }
                                 if ![
                                     "PANCAKE_LM_RAW_BALANCE",
                                     "PANCAKE_LM_FEE_GROWTH_WIDTH",
@@ -2149,6 +2190,33 @@ fn search_candidates_inner(
                                     break;
                                 }
                             }
+                        }
+                    }
+                    if let Some(upper) = singleton_limit.filter(|_| candidate.is_none() && !exhausted && !refinement_deadline_hit) {
+                        let found = refine_singleton_capacity(&Amount::zero(), upper, |probe| {
+                            if evaluations + prefix_evaluations >= budget.max_expansions {
+                                exhausted = true;
+                                return Ok(SingletonCapacityProbe::Stop);
+                            }
+                            if cutoff_reached(has_full_path) {
+                                refinement_deadline_hit = true;
+                                return Ok(SingletonCapacityProbe::Stop);
+                            }
+                            execution.check_deadline()?;
+                            evaluations += 1;
+                            Ok(match split_rate_budget.probe(|| probe_path(&next, probe, funds)) {
+                                Ok(output) => SingletonCapacityProbe::Filled(output),
+                                Err(error) => singleton_probe_error(&error),
+                            })
+                        })?;
+                        if let Some((amount, output)) = found {
+                            rate = Some((output.clone(), amount.clone()));
+                            candidate = Some(PathQuote {
+                                amount_in: amount,
+                                amount_out: output,
+                                edges: next,
+                                tokens: next_tokens.clone(),
+                            });
                         }
                     }
                     if let (Some(path), Some((probe_out, probe_in))) = (candidate, rate) {
