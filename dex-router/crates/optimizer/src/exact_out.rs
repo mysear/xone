@@ -766,8 +766,9 @@ impl Solver<'_, '_, '_> {
                     self.evaluations + end.saturating_sub(self.evaluations) / (splits - depth);
                 let mut next = Vec::new();
                 'prefixes: for prefix in beam {
+                    self.check()?;
                     for index in 0..self.paths.len() {
-                        if self.evaluations >= layer_end || self.exhausted {
+                        if self.exhausted {
                             break 'prefixes;
                         }
                         if (depth != 0 && self.requires_first_route[index])
@@ -778,13 +779,14 @@ impl Solver<'_, '_, '_> {
                         let mut plan = prefix.clone();
                         plan.push((index, boundary));
                         if depth + 1 == splits {
-                            if !completed.contains(&plan) {
+                            if self.evaluations < layer_end && !completed.contains(&plan) {
                                 self.evaluate_grid_plan(&plan)?;
                                 completed.insert(plan);
                             }
                         } else {
                             let score = match scored_prefixes.entry(plan.clone()) {
                                 Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(_) if self.evaluations >= layer_end => continue,
                                 Entry::Vacant(entry) => {
                                     entry.insert(self.evaluate_grid_plan(&plan)?.map(|allocation| {
                                         let gross = allocation.gross_output().clone();

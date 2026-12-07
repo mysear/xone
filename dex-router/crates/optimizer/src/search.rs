@@ -1012,8 +1012,9 @@ impl Solver<'_, '_, '_> {
                 let layer_end =
                     self.evaluations + end.saturating_sub(self.evaluations) / (splits - depth);
                 for (prefix, _) in &beam {
+                    self.check_time()?;
                     for index in 0..self.paths.len() {
-                        if self.evaluations >= layer_end || self.exhausted {
+                        if self.exhausted {
                             break;
                         }
                         if prefix.iter().any(|&(p, _)| p == index) {
@@ -1022,13 +1023,14 @@ impl Solver<'_, '_, '_> {
                         let mut proposal = prefix.clone();
                         proposal.push((index, units));
                         if depth + 1 == splits {
-                            if !completed.contains(&proposal) {
+                            if self.evaluations < layer_end && !completed.contains(&proposal) {
                                 self.evaluate(&proposal)?;
                                 completed.insert(proposal);
                             }
                         } else {
                             let score = match scored_prefixes.entry(proposal.clone()) {
                                 Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(_) if self.evaluations >= layer_end => continue,
                                 Entry::Vacant(entry) => entry.insert(
                                     self.evaluate(&proposal)?
                                         .map(|allocation| allocation.net_buy_amount.0),
@@ -1039,7 +1041,7 @@ impl Solver<'_, '_, '_> {
                             }
                         }
                     }
-                    if self.evaluations >= layer_end || self.exhausted {
+                    if self.exhausted {
                         break;
                     }
                 }
