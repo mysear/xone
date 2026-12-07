@@ -17,6 +17,8 @@ type v3SwapReplay struct {
 	net       map[int]*big.Int
 	tick      int32
 	liquidity *big.Int
+	price     *big.Int
+	feePips   uint64
 }
 
 func newV3SwapReplay(parent *domain.V3State) *v3SwapReplay {
@@ -81,7 +83,8 @@ func (r *v3SwapReplay) prefix(count int) *big.Int {
 	return sum
 }
 
-func (r *v3SwapReplay) applySwap(swap *domain.ConcentratedSwapState) error {
+func (r *v3SwapReplay) applySwap(fact domain.SwapFact) error {
+	swap := fact.Concentrated
 	start, end := r.compressed(r.tick), r.compressed(swap.Tick)
 	low, high := min(start, end), max(start, end)
 	liquidity := swap.Liquidity.Big()
@@ -90,6 +93,11 @@ func (r *v3SwapReplay) applySwap(swap *domain.ConcentratedSwapState) error {
 	if low == high {
 		if r.liquidity.Cmp(liquidity) != 0 {
 			return errors.New("V3_SWAP_CROSSING_LIQUIDITY_MISMATCH")
+		}
+		if r.price != nil {
+			if err := validateV3SwapStep(r.price, swap.SqrtPriceX96.Big(), r.liquidity, r.feePips, fact); err != nil {
+				return err
+			}
 		}
 	} else if low+1 >= r.first && high < r.first+int32(r.width) {
 		if err := r.seedParentTicks(); err != nil {
@@ -105,6 +113,9 @@ func (r *v3SwapReplay) applySwap(swap *domain.ConcentratedSwapState) error {
 		}
 	}
 	r.tick, r.liquidity = swap.Tick, liquidity
+	if r.price != nil {
+		r.price = swap.SqrtPriceX96.Big()
+	}
 	return nil
 }
 
@@ -142,7 +153,12 @@ func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) er
 			continue
 		}
 		if core := pool.ConcentratedCore(); core != nil && core.TickSpacing > 0 {
-			selected[pool.PoolID] = newV3SwapReplay(core)
+			replay := newV3SwapReplay(core)
+			if (pool.Protocol == "uniswap-v3" || pool.Protocol == "pancake-v3") &&
+				pool.TokenBehavior == "standard" && pool.FeeDenominator == 1_000_000 && pool.FeeNumerator < pool.FeeDenominator {
+				replay.price, replay.feePips = core.SqrtPriceX96.Big(), pool.FeeNumerator
+			}
+			selected[pool.PoolID] = replay
 		}
 	}
 	for _, block := range blocks {
@@ -161,7 +177,7 @@ func validateSwapCrossings(parent domain.Snapshot, blocks []domain.FactBlock) er
 				position++
 			}
 			if replay := selected[swap.PoolID]; replay != nil && swap.Concentrated != nil {
-				if err := replay.applySwap(swap.Concentrated); err != nil {
+				if err := replay.applySwap(swap); err != nil {
 					return err
 				}
 			}

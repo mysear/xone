@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go 提交连续区块及已暂存重组分支时，原版静态费 Uniswap V3 和 Pancake V3 从已提交的父价格复算同一压缩 tick 区间内的成交金额。校验整数本金、费用及输出上限，兼容 ExactIn 的费用余量和 ExactOut 的取整截断。跨区间成交继续按父位图及仓位事件核对活跃流动性。补充父状态和双向取整回归，功能测试待统一执行。 [逐笔金额复算](chain-parser-go/internal/reducer/v3_amount_transition.go)
+
 - ExactIn 和 ExactOut 的两路拆单探测允许两条独立备选共同竞争。保留已验证的最佳单路线，在原候选、比较次数和遍历预算内缓存分片报价，并重算整数余量。可保留两条备选时，提升真实输出或降低所需输入的方案交由优化器复算。增加有裁剪与无裁剪的双模式回归，报价策略更新为 `/170`，功能测试待统一执行。 [独立池组合](dex-router/crates/routing/src/lib.rs)
 
 - EVM 原版 V2 在提交连续区块和已暂存的重组分支时，把同池父快照储备接入 Sync 回放，复核首笔 Swap 的余额差与乘积、首笔 Mint 的储备增量。按每个 Sync 的块时间复算储备更新时间和两边累计价格，包括 uint32、uint256 回绕，并与待提交状态核对。验证复用已经提交的父快照，旧格式缺少 Sync 事实时沿用原有校验。补充提交入口回归，功能测试待统一执行。 [父状态回放](chain-parser-go/internal/reducer/v2_transition.go) · [共享 Pair 校验](chain-parser-go/internal/domain/v2_swap.go)
