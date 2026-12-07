@@ -24,7 +24,7 @@ xone-control = { path = "../control" }
 prost.workspace = true
 # Match the transaction error wire types in the pinned Yellowstone source.
 solana-instruction-error = "=2.5.0"
-solana-transaction-error = { version = "=3.4.0", features = ["wincode"] }
+solana-transaction-error = { version = "=3.4.0", features = ["serde", "wincode"] }
 wincode = "=0.6.1"
 tonic = { version = "0.14.2", default-features = false, features = ["transport", "tls-ring", "tls-webpki-roots", "codegen", "router"] }
 tokio-stream = { version = "0.1.17", features = ["net"] }

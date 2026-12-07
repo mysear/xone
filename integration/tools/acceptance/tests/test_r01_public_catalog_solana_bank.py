@@ -355,6 +355,51 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             verify(dict(header, signatures=list(reversed(signatures))))
         with self.assertRaisesRegex(VerificationError, 'historical-bank-witness-header'):
             verify(dict(header, previousBlockhash=blockhash))
+
+        def instruction_error(index, code):
+            return {'InstructionError': [index, {'Custom': code}]}
+
+        expected = instruction_error(0, 1)
+        instruction = {'programIdIndex': 1, 'accounts': [0], 'data': ''}
+        witness_transactions = []
+        for i, row in enumerate(selected['transactions']):
+            signed = {'signatures': [row['signature']], 'message': {
+                'header': {'numRequiredSignatures': 1, 'numReadonlySignedAccounts': 0,
+                           'numReadonlyUnsignedAccounts': 1},
+                'accountKeys': [genesis, parent], 'recentBlockhash': parent,
+                'instructions': [instruction, instruction],
+            }}
+            error = expected if i == 0 else None
+            meta = {'fee': 5000, 'preBalances': [10000, 0], 'postBalances': [5000, 0],
+                    'err': error, 'status': {'Err': error} if error else {'Ok': None}}
+            row.update(failed=error is not None, error=error, fee_lamports=5000,
+                       compute_units_consumed=None, cost_units=None, instruction_count=2,
+                       inner_instruction_count=0,
+                       projection_sha256=bank.rpc_transaction_projection_sha256(signed, meta, 'legacy'))
+            witness_transactions.append({'transaction': signed, 'meta': meta, 'version': 'legacy'})
+        full_header = dict(header, transactions=witness_transactions)
+        full_params = bank.archive_signature_params(slot, True)
+
+        def verify_full(block_record):
+            report['bank_evidence_sha256'] = bank.canonical_json_digest(evidence)
+            return bank.verify_archived_bank_witness(report, checksum, chain, slot, blockhash,
+                                                     genesis_record, block_record, transaction_metadata=True)
+
+        self.assertTrue(verify_full(record('getBlock', full_params, full_header))['transaction_metadata_verified'])
+        meta = witness_transactions[0]['meta']
+        for error in (instruction_error(1, 1), instruction_error(0, 2), instruction_error(0, True)):
+            meta.update(err=error, status={'Err': error})
+            with self.assertRaisesRegex(VerificationError, 'historical-bank-witness-transaction-error'):
+                verify_full(record('getBlock', full_params, full_header))
+        substituted = record('getBlock', full_params, full_header)
+        meta.update(err=expected, status={'Err': expected})
+        with self.assertRaisesRegex(VerificationError, 'rpc-parsed-response-substitution'):
+            verify_full(substituted)
+        selected['transactions'][1].pop('error')
+        with self.assertRaisesRegex(VerificationError, 'historical-bank-witness-transaction-error'):
+            verify_full(record('getBlock', full_params, full_header))
+        report['bank_evidence_sha256'] = bank.canonical_json_digest(evidence)
+        self.assertEqual(verify(header)['ordered_primary_signatures'], 2)
         selected['accounts'].clear()
         with self.assertRaisesRegex(VerificationError, 'historical-bank-evidence-binding'):
             verify(header)

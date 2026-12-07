@@ -109,6 +109,7 @@ struct ArchivedTransaction {
     index: u64,
     signature: String,
     failed: bool,
+    error: Option<Value>,
     fee_lamports: u64,
     compute_units_consumed: Option<u64>,
     cost_units: Option<u64>,
@@ -175,10 +176,13 @@ fn materialize_bank(
             if cancelled() {
                 return Err(err("WAL_ARCHIVED_BANK_DEADLINE"));
             }
+            let (projection_sha256, error) =
+                crate::stream::transaction_witness_projection(transaction, limits)?;
             Ok(ArchivedTransaction {
                 index,
                 signature: bs58::encode(transaction.signature).into_string(),
                 failed: transaction.failed,
+                error,
                 fee_lamports: transaction.fee_lamports,
                 compute_units_consumed: transaction.compute_units_consumed,
                 cost_units: transaction.cost_units,
@@ -186,10 +190,7 @@ fn materialize_bank(
                 inner_instruction_count: transaction.inner_instruction_count,
                 transaction_sha256: hex::encode(Sha256::digest(&transaction.transaction)),
                 metadata_sha256: hex::encode(Sha256::digest(&transaction.meta)),
-                projection_sha256: crate::stream::transaction_projection_sha256(
-                    transaction,
-                    limits,
-                )?,
+                projection_sha256,
             })
         })
         .collect::<Result<Vec<_>>>()?;

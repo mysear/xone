@@ -2159,8 +2159,13 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     let meta = f.bytes(4)?;
     let status = fields(meta, limits)?;
     let failure = project_transaction_failure(&status, limits)?;
-    let (instruction_count, inner_instruction_count) =
-        project_transaction_instructions(&message, &status, static_keys, failure.as_ref(), limits)?;
+    let (instruction_count, inner_instruction_count) = project_transaction_instructions(
+        &message,
+        &status,
+        static_keys,
+        failure.as_ref().map(|failure| &failure.error),
+        limits,
+    )?;
     Ok(TransactionUpdate {
         bank,
         index: f.number(5)?,
@@ -2177,10 +2182,26 @@ fn project_tx_info(raw: &[u8], bank: BankId, limits: StreamLimits) -> Result<Tra
     })
 }
 
-fn project_transaction_failure(
-    status: &Fields<'_>,
+struct TransactionFailure<'a> {
+    error: TransactionError,
+    legacy_borsh_message: Option<&'a str>,
+}
+
+impl TransactionFailure<'_> {
+    fn into_rpc_error(self) -> Result<Value> {
+        if let (TransactionError::InstructionError(index, _), Some(message)) =
+            (&self.error, self.legacy_borsh_message)
+        {
+            return Ok(json!({"InstructionError": [index, {"BorshIoError": message}]}));
+        }
+        serde_json::to_value(self.error).map_err(|_| err("STREAM_TRANSACTION_ERROR_JSON"))
+    }
+}
+
+fn project_transaction_failure<'a>(
+    status: &Fields<'a>,
     limits: StreamLimits,
-) -> Result<Option<TransactionError>> {
+) -> Result<Option<TransactionFailure<'a>>> {
     let Some(error) = status.optional_bytes(1)? else {
         return Ok(None);
     };
@@ -2188,23 +2209,56 @@ fn project_transaction_failure(
     let error = fields(error, limits)?;
     error.allowed(&[1])?;
     let mut payload = error.bytes(1).map_err(|_| invalid())?;
-    let decoded = wincode::deserialize_from::<TransactionError>(&mut payload).map_err(|_| invalid())?;
-    // Older validators attached a bincode string to BorshIoError. Validate
-    // its exact length and encoding without copying it or changing raw meta.
-    if payload.is_empty() {
-        return Ok(Some(decoded));
-    }
-    let legacy_borsh = matches!(
-        decoded,
-        TransactionError::InstructionError(_, InstructionError::BorshIoError)
-    );
-    let valid_message = payload.split_first_chunk::<8>().is_some_and(|(size, message)| {
-        u64::from_le_bytes(*size) == message.len() as u64 && std::str::from_utf8(message).is_ok()
-    });
-    if !legacy_borsh || !valid_message {
-        return Err(invalid());
-    }
-    Ok(Some(decoded))
+    let error = wincode::deserialize_from::<TransactionError>(&mut payload).map_err(|_| invalid())?;
+    let legacy_borsh_message = if payload.is_empty() {
+        None
+    } else {
+        // Older validators attached a bincode string to BorshIoError.
+        let TransactionError::InstructionError(_, InstructionError::BorshIoError) = error else {
+            return Err(invalid());
+        };
+        let (size, message) = payload.split_first_chunk::<8>().ok_or_else(invalid)?;
+        if u64::from_le_bytes(*size) != message.len() as u64 {
+            return Err(invalid());
+        }
+        Some(std::str::from_utf8(message).map_err(|_| invalid())?)
+    };
+    Ok(Some(TransactionFailure {
+        error,
+        legacy_borsh_message,
+    }))
+}
+
+#[test]
+fn witness_error_preserves_the_custom_code_and_legacy_borsh_payload() {
+    let limits = StreamLimits {
+        max_bytes: 4096,
+        max_slots: 1,
+        max_updates: 24,
+    };
+    let decode = |payload: &[u8]| {
+        let mut message = vec![0x0a, u8::try_from(payload.len()).unwrap()];
+        message.extend_from_slice(payload);
+        project_transaction_failure(&Fields(vec![(1, Wire::Bytes(&message))]), limits)
+            .unwrap()
+            .unwrap()
+            .into_rpc_error()
+            .unwrap()
+    };
+    let custom = wincode::serialize(&TransactionError::InstructionError(
+        1,
+        InstructionError::Custom(400),
+    )).unwrap();
+    assert_eq!(decode(&custom), json!({"InstructionError": [1, {"Custom": 400}]}));
+
+    let mut borsh = wincode::serialize(&TransactionError::InstructionError(
+        2,
+        InstructionError::BorshIoError,
+    )).unwrap();
+    assert_eq!(decode(&borsh), json!({"InstructionError": [2, "BorshIoError"]}));
+    borsh.extend(3u64.to_le_bytes());
+    borsh.extend(b"old");
+    assert_eq!(decode(&borsh), json!({"InstructionError": [2, {"BorshIoError": "old"}]}));
 }
 
 /// Follow recorded invocations while allowing older receipts to omit heights.
@@ -2309,15 +2363,17 @@ fn project_transaction_instructions(
     Ok((instructions, inner))
 }
 
-/// Hash the portion of the archived transaction that a finalized JSON RPC
-/// witness can reconstruct without depending on the transport protobuf.
-pub(crate) fn transaction_projection_sha256(
+/// Project archived transaction details for comparison with a finalized JSON RPC witness.
+pub(crate) fn transaction_witness_projection(
     update: &TransactionUpdate,
     limits: StreamLimits,
-) -> Result<String> {
+) -> Result<(String, Option<Value>)> {
     let tx = fields(&update.transaction, limits)?;
     let message = fields(tx.bytes(2)?, limits)?;
     let status = fields(&update.meta, limits)?;
+    let error = project_transaction_failure(&status, limits)?
+        .map(TransactionFailure::into_rpc_error)
+        .transpose()?;
     let mut digest = Sha256::new();
     digest.update(b"XONE-SOLANA-TRANSACTION-PROJECTION-V5\0");
     let config = transaction_config(&message, limits)?;
@@ -2386,7 +2442,7 @@ pub(crate) fn transaction_projection_sha256(
         hash_projection_bytes(&mut digest, program);
         hash_projection_bytes(&mut digest, data.optional_bytes(2)?.unwrap_or_default());
     }
-    Ok(hex::encode(digest.finalize()))
+    Ok((hex::encode(digest.finalize()), error))
 }
 
 fn transaction_config(

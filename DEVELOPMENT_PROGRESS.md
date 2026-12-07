@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 离线 Bank 审计报告保留每笔交易从原始 Yellowstone 回执解码的失败原因。独立 finalized RPC 全量交易见证逐项核对失败位置及错误载荷，包括自定义错误码和旧版 Borsh 文本。旧报告仍可做签名见证，完整回执见证可从原归档重新导出。补充同为失败但错误码、失败位置或 JSON 类型不同的回归，功能测试待统一执行。 [归档审计](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs) · [独立见证](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
 - Yellowstone 实时流、整块消息及持久化流回放按固定上游版本解码交易错误，核对失败指令位置、地址表加载状态和 CPI 记录顺序。实时与历史 JSON 共用 CPI 栈高度校验，支持旧交易缺省的栈高度及旧版 Borsh 错误文本，保留原始回执。补充失败位置越界、失败后 CPI、旧版错误载荷和地址表回归，功能测试待统一执行。 [实时交易解析](chain-parser-rust/crates/solana-ingest/src/stream.rs) · [历史交易解析](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs)
 
 - ExactIn 没有可吃下整单的单一路线时，候选数低于裁剪上限也保留可覆盖整单的独立池拆单，并在路由搜索预算内重新报价缩量的末腿。优化器优先按各腿整数数量复算整单。补充两个未裁剪候选且仅有一次分配复算机会的回归，报价策略更新为 `/167`，功能测试待统一执行。 [候选保留](dex-router/crates/routing/src/lib.rs) · [分配复算](dex-router/crates/optimizer/src/search.rs)

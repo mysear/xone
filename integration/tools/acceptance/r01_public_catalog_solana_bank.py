@@ -84,7 +84,8 @@ def rpc_read(endpoint,method,params,*,timeout=45):
 def verify_rpc_record(record):
     raw=base64.b64decode(record['raw_response_base64'],validate=True)
     require(digest(raw)==record['raw_response_sha256'],'rpc-raw-response-hash')
-    require(json.loads(raw)==record['response'],'rpc-parsed-response-substitution')
+    require(canonical_json_digest(json.loads(raw)) == canonical_json_digest(record['response']),
+            'rpc-parsed-response-substitution')
     return record
 
 
@@ -637,9 +638,12 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             require(error is None or isinstance(error, str) and bool(error)
                     or isinstance(error, dict) and len(error) == 1,
                     'historical-bank-witness-transaction-status')
+            require('error' in archived and canonical_json_digest(archived['error']) == canonical_json_digest(error),
+                    'historical-bank-witness-transaction-error')
             if 'status' in meta:
                 expected_status = {'Ok': None} if error is None else {'Err': error}
-                require(meta['status'] == expected_status, 'historical-bank-witness-transaction-status')
+                require(canonical_json_digest(meta['status']) == canonical_json_digest(expected_status),
+                        'historical-bank-witness-transaction-status')
             require(type(archived.get('failed')) is bool and archived['failed'] == (meta['err'] is not None)
                     and type(meta.get('fee')) is int and meta['fee'] >= 0
                     and type(archived.get('fee_lamports')) is int

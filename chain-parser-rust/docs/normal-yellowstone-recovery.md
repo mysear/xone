@@ -714,6 +714,12 @@ Segments created before local capture can still require the manifest files in
 the original source directory. Keep the recorded source IDs in the configuration
 used for offline replay.
 
+The selected Bank report includes the decoded transaction `error` beside the
+raw metadata checksum. When finalized RPC transaction metadata is witnessed,
+each `meta.err` must match the archived error, including the failing instruction
+and error code. Re-export an older report from its original segment to include
+this field. Signature-only verification can still read older reports.
+
 This command produces historical evidence without opening a transport,
 publishing state or granting online readiness.
 

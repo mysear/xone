@@ -12,7 +12,7 @@ import time
 from urllib.error import HTTPError
 
 from r01_public_catalog_solana_bank import rpc_read, rpc_transaction_projection_sha256
-from r01_public_catalog_solana_rebuild import digest, require
+from r01_public_catalog_solana_rebuild import canonical_json_digest, digest, require
 
 PAGE_BYTES = 16 << 20
 MANIFEST_BYTES = 4096
@@ -155,14 +155,16 @@ def verify_transaction_metadata(archived, observed):
     require('err' in archived_meta and 'err' in observed_meta
             and type(archived_meta.get('fee')) is int and archived_meta['fee'] >= 0,
             'live-history-witness-transaction-metadata')
-    for field in ('err', 'fee', 'computeUnitsConsumed', 'costUnits'):
+    require(canonical_json_digest(archived_meta['err']) == canonical_json_digest(observed_meta['err']),
+            'live-history-witness-transaction-error')
+    for field in ('fee', 'computeUnitsConsumed', 'costUnits'):
         expected, actual = archived_meta.get(field), observed_meta.get(field)
         require(type(expected) is type(actual) and expected == actual,
                 'live-history-witness-transaction-metadata')
     for metadata in (archived_meta, observed_meta):
         error = metadata['err']
         expected_status = {'Ok': None} if error is None else {'Err': error}
-        require(metadata.get('status', expected_status) == expected_status,
+        require(canonical_json_digest(metadata.get('status', expected_status)) == canonical_json_digest(expected_status),
                 'live-history-witness-transaction-status')
     # Older history pages may have used an RPC request without a version ceiling.
     archived_digest = rpc_transaction_projection_sha256(
