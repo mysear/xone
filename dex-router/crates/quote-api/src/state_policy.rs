@@ -95,7 +95,9 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "sharedFeePlanReserveRounding": "CEILING",
         "maxReservedSharedFeePlans": xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS,
         "minOrdinaryPlansWhenReservingSharedFees": candidate_costs::MIN_ORDINARY_FEE_PLANS,
-        "maxVerifiedQuoteExecutions": super::quote_verification::MAX_VERIFIED_SHARED_EXECUTIONS + 1,
+        "maxVerifiedOrderedFallbacks": candidate_costs::MAX_VERIFIED_ORDERED_FALLBACKS,
+        "maxVerifiedQuoteExecutions": super::quote_verification::MAX_VERIFIED_SHARED_EXECUTIONS
+            + candidate_costs::MAX_VERIFIED_ORDERED_FALLBACKS + 1,
         "verifiedExecutionTimePolicy": "REMAINING_TIME_DIVIDED_AMONG_UNTRIED_PLANS",
         "maxSharedCurveRepricings": xone_routing::exact_out::MAX_SHARED_CURVE_REPRICINGS,
         "splitParts": config.routing.split_parts,
@@ -109,7 +111,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/115",
+        "version": "quote-search-policy/116",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

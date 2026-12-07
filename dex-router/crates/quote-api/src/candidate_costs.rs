@@ -59,6 +59,7 @@ struct OpFeeReserves {
 
 pub(super) const SHARED_FEE_RESERVE_DIVISOR: usize = 3;
 pub(super) const MIN_ORDINARY_FEE_PLANS: usize = 2;
+pub(super) const MAX_VERIFIED_ORDERED_FALLBACKS: usize = 2;
 
 pub(crate) struct Model {
     config: Arc<ConfigSnapshot>,
@@ -78,6 +79,8 @@ pub(crate) struct Model {
     unavailable: BTreeMap<String, usize>,
     evidence: BTreeMap<String, Value>,
     assessed_plans: BTreeMap<String, CandidateCost>,
+    retain_ordered: bool,
+    ordered: OrderedComparison,
     op_fee_reserves: Option<OpFeeReserves>,
 }
 
@@ -100,6 +103,7 @@ impl Model {
         view: Arc<QuoteView>,
         cancelled: Arc<AtomicBool>,
         deadline: Instant,
+        retain_ordered: bool,
     ) -> Self {
         let simulation = &api.config.config.simulation;
         let solana = solana_enabled(&api.config, &view.reference.block.chain_key);
@@ -130,6 +134,8 @@ impl Model {
             unavailable: BTreeMap::new(),
             evidence: BTreeMap::new(),
             assessed_plans: BTreeMap::new(),
+            retain_ordered,
+            ordered: OrderedComparison::default(),
             op_fee_reserves,
         }
     }
@@ -302,7 +308,15 @@ impl Model {
             return Ok(assessment.clone());
         }
         let plan_hash = plan_hash.clone();
+        let alternate = self.retain_ordered.then(|| selection.clone());
         let assessment = self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?;
+        if let (Some(selection), CandidateCost::Priced(fee)) = (alternate, &assessment) {
+            self.ordered.consider(PreferredOrdered {
+                selection,
+                fee: fee.clone(),
+                score: SharedObjective::new(input.clone(), output.clone(), fee, exact_out),
+            }, exact_out);
+        }
         if !matches!(
             &assessment,
             CandidateCost::BudgetExhausted | CandidateCost::Interrupted
@@ -564,7 +578,7 @@ impl Model {
         Ok(CandidateCost::Priced(fee))
     }
 
-    pub(crate) fn finish(self, ranking: &CostRanking, selected_hash: &str) -> Value {
+    pub(crate) fn finish(mut self, ranking: &CostRanking, selected_hash: &str) -> (Value, OrderedComparison) {
         let deadline_hit = self
             .unavailable
             .contains_key("SIMULATION_DEADLINE_EXHAUSTED");
@@ -643,7 +657,13 @@ impl Model {
             value["priceBookHash"] = book.into();
             value["publicationRevision"] = revision.into();
         }
-        value
+        if ranking.cost_adjustment_applied && value["scope"] == "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" {
+            self.ordered.ranked.retain(|candidate| candidate.plan_hash() != selected_hash);
+            self.ordered.ranked.truncate(MAX_VERIFIED_ORDERED_FALLBACKS);
+        } else {
+            self.ordered = OrderedComparison::default();
+        }
+        (value, self.ordered)
     }
 }
 
@@ -693,6 +713,142 @@ pub(super) struct PreferredShared {
     execution: Value,
 }
 
+pub(super) struct PreferredOrdered {
+    selection: Selection,
+    fee: Amount,
+    score: SharedObjective,
+}
+
+impl PreferredOrdered {
+    pub(super) fn plan_hash(&self) -> &str {
+        match &self.selection {
+            Selection::ExactIn(c) => &c.plan.plan_hash,
+            Selection::ExactOut(c) => &c.plan.plan_hash,
+        }
+    }
+
+    pub(super) fn promote(&self, quote: &mut Value) -> Result<Selection> {
+        let bad = || err("CANDIDATE_COST_DISCLOSURE_BINDING");
+        let plan_hash = self.plan_hash();
+        let mut primary = json!({"planHash": quote["planHash"], "consumedIn": quote["consumedIn"],
+            "grossBuyAmount": quote["grossBuyAmount"], "minBuyAmount": quote["minBuyAmount"],
+            "feeObjective": quote["costs"]["rankingObjective"]});
+        let mut ranking = quote["quality"]["costRanking"].clone();
+        ranking["selectedPlanHash"] = plan_hash.into();
+        ranking["selectedExecution"] = ranking["candidateExecutions"][plan_hash].clone();
+        ranking["optimizer"]["selected_cost_token_units"] = self.fee.to_string().into();
+        ranking["optimizer"]["signed_objective_token_units"] = self.score.net.to_string().into();
+        ranking["optimizer"]
+            .as_object_mut()
+            .ok_or_else(bad)?
+            .remove("best_single_route");
+        let ranking_fields = ranking.as_object_mut().ok_or_else(bad)?;
+        for field in ["sharedSuffixComparison", "sharedPrefixComparison", "sharedDagComparison", "sharedAlternativeComparisons"] {
+            if let Some(value) = ranking_fields.remove(field) {
+                primary["sharedFeeComparisons"][field] = value;
+            }
+        }
+
+        let fields = quote.as_object_mut().ok_or_else(bad)?;
+        fields.remove("routeSettlements");
+        fields.remove("routeSettlementHash");
+        match &self.selection {
+            Selection::ExactIn(c) => {
+                let plan = &c.plan;
+                let allocation = &plan.allocation;
+                if let Some(settlements) = super::exact_in_settlements(allocation, &allocation.route_amounts)? {
+                    quote["routeSettlementHash"] = super::exact_in_settlement_hash(plan_hash, &settlements)?.into();
+                    quote["routeSettlements"] = settlements;
+                }
+                quote["minBuyAmount"] = json!(plan.min_buy_amount);
+                quote["refund"] = json!(allocation.refund);
+                quote["routes"] = json!(allocation.routes);
+                quote["protocolViewIds"] = json!(c.view.protocol_bindings(allocation.routes.iter().flat_map(
+                    |route| route.path.edges.iter().map(|edge| edge.pool_id.as_str()),
+                ))?);
+            }
+            Selection::ExactOut(c) => {
+                let plan = &c.plan;
+                let allocation = &plan.allocation;
+                let settlements = super::exact_out::route_settlements(allocation)?;
+                quote["routeSettlementHash"] = super::exact_out::settlement_hash(plan_hash, &settlements)?.into();
+                quote["routeSettlements"] = settlements;
+                quote["minBuyAmount"] = json!(plan.min_buy_amount);
+                quote["maxSellAmount"] = json!(plan.max_sell_amount);
+                quote["requiredSellAmount"] = json!(allocation.required_input);
+                quote["unusedInputBudget"] = json!(allocation.unused_input_budget);
+                quote["outputSurplus"] = json!(Amount(&allocation.gross_output().0 - &allocation.target_output.0));
+                quote["intermediateSurplus"] = json!(allocation.intermediate_surplus()?);
+                quote["routes"] = json!(allocation.routes);
+                quote["protocolViewIds"] = json!(c.view.protocol_bindings(allocation.routes.iter().flat_map(
+                    |route| route.edges.iter().map(|edge| edge.pool_id.as_str()),
+                ))?);
+            }
+        }
+        quote["planHash"] = plan_hash.into();
+        quote["consumedIn"] = json!(self.score.input);
+        quote["grossBuyAmount"] = json!(self.score.output);
+        disclose(
+            quote,
+            &ranking,
+            self.selection.context(),
+            plan_hash,
+            &self.score.input,
+            &self.score.output,
+        )?;
+        let quality = quote["quality"].as_object_mut().ok_or_else(bad)?;
+        for key in ["objectiveBound", "graphObjectiveBound", "singleRouteBaseline", "sharedSuffix", "sharedPrefix",
+            "sharedDag", "sharedExecutionCandidates"] {
+            if let Some(value) = quality.remove(key) {
+                primary[key] = value;
+            }
+        }
+        quality.insert("primaryOrderedPlan".into(), primary);
+        quality.insert("costRanking".into(), ranking);
+        quality.insert("optimalityClaim".into(), "FEE_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES".into());
+        if let Some(search) = quote["quality"]["allocationSearch"].as_object_mut() {
+            search.remove("selectedOutsideGrid");
+        }
+        let mut selection = self.selection.clone();
+        match &mut selection {
+            Selection::ExactIn(c) => c.response = quote.clone(),
+            Selection::ExactOut(c) => c.response = quote.clone(),
+        }
+        Ok(selection)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OrderedComparison {
+    ranked: Vec<PreferredOrdered>,
+    pub(super) comparable_count: usize,
+}
+
+impl OrderedComparison {
+    fn consider(&mut self, candidate: PreferredOrdered, exact_out: bool) {
+        self.comparable_count += 1;
+        let index = self.ranked.partition_point(|old| !candidate.score.compare(&old.score, exact_out).is_gt());
+        if index <= MAX_VERIFIED_ORDERED_FALLBACKS {
+            self.ranked.insert(index, candidate);
+            self.ranked.truncate(MAX_VERIFIED_ORDERED_FALLBACKS + 1);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ranked.is_empty()
+    }
+
+    pub(super) fn limit_hit(&self) -> bool {
+        self.comparable_count > self.ranked.len() + 1
+    }
+}
+
+pub(super) enum VerificationCandidate<'a> {
+    Primary,
+    Shared(&'a PreferredShared),
+    Ordered(&'a PreferredOrdered),
+}
+
 impl PreferredShared {
     pub(super) fn candidate_hash(&self) -> &Value {
         &self.choice["candidateHash"]
@@ -724,6 +880,33 @@ impl SharedComparisonResult {
         let mut preference: Vec<_> = self.ranked.iter().map(Some).collect();
         preference.insert(ordered_rank, None);
         preference
+    }
+
+    pub(super) fn with_ordered<'a>(
+        &'a self,
+        ordered: &'a OrderedComparison,
+        exact_out: bool,
+    ) -> Vec<VerificationCandidate<'a>> {
+        let mut fallbacks = ordered.ranked.iter().peekable();
+        let mut after_primary = false;
+        let mut result = Vec::with_capacity(self.ranked.len() + ordered.ranked.len() + 1);
+        for shared in self.verification_preference() {
+            if let Some(shared) = shared {
+                if after_primary {
+                    while let Some(candidate) = fallbacks.next_if(|candidate| {
+                        !shared.score.compare(&candidate.score, exact_out).is_gt()
+                    }) {
+                        result.push(VerificationCandidate::Ordered(candidate));
+                    }
+                }
+                result.push(VerificationCandidate::Shared(shared));
+            } else {
+                result.push(VerificationCandidate::Primary);
+                after_primary = true;
+            }
+        }
+        result.extend(fallbacks.map(VerificationCandidate::Ordered));
+        result
     }
 
     fn rank(&mut self, score: &SharedObjective, exact_out: bool) -> usize {
@@ -1363,6 +1546,31 @@ fn valuation_matches(ranking: &Value, economics: &Value) -> bool {
         && ranking["publicationRevision"]
             .as_u64()
             .is_some_and(|revision| economics["publicationRevision"].as_u64() == Some(revision))
+}
+
+pub(super) fn recheck_ordered_fee(quote: &Value, replay: &Value, context: &Context) -> Result<()> {
+    let ranking = &quote["quality"]["costRanking"];
+    if ranking["costAdjustmentApplied"] != true || ranking["scope"] != "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" {
+        return Ok(());
+    }
+    let bad = || err("SIMULATION_FAILED");
+    let parse = |field: &str| -> Result<Amount> {
+        quote[field].as_str().and_then(|value| value.parse().ok()).ok_or_else(bad)
+    };
+    let planned = &ranking["selectedExecution"];
+    let binding = planned["bindingHash"].as_str().ok_or_else(bad)?;
+    let fee = audited_cost(replay, binding, context, &parse("consumedIn")?, &parse("grossBuyAmount")?, quote["kind"] == "EXACT_OUT")
+        .map_err(|_| bad())?.ok_or_else(bad)?;
+    if !valuation_matches(ranking, &replay["costs"]["transactionEconomics"]) {
+        return Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED"));
+    }
+    if ranking["optimizer"]["selected_cost_token_units"] != fee.to_string()
+        || planned["costs"]["gasNative"] != replay["costs"]["gasNative"]
+        || planned["costs"]["payerNetNativeDebit"] != replay["costs"]["payerNetNativeDebit"]
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 pub(crate) fn recheck_execution_selection(
@@ -2438,6 +2646,29 @@ mod tests {
             "quoteViewId":"view","snapshotRef":{"block":"source"},
             "costs":crate::cost_fallback::costs(&"7".parse().unwrap())});
         (context, ranking, quote)
+    }
+
+    #[test]
+    fn verified_ordered_execution_replays_the_fee_and_price_book_for_both_amount_directions() {
+        for exact_out in [false, true] {
+            let (context, mut ranking, mut quote) = disclosure_record(exact_out, "4");
+            let mut replay = ranking["selectedExecution"].clone();
+            replay["costs"]["transactionEconomics"]["priceBookHash"] = "prices".into();
+            replay["costs"]["transactionEconomics"]["publicationRevision"] = 1.into();
+            ranking["scope"] = "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY".into();
+            ranking["priceBookHash"] = "prices".into();
+            ranking["publicationRevision"] = 1.into();
+            quote["consumedIn"] = "12".into();
+            quote["grossBuyAmount"] = "10".into();
+            quote["quality"] = json!({"costRanking": ranking});
+            recheck_ordered_fee(&quote, &replay, &context).unwrap();
+
+            let mut changed = replay.clone();
+            changed["costs"]["gasNative"] = "5".into();
+            assert_eq!(recheck_ordered_fee(&quote, &changed, &context).unwrap_err().0, "SIMULATION_FAILED");
+            replay["costs"]["transactionEconomics"]["publicationRevision"] = 2.into();
+            assert_eq!(recheck_ordered_fee(&quote, &replay, &context).unwrap_err().0, "NATIVE_VALUATION_QUOTE_PRICE_CHANGED");
+        }
     }
     #[test]
     fn selected_candidate_cost_disclosure_reuses_audited_fees_without_claiming_complete_net() {

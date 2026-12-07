@@ -717,6 +717,7 @@ impl Api {
                 view.clone(),
                 cancelled.clone(),
                 deadline,
+                worker_verifier.is_some(),
             )
         });
         let task = tokio::task::spawn_blocking(move || {
@@ -777,7 +778,7 @@ impl Api {
                     deadline_ms: expires,
                 };
                 let refine_until = state_policy::allocation_refinement_cutoff(deadline);
-                let (optimized, cost_ranking) = if let Some(mut model) = cost_model.take() {
+                let (optimized, cost_ranking, ordered_alternatives) = if let Some(mut model) = cost_model.take() {
                     model.reserve_shared_attempts(
                         candidates.candidates.iter().map(|path| path.edges.as_slice()),
                         allocation_limits.max_splits,
@@ -831,8 +832,8 @@ impl Api {
                         &worker_view.reference,
                         &policy,
                     )?;
-                    let ranking = model.finish(&scored.ranking, &selected.plan_hash);
-                    (scored.optimization, Some(ranking))
+                    let (ranking, ordered) = model.finish(&scored.ranking, &selected.plan_hash);
+                    (scored.optimization, Some(ranking), ordered)
                 } else {
                     let optimized = xone_optimizer::optimize_with_admission(
                         &worker_view.pools,
@@ -862,7 +863,7 @@ impl Api {
                             candidates.traversal_limit_hit,
                         )
                     })?;
-                    (optimized, None)
+                    (optimized, None, candidate_costs::OrderedComparison::default())
                 };
                 let plan = xone_execution_plan::build(
                     &context,
@@ -961,6 +962,7 @@ impl Api {
                     optimized.used_independent_grid,
                     optimized.refinement_deadline_hit,
                     cost_ranking,
+                    ordered_alternatives,
                     candidate_search,
                     candidates.excluded_pools,
                     objective_bounds,
@@ -987,6 +989,7 @@ impl Api {
                 used_independent_grid,
                 refinement_deadline_hit,
                 cost_ranking,
+                ordered_alternatives,
                 candidate_search,
                 excluded_pools,
                 objective_bounds,
@@ -1114,15 +1117,30 @@ impl Api {
             cached.response["quality"]["sharedDag"]["executionSupported"] = true.into();
         }
         if verified_backend.is_some() || cost_backend.is_some() {
-            cached.quote_verification_evidence = self
+            let (evidence, replacement) = self
                 .finalize_quote_execution(
                     verified_backend,
                     cost_backend.as_ref(),
                     cached.clone().into(),
+                    ordered_alternatives,
                     &mut cached.response,
                     deadline,
                 )
                 .await?;
+            if let Some(replacement) = replacement {
+                let local_simulation::Selection::ExactIn(replacement) = replacement else {
+                    return Err(err("CANDIDATE_COST_DISCLOSURE_BINDING"));
+                };
+                cached.plan = replacement.plan;
+                cached.shared_basis.clear();
+                identity["plan_hash"] = cached.plan.plan_hash.clone().into();
+                if let Some(settlement) = cached.response.get("routeSettlementHash") {
+                    identity["route_settlement_hash"] = settlement.clone();
+                } else if let Some(fields) = identity.as_object_mut() {
+                    fields.remove("route_settlement_hash");
+                }
+            }
+            cached.quote_verification_evidence = evidence;
         }
         let quote_id = quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(

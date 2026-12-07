@@ -2,6 +2,7 @@ use super::{
     candidate_costs, err, evm_receipt, hash, json, local_simulation, now_ms, state_policy, Api,
     Instant, QuoteView, Result, Value,
 };
+use super::candidate_costs::{OrderedComparison, VerificationCandidate};
 use std::{collections::BTreeMap, sync::Arc};
 use xone_config::ConfigSnapshot;
 use xone_domain::{singleton::ZERO_ADDRESS, Pool};
@@ -186,9 +187,10 @@ impl Api {
         verified_backend: Option<Arc<local_simulation::LocalSimulation>>,
         cost_backend: Option<&Arc<local_simulation::LocalSimulation>>,
         selected: local_simulation::Selection,
+        ordered: OrderedComparison,
         response: &mut Value,
         deadline: Instant,
-    ) -> Result<Option<Value>> {
+    ) -> Result<(Option<Value>, Option<local_simulation::Selection>)> {
         let comparison = if let Some(backend) = cost_backend {
             let verified_limit = verified_backend
                 .as_ref()
@@ -214,7 +216,7 @@ impl Api {
             if let Some(preferred) = comparison.ranked.first() {
                 preferred.apply(&selected, response)?;
             }
-            return Ok(None);
+            return Ok((None, None));
         };
         let chain = self
             .config
@@ -253,15 +255,15 @@ impl Api {
             }
             backend
         };
-        if comparison.ranked.is_empty() {
+        if comparison.ranked.is_empty() && ordered.is_empty() {
             return self
                 .verify_execution(&backend, &selected, response, deadline)
                 .await
-                .map(Some);
+                .map(|evidence| (Some(evidence), None));
         }
-        self.verify_ranked_executions(&backend, &selected, comparison, response, deadline)
+        self.verify_ranked_executions(&backend, &selected, comparison, ordered, response, deadline)
             .await
-            .map(Some)
+            .map(|(evidence, replacement)| (Some(evidence), replacement))
     }
 
     async fn verify_ranked_executions(
@@ -269,11 +271,12 @@ impl Api {
         backend: &Arc<local_simulation::LocalSimulation>,
         selected: &local_simulation::Selection,
         comparison: candidate_costs::SharedComparisonResult,
+        ordered: OrderedComparison,
         response: &mut Value,
         deadline: Instant,
-    ) -> Result<Value> {
-        let preference = comparison.verification_preference();
-        let candidate_limit_hit = comparison.comparable_count > comparison.ranked.len();
+    ) -> Result<(Value, Option<local_simulation::Selection>)> {
+        let preference = comparison.with_ordered(&ordered, matches!(selected, local_simulation::Selection::ExactOut(_)));
+        let candidate_limit_hit = comparison.comparable_count > comparison.ranked.len() || ordered.limit_hit();
         let total_attempts = preference.len();
         let mut attempts = Vec::with_capacity(total_attempts);
         let mut deadline_hit = false;
@@ -286,44 +289,53 @@ impl Api {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
             let attempt_deadline = start + (deadline - start) / (total_attempts - index) as u32;
-            let mut attempt = json!({
-                "kind": if candidate.is_some() { "SHARED" } else { "ORDERED" },
-                "planHash": response["planHash"],
-            });
-            let mut promoted = if let Some(candidate) = candidate {
-                let mut candidate_quote = response.clone();
-                candidate.apply(selected, &mut candidate_quote)?;
-                attempt["candidateHash"] = candidate.candidate_hash().clone();
-                Some(candidate_quote)
-            } else {
-                None
+            let shared = matches!(&candidate, VerificationCandidate::Shared(_));
+            let mut attempt = json!({"kind": if shared { "SHARED" } else { "ORDERED" }, "planHash": response["planHash"]});
+            let (mut promoted, replacement) = match candidate {
+                VerificationCandidate::Primary => (None, None),
+                VerificationCandidate::Shared(candidate) => {
+                    let mut candidate_quote = response.clone();
+                    candidate.apply(selected, &mut candidate_quote)?;
+                    attempt["candidateHash"] = candidate.candidate_hash().clone();
+                    (Some(candidate_quote), None)
+                }
+                VerificationCandidate::Ordered(candidate) => {
+                    let mut candidate_quote = response.clone();
+                    let replacement = candidate.promote(&mut candidate_quote)?;
+                    attempt["planHash"] = candidate.plan_hash().into();
+                    (Some(candidate_quote), Some(replacement))
+                }
             };
             let trial = promoted.as_mut().unwrap_or(&mut *response);
-            match self.verify_execution(backend, selected, trial, attempt_deadline).await {
+            let execution = replacement.as_ref().unwrap_or(selected);
+            match self.verify_execution(backend, execution, trial, attempt_deadline).await {
                 Ok(evidence) => {
                     if let Some(promoted) = promoted {
                         *response = promoted;
-                    } else if let Some(code) = shared_failure {
-                        response["quality"]["costRanking"]["sharedVerificationFallback"] =
-                            code.into();
+                    }
+                    if !shared {
+                        if let Some(code) = shared_failure {
+                            response["quality"]["costRanking"]["sharedVerificationFallback"] = code.into();
+                        }
                     }
                     attempt["status"] = "VERIFIED".into();
                     attempts.push(attempt);
                     response["quality"]["verifiedExecutionSearch"] = json!({
                         "comparableSharedCandidates": comparison.comparable_count,
+                        "comparableOrderedCandidates": ordered.comparable_count,
                         "eligibleAttempts": total_attempts,
                         "candidateLimitHit": candidate_limit_hit,
                         "deadlineHit": deadline_hit,
                         "attempts": attempts,
                     });
-                    if deadline_hit || (candidate.is_none() && candidate_limit_hit) {
+                    if deadline_hit || candidate_limit_hit {
                         response["quality"]["budgetExhausted"] = true.into();
                     }
-                    return Ok(evidence);
+                    return Ok((evidence, replacement));
                 }
                 Err(error) if retry_verified_execution(&error.0) => {
                     deadline_hit |= error.0 == "BUDGET_EXHAUSTED";
-                    if candidate.is_some() {
+                    if shared {
                         shared_failure = Some(error.0.clone());
                     }
                     attempt["status"] = "REJECTED".into();
@@ -368,11 +380,13 @@ impl Api {
             )?;
             replay
         } else {
-            backend
+            let replay = backend
                 .clone()
                 .execute(self.config.clone(), selected.clone(), deadline)
                 .await
-                .map_err(verification_error)?
+                .map_err(verification_error)?;
+            candidate_costs::recheck_ordered_fee(quote, &replay, selected.context())?;
+            replay
         };
         let native = evm_receipt::compare_simulation(
             self,

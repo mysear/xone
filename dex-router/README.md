@@ -44,7 +44,7 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 配置费用比较及共享执行器后，经本地独立仿真且在费用后目标上胜出的共享前缀、后缀或 DAG 可用于 `INDICATIVE` 报价。获准的共享方案发布实际金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额、路线和金额比较可在 `quality.orderedExecution` 核对。共享方案的 `quoteId` 绑定最终 `executionSelectionHash`。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。
 
-`VERIFIED` 按已审计的费用后目标验证最多四个共享方案及原有序方案。原方案与共享方案等价时优先验证原方案。每次验证都为仍待验证的候选保留时间，普通验证失败可继续比较后续候选。规范链或价格簿在途变化会中止请求。`quality.verifiedExecutionSearch` 记录实际尝试、预算截断和获准方案。
+`VERIFIED` 按已审计的费用后目标验证原有序方案、最多两个有序备选及最多四个共享方案。同等费用后目标和实际金额时优先验证有序方案。每次验证为后续候选保留时间，普通验证失败可继续尝试后续候选。规范链或价格簿在途变化会中止请求。`quality.verifiedExecutionSearch` 记录实际尝试、预算截断和获准方案。获准的有序备选重新绑定报价 ID、计划、整笔费用及每跳结算，初选方案的比较证据保留在 `quality.primaryOrderedPlan`。
 
 内部状态源由本项目配置的journal.source_urls指定。开发源使用同一个内部测试凭据；生产多租户/隔离凭据和Kafka尚未接通。跨项目联调工具会自动生成临时凭据。
 

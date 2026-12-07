@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- ExactIn 和 ExactOut 在启用本地费用审计的 `VERIFIED` 报价中保留最多两个有序备选，与共享方案按费用后目标竞争。备选通过独立验证时重新绑定实际计划、金额、每跳结算及报价 ID。验证时还复核有序方案的原生费用和价格簿版本。报价策略更新为 `/116`。 [报价验证](dex-router/crates/quote-api/src/quote_verification.rs) · [费用审计及晋级绑定](dex-router/crates/quote-api/src/candidate_costs.rs)
+
 - EVM 历史归档的目标锚点变化时，回补沿用已经打开的规范块，在同一证明会话内重新采集回执。若旧归档已用于重投影且后续失败，队列登记一次新的完整取证尝试，读取新证据成功时只记录实际使用的来源。 [规范锚点与取证](chain-parser-go/internal/chain/evm/history_facts.go) · [回补调度](chain-parser-go/internal/service/native_history_proof.go)
 
 - ExactIn 和 ExactOut 的 `VERIFIED` 搜索按已配置的执行器、协议版本、工厂和费用规则筛选池。单池、多跳和有序拆单分别判断准入，可供共享执行的数学方案保留供独立绑定、仿真和评分。报价策略更新为 `/115`。 [执行候选准入](dex-router/crates/quote-api/src/quote_verification.rs) · [拆单候选](dex-router/crates/optimizer/src/cost_scoring.rs)
