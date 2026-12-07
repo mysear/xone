@@ -3978,6 +3978,7 @@ impl HistoryRuntime {
                     }
                 }
                 let mut previous_slot = None;
+                let mut archived_parent_spans = Vec::new();
                 for (&slot, &parent) in &parents {
                     if let Some(older) = previous_slot {
                         if parent < older
@@ -3996,9 +3997,19 @@ impl HistoryRuntime {
                         if from >= slot {
                             break;
                         }
-                        if (from <= parent && !blocks.get(&parent).is_some_and(|(_, hash, _, _)| {
-                            hash == &anchors[&slot].parent_hash
-                        })) || blocks.range((parent + 1)..slot).next().is_some() {
+                        if from <= parent {
+                            let Some((index, hash, _, _)) = blocks.get(&parent) else {
+                                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                            };
+                            if hash != &anchors[&slot].parent_hash {
+                                return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                            }
+                            let (left, _) = page.left.successor.as_ref().expect("checked boundary");
+                            if *left != parent {
+                                archived_parent_spans.push((*left, parent, *index as u64));
+                            }
+                        }
+                        if blocks.range((parent + 1)..slot).next().is_some() {
                             return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                         }
                     }
@@ -4006,11 +4017,12 @@ impl HistoryRuntime {
                 // Both an archived span and a direct parent link certify an
                 // exact height difference. Propagate evidence in both directions.
                 let mut neighbors = BTreeMap::<_, Vec<_>>::new();
-                for (left, right, count) in page_height_spans.iter().copied().chain(
-                    parents.iter().filter_map(|(&child, &parent)| {
+                for (left, right, count) in page_height_spans.iter().copied()
+                    .chain(archived_parent_spans)
+                    .chain(parents.iter().filter_map(|(&child, &parent)| {
                         (child > parent).then_some((parent, child, 1))
-                    }),
-                ) {
+                    }))
+                {
                     neighbors.entry(left).or_default().push((right, count, true));
                     neighbors.entry(right).or_default().push((left, count, false));
                 }
