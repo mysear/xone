@@ -79,17 +79,26 @@ func TestV4HistorySwitchesToManagerPoolIdentityAndCallerDeltas(t *testing.T) {
 			},
 		},
 	}}
-	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err != nil {
+	online := []domain.FactBlock{{Block: block}}
+	if err = adapter.verifySingletonSnapshots(context.Background(), online, [][]Receipt{receipts}, pools, true); err != nil {
+		t.Fatal(err)
+	}
+	onlineBatch := SwapJournalFacts(chain, pools, online, nil)
+	if onlineBatch == nil || !strings.HasSuffix(onlineBatch.DecoderVersion, domain.SingletonJournalDecoderSuffix) ||
+		len(onlineBatch.Blocks[0].Swaps) != 1 || len(onlineBatch.Blocks[0].Liquidity) != 3 {
+		t.Fatalf("incomplete online projection: %+v", onlineBatch)
+	}
+	if err = onlineBatch.Validate("BLOCK_COMMIT", block); err != nil {
 		t.Fatal(err)
 	}
 	pools[0].SingletonCL.Core.Ticks[1].LiquidityNet = "-49"
-	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err == nil ||
+	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools, false); err == nil ||
 		err.Error() != "SINGLETON_SNAPSHOT_TICK_MISMATCH" {
 		t.Fatal(err)
 	}
 	pools[0].SingletonCL.Core.Ticks[1].LiquidityNet = "-50"
 	pools[0].SingletonCL.Core.Liquidity = "51"
-	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools); err == nil ||
+	if err = adapter.verifySingletonSnapshots(context.Background(), []domain.FactBlock{facts}, [][]Receipt{receipts}, pools, false); err == nil ||
 		err.Error() != "SINGLETON_SNAPSHOT_RECEIPT_MISMATCH" {
 		t.Fatal(err)
 	}

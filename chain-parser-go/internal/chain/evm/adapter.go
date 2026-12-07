@@ -394,9 +394,11 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 			return ref, nil, domain.FactBlock{}, e
 		}
 		if a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
-			if e = a.verifySingletonSnapshots(ctx, []domain.FactBlock{{Block: ref}}, [][]Receipt{completedReceipts}, pools); e != nil {
+			window := []domain.FactBlock{facts}
+			if e = a.verifySingletonSnapshots(ctx, window, [][]Receipt{completedReceipts}, pools, completeBlock); e != nil {
 				return ref, nil, domain.FactBlock{}, e
 			}
+			facts = window[0]
 		}
 		liquidity := facts.Liquidity
 		if !completeBlock {

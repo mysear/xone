@@ -502,6 +502,58 @@ func TestIndependentSingletonProtocolWireProof(t *testing.T) {
 		if p.SingletonCL == nil || p.V3 != nil || p.SingletonCL.ProtocolFee1 != 500 || p.SingletonCL.Core.Ticks[2].LiquidityNet != "-2000000000" {
 			t.Fatal("singleton identity or core lost")
 		}
+		t.Run(p.Protocol, func(t *testing.T) {
+			snapshot := unit.Snapshot
+			snapshot.Pools = []domain.Pool{p}
+			block := snapshot.Reference.Block
+			core := p.SingletonCL.Core
+			swap := domain.SwapFact{
+				EventID: domain.SwapEventID(block, 0, 1), TxHash: block.Hash, LogIndex: 1,
+				PoolID: p.PoolID, Token0: p.Token0, Token1: p.Token1,
+				Amount0In: "3", Amount1In: "0", Amount0Out: "0", Amount1Out: "1",
+				Concentrated: &domain.ConcentratedSwapState{
+					SqrtPriceX96: core.SqrtPriceX96, Tick: core.Tick, Liquidity: core.Liquidity,
+				},
+			}
+			position := domain.LiquidityFact{
+				EventID: domain.SwapEventID(block, 0, 2), TxHash: block.Hash, LogIndex: 2,
+				PoolID: p.PoolID, Token0: p.Token0, Token1: p.Token1, Kind: "MODIFY_LIQUIDITY",
+			}
+			change := &domain.SingletonPositionChange{Owner: p.Token0, Salt: block.Hash, TickLower: -600, TickUpper: 600, LiquidityDelta: "0"}
+			if p.Protocol == "pancake-infinity-cl" {
+				swap.InfinityFee = &domain.InfinityCLHistoryFee{TotalPips: p.SingletonCL.LPFee}
+				position.InfinityCLPosition = change
+			} else {
+				position.V4Position = change
+			}
+			update := Unit{Kind: "BLOCK_COMMIT", Snapshot: snapshot, NormalizedFacts: &domain.FactBatch{
+				SchemaVersion: 1, DecoderVersion: domain.LegacyV2SwapDecoder + domain.SingletonJournalDecoderSuffix,
+				Blocks: []domain.FactBlock{{Block: block, Swaps: []domain.SwapFact{swap}, Liquidity: []domain.LiquidityFact{position}}},
+			}}
+			if err := update.ValidateFacts(); err != nil {
+				t.Fatal(err)
+			}
+			wire, err := factsToProto(update.NormalizedFacts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			update.NormalizedFacts, err = factsFromProto(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = update.ValidateFacts(); err != nil {
+				t.Fatal(err)
+			}
+			last := &update.NormalizedFacts.Blocks[0].Liquidity[0]
+			if last.V4Position != nil {
+				last.V4Position.LiquidityDelta = "1"
+			} else {
+				last.InfinityCLPosition.LiquidityDelta = "1"
+			}
+			if err = update.ValidateFacts(); err == nil || err.Error() != "SINGLETON_SNAPSHOT_RECEIPT_MISMATCH" {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

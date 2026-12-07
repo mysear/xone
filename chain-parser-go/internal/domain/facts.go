@@ -33,6 +33,7 @@ func IsAvalancheSettlementDecoder(version string) bool {
 }
 
 func SettlementDecoderBase(version string) string {
+	version, _ = strings.CutSuffix(version, SingletonJournalDecoderSuffix)
 	version, _, _ = SplitSingletonHistoryDecoder(version)
 	version, _, _ = SplitConcentratedStateDecoder(version)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
@@ -45,6 +46,7 @@ const LegacyV4HistoryDecoderSuffix = "+uniswap-v4-history/1"
 const V4HistoryDecoderSuffix = "+uniswap-v4-history/2"
 const InfinityCLHistoryDecoderSuffix = "+infinity-cl-history/1"
 const SingletonHistoryTransitionsSuffix = "+singleton-transitions/1"
+const SingletonJournalDecoderSuffix = "+singleton-journal/1"
 
 func SplitSingletonHistoryDecoder(version string) (string, uint8, bool) {
 	version = strings.TrimSuffix(version, SingletonHistoryTransitionsSuffix)
@@ -260,14 +262,25 @@ func ValidSingletonHistoryPoolID(id string) bool {
 	return ok && ValidateEVMAddress(manager) == nil && manager != SingletonZeroAddress && rawEVMHash(pool)
 }
 
+func SingletonFactPool(pool Pool) bool {
+	return pool.SingletonCL != nil && (pool.Protocol == "uniswap-v4" || pool.Protocol == "pancake-infinity-cl")
+}
+
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	historyDecoder, v4, infinity := SplitSingletonHistoryDecoder(f.DecoderVersion)
+	decoderVersion, onlineSingleton := strings.CutSuffix(f.DecoderVersion, SingletonJournalDecoderSuffix)
+	historyDecoder, v4, infinity := SplitSingletonHistoryDecoder(decoderVersion)
 	singleton := v4 != 0 || infinity
+	if onlineSingleton && (singleton || decoderVersion != historyDecoder) {
+		return errors.New("FACT_SCHEMA_OR_LIMIT")
+	}
 	if strings.HasSuffix(f.DecoderVersion, SingletonHistoryTransitionsSuffix) && (!singleton || v4 == 1) {
 		return errors.New("FACT_SCHEMA_OR_LIMIT")
 	}
 	if singleton && kind != "BLOCK_COMMIT" {
 		return errors.New("FACT_KIND")
+	}
+	if onlineSingleton {
+		singleton, v4, infinity = true, 2, true
 	}
 	decoder, clSwap, clInit := SplitConcentratedStateDecoder(historyDecoder)
 	decoder, clLiquidity := strings.CutSuffix(decoder, CLLiquidityDecoderSuffix)

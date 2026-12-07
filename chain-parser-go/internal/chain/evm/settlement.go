@@ -91,10 +91,6 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if tip.Number != coverage.StateAnchor.Height || tip.Hash != coverage.StateAnchor.BlockHash || tip.Number == head.Number && tip != head {
 		return empty, nil, nil, errors.New("SAE_SETTLEMENT_ANCHOR_MISMATCH")
 	}
-	facts := SettlementFactBatch(version, blocks, []domain.BlockRef{})
-	if err = facts.Validate("BLOCK_COMMIT", tip); err != nil {
-		return empty, nil, nil, err
-	}
 	// The complete proof and independent witnesses already covered the state
 	// block. Carry their session into state IO and the final canonical checks.
 	stateBlock.NativeCoverage = coverage
@@ -114,7 +110,11 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if err = verifyLFJActiveBin(ctx, logs, pools); err != nil {
 		return empty, nil, nil, err
 	}
-	if err = a.verifySingletonSnapshots(ctx, blocks, receiptGroups, pools); err != nil {
+	if err = a.verifySingletonSnapshots(ctx, blocks, receiptGroups, pools, true); err != nil {
+		return empty, nil, nil, err
+	}
+	facts := SettlementFactBatch(version, blocks, []domain.BlockRef{})
+	if err = facts.Validate("BLOCK_COMMIT", tip); err != nil {
 		return empty, nil, nil, err
 	}
 	if err = a.RecheckQualifiedBlock(ctx, stateBlock); err != nil {

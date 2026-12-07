@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- 原生 EVM 在线提交和重组替换现在通过 `+singleton-journal/1` 保留无 hook 静态费单例池的初始化、仓位与成交事实。共享 Protobuf 保留完整仓位 salt、带符号流动性增量和 Infinity CL 两项费用。Go 写入端和 Rust 读取端分别核对事件顺序、池身份和快照终态。 [Go 日志](chain-parser-go/internal/journal/facts_wire.go) · [Rust 校验](dex-router/crates/domain/src/facts/singleton.rs)
+
 - 原生 EVM 单例池在初始化落于已验证收据窗口时，从零复算报价快照覆盖范围内每个 tick 的 gross 与 net liquidity。收据没有解释的快照 tick 或边界金额不一致会阻止快照发布。 [收据复算](chain-parser-go/internal/chain/evm/singleton_transition.go)
 
 - 含单例 CL 池的中间子路径在网格金额上超出容量时，ExactIn 可在既有前缀预算中验证更小的输入，ExactOut 反向搜索可验证更小的输出。找到可成交分片后继续扩展，输入上限在整条 ExactOut 路线使用卖出币计量时检查。报价策略更新为 `/104`。 [ExactIn](dex-router/crates/routing/src/lib.rs) · [ExactOut](dex-router/crates/routing/src/exact_out.rs)

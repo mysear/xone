@@ -4,6 +4,9 @@ use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod singleton;
+use self::singleton::{validate_singleton_event, validate_singleton_swap, validate_singleton_transitions};
+
 fn covers_position_tick(state: &crate::v3::V3State, tick: i32) -> bool {
     if state.tick_spacing <= 0 || tick % state.tick_spacing != 0 {
         return false;
@@ -49,6 +52,8 @@ impl Pool {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SwapFact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infinity_fee: Option<InfinityClFactFee>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concentrated: Option<ConcentratedSwapState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +132,10 @@ pub struct ConcentratedLiquidityChange {
 #[serde(deny_unknown_fields)]
 pub struct LiquidityFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v4_position: Option<SingletonPositionChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infinity_cl_position: Option<SingletonPositionChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initialization: Option<ConcentratedSwapState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concentrated: Option<ConcentratedLiquidityChange>,
@@ -154,6 +163,53 @@ pub struct FactBatch {
     pub blocks: Vec<FactBlock>,
     pub reverted_blocks: Vec<BlockRef>,
 }
+const SINGLETON_JOURNAL: &str = "+singleton-journal/1";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InfinityClFactFee {
+    pub total_pips: u32,
+    pub protocol_pips: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SingletonPositionChange {
+    pub owner: String,
+    pub tick_lower: i32,
+    pub tick_upper: i32,
+    pub liquidity_delta: String,
+    pub salt: String,
+}
+
+impl SingletonPositionChange {
+    fn to_proto(&self) -> Result<wire::SingletonPositionChange> {
+        if !raw_hash(&self.salt) {
+            return Err(err("FACT_POSITION_SALT"));
+        }
+        Ok(wire::SingletonPositionChange {
+            owner: self.owner.clone(),
+            tick_lower: self.tick_lower,
+            tick_upper: self.tick_upper,
+            liquidity_delta: self.liquidity_delta.clone(),
+            salt: hex::decode(&self.salt[2..]).map_err(|_| err("FACT_POSITION_SALT"))?,
+        })
+    }
+
+    fn from_proto(value: wire::SingletonPositionChange) -> Result<Self> {
+        if value.salt.len() != 32 {
+            return Err(err("FACT_POSITION_SALT"));
+        }
+        Ok(Self {
+            owner: value.owner,
+            tick_lower: value.tick_lower,
+            tick_upper: value.tick_upper,
+            liquidity_delta: value.liquidity_delta,
+            salt: format!("0x{}", hex::encode(value.salt)),
+        })
+    }
+}
+
 fn raw_hash(s: &str) -> bool {
     s.starts_with("0x")
         && s == s.to_ascii_lowercase()
@@ -169,6 +225,7 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
 impl FactBatch {
     pub fn is_avalanche_settlement(&self) -> bool {
         let version = self.decoder_version.as_str();
+        let version = version.strip_suffix(SINGLETON_JOURNAL).unwrap_or(version);
         let version = version.strip_suffix("+cl-initialize/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-swap-state/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);
@@ -185,6 +242,8 @@ impl FactBatch {
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
         let version = self.decoder_version.as_str();
+        let singleton = version.strip_suffix(SINGLETON_JOURNAL);
+        let version = singleton.unwrap_or(version);
         let cl_init = version.strip_suffix("+cl-initialize/1");
         let version = cl_init.unwrap_or(version);
         let cl_swap = version.strip_suffix("+cl-swap-state/1");
@@ -306,6 +365,18 @@ impl FactBatch {
         {
             return Err(err("FACT_POOL_SCOPE"));
         }
+        let singleton_pools: BTreeMap<_, _> = pools.iter().filter_map(|pool| {
+            if singleton.is_some() && pool.chain_key == tip.chain_key
+                && matches!(pool.protocol.as_str(), "uniswap-v4" | "pancake-infinity-cl")
+            {
+                pool.singleton_cl.as_ref().map(|state| (pool.pool_id.as_str(), state))
+            } else {
+                None
+            }
+        }).collect();
+        if singleton.is_some() && singleton_pools.is_empty() {
+            return Err(err("FACT_POOL_SCOPE"));
+        }
         let mut seen = BTreeSet::new();
         for (i, b) in self.blocks.iter().enumerate() {
             if !valid_block(&b.block, &tip.chain_key) {
@@ -325,17 +396,23 @@ impl FactBatch {
                     "{}/{}/{}/{}",
                     b.block.chain_key, b.block.hash, event.tx_index, event.log_index
                 );
+                let singleton_pool = singleton_pools.get(event.pool_id.as_str());
+                let singleton_position = event.v4_position.is_some() || event.infinity_cl_position.is_some();
+                if singleton_position && singleton_pool.is_none() {
+                    return Err(err("FACT_POOL_SCOPE"));
+                }
                 let token_atoms = event.amount_unit == "token-atom";
                 let cl_event = cl_decoder.is_some() && token_atoms && event.concentrated.is_some();
                 let pair_event =
                     pair_decoder.is_some() && token_atoms && event.concentrated.is_none()
                         && event.initialization.is_none();
-                let init_event = cl_init.is_some() && token_atoms && event.concentrated.is_none()
+                let init_event = (cl_init.is_some() || singleton_pool.is_some())
+                    && token_atoms && event.concentrated.is_none()
                     && event.initialization.is_some();
                 let trident_event = liquidity_decoder.is_some()
                     && event.amount_unit == "bentobox-share"
                     && event.concentrated.is_none();
-                if (!pair_event && !trident_event && !cl_event && !init_event)
+                if (!pair_event && !trident_event && !cl_event && !init_event && !singleton_position)
                     || event.initialization.is_some() != init_event
                     || event.event_id != id
                     || !seen.insert(&event.event_id)
@@ -354,6 +431,13 @@ impl FactBatch {
                     .iter()
                     .find(|pool| pool.pool_id == event.pool_id)
                     .ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                if let Some(state) = singleton_pool {
+                    if pool.token0 != event.token0 || pool.token1 != event.token1 {
+                        return Err(err("FACT_POOL_SCOPE"));
+                    }
+                    validate_singleton_event(event, state, pool.protocol == "pancake-infinity-cl")?;
+                    continue;
+                }
                 let op_pair = (op_stack || slipstream) && op_stack_v2_scope(pool);
                 let pair = pool.protocol == "uniswap-v2"
                     || op_pair
@@ -456,6 +540,16 @@ impl FactBatch {
                     .iter()
                     .find(|p| p.pool_id == s.pool_id)
                     .ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                if let Some(state) = singleton_pools.get(s.pool_id.as_str()) {
+                    if pool.token0 != s.token0 || pool.token1 != s.token1 {
+                        return Err(err("FACT_POOL_SCOPE"));
+                    }
+                    validate_singleton_swap(s, state, pool.protocol == "pancake-infinity-cl")?;
+                    continue;
+                }
+                if s.infinity_fee.is_some() {
+                    return Err(err("FACT_POOL_SCOPE"));
+                }
                 let settlement_pool = settlement
                     && pool.protocol == "uniswap-v3"
                     && pool.chain_key == "evm:43114"
@@ -535,6 +629,9 @@ impl FactBatch {
                 return Err(err("FACT_REORG_ANCESTOR"));
             }
         }
+        if !singleton_pools.is_empty() {
+            validate_singleton_transitions(&self.blocks, &singleton_pools)?;
+        }
         if cl_swap.is_some() || cl_init.is_some() {
             self.validate_concentrated_swap_snapshots(pools)?;
         }
@@ -553,6 +650,9 @@ impl FactBatch {
             for event in &block.liquidity {
                 if let Some(state) = &event.initialization {
                     let id = event.pool_id.as_str();
+                    if !cores.contains_key(id) {
+                        continue;
+                    }
                     if last.contains_key(id) || seen_positions.contains(id) {
                         return Err(err("FACT_CL_INITIALIZATION_ORDER"));
                     }
@@ -567,6 +667,9 @@ impl FactBatch {
                     return Err(err("FACT_CL_INITIALIZATION_ORDER"));
                 }
                 if let Some(state) = &swap.concentrated {
+                    if !cores.contains_key(swap.pool_id.as_str()) {
+                        continue;
+                    }
                     last.insert(swap.pool_id.as_str(), (state, block.block.number_or_slot, swap.log_index, state.liquidity.0.clone()));
                 }
             }
@@ -650,6 +753,10 @@ impl FactBatch {
                         .iter()
                         .map(|s| {
                             Ok(wire::SwapFact {
+                                infinity_fee: s.infinity_fee.as_ref().map(|fee| wire::InfinityClFactFee {
+                                    total_pips: fee.total_pips,
+                                    protocol_pips: fee.protocol_pips,
+                                }),
                                 concentrated: s.concentrated.as_ref().map(ConcentratedSwapState::to_proto).transpose()?,
                                 lfj_bin_id: s.lfj_bin_id,
                                 amount_unit: s.amount_unit.clone(),
@@ -702,6 +809,10 @@ impl FactBatch {
                                 return Err(err("FACT_TX_WIDTH"));
                             }
                             Ok(SwapFact {
+                                infinity_fee: s.infinity_fee.map(|fee| InfinityClFactFee {
+                                    total_pips: fee.total_pips,
+                                    protocol_pips: fee.protocol_pips,
+                                }),
                                 concentrated: s.concentrated.map(ConcentratedSwapState::from_proto).transpose()?,
                                 lfj_bin_id: s.lfj_bin_id,
                                 amount_unit: s.amount_unit,
@@ -736,7 +847,10 @@ impl FactBatch {
 }
 impl LiquidityFact {
     fn to_proto(&self) -> Result<wire::LiquidityFact> {
+        let position = self.v4_position.is_some() || self.infinity_cl_position.is_some();
         Ok(wire::LiquidityFact {
+            v4_position: self.v4_position.as_ref().map(SingletonPositionChange::to_proto).transpose()?,
+            infinity_cl_position: self.infinity_cl_position.as_ref().map(SingletonPositionChange::to_proto).transpose()?,
             initialization: self.initialization.as_ref().map(ConcentratedSwapState::to_proto).transpose()?,
             concentrated: self
                 .concentrated
@@ -761,8 +875,8 @@ impl LiquidityFact {
             kind: self.kind.clone(),
             sender: self.sender.clone(),
             recipient: self.recipient.clone(),
-            amount0: Some(to_amount(&self.amount0)?),
-            amount1: Some(to_amount(&self.amount1)?),
+            amount0: if position { None } else { Some(to_amount(&self.amount0)?) },
+            amount1: if position { None } else { Some(to_amount(&self.amount1)?) },
             amount_unit: self.amount_unit.clone(),
         })
     }
@@ -771,7 +885,13 @@ impl LiquidityFact {
         if value.tx_hash.len() != 32 {
             return Err(err("FACT_TX_WIDTH"));
         }
+        let position = value.v4_position.is_some() || value.infinity_cl_position.is_some();
+        if position && (value.amount0.is_some() || value.amount1.is_some()) {
+            return Err(err("FACT_POSITION_AMOUNT"));
+        }
         Ok(Self {
+            v4_position: value.v4_position.map(SingletonPositionChange::from_proto).transpose()?,
+            infinity_cl_position: value.infinity_cl_position.map(SingletonPositionChange::from_proto).transpose()?,
             initialization: value.initialization.map(ConcentratedSwapState::from_proto).transpose()?,
             concentrated: value
                 .concentrated
@@ -794,8 +914,8 @@ impl LiquidityFact {
             kind: value.kind,
             sender: value.sender,
             recipient: value.recipient,
-            amount0: from_amount(value.amount0)?,
-            amount1: from_amount(value.amount1)?,
+            amount0: if position { Amount::zero() } else { from_amount(value.amount0)? },
+            amount1: if position { Amount::zero() } else { from_amount(value.amount1)? },
             amount_unit: value.amount_unit,
         })
     }

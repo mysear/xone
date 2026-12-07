@@ -672,6 +672,15 @@ pub struct SwapFact {
     pub lfj_bin_id: ::core::option::Option<u32>,
     #[prost(message, optional, tag = "21")]
     pub concentrated: ::core::option::Option<ConcentratedSwapState>,
+    #[prost(message, optional, tag = "22")]
+    pub infinity_fee: ::core::option::Option<InfinityClFactFee>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct InfinityClFactFee {
+    #[prost(uint32, tag = "1")]
+    pub total_pips: u32,
+    #[prost(uint32, tag = "2")]
+    pub protocol_pips: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConcentratedLiquidityChange {
@@ -683,6 +692,19 @@ pub struct ConcentratedLiquidityChange {
     pub tick_upper: i32,
     #[prost(message, optional, tag = "4")]
     pub liquidity: ::core::option::Option<Amount>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SingletonPositionChange {
+    #[prost(string, tag = "1")]
+    pub owner: ::prost::alloc::string::String,
+    #[prost(sint32, tag = "2")]
+    pub tick_lower: i32,
+    #[prost(sint32, tag = "3")]
+    pub tick_upper: i32,
+    #[prost(string, tag = "4")]
+    pub liquidity_delta: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "5")]
+    pub salt: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LiquidityFact {
@@ -716,6 +738,10 @@ pub struct LiquidityFact {
     pub concentrated: ::core::option::Option<ConcentratedLiquidityChange>,
     #[prost(message, optional, tag = "21")]
     pub initialization: ::core::option::Option<ConcentratedSwapState>,
+    #[prost(message, optional, tag = "22")]
+    pub v4_position: ::core::option::Option<SingletonPositionChange>,
+    #[prost(message, optional, tag = "23")]
+    pub infinity_cl_position: ::core::option::Option<SingletonPositionChange>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FactBlock {

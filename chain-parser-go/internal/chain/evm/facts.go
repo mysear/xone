@@ -325,7 +325,15 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 	completeV2 := false
 	switch base {
 	case "":
-		return nil
+		for _, pool := range pools {
+			if chain.BlockIntegrity == ChainNativeCommitmentsV2 && domain.SingletonFactPool(pool) {
+				version = domain.LegacyV2SwapDecoder
+				break
+			}
+		}
+		if version == "" {
+			return nil
+		}
 	case domain.NativeEthereumV2SwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeSlipstreamSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
 		completeV2 = true
 	}
@@ -359,12 +367,20 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 
 func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string {
 	base, trident := domain.SplitTridentSwapDecoder(version)
-	var pairLiquidity, clLiquidity, clSwap, clInit bool
+	var pairLiquidity, clLiquidity, clSwap, clInit, singleton bool
 	for _, block := range blocks {
 		for _, swap := range block.Swaps {
+			if domain.ValidSingletonHistoryPoolID(swap.PoolID) {
+				singleton = true
+				continue
+			}
 			clSwap = clSwap || swap.Concentrated != nil
 		}
 		for _, event := range block.Liquidity {
+			if domain.ValidSingletonHistoryPoolID(event.PoolID) {
+				singleton = true
+				continue
+			}
 			switch event.AmountUnit {
 			case domain.TokenAtomAmountUnit:
 				pairLiquidity = pairLiquidity || (event.Concentrated == nil && event.Initialization == nil)
@@ -388,6 +404,9 @@ func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string 
 	}
 	if clInit {
 		version += domain.CLInitializationDecoderSuffix
+	}
+	if singleton {
+		version += domain.SingletonJournalDecoderSuffix
 	}
 	return version
 }
@@ -437,7 +456,7 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 		})
 	}
 	if err == nil && verifySingleton {
-		err = replaySingletonFacts(ctx, []domain.FactBlock{facts}, nil)
+		err = domain.VerifySingletonFactTransitions(ctx, []domain.FactBlock{facts}, nil)
 	}
 	return facts, err
 }
