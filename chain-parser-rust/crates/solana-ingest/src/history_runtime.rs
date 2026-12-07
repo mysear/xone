@@ -3844,26 +3844,9 @@ impl HistoryRuntime {
             archived_blocks.push(produced);
             pages.push(restored);
         }
-        let mut archived_parent_expectations = BTreeMap::new();
-        for (&slot, anchor) in &anchors {
-            if let Some(parent) = anchor.parent.filter(|&parent| parent < slot) {
-                if archived_parent_expectations
-                    .insert(parent, &anchor.parent_hash)
-                    .is_some_and(|hash| hash != &anchor.parent_hash)
-                {
-                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                }
-            }
-        }
         let mut page_height_spans = Vec::with_capacity(pages.len());
-        let mut archived_slots = Vec::new();
-        for (page, blocks) in pages.iter().zip(archived_blocks) {
+        for (page, blocks) in pages.iter().zip(&archived_blocks) {
             let manifest = &page.receipt.manifest;
-            for (slot, expected) in archived_parent_expectations.range(manifest.from..=manifest.to) {
-                if !blocks.get(slot).is_some_and(|(_, hash, _, _)| hash == *expected) {
-                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                }
-            }
             let (left, _) = page.left.successor.as_ref().expect("checked boundary");
             let (right, _) = page.right.successor.as_ref().expect("checked boundary");
             let mut previous = (*left, 0);
@@ -3885,11 +3868,11 @@ impl HistoryRuntime {
             if previous.0 != *right {
                 page_height_spans.push((previous.0, *right, (blocks.len() - previous.1) as u64));
             }
-            archived_slots.extend(blocks.into_keys());
         }
         let anchors = &anchors;
         let page_height_spans = &page_height_spans;
-        let archived_slots = &archived_slots;
+        let archives = &pages;
+        let archived_blocks = &archived_blocks;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         self.try_sources(
             key,
@@ -3996,10 +3979,6 @@ impl HistoryRuntime {
                 }
                 let mut previous_slot = None;
                 for (&slot, &parent) in &parents {
-                    let next_archived = archived_slots.partition_point(|&archived| archived <= parent);
-                    if archived_slots.get(next_archived).is_some_and(|&archived| archived < slot) {
-                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
-                    }
                     if let Some(older) = previous_slot {
                         if parent < older
                             || (parent == older && anchors[&slot].parent_hash != anchors[&older].hash)
@@ -4008,6 +3987,21 @@ impl HistoryRuntime {
                         }
                     }
                     previous_slot = Some(slot);
+                    if parent == slot {
+                        continue;
+                    }
+                    let first = archives.partition_point(|page| page.receipt.manifest.to < parent);
+                    for (page, blocks) in archives[first..].iter().zip(&archived_blocks[first..]) {
+                        let from = page.receipt.manifest.from;
+                        if from >= slot {
+                            break;
+                        }
+                        if (from <= parent && !blocks.get(&parent).is_some_and(|(_, hash, _, _)| {
+                            hash == &anchors[&slot].parent_hash
+                        })) || blocks.range((parent + 1)..slot).next().is_some() {
+                            return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                        }
+                    }
                 }
                 // Both an archived span and a direct parent link certify an
                 // exact height difference. Propagate evidence in both directions.
