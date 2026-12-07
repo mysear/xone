@@ -783,7 +783,22 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 		capacityBlocked := false
 		added := make([]HistoryJob, 0, 1)
 		extensions := map[int]uint64{}
+		prepends := map[int]uint64{}
 		appendRange := func(from, to uint64) error {
+			right := sort.Search(len(d.Jobs), func(i int) bool {
+				return d.Jobs[i].From >= to+1
+			})
+			if right < len(d.Jobs) {
+				job := d.Jobs[right]
+				sameAnchor := baseline == nil ||
+					(job.Baseline == baseline.Block && job.CanonicalEpoch == baseline.CanonicalEpoch)
+				if job.From == to+1 && job.Next == job.From && job.Token == "" &&
+					job.Attempts == 0 && job.LastError == "" && job.RetryAt.IsZero() &&
+					job.Reason == g.Reason && sameAnchor {
+					prepends[right] = from
+					return nil
+				}
+			}
 			// Continue at the existing Next and retain the covered prefix.
 			// An unfinished job must keep the anchor of its in-flight work.
 			i := sort.Search(len(d.Jobs), func(i int) bool {
@@ -846,6 +861,10 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 				}
 				capacityBlocked = true
 			}
+		}
+		for i, from := range prepends {
+			d.Jobs[i].From = from
+			d.Jobs[i].Next = from
 		}
 		for i, to := range extensions {
 			job := &d.Jobs[i]
