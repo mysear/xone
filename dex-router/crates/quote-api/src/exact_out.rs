@@ -820,6 +820,9 @@ impl Api {
         if let Some(backend) = &cost_backend {
             backend.check_current_prices()?;
         }
+        if solana_costs {
+            self.check_quote_prices(&cached.response)?;
+        }
         let response = cached.response.clone();
         let retired = {
             let mut cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;

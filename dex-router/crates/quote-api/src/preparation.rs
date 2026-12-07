@@ -555,6 +555,7 @@ pub(super) async fn prepare(
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
     let cached = select(&api, &id).map_err(failure)?;
+    api.check_quote_prices(cached.response()).map_err(failure)?;
     let deadline = Instant::now()
         + Duration::from_millis(api.config.config.api.quote_timeout_ms.clamp(1000, 15000));
     if cached
@@ -596,6 +597,8 @@ pub(super) async fn prepare(
                 result["statePolicy"] = policy.clone();
             }
             solana_simulation::bind_verified_preparation(&cached, &mut result).map_err(failure)?;
+            super::solana_valuation::bind_preparation(&api.config, cached.response(), &mut result)
+                .map_err(failure)?;
             solana_simulation::bind_account_capture(&mut result, prepared.accounts.as_ref())
                 .map_err(failure)?;
             let pools = route
@@ -644,6 +647,8 @@ pub(super) async fn prepare(
         result["statePolicy"] = policy.clone();
     }
     solana_simulation::bind_verified_preparation(&cached, &mut result).map_err(failure)?;
+    super::solana_valuation::bind_preparation(&api.config, quote, &mut result)
+        .map_err(failure)?;
     solana_simulation::bind_account_capture(&mut result, captured.as_ref()).map_err(failure)?;
     solana_simulation::store(
         &api,

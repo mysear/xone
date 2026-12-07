@@ -655,7 +655,7 @@ impl Model {
                     &self.config,
                     &self.view.reference.block,
                     token,
-                    self.deadline,
+                    context.deadline_ms,
                 ));
                 self.check_request()?;
                 if Instant::now() >= self.fee_cutoff {
@@ -777,7 +777,9 @@ impl Model {
             value["additionalOperationsIncluded"] = true.into();
         }
         if let Some(Ok(price)) = self.solana_price.as_ref() {
-            value["priceBookHash"] = price.book_hash().into();
+            let (book, revision) = price.identity();
+            value["priceBookHash"] = book.into();
+            value["publicationRevision"] = revision.into();
         } else if let Some((book, revision)) =
             self.backend.as_ref().and_then(|b| b.price_identity())
         {
@@ -2322,7 +2324,7 @@ fn disclose_solana(
             evidence, context, plan_hash, input, output, exact_out, &snapshot,
         )?
     };
-    if !valuation.is_null() && valuation["priceBookHash"] != ranking["priceBookHash"] {
+    if !valuation.is_null() && !valuation_matches(ranking, valuation) {
         return Err(bad());
     }
     let costs = &mut quote["costs"];

@@ -1,7 +1,6 @@
 //! A quote pins one configured, signed price to its finalized Solana block.
-use crate::transaction_economics::read_price_book;
+use crate::transaction_economics::{quoted_price_identity, read_price_book};
 use serde_json::{json, Value};
-use std::time::Instant;
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, hash, Amount, BlockRef, Result};
 use xone_execution_preparation::native_valuation::{
@@ -20,7 +19,7 @@ impl QuotePrice {
         config: &ConfigSnapshot,
         block: &BlockRef,
         token: &str,
-        deadline: Instant,
+        quote_expires_ms: u64,
     ) -> Result<Self> {
         let policy = config
             .config
@@ -37,19 +36,13 @@ impl QuotePrice {
         let anchor = price_anchor(block, &chain.genesis_hash);
         let book = read_price_book(&config.resolve(&policy.observations_file))?;
         let at_ms = xone_observability::now_ms();
-        let remaining = u64::try_from(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
         Self::authorize(
             &book,
             &policy.policies,
             anchor,
             token,
             at_ms,
-            at_ms.saturating_add(remaining),
+            quote_expires_ms.max(at_ms),
         )
     }
 
@@ -92,9 +85,45 @@ impl QuotePrice {
         )
     }
 
-    pub(crate) fn book_hash(&self) -> &str {
-        &self.book_hash
+    pub(crate) fn identity(&self) -> (&str, u64) {
+        (&self.book_hash, self.price.publication_revision())
     }
+}
+
+pub(crate) fn ranked_publication(quote: &Value) -> Option<&Value> {
+    let ranking = &quote["quality"]["costRanking"];
+    (ranking["version"] == "xone-solana-candidate-execution-costs/1"
+        && ranking["costAdjustmentApplied"] == true).then_some(ranking)
+}
+
+pub(crate) fn check_publication(config: &ConfigSnapshot, publication: &Value) -> Result<()> {
+    let Some(expected) = quoted_price_identity(publication)? else {
+        return Ok(());
+    };
+    let policy = config.config.simulation.solana_native_valuation.as_ref()
+        .ok_or_else(|| err("SOLANA_CANDIDATE_TOKEN_VALUATION_UNAVAILABLE"))?;
+    let book = read_price_book(&config.resolve(&policy.observations_file))?;
+    require_publication(&book, expected)
+}
+
+pub(crate) fn bind_preparation(config: &ConfigSnapshot, quote: &Value, result: &mut Value) -> Result<()> {
+    if let Some(publication) = ranked_publication(quote) {
+        if let Some((book, revision)) = quoted_price_identity(publication)? {
+            check_publication(config, publication)?;
+            result["feeValuationPublication"] =
+                json!({"priceBookHash":book,"publicationRevision":revision});
+        }
+    }
+    Ok(())
+}
+
+fn require_publication(book: &PriceBook, expected: (&str, u64)) -> Result<()> {
+    if hash(book)? != expected.0
+        || book.prices.first().map(|signed| signed.observation.publication_revision) != Some(expected.1)
+    {
+        return Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED"));
+    }
+    Ok(())
 }
 
 fn price_anchor(block: &BlockRef, genesis: &str) -> PriceAnchor {
@@ -215,6 +244,15 @@ mod tests {
         let fee = Amount(5_000u64.into());
         let price = QuotePrice::authorize(&book, &policies, anchor.clone(), &token, 10_100, 10_200)
             .unwrap();
+        assert!(require_publication(&book, price.identity()).is_ok());
+        assert_eq!(
+            require_publication(&book, (price.identity().0, 6)).unwrap_err().0,
+            "NATIVE_VALUATION_QUOTE_PRICE_CHANGED",
+        );
+        assert_eq!(
+            require_publication(&book, ("other book", 5)).unwrap_err().0,
+            "NATIVE_VALUATION_QUOTE_PRICE_CHANGED",
+        );
         let mut valuation = price.fee_evidence(&fee).unwrap();
         assert_eq!(
             audit(&valuation, &fee, &token, &block, &genesis).unwrap(),

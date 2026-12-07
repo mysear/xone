@@ -884,7 +884,7 @@ fn use_gross_verification_objective(quote: &mut Value) -> Result<()> {
     let mut prior = serde_json::Map::new();
     for key in [
         "scope", "objective", "costAdjustmentApplied", "chainFeeCompleteness",
-        "optimizer", "selectedExecution",
+        "optimizer", "selectedExecution", "priceBookHash", "publicationRevision",
     ] {
         if let Some(value) = ranking.remove(key) {
             prior.insert(key.into(), value);
@@ -915,6 +915,7 @@ fn gross_verification_fallback_keeps_previous_fee_evidence_separate() {
                 "objective":"FEE_ADJUSTED",
                 "optimizer":{"selected_cost_token_units":"42"},
                 "selectedExecution":{"bindingHash":"old"},
+                "priceBookHash":"book","publicationRevision":7,
                 "simulationAttempts":3,
             }},
         });
@@ -924,6 +925,9 @@ fn gross_verification_fallback_keeps_previous_fee_evidence_separate() {
         assert_eq!(ranking["costAdjustmentApplied"], false);
         assert_eq!(ranking["simulationAttempts"], 3);
         assert!(ranking["selectedExecution"].is_null());
+        assert!(ranking["priceBookHash"].is_null() && ranking["publicationRevision"].is_null());
+        assert_eq!(ranking["feeRankedPrimary"]["priceBookHash"], "book");
+        assert_eq!(ranking["feeRankedPrimary"]["publicationRevision"], 7);
         assert_eq!(ranking["feeRankedPrimary"]["selectedExecution"]["bindingHash"], "old");
         assert_eq!(ranking["feeRankedPrimary"]["optimizer"]["selected_cost_token_units"], "42");
     }

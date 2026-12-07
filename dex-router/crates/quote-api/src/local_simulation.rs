@@ -1499,7 +1499,8 @@ impl LocalSimulation {
     }
     pub(crate) fn check_current_prices(&self) -> Result<()> {
         if let Some(store) = &self.valuation_store {
-            if self.price_identity().map(|p| p.0) != Some(store.snapshot()?.book_hash()) {
+            let current = store.snapshot()?;
+            if self.price_identity() != Some((current.book_hash(), current.revision())) {
                 return Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED"));
             }
         }
@@ -1711,9 +1712,10 @@ impl LocalSimulation {
     }
 
     fn validate_price_identity(&self, cached: &Selection) -> std::result::Result<(), Failure> {
-        if let Some(expected) =
-            cached.response()["quality"]["costRanking"]["priceBookHash"].as_str()
-        {
+        let expected = crate::transaction_economics::quoted_price_identity(
+            &cached.response()["quality"]["costRanking"],
+        ).map_err(|e| Failure::new(&e.0, "transaction_economics"))?;
+        if let Some(expected) = expected {
             let current = self
                 .valuation_store
                 .as_ref()
@@ -1725,7 +1727,7 @@ impl LocalSimulation {
             } else {
                 current.as_ref()
             };
-            if actual.map(|p| p.book_hash()) != Some(expected) {
+            if actual.map(|p| (p.book_hash(), p.revision())) != Some(expected) {
                 return Err(Failure::new(
                     "NATIVE_VALUATION_QUOTE_PRICE_CHANGED",
                     "transaction_economics",

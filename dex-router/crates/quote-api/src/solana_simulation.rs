@@ -215,7 +215,7 @@ fn current(api: &Api, p: &Prepared) -> Result<()> {
     if api.replica.view(&p.context.chain_key)?.view_id != p.view.view_id {
         return Err(err("QUOTE_STATE_CHANGED"));
     }
-    Ok(())
+    super::solana_valuation::check_publication(&api.config, &p.result["feeValuationPublication"])
 }
 
 pub(super) async fn check_current_policy(api: &Api, prepared: &Prepared) -> Result<()> {

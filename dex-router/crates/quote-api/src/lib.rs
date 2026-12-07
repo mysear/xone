@@ -1217,6 +1217,9 @@ impl Api {
         if let Some(backend) = &cost_backend {
             backend.check_current_prices()?;
         }
+        if solana_costs {
+            self.check_quote_prices(&cached.response)?;
+        }
         let mut cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
         self.check_view(&view)?;
         if expires <= now_ms() {
@@ -1297,12 +1300,19 @@ impl Api {
         Ok(result)
     }
     fn check_quote_prices(&self, quote: &Value) -> Result<()> {
-        if let Some(expected) = quote["quality"]["costRanking"]["priceBookHash"].as_str() {
+        let ranking = &quote["quality"]["costRanking"];
+        if ranking["version"] == "xone-solana-candidate-execution-costs/1" {
+            if let Some(publication) = solana_valuation::ranked_publication(quote) {
+                return solana_valuation::check_publication(&self.config, publication);
+            }
+            return Ok(());
+        }
+        if let Some(expected) = transaction_economics::quoted_price_identity(ranking)? {
             let backend = quote["chainKey"].as_str()
                 .and_then(|chain| self.evm_simulation_for(chain))
                 .ok_or_else(|| err("NATIVE_VALUATION_NOT_CONFIGURED"))?
                 .pin_prices()?;
-            if backend.price_identity().map(|p| p.0) != Some(expected) {
+            if backend.price_identity() != Some(expected) {
                 return Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED"));
             }
         }

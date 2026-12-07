@@ -22,6 +22,30 @@ use xone_simulation::evm_fixture::FixtureState;
 
 const MAX_PRICE_BYTES: u64 = 1024 * 1024;
 
+pub(crate) fn quoted_price_identity(publication: &Value) -> Result<Option<(&str, u64)>> {
+    match (&publication["priceBookHash"], &publication["publicationRevision"]) {
+        (Value::Null, Value::Null) => Ok(None),
+        (Value::String(book), revision) if !book.is_empty() => revision.as_u64()
+            .map(|revision| Some((book.as_str(), revision)))
+            .ok_or_else(|| err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED")),
+        _ => Err(err("NATIVE_VALUATION_QUOTE_PRICE_CHANGED")),
+    }
+}
+
+#[test]
+fn quoted_publication_requires_a_complete_identity() {
+    assert_eq!(quoted_price_identity(&Value::Null).unwrap(), None);
+    let publication = json!({"priceBookHash":"book","publicationRevision":7});
+    assert_eq!(quoted_price_identity(&publication).unwrap(), Some(("book", 7)));
+    for invalid in [
+        json!({"priceBookHash":"book"}),
+        json!({"publicationRevision":7}),
+        json!({"priceBookHash":"book","publicationRevision":"7"}),
+    ] {
+        assert_eq!(quoted_price_identity(&invalid).unwrap_err().0, "NATIVE_VALUATION_QUOTE_PRICE_CHANGED");
+    }
+}
+
 pub(crate) fn read_price_book(path: &Path) -> Result<PriceBook> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);

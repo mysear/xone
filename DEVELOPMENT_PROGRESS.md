@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 双向报价只在授权估值覆盖报价有效期时用代币费用排序，估值不足时沿用毛额和已核验的原生网络费。采用估值的报价在发布、准备与后续模拟时复核价簿哈希及发布版本，准备凭证也绑定该版本。EVM 的候选、缓存与构建复用检查统一比对哈希及发布版本，毛额兜底将原费用排序的版本随原证据保留。报价策略更新为 `/146`，功能测试待统一执行。 [Solana 估值](dex-router/crates/quote-api/src/solana_valuation.rs) · [EVM 模拟](dex-router/crates/quote-api/src/local_simulation.rs)
+
 - Router 的 Kafka 消费从已核验的完整快照引用接续。实时消费、检查点认证和有界回放都核对链归属、epoch 与代际。同代际的增量仍要求序号连续，更新代际的全量基线可跨过遗失区间。新增正常 Router 从已应用游标恢复到跨序号新基线的真实 Kafka 回归，恢复完成前报价范围保持挂起。功能测试待统一执行。 [Kafka 消费](dex-router/crates/kafka-transport/src/lib.rs) · [报价恢复](dex-router/crates/quote-api/src/lib.rs)
 
 - Go 与 Rust 在 Kafka 接管扫描中逐对复核完整提交的链归属、写者 epoch、规范链 epoch、代际和序号。同一代际要求序号连续，重组开始与提交按顺序配对。更高代际的全量基线可跨过遗失区间，截断窗口只跳过开头残帧。新增序号间隙、冲突重复及旧写者回退的回归，功能测试待统一执行。 [Go 提交窗口](chain-parser-go/internal/journal/kafka.go) · [Rust 提交窗口](chain-parser-rust/crates/kafka-transport/src/lib.rs)
