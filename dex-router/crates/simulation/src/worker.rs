@@ -263,7 +263,6 @@ impl WorkerRequest {
             || self.bound.is_some()
             || self.exact_out_bound.is_some()
             || self.prepared.is_some()
-            || self.op_user.is_some()
             || !self.allowed_targets.contains(target))
     }
 }
@@ -503,13 +502,17 @@ pub fn run_stdio() -> Result<()> {
         Plain(SimulationOutcome),
         Prepared(PreparedSimulation),
     }
+    let mixed = request.check_mixed_binding()?;
+    let v3 = request.check_v3_binding()?;
     let op_context = if let Some(op) = &request.op_user {
         if request.prepared.is_some() {
             return Err(err("SIMULATION_WORKER_OP_BINDING"));
         }
-        let caller = match (&request.bound, &request.exact_out_bound) {
-            (Some(bound), None) => &bound.transaction.from,
-            (None, Some(bound)) => &bound.transaction.from,
+        let caller = match (&request.bound, &request.exact_out_bound, &mixed, &v3) {
+            (Some(bound), None, None, None) => &bound.transaction.from,
+            (None, Some(bound), None, None) => &bound.transaction.from,
+            (None, None, Some((_, bound)), None) => &bound.transaction.from,
+            (None, None, None, Some((_, bound))) => &bound.transaction.from,
             _ => return Err(err("SIMULATION_WORKER_OP_BINDING")),
         };
         let authenticated = op.authenticated_context(&request.fixture, caller, &request.budget)?;
@@ -525,7 +528,7 @@ pub fn run_stdio() -> Result<()> {
     } else {
         None
     };
-    let result = if let Some((mixed, bound)) = request.check_mixed_binding()? {
+    let result = if let Some((mixed, bound)) = mixed {
         let (context, snapshot, _) = mixed.plan.scope();
         evm_fixture::simulate_concentrated_swap(
             evm_fixture::ConcentratedSwap::Mixed(&bound),
@@ -535,8 +538,9 @@ pub fn run_stdio() -> Result<()> {
             &request.transaction_context,
             &request.budget,
             control,
+            op_context.as_ref(),
         ).map(Completed::Plain)
-    } else if let Some((v3, bound)) = request.check_v3_binding()? {
+    } else if let Some((v3, bound)) = v3 {
         let (context, snapshot, _) = v3.scope();
         evm_fixture::simulate_concentrated_swap(
             evm_fixture::ConcentratedSwap::V3(&bound),
@@ -546,6 +550,7 @@ pub fn run_stdio() -> Result<()> {
             &request.transaction_context,
             &request.budget,
             control,
+            op_context.as_ref(),
         ).map(Completed::Plain)
     } else if let Some(trident) = &request.trident {
         if request.singleton.is_some()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::worker_op::{self, OP_SIGNED_SIMULATOR_VERSION};
 use revm::primitives::Log;
 use xone_domain::SnapshotRef;
 use xone_execution_plan::{mixed_v2_v3, v3_swap};
@@ -12,6 +13,7 @@ pub(crate) enum ConcentratedSwap<'a> {
     Mixed(&'a mixed_v2_v3::BoundSwap),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_concentrated_swap(
     bound: ConcentratedSwap<'_>,
     context: &xone_execution_plan::Context,
@@ -20,17 +22,28 @@ pub(crate) fn simulate_concentrated_swap(
     tx: &TransactionContext,
     budget: &SimulationBudget,
     control: core::ExecutionControl,
+    op: Option<&OpTransactionContext>,
 ) -> Result<SimulationOutcome> {
     control_check(&control, "v3_swap")?;
     let env = &fixture.execution_environment;
-    if env.atomic_v2_simulator_version().is_none() || env.parent_beacon_block_root.is_none() {
-        return Err(failure(
-            SimulationEnvironmentMismatch,
-            "v3_swap",
-            "unsupported fixture fork",
-        ));
+    if let Some(op) = op {
+        if fixture.validate_historical_op_environment(snapshot)? != op.fork {
+            return Err(failure(
+                SimulationEnvironmentMismatch,
+                "op_environment",
+                "signed OP fork mismatch",
+            ));
+        }
+    } else {
+        if env.atomic_v2_simulator_version().is_none() || env.parent_beacon_block_root.is_none() {
+            return Err(failure(
+                SimulationEnvironmentMismatch,
+                "v3_swap",
+                "unsupported fixture fork",
+            ));
+        }
+        fixture.validate_snapshot_environment(snapshot, &env.fork)?;
     }
-    fixture.validate_snapshot_environment(snapshot, &env.fork)?;
     let max_fee = amount(&tx.gas_price)?;
     let priority = tx
         .max_priority_fee_per_gas
@@ -49,8 +62,12 @@ pub(crate) fn simulate_concentrated_swap(
             "invalid chain, gas limit, or fees",
         ));
     }
-    let pre = singleton::apply_beacon_root(fixture, fixture.to_image(budget)?)?;
-    let pre = apply_block_hash_history(fixture, pre)?;
+    let mut image = fixture.to_image(budget)?;
+    if op.is_none() {
+        image = singleton::apply_beacon_root(fixture, image)?;
+        image = apply_block_hash_history(fixture, image)?;
+    }
+    let pre = image;
     let (
         template,
         dependencies,
@@ -95,7 +112,7 @@ pub(crate) fn simulate_concentrated_swap(
     let router = address(target)?;
     let data = hex::decode(&template.data[2..])
         .map_err(|error| failure(SimulationBindingMismatch, "transaction_input", error))?;
-    let transaction = TxEnv {
+    let mut transaction = TxEnv {
         caller,
         transact_to: TxKind::Call(router),
         value: U256::ZERO,
@@ -107,15 +124,55 @@ pub(crate) fn simulate_concentrated_swap(
         gas_priority_fee: priority,
         ..TxEnv::default()
     };
+    let mut usage = BudgetUsage::default();
+    if let Some(op) = op {
+        let authenticated = op.transaction.environment();
+        transaction.access_list = authenticated.access_list.clone();
+        transaction.optimism = authenticated.optimism.clone();
+        if &transaction != authenticated {
+            return Err(failure(
+                SimulationBindingMismatch,
+                "op_signed_binding",
+                "signed envelope differs from BOUND plan",
+            ));
+        }
+        let wire = authenticated
+            .optimism
+            .enveloped_tx
+            .as_ref()
+            .ok_or_else(|| {
+                failure(
+                    SimulationBindingMismatch,
+                    "op_signed_input",
+                    "missing signed envelope",
+                )
+            })?;
+        usage.input_bytes = wire
+            .len()
+            .checked_add(op.attributes_calldata.len())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .filter(|bytes| {
+                wire.len() <= budget.max_input_bytes
+                    && *bytes <= budget.max_total_input_bytes
+                    && op.attributes_calldata.len() <= 260
+            })
+            .ok_or_else(|| {
+                failure(
+                    SimulationBudgetExceeded,
+                    "op_signed_input",
+                    "signed wire and attributes budget",
+                )
+            })?;
+    }
     let mut runner = Runner {
         caller_address: caller,
         budget,
         env,
         tx,
         control,
-        usage: BudgetUsage::default(),
+        usage,
         observations: Vec::new(),
-        op: None,
+        op,
         op_fees: None,
     };
     match bound {
@@ -239,7 +296,10 @@ pub(crate) fn simulate_concentrated_swap(
         false
     };
     let gas_used = actual.result.gas_used();
-    let native_fees = runner.native_fees(&pre, &post, gas_used)?;
+    let native_fees = op
+        .is_none()
+        .then(|| runner.native_fees(&pre, &post, gas_used))
+        .transpose()?;
     let mut outcome = SimulationOutcome {
         signed_transaction_hash: None,
         approval: None,
@@ -282,15 +342,36 @@ pub(crate) fn simulate_concentrated_swap(
         refund: Amount::zero(),
         unused_input_budget: exact_out.then(|| as_amount(unused)).transpose()?,
         actual_buy_amount: as_amount(bought)?,
-        native_fees: Some(native_fees),
-        op_fees: None,
+        native_fees,
+        op_fees: runner.op_fees.take(),
         observations: std::mem::take(&mut runner.observations),
         usage: runner.usage.clone(),
         source_fixture_hash: canonical_hash(fixture)?,
-        simulator_version: version.into(),
+        simulator_version: if op.is_some() {
+            OP_SIGNED_SIMULATOR_VERSION
+        } else {
+            version
+        }
+        .into(),
         receipt_hash: String::new(),
     };
-    outcome.receipt_hash = canonical_hash(&(binding, tx, budget, &outcome))?;
+    outcome.receipt_hash = if op.is_some() {
+        let mut input = worker_op::receipt_input(
+            worker_op::concentrated_bound(version, binding),
+            &outcome.source_fixture_hash,
+            tx,
+            budget,
+        );
+        let mut value = serde_json::to_value(&outcome)
+            .map_err(|error| failure(SimulationInvalidFixture, "hash", error))?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("receipt_hash");
+        }
+        input["outcome"] = value;
+        canonical_hash(&input)?
+    } else {
+        canonical_hash(&(binding, tx, budget, &outcome))?
+    };
     control_check(&runner.control, "receipt").map_err(|error| runner.observe_error(error))?;
     Ok(outcome)
 }

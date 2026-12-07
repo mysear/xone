@@ -3066,10 +3066,10 @@ async fn quote_options(
                 if concentrated_local {
                     entry["execution"]["evmIndependentLocalSimulation"] = true.into();
                     if evm_backend.is_some_and(|backend| {
-                        api.config.config.simulation.evm_fork_verified(
+                        backend.has_op_source() || (api.config.config.simulation.evm_fork_verified(
                             &configured.key,
                             &backend.fixture().execution_environment.fork,
-                        ) && !configured.rpc_urls.is_empty()
+                        ) && !configured.rpc_urls.is_empty())
                     }) {
                         entry["transactionBuildEndpoint"] = "/v1/quotes/{id}/build".into();
                     }

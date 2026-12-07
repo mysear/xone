@@ -413,6 +413,15 @@ struct StandaloneCommitment {
     signed_transaction_hash: Option<String>,
     route_limits: Option<Value>,
 }
+impl StandaloneCommitment {
+    fn allowance_phase(&self) -> Option<&'static str> {
+        match self.simulator_version {
+            V3_SWAP_SIMULATOR_VERSION => Some("v3_caller_allowance_before"),
+            MIXED_V2_V3_SIMULATOR_VERSION => Some("mixed_caller_allowance_before"),
+            _ => None,
+        }
+    }
+}
 struct PreparedExecution {
     input: Vec<u8>,
     commitment: ExecutionCommitment,
@@ -1045,6 +1054,9 @@ impl LocalSimulation {
         }
         let allowed = sim.evm_allowed_targets(&anchor.chain_key);
         let env = &bundle.fixture.execution_environment;
+        let concentrated_fork = bundle.op_attributes_calldata.is_some()
+            || (env.atomic_v2_simulator_version().is_some()
+                && env.parent_beacon_block_root.is_some());
         if let Some(profile) = sim.evm_profiles.get(&anchor.chain_key) {
             if (profile.cancun_verified || profile.prague_verified || profile.osaka_verified)
                 && (!sim.evm_fork_verified(&anchor.chain_key, &env.fork)
@@ -1065,7 +1077,7 @@ impl LocalSimulation {
             if !allowed.contains(&v3.target) {
                 return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
             }
-            if env.atomic_v2_simulator_version().is_none() || env.parent_beacon_block_root.is_none() {
+            if !concentrated_fork {
                 return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
             }
         }
@@ -1074,7 +1086,7 @@ impl LocalSimulation {
             if !allowed.contains(&mixed.target) {
                 return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
             }
-            if env.atomic_v2_simulator_version().is_none() || env.parent_beacon_block_root.is_none() {
+            if !concentrated_fork {
                 return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
             }
         }
@@ -1520,17 +1532,35 @@ impl LocalSimulation {
             return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
         }
         self.validate_price_identity(cached)?;
-        let bound = self
-            .direct_binding(cached, config.config.simulation.evm_allowed_targets(&cached.context().chain_key))
-            .map_err(|e| Failure::new(&e.0, "binding"))?;
-        let (transaction, binding) = bound.transaction();
+        let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
+        let pools = &cached.view().pools;
+        let binding_failure = |error: xone_domain::Error| Failure::new(&error.0, "binding");
+        let mixed = self.mixed_order(cached, allowed)
+            .map(|order| order.bind(pools)).transpose().map_err(binding_failure)?;
+        let v3 = if mixed.is_none() {
+            self.v3_order(cached, allowed).map_err(binding_failure)?
+                .map(|order| order.bind(pools)).transpose().map_err(binding_failure)?
+        } else {
+            None
+        };
+        let direct = if mixed.is_none() && v3.is_none() {
+            Some(self.direct_binding(cached, allowed).map_err(binding_failure)?)
+        } else {
+            None
+        };
+        let (transaction, binding) = if let Some(mixed) = &mixed {
+            (&mixed.transaction, mixed.binding_hash.as_str())
+        } else if let Some(v3) = &v3 {
+            (&v3.transaction, v3.binding_hash.as_str())
+        } else {
+            direct.as_ref().ok_or_else(|| Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"))?.transaction()
+        };
         self.checked_genesis(config, cached)?;
         let fixture = &self.bundle.fixture;
         let fork = fixture
             .validate_historical_op_environment(cached.snapshot())
             .map_err(|_| Failure::new("SIMULATION_ENVIRONMENT_MISMATCH", "build"))?;
-        let tx = self
-            .wrap_model(cached, false)
+        let tx = direct.as_ref().and_then(|_| self.wrap_model(cached, false))
             .map_or(&self.bundle.transaction_context, |wrap| &wrap.swap_context);
         let env = &fixture.execution_environment;
         let caller = fixture
@@ -1745,6 +1775,10 @@ impl LocalSimulation {
         } else {
             None
         };
+        let concentrated = v3.is_some() || mixed.is_some();
+        if concentrated && self.has_op_source() && signed.is_none() {
+            return Err(Failure::new("SIMULATION_OP_SIGNATURE_REQUIRED_OR_UNSUPPORTED", "op_authentication"));
+        }
         let (bound, exact_out_bound) = if split.is_some()
             || singleton.is_some()
             || trident.is_some()
@@ -1752,7 +1786,7 @@ impl LocalSimulation {
             || mixed.is_some()
             || shared_candidate.is_some()
         {
-            if prepared.is_some() || signed.is_some() || self.has_op_source() {
+            if prepared.is_some() || (!concentrated && (signed.is_some() || self.has_op_source())) {
                 return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "binding"));
             }
             (None, None)
@@ -2104,7 +2138,7 @@ fn op_diagnostic_response(
         .as_u64()
         .ok_or_else(|| Failure::new("SIMULATION_WORKER_PROTOCOL", "op_receipt"))?;
     let success = outcome["matches_plan"] == true && outcome["execution"]["status"] == "SUCCESS";
-    let costs = json!({"schemaVersion":1,"modelVersion":xone_execution_preparation::op_chain_cost::VERSION,
+    let mut costs = json!({"schemaVersion":1,"modelVersion":xone_execution_preparation::op_chain_cost::VERSION,
             "chainKey":commitment.transaction.chain_key,"bindingHash":commitment.binding_hash,
             "scope":"SIGNED_LOCAL_HISTORICAL_OP_TRANSACTION","authority":"PROVIDED_LOCAL_STATE",
             "nativeUnit":"EVM_NATIVE_ATOMS","gasUnits":gas.to_string(),
@@ -2126,8 +2160,18 @@ fn op_diagnostic_response(
             "totalNativeEstimate":Value::Null,"approvalNative":Value::Null,"netBuyAmountEstimate":Value::Null,"netSellAmountEstimate":Value::Null,
             "missingComponents":["ADDITIONAL_APPROVAL_OR_FUNDING_OPERATIONS","TRUSTED_TOKEN_PRICE_CONVERSION"],
             "unavailableReason":"COMPLETE_QUOTE_ECONOMIC_COST_COVERAGE_UNAVAILABLE","deductedFromQuoteOutput":false});
-    Ok(
-        json!({"quoteKind":commitment.quote_kind,"bindingHash":commitment.binding_hash,
+    let standalone = commitment.standalone.as_ref();
+    if let (Some(approval), Some(phase)) = (
+        &commitment.approval,
+        standalone.and_then(StandaloneCommitment::allowance_phase),
+    ) {
+        let allowance = approval.observed_allowance(&outcome, phase)
+            .map_err(|error| Failure::new(&error.0, "caller_allowance"))?;
+        let disclosed = approval.disclose(Some(&allowance), &commitment.binding_hash, "PROVIDED_LOCAL_STATE");
+        costs["approvalNative"] = disclosed["additionalApprovalNative"].clone();
+        costs["callerApproval"] = disclosed;
+    }
+    let mut response = json!({"quoteKind":commitment.quote_kind,"bindingHash":commitment.binding_hash,
         "transaction":commitment.transaction,"transactionContext":commitment.transaction_context,
         "executionBaseFee":commitment.execution_base_fee,"executionCoinbase":commitment.execution_coinbase,
         "executor":commitment.executor,"authority":"PROVIDED_LOCAL_STATE",
@@ -2136,8 +2180,11 @@ fn op_diagnostic_response(
             "evmFeeWei":fees["execution_fee"],"l1DataFeeWei":fees["l1_data_fee"],
             "operatorFeeWei":fees["operator_fee"],"totalChargedWei":payer.gross_charge,
             "payerNetDebitWei":payer.net_native_debit,"chainFeeCompleteness":"SIGNED_LOCAL_HISTORICAL_OP_TRANSACTION"},
-        "costs":costs}),
-    )
+        "costs":costs});
+    if let Some(limits) = standalone.and_then(|entry| entry.route_limits.as_ref()) {
+        response["routeLimits"] = limits.clone();
+    }
+    Ok(response)
 }
 
 fn diagnostic_response(
@@ -2416,9 +2463,8 @@ fn diagnostic_response(
         "deductedFromQuoteOutput":false,"chainFeeCompleteness":"LOCAL_EVM_ONLY"
     });
     if let Some(requirement) = &commitment.approval {
-        let phase = match commitment.standalone.as_ref().map(|entry| entry.simulator_version) {
-            Some(V3_SWAP_SIMULATOR_VERSION) => Some("v3_caller_allowance_before"),
-            Some(MIXED_V2_V3_SIMULATOR_VERSION) => Some("mixed_caller_allowance_before"),
+        let phase = match commitment.standalone.as_ref().and_then(StandaloneCommitment::allowance_phase) {
+            Some(phase) => Some(phase),
             _ if commitment.split_executor.is_some() => Some("split_caller_allowance_before"),
             _ => commitment.wrap.as_ref().map(|_| "direct_caller_allowance_before"),
         };

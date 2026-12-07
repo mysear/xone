@@ -6,6 +6,22 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use xone_domain::{err, hash, Result};
 
+pub(crate) const OP_SIGNED_SIMULATOR_VERSION: &str = "provided-local-state/op-signed-v1";
+
+pub(crate) fn receipt_input(
+    bound: Value,
+    fixture_hash: &str,
+    transaction_context: &TransactionContext,
+    budget: &SimulationBudget,
+) -> Value {
+    json!({"bound":bound,"source_fixture_hash":fixture_hash,"transaction_context":transaction_context,
+        "limits":budget,"simulator_version":OP_SIGNED_SIMULATOR_VERSION})
+}
+
+pub(crate) fn concentrated_bound(kind: &str, binding_hash: &str) -> Value {
+    json!({"kind":kind,"bindingHash":binding_hash})
+}
+
 pub struct OpReceiptCommitment {
     request: core::OpExecutionRequest,
     receipt_input: Value,
@@ -26,24 +42,48 @@ impl OpReceiptCommitment {
         {
             return Err(bad());
         }
-        let (bound, snapshot, tx) = match (&request.bound, &request.exact_out_bound) {
-            (Some(b), None) => {
-                xone_execution_plan::validate_bound_execution(
-                    b,
-                    &request.pools,
-                    &request.allowed_targets,
-                )?;
-                (serde_json::to_value(b), &b.plan.snapshot, &b.transaction)
+        let mixed = request.check_mixed_binding()?;
+        let v3 = request.check_v3_binding()?;
+        let (bound, snapshot, tx) = if let Some((order, bound)) = &mixed {
+            (
+                concentrated_bound(MIXED_V2_V3_SIMULATOR_VERSION, &bound.binding_hash),
+                order.plan.scope().1,
+                &bound.transaction,
+            )
+        } else if let Some((order, bound)) = &v3 {
+            (
+                concentrated_bound(V3_SWAP_SIMULATOR_VERSION, &bound.binding_hash),
+                order.scope().1,
+                &bound.transaction,
+            )
+        } else {
+            match (&request.bound, &request.exact_out_bound) {
+                (Some(b), None) => {
+                    xone_execution_plan::validate_bound_execution(
+                        b,
+                        &request.pools,
+                        &request.allowed_targets,
+                    )?;
+                    (
+                        serde_json::to_value(b).map_err(|_| bad())?,
+                        &b.plan.snapshot,
+                        &b.transaction,
+                    )
+                }
+                (None, Some(b)) => {
+                    xone_execution_plan::validate_bound_exact_out_execution(
+                        b,
+                        &request.pools,
+                        &request.allowed_targets,
+                    )?;
+                    (
+                        serde_json::to_value(b).map_err(|_| bad())?,
+                        &b.plan.snapshot,
+                        &b.transaction,
+                    )
+                }
+                _ => return Err(bad()),
             }
-            (None, Some(b)) => {
-                xone_execution_plan::validate_bound_exact_out_execution(
-                    b,
-                    &request.pools,
-                    &request.allowed_targets,
-                )?;
-                (serde_json::to_value(b), &b.plan.snapshot, &b.transaction)
-            }
-            _ => return Err(bad()),
         };
         let op = request
             .op_user
@@ -86,9 +126,12 @@ impl OpReceiptCommitment {
                 transaction: op.transaction,
                 attributes_calldata: op.attributes_calldata,
             },
-            receipt_input: json!({"bound":bound.map_err(|_| bad())?,
-                "source_fixture_hash":hash(&request.fixture)?,"transaction_context":tx_context,
-                "limits":request.budget,"simulator_version":"provided-local-state/op-signed-v1"}),
+            receipt_input: receipt_input(
+                bound,
+                &hash(&request.fixture)?,
+                &tx_context,
+                &request.budget,
+            ),
             budget: request.budget.clone(),
         })
     }
@@ -101,7 +144,7 @@ impl OpReceiptCommitment {
     ) -> Result<OpReceiptAudit> {
         let bad = || err("SIMULATION_WORKER_OP_RECEIPT");
         if outcome.source_fixture_hash != self.receipt_input["source_fixture_hash"]
-            || outcome.simulator_version != "provided-local-state/op-signed-v1"
+            || outcome.simulator_version != OP_SIGNED_SIMULATOR_VERSION
             || outcome.plan_validation != "BOUND_REVALIDATED"
             || outcome.native_fees.is_some()
             || outcome.execution.sender_nonce_before
