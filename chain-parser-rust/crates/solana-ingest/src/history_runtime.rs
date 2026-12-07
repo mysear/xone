@@ -21,7 +21,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::{mpsc, watch, OnceCell, Semaphore};
+use tokio::sync::{mpsc, watch, OnceCell, OwnedSemaphorePermit, Semaphore};
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Result};
 const MAX_HISTORY_TRANSACTION_VERSION: u64 = 1;
@@ -784,6 +784,7 @@ fn can_probe_retention(error: &xone_domain::Error) -> bool {
 fn source_retry_priority(error: &xone_domain::Error) -> u8 {
     match error.0.as_str() {
         PINNED_BOUNDARY_MISMATCH | PINNED_HEAD_MISMATCH => 6,
+        _ if page_evidence_conflict(error) => 6,
         "HISTORY_RESPONSE_BUDGET" | RPC_RESPONSE_LIMIT => 5,
         // These observations can trigger a retention-floor probe.
         "HISTORY_RPC_PRUNED" => 4,
@@ -792,6 +793,37 @@ fn source_retry_priority(error: &xone_domain::Error) -> u8 {
         "HISTORY_HTTP_RETRY_AFTER" => 0,
         _ => 1,
     }
+}
+
+fn page_evidence_conflict(error: &xone_domain::Error) -> bool {
+    matches!(
+        error.0.as_str(),
+        "HISTORY_BLOCK_HEIGHT_CONFLICT"
+            | "HISTORY_PARENT_CONFLICT"
+            | "HISTORY_ENUMERATION_PARENT_MISSING"
+            | "HISTORY_ENUMERATION_HEAD_PARENT"
+            | "HISTORY_ENUMERATION_INCOMPLETE"
+            | "HISTORY_SUCCESSOR_UNKNOWN"
+            | "HISTORY_TRANSACTIONS_UNKNOWN"
+            | "HISTORY_TRANSACTION_SIGNATURE_EVIDENCE_MISSING"
+            | "HISTORY_TRANSACTION_SIGNATURE_MISMATCH"
+            | "HISTORY_TRANSACTION_STATUS"
+            | "HISTORY_TRANSACTION_EXECUTION_METADATA"
+            | "HISTORY_TRANSACTION_INSTRUCTION"
+            | "HISTORY_TRANSACTION_BALANCES"
+            | "HISTORY_TRANSACTION_ADDRESS_LOOKUPS"
+            | "HISTORY_TRANSACTION_VERSION"
+            | "HISTORY_ADJACENT_PAGE_CONFLICT"
+    )
+}
+
+async fn bounded_history_rpc<T>(
+    deadline: tokio::time::Instant,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .map_err(|_| err("HISTORY_SOURCE_DEADLINE"))?
 }
 
 pub(crate) fn materialize_transactions(page: &mut HistoryPage, now: u64) -> Result<()> {
@@ -3537,7 +3569,7 @@ pub struct HistoryRuntimeStatus {
 }
 pub struct HistoryRuntime {
     queues: BTreeMap<String, HistoryQueue>,
-    replay_page_slots: Semaphore,
+    replay_page_slots: Arc<Semaphore>,
     replay_page_limit: usize,
     workers: BTreeMap<String, HistoryWorker>,
     sources: BTreeMap<String, Vec<HistorySource>>,
@@ -3558,16 +3590,6 @@ pub struct HistoryRuntime {
 struct RetentionObservation {
     slot: u64,
     source: String,
-}
-
-enum HistoryRead {
-    Page(Box<ReadHistoryPage>),
-    RetentionFloor(RetentionObservation),
-}
-
-struct FetchedHistory {
-    read: HistoryRead,
-    source_has_headroom: bool,
 }
 
 enum PreparedHistoryRead {
@@ -3731,7 +3753,7 @@ impl HistoryRuntime {
             .collect();
         Ok(Arc::new(Self {
             queues,
-            replay_page_slots: Semaphore::new(page_budget),
+            replay_page_slots: Arc::new(Semaphore::new(page_budget)),
             replay_page_limit: page_budget,
             workers,
             sources,
@@ -3975,18 +3997,19 @@ impl HistoryRuntime {
                 proof_reserve: 0,
                 rpc_permits: Semaphore::new(HISTORY_PAGE_RPC_CONCURRENCY),
             };
-            let failure = match tokio::time::timeout_at(end, read(reader, end)).await {
-                Ok(Ok(result)) => return Ok(result),
+            let failure = match read(reader, end).await {
+                Ok(result) => return Ok(result),
                 // A response cap or transaction proof reserve can stop one
                 // source while bytes remain. A smaller response from another
                 // source may still fit the original transfer budget.
-                Ok(Err(e))
+                Err(e)
                     if matches!(e.0.as_str(), RPC_RESPONSE_LIMIT | "HISTORY_RESPONSE_BUDGET") =>
                 {
                     err("HISTORY_RESPONSE_BUDGET")
                 }
-                Ok(Err(e))
+                Err(e)
                     if source_read_unavailable(&e)
+                        || page_evidence_conflict(&e)
                         || matches!(
                             e.0.as_str(),
                             "HISTORY_COVERAGE_UNKNOWN"
@@ -3999,8 +4022,7 @@ impl HistoryRuntime {
                 {
                     e
                 }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => err("HISTORY_SOURCE_DEADLINE"),
+                Err(e) => return Err(e),
             };
             if source_retry_priority(&failure) >= source_retry_priority(&last) {
                 last = failure;
@@ -4009,14 +4031,19 @@ impl HistoryRuntime {
         Err(last)
     }
 
-    async fn read_history(
+    async fn read_history<Prepare>(
         &self,
         key: &str,
         claim: &HistoryClaim,
         preferred: Option<&str>,
         deadline: tokio::time::Instant,
         heads: Option<&BatchHeads<'_>>,
-    ) -> Result<HistoryRead> {
+        prepare: impl Fn(ReadHistoryPage, bool) -> Prepare + Sync,
+    ) -> Result<Option<PreparedHistoryRead>>
+    where
+        Prepare: Future<Output = Result<Option<PreparedHistoryRead>>> + Send,
+    {
+        let source_started = tokio::time::Instant::now();
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         let deferred = claim.deferred_rpc_source_fingerprint.as_deref();
         // A later transfer-limit error can take precedence over a pruning
@@ -4030,17 +4057,24 @@ impl HistoryRuntime {
                 deferred,
                 deadline,
                 &remaining,
-                |source, end| async move {
-                    let result = source.fetch(claim, end, heads).await;
-                    if result.as_ref().is_err_and(can_probe_retention) {
-                        hint.store(true, Ordering::Relaxed);
+                |source, end| {
+                    let prepare = &prepare;
+                    async move {
+                        let result = bounded_history_rpc(end, source.fetch(claim, end, heads)).await;
+                        if result.as_ref().is_err_and(can_probe_retention) {
+                            hint.store(true, Ordering::Relaxed);
+                        }
+                        // Only completed validation qualifies an RPC source.
+                        // CPU work uses the claim lease, and any further RPC
+                        // attempt still uses the original transfer deadline.
+                        prepare(result?, source_started.elapsed() <= self.rpc_read_timeout / 2)
+                            .await
                     }
-                    result
                 },
             )
             .await
         {
-            Ok(page) => Ok(HistoryRead::Page(Box::new(page))),
+            Ok(page) => Ok(page),
             Err(error) if error.0 == PINNED_BOUNDARY_MISMATCH => {
                 Err(err("HISTORY_ADJACENT_PAGE_CONFLICT"))
             }
@@ -4065,8 +4099,8 @@ impl HistoryRuntime {
                     deferred,
                     deadline,
                     &remaining,
-                    |source, _| async move {
-                        let floor = source.retention_floor(claim).await?;
+                    |source, end| async move {
+                        let floor = bounded_history_rpc(end, source.retention_floor(claim)).await?;
                         if floor.slot > claim.to {
                             let mut observed =
                                 fallback.lock().map_err(|_| err("HISTORY_WORKER_LOCK"))?;
@@ -4083,7 +4117,7 @@ impl HistoryRuntime {
                 )
                 .await;
                 match floor {
-                    Ok(floor) => Ok(HistoryRead::RetentionFloor(floor)),
+                    Ok(floor) => Ok(Some(PreparedHistoryRead::RetentionFloor(floor))),
                     Err(error) if source_budget_or_availability_error(&error)
                         || matches!(
                             error.0.as_str(),
@@ -4093,7 +4127,7 @@ impl HistoryRuntime {
                         past_claim
                             .into_inner()
                             .map_err(|_| err("HISTORY_WORKER_LOCK"))?
-                            .map(HistoryRead::RetentionFloor)
+                            .map(|floor| Some(PreparedHistoryRead::RetentionFloor(floor)))
                             .ok_or(cause)
                     }
                     Err(error) => Err(error),
@@ -4448,9 +4482,11 @@ impl HistoryRuntime {
             deadline,
             &remaining,
             |source, end| async move {
-                source
-                    .verify_restore_anchors(target, anchors, witnesses, end, gate)
-                    .await
+                bounded_history_rpc(
+                    end,
+                    source.verify_restore_anchors(target, anchors, witnesses, end, gate),
+                )
+                .await
             },
         )
         .await?;
@@ -4873,7 +4909,7 @@ impl HistoryRuntime {
             biased;
             _ = slot_stop.changed() => return Ok((0, false)),
             _ = slot_changes.changed() => return Ok((0, false)),
-            slots = self.replay_page_slots.acquire() => {
+            slots = self.replay_page_slots.clone().acquire_owned() => {
                 slots.map_err(|_| err("HISTORY_WORKER_JOIN"))?
             }
         };
@@ -4881,7 +4917,7 @@ impl HistoryRuntime {
             return Ok((0, false));
         }
         for _ in 1..remaining_pages.min(window.limit) {
-            let Ok(extra) = self.replay_page_slots.try_acquire() else {
+            let Ok(extra) = self.replay_page_slots.clone().try_acquire_owned() else {
                 break;
             };
             slots.merge(extra);
@@ -4918,7 +4954,7 @@ impl HistoryRuntime {
             .then(|| BatchHeads::new(&self.workers[key].shared_closing_head_reads));
         let heads = heads.as_ref();
         let reads = claims.into_iter().map(|claim| {
-            let slot = slots.split(1).expect("one permit per admitted history page");
+            let slot = Arc::new(slots.split(1).expect("one permit per admitted history page"));
             let preferred = assign_ready_history_source(
                 &mut ready_sources,
                 claim.preferred_rpc_source_fingerprint.as_deref(),
@@ -4933,21 +4969,23 @@ impl HistoryRuntime {
                         heads,
                         &mut stop.clone(),
                         &mut changes.clone(),
+                        |page, source_has_headroom| {
+                            Self::prepare_read(
+                                queue,
+                                &claim,
+                                page,
+                                source_has_headroom,
+                                meter,
+                                stop.clone(),
+                                changes.clone(),
+                                slot.clone(),
+                            )
+                        },
                     )
                     .await;
                 let outcome = match outcome {
                     _ if self.history_cancelled(stop, changes) => Ok(None),
-                    Ok(Some(fetched)) => Self::prepare_read(
-                        queue,
-                        &claim,
-                        fetched,
-                        meter,
-                        stop.clone(),
-                        changes.clone(),
-                    )
-                    .await,
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(e),
+                    outcome => outcome,
                 };
                 (claim, outcome, slot)
             }
@@ -4993,7 +5031,7 @@ impl HistoryRuntime {
         result.map(|()| (count as u8, committed != 0))
     }
 
-    async fn fetch_claim(
+    async fn fetch_claim<Prepare>(
         &self,
         key: &str,
         claim: &HistoryClaim,
@@ -5001,7 +5039,11 @@ impl HistoryRuntime {
         heads: Option<&BatchHeads<'_>>,
         stop: &mut watch::Receiver<bool>,
         changes: &mut watch::Receiver<u64>,
-    ) -> Result<Option<FetchedHistory>> {
+        prepare: impl Fn(ReadHistoryPage, bool) -> Prepare + Sync,
+    ) -> Result<Option<PreparedHistoryRead>>
+    where
+        Prepare: Future<Output = Result<Option<PreparedHistoryRead>>> + Send,
+    {
         if self.history_cancelled(stop, changes) {
             return Ok(None);
         }
@@ -5022,46 +5064,36 @@ impl HistoryRuntime {
             biased;
             _ = stop.changed() => return Ok(None),
             _ = changes.changed() => return Ok(None),
-            result = self.read_history(key, claim, preferred, deadline, heads) => result,
+            result = self.read_history(key, claim, preferred, deadline, heads, prepare) => result,
         };
         if xone_observability::now_ms() >= claim.lease_until_ms {
             return Err(err("HISTORY_STALE_CLAIM"));
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(err("HISTORY_SOURCE_DEADLINE"));
-        }
-        outcome.map(|read| {
-            Some(FetchedHistory {
-                read,
-                source_has_headroom: source_started.elapsed() <= self.rpc_read_timeout / 2,
-            })
-        })
+        outcome
     }
 
     async fn prepare_read(
         queue: &HistoryQueue,
         claim: &HistoryClaim,
-        fetched: FetchedHistory,
+        read: ReadHistoryPage,
+        source_has_headroom: bool,
         meter: Option<&HistoryTurnWork>,
         stop: watch::Receiver<bool>,
         changes: watch::Receiver<u64>,
+        slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<Option<PreparedHistoryRead>> {
-        let read = match fetched.read {
-            HistoryRead::RetentionFloor(floor) => {
-                return Ok(Some(PreparedHistoryRead::RetentionFloor(floor)))
-            }
-            HistoryRead::Page(page) => page,
-        };
         let owner = queue.clone();
         let claim = claim.clone();
-        let source_has_headroom = fetched.source_has_headroom;
         let (prepared, work) = tokio::task::spawn_blocking(move || {
+            // Dropping the async source attempt cannot release process
+            // capacity before the blocking validator has exited.
+            let _slot = slot;
             let started = Instant::now();
             let lease_expired = || xone_observability::now_ms() >= claim.lease_until_ms;
             let ReadHistoryPage {
                 page,
                 deferred_slot,
-            } = *read;
+            } = read;
             let prepared = owner.prepare_page_with_cancel(
                 &claim,
                 page,

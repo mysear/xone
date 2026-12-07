@@ -2170,7 +2170,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
 async fn history_failover_refetches_the_whole_page_and_retains_the_dataset() {
     use xone_solana_ingest::{history_queue::*, store::Store};
 
-    for mode in [10, 17, 4, 40, 41] {
+    for mode in [10, 17, 4, 40, 41, 12, 13] {
         let (mut h, primary, primary_server) = setup(mode).await;
         let (backup_url, backup, backup_server) =
             history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 0).await;

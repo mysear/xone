@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 历史页通过原始交易正文、签名清单、槽位和两端边界的完整校验后才确定采集来源。正文或签名冲突时，在同一领取内换源重读整页，共用原有 RPC 期限与累计字节预算。取消时仍保留并发名额，直到已开始的校验退出。最终提交继续复核原领取和相邻已提交页。扩展常规服务回归覆盖块头一致但正文缺失及签名块头冲突，功能测试待统一执行。 [历史补扫](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) · [主备回归](chain-parser-rust/crates/solana-ingest/tests/history_runtime.rs)
+
 - FAST 报价的 ExactIn 和 ExactOut 在候选已通过执行计划构建后，用其零费用金额与已核实费用的同快照候选比较。严格落后的候选跳过普通费用仿真，仍保留整数结果用于拆单细化与共享执行。单路独立维护费用基准，金额相等的候选继续比较，VERIFIED 沿用完整独立验证候选。质量字段单独披露跳过数量，报价策略更新为 `/141`，功能测试待统一执行。 [费用界](dex-router/crates/quote-api/src/candidate_costs.rs) · [优化器计数](dex-router/crates/optimizer/src/cost_scoring.rs)
 
 - Go 的写者租约绑定链归属和 assignment 版本。PostgreSQL 在续约、基线分配、Kafka 提交检查和已提交水位更新时复核当前归属。Go 在 Kafka 写入帧前和事务提交前复核快照时效、目录及来源条件，原有撤权记录仍可为已过期的快照发布。Solana 的 Yellowstone 发布也在这两个边界复核取消、目录身份和 Bank 时效。新增未过期租约被重分配撤权、帧已发送但提交门禁拒绝的回归，功能测试待统一执行。 [租约](chain-parser-go/internal/control/lease.go) · [Go 发布](chain-parser-go/internal/service/session.go) · [Solana 发布](chain-parser-rust/crates/solana-ingest/src/session.rs)
