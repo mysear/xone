@@ -4025,7 +4025,9 @@ impl HistoryRuntime {
                 for (slot, height) in heights {
                     if let Some((older_slot, older_height)) = prior {
                         let distance = height.checked_sub(older_height);
-                        let mut produced = BTreeSet::new();
+                        // The upper endpoint is a produced block even when
+                        // its height was inferred from a child beyond it.
+                        let mut produced = BTreeSet::from([slot]);
                         let mut skipped = 0;
                         for (&child, &parent) in parents.range((older_slot + 1)..=slot) {
                             produced.insert(child);
