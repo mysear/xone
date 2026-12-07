@@ -12,6 +12,8 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+var errObservedTailFork = errors.New("INGEST_OBSERVED_TAIL_FORK")
+
 func readPinnedParent(ctx context.Context, child, observed domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) (domain.BlockRef, error) {
 	pinned := func(parent domain.BlockRef) error {
 		if parent.ChainKey != child.ChainKey || parent.Number != child.Number-1 || parent.Hash == "" ||
@@ -38,40 +40,51 @@ func pinObservedTail(ctx context.Context, base, head domain.BlockRef, read func(
 		return nil, errObservedHeadChanged
 	}
 	tail := map[uint64]domain.BlockRef{head.Number: head}
-	child := head
-	for child.Number-base.Number > 1 {
+	child, err := pinTailThrough(ctx, head, base.Number+1, tail, read)
+	if err != nil {
+		return nil, err
+	}
+	if child.ParentHash != base.Hash {
+		return nil, errObservedTailFork
+	}
+	if !child.Extends(base) {
+		return nil, errObservedHeadChanged
+	}
+	return tail, nil
+}
+
+// pinTailThrough extends a pinned branch down to height, inclusive.
+func pinTailThrough(ctx context.Context, child domain.BlockRef, height uint64, tail map[uint64]domain.BlockRef, read func(context.Context, string) (domain.BlockRef, error)) (domain.BlockRef, error) {
+	if child.Number < height {
+		return domain.BlockRef{}, errObservedHeadChanged
+	}
+	for child.Number > height {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return domain.BlockRef{}, err
 		}
 		// Read bounded batches. Match the descending parent links before
 		// admitting any block from a batch into the pinned tail.
-		count := min(child.Number-base.Number-1, 4)
+		count := min(child.Number-height, 4)
 		parents, err := prefetchTailHeaders(ctx, child.Number, count, read)
 		if err != nil {
-			return nil, err
+			return domain.BlockRef{}, err
 		}
 		for _, observed := range parents {
 			parent, err := readPinnedParent(ctx, child, observed, read)
 			if errors.Is(err, evm.ErrPinnedBlockMismatch) {
-				return nil, errObservedHeadChanged
+				return domain.BlockRef{}, errObservedHeadChanged
 			}
 			if err != nil {
-				return nil, err
+				return domain.BlockRef{}, err
 			}
 			if !child.Extends(parent) {
-				return nil, errObservedHeadChanged
+				return domain.BlockRef{}, errObservedHeadChanged
 			}
 			tail[parent.Number] = parent
 			child = parent
 		}
 	}
-	if !child.Extends(base) {
-		return nil, errObservedHeadChanged
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return tail, nil
+	return child, ctx.Err()
 }
 
 // The caller bounds the number of tail blocks by startup.max_tail_blocks.

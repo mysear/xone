@@ -107,7 +107,7 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e != nil {
 		return e
 	}
-	if head.ChainKey != ch.Key ||
+	if head.ChainKey != ch.Key || head.Hash == "" ||
 		(head.Hash == old.Reference.Block.Hash && head != old.Reference.Block) {
 		return errors.New("REORG_HEAD_IDENTITY")
 	}
@@ -122,19 +122,44 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	if e = s.verifyRuntimeAnchor(ctx, ch, head); e != nil {
 		return e
 	}
+	// Only ancestry proved from the confirmed head can select a rollback
+	// point. An individual numeric lookup may still be on the old branch.
+	writer := s.session(ch.Key)
+	header, _ := a.(forkHeaderReader)
+	if adapter, ok := a.(*evm.Adapter); ok {
+		header = evm.TailHeaderReader{Adapter: adapter}
+	}
+	readHeader := func(probe context.Context, tag string) (domain.BlockRef, error) {
+		if header != nil {
+			return readHeaderWithLease(probe, header, writer, tag)
+		}
+		block, _, err := a.ReadState(probe, tag, false)
+		return block, err
+	}
+	pinned := head
+	tail := map[uint64]domain.BlockRef{head.Number: head}
+	replacementLimit := min(ch.ReorgWindow, s.cfg.Config.Startup.MaxTail)
 	ancestor := old
 	reverted := []domain.BlockRef{}
 	for {
 		if ctx.Err() != nil {
 			return errors.New("REORG_DEADLINE")
 		}
-		if w := s.session(ch.Key); w != nil {
-			if e = w.heartbeat(ctx); e != nil {
+		if writer != nil {
+			if e = writer.heartbeat(ctx); e != nil {
 				return e
 			}
 		}
-		if ancestor.Reference.Block.Number <= head.Number {
-			matched, err := matchReorgAncestor(ctx, a, settlement, ancestor)
+		height := ancestor.Reference.Block.Number
+		if height <= head.Number {
+			if head.Number-height > replacementLimit {
+				return errors.New("REORG_REPLACEMENT_LIMIT")
+			}
+			pinned, e = pinTailThrough(ctx, pinned, height, tail, readHeader)
+			if e != nil {
+				return e
+			}
+			matched, err := matchReorgAncestor(ctx, a, settlement, ancestor, pinned)
 			if err != nil {
 				return err
 			}
@@ -159,9 +184,6 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		if old.Reference.Block.Number-ancestor.Reference.Block.Number > ch.ReorgWindow {
 			return errors.New("DEEP_REORG_REQUIRES_CURRENT_BASELINE")
 		}
-	}
-	if head.Number-ancestor.Reference.Block.Number > ch.ReorgWindow || head.Number-ancestor.Reference.Block.Number > s.cfg.Config.Startup.MaxTail {
-		return errors.New("REORG_REPLACEMENT_LIMIT")
 	}
 	if e = a.ConfirmBlock(ctx, ancestor.Reference.Block); e != nil {
 		return e
@@ -207,18 +229,29 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 		return e
 	}
 	factBytes := len(revertedBytes)
+	replacementCtx := evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+		if expected, ok := tail[ref.Number]; ok && ref.ChainKey == head.ChainKey && ref != expected {
+			return evm.ErrPinnedBlockMismatch
+		}
+		return nil
+	})
 	for branch[len(branch)-1].Reference.Block.Number < head.Number {
 		if ctx.Err() != nil {
 			return errors.New("REORG_DEADLINE")
 		}
 		previous := branch[len(branch)-1]
-		nextBlock, pools, facts, err := s.readReorgReplacement(ctx, ch.Key, a, settlement, settlementDecoder, previous.Reference.Block.Number+1, head)
+		nextBlock, pools, facts, err := s.readReorgReplacement(replacementCtx, ch.Key, a, settlement, settlementDecoder, previous.Reference.Block.Number+1, head)
 		if err != nil {
 			return err
 		}
 		if len(facts) == 0 || !facts[0].Block.Extends(previous.Reference.Block) ||
 			facts[len(facts)-1].Block != nextBlock || nextBlock.Number > head.Number {
 			return errors.New("REORG_BRANCH_CONTINUITY")
+		}
+		for _, fact := range facts {
+			if expected, ok := tail[fact.Block.Number]; !ok || fact.Block != expected {
+				return errors.New("REORG_REPLACEMENT_BRANCH_CONFLICT")
+			}
 		}
 		next := previous
 		next.Reference.Block = nextBlock
@@ -323,25 +356,24 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 	return nil
 }
 
-func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settlementForkReader, ancestor domain.Snapshot) (bool, error) {
+func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settlementForkReader, ancestor domain.Snapshot, pinned domain.BlockRef) (bool, error) {
 	previous := ancestor.Reference.Block
-	tag := fmt.Sprintf("0x%x", previous.Number)
-	if header, ok := reader.(forkHeaderReader); ok {
-		observed, err := header.Header(ctx, tag)
-		if err != nil {
-			return false, err
-		}
-		if observed.ChainKey != previous.ChainKey || observed.Number != previous.Number {
-			return false, errors.New("REORG_ANCESTOR_POSITION_CONFLICT")
-		}
-		if observed.Hash != previous.Hash {
-			return false, nil
-		}
-		if observed != previous {
-			return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
-		}
+	if pinned.ChainKey != previous.ChainKey || pinned.Number != previous.Number {
+		return false, errors.New("REORG_ANCESTOR_POSITION_CONFLICT")
 	}
-	block, pools, err := reader.ReadState(ctx, tag, false)
+	if pinned.Hash != previous.Hash {
+		return false, nil
+	}
+	if pinned != previous {
+		return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
+	}
+	source := evm.WithBlockReferenceCheck(ctx, func(ref domain.BlockRef) error {
+		if ref.ChainKey == pinned.ChainKey && ref.Number == pinned.Number && ref != pinned {
+			return evm.ErrPinnedBlockMismatch
+		}
+		return nil
+	})
+	block, pools, err := reader.ReadState(source, fmt.Sprintf("0x%x", previous.Number), false)
 	if settlement != nil && errors.Is(err, evm.ErrExecutionStateNotDirectlySettled) {
 		return false, nil
 	}
@@ -351,8 +383,8 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 	if block.ChainKey != previous.ChainKey || block.Number != previous.Number {
 		return false, errors.New("REORG_ANCESTOR_POSITION_CONFLICT")
 	}
-	if block.Hash != previous.Hash {
-		return false, nil
+	if block != pinned {
+		return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
 	}
 	before, err := domain.Hash(ancestor.Pools)
 	if err != nil {
@@ -362,7 +394,7 @@ func matchReorgAncestor(ctx context.Context, reader forkReader, settlement settl
 	if err != nil {
 		return false, err
 	}
-	if block != previous || before != after {
+	if before != after {
 		return false, errors.New("REORG_ANCESTOR_CONTENT_CONFLICT")
 	}
 	return true, nil

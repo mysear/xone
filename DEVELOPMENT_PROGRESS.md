@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 短重组从已独立确认的新链头追溯父链，在窗口内选择共同祖先。共同祖先状态、替换块及 Avalanche 结算批次的逐块事实绑定同一分支。主源的数字高度查询滞后时，按已知的区块身份读取备用源。仍在 `REORG_COMMIT` 后恢复发布，并保留旧分支的撤销事实。原始证据回归覆盖主源仍返回旧分支的情况，功能测试待统一执行。 [短重组恢复](chain-parser-go/internal/service/reorg.go) · [原始证据回归](chain-parser-go/internal/service/scope_owner_recovery_test.go)
+
 - OP Mainnet 和 Base 的历史本地签名仿真扩展到原版 Uniswap V3 和标准 V2/V3 混合路径，支持 ExactIn、ExactOut 及已接入的拆单。正常构建按所选执行器返回待签名费用预留。签名仿真绑定实际交易的调用者、目标、金额、calldata 和同块费用属性，并核对授权与逐腿实付实收。父进程复核实际执行费、L1 数据费、适用的 operator fee 和费用账户净扣款；同快照的签名候选可由原比较入口按净额排序。报价策略更新为 `/132`。这是历史本地范围，公开链独立验证、运行回归和主网联验待统一验收。 [签名费用审计](dex-router/crates/simulation/src/worker_op.rs) · [候选比较](dex-router/crates/quote-api/src/signed_op_comparison.rs)
 
 - Solana Yellowstone 等待原生 Bank 清单时继续在当前会话有界写入 WAL。收到的帧先落盘，组块端逐游标读回。更高的已缓冲 finalized 边界会阻止中间 Bank 恢复报价。HEAD_FIRST 可用同会话较高 Bank 的已验证清单建立基线，较旧原始帧留作历史证据。选择了保留回放的会话仍逐个验证父 Bank 转换。状态接口报告 `buffered_frames`，新增迟到清单和更高边界回归，功能测试与主网联验待统一执行。 [Solana 运行约束](chain-parser-rust/docs/normal-yellowstone-recovery.md)

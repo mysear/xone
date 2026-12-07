@@ -763,6 +763,9 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	tail := map[uint64]domain.BlockRef{head.Number: head}
 	if beaconView == nil && parliaView == nil {
 		tail, err = s.readObservedTail(ctx, ch, a, published, head)
+		if errors.Is(err, errObservedTailFork) {
+			return s.recoverFork(ctx, ch, current, a)
+		}
 		if err != nil {
 			return recoverRead(err)
 		}

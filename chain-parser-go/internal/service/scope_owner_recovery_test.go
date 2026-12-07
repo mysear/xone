@@ -457,8 +457,9 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	}
 	var head atomic.Uint64
 	var fork atomic.Bool
+	var staleReads atomic.Int64
 	head.Store(100)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := func(w http.ResponseWriter, r *http.Request, staleReplica bool) {
 		var request struct {
 			ID     json.RawMessage
 			Method string
@@ -482,6 +483,10 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 			selected := old
 			if fork.Load() {
 				selected = replacement
+				if staleReplica && (height == 101 || height == 102) {
+					selected = old
+					staleReads.Add(1)
+				}
 			}
 			block := selected[height]
 			if height == 0 {
@@ -514,10 +519,14 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
-	})
-	first := httptest.NewServer(handler)
+	}
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, true)
+	}))
 	defer first.Close()
-	second := httptest.NewServer(handler)
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, false)
+	}))
 	defer second.Close()
 	s, maintenance, key, _ := maintenanceFixtureWithConfig(t, func(cfg *config.Config, _ *rawMaintenanceRPCState) {
 		chain := &cfg.Chains[0]
@@ -550,8 +559,8 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	head.Store(103)
 	s.Tick(context.Background())
 	after, ready := s.stores[key].Current()
-	if !ready || after.Reference.Block.Hash != replacement[103].Hash().Hex() || after.Reference.CanonicalEpoch != before.Reference.CanonicalEpoch+1 {
-		t.Fatal("normal reorg owner commit missing", after.Reference, ready)
+	if staleReads.Load() == 0 || !ready || after.Reference.Block.Hash != replacement[103].Hash().Hex() || after.Reference.CanonicalEpoch != before.Reference.CanonicalEpoch+1 {
+		t.Fatal("normal reorg owner commit missing after stale numeric reads", after.Reference, ready, staleReads.Load())
 	}
 	units, err := s.stores[key].Records(before.Reference.JournalSeq, 10)
 	if err != nil || len(units) != 3 || units[2].Kind != "REORG_COMMIT" {
@@ -574,6 +583,12 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	var captured journal.Unit
 	if err != nil || json.Unmarshal(bytes, &captured) != nil || len(captured.NormalizedFacts.Blocks) != 3 || len(captured.NormalizedFacts.RevertedBlocks) != 2 {
 		t.Fatal("raw owner unit lost replacement or reverted blocks", err, captured)
+	}
+	for i, fact := range captured.NormalizedFacts.Blocks {
+		height := 101 + uint64(i)
+		if fact.Block.Number != height || fact.Block.Hash != replacement[height].Hash().Hex() {
+			t.Fatal("raw owner unit accepted a block outside the replacement branch", fact.Block)
+		}
 	}
 	pins, err := maintenance.expandProofPins(context.Background(), key, proof)
 	if err != nil {
