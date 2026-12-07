@@ -3874,7 +3874,7 @@ impl HistoryRuntime {
         let archives = &pages;
         let archived_blocks = &archived_blocks;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
-        self.try_sources(
+        let heights = self.try_sources(
             key,
             None,
             None,
@@ -4051,7 +4051,7 @@ impl HistoryRuntime {
                 // each newer produced block advances height by at least one
                 // and by no more than the elapsed slots.
                 let mut prior = None;
-                for (slot, height) in heights {
+                for (&slot, &height) in &heights {
                     if let Some((older_slot, older_height)) = prior {
                         let distance = height.checked_sub(older_height);
                         // The upper endpoint is a produced block even when
@@ -4074,10 +4074,17 @@ impl HistoryRuntime {
                     }
                     prior = Some((slot, height));
                 }
-                Ok(())
+                Ok(heights)
             },
         )
         .await?;
+        for page in &mut pages {
+            for edge in [&mut page.left, &mut page.right] {
+                if let Some((slot, _)) = &edge.successor {
+                    edge.successor_height = heights.get(slot).copied().or(edge.successor_height);
+                }
+            }
+        }
         Ok(pages)
     }
     pub async fn pause(&self, key: &str, paused: bool) -> Result<()> {
