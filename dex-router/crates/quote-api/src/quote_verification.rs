@@ -220,7 +220,13 @@ impl Api {
         };
         let Some(backend) = verified_backend else {
             if !ordered_execution_available {
-                return Err(err("INDEPENDENT_SIMULATION_UNAVAILABLE"));
+                let fee_budget_exhausted =
+                    response["quality"]["costRanking"]["simulationBudgetExhausted"] == true;
+                return Err(err(if fee_budget_exhausted {
+                    "BUDGET_EXHAUSTED"
+                } else {
+                    "INDEPENDENT_SIMULATION_UNAVAILABLE"
+                }));
             }
             if let Some(preferred) = comparison.ranked.first() {
                 preferred.apply(&selected, response)?;

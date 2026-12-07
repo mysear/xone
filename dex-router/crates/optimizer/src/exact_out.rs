@@ -563,7 +563,9 @@ impl Solver<'_, '_, '_> {
             .iter()
             .flat_map(|scorer| scorer.priced_splits())
             .chain(self.best_splits.iter())
-            .chain(self.shared_splits.iter().filter(|_| self.best.is_none()));
+            .chain(self.shared_splits.iter().filter(|_| {
+                self.best.is_none() || self.scorer.as_ref().is_some_and(|scorer| scorer.had_interruption())
+            }));
         for best in leaders {
             self.check()?;
             let plan = best.routes.iter().map(|route| {

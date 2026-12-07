@@ -57,7 +57,10 @@ pub enum CandidateCost {
     SharedBasisOnly,
     /// This plan's attempt timed out. Further candidates can still compete.
     Interrupted,
-    /// The whole cost evaluation budget is exhausted.
+    /// The ordinary cost budget is exhausted. An independent shared
+    /// execution may still be evaluated using this mathematical basis.
+    SharedBasisAfterFeeBudget,
+    /// No additional cost evaluation is possible.
     BudgetExhausted,
 }
 
@@ -308,6 +311,10 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             CandidateCost::Interrupted => {
                 self.interrupted += 1;
                 return Ok(Admission::Rejected);
+            }
+            CandidateCost::SharedBasisAfterFeeBudget => {
+                self.interrupted += 1;
+                return Ok(Admission::SharedBasisOnly);
             }
             CandidateCost::BudgetExhausted => {
                 self.interrupted += 1;

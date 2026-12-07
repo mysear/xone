@@ -69,6 +69,8 @@ pub(crate) struct Model {
     solana_price: Option<Result<crate::solana_valuation::QuotePrice>>,
     max_plans: usize,
     shared_plan_reserve: usize,
+    shared_candidates_available: bool,
+    ordinary_fee_budget_exhausted: bool,
     view: Arc<QuoteView>,
     runtime: tokio::runtime::Handle,
     cancelled: Arc<AtomicBool>,
@@ -125,6 +127,8 @@ impl Model {
             solana_price: None,
             max_plans,
             shared_plan_reserve: 0,
+            shared_candidates_available: false,
+            ordinary_fee_budget_exhausted: false,
             view,
             runtime: tokio::runtime::Handle::current(),
             cancelled,
@@ -148,7 +152,12 @@ impl Model {
     }
     fn budget_exhausted(&mut self, reason: &str) -> Result<CandidateCost> {
         *self.unavailable.entry(reason.into()).or_default() += 1;
-        Ok(CandidateCost::BudgetExhausted)
+        self.ordinary_fee_budget_exhausted = true;
+        Ok(if self.shared_candidates_available {
+            CandidateCost::SharedBasisAfterFeeBudget
+        } else {
+            CandidateCost::BudgetExhausted
+        })
     }
     pub(crate) fn set_allocation_cutoff(
         &mut self,
@@ -169,10 +178,12 @@ impl Model {
         paths: impl IntoIterator<Item = &'a [xone_routing::Edge]>,
         max_splits: usize,
     ) {
-        if self.max_plans < SHARED_FEE_RESERVE_DIVISOR || max_splits < 2 || self.op_fee_reserves.is_some() {
+        if max_splits < 2 || self.op_fee_reserves.is_some() {
             return;
         }
-        let Some(backend) = self.backend.as_ref() else {
+        let Some(backend) = self.backend.as_ref().filter(|backend| {
+            backend.fixture().state_anchor.chain_key == self.view.reference.block.chain_key
+        }) else {
             return;
         };
         let mut first_edges = std::collections::BTreeSet::new();
@@ -193,9 +204,12 @@ impl Model {
                 .iter()
                 .any(|edge| !all_edges.insert((edge.pool_id.as_str(), edge.zero_for_one)));
             if backend.has_shared_executor(prefix, suffix, dag) {
-                self.shared_plan_reserve = self.max_plans.div_ceil(SHARED_FEE_RESERVE_DIVISOR)
-                    .min(self.max_plans - MIN_ORDINARY_FEE_PLANS)
-                    .min(xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS);
+                self.shared_candidates_available = true;
+                if self.max_plans >= SHARED_FEE_RESERVE_DIVISOR {
+                    self.shared_plan_reserve = self.max_plans.div_ceil(SHARED_FEE_RESERVE_DIVISOR)
+                        .min(self.max_plans - MIN_ORDINARY_FEE_PLANS)
+                        .min(xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS);
+                }
                 return;
             }
         }
@@ -288,6 +302,9 @@ impl Model {
         if let Some(assessment) = self.assessed_plans.get(plan_hash) {
             return Ok(assessment.clone());
         }
+        if self.ordinary_fee_budget_exhausted && self.shared_candidates_available {
+            return Ok(CandidateCost::SharedBasisAfterFeeBudget);
+        }
         let plan_hash = plan_hash.clone();
         let alternate = self.retain_ordered.then(|| Arc::new(selection.clone()));
         let assessment = self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?;
@@ -309,7 +326,7 @@ impl Model {
         }
         if !matches!(
             &assessment,
-            CandidateCost::BudgetExhausted | CandidateCost::Interrupted
+            CandidateCost::BudgetExhausted | CandidateCost::SharedBasisAfterFeeBudget | CandidateCost::Interrupted
         ) {
             // Repeated plans share completed assessments. A per-attempt
             // timeout leaves eligibility open while the quote has budget.
@@ -584,6 +601,7 @@ impl Model {
             "additionalOperationsIncluded":false,"productionVerified":false,
             "maxSimulationPlans":self.max_plans,
             "sharedSimulationPlansReserved":self.shared_plan_reserve,
+            "sharedSearchContinuedAfterFeeBudget":self.ordinary_fee_budget_exhausted && self.shared_candidates_available,
             "simulationAttempts":self.attempts,"simulationAttemptDeadlineHits":self.attempt_deadline_hits,
             "simulationBudgetExhausted":deadline_hit || self.attempt_deadline_hits > 0 || self.unavailable.contains_key("MAX_SIMULATION_PLANS"),
             "simulationDeadlineHit":deadline_hit,"simulationRetryable":retryable,"unavailableReasons":self.unavailable,

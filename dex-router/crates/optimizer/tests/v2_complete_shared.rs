@@ -18,7 +18,7 @@ fn native() -> &'static Value {
 }
 
 #[test]
-fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavailable() {
+fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavailable_or_capped() {
     use std::time::{Duration, Instant};
     use xone_optimizer::{
         cost_scoring::{CandidateChecks, CandidateCost},
@@ -60,21 +60,53 @@ fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavai
         &graph, &pools, &sell, &buy, &output, budget,
         SearchExecution { max_pools_per_hop: None, control: None, funds: Some(funds) },
     ).unwrap();
-    let exact_in = xone_optimizer::optimize_with_budgeted_candidate_checks(
-        &pools, &in_paths.candidates, &input, limits, refine(),
-        CandidateChecks { max_plans: None, evaluate: &mut |_| Ok(CandidateCost::SharedBasisOnly) },
-    ).unwrap();
-    let exact_out = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
-        &pools, &out_paths.candidates, &output, &input, limits, refine(),
-        CandidateChecks { max_plans: None, evaluate: &mut |_| Ok(CandidateCost::SharedBasisOnly) },
-    ).unwrap();
-    assert!(!exact_in.optimization.ordered_execution_available);
-    assert!(!exact_out.optimization.ordered_execution_available);
-    assert!(!exact_in.ranking.cost_adjustment_applied && !exact_out.ranking.cost_adjustment_applied);
-    let shared_in = xone_optimizer::shared_v2::quote_prefix(&pools, &exact_in.optimization.allocation).unwrap();
-    let shared_out = xone_optimizer::shared_v2::quote_prefix_exact_out(&pools, &exact_out.optimization.allocation, funds).unwrap();
-    assert_eq!(shared_in.sell_amount, input);
-    assert_eq!(shared_out.buy_amount, output);
+    for (price_first, unpriced) in [
+        (false, CandidateCost::SharedBasisOnly),
+        (false, CandidateCost::SharedBasisAfterFeeBudget),
+        (true, CandidateCost::SharedBasisAfterFeeBudget),
+    ] {
+        let assess = |checked: &mut usize, routes| {
+            let first = *checked == 0;
+            *checked += 1;
+            if price_first && first {
+                assert_eq!(routes, 1);
+                Ok(CandidateCost::Priced(Amount(1u8.into())))
+            } else {
+                Ok(unpriced.clone())
+            }
+        };
+        let (mut checked_in, mut checked_out) = (0, 0);
+        let exact_in = xone_optimizer::optimize_with_budgeted_candidate_checks(
+            &pools, &in_paths.candidates, &input, limits, refine(),
+            CandidateChecks {
+                max_plans: price_first.then_some(1),
+                evaluate: &mut |plan| assess(&mut checked_in, plan.routes.len()),
+            },
+        ).unwrap();
+        let exact_out = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
+            &pools, &out_paths.candidates, &output, &input, limits, refine(),
+            CandidateChecks {
+                max_plans: price_first.then_some(1),
+                evaluate: &mut |plan| assess(&mut checked_out, plan.routes.len()),
+            },
+        ).unwrap();
+        assert_eq!(exact_in.optimization.ordered_execution_available, price_first);
+        assert_eq!(exact_out.optimization.ordered_execution_available, price_first);
+        assert_eq!(exact_in.ranking.cost_adjustment_applied, price_first);
+        assert_eq!(exact_out.ranking.cost_adjustment_applied, price_first);
+        if matches!(unpriced, CandidateCost::SharedBasisAfterFeeBudget) {
+            assert!(exact_in.optimization.budget_exhausted && exact_out.optimization.budget_exhausted);
+            assert!(!exact_in.optimization.grid_exhaustive && !exact_out.optimization.grid_exhaustive);
+            assert_eq!(exact_in.ranking.priced_candidates, usize::from(price_first));
+            assert_eq!(exact_out.ranking.priced_candidates, usize::from(price_first));
+        }
+        let shared_in = exact_in.optimization.shared_split_candidates.iter()
+            .find_map(|basis| xone_optimizer::shared_v2::quote_prefix(&pools, basis)).unwrap();
+        let shared_out = exact_out.optimization.shared_split_candidates.iter()
+            .find_map(|basis| xone_optimizer::shared_v2::quote_prefix_exact_out(&pools, basis, funds)).unwrap();
+        assert_eq!(shared_in.sell_amount, input);
+        assert_eq!(shared_out.buy_amount, output);
+    }
 }
 #[test]
 fn original_same_order_chunks_reuse_complete_donation_state_in_shared_allocation() {
