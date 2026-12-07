@@ -7,6 +7,7 @@ import (
 
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/provenance"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 type beaconExecutionProofKey struct{}
@@ -46,19 +47,24 @@ func (r TailHeaderReader) Header(ctx context.Context, tag string) (domain.BlockR
 		return a.Header(ctx, tag)
 	}
 	var raw json.RawMessage
-	if err := a.Client.Call(ctx, "eth_getBlockByNumber", []any{tag, false}, &raw); err != nil {
-		return domain.BlockRef{}, err
-	}
-	header, err := VerifyChainHeaderJSON(ctx, a.Chain.Key, raw)
+	var ref domain.BlockRef
+	_, err = rpc.CallValidated(ctx, a.Client, "eth_getBlockByNumber", []any{tag, false}, &raw, func(candidate *json.RawMessage) error {
+		header, err := VerifyChainHeaderJSON(ctx, a.Chain.Key, *candidate)
+		if err != nil {
+			return err
+		}
+		block, err := blockReference(a.Chain.Key, header.Block)
+		if err != nil {
+			return err
+		}
+		if block.Number != height {
+			return errors.New("BLOCK_INTEGRITY_HEIGHT")
+		}
+		ref = block
+		return nil
+	})
 	if err != nil {
 		return domain.BlockRef{}, err
-	}
-	ref, err := blockReference(a.Chain.Key, header.Block)
-	if err != nil {
-		return domain.BlockRef{}, err
-	}
-	if ref.Number != height {
-		return domain.BlockRef{}, errors.New("BLOCK_INTEGRITY_HEIGHT")
 	}
 	return ref, nil
 }

@@ -40,12 +40,20 @@ func TestBeaconAncestorMainnet(t *testing.T) {
 	for _, tc := range []struct {
 		name, tag, want string
 		requests        int32
+		backup          bool
 	}{
-		{"valid", "0x1922899", "", 1}, {"tampered-parent", "0x1922899", "BLOCK_INTEGRITY_HEADER_HASH", 1}, {"height", "0x1922898", "BLOCK_INTEGRITY_HEIGHT", 1}, {"moving-tag", "finalized", "INVALID_HEX_QUANTITY", 0}, {"alias", "0x01922899", "INVALID_HEX_QUANTITY", 0}, {"cancel", "0x1922899", "context canceled", 0}, {"policy-disabled", "0x1922899", "BEACON_ANCESTRY_PROFILE", 0},
+		{"valid", "0x1922899", "", 1, false},
+		{"tampered-parent", "0x1922899", "BLOCK_INTEGRITY_HEADER_HASH", 1, false},
+		{"tampered-primary", "0x1922899", "", 2, true},
+		{"height", "0x1922898", "BLOCK_HEIGHT_MISMATCH", 1, false},
+		{"moving-tag", "finalized", "INVALID_HEX_QUANTITY", 0, false},
+		{"alias", "0x01922899", "INVALID_HEX_QUANTITY", 0, false},
+		{"cancel", "0x1922899", "context canceled", 0, false},
+		{"policy-disabled", "0x1922899", "BEACON_ANCESTRY_PROFILE", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var count atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reply := func(w http.ResponseWriter, r *http.Request, tamper bool) {
 				count.Add(1)
 				var q struct {
 					Method string
@@ -59,17 +67,28 @@ func TestBeaconAncestorMainnet(t *testing.T) {
 				for k, v := range capture.Block {
 					fields[k] = v
 				}
-				if tc.name == "tampered-parent" {
+				if tamper {
 					fields["parentHash"], _ = json.Marshal("0x" + strings.Repeat("0", 64))
 				}
 				json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": fields})
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reply(w, r, tc.name == "tampered-parent" || tc.backup)
 			}))
 			defer server.Close()
+			urls := []string{server.URL}
+			if tc.backup {
+				backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reply(w, r, false)
+				}))
+				defer backup.Close()
+				urls = append(urls, backup.URL)
+			}
 			chain := config.Chain{Key: "evm:1", BlockIntegrity: ChainNativeCommitmentsV2, BeaconFinality: &config.BeaconFinalityConfig{}}
 			if tc.name == "policy-disabled" {
 				chain.BeaconFinality = nil
 			}
-			reader := BeaconAncestorReader{Adapter: &Adapter{Chain: chain, Client: rpc.New([]string{server.URL}, time.Second, 1<<20)}}
+			reader := BeaconAncestorReader{Adapter: &Adapter{Chain: chain, Client: rpc.New(urls, time.Second, 1<<20)}}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if tc.name == "cancel" {

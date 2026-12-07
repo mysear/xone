@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 原生短尾和 Beacon 祖先读取在接受 RPC 响应前校验头部哈希与请求高度。首选节点返回无效头部时，可在原 RPC 预算内使用合格备用节点，补扫仍须通过完整父链核对。 [原生短尾读取](chain-parser-go/internal/chain/evm/beacon_ancestor.go)
+
 - ExactIn 与 ExactOut 的 `VERIFIED` 报价在费用排序前固定同一个执行环境和价格簿。开启 RPC 状态刷新时，有序与共享方案都在当前规范后继区块的环境下比较，独立节点复核再检查该区块仍为规范。报价 ID 绑定实际验证的执行区块，默认模拟复用这份执行证据，后继区块变化时拒绝旧报价的模拟。报价策略更新为 `/124`。 [报价与验证接线](dex-router/crates/quote-api/src/quote_verification.rs)
 
 - Go Parser 的 WS 提示只唤醒对应链。HTTP 检查间隔未结束时保留合并后的提示，到期按已提交游标补扫；周期轮询继续作为兜底。遇到回落的 `latest`、`safe` 或 `finalized` 头时，先在固定高度核对已提交块，仍规范且新鲜的范围继续可用。 [链级调度](chain-parser-go/internal/service/chain_actor.go) · [链头核对](chain-parser-go/internal/service/service.go)
