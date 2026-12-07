@@ -24,7 +24,8 @@ fn covers_position_tick(state: &crate::v3::V3State, tick: i32) -> bool {
     state.tick_words.binary_search_by_key(&word, |row| row.word_pos).is_ok()
 }
 
-fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigInt, BigInt)> {
+/// Read gross and signed net liquidity for a tick in a covered bitmap word.
+pub fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigInt, BigInt)> {
     let Ok(index) = state.ticks.binary_search_by_key(&tick, |row| row.tick) else {
         return Ok((BigInt::default(), BigInt::default()));
     };
@@ -35,7 +36,8 @@ fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigIn
     ))
 }
 
-fn apply_position_tick((gross, net): &mut (BigInt, BigInt), delta: &BigInt, upper: bool) -> bool {
+/// Apply a Mint or Burn to a tick's (gross, net) liquidity amounts.
+pub fn apply_position_tick((gross, net): &mut (BigInt, BigInt), delta: &BigInt, upper: bool) -> bool {
     *gross += delta;
     if upper {
         *net -= delta;

@@ -8055,6 +8055,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Rust 报价副本应用连续区块前，复用 V3 报价数学核对静态费 Uniswap V3、Pancake V3 的原始成交金额。按日志顺序应用 Mint/Burn，复算父位图覆盖内各步本金、费用及输出，处理空字边界和收尾取整。保留原来的活跃流动性检查和覆盖边界。加入独立 SDK 向量及先 Mint 后 Swap 的副本入口回归，功能测试待统一执行。 [复算入口](dex-router/crates/state-replica/src/liquidity_transition.rs) · [共享整数数学](dex-router/crates/protocol-math/src/v3/receipt.rs)
+
 - Go 提交端把静态费 Uniswap V3、Pancake V3 的金额复算扩展到父位图完整覆盖的跨 tick 成交。按先前 Mint/Burn 更新初始化位图，逐步计算本金、手续费与输出，处理空位图字边界、净流动性为零的初始化点、零活跃流动性和到达边界后的费用余量。未覆盖区间沿用现有状态校验。加入独立 SDK 向量和位图回归，功能测试待统一执行。 [跨 tick 金额回放](chain-parser-go/internal/reducer/v3_bitmap_replay.go)
 
 - Go 提交连续区块及已暂存重组分支时，原版静态费 Uniswap V3 和 Pancake V3 从已提交的父价格复算同一压缩 tick 区间内的成交金额。校验整数本金、费用及输出上限，兼容 ExactIn 的费用余量和 ExactOut 的取整截断。跨区间成交继续按父位图及仓位事件核对活跃流动性。补充父状态和双向取整回归，功能测试待统一执行。 [逐笔金额复算](chain-parser-go/internal/reducer/v3_amount_transition.go)

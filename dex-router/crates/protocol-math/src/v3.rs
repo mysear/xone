@@ -9,6 +9,9 @@ use xone_domain::{
     Amount, Pool, Result,
 };
 
+mod receipt;
+pub use receipt::validate_swap_event_amounts;
+
 fn ceil_div(n: BigUint, d: &BigUint) -> Result<BigUint> {
     if d.is_zero() {
         return Err(err("V3_DIVISION_BY_ZERO"));
@@ -62,17 +65,26 @@ fn next_price(sqrt: &BigUint, l: &BigUint, amount: &BigUint, zero: bool) -> Resu
 // Match TickBitmap's per-word boundaries even for words with no initialized
 // ticks. Fees are rounded per step, so jumping over an empty word is incorrect.
 fn next_tick(state: &V3State, tick: i32, zero: bool) -> Result<(i32, bool)> {
-    let compressed = tick.div_euclid(state.tick_spacing) + i32::from(!zero);
+    next_tick_from_bitmap(tick, state.tick_spacing, zero, |word| {
+        let index = state.tick_words.binary_search_by_key(&word, |row| row.word_pos).ok()?;
+        Some(&state.tick_words[index].bitmap.0)
+    })
+}
+
+fn next_tick_from_bitmap<'a>(
+    tick: i32,
+    spacing: i32,
+    zero: bool,
+    bitmap: impl FnOnce(i32) -> Option<&'a BigUint>,
+) -> Result<(i32, bool)> {
+    let compressed = tick.div_euclid(spacing) + i32::from(!zero);
     let pos = compressed.div_euclid(256);
     let bit = compressed.rem_euclid(256);
-    let word_index = state
-        .tick_words
-        .binary_search_by_key(&pos, |word| word.word_pos)
-        .map_err(|_| err("V3_TICK_RANGE_INCOMPLETE"))?;
-    let found = initialized_bit(&state.tick_words[word_index].bitmap.0, bit as usize, zero);
+    let word = bitmap(pos).ok_or_else(|| err("V3_TICK_RANGE_INCOMPLETE"))?;
+    let found = initialized_bit(word, bit as usize, zero);
     let next = pos * 256 + found.unwrap_or(if zero { 0 } else { 255 });
     Ok((
-        (next * state.tick_spacing).clamp(MIN_TICK, MAX_TICK),
+        (next * spacing).clamp(MIN_TICK, MAX_TICK),
         found.is_some(),
     ))
 }
