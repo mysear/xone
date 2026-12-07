@@ -473,6 +473,15 @@ impl Solver<'_, '_, '_> {
         candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
         evaluation_limit: usize,
     ) -> Result<()> {
+        self.evaluate_integer_candidates(candidates, evaluation_limit, false)
+    }
+
+    fn evaluate_integer_candidates(
+        &mut self,
+        candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
+        evaluation_limit: usize,
+        may_use_grid: bool,
+    ) -> Result<()> {
         while self.evaluations < evaluation_limit {
             let Some(candidate) = candidates.as_slice().first() else {
                 break;
@@ -488,7 +497,10 @@ impl Solver<'_, '_, '_> {
                 .collect::<Result<Vec<_>>>()?;
             let before = self.evaluations;
             let result = self.evaluate(&proposals, self.output);
-            if self.evaluations != before {
+            if self.evaluations != before
+                && (!may_use_grid
+                    || !on_grid(self.output, self.limits.parts, candidate.iter().map(|(_, amount)| amount)))
+            {
                 self.off_grid_evaluations += 1;
             }
             result?;
@@ -1416,9 +1428,10 @@ fn optimize_inner<'a>(
                     solver.check()?;
                     Ok(solver.order_split(plan))
                 };
-                let mut neighbors = merge_split_route_neighbors(
-                    output, limits.parts, &center, &mut off_grid_seeds, qualify,
-                )?;
+                let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, |plan| {
+                    Ok(qualify(plan)? && (!split_grid_exhaustive
+                        || !on_grid(output, limits.parts, plan.iter().map(|(_, amount)| amount))))
+                })?;
                 neighbors.extend(shared_split_order_neighbors(
                     output, limits.parts, &center, pools, |index| &paths[index].edges,
                     &mut off_grid_seeds, qualify,
@@ -1441,7 +1454,7 @@ fn optimize_inner<'a>(
             if solver.evaluations == limits.max_evaluations {
                 break;
             }
-            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, replacing)?;
             if replacing && off_grid.len() == 0 {
                 if solver.local_off_grid_center()?.is_none_or(|next| next == center) {
                     break;
@@ -1480,7 +1493,11 @@ fn optimize_inner<'a>(
         })
     })?;
     let off_grid_pending = if attained_amount_bound.is_none() {
-        off_grid.len()
+        off_grid
+            .as_slice()
+            .iter()
+            .filter(|plan| !on_grid(output, limits.parts, plan.iter().map(|(_, amount)| amount)))
+            .count()
     } else {
         0
     };

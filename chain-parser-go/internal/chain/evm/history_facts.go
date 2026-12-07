@@ -13,6 +13,7 @@ import (
 
 var ErrHistoryCatalogBudget = errors.New("HISTORY_CATALOG_BUDGET")
 var ErrHistoryCatalogDeadline = errors.New("HISTORY_CATALOG_DEADLINE")
+var ErrHistoryArchiveAnchor = errors.New("HISTORY_ARCHIVE_ANCHOR_CHANGED")
 
 // ReadFacts reads public execution facts for an explicit historical height.
 // It never calls eth_call, getStorageAt or historical account APIs. Coverage is
@@ -20,17 +21,30 @@ var ErrHistoryCatalogDeadline = errors.New("HISTORY_CATALOG_DEADLINE")
 // The outer deadline includes all receipts, witnesses and the final anchor read.
 func (a *Adapter) ReadFacts(ctx context.Context, tag string) (domain.FactBatch, error) {
 	// Native evidence commits both the facts and the factory projection.
-	facts, _, err := a.readHistoryBlock(ctx, tag, a.Chain.BlockIntegrity == ChainNativeCommitmentsV2)
+	facts, _, err := a.readHistoryBlock(ctx, tag, a.Chain.BlockIntegrity == ChainNativeCommitmentsV2, nil)
 	return facts, err
 }
 
 // ReadFactsAndCatalog also returns creation-event hints from configured factory
 // deployments. These are history candidates, not admitted current pool states.
 func (a *Adapter) ReadFactsAndCatalog(ctx context.Context, tag string) (domain.FactBatch, []ingest.FactoryCandidate, error) {
-	return a.readHistoryBlock(ctx, tag, true)
+	return a.readHistoryBlock(ctx, tag, true, nil)
 }
 
-func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatalog bool) (domain.FactBatch, []ingest.FactoryCandidate, error) {
+// ReprojectHistory uses committed native receipt bytes under the active decoder.
+// It still opens and closes the live canonical block and checks the configured
+// receipt witnesses before deriving facts and recording a new archive.
+func (a *Adapter) ReprojectHistory(ctx context.Context, tag string, archived NativeHistoryEvidence) (domain.FactBatch, []ingest.FactoryCandidate, error) {
+	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
+		return domain.FactBatch{}, nil, errors.New("HISTORY_NATIVE_SEMANTICS_REQUIRED")
+	}
+	if _, err := archived.ValidateEnvelope(a.Chain); err != nil {
+		return domain.FactBatch{}, nil, err
+	}
+	return a.readHistoryBlock(ctx, tag, true, &archived)
+}
+
+func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatalog bool, archived *NativeHistoryEvidence) (domain.FactBatch, []ingest.FactoryCandidate, error) {
 	var empty domain.FactBatch
 	if _, e := canonicalIndex(tag); e != nil {
 		return empty, nil, errors.New("HISTORY_EXPLICIT_HEIGHT_REQUIRED")
@@ -52,9 +66,22 @@ func (a *Adapter) readHistoryBlock(ctx context.Context, tag string, includeCatal
 		return empty, nil, e
 	}
 	var receipts []Receipt
-	b, receipts, e = a.ReadQualifiedReceipts(ctx, b, false)
+	var archivedReceipts *NativeReceiptEvidence
+	if archived != nil {
+		if !sameReceiptAnchor(archived.Block, b) {
+			return empty, nil, ErrHistoryArchiveAnchor
+		}
+		archivedReceipts = &archived.Evidence
+	}
+	b, receipts, e = a.readQualifiedReceipts(ctx, b, false, archivedReceipts)
 	if e != nil {
 		return empty, nil, e
+	}
+	if archived != nil {
+		dataset, err := nativeHistoryDatasetID(a.Chain, *b.NativeCoverage, archived.Facts.DecoderVersion)
+		if err != nil || dataset != archived.DatasetID || b.NativeCoverage.NativeSemanticsID != archived.NativeSemanticsID {
+			return empty, nil, errors.New("HISTORY_NATIVE_DATASET_MISMATCH")
+		}
 	}
 	ref, e := blockReference(a.Chain.Key, b)
 	if e != nil {

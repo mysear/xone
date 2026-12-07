@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- EVM 历史回补将原生收据归档索引与事实、目录投影和 owner 回执同批提交。后续解码版本或规范修订可定位上一份兼容证据，重验区块、收据见证和结算锚点后重新生成当前投影。新回执保留原取证依赖。老队列缺少索引、原始数据已回收或取证与当前锚点不匹配时继续走 RPC 读取。 [原生历史取证](chain-parser-go/internal/service/native_history_proof.go) · [原子索引](chain-parser-go/internal/reducer/history_queue.go)
+
+- ExactIn 与 ExactOut 保留合并时转移的完整整数金额。合并落回已完成搜索的网格时复用搜索覆盖，网格尚未完成时可用剩余额度复算精确候选。网格内候选计入总额，网格外计数按实际金额统计。报价策略更新为 `/96`。 [ExactIn](dex-router/crates/optimizer/src/search.rs) · [ExactOut](dex-router/crates/optimizer/src/exact_out.rs)
+
 - EVM 历史队列切换解码版本或规范世代后，按活跃任务上限分批补扫旧覆盖区间。超出配额的区间持久保留，重启后会随空闲名额和规范链高度推进继续领取。旧数据集事实保留，补扫状态和指标披露待调度任务及区块数。 [历史队列](chain-parser-go/internal/reducer/history_queue.go) · [补扫指标](chain-parser-go/internal/service/recovery_metrics.go)
 
 - ExactIn 和 ExactOut 可将一条支路的全部金额转给另一条支路。候选保留其余支路的执行顺序，并沿用路线资格、完整复算、费用评分和评估预算。每个八路方案最多生成 56 个合并候选。报价策略更新为 `/95`。 [拆单细化](dex-router/crates/optimizer/src/search.rs) · [报价策略](dex-router/crates/quote-api/src/state_policy.rs)

@@ -321,11 +321,13 @@ func TestNormalNativeHistoryExactHeightKeepsSuccessorEvidence(t *testing.T) {
 	}
 	a := f.adapter(t)
 	captured := 0
+	var archived NativeHistoryEvidence
 	a.OnHistoryEvidence = func(ctx context.Context, e NativeHistoryEvidence) error {
 		captured++
 		if ctx.Value(nativeDutyKey{}) != "history" || e.NativeSemanticsID == "" || e.Evidence.SAE == nil || e.Block.Number != "0x5f06acc" {
 			t.Fatal("history lost exact native proof", e)
 		}
+		archived = e
 		_, _, err := VerifyNativeHistoryEvidence(ctx, a.Chain, e)
 		return err
 	}
@@ -335,6 +337,14 @@ func TestNormalNativeHistoryExactHeightKeepsSuccessorEvidence(t *testing.T) {
 	}
 	if len(batch.Blocks) != 1 || batch.Blocks[0].Block.Number != 99642060 || batch.DecoderVersion != "uniswap-v2/1" || captured != 1 {
 		t.Fatal("history silently reanchored or lost evidence", batch, captured)
+	}
+	historyCtx := context.WithValue(context.Background(), nativeDutyKey{}, "history")
+	reprojected, _, err := a.ReprojectHistory(historyCtx, archived.Block.Number, archived)
+	if err != nil || captured != 2 {
+		t.Fatal("canonical archive did not reproject", captured, err)
+	}
+	if err = verifyHistoryProjection(batch, reprojected, "HISTORY_REPLAY_CHANGED"); err != nil {
+		t.Fatal(err)
 	}
 	ctx := context.WithValue(context.Background(), nativeDutyKey{}, "baseline")
 	if _, _, err := a.ReadState(ctx, "0x5f06acc", false); err == nil || !strings.Contains(err.Error(), "EXECUTION_STATE_TARGET_NOT_DIRECTLY_SETTLED") {

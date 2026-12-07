@@ -10,6 +10,7 @@ import (
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/reducer"
 )
 
 type nativeHistoryArchive = evm.NativeHistoryArchive
@@ -80,6 +81,9 @@ func (h *historyPublicSource) captureNativeHistoryEvidence(ctx context.Context, 
 	}
 	h.remaining -= len(raw)
 	group.Pins = append(group.Pins, RawPin{Raw: ref, Reference: pin})
+	if step, _ := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); step != nil {
+		step.ReplayInput = ref.ID
+	}
 	recorder.mu.Lock()
 	recorder.recent = &ref
 	recorder.mu.Unlock()
@@ -90,33 +94,80 @@ func (h *historyPublicSource) captureNativeHistoryEvidence(ctx context.Context, 
 // current frozen pool/factory/decoder scope. Archive ownership and the actual
 // fork-specific dataset are independent requirements.
 func ReplayNativeHistoryEvidence(ctx context.Context, archive *ingest.Archive, ref ingest.RawRef, chain config.Chain) (domain.FactBatch, []ingest.FactoryCandidate, error) {
-	var empty domain.FactBatch
+	evidence, err := readNativeHistoryEvidence(ctx, archive, ref, chain)
+	if err != nil {
+		return domain.FactBatch{}, nil, err
+	}
+	return evm.VerifyNativeHistoryEvidence(ctx, chain, evidence)
+}
+
+func readNativeHistoryEvidence(ctx context.Context, archive *ingest.Archive, ref ingest.RawRef, chain config.Chain) (evm.NativeHistoryEvidence, error) {
+	var empty evm.NativeHistoryEvidence
 	if err := ctx.Err(); err != nil {
-		return empty, nil, err
+		return empty, err
 	}
 	if archive == nil || ref.Owner.Chain != chain.Key || ref.Owner.ProviderID != evm.NativeHistoryArchiveKind {
-		return empty, nil, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
+		return empty, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
 	}
 	limits, err := evm.NativeRuntimeLimits(chain)
 	if err != nil {
-		return empty, nil, err
+		return empty, err
 	}
 	if ref.Bytes > int64(limits.MaxBytes) {
-		return empty, nil, ingest.ErrBudget
+		return empty, ingest.ErrBudget
 	}
 	raw, err := archive.Read(ref)
 	if err != nil {
-		return empty, nil, err
+		return empty, err
 	}
 	if len(raw) > limits.MaxBytes {
-		return empty, nil, ingest.ErrBudget
+		return empty, ingest.ErrBudget
 	}
 	envelope, err := evm.DecodeNativeHistoryArchive(raw)
 	if err != nil {
-		return empty, nil, err
+		return empty, err
 	}
 	if envelope.Evidence.Block.Number != fmt.Sprintf("0x%x", ref.Owner.Height) {
-		return empty, nil, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
+		return empty, errors.New("HISTORY_NATIVE_ARCHIVE_IDENTITY")
 	}
-	return evm.VerifyNativeHistoryEvidence(ctx, chain, envelope.Evidence)
+	return envelope.Evidence, ctx.Err()
+}
+
+func (h *historyPublicSource) readHistoryProjection(ctx context.Context, adapter *evm.Adapter, claim reducer.HistoryClaim, height uint64) (domain.FactBatch, []ingest.FactoryCandidate, error) {
+	tag := fmt.Sprintf("0x%x", height)
+	if h.queue == nil || claim.Token == "" || adapter.Chain.BlockIntegrity != evm.ChainNativeCommitmentsV2 {
+		return adapter.ReadFactsAndCatalog(ctx, tag)
+	}
+	previous, ref, err := h.queue.PreviousReplayInput(ctx, claim)
+	if err != nil {
+		return domain.FactBatch{}, nil, err
+	}
+	if ref.ID == "" {
+		return adapter.ReadFactsAndCatalog(ctx, tag)
+	}
+	evidence, err := readNativeHistoryEvidence(ctx, h.recorder.archive, ref, adapter.Chain)
+	if errors.Is(err, ingest.ErrRawReclaimed) || errors.Is(err, ingest.ErrOwnership) || errors.Is(err, ingest.ErrBudget) {
+		return adapter.ReadFactsAndCatalog(ctx, tag)
+	}
+	if err != nil {
+		return domain.FactBatch{}, nil, err
+	}
+	factsDigest, err := domain.Hash(evidence.Facts)
+	if err != nil || factsDigest != previous.FactsDigest || evidence.ScopeDatasetID != previous.DatasetID ||
+		len(evidence.Facts.Blocks) != 1 || evidence.Facts.Blocks[0].Block != previous.Block {
+		return domain.FactBatch{}, nil, errors.New("HISTORY_NATIVE_REPLAY_OWNER_MISMATCH")
+	}
+	batch, candidates, err := adapter.ReprojectHistory(ctx, tag, evidence)
+	if err != nil {
+		if ctx.Err() != nil {
+			return domain.FactBatch{}, nil, err
+		}
+		// The prior fork (including a settling successor) may no longer be
+		// canonical. Reacquire the block under the same claim and budgets.
+		return adapter.ReadFactsAndCatalog(ctx, tag)
+	}
+	if step, _ := ctx.Value(historyEvidenceContextKey{}).(*historyStepEvidence); step != nil {
+		step.Parents = append(step.Parents, previous.Group)
+	}
+	return batch, candidates, nil
 }

@@ -1002,7 +1002,10 @@ func TestHistoryDatasetRebindDefersOverflowUntilClaimCapacityReturns(t *testing.
 		if claimErr != nil || claim.Height != height {
 			t.Fatal(claim, claimErr)
 		}
-		if err = q.Complete(ctx, claim, historyBatch(height), nil); err != nil {
+		group, _ := domain.Hash(claim)
+		ref := ingest.RawRef{ID: group, Digest: group, Owner: ingest.Owner{Chain: q.Chain(), Height: height}}
+		input := HistoryRawGroup{ID: group, Pins: []HistoryRawPin{{Raw: ref, Reference: group}}, ReplayInput: ref.ID}
+		if err = q.Complete(ctx, claim, historyBatch(height), nil, input); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1042,6 +1045,11 @@ func TestHistoryDatasetRebindDefersOverflowUntilClaimCapacityReturns(t *testing.
 		status, err = q.Status(ctx)
 		if err != nil || status.ActiveJobs != 1 || status.DeferredJobs != 2-i {
 			t.Fatal(status, err)
+		}
+		receipt, ref, replayErr := q.PreviousReplayInput(ctx, claim)
+		if replayErr != nil || ref.ID == "" || ref.Owner.Height != height ||
+			receipt.DatasetID != old.DatasetID || receipt.Revision != old.Revision {
+			t.Fatal(receipt, ref, replayErr)
 		}
 		if err = q.Complete(ctx, claim, historyBatch(height), nil); err != nil {
 			t.Fatal(err)

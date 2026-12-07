@@ -104,7 +104,11 @@ func (a *Adapter) nativeRuntimeBlock(ctx context.Context, tag string) (RawBlock,
 // ReadQualifiedReceipts is the normal entry point. V2 always carries typed
 // coverage and archive evidence; it never falls through to own-header roots or
 // legacy witnesses after a successor/system-isolation proof has succeeded.
-func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, requireState bool) (_ RawBlock, _ []Receipt, err error) {
+func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, requireState bool) (RawBlock, []Receipt, error) {
+	return a.readQualifiedReceipts(ctx, block, requireState, nil)
+}
+
+func (a *Adapter) readQualifiedReceipts(ctx context.Context, block RawBlock, requireState bool, archived *NativeReceiptEvidence) (_ RawBlock, _ []Receipt, err error) {
 	if a.Chain.BlockIntegrity != ChainNativeCommitmentsV2 {
 		receipts, err := a.ReadReceiptsWithMode(ctx, block, a.Chain.ReceiptsMode)
 		if err != nil {
@@ -126,18 +130,20 @@ func (a *Adapter) ReadQualifiedReceipts(ctx context.Context, block RawBlock, req
 		return block, nil, err
 	}
 	defer session.rejectOnError(&err)
-	coverage, err := a.readNativeReceiptCoverageCached(ctx, block, a.Chain.ReceiptsMode, limits, block.NativeBodyProof)
+	var coverage VerifiedReceiptCoverage
+	if archived != nil {
+		coverage, err = VerifyNativeReceiptEvidence(ctx, a.Chain.Key, block, *archived, limits)
+	} else {
+		coverage, err = a.readNativeReceiptCoverageCached(ctx, block, a.Chain.ReceiptsMode, limits, block.NativeBodyProof)
+	}
 	if err != nil {
 		return block, nil, err
 	}
 	if err = session.consume(coverage.ProofBytesUsed); err != nil {
 		return block, nil, err
 	}
-	addresses := nativeBusinessAddresses(a.Chain, coverage.Block)
-	if len(addresses) > 0 {
-		if _, err = coverage.SelectBusinessLogs(addresses, CanonicalTransactionEvents); err != nil {
-			return block, nil, err
-		}
+	if err = VerifyNativeBusinessCoverage(a.Chain, coverage); err != nil {
+		return block, nil, err
 	}
 	limits, err = session.available()
 	if err != nil {

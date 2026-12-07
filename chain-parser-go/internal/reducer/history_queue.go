@@ -181,9 +181,10 @@ type HistoryRawPin struct {
 	Reference string
 }
 type HistoryRawGroup struct {
-	Parents []string
-	ID      string
-	Pins    []HistoryRawPin
+	Parents     []string
+	ID          string
+	Pins        []HistoryRawPin
+	ReplayInput string
 }
 
 // HistoryRawReceipt is an immutable same-batch owner receipt. Ack is separate:
@@ -1106,6 +1107,12 @@ func historyCandidateKey(dataset, revision string, n uint64) []byte {
 }
 func historyReceiptKey(group string) []byte { return []byte("history/raw-receipts/" + group) }
 
+func historyReplayKey(height uint64) []byte {
+	return []byte(fmt.Sprintf("history/replay-input/%020d", height))
+}
+
+type historyReplayInput struct{ Group, RawID string }
+
 // A dataset and canonical revision own one value per key. Returning to a
 // previously used dataset can replay its facts without charging their bytes
 // again or allowing an old proof to start referring to different bytes.
@@ -1157,6 +1164,7 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 	size := len(facts) + len(catalog)
 	var proof HistoryRawReceipt
 	var rawProof []byte
+	var replayInput historyReplayInput
 	if len(groups) > 0 {
 		g := groups[0]
 		if !validHistoryID(g.ID) || len(g.Pins) == 0 || len(g.Pins) > 512 || len(g.Parents) > 16 {
@@ -1168,6 +1176,12 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 				return errors.New("HISTORY_RAW_PIN")
 			}
 			seen[p.Raw.ID+"/"+p.Reference] = true
+			if p.Raw.ID == g.ReplayInput && p.Raw.Owner.Height == c.Height {
+				replayInput = historyReplayInput{Group: g.ID, RawID: p.Raw.ID}
+			}
+		}
+		if g.ReplayInput != "" && replayInput.RawID == "" {
+			return errors.New("HISTORY_RAW_REPLAY_INPUT")
 		}
 		for _, parent := range g.Parents {
 			if !validHistoryID(parent) || parent == g.ID {
@@ -1241,6 +1255,29 @@ func (q *HistoryQueue) Complete(ctx context.Context, c HistoryClaim, f domain.Fa
 			return e
 		} else if added {
 			addedBytes += len(rawProof) + 256
+		}
+	}
+	if replayInput.RawID != "" {
+		key := historyReplayKey(c.Height)
+		value, err := json.Marshal(replayInput)
+		if err != nil {
+			return err
+		}
+		old, closer, err := q.store.db.Get(key)
+		switch {
+		case err == nil:
+			oldBytes := len(old)
+			closer.Close()
+			if oldBytes != len(value) {
+				return errors.New("HISTORY_RAW_REPLAY_INDEX")
+			}
+		case errors.Is(err, pebble.ErrNotFound):
+			addedBytes += len(key) + len(value)
+		default:
+			return err
+		}
+		if err = b.Set(key, value, nil); err != nil {
+			return err
 		}
 	}
 	if addedBytes > q.options.MaxBytes-d.Bytes {
@@ -1666,6 +1703,41 @@ func (q *HistoryQueue) RawReceipt(ctx context.Context, group string) (HistoryRaw
 		return HistoryRawReceipt{}, e
 	}
 	return q.rawReceiptLocked(group)
+}
+
+// PreviousReplayInput resolves a raw input only through its durable owner
+// receipt. Older queues without an input index continue reading the source.
+func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryClaim) (HistoryRawReceipt, ingest.RawRef, error) {
+	var receipt HistoryRawReceipt
+	var raw ingest.RawRef
+	if err := ctx.Err(); err != nil {
+		return receipt, raw, err
+	}
+	q.store.mu.RLock()
+	defer q.store.mu.RUnlock()
+	var input historyReplayInput
+	if err := q.readLocked(historyReplayKey(claim.Height), &input); err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return receipt, raw, nil
+		}
+		return receipt, raw, err
+	}
+	receipt, err := q.rawReceiptLocked(input.Group)
+	if err != nil {
+		return receipt, raw, err
+	}
+	if receipt.Block.Number != claim.Height || !validHistoryID(input.RawID) {
+		return receipt, raw, errors.New("HISTORY_RAW_REPLAY_INDEX")
+	}
+	if receipt.DatasetID == claim.DatasetID && receipt.Revision == claim.Revision {
+		return receipt, raw, nil
+	}
+	for _, pin := range receipt.Pins {
+		if pin.Raw.ID == input.RawID && pin.Raw.Owner.Height == claim.Height {
+			return receipt, pin.Raw, nil
+		}
+	}
+	return receipt, raw, errors.New("HISTORY_RAW_REPLAY_INDEX")
 }
 
 func checkHistoryAnchor(block, anchor domain.BlockRef) error {

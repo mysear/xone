@@ -540,29 +540,22 @@ fn novel_off_grid_order(
 }
 
 pub(super) fn merge_split_route_neighbors(
-    total: &Amount,
-    parts: usize,
     plan: &[(usize, BigUint)],
     seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
     mut qualify: impl FnMut(&mut [(usize, BigUint)]) -> Result<bool>,
 ) -> Result<Vec<Vec<(usize, BigUint)>>> {
     // Full single routes already compete under the single-route budget.
-    if plan.len() < 3 || total.0 <= BigUint::from(parts) {
+    if plan.len() < 3 {
         return Ok(Vec::new());
     }
     let mut candidates = Vec::new();
     for (donor, (_, quantity)) in plan.iter().enumerate() {
-        for (recipient, (path, _)) in plan.iter().enumerate() {
-            if donor == recipient {
-                continue;
-            }
+        for recipient in (0..plan.len()).filter(|&recipient| recipient != donor) {
             let mut candidate = plan.to_vec();
             candidate[recipient].1 += quantity;
             candidate.remove(donor);
-            if qualify(&mut candidate)? {
-                if let Some(candidate) = novel_off_grid_order(total, parts, candidate, *path, seen) {
-                    candidates.push(candidate);
-                }
+            if qualify(&mut candidate)? && seen.insert(candidate.clone()) {
+                candidates.push(candidate);
             }
         }
     }
@@ -622,10 +615,10 @@ fn merge_split_neighbors_preserve_total_and_survivor_order() {
     let total = Amount(BigUint::from(20u64));
     let plan = [(0, 5u64.into()), (1, 6u64.into()), (2, 9u64.into())];
     let mut seen = BTreeSet::new();
-    let candidates =
-        merge_split_route_neighbors(&total, 4, &plan, &mut seen, |_| Ok(true)).unwrap();
+    let candidates = merge_split_route_neighbors(&plan, &mut seen, |_| Ok(true)).unwrap();
 
     assert!(candidates.contains(&vec![(0, 14u64.into()), (1, 6u64.into())]));
+    assert!(candidates.contains(&vec![(0, 5u64.into()), (1, 15u64.into())]));
     assert!(candidates.len() <= plan.len() * (plan.len() - 1));
     for candidate in candidates {
         assert_eq!(candidate.len(), 2);
@@ -971,6 +964,15 @@ impl Solver<'_, '_, '_> {
         candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
         evaluation_limit: usize,
     ) -> Result<()> {
+        self.evaluate_integer_candidates(candidates, evaluation_limit, false)
+    }
+
+    fn evaluate_integer_candidates(
+        &mut self,
+        candidates: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
+        evaluation_limit: usize,
+        may_use_grid: bool,
+    ) -> Result<()> {
         while self.evaluations < evaluation_limit {
             let Some(proposal) = candidates.as_slice().first() else {
                 break;
@@ -991,7 +993,11 @@ impl Solver<'_, '_, '_> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.evaluations += 1;
-            self.off_grid_evaluations += 1;
+            if !may_use_grid
+                || !on_grid(self.input, self.limits.parts, proposal.iter().map(|(_, amount)| amount))
+            {
+                self.off_grid_evaluations += 1;
+            }
             self.evaluate_routes(&routes, true)?;
             candidates.next();
         }
@@ -1822,9 +1828,11 @@ fn optimize_inner<'a>(
             let replacing = step.is_zero();
             off_grid = if replacing {
                 let qualify = |_: &mut [(usize, BigUint)]| solver.check_time().map(|()| true);
-                let mut neighbors = merge_split_route_neighbors(
-                    input, limits.parts, &center, &mut off_grid_seeds, qualify,
-                )?;
+                let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, |plan| {
+                    solver.check_time()?;
+                    Ok(!split_grid_exhaustive
+                        || !on_grid(input, limits.parts, plan.iter().map(|(_, amount)| amount)))
+                })?;
                 neighbors.extend(shared_split_order_neighbors(
                     input, limits.parts, &center, pools, |index| &paths[index].edges,
                     &mut off_grid_seeds, qualify,
@@ -1847,7 +1855,7 @@ fn optimize_inner<'a>(
             if solver.evaluations == limits.max_evaluations {
                 break;
             }
-            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, replacing)?;
             if replacing && off_grid.len() == 0 {
                 if solver.local_off_grid_center()?.is_none_or(|next| next == center) {
                     break;
@@ -1886,7 +1894,11 @@ fn optimize_inner<'a>(
         return Err(err("INPUT_CONSERVATION"));
     }
     let off_grid_pending = if attained_amount_bound.is_none() {
-        off_grid.len()
+        off_grid
+            .as_slice()
+            .iter()
+            .filter(|plan| !on_grid(input, limits.parts, plan.iter().map(|(_, amount)| amount)))
+            .count()
     } else {
         0
     };

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -143,6 +142,7 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 		adapter:   evm.Adapter{Client: client, Chain: chain},
 		datasetID: datasetID,
 		recorder:  newRawRecorder(key, archive),
+		queue:     queue,
 		maxBytes:  4 * maxBytes,
 	}
 	source.installNativeHistoryEvidence()
@@ -185,7 +185,10 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 // are bounded by these byte/item limits, not a promise of exact process RSS.
 type historyClaimContextKey struct{}
 type historyEvidenceContextKey struct{}
-type historyStepEvidence struct{ Parents []string }
+type historyStepEvidence struct {
+	Parents     []string
+	ReplayInput string
+}
 type historyRawReadKey struct {
 	capture *rawCapture
 	digest  [sha256.Size]byte
@@ -197,6 +200,7 @@ type historyPublicSource struct {
 	adapter             evm.Adapter
 	datasetID           string // published together with the frozen adapter under mu
 	recorder            *rawRecorder
+	queue               *reducer.HistoryQueue
 	maxBytes, remaining int
 	identityPending     bool // a refresh can only be reused once its raw group is committed
 	seen                map[historyRawReadKey]ingest.RawRef
@@ -283,7 +287,8 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 	identityReceipt := h.identityReceipt
 	h.mu.RUnlock()
 	var batch domain.FactBatch
-	if claim, ok := ctx.Value(historyClaimContextKey{}).(reducer.HistoryClaim); ok && datasetID != claim.DatasetID {
+	claim, claimed := ctx.Value(historyClaimContextKey{}).(reducer.HistoryClaim)
+	if claimed && datasetID != claim.DatasetID {
 		return batch, nil, reducer.ErrHistoryDataset
 	}
 	// Keep prior identity evidence as a parent when refreshing. A local rate
@@ -315,7 +320,7 @@ func (h *historyPublicSource) read(ctx context.Context, height uint64) (domain.F
 	}
 	var candidates []ingest.FactoryCandidate
 	if err == nil {
-		batch, candidates, err = adapter.ReadFactsAndCatalog(ctx, fmt.Sprintf("0x%x", height))
+		batch, candidates, err = h.readHistoryProjection(ctx, &adapter, claim, height)
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {

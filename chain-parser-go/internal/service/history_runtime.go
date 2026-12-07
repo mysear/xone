@@ -302,7 +302,7 @@ func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
 		if r.options.RawArchive == nil {
 			e = errors.Join(e, errors.New("HISTORY_RAW_ARCHIVE_REQUIRED"))
 		} else {
-			g := reducer.HistoryRawGroup{ID: group.ID, Parents: evidence.Parents}
+			g := reducer.HistoryRawGroup{ID: group.ID, Parents: evidence.Parents, ReplayInput: evidence.ReplayInput}
 			for _, pin := range pins {
 				g.Pins = append(g.Pins, reducer.HistoryRawPin{Raw: pin.Raw, Reference: pin.Reference})
 			}
