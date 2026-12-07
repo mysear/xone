@@ -586,6 +586,9 @@ func (q *HistoryQueue) BindDataset(ctx context.Context, id, decoderVersion strin
 	}
 	q.store.mu.Lock()
 	defer q.store.mu.Unlock()
+	if q.store.reorg != nil {
+		return ErrHistoryRevision
+	}
 	d, e := q.load(true)
 	if e != nil {
 		return e
@@ -697,7 +700,7 @@ func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) e
 	if e != nil {
 		return e
 	}
-	if s.Reference != q.store.durable {
+	if q.store.reorg != nil || s.Reference != q.store.durable {
 		return ErrHistoryRevision
 	}
 	if d.OwnerScope != s.Reference.ScopeHash {
@@ -727,6 +730,9 @@ func (q *HistoryQueue) Enqueue(ctx context.Context, gaps []domain.Gap) error {
 	}
 	q.store.mu.Lock()
 	defer q.store.mu.Unlock()
+	if q.store.reorg != nil {
+		return ErrHistoryRevision
+	}
 	d, e := q.load(true)
 	if e != nil {
 		return e
