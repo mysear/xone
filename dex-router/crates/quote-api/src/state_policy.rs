@@ -107,6 +107,11 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "evmCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, false),
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
+    limits["solanaAtomicPacketAdmission"] =
+        "SWAP_AND_REQUIRED_COMPUTE_INSTRUCTIONS_WITH_EXISTING_ACCOUNTS".into();
+    limits["maxSolanaPacketBytes"] = xone_execution_plan::solana_unsigned::MAX_PACKET_BYTES.into();
+    limits["maxSolanaPacketInstructions"] =
+        xone_execution_plan::solana_unsigned::MAX_INSTRUCTIONS.into();
     limits["ordinaryFeeDominancePolicy"] =
         "FAST_STRICT_ZERO_FEE_BOUND_PRESERVES_GROSS_FALLBACK_AND_SINGLE_ROUTE_BASELINE".into();
     limits["verifiedGrossFallbackPolicy"] =
@@ -128,7 +133,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/149",
+        "version": "quote-search-policy/150",
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,

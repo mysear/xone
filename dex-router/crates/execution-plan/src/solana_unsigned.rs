@@ -3,6 +3,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use xone_domain::{err, Result};
+
+pub const MAX_INSTRUCTIONS: usize = 8;
+pub const MAX_PACKET_BYTES: usize = 1232;
 fn bad() -> xone_domain::Error {
     err("SOLANA_UNSIGNED_INVALID")
 }
@@ -53,7 +56,7 @@ pub fn compile_message_many(
     blockhash: &str,
     instructions: &[SolanaInstruction],
 ) -> Result<Vec<u8>> {
-    if instructions.is_empty() || instructions.len() > 8 {
+    if instructions.is_empty() || instructions.len() > MAX_INSTRUCTIONS {
         return Err(bad());
     }
     if curve25519_dalek::edwards::CompressedEdwardsY(pubkey(payer)?)
@@ -123,7 +126,7 @@ pub fn unsigned_packet(message: &[u8]) -> Result<Vec<u8>> {
     let mut wire = vec![1];
     wire.extend([0; 64]);
     wire.extend(message);
-    if wire.len() > 1232 {
+    if wire.len() > MAX_PACKET_BYTES {
         return Err(err("PREPARATION_TRANSACTION_TOO_LARGE"));
     }
     Ok(wire)

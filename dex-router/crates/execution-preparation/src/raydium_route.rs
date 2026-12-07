@@ -1,6 +1,7 @@
 //! Unsigned atomic messages for ordered SPL and Token-2022 swap paths.
 use super::*;
 use std::collections::BTreeSet;
+use xone_execution_plan::solana_unsigned::MAX_INSTRUCTIONS;
 use xone_domain::protocols::solana_atomic_swap_program;
 use xone_domain::spl_token_2022::PROGRAM as TOKEN22;
 use xone_protocol_math::{exact_out::quote_exact_out, orca_two_hop, quote_exact_in};
@@ -168,6 +169,31 @@ impl SolanaRouteQuote {
         self.validate_route(2)
     }
 
+    /// Check the packet with existing token accounts. Account creation and
+    /// other bank-dependent requirements are checked during RPC preparation.
+    pub fn validate_swap_packet(&self) -> Result<()> {
+        let legs = self.validated_legs()?;
+        let accounts = route_accounts(&legs)?;
+        let mut instructions = Vec::new();
+        if needs_route_compute_budget(&legs) {
+            instructions.push(orca::compute_instruction());
+        }
+        for index in 0..legs.len() {
+            if let Some(instruction) = route_swap_instruction(&legs, &accounts, index)? {
+                instructions.push(instruction);
+            }
+        }
+        if instructions.len() > MAX_INSTRUCTIONS {
+            return Err(err("PREPARATION_TRANSACTION_TOO_LARGE"));
+        }
+        let message = compile_message_many(
+            &self.context.caller,
+            &self.snapshot.block.hash,
+            &instructions,
+        )?;
+        unsigned_packet(&message).map(drop)
+    }
+
     /// The instruction amount and threshold for each leg, in execution order.
     pub fn instruction_amount_limits(&self) -> Result<Vec<(u64, u64)>> {
         self.amount_limits_for_paths(&self.paths()?)
@@ -227,7 +253,7 @@ impl SolanaRouteQuote {
     fn validate_route(&self, min_legs: usize) -> Result<Vec<AtomicLeg>> {
         let invalid = || err("PREPARATION_SOLANA_ROUTE_MISMATCH");
         let ctx = &self.context;
-        if !(min_legs..=8).contains(&self.legs.len())
+        if !(min_legs..=MAX_INSTRUCTIONS).contains(&self.legs.len())
             || self
                 .legs
                 .iter()
@@ -438,6 +464,11 @@ impl SolanaRouteQuote {
     }
 }
 
+fn needs_route_compute_budget(legs: &[AtomicLeg]) -> bool {
+    legs.iter()
+        .any(|leg| leg.orca_tick.is_some() || leg.rayclmm.is_some())
+}
+
 /// Cumulative proportional limits assign the integer remainder exactly once.
 fn share(limit: u64, before: u64, after: u64, total: u64) -> u64 {
     let boundary = |n| u128::from(limit) * u128::from(n) / u128::from(total);
@@ -549,10 +580,7 @@ pub fn archived_swap_plan(route: &SolanaRouteQuote) -> Result<Value> {
         wallets.insert(address, row);
         Ok(())
     };
-    if legs
-        .iter()
-        .any(|leg| leg.orca_tick.is_some() || leg.rayclmm.is_some())
-    {
+    if needs_route_compute_budget(&legs) {
         instructions.push(orca::compute_instruction());
     }
     for (index, (step, account)) in legs.iter().zip(&accounts).enumerate() {
@@ -609,7 +637,7 @@ pub fn archived_swap_plan(route: &SolanaRouteQuote) -> Result<Value> {
             "output":leg.expected_output.to_string(), "inputTransferFee":step.input_transfer_fee.to_string(),
             "outputTransferFee":step.output_transfer_fee.to_string(), "orcaTwoHop":step.orca_two_hop}));
     }
-    if instructions.len() > 8 || token_input == token_output {
+    if instructions.len() > MAX_INSTRUCTIONS || token_input == token_output {
         return Err(err("PREPARATION_TRANSACTION_TOO_LARGE"));
     }
     let message = compile_message_many(
@@ -707,9 +735,7 @@ pub(super) async fn resolve(
     let mut creations = RouteAtaFunding::default();
     let mut destination_transfer_fee = 0u64;
     let mut withheld_by_address = BTreeMap::new();
-    let needs_compute_budget = legs
-        .iter()
-        .any(|leg| leg.orca_tick.is_some() || leg.rayclmm.is_some());
+    let needs_compute_budget = needs_route_compute_budget(legs);
     for (i, (step, acc)) in legs.iter().zip(&accounts).enumerate() {
         let leg = &step.quote;
         let addresses = acc.addresses();
@@ -823,7 +849,9 @@ pub(super) async fn resolve(
     if payer.owner != SYSTEM || payer.executable || !payer.data.is_empty() {
         return Err(bad());
     }
-    if instructions.len() + creations.by_address.len() + usize::from(needs_compute_budget) > 8 {
+    if instructions.len() + creations.by_address.len() + usize::from(needs_compute_budget)
+        > MAX_INSTRUCTIONS
+    {
         return Err(err("PREPARATION_TRANSACTION_TOO_LARGE"));
     }
     let mut prefix = needs_compute_budget
@@ -1156,6 +1184,56 @@ mod tests {
             ],
             path_ends: vec![2],
             orca_two_hop_starts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn minimum_swap_packet_rejects_a_split_that_fits_the_instruction_count_only() {
+        for exact_out in [false, true] {
+            let mut quote = route(exact_out);
+            let leg = quote.legs.remove(0);
+            quote.context.buy_token.clone_from(&leg.pool.token1);
+            let make_leg = |index: usize| {
+                let mut pool = leg.pool.clone();
+                pool.pool_id =
+                    m::pda(&[b"packet-test", &index.to_le_bytes()], cpmm::PROGRAM_ID).unwrap();
+                let pool_key = m::pubkey(&pool.pool_id).unwrap();
+                let vault = |mint| {
+                    m::pda(
+                        &[b"pool_vault", &pool_key, &m::pubkey(mint).unwrap()],
+                        cpmm::PROGRAM_ID,
+                    )
+                    .unwrap()
+                };
+                let state = pool.raydium_cpmm.as_mut().unwrap();
+                state.vault0 = vault(&pool.token0);
+                state.vault1 = vault(&pool.token1);
+                SolanaRouteLeg {
+                    pool,
+                    zero_for_one: leg.zero_for_one,
+                    input: leg.input,
+                    output: leg.output,
+                }
+            };
+            for count in [2, MAX_INSTRUCTIONS] {
+                quote.legs = (0..count).map(make_leg).collect();
+                quote.path_ends = (1..=count).collect();
+                quote.quoted_input = leg.input * count as u64;
+                quote.quoted_output = leg.output * count as u64;
+                quote.limit = if exact_out {
+                    quote.quoted_input
+                } else {
+                    quote.quoted_output
+                };
+                if count == 2 {
+                    quote.validate_swap_packet().unwrap();
+                } else {
+                    assert_eq!(
+                        quote.validate_swap_packet().unwrap_err().0,
+                        "PREPARATION_TRANSACTION_TOO_LARGE",
+                    );
+                }
+            }
         }
     }
 

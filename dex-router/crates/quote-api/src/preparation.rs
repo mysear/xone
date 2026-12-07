@@ -351,6 +351,22 @@ pub(super) fn candidate_route(
         .map(Some)
 }
 
+pub(super) fn admits_solana_swap_packet(candidate: &local_simulation::Selection) -> Result<bool> {
+    let check = candidate_route(candidate).and_then(|route| match route {
+        Some(route) => route.validate_swap_packet(),
+        None => Ok(()),
+    });
+    match check {
+        Ok(()) => Ok(true),
+        Err(error) if matches!(
+            error.0.as_str(),
+            "EXECUTION_ADAPTER_UNSUPPORTED" | "PREPARATION_TRANSACTION_TOO_LARGE"
+                | "SOLANA_UNSIGNED_SIGNER_OFF_CURVE"
+        ) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) enum SolanaAllocation<'a> {
     ExactIn(&'a [AllocatedRoute]),
     ExactOut(&'a [ExactOutPathQuote]),
@@ -365,7 +381,7 @@ impl SolanaAllocation<'_> {
     }
 
     fn check_size(&self) -> Result<()> {
-        if self.leg_count() > 8 {
+        if self.leg_count() > xone_execution_plan::solana_unsigned::MAX_INSTRUCTIONS {
             return Err(err("PREPARATION_TRANSACTION_TOO_LARGE"));
         }
         Ok(())
@@ -454,11 +470,12 @@ impl SolanaAllocation<'_> {
             }
             Self::ExactOut(routes) => {
                 for route in routes {
+                    if route.target_output.is_some() || !route.intermediate_surplus.is_empty() {
+                        return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
+                    }
                     if route.amounts.len() != route.edges.len() + 1
                         || route.amounts.first() != Some(&route.amount_in)
                         || route.amounts.last() != Some(&route.amount_out)
-                        || route.target_output.is_some()
-                        || !route.intermediate_surplus.is_empty()
                     {
                         return Err(bad());
                     }

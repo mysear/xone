@@ -370,6 +370,11 @@ impl Model {
         if let Some(assessment) = self.assessed_plans.get(plan_hash) {
             return Ok(assessment.clone());
         }
+        if self.solana_api.is_some() && !crate::preparation::admits_solana_swap_packet(&selection)? {
+            self.assessed_plans
+                .insert(plan_hash.clone(), CandidateCost::ExecutionRejected);
+            return Ok(CandidateCost::ExecutionRejected);
+        }
         let amount = if exact_out { input } else { output };
         if self.unavailable.is_empty()
             && self.ordinary_fee_bounds.as_ref().is_some_and(|bounds| {
@@ -591,6 +596,7 @@ impl Model {
         let mut evidence = match evidence {
             Ok(value) => value,
             Err(failure) => match failure.0.as_str() {
+                "PREPARATION_TRANSACTION_TOO_LARGE" => return Ok(CandidateCost::ExecutionRejected),
                 "PREPARATION_RPC_TIMEOUT" if Instant::now() >= until => {
                     return self.worker_failure(failure, until);
                 }
@@ -598,7 +604,6 @@ impl Model {
                 | "SOLANA_CANDIDATE_PREPARATION_UNAVAILABLE"
                 | "SOLANA_CANDIDATE_FEE_BANK_MOVED"
                 | "PREPARATION_SINGLE_POOL_ONLY"
-                | "PREPARATION_TRANSACTION_TOO_LARGE"
                 | "SBF_BANK_NOT_COVERED"
                 // A candidate can touch accounts outside the proved bank
                 // scope. Keep its indicative amount without a priced claim.

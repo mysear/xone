@@ -902,6 +902,16 @@ impl Api {
                             refine_until,
                         },
                         &mut |allocation| {
+                            if context.chain_key.starts_with("solana:") {
+                                let Some(plan) = admit_quote_plan(xone_execution_plan::build(
+                                    &context, allocation, &worker_view.reference, &policy,
+                                ))? else {
+                                    return Ok(false);
+                                };
+                                return preparation::admits_solana_swap_packet(
+                                    &candidate_costs::ordered_exact_in(worker_view.clone(), plan),
+                                );
+                            }
                             admit_quote_plan(xone_execution_plan::validate_candidate(
                                 &context, allocation, &worker_view.reference,
                             )).map(|admitted| admitted.is_some())
