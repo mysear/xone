@@ -4,7 +4,7 @@ use super::{
 };
 use crate::constant_product_bound::{self, Bound, Objective};
 use crate::cost_scoring::{
-    Candidate, CandidateCost, CostEvaluator, CostOptimization, Scorer, SplitLeaders,
+    AdmissionEvaluator, Candidate, CandidateCost, CostEvaluator, CostOptimization, Scorer, SplitLeaders,
     MAX_SPLIT_REFINEMENT_STARTS,
 };
 use crate::reserve_curve_bound::{Quantity, MAX_CURVES};
@@ -27,6 +27,23 @@ pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
 pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
+pub const GRID_ADMISSION_EVALUATION_DIVISOR: usize = 2;
+
+pub(super) fn independent_grid_evaluation_end(
+    evaluated: usize,
+    remaining: usize,
+    complete: bool,
+    admission: bool,
+) -> usize {
+    if !complete {
+        evaluated + remaining / 3
+    } else if admission {
+        // A rejected grid winner must leave room for ordered alternatives.
+        evaluated + remaining / GRID_ADMISSION_EVALUATION_DIVISOR
+    } else {
+        evaluated + remaining
+    }
+}
 
 pub(super) fn compare_exact_in_gross(left: &Allocation, right: &Allocation) -> std::cmp::Ordering {
     left.gross_buy_amount
@@ -1019,6 +1036,13 @@ impl Solver<'_, '_, '_> {
     }
 
     fn replay(&mut self, proposals: &[(usize, usize)]) -> Result<Option<Allocation>> {
+        let Some((allocation, complete)) = self.replay_grid_plan(proposals)? else {
+            return Ok(None);
+        };
+        Ok((!complete || self.offer_candidate(&allocation)?).then_some(allocation))
+    }
+
+    fn replay_grid_plan(&mut self, proposals: &[(usize, usize)]) -> Result<Option<(Allocation, bool)>> {
         if proposals.len() > 1 && self.has_funded_trident(proposals.iter().map(|&(index, _)| index)) {
             return Ok(None);
         }
@@ -1043,53 +1067,53 @@ impl Solver<'_, '_, '_> {
                 amount_out: Amount::zero(),
             });
         }
-        self.evaluate_routes(&routes, used == self.limits.parts)
+        let complete = used == self.limits.parts;
+        Ok(self.quote_routes(&routes, complete)?.map(|allocation| (allocation, complete)))
     }
 
     fn has_funded_trident(&self, mut paths: impl Iterator<Item = usize>) -> bool {
         paths.any(|index| !self.can_split[index])
     }
 
-    fn evaluate_routes(
-        &mut self,
+    fn quote_routes(
+        &self,
         routes: &[AllocatedRoute],
         complete: bool,
     ) -> Result<Option<Allocation>> {
-        let allocation = match evaluate_allocation_context(
+        match evaluate_allocation_context(
             self.pools,
             routes,
             self.cost,
             self.execution.runtime.funds,
             complete,
         ) {
-            Ok(allocation) => allocation,
+            Ok(allocation) => Ok(Some(allocation)),
             Err(error) if matches!(error.0.as_str(), "TRAVERSAL_BUDGET_EXHAUSTED" | "BUDGET_EXHAUSTED") => {
-                return Err(error);
+                Err(error)
             }
-            Err(_) => return Ok(None),
-        };
-        if complete {
-            if let Some(scorer) = &mut self.scorer {
-                let eligible = scorer.consider(&allocation)?;
-                self.execution.check_deadline()?;
-                if !eligible {
-                    return Ok(None);
-                }
-            }
-            if self.execution.refinement_until.is_some()
-                && allocation.routes.len() > 1
-            {
-                self.best_splits.consider(
-                    &allocation,
-                    Self::compare_allocations,
-                    Candidate::same_split_topology,
-                );
-            }
-            if self.best.as_ref().is_none_or(|best| Self::improves(&allocation, best)) {
-                self.best = Some(allocation.clone());
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn offer_candidate(&mut self, allocation: &Allocation) -> Result<bool> {
+        if let Some(scorer) = &mut self.scorer {
+            let eligible = scorer.consider(allocation)?;
+            self.execution.check_deadline()?;
+            if !eligible {
+                return Ok(false);
             }
         }
-        Ok(Some(allocation))
+        if self.execution.refinement_until.is_some() && allocation.routes.len() > 1 {
+            self.best_splits.consider(
+                allocation,
+                Self::compare_allocations,
+                Candidate::same_split_topology,
+            );
+        }
+        if self.best.as_ref().is_none_or(|best| Self::improves(allocation, best)) {
+            self.best = Some(allocation.clone());
+        }
+        Ok(true)
     }
 
     fn improves(candidate: &Allocation, best: &Allocation) -> bool {
@@ -1170,7 +1194,9 @@ impl Solver<'_, '_, '_> {
             if grid_plan.is_none() {
                 self.off_grid_evaluations += 1;
             }
-            self.evaluate_routes(&routes, true)?;
+            if let Some(allocation) = self.quote_routes(&routes, true)? {
+                self.offer_candidate(&allocation)?;
+            }
             if let Some((completed, plan)) = grid_replays.as_deref_mut().zip(grid_plan) {
                 completed.insert(&plan);
             }
@@ -1289,7 +1315,7 @@ impl Solver<'_, '_, '_> {
                         continue;
                     }
                     self.execution
-                        .check(self.best.is_some() || best_cell.is_some())?;
+                        .check(self.best.is_some() || (self.scorer.is_none() && best_cell.is_some()))?;
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
                             continue;
@@ -1315,7 +1341,7 @@ impl Solver<'_, '_, '_> {
                                     continue;
                                 }
                                 self.execution
-                                    .check(self.best.is_some() || best_cell.is_some())?;
+                                    .check(self.best.is_some() || (self.scorer.is_none() && best_cell.is_some()))?;
                                 if self.evaluations.saturating_add(1) >= evaluation_end
                                 {
                                     grid_evaluation_limit = true;
@@ -1418,12 +1444,14 @@ impl Solver<'_, '_, '_> {
                 variant = previous_variant;
             }
             proposal.reverse();
-            if !self.replay(&proposal)?.is_some_and(|allocation| {
+            let replay = self.replay_grid_plan(&proposal)?;
+            let Some((allocation, true)) = replay.filter(|(allocation, _)| {
                 allocation.gross_buy_amount.0 == expected && allocation.sell_amount == *self.input
-            }) {
+            }) else {
                 xone_protocol_math::work_budget::check_traversal_budget()?;
                 return Err(err("EXACT_IN_GRID_REPLAY_MISMATCH"));
-            }
+            };
+            needs_ordered_replay |= !self.offer_candidate(&allocation)?;
             completed.insert(&proposal);
         }
         if refinement_cutoff {
@@ -1713,6 +1741,30 @@ pub fn optimize_with_candidate_checks(
     )
 }
 
+/// Rank only complete allocations that pass the caller's plan admission.
+pub fn optimize_with_admission(
+    pools: &[Pool],
+    paths: &[PathQuote],
+    input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    admit: &mut AdmissionEvaluator<'_, Allocation>,
+) -> Result<OptimizationResult> {
+    let mut scorer = Scorer::admission(admit);
+    optimize_inner(
+        pools,
+        paths,
+        input,
+        &Amount::zero(),
+        limits,
+        AllocationExecution {
+            runtime: refinement.execution,
+            refinement_until: Some(refinement.refine_until),
+        },
+        Some(&mut scorer),
+    )
+}
+
 fn optimize_costed(
     pools: &[Pool],
     paths: &[PathQuote],
@@ -1913,7 +1965,7 @@ fn optimize_inner<'a>(
         // a matching off-grid bound also proves no enumerated split can win.
         let can_prove = !seed_limited
             && solver.execution.refinement_until.is_some()
-            && solver.scorer.is_none()
+            && solver.scorer.as_ref().is_none_or(|scorer| !scorer.ranks_costs())
             && solver.cost.0.is_zero()
             && count > limits.max_evaluations;
         if can_prove {
@@ -1952,8 +2004,15 @@ fn optimize_inner<'a>(
             }
         }
         let remaining = limits.max_evaluations - solver.evaluations;
-        if grid_splits >= 2 && remaining >= MIN_INDEPENDENT_GRID_EVALUATIONS
-            && solver.scorer.is_none() && limits.parts <= MAX_INDEPENDENT_GRID_PARTS
+        let admission = solver.scorer.as_ref().is_some_and(|scorer| !scorer.ranks_costs());
+        let minimum_grid_work = if admission {
+            MIN_INDEPENDENT_GRID_EVALUATIONS * GRID_ADMISSION_EVALUATION_DIVISOR
+        } else {
+            MIN_INDEPENDENT_GRID_EVALUATIONS
+        };
+        if grid_splits >= 2 && remaining >= minimum_grid_work
+            && solver.scorer.as_ref().is_none_or(|scorer| !scorer.ranks_costs())
+            && limits.parts <= MAX_INDEPENDENT_GRID_PARTS
         {
             let allow_partial = count > limits.max_evaluations
                 && remaining / 3 >= MIN_INDEPENDENT_GRID_EVALUATIONS;
@@ -1962,7 +2021,7 @@ fn optimize_inner<'a>(
             });
             if let Some((indices, complete)) = independent_grid_scope(pools, eligible, allow_partial, || solver.check_time())? {
                 let before = solver.evaluations;
-                let evaluation_end = if complete { limits.max_evaluations } else { before + remaining / 3 };
+                let evaluation_end = independent_grid_evaluation_end(before, remaining, complete, admission);
                 let grid = solver.independent_grid(grid_splits, &indices, evaluation_end, &mut completed);
                 independent_grid_evaluations = solver.evaluations - before;
                 used_independent_grid = grid? && complete;
@@ -2133,7 +2192,7 @@ fn optimize_inner<'a>(
         } else if solver
             .scorer
             .as_ref()
-            .is_some_and(|s| s.execution_rejected())
+            .is_some_and(|s| s.ranks_costs() && s.execution_rejected())
         {
             "SIMULATION_FAILED"
         } else {

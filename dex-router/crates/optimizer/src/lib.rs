@@ -8,9 +8,10 @@ mod search;
 pub mod shared_v2;
 pub use cost_scoring::MAX_SPLIT_REFINEMENT_STARTS;
 pub use search::{
-    optimize_with_candidate_checks, optimize_with_costs, optimize_with_costs_and_refinement,
+    optimize_with_admission, optimize_with_candidate_checks, optimize_with_costs, optimize_with_costs_and_refinement,
     optimize_with_limits, optimize_with_refinement_cutoff, OptimizationLimits, OptimizationResult,
     EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR, EXACT_IN_GRID_PREFIXES_PER_CELL,
+    GRID_ADMISSION_EVALUATION_DIVISOR,
     MAX_LOCAL_SPLIT_EXPANSIONS, MAX_LOCAL_SPLIT_MERGES,
     MAX_LOCAL_SPLIT_ORDER_SWAPS,
     MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS, MAX_SPLITS,

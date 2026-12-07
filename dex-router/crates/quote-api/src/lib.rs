@@ -786,12 +786,15 @@ impl Api {
                             refine_until,
                         },
                         &mut |allocation| {
-                            model.exact_in(xone_execution_plan::build(
+                            let Some(plan) = admit_quote_plan(xone_execution_plan::build(
                                 &context,
                                 allocation,
                                 &worker_view.reference,
                                 &policy,
-                            )?)
+                            ))? else {
+                                return Ok(xone_optimizer::cost_scoring::CandidateCost::ExecutionRejected);
+                            };
+                            model.exact_in(plan)
                         },
                     )
                     .map_err(|error| {
@@ -810,17 +813,23 @@ impl Api {
                     let ranking = model.finish(&scored.ranking, &selected.plan_hash);
                     (scored.optimization, Some(ranking))
                 } else {
-                    let optimized = xone_optimizer::optimize_with_refinement_cutoff(
+                    let optimized = xone_optimizer::optimize_with_admission(
                         &worker_view.pools,
                         &candidates.candidates,
                         &req.sell_amount,
-                        &Amount::zero(),
                         allocation_limits,
-                        xone_optimizer::OptimizationExecution {
-                            budget: Some((&cancelled, deadline)),
-                            funds: Some(funds),
+                        xone_optimizer::RefinementExecution {
+                            execution: xone_optimizer::OptimizationExecution {
+                                budget: Some((&cancelled, deadline)),
+                                funds: Some(funds),
+                            },
+                            refine_until,
                         },
-                        refine_until,
+                        &mut |allocation| {
+                            admit_quote_plan(xone_execution_plan::validate_candidate(
+                                &context, allocation, &worker_view.reference,
+                            )).map(|admitted| admitted.is_some())
+                        },
                     )
                     .map_err(|error| {
                         allocation_search_error(
@@ -3000,6 +3009,28 @@ async fn quote_options(
         "searchPolicyHash": api.search_policy_hash().map_err(failure)?,
         "limits": api.search_policy_limits()
     })))
+}
+
+fn admit_quote_plan<T>(plan: Result<T>) -> Result<Option<T>> {
+    match plan {
+        Ok(plan) => Ok(Some(plan)),
+        Err(error) if matches!(
+            error.0.as_str(),
+            "V4_SINGLE_AMOUNT_RANGE" | "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn quote_admission_filters_plan_specific_errors_and_propagates_invariant_failures() {
+    for code in ["V4_SINGLE_AMOUNT_RANGE", "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"] {
+        assert!(admit_quote_plan::<()>(Err(err(code))).unwrap().is_none());
+    }
+    assert_eq!(
+        admit_quote_plan::<()>(Err(err("EXACT_IN_INVALID_ALLOCATION"))).unwrap_err().0,
+        "EXACT_IN_INVALID_ALLOCATION"
+    );
 }
 
 fn allocation_search_error(

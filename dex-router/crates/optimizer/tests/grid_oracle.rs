@@ -108,6 +108,63 @@ fn refinement_cutoff_keeps_a_complete_exact_in_allocation_and_honors_cancellatio
 }
 
 #[test]
+fn both_admission_paths_keep_an_executable_fallback_after_rejecting_the_grid_winner() {
+    let pools = [bound_pool(10, 1000, 1020), bound_pool(11, 1000, 1010)];
+    let limits = OptimizationLimits {
+        parts: 4,
+        max_splits: 2,
+        max_evaluations: 64,
+    };
+    let refinement = || xone_optimizer::RefinementExecution {
+        execution: OptimizationExecution { budget: None, funds: None },
+        refine_until: Instant::now() + Duration::from_secs(30),
+    };
+    let input = amount(101);
+    let paths = candidates_for_pair(&pools, SELL, BUY, 101, limits.parts);
+    let mut exact_in_rejections = 0;
+    let exact_in = xone_optimizer::optimize_with_admission(
+        &pools, &paths, &input, limits, refinement(),
+        &mut |allocation| {
+            let allowed = allocation.routes.len() == 1;
+            exact_in_rejections += usize::from(!allowed);
+            Ok(allowed)
+        },
+    ).unwrap();
+    assert!(exact_in.independent_grid_evaluations > 0);
+    assert!(exact_in_rejections > 0);
+    assert_eq!(exact_in.allocation.routes.len(), 1);
+    assert_eq!(exact_in.allocation.sell_amount, input);
+    assert_eq!(exact_in.allocation.routes[0].path.edges[0].pool_id, pools[0].pool_id);
+
+    let output = amount(101);
+    let max_input = amount(200);
+    let paths = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        SELL,
+        BUY,
+        &output,
+        Budget { split_parts: limits.parts, max_hops: 1, max_candidates: 2, max_expansions: 64 },
+        xone_routing::SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+    ).unwrap().candidates;
+    let mut exact_out_rejections = 0;
+    let exact_out = xone_optimizer::exact_out::optimize_with_admission(
+        &pools, &paths, &output, &max_input, limits, refinement(),
+        &mut |allocation| {
+            let allowed = allocation.routes.len() == 1;
+            exact_out_rejections += usize::from(!allowed);
+            Ok(allowed)
+        },
+    ).unwrap();
+    assert!(exact_out.independent_grid_evaluations > 0);
+    assert!(exact_out_rejections > 0);
+    assert_eq!(exact_out.allocation.routes.len(), 1);
+    assert_eq!(exact_out.allocation.target_output, output);
+    assert!(exact_out.allocation.required_input <= max_input);
+    assert_eq!(exact_out.allocation.routes[0].edges[0].pool_id, pools[0].pool_id);
+}
+
+#[test]
 fn raw_refinement_stops_at_the_bound_while_fee_ranking_keeps_searching() {
     use xone_optimizer::{exact_out, optimize_with_costs_and_refinement, RefinementExecution};
 

@@ -186,8 +186,15 @@ fn split_leaders_keep_one_best_allocation_per_topology() {
 }
 
 pub(crate) type CostEvaluator<'a, A> = dyn FnMut(&A) -> Result<CandidateCost> + 'a;
+pub(crate) type AdmissionEvaluator<'a, A> = dyn FnMut(&A) -> Result<bool> + 'a;
+
+enum Evaluation<'a, A> {
+    Cost(&'a mut CostEvaluator<'a, A>),
+    Admission(&'a mut AdmissionEvaluator<'a, A>),
+}
+
 pub(crate) struct Scorer<'a, A> {
-    evaluator: &'a mut CostEvaluator<'a, A>,
+    evaluation: Evaluation<'a, A>,
     best_splits: SplitLeaders<(A, BigInt, Amount)>,
     best_single_route: Option<(A, BigInt, Amount)>,
     evaluated: usize,
@@ -197,8 +204,16 @@ pub(crate) struct Scorer<'a, A> {
 }
 impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn new(evaluator: &'a mut CostEvaluator<'a, A>) -> Self {
+        Self::with_evaluation(Evaluation::Cost(evaluator))
+    }
+
+    pub(crate) fn admission(evaluator: &'a mut AdmissionEvaluator<'a, A>) -> Self {
+        Self::with_evaluation(Evaluation::Admission(evaluator))
+    }
+
+    fn with_evaluation(evaluation: Evaluation<'a, A>) -> Self {
         Self {
-            evaluator,
+            evaluation,
             best_splits: SplitLeaders::new(),
             best_single_route: None,
             evaluated: 0,
@@ -209,6 +224,9 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     }
     pub(crate) fn execution_rejected(&self) -> bool {
         self.rejected > 0
+    }
+    pub(crate) fn ranks_costs(&self) -> bool {
+        matches!(self.evaluation, Evaluation::Cost(_))
     }
     pub(crate) fn had_interruption(&self) -> bool {
         self.interrupted > 0
@@ -223,7 +241,16 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn consider(&mut self, allocation: &A) -> Result<bool> {
         // Only completed checks belong in the ranking counters. A cutoff
         // during pricing can still return the best completed allocation.
-        let result = match (self.evaluator)(allocation) {
+        let assessment = match &mut self.evaluation {
+            Evaluation::Cost(evaluate) => evaluate(allocation),
+            Evaluation::Admission(evaluate) => {
+                let admitted = evaluate(allocation)?;
+                self.evaluated += 1;
+                self.rejected += usize::from(!admitted);
+                return Ok(admitted);
+            }
+        };
+        let result = match assessment {
             Ok(result) => result,
             Err(error) => {
                 self.interrupted += 1;

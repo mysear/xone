@@ -56,6 +56,29 @@ pub fn build(
     snapshot: &SnapshotRef,
     policy: &str,
 ) -> Result<ExactOutPlan> {
+    let maximum = validate_plan(context, allocation, snapshot)?;
+    let minimum = allocation.target_output.clone();
+    let commitment = hash(&serde_json::json!({"engine": ENGINE, "context": context,
+        "snapshot": snapshot, "allocation": allocation, "min_buy_amount": minimum,
+        "max_sell_amount": maximum, "economic_policy_hash": policy}))?;
+    Ok(ExactOutPlan {
+        engine: ENGINE.into(),
+        context: context.clone(),
+        snapshot: snapshot.clone(),
+        allocation: allocation.clone(),
+        min_buy_amount: minimum,
+        max_sell_amount: maximum,
+        economic_policy_hash: policy.into(),
+        plan_hash: commitment,
+    })
+}
+
+/// Check an allocation against the same rules used to make its commitment.
+pub fn validate_candidate(context: &Context, allocation: &ExactOutAllocation, snapshot: &SnapshotRef) -> Result<()> {
+    validate_plan(context, allocation, snapshot).map(|_| ())
+}
+
+fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &SnapshotRef) -> Result<Amount> {
     if context.chain_key != snapshot.block.chain_key
         || !(context.chain_key.starts_with("evm:") || context.chain_key.starts_with("solana:"))
         || context.slippage_bps > 10000
@@ -385,15 +408,15 @@ pub fn build(
                     .iter()
                     .any(|token| token == xone_domain::pump::NATIVE_SOL)
                 || route.amounts.iter().any(|a| a.0.bits() > 64)
-                || [&context.caller, &context.recipient]
-                    .into_iter()
-                    .any(|account| {
-                        route.tokens.contains(account)
-                            || programs.contains(account.as_str())
-                            || route.edges.iter().any(|edge| &edge.pool_id == account)
-                    })
             {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
+            }
+            if [&context.caller, &context.recipient].into_iter().any(|account| {
+                route.tokens.contains(account)
+                    || programs.contains(account.as_str())
+                    || route.edges.iter().any(|edge| &edge.pool_id == account)
+            }) {
+                return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
             }
             for edge in &route.edges {
                 xone_domain::raydium::validate_pubkey(&edge.pool_id)?;
@@ -513,20 +536,7 @@ pub fn build(
             maximum = maximum.min(cap);
         }
     }
-    let minimum = allocation.target_output.clone();
-    let commitment = hash(&serde_json::json!({"engine": ENGINE, "context": context,
-        "snapshot": snapshot, "allocation": allocation, "min_buy_amount": minimum,
-        "max_sell_amount": maximum, "economic_policy_hash": policy}))?;
-    Ok(ExactOutPlan {
-        engine: ENGINE.into(),
-        context: context.clone(),
-        snapshot: snapshot.clone(),
-        allocation: allocation.clone(),
-        min_buy_amount: minimum,
-        max_sell_amount: maximum,
-        economic_policy_hash: policy.into(),
-        plan_hash: commitment,
-    })
+    Ok(maximum)
 }
 
 pub(crate) fn maximum_input(

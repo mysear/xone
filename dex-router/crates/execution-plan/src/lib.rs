@@ -56,6 +56,26 @@ pub fn build(
     snapshot: &SnapshotRef,
     policy: &str,
 ) -> Result<Plan> {
+    let minimum = validate_plan(context, allocation, snapshot)?;
+    let hash = hash(
+        &serde_json::json!({"context":context,"snapshot":snapshot,"allocation":allocation,"min_buy_amount":minimum,"economic_policy_hash":policy}),
+    )?;
+    Ok(Plan {
+        context: context.clone(),
+        snapshot: snapshot.clone(),
+        allocation: allocation.clone(),
+        min_buy_amount: minimum,
+        economic_policy_hash: policy.into(),
+        plan_hash: hash,
+    })
+}
+
+/// Check an allocation against the same rules used to make its commitment.
+pub fn validate_candidate(context: &Context, allocation: &Allocation, snapshot: &SnapshotRef) -> Result<()> {
+    validate_plan(context, allocation, snapshot).map(|_| ())
+}
+
+fn validate_plan(context: &Context, allocation: &Allocation, snapshot: &SnapshotRef) -> Result<Amount> {
     if context.chain_key != snapshot.block.chain_key
         || context.caller.is_empty()
         || context.recipient.is_empty()
@@ -142,17 +162,7 @@ pub fn build(
             minimum = minimum.max(Amount::checked(1u8.into())?);
         }
     }
-    let hash = hash(
-        &serde_json::json!({"context":context,"snapshot":snapshot,"allocation":allocation,"min_buy_amount":minimum,"economic_policy_hash":policy}),
-    )?;
-    Ok(Plan {
-        context: context.clone(),
-        snapshot: snapshot.clone(),
-        allocation: allocation.clone(),
-        min_buy_amount: minimum,
-        economic_policy_hash: policy.into(),
-        plan_hash: hash,
-    })
+    Ok(minimum)
 }
 fn minimum_output(gross: &Amount, slippage_bps: u16) -> Result<Amount> {
     Amount::checked(&gross.0 * BigUint::from(10000 - slippage_bps) / BigUint::from(10000u64))

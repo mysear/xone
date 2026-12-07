@@ -350,12 +350,15 @@ impl Api {
                             refine_until,
                         },
                         &mut |allocation| {
-                            model.exact_out(plan::build(
+                            let Some(plan) = super::admit_quote_plan(plan::build(
                                 &context,
                                 allocation,
                                 &worker_view.reference,
                                 &policy,
-                            )?)
+                            ))? else {
+                                return Ok(xone_optimizer::cost_scoring::CandidateCost::ExecutionRejected);
+                            };
+                            model.exact_out(plan)
                         },
                     )
                     .map_err(|error| {
@@ -374,17 +377,24 @@ impl Api {
                     let ranking = model.finish(&scored.ranking, &selected.plan_hash);
                     (scored.optimization, Some(ranking))
                 } else {
-                    let optimized = xone_optimizer::exact_out::optimize_with_refinement_cutoff(
+                    let optimized = xone_optimizer::exact_out::optimize_with_admission(
                         &worker_view.pools,
                         &candidates.candidates,
                         &req.buy_amount,
                         &req.max_sell_amount,
                         allocation_limits,
-                        xone_optimizer::OptimizationExecution {
-                            budget: Some((&cancelled, deadline)),
-                            funds: Some(funds),
+                        xone_optimizer::RefinementExecution {
+                            execution: xone_optimizer::OptimizationExecution {
+                                budget: Some((&cancelled, deadline)),
+                                funds: Some(funds),
+                            },
+                            refine_until,
                         },
-                        refine_until,
+                        &mut |allocation| {
+                            super::admit_quote_plan(plan::validate_candidate(
+                                &context, allocation, &worker_view.reference,
+                            )).map(|admitted| admitted.is_some())
+                        },
                     )
                     .map_err(|error| {
                         super::allocation_search_error(
