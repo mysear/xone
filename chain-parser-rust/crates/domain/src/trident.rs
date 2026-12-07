@@ -48,6 +48,8 @@ pub struct TridentState {
 
 pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> Result<()> {
     let mut vaults = BTreeMap::new();
+    let mut contract_codes = BTreeMap::new();
+    let mut token_identities = BTreeMap::new();
     let mut tokens = BTreeMap::new();
     let mut remaining = BTreeMap::new();
     for pool in pools {
@@ -66,10 +68,36 @@ pub fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool>) -> R
         {
             return Err(err("TRIDENT_BENTO_DEPENDENCY"));
         }
+        let mut check_code = |address: &'a String, digest: &'a String| {
+            !contract_codes.insert((&pool.chain_key, &state.block_hash, address), digest)
+                .is_some_and(|prior| prior != digest)
+        };
+        for (address, digest) in [
+            (&state.factory.address, &state.factory.code_sha256),
+            (&state.master_deployer.address, &state.master_deployer.code_sha256),
+            (&state.bento_box.address, &state.bento_box.code_sha256),
+            (&pool.pool_id, &state.pool_code_sha256),
+        ] {
+            if !check_code(address, digest) {
+                return Err(err("TRIDENT_CODE_DEPENDENCY"));
+            }
+        }
         for (mint, token) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
+            let identity = (&token.token_code_sha256, &token.implementation);
+            if token_identities
+                .insert((&pool.chain_key, &state.block_hash, mint), identity)
+                .is_some_and(|old| old != identity)
+            {
+                return Err(err("TRIDENT_BENTO_TOKEN_DEPENDENCY"));
+            }
+            if !check_code(mint, &token.token_code_sha256)
+                || token.implementation.as_ref().is_some_and(|implementation| {
+                    !check_code(&implementation.address, &implementation.code_sha256)
+                })
+            {
+                return Err(err("TRIDENT_CODE_DEPENDENCY"));
+            }
             let observation = (
-                &token.token_code_sha256,
-                &token.implementation,
                 &token.base,
                 &token.elastic,
                 &token.liquid_balance,

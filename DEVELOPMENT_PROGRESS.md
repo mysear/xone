@@ -8061,6 +8061,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## Trident 常数乘积开发记录
 
+同链同块的池、工厂、BentoBox、代币与代理实现代码身份由 Go 解析器和两个 Rust 工作区共同核对。Router 在提交末块用最后一条 `Sync` 核对储备份额。构建 ExactIn 交易时使用报价绑定的调用者和收款方复算输入、退款和输出。功能联验待区块解析与最佳兑换量的剩余代码补齐后统一执行。 [区块事实校验](dex-router/crates/domain/src/facts.rs) · [交易构建](dex-router/crates/quote-api/src/trident_execution.rs)
+
 Go 解析器按报价区块核对池、工厂、主部署器和 BentoBox 代码身份。解析器读取已固定工厂的创建代码哈希，在本地按排序后的代币、费率和 TWAP 配置重新计算 CREATE2 地址，再核对工厂返回和主部署器的池登记。区块发布和历史读取保留 Swap、Mint、Burn、Sync 的 BentoBox 份额单位，完整区块用最后一条 Sync 核对块末储备。 [区块状态解析](chain-parser-go/internal/chain/evm/trident_constant_product.go) · [流动性事件](chain-parser-go/internal/chain/evm/trident_liquidity.go)
 
 Rust Router 支持免地址估算和配置启用的同工厂多跳交易计划，覆盖 ExactIn 与 ExactOut。交易构建重算报价并按区块哈希核对目标代码、路径依赖和钱包资金状态。当前仅完成开发阶段编译检查，真实部署准入、独立执行差分和统一功能联验待完成。Polygon WPOL/USDC.e 候选的历史代理槽与当前运行时实际读取的槽不同。两个 RPC 的实际槽读数都与 getter 一致。区块 98426445 的证明已对 RPC 观察到的状态根验证实际槽及代理代码哈希，完整池状态准入及独立执行仍待验收。 [报价数学](dex-router/crates/protocol-math/src/trident_constant_product.rs) · [交易构建](dex-router/crates/quote-api/src/trident_execution.rs) · [Polygon 候选证据](integration/test/source/deployment-catalog/evidence/polygon-trident-candidate.json) · [代理运行时证据](integration/test/source/deployment-catalog/evidence/polygon-trident-usdce-active-slot-98424351.json) · [实际槽证明](integration/test/source/deployment-catalog/evidence/polygon-trident-usdce-active-proof-98426445.json)

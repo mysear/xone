@@ -83,13 +83,22 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
         let Some(executor) = route_executor(api, &quote.view.pools, &route.path.edges) else {
             return Ok(None);
         };
+        let context = &quote.plan.context;
         let bound = api.replay_for_build(deadline, || {
-            let allocation = xone_optimizer::evaluate_allocation(
+            let replay = xone_optimizer::evaluate_allocation_with_funds(
                 &quote.view.pools,
                 std::slice::from_ref(route),
                 &xone_domain::Amount::zero(),
+                xone_routing::Funds {
+                    sender: &context.caller,
+                    recipient: &context.recipient,
+                },
             )?;
-            if allocation.gross_buy_amount != quote.plan.allocation.gross_buy_amount {
+            let quoted = &quote.plan.allocation;
+            if replay.sell_amount != quoted.sell_amount
+                || replay.refund != quoted.refund
+                || replay.gross_buy_amount != quoted.gross_buy_amount
+            {
                 return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
             }
             trident::bind_exact_in(&quote.plan, &quote.view.pools, executor)
