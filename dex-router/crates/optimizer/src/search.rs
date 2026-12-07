@@ -806,7 +806,8 @@ impl Solver<'_, '_, '_> {
         let mut grid_evaluation_limit = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
             for mask in 0..count {
-                if mask.count_ones() as usize >= splits {
+                let used_routes = mask.count_ones() as usize;
+                if used_routes >= splits {
                     continue;
                 }
                 for used in 0..self.limits.parts {
@@ -819,7 +820,12 @@ impl Solver<'_, '_, '_> {
                         if mask & (1 << index) != 0 {
                             continue;
                         }
-                        for end in used + 1..=self.limits.parts {
+                        let first_end = if used_routes + 1 == splits {
+                            self.limits.parts
+                        } else {
+                            used + 1
+                        };
+                        for end in first_end..=self.limits.parts {
                             if mask == 0 && end == self.limits.parts {
                                 continue; // Single routes use the separate seed budget.
                             }
