@@ -44,6 +44,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 Ethereum 主网的 Prague 历史区间可在 `evm:1` 配置 `prague_verified` 和可选的 `prague_rpc_state`。状态文件需声明 `prague` 执行环境，并提供 Beacon Roots 和历史哈希合约在源块的状态。支持已有 V2 有序和共享执行模型。Router 在本地重放前应用两项系统写入，独立节点验证沿用同一源块与规范后继块。 [Prague 执行规范](https://ethereum.github.io/execution-specs/src/ethereum/forks/prague/index.html) · [历史哈希系统合约](https://eips.ethereum.org/EIPS/eip-2935)
 
+Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并在 `evm:1` 配置 `osaka_verified` 和可选的 `osaka_rpc_state`。同一执行器按后继块时间选择 blob 参数，核对父块到后继块的 excess blob gas 转换，并执行 Osaka 的交易 Gas 上限、`CLZ`、`MODEXP` 及 P-256 规则。 [Osaka 执行规范](https://ethereum.github.io/execution-specs/src/ethereum/forks/osaka/index.html) · [BPO 生效时间](https://blog.ethereum.org/2025/11/06/fusaka-mainnet-announcement) · [Blob 费用转换](https://eips.ethereum.org/EIPS/eip-7918)
+
 配置标准 V2 共享后缀执行器时，`POST /v1/quotes/{id}/build` 可接收报价 `quality.sharedSuffix.candidateHash` 对应的 `sharedSuffixCandidateHash`。服务按报价快照重放选中的 ExactIn 或 ExactOut 候选，校验授权和成交后返回绑定报价、候选、仿真证据和 calldata 的未签名交易模板。模板的权威为 `PROVIDED_LOCAL_STATE`，`ready` 和 `verified` 均为 `false`。
 
 配置费用比较及共享执行器后，经本地独立仿真且在费用后目标上胜出的共享前缀、后缀或 DAG 可用于 `INDICATIVE` 报价。获准的共享方案发布实际金额、滑点限额、费用及 `executionSelectionHash`。`routes` 按 `routeKind` 返回有序执行步骤，每步包括 `inputFromSteps` 和 `poolStateFromSteps`。`planHash` 关联原有序方案，原金额、路线和金额比较可在 `quality.orderedExecution` 核对。共享方案的 `quoteId` 绑定最终 `executionSelectionHash`。默认仿真和构建使用所选方案，客户端也可传入 `executionSelectionHash` 固定选中的绑定。

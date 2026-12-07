@@ -1,8 +1,20 @@
 //! Osaka-sensitive precompile components used by scoped Karst user execution.
 use revm::{
-    precompile::{modexp, secp256r1},
+    precompile::{modexp, secp256r1, Precompile},
     primitives::{Bytes, PrecompileError, PrecompileOutput, PrecompileResult, U256},
+    ContextPrecompiles, Database,
 };
+
+pub(super) fn install_osaka<DB: Database>(table: &mut ContextPrecompiles<DB>) {
+    table.to_mut().insert(
+        revm::primitives::Address::with_last_byte(5),
+        Precompile::Standard(modexp_osaka).into(),
+    );
+    table.to_mut().insert(
+        revm::primitives::address!("0000000000000000000000000000000000000100"),
+        Precompile::Standard(p256_osaka).into(),
+    );
+}
 
 fn padded_word(input: &[u8], offset: usize) -> U256 {
     let mut word = [0; 32];

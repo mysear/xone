@@ -101,7 +101,7 @@ fn karst_execution_components_match_full_original_signed_gas_fees_and_poststate(
             limits(),
             ExecutionControl::default(),
             false,
-            Some((&attributes, OpFork::Karst)),
+            ExecutionRules::Op(&attributes, OpFork::Karst),
         );
         if r["accepted"] == false {
             let error = out.unwrap_err();
@@ -215,7 +215,7 @@ fn karst_clz_never_bypasses_instruction_control_or_transaction_cap() {
             budget,
             ExecutionControl::default(),
             false,
-            Some((&a, OpFork::Karst)),
+            ExecutionRules::Op(&a, OpFork::Karst),
         )
         .unwrap_err();
         assert_eq!(error.reason(), "instruction_limit");
@@ -233,7 +233,7 @@ fn karst_clz_never_bypasses_instruction_control_or_transaction_cap() {
             limits(),
             control,
             false,
-            Some((&a, OpFork::Karst))
+            ExecutionRules::Op(&a, OpFork::Karst)
         )
         .unwrap_err()
         .reason(),
@@ -251,7 +251,7 @@ fn karst_clz_never_bypasses_instruction_control_or_transaction_cap() {
             limits(),
             control,
             false,
-            Some((&a, OpFork::Karst))
+            ExecutionRules::Op(&a, OpFork::Karst)
         )
         .unwrap_err()
         .reason(),
@@ -426,7 +426,7 @@ fn karst_schedule_width_and_parent_audit_cap_fail_before_source_reads() {
             limits(),
             ExecutionControl::default(),
             false,
-            Some((&a, OpFork::Karst)),
+            ExecutionRules::Op(&a, OpFork::Karst),
         )
         .unwrap_err();
         assert_eq!(error.reason(), "op_execution_context");

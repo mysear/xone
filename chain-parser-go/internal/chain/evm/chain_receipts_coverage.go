@@ -139,7 +139,7 @@ func verifyRawBodyCommitment(ctx context.Context, chainKey string, header ChainH
 		return errors.New("BLOCK_INTEGRITY_TRANSACTIONS_ROOT")
 	}
 	if chainKey == "evm:1" {
-		return provenance.VerifyMainnetRawBlobGas(header.ethBlobGasUsed, encoded)
+		return provenance.VerifyMainnetRawBody(ctx, header.ethFeeHeader, encoded, header.ethWithdrawals)
 	}
 	return nil
 }

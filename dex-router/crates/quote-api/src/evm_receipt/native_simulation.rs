@@ -124,7 +124,7 @@ async fn observe(
             && (chain != "evm:137" || context.sell_token == ZERO_ADDRESS || context.buy_token == ZERO_ADDRESS))
         || (!trident && !matches!(
             (env.fork.as_str(), env.parent_beacon_block_root.as_ref()),
-            ("shanghai", None) | ("cancun" | "prague", Some(_))
+            ("shanghai", None) | ("cancun" | "prague" | "osaka", Some(_))
         ))
         || source.chain_key != *chain
         || transaction.chain_key != *chain
@@ -165,7 +165,7 @@ async fn observe(
     } else {
         check_execution_context(&execution, fixture).map_err(|_| bad())?;
         verify_execution_header(&execution, &env.fork).map_err(|_| bad())?;
-        source_state::verify(api, chain, fixture).await?
+        source_state::verify(api, chain, fixture, &execution).await?
     };
 
     let mut call = json!({
@@ -305,7 +305,7 @@ fn check_swap<'a>(
     if block["parentBeaconBlockRoot"] != json!(fixture.execution_environment.parent_beacon_block_root) {
         return Err(bad());
     }
-    if fixture.execution_environment.fork == "prague" {
+    if matches!(fixture.execution_environment.fork.as_str(), "prague" | "osaka") {
         super::receipt_bytes::<32>(&block["requestsHash"]).map_err(|_| bad())?;
     } else if (trident && !block["requestsHash"].is_null())
         || (!trident && block.get("requestsHash").is_some())

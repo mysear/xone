@@ -189,7 +189,8 @@ pub(super) fn is_verified_v2_execution(quote: &Value) -> bool {
     verification["level"] == "VERIFIED"
         && matches!(verification["simulatorVersion"].as_str(),
             Some(xone_simulation::evm_fixture::ATOMIC_V2_CANCUN_SIMULATOR_VERSION
-                | xone_simulation::evm_fixture::ATOMIC_V2_PRAGUE_SIMULATOR_VERSION))
+                | xone_simulation::evm_fixture::ATOMIC_V2_PRAGUE_SIMULATOR_VERSION
+                | xone_simulation::evm_fixture::ATOMIC_V2_OSAKA_SIMULATOR_VERSION))
         && verification["executionSelectionHash"] == quote["executionSelectionHash"]
 }
 
@@ -535,7 +536,7 @@ impl Api {
             || native["executionContextBlockHash"] != *verified_execution_block
             || native["settlement"]["actualInputConsumed"] != quote["consumedIn"]
             || native["settlement"]["actualBuyAmount"] != quote["grossBuyAmount"]
-            || (execution_selection.is_some() || backend.fixture().execution_environment.fork == "prague")
+            || (execution_selection.is_some() || backend.fixture().execution_environment.fork != "cancun")
                 && replay["outcome"]["simulator_version"].as_str()
                     != backend.fixture().execution_environment.atomic_v2_simulator_version()
         {

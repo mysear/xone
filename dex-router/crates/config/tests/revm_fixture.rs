@@ -88,6 +88,8 @@ fn evm_simulation_profiles_bind_chain_targets_and_verification_policy() {
         cancun_rpc_state: true,
         prague_verified: false,
         prague_rpc_state: false,
+        osaka_verified: false,
+        osaka_rpc_state: false,
         native_valuation: None,
     };
     let second = EvmSimulationProfile {
@@ -97,6 +99,8 @@ fn evm_simulation_profiles_bind_chain_targets_and_verification_policy() {
         cancun_rpc_state: false,
         prague_verified: false,
         prague_rpc_state: false,
+        osaka_verified: false,
+        osaka_rpc_state: false,
         native_valuation: None,
     };
     sim.evm_profiles.insert("evm:31337".into(), first);

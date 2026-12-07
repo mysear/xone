@@ -378,7 +378,7 @@ fn code_hash(value: &str) -> Result<[u8; 32]> {
     Ok(keccak256(&hex::decode(code).map_err(|_| mismatch())?))
 }
 
-pub(super) async fn verify(api: &Api, chain: &str, fixture: &FixtureState) -> Result<Value> {
+pub(super) async fn verify(api: &Api, chain: &str, fixture: &FixtureState, execution: &Value) -> Result<Value> {
     let anchor = &fixture.state_anchor;
     let source = rpc(
         api,
@@ -397,6 +397,7 @@ pub(super) async fn verify(api: &Api, chain: &str, fixture: &FixtureState) -> Re
         return Err(mismatch());
     }
     verify_execution_header(&source, header_fork(&source))?;
+    verify_blob_transition(fixture, &source, execution)?;
     if let Some(expected) = &anchor.base_fee_per_gas {
         if &quantity(&source["baseFeePerGas"])? != expected {
             return Err(mismatch());
@@ -423,4 +424,18 @@ pub(super) async fn verify(api: &Api, chain: &str, fixture: &FixtureState) -> Re
         verify_storage(proved.storage_root, &account.storage, &proof)?;
     }
     Ok(source["stateRoot"].clone())
+}
+
+pub(super) fn verify_blob_transition(fixture: &FixtureState, source: &Value, execution: &Value) -> Result<()> {
+    let env = &fixture.execution_environment;
+    if env.fork == "osaka" {
+        env.verify_osaka_blob_transition(
+            quantity_u64(&source["timestamp"])?,
+            quantity_u64(&source["blobGasUsed"])?,
+            quantity_u64(&source["excessBlobGas"])?,
+            &quantity(&source["baseFeePerGas"])?,
+            quantity_u64(&execution["blobGasUsed"])?,
+        ).map_err(|_| err("EVM_NODE_SIMULATION_MISMATCH"))?;
+    }
+    Ok(())
 }

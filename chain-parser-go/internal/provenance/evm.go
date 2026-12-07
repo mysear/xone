@@ -148,11 +148,13 @@ func Verify(e Evidence) (Report, error) {
 		Withdrawals  json.RawMessage `json:"withdrawals"`
 		Transactions json.RawMessage `json:"transactions"`
 	}
+	var withdrawals types.Withdrawals
 	if e.ChainID == "1" {
 		if json.Unmarshal(e.Block, &body) != nil {
 			return zero, invalid("BODY")
 		}
-		if err := VerifyMainnetWithdrawals(&h, body.Withdrawals); err != nil {
+		withdrawals, err = ParseMainnetWithdrawals(&h, body.Withdrawals)
+		if err != nil {
 			return zero, fmt.Errorf("PROVENANCE_%w", err)
 		}
 		if err := VerifyMainnetBlobGasHeader(&h); err != nil {
@@ -189,6 +191,9 @@ func Verify(e Evidence) (Report, error) {
 	}
 	if e.ChainID == "1" {
 		if err := VerifyMainnetBlobGasUsed(h.BlobGasUsed, blobGasUsed); err != nil {
+			return zero, fmt.Errorf("PROVENANCE_%w", err)
+		}
+		if err := VerifyMainnetOsakaBody(&h, txs, withdrawals); err != nil {
 			return zero, fmt.Errorf("PROVENANCE_%w", err)
 		}
 		if err := verifyMainnetTransactionRows(&h, body.Transactions, txs); err != nil {

@@ -109,9 +109,9 @@ func VerifyMainnetBlobGasUsed(expected *uint64, actual uint64) error {
 	return nil
 }
 
-// VerifyMainnetRawBlobGas checks the blob envelopes in an ordered execution
+// verifyMainnetRawBlobGas checks the blob envelopes in an ordered execution
 // body whose transaction hashes and trie root have already been verified.
-func VerifyMainnetRawBlobGas(expected *uint64, transactions [][]byte) error {
+func verifyMainnetRawBlobGas(expected *uint64, transactions [][]byte) error {
 	var used uint64
 	for _, payload := range transactions {
 		if len(payload) == 0 || payload[0] != types.BlobTxType {

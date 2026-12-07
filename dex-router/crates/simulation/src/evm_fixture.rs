@@ -5,6 +5,7 @@ mod singleton;
 mod trident;
 mod wrap;
 use crate::revm_backend as core;
+use core::osaka::{BlobSchedule, MAINNET_OSAKA, MAINNET_PRAGUE};
 use revm::primitives::{
     keccak256, AccountInfo, Address, BlobExcessGasAndPrice, BlockEnv, Bytes, ExecutionResult,
     SpecId, TxEnv, TxKind, B256, U256,
@@ -34,11 +35,10 @@ use xone_execution_plan::{
 pub const SIMULATOR_VERSION: &str = "provided-local-state/shanghai-v1";
 pub const ATOMIC_V2_CANCUN_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-cancun-v1";
 pub const ATOMIC_V2_PRAGUE_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-prague-v1";
+pub const ATOMIC_V2_OSAKA_SIMULATOR_VERSION: &str = "provided-local-state/atomic-v2-osaka-v1";
 pub const HISTORY_STORAGE_ADDRESS: &str = "0x0000f90827f1c53a10cb7a02335b175320002935";
 const HISTORY_STORAGE_CODE: &str = "0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500";
 const ETHEREUM_MAINNET_GENESIS: &str = "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3";
-const MAINNET_PRAGUE: u64 = 1_746_612_311;
-const MAINNET_OSAKA: u64 = 1_764_798_551;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateAnchor {
@@ -77,20 +77,46 @@ impl ExecutionEnvironment {
         match self.fork.as_str() {
             "cancun" => Some(ATOMIC_V2_CANCUN_SIMULATOR_VERSION),
             "prague" => Some(ATOMIC_V2_PRAGUE_SIMULATOR_VERSION),
+            "osaka" => Some(ATOMIC_V2_OSAKA_SIMULATOR_VERSION),
             _ => None,
         }
     }
 
-    pub fn prague_history_slot(&self) -> Result<Option<u64>> {
-        if self.fork != "prague" {
-            return Ok(None);
-        }
-        if self.chain_id != 1 || !(MAINNET_PRAGUE..MAINNET_OSAKA).contains(&self.timestamp) {
-            return Err(failure(SimulationEnvironmentMismatch, "history_storage", "outside Ethereum mainnet Prague"));
+    pub fn parent_hash_storage_slot(&self) -> Result<Option<u64>> {
+        let active = match self.fork.as_str() {
+            "prague" => (MAINNET_PRAGUE..MAINNET_OSAKA).contains(&self.timestamp),
+            "osaka" => BlobSchedule::at(self.timestamp).is_some(),
+            _ => return Ok(None),
+        };
+        if self.chain_id != 1 || !active {
+            return Err(failure(SimulationEnvironmentMismatch, "history_storage", "invalid Ethereum mainnet fork time"));
         }
         self.block_number.checked_sub(1).map(|parent| Some(parent % 8191)).ok_or_else(|| {
             failure(SimulationEnvironmentMismatch, "history_storage", "missing parent block")
         })
+    }
+
+    pub fn verify_osaka_blob_transition(
+        &self,
+        parent_timestamp: u64,
+        parent_used: u64,
+        parent_excess: u64,
+        parent_base_fee: &Amount,
+        gas_used: u64,
+    ) -> Result<()> {
+        let bad = || failure(SimulationEnvironmentMismatch, "blob_context", "invalid Osaka blob gas transition");
+        let schedule = BlobSchedule::at(self.timestamp).ok_or_else(bad)?;
+        let parent_schedule = BlobSchedule::parent_at(parent_timestamp).ok_or_else(bad)?;
+        if self.fork != "osaka" || self.chain_id != 1 || parent_timestamp >= self.timestamp
+            || !parent_schedule.admits_blob_gas(parent_used) || !schedule.admits_blob_gas(gas_used)
+        {
+            return Err(bad());
+        }
+        let excess = schedule.child_excess(parent_excess, parent_used, amount(parent_base_fee)?).ok_or_else(bad)?;
+        if self.excess_blob_gas != Some(excess) {
+            return Err(bad());
+        }
+        Ok(())
     }
 
     pub fn beacon_root_slots(&self) -> Result<Option<[u64; 2]>> {
@@ -110,6 +136,10 @@ impl ExecutionEnvironment {
     }
 
     fn blob_context(&self) -> Result<Option<BlobExcessGasAndPrice>> {
+        if self.fork == "osaka" {
+            return self.excess_blob_gas.and_then(|excess| BlobSchedule::at(self.timestamp)?.context(excess))
+                .map(Some).ok_or_else(|| failure(SimulationEnvironmentMismatch, "blob_context", "invalid Osaka blob fee"));
+        }
         let fork = match self.fork.as_str() {
             "cancun" => Some(SpecId::CANCUN),
             "prague" => Some(SpecId::PRAGUE),
@@ -140,11 +170,11 @@ impl ExecutionEnvironment {
     }
 }
 
-fn apply_prague_history(
+fn apply_block_hash_history(
     fixture: &FixtureState,
     mut image: Arc<core::StateImage>,
 ) -> Result<Arc<core::StateImage>> {
-    let Some(slot) = fixture.execution_environment.prague_history_slot()? else {
+    let Some(slot) = fixture.execution_environment.parent_hash_storage_slot()? else {
         return Ok(image);
     };
     let account = fixture.accounts.iter().find(|row| row.address == HISTORY_STORAGE_ADDRESS);
@@ -185,15 +215,17 @@ fn prague_history_writes_the_parent_slot_and_rejects_later_forks() {
         ..Default::default()
     };
     let incomplete = Arc::new(core::StateImage::new(data.clone()).unwrap());
-    assert!(apply_prague_history(&fixture, incomplete).is_err());
+    assert!(apply_block_hash_history(&fixture, incomplete).is_err());
     data.storage.insert(slot, U256::ZERO);
     let pre = Arc::new(core::StateImage::new(data).unwrap());
-    let post = apply_prague_history(&fixture, pre.clone()).unwrap();
+    let post = apply_block_hash_history(&fixture, pre.clone()).unwrap();
     assert_eq!(post.data().storage[&slot], U256::from_be_bytes([0xab; 32]));
     assert_eq!(pre.data().storage[&slot], U256::ZERO);
     assert_eq!(post.data().storage[&other_slot], U256::from(7));
     fixture.execution_environment.timestamp = MAINNET_OSAKA;
-    assert!(apply_prague_history(&fixture, pre).is_err());
+    assert!(apply_block_hash_history(&fixture, pre.clone()).is_err());
+    fixture.execution_environment.fork = "osaka".into();
+    assert_eq!(apply_block_hash_history(&fixture, pre).unwrap().data().storage[&slot], U256::from_be_bytes([0xab; 32]));
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -445,7 +477,7 @@ impl FixtureState {
         amount(&self.execution_environment.base_fee)?;
         self.execution_environment.blob_context()?;
         self.execution_environment.beacon_root_slots()?;
-        if self.execution_environment.prague_history_slot()?.is_some()
+        if self.execution_environment.parent_hash_storage_slot()?.is_some()
             && (self.state_anchor.chain_key != "evm:1" || self.state_anchor.genesis_hash != ETHEREUM_MAINNET_GENESIS)
         {
             return Err(failure(SimulationEnvironmentMismatch, "history_storage", "invalid mainnet anchor"));
@@ -952,7 +984,8 @@ impl Runner<'_> {
             op.fork.spec()
         } else {
             match env.fork.as_str() {
-                "prague" => SpecId::PRAGUE,
+                // The locked engine's Osaka enum predates the mainnet fork.
+                "prague" | "osaka" => SpecId::PRAGUE,
                 "cancun" => SpecId::CANCUN,
                 _ => SpecId::SHANGHAI,
             }
@@ -1053,6 +1086,8 @@ impl Runner<'_> {
                     out.execution
                 })
             }
+        } else if env.fork == "osaka" {
+            core::execute::execute_osaka(image, request, limits, self.control.clone(), probe)
         } else {
             let engine = if probe { core::observe } else { core::execute };
             engine(image, request, limits, self.control.clone())
@@ -2060,7 +2095,7 @@ fn simulate_execution(
     let mut image = fixture.to_image(budget)?;
     if atomic_v2.is_some() {
         image = singleton::apply_beacon_root(fixture, image)?;
-        image = apply_prague_history(fixture, image)?;
+        image = apply_block_hash_history(fixture, image)?;
     }
     let touched_pools = bound
         .touched_pool_ids

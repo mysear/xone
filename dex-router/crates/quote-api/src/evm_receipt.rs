@@ -79,17 +79,22 @@ const EXECUTION_HEADER_TAIL: [(&str, Option<usize>); 6] = [
 ];
 
 fn verify_execution_header(block: &Value, fork: &str) -> Result<()> {
-    let tail_len = match fork {
+    let layout = execution_header_layout(fork);
+    let tail_len = match layout {
         "london" => 1,
         "shanghai" => 2,
         "cancun" => 5,
         "prague" => 6,
         _ => return Err(err("EVM_NODE_RECEIPT_MISMATCH")),
     };
-    if header_fork(block) != fork {
+    if header_fork(block) != layout {
         return Err(err("EVM_NODE_RECEIPT_MISMATCH"));
     }
     verify_header_hash(block, tail_len, tail_len, Some(32))
+}
+
+fn execution_header_layout(fork: &str) -> &str {
+    if fork == "osaka" { "prague" } else { fork }
 }
 
 #[test]
@@ -244,7 +249,7 @@ fn committed_receipt<'a>(
             || receipt["blockNumber"] != block["number"]
             || quantity_u64(&receipt["transactionIndex"])? != index as u64
             || status > 1
-            || kind > match fork { "prague" => 4, "cancun" => 3, _ => 2 }
+            || kind > match execution_header_layout(fork) { "prague" => 4, "cancun" => 3, _ => 2 }
             || gas == 0
             || cumulative_gas.checked_sub(previous_gas) != Some(gas)
         {
@@ -381,7 +386,7 @@ async fn observe(
         return Err(bad());
     }
     transactions::verify(api, chain, &block, transactions).await?;
-    let source_state_root = source_state::verify(api, chain, fixture).await?;
+    let source_state_root = source_state::verify(api, chain, fixture, &block).await?;
     let source = &fixture.state_anchor.block_hash;
     let execution = &env.block_hash;
     if let Some(root) = &env.parent_beacon_block_root {
@@ -468,7 +473,7 @@ fn check_execution_context(block: &Value, fixture: &FixtureState) -> Result<()> 
         || block["difficulty"] != "0x0"
         || block["uncles"] != json!([])
         || quantity(&block["baseFeePerGas"])? != env.base_fee
-        || header_fork(block) != env.fork
+        || header_fork(block) != execution_header_layout(&env.fork)
         || env.excess_blob_gas
             != block
                 .get("excessBlobGas")

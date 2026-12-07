@@ -946,7 +946,7 @@ impl LocalSimulation {
         let allowed = sim.evm_allowed_targets(&anchor.chain_key);
         let env = &bundle.fixture.execution_environment;
         if let Some(profile) = sim.evm_profiles.get(&anchor.chain_key) {
-            if (profile.cancun_verified || profile.prague_verified)
+            if (profile.cancun_verified || profile.prague_verified || profile.osaka_verified)
                 && (!sim.evm_fork_verified(&anchor.chain_key, &env.fork)
                     || env.parent_beacon_block_root.is_none())
             {
@@ -3158,6 +3158,8 @@ mod tests {
                 cancun_rpc_state: false,
                 prague_verified: false,
                 prague_rpc_state: false,
+                osaka_verified: false,
+                osaka_rpc_state: false,
                 native_valuation: None,
             });
         }

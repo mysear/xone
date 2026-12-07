@@ -115,14 +115,7 @@ pub(super) fn install<DB: Database>(fork: OpFork, table: &mut ContextPrecompiles
         );
     }
     if karst {
-        table.to_mut().insert(
-            Address::with_last_byte(5),
-            Precompile::Standard(super::karst_precompiles::modexp_osaka).into(),
-        );
-        table.to_mut().insert(
-            revm::primitives::address!("0000000000000000000000000000000000000100"),
-            Precompile::Standard(super::karst_precompiles::p256_osaka).into(),
-        );
+        super::karst_precompiles::install_osaka(table);
     }
 }
 

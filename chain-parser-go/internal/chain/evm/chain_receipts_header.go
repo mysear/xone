@@ -34,8 +34,8 @@ type ChainHeaderCommitment struct {
 	parentBeaconRoot    string
 	opFeeRecipient      common.Address // From the locally hash-verified OP header only.
 	ethExcessBlobGas    *uint64
-	ethBlobGasUsed      *uint64
 	ethFeeHeader        *types.Header
+	ethWithdrawals      types.Withdrawals
 	opDAFootprint       *uint64
 	opFeeHeader         *types.Header
 	ethBaseFeeWei       string           // From the locally hash-verified Ethereum header.
@@ -129,14 +129,15 @@ func VerifyChainHeaderJSON(ctx context.Context, chainKey string, raw json.RawMes
 				}
 			}
 		}
-		if err := provenance.VerifyMainnetWithdrawals(&header, fields["withdrawals"]); err != nil {
+		withdrawals, err := provenance.ParseMainnetWithdrawals(&header, fields["withdrawals"])
+		if err != nil {
 			return out, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
 		}
 		if err := provenance.VerifyMainnetBlobGasHeader(&header); err != nil {
 			return out, err
 		}
-		out.ethBlobGasUsed = header.BlobGasUsed
 		out.ethFeeHeader = &header
+		out.ethWithdrawals = withdrawals
 	}
 	if chainKey == "evm:1" || chainKey == "evm:10" {
 		out.randomness = header.MixDigest.Hex()

@@ -1,5 +1,5 @@
 use super::{
-    check_execution_context, err, header_fork, json, quantity, quantity_u64, receipt_bytes, rpc,
+    check_execution_context, err, execution_header_layout, header_fork, json, quantity, quantity_u64, receipt_bytes, rpc,
     source_state, verify_execution_header, Api, Instant, Result, Value,
 };
 use crate::local_simulation::Failure;
@@ -54,7 +54,7 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
         return Err(err("EVM_NODE_SIMULATION_REORGED"));
     }
     let fork = &template.execution_environment.fork;
-    if execution.is_null() || header_fork(&execution) != fork
+    if execution.is_null() || header_fork(&execution) != execution_header_layout(fork)
         || template.execution_environment.atomic_v2_simulator_version().is_none()
     {
         return Err(unsupported());
@@ -100,13 +100,14 @@ async fn load(api: &Api, template: &FixtureState, block: &BlockRef) -> Result<Fi
         parent_beacon_block_root: Some(field("parentBeaconBlockRoot")?),
     };
     check_execution_context(&execution, &fixture)?;
+    source_state::verify_blob_transition(&fixture, &source, &execution)?;
     let slots = fixture
         .execution_environment
         .beacon_root_slots()
         .map_err(|_| unsupported())?
         .ok_or_else(unsupported)?;
     require_slots(&mut fixture, BEACON_ROOTS_ADDRESS, &slots)?;
-    if let Some(slot) = fixture.execution_environment.prague_history_slot().map_err(|_| unsupported())? {
+    if let Some(slot) = fixture.execution_environment.parent_hash_storage_slot().map_err(|_| unsupported())? {
         require_slots(&mut fixture, HISTORY_STORAGE_ADDRESS, &[slot])?;
     }
     fixture.block_hashes = ancestors(api, template, block, &source).await?;

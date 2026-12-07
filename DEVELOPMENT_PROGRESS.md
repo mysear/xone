@@ -8053,6 +8053,8 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- Ethereum 主网 Osaka、BPO1 和 BPO2 接入标准 V2 双向报价验证。Router 按后继块时间选择实际 blob 参数，按 EIP-7918 复核父子块的 excess blob gas。执行引擎使用 Osaka 的交易 Gas 上限、新指令和预编译规则。Go Parser 的主网完整块读取和离线取证同样校验 Osaka 的单笔交易 Gas 上限与完整区块 RLP 大小上限。报价策略更新为 `/128`。运行回归及真实节点对照待统一验收。 [配置说明](dex-router/README.md) · [全块大小规范](https://eips.ethereum.org/EIPS/eip-7934)
+
 - Ethereum 主网 Prague 历史区间接入标准 V2 ExactIn、ExactOut 的独立报价验证。有序执行和共享拆单绑定包含 `requestsHash` 的规范区块、Prague blob 参数和交易前系统写入。报价、默认模拟、构建和缓存复核使用同一执行分叉。配置中的 `prague_verified` 和 `prague_rpc_state` 分别控制验证与 RPC 状态刷新，报价策略更新为 `/127`。Osaka、BPO 和完整主网联验待后续完成。 [Router 配置](dex-router/README.md) · [Prague 执行规范](https://ethereum.github.io/execution-specs/src/ethereum/forks/prague/index.html)
 
 - Router 支持按链加载 EVM 仿真状态、允许的执行目标及原生币价格簿。ExactIn、ExactOut、独立仿真和构建按报价链选择配置。固定状态和 Cancun RPC 刷新按链启用，价格发布和重载按链操作。现有单链配置可继续使用。新增配置沿用原有执行规则和协议准入，报价策略更新为 `/126`。 [Router 配置说明](dex-router/README.md) · [仿真配置](dex-router/crates/config/src/lib.rs)

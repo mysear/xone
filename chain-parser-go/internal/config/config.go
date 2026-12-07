@@ -140,6 +140,8 @@ type EVMSimulationProfile struct {
 	CancunRPCState  bool                   `json:"cancun_rpc_state,omitempty"`
 	PragueVerified  bool                   `json:"prague_verified,omitempty"`
 	PragueRPCState  bool                   `json:"prague_rpc_state,omitempty"`
+	OsakaVerified   bool                   `json:"osaka_verified,omitempty"`
+	OsakaRPCState   bool                   `json:"osaka_rpc_state,omitempty"`
 	NativeValuation *NativeValuationConfig `json:"native_valuation,omitempty"`
 }
 
@@ -719,7 +721,7 @@ func (c Config) Validate(expected string) error {
 					break
 				}
 			}
-			if chain == nil || !strings.HasPrefix(key, "evm:") || !validEVMStateFile(profile.StateFile) || !validEVMTargets(profile.AllowedTargets) || (profile.CancunVerified && len(chain.RPCURLs) == 0) || (profile.CancunRPCState && !profile.CancunVerified) || (profile.PragueVerified && (key != "evm:1" || len(chain.RPCURLs) == 0)) || (profile.PragueRPCState && !profile.PragueVerified) {
+			if chain == nil || !strings.HasPrefix(key, "evm:") || !validEVMStateFile(profile.StateFile) || !validEVMTargets(profile.AllowedTargets) || (profile.CancunVerified && len(chain.RPCURLs) == 0) || (profile.CancunRPCState && !profile.CancunVerified) || ((profile.PragueVerified || profile.OsakaVerified) && (key != "evm:1" || len(chain.RPCURLs) == 0)) || (profile.PragueRPCState && !profile.PragueVerified) || (profile.OsakaRPCState && !profile.OsakaVerified) {
 				return invalid()
 			}
 			if valuation := profile.NativeValuation; valuation != nil {

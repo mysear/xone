@@ -187,6 +187,10 @@ pub struct EvmSimulationProfile {
     pub prague_verified: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prague_rpc_state: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub osaka_verified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub osaka_rpc_state: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_valuation: Option<xone_domain::native_valuation::NativeValuationConfig>,
 }
@@ -195,6 +199,7 @@ impl Simulation {
         match fork {
             "cancun" => self.evm_cancun_verified(chain),
             "prague" => self.evm_profiles.get(chain).is_some_and(|p| p.prague_verified),
+            "osaka" => self.evm_profiles.get(chain).is_some_and(|p| p.osaka_verified),
             _ => false,
         }
     }
@@ -203,6 +208,7 @@ impl Simulation {
         match fork {
             "cancun" => self.evm_cancun_rpc_state(chain),
             "prague" => self.evm_profiles.get(chain).is_some_and(|p| p.prague_verified && p.prague_rpc_state),
+            "osaka" => self.evm_profiles.get(chain).is_some_and(|p| p.osaka_verified && p.osaka_rpc_state),
             _ => false,
         }
     }
@@ -1391,8 +1397,10 @@ impl Config {
                     || !valid_evm_targets(&profile.allowed_targets)
                     || (profile.cancun_verified && chain.rpc_urls.is_empty())
                     || (profile.cancun_rpc_state && !profile.cancun_verified)
-                    || (profile.prague_verified && (key != "evm:1" || chain.rpc_urls.is_empty()))
+                    || ((profile.prague_verified || profile.osaka_verified)
+                        && (key != "evm:1" || chain.rpc_urls.is_empty()))
                     || (profile.prague_rpc_state && !profile.prague_verified)
+                    || (profile.osaka_rpc_state && !profile.osaka_verified)
                 {
                     return Err(fail());
                 }

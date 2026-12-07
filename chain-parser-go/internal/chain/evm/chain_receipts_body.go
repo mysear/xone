@@ -216,7 +216,7 @@ func (a *Adapter) readChainCommittedBlock(ctx context.Context, provider *rpc.Cli
 		return empty, errors.New("BLOCK_INTEGRITY_TRANSACTIONS_ROOT")
 	}
 	if a.Chain.Key == "evm:1" {
-		if err := provenance.VerifyMainnetRawBlobGas(headerProof.ethBlobGasUsed, encoded); err != nil {
+		if err := provenance.VerifyMainnetRawBody(ctx, headerProof.ethFeeHeader, encoded, headerProof.ethWithdrawals); err != nil {
 			return empty, err
 		}
 	}

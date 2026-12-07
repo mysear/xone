@@ -75,7 +75,8 @@ func decodeEthereumBlock(ctx context.Context, tag string, raw json.RawMessage, m
 	if strings.HasPrefix(tag, "0x") && tag != block.Number {
 		return block, errors.New("BLOCK_INTEGRITY_HEIGHT")
 	}
-	if err := provenance.VerifyMainnetWithdrawals(&header, body.Withdrawals); err != nil {
+	withdrawals, err := provenance.ParseMainnetWithdrawals(&header, body.Withdrawals)
+	if err != nil {
 		return block, fmt.Errorf("BLOCK_INTEGRITY_%w", err)
 	}
 	if err := provenance.VerifyMainnetBlobGasHeader(&header); err != nil {
@@ -137,6 +138,9 @@ func decodeEthereumBlock(ctx context.Context, tag string, raw json.RawMessage, m
 		return block, errors.New("BLOCK_INTEGRITY_TRANSACTIONS_ROOT")
 	}
 	if err := provenance.VerifyMainnetBlobGasUsed(header.BlobGasUsed, blobGasUsed); err != nil {
+		return block, err
+	}
+	if err := provenance.VerifyMainnetOsakaBody(&header, txs, withdrawals); err != nil {
 		return block, err
 	}
 	if err := ctx.Err(); err != nil {

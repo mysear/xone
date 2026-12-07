@@ -72,7 +72,17 @@ pub fn execute(
     limits: ExecutionLimits,
     control: ExecutionControl,
 ) -> Result<ExecutionOutput, ExecutionError> {
-    execute_mode(image, request, limits, control, false, None)
+    execute_mode(image, request, limits, control, false, ExecutionRules::Ethereum)
+}
+
+pub(crate) fn execute_osaka(
+    image: Arc<StateImage>,
+    request: TransactionRequest,
+    limits: ExecutionLimits,
+    control: ExecutionControl,
+    observation: bool,
+) -> Result<ExecutionOutput, ExecutionError> {
+    execute_mode(image, request, limits, control, observation, ExecutionRules::MainnetOsaka)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,7 +211,7 @@ pub fn execute_op_user(
         limits,
         control.clone(),
         false,
-        Some((&request.attributes_calldata, request.fork)),
+        ExecutionRules::Op(&request.attributes_calldata, request.fork),
     )?;
     let (costs, payer_cost) = super::op_fees::audit(
         &image,
@@ -239,7 +249,7 @@ pub(crate) fn observe(
     limits: ExecutionLimits,
     control: ExecutionControl,
 ) -> Result<ExecutionOutput, ExecutionError> {
-    execute_mode(image, request, limits, control, true, None)
+    execute_mode(image, request, limits, control, true, ExecutionRules::Ethereum)
 }
 
 /// Internal read-only probes use the selected OP VM rules without paying fees
@@ -263,16 +273,28 @@ pub(crate) fn observe_op(
             telemetry: Telemetry::default(),
         });
     }
-    execute_mode(image, request, limits, control, true, Some((&[], fork)))
+    execute_mode(image, request, limits, control, true, ExecutionRules::Op(&[], fork))
 }
+
+enum ExecutionRules<'a> {
+    Ethereum,
+    MainnetOsaka,
+    Op(&'a [u8], OpFork),
+}
+
 fn execute_mode(
     image: Arc<StateImage>,
     request: TransactionRequest,
     limits: ExecutionLimits,
     control: ExecutionControl,
     observation: bool,
-    op: Option<(&[u8], OpFork)>,
+    rules: ExecutionRules<'_>,
 ) -> Result<ExecutionOutput, ExecutionError> {
+    let osaka = matches!(rules, ExecutionRules::MainnetOsaka);
+    let op = match rules {
+        ExecutionRules::Op(attributes, fork) => Some((attributes, fork)),
+        _ => None,
+    };
     let optimism = op.is_some();
     let reject = |failure| ExecutionError {
         failure,
@@ -289,6 +311,17 @@ fn execute_mode(
             "OP fields on Ethereum execution path",
         )));
     }
+    let osaka_schedule = if osaka {
+        if request.chain_id != 1 || request.fork != SpecId::PRAGUE {
+            return Err(reject(ExecutionFailure::InvalidCancunContext("invalid Osaka execution rules")));
+        }
+        super::karst_execution::check_tx_gas_limit(request.tx.gas_limit, observation).map_err(reject)?;
+        let schedule = u64::try_from(request.block.timestamp).ok().and_then(super::osaka::BlobSchedule::at)
+            .ok_or_else(|| reject(ExecutionFailure::InvalidCancunContext("invalid Osaka timestamp")))?;
+        Some(schedule)
+    } else {
+        None
+    };
     if !optimism {
         match request.fork {
             SpecId::SHANGHAI => {}
@@ -302,7 +335,11 @@ fn execute_mode(
                             "missing excess blob gas",
                         ))
                     })?;
-                if blob_context(request.fork, blob.excess_blob_gas).as_ref() != Some(blob) {
+                let expected = match &osaka_schedule {
+                    Some(schedule) => schedule.context(blob.excess_blob_gas),
+                    None => blob_context(request.fork, blob.excess_blob_gas),
+                };
+                if expected.as_ref() != Some(blob) {
                     return Err(reject(ExecutionFailure::InvalidCancunContext(
                         "blob base fee mismatch",
                     )));
@@ -386,7 +423,7 @@ fn execute_mode(
     let karst = op.is_some_and(|(_, fork)| fork == OpFork::Karst);
     let mut evm = builder
         .append_handler_register_box(Box::new(move |handler| {
-            if karst {
+            if karst || osaka {
                 handler
                     .instruction_table
                     .insert(0x1e, super::karst_execution::clz);
@@ -397,6 +434,13 @@ fn execute_mode(
     if let Some((_, fork)) = op {
         evm.handler.pre_execution.load_precompiles =
             Arc::new(move || super::op_precompiles::load::<super::StrictDB, BudgetInspector>(fork));
+    } else if osaka {
+        let prague_precompiles = evm.handler.pre_execution.load_precompiles.clone();
+        evm.handler.pre_execution.load_precompiles = Arc::new(move || {
+            let mut table = prague_precompiles();
+            super::karst_precompiles::install_osaka(&mut table);
+            table
+        });
     }
     if op.is_some_and(|(_, fork)| matches!(fork, OpFork::Jovian | OpFork::Karst)) && !observation {
         evm.handler.validation.tx_against_state = Arc::new(|context| {
@@ -468,12 +512,17 @@ fn execute_mode(
 
 // EIP-4844 fake_exponential with checked intermediates for untrusted header inputs.
 pub(crate) fn blob_context(fork: SpecId, excess_blob_gas: u64) -> Option<BlobExcessGasAndPrice> {
-    let numerator = u128::from(excess_blob_gas);
-    let denominator = u128::from(match fork {
+    let fraction = match fork {
         SpecId::CANCUN => BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN,
         SpecId::PRAGUE => BLOB_BASE_FEE_UPDATE_FRACTION_ELECTRA,
         _ => return None,
-    });
+    };
+    blob_context_with_fraction(excess_blob_gas, fraction)
+}
+
+pub(super) fn blob_context_with_fraction(excess_blob_gas: u64, fraction: u64) -> Option<BlobExcessGasAndPrice> {
+    let numerator = u128::from(excess_blob_gas);
+    let denominator = u128::from(fraction);
     let mut term = u128::from(MIN_BLOB_GASPRICE) * denominator;
     let mut sum = 0u128;
     let mut index = 1;
