@@ -136,8 +136,13 @@ func (a *Adapter) historyCandidates(ctx context.Context, ref domain.BlockRef, re
 			s := cfg.Sources[source.index]
 			tx, txErr := canonicalIndex(log.TxIndex)
 			index, logErr := canonicalIndex(log.Index)
-			if txErr != nil || logErr != nil {
+			receiptTx, receiptErr := quantity(receipt.TxIndex)
+			if txErr != nil || logErr != nil || receiptErr != nil || receiptTx != tx {
 				return nil, errors.New("HISTORY_CATALOG_EVENT_POSITION")
+			}
+			if log.Removed || !strings.EqualFold(log.TxHash, receipt.TxHash) ||
+				!strings.EqualFold(log.BlockHash, ref.Hash) || !strings.EqualFold(receipt.BlockHash, ref.Hash) {
+				return nil, errors.New("HISTORY_CATALOG_RECEIPT_BINDING")
 			}
 			c, e := ingest.DecodeFactoryEvent(
 				ingest.FactoryBlock{Chain: ref.ChainKey, Anchor: ingest.Cursor{Height: ref.Number, Hash: ref.Hash}},
