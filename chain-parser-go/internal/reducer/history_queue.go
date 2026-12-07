@@ -737,6 +737,10 @@ func (q *HistoryQueue) Enqueue(ctx context.Context, gaps []domain.Gap) error {
 	if e := ctx.Err(); e != nil {
 		return e
 	}
+	// Register in height order so a later declaration can extend the
+	// preceding job before capacity is checked.
+	gaps = slices.Clone(gaps)
+	sort.SliceStable(gaps, func(i, j int) bool { return gaps[i].From < gaps[j].From })
 	q.store.mu.Lock()
 	defer q.store.mu.Unlock()
 	if q.store.reorg != nil {
