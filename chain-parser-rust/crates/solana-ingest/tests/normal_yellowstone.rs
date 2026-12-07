@@ -1775,6 +1775,69 @@ async fn full_wal_before_first_bank_preserves_raw_frames_and_reopens_ingestion()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_failover_replays_from_the_committed_bank_and_seals_both_sources() {
+    let mut primary = Harness::new().await;
+    let mut backup = Harness::new().await;
+    let mut source = backup.cfg.config.yellowstone["solana:localnet"].primary_source();
+    source.source_id = "backup-geyser".into();
+    let cfg = primary.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.failover_sources.push(source);
+    cfg.max_stream_slots = 2;
+    cfg.max_replay_records = 100;
+
+    let parser = Parser::new(primary.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = primary.connection().await;
+    primary.save_manifest(&primary.manifest(&first, 100));
+    primary.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.committed_cursor == 2).await;
+    drop(first);
+
+    let retry = primary.connection().await;
+    assert_eq!(retry.request.from_slot, Some(101));
+    assert!(!baseline(&url).await.status().is_success());
+    let heartbeats = tokio::spawn(async move {
+        while retry.send.send(Ok(bytes(9, &[8, 1]))).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    let next = backup.connection().await;
+    heartbeats.abort();
+    assert_eq!(next.request.from_slot, Some(101));
+    let status = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(status.source_id, "backup-geyser");
+    assert_eq!(status.source_switches, 1);
+    assert_eq!(status.last_error, "STREAM_BANK_PROGRESS_DEADLINE");
+    assert!(!baseline(&url).await.status().is_success());
+    let mut second = backup.manifest(&next, 101);
+    second.source_id = "backup-geyser".into();
+    backup.save_manifest(&second);
+    backup.send_block(&next, 101, true).await;
+
+    let restarted = backup.connection().await;
+    assert_eq!(restarted.request.from_slot, Some(102));
+    let archive = primary.directory.0.join("state/yellowstone/solana-localnet.archives");
+    let segment = std::fs::read_dir(archive).unwrap().next().unwrap().unwrap().path();
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(segment.join("OWNER_SEGMENT.json")).unwrap(),
+    )
+    .unwrap();
+    let checksum = manifest["checksum"].as_str().unwrap();
+    let report = xone_solana_ingest::verify_archived_segment(
+        &primary.cfg, "solana:localnet", &segment, checksum,
+    ).unwrap();
+    let banks = report["banks"].as_array().unwrap();
+    assert_eq!(banks.len(), 2);
+    assert_eq!(banks[0]["source_id"], "public-geyser");
+    assert_eq!(banks[1]["source_id"], "backup-geyser");
+    assert_eq!(banks[1]["blockhash"], blockhash(101));
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_owner_rotates_only_committed_segments_and_never_restores_archived_session_ready() {
     let mut h = Harness::new().await;
     let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();

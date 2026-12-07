@@ -8,13 +8,14 @@ use crate::{
     yellowstone::{Subscription, TransportConfig},
 };
 use serde::{Deserialize, Serialize};
-use xone_config::YellowstoneConfig;
+use xone_config::{YellowstoneConfig, YellowstoneSourceConfig};
 use xone_domain::SnapshotRef;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StreamStatus {
     pub phase: String,
     pub source_id: String,
+    pub source_switches: u64,
     pub session_id: String,
     pub wal_generation: u64,
     pub captured_cursor: u64,
@@ -61,19 +62,19 @@ impl SourceRegistration {
     fn open(
         parser: &Parser,
         target: &Chain,
-        cfg: &YellowstoneConfig,
+        source: &YellowstoneSourceConfig,
         catalog: (&AdmittedCatalog, &str),
         session: &str,
         from_slot: Option<u64>,
     ) -> Result<Self> {
-        let directory = parser.config.resolve(&cfg.manifest_directory);
+        let directory = parser.config.resolve(&source.manifest_directory);
         std::fs::create_dir_all(&directory).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
         let (catalog, identity) = catalog;
         let mut body = json!({
             "version": 1,
             "chain_key": target.key,
             "genesis_hash": target.genesis_hash,
-            "source_id": cfg.source_id,
+            "source_id": source.source_id,
             "session_id": session,
             "catalog_identity": identity,
             "catalog_revision": catalog.revision,
@@ -164,14 +165,18 @@ impl Parser {
         chain: &Chain,
         snapshot: &Snapshot,
     ) -> Result<()> {
-        if self.source.is_some() || !self.config.config.yellowstone.contains_key(&chain.key) {
+        if self.source.is_some() {
             return Ok(());
         }
+        let Some(cfg) = self.config.config.yellowstone.get(&chain.key) else {
+            return Ok(());
+        };
         let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
             .map_err(|_| err("STREAM_OWNER_EVIDENCE_REQUIRED"))?;
         let identity = self.stream_catalog_identity(chain)?;
         if evidence.version != 1
             || evidence.proto_commit != PROJECTION_SCHEMA_COMMIT
+            || !cfg.has_source(&evidence.source_id)
             || evidence.wal_cursor == 0
             || identity.as_deref() != Some(&evidence.catalog_identity)
         {
@@ -186,17 +191,22 @@ impl Parser {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
         let mut try_replay = false;
+        let primary = cfg.primary_source();
+        let sources: Vec<_> = std::iter::once(&primary).chain(&cfg.failover_sources).collect();
+        let mut source_index = 0;
+        let mut source_failures = 0;
         loop {
             if *stop.borrow() {
                 break;
             }
+            let source = sources[source_index];
             self.stream_update(&chain.key, |s| {
                 s.phase = "CONNECTING".into();
                 s.session_committed = false;
-                s.source_id = cfg.source_id.clone();
+                s.source_id = source.source_id.clone();
             });
             let result = self
-                .stream_connection(&chain, &cfg, &mut stop, try_replay)
+                .stream_connection(&chain, &cfg, source, &mut stop, try_replay)
                 .await;
             let was_live = self
                 .stream_status(&chain.key)
@@ -236,7 +246,9 @@ impl Parser {
             }
             // Preserve replay when rotation or a transient subscription failure
             // prevents the provider from establishing the stream.
-            try_replay = match result.as_ref().err().map(|error| error.0.as_str()) {
+            let previous_replay = try_replay || was_live;
+            let code = result.as_ref().err().map(|error| error.0.as_str());
+            try_replay = match code {
                 Some(
                     "STREAM_WAL_SEGMENT_ROTATED"
                     | "STREAM_FRAME_ONLY_SEGMENT_ROTATED"
@@ -245,10 +257,23 @@ impl Parser {
                     | "YELLOWSTONE_NOT_READY"
                     | "YELLOWSTONE_SUBSCRIBE_UNAVAILABLE"
                     | "YELLOWSTONE_SUBSCRIBE_DEADLINE",
-                ) => try_replay || was_live,
+                ) => previous_replay,
                 Some("STREAM_SCOPE_CHANGED" | "STREAM_ADMITTED_CATALOG_CHANGED") => false,
                 _ => was_live,
             };
+            if sources.len() > 1 && code.is_some_and(failover_eligible) {
+                source_failures = if was_live { 1 } else { source_failures + 1 };
+                if source_failures >= 2 {
+                    source_index = (source_index + 1) % sources.len();
+                    source_failures = 0;
+                    try_replay = previous_replay;
+                    self.stream_update(&chain.key, |s| {
+                        s.source_switches = s.source_switches.saturating_add(1);
+                    });
+                }
+            } else {
+                source_failures = 0;
+            }
             tokio::select! { _=stop.changed()=>{}, _=tokio::time::sleep(Duration::from_millis(cfg.reconnect_delay_ms))=>{} }
         }
         self.stream_update(&chain.key, |s| s.phase = "STOPPED".into());
@@ -257,6 +282,7 @@ impl Parser {
         &self,
         chain: &Chain,
         cfg: &YellowstoneConfig,
+        source: &YellowstoneSourceConfig,
         stop: &mut tokio::sync::watch::Receiver<bool>,
         try_replay: bool,
     ) -> Result<()> {
@@ -376,7 +402,7 @@ impl Parser {
             });
             if let Some(last) = last {
                 let proof = store.recover_committed_wal()?;
-                if proof.source_id == cfg.source_id
+                if cfg.has_source(&proof.source_id)
                     && proof.bank.slot == last.block.number_or_slot
                     && proof.blockhash == last.block.hash
                 {
@@ -413,18 +439,18 @@ impl Parser {
             let mut registration = None;
             let register = |effective_from_slot| {
                 registration = Some(SourceRegistration::open(
-                    self, &target, cfg, (&catalog, &identity), &session_id, effective_from_slot,
+                    self, &target, source, (&catalog, &identity), &session_id, effective_from_slot,
                 )?);
                 Ok(())
             };
-            let token = read_optional_token(self, cfg)?;
+            let token = read_optional_token(self, source)?;
             let transport = TransportConfig {
-                endpoint: cfg.endpoint.clone(),
-                source_id: cfg.source_id.clone(),
+                endpoint: source.endpoint.clone(),
+                source_id: source.source_id.clone(),
                 connect_timeout_ms: cfg.connect_timeout_ms,
                 idle_timeout_ms: cfg.idle_timeout_ms,
                 max_frame_bytes: cfg.max_frame_bytes,
-                allow_loopback_plaintext: cfg.allow_loopback_plaintext,
+                allow_loopback_plaintext: source.allow_loopback_plaintext,
             };
             let mut subscription = tokio::select! {
                 biased;
@@ -450,6 +476,9 @@ impl Parser {
             let mut replay_sufficient = false;
             let mut replay_parent = None;
             let mut finalized_block_deadline = None;
+            let bank_progress_window = (!cfg.failover_sources.is_empty())
+                .then(|| Duration::from_millis(cfg.idle_timeout_ms.max(cfg.connect_timeout_ms)));
+            let mut bank_progress_deadline = bank_progress_window.map(|window| tokio::time::Instant::now() + window);
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -460,17 +489,19 @@ impl Parser {
                 let record = {
                     let capture = subscription.capture_next(&writer);
                     tokio::pin!(capture);
+                    let deadline = stream_bank_deadline(finalized_block_deadline, bank_progress_deadline);
                     loop {
                         tokio::select! {
                             biased;
                             _ = stop.changed() => { return Ok(()); }
-                            _ = async {
-                                if let Some(deadline) = finalized_block_deadline {
-                                    tokio::time::sleep_until(deadline).await;
-                                } else {
-                                    std::future::pending::<()>().await;
-                                }
-                            } => return Err(err("STREAM_FINALIZED_BLOCK_DEADLINE")),
+                            reason = async {
+                                let (time, reason) = match deadline {
+                                    Some(deadline) => deadline,
+                                    None => std::future::pending().await,
+                                };
+                                tokio::time::sleep_until(time).await;
+                                reason
+                            } => return Err(err(reason)),
                             _ = refresh.tick() => native_request.refresh()?,
                             result = &mut capture => break result?,
                         }
@@ -518,7 +549,7 @@ impl Parser {
                             "{}-{}-{}.json",
                             record.frame.source.session_id, bank.slot, bank.bank_id
                         );
-                        let path = self.config.resolve(&cfg.manifest_directory).join(filename);
+                        let path = self.config.resolve(&source.manifest_directory).join(filename);
                         let replay_anchor = !published_in_session && from.is_some();
                         let (manifest_budget, manifest_timeout) = if replay_anchor {
                             (cfg.connect_timeout_ms, "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT")
@@ -527,10 +558,8 @@ impl Parser {
                         };
                         let manifest_deadline = tokio::time::Instant::now()
                             + Duration::from_millis(manifest_budget);
-                        let (proof_deadline, proof_timeout) = match finalized_block_deadline {
-                            Some(deadline) if deadline <= manifest_deadline => {
-                                (deadline, "STREAM_FINALIZED_BLOCK_DEADLINE")
-                            }
+                        let (proof_deadline, proof_timeout) = match stream_bank_deadline(finalized_block_deadline, bank_progress_deadline) {
+                            Some((deadline, reason)) if deadline <= manifest_deadline => (deadline, reason),
                             _ => (manifest_deadline, manifest_timeout),
                         };
                         let mut awaiting = false;
@@ -784,6 +813,7 @@ impl Parser {
                             .insert(chain.key.clone(), material);
                     }
                     published_in_session = true;
+                    bank_progress_deadline = bank_progress_window.map(|window| tokio::time::Instant::now() + window);
                     let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
                     let should_rotate = proofs.is_empty()
                         && crate::wal_segments::rotation_needed(
@@ -868,7 +898,10 @@ impl Parser {
             (store.protected_wal_sessions()?, store.active_manifest_refs()?)
         };
         let completed_refs = native_refs.clone();
-        let native_directory = self.config.resolve(&cfg.manifest_directory);
+        let native_directories = std::iter::once((&cfg.source_id, &cfg.manifest_directory))
+            .chain(cfg.failover_sources.iter().map(|source| (&source.source_id, &source.manifest_directory)))
+            .map(|(id, directory)| (id.clone(), self.config.resolve(directory)))
+            .collect();
         let archive_path = path.to_path_buf();
         let max_segments = cfg
             .archive_retention
@@ -892,7 +925,7 @@ impl Parser {
                     &protected,
                     max_segments,
                     max_bytes,
-                    &native_directory,
+                    &native_directories,
                     &native_refs,
                 )
             } else if native_refs.is_empty() {
@@ -919,6 +952,36 @@ impl Parser {
             .release_manifest_refs(&completed_refs)
     }
 }
+fn failover_eligible(code: &str) -> bool {
+    code.starts_with("YELLOWSTONE_")
+        || code.starts_with("BANK_")
+        || matches!(
+            code,
+            "NATIVE_SOURCE_REQUEST_IO"
+                | "STREAM_BANK_PROGRESS_DEADLINE"
+                | "STREAM_FINALIZED_BLOCK_DEADLINE"
+                | "STREAM_NATIVE_MANIFEST_TIMEOUT"
+                | "STREAM_REPLAY_NATIVE_MANIFEST_TIMEOUT"
+                | "STREAM_REPLAY_WINDOW_INSUFFICIENT"
+                | "STREAM_REPLAY_PARENT_UNPROVEN"
+                | "STREAM_FINALIZED_PARENT_CONFLICT"
+                | "STREAM_FINALIZED_BANK_REGRESSION"
+        )
+}
+
+fn stream_bank_deadline(
+    finalized: Option<tokio::time::Instant>,
+    progress: Option<tokio::time::Instant>,
+) -> Option<(tokio::time::Instant, &'static str)> {
+    [
+        finalized.map(|time| (time, "STREAM_FINALIZED_BLOCK_DEADLINE")),
+        progress.map(|time| (time, "STREAM_BANK_PROGRESS_DEADLINE")),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(time, _)| *time)
+}
+
 fn replay_extends(previous: Option<&SnapshotRef>, from: u64, parent: Option<&BankAnchor>) -> bool {
     previous.zip(parent).is_some_and(|(old, parent)| {
         old.block.number_or_slot.checked_add(1) == Some(from)
@@ -936,9 +999,9 @@ fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {
     }
     Ok(())
 }
-fn read_optional_token(parser: &Parser, cfg: &YellowstoneConfig) -> Result<Option<String>> {
+fn read_optional_token(parser: &Parser, source: &YellowstoneSourceConfig) -> Result<Option<String>> {
     use std::io::Read;
-    let Some(path) = &cfg.token_file else {
+    let Some(path) = &source.token_file else {
         return Ok(None);
     };
     let file = std::fs::File::open(parser.config.resolve(path))

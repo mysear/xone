@@ -479,6 +479,8 @@ pub struct ArchiveRetention {
 pub struct YellowstoneConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_retention: Option<ArchiveRetention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failover_sources: Vec<YellowstoneSourceConfig>,
     pub endpoint: String,
     pub source_id: String,
     pub proto_commit: String,
@@ -502,7 +504,35 @@ pub struct YellowstoneConfig {
     pub manifest_directory: String,
     pub catalog_file: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct YellowstoneSourceConfig {
+    pub endpoint: String,
+    pub source_id: String,
+    #[serde(default)]
+    pub token_file: Option<String>,
+    pub allow_loopback_plaintext: bool,
+    pub manifest_directory: String,
+}
 impl YellowstoneConfig {
+    pub fn primary_source(&self) -> YellowstoneSourceConfig {
+        YellowstoneSourceConfig {
+            endpoint: self.endpoint.clone(),
+            source_id: self.source_id.clone(),
+            token_file: self.token_file.clone(),
+            allow_loopback_plaintext: self.allow_loopback_plaintext,
+            manifest_directory: self.manifest_directory.clone(),
+        }
+    }
+
+    pub fn has_source(&self, source_id: &str) -> bool {
+        self.source_id == source_id
+            || self
+                .failover_sources
+                .iter()
+                .any(|source| source.source_id == source_id)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let fail = || err("YELLOWSTONE_CONFIG_CONSTRAINT");
         if self.archive_retention.as_ref().is_some_and(|a| {
@@ -512,18 +542,8 @@ impl YellowstoneConfig {
             return Err(fail());
         }
         if self.proto_commit != "10f0af69d150637d8e3eaaf83b179d640988dd3c"
-            || self.source_id.is_empty()
-            || self.source_id.len() > 128
-            || !self
-                .source_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || self.endpoint.contains('@')
-            || self.endpoint.contains('?')
-            || self.endpoint.contains('#')
-            || self.manifest_directory.is_empty()
+            || self.failover_sources.len() > 7
             || self.catalog_file.is_empty()
-            || self.token_file.as_ref().is_some_and(|p| p.is_empty())
             || [
                 self.connect_timeout_ms,
                 self.idle_timeout_ms,
@@ -542,6 +562,33 @@ impl YellowstoneConfig {
             || !(1..=1_000_000).contains(&self.max_stream_updates)
             || !(1..=32 * 1024 * 1024).contains(&self.max_manifest_bytes)
             || !(1..=100_000).contains(&self.max_catalog_pools)
+        {
+            return Err(fail());
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut endpoints = std::collections::BTreeSet::new();
+        let primary = self.primary_source();
+        for source in std::iter::once(&primary).chain(&self.failover_sources) {
+            if !ids.insert(&source.source_id) || !endpoints.insert(source.validate_endpoint()?) {
+                return Err(fail());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl YellowstoneSourceConfig {
+    fn validate_endpoint(&self) -> Result<(String, u16)> {
+        let fail = || err("YELLOWSTONE_CONFIG_CONSTRAINT");
+        if self.source_id.is_empty()
+            || self.source_id.len() > 128
+            || !self
+                .source_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || self.endpoint.contains(['@', '?', '#'])
+            || self.manifest_directory.is_empty()
+            || self.token_file.as_ref().is_some_and(String::is_empty)
         {
             return Err(fail());
         }
@@ -603,7 +650,21 @@ impl YellowstoneConfig {
         {
             return Err(fail());
         }
-        Ok(())
+        let name = if name.starts_with('[') {
+            name[1..name.len() - 1]
+                .parse::<std::net::Ipv6Addr>()
+                .map_err(|_| fail())?
+                .to_string()
+        } else {
+            name.trim_end_matches('.').to_ascii_lowercase()
+        };
+        if name.is_empty() {
+            return Err(fail());
+        }
+        let port = port.and_then(|p| p.parse().ok()).unwrap_or_else(|| {
+            if self.endpoint.starts_with("https://") { 443 } else { 80 }
+        });
+        Ok((name, port))
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

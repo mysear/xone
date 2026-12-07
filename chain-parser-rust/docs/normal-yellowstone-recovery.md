@@ -53,6 +53,23 @@ exporter with support for `from_slot` before enabling the updated Parser.
 The consumer independently checks dependency coverage, final fingerprints,
 source/session, parent ancestry, transaction assembly and finalized barrier.
 
+Each `yellowstone` chain can define up to seven `failover_sources` in preference
+order. Each entry supplies `source_id`, `endpoint`, `manifest_directory`,
+`allow_loopback_plaintext` and an optional `token_file`. Source IDs and network
+endpoints must be distinct. The exporters use the chain's same admitted catalog
+and read requests and write Bank manifests in the directory configured for their
+own source. A deployment still qualifies the actual provider fault domains.
+
+The parser retries a failing source once before advancing to the next one and
+keeps using a backup while it continues to publish verified Banks. With a
+backup configured, each subscription must commit a Bank within the larger of
+its connection and idle limits. Heartbeats leave that deadline unchanged.
+Every retry starts a new session. The parser checks the backup's native parent
+slot and blockhash against the last published Bank before using replay to close
+the gap. If replay cannot establish continuity, the parser can obtain a fresh
+finalized baseline and record the uncovered slots as a history gap. The stream
+status reports the current `source_id` and `source_switches`.
+
 ## Finalized HTTP account batching
 
 For a Solana chain configured with `confirmation_tag: "finalized"`, the
@@ -636,6 +653,10 @@ replayed Bank's anchors and manifest digest and counts raw frames outside
 assembled ranges, including the tail of an abandoned session. A Bank with
 missing evidence inside an assembled range fails verification. A change in
 captured scope requires an archive and configuration that describe that scope.
+One segment can contain validated Banks from different configured sources.
+Sealing resolves each manifest through the source recorded in the matching WAL
+session. Retain the source's manifest files until sealing finishes and keep
+those source IDs in the configuration used for offline replay.
 
 This command produces historical evidence without opening a transport,
 publishing state or granting online readiness.

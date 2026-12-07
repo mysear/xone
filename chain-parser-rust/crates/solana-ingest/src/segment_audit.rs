@@ -42,30 +42,11 @@ fn native_inventory(
     let mut names = BTreeSet::new();
     let mut indexed = BTreeMap::<_, BTreeMap<_, _>>::new();
     for reference in refs {
-        if Path::new(&reference.filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some(reference.filename.as_str())
-            || reference.bytes == 0
-            || !names.insert(reference.filename.clone())
-        {
+        if reference.bytes == 0 || !names.insert(reference.filename.clone()) {
             return Err(invalid());
         }
-        let (prefix, bank_id) = reference
-            .filename
-            .strip_suffix(".json")
-            .and_then(|name| name.rsplit_once('-'))
+        let (session, bank) = wal_segments::manifest_filename_key(&reference.filename)
             .ok_or_else(invalid)?;
-        let (session, slot) = prefix.rsplit_once('-').ok_or_else(invalid)?;
-        let bank = BankId {
-            slot: slot.parse().map_err(|_| invalid())?,
-            bank_id: bank_id.parse().map_err(|_| invalid())?,
-        };
-        if session.is_empty()
-            || reference.filename != format!("{session}-{}-{}.json", bank.slot, bank.bank_id)
-        {
-            return Err(invalid());
-        }
         indexed
             .entry(session.to_owned())
             .or_default()
@@ -434,7 +415,7 @@ impl Replay<'_> {
             return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
         }
         let source = &record.frame.source;
-        if source.source_id != self.cfg.source_id {
+        if !self.cfg.has_source(&source.source_id) {
             return Err(err("WAL_SEGMENT_OWNER_BINDING"));
         }
         let load_pool_ids = if reference.load_pool_ids.is_empty() {
@@ -769,7 +750,7 @@ fn replay_archived_segment(
     }
     let boundary = wal.read(commit.cursor.sequence)?;
     if commit.chain != chain.key
-        || commit.source_id != cfg.source_id
+        || !cfg.has_source(&commit.source_id)
         || commit.source_id != boundary.frame.source.source_id
         || commit.session_id != boundary.frame.source.session_id
         || commit.wal_generation != boundary.wal_generation

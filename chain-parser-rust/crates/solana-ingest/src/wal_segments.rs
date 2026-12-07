@@ -1,10 +1,10 @@
 //! Whole-segment retention for owner-committed captures and raw-only segments.
 //! The sole writer is closed before rename.
 use crate::owner_scope::CommittedWal;
-use crate::stream::{FrameWal, FrameWalLimits, WalCursor};
+use crate::stream::{BankId, FrameWal, FrameWalLimits, WalCursor};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -327,6 +327,20 @@ pub(crate) fn persist_catalog(
     size(&directory)
 }
 
+pub(crate) fn manifest_filename_key(filename: &str) -> Option<(&str, BankId)> {
+    if Path::new(filename).file_name()?.to_str()? != filename {
+        return None;
+    }
+    let (prefix, bank_id) = filename.strip_suffix(".json")?.rsplit_once('-')?;
+    let (session, slot) = prefix.rsplit_once('-')?;
+    let bank = BankId {
+        slot: slot.parse().ok()?,
+        bank_id: bank_id.parse().ok()?,
+    };
+    (!session.is_empty() && filename == format!("{session}-{}-{}.json", bank.slot, bank.bank_id))
+        .then_some((session, bank))
+}
+
 /// Caller supplies live references read from the SAME owner ledger after commit.
 /// Protected segments are never evicted to make a budget pass.
 pub(crate) fn rotate(
@@ -335,14 +349,14 @@ pub(crate) fn rotate(
     protected: &BTreeSet<String>,
     max_segments: usize,
     max_bytes: u64,
-    native_directory: &Path,
+    native_directories: &BTreeMap<String, PathBuf>,
     native_refs: &[crate::owner_scope::NativeManifestRef],
 ) -> Result<()> {
     if max_segments == 0 || max_bytes == 0 || proof.cursor.sequence == 0 {
         return Err(err("WAL_SEGMENT_BUDGET"));
     }
     // The capture worker has closed its writer before inventorying the archive.
-    let mut sessions = BTreeSet::new();
+    let mut sessions = BTreeMap::new();
     let uncommitted_end;
     {
         let wal = crate::stream::FrameWal::open_sealed(
@@ -372,7 +386,13 @@ pub(crate) fn rotate(
             None
         };
         for sequence in 1..=wal.len() {
-            sessions.insert(wal.read(sequence)?.frame.source.session_id);
+            let frame_source = wal.read(sequence)?.frame.source;
+            if sessions
+                .insert(frame_source.session_id, frame_source.source_id.clone())
+                .is_some_and(|id| id != frame_source.source_id)
+            {
+                return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+            }
         }
     }
     let native_archive = active.join("NATIVE_MANIFESTS");
@@ -381,18 +401,27 @@ pub(crate) fn rotate(
     let max_read_bytes =
         usize::try_from(max_bytes).map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?;
     for reference in native_refs {
-        if Path::new(&reference.filename)
-            .file_name()
-            .and_then(|s| s.to_str())
-            != Some(reference.filename.as_str())
-        {
-            return Err(err("WAL_NATIVE_MANIFEST_PATH"));
-        }
+        let (session, bank) = manifest_filename_key(&reference.filename)
+            .ok_or_else(|| err("WAL_NATIVE_MANIFEST_PATH"))?;
+        let source_id = sessions
+            .get(session)
+            .ok_or_else(|| err("WAL_SEGMENT_OWNER_BINDING"))?;
+        let native_directory = native_directories
+            .get(source_id)
+            .ok_or_else(|| err("WAL_SEGMENT_OWNER_BINDING"))?;
         let source = native_directory.join(&reference.filename);
         let manifest: crate::bank_manifest::BankManifest = crate::bank_manifest::read_bounded(
             &source,
             max_read_bytes,
         )?;
+        if &manifest.source_id != source_id
+            || manifest.session_id != session
+            || manifest.bank.slot != bank.slot
+            || manifest.bank.bank_id != bank.bank_id
+            || manifest.bank.blockhash != reference.blockhash
+        {
+            return Err(err("WAL_SEGMENT_OWNER_BINDING"));
+        }
         if xone_domain::hash(&manifest)? != reference.sha256 {
             return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
         }
@@ -432,7 +461,7 @@ pub(crate) fn rotate(
     let mut manifest = Manifest {
         version: 1,
         commit: serde_json::to_value(&proof).map_err(|_| err("WAL_SEGMENT_ENCODING"))?,
-        sessions,
+        sessions: sessions.into_keys().collect(),
         bytes,
         checksum: String::new(),
         native_refs: native_refs.to_vec(),
@@ -620,7 +649,7 @@ mod tests {
         let mut proof = seal(&active, "actual");
         proof.session_id = "wrong-session".into();
         assert!(
-            rotate(&active, proof, &BTreeSet::new(), 4, 1000000, &dir.0, &[]).is_err(),
+            rotate(&active, proof, &BTreeSet::new(), 4, 1000000, &BTreeMap::new(), &[]).is_err(),
             "a matching cursor digest cannot authorize a different source session"
         );
         assert!(active.exists());
@@ -636,13 +665,13 @@ mod tests {
             &BTreeSet::from(["first".into()]),
             1,
             1000000,
-            &dir.0,
+            &BTreeMap::new(),
             &[],
         )
         .unwrap();
         let second = seal(&active, "second");
         let protected = BTreeSet::from(["first".into(), "second".into()]);
-        assert!(rotate(&active, second.clone(), &protected, 1, 1000000, &dir.0, &[]).is_err());
+        assert!(rotate(&active, second.clone(), &protected, 1, 1000000, &BTreeMap::new(), &[]).is_err());
         assert!(active.exists());
         rotate(
             &active,
@@ -650,7 +679,7 @@ mod tests {
             &BTreeSet::from(["second".into()]),
             1,
             1000000,
-            &dir.0,
+            &BTreeMap::new(),
             &[],
         )
         .unwrap();
