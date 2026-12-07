@@ -3795,6 +3795,7 @@ impl HistoryRuntime {
             }
             backfill_boundary_height(&next.left, &mut page.left, &mut page.right, *produced)?;
         }
+        let mut page_height_spans = Vec::with_capacity(verified_pages.len());
         for ((head, verified_head), produced, mut restored) in verified_pages {
             if let Some(previous) = pages.last() {
                 if previous.receipt.manifest.to.checked_add(1) == Some(restored.receipt.manifest.from)
@@ -3834,9 +3835,13 @@ impl HistoryRuntime {
                     },
                 )?;
             }
+            let (left, _) = restored.left.successor.as_ref().expect("checked boundary");
+            let (right, _) = restored.right.successor.as_ref().expect("checked boundary");
+            page_height_spans.push((*left, *right, produced as u64));
             pages.push(restored);
         }
         let anchors = &anchors;
+        let page_height_spans = &page_height_spans;
         let remaining = Arc::new(AtomicUsize::new(self.limits.max_batch_bytes));
         self.try_sources(
             key,
@@ -3939,6 +3944,26 @@ impl HistoryRuntime {
                         .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?
                     {
                         heights.insert(current, height);
+                    }
+                }
+                // A page certifies an exact block count between its boundaries.
+                // Carry newly observed heights through adjacent pages before
+                // applying the looser bounds across uncovered slots.
+                let height_conflict = || err("HISTORY_RESTORE_CANONICAL_CONFLICT");
+                for &(left, right, produced) in page_height_spans.iter().rev() {
+                    if let Some(&end) = heights.get(&right) {
+                        let start = end.checked_sub(produced).ok_or_else(height_conflict)?;
+                        if heights.insert(left, start).is_some_and(|old| old != start) {
+                            return Err(height_conflict());
+                        }
+                    }
+                }
+                for &(left, right, produced) in page_height_spans {
+                    if let Some(&start) = heights.get(&left) {
+                        let end = start.checked_add(produced).ok_or_else(height_conflict)?;
+                        if heights.insert(right, end).is_some_and(|old| old != end) {
+                            return Err(height_conflict());
+                        }
                     }
                 }
                 let mut previous_slot = None;
