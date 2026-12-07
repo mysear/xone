@@ -55,7 +55,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	blocks := make([]domain.FactBlock, 0, coverage.WindowEnd-start+1)
 	var receiptGroups [][]Receipt
 	version := AvalancheSettlementSwapDecoder(a.Chain)
-	readVersion := withLiquidityDecoders(a.Chain, version) + domain.CLSwapStateDecoderSuffix
+	readVersion := withLiquidityDecoders(a.Chain, version) + domain.CLSwapStateDecoderSuffix + domain.CLInitializationDecoderSuffix
 	stateBlock := b
 	appendFacts := func(block RawBlock, receipts []Receipt) error {
 		ref, err := blockReference(a.Chain.Key, block)

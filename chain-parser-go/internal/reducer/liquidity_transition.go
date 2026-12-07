@@ -25,6 +25,11 @@ func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.
 		for _, swap := range block.Swaps {
 			swapped[swap.PoolID] = true
 		}
+		for _, event := range block.Liquidity {
+			if event.Initialization != nil {
+				swapped[event.PoolID] = true
+			}
+		}
 	}
 	before := make(map[string]*domain.V3State)
 	after := make(map[string]*domain.V3State)

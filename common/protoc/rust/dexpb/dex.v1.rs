@@ -714,6 +714,8 @@ pub struct LiquidityFact {
     pub amount_unit: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "20")]
     pub concentrated: ::core::option::Option<ConcentratedLiquidityChange>,
+    #[prost(message, optional, tag = "21")]
+    pub initialization: ::core::option::Option<ConcentratedSwapState>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FactBlock {

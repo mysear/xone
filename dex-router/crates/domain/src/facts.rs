@@ -120,6 +120,8 @@ pub struct ConcentratedLiquidityChange {
 #[serde(deny_unknown_fields)]
 pub struct LiquidityFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initialization: Option<ConcentratedSwapState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concentrated: Option<ConcentratedLiquidityChange>,
     pub event_id: String,
     pub tx_hash: String,
@@ -215,6 +217,7 @@ impl FactBatch {
 
     pub fn is_avalanche_settlement(&self) -> bool {
         let version = self.decoder_version.as_str();
+        let version = version.strip_suffix("+cl-initialize/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-swap-state/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);
         matches!(
@@ -230,6 +233,8 @@ impl FactBatch {
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
         let version = self.decoder_version.as_str();
+        let cl_init = version.strip_suffix("+cl-initialize/1");
+        let version = cl_init.unwrap_or(version);
         let cl_swap = version.strip_suffix("+cl-swap-state/1");
         let decoder = cl_swap.unwrap_or(version);
         let cl_decoder = decoder.strip_suffix("+cl-liquidity/1");
@@ -371,11 +376,15 @@ impl FactBatch {
                 let token_atoms = event.amount_unit == "token-atom";
                 let cl_event = cl_decoder.is_some() && token_atoms && event.concentrated.is_some();
                 let pair_event =
-                    pair_decoder.is_some() && token_atoms && event.concentrated.is_none();
+                    pair_decoder.is_some() && token_atoms && event.concentrated.is_none()
+                        && event.initialization.is_none();
+                let init_event = cl_init.is_some() && token_atoms && event.concentrated.is_none()
+                    && event.initialization.is_some();
                 let trident_event = liquidity_decoder.is_some()
                     && event.amount_unit == "bentobox-share"
                     && event.concentrated.is_none();
-                if (!pair_event && !trident_event && !cl_event)
+                if (!pair_event && !trident_event && !cl_event && !init_event)
+                    || event.initialization.is_some() != init_event
                     || event.event_id != id
                     || !seen.insert(&event.event_id)
                     || !indices.insert(event.log_index)
@@ -408,7 +417,7 @@ impl FactBatch {
                     || (pancake_v3 && pancake_v3_scope(pool))
                     || (slipstream && slipstream_scope(pool));
                 let supported = (pair_event && pair)
-                    || (cl_event && cl)
+                    || ((cl_event || init_event) && cl)
                     || (trident_event
                         && pool.protocol == crate::trident::PROFILE
                         && pool.trident_constant_product.is_some());
@@ -419,7 +428,18 @@ impl FactBatch {
                 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
-                if let Some(change) = &event.concentrated {
+                if let Some(state) = &event.initialization {
+                    if event.kind != "INITIALIZE"
+                        || !event.sender.is_empty()
+                        || !event.recipient.is_empty()
+                        || event.amount0 != Amount::zero()
+                        || event.amount1 != Amount::zero()
+                        || state.liquidity != Amount::zero()
+                    {
+                        return Err(err("FACT_CL_INITIALIZATION"));
+                    }
+                    state.validate()?;
+                } else if let Some(change) = &event.concentrated {
                     if !pool.concentrated_core().is_some_and(|core| {
                         core.tick_spacing > 0
                             && change.tick_lower % core.tick_spacing == 0
@@ -518,7 +538,7 @@ impl FactBatch {
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
-                if s.concentrated.is_some() != (cl_swap.is_some() && pool.concentrated_core().is_some()) {
+                if s.concentrated.is_some() != ((cl_swap.is_some() || cl_init.is_some()) && pool.concentrated_core().is_some()) {
                     return Err(err("FACT_CL_SWAP_STATE"));
                 }
                 if let Some(state) = &s.concentrated {
@@ -601,7 +621,7 @@ impl FactBatch {
                 return Err(err("FACT_REORG_ANCESTOR"));
             }
         }
-        if cl_swap.is_some() {
+        if cl_swap.is_some() || cl_init.is_some() {
             self.validate_concentrated_swap_snapshots(pools)?;
         }
         Ok(())
@@ -613,8 +633,21 @@ impl FactBatch {
         }).collect::<BTreeMap<_, _>>();
         let mut last = BTreeMap::new();
         for block in &self.blocks {
+            let mut initialized = BTreeMap::new();
+            for event in &block.liquidity {
+                if let Some(state) = &event.initialization {
+                    if last.contains_key(event.pool_id.as_str()) {
+                        return Err(err("FACT_CL_INITIALIZATION_ORDER"));
+                    }
+                    initialized.insert(event.pool_id.as_str(), event.log_index);
+                    last.insert(event.pool_id.as_str(), (state, block.block.number_or_slot, event.log_index, state.liquidity.0.clone()));
+                }
+            }
             // Later swaps in the same block supersede previous anchors.
             for swap in &block.swaps {
+                if initialized.get(swap.pool_id.as_str()).is_some_and(|index| swap.log_index <= *index) {
+                    return Err(err("FACT_CL_INITIALIZATION_ORDER"));
+                }
                 if let Some(state) = &swap.concentrated {
                     last.insert(swap.pool_id.as_str(), (state, block.block.number_or_slot, swap.log_index, state.liquidity.0.clone()));
                 }
@@ -626,6 +659,9 @@ impl FactBatch {
                 let Some(change) = &event.concentrated else {
                     continue;
                 };
+                if initialized.get(event.pool_id.as_str()).is_some_and(|index| event.log_index <= *index) {
+                    return Err(err("FACT_CL_INITIALIZATION_ORDER"));
+                }
                 if (*number == block.block.number_or_slot && event.log_index <= *index)
                     || !(change.tick_lower..change.tick_upper).contains(&state.tick)
                 {
@@ -759,6 +795,7 @@ impl FactBatch {
 impl LiquidityFact {
     fn to_proto(&self) -> Result<wire::LiquidityFact> {
         Ok(wire::LiquidityFact {
+            initialization: self.initialization.as_ref().map(ConcentratedSwapState::to_proto).transpose()?,
             concentrated: self
                 .concentrated
                 .as_ref()
@@ -793,6 +830,7 @@ impl LiquidityFact {
             return Err(err("FACT_TX_WIDTH"));
         }
         Ok(Self {
+            initialization: value.initialization.map(ConcentratedSwapState::from_proto).transpose()?,
             concentrated: value
                 .concentrated
                 .map(|change| {

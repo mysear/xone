@@ -16,11 +16,16 @@ pub(super) fn check(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Resul
     if positions().next().is_none() {
         return Ok(());
     }
-    let swapped = facts
+    let mut swapped = facts
         .blocks
         .iter()
         .flat_map(|block| block.swaps.iter().map(|event| event.pool_id.as_str()))
         .collect::<BTreeSet<_>>();
+    swapped.extend(facts.blocks.iter().flat_map(|block| {
+        block.liquidity.iter().filter_map(|event| {
+            event.initialization.as_ref().map(|_| event.pool_id.as_str())
+        })
+    }));
     let before = parent
         .iter()
         .filter_map(|pool| {

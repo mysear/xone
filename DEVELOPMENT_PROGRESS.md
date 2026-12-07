@@ -8053,6 +8053,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 历史恢复与可执行拆单开发（2026-12-07，P0-1/P0-2）
 
+- V3 类池的 Initialize 事件进入在线日志，记录初始化价格和 tick，并从零活跃流动性开始核对后续头寸变动。Go 写入端和 Rust 消费端均检查事件顺序及提交末端；旧日志仍可读取。 [初始化解码](chain-parser-go/internal/chain/evm/v3_liquidity.go) · [日志校验](dex-router/crates/domain/src/facts.rs)
+
+- ExactOut 独立池拆单按代币累计前缀中的中间余量。发现某个组合超出位宽后继续比较有效组合，并保留有序回退。选中组合的总输入、实际到账和中间余量都须通过完整复算。报价策略版本更新为 `/87`。 [拆单分配](dex-router/crates/optimizer/src/exact_out.rs)
+
 - EVM 在线日志通过 `+cl-swap-state/1` 保留 V3 类 Swap 后的价格、tick 与活跃流动性。Go 写入端和 Rust 消费端用最后一次 Swap 加上后续 Mint、Burn 对账提交末端；旧解码版本及历史事实保持原格式。 [在线解码](chain-parser-go/internal/chain/evm/facts.go) · [Rust 核对](dex-router/crates/domain/src/facts.rs)
 
 - ExactOut 独立池整数分配保留每个前缀的实际到账量，用于同输入量方案的比较。最终完整重放核对总输入和到账；若位宽使单个前缀不足以代表全部可行方案，则继续有序搜索。报价策略版本更新为 `/86`。 [独立池分配](dex-router/crates/optimizer/src/exact_out.rs)

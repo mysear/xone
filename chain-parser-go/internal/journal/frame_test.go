@@ -301,6 +301,34 @@ func TestConcentratedSwapStateBindsTipAfterLaterMint(t *testing.T) {
 	if err = u.ValidateFacts(); err == nil || err.Error() != "V3_ACTIVE_LIQUIDITY_MISMATCH" {
 		t.Fatal("unreplayed liquidity was accepted", err)
 	}
+
+	// An initialization-only anchor has zero liquidity. A subsequent mint
+	// with a reset log index must still contribute to the committed state.
+	init := domain.LiquidityFact{
+		EventID: swap.EventID, TxHash: swap.TxHash, LogIndex: swap.LogIndex,
+		PoolID: p.PoolID, Token0: p.Token0, Token1: p.Token1, Kind: "INITIALIZE",
+		AmountUnit: domain.TokenAtomAmountUnit, Amount0: "0", Amount1: "0",
+		Initialization: &domain.ConcentratedSwapState{SqrtPriceX96: p.V3.SqrtPriceX96, Liquidity: "0"},
+	}
+	u.NormalizedFacts.DecoderVersion = domain.AvalancheSettlementDecoder + domain.CLLiquidityDecoderSuffix + domain.CLInitializationDecoderSuffix
+	u.NormalizedFacts.Blocks[0].Swaps = nil
+	u.NormalizedFacts.Blocks[0].Liquidity = []domain.LiquidityFact{init}
+	p.V3.Liquidity = "5"
+	if err = u.ValidateFacts(); err != nil {
+		t.Fatal(err)
+	}
+	wire, err = factsToProto(u.NormalizedFacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.NormalizedFacts, err = factsFromProto(wire)
+	if err != nil || u.NormalizedFacts.Blocks[0].Liquidity[0].Initialization == nil || *u.NormalizedFacts.Blocks[0].Liquidity[0].Initialization != *init.Initialization {
+		t.Fatal("lost initialization on the wire", err)
+	}
+	p.V3.Liquidity = "0"
+	if err = u.ValidateFacts(); err == nil || err.Error() != "V3_ACTIVE_LIQUIDITY_MISMATCH" {
+		t.Fatal("missing liquidity after initialization was accepted", err)
+	}
 }
 
 func TestProtocNormalizedFactsGolden(t *testing.T) {

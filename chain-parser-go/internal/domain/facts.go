@@ -32,12 +32,14 @@ func IsAvalancheSettlementDecoder(version string) bool {
 }
 
 func SettlementDecoderBase(version string) string {
+	version = strings.TrimSuffix(version, CLInitializationDecoderSuffix)
 	version = strings.TrimSuffix(version, CLSwapStateDecoderSuffix)
 	version = strings.TrimSuffix(version, CLLiquidityDecoderSuffix)
 	return strings.TrimSuffix(version, PairLiquidityDecoderSuffix)
 }
 
 const CLSwapStateDecoderSuffix = "+cl-swap-state/1"
+const CLInitializationDecoderSuffix = "+cl-initialize/1"
 
 func NativeAvalancheLFJFactPool(pool Pool) bool {
 	return pool.ChainKey == "evm:43114" && pool.Protocol == LfjProtocol && pool.Lfj != nil
@@ -126,6 +128,16 @@ type ConcentratedSwapState struct {
 	Liquidity    Amount `json:"liquidity"`
 }
 
+func (s ConcentratedSwapState) Validate() error {
+	price, priceErr := ParseAmount(string(s.SqrtPriceX96))
+	liquidity, liquidityErr := ParseAmount(string(s.Liquidity))
+	if priceErr != nil || liquidityErr != nil || liquidity.Big().BitLen() > 128 ||
+		ValidateV3PriceTick(price.Big(), s.Tick) != nil {
+		return errors.New("FACT_CL_SWAP_STATE")
+	}
+	return nil
+}
+
 const BentoBoxShareAmountUnit = "bentobox-share"
 const TokenAtomAmountUnit = "token-atom"
 const PairLiquidityDecoderSuffix = "+pair-liquidity/1"
@@ -147,20 +159,21 @@ type FactBlock struct {
 }
 
 type LiquidityFact struct {
-	Concentrated *ConcentratedLiquidityChange `json:"concentrated,omitempty"`
-	EventID      string                       `json:"event_id"`
-	TxHash       string                       `json:"tx_hash"`
-	TxIndex      uint64                       `json:"tx_index"`
-	LogIndex     uint64                       `json:"log_index"`
-	PoolID       string                       `json:"pool_id"`
-	Token0       string                       `json:"token0"`
-	Token1       string                       `json:"token1"`
-	Kind         string                       `json:"kind"`
-	Sender       string                       `json:"sender,omitempty"`
-	Recipient    string                       `json:"recipient,omitempty"`
-	Amount0      Amount                       `json:"amount0"`
-	Amount1      Amount                       `json:"amount1"`
-	AmountUnit   string                       `json:"amount_unit"`
+	Initialization *ConcentratedSwapState       `json:"initialization,omitempty"`
+	Concentrated   *ConcentratedLiquidityChange `json:"concentrated,omitempty"`
+	EventID        string                       `json:"event_id"`
+	TxHash         string                       `json:"tx_hash"`
+	TxIndex        uint64                       `json:"tx_index"`
+	LogIndex       uint64                       `json:"log_index"`
+	PoolID         string                       `json:"pool_id"`
+	Token0         string                       `json:"token0"`
+	Token1         string                       `json:"token1"`
+	Kind           string                       `json:"kind"`
+	Sender         string                       `json:"sender,omitempty"`
+	Recipient      string                       `json:"recipient,omitempty"`
+	Amount0        Amount                       `json:"amount0"`
+	Amount1        Amount                       `json:"amount1"`
+	AmountUnit     string                       `json:"amount_unit"`
 }
 
 type ConcentratedLiquidityChange struct {
@@ -187,7 +200,8 @@ func validFactBlock(b BlockRef) bool {
 	return ValidateChain(b.ChainKey) == nil && strings.HasPrefix(b.ChainKey, "evm:") && rawEVMHash(b.Hash) && rawEVMHash(b.ParentHash) && b.TimestampMS > 0
 }
 func (f FactBatch) Validate(kind string, tip BlockRef) error {
-	decoder, clSwap := strings.CutSuffix(f.DecoderVersion, CLSwapStateDecoderSuffix)
+	decoder, clInit := strings.CutSuffix(f.DecoderVersion, CLInitializationDecoderSuffix)
+	decoder, clSwap := strings.CutSuffix(decoder, CLSwapStateDecoderSuffix)
 	decoder, clLiquidity := strings.CutSuffix(decoder, CLLiquidityDecoderSuffix)
 	decoder, pairLiquidity := strings.CutSuffix(decoder, PairLiquidityDecoderSuffix)
 	version, trident := SplitTridentSwapDecoder(decoder)
@@ -238,11 +252,11 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 				return errors.New("FACT_LFJ_BIN_ID")
 			}
 			if state := s.Concentrated; state != nil {
-				price, priceErr := ParseAmount(string(state.SqrtPriceX96))
-				liquidity, liquidityErr := ParseAmount(string(state.Liquidity))
-				if !clSwap || priceErr != nil || liquidityErr != nil || liquidity.Big().BitLen() > 128 ||
-					ValidateV3PriceTick(price.Big(), state.Tick) != nil {
+				if !clSwap {
 					return errors.New("FACT_CL_SWAP_STATE")
+				}
+				if err := state.Validate(); err != nil {
+					return err
 				}
 			}
 			if s.AmountUnit != "" && (s.AmountUnit != BentoBoxShareAmountUnit || !trident) {
@@ -265,7 +279,9 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			cl := clLiquidity && position != nil && event.AmountUnit == TokenAtomAmountUnit
 			pair := position == nil && pairLiquidity && event.AmountUnit == TokenAtomAmountUnit
 			tridentEvent := strings.HasSuffix(decoder, TridentLiquidityDecoderSuffix) && event.AmountUnit == BentoBoxShareAmountUnit
-			if (!pair && !tridentEvent && !cl) || position != nil && !cl || event.EventID != id ||
+			init := clInit && event.Initialization != nil && position == nil && event.AmountUnit == TokenAtomAmountUnit
+			if (!pair && !tridentEvent && !cl && !init) || position != nil && !cl ||
+				(event.Initialization != nil) != init || event.EventID != id ||
 				seen[id] || indices[event.LogIndex] || !rawEVMHash(event.TxHash) || event.Token0 >= event.Token1 {
 				return errors.New("FACT_LIQUIDITY_IDENTITY")
 			}
@@ -277,7 +293,15 @@ func (f FactBatch) Validate(kind string, tip BlockRef) error {
 			if j > 0 && (event.LogIndex <= b.Liquidity[j-1].LogIndex || event.TxIndex < b.Liquidity[j-1].TxIndex) {
 				return errors.New("FACT_EVENT_SEQUENCE")
 			}
-			if cl {
+			if init {
+				if event.Kind != "INITIALIZE" || event.Sender != "" || event.Recipient != "" ||
+					event.Amount0 != "0" || event.Amount1 != "0" || event.Initialization.Liquidity != "0" {
+					return errors.New("FACT_CL_INITIALIZATION")
+				}
+				if err := event.Initialization.Validate(); err != nil {
+					return err
+				}
+			} else if cl {
 				liquidity, err := ParseAmount(string(position.Liquidity))
 				validSender := event.Kind == "MINT" && ValidateEVMAddress(event.Sender) == nil ||
 					event.Kind == "BURN" && event.Sender == ""

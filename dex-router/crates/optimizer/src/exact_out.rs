@@ -517,7 +517,13 @@ impl Solver<'_, '_, '_> {
         struct Cell {
             input: BigUint,
             gross: BigUint,
+            surplus: BTreeMap<String, Amount>,
             previous: Option<(usize, usize, usize)>,
+        }
+        struct ShardQuote {
+            input: Amount,
+            gross: Amount,
+            surplus: BTreeMap<String, Amount>,
         }
         let base: BTreeMap<_, _> = self
             .pools
@@ -535,11 +541,13 @@ impl Solver<'_, '_, '_> {
         cells[0] = Some(Cell {
             input: BigUint::zero(),
             gross: BigUint::zero(),
+            surplus: BTreeMap::new(),
             previous: None,
         });
-        let mut quotes = BTreeMap::<(usize, BigUint), Option<(Amount, Amount)>>::new();
+        let mut quotes = BTreeMap::<(usize, BigUint), Option<ShardQuote>>::new();
         let mut best_mask: Option<usize> = None;
         let mut needs_ordered_replay = false;
+        let mut probe_traversal_stopped = false;
         let mut grid_evaluation_limit = false;
         let mut input_pruned = false;
         let (refinement, grid_traversal_exhausted) = super::with_grid_traversal_budget(|| {
@@ -564,6 +572,7 @@ impl Solver<'_, '_, '_> {
                         .check(self.best.is_some() || best_mask.is_some())?;
                     let current_input = current.input.clone();
                     let current_gross = current.gross.clone();
+                    let current_surplus = current.surplus.clone();
                     for (bit, &index) in indices.iter().enumerate() {
                         if mask & (1 << bit) != 0 {
                             continue;
@@ -585,7 +594,7 @@ impl Solver<'_, '_, '_> {
                             let quote = match quotes.entry((index, target.clone())) {
                                 Entry::Occupied(entry) => entry.into_mut(),
                                 Entry::Vacant(entry) => {
-                                    if needs_ordered_replay {
+                                    if probe_traversal_stopped {
                                         // Finish combinations from the cache
                                         // and leave further probes to ordered replay.
                                         continue;
@@ -603,24 +612,28 @@ impl Solver<'_, '_, '_> {
                                     let quote = match snapshot.quote(&path.edges, &target) {
                                         Ok(quote) => Some(quote),
                                         Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
-                                            needs_ordered_replay = true;
+                                            probe_traversal_stopped = true;
                                             continue;
                                         }
                                         Err(error) if error.0 == "BUDGET_EXHAUSTED" => return Err(error),
                                         Err(_) => None,
                                     };
                                     let quote = quote.filter(|quote| quote.amount_out >= target);
-                                    entry.insert(quote.map(|quote| (quote.amount_in, quote.amount_out)))
+                                    entry.insert(quote.map(|quote| ShardQuote {
+                                        input: quote.amount_in,
+                                        gross: quote.amount_out,
+                                        surplus: quote.intermediate_surplus,
+                                    }))
                                 }
                             };
-                            let Some((required, delivered)) = quote.as_ref() else {
+                            let Some(quote) = quote.as_ref() else {
                                 continue;
                             };
-                            let input = &current_input + &required.0;
+                            let input = &current_input + &quote.input.0;
                             if input.bits() > 256 {
                                 continue;
                             }
-                            let gross = &current_gross + &delivered.0;
+                            let gross = &current_gross + &quote.gross.0;
                             if gross.bits() > output_bits {
                                 needs_ordered_replay = true;
                                 continue;
@@ -631,6 +644,17 @@ impl Solver<'_, '_, '_> {
                                 } else {
                                     input_pruned = true;
                                 }
+                                continue;
+                            }
+                            let mut surplus = current_surplus.clone();
+                            if quote.surplus.iter().any(|(token, amount)| {
+                                let total = surplus.entry(token.clone()).or_insert_with(Amount::zero);
+                                total.0 += &amount.0;
+                                total.0.bits() > output_bits
+                            }) {
+                                // A different prefix of this subset could
+                                // have left less surplus of the same token.
+                                needs_ordered_replay = true;
                                 continue;
                             }
                             let next_mask = mask | (1 << bit);
@@ -657,6 +681,7 @@ impl Solver<'_, '_, '_> {
                             cells[position] = Some(Cell {
                                 input,
                                 gross,
+                                surplus,
                                 previous: Some((mask, used, index)),
                             });
                         }
@@ -715,7 +740,11 @@ impl Solver<'_, '_, '_> {
                 }
                 Err(error) => return Err(error),
             };
-            if allocation.required_input.0 != expected.input || allocation.gross_output().0 != expected.gross
+            let actual_surplus = allocation.intermediate_surplus()?;
+            if allocation.required_input.0 != expected.input
+                || allocation.gross_output().0 != expected.gross
+                || !actual_surplus.iter().map(|(token, amount)| (*token, amount))
+                    .eq(expected.surplus.iter().map(|(token, amount)| (token.as_str(), amount)))
             {
                 return Err(err("EXACT_OUT_GRID_REPLAY_MISMATCH"));
             }
@@ -727,6 +756,7 @@ impl Solver<'_, '_, '_> {
         }
         // Neither local cap precludes ordered allocation with remaining work.
         Ok(!needs_ordered_replay
+            && !probe_traversal_stopped
             && !needs_input_check
             && !grid_traversal_exhausted
             && !grid_evaluation_limit)

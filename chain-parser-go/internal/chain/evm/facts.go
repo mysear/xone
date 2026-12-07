@@ -338,7 +338,7 @@ func SwapJournalFacts(chain config.Chain, pools []domain.Pool, blocks []domain.F
 
 func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string {
 	base, trident := domain.SplitTridentSwapDecoder(version)
-	var pairLiquidity, clLiquidity, clSwap bool
+	var pairLiquidity, clLiquidity, clSwap, clInit bool
 	for _, block := range blocks {
 		for _, swap := range block.Swaps {
 			clSwap = clSwap || swap.Concentrated != nil
@@ -346,8 +346,9 @@ func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string 
 		for _, event := range block.Liquidity {
 			switch event.AmountUnit {
 			case domain.TokenAtomAmountUnit:
-				pairLiquidity = pairLiquidity || event.Concentrated == nil
+				pairLiquidity = pairLiquidity || (event.Concentrated == nil && event.Initialization == nil)
 				clLiquidity = clLiquidity || event.Concentrated != nil
+				clInit = clInit || event.Initialization != nil
 			case domain.BentoBoxShareAmountUnit:
 				if trident {
 					version = base + domain.TridentLiquidityDecoderSuffix
@@ -364,6 +365,9 @@ func projectLiquidityDecoders(version string, blocks []domain.FactBlock) string 
 	if clSwap {
 		version += domain.CLSwapStateDecoderSuffix
 	}
+	if clInit {
+		version += domain.CLInitializationDecoderSuffix
+	}
 	return version
 }
 
@@ -374,6 +378,7 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
+	version, clInit := strings.CutSuffix(version, domain.CLInitializationDecoderSuffix)
 	version, clSwap := strings.CutSuffix(version, domain.CLSwapStateDecoderSuffix)
 	version, clLiquidity := strings.CutSuffix(version, domain.CLLiquidityDecoderSuffix)
 	version, pairLiquidity := strings.CutSuffix(version, domain.PairLiquidityDecoderSuffix)
@@ -390,14 +395,14 @@ func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Rec
 		}
 		facts.Liquidity = append(facts.Liquidity, pairs...)
 	}
-	if err == nil && clLiquidity {
-		positions, decodeErr := decodeCLLiquidity(ctx, block, receipts, pools, version)
+	if err == nil && (clLiquidity || clInit) {
+		positions, decodeErr := decodeCLLiquidity(ctx, block, receipts, pools, version, clLiquidity, clInit)
 		if decodeErr != nil {
 			return facts, decodeErr
 		}
 		facts.Liquidity = append(facts.Liquidity, positions...)
 	}
-	if pairLiquidity || clLiquidity {
+	if pairLiquidity || clLiquidity || clInit {
 		sort.Slice(facts.Liquidity, func(i, j int) bool {
 			return facts.Liquidity[i].LogIndex < facts.Liquidity[j].LogIndex
 		})

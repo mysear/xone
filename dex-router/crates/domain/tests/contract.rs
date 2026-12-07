@@ -40,6 +40,7 @@ fn settlement_checks_last_pair_sync_against_committed_reserves() {
     snapshot.reference.block = tip.clone();
     let sync = |block: &BlockRef, amount0: Amount| facts::LiquidityFact {
         concentrated: None,
+        initialization: None,
         event_id: format!("{}/{}/0/0", block.chain_key, block.hash),
         tx_hash: format!("0x{}", "bb".repeat(32)),
         tx_index: 0,

@@ -235,6 +235,7 @@ message LiquidityFact {
  Amount amount0 = 11; Amount amount1 = 12; string amount_unit = 13;
  reserved 14 to 19;
  ConcentratedLiquidityChange concentrated = 20;
+ ConcentratedSwapState initialization = 21;
 }
 message FactBlock {
  BlockRef block = 1; repeated SwapFact swaps = 2; repeated LiquidityFact liquidity = 3;
