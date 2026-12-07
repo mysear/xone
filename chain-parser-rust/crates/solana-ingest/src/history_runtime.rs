@@ -3926,6 +3926,17 @@ impl HistoryRuntime {
                 if let Some(error) = unavailable {
                     return Err(error);
                 }
+                if anchors.len() > 1 {
+                    let closing = source.verify_restore_anchor(current, expected).await?;
+                    if closing.0 != opening.0 {
+                        return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
+                    }
+                    if let Some(height) = reconcile_block_height(opening.1, closing.1)
+                        .map_err(|_| err("HISTORY_RESTORE_CANONICAL_CONFLICT"))?
+                    {
+                        heights.insert(current, height);
+                    }
+                }
                 // Across gaps the exact produced count can be unknown, but
                 // each newer produced block advances height by at least one
                 // and by no more than the elapsed slots.
@@ -3943,13 +3954,6 @@ impl HistoryRuntime {
                         }
                     }
                     prior = Some((slot, height));
-                }
-                // Recheck the source after collecting historical observations.
-                // A changing response cannot certify a complete restore batch.
-                if anchors.len() > 1
-                    && source.verify_restore_anchor(current, expected).await? != opening
-                {
-                    return Err(err("HISTORY_RESTORE_CANONICAL_CONFLICT"));
                 }
                 Ok(())
             },
