@@ -433,6 +433,14 @@ Go EVM 与 Rust Solana 正常进程均用 PostgreSQL 和 mTLS Kafka 通过本地
 
 首批主网解析覆盖仍为 13/16。持续写入代码已具备复验一次获批生产接管从旧主到后续新主提交的能力。封版仍需生产发布与现场原始回执、独立故障域演练、八链共同窗口 SLO 和三个 Solana 主网组合的原生证据。
 
+### 解析阶段集中验收第四十一轮
+
+新增 Parser 故障域演练前后的放置点验。用 Kubernetes 只读资源核对已调度 Pod、Node、绑定的 PVC/PV 和 CSI 附加，再用 Linux 运行进程及挂载证据绑定容器身份、候选、监听和批准状态目录。同一轮还核对独立提供方的计算、物理可用区及存储故障域标识，复验接管后的新主仍在同一实例与卷上。结果单列 `parser_placement_verified`，实际故障执行和剩余容量由现场演练验收。 [放置取证与复验](integration/README.md#点验-parser-的节点与卷放置)
+
+57 项现场回归、6 项 Kubernetes 采集与字段投影回归和 3 项 Linux 挂载回归通过。正常 Linux Go Parser 通过真实监听及挂载点验，`/runtime/parser-state` 位于独立挂载的 ext4 测试卷，内核可见容器 ID，且 `evm-31337/LOCK` 出现在该目录下。Kubernetes 回归使用受控的 API 响应数据，覆盖多节点附加、卷错绑、Pod 改版、挂载遮蔽及字段泄露拒绝。 [Linux 实物点验](integration/artifacts/local/parser-round41.7wGztCuK/normal-go-storage-summary.json)
+
+主网解析覆盖仍为 13/16。还需现场提供获批 Kubernetes 与基础设施原始证据，实际分别执行并核对独立磁盘、节点和可用区故障，验证存活副本与 Kafka、PostgreSQL、RPC、归档的余量。三个 Solana 主网组合及八链同窗 SLO 仍按解析封版条件验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

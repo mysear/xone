@@ -440,6 +440,30 @@ python3.11 -B integration/tools/acceptance/parser_fault_receipt.py \
 
 复验给 `parser_field_release.py takeover` 加 `--process-fault APPROVAL SHA256`。批准文件包含 `version` 为 `1`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms` 和 `phases`。`phases` 的 `before`、`stopped`、`held` 和 `resumed` 各含原始文件 `path` 与 `sha256`。从独立可信渠道固定审批和回执摘要。工具核对整个过程属于同一获批旧实例及监听段，并用原始 STATUS 和独立链见证的采样时序校验接管。结果证明四次观察中的 Linux 线程状态及恢复后的读取拒绝。连续暂停证明、独立磁盘、节点与可用区故障及完整现场接管继续按各自证据验收。
 
+#### 点验 Parser 的节点与卷放置
+
+对 Kubernetes 的 CSI 文件系统卷，从明确指定的只读上下文采集已调度 Pod、Node、绑定的 PVC 与 PV，以及同一节点上已附加的 VolumeAttachment。采集两次并比较所选资源身份和版本。第一份快照放在现场采样前，包含旧主与备用实例；第二份放在现场采样后，只核对接管存活的新主。采集回执仅留存核验所需的部署字段。 [Kubernetes 卷文档](https://kubernetes.io/docs/concepts/storage/volumes/) · [Node API](https://kubernetes.io/docs/reference/kubernetes-api/core/node-v1/)
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_kubernetes_placement.py \
+  --context "$approved_context" --cluster-id "$approved_cluster_id" \
+  --instance old "$namespace" "$old_pod" "$container" "$state_mount" \
+  --instance new "$namespace" "$new_pod" "$container" "$state_mount" > /path/to/placement-before.json
+```
+
+第二份放置回执只传 `--instance new`。另由基础设施验收方读取可信提供方的节点、可用区、磁盘与附加关系，独立固定投影的摘要。投影为 `version: 1`、`scope: INDEPENDENT_PARSER_INFRASTRUCTURE`、`cluster_id`、`observation_unix_ns`、两个 `nodes` 和两个 `volumes`。每个节点给出 `provider_id`、`host_id`、`region`、`zone`、物理可用区标识 `zone_id`；每个卷给出 `csi_driver`、`volume_handle`、`disk_id`、`storage_domain`、当前接入的 `provider_id`、`region`、`zone` 和 `zone_id`。两个别名对应同一计算实例、磁盘、可用区或后端存储故障域时，独立性复验失败。
+
+使用同一候选清单和 Linux 运行时身份，在现场采样前对两侧各点验一次已获批的状态目录。采集器从目标进程根路径只读打开目录，核对实际挂载 ID、设备与可写状态。现场使用可看见容器 ID 的主机侧 PID 和 cgroup 视图，并将该 ID 映射到 Kubernetes 的容器状态。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
+  --manifest /path/to/manifest.json --manifest-sha256 "$approved_manifest_sha256" \
+  --role go-parser --pid "$parser_pid" --address "$parser_bind_address" --port "$parser_port" \
+  --state-path "$approved_state_path" > /path/to/parser-state-mount.json
+```
+
+为 `parser_field_release.py takeover` 附加 `--placement APPROVAL SHA256`。批准文件以 `version: 1` 固定 `manifest_sha256`、`capture_sha256`、`event_id`、`nonce`、`cluster_id`、`max_inventory_age_ms`、`observer_clock_uncertainty_ms` 和 `instances`，其中 `old` 与 `new` 各给出 `pod_uid`、`state_path`。`pre`、`survivor`、`infrastructure` 和 `mounts.old`、`mounts.new` 分别填相关回执的 `path` 和 `sha256`。集群身份与状态目录由部署验收方独立核对。放置结论覆盖开场时的旧主及从开场至结束留在同一运行实例的接管新主。实际 KV 文件对该卷的使用、获批磁盘或节点或可用区故障，以及 Kafka、PostgreSQL、RPC 和归档的剩余容量，仍须各自取证。
+
 本机可用两个正常 Rust Parser 和受控 finalized Bank 复验 mTLS 接管。测试使用独立状态目录及 TLS 服务端证书，暂停旧进程并在恢复后直接检查其状态和检查点读取。
 
 ```sh

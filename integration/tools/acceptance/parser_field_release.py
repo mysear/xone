@@ -10,6 +10,7 @@ from parser_build_manifest import read_build_manifest
 from parser_field_evidence import digest, fields, report_capture, require, uint
 from parser_field_fault import verify_process_fault
 from parser_field_journal import verify_committed_interval
+from parser_field_placement import verify_parser_placement
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
 from parser_field_takeover import RETURN_ROUTES, ROLES, read_policies, report_takeover
 from parser_field_writer import verify_writer_checkpoints
@@ -183,6 +184,11 @@ def verify_release(args):
             report['writer_journal_verified'] = True
             if report['fault_execution_verified']:
                 report['reason'] = 'PHYSICAL_FAULT_DOMAINS_REQUIRED'
+    if takeover and getattr(args, 'placement', None) is not None:
+        plan, pin = args.placement
+        result['placement'] = verify_parser_placement(plan, pin, capture, report, args.manifest_sha256,
+                                                      args.capture_sha256, sides, candidate, bindings, receipts)
+        report['parser_placement_verified'] = True
     return result
 
 
@@ -197,6 +203,8 @@ def main():
                           help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
     takeover.add_argument('--writer-journal-interval', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='reverify every committed Kafka unit between the bound checkpoints')
+    takeover.add_argument('--placement', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='bind Parser deployment and mounted volume placement to this takeover')
     for name in ROLES:
         takeover.add_argument(f'--{name}-policy', required=True, type=Path)
     for command in (sample, takeover):
@@ -210,7 +218,7 @@ def main():
     except (OSError, ValueError, RecursionError) as error:
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
-        prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_')
+        prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
