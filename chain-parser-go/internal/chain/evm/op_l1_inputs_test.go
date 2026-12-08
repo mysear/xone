@@ -58,7 +58,45 @@ func normalOPFixture(t *testing.T) *normalNativeFixture {
 	block, evidence := retainedOPRegolithEvidence(t)
 	full := retainedFullChainBlock(t, "optimism-regolith")
 	chain := config.Chain{Key: evidence.ChainKey, Genesis: evidence.GenesisHash, BlockIntegrity: ChainNativeCommitmentsV2, ReceiptsMode: "bulk-auto", NativeProof: &config.NativeProofConfig{MaxBytes: 16 << 20, MaxHeaders: 64, MaxWindowBlocks: 16, MaxTransactions: 4096, MaxLookahead: 32}}
-	return &normalNativeFixture{chain: chain, target: block, headers: map[string]json.RawMessage{block.Number: evidence.Block.Header}, full: map[string]json.RawMessage{block.Number: full}, receipts: map[string][]Receipt{block.Hash: evidence.Block.Receipts}, observed: block.Number}
+	fixture := &normalNativeFixture{chain: chain, target: block, headers: map[string]json.RawMessage{block.Number: evidence.Block.Header}, full: map[string]json.RawMessage{block.Number: full}, receipts: map[string][]Receipt{block.Hash: evidence.Block.Receipts}, observed: block.Number}
+	addRegolithTestParent(t, fixture)
+	return fixture
+}
+
+func addRegolithTestParent(t *testing.T, fixture *normalNativeFixture) {
+	t.Helper()
+	var witnesses []struct {
+		Source  string
+		Request struct {
+			Method string
+			Params []json.RawMessage
+		}
+		Response struct{ Result json.RawMessage }
+	}
+	raw := readChainReceiptArtifact(t, "optimism-regolith", "parent-paired.json")
+	if err := json.Unmarshal(raw, &witnesses); err != nil || len(witnesses) != 2 || witnesses[0].Source == witnesses[1].Source {
+		t.Fatal("expected two independent OP parent witnesses", err)
+	}
+	childNumber, err := canonicalIndex(fixture.target.Number)
+	if err != nil || childNumber == 0 {
+		t.Fatal("invalid OP child height", err)
+	}
+	for _, witness := range witnesses {
+		var hash string
+		if witness.Request.Method != "eth_getBlockByHash" || len(witness.Request.Params) != 2 ||
+			json.Unmarshal(witness.Request.Params[0], &hash) != nil || hash != fixture.target.ParentHash || string(witness.Request.Params[1]) != "false" {
+			t.Fatal("parent witness request does not pin the OP child parent")
+		}
+		parent, err := VerifyChainHeaderJSON(t.Context(), fixture.chain.Key, witness.Response.Result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		number, err := canonicalIndex(parent.Block.Number)
+		if err != nil || number != childNumber-1 || parent.Block.Hash != hash {
+			t.Fatal("parent witness returned a different OP anchor", number, parent.Block.Hash, err)
+		}
+		fixture.headers[parent.Block.Number] = witness.Response.Result
+	}
 }
 
 func TestOPRegolithNormalSourceAndHistoryReplayBindPublicSignedBody(t *testing.T) {

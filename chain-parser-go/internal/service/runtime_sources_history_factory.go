@@ -122,6 +122,9 @@ func historicalFactoryClient(history config.History, chain config.Chain, timeout
 	if !configured {
 		return nil, nil
 	}
+	if len(history.EVMRPCURLs[chain.Key]) > config.MaxEVMHistoryRPCSources {
+		return nil, ingest.ErrFactorySource
+	}
 	var sources []string
 	hosts := make(map[string]bool)
 	for _, endpoint := range history.EVMRPCURLs[chain.Key] {
@@ -141,7 +144,7 @@ func historicalFactoryClient(history config.History, chain config.Chain, timeout
 	if len(sources) < 2 {
 		return nil, nil
 	}
-	chain.RPCURLs = sources[:2]
+	chain.RPCURLs = sources
 	return newChainRPC(chain, timeout, maxBytes)
 }
 
@@ -415,17 +418,8 @@ func (r *CatalogRuntime) sealHistoricalFactory(ctx context.Context, proof *facto
 	if r.options.HistoryClient == nil || proof.NativeEvidence == nil || proof.Historical != nil || epoch == 0 {
 		return ingest.ErrFactorySource
 	}
-	configured, witnesses := r.options.HistoryClient.ProviderClients()
-	if configured != 2 || len(witnesses) != 2 {
-		return ingest.ErrFactorySource
-	}
 	chain := r.options.Chain
 	chain.Pools = nil
-	for _, endpoint := range witnesses {
-		if err := endpoint.VerifyEVM(ctx, chain.Key, chain.Genesis); err != nil {
-			return err
-		}
-	}
 	limits, err := evm.NativeRuntimeLimits(chain)
 	if err != nil {
 		return err
@@ -437,20 +431,11 @@ func (r *CatalogRuntime) sealHistoricalFactory(ctx context.Context, proof *facto
 	if err := coverage.RequireWholeBlockEvents(); err != nil {
 		return err
 	}
-	proof.Receipts = coverage.CanonicalReceipts
-	adapter := &evm.Adapter{Chain: chain, Client: r.options.HistoryClient}
-	if err := adapter.VerifyNativeReceiptWitnesses(ctx, coverage, chain.ReceiptsMode, limits); err != nil {
-		return err
-	}
-	seal := &historicalFactorySeal{Epoch: epoch, Codes: make(map[string]string)}
-	for i, endpoint := range witnesses {
-		seal.Sources[i] = endpoint.Providers()[0].ID
-	}
-	anchor := map[string]any{"blockHash": proof.Header.Hash, "requireCanonical": true}
 	height, err := strconv.ParseUint(proof.Header.Number, 0, 64)
 	if err != nil {
 		return err
 	}
+	var factories []config.FactoryDeployment
 	for _, entry := range r.options.Config.Sources {
 		if entry.Version != historicalFactoryVersion || height < entry.Since || (entry.Until != 0 && height > entry.Until) {
 			continue
@@ -464,26 +449,37 @@ func (r *CatalogRuntime) sealHistoricalFactory(ctx context.Context, proof *facto
 				}
 			}
 		}
-		if !created {
-			continue
+		if created {
+			factories = append(factories, entry)
 		}
-		for _, endpoint := range witnesses {
-			var code string
+	}
+	if len(factories) == 0 {
+		return ingest.ErrFactoryEvent
+	}
+	seal := &historicalFactorySeal{Epoch: epoch}
+	adapter := &evm.Adapter{Chain: chain, Client: r.options.HistoryClient}
+	seal.Sources, err = adapter.VerifyNativeFactoryWitnesses(ctx, coverage, chain.ReceiptsMode, limits, func(readCode func(string) (string, error)) error {
+		codes := make(map[string]string, len(factories))
+		for _, entry := range factories {
 			address := strings.ToLower(entry.Address)
-			if err := endpoint.Call(ctx, "eth_getCode", []any{address, anchor}, &code); err != nil {
+			code, err := readCode(address)
+			if err != nil {
 				return err
 			}
 			if err := catalogCheckCode(code, entry.FactoryCodeSHA256); err != nil {
 				return err
 			}
-			seal.Codes[address] = code
+			codes[address] = strings.ToLower(code)
 		}
+		seal.Codes = codes
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	if len(seal.Codes) == 0 {
-		return ingest.ErrFactoryEvent
-	}
+	proof.Receipts = coverage.CanonicalReceipts
 	proof.Historical = seal
-	return ctx.Err()
+	return nil
 }
 
 func (r *CatalogRuntime) verifyHistoricalFactoryBlock(ctx context.Context, proof factoryHTTPProof) error {
@@ -560,27 +556,15 @@ func (r *CatalogRuntime) recheckHistoricalFactoryHeader(ctx context.Context, tar
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	configured, witnesses := r.options.HistoryClient.ProviderClients()
-	if configured != 2 || len(witnesses) != 2 {
-		return ingest.ErrFactorySource
+	chain := r.options.Chain
+	limits, err := evm.NativeRuntimeLimits(chain)
+	if err != nil {
+		return err
 	}
-	for _, endpoint := range witnesses {
-		if err := endpoint.VerifyEVM(ctx, r.options.Chain.Key, r.options.Chain.Genesis); err != nil {
-			return err
-		}
-		var raw json.RawMessage
-		if err := endpoint.Call(ctx, "eth_getBlockByNumber", []any{target.Number, false}, &raw); err != nil {
-			return err
-		}
-		header, err := evm.VerifyChainHeaderJSON(ctx, r.options.Chain.Key, raw)
-		if err != nil {
-			return err
-		}
-		if err := verifyFactoryCanonicalHeader(target, header.Block); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
+	adapter := &evm.Adapter{Chain: chain, Client: r.options.HistoryClient}
+	return adapter.VerifyNativeHistoricalHeaderWitnesses(ctx, target.Number, limits, func(observed evm.RawBlock) error {
+		return verifyFactoryCanonicalHeader(target, observed)
+	})
 }
 
 // Called by the normal chain actor after draining its own discovery cursor.

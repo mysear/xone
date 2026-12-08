@@ -11,6 +11,8 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
+var errHeadProviderDisagreement = errors.New("HEAD_PROVIDER_DISAGREEMENT")
+
 func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvider string, original domain.BlockRef) (RawBlock, error) {
 	_, providers := a.Client.ProviderClients()
 	backups := providers[:0]
@@ -23,6 +25,7 @@ func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvide
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	anchors := []domain.BlockRef{original}
+	rejection := bootstrap.ErrBaselineTooOld
 	for i, provider := range backups {
 		if err := ctx.Err(); err != nil {
 			return RawBlock{}, err
@@ -45,6 +48,14 @@ func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvide
 			}
 			continue
 		}
+		if errors.Is(err, errHeadProviderDisagreement) || errors.Is(err, bootstrap.ErrBaselineFuture) {
+			// Keep an observed canonical conflict ahead of a clock rejection.
+			// Either diagnosis is stronger than the originally stale head.
+			if !errors.Is(rejection, errHeadProviderDisagreement) {
+				rejection = err
+			}
+			continue
+		}
 		if err == nil {
 			err = attemptErr
 		}
@@ -58,7 +69,7 @@ func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvide
 			return RawBlock{}, err
 		}
 	}
-	return RawBlock{}, bootstrap.ErrBaselineTooOld
+	return RawBlock{}, rejection
 }
 
 func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []domain.BlockRef) (RawBlock, domain.BlockRef, error) {
@@ -92,7 +103,7 @@ func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []doma
 		if ref.Number > anchor.Number &&
 			(ref.TimestampMS < anchor.TimestampMS ||
 				(ref.Number-anchor.Number == 1 && !rpc.SameEVMHash(ref.ParentHash, anchor.Hash))) {
-			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
+			return RawBlock{}, domain.BlockRef{}, errHeadProviderDisagreement
 		}
 		confirmed := ref
 		if ref.Number > anchor.Number {
@@ -103,7 +114,7 @@ func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []doma
 			}
 		}
 		if !same(confirmed, anchor) {
-			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
+			return RawBlock{}, domain.BlockRef{}, errHeadProviderDisagreement
 		}
 	}
 	if readAncestors {
@@ -114,7 +125,7 @@ func (a *Adapter) probePlainHead(ctx context.Context, tag string, anchors []doma
 			return RawBlock{}, domain.BlockRef{}, err
 		}
 		if !same(confirmed, ref) {
-			return RawBlock{}, domain.BlockRef{}, errors.New("HEAD_PROVIDER_DISAGREEMENT")
+			return RawBlock{}, domain.BlockRef{}, errHeadProviderDisagreement
 		}
 	}
 	if freshnessErr != nil {

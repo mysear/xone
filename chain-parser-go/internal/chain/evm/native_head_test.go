@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -23,9 +24,30 @@ import (
 // numerical body witnesses and the closing anchor after a moving-tag selection.
 func addHeadTestBlock(t *testing.T, f *normalNativeFixture, number int64, parent common.Hash, stamp int64) (string, common.Hash) {
 	t.Helper()
+	if number > 1 && parent == common.HexToHash(f.chain.Genesis) {
+		// Competing heads share one verified parent for the pinned fee read.
+		_, parent = addHeadTestHeader(t, f, number-1, parent, int64(*params.MainnetChainConfig.PragueTime))
+	}
+	return addHeadTestHeader(t, f, number, parent, stamp)
+}
+
+func addHeadTestHeader(t *testing.T, f *normalNativeFixture, number int64, parent common.Hash, stamp int64) (string, common.Hash) {
+	t.Helper()
 	h := &types.Header{Number: big.NewInt(number), ParentHash: parent, UncleHash: types.EmptyUncleHash, Root: types.EmptyRootHash,
 		TxHash: types.EmptyTxsHash, ReceiptHash: types.EmptyReceiptsHash, Difficulty: big.NewInt(0), GasLimit: 30000000,
 		Time: uint64(stamp), BaseFee: big.NewInt(1), Extra: []byte{}}
+	mainnet := params.MainnetChainConfig
+	if mainnet.IsShanghai(h.Number, h.Time) {
+		h.WithdrawalsHash = &types.EmptyWithdrawalsHash
+	}
+	if mainnet.IsCancun(h.Number, h.Time) {
+		var blobGasUsed, excessBlobGas uint64
+		var beaconRoot common.Hash
+		h.BlobGasUsed, h.ExcessBlobGas, h.ParentBeaconRoot = &blobGasUsed, &excessBlobGas, &beaconRoot
+	}
+	if mainnet.IsPrague(h.Number, h.Time) {
+		h.RequestsHash = &types.EmptyRequestsHash
+	}
 	raw, err := json.Marshal(h)
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +57,9 @@ func addHeadTestBlock(t *testing.T, f *normalNativeFixture, number int64, parent
 		t.Fatal(err)
 	}
 	fields["transactions"] = json.RawMessage("[]")
+	if h.WithdrawalsHash != nil {
+		fields["withdrawals"] = json.RawMessage("[]")
+	}
 	raw, err = json.Marshal(fields)
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +67,19 @@ func addHeadTestBlock(t *testing.T, f *normalNativeFixture, number int64, parent
 	key := "0x" + h.Number.Text(16)
 	f.headers[key], f.full[key], f.receipts[h.Hash().Hex()] = raw, raw, []Receipt{}
 	return key, h.Hash()
+}
+
+func headTestReference(t *testing.T, fixture *normalNativeFixture, tag string) domain.BlockRef {
+	t.Helper()
+	var block RawBlock
+	if err := json.Unmarshal(fixture.headers[tag], &block); err != nil {
+		t.Fatal(err)
+	}
+	reference, err := blockReference(fixture.chain.Key, block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reference
 }
 
 func newNativeHeadEndpoint() *normalNativeFixture {
@@ -68,8 +106,7 @@ func TestNativeTailHeaderByHashRequiresTheRequestedVerifiedHeader(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := domain.BlockRef{ChainKey: fixture.chain.Key, Number: 25000001, Hash: hash.Hex(),
-		ParentHash: parent.Hex(), TimestampMS: uint64(stamp * 1000)}
+	want := headTestReference(t, fixture, tag)
 	for _, test := range []struct {
 		name   string
 		header json.RawMessage
@@ -126,9 +163,8 @@ func TestPinnedTailReadSkipsAnotherBranchAndRequiresTwoReceiptWitnesses(t *testi
 			var witnesses []*normalNativeFixture
 			for range tc.matches {
 				peer := newNativeHeadEndpoint()
-				_, hash := addHeadTestBlock(t, peer, 25000001, parent, stamp)
-				expected = domain.BlockRef{ChainKey: peer.chain.Key, Number: 25000001,
-					Hash: hash.Hex(), ParentHash: parent.Hex(), TimestampMS: uint64(stamp * 1000)}
+				peerTag, _ := addHeadTestBlock(t, peer, 25000001, parent, stamp)
+				expected = headTestReference(t, peer, peerTag)
 				urls = append(urls, peer.serve(t).URL)
 				witnesses = append(witnesses, peer)
 			}
@@ -137,12 +173,7 @@ func TestPinnedTailReadSkipsAnotherBranchAndRequiresTwoReceiptWitnesses(t *testi
 			if ref, err := reader.Header(t.Context(), tag); err != nil || ref.Hash != wrongHash.Hex() {
 				t.Fatalf("unqualified read did not observe initial branch: %+v, %v", ref, err)
 			}
-			ctx := WithBlockReferenceCheck(t.Context(), func(ref domain.BlockRef) error {
-				if ref != expected {
-					return ErrPinnedBlockMismatch
-				}
-				return nil
-			})
+			ctx := WithPinnedBlockReference(t.Context(), expected)
 			if ref, err := reader.Header(ctx, tag); err != nil || ref != expected {
 				t.Fatalf("pinned ancestor: %+v, %v", ref, err)
 			}
@@ -173,10 +204,9 @@ func TestCommittedReceiptRecoveryPinsTheJournalBlockBeforeProviderSelection(t *t
 	parent := common.HexToHash(first.chain.Genesis)
 	stamp := time.Now().Unix() - 2
 	addHeadTestBlock(t, wrong, 25000001, parent, stamp-1)
-	_, hash := addHeadTestBlock(t, first, 25000001, parent, stamp)
+	tag, _ := addHeadTestBlock(t, first, 25000001, parent, stamp)
 	addHeadTestBlock(t, second, 25000001, parent, stamp)
-	expected := domain.BlockRef{ChainKey: first.chain.Key, Number: 25000001, Hash: hash.Hex(),
-		ParentHash: parent.Hex(), TimestampMS: uint64(stamp * 1000)}
+	expected := headTestReference(t, first, tag)
 	adapter := &Adapter{
 		Client: rpc.New([]string{wrong.serve(t).URL, first.serve(t).URL, second.serve(t).URL}, 5*time.Second, 16<<20),
 		Chain:  first.chain,

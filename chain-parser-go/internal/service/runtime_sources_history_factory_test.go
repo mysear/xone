@@ -1,9 +1,15 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +19,7 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/reducer"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 func TestHistoricalFactoryUsesItsOwnerArchiveWithoutRawMaintenance(t *testing.T) {
@@ -71,6 +78,7 @@ func TestHistoricalFactoryRequiresDistinctHistorySources(t *testing.T) {
 	}{
 		{"same host", []string{"https://archive.example/a", "https://archive.example./b"}, false},
 		{"distinct hosts", []string{"https://archive-a.example/rpc", "https://archive-b.example/rpc"}, true},
+		{"three hosts", []string{"https://archive-a.example/rpc", "https://archive-b.example/rpc", "https://archive-c.example/rpc"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			history := config.History{Enabled: true, MaxShare: .15, EVMRPCURLs: map[string][]string{chain.Key: tc.urls}}
@@ -83,6 +91,153 @@ func TestHistoricalFactoryRequiresDistinctHistorySources(t *testing.T) {
 				if count, _ := client.ProviderClients(); count != len(tc.urls) {
 					t.Fatalf("configured history sources = %d, want %d", count, len(tc.urls))
 				}
+			}
+		})
+	}
+}
+
+func TestHistoricalFactoryQualifiedSourcesFallbackOnAvailabilityOnly(t *testing.T) {
+	ctx := t.Context()
+	const factory = "0xca143ce32fe78f1f7019d7d551a6402fc5350c73"
+	const factoryCode = "0x6000"
+	codeDigest, err := catalogCodeDigest(factoryCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := func() *nativeServiceFixture {
+		f := nativeServicePublicFixture(t, "bsc-factory")
+		f.state = map[string]json.RawMessage{"eth_getCode:" + factory: json.RawMessage(`"` + factoryCode + `"`)}
+		return f
+	}
+	b, c := fixture(), fixture()
+	limits, err := evm.NativeRuntimeLimits(b.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := evm.Adapter{Client: b.client, Chain: b.chain}
+	block, err := adapter.Block(ctx, b.block.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _, err = adapter.ReadQualifiedReceipts(ctx, block, false)
+	if err != nil || block.NativeCoverage == nil {
+		t.Fatal("missing original receipt proof", err)
+	}
+	coverage := *block.NativeCoverage
+	proxy := func(mode string, source *nativeServiceFixture) string {
+		t.Helper()
+		target, err := url.Parse(source.client.URLs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		forward := httputil.NewSingleHostReverseProxy(target)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if mode == "unavailable" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			raw, err := io.ReadAll(r.Body)
+			var request struct {
+				ID     json.RawMessage
+				Method string
+				Params []json.RawMessage
+			}
+			if err != nil || json.Unmarshal(raw, &request) != nil {
+				t.Error("invalid witness request", err)
+				return
+			}
+			if request.Method == "eth_getCode" {
+				var anchor struct {
+					BlockHash        string
+					RequireCanonical bool
+				}
+				if len(request.Params) != 2 || json.Unmarshal(request.Params[1], &anchor) != nil || !anchor.RequireCanonical {
+					t.Error("factory code witness was not pinned")
+					return
+				}
+				if anchor.BlockHash != source.block.Hash {
+					response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+					if mode == "code pin ignored" {
+						response["result"] = factoryCode
+					} else {
+						response["error"] = map[string]any{"code": -32000, "message": "header not found"}
+					}
+					_ = json.NewEncoder(w).Encode(response)
+					return
+				}
+			}
+			var replacement json.RawMessage
+			switch {
+			case mode == "code unavailable" && request.Method == "eth_getCode":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case mode == "code pin unsupported" && request.Method == "eth_getCode":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})
+				return
+			case mode == "code conflict" && request.Method == "eth_getCode":
+				replacement = json.RawMessage(`"0x6001"`)
+			case mode == "receipt conflict" && request.Method == "eth_getBlockReceipts":
+				replacement = json.RawMessage(`[]`)
+			case mode == "wrong chain" && request.Method == "eth_chainId":
+				replacement = json.RawMessage(`"0x1"`)
+			case mode == "wrong genesis" && request.Method == "eth_getBlockByNumber" && len(request.Params) != 0 && string(request.Params[0]) == `"0x0"`:
+				replacement, _ = json.Marshal(map[string]string{"hash": runtimeHash("a")})
+			}
+			if replacement != nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": replacement})
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			forward.ServeHTTP(w, r)
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{"unavailable", true}, {"code unavailable", true}, {"code pin unsupported", true}, {"code pin ignored", true},
+		{"code conflict", false}, {"receipt conflict", false}, {"wrong chain", false}, {"wrong genesis", false}, {"only one source", false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			firstMode := tc.mode
+			if tc.mode == "only one source" {
+				firstMode = "unavailable"
+			}
+			endpoints := []string{proxy(firstMode, b), proxy("healthy", b), proxy("healthy", c)}
+			if tc.mode == "only one source" {
+				endpoints[1] = proxy("unavailable", b)
+			}
+			chain := b.chain
+			client := rpc.New(endpoints, 5*time.Second, 4<<20)
+			defer client.HTTP.CloseIdleConnections()
+			adapter := evm.Adapter{Chain: chain, Client: client}
+			sources, err := adapter.VerifyNativeFactoryWitnesses(ctx, coverage, chain.ReceiptsMode, limits, func(getCode func(string) (string, error)) error {
+				code, err := getCode(factory)
+				if err != nil {
+					return err
+				}
+				return catalogCheckCode(code, codeDigest)
+			})
+			if !tc.want {
+				if err == nil || sources != ([2]string{}) {
+					t.Fatalf("unqualified sources accepted: %v, %v", sources, err)
+				}
+				return
+			}
+			providers := client.Providers()
+			if want := [2]string{providers[1].ID, providers[2].ID}; err != nil || sources != want {
+				t.Fatalf("qualified source IDs = %v, want %v: %v", sources, want, err)
+			}
+			catalog := &CatalogRuntime{options: CatalogRuntimeOptions{Chain: chain, HistoryClient: client}}
+			if err := catalog.recheckHistoricalFactoryHeader(ctx, b.block); err != nil {
+				t.Fatalf("cross-epoch canonical witness fallback failed: %v", err)
+			}
+			changed := b.block
+			changed.Hash = runtimeHash("b")
+			if err := catalog.recheckHistoricalFactoryHeader(ctx, changed); !errors.Is(err, ingest.ErrFactoryStale) {
+				t.Fatalf("conflicting canonical block accepted during recheck: %v", err)
 			}
 		})
 	}

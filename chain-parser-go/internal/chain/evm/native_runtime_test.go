@@ -49,6 +49,9 @@ func newNormalNativeFixture(t *testing.T, name string) *normalNativeFixture {
 		t.Fatal(err)
 	}
 	f := &normalNativeFixture{chain: chain, target: v.Block, headers: map[string]json.RawMessage{v.Block.Number: retainedChainHeader(t, name)}, full: map[string]json.RawMessage{v.Block.Number: retainedFullChainBlock(t, name)}, receipts: map[string][]Receipt{v.Block.Hash: v.Receipts}, observed: v.Block.Number}
+	if name == "optimism-regolith" {
+		addRegolithTestParent(t, f)
+	}
 	if name == "avalanche-current" {
 		_, proof := retainedSAEProof(t)
 		for _, raw := range proof.Headers {
@@ -80,11 +83,28 @@ func (f *normalNativeFixture) serve(t *testing.T) *httptest.Server {
 			}
 			ids := map[string]string{"evm:1": "0x1", "evm:43114": "0xa86a", "evm:42161": "0xa4b1", "evm:137": "0x89", "evm:10": "0xa", "evm:8453": "0x2105"}
 			result = ids[f.chain.Key]
-		case "eth_getBlockByNumber":
+		case "eth_getBlockByNumber", "eth_getBlockByHash":
 			var tag string
 			var full bool
-			json.Unmarshal(req.Params[0], &tag)
-			json.Unmarshal(req.Params[1], &full)
+			if len(req.Params) != 2 || json.Unmarshal(req.Params[0], &tag) != nil || json.Unmarshal(req.Params[1], &full) != nil {
+				t.Error("invalid fixture block request", req.Method, req.Params)
+				http.Error(w, "invalid block request", http.StatusBadRequest)
+				return
+			}
+			if req.Method == "eth_getBlockByHash" {
+				blocks := f.headers
+				if full {
+					blocks = f.full
+				}
+				for _, raw := range blocks {
+					var block struct{ Hash string }
+					if json.Unmarshal(raw, &block) == nil && block.Hash == tag {
+						result = raw
+						break
+					}
+				}
+				break
+			}
 			if tag == "0x0" {
 				result = map[string]any{"hash": f.chain.Genesis}
 			} else {

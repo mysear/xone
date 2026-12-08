@@ -133,6 +133,16 @@ Sentio 与 QuickNode 各自核对末块 52 个字段，包括完整 tick 窗口�
 
 该样本验证同一部署的活跃池。`slipstream-swaps-follow` 固定原池仍缺旧锚的 MessagePasser 状态证明，首批完整窗口维持 12/16。Solana 三组仍等待原生冻结 Bank、同节点 Yellowstone 和独立 finalized 见证。
 
+### 解析阶段集中验收第八轮（2026-12-08）
+
+新增活跃 Slipstream 历史准入用例，复用同一 WETH/USDC 池旧创池块 `13899892` 和近期 `67579267–67579269`。正常 owner 先返回尚未准入，再从真实历史任务发现该池，扩展到两个已发布池。重启后重建范围并连续提交两块，`67579268` 的三个 Swap 与双源原始回执逐项一致。独立末块见证核对 52 个字段、210 个 tick 和 3,010 个 Oracle 观察位置。同一验收构建的主网采集和空目录离线回放通过，准入、提交、重启、交易事实和状态一致。本地输出 `integration/artifacts/local/base-slipstream-active-dynamic.M4T2wICU/verified-final-artifacts.json`。 [活跃历史用例](integration/README.md#首批链区块解析窗口)
+
+历史创池封存与跨代次复验在共同预算内挑选实际通过原生验证的来源，封存记录所选的两条来源。固定哈希的工厂代码读取复用同一来源，并以不存在的哈希复核固定读取能力。首源不可用或不支持固定读取时，验证可继续使用其余端点。规范头、回执或代码冲突时封存失败。 [历史取证](chain-parser-go/internal/service/runtime_sources_history_factory.go) · [回执和代码见证](chain-parser-go/internal/chain/evm/chain_receipts_witness.go)
+
+Go 回归补齐合成头的分叉字段与父区块承诺，恢复固定公开 OP 与 Beacon 夹具的本地入口，为 Regolith 真实样本补入两来源固定哈希父块。备用头均被拒时保留可归因的分叉或未来时间诊断。定向 Go 和 Python 回归通过，Go bootstrap、provenance 和验收二进制包全测通过。EVM 包的顶层失败从上次的 45 项降至 12 项，仍涉及旧 OP 归档字段、历史 V2 父头和回执预算等断言。本地输出 `integration/artifacts/local/base-slipstream-active-dynamic.M4T2wICU/go-evm-all.log`。
+
+首批完整窗口仍为 12/16。原固定 Slipstream 窗口仍需其旧锚原生状态证明，Solana 三个组合仍需主网同节点冻结 Bank、对应 Yellowstone 流和独立 finalized 见证。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

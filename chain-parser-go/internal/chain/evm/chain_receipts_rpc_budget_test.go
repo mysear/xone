@@ -57,7 +57,7 @@ func TestNativeProofTransportRequiresRequestBudgetBeforeSending(t *testing.T) {
 
 func TestNativeProofCallChargesEveryRetryWithoutDoubleChargingFirst(t *testing.T) {
 	var attempts, requestBytes, responseBytes, recorded atomic.Int64
-	const reply = `{"jsonrpc":"2.0","id":1,"result":"0xa4b1"}`
+	const reply = `{"jsonrpc":"2.0","id":1,"result":{"number":"0x2a"}}`
 	const unavailable = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)

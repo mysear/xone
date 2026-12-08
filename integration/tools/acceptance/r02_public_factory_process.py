@@ -2255,7 +2255,7 @@ def slipstream_receipt_swaps(logs, case, block):
     return swaps
 
 
-def slipstream_creation_facts(case, block, recorded):
+def slipstream_creation_facts(case, block, recorded, *, tick_spacing=SLIPSTREAM_DISCOVERY_TICK_SPACING):
     word = lambda address: '0x' + address[2:].zfill(64)
     logs = factory_receipt_logs(recorded, block, {case.factory['address']: (SLIPSTREAM_POOL_CREATED,),
                                                  case.new_pool: (SLIPSTREAM_INITIALIZE, SLIPSTREAM_SWAP)})
@@ -2264,7 +2264,7 @@ def slipstream_creation_facts(case, block, recorded):
     initializations = [log for log in logs if log['topics'][0] == SLIPSTREAM_INITIALIZE]
     require(len(creations) == len(initializations) == 1, 'SLIPSTREAM_CREATION_RECEIPT_EVENTS')
     creation, initialization = creations[0], initializations[0]
-    spacing = f'0x{SLIPSTREAM_DISCOVERY_TICK_SPACING:064x}'
+    spacing = f'0x{tick_spacing:064x}'
     require(creation['topics'] == [SLIPSTREAM_POOL_CREATED, word(case.new_token), word(case.base_token), spacing]
             and initialization['topics'] == [SLIPSTREAM_INITIALIZE]
             and creation['transactionHash'] == initialization['transactionHash']

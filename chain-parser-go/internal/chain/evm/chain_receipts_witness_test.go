@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/crypto"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/rpc"
@@ -197,7 +198,7 @@ func TestNativeRawTransactionReadClearsBodyDigest(t *testing.T) {
 		chainKey: "evm:137", budget: receiptProofBudget{remaining: client.MaxBytes}, fullBodyDigest: [32]byte{1},
 	}
 	hash := "0x1111111111111111111111111111111111111111111111111111111111111111"
-	txHash := "0x2222222222222222222222222222222222222222222222222222222222222222"
+	txHash := crypto.Keccak256Hash([]byte{0x7f, 0xc0}).Hex()
 	tx, err := json.Marshal(map[string]string{
 		"blockHash": hash, "blockNumber": "0x1", "hash": txHash, "transactionIndex": "0x0", "type": "0x7f",
 	})

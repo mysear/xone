@@ -144,7 +144,13 @@ func TestReceiptBulkFallbackOnlyUnsupported(t *testing.T) {
 			defer server.Close()
 			budget := 8 << 20
 			if fault == "budget" {
-				budget = 2048
+				response, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": v.Receipts})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The transport accepts the bulk reply. Receipt processing then
+				// exceeds its budget and must not retry per transaction.
+				budget = len(response) + 1
 			}
 			a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, budget), Chain: config.Chain{Key: v.ChainKey}}
 			_, err := a.ReadReceiptsWithMode(context.Background(), v.Block, "bulk-auto")

@@ -218,7 +218,7 @@ func (r *nativeProofReader) checkProviderIdentity() error {
 }
 func (r *nativeProofReader) call(method string, params []any) (json.RawMessage, error) {
 	switch method {
-	case "eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getTransactionReceipt", "eth_getRawTransactionByHash", "eth_getProof":
+	case "eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getTransactionReceipt", "eth_getRawTransactionByHash", "eth_getProof", "eth_getCode":
 	default:
 		return nil, errors.New("NATIVE_PROOF_RPC_METHOD_FORBIDDEN")
 	}

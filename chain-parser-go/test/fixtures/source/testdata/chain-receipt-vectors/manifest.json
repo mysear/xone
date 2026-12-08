@@ -203,6 +203,11 @@
       "sha256": "06a2a65f766845c98d3135990a86170a04f07385a9ec2ed652d66157bc642c7b"
     },
     {
+      "path": "optimism-regolith/parent-paired.json",
+      "bytes": 4389,
+      "sha256": "f20b3654afe8f5e915c66faff0043394edf2b316f8e79f33f6e04a6af75d6275"
+    },
+    {
       "path": "optimism-regolith/rpc.json",
       "bytes": 13956,
       "sha256": "8d7c1145881326978812ae5ae1c8a780b60893770c2a259ed7b80d2ce81b346b"

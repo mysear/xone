@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"xone/chain-parser-go/internal/config"
@@ -24,10 +25,29 @@ func (a *Adapter) VerifyNativeReceiptWitnesses(ctx context.Context, expected Ver
 func (a *Adapter) VerifyNativeReceiptWitnessesUsage(ctx context.Context, expected VerifiedReceiptCoverage, mode string, limits ReceiptProofLimits) (used int, err error) {
 	remaining := limits.MaxBytes
 	defer func() { used = limits.MaxBytes - remaining }()
-	err = a.verifyNativeReceiptWitnessesBudget(ctx, expected, mode, limits, &remaining)
+	err = a.verifyNativeReceiptWitnessesBudget(ctx, expected, mode, limits, &remaining, nil)
 	return used, err
 }
-func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expected VerifiedReceiptCoverage, mode string, limits ReceiptProofLimits, remaining *int) error {
+
+type nativeFactoryWitnesses struct {
+	sources      [2]string
+	validateCode func(readCode func(address string) (string, error)) error
+}
+
+// VerifyNativeFactoryWitnesses returns the exact endpoint identities that
+// independently supplied the native block, receipts and pinned factory code.
+// Factory code shares the proof budget and endpoint of its receipt witness.
+func (a *Adapter) VerifyNativeFactoryWitnesses(ctx context.Context, expected VerifiedReceiptCoverage, mode string, limits ReceiptProofLimits, validateCode func(func(string) (string, error)) error) ([2]string, error) {
+	if validateCode == nil {
+		return [2]string{}, errors.New("NATIVE_WITNESS_EXPECTED_PROOF_REQUIRED")
+	}
+	remaining := limits.MaxBytes
+	witnesses := nativeFactoryWitnesses{validateCode: validateCode}
+	err := a.verifyNativeReceiptWitnessesBudget(ctx, expected, mode, limits, &remaining, &witnesses)
+	return witnesses.sources, err
+}
+
+func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expected VerifiedReceiptCoverage, mode string, limits ReceiptProofLimits, remaining *int, factory *nativeFactoryWitnesses) error {
 	if err := limits.validate(); err != nil {
 		return err
 	}
@@ -38,7 +58,7 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 		return errors.New("NATIVE_WITNESS_EXPECTED_PROOF_REQUIRED")
 	}
 	configured, providers := a.Client.ProviderClients()
-	if configured < 2 {
+	if configured < 2 && factory == nil {
 		return nil
 	}
 	if len(providers) < 2 {
@@ -68,6 +88,17 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 	}
 	reader.budget.remaining = *remaining
 	defer func() { *remaining = reader.budget.remaining }()
+	if factory != nil {
+		factory.sources, err = reader.qualifyHistoricalWitnesses(providers, expected.Block.Number, func(index int) error {
+			if err := reader.verifyReceiptWitness(a.Chain, expected, digest, mode, index); err != nil {
+				return err
+			}
+			return factory.validateCode(func(address string) (string, error) {
+				return reader.readHistoricalFactoryCode(expected.Block.Hash, address)
+			})
+		})
+		return err
+	}
 	deadline, _ := ctx.Deadline()
 	confirmed := 0
 	var unavailable error
@@ -118,6 +149,111 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 		return errors.New("RECEIPT_WITNESS_SOURCE_REQUIRED")
 	}
 	return nil
+}
+
+func (r *nativeProofReader) readHistoricalFactoryCode(blockHash, address string) (string, error) {
+	read := func(hash string) (json.RawMessage, error) {
+		return r.call("eth_getCode", []any{address, map[string]any{"blockHash": hash, "requireCanonical": true}})
+	}
+	raw, err := read(blockHash)
+	if err != nil {
+		// Keep the EIP-1898 selector when an endpoint does not implement it.
+		if err.Error() == "RPC_ERROR_-32602" && rpc.Classify(err) == rpc.InvalidRequest {
+			return "", &rpc.CallError{Class: rpc.Unsupported, Code: "NATIVE_FACTORY_WITNESS_PIN_UNSUPPORTED", Cause: err}
+		}
+		return "", err
+	}
+	var code string
+	if json.Unmarshal(raw, &code) != nil {
+		return "", errors.New("NATIVE_FACTORY_WITNESS_CODE")
+	}
+	// Bind the missing-block control to the archived anchor and factory so
+	// independent replay issues exactly the original request.
+	missing := sha256.Sum256([]byte("xone/native-factory-code-control/v1/" + blockHash + "/" + address))
+	_, err = read(fmt.Sprintf("0x%x", missing))
+	if err == nil {
+		return "", &rpc.CallError{Class: rpc.Unsupported, Code: "NATIVE_FACTORY_WITNESS_PIN_IGNORED"}
+	}
+	if !rpc.IsMissingBlockControl(err) {
+		return "", err
+	}
+	return code, nil
+}
+
+// VerifyNativeHistoricalHeaderWitnesses renews canonicality for a complete
+// proof already verified locally, using the same bounded two-source policy.
+func (a *Adapter) VerifyNativeHistoricalHeaderWitnesses(ctx context.Context, tag string, limits ReceiptProofLimits, validate func(RawBlock) error) error {
+	if validate == nil {
+		return errors.New("NATIVE_WITNESS_EXPECTED_PROOF_REQUIRED")
+	}
+	reader, providers, err := newNativeProofScope(ctx, a, limits, "")
+	if err != nil {
+		return err
+	}
+	defer reader.cancel()
+	_, err = reader.qualifyHistoricalWitnesses(providers, tag, func(int) error {
+		header, _, err := reader.blockHashList(tag)
+		if err != nil {
+			return err
+		}
+		return validate(header.Block)
+	})
+	return err
+}
+
+func (r *nativeProofReader) qualifyHistoricalWitnesses(providers []*rpc.Client, tag string, verify func(index int) error) ([2]string, error) {
+	var selected [2]string
+	ctx := r.ctx
+	deadline, _ := ctx.Deadline()
+	confirmed := 0
+	var unavailable error
+	for i, endpoint := range providers {
+		if err := ctx.Err(); err != nil {
+			return [2]string{}, err
+		}
+		if len(providers)-i < len(selected)-confirmed {
+			break
+		}
+		remainingVotes := len(selected) - confirmed
+		shares := min(len(providers)-i, remainingVotes+1)
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(shares))
+		r.ctx = rpc.WithTransportFailureScope(attempt, ctx)
+		r.limits.MaxBytes = r.budget.remaining
+		r.fullBodyDigest = [32]byte{}
+		err := r.bindProvider(endpoint, nil)
+		if err != nil {
+			err = witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", i, tag, err)
+		} else {
+			err = verify(i)
+		}
+		attemptErr := attempt.Err()
+		cancel()
+		if err == nil {
+			err = attemptErr
+		}
+		if err != nil {
+			if ctx.Err() != nil || !nativeWitnessCanFailOver(err, attemptErr) && rpc.Classify(err) != rpc.Unsupported {
+				return [2]string{}, err
+			}
+			unavailable = err
+			continue
+		}
+		selected[confirmed] = endpoint.Providers()[0].ID
+		confirmed++
+		if confirmed == len(selected) {
+			if selected[0] == "" || selected[1] == "" || selected[0] == selected[1] {
+				return [2]string{}, errors.New("RECEIPT_WITNESS_SOURCE_REQUIRED")
+			}
+			if err := ctx.Err(); err != nil {
+				return [2]string{}, err
+			}
+			return selected, nil
+		}
+	}
+	if unavailable != nil {
+		return [2]string{}, unavailable
+	}
+	return [2]string{}, errors.New("RECEIPT_WITNESS_SOURCE_REQUIRED")
 }
 
 func nativeWitnessCanFailOver(err, attemptErr error) bool {

@@ -6,7 +6,10 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
-var ErrBaselineTooOld = errors.New("BASELINE_TOO_OLD")
+var (
+	ErrBaselineTooOld = errors.New("BASELINE_TOO_OLD")
+	ErrBaselineFuture = errors.New("BASELINE_FUTURE_TIMESTAMP")
+)
 
 func CheckFresh(s domain.Snapshot, nowMS, maxAgeMS uint64) error {
 	return CheckTimestampMS(s.Reference.Block.TimestampMS, nowMS, maxAgeMS)
@@ -16,7 +19,7 @@ func CheckFresh(s domain.Snapshot, nowMS, maxAgeMS uint64) error {
 // before expensive state reads and to the snapshot before publication.
 func CheckTimestampMS(ts, nowMS, maxAgeMS uint64) error {
 	if ts > nowMS && ts-nowMS > 30000 {
-		return errors.New("BASELINE_FUTURE_TIMESTAMP")
+		return ErrBaselineFuture
 	}
 	if nowMS > ts && nowMS-ts > maxAgeMS {
 		return ErrBaselineTooOld

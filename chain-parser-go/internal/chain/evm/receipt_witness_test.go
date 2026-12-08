@@ -61,6 +61,10 @@ func (f *receiptWitnessRPC) serve(t *testing.T) *httptest.Server {
 				result = "0x1"
 			}
 		case "eth_getBlockByNumber":
+			if len(req.Params) == 2 && string(req.Params[0]) == `"0x0"` && string(req.Params[1]) == "false" {
+				result = map[string]string{"number": "0x0", "hash": f.block.Hash}
+				break
+			}
 			n := f.blockReads.Add(1)
 			block := f.block
 			switch f.bad {
