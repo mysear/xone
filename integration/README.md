@@ -331,6 +331,24 @@ python3.11 -B integration/tools/acceptance/parser_runtime_receipt.py \
 
 现场验收还需将观察区间与采样时序对齐，核对实例、环境配置发布、进程与获批直连地址的对应关系，并保留现场接管和主网 SLO 证据。网络代理、多进程共享套接字及物理故障域由现场记录核对。
 
+### 将现场采样绑定到候选构建
+
+新版 HTTPS 采样保留每次 Parser 请求实际连接的服务端叶证书 SHA-256 及对端 IP、端口。先采进程回执，再运行现场采样，采样结束后复采同一进程和监听。若演练重启实例，给实际有 HTTP 响应的每段进程生命周期保留前后回执。比对使用采样政策批准的时钟误差。采样机器与实例的时钟都应满足该误差。
+
+验收人用独立渠道确认 TLS 私钥归属、获批准的直连端点、进程及监听的映射。双栈通配监听还需确认地址族映射。批准文件包含 `version` 为 `1`、原始 `capture_sha256`、`manifest_sha256` 和 `instances`。普通采样的 `instances` 只含 `parser`，接管采样包含 `old` 和 `new`。各实例对应一组或多组互不重叠的观测区间，每组包含 `tls_peer_sha256`、`tls_peer_ip`、整数 `tls_peer_port`、`before_sha256` 和 `after_sha256`。回执摘要和批准文件摘要从可信渠道提供。接管中两侧使用不同实例、监听和 TLS 证书。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_release.py sample \
+  --policy /path/to/field-policy.json --policy-sha256 "$approved_policy_sha256" \
+  --capture /path/to/capture.json --capture-sha256 "$approved_capture_sha256" \
+  --manifest /path/to/manifest.json --manifest-sha256 "$approved_manifest_sha256" \
+  --approval /path/to/instance-approval.json --approval-sha256 "$approved_binding_sha256" \
+  --runtime-receipt /path/to/before.json "$approved_before_sha256" \
+  --runtime-receipt /path/to/after.json "$approved_after_sha256"
+```
+
+接管复验改用 `takeover`，传入获批的接管政策和 `--old-policy`、`--new-policy`，并重复 `--runtime-receipt` 提供两侧全部回执。工具从原始采样重算结论，并要求每次 Parser HTTP 响应的完整请求区间被对应进程点验覆盖，含旧主恢复后的拒绝响应。命令退出 `0` 表示现场响应与获批候选构建绑定成功。报告保留原始采样或接管结论，实际故障执行、持续运行、写入记录及独立物理故障域仍按现场验收核对。已有采集可沿用原回放入口，新构建绑定需要包含 TLS 对端字段的原始采样。
+
 ### 解析接管状态复验
 
 在同一采样进程中固定旧、新 Parser 的直连端点和各自的采样政策，使用共同的独立 RPC。两份政策的链、确认层级、assignment、池范围、适配器和采样计划应一致。接管政策包含 `version: 1`、`scope`、`event_id`、两份政策的 `old_policy_sha256` 和 `new_policy_sha256`，以及 `max_takeover_ms`。

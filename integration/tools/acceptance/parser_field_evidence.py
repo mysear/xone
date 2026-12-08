@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import ipaddress
 import json
 import re
 
@@ -21,6 +22,7 @@ POLICY_FIELDS = set('''version scope chain_key genesis_hash confirmation_tag par
     max_future_skew_ms clock_uncertainty_ms min_qualified_samples'''.split())
 WIRE_FIELDS = {'request', 'started_ms', 'finished_ms', 'started_unix_ms', 'unix_ms', 'status',
                'body_base64', 'failure'}
+TLS_PEER_FIELDS = {'tls_peer_sha256', 'tls_peer_ip', 'tls_peer_port'}
 BRACKET_FIELDS = {'config', 'source_evidence', 'chain_id', 'genesis'}
 SAMPLE_FIELDS = {'status', 'head_slot', 'head', 'anchor', 'status_after', 'head_recheck'}
 RESULTS = ('QUALIFIED', 'FALSE_READY', 'NOT_READY', 'INCONCLUSIVE')
@@ -52,6 +54,18 @@ def nonempty(value):
 
 def digest(value):
     return matches(r'[0-9a-f]{64}', value)
+
+
+def canonical_peer_ip(value):
+    if not isinstance(value, str) or '%' in value:
+        return None
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
 
 
 def block_hash(value, solana):
@@ -132,7 +146,13 @@ class CaptureReader:
         self.body_bytes = 0
 
     def read(self, wire, request):
-        require(fields(wire, WIRE_FIELDS) and request is not None, 'FIELD_WIRE_FIELDS')
+        peer = fields(request, {'path'}) and isinstance(wire, dict) and not TLS_PEER_FIELDS.isdisjoint(wire)
+        expected_fields = WIRE_FIELDS | TLS_PEER_FIELDS if peer else WIRE_FIELDS
+        require(fields(wire, expected_fields) and request is not None, 'FIELD_WIRE_FIELDS')
+        if peer:
+            ip = canonical_peer_ip(wire['tls_peer_ip'])
+            require(digest(wire['tls_peer_sha256']) and ip is not None and ip == wire['tls_peer_ip']
+                    and uint(wire['tls_peer_port'], 1, 65535), 'FIELD_WIRE_TLS_PEER')
         # Canonical JSON equality distinguishes booleans from integers in RPC requests.
         require(json.dumps(wire['request'], sort_keys=True) == json.dumps(request, sort_keys=True),
                 'FIELD_WIRE_REQUEST')
@@ -153,7 +173,7 @@ class CaptureReader:
         self.unix_ms = wire['unix_ms']
         status, body, failure = wire['status'], wire['body_base64'], wire['failure']
         if failure in ('IO', 'LIMIT'):
-            require(body is None and (status is None or failure == 'LIMIT' and uint(status, 100, 599)),
+            require(body is None and (status is None or (failure == 'LIMIT' or peer) and uint(status, 100, 599)),
                     'FIELD_WIRE_FAILURE')
             return None
         require(failure is None and uint(status, 100, 599) and isinstance(body, str), 'FIELD_WIRE_RESPONSE')

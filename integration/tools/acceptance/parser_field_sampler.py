@@ -3,10 +3,10 @@
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 import ipaddress
 import json
 from pathlib import Path
@@ -21,7 +21,7 @@ from configuration import known_rpc_operator
 from joint_quote_window import NoRedirect
 from parser_build_manifest import file_identity, is_hex, require, unique_object
 from parser_field_evidence import (MAX_BODY_BYTES, MAX_CAPTURE_BODY_BYTES, MAX_CAPTURE_BYTES, MAX_POLICY_BYTES,
-                                   SOLANA_BLOCK_OPTIONS, quantity, report_capture, validate_policy)
+                                   SOLANA_BLOCK_OPTIONS, canonical_peer_ip, quantity, report_capture, validate_policy)
 
 
 SOL_FINALIZED = {'commitment': 'finalized'}
@@ -144,41 +144,74 @@ def request_deadline(deadline):
         signal.signal(signal.SIGALRM, previous)
 
 
+def owner_tls_peer(socket):
+    try:
+        if socket is None:
+            raise ValueError
+        leaf = socket.getpeercert(binary_form=True)
+        host, port = socket.getpeername()[:2]
+        ip = canonical_peer_ip(host)
+        if not isinstance(leaf, bytes) or not leaf or ip is None or type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError
+    except (OSError, TypeError, ValueError):
+        raise OSError('Parser TLS peer identity unavailable') from None
+    return {'tls_peer_sha256': sha256(leaf).hexdigest(), 'tls_peer_ip': ip, 'tls_peer_port': port}
+
+
 class Sampler:
     def __init__(self, policy, parser_url, witness_url, token, *, started=None, parser_tls=None):
         if policy.get('scope') == 'FIELD' or parser_tls is not None:
             require(parse.urlsplit(parser_url).scheme == 'https', 'Parser TLS and FIELD collection require HTTPS')
         self.policy = policy
         self.parser_url = parser_url.rstrip('/')
+        self.parser_origin = parse.urlsplit(self.parser_url)
         self.witness_url = witness_url
         self.token = token
         self.solana = policy['chain_key'].startswith('solana:')
         self.chain_route = '/internal/chains/' + parse.quote(policy['chain_key'], safe=':')
         self.witness_opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
-        parser_handlers = [request.ProxyHandler({}), NoRedirect()]
-        if parser_tls is not None:
-            parser_handlers.append(request.HTTPSHandler(context=parser_tls.context()))
-        self.parser_opener = request.build_opener(*parser_handlers)
+        self.parser_opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+        self.parser_context = None
+        if self.parser_origin.scheme == 'https':
+            self.parser_context = parser_tls.context() if parser_tls is not None else ssl.create_default_context()
+            self.parser_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            self.parser_context.hostname_checks_common_name = False
+            self.parser_context.set_alpn_protocols(['http/1.1'])
         self.started = time.monotonic() if started is None else started
         self.remaining_bytes = MAX_CAPTURE_BODY_BYTES
 
     def offset(self):
         return int((time.monotonic() - self.started) * 1000)
 
-    def exchange(self, opener, url, wire_request, deadline, *, data=None, headers=None):
+    def exchange(self, opener, url, wire_request, deadline, *, data=None, headers=None, owner_path=None):
         started = self.offset()
         started_unix_ms = time.time_ns() // 1_000_000
         http_status = None
         raw = None
         failure = None
         value = None
+        peer = None
         try:
-            with request_deadline(deadline) as remaining:
-                message = request.Request(url, data=data, headers=headers or {}, method='POST' if data else 'GET')
-                try:
-                    response = opener.open(message, timeout=remaining)
-                except error.HTTPError as response_error:
-                    response = response_error
+            with request_deadline(deadline) as remaining, ExitStack() as sockets:
+                if owner_path is not None and self.parser_context is not None:
+                    origin = self.parser_origin
+                    if not owner_path.startswith('/') or owner_path.startswith('//'):
+                        raise HTTPException('Parser owner path must be origin-form')
+                    connection = HTTPSConnection(origin.hostname, origin.port, timeout=remaining,
+                                                 context=self.parser_context)
+                    sockets.callback(connection.close)
+                    connection.connect()
+                    # Read the verified leaf while this exact socket is still
+                    # attached, including when the response will close it.
+                    peer = owner_tls_peer(connection.sock)
+                    connection.request('GET', origin.path + owner_path, headers={**(headers or {}), 'Connection': 'close'})
+                    response = connection.getresponse()
+                else:
+                    message = request.Request(url, data=data, headers=headers or {}, method='POST' if data else 'GET')
+                    try:
+                        response = opener.open(message, timeout=remaining)
+                    except error.HTTPError as response_error:
+                        response = response_error
                 with response:
                     http_status = response.code
                     limit = min(MAX_BODY_BYTES, self.remaining_bytes)
@@ -188,7 +221,9 @@ class Sampler:
                     else:
                         self.remaining_bytes -= len(raw)
         except (OSError, HTTPException):
-            http_status, raw, failure = None, None, 'IO'
+            raw, failure = None, 'IO'
+            if peer is None:
+                http_status = None
         finished = self.offset()
         unix_ms = time.time_ns() // 1_000_000
         if raw is not None:
@@ -196,16 +231,19 @@ class Sampler:
                 value = json.loads(raw, object_pairs_hook=unique_object)
             except (ValueError, RecursionError):
                 pass
-        return dict(request=wire_request, started_ms=started, finished_ms=finished, started_unix_ms=started_unix_ms,
-                    unix_ms=unix_ms,
-                    status=http_status, body_base64=None if raw is None else base64.b64encode(raw).decode('ascii'),
-                    failure=failure), value if http_status == 200 and isinstance(value, dict) else {}
+        captured = dict(request=wire_request, started_ms=started, finished_ms=finished, started_unix_ms=started_unix_ms,
+                        unix_ms=unix_ms, status=http_status,
+                        body_base64=None if raw is None else base64.b64encode(raw).decode('ascii'), failure=failure)
+        if peer is not None:
+            captured.update(peer)
+        return captured, value if http_status == 200 and isinstance(value, dict) else {}
 
     def owner_read(self, path, deadline):
         headers = {'Accept': 'application/json'}
         if self.token is not None:
             headers['Authorization'] = 'Bearer ' + self.token
-        return self.exchange(self.parser_opener, self.parser_url + path, {'path': path}, deadline, headers=headers)
+        return self.exchange(self.parser_opener, self.parser_url + path, {'path': path}, deadline,
+                             headers=headers, owner_path=path)
 
     def rpc_read(self, method, params, deadline):
         call = {'method': method, 'params': params}

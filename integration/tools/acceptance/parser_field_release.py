@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Bind retained FIELD Parser responses to approved instances of a Linux candidate release."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from parser_build_manifest import read_build_manifest
+from parser_field_evidence import digest, fields, report_capture, require, uint
+from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
+from parser_field_takeover import RETURN_ROUTES, ROLES, read_policies, report_takeover
+from parser_runtime_receipt import listener_address, read_runtime_receipt
+
+
+APPROVAL_FIELDS = {'version', 'capture_sha256', 'manifest_sha256', 'instances'}
+PEER_FIELDS = ('tls_peer_sha256', 'tls_peer_ip', 'tls_peer_port')
+PERIOD_FIELDS = set(PEER_FIELDS) | {'before_sha256', 'after_sha256'}
+NS_PER_MS = 1_000_000
+
+
+def instance_key(receipt):
+    process = receipt['process']
+    return tuple(process[key] for key in ('boot_id', 'pid_namespace', 'namespace_pid', 'start_ticks'))
+
+
+def socket_key(receipt):
+    process = receipt['process']
+    return tuple(process[key] for key in ('boot_id', 'network_namespace', 'socket_inode'))
+
+
+def owner_wires(capture, returned):
+    for key in ('opening', 'closing'):
+        yield capture[key]['config']
+        if capture[key]['source_evidence'] is not None:
+            yield capture[key]['source_evidence']
+    for sample in capture['samples']:
+        yield sample['status']
+        if sample['status_after'] is not None:
+            yield sample['status_after']
+    if returned is not None:
+        yield from returned.values()
+
+
+def approved_periods(approval, receipts, role):
+    require(isinstance(approval, list) and bool(approval), 'FIELD_RELEASE_INSTANCE_PERIODS')
+    periods = []
+    for row in approval:
+        require(fields(row, PERIOD_FIELDS) and all(digest(row[key]) for key in ('tls_peer_sha256', 'before_sha256', 'after_sha256'))
+                and isinstance(row['tls_peer_ip'], str) and uint(row['tls_peer_port'], 1, 65535),
+                'FIELD_RELEASE_PERIOD_FIELDS')
+        before = receipts.get(row['before_sha256'])
+        after = receipts.get(row['after_sha256'])
+        require(before is not None and after is not None and before['role'] == role == after['role'],
+                'FIELD_RELEASE_RUNTIME_RECEIPTS')
+        require(before['process'] == after['process'] and before['listener'] == after['listener'],
+                'FIELD_RELEASE_RUNTIME_CHANGED')
+        peer = listener_address(row['tls_peer_ip'])
+        bound = listener_address(before['listener']['address'])
+        require(str(peer) == row['tls_peer_ip'] and not peer.is_unspecified
+                and (peer == bound or bound.is_unspecified and (bound.version == 6 or peer.version == 4))
+                and row['tls_peer_port'] == before['listener']['port'], 'FIELD_RELEASE_RUNTIME_LISTENER')
+        start, end = before['observation_unix_ns'][1], after['observation_unix_ns'][0]
+        require(start < end, 'FIELD_RELEASE_RUNTIME_ORDER')
+        periods.append((start, end, row, before))
+    periods.sort(key=lambda period: period[0])
+    require(all(previous[1] <= following[0] for previous, following in zip(periods, periods[1:])),
+            'FIELD_RELEASE_OVERLAPPING_PERIODS')
+    return periods
+
+
+def ordered_responses(wires, clock):
+    responses = sorted((wire for wire in wires if wire['status'] is not None),
+                       key=lambda wire: (wire['started_ms'], wire['started_unix_ms'], wire['finished_ms'], wire['unix_ms']))
+    for wire in responses:
+        duration = wire['unix_ms'] - wire['started_unix_ms']
+        require(duration >= 0 and abs(duration - (wire['finished_ms'] - wire['started_ms'])) <= clock + 2,
+                'FIELD_RELEASE_WIRE_CLOCK')
+    for previous, wire in zip(responses, responses[1:]):
+        wall_gap = wire['started_unix_ms'] - previous['unix_ms']
+        monotonic_gap = wire['started_ms'] - previous['finished_ms']
+        require(min(wall_gap, monotonic_gap) >= 0 and abs(wall_gap - monotonic_gap) <= clock + 2,
+                'FIELD_RELEASE_WIRE_CLOCK')
+    return responses
+
+
+def bind_instance(policy, capture, approval, receipts, *, returned=None):
+    require(policy['scope'] == 'FIELD', 'FIELD_RELEASE_REQUIRES_FIELD_SCOPE')
+    require(all(capture[key]['config']['status'] == 200 for key in ('opening', 'closing'))
+            and any(sample['status']['status'] is not None for sample in capture['samples']),
+            'FIELD_RELEASE_CONFIG_AND_STATUS_REQUIRED')
+    if returned is not None:
+        require(fields(returned, set(RETURN_ROUTES)) and all(wire['status'] is not None for wire in returned.values()),
+                'FIELD_RELEASE_OLD_RETURN_RESPONSES_REQUIRED')
+    role = 'rust-parser' if policy['chain_key'].startswith('solana:') else 'go-parser'
+    periods = approved_periods(approval, receipts, role)
+    clock = policy['clock_uncertainty_ms']
+    # Use the approved uncertainty for each host clock and the wire's ms rounding.
+    margin = 2 * clock + 1
+    used = set()
+    for wire in ordered_responses(owner_wires(capture, returned), clock):
+        require(all(key in wire for key in PEER_FIELDS), 'FIELD_RELEASE_MISSING_TLS_PEER')
+        started, ended = wire['started_unix_ms'], wire['unix_ms']
+        for index, (start, end, row, _) in enumerate(periods):
+            if start <= (started - margin) * NS_PER_MS and (ended + margin) * NS_PER_MS <= end:
+                require(all(row[key] == wire[key] for key in PEER_FIELDS), 'FIELD_RELEASE_TLS_PEER_MISMATCH')
+                used.add(index)
+                break
+        else:
+            raise ValueError('FIELD_RELEASE_RESPONSE_OUTSIDE_RUNTIME_PERIOD')
+    require(bool(used) and len(used) == len(periods), 'FIELD_RELEASE_UNUSED_RUNTIME_PERIOD')
+    return [dict(row, role=receipt['role'], executable_sha256=receipt['executable']['sha256'],
+                 opening_unix_ns=start, closing_unix_ns=end) for start, end, row, receipt in periods]
+
+
+def verify_release(args):
+    candidate = read_build_manifest(args.manifest, args.manifest_sha256)
+    receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
+                for path, sha256 in args.runtime_receipt}
+    require(len(receipts) == len(args.runtime_receipt), 'FIELD_RELEASE_DUPLICATE_RUNTIME_RECEIPT')
+    approval = pinned_json(args.approval, args.approval_sha256, MAX_POLICY_BYTES)
+    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1)
+            and approval['capture_sha256'] == args.capture_sha256
+            and approval['manifest_sha256'] == args.manifest_sha256, 'FIELD_RELEASE_APPROVAL_BINDING')
+    takeover = args.mode == 'takeover'
+    names = set(ROLES) if takeover else {'parser'}
+    require(fields(approval['instances'], names), 'FIELD_RELEASE_APPROVAL_INSTANCES')
+    capture = pinned_json(args.capture, args.capture_sha256, (2 if takeover else 1) * MAX_CAPTURE_BYTES)
+    if takeover:
+        policy, sides = read_policies(args)
+        report = report_takeover(policy, sides, capture, args.policy_sha256)
+        captures = {side: capture[side] for side in ROLES}
+        observations = report['observations']
+        all_wires = (wire for side in ROLES
+                     for wire in owner_wires(captures[side], capture['old_return'] if side == 'old' else None))
+        ordered_responses(all_wires, min(side['clock_uncertainty_ms'] for side in sides.values()))
+    else:
+        policy = pinned_json(args.policy, args.policy_sha256, MAX_POLICY_BYTES)
+        report = report_capture(policy, capture, args.policy_sha256)
+        captures, sides, observations = {'parser': capture}, {'parser': policy}, {'parser': report}
+    bindings = {}
+    tls_peers = set()
+    processes = set()
+    sockets = set()
+    for side in sorted(names):
+        require(not observations[side]['binding_errors'], 'FIELD_RELEASE_CAPTURE_IDENTITY')
+        bindings[side] = bind_instance(sides[side], captures[side], approval['instances'][side], receipts,
+                                       returned=capture['old_return'] if side == 'old' else None)
+        side_peers = {period['tls_peer_sha256'] for period in bindings[side]}
+        side_processes = {instance_key(receipts[period['before_sha256']]) for period in bindings[side]}
+        side_sockets = {socket_key(receipts[period['before_sha256']]) for period in bindings[side]}
+        require(tls_peers.isdisjoint(side_peers) and processes.isdisjoint(side_processes) and sockets.isdisjoint(side_sockets),
+                'FIELD_RELEASE_TAKEOVER_INSTANCE_REUSED')
+        tls_peers.update(side_peers)
+        processes.update(side_processes)
+        sockets.update(side_sockets)
+        observations[side]['field_release_verified'] = True
+    used = {period[key] for periods in bindings.values() for period in periods for key in ('before_sha256', 'after_sha256')}
+    require(used == receipts.keys(), 'FIELD_RELEASE_UNREFERENCED_RUNTIME_RECEIPT')
+    report['field_release_verified'] = True
+    return dict(version=1, scope='FIELD_PARSER_RELEASE_BINDING', approval_sha256=args.approval_sha256,
+                capture_sha256=args.capture_sha256, manifest_sha256=args.manifest_sha256, source=candidate['source'],
+                field_release_verified=True, instances=bindings, observation=report)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest='mode', required=True)
+    sample = commands.add_parser('sample')
+    takeover = commands.add_parser('takeover')
+    for name in ROLES:
+        takeover.add_argument(f'--{name}-policy', required=True, type=Path)
+    for command in (sample, takeover):
+        for name in ('policy', 'capture', 'manifest', 'approval'):
+            command.add_argument(f'--{name}', required=True, type=Path)
+            command.add_argument(f'--{name}-sha256', required=True)
+        command.add_argument('--runtime-receipt', required=True, action='append', nargs=2, metavar=('FILE', 'SHA256'))
+    args = cli.parse_args()
+    try:
+        report = verify_release(args)
+    except (OSError, ValueError, RecursionError) as error:
+        # Only print locally defined validation codes. File names and captured data may be private.
+        reason = str(error)
+        print(reason if reason.startswith('FIELD_RELEASE_') else 'Field release inputs rejected.', file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -32,6 +32,11 @@ def endpoint_fixture(root, client_mode, *, server_identity='server'):
             self.send_response(302 if self.path == '/redirect' else 200)
             if self.path == '/redirect':
                 self.send_header('Location', self.server.redirect)
+            if self.path == '/truncated':
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                self.wfile.write(b'a\r\nxyz')
+                return
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
 
@@ -109,13 +114,21 @@ class ParserFieldTLS(unittest.TestCase):
             sampler = configured_sampler(policy, parser_url, witness_url, self.token_file, parser_tls=self.profile)
             record, value = sampler.owner_read('/internal/config', time.monotonic() + 2)
             self.assertEqual(record['status'], 200)
+            expected_der = ssl.PEM_cert_to_DER_cert((self.root / 'server.pem').read_text(encoding='ascii'))
+            self.assertEqual(record['tls_peer_sha256'], sha256(expected_der).hexdigest())
+            self.assertEqual(record['tls_peer_ip'], '127.0.0.1')
+            self.assertEqual(record['tls_peer_port'], owner.server_port)
             self.assertEqual(value, {'owner': True})
             self.assertEqual(owner_requests, [('/internal/config', 'Bearer ' + self.token, True)])
             record, _ = sampler.owner_read('/redirect', time.monotonic() + 2)
             self.assertEqual(record['status'], 302)
             self.assertEqual(witness_requests, [])
+            record, value = sampler.owner_read('/truncated', time.monotonic() + 2)
+            self.assertEqual((record['status'], record['failure'], record['body_base64'], value), (200, 'IO', None, {}))
+            self.assertEqual(record['tls_peer_sha256'], sha256(expected_der).hexdigest())
             record, chain_id = sampler.rpc_read('eth_chainId', [], time.monotonic() + 2)
             self.assertEqual(record['status'], 200)
+            self.assertTrue(all(key not in record for key in ('tls_peer_sha256', 'tls_peer_ip', 'tls_peer_port')))
             self.assertEqual(chain_id, '0x1')
             self.assertEqual(witness_requests, [('/', None, False)])
 
