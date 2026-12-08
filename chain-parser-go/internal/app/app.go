@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -42,6 +43,10 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 	if cfg.Config.Service.Role == "analytics" {
 		return analyticsJob(ctx, cfg)
 	}
+	transport, e := cfg.APIServerTLS()
+	if e != nil {
+		return e
+	}
 	s, e := owner()
 	if e != nil {
 		return e
@@ -54,9 +59,16 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 	if writeTimeout < 5*time.Second {
 		writeTimeout = 5 * time.Second
 	}
-	server := &http.Server{Addr: cfg.Config.API.Listen, Handler: s.Handler(), ReadHeaderTimeout: time.Duration(cfg.Config.Journal.TimeoutMS) * time.Millisecond, ReadTimeout: 5 * time.Second, WriteTimeout: writeTimeout, MaxHeaderBytes: 16384}
+	server := &http.Server{Addr: cfg.Config.API.Listen, Handler: s.Handler(), TLSConfig: transport, ReadHeaderTimeout: time.Duration(cfg.Config.Journal.TimeoutMS) * time.Millisecond, ReadTimeout: 5 * time.Second, WriteTimeout: writeTimeout, MaxHeaderBytes: 16384}
 	fail := make(chan error, 1)
-	go func() { fail <- server.ListenAndServe() }()
+	go func() {
+		listener, err := net.Listen("tcp", server.Addr)
+		if err != nil {
+			fail <- err
+			return
+		}
+		fail <- serveAPI(server, listener)
+	}()
 	ticker := time.NewTicker(time.Duration(cfg.Config.Journal.PollMS) * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -77,6 +89,15 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 		}
 	}
 }
+
+func serveAPI(server *http.Server, listener net.Listener) error {
+	defer listener.Close()
+	if server.TLSConfig != nil {
+		return server.ServeTLS(listener, "", "")
+	}
+	return server.Serve(listener)
+}
+
 func analyticsJob(ctx context.Context, cfg *config.Snapshot) error {
 	if cfg.Config.Service.Mode != "journal" && cfg.Config.Service.Mode != "journal-continuous" {
 		return fmt.Errorf("ANALYTICS_JOURNAL_REQUIRED")

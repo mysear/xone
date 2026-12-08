@@ -21,9 +21,14 @@
   "journal": {
     "transport": "kafka",
     "source_urls": [
-      "http://127.0.0.1:8091",
-      "http://127.0.0.1:8092"
+      "https://chain-parser-go:8091",
+      "https://chain-parser-rust:8092"
     ],
+    "source_tls": {
+      "ca_file": "/run/secrets/parser-server-ca.pem",
+      "cert_file": "/run/secrets/router-client-cert.pem",
+      "key_file": "/run/secrets/router-client-key.pem"
+    },
     "poll_interval_ms": 200,
     "request_timeout_ms": 2000,
     "max_payload_bytes": 8388608,

@@ -68,7 +68,12 @@
     "listen": "127.0.0.1:8091",
     "max_body_bytes": 1048576,
     "requests_per_minute": 120,
-    "auth_token": ""
+    "auth_token": "",
+    "tls": {
+      "ca_file": "/run/secrets/parser-api-client-ca.pem",
+      "cert_file": "/run/secrets/parser-api-server.pem",
+      "key_file": "/run/secrets/parser-api-server.key"
+    }
   },
   "chains": [
     {

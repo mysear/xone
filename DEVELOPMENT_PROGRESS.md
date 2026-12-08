@@ -305,6 +305,14 @@ Go、Rust 的 PostgreSQL 控制面支持显式 `verify-full`，从挂载文件�
 
 本轮验收范围为本地生产连接配置。现场 Broker 仍须强制客户端证书并按 topic、事务 ID 配权，启用 Router 同行检查点时使用 HTTPS。已核定的严格主网组合仍为 12/16，Base Slipstream、Solana 同节点主网证据及独立故障域和主网 SLO 仍待封版验收。
 
+### 解析阶段集中验收第二十五轮（2026-12-08）
+
+Go 与 Rust 正常 Parser 支持使用 mTLS 的私有 HTTP 状态入口，保留 `/internal/` 的 Bearer 鉴权。Router 使用显式 CA 和客户端证书取数，按批准地址验证 HTTPS 身份并选取令牌。owner 与同行检查点分别选客户端，同行请求使用独立的授权地址。Solana Bank 回读保留原配置地址选择凭据，允许 HTTPS 默认端口的规范化。 [生产配置](README.md#kafka--postgresql-集成) · [本地复验命令](integration/README.md#生产连接本地复验)
+
+三进程联验通过。两个 Parser 均在握手拒绝无客户端证书，并拒绝主机名不符及无 Bearer 的访问。授权客户端获得实际 Bootstrap。Router 两链均以 `OWNER_CHECKPOINT_AND_KAFKA` 冷启动恢复，随后读到与 owner 一致的后继引用。Go 启动和配置包、Rust 慢握手与关闭、Router 地址边界与令牌回归，以及共享契约检查均通过。 [三进程证据](integration/artifacts/local/parser-round25.mvpydHMx/owner-http-mtls-final.json) · [Rust listener 回归](integration/artifacts/local/parser-round25.mvpydHMx/rust-listener-test.log) · [Router 凭据回归](integration/artifacts/local/parser-round25.mvpydHMx/router-source-test.log)
+
+此次覆盖现用的 Parser HTTP 入口及 Router 作为客户端的 owner 状态通道。设计中的 gRPC `StateControl`、Router 同行服务端 mTLS 及现场故障域和 SLO 仍待完成。此轮未取得 Base 固定历史证明或 Solana 同节点主网 Bank 的新增输入，严格主网覆盖仍为 12/16。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

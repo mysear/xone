@@ -61,6 +61,11 @@
   },
   "api": {
     "listen": "127.0.0.1:8092",
+    "tls": {
+      "ca_file": "/run/secrets/parser-client-ca.pem",
+      "cert_file": "/run/secrets/parser-server-cert.pem",
+      "key_file": "/run/secrets/parser-server-key.pem"
+    },
     "max_body_bytes": 1048576,
     "requests_per_minute": 120,
     "auth_token": ""

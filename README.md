@@ -74,6 +74,8 @@ make -C integration kafka-smoke-test
 
 生产 Kafka 配置使用 `journal.kafka.security_protocol=SSL` 和 `journal.kafka.allow_plaintext_development=false`。在 `tls_ca_file`、`tls_cert_file`、`tls_key_file` 填写挂载的 PEM 路径，相对路径以服务配置目录解析。Broker 的引导与广播 DNS 名须匹配证书 SAN，监听器须强制验证客户端证书，并按身份限制 topic 和事务 ID。Router 使用只读身份。开发 PostgreSQL 使用显式 `sslmode=disable`，Kafka 使用 `PLAINTEXT`，各自须启用 `allow_plaintext_development`。 [生产连接本地复验](integration/README.md#生产连接本地复验)
 
+解析器的私有 HTTP 状态入口通过 `api.tls` 启用 mTLS。`ca_file` 指定信任的客户端 CA，`cert_file` 和 `key_file` 指定本机服务端证书及私钥。将入口部署在私有网络并为 `/internal/` 配置 `api.auth_token`。Router 从 `journal.source_tls` 加载 Parser 服务端 CA 与专用客户端证书及私钥。`journal.source_urls` 使用与证书匹配的 HTTPS 地址，`journal.source_auth_tokens` 按每个完整地址分别配置令牌。两处 TLS 字段使用相同的文件名，路径相对于各自配置文件。 [HTTP 状态链路复验](integration/README.md#生产连接本地复验)
+
 
 限定V2 Swap事实与隔离analytics Job现按§7.9.7/§16接入同一journal，使用`service.role=analytics`、`service.mode=journal`和独立配置/state目录；完整契约、运行要求、watermark/删除修订及剩余范围见[规范化事实与分析Job](docs/TECHNICAL_REFERENCE.md#normalized-facts-and-analytics)。当前仍无ClickHouse发布或正式分析API。
 

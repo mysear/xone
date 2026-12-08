@@ -452,16 +452,22 @@ impl Api {
             .source_urls
             .iter()
             .map(|source| {
-                format!(
-                    "{}/internal/chains/{chain}/{endpoint}",
-                    source.trim_end_matches('/')
+                (
+                    source.clone(),
+                    format!(
+                        "{}/internal/chains/{chain}/{endpoint}",
+                        source.trim_end_matches('/')
+                    ),
                 )
             })
             .collect();
         let collect = async {
             let mut attempts = stream::iter(paths)
-                .map(|path| async move {
-                    let bytes = self.fetch_raw_limited(&path, 4096).await.ok()?;
+                .map(|(source, path)| async move {
+                    let bytes = self
+                        .fetch_raw_limited(super::StateEndpoint::Owner(&source), &path, 4096)
+                        .await
+                        .ok()?;
                     serde_json::from_slice::<OwnerObservation>(&bytes).ok()
                 })
                 .buffer_unordered(4);

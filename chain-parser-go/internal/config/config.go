@@ -102,6 +102,12 @@ type API struct {
 	RPM                          uint64   `json:"requests_per_minute"`
 	QuoteTimeoutMS               uint64   `json:"quote_timeout_ms"`
 	QuoteConcurrency             int      `json:"quote_concurrency"`
+	TLS                          *APITLS  `json:"tls,omitempty"`
+}
+type APITLS struct {
+	CAFile   string `json:"ca_file"`
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
 }
 type Routing struct {
 	MaxTouchedTicks          *uint64       `json:"max_touched_ticks,omitempty"`
@@ -547,6 +553,18 @@ func Load(path, expected string) (*Snapshot, error) {
 	if e := requireConfigFields(merged); e != nil {
 		return nil, e
 	}
+	for section, value := range merged {
+		if !strings.EqualFold(section, "api") {
+			continue
+		}
+		if api, ok := value.(map[string]any); ok {
+			for key, field := range api {
+				if strings.EqualFold(key, "tls") && field == nil {
+					return nil, errors.New("API_TLS_PROFILE")
+				}
+			}
+		}
+	}
 	var cfg Config
 	if e = strict(merged, &cfg); e != nil {
 		return nil, e
@@ -602,6 +620,9 @@ func Load(path, expected string) (*Snapshot, error) {
 		}
 	}
 	snapshot := &Snapshot{Config: cfg, Release: strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)), PublicHash: public, EconomicHash: economic, Root: root, Token: token, ControlDSN: controlDSN}
+	if _, e := snapshot.APIServerTLS(); e != nil {
+		return nil, e
+	}
 	if cfg.Journal.Transport == "kafka" || cfg.Journal.Kafka.SecurityProtocol == "SSL" {
 		if _, e := snapshot.KafkaTLS(); e != nil {
 			return nil, e
@@ -704,6 +725,9 @@ func (c Config) Validate(expected string) error {
 	}
 	if c.API.Listen == "" || c.API.AuthToken != "" && len(c.API.AuthToken) < 24 || c.API.MaxBody < 1024 || c.API.MaxBody > 8388608 || c.API.RPM == 0 || len(c.Chains) == 0 {
 		return invalid()
+	}
+	if e := c.API.TLS.validate(c.API.AuthToken); e != nil {
+		return e
 	}
 	if expected == "dex-router" && (c.Routing.MaxHops < 1 || c.Routing.MaxHops > 4 || c.Routing.MaxCandidates < 1 || c.Routing.MaxCandidates > 256 || c.Routing.MaxExpansions < 1 || c.Routing.MaxExpansions > 100000 || c.Routing.SplitParts < 1 || c.Routing.SplitParts > 100 || c.Routing.MaxSplits < 1 || c.Routing.MaxSplits > 8 || c.Routing.MaxAge == 0 || c.Routing.TTL == 0) {
 		return invalid()

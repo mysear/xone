@@ -463,7 +463,11 @@ async fn versioned_bank(api: &Api, p: &Prepared) -> Result<Option<BankEvidence>>
             .append_pair("keys", &keys);
         let response = match tokio::time::timeout_at(
             deadline,
-            api.fetch_raw_limited(url.as_str(), response_limit),
+            api.fetch_raw_limited(
+                super::StateEndpoint::Owner(base),
+                url.as_str(),
+                response_limit,
+            ),
         )
         .await
         {

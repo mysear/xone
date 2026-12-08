@@ -2816,6 +2816,7 @@ name = "xone-config"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2910,6 +2911,7 @@ dependencies = [
  "solana-signature",
  "solana-transaction-error",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "wincode",

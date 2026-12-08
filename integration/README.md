@@ -526,6 +526,8 @@ python3 -B integration/tools/acceptance/parser_tls_process.py \
 
 基础设施用例检查客户端证书、服务端主机名和 Kafka topic 权限。三进程用例使用受控 RPC 推进两个 owner，核对 Router 读取到相同的前后两次提交引用。Solana 受控来源使用已有的 [固定 Bank 样本](#首批链区块解析窗口)。现场发布和独立故障域按解析阶段退出条件另行验收。
 
+给三进程命令加 `--owner-http-mtls` 并选择新的输出文件，可同时复验 Parser 的私有 HTTPS 状态入口。用例核对客户端证书、主机名和 Bearer 校验，再核对 Router 从两个 HTTPS owner 冷启动读取 Bootstrap 并消费 Kafka 后继提交。Router 对外接口沿用本机 HTTP，同行检查点使用独立的请求凭据。
+
 ## 本地 Compose 与初始化
 
 ```bash

@@ -39,10 +39,16 @@ def require(condition, reason):
 
 
 class TLSAuthorityFixture:
+    def __init__(self, *, owner_http_tls=False):
+        self.owner_http_tls = owner_http_tls
+
     def __enter__(self):
         with ExitStack() as startup:
             BASE.mkdir(parents=True, exist_ok=True)
             self.directory = Path(startup.enter_context(tempfile.TemporaryDirectory(prefix='xone-tls-', dir=BASE)))
+            if self.owner_http_tls:
+                self.http_directory = Path(startup.enter_context(
+                    tempfile.TemporaryDirectory(prefix='xone-owner-http-tls-', dir=BASE)))
             self.pg_port, self.kafka_port = port(), port()
             while self.kafka_port in (self.pg_port, 9093):
                 self.kafka_port = port()
@@ -65,19 +71,23 @@ class TLSAuthorityFixture:
              '-subj', '/CN=XONE Local TLS CA', '-keyout', ca_key, '-out', ca,
              '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign'])
 
-        def issue(name, cn, usages, san=''):
-            key, csr = (self.directory / (name + ext) for ext in ('.key', '.csr'))
-            extfile = private_file(self.directory / (name + '.ext'),
+        def issue(name, cn, usages, san='', *, directory=self.directory):
+            key, csr = (directory / (name + ext) for ext in ('.key', '.csr'))
+            extfile = private_file(directory / (name + '.ext'),
                                    'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
                                    f'extendedKeyUsage={usages}\n' + san)
             run(['openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + cn,
                  '-keyout', key, '-out', csr])
             run(['openssl', 'x509', '-req', '-in', csr, '-CA', ca, '-CAkey', ca_key, '-CAcreateserial',
-                 '-days', '1', '-extfile', extfile, '-out', self.directory / (name + '.pem')])
+                 '-days', '1', '-extfile', extfile, '-out', directory / (name + '.pem')])
 
         dns_san = 'subjectAltName=DNS:localhost\n'
         issue('pg-server', 'localhost', 'serverAuth', dns_san)
         issue('kafka-server', 'localhost', 'serverAuth,clientAuth', dns_san)
+        if self.owner_http_tls:
+            issue('go-http', 'localhost', 'serverAuth', dns_san, directory=self.http_directory)
+            issue('rust-http', 'localhost', 'serverAuth', dns_san, directory=self.http_directory)
+            issue('router-http', 'xone_router_owner_client', 'clientAuth', directory=self.http_directory)
         for role, name in {**PG_ROLES, 'router': 'xone_router', 'admin': 'fixture_admin',
                            'ungranted': 'fixture_ungranted'}.items():
             issue(role, name, 'clientAuth')
@@ -206,6 +216,11 @@ class TLSAuthorityFixture:
                     security_protocol='SSL', allow_plaintext_development=False,
                     tls_ca_file=str(self.directory / 'ca.pem'), tls_cert_file=str(self.directory / f'{role}.pem'),
                     tls_key_file=str(self.directory / f'{role}.key'))
+
+    def http_tls_fields(self, role):
+        require(self.owner_http_tls and role in (*CHAINS, 'router'), 'invalid owner HTTP TLS role')
+        return dict(ca_file=str(self.directory / 'ca.pem'), cert_file=str(self.http_directory / f'{role}-http.pem'),
+                    key_file=str(self.http_directory / f'{role}-http.key'))
 
     def kafka_tls_handshake(self, server_name, identity):
         context = ssl.create_default_context(cafile=self.directory / 'ca.pem')

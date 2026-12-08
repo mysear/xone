@@ -310,6 +310,7 @@ pub struct Api {
     chain_sync: Arc<BTreeMap<String, ChainSync>>,
     applied_cursors: AppliedCursors,
     pub config: Arc<ConfigSnapshot>,
+    owner_tls_client: Option<reqwest::Client>,
     pub replica: Arc<Replica>,
     pub logger: Logger,
     cache: Arc<Mutex<BTreeMap<String, Cached>>>,
@@ -326,9 +327,40 @@ pub struct Api {
     rate: Arc<Mutex<(u64, u64)>>,
     pub metrics: Arc<Metrics>,
 }
+
+enum StateEndpoint<'a> {
+    Owner(&'a str),
+    Peer(&'a str),
+}
+
+fn state_url_in_scope(path: &str, base: &str) -> bool {
+    let (Ok(path), Ok(base)) = (reqwest::Url::parse(path), reqwest::Url::parse(base)) else {
+        return false;
+    };
+    path.origin() == base.origin()
+        && path
+            .path()
+            .strip_prefix(base.path().trim_end_matches('/'))
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
 impl Api {
     pub fn new(config: ConfigSnapshot) -> Result<Self> {
         config.config.validate("dex-router")?;
+        let journal = &config.config.journal;
+        let owner_tls_client = match &journal.source_tls {
+            Some(tls) => Some(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .https_only(true)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_millis(journal.request_timeout_ms))
+                    .use_preconfigured_tls(tls.client_config(&config.root)?)
+                    .build()
+                    .map_err(|_| err("STATE_CLIENT_CONFIG"))?,
+            ),
+            None => None,
+        };
         let local_simulation = local_simulation::LocalSimulation::load(&config)?;
         let solana_sbf = if config.config.api.solana_runtime_manifest.is_empty() {
             None
@@ -391,6 +423,7 @@ impl Api {
             chain_sync: Arc::new(chain_sync),
             applied_cursors: Arc::new(Mutex::new(BTreeMap::new())),
             config: Arc::new(config),
+            owner_tls_client,
             replica: Arc::new(Replica::new(owners)),
             logger,
             cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1631,34 +1664,67 @@ impl Api {
         );
         Ok(())
     }
-    async fn fetch(&self, path: &str) -> Result<Value> {
-        serde_json::from_slice(&self.fetch_raw(path).await?).map_err(|_| err("STATE_SOURCE_JSON"))
+    async fn fetch(&self, source: &str, path: &str) -> Result<Value> {
+        serde_json::from_slice(&self.fetch_raw(source, path).await?)
+            .map_err(|_| err("STATE_SOURCE_JSON"))
     }
-    async fn fetch_raw(&self, path: &str) -> Result<Vec<u8>> {
-        self.fetch_raw_limited(path, self.config.config.journal.max_payload_bytes)
-            .await
+    async fn fetch_raw(&self, source: &str, path: &str) -> Result<Vec<u8>> {
+        self.fetch_raw_limited(
+            StateEndpoint::Owner(source),
+            path,
+            self.config.config.journal.max_payload_bytes,
+        )
+        .await
     }
-    async fn fetch_raw_limited(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(
-                self.config.config.journal.request_timeout_ms,
-            ))
-            .build()
-            .map_err(|_| err("STATE_CLIENT_CONFIG"))?;
-        let token = self
-            .config
-            .config
-            .journal
-            .source_auth_tokens
-            .iter()
-            .filter(|(source, _)| {
-                path.strip_prefix(source.trim_end_matches('/'))
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-            })
-            .max_by_key(|(source, _)| source.trim_end_matches('/').len())
-            .map(|(_, token)| token);
+    async fn fetch_raw_limited(
+        &self,
+        endpoint: StateEndpoint<'_>,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let journal = &self.config.config.journal;
+        let (client, token) = match endpoint {
+            StateEndpoint::Owner(base) if self.owner_tls_client.is_some() => {
+                if !journal.source_urls.iter().any(|url| url == base)
+                    || !state_url_in_scope(path, base)
+                {
+                    return Err(err("STATE_SOURCE_TLS_SCOPE"));
+                }
+                (
+                    self.owner_tls_client.as_ref(),
+                    journal.source_auth_tokens.get(base),
+                )
+            }
+            StateEndpoint::Peer(base) => {
+                if !journal.checkpoint_peer_urls.iter().any(|url| url == base)
+                    || !state_url_in_scope(path, base)
+                {
+                    return Err(err("STATE_PEER_SCOPE"));
+                }
+                (None, journal.source_auth_tokens.get(base))
+            }
+            StateEndpoint::Owner(_) => {
+                let token = journal
+                    .source_auth_tokens
+                    .iter()
+                    .filter(|(base, _)| {
+                        path.strip_prefix(base.trim_end_matches('/'))
+                            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                    })
+                    .max_by_key(|(base, _)| base.trim_end_matches('/').len())
+                    .map(|(_, token)| token);
+                (None, token)
+            }
+        };
+        let client = match client {
+            Some(client) => client.clone(),
+            None => reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_millis(journal.request_timeout_ms))
+                .build()
+                .map_err(|_| err("STATE_CLIENT_CONFIG"))?,
+        };
         let request = client.get(path);
         let request = match token {
             Some(token) if !token.is_empty() => request.bearer_auth(token),
@@ -1689,7 +1755,7 @@ impl Api {
     }
     async fn sync_source(&self, source: &str, chain: &str) -> Result<()> {
         let snapshot: Snapshot = serde_json::from_value(
-            self.fetch(&format!("{source}/internal/chains/{chain}/baseline"))
+            self.fetch(source, &format!("{source}/internal/chains/{chain}/baseline"))
                 .await?,
         )
         .map_err(|_| err("BASELINE_SCHEMA"))?;
@@ -1730,7 +1796,7 @@ impl Api {
                     return self.replica.restore_owner_checkpoint(snapshot);
                 }
                 let records: Vec<Record> = serde_json::from_value(
-                    self.fetch(&format!(
+                    self.fetch(source, &format!(
                         "{source}/internal/chains/{chain}/journal?after={}",
                         reference.journal_seq
                     ))
@@ -3633,6 +3699,24 @@ mod recovery_tests {
 #[cfg(test)]
 mod source_auth_tests {
     use super::*;
+
+    #[test]
+    fn state_scope_matches_normalized_origin_and_path_boundary() {
+        let base = "https://parser.example:443/owner";
+        assert!(state_url_in_scope(
+            "https://parser.example/owner/internal/chains/solana:localnet/execution-bank?slot=5",
+            base,
+        ));
+        for outside in [
+            "http://parser.example/owner/internal/test",
+            "https://parser.example:444/owner/internal/test",
+            "https://parser.example.attacker.invalid/owner/internal/test",
+            "https://parser.example/owner-other/internal/test",
+            "https://parser.example/owner/../peer/internal/test",
+        ] {
+            assert!(!state_url_in_scope(outside, base), "{outside}");
+        }
+    }
     #[tokio::test]
     async fn upstream_auth_is_independent_of_inbound_api_auth() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3664,7 +3748,9 @@ mod source_auth_tests {
             "other-upstream-root-token-123456".into(),
         );
         let api = Api::new(config).unwrap();
-        let result = api.fetch_raw(&format!("{source}/a/internal/test")).await;
+        let result = api
+            .fetch_raw(&format!("{source}/a"), &format!("{source}/a/internal/test"))
+            .await;
         server.abort();
         assert_eq!(result.unwrap(), b"source-ok");
     }

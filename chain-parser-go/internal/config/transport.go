@@ -3,9 +3,43 @@ package config
 import (
 	"crypto/tls"
 	"errors"
+	"strings"
 
 	"xone/chain-parser-go/internal/mtls"
 )
+
+func (k *APITLS) validate(token string) error {
+	if k == nil {
+		return nil
+	}
+	if strings.TrimSpace(k.CAFile) == "" || strings.TrimSpace(k.CertFile) == "" || strings.TrimSpace(k.KeyFile) == "" {
+		return errors.New("API_TLS_PROFILE")
+	}
+	if len(strings.TrimSpace(token)) < 24 {
+		return errors.New("API_TLS_AUTH_REQUIRED")
+	}
+	return nil
+}
+
+// APIServerTLS provides the same fail-closed transport for config preflight
+// and startup. The existing internal API bearer check remains in its handler.
+func (s *Snapshot) APIServerTLS() (*tls.Config, error) {
+	k := s.Config.API.TLS
+	if k == nil {
+		return nil, nil
+	}
+	if err := k.validate(s.Token); err != nil {
+		return nil, err
+	}
+	cfg, err := mtls.Load(s.Resolve(k.CAFile), s.Resolve(k.CertFile), s.Resolve(k.KeyFile))
+	if err != nil {
+		return nil, errors.New("API_TLS_MATERIAL")
+	}
+	cfg.ClientCAs = cfg.RootCAs
+	cfg.RootCAs = nil
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	return cfg, nil
+}
 
 func (k Kafka) hasTLSFiles() bool {
 	return k.TLSCAFile != "" || k.TLSCertFile != "" || k.TLSKeyFile != ""

@@ -36,6 +36,8 @@ mod scope_runtime;
 use scope_runtime::ScopeMaterial;
 #[path = "service_startup.rs"]
 mod startup_isolation;
+#[path = "service_tls_listener.rs"]
+mod tls_listener;
 
 #[path = "service_chain_workers.rs"]
 mod chain_workers;
@@ -1152,6 +1154,21 @@ pub(super) async fn serve_started_until(
     listener: tokio::net::TcpListener,
     signal: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    let tls = parser
+        .config
+        .config
+        .api
+        .tls
+        .as_ref()
+        .map(|files| files.server_config(&parser.config.root))
+        .transpose();
+    let tls = match tls {
+        Ok(config) => config,
+        Err(error) => {
+            parser.close().await;
+            return Err(error);
+        }
+    };
     let background = parser.clone();
     let task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(
@@ -1168,12 +1185,20 @@ pub(super) async fn serve_started_until(
         }
     });
     let stop = parser.stream_stop.clone();
-    let result = axum::serve(listener, parser.handler())
-        .with_graceful_shutdown(async move {
-            signal.await;
-            stop.send_replace(true);
-        })
-        .await;
+    let graceful = async move {
+        signal.await;
+        stop.send_replace(true);
+    };
+    let result = match tls {
+        Some(config) => {
+            axum::serve(tls_listener::TlsListener::new(listener, config), parser.handler())
+                .with_graceful_shutdown(graceful)
+                .await
+        }
+        None => axum::serve(listener, parser.handler())
+            .with_graceful_shutdown(graceful)
+            .await,
+    };
     parser.stream_stop.send_replace(true);
     let _ = task.await;
     parser.close().await;

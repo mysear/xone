@@ -51,7 +51,9 @@ impl Api {
                 let chain = chain.to_owned();
                 async move {
                     let path = format!("{source}/internal/chains/{chain}/peer-checkpoint");
-                    let raw = api.fetch_raw_limited(&path, 65536).await?;
+                    let raw = api
+                        .fetch_raw_limited(super::StateEndpoint::Peer(&source), &path, 65536)
+                        .await?;
                     let candidate = serde_json::from_slice::<PeerCheckpoint>(&raw)
                         .map_err(|_| err("CHECKPOINT_PEER_RESPONSE_INVALID"))?;
                     let boot = api.attest_peer_checkpoint(&chain, candidate).await?;

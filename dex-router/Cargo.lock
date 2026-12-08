@@ -3844,6 +3844,7 @@ name = "xone-config"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",

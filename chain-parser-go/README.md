@@ -54,6 +54,8 @@ history:
 
 开发配置通过 MEV Blocker 和 PublicNode 连接 Ethereum 主网，以 finalized 块锚定 Uniswap V2 DAI/WETH 池，核验正文、回执和状态证明。服务监听本机 8091 端口，测试配置供本地回归使用。部署时需填写真实 RPC、Kafka 和 PostgreSQL 地址，并挂载认证材料。PostgreSQL 的 DSN secret 须显式包含 `sslmode=verify-full`、`sslrootcert`、`sslcert` 和 `sslkey`。客户端在 PostgreSQL 启动认证前完成 TLS 握手，验证服务端证书和主机名，并要求服务端请求客户端证书。Kafka 使用 `security_protocol=SSL` 及 `tls_ca_file`、`tls_cert_file`、`tls_key_file`，broker 需强制验证客户端证书。`--check-config` 会读取证书和私钥，检查证书格式与密钥匹配情况。
 
+生产模板的 HTTP API 通过 `api.tls` 启用 mTLS，三个文件分别是客户端 CA、服务端证书和服务端私钥。相对路径以服务配置目录为基准。客户端访问监听器须提供受信任的客户端证书，`/internal/` 同时继续使用 `api.auth_token`。开发配置省略 `api.tls` 时沿用 HTTP。gRPC StateControl 的 mTLS 仍待接入。
+
 原生区块模式下，移动链头、Avalanche 已结算头和报价最新头查询遇到暂不可用的 RPC 时，可在同一总期限、响应字节与头部配额内尝试备用来源。已有正向观察时继续核对固定高度和哈希。确认目标后，备用来源按同一高度读取正文及复核，明确冲突立即终止。正常区块发布仍执行收到的正文、回执和来源见证检查。
 
 固定块账户证明遇到主源不可用、限流、单源超时或缺少证明方法时，可在同一执行状态根和剩余预算内改查备用来源。备用来源须自行通过链 ID 与 genesis 检查，验证通过后供同一池的后续账户查询优先使用。配置 `proof_rpc_url` 时由指定来源提供账户证明。

@@ -48,6 +48,7 @@ impl Api {
     async fn checkpoint_catalog(&self, source: &str, chain: &str) -> Result<Catalog> {
         let raw = self
             .fetch_raw_limited(
+                super::StateEndpoint::Owner(source),
                 &format!("{source}/internal/chains/{chain}/checkpoint-catalog"),
                 65536,
             )
@@ -146,7 +147,7 @@ impl Api {
     }
     pub(crate) async fn owner_bootstrap(&self, source: &str, chain: &str) -> Result<Bootstrap> {
         let raw = self
-            .fetch_raw(&format!("{source}/internal/chains/{chain}/bootstrap"))
+            .fetch_raw(source, &format!("{source}/internal/chains/{chain}/bootstrap"))
             .await?;
         xone_kafka_transport::decode_bootstrap(&raw)
     }
@@ -161,6 +162,7 @@ impl Api {
     async fn recovery_catalog(&self, source: &str, chain: &str) -> Result<RecoveryCatalog> {
         let raw = self
             .fetch_raw_limited(
+                super::StateEndpoint::Owner(source),
                 &format!("{source}/internal/chains/{chain}/checkpoint-recovery-catalog"),
                 65536,
             )

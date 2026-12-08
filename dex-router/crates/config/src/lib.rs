@@ -7,6 +7,8 @@ pub use evm_preparation::{
 mod lfj;
 mod kafka;
 pub use kafka::Kafka;
+mod tls;
+pub use tls::TlsFiles;
 mod meteora;
 mod pancake_bsc_lm;
 mod pancake_lm;
@@ -83,6 +85,8 @@ pub struct Journal {
     pub kafka: Kafka,
     pub transport: String,
     pub source_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tls: Option<TlsFiles>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoint_peer_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -99,6 +103,8 @@ config_struct!(State {
 #[serde(deny_unknown_fields)]
 pub struct Api {
     pub listen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsFiles>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1087,6 +1093,14 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
         keys.iter().any(|key| value.get(*key).is_some())
     }
 
+    if value["api"].get("tls").is_some_and(serde_json::Value::is_null)
+        || value["journal"]
+            .get("source_tls")
+            .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(err("CONFIG_SCHEMA_MISMATCH"));
+    }
+
     // The role-specific schemas previously rejected these keys even when their
     // values were empty. Check the document before serde supplies defaults.
     let foreign_key = match expected {
@@ -1191,6 +1205,12 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     config.validate(expected)?;
     if config.journal.transport == "kafka" {
         config.journal.kafka.connection(&root)?;
+    }
+    if let Some(tls) = &config.api.tls {
+        tls.server_config(&root)?;
+    }
+    if let Some(tls) = &config.journal.source_tls {
+        tls.client_config(&root)?;
     }
     let token = config.api.auth_token.clone();
     let mut public_value = value;
@@ -1503,6 +1523,27 @@ impl Config {
             return Err(fail());
         }
         let j = &self.journal;
+        let valid_state_token = |value: &str| {
+            (24..=8192).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
+        };
+        if self.api.tls.is_some()
+            && (expected != "chain-parser-rust" || !valid_state_token(&self.api.auth_token))
+        {
+            return Err(err("STATE_TLS_LISTENER_CONFIG_INVALID"));
+        }
+        if j.source_tls.is_some()
+            && (expected != "dex-router"
+                || j.source_urls.is_empty()
+                || j.source_urls.iter().any(|source| {
+                    checkpoint_store::validate_base_url(source, false).is_err()
+                        || !j
+                            .source_auth_tokens
+                            .get(source)
+                            .is_some_and(|token| valid_state_token(token))
+                }))
+        {
+            return Err(err("STATE_SOURCE_TLS_CONFIG_INVALID"));
+        }
         if h.solana_archive_offload
             && (expected != "chain-parser-rust" || !h.enabled || j.checkpoint_store.is_none())
         {
@@ -1520,10 +1561,10 @@ impl Config {
                 if checkpoint_store::validate_base_url(url, j.kafka.allow_plaintext_development)
                     .is_err()
                     || !seen.insert(url)
-                    || !j.source_auth_tokens.get(url).is_some_and(|token| {
-                        (24..=8192).contains(&token.len())
-                            && token.bytes().all(|c| c.is_ascii_graphic())
-                    })
+                    || !j
+                        .source_auth_tokens
+                        .get(url)
+                        .is_some_and(|token| valid_state_token(token))
                 {
                     return Err(err("CHECKPOINT_PEER_CONFIG_INVALID"));
                 }
