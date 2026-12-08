@@ -1,6 +1,10 @@
-use std::{future::Future, sync::Arc, time::Duration};
+mod postgres_tls;
+
+use std::{future::Future, path::Path, sync::Arc, time::Duration};
+
+use postgres_tls::ConnectionConfig;
 use tokio::{sync::Mutex, task::JoinHandle};
-use tokio_postgres::{Client, Config, NoTls, Row};
+use tokio_postgres::{Client, NoTls, Row};
 use xone_domain::{err, Result, SnapshotRef};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -22,7 +26,7 @@ pub struct Postgres {
     connection: Arc<PostgresConnection>,
 }
 struct PostgresConnection {
-    config: Config,
+    config: ConnectionConfig,
     client: Mutex<ConnectionClient>,
 }
 
@@ -51,16 +55,14 @@ fn lease(row: Option<Row>, chain: &str, owner: &str, assignment: u64, holder: &s
         journal_seq: values[4],
     })
 }
+
+pub fn validate_dsn(dsn: &str, allow_plaintext: bool, secret_dir: &Path) -> Result<()> {
+    ConnectionConfig::parse(dsn, allow_plaintext, secret_dir).map(|_| ())
+}
+
 impl Postgres {
-    pub async fn open(dsn: &str) -> Result<Self> {
-        let config: Config = dsn.parse().map_err(|_| err("CONTROL_DSN_INVALID"))?;
-        if config.get_ssl_mode() != tokio_postgres::config::SslMode::Disable
-            || config.get_hosts().is_empty()
-            || config.get_dbname().is_none()
-            || config.get_user().is_none()
-        {
-            return Err(err("CONTROL_EXPLICIT_DEVELOPMENT_DSN_REQUIRED"));
-        }
+    pub async fn open(dsn: &str, allow_plaintext: bool, secret_dir: &Path) -> Result<Self> {
+        let config = ConnectionConfig::parse(dsn, allow_plaintext, secret_dir)?;
         let client = tokio::time::timeout(CONNECT_TIMEOUT, Self::connect(&config))
             .await
             .map_err(|_| err("CONTROL_CONNECT"))??;
@@ -75,14 +77,28 @@ impl Postgres {
         })
     }
 
-    async fn connect(config: &Config) -> Result<Arc<Client>> {
-        let (client, connection) = config
-            .connect(NoTls)
-            .await
-            .map_err(|_| err("CONTROL_CONNECT"))?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+    async fn connect(config: &ConnectionConfig) -> Result<Arc<Client>> {
+        let client = if let Some(tls) = &config.tls {
+            let (client, connection) = config
+                .postgres
+                .connect(tls.clone())
+                .await
+                .map_err(|_| err("CONTROL_CONNECT"))?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+        } else {
+            let (client, connection) = config
+                .postgres
+                .connect(NoTls)
+                .await
+                .map_err(|_| err("CONTROL_CONNECT"))?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+        };
         Ok(Arc::new(client))
     }
 
@@ -94,7 +110,10 @@ impl Postgres {
             .await
     }
 
-    async fn client_with<F>(&self, connect: impl FnOnce(Config) -> F + Send) -> Result<Arc<Client>>
+    async fn client_with<F>(
+        &self,
+        connect: impl FnOnce(ConnectionConfig) -> F + Send,
+    ) -> Result<Arc<Client>>
     where
         F: Future<Output = Result<Arc<Client>>> + Send + 'static,
     {
@@ -366,10 +385,76 @@ mod tests {
         (lease, reference)
     }
 
+    async fn terminate_fixture_client(admin: &Client, closed: &Client) {
+        // Match the exact backend. The observer cannot terminate itself or a
+        // different database session reusing the same process ID.
+        let backend = closed
+            .query_one(
+                "SELECT pid, backend_start::text FROM pg_stat_activity WHERE pid=pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap();
+        let pid: i32 = backend.get(0);
+        let started: String = backend.get(1);
+        let terminated = admin
+            .query_one(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE pid=$1 AND backend_start::text=$2 AND pid<>pg_backend_pid()
+                   AND datname=current_database() AND usename=current_user",
+                &[&pid, &started],
+            )
+            .await
+            .unwrap();
+        assert!(terminated.get::<_, bool>(0));
+        tokio::time::timeout(CONNECT_TIMEOUT, async {
+            while !closed.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("terminated backend must close the original client");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with certificate authentication"]
+    async fn reconnect_preserves_verified_postgres_tls() {
+        let path = std::env::var_os("XONE_AUTHORITY_TLS_TEST_DSN_FILE")
+            .map(std::path::PathBuf::from)
+            .expect("isolated TLS PG DSN required");
+        let secret_dir = path.parent().expect("isolated TLS PG secret directory required");
+        let dsn = std::fs::read_to_string(&path).expect("isolated TLS PG secret required");
+        let pg = Postgres::open(dsn.trim(), false, secret_dir).await.unwrap();
+        let observer = Postgres::open(dsn.trim(), false, secret_dir).await.unwrap();
+        let chain = format!("solana:control-reconnect-tls-{}", std::process::id());
+        let (lease, reference) = commit_fixture(&pg, &chain).await;
+
+        async fn assert_peer_certificate(client: &Client) {
+            let row = client
+                .query_one(
+                    "SELECT ssl AND client_dn IS NOT NULL FROM pg_stat_ssl WHERE pid=pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert!(row.get::<_, bool>(0));
+        }
+
+        let closed = pg.client().await.unwrap();
+        assert_peer_certificate(&closed).await;
+        let admin = observer.client().await.unwrap();
+        terminate_fixture_client(&admin, &closed).await;
+        pg.check_committed_reference(&lease, &reference).await.unwrap();
+        let next = pg.client().await.unwrap();
+        assert!(!Arc::ptr_eq(&next, &closed));
+        assert_peer_certificate(&next).await;
+        pg.release(&lease).await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires the isolated authority PostgreSQL schema"]
     async fn reassignment_fences_rust_lease_before_expiry() {
-        let pg = Postgres::open(&isolated_dsn()).await.unwrap();
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new(".")).await.unwrap();
         let chain = format!("solana:control-assignment-{}", std::process::id());
         let owner = "chain-parser-rust";
         let (lease, mut reference) = commit_fixture(&pg, &chain).await;
@@ -398,42 +483,15 @@ mod tests {
     #[ignore = "requires the isolated authority PostgreSQL schema"]
     async fn reconnect_preserves_committed_reference_and_owner_fence() {
         let dsn = isolated_dsn();
-        let pg = Postgres::open(&dsn).await.unwrap();
-        let observer = Postgres::open(&dsn).await.unwrap();
+        let pg = Postgres::open(&dsn, true, Path::new(".")).await.unwrap();
+        let observer = Postgres::open(&dsn, true, Path::new(".")).await.unwrap();
         let admin = observer.client().await.unwrap();
         let chain = format!("solana:control-reconnect-{}", std::process::id());
         let owner = "chain-parser-rust";
         let (lease, mut reference) = commit_fixture(&pg, &chain).await;
 
-        // Bind the target to the backend of this exact client. The independent
-        // connection cannot terminate itself or another database/user session.
         let closed = pg.client().await.unwrap();
-        let backend = closed
-            .query_one(
-                "SELECT pid, backend_start::text FROM pg_stat_activity WHERE pid=pg_backend_pid()",
-                &[],
-            )
-            .await
-            .unwrap();
-        let pid: i32 = backend.get(0);
-        let started: String = backend.get(1);
-        let terminated = admin
-            .query_one(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-                 WHERE pid=$1 AND backend_start::text=$2 AND pid<>pg_backend_pid()
-                   AND datname=current_database() AND usename=current_user",
-                &[&pid, &started],
-            )
-            .await
-            .unwrap();
-        assert!(terminated.get::<_, bool>(0));
-        tokio::time::timeout(CONNECT_TIMEOUT, async {
-            while !closed.is_closed() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("terminated backend must close the original client");
+        terminate_fixture_client(&admin, &closed).await;
 
         let (handshake_started, started) = tokio::sync::oneshot::channel();
         let (allow_handshake, allowed) = tokio::sync::oneshot::channel();

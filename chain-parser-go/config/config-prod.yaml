@@ -34,8 +34,11 @@
       "chunk_bytes": 65536,
       "transaction_timeout_ms": 10000,
       "max_tail_records": 4096,
-      "security_protocol": "PLAINTEXT",
-      "allow_plaintext_development": false
+      "security_protocol": "SSL",
+      "allow_plaintext_development": false,
+      "tls_ca_file": "/run/secrets/kafka-ca.pem",
+      "tls_cert_file": "/run/secrets/kafka-client.pem",
+      "tls_key_file": "/run/secrets/kafka-client.key"
     },
     "raw_evidence": {
       "max_bytes": 536870912,

@@ -32,6 +32,7 @@ prost = "0.14"
 [dependencies]
 xone-domain = { path = "crates/domain" }
 xone-config = { path = "crates/config" }
+xone-control = { path = "crates/control" }
 xone-observability = { path = "crates/observability" }
 xone-solana-ingest = { path = "crates/solana-ingest" }
 tokio.workspace = true

@@ -202,8 +202,8 @@ impl Api {
                         .ok_or_else(|| err("CHECKPOINT_REPLAY_DEADLINE"))
                 };
                 let k = &cfg.config.journal.kafka;
-                let mut reader = xone_kafka_transport::Reader::open(
-                    &k.brokers,
+                let mut reader = xone_kafka_transport::Reader::open_with_connection(
+                    &k.connection(&cfg.root)?,
                     &format!("quote.{}.{}", chain_key, k.replica_id),
                     &boot.cursor,
                     &boot.snapshot.reference,

@@ -295,6 +295,16 @@ Base Slipstream 固定用例的只解析采集按原 RPC 来源和区块哈希�
 
 解析封版仍需 Base Slipstream 固定 `48157125–48157130` 原窗的历史状态证明及正常 owner 重启，Solana 三个主网组合的同节点 Bank、独立 finalized 与范围交接，及现场发布、物理故障域和主网 SLO。先完成这些独立项并复用已锁定的窗口；阶段封版时再用合并后的同一候选跑严格汇总。兑换量计算及真实兑换按阶段顺序推进。
 
+### 解析阶段集中验收第二十四轮（2026-12-08）
+
+Go、Rust 的 PostgreSQL 控制面支持显式 `verify-full`，从挂载文件读取 CA 与客户端证书。两个解析器都在发送 PostgreSQL 启动消息之前确认服务端请求了客户端证书。Rust 断链后沿用原验证配置。Kafka 的写入、恢复回读、Go 只读分析和 Router 的正常读取及检查点回读均接入 `SSL` 配置。保留显式开发明文配置，生产配置拒绝混用明文开关。 [配置说明](README.md#kafka--postgresql-集成)
+
+本机隔离 PostgreSQL／Kafka 的 14 项真实基础设施检查通过。验证了证书请求、服务端名称、角色对应以及 Kafka 两主题的读写隔离。三份正常服务二进制通过受控 RPC 进程联验。Go owner 从块 100 的 journal 序号 1 推进到块 102 的序号 3，Rust owner 从 slot `474982170` 的序号 1 推进到 `474982171` 的序号 2，Router 前后均匹配两个 owner 的提交引用。Rust 另在终止真实 PostgreSQL 会话后重连，核对新旧会话都具有客户端证书身份并读回原提交。 [基础设施结果](integration/artifacts/local/parser-round24.eQk4Ic1Q/tls-fixture.log) · [三进程证据](integration/artifacts/local/parser-round24.eQk4Ic1Q/parser-tls-process-final.json) · [TLS 重连回归](integration/artifacts/local/parser-round24.eQk4Ic1Q/rust-tls-reconnect.log)
+
+同步 Rust Parser 与 Router 共有的 Solana 独立见证校验，把 PostgreSQL 凭据预检放在 Rust Parser 入口。共享源码检查和 342 项合约文件核对通过。同步后重新构建两个 Rust 服务，配置回归及三进程联验通过。Go 控制面、配置、日志传输、服务和分析五个包的回归也全部通过。 [共享契约检查](integration/artifacts/local/parser-round24.eQk4Ic1Q/shared-contracts-final.log) · [Go 回归](integration/artifacts/local/parser-round24.eQk4Ic1Q/go-final-test.log)
+
+本轮验收范围为本地生产连接配置。现场 Broker 仍须强制客户端证书并按 topic、事务 ID 配权，启用 Router 同行检查点时使用 HTTPS。已核定的严格主网组合仍为 12/16，Base Slipstream、Solana 同节点主网证据及独立故障域和主网 SLO 仍待封版验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

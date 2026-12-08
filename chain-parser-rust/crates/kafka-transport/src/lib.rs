@@ -1,10 +1,12 @@
 pub mod checkpoint;
+mod connection;
+pub use connection::BrokerConnection;
 use prost::Message as ProstMessage;
 use rdkafka::{
     consumer::{BaseConsumer, Consumer},
     producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, ProducerContext},
     util::Timeout,
-    ClientConfig, Message, Offset, TopicPartitionList,
+    Message, Offset, TopicPartitionList,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -239,9 +241,26 @@ impl KafkaProducer {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::open_with_connection(
+            &BrokerConnection::plaintext(brokers),
+            topic,
+            transaction_id,
+            chunk_bytes,
+            max_bytes,
+            timeout,
+        )
+    }
+
+    pub fn open_with_connection(
+        connection: &BrokerConnection,
+        topic: &str,
+        transaction_id: &str,
+        chunk_bytes: usize,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
         let delivery = Delivery::default();
-        let producer: BaseProducer<Delivery> = ClientConfig::new()
-            .set("bootstrap.servers", brokers.join(","))
+        let producer: BaseProducer<Delivery> = connection.client_config()
             .set("transactional.id", transaction_id)
             .set("transaction.timeout.ms", timeout.as_millis().to_string())
             .set("enable.idempotence", "true")
@@ -405,11 +424,31 @@ impl Reader {
         max_tail: usize,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::open_with_connection(
+            &BrokerConnection::plaintext(brokers),
+            group,
+            cursor,
+            reference,
+            max_bytes,
+            max_tail,
+            timeout,
+        )
+    }
+
+    pub fn open_with_connection(
+        connection: &BrokerConnection,
+        group: &str,
+        cursor: &Cursor,
+        reference: &SnapshotRef,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
         if reference.journal_seq == 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
         }
         Self::open_for_fence(
-            brokers,
+            connection,
             group,
             cursor,
             ReaderFence::Anchored(reference.clone()),
@@ -429,7 +468,7 @@ impl Reader {
         timeout: Duration,
     ) -> Result<Self> {
         Self::open_for_fence(
-            brokers,
+            &BrokerConnection::plaintext(brokers),
             group,
             cursor,
             ReaderFence::Sequence(0),
@@ -440,7 +479,7 @@ impl Reader {
     }
 
     fn open_for_fence(
-        brokers: &[String],
+        connection: &BrokerConnection,
         group: &str,
         cursor: &Cursor,
         fence: ReaderFence,
@@ -451,8 +490,7 @@ impl Reader {
         if cursor.partition != 0 || cursor.offset < 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
         }
-        let consumer: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", brokers.join(","))
+        let consumer: BaseConsumer = connection.client_config()
             .set("group.id", group)
             .set("isolation.level", "read_committed")
             .set("enable.auto.commit", "false")
@@ -571,7 +609,7 @@ pub fn tail(
     timeout: Duration,
 ) -> Result<(Option<Unit>, Cursor)> {
     read_tail(
-        brokers,
+        &BrokerConnection::plaintext(brokers),
         topic,
         max_bytes,
         max_records,
@@ -597,9 +635,27 @@ pub fn tail_with_sequence(
     timeout: Duration,
     sequence: Option<u64>,
 ) -> Result<(Option<Unit>, Option<TailMatch>)> {
+    tail_with_connection(
+        &BrokerConnection::plaintext(brokers),
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        sequence,
+    )
+}
+
+pub fn tail_with_connection(
+    connection: &BrokerConnection,
+    topic: &str,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    sequence: Option<u64>,
+) -> Result<(Option<Unit>, Option<TailMatch>)> {
     let mut matched: Option<TailMatch> = None;
     let (latest, _) = read_tail(
-        brokers,
+        connection,
         topic,
         max_bytes,
         max_records,
@@ -628,7 +684,7 @@ pub fn checkpoint_at(
     timeout: Duration,
 ) -> Result<Unit> {
     checkpoint_at_with_policy(
-        brokers,
+        &BrokerConnection::plaintext(brokers),
         cursor,
         max_bytes,
         max_records,
@@ -646,8 +702,24 @@ pub fn consumer_checkpoint_at(
     max_records: usize,
     timeout: Duration,
 ) -> Result<Unit> {
+    consumer_checkpoint_at_with_connection(
+        &BrokerConnection::plaintext(brokers),
+        cursor,
+        max_bytes,
+        max_records,
+        timeout,
+    )
+}
+
+pub fn consumer_checkpoint_at_with_connection(
+    connection: &BrokerConnection,
+    cursor: &Cursor,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+) -> Result<Unit> {
     checkpoint_at_with_policy(
-        brokers,
+        connection,
         cursor,
         max_bytes,
         max_records,
@@ -657,7 +729,7 @@ pub fn consumer_checkpoint_at(
 }
 
 fn checkpoint_at_with_policy(
-    brokers: &[String],
+    connection: &BrokerConnection,
     cursor: &Cursor,
     max_bytes: usize,
     max_records: usize,
@@ -668,7 +740,7 @@ fn checkpoint_at_with_policy(
         return Err(err("JOURNAL_CURSOR_INVALID"));
     }
     let (unit, actual) = read_tail(
-        brokers,
+        connection,
         &cursor.topic,
         max_bytes,
         max_records,
@@ -684,7 +756,7 @@ fn checkpoint_at_with_policy(
 }
 
 fn read_tail(
-    brokers: &[String],
+    connection: &BrokerConnection,
     topic: &str,
     max_bytes: usize,
     max_records: usize,
@@ -693,8 +765,7 @@ fn read_tail(
     policy: TailPolicy,
     mut observe: impl FnMut(&Unit, &Cursor) -> Result<()>,
 ) -> Result<(Option<Unit>, Cursor)> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers.join(","))
+    let consumer: BaseConsumer = connection.client_config()
         .set("group.id", "xone-owner-bootstrap-tail")
         .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "false")

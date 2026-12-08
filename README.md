@@ -18,7 +18,7 @@ xone/
 
 两个解析器的正式入口统一为 `cmd/chain-parser/main.go` 或 `cmd/chain-parser/main.rs`，路由器入口为 `cmd/dex-router/main.rs`；测试资源统一为 `test/contracts`、`test/fixtures`，独立调试程序位于 `test/cmd`。Rust 库 crate 继续使用各自的 `src`。
 
-开发环境已接入 Ethereum 与 Solana 的公开主网 RPC。离线联调可启动三个进程，消费两个解析源，执行 ExactIn 路径和拆单计算，验证重启代际和旧报价失效。真实Kafka/PG开发链路、双副本与旧主隔离已接通并验证；生产TLS/ISR/故障域、独立余额差仿真、真实Yellowstone及更多协议仍未完成。`FAST`返回`INDICATIVE`；`VERIFIED`和交易build明确拒绝，不返回看似可执行的交易。详见进度文档。
+开发环境已接入 Ethereum 与 Solana 的公开主网 RPC。离线联调可启动三个进程，消费两个解析源，执行 ExactIn 路径和拆单计算，验证重启代际和旧报价失效。`FAST` 返回 `INDICATIVE`，`VERIFIED` 和交易 build 仍受生产准入控制。详见进度文档中的 PostgreSQL／Kafka、双副本接管、生产传输和现场验收记录。
 
 项目进度只维护 [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md)，其中包含原26工作包、全部协议覆盖、功能与设计条款映射及历史实施计划。
 
@@ -46,7 +46,7 @@ Protobuf 已接入类型生成和跨语言编码测试，当前Kafka数据通道
 
 组合启动和 Compose 使用方法见 [integration/README.md](integration/README.md)。
 
-需要Go 1.26、Rust 1.90.0、Protobuf编译器、Python 3；Rust工具链由各项目rust-toolchain.toml固定，Make显式使用rustup的Cargo。RocksDB首次编译需要C++工具链和libclang，耗时明显长于后续构建。单元测试与 fixture 联调在首次安装依赖后可离线运行。下列公开主网测试需要网络。
+需要 Go 1.26、Rust 1.90.0、Protobuf 编译器和 Python 3。Rust 工具链由各项目的 `rust-toolchain.toml` 固定。构建 Rust 服务需要 C++ 工具链、libclang、pkg-config 和 OpenSSL 开发库。单元测试与 fixture 联调在首次安装依赖后可离线运行。公开主网测试需要网络。
 
 ## 配置和安全边界
 
@@ -59,7 +59,7 @@ Protobuf 已接入类型生成和跨语言编码测试，当前Kafka数据通道
 公共协议变更运行 `make -C common/protoc generate`，用 `make -C common/protoc check` 检查两种语言生成物；普通服务构建不需要生成工具。Docker 使用 xone 根目录作为 context，例如 `docker build -f chain-parser-go/Dockerfile .`。
 
 
-## Kafka / PG 开发集成
+## Kafka / PostgreSQL 集成
 
 三服务可显式配置 `journal.transport=kafka`：解析器使用PG租约和稳定transactional.id，提交prepared→Kafka事务→KV；计算副本取owner完整当前checkpoint+cursor后消费read_committed有界尾窗。开发release为`xone-dev-20261025-r2`，具体条款和未完成项见[第7章核对](DEVELOPMENT_PROGRESS.md#design-traceability)。
 
@@ -70,7 +70,9 @@ make -C integration kafka-smoke-test
 
 这些目标需要独立的本地PostgreSQL工具、Java及Kafka发行包；测试只绑定loopback，并使用专用临时数据库和topic。当前主机工具位置记录在integration/tools/acceptance/infrastructure.py，其他环境需显式调整工具路径。测试会关闭本次创建的进程，不使用已有开发数据库。
 
-PG开发profile只支持显式明文连接：`control.backend=postgres`、`control.allow_plaintext_development=true`，DSN凭据文件为0600；Go侧要求完整`postgresql://user[:password]@host:port/database?sslmode=disable` URI并禁用PG环境及默认passfile。生产TLS配置尚未接通，不能将明文测试profile用作生产准入。
+解析器生产 PostgreSQL 配置使用 `control.backend=postgres` 和 `control.allow_plaintext_development=false`。`control.dsn_file` 指向仅服务账户可读的 DSN 文件。DSN 使用显式主机、端口和数据库，并声明 `sslmode=verify-full`、`sslrootcert`、`sslcert` 和 `sslkey`。相对证书路径以 DSN 文件所在目录解析。PostgreSQL 为两个 owner 各配置独立客户端身份和授权。
+
+生产 Kafka 配置使用 `journal.kafka.security_protocol=SSL` 和 `journal.kafka.allow_plaintext_development=false`。在 `tls_ca_file`、`tls_cert_file`、`tls_key_file` 填写挂载的 PEM 路径，相对路径以服务配置目录解析。Broker 的引导与广播 DNS 名须匹配证书 SAN，监听器须强制验证客户端证书，并按身份限制 topic 和事务 ID。Router 使用只读身份。开发 PostgreSQL 使用显式 `sslmode=disable`，Kafka 使用 `PLAINTEXT`，各自须启用 `allow_plaintext_development`。 [生产连接本地复验](integration/README.md#生产连接本地复验)
 
 
 限定V2 Swap事实与隔离analytics Job现按§7.9.7/§16接入同一journal，使用`service.role=analytics`、`service.mode=journal`和独立配置/state目录；完整契约、运行要求、watermark/删除修订及剩余范围见[规范化事实与分析Job](docs/TECHNICAL_REFERENCE.md#normalized-facts-and-analytics)。当前仍无ClickHouse发布或正式分析API。

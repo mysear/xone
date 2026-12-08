@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"gopkg.in/yaml.v3"
+	"xone/chain-parser-go/internal/control"
 	"xone/chain-parser-go/internal/domain"
 )
 
@@ -63,6 +64,9 @@ type Kafka struct {
 	MaxTailRecords       int               `json:"max_tail_records"`
 	SecurityProtocol     string            `json:"security_protocol"`
 	AllowPlaintext       bool              `json:"allow_plaintext_development"`
+	TLSCAFile            string            `json:"tls_ca_file,omitempty"`
+	TLSCertFile          string            `json:"tls_cert_file,omitempty"`
+	TLSKeyFile           string            `json:"tls_key_file,omitempty"`
 }
 type RawEvidenceConfig struct {
 	MaxBytes       int64 `json:"max_bytes"`
@@ -593,8 +597,17 @@ func Load(path, expected string) (*Snapshot, error) {
 		if controlDSN == "" {
 			return nil, errors.New("CONTROL_SECRET_INVALID")
 		}
+		if e := control.ValidateDSN(controlDSN, filepath.Dir(secretPath), cfg.Control.AllowPlaintext); e != nil {
+			return nil, e
+		}
 	}
-	return &Snapshot{Config: cfg, Release: strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)), PublicHash: public, EconomicHash: economic, Root: root, Token: token, ControlDSN: controlDSN}, nil
+	snapshot := &Snapshot{Config: cfg, Release: strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)), PublicHash: public, EconomicHash: economic, Root: root, Token: token, ControlDSN: controlDSN}
+	if cfg.Journal.Transport == "kafka" || cfg.Journal.Kafka.SecurityProtocol == "SSL" {
+		if _, e := snapshot.KafkaTLS(); e != nil {
+			return nil, e
+		}
+	}
+	return snapshot, nil
 }
 func (c Config) Validate(expected string) error {
 	if store := c.Journal.CheckpointStore; store != nil && store.LocalRetention != nil && store.LocalRetention.ReclaimEnabled {
@@ -1495,15 +1508,18 @@ func (c Config) Validate(expected string) error {
 	if c.Control.Backend != "disabled" && c.Control.Backend != "postgres" {
 		return invalid()
 	}
-	if c.Control.Backend == "postgres" && (c.Control.DSNFile == "" || !c.Control.AllowPlaintext) {
+	if c.Control.Backend == "postgres" && c.Control.DSNFile == "" {
 		return invalid()
 	}
 	k := c.Journal.Kafka
 	if k.ReplicaID == "" || k.ChunkBytes < 1024 || k.ChunkBytes > 1048576 || k.TransactionTimeoutMS == 0 || k.MaxTailRecords < 3 || k.MaxTailRecords > 100000 {
 		return invalid()
 	}
+	if (c.Journal.Transport == "kafka" || k.SecurityProtocol == "SSL" || k.hasTLSFiles()) && !k.validTransport() {
+		return invalid()
+	}
 	if c.Journal.Transport == "kafka" {
-		if len(k.Brokers) == 0 || k.SecurityProtocol != "PLAINTEXT" || !k.AllowPlaintext || c.Control.Backend != "postgres" && expected != "dex-router" && !journalAnalytics || c.Control.MinCommitMS <= k.TransactionTimeoutMS {
+		if len(k.Brokers) == 0 || c.Control.Backend != "postgres" && expected != "dex-router" && !journalAnalytics || c.Control.MinCommitMS <= k.TransactionTimeoutMS {
 			return invalid()
 		}
 		seenTopics := map[string]bool{}

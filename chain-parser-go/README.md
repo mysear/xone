@@ -42,17 +42,17 @@ history:
 
 完整功能与未完成条件记录于上层 DEVELOPMENT_PROGRESS.md（唯一项目进度记录）。HTTP日志、重启和合成数据只能证明本地实现，不能替代Kafka事务、PG租约、真实链/协议数学、独立执行、多区HA及容量验收。
 
-## 已接通的Kafka开发通道
+## Kafka 与 PostgreSQL 连接
 
 配置完整的`control`与`journal.kafka`字段后，可选择`journal.transport=kafka`。两个解析器使用PG租约和Kafka stable transactional.id；本地prepared不可见，Kafka COMMIT成功后原子保存state/seq/cursor。路由器取owner `/internal/chains/{chain}/bootstrap` 的同批snapshot/cursor，使用独立replica identity读取完整固定分区，禁自动offset提交。超出有界尾窗时重新恢复当前checkpoint。
 
-当前仅显式开发明文profile已验证；生产TLS/SASL、真实ISR/多区故障和完整reorg协议仍未验收。第7章逐条实现核对及专用基础设施报告位于上层docs/requirements与integration/artifacts/local。`VERIFIED`仍需独立执行后端，不因Kafka接通而开放。
+生产模板启用 Kafka 和 PostgreSQL mTLS。现场 mTLS、真实 ISR、多区故障和完整 reorg 协议仍待验收。第7章逐条实现核对及专用基础设施报告位于上层 docs/requirements 和 integration/artifacts/local。`VERIFIED` 仍需独立执行后端。
 
 ## 环境配置与调试
 
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。
 
-开发配置通过 MEV Blocker 和 PublicNode 连接 Ethereum 主网，以 finalized 块锚定 Uniswap V2 DAI/WETH 池，核验正文、回执和状态证明。服务监听本机 8091 端口。测试配置供本地回归使用。生产文件是部署模板：需要填写真实 RPC、Kafka、控制面及认证参数。当前生产 TLS/SASL 能力仍受既有实现范围限制，生产模板缺少部署参数时校验失败。
+开发配置通过 MEV Blocker 和 PublicNode 连接 Ethereum 主网，以 finalized 块锚定 Uniswap V2 DAI/WETH 池，核验正文、回执和状态证明。服务监听本机 8091 端口，测试配置供本地回归使用。部署时需填写真实 RPC、Kafka 和 PostgreSQL 地址，并挂载认证材料。PostgreSQL 的 DSN secret 须显式包含 `sslmode=verify-full`、`sslrootcert`、`sslcert` 和 `sslkey`。客户端在 PostgreSQL 启动认证前完成 TLS 握手，验证服务端证书和主机名，并要求服务端请求客户端证书。Kafka 使用 `security_protocol=SSL` 及 `tls_ca_file`、`tls_cert_file`、`tls_key_file`，broker 需强制验证客户端证书。`--check-config` 会读取证书和私钥，检查证书格式与密钥匹配情况。
 
 原生区块模式下，移动链头、Avalanche 已结算头和报价最新头查询遇到暂不可用的 RPC 时，可在同一总期限、响应字节与头部配额内尝试备用来源。已有正向观察时继续核对固定高度和哈希。确认目标后，备用来源按同一高度读取正文及复核，明确冲突立即终止。正常区块发布仍执行收到的正文、回执和来源见证检查。
 

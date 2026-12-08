@@ -282,7 +282,8 @@ func (s *Service) Start(ctx context.Context) (result error) {
 		return err
 	}
 	if s.cfg.Config.Journal.Transport == "kafka" && s.control == nil {
-		pg, e := control.Open(ctx, s.cfg.ControlDSN)
+		cfg := s.cfg.Config.Control
+		pg, e := control.OpenConfigured(ctx, s.cfg.ControlDSN, filepath.Dir(s.cfg.Resolve(cfg.DSNFile)), cfg.AllowPlaintext)
 		if e != nil {
 			return e
 		}

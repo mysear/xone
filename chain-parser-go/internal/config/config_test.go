@@ -113,6 +113,38 @@ func TestJournalAnalyticsModeIsExplicitAndCannotOwnLease(t *testing.T) {
 	}
 }
 
+func TestKafkaTLSProfilesFailClosed(t *testing.T) {
+	s, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile, err := s.KafkaTLS(); err != nil || profile != nil {
+		t.Fatalf("explicit development profile: %v", err)
+	}
+	s.Config.Journal.Kafka.TLSCAFile = "ca.pem"
+	if err := s.Config.Validate("chain-parser-go"); err == nil {
+		t.Fatal("plaintext accepted TLS materials")
+	}
+	k := &s.Config.Journal.Kafka
+	k.SecurityProtocol = "SSL"
+	k.TLSCertFile = "client.pem"
+	k.TLSKeyFile = "client.key"
+	if err := s.Config.Validate("chain-parser-go"); err == nil {
+		t.Fatal("TLS accepted development plaintext flag")
+	}
+	k.AllowPlaintext = false
+	if err := s.Config.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.KafkaTLS(); err == nil || err.Error() != "MTLS_CA_FILE" {
+		t.Fatalf("missing CA file accepted: %v", err)
+	}
+	k.TLSKeyFile = ""
+	if err := s.Config.Validate("chain-parser-go"); err == nil {
+		t.Fatal("TLS accepted incomplete credentials")
+	}
+}
+
 func TestV3RequiresExplicitCodeAndFiniteTickBudget(t *testing.T) {
 	cfg, e := Load("../../config/config-test.yaml", "chain-parser-go")
 	if e != nil {

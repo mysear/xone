@@ -511,6 +511,21 @@ make -C integration durable-journal-test
 
 测试使用专用回环地址实例与临时凭据。基础设施工具沿用现有路径。PostgreSQL 13 位于 `/usr/local/opt/postgresql@13/bin`，JDK 11 位于 `/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Home`，Kafka 3.9.1 位于 `integration/.runtime/deps/kafka_2.13-3.9.1`。数据库使用 `integration/postgres/schema.sql` 初始化。测试退出时关闭本次实例，删除容器及其匿名卷，并清除 `integration/.runtime/infrastructure/` 下本次生成的数据、凭据和日志。
 
+### 生产连接本地复验
+
+先构建三份正常服务二进制。在仓库根目录使用 Python 3 运行以下命令。需要 Docker、OpenSSL 及所用 PostgreSQL 和 Kafka 镜像。夹具为每个角色生成独立临时证书，服务仅在宿主回环地址可达。
+
+```bash
+python3 -B integration/tools/acceptance/tls_authority_fixture.py
+python3 -B integration/tools/acceptance/parser_tls_process.py \
+  --go chain-parser-go/bin/chain-parser-go \
+  --rust chain-parser-rust/target/debug/chain-parser-rust \
+  --router dex-router/target/debug/dex-router \
+  --output integration/artifacts/local/parser-tls-process.json
+```
+
+基础设施用例检查客户端证书、服务端主机名和 Kafka topic 权限。三进程用例使用受控 RPC 推进两个 owner，核对 Router 读取到相同的前后两次提交引用。Solana 受控来源使用已有的 [固定 Bank 样本](#首批链区块解析窗口)。现场发布和独立故障域按解析阶段退出条件另行验收。
+
 ## 本地 Compose 与初始化
 
 ```bash

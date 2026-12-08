@@ -189,8 +189,8 @@ fn align_kafka_checkpoint(
     let kafka = &cfg.config.journal.kafka;
     let timeout = Duration::from_millis(cfg.config.journal.request_timeout_ms);
     let deadline = Instant::now() + timeout;
-    let reader = Reader::open(
-        &kafka.brokers,
+    let reader = Reader::open_with_connection(
+        &kafka.connection(&cfg.root)?,
         &format!("quote.{}.{}", chain, kafka.replica_id),
         &boot.cursor,
         &boot.snapshot.reference,
@@ -1520,8 +1520,8 @@ impl Api {
         let chain_key = chain.to_owned();
         let reader = tokio::task::spawn_blocking(move || {
             let k = &cfg.config.journal.kafka;
-            let reader = Reader::open(
-                &k.brokers,
+            let reader = Reader::open_with_connection(
+                &k.connection(&cfg.root)?,
                 &format!("quote.{}.{}", chain_key, k.replica_id),
                 &cursor,
                 &reference,

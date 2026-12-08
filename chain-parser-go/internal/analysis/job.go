@@ -26,7 +26,12 @@ func RunJournalJob(ctx context.Context, cfg *config.Snapshot) error {
 			return e
 		}
 		readCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Config.Journal.TimeoutMS)*time.Millisecond)
-		reader, e := journal.OpenReadOnly(readCtx, cfg.Config.Journal.Kafka.Brokers, cfg.Config.Journal.Kafka.Topics[chain.Key], cfg.Config.Journal.MaxBytes, cfg.Config.Journal.Kafka.MaxTailRecords)
+		transport, e := cfg.KafkaTLS()
+		var reader *journal.Reader
+		if e == nil {
+			k := cfg.Config.Journal.Kafka
+			reader, e = journal.OpenReadOnly(readCtx, k.Brokers, k.Topics[chain.Key], cfg.Config.Journal.MaxBytes, k.MaxTailRecords, transport)
+		}
 		if e == nil {
 			if state.TopicID != "" && state.TopicID != reader.TopicID() {
 				e = errors.New("ANALYTICS_TOPIC_RECREATED")

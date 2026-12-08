@@ -28,13 +28,13 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 配置完整的`control`与`journal.kafka`字段后，可选择`journal.transport=kafka`。两个解析器使用PG租约和Kafka stable transactional.id；本地prepared不可见，Kafka COMMIT成功后原子保存state/seq/cursor。路由器取owner `/internal/chains/{chain}/bootstrap` 的同批snapshot/cursor，使用独立replica identity读取完整固定分区，禁自动offset提交。超出有界尾窗时重新恢复当前checkpoint。
 
-当前仅显式开发明文profile已验证；生产TLS/SASL、真实ISR/多区故障和完整reorg协议仍未验收。第7章逐条实现核对及专用基础设施报告位于上层docs/requirements与integration/artifacts/local。`VERIFIED`仍需独立执行后端，不因Kafka接通而开放。
+开发配置使用显式明文连接，生产模板启用 PostgreSQL 和 Kafka mTLS。真实 ISR、多区故障和发布验收记录见上层进度文档。`VERIFIED` 仍需独立执行后端。
 
 ## 环境配置与调试
 
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。
 
-开发配置连接 Solana 官方主网 RPC 与 Pocket Network，在 finalized 账户响应的 context slot 读取区块，解码已固定程序版本的 Raydium CPMM 池。服务监听本机 8092 端口。测试配置供本地回归使用。生产文件是部署模板：需要填写真实 RPC、Kafka、控制面及认证参数。当前生产 TLS/SASL 能力仍受既有实现范围限制，生产模板缺少部署参数时校验失败。
+开发配置连接 Solana 官方主网 RPC 与 Pocket Network，在 finalized 账户响应的 context slot 读取区块，解码已固定程序版本的 Raydium CPMM 池。服务监听本机 8092 端口。测试配置供本地回归使用。生产模板需要填写 RPC、Kafka、控制面及认证参数，并挂载证书。 [生产连接配置](../README.md#kafka--postgresql-集成)
 
 解析器将一次成功基线读取的调用顺序、来源标识和快照摘要写入本链的 RPC 归档。在已有归档的配置上运行下列命令，可离线复原第一个读取。省略 `--read 1` 时使用最近一次已持久确认的读取。输出是来源快照，后续发布分配的序号、代次及历史缺口由在线 journal 保存。旧归档可继续追加；只有原始响应而缺少调用顺序时，离线重放会报告 `SOURCE_WAL_BASELINE_READ_MISSING`。
 

@@ -57,21 +57,22 @@ impl Writer {
             let prepared_sequence = pending.as_ref().map(|p| p.snapshot.reference.journal_seq);
             let opened = tokio::task::spawn_blocking(move || {
                 let k = &config.config.journal.kafka;
+                let connection = k.connection(&config.root)?;
                 let timeout = Duration::from_millis(k.transaction_timeout_ms);
                 let topic = k
                     .topics
                     .get(&ch.key)
                     .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
-                let producer = KafkaProducer::open(
-                    &k.brokers,
+                let producer = KafkaProducer::open_with_connection(
+                    &connection,
                     topic,
                     &format!("xone.canonical.{}", ch.key),
                     k.chunk_bytes,
                     config.config.journal.max_payload_bytes,
                     timeout,
                 )?;
-                let (latest, matched) = xone_kafka_transport::tail_with_sequence(
-                    &k.brokers,
+                let (latest, matched) = xone_kafka_transport::tail_with_connection(
+                    &connection,
                     topic,
                     config.config.journal.max_payload_bytes,
                     k.max_tail_records,

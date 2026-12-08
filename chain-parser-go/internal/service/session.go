@@ -35,6 +35,11 @@ type writerSession struct {
 }
 
 func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSession, error) {
+	kcfg := s.cfg.Config.Journal.Kafka
+	transport, e := s.cfg.KafkaTLS()
+	if e != nil {
+		return nil, e
+	}
 	pg := s.control
 	timeout, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Config.Control.RenewalMS)*time.Millisecond)
 	defer cancel()
@@ -59,10 +64,9 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		defer stop()
 		_ = pg.Release(cleanup, lease)
 	}()
-	kcfg := s.cfg.Config.Journal.Kafka
 	kctx, kcancel := context.WithTimeout(ctx, time.Duration(kcfg.TransactionTimeoutMS)*time.Millisecond)
 	defer kcancel()
-	producer, e := journal.OpenKafka(kctx, kcfg.Brokers, kcfg.Topics[ch.Key], fmt.Sprintf("xone.canonical.%s", ch.Key), kcfg.ChunkBytes, s.cfg.Config.Journal.MaxBytes, kcfg.MaxTailRecords, time.Duration(kcfg.TransactionTimeoutMS)*time.Millisecond)
+	producer, e := journal.OpenKafka(kctx, kcfg.Brokers, kcfg.Topics[ch.Key], fmt.Sprintf("xone.canonical.%s", ch.Key), kcfg.ChunkBytes, s.cfg.Config.Journal.MaxBytes, kcfg.MaxTailRecords, time.Duration(kcfg.TransactionTimeoutMS)*time.Millisecond, transport)
 	if e != nil {
 		return nil, e
 	}

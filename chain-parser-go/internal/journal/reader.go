@@ -2,8 +2,10 @@ package journal
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
+
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
@@ -12,11 +14,15 @@ import (
 // units from an exact committed cursor, never skips retention gaps or chunks.
 type Reader struct{ k *Kafka }
 
-func OpenReadOnly(ctx context.Context, brokers []string, topic string, maxBytes, maxRecords int) (*Reader, error) {
+func OpenReadOnly(ctx context.Context, brokers []string, topic string, maxBytes, maxRecords int, transport ...*tls.Config) (*Reader, error) {
 	if topic == "" || len(brokers) == 0 || maxBytes < 1024 || maxBytes > 64<<20 || maxRecords < 3 || maxRecords > 100000 {
 		return nil, errors.New("ANALYTICS_READER_LIMIT")
 	}
-	client, e := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	opts, e := brokerOptions(brokers, transport)
+	if e != nil {
+		return nil, e
+	}
+	client, e := kgo.NewClient(opts...)
 	if e != nil {
 		return nil, errors.New("KAFKA_CLIENT_CONFIG")
 	}

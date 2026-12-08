@@ -181,8 +181,16 @@ impl Parser {
             return Err(err("PARSER_ALREADY_STARTED_OR_CLOSED"));
         }
         if self.config.config.journal.transport == "kafka" {
+            let secret = self.config.control_secret_path();
+            let dir = secret.parent().ok_or_else(|| err("CONFIG_PATH"))?;
             self.control
-                .get_or_try_init(|| Postgres::open(&self.config.control_dsn))
+                .get_or_try_init(|| {
+                    Postgres::open(
+                        &self.config.control_dsn,
+                        self.config.config.control.allow_plaintext_development,
+                        dir,
+                    )
+                })
                 .await?;
         }
         if let Err(error) = self.start_chain_workers().await {

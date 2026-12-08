@@ -24,7 +24,11 @@ type Lease struct {
 type Postgres struct{ pool *pgxpool.Pool }
 
 func Open(ctx context.Context, dsn string) (*Postgres, error) {
-	cfg, e := explicitConfig(dsn)
+	return OpenConfigured(ctx, dsn, "", true)
+}
+
+func OpenConfigured(ctx context.Context, dsn, secretDirectory string, allowPlaintext bool) (*Postgres, error) {
+	cfg, e := explicitConfig(dsn, secretDirectory, allowPlaintext)
 	if e != nil {
 		return nil, errors.New("CONTROL_DSN_INVALID")
 	}

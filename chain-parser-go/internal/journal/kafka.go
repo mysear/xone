@@ -2,12 +2,13 @@ package journal
 
 import (
 	"context"
-
+	"crypto/tls"
 	"errors"
+	"time"
+
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
-	"time"
 )
 
 type Kafka struct {
@@ -21,8 +22,29 @@ type Kafka struct {
 	sealed     bool
 }
 
-func OpenKafka(ctx context.Context, brokers []string, topic, transactionID string, chunkBytes, maxBytes, maxTail int, timeout time.Duration) (*Kafka, error) {
-	opts := []kgo.Opt{kgo.SeedBrokers(brokers...), kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.ProducerBatchCompression(kgo.NoCompression()), kgo.ProducerBatchMaxBytes(int32(chunkBytes * 3))}
+func brokerOptions(brokers []string, transport []*tls.Config) ([]kgo.Opt, error) {
+	options := []kgo.Opt{kgo.SeedBrokers(brokers...)}
+	if len(transport) > 1 {
+		return nil, errors.New("KAFKA_TLS_PROFILE")
+	}
+	if len(transport) == 1 && transport[0] != nil {
+		config := transport[0]
+		if config.InsecureSkipVerify || config.ServerName != "" || config.RootCAs == nil || len(config.Certificates) != 1 {
+			return nil, errors.New("KAFKA_TLS_PROFILE")
+		}
+		// Franz-go supplies the server name from each broker address, including
+		// discovered brokers reached during recovery and after leadership changes.
+		options = append(options, kgo.DialTLSConfig(config))
+	}
+	return options, nil
+}
+
+func OpenKafka(ctx context.Context, brokers []string, topic, transactionID string, chunkBytes, maxBytes, maxTail int, timeout time.Duration, transport ...*tls.Config) (*Kafka, error) {
+	opts, e := brokerOptions(brokers, transport)
+	if e != nil {
+		return nil, e
+	}
+	opts = append(opts, kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.ProducerBatchCompression(kgo.NoCompression()), kgo.ProducerBatchMaxBytes(int32(chunkBytes*3)))
 	if transactionID != "" {
 		opts = append(opts, kgo.TransactionalID(transactionID), kgo.TransactionTimeout(timeout))
 	}

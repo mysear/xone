@@ -5,6 +5,8 @@ pub use evm_preparation::{
     EvmPreparationConfig, InfinityExecutionConfig, PancakeV3PreparationConfig, V4ExecutionConfig,
 };
 mod lfj;
+mod kafka;
+pub use kafka::Kafka;
 mod meteora;
 mod pancake_bsc_lm;
 mod pancake_lm;
@@ -73,7 +75,6 @@ config_struct!(Control {
     min_commit_remaining_ms: u64,
     allow_plaintext_development: bool
 });
-config_struct!(Kafka {brokers:Vec<String>,topics:BTreeMap<String,String>,replica_id:String,chunk_bytes:usize,transaction_timeout_ms:u64,max_tail_records:usize,security_protocol:String,allow_plaintext_development:bool});
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Journal {
@@ -1188,6 +1189,9 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     let config: Config =
         serde_json::from_value(value.clone()).map_err(|_| err("CONFIG_SCHEMA_MISMATCH"))?;
     config.validate(expected)?;
+    if config.journal.transport == "kafka" {
+        config.journal.kafka.connection(&root)?;
+    }
     let token = config.api.auth_token.clone();
     let mut public_value = value;
     // Match the compiler's typed defaults in Go while removing credentials.
@@ -3070,7 +3074,10 @@ impl Config {
         {
             return Err(fail());
         }
-        if c.backend == "postgres" && (c.dsn_file.is_empty() || !c.allow_plaintext_development) {
+        if c.backend == "postgres"
+            && (c.dsn_file.is_empty()
+                || expected != "chain-parser-rust" && !c.allow_plaintext_development)
+        {
             return Err(fail());
         }
         if k.replica_id.is_empty()
@@ -3082,8 +3089,7 @@ impl Config {
         }
         if j.transport == "kafka" {
             if k.brokers.is_empty()
-                || k.security_protocol != "PLAINTEXT"
-                || !k.allow_plaintext_development
+                || !k.valid_security_profile()
                 || expected != "dex-router"
                     && c.backend != "postgres"
                     && !(expected == "chain-parser-go"
@@ -3107,6 +3113,10 @@ impl Config {
 impl ConfigSnapshot {
     pub fn resolve(&self, p: &str) -> PathBuf {
         self.root.join(p)
+    }
+
+    pub fn control_secret_path(&self) -> PathBuf {
+        self.resolve(&self.config.control.dsn_file)
     }
 }
 pub fn cli_args() -> Result<(String, bool)> {

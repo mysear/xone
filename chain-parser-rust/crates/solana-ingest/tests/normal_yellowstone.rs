@@ -3242,9 +3242,14 @@ async fn actual_postgres_kafka_scope_publish_revoke_restart_and_fence() {
     assert!(second.reference.online_generation > first_ref.online_generation);
     assert_eq!(second.reference.block.number_or_slot, 130);
 
-    let pg = xone_control::Postgres::open(&h.cfg.control_dsn)
-        .await
-        .unwrap();
+    let secret = h.cfg.control_secret_path();
+    let pg = xone_control::Postgres::open(
+        &h.cfg.control_dsn,
+        h.cfg.config.control.allow_plaintext_development,
+        secret.parent().unwrap(),
+    )
+    .await
+    .unwrap();
     let lease = xone_control::Lease {
         chain: "solana:localnet".into(),
         owner_service: second.reference.owner_service.clone(),

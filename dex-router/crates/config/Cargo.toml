@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 [dependencies]
 xone-domain = { path = "../domain" }
+xone-kafka-transport = { path = "../kafka-transport" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

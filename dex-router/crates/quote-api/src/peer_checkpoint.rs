@@ -101,8 +101,8 @@ impl Api {
         }
         tokio::task::spawn_blocking(move || {
             let journal = &cfg.config.journal;
-            let unit = xone_kafka_transport::consumer_checkpoint_at(
-                &journal.kafka.brokers,
+            let unit = xone_kafka_transport::consumer_checkpoint_at_with_connection(
+                &journal.kafka.connection(&cfg.root)?,
                 &candidate.cursor,
                 journal.max_payload_bytes,
                 journal.kafka.max_tail_records,

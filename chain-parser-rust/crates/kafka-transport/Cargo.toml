@@ -10,5 +10,6 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tokio.workspace = true
-rdkafka = { version = "0.37", features = ["cmake-build", "tokio"], default-features = false }
+rdkafka = { version = "0.37", features = ["cmake-build", "ssl", "tokio"], default-features = false }
+openssl = "0.10"
 prost.workspace = true
