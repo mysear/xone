@@ -195,6 +195,12 @@ func decodeOwnerProof(record reducer.OwnerRecord, key string) (rawOwnerProof, er
 			if record.Kind != "ONLINE_BASELINE_COMMIT" || p.DecoderVersion != RawBaselineDecoderVersion || p.Raw.Owner.ProviderID != RawBaselineStateVersion || p.ScopeJob == "" || len(p.ScopeFenceDigest) != 64 {
 				return p, ingest.ErrOwnership
 			}
+		case ParliaOwnerSourceKind:
+			if key != "evm:56" || record.Reference.Block.ChainKey != key || (record.Kind != "BLOCK_COMMIT" && record.Kind != "ONLINE_BASELINE_COMMIT") ||
+				p.Raw.Owner.ProviderID != ParliaOwnerSourceKind || p.Raw.Owner.Height < record.Reference.Block.Number ||
+				p.DecoderVersion != ParliaOwnerSourceKind || p.Raw.Digest != p.Raw.Owner.Hash || len(p.Pins) != 0 || len(p.Groups) != 0 {
+				return p, ingest.ErrOwnership
+			}
 		default:
 			return p, ingest.ErrOwnership
 		}

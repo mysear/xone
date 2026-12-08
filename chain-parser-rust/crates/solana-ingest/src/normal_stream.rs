@@ -15,7 +15,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, ops::Bound::{Excluded, Unbounded}};
 use xone_config::{YellowstoneConfig, YellowstoneSourceConfig};
-use xone_domain::SnapshotRef;
+use xone_domain::{BlockRef, SnapshotRef};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StreamStatus {
@@ -61,6 +61,7 @@ struct ScopePrewarmTask {
     session_id: String,
     identity: String,
     pool_ids: Vec<String>,
+    priority_deadline: Option<tokio::time::Instant>,
     handle: tokio::task::JoinHandle<Result<PrewarmedScope>>,
 }
 
@@ -360,6 +361,32 @@ impl Parser {
         self.prove_replayed_scope(chain, cfg, path, &current, &old, &candidate.first_proof, stop)?;
         Ok(())
     }
+
+    fn scope_priority_deadline(
+        &self,
+        chain: &Chain,
+        cfg: &YellowstoneConfig,
+        previous: &SnapshotRef,
+        progress_deadline: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        let age = now_ms().saturating_sub(previous.block.timestamp_ms);
+        let fresh_for = Duration::from_millis(
+            self.config.config.startup.max_baseline_age_ms.saturating_sub(age),
+        );
+        let mut remaining = progress_deadline.saturating_duration_since(now).min(fresh_for);
+        if self.control.get().is_some() {
+            let writer = self.writers.get(&chain.key)?.try_lock().ok()?;
+            let expires = tokio::time::Instant::from_std(writer.as_ref()?.deadline(&self.config));
+            remaining = remaining.min(expires.saturating_duration_since(now));
+        }
+        // Leave time to resume the existing source without moving its deadline
+        // or renewing its authority on behalf of the candidate.
+        let wait = Duration::from_millis(cfg.connect_timeout_ms.min(cfg.idle_timeout_ms))
+            .min(remaining / 2);
+        (!wait.is_zero()).then(|| now + wait)
+    }
+
     pub(super) fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
         let chain = catalog.chain(chain);
         let mut validated = self.config.config.clone();
@@ -893,6 +920,8 @@ impl Parser {
             let mut expired_head_first_through = None;
             let mut prewarm_task: Option<ScopePrewarmTask> = None;
             let mut prewarm_retry = tokio::time::Instant::now();
+            let mut prewarm_priority_target: Option<(String, Vec<String>)> = None;
+            let mut last_priority_parent: Option<BlockRef> = None;
             let mut old_tail_clean = true;
             let mut finalized_block_deadline = None;
             // Only cursors are held here. The exact buffered frames already
@@ -996,6 +1025,11 @@ impl Parser {
                         self.stream_update(&chain.key, |s| s.pending_scope_session = None);
                     }
                 }
+                if !scope_changed || prewarm_priority_target.as_ref().is_some_and(
+                    |(identity, ids)| *identity != desired_identity || *ids != desired_ids,
+                ) {
+                    prewarm_priority_target = None;
+                }
                 if scope_changed {
                     if !published_in_session
                         || self.stream_status(&chain.key)?.phase == "AWAITING_STATIC_WINDOW"
@@ -1003,11 +1037,33 @@ impl Parser {
                     {
                         return Err(err("STREAM_QUALIFIED_CATALOG_CHANGED"));
                     }
-                    if prewarm_task.is_none() && tokio::time::Instant::now() >= prewarm_retry {
+                    let prioritize = prewarm_priority_target.is_some();
+                    let clean_boundary = old_tail_clean && proofs.is_empty()
+                        && intermediate_manifests.is_empty() && buffered.is_empty()
+                        && prepared_frames.is_empty()
+                        && finalized_block_deadline.is_none()
+                        && assembler.as_ref().is_some_and(StreamAssembler::ready);
+                    if prewarm_task.is_none() && tokio::time::Instant::now() >= prewarm_retry
+                        && (!prioritize || clean_boundary)
+                    {
                         if !self.pending_scope_replay(chain, cfg)? {
                             return Err(err("STREAM_SCOPE_CHANGED"));
                         }
                         if let Ok(previous) = self.current(&chain.key) {
+                            prewarm_priority_target = None;
+                            let priority_deadline = if prioritize
+                                && last_priority_parent.as_ref() != Some(&previous.reference.block)
+                            {
+                                let deadline = self.scope_priority_deadline(
+                                    chain, cfg, &previous.reference, bank_progress_deadline,
+                                );
+                                if deadline.is_some() {
+                                    last_priority_parent = Some(previous.reference.block.clone());
+                                }
+                                deadline
+                            } else {
+                                None
+                            };
                             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                                 .map_err(|_| err("YELLOWSTONE_SESSION_CLOCK"))?.as_nanos();
                             let candidate_session = format!("scope-{generation:016x}-{nonce:032x}-{:x}", std::process::id());
@@ -1020,7 +1076,13 @@ impl Parser {
                             let handle = tokio::spawn(async move {
                                 parser.prewarm_scope(&owner_chain, &candidate_cfg, &candidate_source, desired, catalog, previous.reference, registration_session).await
                             });
-                            prewarm_task = Some(ScopePrewarmTask { session_id: candidate_session, identity: desired_identity, pool_ids: desired_ids, handle });
+                            prewarm_task = Some(ScopePrewarmTask {
+                                session_id: candidate_session,
+                                identity: desired_identity,
+                                pool_ids: desired_ids,
+                                priority_deadline,
+                                handle,
+                            });
                             self.stream_update(&chain.key, |s| {
                                 s.pending_scope_session = prewarm_task.as_ref().map(|task| task.session_id.clone());
                             });
@@ -1043,6 +1105,16 @@ impl Parser {
                             return writer.capture(frame).await.map(StreamInput::Captured);
                         }
                         if let Some(task) = prewarm_task.as_mut().filter(|_| old_tail_clean && proofs.is_empty() && intermediate_manifests.is_empty()) {
+                            if let Some(priority_deadline) = task.priority_deadline {
+                                // The clean checkpoint is still serving. Wait without
+                                // reading the old subscription or reserving its WAL.
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = tokio::time::sleep_until(priority_deadline) => Err(err("STREAM_PREWARM_PRIORITY_TIMEOUT")),
+                                    result = &mut task.handle => result.unwrap_or_else(|_| Err(err("STREAM_PREWARM_WORKER"))),
+                                };
+                                return Ok(StreamInput::Prewarmed(result));
+                            }
                             // Waiting on raw receive can be cancelled without sealing
                             // the WAL. Immediately capture any frame it returns.
                             let raw = tokio::select! {
@@ -1070,8 +1142,21 @@ impl Parser {
                     StreamInput::Captured(record) => record,
                     StreamInput::Prewarmed(candidate) => {
                         prewarm_task = None;
+                        let mut priority_after_loss = None;
                         let candidate = candidate.and_then(|candidate| {
-                            self.check_prewarmed_scope(chain, cfg, &path, &candidate, stop)?;
+                            if let Err(error) = self.check_prewarmed_scope(chain, cfg, &path, &candidate, stop) {
+                                if error.0 == "STREAM_PREWARM_ANCHOR_CHANGED"
+                                    && self.current(&chain.key).is_ok_and(|current| {
+                                        old_stream_won_scope_race(&current.reference, &candidate)
+                                    })
+                                {
+                                    priority_after_loss = Some((
+                                        candidate.catalog_identity.clone(),
+                                        candidate.pool_ids.clone(),
+                                    ));
+                                }
+                                return Err(error);
+                            }
                             let status = self.stream_status(&chain.key)?;
                             if status.captured_cursor.saturating_add(candidate.frames.len() as u64) > wal_limits.max_records as u64
                                 || candidate.frames.iter().fold(retained_estimate, |n, frame| n.saturating_add(frame.protobuf.len() as u64 + 4096))
@@ -1087,9 +1172,13 @@ impl Parser {
                                 return Err(err("STREAM_SCOPE_PREWARMED"));
                             }
                             Err(error) => {
+                                prewarm_priority_target = priority_after_loss;
                                 self.stream_update(&chain.key, |s| s.pending_scope_session = None);
                                 self.logger.event("warn", "stream_scope_prewarm_deferred", json!({"chain_key":chain.key,"error_code":error.0}));
-                                prewarm_retry = tokio::time::Instant::now() + Duration::from_millis(cfg.reconnect_delay_ms);
+                                prewarm_retry = tokio::time::Instant::now();
+                                if prewarm_priority_target.is_none() {
+                                    prewarm_retry += Duration::from_millis(cfg.reconnect_delay_ms);
+                                }
                                 continue 'receive_session;
                             }
                         }
@@ -1939,6 +2028,18 @@ fn stream_bank_deadline(
         Some(time) if !has_failover || time <= progress => (time, "STREAM_FINALIZED_BLOCK_DEADLINE"),
         _ => (progress, "STREAM_BANK_PROGRESS_DEADLINE"),
     }
+}
+
+fn old_stream_won_scope_race(current: &SnapshotRef, candidate: &PrewarmedScope) -> bool {
+    let previous = &candidate.previous;
+    current.block.chain_key == previous.block.chain_key
+        && current.owner_service == previous.owner_service
+        && current.owner_assignment_version == previous.owner_assignment_version
+        && current.writer_epoch == previous.writer_epoch
+        && current.canonical_epoch == previous.canonical_epoch
+        && current.journal_seq > previous.journal_seq
+        && (current.block == candidate.first_bank
+            || current.block.number_or_slot > candidate.first_bank.number_or_slot)
 }
 
 fn check_parent_state(

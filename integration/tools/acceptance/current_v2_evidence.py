@@ -42,6 +42,20 @@ def pairs(items):
         require(key not in value,'DUPLICATE_JSON_KEY');value[key]=item
     return value
 
+PARLIA_OWNER_EVIDENCE = 'parlia-owner-evidence-v1'
+PARLIA_OWNER_LINEAGE = 'parlia-owner-lineage-v1'
+
+
+def is_parlia_owner_artifact(owner, identity):
+    """Classify a sealed archive record without interpreting the signed evidence."""
+    if owner['ProviderID'] not in (PARLIA_OWNER_EVIDENCE, PARLIA_OWNER_LINEAGE):
+        return False
+    height = owner['Height']
+    require(owner['Chain'] == 'evm:56' and type(height) is int and 0 < height < (1 << 64)
+            and owner['Hash'] == identity['data_sha256'], 'CAPTURE_PARLIA_OWNER')
+    return True
+
+
 def sealed_payload(path, file_budget, expected_chain='evm:1', *, with_capture_time=False):
     path=Path(path);require(not path.is_symlink() and path.is_file(),'REGULAR_CAPTURE_REQUIRED')
     require(path.stat().st_size <= file_budget, 'CAPTURE_FILE_BUDGET')

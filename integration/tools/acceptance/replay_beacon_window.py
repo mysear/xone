@@ -7,8 +7,8 @@ import subprocess
 import tempfile
 
 from beacon_owner_archive import LIMITS
-from current_v2_evidence import (METHODS, RecordedRPC, TransportFailure, canonical, pairs, provider_id, require, sha,
-                                 rpc_observation, sealed_payload)
+from current_v2_evidence import (METHODS, RecordedRPC, TransportFailure, canonical, is_parlia_owner_artifact,
+                                 pairs, provider_id, require, rpc_observation, sealed_payload, sha)
 from verify_beacon_owner import execution_endpoints
 
 
@@ -168,6 +168,8 @@ def read_window(directory, endpoints, expected_chain='evm:1', rpc_type=ArchiveRP
         total += path.lstat().st_size
         require(count <= LIMITS['max_records'] and total <= LIMITS['max_bytes'], 'REPLAY_INPUT_BUDGET')
         owner, data, identity = sealed_payload(path, FILE_LIMIT, expected_chain)
+        if is_parlia_owner_artifact(owner, identity):
+            continue
         source = owner['ProviderID']
         if source in (STAGED_V1, STAGED_V2, STAGED_SETTLEMENT):
             staged_data = json.loads(data, object_pairs_hook=pairs)

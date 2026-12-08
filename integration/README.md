@@ -80,6 +80,15 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 先准备全部证明文件，再原子替换索引。旧窗口必须已最终化新锚，新窗口必须覆盖旧签名最终化头和该 owner 已提交的区块引用。Parser 持久化新锚和水位后才使用新窗口。持久化之后，可将索引缩短到当前已接受的锚开头。停机太久而无法取得覆盖旧提交的新窗口时，该链继续等待可验证的证据。
 
+同时启用 `journal.raw_evidence` 时，正常 BSC 基线和区块提交会在 canonical Unit 的 `snapshot.source` 中绑定 Parlia 签名窗口归档，保留证据包 SHA-256、固定信任根和 `archive_id`。轮换时，Parser 会先保存已验证的前驱窗口，再推进持久锚。若在曾经缩短索引后首次启用证据归档，需要先提供从固定信任根到当前已接受锚的完整窗口。单个证据包最多 16 个窗口、64 MiB，并受原始证据配置的单对象和总容量约束。
+
+从 canonical journal 取得原始提交 Unit JSON，使用配置的内部鉴权访问 `GET /internal/chains/evm:56/parlia-evidence/{archive_id}` 保存原始响应字节。通过独立留存的信任锚和 canonical 提交 ID 验证该提交。
+
+```sh
+source-evidence --verify-parlia-owner owner-unit.json --parlia-evidence bundle.json \
+  --parlia-anchor "$trusted_root" --expected-commit-id "$owner_commit_id"
+```
+
 指定 `--max-finalized-age-seconds` 可为本次公开窗口设置基线年龄上限。在线 owner、首末池状态复核和离线回放使用同一时限，报告的 `max_baseline_age_ms` 记录实际配置值。省略时使用开发配置的 20 分钟。
 
 可用 `--max-tail-blocks` 和 `--block-stage-workers` 调整本次 owner 的追赶上限和并行 staging 数量。报告记录这两个配置值。在线和离线验收应使用同一次源码构建的 Go owner 与回放工具。

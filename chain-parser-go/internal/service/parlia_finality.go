@@ -20,9 +20,11 @@ import (
 type parliaOwnerKey struct{}
 
 type parliaOwnerView struct {
-	proof  evm.ParliaWindow
-	digest [32]byte
-	maxAge uint64
+	proof   evm.ParliaWindow
+	digest  [32]byte
+	maxAge  uint64
+	headers []byte
+	archive *parliaArchiveEvidence
 }
 
 func (v *parliaOwnerView) tag() string {
@@ -68,6 +70,9 @@ func (s *Service) parliaContext(ctx context.Context, ch config.Chain) (context.C
 		if err == nil {
 			err = checkParliaOwnerFloor(view, store.DurableRef().Block)
 		}
+		if err == nil && s.rawSources[ch.Key] != nil {
+			view, err = view.withArchive(view.proof.Anchor.Hash, []evm.ParliaEvidenceWindow{view.evidenceWindow()}, s.parliaArchiveLimit(ch.Key))
+		}
 	}
 	if err != nil {
 		return ctx, nil, err
@@ -94,7 +99,7 @@ func (s *Service) readParliaOwnerWindow(ctx context.Context, window evm.ParliaRo
 		if err != nil {
 			return nil, err
 		}
-		view = &parliaOwnerView{proof: proof, digest: digest, maxAge: s.cfg.Config.Startup.MaxAge}
+		view = &parliaOwnerView{proof: proof, digest: digest, maxAge: s.cfg.Config.Startup.MaxAge, headers: data}
 	}
 	return view, nil
 }

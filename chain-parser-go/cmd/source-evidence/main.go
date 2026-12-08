@@ -71,7 +71,30 @@ func run() error {
 	tridentFixtureOut := flag.String("trident-fixture-out", "", "new Router simulation bundle output after offline Trident evidence verification")
 	expectedBlockHash := flag.String("expected-block-hash", "", "expected canonical block hash for a Trident capture")
 	genesisHash := flag.String("genesis-hash", "", "expected genesis hash for a Trident capture")
+	parliaUnit := flag.String("verify-parlia-owner", "", "offline BSC Parlia owner journal unit JSON")
+	parliaEvidence := flag.String("parlia-evidence", "", "retained Parlia signature evidence bundle JSON")
+	parliaAnchor := flag.String("parlia-anchor", "", "independently pinned BSC Parlia trust root (0x-prefixed block hash)")
+	parliaCommitID := flag.String("expected-commit-id", "", "independently pinned canonical owner unit commit ID (32-byte hex without prefix)")
 	flag.Parse()
+	var parliaMode, otherMode bool
+	flag.Visit(func(option *flag.Flag) {
+		switch option.Name {
+		case "verify-parlia-owner", "parlia-evidence", "parlia-anchor", "expected-commit-id":
+			parliaMode = true
+		default:
+			otherMode = true
+		}
+	})
+	if parliaMode {
+		if otherMode || flag.NArg() != 0 {
+			return errors.New("EVIDENCE_PARLIA_OWNER_ARGUMENTS")
+		}
+		report, err := verifyParliaOwner(*parliaUnit, *parliaEvidence, *parliaAnchor, *parliaCommitID)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(report)
+	}
 	if (*tridentFixtureTemplate == "") != (*tridentFixtureOut == "") || (*tridentFixtureTemplate != "" && *verify == "") {
 		return errors.New("EVIDENCE_TRIDENT_FIXTURE_ARGUMENTS")
 	}

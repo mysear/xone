@@ -518,6 +518,21 @@ func (a *Archive) Read(ref RawRef) ([]byte, error) {
 	return a.read(ref)
 }
 
+// RawReference returns the durable locator, including after local reclamation.
+// The caller must still verify the exact bytes through Read or the archive sink.
+func (a *Archive) RawReference(id string) (RawRef, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.usable(); err != nil {
+		return RawRef{}, err
+	}
+	ref, ok := a.raw[id]
+	if !ok {
+		return RawRef{}, ErrOwnership
+	}
+	return ref, nil
+}
+
 // Quarantine observes a failure, joining an unresolved incident or opening a
 // new cycle after resolution. Use QuarantineIncident to obtain its replay ID.
 func (a *Archive) Quarantine(entry DeadLetter) error {

@@ -59,7 +59,9 @@ Base Slipstream 的动态发现窗口增加纯解析采集和离线重播。正�
 
 Solana 同一运营目录内的自动扩容和调窗增加独立候选会话。旧正常会话继续处理仍合格的池。候选完成首个 Bank 的原生账户证明和配置要求的独立最终性见证后，只有共享父 Bank 仍与当前 owner 引用一致时才交接。候选原始帧由同一正式 WAL 依次确认，再由唯一 owner 提交。候选落后或未通过预核验时，旧正常会话可继续处理。真实断流、分叉、失租和缺证沿用撤权门禁。 [候选预热](chain-parser-rust/crates/solana-ingest/src/scope_prewarm.rs) · [正常流交接](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
 
-BSC 在线 Parlia 支持通过原子更新的签名窗口索引换锚。旧窗口须授权新 epoch 锚，新窗口须覆盖旧签名最终化水位和已提交区块。Parser 先持久化固定信任根、新锚及水位，再继续发布。在线换锚的主网联验、按 owner 提交归档签名窗口仍待完成。 [在线换锚](chain-parser-go/internal/service/parlia_rotation.go) · [轮换配置](integration/README.md#bsc-parlia-finality)
+BSC 在线 Parlia 支持通过原子更新的签名窗口索引换锚。旧窗口须授权新 epoch 锚，新窗口须覆盖旧签名最终化水位和已提交区块。启用原始证据归档时，轮换前保留已验证的窗口前缀，基线与区块提交在 canonical Unit 中绑定完整证据包摘要。离线工具重算提交 ID，并从独立信任根逐窗验签、核对完整目标区块引用。单包受 16 个窗口、64 MiB 及配置额度限制。在线换锚和归档回放仍需主网联验。 [归档与 owner 绑定](chain-parser-go/internal/service/parlia_owner_archive.go) · [独立复验](integration/README.md#bsc-parlia-finality)
+
+Solana 同源预热在旧会话先提交候选的子 Bank 后，从下一个已确认、无未决 Bank 的边界给新候选一次限时优先机会。等待受旧流进度、租约和原快照时效约束，超时恢复正常接收。旧 owner 的原始序列、WAL 和撤权门禁保持原要求。 [候选仲裁](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
 
 2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 

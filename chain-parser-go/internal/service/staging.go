@@ -167,6 +167,9 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				if e := bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
 					return e
 				}
+				if e := s.bindParliaSnapshot(ctx, &next); e != nil {
+					return e
+				}
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
 					NormalizedFacts: projectFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
 				if s.rawMaintenance != nil {

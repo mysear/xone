@@ -26,6 +26,10 @@ func (m *RawMaintenance) PublishStaged(ctx context.Context, unit journal.Unit, s
 	if len(records) == 0 {
 		return errors.New("RAW_STAGING_ACQUISITION_REQUIRED")
 	}
+	records, e = m.s.appendParliaOwnerRecord(unit, records)
+	if e != nil {
+		return e
+	}
 	writer := m.s.session(key)
 	if m.s.cfg.Config.Journal.Transport == "kafka" && writer == nil {
 		return errors.New("RAW_ACTIVE_LEASE_REQUIRED")

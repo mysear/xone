@@ -10,6 +10,7 @@ import (
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/ingest"
 )
 
 type parliaAuthorityState struct {
@@ -17,6 +18,7 @@ type parliaAuthorityState struct {
 	TrustRoot common.Hash     `json:"trust_root"`
 	Anchor    evm.ParliaBlock `json:"anchor"`
 	Finalized domain.BlockRef `json:"finalized"`
+	Lineage   *ingest.RawRef  `json:"lineage,omitempty"`
 }
 
 func readParliaAuthority(raw []byte, root common.Hash) (parliaAuthorityState, error) {
@@ -32,6 +34,9 @@ func readParliaAuthority(raw []byte, root common.Hash) (parliaAuthorityState, er
 	}
 	if state.TrustRoot != root {
 		return state, errors.New("PARLIA_TRUST_ROOT_CHANGED")
+	}
+	if state.Lineage != nil && (state.Lineage.Owner.Chain != "evm:56" || state.Lineage.Owner.ProviderID != parliaLineageKind || state.Lineage.Owner.Height != state.Anchor.Height) {
+		return state, errors.New("PARLIA_AUTHORITY_LINEAGE")
 	}
 	return state, nil
 }
@@ -67,8 +72,27 @@ func (s *Service) parliaRotatedView(ctx context.Context, ch config.Chain, saved 
 	if err != nil {
 		return nil, err
 	}
+	checkpoint := start
+	var lineage []evm.ParliaEvidenceWindow
+	archive := s.rawSources[ch.Key] != nil
+	if state.Lineage != nil {
+		if !archive {
+			return nil, errors.New("PARLIA_OWNER_ARCHIVE_REQUIRED")
+		}
+		lineage, err = s.readParliaLineage(ctx, ch.Key, root, *state.Lineage)
+		if err != nil {
+			return nil, err
+		}
+	} else if archive && state.Version != 0 && state.Anchor.Hash != root {
+		if windows[0].AnchorHash != root {
+			return nil, errors.New("PARLIA_OWNER_LINEAGE_REQUIRED")
+		}
+		// Backfill the original signed path on adoption, before accepting a
+		// cropped verification index as sufficient archival evidence.
+		start = 0
+	}
 	var previous *parliaOwnerView
-	for _, window := range windows[start:] {
+	for i, window := range windows[start:] {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -80,8 +104,12 @@ func (s *Service) parliaRotatedView(ctx context.Context, ch config.Chain, saved 
 			if err := evm.ValidateParliaAnchorRotation(previous.proof, view.proof); err != nil {
 				return nil, err
 			}
-		} else if state.Version != 0 && (view.proof.Anchor != state.Anchor || !view.proof.CoversFinalizedReference(state.Finalized)) {
+		}
+		if state.Version != 0 && start+i == checkpoint && (view.proof.Anchor != state.Anchor || !view.proof.CoversFinalizedReference(state.Finalized)) {
 			return nil, errors.New("PARLIA_AUTHORITY_FLOOR_CONFLICT")
+		}
+		if archive {
+			lineage = append(lineage, view.evidenceWindow())
 		}
 		previous = view
 	}
@@ -94,6 +122,20 @@ func (s *Service) parliaRotatedView(ctx context.Context, ch config.Chain, saved 
 	}
 	next := parliaAuthorityState{
 		Version: 1, TrustRoot: root, Anchor: previous.proof.Anchor, Finalized: previous.proof.FinalizedReference(),
+		Lineage: state.Lineage,
+	}
+	if archive {
+		previous, err = previous.withArchive(root, lineage, s.parliaArchiveLimit(ch.Key))
+		if err != nil {
+			return nil, err
+		}
+		if len(lineage) > 1 && (state.Lineage == nil || state.Anchor != next.Anchor) {
+			ref, err := s.archiveParliaWindows(ctx, ch.Key, parliaLineageKind, next.Anchor.Height, root, lineage[:len(lineage)-1])
+			if err != nil {
+				return nil, err
+			}
+			next.Lineage = &ref
+		}
 	}
 	raw := saved
 	if next != state {

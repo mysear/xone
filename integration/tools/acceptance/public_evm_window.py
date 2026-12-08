@@ -22,7 +22,8 @@ from urllib.parse import urlsplit
 
 from beacon_owner_archive import LIMITS as REPLAY_LIMITS
 from configuration import config_for as service_config
-from current_v2_evidence import canonical, pairs, provider_id, require, rpc_observation, sealed_payload, sha
+from current_v2_evidence import (PARLIA_OWNER_EVIDENCE, canonical, is_parlia_owner_artifact, pairs, provider_id,
+                                 require, rpc_observation, sealed_payload, sha)
 from public_rpc_smoke import (OP_STACK_V2_PROBE_CHAINS, ROOT, V3_MULTICALL, V3_PROBE_PROTOCOLS, check_public_pool,
                               check_snapshot, op_stack_v2_identity, owner_process, pool_amount_out, probe_owner_chain,
                               rpc, rpc_wire, volatile_minimum_input)
@@ -116,7 +117,8 @@ class FinalizedObservations:
             require(len(self.files) <= self.bounds['max_records'] and self.bytes <= self.bounds['max_bytes'],
                     'PUBLIC_WINDOW_ARCHIVE_BUDGET')
             owner, payload, identity = sealed_payload(path, FILE_LIMIT, self.chain, with_capture_time=True)
-            if owner['ProviderID'] in (STAGED_V1, STAGED_V2, STAGED_SETTLEMENT):
+            if (is_parlia_owner_artifact(owner, identity)
+                    or owner['ProviderID'] in (STAGED_V1, STAGED_V2, STAGED_SETTLEMENT)):
                 continue
             require(owner['ProviderID'] in self.providers, 'PUBLIC_WINDOW_ARCHIVE_PROVIDER')
             method, params, body, status = rpc_observation(owner, payload, identity, REPLAY_METHODS)
@@ -428,6 +430,27 @@ def fact_decoder_base(version):
     return version
 
 
+def snapshot_with_original_source(snapshot):
+    """Compare RPC replay state using the source string wrapped by the owner receipt."""
+    source = snapshot.get('source')
+    if not isinstance(source, str) or not source.lstrip().startswith('{'):
+        return snapshot
+    try:
+        envelope = json.loads(source, object_pairs_hook=pairs)
+    except json.JSONDecodeError:
+        return snapshot
+    if envelope.get('kind') != PARLIA_OWNER_EVIDENCE:
+        return snapshot
+    require(snapshot['reference']['block']['chain_key'] == 'evm:56'
+            and set(envelope) == {'version', 'kind', 'original_source', 'trust_root', 'evidence_sha256', 'archive_id'}
+            and type(envelope['version']) is int and envelope['version'] == 1
+            and isinstance(envelope['original_source'], str)
+            and isinstance(envelope['trust_root'], str) and re.fullmatch(r'0x[0-9a-f]{64}', envelope['trust_root'])
+            and all(isinstance(envelope[key], str) and re.fullmatch(r'[0-9a-f]{64}', envelope[key])
+                    for key in ('evidence_sha256', 'archive_id')), 'PUBLIC_WINDOW_PARLIA_SOURCE')
+    return dict(snapshot, source=envelope['original_source'])
+
+
 def verify_journal(first, last, records, minimum):
     start = first['reference']
     require(start['journal_seq'] == 1 and len(records) > minimum and records[0]['kind'] == 'ONLINE_BASELINE_COMMIT'
@@ -458,7 +481,8 @@ def verify_journal(first, last, records, minimum):
         require(record['record_id'] == record_id and re.fullmatch('[0-9a-f]{64}', record['payload_hash']),
                 'PUBLIC_WINDOW_RECORD_IDENTITY')
         previous = ref
-    require(last == dict(first, reference=previous, pools=records[-1]['pools']), 'PUBLIC_WINDOW_FINAL_SNAPSHOT')
+    expected = dict(snapshot_with_original_source(first), reference=previous, pools=records[-1]['pools'])
+    require(snapshot_with_original_source(last) == expected, 'PUBLIC_WINDOW_FINAL_SNAPSHOT')
 
 
 def read_journal(read, path, last):
@@ -920,7 +944,8 @@ def capture(binary, config, target, directory, minimum, timeout, require_swaps=F
 
 
 def verify_replay(decoded, first, last, records, staged):
-    require(decoded['initial_snapshot'] == first and decoded['final_snapshot'] == last, 'PUBLIC_WINDOW_REPLAY_SNAPSHOT')
+    require(decoded['initial_snapshot'] == snapshot_with_original_source(first)
+            and decoded['final_snapshot'] == snapshot_with_original_source(last), 'PUBLIC_WINDOW_REPLAY_SNAPSHOT')
     require(decoded['initial_record'] == records[0], 'PUBLIC_WINDOW_REPLAY_BASELINE_RECORD')
     rows = decoded['rows']
     require(len(rows) == len(records) - 1, 'PUBLIC_WINDOW_REPLAY_COUNT')

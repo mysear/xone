@@ -3569,7 +3569,7 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     let stream = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
     stream.connect_timeout_ms = 2_000;
     stream.idle_timeout_ms = 3_000;
-    stream.max_wal_records = 10;
+    stream.max_wal_records = 11;
     stream.max_replay_records = 8;
     let mut pool = h.catalog.pools[0].clone();
     let old = pool.id.clone();
@@ -3588,7 +3588,7 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     write_json(&h.directory.0.join("catalog.json"), &h.catalog);
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
-    let c = h.connection().await;
+    let mut c = h.connection().await;
     let request: Value = serde_json::from_slice(
         &std::fs::read(
             h.directory
@@ -3665,10 +3665,10 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     // The raw predecessor proves a wider scope than the owner committed.
     // Offline replay must project it using the previous owner's catalog.
     h.accounts.insert(id.clone(), extra);
-    let predecessor = native_manifest(&h, &c, 101);
+    let old_bank = native_manifest(&h, &c, 101);
     let extra = h.accounts.remove(&id).unwrap();
     h.wire_versions.insert(old.clone(), 4);
-    h.save_manifest(&predecessor);
+    h.save_manifest(&old_bank);
     h.send_block(&c, 101, true).await;
     wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
     let (url, http) = api(&parser).await;
@@ -3681,15 +3681,22 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         "a smaller certified bank cannot invent the new pool"
     );
     c.send.send(Ok(bytes(6, &[]))).await.unwrap();
-    let mut next = h.connection().await;
-    assert_ne!(c.session, next.session);
-    assert_eq!(next.request.from_slot, Some(102));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), c.client_requests.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        vec![0x4a, 0x02, 0x08, 0x01]
+    );
+    let mut candidate = h.connection().await;
+    assert_ne!(c.session, candidate.session);
+    assert_eq!(candidate.request.from_slot, Some(102));
     let request: Value = serde_json::from_slice(
         &std::fs::read(
             h.directory
                 .0
                 .join("manifests")
-                .join(format!("{}.request", next.session)),
+                .join(format!("{}.request", candidate.session)),
         )
         .unwrap(),
     )
@@ -3704,23 +3711,23 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         .contains(&json!(old)));
     h.accounts.insert(id.clone(), extra);
     h.wire_versions.clear();
-    let replayed = native_manifest(&h, &next, 102);
-    let mut old_session_proof = replayed.clone();
+    let stale_proof = native_manifest(&h, &candidate, 102);
+    let mut old_session_proof = stale_proof.clone();
     old_session_proof.session_id.clone_from(&c.session);
     h.save_manifest(&old_session_proof);
-    h.send_block(&next, 102, true).await;
+    h.send_block(&candidate, 102, true).await;
     // A candidate ping confirms that the session received both Bank frames.
     // Its responses grant no owner or WAL publication authority.
-    next.send.send(Ok(bytes(6, &[]))).await.unwrap();
+    candidate.send.send(Ok(bytes(6, &[]))).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), next.client_requests.recv())
+        tokio::time::timeout(Duration::from_secs(2), candidate.client_requests.recv())
             .await
             .unwrap()
             .unwrap(),
         vec![0x4a, 0x02, 0x08, 0x01]
     );
     wait(&parser, |s| {
-        s.pending_scope_session.as_deref() == Some(next.session.as_str())
+        s.pending_scope_session.as_deref() == Some(candidate.session.as_str())
             && s.phase == "LIVE"
             && s.session_id == c.session
             && s.published_bank_slot == Some(101)
@@ -3750,12 +3757,86 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         "POOL_SCOPE_STREAM_RECOVERY_PENDING"
     );
 
+    // The serving stream wins slot 102 while the wider candidate still lacks
+    // its own proof. Keep the predecessor's full native input for archive replay.
+    h.wire_versions.insert(old.clone(), 4);
+    let mut predecessor = native_manifest(&h, &c, 102);
+    predecessor.timestamp_ms = stale_proof.timestamp_ms;
+    let extra = h.accounts.remove(&id).unwrap();
+    h.wire_versions.insert(old.clone(), 5);
+    h.save_manifest(&predecessor);
+    h.send_block(&c, 102, true).await;
+    wait(&parser, |s| {
+        s.phase == "LIVE"
+            && s.session_id == c.session
+            && s.pending_scope_session.as_deref() == Some(candidate.session.as_str())
+            && s.published_bank_slot == Some(102)
+    })
+    .await;
+    let advanced: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(advanced["pools"], before["pools"]);
+    assert_eq!(
+        advanced["reference"]["online_generation"],
+        before["reference"]["online_generation"]
+    );
+    assert_eq!(
+        advanced["reference"]["journal_seq"].as_u64().unwrap(),
+        before["reference"]["journal_seq"].as_u64().unwrap() + 1
+    );
+
+    h.save_manifest(&stale_proof);
+    let next = h.connection().await;
+    assert_ne!(next.session, candidate.session);
+    assert_ne!(next.session, c.session);
+    assert_eq!(next.request.from_slot, Some(103));
+    wait(&parser, |s| {
+        s.phase == "LIVE"
+            && s.session_id == c.session
+            && s.pending_scope_session.as_deref() == Some(next.session.as_str())
+            && s.published_bank_slot == Some(102)
+    })
+    .await;
+
+    // Give the old source the same next Bank again. The clean-boundary retry
+    // holds old frames for the bounded candidate turn while serving slot 102.
+    let competing = native_manifest(&h, &c, 103);
+    h.wire_versions.insert(old.clone(), 6);
+    h.save_manifest(&competing);
+    h.send_block(&c, 103, true).await;
+    c.send.send(Ok(bytes(6, &[]))).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), c.client_requests.recv())
+            .await
+            .is_err(),
+        "old source consumed frames during the bounded candidate turn"
+    );
+    let still_current: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still_current["reference"], advanced["reference"]);
+    assert_eq!(still_current["pools"], advanced["pools"]);
+
+    h.accounts.insert(id.clone(), extra);
+    h.wire_versions.clear();
+    let mut replayed = native_manifest(&h, &next, 103);
+    replayed.timestamp_ms = competing.timestamp_ms;
     h.save_manifest(&replayed);
+    h.send_block(&next, 103, true).await;
     wait(&parser, |s| {
         s.session_id == next.session
             && s.phase == "LIVE"
             && s.pending_scope_session.is_none()
-            && s.published_bank_slot == Some(102)
+            && s.published_bank_slot == Some(103)
             && s.replay_sufficient
     })
     .await;
@@ -3767,9 +3848,9 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         .map(|pool| pool["pool_id"].as_str().unwrap())
         .collect::<BTreeSet<_>>();
     assert_eq!(pool_ids, BTreeSet::from([old.as_str(), id.as_str()]));
-    let previous = &before["reference"];
+    let previous = &advanced["reference"];
     let current = &after["reference"];
-    assert_eq!(current["block"]["number_or_slot"], 102);
+    assert_eq!(current["block"]["number_or_slot"], 103);
     assert_eq!(current["block"]["parent_hash"], previous["block"]["hash"]);
     assert_eq!(current["canonical_epoch"], previous["canonical_epoch"]);
     assert_ne!(current["scope_hash"], previous["scope_hash"]);
@@ -3786,13 +3867,13 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     let source: Value = serde_json::from_str(after["source"].as_str().unwrap()).unwrap();
     let transition = &source["scope_transition"];
     assert_eq!(&transition["previous"], previous);
-    assert_eq!(transition["first_bank"]["slot"], 102);
+    assert_eq!(transition["first_bank"]["slot"], 103);
     assert_eq!(transition["session_id"], next.session);
     assert_eq!(transition["previous_manifest_sha256"], xone_domain::hash(&predecessor).unwrap());
 
-    let terminal = native_manifest(&h, &next, 103);
+    let terminal = native_manifest(&h, &next, 104);
     h.save_manifest(&terminal);
-    h.send_block(&next, 103, true).await;
+    h.send_block(&next, 104, true).await;
     let after_rotation = h.connection().await;
     let archives = h.directory.0.join("state/yellowstone/solana-localnet.archives");
     let segment = std::fs::read_dir(archives).unwrap().next().unwrap().unwrap().path();
@@ -3800,14 +3881,17 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     http.close().await;
     drop(parser);
     drop(c);
+    drop(candidate);
     drop(next);
     drop(after_rotation);
 
     let seal: Value = serde_json::from_slice(&std::fs::read(segment.join("OWNER_SEGMENT.json")).unwrap()).unwrap();
     let checksum = seal["checksum"].as_str().unwrap();
     let report = verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum).unwrap();
-    assert_eq!(report["banks"][2]["scope_transition"], *transition);
-    assert!(report["banks"][3]["scope_transition"].is_null());
+    assert_eq!(report["banks"][2]["session_id"], predecessor.session_id);
+    assert!(report["banks"][2]["scope_transition"].is_null());
+    assert_eq!(report["banks"][3]["scope_transition"], *transition);
+    assert!(report["banks"][4]["scope_transition"].is_null());
 
     let transition_directory = segment.join("SCOPE_TRANSITIONS");
     let old_digest = transition["previous_manifest_sha256"].as_str().unwrap();

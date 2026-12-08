@@ -262,6 +262,9 @@ func (m *RawMaintenance) Tick(ctx context.Context) (err error) {
 				return e
 			}
 			decoderVersion := stagedDecoderVersion(r.Raw.Owner.ProviderID)
+			if r.Raw.Owner.ProviderID == ParliaOwnerSourceKind {
+				decoderVersion = ParliaOwnerSourceKind
+			}
 			staged := decoderVersion != ""
 			if !r.Archived && archived < m.cfg.MaxArchive {
 				if staged && !proved {

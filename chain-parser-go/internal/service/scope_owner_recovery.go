@@ -206,6 +206,10 @@ func (b *ownerScopeBackend) Publish(raw []byte, j bootstrap.ScopeJob, p bootstra
 		if e != nil {
 			return e
 		}
+		records, e = b.maintenance.s.appendParliaOwnerRecord(unit, records)
+		if e != nil {
+			return e
+		}
 	}
 	var err error
 	if b.session != nil {
