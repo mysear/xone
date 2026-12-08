@@ -173,7 +173,7 @@ async fn private_archive_recovery_evidence(
     }
     let config = &peer.api.config;
     let response = Response {
-        version: 1,
+        version: receipt.version(),
         scope: "ROUTER_ARCHIVE_RECOVERY",
         chain_key: chain,
         config: json!({"release": config.release, "public_hash": config.public_hash, "economic_hash": config.economic_hash}),

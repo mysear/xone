@@ -125,6 +125,8 @@ def verify_release(args):
     ec2_node_fault = getattr(args, 'ec2_node_fault', None)
     ebs_volume_fault = getattr(args, 'ebs_volume_fault', None)
     zone_fault = getattr(args, 'zone_fault', None)
+    process_exit = getattr(args, 'process_exit', None)
+    local_disk_fault = getattr(args, 'local_disk_fault', None)
     router_consumption = getattr(args, 'router_consumption', None)
     replica_placement = getattr(args, 'replica_placement', None)
     capacity = getattr(args, 'capacity', None)
@@ -132,7 +134,8 @@ def verify_release(args):
     archive_recovery = getattr(args, 'archive_recovery', None)
     kafka_recovery = getattr(args, 'kafka_recovery', None)
     postgres_recovery = getattr(args, 'postgres_recovery', None)
-    require(sum(value is not None for value in (process_fault, ec2_node_fault, ebs_volume_fault, zone_fault)) <= 1,
+    native_faults = (process_fault, ec2_node_fault, ebs_volume_fault, zone_fault, process_exit, local_disk_fault)
+    require(sum(value is not None for value in native_faults) <= 1,
             'FIELD_EC2_NODE_CONFLICTING_ACK')
     require(capacity is None or (args.mode == 'takeover' and zone_fault is not None and router_consumption is not None),
             'FIELD_CAPACITY_REQUIRES_ZONE_AND_ROUTER')
@@ -145,6 +148,9 @@ def verify_release(args):
                                       and router_consumption is not None), 'FIELD_KAFKA_RECOVERY_REQUIRES_ZONE_AND_ROUTER')
     require(postgres_recovery is None or (args.mode == 'takeover' and router_consumption is not None),
             'FIELD_POSTGRES_RECOVERY_REQUIRES_ROUTER')
+    require((process_exit is None and local_disk_fault is None)
+            or (args.mode == 'takeover' and getattr(args, 'placement', None) is not None and router_consumption is not None),
+            'FIELD_TERMINAL_FAULT_REQUIRES_PLACEMENT_AND_ROUTER')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
     receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
                 for path, sha256 in args.runtime_receipt}
@@ -284,6 +290,18 @@ def verify_release(args):
             plan, pin = postgres_recovery
             result['postgres_recovery'] = verify_postgres_recovery(
                 plan, pin, parser_release=result, capture=capture, sides=sides, journal_units=journal_units)
+        for mode, approved in (('process_exit', process_exit), ('local_disk_fault', local_disk_fault)):
+            if approved is None:
+                continue
+            from parser_field_terminal_fault import verify_terminal_fault
+
+            plan, pin = approved
+            result[mode] = verify_terminal_fault(
+                plan, pin, mode=mode, parser_release=result, capture=capture, sides=sides,
+                candidate=candidate, bindings=bindings, receipts=receipts, journal_units=journal_units)
+            if result[mode]['verdict'] == 'PASS':
+                report['fault_execution_verified'] = True
+                report['reason'] = 'FAULT_DOMAIN_CAMPAIGN_AND_CAPACITY_REQUIRED'
     if capacity is not None:
         from parser_field_capacity import verify_field_capacity
 
@@ -320,6 +338,10 @@ def main():
                            help='bind approved EBS volume detach/attach and independent provider observations')
     execution.add_argument('--zone-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
                            help='bind approved zonal network isolation and independent provider observations')
+    execution.add_argument('--process-exit', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                           help='reverify a witnessed Parser process exit and fenced replacement')
+    execution.add_argument('--local-disk-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                           help='reverify native block I/O errors on the active Parser disk and independent takeover')
     takeover.add_argument('--writer-checkpoints', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
     takeover.add_argument('--writer-journal-interval', nargs=2, metavar=('APPROVAL', 'SHA256'),
@@ -356,12 +378,13 @@ def main():
         prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
                     'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_FIS_', 'FIELD_ROUTER_',
                     'FIELD_CAPACITY_', 'FIELD_CGROUP_', 'FIELD_DEPENDENCIES_', 'FIELD_DEPENDENCY_', 'FIELD_ARCHIVE_',
-                    'STAGE1_REPLICA_')
+                    'FIELD_KAFKA_', 'FIELD_POSTGRES_', 'FIELD_TERMINAL_', 'STAGE1_REPLICA_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
     return int(any(scope in report and report[scope]['verdict'] != 'PASS'
-                   for scope in ('capacity', 'dependencies', 'archive_recovery')))
+                   for scope in ('capacity', 'dependencies', 'archive_recovery', 'kafka_recovery',
+                                 'postgres_recovery', 'process_exit', 'local_disk_fault')))
 
 
 if __name__ == '__main__':

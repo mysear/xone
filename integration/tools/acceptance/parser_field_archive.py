@@ -10,6 +10,7 @@ from parser_field_router import approved_input, bind_router_runtime, observation
 from parser_field_router_sampler import ARCHIVE_CAPTURE_SCOPE, archive_path, validate_router_policy
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
 from parser_runtime_receipt import read_runtime_receipt
+from parser_s3_archive_evidence import verify_provider_archive
 
 
 SCOPE = 'FIELD_ROUTER_ARCHIVE_RECOVERY'
@@ -50,7 +51,9 @@ def read_archive_samples(capture, policy, policy_sha256):
         wall_offsets.extend((wire['started_unix_ms'] - wire['started_ms'], wire['unix_ms'] - wire['finished_ms']))
         start, end = observation_bounds(wire, clock)
         if wire['status'] == 200:
-            require(wire['failure'] is None and fields(body, RECEIPT_FIELDS) and uint(body['version'], 1, 1)
+            version = body.get('version') if isinstance(body, dict) else None
+            expected = RECEIPT_FIELDS | ({'object_reads'} if version == 2 else set())
+            require(wire['failure'] is None and fields(body, expected) and uint(version, 1, 2)
                     and body['scope'] == RECEIPT_SCOPE and body['chain_key'] == policy['chain_key']
                     and body['config'] == policy['config'], 'FIELD_ARCHIVE_ROUTER_RECEIPT')
             require(receipt is None or snapshot_key(receipt) == snapshot_key(body), 'FIELD_ARCHIVE_RECEIPT_CHANGED')
@@ -162,7 +165,9 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
     zone = isolation_window(fault)
     approval_path = Path(approval_path)
     approval = pinned_json(approval_path, approval_sha256, MAX_POLICY_BYTES)
-    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1) and approval['scope'] == SCOPE
+    version = approval.get('version') if isinstance(approval, dict) else None
+    expected = APPROVAL_FIELDS | ({'provider'} if version == 2 else set())
+    require(fields(approval, expected) and uint(version, 1, 2) and approval['scope'] == SCOPE
             and approval['manifest_sha256'] == parser_release['manifest_sha256']
             and approval['parser_capture_sha256'] == parser_release['capture_sha256']
             and approval['parser_release_approval_sha256'] == parser_release['approval_sha256']
@@ -171,7 +176,8 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
             and approval['zone_approval_sha256'] == fault['approval_sha256']
             and digest(approval['native_event_id']) and approval['native_event_id'] == fault['native_event_id']
             and approval['event_id'] == report['event_id'] and approval['nonce'] == capture['event']['nonce']
-            and uint(approval['recovery_clock_uncertainty_ms'], 0, MAX_CLOCK_UNCERTAINTY_MS), 'FIELD_ARCHIVE_APPROVAL')
+            and uint(approval['recovery_clock_uncertainty_ms'], 0, MAX_CLOCK_UNCERTAINTY_MS)
+            and (version == 1 or digest(journal.get('evidence_sha256'))), 'FIELD_ARCHIVE_APPROVAL')
     root = approval_path.parent
     policy_path, policy_pin = approved_input(root, approval['policy'])
     policy = validate_router_policy(pinned_json(policy_path, policy_pin, MAX_POLICY_BYTES))
@@ -179,10 +185,12 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
     capture_path, capture_pin = approved_input(root, approval['capture'])
     receipt, samples = read_archive_samples(pinned_json(capture_path, capture_pin, MAX_CAPTURE_BYTES), policy, policy_pin)
     manifest, manifest_pin = read_archive_manifest(root, approval['checkpoint'])
-    result = dict(version=1, scope=SCOPE, verdict='INCONCLUSIVE', router_archive_recovery_verified=False,
+    result = dict(version=version, scope=SCOPE, verdict='INCONCLUSIVE', router_archive_recovery_verified=False,
+                  archive_independent_fault_domain_verified=False, archive_provider=None,
                   approval_sha256=approval_sha256, manifest_sha256=approval['manifest_sha256'], capture_sha256=capture_pin,
                   parser_capture_sha256=approval['parser_capture_sha256'], chain_key=report['chain_key'],
                   event_id=approval['event_id'], native_event_id=approval['native_event_id'],
+                  evidence_interval_sha256=journal.get('evidence_sha256'),
                   isolation_interval_unix_ns=list(zone))
     if all(row['wire']['status'] is None for row in samples):
         check_runtime_without_http(root, approval['runtime'], candidate, approval['manifest_sha256'], parser_instances)
@@ -200,12 +208,22 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
     budget = policy['max_recovery_ms'] * NS_PER_MS
     upper_ns = recovery[1] - recovery[0]
     verdict = 'PASS' if upper_ns <= budget else 'FAIL' if lower_ns > budget else 'INCONCLUSIVE'
-    return dict(result, verdict=verdict, reason=None if verdict == 'PASS' else 'FIELD_ARCHIVE_RECOVERY_BUDGET',
-                router_archive_recovery_verified=verdict == 'PASS', topic_id=receipt['topic_id'],
-                checkpoint_manifest_sha256=receipt['manifest_sha256'], checkpoint_payload_sha256=receipt['payload_sha256'],
-                checkpoint_reference=receipt['checkpoint_reference'], checkpoint_cursor=receipt['checkpoint_cursor'],
-                checkpoint_unit_sha256=start_unit, activated_reference=receipt['activated_reference'],
-                activated_cursor=receipt['activated_cursor'], activated_unit_sha256=activated_unit,
-                recovery_unix_ns=recovery, max_recovery_ms=policy['max_recovery_ms'],
-                recovery_lower_ms=lower_ns // NS_PER_MS, recovery_upper_ms=(upper_ns + NS_PER_MS - 1) // NS_PER_MS,
-                matched_sample_index=index)
+    result.update(verdict=verdict, reason=None if verdict == 'PASS' else 'FIELD_ARCHIVE_RECOVERY_BUDGET',
+                  router_archive_recovery_verified=verdict == 'PASS', topic_id=receipt['topic_id'],
+                  checkpoint_manifest_sha256=receipt['manifest_sha256'], checkpoint_payload_sha256=receipt['payload_sha256'],
+                  checkpoint_reference=receipt['checkpoint_reference'], checkpoint_cursor=receipt['checkpoint_cursor'],
+                  checkpoint_unit_sha256=start_unit, activated_reference=receipt['activated_reference'],
+                  activated_cursor=receipt['activated_cursor'], activated_unit_sha256=activated_unit,
+                  recovery_unix_ns=recovery, max_recovery_ms=policy['max_recovery_ms'],
+                  recovery_lower_ms=lower_ns // NS_PER_MS, recovery_upper_ms=(upper_ns + NS_PER_MS - 1) // NS_PER_MS,
+                  matched_sample_index=index)
+    if version == 2 and verdict == 'PASS':
+        provider = approval['provider']
+        if provider is None:
+            return dict(result, verdict='INCONCLUSIVE', reason='FIELD_ARCHIVE_PROVIDER_APPROVAL_MISSING')
+        verified, missing = verify_provider_archive(root, provider, receipt, manifest, recovery, zone,
+                                                     approval['recovery_clock_uncertainty_ms'])
+        if missing is not None:
+            return dict(result, verdict='INCONCLUSIVE', reason=missing)
+        result.update(archive_independent_fault_domain_verified=True, archive_provider=verified)
+    return result

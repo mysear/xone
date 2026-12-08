@@ -104,6 +104,7 @@ fn archive_receipt_requires_the_same_topic_and_authority_after_activation() {
         activated_cursor: cursor.clone(),
         topic_id: "verified-topic".into(),
         recovery_unix_ns: [1, 2],
+        object_reads: None,
     };
     assert!(receipt.applies_to(&activated, &cursor, "verified-topic"));
     let mut replaced = activated.clone();
@@ -118,6 +119,34 @@ fn archive_receipt_requires_the_same_topic_and_authority_after_activation() {
     assert!(receipt.applies_to(&next, &cursor, "verified-topic"));
     next.online_generation += 1;
     assert!(!receipt.applies_to(&next, &cursor, "verified-topic"));
+}
+
+#[test]
+fn archive_object_metadata_requires_one_complete_versioned_https_response() {
+    let url = reqwest::Url::parse("https://archive.example/path/manifest.json").unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-amz-request-id", "01ABCDEF23456789".parse().unwrap());
+    headers.insert("x-amz-id-2", "SomeAWSHostId+/=".parse().unwrap());
+    assert!(object_read(&url, &headers, 512, 1, 2).is_none());
+    headers.insert("x-amz-version-id", "ver+1".parse().unwrap());
+    let read = object_read(&url, &headers, 512, 1, 2).unwrap();
+    assert_eq!(
+        read.host_id_sha256,
+        hex::encode(Sha256::digest(b"SomeAWSHostId+/="))
+    );
+    assert_eq!(
+        read.url_sha256,
+        hex::encode(Sha256::digest(url.as_str().as_bytes()))
+    );
+    assert_eq!(read.size, 512);
+    assert_eq!(read.read_unix_ns, [1, 2]);
+    assert!(read.storage_class.is_none());
+    let mut plain = url;
+    plain.set_scheme("http").unwrap();
+    assert!(object_read(&plain, &headers, 512, 1, 2).is_none());
+    plain.set_scheme("https").unwrap();
+    headers.append("x-amz-id-2", "SecondAWSHostId+/=".parse().unwrap());
+    assert!(object_read(&plain, &headers, 512, 1, 2).is_none());
 }
 
 #[tokio::test]

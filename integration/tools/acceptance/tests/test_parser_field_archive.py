@@ -1,6 +1,9 @@
 """Verify the private archive receipt against pinned manifest and committed journal anchors."""
 
+from base64 import b64encode
 from copy import deepcopy
+from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 import sys
 import unittest
@@ -9,6 +12,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).res
 from parser_field_archive import RECEIPT_SCOPE, SCOPE, verify_archive_recovery
 from parser_field_router_sampler import ARCHIVE_CAPTURE_SCOPE, archive_path
 from parser_field_zone import SCOPE as ZONE_SCOPE
+from parser_s3_archive_evidence import HEAD_SCOPE, PROVIDER_SCOPE
 import test_parser_field_router as router
 
 
@@ -40,7 +44,7 @@ class ParserFieldArchiveTests(unittest.TestCase):
         return deepcopy(row['reference']), dict(topic=router.TOPIC, partition=0, offset=row['next_offset'])
 
     def prepare(self, *, starting='new', activated='recovered', body_changes=None, manifest_changes=None,
-                approval_changes=None, wrong_tls=False, unavailable_status=0, sample_delay=0):
+                approval_changes=None, wrong_tls=False, unavailable_status=0, sample_delay=0, provider=None):
         context = self.context
         initial_ref, initial_cursor = self.anchor(starting)
         active_ref, active_cursor = self.anchor(activated)
@@ -54,6 +58,7 @@ class ParserFieldArchiveTests(unittest.TestCase):
                     checkpoint_reference=initial_ref, checkpoint_cursor=initial_cursor,
                     activated_reference=active_ref, activated_cursor=active_cursor, topic_id=router.TOPIC_ID,
                     recovery_unix_ns=self.recovery)
+        extra_approval = provider(body, manifest, manifest_pin) if provider else {}
         body.update(body_changes or {})
         unavailable = {'error': 'ARCHIVE_RECOVERY_EVIDENCE_UNAVAILABLE'}
         samples = [context.wire(self.wall + delay + sample_delay, unavailable if index < 2 or unavailable_status else body,
@@ -79,6 +84,7 @@ class ParserFieldArchiveTests(unittest.TestCase):
                         event_id=router.EVENT, nonce=router.NONCE, recovery_clock_uncertainty_ms=2,
                         checkpoint=dict(manifest=manifest_pin, payload_sha256=PAYLOAD_PIN),
                         policy=policy, capture=capture, runtime=self.runtime)
+        approval.update(extra_approval)
         approval.update(approval_changes or {})
         return router.artifact(self.approval, approval)
 
@@ -148,3 +154,84 @@ class ParserFieldArchiveTests(unittest.TestCase):
         self.runtime = self.context.runtime_receipts(self.wall + 12, self.wall + 155)
         with self.assertRaisesRegex(ValueError, 'FIELD_ARCHIVE_RECOVERY_TIME'):
             self.verify(self.prepare(sample_delay=23))
+
+    def aws_provider(self, body, manifest, manifest_pin, *, missing=False, corrupt=None):
+        self.release['zone_fault']['observation_unix_ns'] = dict(
+            isolated=[(self.wall - 2100) * NS, (self.wall - 2000) * NS],
+            held=[(self.wall + 2100) * NS, (self.wall + 2200) * NS])
+        endpoint = 'https://private-archive.example:443/a'
+        bucket, region, account = 'prod-checkpoints', 'us-east-1', '123456789012'
+        principal = f'arn:aws:iam::{account}:role/PrivateCheckpointGateway'
+        base = f'public-v2/{body["payload_sha256"]}'
+        policy = dict(scope=PROVIDER_SCOPE, region=region, account_id=account, bucket=bucket,
+                      prefix='dex/', gateway_base_url=endpoint, principal_arn=principal,
+                      clock_uncertainty_ms=2, objects={})
+        records, reads = [], {}
+        event_time = datetime.fromtimestamp((self.wall + 16) // 1000, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        manifest_size = (self.root / manifest_pin['path']).stat().st_size
+        for i, (role, leaf, size) in enumerate((('manifest', 'manifest.json', manifest_size),
+                                                 ('payload', 'bootstrap.pb', manifest['size']))):
+            version = f'demonstration-version-{i}'
+            key = f'dex/{base}/{leaf}'
+            request_id, host_id = f'0ABCD{i:012d}', f'AwsExampleHost{i}+/='
+            reads[role] = dict(url_sha256=sha256(f'https://private-archive.example/a/{base}/{leaf}'.encode()).hexdigest(),
+                               request_id=request_id, host_id_sha256=sha256(host_id.encode()).hexdigest(),
+                               version_id=version, size=size, storage_class=None,
+                               read_unix_ns=[(self.wall + 12 + i * 5) * NS, (self.wall + 15 + i * 5) * NS])
+            records.append(dict(eventSource='s3.amazonaws.com', eventName='GetObject', eventType='AwsApiCall',
+                                eventCategory='Data', managementEvent=False, readOnly=True, recipientAccountId=account,
+                                awsRegion=region, eventTime=event_time, eventID=f'aaaaaaaa-1111-2222-3333-{i:012d}',
+                                requestID=request_id, requestParameters=dict(bucketName=bucket, key=key,
+                                                                             versionId=version,
+                                                                             Host=f'{bucket}.s3.{region}.amazonaws.com'),
+                                userIdentity=dict(type='AssumedRole', accountId=account,
+                                                  sessionContext=dict(sessionIssuer=dict(type='Role', accountId=account,
+                                                                                       arn=principal))),
+                                resources=[dict(type='AWS::S3::Bucket', accountId=account, ARN=f'arn:aws:s3:::{bucket}'),
+                                           dict(type='AWS::S3::Object', ARN=f'arn:aws:s3:::{bucket}/{key}')],
+                                additionalEventData={'SignatureVersion': 'SigV4', 'bytesTransferredOut': size,
+                                                     'x-amz-id-2': host_id}))
+            head = dict(version=1, scope=HEAD_SCOPE, region=region, expected_bucket_owner=account, bucket=bucket,
+                        key=key, version_id=version,
+                        response=dict(VersionId=version, ContentLength=size, ChecksumType='FULL_OBJECT',
+                                      ChecksumSHA256=b64encode(bytes.fromhex(body[f'{role}_sha256'])).decode('ascii')))
+            if corrupt == 'storage' and role == 'payload':
+                head['response']['StorageClass'] = 'ONEZONE_IA'
+            if corrupt == 'digest' and role == 'payload':
+                head['response']['ChecksumSHA256'] = b64encode(bytes(32)).decode('ascii')
+            policy['objects'][role] = self.context.entry(f'native-head-{role}', head)
+        if corrupt == 'endpoint':
+            reads['payload']['url_sha256'] = 'c' * 64
+        if missing:
+            records.pop()
+        if corrupt == 'version':
+            records[1]['requestParameters']['versionId'] += '-different'
+        policy['cloudtrail'] = self.context.entry('native-get-object', dict(Records=records))
+        body.update(version=2, object_reads=reads)
+        return dict(version=2, provider=policy)
+
+    def test_exact_versioned_provider_reads_add_physical_scope(self):
+        report = self.verify(self.prepare(provider=self.aws_provider))
+        self.assertEqual(report['verdict'], 'PASS')
+        self.assertIs(report['archive_independent_fault_domain_verified'], True)
+        self.assertEqual(report['evidence_interval_sha256'], self.release['writer_journal_interval']['evidence_sha256'])
+        self.assertEqual(report['archive_provider']['storage_classes'], {'manifest': 'STANDARD', 'payload': 'STANDARD'})
+        legacy = self.verify(self.prepare())
+        self.assertEqual(legacy['verdict'], 'PASS')
+        self.assertIs(legacy['archive_independent_fault_domain_verified'], False)
+
+    def test_provider_ids_alone_do_not_prove_placement(self):
+        def missing(*args):
+            return self.aws_provider(*args, missing=True)
+        result = self.verify(self.prepare(provider=missing))
+        self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(result['reason'], 'FIELD_ARCHIVE_PROVIDER_GET_OBJECT_MISSING')
+        self.assertIs(result['archive_independent_fault_domain_verified'], False)
+
+    def test_wrong_provider_object_or_one_zone_storage_is_rejected(self):
+        for kind, code in (('storage', 'STORAGE_CLASS'), ('digest', 'HEAD_CHECKSUM'),
+                           ('version', 'CLOUDTRAIL'), ('endpoint', 'OBJECT_READS')):
+            def corrupt(*args):
+                return self.aws_provider(*args, corrupt=kind)
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f'FIELD_ARCHIVE_PROVIDER_{code}'):
+                self.verify(self.prepare(provider=corrupt))

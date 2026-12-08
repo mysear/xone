@@ -6,9 +6,11 @@ from parser_field_dependencies import SCOPE as DEPENDENCIES_SCOPE
 from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_fault import NS_PER_MS
 from parser_field_operational import (
-    DEPENDENCY_RECOVERY_SCOPES, FAULT_MODES, SCOPE as OPERATIONAL_SCOPE, identifier,
+    ALL_FAULT_MODES, DEPENDENCY_RECOVERY_SCOPES, FAULT_FAMILIES, FAULT_MODES,
+    SCOPE as OPERATIONAL_SCOPE, TERMINAL_FAULT_MODES, identifier,
 )
 from parser_field_slo import SCOPE as SLO_SCOPE, WINDOW_FIELDS, launch_targets
+from parser_s3_archive_evidence import PROVIDER_SCOPE, REGION, REQUEST_ID, STORAGE_CLASSES
 from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN_SCOPE, SCOPE as REPLICA_PLACEMENT_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN_SCOPE, SCOPE as SOURCE_SCOPE
 
@@ -23,6 +25,8 @@ DEPENDENCY_CHECKS = {
     'connection_headroom_met', 'synchronous_standbys_met', 'sync_flush_lag_met',
 }
 ARCHIVE_ISOLATION_SCOPE = 'checkpoint_archive_recovery_during_observed_isolation'
+ARCHIVE_PLACEMENT_SCOPE = 'checkpoint_archive_independent_failure_domain_placement'
+TERMINAL_FAILURE_SCOPE = 'process_exit_and_local_disk_failure_beyond_observed_suspend_and_volume_detach'
 DEPENDENCY_DESIGN_SCOPES = {
     'kafka_recovery': 'kafka_broker_and_kraft_controller_failure_domains_and_failover',
     'postgres_recovery': 'postgres_primary_failover_and_backup_recovery',
@@ -44,11 +48,11 @@ DESIGN_SCOPE_INPUTS = {
         'Independently approved endpoint topology and same-release native primary-to-backup transitions '
         'for all launch chains.'
     ),
-    'checkpoint_archive_independent_failure_domain_placement': (
+    ARCHIVE_PLACEMENT_SCOPE: (
         'Provider-backed archive placement and actual Router archive request identity matched to the '
         'same checkpoint digests and recovered journal position.'
     ),
-    'process_exit_and_local_disk_failure_beyond_observed_suspend_and_volume_detach': (
+    TERMINAL_FAILURE_SCOPE: (
         'Observed process exit and storage I/O failure with an independently placed replacement, old writer '
         'fencing, and exact Parser and Router recovery.'
     ),
@@ -170,13 +174,14 @@ def verified_router_handoff(handoff, chain_key):
 
 
 def native_case(row, targets, window):
-    if not isinstance(row, dict) or not isinstance(row.get('mode'), str) or row['mode'] not in FAULT_MODES:
+    if not isinstance(row, dict) or not isinstance(row.get('mode'), str) or row['mode'] not in ALL_FAULT_MODES:
         return False
     counts = row.get('sampled_false_ready')
     timing = row.get('observation_window')
     return (row.get('verdict') == 'PASS' and isinstance(row.get('chain_key'), str) and row['chain_key'] in targets
             and identifier(row.get('event_id')) and digest(row.get('capture_sha256'))
-            and row.get('native_fault_scope') == FAULT_MODES[row['mode']][0] and digest(row.get('fault_approval_sha256'))
+            and row.get('native_fault_scope') == ALL_FAULT_MODES[row['mode']][0]
+            and digest(row.get('fault_approval_sha256'))
             and fields(counts, {'old', 'new'}) and all(uint(count, 0, 0) for count in counts.values())
             and uint(row.get('writer_post_return_units'), 1) and row.get('router_native_topic_identity_verified') is True
             and verified_router_handoff(row.get('router_handoff'), row['chain_key'])
@@ -237,6 +242,39 @@ def approved_archive_recovery(row, manifest):
             and isolated[0] <= archive['recovery_unix_ns'][0] < archive['recovery_unix_ns'][1] <= isolated[1])
 
 
+def approved_archive_placement(row):
+    archive, handoff = row['isolated_archive_recovery'], row['router_handoff']
+    provider = archive.get('archive_provider')
+    objects = {'manifest', 'payload'}
+    return (archive.get('archive_independent_fault_domain_verified') is True
+            and fields(provider, {'scope', 'region', 'storage_classes', 'cloudtrail_sha256',
+                                  'object_head_sha256', 'request_ids'})
+            and provider['scope'] == PROVIDER_SCOPE and matches(REGION, provider['region'])
+            and digest(provider['cloudtrail_sha256'])
+            and fields(provider['storage_classes'], objects)
+            and all(isinstance(storage, str) and storage in STORAGE_CLASSES
+                    for storage in provider['storage_classes'].values())
+            and fields(provider['object_head_sha256'], objects)
+            and all(digest(pin) for pin in provider['object_head_sha256'].values())
+            and fields(provider['request_ids'], objects)
+            and all(matches(REQUEST_ID, request) for request in provider['request_ids'].values())
+            and len(set(provider['request_ids'].values())) == len(objects)
+            and archive.get('parser_capture_sha256') == row['capture_sha256']
+            and archive.get('evidence_interval_sha256') == handoff['evidence_interval_sha256'])
+
+
+def approved_terminal_fault(row, manifest):
+    fault, handoff = row.get('terminal_fault'), row['router_handoff']
+    scope, verified = TERMINAL_FAULT_MODES[row['mode']]
+    return (isinstance(fault, dict) and fault.get('scope') == scope and fault.get(verified) is True
+            and uint(fault.get('version'), 1, 1) and fault.get('verdict') == 'PASS'
+            and fault.get('manifest_sha256') == manifest
+            and fault.get('approval_sha256') == row['fault_approval_sha256']
+            and all(fault.get(key) == row[key] for key in ('capture_sha256', 'chain_key', 'event_id'))
+            and fault.get('topic_id') == handoff['kafka_topic_id']
+            and fault.get('evidence_interval_sha256') == handoff['evidence_interval_sha256'])
+
+
 def approved_replica_placement(row, manifest):
     placement = row.get('replica_placement')
     handoff = row['router_handoff']
@@ -284,6 +322,8 @@ def verify_operational(report, binding, targets, manifest):
     owners = {target['owner']: [] for target in targets.values()}
     router_handoffs = {}
     archive_recoveries = {}
+    archive_placement = {}
+    terminal_faults = {name: {} for name in TERMINAL_FAULT_MODES}
     replica_placement = {}
     dependency_recovery = {name: {} for name in DEPENDENCY_RECOVERY_SCOPES}
     seen_captures, seen_events, seen_native_zones = set(), set(), set()
@@ -304,6 +344,12 @@ def verify_operational(report, binding, targets, manifest):
             continue
         seen_captures.add(capture)
         seen_events.add(event)
+        owner = targets[row['chain_key']]['owner']
+        if mode in TERMINAL_FAULT_MODES:
+            if not versioned or not approved_terminal_fault(row, manifest):
+                duplicate_or_invalid = True
+                continue
+            terminal_faults[mode].setdefault(owner, []).append(case)
         if mode == 'zone_fault':
             native_event = row.get('native_event_id')
             if not digest(native_event) or native_event in seen_native_zones:
@@ -319,8 +365,10 @@ def verify_operational(report, binding, targets, manifest):
                 continue
             if approved_archive_recovery(row, manifest):
                 archive_recoveries[case] = row['isolated_archive_recovery']
-        modes[mode].append(case)
-        owners[targets[row['chain_key']]['owner']].append(case)
+                if approved_archive_placement(row):
+                    archive_placement.setdefault(row['chain_key'], []).append(case)
+        modes[FAULT_FAMILIES.get(mode, mode)].append(case)
+        owners[owner].append(case)
         if versioned:
             router_handoffs[case] = row['router_handoff']
             if approved_replica_placement(row, manifest):
@@ -334,6 +382,13 @@ def verify_operational(report, binding, targets, manifest):
                 missing_fault_modes=sorted(mode for mode, cases in modes.items() if not cases),
                 missing_owner_runtimes=sorted(owner for owner, cases in owners.items() if not cases),
                 router_handoffs=router_handoffs, archive_recoveries=archive_recoveries,
+                archive_placement={chain: sorted(cases) for chain, cases in archive_placement.items()},
+                missing_archive_placement_chains=sorted(targets.keys() - archive_placement.keys()),
+                terminal_faults={
+                    name: dict(owner_runtimes={owner: sorted(cases) for owner, cases in covered.items()},
+                               missing_owner_runtimes=sorted(owners.keys() - covered.keys()))
+                    for name, covered in terminal_faults.items()
+                },
                 replica_placement={chain: sorted(cases) for chain, cases in replica_placement.items()},
                 missing_replica_placement_chains=sorted(targets.keys() - replica_placement.keys()),
                 dependency_recovery={
@@ -368,6 +423,10 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
             unproven.remove(SOURCE_DESIGN_SCOPE)
     if operational['archive_recoveries']:
         unproven.remove(ARCHIVE_ISOLATION_SCOPE)
+    if not operational['missing_archive_placement_chains']:
+        unproven.remove(ARCHIVE_PLACEMENT_SCOPE)
+    if all(not terminal['missing_owner_runtimes'] for terminal in operational['terminal_faults'].values()):
+        unproven.remove(TERMINAL_FAILURE_SCOPE)
     replica_placement_complete = not operational['missing_replica_placement_chains']
     if replica_placement_complete:
         unproven.remove(REPLICA_DESIGN_SCOPE)
@@ -387,5 +446,8 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 replica_placement_verdict='PASS' if replica_placement_complete else 'INCONCLUSIVE',
                 missing_replica_placement_chains=operational['missing_replica_placement_chains'],
                 dependency_recovery=operational['dependency_recovery'],
+                archive_placement=operational['archive_placement'],
+                missing_archive_placement_chains=operational['missing_archive_placement_chains'],
+                terminal_faults=operational['terminal_faults'],
                 archive_recoveries=operational['archive_recoveries'], unproven_design_scopes=unproven,
                 missing_design_scope_inputs={scope: DESIGN_SCOPE_INPUTS[scope] for scope in unproven})

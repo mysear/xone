@@ -398,6 +398,16 @@ python3.13 -B integration/tools/acceptance/parser_field_postgres_collect.py \
 
 PostgreSQL 批准使用 `FIELD_PARSER_POSTGRES_RECOVERY`，固定独立端点清单、提升观测、原生 timeline 历史和隔离恢复原件。提升观测覆盖主备切换前后及下一次持久提交。备份恢复需保留原始备份清单、归档重放的 UTC JSON 日志、独立网络隔离原件及只读暂停后的采集结果。采集命令不启动提升或恢复。两种依赖各自要求首批八条链的合格现场证据，缺项按链报告。
 
+#### 进程退出、磁盘错误和归档物理域
+
+现场接管 v2 的故障模式可使用 `process_exit` 或 `local_disk_fault`。两者都要求实际主备放置、Writer v2 持久提交区间和 Router 消费原件。单独复验时使用 `parser_field_release.py takeover --process-exit APPROVAL SHA256` 或 `--local-disk-fault APPROVAL SHA256`。封版按 Go 和 Rust 两类 owner 分别核对真正退出和写入故障。
+
+`parser_terminal_fault_receipt.py` 使用已有 `--armed` 文件及摘要，通过 `observe-exit` 绑定候选进程并观察 pidfd 终止边沿。旧节点的复返状态与另一进程关联，并核对新主推进及旧主拒权。磁盘观测用 `observe-disk` 核对已批准的实际 KV 挂载，用 `observe-kernel` 留存同一磁盘代次的原生块写入或刷盘错误。受控复验使用前后挂载、设备和内核原件。 [Linux pidfd 语义](https://man7.org/linux/man-pages/man2/pidfd_open.2.html)
+
+独立归档仍使用 `--archive-recovery`。v2 批准增加 `provider`，把实际 Router 从同一版清单和 Bootstrap 恢复时观察到的两个请求，分别与独立批准的 CloudTrail `GetObject` 数据事件和版本化 `HeadObject` 原件对应。读取必须绑定确切对象版本、两个对象的 SHA-256、存储类别、物理 Topic UUID 及已验证隔离窗口。只有八链均具有同一候选构建的独立归档证据才关闭该门槛。原有 v1 回执仍可复验隔离期间的恢复。 [S3 对象数据事件](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-request-identification.html) · [GetObject 版本与摘要](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+现场使用启用版本控制的区域 S3 bucket。归档网关以批准的 IAM role 按确定的版本读取两个对象，透传 S3 版本和两个请求标识。保留相应 CloudTrail 原始 `Records`。独立观测方用 `head-object --expected-bucket-owner ... --version-id ... --checksum-mode ENABLED` 固定同版对象的完整 SHA-256 响应。 [HeadObject 响应](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+
 首批汇总可加 `--field-operational-plan APPROVAL SHA256 INPUTS`，同时提供候选构建清单和独立摘要。批准文件的 `scope` 为 `FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN`，并固定 `manifest_sha256`、`targets_sha256`、`window` 和 `cases`。`window` 使用 UTC 毫秒整数 `start_unix_ms`、`end_unix_ms`。每个用例固定 `chain_key`、`event_id`、`mode`、`max_handoff_ms`、`max_router_recovery_ms` 和 `pins`。`version: 2` 用例还须固定 `max_parser_recovery_ms`，从演练就绪信号计至首次合格 Parser 响应结束。`max_handoff_ms` 覆盖故障保持、恢复、旧主拒绝和后续新主观测，因此可以分别验收恢复速度与完整演练时长。`process_fault`、`ec2_node_fault` 和 `ebs_volume_fault` 仍可使用 v1，`zone_fault` 使用 v2。
 
 `pins` 固定 `policy`、`capture`、`approval`、`writer_checkpoints`、`writer_journal_interval`、`router_consumption` 和同名 `mode` 证据的 SHA-256。EC2、EBS 和可用区用例另固定 `placement` 摘要。本机输入以相同用例名为键，提供上述原始文件的路径，另外填 `old_policy`、`new_policy` 和 `runtime_receipts`，后者为 `[路径, SHA256]` 数组。相对路径从输入文件所在目录解析。采集现场使用同一候选的取证入口，离线复验从原始记录核对进程、故障动作、旧主拒绝、Kafka 写入推进和 Router 实际读取的原生 topic UUID。缺少获批用例的输入、恢复观测不足或超过获批上界时，验收返回非零。结果中的 `operational_takeover_slo` 覆盖获批用例实际采到的区间。完整运行 SLO 另需覆盖设计规定的故障类型及幸存服务容量。

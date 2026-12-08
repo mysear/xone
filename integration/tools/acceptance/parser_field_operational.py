@@ -29,6 +29,15 @@ FAULT_MODES = {
     'ebs_volume_fault': ('FIELD_EBS_VOLUME_DETACH_ATTACH', 'volume_fault_execution_verified'),
     'zone_fault': ('FIELD_AWS_FIS_AZ_NETWORK_ISOLATION', 'zone_fault_execution_verified'),
 }
+TERMINAL_FAULT_MODES = {
+    'process_exit': ('FIELD_LINUX_PARSER_TERMINAL_EXIT', 'terminal_exit_verified'),
+    'local_disk_fault': ('FIELD_LINUX_PARSER_BLOCK_IO_ERROR', 'block_io_fault_verified'),
+}
+ALL_FAULT_MODES = FAULT_MODES | TERMINAL_FAULT_MODES
+FAULT_FAMILIES = {
+    'process_exit': 'process_fault',
+    'local_disk_fault': 'ebs_volume_fault',
+}
 MAX_CASES = 32
 MAX_CASE_LIMIT_MS = 3_600_000
 MAX_RECEIPTS = 64
@@ -56,12 +65,12 @@ def validate_approval(approval, targets, manifest_sha256, targets_sha256):
     captures = set()
     for name, case in cases.items():
         require(identifier(name) and fields(case, case_fields) and identifier(case['event_id'])
-                and isinstance(case['mode'], str) and case['mode'] in FAULT_MODES
+                and isinstance(case['mode'], str) and case['mode'] in ALL_FAULT_MODES
                 and isinstance(case['chain_key'], str) and case['chain_key'] in targets
                 and uint(case['max_handoff_ms'], 1, MAX_CASE_LIMIT_MS)
                 and uint(case['max_router_recovery_ms'], 1, MAX_CASE_LIMIT_MS), 'FIELD_OPERATIONAL_CASE_POLICY')
         require((checks_parser_recovery and uint(case['max_parser_recovery_ms'], 1, MAX_CASE_LIMIT_MS))
-                or (not checks_parser_recovery and case['mode'] != 'zone_fault'),
+                or (not checks_parser_recovery and case['mode'] in FAULT_MODES and case['mode'] != 'zone_fault'),
                 'FIELD_OPERATIONAL_PARSER_RECOVERY_POLICY')
         pins = BASE_PINS | CONTINUATION_PINS | {case['mode']}
         if case['mode'] != 'process_fault':
@@ -165,10 +174,18 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
         return result, event['nonce'], set()
     release = verify_release(SimpleNamespace(**vars(args), **supplemental))
     mode = case['mode']
-    expected_scope, verified = FAULT_MODES[mode]
+    expected_scope, verified = ALL_FAULT_MODES[mode]
     fault = release.get(mode)
-    require(isinstance(fault, dict) and fault.get('scope') == expected_scope and fault.get(verified) is True
+    require(isinstance(fault, dict) and fault.get('scope') == expected_scope
             and fault.get('approval_sha256') == case['pins'][mode], 'FIELD_OPERATIONAL_NATIVE_FAULT_UNVERIFIED')
+    if mode in TERMINAL_FAULT_MODES:
+        require(fault.get('verdict') in ('PASS', 'INCONCLUSIVE', 'FAIL')
+                and fault.get(verified) is (fault['verdict'] == 'PASS'), 'FIELD_OPERATIONAL_NATIVE_FAULT_UNVERIFIED')
+        if fault['verdict'] != 'PASS':
+            result.update(verdict=fault['verdict'], reason='FIELD_OPERATIONAL_TERMINAL_FAULT')
+        result['terminal_fault'] = fault
+    else:
+        require(fault.get(verified) is True, 'FIELD_OPERATIONAL_NATIVE_FAULT_UNVERIFIED')
     writer = release['writer_checkpoints']
     interval = release['writer_journal_interval']
     router = release['router_consumption']

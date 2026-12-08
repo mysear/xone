@@ -9,9 +9,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from parser_field_capacity import SCOPE as CAPACITY_SCOPE
 from parser_field_capacity_workload import SCOPE as WORKLOAD_SCOPE
 from parser_field_dependencies import SCOPE as DEPENDENCIES_SCOPE
-from parser_field_operational import DEPENDENCY_RECOVERY_SCOPES, FAULT_MODES, SCOPE as OPERATIONAL_SCOPE
+from parser_field_operational import (
+    DEPENDENCY_RECOVERY_SCOPES, FAULT_MODES, SCOPE as OPERATIONAL_SCOPE, TERMINAL_FAULT_MODES,
+)
 from parser_field_slo import SCOPE as SLO_SCOPE, launch_targets
-from parser_stage1_field import DEPENDENCY_CHECKS, DEPENDENCY_DESIGN_SCOPES, verified_router_handoff, verify_stage1_field
+from parser_stage1_field import (
+    ARCHIVE_ISOLATION_SCOPE, ARCHIVE_PLACEMENT_SCOPE, DEPENDENCY_CHECKS, DEPENDENCY_DESIGN_SCOPES,
+    TERMINAL_FAILURE_SCOPE, verified_router_handoff, verify_stage1_field,
+)
 from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN, SCOPE as REPLICA_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN, SCOPE as SOURCE_SCOPE
 
@@ -81,6 +86,21 @@ class ParserStage1FieldTests(unittest.TestCase):
         return verify_stage1_field(self.slo, self.operational, expected_manifest_sha256=MANIFEST,
                                    expected_targets_sha256=self.targets_pin, **kwargs)
 
+    def field_case(self, mode, chain, index):
+        row = deepcopy(self.operational['cases'][mode])
+        chain_index = sorted(self.targets).index(chain) + 1
+        handoff = router_handoff(chain)
+        handoff.update(kafka_topic_id=f'{chain_index:032x}', kafka_topic_sha256=f'{chain_index:064x}',
+                       evidence_interval_sha256=f'{index + 100:064x}')
+        row.update(chain_key=chain, event_id=f'field-event-{index}', capture_sha256=f'{index:064x}',
+                   router_handoff=handoff)
+        if mode == 'zone_fault':
+            row['native_event_id'] = f'{index + 300:064x}'
+            for key in ('isolated_workload_capacity', 'isolated_dependency_observation'):
+                row[key].update(chain_key=chain, event_id=row['event_id'], native_event_id=row['native_event_id'])
+            row['isolated_workload_capacity']['workload']['router_topic_id'] = handoff['kafka_topic_id']
+        return row
+
     def add_dependency_recovery_cases(self):
         """Supply model verifier reports, with a different approved event per case."""
         cases = self.operational['cases']
@@ -91,28 +111,61 @@ class ParserStage1FieldTests(unittest.TestCase):
             for chain_index, chain in enumerate(sorted(self.targets), 1):
                 index = start + chain_index
                 case = f'{name}-{index}'
-                row = deepcopy(cases[mode])
-                handoff = router_handoff(chain)
-                handoff.update(kafka_topic_id=f'{chain_index:032x}', kafka_topic_sha256=f'{chain_index:064x}',
-                               evidence_interval_sha256=f'{index + 100:064x}')
-                row.update(chain_key=chain, event_id=f'dependency-event-{index}', capture_sha256=f'{index:064x}',
-                           router_handoff=handoff)
+                row = self.field_case(mode, chain, index)
+                handoff = row['router_handoff']
                 evidence = dict(version=1, scope=DEPENDENCY_RECOVERY_SCOPES[name], verdict='PASS',
                                 manifest_sha256=MANIFEST, approval_sha256=f'{index + 200:064x}',
                                 chain_key=chain, event_id=row['event_id'], capture_sha256=row['capture_sha256'],
                                 topic_id=handoff['kafka_topic_id'],
                                 evidence_interval_sha256=handoff['evidence_interval_sha256'])
                 if mode == 'zone_fault':
-                    native_event_id = f'{index + 300:064x}'
-                    row['native_event_id'] = evidence['native_event_id'] = native_event_id
-                    for key in ('isolated_workload_capacity', 'isolated_dependency_observation'):
-                        row[key].update(chain_key=chain, event_id=row['event_id'], native_event_id=native_event_id)
-                    row['isolated_workload_capacity']['workload']['router_topic_id'] = handoff['kafka_topic_id']
+                    evidence['native_event_id'] = row['native_event_id']
                 else:
                     evidence.update(promotion={'verdict': 'PASS'}, backup_restore={'verdict': 'PASS'})
                 row[name] = evidence
                 cases[case] = row
                 names[name][chain] = case
+        return names
+
+    def add_terminal_fault_cases(self):
+        names = {}
+        for mode, base, start in (('process_exit', 'process_fault', 70),
+                                  ('local_disk_fault', 'ebs_volume_fault', 72)):
+            names[mode] = {}
+            scope, verified = TERMINAL_FAULT_MODES[mode]
+            for index, chain in enumerate(('evm:1', 'solana:mainnet-beta'), start + 1):
+                owner = self.targets[chain]['owner']
+                case = f'{mode}-{owner}'
+                row = self.field_case(base, chain, index)
+                handoff = row['router_handoff']
+                row.update(mode=mode, native_fault_scope=scope, terminal_fault=dict(
+                    version=1, scope=scope, verdict='PASS', manifest_sha256=MANIFEST,
+                    approval_sha256=row['fault_approval_sha256'], capture_sha256=row['capture_sha256'],
+                    chain_key=chain, event_id=row['event_id'], topic_id=handoff['kafka_topic_id'],
+                    evidence_interval_sha256=handoff['evidence_interval_sha256'], **{verified: True}))
+                self.operational['cases'][case] = row
+                names[mode][owner] = case
+        return names
+
+    def add_archive_placement_cases(self):
+        names = {}
+        for index, chain in enumerate(sorted(self.targets), 91):
+            case = f'archive-placement-{index}'
+            row = self.field_case('zone_fault', chain, index)
+            handoff = row['router_handoff']
+            row['isolated_archive_recovery'] = dict(
+                scope='FIELD_ROUTER_ARCHIVE_RECOVERY', verdict='PASS', router_archive_recovery_verified=True,
+                manifest_sha256=MANIFEST, event_id=row['event_id'], chain_key=chain, native_event_id=row['native_event_id'],
+                topic_id=handoff['kafka_topic_id'], approval_sha256='1' * 64, checkpoint_manifest_sha256='2' * 64,
+                checkpoint_payload_sha256='3' * 64, recovery_unix_ns=[12_100_000_000, 12_300_000_000],
+                parser_capture_sha256=row['capture_sha256'], evidence_interval_sha256=handoff['evidence_interval_sha256'],
+                archive_independent_fault_domain_verified=True, archive_provider=dict(
+                    scope='AWS_S3_REGIONAL_VERSIONED_OBJECTS', region='us-east-1',
+                    storage_classes={'manifest': 'STANDARD', 'payload': 'STANDARD_IA'}, cloudtrail_sha256='f' * 64,
+                    object_head_sha256={'manifest': 'a' * 64, 'payload': 'b' * 64},
+                    request_ids={'manifest': f'MANIFEST{index:012d}', 'payload': f'PAYLOAD{index:012d}'}))
+            self.operational['cases'][case] = row
+            names[chain] = case
         return names
 
     def assert_dependency_recovery(self, result, name, missing):
@@ -315,17 +368,118 @@ class ParserStage1FieldTests(unittest.TestCase):
                         native_event_id=zone['native_event_id'], topic_id=TOPIC, approval_sha256='1' * 64,
                         checkpoint_manifest_sha256='2' * 64, checkpoint_payload_sha256='3' * 64,
                         recovery_unix_ns=[12_100_000_000, 12_300_000_000])
-        isolated = 'checkpoint_archive_recovery_during_observed_isolation'
-        placement = 'checkpoint_archive_independent_failure_domain_placement'
-        self.assertIn(isolated, self.verify()['unproven_design_scopes'])
+        self.assertIn(ARCHIVE_ISOLATION_SCOPE, self.verify()['unproven_design_scopes'])
         zone['isolated_archive_recovery'] = recovery
         result = self.verify()
         self.assertIn('zone_fault', result['archive_recoveries'])
-        self.assertNotIn(isolated, result['unproven_design_scopes'])
-        self.assertIn(placement, result['unproven_design_scopes'])
+        self.assertNotIn(ARCHIVE_ISOLATION_SCOPE, result['unproven_design_scopes'])
+        self.assertIn(ARCHIVE_PLACEMENT_SCOPE, result['unproven_design_scopes'])
         for change in ({'native_event_id': 'f' * 64}, {'topic_id': '0' * 32},
                        {'recovery_unix_ns': [11_000_000_000, 12_300_000_000]}):
             with self.subTest(change=change):
                 zone['isolated_archive_recovery'] = dict(recovery, **change)
                 self.assertEqual(self.verify()['archive_recoveries'], {})
-                self.assertIn(isolated, self.verify()['unproven_design_scopes'])
+                self.assertIn(ARCHIVE_ISOLATION_SCOPE, self.verify()['unproven_design_scopes'])
+
+    def test_terminal_faults_require_each_mode_on_both_owner_runtimes(self):
+        owners = {self.targets[chain]['owner'] for chain in ('evm:1', 'solana:mainnet-beta')}
+        baseline = self.verify()
+        self.assertEqual(baseline['verdict'], 'PASS')
+        self.assertIn(TERMINAL_FAILURE_SCOPE, baseline['unproven_design_scopes'])
+        for coverage in baseline['terminal_faults'].values():
+            self.assertEqual(coverage, dict(owner_runtimes={}, missing_owner_runtimes=sorted(owners)))
+
+        names = self.add_terminal_fault_cases()
+        result = self.verify()
+        self.assertNotIn(TERMINAL_FAILURE_SCOPE, result['unproven_design_scopes'])
+        self.assertNotIn(TERMINAL_FAILURE_SCOPE, result['missing_design_scope_inputs'])
+        for mode, cases in names.items():
+            self.assertEqual(result['terminal_faults'][mode], dict(
+                owner_runtimes={owner: [case] for owner, case in cases.items()}, missing_owner_runtimes=[]))
+
+        rust = self.targets['solana:mainnet-beta']['owner']
+        go = self.targets['evm:1']['owner']
+        del self.operational['cases'][names['process_exit'][rust]]
+        del self.operational['cases'][names['local_disk_fault'][go]]
+        result = self.verify()
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertEqual(result['terminal_faults']['process_exit']['missing_owner_runtimes'], [rust])
+        self.assertEqual(result['terminal_faults']['local_disk_fault']['missing_owner_runtimes'], [go])
+        self.assertIn(TERMINAL_FAILURE_SCOPE, result['unproven_design_scopes'])
+
+    def test_terminal_fault_provenance_cannot_qualify_a_stage1_case(self):
+        owner = self.targets['solana:mainnet-beta']['owner']
+        names = self.add_terminal_fault_cases()
+        for mode, field, invalid in (('process_exit', 'manifest_sha256', '8' * 64),
+                                     ('process_exit', 'event_id', 'other-fault-event'),
+                                     ('local_disk_fault', 'topic_id', 'f' * 32),
+                                     ('local_disk_fault', 'evidence_interval_sha256', 'd' * 64)):
+            with self.subTest(mode=mode, field=field):
+                case = names[mode][owner]
+                receipt = self.operational['cases'][case]['terminal_fault']
+                saved = receipt[field]
+                receipt[field] = invalid
+                result = self.verify()
+                receipt[field] = saved
+                self.assertNotIn(case, result['router_handoffs'])
+                self.assertEqual(result['terminal_faults'][mode]['missing_owner_runtimes'], [owner])
+                self.assertEqual(result['operational_takeover_slo']['verdict'], 'INCONCLUSIVE')
+                self.assertIn(TERMINAL_FAILURE_SCOPE, result['unproven_design_scopes'])
+
+    def test_independent_archive_placement_requires_all_launch_chains(self):
+        names = self.add_archive_placement_cases()
+        result = self.verify()
+        self.assertEqual(set(result['archive_recoveries']), set(names.values()))
+        self.assertEqual(result['archive_placement'], {chain: [case] for chain, case in names.items()})
+        self.assertEqual(result['missing_archive_placement_chains'], [])
+        self.assertNotIn(ARCHIVE_PLACEMENT_SCOPE, result['unproven_design_scopes'])
+        self.assertNotIn(ARCHIVE_ISOLATION_SCOPE, result['unproven_design_scopes'])
+
+        chain = 'solana:mainnet-beta'
+        case = names[chain]
+        del self.operational['cases'][case]['isolated_archive_recovery']['archive_provider']
+        result = self.verify()
+        self.assertIn(case, result['archive_recoveries'])
+        self.assertNotIn(chain, result['archive_placement'])
+        self.assertEqual(result['missing_archive_placement_chains'], [chain])
+        self.assertIn(ARCHIVE_PLACEMENT_SCOPE, result['missing_design_scope_inputs'])
+        self.assertNotIn(ARCHIVE_ISOLATION_SCOPE, result['unproven_design_scopes'])
+
+    def test_archive_provider_roles_and_pins_do_not_substitute_for_recovery(self):
+        chain = 'evm:8453'
+        case = self.add_archive_placement_cases()[chain]
+        row = self.operational['cases'][case]
+        recovery = row['isolated_archive_recovery']
+        provider = recovery['archive_provider']
+        for field, invalid in (('scope', 'OTHER_PROVIDER'), ('region', 'bogus'),
+                               ('storage_classes', {'manifest': 'STANDARD'}), ('cloudtrail_sha256', 'bad'),
+                               ('storage_classes', dict(provider['storage_classes'], payload='ONEZONE_IA')),
+                               ('object_head_sha256', dict(provider['object_head_sha256'], payload='bad')),
+                               ('request_ids', dict.fromkeys(('manifest', 'payload'), 'DUPLICATE001'))):
+            with self.subTest(field=field):
+                row['isolated_archive_recovery'] = dict(recovery, archive_provider=dict(provider, **{field: invalid}))
+                result = self.verify()
+                self.assertIn(case, result['archive_recoveries'])
+                self.assertEqual(result['missing_archive_placement_chains'], [chain])
+        for field, invalid in (('parser_capture_sha256', 'a' * 64), ('evidence_interval_sha256', 'd' * 64),
+                               ('archive_independent_fault_domain_verified', False)):
+            with self.subTest(field=field):
+                row['isolated_archive_recovery'] = dict(recovery, **{field: invalid})
+                result = self.verify()
+                self.assertIn(case, result['archive_recoveries'])
+                self.assertEqual(result['missing_archive_placement_chains'], [chain])
+
+    def test_archive_recovery_must_match_candidate_event_topic_and_isolation(self):
+        chain = 'evm:1'
+        case = self.add_archive_placement_cases()[chain]
+        row = self.operational['cases'][case]
+        recovery = row['isolated_archive_recovery']
+        for field, invalid in (('manifest_sha256', '8' * 64), ('event_id', 'unrelated-zone-event'),
+                               ('native_event_id', 'a' * 64), ('topic_id', 'f' * 32),
+                               ('recovery_unix_ns', [11_000_000_000, 12_300_000_000])):
+            with self.subTest(field=field):
+                row['isolated_archive_recovery'] = dict(recovery, **{field: invalid})
+                result = self.verify()
+                self.assertNotIn(case, result['archive_recoveries'])
+                self.assertNotIn(chain, result['archive_placement'])
+                self.assertEqual(result['missing_archive_placement_chains'], [chain])

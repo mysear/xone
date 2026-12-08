@@ -1,6 +1,7 @@
 //! Read a current owner-qualified catalogue, download only configured immutable
 //! objects, and re-attest the same catalogue before handing state to recovery.
 use super::{Api, Duration};
+use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xone_domain::{err, Result, SnapshotRef};
 use xone_kafka_transport::{
@@ -16,6 +17,7 @@ pub(super) struct ArchiveRecoveryAttempt {
     checkpoint_reference: SnapshotRef,
     checkpoint_cursor: Cursor,
     started_unix_ns: u64,
+    object_reads: Option<ArchiveObjectReads>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -28,6 +30,25 @@ pub(super) struct ArchiveRecoveryReceipt {
     activated_cursor: Cursor,
     topic_id: String,
     recovery_unix_ns: [u64; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_reads: Option<ArchiveObjectReads>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ArchiveObjectReads {
+    manifest: ObjectReadObservation,
+    payload: ObjectReadObservation,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ObjectReadObservation {
+    url_sha256: String,
+    request_id: String,
+    host_id_sha256: String,
+    version_id: String,
+    storage_class: Option<String>,
+    size: usize,
+    read_unix_ns: [u64; 2],
 }
 
 fn unix_ns() -> Option<u64> {
@@ -59,11 +80,28 @@ impl ArchiveRecoveryAttempt {
             activated_cursor: cursor.clone(),
             topic_id: topic_id?.into(),
             recovery_unix_ns: [self.started_unix_ns, finished_unix_ns],
+            object_reads: self.object_reads.filter(|reads| {
+                let manifest = reads.manifest.read_unix_ns;
+                let payload = reads.payload.read_unix_ns;
+                self.started_unix_ns <= manifest[0]
+                    && manifest[1] <= payload[0]
+                    && payload[1] <= finished_unix_ns
+                    && reads.manifest.request_id != reads.payload.request_id
+                    && reads.manifest.url_sha256 != reads.payload.url_sha256
+            }),
         })
     }
 }
 
 impl ArchiveRecoveryReceipt {
+    pub(super) fn version(&self) -> u32 {
+        if self.object_reads.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
     pub(super) fn applies_to(
         &self,
         reference: &SnapshotRef,
@@ -86,18 +124,83 @@ impl ArchiveRecoveryReceipt {
     }
 }
 
+fn single_header<'a>(
+    headers: &'a reqwest::header::HeaderMap,
+    name: &'static str,
+) -> Option<&'a str> {
+    let all = headers.get_all(name);
+    let mut values = all.iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn object_read(
+    url: &reqwest::Url,
+    headers: &reqwest::header::HeaderMap,
+    size: usize,
+    started: u64,
+    finished: u64,
+) -> Option<ObjectReadObservation> {
+    if url.scheme() != "https" || started >= finished {
+        return None;
+    }
+    let request_id = single_header(headers, "x-amz-request-id")?;
+    let host_id = single_header(headers, "x-amz-id-2")?;
+    let version_id = single_header(headers, "x-amz-version-id")?;
+    let storage_class = if headers.contains_key("x-amz-storage-class") {
+        let value = single_header(headers, "x-amz-storage-class")?;
+        if !(1..=64).contains(&value.len())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return None;
+        }
+        Some(value.into())
+    } else {
+        None
+    };
+    if !(8..=128).contains(&request_id.len())
+        || !request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !(8..=512).contains(&host_id.len())
+        || !host_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+        || version_id.is_empty()
+        || version_id.len() > 1024
+        || version_id == "null"
+        || !version_id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b',')
+    {
+        return None;
+    }
+    Some(ObjectReadObservation {
+        url_sha256: hex::encode(Sha256::digest(url.as_str().as_bytes())),
+        request_id: request_id.into(),
+        host_id_sha256: hex::encode(Sha256::digest(host_id.as_bytes())),
+        version_id: version_id.into(),
+        storage_class,
+        size,
+        read_unix_ns: [started, finished],
+    })
+}
+
 async fn download(
     client: &reqwest::Client,
     url: &str,
     token: Option<&str>,
     limit: usize,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Option<ObjectReadObservation>)> {
     let request = client.get(url);
     let request = if let Some(token) = token.filter(|t| !t.is_empty()) {
         request.bearer_auth(token)
     } else {
         request
     };
+    let started = unix_ns();
     let mut response = request
         .send()
         .await
@@ -119,7 +222,16 @@ async fn download(
         }
         result.extend_from_slice(&chunk);
     }
-    Ok(result)
+    let read = started.and_then(|start| {
+        object_read(
+            response.url(),
+            response.headers(),
+            result.len(),
+            start,
+            unix_ns()?,
+        )
+    });
+    Ok((result, read))
 }
 impl Api {
     async fn checkpoint_catalog(&self, source: &str, chain: &str) -> Result<Catalog> {
@@ -137,7 +249,7 @@ impl Api {
         catalog: &Catalog,
         chain: &str,
         timeout: Duration,
-    ) -> Result<Bootstrap> {
+    ) -> Result<(Bootstrap, Option<ArchiveObjectReads>)> {
         let store = self
             .config
             .config
@@ -182,12 +294,12 @@ impl Api {
             .source_auth_tokens
             .get(&store.base_url)
             .map(String::as_str);
-        let manifest = download(&client, &manifest_url, token, 65536).await?;
+        let (manifest, manifest_read) = download(&client, &manifest_url, token, 65536).await?;
         let downloaded = checkpoint::parse_manifest(&manifest, &catalog.manifest_sha256, maximum)?;
         if downloaded.sha256 != m.sha256 || manifest != raw {
             return Err(err("CHECKPOINT_CATALOG_CONTENT"));
         }
-        let payload = download(
+        let (payload, payload_read) = download(
             &client,
             &format!("{directory}/bootstrap.pb"),
             token,
@@ -195,7 +307,10 @@ impl Api {
         )
         .await?;
         let boot = checkpoint::decode(&manifest, &payload, &catalog.manifest_sha256, maximum)?;
-        Ok(boot)
+        let reads = manifest_read
+            .zip(payload_read)
+            .map(|(manifest, payload)| ArchiveObjectReads { manifest, payload });
+        Ok((boot, reads))
     }
     pub(crate) async fn remote_bootstrap(&self, source: &str, chain: &str) -> Result<Bootstrap> {
         let timeout = Duration::from_millis(self.config.config.journal.request_timeout_ms);
@@ -209,7 +324,7 @@ impl Api {
                 .ok_or_else(|| err("CHECKPOINT_STORE_REQUIRED"))?;
             store.validate()?;
             let catalog = self.checkpoint_catalog(source, chain).await?;
-            let boot = self.download_checkpoint(&catalog, chain, timeout).await?;
+            let (boot, _) = self.download_checkpoint(&catalog, chain, timeout).await?;
             // The catalogue attests exactly current state, not the newest-looking old file.
             let after = self.checkpoint_catalog(source, chain).await?;
             if serde_json::to_vec(&after).map_err(|_| err("CHECKPOINT_CATALOG_INVALID"))?
@@ -268,7 +383,7 @@ impl Api {
                 cfg.config.journal.max_payload_bytes,
                 cfg.config.journal.kafka.max_tail_records,
             )?;
-            let boot = self
+            let (boot, object_reads) = self
                 .download_checkpoint(&catalog.checkpoint, chain, timeout)
                 .await?;
             // download_checkpoint verified both object digests and the full
@@ -279,6 +394,7 @@ impl Api {
                 checkpoint_reference: boot.snapshot.reference.clone(),
                 checkpoint_cursor: boot.cursor.clone(),
                 started_unix_ns,
+                object_reads,
             });
             let expected = catalog.head_reference.clone();
             let version = catalog.schema_version;
