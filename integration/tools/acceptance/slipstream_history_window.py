@@ -108,6 +108,15 @@ def validate_sources(online, history, proof, witnesses):
             and owner_operators.isdisjoint(map(public_operator, witnesses)), 'SLIPSTREAM_HISTORY_WITNESS_SOURCE')
 
 
+def read_sources_file(path):
+    sources, _ = read_object(path, 32 << 10)
+    require(sources.keys() == {'rpc', 'history_rpc', 'proof_rpc', 'witness_rpc'}
+            and all(isinstance(sources[key], list) and all(isinstance(url, str) for url in sources[key])
+                    for key in ('rpc', 'history_rpc', 'witness_rpc')) and isinstance(sources['proof_rpc'], str),
+            'SLIPSTREAM_HISTORY_SOURCE_FILE')
+    return sources
+
+
 def block_ref(header):
     return dict(chain_key=CASE.chain, number_or_slot=int(header['number'], 16), hash=header['hash'],
                 parent_hash=header['parentHash'], timestamp_ms=int(header['timestamp'], 16) * 1000)
@@ -309,9 +318,19 @@ def verify_follow(previous, snapshot, journal, recorded, window=LEGACY):
 def audit_state(endpoints, snapshot, out, witness_path, expected, *, window=LEGACY, active_evidence=None):
     reference = snapshot['reference']
     case = window.case
+    data = None
     if witness_path is not None:
-        raw, digest = read_object(witness_path, MAX_WITNESS_BUNDLE_BYTES)
-        require((expected is None or digest == expected) and len(raw['sources']) == 2 and raw['block'] == reference['block'],
+        # Verify and copy the exact retained witness bytes, including its JSON
+        # encoding. The replay report carries the digest of what it consumed.
+        require(not witness_path.is_symlink() and witness_path.is_file()
+                and witness_path.stat().st_size <= MAX_WITNESS_BUNDLE_BYTES, 'SLIPSTREAM_HISTORY_STATE_ARCHIVE')
+        with witness_path.open('rb') as stream:
+            data = stream.read(MAX_WITNESS_BUNDLE_BYTES + 1)
+        require(len(data) <= MAX_WITNESS_BUNDLE_BYTES, 'SLIPSTREAM_HISTORY_STATE_ARCHIVE_SIZE')
+        require(expected is None or hashlib.sha256(data).hexdigest() == expected, 'SLIPSTREAM_HISTORY_STATE_ARCHIVE')
+        raw = json.loads(data, object_pairs_hook=pairs)
+        require(isinstance(raw, dict) and isinstance(raw.get('sources'), list) and len(raw['sources']) == 2
+                and raw.get('block') == reference['block'],
                 'SLIPSTREAM_HISTORY_STATE_ARCHIVE')
         entries = raw['sources']
         require(all(isinstance(item, dict) and isinstance(item.get('records'), list) and item['records']
@@ -339,9 +358,10 @@ def audit_state(endpoints, snapshot, out, witness_path, expected, *, window=LEGA
         if witness_path is None and active_evidence is None:
             item['records'] = witness.records
     require(state[0] == state[1], 'SLIPSTREAM_HISTORY_INDEPENDENT_POOL_STATES')
-    data = json.dumps(dict(block=reference['block'], sources=entries), separators=(',', ':')).encode() + b'\n'
+    if data is None:
+        data = json.dumps(dict(block=reference['block'], sources=entries), separators=(',', ':')).encode() + b'\n'
     require(len(data) <= MAX_WITNESS_BUNDLE_BYTES, 'SLIPSTREAM_HISTORY_STATE_ARCHIVE_SIZE')
-    (out / 'pool-state.json').write_bytes(data)
+    require((out / 'pool-state.json').write_bytes(data) == len(data), 'SLIPSTREAM_HISTORY_STATE_ARCHIVE_WRITE')
     return hashlib.sha256(data).hexdigest(), [dict(pool_id=pool['pool_id'], fields=sorted(fields))
                                             for pool, fields in zip(pools, state[0], strict=True)]
 
@@ -465,17 +485,32 @@ def main():
     parser.add_argument('--case', choices=WINDOWS, default=NAME)
     parser.add_argument('--current-height', type=int)
     parser.add_argument('--current-hash')
-    parser.add_argument('--rpc', action='append', required=True)
-    parser.add_argument('--history-rpc', action='append', required=True)
-    parser.add_argument('--proof-rpc', required=True)
-    parser.add_argument('--witness-rpc', action='append', required=True)
+    parser.add_argument('--rpc', action='append')
+    parser.add_argument('--history-rpc', action='append')
+    parser.add_argument('--proof-rpc')
+    parser.add_argument('--witness-rpc', action='append')
+    parser.add_argument('--sources-file', type=Path, help='JSON containing rpc, history_rpc, proof_rpc and witness_rpc')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--replay-directory', type=Path)
+    parser.add_argument('--expected-capture-sha256', help='independent SHA-256 of the complete replay capture.json')
     parser.add_argument('--current-rpc-cache', type=Path, help='reuse captured recent RPC responses during live collection')
     parser.add_argument('--active-evidence-directory', type=Path,
                         help='reuse the named active window\'s old and recent raw RPC and state witnesses')
     parser.add_argument('--state-witness', type=Path, help='independent target-pool RPC records to verify with an owner-only replay')
     args = parser.parse_args()
+    configured_sources = (args.rpc, args.history_rpc, args.proof_rpc, args.witness_rpc)
+    if args.sources_file is not None:
+        if any(value is not None for value in configured_sources):
+            parser.error('--sources-file replaces --rpc, --history-rpc, --proof-rpc and --witness-rpc')
+        for key, value in read_sources_file(args.sources_file).items():
+            setattr(args, key, value)
+    elif any(value is None for value in configured_sources):
+        parser.error('--rpc, --history-rpc, --proof-rpc and --witness-rpc are required without --sources-file')
+    if args.expected_capture_sha256 is not None:
+        if args.replay_directory is None or args.state_witness is not None:
+            parser.error('--expected-capture-sha256 requires a complete --replay-directory without --state-witness')
+        if re.fullmatch(r'[0-9a-f]{64}', args.expected_capture_sha256) is None:
+            parser.error('--expected-capture-sha256 must be a lowercase SHA-256 digest')
     window = WINDOWS[args.case]
     case = window.case
     height, block_hash = args.current_height, args.current_hash
@@ -498,26 +533,36 @@ def main():
     require(active_evidence is None or (window is ACTIVE and retained is None and args.current_rpc_cache is None
                                        and active_evidence.is_dir() and not active_evidence.is_symlink()),
             'SLIPSTREAM_HISTORY_ACTIVE_EVIDENCE_CASE')
+    manifest_path = None
+    if retained:
+        manifest_path = retained / ('owner-capture.json' if args.state_witness else 'capture.json')
+        manifest, manifest_digest = read_object(manifest_path, 64 << 10)
+        require(args.expected_capture_sha256 is None or manifest_digest == args.expected_capture_sha256,
+                'SLIPSTREAM_HISTORY_CAPTURE_SHA256')
     out = args.output.resolve()
     out.mkdir(mode=0o700, parents=False)
     probes = {}
     witness_path = None
     witness_digest = None
     if retained:
-        manifest, _ = read_object(retained / ('owner-capture.json' if args.state_witness else 'capture.json'), 64 << 10)
+        source_ids, archive_digests = manifest.get('source_ids'), manifest.get('rpc_sha256')
         require(all(manifest.get(key) == value for key, value in ensure_manifest.items() if key != 'source_ids')
-                and manifest['source_ids'][:len(endpoints)] == ensure_manifest['source_ids']
-                and len(manifest['rpc_sha256']) == len(endpoints), 'SLIPSTREAM_HISTORY_CAPTURE_BINDING')
+                and isinstance(source_ids, list) and source_ids[:len(endpoints)] == ensure_manifest['source_ids']
+                and isinstance(archive_digests, list) and len(archive_digests) == len(endpoints)
+                and all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+                        for value in archive_digests), 'SLIPSTREAM_HISTORY_CAPTURE_BINDING')
         if args.state_witness:
             witness_path = args.state_witness
         else:
-            require(manifest['witness_source_ids'] == [provider_id(value) for value in args.witness_rpc],
+            require(manifest.get('witness_source_ids') == [provider_id(value) for value in args.witness_rpc],
                     'SLIPSTREAM_HISTORY_WITNESS_ARCHIVE_SOURCE')
             witness_path = retained / 'pool-state.json'
-            witness_digest = manifest['witness_sha256']
+            witness_digest = manifest.get('witness_sha256')
+            require(isinstance(witness_digest, str) and re.fullmatch(r'[0-9a-f]{64}', witness_digest) is not None,
+                    'SLIPSTREAM_HISTORY_WITNESS_ARCHIVE_SHA256')
         probes = probe_archive_digests(manifest)
         recorded = [factory_rpc_archive(retained, window.name, i, expected=digest)
-                    for i, digest in enumerate(manifest['rpc_sha256'])]
+                    for i, digest in enumerate(archive_digests)]
     else:
         recent_cache, history_cache = {}, {}
         if active_evidence is not None:
@@ -557,6 +602,8 @@ def main():
     last = report['successors'][-1]
     digest, fields = audit_state(args.witness_rpc, last, out, witness_path, witness_digest,
                                  window=window, active_evidence=active_evidence)
+    if manifest_path is not None:
+        require(read_object(manifest_path, 64 << 10)[1] == manifest_digest, 'SLIPSTREAM_HISTORY_CAPTURE_CHANGED')
     report.update(witness_sha256=digest, independent_pool_state=fields,
                   protocol_activity_verified=report['discovered_pool_swap_facts'] > 0)
     if not retained or args.state_witness:

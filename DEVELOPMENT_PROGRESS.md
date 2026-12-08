@@ -25,7 +25,7 @@
 | 解析阶段证据输入 | 首批组合 | 已有样本 |
 |---|---|---|
 | Ethereum | Uniswap V2、Uniswap V3 | 块 `26511767` |
-| Base | Uniswap V3、Aerodrome V2、Slipstream | 块 `63180533`。Uniswap V3 有独立连续窗口。 |
+| Base | Uniswap V3、Aerodrome V2、Slipstream | 块 `63180533`。Uniswap V3 有独立连续窗口，活跃 Slipstream 覆盖 `67579267–67579269`。 |
 | BSC | Pancake V2、Pancake V3 | 块 `136159243`、`136166651`。普通 V3 另有块 `136939292` 的原始回执。 |
 | Arbitrum | Uniswap V3 | 块 `528150486` 与独立连续窗口。 |
 | OP Mainnet | Uniswap V3、Velodrome | 块 `160113647`。Uniswap V3 有独立连续窗口。 |
@@ -372,6 +372,14 @@ Go 和 Rust Parser 取得新租约并完成 Kafka 写者隔离后，可用经过
 HTTPS Parser 采样留存实际响应连接的服务端证书摘要、对端 IP 和端口。离线入口用独立批准的映射将原始采样绑定到同一候选清单和进程前后回执。接管同时核对两侧实例独立性及旧主恢复后的拒绝响应。实例重启可用分开的进程观测区间留证。 [现场构建绑定](integration/README.md#将现场采样绑定到候选构建)
 
 正常 Go Parser 的 mTLS 终局采样通过，8 条 HTTPS 响应均记录实际对端。正常 Rust Parser 的 mTLS 接管通过，旧、新实例分别保留 35 和 73 条 HTTPS 响应，旧主恢复后的四个入口均有对端身份、共同采样时钟可核对。受控回归拒绝跨侧复用进程、墙钟平移、缺失旧主响应和错候选，并保留原接管结论。进度文档及共享契约检查通过。首批严格主网覆盖仍为 12/16，生产现场的获批回执、独立物理故障域和主网 SLO 仍待验收。 [Go 采样复验](integration/artifacts/local/parser-round32.eUZoYMez/captures/evm-mtls/report.json) · [Rust 接管复验](integration/artifacts/local/parser-round32.eUZoYMez/captures/takeover-rust/report.json)
+
+### 解析阶段集中验收第三十三轮
+
+首批解析汇总接入独立固定清单的 Base Slipstream 活跃窗口。复用真实创池 `13899892` 和连续主网块 `67579267–67579269` 的留存响应，从空目录重跑历史准入、同锚重启、Swap 与独立末态核验。旧 `48157125–48157130` 固定回归保留独立门槛。 [活跃窗口和固定回归入口](integration/README.md#首批链区块解析窗口)
+
+本轮用同一新构建的 Go 验收二进制复验全部 EVM 窗口。首批窗口覆盖从 12/16 达到 13/16，七条 EVM 链的 13 个组合均通过同案重启与双独立来源的状态核验。活跃 Slipstream 复现两块连续提交、三笔指定 Swap 及末块 52 项状态字段。BSC 留存的正常 owner 签名回执复验通过；汇总无回放失败。 [汇总报告](integration/artifacts/local/parser-round33.yjI58V2z/stage1/summary.json) · [活跃窗口报告](integration/artifacts/local/parser-round33.yjI58V2z/stage1/08-slipstream-active-history-follow/replay/report.json)
+
+解析仍待封版。三组 Solana 主网窗口及范围交接仍需同节点冻结 Bank 和 Yellowstone、独立 finalized 见证，旧 Slipstream 固定回归仍缺 `48157126` 的 MessagePasser 账户证明和 `48157130` 的池及依赖状态证明。本批集中复验了 EVM 窗口，现场独立故障域、生产构建来源和主网 SLO 继续按阶段门槛验收。
 
 ### 交付效率复盘（2026-12-08）
 

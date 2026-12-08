@@ -123,6 +123,19 @@ class CaptureBuildBinding(unittest.TestCase):
                                      capture_digest='a' * 64)
                 run.assert_not_called()
 
+    def test_active_slipstream_requires_an_independent_capture_pin_before_replay(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'capture.json').write_text('{}')
+            sources = root / 'sources.json'
+            sources.write_text('{}')
+            with patch.object(launcher, 'run_case') as run:
+                for digest in (None, 'a' * 64):
+                    with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_CAPTURE_DIGEST'):
+                        launcher.run_base_slipstream_active(root, sources, {}, root / 'binary', root, 5,
+                                                           capture_digest=digest)
+                run.assert_not_called()
+
     def test_solana_capture_metadata_requires_an_independent_capture_pin_and_correct_roles(self):
         candidate = dict(source={'commit': '1' * 40}, artifacts={
             'rust-parser': {'sha256': 'b' * 64},
@@ -140,6 +153,29 @@ class CaptureBuildBinding(unittest.TestCase):
                          'PINNED_CAPTURE_METADATA_MATCHES')
         outcome['recorded_capture_owner_build']['rust_parser_sha256'] = 'c' * 64
         self.assertEqual(launcher.recorded_solana_owner_binding(outcome, candidate, digest), 'CANDIDATE_METADATA_MISMATCH')
+
+
+class Stage1SlipstreamCoverage(unittest.TestCase):
+    def test_active_slipstream_coverage_does_not_satisfy_fixed_regression(self):
+        chain = 'evm:8453'
+        block = dict(chain_key=chain, number_or_slot=67579269, hash='0x' + 'a' * 64)
+        pool = dict(pool_id='0x' + 'b' * 40, protocol='aerodrome-slipstream-context')
+        fields = sorted(launcher.POOL_IDENTITY_FIELDS | launcher.EVM_WITNESS_FIELDS['Slipstream'])
+        name = 'slipstream-active-history-follow'
+        result = dict(status='PASSED', run=name, case=name, chain_key=chain, last=block,
+                      pools=[pool], restart_replayed=True, independent_pool_state=dict(
+                          status='PASSED', reference={'block': block}, pools=[dict(pool, fields=fields)],
+                          witness_source_ids=['rpc-' + 'a' * 24, 'rpc-' + 'b' * 24],
+                          owner_endpoint_hosts_checked=True, evidence_sha256='c' * 64))
+        targets = {'base': dict(chain_key=chain, family='evm', planned_protocols=['Slipstream'])}
+        matrix = launcher.planned_matrix(targets, [result])
+        self.assertEqual(matrix[0]['window_status'], 'REPLAY_VERIFIED')
+
+        evidence = launcher.stage1_evidence(matrix, [result], [], required=True)
+        self.assertEqual(evidence['evm_states'][0]['qualifying_runs'], [name])
+        self.assertFalse(evidence['checks']['fixed_slipstream_regression'])
+        self.assertEqual(evidence['fixed_slipstream_regression'], dict(
+            case='slipstream-swaps-follow', status='MISSING_OR_UNVERIFIED', qualifying_runs=[]))
 
 
 if __name__ == '__main__':

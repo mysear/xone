@@ -15,7 +15,7 @@ from threading import Event
 import time
 
 from configuration import PARSER_FAULT_BINARIES, ROOT, process_binary_key
-from current_v2_evidence import pairs, require, sha
+from current_v2_evidence import pairs, provider_id, require, sha
 from launch_quote_windows import run_case
 from parser_build_manifest import read_build_manifest, verify_build_artifact
 from r01_public_catalog_solana_bank import MAX_PARSER_CAPTURE_EVIDENCE_BYTES, canonical_json_digest
@@ -30,6 +30,8 @@ EVM_CASES = {
     'slipstream-swaps-follow': ('--slipstream-state-proof',),
 }
 SPECIALIZED_EVM_CASES = {'avalanche-lfj-follow', 'slipstream-swaps-follow'}
+BASE_SLIPSTREAM_ACTIVE_CASE = 'slipstream-active-history-follow'
+BASE_SLIPSTREAM_FIXED_CASE = 'slipstream-swaps-follow'
 PARSER_BANK_SCOPE = 'PARSER_ONLY_CONSECUTIVE_FROZEN_BANKS_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
 PARSER_HANDOFF_SCOPE = 'PARSER_ONLY_FROZEN_BANK_SCOPE_HANDOFF_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
 MAX_SOLANA_SCOPE_BYTES = 5 << 20
@@ -218,6 +220,66 @@ def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, sto
                 outcome['independent_pool_state'] = dict(proof, status='PASSED', evidence_sha256=witness_digest)
             except (OSError, ImportError, KeyError, ValueError, TypeError, IndexError, RuntimeError) as error:
                 outcome['independent_pool_state'] = dict(status='INVALID_ARTIFACT', error=str(error))
+    return outcome
+
+
+def run_base_slipstream_active(path, sources_file, target, binary, directory, timeout, *, stop_event=None, capture_digest=None):
+    from slipstream_history_window import ACTIVE, SCOPE, SLIPSTREAM_PROTOCOL, read_sources_file, validate_sources
+
+    capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
+    require(hex_digest(capture_digest) and capture_digest == manifest_digest, 'PARSER_WINDOW_CAPTURE_DIGEST')
+    case = ACTIVE.case
+    require(ACTIVE.name == BASE_SLIPSTREAM_ACTIVE_CASE and capture['case'] == ACTIVE.name and capture['scope'] == SCOPE
+            and case.chain == target['chain_key'] and case.genesis == target['genesis_hash']
+            and 'Slipstream' in target['planned_protocols'], 'PARSER_WINDOW_SLIPSTREAM_ACTIVE_CASE')
+    require(capture['restart_owner'] is True and hex_digest(capture['witness_sha256']),
+            'PARSER_WINDOW_SLIPSTREAM_ACTIVE_MANIFEST')
+    sources = read_sources_file(sources_file)
+    validate_sources(sources['rpc'], sources['history_rpc'], sources['proof_rpc'], sources['witness_rpc'])
+    owner_source_ids = [provider_id(url) for url in (*sources['rpc'], *sources['history_rpc'], sources['proof_rpc'])]
+    witness_source_ids = [provider_id(url) for url in sources['witness_rpc']]
+    require(capture['source_ids'] == owner_source_ids and capture['witness_source_ids'] == witness_source_ids,
+            'PARSER_WINDOW_SLIPSTREAM_ACTIVE_SOURCE_BINDING')
+
+    replay = directory / 'replay'
+    command = [sys.executable, '-B', str(TOOLS / 'slipstream_history_window.py'), '--case', ACTIVE.name,
+               '--parser-acceptance-bin', str(binary), '--replay-directory', str(path),
+               '--expected-capture-sha256', capture_digest, '--output', str(replay), '--sources-file', str(sources_file)]
+    outcome = run_case(command, directory / 'verify.log', timeout, stop_event=stop_event)
+    outcome.update(capture_manifest_sha256=manifest_digest, independent_capture_manifest_sha256=capture_digest)
+    if outcome['status'] != 'PASSED':
+        return outcome
+
+    require(read_object(path / 'capture.json', 64 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
+    report, report_digest = read_object(replay / 'report.json', 16 << 20)
+    require(report['case'] == ACTIVE.name and report['scope_type'] == SCOPE and report['replayed_rpc_evidence'] is True
+            and report['probe_controls_sha256'] == probe_archive_digests(capture)
+            and report['witness_sha256'] == capture['witness_sha256'], 'PARSER_WINDOW_SLIPSTREAM_ACTIVE_REPLAY')
+    start = report['created']['reference']['block']
+    restored = report['restart']['reference']['block']
+    successors = report['successors']
+    blocks = [start, *(row['reference']['block'] for row in successors)]
+    require(start == restored and all(block['chain_key'] == case.chain for block in blocks)
+            and [block['hash'] for block in blocks] == list(ACTIVE.current_hashes)
+            and report['old_creation_block']['hash'] == case.creation_hash
+            and report['protocol_activity_verified'] is True
+            and report['discovered_pool_swap_facts'] == len(case.expected_slipstream_swaps),
+            'PARSER_WINDOW_SLIPSTREAM_ACTIVE_WINDOW')
+    witness, = report['independent_pool_state']
+    pool, = [row for row in successors[-1]['pools'] if row['pool_id'] == case.new_pool]
+    require(witness['pool_id'] == case.new_pool and pool['protocol'] == SLIPSTREAM_PROTOCOL,
+            'PARSER_WINDOW_SLIPSTREAM_ACTIVE_POOL')
+    required_fields = POOL_IDENTITY_FIELDS | EVM_WITNESS_FIELDS['Slipstream']
+    require(required_fields <= set(witness['fields']), 'PARSER_WINDOW_SLIPSTREAM_ACTIVE_STATE_FIELDS')
+    pool_identity = dict(pool_id=case.new_pool, protocol=pool['protocol'], role='discovered')
+    outcome.update(chain_key=case.chain, case=ACTIVE.name, authority='RETAINED_EVM_HISTORICAL_ADMISSION',
+                   pools=[pool_identity], first=start, last=blocks[-1], successor_blocks=len(successors),
+                   restart_replayed=True, discovered_pool_swap_facts=report['discovered_pool_swap_facts'],
+                   report_sha256=report_digest,
+                   independent_pool_state=dict(status='PASSED', reference=successors[-1]['reference'],
+                                               pools=[dict(pool_identity, fields=witness['fields'])],
+                                               witness_source_ids=witness_source_ids, owner_endpoint_hosts_checked=True,
+                                               evidence_sha256=report['witness_sha256']))
     return outcome
 
 
@@ -641,11 +703,14 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
                 and strict_solana_rpc_witness(row)]
     faults = [dict(run=row['run'], takeover_ms=row['takeover_ms']) for row in passed_supplemental
               if row.get('evidence_scope') == PARSER_FAULT_SCOPE and row.get('execution') == 'LIVE_LOCAL_CONTROLLED']
+    fixed_slipstream_runs = [run for row in evm_states if row['chain_key'] == 'evm:8453' and row['planned_protocol'] == 'Slipstream'
+                             for run in row['qualifying_runs'] if runs[run]['case'] == BASE_SLIPSTREAM_FIXED_CASE]
     checks = {
         'launch_matrix': {row['chain_key'] for row in matrix} == LAUNCH_CHAINS
         and len(matrix) == 16 and len(evm_rows) == 13 and len(solana_rows) == 3,
         'all_windows_replayed': not missing_windows,
         'same_case_evm_state_and_restart': bool(evm_states) and all(row['qualifying_runs'] for row in evm_states),
+        'fixed_slipstream_regression': bool(fixed_slipstream_runs),
         'bsc_committed_owner_signature_sample': bool(bsc_captures),
         'solana_same_scope_pairs': bool(solana_pairs) and all(row['qualifying_runs'] for row in solana_pairs),
         'solana_scope_handoff': bool(handoffs),
@@ -655,6 +720,8 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
     return dict(scope='STAGE1_REPLAY_AND_CONTROLLED_FAILURE_EVIDENCE', required=required,
                 machine_checks_met=all(checks.values()), missing_checks=[name for name, met in checks.items() if not met],
                 checks=checks, failed_runs=failed_runs, missing_windows=missing_windows, evm_states=evm_states,
+                fixed_slipstream_regression=dict(case=BASE_SLIPSTREAM_FIXED_CASE, qualifying_runs=fixed_slipstream_runs,
+                                                status='PASSED' if fixed_slipstream_runs else 'MISSING_OR_UNVERIFIED'),
                 bsc_owner_capture_runs=bsc_captures,
                 solana_pairs=solana_pairs, solana_handoff_runs=handoffs, live_local_fault_runs=faults,
                 mainnet_operational_slo='NOT_EVALUATED', independent_physical_failure_domains='NOT_EVALUATED',
@@ -731,6 +798,8 @@ def main():
     parser.add_argument('--capture-sha256', action='append', nargs=2, default=[], metavar=('DIRECTORY', 'SHA256'),
                         help='SHA-256 of the original capture.json from an independent input')
     parser.add_argument('--evm-capture', action='append', nargs=2, default=[], metavar=('CASE', 'DIRECTORY'))
+    parser.add_argument('--base-slipstream-active-capture', nargs=2, metavar=('DIRECTORY', 'SOURCES_JSON'),
+                        help='reverify the active Base Slipstream historical admission window against a pinned capture')
     parser.add_argument('--solana-capture', action='append', type=Path, default=[])
     parser.add_argument('--solana-capture-scope', action='append', nargs=2, default=[], metavar=('DIRECTORY', 'EXPECTED_POOLS'),
                         help='use an independently approved JSON pool list for the matching Solana capture')
@@ -780,8 +849,9 @@ def main():
             parser.error(str(error))
     if not 1 <= args.case_timeout <= 3600:
         parser.error('--case-timeout must be within 1 to 3600 seconds')
-    if args.evm_capture and (args.parser_bin is None or not args.parser_bin.is_file()):
-        parser.error('--evm-capture requires --parser-acceptance-bin')
+    evm_requested = bool(args.evm_capture or args.base_slipstream_active_capture)
+    if evm_requested and (args.parser_bin is None or not args.parser_bin.is_file()):
+        parser.error('EVM captures require --parser-acceptance-bin')
     if any(name not in EVM_CASES for name, _ in args.evm_capture):
         parser.error('supported EVM cases are ' + ', '.join(EVM_CASES))
     evm_witnesses = {name: (Path(path).absolute(), [first, second])
@@ -810,14 +880,22 @@ def main():
         return resolved_captures[path]
 
     evm_captures = [(case, resolve_capture(path)) for case, path in args.evm_capture]
+    active_slipstream = None
+    if args.base_slipstream_active_capture is not None:
+        path, sources = args.base_slipstream_active_capture
+        active_slipstream = resolve_capture(path), Path(sources).resolve()
     solana_captures = [resolve_capture(path) for path in args.solana_capture]
     handoffs = [(resolve_capture(path), Path(scopes).absolute()) for path, scopes in args.solana_scope_handoff]
     capture_paths = {path for _, path in evm_captures} | set(solana_captures) | {path for path, _ in handoffs}
+    if active_slipstream is not None:
+        capture_paths.add(active_slipstream[0])
     capture_pins = {resolve_capture(path): digest for path, digest in args.capture_sha256}
     if (len(capture_pins) != len(args.capture_sha256) or not capture_pins.keys() <= capture_paths
             or not all(hex_digest(digest) for digest in capture_pins.values())):
         parser.error('--capture-sha256 requires a requested capture, a unique directory and a lowercase SHA-256')
-    evm_binary = args.parser_bin.resolve() if evm_captures else None
+    if active_slipstream is not None and active_slipstream[0] not in capture_pins:
+        parser.error('--base-slipstream-active-capture requires an independently supplied --capture-sha256')
+    evm_binary = args.parser_bin.resolve() if evm_requested else None
     bsc_binary = args.source_evidence_bin.resolve() if bsc_requested else None
     solana_binary = args.solana_auditor.resolve() if solana_requested else None
     expected_fault_binaries = None
@@ -871,6 +949,10 @@ def main():
          (path, name, by_chain[CASES[name].chain], evm_binary, evm_witnesses.get(name)))
         for name, path in evm_captures
     ]
+    if active_slipstream is not None:
+        path, sources = active_slipstream
+        evm_tasks.append((BASE_SLIPSTREAM_ACTIVE_CASE, partial(run_base_slipstream_active, capture_digest=capture_pins[path]),
+                          (path, sources, by_chain['evm:8453'], evm_binary)))
     outcomes = run_evm_tasks(evm_tasks, output, args.case_timeout, args.evm_jobs)
     solana_tasks = [
         ('solana', partial(run_solana, capture_digest=capture_pins.get(path)),
