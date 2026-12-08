@@ -1651,6 +1651,7 @@ class CapturedBank:
 
 
 RETRY_RETAINED_BANK = object()
+SCOPE_HANDOFF_ROUTE_UNAVAILABLE = object()
 MAX_OWNER_REPORT_BYTES = 32 << 20
 # Captures retain two bounded owner reports and both the raw and parsed RPC responses.
 MAX_PARSER_CAPTURE_EVIDENCE_BYTES = 512 << 20
@@ -1673,10 +1674,19 @@ def read_retained_bank_pair_across_segments(owner_url, token, chain, first, seco
     return read_retained_report(owner_url, token, parts, timeout, 2 * MAX_OWNER_REPORT_BYTES + 3)
 
 
-def read_retained_report(owner_url, token, parts, timeout, limit, *, missing_route=False):
+def read_committed_scope_handoff(owner_url, token, chain, after, timeout):
+    return read_retained_report(owner_url, token, (chain, 'scope-handoff'), timeout, MAX_OWNER_REPORT_BYTES,
+                                query={'after': after}, missing_route=True,
+                                missing_route_result=SCOPE_HANDOFF_ROUTE_UNAVAILABLE)
+
+
+def read_retained_report(owner_url, token, parts, timeout, limit, *, query=None, missing_route=False,
+                         missing_route_result=None):
     from joint_quote_window import NoRedirect
 
     suffix = '/'.join(urllib.parse.quote(str(value), safe='') for value in parts)
+    if query is not None:
+        suffix += '?' + urllib.parse.urlencode(query)
     request = urllib.request.Request(
         f'{owner_url}/internal/chains/{suffix}',
         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'})
@@ -1689,9 +1699,11 @@ def read_retained_report(owner_url, token, parts, timeout, limit, *, missing_rou
             code = json.loads(error.read(4096)).get('error')
         except (ValueError, AttributeError):
             code = None
-        if error.code == 404 and (code in ('WAL_ARCHIVED_SEGMENT_NOT_FOUND', 'WAL_ARCHIVED_BANK_NOT_FOUND')
-                                  or (missing_route and code is None)):
-            return None
+        if error.code == 404:
+            if code in ('WAL_ARCHIVED_SEGMENT_NOT_FOUND', 'WAL_ARCHIVED_BANK_NOT_FOUND'):
+                return None
+            if missing_route and code is None:
+                return missing_route_result
         if error.code == 503 and code == 'WAL_ARCHIVED_BANK_READ_BUSY':
             return RETRY_RETAINED_BANK
         raise VerificationError(f'native-capture-owner-read-http-{error.code}') from error
@@ -2028,28 +2040,76 @@ def scope_handoff_pins(scopes):
     return {label: canonical_json_digest(pools) for label, pools in scopes.items()} if scopes is not None else None
 
 
+def verify_handoff_journal(records, observations, chain):
+    require(isinstance(records, list) and len(records) == len(observations) == 2, 'native-capture-handoff-journal')
+    for record, observation in zip(records, observations, strict=True):
+        reference = observation['snapshot_ref']
+        record_id = f"{chain}/{reference['online_generation']}/{reference['journal_seq']}"
+        require(reference['block']['chain_key'] == chain and record['reference'] == reference
+                and record['kind'] == 'ONLINE_BASELINE_COMMIT' and record['record_id'] == record_id
+                and canonical_json_digest(record['pools']) == record['payload_hash'],
+                'native-capture-handoff-journal-binding')
+
+
+def committed_handoff_for_scope(receipt, chain, cursor, approved):
+    require(isinstance(receipt, dict) and set(receipt) == {'observations', 'journal'},
+            'native-capture-committed-handoff-shape')
+    observations, records = receipt['observations'], receipt['journal']
+    require(isinstance(observations, list) and len(observations) == 2
+            and all(isinstance(row['owner_source'].get('finalized_witness'), dict) for row in observations),
+            'native-capture-publication-witness')
+    before, after = (row['snapshot_ref']['journal_seq'] for row in observations)
+    require(type(before) is int and type(after) is int and 0 < before < after < 1 << 64 and after > cursor,
+            'native-capture-committed-handoff-cursor')
+    require(published_scope_handoff(*observations), 'native-capture-scope-handoff')
+    verify_handoff_journal(records, observations, chain)
+    witnessed = {}
+    for label, observation, record in zip(('before', 'after'), observations, records, strict=True):
+        pools = parser_scope_pool_ids([pool['pool_id'] for pool in record['pools']])
+        require(canonical_json_digest(pools) == observation['snapshot_ref']['scope_hash'],
+                'native-capture-live-exact-scope')
+        witnessed[label] = pools
+    if witnessed != approved:
+        return after, [], []
+    return after, [dict(row, observation_method='committed_scope_handoff') for row in observations], records
+
+
 def capture_parser_banks(parser, config, archives, log, timeout, *, expected_scope=None, expected_handoff=None):
     from r01_public_catalog_solana_process import read_http
 
     owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
     chain = owner['chains'][0]['key']
     api = owner['api']
-    baseline = f'http://{api["listen"]}/internal/chains/{chain}/baseline'
+    owner_url = 'http://' + api['listen']
+    baseline = f'{owner_url}/internal/chains/{chain}/baseline'
     observations = []
     handoff_records = []
     prior_observations = []
     last_sequence = 0
+    handoff_cursor = 0
+    committed_handoff_supported = expected_handoff is not None
     scope_pin = canonical_json_digest(expected_scope) if expected_scope is not None else None
     handoff_pins = ({canonical_json_digest(pool_ids): pool_ids for pool_ids in expected_handoff.values()}
                     if expected_handoff is not None else {})
 
     def observe(deadline):
-        nonlocal last_sequence
+        nonlocal last_sequence, handoff_cursor, committed_handoff_supported
         if len(observations) == 2:
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
+        if committed_handoff_supported:
+            receipt = read_committed_scope_handoff(owner_url, api['auth_token'], chain, handoff_cursor, min(remaining, 3))
+            if receipt is SCOPE_HANDOFF_ROUTE_UNAVAILABLE:
+                committed_handoff_supported = False
+            else:
+                if receipt is not None and receipt is not RETRY_RETAINED_BANK:
+                    handoff_cursor, published, records = committed_handoff_for_scope(
+                        receipt, chain, handoff_cursor, expected_handoff)
+                    observations.extend(published)
+                    handoff_records.extend(records)
+                return
         response = read_http(baseline, api['auth_token'], timeout=min(remaining, 3))
         if response.get('http_status') != 200:
             return
@@ -2095,6 +2155,7 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
                     require(len(records) == 1 and records[0]['kind'] == 'ONLINE_BASELINE_COMMIT',
                             'native-capture-handoff-journal')
                     handoff_records.append(records[0])
+                verify_handoff_journal(handoff_records, (before, row), chain)
                 observations.extend((before, row))
             return
         if observations and not consecutive_live_banks(observations[-1]['snapshot_ref'], reference,
@@ -2384,6 +2445,10 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         require_parser_witness_independence(capture['chain'], stream, witness_endpoint, owner_rpc_urls)
     observations = capture['published_banks']
     require(isinstance(observations, list) and len(observations) == 2, 'native-capture-bank-continuity')
+    observation_method = observations[0].get('observation_method')
+    require(observation_method == observations[1].get('observation_method')
+            and (observation_method is None or handoff is not None and observation_method == 'committed_scope_handoff'),
+            'native-capture-publication-observation-method')
     if handoff is not None:
         transition = read_bounded_json(directory / 'handoff-certificate.json', MAX_OWNER_REPORT_BYTES,
                                        'native-capture-handoff-certificate',
@@ -2485,13 +2550,9 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     else:
         records = read_bounded_json(directory / 'handoff-journal.json', MAX_OWNER_REPORT_BYTES,
                                     'native-capture-handoff-journal', expected_sha256=capture['handoff_journal_sha256'])
-        require(isinstance(records, list) and len(records) == 2, 'native-capture-handoff-journal')
-        for record, observation, selected in zip(records, observations, (first, second), strict=True):
-            reference = observation['snapshot_ref']
-            record_id = f"{capture['chain']}/{reference['online_generation']}/{reference['journal_seq']}"
-            require(record['reference'] == reference and record['kind'] == 'ONLINE_BASELINE_COMMIT'
-                    and record['record_id'] == record_id and canonical_json_digest(record['pools']) == record['payload_hash']
-                    and sorted(record['pools'], key=lambda pool: pool['pool_id'])
+        verify_handoff_journal(records, observations, capture['chain'])
+        for record, selected in zip(records, (first, second), strict=True):
+            require(sorted(record['pools'], key=lambda pool: pool['pool_id'])
                     == sorted(selected['pools'], key=lambda pool: pool['pool_id']),
                     'native-capture-handoff-journal-binding')
         anchors = [bank for bank in result['owner_replay']['banks'] if bank.get('scope_transition')
@@ -2505,6 +2566,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
             scope='PARSER_ONLY_FROZEN_BANK_SCOPE_HANDOFF_WITH_FINALIZED_RPC_RECEIPT_WITNESSES',
             scope_handoff_verified=True, handoff_anchor_slot=anchor['bank']['slot'],
             handoff_anchor_blockhash=anchor['blockhash'], journal_publications_verified=True,
+            publication_observation=observation_method or 'live_baseline',
         )
     result['verification'].update(predecessor_slot=first['bank']['slot'],
                                   predecessor_blockhash=first['block']['hash'])

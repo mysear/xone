@@ -3708,10 +3708,42 @@ async fn unrequested_missing_dependency_does_not_block_boot_subset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     let mut h = Harness::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let witness_url = format!("http://{}", listener.local_addr().unwrap());
+    let genesis = h.catalog.genesis_hash.clone();
+    let handler = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let genesis = genesis.clone();
+            async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "getGenesisHash" => json!(genesis),
+                    "getSlot" => {
+                        assert_eq!(request["params"][0]["commitment"], "finalized");
+                        json!(105)
+                    }
+                    "getBlock" => {
+                        let slot = request["params"][0].as_u64().unwrap();
+                        assert!((100..=105).contains(&slot));
+                        assert_eq!(request["params"][1]["commitment"], "finalized");
+                        assert_eq!(request["params"][1]["transactionDetails"], "none");
+                        json!({"blockhash":blockhash(slot),"previousBlockhash":blockhash(slot - 1),
+                            "parentSlot":slot - 1})
+                    }
+                    _ => panic!("unexpected finalized witness RPC request {request}"),
+                };
+                axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            }
+        }),
+    );
+    let witness_server = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+    let token = "test-scope-handoff";
+    h.cfg.token = token.into();
     let stream = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    stream.finalized_witness_rpc_urls = vec![witness_url.clone()];
     stream.connect_timeout_ms = 2_000;
     stream.idle_timeout_ms = 3_000;
-    stream.max_wal_records = 11;
+    stream.max_wal_records = 13;
     stream.max_replay_records = 8;
     let mut pool = h.catalog.pools[0].clone();
     let old = pool.id.clone();
@@ -3814,9 +3846,24 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     h.send_block(&c, 101, true).await;
     wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
     let (url, http) = api(&parser).await;
-    let before: Value = baseline(&url).await.json().await.unwrap();
+    let client = reqwest::Client::new();
+    let chain_url = format!("{url}/internal/chains/solana:localnet");
+    let read_baseline = || {
+        client
+            .get(format!("{chain_url}/baseline"))
+            .bearer_auth(token)
+            .send()
+    };
+    let handoff_url = |after| format!("{chain_url}/scope-handoff?after={after}");
+    let before: Value = read_baseline().await.unwrap().json().await.unwrap();
     assert_eq!(before["pools"].as_array().unwrap().len(), 1);
-    let reply=reqwest::Client::new().post(format!("{url}/internal/chains/solana:localnet/ensure-pool-scope")).json(&json!({"pool_ids":[id],"expected_online_generation":before["reference"]["online_generation"]})).send().await.unwrap();
+    let reply = client
+        .post(format!("{chain_url}/ensure-pool-scope"))
+        .bearer_auth(token)
+        .json(&json!({"pool_ids":[id],"expected_online_generation":before["reference"]["online_generation"]}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(
         reply.status(),
         503,
@@ -3875,8 +3922,9 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
             && s.published_bank_slot == Some(101)
     })
     .await;
-    let pending: Value = baseline(&url)
+    let pending: Value = read_baseline()
         .await
+        .unwrap()
         .error_for_status()
         .unwrap()
         .json()
@@ -3885,10 +3933,9 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     assert_eq!(pending["reference"], before["reference"]);
     assert_eq!(pending["pools"], before["pools"]);
     assert_eq!(pending["pools"][0]["pool_id"], old);
-    let pending_new_pool = reqwest::Client::new()
-        .post(format!(
-            "{url}/internal/chains/solana:localnet/ensure-pool-scope"
-        ))
+    let pending_new_pool = client
+        .post(format!("{chain_url}/ensure-pool-scope"))
+        .bearer_auth(token)
         .json(&json!({"pool_ids":[id],"expected_online_generation":before["reference"]["online_generation"]}))
         .send()
         .await
@@ -3915,8 +3962,9 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
             && s.published_bank_slot == Some(102)
     })
     .await;
-    let advanced: Value = baseline(&url)
+    let advanced: Value = read_baseline()
         .await
+        .unwrap()
         .error_for_status()
         .unwrap()
         .json()
@@ -3963,8 +4011,9 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
             .is_err(),
         "old source consumed frames during the bounded candidate turn"
     );
-    let still_current: Value = baseline(&url)
+    let still_current: Value = read_baseline()
         .await
+        .unwrap()
         .error_for_status()
         .unwrap()
         .json()
@@ -3987,7 +4036,7 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
             && s.replay_sufficient
     })
     .await;
-    let after: Value = baseline(&url).await.json().await.unwrap();
+    let after: Value = read_baseline().await.unwrap().json().await.unwrap();
     let pool_ids = after["pools"]
         .as_array()
         .unwrap()
@@ -4018,14 +4067,102 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     assert_eq!(transition["session_id"], next.session);
     assert_eq!(transition["previous_manifest_sha256"], xone_domain::hash(&predecessor).unwrap());
 
-    let terminal = native_manifest(&h, &next, 104);
-    h.save_manifest(&terminal);
+    let ordinary = native_manifest(&h, &next, 104);
+    h.save_manifest(&ordinary);
     h.send_block(&next, 104, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(104)).await;
+    let ordinary_snapshot: Value = read_baseline()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ordinary_snapshot["reference"]["block"]["number_or_slot"], 104);
+    let ordinary_source: Value =
+        serde_json::from_str(ordinary_snapshot["source"].as_str().unwrap()).unwrap();
+    assert!(ordinary_source["scope_transition"].is_null());
+
+    let before_seq = previous["journal_seq"].as_u64().unwrap();
+    assert_eq!(
+        client.get(handoff_url(before_seq)).send().await.unwrap().status(),
+        401
+    );
+    let handoff_body = client
+        .get(handoff_url(before_seq))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let handoff: Value = serde_json::from_slice(&handoff_body).unwrap();
+    let observations = handoff["observations"].as_array().unwrap();
+    let records = handoff["journal"].as_array().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(records.len(), 2);
+    let source_before: Value = serde_json::from_str(advanced["source"].as_str().unwrap()).unwrap();
+    let witness_digest = hex::encode(Sha256::digest(witness_url.as_bytes()));
+    for ((observation, record), (snapshot, expected_source)) in observations
+        .iter()
+        .zip(records)
+        .zip([(&advanced, &source_before), (&after, &source)])
+    {
+        assert_eq!(observation["snapshot_ref"], snapshot["reference"]);
+        assert_eq!(record["reference"], snapshot["reference"]);
+        assert_eq!(record["kind"], "ONLINE_BASELINE_COMMIT");
+        assert_eq!(record["pools"], snapshot["pools"]);
+        assert_eq!(
+            record["payload_hash"],
+            xone_domain::hash(&record["pools"]).unwrap()
+        );
+        for field in [
+            "source_id",
+            "session_id",
+            "bank_id",
+            "wal_generation",
+            "wal_cursor",
+            "wal_record_sha256",
+            "manifest_sha256",
+            "catalog_identity",
+            "finalized_witness",
+        ] {
+            assert_eq!(
+                observation["owner_source"][field], expected_source[field],
+                "{field}"
+            );
+        }
+        let witness = &observation["owner_source"]["finalized_witness"];
+        assert_eq!(witness["source_sha256"], witness_digest);
+        assert_eq!(witness["blockhash"], snapshot["reference"]["block"]["hash"]);
+    }
+    assert_eq!(observations[1]["owner_source"]["scope_transition"], *transition);
+    let next_handoff: Value = client
+        .get(handoff_url(current["journal_seq"].as_u64().unwrap()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(next_handoff.is_null());
+
+    let terminal = native_manifest(&h, &next, 105);
+    h.save_manifest(&terminal);
+    h.send_block(&next, 105, true).await;
     let after_rotation = h.connection().await;
     let archives = h.directory.0.join("state/yellowstone/solana-localnet.archives");
     let segment = std::fs::read_dir(archives).unwrap().next().unwrap().unwrap().path();
     parser.close().await;
     http.close().await;
+    witness_server.abort();
     drop(parser);
     drop(c);
     drop(candidate);
@@ -4069,6 +4206,17 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     write_json(&old_raw, &altered);
     assert!(verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum).is_err());
     assert!(verify_archived_scope_handoff(&h.cfg, "solana:localnet", &[pin(2), pin(3)]).is_err());
+    if let Some(path) = std::env::var_os("XONE_SCOPE_HANDOFF_TEST_ARTIFACT") {
+        use std::io::Write;
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+            .write_all(&handoff_body)
+            .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

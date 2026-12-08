@@ -381,6 +381,74 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             self.assertEqual(result['verification']['selected_source']['source_id'], 'primary')
             self.assertTrue(result['verification']['parent_account_state_verified'])
 
+    def committed_handoff(self, scopes, first_sequence):
+        _, observations = self.consecutive_reports()
+        records = []
+        for index, (label, observation) in enumerate(zip(('before', 'after'), observations, strict=True)):
+            reference = observation['snapshot_ref']
+            reference.update(scope_hash=bank.canonical_json_digest(scopes[label]),
+                             online_generation=1 + index, journal_seq=first_sequence + index)
+            observation['owner_source'] = dict(session_id=f'session-{index}', finalized_witness={})
+            pools = [{'pool_id': pool_id} for pool_id in scopes[label]]
+            record_id = f"{reference['block']['chain_key']}/{reference['online_generation']}/{reference['journal_seq']}"
+            records.append(dict(reference=copy.deepcopy(reference), kind='ONLINE_BASELINE_COMMIT', record_id=record_id,
+                                pools=pools, payload_hash=bank.canonical_json_digest(pools)))
+        observations[1]['owner_source']['scope_transition'] = {'previous': copy.deepcopy(observations[0]['snapshot_ref'])}
+        return {'observations': observations, 'journal': records}
+
+    def capture_committed_handoff(self, directory, scopes, replies):
+        config = directory / 'config.json'
+        config.write_text(json.dumps({'chains': [{'key': 'solana:localnet'}],
+                                      'api': {'auth_token': 'test', 'listen': '127.0.0.1:9001'}}))
+        sealed = object()
+
+        def capture_archive(_parser, _config, _archives, _log, timeout, observe, published, *,
+                            scope_handoff, allow_generation_advance):
+            self.assertTrue(scope_handoff)
+            self.assertTrue(allow_generation_advance)
+            deadline = bank.time.monotonic() + timeout
+            for _ in replies:
+                self.assertEqual(published, [])
+                observe(deadline)
+            self.assertEqual(len(published), 2)
+            observe(deadline)
+            return sealed
+
+        with (patch.object(bank, 'capture_sealed_archive', side_effect=capture_archive),
+              patch.object(bank, 'read_committed_scope_handoff', side_effect=replies) as read,
+              patch('r01_public_catalog_solana_process.read_http',
+                    side_effect=AssertionError('committed handoff read must not fall back to baseline'))):
+            archived, observations, records = bank.capture_parser_banks(
+                Path('parser'), config, directory, directory / 'parser.log', 5, expected_handoff=scopes)
+        self.assertIs(archived, sealed)
+        return observations, records, [call.args[:4] for call in read.call_args_list]
+
+    def test_committed_scope_handoff_waits_then_advances_past_unrelated_publication(self):
+        approved = {'before': [b58encode(bytes(32))], 'after': sorted([b58encode(bytes(32)), b58encode(b'a' * 32)])}
+        unrelated = {'before': [b58encode(b'b' * 32)], 'after': sorted([b58encode(b'b' * 32), b58encode(b'c' * 32)])}
+        expected = self.committed_handoff(approved, 8)
+        replies = [None, self.committed_handoff(unrelated, 3), bank.RETRY_RETAINED_BANK, expected]
+        with tempfile.TemporaryDirectory() as temporary:
+            observations, records, polls = self.capture_committed_handoff(Path(temporary), approved, replies)
+        self.assertEqual(observations, [dict(row, observation_method='committed_scope_handoff')
+                                       for row in expected['observations']])
+        self.assertEqual(records, expected['journal'])
+        self.assertEqual(polls, [('http://127.0.0.1:9001', 'test', 'solana:localnet', after) for after in (0, 0, 4, 4)])
+
+    def test_committed_scope_handoff_rejects_wrong_journal_binding_or_stale_cursor(self):
+        approved = {'before': [b58encode(bytes(32))], 'after': sorted([b58encode(bytes(32)), b58encode(b'a' * 32)])}
+        unrelated = {'before': [b58encode(b'b' * 32)], 'after': sorted([b58encode(b'b' * 32), b58encode(b'c' * 32)])}
+        old = self.committed_handoff(unrelated, 3)
+        for field, value in (('payload_hash', '0' * 64), ('record_id', 'solana:localnet/2/10')):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temporary:
+                corrupted = self.committed_handoff(approved, 8)
+                corrupted['journal'][1][field] = value
+                with self.assertRaisesRegex(VerificationError, 'native-capture-handoff-journal-binding'):
+                    self.capture_committed_handoff(Path(temporary), approved, [corrupted])
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(VerificationError, 'native-capture-committed-handoff-cursor'):
+                self.capture_committed_handoff(Path(temporary), approved, [old, old])
+
     def test_live_window_retries_joint_read_for_distinct_segments(self):
         reports, observations = self.consecutive_reports()
         receipts = []

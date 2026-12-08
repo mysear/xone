@@ -737,6 +737,7 @@ impl Parser {
                 post(ensure_pool_scope),
             )
             .route("/internal/chains/{chain}/journal", get(journal))
+            .route("/internal/chains/{chain}/scope-handoff", get(scope_handoff))
             .route(
                 "/internal/chains/{chain}/source-evidence",
                 get(source_evidence),
@@ -1094,6 +1095,25 @@ async fn journal(
         .lock()
         .map_err(|_| failure(err("STATE_LOCK_POISONED")))?;
     Ok(Json(json!(store.journal(after, 100).map_err(failure)?)))
+}
+async fn scope_handoff(
+    State(s): State<Parser>,
+    headers: HeaderMap,
+    Path(chain): Path<String>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> std::result::Result<Json<Option<crate::store::ScopeHandoff>>, (StatusCode, Json<Value>)> {
+    s.authorize(&headers).map_err(failure)?;
+    let after = q
+        .get("after")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| failure(err("INVALID_CURSOR")))?;
+    let store = s
+        .stores
+        .get(&chain)
+        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?
+        .lock()
+        .map_err(|_| failure(err("STATE_LOCK_POISONED")))?;
+    Ok(Json(store.scope_handoff(after).map_err(failure)?))
 }
 async fn stream_status(
     State(s): State<Parser>,

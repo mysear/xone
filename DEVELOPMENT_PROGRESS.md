@@ -389,6 +389,12 @@ Solana parser-only 采集和回放将每个 Bank 绑定到正常 owner 实际发
 
 补丁版 Agave 与 Yellowstone 在同一进程的本地联验通过，正常 Parser 连续发布槽 `1–3`，断流回放至 `36`，同账本重启后发布 `143`。Python 54 项定向测试、进度文档及共享契约检查通过。首批主网覆盖仍为 13/16。Solana 三组及范围交接仍缺主网同节点采集、独立 finalized 见证和独立批准的池名单。旧 Slipstream 固定回归和各项生产现场门槛继续验收。 [本地验证器联验](integration/artifacts/local/parser-round34.ES3de2Dx/native-validator-summary.json)
 
+### 解析阶段集中验收第三十五轮
+
+Solana owner 将范围交接的前后发布来源与正规提交同批持久化。认证接口按 journal 序号取回交接和两条原始记录。即使普通 Bank 已覆盖实时基线，采集器也可找回批准的两侧范围，继续核对原生归档、交接证书和独立 finalized 见证。 [交接采集与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
+
+在受控正常 owner 测试中，槽 `104` 覆盖实时基线后，认证接口仍返回槽 `102→103` 的交接和原始发布见证。Python 使用同一份 Rust 接口响应复验批准范围和 journal，拒绝重复游标。Rust 正常 owner 的 41 项用例和 Python 56 项用例通过，Parser 与离线审计器用 Rust 1.90.0 重编通过。首批主网覆盖为 13/16，Solana 三组及范围交接仍需主网同节点采集、独立见证和批准范围。 [正常 owner 复验](integration/artifacts/local/parser-round35.zrJuW7qn/normal-owner.log) · [跨语言回执复验](integration/artifacts/local/parser-round35.zrJuW7qn/collector-receipt-verification.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

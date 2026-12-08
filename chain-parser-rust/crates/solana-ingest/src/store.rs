@@ -11,6 +11,15 @@ impl std::ops::Deref for OwnerDb {
 }
 use xone_domain::{err, hash, Gap, Record, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{Bootstrap, Cursor, Unit};
+
+#[path = "store_scope_handoff.rs"]
+mod scope_handoff;
+pub(crate) use scope_handoff::ScopeHandoff;
+
+fn journal_key(sequence: u64) -> String {
+    format!("journal/{sequence:020}")
+}
+
 pub struct Store {
     pub(crate) history_registration: Option<crate::history_queue::HistoryRegistration>,
     pub(crate) history_uncertain: bool,
@@ -190,7 +199,7 @@ impl Store {
             serde_json::to_vec(&s).map_err(|_| err("STATE_ENCODING"))?,
         );
         batch.put(
-            format!("journal/{:020}", s.reference.journal_seq),
+            journal_key(s.reference.journal_seq),
             serde_json::to_vec(&record).map_err(|_| err("STATE_ENCODING"))?,
         );
         if let Some(c) = &cursor {
@@ -201,6 +210,7 @@ impl Store {
             batch.delete(b"online/prepared");
         }
         crate::owner_scope::apply_scope_batch(self, &s, cursor.as_ref(), kind, &mut batch)?;
+        scope_handoff::stage(self, &s, kind, &mut batch)?;
         crate::history_queue::stage_snapshot(self, &s, kind, &mut batch);
         self.owner_write(batch)?;
         if cursor.is_some() {
@@ -361,7 +371,7 @@ impl Store {
         if limit == 0 || limit > 1000 {
             return Err(err("JOURNAL_LIMIT"));
         }
-        let key = format!("journal/{:020}", after.saturating_add(1));
+        let key = journal_key(after.saturating_add(1));
         let mut out = Vec::new();
         for item in self
             .db
