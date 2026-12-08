@@ -9,6 +9,7 @@ import (
 	"flag"
 	"io"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"xone/chain-parser-go/internal/domain"
@@ -74,7 +75,7 @@ func runParserJournalObservation(args []string) error {
 func readJournalIntervalCheckpoint(path string) (parserCheckpointObservation, string, error) {
 	var checkpoint parserCheckpointObservation
 	data, err := readParserCheckpointFile(path, 32<<10)
-	if err != nil || !decodeEvidenceJSON(data, &checkpoint) || checkpoint.Version != 1 ||
+	if err != nil || !decodeEvidenceJSON(data, &checkpoint) || (checkpoint.Version != 1 && checkpoint.Version != 2) ||
 		checkpoint.Scope != "PARSER_COMMITTED_CHECKPOINT" || checkpoint.Partition != 0 ||
 		checkpoint.BeginOffset < 0 || checkpoint.NextOffset <= checkpoint.BeginOffset ||
 		!checkpointHex(checkpoint.TopicID, 16) || !checkpointHex(checkpoint.TopicSHA256, 32) ||
@@ -120,12 +121,17 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 		return report, errors.New("EVIDENCE_PARSER_JOURNAL_TOPIC")
 	}
 	cursor := journal.Cursor{Topic: k.Topic, Partition: old.Partition, Offset: old.BeginOffset}
+	version := newer.Version
 	var units []parserJournalUnit
 	var previous journal.Unit
 	err = reader.ObserveCommittedInterval(ctx, cursor, newer.NextOffset, func(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer) error {
 		if len(units) > 0 {
 			if err := journal.ValidateTailTransition(previous, unit); err != nil {
 				return err
+			}
+			if version == 2 && unit.Kind == "BLOCK_COMMIT" && strings.HasPrefix(unit.Snapshot.Reference.Block.ChainKey, "evm:") &&
+				!unit.Extends(previous.Snapshot.Reference.Block) {
+				return errors.New("EVIDENCE_PARSER_JOURNAL_BLOCK_DISCONTINUITY")
 			}
 		}
 		hash, err := unit.CanonicalHash()
@@ -154,7 +160,7 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 		return report, errors.New("EVIDENCE_PARSER_JOURNAL_CLOCK_OR_DEADLINE")
 	}
 	return parserJournalObservation{
-		Version: 1, Scope: "PARSER_COMMITTED_JOURNAL_INTERVAL", TopicID: old.TopicID, TopicSHA256: topicSHA,
+		Version: version, Scope: "PARSER_COMMITTED_JOURNAL_INTERVAL", TopicID: old.TopicID, TopicSHA256: topicSHA,
 		Partition: old.Partition, ObservationUnixMS: [2]int64{started, finished}, Units: units,
 	}, nil
 }

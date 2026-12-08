@@ -179,6 +179,10 @@ def verify_release(args):
         plan, pin = args.writer_journal_interval
         result['writer_journal_interval'] = verify_committed_interval(
             plan, pin, result['writer_checkpoints'], capture, report, args.manifest_sha256, args.capture_sha256, sides)
+        if result['writer_journal_interval'].get('writer_journal_verified') is True:
+            report['writer_journal_verified'] = True
+            if report['fault_execution_verified']:
+                report['reason'] = 'PHYSICAL_FAULT_DOMAINS_REQUIRED'
     return result
 
 

@@ -19,12 +19,14 @@ ROLES = ('old', 'new')
 RETURN_ROUTES = ('live', 'status', 'baseline', 'bootstrap')
 RECEIPT_FIELDS = {'version', 'event_id', 'nonce', 'fault_evidence_sha256'}
 MAX_RECEIPT_BYTES = 4096
+POLICY_FIELDS = {'version', 'scope', 'event_id', 'old_policy_sha256', 'new_policy_sha256', 'max_takeover_ms'}
 
 
 def read_policies(args):
     policy = pinned_json(args.policy, args.policy_sha256, MAX_POLICY_BYTES)
-    require(fields(policy, {'version', 'scope', 'event_id', 'old_policy_sha256', 'new_policy_sha256', 'max_takeover_ms'})
-            and uint(policy['version'], 1, 1) and policy['scope'] in ('LOCAL_CONTROLLED', 'FIELD')
+    require((fields(policy, POLICY_FIELDS) and uint(policy['version'], 1, 1)
+             or fields(policy, POLICY_FIELDS | {'post_return_samples'}) and uint(policy['version'], 2, 2))
+            and policy['scope'] in ('LOCAL_CONTROLLED', 'FIELD')
             and matches(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', policy['event_id'])
             and uint(policy['max_takeover_ms'], 1, 3_600_000), 'TAKEOVER_POLICY')
     sides = {role: validate_policy(pinned_json(getattr(args, role + '_policy'), policy[role + '_policy_sha256'],
@@ -35,6 +37,8 @@ def read_policies(args):
                                                      'assignment_version', 'scope_hash', 'adapter_set_hash',
                                                      'interval_ms', 'sample_count'))
             and old['sample_count'] >= 3, 'TAKEOVER_SIDE_POLICIES')
+    if policy['version'] == 2:
+        require(uint(policy['post_return_samples'], 2, old['sample_count'] - 2), 'TAKEOVER_POST_RETURN_SAMPLES')
     require(old['sample_count'] * (old['max_sample_ms'] + new['max_sample_ms'] + old['interval_ms']) <= 3_600_000,
             'TAKEOVER_WINDOW_LIMIT')
     if policy['scope'] == 'FIELD':
@@ -100,12 +104,12 @@ def verify_old_return(evidence, policy):
             'read_rejection': live and ready is False and declined and window[1] - window[0] <= policy['max_sample_ms']}
 
 
-def ordered_rounds(capture, old_return):
+def ordered_rounds(capture, old_return, post_return_samples=1):
     old, new = (capture[role] for role in ROLES)
     groups = [old['opening'], new['opening']]
     for index, (left, right) in enumerate(zip(old['samples'], new['samples'], strict=True)):
         groups.append(left)
-        if index == len(old['samples']) - 1:
+        if index == len(old['samples']) - post_return_samples:
             groups.append(capture['old_return'])
         groups.append(right)
     groups.extend((old['closing'], new['closing']))
@@ -115,7 +119,7 @@ def ordered_rounds(capture, old_return):
     return elapsed(new['samples'][0])[1], old_return['started_ms']
 
 
-def transition(report, old, new, event, old_return, budget):
+def transition(report, old, new, event, old_return, budget, *, followup=False):
     before = old['samples'][0]
     if old['binding_errors'] or new['binding_errors'] or old['confirmation_policy'] != new['confirmation_policy']:
         return 'INCONCLUSIVE', 'INSTANCE_OR_CONFIRMATION_IDENTITY_UNBOUND'
@@ -160,6 +164,11 @@ def transition(report, old, new, event, old_return, budget):
            or row['owner_fence']['canonical_epoch'] != fence['canonical_epoch'] for row in new['samples'][first:]):
         return 'INCONCLUSIVE', 'NEW_OWNER_SERVING_NOT_STABLE'
     final = new['samples'][-1]
+    if followup:
+        final = next((row for row in new['samples'][first:]
+                      if row['started_ms'] >= old_return['finished_ms']), None)
+        if final is None:
+            return 'INCONCLUSIVE', 'POST_RETURN_NEW_OWNER_UNOBSERVED'
     final_end = final['started_ms'] + final['sample_elapsed_ms']
     report['serving_handoff_upper_ms'] = max(old_return['finished_ms'], final_end) - event['armed_ms'] + 1
     if report['serving_handoff_upper_ms'] > budget:
@@ -172,7 +181,11 @@ def report_takeover(policy, sides, capture, policy_sha256):
             and uint(capture['version'], 1, 1) and capture['policy_sha256'] == policy_sha256, 'TAKEOVER_CAPTURE')
     reports = {role: report_capture(sides[role], capture[role], policy[role + '_policy_sha256']) for role in ROLES}
     old_return = verify_old_return(capture['old_return'], sides['old'])
-    baseline_end, observed_end = ordered_rounds(capture, old_return)
+    followup = policy['version'] == 2
+    post_return_samples = policy.get('post_return_samples', 1)
+    if followup:
+        require(uint(post_return_samples, 2, len(capture['new']['samples']) - 2), 'TAKEOVER_POST_RETURN_SAMPLES')
+    baseline_end, observed_end = ordered_rounds(capture, old_return, post_return_samples)
     event = capture['event']
     require(fields(event, {'armed_ms', 'nonce', 'acknowledged_ms', 'receipt'}), 'TAKEOVER_EVENT_FIELDS')
     armed, acknowledged, receipt = event['armed_ms'], event['acknowledged_ms'], event['receipt']
@@ -191,7 +204,7 @@ def report_takeover(policy, sides, capture, policy_sha256):
                   old_return=old_return, fault_execution_verified=False, field_release_verified=False, writer_journal_verified=False,
                   physical_fault_domains_verified=False, observations=reports)
     report['verdict'], report['reason'] = transition(report, reports['old'], reports['new'], event, old_return,
-                                                     policy['max_takeover_ms'])
+                                                     policy['max_takeover_ms'], followup=followup)
     report['serving_observation_verdict'] = report['verdict']
     if policy['scope'] == 'FIELD' and report['verdict'] == 'PASS':
         report['verdict'], report['reason'] = 'INCONCLUSIVE', 'FAULT_EXECUTION_ATTESTATION_REQUIRED'
@@ -228,7 +241,9 @@ def collect(args, policy, sides):
         event.update(armed_ms=samplers['old'].offset(), nonce=secrets.token_hex(16))
         atomic_json(args.output / 'armed.json', dict(version=1, event_id=policy['event_id'], nonce=event['nonce']))
     count = sides['old']['sample_count']
+    return_index = count - policy.get('post_return_samples', 1)
     notified = False
+    returned_marker = None
     for index in range(1, count):
         time.sleep(sides['old']['interval_ms'] / 1000)
         if event['armed_ms'] is not None and event['receipt'] is None:
@@ -236,14 +251,20 @@ def collect(args, policy, sides):
             if receipt is not None:
                 event.update(acknowledged_ms=samplers['old'].offset(), receipt=receipt)
         capture['old']['samples'].append(samplers['old'].sample())
-        if index == count - 1:
+        if index == return_index:
             capture['old_return'] = observe_old_return(samplers['old'])
+            if index < count - 1 and verify_old_return(capture['old_return'], sides['old'])['read_rejection']:
+                returned_marker = args.output / 'returned-qualified.json'
         capture['new']['samples'].append(samplers['new'].sample())
-        if (not notified and index < count - 1 and event['receipt'] is not None
+        if ((not notified or returned_marker is not None) and index < count - 1 and event['receipt'] is not None
                 and observed_sample(samplers['new'], capture['new'], index) == 'QUALIFIED'):
-            atomic_json(args.output / 'new-qualified.json', dict(version=1, event_id=policy['event_id'],
-                                                                nonce=event['nonce'], sample_index=index))
-            notified = True
+            marker = dict(version=1, event_id=policy['event_id'], nonce=event['nonce'], sample_index=index)
+            if not notified:
+                atomic_json(args.output / 'new-qualified.json', marker)
+                notified = True
+            if returned_marker is not None:
+                atomic_json(returned_marker, marker)
+                returned_marker = None
     for role in ROLES:
         capture[role]['closing'] = samplers[role].identity()
     capture_path = args.output / 'capture.json'

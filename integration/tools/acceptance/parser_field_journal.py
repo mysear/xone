@@ -19,8 +19,10 @@ UNIT_FIELDS = set(ANCHOR_FIELDS) | {'producer_id', 'producer_epoch'}
 
 
 def interval_units(interval, checkpoints, side):
-    old, new = (checkpoints[role] for role in ('old', 'new'))
-    require(fields(interval, INTERVAL_FIELDS) and uint(interval['version'], 1, 1)
+    old = checkpoints['old']
+    new = checkpoints.get('continued', checkpoints['new'])
+    minimum_version = 2 if 'continued' in checkpoints else 1
+    require(fields(interval, INTERVAL_FIELDS) and uint(interval['version'], minimum_version, 2)
             and interval['scope'] == 'PARSER_COMMITTED_JOURNAL_INTERVAL' and uint(interval['partition'], 0, 0)
             and all(interval[key] == old[key] == new[key] for key in ('topic_id', 'topic_sha256'))
             and interval['old_checkpoint_sha256'] == old['evidence_sha256']
@@ -58,6 +60,8 @@ def interval_units(interval, checkpoints, side):
     old_producer, new_producer = (producers[ref['writer_epoch']] for ref in (old_ref, new_ref))
     require(old_producer[0] != new_producer[0] or old_producer[1] < new_producer[1],
             'FIELD_JOURNAL_PRODUCER_NOT_FENCED')
+    if 'continued' in checkpoints:
+        verify_recovery_units(rows, checkpoints, side['chain_key'])
     return rows
 
 
@@ -75,6 +79,35 @@ def verify_transition(previous, current):
              and new['writer_epoch'] == old['writer_epoch'])
             or (kind == 'ONLINE_BASELINE_COMMIT' and new['online_generation'] > old['online_generation']),
             'FIELD_JOURNAL_GENERATION_OR_KIND')
+
+
+def verify_recovery_units(rows, checkpoints, chain_key):
+    beginning = rows[0]['reference']['journal_seq']
+    indices = {}
+    for name in ('new', 'recovered'):
+        anchor = checkpoints[name]
+        index = anchor['reference']['journal_seq'] - beginning
+        require(0 < index < len(rows) - 1 and all(rows[index][key] == anchor[key] for key in ANCHOR_FIELDS),
+                'FIELD_JOURNAL_INTERIOR_ANCHOR_MISMATCH')
+        indices[name] = index
+    recovered = indices['recovered']
+    require(indices['new'] <= recovered, 'FIELD_JOURNAL_RECOVERY_ANCHOR_ORDER')
+    require(all(uint(checkpoints[name]['version'], 2, 2) for name in ('recovered', 'continued')),
+            'FIELD_JOURNAL_RECOVERY_TIP_REQUIRED')
+    solana = chain_key.startswith('solana:')
+    for previous, row in zip(rows[recovered:-1], rows[recovered + 1:], strict=True):
+        old, new = previous['reference'], row['reference']
+        earlier, later = old['block'], new['block']
+        baseline = row['unit_kind'] == 'ONLINE_BASELINE_COMMIT'
+        require((row['unit_kind'] == 'BLOCK_COMMIT'
+                 or solana and baseline and new['online_generation'] == old['online_generation'] + 1)
+                and later['number_or_slot'] > earlier['number_or_slot'], 'FIELD_JOURNAL_NO_CANONICAL_PROGRESS')
+        distance = later['number_or_slot'] - earlier['number_or_slot']
+        if solana or distance == 1:
+            require(later['parent_hash'] == earlier['hash'], 'FIELD_JOURNAL_RECOVERY_PARENT_MISMATCH')
+        else:
+            # Native v2 verifies the first normalized block of an Avalanche settlement batch.
+            require(chain_key == 'evm:43114', 'FIELD_JOURNAL_RECOVERY_BLOCK_GAP')
 
 
 def verify_committed_interval(approval_path, approval_sha256, checkpoints, capture, report, manifest_sha256,
@@ -95,6 +128,8 @@ def verify_committed_interval(approval_path, approval_sha256, checkpoints, captu
             'FIELD_JOURNAL_INPUT')
     interval = pinned_json(approval_path.parent / entry['path'], entry['sha256'], MAX_INTERVAL_BYTES)
     points = checkpoints['checkpoints']
+    extended = uint(checkpoints['version'], 2, 2)
+    endpoint = points['continued'] if extended else points['new']
     rows = interval_units(interval, points, sides['old'])
     times = interval['observation_unix_ms']
     require(isinstance(times, list) and len(times) == 2 and uint(times[0], 1) and uint(times[1], times[0]),
@@ -103,7 +138,7 @@ def verify_committed_interval(approval_path, approval_sha256, checkpoints, captu
     uncertainty = approval['observer_clock_uncertainty_ms']
     recovered = max(wire['unix_ms'] for wire in capture['old_return'].values())
     sampler_clock = sides['old']['clock_uncertainty_ms']
-    new_checkpoint_end = points['new']['observation_unix_ms'][1]
+    new_checkpoint_end = endpoint['observation_unix_ms'][1]
     checkpoint_clock = checkpoints['observer_clock_uncertainty_ms']
     last_capture = max(capture[role]['closing']['config']['unix_ms'] - sides[role]['clock_uncertainty_ms']
                        for role in ('old', 'new'))
@@ -111,7 +146,13 @@ def verify_committed_interval(approval_path, approval_sha256, checkpoints, captu
             and started >= new_checkpoint_end + checkpoint_clock + uncertainty + 2
             and finished + uncertainty + 2 <= last_capture + approval['max_archive_delay_ms'],
             'FIELD_JOURNAL_OBSERVATION_WINDOW')
-    return dict(version=1, scope='FIELD_PARSER_COMMITTED_JOURNAL_INTERVAL', approval_sha256=approval_sha256,
-                evidence_sha256=entry['sha256'], writer_journal_interval_verified=True, unit_count=len(rows),
-                begin_offset=rows[0]['begin_offset'], next_offset=rows[-1]['next_offset'],
-                observation_unix_ms=times)
+    result = dict(version=checkpoints['version'], scope='FIELD_PARSER_COMMITTED_JOURNAL_INTERVAL',
+                  approval_sha256=approval_sha256, evidence_sha256=entry['sha256'],
+                  writer_journal_interval_verified=True, unit_count=len(rows),
+                  begin_offset=rows[0]['begin_offset'], next_offset=rows[-1]['next_offset'], observation_unix_ms=times)
+    if extended:
+        recovered_seq = points['recovered']['reference']['journal_seq']
+        continued_seq = endpoint['reference']['journal_seq']
+        result.update(writer_journal_verified=True, post_return_units=continued_seq - recovered_seq,
+                      recovered_journal_seq=recovered_seq, continued_journal_seq=continued_seq)
+    return result

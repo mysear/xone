@@ -1,0 +1,52 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/journal"
+)
+
+func TestParserCheckpointRequiresExactReadCommittedTailTip(t *testing.T) {
+	checksum := strings.Repeat("1", 64)
+	ref := domain.SnapshotRef{
+		Block: domain.BlockRef{ChainKey: "evm:1", Number: 20, Hash: "0x" + checksum,
+			ParentHash: "0x" + strings.Repeat("2", 64), TimestampMS: 1000},
+		CanonicalEpoch: 1, JournalSeq: 2, SchemaVersion: 1, AdapterSetHash: checksum, OnlineGeneration: 1,
+		ScopeHash: checksum, WriterEpoch: 1, OwnerService: "chain-parser-go", OwnerAssignmentVersion: 1,
+	}
+	unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: ref, Source: "observed"}}
+	unitSHA, err := unit.CanonicalHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	position := journal.UnitPosition{BeginOffset: 20, Cursor: journal.Cursor{Topic: "candidate", Offset: 23}}
+	if err := checkParserCheckpointTailTip(&unit, position, ref, position, unit.Kind, unitSHA); err != nil {
+		t.Fatalf("exact tip was rejected: %v", err)
+	}
+	moved := position
+	moved.BeginOffset++
+	changed := unit
+	changed.Snapshot.Source = "different payload at the same reference"
+	newer := unit
+	newer.Snapshot.Reference.JournalSeq++
+	for _, tc := range []struct {
+		name string
+		tip  *journal.Unit
+		pos  journal.UnitPosition
+		want string
+	}{
+		{"missing tip", nil, position, "EVIDENCE_PARSER_CHECKPOINT_TAIL_TIP_MISSING"},
+		{"later unit", &newer, position, "EVIDENCE_PARSER_CHECKPOINT_TAIL_TIP_MISMATCH"},
+		{"different position", &unit, moved, "EVIDENCE_PARSER_CHECKPOINT_TAIL_TIP_MISMATCH"},
+		{"different payload", &changed, position, "EVIDENCE_PARSER_CHECKPOINT_TAIL_TIP_MISMATCH"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkParserCheckpointTailTip(tc.tip, tc.pos, ref, position, unit.Kind, unitSHA)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
+	}
+}

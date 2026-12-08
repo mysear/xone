@@ -390,6 +390,14 @@ source-evidence --observe-parser-journal --config /path/to/observer.json \
 
 区间验收核对连续逻辑序号、物理顺序、同范围的规范状态和一次写者切换。各写者的事务 producer 身份在区间内保持一致，沿用同一 producer ID 时 Kafka producer epoch 必须增加。证据覆盖两份已绑定检查点之间的提交。新检查点之后的持续写入、实际故障执行和独立物理故障域按对应现场证据验收。
 
+#### 复验旧主恢复后的持续提交
+
+接管政策 `version: 2` 增加 `post_return_samples`。旧主恢复探测移到最后这组样本之前，采样器核对旧主停止提供状态后，写出 `returned-qualified.json` 标明首个合格的新主样本。接管 RTO 上界取读隔离和恢复后首个合格样本的结束时间，后续持久提交仍在同一次原始采样中验证。
+
+保留原 `old` 和 `new` 两侧检查点。拿到恢复后的采样标记后，读取新主 `/status` 的精确 `snapshot_ref`，以 `source-evidence --observe-parser-checkpoint --require-tail-tip` 取得 `recovered`。观察器在 PostgreSQL holder 复核之间核对该 Unit 确为本次 Kafka `read_committed` 扫描的尾端，产出 v2 回执。继续采样直至新主发布更高的块或 Bank，再用同一选项取得 `continued`。这两份 v2 回执须分别对应旧主恢复后的不同合格样本和同一新主 holder。`recovered` 可以是首次接管时的同一 Unit，回执须重新点验。采集窗口要容纳两个独立点验和新链状态推进。
+
+检查点批准改用 `version: 2`，`instances` 包含 `old`、`new`、`recovered` 和 `continued`。区间采集命令仍使用 `--old-checkpoint` 和 `--new-checkpoint`，分别传旧主和 `continued` 的回执，得到 v2 区间归档。录入原区间批准格式并复验时，四个检查点均须精确对应归档内的 Unit。恢复后每个 Unit 均须推进规范块或 Bank，同一写者持续使用同一个事务 producer 身份。Go 普通 EVM 提交核对父块，Avalanche 的多块结算用原生 Unit 的首块连接前一提交。Solana 的直系 finalized Bank 可通过 `ONLINE_BASELINE_COMMIT` 推进，要求父 Bank 和代际相符。`writer_journal_verified` 证明本次接管窗口内截至 `continued` 的顺序与持续写入；独立故障域仍由现场证据核对。
+
 ### 解析接管状态复验
 
 在同一采样进程中固定旧、新 Parser 的直连端点和各自的采样政策，使用共同的独立 RPC。两份政策的链、确认层级、assignment、池范围、适配器和采样计划应一致。接管政策包含 `version: 1`、`scope`、`event_id`、两份政策的 `old_policy_sha256` 和 `new_policy_sha256`，以及 `max_takeover_ms`。
