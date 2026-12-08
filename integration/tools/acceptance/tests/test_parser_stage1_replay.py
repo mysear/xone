@@ -77,6 +77,8 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         record = dict(
             run=run, chain_key=replay.SOLANA, status='PASSED', report_sha256=REPORT, capture_manifest_sha256=PIN,
             independent_capture_manifest_sha256=PIN, journal_publications_verified=True, journal_sha256=JOURNAL,
+            owner_journal_transport='kafka', owner_kafka_publications_verified=True,
+            owner_kafka_topic_sha256=JOURNAL, owner_transport_approval_sha256=APPROVAL,
             rpc_witness_mode='retained', retained_rpc_responses_bound=True, snapshot_refs=[first, last],
             recorded_capture_owner_binding='PINNED_CAPTURE_METADATA_MATCHES',
             recorded_capture_owner_build=dict(
@@ -146,15 +148,30 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         rejected = [entry for row in result['qualifying_runs']['solana'] for entry in row['rejected_runs']]
         self.assertEqual(rejected, [dict(run=pair_run, reason='SOLANA_CAPTURE_CANDIDATE_UNBOUND')])
 
-    def test_legacy_handoff_still_needs_raw_journal_digest(self):
+    def test_strict_handoff_requires_the_committed_route_and_raw_journal_digest(self):
         handoff = self.supplemental[0]
         handoff['publication_observation'] = 'live_baseline'
-        self.assertTrue(self.report()['checks']['solana_scope_handoff'])
+        self.assertFalse(self.report()['checks']['solana_scope_handoff'])
+        handoff['publication_observation'] = 'committed_scope_handoff'
         handoff['journal_sha256'] = None
         result = self.report()
         self.assertFalse(result['checks']['solana_scope_handoff'])
         self.assertEqual(result['qualifying_runs']['solana_handoffs']['rejected_runs'],
                          [dict(run='handoff', reason='SOLANA_COMMITTED_JOURNAL_UNVERIFIED')])
+
+    def test_local_owner_cursor_and_unpinned_topic_cannot_promote_a_verified_archive(self):
+        run = self.gate['solana_handoff_runs'][0]['matching_pair_runs'][0]
+        pair = next(window for window in self.windows if window['run'] == run)
+        positives = {key: pair[key] for key in ('owner_journal_transport', 'owner_kafka_topic_sha256',
+                                                'owner_transport_approval_sha256', 'owner_kafka_publications_verified')}
+        for key, value in (('owner_journal_transport', 'http-development'), ('owner_kafka_topic_sha256', None),
+                           ('owner_transport_approval_sha256', '0' * 64), ('owner_kafka_publications_verified', False)):
+            with self.subTest(key=key):
+                pair.update(positives, **{key: value})
+                result = self.report()
+                self.assertFalse(result['checks']['solana_bank_pairs'])
+                rejected = [entry for row in result['qualifying_runs']['solana'] for entry in row['rejected_runs']]
+                self.assertEqual(rejected, [dict(run=run, reason='SOLANA_KAFKA_OWNER_PUBLICATIONS_UNPROVEN')])
 
     def test_retained_fault_and_bare_bsc_signature_cannot_qualify(self):
         self.supplemental[1]['evidence_scope'] = 'OFFLINE_PARLIA_OWNER_FINALITY'

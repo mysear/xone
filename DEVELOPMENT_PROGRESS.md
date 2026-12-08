@@ -652,6 +652,18 @@ Go Parser 将最终原生正文复查选中的端点指纹和原始 RPC result �
 
 离线负控拒绝错误回执摘要、同高度的错误写者引用、重钉但无效的交易根，以及重钉但非规范的 JournalUnit。Go EVM、reducer 全套和五项服务定向回归通过。Python 解析与入口回归共 250 项通过，14 项可选测试跳过。共享契约、生成类型和服务边界通过。首批主网解析覆盖仍为 13/16，现场封版仍需生产候选的 Solana 三组、Base 固定窗口、独立故障域及八链同窗 SLO。
 
+### 解析阶段集中验收第六十四轮（2026-12-09）
+
+新增 EVM 正文来源 v2 现场复验。HTTPS 采集器保留原始私有回执以及该连接的证书、地址、端口和精确请求。复验将主来源和备用来源的三次回执、真实事务提交及尾端观测时间绑定到同一已批准 Linux Go Parser 进程和监听 socket。既有 v1 留存格式继续用于正文和提交核验。 [统一复验入口](integration/README.md#解析阶段统一验收)
+
+Solana parser-only 采集新增独立摘要固定的 PostgreSQL、TLS Kafka 及 owner mTLS 配置。严格回放要求实际 owner 的已提交 Bank 对或范围交接，来源切换另将原生 Kafka 尾端的 topic 摘要与采集配置核对。回放在核对留存配置和批准摘要后用无凭据临时配置重算 Bank。本地 `http-development` 归档保留普通复验用途。 [Solana 采集配置](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
+
+本地 Linux/amd64 正常 Go Parser 在真实 PostgreSQL、Kafka 上重放固定 Polygon 归档。主来源提交 `98088499`，备用来源连续提交 `98088500–98088501`，三个提交的 Kafka next offset 为 7、11、15。三份正文回执绑定到同一 `/proc` 进程与监听 socket。停掉正常采集进程后，完整 v2 离线复验确认 `recorded_owner_build_verified=true`。本次使用受控 Linux 构建和独立回环监听器。 [正常进程联验](integration/artifacts/local/parser-round64/linux-body-listener-verified/report.json) [v2 离线复验](integration/artifacts/local/parser-round64/linux-body-listener-verified/controlled-stage1-v2-result.json)
+
+Python 验收回归 305 项通过，14 项可选测试跳过。Rust 可执行程序的 `--check-config` 核对真实 TLS 文件的 PostgreSQL/Kafka owner 配置及无凭据审计配置。共享契约和服务边界检查通过。主网解析覆盖仍为 13/16。Solana 三组需要获批主网同节点和独立见证，现场独立故障域与八链同窗 SLO 继续按阶段退出条件验收。
+
+对 Base 固定 `48157126` 的 MessagePasser 账户和 `48157130` 的池首个存储槽试取 EIP-1186 原始证明。四个公开入口的八次请求均未得到证明，记录显示服务拒绝、鉴权需求或历史窗口限制。固定窗口继续依赖能读取对应状态根的获批归档节点。 [原始响应](integration/artifacts/local/parser-round64)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

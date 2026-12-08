@@ -627,6 +627,10 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
         outcome.update(journal_publications_verified=observation.get('journal_publications_verified') is True,
                        publication_observation=observation.get('publication_observation'),
                        journal_sha256=capture.get(publication_pin),
+                       owner_journal_transport=observation.get('owner_journal_transport'),
+                       owner_kafka_topic_sha256=observation.get('owner_kafka_topic_sha256'),
+                       owner_transport_approval_sha256=observation.get('owner_transport_approval_sha256'),
+                       owner_kafka_publications_verified=observation.get('owner_kafka_publications_verified') is True,
                        snapshot_refs=[row['snapshot_ref'] for row in capture['published_banks']])
         if 'owner_build' in capture:
             outcome['recorded_capture_owner_build'] = capture['owner_build']
@@ -907,7 +911,8 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         reason = str(error)
         evm_body_transition = dict(verdict='INVALID_ARTIFACT',
-                                   error=reason if reason.startswith('STAGE1_EVM_BODY_SOURCE_') else
+                                   error=reason if reason.startswith(('STAGE1_EVM_BODY_SOURCE_',
+                                                                      'FIELD_EVM_BODY_SOURCE_', 'FIELD_RELEASE_')) else
                                    'STAGE1_EVM_BODY_SOURCE_REJECTED')
     checks = {
         'candidate_executables': candidate_result.get('status', 'NOT_EVALUATED'),

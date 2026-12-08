@@ -72,11 +72,15 @@ def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
             or build.get('rust_parser_sha256') != manifest['artifacts']['rust-parser']['sha256']
             or build.get('rust_source_evidence_sha256') != artifacts['rust-source-evidence']):
         return None, 'SOLANA_CAPTURE_CANDIDATE_UNBOUND'
-    # A directly observed handoff is also supported when its original raw journal
-    # records have been independently checked against both native Banks.
-    methods = {'committed_scope_handoff', 'live_baseline'} if handoff else {'committed_native_bank_pair'}
+    # A local Yellowstone store also supplies a synthetic cursor. Strict replay
+    # qualifies independently pinned normal PostgreSQL/Kafka owner captures.
+    if (window.get('owner_journal_transport') != 'kafka' or window.get('owner_kafka_publications_verified') is not True
+            or any(not is_hex(window.get(key)) or window[key] == '0' * 64
+                   for key in ('owner_kafka_topic_sha256', 'owner_transport_approval_sha256'))):
+        return None, 'SOLANA_KAFKA_OWNER_PUBLICATIONS_UNPROVEN'
+    method = 'committed_scope_handoff' if handoff else 'committed_native_bank_pair'
     if (window.get('journal_publications_verified') is not True or not is_hex(window.get('journal_sha256'))
-            or window.get('publication_observation') not in methods):
+            or window.get('publication_observation') != method):
         return None, 'SOLANA_COMMITTED_JOURNAL_UNVERIFIED'
     mode = window.get('rpc_witness_mode')
     if mode != 'fresh' and (mode != 'retained' or window.get('retained_rpc_responses_bound') is not True):
@@ -107,6 +111,8 @@ def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
             return None, 'SOLANA_JOURNAL_REFERENCES_UNBOUND'
     return dict(run=window['run'], snapshot_refs=refs, scope_hash=scopes[-1],
                 rpc_witness_mode=mode, journal_sha256=window['journal_sha256'],
+                owner_kafka_topic_sha256=window['owner_kafka_topic_sha256'],
+                owner_transport_approval_sha256=window['owner_transport_approval_sha256'],
                 publication_observation=window['publication_observation'],
                 scope_approval_sha256=window[f'expected_{approval_kind}_sha256'],
                 report_sha256=window['report_sha256'], capture_manifest_sha256=window['capture_manifest_sha256']), None

@@ -89,6 +89,99 @@ class MainnetWitnessIndependenceTests(unittest.TestCase):
                 audit.assert_not_called()
 
 
+class OwnerTransportTests(unittest.TestCase):
+    chain = 'solana:mainnet-beta'
+    topic = 'canonical.solana.field.v1'
+
+    def plan(self):
+        def tls(role):
+            return dict(ca_file='ca.pem', cert_file=f'{role}.pem', key_file=f'{role}.key')
+
+        return dict(version=1, scope=bank.OWNER_TRANSPORT_SCOPE, chain_key=self.chain, owner_assignment_version=7,
+                    approved_topic=self.topic, api_tls=tls('server'), client_tls=tls('client'),
+                    journal=dict(transport='kafka', kafka=dict(brokers=['broker.test:9093'], topics={self.chain: self.topic},
+                                 replica_id='observer', chunk_bytes=1024, transaction_timeout_ms=1000, max_tail_records=20,
+                                 security_protocol='SSL', allow_plaintext_development=False,
+                                 tls_ca_file='ca.pem', tls_cert_file='broker.pem', tls_key_file='broker.key')),
+                    control=dict(backend='postgres', dsn_file='db.dsn', instance_id='observer', lease_ttl_ms=12000,
+                                 renewal_ms=2000, min_commit_remaining_ms=1000, allow_plaintext_development=False))
+
+    def test_real_owner_config_relative_paths_and_secret_free_offline_projection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            output = root / 'capture'
+            output.mkdir()
+            plan = self.plan()
+            raw = json.dumps(plan).encode()
+            (output / 'owner-transport.json').write_bytes(raw)
+            transport = bank.resolved_owner_transport(bank.read_owner_transport(raw, self.chain), root)
+            (root / 'catalog.json').write_text(json.dumps(dict(version=1, chain_key=self.chain,
+                genesis_hash=bank.GENESIS, pools=[{'id': 'pool'}])))
+            source = root / 'source.json'
+            source.write_text(json.dumps(dict(endpoint='https://source.test', source_id='primary',
+                                              catalog_file='catalog.json', manifest_directory='.')))
+            config, _, _, _ = bank.capture_owner_config(source, output, port=9001, owner_transport=transport,
+                                                        publication_witness='https://independent.test')
+            actual = json.loads(config.read_bytes())
+            self.assertEqual(actual['control']['dsn_file'], str(root / 'db.dsn'))
+            self.assertEqual(actual['api']['tls']['key_file'], str(root / 'server.key'))
+            self.assertEqual(actual['chains'][0]['assignment_version'], 7)
+            self.assertEqual(actual['journal']['kafka']['tls_key_file'], str(root / 'broker.key'))
+            self.assertEqual(transport['client_tls']['key_file'], str(root / 'client.key'))
+            self.assertFalse((root / 'db.dsn').exists())
+
+            metadata = dict(version=1, approval_parent=str(root), approval_sha256=bank.digest(raw),
+                            topic_sha256=bank.digest(self.topic.encode()))
+            capture = dict(chain=self.chain, owner_transport=metadata)
+            approved = bank.pinned_owner_transport(output, capture, actual, bank.parser_capture_build_inputs(config))
+            self.assertEqual(approved, metadata)
+            with bank.offline_native_config(config, actual, self.chain, approved) as projected:
+                saved = json.loads(projected.read_bytes())
+                self.assertEqual(saved['control']['backend'], 'disabled')
+                self.assertEqual(saved['journal']['transport'], 'http-development')
+                self.assertNotIn('tls', saved['api'])
+                self.assertEqual(saved['chains'], actual['chains'])
+                self.assertEqual(saved['yellowstone'][self.chain]['catalog_file'], str(output / 'catalog.json'))
+            self.assertFalse(projected.exists())
+
+            wrong = copy.deepcopy(actual)
+            wrong['journal']['kafka']['topics'][self.chain] = 'elsewhere'
+            with self.assertRaisesRegex(VerificationError, 'native-capture-owner-transport-config-binding'):
+                bank.pinned_owner_transport(output, capture, wrong, {})
+            (output / 'owner-transport.json').write_bytes(raw + b'\n')
+            with self.assertRaisesRegex(VerificationError, 'native-capture-owner-transport-pin'):
+                bank.pinned_owner_transport(output, capture, actual, {})
+
+    def test_development_profile_and_missing_private_route_cannot_qualify(self):
+        for case in ('journal', 'control', 'topic'):
+            plan = self.plan()
+            if case == 'journal':
+                plan['journal']['kafka']['security_protocol'] = 'PLAINTEXT'
+            elif case == 'control':
+                plan['control']['allow_plaintext_development'] = True
+            else:
+                plan['approved_topic'] = 'local-owner/solana:mainnet-beta'
+            with self.subTest(case=case), self.assertRaises(VerificationError):
+                bank.read_owner_transport(json.dumps(plan).encode())
+
+        secure = object()
+        owner = dict(chains=[dict(key=self.chain)], api=dict(listen='127.0.0.1:9001', auth_token='test-token'))
+
+        def capture(_parser, _config, _archives, _log, _timeout, observe, _observations, **options):
+            self.assertIs(options['tls_context'], secure)
+            observe(bank.time.monotonic() + 1)
+
+        with (patch.object(bank, 'read_bounded_json', return_value=owner),
+              patch.object(bank, 'capture_sealed_archive', side_effect=capture),
+              patch.object(bank, 'read_committed_native_bank_pair', return_value=bank.NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE) as pair,
+              patch('r01_public_catalog_solana_process.read_http') as legacy):
+            with self.assertRaisesRegex(VerificationError, 'native-capture-owner-kafka-publication-route'):
+                bank.capture_parser_banks(None, None, None, None, 5, tls_context=secure)
+            self.assertEqual(pair.call_args.args[:3], ('https://127.0.0.1:9001', 'test-token', self.chain))
+            self.assertIs(pair.call_args.kwargs['tls_context'], secure)
+            legacy.assert_not_called()
+
+
 class ParserCaptureBuildTests(unittest.TestCase):
     @staticmethod
     def executable(path):

@@ -5,6 +5,7 @@ from pathlib import Path
 from launch_quote_windows import run_case
 from parser_build_manifest import verify_build_artifact
 from parser_field_evidence import digest, fields, matches, require, uint
+from parser_field_evm_body_runtime import BODY_RUNTIME_ROLES, approved_runtime_policy, read_body_wire_input, verify_body_runtime
 from parser_field_journal import ANCHOR_FIELDS, INTERVAL_FIELDS, MAX_OFFSET, UNIT_FIELDS
 from parser_field_router import approved_input, snapshot_key
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
@@ -12,7 +13,7 @@ from parser_field_writer import CHECKPOINT_FIELDS
 
 
 SCOPE = 'STAGE1_EVM_BODY_SOURCE_TRANSITION'
-TIP_ROLES = ('primary', 'backup_first', 'backup_continued')
+TIP_ROLES = BODY_RUNTIME_ROLES
 APPROVAL_FIELDS = {'version', 'scope', 'manifest_sha256', 'targets_sha256', 'chain_key',
                    'sources', 'checkpoints', 'interval'}
 REPORT_FIELDS = {'version', 'scope', 'reference', 'unit_sha256', 'unit_kind', 'source'}
@@ -22,7 +23,9 @@ FENCE = ('schema_version', 'owner_service', 'owner_assignment_version', 'canonic
 
 
 def validate_approval(approval, manifest_sha256, targets_sha256, targets):
-    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1) and approval['scope'] == SCOPE
+    version = approval.get('version') if isinstance(approval, dict) else None
+    required = APPROVAL_FIELDS | {'runtime'} if version == 2 else APPROVAL_FIELDS
+    require(fields(approval, required) and uint(version, 1, 2) and approval['scope'] == SCOPE
             and approval['manifest_sha256'] == manifest_sha256 and approval['targets_sha256'] == targets_sha256
             and matches(r'evm:[1-9][0-9]*', approval['chain_key']) and approval['chain_key'] in targets
             and fields(approval['sources'], {'primary', 'backup'})
@@ -33,6 +36,8 @@ def validate_approval(approval, manifest_sha256, targets_sha256, targets):
                 and source['provider_sha256'] != '0' * 64 for source in sources.values())
             and all(sources['primary'][key] != sources['backup'][key] for key in ('operator', 'provider_sha256')),
             'STAGE1_EVM_BODY_SOURCE_ENDPOINT_APPROVAL')
+    if version == 2:
+        approved_runtime_policy(approval['runtime'])
 
 
 def observation_time(times):
@@ -124,12 +129,16 @@ def verify_stage1_evm_body_sources(approval_path, pin, *, candidate, manifest_sh
     approval_path = Path(approval_path)
     approval = pinned_json(approval_path, pin, MAX_POLICY_BYTES)
     validate_approval(approval, manifest_sha256, targets_sha256, targets)
+    with_runtime = approval['version'] == 2
+    result['version'] = approval['version']
     verify_build_artifact(candidate, 'go-source-evidence', auditor)
     output.mkdir(mode=0o700)
     tips = {}
+    wires = {}
     for role in TIP_ROLES:
         entry = approval['checkpoints'][role]
-        require(fields(entry, {'checkpoint', 'receipt', 'unit'}), 'STAGE1_EVM_BODY_SOURCE_INPUT')
+        expected = {'checkpoint', 'receipt', 'unit', 'wire'} if with_runtime else {'checkpoint', 'receipt', 'unit'}
+        require(fields(entry, expected), 'STAGE1_EVM_BODY_SOURCE_INPUT')
         checkpoint_path, checkpoint_pin = approved_input(approval_path.parent, entry['checkpoint'])
         receipt_path, receipt_pin = approved_input(approval_path.parent, entry['receipt'])
         unit_path, unit_pin = approved_input(approval_path.parent, entry['unit'])
@@ -145,10 +154,16 @@ def verify_stage1_evm_body_sources(approval_path, pin, *, candidate, manifest_sh
         provider = approval['sources']['primary' if role == 'primary' else 'backup']['provider_sha256']
         tips[role] = dict(anchored_tip(checkpoint, report, approval['chain_key'], unit_pin, provider),
                           checkpoint_sha256=checkpoint_pin, receipt_sha256=receipt_pin, verifier_sha256=report_pin)
+        if with_runtime:
+            wires[role] = read_body_wire_input(approval_path.parent, entry['wire'], tips[role], receipt_path,
+                                               approval['chain_key'])
     interval_path, interval_pin = approved_input(approval_path.parent, approval['interval'])
     interval = pinned_json(interval_path, interval_pin, MAX_POLICY_BYTES)
     verify_transition(tips, interval)
+    if with_runtime:
+        result['recorded_owner_runtime'] = verify_body_runtime(approval_path.parent, approval['runtime'], wires,
+                                                               candidate, manifest_sha256)
     verify_build_artifact(candidate, 'go-source-evidence', auditor)
     return dict(result, verdict='PASS', verifier_manifest_sha256=manifest_sha256, targets_sha256=targets_sha256,
-                recorded_owner_build_verified=False, chain_key=approval['chain_key'], checkpoints=tips,
+                recorded_owner_build_verified=with_runtime, chain_key=approval['chain_key'], checkpoints=tips,
                 interval_sha256=interval_pin)

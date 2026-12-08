@@ -908,6 +908,34 @@ The independent finalized RPC must be separate from every configured source.
 Older captures without per-Bank source pins can still replay primary-source
 publications.
 
+Strict launch replay requires a normal PostgreSQL/Kafka owner. The default
+`http-development` capture can still be collected and replayed as local owner
+evidence. Its `local-owner/` cursor does not prove Kafka publication.
+
+For a candidate capture, supply the independently pinned build manifest and
+`--owner-transport-config /path/to/owner-transport.json --owner-transport-config-sha256 SHA`.
+The profile uses `version: 1`, `scope: SOLANA_PARSER_KAFKA_CAPTURE_TRANSPORT`,
+`chain_key`, `owner_assignment_version`, `approved_topic`, `journal`, `control`,
+`api_tls`, and `client_tls`. Set `journal.transport` to `kafka` and provide the
+normal `journal.kafka` fields with SSL, one topic map entry matching the
+approved chain and topic, and an approved writer identity. Use the normal
+PostgreSQL `control` fields with `allow_plaintext_development: false` and the
+registry's approved assignment version. Both TLS objects use `ca_file`,
+`cert_file`, and `key_file`. The capture client's trust must validate the
+server certificate for `127.0.0.1`, and the server CA must accept the client
+certificate. Resolve relative credential file paths from the approved profile's
+directory. Keep PostgreSQL and TLS secrets in those separate files.
+
+Use an approved isolated journal topic and registry lease for capture. This
+command starts the normal Parser and publishes through its normal owner path.
+The collector reads the committed pair or handoff over mTLS and retains the
+profile and original config digest. Offline replay verifies both inputs before
+constructing an auditor-only config without Kafka, PostgreSQL, or HTTPS
+credentials. The resulting transport evidence is limited to normal owner
+publications under the approved topic. For independent Kafka topic ID and
+physical offsets, retain the separate native checkpoints described in the
+[integration guide](../../integration/README.md#首批链区块解析窗口).
+
 New Parser-only captures pin the raw genesis and block response digests for
 both Banks in `capture.json`. Supply its independently approved SHA-256 when
 using retained responses for the strict launch check. Older captures can still

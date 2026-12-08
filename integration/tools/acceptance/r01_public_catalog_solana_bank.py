@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 import struct
@@ -1572,7 +1573,62 @@ def attach_quote_replays(result, binary, config, requests, *, native_route=False
             result['native_single_pool'] = replay_archived_native_quotes(result)
 
 
-def capture_owner_config(source_file, directory, port=0, *, publication_witness=None):
+OWNER_TRANSPORT_SCOPE = 'SOLANA_PARSER_KAFKA_CAPTURE_TRANSPORT'
+OWNER_TRANSPORT_MAX_BYTES = 64 << 10
+OWNER_TRANSPORT_FIELDS = {'version', 'scope', 'chain_key', 'owner_assignment_version', 'approved_topic',
+                          'journal', 'control', 'api_tls', 'client_tls'}
+OWNER_CONTROL_FIELDS = {'backend', 'dsn_file', 'instance_id', 'lease_ttl_ms', 'renewal_ms',
+                        'min_commit_remaining_ms', 'allow_plaintext_development'}
+OWNER_KAFKA_FIELDS = {'brokers', 'topics', 'replica_id', 'chunk_bytes', 'transaction_timeout_ms', 'max_tail_records',
+                      'security_protocol', 'allow_plaintext_development', 'tls_ca_file', 'tls_cert_file', 'tls_key_file'}
+OWNER_TLS_FIELDS = {'ca_file', 'cert_file', 'key_file'}
+
+
+def read_owner_transport(raw, chain=None):
+    try:
+        document = json.loads(raw, object_pairs_hook=unique_object)
+    except (UnicodeError, ValueError) as error:
+        raise VerificationError('native-capture-owner-transport-json') from error
+    require(isinstance(document, dict) and set(document) == OWNER_TRANSPORT_FIELDS and type(document['version']) is int
+            and document['version'] == 1 and document['scope'] == OWNER_TRANSPORT_SCOPE
+            and isinstance(document['chain_key'], str) and document['chain_key'].startswith('solana:')
+            and (chain is None or document['chain_key'] == chain) and type(document['owner_assignment_version']) is int
+            and 0 < document['owner_assignment_version'] < 1 << 63, 'native-capture-owner-transport')
+    topic = document['approved_topic']
+    require(isinstance(topic, str) and re.fullmatch(r'[A-Za-z0-9._-]{1,249}', topic)
+            and topic not in ('.', '..'), 'native-capture-owner-topic')
+    journal, control = document['journal'], document['control']
+    require(isinstance(journal, dict) and set(journal) == {'transport', 'kafka'} and journal['transport'] == 'kafka'
+            and isinstance(control, dict) and set(control) == OWNER_CONTROL_FIELDS and control['backend'] == 'postgres'
+            and control['allow_plaintext_development'] is False, 'native-capture-owner-transport')
+    kafka = journal['kafka']
+    require(isinstance(kafka, dict) and set(kafka) == OWNER_KAFKA_FIELDS and kafka['topics'] == {document['chain_key']: topic}
+            and kafka['security_protocol'] == 'SSL' and kafka['allow_plaintext_development'] is False,
+            'native-capture-owner-kafka')
+    require(all(isinstance(document[key], dict) and set(document[key]) == OWNER_TLS_FIELDS
+                for key in ('api_tls', 'client_tls')), 'native-capture-owner-tls')
+    return document
+
+
+def resolved_owner_transport(document, root):
+    # Resolve relative references lexically so replay can check the binding
+    # with the original public directory name and without opening credentials.
+    def file_path(value):
+        require(isinstance(value, str) and value == value.strip() and value and '\0' not in value
+                and len(value) <= 4096, 'native-capture-owner-secret-path')
+        return os.path.abspath(root / value)
+
+    transport = copy.deepcopy(document)
+    for key in ('api_tls', 'client_tls'):
+        transport[key] = {name: file_path(value) for name, value in transport[key].items()}
+    transport['control']['dsn_file'] = file_path(transport['control']['dsn_file'])
+    for name in ('tls_ca_file', 'tls_cert_file', 'tls_key_file'):
+        kafka = transport['journal']['kafka']
+        kafka[name] = file_path(kafka[name])
+    return transport
+
+
+def capture_owner_config(source_file, directory, port=0, *, publication_witness=None, owner_transport=None):
     from configuration import config_for, save_config
 
     source_file = source_file.resolve(strict=True)
@@ -1612,6 +1668,12 @@ def capture_owner_config(source_file, directory, port=0, *, publication_witness=
                          'genesis_hash': catalog['genesis_hash'], 'rpc_urls': [], 'pools': catalog['pools'],
                          'confirmation_tag': 'finalized', 'auto_reorg_window': 128}]
     config['yellowstone'] = {chain: source}
+    if owner_transport is not None:
+        require(owner_transport['chain_key'] == chain, 'native-capture-owner-transport-chain')
+        config['chains'][0]['assignment_version'] = owner_transport['owner_assignment_version']
+        config['journal'].update(owner_transport['journal'])
+        config['control'] = owner_transport['control']
+        config['api']['tls'] = owner_transport['api_tls']
     archives = directory / 'state' / 'yellowstone' / (chain.replace(':', '-') + '.archives')
     return save_config(directory, config), archives, source, catalog
 
@@ -1659,37 +1721,37 @@ MAX_PUBLICATION_PAIR_BYTES = 2 * MAX_OWNER_REPORT_BYTES + (64 << 10)
 MAX_PARSER_CAPTURE_EVIDENCE_BYTES = 512 << 20
 
 
-def read_retained_bank(owner_url, token, chain, segment_id, checksum, slot, blockhash, timeout):
+def read_retained_bank(owner_url, token, chain, segment_id, checksum, slot, blockhash, timeout, **transport):
     parts = (chain, 'history-native-bank', segment_id, checksum, slot, blockhash)
-    return read_retained_report(owner_url, token, parts, timeout, MAX_OWNER_REPORT_BYTES)
+    return read_retained_report(owner_url, token, parts, timeout, MAX_OWNER_REPORT_BYTES, **transport)
 
 
-def read_retained_bank_pair(owner_url, token, chain, segment_id, checksum, pins, timeout):
+def read_retained_bank_pair(owner_url, token, chain, segment_id, checksum, pins, timeout, **transport):
     (first_slot, first_hash), (second_slot, second_hash) = pins
     parts = (chain, 'history-native-bank-pair', segment_id, checksum, first_slot, first_hash, second_slot, second_hash)
     return read_retained_report(owner_url, token, parts, timeout, 2 * MAX_OWNER_REPORT_BYTES + 3,
-                                missing_route=True)
+                                missing_route=True, **transport)
 
 
-def read_retained_bank_pair_across_segments(owner_url, token, chain, first, second, timeout):
+def read_retained_bank_pair_across_segments(owner_url, token, chain, first, second, timeout, **transport):
     parts = (chain, 'history-native-bank-pair', *first, *second)
-    return read_retained_report(owner_url, token, parts, timeout, 2 * MAX_OWNER_REPORT_BYTES + 3)
+    return read_retained_report(owner_url, token, parts, timeout, 2 * MAX_OWNER_REPORT_BYTES + 3, **transport)
 
 
-def read_committed_scope_handoff(owner_url, token, chain, after, timeout):
+def read_committed_scope_handoff(owner_url, token, chain, after, timeout, **transport):
     return read_retained_report(owner_url, token, (chain, 'scope-handoff'), timeout, MAX_OWNER_REPORT_BYTES,
                                 query={'after': after}, missing_route=True,
-                                missing_route_result=SCOPE_HANDOFF_ROUTE_UNAVAILABLE)
+                                missing_route_result=SCOPE_HANDOFF_ROUTE_UNAVAILABLE, **transport)
 
 
-def read_committed_native_bank_pair(owner_url, token, chain, timeout):
+def read_committed_native_bank_pair(owner_url, token, chain, timeout, **transport):
     return read_retained_report(owner_url, token, (chain, 'native-bank-pair'), timeout,
                                 MAX_PUBLICATION_PAIR_BYTES, missing_route=True,
-                                missing_route_result=NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE)
+                                missing_route_result=NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE, **transport)
 
 
 def read_retained_report(owner_url, token, parts, timeout, limit, *, query=None, missing_route=False,
-                         missing_route_result=None):
+                         missing_route_result=None, tls_context=None):
     from joint_quote_window import NoRedirect
 
     suffix = '/'.join(urllib.parse.quote(str(value), safe='') for value in parts)
@@ -1698,7 +1760,11 @@ def read_retained_report(owner_url, token, parts, timeout, limit, *, query=None,
     request = urllib.request.Request(
         f'{owner_url}/internal/chains/{suffix}',
         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    handlers = [urllib.request.ProxyHandler({}), NoRedirect()]
+    if tls_context is not None:
+        require(owner_url.startswith('https://127.0.0.1:'), 'native-capture-owner-https')
+        handlers.append(urllib.request.HTTPSHandler(context=tls_context))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(request, timeout=timeout) as response:
             raw = response.read(limit + 1)
@@ -1899,10 +1965,11 @@ def published_scope_handoff(parent, child):
 
 
 def capture_sealed_archive(parser, config, archives, log, timeout, observe=None, observations=None, *,
-                           scope_handoff=False, allow_generation_advance=False):
+                           scope_handoff=False, allow_generation_advance=False, tls_context=None):
     owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
     token = owner['api']['auth_token']
-    owner_url = 'http://' + owner['api']['listen']
+    owner_url = ('https://' if tls_context is not None else 'http://') + owner['api']['listen']
+    transport = {} if tls_context is None else {'tls_context': tls_context}
     deadline = time.monotonic() + timeout
     missing = set()
     missing_pairs = set()
@@ -1913,13 +1980,15 @@ def capture_sealed_archive(parser, config, archives, log, timeout, observe=None,
         return min(remaining, 32)
 
     def read(chain, segment_id, checksum, slot, blockhash):
-        return read_retained_bank(owner_url, token, chain, segment_id, checksum, slot, blockhash, read_timeout())
+        return read_retained_bank(owner_url, token, chain, segment_id, checksum, slot, blockhash,
+                                  read_timeout(), **transport)
 
     def read_pair(chain, segment_id, checksum, pins):
-        return read_retained_bank_pair(owner_url, token, chain, segment_id, checksum, pins, read_timeout())
+        return read_retained_bank_pair(owner_url, token, chain, segment_id, checksum, pins, read_timeout(), **transport)
 
     def read_pair_across(chain, first, second):
-        return read_retained_bank_pair_across_segments(owner_url, token, chain, first, second, read_timeout())
+        return read_retained_bank_pair_across_segments(owner_url, token, chain, first, second,
+                                                  read_timeout(), **transport)
 
     with capture_process(parser, config, log) as child:
         while True:
@@ -2112,13 +2181,15 @@ def committed_native_bank_pair_for_scope(receipt, chain, cursor, approved):
     return sequence, [dict(row, observation_method='committed_native_bank_pair') for row in observations], records
 
 
-def capture_parser_banks(parser, config, archives, log, timeout, *, expected_scope=None, expected_handoff=None):
+def capture_parser_banks(parser, config, archives, log, timeout, *, expected_scope=None, expected_handoff=None,
+                         tls_context=None):
     from r01_public_catalog_solana_process import read_http
 
     owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
     chain = owner['chains'][0]['key']
     api = owner['api']
-    owner_url = 'http://' + api['listen']
+    owner_url = ('https://' if tls_context is not None else 'http://') + api['listen']
+    transport = {} if tls_context is None else {'tls_context': tls_context}
     baseline = f'{owner_url}/internal/chains/{chain}/baseline'
     observations = []
     publication_records = []
@@ -2140,8 +2211,10 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
         if remaining <= 0:
             return
         if committed_handoff_supported:
-            receipt = read_committed_scope_handoff(owner_url, api['auth_token'], chain, handoff_cursor, min(remaining, 3))
+            receipt = read_committed_scope_handoff(owner_url, api['auth_token'], chain, handoff_cursor,
+                                                   min(remaining, 3), **transport)
             if receipt is SCOPE_HANDOFF_ROUTE_UNAVAILABLE:
+                require(tls_context is None, 'native-capture-owner-kafka-publication-route')
                 committed_handoff_supported = False
             else:
                 if receipt is not None and receipt is not RETRY_RETAINED_BANK:
@@ -2151,8 +2224,9 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
                     publication_records.extend(records)
                 return
         if native_pair_supported:
-            receipt = read_committed_native_bank_pair(owner_url, api['auth_token'], chain, min(remaining, 3))
+            receipt = read_committed_native_bank_pair(owner_url, api['auth_token'], chain, min(remaining, 3), **transport)
             if receipt is NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE:
+                require(tls_context is None, 'native-capture-owner-kafka-publication-route')
                 native_pair_supported = False
             else:
                 if receipt is not None and receipt is not RETRY_RETAINED_BANK:
@@ -2216,7 +2290,7 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
         observations.append(row)
 
     sealed = capture_sealed_archive(parser, config, archives, log, timeout, observe, observations,
-                                    scope_handoff=expected_handoff is not None, allow_generation_advance=True)
+                                    scope_handoff=expected_handoff is not None, allow_generation_advance=True, **transport)
     return sealed, observations, publication_records
 
 
@@ -2435,6 +2509,51 @@ def parser_capture_build_inputs(config):
     )
 
 
+def pinned_owner_transport(directory, capture, owner, build):
+    metadata = capture.get('owner_transport')
+    if metadata is None:
+        return None
+    require(build is not None and isinstance(metadata, dict)
+            and set(metadata) == {'version', 'approval_sha256', 'approval_parent', 'topic_sha256'}
+            and type(metadata['version']) is int and metadata['version'] == 1
+            and all(is_hex(metadata[key]) and metadata[key] != '0' * 64 for key in ('approval_sha256', 'topic_sha256'))
+            and isinstance(metadata['approval_parent'], str) and len(metadata['approval_parent']) <= 4096
+            and '\0' not in metadata['approval_parent'] and Path(metadata['approval_parent']).is_absolute(),
+            'native-capture-owner-transport-metadata')
+    raw = read_bounded_bytes(directory / 'owner-transport.json', OWNER_TRANSPORT_MAX_BYTES,
+                             'native-capture-owner-transport', no_follow=True)
+    require(digest(raw) == metadata['approval_sha256'], 'native-capture-owner-transport-pin')
+    plan = resolved_owner_transport(read_owner_transport(raw, capture['chain']), Path(metadata['approval_parent']))
+    chains, api, journal = owner['chains'], owner['api'], owner['journal']
+    require(isinstance(chains, list) and len(chains) == 1 and chains[0]['key'] == plan['chain_key']
+            and chains[0]['owner_service'] == 'chain-parser-rust'
+            and chains[0]['assignment_version'] == plan['owner_assignment_version']
+            and all(journal[key] == value for key, value in plan['journal'].items())
+            and owner['control'] == plan['control'] and api['tls'] == plan['api_tls']
+            and re.fullmatch(r'127\.0\.0\.1:[1-9][0-9]{0,4}', api['listen'])
+            and metadata['topic_sha256'] == digest(plan['approved_topic'].encode('ascii')),
+            'native-capture-owner-transport-config-binding')
+    return metadata
+
+
+@contextmanager
+def offline_native_config(config, owner, chain, owner_transport):
+    if owner_transport is None:
+        yield config
+        return
+    from configuration import config_for, save_config
+
+    with tempfile.TemporaryDirectory(prefix='solana-native-audit-') as temporary:
+        root = Path(temporary)
+        local = config_for('chain-parser-rust', root, secrets.token_urlsafe(32), 1)
+        projected = copy.deepcopy(owner)
+        projected['api'] = local['api']
+        projected['journal'].update(transport='http-development', kafka=local['journal']['kafka'])
+        projected['control'] = local['control']
+        projected['yellowstone'][chain]['catalog_file'] = str(config.parent / 'catalog.json')
+        yield save_config(root, projected)
+
+
 def parser_capture_witness_digests(result):
     digests = {}
     for label, bank in (('predecessor', result['consecutive_predecessor']), ('terminal', result)):
@@ -2462,6 +2581,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         require(all(build[key] == value for key, value in build_inputs.items()), 'native-capture-build-input-changed')
     owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config',
                               expected_sha256=build_inputs.get('owner_config_sha256'), no_follow=build is not None)
+    owner_transport = pinned_owner_transport(directory, capture, owner, build)
     stream = owner['yellowstone'][capture['chain']]
     if build is not None:
         require(stream.get('catalog_file') == 'catalog.json', 'native-capture-owner-build-catalog')
@@ -2504,6 +2624,9 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
                  or handoff is None and native_pair)
             and native_pair == ('bank_pair_journal_sha256' in capture),
             'native-capture-publication-observation-method')
+    if owner_transport is not None:
+        require(observation_method == ('committed_scope_handoff' if handoff is not None else 'committed_native_bank_pair'),
+                'native-capture-owner-kafka-publication-route')
     if handoff is not None:
         transition = read_bounded_json(directory / 'handoff-certificate.json', MAX_OWNER_REPORT_BYTES,
                                        'native-capture-handoff-certificate',
@@ -2518,9 +2641,10 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     sources = parser_capture_sources(stream)
     has_source_pins = 'selected_source' in capture
     require(has_source_pins == ('selected_source' in capture['predecessor']), 'native-capture-owner-source-pin')
-    audited_first, audited_second = audit_native_archive_pair(auditor, config, directory, capture['chain'],
-                                                             capture['predecessor'], capture,
-                                                             scope_handoff=handoff is not None)
+    with offline_native_config(config, owner, capture['chain'], owner_transport) as audited_config:
+        audited_first, audited_second = audit_native_archive_pair(auditor, audited_config, directory, capture['chain'],
+                                                                 capture['predecessor'], capture,
+                                                                 scope_handoff=handoff is not None)
 
     def verify(pin, report_file, observation, retained_bank, offline, pool_scope):
         coordinates = captured_bank_pin(pin)
@@ -2635,6 +2759,11 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
                                   predecessor_blockhash=first['block']['hash'])
     if build is not None:
         require(parser_capture_build_inputs(config) == build_inputs, 'native-capture-build-input-changed')
+    result['verification'].update(owner_journal_transport=owner.get('journal', {}).get('transport', 'http-development'),
+                                  owner_kafka_publications_verified=owner_transport is not None)
+    if owner_transport is not None:
+        result['verification'].update(owner_kafka_topic_sha256=owner_transport['topic_sha256'],
+                                      owner_transport_approval_sha256=owner_transport['approval_sha256'])
     result['consecutive_predecessor'] = predecessor
     result['capture'] = capture
     return result
@@ -2642,7 +2771,8 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
 
 def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, directory, timeout, *,
                                 expected_scope=None, expected_handoff=None,
-                                candidate_build_manifest=None, candidate_build_manifest_sha256=None):
+                                candidate_build_manifest=None, candidate_build_manifest_sha256=None,
+                                owner_transport_config=None, owner_transport_config_sha256=None):
     from r01_public_catalog_solana_process import free_port
 
     require(1 <= timeout <= 3600, 'native-capture-timeout-range')
@@ -2650,6 +2780,9 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
             'native-capture-binary')
     require((candidate_build_manifest is None) == (candidate_build_manifest_sha256 is None),
             'native-capture-build-manifest-pair')
+    require((owner_transport_config is None) == (owner_transport_config_sha256 is None)
+            and (owner_transport_config is None or candidate_build_manifest is not None),
+            'native-capture-owner-transport-arguments')
     candidate = None
     owner_build = None
     if candidate_build_manifest is not None:
@@ -2660,9 +2793,29 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
                            rust_parser_sha256=verify_build_artifact(candidate, 'rust-parser', parser),
                            rust_source_evidence_sha256=verify_build_artifact(candidate, 'rust-source-evidence', auditor))
     directory = directory.resolve()
+    owner_transport = None
+    capture_transport = {}
+    owner_options = {}
+    if owner_transport_config is not None:
+        from parser_field_sampler import ParserTLS
+
+        raw_plan = read_bounded_bytes(owner_transport_config, OWNER_TRANSPORT_MAX_BYTES,
+                                     'native-capture-owner-transport', no_follow=True)
+        require(is_hex(owner_transport_config_sha256) and digest(raw_plan) == owner_transport_config_sha256,
+                'native-capture-owner-transport-pin')
+        origin = owner_transport_config.parent.resolve(strict=True)
+        transport = resolved_owner_transport(read_owner_transport(raw_plan), origin)
+        capture_transport['tls_context'] = ParserTLS(**transport['client_tls']).context()
+        owner_options['owner_transport'] = transport
+        owner_transport = dict(version=1, approval_sha256=owner_transport_config_sha256,
+                               approval_parent=str(origin), topic_sha256=digest(transport['approved_topic'].encode('ascii')))
     directory.mkdir(mode=0o700)
     config, archives, source, catalog = capture_owner_config(source_file, directory, free_port(),
-                                                             publication_witness=witness_endpoint)
+                                                             publication_witness=witness_endpoint, **owner_options)
+    if owner_transport is not None:
+        fd = os.open(directory / 'owner-transport.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as transport_file:
+            transport_file.write(raw_plan)
     sources = parser_capture_sources(source)
     if expected_handoff is not None:
         require(isinstance(source.get('catalog_discovery'), dict)
@@ -2677,7 +2830,7 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
     started = time.monotonic()
     (predecessor, bank), observations, records = capture_parser_banks(
         parser, config, archives, directory / 'parser.log', timeout,
-        expected_scope=expected_scope, expected_handoff=expected_handoff)
+        expected_scope=expected_scope, expected_handoff=expected_handoff, **capture_transport)
     if owner_build is not None:
         verify_build_artifact(candidate, 'rust-parser', parser)
         require(parser_capture_build_inputs(config) == build_inputs, 'native-capture-build-input-changed')
@@ -2713,6 +2866,8 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
     if owner_build is not None:
         verify_build_artifact(candidate, 'rust-source-evidence', auditor)
         capture['owner_build'] = owner_build
+    if owner_transport is not None:
+        capture['owner_transport'] = owner_transport
     result = verify_parser_capture(directory, auditor, witness_endpoint, config, capture, expected_scope=expected_scope,
                                    expected_handoff=expected_handoff)
     if owner_build is not None:
@@ -2886,6 +3041,8 @@ def main():
     window.add_argument('--auditor', type=Path, help='offline WAL auditor, required with --parser-only')
     window.add_argument('--candidate-build-manifest', type=Path, help='on-disk candidate build manifest for --parser-only')
     window.add_argument('--candidate-build-manifest-sha256', help='independently pinned SHA-256 of the manifest')
+    window.add_argument('--owner-transport-config', type=Path, help='approved PostgreSQL/Kafka and mTLS capture profile')
+    window.add_argument('--owner-transport-config-sha256', help='independently pinned SHA-256 of the capture profile')
     window.add_argument('--witness-endpoint', required=True)
     window.add_argument('--timeout', type=int, default=180, help='seconds to wait for sealed evidence')
     window_mode = window.add_mutually_exclusive_group()
@@ -2936,6 +3093,9 @@ def main():
         build_pin = (args.candidate_build_manifest, args.candidate_build_manifest_sha256)
         if any(part is not None for part in build_pin) and (None in build_pin or not args.parser_only):
             window.error('the candidate build manifest and its SHA-256 must be supplied together with --parser-only')
+        transport_pin = (args.owner_transport_config, args.owner_transport_config_sha256)
+        if any(part is not None for part in transport_pin) and (None in transport_pin or None in build_pin or not args.parser_only):
+            window.error('the owner transport profile and SHA-256 require a pinned parser-only candidate build')
         if args.parser_only:
             if args.auditor is None or any(replay_args):
                 window.error('--parser-only requires --auditor and disallows Router arguments')
@@ -2943,7 +3103,9 @@ def main():
                                                  args.output, args.timeout, expected_scope=expected_scope,
                                                  expected_handoff=expected_handoff,
                                                  candidate_build_manifest=args.candidate_build_manifest,
-                                                 candidate_build_manifest_sha256=args.candidate_build_manifest_sha256)
+                                                 candidate_build_manifest_sha256=args.candidate_build_manifest_sha256,
+                                                 owner_transport_config=args.owner_transport_config,
+                                                 owner_transport_config_sha256=args.owner_transport_config_sha256)
         else:
             if not all(replay_args):
                 window.error('provide --router-replay, --router-config and --quote-requests or use --parser-only')

@@ -161,6 +161,8 @@ def verify_stage1_solana_sources(approval_path, pin, *, candidate, manifest_sha2
         decoded, decoded_pin = read_object(report_path, 64 << 10)
         checked = anchored_tip(receipt, decoded, unit_pin, window['snapshot_refs'][index],
                                window['banks'][index]['source_lineage'])
+        require(checked['topic_sha256'] == window.get('owner_kafka_topic_sha256'),
+                'STAGE1_SOLANA_SOURCE_ARCHIVE_TOPIC')
         tips[role] = dict(checked, observation_sha256=observation_pin, decoded_sha256=decoded_pin,
                           endpoint_sha256=window['banks'][index]['source_lineage']['endpoint_sha256'])
     verify_transition(tips)
