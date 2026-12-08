@@ -365,6 +365,17 @@ python3.11 -B integration/tools/acceptance/parser_field_release.py sample \
 
 接管复验改用 `takeover`，传入获批的接管政策和 `--old-policy`、`--new-policy`，并重复 `--runtime-receipt` 提供两侧全部回执。工具从原始采样重算结论，并要求每次 Parser HTTP 响应的完整请求区间被对应进程点验覆盖，含旧主恢复后的拒绝响应。命令退出 `0` 表示现场响应与获批候选构建绑定成功。报告保留原始采样或接管结论，实际故障执行、持续运行、写入记录及独立物理故障域仍按现场验收核对。已有采集可沿用原回放入口，新构建绑定需要包含 TLS 对端字段的原始采样。
 
+### 现场接管的已提交检查点
+
+在现场采样窗口内，为两侧各留一份完整 `snapshot_ref`。旧侧在故障确认前取证，新侧在故障确认后且采样结束前取证。观察器用独立只读 PostgreSQL 身份查询实际 holder 和租约水位，用只读 Kafka 身份从批准的 topic 读取 `read_committed` Unit。读取前后均复核有效租约与同一完整提交。观察配置使用 `version` 为 `1`、`postgres_dsn_file`、`timeout_ms` 和 `kafka`。Kafka 配置包含 `brokers`、`topic`、可选 `expected_topic_id`、`security_protocol`、TLS 文件和 `max_payload_bytes`、`max_tail_records`。生产使用 mTLS 及只读 ACL。
+
+```sh
+source-evidence --observe-parser-checkpoint --config /path/to/observer.json \
+  --reference /path/to/snapshot-ref.json --out /path/to/checkpoint.json
+```
+
+输出固定实际 holder 与 topic 名称的摘要、topic ID、完整快照引用、物理 offset、规范 Unit 的摘要和观察时间区间。为 `parser_field_release.py takeover` 加 `--writer-checkpoints APPROVAL SHA256`。批准 JSON 固定 `version`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`topic_id`、`topic_sha256`、观测距离预算 `max_sample_distance_ms` 和检查点观察器的时钟误差 `observer_clock_uncertainty_ms`。`instances` 含 `old`、`new`，分别给出可信映射到已绑定实例的 `holder_sha256`、检查点文件的 `path` 和 `sha256`。相对路径从批准文件所在目录解析。结果单列两次已提交检查点和对应 STATUS 样本。整个接管区间的连续写入、故障实际执行和物理故障域继续各自验收。
+
 ### 解析接管状态复验
 
 在同一采样进程中固定旧、新 Parser 的直连端点和各自的采样政策，使用共同的独立 RPC。两份政策的链、确认层级、assignment、池范围、适配器和采样计划应一致。接管政策包含 `version: 1`、`scope`、`event_id`、两份政策的 `old_policy_sha256` 和 `new_policy_sha256`，以及 `max_takeover_ms`。

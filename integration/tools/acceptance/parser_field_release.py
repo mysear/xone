@@ -158,9 +158,16 @@ def verify_release(args):
     used = {period[key] for periods in bindings.values() for period in periods for key in ('before_sha256', 'after_sha256')}
     require(used == receipts.keys(), 'FIELD_RELEASE_UNREFERENCED_RUNTIME_RECEIPT')
     report['field_release_verified'] = True
-    return dict(version=1, scope='FIELD_PARSER_RELEASE_BINDING', approval_sha256=args.approval_sha256,
-                capture_sha256=args.capture_sha256, manifest_sha256=args.manifest_sha256, source=candidate['source'],
-                field_release_verified=True, instances=bindings, observation=report)
+    result = dict(version=1, scope='FIELD_PARSER_RELEASE_BINDING', approval_sha256=args.approval_sha256,
+                  capture_sha256=args.capture_sha256, manifest_sha256=args.manifest_sha256, source=candidate['source'],
+                  field_release_verified=True, instances=bindings, observation=report)
+    if takeover and getattr(args, 'writer_checkpoints', None) is not None:
+        from parser_field_writer import verify_writer_checkpoints
+
+        plan, pin = args.writer_checkpoints
+        result['writer_checkpoints'] = verify_writer_checkpoints(plan, pin, capture, report, args.manifest_sha256,
+                                                                args.capture_sha256, sides)
+    return result
 
 
 def main():
@@ -168,6 +175,8 @@ def main():
     commands = cli.add_subparsers(dest='mode', required=True)
     sample = commands.add_parser('sample')
     takeover = commands.add_parser('takeover')
+    takeover.add_argument('--writer-checkpoints', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
     for name in ROLES:
         takeover.add_argument(f'--{name}-policy', required=True, type=Path)
     for command in (sample, takeover):
@@ -181,7 +190,8 @@ def main():
     except (OSError, ValueError, RecursionError) as error:
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
-        print(reason if reason.startswith('FIELD_RELEASE_') else 'Field release inputs rejected.', file=sys.stderr)
+        print(reason if reason.startswith(('FIELD_RELEASE_', 'FIELD_WRITER_')) else 'Field release inputs rejected.',
+              file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
     return 0

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -21,6 +22,7 @@ from infrastructure import Infrastructure, port
 from parser_field_evidence import owner_status
 from parser_field_sampler import atomic_json
 from parser_tls_process import origin, parser_config, tls_context, verified_http
+from r01_r04_recovery_process import owner_cursor
 from r01_public_catalog_solana_process import archived_live_bank_inputs, make_configs, read_http
 from r04_solana_head_first_recovery import await_http, running
 from r04_verified_recovery_process import stop
@@ -88,7 +90,8 @@ def start_owner(stack, binary, directory, config, *, ready, client_tls=None):
     owner = dict(process=stack.enter_context(running(str(binary), directory, config)),
                  url=origin(config), token=config['api']['auth_token'], chain=chain,
                  status_path=f"/internal/chains/{chain['key']}/status", client_tls=client_tls,
-                 context=tls_context(client_tls) if client_tls else None, log=directory / 'process.log')
+                 context=tls_context(client_tls) if client_tls else None, log=directory / 'process.log',
+                 control=config['control'], journal=config['journal'])
     owner['status_before'] = await_http(
         owner['process'], lambda: owner_read(owner, owner['status_path']),
         lambda result: owner_ready(owner, result) is ready,
@@ -115,17 +118,25 @@ def rust_reference(bank, chain_key):
 
 @contextmanager
 def go_takeover_fixture(binary, root):
-    with Infrastructure(topics=(TOPIC,)) as infra, ExitStack() as stack:
+    secure = bool(os.environ.get('XONE_WRITER_CHECKPOINT_BIN'))
+    infrastructure = TLSAuthorityFixture(owner_http_tls=True) if secure else Infrastructure(topics=(TOPIC,))
+    with infrastructure as infra, ExitStack() as stack:
         chain = Chain()
         source = stack.enter_context(rpc_endpoint(chain.provider(False)))
         witness = stack.enter_context(rpc_endpoint(chain.provider(True)))
-        configs = {role: go_owner_config(root / role, infra, source, f'field-{role}') for role in ('old', 'new')}
+        configs = {role: go_owner_config(root / role, infra, source, f'field-{role}', secure=secure)
+                   for role in ('old', 'new')}
+        client_tls = None
+        if secure:
+            for config in configs.values():
+                config['api']['tls'] = infra.http_tls_fields('go')
+            client_tls = infra.http_tls_fields('router')
 
         def advance():
             chain.head = 102
             return go_reference(chain)
 
-        yield advance, witness, start_owners(stack, binary, root, configs)
+        yield advance, witness, start_owners(stack, binary, root, configs, client_tls)
 
 
 def rust_owner_config(directory, infra, source, instance, bank, identity):
@@ -217,6 +228,19 @@ def parser_tls_arguments(owners):
             for arg in (f'--{role}-parser-tls-{field.replace("_", "-")}', owner['client_tls'][field])]
 
 
+def checkpoint_config(owner):
+    journal, control = owner['journal'], owner['control']
+    kafka = journal['kafka']
+    transport = kafka['security_protocol']
+    options = dict(brokers=kafka['brokers'], topic=kafka['topics'][owner['chain']['key']], security_protocol=transport,
+                   max_payload_bytes=journal['max_payload_bytes'], max_tail_records=kafka['max_tail_records'])
+    if transport == 'SSL':
+        options.update({key: kafka[key] for key in ('tls_ca_file', 'tls_cert_file', 'tls_key_file')})
+    return dict(version=1, postgres_dsn_file=control['dsn_file'], timeout_ms=3500,
+                allow_plaintext_development=transport == 'PLAINTEXT' and control['allow_plaintext_development']
+                and kafka['allow_plaintext_development'], kafka=options)
+
+
 class ParserFieldTakeoverProcessTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('XONE_PARSER_FIELD_TAKEOVER_TEST') == '1',
                          'set XONE_PARSER_FIELD_TAKEOVER_TEST=1 to run the local Go PG/Kafka takeover')
@@ -230,9 +254,64 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
         self.assert_takeover(rust_takeover_fixture, 'XONE_FIELD_RUST_PARSER', 'chain-parser-rust/target/debug/chain-parser-rust',
                              'takeover-rust', sample_count=44, standby_timeout=25)
 
+    def observe_checkpoint(self, observer, root, role, owner, reference, *, expected_topic_id=None):
+        config = checkpoint_config(owner)
+        if expected_topic_id is not None:
+            config['kafka']['expected_topic_id'] = expected_topic_id
+        config_path = root / f'{role}-checkpoint-config.json'
+        reference_path = root / f'{role}-checkpoint-reference.json'
+        output = root / f'{role}-writer-checkpoint.json'
+        atomic_json(config_path, config)
+        atomic_json(reference_path, reference)
+
+        started_ns, started_unix_ms = time.monotonic_ns(), time.time_ns() // 1_000_000
+        result = subprocess.run([str(observer), '--observe-parser-checkpoint', '--config', str(config_path),
+                                 '--reference', str(reference_path), '--out', str(output)],
+                                capture_output=True, text=True, timeout=6, cwd=ROOT)
+        finished_ns, finished_unix_ms = time.monotonic_ns(), time.time_ns() // 1_000_000
+        # Connection diagnostics may contain configuration values. Expose only a stable evidence code.
+        error = result.stderr.strip()
+        self.assertEqual(result.returncode, 0, error if re.fullmatch(r'EVIDENCE_[A-Z0-9_]{1,96}', error)
+                         else f'{role} writer checkpoint observer failed')
+        report = json.loads(output.read_bytes())
+        self.assertEqual((report['version'], report['scope']), (1, 'PARSER_COMMITTED_CHECKPOINT'))
+        self.assertEqual(report['reference'], reference)
+        self.assertEqual(report['holder_sha256'], sha256(owner['control']['instance_id'].encode()))
+        topic = config['kafka']['topic']
+        self.assertEqual(report['topic_sha256'], sha256(topic.encode()))
+        self.assertRegex(report['topic_id'], r'^[a-f0-9]{32}$')
+        self.assertNotEqual(report['topic_id'], '0' * 32)
+        self.assertEqual(report['partition'], 0)
+        self.assertGreaterEqual(report['begin_offset'], 0)
+        self.assertGreater(report['next_offset'], report['begin_offset'])
+        self.assertEqual(report['next_offset'], owner_cursor(owner['url'], owner['token'], chain=owner['chain']['key'],
+                                                             topic=topic, context=owner['context']))
+        self.assertIn(report['unit_kind'], ('ONLINE_BASELINE_COMMIT', 'BLOCK_COMMIT', 'REORG_COMMIT'))
+        self.assertRegex(report['unit_sha256'], r'^[a-f0-9]{64}$')
+        before, after = report['observation_unix_ms']
+        self.assertLessEqual(started_unix_ms, before)
+        self.assertLessEqual(before, after)
+        self.assertLessEqual(after, finished_unix_ms)
+        return dict(path=output, report=report, started_ns=started_ns, finished_ns=finished_ns)
+
+    def assert_checkpoint_transition(self, old, new, *, fault):
+        self.assertLessEqual(old['finished_ns'], fault['started_monotonic_ns'])
+        self.assertLessEqual(fault['finished_monotonic_ns'], new['started_ns'])
+        before, after = old['report'], new['report']
+        self.assertEqual((before['topic_id'], before['topic_sha256']), (after['topic_id'], after['topic_sha256']))
+        self.assertLessEqual(before['next_offset'], after['begin_offset'])
+        self.assertNotEqual(before['holder_sha256'], after['holder_sha256'])
+        self.assertNotEqual(before['unit_sha256'], after['unit_sha256'])
+
     def assert_takeover(self, fixture, variable, default, artifact_name, *, sample_count, standby_timeout):
         binary = Path(os.environ.get(variable, str(ROOT / default))).resolve()
         self.assertTrue(binary.is_file() and os.access(binary, os.X_OK), f'normal Parser unavailable: {binary}')
+        observer_path = os.environ.get('XONE_WRITER_CHECKPOINT_BIN')
+        observer = Path(observer_path).resolve() if observer_path else None
+        if observer is not None:
+            self.assertTrue(observer.is_file() and os.access(observer, os.X_OK), 'writer checkpoint observer unavailable')
+            # Leave time for both checkpoint observations before the collector checks the returned old owner.
+            sample_count += 32
         cli = [sys.executable, '-B', str(TOOLS / 'parser_field_takeover.py')]
         with tempfile.TemporaryDirectory(prefix='xone-field-takeover-') as temporary:
             root = Path(temporary)
@@ -240,6 +319,7 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
             collector_log = root / 'collector.log'
             fault_receipt = root / 'fault-receipt.json'
             restoration_receipt = root / 'restoration-receipt.json'
+            checkpoints = []
             with fixture(binary, root) as (advance, witness, owners):
                 command_args, tokens, event_id = write_policies(root, owners, witness, sample_count)
                 old, new = owners['old'], owners['new']
@@ -266,6 +346,9 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                         self.assertEqual(arm['event_id'], event_id)
                         old_process = old['process']
                         self.assertIsNone(old_process.poll())
+                        if observer is not None:
+                            checkpoints.append(self.observe_checkpoint(observer, root, 'old', old, old_ref))
+                        restored = None
                         try:
                             receipt = signal_receipt(old_process, signal.SIGSTOP)
                             expected = advance()
@@ -284,12 +367,20 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                             self.assertGreater(first['writer_epoch'], old_ref['writer_epoch'])
                             self.assertGreater(first['journal_seq'], old_ref['journal_seq'])
                             self.assertEqual(first['block'], expected)
+                            if observer is not None:
+                                topic_id = checkpoints[0]['report']['topic_id']
+                                checkpoints.append(self.observe_checkpoint(observer, root, 'new', new, first,
+                                                                           expected_topic_id=topic_id))
+                                self.assert_checkpoint_transition(*checkpoints, fault=receipt)
                         finally:
                             # Resume even if a capture assertion fails so normal cleanup can terminate the process.
                             if old_process.poll() is None:
                                 restored = signal_receipt(old_process, signal.SIGCONT)
                                 restored.update(version=1, event_id=event_id, nonce=arm['nonce'])
                                 write_evidence(restoration_receipt, restored)
+                        if checkpoints:
+                            self.assertIsNotNone(restored)
+                            self.assertLessEqual(checkpoints[1]['finished_ns'], restored['started_monotonic_ns'])
                         result = collector.wait(timeout=35)
                         self.assertEqual(result, 0, collector_log.read_text()[-3200:])
                     finally:
@@ -324,7 +415,8 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                 destination = Path(artifact_root) / artifact_name
                 destination.mkdir(mode=0o700, parents=True)
                 for source in (root / 'policy.json', root / 'old-policy.json', root / 'new-policy.json',
-                               fault_receipt, restoration_receipt, capture, output / 'report.json'):
+                               fault_receipt, restoration_receipt, capture, output / 'report.json',
+                               *(checkpoint['path'] for checkpoint in checkpoints)):
                     shutil.copyfile(source, destination / source.name)
 
 

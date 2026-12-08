@@ -1,4 +1,4 @@
-// source-evidence captures or verifies a finite immutable EVM source bundle.
+// source-evidence captures or verifies bounded, immutable Parser evidence.
 package main
 
 import (
@@ -52,6 +52,9 @@ func writeNew(path string, data []byte) error {
 	return directory.Sync()
 }
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "--observe-parser-checkpoint" {
+		return runParserCheckpointObservation(os.Args[2:])
+	}
 	primary := flag.String("rpc", "", "primary read-only EVM RPC endpoint")
 	witness := flag.String("witness-rpc", "", "separately selected witness RPC endpoint")
 	chain := flag.String("chain-id", "1", "decimal chain ID")

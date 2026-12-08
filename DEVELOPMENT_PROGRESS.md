@@ -401,6 +401,12 @@ Solana owner 将范围交接的前后发布来源与正规提交同批持久化�
 
 受控八链夹具用真实复验程序核对原始采样、审批和回执，独立入口和首批汇总均得到相同的 522 毫秒共同观测期。定向回归覆盖串行采样、样本间隔过大、缺链、单链错误就绪以及候选和政策摘要不符。正常 Go 和 Rust Parser 的本地采集及离线复验也通过。首批主网解析覆盖为 13/16。正式常态 SLO 仍需获批八链同窗采样和生产实例回执，全面运行 SLO 仍需真实接管与资源余量记录。 [受控八链复验](integration/artifacts/local/parser-round36.nAy4WiQV/eight-chain-fixture-slo.json) · [正常进程复验](integration/artifacts/local/parser-round36.nAy4WiQV/process.log)
 
+### 解析阶段集中验收第三十七轮
+
+为 Parser 现场接管新增独立检查点取证。只读查询 PostgreSQL 租约和 Kafka `read_committed` 事务，复核完整快照引用、实际 holder 及物理游标。现场回放将前后检查点分别绑定到原始 STATUS 观测、获批候选和同一次演练。 [接管检查点取证](integration/README.md#现场接管的已提交检查点)
+
+Go EVM 和 Rust Solana 正常进程均通过 PostgreSQL、mTLS Kafka 和接管 STATUS 的本地受控联验。两次演练分别将原写者检查点映射到停机前采样，将新写者检查点映射到恢复后采样，且 Kafka 物理游标区间依次为 `[0, 3)` 和 `[4, 7)`。Go 三个相关包通过，Python 现场验收回归通过 40 项，另有 5 项可选本地进程验收在默认运行中跳过。首批主网解析覆盖仍为 13/16。正式封版仍需生产候选的现场回执、连续写入与物理故障域证据、主网共同窗口 SLO 及剩余 Solana 组合。 [双实现检查点复验](integration/artifacts/local/parser-round37.QrS3FIzK/checkpoint-sample-matches.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

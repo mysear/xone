@@ -46,7 +46,7 @@ func verifyParliaOwner(unitPath, evidencePath, anchor, commitID string) (parliaO
 		return empty, err
 	}
 	var unit journal.Unit
-	if !decodeParliaOwnerJSON(rawUnit, &unit) ||
+	if !decodeEvidenceJSON(rawUnit, &unit) ||
 		(unit.Kind != "ONLINE_BASELINE_COMMIT" && unit.Kind != "BLOCK_COMMIT") {
 		return empty, errors.New("EVIDENCE_PARLIA_OWNER_UNIT")
 	}
@@ -60,7 +60,7 @@ func verifyParliaOwner(unitPath, evidencePath, anchor, commitID string) (parliaO
 		return empty, errors.New("EVIDENCE_PARLIA_OWNER_COMMIT")
 	}
 	var source service.ParliaOwnerSource
-	if !decodeParliaOwnerJSON([]byte(unit.Snapshot.Source), &source) ||
+	if !decodeEvidenceJSON([]byte(unit.Snapshot.Source), &source) ||
 		source.Version != 1 || source.Kind != service.ParliaOwnerSourceKind || source.TrustRoot != trusted ||
 		!parliaOwnerSHA256(source.EvidenceSHA256) || !parliaOwnerSHA256(source.ArchiveID) {
 		return empty, errors.New("EVIDENCE_PARLIA_OWNER_SOURCE")
@@ -107,7 +107,7 @@ func parliaOwnerSHA256(value string) bool {
 	return err == nil
 }
 
-func decodeParliaOwnerJSON(raw []byte, dst any) bool {
+func decodeEvidenceJSON(raw []byte, dst any) bool {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	return decoder.Decode(dst) == nil && decoder.Decode(new(json.RawMessage)) == io.EOF
