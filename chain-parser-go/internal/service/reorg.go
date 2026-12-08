@@ -65,8 +65,16 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 	} else {
 		if adapter, ok := a.(*evm.Adapter); ok {
 			selected = adapter.Chain
+		} else if s.catalogRuntime[ch.Key] != nil {
+			var missing map[string]domain.Pool
+			selected, missing = s.committedRuntimeScope(ch, old)
+			if len(missing) != 0 {
+				selectionErr = bootstrap.ErrUnknownPool
+			}
 		}
-		selection, selectionErr = s.freezeRuntimeScope(ctx, selected)
+		if selectionErr == nil {
+			selection, selectionErr = s.freezeRuntimeScope(ctx, selected)
+		}
 	}
 	if selection != nil && selection.Base != old.Reference {
 		selectionErr = ingest.ErrFactoryStale
@@ -388,7 +396,7 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 		}
 	}
 	endCapture()
-	s.recordHistoryBaseline(sidecarContext, ch, next)
+	s.recordHistoryBaseline(sidecarContext, selected, next)
 	s.log.Event("info", "reorg_committed", map[string]any{"chain_key": ch.Key, "canonical_epoch": next.Reference.CanonicalEpoch, "journal_seq": next.Reference.JournalSeq, "ancestor_height": block.Number, "replacement_block_count": len(branch) - 1})
 	return nil
 }

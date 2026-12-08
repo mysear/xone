@@ -25,6 +25,7 @@ const (
 )
 
 var historicalFactoryKey = []byte("historical-factory-inbox/v1")
+var errHistoricalFactoryRequalificationPending = errors.New("HISTORICAL_FACTORY_REQUALIFICATION_PENDING")
 
 type historicalFactoryWork struct {
 	Block       domain.BlockRef
@@ -43,6 +44,67 @@ type historicalFactorySeal struct {
 
 func historicalFactoryRaw(raw ingest.RawRef) bool {
 	return raw.Owner.ProviderID == historicalFactoryProvider || strings.HasPrefix(raw.Owner.ProviderID, historicalFactoryProvider+"/")
+}
+
+// A retained creation can explain a missing admission at a new owner fence.
+// It only permits waiting on the current snapshot. Incremental reads still
+// require the history worker's renewal and ordinary catalog admission.
+func (r *CatalogRuntime) waitingHistoricalFactoryPools(ref domain.SnapshotRef, missing map[string]domain.Pool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.options.HistoryClient == nil || !r.active || r.blocked || r.closed || r.disk.Fence != runtimeFence(ref) || r.anchor != runtimeAnchor(ref) {
+		return false
+	}
+	for _, pool := range missing {
+		if pool.Protocol != domain.SlipstreamContextProtocol || pool.ConcentratedCore() == nil {
+			return false
+		}
+	}
+	for _, saved := range r.disk.Blocks {
+		r.matchHistoricalFactoryPoolsLocked(ref, saved, missing)
+		if len(missing) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *CatalogRuntime) matchHistoricalFactoryPoolsLocked(ref domain.SnapshotRef, saved catalogSavedBlock, missing map[string]domain.Pool) bool {
+	block := saved.Block
+	if saved.Namespace != ingest.CatalogOnline || !historicalFactoryRaw(block.Raw) || r.revokedLocked(block.Anchor.Hash) ||
+		block.Chain != ref.Block.ChainKey || block.Anchor.Height > ref.Block.Number ||
+		block.Anchor.Height == ref.Block.Number && block.Anchor.Hash != ref.Block.Hash {
+		return false
+	}
+	matched := false
+	for _, receipt := range block.Receipts {
+		for _, log := range receipt.Logs {
+			if len(log.Topics) == 0 || !strings.EqualFold(log.Topics[0], ingest.SlipstreamPoolCreatedTopic) {
+				continue
+			}
+			for _, source := range r.options.Config.Sources {
+				if source.Version != historicalFactoryVersion || !strings.EqualFold(source.Address, log.Address) ||
+					block.Anchor.Height < source.Since || source.Until != 0 && block.Anchor.Height > source.Until {
+					continue
+				}
+				candidate, err := ingest.DecodeFactoryEvent(block, ingest.FactorySource{
+					Chain: block.Chain, Address: source.Address, Version: source.Version, ProvenanceID: source.ProvenanceID,
+				}, log)
+				pool, ok := missing[candidate.Pool]
+				if err != nil || !ok || pool.Token0 != candidate.Token0 || pool.Token1 != candidate.Token1 {
+					continue
+				}
+				if core := pool.ConcentratedCore(); core != nil && core.Factory == candidate.Factory && core.TickSpacing == candidate.TickSpacing {
+					delete(missing, candidate.Pool)
+					if len(missing) == 0 {
+						return true
+					}
+					matched = true
+				}
+			}
+		}
+	}
+	return matched
 }
 
 func historicalFactoryClient(history config.History, chain config.Chain, timeout time.Duration, maxBytes int) (*rpc.Client, error) {
@@ -530,23 +592,37 @@ func (s *Service) drainHistoricalFactory(ctx context.Context, ch config.Chain, o
 	}
 	r.mu.Lock()
 	pending, err := r.historicalFactoryInboxLocked()
+	if err != nil {
+		r.mu.Unlock()
+		return err
+	}
+	work := r.nextHistoricalFactoryInboxLocked(owner, pending)
 	var retry *catalogSavedBlock
-	var work *historicalFactoryWork
-	if err == nil {
-		for i := range pending {
-			item := &pending[i]
-			if item.Sealed && !r.revokedLocked(item.Block.Hash) && (item.SealEpoch == owner.CanonicalEpoch || r.historicalEpoch[item.Block.Hash] == owner.CanonicalEpoch) {
-				work = &pending[i]
+	var preferCommitted bool
+	if work == nil {
+		retry = r.nextHistoricalFactoryRetryLocked(nil)
+	} else if r.disk.Fence == runtimeFence(owner) {
+		for _, saved := range r.disk.Blocks {
+			if r.canRetryHistoricalFactoryLocked(saved) {
+				preferCommitted = true
 				break
 			}
 		}
-		if work == nil {
-			retry = r.nextHistoricalFactoryRetryLocked()
-		}
 	}
 	r.mu.Unlock()
-	if err != nil || work == nil && retry == nil {
-		return err
+	if preferCommitted {
+		// Only a competing, eligible saved creation needs the full owner scope.
+		// Take the snapshot outside the catalog lock to preserve lock order.
+		current, ready := s.stores[ch.Key].Current()
+		if !ready || current.Reference != owner {
+			return ingest.ErrFactoryStale
+		}
+		r.mu.Lock()
+		retry = r.preferredHistoricalFactoryRetryLocked(current)
+		r.mu.Unlock()
+	}
+	if work == nil && retry == nil {
+		return nil
 	}
 	checkOwner := func() error {
 		current, ready := s.stores[ch.Key].CurrentReference()
@@ -572,6 +648,40 @@ func (s *Service) drainHistoricalFactory(ctx context.Context, ch config.Chain, o
 		work.Acquisition++
 	}
 	return errors.Join(admissionErr, r.updateHistoricalFactoryInbox(work.CommitID, work, true))
+}
+
+func (r *CatalogRuntime) preferredHistoricalFactoryRetryLocked(current domain.Snapshot) *catalogSavedBlock {
+	// A perpetually deferred new inbox candidate must not delay restoration of
+	// a pool already present in the committed scope.
+	owner := current.Reference
+	if r.disk.Fence != runtimeFence(owner) {
+		return nil
+	}
+	missing := make(map[string]domain.Pool)
+	for _, pool := range current.Pools {
+		if pool.Protocol == domain.SlipstreamContextProtocol {
+			missing[pool.PoolID] = pool
+		}
+	}
+	for _, entry := range r.disk.Online {
+		delete(missing, entry.Config.ID)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return r.nextHistoricalFactoryRetryLocked(func(saved catalogSavedBlock) bool {
+		return r.matchHistoricalFactoryPoolsLocked(owner, saved, missing)
+	})
+}
+
+func (r *CatalogRuntime) nextHistoricalFactoryInboxLocked(owner domain.SnapshotRef, pending []historicalFactoryWork) *historicalFactoryWork {
+	for i := range pending {
+		item := &pending[i]
+		if item.Sealed && !r.revokedLocked(item.Block.Hash) && (item.SealEpoch == owner.CanonicalEpoch || r.historicalEpoch[item.Block.Hash] == owner.CanonicalEpoch) {
+			return item
+		}
+	}
+	return nil
 }
 
 func (s *Service) admitHistoricalFactory(ctx context.Context, ch config.Chain, owner domain.SnapshotRef, work historicalFactoryWork, checkOwner func() error) error {
@@ -631,21 +741,23 @@ func historicalFactoryCurrentReadContext(ctx context.Context) (context.Context, 
 	return context.WithTimeout(ctx, budget)
 }
 
-func (r *CatalogRuntime) nextHistoricalFactoryRetryLocked() *catalogSavedBlock {
+func (r *CatalogRuntime) nextHistoricalFactoryRetryLocked(preferred func(catalogSavedBlock) bool) *catalogSavedBlock {
 	blocks := r.disk.Blocks
 	for offset := range blocks {
 		index := (r.historicalRetry + offset) % len(blocks)
 		saved := blocks[index]
-		if saved.Namespace != ingest.CatalogOnline || !historicalFactoryRaw(saved.Block.Raw) || r.revokedLocked(saved.Block.Anchor.Hash) ||
-			r.historicalEpoch[saved.Block.Anchor.Hash] != r.disk.Fence.CanonicalEpoch {
-			continue
-		}
-		if !r.historicalAdmissionsReadyLocked(saved.Block.Anchor.Hash) {
+		if r.canRetryHistoricalFactoryLocked(saved) && (preferred == nil || preferred(saved)) {
 			r.historicalRetry = (index + 1) % len(blocks)
 			return &saved
 		}
 	}
 	return nil
+}
+
+func (r *CatalogRuntime) canRetryHistoricalFactoryLocked(saved catalogSavedBlock) bool {
+	hash := saved.Block.Anchor.Hash
+	return saved.Namespace == ingest.CatalogOnline && historicalFactoryRaw(saved.Block.Raw) && !r.revokedLocked(hash) &&
+		r.disk.Fence.CanonicalEpoch != 0 && r.historicalEpoch[hash] == r.disk.Fence.CanonicalEpoch && !r.historicalAdmissionsReadyLocked(hash)
 }
 
 func (r *CatalogRuntime) historicalAdmissionsReadyLocked(hash string) bool {

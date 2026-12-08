@@ -781,6 +781,27 @@ func (s *Service) runtimeScopeAdapter(ctx context.Context, ch config.Chain, curr
 	return s.scopeAdapter(ctx, ch, current, true)
 }
 
+func (s *Service) committedRuntimeScope(ch config.Chain, current domain.Snapshot) (config.Chain, map[string]domain.Pool) {
+	known := make(map[string]config.PoolConfig, len(ch.Pools))
+	for _, pool := range s.runtimeCatalogChain(ch).Pools {
+		known[pool.ID] = pool
+	}
+	selected := ch
+	selected.Pools = make([]config.PoolConfig, 0, len(current.Pools))
+	var missing map[string]domain.Pool
+	for _, pool := range current.Pools {
+		if cfg, ok := known[pool.PoolID]; ok {
+			selected.Pools = append(selected.Pools, cfg)
+		} else {
+			if missing == nil {
+				missing = make(map[string]domain.Pool)
+			}
+			missing[pool.PoolID] = pool
+		}
+	}
+	return selected, missing
+}
+
 func (s *Service) scopeAdapter(ctx context.Context, ch config.Chain, current domain.Snapshot, canonical bool) (*evm.Adapter, *RuntimeScopeSelection, error) {
 	base := s.adapters[ch.Key]
 	if base == nil {
@@ -791,24 +812,10 @@ func (s *Service) scopeAdapter(ctx context.Context, ch config.Chain, current dom
 			return nil, nil, err
 		}
 	}
-	selected := ch
-	selectCurrent := func() bool {
-		known := make(map[string]config.PoolConfig, len(ch.Pools))
-		for _, p := range s.runtimeCatalogChain(ch).Pools {
-			known[p.ID] = p
-		}
-		selected.Pools = make([]config.PoolConfig, 0, len(current.Pools))
-		for _, pool := range current.Pools {
-			cfg, ok := known[pool.PoolID]
-			if !ok {
-				return false
-			}
-			selected.Pools = append(selected.Pools, cfg)
-		}
-		return true
-	}
-	if !selectCurrent() {
-		if !canonical || s.catalogRuntime[ch.Key] == nil {
+	selected, missing := s.committedRuntimeScope(ch, current)
+	if len(missing) != 0 {
+		catalog := s.catalogRuntime[ch.Key]
+		if !canonical || catalog == nil {
 			return nil, nil, bootstrap.ErrUnknownPool
 		}
 		// The next block can arrive before the sidecar has qualified the fence
@@ -823,7 +830,11 @@ func (s *Service) scopeAdapter(ctx context.Context, ch config.Chain, current dom
 		}); err != nil {
 			return nil, nil, err
 		}
-		if !selectCurrent() {
+		selected, missing = s.committedRuntimeScope(ch, current)
+		if len(missing) != 0 {
+			if catalog.waitingHistoricalFactoryPools(owner.Ref, missing) {
+				return nil, nil, errHistoricalFactoryRequalificationPending
+			}
 			return nil, nil, bootstrap.ErrUnknownPool
 		}
 	}

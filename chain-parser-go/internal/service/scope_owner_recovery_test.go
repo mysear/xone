@@ -457,6 +457,7 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 	}
 	var head atomic.Uint64
 	var fork atomic.Bool
+	var replacementObserved atomic.Bool
 	var staleReads atomic.Int64
 	head.Store(100)
 	handler := func(w http.ResponseWriter, r *http.Request, staleReplica bool) {
@@ -483,9 +484,15 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 			selected := old
 			if fork.Load() {
 				selected = replacement
-				if staleReplica && (height == 101 || height == 102) {
+				if staleReplica && !replacementObserved.Load() && (height == 101 || height == 102) {
 					selected = old
 					staleReads.Add(1)
+				}
+				// Keep the first endpoint stale during ancestry discovery.
+				// Both endpoints must reproduce replacement receipts once the
+				// second has supplied the lowest changed header.
+				if !staleReplica && height == 101 {
+					replacementObserved.Store(true)
 				}
 			}
 			block := selected[height]
@@ -610,10 +617,40 @@ func TestNormalRPCReorgCommitsAllRawInputsWithOwnerAndRefreshesHistory(t *testin
 			tags[tag] = true
 		}
 	}
-	for _, tag := range []string{"0x64", "0x65", "0x66", "0x67", "finalized"} {
+	for _, tag := range []string{"0x64", "0x65", "0x66", "0x67"} {
 		if !tags[tag] {
 			t.Fatal("reorg source read escaped responsibility group", tag, tags)
 		}
+	}
+	observedReplacement := false
+	for _, observation := range maintenance.observationEntries(key) {
+		if observation.Ticket.Purpose != RawObserveHeader {
+			continue
+		}
+		pins, err := maintenance.observationPins(context.Background(), key, observation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pin := range pins {
+			data, err := maintenance.readEvidence(context.Background(), key, pin.Raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var request struct {
+				Method   string
+				Params   []json.RawMessage
+				Response []byte
+			}
+			var response struct{ Result evm.RawBlock }
+			if json.Unmarshal(data, &request) == nil && request.Method == "eth_getBlockByNumber" && len(request.Params) > 0 &&
+				string(request.Params[0]) == `"finalized"` && json.Unmarshal(request.Response, &response) == nil &&
+				response.Result.Hash == after.Reference.Block.Hash && response.Result.ParentHash == after.Reference.Block.ParentHash {
+				observedReplacement = true
+			}
+		}
+	}
+	if !observedReplacement {
+		t.Fatal("replacement finalized head missing from completed header observations")
 	}
 	history, err := s.historyRuntime[key].SourceStatus(context.Background())
 	if err != nil || history.Queue.ScopeStale || history.Queue.CanonicalEpoch != after.Reference.CanonicalEpoch {
@@ -709,6 +746,8 @@ func TestReorgOwnerProjectionKeepsProviderFenceCurrentBeforeNextRenewal(t *testi
 func TestNormalReorgCannotReadRevokedDynamicScopeAsStatic(t *testing.T) {
 	s, chain, previous, _ := forkService(t)
 	s.source = nil
+	chain.Pools = nil
+	s.cfg.Config.Chains[0].Pools = nil
 	selected := chain
 	for _, pool := range previous.Pools {
 		selected.Pools = append(selected.Pools, config.PoolConfig{ID: pool.PoolID, Protocol: pool.Protocol})

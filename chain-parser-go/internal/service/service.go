@@ -796,6 +796,11 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	}
 	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)
 	if err != nil {
+		if errors.Is(err, errHistoricalFactoryRequalificationPending) && tailErr == nil {
+			// Keep the committed branch within its existing freshness bound and
+			// let the catalog tick retry after the history worker checks the seal.
+			return bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
+		}
 		// A newly orphaned anchor can fail qualification before any
 		// replacement state is read. Check its identity while the old
 		// snapshot is still available for a bounded reorg.

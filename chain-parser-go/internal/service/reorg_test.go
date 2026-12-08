@@ -50,6 +50,7 @@ func forkService(t *testing.T) (*Service, config.Chain, domain.Snapshot, *forkFi
 		t.Fatal(e)
 	}
 	cfg.Config.State.Path = t.TempDir()
+	configureHistoryFixturePool(cfg)
 	s, e := NewWithSource(cfg, historySnapshotSource)
 	if e != nil {
 		t.Fatal(e)
