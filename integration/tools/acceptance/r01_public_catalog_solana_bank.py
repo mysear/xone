@@ -871,7 +871,7 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
     return result
 
 
-def read_replay_json(command, stage, maximum, timeout_seconds=45):
+def read_replay_json(command, stage, maximum, timeout_seconds=45, *, output_type=dict):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
         try:
             completed = subprocess.run(command, stdout=output, stderr=diagnostics,
@@ -893,7 +893,7 @@ def read_replay_json(command, stage, maximum, timeout_seconds=45):
         report = json.loads(raw)
     except (UnicodeError, ValueError) as error:
         raise VerificationError(f'{stage}-output-json') from error
-    require(isinstance(report, dict), f'{stage}-output-shape')
+    require(isinstance(report, output_type), f'{stage}-output-shape')
     return report
 
 
@@ -926,6 +926,20 @@ def audit_native_archive(auditor, config, segment, checksum, chain, slot, blockh
     command = [str(auditor.resolve()), '--verify-segment', '--config', str(config), '--chain', chain,
                '--segment', str(segment), '--checksum', checksum, '--bank', str(slot), '--blockhash', blockhash]
     return read_replay_json(command, 'historical-bank-auditor', MAX_OWNER_REPORT_BYTES)
+
+
+def audit_native_archive_pair(auditor, config, directory, chain, first, second):
+    command = [str(auditor.resolve()), '--verify-bank-pair', '--config', str(config), '--chain', chain]
+    for flag, pin in (('--first', first), ('--second', second)):
+        segment = (directory / pin['segment']).resolve(strict=True)
+        checksum, pin_chain, slot, blockhash = captured_bank_pin(pin)
+        require(segment.is_relative_to(directory) and pin_chain == chain, 'native-capture-segment-path')
+        command.extend((flag, str(segment), checksum, str(slot), blockhash))
+    reports = read_replay_json(command, 'historical-bank-pair-auditor', 2 * MAX_OWNER_REPORT_BYTES + 4, 90,
+                               output_type=list)
+    require(len(reports) == 2 and all(isinstance(report, dict) for report in reports),
+            'native-capture-audited-pair')
+    return reports
 
 
 def verify_native_archive(auditor, config, segment, checksum, chain, slot, blockhash, witness_endpoint,
@@ -2137,12 +2151,13 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     require(isinstance(observations, list) and len(observations) == 2
             and consecutive_live_banks(*(bank['snapshot_ref'] for bank in observations)),
             'native-capture-bank-continuity')
+    audited_first, audited_second = audit_native_archive_pair(auditor, config, directory, capture['chain'],
+                                                             capture['predecessor'], capture)
 
-    def verify(pin, report_file, observation, retained_bank):
-        segment = (directory / pin['segment']).resolve(strict=True)
-        require(segment.is_relative_to(directory), 'native-capture-segment-path')
+    def verify(pin, report_file, observation, retained_bank, offline):
         coordinates = captured_bank_pin(pin)
         report = read_captured_bank(directory, pin, report_file)
+        require(offline == report, 'native-capture-owner-offline-report-conflict')
         evidence, selected, block = owner_bank_at_pin(report, *coordinates)
         terminal = report['banks'][-1]
         require((terminal['bank']['slot'], terminal['blockhash']) == (pin['terminal_slot'], pin['terminal_blockhash']),
@@ -2172,8 +2187,6 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         witness = native_receipt_witness(report)
         require(witness is not None and witness.get('ordered_receipt_details_sha256') is not None,
                 'native-capture-parser-only-v5-receipt-witness-required')
-        offline = audit_native_archive(auditor, config, segment, *coordinates)
-        require(offline == report, 'native-capture-owner-offline-report-conflict')
         pool_ids = parser_scope_pool_ids([pool['pool_id'] for pool in selected['pools']])
         require(canonical_json_digest(pool_ids) == selected['scope_hash'], 'native-capture-scope-pool-digest')
         if expected_scope is not None:
@@ -2208,17 +2221,12 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
 
     retained_predecessor = retained['consecutive_predecessor'] if retained is not None else None
     predecessor, first_evidence, first = verify(capture['predecessor'], 'owner-bank-predecessor.json',
-                                                observations[0], retained_predecessor)
-    result, second_evidence, second = verify(capture, 'owner-bank.json', observations[1], retained)
-    require(first_evidence['catalog_identity'] == second_evidence['catalog_identity']
-            and second['parent_bank']['slot'] == first['bank']['slot']
-            and (first['session_id'] != second['session_id'] or (
-                first['wal_generation'] == second['wal_generation']
-                and first['cursor']['sequence'] <= second['cursor']['sequence']
-                and first['bank'] == second['parent_bank']))
-            and (first['block_height'] is None or second['block_height'] is None
-                 or first['block_height'] + 1 == second['block_height']), 'native-capture-bank-continuity')
+                                                observations[0], retained_predecessor, audited_first)
+    result, second_evidence, _ = verify(capture, 'owner-bank.json', observations[1], retained, audited_second)
+    require(first_evidence['catalog_identity'] == second_evidence['catalog_identity'],
+            'native-capture-bank-continuity')
     result['verification'].update(scope='PARSER_ONLY_CONSECUTIVE_FROZEN_BANKS_WITH_FINALIZED_RPC_RECEIPT_WITNESSES',
+                                  parent_account_state_verified=True,
                                   predecessor_slot=first['bank']['slot'],
                                   predecessor_blockhash=first['block']['hash'])
     result['consecutive_predecessor'] = predecessor

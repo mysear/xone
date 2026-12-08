@@ -872,6 +872,20 @@ manifest's complete parent account bytes against the preceding Bank. Native
 write versions remain scoped to their source sessions. Each report has a 32 MiB
 budget.
 
+Parser-only capture and replay also run the offline auditor on the two pinned
+Banks. The auditor repeats the complete parent account comparison and returns
+the same two reports as the authenticated owner endpoint. `evidence.json`
+records `parent_account_state_verified` after the audited reports match the
+owner reports. `--offline-witness` rechecks the retained finalized HTTP
+responses, and `--expected-scope-pools` optionally checks an independent list
+of exact pool IDs.
+
+```sh
+source-evidence-rust --verify-bank-pair --config /path/to/config-test.yaml --chain solana:mainnet-beta \
+  --first /path/to/parent-segment "$parent_checksum" "$parent_slot" "$parent_hash" \
+  --second /path/to/child-segment "$child_checksum" "$child_slot" "$child_hash"
+```
+
 The Parser can also return the retained native Bank report through an authenticated
 internal request. Use `GET /internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}`
 with the configured Bearer token. The segment is the directory name under that

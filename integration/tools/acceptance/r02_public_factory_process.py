@@ -646,6 +646,7 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
 
     failures = set()
     failure_lock = threading.Lock()
+    archive_lock = threading.Lock()
     host = urllib.parse.urlsplit(source).hostname
 
     def note_failure(methods, status, curl_code, rpc_errors=()):
@@ -727,9 +728,19 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
                     results = reply if isinstance(reply, list) else [reply]
                     by_id = {item['id']: item['result'] for item in results if isinstance(item, dict)
                              and item.get('jsonrpc') == '2.0' and 'id' in item and 'result' in item and 'error' not in item}
-                    for request, key in zip(requests, keys, strict=True):
-                        if request['id'] in by_id:
-                            recorded.setdefault(key, by_id[request['id']])
+                    conflict = False
+                    with archive_lock:
+                        for request, key in zip(requests, keys, strict=True):
+                            if request['id'] not in by_id:
+                                continue
+                            result = by_id[request['id']]
+                            if recorded.setdefault(key, result) != result:
+                                conflict = True
+                                break
+                    if conflict:
+                        note_failure(methods, 502, upstream.returncode)
+                        self.send_error(502, 'RPC response conflicts with retained evidence')
+                        return
             if replies is not None:
                 payload = json.dumps(replies if isinstance(query, list) else replies[0]).encode()
             self.send_response(status)
@@ -2362,6 +2373,9 @@ def follow_v3_factory_owner(case, decoder, prefix, token, scope, recorded, owner
     creations = [v3_creation_receipt(source, case, block, pools[case.new_pool]) for source in recorded.values()]
     require(all(creation == creations[0] for creation in creations), 'V3_FACTORY_CREATION_RECEIPT_DISAGREEMENT')
     creation_facts = shared_facts(block, pools)
+    initializations = [fact for fact in creation_facts['liquidity_facts'] if fact['kind'] == 'INITIALIZE']
+    require(len(initializations) == 1 and creations[0]['log_index'] < initializations[0]['log_index'],
+            'V3_FACTORY_CREATION_INITIALIZATION_ORDER')
     check_price(creation_facts, pools[case.new_pool]['v3'])
     report = dict(created=created, creation_receipts=dict(pool_created=creations[0], **creation_facts),
                   successors=[], receipt_windows=[])
@@ -2660,12 +2674,13 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 and cursor['discovery_journal_seq'] == cursor['online_journal_seq']
                 and cursor['pending_owner_records'] == cursor['queued_complete_blocks'] == 0,
                 'FACTORY_ADMISSION_NOT_BOUND_TO_OWNER_COMMIT')
-        if slipstream:
+        if slipstream or factory_decoder:
             discovery = read_http(f"{prefix}/journal?after={cursor['online_journal_seq'] - 1}", token)
-            require(discovery['status'] == 200 and len(discovery['body']) == 1, 'SLIPSTREAM_DISCOVERY_JOURNAL')
+            require(discovery['status'] == 200 and len(discovery['body']) == 1, 'FACTORY_DISCOVERY_JOURNAL')
             batch = discovery['body'][0].get('normalized_facts') or {}
-            require(all(swap['pool_id'] != case.new_pool for block in batch.get('blocks', [])
-                        for swap in block['swaps']), 'SLIPSTREAM_SWAP_BEFORE_ADMISSION')
+            require(all(fact['pool_id'] != case.new_pool for block in batch.get('blocks', [])
+                        for fact in (*(block['swaps'] or []), *(block.get('liquidity') or []))),
+                    'FACTORY_FACT_BEFORE_ADMISSION')
         generation = admitted['catalog']['fence']['Generation']
         scope = ensure_scope(scope_url, token, generation, pool_ids)
         ref = scope['snapshot_ref']

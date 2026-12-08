@@ -3443,7 +3443,7 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             report
         );
-        let output = std::process::Command::new(binary)
+        let output = std::process::Command::new(&binary)
             .args(["--verify-segment", "--config"])
             .arg(&config)
             .args(["--chain", "solana:localnet", "--segment"])
@@ -3462,6 +3462,25 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             historical
+        );
+        let output = std::process::Command::new(binary)
+            .args(["--verify-bank-pair", "--config"])
+            .arg(&config)
+            .args(["--chain", "solana:localnet", "--first"])
+            .arg(&segment)
+            .args([checksum, "104", earlier_hash, "--second"])
+            .arg(&segment)
+            .args([checksum, "105", selected_hash])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "offline pair failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap(),
+            reports
         );
     }
     assert_eq!(

@@ -663,16 +663,10 @@ pub(crate) struct RetainedBankPin {
 }
 
 impl RetainedBankPin {
-    fn valid(&self) -> bool {
+    fn valid_segment(&self) -> bool {
         !self.segment.is_empty()
             && self.segment.len() <= 256
             && self.segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-            && xone_domain::native_valuation::canonical_hex(&self.checksum, 32)
-            && xone_domain::raydium::validate_pubkey(&self.blockhash).is_ok()
-    }
-
-    fn target(&self) -> (u64, &str) {
-        (self.slot, &self.blockhash)
     }
 }
 
@@ -684,21 +678,71 @@ pub(crate) fn retained_bank_reports(
     pins: &[RetainedBankPin],
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
-    if !matches!(pins, [_] | [_, _]) || pins.windows(2).any(|pair| pair[0].slot >= pair[1].slot)
-        || pins.iter().any(|pin| !pin.valid()) {
+    if !matches!(pins, [_] | [_, _]) || pins.iter().any(|pin| !pin.valid_segment()) {
         return Err(err("WAL_ARCHIVED_BANK_PIN"));
     }
     let root = wal_segments::configured_wal_path(config, chain).with_extension("archives");
-    let read = |pin: &RetainedBankPin, targets: &[(u64, &str)]| {
-        let path = root.join(&pin.segment);
-        match std::fs::symlink_metadata(&path) {
+    let paths: Vec<_> = pins.iter().map(|pin| root.join(&pin.segment)).collect();
+    let archives: Vec<_> = pins
+        .iter()
+        .zip(&paths)
+        .map(|(pin, segment)| ArchivedBankPin {
+            segment,
+            checksum: &pin.checksum,
+            slot: pin.slot,
+            blockhash: &pin.blockhash,
+        })
+        .collect();
+    archived_bank_reports(config, chain, &archives, cancelled)
+}
+
+/// Exact archived segment and Bank to verify, independent of the live WAL path.
+pub struct ArchivedBankPin<'a> {
+    pub segment: &'a Path,
+    pub checksum: &'a str,
+    pub slot: u64,
+    pub blockhash: &'a str,
+}
+
+impl<'a> ArchivedBankPin<'a> {
+    fn target(&self) -> (u64, &'a str) {
+        (self.slot, self.blockhash)
+    }
+}
+
+/// Return the same bounded JSON pair as the authenticated owner endpoint after
+/// independently reconstructing both Banks and comparing complete parent state.
+pub fn verify_archived_bank_pair(
+    config: &ConfigSnapshot,
+    chain: &str,
+    pins: &[ArchivedBankPin<'_>; 2],
+) -> Result<Vec<u8>> {
+    archived_bank_reports(config, chain, pins, &|| false)
+}
+
+fn archived_bank_reports(
+    config: &ConfigSnapshot,
+    chain: &str,
+    pins: &[ArchivedBankPin<'_>],
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<u8>> {
+    if pins.windows(2).any(|pair| pair[0].slot >= pair[1].slot)
+        || pins.iter().any(|pin| {
+            !xone_domain::native_valuation::canonical_hex(pin.checksum, 32)
+                || xone_domain::raydium::validate_pubkey(pin.blockhash).is_err()
+        })
+    {
+        return Err(err("WAL_ARCHIVED_BANK_PIN"));
+    }
+    let read = |pin: &ArchivedBankPin<'_>, targets: &[(u64, &str)]| {
+        match std::fs::symlink_metadata(pin.segment) {
             Ok(metadata) if metadata.file_type().is_dir() => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(err("WAL_ARCHIVED_SEGMENT_NOT_FOUND"));
             }
             _ => return Err(err("WAL_SEGMENT_LAYOUT")),
         }
-        replay_archived_segment(config, chain, &path, &pin.checksum, targets, cancelled)
+        replay_archived_segment(config, chain, pin.segment, pin.checksum, targets, cancelled)
     };
     let audits = match pins {
         [first, second] if first.segment == second.segment => {

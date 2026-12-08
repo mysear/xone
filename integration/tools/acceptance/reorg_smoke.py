@@ -15,10 +15,13 @@ import json
 import secrets
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from receipt_reference import EMPTY_ROOT, seal_receipts
 from infrastructure import Infrastructure, ROOT, port
@@ -86,7 +89,7 @@ class Chain:
                     result = '0x7a69'
                 elif method == 'eth_getBlockByNumber':
                     number = chain.head if params[0] in ['latest', 'safe', 'finalized'] else int(params[0], 16)
-                    if chain.hold and number == 100 and chain.branch:
+                    if chain.hold and number == chain.fork_start - 1 and chain.branch:
                         chain.release.wait(timeout=8)
                     result = chain.block(number, secondary)
                 elif method == 'eth_getTransactionReceipt':
@@ -129,17 +132,213 @@ def await_condition(predicate, message, timeout=25):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            if predicate():
-                return
+            if result := predicate():
+                return result
         except (OSError, ValueError):
             pass
         time.sleep(.05)
     raise RuntimeError(message)
 
 
-def run(transport):
-    report = {'profile': 'synthetic-evm-fork-' + transport, 'production_ready': False, 'checks': []}
-    if transport == 'kafka':
+def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
+    chain_path = '/internal/chains/evm:31337'
+    routers = ['router1', 'router2']
+    checks = []
+
+    def require(condition, reason):
+        if not condition:
+            raise RuntimeError(reason)
+
+    def block_ref(height):
+        raw = chain.block(height)
+        return {'chain_key': 'evm:31337', 'number_or_slot': height, 'hash': raw['hash'],
+                'parent_hash': raw['parentHash'], 'timestamp_ms': int(raw['timestamp'], 16) * 1000}
+
+    def ready_ref(alias, block):
+        code, body = request(alias, chain_path + '/status')
+        reference = body.get('snapshot_ref', {})
+        if code == 200 and body.get('ready') is True and reference.get('block') == block:
+            return reference
+        return None
+
+    def expect_replicas(reference):
+        for alias in routers:
+            await_condition(lambda: ready_ref(alias, reference['block']) == reference,
+                            f'{alias} did not apply the exact Parser reference')
+
+    def router_revoked(alias):
+        code, body = request(alias, chain_path + '/status')
+        return code == 503 and body.get('error') == 'CHAIN_NOT_READY' and 'snapshot_ref' not in body
+
+    def require_other_chain_ready():
+        for alias in routers:
+            code, body = request(alias, '/internal/chains/solana:localnet/status')
+            require(code == 200 and body.get('ready') is True,
+                    f'{alias} withdrew the unaffected Solana scope')
+
+    def owner_closed(alias):
+        status_code, status_body = request(alias, chain_path + '/status')
+        baseline_status, baseline_body = request(alias, chain_path + '/baseline')
+        return (status_code == 200 and status_body.get('ready') is False
+                and request(alias, '/health/ready')[0] == 503
+                and baseline_status == 503 and baseline_body.get('error') == 'CHAIN_NOT_READY'
+                and bootstrap_code(alias) == 503)
+
+    def journal(alias, after):
+        code, records = request(alias, chain_path + '/journal?after=' + str(after))
+        require(code == 200 and isinstance(records, list), f'{alias} journal is unreadable')
+        return records
+
+    chain.head = 102
+    before = await_condition(lambda: ready_ref('go', block_ref(102)), 'Parser did not commit block 102')
+    expect_replicas(before)
+    tail = journal('go', before['journal_seq'] - 2)
+    require(len(tail) == 2 and [row['kind'] for row in tail] == ['BLOCK_COMMIT'] * 2
+            and [row['reference']['block'] for row in tail] == [block_ref(101), block_ref(102)]
+            and tail[-1]['reference'] == before
+            and all(len(row['normalized_facts']['blocks']) == 1
+                    and row['normalized_facts']['blocks'][0]['block'] == row['reference']['block']
+                    and len(row['normalized_facts']['blocks'][0]['swaps']) == 1 for row in tail),
+            'Parser journal did not persist the fixture block references and swap facts')
+    checks.append('normal-owner-persists-consecutive-blocks-and-receipt-facts')
+
+    chain.unavailable = True
+    for alias in routers:
+        await_condition(lambda: router_revoked(alias), f'{alias} kept serving the withdrawn EVM scope')
+    await_condition(lambda: owner_closed('go'), 'Parser did not withdraw baseline and bootstrap during source failure')
+    require_other_chain_ready()
+    revoked_ref = dict(before, journal_seq=before['journal_seq'] + 1)
+    revoked_records = journal('go', before['journal_seq'])
+    require(len(revoked_records) == 1 and revoked_records[0]['kind'] == 'ONLINE_SCOPE_REVOKED'
+            and revoked_records[0]['reference'] == revoked_ref,
+            'source failure did not persist the exact scope revocation')
+    checks.append('durable-revocation-withdraws-the-affected-router-scopes-only')
+
+    stop('go', kill=True)
+    start('go')
+
+    def closed_restart():
+        code = processes['go'].poll()
+        if code is not None:
+            require(code != 0, 'outage restart exited successfully without serving')
+            return 'rejected_startup'
+        if request('go', '/health/startup')[0] == 200:
+            require(owner_closed('go'), 'restart exposed a revoked Parser scope during the outage')
+            require(journal('go', before['journal_seq']) == revoked_records,
+                    'unready restart lost the persisted revocation')
+            return 'alive_unready'
+        return None
+
+    outage_restart = await_condition(closed_restart, 'could not observe fail-closed outage restart', timeout=40)
+    require(all(router_revoked(alias) for alias in routers), 'outage restart revived a Router scope')
+    stop('go')
+    chain.head = 106
+    chain.unavailable = False
+    start('go')
+    recovered = await_condition(lambda: ready_ref('go', block_ref(106)),
+                                'same-disk restart did not recover from the verified current head', timeout=40)
+    expect_replicas(recovered)
+    recovered_records = journal('go', before['journal_seq'])
+    require(len(recovered_records) == 2 and recovered_records[0] == revoked_records[0]
+            and recovered_records[1]['kind'] == 'ONLINE_BASELINE_COMMIT'
+            and recovered_records[1]['reference'] == recovered
+            and recovered['journal_seq'] == revoked_ref['journal_seq'] + 1
+            and recovered['canonical_epoch'] == before['canonical_epoch']
+            and recovered['online_generation'] > before['online_generation']
+            and recovered['writer_epoch'] > before['writer_epoch'],
+            'same-disk recovery hid the durable revocation or invented a fork')
+    _, current = request('go', chain_path + '/status')
+    require(any(gap['from'] <= 103 and gap['to'] >= 105 for gap in current['history_gaps']),
+            'same-disk recovery hid the skipped historical blocks')
+    checks.append('same-disk-restart-preserves-revocation-and-recovers-current-head-with-history-gap')
+
+    start('go-standby')
+    await_condition(lambda: owner_closed('go-standby'), 'standby exposed state while the primary held the lease')
+    takeover_started = time.monotonic()
+    processes['go'].send_signal(signal.SIGSTOP)
+    takeover = await_condition(lambda: ready_ref('go-standby', block_ref(106)),
+                               'separate standby did not take over the expired lease', timeout=40)
+    expect_replicas(takeover)
+    require(takeover['writer_epoch'] > recovered['writer_epoch']
+            and takeover['online_generation'] > recovered['online_generation']
+            and takeover['canonical_epoch'] == recovered['canonical_epoch']
+            and takeover['journal_seq'] > recovered['journal_seq'],
+            'standby did not advance the owner fence on the same canonical branch')
+    takeover_ms = round((time.monotonic() - takeover_started) * 1000)
+    processes['go'].send_signal(signal.SIGCONT)
+    await_condition(lambda: request('go', '/health/live')[0] == 200, 'old owner did not resume as a live process')
+    require(owner_closed('go'), 'resumed old owner still exposes current state')
+    require(journal('go', recovered['journal_seq']) == [], 'old owner appended records after losing the fence')
+
+    chain.head = 108
+    final = await_condition(lambda: ready_ref('go-standby', block_ref(108)),
+                            'new owner failed to extend the canonical journal')
+    expect_replicas(final)
+    after_takeover = journal('go-standby', takeover['journal_seq'])
+    require(len(after_takeover) == 2 and [row['kind'] for row in after_takeover] == ['BLOCK_COMMIT'] * 2
+            and [row['reference']['block'] for row in after_takeover] == [block_ref(107), block_ref(108)]
+            and final['journal_seq'] == takeover['journal_seq'] + 2
+            and final['writer_epoch'] == takeover['writer_epoch']
+            and final['online_generation'] == takeover['online_generation']
+            and final['canonical_epoch'] == takeover['canonical_epoch']
+            and after_takeover[-1]['reference'] == final,
+            'new owner journal does not contain the fenced consecutive recovery blocks')
+    require(owner_closed('go') and journal('go', recovered['journal_seq']) == [],
+            'old owner resumed state or publication while the new owner advanced')
+    checks.append('old-process-resumes-fenced-while-only-the-new-owner-advances')
+
+    stop('router1', kill=True)
+    start('router1')
+    expect_replicas(final)
+    require_other_chain_ready()
+    checks.append('cold-router-recovers-the-exact-new-owner-reference')
+    chain.hold = True
+    chain.fork_start = 107
+    chain.branch = 1
+    try:
+        for alias in routers:
+            await_condition(lambda: router_revoked(alias), f'{alias} kept serving the abandoned branch')
+        await_condition(lambda: owner_closed('go-standby'), 'new owner served state during rollback')
+        require_other_chain_ready()
+    finally:
+        chain.hold = False
+        chain.release.set()
+    replacement = await_condition(lambda: ready_ref('go-standby', block_ref(108)),
+                                  'new owner did not commit the replacement branch', timeout=40)
+    expect_replicas(replacement)
+    rollback = journal('go-standby', final['journal_seq'])
+    require([row['kind'] for row in rollback] == ['ONLINE_SCOPE_REVOKED', 'REORG_BEGIN', 'REORG_COMMIT']
+            and [row['reference']['journal_seq'] for row in rollback] == [final['journal_seq'] + i for i in (1, 2, 3)]
+            and rollback[-1]['reference'] == replacement
+            and replacement['canonical_epoch'] == final['canonical_epoch'] + 1
+            and replacement['writer_epoch'] == final['writer_epoch']
+            and replacement['online_generation'] == final['online_generation'],
+            'fork recovery did not publish the exact rollback and replacement fences')
+    facts = rollback[-1]['normalized_facts']
+    orphaned = [row['reference']['block'] for row in reversed(after_takeover)]
+    require(facts['reverted_blocks'] == orphaned
+            and [block['block'] for block in facts['blocks']] == [block_ref(107), block_ref(108)]
+            and all(len(block['swaps']) == 1 and block['swaps'][0]['amount1_out'] == '40'
+                    for block in facts['blocks']), 'fork recovery did not replace the orphaned receipt facts')
+    require(owner_closed('go') and journal('go', recovered['journal_seq']) == [],
+            'old owner regained publication authority during the new owner fork')
+    checks.append('fork-withdraws-both-router-scopes-and-replaces-orphaned-blocks')
+    return {'checks': checks, 'scope': 'PARSER_STATE_READINESS_AND_FENCING',
+            'outage_restart': outage_restart, 'takeover_ms': takeover_ms,
+            'before_failure': before, 'revocation': revoked_ref, 'same_disk_recovery': recovered,
+            'standby_takeover': takeover, 'final_reference': replacement,
+            'persisted_revocation_record': revoked_records[0], 'post_takeover_records': after_takeover,
+            'rollback_records': rollback,
+            'unaffected_scope_source': 'fixture-parser-rust',
+            'local_controlled_sources': True, 'independent_physical_failure_domains_verified': False}
+
+
+def run(transport, *, parser_only=False):
+    if parser_only and transport != 'kafka':
+        raise RuntimeError('Parser-only fencing requires PostgreSQL and Kafka')
+    profile = 'synthetic-parser-faults-kafka' if parser_only else 'synthetic-evm-fork-' + transport
+    report = {'profile': profile, 'production_ready': False, 'checks': []}
+    if transport == 'kafka' and not parser_only:
         cargo = Path.home() / '.cargo/bin/cargo'
         reader_test = [str(cargo), '+1.90.0', 'test', '--locked', '-p', 'xone-quote-api', '--lib']
         env = os.environ.copy()
@@ -156,7 +355,7 @@ def run(transport):
     processes, logs = {}, {}
     try:
         with (Infrastructure() if transport == 'kafka' else nullcontext(SimpleNamespace(broker='127.0.0.1:9092', dsnfile=''))) as infra, tempfile.TemporaryDirectory(prefix='xone-reorg-') as folder:
-            if transport == 'kafka':
+            if transport == 'kafka' and not parser_only:
                 env['XONE_TEST_KAFKA_BROKER'] = infra.broker
                 command = [*reader_test, 'kafka_poll_failure_between_barrier_and_commit_resumes_exact_applied_cursor',
                            '--', '--nocapture']
@@ -171,13 +370,15 @@ def run(transport):
             root = Path(folder)
             token = secrets.token_urlsafe(32)
             names = {'go': 'chain-parser-go', 'rust': 'chain-parser-rust', 'router1': 'dex-router', 'router2': 'dex-router'}
+            if parser_only:
+                names['go-standby'] = 'chain-parser-go'
             ports = {alias: port() for alias in names}
             configs = {}
-            sources = [f'http://127.0.0.1:{ports[a]}' for a in ['go', 'rust']]
+            sources = [f'http://127.0.0.1:{ports[a]}' for a in names if names[a] != 'dex-router']
             for alias, name in names.items():
                 directory=root/alias
                 service=config_for(name,directory,token,ports[alias])
-                if alias=='go':
+                if name=='chain-parser-go':
                     service['chains'][0].update(genesis_hash=GENESIS,confirmation_tag='latest',auto_reorg_window=2,
                         rpc_urls=[f'http://127.0.0.1:{p.server_port}' for p in providers],
                         pools=[{'id':POOL,'protocol':'uniswap-v2','token0':TOKEN0,'token1':TOKEN1,
@@ -186,12 +387,15 @@ def run(transport):
                 service['journal'].update(transport=transport,source_urls=sources,poll_interval_ms=100,request_timeout_ms=10000)
                 service['journal']['kafka'].update(brokers=[infra.broker],topics={'evm:31337':'canonical.evm-31337.v1','solana:localnet':'canonical.solana-localnet.v1'},replica_id=alias,transaction_timeout_ms=4000)
                 service['control'].update(backend='disabled' if name=='dex-router' or transport!='kafka' else 'postgres',dsn_file='' if name=='dex-router' else str(infra.dsnfile),instance_id=alias,lease_ttl_ms=30000,renewal_ms=1000,min_commit_remaining_ms=7000)
+                if parser_only:
+                    service['journal']['kafka']['transaction_timeout_ms'] = 2000
+                    service['control'].update(lease_ttl_ms=8000, renewal_ms=500, min_commit_remaining_ms=3000)
                 service['logging']['level']='debug';service['startup']['max_baseline_age_ms']=120000
                 if name=='dex-router':service['routing'].update(max_state_age_ms=120000,quote_ttl_ms=60000)
                 configs[alias]=save_config(directory/'config',service)
 
             analysis_runs=0
-            if transport=='kafka':
+            if transport=='kafka' and not parser_only:
                 value=json.loads(configs['go'].read_text())
                 value['service'].update(role='analytics',mode='journal')
                 value['state']['path']=str(root/'analytics/state')
@@ -210,15 +414,25 @@ def run(transport):
                 (OUT / f'analytics-journal-{analysis_runs}.json').write_text(json.dumps(checkpoint, indent=2) + '\n')
                 return checkpoint
 
+            log_directory = OUT / root.name if parser_only else OUT
+            log_directory.mkdir(parents=True, exist_ok=True)
+            if parser_only:
+                report['logs'] = str(log_directory)
+
             def start(alias):
                 name = names[alias]
-                logs[alias] = (OUT / f'reorg-{transport}-{alias}.log').open('ab')
+                logs[alias] = (log_directory / f'reorg-{transport}-{alias}.log').open('ab')
                 processes[alias] = subprocess.Popen(service_command(name,configs[alias],root/alias/'fixtures' if alias=='rust' else None),cwd=ROOT/name,stdout=logs[alias],stderr=subprocess.STDOUT)
 
-            def stop(alias):
+            def stop(alias, *, kill=False):
                 process = processes.pop(alias, None)
-                if process:
-                    process.terminate()
+                if process and process.poll() is None:
+                    if parser_only:
+                        process.send_signal(signal.SIGCONT)
+                    if kill:
+                        process.kill()
+                    else:
+                        process.terminate()
                     try:
                         process.wait(timeout=10)
                     except subprocess.TimeoutExpired:
@@ -232,6 +446,19 @@ def run(transport):
 
             def status(alias):
                 return http(base(alias) + '/internal/chains/evm:31337/status', token)
+
+            def request(alias, path):
+                return http(base(alias) + path, token)
+
+            def bootstrap_code(alias):
+                url = base(alias) + '/internal/chains/evm:31337/bootstrap'
+                req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+                try:
+                    with urllib.request.urlopen(req, timeout=3) as response:
+                        return response.status
+                except urllib.error.HTTPError as error:
+                    with error:
+                        return error.code
 
             def evm_quote(alias):
                 body = {'chainKey': 'evm:31337', 'kind': 'EXACT_IN', 'sellToken': TOKEN0, 'buyToken': TOKEN1,
@@ -255,6 +482,15 @@ def run(transport):
                     wait(base(alias) + '/health/live')
                     wait_scope(base(alias), token, 'evm:31337')
                     wait_scope(base(alias), token, 'solana:localnet')
+                if parser_only:
+                    try:
+                        evidence = run_parser_faults(chain, request, bootstrap_code, start, stop, processes)
+                    except Exception as error:
+                        raise RuntimeError(f'{error} (logs: {log_directory})') from error
+                    report.update(evidence, passed=True,
+                                  measured_at_unix_ms=int(time.time() * 1000),
+                                  tool_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+                    return report
                 before_outage = {a: evm_quote(a) for a in ['router1','router2']}
                 chain.unavailable = True
                 for alias in before_outage:
@@ -378,18 +614,24 @@ if __name__ == '__main__':
     OUT.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser()
     parser.add_argument('--transport', choices=['kafka', 'http-development'], default='kafka')
+    parser.add_argument('--parser-only', action='store_true', help='exercise real PG/Kafka Parser and Router readiness fences')
+    parser.add_argument('--output', type=Path, help='JSON report path')
     args = parser.parse_args()
-    output = OUT / ('reorg-smoke.json' if args.transport == 'kafka' else 'reorg-http-smoke.json')
+    if args.parser_only and args.transport != 'kafka':
+        parser.error('--parser-only requires --transport kafka')
+    name = 'reorg-parser-only.json' if args.parser_only else ('reorg-smoke.json' if args.transport == 'kafka' else 'reorg-http-smoke.json')
+    output = args.output or OUT / name
+    output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        result = run(args.transport)
+        result = run(args.transport, parser_only=args.parser_only)
     except Exception as error:
         result = {'passed': False, 'production_ready': False, 'error_type': type(error).__name__, 'error': str(error)}
         output.write_text(json.dumps(result, indent=2) + '\n')
-        if args.transport == 'kafka':
+        if args.transport == 'kafka' and not args.parser_only:
             (OUT / 'analytics-journal-smoke.json').write_text(json.dumps(result, indent=2) + '\n')
         raise
     output.write_text(json.dumps(result, indent=2) + '\n')
-    if args.transport == 'kafka':
+    if args.transport == 'kafka' and not args.parser_only:
         analytics = dict(result)
         analytics['scope'] = 'normalized-v2-facts-isolated-analytics-job'
         analytics['checks'] = [c for c in result.get('checks', []) if 'analytics' in c or c.startswith('reorg-journal-') or c.startswith('reorg-removing-')]

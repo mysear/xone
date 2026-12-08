@@ -892,6 +892,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /internal/chains/{chain}/ensure-pool-scope", s.ensurePoolScope)
 	mux.HandleFunc("GET /internal/chains/{chain}/source-status", s.runtimeSourceStatus)
 	mux.HandleFunc("GET /internal/chains/{chain}/quote-head", s.quoteHead)
+	mux.HandleFunc("GET /internal/chains/{chain}/parlia-owner/{sequence}", s.parliaOwnerUnit)
 	mux.HandleFunc("GET /internal/chains/{chain}/parlia-evidence/{id}", s.parliaOwnerEvidence)
 	if s.rawMaintenance != nil {
 		mux.Handle("/internal/chains/", s.rawMaintenance.Handler())

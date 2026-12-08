@@ -2,6 +2,7 @@
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -127,6 +128,43 @@ async fn run() -> Result<(), String> {
         }
         .map_err(|e| e.0)?;
         println!("{report}");
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--verify-bank-pair") {
+        use xone_solana_ingest::{verify_archived_bank_pair, ArchivedBankPin};
+
+        const USAGE: &str = "usage: source-evidence-rust --verify-bank-pair --config FILE --chain KEY --first DIRECTORY SHA256 SLOT HASH --second DIRECTORY SHA256 SLOT HASH";
+        let [_, _, config_flag, config, chain_flag, chain, first_flag, first_segment, first_checksum, first_slot, first_hash, second_flag, second_segment, second_checksum, second_slot, second_hash] =
+            args.as_slice()
+        else {
+            return Err(USAGE.into());
+        };
+        if config_flag != "--config"
+            || chain_flag != "--chain"
+            || first_flag != "--first"
+            || second_flag != "--second"
+        {
+            return Err(USAGE.into());
+        }
+        let config = xone_config::load(config, "chain-parser-rust").map_err(|e| e.0)?;
+        let pins = [
+            ArchivedBankPin {
+                segment: Path::new(first_segment),
+                checksum: first_checksum,
+                slot: first_slot.parse().map_err(|_| USAGE)?,
+                blockhash: first_hash,
+            },
+            ArchivedBankPin {
+                segment: Path::new(second_segment),
+                checksum: second_checksum,
+                slot: second_slot.parse().map_err(|_| USAGE)?,
+                blockhash: second_hash,
+            },
+        ];
+        let reports = verify_archived_bank_pair(&config, chain, &pins).map_err(|e| e.0)?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&reports).map_err(|_| "WAL_ARCHIVED_BANK_OUTPUT")?;
+        stdout.write_all(b"\n").map_err(|_| "WAL_ARCHIVED_BANK_OUTPUT")?;
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--replay-rpc") {

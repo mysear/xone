@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -13,6 +14,7 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/reducer"
 )
 
 const ParliaOwnerSourceKind = "parlia-owner-evidence-v1"
@@ -170,8 +172,75 @@ func (s *Service) appendParliaOwnerRecord(unit journal.Unit, records map[string]
 	if records == nil {
 		records = map[string]json.RawMessage{}
 	}
-	records["online-replay/"+rawDigest([]byte(ParliaOwnerSourceKind+"/"+id))] = data
+	records[parliaOwnerRecordKey(id)] = data
 	return records, nil
+}
+
+func parliaOwnerRecordKey(commitID string) string {
+	return "online-replay/" + rawDigest([]byte(ParliaOwnerSourceKind+"/"+commitID))
+}
+
+// parliaOwnerUnit exports only the current, committed BSC unit. The receipt
+// locator is derived from the deterministic protobuf and resolved through the
+// regular owner ledger, including after retirement from the reducer index.
+func (s *Service) parliaOwnerUnit(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("chain")
+	store := s.stores[key]
+	if key != "evm:56" || s.cfg.Token == "" || store == nil || s.rawMaintenance == nil || s.rawSources[key] == nil {
+		http.NotFound(w, r)
+		return
+	}
+	sequence, err := strconv.ParseUint(r.PathValue("sequence"), 10, 64)
+	if err != nil || sequence == 0 {
+		http.Error(w, "PARLIA_OWNER_SEQUENCE", http.StatusBadRequest)
+		return
+	}
+	unit, err := store.CurrentOwnerUnit(sequence)
+	if errors.Is(err, reducer.ErrOwnerUnitMoved) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		http.Error(w, "PARLIA_OWNER_UNIT_UNAVAILABLE", http.StatusServiceUnavailable)
+		return
+	}
+	var source ParliaOwnerSource
+	if json.Unmarshal([]byte(unit.Snapshot.Source), &source) != nil || source.Kind != ParliaOwnerSourceKind || source.Version != 1 {
+		http.NotFound(w, r)
+		return
+	}
+	commitID, err := unit.CanonicalHash()
+	if err != nil {
+		http.Error(w, "PARLIA_OWNER_UNIT_UNAVAILABLE", http.StatusServiceUnavailable)
+		return
+	}
+	record, err := s.rawMaintenance.lookupOwnerRecord(key, parliaOwnerRecordKey(commitID))
+	if err != nil {
+		http.Error(w, "PARLIA_OWNER_RECEIPT_UNAVAILABLE", http.StatusServiceUnavailable)
+		return
+	}
+	proof, err := decodeOwnerProof(record, key)
+	if err != nil || record.CommitID != commitID || record.Reference != unit.Snapshot.Reference || record.Kind != unit.Kind ||
+		proof.Kind != ParliaOwnerSourceKind || proof.Raw.ID != source.ArchiveID || proof.Raw.Digest != source.EvidenceSHA256 {
+		http.Error(w, "PARLIA_OWNER_RECEIPT_BINDING", http.StatusConflict)
+		return
+	}
+	data, err := json.Marshal(struct {
+		Unit    journal.Unit        `json:"unit"`
+		Receipt reducer.OwnerRecord `json:"receipt"`
+	}{Unit: unit, Receipt: record})
+	if err != nil || len(data) > 128<<20 {
+		http.Error(w, "PARLIA_OWNER_UNIT_LIMIT", http.StatusServiceUnavailable)
+		return
+	}
+	current, ready := store.CurrentReference()
+	if !ready || current != unit.Snapshot.Reference {
+		http.Error(w, reducer.ErrOwnerUnitMoved.Error(), http.StatusConflict)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
 }
 
 func (s *Service) parliaOwnerEvidence(w http.ResponseWriter, r *http.Request) {

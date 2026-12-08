@@ -7,11 +7,17 @@ from contextlib import ExitStack
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from configuration import config_for
+from current_v2_evidence import PARLIA_OWNER_EVIDENCE, pairs, sha
 from public_rpc_smoke import rpc
 from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port
@@ -24,6 +30,168 @@ from r02_public_factory_process import (
 OLD_ANCHOR, NEW_ANCHOR = 136535000, 136536000
 OLD_HEAD, NEW_HEAD = 136537158, 136537166
 PUBLICNODE = 'https://bsc-rpc.publicnode.com'
+OWNER_PREFIX = '/internal/chains/evm:56'
+OWNER_JSON_LIMIT = 128 << 20
+EVIDENCE_LIMIT = 64 << 20
+METADATA_LIMIT = 128 << 10
+OWNER_FILES = {
+    'owner-unit.json': OWNER_JSON_LIMIT,
+    'owner-receipt.json': METADATA_LIMIT,
+    'parlia-evidence.json': EVIDENCE_LIMIT,
+}
+
+
+def owner_json(raw):
+    value = json.loads(raw, object_pairs_hook=pairs)
+    require(isinstance(value, dict), 'PARLIA_OWNER_JSON')
+    return value
+
+
+def owner_json_bytes(value):
+    return (json.dumps(value, separators=(',', ':')) + '\n').encode()
+
+
+def read_owner_artifact(path, limit):
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= limit, 'PARLIA_OWNER_ARTIFACT')
+    with path.open('rb') as source:
+        raw = source.read(limit + 1)
+    require(0 < len(raw) <= limit, 'PARLIA_OWNER_ARTIFACT_SIZE')
+    return raw
+
+
+class OwnerNoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def authenticated_owner_get(opener, owner, token, suffix, limit):
+    request = Request(owner + OWNER_PREFIX + suffix, headers={'Authorization': 'Bearer ' + token})
+    with opener.open(request, timeout=15) as response:
+        require(response.status == 200, 'PARLIA_OWNER_HTTP')
+        body = response.read(limit + 1)
+    require(0 < len(body) <= limit, 'PARLIA_OWNER_HTTP_SIZE')
+    return body
+
+
+def is_owner_digest(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def owner_artifact_binding(unit, receipt, evidence, root, commit_id):
+    ref = unit['snapshot']['reference']
+    source = owner_json(unit['snapshot']['source'])
+    proof = receipt['payload']
+    raw = proof['Raw']
+    owner = raw['Owner']
+    require(is_owner_digest(commit_id) and receipt['commit_id'] == proof['CommitID'] == commit_id
+            and receipt['key'] == 'online-replay/' + sha(f'{PARLIA_OWNER_EVIDENCE}/{commit_id}'.encode())
+            and unit['kind'] == receipt['kind'] and unit['kind'] in ('ONLINE_BASELINE_COMMIT', 'BLOCK_COMMIT')
+            and ref == receipt['reference'] == proof['Reference']
+            and ref['owner_service'] == 'chain-parser-go' and ref['block']['chain_key'] == 'evm:56',
+            'PARLIA_OWNER_RECEIPT_BINDING')
+    require(set(source) == {'version', 'kind', 'original_source', 'trust_root', 'archive_id', 'evidence_sha256'}
+            and type(source['version']) is int and source['version'] == 1 and source['trust_root'] == root
+            and isinstance(source['original_source'], str)
+            and proof['Kind'] == proof['DecoderVersion'] == source['kind'] == PARLIA_OWNER_EVIDENCE
+            and not any(proof.get(field) for field in ('Pins', 'Groups', 'Intent'))
+            and raw['Digest'] == source['evidence_sha256'] == owner['Hash'] == sha(evidence)
+            and raw['ID'] == source['archive_id']
+            and raw['Bytes'] == len(evidence) and owner['Chain'] == 'evm:56'
+            and owner['ProviderID'] == PARLIA_OWNER_EVIDENCE
+            and type(owner['Height']) is int and owner['Height'] >= ref['block']['number_or_slot'],
+            'PARLIA_OWNER_EVIDENCE_BINDING')
+    owner_digest = sha(json.dumps({name: owner[name] for name in ('Chain', 'Height', 'Hash', 'ProviderID')},
+                                  separators=(',', ':')).encode())
+    require(raw['ID'] == owner_digest, 'PARLIA_OWNER_ARCHIVE_ID')
+    return ref, source
+
+
+def verify_owner_directory(directory, verifier, root, commit_id):
+    manifest = owner_json(read_owner_artifact(directory / 'owner-capture.json', METADATA_LIMIT))
+    require(type(manifest['version']) is int and manifest['version'] == 1
+            and manifest['scope'] == 'BSC_PARLIA_COMMITTED_OWNER_SAMPLE'
+            and manifest['trust_root'] == root and manifest['commit_id'] == commit_id
+            and set(manifest['files_sha256']) == set(OWNER_FILES), 'PARLIA_OWNER_MANIFEST')
+    artifacts = {name: read_owner_artifact(directory / name, limit) for name, limit in OWNER_FILES.items()}
+    require({name: sha(data) for name, data in artifacts.items()} == manifest['files_sha256'],
+            'PARLIA_OWNER_ARTIFACT_CHANGED')
+    unit, receipt = (owner_json(artifacts[name]) for name in ('owner-unit.json', 'owner-receipt.json'))
+    ref, source = owner_artifact_binding(unit, receipt, artifacts['parlia-evidence.json'], root, commit_id)
+    require(ref == manifest['reference'], 'PARLIA_OWNER_MANIFEST_REF')
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.run([
+            str(verifier), '--verify-parlia-owner', str(directory / 'owner-unit.json'),
+            '--parlia-evidence', str(directory / 'parlia-evidence.json'),
+            '--parlia-anchor', root, '--expected-commit-id', commit_id,
+        ], stdout=output, stderr=subprocess.DEVNULL, timeout=120)
+        require(process.returncode == 0, 'PARLIA_OWNER_INDEPENDENT_VERIFICATION')
+        output.seek(0)
+        report_bytes = output.read(METADATA_LIMIT + 1)
+    require(len(report_bytes) <= METADATA_LIMIT, 'PARLIA_OWNER_VERIFIER_SIZE')
+    report = owner_json(report_bytes)
+    require(report['scope'] == 'OFFLINE_PARLIA_OWNER_FINALITY'
+            and report['commit_id'] == commit_id and report['reference'] == ref
+            and report['trust_root'] == root and report['archive_id'] == source['archive_id']
+            and report['evidence_sha256'] == source['evidence_sha256']
+            and report['finality']['finalized']['height'] >= ref['block']['number_or_slot']
+            and all(sha(read_owner_artifact(directory / name, limit)) == manifest['files_sha256'][name]
+                    for name, limit in OWNER_FILES.items()), 'PARLIA_OWNER_VERIFIER_BINDING')
+    return report
+
+
+def capture_committed_owner(owner, token_file, directory, verifier, root, expected_commit, timeout):
+    origin = urlsplit(owner)
+    require(origin.hostname and not (origin.username or origin.password or origin.query or origin.fragment)
+            and origin.path in ('', '/') and (origin.scheme == 'https' or origin.scheme == 'http'
+                                               and origin.hostname in ('localhost', '127.0.0.1', '::1')),
+            'PARLIA_OWNER_URL')
+    owner = owner.rstrip('/')
+    token = read_owner_artifact(token_file, 4096).decode('ascii').strip()
+    require(token and not any(character.isspace() for character in token), 'PARLIA_OWNER_TOKEN')
+    opener = build_opener(ProxyHandler({}), OwnerNoRedirect())
+    policy = owner_json(authenticated_owner_get(opener, owner, token, '/source-evidence', METADATA_LIMIT))
+    require(policy['enabled'] is True and policy['confirmation_policy'] == 'PINNED_PARLIA_FINALITY'
+            and policy['block_integrity_profile'] == 'known-evm-native-commitments-v2', 'PARLIA_OWNER_POLICY')
+    deadline = time.monotonic() + timeout
+    while True:
+        status = owner_json(authenticated_owner_get(opener, owner, token, '/status', METADATA_LIMIT))
+        if status['ready'] is True:
+            reference = status['snapshot_ref']
+            sequence = reference['journal_seq']
+            require(type(sequence) is int and sequence > 0, 'PARLIA_OWNER_SEQUENCE')
+            try:
+                exported = owner_json(authenticated_owner_get(opener, owner, token, f'/parlia-owner/{sequence}',
+                                                               OWNER_JSON_LIMIT))
+            except HTTPError as error:
+                if error.code != 409:
+                    raise
+                with error:
+                    require(error.read(128).strip() == b'OWNER_UNIT_NOT_CURRENT', 'PARLIA_OWNER_EXPORT_CONFLICT')
+            else:
+                require(set(exported) == {'unit', 'receipt'}
+                        and exported['unit']['snapshot']['reference'] == reference, 'PARLIA_OWNER_HEAD_CHANGED')
+                break
+        require(time.monotonic() < deadline, 'PARLIA_OWNER_CAPTURE_TIMEOUT')
+        time.sleep(0.2)
+    unit, receipt = exported['unit'], exported['receipt']
+    commit = receipt['commit_id']
+    require(expected_commit is None or commit == expected_commit, 'PARLIA_OWNER_COMMIT_PIN')
+    source = owner_json(unit['snapshot']['source'])
+    require(is_owner_digest(source['archive_id']), 'PARLIA_OWNER_ARCHIVE_ID')
+    evidence = authenticated_owner_get(opener, owner, token, '/parlia-evidence/' + source['archive_id'], EVIDENCE_LIMIT)
+    ref, _ = owner_artifact_binding(unit, receipt, evidence, root, commit)
+    files = {'owner-unit.json': owner_json_bytes(unit), 'owner-receipt.json': owner_json_bytes(receipt),
+             'parlia-evidence.json': evidence}
+    directory.mkdir(mode=0o700)
+    for name, data in files.items():
+        (directory / name).write_bytes(data)
+    manifest = dict(version=1, scope='BSC_PARLIA_COMMITTED_OWNER_SAMPLE', reference=ref, trust_root=root,
+                    owner_origin_sha256=sha(owner.encode()), commit_id=commit,
+                    files_sha256={name: sha(data) for name, data in files.items()})
+    (directory / 'owner-capture.json').write_bytes(owner_json_bytes(manifest))
+    report = verify_owner_directory(directory, verifier, root, commit)
+    (directory / 'verification.json').write_bytes(owner_json_bytes(report))
+    return report
 
 
 def signed_windows(directory, sources, verifier):
@@ -184,8 +352,39 @@ def run(directory, parser_binary, router_binary, verifier):
 if __name__ == '__main__':
     arguments = argparse.ArgumentParser(description=__doc__)
     for binary in ('parser', 'router', 'verifier'):
-        arguments.add_argument(f'--{binary}-bin', type=Path, required=True)
+        arguments.add_argument(f'--{binary}-bin', type=Path)
+    owner_mode = arguments.add_mutually_exclusive_group()
+    owner_mode.add_argument('--capture-owner', help='authenticated BSC Parser base URL')
+    owner_mode.add_argument('--replay-owner-directory', type=Path, help='independently verify a retained owner export')
+    arguments.add_argument('--capture-directory', type=Path, help='new private directory for a committed owner sample')
+    arguments.add_argument('--owner-token-file', type=Path, help='file containing the owner API bearer token')
+    arguments.add_argument('--source-evidence-bin', type=Path, help='source-evidence binary for owner verification')
+    arguments.add_argument('--trust-anchor', help='independently pinned BSC Parlia epoch hash')
+    arguments.add_argument('--expected-commit-id', help='canonical commit ID pinned outside the retained export')
+    arguments.add_argument('--capture-timeout', type=int, default=30)
     options = arguments.parse_args()
-    with tempfile.TemporaryDirectory(prefix='xone-bsc-parlia-gap-') as workspace:
-        run(Path(workspace), options.parser_bin.resolve(), options.router_bin.resolve(),
-            options.verifier_bin.resolve())
+    if options.capture_owner or options.replay_owner_directory:
+        if not options.source_evidence_bin or not re.fullmatch(r'0x[0-9a-fA-F]{64}', options.trust_anchor or ''):
+            arguments.error('owner capture and replay require --source-evidence-bin and --trust-anchor')
+        if options.expected_commit_id is not None and not is_owner_digest(options.expected_commit_id):
+            arguments.error('--expected-commit-id requires a lowercase SHA-256 hex digest')
+        root = options.trust_anchor.lower()
+        verifier = options.source_evidence_bin.resolve(strict=True)
+        if options.capture_owner:
+            if not options.capture_directory or not options.owner_token_file or not 1 <= options.capture_timeout <= 300:
+                arguments.error('--capture-owner requires --capture-directory, --owner-token-file and timeout within 1 to 300 seconds')
+            report = capture_committed_owner(options.capture_owner, options.owner_token_file,
+                                             options.capture_directory.resolve(), verifier, root,
+                                             options.expected_commit_id, options.capture_timeout)
+        else:
+            if options.expected_commit_id is None:
+                arguments.error('--replay-owner-directory requires --expected-commit-id')
+            report = verify_owner_directory(options.replay_owner_directory.resolve(strict=True), verifier, root,
+                                            options.expected_commit_id)
+        print(json.dumps(report, indent=2))
+    else:
+        if not all((options.parser_bin, options.router_bin, options.verifier_bin)):
+            arguments.error('the restart and gap regression requires --parser-bin, --router-bin and --verifier-bin')
+        with tempfile.TemporaryDirectory(prefix='xone-bsc-parlia-gap-') as workspace:
+            run(Path(workspace), options.parser_bin.resolve(), options.router_bin.resolve(),
+                options.verifier_bin.resolve())

@@ -144,6 +144,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope):
     observations = capture['published_banks']
     require(len(observations) == 2 and report['capture'] == capture
             and report['verification']['scope'] == PARSER_BANK_SCOPE
+            and report['verification']['parent_account_state_verified'] is True
             and report['verification']['rpc_witness_mode'] == witness_mode, 'PARSER_WINDOW_SOLANA_REPLAY')
     predecessor = report['consecutive_predecessor']
     proofs, blocks, pool_sets = [], [], []
@@ -184,6 +185,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope):
         'restart_replayed': False, 'banks': proofs,
         'authority': 'FROZEN_BANK_WAL_WITH_FINALIZED_RPC_RECEIPT_WITNESS',
         'rpc_witness_mode': witness_mode,
+        'parent_account_state_verified': True,
         'independent_scope_list_verified': expected_scope is not None,
     }
 

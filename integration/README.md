@@ -89,6 +89,18 @@ source-evidence --verify-parlia-owner owner-unit.json --parlia-evidence bundle.j
   --parlia-anchor "$trusted_root" --expected-commit-id "$owner_commit_id"
 ```
 
+启用原始证据归档和维护后，可以从正常 BSC Parser 采集一个当前已提交的样本。采集绑定同一序列的 canonical Unit、持久 owner 回执和签名归档。离线复验重新计算 Unit 摘要，以采集目录之外保存的信任根和 commit ID 逐窗验签。
+
+```sh
+python3.11 -B integration/tools/acceptance/r02_bsc_parlia_gap.py \
+  --capture-owner "$bsc_owner_url" --owner-token-file "$bsc_owner_token_file" \
+  --capture-directory /path/to/bsc-owner-capture --source-evidence-bin /path/to/source-evidence \
+  --trust-anchor "$trusted_root"
+python3.11 -B integration/tools/acceptance/r02_bsc_parlia_gap.py \
+  --replay-owner-directory /path/to/bsc-owner-capture --source-evidence-bin /path/to/source-evidence \
+  --trust-anchor "$trusted_root" --expected-commit-id "$owner_commit_id"
+```
+
 指定 `--max-finalized-age-seconds` 可为本次公开窗口设置基线年龄上限。在线 owner、首末池状态复核和离线回放使用同一时限，报告的 `max_baseline_age_ms` 记录实际配置值。省略时使用开发配置的 20 分钟。
 
 可用 `--max-tail-blocks` 和 `--block-stage-workers` 调整本次 owner 的追赶上限和并行 staging 数量。报告记录这两个配置值。在线和离线验收应使用同一次源码构建的 Go owner 与回放工具。
@@ -193,6 +205,13 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 ```
 
 对其他窗口重复传入 `--evm-capture CASE DIRECTORY`。用 `--solana-capture DIRECTORY --solana-auditor /path/to/auditor` 加入 Solana 的两份连续 Bank，默认重验留存的独立 finalized RPC 响应。提供 `--solana-expected-scope-pools /path/to/pools.json` 可核对单独批准的池 ID 列表。完整汇总可加 `--require-all-windows`，缺少窗口时输出覆盖矩阵并返回失败。主网终局、故障恢复、范围切换及协议变体仍有各自的验收项。 [Solana Bank 采集](../chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
+使用本机受控区块源和 PostgreSQL、Kafka，可单独验收解析持久化、撤权、同盘恢复、旧主隔离以及两个 Router 消费新主的状态引用。
+
+```sh
+python3.11 -B integration/tools/acceptance/reorg_smoke.py --parser-only \
+  --output /path/to/parser-faults.json
+```
 
 ### Base Aerodrome Slipstream Swap
 
