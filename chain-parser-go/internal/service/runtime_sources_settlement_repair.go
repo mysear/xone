@@ -286,6 +286,10 @@ func (s *Service) admitSettlementFactoryProof(ctx context.Context, ch config.Cha
 }
 
 func (r *CatalogRuntime) admitSettlementRepairBlock(ctx context.Context, anchor ingest.CatalogAnchor, fence CatalogFence, block ingest.FactoryBlock) error {
+	return r.admitStagedFactoryBlock(ctx, anchor, fence, block, nil)
+}
+
+func (r *CatalogRuntime) admitStagedFactoryBlock(ctx context.Context, anchor ingest.CatalogAnchor, fence CatalogFence, block ingest.FactoryBlock, checkOwner func() error) error {
 	ctx, done, revision, err := r.operation(ctx)
 	if err != nil {
 		return err
@@ -301,10 +305,20 @@ func (r *CatalogRuntime) admitSettlementRepairBlock(ctx context.Context, anchor 
 		r.mu.Unlock()
 		return ingest.ErrFactoryStale
 	}
+	alreadySaved := false
 	for _, saved := range r.disk.Blocks {
 		if saved.Namespace == ingest.CatalogOnline && saved.Block.Anchor == block.Anchor {
-			r.mu.Unlock()
-			return nil
+			if checkOwner == nil || !historicalFactoryRaw(saved.Block.Raw) {
+				r.mu.Unlock()
+				return nil
+			}
+			if r.historicalAdmissionsReadyLocked(block.Anchor.Hash) {
+				r.mu.Unlock()
+				return nil
+			}
+			block = saved.Block
+			alreadySaved = true
+			break
 		}
 	}
 	client := r.client
@@ -334,10 +348,25 @@ func (r *CatalogRuntime) admitSettlementRepairBlock(ctx context.Context, anchor 
 		if err := r.check(ctx, actorRevision); err != nil {
 			return err
 		}
+		if checkOwner != nil && !installed {
+			if err := checkOwner(); err != nil {
+				return err
+			}
+		}
 		return r.verifyAnchor(ctx, client, at)
 	}
 	options.ReadCurrent = func(ctx context.Context, candidate ingest.FactoryCandidate, at ingest.CatalogAnchor) (ingest.PoolAdmission, error) {
-		entry, err := r.readCurrent(ctx, client, candidate, at)
+		isHistoricalPeer := historicalFactoryRaw(candidate.Raw) && candidate.BlockHash != block.Anchor.Hash
+		readCtx := ctx
+		if isHistoricalPeer {
+			var cancel context.CancelFunc
+			readCtx, cancel = historicalFactoryCurrentReadContext(ctx)
+			defer cancel()
+		}
+		entry, err := r.readCurrent(readCtx, client, candidate, at)
+		if err != nil && isHistoricalPeer && ctx.Err() == nil {
+			return ingest.PoolAdmission{}, ingest.ErrFactoryCandidateDeferred
+		}
 		if err == nil {
 			staged[candidate.ID] = entry
 		}
@@ -396,6 +425,11 @@ func (r *CatalogRuntime) admitSettlementRepairBlock(ctx context.Context, anchor 
 	if err := r.check(ctx, revision); err != nil {
 		return err
 	}
+	if checkOwner != nil {
+		if err := checkOwner(); err != nil {
+			return err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if revision != r.revision || !r.active || r.closed || ctx.Err() != nil {
@@ -417,7 +451,12 @@ func (r *CatalogRuntime) admitSettlementRepairBlock(ctx context.Context, anchor 
 	previousDisk := r.disk
 	r.disk.Revision = revision + 1
 	r.disk.Online, r.disk.History = qualified[ingest.CatalogOnline], qualified[ingest.CatalogHistory]
-	if err := r.rememberFactoryBlockLocked(ingest.CatalogOnline, block); err != nil {
+	if alreadySaved {
+		err = r.saveLocked()
+	} else {
+		err = r.rememberFactoryBlockLocked(ingest.CatalogOnline, block)
+	}
+	if err != nil {
 		r.disk = previousDisk
 		return err
 	}
@@ -437,6 +476,9 @@ func (r *CatalogRuntime) replaySettlementRepairNamespace(ctx context.Context, di
 		}
 		candidates, err := discovery.Discover(ctx, saved.Block)
 		if err != nil {
+			if historicalFactoryRaw(saved.Block.Raw) && ctx.Err() == nil {
+				continue
+			}
 			return err
 		}
 		for _, candidate := range candidates {

@@ -133,6 +133,9 @@ type HistoryRuntimeStatus struct {
 }
 type HistoryRuntime struct {
 	afterCommit             func(string)
+	beforeRawRelease        func(context.Context, reducer.HistoryRawReceipt) error
+	checkHistoricalFactory  func(context.Context) (bool, error)
+	historicalFactoryTurn   bool
 	scopePending            bool
 	updateScope             func(context.Context, config.Chain, domain.SnapshotRef) error
 	recoverMu               sync.Mutex
@@ -256,6 +259,8 @@ func (r *HistoryRuntime) Tick(ctx context.Context) (bool, error) {
 	}
 	started := time.Now()
 	step, cancel := context.WithTimeout(ctx, r.options.Timeout)
+	checkFactory := r.checkHistoricalFactory != nil && r.historicalFactoryTurn
+	r.historicalFactoryTurn = !r.historicalFactoryTurn
 	r.stepCancel = cancel
 	r.wg.Add(1)
 	r.mu.Unlock()
@@ -270,6 +275,11 @@ func (r *HistoryRuntime) Tick(ctx context.Context) (bool, error) {
 		r.mu.Unlock()
 		r.wg.Done()
 	}()
+	if checkFactory {
+		if worked, err := r.checkHistoricalFactory(step); worked || err != nil {
+			return worked, err
+		}
+	}
 	return r.work(step)
 }
 func (r *HistoryRuntime) work(ctx context.Context) (worked bool, err error) {
@@ -585,6 +595,11 @@ func (r *HistoryRuntime) releaseRawReceipt(ctx context.Context, proof reducer.Hi
 	if r.options.RawArchive == nil {
 		return errors.New("HISTORY_RAW_ARCHIVE_REQUIRED")
 	}
+	if r.beforeRawRelease != nil {
+		if err := r.beforeRawRelease(ctx, proof); err != nil {
+			return err
+		}
+	}
 	for _, pin := range proof.Pins {
 		if e := ctx.Err(); e != nil {
 			return e
@@ -599,7 +614,7 @@ func (r *HistoryRuntime) releaseRawReceipt(ctx context.Context, proof reducer.Hi
 // RecoverRawPins releases only groups proven by the same owner DB's immutable
 // facts+receipt transaction. Failed/uncommitted/orphan pins remain held. It also
 // reconciles unknown commit results after the owner Store has been reopened.
-// Each call scans at most limit receipts, and performs no source RPC calls.
+// Each call scans at most limit receipts and performs no source RPC calls.
 func (r *HistoryRuntime) RecoverRawPins(ctx context.Context, limit int) (more bool, err error) {
 	if r.options.RawArchive == nil {
 		return false, nil

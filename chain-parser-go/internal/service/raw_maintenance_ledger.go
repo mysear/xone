@@ -47,17 +47,28 @@ func acquisitionGroup(a stagedAcquisition) rawPinGroup {
 // Rejection precedes Archive.PutPinned, so a larger archive quota cannot admit
 // durable evidence which this maintenance configuration cannot subsequently read.
 func (m *RawMaintenance) putEvidencePinned(ctx context.Context, key string, owner ingest.Owner, data []byte, reference string) (ingest.RawRef, error) {
+	archive, err := m.evidenceWriteArchive(ctx, key, owner, data)
+	if err != nil {
+		return ingest.RawRef{}, err
+	}
+	return archive.PutPinned(owner, data, reference)
+}
+
+func (m *RawMaintenance) evidenceWriteArchive(ctx context.Context, key string, owner ingest.Owner, data []byte) (*ingest.Archive, error) {
 	if ctx.Err() != nil {
-		return ingest.RawRef{}, ctx.Err()
+		return nil, ctx.Err()
+	}
+	if m == nil {
+		return nil, ingest.ErrOwnership
 	}
 	if int64(len(data)) > m.cfg.MaxRawBytes {
-		return ingest.RawRef{}, ingest.ErrBudget
+		return nil, ingest.ErrBudget
 	}
 	state := m.chains[key]
 	if state == nil || owner.Chain != key {
-		return ingest.RawRef{}, ingest.ErrOwnership
+		return nil, ingest.ErrOwnership
 	}
-	return state.recorder.archive.PutPinned(owner, data, reference)
+	return state.recorder.archive, nil
 }
 
 func (m *RawMaintenance) readEvidence(ctx context.Context, key string, ref ingest.RawRef) ([]byte, error) {

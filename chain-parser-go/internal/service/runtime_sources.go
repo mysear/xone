@@ -141,8 +141,15 @@ func (s *Service) initRuntimeSources() error {
 			return errors.New("CATALOG_RAW_ARCHIVE_REQUIRED")
 		}
 		state := p.normal
-		catalog, err := OpenCatalogRuntime(CatalogRuntimeOptions{OPOriginProofFile: a.OPOriginProofFile, OPOriginMaxAgeMS: a.OPOriginMaxAgeMS, Path: filepath.Join(s.cfg.Resolve(s.cfg.Config.State.Path), "runtime-catalog", strings.ReplaceAll(ch.Key, ":", "-")), Chain: ch, Config: *ch.DynamicCatalog, Client: a.Client, Providers: p, Archive: raw.archive, CheckFence: state.check, VerifyBlock: func(ctx context.Context, b ingest.FactoryBlock) error { return s.verifyRuntimeFactoryProof(ctx, ch, b) }})
+		historyClient, err := historicalFactoryClient(s.cfg.Config.History, ch, a.Client.HTTP.Timeout, a.Client.MaxBytes)
 		if err != nil {
+			return err
+		}
+		catalog, err := OpenCatalogRuntime(CatalogRuntimeOptions{OPOriginProofFile: a.OPOriginProofFile, OPOriginMaxAgeMS: a.OPOriginMaxAgeMS, Path: filepath.Join(s.cfg.Resolve(s.cfg.Config.State.Path), "runtime-catalog", strings.ReplaceAll(ch.Key, ":", "-")), Chain: ch, Config: *ch.DynamicCatalog, Client: a.Client, HistoryClient: historyClient, Providers: p, Archive: raw.archive, CheckFence: state.check, VerifyBlock: func(ctx context.Context, b ingest.FactoryBlock) error { return s.verifyRuntimeFactoryProof(ctx, ch, b) }})
+		if err != nil {
+			if historyClient != nil {
+				historyClient.HTTP.CloseIdleConnections()
+			}
 			return err
 		}
 		s.catalogRuntime[ch.Key] = catalog
@@ -391,6 +398,9 @@ func (s *Service) tickRuntimeSourcesObserved(ctx context.Context, ch config.Chai
 	}
 	if repairErr != nil {
 		s.log.Event("warn", "settlement_discovery_repair_pending", map[string]any{"chain_key": ch.Key, "error_code": repairErr.Error()})
+	}
+	if err := s.drainHistoricalFactory(ctx, ch, owner.Ref); err != nil {
+		s.log.Event("warn", "historical_factory_admission_pending", map[string]any{"chain_key": ch.Key, "error_code": err.Error()})
 	}
 	return finish(nil)
 }
@@ -1400,6 +1410,9 @@ func (s *Service) verifyRuntimeFactoryProofObserved(ctx context.Context, ch conf
 	}
 	if actual != expected {
 		return ingest.ErrFactoryEvent
+	}
+	if historicalFactoryRaw(b.Raw) {
+		return c.verifyHistoricalFactoryBlock(ctx, proof)
 	}
 	chain := ch
 	chain.Pools = nil

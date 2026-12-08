@@ -54,6 +54,7 @@ type CatalogRuntimeOptions struct {
 	Chain             config.Chain
 	Config            config.DynamicCatalogConfig
 	Client            *rpc.Client
+	HistoryClient     *rpc.Client
 	Providers         *ProviderRuntime
 	Archive           *ingest.Archive
 	// When nil, the built-in HTTP receipt-root verifier is used. An override
@@ -104,6 +105,10 @@ type CatalogRuntime struct {
 	discovery               *ingest.FactoryDiscovery
 	candidates              map[ingest.CatalogNamespace]map[string]ingest.FactoryCandidate
 	staged                  map[string]RuntimeCatalogEntry
+	historicalEpoch         map[string]uint64
+	historicalRetry         int
+	historicalRecheck       int
+	historicalSealTurn      bool
 	client                  *rpc.Client
 	failedProvider          string
 	cancel                  context.CancelFunc
@@ -364,6 +369,9 @@ func (r *CatalogRuntime) begin(ctx context.Context, anchor ingest.CatalogAnchor,
 		}
 		found, e := discovery.Discover(replayCtx, saved.Block)
 		if e != nil {
+			if historicalFactoryRaw(saved.Block.Raw) && ctx.Err() == nil {
+				continue // Requalification remains pending with the sealed block retained.
+			}
 			if saved.Namespace == ingest.CatalogHistory && ctx.Err() == nil {
 				historyError = e.Error()
 				candidates[ingest.CatalogHistory] = map[string]ingest.FactoryCandidate{}
@@ -802,6 +810,9 @@ func (r *CatalogRuntime) Close() error {
 	if r.cancel != nil {
 		r.cancel()
 	}
+	if r.options.HistoryClient != nil {
+		r.options.HistoryClient.HTTP.CloseIdleConnections()
+	}
 	return r.db.Close()
 }
 
@@ -817,10 +828,19 @@ func (r *CatalogRuntime) factoryOptions(client *rpc.Client) ingest.FactoryOption
 		}
 		return r.verifyHTTPBlock(ctx, client, b)
 	},
-		VerifySource: func(ctx context.Context, s ingest.FactorySource, c ingest.Cursor) error {
-			return r.verifyFactoryCode(ctx, client, s.Address, c.Hash)
+		VerifySource: func(ctx context.Context, s ingest.FactorySource, b ingest.FactoryBlock) error {
+			if historicalFactoryRaw(b.Raw) {
+				if s.Version != historicalFactoryVersion {
+					return nil // This deployment is filtered before admission.
+				}
+				return r.verifyHistoricalFactoryCode(ctx, s.Address, b.Raw)
+			}
+			return r.verifyFactoryCode(ctx, client, s.Address, b.Anchor.Hash)
 		},
 		KeepCandidate: func(c ingest.FactoryCandidate) bool {
+			if historicalFactoryRaw(c.Raw) && c.Version != historicalFactoryVersion {
+				return false
+			}
 			source, err := r.deployment(c.Factory)
 			return err == nil && source.AllowsTokens(c.Token0, c.Token1)
 		},
@@ -836,7 +856,17 @@ func (r *CatalogRuntime) makeDiscovery(client *rpc.Client, revision uint64, stag
 		return r.verifyAnchor(ctx, client, a)
 	}
 	options.ReadCurrent = func(ctx context.Context, c ingest.FactoryCandidate, a ingest.CatalogAnchor) (ingest.PoolAdmission, error) {
-		entry, err := r.readCurrent(ctx, client, c, a)
+		isHistorical := historicalFactoryRaw(c.Raw)
+		readCtx := ctx
+		if isHistorical {
+			var cancel context.CancelFunc
+			readCtx, cancel = historicalFactoryCurrentReadContext(ctx)
+			defer cancel()
+		}
+		entry, err := r.readCurrent(readCtx, client, c, a)
+		if err != nil && isHistorical && ctx.Err() == nil {
+			return ingest.PoolAdmission{}, ingest.ErrFactoryCandidateDeferred
+		}
 		if err == nil {
 			staged[c.ID] = entry
 		}

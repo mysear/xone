@@ -21,6 +21,7 @@ type factoryHTTPProof struct {
 	Receipts          []evm.Receipt
 	NativeEvidence    *evm.NativeReceiptEvidence `json:",omitempty"`
 	NativeSemanticsID string                     `json:",omitempty"`
+	Historical        *historicalFactorySeal     `json:",omitempty"`
 }
 
 // DiscoverHeight is the normal-source entry point: one bounded HTTP block and

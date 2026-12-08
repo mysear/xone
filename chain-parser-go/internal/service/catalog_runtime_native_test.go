@@ -61,6 +61,11 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 	case "ethereum-factory":
 		fixture := readNativeServiceFixture(t, "ethereum-26514149")
 		f := nativeServiceFromResults(t, "evm:1", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+		var parent evm.RawBlock
+		if err := json.Unmarshal(fixture["parent"], &parent); err != nil || parent.Hash != f.block.ParentHash {
+			t.Fatalf("missing Ethereum fee parent for %s: %v", f.block.Hash, err)
+		}
+		f.headers[parent.Number] = fixture["parent"]
 		return serveNativeServiceFixture(t, f)
 	case "ethereum-v2-factory":
 		fixture := readNativeServiceFixture(t, "ethereum-26514620")
@@ -574,6 +579,16 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 
 func serveNativeServiceFixture(t *testing.T, f *nativeServiceFixture) *nativeServiceFixture {
 	t.Helper()
+	heights := map[string]string{f.chain.Genesis: "0x0"}
+	for _, raw := range f.headers {
+		var header evm.RawBlock
+		if err := json.Unmarshal(raw, &header); err != nil {
+			t.Fatal(err)
+		}
+		if header.Hash != "" && header.Number != "" {
+			heights[header.Hash] = header.Number
+		}
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			ID     any
@@ -589,11 +604,14 @@ func serveNativeServiceFixture(t *testing.T, f *nativeServiceFixture) *nativeSer
 		case "eth_chainId":
 			id, _ := strconv.ParseUint(strings.TrimPrefix(f.chain.Key, "evm:"), 10, 64)
 			result = fmt.Sprintf("0x%x", id)
-		case "eth_getBlockByNumber":
+		case "eth_getBlockByNumber", "eth_getBlockByHash":
 			var tag string
 			var full bool
 			json.Unmarshal(q.Params[0], &tag)
 			json.Unmarshal(q.Params[1], &full)
+			if q.Method == "eth_getBlockByHash" {
+				tag = heights[tag]
+			}
 			if tag == "0x0" {
 				result = map[string]string{"hash": f.chain.Genesis}
 			} else if full {

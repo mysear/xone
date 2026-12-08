@@ -175,6 +175,27 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 		runtime.rpcSource = "dedicated_history_endpoints"
 	}
 	runtime.providerObservations = client.Providers
+	if catalog := s.catalogRuntime[key]; catalog != nil && catalog.options.HistoryClient != nil {
+		runtime.checkHistoricalFactory = func(ctx context.Context) (bool, error) {
+			worked, err := catalog.checkPendingHistoricalFactory(ctx)
+			if err != nil && ctx.Err() == nil {
+				s.log.Event("warn", "historical_factory_seal_pending", map[string]any{"chain_key": key, "error_code": err.Error()})
+			}
+			return worked, err
+		}
+		runtime.beforeRawRelease = func(ctx context.Context, receipt reducer.HistoryRawReceipt) error {
+			hints, err := queue.RawCandidates(ctx, receipt)
+			if err != nil {
+				return err
+			}
+			for _, hint := range hints {
+				if hint.Protocol == historicalFactoryVersion {
+					return catalog.retainHistoricalFactory(ctx, archive, receipt)
+				}
+			}
+			return nil
+		}
+	}
 	runtime.afterCommit = func(group string) {
 		source.mu.Lock()
 		if source.identityPending {

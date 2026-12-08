@@ -1898,6 +1898,39 @@ func (q *HistoryQueue) RawReceipt(ctx context.Context, group string) (HistoryRaw
 	return q.rawReceiptLocked(group)
 }
 
+func (q *HistoryQueue) confirmedRawReceiptLocked(receipt HistoryRawReceipt) (HistoryRawReceipt, error) {
+	saved, err := q.rawReceiptLocked(receipt.Group)
+	if err != nil {
+		return saved, err
+	}
+	a, _ := json.Marshal(saved)
+	b, _ := json.Marshal(receipt)
+	if !bytes.Equal(a, b) {
+		return saved, errors.New("HISTORY_RAW_PROOF_UNCONFIRMED")
+	}
+	return saved, nil
+}
+
+// RawCandidates reads the projection belonging to an exact durable receipt,
+// even if the live history scope has since moved to a different dataset.
+func (q *HistoryQueue) RawCandidates(ctx context.Context, receipt HistoryRawReceipt) ([]HistoryCandidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	q.store.mu.RLock()
+	defer q.store.mu.RUnlock()
+	if _, err := q.load(true); err != nil {
+		return nil, err
+	}
+	saved, err := q.confirmedRawReceiptLocked(receipt)
+	if err != nil {
+		return nil, err
+	}
+	var out []HistoryCandidate
+	err = q.readLocked(historyCandidateKey(saved.DatasetID, saved.Revision, saved.Block.Number), &out)
+	return out, err
+}
+
 // PreviousReplayInput resolves a raw input through its durable owner receipt.
 // A fresh-read retry or an absent index sends the claim back to the source.
 func (q *HistoryQueue) PreviousReplayInput(ctx context.Context, claim HistoryClaim) (HistoryRawReceipt, ingest.RawRef, error) {
@@ -2131,21 +2164,15 @@ func (q *HistoryQueue) AcknowledgeRaw(ctx context.Context, p HistoryRawReceipt) 
 	if _, e := q.load(true); e != nil {
 		return e
 	}
-	stored, e := q.rawReceiptLocked(p.Group)
-	if e != nil {
+	if _, e := q.confirmedRawReceiptLocked(p); e != nil {
 		return e
-	}
-	a, _ := json.Marshal(stored)
-	b, _ := json.Marshal(p)
-	if !bytes.Equal(a, b) {
-		return errors.New("HISTORY_RAW_PROOF_UNCONFIRMED")
 	}
 	batch := q.store.db.NewBatch()
 	defer batch.Close()
-	if e = batch.Set([]byte("history/raw-acks/"+p.Group), []byte(p.CommitID), nil); e != nil {
+	if e := batch.Set([]byte("history/raw-acks/"+p.Group), []byte(p.CommitID), nil); e != nil {
 		return e
 	}
-	if e = ctx.Err(); e != nil {
+	if e := ctx.Err(); e != nil {
 		return e
 	}
 	return q.store.commitOwnerBatch(batch)

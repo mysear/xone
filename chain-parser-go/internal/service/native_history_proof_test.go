@@ -150,6 +150,8 @@ func TestNativeHistoryActualPublicOwnedArchiveAndReplay(t *testing.T) {
 func TestNativeHistoryFallbackRetainsBothSourcesAndReplaysOffline(t *testing.T) {
 	f := nativeServicePublicFixture(t, "ethereum-factory")
 	peer := nativeServicePublicFixture(t, "ethereum-factory")
+	// This block requires a fee parent and closing body reads for both witnesses.
+	f.chain.NativeProof.MaxBytes = 64 << 20
 	r := nativeServiceCatalog(t, f)
 	client := rpc.New([]string{f.client.URLs[0], peer.client.URLs[0]}, 10*time.Second, 16<<20)
 	h := &historyPublicSource{adapter: evm.Adapter{Client: client, Chain: f.chain}, recorder: newRawRecorder(f.chain.Key, r.options.Archive), maxBytes: 16 << 20}
@@ -160,6 +162,10 @@ func TestNativeHistoryFallbackRetainsBothSourcesAndReplaysOffline(t *testing.T) 
 	ctx := context.WithValue(context.Background(), rawCaptureKey{}, group)
 	batch, _, err := h.read(ctx, f.height(t))
 	if err != nil {
+		var witness *evm.NativeWitnessError
+		if errors.As(err, &witness) {
+			t.Fatalf("%s witness %d at %s: %v", witness.Phase, witness.WitnessIndex, witness.HeightTag, errors.Unwrap(witness))
+		}
 		t.Fatal(err)
 	}
 	var proof ingest.RawRef
@@ -182,7 +188,9 @@ func TestNativeHistoryFallbackRetainsBothSourcesAndReplaysOffline(t *testing.T) 
 		if err := json.Unmarshal(encoded, &observation); err != nil {
 			t.Fatal(err)
 		}
-		if observation.Method == "eth_getBlockByNumber" && string(observation.Params) == fmt.Sprintf(`[%q,true]`, f.block.Number) {
+		byNumber := observation.Method == "eth_getBlockByNumber" && string(observation.Params) == fmt.Sprintf(`[%q,true]`, f.block.Number)
+		byHash := observation.Method == "eth_getBlockByHash" && string(observation.Params) == fmt.Sprintf(`[%q,true]`, f.block.Hash)
+		if byNumber || byHash {
 			if observation.Status == http.StatusServiceUnavailable {
 				failedSource = pin.Raw.Owner.ProviderID
 			} else if observation.Status == 0 {

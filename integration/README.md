@@ -233,6 +233,8 @@ python3.11 -B integration/tools/acceptance/parser_pool_witness.py \
 
 Slipstream 的固定用例核对配置窗口内的完整 ticks、所有观察数组位置、动态及 unstaked 费模块、逐 origin 费用和账本状态。LFJ 核对所有非空 bin、双向边界、费用参数及 Parser 发布的 Oracle 当前与下一条样本。报告保留观察条数，空环和未启用的样本可据此识别。若采集启用了专用 proof RPC，其主机指纹也用于检查见证来源。
 
+Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工厂配置。启用历史任务后，在 `history.evm_rpc_urls` 的 `evm:8453` 下配置两个独立运营方的归档 RPC。历史任务核验并封存旧创池证据，正常 owner 在当前锚点读取池状态，再通过常规池范围扩展提交。固定 `slipstream-swaps-follow` 窗口仍要求原窗口各锚点的状态证明。
+
 `--require-stage1-evidence` 同时检查 8 条链、16 个组合的窗口回放、同一 EVM 用例的状态及重启、Solana 精确池范围和交接、BSC 持久回执验签及本次受控故障演练。BSC 使用 `--bsc-parlia-capture DIR ROOT COMMIT --source-evidence-bin BIN`，信任根与提交摘要从目录之外提供。汇总始终记录缺项。主网 SLO、物理故障域和同一发布构建的来源仍有各自的验收。
 
 使用本机受控区块源和 PostgreSQL、Kafka，可单独验收解析持久化、撤权、同盘恢复、旧主隔离以及两个 Router 消费新主的状态引用。

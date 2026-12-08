@@ -25,7 +25,7 @@ func factoryFixture(t *testing.T) (*FactoryDiscovery, FactoryBlock, *atomic.Int3
 	var published atomic.Int32
 	options := FactoryOptions{Sources: []FactorySource{{Chain: "evm:1", Address: factoryAddr(10), Version: UniswapV2Factory, ProvenanceID: "verified-deployment"}}, Archive: archive,
 		Limits:      FactoryLimits{Timeout: time.Second, MaxReceipts: 16, MaxLogs: 32, MaxBytes: 1 << 20, MaxCandidates: 16, MaxPools: 16},
-		VerifyBlock: func(context.Context, FactoryBlock) error { return nil }, VerifySource: func(context.Context, FactorySource, Cursor) error { return nil }, VerifyCurrent: func(context.Context, CatalogAnchor) error { return nil },
+		VerifyBlock: func(context.Context, FactoryBlock) error { return nil }, VerifySource: func(context.Context, FactorySource, FactoryBlock) error { return nil }, VerifyCurrent: func(context.Context, CatalogAnchor) error { return nil },
 		ReadCurrent: func(ctx context.Context, c FactoryCandidate, a CatalogAnchor) (PoolAdmission, error) {
 			return PoolAdmission{Candidate: c, At: a, StateDigest: headHash("ef")}, nil
 		},
@@ -125,7 +125,7 @@ func TestFactoryRejectsFalseSourcesLocationsVersionsAndRemoved(t *testing.T) {
 			case "source":
 				log.Address = factoryAddr(99)
 			case "provenance":
-				d.options.VerifySource = func(context.Context, FactorySource, Cursor) error { return errors.New("code proof mismatch") }
+				d.options.VerifySource = func(context.Context, FactorySource, FactoryBlock) error { return errors.New("code proof mismatch") }
 			case "block-proof":
 				d.options.VerifyBlock = func(context.Context, FactoryBlock) error { return errors.New("receipt proof mismatch") }
 			case "removed":

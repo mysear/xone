@@ -71,6 +71,7 @@ func maintenanceFixtureWithConfig(t *testing.T, configure func(*config.Config, *
 	}
 	receipt := &types.Receipt{Type: 0, Status: 1, CumulativeGasUsed: 21000, Logs: []*types.Log{}}
 	receipt.Bloom = types.CreateBloom(receipt)
+	next.GasUsed = receipt.CumulativeGasUsed
 	next.TxHash = types.DeriveSha(types.Transactions{tx}, trie.NewStackTrie(nil))
 	next.ReceiptHash = types.DeriveSha(types.Receipts{receipt}, trie.NewStackTrie(nil))
 	staleNext := mk(101, base.Hash())

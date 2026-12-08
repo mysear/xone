@@ -596,7 +596,7 @@ func runtimeQueueFixtureWithSeed(t *testing.T, seeded bool) (*Service, config.Ch
 	proof.Header.Number = "0xb"
 	proof.Header.Hash = runtimeHash("e")
 	proof.Header.ParentHash = runtimeHash("c")
-	proof.Header.Timestamp = fmt.Sprintf("0x%x", time.Now().Unix())
+	proof.Header.Timestamp = fmt.Sprintf("0x%x", snap.Reference.Block.TimestampMS/1000+1)
 	proof.Receipts[0].BlockHash = proof.Header.Hash
 	for i := range proof.Receipts[0].Logs {
 		proof.Receipts[0].Logs[i].BlockHash = proof.Header.Hash

@@ -178,7 +178,7 @@ type FactoryOptions struct {
 	Archive       *Archive
 	Limits        FactoryLimits
 	VerifyBlock   func(context.Context, FactoryBlock) error
-	VerifySource  func(context.Context, FactorySource, Cursor) error
+	VerifySource  func(context.Context, FactorySource, FactoryBlock) error
 	KeepCandidate func(FactoryCandidate) bool
 	VerifyCurrent func(context.Context, CatalogAnchor) error
 	// ReadCurrent must prove deployed pool identity, factory membership, tokens,
@@ -378,7 +378,7 @@ func (d *FactoryDiscovery) Discover(ctx context.Context, b FactoryBlock) ([]Fact
 			continue
 		}
 		if !checked[source.Address] {
-			if err := d.options.VerifySource(ctx, source, b.Anchor); err != nil {
+			if err := d.options.VerifySource(ctx, source, b); err != nil {
 				return nil, err
 			}
 			checked[source.Address] = true
