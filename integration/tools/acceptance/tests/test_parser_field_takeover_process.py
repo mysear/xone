@@ -1,4 +1,4 @@
-"""Observe a controlled takeover between two normal Go Parser processes."""
+"""Observe controlled takeovers between normal Go or Rust Parser processes."""
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
@@ -13,20 +13,24 @@ import tempfile
 import time
 import unittest
 
-TOOLS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(TOOLS))
+TESTS = Path(__file__).resolve().parent
+TOOLS = TESTS.parent
+sys.path[:0] = [str(TOOLS), str(TESTS)]
 from configuration import ROOT, config_for
 from infrastructure import Infrastructure, port
+from parser_field_evidence import owner_status
 from parser_field_sampler import atomic_json
-from r01_public_catalog_solana_process import read_http
+from parser_tls_process import origin, parser_config, tls_context, verified_http
+from r01_public_catalog_solana_process import archived_live_bank_inputs, make_configs, read_http
 from r04_solana_head_first_recovery import await_http, running
 from r04_verified_recovery_process import stop
 from reorg_smoke import Chain, GENESIS, POOL, TOKEN0, TOKEN1, await_condition
+from test_parser_field_process import FinalizedBankRPC
+from tls_authority_fixture import TLSAuthorityFixture
 
 
 CHAIN = 'evm:31337'
 TOPIC = 'canonical.evm-31337.v1'
-STATUS = f'/internal/chains/{CHAIN}/status'
 
 
 @contextmanager
@@ -40,7 +44,7 @@ def rpc_endpoint(server):
             server.server_close()
 
 
-def owner_config(directory, infra, source, instance):
+def go_owner_config(directory, infra, source, instance):
     config = config_for('chain-parser-go', directory, secrets.token_urlsafe(32), port())
     config['history']['enabled'] = False
     config['startup']['max_baseline_age_ms'] = 120_000
@@ -62,27 +66,75 @@ def owner_config(directory, infra, source, instance):
     return config
 
 
+def owner_read(owner, path, timeout=0.5):
+    url = owner['url'] + path
+    if owner['client_tls'] is not None:
+        return verified_http(url, owner['token'], owner['context'])
+    return read_http(url, owner['token'], timeout=timeout)
+
+
+def start_owners(stack, binary, root, configs, client_tls=None):
+    context = tls_context(client_tls) if client_tls else None
+    owners = {}
+    for role, config in configs.items():
+        chain, = config['chains']
+        owner = dict(process=stack.enter_context(running(str(binary), root / role, config)),
+                     url=origin(config), token=config['api']['auth_token'], chain=chain,
+                     status_path=f"/internal/chains/{chain['key']}/status", client_tls=client_tls, context=context)
+        owner['status_before'] = await_http(
+            owner['process'], lambda: owner_read(owner, owner['status_path']),
+            lambda result: owner_status({'status': result.get('http_status')}, result.get('body'),
+                                        chain['key'].startswith('solana:'))[0] is (role == 'old'),
+            time.monotonic() + 25, role,
+        )
+        owners[role] = owner
+    return owners
+
+
 @contextmanager
-def takeover_fixture(binary, root):
+def go_takeover_fixture(binary, root):
     with Infrastructure(topics=(TOPIC,)) as infra, ExitStack() as stack:
         chain = Chain()
         source = stack.enter_context(rpc_endpoint(chain.provider(False)))
         witness = stack.enter_context(rpc_endpoint(chain.provider(True)))
-        owners = {}
-        for role in ('old', 'new'):
-            directory = root / role
-            config = owner_config(directory, infra, source, f'field-{role}')
-            url = 'http://' + config['api']['listen']
-            token = config['api']['auth_token']
-            process = stack.enter_context(running(str(binary), directory, config))
-            before = await_http(
-                process, lambda: read_http(url + STATUS, token, timeout=0.5),
-                lambda result: result.get('http_status') == 200
-                and result.get('body', {}).get('ready') is (role == 'old'),
-                time.monotonic() + 20, role,
-            )
-            owners[role] = dict(process=process, url=url, token=token, status_before=before)
-        yield chain, witness, owners
+        configs = {role: go_owner_config(root / role, infra, source, f'field-{role}') for role in ('old', 'new')}
+
+        def advance():
+            chain.head = 102
+            block = chain.block(chain.head)
+            return dict(chain_key=CHAIN, number_or_slot=chain.head, hash=block['hash'],
+                        parent_hash=block['parentHash'], timestamp_ms=int(block['timestamp'], 16) * 1000)
+
+        yield advance, witness, start_owners(stack, binary, root, configs)
+
+
+@contextmanager
+def rust_takeover_fixture(binary, root):
+    with TLSAuthorityFixture(owner_http_tls=True) as infra, archived_live_bank_inputs() as inputs, ExitStack() as stack:
+        bank = FinalizedBankRPC('cpmm', **inputs)
+        bank.advance(1)
+        source = stack.enter_context(rpc_endpoint(bank.serve()))
+        witness = stack.enter_context(rpc_endpoint(bank.serve()))
+        # Both fixture server profiles identify localhost and have different private keys.
+        identities = {'old': infra.http_tls_fields('rust'), 'new': infra.http_tls_fields('go')}
+        configs = {}
+        for role, identity in identities.items():
+            parser = make_configs(bank, root / role, source, port(), port(), secrets.token_urlsafe(32))['parser']
+            parser_config(parser, infra, 'rust')
+            parser['api']['tls'] = identity
+            parser['control'].update(instance_id=f'field-rust-{role}', lease_ttl_ms=12_000,
+                                     renewal_ms=1000, min_commit_remaining_ms=7000)
+            parser['journal']['poll_interval_ms'] = 200
+            parser['journal']['kafka'].update(replica_id=f'field-rust-{role}', transaction_timeout_ms=4000)
+            configs[role] = parser
+        chain_key = configs['old']['chains'][0]['key']
+
+        def advance():
+            bank.advance(1)
+            return dict(chain_key=chain_key, number_or_slot=bank.slot, hash=bank.block['blockhash'],
+                        parent_hash=bank.block['previousBlockhash'], timestamp_ms=bank.block['blockTime'] * 1000)
+
+        yield advance, witness, start_owners(stack, binary, root, configs, infra.http_tls_fields('router'))
 
 
 def sha256(data):
@@ -101,24 +153,24 @@ def signal_receipt(process, action):
                 finished_monotonic_ns=time.monotonic_ns())
 
 
-def write_policies(root, owners, witness):
+def write_policies(root, owners, witness, sample_count):
     old_ref = owners['old']['status_before']['snapshot_ref']
     side_policies = {}
     tokens = {}
     digests = {}
     for role, owner in owners.items():
-        config = read_http(owner['url'] + '/internal/config', owner['token'], timeout=2)
+        config = owner_read(owner, '/internal/config', timeout=2)
         if config['http_status'] != 200:
             raise RuntimeError(f'{role} Parser configuration is unavailable')
         identity = config['body']
         side_policies[role] = root / f'{role}-policy.json'
         digests[role] = write_evidence(side_policies[role], dict(
-            version=1, scope='LOCAL_CONTROLLED', chain_key=CHAIN, genesis_hash=GENESIS,
+            version=1, scope='LOCAL_CONTROLLED', chain_key=owner['chain']['key'], genesis_hash=owner['chain']['genesis_hash'],
             confirmation_tag='finalized', parser_url_sha256=sha256(owner['url'].encode('utf-8')),
             witness_url_sha256=sha256(witness.encode('utf-8')), config_public_hash=identity['public_hash'],
             config_release=identity['release'], assignment_version=old_ref['owner_assignment_version'],
             scope_hash=old_ref['scope_hash'], adapter_set_hash=old_ref['adapter_set_hash'],
-            sample_count=32, interval_ms=250, max_sample_ms=500 if role == 'old' else 1000,
+            sample_count=sample_count, interval_ms=250, max_sample_ms=500 if role == 'old' else 1000,
             max_state_age_ms=60_000, max_head_age_ms=60_000, max_block_lag=0,
             max_future_skew_ms=1000, clock_uncertainty_ms=5, min_qualified_samples=1,
         ))
@@ -138,12 +190,28 @@ def write_policies(root, owners, witness):
     return args, tokens, event_id
 
 
-@unittest.skipUnless(os.environ.get('XONE_PARSER_FIELD_TAKEOVER_TEST') == '1',
-                     'set XONE_PARSER_FIELD_TAKEOVER_TEST=1 to run the local PG/Kafka takeover')
+def parser_tls_arguments(owners):
+    return [arg for role, owner in owners.items() if owner['client_tls'] is not None
+            for field in ('ca_file', 'cert_file', 'key_file')
+            for arg in (f'--{role}-parser-tls-{field.replace("_", "-")}', owner['client_tls'][field])]
+
+
 class ParserFieldTakeoverProcessTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('XONE_PARSER_FIELD_TAKEOVER_TEST') == '1',
+                         'set XONE_PARSER_FIELD_TAKEOVER_TEST=1 to run the local Go PG/Kafka takeover')
     def test_go_owner_takeover_collects_and_replays(self):
-        binary = Path(os.environ.get('XONE_FIELD_GO_PARSER', str(ROOT / 'chain-parser-go/bin/chain-parser-go'))).resolve()
-        self.assertTrue(binary.is_file() and os.access(binary, os.X_OK), f'normal Go Parser unavailable: {binary}')
+        self.assert_takeover(go_takeover_fixture, 'XONE_FIELD_GO_PARSER', 'chain-parser-go/bin/chain-parser-go',
+                             'takeover', sample_count=32, standby_timeout=18)
+
+    @unittest.skipUnless(os.environ.get('XONE_PARSER_FIELD_RUST_TAKEOVER_TEST') == '1',
+                         'set XONE_PARSER_FIELD_RUST_TAKEOVER_TEST=1 to run the local Rust mTLS PG/Kafka takeover')
+    def test_rust_owner_mtls_takeover_collects_and_replays(self):
+        self.assert_takeover(rust_takeover_fixture, 'XONE_FIELD_RUST_PARSER', 'chain-parser-rust/target/debug/chain-parser-rust',
+                             'takeover-rust', sample_count=44, standby_timeout=25)
+
+    def assert_takeover(self, fixture, variable, default, artifact_name, *, sample_count, standby_timeout):
+        binary = Path(os.environ.get(variable, str(ROOT / default))).resolve()
+        self.assertTrue(binary.is_file() and os.access(binary, os.X_OK), f'normal Parser unavailable: {binary}')
         cli = [sys.executable, '-B', str(TOOLS / 'parser_field_takeover.py')]
         with tempfile.TemporaryDirectory(prefix='xone-field-takeover-') as temporary:
             root = Path(temporary)
@@ -151,15 +219,16 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
             collector_log = root / 'collector.log'
             fault_receipt = root / 'fault-receipt.json'
             restoration_receipt = root / 'restoration-receipt.json'
-            with takeover_fixture(binary, root) as (chain, witness, owners):
-                command_args, tokens, event_id = write_policies(root, owners, witness)
+            with fixture(binary, root) as (advance, witness, owners):
+                command_args, tokens, event_id = write_policies(root, owners, witness, sample_count)
                 old, new = owners['old'], owners['new']
                 old_ref = old['status_before']['snapshot_ref']
                 with collector_log.open('w', encoding='utf-8') as log:
                     collector = subprocess.Popen(
                         [*cli, 'collect', *command_args, '--old-parser-url', old['url'],
                          '--new-parser-url', new['url'], '--old-token-file', str(tokens['old']),
-                         '--new-token-file', str(tokens['new']), '--witness-url', witness, '--output', str(output)],
+                         '--new-token-file', str(tokens['new']), '--witness-url', witness, '--output', str(output),
+                         *parser_tls_arguments(owners)],
                         cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                     )
                     try:
@@ -178,22 +247,22 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                         self.assertIsNone(old_process.poll())
                         try:
                             receipt = signal_receipt(old_process, signal.SIGSTOP)
-                            chain.head = 102
+                            expected = advance()
                             receipt.update(version=1, event_id=event_id, nonce=arm['nonce'],
-                                           controlled_head=chain.head)
+                                           controlled_head=expected['number_or_slot'])
                             fault_digest = write_evidence(fault_receipt, receipt)
                             atomic_json(output / 'fault-ack.json', dict(
                                 version=1, event_id=event_id, nonce=arm['nonce'], fault_evidence_sha256=fault_digest,
                             ))
                             first = await_http(
-                                new['process'], lambda: read_http(new['url'] + STATUS, new['token'], timeout=0.5),
+                                new['process'], lambda: owner_read(new, new['status_path']),
                                 lambda value: value.get('http_status') == 200
                                 and value.get('body', {}).get('ready') is True,
-                                time.monotonic() + 18, 'standby takeover',
+                                time.monotonic() + standby_timeout, 'standby takeover',
                             )['snapshot_ref']
                             self.assertGreater(first['writer_epoch'], old_ref['writer_epoch'])
-                            self.assertEqual(first['block']['number_or_slot'], chain.head)
-                            self.assertEqual(first['block']['hash'], chain.block(chain.head)['hash'])
+                            self.assertGreater(first['journal_seq'], old_ref['journal_seq'])
+                            self.assertEqual(first['block'], expected)
                         finally:
                             # Resume even if a capture assertion fails so normal cleanup can terminate the process.
                             if old_process.poll() is None:
@@ -208,9 +277,14 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
             capture = output / 'capture.json'
             report = json.loads((output / 'report.json').read_bytes())
             self.assertEqual(report['scope'], 'LOCAL_CONTROLLED')
+            self.assertEqual(report['chain_key'], old_ref['block']['chain_key'])
             self.assertEqual(report['verdict'], 'PASS')
             self.assertGreater(report['old_unreachable_samples'], 0)
             self.assertTrue(report['old_read_rejection_verified'])
+            raw_return = json.loads(capture.read_bytes())['old_return']
+            self.assertEqual(raw_return['live']['status'], 200)
+            self.assertEqual(raw_return['baseline']['status'], 503)
+            self.assertEqual(raw_return['bootstrap']['status'], 503)
             self.assertGreater(report['new_fence']['writer_epoch'], old_ref['writer_epoch'])
             self.assertGreater(report['first_qualified_upper_ms'], 0)
             self.assertGreaterEqual(report['serving_handoff_upper_ms'], report['first_qualified_upper_ms'])
@@ -226,7 +300,7 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
             self.assertEqual(json.loads(replay.stdout), report)
             artifact_root = os.environ.get('XONE_FIELD_ARTIFACTS')
             if artifact_root:
-                destination = Path(artifact_root) / 'takeover'
+                destination = Path(artifact_root) / artifact_name
                 destination.mkdir(mode=0o700, parents=True)
                 for source in (root / 'policy.json', root / 'old-policy.json', root / 'new-policy.json',
                                fault_receipt, restoration_receipt, capture, output / 'report.json'):

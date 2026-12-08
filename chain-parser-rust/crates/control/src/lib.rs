@@ -329,6 +329,9 @@ impl Postgres {
         .await
     }
     pub async fn check_committed_reference(&self, l: &Lease, r: &SnapshotRef) -> Result<()> {
+        if r.writer_epoch != l.writer_epoch {
+            return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
+        }
         self.check_scope_authority(
             l,
             OwnerFence {
@@ -524,6 +527,15 @@ mod tests {
         );
         read.unwrap();
         check.unwrap();
+        let mut wrong_writer = reference.clone();
+        wrong_writer.writer_epoch += 1;
+        assert_eq!(
+            pg.check_committed_reference(&lease, &wrong_writer)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_MISMATCH"
+        );
         let first = first.unwrap();
         assert!(!Arc::ptr_eq(&first, &closed));
         assert!(Arc::ptr_eq(&first, &second.unwrap()));

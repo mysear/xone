@@ -11,8 +11,8 @@ import time
 from parser_build_manifest import file_identity, unique_object
 from parser_field_evidence import (CaptureReader, bracket, digest, fields, matches, owner_status, report_capture,
                                    require, sample_report, uint, validate_policy)
-from parser_field_sampler import (MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, atomic_json, configured_sampler, endpoint,
-                                  pinned_json)
+from parser_field_sampler import (MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, add_parser_tls_arguments, atomic_json,
+                                  configured_sampler, endpoint, parser_tls_from_args, pinned_json)
 
 
 ROLES = ('old', 'new')
@@ -207,8 +207,12 @@ def initial_observation(sampler, capture):
 
 def collect(args, policy, sides):
     started = time.monotonic()
-    samplers = {role: configured_sampler(sides[role], getattr(args, role + '_parser_url'), args.witness_url,
-                                         getattr(args, role + '_token_file'), started=started) for role in ROLES}
+    samplers = {
+        role: configured_sampler(sides[role], getattr(args, role + '_parser_url'), args.witness_url,
+                                 getattr(args, role + '_token_file'), started=started,
+                                 parser_tls=parser_tls_from_args(args, role + '-parser'))
+        for role in ROLES
+    }
     require(len({endpoint(getattr(args, role + '_parser_url'), sides[role]['parser_url_sha256'], parser=True)[:2]
                  for role in ROLES}) == 2, 'TAKEOVER_DISTINCT_PARSER_ENDPOINTS')
     args.output.mkdir(mode=0o700)
@@ -251,6 +255,7 @@ def main():
     for role in ROLES:
         capture.add_argument('--' + role + '-parser-url', required=True)
         capture.add_argument('--' + role + '-token-file', type=Path)
+        add_parser_tls_arguments(capture, role + '-parser')
     capture.add_argument('--witness-url', required=True)
     capture.add_argument('--output', required=True, type=Path)
     replay = commands.add_parser('replay')

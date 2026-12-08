@@ -4,12 +4,14 @@
 import argparse
 import base64
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 from http.client import HTTPException
 import ipaddress
 import json
 from pathlib import Path
 import signal
+import ssl
 import stat
 import sys
 import time
@@ -76,6 +78,44 @@ def read_token(path):
     return token.decode('ascii')
 
 
+@dataclass(frozen=True, repr=False)
+class ParserTLS:
+    ca_file: Path
+    cert_file: Path
+    key_file: Path
+
+    def context(self):
+        # Start with an empty trust store. Only the supplied issuer can qualify
+        # the Parser's HTTPS hostname, even when the host trust store differs.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.hostname_checks_common_name = False
+        try:
+            for path in (self.ca_file, self.cert_file, self.key_file):
+                require(Path(path).is_file(), 'invalid Parser TLS credentials')
+            context.load_verify_locations(cafile=self.ca_file)
+            # Unattended collection must never pause to ask for a password.
+            context.load_cert_chain(self.cert_file, self.key_file, password=b'')
+        except (OSError, TypeError, ValueError):
+            raise ValueError('invalid Parser TLS credentials') from None
+        return context
+
+
+def add_parser_tls_arguments(command, prefix='parser'):
+    command.add_argument(f'--{prefix}-tls-ca-file', type=Path)
+    command.add_argument(f'--{prefix}-tls-cert-file', type=Path)
+    command.add_argument(f'--{prefix}-tls-key-file', type=Path)
+
+
+def parser_tls_from_args(args, prefix='parser'):
+    name = prefix.replace('-', '_')
+    files = tuple(getattr(args, f'{name}_tls_{part}_file', None) for part in ('ca', 'cert', 'key'))
+    if all(path is None for path in files):
+        return None
+    require(all(path is not None for path in files), 'Parser TLS requires CA, certificate and key files together')
+    return ParserTLS(*files)
+
+
 def atomic_json(path, data):
     temporary = path.with_suffix('.tmp')
     with temporary.open('x', encoding='utf-8') as stream:
@@ -105,21 +145,27 @@ def request_deadline(deadline):
 
 
 class Sampler:
-    def __init__(self, policy, parser_url, witness_url, token, *, started=None):
+    def __init__(self, policy, parser_url, witness_url, token, *, started=None, parser_tls=None):
+        if policy.get('scope') == 'FIELD' or parser_tls is not None:
+            require(parse.urlsplit(parser_url).scheme == 'https', 'Parser TLS and FIELD collection require HTTPS')
         self.policy = policy
         self.parser_url = parser_url.rstrip('/')
         self.witness_url = witness_url
         self.token = token
         self.solana = policy['chain_key'].startswith('solana:')
         self.chain_route = '/internal/chains/' + parse.quote(policy['chain_key'], safe=':')
-        self.opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+        self.witness_opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+        parser_handlers = [request.ProxyHandler({}), NoRedirect()]
+        if parser_tls is not None:
+            parser_handlers.append(request.HTTPSHandler(context=parser_tls.context()))
+        self.parser_opener = request.build_opener(*parser_handlers)
         self.started = time.monotonic() if started is None else started
         self.remaining_bytes = MAX_CAPTURE_BODY_BYTES
 
     def offset(self):
         return int((time.monotonic() - self.started) * 1000)
 
-    def exchange(self, url, wire_request, deadline, *, data=None, headers=None):
+    def exchange(self, opener, url, wire_request, deadline, *, data=None, headers=None):
         started = self.offset()
         started_unix_ms = time.time_ns() // 1_000_000
         http_status = None
@@ -130,7 +176,7 @@ class Sampler:
             with request_deadline(deadline) as remaining:
                 message = request.Request(url, data=data, headers=headers or {}, method='POST' if data else 'GET')
                 try:
-                    response = self.opener.open(message, timeout=remaining)
+                    response = opener.open(message, timeout=remaining)
                 except error.HTTPError as response_error:
                     response = response_error
                 with response:
@@ -159,12 +205,12 @@ class Sampler:
         headers = {'Accept': 'application/json'}
         if self.token is not None:
             headers['Authorization'] = 'Bearer ' + self.token
-        return self.exchange(self.parser_url + path, {'path': path}, deadline, headers=headers)
+        return self.exchange(self.parser_opener, self.parser_url + path, {'path': path}, deadline, headers=headers)
 
     def rpc_read(self, method, params, deadline):
         call = {'method': method, 'params': params}
         encoded = json.dumps({'jsonrpc': '2.0', 'id': 1, **call}, separators=(',', ':')).encode()
-        captured, reply = self.exchange(self.witness_url, call, deadline, data=encoded,
+        captured, reply = self.exchange(self.witness_opener, self.witness_url, call, deadline, data=encoded,
                                         headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
         if reply.get('jsonrpc') != '2.0' or type(reply.get('id')) is not int or reply['id'] != 1 or 'error' in reply:
             return captured, None
@@ -208,7 +254,7 @@ class Sampler:
                     head_recheck=head_recheck)
 
 
-def configured_sampler(policy, parser_url, witness_url, token_file, *, started=None):
+def configured_sampler(policy, parser_url, witness_url, token_file, *, started=None, parser_tls=None):
     parser_host, parser_port, _ = endpoint(parser_url, policy['parser_url_sha256'], parser=True)
     witness_host, witness_port, witness_local = endpoint(witness_url, policy['witness_url_sha256'])
     require((parser_host, parser_port) != (witness_host, witness_port), 'Parser and witness must use separate endpoints')
@@ -216,11 +262,12 @@ def configured_sampler(policy, parser_url, witness_url, token_file, *, started=N
         owner_hosts = [parser_host, *(normalized_host(host)[0] for host in policy['source_operators']['owner_hosts'])]
         require(not witness_local and known_rpc_operator(witness_host) not in map(known_rpc_operator, owner_hosts),
                 'field witness must use an HTTPS host separate from the approved owner sources')
-    return Sampler(policy, parser_url, witness_url, read_token(token_file), started=started)
+    return Sampler(policy, parser_url, witness_url, read_token(token_file), started=started, parser_tls=parser_tls)
 
 
 def collect(args, policy):
-    sampler = configured_sampler(policy, args.parser_url, args.witness_url, args.parser_token_file)
+    sampler = configured_sampler(policy, args.parser_url, args.witness_url, args.parser_token_file,
+                                 parser_tls=parser_tls_from_args(args))
     output = args.output
     output.mkdir(mode=0o700)
     capture = dict(version=1, policy_sha256=args.policy_sha256, opening=sampler.identity(), samples=[])
@@ -243,6 +290,7 @@ def main():
     capture = commands.add_parser('collect')
     capture.add_argument('--parser-url', required=True)
     capture.add_argument('--parser-token-file', type=Path)
+    add_parser_tls_arguments(capture)
     capture.add_argument('--witness-url', required=True)
     capture.add_argument('--output', type=Path, required=True)
     replay = commands.add_parser('replay')

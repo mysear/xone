@@ -331,6 +331,18 @@ Router 同行检查点使用独立私网地址、双向 TLS 和专用 Bearer。K
 
 路由鉴权、慢握手和 Kafka 定向回归通过。Kafka 用例将两个真实提交的引用和游标交叉配对，冷 Router 保持未就绪，配对纠正后才恢复。首批严格主网覆盖仍为 12/16。固定 Base Slipstream 窗口的历史证明和重启、Solana 三组的同节点冻结 Bank 与 Yellowstone 和独立 finalized 见证，以及现场独立故障域和主网 SLO 仍待验收。 [配对回归](integration/artifacts/local/parser-round27.B5OrckOi/router-reconnect-kafka-retention.test.log)
 
+### 解析阶段集中验收第二十八轮（2026-12-08）
+
+现场状态采样和接管采集接入 Parser 的 HTTPS 双向 TLS。接管按旧主和备主分别配置受信 CA 与客户端证书，两端的 Bearer 仅用于各自 Parser。独立 RPC 见证沿用单独的 HTTPS 客户端。现场政策要求 HTTPS，离线复验仍使用原政策和采集证据。 [采集入口](integration/README.md#解析现场状态采样) · [接管入口](integration/README.md#解析接管状态复验)
+
+Rust 的已提交状态读取要求本地引用的 `writer_epoch` 与 PostgreSQL 当前持有租约一致。隔离 PostgreSQL 16 回归在连接重建后成功核对原引用，并拒绝仅修改写入代际的引用。 [读门禁](chain-parser-rust/crates/control/src/lib.rs) · [数据库回归](integration/artifacts/local/parser-round28.hGlISWJ8/control-writer-fence-reconnect.test.log)
+
+基于最终 Rust 构建的双实例 mTLS 联验通过。首次合格上界为 12,651 毫秒，完整读接管上界为 21,100 毫秒。旧主恢复可达后，链状态、基线和 Bootstrap 均返回 503，新主保持合格。停止服务后复验得到同一报告。Go 复用已核验摘要的正常二进制，两次 mTLS 样本均合格并离线复验。定向检查覆盖客户端证书和 Bearer 隔离、代理和重定向防护、错误 CA 和主机名以及缺少 SAN 的拒绝。 [Rust 接管](integration/artifacts/local/parser-round28.hGlISWJ8/final-captures/takeover-rust/report.json) · [Go 采样](integration/artifacts/local/parser-round28.hGlISWJ8/captures/evm-mtls/report.json) · [构建摘要](integration/artifacts/local/parser-round28.hGlISWJ8/final-service-binaries.json)
+
+本轮证明正常 Parser 在本地 PostgreSQL 与 Kafka 下的接管、读隔离和采样。跨故障域的生产部署、备用解析器持续消费并维护私有 KV、主网 SLO、固定 Base 历史证明与 Solana 三组同节点证据继续按设计验收。严格主网覆盖仍为 12/16。
+
+原 Go 回环 HTTP 接管也通过复验。本机明文 Kafka 夹具未能创建测试主题，复验沿用 Go 的 HTTP 采集及接管逻辑，将 PostgreSQL 和 Kafka 切换为本机 mTLS 夹具。 [Go HTTP 接管报告](integration/artifacts/local/parser-round28.hGlISWJ8/captures/takeover/report.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

@@ -297,12 +297,16 @@ Go Parser 使用 Kafka 时，当前态返回前从 PostgreSQL 核对租约及提
 python3.11 -B integration/tools/acceptance/parser_field_sampler.py collect \
   --policy /path/to/approved-policy.json --policy-sha256 "$approved_policy_sha256" \
   --parser-url "$parser_instance_url" --parser-token-file /path/to/parser-token \
+  --parser-tls-ca-file /path/to/parser-ca.pem \
+  --parser-tls-cert-file /path/to/sampler-client.pem --parser-tls-key-file /path/to/sampler-client.key \
   --witness-url "$independent_rpc_url" --output /path/to/new-field-capture
 
 python3.11 -B integration/tools/acceptance/parser_field_sampler.py replay \
   --policy /path/to/approved-policy.json --policy-sha256 "$approved_policy_sha256" \
   --capture /path/to/new-field-capture/capture.json --capture-sha256 "$approved_capture_sha256"
 ```
+
+采集使用与 Parser 服务端证书 SAN 匹配的 HTTPS 地址，客户端证书、私钥和批准的 CA 三项一并提供。见证 RPC 使用独立连接和常规证书验证，Parser 的证书及 Bearer 只用于 Parser 请求。受控回环场景仍可使用显式 HTTP。离线复核只读取已固定摘要的政策和采集记录。
 
 采集目录以私有权限保存 `capture.json` 和 `report.json`。离线入口从原请求、响应、墙钟和单调计时复算报告。每次采样核对公开状态、独立头及同高度或同槽位的规范锚点。冲突样本复核同一实例是否继续公开相同引用。EVM `latest` 和 `safe` 样本另复读最初的见证头。报告单列合格、错误 ready、未就绪和证据不足。Solana 的槽位差单独展示，实际块差取两个已见证块的 `blockHeight`。
 
@@ -317,7 +321,11 @@ python3.11 -B integration/tools/acceptance/parser_field_takeover.py collect \
   --policy /path/to/takeover-policy.json --policy-sha256 "$approved_takeover_policy_sha256" \
   --old-policy /path/to/old-policy.json --new-policy /path/to/new-policy.json \
   --old-parser-url "$old_parser_instance_url" --old-token-file /path/to/old-token \
+  --old-parser-tls-ca-file /path/to/old-ca.pem \
+  --old-parser-tls-cert-file /path/to/old-client.pem --old-parser-tls-key-file /path/to/old-client.key \
   --new-parser-url "$new_parser_instance_url" --new-token-file /path/to/new-token \
+  --new-parser-tls-ca-file /path/to/new-ca.pem \
+  --new-parser-tls-cert-file /path/to/new-client.pem --new-parser-tls-key-file /path/to/new-client.key \
   --witness-url "$independent_rpc_url" --output /path/to/new-takeover-capture
 
 python3.11 -B integration/tools/acceptance/parser_field_takeover.py replay \
@@ -329,6 +337,14 @@ python3.11 -B integration/tools/acceptance/parser_field_takeover.py replay \
 旧实例合格且备用实例未就绪后，采样器原子写入 `armed.json`。已批准的演练操作等待该文件后执行故障，并在该目录原子写入 `fault-ack.json`，保留 `version`、`event_id` 和本次 `nonce`，加入原始执行凭据的 `fault_evidence_sha256`。恢复旧实例后，采样核对其可达且拒绝状态、基线及 Bootstrap，再核对新实例合格。超时单列为不可达。首次合格和完整读接管分别报告从 `armed` 时刻起算的保守上界。
 
 现场验收须从可信渠道核对故障与恢复凭据、实例与发布来源、PostgreSQL holder、Kafka 已提交日志及独立物理故障域。`FIELD` 报告保留 `serving_observation_verdict`，外部执行凭据待核对时整体结论为 `INCONCLUSIVE`。
+
+本机可用两个正常 Rust Parser 和受控 finalized Bank 复验 mTLS 接管。测试使用独立状态目录及 TLS 服务端证书，暂停旧进程并在恢复后直接检查其状态和检查点读取。
+
+```sh
+XONE_PARSER_FIELD_RUST_TAKEOVER_TEST=1 XONE_FIELD_RUST_PARSER=/path/to/chain-parser-rust \
+  python3.11 -B -m unittest discover -s integration/tools/acceptance/tests \
+  -p test_parser_field_takeover_process.py -k test_rust_owner_mtls_takeover_collects_and_replays -v
+```
 
 ### Base Aerodrome Slipstream Swap
 

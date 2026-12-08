@@ -15,9 +15,11 @@ import unittest
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 from configuration import ROOT, config_for
+from parser_tls_process import origin, parser_config, tls_context, verified_http
 from r01_public_catalog_solana_process import archived_live_bank_inputs, free_port, make_configs, read_http
 from r04_solana_head_first_recovery import RecoveryBankRPC, await_http, running
 from reorg_smoke import Chain, GENESIS as EVM_GENESIS, POOL, TOKEN0, TOKEN1
+from tls_authority_fixture import TLSAuthorityFixture
 
 
 @contextmanager
@@ -71,12 +73,18 @@ class ParserFieldProcessTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, (process.stderr or process.stdout)[-3200:])
         return process.stdout
 
-    def collect(self, root, binary, config, witness_url, expected_block):
+    def collect(self, root, binary, config, witness_url, expected_block, *, parser_tls=None):
         chain, = config['chains']
         config['history']['enabled'] = False
         config['startup']['max_baseline_age_ms'] = 60_000
-        parser_url = f"http://{config['api']['listen']}"
+        parser_url = origin(config)
         token = config['api']['auth_token']
+        tls = tls_context(parser_tls) if parser_tls else None
+
+        def owner_read(path):
+            url = parser_url + path
+            return verified_http(url, token, tls) if tls else read_http(url, token, timeout=1)
+
         token_file = root / 'parser-token'
         fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as output:
@@ -86,7 +94,7 @@ class ParserFieldProcessTests(unittest.TestCase):
         with running(str(binary), root / 'parser', config) as process:
             status = await_http(
                 process,
-                lambda: read_http(f"{parser_url}/internal/chains/{chain['key']}/status", token, timeout=0.5),
+                lambda: owner_read(f"/internal/chains/{chain['key']}/status"),
                 lambda response: response.get('http_status') == 200 and response.get('body', {}).get('ready') is True,
                 time.monotonic() + 20,
                 chain['key'],
@@ -96,7 +104,7 @@ class ParserFieldProcessTests(unittest.TestCase):
             self.assertEqual(reference['block'], expected_block)
             self.assertEqual(reference['owner_service'], chain['owner_service'])
             self.assertEqual(reference['owner_assignment_version'], chain['assignment_version'])
-            live_config = read_http(f'{parser_url}/internal/config', token, timeout=1)
+            live_config = owner_read('/internal/config')
             self.assertEqual(live_config['http_status'], 200)
             identity = live_config['body']
             policy = dict(
@@ -124,9 +132,11 @@ class ParserFieldProcessTests(unittest.TestCase):
             )
             policy_file.write_text(json.dumps(policy) + '\n', encoding='utf-8')
             policy_digest = sha256(policy_file.read_bytes())
+            tls_arguments = [value for key, path in (parser_tls or {}).items()
+                             for value in ('--parser-tls-' + key.replace('_', '-'), path)]
             self.cli('collect', policy_file, policy_digest, '--parser-url', parser_url,
                      '--parser-token-file', str(token_file), '--witness-url', witness_url,
-                     '--output', str(capture_dir))
+                     '--output', str(capture_dir), *tls_arguments)
         report = json.loads((capture_dir / 'report.json').read_text(encoding='utf-8'))
         self.assertEqual(report['scope'], 'LOCAL_CONTROLLED')
         self.assertEqual(report['verdict'], 'PASS')
@@ -150,6 +160,13 @@ class ParserFieldProcessTests(unittest.TestCase):
                 shutil.copyfile(source, destination / name)
 
     def test_go_parser_finalized_head_collects_and_replays(self):
+        self.collect_go_head()
+
+    def test_go_parser_mtls_finalized_head_collects_and_replays(self):
+        with TLSAuthorityFixture(owner_http_tls=True) as infra:
+            self.collect_go_head(infra)
+
+    def collect_go_head(self, infra=None):
         binary = self.binary('XONE_FIELD_GO_PARSER', 'chain-parser-go/bin/chain-parser-go')
         with tempfile.TemporaryDirectory(prefix='xone-field-go-') as temporary:
             root = Path(temporary)
@@ -161,11 +178,16 @@ class ParserFieldProcessTests(unittest.TestCase):
                     pools=[dict(id=POOL, protocol='uniswap-v2', token0=TOKEN0, token1=TOKEN1,
                                 fee_numerator=3, fee_denominator=1000, program_id='', accounts=[])],
                 )
+                client = None
+                if infra is not None:
+                    parser_config(config, infra, 'go')
+                    config['api']['tls'] = infra.http_tls_fields('go')
+                    client = infra.http_tls_fields('router')
                 header = chain.block(chain.head)
                 expected = dict(chain_key='evm:31337', number_or_slot=chain.head, hash=header['hash'],
                                 parent_hash=header['parentHash'], timestamp_ms=int(header['timestamp'], 16) * 1000)
-                captured = self.collect(root, binary, config, witness, expected)
-            self.assert_offline_report(*captured, family='evm')
+                captured = self.collect(root, binary, config, witness, expected, parser_tls=client)
+            self.assert_offline_report(*captured, family='evm-mtls' if infra is not None else 'evm')
 
     def test_rust_parser_finalized_bank_collects_and_replays(self):
         binary = self.binary('XONE_FIELD_RUST_PARSER', 'chain-parser-rust/target/debug/chain-parser-rust')
