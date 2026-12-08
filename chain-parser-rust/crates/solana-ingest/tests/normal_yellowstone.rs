@@ -1363,6 +1363,8 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
         }
     }));
     let witness_server = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+    // All three fixture Banks and their Clock use the same fixed timestamp.
+    h.cfg.config.startup.max_baseline_age_ms = 30_000;
     let stream = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
     stream.idle_timeout_ms = 5_000;
     stream.finalized_witness_rpc_urls = vec![witness_url];
@@ -1997,7 +1999,13 @@ async fn later_skip_manifest_does_not_interrupt_a_pending_parent_bank() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_assembles_and_archives_when_the_first_replay_frame_is_a_descendant() {
     let mut h = Harness::new().await;
+    h.cfg.config.startup.max_baseline_age_ms = 15_000;
     let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    // The test waits for a durable descendant and an HTTP readiness check
+    // before delivering its parent. Allow both operations under parallel load.
+    cfg.connect_timeout_ms = 3_000;
+    cfg.idle_timeout_ms = 4_000;
+    cfg.wal_ack_timeout_ms = 3_000;
     cfg.max_wal_records = 8;
     cfg.max_replay_records = 4;
     let parser = Parser::new(h.cfg.clone()).unwrap();
@@ -2006,7 +2014,12 @@ async fn reconnect_assembles_and_archives_when_the_first_replay_frame_is_a_desce
     let first = h.connection().await;
     h.save_manifest(&h.manifest(&first, 100));
     h.send_block(&first, 100, true).await;
-    wait(&parser, |status| status.phase == "LIVE").await;
+    wait(&parser, |status| {
+        status.phase == "LIVE"
+            && status.session_id == first.session
+            && status.published_bank_slot == Some(100)
+    })
+    .await;
     drop(first);
 
     let retry = h.connection().await;
@@ -2023,13 +2036,21 @@ async fn reconnect_assembles_and_archives_when_the_first_replay_frame_is_a_desce
     h.save_manifest(&later);
     h.send_block_from(&retry, 103, 101, true).await;
     wait(&parser, |status| {
-        status.phase == "AWAITING_NATIVE_MANIFEST" && status.buffered_frames == 1
+        status.phase == "AWAITING_NATIVE_MANIFEST"
+            && status.session_id == retry.session
+            && status.buffered_frames == 1
     })
     .await;
     assert!(!baseline(&url).await.status().is_success());
     h.save_manifest(&first_replayed);
     h.send_block(&retry, 101, true).await;
-    wait(&parser, |status| status.phase == "LIVE" && status.replay_sufficient).await;
+    wait(&parser, |status| {
+        status.phase == "LIVE"
+            && status.session_id == retry.session
+            && status.replay_sufficient
+            && status.published_bank_slot == Some(103)
+    })
+    .await;
     let snapshot: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(snapshot["reference"]["block"]["number_or_slot"], 103);
     assert_eq!(snapshot["history_gaps"].as_array().unwrap().len(), 1);
@@ -2153,12 +2174,12 @@ async fn a_replayed_bank_can_expire_before_the_continuous_boundary_is_fresh() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intermediate_bank_does_not_extend_higher_finalized_deadline() {
     let mut h = Harness::new().await;
-    h.cfg
-        .config
-        .yellowstone
-        .get_mut("solana:localnet")
-        .unwrap()
-        .idle_timeout_ms = 2_000;
+    h.cfg.config.startup.max_baseline_age_ms = 30_000;
+    let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    cfg.connect_timeout_ms = 3_000;
+    cfg.wal_ack_timeout_ms = 3_000;
+    cfg.idle_timeout_ms = 8_000;
+    let finalized_budget = Duration::from_millis(cfg.idle_timeout_ms);
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
@@ -2169,18 +2190,39 @@ async fn intermediate_bank_does_not_extend_higher_finalized_deadline() {
 
     h.save_manifest(&h.manifest(&first, 101));
     h.save_manifest(&h.manifest(&first, 102));
+    let notice_sent = tokio::time::Instant::now();
     first.send.send(Ok(finalized(102))).await.unwrap();
     wait(&parser, |s| s.phase == "ASSEMBLING_UNCERTAIN").await;
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let notice_observed = tokio::time::Instant::now();
+    tokio::time::sleep(finalized_budget / 2).await;
     h.send_block(&first, 101, true).await;
-    wait(&parser, |s| s.captured_cursor >= 5).await;
+    wait(&parser, |s| {
+        s.session_id == first.session && s.captured_cursor >= 5 && s.complete_bank_slot == Some(101)
+    })
+    .await;
     assert!(!baseline(&url).await.status().is_success());
 
-    // The first unresolved boundary has a two-second budget. Completing the
-    // intermediate Bank must not restart that clock or publish its scope.
-    let retry = tokio::time::timeout(Duration::from_millis(1_400), h.connection())
+    // Observe retirement of the old session before a restarted deadline could
+    // expire. WAL shutdown and the next gRPC handshake have their own budget.
+    let cutoff = notice_observed + finalized_budget + Duration::from_secs(2);
+    tokio::time::timeout_at(cutoff, async {
+        loop {
+            let status = parser.stream_status("solana:localnet").unwrap();
+            if (status.session_id == first.session && status.phase == "DRAIN_AND_MARK_UNCERTAIN")
+                || status.last_error == "STREAM_FINALIZED_BLOCK_DEADLINE"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("intermediate Bank extended the higher finalized deadline");
+    assert!(notice_sent.elapsed() >= finalized_budget);
+    let retry = tokio::time::timeout(Duration::from_secs(8), h.connections.recv())
         .await
-        .expect("intermediate Bank extended the higher finalized deadline");
+        .expect("the expired session did not reconnect")
+        .expect("the test source closed before replay");
     assert_eq!(retry.request.from_slot, Some(101));
     assert_eq!(
         parser.stream_status("solana:localnet").unwrap().last_error,

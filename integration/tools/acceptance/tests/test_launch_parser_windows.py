@@ -1,10 +1,14 @@
+import json
 from pathlib import Path
 import sys
 import tempfile
 from threading import Barrier
+import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import launch_parser_windows as launcher
 from launch_parser_windows import run_evm_tasks, run_tasks
 
 
@@ -34,6 +38,36 @@ class OfflineReplayScheduling(unittest.TestCase):
             ])
             self.assertEqual((output / '01-valid/fixture').read_text(), 'valid')
             self.assertEqual((output / '02-invalid/fixture').read_text(), 'invalid')
+
+
+class LiveFaultBinaryBinding(unittest.TestCase):
+    def test_fault_report_rejects_process_binary_modified_after_scenario(self):
+        paths = [
+            'chain-parser-go/bin/chain-parser-go',
+            'chain-parser-rust/target/debug/fixture-parser-rust',
+            'dex-router/target/debug/dex-router',
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(name.encode())
+            binaries = {name: launcher.file_sha256(root / name) for name in paths}
+
+            def run(command, _log_path, _timeout):
+                report_path = Path(command[command.index('--output') + 1])
+                report_path.write_text(json.dumps(dict(
+                    tool_sha256=launcher.file_sha256(launcher.TOOLS / 'reorg_smoke.py'),
+                    measured_at_unix_ms=time.time_ns() // 1_000_000,
+                    process_binaries_sha256=binaries,
+                )))
+                (root / paths[-1]).write_bytes(b'replaced')
+                return dict(status='PASSED')
+
+            with patch.object(launcher, 'ROOT', root), patch.object(launcher, 'run_fault_command', run):
+                with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_FAULT_PROCESS_BINARIES'):
+                    launcher.run_local_faults(root, 5)
 
 
 if __name__ == '__main__':

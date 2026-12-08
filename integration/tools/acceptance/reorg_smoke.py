@@ -35,6 +35,15 @@ POOL = '0x' + '03' * 20
 GENESIS = '0x' + '99' * 32
 
 
+def process_binary_digests(commands):
+    paths = sorted({Path(command[0]) for command in commands.values()})
+    digests = {}
+    for path in paths:
+        with path.open('rb') as binary:
+            digests[str(path.relative_to(ROOT))] = hashlib.file_digest(binary, 'sha256').hexdigest()
+    return digests
+
+
 class Chain:
     def __init__(self):
         self.head = 100
@@ -426,11 +435,17 @@ def run(transport, *, parser_only=False):
             log_directory.mkdir(parents=True, exist_ok=True)
             if parser_only:
                 report['logs'] = str(log_directory)
+            commands = {
+                alias: service_command(name, configs[alias], root / alias / 'fixtures' if alias == 'rust' else None)
+                for alias, name in names.items()
+            }
+            if parser_only:
+                binary_digests = process_binary_digests(commands)
 
             def start(alias):
                 name = names[alias]
                 logs[alias] = (log_directory / f'reorg-{transport}-{alias}.log').open('ab')
-                processes[alias] = subprocess.Popen(service_command(name,configs[alias],root/alias/'fixtures' if alias=='rust' else None),cwd=ROOT/name,stdout=logs[alias],stderr=subprocess.STDOUT)
+                processes[alias] = subprocess.Popen(commands[alias], cwd=ROOT / name, stdout=logs[alias], stderr=subprocess.STDOUT)
 
             def stop(alias, *, kill=False):
                 process = processes.pop(alias, None)
@@ -495,7 +510,10 @@ def run(transport, *, parser_only=False):
                         evidence = run_parser_faults(chain, request, bootstrap_code, start, stop, processes)
                     except Exception as error:
                         raise RuntimeError(f'{error} (logs: {log_directory})') from error
+                    if process_binary_digests(commands) != binary_digests:
+                        raise RuntimeError('Parser fault process binary changed during the scenario')
                     report.update(evidence, passed=True,
+                                  process_binaries_sha256=binary_digests,
                                   measured_at_unix_ms=int(time.time() * 1000),
                                   tool_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
                     return report

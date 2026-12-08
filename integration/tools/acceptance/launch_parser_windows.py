@@ -383,7 +383,15 @@ def run_local_faults(directory, timeout):
         require(report['tool_sha256'] == script_digest == file_sha256(script)
                 and started_ms <= report['measured_at_unix_ms'] <= time.time_ns() // 1_000_000,
                 'PARSER_WINDOW_FAULT_FRESH_RUN')
+        binaries = report['process_binaries_sha256']
+        require(set(binaries) == {
+            'chain-parser-go/bin/chain-parser-go',
+            'chain-parser-rust/target/debug/fixture-parser-rust',
+            'dex-router/target/debug/dex-router',
+        } and all(hex_digest(digest) and file_sha256(ROOT / path) == digest for path, digest in binaries.items()),
+            'PARSER_WINDOW_FAULT_PROCESS_BINARIES')
         outcome.update(fault_report_summary(report, report_digest))
+        outcome['process_binaries_sha256'] = binaries
     return outcome
 
 

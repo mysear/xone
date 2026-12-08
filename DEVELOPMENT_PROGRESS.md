@@ -183,6 +183,16 @@ Go service 首次全包在并行编译时到达 14 分钟上限，留下 223 个
 
 找回 Arbitrum 末态归档的原始两源地址 `https://arb-pokt.nodies.app/` 和 `https://rpc.sentio.xyz/arbitrum-one`。逐一比对归档指纹后，在本轮重启后的 `527279496` 复验两个池。结合 BSC、Polygon、OP 补充归档及正式汇总的三路见证，已有 12/13 个 EVM 组合满足同案独立末态与重启，剩余为固定 Slipstream。首批窗口覆盖仍为 12/16，Solana 三组、现场故障域和 SLO 继续单列。本地摘要 `integration/artifacts/local/parser-round11.5WlbzDIk/dual-evm/supplemental-state-witnesses.json`。
 
+### 解析阶段集中验收第十二轮（2026-12-08）
+
+Go 普通 owner、离线验收程序与 BSC 审计程序的构建信息均标记清洁提交 `9d2e98d5`。离线程序复验七个 EVM 窗口，逐案通过正常发布、重启和独立末态见证，BSC 持久 owner 回执与签名也通过。仓库级覆盖仍为 12/16。 [严格汇总](integration/artifacts/local/parser-round12.2N3jmHeV/combined-stage1.json)
+
+本机受控 PostgreSQL/Kafka 故障演练通过同盘恢复、备主接管、旧主隔离、双 Router 恢复和重组替换，备主接管实测 8,423 毫秒。报告记录实际运行的普通 Go Parser、Rust 夹具和 Router 二进制摘要，前后对比相同，汇总器再次核对实际文件。该报告已并入本轮 EVM 汇总，`live_local_parser_faults` 通过。 [故障演练](integration/artifacts/local/parser-round12.2N3jmHeV/fresh-local-stage1/supplemental-01-live-local-parser-faults/fault-report.json)
+
+Rust 正常 Yellowstone 测试首跑 38 通过、3 失败、5 忽略。三处夹具分别修正固定 Bank 时效、重连回放会话绑定和中间 Bank 的终局时限观测，保留入池证明、旧父边界及拒绝提前发布断言。只补跑这三个用例，全部通过。R03 首次报告在夹具落盘时因源码摘要不一致被拒，冻结修改后用同一测试二进制复验真实本机 PostgreSQL/Kafka、正常 Yellowstone 发布与撤权、旧主隔离，以及等效停机 1、24、720 小时和空 KV 四种恢复，全部通过。等效停机按本机块间距构造。 [R03 报告](integration/artifacts/local/parser-round12.2N3jmHeV/r03-final/r03-normal-authority-process.json)
+
+固定 Slipstream 仍需 `48157126` 的 MessagePasser 账户证明，用原 `stateRoot` 验证账户并核对 `storageRoot` 等于区块头 `withdrawalsRoot`，以及 `48157130` 原池及依赖合约的账户和储存证明。新增检查中，Base 官方旧快照目录返回 403，近期快照的保留范围到不了原锚。Solana 本机仍缺同一主网验证节点的 Yellowstone、原生冻结 Bank、独立 finalized RPC 和获批池范围。现场物理故障域、主网 SLO 及发布构建完整来源仍待验。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

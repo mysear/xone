@@ -252,6 +252,8 @@ python3.11 -B integration/tools/acceptance/reorg_smoke.py --parser-only \
   --output /path/to/parser-faults.json
 ```
 
+该报告记录本次普通 Go Parser、Rust 夹具进程和 Router 的二进制摘要。演练前后摘要需一致，由汇总器再次核对实际文件。现场 Rust owner 的构建来源、主网 SLO 和物理故障域继续单独验收。
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)
