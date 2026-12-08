@@ -649,6 +649,7 @@ async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>, two_hops
                 );
                 let mut manifest = harness.manifest(&connection, slot);
                 manifest.parent_accounts = parent_accounts;
+                manifest.timestamp_ms = timestamp * 1000;
                 harness.save_manifest(&manifest);
                 harness.send_block(&connection, slot, true).await;
                 wait(&parser, |status| {
@@ -762,7 +763,10 @@ async fn finalized_stream_quotes_raydium_clmm_after_fee_update() {
     let connection = harness.connection().await;
     let first_slot = fixture["metadata"]["bank_slot"].as_u64().unwrap();
     let clock = orca_support::CLOCK;
+    let timestamp = xone_observability::now_ms() / 1000;
+    orca_support::put64(&mut harness.accounts.get_mut(clock).unwrap().data, 32, timestamp);
     let mut first = harness.manifest(&connection, first_slot);
+    first.timestamp_ms = timestamp * 1000;
     let parent_clock = first
         .parent_accounts
         .iter_mut()
@@ -802,6 +806,7 @@ async fn finalized_stream_quotes_raydium_clmm_after_fee_update() {
             }
             let mut manifest = harness.manifest(&connection, slot);
             manifest.parent_accounts = parent;
+            manifest.timestamp_ms = timestamp * 1000;
             harness.save_manifest(&manifest);
             harness.send_block(&connection, slot, true).await;
             wait(&parser, |status| {

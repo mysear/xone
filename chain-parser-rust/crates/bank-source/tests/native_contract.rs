@@ -1,7 +1,7 @@
 use serde_json::json;
 use std::{
     io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     thread::{self, JoinHandle},
@@ -41,6 +41,18 @@ fn observer_with_refs(
     max_sessions: usize,
     refs_endpoint: Option<String>,
 ) -> Observer {
+    let config = source_config(root, max_banks, max_sessions, refs_endpoint);
+    request(root, "first");
+    let mut observer = Observer::new(config).unwrap();
+    observer.genesis("localnet").unwrap();
+    observer
+}
+fn source_config(
+    root: &Path,
+    max_banks: usize,
+    max_sessions: usize,
+    refs_endpoint: Option<String>,
+) -> SourceConfig {
     let catalog = root.join("catalog");
     std::fs::write(
         &catalog,
@@ -48,8 +60,7 @@ fn observer_with_refs(
             .to_string(),
     )
     .unwrap();
-    request(root, "first");
-    let mut o = Observer::new(SourceConfig {
+    SourceConfig {
         chain_key: "solana:localnet".into(),
         genesis_hash: "localnet".into(),
         source_id: "public".into(),
@@ -61,10 +72,7 @@ fn observer_with_refs(
         max_sessions,
         refs_endpoint,
         refs_token_file: None,
-    })
-    .unwrap();
-    o.genesis("localnet").unwrap();
-    o
+    }
 }
 fn write(slot: u64) -> ManifestAccount {
     ManifestAccount {
@@ -91,26 +99,64 @@ fn try_frozen_from(
     slot: u64,
     parent_bank_id: Option<u64>,
 ) -> xone_bank_source::Result<Vec<BankManifest>> {
-    o.frozen(
-        NativeIdentity {
+    o.frozen(identity(slot, parent_bank_id), read_frozen_account)
+}
+fn identity(slot: u64, parent_bank_id: Option<u64>) -> NativeIdentity {
+    NativeIdentity {
+        slot,
+        bank_id: slot,
+        blockhash: key(slot as u8),
+        state_hash: key(90),
+        parent_bank_id,
+        timestamp_ms: 1000 + slot,
+    }
+}
+fn read_frozen_account(id: &str) -> xone_bank_source::Result<FrozenAccount> {
+    Ok(FrozenAccount {
+        pubkey: id.into(),
+        owner: key(2),
+        lamports: 1,
+        executable: false,
+        rent_epoch: 0,
+        data_base64: "AA==".into(),
+    })
+}
+
+#[test]
+fn installed_native_observer_admits_scope_through_the_freeze_hook() {
+    let directory = Temp::new();
+    install(source_config(&directory.0, 4, 1, None), "localnet").unwrap();
+    assert!(native_observer_enabled());
+    frozen_bank_with_receipt_details(identity(10, None), 0, |_| {
+        panic!("without a scope no account read is allowed")
+    });
+    request(&directory.0, "first");
+    frozen_bank_with_receipt_details(identity(10, None), 0, |_| {
+        panic!("before the notifier is live no account read is allowed")
+    });
+
+    for slot in 11..=12 {
+        observe_account(AccountNotification {
             slot,
             bank_id: slot,
-            blockhash: key(slot as u8),
-            state_hash: key(90),
-            parent_bank_id,
-            timestamp_ms: 1000 + slot,
-        },
-        |id| {
-            Ok(FrozenAccount {
-                pubkey: id.into(),
-                owner: key(2),
-                lamports: 1,
-                executable: false,
-                rent_epoch: 0,
-                data_base64: "AA==".into(),
-            })
-        },
+            pubkey: &[1; 32],
+            owner: &[2; 32],
+            lamports: 1,
+            executable: false,
+            rent_epoch: 0,
+            write_version: slot,
+            data: &[0],
+            signature: None,
+        });
+        frozen_bank_with_receipt_details(identity(slot, Some(slot - 1)), 0, read_frozen_account);
+    }
+    let manifest: BankManifest = serde_json::from_slice(
+        &std::fs::read(directory.0.join("first-12-12.json")).unwrap(),
     )
+    .unwrap();
+    assert_eq!(manifest.parent.slot, 11);
+    assert_eq!(manifest.parent_accounts[0].write_version, 11);
+    assert_eq!(manifest.native_writes[0].write_version, 12);
 }
 
 #[test]
@@ -142,25 +188,41 @@ fn refs_server(
     let endpoint = format!("http://{}/source-refs", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         for (status, value) in responses {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            let mut request = BufReader::new(&mut socket);
-            let mut line = String::new();
-            assert_ne!(request.read_line(&mut line).unwrap(), 0);
-            assert_eq!(line, "GET /source-refs HTTP/1.1\r\n");
-            loop {
-                line.clear();
-                assert_ne!(request.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
+            let mut socket = refs_connection(&listener);
             on_request();
-            let body = value.to_string();
-            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            socket
+                .write_all(refs_response(status, &value.to_string()).as_bytes())
+                .unwrap();
         }
     });
     (endpoint, server)
+}
+
+fn refs_connection(listener: &TcpListener) -> TcpStream {
+    let (mut socket, _) = listener.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut request = BufReader::new(&mut socket);
+    let mut line = String::new();
+    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+    assert_eq!(line, "GET /source-refs HTTP/1.1\r\n");
+    loop {
+        line.clear();
+        assert_ne!(request.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    drop(request);
+    socket
+}
+
+fn refs_response(status: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 #[test]
@@ -189,6 +251,155 @@ fn refs_http_failure_and_wrong_chain_preserve_files_and_bank_continuity() {
     assert_eq!(next[0].native_writes[0].write_version, 12);
     assert_eq!(std::fs::read(retained).unwrap(), original);
     server.join().unwrap();
+}
+
+#[test]
+fn refs_slow_chunks_do_not_authorize_reclamation_or_break_bank_continuity() {
+    let directory = Temp::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/source-refs", listener.local_addr().unwrap());
+    let (delivery_tx, delivery_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let allowed = json!({
+            "chain_key": "solana:localnet",
+            "gc_permitted": true,
+            "committed_slot": 11,
+            "protected_blockhashes": [],
+        })
+        .to_string();
+        let timely = refs_response("200 OK", &allowed);
+        for _ in 0..3 {
+            refs_connection(&listener)
+                .write_all(timely.as_bytes())
+                .unwrap();
+        }
+
+        // The reply grants reclamation if received in full. Keep its closing
+        // brace in the last chunk and make progress well inside each old I/O
+        // timeout while taking much longer than the entire query budget.
+        let mut body = allowed.strip_suffix('}').unwrap().to_owned();
+        body.push_str(&" ".repeat(512));
+        body.push('}');
+        let slow = refs_response("200 OK", &body);
+        let mut socket = refs_connection(&listener);
+        socket.set_nodelay(true).unwrap();
+        let mut sent = 0;
+        for chunk in slow.as_bytes().chunks(16) {
+            if let Err(error) = socket.write_all(chunk) {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ));
+                break;
+            }
+            sent += chunk.len();
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(socket);
+        delivery_tx.send((sent, slow.len())).unwrap();
+
+        refs_connection(&listener)
+            .write_all(timely.as_bytes())
+            .unwrap();
+    });
+    let mut source = observer_with_refs(&directory.0, 2, 1, Some(endpoint));
+    for slot in 10..=12 {
+        source.observe(write(slot)).unwrap();
+        frozen(&mut source, slot);
+    }
+    source.observe(write(13)).unwrap();
+    let previous = frozen(&mut source, 13).remove(0);
+    // Slot 11 fell out of the two-Bank cache after slot 13, but its original
+    // same-source manifest is still in the directory.
+    let retained = directory.0.join("first-11-11.json");
+    let original = std::fs::read(&retained).unwrap();
+
+    source.observe(write(14)).unwrap();
+    let next = frozen(&mut source, 14).remove(0);
+    let (sent, response_bytes) = delivery_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let preserved = std::fs::read(&retained);
+
+    source.observe(write(15)).unwrap();
+    let successor = frozen(&mut source, 15).remove(0);
+    server.join().unwrap();
+
+    assert!(
+        (32..response_bytes).contains(&sent),
+        "the client must close after receiving multiple chunks and before the authorization reply completes"
+    );
+    assert_eq!(preserved.unwrap(), original);
+    assert_eq!(next.bank.slot, 14);
+    assert_eq!(next.parent.blockhash, previous.bank.blockhash);
+    assert_eq!(next.native_writes[0].write_version, 14);
+    assert_eq!(successor.bank.slot, 15);
+    assert_eq!(successor.parent.blockhash, next.bank.blockhash);
+    assert_eq!(successor.native_writes[0].write_version, 15);
+    assert!(
+        !retained.exists(),
+        "a timely authorization should reclaim the old manifest"
+    );
+}
+
+#[test]
+fn over_capacity_bank_freeze_reclaims_and_publishes_with_one_refs_response() {
+    let directory = Temp::new();
+    let root = &directory.0;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/source-refs", listener.local_addr().unwrap());
+    let server_listener = listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let unavailable = refs_response("503 Service Unavailable", "{}");
+        for _ in 11..=16 {
+            refs_connection(&server_listener)
+                .write_all(unavailable.as_bytes())
+                .unwrap();
+        }
+        let permitted = refs_response(
+            "200 OK",
+            &json!({
+                "chain_key": "solana:localnet",
+                "gc_permitted": true,
+                "committed_slot": 14,
+                "protected_blockhashes": [],
+            })
+            .to_string(),
+        );
+        refs_connection(&server_listener)
+            .write_all(permitted.as_bytes())
+            .unwrap();
+    });
+
+    let mut source = observer_with_refs(root, 2, 1, Some(endpoint));
+    for slot in 10..=16 {
+        source.observe(write(slot)).unwrap();
+        frozen(&mut source, slot);
+    }
+    for index in 0..3 {
+        std::fs::write(root.join(format!("control-{index}")), b"").unwrap();
+    }
+    let cap = 2 + 8;
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), cap + 1);
+
+    // Exercise the overflow through freeze itself, without pre-cleaning the
+    // directory through a separate keys() call.
+    source.observe(write(17)).unwrap();
+    let published = frozen(&mut source, 17);
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].bank.slot, 17);
+    assert_eq!(published[0].parent.blockhash, key(16));
+    assert_eq!(published[0].native_writes[0].write_version, 17);
+    assert!(root.join("first-17-17.json").is_file());
+    assert!(std::fs::read_dir(root).unwrap().count() < cap);
+    server.join().unwrap();
+
+    // Keep the listener open through freeze. A second connection would be
+    // queued even if its request timed out and the exporter still published.
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "freeze must not query refs again after using the recovery response"
+    );
 }
 
 #[test]

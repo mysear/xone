@@ -391,6 +391,7 @@ enum TransactionEvidence {
 struct SessionInventory {
     requests: Vec<SessionRequest>,
     entries: usize,
+    reclaimed_on_admission: bool,
 }
 pub struct Observer {
     config: SourceConfig,
@@ -454,8 +455,8 @@ impl Observer {
         self.scope.iter().cloned().collect()
     }
     fn refresh_scope(&mut self, now: u64) -> Result<()> {
-        // Native freeze is gated by configured_keys(), so crash cleanup must
-        // also be reachable before this Observer has ever admitted a scope.
+        // Keep explicit scope lookups able to recover an over-budget directory
+        // before the observer has admitted its first scope.
         self.clean_expired_requests(now)?;
         let inventory = self.sessions(now)?;
         self.scope_from_requests(&inventory.requests, now)
@@ -718,7 +719,7 @@ impl Observer {
         if let Some(reason) = self.failed.as_deref() {
             return Err(err(reason));
         }
-        if self.genesis.as_deref() != Some(&self.config.genesis_hash) || !self.notifier_live {
+        if self.genesis.as_deref() != Some(&self.config.genesis_hash) {
             return Err(err("NATIVE_SOURCE_AUTHORITY_UNAVAILABLE"));
         }
         if let Some(old) = self.banks.get(&id.bank_id) {
@@ -748,8 +749,15 @@ impl Observer {
         // One bounded maintenance pass + one admission pass replaces the three
         // former directory scans; neither the scan nor per-file byte cap grows.
         self.clean_expired_requests(control_now)?;
-        let SessionInventory { requests, entries } = self.sessions(control_now)?;
-        self.scope_from_requests(&requests, control_now)?;
+        let inventory = self.sessions(control_now)?;
+        self.scope_from_requests(&inventory.requests, control_now)?;
+        if self.scope.is_empty() {
+            self.drop_bank(id.bank_id);
+            return Ok(vec![]);
+        }
+        if !self.notifier_live {
+            return Err(err("NATIVE_SOURCE_AUTHORITY_UNAVAILABLE"));
+        }
         let observed_transactions = self.take_transactions(id.bank_id);
         let native_transactions = native_transaction_count.and_then(|(transaction_count, evidence)| {
             let rows = match observed_transactions {
@@ -865,7 +873,7 @@ impl Observer {
             native_transactions,
             writes: updates.rows.into_values().filter(|r| self.scope.contains(&r.pubkey)).collect(),
         };
-        let exported = self.export_manifests(&requests, entries, parent.as_ref(), &frozen);
+        let exported = self.export_manifests(&inventory, parent.as_ref(), &frozen);
         // The frozen state has already passed the native account and transaction
         // checks. Keep it as the next Bank's parent even if file delivery failed.
         while !self.banks.is_empty()
@@ -908,16 +916,20 @@ impl Observer {
     }
     fn export_manifests(
         &self,
-        requests: &[SessionRequest],
-        entries: usize,
+        inventory: &SessionInventory,
         parent: Option<&Frozen>,
         frozen: &Frozen,
     ) -> Result<Vec<BankManifest>> {
         let current_parent = parent.filter(|_| frozen.complete_transition);
-        let mut remaining = if current_parent.is_some() && self.gc_manifests()? > 0 {
+        // An over-budget admission can already have completed the authorized
+        // maintenance pass and returned a fresh directory count.
+        let mut remaining = if !inventory.reclaimed_on_admission
+            && current_parent.is_some()
+            && self.gc_manifests()? > 0
+        {
             self.current_manifest_slots()?
         } else {
-            self.manifest_slots(entries)?
+            self.manifest_slots(inventory.entries)?
         };
         let mut manifests = vec![];
         let mut at_capacity = false;
@@ -934,7 +946,7 @@ impl Observer {
             transitions.push((parent, frozen));
         }
         transitions.sort_unstable_by_key(|(_, bank)| (bank.identity.slot, bank.identity.bank_id));
-        for request in requests {
+        for request in &inventory.requests {
             // A receiver may need an earlier Bank before it can commit a newer
             // one. Give its oldest eligible transition the first available slot.
             for (parent, bank) in &transitions {
@@ -1273,7 +1285,9 @@ impl Observer {
                 if self.gc_manifests()? == 0 {
                     return Err(error);
                 }
-                self.sessions_from_entries(entries()?, now)
+                let mut inventory = self.sessions_from_entries(entries()?, now)?;
+                inventory.reclaimed_on_admission = true;
+                Ok(inventory)
             }
             result => result,
         }
@@ -1346,7 +1360,11 @@ impl Observer {
                 requests.push(scout);
             }
         }
-        Ok(SessionInventory { requests, entries: examined })
+        Ok(SessionInventory {
+            requests,
+            entries: examined,
+            reclaimed_on_admission: false,
+        })
     }
 }
 fn same_state(a: &ManifestAccount, b: &FrozenAccount) -> bool {
@@ -1421,6 +1439,11 @@ pub fn configured_keys() -> Vec<String> {
         .ok()
         .and_then(|mut g| g.as_mut().map(Observer::keys))
         .unwrap_or_default()
+}
+pub fn native_observer_enabled() -> bool {
+    OBSERVER
+        .get()
+        .is_some_and(|observer| observer.lock().is_ok_and(|value| value.is_some()))
 }
 pub struct AccountNotification<'a> {
     pub slot: u64,
@@ -1556,6 +1579,7 @@ struct LiveRefs {
 }
 fn live_refs(endpoint: &str, token: Option<&std::path::Path>, max: usize) -> Result<LiveRefs> {
     use std::io::Read;
+    use std::time::{Duration, Instant};
     let raw = endpoint
         .strip_prefix("http://127.0.0.1:")
         .ok_or_else(|| err("NATIVE_SOURCE_REFS_ENDPOINT"))?;
@@ -1568,15 +1592,27 @@ fn live_refs(endpoint: &str, token: Option<&std::path::Path>, max: usize) -> Res
     let port = port
         .parse::<u16>()
         .map_err(|_| err("NATIVE_SOURCE_REFS_ENDPOINT"))?;
-    let mut socket = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(100),
-    )
-    .map_err(|_| err("NATIVE_SOURCE_REFS_UNAVAILABLE"))?;
-    socket
-        .set_read_timeout(Some(std::time::Duration::from_millis(100)))
-        .map_err(|_| err("NATIVE_SOURCE_REFS_UNAVAILABLE"))?;
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let remaining = || {
+        let time = deadline.saturating_duration_since(Instant::now());
+        if time.is_zero() {
+            return Err(err("NATIVE_SOURCE_REFS_UNAVAILABLE"));
+        }
+        // Socket timeouts can truncate a submillisecond interval to zero.
+        // Round up here and check the exact deadline again after the last read.
+        Ok(Duration::from_millis(
+            time.as_secs() * 1000 + u64::from(time.subsec_nanos().div_ceil(1_000_000)),
+        ))
+    };
     let auth = if let Some(path) = token {
+        // Local filesystem waits cannot be interrupted by a socket timeout.
+        // Read only a regular, size-bounded token before opening the socket.
+        if !std::fs::metadata(path)
+            .map_err(|_| err("NATIVE_SOURCE_REFS_TOKEN"))?
+            .is_file()
+        {
+            return Err(err("NATIVE_SOURCE_REFS_TOKEN"));
+        }
         let mut bytes = String::new();
         std::fs::File::open(path)
             .map_err(|_| err("NATIVE_SOURCE_REFS_TOKEN"))?
@@ -1594,15 +1630,41 @@ fn live_refs(endpoint: &str, token: Option<&std::path::Path>, max: usize) -> Res
     let request = format!(
         "GET /{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
     );
-    socket
-        .write_all(request.as_bytes())
-        .map_err(|_| err("NATIVE_SOURCE_REFS_UNAVAILABLE"))?;
+    let response_limit = max
+        .checked_add(16_385)
+        .ok_or_else(|| err("NATIVE_SOURCE_REFS_BUDGET"))?;
+    let mut socket = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        remaining()?,
+    )
+    .map_err(|_| err("NATIVE_SOURCE_REFS_UNAVAILABLE"))?;
+    let mut unsent = request.as_bytes();
+    while !unsent.is_empty() {
+        socket
+            .set_write_timeout(Some(remaining()?))
+            .map_err(|_| err("NATIVE_SOURCE_REFS_UNAVAILABLE"))?;
+        match socket.write(unsent) {
+            Ok(n) if n > 0 => unsent = &unsent[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return Err(err("NATIVE_SOURCE_REFS_UNAVAILABLE")),
+        }
+    }
     let mut raw = Vec::new();
-    socket
-        .take(max as u64 + 16385)
-        .read_to_end(&mut raw)
-        .map_err(|_| err("NATIVE_SOURCE_REFS_UNAVAILABLE"))?;
-    if raw.len() > max + 16384 {
+    let mut chunk = [0; 8192];
+    while raw.len() < response_limit {
+        socket
+            .set_read_timeout(Some(remaining()?))
+            .map_err(|_| err("NATIVE_SOURCE_REFS_UNAVAILABLE"))?;
+        let available = chunk.len().min(response_limit - raw.len());
+        match socket.read(&mut chunk[..available]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(err("NATIVE_SOURCE_REFS_UNAVAILABLE")),
+        }
+    }
+    remaining()?;
+    if raw.len() == response_limit {
         return Err(err("NATIVE_SOURCE_REFS_BUDGET"));
     }
     let split = raw
@@ -1612,5 +1674,8 @@ fn live_refs(endpoint: &str, token: Option<&std::path::Path>, max: usize) -> Res
     if !raw.starts_with(b"HTTP/1.1 200 ") || split > 16384 {
         return Err(err("NATIVE_SOURCE_REFS_HTTP"));
     }
-    serde_json::from_slice(&raw[split + 4..]).map_err(|_| err("NATIVE_SOURCE_REFS_SCHEMA"))
+    let refs = serde_json::from_slice(&raw[split + 4..])
+        .map_err(|_| err("NATIVE_SOURCE_REFS_SCHEMA"))?;
+    remaining()?;
+    Ok(refs)
 }

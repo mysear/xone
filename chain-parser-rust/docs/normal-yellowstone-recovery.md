@@ -697,7 +697,14 @@ loopback refs_endpoint can remove only manifests outside its bank window and
 outside that live reference set and no newer than the receiver's acknowledged
 committed slot. If the receiver is unavailable, the chain differs, or the
 response declines permission, the exporter retains files and continues current
-export and retained replay within the same directory budget. Both paths charge
+export and retained replay within the same directory budget. A reference read
+uses one 100 ms monotonic deadline across connect, request writes and response
+reads. Slow fragments use the remaining time, and a late response grants no
+reclamation authority. The optional local regular token file is read
+synchronously before connecting; its elapsed time counts toward the deadline.
+The native freeze performs scope admission once. If admission already reclaimed
+files, export uses the resulting inventory and skips a second reference read.
+Both export paths charge
 new manifests against `max_sessions * (max_banks + 8)` using the directory
 inventory, including unrelated and temporary entries. The exporter reserves one
 entry per configured session for receiver control writes and refreshes the

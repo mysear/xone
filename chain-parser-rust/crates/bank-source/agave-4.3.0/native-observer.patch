@@ -106,7 +106,7 @@
 +        drop(hash);
 +        // freeze's write lock above excludes transaction commit and deferred
 +        // state mutation. Read the actual immutable Bank, never RPC context.
-+        if self.is_frozen() && !xone_bank_source::configured_keys().is_empty() {
++        if self.is_frozen() && xone_bank_source::native_observer_enabled() {
 +            use std::str::FromStr;
 +            use base64::Engine as _;
 +            let parent = self.parent();

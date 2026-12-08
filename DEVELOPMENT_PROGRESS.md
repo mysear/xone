@@ -221,6 +221,14 @@ Bank 导出器 24 项通过。回归使用本机 TCP 模拟引用接口，验证
 
 使用同一轮编译的 `source-evidence-rust` 复验正常 Yellowstone owner，41 项通过，5 项需独立 Router 或真实 Agave 环境而跳过。正常 gRPC 导入、主备接管和封存离线复验通过。首批严格窗口仍为 12/16，Base Slipstream 固定锚与 Solana 三个组合的主网取证继续按原退出条件推进。引用查询当前使用单次读取超时，整体耗时仍需另行验证。 [正常 owner 回归](integration/artifacts/local/parser-round15.HwAQD7oJ/normal-yellowstone-reviewed.log)
 
+### 解析阶段集中验收第十六轮（2026-12-08）
+
+Solana Bank 导出器为回收引用查询设置 100 毫秒单调总期限，连接、分段写出、读到完整响应及解析共用预算。接收端持续发送小分片也不会延长授权期限。超时保留旧证明，并在容量允许时继续发布。同步读取本机常规令牌文件的耗时计入期限，该文件 I/O 仍由本地存储决定。 [查询与导出说明](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
+Agave 原生回调只检查 Observer 是否安装，会话准入在冻结入口完成一次。目录超限时，准入如果已回收文件，导出复用重新盘点的目录，单次冻结至多发起一次引用查询。针对固定 Agave v4.3.0 核对 12 份上游文件与补丁的摘要，干跑通过。Bank 导出器 27 项通过，覆盖慢分片后仍连续发布、及时授权回收同一旧文件、超限冻结只建立一次连接及原生冷启动的首次范围准入。 [补丁预检](integration/artifacts/local/parser-round16.zwNE50A5/agave-patch-check.log) · [Bank 复验](integration/artifacts/local/parser-round16.zwNE50A5/bank-source.log)
+
+修正 Raydium CPMM 与 CLMM 联验夹具中 Clock 和 manifest 的时间不一致，保留原双向金额、费率变更、两跳路径和快照引用断言。用本轮 Parser 与审计器、源码无差异且摘要已复核的第十三轮 Router 产物，集中通过 44 项正常 Yellowstone 与 Router 联验，其中包括三项 Router 快照消费。另两项需要完整补丁版 Agave 和 Yellowstone 插件构建，本轮只完成固定源码补丁预检。严格主网窗口仍为 12/16，Base Slipstream 固定证明、Solana 三个组合的主网同节点证据以及现场发布验收继续按原退出条件推进。 [联验结果](integration/artifacts/local/parser-round16.zwNE50A5/yellowstone-router-final.log) · [Router 摘要](integration/artifacts/local/parser-round16.zwNE50A5/router-pin.log)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
