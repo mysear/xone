@@ -16,6 +16,118 @@ from r01_public_catalog_solana_rebuild import VerificationError,b58encode
 RECAPTURE = bank.BASE.relative_to(bank.ROOT) / 'solana-rebuild/recapture-2026-11-28'
 
 
+class ParserCaptureBuildTests(unittest.TestCase):
+    @staticmethod
+    def executable(path):
+        path.write_bytes(path.name.encode())
+        path.chmod(0o700)
+        return path
+
+    def test_capture_publishes_candidate_binding_only_after_both_binary_checks(self):
+        for change_auditor in (False, True):
+            with self.subTest(change_auditor=change_auditor), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                parser = self.executable(root / 'parser')
+                auditor = self.executable(root / 'auditor')
+                output = root / 'capture'
+                manifest_path = root / 'manifest.json'
+                manifest_sha = 'a' * 64
+                candidate = {
+                    'source': {'commit': 'b' * 40},
+                    'artifacts': {
+                        role: {'sha256': bank.digest(path.read_bytes()), 'size_bytes': path.stat().st_size}
+                        for role, path in (('rust-parser', parser), ('rust-source-evidence', auditor))
+                    },
+                }
+
+                def configure(source_file, directory, port, *, publication_witness):
+                    config = directory / 'config-test.yaml'
+                    config.write_bytes(b'{"private_config":"test"}')
+                    (directory / 'catalog.json').write_bytes(b'{"pools":[]}')
+                    return config, directory / 'archives', {'source_id': 's', 'endpoint': 'https://source.test'}, {
+                        'chain_key': 'solana:localnet',
+                    }
+
+                def verify(directory, selected_auditor, witness, config, capture, **options):
+                    self.assertEqual(selected_auditor, auditor)
+                    self.assertEqual(capture['owner_build'], dict(
+                        manifest_sha256=manifest_sha, source_commit='b' * 40,
+                        rust_parser_sha256=bank.digest(parser.read_bytes()),
+                        rust_source_evidence_sha256=bank.digest(auditor.read_bytes()),
+                        owner_config_sha256=bank.digest(config.read_bytes()),
+                        catalog_sha256=bank.digest((directory / 'catalog.json').read_bytes()),
+                    ))
+                    if change_auditor:
+                        auditor.write_bytes(b'other executable bytes')
+                    return {'verification': {'passed': True}, 'capture': capture}
+
+                def capture():
+                    return bank.capture_parser_only_archive(
+                        parser, auditor, root / 'source.json', 'https://witness.test', output, 5,
+                        candidate_build_manifest=manifest_path, candidate_build_manifest_sha256=manifest_sha,
+                    )
+
+                with (patch('r01_public_catalog_solana_process.free_port', return_value=9000),
+                      patch.object(bank, 'read_build_manifest', return_value=candidate) as read_manifest,
+                      patch.object(bank, 'capture_owner_config', side_effect=configure),
+                      patch.object(bank, 'capture_parser_banks', return_value=((None, None), [], [])) as live,
+                      patch.object(bank, 'record_captured_bank', side_effect=lambda *args: {}),
+                      patch.object(bank, 'verify_parser_capture', side_effect=verify)):
+                    if change_auditor:
+                        with self.assertRaisesRegex(ValueError, 'build artifact mismatch for rust-source-evidence'):
+                            capture()
+                    else:
+                        self.assertEqual(capture(), {'passed': True})
+                read_manifest.assert_called_once_with(manifest_path, manifest_sha)
+                self.assertEqual(live.call_args.args[0], parser)
+                recorded = json.loads((output / 'capture.json').read_bytes())
+                self.assertEqual('owner_build' in recorded, not change_auditor)
+                self.assertEqual(recorded['version'], 3)
+                evidence_file = output / 'evidence.json'
+                self.assertEqual(evidence_file.exists(), not change_auditor)
+                if not change_auditor:
+                    self.assertEqual(json.loads(evidence_file.read_bytes())['capture'], recorded)
+
+    def test_replay_rejects_changed_build_inputs_or_retained_capture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            config = root / 'config-test.yaml'
+            catalog = root / 'catalog.json'
+            chain = 'solana:localnet'
+            source, witness = 'https://source.test', 'https://witness.test'
+            config.write_text(json.dumps({'yellowstone': {chain: {
+                'endpoint': source, 'catalog_file': 'catalog.json', 'finalized_witness_rpc_urls': [witness],
+                'require_native_receipt_details_witness': True,
+            }}}))
+            catalog.write_text('{}')
+            auditor = self.executable(root / 'auditor')
+            capture = dict(mode='parser-only', chain=chain, witness_transaction_metadata=True,
+                           source_fingerprint=bank.digest(source.encode()),
+                           publication_witness_sha256=bank.digest(witness.encode()))
+            self.assertIsNone(bank.parser_capture_build(capture))
+            old_capture = capture.copy()
+            capture['owner_build'] = dict(manifest_sha256='a' * 64, source_commit='b' * 40,
+                                          rust_parser_sha256='c' * 64, rust_source_evidence_sha256='d' * 64,
+                                          **bank.parser_capture_build_inputs(config))
+
+            def replay():
+                return bank.verify_parser_capture(root, auditor, None, config, capture, offline_witness=True)
+
+            for path in (config, catalog):
+                with self.subTest(path=path.name):
+                    original = path.read_bytes()
+                    path.write_bytes(original + b' ')
+                    with self.assertRaisesRegex(VerificationError, 'native-capture-build-input-changed'):
+                        replay()
+                    path.write_bytes(original)
+            (root / 'evidence.json').write_text(json.dumps({'capture': old_capture, 'consecutive_predecessor': {}}))
+            with self.assertRaisesRegex(VerificationError, 'native-capture-retained-witness-binding'):
+                replay()
+            capture['owner_build']['manifest_sha256'] = 'A' * 64
+            with self.assertRaisesRegex(VerificationError, 'native-capture-owner-build'):
+                replay()
+
+
 class NativeArchiveWitnessTests(unittest.TestCase):
     @staticmethod
     def owner_report(chain, checksum, slot, blockhash, commit_id):

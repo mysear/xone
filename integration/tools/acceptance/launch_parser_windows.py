@@ -14,9 +14,10 @@ import sys
 from threading import Event
 import time
 
-from configuration import ROOT
+from configuration import PARSER_FAULT_BINARIES, ROOT, process_binary_key
 from current_v2_evidence import pairs, require, sha
 from launch_quote_windows import run_case
+from parser_build_manifest import read_build_manifest, verify_build_artifact
 from r01_public_catalog_solana_bank import MAX_PARSER_CAPTURE_EVIDENCE_BYTES, canonical_json_digest
 from r02_public_factory_process import CASES, V3_FACTORY_PARSER_DECODERS, archived_factory_sources, probe_archive_digests
 
@@ -178,10 +179,11 @@ def evm_window(report, capture, name, target):
     }
 
 
-def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, stop_event=None):
+def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, stop_event=None, capture_digest=None):
     case = CASES[name]
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
+    require(capture_digest is None or manifest_digest == capture_digest, 'PARSER_WINDOW_CAPTURE_DIGEST')
     require(capture.get('case') == name or name in SPECIALIZED_EVM_CASES and 'case' not in capture,
             'PARSER_WINDOW_EVM_CASE')
     require(capture['creation_hash'] == case.creation_hash and capture['target_hash'] == case.quote_hash
@@ -195,6 +197,8 @@ def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, sto
     ]
     outcome = run_case(command, directory / 'verify.log', timeout, stop_event=stop_event)
     outcome['capture_manifest_sha256'] = manifest_digest
+    if capture_digest is not None:
+        outcome['independent_capture_manifest_sha256'] = capture_digest
     if outcome['status'] == 'PASSED':
         require(read_object(path / 'capture.json', 64 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
         report, report_digest = read_object(directory / 'replay/report.json', 16 << 20)
@@ -370,11 +374,17 @@ def run_fault_command(command, log_path, timeout):
     return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
 
 
-def run_local_faults(directory, timeout):
+def run_local_faults(directory, timeout, *, fault_binaries=None):
     script = TOOLS / 'reorg_smoke.py'
     script_digest = file_sha256(script)
     report_file = directory / 'fault-report.json'
     command = [sys.executable, '-B', str(script), '--parser-only', '--transport', 'kafka', '--output', str(report_file)]
+    if fault_binaries is not None:
+        for role, binary in fault_binaries.items():
+            command.extend(['--fault-binary', role, str(binary)])
+    paths = set(PARSER_FAULT_BINARIES.values()) if fault_binaries is None else {
+        process_binary_key(path) for path in fault_binaries.values()
+    }
     started_ms = time.time_ns() // 1_000_000
     outcome = run_fault_command(command, directory / 'verify.log', timeout)
     outcome.update(evidence_scope=PARSER_FAULT_SCOPE, execution='LIVE_LOCAL_CONTROLLED', live_mainnet_observed=False)
@@ -384,11 +394,8 @@ def run_local_faults(directory, timeout):
                 and started_ms <= report['measured_at_unix_ms'] <= time.time_ns() // 1_000_000,
                 'PARSER_WINDOW_FAULT_FRESH_RUN')
         binaries = report['process_binaries_sha256']
-        require(set(binaries) == {
-            'chain-parser-go/bin/chain-parser-go',
-            'chain-parser-rust/target/debug/fixture-parser-rust',
-            'dex-router/target/debug/dex-router',
-        } and all(hex_digest(digest) and file_sha256(ROOT / path) == digest for path, digest in binaries.items()),
+        require(set(binaries) == paths
+                and all(hex_digest(digest) and file_sha256(ROOT / path) == digest for path, digest in binaries.items()),
             'PARSER_WINDOW_FAULT_PROCESS_BINARIES')
         outcome.update(fault_report_summary(report, report_digest))
         outcome['process_binaries_sha256'] = binaries
@@ -462,9 +469,11 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
     }
 
 
-def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_digest, directory, timeout, *, handoff_file=None):
+def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_digest, directory, timeout, *,
+               handoff_file=None, capture_digest=None):
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
+    require(capture_digest is None or manifest_digest == capture_digest, 'PARSER_WINDOW_CAPTURE_DIGEST')
     require(type(capture['version']) is int and capture['version'] == 3 and capture['mode'] == 'parser-only'
             and capture['chain'] == target['chain_key'] and capture['witness_transaction_metadata'] is True
             and ('scope_handoff' in capture) == (handoff_file is not None),
@@ -499,6 +508,8 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
     ]
     outcome = run_case(command, directory / 'verify.log', timeout)
     outcome['capture_manifest_sha256'] = manifest_digest
+    if capture_digest is not None:
+        outcome['independent_capture_manifest_sha256'] = capture_digest
     if outcome['status'] == 'PASSED':
         require(read_object(path / 'capture.json', 64 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
         require(expected_scope is None or bounded_file_sha256(expected_scope, MAX_SOLANA_SCOPE_BYTES) == expected_scope_digest,
@@ -507,6 +518,8 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
                 'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
         report, report_digest = read_object(directory / 'replay/evidence.json', MAX_PARSER_CAPTURE_EVIDENCE_BYTES)
         outcome.update(solana_window(report, capture, target, mode, expected_pool_ids, expected_handoff), report_sha256=report_digest)
+        if 'owner_build' in capture:
+            outcome['recorded_capture_owner_build'] = capture['owner_build']
         if expected_pool_ids is not None:
             outcome['expected_scope_sha256'] = expected_scope_digest
         if handoff_digest is not None:
@@ -514,8 +527,9 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
     return outcome
 
 
-def run_solana_handoff(path, handoff_file, target, binary, endpoint, directory, timeout):
-    return run_solana(path, target, binary, endpoint, None, None, directory, timeout, handoff_file=handoff_file)
+def run_solana_handoff(path, handoff_file, target, binary, endpoint, directory, timeout, *, capture_digest=None):
+    return run_solana(path, target, binary, endpoint, None, None, directory, timeout,
+                      handoff_file=handoff_file, capture_digest=capture_digest)
 
 
 def planned_matrix(targets, results):
@@ -664,9 +678,28 @@ def solana_scope_inputs(captures, overrides, default_scope):
     return inputs
 
 
+def recorded_solana_owner_binding(outcome, manifest, manifest_digest):
+    recorded = outcome.get('recorded_capture_owner_build')
+    if recorded is None:
+        return 'NOT_RECORDED'
+    if 'independent_capture_manifest_sha256' not in outcome:
+        return 'CAPTURE_NOT_INDEPENDENTLY_PINNED'
+    if recorded['manifest_sha256'] != manifest_digest:
+        return 'DIFFERENT_CANDIDATE'
+    if (recorded['source_commit'] != manifest['source']['commit']
+            or recorded['rust_parser_sha256'] != manifest['artifacts']['rust-parser']['sha256']
+            or recorded['rust_source_evidence_sha256'] != manifest['artifacts']['rust-source-evidence']['sha256']):
+        return 'CANDIDATE_METADATA_MISMATCH'
+    return 'PINNED_CAPTURE_METADATA_MATCHES'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='new directory for the summary and verifier outputs')
+    parser.add_argument('--candidate-build-manifest', type=Path, help='controlled build manifest for the artifacts used in this run')
+    parser.add_argument('--candidate-build-manifest-sha256', help='SHA-256 of the candidate manifest from an independent input')
+    parser.add_argument('--capture-sha256', action='append', nargs=2, default=[], metavar=('DIRECTORY', 'SHA256'),
+                        help='SHA-256 of the original capture.json from an independent input')
     parser.add_argument('--evm-capture', action='append', nargs=2, default=[], metavar=('CASE', 'DIRECTORY'))
     parser.add_argument('--solana-capture', action='append', type=Path, default=[])
     parser.add_argument('--solana-capture-scope', action='append', nargs=2, default=[], metavar=('DIRECTORY', 'EXPECTED_POOLS'),
@@ -697,6 +730,24 @@ def main():
     parser.add_argument('--require-stage1-evidence', action='store_true',
                         help='exit nonzero if any required replay or controlled fault evidence is missing or fails')
     args = parser.parse_args()
+    if (args.candidate_build_manifest is None) != (args.candidate_build_manifest_sha256 is None):
+        parser.error('candidate build manifest and digest must be supplied together')
+    candidate = None
+    artifact_paths = {}
+    fault_binaries = None
+    if args.candidate_build_manifest is not None:
+        try:
+            candidate = read_build_manifest(args.candidate_build_manifest, args.candidate_build_manifest_sha256)
+            bundle = args.candidate_build_manifest.absolute().parent
+            for attribute, role in (('parser_bin', 'go-parser-acceptance'),
+                                    ('source_evidence_bin', 'go-source-evidence'),
+                                    ('solana_auditor', 'rust-source-evidence')):
+                if getattr(args, attribute) is None:
+                    setattr(args, attribute, bundle / candidate['artifacts'][role]['path'])
+            if args.run_parser_faults:
+                fault_binaries = {role: bundle / candidate['artifacts'][role]['path'] for role in PARSER_FAULT_BINARIES}
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if not 1 <= args.case_timeout <= 3600:
         parser.error('--case-timeout must be within 1 to 3600 seconds')
     if args.evm_capture and (args.parser_bin is None or not args.parser_bin.is_file()):
@@ -720,6 +771,28 @@ def main():
         parser.error('--witness-endpoint requires a Solana capture or scope handoff')
     if args.solana_expected_scope_pools and (not args.solana_capture or not args.solana_expected_scope_pools.is_file()):
         parser.error('--solana-expected-scope-pools requires --solana-capture and a JSON file')
+    capture_paths = {Path(path).resolve() for _, path in args.evm_capture}
+    capture_paths.update(path.resolve() for path in args.solana_capture)
+    capture_paths.update(Path(path).resolve() for path, _ in args.solana_scope_handoff)
+    capture_pins = {Path(path).resolve(): digest for path, digest in args.capture_sha256}
+    if (len(capture_pins) != len(args.capture_sha256) or not capture_pins.keys() <= capture_paths
+            or not all(hex_digest(digest) for digest in capture_pins.values())):
+        parser.error('--capture-sha256 requires a requested capture, a unique directory and a lowercase SHA-256')
+    if candidate is not None:
+        artifact_paths = {role: path.resolve() for role, path in (
+            ('go-parser-acceptance', args.parser_bin if args.evm_capture else None),
+            ('go-source-evidence', args.source_evidence_bin if bsc_requested else None),
+            ('rust-source-evidence', args.solana_auditor if solana_requested else None),
+        ) if path is not None}
+        if fault_binaries is not None:
+            fault_binaries = {role: path.resolve() for role, path in fault_binaries.items()}
+            artifact_paths.update(fault_binaries)
+        if not artifact_paths:
+            parser.error('candidate build verification requires at least one executable replay or fault check')
+        try:
+            artifact_digests = {role: verify_build_artifact(candidate, role, path) for role, path in artifact_paths.items()}
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     default_scope = args.solana_expected_scope_pools
     if default_scope is not None:
         default_scope = default_scope.resolve()
@@ -748,13 +821,14 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     evm_tasks = [
-        (name, run_evm, (Path(path), name, by_chain[CASES[name].chain], args.parser_bin.resolve(), evm_witnesses.get(name)))
+        (name, partial(run_evm, capture_digest=capture_pins.get(Path(path).resolve())),
+         (Path(path), name, by_chain[CASES[name].chain], args.parser_bin.resolve(), evm_witnesses.get(name)))
         for name, path in args.evm_capture
     ]
     outcomes = run_evm_tasks(evm_tasks, output, args.case_timeout, args.evm_jobs)
     solana_tasks = [
-        ('solana', run_solana, (path, targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint,
-                                scope, scope_digests.get(scope)))
+        ('solana', partial(run_solana, capture_digest=capture_pins.get(path)),
+         (path, targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint, scope, scope_digests.get(scope)))
         for path, scope in solana_scopes.items()
     ]
     outcomes.extend(run_tasks(solana_tasks, output, args.case_timeout, first=len(evm_tasks) + 1))
@@ -768,12 +842,12 @@ def main():
     ] + [
         ('retained-parser-faults', retain_fault_report, (path,)) for path in args.retained_parser_fault_report
     ] + [
-        ('solana-scope-handoff', run_solana_handoff, (Path(path), Path(scopes).absolute(), targets['solana'],
-                                                    args.solana_auditor.resolve(), args.witness_endpoint))
+        ('solana-scope-handoff', partial(run_solana_handoff, capture_digest=capture_pins.get(Path(path).resolve())),
+         (Path(path), Path(scopes).absolute(), targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint))
         for path, scopes in args.solana_scope_handoff
     ]
     if args.run_parser_faults:
-        supplemental_tasks.append(('live-local-parser-faults', run_local_faults, ()))
+        supplemental_tasks.append(('live-local-parser-faults', partial(run_local_faults, fault_binaries=fault_binaries), ()))
     supplemental = run_tasks(supplemental_tasks, output, args.case_timeout, prefix='supplemental-')
     matrix = planned_matrix(targets, outcomes)
     missing = sum(row['window_status'] != 'REPLAY_VERIFIED' for row in matrix)
@@ -789,11 +863,29 @@ def main():
         ],
         windows=outcomes, matrix=matrix, supplemental_evidence=supplemental, stage1_evidence=evidence_gate,
     )
+    candidate_failed = False
+    if candidate is not None:
+        result = dict(scope='CANDIDATE_EXECUTABLE_DIGESTS', status='PASSED',
+                      manifest_sha256=args.candidate_build_manifest_sha256, source=candidate['source'],
+                      artifacts=artifact_digests)
+        try:
+            final_manifest = read_build_manifest(args.candidate_build_manifest, args.candidate_build_manifest_sha256)
+            for role, path in artifact_paths.items():
+                verify_build_artifact(final_manifest, role, path)
+            for outcome in outcomes + supplemental:
+                if outcome['status'] == 'PASSED' and outcome.get('chain_key') == 'solana:mainnet-beta':
+                    binding = recorded_solana_owner_binding(outcome, candidate, args.candidate_build_manifest_sha256)
+                    outcome['recorded_capture_owner_binding'] = binding
+                    require(binding != 'CANDIDATE_METADATA_MISMATCH', 'PARSER_WINDOW_CAPTURE_OWNER_CANDIDATE_MISMATCH')
+        except (KeyError, OSError, ValueError) as error:
+            result.update(status='INVALID_ARTIFACT', error=str(error))
+            candidate_failed = True
+        summary['candidate_build'] = result
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(f'Reverified {len(matrix) - missing}/{len(matrix)} launch Parser combinations. Report {output / "summary.json"}')
     if args.require_stage1_evidence and not evidence_gate['machine_checks_met']:
         print('Missing required replay or controlled fault evidence: ' + ', '.join(evidence_gate['missing_checks']))
-    return int(bool(evidence_gate['failed_runs'])
+    return int(candidate_failed or bool(evidence_gate['failed_runs'])
                or args.require_all_windows and missing > 0
                or args.require_stage1_evidence and not evidence_gate['machine_checks_met'])
 

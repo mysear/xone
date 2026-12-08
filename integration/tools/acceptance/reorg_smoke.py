@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-from configuration import config_for,save_config,sample_for,service_command
+from configuration import (PARSER_FAULT_BINARIES, config_for, process_binary_key, sample_for,
+                           save_config, service_command)
 """Synthetic EVM forks, real PG/Kafka and both independent router replicas.
 
 The two loopback RPC endpoints validate protocol behavior, not independence of
@@ -40,7 +41,7 @@ def process_binary_digests(commands):
     digests = {}
     for path in paths:
         with path.open('rb') as binary:
-            digests[str(path.relative_to(ROOT))] = hashlib.file_digest(binary, 'sha256').hexdigest()
+            digests[process_binary_key(path)] = hashlib.file_digest(binary, 'sha256').hexdigest()
     return digests
 
 
@@ -350,7 +351,7 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
             'local_controlled_sources': True, 'independent_physical_failure_domains_verified': False}
 
 
-def run(transport, *, parser_only=False):
+def run(transport, *, parser_only=False, fault_binaries=None):
     if parser_only and transport != 'kafka':
         raise RuntimeError('Parser-only fencing requires PostgreSQL and Kafka')
     profile = 'synthetic-parser-faults-kafka' if parser_only else 'synthetic-evm-fork-' + transport
@@ -440,6 +441,11 @@ def run(transport, *, parser_only=False):
                 for alias, name in names.items()
             }
             if parser_only:
+                if fault_binaries is not None:
+                    roles = {'chain-parser-go': 'go-parser', 'chain-parser-rust': 'rust-fixture-parser',
+                             'dex-router': 'dex-router'}
+                    for alias, name in names.items():
+                        commands[alias][0] = str(fault_binaries[roles[name]])
                 binary_digests = process_binary_digests(commands)
 
             def start(alias):
@@ -641,15 +647,22 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--transport', choices=['kafka', 'http-development'], default='kafka')
     parser.add_argument('--parser-only', action='store_true', help='exercise real PG/Kafka Parser and Router readiness fences')
+    parser.add_argument('--fault-binary', action='append', nargs=2, default=[], metavar=('ROLE', 'FILE'),
+                        help='use the named candidate executable in the Parser fault scenario')
     parser.add_argument('--output', type=Path, help='JSON report path')
     args = parser.parse_args()
     if args.parser_only and args.transport != 'kafka':
         parser.error('--parser-only requires --transport kafka')
+    binaries = {role: Path(path).resolve() for role, path in args.fault_binary}
+    if args.fault_binary and (not args.parser_only or len(binaries) != len(args.fault_binary)
+                              or set(binaries) != PARSER_FAULT_BINARIES.keys()
+                              or not all(path.is_file() for path in binaries.values())):
+        parser.error('--fault-binary requires --parser-only and one executable for each Parser fault role')
     name = 'reorg-parser-only.json' if args.parser_only else ('reorg-smoke.json' if args.transport == 'kafka' else 'reorg-http-smoke.json')
     output = args.output or OUT / name
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        result = run(args.transport, parser_only=args.parser_only)
+        result = run(args.transport, parser_only=args.parser_only, fault_binaries=binaries or None)
     except Exception as error:
         result = {'passed': False, 'production_ready': False, 'error_type': type(error).__name__, 'error': str(error)}
         output.write_text(json.dumps(result, indent=2) + '\n')

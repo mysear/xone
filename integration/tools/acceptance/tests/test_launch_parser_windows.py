@@ -70,5 +70,35 @@ class LiveFaultBinaryBinding(unittest.TestCase):
                     launcher.run_local_faults(root, 5)
 
 
+class CaptureBuildBinding(unittest.TestCase):
+    def test_evm_capture_pin_is_checked_before_starting_the_parser(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'capture.json').write_text('{}')
+            with patch.object(launcher, 'run_case') as run:
+                with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_CAPTURE_DIGEST'):
+                    launcher.run_evm(root, 'base-follow', {}, root / 'binary', None, root, 5,
+                                     capture_digest='a' * 64)
+                run.assert_not_called()
+
+    def test_solana_capture_metadata_requires_an_independent_capture_pin_and_correct_roles(self):
+        candidate = dict(source={'commit': '1' * 40}, artifacts={
+            'rust-parser': {'sha256': 'b' * 64},
+            'rust-source-evidence': {'sha256': 'c' * 64},
+        })
+        digest = 'a' * 64
+        outcome = {}
+        self.assertEqual(launcher.recorded_solana_owner_binding(outcome, candidate, digest), 'NOT_RECORDED')
+        outcome['recorded_capture_owner_build'] = dict(manifest_sha256=digest, source_commit='1' * 40,
+                                                      rust_parser_sha256='b' * 64, rust_source_evidence_sha256='c' * 64)
+        self.assertEqual(launcher.recorded_solana_owner_binding(outcome, candidate, digest),
+                         'CAPTURE_NOT_INDEPENDENTLY_PINNED')
+        outcome['independent_capture_manifest_sha256'] = 'd' * 64
+        self.assertEqual(launcher.recorded_solana_owner_binding(outcome, candidate, digest),
+                         'PINNED_CAPTURE_METADATA_MATCHES')
+        outcome['recorded_capture_owner_build']['rust_parser_sha256'] = 'c' * 64
+        self.assertEqual(launcher.recorded_solana_owner_binding(outcome, candidate, digest), 'CANDIDATE_METADATA_MISMATCH')
+
+
 if __name__ == '__main__':
     unittest.main()

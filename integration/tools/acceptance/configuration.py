@@ -2,6 +2,18 @@
 from pathlib import Path
 import json
 ROOT=Path(__file__).resolve().parents[3]
+
+PARSER_FAULT_BINARIES = {
+    'go-parser': 'chain-parser-go/bin/chain-parser-go',
+    'rust-fixture-parser': 'chain-parser-rust/target/debug/fixture-parser-rust',
+    'dex-router': 'dex-router/target/debug/dex-router',
+}
+
+
+def process_binary_key(path):
+    return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
+
+
 def config_for(name,directory,token,port):
  config=json.loads((ROOT/name/'config/config-test.yaml').read_text())
  config['api'].update(listen=f'127.0.0.1:{port}',auth_token=token,requests_per_minute=1000)

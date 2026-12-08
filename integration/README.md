@@ -223,6 +223,24 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 
 `--evm-jobs 2` 可同时运行两个留存 EVM 窗口。把历史耗时较长的窗口放在前面，避免尾部剩一个长窗口独自运行。每个窗口有自己的本机代理、Parser 状态目录和日志，汇总仍按参数顺序输出。默认逐个运行。Solana、BSC 签名和受控故障仍逐项复验。
 
+可从干净的本地提交构建七个解析候选产物。使用满足模块要求的已安装 Go、Rust 1.90.0 和预先缓存的依赖。清单记录源码树、工具链、依赖锁和各角色产物摘要。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_build_manifest.py \
+  --commit "$(git rev-parse HEAD)" --output /path/to/parser-candidate
+
+python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
+  --candidate-build-manifest /path/to/parser-candidate/manifest.json \
+  --candidate-build-manifest-sha256 "$approved_build_manifest_sha256" \
+  --evm-capture base-follow /path/to/base-capture \
+  --capture-sha256 /path/to/base-capture "$approved_capture_sha256" \
+  --run-parser-faults --output /path/to/parser-candidate-results
+```
+
+从同一可信发放渠道分别取得候选清单摘要和原 `capture.json` 摘要。指定候选后，汇总器从清单选择本次执行的文件，并在执行前后逐个验证。显式提供的自定义二进制需与该角色的内容一致。本机故障测试也可直接使用候选目录中的三个角色。候选构建绑定单列，现场生产发布的来源、故障域和主网 SLO 继续核对。
+
+Solana `capture-native-archive --parser-only` 也接受相同的候选清单和摘要参数，并记录原采集 Parser、审计器、配置和池目录摘要。汇总时固定原 `capture.json`，可以把该次采集记录与候选清单核对。旧归档沿用原数据复验，其采集进程只在原数据已记录构建身份时纳入这项核对。
+
 EVM 状态见证使用两个 HTTPS RPC，由相互独立且不同于该采集用例 Parser 来源的运营方提供。校验拒绝已知同运营方的 Alchemy 和 Blast API 域名被用于重复作证。它按末块哈希核对实际发布池的原合约状态，报告列出已核对的字段。
 
 ```sh

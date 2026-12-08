@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.error
 import urllib.request
 
+from parser_build_manifest import is_hex, read_build_manifest, unique_object, verify_build_artifact
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode,bind_programdata,token_delta,programdata_pda,inspect_elf
 from r01_public_catalog_solana_rebuild import find_pda as pda
 from r01_public_catalog_solana_rebuild import canonical_json_digest
@@ -897,9 +898,10 @@ def read_replay_json(command, stage, maximum, timeout_seconds=45, *, output_type
     return report
 
 
-def read_bounded_json(path, maximum, label, *, expected_sha256=None):
+def read_bounded_bytes(path, maximum, label, *, no_follow=False):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if no_follow else 0)
+        fd = os.open(path, flags)
         with os.fdopen(fd, 'rb') as source:
             metadata = os.fstat(source.fileno())
             require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= maximum, label + '-file')
@@ -907,10 +909,15 @@ def read_bounded_json(path, maximum, label, *, expected_sha256=None):
     except OSError as error:
         raise VerificationError(label + '-file') from error
     require(len(raw) <= maximum, label + '-size')
+    return raw
+
+
+def read_bounded_json(path, maximum, label, *, expected_sha256=None, no_follow=False, unique_keys=False):
+    raw = read_bounded_bytes(path, maximum, label, no_follow=no_follow)
     if expected_sha256 is not None:
         require(digest(raw) == expected_sha256, label + '-sha256')
     try:
-        return json.loads(raw)
+        return json.loads(raw, object_pairs_hook=unique_object if unique_keys else None)
     except (UnicodeError, ValueError) as error:
         raise VerificationError(label + '-json') from error
 
@@ -2214,6 +2221,29 @@ def attach_consecutive_predecessor(result, predecessor):
     result['consecutive_predecessor'] = predecessor
 
 
+CAPTURE_BUILD_HASH_FIELDS = ('manifest_sha256', 'rust_parser_sha256', 'rust_source_evidence_sha256',
+                             'owner_config_sha256', 'catalog_sha256')
+
+
+def parser_capture_build(capture):
+    if 'owner_build' not in capture:
+        return None
+    build = capture['owner_build']
+    require(isinstance(build, dict) and set(build) == {*CAPTURE_BUILD_HASH_FIELDS, 'source_commit'}
+            and all(is_hex(build[field]) for field in CAPTURE_BUILD_HASH_FIELDS)
+            and (is_hex(build['source_commit'], 40) or is_hex(build['source_commit'], 64)),
+            'native-capture-owner-build')
+    return build
+
+
+def parser_capture_build_inputs(config):
+    return dict(
+        owner_config_sha256=digest(read_bounded_bytes(config, 4 << 20, 'native-capture-owner-config', no_follow=True)),
+        catalog_sha256=digest(read_bounded_bytes(config.parent / 'catalog.json', 32 << 20,
+                                                'native-capture-catalog', no_follow=True)),
+    )
+
+
 def verify_parser_capture(directory, auditor, witness_endpoint, config, capture, *, offline_witness=False,
                           expected_scope=None, expected_handoff=None):
     require(auditor is not None and auditor.is_file() and os.access(auditor, os.X_OK),
@@ -2223,8 +2253,16 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     handoff = expected_handoff
     require(capture.get('scope_handoff') == scope_handoff_pins(handoff) and (handoff is None or expected_scope is None),
             'native-capture-handoff-scope-pin')
-    owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
+    build = parser_capture_build(capture)
+    build_inputs = {}
+    if build is not None:
+        build_inputs = parser_capture_build_inputs(config)
+        require(all(build[key] == value for key, value in build_inputs.items()), 'native-capture-build-input-changed')
+    owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config',
+                              expected_sha256=build_inputs.get('owner_config_sha256'), no_follow=build is not None)
     stream = owner['yellowstone'][capture['chain']]
+    if build is not None:
+        require(stream.get('catalog_file') == 'catalog.json', 'native-capture-owner-build-catalog')
     publication_rpc = stream.get('finalized_witness_rpc_urls')
     require(stream.get('require_native_receipt_details_witness') is True
             and isinstance(publication_rpc, list) and len(publication_rpc) == 1
@@ -2236,7 +2274,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     if offline_witness:
         require(witness_endpoint is None, 'native-capture-witness-mode')
         retained = read_bounded_json(directory / 'evidence.json', MAX_PARSER_CAPTURE_EVIDENCE_BYTES,
-                                     'native-capture-retained-witness')
+                                     'native-capture-retained-witness', unique_keys=build is not None)
         require(isinstance(retained, dict) and retained.get('capture') == capture
                 and isinstance(retained.get('consecutive_predecessor'), dict),
                 'native-capture-retained-witness-binding')
@@ -2359,18 +2397,32 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         )
     result['verification'].update(predecessor_slot=first['bank']['slot'],
                                   predecessor_blockhash=first['block']['hash'])
+    if build is not None:
+        require(parser_capture_build_inputs(config) == build_inputs, 'native-capture-build-input-changed')
     result['consecutive_predecessor'] = predecessor
     result['capture'] = capture
     return result
 
 
 def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, directory, timeout, *,
-                                expected_scope=None, expected_handoff=None):
+                                expected_scope=None, expected_handoff=None,
+                                candidate_build_manifest=None, candidate_build_manifest_sha256=None):
     from r01_public_catalog_solana_process import free_port
 
     require(1 <= timeout <= 3600, 'native-capture-timeout-range')
     require(all(executable.is_file() and os.access(executable, os.X_OK) for executable in (parser, auditor)),
             'native-capture-binary')
+    require((candidate_build_manifest is None) == (candidate_build_manifest_sha256 is None),
+            'native-capture-build-manifest-pair')
+    candidate = None
+    owner_build = None
+    if candidate_build_manifest is not None:
+        candidate = read_build_manifest(candidate_build_manifest, candidate_build_manifest_sha256)
+        parser = parser.resolve(strict=True)
+        auditor = auditor.resolve(strict=True)
+        owner_build = dict(manifest_sha256=candidate_build_manifest_sha256, source_commit=candidate['source']['commit'],
+                           rust_parser_sha256=verify_build_artifact(candidate, 'rust-parser', parser),
+                           rust_source_evidence_sha256=verify_build_artifact(candidate, 'rust-source-evidence', auditor))
     directory = directory.resolve()
     directory.mkdir(mode=0o700)
     config, archives, source, catalog = capture_owner_config(source_file, directory, free_port(),
@@ -2380,11 +2432,18 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
                 and parser_scope_pool_ids([pool['id'] for pool in catalog['pools']]) == expected_handoff['before']
                 and set(expected_handoff['before']) < set(expected_handoff['after']),
                 'native-capture-handoff-discovery-configuration')
+    if owner_build is not None:
+        build_inputs = parser_capture_build_inputs(config)
+        owner_build.update(build_inputs)
+        verify_build_artifact(candidate, 'rust-parser', parser)
     chain = catalog['chain_key']
     started = time.monotonic()
     (predecessor, bank), observations, records = capture_parser_banks(
         parser, config, archives, directory / 'parser.log', timeout,
         expected_scope=expected_scope, expected_handoff=expected_handoff)
+    if owner_build is not None:
+        verify_build_artifact(candidate, 'rust-parser', parser)
+        require(parser_capture_build_inputs(config) == build_inputs, 'native-capture-build-input-changed')
     capture = record_captured_bank(directory, bank, chain, source['source_id'], 'owner-bank.json')
     capture.update(version=3, mode='parser-only', witness_transaction_metadata=True,
                    source_fingerprint=digest(source['endpoint'].encode()),
@@ -2403,13 +2462,27 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
         capture['scope_handoff'] = scope_handoff_pins(expected_handoff)
         capture['handoff_journal_sha256'] = digest(data)
         capture['handoff_certificate_sha256'] = digest(encoded_transition)
-    manifest = (json.dumps(capture, indent=2) + '\n').encode()
-    require(len(manifest) <= 64 << 10, 'native-capture-manifest-size')
-    (directory / 'capture.json').write_bytes(manifest)
+    manifest_path = directory / 'capture.json'
+    # Preserve the ordinary capture for retry if the audit or final binary check fails.
+    write_capture_manifest(manifest_path, capture)
+    if owner_build is not None:
+        verify_build_artifact(candidate, 'rust-source-evidence', auditor)
+        capture['owner_build'] = owner_build
     result = verify_parser_capture(directory, auditor, witness_endpoint, config, capture, expected_scope=expected_scope,
                                    expected_handoff=expected_handoff)
+    if owner_build is not None:
+        verify_build_artifact(candidate, 'rust-source-evidence', auditor)
+        write_capture_manifest(manifest_path, capture)
     write_native_capture_evidence(directory, result)
     return result['verification']
+
+
+def write_capture_manifest(path, capture):
+    manifest = (json.dumps(capture, indent=2) + '\n').encode()
+    require(len(manifest) <= 64 << 10, 'native-capture-manifest-size')
+    staging = path.with_suffix('.tmp')
+    staging.write_bytes(manifest)
+    staging.replace(path)
 
 
 def write_native_capture_evidence(directory, result):
@@ -2483,7 +2556,7 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
 def replay_native_capture(directory, auditor, witness_endpoint, binary, router_config, output, *, offline_witness=False,
                           expected_scope=None, expected_handoff=None):
     directory = directory.resolve(strict=True)
-    capture = read_bounded_json(directory / 'capture.json', 64 << 10, 'native-capture-pin')
+    capture = read_bounded_json(directory / 'capture.json', 64 << 10, 'native-capture-pin', unique_keys=True)
     version = capture.get('version', 1)
     config = directory / 'config-test.yaml'
     if type(version) is int and version == 3:
@@ -2493,7 +2566,7 @@ def replay_native_capture(directory, auditor, witness_endpoint, binary, router_c
         output.mkdir(mode=0o700)
         write_native_capture_evidence(output, result)
         return result['verification']
-    require(type(version) is int and version in (1, 2)
+    require(type(version) is int and version in (1, 2) and 'owner_build' not in capture
             and (version == 1 or type(capture.get('live_router')) is bool),
             'native-capture-version')
     require(not offline_witness and witness_endpoint is not None and expected_scope is None and expected_handoff is None,
@@ -2564,6 +2637,8 @@ def main():
     for flag in ('router-replay', 'router-config', 'quote-requests'):
         window.add_argument(f'--{flag}', type=Path)
     window.add_argument('--auditor', type=Path, help='offline WAL auditor, required with --parser-only')
+    window.add_argument('--candidate-build-manifest', type=Path, help='on-disk candidate build manifest for --parser-only')
+    window.add_argument('--candidate-build-manifest-sha256', help='independently pinned SHA-256 of the manifest')
     window.add_argument('--witness-endpoint', required=True)
     window.add_argument('--timeout', type=int, default=180, help='seconds to wait for sealed evidence')
     window_mode = window.add_mutually_exclusive_group()
@@ -2609,12 +2684,17 @@ def main():
         return
     if args.command == 'capture-native-archive':
         replay_args = (args.router_replay, args.router_config, args.quote_requests)
+        build_pin = (args.candidate_build_manifest, args.candidate_build_manifest_sha256)
+        if any(part is not None for part in build_pin) and (None in build_pin or not args.parser_only):
+            window.error('the candidate build manifest and its SHA-256 must be supplied together with --parser-only')
         if args.parser_only:
             if args.auditor is None or any(replay_args):
                 window.error('--parser-only requires --auditor and disallows Router arguments')
             result = capture_parser_only_archive(args.parser, args.auditor, args.source, args.witness_endpoint,
                                                  args.output, args.timeout, expected_scope=expected_scope,
-                                                 expected_handoff=expected_handoff)
+                                                 expected_handoff=expected_handoff,
+                                                 candidate_build_manifest=args.candidate_build_manifest,
+                                                 candidate_build_manifest_sha256=args.candidate_build_manifest_sha256)
         else:
             if not all(replay_args):
                 window.error('provide --router-replay, --router-config and --quote-requests or use --parser-only')
