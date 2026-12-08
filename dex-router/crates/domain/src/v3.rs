@@ -46,6 +46,9 @@ impl LiquidityWindow {
 
 pub const MIN_TICK: i32 = -887272;
 pub const MAX_TICK: i32 = 887272;
+pub const PANCAKE_V3_BSC_FACTORY: &str = "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865";
+pub const PANCAKE_V3_BSC_FACTORY_SHA256: &str =
+    "d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct V3BitmapWord {
@@ -171,6 +174,43 @@ pub fn parse_liquidity_net(s: &str) -> Result<i128> {
     Ok(n)
 }
 impl V3State {
+    pub(crate) fn validate_post_swap_scope(&self, protocol: &str, chain: &str) -> Result<()> {
+        if self.swap_fees.is_none() && self.oracle.is_none() {
+            return Ok(());
+        }
+        if protocol == "uniswap-v3" {
+            if self.swap_fees.is_some()
+                && [self.fee_protocol & 15, self.fee_protocol >> 4]
+                    .into_iter()
+                    .any(|fee| fee != 0 && !(4..=10).contains(&fee))
+            {
+                return Err(err("V3_PROTOCOL_FEE_RANGE"));
+            }
+            return Ok(());
+        }
+        // The owner captures this profile only after proving a zero LM pointer
+        // in a pool registered by the deployed BSC factory.
+        if protocol != "pancake-v3"
+            || chain != "evm:56"
+            || self.factory != PANCAKE_V3_BSC_FACTORY
+            || self.factory_code_sha256 != PANCAKE_V3_BSC_FACTORY_SHA256
+            || !self.implementation.is_empty()
+        {
+            return Err(err(if self.swap_fees.is_some() {
+                "V3_SWAP_FEE_SCOPE"
+            } else {
+                "V3_ORACLE_SCOPE"
+            }));
+        }
+        if [self.fee_protocol & 65535, self.fee_protocol >> 16]
+            .into_iter()
+            .any(|rate| rate != 0 && !(1000..=4000).contains(&rate))
+        {
+            return Err(err("V3_PROTOCOL_FEE_RANGE"));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.factory_code_sha256.is_empty() {
             crate::protocols::validate_identity(&self.factory, &self.factory_code_sha256)?;
@@ -213,13 +253,6 @@ impl V3State {
         }
         if let Some(fees) = &self.swap_fees {
             fees.validate(&self.ticks)?;
-            if self.fee_protocol > 255
-                || [self.fee_protocol & 15, self.fee_protocol >> 4]
-                    .into_iter()
-                    .any(|fee| fee != 0 && !(4..=10).contains(&fee))
-            {
-                return Err(err("V3_PROTOCOL_FEE_RANGE"));
-            }
         }
         if let Some(oracle) = &self.oracle {
             oracle.validate(&self.ticks)?;

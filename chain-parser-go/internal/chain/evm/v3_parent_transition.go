@@ -9,11 +9,14 @@ import (
 )
 
 type v3ParentTransition struct {
-	before, after *domain.V3State
-	price         domain.Amount
-	tick          int32
-	liquidity     *big.Int
-	positions     map[int32]*domain.V3TickLiquidity
+	before, after        *domain.V3State
+	price                domain.Amount
+	tick                 int32
+	liquidity            *big.Int
+	positions            map[int32]*domain.V3TickLiquidity
+	checkOracle          bool
+	oracleHeadMayChange  bool
+	oracleTicksMayChange bool
 }
 
 // VerifyNativePoolTransitions checks observations linked by a complete native
@@ -60,6 +63,7 @@ func verifyNativeV3ParentTransitions(decoder string, parent, child []domain.Pool
 		}
 		states[pool.PoolID] = &v3ParentTransition{
 			before: parent, after: core, price: parent.SqrtPriceX96, tick: parent.Tick, liquidity: liquidity,
+			checkOracle: pool.Protocol == "uniswap-v3" || pool.Protocol == "pancake-v3",
 		}
 	}
 	if len(states) == 0 {
@@ -80,6 +84,10 @@ func verifyNativeV3ParentTransitions(decoder string, parent, child []domain.Pool
 			if liquidity == nil {
 				return errors.New("V3_NATIVE_SWAP_STATE_REQUIRED")
 			}
+			if end.Tick != state.tick {
+				state.oracleHeadMayChange = true
+				state.oracleTicksMayChange = true
+			}
 			state.price, state.tick, state.liquidity = end.SqrtPriceX96, end.Tick, liquidity
 			lastSwap[swap.PoolID] = swap.LogIndex
 		}
@@ -92,6 +100,12 @@ func verifyNativeV3ParentTransitions(decoder string, parent, child []domain.Pool
 				return errors.New("FACT_CL_INITIALIZATION_ORDER")
 			}
 			if event.Concentrated == nil {
+				// A retained position event without its original range or delta
+				// cannot establish that this pool's oracle was untouched.
+				if event.Kind == "MINT" || event.Kind == "BURN" {
+					state.oracleHeadMayChange = true
+					state.oracleTicksMayChange = true
+				}
 				continue
 			}
 			last, swapped := lastSwap[event.PoolID]
@@ -116,6 +130,9 @@ func (s *v3ParentTransition) applyPosition(event domain.LiquidityFact, afterLast
 	if delta == nil || delta.Sign() < 0 {
 		return errors.New("V3_PARENT_TICK_LIQUIDITY_WIDTH")
 	}
+	if delta.Sign() == 0 {
+		return nil
+	}
 	if event.Kind == "BURN" {
 		delta.Neg(delta)
 	}
@@ -139,10 +156,48 @@ func (s *v3ParentTransition) applyPosition(event domain.LiquidityFact, afterLast
 			return errors.New("V3_PARENT_TICK_LIQUIDITY_WIDTH")
 		}
 	}
-	if afterLastSwap && change.TickLower <= s.tick && s.tick < change.TickUpper {
+	inRange := change.TickLower <= s.tick && s.tick < change.TickUpper
+	// If any swap changed tick, the head is already marked as writable.
+	// Otherwise this tick is valid for every position event in the block.
+	s.oracleHeadMayChange = s.oracleHeadMayChange || inRange
+	if afterLastSwap && inRange {
 		s.liquidity.Add(s.liquidity, delta)
 		if s.liquidity.Sign() < 0 || s.liquidity.BitLen() > 128 {
 			return errors.New("V3_PARENT_LIQUIDITY_WIDTH")
+		}
+	}
+	return nil
+}
+
+func (s *v3ParentTransition) verifyOracle() error {
+	before, after := s.before.Oracle, s.after.Oracle
+	if !s.checkOracle || before == nil || after == nil {
+		return nil
+	}
+	// The permissionless growth call can raise the target cardinality even
+	// when no swap or position update took place in this window.
+	if after.ObservationCardinalityNext < before.ObservationCardinalityNext {
+		return errors.New("V3_PARENT_ORACLE_CARDINALITY_NEXT_MISMATCH")
+	}
+	if !s.oracleHeadMayChange && (before.ObservationIndex != after.ObservationIndex ||
+		before.ObservationCardinality != after.ObservationCardinality || before.LatestObservation != after.LatestObservation) {
+		return errors.New("V3_PARENT_ORACLE_HEAD_MISMATCH")
+	}
+	if s.oracleTicksMayChange {
+		return nil
+	}
+	left, right := before.Ticks, after.Ticks
+	for len(left) > 0 && len(right) > 0 {
+		switch {
+		case left[0].Tick < right[0].Tick:
+			left = left[1:]
+		case right[0].Tick < left[0].Tick:
+			right = right[1:]
+		default:
+			if s.positions[left[0].Tick] == nil && left[0] != right[0] {
+				return errors.New("V3_PARENT_ORACLE_TICK_MISMATCH")
+			}
+			left, right = left[1:], right[1:]
 		}
 	}
 	return nil
@@ -188,5 +243,5 @@ func (s *v3ParentTransition) verify() error {
 			left, right = left[1:], right[1:]
 		}
 	}
-	return nil
+	return s.verifyOracle()
 }

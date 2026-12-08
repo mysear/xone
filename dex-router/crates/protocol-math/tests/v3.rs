@@ -2,7 +2,10 @@ use num_bigint::BigUint;
 use num_traits::One;
 use xone_domain::{
     scope_hash,
-    v3::{V3State, V3SwapFeeState, V3TickFeeGrowth},
+    v3::{
+        V3State, V3SwapFeeState, V3TickFeeGrowth, PANCAKE_V3_BSC_FACTORY,
+        PANCAKE_V3_BSC_FACTORY_SHA256,
+    },
     v3_oracle::{V3OracleObservation, V3OracleState, V3TickOracle},
     Amount, BlockRef, Pool, SnapshotRef, SCHEMA_VERSION,
 };
@@ -37,6 +40,116 @@ fn pool_with_oracle() -> Pool {
             .collect(),
     });
     pool
+}
+
+fn pancake_bsc_with_swap_state() -> Pool {
+    let mut pool = pool_with_oracle();
+    pool.chain_key = "evm:56".into();
+    pool.protocol = "pancake-v3".into();
+    pool.adapter_version = "pancake-v3/core-1".into();
+    let v3 = pool.v3.as_mut().unwrap();
+    v3.factory = PANCAKE_V3_BSC_FACTORY.into();
+    v3.factory_code_sha256 = PANCAKE_V3_BSC_FACTORY_SHA256.into();
+    v3.fee_protocol = (3400 << 16) | 3200;
+    v3.swap_fees = Some(V3SwapFeeState {
+        fee_growth_global0_x128: Amount::zero(),
+        fee_growth_global1_x128: Amount::zero(),
+        protocol_fees0: Amount::zero(),
+        protocol_fees1: Amount::zero(),
+        ticks: v3
+            .ticks
+            .iter()
+            .map(|tick| V3TickFeeGrowth {
+                tick: tick.tick,
+                fee_growth_outside0_x128: Amount::zero(),
+                fee_growth_outside1_x128: Amount::zero(),
+            })
+            .collect(),
+    });
+    pool
+}
+
+#[test]
+fn pancake_v3_bsc_charges_directional_protocol_fees_and_replays_the_oracle() {
+    use xone_protocol_math::v3::{
+        quote_exact_in_with_trace, quote_exact_out_with_trace, V3StepTrace,
+    };
+
+    let mut before = pancake_bsc_with_swap_state();
+    let mut thin = before.clone();
+    let state = thin.v3.as_mut().unwrap();
+    state.swap_fees = None;
+    state.oracle = None;
+    let input = "20000000".parse().unwrap();
+    let output = "18000000".parse().unwrap();
+    let (thin_in, left) = quote_exact_in_with_trace(&thin, &input, true).unwrap();
+    let (thin_out, right) = quote_exact_out_with_trace(&thin_in.next_pool, &output, false).unwrap();
+    let ledger = |steps: &[V3StepTrace], rate: u32| -> (Amount, Amount) {
+        let mut protocol = BigUint::default();
+        let mut growth = BigUint::default();
+        for step in steps {
+            let cut = &step.fee_amount * rate / 10000u32;
+            if step.liquidity.bits() != 0 {
+                growth += ((&step.fee_amount - &cut) << 128usize) / &step.liquidity;
+            }
+            protocol += cut;
+        }
+        (Amount(protocol), Amount(growth))
+    };
+    let (fee0, growth0) = ledger(&left, 3200);
+    let (fee1, growth1) = ledger(&right, 3400);
+    assert!(fee0 > Amount::zero() && fee1 > Amount::zero());
+    assert!(left.iter().any(|step| step.crossed_tick == Some(-120)));
+    assert!(right.iter().any(|step| step.crossed_tick == Some(-120)));
+    let first = quote_exact_in(&before, &input, true).unwrap();
+    assert_eq!(first.amount_out, thin_in.amount_out);
+    let first_state = first.next_pool.v3.as_ref().unwrap();
+    let fees = first_state.swap_fees.as_ref().unwrap();
+    assert_eq!(fees.protocol_fees0, fee0);
+    assert_eq!(fees.protocol_fees1, Amount::zero());
+    assert_eq!(fees.fee_growth_global0_x128, growth0);
+    let first_oracle = first_state.oracle.as_ref().unwrap();
+    assert_eq!(first_oracle.observation_index, 2);
+    assert_eq!(first_oracle.latest_observation.block_timestamp, 1);
+
+    let second =
+        xone_protocol_math::exact_out::quote_exact_out(&first.next_pool, &output, false).unwrap();
+    assert_eq!(second.amount_in, thin_out.consumed_in);
+    let second_state = second.next_pool.v3.as_ref().unwrap();
+    let fees = second_state.swap_fees.as_ref().unwrap();
+    assert_eq!(fees.protocol_fees0, fee0);
+    assert_eq!(fees.protocol_fees1, fee1);
+    assert_eq!(fees.fee_growth_global0_x128, growth0);
+    assert_eq!(fees.fee_growth_global1_x128, growth1);
+    let second_oracle = second_state.oracle.as_ref().unwrap();
+    assert_eq!(
+        second_oracle.latest_observation,
+        first_oracle.latest_observation
+    );
+    assert_eq!(
+        second_oracle.ticks,
+        before.v3.as_ref().unwrap().oracle.as_ref().unwrap().ticks
+    );
+
+    before.v3.as_mut().unwrap().fee_protocol = 999;
+    assert_eq!(before.validate().unwrap_err().0, "V3_PROTOCOL_FEE_RANGE");
+    let v3 = before.v3.as_mut().unwrap();
+    v3.swap_fees = None;
+    v3.oracle = None;
+    before.validate().unwrap();
+}
+
+#[test]
+fn pancake_v3_bsc_extra_state_requires_the_pinned_deployment() {
+    let mut other_chain = pancake_bsc_with_swap_state();
+    other_chain.chain_key = "evm:1".into();
+    assert_eq!(other_chain.validate().unwrap_err().0, "V3_SWAP_FEE_SCOPE");
+
+    let mut other_factory = pancake_bsc_with_swap_state();
+    let v3 = other_factory.v3.as_mut().unwrap();
+    v3.factory_code_sha256 = "11".repeat(32);
+    v3.swap_fees = None;
+    assert_eq!(other_factory.validate().unwrap_err().0, "V3_ORACLE_SCOPE");
 }
 
 #[test]

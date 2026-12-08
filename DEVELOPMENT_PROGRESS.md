@@ -8055,6 +8055,12 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- BSC 官方无 LM Pancake V3 可启用 `pancake_v3_swap_state`，用既有原生证明核对全局手续费、协议费、最新观察行、已覆盖 tick 和零 LM 指针。ExactIn、ExactOut 按方向费率逐步计算协议费和 LP 手续费增长，沿用原版 Oracle 的同块写入与穿越 tick 规则。旧快照与 LM 专用协议维持原准入。报价策略升至 `/185`。 [固定槽位](chain-parser-go/internal/chain/evm/v3_native_state.go) · [手续费复算](dex-router/crates/protocol-math/src/v3.rs)
+
+- 普通 Uniswap V3 与 Pancake V3 的原生连续回执校验加入 Oracle 约束。静默窗口检查观察索引、当前容量、最新观察值和未触及 tick，允许原合约合法提高目标容量。Pancake V3 主网验收入口接入同块独立 getter 核对和后继块协议费日志对账，按原始 Swap、Flash、CollectProtocol、SetFeeProtocol 复算。功能和集成回归留待统一执行。 [连续性](chain-parser-go/internal/chain/evm/v3_parent_transition.go) · [主网验收](integration/tools/acceptance/r02_public_factory_process.py)
+
+- 本轮 Go 配置、域模型与 EVM 解析测试二进制，Rust Parser 领域及 Router 领域、协议数学与报价 API 的编译检查通过。Python 语法与 Git 差异检查通过。继续复用现有 Protobuf 字段。
+
 - 标准 Uniswap V3 可单独启用 `uniswap_v3_swap_oracle`。Go 在同一块读取观察环索引、容量、最新观察行及已覆盖 tick 的累计值，原生证明复核对应池存储槽。快照校验绑定区块时间。ExactIn、ExactOut 用交换起始 tick 和流动性计算累计值，按原合约模宽更新穿越 tick，只在满足条件时写最新观察行。同块后续交换复用更新后的状态。 [采集](chain-parser-go/internal/chain/evm/v3_oracle.go) · [状态推进](dex-router/crates/protocol-math/src/v3/oracle.rs)
 
 - Uniswap V3 独立 REVM 复验用固定 H+1 执行时间重放有序成交，逐池核对已开启的手续费、Oracle 和穿越 tick 的实际存储，重复使用的池以最后一次交换为准。Ethereum 26511767 原始交易重放补充了环索引和新旧观察槽断言。报价策略升级至 `/184`。功能与集成回归留待统一执行。 [REVM 对账](dex-router/crates/simulation/src/evm_fixture/v3_storage.rs) · [原交易回归](chain-parser-go/internal/chain/evm/uniswap_v3_mined_execution_test.go)

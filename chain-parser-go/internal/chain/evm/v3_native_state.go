@@ -18,10 +18,11 @@ const v3ProofBatchSize = 20
 type v3StateLayout struct {
 	factorySpacing, factoryPools, liquidity, ticks, bitmap int64
 	lmPool                                                 int64
+	feeGrowthGlobal0, observations                         uint64
 }
 
-var uniswapV3StateLayout = v3StateLayout{factorySpacing: 4, factoryPools: 5, liquidity: 4, ticks: 5, bitmap: 6}
-var pancakeV3StateLayout = v3StateLayout{factorySpacing: 1, factoryPools: 2, liquidity: 5, ticks: 6, bitmap: 7, lmPool: 65544}
+var uniswapV3StateLayout = v3StateLayout{factorySpacing: 4, factoryPools: 5, liquidity: 4, ticks: 5, bitmap: 6, feeGrowthGlobal0: 1, observations: 8}
+var pancakeV3StateLayout = v3StateLayout{factorySpacing: 1, factoryPools: 2, liquidity: 5, ticks: 6, bitmap: 7, lmPool: 65544, feeGrowthGlobal0: 2, observations: 9}
 
 // verifyNativeV3State authenticates the fields published for quoting.
 // The approved factory binds the pair, immutable fee and spacing to this pool.
@@ -189,9 +190,9 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 		putPackedProofField(&protocolFees, 0, 16, fees.ProtocolFees0.Big())
 		putPackedProofField(&protocolFees, 16, 16, fees.ProtocolFees1.Big())
 		slots = append(slots,
-			v3ProofSlot{key: evmSlotWord(1), value: common.BigToHash(fees.FeeGrowthGlobal0X128.Big())},
-			v3ProofSlot{key: evmSlotWord(2), value: common.BigToHash(fees.FeeGrowthGlobal1X128.Big())},
-			v3ProofSlot{key: evmSlotWord(3), value: protocolFees},
+			v3ProofSlot{key: evmSlotWord(layout.feeGrowthGlobal0), value: common.BigToHash(fees.FeeGrowthGlobal0X128.Big())},
+			v3ProofSlot{key: evmSlotWord(layout.feeGrowthGlobal0 + 1), value: common.BigToHash(fees.FeeGrowthGlobal1X128.Big())},
+			v3ProofSlot{key: evmSlotWord(layout.feeGrowthGlobal0 + 2), value: protocolFees},
 		)
 	}
 	if oracle != nil {
@@ -205,7 +206,7 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 		putPackedProofField(&observation, 0, 4, new(big.Int).SetUint64(uint64(latest.BlockTimestamp)))
 		putPackedProofField(&observation, 4, 7, big.NewInt(cumulative))
 		putPackedProofField(&observation, 11, 20, latest.SecondsPerLiquidityCumulativeX128.Big())
-		slots = append(slots, v3ProofSlot{key: evmSlotWord(8 + uint64(oracle.ObservationIndex)), value: observation})
+		slots = append(slots, v3ProofSlot{key: evmSlotWord(layout.observations + uint64(oracle.ObservationIndex)), value: observation})
 	}
 	mappingKey := func(index int32, base int64) common.Hash {
 		return crypto.Keccak256Hash(common.FromHex(signedArg(index)), common.BigToHash(big.NewInt(base)).Bytes())

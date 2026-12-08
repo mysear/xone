@@ -516,8 +516,9 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		multicall := v3MulticallReader{client: a.Client, address: address, pool: p.ID, anchor: anchor, height: options.height}
 		read, batchSize = multicall.readTicks, v3MulticallTickLimit
 	}
+	pancakeSwapState := a.Chain.PancakeV3SwapState && p.Protocol == "pancake-v3" && options.expectedPancakeLm == ""
 	var feeTicks []domain.V3TickFeeGrowth
-	if a.Chain.UniswapV3SwapFees && p.Protocol == "uniswap-v3" {
+	if pancakeSwapState || (a.Chain.UniswapV3SwapFees && p.Protocol == "uniswap-v3") {
 		state.SwapFees, e = reader.readSwapFees(ctx, len(initialized))
 		if e != nil {
 			return domain.Pool{}, e
@@ -525,7 +526,7 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		feeTicks = state.SwapFees.Ticks
 	}
 	var oracleTicks []domain.V3TickOracle
-	if a.Chain.UniswapV3SwapOracle && p.Protocol == "uniswap-v3" {
+	if pancakeSwapState || (a.Chain.UniswapV3SwapOracle && p.Protocol == "uniswap-v3") {
 		state.Oracle, e = reader.readSwapOracle(ctx, slot, options.bankUnixTimestamp, len(initialized))
 		if e != nil {
 			return domain.Pool{}, e

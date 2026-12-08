@@ -976,6 +976,154 @@ def v3_direct_amounts(case, quoter):
     return str(forward), str(reverse), exact_out
 
 
+def pancake_swap_storage_reference(case, endpoint, ticks, block):
+    tag = hex(case.quote_height)
+    pool = case.new_pool
+
+    def verify_block():
+        header = rpc(endpoint, 'eth_getBlockByNumber', [tag, False])
+        require(header['number'] == tag and header['hash'] == block['hash'] == case.quote_hash
+                and int(header['timestamp'], 16) * 1000 == block['timestamp_ms'],
+                'PANCAKE_V3_SWAP_STATE_BLOCK_CHANGED')
+
+    def decoded_calls(requests):
+        calls = [('eth_call', [dict(to=pool, data=data), tag]) for data, _ in requests]
+        values = []
+        for start in range(0, len(calls), 10):
+            values.extend(capture_rpc_batch(endpoint, calls[start:start + 10]))
+        words = []
+        for result, (_, count) in zip(values, requests, strict=True):
+            require(isinstance(result, str) and result.startswith('0x') and len(result) == 2 + 64 * count,
+                    'PANCAKE_V3_SWAP_STATE_ABI')
+            raw = bytes.fromhex(result[2:])
+            words.append([raw[start:start + 32] for start in range(0, len(raw), 32)])
+        return words
+
+    def uint(word, width):
+        value = int.from_bytes(word, 'big')
+        require(value < 1 << width, 'PANCAKE_V3_SWAP_STATE_ABI_WIDTH')
+        return value
+
+    def signed(word, width):
+        value = int.from_bytes(word, 'big', signed=True)
+        require(-(1 << (width - 1)) <= value < 1 << (width - 1), 'PANCAKE_V3_SWAP_STATE_ABI_WIDTH')
+        return value
+
+    verify_block()
+    slot0, global0, global1, protocol, lm = decoded_calls([
+        ('0x3850c7bd', 7), ('0xf3058399', 1), ('0x46141319', 1),
+        ('0x1ad8b03b', 2), ('0x540d4918', 1),
+    ])
+    require(uint(slot0[6], 8) == 1 and uint(lm[0], 160) == 0, 'PANCAKE_V3_SWAP_STATE_SCOPE')
+    index, cardinality, cardinality_next = (uint(slot0[i], 16) for i in (2, 3, 4))
+    require(index < cardinality <= cardinality_next, 'PANCAKE_V3_SWAP_STATE_CARDINALITY')
+    head, *outside = decoded_calls(
+        [(f'0x252c09d7{index:064x}', 4)]
+        + [(f'0xf30dba93{tick % (1 << 256):064x}', 8) for tick in ticks]
+    )
+    require(uint(head[3], 8) == 1, 'PANCAKE_V3_SWAP_STATE_OBSERVATION')
+    tick_fees, tick_oracle = [], []
+    for tick, row in zip(ticks, outside, strict=True):
+        require(uint(row[7], 8) == 1, 'PANCAKE_V3_SWAP_STATE_TICK')
+        tick_fees.append(dict(tick=tick, fee_growth_outside0_x128=str(uint(row[2], 256)),
+                              fee_growth_outside1_x128=str(uint(row[3], 256))))
+        tick_oracle.append(dict(tick=tick, tick_cumulative_outside=str(signed(row[4], 56)),
+                                seconds_per_liquidity_outside_x128=str(uint(row[5], 160)),
+                                seconds_outside=uint(row[6], 32)))
+    verify_block()
+    fees = dict(fee_growth_global0_x128=str(uint(global0[0], 256)), fee_growth_global1_x128=str(uint(global1[0], 256)),
+                protocol_fees0=str(uint(protocol[0], 128)), protocol_fees1=str(uint(protocol[1], 128)), ticks=tick_fees)
+    latest = dict(block_timestamp=uint(head[0], 32), tick_cumulative=str(signed(head[1], 56)),
+                  seconds_per_liquidity_cumulative_x128=str(uint(head[2], 160)))
+    oracle = dict(bank_unix_timestamp=block['timestamp_ms'] // 1000, observation_index=index,
+                  observation_cardinality=cardinality, observation_cardinality_next=cardinality_next,
+                  latest_observation=latest, ticks=tick_oracle)
+    return dict(fee_protocol=uint(slot0[5], 32), swap_fees=fees, oracle=oracle)
+
+
+def check_pancake_swap_state(prefix, token, case, reference, sources):
+    response = read_http(prefix + '/baseline', token)
+    require(response['status'] == 200 and response['body']['reference'] == reference,
+            'PANCAKE_V3_SWAP_STATE_SNAPSHOT')
+    pools = [row for row in response['body']['pools'] if row['pool_id'] == case.new_pool]
+    require(len(pools) == 1 and pools[0]['protocol'] == 'pancake-v3', 'PANCAKE_V3_SWAP_STATE_SCOPE')
+    state = pools[0]['v3']
+    ticks = [row['tick'] for row in state['ticks']]
+    witnessed = checked_reference(
+        case, sources, lambda block_case, endpoint: pancake_swap_storage_reference(
+            block_case, endpoint, ticks, reference['block'],
+        ),
+    )
+    require(all(state.get(name) == value for name, value in witnessed.items()),
+            'PANCAKE_V3_SWAP_STATE_WITNESS_MISMATCH')
+    return dict(pool_id=case.new_pool, block=reference['block'], source_count=len(sources), **witnessed)
+
+
+PANCAKE_V3_LEDGER_TOPICS = {
+    '0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83': ('swap', 7),
+    '0xbdbdb71d7860376ba52b25a5028beea23581364a40522f6bcfb86bb1f2dca633': ('flash', 4),
+    '0x596b573906218d3411850b26a6b437d6c4522fdb43d2d2386263f86d50b8b151': ('collect', 2),
+    '0xb3159fed3ddfba67bae294599eafe2d0ec98c08bb38e0e5fb87d33154b6e05aa': ('set_fee', 4),
+}
+
+
+def check_pancake_protocol_fee_transition(recorded, before, after):
+    block = after['block']
+    require(before['pool_id'] == after['pool_id'] and before['block']['hash'] == block['parent_hash']
+            and before['block']['number_or_slot'] + 1 == block['number_or_slot'],
+            'PANCAKE_V3_PROTOCOL_FEE_PARENT')
+    pool = after['pool_id']
+
+    def counters(state):
+        return [int(state['swap_fees']['protocol_fees0']), int(state['swap_fees']['protocol_fees1'])]
+
+    def halves(state):
+        return [state['fee_protocol'] & 65535, state['fee_protocol'] >> 16]
+
+    def replay(source):
+        header = source[rpc_request_key('eth_getBlockByNumber', [hex(block['number_or_slot']), False])]
+        require(header['hash'] == block['hash'], 'PANCAKE_V3_PROTOCOL_FEE_BLOCK')
+        events = []
+        for tx in header['transactions']:
+            receipt = source[rpc_request_key('eth_getTransactionReceipt', [tx])]
+            events.extend(log for log in receipt['logs'] if log['address'].lower() == pool
+                          and log['topics'] and log['topics'][0] in PANCAKE_V3_LEDGER_TOPICS)
+        events.sort(key=lambda event: int(event['logIndex'], 16))
+        require(len(events) == len({event['logIndex'] for event in events}), 'PANCAKE_V3_PROTOCOL_FEE_LOG_INDEX')
+        rate, total = halves(before), counters(before)
+        counts = dict(swap=0, flash=0, collect=0, set_fee=0)
+        for event in events:
+            kind, size = PANCAKE_V3_LEDGER_TOPICS[event['topics'][0]]
+            raw = bytes.fromhex(event['data'][2:])
+            require(len(raw) == size * 32, f'PANCAKE_V3_PROTOCOL_FEE_EVENT_{kind.upper()}')
+            words = [int.from_bytes(raw[offset:offset + 32], 'big') for offset in range(0, len(raw), 32)]
+            counts[kind] += 1
+            if kind == 'set_fee':
+                require(words[:2] == rate and all(value == 0 or 1000 <= value <= 4000 for value in words[2:]),
+                        'PANCAKE_V3_PROTOCOL_FEE_RATE')
+                rate = words[2:]
+            elif kind == 'collect':
+                require(all(value <= prior for value, prior in zip(words, total, strict=True)),
+                        'PANCAKE_V3_PROTOCOL_FEE_COLLECT')
+                total = [prior - value for value, prior in zip(words, total, strict=True)]
+            else:
+                if kind == 'swap':
+                    delta = words[-2:]
+                    require(all(value < 1 << 128 for value in delta), 'PANCAKE_V3_PROTOCOL_FEE_SWAP')
+                else:
+                    # The original flash path multiplies in Solidity 0.7 and
+                    # narrows the resulting fee to uint128 before the addition.
+                    delta = [(paid * share % (1 << 256)) // 10000
+                             for paid, share in zip(words[2:], rate, strict=True)]
+                total = [(prior + value) % (1 << 128) for value, prior in zip(delta, total, strict=True)]
+        require(total == counters(after) and rate == halves(after), 'PANCAKE_V3_PROTOCOL_FEE_TRANSITION')
+        return counts
+
+    witnesses = [replay(source) for source in recorded.values()]
+    require(witnesses and all(value == witnesses[0] for value in witnesses), 'PANCAKE_V3_PROTOCOL_FEE_WITNESSES')
+    return dict(block_hash=block['hash'], source_count=len(witnesses), events=witnesses[0])
+
+
 def clone_v3_cross_dex_amounts(case, endpoint, static_token, reverse_input):
     quote_tag = hex(case.quote_height)
     quoter, _ = V3_QUOTERS[case.chain]
@@ -1748,6 +1896,7 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
 
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None,
         uniswap_v2_state_proof=False, pancake_v2_state_proof=False, pancake_v3_state_proof=False,
+        pancake_v3_swap_state=False,
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
         sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0):
     token = secrets.token_urlsafe(32)
@@ -1867,6 +2016,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             parser_cfg['chains'][0]['pancake_v2_state_proof'] = True
         if pancake_v3_state_proof:
             parser_cfg['chains'][0]['pancake_v3_state_proof'] = True
+        if pancake_v3_swap_state:
+            parser_cfg['chains'][0]['pancake_v3_swap_state'] = True
         if op_stack_v2_state_proof:
             parser_cfg['chains'][0]['op_stack_v2_state_proof'] = True
         if lfj_v21_state_proof:
@@ -2112,6 +2263,11 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report['pancake_v2_state_proof'] = True
         if pancake_v3_state_proof:
             report['pancake_v3_state_proof'] = True
+        if pancake_v3_swap_state:
+            report['pancake_v3_swap_state'] = check_pancake_swap_state(
+                prefix, token, case, forward['snapshotRef'], reference_sources,
+            )
+        pancake_previous = report.get('pancake_v3_swap_state')
         if op_stack_v2_state_proof:
             report['op_stack_v2_state_proof'] = True
         if lfj_v21_state_proof:
@@ -2150,6 +2306,11 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             require(restored['snapshotRef'] == restored_reverse['snapshotRef'] == current,
                     'FACTORY_RESTART_QUOTES_CHANGED_SNAPSHOT')
             report['restart'] = dict(recovery, forward=restored, reverse=restored_reverse)
+            if pancake_v3_swap_state:
+                report['restart']['pancake_v3_swap_state'] = check_pancake_swap_state(
+                    prefix, token, case, current, reference_sources,
+                )
+                pancake_previous = report['restart']['pancake_v3_swap_state']
             if exact_out is not None:
                 report['restart']['exact_out'] = check_direct_exact_out(
                     router, token, case, current, forward_amount, reverse_amount, exact_out,
@@ -2177,6 +2338,14 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 router, token, successor, next_ref, exact_out_amounts, static_token,
             )
             verified = dict(snapshot=next_ref, exact_in=quotes, exact_out=exact_out_quotes)
+            if pancake_v3_swap_state:
+                verified['pancake_v3_swap_state'] = check_pancake_swap_state(
+                    prefix, token, successor, next_ref, reference_sources,
+                )
+                verified['pancake_v3_protocol_fee_transition'] = check_pancake_protocol_fee_transition(
+                    recorded, pancake_previous, verified['pancake_v3_swap_state'],
+                )
+                pancake_previous = verified['pancake_v3_swap_state']
             if successor.quote_height in direct_static_successors:
                 verified[static_quote_field] = check_static_pool_quotes(
                     router, token, successor, next_ref, direct_static_successors[successor.quote_height],
@@ -2215,6 +2384,8 @@ if __name__ == '__main__':
                       help='read BNB Smart Chain Pancake V2 pools from same-block state proofs')
     args.add_argument('--pancake-v3-state-proof', action='store_true',
                       help='verify discovered BNB Smart Chain Pancake V3 pools against same-block state proofs')
+    args.add_argument('--pancake-v3-swap-state', action='store_true',
+                      help='also compare proven Pancake V3 fee and Oracle state with same-block public getters')
     args.add_argument('--op-stack-v2-state-proof', action='store_true',
                       help='derive Aerodrome and Velodrome V2 pool state from same-block state proofs')
     args.add_argument('--lfj-v21-state-proof', action='store_true',
@@ -2232,6 +2403,8 @@ if __name__ == '__main__':
         args.error('--uniswap-v2-state-proof requires --case ethereum')
     if opts.pancake_v3_state_proof and opts.case not in ('bsc-v3', 'bsc-v3-recovery', 'bsc-v3-follow'):
         args.error('--pancake-v3-state-proof requires a Pancake V3 factory discovery scope')
+    if opts.pancake_v3_swap_state and not opts.pancake_v3_state_proof:
+        args.error('--pancake-v3-swap-state requires --pancake-v3-state-proof')
     if opts.lfj_v21_state_proof and opts.case not in ('avalanche-lfj-settled-window', 'avalanche-lfj-discovery',
                                                       'avalanche-lfj-funded', 'avalanche-lfj-follow'):
         args.error('--lfj-v21-state-proof requires an Avalanche LFJ case with native commitments')
@@ -2314,6 +2487,7 @@ if __name__ == '__main__':
                 quote_sources=quote_sources, uniswap_v2_state_proof=opts.uniswap_v2_state_proof,
                 pancake_v2_state_proof=opts.pancake_v2_state_proof,
                 pancake_v3_state_proof=opts.pancake_v3_state_proof,
+                pancake_v3_swap_state=opts.pancake_v3_swap_state,
                 op_stack_v2_state_proof=opts.op_stack_v2_state_proof,
                 lfj_v21_state_proof=opts.lfj_v21_state_proof,
                 slipstream_state_proof=opts.slipstream_state_proof,

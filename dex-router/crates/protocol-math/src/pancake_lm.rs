@@ -162,11 +162,8 @@ fn settle_state(
         before.fee_growth_global1.0.clone()
     };
     for step in traces {
-        let product = &step.fee_amount * rate;
-        if product.bits() > 256 {
-            return Err(err("PANCAKE_LM_PROTOCOL_MULTIPLICATION_OVERFLOW"));
-        }
-        let delta = product / 10000u32;
+        let delta = crate::v3::pancake_protocol_fee(&step.fee_amount, rate)
+            .ok_or_else(|| err("PANCAKE_LM_PROTOCOL_MULTIPLICATION_OVERFLOW"))?;
         protocol = add(&protocol, &(&delta & mask(128)), 128);
         if !step.liquidity.is_zero() {
             let growth = ((&step.fee_amount - delta) << 128usize) / &step.liquidity;

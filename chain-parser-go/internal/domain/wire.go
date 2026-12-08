@@ -157,6 +157,9 @@ func SnapshotToProto(s Snapshot) (*pb.OnlineSnapshot, error) {
 		if e != nil {
 			return nil, e
 		}
+		if e := p.validateV3SwapStateProfile(); e != nil {
+			return nil, e
+		}
 		advanced, e := SingletonAdvancedToProto(p.SingletonAdvanced)
 		if e != nil {
 			return nil, e

@@ -76,6 +76,8 @@ Ethereum 原生区块模式可启用 `uniswap_v2_state_proof`。该模式从同�
 
 BNB Smart Chain 原生区块模式支持 `pancake_v2_state_proof` 和 `pancake_v3_state_proof`。Pancake V2 从原部署 Factory 与 Pair 的证明直接读取储备。Pancake V3 绑定内置 Factory 和原版池运行时代码，使用自身存储布局核验普通池的报价字段、锁状态及空 LM 指针。
 
+启用 `pancake_v3_swap_state` 时，Go 为 BNB Smart Chain 官方无 LM Pancake V3 普通池同时采集并证明手续费增长、协议费余额、最新 Oracle observation 和覆盖范围内 tick 的累计字段。该开关默认关闭，需配合 `pancake_v3_state_proof` 或 `pancake_bsc_lm_state_proof` 使用。
+
 BNB Smart Chain 的第四代 Pancake V3 LM 池可启用 `pancake_bsc_lm_state_proof`。同块证明覆盖 Pool、Factory、MasterChef、第四代与三代前置 LM 的报价存储，以及两种代币的 `balanceOf`。普通池也使用 Pancake V3 状态证明。配置的 LM 指针变化后，解析器先证明新指针，再触发动态目录重新准入。设置 `XONE_BSC_LM_ARCHIVE_PROOF_RPC` 后，可用 `go test ./internal/service -run '^TestNativePancakeBscLmHistoricalPointerProofs$'` 核验迁移前后的两个固定状态根。
 
 Base 的 Aerodrome V2 和 OP Mainnet 的 Velodrome V2 支持 `op_stack_v2_state_proof`。静态池和发现池从同块 Factory、Pool clone 及实现账户的证明获取储备、精度和费率。启用时须匹配原部署 Factory 和实现，并按各自布局验证注册和费率覆盖。

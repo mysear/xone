@@ -140,3 +140,50 @@ func TestUniswapV3SwapFeeProofBindsProtocolHalvesAndTickGrowth(t *testing.T) {
 		t.Fatalf("missing swap fee slots %v", want)
 	}
 }
+
+func TestPancakeV3ProofBindsSwapStateAndEmptyLM(t *testing.T) {
+	state := &domain.V3State{
+		SqrtPriceX96: "79228162514264337593543950336", Tick: -1, Liquidity: "200",
+		FeeProtocol: 3200 | 3400<<16,
+		Ticks:       []domain.V3Tick{{Tick: -1, LiquidityGross: "5", LiquidityNet: "-2"}},
+		SwapFees: &domain.V3SwapFeeState{
+			FeeGrowthGlobal0X128: "15", FeeGrowthGlobal1X128: "16", ProtocolFees0: "17", ProtocolFees1: "18",
+			Ticks: []domain.V3TickFeeGrowth{{Tick: -1, FeeGrowthOutside0X128: "19", FeeGrowthOutside1X128: "20"}},
+		},
+		Oracle: &domain.V3OracleState{
+			BankUnixTimestamp: 101, ObservationIndex: 2, ObservationCardinality: 3, ObservationCardinalityNext: 4,
+			LatestObservation: domain.V3OracleObservation{BlockTimestamp: 100, TickCumulative: "-2", SecondsPerLiquidityCumulativeX128: "18"},
+			Ticks:             []domain.V3TickOracle{{Tick: -1, TickCumulativeOutside: "-3", SecondsPerLiquidityOutsideX128: "52", SecondsOutside: 77}},
+		},
+	}
+	slots, err := pancakeV3StateLayout.poolSlots(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	negativeIndex := common.HexToHash(strings.Repeat("ff", 32))
+	ticksSlot := common.HexToHash("0x06")
+	tickKey := crypto.Keccak256Hash(negativeIndex[:], ticksSlot[:])
+	want := map[common.Hash]string{
+		{}:                          "0x000000000400030002ffffff" + fmt.Sprintf("%040x", state.SqrtPriceX96.Big()),
+		common.HexToHash("0x1"):     "0x010d480c80",
+		common.HexToHash("0x2"):     "0x0f",
+		common.HexToHash("0x3"):     "0x10",
+		common.HexToHash("0x4"):     "0x12" + strings.Repeat("00", 15) + "11",
+		common.HexToHash("0xb"):     "0x01" + strings.Repeat("00", 19) + "12" + strings.Repeat("ff", 6) + "fe00000064",
+		common.HexToHash("0x10008"): "0x00",
+		common.BigToHash(new(big.Int).Add(tickKey.Big(), big.NewInt(1))): "0x13",
+		common.BigToHash(new(big.Int).Add(tickKey.Big(), big.NewInt(2))): "0x14",
+		common.BigToHash(new(big.Int).Add(tickKey.Big(), big.NewInt(3))): "0x010000004d" + strings.Repeat("00", 19) + "34" + strings.Repeat("ff", 6) + "fd",
+	}
+	for _, slot := range slots {
+		if value, ok := want[slot.key]; ok {
+			if !slot.matches(value) || slot.mask != (common.Hash{}) && slot.key != (common.Hash{}) {
+				t.Fatalf("incorrectly bound Pancake swap-state slot %s", slot.key)
+			}
+			delete(want, slot.key)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing Pancake swap-state slots %v", want)
+	}
+}

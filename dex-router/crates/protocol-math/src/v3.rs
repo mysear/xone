@@ -122,20 +122,39 @@ pub struct V3StepTrace {
     pub crossed_tick: Option<i32>,
 }
 
-fn apply_swap_fees(state: &mut V3State, zero: bool, steps: &[V3StepTrace]) -> Result<()> {
+pub(crate) fn pancake_protocol_fee(gross: &BigUint, rate: u32) -> Option<BigUint> {
+    let product = gross * rate;
+    (product.bits() <= 256).then(|| product / 10000u32)
+}
+
+fn apply_swap_fees(
+    state: &mut V3State,
+    zero: bool,
+    pancake: bool,
+    steps: &[V3StepTrace],
+) -> Result<()> {
     let Some(fees) = &mut state.swap_fees else {
         return Ok(());
     };
-    let (divisor, global, other, protocol) = if zero {
+    let rate = if pancake {
+        if zero {
+            state.fee_protocol & 65535
+        } else {
+            state.fee_protocol >> 16
+        }
+    } else if zero {
+        state.fee_protocol & 15
+    } else {
+        state.fee_protocol >> 4
+    };
+    let (global, other, protocol) = if zero {
         (
-            state.fee_protocol & 15,
             &mut fees.fee_growth_global0_x128,
             &fees.fee_growth_global1_x128,
             &mut fees.protocol_fees0,
         )
     } else {
         (
-            state.fee_protocol >> 4,
             &mut fees.fee_growth_global1_x128,
             &fees.fee_growth_global0_x128,
             &mut fees.protocol_fees1,
@@ -145,10 +164,13 @@ fn apply_swap_fees(state: &mut V3State, zero: bool, steps: &[V3StepTrace]) -> Re
     let mask = &modulus - BigUint::one();
     let mut protocol_earned = BigUint::zero();
     for step in steps {
-        let cut = if divisor == 0 {
+        let cut = if pancake {
+            pancake_protocol_fee(&step.fee_amount, rate)
+                .ok_or_else(|| err("V3_PROTOCOL_MULTIPLICATION_OVERFLOW"))?
+        } else if rate == 0 {
             BigUint::zero()
         } else {
-            &step.fee_amount / divisor
+            &step.fee_amount / rate
         };
         if !step.liquidity.is_zero() {
             let growth = ((&step.fee_amount - &cut) << 128usize) / &step.liquidity;
@@ -333,7 +355,7 @@ fn quote_inner(
     next_state.sqrt_price_x96 = Amount::checked(sqrt)?;
     next_state.tick = tick;
     next_state.liquidity = Amount::checked(liquidity)?;
-    apply_swap_fees(next_state, zero, &traces)?;
+    apply_swap_fees(next_state, zero, pool.protocol == "pancake-v3", &traces)?;
     oracle::apply(state, next_state, &traces)?;
     next_pool.validate()?;
     Ok((
@@ -517,7 +539,7 @@ fn quote_exact_out_inner(
     next_state.sqrt_price_x96 = Amount::checked(sqrt)?;
     next_state.tick = tick;
     next_state.liquidity = Amount::checked(liquidity)?;
-    apply_swap_fees(next_state, zero, &traces)?;
+    apply_swap_fees(next_state, zero, pool.protocol == "pancake-v3", &traces)?;
     oracle::apply(state, next_state, &traces)?;
     next_pool.validate()?;
     Ok((

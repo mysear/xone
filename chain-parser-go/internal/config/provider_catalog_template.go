@@ -89,8 +89,8 @@ const bnbSmartChainGenesis = "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db6
 
 var pancakeV3BSCDeployment = V3TemplateDeployment{
 	Genesis:           bnbSmartChainGenesis,
-	Factory:           "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
-	FactoryCodeSHA256: "d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00",
+	Factory:           domain.PancakeBscV3Factory,
+	FactoryCodeSHA256: domain.PancakeBscV3FactoryCodeSHA256,
 	SourceSHA256:      "2873b2dbdb7627bca13ad8183f632753f12421f6dea16b89bba91dfffd3017a2",
 	TemplateSHA256:    OfficialPancakeV3BSCRuntimeTemplateSHA256,
 	DeploymentHeight:  26956207,

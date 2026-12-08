@@ -303,11 +303,8 @@ func (p Pool) Validate() error {
 			if e := p.V3.Validate(); e != nil {
 				return e
 			}
-			if p.V3.SwapFees != nil && p.Protocol != "uniswap-v3" {
-				return errors.New("V3_SWAP_FEE_SCOPE")
-			}
-			if p.V3.Oracle != nil && p.Protocol != "uniswap-v3" {
-				return errors.New("V3_ORACLE_SCOPE")
+			if e := p.validateV3SwapStateProfile(); e != nil {
+				return e
 			}
 			if p.Protocol == "aerodrome-slipstream" && (ValidateEVMIdentity(p.V3.Factory, p.V3.FactoryCodeSHA256) != nil || p.V3.FeeProtocol != 0 || p.FeeNumerator > 100000) {
 				return errors.New("SLIPSTREAM_STATE_IDENTITY")

@@ -8,6 +8,9 @@ import (
 	"strings"
 )
 
+const PancakeBscV3Factory = "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865"
+const PancakeBscV3FactoryCodeSHA256 = "d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00"
+
 const MinV3Tick int32 = -887272
 const MaxV3Tick int32 = 887272
 
@@ -279,11 +282,6 @@ func (v V3State) Validate() error {
 		if len(fees.Ticks) != len(v.Ticks) {
 			return errors.New("V3_SWAP_FEE_TICKS")
 		}
-		for _, rate := range [...]uint32{v.FeeProtocol & 15, v.FeeProtocol >> 4} {
-			if rate != 0 && (rate < 4 || rate > 10) {
-				return errors.New("V3_PROTOCOL_FEE_RANGE")
-			}
-		}
 		for _, value := range [...]Amount{fees.FeeGrowthGlobal0X128, fees.FeeGrowthGlobal1X128} {
 			if _, e := ParseAmount(string(value)); e != nil {
 				return errors.New("V3_SWAP_FEE_GROWTH")
@@ -329,6 +327,38 @@ func (v V3State) Validate() error {
 		window.add(net, t.Tick <= v.Tick)
 	}
 	return window.validate(liquidity.Big(), v.TickSpacing, lo, hi, "V3_WINDOW_LIQUIDITY", "V3_BOUNDARY_LIQUIDITY")
+}
+
+func (p Pool) validateV3SwapStateProfile() error {
+	v := p.V3
+	if v == nil || (v.SwapFees == nil && v.Oracle == nil) {
+		return nil
+	}
+	switch p.Protocol {
+	case "uniswap-v3":
+		if v.SwapFees != nil {
+			for _, rate := range [...]uint32{v.FeeProtocol & 15, v.FeeProtocol >> 4} {
+				if rate != 0 && (rate < 4 || rate > 10) {
+					return errors.New("V3_PROTOCOL_FEE_RANGE")
+				}
+			}
+		}
+	case "pancake-v3":
+		if p.ChainKey != "evm:56" || v.Factory != PancakeBscV3Factory || v.FactoryCodeSHA256 != PancakeBscV3FactoryCodeSHA256 || v.Implementation != "" || v.ImplementationCodeSHA256 != "" {
+			return errors.New("V3_PANCAKE_SWAP_STATE_DEPLOYMENT")
+		}
+		for _, rate := range [...]uint32{v.FeeProtocol & 65535, v.FeeProtocol >> 16} {
+			if rate != 0 && (rate < 1000 || rate > 4000) {
+				return errors.New("V3_PROTOCOL_FEE_RANGE")
+			}
+		}
+	default:
+		if v.SwapFees != nil {
+			return errors.New("V3_SWAP_FEE_SCOPE")
+		}
+		return errors.New("V3_ORACLE_SCOPE")
+	}
+	return nil
 }
 
 type liquidityWindow struct {
