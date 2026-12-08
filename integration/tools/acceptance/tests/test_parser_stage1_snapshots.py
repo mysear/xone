@@ -8,8 +8,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from parser_stage1_snapshots import (ROUTER_SCOPE, copy_checkpoint, covered_rows, pool_identity, same_field_checkpoint,
-                                    verify_checkpoint)
+from parser_stage1_snapshots import (ROUTER_SCOPE, STATE_SCOPE, copy_checkpoint, covered_rows, pool_identity,
+                                    read_pool_state, same_field_checkpoint, verify_checkpoint)
 
 
 CHAIN = 'evm:8453'
@@ -62,25 +62,70 @@ class Stage1SnapshotTests(unittest.TestCase):
         self.assertFalse(same_field_checkpoint(field_case, {'live': handoff}, self.anchor, dict(self.report, history_gaps=[])))
         self.assertFalse(same_field_checkpoint(field_case, {'live': handoff}, dict(self.anchor, topic_id='d' * 32), self.report))
 
-    def test_later_checkpoint_needs_the_matching_field_anchor_and_a_witnessed_pool(self):
+    def test_evm_checkpoint_needs_independent_values_even_when_identity_and_reference_match(self):
         witnessed = dict(pool_id=POOL['pool_id'], run='window', same_case_pool_and_block=True, missing_fields=[],
                          owner_endpoint_hosts_checked=True, restart_replayed=True)
-        evidence = dict(evm_states=[dict(chain_key=CHAIN, planned_protocol='Uniswap V3', witnessed_pools=[witnessed])])
+        evidence = dict(evm_states=[dict(chain_key=CHAIN, planned_protocol='Uniswap V3', witnessed_pools=[witnessed],
+                                         required_fields=['sqrt_price_x96', 'tick'])])
         selected = dict(run='window', reference=deepcopy(self.report['reference']))
         replay = dict(qualifying_runs=dict(evm=[dict(chain_key=CHAIN, planned_protocol='Uniswap V3',
                                                      qualifying_runs=[selected])], solana=[]))
         windows = [dict(run='window', chain_key=CHAIN, pools=[POOL])]
         profiles = {'Uniswap V3': {'uniswap-v3'}}
 
-        def covered(field):
-            return covered_rows(CHAIN, self.report, self.pools, field, evidence, replay, windows, profiles)
+        proof = dict(POOL, fields=['sqrt_price_x96', 'tick'])
 
-        self.assertEqual(covered(False), ['Uniswap V3'])
+        def covered(field, delivered):
+            return covered_rows(CHAIN, self.report, self.pools, field, evidence, replay, windows, profiles,
+                                evm_state=delivered, anchor=self.anchor)
+
+        self.assertEqual(covered(False, []), [])
+        self.assertEqual(covered(True, []), [])
+        self.assertEqual(covered(False, [proof]), ['Uniswap V3'])
         selected['reference']['block']['number_or_slot'] -= 1
-        self.assertEqual(covered(False), [])
-        self.assertEqual(covered(True), ['Uniswap V3'])
+        self.assertEqual(covered(False, [proof]), [])
+        self.assertEqual(covered(True, [proof]), ['Uniswap V3'])
+        for changed in (dict(proof, adapter_version='different'), dict(proof, fields=['tick'])):
+            self.assertEqual(covered(True, [changed]), [])
         witnessed['missing_fields'] = ['ticks']
-        self.assertEqual(covered(True), [])
+        self.assertEqual(covered(True, [proof]), [])
+
+    def test_solana_checkpoint_requires_exact_independently_reconstructed_bank_unit(self):
+        chain = 'solana:mainnet-beta'
+        pool = dict(pool_id='fixture-bank-pool', protocol='raydium-cpmm', adapter_version='raydium/1')
+        reference = dict(self.report['reference'], block={'chain_key': chain, 'number_or_slot': 111},
+                         owner_service='chain-parser-rust')
+        report = dict(self.report, reference=reference)
+        anchor = dict(self.anchor, reference=reference)
+        unit = {key: anchor[key] for key in ('reference', 'begin_offset', 'next_offset', 'unit_sha256', 'unit_kind')}
+        pair = dict(topic_id=anchor['topic_id'], topic_sha256=anchor['topic_sha256'], units=[{}, unit])
+        selected = dict(run='bank', snapshot_refs=[{}, reference], retained_kafka_pair=pair)
+        replay = dict(qualifying_runs=dict(evm=[], solana=[dict(chain_key=chain, planned_protocol='Raydium CPMM',
+                                                                qualifying_runs=[selected])]))
+        windows = [dict(run='bank', chain_key=chain, pools=[pool])]
+        profiles = {'Raydium CPMM': {'raydium-cpmm'}}
+
+        def covered():
+            return covered_rows(chain, report, pool_identity([pool]), True, dict(evm_states=[]),
+                                replay, windows, profiles, evm_state=[], anchor=anchor)
+
+        self.assertEqual(covered(), ['Raydium CPMM'])
+        unit['unit_sha256'] = 'f' * 64
+        self.assertEqual(covered(), [])
+
+    def test_exported_pool_state_must_come_from_the_verified_checkpoint_and_exact_scope(self):
+        import json
+
+        exported = dict(version=1, scope=STATE_SCOPE, reference=self.report['reference'],
+                        payload_sha256=self.report['payload_sha256'], pools=[dict(POOL, chain_key=CHAIN)])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'pool-state.json'
+            path.write_text(json.dumps(exported))
+            self.assertEqual(read_pool_state(path, self.report, self.pools), exported['pools'])
+            for changed in (dict(exported, payload_sha256='f' * 64), dict(exported, pools=[])):
+                path.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, 'STAGE1_CHECKPOINT_POOL_STATE'):
+                    read_pool_state(path, self.report, self.pools)
 
     def test_portable_copy_is_original_exclusive_and_pin_checked(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -3,13 +3,21 @@
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs::OpenOptions, io::Read, path::Path};
-use xone_domain::{err, protocols, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
+use std::{
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use xone_domain::{err, protocols, Gap, HistoryGapArchiveRef, Pool, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{checkpoint, decode_unit, encode_unit, Bootstrap, Cursor};
 use xone_state_replica::Replica;
 
 const MAX_MANIFEST_BYTES: usize = 64 << 10;
 const MAX_REPORT_BYTES: usize = 4 << 20;
+const MAX_POOL_STATE_BYTES: usize = 128 << 20;
+static NEXT_POOL_STATE_FILE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 struct PoolIdentity<'a> {
@@ -34,6 +42,125 @@ struct Report<'a> {
     pools: Vec<PoolIdentity<'a>>,
     quote_view_id: &'a str,
     graph_version: u64,
+}
+
+#[derive(Serialize)]
+struct PoolState<'a> {
+    version: u32,
+    scope: &'static str,
+    payload_sha256: &'a str,
+    reference: &'a SnapshotRef,
+    pools: &'a [&'a Pool],
+}
+
+struct StagedPoolState(PathBuf);
+
+impl Drop for StagedPoolState {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct PoolStateWriter {
+    file: BufWriter<File>,
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl Write for PoolStateWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            self.exceeded = true;
+            return Err(io::Error::other(
+                "checkpoint pool state exceeds the allowed size",
+            ));
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn stage_pool_state(parent: &Path, output_name: &OsStr) -> Result<(StagedPoolState, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    for _ in 0..64 {
+        let name = format!(
+            ".router-checkpoint-pool-state-{}-{}",
+            std::process::id(),
+            NEXT_POOL_STATE_FILE.fetch_add(1, Ordering::Relaxed)
+        );
+        if OsStr::new(&name) == output_name {
+            continue;
+        }
+        let path = parent.join(name);
+        match options.open(&path) {
+            Ok(file) => return Ok((StagedPoolState(path), file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(err("ROUTER_CHECKPOINT_POOL_STATE_WRITE")),
+        }
+    }
+    Err(err("ROUTER_CHECKPOINT_POOL_STATE_WRITE"))
+}
+
+fn publish_pool_state(path: &Path, state: &PoolState<'_>, limit: usize) -> Result<()> {
+    let output_name = path
+        .file_name()
+        .ok_or_else(|| err("ROUTER_CHECKPOINT_POOL_STATE_OUTPUT"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()) {
+        return Err(err("ROUTER_CHECKPOINT_POOL_STATE_OUTPUT"));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Err(err("ROUTER_CHECKPOINT_POOL_STATE_OUTPUT_EXISTS")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(err("ROUTER_CHECKPOINT_POOL_STATE_OUTPUT")),
+    }
+
+    let (temporary, file) = stage_pool_state(parent, output_name)?;
+    let mut writer = PoolStateWriter {
+        file: BufWriter::new(file),
+        remaining: limit,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut writer, state).is_err() || writer.write_all(b"\n").is_err() {
+        return Err(err(if writer.exceeded {
+            "ROUTER_CHECKPOINT_POOL_STATE_LIMIT"
+        } else {
+            "ROUTER_CHECKPOINT_POOL_STATE_WRITE"
+        }));
+    }
+    writer
+        .flush()
+        .and_then(|_| writer.file.get_ref().sync_all())
+        .map_err(|_| err("ROUTER_CHECKPOINT_POOL_STATE_WRITE"))?;
+    drop(writer);
+    // The final path is published atomically only when it is still absent.
+    fs::hard_link(&temporary.0, path).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            err("ROUTER_CHECKPOINT_POOL_STATE_OUTPUT_EXISTS")
+        } else {
+            err("ROUTER_CHECKPOINT_POOL_STATE_OUTPUT")
+        }
+    })?;
+    drop(temporary);
+    #[cfg(unix)]
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| err("ROUTER_CHECKPOINT_POOL_STATE_WRITE"))?;
+    Ok(())
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -92,6 +219,24 @@ pub fn verify(
     payload_sha256: &str,
     journal_unit: Option<(&Path, &str)>,
 ) -> Result<Vec<u8>> {
+    verify_with_pool_state(
+        manifest_path,
+        manifest_sha256,
+        payload_path,
+        payload_sha256,
+        journal_unit,
+        None,
+    )
+}
+
+pub fn verify_with_pool_state(
+    manifest_path: &Path,
+    manifest_sha256: &str,
+    payload_path: &Path,
+    payload_sha256: &str,
+    journal_unit: Option<(&Path, &str)>,
+    pool_state_out: Option<&Path>,
+) -> Result<Vec<u8>> {
     let manifest = read_bounded(manifest_path, MAX_MANIFEST_BYTES)?;
     let metadata = checkpoint::parse_manifest(&manifest, manifest_sha256, checkpoint::MAX_BYTES)?;
     if metadata.sha256 != payload_sha256 {
@@ -110,6 +255,7 @@ pub fn verify(
         manifest_sha256,
         payload_sha256,
         journal.as_ref().map(|(pin, kind)| (*pin, kind.as_str())),
+        pool_state_out,
     )
 }
 
@@ -118,6 +264,7 @@ fn report(
     manifest_sha256: &str,
     payload_sha256: &str,
     journal: Option<(&str, &str)>,
+    pool_state_out: Option<&Path>,
 ) -> Result<Vec<u8>> {
     let reference = &boot.snapshot.reference;
     let chain = reference.block.chain_key.clone();
@@ -142,8 +289,9 @@ fn report(
     )]);
     replica.restore_owner_checkpoint(boot.snapshot)?;
     let view = replica.view(&chain)?;
-    let mut pools: Vec<_> = view
-        .pools
+    let mut pools: Vec<_> = view.pools.iter().collect();
+    pools.sort_unstable_by(|a, b| a.pool_id.cmp(&b.pool_id));
+    let pool_identities = pools
         .iter()
         .map(|pool| PoolIdentity {
             pool_id: &pool.pool_id,
@@ -151,7 +299,6 @@ fn report(
             adapter_version: &pool.adapter_version,
         })
         .collect();
-    pools.sort_unstable_by(|a, b| a.pool_id.cmp(b.pool_id));
     let mut raw = serde_json::to_vec(&Report {
         version: 1,
         scope: "ROUTER_OFFLINE_CHECKPOINT_REPLAY",
@@ -163,7 +310,7 @@ fn report(
         cursor: &boot.cursor,
         history_gaps: &view.history_gaps,
         history_gap_archive: view.history_gap_archive.as_ref(),
-        pools,
+        pools: pool_identities,
         quote_view_id: &view.view_id,
         graph_version: view.graph_version,
     })
@@ -172,6 +319,19 @@ fn report(
         return Err(err("ROUTER_CHECKPOINT_REPLAY_REPORT_LIMIT"));
     }
     raw.push(b'\n');
+    if let Some(path) = pool_state_out {
+        publish_pool_state(
+            path,
+            &PoolState {
+                version: 1,
+                scope: "ROUTER_OFFLINE_CHECKPOINT_POOL_STATE",
+                payload_sha256,
+                reference: &view.reference,
+                pools: &pools,
+            },
+            MAX_POOL_STATE_BYTES,
+        )?;
+    }
     Ok(raw)
 }
 
@@ -283,6 +443,59 @@ mod tests {
         );
         assert_eq!(result["journal_unit_sha256"], pin);
         assert_eq!(result["journal_unit_kind"], "ONLINE_BASELINE_COMMIT");
+        let pool_state_path = directory.path().join("pool-state.json");
+        assert_eq!(
+            verify_with_pool_state(
+                &manifest_path,
+                &manifest_pin,
+                &payload_path,
+                &manifest.sha256,
+                Some((&journal_path, &pin)),
+                Some(&pool_state_path),
+            )
+            .unwrap(),
+            output
+        );
+        let exported = fs::read(&pool_state_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&exported).unwrap(),
+            json!({
+                "version": 1,
+                "scope": "ROUTER_OFFLINE_CHECKPOINT_POOL_STATE",
+                "payload_sha256": manifest.sha256,
+                "reference": boot.snapshot.reference,
+                "pools": boot.snapshot.pools,
+            })
+        );
+        assert_eq!(
+            verify_with_pool_state(
+                &manifest_path,
+                &manifest_pin,
+                &payload_path,
+                &manifest.sha256,
+                Some((&journal_path, &pin)),
+                Some(&pool_state_path),
+            )
+            .unwrap_err()
+            .0,
+            "ROUTER_CHECKPOINT_POOL_STATE_OUTPUT_EXISTS"
+        );
+        assert_eq!(fs::read(&pool_state_path).unwrap(), exported);
+        let rejected = directory.path().join("rejected.json");
+        assert_eq!(
+            verify_with_pool_state(
+                &manifest_path,
+                &manifest_pin,
+                &payload_path,
+                &manifest.sha256,
+                Some((&journal_path, &"0".repeat(64))),
+                Some(&rejected),
+            )
+            .unwrap_err()
+            .0,
+            "ROUTER_CHECKPOINT_JOURNAL_UNIT_CHECKSUM"
+        );
+        assert!(!rejected.exists());
         assert_eq!(
             verify(
                 &manifest_path,
@@ -295,6 +508,73 @@ mod tests {
             .0,
             "ROUTER_CHECKPOINT_PAYLOAD_PIN_MISMATCH"
         );
+    }
+
+    #[test]
+    fn pool_state_size_limit_includes_newline_and_leaves_no_partial_destination() {
+        let boot = bootstrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pool-state.json");
+        let state = PoolState {
+            version: 1,
+            scope: "ROUTER_OFFLINE_CHECKPOINT_POOL_STATE",
+            payload_sha256: "unused",
+            reference: &boot.snapshot.reference,
+            pools: &[&boot.snapshot.pools[0]],
+        };
+        let encoded_len = serde_json::to_vec(&state).unwrap().len();
+        assert_eq!(
+            publish_pool_state(&path, &state, encoded_len)
+                .unwrap_err()
+                .0,
+            "ROUTER_CHECKPOINT_POOL_STATE_LIMIT"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        publish_pool_state(&path, &state, encoded_len + 1).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len() as usize, encoded_len + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pool_state_output_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let boot = bootstrap();
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("not-created.json");
+        let link = directory.path().join("pool-state.json");
+        symlink(&target, &link).unwrap();
+        let state = PoolState {
+            version: 1,
+            scope: "ROUTER_OFFLINE_CHECKPOINT_POOL_STATE",
+            payload_sha256: "unused",
+            reference: &boot.snapshot.reference,
+            pools: &[&boot.snapshot.pools[0]],
+        };
+        assert_eq!(
+            publish_pool_state(&link, &state, MAX_POOL_STATE_BYTES)
+                .unwrap_err()
+                .0,
+            "ROUTER_CHECKPOINT_POOL_STATE_OUTPUT_EXISTS"
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert!(!target.exists());
+
+        let real_directory = directory.path().join("real");
+        fs::create_dir(&real_directory).unwrap();
+        let directory_link = directory.path().join("alias");
+        symlink(&real_directory, &directory_link).unwrap();
+        assert_eq!(
+            publish_pool_state(
+                &directory_link.join("export.json"),
+                &state,
+                MAX_POOL_STATE_BYTES
+            )
+            .unwrap_err()
+            .0,
+            "ROUTER_CHECKPOINT_POOL_STATE_OUTPUT"
+        );
+        assert!(!real_directory.join("export.json").exists());
     }
 
     #[test]
@@ -420,7 +700,7 @@ mod tests {
         let mut boot = bootstrap();
         boot.snapshot.pools[0].token_behavior = "unsupported".into();
         assert_eq!(
-            report(boot, "unused", "unused", None).unwrap_err().0,
+            report(boot, "unused", "unused", None, None).unwrap_err().0,
             "NO_QUOTE_CAPABLE_SCOPE"
         );
     }

@@ -100,6 +100,7 @@ def verify_source_chain(chain, entry, base, *, candidate, manifest_sha256, targe
         require(expected == native and opening <= start <= end <= closing,
                 'STAGE1_FIELD_SOURCE_TOPOLOGY_CORRIDOR')
     return dict(result, verdict='PASS', topic_id=tips['primary']['topic_id'], native_transition=transition,
+                source_endpoints=[{key: topology[role][key] for key in ('operator', 'endpoint_sha256')} for role in ROLES],
                 journal_sequences=[tips[role]['reference']['journal_seq'] for role in TIPS],
                 topology_observation_unix_ms=[opening, closing])
 

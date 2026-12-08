@@ -14,10 +14,12 @@ from parser_field_writer import CHECKPOINT_FIELDS
 
 SCOPE = 'PARSER_STAGE1_ROUTER_CHECKPOINTS'
 ROUTER_SCOPE = 'ROUTER_OFFLINE_CHECKPOINT_REPLAY'
+STATE_SCOPE = 'ROUTER_OFFLINE_CHECKPOINT_POOL_STATE'
 MAX_APPROVAL_BYTES = 5 << 20
 MAX_MANIFEST_BYTES = 64 << 10
 MAX_PAYLOAD_BYTES = 64 << 20
 MAX_REPORT_BYTES = 16 << 20
+MAX_POOL_STATE_BYTES = 128 << 20
 APPROVAL_FIELDS = {'version', 'scope', 'manifest_sha256', 'targets_sha256', 'snapshots'}
 ENTRY_FIELDS = {'chain_key', 'checkpoint_manifest', 'checkpoint_payload', 'journal_observation', 'journal_unit',
                 'expected_pools', 'field_case'}
@@ -100,87 +102,175 @@ def same_field_checkpoint(field_case, handoffs, anchor, report):
             and continued.get('history_gap_archive') == report.get('history_gap_archive'))
 
 
-def covered_rows(chain, report, pools, anchored_in_field, evidence, replay, windows, profiles):
+def matches_solana_bank(verified, anchor, report):
+    pair = verified['retained_kafka_pair']
+    unit = pair['units'][-1]
+    return (pair['topic_id'] == anchor['topic_id'] and pair['topic_sha256'] == anchor['topic_sha256']
+            and snapshot_key(unit['reference']) == snapshot_key(report['reference'])
+            and all(unit[key] == anchor[key] for key in ('begin_offset', 'next_offset', 'unit_sha256', 'unit_kind')))
+
+
+def covered_rows(chain, report, pools, anchored_in_field, evidence, replay, windows, profiles, *, evm_state, anchor):
     outcomes = {row['run']: row for row in windows if row.get('chain_key') == chain}
-    evm_witnesses = {row['planned_protocol']: row['witnessed_pools'] for row in evidence['evm_states']
-                     if row['chain_key'] == chain}
+    evm_witnesses = {row['planned_protocol']: row for row in evidence['evm_states'] if row['chain_key'] == chain}
     qualified = replay['qualifying_runs']
+    evm = chain.startswith('evm:')
     covered = set()
-    for row in qualified['evm'] + qualified['solana']:
+    for row in qualified['evm' if evm else 'solana']:
         if row['chain_key'] != chain:
             continue
         planned = row['planned_protocol']
+        if evm and planned not in evm_witnesses:
+            continue
         for verified in row['qualifying_runs']:
             run = verified['run']
-            ref = verified['reference'] if planned in evm_witnesses else verified['snapshot_refs'][-1]
+            ref = verified['reference'] if evm else verified['snapshot_refs'][-1]
             if not anchored_in_field and snapshot_key(ref) != snapshot_key(report['reference']):
                 continue
             observed = outcomes[run]['pools']
-            if planned in evm_witnesses:
-                witnessed = {pool['pool_id'] for pool in evm_witnesses[planned] if pool['run'] == run
+            if evm:
+                prior = evm_witnesses[planned]
+                witnessed = {pool['pool_id'] for pool in prior['witnessed_pools'] if pool['run'] == run
                              and pool['same_case_pool_and_block'] and not pool['missing_fields']
                              and pool['owner_endpoint_hosts_checked'] and pool['restart_replayed']}
-                observed = [pool for pool in observed if pool['pool_id'] in witnessed]
+                observed = [pool for pool in observed if pool['pool_id'] in witnessed
+                            and any(state['pool_id'] == pool['pool_id'] and state['protocol'] == pool['protocol']
+                                    and (state['protocol'], state['adapter_version']) == pools.get(state['pool_id'])
+                                    and set(prior['required_fields']) <= set(state['fields']) for state in evm_state)]
+            elif not matches_solana_bank(verified, anchor, report):
+                continue
             if any(pool['protocol'] in profiles[planned] and pool['pool_id'] in pools
                    and pools[pool['pool_id']][0] == pool['protocol'] for pool in observed):
                 covered.add(planned)
     return sorted(covered)
 
 
-def verify_snapshot(root, entry, directory, router, target, evidence, replay, field, windows, profiles, timeout):
+def read_pool_state(path, report, pools):
+    from launch_parser_windows import read_object
+
+    state, _ = read_object(path, MAX_POOL_STATE_BYTES)
+    require(fields(state, {'version', 'scope', 'payload_sha256', 'reference', 'pools'})
+            and uint(state['version'], 1, 1) and state['scope'] == STATE_SCOPE
+            and state['payload_sha256'] == report['payload_sha256']
+            and snapshot_key(state['reference']) == snapshot_key(report['reference'])
+            and isinstance(state['pools'], list) and len(state['pools']) == len(pools),
+            'STAGE1_CHECKPOINT_POOL_STATE')
+    identities = []
+    for pool in state['pools']:
+        require(isinstance(pool, dict) and pool.get('chain_key') == report['reference']['block']['chain_key']
+                and all(nonempty(pool.get(key)) for key in ('pool_id', 'protocol', 'adapter_version')),
+                'STAGE1_CHECKPOINT_POOL_STATE')
+        identities.append({key: pool[key] for key in ('pool_id', 'protocol', 'adapter_version')})
+    require(pool_identity(identities) == pools, 'STAGE1_CHECKPOINT_POOL_STATE')
+    return state['pools']
+
+
+def same_retained_witness(windows, case, pin, report):
+    block = report['reference']['block']
+    for window in windows:
+        proof = window.get('independent_pool_state', {})
+        if (window.get('status') == 'PASSED' and window.get('case') == case
+                and window.get('last') == block and proof.get('status') == 'PASSED'
+                and proof.get('owner_endpoint_hosts_checked') is True
+                and pin == proof.get('independent_evidence_sha256') == proof.get('evidence_sha256')):
+            return True
+    return False
+
+
+def verify_evm_state(root, witnesses, report, pools, anchor, field_case, field_sources, windows, directory):
+    from parser_delivered_evm_state import MAX_WITNESS_BUNDLE_BYTES, verify_delivered_evm_state
+
+    chain = report['reference']['block']['chain_key']
+    topology = field_sources.get('chains', {}).get(chain, {})
+    endpoints = (topology.get('source_endpoints', [])
+                 if topology.get('verdict') == 'PASS' and topology.get('topic_id') == anchor['topic_id'] else [])
+    verified, pins, files, seen = [], [], [], set()
+    for index, entry in enumerate(witnesses, 1):
+        require(fields(entry, {'case', 'capture', 'witness_urls'}) and identifier(entry['case']),
+                'STAGE1_CHECKPOINT_STATE_WITNESS')
+        raw, pin = approved_blob(root, entry['capture'])
+        require(pin not in seen, 'STAGE1_CHECKPOINT_STATE_WITNESS_DUPLICATE')
+        seen.add(pin)
+        if not endpoints and (field_case is not None or not same_retained_witness(windows, entry['case'], pin, report)):
+            continue
+        local = directory / f'evm-state-witness-{index}.json'
+        copy_checkpoint(raw, pin, local, MAX_WITNESS_BUNDLE_BYTES)
+        evidence = pinned_json(local, pin, MAX_WITNESS_BUNDLE_BYTES)
+        verified.extend(verify_delivered_evm_state(entry['case'], report['reference'], pools, evidence,
+                                                   entry['witness_urls'], endpoints))
+        pins.append(pin)
+        files.append(local)
+    return verified, pins, files
+
+
+def verify_snapshot(root, entry, directory, router, target, evidence, replay, field, field_sources, windows, profiles,
+                    timeout):
     expected_pools = pool_identity(entry['expected_pools'])
     field_case = entry['field_case']
     require(field_case is None or (fields(field_case, {'name', 'router_approval_sha256'})
             and identifier(field_case['name']) and digest(field_case['router_approval_sha256'])),
             'STAGE1_CHECKPOINT_FIELD_CASE')
-    manifest, payload, journal, unit = (
-        approved_blob(root, entry[key])
-        for key in ('checkpoint_manifest', 'checkpoint_payload', 'journal_observation', 'journal_unit')
-    )
     chain = entry['chain_key']
-    anchor = pinned_json(journal[0], journal[1], MAX_MANIFEST_BYTES)
+    state_witnesses = entry.get('evm_state_witnesses', [])
+    require(isinstance(state_witnesses, list) and len(state_witnesses) <= 16
+            and (not state_witnesses or chain.startswith('evm:')), 'STAGE1_CHECKPOINT_STATE_WITNESSES')
     directory.mkdir(mode=0o700)
-    local_manifest, local_payload = directory / 'manifest.json', directory / 'bootstrap.pb'
-    copy_checkpoint(*manifest, local_manifest, MAX_MANIFEST_BYTES)
-    copy_checkpoint(*payload, local_payload, MAX_PAYLOAD_BYTES)
-    require(unit[0].is_file() and not unit[0].is_symlink(), 'STAGE1_CHECKPOINT_UNIT_FILE')
+    files, pins = {}, {}
+    for key, filename, limit in (('checkpoint_manifest', 'manifest.json', MAX_MANIFEST_BYTES),
+                                 ('checkpoint_payload', 'bootstrap.pb', MAX_PAYLOAD_BYTES),
+                                 ('journal_observation', 'checkpoint.json', MAX_MANIFEST_BYTES),
+                                 ('journal_unit', 'unit.pb', MAX_PAYLOAD_BYTES)):
+        source, pins[key] = approved_blob(root, entry[key])
+        files[key] = directory / filename
+        copy_checkpoint(source, pins[key], files[key], limit)
+    anchor = pinned_json(files['journal_observation'], pins['journal_observation'], MAX_MANIFEST_BYTES)
     report_file = directory / 'router-load.json'
+    state_file = directory / 'pool-state.json'
+    command = [router, '--verify-routing-checkpoint', '--checkpoint-manifest', files['checkpoint_manifest'],
+               '--checkpoint-manifest-sha256', pins['checkpoint_manifest'], '--checkpoint-payload',
+               files['checkpoint_payload'], '--checkpoint-payload-sha256', pins['checkpoint_payload'],
+               '--checkpoint-journal-unit', files['journal_unit'], '--checkpoint-journal-unit-sha256',
+               pins['journal_unit']]
+    if state_witnesses:
+        command.extend(('--checkpoint-pool-state-out', state_file))
     with report_file.open('xb') as output:
         report_file.chmod(0o600)
-        process = subprocess.run(
-            [router, '--verify-routing-checkpoint', '--checkpoint-manifest', local_manifest,
-             '--checkpoint-manifest-sha256', manifest[1], '--checkpoint-payload', local_payload,
-             '--checkpoint-payload-sha256', payload[1], '--checkpoint-journal-unit', unit[0],
-             '--checkpoint-journal-unit-sha256', unit[1]],
-            stdout=output, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+        process = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
     require(process.returncode == 0, 'STAGE1_CHECKPOINT_ROUTER_LOAD')
     from launch_parser_windows import read_object
 
     report, report_sha256 = read_object(report_file, MAX_REPORT_BYTES)
-    verify_checkpoint(anchor, report, chain, target['owner'],
-                      dict(checkpoint_manifest=manifest[1], checkpoint_payload=payload[1], journal_unit=unit[1]),
-                      expected_pools)
+    verify_checkpoint(anchor, report, chain, target['owner'], pins, expected_pools)
+    evm_state, evm_pins, state_files = [], [], []
+    if state_witnesses:
+        pools = read_pool_state(state_file, report, expected_pools)
+        evm_state, evm_pins, state_files = verify_evm_state(root, state_witnesses, report, pools, anchor, field_case,
+                                                             field_sources, windows, directory)
+        state_files.append(state_file)
     witnessed = field_case is not None and same_field_checkpoint(field_case, field['router_handoffs'], anchor, report)
-    protocols = covered_rows(chain, report, expected_pools, witnessed, evidence, replay, windows, profiles)
+    protocols = covered_rows(chain, report, expected_pools, witnessed, evidence, replay, windows, profiles,
+                             evm_state=evm_state, anchor=anchor)
     if field_case is not None and not witnessed:
         protocols = []
     reason = ('FIELD_CHECKPOINT_NOT_WITNESSED' if field_case is not None and not witnessed
-              else 'NO_QUALIFIED_PARSER_WINDOW' if not protocols else None)
+              else 'CHECKPOINT_STATE_OR_PARSER_WINDOW_UNPROVEN' if not protocols else None)
     result = dict(verdict='PASS' if protocols else 'INCONCLUSIVE', reason=reason, chain_key=chain,
                 covered_protocols=protocols, field_case=field_case['name'] if witnessed else None,
-                checkpoint_manifest_sha256=manifest[1], checkpoint_payload_sha256=payload[1],
-                journal_observation_sha256=journal[1], journal_unit_sha256=unit[1],
+                checkpoint_manifest_sha256=pins['checkpoint_manifest'],
+                checkpoint_payload_sha256=pins['checkpoint_payload'],
+                journal_observation_sha256=pins['journal_observation'], journal_unit_sha256=pins['journal_unit'],
+                evm_state_witness_sha256=evm_pins,
                 kafka_topic_id=anchor['topic_id'], reference=report['reference'], cursor=report['cursor'],
                 history_gaps=report['history_gaps'], router_report_sha256=report_sha256,
                 files={path.name: f'{directory.parent.name}/{directory.name}/{path.name}'
-                       for path in (local_manifest, local_payload, report_file)})
+                       for path in (*files.values(), report_file, *state_files)})
     if 'history_gap_archive' in report:
         result['history_gap_archive'] = report['history_gap_archive']
     return result
 
 
 def verify_stage1_snapshots(approval_path, approval_sha256, *, manifest, manifest_sha256, targets, targets_sha256,
-                            router, output, evidence, replay, field, windows, profiles, timeout):
+                            router, output, evidence, replay, field, windows, profiles, timeout, field_sources=None):
     planned = {(chain, protocol) for chain, target in targets.items() for protocol in target['planned_protocols']}
     checked = {}
     if approval_path is not None:
@@ -188,19 +278,21 @@ def verify_stage1_snapshots(approval_path, approval_sha256, *, manifest, manifes
         require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1) and approval['scope'] == SCOPE
                 and approval['manifest_sha256'] == manifest_sha256 and approval['targets_sha256'] == targets_sha256
                 and isinstance(approval['snapshots'], dict) and 1 <= len(approval['snapshots']) <= 64
-                and all(identifier(name) and fields(row, ENTRY_FIELDS) and row['chain_key'] in targets
+                and all(identifier(name) and (fields(row, ENTRY_FIELDS) or fields(row, ENTRY_FIELDS | {'evm_state_witnesses'}))
+                        and row['chain_key'] in targets
                         for name, row in approval['snapshots'].items()), 'STAGE1_CHECKPOINT_APPROVAL')
         verify_build_artifact(manifest, 'dex-router', router)
         output.mkdir(mode=0o700)
         for name, entry in sorted(approval['snapshots'].items()):
             try:
                 checked[name] = verify_snapshot(approval_path.parent, entry, output / name, router,
-                                                targets[entry['chain_key']], evidence, replay, field, windows,
-                                                profiles, timeout)
+                                                targets[entry['chain_key']], evidence, replay, field, field_sources or {},
+                                                windows, profiles, timeout)
             except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.TimeoutExpired) as error:
                 reason = str(error)
                 checked[name] = dict(verdict='INVALID_ARTIFACT',
-                                     reason=reason if reason.startswith('STAGE1_CHECKPOINT_') else 'STAGE1_CHECKPOINT_REJECTED')
+                                     reason=reason if reason.startswith(('STAGE1_CHECKPOINT_', 'DELIVERED_EVM_'))
+                                     else 'STAGE1_CHECKPOINT_REJECTED')
         verify_build_artifact(manifest, 'dex-router', router)
     coverage = {(row['chain_key'], protocol) for row in checked.values() if row['verdict'] == 'PASS'
                 for protocol in row['covered_protocols']}

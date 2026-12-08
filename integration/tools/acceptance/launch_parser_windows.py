@@ -902,7 +902,8 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
             Path(snapshot_approval) if snapshot_approval is not None else None, snapshot_pin,
             manifest=candidate, manifest_sha256=manifest_sha256, targets=targets, targets_sha256=summary['targets_sha256'],
             router=snapshot_router, output=output / 'router-checkpoints', evidence=summary['stage1_evidence'],
-            replay=replay, field=field, windows=summary['windows'], profiles=PROFILES, timeout=timeout,
+            replay=replay, field=field, field_sources=field_sources, windows=summary['windows'], profiles=PROFILES,
+            timeout=timeout,
         )
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         reason = str(error)

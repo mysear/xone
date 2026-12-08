@@ -49,6 +49,7 @@ fn verify_routing_checkpoint(args: &[String]) -> xone_domain::Result<()> {
                 | "--checkpoint-payload-sha256"
                 | "--checkpoint-journal-unit"
                 | "--checkpoint-journal-unit-sha256"
+                | "--checkpoint-pool-state-out"
         ) || value.is_empty()
             || options.insert(name.as_str(), value.as_str()).is_some()
         {
@@ -64,12 +65,16 @@ fn verify_routing_checkpoint(args: &[String]) -> xone_domain::Result<()> {
         (None, None) => None,
         _ => return Err(invalid()),
     };
-    let report = xone_quote_api::checkpoint_replay::verify(
+    let report = xone_quote_api::checkpoint_replay::verify_with_pool_state(
         Path::new(required("--checkpoint-manifest")?),
         required("--checkpoint-manifest-sha256")?,
         Path::new(required("--checkpoint-payload")?),
         required("--checkpoint-payload-sha256")?,
         journal,
+        options
+            .get("--checkpoint-pool-state-out")
+            .copied()
+            .map(Path::new),
     )?;
     std::io::stdout()
         .lock()

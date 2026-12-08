@@ -780,6 +780,14 @@ Go 和 Rust 正常 owner 的租约、当前快照和发布授权同时校验同�
 
 真实 PostgreSQL 16 联验中，Go 和 Rust 均拒绝仍在恢复的物理热备。已打开的会话转只读后，两端都验证了读权威撤销、失败写入未重放及新连接恢复。停止隔离主库并提升同一物理备库后，重复验证两端可提交。Go mTLS 测试和 Rust 8 项控制面测试通过。Go 正常 owner 验证失权后的 HTTP 读取限制，Rust 正常 owner 使用晋升后的库以及真实 Kafka 完成发布、撤权、重启与恢复。共享协议、契约及服务边界通过。现场切换和灾备验收仍需同候选原件，主网严格覆盖仍为 13/16。 [Go 控制面](integration/artifacts/local/parser-round78/go-control.log) · [Rust 控制面](integration/artifacts/local/parser-round78/rust-control.log) · [物理晋升](integration/artifacts/local/parser-round78/acceptance/physical/promotion.json) · [Go 正常 owner](integration/artifacts/local/parser-round78/go-owner.log) · [Rust 正常 owner](integration/artifacts/local/parser-round78/rust-owner.log)
 
+### 解析阶段集中验收第七十九轮（2026-12-09）
+
+Router 可从已载入的 QuoteView 导出原始池状态。EVM 交付快照按该块哈希和两个独立来源的原始响应逐池复核协议必需字段。较新现场快照同时核对已验证的 Kafka 提交及同 Topic 的来源拓扑。Solana 交付与独立冻结 Bank 已验证的完整原始 Unit、Topic UUID 及物理区间精确对齐。交付目录保留 manifest、Bootstrap、Kafka 观察回执和 Unit 四份原件。 [统一验收和状态采集](integration/README.md#解析阶段统一验收)
+
+使用提交 `e83ef7cf` 重新编译同一组 Go 验收二进制。八个留存主网窗口的同例重启和双源状态通过，独立 BSC 签名 owner 回执通过，严格主网矩阵仍为 13/16。随后将本次重放产生的 15 个池在本地编码后交给本轮 Router，八组的解码值均与原始双源证据一致。受控样本在相同引用和池身份下同时改动 Bootstrap 和 Unit 的价格，独立状态校验拒绝。Go 和 Rust 两份留存本地真实 Kafka 检查点的四份原件已逐个复验和复制。Python 99 项、Rust 检查点 6 项、Router 构建、共享契约与服务边界通过。 [主网矩阵](integration/artifacts/local/parser-round79/replay/stage1-mainnet/summary.json) · [交付联验](integration/artifacts/local/parser-round79/checked-router-delivery.json)
+
+Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 个 Git 证据对象和 9,320 个留存文件，两个老状态根均未匹配。此轮确认过的其他高度原生证明继续保留，旧窗仍需覆盖原高度的归档来源。Solana 三个主网组合、现场故障和八链同窗 SLO 原件仍待补齐。 [旧状态根审计](integration/artifacts/local/parser-round79/base/trie-scan.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
