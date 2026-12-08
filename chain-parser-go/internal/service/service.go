@@ -286,7 +286,9 @@ func (s *Service) Start(ctx context.Context) (result error) {
 		if e != nil {
 			return e
 		}
+		s.lifecycleMu.Lock()
 		s.control = pg
+		s.lifecycleMu.Unlock()
 	}
 	s.initHistoryLifecycle(run)
 	s.startRuntimeSourcesAsync(run)
@@ -925,9 +927,6 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 }
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
-	fresh := func(ref domain.SnapshotRef) bool {
-		return bootstrap.CheckTimestampMS(ref.Block.TimestampMS, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil
-	}
 	if s.manualProbes {
 		mux.HandleFunc("POST /internal/chains/{chain}/acceptance-provider-refresh", s.acceptanceProviderRefresh)
 	}
@@ -1000,13 +999,7 @@ func (s *Service) Handler() http.Handler {
 		write(w, code, map[string]bool{"started": s.started.Load()})
 	})
 	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
-		ready := false
-		for _, store := range s.stores {
-			if ref, ok := store.CurrentReference(); ok && fresh(ref) {
-				ready = true
-				break
-			}
-		}
+		ready := s.hasReadyChain(r.Context())
 		code := 200
 		if !ready {
 			code = 503
@@ -1030,13 +1023,17 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		boot, e := store.Bootstrap()
-		if e != nil || !fresh(boot.Snapshot.Reference) {
+		if e != nil || !s.currentReferenceFresh(boot.Snapshot.Reference) {
 			write(w, 503, map[string]string{"error": "BOOTSTRAP_NOT_READY"})
 			return
 		}
 		raw, e := journal.EncodeBootstrap(boot)
 		if e != nil {
 			write(w, 500, map[string]string{"error": "BOOTSTRAP_ENCODE"})
+			return
+		}
+		if !s.canServeReference(r.Context(), boot.Snapshot.Reference) {
+			write(w, 503, map[string]string{"error": "BOOTSTRAP_NOT_READY"})
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-protobuf")
@@ -1050,7 +1047,7 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		snapshot, ok := store.Current()
-		if !ok || !fresh(snapshot.Reference) {
+		if !ok || !s.canServeReference(r.Context(), snapshot.Reference) {
 			write(w, 503, map[string]string{"error": "CHAIN_NOT_READY"})
 			return
 		}
@@ -1063,7 +1060,7 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		snapshot, ready := store.Current()
-		ready = ready && fresh(snapshot.Reference)
+		ready = ready && s.canServeReference(r.Context(), snapshot.Reference)
 		write(w, 200, map[string]any{"ready": ready, "snapshot_ref": snapshot.Reference, "history_gaps": snapshot.HistoryGaps, "readiness_scope": "PARSER_STATE_SCOPE"})
 	})
 	mux.HandleFunc("GET /internal/chains/{chain}/journal", func(w http.ResponseWriter, r *http.Request) {
@@ -1092,7 +1089,7 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		head, cursor, e := store.BootstrapHead()
-		if e != nil || !fresh(head) {
+		if e != nil || !s.canServeReference(r.Context(), head) {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_CATALOG_NOT_READY"})
 			return
 		}
@@ -1108,8 +1105,12 @@ func (s *Service) Handler() http.Handler {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_RECOVERY_CATALOG_UNAVAILABLE"})
 			return
 		}
+		if !s.canServeReference(r.Context(), head) {
+			write(w, 503, map[string]string{"error": "CHECKPOINT_CATALOG_SOURCE_CHANGED"})
+			return
+		}
 		after, position, e := store.BootstrapHead()
-		if s.closed.Load() || e != nil || after != head || position != cursor || !fresh(after) {
+		if s.closed.Load() || e != nil || after != head || position != cursor || !s.currentReferenceFresh(after) {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_CATALOG_SOURCE_CHANGED"})
 			return
 		}
@@ -1123,7 +1124,7 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		boot, e := store.Bootstrap()
-		if e != nil || !fresh(boot.Snapshot.Reference) {
+		if e != nil || !s.canServeReference(r.Context(), boot.Snapshot.Reference) {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_CATALOG_NOT_READY"})
 			return
 		}
@@ -1139,8 +1140,12 @@ func (s *Service) Handler() http.Handler {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_CATALOG_UNPUBLISHED"})
 			return
 		}
+		if !s.canServeReference(r.Context(), boot.Snapshot.Reference) {
+			write(w, 503, map[string]string{"error": "CHECKPOINT_CATALOG_SOURCE_CHANGED"})
+			return
+		}
 		current, cursor, e := store.BootstrapHead()
-		if s.closed.Load() || e != nil || current != boot.Snapshot.Reference || cursor != boot.Cursor || !fresh(current) {
+		if s.closed.Load() || e != nil || current != boot.Snapshot.Reference || cursor != boot.Cursor || !s.currentReferenceFresh(current) {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_CATALOG_SOURCE_CHANGED"})
 			return
 		}
@@ -1177,7 +1182,7 @@ func (s *Service) Handler() http.Handler {
 		}
 		defer func() { <-s.checkpointGate }()
 		boot, e := store.Bootstrap()
-		if e != nil {
+		if e != nil || s.cfg.Config.Journal.Transport == "kafka" && !s.canServeReference(ctx, boot.Snapshot.Reference) {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_RETENTION_NOT_READY"})
 			return
 		}
@@ -1191,6 +1196,10 @@ func (s *Service) Handler() http.Handler {
 		dir := filepath.Join(s.cfg.Resolve(s.cfg.Config.State.Path), "checkpoints", strings.ReplaceAll(r.PathValue("chain"), ":", "-"))
 		plan, e := remote.PlanRetention(dir, boot, *c.LocalRetention, time.Now(), guard)
 		if e != nil {
+			write(w, 503, map[string]string{"error": "CHECKPOINT_RETENTION_PLAN_REJECTED"})
+			return
+		}
+		if s.cfg.Config.Journal.Transport == "kafka" && (!s.canServeReference(ctx, boot.Snapshot.Reference) || guard() != nil) {
 			write(w, 503, map[string]string{"error": "CHECKPOINT_RETENTION_PLAN_REJECTED"})
 			return
 		}

@@ -276,6 +276,8 @@ python3.11 -B integration/tools/acceptance/reorg_smoke.py --parser-only \
 
 现场采样时，先固定运行产物摘要、配置公开摘要、链的确认层级和获批池范围。逐链读取 `/internal/chains/{chain}/status` 核对当前快照与 ready，辅以 Go 的 `/source-status` 或 Rust 的 `/stream-status` 解释来源和提交水位。Go 的链级状态接口在未就绪时返回 HTTP 200 和 `ready:false`，故障演练应使用响应中的 ready，Rust 未就绪会返回 503。用独立同确认层级的链头校验高度和时间年龄。Solana slot 差直接记录为 slot，块数差取已验证的 block height。
 
+Go Parser 使用 Kafka 时，当前态返回前从 PostgreSQL 核对租约及提交引用，并重新核对本地引用与时间年龄。演练 owner assignment 变化时，直接访问旧实例与新实例各自的接口，分别留存状态和 HTTP 响应。按采样时刻核对控制面 assignment、writer epoch 和 journal 序号。
+
 从经批准的故障或启动事件到首次合格快照及目标范围恢复，用同一采样端的单调时钟计时，并核对旧主隔离、错误 ready 和历史缺口。现场按设计分别提供可用区、独立存储、消息层及控制面的证据，验收采用已批准的分链窗口与新鲜度预算。
 
 ### Base Aerodrome Slipstream Swap

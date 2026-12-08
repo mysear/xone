@@ -89,6 +89,7 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 	current, ready := store.Current()
 	previousRef := current.Reference
 	hadFreshScope := ready && bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil
+	production := s.cfg.Config.Journal.Transport == "kafka"
 	missing := false
 	present := map[string]bool{}
 	for _, pool := range current.Pools {
@@ -107,7 +108,8 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 			pending, pendingErr := store.Prepared()
 			owner := s.captureRuntimeOwner(*selected)
 			if hadFreshScope && live && owner.Valid && retained.Reference == previousRef && pendingErr == nil && pending == nil && !store.NeedsReopen() && bootstrap.CheckFresh(retained, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil {
-				write(503, map[string]any{"error": "POOL_SCOPE_RESTORE_FAILED", "ready": false, "retained_scope_ready": true})
+				retainedReady := !production || s.canServeReference(r.Context(), retained.Reference)
+				write(503, map[string]any{"error": "POOL_SCOPE_RESTORE_FAILED", "ready": false, "retained_scope_ready": retainedReady})
 				return
 			}
 			if old, ok := store.Current(); ok {
@@ -145,5 +147,9 @@ func (s *Service) ensurePoolScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sort.Strings(request.PoolIDs)
+	if production && !s.canServeReference(r.Context(), current.Reference) {
+		fail(503, "POOL_SCOPE_NOT_READY")
+		return
+	}
 	write(200, map[string]any{"ready": true, "scope": "PARSER_STATE_SCOPE", "pool_ids": request.PoolIDs, "snapshot_ref": current.Reference, "history_blocks_readiness": false, "strict_historical_bank_proof": false})
 }

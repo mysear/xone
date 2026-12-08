@@ -129,6 +129,74 @@ func TestOwnerAssignmentChangeFencesUnexpiredLease(t *testing.T) {
 	}
 }
 
+func TestCommittedReferenceRequiresLiveOwnerAndExactProjection(t *testing.T) {
+	if *dsnFile == "" {
+		t.Fatal("dedicated integration test requires --control-test-dsn-file")
+	}
+	b, err := os.ReadFile(*dsnFile)
+	if err != nil {
+		t.Fatal("test DSN unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, err := Open(ctx, strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	chain := fmt.Sprintf("evm:%d", time.Now().UnixNano())
+	const owner = "chain-parser-go"
+	if err = p.Project(ctx, chain, owner, 1, "test-hash", "test-release"); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := p.Acquire(ctx, chain, owner, 1, "read-owner", 120000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Release(ctx, lease) }()
+	lease, err = p.AllocateBaseline(ctx, lease, domain.SnapshotRef{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := domain.SnapshotRef{
+		Block: domain.BlockRef{ChainKey: chain}, OwnerService: owner, OwnerAssignmentVersion: lease.Assignment,
+		WriterEpoch: lease.WriterEpoch, OnlineGeneration: lease.Generation, CanonicalEpoch: lease.CanonicalEpoch,
+		JournalSeq: lease.JournalSeq + 1,
+	}
+	if err = p.CheckCommittedReference(ctx, lease, ref); err == nil || err.Error() != "LEASE_EXPIRED_OR_FENCED" {
+		t.Fatalf("allocated but uncommitted reference passed: %v", err)
+	}
+	if err = p.Committed(ctx, lease, ref); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.CheckCommittedReference(ctx, lease, ref); err != nil {
+		t.Fatalf("the current committed reference was rejected: %v", err)
+	}
+	for _, difference := range []struct {
+		name   string
+		change func(*domain.SnapshotRef)
+	}{
+		{"generation", func(r *domain.SnapshotRef) { r.OnlineGeneration++ }},
+		{"canonical epoch", func(r *domain.SnapshotRef) { r.CanonicalEpoch++ }},
+		{"journal sequence", func(r *domain.SnapshotRef) { r.JournalSeq++ }},
+	} {
+		t.Run(difference.name, func(t *testing.T) {
+			other := ref
+			difference.change(&other)
+			if err := p.CheckCommittedReference(ctx, lease, other); err == nil || err.Error() != "LEASE_EXPIRED_OR_FENCED" {
+				t.Fatalf("different projection passed: %v", err)
+			}
+		})
+	}
+	if _, err = p.pool.Exec(ctx, "UPDATE xone.chain_registry SET assignment_version=2 WHERE chain_key=$1", chain); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.CheckCommittedReference(ctx, lease, ref); err == nil || err.Error() != "LEASE_EXPIRED_OR_FENCED" {
+		t.Fatalf("the old assignment retained current-read authority: %v", err)
+	}
+}
+
 func TestAuditedOwnerMigrationKeepsOnlyPreviousJournalWatermarks(t *testing.T) {
 	if *dsnFile == "" {
 		t.Fatal("dedicated integration test requires --control-test-dsn-file")

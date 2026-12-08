@@ -888,7 +888,8 @@ func (s *Service) runtimeSourceStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	summary := runtimeCatalogStatus{}
-	if catalog := s.catalogRuntime[key]; catalog != nil {
+	catalog := s.catalogRuntime[key]
+	if catalog != nil {
 		catalog.mu.Lock()
 		snap := catalog.online
 		summary = runtimeCatalogStatus{Enabled: true, Ready: catalog.active && !catalog.closed && !catalog.blocked && snap.Ready, PoolCount: len(snap.Entries), Fence: snap.Fence, Anchor: snap.Anchor, Revision: snap.Revision, Coverage: snap.Coverage, LastError: snap.LastError}
@@ -904,7 +905,6 @@ func (s *Service) runtimeSourceStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	status["catalog"] = summary
 	if summary.Enabled {
 		if progress, err := s.runtimeDiscoveryProgress(key); err == nil {
 			status["discovery"] = progress
@@ -923,6 +923,19 @@ func (s *Service) runtimeSourceStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	s.addNormalHistoryStatus(r.Context(), key, status)
 	status["recovery"] = s.scopeRecoveryStatus(key)
+	if summary.Ready && s.cfg.Config.Journal.Transport == "kafka" {
+		ref, ready := s.stores[key].CurrentReference()
+		qualified := ready && runtimeFence(ref) == summary.Fence && s.canServeReference(r.Context(), ref)
+		catalog.mu.Lock()
+		snap := catalog.online
+		summary.Ready = qualified && catalog.active && !catalog.closed && !catalog.blocked && snap.Ready &&
+			snap.Fence == summary.Fence && snap.Anchor == summary.Anchor && snap.Revision == summary.Revision
+		catalog.mu.Unlock()
+		if !summary.Ready {
+			summary.LastError = "CATALOG_OWNER_NOT_CURRENT"
+		}
+	}
+	status["catalog"] = summary
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(status)
 }

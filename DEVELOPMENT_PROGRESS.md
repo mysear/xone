@@ -261,6 +261,14 @@ Base 与 Tenderly 分别提供固定后继块 `48157127–48157130` 的块体和
 
 严格主网窗口仍为 12/16。Solana 全量三协议可使用覆盖批准池范围的一份主网同节点连续双 Bank 捕获，另需一份扩容交接捕获。本机查到的原生封存均来自本地账本。现场发布来源、独立物理故障域和主网 SLO 仍按阶段退出条件验收。
 
+### 解析阶段集中验收第二十轮（2026-12-08）
+
+修复 Go Parser 在 PostgreSQL 更换 owner assignment 后仍可能按本地未过期租约返回旧快照的问题。Kafka 模式的当前态读取同时核对控制面的 owner、writer、租约、在线代次、规范 epoch 和已提交序号，再复核本地仍为同一个有效引用。校验覆盖 ready、状态、基线、Bootstrap、检查点目录与保留计划、`quote-head`、池范围及目录就绪。全局 ready 按链检查，单链失权时健康链继续服务。 [当前态校验](chain-parser-go/internal/service/current_read.go) · [PostgreSQL 投影校验](chain-parser-go/internal/control/lease.go)
+
+12 项 HTTP 相关回归、5 项控制面测试和 3 项 PostgreSQL／Kafka 服务联验均通过竞态检测。双链 HTTP 回归在旧租约仍有效、本地仍能读取旧快照时修改控制面 assignment，首次查询便撤销旧链 ready，旧基线、Bootstrap 和 `quote-head` 返回 503，另一链保留原引用。使用本轮重建的 Go Parser、Rust 夹具和源码未变且摘要核对的第十三轮 Router，运行同机 PostgreSQL／Kafka 六项故障演练，全部通过。备主接管为 8,242 毫秒，三个实际可执行文件的摘要在演练前后一致。 [双链服务联验](integration/artifacts/local/parser-round20.YRfJ3ajo/go-serving-integration.jsonl) · [控制面复验](integration/artifacts/local/parser-round20.YRfJ3ajo/go-control-integration.jsonl) · [本轮故障报告](integration/artifacts/local/parser-round20.YRfJ3ajo/parser-faults.json)
+
+Base 固定窗口按证明首节点的 Keccak 哈希排查 93 个原始文件及 9 份归档，未命中首末锚的状态根。后继块共用 MessagePasser 储存根。各块的账户路径仍需绑定各自的状态根。新检查的匿名历史入口未返回目标证明。严格主网窗口仍为 12/16，Base 原窗、Solana 同节点主网取证和现场发布验收仍待完成。现场采样已核对 Go/Rust 的原始 HTTP 状态协议及独立 RPC 的同确认层级和精确锚点要求。 [Base 后继块证据](integration/test/source/deployment-catalog/README.md#base-slipstream-固定后继块) · [现场采样要求](integration/README.md#首批链区块解析窗口)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

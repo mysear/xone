@@ -113,6 +113,35 @@ func (p *Postgres) Check(ctx context.Context, l Lease, minRemainingMS uint64) er
 	return nil
 }
 
+// CheckCommittedReference checks the current registry, lease, and committed
+// projection together before exposing a locally held snapshot.
+func (p *Postgres) CheckCommittedReference(ctx context.Context, l Lease, r domain.SnapshotRef) error {
+	if err := l.ValidateCommit(r); err != nil {
+		return err
+	}
+	if l.Assignment == 0 || l.Assignment > math.MaxInt64 || l.WriterEpoch == 0 || l.WriterEpoch > math.MaxInt64 ||
+		r.OnlineGeneration == 0 || r.CanonicalEpoch == 0 || r.JournalSeq == 0 {
+		return errors.New("CONTROL_READ_REFERENCE_RANGE")
+	}
+	var ok bool
+	err := p.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+		  SELECT 1 FROM xone.chain_lease l JOIN xone.chain_registry r ON r.chain_key=l.chain_key
+		  WHERE l.chain_key=$1 AND l.holder=$2 AND l.writer_epoch=$3 AND l.expires_at>clock_timestamp()
+		    AND r.owner_service=$4 AND r.assignment_version=$5
+		    AND l.online_generation=$6 AND l.canonical_epoch=$7 AND l.journal_seq=$8
+		)
+	`, l.Chain, l.Holder, int64(l.WriterEpoch), l.Owner, int64(l.Assignment),
+		int64(r.OnlineGeneration), int64(r.CanonicalEpoch), int64(r.JournalSeq)).Scan(&ok)
+	if err != nil {
+		return errors.New("CONTROL_UNAVAILABLE")
+	}
+	if !ok {
+		return errors.New("LEASE_EXPIRED_OR_FENCED")
+	}
+	return nil
+}
+
 // CheckJournalAssignment admits a current assignment or an audited predecessor.
 // A predecessor contributes recovery watermarks and has no publication rights.
 func (p *Postgres) CheckJournalAssignment(ctx context.Context, l Lease, r domain.SnapshotRef) (current bool, err error) {

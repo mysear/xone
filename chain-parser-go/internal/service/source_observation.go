@@ -35,6 +35,11 @@ func (s *Service) quoteHead(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
 	defer cancel()
+	production := s.cfg.Config.Journal.Transport == "kafka"
+	if production && !s.canServeReference(ctx, current) {
+		http.Error(w, "QUOTE_HEAD_UNAVAILABLE", http.StatusServiceUnavailable)
+		return
+	}
 	result := quoteHeadObservation{SnapshotRef: current}
 	observe := func(ctx context.Context) error {
 		head, err := adapter.QuoteHead(ctx, current.Block)
@@ -53,7 +58,8 @@ func (s *Service) quoteHead(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.rawMaintenance.Observe(ctx, key, RawObserveHeader, observe)
 	after, stillReady := store.CurrentReference()
-	if err != nil || ctx.Err() != nil || !stillReady || after != current {
+	if err != nil || ctx.Err() != nil || !stillReady || after != current ||
+		production && !s.canServeReference(ctx, current) {
 		http.Error(w, "QUOTE_HEAD_UNAVAILABLE", http.StatusServiceUnavailable)
 		return
 	}
