@@ -1,0 +1,578 @@
+//! Retained gap declarations from locally applied Kafka baselines.
+use super::Store;
+use rocksdb::{Direction, IteratorMode, WriteBatch, WriteOptions};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use xone_domain::{err, hash, Gap, Result, Snapshot, SnapshotRef};
+use xone_kafka_transport::Cursor;
+
+const STATE_KEY: &[u8] = b"history-gap-ledger/v1/state";
+const KEY_PREFIX: &[u8] = b"history-gap-ledger/v1/";
+const MAX_PAGE_RECORDS: usize = 128;
+const MAX_PAGE_BYTES: usize = 8 << 20;
+const PAGE_ENVELOPE_BYTES: usize = 1024;
+const MAX_CHUNK_GAPS: usize = 32;
+const TARGET_CHUNK_BYTES: usize = 64 << 10;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LedgerPin {
+    pub(crate) ordinal: u64,
+    pub(crate) sha256: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LedgerRecord {
+    pub(crate) ordinal: u64,
+    pub(crate) reference: SnapshotRef,
+    pub(crate) cursor: Cursor,
+    pub(crate) gap: Gap,
+    pub(crate) previous: Option<LedgerPin>,
+    pub(crate) sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct LedgerPage {
+    pub(crate) pin: Option<LedgerPin>,
+    pub(crate) records: Vec<LedgerRecord>,
+    pub(crate) next_after: Option<u64>,
+    pub(crate) pending: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    chain_key: String,
+    head: Option<LedgerPin>,
+    last_input_sha256: String,
+    queued: u64,
+    indexed: u64,
+    next_chunk: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingInput {
+    reference: SnapshotRef,
+    cursor: Cursor,
+    chunks: usize,
+    sha256: String,
+}
+
+impl PendingInput {
+    fn fingerprint(&self, sequence: u64) -> Result<String> {
+        hash(&(1u32, sequence, &self.reference, &self.cursor, self.chunks))
+    }
+}
+
+#[derive(Serialize)]
+struct PendingChunkRef<'a> {
+    sha256: String,
+    gaps: &'a [Gap],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingChunk {
+    sha256: String,
+    gaps: Vec<Gap>,
+}
+
+impl LedgerRecord {
+    fn fingerprint(&self) -> Result<String> {
+        hash(&(
+            1u32,
+            self.ordinal,
+            &self.reference,
+            &self.cursor,
+            &self.gap,
+            &self.previous,
+        ))
+    }
+
+    fn pin(&self) -> LedgerPin {
+        LedgerPin {
+            ordinal: self.ordinal,
+            sha256: self.sha256.clone(),
+        }
+    }
+}
+
+fn scope_fingerprint(reference: &SnapshotRef) -> Result<String> {
+    hash(&(
+        &reference.block.chain_key,
+        &reference.owner_service,
+        reference.owner_assignment_version,
+        reference.canonical_epoch,
+        reference.schema_version,
+        &reference.adapter_set_hash,
+        &reference.scope_hash,
+    ))
+}
+
+fn record_key(ordinal: u64) -> String {
+    format!("history-gap-ledger/v1/record/{ordinal:020}")
+}
+
+fn input_key(sequence: u64) -> String {
+    format!("history-gap-ledger/v1/input/{sequence:020}")
+}
+
+fn chunk_key(sequence: u64, chunk: usize) -> String {
+    format!("history-gap-ledger/v1/chunk/{sequence:020}/{chunk:020}")
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_pin(pin: &LedgerPin) -> bool {
+    pin.ordinal > 0 && valid_digest(&pin.sha256)
+}
+
+fn kafka_cursor(cursor: &Cursor) -> bool {
+    cursor.partition == 0
+        && cursor.offset > 0
+        && !cursor.topic.is_empty()
+        && cursor.topic.len() <= 249
+        && !matches!(cursor.topic.as_str(), "." | "..")
+        && cursor
+            .topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn load_state(store: &Store, expected_chain: &str) -> Result<Option<State>> {
+    let raw = store
+        .db
+        .get_pinned(STATE_KEY)
+        .map_err(|_| err("ROCKSDB_READ"))?;
+    let Some(raw) = raw else {
+        if let Some(entry) = store
+            .db
+            .iterator(IteratorMode::From(KEY_PREFIX, Direction::Forward))
+            .next()
+        {
+            let (key, _) = entry.map_err(|_| err("ROCKSDB_READ"))?;
+            if key.starts_with(KEY_PREFIX) {
+                return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+            }
+        }
+        return Ok(None);
+    };
+    let bytes = &raw;
+    if bytes.len() > PAGE_ENVELOPE_BYTES {
+        return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+    }
+    let state: State =
+        serde_json::from_slice(&bytes).map_err(|_| err("HISTORY_GAP_LEDGER_CORRUPT"))?;
+    if state.chain_key != expected_chain
+        || state.head.as_ref().is_some_and(|head| !valid_pin(head))
+        || !valid_digest(&state.last_input_sha256)
+        || state.queued == 0
+        || state.indexed > state.queued
+        || (state.indexed == state.queued && state.next_chunk != 0)
+    {
+        return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+    }
+    Ok(Some(state))
+}
+
+pub(super) fn stage(
+    store: &Store,
+    snapshot: &Snapshot,
+    kind: &str,
+    cursor: Option<&Cursor>,
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    let Some(cursor) = cursor.filter(|cursor| !cursor.topic.starts_with("local-owner/")) else {
+        return Ok(());
+    };
+    if kind != "ONLINE_BASELINE_COMMIT" || snapshot.history_gaps.is_empty() {
+        return Ok(());
+    }
+    if !kafka_cursor(cursor) {
+        return Err(err("HISTORY_GAP_LEDGER_CURSOR_INVALID"));
+    }
+    let scope = scope_fingerprint(&snapshot.reference)?;
+    let input = hash(&(&scope, &snapshot.history_gaps))?;
+    let state = load_state(store, &snapshot.reference.block.chain_key)?;
+    if state
+        .as_ref()
+        .is_some_and(|old| old.last_input_sha256 == input)
+    {
+        return Ok(());
+    }
+
+    // Skip the preceding list only when its durable input digest matches.
+    let previous_gaps = store.previous_history_gaps();
+    let mut remaining = snapshot.history_gaps.as_slice();
+    if let Some((old, previous)) = state.as_ref().zip(store.previous()) {
+        if remaining.starts_with(previous_gaps)
+            && scope_fingerprint(&previous)? == scope
+            && hash(&(&scope, previous_gaps))? == old.last_input_sha256
+        {
+            remaining = &remaining[previous_gaps.len()..];
+        }
+    }
+
+    let mut state = state.unwrap_or_else(|| State {
+        chain_key: snapshot.reference.block.chain_key.clone(),
+        head: None,
+        last_input_sha256: String::new(),
+        queued: 0,
+        indexed: 0,
+        next_chunk: 0,
+    });
+    let sequence = state
+        .queued
+        .checked_add(1)
+        .ok_or_else(|| err("HISTORY_GAP_LEDGER_SEQUENCE_OVERFLOW"))?;
+    let mut pending = PendingInput {
+        reference: snapshot.reference.clone(),
+        cursor: cursor.clone(),
+        chunks: 0,
+        sha256: String::new(),
+    };
+    while !remaining.is_empty() {
+        let mut bytes = 0usize;
+        let mut end = 0;
+        for gap in remaining.iter().take(MAX_CHUNK_GAPS) {
+            // JSON escaping may use six bytes per original byte.
+            bytes = bytes.saturating_add(gap.reason.len().saturating_mul(6).saturating_add(100));
+            if end > 0 && bytes > TARGET_CHUNK_BYTES {
+                break;
+            }
+            end += 1;
+        }
+        let (gaps, rest) = remaining.split_at(end);
+        let chunk = PendingChunkRef {
+            sha256: chunk_fingerprint(sequence, pending.chunks, &pending, gaps)?,
+            gaps,
+        };
+        put_json(batch, chunk_key(sequence, pending.chunks), &chunk)?;
+        pending.chunks += 1;
+        remaining = rest;
+    }
+    pending.sha256 = pending.fingerprint(sequence)?;
+    put_json(batch, input_key(sequence), &pending)?;
+    state.last_input_sha256 = input;
+    state.queued = sequence;
+    put_json(batch, STATE_KEY, &state)
+}
+
+fn chunk_fingerprint(
+    sequence: u64,
+    index: usize,
+    input: &PendingInput,
+    gaps: &[Gap],
+) -> Result<String> {
+    hash(&(1u32, sequence, index, &input.reference, &input.cursor, gaps))
+}
+
+fn put_json(batch: &mut WriteBatch, key: impl AsRef<[u8]>, value: &impl Serialize) -> Result<()> {
+    batch.put(
+        key,
+        serde_json::to_vec(value).map_err(|_| err("HISTORY_GAP_LEDGER_ENCODING"))?,
+    );
+    Ok(())
+}
+
+/// Advance one persisted input chunk. Duplicate markers, rolling records and
+/// removal of that chunk become visible in one synchronous database batch.
+pub(crate) fn index_pending(store: &mut Store, expected_chain: &str) -> Result<bool> {
+    if store.uncertain {
+        return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+    }
+    let Some(mut state) = load_state(store, expected_chain)? else {
+        return Ok(false);
+    };
+    if state.indexed == state.queued {
+        return Ok(false);
+    }
+    let sequence = state.indexed + 1;
+    let pending_key = input_key(sequence);
+    let pending: PendingInput = load_pending(store, &pending_key)?;
+    if state.next_chunk >= pending.chunks
+        || pending.reference.block.chain_key != state.chain_key
+        || pending.reference.journal_seq == 0
+        || !kafka_cursor(&pending.cursor)
+        || pending.sha256 != pending.fingerprint(sequence)?
+    {
+        return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+    }
+    let key = chunk_key(sequence, state.next_chunk);
+    let chunk: PendingChunk = load_pending(store, &key)?;
+    if !(1..=MAX_CHUNK_GAPS).contains(&chunk.gaps.len())
+        || chunk.sha256 != chunk_fingerprint(sequence, state.next_chunk, &pending, &chunk.gaps)?
+    {
+        return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+    }
+
+    let scope = scope_fingerprint(&pending.reference)?;
+    let old_ordinal = state.head.as_ref().map_or(0, |pin| pin.ordinal);
+    let mut seen_in_batch = BTreeSet::new();
+    let mut batch = WriteBatch::default();
+    for gap in chunk.gaps {
+        let digest = hash(&gap)?;
+        if !seen_in_batch.insert(digest.clone()) {
+            continue;
+        }
+        let seen_key = format!("history-gap-ledger/v1/seen/{scope}/{digest}");
+        if let Some(raw) = store
+            .db
+            .get_pinned(&seen_key)
+            .map_err(|_| err("ROCKSDB_READ"))?
+        {
+            let ordinal = u64::from_be_bytes(
+                raw[..]
+                    .try_into()
+                    .map_err(|_| err("HISTORY_GAP_LEDGER_CORRUPT"))?,
+            );
+            if ordinal == 0 || ordinal > old_ordinal {
+                return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+            }
+            continue;
+        }
+        let ordinal = state
+            .head
+            .as_ref()
+            .map_or(0, |pin| pin.ordinal)
+            .checked_add(1)
+            .ok_or_else(|| err("HISTORY_GAP_LEDGER_SEQUENCE_OVERFLOW"))?;
+        let mut record = LedgerRecord {
+            ordinal,
+            reference: pending.reference.clone(),
+            cursor: pending.cursor.clone(),
+            gap,
+            previous: state.head.take(),
+            sha256: String::new(),
+        };
+        record.sha256 = record.fingerprint()?;
+        put_json(&mut batch, record_key(ordinal), &record)?;
+        batch.put(seen_key, ordinal.to_be_bytes());
+        state.head = Some(record.pin());
+    }
+    batch.delete(key);
+    state.next_chunk += 1;
+    if state.next_chunk == pending.chunks {
+        batch.delete(pending_key);
+        state.next_chunk = 0;
+        state.indexed = sequence;
+    }
+    put_json(&mut batch, STATE_KEY, &state)?;
+    let mut sync = WriteOptions::default();
+    sync.set_sync(true);
+    store
+        .db
+        .write_opt(batch, &sync)
+        .map_err(|_| err("HISTORY_GAP_LEDGER_INDEX_WRITE"))?;
+    Ok(true)
+}
+
+fn load_pending<T: serde::de::DeserializeOwned>(store: &Store, key: &str) -> Result<T> {
+    let raw = store
+        .db
+        .get_pinned(key)
+        .map_err(|_| err("ROCKSDB_READ"))?
+        .ok_or_else(|| err("HISTORY_GAP_LEDGER_CORRUPT"))?;
+    if raw.len() > MAX_PAGE_BYTES {
+        // Keep anomalously large historical input pending without loading it
+        // into the worker or changing what the owner already committed.
+        return Err(err("HISTORY_GAP_LEDGER_INPUT_LIMIT"));
+    }
+    serde_json::from_slice(&raw).map_err(|_| err("HISTORY_GAP_LEDGER_CORRUPT"))
+}
+
+fn read_record(store: &Store, expected_chain: &str, ordinal: u64) -> Result<(LedgerRecord, usize)> {
+    let raw = store
+        .db
+        .get_pinned(record_key(ordinal))
+        .map_err(|_| err("ROCKSDB_READ"))?
+        .ok_or_else(|| err("HISTORY_GAP_LEDGER_CORRUPT"))?;
+    if raw.len() >= MAX_PAGE_BYTES - PAGE_ENVELOPE_BYTES {
+        return Err(err("HISTORY_GAP_LEDGER_PAGE_LIMIT"));
+    }
+    let record: LedgerRecord =
+        serde_json::from_slice(&raw).map_err(|_| err("HISTORY_GAP_LEDGER_CORRUPT"))?;
+    if record.ordinal != ordinal
+        || record.reference.block.chain_key != expected_chain
+        || record.reference.journal_seq == 0
+        || !kafka_cursor(&record.cursor)
+        || record.previous.as_ref().map_or(ordinal != 1, |pin| {
+            !valid_pin(pin) || pin.ordinal.checked_add(1) != Some(ordinal)
+        })
+        || record.sha256 != record.fingerprint()?
+    {
+        return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+    }
+    Ok((record, raw.len()))
+}
+
+/// Read a bounded page through an immutable ledger prefix selected by the pin.
+pub(crate) fn read_page(
+    store: &Store,
+    expected_chain: &str,
+    limit: usize,
+    after: u64,
+    pin: Option<&LedgerPin>,
+) -> Result<LedgerPage> {
+    if store.uncertain {
+        return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+    }
+    if !(1..=MAX_PAGE_RECORDS).contains(&limit) {
+        return Err(err("HISTORY_GAP_LEDGER_PAGE_LIMIT"));
+    }
+    if (after > 0 && pin.is_none()) || pin.is_some_and(|pin| !valid_pin(pin) || after > pin.ordinal)
+    {
+        return Err(err("HISTORY_GAP_LEDGER_PIN_INVALID"));
+    }
+    let state = load_state(store, expected_chain)?;
+    let pending = state
+        .as_ref()
+        .is_some_and(|state| state.indexed < state.queued);
+    let head = state.and_then(|state| state.head);
+    let through = pin.cloned().or_else(|| head.clone());
+    let Some(through) = through else {
+        return Ok(LedgerPage {
+            pin: None,
+            records: Vec::new(),
+            next_after: None,
+            pending,
+        });
+    };
+    if head.is_none_or(|head| through.ordinal > head.ordinal)
+        || read_record(store, expected_chain, through.ordinal)?.0.pin() != through
+    {
+        return Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"));
+    }
+
+    let mut previous = if after == 0 {
+        None
+    } else {
+        Some(read_record(store, expected_chain, after)?.0.pin())
+    };
+    let mut records = Vec::with_capacity(limit);
+    let mut bytes = PAGE_ENVELOPE_BYTES;
+    let mut ordinal = after;
+    while ordinal < through.ordinal && records.len() < limit {
+        let (record, encoded_bytes) = read_record(store, expected_chain, ordinal + 1)?;
+        if record.previous != previous {
+            return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+        }
+        if bytes + encoded_bytes + 1 > MAX_PAGE_BYTES {
+            break;
+        }
+        bytes += encoded_bytes + 1;
+        ordinal = record.ordinal;
+        previous = Some(record.pin());
+        records.push(record);
+    }
+    let next_after = (ordinal < through.ordinal).then_some(ordinal);
+    Ok(LedgerPage {
+        pin: Some(through),
+        records,
+        next_after,
+        pending,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xone_kafka_transport::Unit;
+
+    #[test]
+    fn pending_chunks_resume_from_the_last_committed_index_after_reopen() {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/solana/baseline.json"))
+                .unwrap();
+        snapshot.history_gaps = (1..=(2 * MAX_CHUNK_GAPS as u64 + 3))
+            .map(|slot| Gap {
+                from: slot,
+                to: slot,
+                reason: "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN".into(),
+            })
+            .collect();
+        let reference = snapshot.reference.clone();
+        let expected_gaps = snapshot.history_gaps.clone();
+        let cursor = Cursor {
+            topic: "test.history-gap-ledger-reopen".into(),
+            partition: 0,
+            offset: 91,
+        };
+        let path =
+            std::env::temp_dir().join(format!("xone-gap-ledger-chunks-{}", std::process::id()));
+        let open = || {
+            Store::open(
+                &path,
+                &reference.owner_service,
+                reference.owner_assignment_version,
+            )
+            .unwrap()
+        };
+        let chain = reference.block.chain_key.as_str();
+        let pin = {
+            let mut store = open();
+            store
+                .prepare(&Unit {
+                    kind: "ONLINE_BASELINE_COMMIT".into(),
+                    snapshot,
+                    normalized_facts: None,
+                })
+                .unwrap();
+            let prepared = read_page(&store, chain, MAX_PAGE_RECORDS, 0, None).unwrap();
+            assert!(!prepared.pending && prepared.pin.is_none());
+            store.apply_prepared(cursor.clone()).unwrap();
+            let queued = read_page(&store, chain, MAX_PAGE_RECORDS, 0, None).unwrap();
+            assert!(queued.pending && queued.pin.is_none());
+            let key = input_key(1);
+            let original = store.db.get(&key).unwrap().unwrap();
+            let mut truncated: PendingInput = serde_json::from_slice(&original).unwrap();
+            truncated.chunks -= 1;
+            store
+                .db
+                .put(&key, serde_json::to_vec(&truncated).unwrap())
+                .unwrap();
+            assert_eq!(
+                index_pending(&mut store, chain).unwrap_err().0,
+                "HISTORY_GAP_LEDGER_CORRUPT"
+            );
+            store.db.put(&key, original).unwrap();
+            assert!(index_pending(&mut store, chain).unwrap());
+            let page = read_page(&store, chain, 1, 0, None).unwrap();
+            assert!(page.pending);
+            assert_eq!(page.next_after, Some(1));
+            let pin = page.pin.unwrap();
+            assert_eq!(pin.ordinal, MAX_CHUNK_GAPS as u64);
+            pin
+        };
+
+        {
+            let mut store = open();
+            let old = read_page(&store, chain, 1, pin.ordinal - 1, Some(&pin)).unwrap();
+            assert!(old.pending);
+            assert_eq!(old.records[0].ordinal, pin.ordinal);
+            assert!(index_pending(&mut store, chain).unwrap());
+            assert!(index_pending(&mut store, chain).unwrap());
+            assert!(!index_pending(&mut store, chain).unwrap());
+            let complete = read_page(&store, chain, MAX_PAGE_RECORDS, 0, None).unwrap();
+            assert!(!complete.pending);
+            assert!(complete.next_after.is_none());
+            assert_eq!(complete.records.len(), expected_gaps.len());
+            for (row, gap) in complete.records.iter().zip(expected_gaps) {
+                assert_eq!(row.gap, gap);
+                assert_eq!(row.reference, reference);
+                assert_eq!(row.cursor, cursor);
+            }
+            let old = read_page(&store, chain, MAX_PAGE_RECORDS, 0, Some(&pin)).unwrap();
+            assert_eq!(old.pin, Some(pin));
+            assert_eq!(old.records.len(), MAX_CHUNK_GAPS);
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

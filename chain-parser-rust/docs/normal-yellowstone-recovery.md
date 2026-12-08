@@ -531,6 +531,23 @@ Repeating the import preserves the original evidence. When history resumes,
 the queue fills gaps through the current finalized head and skips recovered
 coverage. Online readiness continues to come from the live baseline.
 
+## Committed history gap declarations
+
+`GET /internal/chains/{chain}/history-gaps?limit=16` returns exact gap
+declarations recorded on this owner disk. Use the Parser bearer token. The
+response pins the ledger with `pin.ordinal` and `pin.sha256` and returns the
+page as `records`. For the next page, pass `next_after` as `after` and the
+same pin as `through` and `sha256`. A null `next_after` ends the pinned read.
+The pin stays valid after new records are appended or the same disk reopens.
+`pending` indicates that some committed declarations still await indexing.
+A pinned read covers the indexed prefix even while further inputs are pending.
+
+The owner persists exact inputs with the baseline and builds the read index in
+bounded batches. Each record includes the first locally recorded declaration in
+its ownership and scope, the committed snapshot reference, and the Kafka topic
+and cursor recorded by the owner. The endpoint exposes local committed evidence.
+Readers can obtain the current full list of declared gaps from the online snapshot.
+
 ## Same owner RocksDB transaction
 
 `owner_scope::OwnerScopeStore` implements `ProductionTransactions` on the existing

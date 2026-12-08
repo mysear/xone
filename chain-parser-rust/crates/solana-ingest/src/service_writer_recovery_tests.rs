@@ -9,6 +9,7 @@ const GOOD_TOPIC: &str = "test.rust-startup-post-open-b";
 const FINALIZED_TAKEOVER_TOPIC: &str = "test.rust-finalized-rpc-takeover";
 const EMPTY_REPLACEMENT_TOPIC: &str = "test.rust-replacement-cold";
 const OLD_GENERATION_REVOCATION_TOPIC: &str = "test.rust-old-generation-revocation";
+const COMMITTED_HISTORY_GAPS_TOPIC: &str = "test.rust-committed-history-gaps";
 const BASELINE_PAYLOAD_TOPIC: &str = "test.rust-baseline-payload-capacity";
 
 fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&Chain, &str)]) {
@@ -57,6 +58,258 @@ async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
     takeover_tail(parser, FINALIZED_TAKEOVER_TOPIC)
         .await
         .unwrap()
+}
+
+async fn history_gap_server(parser: &Parser, chain: &str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = parser.handler();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (
+        format!("http://{address}/internal/chains/{chain}/history-gaps"),
+        server,
+    )
+}
+
+async fn history_gap_page(client: &reqwest::Client, url: &str, query: &str) -> Value {
+    client
+        .get(format!("{url}?{query}"))
+        .bearer_auth("local-history-gap-fixture")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn wait_for_indexed_gap_page(client: &reqwest::Client, url: &str, limit: u64, ordinal: u64) -> Value {
+    let query = format!("limit={limit}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = history_gap_page(client, url, &query).await;
+            if page["pin"]["ordinal"] == ordinal && page["pending"] == false {
+                return page;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("committed history gap declarations were not indexed")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Kafka with test.rust-committed-history-gaps"]
+async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
+    use xone_kafka_transport::{
+        consumer_checkpoint_at_with_expected_topic_id, consumer_topic_id, encode_unit, Cursor,
+    };
+
+    let unique = format!("history-gap-pages-{}", std::process::id());
+    let (chain, source, rpc) = provider(&unique, 0, 70).await;
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    configure_authority(&mut cfg, unique, &[(&chain, COMMITTED_HISTORY_GAPS_TOPIC)]);
+    cfg.token = "local-history-gap-fixture".into();
+    cfg.config.journal.request_timeout_ms = 30_000;
+    cfg.config.startup.max_baseline_age_ms = 120_000;
+    source.slot.store(103, Ordering::Release);
+    let parser = Parser::new(cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    assert!(parser.current(&chain.key).unwrap().history_gaps.is_empty());
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let public = client.get(format!("{url}?limit=1")).send().await.unwrap();
+    assert_eq!(public.status(), StatusCode::UNAUTHORIZED);
+
+    let mut committed = Vec::new();
+    for slot in [106, 109] {
+        source.slot.store(slot, Ordering::Release);
+        parser.reanchor(&chain, false).await.unwrap();
+        committed.push(parser.current(&chain.key).unwrap());
+    }
+    let first = wait_for_indexed_gap_page(&client, &url, 1, 2).await;
+    let pin = first["pin"].clone();
+    assert_eq!(pin["ordinal"], 2);
+    assert_eq!(first["records"].as_array().unwrap().len(), 1);
+    assert_eq!(first["next_after"], 1);
+    let pin_sha = pin["sha256"].as_str().unwrap();
+    let first_query = format!("limit=1&through=2&sha256={pin_sha}");
+    let next_query = format!("limit=1&after=1&through=2&sha256={pin_sha}");
+    let unpinned = client
+        .get(format!("{url}?limit=1&after=1"))
+        .bearer_auth("local-history-gap-fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unpinned.status(), StatusCode::BAD_REQUEST);
+
+    source.slot.store(112, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    committed.push(parser.current(&chain.key).unwrap());
+    let latest = wait_for_indexed_gap_page(&client, &url, 3, 3).await;
+    let second = history_gap_page(&client, &url, &next_query).await;
+    assert_eq!(second["pin"], pin);
+    assert_eq!(second["records"].as_array().unwrap().len(), 1);
+    assert!(second["next_after"].is_null());
+    assert_eq!(latest["pin"]["ordinal"], 3);
+    assert!(latest["next_after"].is_null());
+    let records = latest["records"].as_array().unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(first["records"][0], records[0]);
+    assert_eq!(second["records"][0], records[1]);
+
+    let mut checks = Vec::new();
+    for (index, (entry, snapshot)) in records.iter().zip(&committed).enumerate() {
+        let ordinal = index as u64 + 1;
+        let slot = snapshot.reference.block.number_or_slot;
+        let expected = Gap {
+            from: slot - 2,
+            to: slot - 1,
+            reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+        };
+        assert_eq!(entry["ordinal"], ordinal);
+        assert_eq!(entry["gap"], json!(expected));
+        assert_eq!(snapshot.history_gaps.len(), index + 1);
+        assert_eq!(snapshot.history_gaps.last(), Some(&expected));
+        assert_eq!(entry["reference"], json!(snapshot.reference));
+        let cursor: Cursor = serde_json::from_value(entry["cursor"].clone()).unwrap();
+        assert_eq!(cursor.topic, COMMITTED_HISTORY_GAPS_TOPIC);
+        assert_eq!(cursor.partition, 0);
+        if index == 0 {
+            assert!(entry["previous"].is_null());
+        } else {
+            assert_eq!(
+                entry["previous"],
+                json!({
+                    "ordinal": ordinal - 1,
+                    "sha256": records[index - 1]["sha256"],
+                })
+            );
+        }
+        checks.push((cursor, (*snapshot).clone()));
+    }
+    assert_eq!(pin["sha256"], records[1]["sha256"]);
+    assert_eq!(latest["pin"]["sha256"], records[2]["sha256"]);
+    assert!(checks
+        .windows(2)
+        .all(|pair| pair[0].0.offset < pair[1].0.offset));
+
+    let connection = cfg.config.journal.kafka.connection(&cfg.root).unwrap();
+    let maximum = cfg.config.journal.max_payload_bytes;
+    let topic_id = tokio::task::spawn_blocking(move || {
+        let timeout = Duration::from_secs(6);
+        let topic_id = consumer_topic_id(&connection, COMMITTED_HISTORY_GAPS_TOPIC, timeout)
+            .unwrap()
+            .expect("native Kafka Topic UUID");
+        for (cursor, snapshot) in checks {
+            let unit = consumer_checkpoint_at_with_expected_topic_id(
+                &connection,
+                &cursor,
+                maximum,
+                128,
+                timeout,
+                &topic_id,
+            )
+            .unwrap();
+            assert_eq!(unit.kind, "ONLINE_BASELINE_COMMIT");
+            assert_eq!(unit.snapshot, snapshot);
+        }
+        topic_id
+    })
+    .await
+    .unwrap();
+
+    let actor = parser.chain_actors[&chain.key].lock().await;
+    let last = committed.last().unwrap();
+    let tail = takeover_unit(&parser, COMMITTED_HISTORY_GAPS_TOPIC)
+        .await
+        .unwrap();
+    assert_eq!(&tail.snapshot, last);
+    let mut candidate = (*last).clone();
+    candidate.reference.online_generation += 1;
+    candidate.reference.journal_seq += 1;
+    candidate.reference.block.number_or_slot = 115;
+    candidate.reference.block.parent_hash = later_block_hash(114);
+    candidate.reference.block.hash = later_block_hash(115);
+    for pool in &mut candidate.pools {
+        if let Some(orca) = &mut pool.orca_whirlpool {
+            orca.bank_slot = 115;
+        }
+    }
+    candidate.history_gaps.push(Gap {
+        from: 113,
+        to: 114,
+        reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    });
+    let intent = Unit {
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        snapshot: candidate,
+        normalized_facts: None,
+    };
+    parser.stores[&chain.key]
+        .lock()
+        .unwrap()
+        .prepare(&intent)
+        .unwrap();
+    assert_eq!(history_gap_page(&client, &url, "limit=3").await, latest);
+    let impossible = client
+        .get(format!(
+            "{url}?limit=1&after=3&through=4&sha256={}",
+            latest["pin"]["sha256"].as_str().unwrap()
+        ))
+        .bearer_auth("local-history-gap-fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(impossible.status(), StatusCode::CONFLICT);
+    let observed_tail = takeover_unit(&parser, COMMITTED_HISTORY_GAPS_TOPIC)
+        .await
+        .unwrap();
+    assert_eq!(
+        encode_unit(&observed_tail).unwrap(),
+        encode_unit(&tail).unwrap()
+    );
+    parser.stores[&chain.key]
+        .lock()
+        .unwrap()
+        .discard_prepared()
+        .unwrap();
+    drop(actor);
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    assert_eq!(
+        parser.current(&chain.key).unwrap().history_gaps,
+        last.history_gaps
+    );
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    assert_eq!(history_gap_page(&client, &url, &first_query).await, first);
+    assert_eq!(history_gap_page(&client, &url, &next_query).await, second);
+    assert_eq!(history_gap_page(&client, &url, "limit=3").await, latest);
+    println!(
+        "{}",
+        json!({
+            "scope": "LOCAL_CONTROLLED_COMMITTED_SOLANA_HISTORY_GAP_LEDGER",
+            "topic_id": topic_id, "older_pin": pin, "latest_page": latest,
+            "prepared_only_excluded": true, "same_disk_reopen_verified": true,
+        })
+    );
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    rpc.abort();
+    let _ = rpc.await;
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

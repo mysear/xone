@@ -51,6 +51,7 @@ pub struct Parser {
     checkpoint_metrics: Arc<checkpoint::Metrics>,
     checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
     archived_bank_reads: Arc<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    history_gap_reads: Arc<tokio::sync::Semaphore>,
     ingest_refs: Arc<BTreeMap<String, Mutex<BTreeSet<String>>>>,
     certified: Arc<Mutex<BTreeMap<String, ScopeMaterial>>>,
     stream_statuses: Arc<BTreeMap<String, Mutex<StreamStatus>>>,
@@ -139,6 +140,7 @@ impl Parser {
                     .map(|key| (key.clone(), Arc::new(tokio::sync::Mutex::new(()))))
                     .collect(),
             ),
+            history_gap_reads: Arc::new(tokio::sync::Semaphore::new(4)),
             ingest_refs: Arc::new(
                 config
                     .config
@@ -216,10 +218,58 @@ impl Parser {
         self.check_startup_open()?;
         self.started.store(true, Ordering::Release);
         self.history.start(self.stream_stop.subscribe()).await;
+        if self.control.get().is_some() {
+            self.start_history_gap_indexer().await;
+        }
         self.start_checkpoint_worker().await;
         self.check_startup_open()?;
         Ok(())
     }
+
+    async fn start_history_gap_indexer(&self) {
+        let stores = self.stores.clone();
+        let logger = self.logger.clone();
+        let mut stop = self.stream_stop.subscribe();
+        let task = tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(200));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_errors = BTreeMap::new();
+            while !*stop.borrow() {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = ticks.tick() => {}
+                }
+                let stores = stores.clone();
+                let results = tokio::task::spawn_blocking(move || {
+                    stores.iter().filter_map(|(chain, store)| {
+                        let result = match store.try_lock() {
+                            Ok(mut store) => crate::store::index_pending(&mut store, chain),
+                            Err(std::sync::TryLockError::WouldBlock) => return None,
+                            Err(std::sync::TryLockError::Poisoned(_)) => Err(err("STATE_LOCK_POISONED")),
+                        };
+                        Some((chain.clone(), result))
+                    }).collect::<Vec<_>>()
+                }).await;
+                let Ok(results) = results else {
+                    logger.event("error", "history_gap_index_worker_failed", json!({}));
+                    return;
+                };
+                for (chain, result) in results {
+                    match result {
+                        Ok(_) => { last_errors.remove(&chain); }
+                        Err(error) if last_errors.get(&chain) != Some(&error.0) => {
+                            logger.event("warn", "history_gap_index_failed", json!({"chain_key":chain,"error_code":error.0}));
+                            last_errors.insert(chain, error.0);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        });
+        self.stream_tasks.lock().await.push(task);
+    }
+
     async fn recover_revocation(&self, chain: &Chain) -> Result<()> {
         self.recover_prepared_owner(chain, true).await
     }
@@ -898,6 +948,7 @@ impl Parser {
                 "/internal/chains/{chain}/history-status",
                 get(history_status).post(history_pause),
             )
+            .route("/internal/chains/{chain}/history-gaps", get(history_gap_ledger))
             .route(
                 "/internal/chains/{chain}/history-archive/{dataset}/{revision}/{from}/{to}",
                 get(history_archive_receipt),
@@ -1093,10 +1144,67 @@ fn failure(e: xone_domain::Error) -> (StatusCode, Json<Value>) {
     let status = match e.0.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
         "UNKNOWN_CHAIN" | "SOLANA_DISCOVERY_EVIDENCE_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "INVALID_CURSOR" | "SOLANA_DISCOVERY_EVIDENCE_REQUEST" => StatusCode::BAD_REQUEST,
+        "HISTORY_GAP_LEDGER_PIN_MISMATCH" => StatusCode::CONFLICT,
+        "INVALID_CURSOR"
+        | "SOLANA_DISCOVERY_EVIDENCE_REQUEST"
+        | "HISTORY_GAP_LEDGER_QUERY"
+        | "HISTORY_GAP_LEDGER_PIN_INVALID"
+        | "HISTORY_GAP_LEDGER_PAGE_LIMIT" => StatusCode::BAD_REQUEST,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     (status, Json(json!({"error":e.0})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryGapLedgerQuery {
+    limit: Option<usize>,
+    after: Option<u64>,
+    through: Option<u64>,
+    sha256: Option<String>,
+}
+
+async fn history_gap_ledger(
+    State(parser): State<Parser>,
+    headers: HeaderMap,
+    Path(chain): Path<String>,
+    Query(query): Query<HistoryGapLedgerQuery>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    use crate::store::{read_page, LedgerPin};
+
+    if parser.config.token.is_empty() {
+        return Err(failure(err("UNAUTHORIZED")));
+    }
+    parser.authorize(&headers).map_err(failure)?;
+    let limit = query.limit.unwrap_or(16);
+    let after = query.after.unwrap_or(0);
+    let pin = match (query.through, query.sha256) {
+        (None, None) if after == 0 => None,
+        (Some(ordinal), Some(sha256)) => Some(LedgerPin { ordinal, sha256 }),
+        _ => return Err(failure(err("HISTORY_GAP_LEDGER_QUERY"))),
+    };
+    let store = parser
+        .stores
+        .get(&chain)
+        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?
+        .clone();
+    let permit = parser
+        .history_gap_reads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("HISTORY_GAP_LEDGER_BUSY")))?;
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = store.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
+        read_page(&store, &chain, limit, after, pin.as_ref())
+    });
+    let timeout = Duration::from_millis(parser.config.config.journal.request_timeout_ms);
+    let page = tokio::time::timeout(timeout, work)
+        .await
+        .map_err(|_| failure(err("HISTORY_GAP_LEDGER_DEADLINE")))?
+        .map_err(|_| failure(err("HISTORY_GAP_LEDGER_WORKER")))?
+        .map_err(failure)?;
+    Ok(Json(page))
 }
 
 async fn discovery_evidence(

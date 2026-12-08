@@ -12,6 +12,10 @@ impl std::ops::Deref for OwnerDb {
 use xone_domain::{err, hash, Gap, Record, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{Bootstrap, Cursor, Unit};
 
+#[path = "history_gap_ledger.rs"]
+mod history_gap_ledger;
+pub(crate) use history_gap_ledger::{index_pending, read_page, LedgerPin};
+
 #[path = "store_scope_handoff.rs"]
 mod scope_handoff;
 pub(crate) use scope_handoff::NativeCommitPair;
@@ -212,6 +216,7 @@ impl Store {
         crate::owner_scope::apply_scope_batch(self, &s, cursor.as_ref(), kind, &mut batch)?;
         scope_handoff::stage(self, &s, kind, &mut batch)?;
         scope_handoff::stage_native_bank_pair(self, &s, kind, cursor.is_some(), &mut batch)?;
+        history_gap_ledger::stage(self, &s, kind, cursor.as_ref(), &mut batch)?;
         crate::history_queue::stage_snapshot(self, &s, kind, &mut batch);
         self.owner_write(batch)?;
         if cursor.is_some() {
