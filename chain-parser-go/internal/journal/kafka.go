@@ -3,6 +3,7 @@ package journal
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -172,7 +173,7 @@ func (k *Kafka) offset(ctx context.Context, leader int32, timestamp int64) (int6
 	return r.Topics[0].Partitions[0].Offset, nil
 }
 
-func (k *Kafka) fetchPartition(raw any, responseError string) (*kmsg.FetchResponseTopicPartition, error) {
+func (k *Kafka) fetchPartition(raw any, responseError string, requireTopicID bool) (*kmsg.FetchResponseTopicPartition, error) {
 	r, ok := raw.(*kmsg.FetchResponse)
 	if !ok || r.ErrorCode != 0 || len(r.Topics) != 1 || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].Partition != 0 {
 		return nil, errors.New(responseError)
@@ -182,7 +183,7 @@ func (k *Kafka) fetchPartition(raw any, responseError string) (*kmsg.FetchRespon
 		if topic.TopicID != k.topicID {
 			return nil, errors.New("KAFKA_TOPIC_ID_CHANGED")
 		}
-	} else if k.requireTopicID || topic.Topic != k.Topic {
+	} else if requireTopicID || k.requireTopicID || topic.Topic != k.Topic {
 		return nil, errors.New("KAFKA_FETCH_TOPIC_IDENTITY")
 	}
 	return &topic.Partitions[0], nil
@@ -191,7 +192,21 @@ func (k *Kafka) fetchPartition(raw any, responseError string) (*kmsg.FetchRespon
 // Tail scans a finite read_committed window after fencing, including aborted/control offsets.
 // The exported Kafka parser returns the physical next offset even for filtered control batches.
 func (k *Kafka) Tail(ctx context.Context) (*Unit, Cursor, error) {
-	return k.tail(ctx, nil, nil)
+	return k.tail(ctx, nil, nil, nil)
+}
+
+type TailAnchor struct {
+	TopicID  string
+	Position UnitPosition
+	UnitHash string
+}
+
+// TailFromAnchor verifies the retained anchor and reads all complete units up
+// to the same read_committed offset fence used by the normal full tail scan.
+func (k *Kafka) TailFromAnchor(ctx context.Context, anchor TailAnchor) (*Unit, Cursor, int64, error) {
+	var start int64
+	latest, cursor, err := k.tail(ctx, nil, &start, &anchor)
+	return latest, cursor, start, err
 }
 
 type TailMatch struct {
@@ -209,14 +224,14 @@ func (k *Kafka) TailWithSequence(ctx context.Context, sequence uint64) (*Unit, C
 		}
 		match = &TailMatch{Unit: *unit, Cursor: position.Cursor}
 		return nil
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		return nil, Cursor{}, nil, err
 	}
 	return latest, cursor, match, nil
 }
 
-func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) error, windowStart *int64) (*Unit, Cursor, error) {
+func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) error, windowStart *int64, anchor *TailAnchor) (*Unit, Cursor, error) {
 	leader, e := k.leader(ctx)
 	if e != nil {
 		return nil, Cursor{}, e
@@ -230,6 +245,12 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 		return nil, Cursor{}, e
 	}
 	start := max(low, end-int64(k.maxTail))
+	if anchor != nil {
+		start, e = k.anchorScanStart(*anchor, start, end)
+		if e != nil {
+			return nil, Cursor{}, e
+		}
+	}
 	if windowStart != nil {
 		*windowStart = start
 	}
@@ -255,7 +276,7 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 		if e != nil {
 			return nil, Cursor{}, errors.New("KAFKA_TAIL_FETCH")
 		}
-		partition, e := k.fetchPartition(raw, "KAFKA_TAIL_RESPONSE")
+		partition, e := k.fetchPartition(raw, "KAFKA_TAIL_RESPONSE", anchor != nil)
 		if e != nil {
 			return nil, Cursor{}, e
 		}
@@ -270,12 +291,18 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 			if record.Offset >= end {
 				break
 			}
+			if anchor != nil && ctx.Err() != nil {
+				return nil, Cursor{}, ctx.Err()
+			}
 			sawCommittedRecord = true
 			frame, decodeError := DecodeFrame(record.Value)
 			if decodeError != nil {
 				return nil, Cursor{}, errors.New("KAFKA_FRAME_JSON")
 			}
-			if assembler.begin == nil && frame.Kind != "BEGIN" && latest == nil && start != 0 {
+			if anchor != nil && latest == nil && assembler.begin == nil && (record.Offset != start || frame.Kind != "BEGIN") {
+				return nil, Cursor{}, errors.New("KAFKA_TAKEOVER_ANCHOR_POSITION")
+			}
+			if anchor == nil && assembler.begin == nil && frame.Kind != "BEGIN" && latest == nil && start != 0 {
 				continue
 			}
 			if frame.Kind == "BEGIN" {
@@ -286,15 +313,14 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 				return nil, Cursor{}, e
 			}
 			if unit != nil {
-				if latest != nil {
-					if err := ValidateTailTransition(*latest, *unit); err != nil {
-						return nil, Cursor{}, err
-					}
+				cursor.Offset = record.Offset + 1
+				position := UnitPosition{BeginOffset: beginOffset, Cursor: cursor}
+				if err := qualifyTailUnit(latest, *unit, position, anchor); err != nil {
+					return nil, Cursor{}, err
 				}
 				latest = unit
-				cursor.Offset = record.Offset + 1
 				if observe != nil {
-					if err := observe(unit, UnitPosition{BeginOffset: beginOffset, Cursor: cursor}); err != nil {
+					if err := observe(unit, position); err != nil {
 						return nil, Cursor{}, err
 					}
 				}
@@ -308,12 +334,43 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 	if assembler.begin != nil {
 		return nil, Cursor{}, errors.New("KAFKA_INCOMPLETE_TRANSACTION_UNIT")
 	}
+	if latest == nil && anchor != nil {
+		return nil, Cursor{}, errors.New("KAFKA_TAKEOVER_ANCHOR_MISSING")
+	}
 	// A failed first transaction can leave only aborted/control offsets. A
 	// full scan from the origin can prove there are no committed frames.
 	if latest == nil && end != low && (start != 0 || sawCommittedRecord) {
 		return nil, Cursor{}, errors.New("KAFKA_TAIL_BASELINE_NOT_FOUND")
 	}
 	return latest, cursor, nil
+}
+
+func (k *Kafka) anchorScanStart(anchor TailAnchor, fullStart, end int64) (int64, error) {
+	if k.topicID == ([16]byte{}) || anchor.TopicID != hex.EncodeToString(k.topicID[:]) ||
+		anchor.Position.Cursor.Topic != k.Topic || anchor.Position.Cursor.Partition != 0 {
+		return 0, errors.New("KAFKA_TAKEOVER_ANCHOR_TOPIC")
+	}
+	begin, next := anchor.Position.BeginOffset, anchor.Position.Cursor.Offset
+	if begin <= fullStart || next <= begin || next > end {
+		return 0, errors.New("KAFKA_TAKEOVER_ANCHOR_WINDOW")
+	}
+	return begin, nil
+}
+
+func qualifyTailUnit(previous *Unit, next Unit, position UnitPosition, anchor *TailAnchor) error {
+	if previous != nil {
+		return ValidateTailTransition(*previous, next)
+	}
+	if anchor != nil {
+		if position != anchor.Position {
+			return errors.New("KAFKA_TAKEOVER_ANCHOR_POSITION")
+		}
+		hash, err := next.CanonicalHash()
+		if err != nil || hash != anchor.UnitHash {
+			return errors.New("KAFKA_TAKEOVER_ANCHOR_HASH")
+		}
+	}
+	return nil
 }
 
 // ValidateTailTransition checks adjacent complete units in the canonical Kafka journal.

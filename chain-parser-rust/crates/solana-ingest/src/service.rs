@@ -35,7 +35,7 @@ mod checkpoint;
 mod scope_runtime;
 use scope_runtime::ScopeMaterial;
 #[path = "service_standby.rs"]
-mod standby;
+pub(crate) mod standby;
 #[path = "service_startup.rs"]
 mod startup_isolation;
 #[path = "service_state_control.rs"]
@@ -266,7 +266,7 @@ impl Parser {
             chain,
             Some(previous),
             Some(pending),
-            self.standby.get(&chain.key),
+            self.standby_takeover(&chain.key),
         )
         .await?;
         *writer = Some(
@@ -449,7 +449,7 @@ impl Parser {
                     chain,
                     previous,
                     pending,
-                    self.standby.get(&chain.key),
+                    self.standby_takeover(&chain.key),
                 )
                 .await?;
                 *writer = Some(

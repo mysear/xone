@@ -348,7 +348,7 @@ XONE_PARSER_FIELD_RUST_TAKEOVER_TEST=1 XONE_FIELD_RUST_PARSER=/path/to/chain-par
 
 ### 备用 Parser 持久跟读复验
 
-使用两个正常解析器构建运行以下用例。Go 和 Rust 分别启动主、备进程，使用同一组隔离 PostgreSQL、Kafka 和 mTLS 连接。备用实例初次启动时，其 RPC 返回 503。用主实例的状态和 Bootstrap 校验备用实例持久化的提交及游标。随后恢复备用实例的 RPC，用同一状态目录重启，复验旧游标并接收下一笔提交。最后暂停并恢复旧主，确认新主取得更高的写入代际，旧主的状态和检查点读取都被拒绝。
+使用两个正常解析器构建运行以下用例。Go 和 Rust 分别启动主、备进程，使用同一组隔离 PostgreSQL、Kafka 和 mTLS 连接。备用实例初次启动时，其 RPC 返回 503。用主实例的状态和 Bootstrap 校验备用实例持久化的提交及游标，随后恢复备用实例的 RPC，用同一状态目录重启并核对原游标和下一笔提交。暂停旧主前，让主实例在备用进程停止期间额外提交一笔。新主须从原镜像核对该后续提交，取得更高的写入代际。旧主恢复后仍须拒绝状态和检查点读取。用例最后以全新状态目录启动第三个实例，核对 Kafka 全窗回退及新提交。
 
 ```sh
 XONE_PARSER_STANDBY_PROCESS_TEST=1 \

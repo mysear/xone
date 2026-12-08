@@ -1,3 +1,5 @@
+use crate::service::standby::{read_warm_anchor, Takeover};
+use serde_json::json;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -5,7 +7,10 @@ use std::{
 use xone_config::{Chain, ConfigSnapshot};
 use xone_control::{Lease, Postgres};
 use xone_domain::{err, Result, Snapshot, SnapshotRef};
-use xone_kafka_transport::{encode_unit, Cursor, KafkaProducer, Unit};
+use xone_kafka_transport::{
+    encode_unit, owner_replay_from_anchor, owner_replay_tail_with_connection, Cursor,
+    KafkaProducer, Unit,
+};
 pub struct Writer {
     pub lease: Lease,
     producer: Option<KafkaProducer>,
@@ -13,14 +18,39 @@ pub struct Writer {
     takeover: bool,
     renewed: Instant,
 }
+
+fn warm_floor_is_current(
+    lease: &Lease,
+    previous: Option<&SnapshotRef>,
+    floor: &SnapshotRef,
+) -> bool {
+    if floor.block.chain_key != lease.chain
+        || floor.owner_service != lease.owner_service
+        || floor.owner_assignment_version != lease.assignment
+        || floor.writer_epoch >= lease.writer_epoch
+        || floor.online_generation < lease.generation
+        || floor.canonical_epoch < lease.canonical_epoch
+        || floor.journal_seq < lease.journal_seq
+    {
+        return false;
+    }
+    previous
+        .filter(|reference| reference.journal_seq != 0)
+        .is_none_or(|previous| {
+            floor.writer_epoch >= previous.writer_epoch
+                && floor.online_generation >= previous.online_generation
+                && floor.canonical_epoch >= previous.canonical_epoch
+                && (floor.journal_seq > previous.journal_seq || floor == previous)
+        })
+}
 impl Writer {
-    pub async fn open(
+    pub(crate) async fn open(
         pg: &Postgres,
         cfg: &Arc<ConfigSnapshot>,
         chain: &Chain,
         previous: Option<SnapshotRef>,
         pending: Option<Unit>,
-        standby: Option<&tokio::sync::watch::Sender<()>>,
+        standby: Option<Takeover<'_>>,
     ) -> Result<(Self, Option<Cursor>)> {
         let budget = Duration::from_millis(cfg.config.control.renewal_ms);
         let projection = tokio::time::timeout(
@@ -37,8 +67,8 @@ impl Writer {
         .map_err(|_| err("CONTROL_DEADLINE"))
         .and_then(|result| result);
         if projection.is_err() {
-            if let Some(standby) = standby {
-                standby.send_replace(());
+            if let Some(standby) = &standby {
+                standby.authority_change.send_replace(());
             }
         }
         projection?;
@@ -56,10 +86,10 @@ impl Writer {
         .await
         .map_err(|_| err("CONTROL_DEADLINE"))
         .and_then(|result| result);
-        if let (Ok(_), Some(standby)) = (&lease, standby) {
+        if let (Ok(_), Some(standby)) = (&lease, &standby) {
             // This instance now holds the lease. Invalidate observations that
             // the read-only mirror started before the acquire completed.
-            standby.send_replace(());
+            standby.authority_change.send_replace(());
         }
         let lease = lease?;
         // The acquired lease is not yet installed in Parser.writers. Every
@@ -70,6 +100,9 @@ impl Writer {
             let config = cfg.clone();
             let ch = chain.clone();
             let prepared_sequence = pending.as_ref().map(|p| p.snapshot.reference.journal_seq);
+            let mirror_store = standby.as_ref().filter(|_| pending.is_none()).map(|standby| Arc::clone(standby.store));
+            let replay_lease = lease.clone();
+            let replay_previous = previous.clone();
             let opened = tokio::task::spawn_blocking(move || {
                 let k = &config.config.journal.kafka;
                 let connection = k.connection(&config.root)?;
@@ -86,20 +119,44 @@ impl Writer {
                     config.config.journal.max_payload_bytes,
                     timeout,
                 )?;
-                let (latest, matched) = xone_kafka_transport::tail_with_connection(
+                let max_bytes = config.config.journal.max_payload_bytes;
+                let warm = mirror_store.and_then(|store| {
+                    // The optimisation gets one shared deadline. The fallback
+                    // retains its original independent full-tail budget.
+                    let deadline = Instant::now() + (timeout / 4).min(Duration::from_secs(2));
+                    let anchor = read_warm_anchor(&store, &ch, topic, max_bytes, config.config.startup.max_baseline_age_ms).ok().flatten()?;
+                    if anchor.unit.snapshot.reference.writer_epoch >= replay_lease.writer_epoch {
+                        return None;
+                    }
+                    let latest = owner_replay_from_anchor(&connection, topic, &anchor, max_bytes, k.max_tail_records, deadline).ok()?;
+                    if !warm_floor_is_current(&replay_lease, replay_previous.as_ref(), &latest.unit.snapshot.reference) {
+                        return None;
+                    }
+                    let begin = anchor.position.as_ref()?.begin_offset;
+                    Some((latest, (anchor.cursor.offset, begin)))
+                });
+                if let Some((latest, offsets)) = warm {
+                    return Ok((producer, Some(latest), None, Some(offsets)));
+                }
+                let (latest, matched) = owner_replay_tail_with_connection(
                     &connection,
                     topic,
-                    config.config.journal.max_payload_bytes,
+                    max_bytes,
                     k.max_tail_records,
                     timeout,
                     prepared_sequence,
                 )?;
-                Ok::<_, xone_domain::Error>((producer, latest, matched))
+                Ok::<_, xone_domain::Error>((producer, latest, matched, None))
             })
             .await
             .map_err(|_| err("KAFKA_INIT_TASK"))?;
-            let (producer, latest, matched) = opened?;
+            let (producer, latest, matched, warm) = opened?;
+            let latest_progress = latest.as_ref().map(|row| (row.unit.snapshot.reference.journal_seq, row.cursor.offset));
+            let latest = latest.map(|row| row.unit);
             let (floor, pending) = tokio::time::timeout(budget, async {
+                if warm.is_some() {
+                    pg.check(&lease, 0).await?;
+                }
                 if let Some(reference) = previous.as_ref().filter(|r| r.journal_seq != 0) {
                     pg.check_journal_assignment(&lease, reference).await?;
                 }
@@ -182,6 +239,18 @@ impl Writer {
             };
             if let Some(intent) = retry {
                 recovery = Some(writer.publish(pg, cfg, intent).await?);
+            }
+            if let (Some(standby), Some((journal_seq, offset))) = (standby, latest_progress) {
+                if let Some((anchor_offset, scan_start)) = warm {
+                    standby.logger.event("info", "standby_takeover_anchor_verified", json!({
+                        "chain_key": chain.key, "anchor_offset": anchor_offset, "journal_seq": journal_seq,
+                        "offset": offset, "scan_start": scan_start,
+                    }));
+                } else {
+                    standby.logger.event("info", "standby_takeover_full_tail", json!({
+                        "chain_key": chain.key, "journal_seq": journal_seq, "offset": offset,
+                    }));
+                }
             }
             Ok((writer, recovery))
         }
@@ -329,4 +398,41 @@ impl Writer {
         )
         .await;
     }
+}
+
+#[test]
+fn warm_floor_requires_current_assignment_and_all_authoritative_watermarks() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let previous = snapshot.reference;
+    let lease = Lease {
+        chain: previous.block.chain_key.clone(),
+        owner_service: previous.owner_service.clone(),
+        assignment: previous.owner_assignment_version,
+        holder: "new-holder".to_owned(),
+        writer_epoch: previous.writer_epoch + 1,
+        expires_ms: 0,
+        generation: previous.online_generation,
+        canonical_epoch: previous.canonical_epoch,
+        journal_seq: previous.journal_seq,
+    };
+    assert!(warm_floor_is_current(&lease, Some(&previous), &previous));
+    let mut changed = previous.clone();
+    changed.block.hash = "different-block".to_owned();
+    assert!(!warm_floor_is_current(&lease, Some(&previous), &changed));
+    let mut changed = previous.clone();
+    changed.owner_assignment_version += 1;
+    assert!(!warm_floor_is_current(&lease, None, &changed));
+    let mut changed = previous.clone();
+    changed.online_generation -= 1;
+    assert!(!warm_floor_is_current(&lease, None, &changed));
+    let mut changed = previous.clone();
+    changed.canonical_epoch -= 1;
+    assert!(!warm_floor_is_current(&lease, None, &changed));
+    let mut changed = previous.clone();
+    changed.writer_epoch = lease.writer_epoch;
+    assert!(!warm_floor_is_current(&lease, None, &changed));
+    let mut changed = previous;
+    changed.journal_seq -= 1;
+    assert!(!warm_floor_is_current(&lease, None, &changed));
 }

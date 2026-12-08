@@ -1,11 +1,11 @@
-use super::{Arc, Chain, ConfigSnapshot, Duration, Logger, Mutex, Parser, Store};
+use super::{now_ms, Arc, Chain, ConfigSnapshot, Duration, Logger, Mutex, Parser, Store};
 use prost::Message;
 use serde_json::json;
 use tokio::sync::watch;
 use xone_domain::{err, Result};
 use xone_kafka_transport::{
     decode_unit, encode_unit, standby_checkpoint_with_connection, validate_standby_transition,
-    Cursor, Reader, TailMatch, Unit,
+    Cursor, Reader, TailMatch, Unit, UnitPosition,
 };
 
 const KEY: &[u8] = b"standby:checkpoint:v1";
@@ -25,6 +25,22 @@ struct Checkpoint {
     next_offset: i64,
     #[prost(bytes, tag = "4")]
     unit: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    position: Option<StoredPosition>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StoredPosition {
+    #[prost(int64, tag = "1")]
+    begin_offset: i64,
+    #[prost(string, tag = "2")]
+    payload_sha256: String,
+}
+
+pub(crate) struct Takeover<'a> {
+    pub authority_change: &'a watch::Sender<()>,
+    pub store: &'a Arc<Mutex<Store>>,
+    pub logger: &'a Logger,
 }
 
 #[derive(Default)]
@@ -34,6 +50,14 @@ struct Mirror {
 }
 
 impl Parser {
+    pub(super) fn standby_takeover(&self, chain: &str) -> Option<Takeover<'_>> {
+        Some(Takeover {
+            authority_change: self.standby.get(chain)?,
+            store: self.stores.get(chain)?,
+            logger: &self.logger,
+        })
+    }
+
     pub(super) async fn standby_permitted(&self, chain: &Chain) -> bool {
         if !self.standby.contains_key(&chain.key) || *self.stream_stop.borrow() {
             return false;
@@ -169,7 +193,12 @@ impl Mirror {
                     let saved = saved
                         .as_ref()
                         .expect("exact read requires a saved checkpoint");
-                    if encode_unit(&checkpoint.unit)? != encode_unit(&saved.unit)? {
+                    if encode_unit(&checkpoint.unit)? != encode_unit(&saved.unit)?
+                        || saved
+                            .position
+                            .as_ref()
+                            .is_some_and(|position| checkpoint.position.as_ref() != Some(position))
+                    {
                         return Err(err("STANDBY_CHECKPOINT_CONFLICT"));
                     }
                     Some(checkpoint)
@@ -251,6 +280,7 @@ impl Mirror {
                 let checkpoint = TailMatch {
                     unit,
                     cursor: reader.cursor(),
+                    position: reader.unit_position().cloned(),
                 };
                 validate_checkpoint(&checkpoint, chain)?;
                 let anchor = self.anchor.as_ref().expect("reader requires a checkpoint");
@@ -316,6 +346,10 @@ fn encode_checkpoint(checkpoint: &TailMatch, max_bytes: usize) -> Result<Vec<u8>
         topic: checkpoint.cursor.topic.clone(),
         next_offset: checkpoint.cursor.offset,
         unit,
+        position: checkpoint.position.as_ref().map(|position| StoredPosition {
+            begin_offset: position.begin_offset,
+            payload_sha256: position.payload_sha256.clone(),
+        }),
     }
     .encode_to_vec())
 }
@@ -331,6 +365,17 @@ fn decode_checkpoint(raw: &[u8], topic: &str, max_bytes: usize) -> Result<TailMa
     if record.unit.len() > max_bytes {
         return Err(err("STANDBY_CHECKPOINT_LIMIT"));
     }
+    if record.position.as_ref().is_some_and(|position| {
+        position.begin_offset < 0
+            || position.begin_offset >= record.next_offset
+            || position.payload_sha256.len() != 64
+            || !position
+                .payload_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return Err(err("STANDBY_CHECKPOINT_POSITION"));
+    }
     Ok(TailMatch {
         unit: decode_unit(&record.unit)?,
         cursor: Cursor {
@@ -338,7 +383,50 @@ fn decode_checkpoint(raw: &[u8], topic: &str, max_bytes: usize) -> Result<TailMa
             partition: 0,
             offset: record.next_offset,
         },
+        position: record.position.map(|position| UnitPosition {
+            begin_offset: position.begin_offset,
+            payload_sha256: position.payload_sha256,
+        }),
     })
+}
+
+pub(crate) fn read_warm_anchor(
+    store: &Mutex<Store>,
+    chain: &Chain,
+    topic: &str,
+    max_bytes: usize,
+    max_age_ms: u64,
+) -> Result<Option<TailMatch>> {
+    let raw = {
+        let store = store
+            .try_lock()
+            .map_err(|_| err("STANDBY_STORAGE_UNAVAILABLE"))?;
+        local_bytes(&store)?
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let checkpoint = decode_checkpoint(&raw, topic, max_bytes)?;
+    validate_checkpoint(&checkpoint, chain)?;
+    let now = now_ms();
+    let timestamp = checkpoint.unit.snapshot.reference.block.timestamp_ms;
+    if checkpoint.position.is_none()
+        || timestamp > now.saturating_add(30_000)
+        || now.saturating_sub(timestamp) > max_age_ms
+    {
+        return Ok(None);
+    }
+    Ok(Some(checkpoint))
+}
+
+fn local_bytes(store: &Store) -> Result<Option<Vec<u8>>> {
+    if store.uncertain {
+        return Err(err("STANDBY_STORAGE_UNAVAILABLE"));
+    }
+    store
+        .db
+        .get(KEY)
+        .map_err(|_| err("STANDBY_CHECKPOINT_READ"))
 }
 
 fn read_local(
@@ -351,13 +439,7 @@ fn read_local(
         let store = store
             .lock()
             .map_err(|_| err("STANDBY_STORAGE_UNAVAILABLE"))?;
-        if store.uncertain {
-            return Err(err("STANDBY_STORAGE_UNAVAILABLE"));
-        }
-        store
-            .db
-            .get(KEY)
-            .map_err(|_| err("STANDBY_CHECKPOINT_READ"))?
+        local_bytes(&store)?
     };
     raw.map(|raw| {
         let checkpoint = decode_checkpoint(&raw, topic, max_bytes)?;
@@ -417,6 +499,7 @@ mod tests {
                 partition: 0,
                 offset: 20,
             },
+            position: None,
         }
     }
 
@@ -462,5 +545,29 @@ mod tests {
         );
         next.unit.snapshot.reference.online_generation += 1;
         check_reanchor(&saved, &next).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_codec_preserves_exact_begin_and_reads_legacy_records() {
+        let mut checkpoint = example("BLOCK_COMMIT");
+        let max_bytes = 1 << 20;
+        let old = encode_checkpoint(&checkpoint, max_bytes).unwrap();
+        assert!(decode_checkpoint(&old, &checkpoint.cursor.topic, max_bytes)
+            .unwrap()
+            .position
+            .is_none());
+
+        checkpoint.position = Some(UnitPosition {
+            begin_offset: 0,
+            payload_sha256: "f".repeat(64),
+        });
+        let positional = encode_checkpoint(&checkpoint, max_bytes).unwrap();
+        let restored = decode_checkpoint(&positional, &checkpoint.cursor.topic, max_bytes).unwrap();
+        assert_eq!(restored.position, checkpoint.position);
+        assert_eq!(restored.cursor, checkpoint.cursor);
+
+        checkpoint.position.as_mut().unwrap().begin_offset = checkpoint.cursor.offset;
+        let invalid = encode_checkpoint(&checkpoint, max_bytes).unwrap();
+        assert!(decode_checkpoint(&invalid, &checkpoint.cursor.topic, max_bytes).is_err());
     }
 }

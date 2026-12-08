@@ -384,6 +384,7 @@ pub struct Reader {
     startup_high: i64,
     max_tail: i64,
     fence: ReaderFence,
+    position: Option<UnitPosition>,
 }
 
 enum ReaderFence {
@@ -560,6 +561,7 @@ impl Reader {
             startup_high: high,
             max_tail: max_tail as i64,
             fence,
+            position: None,
         })
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<Unit>> {
@@ -580,6 +582,9 @@ impl Reader {
         }
         let payload = message.payload().ok_or_else(|| err("KAFKA_EMPTY_RECORD"))?;
         let frame = decode_frame(payload)?;
+        if frame.kind == "BEGIN" {
+            self.position = Some(UnitPosition::from_begin(message.offset(), &frame));
+        }
         self.next_offset = message
             .offset()
             .checked_add(1)
@@ -602,6 +607,12 @@ impl Reader {
             partition: 0,
             offset: self.next_offset,
         }
+    }
+    /// Position of a unit just returned by `poll`.
+    pub fn unit_position(&self) -> Option<&UnitPosition> {
+        self.position
+            .as_ref()
+            .filter(|_| !self.assembler.in_progress())
     }
     pub fn at_committed_boundary(&self) -> bool {
         !self.assembler.in_progress()
@@ -665,21 +676,38 @@ pub fn tail(
     max_records: usize,
     timeout: Duration,
 ) -> Result<(Option<Unit>, Cursor)> {
-    read_tail(
+    let (unit, cursor, _) = read_tail(
         &BrokerConnection::plaintext(brokers),
         topic,
         max_bytes,
         max_records,
         timeout,
-        None,
+        TailBounds::Full,
         TailPolicy::Owner,
-        |_, _| Ok(()),
-    )
+        |_, _, _| Ok(()),
+    )?;
+    Ok((unit, cursor))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitPosition {
+    pub begin_offset: i64,
+    pub payload_sha256: String,
+}
+
+impl UnitPosition {
+    fn from_begin(begin_offset: i64, frame: &Frame) -> Self {
+        Self {
+            begin_offset,
+            payload_sha256: frame.payload_sha256.clone(),
+        }
+    }
 }
 
 pub struct TailMatch {
     pub unit: Unit,
     pub cursor: Cursor,
+    pub position: Option<UnitPosition>,
 }
 
 /// Read the bounded committed tail using the standby's read-only consumer
@@ -698,20 +726,24 @@ pub fn standby_checkpoint_with_connection(
     {
         return Err(err("JOURNAL_CURSOR_INVALID"));
     }
-    let (unit, cursor) = read_tail(
+    let (unit, cursor, position) = read_tail(
         connection,
         topic,
         max_bytes,
         max_records,
         timeout,
-        exact.map(|cursor| cursor.offset),
+        exact.map_or(TailBounds::Full, |cursor| TailBounds::Exact(cursor.offset)),
         TailPolicy::Standby(group),
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
     )?;
     if exact.is_some_and(|expected| *expected != cursor) {
         return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
     }
-    Ok(unit.map(|unit| TailMatch { unit, cursor }))
+    Ok(unit.map(|unit| TailMatch {
+        unit,
+        cursor,
+        position,
+    }))
 }
 
 pub fn validate_standby_transition(previous: &Unit, next: &Unit) -> Result<()> {
@@ -746,26 +778,80 @@ pub fn tail_with_connection(
     timeout: Duration,
     sequence: Option<u64>,
 ) -> Result<(Option<Unit>, Option<TailMatch>)> {
-    let mut matched: Option<TailMatch> = None;
-    let (latest, _) = read_tail(
+    let (latest, matched) = owner_replay_tail_with_connection(
         connection,
         topic,
         max_bytes,
         max_records,
         timeout,
-        None,
+        sequence,
+    )?;
+    Ok((latest.map(|row| row.unit), matched))
+}
+
+pub fn owner_replay_tail_with_connection(
+    connection: &BrokerConnection,
+    topic: &str,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    sequence: Option<u64>,
+) -> Result<(Option<TailMatch>, Option<TailMatch>)> {
+    let mut matched: Option<TailMatch> = None;
+    let (latest, cursor, position) = read_tail(
+        connection,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        TailBounds::Full,
         TailPolicy::Owner,
-        |unit, cursor| {
+        |unit, cursor, position| {
             if Some(unit.snapshot.reference.journal_seq) == sequence {
                 matched = Some(TailMatch {
                     unit: unit.clone(),
                     cursor: cursor.clone(),
+                    position: Some(position.clone()),
                 });
             }
             Ok(())
         },
     )?;
-    Ok((latest, matched))
+    Ok((
+        latest.map(|unit| TailMatch {
+            unit,
+            cursor,
+            position,
+        }),
+        matched,
+    ))
+}
+
+/// Verify a standby's exact first transaction, then replay through the
+/// post-fence watermark with the standard owner transition rules.
+pub fn owner_replay_from_anchor(
+    connection: &BrokerConnection,
+    topic: &str,
+    anchor: &TailMatch,
+    max_bytes: usize,
+    max_records: usize,
+    deadline: std::time::Instant,
+) -> Result<TailMatch> {
+    let (latest, cursor, position) = read_tail(
+        connection,
+        topic,
+        max_bytes,
+        max_records,
+        Duration::ZERO,
+        TailBounds::Warm { anchor, deadline },
+        TailPolicy::Owner,
+        |_, _, _| Ok(()),
+    )?;
+    Ok(TailMatch {
+        unit: latest.ok_or_else(|| err("KAFKA_WARM_ANCHOR_MISSING"))?,
+        cursor,
+        position,
+    })
 }
 
 /// Read the complete, retained transaction unit ending at an application cursor.
@@ -832,20 +918,110 @@ fn checkpoint_at_with_policy(
     if cursor.partition != 0 || cursor.offset < 1 {
         return Err(err("JOURNAL_CURSOR_INVALID"));
     }
-    let (unit, actual) = read_tail(
+    let (unit, actual, _) = read_tail(
         connection,
         &cursor.topic,
         max_bytes,
         max_records,
         timeout,
-        Some(cursor.offset),
+        TailBounds::Exact(cursor.offset),
         policy,
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
     )?;
     if actual != *cursor {
         return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
     }
     unit.ok_or_else(|| err("KAFKA_TAIL_BASELINE_NOT_FOUND"))
+}
+
+enum TailBounds<'a> {
+    Full,
+    Exact(i64),
+    Warm {
+        anchor: &'a TailMatch,
+        deadline: std::time::Instant,
+    },
+}
+
+fn tail_remaining(deadline: Option<std::time::Instant>, timeout: Duration) -> Result<Duration> {
+    let remaining = deadline.map_or(timeout, |end| {
+        end.saturating_duration_since(std::time::Instant::now())
+    });
+    if remaining.is_zero() {
+        return Err(err("KAFKA_TAIL_DEADLINE"));
+    }
+    Ok(remaining)
+}
+
+fn warm_start(anchor: &TailMatch, topic: &str, full_start: i64, high: i64) -> Result<i64> {
+    let position = anchor
+        .position
+        .as_ref()
+        .ok_or_else(|| err("KAFKA_WARM_ANCHOR_MISSING"))?;
+    if anchor.cursor.topic != topic
+        || anchor.cursor.partition != 0
+        || position.begin_offset <= full_start
+        || position.begin_offset >= anchor.cursor.offset
+        || anchor.cursor.offset > high
+    {
+        return Err(err("KAFKA_WARM_ANCHOR_RANGE"));
+    }
+    Ok(position.begin_offset)
+}
+
+fn check_warm_unit(
+    anchor: &TailMatch,
+    actual: &Unit,
+    cursor: &Cursor,
+    position: &UnitPosition,
+) -> Result<()> {
+    if anchor.cursor != *cursor
+        || anchor.position.as_ref() != Some(position)
+        || encode_unit(&anchor.unit)? != encode_unit(actual)?
+    {
+        return Err(err("KAFKA_WARM_ANCHOR_CONFLICT"));
+    }
+    Ok(())
+}
+
+#[test]
+fn warm_tail_requires_a_shorter_scan_and_exact_physical_unit() {
+    let mut anchor = TailMatch {
+        unit: Unit {
+            snapshot: serde_json::from_str(include_str!(
+                "../../../test/fixtures/evm/baseline.json"
+            ))
+            .unwrap(),
+            normalized_facts: None,
+            kind: "ONLINE_BASELINE_COMMIT".to_owned(),
+        },
+        cursor: Cursor {
+            topic: "journal".to_owned(),
+            partition: 0,
+            offset: 23,
+        },
+        position: Some(UnitPosition {
+            begin_offset: 20,
+            payload_sha256: "a".repeat(64),
+        }),
+    };
+    assert_eq!(warm_start(&anchor, "journal", 2, 25).unwrap(), 20);
+    assert!(warm_start(&anchor, "journal", 20, 25).is_err());
+    assert!(warm_start(&anchor, "journal", 2, 22).is_err());
+    assert!(warm_start(&anchor, "new-topic", 2, 25).is_err());
+    let position = anchor.position.clone().unwrap();
+    check_warm_unit(&anchor, &anchor.unit, &anchor.cursor, &position).unwrap();
+    let mut cursor = anchor.cursor.clone();
+    cursor.offset += 1;
+    assert!(check_warm_unit(&anchor, &anchor.unit, &cursor, &position).is_err());
+    let mut different_hash = position.clone();
+    different_hash.payload_sha256 = "b".repeat(64);
+    assert!(check_warm_unit(&anchor, &anchor.unit, &anchor.cursor, &different_hash).is_err());
+    let mut different_unit = anchor.unit.clone();
+    different_unit.kind = "ONLINE_SCOPE_REVOKED".to_owned();
+    assert!(check_warm_unit(&anchor, &different_unit, &anchor.cursor, &position).is_err());
+    anchor.position = None;
+    assert!(warm_start(&anchor, "journal", 2, 25).is_err());
 }
 
 fn read_tail(
@@ -854,10 +1030,15 @@ fn read_tail(
     max_bytes: usize,
     max_records: usize,
     timeout: Duration,
-    checkpoint_offset: Option<i64>,
+    bounds: TailBounds<'_>,
     policy: TailPolicy<'_>,
-    mut observe: impl FnMut(&Unit, &Cursor) -> Result<()>,
-) -> Result<(Option<Unit>, Cursor)> {
+    mut observe: impl FnMut(&Unit, &Cursor, &UnitPosition) -> Result<()>,
+) -> Result<(Option<Unit>, Cursor, Option<UnitPosition>)> {
+    let (checkpoint_offset, warm, deadline) = match bounds {
+        TailBounds::Full => (None, None, None),
+        TailBounds::Exact(offset) => (Some(offset), None, None),
+        TailBounds::Warm { anchor, deadline } => (None, Some(anchor), Some(deadline)),
+    };
     let group = match policy {
         TailPolicy::Owner => "xone-owner-bootstrap-tail",
         TailPolicy::Consumer => "quote.peer-checkpoint",
@@ -874,11 +1055,14 @@ fn read_tail(
         .set("allow.auto.create.topics", "false")
         .create()
         .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
-    validate_topic(consumer.client(), topic, timeout)?;
+    validate_topic(consumer.client(), topic, tail_remaining(deadline, timeout)?)?;
     let (low, high) = consumer
-        .fetch_watermarks(topic, 0, Timeout::After(timeout))
+        .fetch_watermarks(topic, 0, Timeout::After(tail_remaining(deadline, timeout)?))
         .map_err(|_| err("KAFKA_WATERMARKS"))?;
-    let start = low.max(high - max_records as i64);
+    let full_start = low.max(high - max_records as i64);
+    let start = warm.map_or(Ok(full_start), |anchor| {
+        warm_start(anchor, topic, full_start, high)
+    })?;
     let end = checkpoint_offset.unwrap_or(high);
     if checkpoint_offset.is_some() && (end <= start || end > high) {
         return Err(err("KAFKA_REANCHOR_REQUIRED"));
@@ -887,9 +1071,11 @@ fn read_tail(
     list.add_partition_offset(topic, 0, Offset::Offset(start))
         .map_err(|_| err("JOURNAL_CURSOR_INVALID"))?;
     consumer.assign(&list).map_err(|_| err("KAFKA_ASSIGN"))?;
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = deadline.unwrap_or_else(|| std::time::Instant::now() + timeout);
     let mut assembler = Assembler::new(max_bytes);
     let mut latest = None;
+    let mut latest_position = None;
+    let mut begin_position = None;
     let mut saw_committed_record = false;
     let mut cursor = Cursor {
         topic: topic.into(),
@@ -897,13 +1083,11 @@ fn read_tail(
         offset: high,
     };
     if low == high {
-        return Ok((None, cursor));
+        return Ok((None, cursor, None));
     }
     loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(err("KAFKA_TAIL_DEADLINE"));
-        }
-        match consumer.poll(Duration::from_millis(100)) {
+        let wait = tail_remaining(Some(deadline), timeout)?.min(Duration::from_millis(100));
+        match consumer.poll(wait) {
             None => {}
             Some(Err(KafkaError::PartitionEOF(_))) => {
                 let position = consumer.position().map_err(|_| err("KAFKA_POSITION"))?;
@@ -925,15 +1109,51 @@ fn read_tail(
                 }
                 saw_committed_record = true;
                 let f = decode_frame(m.payload().ok_or_else(|| err("KAFKA_EMPTY_RECORD"))?)?;
+                if let Some(anchor) = warm.filter(|_| latest.is_none() && !assembler.in_progress())
+                {
+                    let r = &anchor.unit.snapshot.reference;
+                    let id = format!(
+                        "{}/{}/{}/{}",
+                        r.block.chain_key,
+                        r.owner_assignment_version,
+                        r.writer_epoch,
+                        r.journal_seq
+                    );
+                    if m.offset() != start
+                        || f.kind != "BEGIN"
+                        || f.unit_id != id
+                        || f.reference != *r
+                        || f.payload_sha256
+                            != anchor
+                                .position
+                                .as_ref()
+                                .expect("checked position")
+                                .payload_sha256
+                    {
+                        return Err(err("KAFKA_WARM_ANCHOR_CONFLICT"));
+                    }
+                }
                 if !assembler.in_progress() && f.kind != "BEGIN" && latest.is_none() && start != 0 {
                     continue;
                 }
+                if f.kind == "BEGIN" {
+                    begin_position = Some(UnitPosition::from_begin(m.offset(), &f));
+                }
                 if let Some(u) = assembler.push(f)? {
+                    let position = begin_position
+                        .take()
+                        .ok_or_else(|| err("JOURNAL_BEGIN_REQUIRED"))?;
+                    cursor.offset = m
+                        .offset()
+                        .checked_add(1)
+                        .ok_or_else(|| err("JOURNAL_CURSOR_OVERFLOW"))?;
                     if let Some(previous) = &latest {
                         validate_tail_transition(previous, &u, policy)?;
+                    } else if let Some(anchor) = warm {
+                        check_warm_unit(anchor, &u, &cursor, &position)?;
                     }
-                    cursor.offset = m.offset() + 1;
-                    observe(&u, &cursor)?;
+                    observe(&u, &cursor, &position)?;
+                    latest_position = Some(position);
                     latest = Some(u);
                     if checkpoint_offset == Some(cursor.offset) {
                         break;
@@ -950,7 +1170,7 @@ fn read_tail(
     if latest.is_none() && (checkpoint_offset.is_some() || start != 0 || saw_committed_record) {
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
     }
-    Ok((latest, cursor))
+    Ok((latest, cursor, latest_position))
 }
 
 fn validate_owner(old: &SnapshotRef, new: &SnapshotRef) -> Result<()> {

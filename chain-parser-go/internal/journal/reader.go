@@ -59,7 +59,7 @@ func (r *Reader) ObserveTail(ctx context.Context, observe func(*Unit, UnitPositi
 	unit, _, err := r.k.tail(ctx, func(unit *Unit, position UnitPosition) error {
 		latest = position
 		return observe(unit, position)
-	}, &start)
+	}, &start, nil)
 	return unit, latest, start, err
 }
 
@@ -114,7 +114,7 @@ func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply fun
 		if e != nil {
 			return errors.New("ANALYTICS_FETCH")
 		}
-		partition, e := k.fetchPartition(raw, "ANALYTICS_FETCH_RESPONSE")
+		partition, e := k.fetchPartition(raw, "ANALYTICS_FETCH_RESPONSE", false)
 		if e != nil {
 			return e
 		}

@@ -1,5 +1,6 @@
 """Verify durable standby following and lease takeover using normal Parser binaries."""
 from contextlib import ExitStack, contextmanager
+import copy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 from threading import Thread
@@ -18,6 +20,7 @@ TESTS = Path(__file__).resolve().parent
 TOOLS = TESTS.parent
 sys.path[:0] = [str(TOOLS), str(TESTS)]
 from configuration import ROOT
+from infrastructure import port
 from parser_field_sampler import atomic_json
 from r01_public_catalog_solana_process import archived_live_bank_inputs
 from r01_public_catalog_solana_rebuild import VerificationError
@@ -82,6 +85,17 @@ def digest_binary(path):
         return hashlib.file_digest(binary, 'sha256').hexdigest()
 
 
+@contextmanager
+def paused_owner(owner):
+    process = owner['process']
+    receipts = {'paused': signal_receipt(process, signal.SIGSTOP)}
+    try:
+        yield receipts
+    finally:
+        if process.poll() is None:
+            receipts['restored'] = signal_receipt(process, signal.SIGCONT)
+
+
 def recent_status_errors(path, chain_key):
     """Return only deduplicated event names and error codes from this one-chain process."""
     unique = {}
@@ -142,7 +156,7 @@ class ParserStandbyProcessTests(unittest.TestCase):
         self.assertIs(live['body'].get('live'), True, label)
         return dict(live_http=200, status_http=status['http_status'], baseline_http=503, bootstrap_http=503)
 
-    def await_standby_event(self, owner, name, expected):
+    def await_standby_event(self, owner, name, expected, *, anchor_scan=False):
         deadline = time.monotonic() + 20
         seen = []
         with owner['log'].open('rb') as stream:
@@ -164,10 +178,16 @@ class ParserStandbyProcessTests(unittest.TestCase):
                 if fields.get('chain_key') != expected['chain_key']:
                     continue
                 observed = {key: fields.get(key) for key in expected}
-                seen.append({key: observed[key] for key in ('journal_seq', 'writer_epoch', 'offset')
-                             if type(observed[key]) is int})
+                seen.append({key: value for key, value in observed.items()
+                             if key in ('journal_seq', 'writer_epoch', 'offset') and type(value) is int})
                 if observed['journal_seq'] == expected['journal_seq']:
                     self.assertEqual(observed, expected, f'{name} disagreed with the owner checkpoint')
+                    if anchor_scan:
+                        begin = fields.get('scan_start')
+                        self.assertIs(type(begin), int)
+                        self.assertGreater(begin, 0)
+                        self.assertLess(begin, expected['anchor_offset'])
+                        observed['scan_start'] = begin
                     return observed
         self.fail(f'{name} missing {expected}, saw {seen[-5:]}; '
                   f'recent_status_errors={recent_status_errors(owner["log"], expected["chain_key"])}')
@@ -181,7 +201,7 @@ class ParserStandbyProcessTests(unittest.TestCase):
                       'canonical_epoch'):
             self.assertEqual(new[field], previous[field], field)
 
-    def follow_step(self, primary, standby, topic, advance, previous, kind):
+    def commit_step(self, primary, topic, advance, previous, kind):
         expected_block = advance()
         reference = self.await_ready_ref(primary, expected_block, 'primary next block')
         self.assert_same_scope(reference, previous['reference'])
@@ -195,9 +215,76 @@ class ParserStandbyProcessTests(unittest.TestCase):
         self.assertGreater(offset, previous['offset'])
         expected = dict(chain_key=expected_block['chain_key'], journal_seq=reference['journal_seq'],
                         writer_epoch=reference['writer_epoch'], offset=offset, kind=kind)
-        observed = self.await_standby_event(standby, 'standby_checkpoint_applied', expected)
+        return dict(reference=reference, offset=offset, unit=expected)
+
+    def follow_step(self, primary, standby, topic, advance, previous, kind):
+        point = self.commit_step(primary, topic, advance, previous, kind)
+        observed = self.await_standby_event(standby, 'standby_checkpoint_applied', point['unit'])
         fenced = self.assert_fenced(standby, 'standby after applying owner commit')
-        return dict(reference=reference, offset=offset, applied=observed, standby_fence=fenced)
+        return dict(reference=point['reference'], offset=point['offset'], applied=observed, standby_fence=fenced)
+
+    def await_lease_expiry(self, infra, config, reference):
+        chain_key = reference['block']['chain_key']
+        holder = config['control']['instance_id']
+        epoch = reference['writer_epoch']
+        statement = ("SELECT expires_at <= clock_timestamp() FROM xone.chain_lease "
+                     "WHERE chain_key = :'chain' AND holder = :'holder' AND writer_epoch = :'epoch'::bigint;\n")
+        command = ['docker', 'exec', '-i', infra.pg, 'psql', '-XAt', '-U', 'postgres', '--set=ON_ERROR_STOP=1',
+                   '--set=chain=' + chain_key, '--set=holder=' + holder, f'--set=epoch={epoch}']
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            observed = subprocess.run(command, input=statement, text=True, capture_output=True, timeout=4)
+            self.assertEqual(observed.returncode, 0, 'isolated PostgreSQL lease observation failed')
+            value = observed.stdout.strip()
+            self.assertIn(value, ('f', 't'), 'expected the exact previous holder and epoch')
+            if value == 't':
+                return dict(chain_key=chain_key, writer_epoch=epoch, expired=True)
+            time.sleep(0.25)
+        self.fail(f'{chain_key} writer epoch {epoch} did not expire in controlled PostgreSQL')
+
+    def assert_promoted(self, owner, expected_block, previous, topic):
+        reference = self.await_ready_ref(owner, expected_block, 'standby promoted', timeout=30)
+        self.assert_same_scope(reference, previous['reference'])
+        self.assertGreaterEqual(reference['online_generation'], previous['reference']['online_generation'])
+        self.assertGreater(reference['writer_epoch'], previous['reference']['writer_epoch'])
+        self.assertGreater(reference['journal_seq'], previous['reference']['journal_seq'])
+        offset = self.authority_cursor(owner, topic)
+        self.assertGreater(offset, previous['offset'])
+        return reference, offset
+
+    def assert_recovered_fence(self, owner, label):
+        self.assertIsNone(owner['process'].poll(), f'{label}: old owner must return alive')
+        await_http(owner['process'], lambda: owner_read(owner, owner['status_path']),
+                   lambda response: owner_ready(owner, response) is False,
+                   time.monotonic() + 10, label)
+        return self.assert_fenced(owner, label)
+
+    def cold_fallback(self, family, binary, infra, root, stack, standby, config, previous, topic, advance, client):
+        cold_config = copy.deepcopy(config)
+        cold_state = root / 'cold-state'
+        self.assertFalse(cold_state.exists())
+        cold_config['state']['path'] = str(cold_state)
+        cold_config['api']['listen'] = f'127.0.0.1:{port()}'
+        cold_config['control']['instance_id'] = f'standby-{family}-cold'
+        cold_config['journal']['kafka']['replica_id'] = f'standby-{family}-cold'
+
+        def start_cold():
+            lease = self.await_lease_expiry(infra, config, previous['reference'])
+            expected_block = advance()
+            cold = self.start_observed(stack, binary, root / 'cold-owner', cold_config, True, client)
+            promoted, offset = self.assert_promoted(cold, expected_block, previous, topic)
+            tail = self.await_standby_event(cold, 'standby_takeover_full_tail', dict(
+                chain_key=previous['reference']['block']['chain_key'], journal_seq=previous['reference']['journal_seq'],
+                offset=previous['offset'],
+            ))
+            return dict(empty_local_state=True, prior_lease=lease, recovered_tail=tail, promoted=promoted, offset=offset)
+
+        # Preserve the exact committed tail while the lease expires. Shutdown
+        # may append a scope revocation before the lease is released.
+        with paused_owner(standby) as receipts:
+            result = start_cold()
+        result['previous_owner_fence'] = self.assert_recovered_fence(standby, 'resumed owner after cold fallback')
+        return dict(**result, **receipts)
 
     def run_family(self, family, binary, infra, root):
         original_binary = digest_binary(binary)
@@ -228,36 +315,35 @@ class ParserStandbyProcessTests(unittest.TestCase):
             self.assertEqual(self.await_ready_ref(primary, second['reference']['block'], 'primary during standby restart'),
                              second['reference'])
             third = self.follow_step(primary, restarted, topic, advance, second, kind)
+            stop(restarted['process'])
+            # The standby cannot mirror this additional complete Unit while its process is stopped.
+            suffix = self.commit_step(primary, topic, advance, third, kind)
 
-            try:
-                paused = signal_receipt(primary['process'], signal.SIGSTOP)
+            with paused_owner(primary) as receipts:
+                lease = self.await_lease_expiry(infra, configs['primary'], suffix['reference'])
                 expected_block = advance()
-                promoted = self.await_ready_ref(restarted, expected_block, 'standby promoted', timeout=30)
-                self.assert_same_scope(promoted, third['reference'])
-                self.assertGreaterEqual(promoted['online_generation'], third['reference']['online_generation'])
-                self.assertGreater(promoted['writer_epoch'], third['reference']['writer_epoch'])
-                self.assertGreater(promoted['journal_seq'], third['reference']['journal_seq'])
-                promoted_offset = self.authority_cursor(restarted, topic)
-                self.assertGreater(promoted_offset, third['offset'])
+                promoted_owner = self.start_observed(stack, binary, root / 'standby-promoted', configs['standby'], True, client)
+                promoted, promoted_offset = self.assert_promoted(promoted_owner, expected_block, suffix, topic)
+                anchor = self.await_standby_event(promoted_owner, 'standby_takeover_anchor_verified', dict(
+                    chain_key=chain_key, anchor_offset=third['offset'], journal_seq=suffix['reference']['journal_seq'],
+                    offset=suffix['offset'],
+                ), anchor_scan=True)
                 promotion_observed_ns = time.monotonic_ns()
-            finally:
-                if primary['process'].poll() is None:
-                    restored = signal_receipt(primary['process'], signal.SIGCONT)
-            self.assertIsNone(primary['process'].poll(), 'old owner must return alive')
-            await_http(primary['process'], lambda: owner_read(primary, primary['status_path']),
-                       lambda response: owner_ready(primary, response) is False,
-                       time.monotonic() + 10, 'recovered old owner loses readiness')
-            restored_fence = self.assert_fenced(primary, 'resumed old owner')
-            self.assertEqual(self.await_ready_ref(restarted, expected_block, 'new owner remains authoritative'), promoted)
-            self.assertEqual(self.authority_cursor(restarted, topic), promoted_offset)
+            restored_fence = self.assert_recovered_fence(primary, 'resumed old owner')
+            self.assertEqual(self.await_ready_ref(promoted_owner, expected_block, 'new owner remains authoritative'), promoted)
+            self.assertEqual(self.authority_cursor(promoted_owner, topic), promoted_offset)
+            stop(primary['process'])
+            cold = self.cold_fallback(family, binary, infra, root, stack, promoted_owner, configs['standby'],
+                                      dict(reference=promoted, offset=promoted_offset), topic, advance, client)
         self.assertEqual(digest_binary(binary), original_binary)
         return dict(chain_key=chain_key, kafka_topic=topic, parser_binary_sha256=original_binary,
                     standby_rpc_unavailable_before_restart=True,
                     initial=initial, followed_before_restart=[first, second],
                     restart=dict(resumed=resumed, standby_fence=restarted_fence), followed_after_restart=third,
-                    takeover=dict(paused=paused, promoted=promoted, offset=promoted_offset,
+                    takeover=dict(prior_lease=lease, committed_suffix=suffix, anchor_verified=anchor,
+                                  promoted=promoted, offset=promoted_offset,
                                   promotion_observed_monotonic_ns=promotion_observed_ns,
-                                  restored=restored, old_owner_fence=restored_fence))
+                                  old_owner_fence=restored_fence, **receipts), cold_fallback=cold)
 
     def test_go_and_rust_standbys_follow_restart_and_promote_over_mtls(self):
         paths = {'go': ('XONE_FIELD_GO_PARSER', 'chain-parser-go/bin/chain-parser-go'),

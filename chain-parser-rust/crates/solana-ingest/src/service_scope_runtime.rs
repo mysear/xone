@@ -617,7 +617,7 @@ impl Parser {
             chain,
             previous,
             pending,
-            self.standby.get(&chain.key),
+            self.standby_takeover(&chain.key),
         )
         .await?;
         *active = self

@@ -84,11 +84,16 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		return nil, e
 	}
 	var latest *journal.Unit
+	var tailCursor journal.Cursor
 	var matched *journal.TailMatch
+	var anchor *standbyTakeoverProof
 	if pending == nil {
-		latest, _, e = producer.Tail(kctx)
+		latest, tailCursor, anchor = session.standbyTail(kctx)
+		if latest == nil {
+			latest, tailCursor, e = producer.Tail(kctx)
+		}
 	} else {
-		latest, _, matched, e = producer.TailWithSequence(kctx, pending.Snapshot.Reference.JournalSeq)
+		latest, tailCursor, matched, e = producer.TailWithSequence(kctx, pending.Snapshot.Reference.JournalSeq)
 	}
 	if e != nil {
 		return nil, e
@@ -132,6 +137,15 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		}
 	}
 	initialized = true
+	if latest != nil {
+		fields := map[string]any{"chain_key": ch.Key, "journal_seq": latest.Snapshot.Reference.JournalSeq, "offset": tailCursor.Offset}
+		if anchor != nil {
+			fields["anchor_offset"], fields["scan_start"] = anchor.anchorOffset, anchor.scanStart
+			s.log.Event("info", "standby_takeover_anchor_verified", fields)
+		} else {
+			s.log.Event("info", "standby_takeover_full_tail", fields)
+		}
+	}
 	return session, nil
 }
 func (w *writerSession) baseline(ctx context.Context, snapshot *domain.Snapshot, fork bool) error {

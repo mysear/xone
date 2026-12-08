@@ -351,6 +351,14 @@ Rust 的已提交状态读取要求本地引用的 `writer_epoch` 与 PostgreSQL
 
 首批严格主网覆盖仍为 12/16。Base Slipstream 固定窗口历史证明与重启、Solana 三组同节点主网证据、现场独立故障域、同一生产发布构建及主网 SLO 仍待验收。
 
+### 解析阶段集中验收第三十轮（2026-12-08）
+
+Go 和 Rust Parser 取得新租约并完成 Kafka 写者隔离后，可用经过复验的备用镜像缩短已提交日志扫描。从记录的物理 `BEGIN` 起点重验镜像单元及首尾游标，按规范转换规则扫描后续记录至本次水位，并核对新租约的 PostgreSQL 水位和本地已提交引用。缺少镜像、镜像过期或冲突、保留窗口已截断以及存在待恢复 prepare 时，仍执行原有界 Kafka 扫描。Rust 兼容仅记录后继游标的旧镜像，后续持久化的镜像记录原始事务起点及摘要。 [运行配置](README.md#kafka--postgresql-集成) · [复验入口](integration/README.md#备用-parser-持久跟读复验)
+
+隔离 mTLS PostgreSQL 与 Kafka 的正常 Go、Rust 进程联验通过。两条链均从物理 offset `12` 核验镜像至游标 `15`，追完主实例后来提交的记录至 `19`，再以新写入代际发布至 `23`。用空状态目录启动的第三实例全窗核对非空尾至 `23`，随后提交至 `27`。夹具通过暂停和核对租约到期固定预期日志尾，前任实例恢复可达后仍拒绝检查点读取。错锚、截窗、版本兼容及本地／控制面水位定向回归通过，共享 Kafka transport 两份源码一致，Router 正常二进制复编通过。 [最终联验](integration/artifacts/local/parser-round30.c6pjkyUa/captures/standby-follow/report.json) · [候选摘要](integration/artifacts/local/parser-round30.c6pjkyUa/candidate-binaries.json)
+
+首批严格主网覆盖仍为 12/16。Base Slipstream 固定窗口的历史证明及重启、Solana 三组同节点主网证据、独立物理故障域、生产发布构建来源和主网 SLO 仍待验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
