@@ -541,7 +541,11 @@ async fn check_finalized_raydium_and_orca(router_binary: Option<&Path>, two_hops
     let mut router = router_binary
         .map(|binary| live_validator::Router::start(binary, &harness.directory.0, &url, chain));
     let connection = harness.connection().await;
+    let timestamp = xone_observability::now_ms() / 1000;
+    let clock = harness.accounts.get_mut(orca_support::CLOCK).unwrap();
+    orca_support::put64(&mut clock.data, 32, timestamp);
     let mut manifest = harness.manifest(&connection, 100);
+    manifest.timestamp_ms = timestamp * 1000;
     let parent_clock = manifest
         .parent_accounts
         .iter_mut()
@@ -1393,6 +1397,14 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
             account.write_version += 1;
             account
         }).collect();
+        let parent_clock = manifest
+            .parent_accounts
+            .iter_mut()
+            .find(|account| account.pubkey == raydium_fixture::CLOCK)
+            .unwrap();
+        let mut data = STANDARD.decode(&parent_clock.data_base64).unwrap();
+        raydium_fixture::put_u64(&mut data, 0, manifest.parent.slot);
+        parent_clock.data_base64 = STANDARD.encode(data);
         h.save_manifest(&manifest);
     };
     let native = h.directory.0.join("manifests");
@@ -1403,6 +1415,8 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
     publish_manifest(&mut h, &initial, 100, &request(&initial.session));
     h.send_block(&initial, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
+    let before: Value = read_baseline().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(before["pools"].as_array().unwrap().len(), 1);
     let scout_request: Value = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Some(path) = std::fs::read_dir(&native).unwrap().flatten().map(|entry| entry.path()).find(|p| {
@@ -1413,11 +1427,14 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
-    let before: Value = read_baseline().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(before["pools"].as_array().unwrap().len(), 1);
     publish_manifest(&mut h, &initial, 101, &scout_request);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while read_baseline().await.unwrap().status().is_success() {
+    let first_export = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = client.get(&first_url).bearer_auth(&token).send().await.unwrap();
+            if response.status().is_success() {
+                break response.bytes().await.unwrap();
+            }
+            assert_eq!(response.status(), 404);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
@@ -1431,6 +1448,7 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
     assert_eq!(client.get(&first_url).send().await.unwrap().status(), 401);
     let retained_bytes = client.get(&first_url).bearer_auth(&token).send().await.unwrap()
         .error_for_status().unwrap().bytes().await.unwrap();
+    assert_eq!(retained_bytes, first_export);
     let retained: Value = serde_json::from_slice(&retained_bytes).unwrap();
     assert_eq!(retained["evidence"]["finalized"]["slot"], 101);
     assert_eq!(retained["evidence"]["session_id"], scout_id);
@@ -1446,8 +1464,25 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
     assert!(xone_solana_ingest::verify_discovery_export(&stricter, "solana:localnet", &exported, &"0".repeat(64)).is_err());
     initial.send.send(Ok(bytes(6, &[]))).await.unwrap();
     let expanded = h.connection().await;
+    assert_eq!(expanded.request.from_slot, Some(101));
     let expanded_request = request(&expanded.session);
     assert!(expanded_request["scope_accounts"].as_array().unwrap().contains(&json!(CANDIDATE)));
+    wait(&parser, |status| {
+        status.phase == "LIVE"
+            && status.session_id == initial.session
+            && status.pending_scope_session.as_deref() == Some(expanded.session.as_str())
+    }).await;
+    let serving: Value = read_baseline().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(serving["reference"], before["reference"]);
+    assert_eq!(serving["pools"], before["pools"]);
+    publish_manifest(&mut h, &expanded, 101, &expanded_request);
+    h.send_block(&expanded, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
+    let handoff: Value = read_baseline().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    // The discovery Bank proves the candidate's identity. Only a later Bank
+    // can publish the candidate in the current owner scope.
+    assert_eq!(handoff["pools"].as_array().unwrap().len(), 1);
+    assert_eq!(handoff["pools"][0]["pool_id"], before["pools"][0]["pool_id"]);
     publish_manifest(&mut h, &expanded, 102, &expanded_request);
     h.send_block(&expanded, 102, true).await;
     wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(102)).await;
@@ -3005,30 +3040,61 @@ async fn startup_waits_for_native_manifest_on_same_session_without_promoting_old
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_cannot_publish_a_known_conflicting_finalized_parent() {
     let mut h = Harness::new().await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 5_000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
     let c = h.connection().await;
     let m = h.manifest(&c, 100);
     h.save_manifest(&m);
     h.send_block(&c, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
+    let old: Value = baseline(&url).await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(old["reference"]["block"]["number_or_slot"], 100);
+    let client = reqwest::Client::new();
+    let readiness_url = format!("{url}/health/ready");
+    assert_eq!(client.get(&readiness_url).send().await.unwrap().status(), 200);
     drop(c);
     let c2 = h.connection().await;
+    assert_eq!(c2.request.from_slot, Some(101));
     let mut m = h.manifest(&c2, 101);
     m.parent.blockhash = blockhash(55);
     h.wire_parent_hash = Some(m.parent.blockhash.clone());
     h.save_manifest(&m);
     h.send_block(&c2, 101, true).await;
-    wait(&parser, |s| {
-        s.last_error == "STREAM_FINALIZED_PARENT_CONFLICT"
-    })
-    .await;
-    let (url, http) = api(&parser).await;
-    assert!(!baseline(&url).await.status().is_success());
+    // The next subscription opens after the replay session exits. Keep it
+    // idle while observing the first rejection from the conflicting session.
+    let head = h.connection().await;
+    assert_eq!(head.request.from_slot, None);
+    let rejected = parser.stream_status("solana:localnet").unwrap();
+    assert_eq!(rejected.last_error, "STREAM_REPLAY_PARENT_UNPROVEN");
+    assert_eq!(rejected.published_bank_slot, Some(100));
+    assert!(!rejected.session_committed);
+    assert_eq!(baseline(&url).await.status(), 503);
+    assert_eq!(client.get(&readiness_url).send().await.unwrap().status(), 503);
     parser.close().await;
     http.close().await;
     drop(parser);
-    drop(c2);
+    let chain = &h.cfg.config.chains[0];
+    let store = xone_solana_ingest::store::Store::open(
+        &h.directory.0.join("state/solana-localnet"),
+        &chain.owner_service,
+        chain.assignment_version,
+    )
+    .unwrap();
+    let old_sequence = old["reference"]["journal_seq"].as_u64().unwrap();
+    let records = store.journal(old_sequence, 2).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind, "ONLINE_SCOPE_REVOKED");
+    let persisted = store.persisted_snapshot().unwrap().unwrap();
+    let mut expected = old["reference"].clone();
+    expected["journal_seq"] = json!(old_sequence + 1);
+    assert_eq!(serde_json::to_value(persisted.reference).unwrap(), expected);
 }
 
 /// The isolated PG/Kafka runner enables this explicitly. Missing infrastructure
@@ -3222,10 +3288,16 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
         wait(&parser, |s| s.committed_cursor >= (slot - 99) * 2).await;
     }
     let next = h.connection().await;
+    assert_eq!(next.request.from_slot, Some(104));
     h.save_manifest(&h.manifest(&next, 104));
     h.send_block(&next, 104, true).await;
-    wait(&parser, |s| s.committed_cursor == 2).await;
-    next.send.send(Ok(vec![255, 0, 128])).await.unwrap();
+    wait(&parser, |s| s.session_committed && s.published_bank_slot == Some(104)).await;
+    // Retain a well-formed frame outside the Bank ranges so the next segment
+    // reaches its record budget after 106. A clean disconnect allows replay.
+    next.send.send(Ok(bytes(6, &[]))).await.unwrap();
+    wait(&parser, |s| s.captured_cursor == 3).await;
+    let old_session = next.session.clone();
+    drop(next);
     let recovered = h.connection().await;
     assert_eq!(recovered.request.from_slot, Some(105));
     recovered.send.send(Ok(bytes(6, &[]))).await.unwrap();
@@ -3251,6 +3323,7 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
     }
     let third = h.connection().await;
     assert_ne!(third.session, recovered.session);
+    assert_eq!(third.request.from_slot, Some(107));
     assert_ne!(
         parser.stream_status("solana:localnet").unwrap().last_error,
         "WAL_SEGMENT_REFERENCES_PROTECTED"
@@ -3276,9 +3349,7 @@ async fn terminal_audit_jobs_do_not_block_two_budgeted_wal_rotations() {
     http.close().await;
     drop(parser);
     drop(c);
-    let old_session = next.session.clone();
     let recovered_session = recovered.session.clone();
-    drop(next);
     drop(recovered);
     drop(third);
 

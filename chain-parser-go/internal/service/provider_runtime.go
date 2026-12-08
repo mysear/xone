@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -364,7 +363,7 @@ func trimRuntimeHex(s string) string {
 
 func (p *ProviderRuntime) probeCurrent(ctx context.Context, client *rpc.Client, hash string, state *ProviderRuntimeStatus) error {
 	var err error
-	state.CurrentHashPinned, state.CurrentControlHash, err = probeCurrentBalance(ctx, client, p.cfg.Account, hash)
+	state.CurrentHashPinned, state.CurrentControlHash, err = probeCurrentBalance(ctx, client, p.chain, p.cfg.Account, hash)
 	if err != nil || state.CurrentHashPinned.Status != rpc.Supported {
 		return err
 	}
@@ -388,7 +387,7 @@ func (p *ProviderRuntime) probeCurrent(ctx context.Context, client *rpc.Client, 
 
 // Current controls have their own budget after the historical attempt. Old
 // archive availability is never a prerequisite for the online capability gate.
-func probeCurrentBalance(ctx context.Context, client *rpc.Client, account, hash string) (rpc.Capability, string, error) {
+func probeCurrentBalance(ctx context.Context, client *rpc.Client, chain, account, hash string) (rpc.Capability, string, error) {
 	unknown := rpc.Capability{Status: rpc.Unknown}
 	var value string
 	err := client.Call(ctx, "eth_getBalance", []any{account, map[string]any{"blockHash": hash, "requireCanonical": true}}, &value)
@@ -403,11 +402,15 @@ func probeCurrentBalance(ctx context.Context, client *rpc.Client, account, hash 
 		unknown.Error = rpc.InvalidResponse
 		return unknown, "", nil
 	}
-	var random [32]byte
-	if _, err = rand.Read(random[:]); err != nil {
+	control, err := client.BlockHashControl(ctx, rpc.BlockHashControlRequest{
+		Chain: chain, Purpose: rpc.CurrentStateControl, AnchorHash: hash, Target: account,
+	})
+	if err != nil {
+		if errors.Is(err, rpc.ErrRecordingFailed) {
+			return unknown, "", err
+		}
 		return unknown, "", nil
 	}
-	control := "0x" + hex.EncodeToString(random[:])
 	var negative string
 	err = client.Call(ctx, "eth_getBalance", []any{account, map[string]any{"blockHash": control, "requireCanonical": true}}, &negative)
 	if errors.Is(err, rpc.ErrRecordingFailed) {

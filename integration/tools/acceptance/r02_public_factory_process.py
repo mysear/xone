@@ -23,6 +23,7 @@ import urllib.parse
 import urllib.request
 
 from configuration import ROOT, config_for, save_config, service_command
+from current_v2_evidence import pairs as unique_json_pairs, provider_id
 from public_evm_window import V3_QUOTERS, fact_decoder_base
 from public_rpc_smoke import pool_amount_out, rpc, rpc_reply, volatile_minimum_input
 from r01_public_catalog import require
@@ -647,7 +648,8 @@ def prefetch_receipts(case):
         return {endpoint: task.result() for endpoint, task in sources.items()}
 
 
-def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False):
+def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False,
+          offline_miss=None):
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -705,6 +707,8 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
             elif offline:
                 missing = tuple(sorted({request['method'] for request, key in zip(requests, keys, strict=True)
                                         if (recorded is None or key not in recorded) and key not in recorded_errors}))
+                if offline_miss is not None:
+                    offline_miss.set()
                 note_failure(missing, 502, 0)
                 self.send_error(502, 'RPC response absent from retained evidence')
                 return
@@ -802,11 +806,11 @@ def stop(child):
             child.wait()
 
 
-def start(stack, service, config, directory, binary):
+def start(stack, service, config, directory, binary, *, arguments=()):
     path = save_config(directory, config)
     command = [str(binary), '--config', str(path)] if binary else service_command(service, path)
     log = stack.enter_context((directory / 'service.log').open('a'))
-    child = subprocess.Popen(command, cwd=ROOT / service, stdout=log, stderr=subprocess.STDOUT)
+    child = subprocess.Popen([*command, *arguments], cwd=ROOT / service, stdout=log, stderr=subprocess.STDOUT)
     stack.callback(stop, child)
     return child
 
@@ -1949,6 +1953,7 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
 
 
 FACTORY_RPC_ARCHIVE_MAX = 512 << 20
+FACTORY_PROBE_ARCHIVE_MAX = 8 << 20
 SLIPSTREAM_PARSER_ARCHIVE = 'BASE_SLIPSTREAM_DYNAMIC_PARSER_ONLY_V1'
 LFJ_PARSER_ARCHIVE = 'AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1'
 V3_FACTORY_PARSER_ARCHIVE = 'EVM_V3_FACTORY_PARSER_ONLY_V1'
@@ -1996,12 +2001,55 @@ def factory_rpc_archive(directory, family, index, *, responses=None, expected=No
     with gzip.open(path, 'rb') as stream:
         raw = stream.read(FACTORY_RPC_ARCHIVE_MAX + 1)
     require(len(raw) <= FACTORY_RPC_ARCHIVE_MAX, 'FACTORY_RPC_ARCHIVE_SIZE')
-    recorded = json.loads(raw)
+    recorded = json.loads(raw, object_pairs_hook=unique_json_pairs)
     require(isinstance(recorded, dict), 'FACTORY_RPC_ARCHIVE_SHAPE')
     errors = recorded.get(RPC_ERROR_ARCHIVE_KEY, {})
     require(isinstance(errors, dict) and all(key not in recorded and valid_rpc_error(error)
                                              for key, error in errors.items()), 'FACTORY_RPC_ARCHIVE_ERRORS')
     return recorded
+
+
+def probe_control_path(directory, phase):
+    return directory / f'probe-controls-{phase}.json'
+
+
+def read_probe_file(path, phase):
+    with path.open('rb') as stream:
+        raw = stream.read(FACTORY_PROBE_ARCHIVE_MAX + 1)
+    require(0 < len(raw) <= FACTORY_PROBE_ARCHIVE_MAX, 'FACTORY_PROBE_ARCHIVE_SIZE')
+    row = json.loads(raw, object_pairs_hook=unique_json_pairs)
+    require(isinstance(row, dict) and type(row.get('version')) is int and row['version'] == 1
+            and row.get('phase') == phase, 'FACTORY_PROBE_ARCHIVE_PHASE')
+    return raw, row
+
+
+def probe_archive_digests(manifest):
+    require(type(manifest.get('restart_owner')) is bool, 'FACTORY_PROBE_ARCHIVE_MANIFEST')
+    phases = {'startup', 'restart'} if manifest['restart_owner'] else {'startup'}
+    digests = manifest.get('probe_controls_sha256')
+    require(isinstance(digests, dict) and digests.keys() == phases
+            and all(isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+                    for value in digests.values()), 'FACTORY_PROBE_ARCHIVE_MANIFEST')
+    return digests
+
+
+def verify_probe_archive(path, phase, expected=None):
+    raw, row = read_probe_file(path, phase)
+    digest = hashlib.sha256(raw).hexdigest()
+    require(expected is None or digest == expected, 'FACTORY_PROBE_ARCHIVE_DIGEST')
+    require(isinstance(row.get('draws'), list) and row['draws'], 'FACTORY_PROBE_ARCHIVE_EMPTY')
+    return raw, digest, len(row['draws'])
+
+
+def check_probe_audit(path, phase, process, recorded, replaying):
+    require(process.returncode == 0, 'FACTORY_PROBE_OWNER_EXIT')
+    _, audit = read_probe_file(path, phase)
+    counts = ('recorded', 'consumed', 'remaining')
+    require(audit.get('status') == 'ok' and all(type(audit.get(key)) is int and audit[key] >= 0 for key in counts)
+            and audit['recorded'] == recorded
+            and (0 < audit['consumed'] <= recorded and audit['consumed'] + audit['remaining'] == recorded
+                 if replaying else audit['consumed'] == audit['remaining'] == 0), 'FACTORY_PROBE_OWNER_AUDIT')
+    return {key: audit[key] for key in counts}
 
 
 def factory_receipt_logs(recorded, block, topics_by_address):
@@ -2485,7 +2533,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         pancake_v3_swap_state=False,
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
         sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0,
-        parser_only=False, replay_directory=None, case_name=None):
+        parser_only=False, replay_directory=None, case_name=None, parser_acceptance_binary=None):
+    require(replay_directory is None or parser_only and parser_acceptance_binary, 'FACTORY_PROBE_REPLAY_BINARY')
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     sushi = case.chain == 'evm:42161' and case.static_pool['protocol'] == 'sushiswap-v2'
@@ -2574,6 +2623,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     pool_ids = {case.static_pool['id'], case.new_pool}
     proof_records = {}
     proof_host_digest = rpc_host_digest(proof_rpc) if parser_only and proof_rpc and replay_directory is None else None
+    probe_digests = {}
     archive_family, archive_scope = ('slipstream', SLIPSTREAM_PARSER_ARCHIVE) if slipstream else ('lfj', LFJ_PARSER_ARCHIVE)
     if factory_decoder:
         archive_family, archive_scope = 'factory', V3_FACTORY_PARSER_ARCHIVE
@@ -2583,8 +2633,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 and len(case.prefetch_bulk_receipts) == 2, 'V3_FACTORY_DISTINCT_SOURCES')
     if replay_directory is not None:
         manifest = replay_directory / 'capture.json'
-        require(manifest.stat().st_size <= 64 << 10, 'FACTORY_RPC_ARCHIVE_MANIFEST_SIZE')
-        archived = json.loads(manifest.read_text())
+        with manifest.open('rb') as stream:
+            raw = stream.read((64 << 10) + 1)
+        require(len(raw) <= 64 << 10, 'FACTORY_RPC_ARCHIVE_MANIFEST_SIZE')
+        archived = json.loads(raw, object_pairs_hook=unique_json_pairs)
         require(archived['scope'] == archive_scope
                 and archived['creation_hash'] == case.creation_hash and archived['target_hash'] == case.quote_hash
                 and archived['successor_hashes'] == list(case.quote_successors)
@@ -2618,6 +2670,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                      and (not captured_proof['enabled'] or any(factory_flags.values()))))
                 and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
                 'FACTORY_RPC_ARCHIVE_SOURCES')
+        probe_digests = probe_archive_digests(archived)
         recorded = {source: factory_rpc_archive(replay_directory, archive_family, index, expected=hashes[index])
                     for index, source in enumerate(case.sources)}
         restart_owner = archived['restart_owner']
@@ -2634,10 +2687,12 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         require(all(source[rpc_request_key('eth_chainId', [])] == hex(int(case.chain.split(':')[1]))
                     and source[rpc_request_key('eth_getBlockByNumber', ['0x0', False])]['hash'] == case.genesis
                     for source in recorded.values()), 'V3_FACTORY_ARCHIVE_CHAIN_IDENTITY')
+    offline_miss = threading.Event()
     with ExitStack() as stack:
         sources = case.sources[::-1] if case.lfj_quote_inputs else case.sources
         readers = [proxy(stack, endpoint, lambda: height, recorded.get(endpoint), record_state=bool(case.lfj_quote_inputs),
-                         retain_all=parser_only and replay_directory is None, offline=replay_directory is not None)
+                         retain_all=parser_only and replay_directory is None, offline=replay_directory is not None,
+                         offline_miss=offline_miss)
                    for endpoint in sources]
         parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
         parser_cfg['history']['enabled'] = False
@@ -2685,7 +2740,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         if sushi_v2_state_proof:
             parser_cfg['chains'][0]['sushiswap_v2_state_proof'] = True
         proof_options = dict(recorded=proof_records, retain_all=replay_directory is None,
-                             offline=replay_directory is not None) if parser_only else {}
+                             offline=replay_directory is not None, offline_miss=offline_miss) if parser_only else {}
         configure_proof_rpc(stack, parser_cfg['chains'][0], proof_rpc, lambda: height, proof_rpc_block_number,
                             proof_rpc_storage_batch_size, **proof_options)
         if polygon_v3 or factory_decoder == 'uniswap-v2-v3-swaps/1':
@@ -2699,7 +2754,38 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         if case.expect_empty or case.lfj_quote_inputs or slipstream:
             parser_cfg['chains'][0]['rpc_retry'] = dict(max_attempts=4, base_backoff_ms=300, max_backoff_ms=2000,
                                                       attempt_timeout_ms=5000)
-        owner = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+        probe_endpoints = []
+        probe_processes = {}
+        if parser_acceptance_binary:
+            probe_endpoints = [dict(url=url, source_id=provider_id(source))
+                               for url, source in zip(readers, sources, strict=True)]
+            if proof_rpc:
+                require(proof_host_digest is not None, 'FACTORY_PROBE_PROOF_SOURCE')
+                probe_endpoints.append(dict(url=parser_cfg['chains'][0]['proof_rpc_url'],
+                                            source_id='rpc-' + proof_host_digest[:24]))
+            require(len({row['source_id'] for row in probe_endpoints}) == len(probe_endpoints),
+                    'FACTORY_PROBE_DISTINCT_SOURCES')
+
+        def start_parser(phase):
+            if not parser_acceptance_binary:
+                return start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+            sources_file = out / f'probe-sources-{phase}.json'
+            sources_file.write_text(json.dumps(dict(version=1, phase=phase, endpoints=probe_endpoints)) + '\n')
+            audit_file = out / f'probe-audit-{phase}.json'
+            transcript = probe_control_path(out, phase)
+            mode = 'record'
+            if replay_directory is not None:
+                raw, _, _ = verify_probe_archive(probe_control_path(replay_directory, phase), phase, probe_digests[phase])
+                # The child reads the checked bytes in the private output directory.
+                transcript.write_bytes(raw)
+                mode = 'replay'
+            child = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_acceptance_binary,
+                          arguments=(f'--probe-controls-{mode}', str(transcript),
+                                     '--probe-controls-sources', str(sources_file), '--probe-controls-audit', str(audit_file)))
+            probe_processes[phase] = child, transcript, audit_file
+            return child
+
+        owner = start_parser('startup')
         initial = wait(owner, source_status, token, lambda state:
                        state.get('discovery', {}).get('baseline_boundary_height') == case.creation_height - 1)
         require(initial['catalog']['pool_count'] == 0, 'FACTORY_POOL_ALREADY_ADMITTED')
@@ -2739,7 +2825,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
 
             def restart_parser(previous):
                 stop(owner)
-                restarted = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+                restarted = start_parser('restart')
                 qualified = wait(restarted, source_status, token, lambda state:
                                  state.get('catalog', {}).get('ready')
                                  and state['catalog']['anchor']['Hash'] == case.quote_hash
@@ -2759,6 +2845,15 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 follow = follow_slipstream_owner if slipstream else follow_lfj_owner
                 report = follow(case, prefix, token, scope, recorded, owner, set_head, restart)
             stack.close()
+            require(not offline_miss.is_set(), 'FACTORY_RPC_ARCHIVE_UNRECORDED_REQUEST')
+            if parser_acceptance_binary:
+                probe_audits = {}
+                for phase, (child, transcript, audit_file) in probe_processes.items():
+                    _, digest, recorded_count = verify_probe_archive(transcript, phase, probe_digests.get(phase))
+                    probe_audits[phase] = check_probe_audit(audit_file, phase, child, recorded_count,
+                                                          replay_directory is not None)
+                    probe_digests[phase] = digest
+                report.update(probe_controls_sha256=probe_digests, probe_control_audits=probe_audits)
             report.update(mode='parser-only', initial=initial, absent=absent, admission=admitted, scope=scope,
                           case=case_name, replayed_rpc_evidence=replay_directory is not None,
                           dedicated_proof_rpc=bool(proof_rpc), dedicated_proof_rpc_host_sha256=proof_host_digest,
@@ -2777,6 +2872,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                                              batch_size=proof_rpc_storage_batch_size, host_sha256=proof_host_digest))
                 if factory_decoder:
                     bundle['parser_flags'] = factory_flags
+                if probe_digests:
+                    bundle['probe_controls_sha256'] = probe_digests
                 (out / 'capture.json').write_text(json.dumps(bundle, indent=2) + '\n')
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return
@@ -3083,6 +3180,8 @@ if __name__ == '__main__':
     slipstream_window = 'slipstream-proof-window'
     args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases, *V2_WINDOWS, slipstream_window), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
+    args.add_argument('--parser-acceptance-bin', type=Path,
+                      help='record or replay the normal owner capability challenges in parser-only mode')
     args.add_argument('--router-bin', type=Path)
     args.add_argument('--parser-only', action='store_true',
                       help='verify supported fixed discovery windows through the normal Go Parser without a Router')
@@ -3114,6 +3213,8 @@ if __name__ == '__main__':
     opts = args.parse_args()
     parser_only_cases = {'avalanche-lfj-follow': ('--lfj-v21-state-proof', opts.lfj_v21_state_proof),
                          'slipstream-swaps-follow': ('--slipstream-state-proof', opts.slipstream_state_proof)}
+    if opts.parser_acceptance_bin and (not opts.parser_only or opts.parser_bin or not opts.parser_acceptance_bin.is_file()):
+        args.error('--parser-acceptance-bin requires a file and --parser-only without --parser-bin')
     if opts.parser_only:
         if opts.router_bin or opts.case not in parser_only_cases and opts.case not in V3_FACTORY_PARSER_DECODERS:
             args.error('--parser-only requires a supported fixed discovery window without --router-bin')
@@ -3129,6 +3230,8 @@ if __name__ == '__main__':
     if opts.replay_directory and (not opts.parser_only or opts.proof_rpc_block_number
                                   or opts.proof_rpc_storage_batch_size is not None or opts.restart_owner):
         args.error('--replay-directory requires --parser-only and uses the captured restart and proof settings')
+    if opts.replay_directory and not opts.parser_acceptance_bin:
+        args.error('--replay-directory requires --parser-acceptance-bin')
     if opts.uniswap_v2_state_proof and opts.case != 'ethereum':
         args.error('--uniswap-v2-state-proof requires --case ethereum')
     if opts.pancake_v3_state_proof and opts.case not in ('bsc-v3', 'bsc-v3-recovery', 'bsc-v3-follow'):
@@ -3198,6 +3301,7 @@ if __name__ == '__main__':
         workspace = tempfile.TemporaryDirectory(prefix='xone-r02-public-factory-')
     with workspace as output:
         parser_binary = opts.parser_bin and opts.parser_bin.resolve()
+        parser_acceptance_binary = opts.parser_acceptance_bin and opts.parser_acceptance_bin.resolve()
         router_binary = opts.router_bin and opts.router_bin.resolve()
         if opts.case == slipstream_window:
             run_slipstream_proof_window(Path(output), parser_binary, router_binary, proof_rpc,
@@ -3224,5 +3328,6 @@ if __name__ == '__main__':
                 sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc,
                 proof_rpc_block_number=opts.proof_rpc_block_number,
                 proof_rpc_storage_batch_size=opts.proof_rpc_storage_batch_size,
-                parser_only=opts.parser_only, replay_directory=opts.replay_directory, case_name=opts.case)
+                parser_only=opts.parser_only, replay_directory=opts.replay_directory, case_name=opts.case,
+                parser_acceptance_binary=parser_acceptance_binary)
     print(f'Passed public factory process acceptance for {opts.case}')

@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,17 +19,7 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 	if err := r.verifyFactoryCode(ctx, c, s.Address, a.Hash); err != nil {
 		return err
 	}
-	data := "0x574f2ba3" // original V2 allPairsLength()
-	switch s.Version {
-	case ingest.UniswapV3Factory:
-		data = "0x22afcccb" + fmt.Sprintf("%064x", 3000)
-	case ingest.PancakeV3Factory:
-		data = "0x22afcccb" + fmt.Sprintf("%064x", 2500)
-	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory, ingest.SlipstreamFactory:
-		data = "0xefde4e64" // allPoolsLength()
-	case ingest.LfjV21Factory:
-		data = "0x4e937c3a" // getNumberOfLBPairs()
-	}
+	data := CatalogBlockHashControlData(s.Version)
 	params := map[string]string{"to": s.Address, "data": data}
 	var value string
 	if err := c.Call(ctx, "eth_call", []any{params, map[string]any{"blockHash": a.Hash, "requireCanonical": true}}, &value); err != nil {
@@ -39,11 +28,13 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 	if _, err := catalogWord(value); err != nil {
 		return err
 	}
-	var random [32]byte
-	if _, err := rand.Read(random[:]); err != nil {
+	control, err := c.BlockHashControl(ctx, rpc.BlockHashControlRequest{
+		Chain: a.Chain, Purpose: rpc.CatalogMethodsControl, AnchorHash: a.Hash, Target: s.Address + "/" + data,
+	})
+	if err != nil {
 		return err
 	}
-	negative := map[string]any{"blockHash": "0x" + hex.EncodeToString(random[:]), "requireCanonical": true}
+	negative := map[string]any{"blockHash": control, "requireCanonical": true}
 	for _, test := range []struct {
 		method string
 		target any
@@ -58,6 +49,23 @@ func (r *CatalogRuntime) methodControls(ctx context.Context, c *rpc.Client, a in
 		}
 	}
 	return nil
+}
+
+// CatalogBlockHashControlData returns the original factory getter used in both
+// arms of its block selector qualification.
+func CatalogBlockHashControlData(version string) string {
+	switch version {
+	case ingest.UniswapV3Factory:
+		return "0x22afcccb" + fmt.Sprintf("%064x", 3000)
+	case ingest.PancakeV3Factory:
+		return "0x22afcccb" + fmt.Sprintf("%064x", 2500)
+	case ingest.AerodromeV2Factory, ingest.VelodromeV2Factory, ingest.SlipstreamFactory:
+		return "0xefde4e64" // allPoolsLength()
+	case ingest.LfjV21Factory:
+		return "0x4e937c3a" // getNumberOfLBPairs()
+	default:
+		return "0x574f2ba3" // allPairsLength()
+	}
 }
 func catalogWord(value string) ([]byte, error) {
 	if !strings.HasPrefix(value, "0x") || len(value) != 66 {

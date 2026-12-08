@@ -11,17 +11,32 @@ import (
 	"xone/chain-parser-go/internal/analysis"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/observability"
+	"xone/chain-parser-go/internal/rpc"
 	"xone/chain-parser-go/internal/service"
 )
 
 // Run starts the service with RPC adapters unless a caller supplies a source.
 func Run(cfg *config.Snapshot, source service.SnapshotSource) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	return run(context.Background(), cfg, func() (*service.Service, error) {
+		return service.NewWithSource(cfg, source)
+	})
+}
+
+// RunWithBlockHashControls is the normal RPC owner lifecycle used by the
+// acceptance harness. Only the origin of each probe control hash is supplied.
+func RunWithBlockHashControls(ctx context.Context, cfg *config.Snapshot, controls rpc.BlockHashControlSource) error {
+	return run(ctx, cfg, func() (*service.Service, error) {
+		return service.NewWithBlockHashControls(cfg, controls)
+	})
+}
+
+func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Service, error)) error {
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if cfg.Config.Service.Role == "analytics" {
 		return analyticsJob(ctx, cfg)
 	}
-	s, e := service.NewWithSource(cfg, source)
+	s, e := owner()
 	if e != nil {
 		return e
 	}

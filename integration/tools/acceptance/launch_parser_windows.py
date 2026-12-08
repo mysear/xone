@@ -15,7 +15,7 @@ from configuration import ROOT
 from current_v2_evidence import pairs, require, sha
 from launch_quote_windows import run_case
 from r01_public_catalog_solana_bank import MAX_PARSER_CAPTURE_EVIDENCE_BYTES, canonical_json_digest
-from r02_public_factory_process import CASES, V3_FACTORY_PARSER_DECODERS
+from r02_public_factory_process import CASES, V3_FACTORY_PARSER_DECODERS, probe_archive_digests
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -121,6 +121,7 @@ def evm_window(report, capture, name, target):
     require(case.genesis == target['genesis_hash'] and report['mode'] == 'parser-only'
             and report['replayed_rpc_evidence'] is True
             and report.get('case', name) == name, 'PARSER_WINDOW_EVM_REPLAY')
+    require(report.get('probe_controls_sha256') == probe_archive_digests(capture), 'PARSER_WINDOW_EVM_PROBE_REPLAY')
     require(report['absent']['status'] == 404 and report['absent']['body']['error'] == 'POOL_NOT_IN_ADMITTED_CATALOG'
             and report['admission']['catalog']['anchor']['Hash'] == case.creation_hash, 'PARSER_WINDOW_EVM_ADMISSION')
     scope = report['scope']
@@ -181,7 +182,7 @@ def run_evm(path, name, target, binary, pool_witness, directory, timeout):
             'PARSER_WINDOW_EVM_MANIFEST')
     command = [
         sys.executable, '-B', str(TOOLS / 'r02_public_factory_process.py'), '--case', name,
-        '--parser-bin', str(binary), '--parser-only', '--replay-directory', str(path),
+        '--parser-acceptance-bin', str(binary), '--parser-only', '--replay-directory', str(path),
         '--capture-directory', str(directory / 'replay'), *EVM_CASES[name],
     ]
     outcome = run_case(command, directory / 'verify.log', timeout)
@@ -609,7 +610,8 @@ def main():
     parser.add_argument('--solana-capture', action='append', type=Path, default=[])
     parser.add_argument('--solana-scope-handoff', action='append', nargs=2, default=[], metavar=('CAPTURE', 'EXPECTED_SCOPES'),
                         help='reverify a Solana scope handoff against independently pinned before and after pool lists')
-    parser.add_argument('--parser-bin', type=Path, help='chain-parser-go binary used by the EVM verifier')
+    parser.add_argument('--parser-acceptance-bin', '--parser-bin', dest='parser_bin', type=Path,
+                        help='chain-parser-acceptance binary used by the EVM verifier')
     parser.add_argument('--evm-pool-witness', action='append', nargs=4, default=[], metavar=('CASE', 'FILE', 'URL_A', 'URL_B'),
                         help='reverify retained state from two independently pinned sources on a fresh EVM Parser replay')
     parser.add_argument('--bsc-parlia-owner', action='append', nargs=4, default=[], metavar=('UNIT', 'BUNDLE', 'TRUST_ROOT', 'COMMIT_ID'),
@@ -633,7 +635,7 @@ def main():
     if not 1 <= args.case_timeout <= 3600:
         parser.error('--case-timeout must be within 1 to 3600 seconds')
     if args.evm_capture and (args.parser_bin is None or not args.parser_bin.is_file()):
-        parser.error('--evm-capture requires --parser-bin')
+        parser.error('--evm-capture requires --parser-acceptance-bin')
     if any(name not in EVM_CASES for name, _ in args.evm_capture):
         parser.error('supported EVM cases are ' + ', '.join(EVM_CASES))
     evm_witnesses = {name: (Path(path).absolute(), [first, second])

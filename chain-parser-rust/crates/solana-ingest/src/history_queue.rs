@@ -1984,6 +1984,18 @@ impl HistoryQueue {
                 restored += 1;
             }
         }
+        if !batch.is_empty() {
+            // Reclaimed receipt bytes can fund another page in the same batch
+            // regardless of its position in the scan. Account for the bytes
+            // before validating the state with the updated record count.
+            let retained_bytes = state
+                .bytes
+                .checked_sub(replaced_bytes)
+                .and_then(|bytes| bytes.checked_add(added_bytes))
+                .filter(|bytes| *bytes <= limits.max_history_bytes)
+                .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
+            state.update_archive_bytes(retained_bytes, limits);
+        }
         if restored != 0 {
             let same_revision = state.canonical_revision == revision;
             state.canonical_revision = revision;
@@ -2061,15 +2073,6 @@ impl HistoryQueue {
             }
         }
         if !batch.is_empty() {
-            // The write is atomic. Reclaimed receipt bytes can fund another
-            // page in the same batch regardless of its position in the scan.
-            let retained_bytes = state
-                .bytes
-                .checked_sub(replaced_bytes)
-                .and_then(|bytes| bytes.checked_add(added_bytes))
-                .filter(|bytes| *bytes <= limits.max_history_bytes)
-                .ok_or_else(|| err("HISTORY_FACT_BUDGET"))?;
-            state.update_archive_bytes(retained_bytes, limits);
             batch.put(KEY, encode(&state, limits)?);
             if expired() {
                 return Err(err("HISTORY_RESTORE_DEADLINE"));
@@ -3563,6 +3566,7 @@ mod state_tests {
             ));
             let limits = HistoryLimits {
                 max_jobs,
+                lease_ms: 60_000,
                 ..HistoryLimits::default()
             };
             let registration =
@@ -3598,6 +3602,7 @@ mod state_tests {
                 (max_jobs == 2).then_some((2, 2))
             );
             if let Some(claim) = lookahead {
+                assert!(claim.lease_until_ms > older.due_ms);
                 assert!(queue.claim(older.due_ms).unwrap().is_none());
                 queue
                     .retry(&claim, older.due_ms, "HISTORY_SOURCE_DEADLINE")

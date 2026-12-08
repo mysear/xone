@@ -25,5 +25,5 @@ func (c *Client) CopyWithHTTP(client *http.Client, auxiliary ...string) *Client 
 	for url, state := range c.states {
 		states[url] = state
 	}
-	return &Client{HTTP: client, URLs: append([]string(nil), c.URLs...), MaxBytes: c.MaxBytes, quarantined: quarantined, states: states, policy: c.policy, recorder: recorder, stateScope: true}
+	return &Client{HTTP: client, URLs: append([]string(nil), c.URLs...), MaxBytes: c.MaxBytes, quarantined: quarantined, states: states, policy: c.policy, recorder: recorder, blockHashControls: c.blockHashControls, stateScope: true}
 }

@@ -2,8 +2,6 @@ package rpc
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -161,13 +159,15 @@ func probeEVMProvider(ctx context.Context, provider *Client, request ProbeReques
 		}
 		report.HashPinnedMethod = "eth_getBalance"
 		if err == nil {
-			var control [32]byte
-			if _, randomErr := rand.Read(control[:]); randomErr != nil {
-				return report, randomErr
+			control, controlErr := provider.BlockHashControl(ctx, BlockHashControlRequest{
+				Chain: request.Chain, Purpose: HistoricalBalanceControl, AnchorHash: history.Hash, Target: request.Account,
+			})
+			if controlErr != nil {
+				return report, controlErr
 			}
-			report.HashPinnedControlHash = "0x" + hex.EncodeToString(control[:])
+			report.HashPinnedControlHash = control
 			var ignored string
-			controlErr := provider.attempt(ctx, url, "eth_getBalance", []any{request.Account, map[string]any{"blockHash": report.HashPinnedControlHash, "requireCanonical": true}}, &ignored)
+			controlErr = provider.attempt(ctx, url, "eth_getBalance", []any{request.Account, map[string]any{"blockHash": report.HashPinnedControlHash, "requireCanonical": true}}, &ignored)
 			if errors.Is(controlErr, ErrRecordingFailed) {
 				return report, controlErr
 			}

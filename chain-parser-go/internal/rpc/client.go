@@ -19,17 +19,18 @@ import (
 )
 
 type Client struct {
-	HTTP        *http.Client
-	URLs        []string
-	MaxBytes    int
-	mu          sync.Mutex
-	quarantined map[string]bool
-	states      map[string]*providerState
-	rateSource  *Client
-	policy      Policy
-	recorder    *recorderState
-	stateScope  bool
-	statePeer   string
+	HTTP              *http.Client
+	URLs              []string
+	MaxBytes          int
+	mu                sync.Mutex
+	quarantined       map[string]bool
+	states            map[string]*providerState
+	rateSource        *Client
+	policy            Policy
+	recorder          *recorderState
+	blockHashControls BlockHashControlSource
+	stateScope        bool
+	statePeer         string
 }
 
 func New(urls []string, timeout time.Duration, maxBytes int) *Client {
@@ -44,6 +45,7 @@ func (c *Client) WithSeparateReadLimits(timeout time.Duration, maxBytes int) *Cl
 	child := New(append([]string(nil), c.URLs...), timeout, maxBytes)
 	child.policy = c.getPolicy()
 	child.rateSource = c
+	child.blockHashControls = c.blockHashControls
 	return child
 }
 
@@ -777,7 +779,7 @@ func (c *Client) providerClients(urls []string) (int, []*Client) {
 		if c.quarantined[url] || quarantined {
 			continue
 		}
-		providers = append(providers, &Client{HTTP: c.HTTP, URLs: []string{url}, MaxBytes: c.MaxBytes, quarantined: map[string]bool{}, states: map[string]*providerState{url: c.states[url]}, policy: c.policy, recorder: recorder})
+		providers = append(providers, &Client{HTTP: c.HTTP, URLs: []string{url}, MaxBytes: c.MaxBytes, quarantined: map[string]bool{}, states: map[string]*providerState{url: c.states[url]}, policy: c.policy, recorder: recorder, blockHashControls: c.blockHashControls})
 	}
 	return len(seen), providers
 }

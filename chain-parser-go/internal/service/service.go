@@ -115,6 +115,16 @@ func newChainRPC(chain config.Chain, timeout time.Duration, maxBytes int) (*rpc.
 func New(cfg *config.Snapshot) (*Service, error) { return NewWithSource(cfg, nil) }
 
 func NewWithSource(cfg *config.Snapshot, source SnapshotSource) (*Service, error) {
+	return newService(cfg, source, nil)
+}
+
+// NewWithBlockHashControls runs the normal RPC owner with a supplied control
+// source for the standalone acceptance harness.
+func NewWithBlockHashControls(cfg *config.Snapshot, controls rpc.BlockHashControlSource) (*Service, error) {
+	return newService(cfg, nil, controls)
+}
+
+func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockHashControlSource) (*Service, error) {
 	if e := cfg.Config.Validate("chain-parser-go"); e != nil {
 		return nil, e
 	}
@@ -156,6 +166,7 @@ func NewWithSource(cfg *config.Snapshot, source SnapshotSource) (*Service, error
 				s.Close()
 				return nil, err
 			}
+			client.SetBlockHashControls(controls)
 			s.adapters[chain.Key] = &evm.Adapter{Client: client, Chain: chain, OnlineMaxAgeMS: cfg.Config.Startup.MaxAge}
 			if chain.OPOrigin != nil {
 				s.adapters[chain.Key].OPOriginProofFile = cfg.Resolve(chain.OPOrigin.ProofFile)

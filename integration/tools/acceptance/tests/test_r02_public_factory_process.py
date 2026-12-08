@@ -5,13 +5,19 @@ from io import StringIO
 from pathlib import Path
 from subprocess import CompletedProcess
 import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from r02_public_factory_process import CASES, prefetch_receipts, proxy, rpc_request_key, slipstream_reference
+from r02_public_factory_process import (
+    CASES, check_probe_audit, prefetch_receipts, probe_archive_digests, proxy, rpc_request_key, slipstream_reference,
+    verify_probe_archive,
+)
 from public_evm_window import fact_decoder_base
 
 
@@ -38,13 +44,51 @@ class CapturedRPCProxyTests(unittest.TestCase):
             self.assertEqual(send(capture_url, lookup), payload)
         with (ExitStack() as stack, redirect_stderr(StringIO()),
               patch('r02_public_factory_process.subprocess.run') as call_upstream):
-            replay_url = proxy(stack, 'https://example.invalid', lambda: 0x12, recorded, offline=True)
+            missing = Event()
+            replay_url = proxy(stack, 'https://example.invalid', lambda: 0x12, recorded, offline=True,
+                               offline_miss=missing)
             self.assertEqual(send(replay_url, [dict(lookup, id=4), {'jsonrpc': '2.0', 'id': 5, 'method': 'eth_chainId'}]),
                              [dict(payload, id=4), {'jsonrpc': '2.0', 'id': 5, 'result': '0x1'}])
+            self.assertFalse(missing.is_set())
             with self.assertRaises(HTTPError) as failure:
                 send(replay_url, dict(lookup, params=['0x1234', '0x13']))
             self.assertEqual(failure.exception.code, 502)
+            self.assertTrue(missing.is_set())
             call_upstream.assert_not_called()
+
+    def test_probe_archive_rejects_wrong_bytes_phase_and_missing_restart(self):
+        with TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'probes.json'
+            raw = b'{"version":1,"phase":"startup","draws":[{"nonce":1}]}'
+            transcript.write_bytes(raw)
+            contents, digest, count = verify_probe_archive(transcript, 'startup')
+            self.assertEqual((contents, count), (raw, 1))
+            manifest = {'restart_owner': False, 'probe_controls_sha256': {'startup': digest}}
+            self.assertEqual(probe_archive_digests(manifest), {'startup': digest})
+            with self.assertRaisesRegex(ValueError, 'FACTORY_PROBE_ARCHIVE_PHASE'):
+                verify_probe_archive(transcript, 'restart', digest)
+            with self.assertRaisesRegex(ValueError, 'FACTORY_PROBE_ARCHIVE_MANIFEST'):
+                probe_archive_digests(dict(manifest, restart_owner=True))
+            transcript.write_bytes(raw + b'\n')
+            with self.assertRaisesRegex(ValueError, 'FACTORY_PROBE_ARCHIVE_DIGEST'):
+                verify_probe_archive(transcript, 'startup', digest)
+            transcript.write_bytes(raw.replace(b'"draws":', b'"draws":[],"draws":', 1))
+            with self.assertRaisesRegex(ValueError, 'DUPLICATE_JSON_KEY'):
+                verify_probe_archive(transcript, 'startup')
+
+    def test_probe_replay_requires_successful_child_and_coherent_draw_counts(self):
+        with TemporaryDirectory() as directory:
+            audit_file = Path(directory) / 'audit.json'
+            audit = dict(version=1, phase='restart', status='ok', recorded=3, consumed=2, remaining=1)
+            audit_file.write_text(json.dumps(audit))
+            success = SimpleNamespace(returncode=0)
+            self.assertEqual(check_probe_audit(audit_file, 'restart', success, 3, True),
+                             dict(recorded=3, consumed=2, remaining=1))
+            with self.assertRaisesRegex(ValueError, 'FACTORY_PROBE_OWNER_EXIT'):
+                check_probe_audit(audit_file, 'restart', SimpleNamespace(returncode=1), 3, True)
+            audit_file.write_text(json.dumps(dict(audit, consumed=0, remaining=3)))
+            with self.assertRaisesRegex(ValueError, 'FACTORY_PROBE_OWNER_AUDIT'):
+                check_probe_audit(audit_file, 'restart', success, 3, True)
 
     def test_proxy_reports_jsonrpc_codes_once_and_leaves_response_intact(self):
         upstream_reply = [{'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': 'provider detail'}},

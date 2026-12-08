@@ -101,6 +101,17 @@ python3.11 -B integration/tools/acceptance/r02_bsc_parlia_gap.py \
   --trust-anchor "$trusted_root" --expected-commit-id "$owner_commit_id"
 ```
 
+也可用公共主网源新启动一个正常 Parser，采集当前签名提交。脚本向独立来源核对 epoch 锚点和签名最终块，让 Parser 双源验证区块和回执，并在采集目录之外保存收到的 canonical commit ID 和信任根。输出父目录需预先存在。
+
+```sh
+python3.11 -B integration/tools/acceptance/r02_bsc_parlia_gap.py \
+  --capture-public-owner --parser-bin /path/to/chain-parser-go --verifier-bin /path/to/verify-parlia-window \
+  --source-evidence-bin /path/to/source-evidence --capture-directory /path/to/bsc-owner-capture \
+  --owner-pin-file /path/to/bsc-owner-pin.json
+```
+
+独立复验可使用 `--replay-owner-directory` 及 `--owner-pin-file`。首两个公共端点供 Parser 获取完整区块和回执，第三个端点用于核对签名窗口。可用 `--rpc-urls` 替换端点。
+
 指定 `--max-finalized-age-seconds` 可为本次公开窗口设置基线年龄上限。在线 owner、首末池状态复核和离线回放使用同一时限，报告的 `max_baseline_age_ms` 记录实际配置值。省略时使用开发配置的 20 分钟。
 
 可用 `--max-tail-blocks` 和 `--block-stage-workers` 调整本次 owner 的追赶上限和并行 staging 数量。报告记录这两个配置值。在线和离线验收应使用同一次源码构建的 Go owner 与回放工具。
@@ -191,15 +202,17 @@ Go Parser 的 `--parser-only` 可使用下表中的固定窗口采集和重放�
 | Polygon PoS | `polygon-follow` |
 | Avalanche C-Chain | `avalanche-lfj-follow` |
 
-`slipstream-swaps-follow` 还需 `--slipstream-state-proof`，`avalanche-lfj-follow` 还需 `--lfj-v21-state-proof`。用新的输出目录收集采集和重放结果。
+`slipstream-swaps-follow` 还需 `--slipstream-state-proof`，`avalanche-lfj-follow` 还需 `--lfj-v21-state-proof`。使用验收二进制和新的输出目录收集采集与重放结果。验收二进制以正常 owner 流程运行，按来源和进程阶段归档随机能力探测的区块哈希。重放只连接本机代理，使用原请求取得原 JSON-RPC 响应，并核对启动和重启各自的探测摘要与审计结果。已有归档若没有探测记录，需重新采集后才能通过离线验收。
 
 ```sh
+(cd chain-parser-go && go build -o bin/chain-parser-acceptance ./test/cmd/chain-parser-acceptance)
+
 python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
   --case base-follow --parser-only --restart-owner \
-  --parser-bin chain-parser-go/bin/chain-parser-go --capture-directory /path/to/base-capture
+  --parser-acceptance-bin chain-parser-go/bin/chain-parser-acceptance --capture-directory /path/to/base-capture
 
 python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
-  --parser-bin chain-parser-go/bin/chain-parser-go \
+  --parser-acceptance-bin chain-parser-go/bin/chain-parser-acceptance \
   --evm-capture base-follow /path/to/base-capture \
   --output /path/to/parser-window-results
 ```
@@ -240,15 +253,15 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
 
-区块解析阶段可单独采集和重放 `48157125–48157130` 的工厂窗口。采集保留双源原始 RPC 响应和摘要，重放用相同的正常 Go Parser 验证准入前拒绝、原生创池和初始化、重启后恢复、连续提交及 Swap 事实。
+区块解析阶段可单独采集和重放 `48157125–48157130` 的工厂窗口。采集保留双源原始 JSON-RPC 响应、能力探测记录和摘要，重放用验收二进制中的正常 Go Parser 验证准入前拒绝、原生创池和初始化、重启后恢复、连续提交及 Swap 事实。
 
 ```sh
 python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
   --case slipstream-swaps-follow --slipstream-state-proof --parser-only --restart-owner \
-  --parser-bin chain-parser-go/bin/chain-parser-go --capture-directory /path/to/slipstream-capture
+  --parser-acceptance-bin chain-parser-go/bin/chain-parser-acceptance --capture-directory /path/to/slipstream-capture
 python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
   --case slipstream-swaps-follow --slipstream-state-proof --parser-only \
-  --parser-bin chain-parser-go/bin/chain-parser-go --replay-directory /path/to/slipstream-capture
+  --parser-acceptance-bin chain-parser-go/bin/chain-parser-acceptance --replay-directory /path/to/slipstream-capture
 ```
 
 <a id="polygon-v2-swaps"></a>

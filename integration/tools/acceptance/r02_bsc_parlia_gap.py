@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify BSC Parser restart, signed head rotation and offline-window backfill."""
+"""Capture BSC signed owner evidence or verify restart and history backfill."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +18,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from configuration import config_for
 from current_v2_evidence import PARLIA_OWNER_EVIDENCE, pairs, sha
-from public_rpc_smoke import rpc
+from public_rpc_smoke import block_from_provider, rpc
 from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port
 from r02_public_factory_process import (
@@ -34,6 +34,8 @@ OWNER_PREFIX = '/internal/chains/evm:56'
 OWNER_JSON_LIMIT = 128 << 20
 EVIDENCE_LIMIT = 64 << 20
 METADATA_LIMIT = 128 << 10
+PARLIA_EPOCH = 1000
+PARLIA_MAX_HEADERS = 4096
 OWNER_FILES = {
     'owner-unit.json': OWNER_JSON_LIMIT,
     'owner-receipt.json': METADATA_LIMIT,
@@ -139,7 +141,19 @@ def verify_owner_directory(directory, verifier, root, commit_id):
     return report
 
 
-def capture_committed_owner(owner, token_file, directory, verifier, root, expected_commit, timeout):
+def verify_pinned_owner_directory(directory, verifier, pin_path):
+    require(not pin_path.is_relative_to(directory), 'PARLIA_OWNER_EXTERNAL_PIN')
+    pin = owner_json(read_owner_artifact(pin_path, METADATA_LIMIT))
+    require(set(pin) == {'trust_root', 'commit_id', 'reference'}
+            and isinstance(pin['trust_root'], str) and re.fullmatch(r'0x[0-9a-f]{64}', pin['trust_root'])
+            and is_owner_digest(pin['commit_id']), 'PARLIA_OWNER_EXTERNAL_PIN')
+    result = verify_owner_directory(directory, verifier, pin['trust_root'], pin['commit_id'])
+    require(result['reference'] == pin['reference'], 'PARLIA_PUBLIC_PINNED_REFERENCE')
+    return result
+
+
+def capture_committed_owner(owner, token_file, directory, verifier, root, expected_commit, timeout, *,
+                            expected_reference=None, pin_path=None):
     origin = urlsplit(owner)
     require(origin.hostname and not (origin.username or origin.password or origin.query or origin.fragment)
             and origin.path in ('', '/') and (origin.scheme == 'https' or origin.scheme == 'http'
@@ -180,6 +194,11 @@ def capture_committed_owner(owner, token_file, directory, verifier, root, expect
     require(is_owner_digest(source['archive_id']), 'PARLIA_OWNER_ARCHIVE_ID')
     evidence = authenticated_owner_get(opener, owner, token, '/parlia-evidence/' + source['archive_id'], EVIDENCE_LIMIT)
     ref, _ = owner_artifact_binding(unit, receipt, evidence, root, commit)
+    require(expected_reference is None or ref['block'] == expected_reference, 'PARLIA_OWNER_SIGNED_BLOCK')
+    if pin_path is not None:
+        # Pin the authenticated live receipt before writing any retained export.
+        with pin_path.open('xb') as pin:
+            pin.write(owner_json_bytes(dict(trust_root=root, commit_id=commit, reference=ref)))
     files = {'owner-unit.json': owner_json_bytes(unit), 'owner-receipt.json': owner_json_bytes(receipt),
              'parlia-evidence.json': evidence}
     directory.mkdir(mode=0o700)
@@ -194,26 +213,25 @@ def capture_committed_owner(owner, token_file, directory, verifier, root, expect
     return report
 
 
-def signed_windows(directory, sources, verifier):
-    def read(endpoint, heights):
-        rows = capture_rpc_batch(endpoint, [
-            ('eth_getBlockByNumber', [hex(height), False]) for height in heights
-        ])
-        require([int(row['number'], 16) for row in rows] == list(heights),
-                'PARLIA_HEADER_CAPTURE_HEIGHT')
-        return rows
+def read_parlia_headers(endpoint, heights):
+    rows = capture_rpc_batch(endpoint, [
+        ('eth_getBlockByNumber', [hex(height), False]) for height in heights
+    ])
+    require([row['number'] for row in rows] == [hex(height) for height in heights], 'PARLIA_HEADER_CAPTURE_HEIGHT')
+    return rows
 
+def signed_windows(directory, sources, verifier):
     def batch(first):
         heights = range(first, min(first + 10, NEW_HEAD + 3))
         for endpoint in (PUBLICNODE, *sources):
             try:
-                return read(endpoint, heights)
+                return read_parlia_headers(endpoint, heights)
             except ValueError:
                 continue
         raise RuntimeError(f'PARLIA_HEADER_CAPTURE_FAILED at {first}')
 
     with ThreadPoolExecutor(max_workers=3) as workers:
-        witnesses = list(workers.map(lambda endpoint: read(endpoint, (OLD_ANCHOR, NEW_ANCHOR)),
+        witnesses = list(workers.map(lambda endpoint: read_parlia_headers(endpoint, (OLD_ANCHOR, NEW_ANCHOR)),
                                      (*sources, PUBLICNODE)))
         anchors = [row['hash'] for row in witnesses[0]]
         require(all([row['hash'] for row in witness] == anchors for witness in witnesses),
@@ -237,6 +255,123 @@ def signed_windows(directory, sources, verifier):
     new, new_ref = prove('new', NEW_ANCHOR, NEW_HEAD, anchors[1],
                          ('--previous-headers', old['proof_file'], '--previous-anchor', anchors[0]))
     return old, old_ref, new, new_ref
+
+
+def public_signed_window(path, sources, case, verifier, anchor_height, expected_root):
+    target = dict(family='evm', chain_id=56, chain_key=case.chain, genesis_hash=case.genesis)
+
+    def read_block(endpoint, height):
+        return block_from_provider(target, endpoint, height, genesis_by_hash_fallback=True)
+
+    with ThreadPoolExecutor(max_workers=len(sources)) as workers:
+        heads = list(workers.map(lambda endpoint: read_block(endpoint, None), sources))
+        tip = min(ref['number_or_slot'] for ref in heads)
+        if anchor_height is None:
+            # The verifier starts checking votes after the anchor committee's
+            # bootstrap epoch. Keep at least 32 blocks beyond that boundary.
+            anchor_height = ((tip - 32) // PARLIA_EPOCH - 1) * PARLIA_EPOCH
+        require(anchor_height > 0 and anchor_height % PARLIA_EPOCH == 0
+                and PARLIA_EPOCH + 3 <= tip - anchor_height < PARLIA_MAX_HEADERS,
+                'PARLIA_PUBLIC_WINDOW_RANGE')
+        anchors = list(workers.map(lambda endpoint: read_block(endpoint, anchor_height), sources))
+        anchor = anchors[0]
+        root = anchor['hash']
+        require(all(row == anchor for row in anchors) and (expected_root is None or root == expected_root),
+                'PARLIA_TRUST_ANCHOR_DISAGREEMENT')
+
+        def batch(first):
+            heights = range(first, min(first + 10, tip + 1))
+            for endpoint in sources:
+                try:
+                    rows = read_parlia_headers(endpoint, heights)
+                except (ValueError, subprocess.TimeoutExpired):
+                    continue
+                # Match the Go refresh tool's header-only NDJSON representation.
+                return [owner_json_bytes({key: value for key, value in row.items()
+                                          if key not in ('transactions', 'uncles')}) for row in rows]
+            raise RuntimeError(f'PARLIA_HEADER_CAPTURE_FAILED at {first}')
+
+        size = 0
+        with path.open('xb') as output:
+            for rows in workers.map(batch, range(anchor_height, tip + 1, 10)):
+                for row in rows:
+                    size += len(row)
+                    require(len(row) < 64 << 10 and size <= EVIDENCE_LIMIT // 2, 'PARLIA_PUBLIC_HEADER_BUDGET')
+                    output.write(row)
+
+        report = owner_json(subprocess.check_output([str(verifier), '--headers', str(path), '--anchor', root],
+                                                    timeout=120))
+        require(report['anchor'] == dict(height=anchor_height, hash=root) and report['tip']['height'] == tip
+                and report['verified_votes'] > 0, 'PARLIA_PUBLIC_SIGNATURE_WINDOW')
+        height = report['finalized']['height']
+        require(anchor_height + PARLIA_EPOCH < height <= tip, 'PARLIA_PUBLIC_FINALITY_HEIGHT')
+        refs = list(workers.map(lambda endpoint: read_block(endpoint, height), sources))
+        require(all(row == refs[0] for row in refs) and refs[0]['hash'] == report['finalized']['hash'],
+                'PARLIA_PUBLIC_FINALIZED_DISAGREEMENT')
+    return root, refs[0]
+
+
+def parser_config_for_parlia_owner(workspace, token, port, case, sources, root, proof):
+    config = config_for('chain-parser-go', workspace, token, port)
+    config['startup']['max_baseline_age_ms'] = 20 * 60 * 1000
+    config['history']['enabled'] = False
+    journal = config['journal']
+    max_record_bytes = max(4 * journal['max_payload_bytes'] + 16384, EVIDENCE_LIMIT)
+    journal.update(poll_interval_ms=4000, request_timeout_ms=60000,
+                   raw_evidence=dict(max_bytes=512 << 20, max_records=8192, max_record_bytes=max_record_bytes),
+                   raw_maintenance=dict(sink_path=str(workspace / 'cold-evidence'),
+                                        sink_max_bytes_per_chain=512 << 20, sink_max_records_per_chain=8192,
+                                        interval_ms=1000, timeout_ms=5000, replay_timeout_ms=60000,
+                                        keep_ms=600000, target_bytes=384 << 20, max_scan=64, max_archive=64,
+                                        max_reclaims=64, max_raw_bytes=max_record_bytes,
+                                        max_decoded_bytes=max_record_bytes, max_page_records=100,
+                                        max_request_bytes=8192, max_pins_per_capture=4096,
+                                        decoder_version='staged-state/public-adapter-v1'))
+    config['chains'] = [parlia_owner_chain(case, sources[:2], dict(anchor_hash=root, proof_file=str(proof)))]
+    return config
+
+
+def parlia_owner_chain(case, sources, finality):
+    return dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
+                genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8,
+                rpc_urls=list(sources), pools=[case.static_pool], receipts_mode='bulk-auto',
+                block_integrity='known-evm-native-commitments-v2', parlia_finality=finality,
+                native_proof=dict(max_bytes=64 << 20, max_headers=64,
+                                  max_window_blocks=16, max_transactions=4096, max_lookahead=32))
+
+
+def capture_public_owner(directory, pin_path, parser_binary, window_verifier, owner_verifier, timeout, *,
+                         sources, anchor_height=None, expected_root=None, expected_commit=None):
+    endpoints = [urlsplit(url) for url in sources]
+    require(len(endpoints) in (2, 3) and all(url.scheme == 'https' and url.hostname
+            and not (url.username or url.password or url.query or url.fragment) for url in endpoints)
+            and len({url.hostname.rstrip('.').lower() for url in endpoints}) == len(endpoints),
+            'PARLIA_PUBLIC_DISTINCT_HTTPS_SOURCES')
+    require(not pin_path.is_relative_to(directory) and not directory.exists() and not pin_path.exists()
+            and directory.parent.is_dir() and pin_path.parent.is_dir(), 'PARLIA_PUBLIC_OUTPUT_PATHS')
+    case = CASES['bsc-v3-recovery']
+    with tempfile.TemporaryDirectory(prefix='xone-bsc-parlia-owner-') as temporary:
+        workspace = Path(temporary)
+        proof = workspace / 'signed-window.ndjson'
+        root, ref = public_signed_window(proof, sources, case, window_verifier, anchor_height, expected_root)
+        token = secrets.token_urlsafe(32)
+        token_file = workspace / 'owner-token'
+        token_file.write_text(token, encoding='ascii')
+        token_file.chmod(0o600)
+        port = free_port()
+        owner = f'http://127.0.0.1:{port}'
+        config = parser_config_for_parlia_owner(workspace, token, port, case, sources, root, proof)
+        with ExitStack() as stack:
+            child = start(stack, 'chain-parser-go', config, workspace, parser_binary)
+            deadline = time.monotonic() + timeout
+            wait(child, owner + OWNER_PREFIX + '/status', token,
+                 lambda status: status.get('ready') is True and status['snapshot_ref']['block'] == ref,
+                 timeout=timeout)
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, 'PARLIA_OWNER_CAPTURE_TIMEOUT')
+            capture_committed_owner(owner, token_file, directory, owner_verifier, root, expected_commit, remaining,
+                                    expected_reference=ref, pin_path=pin_path)
+    return verify_pinned_owner_directory(directory, owner_verifier, pin_path)
 
 
 def reference_reserves(case, block_hash):
@@ -306,12 +441,7 @@ def run(directory, parser_binary, router_binary, verifier):
         parser_config = config_for('chain-parser-go', directory / 'parser', token, parser_port)
         parser_config['history']['enabled'] = False
         parser_config['journal'].update(poll_interval_ms=4000, request_timeout_ms=30000)
-        parser_config['chains'] = [dict(base, rpc_urls=readers, pools=[case.static_pool],
-                                       block_integrity='known-evm-native-commitments-v2',
-                                       receipts_mode='bulk-auto', parlia_finality=old,
-                                       native_proof=dict(max_bytes=64 << 20, max_headers=64,
-                                                         max_window_blocks=16, max_transactions=4096,
-                                                         max_lookahead=32))]
+        parser_config['chains'] = [parlia_owner_chain(case, readers, old)]
         owner = start(stack, 'chain-parser-go', parser_config, directory / 'parser', parser_binary)
         router_config = config_for('dex-router', directory / 'router', token, router_port)
         router_config['chains'] = [dict(base, rpc_urls=[], pools=[])]
@@ -355,32 +485,67 @@ if __name__ == '__main__':
         arguments.add_argument(f'--{binary}-bin', type=Path)
     owner_mode = arguments.add_mutually_exclusive_group()
     owner_mode.add_argument('--capture-owner', help='authenticated BSC Parser base URL')
+    owner_mode.add_argument('--capture-public-owner', action='store_true',
+                            help='launch a Parser against public BSC RPCs and capture a signed owner commit')
     owner_mode.add_argument('--replay-owner-directory', type=Path, help='independently verify a retained owner export')
     arguments.add_argument('--capture-directory', type=Path, help='new private directory for a committed owner sample')
     arguments.add_argument('--owner-token-file', type=Path, help='file containing the owner API bearer token')
+    arguments.add_argument('--owner-pin-file', type=Path, help='external root and commit pin for public capture or replay')
     arguments.add_argument('--source-evidence-bin', type=Path, help='source-evidence binary for owner verification')
     arguments.add_argument('--trust-anchor', help='independently pinned BSC Parlia epoch hash')
+    arguments.add_argument('--anchor-height', type=int, help='use this BSC epoch for a public capture')
+    arguments.add_argument('--rpc-urls', nargs='+', help='two or three distinct public HTTPS BSC sources')
     arguments.add_argument('--expected-commit-id', help='canonical commit ID pinned outside the retained export')
-    arguments.add_argument('--capture-timeout', type=int, default=30)
+    arguments.add_argument('--capture-timeout', type=int, help='seconds to wait for the owner after its start')
     options = arguments.parse_args()
-    if options.capture_owner or options.replay_owner_directory:
-        if not options.source_evidence_bin or not re.fullmatch(r'0x[0-9a-fA-F]{64}', options.trust_anchor or ''):
-            arguments.error('owner capture and replay require --source-evidence-bin and --trust-anchor')
+    if (options.rpc_urls or options.anchor_height is not None) and not options.capture_public_owner:
+        arguments.error('--rpc-urls and --anchor-height require --capture-public-owner')
+    if options.owner_pin_file and not (options.capture_public_owner or options.replay_owner_directory):
+        arguments.error('--owner-pin-file requires public capture or offline replay')
+    if options.capture_owner or options.capture_public_owner or options.replay_owner_directory:
+        if not options.source_evidence_bin:
+            arguments.error('owner capture and replay require --source-evidence-bin')
+        if options.trust_anchor and not re.fullmatch(r'0x[0-9a-fA-F]{64}', options.trust_anchor):
+            arguments.error('--trust-anchor requires a BSC block hash')
         if options.expected_commit_id is not None and not is_owner_digest(options.expected_commit_id):
             arguments.error('--expected-commit-id requires a lowercase SHA-256 hex digest')
-        root = options.trust_anchor.lower()
+        root = options.trust_anchor.lower() if options.trust_anchor else None
         verifier = options.source_evidence_bin.resolve(strict=True)
-        if options.capture_owner:
-            if not options.capture_directory or not options.owner_token_file or not 1 <= options.capture_timeout <= 300:
-                arguments.error('--capture-owner requires --capture-directory, --owner-token-file and timeout within 1 to 300 seconds')
+        timeout = options.capture_timeout
+        if timeout is None:
+            timeout = 180 if options.capture_public_owner else 30
+        if not 1 <= timeout <= 300:
+            arguments.error('--capture-timeout must be between 1 and 300 seconds')
+        if options.capture_public_owner:
+            if not all((options.parser_bin, options.verifier_bin, options.capture_directory, options.owner_pin_file)):
+                arguments.error('public capture requires --parser-bin, --verifier-bin, --capture-directory and --owner-pin-file')
+            if root is not None and options.anchor_height is None:
+                arguments.error('public capture with --trust-anchor requires --anchor-height')
+            # The pinned owner requires full block receipts. The third source
+            # corroborates signed header anchors independently of those reads.
+            sources = options.rpc_urls or ('https://bsc.nodereal.io', PUBLICNODE, CASES['bsc-v3-recovery'].sources[1])
+            report = capture_public_owner(options.capture_directory.resolve(), options.owner_pin_file.resolve(),
+                                          options.parser_bin.resolve(strict=True),
+                                          options.verifier_bin.resolve(strict=True), verifier, timeout,
+                                          sources=sources, anchor_height=options.anchor_height, expected_root=root,
+                                          expected_commit=options.expected_commit_id)
+        elif options.capture_owner:
+            if not all((options.capture_directory, options.owner_token_file, root)):
+                arguments.error('--capture-owner requires --capture-directory, --owner-token-file and --trust-anchor')
             report = capture_committed_owner(options.capture_owner, options.owner_token_file,
                                              options.capture_directory.resolve(), verifier, root,
-                                             options.expected_commit_id, options.capture_timeout)
+                                             options.expected_commit_id, timeout)
         else:
-            if options.expected_commit_id is None:
-                arguments.error('--replay-owner-directory requires --expected-commit-id')
-            report = verify_owner_directory(options.replay_owner_directory.resolve(strict=True), verifier, root,
-                                            options.expected_commit_id)
+            directory = options.replay_owner_directory.resolve(strict=True)
+            commit = options.expected_commit_id
+            if options.owner_pin_file:
+                if root is not None or commit is not None:
+                    arguments.error('use an external --owner-pin-file or the explicit --trust-anchor and --expected-commit-id')
+                report = verify_pinned_owner_directory(directory, verifier, options.owner_pin_file.resolve(strict=True))
+            else:
+                if root is None or commit is None:
+                    arguments.error('owner replay requires --owner-pin-file or --trust-anchor and --expected-commit-id')
+                report = verify_owner_directory(directory, verifier, root, commit)
         print(json.dumps(report, indent=2))
     else:
         if not all((options.parser_bin, options.router_bin, options.verifier_bin)):

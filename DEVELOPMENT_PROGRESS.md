@@ -35,11 +35,11 @@
 
 首批解析窗口可独立于 Router 采集和复验。Go Parser 新增 Ethereum、Base、OP Mainnet、Arbitrum、Polygon 和 BSC 六个 V3 工厂窗口，复用 Avalanche LFJ 与 Base Slipstream 窗口。Solana 可用两份留存的独立 RPC 见证重建冻结 Bank 并校验完整回执，也可逐个核对批准的池 ID。汇总按配置列出 8 链 16 个组合，只有实际重放通过并核对已发布池才记录窗口覆盖。 [采集与复验入口](integration/README.md#首批链区块解析窗口)
 
-第 1 阶段已进入集中验收和修复。Solana 主网同节点 Yellowstone 和冻结 Bank 的联合取证、BSC 签名终局，以及覆盖缺口和独立故障域仍需按阶段退出条件收齐。正常池窗口可以在缺主网联通条件时用留存证据复验，各窗口的回放结果与实时验收分开记录。
+第 1 阶段已进入集中验收和修复。BSC 已有正常 owner 提交的主网签名终局样本。Solana 主网同节点 Yellowstone 和冻结 Bank 的联合取证、剩余链与协议覆盖、独立状态来源和独立故障域仍需按阶段退出条件收齐。各窗口的回放结果与实时验收分开记录。
 
 Solana 双 Bank 离线复验现在复用正常 owner 的成对校验，重建子 Bank 的父账户状态并与前一 Bank 逐项比较。两份留存报告各自有效但交接账户状态不同，或跨封存段错误复用同一会话时，整对拒绝。BSC 新增正常 owner 的签名样本采集，绑定一个当前已提交的 canonical Unit、持久回执及原始签名归档，复验使用外部固定的信任根和提交 ID。 [Solana 离线复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment) · [BSC 签名样本](integration/README.md#bsc-parlia-finality)
 
-解析故障用例新增受控本地 PostgreSQL/Kafka 入口，检查源故障时撤权、同盘重启保留历史缺口、备主接管与旧主恢复后仍被隔离。两个 Router 对同一 owner 引用的消费、重组期间撤权以及孤块与替代块的原始事实纳入断言。Go 编译、Rust 目标检查和 Python 语法通过。真实主网签名样本、冻结 Bank 以及独立物理故障域仍待证明。 [故障用例入口](integration/README.md#首批链区块解析窗口)
+解析故障用例新增受控本地 PostgreSQL/Kafka 入口，检查源故障时撤权、同盘重启保留历史缺口、备主接管与旧主恢复后仍被隔离。两个 Router 对同一 owner 引用的消费、重组期间撤权以及孤块与替代块的原始事实纳入断言。该用例覆盖本机受控故障，独立物理故障域仍需现场验证。 [故障用例入口](integration/README.md#首批链区块解析窗口)
 
 Solana 新增动态入池双端验收入口。使用外部批准的新旧池清单，核对前后两次发布、journal 及冻结 Bank，从新段重算共享父账户证明，并用旧段独立重建的 manifest、账户状态和 WAL 位置校验来源。报告独立记录证书锚点和实际发布 Bank。该证据对应已观测的同 owner 交接。 [范围切换采集和复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
 
@@ -58,6 +58,16 @@ Base 主网两个 RPC 返回了连续高度但同秒的原生头。修复按 Den
 集中验证还发现旧采集清单将未设批量限额写作 null，并丢弃探测用 JSON-RPC 错误，导致离线重放中断。新归档保留返回的错误，旧 null 兼容缺省值，缺少原始响应仍拒绝。OP Mainnet 新窗口再次通过实时采集，离线运行生成新的随机能力探测哈希，现有归档无法按原请求重放，仍待修复。Solana 正常 owner 相邻 Bank 可推进在线代次，纯解析采集和复验改用同 scope、同 writer、精确父引用及连续 journal 判定。 [EVM 采集](integration/tools/acceptance/r02_public_factory_process.py) · [Solana 采集](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
 
 Go 初轮八包测试有五包通过，EVM、reducer 和 service 有失败。修复后 Base 与 Avalanche SAE 相关检查、reducer 整包，以及 Python 3.11 的 15 个解析验收测试模块共 142 项全部通过。EVM 全包复验的顶层失败从 67 项降到 47 项，service 从 24 项降到 22 项。遗留失败包括缺少部分 Beacon/OP 固定归档、旧 mock 缺新增原生头请求，以及部分历史 decoder 断言落后于当前协议。Rust 1.90.0 的基线复验覆盖 14 个目标，共 264 项通过、8 项失败、8 项忽略。修正后的范围交接竞速单测通过，其余 7 项基线失败仍待处理。同节点 Solana 主网 Bank 和 BSC 签名 owner 样本在本机仍缺。
+
+### 解析阶段集中验收第二轮（2026-12-08）
+
+EVM 验收程序按阶段、来源、探测用途、区块锚点和查询目标留存三类随机探测，离线使用原哈希向本机代理请求归档响应。正式 Parser 继续随机生成负对照。OP Mainnet 的 Velodrome、Uniswap V3 已完成主网采集、重启和离线复验。人为移除一条已采集的负对照响应后，代理返回 HTTP 502，整窗拒绝。Base 与 Polygon 新采集均通过，周期探测在离线时访问了采集阶段没有固定查询的规范高度，两窗仍未通过离线验收。下一批需协调验收中的源头推进与探测锚点，使精确请求可重放。 [采集与复验入口](integration/README.md#首批链区块解析窗口)
+
+BSC 主网 `138075895`、`138076982` 的正常 Go owner 均发布并持久化 canonical Unit。NodeReal 与 PublicNode 验证完整区块和回执，离线以外部保存的 epoch 信任根和 canonical commit ID 核对持久回执及签名窗口，分别验证了 896 票和 983 票。准备阶段在原来源上确认了 bulk receipts 的 HTTP 401 和 Go 链身份请求的 HTTP 403。改用实测通过的来源后，复用已验证签名窗口完成首份采集，再通过默认命令从头采集并复验第二份。 [BSC 签名样本入口](integration/README.md#bsc-parlia-finality)
+
+Solana 修复首次历史归档导入中记录数与字节配额校验顺序，归档数据和状态在同一批次提交。Rust 1.90.0 的库测试 103 项全通过，正常 Yellowstone 以 2 个测试线程复验 41 项全通过、5 项按现有条件忽略。扩展整包验证覆盖 43 个测试目标，首轮有 43 项失败，包括历史抓取、协议状态夹具和并发环境中的 Yellowstone 时限失败。独立 Yellowstone 复验已清除该目标的失败，其余目标仍需集中处理。Go RPC、能力探测、目录和离线来源隔离回归通过，Python 的 144 项解析测试全部通过。 [历史归档修复](chain-parser-rust/crates/solana-ingest/src/history_queue.rs) · [正常 Yellowstone 回归](chain-parser-rust/crates/solana-ingest/tests/normal_yellowstone.rs)
+
+本轮同一验证器的严格汇总通过 BSC 签名 owner 样本和 16 个组合中的 2 个离线窗口。严格总闸门仍缺其他窗口、与同一重启用例绑定的独立合约状态、Solana 主网同范围 Bank 与范围交接，以及本轮现场故障演练。上一轮故障报告已登记为留存证据。 [严格汇总入口](integration/README.md#首批链区块解析窗口)
 
 ### 交付效率复盘（2026-12-08）
 

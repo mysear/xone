@@ -597,9 +597,10 @@ async fn finalized_refresh_skips_fresh_but_regressed_provider_slots() {
     assert_eq!(backup.genesis_calls.load(Ordering::Acquire), 2);
 
     backup.slot.store(101, Ordering::Release);
+    // A stale account context is rejected before a baseline can be assembled.
     assert_eq!(
         parser.reanchor(&chain, false).await.unwrap_err().0,
-        "FINALIZED_BASELINE_REGRESSION"
+        "ACCOUNT_CONTEXT_BEFORE_FINALIZED"
     );
     assert_eq!(parser.current(&chain.key).unwrap().reference, current);
     parser.close().await;
