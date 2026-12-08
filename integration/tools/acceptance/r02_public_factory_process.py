@@ -1913,11 +1913,13 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
     write_window_report(out, report)
 
 
-LFJ_RPC_ARCHIVE_MAX = 512 << 20
+FACTORY_RPC_ARCHIVE_MAX = 512 << 20
+SLIPSTREAM_PARSER_ARCHIVE = 'BASE_SLIPSTREAM_DYNAMIC_PARSER_ONLY_V1'
+LFJ_PARSER_ARCHIVE = 'AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1'
 
 
-def lfj_archive_digest(path):
-    require(path.stat().st_size <= LFJ_RPC_ARCHIVE_MAX, 'LFJ_RPC_ARCHIVE_SIZE')
+def factory_archive_digest(path):
+    require(path.stat().st_size <= FACTORY_RPC_ARCHIVE_MAX, 'FACTORY_RPC_ARCHIVE_SIZE')
     checksum = hashlib.sha256()
     with path.open('rb') as stream:
         for chunk in iter(lambda: stream.read(1 << 20), b''):
@@ -1925,42 +1927,47 @@ def lfj_archive_digest(path):
     return checksum.hexdigest()
 
 
-def lfj_rpc_archive(directory, index, *, responses=None, expected=None):
-    path = directory / f'lfj-rpc-{index}.json.gz'
+def factory_rpc_archive(directory, family, index, *, responses=None, expected=None):
+    path = directory / f'{family}-rpc-{index}.json.gz'
     if responses is not None:
         with gzip.open(path, 'xb') as compressed:
             with io.TextIOWrapper(compressed, encoding='utf-8') as stream:
                 json.dump(responses, stream, separators=(',', ':'))
                 stream.flush()
-                require(compressed.tell() <= LFJ_RPC_ARCHIVE_MAX, 'LFJ_RPC_ARCHIVE_SIZE')
-        return lfj_archive_digest(path)
-    require(lfj_archive_digest(path) == expected, 'LFJ_RPC_ARCHIVE_DIGEST')
+                require(compressed.tell() <= FACTORY_RPC_ARCHIVE_MAX, 'FACTORY_RPC_ARCHIVE_SIZE')
+        return factory_archive_digest(path)
+    require(factory_archive_digest(path) == expected, 'FACTORY_RPC_ARCHIVE_DIGEST')
     with gzip.open(path, 'rb') as stream:
-        raw = stream.read(LFJ_RPC_ARCHIVE_MAX + 1)
-    require(len(raw) <= LFJ_RPC_ARCHIVE_MAX, 'LFJ_RPC_ARCHIVE_SIZE')
+        raw = stream.read(FACTORY_RPC_ARCHIVE_MAX + 1)
+    require(len(raw) <= FACTORY_RPC_ARCHIVE_MAX, 'FACTORY_RPC_ARCHIVE_SIZE')
     recorded = json.loads(raw)
-    require(isinstance(recorded, dict), 'LFJ_RPC_ARCHIVE_SHAPE')
+    require(isinstance(recorded, dict), 'FACTORY_RPC_ARCHIVE_SHAPE')
     return recorded
 
 
-def lfj_receipt_facts(recorded, case, block, pool):
+def factory_receipt_logs(recorded, block, topics_by_address):
     number = block['number_or_slot']
     header = recorded[rpc_request_key('eth_getBlockByNumber', [hex(number), False])]
     require(header['number'] == hex(number) and header['hash'] == block['hash']
             and header['parentHash'] == block['parent_hash'] and int(header['timestamp'], 16) * 1000 == block['timestamp_ms'],
-            'LFJ_RECEIPT_BLOCK_IDENTITY')
+            'FACTORY_RECEIPT_BLOCK_IDENTITY')
     logs = []
     for index, transaction in enumerate(header['transactions']):
         receipt = recorded[rpc_request_key('eth_getTransactionReceipt', [transaction])]
         require(receipt['blockHash'] == block['hash'] and receipt['transactionHash'] == transaction
-                and int(receipt['transactionIndex'], 16) == index, 'LFJ_RECEIPT_TRANSACTION_IDENTITY')
+                and int(receipt['transactionIndex'], 16) == index, 'FACTORY_RECEIPT_TRANSACTION_IDENTITY')
         for log in receipt['logs']:
-            if log['address'] != case.new_pool or not log['topics'] or log['topics'][0] != LFJ_SWAP_TOPIC:
+            if not log['topics'] or log['topics'][0] not in topics_by_address.get(log['address'], ()):
                 continue
-            require(log['blockHash'] == block['hash'] and int(log['blockNumber'], 16) == number
+            require(not log.get('removed', False) and log['blockHash'] == block['hash'] and int(log['blockNumber'], 16) == number
                     and log['transactionHash'] == transaction and int(log['transactionIndex'], 16) == index,
-                    'LFJ_RECEIPT_LOG_IDENTITY')
+                    'FACTORY_RECEIPT_LOG_IDENTITY')
             logs.append(log)
+    return logs
+
+
+def lfj_receipt_facts(recorded, case, block, pool):
+    logs = factory_receipt_logs(recorded, block, {case.new_pool: (LFJ_SWAP_TOPIC,)})
     return decode_lfj_logs(logs, case.chain, case.new_pool, pool['token0'], pool['token1'])
 
 
@@ -2049,6 +2056,152 @@ def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, rest
     return report
 
 
+SLIPSTREAM_POOL_CREATED = '0xab0d57f0df537bb25e80245ef7748fa62353808c54d6e528a9dd20887aed9ac2'
+SLIPSTREAM_INITIALIZE = '0x98636036cb66a9c19a37435efc1e90142190214e8abeb821bdba3f2990dd4c95'
+SLIPSTREAM_SWAP = '0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67'
+SLIPSTREAM_DISCOVERY_TICK_SPACING = 200
+
+
+def slipstream_receipt_position(log):
+    return dict(tx_hash=log['transactionHash'], tx_index=int(log['transactionIndex'], 16),
+                log_index=int(log['logIndex'], 16))
+
+
+def slipstream_receipt_price(data):
+    price, tick = int.from_bytes(data[:32], 'big'), int.from_bytes(data[-32:], 'big', signed=True)
+    require(0 < price < 1 << 160 and -887272 <= tick <= 887272, 'SLIPSTREAM_RECEIPT_PRICE')
+    return dict(sqrt_price_x96=str(price), tick=tick)
+
+
+def slipstream_event_identity(case, block, swap):
+    return dict(swap, pool_id=case.new_pool, token0=case.new_token, token1=case.base_token,
+                event_id=f"{case.chain}/{block['hash']}/{swap['tx_index']}/{swap['log_index']}")
+
+
+def slipstream_receipt_swaps(logs, case, block):
+    swaps = []
+    for log in logs:
+        if log['topics'][0] != SLIPSTREAM_SWAP:
+            continue
+        data = bytes.fromhex(log['data'][2:])
+        require(len(log['topics']) == 3 and len(data) == 160, 'SLIPSTREAM_SWAP_RECEIPT_LAYOUT')
+        amount0 = int.from_bytes(data[:32], 'big', signed=True)
+        amount1 = int.from_bytes(data[32:64], 'big', signed=True)
+        liquidity = int.from_bytes(data[96:128], 'big')
+        require(liquidity < 1 << 128 and not (amount0 > 0 and amount1 > 0 or amount0 < 0 and amount1 < 0),
+                'SLIPSTREAM_SWAP_RECEIPT_VALUES')
+        amounts = dict(amount0_in=str(max(0, amount0)), amount1_in=str(max(0, amount1)),
+                       amount0_out=str(max(0, -amount0)), amount1_out=str(max(0, -amount1)))
+        concentrated = dict(slipstream_receipt_price(data[64:]), liquidity=str(liquidity))
+        fact = dict(slipstream_receipt_position(log), **amounts, concentrated=concentrated)
+        swaps.append(slipstream_event_identity(case, block, fact))
+    return swaps
+
+
+def slipstream_creation_facts(case, block, recorded):
+    word = lambda address: '0x' + address[2:].zfill(64)
+    logs = factory_receipt_logs(recorded, block, {case.factory['address']: (SLIPSTREAM_POOL_CREATED,),
+                                                 case.new_pool: (SLIPSTREAM_INITIALIZE, SLIPSTREAM_SWAP)})
+    creations = [log for log in logs if log['topics'][0] == SLIPSTREAM_POOL_CREATED
+                 and log['data'] == word(case.new_pool)]
+    initializations = [log for log in logs if log['topics'][0] == SLIPSTREAM_INITIALIZE]
+    require(len(creations) == len(initializations) == 1, 'SLIPSTREAM_CREATION_RECEIPT_EVENTS')
+    creation, initialization = creations[0], initializations[0]
+    spacing = f'0x{SLIPSTREAM_DISCOVERY_TICK_SPACING:064x}'
+    require(creation['topics'] == [SLIPSTREAM_POOL_CREATED, word(case.new_token), word(case.base_token), spacing]
+            and initialization['topics'] == [SLIPSTREAM_INITIALIZE]
+            and creation['transactionHash'] == initialization['transactionHash']
+            and int(initialization['logIndex'], 16) < int(creation['logIndex'], 16),
+            'SLIPSTREAM_CREATION_RECEIPT_IDENTITY')
+    data = bytes.fromhex(initialization['data'][2:])
+    require(len(data) == 64, 'SLIPSTREAM_INITIALIZE_RECEIPT_LAYOUT')
+    return dict(creation=slipstream_receipt_position(creation),
+                initialization=dict(slipstream_receipt_position(initialization), **slipstream_receipt_price(data)),
+                swaps=slipstream_receipt_swaps(logs, case, block))
+
+
+def follow_slipstream_owner(case, prefix, token, scope, recorded, owner, set_head, restart):
+    protocols = {case.static_pool['id']: case.static_pool['protocol'], case.new_pool: 'aerodrome-slipstream-context'}
+
+    def read_baseline(block_hash):
+        snapshot = wait(owner, prefix + '/baseline', token,
+                        lambda state: state['reference']['block']['hash'] == block_hash, timeout=240)
+        require({pool['pool_id']: pool['protocol'] for pool in snapshot['pools']} == protocols,
+                'SLIPSTREAM_PARSER_POOL_SCOPE')
+        pool = next(pool for pool in snapshot['pools'] if pool['pool_id'] == case.new_pool)
+        state, block = pool['slipstream_context'], snapshot['reference']['block']
+        core = state['core']
+        require(pool['token0'] == case.new_token and pool['token1'] == case.base_token
+                and core['factory'] == case.factory['address'] and core['factory_code_sha256'] == case.factory['factory_code_sha256']
+                and core['implementation'] == case.factory['pool_implementation']
+                and core['implementation_code_sha256'] == case.factory['pool_implementation_code_sha256']
+                and core['code_sha256'] == case.factory['pool_code_sha256']
+                and core['tick_spacing'] == SLIPSTREAM_DISCOVERY_TICK_SPACING
+                and state['factory_registered'] is True and state['unlocked'] is True and state['observation_cardinality'] > 0
+                and state['block_number'] == block['number_or_slot'] and state['block_hash'] == block['hash']
+                and state['timestamp'] * 1000 == block['timestamp_ms'], 'SLIPSTREAM_PARSER_STATE_ANCHOR')
+        return snapshot, core
+
+    created, core = read_baseline(case.creation_hash)
+    previous = created['reference']
+    block = previous['block']
+    require(previous == scope['snapshot_ref'] and block['number_or_slot'] == case.creation_height
+            and block['parent_hash'] == case.probe_hash, 'SLIPSTREAM_PARSER_CREATION_SCOPE')
+    creation = [slipstream_creation_facts(case, block, source) for source in recorded.values()]
+    require(all(facts == creation[0] for facts in creation), 'SLIPSTREAM_CREATION_RECEIPT_DISAGREEMENT')
+    # Mint and Burn can change liquidity, while price and tick follow the most recent Swap or Initialize.
+    last_price = creation[0]['swaps'][-1]['concentrated'] if creation[0]['swaps'] else creation[0]['initialization']
+    require(all(core[field] == last_price[field] for field in ('sqrt_price_x96', 'tick')),
+            'SLIPSTREAM_PARSER_INITIALIZED_PRICE')
+    report = dict(created=created, creation_receipts=creation[0], successors=[])
+    if restart is not None:
+        owner, recovery = restart(previous)
+        restored, _ = read_baseline(case.creation_hash)
+        require(restored['reference'] == recovery['scope']['snapshot_ref']
+                and restored['reference']['canonical_epoch'] == previous['canonical_epoch']
+                and restored['pools'] == created['pools'],
+                'SLIPSTREAM_PARSER_RESTORED_STATE')
+        previous = restored['reference']
+        report['restart'] = dict(recovery, baseline=restored)
+
+    swap_count = 0
+    for height, block_hash in enumerate(case.quote_successors, case.creation_height + 1):
+        set_head(height)
+        snapshot, core = read_baseline(block_hash)
+        current = snapshot['reference']
+        block = current['block']
+        require(current == dict(previous, block=block, journal_seq=previous['journal_seq'] + 1)
+                and block['number_or_slot'] == height and block['parent_hash'] == previous['block']['hash'],
+                'SLIPSTREAM_PARSER_SUCCESSOR_FENCE')
+        response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
+        require(response['status'] == 200 and len(response['body']) == 1, 'SLIPSTREAM_SUCCESSOR_JOURNAL')
+        record, = response['body']
+        batch = record['normalized_facts']
+        require(record['reference'] == current and record['pools'] == snapshot['pools']
+                and record['kind'] == 'BLOCK_COMMIT' and not batch.get('reverted_blocks')
+                and fact_decoder_base(batch['decoder_version']) == 'base-slipstream-swaps/1'
+                and len(batch['blocks']) == 1 and batch['blocks'][0]['block'] == block,
+                'SLIPSTREAM_SUCCESSOR_FACT_SCOPE')
+        observed = [swap for swap in batch['blocks'][0]['swaps'] if swap['pool_id'] == case.new_pool]
+        for source in recorded.values():
+            logs = factory_receipt_logs(source, block, {case.new_pool: (SLIPSTREAM_SWAP,)})
+            require(slipstream_receipt_swaps(logs, case, block) == observed, 'SLIPSTREAM_SUCCESSOR_RECEIPT_FACTS')
+        expected = [slipstream_event_identity(case, block, swap)
+                    for at, swap in case.expected_slipstream_swaps if at == height]
+        require([{field: value for field, value in swap.items() if field != 'concentrated'} for swap in observed] == expected,
+                'SLIPSTREAM_SUCCESSOR_SWAP_FACTS')
+        if observed:
+            last_price = observed[-1]['concentrated']
+            require(all(core[field] == last_price[field] for field in ('sqrt_price_x96', 'tick')),
+                    'SLIPSTREAM_SUCCESSOR_SWAP_PRICE')
+        swap_count += len(observed)
+        report['successors'].append(record)
+        previous = current
+    require(swap_count == len(case.expected_slipstream_swaps) > 0, 'SLIPSTREAM_PARSER_SWAP_WINDOW')
+    report.update(execution_blocks=len(report['successors']), discovered_pool_swap_facts=swap_count)
+    return report
+
+
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None,
         uniswap_v2_state_proof=False, pancake_v2_state_proof=False, pancake_v3_state_proof=False,
         pancake_v3_swap_state=False,
@@ -2082,7 +2235,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     mixed_exact_out = None
     successors = []
     successor_direct = {}
-    if case.lfj_quote_inputs and not parser_only:
+    if parser_only:
+        mixed = None
+    elif case.lfj_quote_inputs:
         def mixed_lfj_reference(block_case, endpoint):
             return lfj_reference(endpoint, block_case, True, include_direct=True)
 
@@ -2137,13 +2292,14 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8)
     pool_ids = {case.static_pool['id'], case.new_pool}
     proof_records = {}
+    archive_family, archive_scope = ('slipstream', SLIPSTREAM_PARSER_ARCHIVE) if slipstream else ('lfj', LFJ_PARSER_ARCHIVE)
     if replay_directory is not None:
         manifest = replay_directory / 'capture.json'
-        require(manifest.stat().st_size <= 64 << 10, 'LFJ_RPC_ARCHIVE_MANIFEST_SIZE')
+        require(manifest.stat().st_size <= 64 << 10, 'FACTORY_RPC_ARCHIVE_MANIFEST_SIZE')
         archived = json.loads(manifest.read_text())
-        require(archived['scope'] == 'AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1'
+        require(archived['scope'] == archive_scope
                 and archived['creation_hash'] == case.creation_hash and archived['target_hash'] == case.quote_hash
-                and archived['successor_hashes'] == list(case.quote_successors), 'LFJ_RPC_ARCHIVE_CASE')
+                and archived['successor_hashes'] == list(case.quote_successors), 'FACTORY_RPC_ARCHIVE_CASE')
         captured_proof = archived['proof_rpc']
         hashes = archived['rpc_sha256']
         require(type(archived['restart_owner']) is bool and type(captured_proof['enabled']) is bool
@@ -2151,15 +2307,15 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 and 0 <= captured_proof['batch_size'] <= 256
                 and (captured_proof['enabled'] or not (captured_proof['by_number'] or captured_proof['batch_size']))
                 and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
-                'LFJ_RPC_ARCHIVE_SOURCES')
-        recorded = {source: lfj_rpc_archive(replay_directory, index, expected=hashes[index])
+                'FACTORY_RPC_ARCHIVE_SOURCES')
+        recorded = {source: factory_rpc_archive(replay_directory, archive_family, index, expected=hashes[index])
                     for index, source in enumerate(case.sources)}
         restart_owner = archived['restart_owner']
         proof_rpc = 'http://127.0.0.1' if captured_proof['enabled'] else None
         proof_rpc_block_number = captured_proof['by_number']
         proof_rpc_storage_batch_size = captured_proof['batch_size']
         if proof_rpc:
-            proof_records = lfj_rpc_archive(replay_directory, len(case.sources), expected=hashes[-1])
+            proof_records = factory_rpc_archive(replay_directory, archive_family, len(case.sources), expected=hashes[-1])
     else:
         successor_count = len(case.quote_successors) if parser_only else len(successors)
         recorded = (prefetch_receipts(replace(case, quote_height=case.quote_height + successor_count))
@@ -2267,7 +2423,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 qualified = wait(restarted, source_status, token, lambda state:
                                  state.get('catalog', {}).get('ready')
                                  and state['catalog']['anchor']['Hash'] == case.quote_hash
-                                 and state['catalog']['pool_count'] == case.admitted_pool_count)
+                                 and state['catalog']['pool_count'] == case.admitted_pool_count,
+                                 timeout=240 if slipstream else 150)
                 expanded = ensure_scope(scope_url, token, qualified['catalog']['fence']['Generation'], pool_ids)
                 current = expanded['snapshot_ref']
                 require(expanded['ready'] and set(expanded['pool_ids']) == pool_ids
@@ -2275,18 +2432,19 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                         and current['journal_seq'] > previous['journal_seq'], 'FACTORY_RESTART_REUSED_FENCE')
                 return restarted, dict(catalog=qualified['catalog'], scope=expanded)
 
-            report = follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head,
-                                      restart_parser if restart_owner else None)
+            follow = follow_slipstream_owner if slipstream else follow_lfj_owner
+            report = follow(case, prefix, token, scope, recorded, owner, set_head, restart_parser if restart_owner else None)
             stack.close()
             report.update(mode='parser-only', initial=initial, absent=absent, admission=admitted, scope=scope,
                           replayed_rpc_evidence=replay_directory is not None)
             if replay_directory is None:
-                captures = [recorded[source] for source in case.sources]
+                captures = [recorded[source].copy() for source in case.sources]
                 if proof_rpc:
-                    captures.append(proof_records)
-                bundle = dict(scope='AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1', creation_hash=case.creation_hash,
+                    captures.append(proof_records.copy())
+                bundle = dict(scope=archive_scope, creation_hash=case.creation_hash,
                               target_hash=case.quote_hash, successor_hashes=case.quote_successors, restart_owner=restart_owner,
-                              rpc_sha256=[lfj_rpc_archive(out, index, responses=rows) for index, rows in enumerate(captures)],
+                              rpc_sha256=[factory_rpc_archive(out, archive_family, index, responses=rows)
+                                          for index, rows in enumerate(captures)],
                               proof_rpc=dict(enabled=bool(proof_rpc), by_number=proof_rpc_block_number,
                                              batch_size=proof_rpc_storage_batch_size))
                 (out / 'capture.json').write_text(json.dumps(bundle, indent=2) + '\n')
@@ -2597,7 +2755,7 @@ if __name__ == '__main__':
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     args.add_argument('--parser-only', action='store_true',
-                      help='verify the discovered LFJ pool through the normal Go Parser')
+                      help='verify a discovered LFJ or Slipstream pool through the normal Go Parser')
     args.add_argument('--restart-owner', action='store_true',
                       help='verify catalog replay and authenticated scope recovery after parser restart')
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
@@ -2616,7 +2774,7 @@ if __name__ == '__main__':
     args.add_argument('--lfj-v21-state-proof', action='store_true',
                       help='read Avalanche LFJ v2.1 pools from the native execution state root')
     args.add_argument('--slipstream-state-proof', action='store_true',
-                      help='verify Base Slipstream quote inputs against the native execution state root')
+                      help='verify Base Slipstream pool state against the native execution state root')
     args.add_argument('--sushiswap-v2-state-proof', action='store_true',
                       help='read Arbitrum SushiSwap V2 reserves from native account proofs')
     args.add_argument('--proof-rpc-block-number', action='store_true',
@@ -2624,8 +2782,14 @@ if __name__ == '__main__':
     args.add_argument('--proof-rpc-storage-batch-size', type=int,
                       help='limit storage keys per request to a dedicated Avalanche LFJ proof RPC (1–256)')
     opts = args.parse_args()
-    if opts.parser_only and (opts.case != 'avalanche-lfj-follow' or not opts.lfj_v21_state_proof or opts.router_bin):
-        args.error('--parser-only requires --case avalanche-lfj-follow and --lfj-v21-state-proof without --router-bin')
+    parser_only_cases = {'avalanche-lfj-follow': ('--lfj-v21-state-proof', opts.lfj_v21_state_proof),
+                         'slipstream-swaps-follow': ('--slipstream-state-proof', opts.slipstream_state_proof)}
+    if opts.parser_only:
+        if opts.case not in parser_only_cases or opts.router_bin:
+            args.error('--parser-only requires avalanche-lfj-follow or slipstream-swaps-follow without --router-bin')
+        proof_option, proof_enabled = parser_only_cases[opts.case]
+        if not proof_enabled:
+            args.error(f'--parser-only with --case {opts.case} requires {proof_option}')
     if opts.replay_directory and (not opts.parser_only or opts.proof_rpc_block_number
                                   or opts.proof_rpc_storage_batch_size is not None or opts.restart_owner):
         args.error('--replay-directory requires --parser-only and uses the captured restart and proof settings')

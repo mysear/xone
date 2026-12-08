@@ -26,7 +26,7 @@ pub use normal_stream::{StreamEvidence, StreamStatus};
 mod catalog_discovery;
 pub use catalog_discovery::verify_discovery_export;
 #[path = "scope_transition.rs"]
-mod scope_transition;
+pub(crate) mod scope_transition;
 #[path = "service_checkpoint.rs"]
 mod checkpoint;
 #[path = "service_scope_runtime.rs"]
@@ -1626,8 +1626,9 @@ async fn history_native_banks(
                 "WAL_ARCHIVED_BANK_PIN" => StatusCode::BAD_REQUEST,
                 "WAL_ARCHIVED_SEGMENT_NOT_FOUND" | "WAL_ARCHIVED_BANK_NOT_FOUND" => StatusCode::NOT_FOUND,
                 "WAL_SEGMENT_EXPECTED_CHECKSUM" | "WAL_ARCHIVED_BANK_DISCONTINUITY" => StatusCode::CONFLICT,
-                "WAL_ARCHIVED_BANK_REPORT_LIMIT" => StatusCode::PAYLOAD_TOO_LARGE,
+                "WAL_ARCHIVED_BANK_REPORT_LIMIT" | "WAL_SCOPE_TRANSITION_PARENT_LIMIT" => StatusCode::PAYLOAD_TOO_LARGE,
                 "WAL_ARCHIVED_BANK_DEADLINE" => StatusCode::GATEWAY_TIMEOUT,
+                code if code.starts_with("WAL_SCOPE_TRANSITION_") || code.starts_with("STREAM_SCOPE_TRANSITION_") => StatusCode::CONFLICT,
                 _ => return failure(error).into_response(),
             };
             (status, Json(json!({"error":error.0}))).into_response()

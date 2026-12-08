@@ -3569,6 +3569,8 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     let stream = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
     stream.connect_timeout_ms = 2_000;
     stream.idle_timeout_ms = 3_000;
+    stream.max_wal_records = 9;
+    stream.max_replay_records = 8;
     let mut pool = h.catalog.pools[0].clone();
     let old = pool.id.clone();
     let id = bs58::encode([42u8; 32]).into_string();
@@ -3660,8 +3662,11 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     h.send_block(&c, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
 
-    // The persisted predecessor is an exact native proof of the old scope.
+    // The raw predecessor proves a wider scope than the owner committed.
+    // Offline replay must project it using the previous owner's catalog.
+    h.accounts.insert(id.clone(), extra);
     let predecessor = native_manifest(&h, &c, 101);
+    let extra = h.accounts.remove(&id).unwrap();
     h.wire_versions.insert(old.clone(), 4);
     h.save_manifest(&predecessor);
     h.send_block(&c, 101, true).await;
@@ -3744,11 +3749,36 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     assert_eq!(transition["first_bank"]["slot"], 102);
     assert_eq!(transition["session_id"], next.session);
     assert_eq!(transition["previous_manifest_sha256"], xone_domain::hash(&predecessor).unwrap());
+
+    let terminal = native_manifest(&h, &next, 103);
+    h.save_manifest(&terminal);
+    h.send_block(&next, 103, true).await;
+    let after_rotation = h.connection().await;
+    let archives = h.directory.0.join("state/yellowstone/solana-localnet.archives");
+    let segment = std::fs::read_dir(archives).unwrap().next().unwrap().unwrap().path();
     parser.close().await;
     http.close().await;
     drop(parser);
     drop(c);
     drop(next);
+    drop(after_rotation);
+
+    let seal: Value = serde_json::from_slice(&std::fs::read(segment.join("OWNER_SEGMENT.json")).unwrap()).unwrap();
+    let checksum = seal["checksum"].as_str().unwrap();
+    let report = verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum).unwrap();
+    assert_eq!(report["banks"][2]["scope_transition"], *transition);
+    assert!(report["banks"][3]["scope_transition"].is_null());
+
+    let transition_directory = segment.join("SCOPE_TRANSITIONS");
+    let old_digest = transition["previous_manifest_sha256"].as_str().unwrap();
+    let old_raw = std::fs::read_dir(transition_directory).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().contains(old_digest))
+        .unwrap();
+    let mut altered = predecessor;
+    altered.timestamp_ms += 1;
+    write_json(&old_raw, &altered);
+    assert!(verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

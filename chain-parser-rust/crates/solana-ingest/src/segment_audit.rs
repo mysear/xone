@@ -2,6 +2,7 @@
 use crate::{
     bank_manifest::{AdmittedCatalog, BankManifest},
     owner_scope::NativeManifestRef,
+    service::scope_transition::ScopeTransitionProof,
     stream::{
         account_fingerprint, bank_account_state, project_yellowstone, Admission, BankAccountState, BankId, CapturedFrame, CommittedBank,
         FrameWal, FrameWalLimits, ProjectedEvent, SkippedRangeProof, SourceSession,
@@ -79,6 +80,7 @@ struct PendingBank {
     pool_ids: Vec<String>,
     parent_state: Option<BankAccountState>,
     native_transactions: Option<NativeTransactionWitness>,
+    scope_transition: Option<ScopeTransitionProof>,
 }
 #[derive(Serialize)]
 struct ReplayedBank {
@@ -98,6 +100,8 @@ struct ReplayedBank {
     transaction_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_transactions: Option<NativeTransactionWitness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope_transition: Option<ScopeTransitionProof>,
 }
 
 #[derive(Serialize)]
@@ -224,6 +228,7 @@ fn materialize_bank(
 struct Replay<'a> {
     chain: &'a Chain,
     cfg: &'a YellowstoneConfig,
+    segment: &'a Path,
     catalog: Option<(String, AdmittedCatalog)>,
     catalog_directory: PathBuf,
     legacy_catalog_path: PathBuf,
@@ -438,6 +443,7 @@ impl Replay<'_> {
                 account_version_count: bank.account_versions.len(),
                 transaction_count: bank.transactions.len(),
                 native_transactions: proof.native_transactions,
+                scope_transition: proof.scope_transition,
             });
         }
         Ok(())
@@ -491,6 +497,43 @@ impl Replay<'_> {
         {
             return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
         }
+        if let Some(transition) = &reference.scope_transition {
+            if self.assembler.is_some()
+                || !transition.matches_first_manifest(
+                    &reference.filename, &reference.blockhash, &reference.sha256,
+                )
+            {
+                return Err(err("WAL_SCOPE_TRANSITION_ANCHOR"));
+            }
+            let origin = transition.previous_native.as_ref()
+                .ok_or_else(|| err("WAL_SCOPE_TRANSITION_ORIGIN"))?;
+            // If the preceding session is in this segment, its audited WAL
+            // receipt must match the older owner boundary pinned by the proof.
+            if self.banks.iter().any(|bank| bank.session_id == origin.session_id)
+                && !self.banks.iter().any(|bank| {
+                    bank.session_id == origin.session_id
+                        && bank.source_id == origin.source_id
+                        && bank.wal_generation == origin.wal_generation
+                        && bank.cursor.sequence == origin.wal_cursor
+                        && bank.cursor.record_sha256 == origin.wal_record_sha256
+                        && bank.bank.bank_id == origin.bank_id
+                        && bank.bank.slot == transition.previous().block.number_or_slot
+                        && bank.blockhash == transition.previous().block.hash
+                        && bank.manifest_sha256 == transition.previous_manifest_sha256()
+                        && bank.catalog_identity == origin.catalog_identity
+                })
+            {
+                return Err(err("WAL_SCOPE_TRANSITION_ORIGIN"));
+            }
+            check_archive_deadline(cancelled)?;
+            let (old_raw, old_catalog) = wal_segments::read_scope_parent(
+                self.segment, transition, self.cfg.max_manifest_bytes as u64,
+            )?;
+            transition.reverify(
+                self.chain, &old_catalog, &old_raw, &proof, self.limits.max_updates,
+                || check_archive_deadline(cancelled),
+            )?;
+        }
         let parent_state = self.target_banks.iter().any(|(slot, hash)| {
             *slot == bank.slot && *hash == reference.blockhash
         }).then(|| {
@@ -532,6 +575,7 @@ impl Replay<'_> {
                 pool_ids: reference.pool_ids,
                 parent_state,
                 native_transactions: proof.manifest.native_transactions,
+                scope_transition: reference.scope_transition,
             },
         );
         Ok(())
@@ -814,9 +858,11 @@ fn replay_archived_segment(
         return Err(err("WAL_SEGMENT_OWNER_BINDING"));
     }
     let directory = segment.join("NATIVE_MANIFESTS");
+    wal_segments::check_scope_parent_inventory(segment, &manifest.native_refs)?;
     let mut replay = Replay {
         chain,
         cfg,
+        segment,
         catalog: None,
         catalog_directory: segment.join("NATIVE_CATALOGS"),
         legacy_catalog_path: config.resolve(&cfg.catalog_file),

@@ -157,6 +157,17 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
 
+区块解析阶段可单独采集和重放 `48157125–48157130` 的工厂窗口。采集保留双源原始 RPC 响应和摘要，重放用相同的正常 Go Parser 验证准入前拒绝、原生创池和初始化、重启后恢复、连续提交及 Swap 事实。
+
+```sh
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case slipstream-swaps-follow --slipstream-state-proof --parser-only --restart-owner \
+  --parser-bin chain-parser-go/bin/chain-parser-go --capture-directory /path/to/slipstream-capture
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case slipstream-swaps-follow --slipstream-state-proof --parser-only \
+  --parser-bin chain-parser-go/bin/chain-parser-go --replay-directory /path/to/slipstream-capture
+```
+
 <a id="polygon-v2-swaps"></a>
 
 ### Polygon Uniswap V2 与 QuickSwap V2 Swap

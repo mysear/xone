@@ -1,7 +1,9 @@
 //! Normal Parser-owned public Yellowstone ingestion. All owner publication goes
 //! through Parser::commit_snapshot; raw receipts and independent proofs are separate.
 use super::*;
-use super::scope_transition::{reconstruct_committed_scope, verify_parent_transition, ScopeTransitionProof};
+use super::scope_transition::{
+    previous_scope, reconstruct_committed_scope, verify_parent_transition, ScopeTransitionProof,
+};
 use crate::{
     async_frame_wal::StreamWalWriter,
     bank_manifest::{AdmittedCatalog, BankManifest, VerifiedManifest},
@@ -44,6 +46,12 @@ pub struct StreamStatus {
 struct PendingBank {
     proof: VerifiedManifest,
     receive_timestamp_ms: u64,
+}
+
+struct ReplayedScopeTransition {
+    proof: ScopeTransitionProof,
+    previous_manifest: BankManifest,
+    previous_catalog: AdmittedCatalog,
 }
 /// Stored inside Snapshot.source so the existing prepared Unit, local owner DB,
 /// Kafka JournalUnit and bootstrap all bind the same immutable evidence hashes.
@@ -208,7 +216,14 @@ impl Parser {
         }
         let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
         match self.load_scope_manifest(cfg, &path, &previous, &evidence) {
-            Ok(manifest) => Ok(manifest.version >= 2),
+            Ok((manifest, archive)) if manifest.version >= 2 => {
+                match self.load_scope_catalog(chain, cfg, &path, &archive, &evidence) {
+                    Ok(_) => Ok(true),
+                    Err(error) if error.0 == "STREAM_SCOPE_TRANSITION_OLD_CATALOG_UNAVAILABLE" => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(_) => Ok(false),
             Err(error) if error.0 == "STREAM_SCOPE_TRANSITION_OLD_MANIFEST_UNAVAILABLE" => Ok(false),
             Err(error) => Err(error),
         }
@@ -220,12 +235,13 @@ impl Parser {
         wal_path: &std::path::Path,
         previous: &Snapshot,
         previous_evidence: &StreamEvidence,
-    ) -> Result<BankManifest> {
+    ) -> Result<(BankManifest, std::path::PathBuf)> {
         let chain = &previous.reference.block.chain_key;
         let commit = self.stores[chain].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
             .recover_committed_wal()?;
         let filename = format!("{}-{}-{}.json", previous_evidence.session_id, previous.reference.block.number_or_slot, previous_evidence.bank_id);
-        if !previous_evidence.session_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        if previous_evidence.session_id.is_empty()
+            || !previous_evidence.session_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             || commit.session_id != previous_evidence.session_id || commit.cursor.sequence != previous_evidence.wal_cursor
         {
             return Err(err("STREAM_SCOPE_TRANSITION_SOURCE_CHANGED"));
@@ -233,7 +249,7 @@ impl Parser {
         let archive = wal_path.with_extension("archives").join(crate::wal_segments::owner_segment_name(&commit));
         for path in [wal_path.join("CAPTURED_MANIFESTS"), wal_path.join("NATIVE_MANIFESTS"), archive.join("NATIVE_MANIFESTS")] {
             match crate::bank_manifest::read_bounded::<BankManifest>(&path.join(&filename), cfg.max_manifest_bytes) {
-                Ok(manifest) => return Ok(manifest),
+                Ok(manifest) => return Ok((manifest, archive)),
                 Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => (),
                 Err(error) => return Err(error),
             }
@@ -241,28 +257,61 @@ impl Parser {
         Err(err("STREAM_SCOPE_TRANSITION_OLD_MANIFEST_UNAVAILABLE"))
     }
 
+    fn load_scope_catalog(
+        &self,
+        chain: &Chain,
+        cfg: &YellowstoneConfig,
+        wal_path: &std::path::Path,
+        archived: &std::path::Path,
+        evidence: &StreamEvidence,
+    ) -> Result<AdmittedCatalog> {
+        let identity = &evidence.catalog_identity;
+        if !xone_domain::native_valuation::canonical_hex(identity, 32) {
+            return Err(err("STREAM_SCOPE_TRANSITION_OLD_CATALOG_BINDING"));
+        }
+        for root in [wal_path, archived] {
+            let path = root.join("NATIVE_CATALOGS").join(format!("{identity}.json"));
+            match AdmittedCatalog::load(&path, chain, cfg) {
+                Ok(catalog) if catalog.identity()? == *identity => return Ok(catalog),
+                Ok(_) => return Err(err("STREAM_SCOPE_TRANSITION_OLD_CATALOG_BINDING")),
+                Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => (),
+                Err(error) => return Err(error),
+            }
+        }
+        // Legacy exact catalogs can be reused only when they still equal the
+        // identity sealed in the old owner receipt.
+        match AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg) {
+            Ok(catalog) if catalog.identity()? == *identity => Ok(catalog),
+            Ok(_) => Err(err("STREAM_SCOPE_TRANSITION_OLD_CATALOG_UNAVAILABLE")),
+            Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => {
+                Err(err("STREAM_SCOPE_TRANSITION_OLD_CATALOG_UNAVAILABLE"))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn prove_replayed_scope(
         &self,
+        chain: &Chain,
         cfg: &YellowstoneConfig,
         wal_path: &std::path::Path,
         previous: &Snapshot,
         previous_evidence: &StreamEvidence,
         target: &VerifiedManifest,
         stop: &tokio::sync::watch::Receiver<bool>,
-    ) -> Result<ScopeTransitionProof> {
-        let chain = &previous.reference.block.chain_key;
-        let manifest = self.load_scope_manifest(cfg, wal_path, previous, previous_evidence)?;
+    ) -> Result<ReplayedScopeTransition> {
+        let (manifest, archived) = self.load_scope_manifest(cfg, wal_path, previous, previous_evidence)?;
         if manifest.version < 2 {
             return Err(err("STREAM_SCOPE_TRANSITION_OLD_NATIVE_WRITES_REQUIRED"));
         }
-        let cached = self.certified.lock().map_err(|_| err("SCOPE_CACHE_LOCK"))?
-            .get(chain).filter(|material| material.source == previous.source).map(|material| material.bank.clone());
+        let catalog = self.load_scope_catalog(chain, cfg, wal_path, &archived, previous_evidence)?;
+        let scope = previous_scope(chain, &catalog, previous_evidence, &manifest)?;
         let check = || check_account_state_stop(stop);
-        let old = match cached {
-            Some(bank) => bank,
-            None => Arc::new(reconstruct_committed_scope(&previous.reference, previous_evidence, &manifest, cfg.max_stream_updates, check)?),
-        };
-        verify_parent_transition(&previous.reference, previous_evidence, &old, &manifest, target, cfg.max_stream_updates, check)
+        // Even a warm cache must produce a certificate reproducible from the
+        // same durable inputs that the offline verifier will receive.
+        let old = reconstruct_committed_scope(&previous.reference, previous_evidence, &manifest, scope.as_ref(), cfg.max_stream_updates, check)?;
+        let proof = verify_parent_transition(&previous.reference, previous_evidence, &old, &manifest, target, cfg.max_stream_updates, check)?;
+        Ok(ReplayedScopeTransition { proof, previous_manifest: manifest, previous_catalog: catalog })
     }
     pub(super) fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
         let chain = catalog.chain(chain);
@@ -561,13 +610,14 @@ impl Parser {
             max_updates: cfg.max_stream_updates,
         };
         let mut wal = FrameWal::open(&path, &chain.key, wal_limits)?;
-        let (durable_commit, budget_reached, mut captured_manifest_bytes) = {
+        let (durable_commit, budget_reached, mut captured_manifest_bytes, mut scope_parent_bytes) = {
             let _actor = self.chain_actors[&chain.key].lock().await;
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
             let refs = store.active_manifest_refs()?;
             let captured_bytes = crate::wal_segments::prune_captured_manifests(&path, &refs)?;
+            let scope_parent_bytes = crate::wal_segments::prune_scope_parents(&path, &refs)?;
             let proof = if refs.is_empty() {
                 None
             } else {
@@ -583,7 +633,7 @@ impl Parser {
                     wal.retained_bytes() as u64,
                     crate::wal_segments::catalog_bytes(&path)?,
                 )?;
-            (proof, budget_reached, captured_bytes)
+            (proof, budget_reached, captured_bytes, scope_parent_bytes)
         };
         let recovered = wal.recovery_cursor();
         let interrupted_rotation = path
@@ -749,7 +799,11 @@ impl Parser {
             let has_failover = !cfg.failover_sources.is_empty();
             let mut refresh = tokio::time::interval(Duration::from_millis((native_request.ttl / 4).max(1)));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let anchor = |proof: &VerifiedManifest, record: &CapturedFrame, stop: &tokio::sync::watch::Receiver<bool>| {
+            let anchor = |proof: &VerifiedManifest,
+                          record: &CapturedFrame,
+                          stop: &tokio::sync::watch::Receiver<bool>,
+                          remaining_native_bytes: u64,
+                          scope_parent_bytes: &mut u64| {
                 let parent_state = bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?;
                 let previous = self.stores[&chain.key]
                     .lock()
@@ -767,12 +821,11 @@ impl Parser {
                         && old.operator_catalog_identity.as_ref().unwrap_or(&old.catalog_identity) == &operator_identity
                         && old.bank_account_state.as_ref().is_some_and(|old| old.scope_sha256 != parent_state.scope_sha256)
                 }) {
-                    match self.prove_replayed_scope(cfg, &path, previous, old, proof, stop) {
-                        Ok(certificate) => {
-                            scope_transition = Some((previous.reference.clone(), old.manifest_sha256.clone(), certificate));
-                        }
+                    match self.prove_replayed_scope(chain, cfg, &path, previous, old, proof, stop) {
+                        Ok(transition) => scope_transition = Some(transition),
                         Err(error) if from.is_none() && matches!(error.0.as_str(),
-                            "STREAM_SCOPE_TRANSITION_OLD_MANIFEST_UNAVAILABLE" | "STREAM_SCOPE_TRANSITION_OLD_NATIVE_WRITES_REQUIRED"
+                            "STREAM_SCOPE_TRANSITION_OLD_MANIFEST_UNAVAILABLE" | "STREAM_SCOPE_TRANSITION_OLD_CATALOG_UNAVAILABLE"
+                                | "STREAM_SCOPE_TRANSITION_OLD_NATIVE_WRITES_REQUIRED"
                         ) => (),
                         Err(error) => return Err(error),
                     }
@@ -794,6 +847,27 @@ impl Parser {
                     proof.scope.clone(),
                     record.wal_generation,
                 )?;
+                let scope_transition = if let Some(transition) = scope_transition {
+                    let staged = crate::wal_segments::persist_scope_parent(
+                        &path,
+                        &transition.proof,
+                        &transition.previous_manifest,
+                        &transition.previous_catalog,
+                        remaining_native_bytes.saturating_sub(proof.source_bytes as u64),
+                    );
+                    *scope_parent_bytes = match staged {
+                        Err(error) if error.0 == "WAL_SCOPE_TRANSITION_PARENT_LIMIT"
+                            && remaining_native_bytes == max_capture_bytes
+                            && *scope_parent_bytes == 0 =>
+                        {
+                            return Err(err("STREAM_SCOPE_TRANSITION_PARENT_BUDGET"));
+                        }
+                        result => result?,
+                    };
+                    Some(transition.proof)
+                } else {
+                    None
+                };
                 Ok::<_, xone_domain::Error>((assembler, (proof.parent.anchor.clone(), parent_state), scope_transition))
             };
             'receive_session: loop {
@@ -978,7 +1052,10 @@ impl Parser {
                                     }
                                     // Initialize at the first held cursor. All frames are
                                     // still projected in their original durable order.
-                                    let (new_assembler, evidence, transition) = anchor(&anchor_proof, &record, stop)?;
+                                    let (new_assembler, evidence, transition) = anchor(
+                                        &anchor_proof, &record, stop,
+                                        max_capture_bytes.saturating_sub(captured_manifest_bytes), &mut scope_parent_bytes,
+                                    )?;
                                     assembly_scope = anchor_proof.scope;
                                     initial_parent = Some(evidence);
                                     initial_scope_transition = transition;
@@ -1118,7 +1195,10 @@ impl Parser {
                             return Err(err("BANK_MANIFEST_STALE"));
                         }
                         if assembler.is_none() {
-                            let (a, evidence, transition) = anchor(&proof, &record, stop)?;
+                            let (a, evidence, transition) = anchor(
+                                &proof, &record, stop,
+                                max_capture_bytes.saturating_sub(captured_manifest_bytes), &mut scope_parent_bytes,
+                            )?;
                             initial_parent = Some(evidence);
                             initial_scope_transition = transition;
                             assembly_scope = proof.scope.clone();
@@ -1169,7 +1249,7 @@ impl Parser {
                         &filename,
                         &proof.manifest,
                         cfg.max_manifest_bytes,
-                        max_capture_bytes.saturating_sub(captured_manifest_bytes),
+                        max_capture_bytes.saturating_sub(captured_manifest_bytes).saturating_sub(scope_parent_bytes),
                     )?;
                     captured_manifest_bytes += captured_bytes;
                     let replay_waits_for_fresh_bank = from.is_some()
@@ -1195,6 +1275,7 @@ impl Parser {
                             pool_ids: proof.pool_ids,
                             load_pool_ids: Vec::new(),
                             catalog_identity: identity.clone(),
+                            scope_transition: None,
                         });
                         continue;
                     }
@@ -1238,6 +1319,7 @@ impl Parser {
                             pool_ids: proof.pool_ids,
                             load_pool_ids: Vec::new(),
                             catalog_identity: identity.clone(),
+                            scope_transition: None,
                         });
                         finalized_notices.retain(|&slot, _| slot >= committed.bank.slot);
                         bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
@@ -1278,7 +1360,7 @@ impl Parser {
                         catalog_identity: identity.clone(),
                         operator_catalog_identity: (operator_identity != identity).then(|| operator_identity.clone()),
                         scope_transition: if published_in_session { None } else {
-                            initial_scope_transition.as_ref().map(|(_, _, certificate)| certificate.clone())
+                            initial_scope_transition.clone()
                         },
                     };
                     snapshot.source =
@@ -1334,9 +1416,9 @@ impl Parser {
                         if !published_in_session {
                             let (parent, parent_state) = initial_parent.as_ref()
                                 .ok_or_else(|| err("STREAM_ANCHOR"))?;
-                            if let Some((reference, manifest, _)) = &initial_scope_transition {
-                                if durable.as_ref().is_none_or(|snapshot| &snapshot.reference != reference)
-                                    || durable_evidence.as_ref().is_none_or(|evidence| &evidence.manifest_sha256 != manifest)
+                            if let Some(transition) = &initial_scope_transition {
+                                if durable.as_ref().is_none_or(|snapshot| &snapshot.reference != transition.previous())
+                                    || durable_evidence.as_ref().is_none_or(|evidence| evidence.manifest_sha256 != transition.previous_manifest_sha256())
                                 {
                                     return Err(err("STREAM_SCOPE_TRANSITION_SOURCE_CHANGED"));
                                 }
@@ -1455,7 +1537,7 @@ impl Parser {
             .map_err(|_| err("SOURCE_REFS_LOCK"))?
             .clear();
         let capacity_reached = result.as_ref().is_err_and(|error| {
-            matches!(error.0.as_str(), "STREAM_WAL_CAPACITY" | "WAL_NATIVE_CAPTURE_CAPACITY")
+            matches!(error.0.as_str(), "STREAM_WAL_CAPACITY" | "WAL_NATIVE_CAPTURE_CAPACITY" | "WAL_SCOPE_TRANSITION_PARENT_LIMIT")
         });
         if rotation.is_some() || capacity_reached {
             let _actor = self.chain_actors[&chain.key].lock().await;

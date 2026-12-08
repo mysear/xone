@@ -2,6 +2,7 @@
 //! commit proof share the owner apply WriteBatch. No file store participates.
 use crate::{
     scope::{scope_store::*, *},
+    service::scope_transition::ScopeTransitionProof,
     store::Store,
 };
 use rocksdb::WriteBatch;
@@ -76,8 +77,15 @@ impl Ledger {
         } else {
             source.manifest_pool_ids
         };
-        for reference in source.intermediate_manifests.into_iter().chain(std::iter::once(
-            NativeManifestRef {
+        // The anchor can be an intermediate Bank earlier than the first live
+        // publication. Retain the certificate on its exact native reference.
+        let mut transition = source
+            .scope_transition
+            .filter(|proof| proof.previous_native.is_some());
+        let references = source
+            .intermediate_manifests
+            .into_iter()
+            .chain(std::iter::once(NativeManifestRef {
                 filename,
                 blockhash: block.hash.clone(),
                 sha256: source.manifest_sha256,
@@ -85,16 +93,33 @@ impl Ledger {
                 load_pool_ids,
                 catalog_identity: source.catalog_identity,
                 pool_ids,
-            },
-        )) {
+                scope_transition: None,
+            }));
+        for mut reference in references {
+            if reference.scope_transition.is_some() {
+                return Err(ScopeError::StoreConflict);
+            }
+            if transition.as_ref().is_some_and(|proof| {
+                proof.matches_first_manifest(&reference.filename, &reference.blockhash, &reference.sha256)
+            }) {
+                reference.scope_transition = transition.take();
+            }
             if let Some(existing) = self.manifests.get(&reference.filename) {
-                if existing.sha256 != reference.sha256 || existing.blockhash != reference.blockhash {
+                if existing.sha256 != reference.sha256
+                    || existing.blockhash != reference.blockhash
+                    || reference.scope_transition.as_ref().is_some_and(|proof| {
+                        existing.scope_transition.as_ref() != Some(proof)
+                    })
+                {
                     return Err(ScopeError::StoreConflict);
                 }
                 // Replay starts with the original scope even if a later publication reuses the Bank.
                 continue;
             }
             self.manifests.insert(reference.filename.clone(), reference);
+        }
+        if transition.is_some() {
+            return Err(ScopeError::StoreConflict);
         }
         Ok(())
     }
@@ -1347,6 +1372,8 @@ pub(crate) struct NativeManifestRef {
     pub load_pool_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub catalog_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_transition: Option<ScopeTransitionProof>,
 }
 
 const ARCHIVE_HANDOFFS_KEY: &[u8] = b"scope/native-archive-handoffs/v1";
@@ -1528,6 +1555,7 @@ mod budget_tests {
             pool_ids: Vec::new(),
             load_pool_ids: Vec::new(),
             catalog_identity: String::new(),
+            scope_transition: None,
         };
         let ledger = Ledger {
             version: 1,

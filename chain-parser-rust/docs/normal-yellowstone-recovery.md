@@ -598,10 +598,13 @@ never gate current scope readiness.
 
 Yellowstone transport replay checks the first manifest's parent slot, block
 hash and complete account state against the last committed owner receipt. Its
-state digest omits source-local write versions and Bank IDs. An older receipt
-without the digest, or a changed account scope, requires a HEAD_FIRST baseline.
-A manifest claiming the same parent Bank and account scope with different
-account contents is rejected even during HEAD_FIRST.
+state digest omits source-local write versions and Bank IDs. For an automatic
+scope change under the same operator catalog, the Parser reconstructs the old
+committed account scope and verifies the contents of all accounts shared with
+the new scope at the same canonical parent. It checks each source's native write
+versions within its own session. An older receipt without usable native evidence
+can establish a HEAD_FIRST baseline. Conflicting contents for a provable shared
+parent are rejected, including during HEAD_FIRST.
 
 ## WAL checkpoint and whole-segment retention
 
@@ -706,8 +709,16 @@ and WAL generation. The last reconstructed Bank must match the sealed owner
 receipt, including the cursor and its record digest. The report includes each
 replayed Bank's anchors and manifest digest and counts raw frames outside
 assembled ranges, including the tail of an abandoned session. A Bank with
-missing evidence inside an assembled range fails verification. A change in
-captured scope requires an archive and configuration that describe that scope.
+missing evidence inside an assembled range fails verification. A sealed scope
+transition binds its receipt to the first native Bank in the new session, even
+if that Bank preceded publication. Its segment retains the previous native
+manifest and effective catalog in `SCOPE_TRANSITIONS`, within the segment byte
+budget. The auditor independently projects the old account scope, verifies
+its native versions, and compares shared accounts with the new session's
+canonical parent. A missing or altered dependency fails verification. A
+verified receipt appears as `scope_transition` on the corresponding Bank in
+the segment report. The audit needs only that sealed segment and its pinned
+checksum even after an older segment is evicted.
 One segment can contain validated Banks from different configured sources.
 Sealing binds each saved manifest to the source recorded in its WAL session.
 Segments created before local capture can still require the manifest files in

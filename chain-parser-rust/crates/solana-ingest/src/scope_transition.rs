@@ -1,7 +1,7 @@
 //! Proof of a shared canonical parent when the native account scope changes.
 use super::StreamEvidence;
 use crate::{
-    bank_manifest::{key, BankManifest, VerifiedManifest},
+    bank_manifest::{key, AdmittedCatalog, BankManifest, VerifiedManifest},
     stream::{
         account_fingerprint, bank_account_state, AccountUpdate, BankAccountState, BankAnchor,
         BankId, CommittedBank, ExpectedAccountVersion, Pubkey,
@@ -12,7 +12,39 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use xone_config::Chain;
 use xone_domain::{err, hash, Result, SnapshotRef};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopeTransitionOrigin {
+    pub(crate) source_id: String,
+    pub(crate) session_id: String,
+    pub(crate) bank_id: u64,
+    pub(crate) wal_generation: u64,
+    pub(crate) wal_cursor: u64,
+    pub(crate) wal_record_sha256: String,
+    pub(crate) catalog_identity: String,
+    pub(crate) catalog_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) manifest_pool_ids: Vec<String>,
+}
+
+impl From<&StreamEvidence> for ScopeTransitionOrigin {
+    fn from(evidence: &StreamEvidence) -> Self {
+        Self {
+            source_id: evidence.source_id.clone(),
+            session_id: evidence.session_id.clone(),
+            bank_id: evidence.bank_id,
+            wal_generation: evidence.wal_generation,
+            wal_cursor: evidence.wal_cursor,
+            wal_record_sha256: evidence.wal_record_sha256.clone(),
+            catalog_identity: evidence.catalog_identity.clone(),
+            catalog_revision: evidence.catalog_revision,
+            manifest_pool_ids: evidence.manifest_pool_ids.clone(),
+        }
+    }
+}
 
 /// Compact owner evidence. Recheck it by reconstructing the old committed Bank,
 /// loading the new native manifest, and recomputing this certificate.
@@ -23,6 +55,8 @@ pub(crate) struct ScopeTransitionProof {
     previous: SnapshotRef,
     previous_manifest_sha256: String,
     previous_accounts: BankAccountState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_native: Option<ScopeTransitionOrigin>,
     source_id: String,
     session_id: String,
     first_bank: BankId,
@@ -33,7 +67,91 @@ pub(crate) struct ScopeTransitionProof {
     shared_count: usize,
 }
 
-pub(super) fn verify_parent_transition(
+impl ScopeTransitionProof {
+    pub(crate) fn previous(&self) -> &SnapshotRef {
+        &self.previous
+    }
+
+    pub(crate) fn previous_manifest_sha256(&self) -> &str {
+        &self.previous_manifest_sha256
+    }
+
+    pub(crate) fn previous_evidence(&self) -> Option<StreamEvidence> {
+        let previous = self.previous_native.as_ref()?;
+        Some(StreamEvidence {
+            version: 1,
+            kind: "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK".into(),
+            source_id: previous.source_id.clone(),
+            session_id: previous.session_id.clone(),
+            proto_commit: crate::stream::PROJECTION_SCHEMA_COMMIT.into(),
+            bank_id: previous.bank_id,
+            wal_generation: previous.wal_generation,
+            wal_cursor: previous.wal_cursor,
+            wal_record_sha256: previous.wal_record_sha256.clone(),
+            manifest_sha256: self.previous_manifest_sha256.clone(),
+            manifest_bytes: 0,
+            manifest_pool_ids: previous.manifest_pool_ids.clone(),
+            intermediate_manifests: Vec::new(),
+            bank_account_state: Some(self.previous_accounts.clone()),
+            finalized_witness: None,
+            catalog_revision: previous.catalog_revision,
+            catalog_identity: previous.catalog_identity.clone(),
+            operator_catalog_identity: None,
+            scope_transition: None,
+        })
+    }
+
+    pub(crate) fn matches_first_manifest(
+        &self,
+        filename: &str,
+        blockhash: &str,
+        sha: &str,
+    ) -> bool {
+        self.first_bank_blockhash == blockhash
+            && self.first_manifest_sha256 == sha
+            && crate::wal_segments::manifest_filename_key(filename).is_some_and(
+                |(session, bank)| self.session_id == session && self.first_bank == bank,
+            )
+    }
+
+    pub(crate) fn reverify(
+        &self,
+        chain: &Chain,
+        catalog: &AdmittedCatalog,
+        old_raw: &BankManifest,
+        new_verified: &VerifiedManifest,
+        max_accounts: usize,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let evidence = self
+            .previous_evidence()
+            .ok_or_else(|| err("STREAM_SCOPE_TRANSITION_ORIGIN_MISSING"))?;
+        let scope = previous_scope(chain, catalog, &evidence, old_raw)?;
+        let old_bank = reconstruct_committed_scope(
+            &self.previous,
+            &evidence,
+            old_raw,
+            scope.as_ref(),
+            max_accounts,
+            &check,
+        )?;
+        let reconstructed = verify_parent_transition(
+            &self.previous,
+            &evidence,
+            &old_bank,
+            old_raw,
+            new_verified,
+            max_accounts,
+            check,
+        )?;
+        if reconstructed != *self {
+            return Err(err("STREAM_SCOPE_TRANSITION_PROOF_CONFLICT"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn verify_parent_transition(
     previous: &SnapshotRef,
     previous_evidence: &StreamEvidence,
     old_bank: &CommittedBank,
@@ -139,6 +257,7 @@ pub(super) fn verify_parent_transition(
         previous: previous.clone(),
         previous_manifest_sha256: previous_evidence.manifest_sha256.clone(),
         previous_accounts,
+        previous_native: Some(previous_evidence.into()),
         source_id: manifest.source_id.clone(),
         session_id: manifest.session_id.clone(),
         first_bank: manifest.bank.anchor().bank,
@@ -150,13 +269,79 @@ pub(super) fn verify_parent_transition(
     })
 }
 
-/// Recover the complete committed scope without a cached ScopeMaterial. The
-/// retained v2+ manifest must cover the precise old scope committed by the owner.
-/// A legacy v1 manifest can still be verified with a WAL-reconstructed Bank.
-pub(super) fn reconstruct_committed_scope(
+fn check_catalog(
+    chain: &Chain,
+    catalog: &AdmittedCatalog,
+    evidence: &StreamEvidence,
+    manifest: &BankManifest,
+) -> Result<()> {
+    if catalog.version != 1
+        || catalog.revision == 0
+        || catalog.revision != evidence.catalog_revision
+        || chain.key != catalog.chain_key
+        || chain.genesis_hash != catalog.genesis_hash
+        || catalog.chain_key != manifest.chain_key
+        || catalog.genesis_hash != manifest.genesis_hash
+        || catalog.identity()? != evidence.catalog_identity
+        || manifest.catalog_identity != evidence.catalog_identity
+    {
+        return Err(err("STREAM_SCOPE_TRANSITION_OLD_CATALOG_BINDING"));
+    }
+    Ok(())
+}
+
+/// Resolve the exact owner account keys against the old effective catalog. The
+/// committed manifest pool IDs may include dependencies for unpublished pools.
+pub(crate) fn committed_scope_projection(
+    chain: &Chain,
+    catalog: &AdmittedCatalog,
+    evidence: &StreamEvidence,
+    manifest: &BankManifest,
+) -> Result<BTreeSet<Pubkey>> {
+    check_catalog(chain, catalog, evidence, manifest)?;
+    let pool_ids: BTreeSet<_> = evidence.manifest_pool_ids.iter().collect();
+    let mut old = catalog.chain(chain);
+    old.pools.retain(|pool| pool_ids.contains(&pool.id));
+    let found: BTreeSet<_> = old.pools.iter().map(|pool| &pool.id).collect();
+    if pool_ids.is_empty()
+        || pool_ids.len() != evidence.manifest_pool_ids.len()
+        || found != pool_ids
+        || old.pools.len() != found.len()
+    {
+        return Err(err("STREAM_SCOPE_TRANSITION_OLD_CATALOG_SCOPE"));
+    }
+    let scope = crate::rpc::required_scope(&old)?
+        .iter()
+        .map(|id| key(id))
+        .collect::<Result<BTreeSet<_>>>()?;
+    if scope.is_empty() {
+        return Err(err("STREAM_SCOPE_TRANSITION_ACCOUNT_SCOPE"));
+    }
+    Ok(scope)
+}
+
+pub(super) fn previous_scope(
+    chain: &Chain,
+    catalog: &AdmittedCatalog,
+    evidence: &StreamEvidence,
+    manifest: &BankManifest,
+) -> Result<Option<BTreeSet<Pubkey>>> {
+    if evidence.manifest_pool_ids.is_empty() {
+        // Earlier evidence cannot authorize a projection. Accept only when
+        // replaying the entire raw scope reproduces the committed digest.
+        check_catalog(chain, catalog, evidence, manifest)?;
+        return Ok(None);
+    }
+    committed_scope_projection(chain, catalog, evidence, manifest).map(Some)
+}
+
+/// Recover the complete committed account scope from a retained v2+ manifest.
+/// A projection filters wider native rows before replaying the old Bank.
+pub(crate) fn reconstruct_committed_scope(
     previous: &SnapshotRef,
     previous_evidence: &StreamEvidence,
     manifest: &BankManifest,
+    scope: Option<&BTreeSet<Pubkey>>,
     max_accounts: usize,
     check: impl Fn() -> Result<()>,
 ) -> Result<CommittedBank> {
@@ -172,6 +357,11 @@ pub(super) fn reconstruct_committed_scope(
     let mut accounts = BTreeMap::new();
     for row in &manifest.parent_accounts {
         check()?;
+        if let Some(scope) = scope {
+            if !scope.contains(&key(&row.pubkey)?) {
+                continue;
+            }
+        }
         let account = Arc::new(row.account()?);
         if !valid_version(&account.pubkey, &account, &parent)
             || accounts.insert(account.pubkey, account).is_some()
@@ -179,10 +369,18 @@ pub(super) fn reconstruct_committed_scope(
             return Err(err("STREAM_SCOPE_TRANSITION_OLD_VERSION"));
         }
     }
+    if scope.is_some_and(|scope| !accounts.keys().eq(scope.iter())) {
+        return Err(err("STREAM_SCOPE_TRANSITION_ACCOUNT_SCOPE"));
+    }
     let mut writes = BTreeMap::<Pubkey, Arc<AccountUpdate>>::new();
     let mut seen = BTreeSet::new();
     for row in &manifest.native_writes {
         check()?;
+        if let Some(scope) = scope {
+            if !scope.contains(&key(&row.pubkey)?) {
+                continue;
+            }
+        }
         let account = Arc::new(row.account()?);
         if account.bank != anchor.bank
             || !seen.insert((account.pubkey, account.write_version))
@@ -460,9 +658,15 @@ mod tests {
             "catalog_identity": "catalog", "manifest_sha256": hash(&old_manifest).unwrap(),
             "bank_account_state": bank_account_state(&rows(&old_manifest.parent_accounts), || Ok(())).unwrap(),
         })).unwrap();
-        let old =
-            reconstruct_committed_scope(&previous, &previous_evidence, &old_manifest, 4, || Ok(()))
-                .unwrap();
+        let old = reconstruct_committed_scope(
+            &previous,
+            &previous_evidence,
+            &old_manifest,
+            None,
+            4,
+            || Ok(()),
+        )
+        .unwrap();
         let new_parent = anchor(10, 105, "common");
         let target = manifest(
             "new",
@@ -522,9 +726,15 @@ mod tests {
 
         let mut no_shared = target;
         no_shared.parent_accounts[0] = row(4, &new_parent, 0);
-        let old =
-            reconstruct_committed_scope(&previous, &previous_evidence, &old_manifest, 4, || Ok(()))
-                .unwrap();
+        let old = reconstruct_committed_scope(
+            &previous,
+            &previous_evidence,
+            &old_manifest,
+            None,
+            4,
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             prove(&old, &verified(no_shared)).unwrap_err().0,
             "STREAM_SCOPE_TRANSITION_NO_SHARED_ACCOUNTS"

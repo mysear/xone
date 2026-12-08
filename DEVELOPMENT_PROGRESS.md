@@ -51,9 +51,11 @@ Solana 动态发现扩展至已批准部署下的经典 SPL Raydium CLMM 和 Orc
 
 既有 Raydium CLMM、Orca Whirlpool 池出旧 tick 窗口后，正常流暂停发布受影响的池。后台使用同源冻结 Bank 和独立 finalized 见证复核新窗口，资格和证据随待恢复记录一起原子更新。更晚的正常 owner Bank 完整覆盖新依赖后才可发布。静态窗口恢复独立于动态池发现开关。 [静态窗口恢复](chain-parser-rust/crates/solana-ingest/src/catalog_discovery_static_window.rs)
 
-在同一运营目录下调整有效范围时，若有旧 owner 的原生 V2 及以上证据，正常流尝试从已提交 Bank 的下一槽重播。它比较同一个规范父 Bank 在新旧范围中共有账户的状态，并在首次发布中保留证明。重建会话期间可短暂未就绪，无法证明连续性时按现有基线路径披露实际缺口。还需完成目录跨窗口的离线归档复验，并用真实主网来源完成阶段验收。 [正常流目录切换](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [范围连续性证明](chain-parser-rust/crates/solana-ingest/src/scope_transition.rs)
+在同一运营目录下调整有效范围时，若有旧 owner 的原生 V2 及以上证据，正常流尝试从已提交 Bank 的下一槽重播。它比较同一个规范父 Bank 在新旧范围中共有账户的状态，并在首次发布中保留证明。重建会话期间可短暂未就绪，无法证明连续性时按现有基线路径披露实际缺口。离线复验从同段归档读取新会话的首个 Bank、旧原生 manifest 和旧有效目录，投影并重建旧范围后重算证明。证明或依赖缺失、被替换时拒绝验证。此前已封存且无范围切换证明的旧归档仍可按原方式验证。真实主网阶段验收仍缺同节点 Yellowstone 与 V5 冻结 Bank 的联合证据。 [范围连续性证明](chain-parser-rust/crates/solana-ingest/src/scope_transition.rs) · [归档复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
 
 上轮配置与 Solana ingest 全目标、`source-evidence-rust` 二进制编译通过。本轮 Solana ingest 全目标编译、改动模块的格式和 Git 差异检查通过。新增原协议、范围变更和原始证据归档回归留待解析阶段代码齐备后统一执行。
+
+Base Slipstream 的动态发现窗口增加纯解析采集和离线重播。正常 Go Parser 使用固定主网窗口验证创池前不可用、原生创池和初始化回执、范围准入、复启隔离及后续四块的连续交易事实。该入口复用双源 RPC 响应留存，供阶段验收使用。此前有 11 个 EVM 组合的真实创池回执可离线重播。Base Slipstream 和 Avalanche LFJ 的动态窗口还需另行留存完整采集包。 [Slipstream 纯解析采集和重播](integration/README.md#base-aerodrome-slipstream-swap)
 
 2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 

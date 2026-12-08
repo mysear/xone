@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use xone_domain::{err, Result};
+#[path = "wal_scope_parents.rs"]
+mod scope_parents;
+pub(crate) use scope_parents::{persist_scope_parent, prune_scope_parents, read_scope_parent};
 const MAX_OWNER_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const FRAME_ONLY_MANIFEST: &str = "FRAME_ONLY_SEGMENT.json";
 const FRAME_ONLY_TEMP: &str = "FRAME_ONLY_SEGMENT.tmp";
@@ -25,11 +28,13 @@ pub(crate) fn configured_wal_path(config: &xone_config::ConfigSnapshot, chain: &
 
 pub(crate) fn catalog_bytes(active: &Path) -> Result<u64> {
     let catalogs = active.join("NATIVE_CATALOGS");
-    if catalogs.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
-        size(&catalogs)
+    let bytes = if catalogs.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+        size(&catalogs)?
     } else {
-        Ok(0)
-    }
+        0
+    };
+    bytes.checked_add(scope_parents::retained_bytes(active)?)
+        .ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))
 }
 
 pub(crate) fn rotation_needed(
@@ -198,6 +203,7 @@ pub(crate) fn rotate_frame_only(
         return Err(err("WAL_FRAME_ONLY_MANIFEST_BINDING"));
     }
     prune_captured_manifests(active, &[])?;
+    prune_scope_parents(active, &[])?;
     write_segment_manifest(active, FRAME_ONLY_MANIFEST, FRAME_ONLY_TEMP, &manifest, retention.max_bytes)?;
     archive_sealed_segment(active, &format!("frames-{}", manifest.checksum), retention)
 }
@@ -213,7 +219,8 @@ pub(crate) fn size(path: &Path) -> Result<u64> {
                 .ok_or_else(|| err("WAL_SEGMENT_BYTE_LIMIT"))?;
             entries += 1;
         } else if kind.is_dir()
-            && (item.file_name() == "NATIVE_MANIFESTS" || item.file_name() == "NATIVE_CATALOGS")
+            && (item.file_name() == "NATIVE_MANIFESTS" || item.file_name() == "NATIVE_CATALOGS"
+                || item.file_name() == scope_parents::DIRECTORY)
         {
             for native in std::fs::read_dir(item.path()).map_err(|_| err("WAL_SEGMENT_READ"))? {
                 let native = native.map_err(|_| err("WAL_SEGMENT_READ"))?;
@@ -303,6 +310,7 @@ pub(crate) fn recover_rotated_refs(
     }
     let native_archive = destination.join("NATIVE_MANIFESTS");
     check_native_inventory(&native_archive, refs)?;
+    verify_scope_parents(&destination, refs, max_bytes, cancelled)?;
     let max_read_bytes = usize::try_from(max_bytes).map_err(|_| err("WAL_SEGMENT_BYTE_LIMIT"))?;
     let mut checked_catalogs = BTreeSet::new();
     for reference in refs {
@@ -358,7 +366,20 @@ pub(crate) fn persist_catalog(
         .and_then(|file| file.sync_all())
         .and_then(|()| std::fs::File::open(active)?.sync_all())
         .map_err(|_| err("WAL_NATIVE_CATALOG_WRITE"))?;
-    size(&directory)
+    catalog_bytes(active)
+}
+
+pub(crate) fn verify_scope_parents(
+    root: &Path,
+    refs: &[NativeManifestRef],
+    max_bytes: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    scope_parents::verify_retained(root, refs, max_bytes, cancelled)
+}
+
+pub(crate) fn check_scope_parent_inventory(root: &Path, refs: &[NativeManifestRef]) -> Result<()> {
+    scope_parents::check_inventory(root, refs).map(|_| ())
 }
 
 pub(crate) fn manifest_filename_key(filename: &str) -> Option<(&str, BankId)> {
@@ -716,6 +737,8 @@ pub(crate) fn rotate(
     check_native_inventory(&native_archive, native_refs)?;
     sync_native_directory(&native_archive)?;
     prune_captured_manifests(active, &[])?;
+    prune_scope_parents(active, native_refs)?;
+    verify_scope_parents(active, native_refs, max_bytes, &|| false)?;
     let bytes = size(active)?;
     if bytes > max_bytes {
         return Err(err("WAL_SEGMENT_BYTE_LIMIT"));
@@ -1068,6 +1091,7 @@ mod tests {
             catalog_identity: String::new(),
             pool_ids: Vec::new(),
             load_pool_ids: Vec::new(),
+            scope_transition: None,
         }];
         assert_eq!(
             rotate(&active, second.clone(), retention(&protected, 1), &roots, &refs)
