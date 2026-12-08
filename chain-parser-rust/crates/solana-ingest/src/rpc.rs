@@ -1221,6 +1221,7 @@ impl BaselineReader<'_> {
             }
             .into(),
             history_gaps: Vec::new(),
+            history_gap_archive: None,
         };
         Ok(BaselineAttempt::Complete(
             snapshot,
@@ -1754,5 +1755,6 @@ fn decode_bank_scope(
         pools,
         source: "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK_V1".into(),
         history_gaps: vec![],
+        history_gap_archive: None,
     })
 }

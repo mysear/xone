@@ -239,7 +239,7 @@ impl Api {
                     .await?;
             }
             self.check_view(&cached_view)?;
-            response["quality"]["historyGaps"] = json!(view.history_gaps);
+            super::publish_history_gap_quality(&view, &mut response["quality"]);
             response["quality"]["source"] = json!(view.source);
             self.apply_state_policy(
                 &cached_view,
@@ -630,7 +630,6 @@ impl Api {
                 "candidateScope": view.pools.iter().filter(|p| !candidates.excluded_pools.contains_key(&p.pool_id))
                     .map(|p| p.pool_id.clone()).collect::<Vec<_>>(),
                 "excludedPools": candidates.excluded_pools, "source": view.source, "historyIndependent": true,
-                "historyGaps": view.history_gaps,
                 "optimalityClaim": if optimized.off_grid_evaluations > 0 {
                     "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ALLOCATIONS"
                 } else {
@@ -673,6 +672,7 @@ impl Api {
                     "budgetExhausted": optimized.budget_exhausted},
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
         objective_bounds.publish(&mut quality);
+        super::publish_history_gap_quality(&view, &mut quality);
         quality["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         quality["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         if let Some(usage) = traversal_usage {

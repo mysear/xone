@@ -116,6 +116,7 @@ fn configured_api(
             .unwrap_or("CONTROLLED_ORIGINAL_SBF_EXECUTION_BANK")
             .into(),
         history_gaps: vec![],
+        history_gap_archive: None,
     };
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(snapshot).unwrap();

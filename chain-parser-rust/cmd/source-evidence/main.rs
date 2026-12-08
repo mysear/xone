@@ -79,8 +79,10 @@ async fn main() {
 }
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--restore-history-gap-archive") {
-        const USAGE: &str = "usage: source-evidence-rust --restore-history-gap-archive --config FILE --chain KEY --archive DIRECTORY --through ORDINAL --sha256 SHA256";
+    if let Some(action @ ("--restore-history-gap-archive" | "--seal-history-gap-archive")) =
+        args.get(1).map(String::as_str)
+    {
+        const USAGE: &str = "usage: source-evidence-rust [--restore-history-gap-archive|--seal-history-gap-archive] --config FILE --chain KEY --archive DIRECTORY --through ORDINAL --sha256 SHA256";
         let [_, _, config_flag, config, chain_flag, chain, archive_flag, archive, through_flag, through, hash_flag, sha256] = args.as_slice() else {
             return Err(USAGE.into());
         };
@@ -94,18 +96,17 @@ async fn run() -> Result<(), String> {
         }
         let through = through.parse().map_err(|_| USAGE)?;
         let config = xone_config::load(config, "chain-parser-rust").map_err(|error| error.0)?;
-        xone_solana_ingest::service::restore_history_gap_archive(
-            &config,
-            chain,
-            Path::new(archive),
-            through,
-            sha256,
-        )
-        .map_err(|error| error.0)?;
-        println!(
-            "{}",
-            json!({"chain_key": chain, "pin": {"ordinal": through, "sha256": sha256}, "archive_restored": true})
-        );
+        let restore = action == "--restore-history-gap-archive";
+        let apply_archive = if restore {
+            xone_solana_ingest::service::restore_history_gap_archive
+        } else {
+            xone_solana_ingest::service::seal_history_gap_archive
+        };
+        apply_archive(&config, chain, Path::new(archive), through, sha256)
+            .map_err(|error| error.0)?;
+        let mut report = json!({"chain_key": chain, "pin": {"ordinal": through, "sha256": sha256}});
+        report[if restore { "archive_restored" } else { "archive_sealed" }] = json!(true);
+        println!("{report}");
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--verify-committed-stream-source") {

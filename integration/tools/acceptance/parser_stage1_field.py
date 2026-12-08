@@ -7,26 +7,53 @@ from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_fault import NS_PER_MS
 from parser_field_operational import FAULT_MODES, SCOPE as OPERATIONAL_SCOPE, identifier
 from parser_field_slo import SCOPE as SLO_SCOPE, WINDOW_FIELDS, launch_targets
+from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN_SCOPE, SCOPE as SOURCE_SCOPE
 
 
 SCOPE = 'STAGE1_FIELD_PARSER_EVIDENCE'
 TIME_FIELDS = {'start_unix_ms', 'end_unix_ms'}
 ROUTER_ANCHORS = ('old', 'new', 'continued')
+ROUTER_ANCHOR_FIELDS = {'reference', 'next_offset', 'history_gaps', 'unit_sha256', 'unit_kind'}
 DEPENDENCY_CHECKS = {
     'probe_success', 'sufficient_paired_samples', 'covered_window', 'sample_gaps_met', 'probe_elapsed_met',
     'paired_skew_met', 'postgres_projected_journal_progress', 'isr_headroom_met', 'approved_min_isr_met',
     'connection_headroom_met', 'synchronous_standbys_met', 'sync_flush_lag_met',
 }
-UNPROVEN_DESIGN_SCOPES = (
-    'per_chain_owner_and_router_replica_placement_across_independent_failure_domains',
-    'kafka_broker_and_kraft_controller_failure_domains_and_failover',
-    'postgres_primary_failover_and_backup_recovery',
-    'independent_chain_source_failure_domains_and_recovery',
-    'checkpoint_archive_independent_failure_domain_placement',
-    'process_exit_and_local_disk_failure_beyond_observed_suspend_and_volume_detach',
-    'availability_zone_loss_beyond_the_observed_approved_vpc_network_isolation',
-)
 ARCHIVE_ISOLATION_SCOPE = 'checkpoint_archive_recovery_during_observed_isolation'
+DESIGN_SCOPE_INPUTS = {
+    'per_chain_owner_and_router_replica_placement_across_independent_failure_domains': (
+        'Per-chain Parser owner and standby plus independently consuming Router replica inventories, '
+        'bound to their effective candidate runtimes, state storage, physical domains, and journal consumption.'
+    ),
+    'kafka_broker_and_kraft_controller_failure_domains_and_failover': (
+        'Broker and controller membership and placement, independent native failure and leadership observations, '
+        'and exact same-topic committed journal continuity after failover.'
+    ),
+    'postgres_primary_failover_and_backup_recovery': (
+        'Primary and replica placement, observed promotion on the expected PostgreSQL system, '
+        'and independent backup restore verification including owner fencing and durable journal floors.'
+    ),
+    SOURCE_DESIGN_SCOPE: (
+        'Independently approved endpoint topology and same-release native primary-to-backup transitions '
+        'for all launch chains.'
+    ),
+    'checkpoint_archive_independent_failure_domain_placement': (
+        'Provider-backed archive placement and actual Router archive request identity matched to the '
+        'same checkpoint digests and recovered journal position.'
+    ),
+    'process_exit_and_local_disk_failure_beyond_observed_suspend_and_volume_detach': (
+        'Observed process exit and storage I/O failure with an independently placed replacement, old writer '
+        'fencing, and exact Parser and Router recovery.'
+    ),
+    'availability_zone_loss_beyond_the_observed_approved_vpc_network_isolation': (
+        'Independent evidence of the affected zone and dependencies, unavailable targets and continued '
+        'serving and committed progression from a surviving zone.'
+    ),
+    ARCHIVE_ISOLATION_SCOPE: (
+        'Candidate Router checkpoint recovery with exact archive and journal bindings within the '
+        'independently verified isolation interval.'
+    ),
+}
 
 
 def binding_status(report, scope, manifest, targets):
@@ -112,11 +139,18 @@ def verified_router_handoff(handoff, chain_key):
     seqs, offsets, writers = [], [], []
     for name in ROUTER_ANCHORS:
         anchor = handoff['checkpoints'][name]
-        if (not fields(anchor, {'reference', 'next_offset', 'history_gaps', 'unit_sha256', 'unit_kind'})
+        with_archive = isinstance(anchor, dict) and 'history_gap_archive' in anchor
+        expected = ROUTER_ANCHOR_FIELDS | {'history_gap_archive'} if with_archive else ROUTER_ANCHOR_FIELDS
+        if (not fields(anchor, expected)
                 or not uint(anchor['next_offset'], 1) or not digest(anchor['unit_sha256'])
                 or anchor['unit_kind'] not in ('ONLINE_BASELINE_COMMIT', 'BLOCK_COMMIT', 'REORG_COMMIT')
                 or not isinstance(anchor['history_gaps'], list) or not isinstance(anchor['reference'], dict)):
             return False
+        if with_archive:
+            archive = anchor['history_gap_archive']
+            if (not chain_key.startswith('solana:') or not fields(archive, {'through', 'sha256'})
+                    or not uint(archive['through'], 1) or not digest(archive['sha256'])):
+                return False
         ref = anchor['reference']
         block = ref.get('block')
         if (not isinstance(block, dict) or block.get('chain_key') != chain_key
@@ -249,7 +283,8 @@ def verify_operational(report, binding, targets, manifest):
                 router_handoffs=router_handoffs, archive_recoveries=archive_recoveries)
 
 
-def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha256, expected_targets_sha256):
+def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha256, expected_targets_sha256,
+                        source_report=None):
     """Consume verifier results only. This gate does not accept saved summaries as inputs."""
     targets, targets_sha256 = launch_targets()
     require(digest(expected_manifest_sha256) and expected_targets_sha256 == targets_sha256,
@@ -263,9 +298,16 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
     verdict = next((value for value in ('FAIL', 'INVALID_ARTIFACT') if value in verdicts),
                    'PASS' if verdicts == {'PASS'} else 'INCONCLUSIVE')
     checks = dict(steady_state_slo=steady['verdict'] == 'PASS', operational_takeover_slo=operational['verdict'] == 'PASS')
-    unproven = list(UNPROVEN_DESIGN_SCOPES)
-    if not operational['archive_recoveries']:
-        unproven.append(ARCHIVE_ISOLATION_SCOPE)
+    unproven = list(DESIGN_SCOPE_INPUTS)
+    if binding_status(source_report, SOURCE_SCOPE, manifest, targets_sha256) == 'PASS':
+        rows = source_report.get('chains')
+        if (fields(rows, targets.keys()) and source_report.get('missing_chains') == []
+                and all(isinstance(row, dict) and row.get('verdict') == 'PASS'
+                        and digest(row.get('transition_approval_sha256')) and digest(row.get('topology_sha256'))
+                        for row in rows.values())):
+            unproven.remove(SOURCE_DESIGN_SCOPE)
+    if operational['archive_recoveries']:
+        unproven.remove(ARCHIVE_ISOLATION_SCOPE)
     return dict(version=1, scope=SCOPE, verdict=verdict, machine_checks_met=all(checks.values()),
                 manifest_sha256=manifest, targets_sha256=targets_sha256, checks=checks,
                 missing_checks=[name for name, checked in checks.items() if not checked],
@@ -274,4 +316,5 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 missing_owner_runtimes=operational['missing_owner_runtimes'],
                 qualifying_zone_cases=operational['fault_modes']['zone_fault'],
                 router_handoffs=operational['router_handoffs'],
-                archive_recoveries=operational['archive_recoveries'], unproven_design_scopes=unproven)
+                archive_recoveries=operational['archive_recoveries'], unproven_design_scopes=unproven,
+                missing_design_scope_inputs={scope: DESIGN_SCOPE_INPUTS[scope] for scope in unproven})

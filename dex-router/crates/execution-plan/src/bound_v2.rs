@@ -132,6 +132,7 @@ pub fn bind_v2_execution(
         pools: pools.to_vec(),
         source: "BOUND_EXECUTION".into(),
         history_gaps: Vec::new(),
+        history_gap_archive: None,
     }
     .validate(
         &plan.snapshot.owner_service,

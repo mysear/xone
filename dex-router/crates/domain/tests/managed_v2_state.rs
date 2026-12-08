@@ -239,6 +239,7 @@ fn snapshot(p: Pool) -> Snapshot {
         pools: vec![p],
         source: String::new(),
         history_gaps: vec![],
+        history_gap_archive: None,
     }
 }
 #[test]

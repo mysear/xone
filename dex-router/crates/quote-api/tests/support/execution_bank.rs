@@ -421,6 +421,7 @@ impl Bank {
             pools: vec![p],
             source: "CONTROLLED_ORIGINAL_SBF_EXECUTION_BANK".into(),
             history_gaps: vec![],
+            history_gap_archive: None,
         };
         api.replica.install_baseline(s.clone()).unwrap();
         if let Some(pool) = extra_pool {

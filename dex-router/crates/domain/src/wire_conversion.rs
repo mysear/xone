@@ -1,7 +1,18 @@
-use crate::{err, wire, Amount, BlockRef, Gap, Pool, Result, Snapshot, SnapshotRef};
+use crate::{err, wire, Amount, BlockRef, Gap, HistoryGapArchiveRef, Pool, Result, Snapshot, SnapshotRef};
 use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
 const B58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+pub fn history_gap_archive_to_proto(
+    archive: &HistoryGapArchiveRef,
+    chain_key: &str,
+) -> Result<wire::HistoryGapArchiveRef> {
+    archive.validate(chain_key)?;
+    Ok(wire::HistoryGapArchiveRef {
+        through: archive.through,
+        sha256: digest(&archive.sha256)?,
+    })
+}
+
 fn digest(s: &str) -> Result<Vec<u8>> {
     let raw =
         hex::decode(s.strip_prefix("0x").unwrap_or(s)).map_err(|_| err("WIRE_DIGEST_ENCODING"))?;
@@ -199,6 +210,11 @@ pub fn snapshot_to_proto(s: &Snapshot) -> Result<wire::OnlineSnapshot> {
         reference: Some(ref_to_proto(&s.reference)?),
         pools,
         source: s.source.clone(),
+        history_gap_archive: s
+            .history_gap_archive
+            .as_ref()
+            .map(|archive| history_gap_archive_to_proto(archive, &s.reference.block.chain_key))
+            .transpose()?,
         history_gaps: s
             .history_gaps
             .iter()
@@ -318,6 +334,10 @@ pub fn snapshot_from_proto(s: wire::OnlineSnapshot) -> Result<Snapshot> {
         reference,
         pools,
         source: s.source,
+        history_gap_archive: s.history_gap_archive.map(|archive| HistoryGapArchiveRef {
+            through: archive.through,
+            sha256: hex::encode(archive.sha256),
+        }),
         history_gaps: s
             .history_gaps
             .into_iter()

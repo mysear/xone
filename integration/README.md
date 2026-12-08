@@ -263,6 +263,10 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 #### 解析阶段统一验收
 
+`--stage1-field-source-plan APPROVAL SHA256` 按同一候选构建复验首批八链的独立来源。批准文件使用 `version: 1`、`scope: STAGE1_FIELD_SOURCE_EVIDENCE_APPROVAL`、`manifest_sha256`、`targets_sha256` 和以链键索引的 `chains`。每条链用 `transition` 固定原生切换批准，用 `topology` 固定独立核对的设施原件，两项都使用 `{path, sha256}`。EVM 需要下文带实例回执的 v2 正文切换批准，Solana 需要严格双 Bank 来源切换批准。
+
+设施原件使用 `version: 1`、`scope: INDEPENDENT_CHAIN_SOURCE_TOPOLOGY`、`chain_key`、`observation_unix_ms` 及 `sources.primary` 和 `sources.backup`。两端分别填写设施记录核对后的 `operator`、`endpoint_sha256`、`control_plane_id`、`physical_zone_id`、`network_domain_id`。同一个设施或网络在不同账号中仍使用同一标识。验收核对两端和三个 Kafka 已提交尾端的实际来源，并要求观测时间落在原件窗口内。八条链都通过才关闭来源独立性待验项。其余现场缺项及所需原件继续由报告逐项列出。
+
 为同一个候选构建运行 `launch_parser_windows.py --require-stage1-seal`，传入候选清单及独立摘要。这个入口复用窗口、原生接管和常态 SLO 的实际复验。窗口输入按原参数提供。对每个普通 EVM 状态见证另传 `--evm-pool-witness-sha256 CASE SHA256`。为原始窗口补 `--capture-sha256 DIR SHA256`，BSC 使用原 `owner-capture.json` 的独立摘要。Solana 保留双方原生提交记录、原捕获的同候选 owner 构建及独立池范围批准。绑定候选执行 `--run-parser-faults`，现场输入使用 `--field-slo-plan` 与 `--field-operational-plan`。
 
 `summary.json` 的 `stage1_seal` 汇总本次实际复验，列出候选可执行文件、覆盖组合、固定窗口、常态同窗、实地接管、可重新载入的快照及缺项。现场接管结果附 Router 核对的旧主、接管、后续提交引用、Kafka Topic UUID、JournalUnit 摘要、物理游标和双方一致的历史缺口。报告分别给出可机器复验前置条件 `prerequisites_verdict` 和阶段结果 `verdict`。严格入口对未证实范围给出 `INCONCLUSIVE` 并返回非零，原窗口验收入口仍可逐案使用。 [阶段划分](../XONE_SYSTEM_DESIGN.md#241-阶段划分)

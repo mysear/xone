@@ -1079,6 +1079,7 @@ fn fixed_source_clock_transitions_never_become_canonical_observations() {
             pools: vec![p],
             source: "SYNTHETIC_CANONICAL_BOUNDARY_TEST".into(),
             history_gaps: vec![],
+            history_gap_archive: None,
         }
     }
     let p = fixture();

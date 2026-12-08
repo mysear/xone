@@ -9,13 +9,14 @@ impl std::ops::Deref for OwnerDb {
             .expect("owner database closed; reopen required")
     }
 }
-use xone_domain::{err, hash, Gap, Record, Result, Snapshot, SnapshotRef};
+use xone_domain::{err, hash, Gap, HistoryGapArchiveRef, Record, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{Bootstrap, Cursor, Unit};
 
 #[path = "history_gap_ledger.rs"]
 mod history_gap_ledger;
 pub use history_gap_ledger::{
-    check_import_ready, import_page, LedgerImportProgress, LedgerPage, LedgerPin, LedgerRecord,
+    check_import_ready, import_page, seal_archive_page, LedgerImportProgress, LedgerPage,
+    LedgerPin, LedgerRecord,
 };
 pub(crate) use history_gap_ledger::{index_pending, read_page, restored_floor};
 
@@ -40,6 +41,7 @@ pub struct Store {
     current: Option<Snapshot>,
     previous: Option<SnapshotRef>,
     previous_history_gaps: Vec<Gap>,
+    previous_history_gap_archive: Option<HistoryGapArchiveRef>,
     cursor: Option<Cursor>,
     authority_deadline: Option<std::time::Instant>,
 }
@@ -48,14 +50,18 @@ impl Store {
         let mut options = Options::default();
         options.create_if_missing(true);
         let db = DB::open(&options, path).map_err(|_| err("ROCKSDB_OPEN"))?;
-        let (previous, previous_history_gaps) =
+        let (previous, previous_history_gaps, previous_history_gap_archive) =
             match db.get(b"online/current").map_err(|_| err("ROCKSDB_READ"))? {
                 Some(b) => {
                     let snapshot: Snapshot =
                         serde_json::from_slice(&b).map_err(|_| err("ROCKSDB_STATE_CORRUPT"))?;
-                    (Some(snapshot.reference), snapshot.history_gaps)
+                    (
+                        Some(snapshot.reference),
+                        snapshot.history_gaps,
+                        snapshot.history_gap_archive,
+                    )
                 }
-                None => (None, Vec::new()),
+                None => (None, Vec::new(), None),
             };
         let cursor = db
             .get(b"online/cursor")
@@ -93,6 +99,7 @@ impl Store {
             current: None,
             previous,
             previous_history_gaps,
+            previous_history_gap_archive,
         })
     }
     pub fn current(&self) -> Option<Snapshot> {
@@ -175,6 +182,27 @@ impl Store {
     pub(crate) fn previous_history_gaps(&self) -> &[Gap] {
         &self.previous_history_gaps
     }
+
+    pub(crate) fn previous_history_gap_archive(&self) -> Option<&HistoryGapArchiveRef> {
+        self.previous_history_gap_archive.as_ref()
+    }
+
+    pub(crate) fn check_history_gap_archive(
+        &self,
+        reference: &SnapshotRef,
+        archive: &HistoryGapArchiveRef,
+    ) -> Result<()> {
+        history_gap_ledger::require_archive(self, reference, archive)
+    }
+
+    pub(crate) fn compact_history_gaps(
+        &self,
+        snapshot: &mut Snapshot,
+        floor: Option<&SnapshotRef>,
+        prospective_canonical_epoch: u64,
+    ) -> Result<()> {
+        history_gap_ledger::compact(self, snapshot, floor, prospective_canonical_epoch)
+    }
     pub fn set_authority_deadline(&mut self, deadline: std::time::Instant) {
         self.authority_deadline = Some(deadline);
     }
@@ -227,6 +255,8 @@ impl Store {
         }
         self.previous = Some(s.reference.clone());
         self.previous_history_gaps.clone_from(&s.history_gaps);
+        self.previous_history_gap_archive
+            .clone_from(&s.history_gap_archive);
         let scope_live = match crate::owner_scope::after_apply(self, &s, kind) {
             Ok(live) => live,
             Err(error) => {
@@ -244,6 +274,9 @@ impl Store {
     pub(crate) fn validate_unit(&self, s: &Snapshot, kind: &str) -> Result<()> {
         s.validate(&self.owner, self.assignment)?;
         check_import_ready(self, &s.reference.block.chain_key)?;
+        if let Some(archive) = &s.history_gap_archive {
+            self.check_history_gap_archive(&s.reference, archive)?;
+        }
         if kind == "ONLINE_SCOPE_REVOKED" {
             let old: Snapshot = serde_json::from_slice(
                 &self

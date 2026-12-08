@@ -607,11 +607,34 @@ pub struct Gap {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct HistoryGapArchiveRef {
+    pub through: u64,
+    pub sha256: String,
+}
+impl HistoryGapArchiveRef {
+    pub fn validate(&self, chain_key: &str) -> Result<()> {
+        if !chain_key.starts_with("solana:")
+            || self.through == 0
+            || self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(err("INVALID_HISTORY_GAP_ARCHIVE_REF"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub reference: SnapshotRef,
     pub pools: Vec<Pool>,
     pub source: String,
     pub history_gaps: Vec<Gap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_gap_archive: Option<HistoryGapArchiveRef>,
 }
 pub fn scope_hash(pools: &[Pool]) -> Result<String> {
     let mut ids = pools.iter().map(|p| &p.pool_id).collect::<Vec<_>>();
@@ -620,6 +643,9 @@ pub fn scope_hash(pools: &[Pool]) -> Result<String> {
 }
 impl Snapshot {
     pub fn validate(&self, owner: &str, assignment: u64) -> Result<()> {
+        if let Some(archive) = &self.history_gap_archive {
+            archive.validate(&self.reference.block.chain_key)?;
+        }
         Self::validate_scope(&self.reference, &self.pools, owner, assignment)
     }
 

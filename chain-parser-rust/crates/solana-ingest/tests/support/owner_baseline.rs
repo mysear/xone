@@ -31,5 +31,6 @@ pub(crate) fn snapshot(timestamp_ms: u64) -> Snapshot {
         pools,
         source: "OWNER_SCOPE_TEST".into(),
         history_gaps: vec![],
+        history_gap_archive: None,
     }
 }

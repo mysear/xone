@@ -7,7 +7,7 @@ import subprocess
 from parser_build_manifest import verify_build_artifact
 from parser_field_evidence import digest, fields, matches, nonempty, require, uint
 from parser_field_operational import identifier
-from parser_field_router import checked_gaps, snapshot_key
+from parser_field_router import checked_gaps, checked_history_gap_archive, snapshot_key
 from parser_field_sampler import pinned_json
 from parser_field_writer import CHECKPOINT_FIELDS
 
@@ -53,6 +53,9 @@ def pool_identity(rows):
 
 
 def verify_checkpoint(anchor, report, chain, expected_owner, pins, expected_pools):
+    result_fields = RESULT_FIELDS
+    if isinstance(report, dict) and 'history_gap_archive' in report:
+        result_fields = result_fields | {'history_gap_archive'}
     require(fields(anchor, CHECKPOINT_FIELDS) and uint(anchor['version'], 2, 2)
             and anchor['scope'] == 'PARSER_COMMITTED_CHECKPOINT'
             and matches(r'[0-9a-f]{32}', anchor['topic_id']) and anchor['topic_id'] != '0' * 32
@@ -60,7 +63,7 @@ def verify_checkpoint(anchor, report, chain, expected_owner, pins, expected_pool
             and uint(anchor['partition'], 0, 0) and uint(anchor['begin_offset'])
             and uint(anchor['next_offset'], anchor['begin_offset'] + 3, (1 << 63) - 1)
             and anchor['unit_kind'] in SERVING_KINDS and anchor['unit_sha256'] == pins['journal_unit']
-            and fields(report, RESULT_FIELDS) and uint(report['version'], 1, 1) and report['scope'] == ROUTER_SCOPE
+            and fields(report, result_fields) and uint(report['version'], 1, 1) and report['scope'] == ROUTER_SCOPE
             and report['manifest_sha256'] == pins['checkpoint_manifest']
             and report['payload_sha256'] == pins['checkpoint_payload']
             and report['journal_unit_sha256'] == anchor['unit_sha256']
@@ -79,6 +82,7 @@ def verify_checkpoint(anchor, report, chain, expected_owner, pins, expected_pool
             and sha256(cursor['topic'].encode()).hexdigest() == anchor['topic_sha256'],
             'STAGE1_CHECKPOINT_REFERENCE_OR_CURSOR')
     checked_gaps(report['history_gaps'])
+    checked_history_gap_archive(report, chain)
     require(pool_identity(report['pools']) == expected_pools, 'STAGE1_CHECKPOINT_APPROVED_SCOPE')
 
 
@@ -92,7 +96,8 @@ def same_field_checkpoint(field_case, handoffs, anchor, report):
             and continued['next_offset'] == anchor['next_offset'] and continued['unit_sha256'] == anchor['unit_sha256']
             and continued['unit_kind'] == anchor['unit_kind']
             and snapshot_key(continued['reference']) == snapshot_key(report['reference'])
-            and continued['history_gaps'] == report['history_gaps'])
+            and continued['history_gaps'] == report['history_gaps']
+            and continued.get('history_gap_archive') == report.get('history_gap_archive'))
 
 
 def covered_rows(chain, report, pools, anchored_in_field, evidence, replay, windows, profiles):
@@ -161,7 +166,7 @@ def verify_snapshot(root, entry, directory, router, target, evidence, replay, fi
         protocols = []
     reason = ('FIELD_CHECKPOINT_NOT_WITNESSED' if field_case is not None and not witnessed
               else 'NO_QUALIFIED_PARSER_WINDOW' if not protocols else None)
-    return dict(verdict='PASS' if protocols else 'INCONCLUSIVE', reason=reason, chain_key=chain,
+    result = dict(verdict='PASS' if protocols else 'INCONCLUSIVE', reason=reason, chain_key=chain,
                 covered_protocols=protocols, field_case=field_case['name'] if witnessed else None,
                 checkpoint_manifest_sha256=manifest[1], checkpoint_payload_sha256=payload[1],
                 journal_observation_sha256=journal[1], journal_unit_sha256=unit[1],
@@ -169,6 +174,9 @@ def verify_snapshot(root, entry, directory, router, target, evidence, replay, fi
                 history_gaps=report['history_gaps'], router_report_sha256=report_sha256,
                 files={path.name: f'{directory.parent.name}/{directory.name}/{path.name}'
                        for path in (local_manifest, local_payload, report_file)})
+    if 'history_gap_archive' in report:
+        result['history_gap_archive'] = report['history_gap_archive']
+    return result
 
 
 def verify_stage1_snapshots(approval_path, approval_sha256, *, manifest, manifest_sha256, targets, targets_sha256,

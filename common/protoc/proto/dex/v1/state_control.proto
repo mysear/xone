@@ -20,6 +20,7 @@ message StateChainRequest {
 message StateWatermark {
   SnapshotRef reference = 1;
   repeated HistoryGap history_gaps = 2;
+  HistoryGapArchiveRef history_gap_archive = 20;
 }
 
 message StateScopeRequest {

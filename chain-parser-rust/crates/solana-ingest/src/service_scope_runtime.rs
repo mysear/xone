@@ -141,6 +141,7 @@ impl Parser {
         }
         snapshot.source = material.source.clone();
         snapshot.history_gaps = published.history_gaps;
+        snapshot.history_gap_archive = published.history_gap_archive;
         self.commit_snapshot(&target, snapshot, false, Some(material))
             .await?;
         Ok(())

@@ -43,5 +43,6 @@ pub fn snapshot(sequence: u64) -> Snapshot {
         pools,
         source: "retention-test-owner".into(),
         history_gaps: Vec::new(),
+        history_gap_archive: None,
     }
 }

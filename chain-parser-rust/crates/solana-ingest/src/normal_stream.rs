@@ -1843,6 +1843,7 @@ impl Parser {
                                 )?;
                             }
                             snapshot.history_gaps.clone_from(&previous.history_gaps);
+                            snapshot.history_gap_archive.clone_from(&previous.history_gap_archive);
                         }
                         if !published_in_session {
                             let (parent, parent_state) = initial_parent.as_ref()

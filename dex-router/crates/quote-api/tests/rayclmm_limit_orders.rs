@@ -50,6 +50,7 @@ fn install(
         pools: vec![pool.clone()],
         source: "CONTROLLED_ORIGINAL_RAYCLMM_LIMIT_ORDERS".into(),
         history_gaps: vec![],
+        history_gap_archive: None,
     };
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(snapshot).unwrap();

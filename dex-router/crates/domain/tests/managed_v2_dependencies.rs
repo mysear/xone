@@ -170,6 +170,7 @@ fn snapshot(pools: Vec<Pool>) -> xone_domain::Snapshot {
         pools,
         source: String::new(),
         history_gaps: vec![],
+        history_gap_archive: None,
     }
 }
 fn weighted(base: &Value) -> Pool {

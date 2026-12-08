@@ -868,9 +868,11 @@ def recorded_solana_owner_binding(outcome, manifest, manifest_digest):
 
 def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
                 targets, output, snapshot_plan=None, snapshot_router=None, solana_source_plan=None,
-                solana_auditor=None, evm_body_source_plan=None, evm_source_auditor=None, timeout=30):
+                solana_auditor=None, evm_body_source_plan=None, evm_source_auditor=None, field_source_plan=None,
+                timeout=30):
     from parser_stage1_evm_body_sources import verify_stage1_evm_body_sources
     from parser_stage1_field import verify_stage1_field
+    from parser_stage1_field_sources import verify_field_sources
     from parser_stage1_replay import verify_stage1_replay
     from parser_stage1_snapshots import verify_stage1_snapshots
     from parser_stage1_solana_sources import verify_stage1_solana_sources
@@ -878,9 +880,22 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
     candidate_result = summary.get('candidate_build', {})
     replay = verify_stage1_replay(summary['stage1_evidence'], summary['windows'], summary['supplemental_evidence'],
                                   candidate, manifest_sha256, artifact_digests)
+    field_source_approval, field_source_pin = field_source_plan if field_source_plan is not None else (None, None)
+    try:
+        field_sources = verify_field_sources(
+            field_source_approval, field_source_pin, candidate=candidate, manifest_sha256=manifest_sha256,
+            targets_sha256=summary['targets_sha256'], targets=targets, replay=replay, windows=summary['windows'],
+            evm_auditor=evm_source_auditor, solana_auditor=solana_auditor, output=output / 'field-source-evidence',
+            timeout=timeout,
+        )
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        reason = str(error)
+        field_sources = dict(verdict='INVALID_ARTIFACT',
+                             error=reason if reason.startswith('STAGE1_FIELD_SOURCE_') else
+                             'STAGE1_FIELD_SOURCE_EVIDENCE_REJECTED')
     field = verify_stage1_field(summary.get('field_steady_state_slo'), summary.get('field_operational_takeover'),
                                 expected_manifest_sha256=manifest_sha256,
-                                expected_targets_sha256=summary['targets_sha256'])
+                                expected_targets_sha256=summary['targets_sha256'], source_report=field_sources)
     snapshot_approval, snapshot_pin = snapshot_plan if snapshot_plan is not None else (None, None)
     try:
         snapshots = verify_stage1_snapshots(
@@ -895,11 +910,15 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
                          error=reason if reason.startswith('STAGE1_CHECKPOINT_') else 'STAGE1_CHECKPOINT_REJECTED')
     source_approval, source_pin = solana_source_plan if solana_source_plan is not None else (None, None)
     try:
-        source_transition = verify_stage1_solana_sources(
-            source_approval, source_pin, candidate=candidate, manifest_sha256=manifest_sha256,
-            targets_sha256=summary['targets_sha256'], auditor=solana_auditor, output=output / 'solana-source-transition',
-            replay=replay, windows=summary['windows'], timeout=timeout,
-        )
+        scoped_solana = field_sources.get('chains', {}).get('solana:mainnet-beta', {}).get('native_transition')
+        if source_approval is None and scoped_solana is not None:
+            source_transition = scoped_solana
+        else:
+            source_transition = verify_stage1_solana_sources(
+                source_approval, source_pin, candidate=candidate, manifest_sha256=manifest_sha256,
+                targets_sha256=summary['targets_sha256'], auditor=solana_auditor, output=output / 'solana-source-transition',
+                replay=replay, windows=summary['windows'], timeout=timeout,
+            )
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         reason = str(error)
         source_transition = dict(verdict='INVALID_ARTIFACT',
@@ -925,6 +944,7 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
         'router_snapshots': snapshots['verdict'],
         'solana_source_transition': source_transition['verdict'],
         'evm_body_source_transition': evm_body_transition['verdict'],
+        'field_source_failure_domains': field_sources['verdict'],
     }
     unresolved = list(field['unproven_design_scopes'])
     if snapshots['verdict'] != 'PASS':
@@ -945,7 +965,7 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
     return dict(version=1, scope='PARSER_STAGE1_SEAL', verdict=verdict, prerequisites_verdict=prerequisites, checks=checks,
                 manifest_sha256=manifest_sha256, targets_sha256=summary['targets_sha256'],
                 replay=replay, field=field, router_snapshots=snapshots, solana_source_transition=source_transition,
-                evm_body_source_transition=evm_body_transition,
+                evm_body_source_transition=evm_body_transition, field_source_failure_domains=field_sources,
                 unverified_design_scopes=unresolved)
 
 
@@ -1006,6 +1026,8 @@ def main():
                         help='verify approved same-candidate Solana source transition against the durable journal')
     parser.add_argument('--stage1-evm-body-source-plan', nargs=2, metavar=('APPROVAL', 'SHA256'),
                         help='verify approved EVM block body sources across three transactional commits')
+    parser.add_argument('--stage1-field-source-plan', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                        help='reverify approved source topology and native recovery for each supplied launch chain')
     args = parser.parse_args()
     if (args.candidate_build_manifest is None) != (args.candidate_build_manifest_sha256 is None):
         parser.error('candidate build manifest and digest must be supplied together')
@@ -1017,6 +1039,8 @@ def main():
         parser.error('--stage1-solana-source-plan requires --require-stage1-seal')
     if args.stage1_evm_body_source_plan is not None and not args.require_stage1_seal:
         parser.error('--stage1-evm-body-source-plan requires --require-stage1-seal')
+    if args.stage1_field_source_plan is not None and not args.require_stage1_seal:
+        parser.error('--stage1-field-source-plan requires --require-stage1-seal')
     if args.field_slo_plan is not None and args.candidate_build_manifest is None:
         parser.error('--field-slo-plan requires the candidate build manifest and its digest')
     if args.field_operational_plan is not None and args.candidate_build_manifest is None:
@@ -1104,8 +1128,10 @@ def main():
             or not all(hex_digest(digest) for _, digest in retained_pairs.values())):
         parser.error('--solana-retained-pair requires one approval and SHA-256 per independently pinned Solana capture or handoff')
     evm_binary = args.parser_bin.resolve() if evm_requested else None
-    bsc_binary = args.source_evidence_bin.resolve() if needs_go_source_evidence else None
-    solana_binary = args.solana_auditor.resolve() if needs_solana_auditor else None
+    bsc_binary = (args.source_evidence_bin.resolve() if needs_go_source_evidence
+                  or (args.stage1_field_source_plan is not None and args.source_evidence_bin is not None) else None)
+    solana_binary = (args.solana_auditor.resolve() if needs_solana_auditor
+                     or (args.stage1_field_source_plan is not None and args.solana_auditor is not None) else None)
     expected_fault_binaries = None
     if candidate is not None:
         artifact_paths = {role: path for role, path in (
@@ -1266,6 +1292,7 @@ def main():
                            solana_source_plan=args.stage1_solana_source_plan if not candidate_failed else None,
                            solana_auditor=solana_binary,
                            evm_body_source_plan=args.stage1_evm_body_source_plan if not candidate_failed else None,
+                           field_source_plan=args.stage1_field_source_plan if not candidate_failed else None,
                            evm_source_auditor=bsc_binary, timeout=args.case_timeout)
         summary['stage1_seal'] = seal
         summary['parser_stage_accepted'] = seal['verdict'] == 'PASS'

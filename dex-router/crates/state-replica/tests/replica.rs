@@ -249,8 +249,11 @@ fn reorg_barrier_revokes_all_handles_and_requires_exact_commit() {
     assert!(r.view("evm:31337").is_err());
     assert!(r.restore_owner_checkpoint(snapshot()).is_err());
     assert!(r.restore_owner_checkpoint(s.clone()).is_err());
-    assert!(r.apply(record(&s, "BLOCK_COMMIT")).is_err());
     s.reference.journal_seq += 1;
+    assert_eq!(
+        r.apply(record(&s, "BLOCK_COMMIT")).unwrap_err().0,
+        "REORG_COMMIT_MISMATCH"
+    );
     s.reference.block.hash = "replacement".into();
     s.pools[0].reserve0 = "900000".parse().unwrap();
     let mut wrong = s.clone();

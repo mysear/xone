@@ -37,6 +37,16 @@ def checked_gaps(rows, *, parser=False):
     return rows
 
 
+def checked_history_gap_archive(row, chain):
+    if 'history_gap_archive' not in row:
+        return None
+    archive = row['history_gap_archive']
+    require(chain.startswith('solana:') and fields(archive, {'through', 'sha256'})
+            and uint(archive['through'], 1) and digest(archive['sha256']),
+            'FIELD_ROUTER_HISTORY_GAP_ARCHIVE')
+    return archive
+
+
 def snapshot_key(reference):
     # The wire schema uses JSON integers. Equality must distinguish true from 1.
     return json.dumps(reference, sort_keys=True, separators=(',', ':'))
@@ -67,7 +77,10 @@ def read_router_samples(capture, policy, policy_sha256, sides, topic_sha256, top
         row = dict(wire=wire, started=start, ended=end, ready=False, result='UNAVAILABLE')
         if wire['status'] == 200:
             version = body.get('version') if isinstance(body, dict) else None
-            require(uint(version, 1, 2) and fields(body, NATIVE_READY_FIELDS if version == 2 else READY_FIELDS)
+            ready_fields = NATIVE_READY_FIELDS if version == 2 else READY_FIELDS
+            if isinstance(body, dict) and 'history_gap_archive' in body:
+                ready_fields = ready_fields | {'history_gap_archive'}
+            require(uint(version, 1, 2) and fields(body, ready_fields)
                     and wire['failure'] is None
                     and body['chain_key'] == policy['chain_key'] and body['ready'] is True
                     and body['readiness_scope'] == 'LOCAL_QUOTE_SCOPE' and body['config'] == policy['config']
@@ -85,7 +98,8 @@ def read_router_samples(capture, policy, policy_sha256, sides, topic_sha256, top
             require(all(owner_fence(side, {'readiness_scope': 'PARSER_STATE_SCOPE'}, ref, block, solana)
                         is not None for side in sides.values()), 'FIELD_ROUTER_REFERENCE')
             row.update(ready=True, result='READY', reference=ref, key=snapshot_key(ref), offset=cursor['offset'],
-                       gaps=checked_gaps(body['history_gaps']), topic_id=body.get('topic_id'))
+                       gaps=checked_gaps(body['history_gaps']), topic_id=body.get('topic_id'),
+                       gap_archive=checked_history_gap_archive(body, policy['chain_key']))
         elif wire['status'] == 503:
             require(wire['failure'] is None and body == {'error': 'CHAIN_NOT_READY'}, 'FIELD_ROUTER_UNREADY_RESPONSE')
             row['result'] = 'NOT_READY'
@@ -132,6 +146,7 @@ def match_anchors(samples, policy, capture, report, checkpoints, sides):
             status, {'path': '/internal/chains/' + policy['chain_key'] + '/status'})
         require(isinstance(concrete, dict) and 'history_gaps' in concrete, 'FIELD_ROUTER_OWNER_HISTORY_MISSING')
         expected_gaps = checked_gaps(concrete['history_gaps'], parser=True)
+        expected_archive = checked_history_gap_archive(concrete, policy['chain_key'])
         start, end = windows[phase]
         candidates = []
         for index, row in enumerate(samples):
@@ -139,7 +154,8 @@ def match_anchors(samples, policy, capture, report, checkpoints, sides):
                     and start <= row['started'] and row['ended'] <= end):
                 distance = max(owner_end, row['ended']) - min(owner_start, row['started'])
                 if distance <= policy['max_reference_lag_ms'] * NS_PER_MS:
-                    require(row['gaps'] == expected_gaps, 'FIELD_ROUTER_HISTORY_MISMATCH')
+                    require(row['gaps'] == expected_gaps and row.get('gap_archive') == expected_archive,
+                            'FIELD_ROUTER_HISTORY_MISMATCH')
                     candidates.append(index)
         require(bool(candidates), 'FIELD_ROUTER_MISSING_' + phase.upper())
         matched[phase] = candidates[-1] if phase == 'old' else candidates[0]
@@ -232,4 +248,8 @@ def replay_router_consumption(approval_path, approval_sha256, capture, parser_re
                                   history_gaps=samples[matched[phase]]['gaps'])
                       for phase in ANCHORS
                   })
+    for phase in ANCHORS:
+        archive = samples[matched[phase]].get('gap_archive')
+        if archive is not None:
+            result['checkpoints'][phase]['history_gap_archive'] = archive
     return result, corridor, receipts

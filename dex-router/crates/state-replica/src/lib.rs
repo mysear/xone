@@ -8,7 +8,7 @@ use std::{
         Arc, RwLock,
     },
 };
-use xone_domain::{err, hash, Gap, Pool, Record, Result, Snapshot, SnapshotRef};
+use xone_domain::{err, hash, Gap, HistoryGapArchiveRef, Pool, Record, Result, Snapshot, SnapshotRef};
 use xone_routing::Graph;
 #[derive(Clone, Debug)]
 pub struct QuoteView {
@@ -19,6 +19,7 @@ pub struct QuoteView {
     pub view_id: String,
     pub source: String,
     pub history_gaps: Vec<Gap>,
+    pub history_gap_archive: Option<HistoryGapArchiveRef>,
     pub protocol_views: BTreeMap<String, ProtocolQuoteView>,
     valid: Arc<AtomicBool>,
     journal_conflict: Arc<AtomicBool>,
@@ -140,6 +141,9 @@ impl Replica {
         self.install(s, true)
     }
     fn install(&self, s: Snapshot, checkpoint: bool) -> Result<()> {
+        if let Some(archive) = &s.history_gap_archive {
+            archive.validate(&s.reference.block.chain_key)?;
+        }
         self.validate_scope(&s.reference, &s.pools)?;
         let mut views = self.views.write().map_err(|_| err("STATE_LOCK_POISONED"))?;
         let mut reorgs = self
@@ -163,7 +167,10 @@ impl Replica {
                 return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
             }
             if old.reference.journal_seq == s.reference.journal_seq
-                && (old.reference != s.reference || old.pools != s.pools)
+                && (old.reference != s.reference
+                    || old.pools != s.pools
+                    || old.history_gap_archive != s.history_gap_archive
+                    || (s.history_gap_archive.is_some() && old.history_gaps != s.history_gaps))
             {
                 old.fence_journal_conflict();
                 return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
@@ -190,6 +197,14 @@ impl Replica {
                     || checkpoint && s.reference.journal_seq < old.reference.journal_seq)
             {
                 return Err(err("STALE_BASELINE"));
+            }
+            if old.history_gap_archive.as_ref().is_some_and(|previous| {
+                s.history_gap_archive.as_ref().is_none_or(|next| {
+                    next.through < previous.through
+                        || (next.through == previous.through && next.sha256 != previous.sha256)
+                })
+            }) {
+                return Err(err("HISTORY_GAP_ARCHIVE_REGRESSION"));
             }
         }
         let graph = if let Some(old) = previous {
@@ -228,6 +243,7 @@ impl Replica {
             view_id,
             source: s.source,
             history_gaps: s.history_gaps,
+            history_gap_archive: s.history_gap_archive,
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
             applied_fact_digest: None,
@@ -453,6 +469,7 @@ impl Replica {
             view_id,
             source: old.source.clone(),
             history_gaps: old.history_gaps.clone(),
+            history_gap_archive: old.history_gap_archive.clone(),
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
             applied_fact_digest: Some(applied_fact_digest),

@@ -199,30 +199,31 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
         .windows(2)
         .all(|pair| pair[0].0.offset < pair[1].0.offset));
 
-    let connection = cfg.config.journal.kafka.connection(&cfg.root).unwrap();
-    let maximum = cfg.config.journal.max_payload_bytes;
-    let topic_id = tokio::task::spawn_blocking(move || {
-        let timeout = Duration::from_secs(6);
-        let topic_id = consumer_topic_id(&connection, COMMITTED_HISTORY_GAPS_TOPIC, timeout)
-            .unwrap()
-            .expect("native Kafka Topic UUID");
-        for (cursor, snapshot) in checks {
-            let unit = consumer_checkpoint_at_with_expected_topic_id(
-                &connection,
-                &cursor,
-                maximum,
-                128,
-                timeout,
-                &topic_id,
-            )
-            .unwrap();
-            assert_eq!(unit.kind, "ONLINE_BASELINE_COMMIT");
-            assert_eq!(unit.snapshot, snapshot);
-        }
-        topic_id
-    })
-    .await
-    .unwrap();
+    let verify_original_units = |checks: Vec<(Cursor, Snapshot)>| {
+        let connection = cfg.config.journal.kafka.connection(&cfg.root).unwrap();
+        let maximum = cfg.config.journal.max_payload_bytes;
+        tokio::task::spawn_blocking(move || {
+            let timeout = Duration::from_secs(6);
+            let topic_id = consumer_topic_id(&connection, COMMITTED_HISTORY_GAPS_TOPIC, timeout)
+                .unwrap()
+                .expect("native Kafka Topic UUID");
+            for (cursor, snapshot) in checks {
+                let unit = consumer_checkpoint_at_with_expected_topic_id(
+                    &connection,
+                    &cursor,
+                    maximum,
+                    128,
+                    timeout,
+                    &topic_id,
+                )
+                .unwrap();
+                assert_eq!(unit.kind, "ONLINE_BASELINE_COMMIT");
+                assert_eq!(unit.snapshot, snapshot);
+            }
+            topic_id
+        })
+    };
+    let topic_id = verify_original_units(checks.clone()).await.unwrap();
 
     let actor = parser.chain_actors[&chain.key].lock().await;
     let last = committed.last().unwrap();
@@ -311,6 +312,81 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
     let early_file = archive.join("page-00000000000000000002.json");
     let tail_file = archive.join("page-00000000000000000003.json");
     std::fs::write(&tail_file, serde_json::to_vec(&archive_tail).unwrap()).unwrap();
+    let seal = || crate::service::seal_history_gap_archive(&cfg, &chain.key, &archive, 3, sha256);
+    assert_eq!(seal().unwrap_err().0, "HISTORY_GAP_ARCHIVE_PAGE_MISSING");
+
+    let parser = Parser::new(cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let unsealed = parser.current(&chain.key).unwrap();
+    assert!(unsealed.history_gap_archive.is_none());
+    assert_eq!(unsealed.history_gaps, last.history_gaps);
+    assert_eq!(
+        takeover_unit(&parser, COMMITTED_HISTORY_GAPS_TOPIC)
+            .await
+            .unwrap()
+            .snapshot,
+        unsealed,
+    );
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    source.slot.store(115, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    let fourth = Gap {
+        from: 113,
+        to: 114,
+        reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    };
+    let unsealed = parser.current(&chain.key).unwrap();
+    assert_eq!(unsealed.history_gaps.len(), 4);
+    assert_eq!(unsealed.history_gaps.last(), Some(&fourth));
+    assert!(unsealed.history_gap_archive.is_none());
+    let original_extended = wait_for_indexed_gap_page(&client, &url, 4, 4).await;
+    assert_eq!(original_extended["records"][3]["previous"], latest["pin"]);
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+
+    std::fs::write(&early_file, serde_json::to_vec(&archive_first).unwrap()).unwrap();
+    seal().unwrap();
+    let archive_pin = xone_domain::HistoryGapArchiveRef {
+        through: 3,
+        sha256: sha256.into(),
+    };
+    let parser = Parser::new(cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let sealed = parser.current(&chain.key).unwrap();
+    assert_eq!(sealed.reference.block, unsealed.reference.block);
+    assert!(sealed.reference.journal_seq > unsealed.reference.journal_seq);
+    assert_eq!(sealed.history_gap_archive.as_ref(), Some(&archive_pin));
+    assert_eq!(
+        sealed.history_gaps.as_slice(),
+        std::slice::from_ref(&fourth)
+    );
+    let sealed_unit = takeover_unit(&parser, COMMITTED_HISTORY_GAPS_TOPIC)
+        .await
+        .unwrap();
+    assert_eq!(sealed_unit.kind, "ONLINE_BASELINE_COMMIT");
+    assert_eq!(sealed_unit.snapshot, sealed);
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_query).await,
+        archive_first
+    );
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_tail_query).await,
+        archive_tail
+    );
+    assert_eq!(
+        wait_for_indexed_gap_page(&client, &url, 4, 4).await,
+        original_extended
+    );
+    assert_eq!(verify_original_units(checks).await.unwrap(), topic_id);
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+
+    std::fs::remove_file(&early_file).unwrap();
     cfg.config.state.path = path.join("restored-owner").to_str().unwrap().into();
     let restore = || restore_history_gap_archive(&cfg, &chain.key, &archive, 3, sha256);
     assert_eq!(restore().unwrap_err().0, "HISTORY_GAP_ARCHIVE_PAGE_MISSING");
@@ -342,18 +418,51 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
 
     let parser = Parser::new(cfg.clone()).unwrap();
     parser.start().await.unwrap();
+    let restored = parser.current(&chain.key).unwrap();
+    assert_eq!(restored.reference.block, sealed.reference.block);
+    assert_eq!(restored.history_gap_archive.as_ref(), Some(&archive_pin));
+    assert_eq!(
+        restored.history_gaps.as_slice(),
+        std::slice::from_ref(&fourth)
+    );
     let (url, http) = history_gap_server(&parser, &chain.key).await;
-    assert_eq!(wait_for_indexed_gap_page(&client, &url, 3, 3).await, latest);
-    assert_eq!(history_gap_page(&client, &url, &archive_query).await, archive_first);
-    assert_eq!(history_gap_page(&client, &url, &archive_tail_query).await, archive_tail);
+    let restored_page = wait_for_indexed_gap_page(&client, &url, 4, 4).await;
+    assert_eq!(restored_page["records"][3]["gap"], json!(fourth));
+    assert_eq!(restored_page["records"][3]["previous"], latest["pin"]);
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_query).await,
+        archive_first
+    );
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_tail_query).await,
+        archive_tail
+    );
 
-    source.slot.store(115, Ordering::Release);
+    source.slot.store(118, Ordering::Release);
     parser.reanchor(&chain, false).await.unwrap();
-    let extended = wait_for_indexed_gap_page(&client, &url, 4, 4).await;
-    assert_eq!(extended["records"][3]["previous"], latest["pin"]);
-    assert_eq!(extended["records"][3]["gap"]["from"], 113);
-    assert_eq!(extended["records"][3]["gap"]["to"], 114);
-    assert_eq!(history_gap_page(&client, &url, &archive_tail_query).await, archive_tail);
+    let fifth = Gap {
+        from: 116,
+        to: 117,
+        reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    };
+    let continued = parser.current(&chain.key).unwrap();
+    assert_eq!(continued.reference.block.number_or_slot, 118);
+    assert_eq!(continued.history_gap_archive.as_ref(), Some(&archive_pin));
+    assert_eq!(continued.history_gaps, vec![fourth, fifth.clone()]);
+    assert_eq!(
+        takeover_unit(&parser, COMMITTED_HISTORY_GAPS_TOPIC)
+            .await
+            .unwrap()
+            .snapshot,
+        continued,
+    );
+    let extended = wait_for_indexed_gap_page(&client, &url, 5, 5).await;
+    assert_eq!(extended["records"][4]["previous"], restored_page["pin"]);
+    assert_eq!(extended["records"][4]["gap"], json!(fifth));
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_tail_query).await,
+        archive_tail
+    );
 
     println!(
         "{}",
@@ -363,6 +472,10 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
             "prepared_only_excluded": true, "same_disk_reopen_verified": true,
             "partial_archive_hidden": true, "altered_page_rejected": true,
             "cold_owner_recovered_exact_pin": true, "next_gap_extends_restored_pin": true,
+            "incomplete_seal_kept_inline_gaps": true, "sealed_archive": archive_pin,
+            "sealed_reference": sealed.reference, "sealed_inline_gaps": sealed.history_gaps,
+            "cold_continued_reference": continued.reference,
+            "cold_continued_inline_gaps": continued.history_gaps,
             "extended_pin": extended["pin"],
         })
     );

@@ -3758,6 +3758,7 @@ mod tests {
                 pools,
                 source: "RETAINED_ORIGINAL_BANK".into(),
                 history_gaps: vec![],
+                history_gap_archive: None,
             })
             .unwrap();
         let quote=api.quote_exact_out(serde_json::from_value(json!({"chainKey":bound.plan.context.chain_key,
@@ -4234,6 +4235,7 @@ mod tests {
                 pools,
                 source: "OP_FEE_RESERVE_FIXTURE".into(),
                 history_gaps: vec![],
+                history_gap_archive: None,
             })
             .unwrap();
         let common = json!({"chainKey":chain,"sellToken":context.sell_token,"buyToken":context.buy_token,

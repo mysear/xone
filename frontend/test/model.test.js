@@ -28,6 +28,10 @@ test('quote history gaps show the snapshot range and chain unit when present', (
   assert.equal(snapshotHistoryGaps({chainKey: 'solana:mainnet', quality}), '槽位 10、15–18');
   assert.equal(snapshotHistoryGaps({chainKey: 'evm:1', quality}), '区块 10、15–18');
   assert.equal(snapshotHistoryGaps({quality: {historyGaps: []}}), null);
+  const historyGapArchive = {through: 3, sha256: 'a'.repeat(64)};
+  assert.equal(snapshotHistoryGaps({quality: {historyGaps: [], historyGapArchive}}), '历史归档至第 3 条');
+  assert.equal(snapshotHistoryGaps({chainKey: 'solana:mainnet', quality: {...quality, historyGapArchive}}),
+    '槽位 10、15–18，历史归档至第 3 条');
   assert.equal(snapshotHistoryGaps({}), null);
 });
 

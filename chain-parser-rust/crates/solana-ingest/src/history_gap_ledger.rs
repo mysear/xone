@@ -3,11 +3,13 @@ use super::Store;
 use rocksdb::{WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use xone_domain::{err, hash, Gap, Result, Snapshot, SnapshotRef};
+use xone_domain::{err, hash, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::Cursor;
 
 const STATE_KEY: &[u8] = b"history-gap-ledger/v1/state";
 const IMPORT_KEY: &[u8] = b"history-gap-ledger/v1/import";
+const SEAL_KEY: &[u8] = b"history-gap-ledger/v1/seal";
+const AVAILABLE_KEY: &[u8] = b"history-gap-ledger/v1/available";
 const KEY_PREFIX: &[u8] = b"history-gap-ledger/v1/";
 const MAX_PAGE_RECORDS: usize = 128;
 const MAX_PAGE_BYTES: usize = 8 << 20;
@@ -66,6 +68,13 @@ struct ImportState {
     chain_key: String,
     pin: LedgerPin,
     next_through: LedgerPin,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AvailableArchive {
+    chain_key: String,
+    pin: LedgerPin,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -216,10 +225,11 @@ fn has_prefix(store: &Store, prefix: &[u8]) -> Result<bool> {
 }
 
 fn load_import(store: &Store, expected_chain: &str) -> Result<Option<ImportState>> {
-    let raw = store
-        .db
-        .get_pinned(IMPORT_KEY)
-        .map_err(|_| err("ROCKSDB_READ"))?;
+    load_transfer(store, expected_chain, IMPORT_KEY)
+}
+
+fn load_transfer(store: &Store, expected_chain: &str, key: &[u8]) -> Result<Option<ImportState>> {
+    let raw = store.db.get_pinned(key).map_err(|_| err("ROCKSDB_READ"))?;
     raw.map(|raw| {
         if raw.len() > PAGE_ENVELOPE_BYTES {
             return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
@@ -236,6 +246,49 @@ fn load_import(store: &Store, expected_chain: &str) -> Result<Option<ImportState
         Ok(state)
     })
     .transpose()
+}
+
+fn load_available(store: &Store, chain: &str) -> Result<Option<LedgerPin>> {
+    let raw = store
+        .db
+        .get_pinned(AVAILABLE_KEY)
+        .map_err(|_| err("ROCKSDB_READ"))?;
+    raw.map(|raw| {
+        if raw.len() > PAGE_ENVELOPE_BYTES {
+            return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+        }
+        let available: AvailableArchive =
+            serde_json::from_slice(&raw).map_err(|_| err("HISTORY_GAP_LEDGER_CORRUPT"))?;
+        if available.chain_key != chain || !valid_pin(&available.pin) {
+            return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+        }
+        Ok(available.pin)
+    })
+    .transpose()
+}
+
+fn mark_available(
+    store: &Store,
+    batch: &mut WriteBatch,
+    chain: &str,
+    pin: &LedgerPin,
+) -> Result<()> {
+    if let Some(old) = load_available(store, chain)? {
+        if old.ordinal == pin.ordinal && old != *pin {
+            return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+        }
+        if old.ordinal >= pin.ordinal {
+            return Ok(());
+        }
+    }
+    put_json(
+        batch,
+        AVAILABLE_KEY,
+        &AvailableArchive {
+            chain_key: chain.into(),
+            pin: pin.clone(),
+        },
+    )
 }
 
 pub fn check_import_ready(store: &Store, expected_chain: &str) -> Result<()> {
@@ -680,6 +733,7 @@ pub fn import_page(
                 next_chunk: 0,
             },
         )?;
+        mark_available(store, &mut batch, expected_chain, pin)?;
         batch.delete(IMPORT_KEY);
     }
     let mut sync = WriteOptions::default();
@@ -692,6 +746,157 @@ pub fn import_page(
         pin: pin.clone(),
         next_through,
     })
+}
+
+/// Certify an independently retained archive against the exact local ledger.
+/// A reverse page must reach the recorded frontier before it can advance it.
+pub fn seal_archive_page(
+    store: &mut Store,
+    chain: &str,
+    pin: &LedgerPin,
+    records: &[LedgerRecord],
+) -> Result<LedgerImportProgress> {
+    if store.uncertain {
+        return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+    }
+    validate_import_records(chain, pin, records)?;
+    let head = load_state(store, chain)?
+        .and_then(|state| state.head)
+        .ok_or_else(|| err("HISTORY_GAP_LEDGER_IMPORT_CONFLICT"))?;
+    if pin.ordinal > head.ordinal || read_record(store, chain, pin.ordinal)?.0.pin() != *pin {
+        return Err(err("HISTORY_GAP_LEDGER_IMPORT_CONFLICT"));
+    }
+    verify_present_records(store, chain, records)?;
+    if load_available(store, chain)?.is_some_and(|available| available.ordinal >= pin.ordinal) {
+        return Ok(LedgerImportProgress {
+            pin: pin.clone(),
+            next_through: None,
+        });
+    }
+    let seal = load_transfer(store, chain, SEAL_KEY)?;
+    let frontier = match seal.as_ref() {
+        Some(seal) if seal.pin == *pin => &seal.next_through,
+        Some(_) => return Err(err("HISTORY_GAP_LEDGER_IMPORT_CONFLICT")),
+        None => pin,
+    };
+    if records[0].ordinal > frontier.ordinal {
+        return Ok(LedgerImportProgress {
+            pin: pin.clone(),
+            next_through: Some(frontier.clone()),
+        });
+    }
+    if records[records.len() - 1].pin() != *frontier {
+        return Err(err("HISTORY_GAP_LEDGER_IMPORT_PAGE_INVALID"));
+    }
+    let next_through = records[0].previous.clone();
+    let mut batch = WriteBatch::default();
+    if let Some(next) = &next_through {
+        put_json(
+            &mut batch,
+            SEAL_KEY,
+            &ImportState {
+                chain_key: chain.into(),
+                pin: pin.clone(),
+                next_through: next.clone(),
+            },
+        )?;
+    } else {
+        mark_available(store, &mut batch, chain, pin)?;
+        batch.delete(SEAL_KEY);
+    }
+    let mut sync = WriteOptions::default();
+    sync.set_sync(true);
+    store
+        .db
+        .write_opt(batch, &sync)
+        .map_err(|_| err("HISTORY_GAP_LEDGER_IMPORT_WRITE"))?;
+    Ok(LedgerImportProgress {
+        pin: pin.clone(),
+        next_through,
+    })
+}
+
+pub(super) fn require_archive(
+    store: &Store,
+    reference: &SnapshotRef,
+    archive: &HistoryGapArchiveRef,
+) -> Result<()> {
+    let chain = &reference.block.chain_key;
+    archive.validate(chain)?;
+    if load_available(store, chain)?.is_none_or(|available| available.ordinal < archive.through) {
+        return Err(err("HISTORY_GAP_LEDGER_PREFIX_UNAVAILABLE"));
+    }
+    let (record, _) = read_record(store, chain, archive.through)?;
+    if record.sha256 != archive.sha256
+        || record.reference.journal_seq > reference.journal_seq
+        || (record.reference.journal_seq == reference.journal_seq && record.reference != *reference)
+    {
+        return Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"));
+    }
+    Ok(())
+}
+
+pub(super) fn compact(
+    store: &Store,
+    snapshot: &mut Snapshot,
+    floor: Option<&SnapshotRef>,
+    prospective_canonical_epoch: u64,
+) -> Result<()> {
+    let Some(floor) = floor else {
+        return Ok(());
+    };
+    if let Some(archive) = &snapshot.history_gap_archive {
+        require_archive(store, floor, archive)?;
+    }
+    if snapshot.history_gaps.is_empty() {
+        return Ok(());
+    }
+    let chain = &snapshot.reference.block.chain_key;
+    let Some(available) = load_available(store, chain)? else {
+        return Ok(());
+    };
+    let mut prospective = snapshot.reference.clone();
+    prospective.canonical_epoch = prospective_canonical_epoch;
+    let scope = scope_fingerprint(floor)?;
+    if scope_fingerprint(&prospective)? != scope {
+        return Ok(());
+    }
+    let archived = HistoryGapArchiveRef {
+        through: available.ordinal,
+        sha256: available.sha256,
+    };
+    require_archive(store, floor, &archived)?;
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for gap in std::mem::take(&mut snapshot.history_gaps) {
+        let key = seen_key(&scope, &gap)?;
+        let Some(raw) = store.db.get_pinned(&key).map_err(|_| err("ROCKSDB_READ"))? else {
+            kept.push(gap);
+            continue;
+        };
+        let ordinal = u64::from_be_bytes(
+            raw[..]
+                .try_into()
+                .map_err(|_| err("HISTORY_GAP_LEDGER_CORRUPT"))?,
+        );
+        if ordinal == 0 {
+            return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+        }
+        if ordinal > archived.through {
+            kept.push(gap);
+            continue;
+        }
+        let (record, _) = read_record(store, chain, ordinal)?;
+        if record.gap != gap || scope_fingerprint(&record.reference)? != scope {
+            return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+        }
+        removed = true;
+    }
+    snapshot.history_gaps = kept;
+    if removed {
+        snapshot.history_gap_archive = Some(archived);
+    }
+    Ok(())
 }
 
 /// Read a bounded page through an immutable ledger prefix selected by the pin.

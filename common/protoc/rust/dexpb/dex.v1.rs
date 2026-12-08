@@ -728,6 +728,8 @@ pub struct OnlineSnapshot {
     pub source: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "4")]
     pub history_gaps: ::prost::alloc::vec::Vec<HistoryGap>,
+    #[prost(message, optional, tag = "20")]
+    pub history_gap_archive: ::core::option::Option<HistoryGapArchiveRef>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SwapFact {
@@ -2169,6 +2171,15 @@ pub struct ConcentratedSwapState {
     #[prost(message, optional, tag = "3")]
     pub liquidity: ::core::option::Option<Amount>,
 }
+/// Fixed prefix of the chain's exact committed history-gap ledger. When present
+/// on a snapshot, history_gaps contains the declarations still carried inline.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HistoryGapArchiveRef {
+    #[prost(uint64, tag = "1")]
+    pub through: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub sha256: ::prost::alloc::vec::Vec<u8>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StateChainRequest {
     #[prost(string, tag = "1")]
@@ -2180,6 +2191,8 @@ pub struct StateWatermark {
     pub reference: ::core::option::Option<SnapshotRef>,
     #[prost(message, repeated, tag = "2")]
     pub history_gaps: ::prost::alloc::vec::Vec<HistoryGap>,
+    #[prost(message, optional, tag = "20")]
+    pub history_gap_archive: ::core::option::Option<HistoryGapArchiveRef>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StateScopeRequest {

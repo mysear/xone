@@ -546,12 +546,27 @@ The owner persists exact inputs with the baseline and builds the read index in
 bounded batches. Each record includes the first locally recorded declaration in
 its ownership and scope, the committed snapshot reference, and the Kafka topic
 and cursor recorded by the owner. The endpoint exposes local committed evidence.
-Readers can obtain the current full list of declared gaps from the online snapshot.
+For a snapshot with `history_gap_archive`, `history_gaps` contains the exact
+declarations carried inline. The rest are disclosed through the fixed ledger
+prefix referenced by `history_gap_archive.through` and `history_gap_archive.sha256`.
+Router quotes return this same reference as `quality.historyGapArchive`.
 
 To archive a pin, save the complete JSON from each of its pages in one directory.
-Name each file `page-{last_record_ordinal:020}.json`. Keep the fixed ordinal and
-SHA-256 through the operator's trusted release or recovery records. On the
-target node, with the Parser stopped and an empty owner database, run:
+Name each file `page-{last_record_ordinal:020}.json`. Keep the pages in storage
+that survives loss of the owner disk, and record the fixed ordinal and SHA-256
+in the operator's trusted release or recovery records. Upgrade the Parser and
+its Router consumers to the release that recognizes `history_gap_archive` before
+sealing a prefix. To make this prefix
+available for compaction, stop the Parser and verify the retained pages against
+the existing owner database:
+
+```sh
+source-evidence-rust --seal-history-gap-archive --config config.yaml \
+  --chain solana:mainnet-beta --archive gap-pages --through "$through" --sha256 "$sha256"
+```
+
+Sealing advances only after the entire archive matches the exact local ledger.
+On the target node, with the Parser stopped and an empty owner database, run:
 
 ```sh
 source-evidence-rust --restore-history-gap-archive --config config.yaml \

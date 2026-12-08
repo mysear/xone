@@ -142,6 +142,9 @@ async fn private_replica_evidence(
         "scope_pool_count": view.pools.len(),
         "history_gaps": view.history_gaps,
     });
+    if let Some(archive) = &view.history_gap_archive {
+        evidence["history_gap_archive"] = json!(archive);
+    }
     if let Some(id) = topic_id {
         evidence["version"] = json!(2);
         evidence["topic_id"] = json!(id);

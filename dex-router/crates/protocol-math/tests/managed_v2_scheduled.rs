@@ -287,6 +287,7 @@ fn explicit_clock_cannot_rewind_source_context_or_collection() {
         pools: vec![r],
         source: "SYNTHETIC_MANAGED_SCHEDULED_CLOCK".into(),
         history_gaps: vec![],
+        history_gap_archive: None,
     };
     assert!(snap
         .validate(

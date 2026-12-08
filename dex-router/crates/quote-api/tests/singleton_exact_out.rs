@@ -109,6 +109,7 @@ fn configure(customize: impl FnOnce(&mut xone_config::ConfigSnapshot)) -> (Api, 
         pools: Vec::new(),
         source: "CONTROLLED_SINGLETON_OUTPUT_CORE".into(),
         history_gaps: Vec::new(),
+        history_gap_archive: None,
     };
     let api = Api::new(c).unwrap();
     (api, snapshot)

@@ -642,6 +642,7 @@ fn snapshot(p: Pool) -> xone_domain::Snapshot {
         pools: vec![p],
         source: String::new(),
         history_gaps: vec![],
+        history_gap_archive: None,
     }
 }
 #[test]

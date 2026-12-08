@@ -399,6 +399,7 @@ async fn main() {
         pools,
         source: "RETAINED_ORIGINAL_ROUTER_PROVIDED_BANK".into(),
         history_gaps: vec![],
+        history_gap_archive: None,
     };
     if args.len() == 3 {
         config.config.api.cors_allowed_origins = vec![args[2].clone()];

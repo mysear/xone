@@ -45,6 +45,7 @@ pub async fn setup(
         pools,
         source: "RETAINED_ORIGINAL_POOL_LOCAL_RPC".into(),
         history_gaps: Vec::new(),
+        history_gap_archive: None,
     };
     let request = json!({"chainKey":bound.plan.context.chain_key,"kind":"EXACT_IN","sellToken":bound.plan.context.sell_token,"buyToken":bound.plan.context.buy_token,"sellAmount":bound.plan.allocation.sell_amount,"caller":bound.plan.context.caller,"recipient":bound.plan.context.recipient,"slippageBps":50,"verification":"FAST"});
     let api = Api::new(config).unwrap();

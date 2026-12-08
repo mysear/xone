@@ -79,6 +79,23 @@ func TestOrcaAdaptiveIndependentCompleteWireSnapshot(t *testing.T) {
 	if !reflect.DeepEqual(parsed, got) {
 		t.Fatal("complete JSON round trip changed")
 	}
+	if got.HistoryGapArchive != nil {
+		t.Fatal("legacy snapshot gained an archive reference")
+	}
+	compacted := got
+	compacted.HistoryGapArchive = &HistoryGapArchiveRef{Through: 3, SHA256: fixture.ProtobufSHA256}
+	compactedWire, err := SnapshotToProto(compacted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactedRoundTrip, err := SnapshotFromProto(compactedWire)
+	if err != nil || !reflect.DeepEqual(compactedRoundTrip.HistoryGapArchive, compacted.HistoryGapArchive) {
+		t.Fatalf("archive reference did not round trip: %v", err)
+	}
+	compactedWire.HistoryGapArchive.Sha256 = make([]byte, 31)
+	if _, err = SnapshotFromProto(compactedWire); err == nil {
+		t.Fatal("accepted malformed archive digest")
+	}
 	copied := got.Pools[0].Clone()
 	copied.OrcaWhirlpool.Adaptive.ConstantsReserved[15] ^= 1
 	copied.OrcaWhirlpool.Adaptive.VariablesReserved[15] ^= 1

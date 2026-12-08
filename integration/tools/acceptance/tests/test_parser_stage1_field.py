@@ -11,7 +11,8 @@ from parser_field_capacity_workload import SCOPE as WORKLOAD_SCOPE
 from parser_field_dependencies import SCOPE as DEPENDENCIES_SCOPE
 from parser_field_operational import FAULT_MODES, SCOPE as OPERATIONAL_SCOPE
 from parser_field_slo import SCOPE as SLO_SCOPE, launch_targets
-from parser_stage1_field import DEPENDENCY_CHECKS, verify_stage1_field
+from parser_stage1_field import DEPENDENCY_CHECKS, verified_router_handoff, verify_stage1_field
+from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN, SCOPE as SOURCE_SCOPE
 
 
 MANIFEST = '7' * 64
@@ -75,9 +76,21 @@ class ParserStage1FieldTests(unittest.TestCase):
                                 manifest_sha256=MANIFEST, targets_sha256=self.targets_pin, missing_cases=[],
                                 approved_window=time_window(10_000, 15_000), cases=cases)
 
-    def verify(self):
+    def verify(self, **kwargs):
         return verify_stage1_field(self.slo, self.operational, expected_manifest_sha256=MANIFEST,
-                                   expected_targets_sha256=self.targets_pin)
+                                   expected_targets_sha256=self.targets_pin, **kwargs)
+
+    def test_only_all_chain_source_coverage_clears_the_matching_scope(self):
+        row = dict(verdict='PASS', transition_approval_sha256='d' * 64, topology_sha256='e' * 64)
+        source = dict(scope=SOURCE_SCOPE, manifest_sha256=MANIFEST, targets_sha256=self.targets_pin,
+                      verdict='PASS', approval_sha256='f' * 64, missing_chains=[], chains=dict.fromkeys(self.targets, row))
+        baseline = self.verify()['unproven_design_scopes']
+        self.assertEqual(set(self.verify(source_report=source)['unproven_design_scopes']), set(baseline) - {SOURCE_DESIGN})
+        for altered in (dict(source, targets_sha256='a' * 64),
+                        dict(source, chains={'evm:1': row}),
+                        dict(source, verdict='INCONCLUSIVE')):
+            with self.subTest(altered=altered):
+                self.assertIn(SOURCE_DESIGN, self.verify(source_report=altered)['unproven_design_scopes'])
 
     def test_scoped_pass_covers_eight_chains_four_modes_and_both_runtimes(self):
         result = self.verify()
@@ -124,6 +137,22 @@ class ParserStage1FieldTests(unittest.TestCase):
         self.slo['chains']['evm:1']['counts']['FALSE_READY'] = 0
         self.operational['cases']['process_fault']['sampled_false_ready']['old'] = 1
         self.assertEqual(self.verify()['operational_takeover_slo']['verdict'], 'FAIL')
+
+    def test_optional_solana_history_archive_keeps_router_handoff_compatible(self):
+        chain = 'solana:mainnet-beta'
+        handoff = router_handoff(chain)
+        self.assertTrue(verified_router_handoff(handoff, chain))
+        anchor = handoff['checkpoints']['continued']
+        archive = {'through': 1, 'sha256': '3' * 64}
+        anchor['history_gap_archive'] = archive
+        self.assertTrue(verified_router_handoff(handoff, chain))
+        for invalid in (None, dict(archive, through=0), dict(archive, through=True), dict(archive, sha256='AB' * 32)):
+            with self.subTest(invalid=invalid):
+                anchor['history_gap_archive'] = invalid
+                self.assertFalse(verified_router_handoff(handoff, chain))
+        evm = router_handoff('evm:1')
+        evm['checkpoints']['continued']['history_gap_archive'] = archive
+        self.assertFalse(verified_router_handoff(evm, 'evm:1'))
 
     def test_missing_runtime_and_router_native_checkpoints_are_explicit(self):
         cases = self.operational['cases']

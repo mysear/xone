@@ -736,6 +736,14 @@ Solana 历史缺口页可按独立保存的序号和摘要恢复到空 RocksDB�
 
 主网严格覆盖仍为 13/16。本轮实现逐页人工归档和离线恢复。后续集中补齐在线有界摘要与现场证据封版入口。Solana 主网真实双 Bank、Base 旧窗证明、独立故障域和八链同窗 SLO 原件继续并行筹集。 [解析阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
 
+### 解析阶段集中验收第七十三轮（2026-12-09）
+
+正常 Solana owner 核对独立留存的全部页面后才封存固定点。下一次提交可将已逐条核对且包含在固定点内的声明移出在线列表，保留待归档的精确缺口和归档引用。Kafka、Parser 水位、Router 检查点、报价和页面保留同一引用。历史任务独立逐条读取固定前缀并推进持久游标。旧快照继续携带完整列表。Kafka 已发布归档引用时，全空 Parser 盘仍需先离线导入精确前缀。 [封存与恢复](chain-parser-rust/docs/normal-yellowstone-recovery.md#committed-history-gap-declarations)
+
+归档联验复用在 Kafka 原 Topic UUID 下的三条已提交声明，核对缺页时的完整列表、封存后的归档固定点和保留区间，以及冷盘恢复后的后续声明。Router 的独立冷检查点回归核对原始 Unit、Bootstrap 与恢复输出的固定点一致。 [解析联验](integration/artifacts/local/parser-round73/compacted-gap-authority/report.json) · [Router 回归](dex-router/crates/quote-api/src/checkpoint_replay.rs)
+
+封版入口可以逐链重新验证同一候选构建的原生来源切换，并核对真实端点与独立批准的控制面、物理区域、网络及观测窗口。八条链全部通过才关闭来源独立性待验项，其他六项现场门槛仍分别报告所需原件。主网严格覆盖仍为 13/16。 [现场证据入口](integration/README.md#解析阶段统一验收)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

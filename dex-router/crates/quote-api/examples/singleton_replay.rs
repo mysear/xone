@@ -199,6 +199,7 @@ async fn assert_replay(
         pools: vec![pool],
         source: "LOCAL_SINGLETON_REPLAY".into(),
         history_gaps: vec![],
+        history_gap_archive: None,
     };
     let context = &case["context"];
     let kind = &case["quoteKind"];

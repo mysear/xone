@@ -684,6 +684,10 @@ struct State {
     covered: Vec<Gap>,
     tail_from: u64,
     gap_sync_pending: bool,
+    #[serde(default)]
+    archive_replayed_through: u64,
+    #[serde(default)]
+    archive_replay_pending: bool,
     records: u64,
     #[serde(default)]
     archived_records: u64,
@@ -1353,6 +1357,11 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
                 s.tail_from.min(snapshot.reference.block.number_or_slot)
             }),
         gap_sync_pending: false,
+        archive_replayed_through: previous
+            .as_ref()
+            .filter(|_| same)
+            .map_or(0, |old| old.archive_replayed_through),
+        archive_replay_pending: false,
         records: previous.as_ref().map_or(0, |s| s.records),
         archived_records: previous.as_ref().map_or(0, |s| s.archived_records),
         bytes: previous.as_ref().map_or(0, |s| s.bytes),
@@ -1425,6 +1434,40 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
             state.last_error.clear();
         }
     }
+    let archive_before = state.archive_replayed_through;
+    let archive_through = snapshot
+        .history_gap_archive
+        .as_ref()
+        .map_or(0, |pin| pin.through);
+    if !revoked {
+        if let Some(archive) = &snapshot.history_gap_archive {
+            if kind == "HISTORY_QUEUE_RESYNC"
+                && !state.gap_sync_pending
+                && archive_before < archive_through
+            {
+                let pin = crate::store::LedgerPin {
+                    ordinal: archive_through,
+                    sha256: archive.sha256.clone(),
+                };
+                let result =
+                    crate::store::read_page(db, &reg.chain_key, 1, archive_before, Some(&pin))
+                        .and_then(|mut page| {
+                            page.records
+                                .pop()
+                                .ok_or_else(|| err("HISTORY_GAP_LEDGER_CORRUPT"))
+                        })
+                        .and_then(|record| {
+                            add_ranges(&mut state, &[record.gap], &reg.limits)?;
+                            Ok(record.ordinal)
+                        });
+                match result {
+                    Ok(ordinal) => state.archive_replayed_through = ordinal,
+                    Err(error) => state.last_error = error.0,
+                }
+            }
+        }
+        state.archive_replay_pending = state.archive_replayed_through < archive_through;
+    }
     prune_completed(&mut state, &reg.limits);
     let bytes = match encode(&state, &reg.limits) {
         Ok(b) => b,
@@ -1433,6 +1476,8 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
                 state.tail_from = state.tail_from.min(from);
             }
             state.gap_sync_pending = true;
+            state.archive_replayed_through = archive_before;
+            state.archive_replay_pending = !revoked && archive_before < archive_through;
             state.last_error = "HISTORY_QUEUE_BUDGET".into();
             // Replaying a new declaration can exceed the byte limit even
             // when the old queue fit. Retain its progress and retry admission
@@ -1573,7 +1618,9 @@ impl HistoryQueue {
             }),
             coverage_policy: "DECLARED_GAPS_AND_FINALIZED_TAIL".into(),
             next_tail_to_enqueue: s.as_ref().map_or(0, |s| s.tail_from),
-            gap_sync_pending: s.as_ref().is_some_and(|s| s.gap_sync_pending),
+            gap_sync_pending: s
+                .as_ref()
+                .is_some_and(|s| s.gap_sync_pending || s.archive_replay_pending),
             backlog_slots: s.as_ref().filter(|state| !state.revoked)
                 .map(|state| self.backlog_for(state).backlog_slots),
             records: s.as_ref().map_or(0, |s| s.records),
@@ -2390,7 +2437,7 @@ impl HistoryQueue {
             }
             return Ok(Vec::new());
         }
-        if s.gap_sync_pending || s.tail_from < s.head.slot {
+        if s.gap_sync_pending || s.archive_replay_pending || s.tail_from < s.head.slot {
             if let Some(snapshot) = db.persisted_snapshot()? {
                 let mut batch = WriteBatch::default();
                 stage_snapshot(&db, &snapshot, "HISTORY_QUEUE_RESYNC", &mut batch);
@@ -3078,6 +3125,8 @@ mod state_tests {
             covered: vec![],
             tail_from: 1,
             gap_sync_pending: false,
+            archive_replayed_through: 0,
+            archive_replay_pending: false,
             records: 0,
             archived_records: 0,
             bytes: 0,

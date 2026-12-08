@@ -84,6 +84,12 @@ impl StateControl for Control {
             .map_err(state_status)?;
         self.reply(wire::StateWatermark {
             reference: Some(wc::ref_to_proto(&snapshot.reference).map_err(state_status)?),
+            history_gap_archive: snapshot
+                .history_gap_archive
+                .as_ref()
+                .map(|archive| wc::history_gap_archive_to_proto(archive, &chain))
+                .transpose()
+                .map_err(state_status)?,
             history_gaps: snapshot
                 .history_gaps
                 .into_iter()

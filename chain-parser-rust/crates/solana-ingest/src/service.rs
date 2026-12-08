@@ -16,7 +16,7 @@ use std::{
 };
 use xone_config::{Chain, ConfigSnapshot};
 use xone_control::Postgres;
-use xone_domain::{err, BlockRef, Gap, Result, Snapshot, SnapshotRef};
+use xone_domain::{err, BlockRef, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::Unit;
 use xone_observability::{now_ms, Logger};
 #[path = "normal_stream.rs"]
@@ -54,7 +54,34 @@ pub fn restore_history_gap_archive(
     through: u64,
     sha256: &str,
 ) -> Result<()> {
-    use crate::store::{import_page, LedgerPage, LedgerPin};
+    process_history_gap_archive(config, chain_key, archive_dir, through, sha256, ArchiveAction::Restore)
+}
+
+/// Verify the retained pages against an existing owner ledger before compaction.
+pub fn seal_history_gap_archive(
+    config: &ConfigSnapshot,
+    chain_key: &str,
+    archive_dir: &std::path::Path,
+    through: u64,
+    sha256: &str,
+) -> Result<()> {
+    process_history_gap_archive(config, chain_key, archive_dir, through, sha256, ArchiveAction::Seal)
+}
+
+enum ArchiveAction {
+    Restore,
+    Seal,
+}
+
+fn process_history_gap_archive(
+    config: &ConfigSnapshot,
+    chain_key: &str,
+    archive_dir: &std::path::Path,
+    through: u64,
+    sha256: &str,
+    action: ArchiveAction,
+) -> Result<()> {
+    use crate::store::{import_page, seal_archive_page, LedgerPage, LedgerPin};
 
     if through == 0
         || sha256.len() != 64
@@ -113,7 +140,10 @@ pub fn restore_history_gap_archive(
         {
             return Err(err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"));
         }
-        let imported = import_page(&mut store, chain_key, &pin, &page.records)?;
+        let imported = match action {
+            ArchiveAction::Restore => import_page(&mut store, chain_key, &pin, &page.records)?,
+            ArchiveAction::Seal => seal_archive_page(&mut store, chain_key, &pin, &page.records)?,
+        };
         let Some(next) = imported.next_through else {
             return Ok(());
         };
@@ -493,14 +523,17 @@ impl Parser {
         }
         // A new finalized snapshot does not establish the history between old anchors.
         // Reconciliation can commit a prepared snapshot with additional durable gaps.
-        let mut known_gaps = if finalized {
+        let (mut known_gaps, known_archive) = if finalized {
             self.finalized_rpc_history_prefix(chain, previous.as_ref(), authority.is_some())
                 .await?
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         known_gaps.append(&mut snapshot.history_gaps);
         snapshot.history_gaps = known_gaps;
+        if finalized {
+            snapshot.history_gap_archive = known_archive;
+        }
         if let Some(old) = &previous {
             let slot = snapshot.reference.block.number_or_slot;
             if slot > old.number_or_slot.saturating_add(1) {
@@ -526,9 +559,9 @@ impl Parser {
         chain: &Chain,
         previous: Option<&BlockRef>,
         use_journal: bool,
-    ) -> Result<Vec<Gap>> {
+    ) -> Result<(Vec<Gap>, Option<HistoryGapArchiveRef>)> {
         let Some(previous) = previous else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let journal_floor = if use_journal {
             let writer = self.writers[&chain.key].lock().await;
@@ -536,8 +569,13 @@ impl Parser {
             let floor = writer
                 .and_then(Writer::committed_floor)
                 .filter(|floor| floor.block == *previous);
-            if let Some((_, gaps)) = floor.and(writer.and_then(Writer::committed_floor_evidence)) {
-                return Ok(finalized_history_prefix(gaps, previous.number_or_slot));
+            if let Some((_, gaps, archive)) =
+                floor.and(writer.and_then(Writer::committed_floor_evidence))
+            {
+                return Ok((
+                    finalized_history_prefix(gaps, previous.number_or_slot),
+                    archive.cloned(),
+                ));
             }
             floor.cloned()
         } else {
@@ -551,11 +589,11 @@ impl Parser {
             local.block == *previous && journal_floor.as_ref().is_none_or(|floor| &local == floor)
         });
         if !local_matches {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        Ok(finalized_history_prefix(
-            store.previous_history_gaps(),
-            previous.number_or_slot,
+        Ok((
+            finalized_history_prefix(store.previous_history_gaps(), previous.number_or_slot),
+            store.previous_history_gap_archive().cloned(),
         ))
     }
 
@@ -665,7 +703,13 @@ impl Parser {
         }
         if let Some(floor) = active.committed_floor() {
             normal_stream::check_finalized_bank_position(block, parent, &floor.block)?;
-            if let Some((source, _)) = active.committed_floor_evidence() {
+            if let Some((source, _, archive)) = active.committed_floor_evidence() {
+                if let Some(archive) = archive {
+                    self.stores[&chain.key]
+                        .lock()
+                        .map_err(|_| err("STATE_LOCK_POISONED"))?
+                        .check_history_gap_archive(floor, archive)?;
+                }
                 verify_evidence(floor, source)?;
             } else {
                 let local = self.stores[&chain.key]
@@ -775,10 +819,13 @@ impl Parser {
             let active = writer.as_mut().ok_or_else(|| err("LEASE_NOT_OWNED"))?;
             let mut reconciled_floor = false;
             if let Some(floor) = active.committed_floor() {
+                if let Some((_, _, archive)) = active.committed_floor_evidence() {
+                    snapshot.history_gap_archive = archive.cloned();
+                }
                 if let Some(material) = &scope {
                     let parent = &material.bank.parent;
                     normal_stream::check_finalized_bank_position(&snapshot.reference.block, parent, &floor.block)?;
-                    if let Some((source, gaps)) = active.committed_floor_evidence() {
+                    if let Some((source, gaps, _)) = active.committed_floor_evidence() {
                         let local = self.stores[&chain.key]
                             .lock()
                             .map_err(|_| err("STATE_LOCK_POISONED"))?
@@ -798,6 +845,15 @@ impl Parser {
                     check_finalized_rpc_position(&snapshot.reference.block, &floor.block)?;
                 }
             }
+            let canonical_epoch = active
+                .lease
+                .canonical_epoch
+                .max(snapshot.reference.canonical_epoch)
+                .max(active.committed_floor().map_or(0, |floor| floor.canonical_epoch));
+            self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?
+                .compact_history_gaps(&mut snapshot, active.committed_floor(), canonical_epoch)?;
             if let Some(limit) = max_history_gaps {
                 // The old local gaps are provisional until the fenced Kafka
                 // floor has had a chance to replace them.
@@ -1519,9 +1575,11 @@ async fn status(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     s.authorize(&headers).map_err(failure)?;
     let snapshot = s.checked_current(&chain).await.map_err(failure)?;
-    Ok(Json(
-        json!({"ready":true,"snapshot_ref":snapshot.reference,"history_gaps":snapshot.history_gaps,"readiness_scope":"PARSER_STATE_SCOPE"}),
-    ))
+    let mut status = json!({"ready":true,"snapshot_ref":snapshot.reference,"history_gaps":snapshot.history_gaps,"readiness_scope":"PARSER_STATE_SCOPE"});
+    if let Some(archive) = snapshot.history_gap_archive {
+        status["history_gap_archive"] = json!(archive);
+    }
+    Ok(Json(status))
 }
 async fn journal(
     State(s): State<Parser>,

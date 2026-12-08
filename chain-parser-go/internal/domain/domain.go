@@ -354,11 +354,25 @@ type Gap struct {
 	To     uint64 `json:"to"`
 	Reason string `json:"reason"`
 }
+type HistoryGapArchiveRef struct {
+	Through uint64 `json:"through"`
+	SHA256  string `json:"sha256"`
+}
+
+func (a HistoryGapArchiveRef) validate(chainKey string) error {
+	digest, err := hex.DecodeString(a.SHA256)
+	if !strings.HasPrefix(chainKey, "solana:") || a.Through == 0 || err != nil || len(digest) != sha256.Size || hex.EncodeToString(digest) != a.SHA256 {
+		return errors.New("INVALID_HISTORY_GAP_ARCHIVE_REF")
+	}
+	return nil
+}
+
 type Snapshot struct {
-	Reference   SnapshotRef `json:"reference"`
-	Pools       []Pool      `json:"pools"`
-	Source      string      `json:"source"`
-	HistoryGaps []Gap       `json:"history_gaps"`
+	Reference         SnapshotRef           `json:"reference"`
+	Pools             []Pool                `json:"pools"`
+	Source            string                `json:"source"`
+	HistoryGaps       []Gap                 `json:"history_gaps"`
+	HistoryGapArchive *HistoryGapArchiveRef `json:"history_gap_archive,omitempty"`
 }
 
 // NewCurrentStateBaseline builds the decoded state and scope identities shared
@@ -405,6 +419,11 @@ func ScopeHash(pools []Pool) (string, error) {
 }
 func (s Snapshot) Validate(owner string, assignment uint64) error {
 	r := s.Reference
+	if s.HistoryGapArchive != nil {
+		if err := s.HistoryGapArchive.validate(r.Block.ChainKey); err != nil {
+			return err
+		}
+	}
 	if len(s.Pools) == 0 {
 		return errors.New("EMPTY_POOL_SCOPE")
 	}

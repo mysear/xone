@@ -73,6 +73,7 @@ async fn managed_v2_bpt_exact_out_quotes_include_the_pool_token() {
                     pools: vec![pool.clone()],
                     source: "LOCAL_MANAGED_BPT_PROJECTION".into(),
                     history_gaps: vec![],
+                    history_gap_archive: None,
                 })
                 .unwrap();
             let assets = &pool.multi_asset.as_ref().unwrap().assets;

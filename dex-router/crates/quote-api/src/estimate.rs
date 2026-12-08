@@ -504,7 +504,7 @@ fn calculate_inner(
     }
     quality["historyIndependent"] = json!(true);
     quality["optimalityClaim"] = json!("HEURISTIC_WITHIN_SCOPE");
-    quality["historyGaps"] = json!(view.history_gaps);
+    super::publish_history_gap_quality(view, quality);
     quality["source"] = json!(view.source);
     objective_bounds.publish(quality);
     response["chainKey"] = json!(view.reference.block.chain_key);

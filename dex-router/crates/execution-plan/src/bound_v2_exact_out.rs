@@ -100,6 +100,7 @@ pub(crate) fn validate_evm_scope(
         pools: pools.to_vec(),
         source: "BOUND_EXECUTION".into(),
         history_gaps: Vec::new(),
+        history_gap_archive: None,
     }
     .validate(&snapshot.owner_service, snapshot.owner_assignment_version)?;
     let adapters = pools

@@ -6,7 +6,7 @@ use std::{
 };
 use xone_config::{Chain, ConfigSnapshot};
 use xone_control::{BaselineStamp, Lease, Postgres};
-use xone_domain::{err, Gap, Result, Snapshot, SnapshotRef};
+use xone_domain::{err, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{
     check_baseline_capacity, encode_unit, owner_replay_from_anchor_with_topic_id,
     owner_replay_tail_with_topic_id, Cursor, KafkaProducer, OwnerTailReplay, Unit,
@@ -15,7 +15,7 @@ pub struct Writer {
     pub lease: Lease,
     producer: Option<KafkaProducer>,
     floor: Option<SnapshotRef>,
-    floor_evidence: Option<(String, Vec<Gap>)>,
+    floor_evidence: Option<(String, Vec<Gap>, Option<HistoryGapArchiveRef>)>,
     takeover: bool,
     renewed: Instant,
 }
@@ -316,7 +316,11 @@ impl Writer {
             let floor_evidence = latest
                 .as_ref()
                 .filter(|unit| floor.as_ref() == Some(&unit.snapshot.reference))
-                .map(|unit| (unit.snapshot.source.clone(), unit.snapshot.history_gaps.clone()));
+                .map(|unit| (
+                    unit.snapshot.source.clone(),
+                    unit.snapshot.history_gaps.clone(),
+                    unit.snapshot.history_gap_archive.clone(),
+                ));
             let mut recovery = None;
             let mut retry = None;
             if let Some(p) = pending {
@@ -469,10 +473,10 @@ impl Writer {
         self.floor.as_ref()
     }
 
-    pub(super) fn committed_floor_evidence(&self) -> Option<(&str, &[Gap])> {
+    pub(super) fn committed_floor_evidence(&self) -> Option<(&str, &[Gap], Option<&HistoryGapArchiveRef>)> {
         self.floor_evidence
             .as_ref()
-            .map(|(source, gaps)| (source.as_str(), gaps.as_slice()))
+            .map(|(source, gaps, archive)| (source.as_str(), gaps.as_slice(), archive.as_ref()))
     }
 
     pub fn revocation(&self, old: &Snapshot) -> Result<Unit> {
@@ -603,7 +607,7 @@ impl Writer {
         .await
         .map_err(|_| err("CONTROL_DEADLINE"))??;
         self.floor = Some(unit.snapshot.reference);
-        self.floor_evidence = Some((unit.snapshot.source, unit.snapshot.history_gaps));
+        self.floor_evidence = Some((unit.snapshot.source, unit.snapshot.history_gaps, unit.snapshot.history_gap_archive));
         Ok(cursor)
     }
     pub fn deadline(&self, cfg: &ConfigSnapshot) -> Instant {

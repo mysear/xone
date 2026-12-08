@@ -4,7 +4,7 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, path::Path};
-use xone_domain::{err, protocols, Gap, Result, Snapshot, SnapshotRef};
+use xone_domain::{err, protocols, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{checkpoint, decode_unit, encode_unit, Bootstrap, Cursor};
 use xone_state_replica::Replica;
 
@@ -29,6 +29,8 @@ struct Report<'a> {
     reference: &'a SnapshotRef,
     cursor: &'a Cursor,
     history_gaps: &'a [Gap],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_gap_archive: Option<&'a HistoryGapArchiveRef>,
     pools: Vec<PoolIdentity<'a>>,
     quote_view_id: &'a str,
     graph_version: u64,
@@ -160,6 +162,7 @@ fn report(
         reference: &view.reference,
         cursor: &boot.cursor,
         history_gaps: &view.history_gaps,
+        history_gap_archive: view.history_gap_archive.as_ref(),
         pools,
         quote_view_id: &view.view_id,
         graph_version: view.graph_version,
@@ -177,7 +180,7 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::fs;
-    use xone_domain::{scope_hash, BlockRef, Pool, SCHEMA_VERSION};
+    use xone_domain::{scope_hash, BlockRef, HistoryGapArchiveRef, Pool, SCHEMA_VERSION};
     use xone_kafka_transport::Unit;
 
     fn bootstrap() -> Bootstrap {
@@ -222,6 +225,7 @@ mod tests {
                     to: 3,
                     reason: "HEAD_FIRST".into(),
                 }],
+                history_gap_archive: None,
                 source: "fixture".into(),
             },
             cursor: Cursor {
@@ -271,6 +275,7 @@ mod tests {
         assert_eq!(result["reference"], json!(boot.snapshot.reference));
         assert_eq!(result["cursor"], json!(boot.cursor));
         assert_eq!(result["history_gaps"], json!(boot.snapshot.history_gaps));
+        assert!(result["history_gap_archive"].is_null());
         assert_eq!(result["graph_version"], 1);
         assert_eq!(
             result["pools"],
@@ -290,6 +295,92 @@ mod tests {
             .0,
             "ROUTER_CHECKPOINT_PAYLOAD_PIN_MISMATCH"
         );
+    }
+
+    #[test]
+    fn solana_checkpoint_reconciles_and_preserves_the_history_gap_archive_pin() {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/solana/baseline.json"))
+                .unwrap();
+        assert!(snapshot.history_gap_archive.is_none());
+        let archive = HistoryGapArchiveRef {
+            through: 128,
+            sha256: "a".repeat(64),
+        };
+        snapshot.history_gap_archive = Some(archive.clone());
+        snapshot.history_gaps.push(Gap {
+            from: 799_990,
+            to: 799_999,
+            reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+        });
+        let boot = Bootstrap {
+            snapshot,
+            cursor: Cursor {
+                topic: "test.solana-history-gap-checkpoint".into(),
+                partition: 0,
+                offset: 48,
+            },
+        };
+        let (manifest, manifest_raw, payload) =
+            checkpoint::local::encode(&boot, checkpoint::MAX_BYTES).unwrap();
+        let manifest_pin = digest(&manifest_raw);
+        let decoded = checkpoint::decode(
+            &manifest_raw,
+            &payload,
+            &manifest_pin,
+            checkpoint::MAX_BYTES,
+        )
+        .unwrap();
+        assert_eq!(decoded.snapshot, boot.snapshot);
+        assert_eq!(decoded.cursor, boot.cursor);
+        let journal = encode_unit(&unit(&boot)).unwrap();
+        let journal_pin = digest(&journal);
+        assert_eq!(decode_unit(&journal).unwrap().snapshot, boot.snapshot);
+
+        let directory = tempfile::tempdir().unwrap();
+        let manifest_path = directory.path().join("manifest.json");
+        let payload_path = directory.path().join("bootstrap.pb");
+        let journal_path = directory.path().join("unit.pb");
+        fs::write(&manifest_path, &manifest_raw).unwrap();
+        fs::write(&payload_path, &payload).unwrap();
+        fs::write(&journal_path, &journal).unwrap();
+        let output = verify(
+            &manifest_path,
+            &manifest_pin,
+            &payload_path,
+            &manifest.sha256,
+            Some((&journal_path, &journal_pin)),
+        )
+        .unwrap();
+        let result: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(result["history_gap_archive"], json!(archive));
+        assert_eq!(result["history_gaps"], json!(boot.snapshot.history_gaps));
+        assert_eq!(result["reference"], json!(boot.snapshot.reference));
+        assert_eq!(result["cursor"], json!(boot.cursor));
+        assert_eq!(result["journal_unit_sha256"], journal_pin);
+
+        let mismatched_pin = HistoryGapArchiveRef {
+            through: archive.through,
+            sha256: "b".repeat(64),
+        };
+        for unexpected in [None, Some(mismatched_pin)] {
+            let mut wrong = unit(&boot);
+            wrong.snapshot.history_gap_archive = unexpected;
+            let raw = encode_unit(&wrong).unwrap();
+            fs::write(&journal_path, &raw).unwrap();
+            assert_eq!(
+                verify(
+                    &manifest_path,
+                    &manifest_pin,
+                    &payload_path,
+                    &manifest.sha256,
+                    Some((&journal_path, &digest(&raw))),
+                )
+                .unwrap_err()
+                .0,
+                "ROUTER_CHECKPOINT_JOURNAL_SNAPSHOT_MISMATCH"
+            );
+        }
     }
 
     #[test]

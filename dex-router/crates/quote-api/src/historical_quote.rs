@@ -160,6 +160,7 @@ pub fn replay_with_authority(
         pools: selected.pools,
         source: "OFFLINE_ARCHIVED_BANK_EVIDENCE".into(),
         history_gaps: Vec::new(),
+        history_gap_archive: None,
     })?;
     let view = replica.view(&chain.key)?;
     let search_policy_hash = crate::state_policy::search_policy_hash(config)?;

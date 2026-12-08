@@ -233,6 +233,7 @@ mod tests {
                 pools,
                 source: String::new(),
                 history_gaps: vec![],
+                history_gap_archive: None,
             },
         };
         (unit, source)

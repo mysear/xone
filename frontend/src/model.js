@@ -160,10 +160,17 @@ export function snapshotView(q) {
 }
 export function snapshotHistoryGaps(quote) {
   const gaps = quote.quality?.historyGaps;
-  if (!Array.isArray(gaps) || !gaps.length) return null;
+  const archive = quote.quality?.historyGapArchive;
+  const details = [];
   const unit = quote.chainKey?.startsWith('solana:') ? '槽位' : '区块';
-  const ranges = gaps.map(({from, to}) => from === to ? String(from) : `${from}–${to}`);
-  return `${unit} ${ranges.join('、')}`;
+  if (Array.isArray(gaps) && gaps.length) {
+    const ranges = gaps.map(({from, to}) => from === to ? String(from) : `${from}–${to}`);
+    details.push(`${unit} ${ranges.join('、')}`);
+  }
+  if (archive && Number.isSafeInteger(archive.through) && archive.through > 0) {
+    details.push(`历史归档至第 ${archive.through} 条`);
+  }
+  return details.length ? details.join('，') : null;
 }
 export function snapshotTimestamp(snapshot) {
   const timestamp = snapshot?.block?.timestamp_ms ?? snapshot?.block?.timestampMs;

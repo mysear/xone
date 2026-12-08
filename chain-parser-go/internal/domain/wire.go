@@ -104,6 +104,16 @@ func SnapshotToProto(s Snapshot) (*pb.OnlineSnapshot, error) {
 		return nil, e
 	}
 	out := &pb.OnlineSnapshot{Reference: r, Source: s.Source}
+	if archive := s.HistoryGapArchive; archive != nil {
+		if err := archive.validate(s.Reference.Block.ChainKey); err != nil {
+			return nil, err
+		}
+		digest, err := hex.DecodeString(archive.SHA256)
+		if err != nil {
+			return nil, err
+		}
+		out.HistoryGapArchive = &pb.HistoryGapArchiveRef{Through: archive.Through, Sha256: digest}
+	}
 	for _, p := range s.Pools {
 		bsc, e := PancakeBscLmStateToProto(p.PancakeBscLm)
 		if e != nil {
@@ -204,6 +214,9 @@ func SnapshotFromProto(s *pb.OnlineSnapshot) (Snapshot, error) {
 		return Snapshot{}, e
 	}
 	out := Snapshot{Reference: r, Source: s.Source, Pools: []Pool{}, HistoryGaps: []Gap{}}
+	if archive := s.HistoryGapArchive; archive != nil {
+		out.HistoryGapArchive = &HistoryGapArchiveRef{Through: archive.Through, SHA256: hex.EncodeToString(archive.Sha256)}
+	}
 	for _, p := range s.Pools {
 		if p == nil || p.Reserve0 == nil || p.Reserve1 == nil {
 			return Snapshot{}, errors.New("WIRE_POOL_REQUIRED")
