@@ -25,7 +25,8 @@ mod segment_audit;
 mod storage_bytes;
 mod wal_segments;
 pub use segment_audit::{
-    verify_archived_bank, verify_archived_bank_pair, verify_archived_segment, ArchivedBankPin,
+    verify_archived_bank, verify_archived_bank_pair, verify_archived_scope_handoff,
+    verify_archived_segment, ArchivedBankPin,
 };
 pub use service::verify_discovery_export;
 

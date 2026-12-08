@@ -886,6 +886,32 @@ source-evidence-rust --verify-bank-pair --config /path/to/config-test.yaml --cha
   --second /path/to/child-segment "$child_checksum" "$child_slot" "$child_hash"
 ```
 
+For a planned addition to the published pool set, use `--expected-scope-handoff`
+with an independently approved JSON object containing `before` and `after`
+arrays of pool IDs. The Yellowstone source needs `catalog_discovery`, with the
+startup catalog matching `before` and enabled candidates for the additions.
+Parser-only capture observes automatic discovery and retains the old and new
+publications within one writer epoch and their journal records. Replay
+requires the approved sets again. It uses `--verify-scope-handoff` with the same segment
+and Bank pin syntax as above. The auditor verifies the new session's
+certificate, then binds its old native manifest, account commitment and WAL
+cursor to the independently rebuilt old Bank. When the new session replayed
+intermediate Banks before publication, the report records the certificate's
+anchor separately from the published Bank. The auditor can verify an account
+boundary across sealed segments. The capture records the observed publications
+and their journal references.
+
+```sh
+python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-native-archive \
+  --parser /path/to/chain-parser-rust --auditor /path/to/source-evidence-rust \
+  --source /path/to/yellowstone-source.json --witness-endpoint "$finalized_witness_rpc" \
+  --parser-only --expected-scope-handoff /path/to/approved-scopes.json --output /path/to/new-capture
+
+python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_bank.py replay-native-capture \
+  --auditor /path/to/source-evidence-rust --capture-directory /path/to/new-capture \
+  --offline-witness --expected-scope-handoff /path/to/approved-scopes.json --output /path/to/new-replay
+```
+
 The Parser can also return the retained native Bank report through an authenticated
 internal request. Use `GET /internal/chains/{chain}/history-native-bank/{segment}/{checksum}/{slot}/{blockhash}`
 with the configured Bearer token. The segment is the directory name under that

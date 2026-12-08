@@ -3,14 +3,18 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 import sys
+import time
 
 from configuration import ROOT
 from current_v2_evidence import pairs, require, sha
 from launch_quote_windows import run_case
-from r01_public_catalog_solana_bank import MAX_PARSER_CAPTURE_EVIDENCE_BYTES
+from r01_public_catalog_solana_bank import MAX_PARSER_CAPTURE_EVIDENCE_BYTES, canonical_json_digest
 from r02_public_factory_process import CASES, V3_FACTORY_PARSER_DECODERS
 
 
@@ -23,6 +27,17 @@ EVM_CASES = {
 }
 SPECIALIZED_EVM_CASES = {'avalanche-lfj-follow', 'slipstream-swaps-follow'}
 PARSER_BANK_SCOPE = 'PARSER_ONLY_CONSECUTIVE_FROZEN_BANKS_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
+PARSER_HANDOFF_SCOPE = 'PARSER_ONLY_FROZEN_BANK_SCOPE_HANDOFF_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
+BSC_PARLIA_SCOPE = 'OFFLINE_PARLIA_OWNER_FINALITY'
+PARSER_FAULT_SCOPE = 'PARSER_STATE_READINESS_AND_FENCING'
+PARSER_FAULT_CHECKS = {
+    'normal-owner-persists-consecutive-blocks-and-receipt-facts',
+    'durable-revocation-withdraws-the-affected-router-scopes-only',
+    'same-disk-restart-preserves-revocation-and-recovers-current-head-with-history-gap',
+    'old-process-resumes-fenced-while-only-the-new-owner-advances',
+    'cold-router-recovers-the-exact-new-owner-reference',
+    'fork-withdraws-both-router-scopes-and-replaces-orphaned-blocks',
+}
 PROFILES = {
     'Uniswap V2': {'uniswap-v2', 'uniswap-v2-complete'},
     'Uniswap V3': {'uniswap-v3'},
@@ -61,6 +76,23 @@ def hex_digest(value):
 def file_sha256(path):
     with path.open('rb') as source:
         return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def bounded_file_sha256(path, limit):
+    require(not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= limit,
+            f'PARSER_WINDOW_FILE {path.name}')
+    with path.open('rb') as source:
+        digest = hashlib.sha256()
+        remaining = limit
+        for chunk in iter(lambda: source.read(1 << 20), b''):
+            remaining -= len(chunk)
+            require(remaining >= 0, f'PARSER_WINDOW_BYTES {path.name}')
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def evm_block_hash(value):
+    return isinstance(value, str) and value.startswith('0x') and hex_digest(value[2:])
 
 
 def evm_window(report, capture, name, target):
@@ -115,7 +147,7 @@ def evm_window(report, capture, name, target):
     }
 
 
-def run_evm(path, name, target, binary, directory, timeout):
+def run_evm(path, name, target, binary, pool_witness, directory, timeout):
     case = CASES[name]
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
@@ -136,19 +168,175 @@ def run_evm(path, name, target, binary, directory, timeout):
         require(read_object(path / 'capture.json', 64 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
         report, report_digest = read_object(directory / 'replay/report.json', 16 << 20)
         outcome.update(evm_window(report, capture, name, target), report_sha256=report_digest)
+        if pool_witness is not None:
+            witness_file, sources = pool_witness
+            try:
+                from parser_pool_witness import MAX_WITNESS_BUNDLE_BYTES, verify_parser_pool_witness
+
+                witness, witness_digest = read_object(witness_file, MAX_WITNESS_BUNDLE_BYTES)
+                proof = verify_parser_pool_witness(name, report, witness, sources)
+                require(proof['scope'] == 'EVM_PARSER_DUAL_SOURCE_STATE' and proof['chain_key'] == case.chain
+                        and proof['reference'] == report['successors'][-1]['reference']
+                        and proof['pools'] and len(set(proof['witness_source_ids'])) == 2,
+                        'PARSER_WINDOW_EVM_WITNESS_RESULT')
+                outcome['independent_pool_state'] = dict(proof, status='PASSED', evidence_sha256=witness_digest)
+            except (OSError, ImportError, KeyError, ValueError, TypeError, IndexError, RuntimeError) as error:
+                outcome['independent_pool_state'] = dict(status='INVALID_ARTIFACT', error=str(error))
     return outcome
 
 
-def solana_window(report, capture, target, witness_mode, expected_scope):
+def run_bsc_parlia(unit_path, bundle_path, trust_root, commit_id, binary, target, directory, timeout):
+    # The root and canonical Unit commit arrive independently of both files.
+    unit_path, bundle_path = unit_path.absolute(), bundle_path.absolute()
+    unit, unit_digest = read_object(unit_path, 128 << 20)
+    bundle_digest = bounded_file_sha256(bundle_path, 64 << 20)
+    reference = unit['snapshot']['reference']
+    block = reference['block']
+    source = json.loads(unit['snapshot']['source'], object_pairs_hook=pairs)
+    require(unit['kind'] in {'BLOCK_COMMIT', 'ONLINE_BASELINE_COMMIT'}
+            and block['chain_key'] == target['chain_key'] == 'evm:56' and reference['owner_service'] == target['owner']
+            and type(block['number_or_slot']) is int and block['number_or_slot'] > 0
+            and evm_block_hash(block['hash']) and evm_block_hash(block['parent_hash'])
+            and type(source['version']) is int and source['version'] == 1
+            and source['kind'] == 'parlia-owner-evidence-v1' and source['trust_root'] == trust_root
+            and source['evidence_sha256'] == bundle_digest and hex_digest(source['archive_id']),
+            'PARSER_WINDOW_BSC_PARLIA_OWNER_BINDING')
+    report_file = directory / 'parlia-audit.json'
+    command = [str(binary), '--verify-parlia-owner', str(unit_path), '--parlia-evidence', str(bundle_path),
+               '--parlia-anchor', trust_root, '--expected-commit-id', commit_id]
+    outcome = run_case(command, report_file, timeout)
+    outcome.update(evidence_scope=BSC_PARLIA_SCOPE, trust_root=trust_root, expected_commit_id=commit_id,
+                   owner_unit_sha256=unit_digest, evidence_sha256=bundle_digest, live_mainnet_observed=False)
+    if outcome['status'] == 'PASSED':
+        require(bounded_file_sha256(unit_path, 128 << 20) == unit_digest
+                and bounded_file_sha256(bundle_path, 64 << 20) == bundle_digest,
+                'PARSER_WINDOW_INPUT_CHANGED')
+        audit, audit_digest = read_object(report_file, 64 << 10)
+        require(audit['scope'] == BSC_PARLIA_SCOPE and audit['commit_id'] == commit_id
+                and audit['reference'] == reference and audit['trust_root'] == trust_root
+                and audit['evidence_sha256'] == bundle_digest and audit['archive_id'] == source['archive_id']
+                and type(audit['verified_windows']) is int and 1 <= audit['verified_windows'] <= 16
+                and audit['finality']['finalized']['height'] >= block['number_or_slot']
+                and audit['finality']['verified_votes'] > 0, 'PARSER_WINDOW_BSC_PARLIA_AUDIT')
+        outcome.update(reference=reference, archive_id=audit['archive_id'], verified_windows=audit['verified_windows'],
+                       report_sha256=audit_digest, authority='REVERIFIED_PARLIA_OWNER_SIGNATURES')
+    return outcome
+
+
+def fault_report_summary(report, digest):
+    require(report['profile'] == 'synthetic-parser-faults-kafka' and report['scope'] == PARSER_FAULT_SCOPE
+            and report['passed'] is True and report['production_ready'] is False
+            and report['local_controlled_sources'] is True and report['independent_physical_failure_domains_verified'] is False
+            and report['unaffected_scope_source'] == 'fixture-parser-rust'
+            and report['outage_restart'] in {'alive_unready', 'rejected_startup'}
+            and type(report['takeover_ms']) is int and report['takeover_ms'] > 0
+            and type(report['measured_at_unix_ms']) is int and report['measured_at_unix_ms'] > 0
+            and hex_digest(report['tool_sha256'])
+            and len(report['checks']) == len(PARSER_FAULT_CHECKS) and set(report['checks']) == PARSER_FAULT_CHECKS,
+            'PARSER_WINDOW_FAULT_REPORT')
+    before, revoked, recovered, takeover, final = (report[name] for name in (
+        'before_failure', 'revocation', 'same_disk_recovery', 'standby_takeover', 'final_reference',
+    ))
+    blocks = [ref['block'] for ref in (before, revoked, recovered, takeover, final)]
+    require(all(block['chain_key'] == 'evm:31337' and evm_block_hash(block['hash'])
+                and evm_block_hash(block['parent_hash']) for block in blocks)
+            and [block['number_or_slot'] for block in blocks] == [102, 102, 106, 106, 108]
+            and all(ref['owner_service'] == 'chain-parser-go' and type(ref['journal_seq']) is int
+                    and type(ref['writer_epoch']) is int and type(ref['online_generation']) is int
+                    and type(ref['canonical_epoch']) is int for ref in (before, revoked, recovered, takeover, final)),
+            'PARSER_WINDOW_FAULT_REFERENCES')
+    record = report['persisted_revocation_record']
+    following = report['post_takeover_records']
+    rollback = report['rollback_records']
+    require(record['kind'] == 'ONLINE_SCOPE_REVOKED' and record['reference'] == revoked
+            and revoked == dict(before, journal_seq=before['journal_seq'] + 1)
+            and recovered['journal_seq'] == revoked['journal_seq'] + 1
+            and before['canonical_epoch'] == recovered['canonical_epoch'] == takeover['canonical_epoch']
+            and recovered['writer_epoch'] > before['writer_epoch'] and takeover['writer_epoch'] > recovered['writer_epoch']
+            and recovered['online_generation'] > before['online_generation']
+            and takeover['online_generation'] > recovered['online_generation'] and takeover['block'] == recovered['block']
+            and takeover['journal_seq'] > recovered['journal_seq']
+            and [row['kind'] for row in following] == ['BLOCK_COMMIT', 'BLOCK_COMMIT']
+            and [row['reference']['journal_seq'] for row in following] == [takeover['journal_seq'] + n for n in (1, 2)]
+            and [row['kind'] for row in rollback] == ['ONLINE_SCOPE_REVOKED', 'REORG_BEGIN', 'REORG_COMMIT']
+            and [row['reference']['journal_seq'] for row in rollback] == [takeover['journal_seq'] + n for n in (3, 4, 5)]
+            and rollback[-1]['reference'] == final and final['canonical_epoch'] == takeover['canonical_epoch'] + 1
+            and final['writer_epoch'] == takeover['writer_epoch'] and final['online_generation'] == takeover['online_generation'],
+            'PARSER_WINDOW_FAULT_FENCES')
+    return dict(evidence_scope=PARSER_FAULT_SCOPE, report_sha256=digest, tool_sha256=report['tool_sha256'],
+                measured_at_unix_ms=report['measured_at_unix_ms'], local_controlled_sources=True,
+                independent_physical_failure_domains_verified=False, final_reference=final)
+
+
+def retain_fault_report(path, _directory, _timeout):
+    report, digest = read_object(path, 16 << 20)
+    checks = report.get('checks')
+    require(report.get('scope') == PARSER_FAULT_SCOPE and report.get('profile') == 'synthetic-parser-faults-kafka'
+            and type(report.get('passed')) is bool and hex_digest(report.get('tool_sha256'))
+            and isinstance(checks, list) and all(isinstance(check, str) for check in checks)
+            and len(checks) == len(set(checks)) and set(checks) <= PARSER_FAULT_CHECKS,
+            'PARSER_WINDOW_RETAINED_FAULT_REPORT')
+    return dict(status='RETAINED_REPORT_UNREVERIFIED', execution='NOT_RUN', evidence_scope=PARSER_FAULT_SCOPE,
+                report_sha256=digest, tool_sha256=report['tool_sha256'], reported_passed=report['passed'],
+                reported_checks=checks, required_checks_not_reported=sorted(PARSER_FAULT_CHECKS.difference(checks)))
+
+
+def run_fault_command(command, log_path, timeout):
+    with log_path.open('xb') as log:
+        child = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            return_code = child.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            # Let the script's finally blocks resume and stop a paused owner,
+            # then kill any residual process group if cleanup itself gets stuck.
+            child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            return {'status': 'TIMED_OUT'}
+    return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
+
+
+def run_local_faults(directory, timeout):
+    script = TOOLS / 'reorg_smoke.py'
+    script_digest = file_sha256(script)
+    report_file = directory / 'fault-report.json'
+    command = [sys.executable, '-B', str(script), '--parser-only', '--transport', 'kafka', '--output', str(report_file)]
+    started_ms = time.time_ns() // 1_000_000
+    outcome = run_fault_command(command, directory / 'verify.log', timeout)
+    outcome.update(evidence_scope=PARSER_FAULT_SCOPE, execution='LIVE_LOCAL_CONTROLLED', live_mainnet_observed=False)
+    if outcome['status'] == 'PASSED':
+        report, report_digest = read_object(report_file, 16 << 20)
+        require(report['tool_sha256'] == script_digest == file_sha256(script)
+                and started_ms <= report['measured_at_unix_ms'] <= time.time_ns() // 1_000_000,
+                'PARSER_WINDOW_FAULT_FRESH_RUN')
+        outcome.update(fault_report_summary(report, report_digest))
+    return outcome
+
+
+def solana_window(report, capture, target, witness_mode, expected_scope, expected_handoff):
     chain = target['chain_key']
     observations = capture['published_banks']
+    verification = report['verification']
+    scope = PARSER_BANK_SCOPE if expected_handoff is None else PARSER_HANDOFF_SCOPE
     require(len(observations) == 2 and report['capture'] == capture
-            and report['verification']['scope'] == PARSER_BANK_SCOPE
-            and report['verification']['parent_account_state_verified'] is True
-            and report['verification']['rpc_witness_mode'] == witness_mode, 'PARSER_WINDOW_SOLANA_REPLAY')
+            and verification['scope'] == scope and verification['rpc_witness_mode'] == witness_mode
+            and (verification['parent_account_state_verified'] is True if expected_handoff is None
+                 else verification['scope_handoff_verified'] is True
+                 and verification['journal_publications_verified'] is True), 'PARSER_WINDOW_SOLANA_REPLAY')
     predecessor = report['consecutive_predecessor']
     proofs, blocks, pool_sets = [], [], []
-    for result, pin, observation in zip((predecessor, report), (capture['predecessor'], capture), observations):
+    for label, result, pin, observation in zip(('before', 'after'), (predecessor, report),
+                                               (capture['predecessor'], capture), observations, strict=True):
         proof = result['verification']
         audit = result['owner_replay']
         evidence = audit['bank_evidence']
@@ -171,11 +359,21 @@ def solana_window(report, capture, target, witness_mode, expected_scope):
         pools = selected['pools']
         pool_ids = {pool['pool_id'] for pool in pools}
         require(len(pools) == proof['pools'] == len(pool_ids) and proof['pool_ids'] == sorted(pool_ids)
-                and (expected_scope is None or proof['exact_scope_set'] is True),
+                and (expected_scope is None and expected_handoff is None or proof['exact_scope_set'] is True),
                 'PARSER_WINDOW_SOLANA_POOL_SCOPE')
+        if expected_handoff is not None:
+            require(proof['pool_ids'] == expected_handoff[label], 'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')
         pool_sets.append({(pool['pool_id'], pool['protocol']) for pool in pools})
         blocks.append(block)
         proofs.append(dict(archive_checksum=proof['archive_checksum'], bank_evidence_sha256=proof['bank_evidence_sha256']))
+    if expected_handoff is not None:
+        require(pool_sets[0] != pool_sets[1] and pool_sets[0] and pool_sets[1], 'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')
+        return dict(evidence_scope=scope, chain_key=chain, before=blocks[0], after=blocks[1], banks=proofs,
+                    scope_handoff_verified=True, rpc_witness_mode=witness_mode, exact_scope_set=True,
+                    before_pool_ids=expected_handoff['before'], after_pool_ids=expected_handoff['after'],
+                    handoff_anchor_slot=verification['handoff_anchor_slot'],
+                    handoff_anchor_blockhash=verification['handoff_anchor_blockhash'],
+                    live_mainnet_observed=False)
     require(blocks[1]['parent_hash'] == blocks[0]['hash'] and pool_sets[0] == pool_sets[1] and pool_sets[0],
             'PARSER_WINDOW_SOLANA_CONTINUITY')
     return {
@@ -190,17 +388,27 @@ def solana_window(report, capture, target, witness_mode, expected_scope):
     }
 
 
-def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_digest, directory, timeout):
+def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_digest, directory, timeout, *, handoff_file=None):
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
     require(type(capture['version']) is int and capture['version'] == 3 and capture['mode'] == 'parser-only'
-            and capture['chain'] == target['chain_key'] and capture['witness_transaction_metadata'] is True,
+            and capture['chain'] == target['chain_key'] and capture['witness_transaction_metadata'] is True
+            and ('scope_handoff' in capture) == (handoff_file is not None),
             'PARSER_WINDOW_SOLANA_MANIFEST')
     mode = 'fresh' if endpoint else 'retained'
     witness_args = ['--witness-endpoint', endpoint] if endpoint else ['--offline-witness']
     if expected_scope is not None:
         require(file_sha256(expected_scope) == expected_scope_digest, 'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
         witness_args.extend(['--expected-scope-pools', str(expected_scope)])
+    expected_handoff = handoff_digest = None
+    if handoff_file is not None:
+        from r01_public_catalog_solana_bank import read_expected_scope_handoff
+
+        handoff_digest = bounded_file_sha256(handoff_file, 5 << 20)
+        expected_handoff = read_expected_scope_handoff(handoff_file)
+        require(capture['scope_handoff'] == {label: canonical_json_digest(pools) for label, pools in expected_handoff.items()},
+                'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')
+        witness_args.extend(['--expected-scope-handoff', str(handoff_file)])
     command = [
         sys.executable, '-B', str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'replay-native-capture',
         '--capture-directory', str(path), '--auditor', str(binary), '--output', str(directory / 'replay'),
@@ -212,9 +420,17 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
         require(read_object(path / 'capture.json', 64 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
         require(expected_scope is None or file_sha256(expected_scope) == expected_scope_digest,
                 'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
+        require(handoff_file is None or bounded_file_sha256(handoff_file, 5 << 20) == handoff_digest,
+                'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
         report, report_digest = read_object(directory / 'replay/evidence.json', MAX_PARSER_CAPTURE_EVIDENCE_BYTES)
-        outcome.update(solana_window(report, capture, target, mode, expected_scope), report_sha256=report_digest)
+        outcome.update(solana_window(report, capture, target, mode, expected_scope, expected_handoff), report_sha256=report_digest)
+        if handoff_digest is not None:
+            outcome['expected_handoff_sha256'] = handoff_digest
     return outcome
+
+
+def run_solana_handoff(path, handoff_file, target, binary, endpoint, directory, timeout):
+    return run_solana(path, target, binary, endpoint, None, None, directory, timeout, handoff_file=handoff_file)
 
 
 def planned_matrix(targets, results):
@@ -223,16 +439,39 @@ def planned_matrix(targets, results):
         chain = target['chain_key']
         for protocol in target['planned_protocols']:
             evidence = []
+            state_witnesses = []
             for result in results:
                 if result['status'] != 'PASSED' or result['chain_key'] != chain:
                     continue
                 matching = [pool for pool in result['pools'] if pool['protocol'] in PROFILES[protocol]]
                 if matching:
                     evidence.append(dict(run=result['run'], pools=matching, restart_replayed=result['restart_replayed']))
-            rows.append(dict(chain_key=chain, planned_protocol=protocol,
-                             window_status='REPLAY_VERIFIED' if evidence else 'MISSING_WINDOW',
-                             evidence=evidence))
+                witness = result.get('independent_pool_state')
+                if witness is not None and witness['status'] == 'PASSED':
+                    witnessed = [pool for pool in witness['pools'] if pool['protocol'] in PROFILES[protocol]]
+                    if witnessed:
+                        state_witnesses.append(dict(run=result['run'], pools=witnessed,
+                                                    evidence_sha256=witness['evidence_sha256']))
+            row = dict(chain_key=chain, planned_protocol=protocol,
+                       window_status='REPLAY_VERIFIED' if evidence else 'MISSING_WINDOW', evidence=evidence)
+            if target['family'] == 'evm':
+                row['independent_evm_state_witnesses'] = state_witnesses
+            rows.append(row)
     return rows
+
+
+def run_tasks(tasks, output, timeout, *, prefix=''):
+    outcomes = []
+    for number, (name, verifier, inputs) in enumerate(tasks, 1):
+        run = f'{prefix}{number:02d}-{name}'
+        directory = output / run
+        directory.mkdir(mode=0o700)
+        try:
+            outcome = verifier(*inputs, directory, timeout)
+        except (OSError, ImportError, KeyError, ValueError, TypeError, IndexError, RuntimeError) as error:
+            outcome = dict(status='INVALID_ARTIFACT', error=str(error))
+        outcomes.append(dict(outcome, run=run))
+    return outcomes
 
 
 def main():
@@ -240,7 +479,18 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='new directory for the summary and verifier outputs')
     parser.add_argument('--evm-capture', action='append', nargs=2, default=[], metavar=('CASE', 'DIRECTORY'))
     parser.add_argument('--solana-capture', action='append', type=Path, default=[])
+    parser.add_argument('--solana-scope-handoff', action='append', nargs=2, default=[], metavar=('CAPTURE', 'EXPECTED_SCOPES'),
+                        help='reverify a Solana scope handoff against independently pinned before and after pool lists')
     parser.add_argument('--parser-bin', type=Path, help='chain-parser-go binary used by the EVM verifier')
+    parser.add_argument('--evm-pool-witness', action='append', nargs=4, default=[], metavar=('CASE', 'FILE', 'URL_A', 'URL_B'),
+                        help='reverify retained state from two independently pinned sources on a fresh EVM Parser replay')
+    parser.add_argument('--bsc-parlia-owner', action='append', nargs=4, default=[], metavar=('UNIT', 'BUNDLE', 'TRUST_ROOT', 'COMMIT_ID'),
+                        help='reverify BSC owner finality against an independently pinned root and owner commit')
+    parser.add_argument('--source-evidence-bin', type=Path, help='Go source-evidence binary for BSC signature verification')
+    parser.add_argument('--run-parser-faults', action='store_true',
+                        help='run the controlled local PG/Kafka Parser and Router fault workflow now')
+    parser.add_argument('--retained-parser-fault-report', action='append', type=Path, default=[],
+                        help='inventory a previously captured local fault report without rerunning it')
     parser.add_argument('--solana-auditor', type=Path, help='Solana native WAL archive auditor')
     parser.add_argument('--solana-expected-scope-pools', type=Path,
                         help='independently approved JSON list of Solana pool IDs for the supplied windows')
@@ -254,10 +504,20 @@ def main():
         parser.error('--evm-capture requires --parser-bin')
     if any(name not in EVM_CASES for name, _ in args.evm_capture):
         parser.error('supported EVM cases are ' + ', '.join(EVM_CASES))
-    if args.solana_capture and (args.solana_auditor is None or not args.solana_auditor.is_file()):
-        parser.error('--solana-capture requires --solana-auditor')
-    if args.witness_endpoint and not args.solana_capture:
-        parser.error('--witness-endpoint requires --solana-capture')
+    evm_witnesses = {name: (Path(path).absolute(), [first, second])
+                     for name, path, first, second in args.evm_pool_witness}
+    if len(evm_witnesses) != len(args.evm_pool_witness) or not set(evm_witnesses) <= {name for name, _ in args.evm_capture}:
+        parser.error('--evm-pool-witness requires a matching --evm-capture and accepts one file per case')
+    if args.bsc_parlia_owner and (args.source_evidence_bin is None or not args.source_evidence_bin.is_file()):
+        parser.error('--bsc-parlia-owner requires --source-evidence-bin')
+    if any(not evm_block_hash(anchor) or anchor == '0x' + '0' * 64 or not hex_digest(commit)
+           for _, _, anchor, commit in args.bsc_parlia_owner):
+        parser.error('--bsc-parlia-owner requires a nonzero 0x-prefixed trust root and a 64-character lowercase commit ID')
+    solana_requested = args.solana_capture or args.solana_scope_handoff
+    if solana_requested and (args.solana_auditor is None or not args.solana_auditor.is_file()):
+        parser.error('Solana captures and scope handoffs require --solana-auditor')
+    if args.witness_endpoint and not solana_requested:
+        parser.error('--witness-endpoint requires a Solana capture or scope handoff')
     if args.solana_expected_scope_pools and (not args.solana_capture or not args.solana_expected_scope_pools.is_file()):
         parser.error('--solana-expected-scope-pools requires --solana-capture and a JSON file')
     config, config_digest = read_object(TARGETS, 128 << 10)
@@ -270,7 +530,8 @@ def main():
     tooling = {
         name: file_sha256(path.resolve()) for name, path in (
             ('evm_parser_sha256', args.parser_bin if args.evm_capture else None),
-            ('solana_auditor_sha256', args.solana_auditor if args.solana_capture else None),
+            ('bsc_source_evidence_sha256', args.source_evidence_bin if args.bsc_parlia_owner else None),
+            ('solana_auditor_sha256', args.solana_auditor if solana_requested else None),
             ('solana_expected_scope_sha256', args.solana_expected_scope_pools),
         ) if path is not None
     }
@@ -280,23 +541,27 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     tasks = [
-        (name, run_evm, (Path(path), name, by_chain[CASES[name].chain], args.parser_bin.resolve()))
+        (name, run_evm, (Path(path), name, by_chain[CASES[name].chain], args.parser_bin.resolve(), evm_witnesses.get(name)))
         for name, path in args.evm_capture
     ] + [
         ('solana', run_solana, (path, targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint,
                                 expected_scope, tooling.get('solana_expected_scope_sha256')))
         for path in args.solana_capture
     ]
-    outcomes = []
-    for number, (name, verifier, inputs) in enumerate(tasks, 1):
-        run = f'{number:02d}-{name}'
-        directory = output / run
-        directory.mkdir(mode=0o700)
-        try:
-            outcome = verifier(*inputs, directory, args.case_timeout)
-        except (OSError, KeyError, ValueError, TypeError, IndexError) as error:
-            outcome = dict(status='INVALID_ARTIFACT', error=str(error))
-        outcomes.append(dict(outcome, run=run))
+    outcomes = run_tasks(tasks, output, args.case_timeout)
+    supplemental_tasks = [
+        ('bsc-parlia', run_bsc_parlia, (Path(unit), Path(bundle), anchor, commit, args.source_evidence_bin.resolve(), targets['bsc']))
+        for unit, bundle, anchor, commit in args.bsc_parlia_owner
+    ] + [
+        ('retained-parser-faults', retain_fault_report, (path,)) for path in args.retained_parser_fault_report
+    ] + [
+        ('solana-scope-handoff', run_solana_handoff, (Path(path), Path(scopes).absolute(), targets['solana'],
+                                                    args.solana_auditor.resolve(), args.witness_endpoint))
+        for path, scopes in args.solana_scope_handoff
+    ]
+    if args.run_parser_faults:
+        supplemental_tasks.append(('live-local-parser-faults', run_local_faults, ()))
+    supplemental = run_tasks(supplemental_tasks, output, args.case_timeout, prefix='supplemental-')
     matrix = planned_matrix(targets, outcomes)
     missing = sum(row['window_status'] != 'REPLAY_VERIFIED' for row in matrix)
     summary = dict(
@@ -308,11 +573,14 @@ def main():
             'independent negative, failure recovery and scope-transition cases',
             'coverage of protocol variants and independent protocol-specific fact comparisons',
         ],
-        windows=outcomes, matrix=matrix,
+        windows=outcomes, matrix=matrix, supplemental_evidence=supplemental,
     )
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(f'Reverified {len(matrix) - missing}/{len(matrix)} launch Parser combinations. Report {output / "summary.json"}')
-    return int(any(item['status'] != 'PASSED' for item in outcomes) or args.require_all_windows and missing > 0)
+    return int(any(item['status'] != 'PASSED' or item.get('independent_pool_state', {}).get('status', 'PASSED') != 'PASSED'
+                   for item in outcomes)
+               or any(item['status'] not in {'PASSED', 'RETAINED_REPORT_UNREVERIFIED'} for item in supplemental)
+               or args.require_all_windows and missing > 0)
 
 
 if __name__ == '__main__':

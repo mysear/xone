@@ -41,6 +41,10 @@ Solana 双 Bank 离线复验现在复用正常 owner 的成对校验，重建子
 
 解析故障用例新增受控本地 PostgreSQL/Kafka 入口，检查源故障时撤权、同盘重启保留历史缺口、备主接管与旧主恢复后仍被隔离。两个 Router 对同一 owner 引用的消费、重组期间撤权以及孤块与替代块的原始事实纳入断言。Go 编译、Rust 目标检查和 Python 语法通过。真实主网签名样本、冻结 Bank 以及独立物理故障域仍待证明。 [故障用例入口](integration/README.md#首批链区块解析窗口)
 
+Solana 新增动态入池双端验收入口。使用外部批准的新旧池清单，核对前后两次发布、journal 及冻结 Bank，从新段重算共享父账户证明，并用旧段独立重建的 manifest、账户状态和 WAL 位置校验来源。报告独立记录证书锚点和实际发布 Bank。该证据对应已观测的同 owner 交接。 [范围切换采集和复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
+
+首批汇总可复核 EVM 末块两份独立原合约状态响应，按协议列出实际匹配字段，并调用 BSC 签名样本、Solana 范围切换和受控本地故障验证。旧故障报告登记为未复验。LFJ 的全 bin 和 Oracle、Slipstream 的完整观察历史和动态费率尚无这条双源入口的覆盖，主网动态采样与集中功能验收仍待执行。 [首批汇总](integration/README.md#首批链区块解析窗口)
+
 本轮已接通 EVM 无静态种子的正常冷启动。Parser 使用现有 HEAD_FIRST 尾窗预算验证创池回执，也可重验保留的规范创建证据。工厂和池身份通过校验后，在同一锚点复核依赖和实际池状态，通过正常 owner 基线提交发布首个池。保留提示若已发生分叉，由现有多端点 fork 核验确认后撤销。找不到合格候选时持续观测链头并保持池范围未就绪。 [冷启动](chain-parser-go/internal/service/runtime_sources_cold.go) · [基线提交](chain-parser-go/internal/service/service.go)
 
 本轮修复两处 Go 动态解析缺口。Avalanche 按 owner 结算记录内的所有区块顺序扫描，逐块保存处理位置，再推进 journal 游标。旧版游标已跨过的区间仍需通过规范链受控回扫。Uniswap V3 和 Pancake V3 的工厂候选若已核验身份与零初始化状态，保留原创建证据并延后该池准入。同批其余池可继续入目录。后续锚点或重启后重新读取候选状态，只有初始化并通过校验后才准入。 [Avalanche 发现](chain-parser-go/internal/service/runtime_sources_discovery.go) · [候选准入](chain-parser-go/internal/service/catalog_runtime.go)

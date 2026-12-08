@@ -33,7 +33,7 @@ use xone_solana_ingest::{
     rpc::Account,
     service::Parser,
     stream::*,
-    verify_archived_bank, verify_archived_segment,
+    verify_archived_bank, verify_archived_scope_handoff, verify_archived_segment, ArchivedBankPin,
     yellowstone::{RawCodec, SubscribeRequest},
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -3912,6 +3912,24 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     assert_eq!(report["banks"][3]["scope_transition"], *transition);
     assert!(report["banks"][4]["scope_transition"].is_null());
 
+    let pin = |index: usize| ArchivedBankPin {
+        segment: &segment,
+        checksum,
+        slot: report["banks"][index]["bank"]["slot"].as_u64().unwrap(),
+        blockhash: report["banks"][index]["blockhash"].as_str().unwrap(),
+    };
+    let pair = verify_archived_scope_handoff(&h.cfg, "solana:localnet", &[pin(2), pin(3)]).unwrap();
+    let banks: Vec<Value> = serde_json::from_slice(&pair).unwrap();
+    assert_eq!(banks[0]["bank_evidence"]["selected"]["scope_hash"], previous["scope_hash"]);
+    assert_eq!(banks[1]["bank_evidence"]["selected"]["scope_hash"], current["scope_hash"]);
+    assert_eq!(
+        verify_archived_scope_handoff(&h.cfg, "solana:localnet", &[pin(1), pin(3)])
+            .unwrap_err()
+            .0,
+        "WAL_ARCHIVED_SCOPE_HANDOFF_ORIGIN"
+    );
+    assert!(verify_archived_scope_handoff(&h.cfg, "solana:localnet", &[pin(2), pin(4)]).is_ok());
+
     let transition_directory = segment.join("SCOPE_TRANSITIONS");
     let old_digest = transition["previous_manifest_sha256"].as_str().unwrap();
     let old_raw = std::fs::read_dir(transition_directory).unwrap()
@@ -3922,6 +3940,7 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     altered.timestamp_ms += 1;
     write_json(&old_raw, &altered);
     assert!(verify_archived_segment(&h.cfg, "solana:localnet", &segment, checksum).is_err());
+    assert!(verify_archived_scope_handoff(&h.cfg, "solana:localnet", &[pin(2), pin(3)]).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

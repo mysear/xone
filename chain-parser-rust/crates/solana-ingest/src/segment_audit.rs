@@ -249,6 +249,7 @@ struct SelectedBank {
     evidence: ArchivedBankEvidence,
     parent_state: BankAccountState,
     state: BankAccountState,
+    scope_transition: Option<ScopeTransitionProof>,
 }
 
 struct SegmentAudit {
@@ -292,6 +293,40 @@ fn check_bank_continuity(
                 || second.parent_bank != first.bank))
     {
         return Err(err("WAL_ARCHIVED_BANK_DISCONTINUITY"));
+    }
+    Ok(())
+}
+
+fn check_scope_handoff(previous: &SelectedBank, next: &SelectedBank) -> Result<()> {
+    let first = &previous.evidence;
+    let second = &next.evidence;
+    let transition = next
+        .scope_transition
+        .as_ref()
+        .ok_or_else(|| err("WAL_ARCHIVED_SCOPE_HANDOFF_REQUIRED"))?;
+    let origin = transition
+        .previous_evidence()
+        .ok_or_else(|| err("WAL_ARCHIVED_SCOPE_HANDOFF_ORIGIN"))?;
+    let predecessor = transition.previous();
+    // The new segment already recomputed shared parent state from its sidecar.
+    // Independently bind that sidecar to the old owner segment and pool scope.
+    if predecessor.block != first.block
+        || predecessor.scope_hash != first.scope_hash
+        || predecessor.adapter_set_hash != first.adapter_set_hash
+        || origin.manifest_sha256 != first.manifest_sha256
+        || origin.catalog_identity != previous.catalog_identity
+        || origin.source_id != first.source_id
+        || origin.session_id != first.session_id
+        || origin.wal_generation != first.wal_generation
+        || origin.bank_id != first.bank.bank_id
+        || origin.wal_cursor != first.cursor.sequence
+        || origin.wal_record_sha256 != first.cursor.record_sha256
+        || origin.bank_account_state.as_ref() != Some(&previous.state)
+        || first.scope_hash == second.scope_hash
+        || first.session_id == second.session_id
+        || first.block.timestamp_ms > second.block.timestamp_ms
+    {
+        return Err(err("WAL_ARCHIVED_SCOPE_HANDOFF_ORIGIN"));
     }
     Ok(())
 }
@@ -406,6 +441,14 @@ impl Replay<'_> {
                     return Err(err("WAL_ARCHIVED_BANK_AMBIGUOUS"));
                 }
                 let chain = archived_chain(catalog, self.chain, &proof.pool_ids)?;
+                // A published Bank can follow replayed intermediate Banks in
+                // the same session. The assembler proved all intervening links.
+                let scope_transition = proof.scope_transition.as_ref().or_else(|| {
+                    self.banks.iter().rev().take_while(|previous| {
+                        previous.session_id == source.session_id
+                            && previous.wal_generation == record.wal_generation
+                    }).find_map(|previous| previous.scope_transition.as_ref())
+                }).cloned();
                 self.selected_banks.insert(
                     pin,
                     SelectedBank {
@@ -420,6 +463,7 @@ impl Replay<'_> {
                             cancelled,
                         )?,
                         parent_state: proof.parent_state.ok_or_else(|| err("WAL_NATIVE_MANIFEST_REQUIRED"))?,
+                        scope_transition,
                     },
                 );
             }
@@ -693,7 +737,7 @@ pub(crate) fn retained_bank_reports(
             blockhash: &pin.blockhash,
         })
         .collect();
-    archived_bank_reports(config, chain, &archives, cancelled)
+    archived_bank_reports(config, chain, &archives, PairContinuity::SameScope, cancelled)
 }
 
 /// Exact archived segment and Bank to verify, independent of the live WAL path.
@@ -717,13 +761,29 @@ pub fn verify_archived_bank_pair(
     chain: &str,
     pins: &[ArchivedBankPin<'_>; 2],
 ) -> Result<Vec<u8>> {
-    archived_bank_reports(config, chain, pins, &|| false)
+    archived_bank_reports(config, chain, pins, PairContinuity::SameScope, &|| false)
+}
+
+/// Compare the old Bank with the independently reconstructed parent-side
+/// evidence of the selected Bank's new scope.
+pub fn verify_archived_scope_handoff(
+    config: &ConfigSnapshot,
+    chain: &str,
+    pins: &[ArchivedBankPin<'_>; 2],
+) -> Result<Vec<u8>> {
+    archived_bank_reports(config, chain, pins, PairContinuity::ScopeHandoff, &|| false)
+}
+
+enum PairContinuity {
+    SameScope,
+    ScopeHandoff,
 }
 
 fn archived_bank_reports(
     config: &ConfigSnapshot,
     chain: &str,
     pins: &[ArchivedBankPin<'_>],
+    continuity: PairContinuity,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
     if pins.windows(2).any(|pair| pair[0].slot >= pair[1].slot)
@@ -768,7 +828,10 @@ fn archived_bank_reports(
         {
             return Err(err("WAL_ARCHIVED_BANK_DISCONTINUITY"));
         }
-        check_bank_continuity(&first, &second)?;
+        match continuity {
+            PairContinuity::SameScope => check_bank_continuity(&first, &second)?,
+            PairContinuity::ScopeHandoff => check_scope_handoff(&first, &second)?,
+        }
         bytes.push(b'[');
         write_bank_report(&mut bytes, bank_report(summary, &genesis, first)?, cancelled)?;
         bytes.push(b',');

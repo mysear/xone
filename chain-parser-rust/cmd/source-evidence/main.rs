@@ -130,11 +130,11 @@ async fn run() -> Result<(), String> {
         println!("{report}");
         return Ok(());
     }
-    if args.get(1).map(String::as_str) == Some("--verify-bank-pair") {
-        use xone_solana_ingest::{verify_archived_bank_pair, ArchivedBankPin};
+    if matches!(args.get(1).map(String::as_str), Some("--verify-bank-pair" | "--verify-scope-handoff")) {
+        use xone_solana_ingest::{verify_archived_bank_pair, verify_archived_scope_handoff, ArchivedBankPin};
 
-        const USAGE: &str = "usage: source-evidence-rust --verify-bank-pair --config FILE --chain KEY --first DIRECTORY SHA256 SLOT HASH --second DIRECTORY SHA256 SLOT HASH";
-        let [_, _, config_flag, config, chain_flag, chain, first_flag, first_segment, first_checksum, first_slot, first_hash, second_flag, second_segment, second_checksum, second_slot, second_hash] =
+        const USAGE: &str = "usage: source-evidence-rust [--verify-bank-pair | --verify-scope-handoff] --config FILE --chain KEY --first DIRECTORY SHA256 SLOT HASH --second DIRECTORY SHA256 SLOT HASH";
+        let [_, mode, config_flag, config, chain_flag, chain, first_flag, first_segment, first_checksum, first_slot, first_hash, second_flag, second_segment, second_checksum, second_slot, second_hash] =
             args.as_slice()
         else {
             return Err(USAGE.into());
@@ -161,7 +161,12 @@ async fn run() -> Result<(), String> {
                 blockhash: second_hash,
             },
         ];
-        let reports = verify_archived_bank_pair(&config, chain, &pins).map_err(|e| e.0)?;
+        let reports = if mode == "--verify-scope-handoff" {
+            verify_archived_scope_handoff(&config, chain, &pins)
+        } else {
+            verify_archived_bank_pair(&config, chain, &pins)
+        }
+        .map_err(|e| e.0)?;
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(&reports).map_err(|_| "WAL_ARCHIVED_BANK_OUTPUT")?;
         stdout.write_all(b"\n").map_err(|_| "WAL_ARCHIVED_BANK_OUTPUT")?;

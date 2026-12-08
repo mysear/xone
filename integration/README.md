@@ -206,6 +206,16 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 
 对其他窗口重复传入 `--evm-capture CASE DIRECTORY`。用 `--solana-capture DIRECTORY --solana-auditor /path/to/auditor` 加入 Solana 的两份连续 Bank，默认重验留存的独立 finalized RPC 响应。提供 `--solana-expected-scope-pools /path/to/pools.json` 可核对单独批准的池 ID 列表。完整汇总可加 `--require-all-windows`，缺少窗口时输出覆盖矩阵并返回失败。主网终局、故障恢复、范围切换及协议变体仍有各自的验收项。 [Solana Bank 采集](../chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
+EVM 状态见证使用两个与该采集用例的 Parser 端点不同的 HTTPS RPC。它按末块哈希核对实际发布池的原合约状态，报告列出已核对的字段。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_pool_witness.py \
+  --case base-follow --parser-report /path/to/base-capture/report.json \
+  --witness-url "$witness_a" --witness-url "$witness_b" --output /path/to/base-state.json
+```
+
+汇总时对同一个 `--evm-capture` 加 `--evm-pool-witness CASE FILE URL_A URL_B`，会从留存的原始响应重算池状态，并核对本次 Parser 回放发布的末块引用。可选补充证据包括 `--solana-scope-handoff CAPTURE EXPECTED_SCOPES`、`--bsc-parlia-owner UNIT BUNDLE TRUST_ROOT COMMIT_ID --source-evidence-bin BIN` 和 `--run-parser-faults`。用 `--retained-parser-fault-report FILE` 登记的旧结果显示为未重新执行。
+
 使用本机受控区块源和 PostgreSQL、Kafka，可单独验收解析持久化、撤权、同盘恢复、旧主隔离以及两个 Router 消费新主的状态引用。
 
 ```sh
