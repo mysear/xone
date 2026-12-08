@@ -52,6 +52,68 @@ func historyQueue(t *testing.T, s *Store, maxJobs int) *HistoryQueue {
 	}
 	return q
 }
+
+func TestAcceptanceFixedHistoryJobPreservesBacklogAndFencesReopen(t *testing.T) {
+	const height = 50
+	ctx := t.Context()
+	dir := t.TempDir()
+	open := func() *Store {
+		t.Helper()
+		s, err := Open(dir, "chain-parser-go", 1, 128)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	queue := func(store *Store) *HistoryQueue {
+		t.Helper()
+		q, err := store.OpenHistoryQueue(HistoryQueueOptions{
+			Chain: "evm:31337", DatasetID: strings.Repeat("de", 32), AcceptanceFixedHeight: height,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return q
+	}
+	s := open()
+	baseline := historyBaseline(t)
+	baseline.HistoryGaps = []domain.Gap{{From: 1, To: 99, Reason: "HEAD_FIRST_HISTORY_DECOUPLED"}}
+	if err := s.InstallBaseline(baseline); err != nil {
+		t.Fatal(err)
+	}
+	q := queue(s)
+	stale, err := q.Claim(ctx, time.Now())
+	if err != nil || stale.Height != height || stale.From != height {
+		t.Fatalf("fixed claim = %+v, error = %v", stale, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	defer s.Close()
+	q = queue(s)
+	if err := q.Complete(ctx, stale, historyBatch(height), nil); !errors.Is(err, ErrHistoryClaim) {
+		t.Fatalf("old claim survived restart: %v", err)
+	}
+	claim, err := q.Claim(ctx, time.Now())
+	if err != nil || claim.Height != height {
+		t.Fatalf("reopened claim = %+v, error = %v", claim, err)
+	}
+	if err := q.Complete(ctx, claim, historyBatch(height), nil); err != nil {
+		t.Fatal(err)
+	}
+	status, err := q.Status(ctx)
+	if err != nil || status.AcceptanceFixedHeight != height || status.Complete || len(status.Covered) != 1 ||
+		status.Covered[0].From != height || status.Covered[0].To != height || status.BacklogBlocks != 99 {
+		t.Fatalf("fixed history lost or reported undisclosed coverage: %+v, error = %v", status, err)
+	}
+	if _, err := q.Claim(ctx, time.Now()); !errors.Is(err, ErrHistoryIdle) {
+		t.Fatalf("claimed outside fixed height: %v", err)
+	}
+	if durable, gaps := s.DurableRefAndHistoryGaps(); durable != baseline.Reference || !reflect.DeepEqual(gaps, baseline.HistoryGaps) {
+		t.Fatalf("history changed online owner: %+v, %+v", durable, gaps)
+	}
+}
 func TestHistoryQueueReopenRevokesClaimsAndAtomicCompletion(t *testing.T) {
 	dir := t.TempDir()
 	s, e := Open(dir, "chain-parser-go", 1, 128)

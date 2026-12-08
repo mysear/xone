@@ -36,6 +36,8 @@ var historyQueueKey = []byte("history/jobs/v1")
 
 const HistoryBaselineFactsGap = "BASELINE_BLOCK_FACTS_NOT_COLLECTED"
 
+const acceptanceFixedHistoryGap = "ACCEPTANCE_FIXED_HISTORY_GAP"
+
 var historyPendingBaselineKey = []byte("history/pending-baseline")
 
 const maxHistoryJobRecords = 4096
@@ -123,6 +125,9 @@ type HistoryQueueOptions struct {
 	Chain, DatasetID, DecoderVersion string
 	MaxJobs, MaxBytes, MaxBlockBytes int
 	ClaimTTL                         time.Duration
+	// AcceptanceFixedHeight selects one disjoint job while retaining all normal
+	// baseline declarations. Only the dedicated loopback harness sets it.
+	AcceptanceFixedHeight uint64
 }
 type HistoryCandidate struct {
 	PoolID   string `json:"pool_id"`
@@ -166,6 +171,7 @@ type HistoryQueueStatus struct {
 	ActiveJobs, RetainedJobLimit                                                                  int
 	DeferredJobs                                                                                  int
 	DeferredBlocks                                                                                uint64
+	AcceptanceFixedHeight                                                                         uint64 `json:",omitempty"`
 }
 type historyQueueDisk struct {
 	Version                                              int
@@ -697,6 +703,11 @@ func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk
 		}
 	}
 	declarations := append(slices.Clone(pending.Gaps), gaps...)
+	if height := q.options.AcceptanceFixedHeight; height != 0 {
+		if err := q.registerAcceptanceFixedGap(ctx, d, r, declarations, height); err != nil {
+			return err
+		}
+	}
 	declarations = append(declarations, domain.Gap{
 		From: from, To: r.Block.Number, Reason: HistoryBaselineFactsGap,
 	})
@@ -723,6 +734,26 @@ func (q *HistoryQueue) registerBaseline(ctx context.Context, d *historyQueueDisk
 		return nil
 	}
 	return batch.Delete(historyPendingBaselineKey, nil)
+}
+
+func (q *HistoryQueue) registerAcceptanceFixedGap(ctx context.Context, d *historyQueueDisk, baseline domain.SnapshotRef, gaps []domain.Gap, height uint64) error {
+	if height >= baseline.Block.Number {
+		return errors.New("ACCEPTANCE_HISTORY_HEIGHT_NOT_BEFORE_OWNER")
+	}
+	i := sort.Search(len(d.Jobs), func(i int) bool { return d.Jobs[i].To >= height })
+	if i < len(d.Jobs) && d.Jobs[i].From <= height {
+		j := d.Jobs[i]
+		if j.From != height || j.To != height || j.Reason != acceptanceFixedHistoryGap {
+			return errors.New("ACCEPTANCE_HISTORY_REQUIRES_FIXED_GAP_STATE")
+		}
+		return nil
+	}
+	for _, gap := range gaps {
+		if gap.From <= height && height <= gap.To {
+			return q.addGaps(ctx, d, []domain.Gap{{From: height, To: height, Reason: acceptanceFixedHistoryGap}}, &baseline)
+		}
+	}
+	return errors.New("ACCEPTANCE_HISTORY_HEIGHT_NOT_DECLARED")
 }
 
 func (q *HistoryQueue) EnqueueBaseline(ctx context.Context, s domain.Snapshot) error {
@@ -838,7 +869,9 @@ func (q *HistoryQueue) addGaps(ctx context.Context, d *historyQueueDisk, gaps []
 				job := d.Jobs[i]
 				sameAnchor := baseline == nil ||
 					(job.Baseline == baseline.Block && job.CanonicalEpoch == baseline.CanonicalEpoch)
-				if job.Done || sameAnchor {
+				fixedBoundary := q.options.AcceptanceFixedHeight != 0 &&
+					(job.Reason == acceptanceFixedHistoryGap || g.Reason == acceptanceFixedHistoryGap)
+				if !fixedBoundary && (job.Done || sameAnchor) {
 					if job.Done {
 						if active >= q.options.MaxJobs {
 							return ErrHistoryCapacity
@@ -1053,6 +1086,9 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time) (HistoryClaim, 
 	retryPriorityBefore := now.Add(-q.options.ClaimTTL)
 	for i, j := range d.Jobs {
 		if j.Done || j.Deferred || now.Before(j.RetryAt) {
+			continue
+		}
+		if height := q.options.AcceptanceFixedHeight; height != 0 && (j.From != height || j.To != height || j.Reason != acceptanceFixedHistoryGap) {
 			continue
 		}
 		if q.store.durable.Block.ChainKey != "" && j.Next > q.store.durable.Block.Number {
@@ -1382,6 +1418,7 @@ func (q *HistoryQueue) Status(ctx context.Context) (HistoryQueueStatus, error) {
 	st := HistoryQueueStatus{Chain: d.Chain, Dataset: "configured swap pools and factory deployments", DatasetID: d.DatasetID, Revision: d.Revision, CurrentRevision: q.revision(), CanonicalEpoch: d.CanonicalEpoch, DecoderVersion: q.options.DecoderVersion, Authority: "public-block-complete-receipts-root-and-configured-witnesses", Canonicality: "RPC-observed; finality and independent consensus not established", Jobs: d.Jobs, FactBlocks: d.FactBlocks, Bytes: d.Bytes}
 	st.ScopeStale = q.store.reorg != nil || d.Revision != st.CurrentRevision || d.OwnerScope != q.store.durable.ScopeHash
 	st.MaxJobs = q.options.MaxJobs
+	st.AcceptanceFixedHeight = q.options.AcceptanceFixedHeight
 	st.MaxBytes = q.options.MaxBytes
 	st.RetainedJobLimit = maxHistoryJobRecords
 	for i, j := range d.Jobs {

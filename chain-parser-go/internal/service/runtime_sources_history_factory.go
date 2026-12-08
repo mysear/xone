@@ -596,17 +596,31 @@ func (s *Service) admitHistoricalFactory(ctx context.Context, ch config.Chain, o
 	// Keep one acquisition identity across interrupted admission. If the
 	// archive reclaimed it between ticks, the durable inbox advances it.
 	ownerRaw := ingest.Owner{Chain: block.Chain, Height: block.Anchor.Height, Hash: block.Anchor.Hash, ProviderID: historicalFactoryProvider + "/" + work.CommitID + "/" + strconv.FormatUint(work.Acquisition, 10)}
-	archive, err := s.rawMaintenance.evidenceWriteArchive(ctx, ch.Key, ownerRaw, work.Proof)
-	if err != nil {
-		return err
-	}
-	if archive != r.options.Archive {
-		return ingest.ErrOwnership
-	}
-	return archive.WithRaw(ownerRaw, work.Proof, func(ref ingest.RawRef) error {
+	return s.withHistoricalFactoryRaw(ctx, r, ownerRaw, work.Proof, func(ref ingest.RawRef) error {
 		block.Raw = ref
 		return r.admitStagedFactoryBlock(ctx, runtimeAnchor(owner), runtimeFence(owner), block, checkOwner)
 	})
+}
+
+func (s *Service) withHistoricalFactoryRaw(ctx context.Context, catalog *CatalogRuntime, owner ingest.Owner, proof []byte, use func(ingest.RawRef) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	chain := catalog.options.Chain.Key
+	archive := catalog.options.Archive
+	if owner.Chain != chain || archive == nil {
+		return ingest.ErrOwnership
+	}
+	if s.rawMaintenance != nil {
+		bound, err := s.rawMaintenance.evidenceWriteArchive(ctx, chain, owner, proof)
+		if err != nil {
+			return err
+		}
+		if bound != archive {
+			return ingest.ErrOwnership
+		}
+	}
+	return archive.WithRaw(owner, proof, use)
 }
 
 func historicalFactoryCurrentReadContext(ctx context.Context) (context.Context, context.CancelFunc) {

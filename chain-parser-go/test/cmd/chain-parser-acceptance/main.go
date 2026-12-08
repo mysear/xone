@@ -26,6 +26,7 @@ func run() error {
 	replayPath := flag.String("probe-controls-replay", "", "consume the recorded exact block hash controls")
 	auditPath := flag.String("probe-controls-audit", "", "write the final probe-control audit on exit")
 	refreshSchedule := flag.String("probe-controls-refresh-schedule", "", "bind probe refreshes to acceptance head steps")
+	historyHeight := flag.Uint64("history-fixed-height", 0, "only run the Base Slipstream history queue at this declared block height")
 	flag.Parse()
 	if flag.NArg() != 0 || *path == "" {
 		return errors.New("PROBE_CONTROL_ARGUMENTS")
@@ -34,7 +35,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	chain, endpoints, err := localOwnerEndpoints(cfg)
+	chain, endpoints, err := localOwnerEndpoints(cfg, *historyHeight)
 	if err != nil {
 		return err
 	}
@@ -76,7 +77,7 @@ func run() error {
 	// owner process. Exact per-block anchor checks still run and the initial
 	// capability evidence expires under its original age limit.
 	manualProbes := *refreshSchedule == headStepSchedule || *replayPath != ""
-	ownerErr := app.RunWithBlockHashControls(ctx, cfg, plan.next, manualProbes)
+	ownerErr := app.RunParserAcceptance(ctx, cfg, plan.next, manualProbes, *historyHeight)
 	audit, err := plan.finish(ownerErr)
 	return errors.Join(err, writeControlJSON(*auditPath, audit))
 }
@@ -88,18 +89,25 @@ func main() {
 	}
 }
 
-func localOwnerEndpoints(cfg *config.Snapshot) (config.Chain, map[string]bool, error) {
+func localOwnerEndpoints(cfg *config.Snapshot, historyHeight uint64) (config.Chain, map[string]bool, error) {
 	c := cfg.Config
 	errConfig := errors.New("PROBE_CONTROL_LOCAL_OWNER_REQUIRED")
 	if c.Service.Role != "online" || c.Service.Mode != "rpc" || c.Control.Backend != "disabled" ||
 		c.Journal.Transport != "http-development" || c.Journal.CheckpointStore != nil ||
-		c.History.Enabled || c.API.TransactionSubmissionEnabled ||
+		c.API.TransactionSubmissionEnabled ||
 		len(c.Chains) != 1 || !strings.HasPrefix(c.Chains[0].Key, "evm:") || !loopbackHostPort(c.API.Listen) {
 		return config.Chain{}, nil, errConfig
 	}
 	chain := c.Chains[0]
 	if chain.Websocket != nil {
 		return config.Chain{}, nil, errConfig
+	}
+	if historyHeight == 0 {
+		if c.History.Enabled {
+			return config.Chain{}, nil, errConfig
+		}
+	} else if err := localFixedHistory(c.History, chain); err != nil {
+		return config.Chain{}, nil, err
 	}
 	endpoints := map[string]bool{}
 	for _, endpoint := range chain.RPCURLs {
@@ -120,6 +128,38 @@ func localOwnerEndpoints(cfg *config.Snapshot) (config.Chain, map[string]bool, e
 		}
 	}
 	return chain, endpoints, nil
+}
+
+func localFixedHistory(history config.History, chain config.Chain) error {
+	fail := errors.New("ACCEPTANCE_BASE_SLIPSTREAM_HISTORY_REQUIRED")
+	if !history.Enabled || history.MaxShare <= 0 || history.OnlineWrite || chain.Key != "evm:8453" ||
+		chain.Confirmation != "finalized" || chain.BlockIntegrity != "known-evm-native-commitments-v2" ||
+		!chain.SlipstreamStateProof || chain.DynamicCatalog == nil {
+		return fail
+	}
+	slipstream := false
+	for _, source := range chain.DynamicCatalog.Sources {
+		if source.Version == "aerodrome-slipstream" {
+			slipstream = true
+			break
+		}
+	}
+	urls := history.EVMRPCURLs[chain.Key]
+	if !slipstream || len(urls) < 2 {
+		return fail
+	}
+	ports := make(map[string]bool, len(urls))
+	for _, endpoint := range urls {
+		if !loopbackRPC(endpoint) {
+			return fail
+		}
+		u, _ := url.Parse(endpoint)
+		if ports[u.Port()] {
+			return fail
+		}
+		ports[u.Port()] = true
+	}
+	return nil
 }
 
 func loopbackRPC(value string) bool {

@@ -607,33 +607,34 @@ def capture_rpc_batch(endpoint, calls):
     return [values[i] for i in range(len(calls))]
 
 
-def prefetch_receipts(case):
-    def read_block(endpoint, height, bulk_receipts):
-        block_calls = [('eth_getBlockByNumber', [hex(height), full]) for full in (False, True)]
-        block, full = capture_rpc_batch(endpoint, block_calls)
-        txs = block['transactions']
-        require(block['number'] == full['number'] == hex(height) and block['hash'] == full['hash']
-                and txs == [tx['hash'] for tx in full['transactions']], 'FACTORY_BLOCK_CAPTURE_IDENTITY')
-        receipt_calls = [('eth_getTransactionReceipt', [tx]) for tx in txs]
-        if bulk_receipts:
-            method = 'eth_getBlockReceipts'
-            request = dict(jsonrpc='2.0', id=0, method=method, params=[block['hash']])
-            reply = capture_rpc_reply(endpoint, request, method)
-            require(isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == 0
-                    and 'error' not in reply and isinstance(reply.get('result'), list),
-                    'FACTORY_RPC_BLOCK_RECEIPTS_REPLY')
-            receipts = reply['result']
-        else:
-            receipts = [row for start in range(0, len(receipt_calls), 10)
-                        for row in capture_rpc_batch(endpoint, receipt_calls[start:start + 10])]
-        require(all(row['blockHash'] == block['hash'] and row['transactionHash'] == tx
-                    for tx, row in zip(txs, receipts, strict=True)), 'FACTORY_RECEIPT_CAPTURE_IDENTITY')
-        recorded = {rpc_request_key(method, params): value
-                    for (method, params), value in zip(block_calls + receipt_calls, [block, full] + receipts, strict=True)}
-        if bulk_receipts:
-            recorded[rpc_request_key('eth_getBlockReceipts', [block['hash']])] = receipts
-        return recorded
+def prefetch_evm_block(endpoint, height, bulk_receipts):
+    block_calls = [('eth_getBlockByNumber', [hex(height), full]) for full in (False, True)]
+    block, full = capture_rpc_batch(endpoint, block_calls)
+    txs = block['transactions']
+    require(block['number'] == full['number'] == hex(height) and block['hash'] == full['hash']
+            and txs == [tx['hash'] for tx in full['transactions']], 'FACTORY_BLOCK_CAPTURE_IDENTITY')
+    receipt_calls = [('eth_getTransactionReceipt', [tx]) for tx in txs]
+    if bulk_receipts:
+        method = 'eth_getBlockReceipts'
+        request = dict(jsonrpc='2.0', id=0, method=method, params=[block['hash']])
+        reply = capture_rpc_reply(endpoint, request, method)
+        require(isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == 0
+                and 'error' not in reply and isinstance(reply.get('result'), list),
+                'FACTORY_RPC_BLOCK_RECEIPTS_REPLY')
+        receipts = reply['result']
+    else:
+        receipts = [row for start in range(0, len(receipt_calls), 10)
+                    for row in capture_rpc_batch(endpoint, receipt_calls[start:start + 10])]
+    require(all(row['blockHash'] == block['hash'] and row['transactionHash'] == tx
+                for tx, row in zip(txs, receipts, strict=True)), 'FACTORY_RECEIPT_CAPTURE_IDENTITY')
+    recorded = {rpc_request_key(method, params): value
+                for (method, params), value in zip(block_calls + receipt_calls, [block, full] + receipts, strict=True)}
+    if bulk_receipts:
+        recorded[rpc_request_key('eth_getBlockReceipts', [block['hash']])] = receipts
+    return recorded
 
+
+def prefetch_receipts(case):
     def read_source(endpoint, bulk_receipts):
         identity_calls = [('eth_chainId', []), ('eth_getBlockByNumber', ['0x0', False])]
         chain_id, genesis = capture_rpc_batch(endpoint, identity_calls)
@@ -642,7 +643,7 @@ def prefetch_receipts(case):
         recorded = {rpc_request_key(method, params): value
                     for (method, params), value in zip(identity_calls, (chain_id, genesis), strict=True)}
         for height in range(case.probe_height, case.quote_height + 1):
-            recorded.update(read_block(endpoint, height, bulk_receipts))
+            recorded.update(prefetch_evm_block(endpoint, height, bulk_receipts))
         return recorded
 
     with ThreadPoolExecutor(max_workers=len(case.sources)) as workers:
@@ -652,7 +653,7 @@ def prefetch_receipts(case):
 
 
 def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False,
-          offline_miss=None):
+          offline_miss=None, available=None, allowed_methods=None):
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -681,12 +682,22 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
             pass
 
         def do_POST(self):
+            if available is not None and not available.wait(25):
+                self.send_error(503, 'Controlled history RPC is not released')
+                return
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 1 << 20:
                 self.send_error(400)
                 return
             query = json.loads(self.rfile.read(size))
             requests = query if isinstance(query, list) else [query]
+            if allowed_methods is not None and (not requests or any(
+                    not isinstance(request, dict) or not isinstance(request.get('method'), str)
+                    or request['method'] not in allowed_methods for request in requests)):
+                if offline_miss is not None:
+                    offline_miss.set()
+                self.send_error(403, 'RPC method outside the read-only window')
+                return
             height = current_height()
             for request in requests:
                 if (request['method'] == 'eth_getBlockByNumber'

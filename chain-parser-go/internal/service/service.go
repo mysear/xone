@@ -56,6 +56,7 @@ type Service struct {
 	historyCancel     context.CancelFunc
 	historyInitErrors map[string]string
 	historyBoundScope map[string]domain.SnapshotRef
+	fixedHistoryBlock uint64
 	closed            atomic.Bool
 	providerRuntime   map[string]*ProviderRuntime
 	manualProbes      bool
@@ -123,6 +124,23 @@ func NewWithSource(cfg *config.Snapshot, source SnapshotSource) (*Service, error
 // source and optional manual probe scheduling for the acceptance harness.
 func NewWithBlockHashControls(cfg *config.Snapshot, controls rpc.BlockHashControlSource, manualProbes bool) (*Service, error) {
 	return newService(cfg, nil, controls, manualProbes)
+}
+
+// NewParserAcceptance is used only by the dedicated acceptance application.
+// Normal configuration and the online HTTP API cannot set the fixed height.
+func NewParserAcceptance(cfg *config.Snapshot, controls rpc.BlockHashControlSource, manualProbes bool, historyHeight uint64) (*Service, error) {
+	if historyHeight != 0 && (len(cfg.Config.Chains) != 1 || cfg.Config.Chains[0].Key != "evm:8453" ||
+		cfg.Config.Chains[0].Confirmation != "finalized" || cfg.Config.Service.Mode != "rpc" ||
+		cfg.Config.Journal.Transport != "http-development" || cfg.Config.Control.Backend != "disabled" ||
+		!cfg.Config.History.Enabled || cfg.Config.API.TransactionSubmissionEnabled || cfg.Token == "") {
+		return nil, errors.New("ACCEPTANCE_BASE_SLIPSTREAM_HISTORY_REQUIRED")
+	}
+	s, err := NewWithBlockHashControls(cfg, controls, manualProbes)
+	if err != nil {
+		return nil, err
+	}
+	s.fixedHistoryBlock = historyHeight
+	return s, nil
 }
 
 func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockHashControlSource, manualProbes bool) (*Service, error) {

@@ -15,6 +15,50 @@ import (
 	"xone/chain-parser-go/internal/reducer"
 )
 
+func TestHistoricalFactoryUsesItsOwnerArchiveWithoutRawMaintenance(t *testing.T) {
+	ctx := t.Context()
+	limits := ingest.ArchiveLimits{MaxBytes: 1 << 20, MaxRecords: 8, MaxRecordBytes: 4096}
+	open := func() *ingest.Archive {
+		t.Helper()
+		archive, err := ingest.OpenArchive(t.TempDir(), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { archive.Close() })
+		return archive
+	}
+	archive := open()
+	const chain = "evm:8453"
+	catalog := &CatalogRuntime{options: CatalogRuntimeOptions{Chain: config.Chain{Key: chain}, Archive: archive}}
+	s := &Service{}
+	owner := ingest.Owner{Chain: chain, Height: 48157126, Hash: runtimeHash("a"), ProviderID: historicalFactoryProvider}
+	proof := []byte(`{"test":"historical proof acquisition"}`)
+	if err := s.withHistoricalFactoryRaw(ctx, catalog, owner, proof, func(ref ingest.RawRef) error {
+		got, err := archive.Read(ref)
+		if err != nil || string(got) != string(proof) || ref.Owner != owner {
+			t.Fatalf("owner archive proof = %q, ref = %+v, error = %v", got, ref, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unexpected := func(ingest.RawRef) error {
+		t.Fatal("foreign ownership reached the admission callback")
+		return nil
+	}
+	foreign := owner
+	foreign.Chain = "evm:1"
+	if err := s.withHistoricalFactoryRaw(ctx, catalog, foreign, proof, unexpected); !errors.Is(err, ingest.ErrOwnership) {
+		t.Fatalf("accepted another chain's proof: %v", err)
+	}
+	s.rawMaintenance = &RawMaintenance{cfg: config.RawMaintenanceConfig{MaxRawBytes: 4096}, chains: map[string]*rawChainMaintenance{
+		chain: {recorder: newRawRecorder(chain, open())},
+	}}
+	if err := s.withHistoricalFactoryRaw(ctx, catalog, owner, proof, unexpected); !errors.Is(err, ingest.ErrOwnership) {
+		t.Fatalf("accepted another archive's proof: %v", err)
+	}
+}
+
 func TestHistoricalFactoryRequiresDistinctHistorySources(t *testing.T) {
 	chain := config.Chain{
 		Key: "evm:8453", Confirmation: "finalized", BlockIntegrity: evm.ChainNativeCommitmentsV2,

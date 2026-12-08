@@ -25,8 +25,14 @@ func Run(cfg *config.Snapshot, source service.SnapshotSource) error {
 // RunWithBlockHashControls is the normal RPC owner lifecycle used by the
 // acceptance harness. It can provide control hashes and schedule probe refreshes.
 func RunWithBlockHashControls(ctx context.Context, cfg *config.Snapshot, controls rpc.BlockHashControlSource, manualProbes bool) error {
+	return RunParserAcceptance(ctx, cfg, controls, manualProbes, 0)
+}
+
+// RunParserAcceptance starts the same owner lifecycle with optional fixed
+// history scheduling supplied by the dedicated loopback acceptance command.
+func RunParserAcceptance(ctx context.Context, cfg *config.Snapshot, controls rpc.BlockHashControlSource, manualProbes bool, historyHeight uint64) error {
 	return run(ctx, cfg, func() (*service.Service, error) {
-		return service.NewWithBlockHashControls(cfg, controls, manualProbes)
+		return service.NewParserAcceptance(cfg, controls, manualProbes, historyHeight)
 	})
 }
 

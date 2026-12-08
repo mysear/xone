@@ -86,7 +86,8 @@ func (s *Service) newChainHistoryRuntime(key string, scheduler *HistoryScheduler
 		timeout = 10 * time.Second
 	}
 	queue, e := store.OpenHistoryQueue(reducer.HistoryQueueOptions{Chain: key, DatasetID: datasetID,
-		DecoderVersion: evm.HistorySwapDecoderVersion(chain), ExpectedOwner: expectedOwner, ClaimTTL: timeout + 5*time.Second})
+		DecoderVersion: evm.HistorySwapDecoderVersion(chain), ExpectedOwner: expectedOwner, ClaimTTL: timeout + 5*time.Second,
+		AcceptanceFixedHeight: s.fixedHistoryBlock})
 	if e != nil {
 		return nil, e
 	}

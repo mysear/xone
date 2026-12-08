@@ -235,6 +235,8 @@ Slipstream 的固定用例核对配置窗口内的完整 ticks、所有观察数
 
 Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工厂配置。启用历史任务后，在 `history.evm_rpc_urls` 的 `evm:8453` 下配置两个独立运营方的归档 RPC。历史任务核验并封存旧创池证据，正常 owner 在当前锚点读取池状态，再通过常规池范围扩展提交。固定 `slipstream-swaps-follow` 窗口仍要求原窗口各锚点的状态证明。
 
+`slipstream_history_window.py` 单独验收历史发现与近期准入。使用 `chain-parser-acceptance`，传入已终局的 `--current-height` 和 `--current-hash`，以及两个 `--rpc`、两个 `--history-rpc`、一个 `--proof-rpc` 和两个与 owner、归档及 proof 来源独立的 `--witness-rpc`。脚本先确认池尚未准入，再由验收二进制调度旧创池块。随后检查近期状态发布、同锚重启、两块连续提交及末块目标池的双源状态。用同一组输入和 `--replay-directory` 从封存资料离线复验。若只完成了 owner 采集，可加 `--state-witness` 提供针对同一末块和目标池独立采集的 RPC 记录，离线复验后生成完整封存包。报告单独记录后继块中的目标池 Swap 数量，原固定窗口仍独立验收。
+
 `--require-stage1-evidence` 同时检查 8 条链、16 个组合的窗口回放、同一 EVM 用例的状态及重启、Solana 精确池范围和交接、BSC 持久回执验签及本次受控故障演练。BSC 使用 `--bsc-parlia-capture DIR ROOT COMMIT --source-evidence-bin BIN`，信任根与提交摘要从目录之外提供。汇总始终记录缺项。主网 SLO、物理故障域和同一发布构建的来源仍有各自的验收。
 
 使用本机受控区块源和 PostgreSQL、Kafka，可单独验收解析持久化、撤权、同盘恢复、旧主隔离以及两个 Router 消费新主的状态引用。
