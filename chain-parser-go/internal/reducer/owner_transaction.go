@@ -38,3 +38,14 @@ func (s *Store) setOwnerValue(key, value []byte) error {
 	return s.commitOwnerBatch(batch)
 }
 func (s *Store) NeedsReopen() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.failed }
+
+// CheckOwnerStorage rejects writer admission while the local commit outcome is
+// uncertain or the store has closed. Only reopening can reconcile that state.
+func (s *Store) CheckOwnerStorage() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.failed {
+		return ErrOwnerReopenRequired
+	}
+	return nil
+}

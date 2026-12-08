@@ -299,7 +299,29 @@ impl Parser {
         if self.source.is_none() && self.config.config.yellowstone.contains_key(&chain.key) {
             return Err(err("STREAM_RECOVERY_OWNS_CHAIN"));
         }
-        self.recover_revocation(chain).await?;
+        let uncertain = self.stores[&chain.key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
+            .is_uncertain();
+        if uncertain {
+            if let Some(pg) = self.control.get() {
+                let old_writer = self.writers[&chain.key].lock().await.take();
+                if let Some(mut old) = old_writer {
+                    old.close(pg, &self.config).await;
+                }
+            }
+            self.check_startup_open()?;
+            if let Err(error) = self.recover_prepared_owner(chain, false).await {
+                // Reopening clears uncertainty before resolving the durable
+                // prepare. Keep that recovery mandatory on the next attempt.
+                if let Ok(mut store) = self.stores[&chain.key].lock() {
+                    store.mark_uncertain();
+                }
+                return Err(error);
+            }
+        } else {
+            self.recover_revocation(chain).await?;
+        }
         let (previous, mut known_gaps) = {
             let store = self.stores[&chain.key]
                 .lock()

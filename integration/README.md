@@ -474,6 +474,17 @@ Linux 受控容量回归由 `XONE_PARSER_STORAGE_FAULT_TEST=1` 启用，`XONE_ST
 
 同一测试文件以 `XONE_PARSER_FSIZE_FAULT_TEST=1` 启用活跃 WAL 写失败场景。夹具先核对就绪状态、链 KV 锁和实际打开的 WAL，然后只把受控子进程的软 `RLIMIT_FSIZE` 降至该 WAL 的逻辑末尾。随后推进受控链，要求 Parser 输出 `state_store_fatal` 事件，`storage_operation` 为 `commit` 且 `io_errno` 为 `EFBIG`，并证实读请求退场。解除限制后用正常进程同卷复验精确链头及 KV 锁。此场景测量 Linux 文件大小限制下的活跃提交失败及同卷恢复，真实活跃满盘和现场物理故障分别验收。 [Linux 文件大小限制](https://www.man7.org/linux/man-pages/man2/prlimit.2.html)
 
+Linux 双 Go Parser 夹具使用实际的隔离 mTLS PostgreSQL 和 Kafka。向旧主施加 WAL 文件大小限制后，检查旧主退出、备主取得新代际，以及旧主从原 KV 重启后仍拒绝状态、基线和检查点读取。独立观察器读取 Kafka 已提交区间，关联旧主、首次接管、旧主重启和新主后继提交。运行需要宿主机 Python 3.11、OpenSSL、支持 host network 的 Linux Docker、预先拉取的 `postgres:16-alpine`、`apache/kafka:3.9.1` 和 `python:3.11-slim-bookworm`，以及同平台的正常 `chain-parser-go-linux` 和 `source-evidence-linux` 二进制。可用 `XONE_STORAGE_TAKEOVER_PYTHON_IMAGE` 和 `XONE_STORAGE_TAKEOVER_PYTHON` 指定本地 worker 镜像及其中的 Python 路径。
+
+```sh
+XONE_STORAGE_TAKEOVER_TEST=1 \
+  XONE_STORAGE_TAKEOVER_CANDIDATE_DIR=/path/to/linux-candidate \
+  python3.11 -B -m unittest discover -s integration/tools/acceptance/tests \
+  -p test_parser_storage_takeover_process.py -v
+```
+
+默认在候选目录下新建 `live-storage-takeover` 保存证据。重跑时用 `XONE_STORAGE_TAKEOVER_OUTPUT` 指定另一个新目录。故障域和 RPC 源为本机受控环境。
+
 本机可用两个正常 Rust Parser 和受控 finalized Bank 复验 mTLS 接管。测试使用独立状态目录及 TLS 服务端证书，暂停旧进程并在恢复后直接检查其状态和检查点读取。
 
 ```sh

@@ -689,6 +689,98 @@ async fn finalized_refresh_rejects_conflicting_header_for_same_hash() {
 }
 
 #[tokio::test]
+async fn normal_rpc_reanchor_reconciles_uncertain_local_store() {
+    let (chain, source, server) = provider("uncertain-owner-rpc", 0, 70).await;
+    let (config, path) = configuration(vec![chain.clone()]);
+    let parser = Parser::new(config).unwrap();
+    parser.start().await.unwrap();
+
+    let before = parser.current(&chain.key).unwrap();
+    let mut pending = before.clone();
+    pending.reference.online_generation += 1;
+    pending.reference.journal_seq += 1;
+    let old_session = {
+        let mut store = parser.stores[&chain.key].lock().unwrap();
+        store
+            .prepare(&Unit {
+                kind: "ONLINE_BASELINE_COMMIT".into(),
+                snapshot: pending.clone(),
+                normalized_facts: None,
+            })
+            .unwrap();
+        store.mark_uncertain();
+        store.scope_session
+    };
+    assert_eq!(
+        chain_status(&parser, &chain.key).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    source.slot.store(103, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    assert_eq!(chain_status(&parser, &chain.key).await, StatusCode::OK);
+    let recovered = parser.current(&chain.key).unwrap().reference;
+    assert_eq!(recovered.block.number_or_slot, 103);
+    assert_eq!(recovered.journal_seq, before.reference.journal_seq + 1);
+    assert_ne!(recovered, pending.reference);
+    {
+        let store = parser.stores[&chain.key].lock().unwrap();
+        assert!(store.scope_session > old_session);
+        assert!(!store.is_uncertain());
+        assert!(store.prepared().unwrap().is_none());
+        let records = store.journal(before.reference.journal_seq, 10).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].reference, recovered);
+    }
+
+    let mut conflicting = parser.current(&chain.key).unwrap();
+    conflicting.source = "conflicting prepared source".into();
+    let conflict = serde_json::to_vec(&Unit {
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        snapshot: conflicting,
+        normalized_facts: None,
+    })
+    .unwrap();
+    let mut previous_session = {
+        let mut store = parser.stores[&chain.key].lock().unwrap();
+        let mut writes = rocksdb::WriteOptions::default();
+        writes.set_sync(true);
+        // Bypass prepare validation to simulate conflicting durable evidence.
+        store
+            .db
+            .put_opt(b"online/prepared", &conflict, &writes)
+            .unwrap();
+        store.mark_uncertain();
+        store.scope_session
+    };
+    source.slot.store(105, Ordering::Release);
+    for _ in 0..2 {
+        assert_eq!(
+            parser.reanchor(&chain, false).await.unwrap_err().0,
+            "LOCAL_PREPARED_COMMIT_CONFLICT"
+        );
+        assert_eq!(
+            chain_status(&parser, &chain.key).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let store = parser.stores[&chain.key].lock().unwrap();
+        assert!(store.is_uncertain());
+        assert!(store.scope_session > previous_session);
+        previous_session = store.scope_session;
+        assert_eq!(store.previous().as_ref(), Some(&recovered));
+        assert_eq!(
+            store.db.get(b"online/prepared").unwrap().as_deref(),
+            Some(conflict.as_slice())
+        );
+    }
+
+    parser.close().await;
+    server.abort();
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn finalized_refresh_checks_the_committed_block_across_a_gap_and_replays_it() {
     let (mut chain, primary, primary_task) = provider("finalized-gap", 1, 70).await;
     let (backup_chain, backup, backup_task) = provider("finalized-gap", 0, 72).await;
@@ -1130,6 +1222,8 @@ async fn rust_failed_initial_stream_revocation_isolated_then_retried_by_tick() {
     let (a, _, a_task) = provider("stream", 0, 70).await;
     let (b, _, b_task) = provider("rpc", 0, 72).await;
     let (mut cfg, path) = configuration(vec![a.clone(), b.clone()]);
+    // The healthy peer also reads its RPC source on tick, including under suite contention.
+    cfg.config.journal.request_timeout_ms = 30_000;
     cfg.config.yellowstone.insert(a.key.clone(), serde_json::from_value(json!({
         "endpoint":"http://127.0.0.1:1","source_id":"startup-test",
         "proto_commit":"10f0af69d150637d8e3eaaf83b179d640988dd3c","allow_loopback_plaintext":true,

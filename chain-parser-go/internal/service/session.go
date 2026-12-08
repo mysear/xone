@@ -35,6 +35,10 @@ type writerSession struct {
 }
 
 func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSession, error) {
+	store := s.stores[ch.Key]
+	if e := store.CheckOwnerStorage(); e != nil {
+		return nil, e
+	}
 	kcfg := s.cfg.Config.Journal.Kafka
 	transport, e := s.cfg.KafkaTLS()
 	if e != nil {
@@ -51,7 +55,6 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	if e != nil {
 		return nil, e
 	}
-	store := s.stores[ch.Key]
 	store.Suspend()
 	initialized := false
 	defer func() {
@@ -67,6 +70,12 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	if e = s.actor(ch.Key).stopStandby(timeout); e != nil {
 		return nil, e
 	}
+	// Read the durable prepare after stopping the mirror. A local read or
+	// storage-health error here must not start a producer that fences peers.
+	pending, e := store.Prepared()
+	if e != nil {
+		return nil, e
+	}
 	kctx, kcancel := context.WithTimeout(ctx, time.Duration(kcfg.TransactionTimeoutMS)*time.Millisecond)
 	defer kcancel()
 	producer, e := journal.OpenKafka(kctx, kcfg.Brokers, kcfg.Topics[ch.Key], fmt.Sprintf("xone.canonical.%s", ch.Key), kcfg.ChunkBytes, s.cfg.Config.Journal.MaxBytes, kcfg.MaxTailRecords, time.Duration(kcfg.TransactionTimeoutMS)*time.Millisecond, transport)
@@ -79,10 +88,6 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		}
 	}()
 	session := &writerSession{pg: pg, lease: lease, kafka: producer, store: store, cfg: s.cfg, chain: ch, takeover: true, renewed: acquireStarted}
-	pending, e := store.Prepared()
-	if e != nil {
-		return nil, e
-	}
 	var latest *journal.Unit
 	var tailCursor journal.Cursor
 	var matched *journal.TailMatch

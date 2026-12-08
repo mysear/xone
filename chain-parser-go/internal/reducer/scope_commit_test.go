@@ -243,6 +243,10 @@ func TestScopeAmbiguousLocalCommitRequiresReopenBeforeAnyRetry(t *testing.T) {
 		store.Close()
 		t.Fatal("unknown commit exposed readiness")
 	}
+	if e = store.CheckOwnerStorage(); !errors.Is(e, ErrOwnerReopenRequired) {
+		store.Close()
+		t.Fatal("unknown commit left writer acquisition enabled", e)
+	}
 	if _, e = store.BeginScopeBuffer([]byte(`{"attempt":2}`)); !errors.Is(e, ErrOwnerReopenRequired) {
 		store.Close()
 		t.Fatal("unknown outcome was blindly retried", e)
@@ -253,6 +257,9 @@ func TestScopeAmbiguousLocalCommitRequiresReopenBeforeAnyRetry(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer store.Close()
+	if e = store.CheckOwnerStorage(); e != nil {
+		t.Fatal("reopened owner store still rejects writer acquisition", e)
+	}
 	if store.DurableRef() != snapshot.Reference {
 		t.Fatal("reopen lost actually committed owner state")
 	}
