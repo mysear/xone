@@ -17,7 +17,7 @@ from parser_field_router_sampler import CAPTURE_SCOPE, POLICY_SCOPE, replica_pat
 from parser_runtime_receipt import SCOPE as RUNTIME_SCOPE
 from test_parser_build_manifest import manifest
 import test_parser_field_continuity as continuity
-from test_parser_field_writer import EVENT, NONCE
+from test_parser_field_writer import EVENT, NONCE, TOPIC_ID
 from test_parser_runtime_receipt import artifact
 
 
@@ -142,6 +142,7 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         original = deepcopy(self.release)
         result = self.verify(self.pin())
         self.assertIs(result['router_consumption_verified'], True)
+        self.assertIs(result['router_native_topic_identity_verified'], False)
         self.assertEqual(result['matching_sample_indices'], dict(old=0, new=2, continued=4))
         self.assertEqual(result['observed_samples'], dict(READY=4, NOT_READY=1, UNAVAILABLE=0))
         self.assertEqual(result['checkpoints']['continued']['next_offset'],
@@ -149,6 +150,38 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         self.assertEqual(result['runtime']['role'], 'dex-router')
         self.assertEqual(self.release, original)
         self.assertIs(self.release['observation']['physical_fault_domains_verified'], False)
+
+    def native_samples(self):
+        samples = deepcopy(self.samples)
+        for index, name in ((0, 'old'), (2, 'new'), (3, 'recovered'), (4, 'continued')):
+            samples[index] = self.wire(samples[index]['started_unix_ms'],
+                                       dict(self.body(name), version=2, topic_id=TOPIC_ID))
+        return samples
+
+    def test_native_topic_id_requires_every_ready_sample_in_the_verified_window(self):
+        samples = self.native_samples()
+        result = self.verify(self.pin(samples))
+        self.assertIs(result['router_native_topic_identity_verified'], True)
+        self.assertIs(result['router_consumption_verified'], True)
+
+        # A READY v1 response between matched anchors still proves its exact
+        # cursor, but prevents native identity from being claimed for the window.
+        samples[3] = self.samples[3]
+        result = self.verify(self.pin(samples))
+        self.assertIs(result['router_native_topic_identity_verified'], False)
+        self.assertIs(result['router_consumption_verified'], True)
+
+    def test_rejects_unbound_v2_topic_id_even_in_a_non_anchor_sample(self):
+        for topic_id in ('f' * 32, '0' * 32, 'F' * 32, None):
+            samples = self.native_samples()
+            samples[3] = self.wire(samples[3]['started_unix_ms'],
+                                   dict(self.body('recovered'), version=2, topic_id=topic_id))
+            with self.subTest(topic_id=topic_id), self.assertRaisesRegex(ValueError, 'FIELD_ROUTER_TOPIC_ID_MISMATCH'):
+                self.verify(self.pin(samples))
+        samples = self.native_samples()
+        samples[2] = self.wire(samples[2]['started_unix_ms'], dict(self.body('new'), version=2))
+        with self.assertRaisesRegex(ValueError, 'FIELD_ROUTER_READY_RESPONSE'):
+            self.verify(self.pin(samples))
 
     def test_rejects_unwitnessed_cursor_and_foreign_topic_config_or_history(self):
         cases = (

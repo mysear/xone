@@ -508,7 +508,9 @@ python3.11 -B integration/tools/acceptance/parser_field_router_sampler.py \
 
 复验时给 `parser_field_release.py takeover` 加 `--router-consumption APPROVAL SHA256`，同时提供 v2 写者检查点和包含旧主返回后提交的 `--writer-journal-interval`。Router 批准为 `version: 1`、`scope: FIELD_ROUTER_CONSUMPTION`，固定 `manifest_sha256`、`parser_capture_sha256`、`parser_release_approval_sha256`、`writer_checkpoint_approval_sha256`、`writer_journal_approval_sha256`、`event_id` 和 `nonce`。`policy`、`capture` 各自填写文件的 `path` 和 `sha256`。`runtime` 的 `before`、`after` 分别固定 `dex-router` 进程对私有监听地址与端口的 Linux 回执，`instance` 按现场运行时期间的格式填写端点及两个回执摘要。现场验收方独立确认私有端点与实际进程、发布配置和 Kafka 部署的对应关系。
 
-复验核对同一 Router 在故障前、备主接管后和旧主返回后的完整引用及游标。实际就绪的样本必须命中已复验 Kafka 区间中的原记录，使用批准的 topic 名称摘要、partition 和精确 next offset。三个锚点核对正常 Parser 发布的历史缺口。报告区分已认证的未就绪响应与不可达样本，采样间隔和首次恢复时间使用保守上界。通过记录 `router_consumption_verified`。现场物理 topic UUID 仍来自独立 Kafka 取证，Router 回执记录实际配置的 topic 名、分区与游标。生产故障域、持续容量和完整发布准入各有独立验收。
+复验核对同一 Router 在故障前、备主接管后和旧主返回后的完整引用及游标。实际就绪的样本必须命中已复验 Kafka 区间中的原记录，使用批准的 topic 名称摘要、partition 和精确 next offset。三个锚点核对正常 Parser 发布的历史缺口。报告区分已认证的未就绪响应与不可达样本，采样间隔和首次恢复时间使用保守上界。通过记录 `router_consumption_verified`。已绑定原生 UUID 的 Router 返回 `version: 2`，附 `topic_id`。验收区间内所有就绪回执的 UUID 都与独立 Kafka 取证一致时，才记录 `router_native_topic_identity_verified`。旧版 v1 回执仍可复核引用和游标。
+
+Router 在进程内按链固定首次合格的物理 topic UUID，批量消费前后用同一 Kafka 客户端复核。同名 topic 重建时撤下该链就绪和旧游标，其他链独立跟进。来自 owner、同伴或远端目录且沿用旧格式的冷检查点，在物理 UUID 已知时须在同一 UUID 上找到精确的已提交记录。此前不完整的记录可由已完整验证的新锚点跨越，新锚点以后的尾窗仍校验连续性。原进程内已绑定的游标可在同一 UUID 上续读留存尾窗。进程重启后的新 Router 从独立验证的完整 Kafka 锚点建立绑定。生产故障域、持续容量和完整发布准入各有独立验收。
 
 本地用 `reorg_smoke.py --transport kafka --parser-only --parser-router-consumption` 运行真实 PostgreSQL、Kafka 和双 Router 回归。该用例保留私有 mTLS 响应，并检查仅连接被围栏旧主的空状态 Router 无法提供旧快照。
 

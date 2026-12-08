@@ -233,6 +233,7 @@ def verify_release(args):
         result['router_consumption'] = verify_router_consumption(
             plan, pin, capture, result, journal_units, sides, candidate, parser_instances)
         report['router_consumption_verified'] = True
+        report['router_native_topic_identity_verified'] = result['router_consumption']['router_native_topic_identity_verified']
     return result
 
 

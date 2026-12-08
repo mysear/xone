@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from parser_field_evidence import CaptureReader, digest, fields, nonempty, owner_block, owner_fence, require, uint
+from parser_field_evidence import CaptureReader, digest, fields, matches, nonempty, owner_block, owner_fence, require, uint
 from parser_field_fault import NS_PER_MS, sampler_origin
 from parser_field_router_sampler import CAPTURE_SCOPE, replica_path, validate_router_policy
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
@@ -18,6 +18,7 @@ APPROVAL_FIELDS = {'version', 'scope', 'manifest_sha256', 'parser_capture_sha256
 CAPTURE_FIELDS = {'version', 'scope', 'policy_sha256', 'samples'}
 READY_FIELDS = {'version', 'chain_key', 'ready', 'readiness_scope', 'config', 'reference', 'cursor', 'quote_view_id',
                 'graph_version', 'scope_pool_count', 'history_gaps'}
+NATIVE_READY_FIELDS = READY_FIELDS | {'topic_id'}
 ANCHORS = ('old', 'new', 'continued')
 
 
@@ -45,7 +46,7 @@ def observation_bounds(wire, clock):
     return ((wire['started_unix_ms'] - clock) * NS_PER_MS, (wire['unix_ms'] + clock + 1) * NS_PER_MS)
 
 
-def read_router_samples(capture, policy, policy_sha256, sides, topic_sha256):
+def read_router_samples(capture, policy, policy_sha256, sides, topic_sha256, topic_id):
     require(fields(capture, CAPTURE_FIELDS) and uint(capture['version'], 1, 1)
             and capture['scope'] == CAPTURE_SCOPE and capture['policy_sha256'] == policy_sha256
             and isinstance(capture['samples'], list) and len(capture['samples']) == policy['sample_count'],
@@ -65,7 +66,9 @@ def read_router_samples(capture, policy, policy_sha256, sides, topic_sha256):
         start, end = observation_bounds(wire, clock)
         row = dict(wire=wire, started=start, ended=end, ready=False, result='UNAVAILABLE')
         if wire['status'] == 200:
-            require(fields(body, READY_FIELDS) and wire['failure'] is None and uint(body['version'], 1, 1)
+            version = body.get('version') if isinstance(body, dict) else None
+            require(uint(version, 1, 2) and fields(body, NATIVE_READY_FIELDS if version == 2 else READY_FIELDS)
+                    and wire['failure'] is None
                     and body['chain_key'] == policy['chain_key'] and body['ready'] is True
                     and body['readiness_scope'] == 'LOCAL_QUOTE_SCOPE' and body['config'] == policy['config']
                     and digest(body['quote_view_id']) and uint(body['graph_version']) and uint(body['scope_pool_count'], 1),
@@ -75,11 +78,14 @@ def read_router_samples(capture, policy, policy_sha256, sides, topic_sha256):
                     and sha256(cursor['topic'].encode()).hexdigest() == topic_sha256
                     and uint(cursor['partition'], 0, 0) and uint(cursor['offset'], 1, (1 << 63) - 1),
                     'FIELD_ROUTER_APPLIED_CURSOR')
+            if version == 2:
+                require(matches(r'[0-9a-f]{32}', body['topic_id']) and body['topic_id'] != '0' * 32
+                        and body['topic_id'] == topic_id, 'FIELD_ROUTER_TOPIC_ID_MISMATCH')
             block = owner_block(ref, solana)
             require(all(owner_fence(side, {'readiness_scope': 'PARSER_STATE_SCOPE'}, ref, block, solana)
                         is not None for side in sides.values()), 'FIELD_ROUTER_REFERENCE')
             row.update(ready=True, result='READY', reference=ref, key=snapshot_key(ref), offset=cursor['offset'],
-                       gaps=checked_gaps(body['history_gaps']))
+                       gaps=checked_gaps(body['history_gaps']), topic_id=body.get('topic_id'))
         elif wire['status'] == 503:
             require(wire['failure'] is None and body == {'error': 'CHAIN_NOT_READY'}, 'FIELD_ROUTER_UNREADY_RESPONSE')
             row['result'] = 'NOT_READY'
@@ -198,12 +204,16 @@ def verify_router_consumption(approval_path, approval_sha256, capture, parser_re
     require(policy['chain_key'] == report['chain_key'], 'FIELD_ROUTER_APPROVED_CHAIN')
     source_path, source_sha256 = approved_input(root, approval['capture'])
     observed = pinned_json(source_path, source_sha256, MAX_CAPTURE_BYTES)
-    samples = read_router_samples(observed, policy, policy_sha256, sides, checkpoints['checkpoints']['old']['topic_sha256'])
+    old = checkpoints['checkpoints']['old']
+    samples = read_router_samples(observed, policy, policy_sha256, sides, old['topic_sha256'], old['topic_id'])
     period = bind_router_runtime(root, approval['runtime'], samples, candidate, approval['manifest_sha256'],
                                  policy['clock_uncertainty_ms'], parser_instances)
     matched, recovery = match_anchors(samples, policy, capture, report, checkpoints, sides)
     outcomes = verify_coverage(samples, matched, units, policy, sides)
+    native = all(row['topic_id'] == old['topic_id'] for row in samples[matched['old']:matched['continued'] + 1]
+                 if row['ready'])
     return dict(version=1, scope=SCOPE, approval_sha256=approval_sha256, router_consumption_verified=True,
+                router_native_topic_identity_verified=native,
                 capture_sha256=source_sha256, policy_sha256=policy_sha256, evidence_interval_sha256=journal['evidence_sha256'],
                 runtime=period, matching_sample_indices=matched, recovery_upper_ms=recovery, observed_samples=outcomes,
                 checkpoints={phase: {key: checkpoints['checkpoints'][phase][key] for key in ('reference', 'next_offset')}

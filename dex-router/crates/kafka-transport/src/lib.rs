@@ -1,5 +1,6 @@
 pub mod checkpoint;
 mod connection;
+mod topic_identity;
 pub use connection::BrokerConnection;
 use prost::Message as ProstMessage;
 use rdkafka::{
@@ -16,7 +17,7 @@ use std::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use xone_domain::{err, Result, Snapshot, SnapshotRef};
 use xone_domain::{wire, wire_conversion as wc};
@@ -379,6 +380,8 @@ fn validate_topic<C: rdkafka::client::ClientContext>(
 pub struct Reader {
     consumer: BaseConsumer,
     topic: String,
+    topic_id: Option<String>,
+    topic_replaced: AtomicBool,
     assembler: Assembler,
     next_offset: i64,
     startup_high: i64,
@@ -456,6 +459,45 @@ impl Reader {
         max_tail: usize,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::open_anchored(
+            connection, group, cursor, reference, max_bytes, max_tail, timeout, None,
+        )
+    }
+
+    /// Reopen a replica cursor already bound to a broker-observed topic UUID.
+    pub fn open_with_expected_topic_id(
+        connection: &BrokerConnection,
+        group: &str,
+        cursor: &Cursor,
+        reference: &SnapshotRef,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+        expected_topic_id: &str,
+    ) -> Result<Self> {
+        topic_identity::validate(expected_topic_id)?;
+        Self::open_anchored(
+            connection,
+            group,
+            cursor,
+            reference,
+            max_bytes,
+            max_tail,
+            timeout,
+            Some(expected_topic_id),
+        )
+    }
+
+    fn open_anchored(
+        connection: &BrokerConnection,
+        group: &str,
+        cursor: &Cursor,
+        reference: &SnapshotRef,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+        expected_topic_id: Option<&str>,
+    ) -> Result<Self> {
         if reference.journal_seq == 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
         }
@@ -467,6 +509,7 @@ impl Reader {
             max_bytes,
             max_tail,
             timeout,
+            expected_topic_id,
         )
     }
 
@@ -492,6 +535,7 @@ impl Reader {
             max_bytes,
             max_tail,
             timeout,
+            None,
         )
     }
 
@@ -512,6 +556,7 @@ impl Reader {
             max_bytes,
             max_tail,
             timeout,
+            None,
         )
     }
 
@@ -523,6 +568,7 @@ impl Reader {
         max_bytes: usize,
         max_tail: usize,
         timeout: Duration,
+        expected_topic_id: Option<&str>,
     ) -> Result<Self> {
         if cursor.partition != 0 || cursor.offset < 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
@@ -539,9 +585,28 @@ impl Reader {
             .set("fetch.message.max.bytes", max_bytes.to_string())
             .create()
             .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
-        validate_topic(consumer.client(), &cursor.topic, timeout)?;
+        let deadline = topic_deadline(timeout)?;
+        let topic_id = if let Some(expected) = expected_topic_id {
+            topic_identity::verify(
+                consumer.client(),
+                &cursor.topic,
+                expected,
+                topic_remaining(deadline)?,
+            )?;
+            Some(expected.to_owned())
+        } else {
+            observe_topic_id(
+                connection,
+                &consumer,
+                &cursor.topic,
+                topic_remaining(deadline)?,
+            )?
+        };
+        if topic_id.is_none() {
+            validate_topic(consumer.client(), &cursor.topic, topic_remaining(deadline)?)?;
+        }
         let (low, high) = consumer
-            .fetch_watermarks(&cursor.topic, 0, Timeout::After(timeout))
+            .fetch_watermarks(&cursor.topic, 0, Timeout::After(topic_remaining(deadline)?))
             .map_err(|_| err("KAFKA_WATERMARKS"))?;
         if cursor.offset < low || cursor.offset > high || high - cursor.offset > max_tail as i64 {
             return Err(err("KAFKA_REANCHOR_REQUIRED"));
@@ -553,9 +618,19 @@ impl Reader {
         consumer
             .assign(&assignment)
             .map_err(|_| err("KAFKA_ASSIGN"))?;
+        if let Some(id) = &topic_id {
+            topic_identity::verify(
+                consumer.client(),
+                &cursor.topic,
+                id,
+                topic_remaining(deadline)?,
+            )?;
+        }
         Ok(Self {
             consumer,
             topic: cursor.topic.clone(),
+            topic_id,
+            topic_replaced: AtomicBool::new(false),
             assembler: Assembler::new(max_bytes),
             next_offset: cursor.offset,
             startup_high: high,
@@ -565,6 +640,9 @@ impl Reader {
         })
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<Unit>> {
+        if self.topic_replaced.load(Ordering::Acquire) {
+            return Err(err("KAFKA_TOPIC_ID_CHANGED"));
+        }
         let result = self.consumer.poll(timeout);
         let Some(message) = result else {
             return Ok(None);
@@ -608,6 +686,29 @@ impl Reader {
             offset: self.next_offset,
         }
     }
+    /// Physical journal UUID bound on this same read-committed consumer.
+    pub fn topic_id(&self) -> Option<&str> {
+        self.topic_id.as_deref()
+    }
+
+    /// Recheck a bound journal on the native consumer. Callers must verify the
+    /// UUID after a buffered poll batch before publishing its returned units.
+    pub fn verify_topic_id(&self, timeout: Duration) -> Result<()> {
+        if self.topic_replaced.load(Ordering::Acquire) {
+            return Err(err("KAFKA_TOPIC_ID_CHANGED"));
+        }
+        if let Some(expected) = self.topic_id() {
+            if let Err(error) =
+                topic_identity::verify(self.consumer.client(), &self.topic, expected, timeout)
+            {
+                if error.0 == "KAFKA_TOPIC_ID_CHANGED" {
+                    self.topic_replaced.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
     /// Position of a unit just returned by `poll`.
     pub fn unit_position(&self) -> Option<&UnitPosition> {
         self.position
@@ -632,9 +733,11 @@ impl Reader {
             .is_some_and(|p| matches!(p.offset(), Offset::Offset(n) if n >= self.startup_high)))
     }
     pub fn check_lag(&self, timeout: Duration) -> Result<()> {
+        let deadline = topic_deadline(timeout)?;
+        self.verify_topic_id(topic_remaining(deadline)?)?;
         let (low, high) = self
             .consumer
-            .fetch_watermarks(&self.topic, 0, Timeout::After(timeout))
+            .fetch_watermarks(&self.topic, 0, Timeout::After(topic_remaining(deadline)?))
             .map_err(|_| err("KAFKA_WATERMARKS"))?;
         if self.next_offset < low
             || self.next_offset > high
@@ -644,6 +747,53 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+fn topic_deadline(timeout: Duration) -> Result<Instant> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| err("KAFKA_TOPIC_ID_DEADLINE"))
+}
+
+fn topic_remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| err("KAFKA_TOPIC_ID_DEADLINE"))
+}
+
+fn observe_topic_id(
+    connection: &BrokerConnection,
+    consumer: &BaseConsumer,
+    topic: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    match topic_identity::describe(consumer.client(), topic, timeout) {
+        Ok(topic_id) => Ok(Some(topic_id)),
+        Err(error)
+            if !connection.requires_topic_id() && error.0 == "KAFKA_TOPIC_ID_UNAVAILABLE" =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Read native identity without joining a group, assigning a partition, or writing offsets.
+pub fn consumer_topic_id(
+    connection: &BrokerConnection,
+    topic: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    let consumer: BaseConsumer = connection
+        .client_config()
+        .set("group.id", "quote.topic-identity")
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
+        .set("allow.auto.create.topics", "false")
+        .create()
+        .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
+    observe_topic_id(connection, &consumer, topic, timeout)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -869,6 +1019,7 @@ pub fn checkpoint_at(
         max_records,
         timeout,
         TailPolicy::Owner,
+        None,
     )
 }
 
@@ -904,6 +1055,28 @@ pub fn consumer_checkpoint_at_with_connection(
         max_records,
         timeout,
         TailPolicy::Consumer,
+        None,
+    )
+}
+
+/// Verify the retained transaction on the same physical topic seen before and after the scan.
+pub fn consumer_checkpoint_at_with_expected_topic_id(
+    connection: &BrokerConnection,
+    cursor: &Cursor,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    expected_topic_id: &str,
+) -> Result<Unit> {
+    topic_identity::validate(expected_topic_id)?;
+    checkpoint_at_with_policy(
+        connection,
+        cursor,
+        max_bytes,
+        max_records,
+        timeout,
+        TailPolicy::Consumer,
+        Some(expected_topic_id),
     )
 }
 
@@ -914,6 +1087,7 @@ fn checkpoint_at_with_policy(
     max_records: usize,
     timeout: Duration,
     policy: TailPolicy<'_>,
+    expected_topic_id: Option<&str>,
 ) -> Result<Unit> {
     if cursor.partition != 0 || cursor.offset < 1 {
         return Err(err("JOURNAL_CURSOR_INVALID"));
@@ -924,7 +1098,13 @@ fn checkpoint_at_with_policy(
         max_bytes,
         max_records,
         timeout,
-        TailBounds::Exact(cursor.offset),
+        match expected_topic_id {
+            Some(topic_id) => TailBounds::ExactTopic {
+                offset: cursor.offset,
+                topic_id,
+            },
+            None => TailBounds::Exact(cursor.offset),
+        },
         policy,
         |_, _, _| Ok(()),
     )?;
@@ -937,6 +1117,10 @@ fn checkpoint_at_with_policy(
 enum TailBounds<'a> {
     Full,
     Exact(i64),
+    ExactTopic {
+        offset: i64,
+        topic_id: &'a str,
+    },
     Warm {
         anchor: &'a TailMatch,
         deadline: std::time::Instant,
@@ -1034,10 +1218,16 @@ fn read_tail(
     policy: TailPolicy<'_>,
     mut observe: impl FnMut(&Unit, &Cursor, &UnitPosition) -> Result<()>,
 ) -> Result<(Option<Unit>, Cursor, Option<UnitPosition>)> {
-    let (checkpoint_offset, warm, deadline) = match bounds {
-        TailBounds::Full => (None, None, None),
-        TailBounds::Exact(offset) => (Some(offset), None, None),
-        TailBounds::Warm { anchor, deadline } => (None, Some(anchor), Some(deadline)),
+    let (checkpoint_offset, warm, deadline, expected_topic_id) = match bounds {
+        TailBounds::Full => (None, None, None, None),
+        TailBounds::Exact(offset) => (Some(offset), None, None, None),
+        TailBounds::ExactTopic { offset, topic_id } => (
+            Some(offset),
+            None,
+            Some(topic_deadline(timeout)?),
+            Some(topic_id),
+        ),
+        TailBounds::Warm { anchor, deadline } => (None, Some(anchor), Some(deadline), None),
     };
     let group = match policy {
         TailPolicy::Owner => "xone-owner-bootstrap-tail",
@@ -1055,7 +1245,16 @@ fn read_tail(
         .set("allow.auto.create.topics", "false")
         .create()
         .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
-    validate_topic(consumer.client(), topic, tail_remaining(deadline, timeout)?)?;
+    if let Some(topic_id) = expected_topic_id {
+        topic_identity::verify(
+            consumer.client(),
+            topic,
+            topic_id,
+            tail_remaining(deadline, timeout)?,
+        )?;
+    } else {
+        validate_topic(consumer.client(), topic, tail_remaining(deadline, timeout)?)?;
+    }
     let (low, high) = consumer
         .fetch_watermarks(topic, 0, Timeout::After(tail_remaining(deadline, timeout)?))
         .map_err(|_| err("KAFKA_WATERMARKS"))?;
@@ -1137,6 +1336,13 @@ fn read_tail(
                     continue;
                 }
                 if f.kind == "BEGIN" {
+                    // A UUID-bound checkpoint attests exactly one complete unit. A
+                    // new BEGIN may follow an incomplete frame prefix that HEAD_FIRST
+                    // recovery deliberately bypassed. The unbound tail still checks
+                    // continuity and rejects interleaved units.
+                    if expected_topic_id.is_some() {
+                        assembler.reset();
+                    }
                     begin_position = Some(UnitPosition::from_begin(m.offset(), &f));
                 }
                 if let Some(u) = assembler.push(f)? {
@@ -1147,7 +1353,7 @@ fn read_tail(
                         .offset()
                         .checked_add(1)
                         .ok_or_else(|| err("JOURNAL_CURSOR_OVERFLOW"))?;
-                    if let Some(previous) = &latest {
+                    if let Some(previous) = latest.as_ref().filter(|_| expected_topic_id.is_none()) {
                         validate_tail_transition(previous, &u, policy)?;
                     } else if let Some(anchor) = warm {
                         check_warm_unit(anchor, &u, &cursor, &position)?;
@@ -1169,6 +1375,14 @@ fn read_tail(
     // Require the full prefix and no visible frames before treating it as empty.
     if latest.is_none() && (checkpoint_offset.is_some() || start != 0 || saw_committed_record) {
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
+    }
+    if let Some(topic_id) = expected_topic_id {
+        topic_identity::verify(
+            consumer.client(),
+            topic,
+            topic_id,
+            tail_remaining(Some(deadline), timeout)?,
+        )?;
     }
     Ok((latest, cursor, latest_position))
 }

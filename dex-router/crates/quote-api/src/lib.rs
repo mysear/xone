@@ -186,20 +186,96 @@ fn align_kafka_checkpoint(
     cfg: &ConfigSnapshot,
     chain: &str,
     boot: Bootstrap,
+    expected_topic_id: Option<&str>,
+    from_applied: bool,
 ) -> Result<(Bootstrap, Reader)> {
     let kafka = &cfg.config.journal.kafka;
     let timeout = Duration::from_millis(cfg.config.journal.request_timeout_ms);
     let deadline = Instant::now() + timeout;
-    let reader = Reader::open_with_connection(
-        &kafka.connection(&cfg.root)?,
-        &format!("quote.{}.{}", chain, kafka.replica_id),
+    let reader = open_kafka_reader(
+        cfg,
+        chain,
         &boot.cursor,
         &boot.snapshot.reference,
-        cfg.config.journal.max_payload_bytes,
-        kafka.max_tail_records,
+        expected_topic_id,
         timeout,
     )?;
+    if !from_applied || expected_topic_id.is_none() {
+        attest_kafka_snapshot(cfg, &boot, &reader, deadline)?;
+    }
     align_kafka_reader(cfg, chain, boot, reader, deadline, kafka.max_tail_records)
+}
+
+fn open_kafka_reader(
+    cfg: &ConfigSnapshot,
+    chain: &str,
+    cursor: &Cursor,
+    reference: &xone_domain::SnapshotRef,
+    expected_topic_id: Option<&str>,
+    timeout: Duration,
+) -> Result<Reader> {
+    let journal = &cfg.config.journal;
+    let kafka = &journal.kafka;
+    let connection = kafka.connection(&cfg.root)?;
+    let group = format!("quote.{}.{}", chain, kafka.replica_id);
+    if let Some(id) = expected_topic_id {
+        return Reader::open_with_expected_topic_id(
+            &connection,
+            &group,
+            cursor,
+            reference,
+            journal.max_payload_bytes,
+            kafka.max_tail_records,
+            timeout,
+            id,
+        );
+    }
+    Reader::open_with_connection(
+        &connection,
+        &group,
+        cursor,
+        reference,
+        journal.max_payload_bytes,
+        kafka.max_tail_records,
+        timeout,
+    )
+}
+
+fn kafka_recovery_remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| err("KAFKA_STARTUP_REPLAY_DEADLINE"))
+}
+
+fn attest_kafka_snapshot(
+    cfg: &ConfigSnapshot,
+    boot: &Bootstrap,
+    reader: &Reader,
+    deadline: Instant,
+) -> Result<()> {
+    let Some(topic_id) = reader.topic_id() else {
+        // Compatibility for the explicitly allowed old development broker.
+        return Ok(());
+    };
+    let journal = &cfg.config.journal;
+    let unit = xone_kafka_transport::consumer_checkpoint_at_with_expected_topic_id(
+        &journal.kafka.connection(&cfg.root)?,
+        &boot.cursor,
+        journal.max_payload_bytes,
+        journal.kafka.max_tail_records,
+        kafka_recovery_remaining(deadline)?,
+        topic_id,
+    )?;
+    if unit.snapshot != boot.snapshot
+        || !matches!(
+            unit.kind.as_str(),
+            "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT" | "REORG_COMMIT"
+        )
+    {
+        return Err(err("KAFKA_CHECKPOINT_SNAPSHOT_UNATTESTED"));
+    }
+    Ok(())
 }
 
 fn align_kafka_reader(
@@ -214,6 +290,7 @@ fn align_kafka_reader(
         return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
     }
     if reader.reached_startup_watermark()? {
+        reader.verify_topic_id(kafka_recovery_remaining(deadline)?)?;
         return Ok((boot, reader));
     }
 
@@ -227,10 +304,7 @@ fn align_kafka_reader(
     staged.restore_owner_checkpoint(boot.snapshot)?;
     let mut frames = 0;
     while !reader.reached_startup_watermark()? || !reader.at_committed_boundary() {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| err("KAFKA_STARTUP_REPLAY_DEADLINE"))?;
+        let remaining = kafka_recovery_remaining(deadline)?;
         let before = reader.cursor();
         let unit = reader.poll(remaining.min(Duration::from_millis(50)))?;
         if reader.cursor() != before {
@@ -250,6 +324,7 @@ fn align_kafka_reader(
         source: view.source.clone(),
         history_gaps: view.history_gaps.clone(),
     };
+    reader.verify_topic_id(kafka_recovery_remaining(deadline)?)?;
     Ok((
         Bootstrap {
             cursor: reader.cursor(),
@@ -295,6 +370,7 @@ struct ChainSync {
     lock: AsyncMutex<()>,
     applying_barrier: AtomicBool,
     observed_revocation_seq: AtomicU64,
+    kafka_topic_id: Mutex<Option<String>>,
 }
 
 struct JournalBatchFence<'a>(&'a AtomicBool);
@@ -1436,6 +1512,7 @@ impl Api {
                 let Some(mut reader) = reader else {
                     return Ok(None);
                 };
+                let deadline = Instant::now() + timeout;
                 reader.check_lag(timeout)?;
                 let units = drain_kafka_units(max, || {
                     let before = reader.cursor();
@@ -1447,6 +1524,8 @@ impl Api {
                         cursor,
                     })
                 })?;
+                // Until the final broker observation succeeds, this batch is private.
+                reader.verify_topic_id(kafka_recovery_remaining(deadline)?)?;
                 // Hand the advanced reader back with its unpublished units.
                 // A cancelled caller must never retain a cursor past them.
                 Ok(Some((reader, units)))
@@ -1491,7 +1570,22 @@ impl Api {
                     }
                 }
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => self.replica.suspend(chain),
+            Ok(Err(error)) => {
+                self.replica.suspend(chain);
+                self.logger.event(
+                    "warn",
+                    "kafka_reader_unavailable",
+                    json!({"chain_key":chain,"error_code":error.0}),
+                );
+                if error.0 == "KAFKA_TOPIC_ID_CHANGED" {
+                    if let Ok(mut applied) = self.applied_cursors.lock() {
+                        applied.remove(chain);
+                    }
+                    // The per-chain identity remains pinned when this cursor is discarded.
+                    return;
+                }
+            }
             _ => self.replica.suspend(chain),
         }
         if restored {
@@ -1508,6 +1602,17 @@ impl Api {
             else => {},
         }
     }
+    fn kafka_topic_id(&self, chain: &str) -> Result<Option<String>> {
+        Ok(self
+            .chain_sync
+            .get(chain)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?
+            .kafka_topic_id
+            .lock()
+            .map_err(|_| err("KAFKA_TOPIC_ID_LOCK"))?
+            .clone())
+    }
+
     async fn restore_owner_sources(&self, chain: &str) -> bool {
         const MAX_IN_FLIGHT_OWNERS: usize = 4;
         // Poll attempts in this task so the losing futures cannot publish after a winner.
@@ -1559,22 +1664,24 @@ impl Api {
                 },
             };
             return self
-                .restore_kafka_checkpoint(chain, boot, "APPLIED_CHECKPOINT_AND_KAFKA")
+                .restore_kafka_snapshot(chain, boot, "APPLIED_CHECKPOINT_AND_KAFKA", true)
                 .await;
         }
         let cfg = self.config.clone();
         let chain_key = chain.to_owned();
+        let expected_topic_id = self.kafka_topic_id(chain)?;
         let reader = tokio::task::spawn_blocking(move || {
-            let k = &cfg.config.journal.kafka;
-            let reader = Reader::open_with_connection(
-                &k.connection(&cfg.root)?,
-                &format!("quote.{}.{}", chain_key, k.replica_id),
+            let reader = open_kafka_reader(
+                &cfg,
+                &chain_key,
                 &cursor,
                 &reference,
-                cfg.config.journal.max_payload_bytes,
-                k.max_tail_records,
+                expected_topic_id.as_deref(),
                 Duration::from_millis(cfg.config.journal.request_timeout_ms),
             )?;
+            if expected_topic_id.is_none() && reader.topic_id().is_some() {
+                return Err(err("KAFKA_APPLIED_TOPIC_ID_UNBOUND"));
+            }
             Ok::<_, xone_domain::Error>(reader)
         })
         .await
@@ -1637,6 +1744,17 @@ impl Api {
         boot: Bootstrap,
         recovery_source: &str,
     ) -> Result<()> {
+        self.restore_kafka_snapshot(chain, boot, recovery_source, false)
+            .await
+    }
+
+    async fn restore_kafka_snapshot(
+        &self,
+        chain: &str,
+        boot: Bootstrap,
+        recovery_source: &str,
+        from_applied: bool,
+    ) -> Result<()> {
         if boot.snapshot.reference.block.chain_key != chain
             || self.config.config.journal.kafka.topics.get(chain) != Some(&boot.cursor.topic)
             || boot.cursor.partition != 0
@@ -1646,10 +1764,12 @@ impl Api {
         }
         let cfg = self.config.clone();
         let chain_key = chain.to_owned();
-        let (boot, reader) =
-            tokio::task::spawn_blocking(move || align_kafka_checkpoint(&cfg, &chain_key, boot))
-                .await
-                .map_err(|_| err("KAFKA_READER_TASK"))??;
+        let expected_topic_id = self.kafka_topic_id(chain)?;
+        let (boot, reader) = tokio::task::spawn_blocking(move || {
+            align_kafka_checkpoint(&cfg, &chain_key, boot, expected_topic_id.as_deref(), from_applied)
+        })
+        .await
+        .map_err(|_| err("KAFKA_READER_TASK"))??;
         self.activate_recovery(chain, boot, reader, recovery_source)
     }
     fn activate_recovery(
@@ -1671,8 +1791,19 @@ impl Api {
             .lock()
             .map_err(|_| err("CURSOR_LOCK"))?;
         let mut readers = self.readers.lock().map_err(|_| err("READER_LOCK"))?;
+        let mut topic_id = self
+            .chain_sync
+            .get(chain)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?
+            .kafka_topic_id
+            .lock()
+            .map_err(|_| err("KAFKA_TOPIC_ID_LOCK"))?;
+        if topic_id.as_deref().is_some_and(|id| reader.topic_id() != Some(id)) {
+            return Err(err("KAFKA_TOPIC_ID_CHANGED"));
+        }
         let applied_reference = boot.snapshot.reference.clone();
         self.replica.restore_owner_checkpoint(boot.snapshot)?;
+        *topic_id = reader.topic_id().map(str::to_owned);
         applied.insert(chain.into(), (applied_reference, boot.cursor));
         readers.insert(chain.into(), reader);
         self.logger.event(

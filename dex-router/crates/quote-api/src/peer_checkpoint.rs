@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use xone_domain::{err, Result, SnapshotRef};
-use xone_kafka_transport::{Bootstrap, Cursor};
+use xone_kafka_transport::{
+    consumer_checkpoint_at_with_connection, consumer_checkpoint_at_with_expected_topic_id,
+    Bootstrap, Cursor, Reader,
+};
 
 pub(super) const PATH: &str = "/internal/chains/{chain}/peer-checkpoint";
 const REPLICA_EVIDENCE_PATH: &str = "/internal/chains/{chain}/replica-evidence";
@@ -101,7 +104,7 @@ async fn private_replica_evidence(
 ) -> std::result::Result<Json<Value>, HttpError> {
     authorize_peer(&headers, &peer.token_hash)?;
     let unavailable = || failure(err("CHAIN_NOT_READY"));
-    let (view, cursor) = peer
+    let (view, cursor, topic_id) = peer
         .api
         .local_peer_view(&chain)
         .map_err(|_| unavailable())?;
@@ -114,7 +117,7 @@ async fn private_replica_evidence(
     {
         return Err(unavailable());
     }
-    Ok(Json(json!({
+    let mut evidence = json!({
         "version": 1,
         "chain_key": chain,
         "ready": true,
@@ -126,19 +129,24 @@ async fn private_replica_evidence(
         "graph_version": view.graph_version,
         "scope_pool_count": view.pools.len(),
         "history_gaps": view.history_gaps,
-    })))
+    });
+    if let Some(id) = topic_id {
+        evidence["version"] = json!(2);
+        evidence["topic_id"] = json!(id);
+    }
+    Ok(Json(evidence))
 }
 
 impl Api {
     fn local_peer_checkpoint(&self, chain: &str) -> Result<PeerCheckpoint> {
-        let (view, cursor) = self.local_peer_view(chain)?;
+        let (view, cursor, _) = self.local_peer_view(chain)?;
         Ok(PeerCheckpoint {
             reference: view.reference.clone(),
             cursor,
         })
     }
 
-    fn local_peer_view(&self, chain: &str) -> Result<(Arc<QuoteView>, Cursor)> {
+    fn local_peer_view(&self, chain: &str) -> Result<(Arc<QuoteView>, Cursor, Option<String>)> {
         let applied = self
             .applied_cursors
             .lock()
@@ -153,7 +161,7 @@ impl Api {
         if reference != &view.reference || !Arc::ptr_eq(&view, &self.replica.view(chain)?) {
             return Err(err("CHECKPOINT_PEER_UNAVAILABLE"));
         }
-        Ok((view, cursor.clone()))
+        Ok((view, cursor.clone(), self.kafka_topic_id(chain)?))
     }
 
     pub(super) async fn restore_peer_checkpoint(&self, chain: &str) -> Result<()> {
@@ -171,9 +179,8 @@ impl Api {
                         .await?;
                     let candidate = serde_json::from_slice::<PeerCheckpoint>(&raw)
                         .map_err(|_| err("CHECKPOINT_PEER_RESPONSE_INVALID"))?;
-                    let boot = api.attest_peer_checkpoint(&chain, candidate).await?;
-                    api.restore_kafka_checkpoint(&chain, boot, "PEER_CHECKPOINT_AND_KAFKA")
-                        .await
+                    let (boot, reader) = api.attest_peer_checkpoint(&chain, candidate).await?;
+                    api.activate_recovery(&chain, boot, reader, "PEER_CHECKPOINT_AND_KAFKA")
                 }
             })
             .buffer_unordered(MAX_IN_FLIGHT_PEERS);
@@ -194,7 +201,7 @@ impl Api {
         &self,
         chain: &str,
         candidate: PeerCheckpoint,
-    ) -> Result<Bootstrap> {
+    ) -> Result<(Bootstrap, Reader)> {
         let cfg = self.config.clone();
         let journal = &cfg.config.journal;
         let owner = cfg
@@ -216,15 +223,40 @@ impl Api {
         {
             return Err(err("CHECKPOINT_PEER_IDENTITY"));
         }
+        let chain = chain.to_owned();
+        let expected_topic_id = self.kafka_topic_id(&chain)?;
         tokio::task::spawn_blocking(move || {
             let journal = &cfg.config.journal;
-            let unit = xone_kafka_transport::consumer_checkpoint_at_with_connection(
-                &journal.kafka.connection(&cfg.root)?,
+            let timeout = Duration::from_millis(journal.request_timeout_ms);
+            let deadline = super::Instant::now() + timeout;
+            let reader = super::open_kafka_reader(
+                &cfg,
+                &chain,
                 &candidate.cursor,
-                journal.max_payload_bytes,
-                journal.kafka.max_tail_records,
-                Duration::from_millis(journal.request_timeout_ms),
+                &candidate.reference,
+                expected_topic_id.as_deref(),
+                timeout,
             )?;
+            let connection = journal.kafka.connection(&cfg.root)?;
+            let remaining = super::kafka_recovery_remaining(deadline)?;
+            let unit = if let Some(id) = reader.topic_id() {
+                consumer_checkpoint_at_with_expected_topic_id(
+                    &connection,
+                    &candidate.cursor,
+                    journal.max_payload_bytes,
+                    journal.kafka.max_tail_records,
+                    remaining,
+                    id,
+                )?
+            } else {
+                consumer_checkpoint_at_with_connection(
+                    &connection,
+                    &candidate.cursor,
+                    journal.max_payload_bytes,
+                    journal.kafka.max_tail_records,
+                    remaining,
+                )?
+            };
             if unit.snapshot.reference != candidate.reference
                 || !matches!(
                     unit.kind.as_str(),
@@ -233,10 +265,18 @@ impl Api {
             {
                 return Err(err("CHECKPOINT_PEER_UNATTESTED"));
             }
-            Ok(Bootstrap {
+            let boot = Bootstrap {
                 snapshot: unit.snapshot,
                 cursor: candidate.cursor,
-            })
+            };
+            super::align_kafka_reader(
+                &cfg,
+                &chain,
+                boot,
+                reader,
+                deadline,
+                journal.kafka.max_tail_records,
+            )
         })
         .await
         .map_err(|_| err("KAFKA_READER_TASK"))?

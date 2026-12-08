@@ -552,6 +552,16 @@ Router 在现有私有 mTLS 监听器返回已就绪视图、实际应用的 Kaf
 
 本机真实 PostgreSQL、Kafka 和双 Router 联验通过六项故障检查。保留并复核了 19 条私有 mTLS 原始响应。备主接管后两侧应用序号 6、next offset 23，旧主恢复可达时保持相同引用，随后推进到序号 8、next offset 31。仅连接失权旧主的空状态 Router 返回 503，开放新主来源后恢复到同一引用。分叉撤权和替代提交亦通过，两台 Router 最终读取 next offset 43。受控接管观测为 8313 毫秒。联验使用本轮重建的 Router、第 48 轮正常 Go Parser 和独立 Rust 受控来源。首批主网解析覆盖仍为 13/16，实际现场 Router、独立故障域和存活服务容量仍待取证。 [真实本机联验原件](integration/artifacts/local/parser-round52/local-router-takeover.json)
 
+### 解析阶段集中验收第五十三轮（2026-12-09）
+
+Router 按链固定当前进程首个已验收 Kafka topic 的原生 UUID。消费批次进入在线视图前须复核 UUID。检测到同名 topic 重建时撤下受影响链的就绪视图和旧游标，其他链独立消费。来自 owner、同伴和远端目录的旧格式检查点在已知 UUID 的 broker 上须按完整快照和精确游标核对同一已提交单元。测试修正了目标锚点之前有不完整记录导致的冷恢复失败，目标锚点和其后尾窗继续分别验证完整性与连续性。现场 v2 回执可与独立 Kafka 已提交区间核对原生 UUID，v1 仍支持完整引用和游标。 [Router 接管取证](integration/README.md#核验-router-接管前后实际消费的引用)
+
+在隔离的真实 Kafka 3.9.1 中重建同名 topic，写回字节相同的检查点及可正常续读的后继提交。原 Router 拒绝新 UUID 和旧游标，受影响链返回 503，另一条链继续提交并就绪。另有 5 项原生 Kafka 回归通过，涵盖旧游标过期后的新锚恢复、私有同行恢复、远端尾窗、慢链隔离和 Solana 留存边界。Python 回归 125 项通过、14 项按条件跳过，Rust Kafka 与同行接口定向回归共 6 项通过。 [同名重建](integration/artifacts/local/parser-round53/kafka_topic_identity-final.log) · [留存及恢复](integration/artifacts/local/parser-round53/kafka_retention-final.log)
+
+Router 库全组首次运行有 3 项失败。两个缓存定时用例随后在保留的本轮前二进制和当前二进制上串行通过。计算 worker 忙碌时的报价降级用例在两个二进制上均重现，按计算阶段跟踪。 [全组结果](integration/artifacts/local/parser-round53/rust-router.log) · [本轮前复验](integration/artifacts/local/parser-round53/rust-timing-before.log) · [当前复验](integration/artifacts/local/parser-round53/rust-timing-current.log)
+
+重新构建的正常 Router 通过两组进程联验。真实本机 PostgreSQL、Kafka 接管保留 19 条 mTLS 响应，其中 14 条就绪回执均带有同一原生 UUID，覆盖旧主复返、新主推进、冷启动和分叉替代。另在双向 TLS Kafka、Parser 状态接口和 Router 私有同行监听器上通过正常 Go、Rust 和 Router 恢复联验。首批主网解析覆盖仍为 13/16，现场独立故障域、容量和八链同窗仍待取证。 [正常 Router 接管原件](integration/artifacts/local/parser-round53/normal-router-takeover.json) · [双向 TLS 联验](integration/artifacts/local/parser-round53/router-peer-mtls.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

@@ -176,6 +176,7 @@ class RouterConsumptionEvidence:
         self.used_ports = set(used_ports)
         self.listeners = {}
         self.latest = {}
+        self.native_topic_id = None
         self.observations = []
         self.old_owner_checks = []
         self.privacy_checks = {}
@@ -235,6 +236,15 @@ class RouterConsumptionEvidence:
             if wire['http_status'] != 200:
                 return None
             body = wire['body']
+            version = body.get('version')
+            topic_id = body.get('topic_id')
+            if (type(version) is not int or version not in (1, 2)
+                    or version == 1 and 'topic_id' in body
+                    or version == 2 and (not isinstance(topic_id, str)
+                                         or re.fullmatch('[0-9a-f]{32}', topic_id) is None or topic_id == '0' * 32)):
+                raise RuntimeError(f'{alias} returned malformed Kafka topic identity during {phase}')
+            if self.latest and topic_id != self.native_topic_id:
+                raise RuntimeError(f'{alias} changed Kafka topic identity during {phase}')
             observed = body.get('reference')
             previous = self.latest.get(alias)
             if previous is not None:
@@ -250,7 +260,7 @@ class RouterConsumptionEvidence:
         body = wire['body']
         config_code, expected_config = request(alias, '/internal/config')
         cursor = body.get('cursor', {})
-        if (body.get('version') != 1 or body.get('chain_key') != self.chain or body.get('ready') is not True
+        if (body.get('chain_key') != self.chain or body.get('ready') is not True
                 or body.get('readiness_scope') != 'LOCAL_QUOTE_SCOPE' or config_code != 200
                 or not isinstance(expected_config.get('release'), str) or body.get('config') != expected_config
                 or any(not isinstance(expected_config.get(key), str) or not re.fullmatch('[0-9a-f]{64}', expected_config[key])
@@ -269,6 +279,7 @@ class RouterConsumptionEvidence:
                     or reference != previous['reference'] and cursor['offset'] <= old_offset):
                 raise RuntimeError(f'{alias} cursor did not track reference changes during {phase}')
         self.latest[alias] = body
+        self.native_topic_id = body.get('topic_id')
         self.observations.append(dict(router=alias, phase=phase, wire=wire))
 
     def unavailable(self, alias, phase):
@@ -281,7 +292,8 @@ class RouterConsumptionEvidence:
     def report(self):
         return dict(scope='LOCAL_CONTROLLED_ROUTER_CONSUMPTION', transport='kafka',
                     private_listener='LOCAL_MTLS', router_checks=self.privacy_checks,
-                    observations=self.observations, old_owner_checks=self.old_owner_checks)
+                    observations=self.observations, old_owner_checks=self.old_owner_checks,
+                    native_topic_id=self.native_topic_id)
 
 
 def run_parser_faults(chain, request, bootstrap_code, start, stop, processes, *, router_consumption=None, cold_start=None):

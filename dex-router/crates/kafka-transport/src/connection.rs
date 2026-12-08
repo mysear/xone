@@ -53,6 +53,10 @@ impl BrokerConnection {
     pub(crate) fn client_config(&self) -> ClientConfig {
         self.0.clone()
     }
+
+    pub(crate) fn requires_topic_id(&self) -> bool {
+        self.0.get("security.protocol") != Some("plaintext")
+    }
 }
 
 fn read_pem(path: &Path) -> Result<String> {

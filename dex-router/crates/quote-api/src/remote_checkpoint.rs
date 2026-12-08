@@ -150,7 +150,10 @@ impl Api {
             return self.state_control_checkpoint(endpoint, source, chain).await;
         }
         let raw = self
-            .fetch_raw(source, &format!("{source}/internal/chains/{chain}/bootstrap"))
+            .fetch_raw(
+                source,
+                &format!("{source}/internal/chains/{chain}/bootstrap"),
+            )
             .await?;
         xone_kafka_transport::decode_bootstrap(&raw)
     }
@@ -199,6 +202,7 @@ impl Api {
                 return Err(err("BASELINE_TOO_OLD"));
             }
             let chain_key = chain.to_owned();
+            let expected_topic_id = self.kafka_topic_id(chain)?;
             let (boot, reader) = tokio::task::spawn_blocking(move || {
                 let remaining = || {
                     deadline
@@ -207,15 +211,15 @@ impl Api {
                         .ok_or_else(|| err("CHECKPOINT_REPLAY_DEADLINE"))
                 };
                 let k = &cfg.config.journal.kafka;
-                let mut reader = xone_kafka_transport::Reader::open_with_connection(
-                    &k.connection(&cfg.root)?,
-                    &format!("quote.{}.{}", chain_key, k.replica_id),
+                let mut reader = super::open_kafka_reader(
+                    &cfg,
+                    &chain_key,
                     &boot.cursor,
                     &boot.snapshot.reference,
-                    cfg.config.journal.max_payload_bytes,
-                    k.max_tail_records,
+                    expected_topic_id.as_deref(),
                     remaining()?,
                 )?;
+                super::attest_kafka_snapshot(&cfg, &boot, &reader, deadline)?;
                 // All intermediate views live only in this private replica.
                 let staged = xone_state_replica::Replica::new(
                     cfg.config
@@ -291,6 +295,12 @@ impl Api {
             {
                 return Err(err("CHECKPOINT_CATALOG_REVOKED"));
             }
+            let reader = tokio::task::spawn_blocking(move || {
+                reader.verify_topic_id(super::kafka_recovery_remaining(deadline)?)?;
+                Ok::<_, xone_domain::Error>(reader)
+            })
+            .await
+            .map_err(|_| err("CHECKPOINT_REPLAY_TASK"))??;
             Ok((boot, reader))
         })
         .await
