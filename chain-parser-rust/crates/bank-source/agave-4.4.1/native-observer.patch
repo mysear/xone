@@ -1,0 +1,380 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 83f70ef56fa1b1d2dd7655448e1fc57e635be609..3b1a226da19d3634739ea141f43119603aac42e3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8634,6 +8634,7 @@
+  "solana-transaction-status",
+  "thiserror 2.0.20",
+  "tokio",
++ "xone-bank-source",
+ ]
+ 
+ [[package]]
+@@ -9066,6 +9067,7 @@
+  "tokio-stream",
+  "trees",
+  "wincode",
++ "xone-bank-source",
+ ]
+ 
+ [[package]]
+@@ -10298,6 +10300,7 @@
+  "thiserror 2.0.20",
+  "tikv-jemallocator",
+  "wincode",
++ "xone-bank-source",
+ ]
+ 
+ [[package]]
+@@ -13584,6 +13587,17 @@
+ ]
+ 
+ [[package]]
++name = "xone-bank-source"
++version = "0.1.0"
++dependencies = [
++ "base64 0.22.1",
++ "bs58",
++ "serde",
++ "serde_json",
++ "sha2 0.10.9",
++]
++
++[[package]]
+ name = "xxhash-rust"
+ version = "0.8.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 025714a42f000594da45044e6bccdd78060bfd2b..71fb50f401f9105c072b07b1cff7a54cb5450da8 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -4279,6 +4279,11 @@ impl ReplayStage {
+                         .unwrap_or_default();
+                     let commission_rate_in_basis_points =
+                         bank.feature_set.snapshot().commission_rate_in_basis_points;
++                    let entries_count = if bank.should_replay_from_blockstore() {
++                        r_replay_progress.num_entries as u64
++                    } else {
++                        bank.leader_poh_entries()
++                    };
+                     block_metadata_notifier.notify_block_metadata(
+                         bank.parent_slot(),
+                         &parent_blockhash.to_string(),
+@@ -4289,7 +4294,7 @@ impl ReplayStage {
+                         Some(bank.clock().unix_timestamp),
+                         Some(bank.block_height()),
+                         bank.executed_transaction_count(),
+-                        r_replay_progress.num_entries as u64,
++                        entries_count,
+                         commission_rate_in_basis_points,
+                     )
+                 }
+diff --git a/geyser-plugin-manager/Cargo.toml b/geyser-plugin-manager/Cargo.toml
+index 0c3831ca1b1b92be876596e6931c08e25fe89d21..52a5f3b0dc7bc6b7212ce705388eab61e9a16bba 100644
+--- a/geyser-plugin-manager/Cargo.toml
++++ b/geyser-plugin-manager/Cargo.toml
+@@ -19,6 +19,7 @@ rustdoc-args = ["--cfg=docsrs"]
+ agave-unstable-api = []
+ 
+ [dependencies]
++xone-bank-source = { path = "__XONE_NATIVE_SOURCE__" }
+ agave-geyser-plugin-interface = { workspace = true }
+ arc-swap.workspace = true
+ bs58 = { workspace = true }
+diff --git a/geyser-plugin-manager/src/accounts_update_notifier.rs b/geyser-plugin-manager/src/accounts_update_notifier.rs
+index 3323bbb061a6cf604ee9cb52f53bd30572615f9b..b91b22807fdf5bbf40bad9d0f527dfd9ef7eba14 100644
+--- a/geyser-plugin-manager/src/accounts_update_notifier.rs
++++ b/geyser-plugin-manager/src/accounts_update_notifier.rs
+@@ -167,6 +167,14 @@ impl AccountsUpdateNotifierImpl {
+         slot: Slot,
+         bank_id: BankId,
+     ) {
++        // Native observer receives every callback synchronously, before the
++        // Geyser transport can reorder/drop it or reconstruct a provider block.
++        xone_bank_source::observe_account(xone_bank_source::AccountNotification {
++            slot, bank_id, pubkey: account.pubkey, owner: account.owner,
++            lamports: account.lamports, executable: account.executable,
++            rent_epoch: account.rent_epoch, write_version: account.write_version,
++            data: account.data, signature: account.txn.map(|txn| txn.signature().as_ref()),
++        });
+         let plugin_manager = self.plugin_manager.load();
+ 
+         if plugin_manager.plugins.is_empty() {
+diff --git a/ledger/Cargo.toml b/ledger/Cargo.toml
+index 3bc814c15851aa1b3228201c348d81afaa929e43..eba723e8b33fa291b903caea7b76ba2f5ef8bade 100644
+--- a/ledger/Cargo.toml
++++ b/ledger/Cargo.toml
+@@ -30,6 +30,7 @@ agave-unstable-api = []
+ shuttle-test = ["dep:shuttle"]
+ 
+ [dependencies]
++xone-bank-source = { path = "__XONE_NATIVE_SOURCE__" }
+ agave-feature-set = { workspace = true }
+ agave-reserved-account-keys = { workspace = true }
+ agave-snapshots = { workspace = true }
+diff --git a/ledger/src/bank_forks_utils.rs b/ledger/src/bank_forks_utils.rs
+index b7a5430288d4bb8d36c2c2c08f7e3a8983d5760c..835300ac5ef9e926fe709797c6ca03fc58fb6e83 100644
+--- a/ledger/src/bank_forks_utils.rs
++++ b/ledger/src/bank_forks_utils.rs
+@@ -88,6 +88,7 @@ pub fn load_bank_forks_from_genesis(
+     accounts_update_notifier: Option<AccountsUpdateNotifier>,
+     exit: Arc<AtomicBool>,
+ ) -> Result<BankAndHashes, BankForksUtilsError> {
++    xone_bank_source::initialize(&genesis_config.hash().to_string());
+     info!("Processing ledger from genesis");
+     let bank_forks = blockstore_processor::process_blockstore_for_bank_0(
+         genesis_config,
+@@ -149,6 +150,7 @@ pub fn try_load_bank_forks_from_snapshot(
+     accounts_update_notifier: Option<AccountsUpdateNotifier>,
+     exit: Arc<AtomicBool>,
+ ) -> Result<Option<BankAndHashes>, BankForksUtilsError> {
++    xone_bank_source::initialize(&genesis_config.hash().to_string());
+     let Some((full_snapshot_archive_info, incremental_snapshot_archive_info)) =
+         get_snapshots_to_load(snapshot_config)
+     else {
+diff --git a/poh/src/poh_recorder.rs b/poh/src/poh_recorder.rs
+index ce83a1988ec7bfe01e662bb146aa167d21b26be4..6e4480355a912f5b06cf8a9c2d8e3ff740e13eb7 100644
+--- a/poh/src/poh_recorder.rs
++++ b/poh/src/poh_recorder.rs
+@@ -432,6 +432,7 @@ impl PohRecorder {
+                 ));
+                 self.metrics.send_entry_us += send_entry_us;
+                 send_entry_res?;
++                working_bank.bank.record_leader_poh_entry();
+ 
+                 return Ok(RecordSummary {
+                     remaining_hashes_in_slot,
+@@ -713,6 +714,7 @@ impl PohRecorder {
+             );
+ 
+             for (entry, tick_height) in &self.tick_cache[..entry_count] {
++                working_bank.bank.record_leader_poh_entry();
+                 working_bank.bank.register_tick(&entry.hash);
+ 
+                 if let Some(footer) = footer.clone()
+diff --git a/runtime/Cargo.toml b/runtime/Cargo.toml
+index 245ebc3b31358323bc63c04291d3ad6120c234c2..e6da5a3c38844f4d22c2517a277a177b1ff70b8d 100644
+--- a/runtime/Cargo.toml
++++ b/runtime/Cargo.toml
+@@ -54,6 +54,7 @@ frozen-abi = [
+ shuttle-test = ["dep:shuttle"]
+ 
+ [dependencies]
++xone-bank-source = { path = "__XONE_NATIVE_SOURCE__" }
+ agave-bls-cert-verify = { workspace = true }
+ agave-feature-set = { workspace = true }
+ agave-fs = { workspace = true }
+diff --git a/runtime/src/bank.rs b/runtime/src/bank.rs
+index 1db988923dfbfa675610bc7e71712a74d2d79c4f..733b0bd97900eb652dcff1ffb7c0b910ca1fac82 100644
+--- a/runtime/src/bank.rs
++++ b/runtime/src/bank.rs
+@@ -657,6 +657,7 @@ impl PartialEq for Bank {
+             non_vote_transaction_count_since_restart: _,
+             transaction_error_count: _,
+             transaction_entries_count: _,
++            leader_poh_entries: _,
+             transactions_per_entry_max: _,
+             entry_bytes_consumed: _,
+             tick_height,
+@@ -913,6 +914,10 @@ pub struct Bank {
+     /// The number of transaction entries in this slot
+     transaction_entries_count: AtomicU64,
+ 
++    // The leader's PoH recorder counts all entries, including ticks, before
++    // exposing the final tick to ReplayStage.
++    leader_poh_entries: AtomicU64,
++
+     /// The max number of transaction in an entry in this slot
+     transactions_per_entry_max: AtomicU64,
+ 
+@@ -1285,6 +1290,7 @@ impl Bank {
+             non_vote_transaction_count_since_restart: AtomicU64::default(),
+             transaction_error_count: AtomicU64::default(),
+             transaction_entries_count: AtomicU64::default(),
++            leader_poh_entries: AtomicU64::default(),
+             transactions_per_entry_max: AtomicU64::default(),
+             entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
+             tick_height: AtomicU64::default(),
+@@ -1558,6 +1564,7 @@ impl Bank {
+             ),
+             transaction_error_count: AtomicU64::new(0),
+             transaction_entries_count: AtomicU64::new(0),
++            leader_poh_entries: AtomicU64::default(),
+             transactions_per_entry_max: AtomicU64::new(0),
+             entry_bytes_consumed: EntryBytesBudget::new(parent.entry_bytes_budget().slot_limit()),
+             // we will .clone_with_epoch() this soon after stake data update; so just .clone() for now
+@@ -2254,6 +2261,7 @@ impl Bank {
+             non_vote_transaction_count_since_restart: AtomicU64::default(),
+             transaction_error_count: AtomicU64::default(),
+             transaction_entries_count: AtomicU64::default(),
++            leader_poh_entries: AtomicU64::default(),
+             transactions_per_entry_max: AtomicU64::default(),
+             entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
+             tick_height: AtomicU64::new(fields.tick_height),
+@@ -3264,6 +3272,35 @@ impl Bank {
+             *hash = self.hash_internal_state();
+             self.rc.accounts.accounts_db.mark_slot_frozen(self.slot());
+         }
++        drop(hash);
++        // freeze's write lock above excludes transaction commit and deferred
++        // state mutation. Read the actual immutable Bank, never RPC context.
++        if self.is_frozen() && xone_bank_source::native_observer_enabled() {
++            use std::str::FromStr;
++            use base64::Engine as _;
++            let parent = self.parent();
++            let identity = xone_bank_source::NativeIdentity {
++                slot: self.slot(), bank_id: self.bank_id(),
++                blockhash: self.last_blockhash().to_string(),
++                state_hash: self.hash().to_string(),
++                parent_bank_id: parent.as_ref().map(|b| b.bank_id()),
++                timestamp_ms: u64::try_from(self.clock().unix_timestamp)
++                    .unwrap_or(0).saturating_mul(1000),
++            };
++            xone_bank_source::frozen_bank_with_receipt_details(identity, self.executed_transaction_count(), |key| {
++                let pubkey = Pubkey::from_str(key)
++                    .map_err(|_| xone_bank_source::source_error("NATIVE_SOURCE_KEY"))?;
++                let Some(account) = self.get_account(&pubkey) else {
++                    return Ok(xone_bank_source::FrozenAccount::absent(key));
++                };
++                Ok(xone_bank_source::FrozenAccount {
++                    pubkey: key.to_owned(), owner: account.owner().to_string(),
++                    lamports: account.lamports(), executable: account.executable(),
++                    rent_epoch: account.rent_epoch(),
++                    data_base64: base64::engine::general_purpose::STANDARD.encode(account.data()),
++                })
++            });
++        }
+     }
+ 
+     /// Freeze the bank and verify its computed bank hash against the expected bank hash,
+@@ -3808,7 +3845,8 @@ impl Bank {
+             "register_tick() working on a bank that is already frozen or is undergoing freezing!"
+         );
+ 
+-        if self.is_block_boundary(self.tick_height.load(Relaxed) + 1) {
++        let boundary = self.is_block_boundary(self.tick_height.load(Relaxed) + 1);
++        if boundary {
+             self.register_recent_blockhash(hash, scheduler);
+         }
+ 
+@@ -3817,7 +3855,8 @@ impl Bank {
+         // needs to guarantee all account updates for the slot have been
+         // committed before this tick height is incremented (like the blockhash
+         // sysvar above)
+-        self.tick_height.fetch_add(1, Relaxed);
++        self.tick_height
++            .fetch_add(1, if boundary { Release } else { Relaxed });
+     }
+ 
+     #[cfg(feature = "dev-context-only-utils")]
+@@ -3831,7 +3870,7 @@ impl Bank {
+     }
+ 
+     pub fn is_complete(&self) -> bool {
+-        self.tick_height() == self.max_tick_height()
++        self.tick_height.load(Acquire) == self.max_tick_height()
+     }
+ 
+     pub fn is_block_boundary(&self, tick_height: u64) -> bool {
+@@ -5504,6 +5543,14 @@ impl Bank {
+         self.transaction_entries_count.load(Relaxed)
+     }
+ 
++    pub fn record_leader_poh_entry(&self) {
++        self.leader_poh_entries.fetch_add(1, Relaxed);
++    }
++
++    pub fn leader_poh_entries(&self) -> u64 {
++        self.leader_poh_entries.load(Relaxed)
++    }
++
+     pub fn transactions_per_entry_max(&self) -> u64 {
+         self.transactions_per_entry_max.load(Relaxed)
+     }
+@@ -7453,6 +7500,9 @@ fn calculate_data_size_delta(old_data_size: usize, new_data_size: usize) -> i64
+ impl Drop for Bank {
+     fn drop(&mut self) {
+         self.clear_accounts_lt_hash_async_progress_is_at_end();
++        // An abandoned Bank may never freeze. Its exact ID owns pending native
++        // notifications; releasing it must not evict retained frozen proofs.
++        xone_bank_source::drop_bank(self.bank_id());
+         if let Some(drop_callback) = self.drop_callback.read().unwrap().0.as_ref() {
+             drop_callback.callback(self);
+         } else {
+diff --git a/runtime/src/transaction_execution.rs b/runtime/src/transaction_execution.rs
+index 56d1cffcb2691602e5e749bb789fb3ad1d3ef748..9f09ffd9ed9228bb8e0f279b041c21e1763f9aba 100644
+--- a/runtime/src/transaction_execution.rs
++++ b/runtime/src/transaction_execution.rs
+@@ -250,6 +250,72 @@ impl TransactionStatusSender {
+         costs: Vec<Option<u64>>,
+         transaction_indexes: Vec<usize>,
+     ) {
++        // Bind the committed native receipt before the status service and
++        // Yellowstone observe this batch.
++        use xone_bank_source::receipt::{InnerGroup, InnerInstruction, ReceiptDetails, TokenBalance};
++        xone_bank_source::observe_committed_receipt_details(
++            slot,
++            bank_id,
++            transactions.iter().zip(&commit_results).zip(&transaction_indexes)
++                .enumerate().filter_map(|(row, ((transaction, result), index))| {
++                    let committed = result.as_ref().ok()?;
++                    let error = committed.status.as_ref().err()
++                        .map(serde_json::to_value).transpose().ok()?;
++                    let core = xone_bank_source::receipt_core_digest(
++                        committed.fee_details.total_fee(),
++                        committed.executed_units,
++                        *costs.get(row)?,
++                        error.as_ref(),
++                        balances.pre_balances.get(row)?,
++                        balances.post_balances.get(row)?,
++                    );
++                    // Match the status service: it preserves outer indices and
++                    // omits empty groups created by the runtime recorder.
++                    let inner = committed.inner_instructions.as_ref().map(|groups| {
++                        groups.iter().enumerate().filter(|(_, rows)| !rows.is_empty())
++                            .map(|(index, rows)| InnerGroup {
++                                index: index as u8,
++                                instructions: rows.iter().map(|entry| InnerInstruction {
++                                    program_index: entry.instruction.program_id_index,
++                                    accounts: &entry.instruction.accounts,
++                                    data: &entry.instruction.data,
++                                    stack_height: Some(u32::from(entry.stack_height)),
++                                }).collect(),
++                            }).collect::<Vec<_>>()
++                    });
++                    let logs = committed.log_messages.as_ref().map(|rows| {
++                        rows.iter().map(String::as_bytes).collect::<Vec<_>>()
++                    });
++                    let tokens = [
++                        token_balances.pre_token_balances.get(row)?,
++                        token_balances.post_token_balances.get(row)?,
++                    ].map(|rows| {
++                        rows.iter().map(|balance| TokenBalance {
++                            account_index: balance.account_index,
++                            mint: balance.mint.as_bytes(),
++                            owner: balance.owner.as_bytes(),
++                            program: balance.program_id.as_bytes(),
++                            decimals: balance.ui_token_amount.decimals,
++                            amount: balance.ui_token_amount.amount.as_bytes(),
++                        }).collect::<Vec<_>>()
++                    });
++                    let addresses = transaction.get_loaded_addresses();
++                    let loaded = [addresses.writable, addresses.readonly].map(|keys| {
++                        keys.into_iter().map(|key| key.to_bytes()).collect::<Vec<_>>()
++                    });
++                    let details = ReceiptDetails {
++                        inner: inner.as_deref(),
++                        logs: logs.as_deref(),
++                        token_balances: [&tokens[0], &tokens[1]],
++                        loaded_addresses: [&loaded[0], &loaded[1]],
++                        return_data: committed.return_data.as_ref().map(|returned| {
++                            (returned.program_id.to_bytes(), returned.data.as_slice())
++                        }),
++                    }.digest();
++                    Some((*index, transaction.signature().as_ref(), core, details))
++                }),
++        );
++
+         let work_sequence = self
+             .dependency_tracker
+             .as_ref()

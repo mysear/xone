@@ -113,7 +113,7 @@ fn start_validator(
         .arg(root.join("ledger"))
         .arg("--account-dir")
         .arg(root.join("accounts"))
-        .args(["--bind-address", "127.0.0.1", "--rpc-port"])
+        .args(["--bind-address", "127.0.0.1", "--gossip-port", "0", "--rpc-port"])
         .arg(rpc_port.to_string())
         .arg("--faucet-port")
         .arg(faucet_port.to_string())

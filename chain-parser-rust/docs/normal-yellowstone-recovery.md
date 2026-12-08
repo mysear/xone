@@ -7,14 +7,16 @@ Rust interfaces, authority rules and operating constraints.
 ## Inputs and authority
 
 `Config.yellowstone` is optional per chain and consumes the pinned upstream
-`10f0af69d150637d8e3eaaf83b179d640988dd3c` interface. Normal ingestion requests
+`10f0af69d150637d8e3eaaf83b179d640988dd3c` wire interface. The self-hosted
+Yellowstone `v17.0.2+solana.4.4.1` pin ships the same two proto files byte for byte.
+Normal ingestion requests
 finalized full blocks and commitment-filtered finalized slot barriers. A public
 self-hosted source needs no token; hosted token_file is optional. Original proto
 files are unmodified. Transport ACK is exact durable protobuf reception, not
 account completeness. Neither provider counts nor RPC context is a bank proof.
 
 The public native source implementation is `crates/bank-source`. Its Agave
-v4.3.0 patch observes native account callbacks before Geyser delivery, then reads
+v4.4.1 patch observes native account callbacks before Geyser delivery, then reads
 scope bytes from the immutable Bank after the freeze commit-excluding lock. It
 checks the actual native genesis, bank ID, PoH blockhash, state hash and parent.
 A standard Geyser-only process cannot supply this native read and refuses the

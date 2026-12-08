@@ -757,6 +757,7 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
                 solana_pairs=solana_pairs, solana_handoff_runs=handoffs, solana_handoff_candidates=handoff_candidates,
                 live_local_fault_runs=faults,
                 mainnet_steady_state_slo='NOT_EVALUATED',
+                operational_takeover_slo='NOT_EVALUATED',
                 mainnet_operational_slo='NOT_EVALUATED', independent_physical_failure_domains='NOT_EVALUATED',
                 same_release_build_provenance='NOT_EVALUATED')
 
@@ -868,6 +869,8 @@ def main():
                         help='inventory a previously captured local fault report without rerunning it')
     parser.add_argument('--field-slo-plan', nargs=3, metavar=('APPROVAL', 'SHA256', 'INPUTS'),
                         help='reverify the approved eight-chain field sampling window against the candidate build manifest')
+    parser.add_argument('--field-operational-plan', nargs=3, metavar=('APPROVAL', 'SHA256', 'INPUTS'),
+                        help='reverify approved process, EC2 node and EBS takeover cases for this candidate')
     parser.add_argument('--solana-auditor', type=Path, help='Solana native WAL archive auditor')
     parser.add_argument('--solana-expected-scope-pools', type=Path,
                         help='default independently approved JSON pool list for Solana captures without a per-capture list')
@@ -883,6 +886,8 @@ def main():
         parser.error('candidate build manifest and digest must be supplied together')
     if args.field_slo_plan is not None and args.candidate_build_manifest is None:
         parser.error('--field-slo-plan requires the candidate build manifest and its digest')
+    if args.field_operational_plan is not None and args.candidate_build_manifest is None:
+        parser.error('--field-operational-plan requires the candidate build manifest and its digest')
     candidate = None
     artifact_paths = {}
     fault_binaries = None
@@ -959,7 +964,7 @@ def main():
         if fault_binaries is not None:
             fault_binaries = {role: path.resolve() for role, path in fault_binaries.items()}
             artifact_paths.update(fault_binaries)
-        if not artifact_paths and args.field_slo_plan is None:
+        if not artifact_paths and args.field_slo_plan is None and args.field_operational_plan is None:
             parser.error('candidate build verification requires at least one executable replay or fault check')
         try:
             artifact_digests = {role: verify_build_artifact(candidate, role, path) for role, path in artifact_paths.items()}
@@ -1061,6 +1066,23 @@ def main():
         evidence_gate['mainnet_steady_state_slo'] = slo['verdict']
         summary['field_steady_state_slo'] = slo
         field_slo_failed = slo['verdict'] != 'PASS'
+    field_operational_failed = False
+    if args.field_operational_plan is not None:
+        from parser_field_operational import verify_operational_campaign
+
+        approval, approval_digest, inputs = args.field_operational_plan
+        try:
+            operational = verify_operational_campaign(
+                Path(approval), approval_digest, Path(inputs), args.candidate_build_manifest,
+                expected_manifest_sha256=args.candidate_build_manifest_sha256, expected_targets_sha256=config_digest,
+            )
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            reason = str(error)
+            operational = dict(verdict='INVALID_ARTIFACT', error=reason if reason.startswith('FIELD_OPERATIONAL_')
+                               else 'Parser operational takeover evidence rejected.')
+        evidence_gate['operational_takeover_slo'] = operational['verdict']
+        summary['field_operational_takeover'] = operational
+        field_operational_failed = operational['verdict'] != 'PASS'
     candidate_failed = False
     if candidate is not None:
         result = dict(scope='CANDIDATE_EXECUTABLE_DIGESTS', status='PASSED' if artifact_paths else 'MANIFEST_VERIFIED',
@@ -1083,7 +1105,7 @@ def main():
     print(f'Reverified {len(matrix) - missing}/{len(matrix)} launch Parser combinations. Report {output / "summary.json"}')
     if args.require_stage1_evidence and not evidence_gate['machine_checks_met']:
         print('Missing required replay or controlled fault evidence: ' + ', '.join(evidence_gate['missing_checks']))
-    return int(candidate_failed or field_slo_failed or bool(evidence_gate['failed_runs'])
+    return int(candidate_failed or field_slo_failed or field_operational_failed or bool(evidence_gate['failed_runs'])
                or args.require_all_windows and missing > 0
                or args.require_stage1_evidence and not evidence_gate['machine_checks_met'])
 

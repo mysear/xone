@@ -340,6 +340,12 @@ python3.11 -B integration/tools/acceptance/parser_field_slo.py \
 
 复验直接读取原始采样和同一候选的实例回执。每链的完整首样本结束到末样本开始用于计算保守共同区间。只有全程处于共同区间内的样本可计入该区间的合格数、成功比例及采样间隔，时钟误差计入两侧边界。所有尝试继续计入完整采集统计，任一错误 ready 直接失败。报告逐链给出状态年龄、块差、Solana 槽差、状态请求与整次采样耗时的分布。缺链、时间窗不足或采样间隔超限时列为未能证明达标。首批汇总可加 `--field-slo-plan APPROVAL SHA256 INPUTS`，并使用同一候选清单和摘要。常态采样结果单列为 `mainnet_steady_state_slo`，全面运行 SLO 另需实际恢复、资源负载、日志压力和独立故障域证据。
 
+### 同一候选的现场接管复验
+
+首批汇总可加 `--field-operational-plan APPROVAL SHA256 INPUTS`，同时提供候选构建清单和独立摘要。批准文件的 `version` 为 `1`，`scope` 为 `FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN`，并固定 `manifest_sha256`、`targets_sha256`、`window` 和 `cases`。`window` 使用 UTC 毫秒整数 `start_unix_ms`、`end_unix_ms`。每个用例固定 `chain_key`、`event_id`、`mode`、`max_handoff_ms`、`max_router_recovery_ms` 和 `pins`。当前故障模式为 `process_fault`、`ec2_node_fault`、`ebs_volume_fault`。
+
+`pins` 固定 `policy`、`capture`、`approval`、`writer_checkpoints`、`writer_journal_interval`、`router_consumption` 和同名 `mode` 证据的 SHA-256。EC2 和 EBS 用例另固定 `placement` 摘要。本机输入以相同用例名为键，提供上述原始文件的路径，另外填 `old_policy`、`new_policy` 和 `runtime_receipts`，后者为 `[路径, SHA256]` 数组。相对路径从输入文件所在目录解析。采集现场使用同一候选的取证入口，离线复验从原始记录核对进程、故障动作、旧主拒绝、Kafka 写入推进和 Router 实际读取的原生 topic UUID。缺少获批用例的输入、恢复观测不足或超过获批上界时，验收返回非零。结果中的 `operational_takeover_slo` 覆盖获批用例实际采到的区间。完整运行 SLO 还需可用区故障域和幸存服务容量验收。
+
 ### 现场进程发布来源复验
 
 在 Linux 上从同一份已批准的 release 候选清单分别采集 `go-parser`、`rust-parser` 和 `dex-router` 的运行证据。对演练涉及的各实例重复采集。使用进程实际绑定的地址和端口。通配监听按内核记录使用 `0.0.0.0` 或 `::`。采集账号需要在目标 PID 可见的 `/proc` 中读取该进程的可执行文件和文件描述符。容器内运行时使用目标 PID 命名空间中可见的 PID。

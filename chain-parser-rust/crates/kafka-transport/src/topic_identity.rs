@@ -34,6 +34,44 @@ impl<T> Drop for Native<T> {
     }
 }
 
+pub(crate) fn validate(topic_id: &str) -> Result<()> {
+    if topic_id.len() != 32
+        || !topic_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !topic_id.bytes().any(|b| b != b'0')
+    {
+        return Err(err("KAFKA_TOPIC_ID_INVALID"));
+    }
+    Ok(())
+}
+
+fn metadata_error(code: kafka::rd_kafka_resp_err_t) -> xone_domain::Error {
+    match code {
+        kafka::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE
+        | kafka::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_UNSUPPORTED_VERSION => {
+            err("KAFKA_TOPIC_ID_UNAVAILABLE")
+        }
+        kafka::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__TIMED_OUT
+        | kafka::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT => {
+            err("KAFKA_TOPIC_ID_DEADLINE")
+        }
+        _ => err("KAFKA_TOPIC_ID_METADATA"),
+    }
+}
+
+pub(crate) fn verify<C: ClientContext>(
+    client: &Client<C>,
+    topic: &str,
+    expected: &str,
+    timeout: Duration,
+) -> Result<()> {
+    if describe(client, topic, timeout)? != expected {
+        return Err(err("KAFKA_TOPIC_ID_CHANGED"));
+    }
+    Ok(())
+}
+
 pub(crate) fn describe<C: ClientContext>(
     client: &Client<C>,
     topic: &str,
@@ -86,8 +124,12 @@ pub(crate) fn describe<C: ClientContext>(
             kafka::rd_kafka_event_destroy,
         )
         .ok_or_else(|| err("KAFKA_TOPIC_ID_DEADLINE"))?;
+        let code = kafka::rd_kafka_event_error(event.as_ptr());
+        if code != no_error {
+            return Err(metadata_error(code));
+        }
         let response = kafka::rd_kafka_event_DescribeTopics_result(event.as_ptr());
-        if response.is_null() || kafka::rd_kafka_event_error(event.as_ptr()) != no_error {
+        if response.is_null() {
             return Err(err("KAFKA_TOPIC_ID_METADATA"));
         }
         let mut count = 0;
@@ -98,10 +140,13 @@ pub(crate) fn describe<C: ClientContext>(
         let description = *descriptions;
         let topic_error = kafka::rd_kafka_TopicDescription_error(description);
         let name = kafka::rd_kafka_TopicDescription_name(description);
-        if (!topic_error.is_null() && kafka::rd_kafka_error_code(topic_error) != no_error)
-            || name.is_null()
-            || CStr::from_ptr(name) != topic.as_c_str()
-        {
+        if !topic_error.is_null() {
+            let code = kafka::rd_kafka_error_code(topic_error);
+            if code != no_error {
+                return Err(metadata_error(code));
+            }
+        }
+        if name.is_null() || CStr::from_ptr(name) != topic.as_c_str() {
             return Err(err("KAFKA_TOPIC_ID_METADATA"));
         }
         let partitions = kafka::rd_kafka_TopicDescription_partitions(description, &mut count);
@@ -122,6 +167,19 @@ pub(crate) fn describe<C: ClientContext>(
             return Err(err("KAFKA_TOPIC_ID_UNAVAILABLE"));
         }
         Ok(format!("{most:016x}{least:016x}"))
+    }
+}
+
+#[test]
+fn topic_id_requires_nonzero_lowercase_kafka_uuid() {
+    assert!(validate("9b156f7a6614474a994d0e08a9c32902").is_ok());
+    for invalid in [
+        "",
+        "00000000000000000000000000000000",
+        "9B156F7A6614474A994D0E08A9C32902",
+        "9b156f7a-6614-474a-994d-0e08a9c32902",
+    ] {
+        assert!(validate(invalid).is_err());
     }
 }
 

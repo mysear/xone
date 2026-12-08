@@ -155,6 +155,45 @@ class CaptureBuildBinding(unittest.TestCase):
         self.assertEqual(launcher.recorded_solana_owner_binding(outcome, candidate, digest), 'CANDIDATE_METADATA_MISMATCH')
 
 
+class FieldOperationalLauncher(unittest.TestCase):
+    def test_field_results_require_candidate_and_leave_stage_acceptance_separate(self):
+        approval_digest = 'a' * 64
+        candidate_digest = 'b' * 64
+        candidate = dict(source={'commit': '1' * 40}, artifacts={
+            role: {'path': f'bin/{role}'}
+            for role in ('go-parser-acceptance', 'go-source-evidence', 'rust-source-evidence')
+        })
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / 'manifest.json'
+            approval = root / 'approval.json'
+            inputs = root / 'inputs.json'
+            plan = ['--field-operational-plan', str(approval), approval_digest, str(inputs)]
+            argv = ['launcher', '--output', str(root / 'missing-candidate'), *plan]
+            with patch.object(sys, 'argv', argv), patch.object(sys.stderr, 'write') as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    launcher.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn('--field-operational-plan requires the candidate', stderr.call_args.args[0])
+
+            for verdict, status in (('PASS', 0), ('INCONCLUSIVE', 1)):
+                with self.subTest(verdict=verdict):
+                    output = root / verdict
+                    argv = ['launcher', '--output', str(output), *plan, '--candidate-build-manifest', str(manifest),
+                            '--candidate-build-manifest-sha256', candidate_digest]
+                    with patch.object(sys, 'argv', argv), patch.object(launcher, 'read_build_manifest', return_value=candidate), \
+                            patch('parser_field_operational.verify_operational_campaign',
+                                  return_value={'verdict': verdict}) as verify:
+                        self.assertEqual(launcher.main(), status)
+                    result = json.loads((output / 'summary.json').read_text())
+                    verify.assert_called_once_with(approval, approval_digest, inputs, manifest,
+                                                   expected_manifest_sha256=candidate_digest,
+                                                   expected_targets_sha256=result['targets_sha256'])
+                    self.assertEqual(result['stage1_evidence']['operational_takeover_slo'], verdict)
+                    self.assertEqual(result['stage1_evidence']['mainnet_operational_slo'], 'NOT_EVALUATED')
+                    self.assertFalse(result['parser_stage_accepted'])
+
+
 class Stage1SlipstreamCoverage(unittest.TestCase):
     def test_active_slipstream_coverage_does_not_satisfy_fixed_regression(self):
         chain = 'evm:8453'

@@ -26,7 +26,7 @@
 
 | 封版待办 | 负责人协调的输入 | 复核结果 |
 |---|---|---|
-| Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
+| Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
 | Base Slipstream 旧固定窗口 | 块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | 获批候选部署、磁盘、节点和可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
@@ -561,6 +561,20 @@ Router 按链固定当前进程首个已验收 Kafka topic 的原生 UUID。消�
 Router 库全组首次运行有 3 项失败。两个缓存定时用例随后在保留的本轮前二进制和当前二进制上串行通过。计算 worker 忙碌时的报价降级用例在两个二进制上均重现，按计算阶段跟踪。 [全组结果](integration/artifacts/local/parser-round53/rust-router.log) · [本轮前复验](integration/artifacts/local/parser-round53/rust-timing-before.log) · [当前复验](integration/artifacts/local/parser-round53/rust-timing-current.log)
 
 重新构建的正常 Router 通过两组进程联验。真实本机 PostgreSQL、Kafka 接管保留 19 条 mTLS 响应，其中 14 条就绪回执均带有同一原生 UUID，覆盖旧主复返、新主推进、冷启动和分叉替代。另在双向 TLS Kafka、Parser 状态接口和 Router 私有同行监听器上通过正常 Go、Rust 和 Router 恢复联验。首批主网解析覆盖仍为 13/16，现场独立故障域、容量和八链同窗仍待取证。 [正常 Router 接管原件](integration/artifacts/local/parser-round53/normal-router-takeover.json) · [双向 TLS 联验](integration/artifacts/local/parser-round53/router-peer-mtls.json)
+
+### 解析阶段集中验收第五十四轮（2026-12-09）
+
+Anza 的主网版本下限已升至 Agave v4.4.1。本轮移植同进程冻结 Bank 观察器，固定官方 Agave v4.4.1 与 Yellowstone v17.0.2+solana.4.4.1。两者使用 Rust 1.98.1 并锁定同一份 Geyser ABI 5.0.0；Parser 使用的两份 proto 与旧版本字节一致。安装入口校验两份上游提交与关键文件摘要，原生补丁包含固定 Cargo 锁文件增量。保留 v4.3.0 以复验历史归档。 [Anza 主网版本要求](https://github.com/anza-xyz/agave/wiki/Feature-Gate-Tracker-Schedule) · [安装和联验入口](chain-parser-rust/crates/bank-source/README.md)
+
+补丁版 Agave v4.4.1 和匹配插件在真实本地验证节点的同一进程运行。本轮重建的双协议 Parser 联验连续发布槽 `1–3`，断流后逐槽复核 `41–73`，账户写入在 `72`，同账本重启后发布 `140`。三协议测试使用留存 Parser 测试产物和本轮重建的 Router，覆盖 Raydium CPMM、Raydium CLMM 和 Orca，逐槽复核 `54–105`，账户写入在 `104`，重启后发布 `251`。Router 在初次发布、回放和重启后各通过 12 项接口检查，撤权期间 12 项均返回 503。动态 Gossip 端口允许两个本机验证节点独立启动。 [双协议结果](integration/artifacts/local/parser-round54/native-localnet-retry.log) · [三协议结果](integration/artifacts/local/parser-round54/native-three-protocols-dynamic.log)
+
+首批解析汇总可以按同一候选和获批窗口复验进程暂停、EC2 停启与 EBS 摘挂三类现场接管。逐案从原始证据核对旧主拒绝、Kafka 写入继续推进、Router 同原生 topic UUID 下的恢复和获批时限。获批用例在观测区间内的结论单列。独立可用区演练、故障时容量和八链同窗仍需现场验收。 [复验入口](integration/README.md#同一候选的现场接管复验)
+
+接管复验拒绝在故障确认前已报告备主就绪的窗口，包括独立见证超时的观测。共享 Kafka 实现同步保留生产侧 Topic UUID 栅栏、Parser 暖恢复的事务与连续性复验，以及 Router 的原生 UUID 和精确检查点复验。 [接管时序](integration/tools/acceptance/parser_field_takeover.py) · [Kafka 传输](chain-parser-rust/crates/kafka-transport/src/lib.rs)
+
+解析定向 Python 回归 277 项通过、8 项按条件跳过。修复三协议归档测试误读另一份 legacy CPMM 归档、历史容量见证测试接口漂移和本地归档子进程等待余量。两个 Rust Kafka 传输包各有 36 项通过，真实 Kafka 联验另通过 7 项。Bank 观察器 27 项通过，三服务共享契约和权限边界检查通过。初次跨阶段 Python 全量运行还有 9 项失败、182 项错误及 19 项跳过，包括当时的本轮测试夹具、历史归档及固定 Node 工具缺失和计算或执行阶段回归。已修复的解析用例纳入上述定向复验。 [解析定向结果](integration/artifacts/local/parser-round54/python-parser-final.log) · [真实 Kafka](integration/artifacts/local/parser-round54/transport-native-final.log) · [首次全量结果](integration/artifacts/local/parser-round54/python-all.log)
+
+本轮把已同步的 Solana 节点查验、上游兼容性核对和接管证据审查并行前移。版本下限已经改变，应先确认节点能产生同一进程的两种原始取证输入，再预约主网窗口；同一对父子 Bank 覆盖三种协议，动态范围交接单独采集。Base 仅在来源能返回两个旧锚点的精确证明后重跑固定窗口。主网组合仍为 13/16，当前开发继续聚焦解析封版。
 
 ### 交付效率复盘（2026-12-08）
 

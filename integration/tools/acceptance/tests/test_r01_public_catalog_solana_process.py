@@ -582,7 +582,8 @@ class LiveHistoryTests(unittest.TestCase):
         def manifests(_root, _queue, _start, count):
             return [(None, b'', page) for page in pages[:count]]
 
-        def verify(_root, _url, _receipt, _queue, _start, count, _endpoint):
+        def verify(_root, _url, _receipt, _queue, _start, count, _endpoint, *, transaction_metadata):
+            self.assertTrue(transaction_metadata)
             return pages[:count]
 
         samples = iter((opening, first, final))
@@ -595,7 +596,7 @@ class LiveHistoryTests(unittest.TestCase):
         ):
             _, report = process.observe_live_history(
                 'parser', 'token', initial, MagicMock(side_effect=[during, later]),
-                Path('/archive'), 'archive', 1, 'witness', capacity_seconds=30,
+                Path('/archive'), 'archive', 1, 'witness', capacity_seconds=30, transaction_metadata=True,
             )
         self.assertTrue(report['passed'])
         self.assertEqual(report['verified_pages'], pages[:3])
@@ -814,8 +815,9 @@ class ArchivedLiveInputTests(unittest.TestCase):
             process.archived_live_bank_inputs() as inputs,
         ):
             directory = inputs['bank_directory']
-            for label, (_, protocol, _) in process.SPECS.items():
+            for label in process.DEFAULT_LABELS:
                 with self.subTest(label=label):
+                    _, protocol, _ = process.SPECS[label]
                     fixture = process.FixedBankRPC(label, clmm_window='nearest-three', **inputs)
                     self.assertEqual(process.pool_config(fixture)['protocol'], protocol)
                     with self.assertRaisesRegex(VerificationError, 'live-sourcebank-reference-hash'):
@@ -828,7 +830,8 @@ class RecapturedProcessTests(RecapturedBankTests):
     def setUpClass(cls):
         super().setUpClass()
         cls.bank_directory = cls.catalog.parent / 'sourcebanks'
-        for folder, _, _ in process.SPECS.values():
+        for label in process.DEFAULT_LABELS:
+            folder, _, _ = process.SPECS[label]
             member = Path(folder) / 'sourcebank.json'
             destination = cls.bank_directory / member
             destination.parent.mkdir(parents=True)

@@ -605,7 +605,8 @@ class NativeArchiveWitnessTests(unittest.TestCase):
                 return self.owner_report(chain, checksum, slot, blockhash, segment)
 
             with patch.object(bank, 'read_retained_bank', side_effect=read):
-                captured = bank.capture_sealed_archive(parser, config, archives, root / 'parser.log', 5)
+                # Discovery includes starting and scheduling the real child process.
+                captured = bank.capture_sealed_archive(parser, config, archives, root / 'parser.log', 15)
             self.assertTrue((root / 'stopped').exists())
             self.assertEqual((captured.slot, captured.segment.name, captured.report['commit_id']),
                              (110, 'a-new', 'a-new'))

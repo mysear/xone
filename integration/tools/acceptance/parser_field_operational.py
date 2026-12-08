@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Replay approved same-release Parser and Router field takeover cases."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+from parser_build_manifest import read_build_manifest
+from parser_field_evidence import digest, fields, matches, require, uint
+from parser_field_fault import NS_PER_MS, sampler_origin
+from parser_field_release import verify_release
+from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
+from parser_field_slo import launch_targets
+from parser_field_takeover import elapsed, read_policies
+
+
+SCOPE = 'FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN'
+APPROVAL_FIELDS = {'version', 'scope', 'manifest_sha256', 'targets_sha256', 'window', 'cases'}
+CASE_FIELDS = {'chain_key', 'event_id', 'mode', 'max_handoff_ms', 'max_router_recovery_ms', 'pins'}
+BASE_PINS = {'policy', 'capture', 'approval'}
+CONTINUATION_PINS = {'writer_checkpoints', 'writer_journal_interval', 'router_consumption'}
+CASE_INPUTS = {'old_policy', 'new_policy', 'runtime_receipts'}
+FAULT_MODES = {
+    'process_fault': ('FIELD_LINUX_PROCESS_SUSPEND', 'fault_execution_verified'),
+    'ec2_node_fault': ('FIELD_EC2_NODE_STOP_START', 'node_fault_execution_verified'),
+    'ebs_volume_fault': ('FIELD_EBS_VOLUME_DETACH_ATTACH', 'volume_fault_execution_verified'),
+}
+MAX_CASES = 32
+MAX_CASE_LIMIT_MS = 3_600_000
+MAX_RECEIPTS = 64
+MAX_INPUTS_BYTES = 512 << 10
+
+
+def identifier(value):
+    return matches(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', value)
+
+
+def validate_approval(approval, targets, manifest_sha256, targets_sha256):
+    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1) and approval['scope'] == SCOPE,
+            'FIELD_OPERATIONAL_APPROVAL')
+    require(digest(manifest_sha256) and approval['manifest_sha256'] == manifest_sha256
+            and digest(targets_sha256) and approval['targets_sha256'] == targets_sha256,
+            'FIELD_OPERATIONAL_RELEASE_AND_TARGETS')
+    window = approval['window']
+    require(fields(window, {'start_unix_ms', 'end_unix_ms'}) and uint(window['start_unix_ms'], 1)
+            and uint(window['end_unix_ms'], window['start_unix_ms'] + 1), 'FIELD_OPERATIONAL_WINDOW')
+    cases = approval['cases']
+    require(isinstance(cases, dict) and 1 <= len(cases) <= MAX_CASES, 'FIELD_OPERATIONAL_APPROVED_CASES')
+    events = set()
+    captures = set()
+    for name, case in cases.items():
+        require(identifier(name) and fields(case, CASE_FIELDS) and identifier(case['event_id'])
+                and isinstance(case['mode'], str) and case['mode'] in FAULT_MODES
+                and isinstance(case['chain_key'], str) and case['chain_key'] in targets
+                and uint(case['max_handoff_ms'], 1, MAX_CASE_LIMIT_MS)
+                and uint(case['max_router_recovery_ms'], 1, MAX_CASE_LIMIT_MS), 'FIELD_OPERATIONAL_CASE_POLICY')
+        pins = BASE_PINS | CONTINUATION_PINS | {case['mode']}
+        if case['mode'] != 'process_fault':
+            pins |= {'placement'}
+        require(fields(case['pins'], pins) and all(digest(pin) for pin in case['pins'].values()),
+                'FIELD_OPERATIONAL_CASE_PINS')
+        require(case['event_id'] not in events and case['pins']['capture'] not in captures,
+                'FIELD_OPERATIONAL_DUPLICATE_CASE')
+        events.add(case['event_id'])
+        captures.add(case['pins']['capture'])
+
+
+def local_file(value):
+    return isinstance(value, str) and 0 < len(value) <= 4096 and '\x00' not in value
+
+
+def release_args(case, paths, base, manifest_path, manifest_sha256):
+    pins = case['pins']
+    require(fields(paths, pins.keys() | CASE_INPUTS)
+            and all(local_file(paths[key]) for key in paths if key != 'runtime_receipts'),
+            'FIELD_OPERATIONAL_CASE_INPUTS')
+    receipts = paths['runtime_receipts']
+    require(isinstance(receipts, list) and 1 <= len(receipts) <= MAX_RECEIPTS
+            and all(isinstance(receipt, list) and len(receipt) == 2 and local_file(receipt[0]) and digest(receipt[1])
+                    for receipt in receipts), 'FIELD_OPERATIONAL_RUNTIME_RECEIPTS')
+    args = SimpleNamespace(mode='takeover', manifest=manifest_path, manifest_sha256=manifest_sha256,
+                           old_policy=base / paths['old_policy'], new_policy=base / paths['new_policy'],
+                           runtime_receipt=[(base / path, pin) for path, pin in receipts])
+    for key in BASE_PINS:
+        setattr(args, key, base / paths[key])
+        setattr(args, key + '_sha256', pins[key])
+    supplemental = {key: (base / paths[key], pins[key]) for key in pins.keys() - BASE_PINS}
+    return args, supplemental
+
+
+def capture_window(capture, sides, window):
+    lower, upper = sampler_origin(capture, sides)
+    first = min(elapsed(capture[role]['opening'])[0] for role in ('old', 'new'))
+    last = max(elapsed(capture[role]['closing'])[1] for role in ('old', 'new'))
+    started = (lower + first * NS_PER_MS) // NS_PER_MS
+    finished = (upper + (last + 1) * NS_PER_MS) // NS_PER_MS
+    require(window['start_unix_ms'] <= started <= finished <= window['end_unix_ms'],
+            'FIELD_OPERATIONAL_CAPTURE_OUTSIDE_APPROVED_WINDOW')
+    return dict(start_unix_ms=started, end_unix_ms=finished)
+
+
+def resolution(report, case, counters):
+    observed = report['serving_observation_verdict']
+    if sum(counters.values()) > 0 or observed == 'FAIL':
+        return 'FAIL', 'FIELD_OPERATIONAL_UNSAFE_SERVING'
+    if observed != 'PASS' or report['old_read_rejection_verified'] is not True:
+        return 'INCONCLUSIVE', 'FIELD_OPERATIONAL_HANDOFF_NOT_PROVEN'
+    handoff = report['serving_handoff_upper_ms']
+    if not uint(handoff, 1, case['max_handoff_ms']):
+        return 'INCONCLUSIVE', 'FIELD_OPERATIONAL_HANDOFF_BOUND'
+    return 'PASS', None
+
+
+def verify_case(case, paths, base, target, window, manifest_path, manifest_sha256):
+    args, supplemental = release_args(case, paths, base, manifest_path, manifest_sha256)
+    policy, sides = read_policies(args)
+    require(policy['scope'] == 'FIELD' and policy['version'] == 2 and policy['event_id'] == case['event_id']
+            and all(side['chain_key'] == case['chain_key'] and side['genesis_hash'] == target['genesis_hash']
+                    for side in sides.values()), 'FIELD_OPERATIONAL_CASE_IDENTITY')
+    # First establish the sampled behavior and bind it to the release. A failed
+    # serving observation cannot qualify a native fault or Kafka/Router proof.
+    bound = verify_release(args)
+    report = bound['observation']
+    require(bound['field_release_verified'] is True and bound['manifest_sha256'] == manifest_sha256
+            and bound['capture_sha256'] == args.capture_sha256 and bound['approval_sha256'] == args.approval_sha256
+            and report['scope'] == 'FIELD' and report['chain_key'] == case['chain_key']
+            and report['event_id'] == case['event_id'], 'FIELD_OPERATIONAL_RELEASE_OBSERVATION')
+    capture = pinned_json(args.capture, args.capture_sha256, 2 * MAX_CAPTURE_BYTES)
+    counters = {role: report['observations'][role]['counts']['FALSE_READY'] for role in ('old', 'new')}
+    verdict, reason = resolution(report, case, counters)
+    result = dict(chain_key=case['chain_key'], event_id=case['event_id'], mode=case['mode'], verdict=verdict,
+                  reason=reason, capture_sha256=args.capture_sha256, observation_window=capture_window(capture, sides, window),
+                  sampled_false_ready=counters, handoff_upper_ms=report['serving_handoff_upper_ms'],
+                  max_handoff_ms=case['max_handoff_ms'], max_router_recovery_ms=case['max_router_recovery_ms'])
+    event = capture['event']
+    if verdict != 'PASS':
+        return result, event['nonce'], set()
+    release = verify_release(SimpleNamespace(**vars(args), **supplemental))
+    mode = case['mode']
+    expected_scope, verified = FAULT_MODES[mode]
+    fault = release.get(mode)
+    require(isinstance(fault, dict) and fault.get('scope') == expected_scope and fault.get(verified) is True
+            and fault.get('approval_sha256') == case['pins'][mode], 'FIELD_OPERATIONAL_NATIVE_FAULT_UNVERIFIED')
+    writer = release['writer_checkpoints']
+    interval = release['writer_journal_interval']
+    router = release['router_consumption']
+    require(writer['version'] == interval['version'] == 2 and writer['writer_checkpoint_evidence_verified'] is True
+            and interval['writer_journal_verified'] is True and uint(interval['post_return_units'], 1)
+            and router['router_consumption_verified'] is True, 'FIELD_OPERATIONAL_CONTINUATION_UNVERIFIED')
+    recovery = router['recovery_upper_ms']
+    require(uint(recovery, 1, MAX_CASE_LIMIT_MS), 'FIELD_OPERATIONAL_ROUTER_RECOVERY')
+    if router['router_native_topic_identity_verified'] is not True:
+        result.update(verdict='INCONCLUSIVE', reason='FIELD_OPERATIONAL_ROUTER_TOPIC_ID_UNPROVEN')
+    elif recovery > case['max_router_recovery_ms']:
+        result.update(verdict='INCONCLUSIVE', reason='FIELD_OPERATIONAL_ROUTER_BOUND')
+    result.update(native_fault_scope=expected_scope, fault_approval_sha256=fault['approval_sha256'],
+                  writer_post_return_units=interval['post_return_units'], router_recovery_upper_ms=recovery,
+                  router_native_topic_identity_verified=router['router_native_topic_identity_verified'])
+    native_events = {action['event_id'] for action in fault.get('actions', {}).values()
+                     if isinstance(action, dict) and identifier(action.get('event_id'))}
+    return result, event['nonce'], native_events
+
+
+def verify_operational_campaign(approval_path, approval_sha256, inputs_path, manifest_path, *,
+                                expected_manifest_sha256, expected_targets_sha256):
+    from launch_parser_windows import read_object
+
+    approval_path, inputs_path, manifest_path = map(Path, (approval_path, inputs_path, manifest_path))
+    targets, targets_sha256 = launch_targets()
+    require(targets_sha256 == expected_targets_sha256, 'FIELD_OPERATIONAL_LAUNCH_TARGETS')
+    approval = pinned_json(approval_path, approval_sha256, MAX_POLICY_BYTES)
+    validate_approval(approval, targets, expected_manifest_sha256, targets_sha256)
+    read_build_manifest(manifest_path, expected_manifest_sha256)
+    inputs, _ = read_object(inputs_path, MAX_INPUTS_BYTES)
+    approved_cases = approval['cases']
+    require(inputs.keys() <= approved_cases.keys(), 'FIELD_OPERATIONAL_UNAPPROVED_CASE')
+    cases = {}
+    nonces = set()
+    native_events = set()
+    for name, case in sorted(approved_cases.items()):
+        if name not in inputs:
+            cases[name] = dict(chain_key=case['chain_key'], event_id=case['event_id'], mode=case['mode'],
+                               verdict='INCONCLUSIVE', reason='FIELD_OPERATIONAL_CASE_MISSING')
+            continue
+        result, nonce, events = verify_case(case, inputs[name], inputs_path.parent, targets[case['chain_key']],
+                                            approval['window'], manifest_path, expected_manifest_sha256)
+        require((nonce is None or nonce not in nonces) and native_events.isdisjoint(events),
+                'FIELD_OPERATIONAL_REUSED_FAULT_EVENT')
+        if nonce is not None:
+            nonces.add(nonce)
+        native_events.update(events)
+        cases[name] = result
+    verdicts = {row['verdict'] for row in cases.values()}
+    verdict = 'FAIL' if 'FAIL' in verdicts else 'PASS' if verdicts == {'PASS'} else 'INCONCLUSIVE'
+    return dict(version=1, scope=SCOPE, verdict=verdict, approval_sha256=approval_sha256,
+                manifest_sha256=expected_manifest_sha256, targets_sha256=targets_sha256, approved_window=approval['window'],
+                missing_cases=sorted(approved_cases.keys() - inputs.keys()), cases=cases)

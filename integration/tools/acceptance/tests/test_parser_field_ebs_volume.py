@@ -175,11 +175,12 @@ class ParserFieldEBSVolumeTests(unittest.TestCase):
             fixture.shift(early, -3_000)
             samples.insert(1, early)
             fixture.sides[role]['sample_count'] += 1
-        fixture.replay_capture()
+        fixture.replay_capture(expected_verdict='INCONCLUSIVE')
         early = fixture.report['observations']['new']['samples'][1]
         self.assertEqual(early['result'], 'QUALIFIED')
         self.assertLess(early['started_ms'], fixture.capture['event']['acknowledged_ms'])
-        with self.assertRaisesRegex(ValueError, '^FIELD_EBS_VOLUME_EARLY_NEW_OWNER$'):
+        self.assertEqual(fixture.report['reason'], 'NEW_OWNER_PRECEDES_FAULT_ACKNOWLEDGMENT')
+        with self.assertRaisesRegex(ValueError, '^FIELD_EBS_VOLUME_REQUIRES_BOUND_TAKEOVER$'):
             self.verify(self.pin())
 
     def test_allows_not_ready_response_from_surviving_old_process_while_detached(self):

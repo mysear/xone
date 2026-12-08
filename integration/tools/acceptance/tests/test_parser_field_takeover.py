@@ -50,6 +50,20 @@ class ParserFieldTakeoverTests(unittest.TestCase):
         verdict, reason, _ = self.measure()
         self.assertEqual((verdict, reason), ('FAIL', 'OLD_OWNER_STILL_READY'))
 
+    def test_new_owner_serving_before_fault_acknowledgment_cannot_qualify_the_handoff(self):
+        self.new['samples'][1] = observed(90, 'QUALIFIED', writer=6, seq=5, height=102)
+        self.assertEqual(self.measure()[:2], ('INCONCLUSIVE', 'NEW_OWNER_PRECEDES_FAULT_ACKNOWLEDGMENT'))
+        self.old['samples'][2] = observed(330, 'QUALIFIED', writer=4, seq=3, height=100)
+        self.assertEqual(self.measure()[:2], ('FAIL', 'OLD_OWNER_STILL_READY'))
+
+    def test_early_ready_with_an_unavailable_witness_cannot_qualify_the_handoff(self):
+        early = observed(80, 'INCONCLUSIVE')
+        self.new['samples'].insert(1, early)
+        for field in ('ready', 'ready_after'):
+            with self.subTest(field=field):
+                self.new['samples'][1] = dict(early, **{field: True})
+                self.assertEqual(self.measure()[:2], ('INCONCLUSIVE', 'NEW_OWNER_PRECEDES_FAULT_ACKNOWLEDGMENT'))
+
     def test_late_final_new_confirmation_counts_toward_budget(self):
         verdict, reason, report = self.measure(430)
         self.assertEqual((verdict, reason), ('INCONCLUSIVE', 'SAMPLING_UPPER_BOUND_EXCEEDS_BUDGET'))

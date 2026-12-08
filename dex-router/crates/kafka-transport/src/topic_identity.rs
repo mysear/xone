@@ -182,3 +182,22 @@ fn topic_id_requires_nonzero_lowercase_kafka_uuid() {
         assert!(validate(invalid).is_err());
     }
 }
+
+#[test]
+#[ignore = "requires an isolated Kafka broker and an independently observed topic UUID"]
+fn native_topic_id_matches_broker() {
+    use rdkafka::producer::{BaseProducer, Producer};
+
+    let broker = std::env::var("XONE_AUTHORITY_TEST_BROKER").unwrap();
+    let topic = std::env::var("XONE_AUTHORITY_TEST_TOPIC").unwrap();
+    let expected = std::env::var("XONE_AUTHORITY_TEST_TOPIC_ID").unwrap();
+    let client: BaseProducer = crate::BrokerConnection::plaintext(&[broker])
+        .client_config()
+        .set("allow.auto.create.topics", "false")
+        .create()
+        .unwrap();
+    assert_eq!(
+        describe(client.client(), &topic, Duration::from_secs(5)).unwrap(),
+        expected,
+    );
+}

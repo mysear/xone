@@ -131,11 +131,17 @@ def transition(report, old, new, event, old_return, budget, *, followup=False):
     acknowledged = event['acknowledged_ms']
     if acknowledged is None:
         return 'INCONCLUSIVE', 'FAULT_RECEIPT_MISSING'
-    first = next((index for index, row in enumerate(new['samples'])
-                  if index and row['started_ms'] >= acknowledged and row['result'] == 'QUALIFIED'), None)
+    first = next((index for index, row in enumerate(new['samples']) if row['result'] == 'QUALIFIED'), None)
     if first is None:
         return 'INCONCLUSIVE', 'NEW_OWNER_NOT_WITNESSED'
     candidate = new['samples'][first]
+    if any(row['ready'] is True for row in old['samples'][first + 1:]):
+        return 'FAIL', 'OLD_OWNER_STILL_READY'
+    if old_return['served_current'] and old_return['started_ms'] >= candidate['started_ms'] + candidate['sample_elapsed_ms']:
+        return 'FAIL', 'OLD_OWNER_STILL_SERVING'
+    if any(row['started_ms'] < acknowledged and (row['ready'] is True or row.get('ready_after') is True)
+           for row in new['samples']):
+        return 'INCONCLUSIVE', 'NEW_OWNER_PRECEDES_FAULT_ACKNOWLEDGMENT'
     fence = candidate['owner_fence']
     report['new_fence'] = fence
     prior_fences = [row[key] for row in old['samples'][:first + 1] for key in ('owner_fence', 'owner_fence_after')
@@ -151,12 +157,8 @@ def transition(report, old, new, event, old_return, budget, *, followup=False):
     finished = candidate['started_ms'] + candidate['sample_elapsed_ms']
     # Millisecond offsets are truncated; round the resulting upper bound outward.
     report['first_qualified_upper_ms'] = finished - event['armed_ms'] + 1
-    if any(row['ready'] is True for row in old['samples'][first + 1:]):
-        return 'FAIL', 'OLD_OWNER_STILL_READY'
     if first == len(new['samples']) - 1 or old_return['started_ms'] < finished:
         return 'INCONCLUSIVE', 'OLD_RETURN_PRECEDES_VERIFIED_TAKEOVER'
-    if old_return['served_current']:
-        return 'FAIL', 'OLD_OWNER_STILL_SERVING'
     if not old_return['read_rejection']:
         return 'INCONCLUSIVE', 'OLD_READ_REJECTION_UNPROVEN'
     report['old_read_rejection_verified'] = True

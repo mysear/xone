@@ -3,7 +3,8 @@
 Progress and remaining work are tracked in the repository DEVELOPMENT_PROGRESS.md.
 This is an implementation/interface description, not a separate progress ledger.
 
-The pinned Yellowstone commit uses Agave 4.3.0. Its bank-id block reconstruction
+The current self-hosted source pairs Agave v4.4.1 with Yellowstone
+v17.0.2+solana.4.4.1. Yellowstone bank-id block reconstruction
 uses transaction/entry/sysvar conditions; it does not independently attest a
 requested scope's final account bytes. The standard public Geyser interface has
 bank-aware account/status callbacks, but no complete frozen-Bank scope read.
@@ -48,16 +49,21 @@ the parser, RocksDB and Solana SDK, avoiding Agave's native `links=rocksdb` conf
 
 ## Native install
 
-Use the exact public source tag `v4.3.0` from `anza-xyz/agave`. Source URLs and
-SHA-256s are recorded in `agave-4.3.0/source-pin.json`. The checker refuses other
-inputs and materializes the local crate's absolute path into Cargo dependencies.
+Use clean Git checkouts of the Agave and Yellowstone commits in
+`agave-4.4.1/source-pin.json`. The installer verifies both commits, hashes their
+build and wire inputs, and writes the local crate's absolute path into the patch.
+The Agave Cargo lock delta adds the observer and its existing locked dependencies.
 
 ```sh
-python3 agave-4.3.0/apply.py --agave-root /path/to/agave
-python3 agave-4.3.0/apply.py --agave-root /path/to/agave --apply
-# Build the patched Agave validator normally using its supported toolchain.
+python3 agave-4.4.1/apply.py --agave-root /path/to/agave --yellowstone-root /path/to/yellowstone
+python3 agave-4.4.1/apply.py --agave-root /path/to/agave --yellowstone-root /path/to/yellowstone --apply
 export XONE_BANK_SOURCE_CONFIG=/path/to/native-source.json
 ```
+
+Use Rust 1.98.1 for both builds and keep the plugin and validator on this pair.
+Their Geyser implementation uses the same published `agave-geyser-plugin-interface`
+5.0.0. For historical v4.3.0 replays use the separate `agave-4.3.0/` pins and
+installer. The two Yellowstone proto files are byte-identical across these pins.
 
 SourceConfig has `chain_key`, `genesis_hash`, `source_id`, `catalog_file`,
 `manifest_directory`, `max_bytes`, `max_updates`, `max_banks` (>=2), and
@@ -139,8 +145,10 @@ Offline archive replay accepts older manifests and verifies the evidence present
 for each version.
 
 Build `solana-test-validator` from the patched `agave-validator` package and the
-`yellowstone-grpc-geyser` library from the commit pinned in `agave-4.3.0/source-pin.json`.
-Use the pinned Rust 1.97.1 toolchain for both native builds. Start the ignored
+`yellowstone-grpc-geyser` library from the matching pinned Yellowstone commit.
+Build both with `cargo +1.98.1 build --locked`, selecting `-p agave-validator
+--bin solana-test-validator` and `-p yellowstone-grpc-geyser` in their respective
+checkouts. Start the ignored
 integration test from the repository root with absolute binary paths and the
 checkout's Rust toolchain. The subshell keeps the test
 build, ledger, manifests and logs in one temporary directory and removes it on exit.

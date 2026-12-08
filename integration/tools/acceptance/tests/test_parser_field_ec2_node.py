@@ -134,13 +134,14 @@ class ParserFieldEC2NodeTests(unittest.TestCase):
                         instance, previousState={'code': STATE_CODES[prior], 'name': prior},
                         currentState={'code': STATE_CODES[current], 'name': current})]}})
 
-    def replay_capture(self):
+    def replay_capture(self, *, expected_verdict='PASS'):
         policy = dict(version=1, scope='FIELD', event_id=EVENT,
                       old_policy_sha256=self.capture['old']['policy_sha256'],
                       new_policy_sha256=self.capture['new']['policy_sha256'], max_takeover_ms=60_000)
         self.report = report_takeover(policy, self.sides, self.capture, self.capture['policy_sha256'])
-        self.assertEqual(self.report['serving_observation_verdict'], 'PASS')
-        self.assertIs(self.report['old_read_rejection_verified'], True)
+        self.assertEqual(self.report['serving_observation_verdict'], expected_verdict)
+        if expected_verdict == 'PASS':
+            self.assertIs(self.report['old_read_rejection_verified'], True)
         self.report['field_release_verified'] = True
         self.capture_pin = artifact(self.directory / 'capture.json', self.capture)
 
