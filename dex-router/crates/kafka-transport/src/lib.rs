@@ -4,6 +4,7 @@ pub use connection::BrokerConnection;
 use prost::Message as ProstMessage;
 use rdkafka::{
     consumer::{BaseConsumer, Consumer},
+    error::{KafkaError, RDKafkaErrorCode},
     producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, ProducerContext},
     util::Timeout,
     Message, Offset, TopicPartitionList,
@@ -532,8 +533,11 @@ impl Reader {
         };
         let message = match message {
             Ok(m) => m,
-            Err(rdkafka::error::KafkaError::PartitionEOF(_)) => return Ok(None),
-            Err(_) => return Err(err("KAFKA_CONSUME")),
+            Err(KafkaError::PartitionEOF(_)) => return Ok(None),
+            // librdkafka reconnects after this event. The caller still checks
+            // broker lag or waits for the startup watermark within its budget.
+            Err(error) if reconnecting(&error) => return Ok(None),
+            Err(error) => return Err(consumer_error("KAFKA_CONSUME", &error)),
         };
         if message.partition() != 0 || message.topic() != self.topic {
             return Err(err("KAFKA_PARTITION_IDENTITY"));
@@ -599,6 +603,22 @@ impl Reader {
 enum TailPolicy {
     Owner,
     Consumer,
+}
+
+fn reconnecting(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::MessageConsumption(
+            RDKafkaErrorCode::BrokerTransportFailure | RDKafkaErrorCode::AllBrokersDown
+        )
+    )
+}
+
+fn consumer_error(code: &str, error: &KafkaError) -> xone_domain::Error {
+    match error.rdkafka_error_code() {
+        Some(reason) => err(&format!("{code}:{reason:?}")),
+        None => err(code),
+    }
 }
 
 pub fn tail(
@@ -765,8 +785,12 @@ fn read_tail(
     policy: TailPolicy,
     mut observe: impl FnMut(&Unit, &Cursor) -> Result<()>,
 ) -> Result<(Option<Unit>, Cursor)> {
+    let group = match policy {
+        TailPolicy::Owner => "xone-owner-bootstrap-tail",
+        TailPolicy::Consumer => "quote.peer-checkpoint",
+    };
     let consumer: BaseConsumer = connection.client_config()
-        .set("group.id", "xone-owner-bootstrap-tail")
+        .set("group.id", group)
         .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "false")
         .set("enable.partition.eof", "true")
@@ -805,7 +829,7 @@ fn read_tail(
         }
         match consumer.poll(Duration::from_millis(100)) {
             None => {}
-            Some(Err(rdkafka::error::KafkaError::PartitionEOF(_))) => {
+            Some(Err(KafkaError::PartitionEOF(_))) => {
                 let position = consumer.position().map_err(|_| err("KAFKA_POSITION"))?;
                 if position
                     .find_partition(topic, 0)
@@ -814,7 +838,8 @@ fn read_tail(
                     break;
                 }
             }
-            Some(Err(_)) => return Err(err("KAFKA_TAIL_FETCH")),
+            Some(Err(error)) if reconnecting(&error) => {}
+            Some(Err(error)) => return Err(consumer_error("KAFKA_TAIL_FETCH", &error)),
             Some(Ok(m)) => {
                 if m.partition() != 0 || m.topic() != topic {
                     return Err(err("KAFKA_PARTITION_IDENTITY"));

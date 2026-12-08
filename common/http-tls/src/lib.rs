@@ -9,7 +9,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type TlsConnection = (TlsStream<TcpStream>, SocketAddr);
 
-pub(super) struct TlsListener {
+pub struct TlsListener {
     tcp: TcpListener,
     acceptor: TlsAcceptor,
     // The listener owns the pending sockets. Axum drops the listener on
@@ -18,7 +18,7 @@ pub(super) struct TlsListener {
 }
 
 impl TlsListener {
-    pub(super) fn new(tcp: TcpListener, config: ServerConfig) -> Self {
+    pub fn new(tcp: TcpListener, config: ServerConfig) -> Self {
         Self {
             tcp,
             acceptor: TlsAcceptor::from(Arc::new(config)),

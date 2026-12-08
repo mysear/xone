@@ -333,7 +333,7 @@ async fn cold_router_recovers_from_authenticated_peer_and_kafka_with_owner_offli
         json!({"reference": committed.snapshot.reference, "cursor": committed.cursor});
     candidate["reference"]["block"]["timestamp_ms"] = json!(now_ms().saturating_sub(120_000));
     *invalid_candidate.write().unwrap() = candidate;
-    assert_unready(&Api::new(invalid_cfg).unwrap()).await;
+    assert_unready(&Api::new(invalid_cfg.clone()).unwrap()).await;
     let mut candidate =
         json!({"reference": committed.snapshot.reference, "cursor": committed.cursor});
     candidate["reference"]["block"]["hash"] = json!(format!("0x{}", "ab".repeat(32)));
@@ -393,6 +393,17 @@ async fn cold_router_recovers_from_authenticated_peer_and_kafka_with_owner_offli
     assert_eq!(quote["snapshotRef"], json!(committed.snapshot.reference));
 
     let next = append_block(&mut producer, &committed);
+    *invalid_candidate.write().unwrap() =
+        json!({"reference": committed.snapshot.reference, "cursor": next.cursor});
+    assert_unready(&Api::new(invalid_cfg.clone()).unwrap()).await;
+    *invalid_candidate.write().unwrap() =
+        json!({"reference": next.snapshot.reference, "cursor": next.cursor});
+    let exact_peer = Api::new(invalid_cfg).unwrap();
+    exact_peer.sync_sources().await;
+    assert_eq!(
+        exact_peer.replica.view(CHAIN).unwrap().reference,
+        next.snapshot.reference
+    );
     tokio::time::timeout(TIMEOUT, async {
         while cold.replica.view(CHAIN).unwrap().reference != next.snapshot.reference {
             cold.sync_sources().await;

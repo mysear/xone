@@ -312,6 +312,7 @@ pub struct Api {
     applied_cursors: AppliedCursors,
     pub config: Arc<ConfigSnapshot>,
     owner_tls_client: Option<reqwest::Client>,
+    checkpoint_peer_tls_client: Option<reqwest::Client>,
     owner_state_control: BTreeMap<String, tonic::transport::Endpoint>,
     pub replica: Arc<Replica>,
     pub logger: Logger,
@@ -351,8 +352,8 @@ impl Api {
         config.config.validate("dex-router")?;
         let owner_state_control = state_control::owner_endpoints(&config)?;
         let journal = &config.config.journal;
-        let owner_tls_client = match &journal.source_tls {
-            Some(tls) => Some(
+        let mtls_client = |tls: Option<&xone_config::TlsFiles>| {
+            tls.map(|tls| {
                 reqwest::Client::builder()
                     .no_proxy()
                     .https_only(true)
@@ -360,10 +361,12 @@ impl Api {
                     .timeout(Duration::from_millis(journal.request_timeout_ms))
                     .use_preconfigured_tls(tls.client_config(&config.root)?)
                     .build()
-                    .map_err(|_| err("STATE_CLIENT_CONFIG"))?,
-            ),
-            None => None,
+                    .map_err(|_| err("STATE_CLIENT_CONFIG"))
+            })
+            .transpose()
         };
+        let owner_tls_client = mtls_client(journal.source_tls.as_ref())?;
+        let checkpoint_peer_tls_client = mtls_client(journal.checkpoint_peer_tls.as_ref())?;
         let local_simulation = local_simulation::LocalSimulation::load(&config)?;
         let solana_sbf = if config.config.api.solana_runtime_manifest.is_empty() {
             None
@@ -427,6 +430,7 @@ impl Api {
             applied_cursors: Arc::new(Mutex::new(BTreeMap::new())),
             config: Arc::new(config),
             owner_tls_client,
+            checkpoint_peer_tls_client,
             owner_state_control,
             replica: Arc::new(Replica::new(owners)),
             logger,
@@ -579,7 +583,7 @@ impl Api {
             .max_age(Duration::from_secs(600))
     }
     pub fn handler(&self) -> Router {
-        Router::new()
+        let routes = Router::new()
             .route("/health/live", get(|| async { Json(json!({"live":true})) }))
             .route("/health/startup", get(ready))
             .route("/health/ready", get(ready))
@@ -628,10 +632,6 @@ impl Api {
             )
             .route("/internal/quotes/{id}/evidence", get(evidence))
             .route("/internal/chains/{chain}/status", get(chain_status))
-            .route(
-                "/internal/chains/{chain}/peer-checkpoint",
-                get(peer_checkpoint::checkpoint),
-            )
             .route("/internal/config", get(config))
             .route(
                 "/internal/native-valuation/reload",
@@ -640,7 +640,16 @@ impl Api {
             .route(
                 "/internal/native-valuation/publication",
                 post(native_publication),
+            );
+        let routes = if peer_checkpoint::serve_on_public_api(self) {
+            routes.route(
+                peer_checkpoint::PATH,
+                get(peer_checkpoint::development_checkpoint),
             )
+        } else {
+            routes
+        };
+        routes
             .layer(DefaultBodyLimit::max(self.config.config.api.max_body_bytes))
             .layer(self.cors_layer())
             .with_state(self.clone())
@@ -1710,7 +1719,13 @@ impl Api {
                 {
                     return Err(err("STATE_PEER_SCOPE"));
                 }
-                (None, journal.source_auth_tokens.get(base))
+                match &self.checkpoint_peer_tls_client {
+                    Some(client) => (
+                        Some(client),
+                        journal.checkpoint_peer_auth_tokens.get(base),
+                    ),
+                    None => (None, journal.source_auth_tokens.get(base)),
+                }
             }
             StateEndpoint::Owner(_) => {
                 let token = journal
@@ -3449,6 +3464,20 @@ pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     signal: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    // Bind both listeners before starting recovery or cache maintenance.
+    let peer = match &api.config.config.api.checkpoint_peer {
+        Some(peer) => {
+            let config = peer.tls.server_config(&api.config.root)?;
+            let tcp = tokio::net::TcpListener::bind(&peer.listen)
+                .await
+                .map_err(|_| err("CHECKPOINT_PEER_LISTENER_FAILED"))?;
+            Some((
+                xone_http_tls::TlsListener::new(tcp, config),
+                peer_checkpoint::private_handler(api.clone(), &peer.auth_token),
+            ))
+        }
+        None => None,
+    };
     let mut tasks = cache_gc::BackgroundTasks(Vec::new());
     let poll_interval = Duration::from_millis(api.config.config.journal.poll_interval_ms);
     for chain in &api.config.config.chains {
@@ -3467,12 +3496,67 @@ pub(crate) async fn serve(
     tasks.0.push(tokio::spawn(async move {
         maintenance.maintain_cached_views().await
     }));
-    let result = axum::serve(listener, api.handler())
-        .with_graceful_shutdown(signal)
-        .await;
+    let result = if let Some((private_listener, private_routes)) = peer {
+        serve_with_checkpoint_peer(
+            listener,
+            api.handler(),
+            private_listener,
+            private_routes,
+            signal,
+        )
+        .await
+    } else {
+        axum::serve(listener, api.handler())
+            .with_graceful_shutdown(signal)
+            .await
+            .map_err(|_| err("HTTP_SERVER_FAILED"))
+    };
     tasks.stop().await;
     api.logger.flush();
-    result.map_err(|_| err("HTTP_SERVER_FAILED"))
+    result
+}
+
+async fn serve_with_checkpoint_peer(
+    public_listener: tokio::net::TcpListener,
+    public_routes: Router,
+    private_listener: xone_http_tls::TlsListener,
+    private_routes: Router,
+    signal: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let (stop, public_stop) = tokio::sync::watch::channel(false);
+    let private_stop = stop.subscribe();
+    let public = async {
+        axum::serve(public_listener, public_routes)
+            .with_graceful_shutdown(wait_for_listener_stop(public_stop))
+            .await
+            .map_err(|_| err("HTTP_SERVER_FAILED"))
+    };
+    let private = async {
+        axum::serve(private_listener, private_routes)
+            .with_graceful_shutdown(wait_for_listener_stop(private_stop))
+            .await
+            .map_err(|_| err("CHECKPOINT_PEER_SERVER_FAILED"))
+    };
+    tokio::pin!(public, private, signal);
+    tokio::select! {
+        _ = &mut signal => {
+            stop.send_replace(true);
+            let (public_result, private_result) = tokio::join!(&mut public, &mut private);
+            public_result.and(private_result)
+        }
+        result = &mut public => {
+            stop.send_replace(true);
+            result.and(private.await)
+        }
+        result = &mut private => {
+            stop.send_replace(true);
+            result.and(public.await)
+        }
+    }
+}
+
+async fn wait_for_listener_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
 }
 async fn shutdown() {
     #[cfg(unix)]

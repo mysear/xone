@@ -20,8 +20,14 @@ from parser_field_sampler import atomic_json
 from r01_public_catalog_solana_process import archived_live_bank_inputs, free_port, make_configs, read_http
 from r01_public_catalog_solana_rebuild import VerificationError, require
 from r04_solana_head_first_recovery import RecoveryBankRPC, await_http, running
+from r04_verified_recovery_process import stop
 from reorg_smoke import Chain, GENESIS, POOL, TOKEN0, TOKEN1
 from tls_authority_fixture import TLSAuthorityFixture, private_file
+
+
+CLIENT_CERT_REJECTIONS = {
+    'TLSV13_ALERT_CERTIFICATE_REQUIRED', 'SSLV3_ALERT_BAD_CERTIFICATE', 'SSLV3_ALERT_HANDSHAKE_FAILURE',
+}
 
 
 def endpoint(stack, server):
@@ -48,6 +54,15 @@ def check_config(binary, directory, config, expected):
     else:
         require(process.returncode != 0 and expected in process.stdout,
                 f'{directory.name}:invalid-security-profile-accepted')
+    return process.stdout
+
+
+def checked_public_hash(result):
+    report = json.loads(result)
+    digest = report.get('public_hash', '')
+    require(report.get('valid') is True and isinstance(digest, str) and len(digest) == 64
+            and all(char in '0123456789abcdef' for char in digest), 'router-peer-config-public-hash-missing')
+    return digest
 
 
 def origin(config):
@@ -111,9 +126,8 @@ def verify_owner_http(config, chain, context, ca_only, expected):
     token = config['api']['auth_token']
     landing = endpoint + '/status'
     no_cert = verified_http(landing, token, ca_only)
-    require(no_cert['http_status'] is None and no_cert['tls_reason'] in {
-        'TLSV13_ALERT_CERTIFICATE_REQUIRED', 'SSLV3_ALERT_BAD_CERTIFICATE', 'SSLV3_ALERT_HANDSHAKE_FAILURE',
-    }, f'{chain}:missing-client-cert-not-rejected-during-TLS:{no_cert["http_status"]}:{no_cert.get("tls_reason")}')
+    require(no_cert['http_status'] is None and no_cert['tls_reason'] in CLIENT_CERT_REJECTIONS,
+            f'{chain}:missing-client-cert-not-rejected-during-TLS:{no_cert["http_status"]}:{no_cert.get("tls_reason")}')
     wrong_host = verified_http(landing.replace('://localhost:', '://127.0.0.1:'), token, context)
     require(wrong_host['http_status'] is None and wrong_host['certificate_verify_code'] in (62, 64),
             f'{chain}:wrong-owner-hostname-not-rejected')
@@ -131,7 +145,7 @@ def verify_owner_http(config, chain, context, ca_only, expected):
                 bootstrap_http_status=bootstrap['http_status'], bootstrap_sha256=bootstrap['body_sha256'])
 
 
-def owner_bootstrap_sources(path, chains, recovery_source):
+def recovery_sources(path, chains, recovery_source):
     expected = set(chains)
     sources = {}
     deadline = time.monotonic() + 4
@@ -151,7 +165,120 @@ def owner_bootstrap_sources(path, chains, recovery_source):
                     sources[fields['chain_key']] = fields['source']
                     if sources.keys() == expected:
                         return sources
-    require(False, 'router-did-not-recover-both-chains-from-owner-bootstrap')
+    require(False, f'router-did-not-recover-both-chains-via:{recovery_source}')
+
+
+def recovery_failure_codes(path, event):
+    with path.open('rb') as stream:
+        stream.seek(max(0, path.stat().st_size - 65_536))
+        failures = set()
+        for line in stream.read().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get('event') == event:
+                fields = row['fields']
+                failures.add((fields.get('chain_key', ''), fields.get('error_code', '')))
+    return sorted(failures)
+
+
+def peer_checkpoint_route(base, chain):
+    return f'{base}/internal/chains/{chain}/peer-checkpoint'
+
+
+def verify_peer_http(config, peer_url, client, ca_only, chain, expected, owner_tokens):
+    token = config['api']['checkpoint_peer']['auth_token']
+    route = peer_checkpoint_route(peer_url, chain)
+    no_cert = verified_http(route, token, ca_only)
+    require(no_cert['http_status'] is None and no_cert['tls_reason'] in CLIENT_CERT_REJECTIONS,
+            f'{chain}:peer-missing-cert-not-rejected:{no_cert.get("tls_reason")}')
+    wrong_host = verified_http(route.replace('://localhost:', '://127.0.0.1:'), token, client)
+    require(wrong_host['http_status'] is None and wrong_host['certificate_verify_code'] in (62, 64),
+            f'{chain}:peer-wrong-server-name-not-rejected')
+    public_token = config['api']['auth_token']
+    rejected = {}
+    for role, wrong_token in {'missing': None, 'public_router': public_token, **owner_tokens}.items():
+        result = verified_http(route, wrong_token, client)
+        require(result['http_status'] == 401 and result['body'].get('error') == 'UNAUTHORIZED',
+                f'{chain}:peer-{role}-bearer-was-not-rejected')
+        rejected[role] = result['http_status']
+    public_route = peer_checkpoint_route(origin(config), chain)
+    for role, wrong_token in (('public_router', public_token), ('peer', token)):
+        require(verified_http(public_route, wrong_token, None)['http_status'] == 404,
+                f'{chain}:peer-route-on-public-router:{role}')
+    accepted = verified_http(route, token, client)
+    require(accepted['http_status'] == 200 and accepted['body'].get('reference') == expected,
+            f'{chain}:peer-checkpoint-reference-mismatch')
+    cursor = accepted['body'].get('cursor', {})
+    require(cursor.get('topic') == config['journal']['kafka']['topics'][chain] and cursor.get('partition') == 0
+            and type(cursor.get('offset')) is int and cursor['offset'] > 0, f'{chain}:peer-checkpoint-cursor-invalid')
+    return dict(no_client_certificate_alert=no_cert['tls_reason'], wrong_hostname_verify_code=wrong_host['certificate_verify_code'],
+                rejected_bearer_http_status=rejected, public_endpoint_http_status=404, authorized_http_status=200,
+                cursor=cursor, reference=expected)
+
+
+def peer_listener_config_checks(binary, root, config, checked):
+    original_hash = checked_public_hash(checked)
+    rotated = copy.deepcopy(config)
+    rotated['api']['checkpoint_peer']['auth_token'] = secrets.token_urlsafe(32)
+    rotated_hash = checked_public_hash(check_config(binary, root / 'router-peer-listener-rotated-token', rotated, None))
+    require(original_hash == rotated_hash, 'router-peer-listener-token-rotation-changed-public-hash')
+    return dict(public_hash=original_hash, rotated_token_public_hash=rotated_hash)
+
+
+def peer_follower_config_checks(binary, root, config, peer_url):
+    original_hash = checked_public_hash(check_config(binary, root / 'router-peer-follower-valid', config, None))
+    missing_tls = copy.deepcopy(config)
+    journal = missing_tls['journal']
+    del journal['checkpoint_peer_tls']
+    journal['source_auth_tokens'][peer_url] = journal.pop('checkpoint_peer_auth_tokens')[peer_url]
+    check_config(binary, root / 'router-peer-follower-missing-tls', missing_tls, 'CHECKPOINT_PEER_CONFIG_INVALID')
+    rotated = copy.deepcopy(config)
+    rotated['journal']['checkpoint_peer_auth_tokens'][peer_url] = secrets.token_urlsafe(32)
+    rotated_hash = checked_public_hash(check_config(binary, root / 'router-peer-follower-rotated-token', rotated, None))
+    require(original_hash == rotated_hash, 'router-peer-outbound-token-rotation-changed-public-hash')
+    return dict(follower_public_hash=original_hash, outbound_token_rotation_public_hash=rotated_hash,
+                missing_peer_tls_config_error='CHECKPOINT_PEER_CONFIG_INVALID')
+
+
+def recover_from_peer(binary, root, stack, publisher, config, infra, chains, initial, owner_tokens):
+    peer = config['api']['checkpoint_peer']
+    peer_url = 'https://localhost:' + peer['listen'].rsplit(':', 1)[1]
+    profile = infra.peer_tls_fields('client')
+    client, ca_only = tls_context(profile), tls_context(profile, client_certificate=False)
+    wire = {chain: verify_peer_http(config, peer_url, client, ca_only, chain, initial[role], owner_tokens)
+            for role, chain in chains.items()}
+    follower = copy.deepcopy(config)
+    follower['state']['path'] = str(root / 'router-peer-follower-state')
+    follower['api'].update(listen=f'127.0.0.1:{free_port()}', auth_token=secrets.token_urlsafe(32))
+    follower['api'].pop('checkpoint_peer')
+    follower['control']['instance_id'] = 'router-peer-follower'
+    follower['logging']['level'] = 'debug'
+    journal = follower['journal']
+    for key in ('source_tls', 'state_control_sources', 'checkpoint_store'):
+        journal.pop(key, None)
+    journal.update(source_urls=[], source_auth_tokens={}, checkpoint_peer_urls=[peer_url], checkpoint_peer_tls=profile,
+                   checkpoint_peer_auth_tokens={peer_url: peer['auth_token']})
+    journal['kafka']['replica_id'] = 'router-peer-follower'
+    config_checks = peer_follower_config_checks(binary, root, follower, peer_url)
+    directory = root / 'router-peer-follower'
+    process = stack.enter_context(running(str(binary), directory, follower))
+    log = directory / 'process.log'
+    try:
+        for role, chain in chains.items():
+            status(process, follower, chain, f'{role}-peer-router-initial', lambda ref: ref == initial[role])
+    except VerificationError as error:
+        raise VerificationError(f'{error}:router-peer-recovery-codes:'
+                                f'{recovery_failure_codes(log, "peer_checkpoint_unavailable")}') from error
+    recovered = recovery_sources(log, chains.values(), 'PEER_CHECKPOINT_AND_KAFKA')
+    stop(publisher)
+    require(publisher.poll() is not None, 'peer-router-publisher-did-not-stop')
+    for chain in chains.values():
+        require(verified_http(peer_checkpoint_route(peer_url, chain), peer['auth_token'], client)['http_status'] is None,
+                f'{chain}:peer-publisher-reachable-after-stop')
+    return process, follower, dict(checkpoints=wire, cold_recovery=recovered, owner_source_count=0,
+                                   publisher_stopped_before_kafka_follow=True, **config_checks)
 
 
 def verify_state_control(binary, workdir, config, client, control_origin, expected):
@@ -178,7 +305,8 @@ def verify_state_control(binary, workdir, config, client, control_origin, expect
     return report
 
 
-def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False, state_control_probe=None):
+def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False, state_control_probe=None,
+             router_peer_mtls=False):
     evm = Chain()
     bank = RecoveryBankRPC('cpmm', **inputs)
     bank.advance(1)
@@ -204,6 +332,9 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False, sta
         client = infra.http_tls_fields('router')
         router['journal']['source_tls'] = client
         context, ca_only = tls_context(client), tls_context(client, client_certificate=False)
+    if router_peer_mtls:
+        router['api']['checkpoint_peer'] = dict(listen=f'127.0.0.1:{free_port()}', tls=infra.peer_tls_fields('server'),
+                                               auth_token=secrets.token_urlsafe(32))
     sources = {origin(rust): rust_token, origin(go): go_token}
     router['journal'].update(source_urls=list(sources), source_auth_tokens=sources)
     control_sources = {}
@@ -219,8 +350,11 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False, sta
     evm_chain = go['chains'][0]['key']
     solana_chain = rust['chains'][0]['key']
     profiles = {'go': go, 'rust': rust, 'router': router}
+    evidence = {}
     for role, config in profiles.items():
-        check_config(binaries[role], root / f'{role}-valid', config, None)
+        checked = check_config(binaries[role], root / f'{role}-valid', config, None)
+        if router_peer_mtls and role == 'router':
+            evidence['router_peer_listener_config'] = peer_listener_config_checks(binaries[role], root, config, checked)
         mixed = copy.deepcopy(config)
         mixed['journal']['kafka']['allow_plaintext_development'] = True
         check_config(binaries[role], root / f'{role}-mixed', mixed, 'CONFIG_CONSTRAINT_VIOLATION')
@@ -249,7 +383,6 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False, sta
     chains = {'go': evm_chain, 'rust': solana_chain}
     initial = {role: status(owners[role], profiles[role], chain, f'{role}-owner-initial', lambda _: True, context=context)
                for role, chain in chains.items()}
-    evidence = {}
     if owner_http_mtls:
         evidence['owner_https'] = {role: verify_owner_http(profiles[role], chain, context, ca_only, initial[role])
                                    for role, chain in chains.items()}
@@ -266,22 +399,17 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False, sta
     except VerificationError as error:
         if state_control_probe:
             log = root / 'router' / 'process.log'
-            rows = []
-            with log.open('rb') as stream:
-                stream.seek(max(0, log.stat().st_size - 65_536))
-                for line in stream.read().splitlines():
-                    try:
-                        rows.append(json.loads(line))
-                    except ValueError:
-                        continue
-            failures = sorted({(row.get('fields', {}).get('chain_key', ''),
-                               row.get('fields', {}).get('error_code', '')) for row in rows
-                               if row.get('event') == 'kafka_restore_source_unavailable'})
+            failures = recovery_failure_codes(log, 'kafka_restore_source_unavailable')
             raise VerificationError(f'{error}:router-recovery-codes:{failures}') from error
         raise
     if owner_http_mtls:
         recovery = 'OWNER_STATE_CONTROL_AND_KAFKA' if state_control_probe else 'OWNER_CHECKPOINT_AND_KAFKA'
-        evidence['router_initial_recovery'] = owner_bootstrap_sources(root / 'router' / 'process.log', chains.values(), recovery)
+        evidence['router_initial_recovery'] = recovery_sources(root / 'router' / 'process.log', chains.values(), recovery)
+    if router_peer_mtls:
+        replica, router, evidence['router_peer'] = recover_from_peer(
+            binaries['router'], root, stack, replica, router, infra, chains, initial,
+            {'go_owner': go_token, 'rust_owner': rust_token},
+        )
 
     evm.head += 2
     bank.advance(1)
@@ -304,9 +432,12 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--owner-http-mtls', action='store_true', help='also exercise Parser HTTPS and Router client authentication')
     parser.add_argument('--state-control-probe', type=Path, help='add actual StateControl gRPC checks in owner HTTPS mode')
+    parser.add_argument('--router-peer-mtls', action='store_true', help='verify cold Router restore from a private mutual-TLS peer')
     args = parser.parse_args()
     if args.state_control_probe and not args.owner_http_mtls:
         parser.error('--state-control-probe requires --owner-http-mtls')
+    if args.router_peer_mtls and not args.owner_http_mtls:
+        parser.error('--router-peer-mtls requires --owner-http-mtls')
     if args.owner_http_mtls:
         require(not args.output.exists() and not args.output.is_symlink(), 'owner-http-report-path-must-be-new')
     binaries = {role: getattr(args, role).resolve(strict=True) for role in ('go', 'rust', 'router')}
@@ -315,14 +446,16 @@ def main():
         binaries['state_control_probe'] = probe
     identities = {role: sha256(path.read_bytes()).hexdigest() for role, path in binaries.items()}
     with tempfile.TemporaryDirectory(prefix='xone-parser-tls-process-') as temp, ExitStack() as stack:
-        infra = stack.enter_context(TLSAuthorityFixture(owner_http_tls=args.owner_http_mtls))
+        infra = stack.enter_context(TLSAuthorityFixture(owner_http_tls=args.owner_http_mtls, router_peer_tls=args.router_peer_mtls))
         inputs = stack.enter_context(archived_live_bank_inputs())
         observations = exercise(binaries, Path(temp), stack, inputs, infra, owner_http_mtls=args.owner_http_mtls,
-                                state_control_probe=probe)
+                                state_control_probe=probe, router_peer_mtls=args.router_peer_mtls)
     require(all(sha256(path.read_bytes()).hexdigest() == identities[role] for role, path in binaries.items()),
             'binary-changed-during-transport-acceptance')
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    if probe:
+    if args.router_peer_mtls:
+        scope = 'LOCAL_CONTROLLED_ROUTER_PEER_MTLS'
+    elif probe:
         scope = 'LOCAL_CONTROLLED_STATE_CONTROL_MTLS'
     else:
         scope = 'LOCAL_CONTROLLED_OWNER_HTTP_MTLS' if args.owner_http_mtls else 'LOCAL_CONTROLLED_MTLS'

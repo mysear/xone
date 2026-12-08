@@ -1,0 +1,15 @@
+[package]
+name = "xone-http-tls"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "LicenseRef-Internal"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
+tokio = { version = "1.48", features = ["macros", "net", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+tokio = { version = "1.48", features = ["io-util", "rt"] }

@@ -36,8 +36,6 @@ mod scope_runtime;
 use scope_runtime::ScopeMaterial;
 #[path = "service_startup.rs"]
 mod startup_isolation;
-#[path = "service_tls_listener.rs"]
-mod tls_listener;
 #[path = "service_state_control.rs"]
 mod state_control;
 
@@ -1212,7 +1210,7 @@ pub(super) async fn serve_started_until(
         let shutdown = wait_for_server_shutdown(parser.stream_stop.subscribe());
         let result = match tls {
             Some(config) => {
-                axum::serve(tls_listener::TlsListener::new(listener, config), parser.handler())
+                axum::serve(xone_http_tls::TlsListener::new(listener, config), parser.handler())
                     .with_graceful_shutdown(shutdown)
                     .await
             }

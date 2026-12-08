@@ -77,7 +77,7 @@ config_struct!(Control {
     min_commit_remaining_ms: u64,
     allow_plaintext_development: bool
 });
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Journal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,11 +91,32 @@ pub struct Journal {
     pub state_control_sources: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoint_peer_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_peer_tls: Option<TlsFiles>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checkpoint_peer_auth_tokens: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_auth_tokens: BTreeMap<String, String>,
     pub poll_interval_ms: u64,
     pub request_timeout_ms: u64,
     pub max_payload_bytes: usize,
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Journal")
+            .field("checkpoint_store", &self.checkpoint_store)
+            .field("kafka", &self.kafka)
+            .field("transport", &self.transport)
+            .field("source_urls", &self.source_urls)
+            .field("state_control_sources", &self.state_control_sources)
+            .field("checkpoint_peer_urls", &self.checkpoint_peer_urls)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("max_payload_bytes", &self.max_payload_bytes)
+            .finish_non_exhaustive()
+    }
 }
 config_struct!(State {
     engine: String,
@@ -109,6 +130,8 @@ pub struct Api {
     pub tls: Option<TlsFiles>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_control_listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_peer: Option<CheckpointPeerListener>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +167,23 @@ pub struct Api {
     pub quote_timeout_ms: u64,
     #[serde(default)]
     pub quote_concurrency: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointPeerListener {
+    pub listen: String,
+    pub tls: TlsFiles,
+    pub auth_token: String,
+}
+
+impl std::fmt::Debug for CheckpointPeerListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckpointPeerListener")
+            .field("listen", &self.listen)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
 }
 fn api_zero_u16(value: &u16) -> bool {
     *value == 0
@@ -1097,12 +1137,12 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
         keys.iter().any(|key| value.get(*key).is_some())
     }
 
-    if ["tls", "state_control_listen"].iter().any(|key| {
-        value["api"].get(*key).is_some_and(serde_json::Value::is_null)
-    })
-        || value["journal"]
-            .get("source_tls")
-            .is_some_and(serde_json::Value::is_null)
+    if ["tls", "state_control_listen", "checkpoint_peer"]
+        .iter()
+        .any(|key| value["api"].get(*key).is_some_and(serde_json::Value::is_null))
+        || ["source_tls", "checkpoint_peer_tls"].iter().any(|key| {
+            value["journal"].get(*key).is_some_and(serde_json::Value::is_null)
+        })
     {
         return Err(err("CONFIG_SCHEMA_MISMATCH"));
     }
@@ -1235,6 +1275,12 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     if let Some(tls) = &config.journal.source_tls {
         tls.client_config(&root)?;
     }
+    if let Some(peer) = &config.api.checkpoint_peer {
+        peer.tls.server_config(&root)?;
+    }
+    if let Some(tls) = &config.journal.checkpoint_peer_tls {
+        tls.client_config(&root)?;
+    }
     let token = config.api.auth_token.clone();
     let mut public_value = value;
     // Match the compiler's typed defaults in Go while removing credentials.
@@ -1245,13 +1291,20 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
         .as_object_mut()
         .ok_or_else(|| err("CONFIG_SCHEMA_MISMATCH"))?
         .remove("auth_token");
+    if let Some(peer) = public_api
+        .get_mut("checkpoint_peer")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        peer.remove("auth_token");
+    }
     public_value["api"] = public_api;
     let mut public_journal =
         serde_json::to_value(&config.journal).map_err(|_| err("CONFIG_SCHEMA_MISMATCH"))?;
-    public_journal
+    let journal_fields = public_journal
         .as_object_mut()
-        .ok_or_else(|| err("CONFIG_SCHEMA_MISMATCH"))?
-        .remove("source_auth_tokens");
+        .ok_or_else(|| err("CONFIG_SCHEMA_MISMATCH"))?;
+    journal_fields.remove("source_auth_tokens");
+    journal_fields.remove("checkpoint_peer_auth_tokens");
     public_value["journal"] = public_journal;
     let public_hash = hash(&public_value)?;
     let economic_hash = hash(
@@ -1595,20 +1648,44 @@ impl Config {
         {
             return Err(err("SOLANA_HISTORY_ARCHIVE_CONFIG"));
         }
-        if !j.checkpoint_peer_urls.is_empty() {
+        if self.api.checkpoint_peer.as_ref().is_some_and(|peer| {
+            expected != "dex-router"
+                || self.service.role != "online"
+                || j.transport != "kafka"
+                || !valid_private_listener(&peer.listen)
+                || peer.listen == self.api.listen
+                || !valid_state_token(&peer.auth_token)
+                || peer.auth_token == self.api.auth_token
+        }) {
+            return Err(err("CHECKPOINT_PEER_LISTENER_CONFIG_INVALID"));
+        }
+        let secure_peers = j.checkpoint_peer_tls.is_some();
+        if secure_peers
+            || !j.checkpoint_peer_auth_tokens.is_empty()
+            || !j.checkpoint_peer_urls.is_empty()
+        {
             if expected != "dex-router"
                 || j.transport != "kafka"
+                || j.checkpoint_peer_urls.is_empty()
                 || j.checkpoint_peer_urls.len() > 8
+                || (secure_peers
+                    && j.checkpoint_peer_auth_tokens.len() != j.checkpoint_peer_urls.len())
+                || (!secure_peers
+                    && (!j.checkpoint_peer_auth_tokens.is_empty()
+                        || !j.kafka.allow_plaintext_development))
             {
                 return Err(err("CHECKPOINT_PEER_CONFIG_INVALID"));
             }
+            let tokens = if secure_peers {
+                &j.checkpoint_peer_auth_tokens
+            } else {
+                &j.source_auth_tokens
+            };
             let mut seen = std::collections::BTreeSet::new();
             for url in &j.checkpoint_peer_urls {
-                if checkpoint_store::validate_base_url(url, j.kafka.allow_plaintext_development)
-                    .is_err()
+                if checkpoint_store::validate_base_url(url, !secure_peers).is_err()
                     || !seen.insert(url)
-                    || !j
-                        .source_auth_tokens
+                    || !tokens
                         .get(url)
                         .is_some_and(|token| valid_state_token(token))
                 {

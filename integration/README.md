@@ -530,6 +530,8 @@ python3 -B integration/tools/acceptance/parser_tls_process.py \
 
 gRPC 联验在相同的三进程配置上加 `--state-control-probe <探针路径>`，并选用新报告文件。先执行 `go -C chain-parser-go build -o /tmp/xone-state-control-probe ./test/cmd/state-control-probe` 构建探针。用例比对 gRPC 水位、检查点与 HTTPS 快照引用及 Kafka 游标，检查 TLS、令牌和旧代际拒绝，再验证 Router 从 gRPC 检查点恢复。受控 Rust RPC 用例检查缺少版本化任务来源时的拒绝。
 
+给 HTTPS 联验命令加 `--router-peer-mtls` 并选择新输出文件，可验证 Router 同行恢复。冷启动 Router 只配置私有 HTTPS 同行，必须通过同一 Kafka 日志核验其检查点。停止同行后推进两个 owner，检查新 Router 继续消费与 owner 一致的提交。
+
 ## 本地 Compose 与初始化
 
 ```bash

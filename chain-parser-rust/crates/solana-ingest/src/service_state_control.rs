@@ -1,4 +1,4 @@
-use super::{ensure_scope, tls_listener::TlsListener, EnsureScopeRequest, Parser};
+use super::{ensure_scope, EnsureScopeRequest, Parser};
 use axum::{http::StatusCode, serve::Listener};
 use futures_util::stream;
 use prost::Message;
@@ -21,6 +21,7 @@ use tonic::{
 };
 use wire::state_control_server::{StateControl, StateControlServer};
 use xone_domain::{err, validate_chain, wire, wire_conversion as wc, Result};
+use xone_http_tls::TlsListener;
 
 struct Control {
     parser: Parser,

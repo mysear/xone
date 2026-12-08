@@ -321,6 +321,16 @@ Go 与 Rust 正常 Parser 支持使用 mTLS 的私有 HTTP 状态入口，保留
 
 一次三进程联验中 Go 链恢复超时，未定位到原因。增加状态码记录后，使用同一批服务二进制的两次后续联验均通过。本轮未新增 Base 固定历史证明或 Solana 同节点主网 Bank，严格主网覆盖仍为 12/16。Router 同行服务端 mTLS、现场故障域及主网 SLO 仍待验收。 [超时记录](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-verified.log) · [通过的首次复验](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-recovery.json)
 
+### 解析阶段集中验收第二十七轮（2026-12-08）
+
+Router 同行检查点使用独立私网地址、双向 TLS 和专用 Bearer。Kafka SSL 下，公共 API 关闭同行检查点路由，出站按同行地址使用专有 CA、客户端证书及令牌。冷启动仍从 Kafka 的已提交记录查证完整引用及游标，随后接续日志。Router 与 Rust Parser 共用有界 TLS 握手监听器。 [配置说明](README.md#kafka--postgresql-集成) · [复验入口](integration/README.md#生产连接本地复验)
+
+首轮联验在 Kafka 核验失败。诊断确认读取已提交检查点和后续重放都收到 `BrokerTransportFailure`。Rust 消费者在收到非致命的重连通知时保留原游标和事务组装，继续执行既有水位校验和截止时间。同行核验使用 Router 的 `quote.peer-checkpoint` 消费组。 [失败诊断](integration/artifacts/local/parser-round27.B5OrckOi/router-peer-mtls-diagnostic.log)
+
+最终四进程联验通过。未配置 owner 地址的备用 Router 对 EVM 和 Solana 均记录 `PEER_CHECKPOINT_AND_KAFKA`，停止同行后经 Kafka 分别从 `100` 跟进至 `102`、从 `474982170` 跟进至 `474982171`，完整引用与各自 owner 一致。验收同时核对无证书、错误主机名、无令牌及误用其他令牌的拒绝、公共路由 404，以及轮换两类同行令牌后公开配置哈希保持一致。核验了三个被测二进制的摘要。 [最终证据](integration/artifacts/local/parser-round27.B5OrckOi/router-peer-mtls-reconnect.json)
+
+路由鉴权、慢握手和 Kafka 定向回归通过。Kafka 用例将两个真实提交的引用和游标交叉配对，冷 Router 保持未就绪，配对纠正后才恢复。首批严格主网覆盖仍为 12/16。固定 Base Slipstream 窗口的历史证明和重启、Solana 三组的同节点冻结 Bank 与 Yellowstone 和独立 finalized 见证，以及现场独立故障域和主网 SLO 仍待验收。 [配对回归](integration/artifacts/local/parser-round27.B5OrckOi/router-reconnect-kafka-retention.test.log)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

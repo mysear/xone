@@ -78,6 +78,8 @@ make -C integration kafka-smoke-test
 
 Parser 的 gRPC `StateControl` 通过 `api.state_control_listen` 开启，沿用 `api.tls` 和 Bearer，提供水位、检查点和池范围任务。示例监听回环地址，跨容器或跨主机部署需改为实际私网接口，并让 Router 通过匹配服务端证书 SAN 的地址访问。`journal.state_control_sources` 将每个 owner HTTPS 基地址映射到独立的 HTTPS gRPC 地址。已配置映射的直接 owner 检查点通过 gRPC 获取，后续继续校验 Kafka 游标和所有权。已保留的本地、对象存储和同行恢复路径仍可使用。 [跨语言契约](common/protoc/proto/dex/v1/state_control.proto)
 
+Router 通过 `api.checkpoint_peer` 发布同行检查点，配置独立的私网 `listen`、`tls` 和 `auth_token`。备用 Router 在 `journal.checkpoint_peer_urls` 登记同行 HTTPS 基地址，在 `journal.checkpoint_peer_tls` 配置同行 CA 和客户端证书，在 `journal.checkpoint_peer_auth_tokens` 按完整基地址配置令牌。证书文件字段与 Parser 状态入口相同。Kafka SSL 配置只允许安全同行通道。Router 从同行读取引用和游标，再从 Kafka 核验完整提交并追到当前水位。Kafka ACL 需授予 Router 读取配置主题和 `quote.peer-checkpoint` 消费组的权限，已有 `quote.` 前缀授权时覆盖此组。
+
 
 限定V2 Swap事实与隔离analytics Job现按§7.9.7/§16接入同一journal，使用`service.role=analytics`、`service.mode=journal`和独立配置/state目录；完整契约、运行要求、watermark/删除修订及剩余范围见[规范化事实与分析Job](docs/TECHNICAL_REFERENCE.md#normalized-facts-and-analytics)。当前仍无ClickHouse发布或正式分析API。
 

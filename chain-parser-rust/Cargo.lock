@@ -2869,6 +2869,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xone-http-tls"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "xone-kafka-transport"
 version = "0.1.0"
 dependencies = [
@@ -2934,6 +2944,7 @@ dependencies = [
  "xone-config",
  "xone-control",
  "xone-domain",
+ "xone-http-tls",
  "xone-kafka-transport",
  "xone-observability",
 ]

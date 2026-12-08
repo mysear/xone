@@ -8,6 +8,7 @@ xone-domain = { path = "../domain" }
 xone-config = { path = "../config" }
 xone-bank-source = { path = "../bank-source" }
 xone-observability = { path = "../observability" }
+xone-http-tls = { path = "../../../common/http-tls" }
 hex.workspace = true
 httpdate = "1"
 serde_json.workspace = true

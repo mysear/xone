@@ -39,8 +39,9 @@ def require(condition, reason):
 
 
 class TLSAuthorityFixture:
-    def __init__(self, *, owner_http_tls=False):
+    def __init__(self, *, owner_http_tls=False, router_peer_tls=False):
         self.owner_http_tls = owner_http_tls
+        self.router_peer_tls = router_peer_tls
 
     def __enter__(self):
         with ExitStack() as startup:
@@ -49,6 +50,9 @@ class TLSAuthorityFixture:
             if self.owner_http_tls:
                 self.http_directory = Path(startup.enter_context(
                     tempfile.TemporaryDirectory(prefix='xone-owner-http-tls-', dir=BASE)))
+            if self.router_peer_tls:
+                self.peer_directory = Path(startup.enter_context(
+                    tempfile.TemporaryDirectory(prefix='xone-router-peer-tls-', dir=BASE)))
             self.pg_port, self.kafka_port = port(), port()
             while self.kafka_port in (self.pg_port, 9093):
                 self.kafka_port = port()
@@ -65,20 +69,23 @@ class TLSAuthorityFixture:
         self._scope.close()
 
     def _certificates(self):
-        ca = self.directory / 'ca.pem'
-        ca_key = self.directory / 'ca.key'
-        run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-             '-subj', '/CN=XONE Local TLS CA', '-keyout', ca_key, '-out', ca,
-             '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign'])
+        def create_ca(directory, common_name):
+            ca, key = directory / 'ca.pem', directory / 'ca.key'
+            run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                 '-subj', '/CN=' + common_name, '-keyout', key, '-out', ca,
+                 '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign'])
+            return ca, key
 
-        def issue(name, cn, usages, san='', *, directory=self.directory):
+        ca, ca_key = create_ca(self.directory, 'XONE Local TLS CA')
+
+        def issue(name, cn, usages, san='', *, directory=self.directory, issuer=(ca, ca_key)):
             key, csr = (directory / (name + ext) for ext in ('.key', '.csr'))
             extfile = private_file(directory / (name + '.ext'),
                                    'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
                                    f'extendedKeyUsage={usages}\n' + san)
             run(['openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + cn,
                  '-keyout', key, '-out', csr])
-            run(['openssl', 'x509', '-req', '-in', csr, '-CA', ca, '-CAkey', ca_key, '-CAcreateserial',
+            run(['openssl', 'x509', '-req', '-in', csr, '-CA', issuer[0], '-CAkey', issuer[1], '-CAcreateserial',
                  '-days', '1', '-extfile', extfile, '-out', directory / (name + '.pem')])
 
         dns_san = 'subjectAltName=DNS:localhost\n'
@@ -88,6 +95,11 @@ class TLSAuthorityFixture:
             issue('go-http', 'localhost', 'serverAuth', dns_san, directory=self.http_directory)
             issue('rust-http', 'localhost', 'serverAuth', dns_san, directory=self.http_directory)
             issue('router-http', 'xone_router_owner_client', 'clientAuth', directory=self.http_directory)
+        if self.router_peer_tls:
+            peer_issuer = create_ca(self.peer_directory, 'XONE Router Peer TLS CA')
+            issue('server', 'localhost', 'serverAuth', dns_san, directory=self.peer_directory, issuer=peer_issuer)
+            issue('client', 'xone_router_peer_client', 'clientAuth', directory=self.peer_directory, issuer=peer_issuer)
+            peer_issuer[1].unlink()
         for role, name in {**PG_ROLES, 'router': 'xone_router', 'admin': 'fixture_admin',
                            'ungranted': 'fixture_ungranted'}.items():
             issue(role, name, 'clientAuth')
@@ -221,6 +233,11 @@ class TLSAuthorityFixture:
         require(self.owner_http_tls and role in (*CHAINS, 'router'), 'invalid owner HTTP TLS role')
         return dict(ca_file=str(self.directory / 'ca.pem'), cert_file=str(self.http_directory / f'{role}-http.pem'),
                     key_file=str(self.http_directory / f'{role}-http.key'))
+
+    def peer_tls_fields(self, role):
+        require(self.router_peer_tls and role in ('client', 'server'), 'invalid Router peer TLS role')
+        return dict(ca_file=str(self.peer_directory / 'ca.pem'), cert_file=str(self.peer_directory / f'{role}.pem'),
+                    key_file=str(self.peer_directory / f'{role}.key'))
 
     def kafka_tls_handshake(self, server_name, identity):
         context = ssl.create_default_context(cafile=self.directory / 'ca.pem')
