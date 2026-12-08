@@ -572,6 +572,13 @@ def rpc_request_key(method, params):
     return json.dumps([method, params], sort_keys=True, separators=(',', ':'))
 
 
+RPC_ERROR_ARCHIVE_KEY = 'rpc_errors'
+
+
+def valid_rpc_error(value):
+    return isinstance(value, dict) and type(value.get('code')) is int and isinstance(value.get('message'), str)
+
+
 def capture_rpc_reply(endpoint, request, method):
     for delay in (1, 2, 4, 8, None):
         try:
@@ -648,6 +655,11 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
     failure_lock = threading.Lock()
     archive_lock = threading.Lock()
     host = urllib.parse.urlsplit(source).hostname
+    if retain_all:
+        require(recorded is not None, 'FACTORY_RPC_CAPTURE_REQUIRED')
+        recorded_errors = recorded.setdefault(RPC_ERROR_ARCHIVE_KEY, {})
+    else:
+        recorded_errors = recorded.get(RPC_ERROR_ARCHIVE_KEY, {}) if recorded is not None else {}
 
     def note_failure(methods, status, curl_code, rpc_errors=()):
         failure = (methods, status, curl_code, rpc_errors)
@@ -679,11 +691,21 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
             if len(requests) == 1 and requests[0]['method'] == 'eth_blockNumber':
                 replies = [dict(jsonrpc='2.0', id=requests[0]['id'], result=hex(height))]
                 status = 200
-            elif recorded is not None and keys and all(key in recorded for key in keys):
-                replies = [dict(jsonrpc='2.0', id=request['id'], result=recorded[key])
-                           for request, key in zip(requests, keys, strict=True)]
+            elif recorded is not None and keys and all(key in recorded or (offline and key in recorded_errors)
+                                                       for key in keys):
+                replies = []
+                for request, key in zip(requests, keys, strict=True):
+                    reply = dict(jsonrpc='2.0', id=request['id'])
+                    if key in recorded:
+                        reply['result'] = recorded[key]
+                    else:
+                        reply['error'] = recorded_errors[key]
+                    replies.append(reply)
                 status = 200
             elif offline:
+                missing = tuple(sorted({request['method'] for request, key in zip(requests, keys, strict=True)
+                                        if (recorded is None or key not in recorded) and key not in recorded_errors}))
+                note_failure(missing, 502, 0)
                 self.send_error(502, 'RPC response absent from retained evidence')
                 return
             else:
@@ -726,17 +748,19 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
                     recorded.setdefault(keys[0], reply['result'])
                 if retain_all and isinstance(reply, (dict, list)):
                     results = reply if isinstance(reply, list) else [reply]
-                    by_id = {item['id']: item['result'] for item in results if isinstance(item, dict)
-                             and item.get('jsonrpc') == '2.0' and 'id' in item and 'result' in item and 'error' not in item}
+                    by_id = {item['id']: item for item in results if isinstance(item, dict)
+                             and item.get('jsonrpc') == '2.0' and type(item.get('id')) is int}
                     conflict = False
                     with archive_lock:
                         for request, key in zip(requests, keys, strict=True):
-                            if request['id'] not in by_id:
-                                continue
-                            result = by_id[request['id']]
-                            if recorded.setdefault(key, result) != result:
-                                conflict = True
-                                break
+                            row = by_id.get(request['id'], {})
+                            if 'error' not in row and 'result' in row:
+                                if recorded.setdefault(key, row['result']) != row['result']:
+                                    conflict = True
+                                    break
+                                recorded_errors.pop(key, None)
+                            elif 'result' not in row and key not in recorded and valid_rpc_error(row.get('error')):
+                                recorded_errors[key] = row['error']
                     if conflict:
                         note_failure(methods, 502, upstream.returncode)
                         self.send_error(502, 'RPC response conflicts with retained evidence')
@@ -1974,6 +1998,9 @@ def factory_rpc_archive(directory, family, index, *, responses=None, expected=No
     require(len(raw) <= FACTORY_RPC_ARCHIVE_MAX, 'FACTORY_RPC_ARCHIVE_SIZE')
     recorded = json.loads(raw)
     require(isinstance(recorded, dict), 'FACTORY_RPC_ARCHIVE_SHAPE')
+    errors = recorded.get(RPC_ERROR_ARCHIVE_KEY, {})
+    require(isinstance(errors, dict) and all(key not in recorded and valid_rpc_error(error)
+                                             for key, error in errors.items()), 'FACTORY_RPC_ARCHIVE_ERRORS')
     return recorded
 
 
@@ -2465,6 +2492,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     polygon_v3 = case.chain == 'evm:137' and case.factory['version'] == 'uniswap-v3'
     pancake = case.factory['version'] == 'pancake-v3'
     factory_decoder = V3_FACTORY_PARSER_DECODERS.get(case_name) if parser_only else None
+    if proof_rpc_storage_batch_size is None:
+        proof_rpc_storage_batch_size = 0
     static_token = None
     if case.cross_dex_sell_amount is not None:
         pair = {case.static_pool['token0'], case.static_pool['token1']}
@@ -2573,15 +2602,19 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             sushi_v2_state_proof = factory_flags['sushi_v2_state_proof']
         captured_proof = archived['proof_rpc']
         proof_host_digest = captured_proof.get('host_sha256')
+        captured_batch_size = captured_proof['batch_size']
+        if captured_batch_size is None:
+            # Older CLI captures wrote null when the optional limit was unset.
+            captured_batch_size = 0
         hashes = archived['rpc_sha256']
         require(type(archived['restart_owner']) is bool and type(captured_proof['enabled']) is bool
-                and type(captured_proof['by_number']) is bool and type(captured_proof['batch_size']) is int
-                and 0 <= captured_proof['batch_size'] <= 256
-                and (captured_proof['enabled'] or not (captured_proof['by_number'] or captured_proof['batch_size']))
+                and type(captured_proof['by_number']) is bool and type(captured_batch_size) is int
+                and 0 <= captured_batch_size <= 256
+                and (captured_proof['enabled'] or not (captured_proof['by_number'] or captured_batch_size))
                 and (proof_host_digest is None
                      or captured_proof['enabled'] and isinstance(proof_host_digest, str) and len(proof_host_digest) == 64
                      and all(char in '0123456789abcdef' for char in proof_host_digest))
-                and (not factory_decoder or (not captured_proof['batch_size']
+                and (not factory_decoder or (not captured_batch_size
                      and (not captured_proof['enabled'] or any(factory_flags.values()))))
                 and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
                 'FACTORY_RPC_ARCHIVE_SOURCES')
@@ -2590,7 +2623,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         restart_owner = archived['restart_owner']
         proof_rpc = 'http://127.0.0.1' if captured_proof['enabled'] else None
         proof_rpc_block_number = captured_proof['by_number']
-        proof_rpc_storage_batch_size = captured_proof['batch_size']
+        proof_rpc_storage_batch_size = captured_batch_size
         if proof_rpc:
             proof_records = factory_rpc_archive(replay_directory, archive_family, len(case.sources), expected=hashes[-1])
     else:

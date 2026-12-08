@@ -7,13 +7,45 @@ from subprocess import CompletedProcess
 import sys
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from r02_public_factory_process import CASES, prefetch_receipts, proxy, rpc_request_key, slipstream_reference
+from public_evm_window import fact_decoder_base
 
 
 class CapturedRPCProxyTests(unittest.TestCase):
+    def test_full_cl_journal_keeps_the_base_protocol_decoder(self):
+        for profile in ('avalanche-lfj-v21-settled-swaps/2', 'base-slipstream-swaps/1'):
+            with self.subTest(profile=profile):
+                self.assertEqual(fact_decoder_base(f'{profile}+pair-liquidity/1+cl-journal/1'), profile)
+
+    def test_offline_replays_recorded_capability_error_without_fabricating_unrecorded_replies(self):
+        error = {'code': -32001, 'message': 'historical state unavailable'}
+        payload = {'jsonrpc': '2.0', 'id': 1, 'error': error}
+        upstream = CompletedProcess([], 0, stdout=json.dumps(payload).encode() + b'200')
+        recorded = {rpc_request_key('eth_chainId', []): '0x1'}
+        lookup = {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getBalance', 'params': ['0x1234', '0x12']}
+
+        def send(url, value):
+            with urlopen(Request(url, data=json.dumps(value).encode()), timeout=3) as reply:
+                return json.load(reply)
+
+        with (ExitStack() as stack, redirect_stderr(StringIO()),
+              patch('r02_public_factory_process.subprocess.run', return_value=upstream)):
+            capture_url = proxy(stack, 'https://example.invalid', lambda: 0x12, recorded, retain_all=True)
+            self.assertEqual(send(capture_url, lookup), payload)
+        with (ExitStack() as stack, redirect_stderr(StringIO()),
+              patch('r02_public_factory_process.subprocess.run') as call_upstream):
+            replay_url = proxy(stack, 'https://example.invalid', lambda: 0x12, recorded, offline=True)
+            self.assertEqual(send(replay_url, [dict(lookup, id=4), {'jsonrpc': '2.0', 'id': 5, 'method': 'eth_chainId'}]),
+                             [dict(payload, id=4), {'jsonrpc': '2.0', 'id': 5, 'result': '0x1'}])
+            with self.assertRaises(HTTPError) as failure:
+                send(replay_url, dict(lookup, params=['0x1234', '0x13']))
+            self.assertEqual(failure.exception.code, 502)
+            call_upstream.assert_not_called()
+
     def test_proxy_reports_jsonrpc_codes_once_and_leaves_response_intact(self):
         upstream_reply = [{'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': 'provider detail'}},
                           {'jsonrpc': '2.0', 'id': 1, 'result': '0x1'}]

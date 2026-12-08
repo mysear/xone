@@ -65,7 +65,7 @@ func VerifyChainReceiptRoot(ctx context.Context, chainKey string, block RawBlock
 	if profile == receiptEthereum {
 		return VerifyReceiptRoot(ctx, block, receipts)
 	}
-	encoded, err := canonicalReceiptEncodings(ctx, profile, block, receipts)
+	encoded, err := canonicalReceiptEncodings(ctx, profile, block, receipts, true)
 	if err != nil {
 		return err
 	}
@@ -79,7 +79,7 @@ func VerifyChainReceiptRoot(ctx context.Context, chainKey string, block RawBlock
 	return nil
 }
 
-func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile, block RawBlock, receipts []Receipt) (encodedChainReceipts, error) {
+func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile, block RawBlock, receipts []Receipt, compareHeaderAggregates bool) (encodedChainReceipts, error) {
 	if err := validateReceiptsContext(ctx, block, receipts); err != nil {
 		return nil, err
 	}
@@ -181,11 +181,13 @@ func canonicalReceiptEncodings(ctx context.Context, profile chainReceiptProfile,
 		}
 		encoded[i] = payload
 	}
-	if err := validateBlockReceiptGas(block.GasUsed, previous); err != nil {
-		return nil, err
-	}
-	if err := validateBlockReceiptBloom(block.LogsBloom, combinedBloom); err != nil {
-		return nil, err
+	if compareHeaderAggregates {
+		if err := validateBlockReceiptGas(block.GasUsed, previous); err != nil {
+			return nil, err
+		}
+		if err := validateBlockReceiptBloom(block.LogsBloom, combinedBloom); err != nil {
+			return nil, err
+		}
 	}
 	return encoded, nil
 }

@@ -440,7 +440,7 @@ func TestChainReceiptsCurrentAvalancheFailsClosed(t *testing.T) {
 	if err := ValidateReceipts(v.Block, v.Receipts); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyChainReceiptRoot(context.Background(), v.ChainKey, v.Block, v.Receipts); err == nil || err.Error() != "RECEIPT_ROOT_MISMATCH" {
+	if err := VerifyChainReceiptRoot(context.Background(), v.ChainKey, v.Block, v.Receipts); err == nil || err.Error() != "RECEIPT_BLOCK_GAS_USED_MISMATCH" {
 		t.Fatal("Helicon header root cannot certify these receipts", err)
 	}
 }

@@ -1831,15 +1831,24 @@ def select_cross_segment_pair(receipts, pins, observations, read, unavailable):
     return None, retry
 
 
-def consecutive_live_banks(parent, child):
+def consecutive_live_banks(parent, child, *, allow_generation_advance=False):
     first, second = parent['block'], child['block']
-    scope_fields = ('canonical_epoch', 'schema_version', 'adapter_set_hash', 'online_generation',
+    scope_fields = ('canonical_epoch', 'schema_version', 'adapter_set_hash',
                     'scope_hash', 'writer_epoch', 'owner_service', 'owner_assignment_version')
+    old_generation, new_generation = parent['online_generation'], child['online_generation']
+    # The Parser can publish each complete Bank as a new generation of the
+    # same scope. Router quote comparisons still call this with a fixed generation.
+    if allow_generation_advance:
+        generation_matches = (type(old_generation) is int and type(new_generation) is int
+                              and 0 < old_generation <= new_generation < (1 << 64))
+    else:
+        generation_matches = old_generation == new_generation
     return (second['chain_key'] == first['chain_key']
             and second['number_or_slot'] > first['number_or_slot']
             and second['parent_hash'] == first['hash']
             and second['timestamp_ms'] >= first['timestamp_ms']
             and child['journal_seq'] == parent['journal_seq'] + 1
+            and generation_matches
             and all(parent[field] == child[field] for field in scope_fields))
 
 
@@ -1857,7 +1866,7 @@ def published_scope_handoff(parent, child):
 
 
 def capture_sealed_archive(parser, config, archives, log, timeout, observe=None, observations=None, *,
-                           scope_handoff=False):
+                           scope_handoff=False, allow_generation_advance=False):
     owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
     token = owner['api']['auth_token']
     owner_url = 'http://' + owner['api']['listen']
@@ -1894,7 +1903,8 @@ def capture_sealed_archive(parser, config, archives, log, timeout, observe=None,
                 if scope_handoff:
                     require(published_scope_handoff(*observations), 'native-capture-scope-handoff')
                 else:
-                    require(consecutive_live_banks(*(row['snapshot_ref'] for row in observations)),
+                    require(consecutive_live_banks(*(row['snapshot_ref'] for row in observations),
+                                                   allow_generation_advance=allow_generation_advance),
                             'native-capture-bank-continuity')
                 receipts = capture_receipts(archives)
                 latest_sealed = receipts[0][1]['commit']['bank']['slot'] if receipts else -1
@@ -2074,12 +2084,13 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
                     handoff_records.append(records[0])
                 observations.extend((before, row))
             return
-        if observations and not consecutive_live_banks(observations[-1]['snapshot_ref'], reference):
+        if observations and not consecutive_live_banks(observations[-1]['snapshot_ref'], reference,
+                                                       allow_generation_advance=True):
             observations.clear()
         observations.append(row)
 
     sealed = capture_sealed_archive(parser, config, archives, log, timeout, observe, observations,
-                                    scope_handoff=expected_handoff is not None)
+                                    scope_handoff=expected_handoff is not None, allow_generation_advance=True)
     return sealed, observations, handoff_records
 
 
@@ -2243,7 +2254,8 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         observations = [before, dict(after, owner_source=after_source)]
         require(published_scope_handoff(*observations), 'native-capture-scope-handoff')
     else:
-        require(consecutive_live_banks(*(bank['snapshot_ref'] for bank in observations)), 'native-capture-bank-continuity')
+        require(consecutive_live_banks(*(bank['snapshot_ref'] for bank in observations), allow_generation_advance=True),
+                'native-capture-bank-continuity')
     audited_first, audited_second = audit_native_archive_pair(auditor, config, directory, capture['chain'],
                                                              capture['predecessor'], capture,
                                                              scope_handoff=handoff is not None)

@@ -104,7 +104,10 @@ class HistoricalWindow(unittest.TestCase):
                 primary, backup = ArchiveRPC('primary'), ArchiveRPC('backup')
                 reply = json.dumps(dict(outcome, jsonrpc='2.0', id=1)).encode()
                 primary.add(Path('primary.raw'), method, params, reply)
-                with patch('replay_beacon_window.sealed_payload', return_value=({'ProviderID': 'primary'}, b'', {})), +                        patch('replay_beacon_window.rpc_observation', return_value=(method, params, reply, 200)):
+                with (patch('replay_beacon_window.sealed_payload',
+                            return_value=({'ProviderID': 'primary'}, b'', {})),
+                      patch('replay_beacon_window.rpc_observation',
+                            return_value=(method, params, reply, 200))):
                     self.assertEqual(primary.response(method, params), reply)
                     with self.assertRaisesRegex(ValueError, 'UNRECORDED_RPC_REQUEST'):
                         backup.response(method, params)

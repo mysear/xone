@@ -37,6 +37,46 @@ func TestOPFeeExtraDataForkBoundaries(t *testing.T) {
 	}
 }
 
+func TestBaseDenimHeaderAndParentFee(t *testing.T) {
+	const height = uint64(63467851)
+	const timestamp = uint64(1795883945)
+	zero := uint64(0)
+	beacon := common.Hash{1}
+	buildHeader := func(number, seconds uint64) *types.Header {
+		return &types.Header{
+			Number: new(big.Int).SetUint64(number), Time: seconds, Difficulty: big.NewInt(0),
+			UncleHash: types.EmptyUncleHash, GasLimit: 6_000, GasUsed: 1_000, BaseFee: big.NewInt(100),
+			Extra:       []byte{1, 0, 0, 0, 250, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0},
+			BlobGasUsed: &zero, ExcessBlobGas: &zero, ParentBeaconRoot: &beacon,
+		}
+	}
+	parent := buildHeader(height-1, timestamp)
+	child := buildHeader(height, timestamp)
+	child.ParentHash = parent.Hash()
+	for _, header := range []*types.Header{parent, child, buildHeader(height+1, timestamp+1),
+		buildHeader(baseDenimActivationBlock-1, 1793901599), buildHeader(baseDenimActivationBlock, 1793901601)} {
+		if err := verifyOPHeaderRules("evm:8453", header); err != nil {
+			t.Fatalf("scheduled Base header %d rejected: %v", header.Number, err)
+		}
+	}
+	if err := verifyOPParentBaseFee("evm:8453", parent, child); err != nil {
+		t.Fatal("Base Denim same-second parent rejected", err)
+	}
+	if err := verifyOPParentBaseFee("evm:10", parent, child); err == nil || err.Error() != "OP_HEADER_FEE_PARENT_IDENTITY" {
+		t.Fatal("OP Mainnet same-second parent accepted", err)
+	}
+	for _, header := range []*types.Header{buildHeader(height, timestamp-1), buildHeader(height+1, timestamp),
+		buildHeader(baseDenimActivationBlock-1, 1793901600)} {
+		if err := verifyOPHeaderRules("evm:8453", header); err == nil || err.Error() != "BASE_DENIM_HEADER_TIMESTAMP" {
+			t.Fatalf("invalid Base timestamp for %d accepted: %v", header.Number, err)
+		}
+	}
+	child.BaseFee.SetUint64(101)
+	if err := verifyOPParentBaseFee("evm:8453", parent, child); err == nil || err.Error() != "OP_HEADER_BASE_FEE_MISMATCH" {
+		t.Fatal("invalid parent-derived Base fee accepted", err)
+	}
+}
+
 // Rehash each changed header and update transaction positions without changing
 // their signed bytes or trie root. These are semantically invalid OP payloads,
 // not corrupt hashes that would already fail the generic commitment check.

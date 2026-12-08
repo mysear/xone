@@ -5,22 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/cockroachdb/pebble"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble"
+
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 )
 
+func historyBlock(height uint64) domain.BlockRef {
+	return domain.BlockRef{ChainKey: "evm:31337", Number: height, Hash: fmt.Sprintf("0x%064x", height),
+		ParentHash: fmt.Sprintf("0x%064x", max(height, 1)-1), TimestampMS: 1000}
+}
+
 func historyBatch(height uint64) domain.FactBatch {
-	return domain.FactBatch{SchemaVersion: 1, DecoderVersion: "uniswap-v2/1", Blocks: []domain.FactBlock{{Block: domain.BlockRef{ChainKey: "evm:31337", Number: height, Hash: "0x" + strings.Repeat("ab", 32), ParentHash: "0x" + strings.Repeat("ab", 32), TimestampMS: 1000}}}}
+	return domain.FactBatch{SchemaVersion: 1, DecoderVersion: "uniswap-v2/1", Blocks: []domain.FactBlock{{Block: historyBlock(height)}}}
 }
 func historyBaseline(t *testing.T) domain.Snapshot {
 	t.Helper()
-	block := historyBatch(100).Blocks[0].Block
+	block := historyBlock(100)
 	pools := []domain.Pool{{
 		ChainKey: block.ChainKey, PoolID: "0x" + strings.Repeat("03", 20),
 		Token0: "0x" + strings.Repeat("01", 20), Token1: "0x" + strings.Repeat("02", 20),
@@ -107,11 +115,14 @@ func TestHistoryQueueOverlapCapacityCancelRetryAndFencing(t *testing.T) {
 	q := historyQueue(t, s, 2)
 	ctx := context.Background()
 	now := time.Now()
-	if e = q.Enqueue(ctx, []domain.Gap{{From: 10, To: 20}, {From: 15, To: 30}}); e != nil {
+	if e = q.Enqueue(ctx, []domain.Gap{{From: 10, To: 20}, {From: 15, To: 30}, {From: 40, To: 50}}); e != nil {
 		t.Fatal(e)
 	}
 	before, _ := q.Status(ctx)
-	if e = q.Enqueue(ctx, []domain.Gap{{From: 40, To: 50}, {From: 60, To: 70}}); !errors.Is(e, ErrHistoryCapacity) {
+	if len(before.Jobs) != 2 || before.Jobs[0].From != 10 || before.Jobs[0].To != 30 || before.Jobs[1].From != 40 {
+		t.Fatal("overlapping ranges were not coalesced", before.Jobs)
+	}
+	if e = q.Enqueue(ctx, []domain.Gap{{From: 60, To: 70}}); !errors.Is(e, ErrHistoryCapacity) {
 		t.Fatal(e)
 	}
 	after, _ := q.Status(ctx)
@@ -124,8 +135,8 @@ func TestHistoryQueueOverlapCapacityCancelRetryAndFencing(t *testing.T) {
 		t.Fatal(e)
 	}
 	claim, e := q.Claim(ctx, now)
-	if e != nil {
-		t.Fatal(e)
+	if e != nil || claim.Height != 10 {
+		t.Fatal(claim, e)
 	}
 	if _, e = q.Claim(ctx, now); !errors.Is(e, ErrHistoryIdle) {
 		t.Fatal("parallel claim", e)
@@ -134,7 +145,7 @@ func TestHistoryQueueOverlapCapacityCancelRetryAndFencing(t *testing.T) {
 		t.Fatal(e)
 	}
 	other, e := q.Claim(ctx, now)
-	if e != nil || other.Height != 21 {
+	if e != nil || other.Height != 40 {
 		t.Fatal(other, e)
 	}
 	if e = q.Retry(ctx, other, now.Add(time.Hour), "SOURCE_UNAVAILABLE"); e != nil {
@@ -325,7 +336,7 @@ func TestHistoryQueueLongGapCapacityPreservesOnlineProgress(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	snapshot := historyBaseline(t)
-	snapshot.Reference.Block.Number = gapEnd + 1
+	snapshot.Reference.Block = historyBlock(gapEnd + 1)
 	snapshot.HistoryGaps = []domain.Gap{{From: 1, To: gapEnd, Reason: "HEAD_FIRST_HISTORY_DECOUPLED"}}
 	options := HistoryQueueOptions{
 		Chain: "evm:31337", DatasetID: strings.Repeat("de", 32), MaxJobs: writeCycles + 2,
@@ -349,7 +360,7 @@ func TestHistoryQueueLongGapCapacityPreservesOnlineProgress(t *testing.T) {
 				if store.DurableRef() != snapshot.Reference {
 					t.Fatal("online reference changed after reopen", store.DurableRef())
 				}
-				snapshot.Reference.Block.Number++
+				snapshot.Reference.Block = historyBlock(snapshot.Reference.Block.Number + 1)
 				snapshot.Reference.OnlineGeneration++
 				snapshot.Reference.JournalSeq++
 			}
@@ -388,7 +399,7 @@ func TestHistoryQueueLongGapCapacityPreservesOnlineProgress(t *testing.T) {
 			}
 			status, err := queue.Status(ctx)
 			if err != nil || status.FactBlocks != through || len(status.Covered) != 1 || status.Covered[0].To != through ||
-				len(status.Gaps) == 0 || status.Gaps[0].From != through+1 || status.Gaps[0].To != gapEnd {
+				len(status.Gaps) == 0 || status.Gaps[0].From != through+1 || status.Gaps[0].To != gapEnd+1 {
 				t.Fatal(status, err)
 			}
 			if through == retainedBlocks && (status.Bytes != options.MaxBytes || status.Gaps[0].Reason != "HISTORY_CAPACITY_RETRY") {
@@ -424,7 +435,8 @@ func TestHistoryQueueRecoversBaselineDeclarationWithoutStartupReplay(t *testing.
 	defer s.Close()
 	q := historyQueue(t, s, 8)
 	st, e := q.Status(context.Background())
-	if e != nil || len(st.Gaps) != 2 || st.Gaps[0].From != 1 || st.Gaps[0].To != snap.Reference.Block.Number-1 || st.Gaps[1].From != snap.Reference.Block.Number || st.Gaps[1].Reason != HistoryBaselineFactsGap {
+	if e != nil || st.PendingBaseline != nil || st.Complete || len(st.Gaps) != 1 ||
+		st.Gaps[0] != (domain.Gap{From: 1, To: snap.Reference.Block.Number, Reason: "HEAD_FIRST_HISTORY_DECOUPLED"}) {
 		t.Fatal(st, e)
 	}
 	if _, ready := s.Current(); ready {
@@ -672,16 +684,16 @@ func TestHistoryQueueRejectsBrokenBaselineAnchorAndAdjacentBlocks(t *testing.T) 
 		t.Fatal(e)
 	}
 	defer s.Close()
-	q := historyQueue(t, s, 8)
 	ctx := context.Background()
 	snap := historyBaseline(t)
-	snap.Reference.Block.Number = 3
-	snap.Reference.Block.Hash = historyBatch(3).Blocks[0].Block.Hash
+	snap.Reference.Block = historyBlock(3)
 	snap.Reference.Block.ParentHash = "0x" + strings.Repeat("cd", 32)
+	snap.Reference.Block.TimestampMS = 2000
 	snap.HistoryGaps = []domain.Gap{{From: 1, To: 2}}
 	if e = s.InstallBaseline(snap); e != nil {
 		t.Fatal(e)
 	}
+	q := historyQueue(t, s, 8)
 	if e = q.EnqueueBaseline(ctx, snap); e != nil {
 		t.Fatal(e)
 	}
@@ -716,28 +728,20 @@ func TestHistoryQueueRejectsBrokenBaselineAnchorAndAdjacentBlocks(t *testing.T) 
 	if e = check(successor); !errors.Is(e, ErrHistoryBaselineAnchor) {
 		t.Fatal("proof accepted another branch at the committed successor", e)
 	}
-	if e = q.Complete(ctx, c, historyBatch(2), nil); e == nil {
-		t.Fatal("accepted suffix not linking to declared online baseline")
+	if e = q.Complete(ctx, c, historyBatch(2), nil); !errors.Is(e, ErrHistoryBaselineAnchor) {
+		t.Fatal("unexpected result for suffix not linking to declared online baseline", e)
 	}
-	// Separate interval jobs must still share a valid parent boundary.
-	q2 := historyQueue(t, s, 8)
-	if e = q2.Enqueue(ctx, []domain.Gap{{From: 3, To: 3}}); e != nil {
+	now := time.Now()
+	if e = q.Retry(ctx, c, now.Add(time.Hour), "ANCHOR_RETRY"); e != nil {
 		t.Fatal(e)
 	}
-	// Job 1 remains held on its invalid suffix; persist a retry to select job 3.
-	c, e = q2.Claim(ctx, time.Now())
-	if e != nil {
-		t.Fatal(e)
+	if _, e = q.Claim(ctx, now); !errors.Is(e, ErrHistoryIdle) {
+		t.Fatal("skipped a blocked predecessor", e)
 	}
-	if e = q2.Retry(ctx, c, time.Now().Add(time.Hour), "ANCHOR_RETRY"); e != nil {
-		t.Fatal(e)
-	}
-	c, e = q2.Claim(ctx, time.Now())
-	if e != nil || c.Height != 3 {
-		t.Fatal(c, e)
-	}
-	if e = q2.Complete(ctx, c, domain.FactBatch{SchemaVersion: 1, DecoderVersion: "uniswap-v2/1", Blocks: []domain.FactBlock{{Block: snap.Reference.Block}}}, nil); e != nil {
-		t.Fatal(e)
+	status, e := q.Status(ctx)
+	if e != nil || len(status.Covered) != 1 || status.Covered[0].To != 1 ||
+		len(status.Gaps) != 1 || status.Gaps[0] != (domain.Gap{From: 2, To: 3, Reason: "ANCHOR_RETRY"}) {
+		t.Fatal("blocked ancestry changed history coverage", status, e)
 	}
 }
 
@@ -924,7 +928,9 @@ func TestHistoryQueueRejectsRegressingBlockTimeWithoutAdvancingCoverage(t *testi
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err = s.InstallBaseline(historyBaseline(t)); err != nil {
+	baseline := historyBaseline(t)
+	baseline.Reference.Block.TimestampMS = 2000
+	if err = s.InstallBaseline(baseline); err != nil {
 		t.Fatal(err)
 	}
 	q := historyQueue(t, s, 8)
@@ -1198,20 +1204,16 @@ func TestHistoryQueueRepeatedDatasetBindingRetainsOneCopy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		claim, err := q.Claim(ctx, time.Now())
-		if err != nil {
-			t.Fatal(err)
+		if _, err = q.Claim(ctx, time.Now()); !errors.Is(err, ErrHistoryIdle) {
+			t.Fatal("rebind scheduled an already covered block", err)
 		}
-		conflictingFacts := historyBatch(1)
-		conflictingFacts.Blocks[0].Block.TimestampMS++
-		if err := q.Complete(ctx, claim, conflictingFacts, candidates); err == nil || err.Error() != "HISTORY_FACT_CONFLICT" {
-			t.Fatalf("conflicting facts: %v", err)
+		got, err := q.Facts(ctx, 1)
+		if err != nil || !reflect.DeepEqual(got, facts) {
+			t.Fatal("rebind lost the retained facts", got, err)
 		}
-		if err := q.Complete(ctx, claim, facts, []HistoryCandidate{{PoolID: "different", Protocol: "uniswap-v2"}}); err == nil || err.Error() != "HISTORY_CANDIDATE_CONFLICT" {
-			t.Fatalf("conflicting candidates: %v", err)
-		}
-		if err := q.Complete(ctx, claim, facts, candidates); err != nil {
-			t.Fatal(err)
+		gotCandidates, err := q.Candidates(ctx, 1)
+		if err != nil || !reflect.DeepEqual(gotCandidates, candidates) {
+			t.Fatal("rebind lost the retained candidates", gotCandidates, err)
 		}
 		after, err := q.Status(ctx)
 		if err != nil || after.Bytes != before.Bytes || after.FactBlocks != 1 || !after.Complete {
@@ -1434,7 +1436,7 @@ func TestHistoryReviewUnknownCommitRawProofSurvivesOwnerReopen(t *testing.T) {
 	defer s.Close()
 	q = historyQueue(t, s, 8)
 	proof, e := q.RawReceipt(ctx, group)
-	if e != nil || proof.Claim != claim || len(proof.Pins) != 1 || proof.Pins[0].Raw != ref {
+	if e != nil || !reflect.DeepEqual(proof.Claim, claim) || len(proof.Pins) != 1 || proof.Pins[0].Raw != ref {
 		t.Fatal(proof, e)
 	}
 	if e = a.ReleaseRaw(ref, proof.Pins[0].Reference); e != nil {

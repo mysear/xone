@@ -3800,9 +3800,14 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         .await
         .unwrap();
     assert_eq!(advanced["pools"], before["pools"]);
-    assert_eq!(
-        advanced["reference"]["online_generation"],
-        before["reference"]["online_generation"]
+    // A newly published Bank advances the generation even on the old session.
+    // It must preserve that session's scope, writer authority and canonical epoch.
+    for field in ["scope_hash", "writer_epoch", "canonical_epoch"] {
+        assert_eq!(advanced["reference"][field], before["reference"][field]);
+    }
+    assert!(
+        advanced["reference"]["online_generation"].as_u64().unwrap()
+            > before["reference"]["online_generation"].as_u64().unwrap()
     );
     assert_eq!(
         advanced["reference"]["journal_seq"].as_u64().unwrap(),

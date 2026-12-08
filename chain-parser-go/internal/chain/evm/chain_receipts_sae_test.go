@@ -6,6 +6,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 func nativeProofTestLimits() ReceiptProofLimits {
@@ -87,14 +90,34 @@ func TestSAEActualSettlementProvesCurrentExecution(t *testing.T) {
 	}
 }
 func TestSAERejectsIncompleteOrTamperedSettlement(t *testing.T) {
-	for _, fault := range []string{"receipt", "log", "raw", "drop-receipt", "drop-successor", "state-root", "settled-height", "duplicate-window", "identity", "budget", "deadline"} {
+	for _, fault := range []string{"receipt", "receipt-gas", "settling-bloom", "log", "raw", "drop-receipt", "drop-successor", "state-root", "settled-height", "duplicate-window", "identity", "budget", "deadline"} {
 		t.Run(fault, func(t *testing.T) {
 			target, proof := retainedSAEProof(t)
 			limits := nativeProofTestLimits()
 			ctx := context.Background()
+			var want string
 			switch fault {
 			case "receipt":
 				proof.Window[0].Receipts[0].Status = "0x0"
+			case "receipt-gas":
+				proof.Window[0].Receipts[0].GasUsed = "0x0"
+				want = "RECEIPT_GAS_USED_INVALID"
+			case "settling-bloom":
+				index := len(proof.Headers) - 1
+				var h types.Header
+				var fields map[string]json.RawMessage
+				if json.Unmarshal(proof.Headers[index], &h) != nil || json.Unmarshal(proof.Headers[index], &fields) != nil {
+					t.Fatal("invalid retained settling header")
+				}
+				h.Bloom[0] ^= 1
+				fields["logsBloom"], _ = json.Marshal(h.Bloom)
+				encoded, err := encodeCorethHeader(&h, fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fields["hash"], _ = json.Marshal(crypto.Keccak256Hash(encoded))
+				proof.Headers[index], _ = json.Marshal(fields)
+				want = "SAE_WINDOW_BLOOM_MISMATCH"
 			case "log":
 				found := false
 				for i := range proof.Window[0].Receipts {
@@ -135,8 +158,8 @@ func TestSAERejectsIncompleteOrTamperedSettlement(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			if _, err := VerifySAEExecutionProof(ctx, target, proof, limits); err == nil {
-				t.Fatal("accepted broken SAE proof", fault)
+			if _, err := VerifySAEExecutionProof(ctx, target, proof, limits); err == nil || want != "" && err.Error() != want {
+				t.Fatal("unexpected broken SAE proof result", fault, err)
 			}
 		})
 	}

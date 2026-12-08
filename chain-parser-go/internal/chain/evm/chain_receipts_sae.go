@@ -122,7 +122,10 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		if e := verifyExecutionBody(ctx, proof.ChainKey, header, block, &budget); e != nil {
 			return out, e
 		}
-		values, e := canonicalReceiptEncodings(ctx, receiptCoreth, header.Block, block.Receipts)
+		// The execution block supplies transaction identities. The first settling
+		// header commits the receipt root and bloom of the flattened window.
+		// Individual receipt gas increments and blooms are still checked.
+		values, e := canonicalReceiptEncodings(ctx, receiptCoreth, header.Block, block.Receipts, false)
 		if e != nil {
 			return out, e
 		}

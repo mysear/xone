@@ -425,7 +425,7 @@ def verify_pool_witness(target, chain, check, records):
 
 
 def fact_decoder_base(version):
-    for suffix in ('+cl-initialize/1', '+cl-swap-state/1', '+cl-liquidity/1', '+pair-liquidity/1'):
+    for suffix in ('+cl-journal/1', '+cl-initialize/1', '+cl-swap-state/1', '+cl-liquidity/1', '+pair-liquidity/1'):
         version = version.removesuffix(suffix)
     return version
 

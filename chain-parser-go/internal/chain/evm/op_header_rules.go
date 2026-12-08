@@ -14,6 +14,15 @@ import (
 const (
 	opCanyonTime   = uint64(1704992401)
 	opHoloceneTime = uint64(1736445601)
+
+	// Base v1.5.1 activates Denim at the first legacy block on or after
+	// 2026-11-05 18:00 UTC. Headers retain whole-second timestamps.
+	baseGenesisTime          = uint64(1686789347)
+	baseDenimActivationTime  = uint64(1793901600)
+	baseLegacyBlockSeconds   = uint64(2)
+	baseDenimActivationBlock = (baseDenimActivationTime - baseGenesisTime + baseLegacyBlockSeconds - 1) / baseLegacyBlockSeconds
+	baseDenimFirstBlockTime  = baseGenesisTime + baseDenimActivationBlock*baseLegacyBlockSeconds
+	baseDenimBlocksPerSecond = uint64(5)
 )
 
 // These parent-independent rules follow the pinned op-geth beacon engine.
@@ -26,6 +35,12 @@ func verifyOPHeaderRules(chainKey string, header *types.Header) error {
 	height := header.Number.Uint64()
 	if height < genesis {
 		return nil
+	}
+	if chainKey == "evm:8453" && (height >= baseDenimActivationBlock || header.Time >= baseDenimActivationTime) {
+		if height < baseDenimActivationBlock ||
+			header.Time != baseDenimFirstBlockTime+(height-baseDenimActivationBlock)/baseDenimBlocksPerSecond {
+			return errors.New("BASE_DENIM_HEADER_TIMESTAMP")
+		}
 	}
 	if len(header.Extra) > int(params.MaximumExtraDataSize) {
 		return errors.New("OP_HEADER_EXTRA_DATA")
@@ -87,10 +102,12 @@ func verifyOPFeeExtraData(timestamp uint64, extra []byte) error {
 	return nil
 }
 
-func verifyOPParentBaseFee(parent, child *types.Header) error {
+func verifyOPParentBaseFee(chainKey string, parent, child *types.Header) error {
+	sameSecondAllowed := chainKey == "evm:8453" && parent.Number.Uint64() >= baseDenimActivationBlock
 	if parent.Number.Uint64() >= child.Number.Uint64() ||
 		child.Number.Uint64()-parent.Number.Uint64() != 1 ||
-		child.ParentHash != parent.Hash() || child.Time <= parent.Time {
+		child.ParentHash != parent.Hash() || child.Time < parent.Time ||
+		(child.Time == parent.Time && !sameSecondAllowed) {
 		return errors.New("OP_HEADER_FEE_PARENT_IDENTITY")
 	}
 	if parent.BaseFee == nil || child.BaseFee == nil ||
@@ -165,5 +182,5 @@ func verifyOPFeeParent(ctx context.Context, chainKey string, child ChainHeaderCo
 	if err = checkBlockReference(ctx, chainKey, parent.Block); err != nil {
 		return err
 	}
-	return verifyOPParentBaseFee(parent.opFeeHeader, child.opFeeHeader)
+	return verifyOPParentBaseFee(chainKey, parent.opFeeHeader, child.opFeeHeader)
 }

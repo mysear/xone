@@ -65,7 +65,7 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             with (patch.object(bank, 'capture_process') as process,
                   patch.object(bank, 'capture_receipts', return_value=receipts),
                   patch.object(bank, 'read_retained_bank_pair_across_segments',
-                               side_effect=[bank.RETRY_RETAINED_BANK, reports]) as read,
+                               side_effect=[bank.RETRY_RETAINED_BANK, list(reports)]) as read,
                   patch.object(bank, 'read_retained_bank') as read_single,
                   patch.object(bank.time, 'sleep')):
                 process.return_value.__enter__.return_value.poll.return_value = None
