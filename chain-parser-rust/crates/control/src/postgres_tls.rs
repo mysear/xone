@@ -20,7 +20,7 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::{
-    config::{Host, SslMode},
+    config::{Host, SslMode, TargetSessionAttrs},
     tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream},
     Config,
 };
@@ -37,7 +37,7 @@ pub(super) struct ConnectionConfig {
 
 impl ConnectionConfig {
     pub(super) fn parse(dsn: &str, allow_plaintext: bool, secret_dir: &Path) -> Result<Self> {
-        if let Ok(postgres) = dsn.parse::<Config>() {
+        if let Ok(mut postgres) = dsn.parse::<Config>() {
             if postgres.get_ssl_mode() == SslMode::Disable {
                 if !allow_plaintext
                     || postgres.get_hosts().is_empty()
@@ -46,6 +46,7 @@ impl ConnectionConfig {
                 {
                     return Err(err("CONTROL_EXPLICIT_DEVELOPMENT_DSN_REQUIRED"));
                 }
+                postgres.target_session_attrs(TargetSessionAttrs::ReadWrite);
                 return Ok(Self {
                     postgres,
                     tls: None,
@@ -119,6 +120,7 @@ impl ConnectionConfig {
         // tokio-postgres supplies the PostgreSQL handshake. rustls supplies the
         // hostname and certificate verification for every connection.
         postgres.ssl_mode(SslMode::Require);
+        postgres.target_session_attrs(TargetSessionAttrs::ReadWrite);
         Ok(Self {
             postgres,
             tls: Some(tls),
@@ -312,6 +314,7 @@ mod tests {
         let dev = ConnectionConfig::parse(DEV_DSN, true, directory).unwrap();
         assert!(dev.tls.is_none());
         assert_eq!(dev.postgres.get_ssl_mode(), SslMode::Disable);
+        assert_eq!(dev.postgres.get_target_session_attrs(), TargetSessionAttrs::ReadWrite);
         assert_eq!(
             rejection(DEV_DSN, false, directory),
             "CONTROL_EXPLICIT_DEVELOPMENT_DSN_REQUIRED"

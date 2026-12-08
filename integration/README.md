@@ -398,6 +398,8 @@ python3.13 -B integration/tools/acceptance/parser_field_postgres_collect.py \
 
 PostgreSQL 批准使用 `FIELD_PARSER_POSTGRES_RECOVERY`，固定独立端点清单、提升观测、原生 timeline 历史和隔离恢复原件。提升观测覆盖主备切换前后及下一次持久提交。备份恢复需保留原始备份清单、归档重放的 UTC JSON 日志、独立网络隔离原件及只读暂停后的采集结果。采集命令不启动提升或恢复。两种依赖各自要求首批八条链的合格现场证据，缺项按链报告。
 
+正常 Go 和 Rust owner 的 PostgreSQL DSN 使用能跟随主库切换的可写端点，生产连接继续校验证书和客户端身份。租约、当前快照和发布权限查询同时核对这一 SQL 会话仍可写。检测到只读会话时，本次校验失败或已发送的写入返回原错误，后续独立操作可另取或重新建立可写连接。故障取证器可建立只读观察连接，并按各自的证据要求核对写者、数据库角色和 Kafka 位置。
+
 #### 进程退出、磁盘错误和归档物理域
 
 现场接管 v2 的故障模式可使用 `process_exit` 或 `local_disk_fault`。两者都要求实际主备放置、Writer v2 持久提交区间和 Router 消费原件。单独复验时使用 `parser_field_release.py takeover --process-exit APPROVAL SHA256` 或 `--local-disk-fault APPROVAL SHA256`。封版按 Go 和 Rust 两类 owner 分别核对真正退出和写入故障。

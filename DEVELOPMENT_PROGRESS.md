@@ -774,6 +774,12 @@ Base 的三个新增归档来源在固定两高度共返回六次证明窗口超
 
 Solana 已核对留存的同节点原件及严格入口。主网三组合可共用一组覆盖三池的连续双 Bank，并另留一组范围交接。两组都须附同候选正常 owner 的 Kafka 原件、独立 finalized 见证及独立批准的池清单。本机留存的同节点联验使用本地链。主网覆盖仍为 13/16。 [Solana 采集合同](chain-parser-rust/docs/normal-yellowstone-recovery.md) · [本地同节点原件](integration/artifacts/local/parser-round65/local-agave-kafka-clock-fixed/capture-report.json)
 
+### 解析阶段集中验收第七十八轮（2026-12-09）
+
+Go 和 Rust 正常 owner 的租约、当前快照和发布授权同时校验同一 PostgreSQL 会话可写。仍连通的只读旧会话失去授权，已确认只读的连接退出使用，后续操作从可写端点取连接。已发送的写入按原结果返回，只有调用方的下一次操作才会重新发起。Go 采集器通过显式观察接口读取检查点和依赖原件。 [PostgreSQL 取证与配置](integration/README.md#kafka-与-postgresql-恢复原件)
+
+真实 PostgreSQL 16 联验中，Go 和 Rust 均拒绝仍在恢复的物理热备。已打开的会话转只读后，两端都验证了读权威撤销、失败写入未重放及新连接恢复。停止隔离主库并提升同一物理备库后，重复验证两端可提交。Go mTLS 测试和 Rust 8 项控制面测试通过。Go 正常 owner 验证失权后的 HTTP 读取限制，Rust 正常 owner 使用晋升后的库以及真实 Kafka 完成发布、撤权、重启与恢复。共享协议、契约及服务边界通过。现场切换和灾备验收仍需同候选原件，主网严格覆盖仍为 13/16。 [Go 控制面](integration/artifacts/local/parser-round78/go-control.log) · [Rust 控制面](integration/artifacts/local/parser-round78/rust-control.log) · [物理晋升](integration/artifacts/local/parser-round78/acceptance/physical/promotion.json) · [Go 正常 owner](integration/artifacts/local/parser-round78/go-owner.log) · [Rust 正常 owner](integration/artifacts/local/parser-round78/rust-owner.log)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

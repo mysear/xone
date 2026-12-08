@@ -86,7 +86,7 @@ func runParserDependencyObservation(args []string) error {
 	timeout := time.Duration(config.TimeoutMS) * time.Millisecond
 	connect, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	pg, err := control.OpenConfigured(connect, strings.TrimSpace(string(dsn)), filepath.Dir(dsnPath), config.AllowPlaintext)
+	pg, err := control.OpenObserverConfigured(connect, strings.TrimSpace(string(dsn)), filepath.Dir(dsnPath), config.AllowPlaintext)
 	if err != nil {
 		return errors.New("EVIDENCE_DEPENDENCY_POSTGRES_CONNECT")
 	}

@@ -181,7 +181,7 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(config.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	pg, err := control.OpenConfigured(ctx, strings.TrimSpace(string(dsn)), filepath.Dir(dsnPath), config.AllowPlaintext)
+	pg, err := control.OpenObserverConfigured(ctx, strings.TrimSpace(string(dsn)), filepath.Dir(dsnPath), config.AllowPlaintext)
 	if err != nil {
 		return report, nil, err
 	}
