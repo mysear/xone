@@ -187,7 +187,13 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	chain := r.options.Chain
 	chain.Pools = []config.PoolConfig{poolConfig}
 	adapter := evm.Adapter{Client: client, Chain: chain, OPOriginProofFile: r.options.OPOriginProofFile, OPOriginMaxAgeMS: r.options.OPOriginMaxAgeMS}
-	block, pools, err := adapter.ReadState(ctx, fmt.Sprintf("0x%x", a.Height), false)
+	block, pools, err := adapter.ReadCatalogCandidateState(ctx, fmt.Sprintf("0x%x", a.Height), c.TickSpacing)
+	if err == evm.ErrV3PoolUninitialized {
+		if block.Number != a.Height || !rpc.SameEVMHash(block.Hash, a.Hash) {
+			return fail(ingest.ErrFactoryStale)
+		}
+		return fail(ingest.ErrFactoryCandidateDeferred)
+	}
 	if err != nil {
 		return fail(err)
 	}

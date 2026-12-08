@@ -576,6 +576,9 @@ pub struct YellowstoneConfig {
     pub require_native_receipt_witness: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_native_receipt_details_witness: bool,
+    /// Operator-selected independent finalized JSON-RPC providers, in fallback order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finalized_witness_rpc_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failover_sources: Vec<YellowstoneSourceConfig>,
     pub endpoint: String,
@@ -640,6 +643,7 @@ impl YellowstoneConfig {
         }
         if self.proto_commit != "10f0af69d150637d8e3eaaf83b179d640988dd3c"
             || self.failover_sources.len() > 7
+            || self.finalized_witness_rpc_urls.len() > 8
             || self.catalog_file.is_empty()
             || [
                 self.connect_timeout_ms,
@@ -667,6 +671,28 @@ impl YellowstoneConfig {
         let primary = self.primary_source();
         for source in std::iter::once(&primary).chain(&self.failover_sources) {
             if !ids.insert(&source.source_id) || !endpoints.insert(source.validate_endpoint()?) {
+                return Err(fail());
+            }
+        }
+        for endpoint in &self.finalized_witness_rpc_urls {
+            let url = url::Url::parse(endpoint).map_err(|_| fail())?;
+            let host = url.host_str().ok_or_else(fail)?;
+            let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+            if !(url.scheme() == "https"
+                || url.scheme() == "http" && self.allow_loopback_plaintext && loopback)
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(fail());
+            }
+            let host = host
+                .trim_end_matches('.')
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase();
+            let port = url.port_or_known_default().filter(|port| *port != 0).ok_or_else(fail)?;
+            if !endpoints.insert((host, port)) {
                 return Err(fail());
             }
         }

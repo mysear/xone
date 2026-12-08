@@ -11,6 +11,32 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+func TestUninitializedV3ProofRequiresCompleteZeroWords(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		layout v3StateLayout
+		keys   []string
+	}{
+		{"uniswap", uniswapV3StateLayout, []string{"0x00", "0x04"}},
+		{"pancake", pancakeV3StateLayout, []string{"0x00", "0x05", "0x01", "0x10008"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slots := tc.layout.uninitializedSlots()
+			if len(slots) != len(tc.keys) {
+				t.Fatalf("wrong slot count: %v", slots)
+			}
+			for i, slot := range slots {
+				if slot.key != common.HexToHash(tc.keys[i]) || !slot.matches("0x00") || slot.mask != (common.Hash{}) {
+					t.Fatalf("slot %s is not bound as a complete zero word", slot.key)
+				}
+				if slot.matches("0x01") {
+					t.Fatalf("nonzero storage accepted for %s", slot.key)
+				}
+			}
+		})
+	}
+}
+
 func TestUniswapV3ProofBindsLatestOracleAndPackedTicks(t *testing.T) {
 	state := &domain.V3State{
 		SqrtPriceX96: "79228162514264337593543950336", Tick: -1, Liquidity: "200",

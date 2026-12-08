@@ -99,6 +99,7 @@ type CatalogRuntime struct {
 	disk                    catalogDisk
 	revision                uint64
 	active, closed, blocked bool
+	onlineChecked           bool
 	anchor                  ingest.CatalogAnchor
 	discovery               *ingest.FactoryDiscovery
 	candidates              map[ingest.CatalogNamespace]map[string]ingest.FactoryCandidate
@@ -211,6 +212,7 @@ func runtimeDigest(s string) bool {
 	return err == nil && strings.Trim(s[2:], "0") != ""
 }
 func (r *CatalogRuntime) emptySnapshotsLocked() {
+	r.onlineChecked = false
 	r.online = RuntimeCatalogSnapshot{Namespace: ingest.CatalogOnline, Fence: r.disk.Fence, Revision: r.revision, Coverage: "bounded-verified-creation-events"}
 	r.history = RuntimeCatalogSnapshot{Namespace: ingest.CatalogHistory, Fence: r.disk.Fence, Revision: r.revision, Coverage: "bounded-verified-creation-events"}
 	r.online.LastError = "CATALOG_REVALIDATION_REQUIRED"
@@ -524,8 +526,20 @@ func (r *CatalogRuntime) admit(ctx context.Context, namespace ingest.CatalogName
 	err = r.check(ctx, revision)
 	if err != nil {
 		r.failAdmission(revision, namespace)
+		return err
 	}
-	return err
+	if namespace == ingest.CatalogOnline {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if revision != r.revision || !r.active || r.closed {
+			return ingest.ErrFactoryStale
+		}
+		r.onlineChecked = true
+		if !r.online.Ready {
+			r.online.LastError = "CATALOG_NO_INITIALIZED_POOL"
+		}
+	}
+	return nil
 }
 func (r *CatalogRuntime) failAdmission(revision uint64, namespace ingest.CatalogNamespace) {
 	r.mu.Lock()

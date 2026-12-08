@@ -1109,6 +1109,8 @@ pub struct CommittedWal {
     pub(crate) bank: crate::stream::BankId,
     pub(crate) blockhash: String,
     pub(crate) commit_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) finalized_witness: Option<crate::rpc::FinalizedBankWitness>,
 }
 const NATIVE_WAL_CHECKPOINT_KEY: &[u8] = b"scope/native-wal-checkpoint/v1";
 
@@ -1151,6 +1153,7 @@ impl CommittedWal {
             },
             blockhash: snapshot.reference.block.hash.clone(),
             commit_id: proof.commit_id.clone(),
+            finalized_witness: evidence.finalized_witness,
         })
     }
 }
@@ -1361,6 +1364,8 @@ struct StoredArchiveWal {
     bank: crate::stream::BankId,
     blockhash: String,
     commit_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finalized_witness: Option<crate::rpc::FinalizedBankWitness>,
 }
 
 #[derive(Serialize, Deserialize)]

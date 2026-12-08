@@ -73,12 +73,13 @@ func FactoryPoolStable(topic string) (bool, error) {
 }
 
 var (
-	ErrFactorySource    = errors.New("INGEST_FACTORY_SOURCE")
-	ErrFactoryEvent     = errors.New("INGEST_FACTORY_EVENT")
-	ErrFactoryCandidate = errors.New("INGEST_FACTORY_CANDIDATE")
-	ErrFactoryAdmission = errors.New("INGEST_FACTORY_CURRENT_ADMISSION")
-	ErrFactoryStale     = errors.New("INGEST_FACTORY_STALE_ANCHOR")
-	ErrFactoryBusy      = errors.New("INGEST_FACTORY_ACTOR_RUNNING")
+	ErrFactorySource            = errors.New("INGEST_FACTORY_SOURCE")
+	ErrFactoryEvent             = errors.New("INGEST_FACTORY_EVENT")
+	ErrFactoryCandidate         = errors.New("INGEST_FACTORY_CANDIDATE")
+	ErrFactoryAdmission         = errors.New("INGEST_FACTORY_CURRENT_ADMISSION")
+	ErrFactoryCandidateDeferred = errors.New("INGEST_FACTORY_CANDIDATE_DEFERRED")
+	ErrFactoryStale             = errors.New("INGEST_FACTORY_STALE_ANCHOR")
+	ErrFactoryBusy              = errors.New("INGEST_FACTORY_ACTOR_RUNNING")
 )
 
 type FactorySource struct {
@@ -567,7 +568,8 @@ func (d *FactoryDiscovery) Admit(ctx context.Context, namespace CatalogNamespace
 			continue
 		}
 		seen[key] = candidate
-		if previous, exists := directory[key]; exists && !reset {
+		previous, exists := directory[key]
+		if exists && !reset {
 			if previous.Candidate != candidate {
 				return ErrFactoryCandidate
 			}
@@ -577,15 +579,20 @@ func (d *FactoryDiscovery) Admit(ctx context.Context, namespace CatalogNamespace
 			if previous.At == anchor {
 				continue
 			}
-		} else {
-			added++
 		}
 		admission, err := d.options.ReadCurrent(ctx, candidate, anchor)
+		if err == ErrFactoryCandidateDeferred {
+			// The creation proof remains verified. Retry at the next anchor.
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		if admission.Candidate != candidate || admission.At != anchor || !validHeadHash(admission.StateDigest) {
 			return ErrFactoryAdmission
+		}
+		if !exists || reset {
+			added++
 		}
 		staged = append(staged, admission)
 	}

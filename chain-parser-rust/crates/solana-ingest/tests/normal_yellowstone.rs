@@ -1226,6 +1226,87 @@ async fn independent_manifest_version_dependency_digest_and_freshness_are_requir
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_finalized_rpc_witness_gates_publication_and_cold_recovery() {
+    let mut h = Harness::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let witness_url = format!("http://{}", listener.local_addr().unwrap());
+    let witness_config = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    witness_config.finalized_witness_rpc_urls = vec![witness_config.endpoint.clone()];
+    assert!(witness_config.validate().is_err());
+    witness_config.finalized_witness_rpc_urls = vec![witness_url.clone()];
+    witness_config.validate().unwrap();
+
+    let expected_genesis = h.catalog.genesis_hash.clone();
+    let wrong_parent_slot = Arc::new(AtomicU64::new(0));
+    let reported_parent = wrong_parent_slot.clone();
+    let handler = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let genesis = expected_genesis.clone();
+            let reported_parent = reported_parent.load(Ordering::Relaxed);
+            async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "getGenesisHash" => json!(genesis),
+                    "getSlot" => {
+                        assert_eq!(request["params"][0]["commitment"], "finalized");
+                        json!(101)
+                    }
+                    "getBlock" => {
+                        let slot = request["params"][0].as_u64().unwrap();
+                        assert_eq!(request["params"][1]["commitment"], "finalized");
+                        assert_eq!(request["params"][1]["transactionDetails"], "none");
+                        // Only the parent slot disagrees. Checking hashes alone is insufficient.
+                        json!({"blockhash":blockhash(slot),"previousBlockhash":blockhash(slot-1),
+                            "parentSlot":if reported_parent == 0 { slot-1 } else { reported_parent }})
+                    }
+                    _ => panic!("unexpected witness RPC request {request}"),
+                };
+                axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            }
+        }),
+    );
+    let witness_server = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = h.connection().await;
+    h.save_manifest(&h.manifest(&first, 100));
+    h.send_block(&first, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(100)).await;
+    let snapshot: Value = baseline(&url).await.error_for_status().unwrap().json().await.unwrap();
+    let source: Value = serde_json::from_str(snapshot["source"].as_str().unwrap()).unwrap();
+    assert_eq!(source["finalized_witness"], json!({
+        "source_sha256":hex::encode(Sha256::digest(witness_url.as_bytes())),
+        "slot":100,"blockhash":blockhash(100),"parent_slot":99,"previous_blockhash":blockhash(99),
+    }));
+    parser.close().await;
+    http.close().await;
+    drop(parser);
+    drop(first);
+
+    wrong_parent_slot.store(99, Ordering::Relaxed);
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let conflicting = h.connection().await;
+    h.save_manifest(&h.manifest(&conflicting, 101));
+    h.send_block(&conflicting, 101, true).await;
+    wait(&parser, |s| s.last_error == "STREAM_FINALIZED_WITNESS_CONFLICT").await;
+    assert!(!baseline(&url).await.status().is_success());
+
+    wrong_parent_slot.store(0, Ordering::Relaxed);
+    let recovered = h.connection().await;
+    h.save_manifest(&h.manifest(&recovered, 101));
+    h.send_block(&recovered, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
+    assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.close().await;
+    witness_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_required_live_transaction_witness_cannot_be_replaced_by_an_account_manifest() {
     let mut h = Harness::new().await;
     h.cfg

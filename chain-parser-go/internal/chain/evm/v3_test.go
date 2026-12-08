@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -195,10 +196,12 @@ func TestV3TickBatchPreservesCallerAnchorOrderAndTail(t *testing.T) {
 	}
 }
 func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
-	for _, mode := range []string{"ok", "code", "missing-tick", "bad-net", "locked", "anchor", "word-budget", "minimum-price", "pancake-ok", "pancake-lm", "pancake-bad-protocol-fee", "uniswap-wide-protocol-fee", "slipstream-ok", "slipstream-module", "slipstream-unstaked-module", "slipstream-clone-unpinned", "factory-code-ok", "factory-code-mismatch", "swap-fees", "swap-fees-wide", "swap-oracle", "swap-oracle-uninitialized"} {
+	for _, mode := range []string{"ok", "code", "missing-tick", "bad-net", "locked", "anchor", "word-budget", "minimum-price", "pancake-ok", "pancake-lm", "pancake-bad-protocol-fee", "uniswap-wide-protocol-fee", "slipstream-ok", "slipstream-module", "slipstream-unstaked-module", "slipstream-clone-unpinned", "factory-code-ok", "factory-code-mismatch", "swap-fees", "swap-fees-wide", "swap-oracle", "swap-oracle-uninitialized", "ordinary-uninitialized", "catalog-uninitialized", "catalog-uninitialized-reorg", "catalog-invalid-zero", "catalog-wrong-spacing"} {
 		t.Run(mode, func(t *testing.T) {
 			captureSwapFees := strings.HasPrefix(mode, "swap-fees")
 			captureOracle := strings.HasPrefix(mode, "swap-oracle")
+			catalogCandidate := strings.HasPrefix(mode, "catalog-")
+			pending := catalogCandidate || mode == "ordinary-uninitialized"
 			fixture := "../../../test/contracts/v3-state.json"
 			if mode == "minimum-price" {
 				fixture = "../../../test/contracts/v3-minimum-state.json"
@@ -251,7 +254,7 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 				case "eth_getBlockByNumber":
 					headers++
 					hash := "0x" + strings.Repeat("1", 64)
-					if mode == "anchor" && headers > 1 {
+					if (mode == "anchor" || mode == "catalog-uninitialized-reorg") && headers > 1 {
 						hash = "0x" + strings.Repeat("2", 64)
 					}
 					out = map[string]any{"number": "0x64", "hash": hash, "parentHash": "0x" + strings.Repeat("0", 64), "timestamp": "0x64", "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
@@ -300,6 +303,9 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 						out = "0x" + abiInt(int64(pool.V3.TickSpacing))
 					case "0x1a686502":
 						out = "0x" + fmt.Sprintf("%064x", pool.V3.Liquidity.Big())
+						if pending {
+							out = "0x" + abiInt(0)
+						}
 					case singletonSelector("feeGrowthGlobal0X128()"):
 						out = "0x" + abiInt(101)
 					case singletonSelector("feeGrowthGlobal1X128()"):
@@ -336,6 +342,12 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 						}
 						if strings.HasPrefix(mode, "slipstream-") {
 							out = "0x" + fmt.Sprintf("%064x", pool.V3.SqrtPriceX96.Big()) + abiInt(int64(pool.V3.Tick)) + abiInt(0) + abiInt(1) + abiInt(1) + abiInt(unlocked)
+						}
+						if pending {
+							out = "0x" + strings.Repeat("0", 7*64)
+							if mode == "catalog-invalid-zero" {
+								out = "0x" + strings.Repeat("0", 6*64) + abiInt(1)
+							}
 						}
 					case "0x5339c296":
 						arg, _ := new(big.Int).SetString(call["data"][10:], 16)
@@ -396,7 +408,21 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 			}))
 			defer server.Close()
 			a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: config.Chain{Key: pool.ChainKey, Pools: []config.PoolConfig{cfg}, UniswapV3SwapFees: captureSwapFees, UniswapV3SwapOracle: captureOracle}}
+			if catalogCandidate {
+				spacing := pool.V3.TickSpacing
+				if mode == "catalog-wrong-spacing" {
+					spacing++
+				}
+				ref, found, err := a.ReadCatalogCandidateState(context.Background(), "0x64", spacing)
+				if err == nil || len(found) != 0 || ref.Number != 100 || errors.Is(err, ErrV3PoolUninitialized) != (mode == "catalog-uninitialized") {
+					t.Fatalf("incorrect candidate qualification: %+v %+v %v", ref, found, err)
+				}
+				return
+			}
 			_, pools, e := a.ReadState(context.Background(), "latest", true)
+			if errors.Is(e, ErrV3PoolUninitialized) {
+				t.Fatal("normal state read accepted a catalog-only result")
+			}
 			if mode != "ok" && mode != "minimum-price" && mode != "pancake-ok" && mode != "slipstream-ok" && mode != "factory-code-ok" && mode != "swap-fees" && mode != "swap-oracle" {
 				if e == nil {
 					t.Fatal("bad V3 state accepted", mode)

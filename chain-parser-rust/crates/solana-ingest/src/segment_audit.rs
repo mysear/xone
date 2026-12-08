@@ -33,6 +33,8 @@ struct ArchivedCommit {
     bank: BankId,
     blockhash: String,
     commit_id: String,
+    #[serde(default)]
+    finalized_witness: Option<crate::rpc::FinalizedBankWitness>,
 }
 
 fn native_inventory(
@@ -866,7 +868,17 @@ fn replay_archived_segment(
     {
         return Err(err("WAL_SEGMENT_TERMINAL_BANK"));
     }
-    let summary = json!({
+    if commit.finalized_witness.as_ref().is_some_and(|witness| {
+        !witness.matches_bank(
+            last.bank.slot,
+            &last.blockhash,
+            last.parent_bank.slot,
+            &last.parent_blockhash,
+        )
+    }) {
+        return Err(err("WAL_SEGMENT_FINALIZED_WITNESS_CONFLICT"));
+    }
+    let mut summary = json!({
         "scope":"offline-native-wal-segment",
         "evidence_only":true,
         "chain":chain_key,
@@ -878,6 +890,10 @@ fn replay_archived_segment(
         "frames_outside_assembled_ranges":replay.unassembled_frames,
         "banks":replay.banks,
     });
+    if let Some(witness) = commit.finalized_witness {
+        summary["finalized_witness"] = serde_json::to_value(witness)
+            .map_err(|_| err("WAL_SEGMENT_FINALIZED_WITNESS_ENCODING"))?;
+    }
     let selected = target_banks
         .iter()
         .map(|pin| {

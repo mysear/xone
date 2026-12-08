@@ -17,8 +17,17 @@ import (
 )
 
 // runtimeDiscoveryBlock selects one durable block at a time from a journal
-// record. A replacement branch can span multiple worker deadlines.
+// record. A settlement or replacement branch can span multiple worker deadlines.
 func (s *Service) runtimeDiscoveryBlock(ctx context.Context, ch config.Chain, record domain.Record, processed int) (domain.BlockRef, bool, error) {
+	if record.Kind == "BLOCK_COMMIT" && record.NormalizedFacts != nil &&
+		domain.IsAvalancheSettlementDecoder(record.NormalizedFacts.DecoderVersion) {
+		blocks := record.NormalizedFacts.Blocks
+		tip := record.Reference.Block
+		if ch.Key != "evm:43114" || tip.ChainKey != ch.Key || processed < 0 || processed >= len(blocks) || blocks[len(blocks)-1].Block != tip {
+			return domain.BlockRef{}, false, ingest.ErrCorrupt
+		}
+		return blocks[processed].Block, processed+1 == len(blocks), nil
+	}
 	if record.Kind != "REORG_COMMIT" {
 		if processed != 0 {
 			return domain.BlockRef{}, false, ingest.ErrCorrupt

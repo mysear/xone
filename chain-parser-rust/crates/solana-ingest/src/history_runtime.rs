@@ -1098,7 +1098,7 @@ fn validate_header_fields(
     }
     Ok(())
 }
-fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
+pub(crate) fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
     let h = v["blockhash"]
         .as_str()
         .ok_or_else(|| err("HISTORY_BLOCK_HEADER"))?;
@@ -1117,6 +1117,17 @@ fn header(slot: u64, v: &Value, now: u64) -> Result<(String, u64, String)> {
     }
     validate_header_fields(slot, h, p, parent, time, now)?;
     Ok((h.into(), parent, p.into()))
+}
+
+pub(crate) fn finalized_header_params(slot: u64) -> Value {
+    finalized_block_params(slot, "none")
+}
+
+fn finalized_block_params(slot: u64, details: &str) -> Value {
+    json!([slot, {
+        "encoding":"json","transactionDetails":details,"rewards":false,
+        "commitment":"finalized","maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
+    }])
 }
 
 type BlockTimeAndHeight = (Option<u64>, Option<u64>);
@@ -2370,17 +2381,10 @@ impl PublicSource {
         value(&self.receipt(method, params).await?)
     }
 
-    fn block_params(slot: u64, details: &str) -> Value {
-        json!([slot, {
-            "encoding":"json","transactionDetails":details,"rewards":false,
-            "commitment":"finalized","maxSupportedTransactionVersion":MAX_HISTORY_TRANSACTION_VERSION
-        }])
-    }
-
     async fn block_receipts(&self, slot: u64) -> Result<[RpcReceipt; 2]> {
         let (full, signatures) = tokio::try_join!(
-            self.receipt("getBlock", Self::block_params(slot, "full")),
-            self.receipt("getBlock", Self::block_params(slot, "signatures")),
+            self.receipt("getBlock", finalized_block_params(slot, "full")),
+            self.receipt("getBlock", finalized_block_params(slot, "signatures")),
         )?;
         Ok([full, signatures])
     }
@@ -2543,7 +2547,7 @@ impl PublicSource {
     }
 
     async fn header_receipt(&self, slot: u64) -> Result<RpcReceipt> {
-        self.receipt("getBlock", Self::block_params(slot, "none")).await
+        self.receipt("getBlock", finalized_header_params(slot)).await
     }
 
     async fn verify_restore_anchor(
@@ -2559,7 +2563,7 @@ impl PublicSource {
         let receipt = self
             .receipt_with_reserve(
                 "getBlock",
-                Self::block_params(slot, details),
+                finalized_block_params(slot, details),
                 closing_reserve,
             )
             .await?;

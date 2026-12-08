@@ -175,6 +175,8 @@ func officialV3ReadFixture(t *testing.T, mode string) (*CatalogRuntime, *rpc.Cli
 		genesis = runtimeHash("a")
 	}
 	anchor := ingest.CatalogAnchor{Chain: "evm:1", Height: 18000000, Hash: runtimeHash("c"), Generation: 1}
+	deferred := mode == "deferred" || mode == "deferred-both"
+	nextHash := runtimeHash("e")
 	word := func(n string) string {
 		x, ok := new(big.Int).SetString(n, 10)
 		if !ok {
@@ -190,15 +192,19 @@ func officialV3ReadFixture(t *testing.T, mode string) (*CatalogRuntime, *rpc.Cli
 			Params []json.RawMessage `json:"params"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&q)
+		var stateHash string
 		if q.Method == "eth_call" || q.Method == "eth_getCode" || q.Method == "eth_getBalance" || q.Method == "eth_getStorageAt" {
 			index := 1
 			if q.Method == "eth_getStorageAt" {
 				index = 2
 			}
 			var selector map[string]any
-			if len(q.Params) > index && json.Unmarshal(q.Params[index], &selector) == nil && selector["blockHash"] != anchor.Hash && selector["blockHash"] != runtimeHash("b") {
-				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "error": map[string]any{"code": -32001, "message": "unknown block"}})
-				return
+			if len(q.Params) > index && json.Unmarshal(q.Params[index], &selector) == nil {
+				stateHash, _ = selector["blockHash"].(string)
+				if stateHash != anchor.Hash && stateHash != runtimeHash("b") && (!deferred || stateHash != nextHash) {
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "error": map[string]any{"code": -32001, "message": "unknown block"}})
+					return
+				}
 			}
 		}
 		var result any
@@ -207,6 +213,9 @@ func officialV3ReadFixture(t *testing.T, mode string) (*CatalogRuntime, *rpc.Cli
 			result = "0x1"
 		case "eth_blockNumber":
 			result = fmt.Sprintf("0x%x", anchor.Height)
+			if deferred {
+				result = fmt.Sprintf("0x%x", anchor.Height+1)
+			}
 		case "eth_getBalance":
 			result = "0x1"
 		case "eth_getStorageAt":
@@ -220,6 +229,9 @@ func officialV3ReadFixture(t *testing.T, mode string) (*CatalogRuntime, *rpc.Cli
 			}
 			if tag == "0xc65d40" {
 				number, hash = 13000000, runtimeHash("b")
+			}
+			if deferred && tag == fmt.Sprintf("0x%x", anchor.Height+1) {
+				number, hash = anchor.Height+1, nextHash
 			}
 			result = evm.RawBlock{Number: fmt.Sprintf("0x%x", number), Hash: hash, ParentHash: runtimeHash("d"), Timestamp: "0x1", Transactions: []string{}}
 		case "eth_getCode":
@@ -273,6 +285,7 @@ func officialV3ReadFixture(t *testing.T, mode string) (*CatalogRuntime, *rpc.Cli
 				if p.Address != to {
 					continue
 				}
+				uninitialized := deferred && stateHash == anchor.Hash && (mode == "deferred-both" || p.Address == pools[0].Address)
 				switch data[:10] {
 				case "0xc45a0155":
 					result = addr(factory)
@@ -303,8 +316,14 @@ func officialV3ReadFixture(t *testing.T, mode string) (*CatalogRuntime, *rpc.Cli
 					}
 				case "0x3850c7bd":
 					result = word("79228162514264337593543950336") + strings.TrimPrefix(word("0"), "0x") + strings.TrimPrefix(word("0"), "0x") + strings.TrimPrefix(word("1"), "0x") + strings.TrimPrefix(word("1"), "0x") + strings.TrimPrefix(word("0"), "0x") + strings.TrimPrefix(word("1"), "0x")
+					if uninitialized {
+						result = "0x" + strings.Repeat("0", 7*64)
+					}
 				case "0x1a686502":
 					result = word("1000000")
+					if uninitialized {
+						result = word("0")
+					}
 				case "0x5339c296":
 					result = word("0")
 				default:
@@ -370,7 +389,21 @@ func TestOfficialV3LegacySingleHashRemainsStrict(t *testing.T) {
 }
 
 func TestOfficialV3TemplateEvidencePersistsButRestartRequiresCurrentAdmission(t *testing.T) {
-	observed, client, candidates, anchor := officialV3ReadFixture(t, "")
+	for _, mode := range []struct {
+		name, fixture string
+		initialized   int
+	}{
+		{name: "initialized", initialized: 2},
+		{name: "one deferred", fixture: "deferred", initialized: 1},
+		{name: "all deferred", fixture: "deferred-both", initialized: 0},
+	} {
+		t.Run(mode.name, func(t *testing.T) { checkOfficialV3RestartAdmission(t, mode.fixture, mode.initialized) })
+	}
+}
+
+func checkOfficialV3RestartAdmission(t *testing.T, mode string, initialized int) {
+	t.Helper()
+	observed, client, candidates, anchor := officialV3ReadFixture(t, mode)
 	f := catalogFixture(t)
 	options := f.options
 	options.Chain = observed.options.Chain
@@ -417,24 +450,29 @@ func TestOfficialV3TemplateEvidencePersistsButRestartRequiresCurrentAdmission(t 
 		t.Fatal(err)
 	}
 	snapshot := runtime.CatalogSnapshot(ingest.CatalogOnline)
-	if !snapshot.Ready || len(snapshot.Entries) != 2 {
+	if snapshot.Ready != (initialized > 0) || len(snapshot.Entries) != initialized || !runtime.onlineChecked {
 		t.Fatal(snapshot)
 	}
-	if verified, total := runtime.officialTemplatePoolCounts(); verified != 2 || total != 2 {
+	if verified, total := runtime.officialTemplatePoolCounts(); verified != initialized || total != initialized {
 		t.Fatal(verified, total)
 	}
-	snapshot.Entries[0].TemplateBinding.ActualRuntimeSHA256 = "tampered"
-	if runtime.CatalogSnapshot(ingest.CatalogOnline).Entries[0].TemplateBinding.ActualRuntimeSHA256 == "tampered" {
-		t.Fatal("mutable template binding escaped snapshot")
-	}
-	ids := []string{candidates[0].Pool, candidates[1].Pool}
-	frozen, err := runtime.Freeze(context.Background(), fence, ids)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frozen.Entries[0].TemplateBinding.CompilerSHA256 = "tampered"
-	if runtime.ValidateFrozen(context.Background(), frozen) == nil {
-		t.Fatal("tampered template proof authorized final scope")
+	if initialized > 0 {
+		snapshot.Entries[0].TemplateBinding.ActualRuntimeSHA256 = "tampered"
+		if runtime.CatalogSnapshot(ingest.CatalogOnline).Entries[0].TemplateBinding.ActualRuntimeSHA256 == "tampered" {
+			t.Fatal("mutable template binding escaped snapshot")
+		}
+		ids := make([]string, 0, len(snapshot.Entries))
+		for _, entry := range snapshot.Entries {
+			ids = append(ids, entry.Config.ID)
+		}
+		frozen, err := runtime.Freeze(context.Background(), fence, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frozen.Entries[0].TemplateBinding.CompilerSHA256 = "tampered"
+		if runtime.ValidateFrozen(context.Background(), frozen) == nil {
+			t.Fatal("tampered template proof authorized final scope")
+		}
 	}
 	if err = runtime.Close(); err != nil {
 		t.Fatal(err)
@@ -443,13 +481,20 @@ func TestOfficialV3TemplateEvidencePersistsButRestartRequiresCurrentAdmission(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runtime.disk.Online) != 2 || runtime.disk.Online[0].TemplateBinding == nil || runtime.disk.Online[0].TemplateBinding.CompilerSHA256 != config.OfficialV3CompilerSHA256 {
+	if len(runtime.disk.Online) != initialized || initialized > 0 && (runtime.disk.Online[0].TemplateBinding == nil || runtime.disk.Online[0].TemplateBinding.CompilerSHA256 != config.OfficialV3CompilerSHA256) {
 		t.Fatal("template evidence not durable")
+	}
+	if len(runtime.disk.Blocks) != 1 || runtime.disk.Blocks[0].Block.Raw != block.Raw {
+		t.Fatal("deferred creation evidence was not persisted")
 	}
 	if runtime.CatalogSnapshot(ingest.CatalogOnline).Ready {
 		t.Fatal("saved numeric state trusted on restart")
 	}
 	anchor.Generation, fence.WriterEpoch, fence.Generation = 2, 2, 2
+	if mode != "" {
+		anchor.Height++
+		anchor.Hash = runtimeHash("e")
+	}
 	if err = runtime.Revalidate(context.Background(), anchor, fence); err != nil {
 		t.Fatal(err)
 	}

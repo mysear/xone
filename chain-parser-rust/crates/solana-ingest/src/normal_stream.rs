@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     async_frame_wal::StreamWalWriter,
     bank_manifest::{AdmittedCatalog, BankManifest, VerifiedManifest},
+    rpc::FinalizedBankWitness,
     stream::*,
     yellowstone::{Subscription, TransportConfig},
 };
@@ -66,6 +67,8 @@ pub struct StreamEvidence {
     pub(crate) intermediate_manifests: Vec<crate::owner_scope::NativeManifestRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bank_account_state: Option<BankAccountState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finalized_witness: Option<FinalizedBankWitness>,
     pub catalog_revision: u64,
     pub catalog_identity: String,
 }
@@ -198,6 +201,13 @@ impl Parser {
         {
             return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
         }
+        if !cfg.finalized_witness_rpc_urls.is_empty()
+            && evidence.finalized_witness.as_ref().is_none_or(|witness| {
+                !witness.admitted_by(&cfg.finalized_witness_rpc_urls, &snapshot.reference.block)
+            })
+        {
+            return Err(err("STREAM_FINALIZED_WITNESS_REQUIRED"));
+        }
         require_fresh(self, snapshot.reference.block.timestamp_ms)
     }
     pub(super) async fn run_stream(
@@ -319,7 +329,10 @@ impl Parser {
                     | "YELLOWSTONE_CONNECT_DEADLINE"
                     | "YELLOWSTONE_NOT_READY"
                     | "YELLOWSTONE_SUBSCRIBE_UNAVAILABLE"
-                    | "YELLOWSTONE_SUBSCRIBE_DEADLINE",
+                    | "YELLOWSTONE_SUBSCRIBE_DEADLINE"
+                    | "STREAM_FINALIZED_WITNESS_UNAVAILABLE"
+                    | "STREAM_FINALIZED_WITNESS_GENESIS"
+                    | "STREAM_FINALIZED_WITNESS_CONFLICT",
                 ) => previous_replay,
                 Some("STREAM_SCOPE_CHANGED" | "STREAM_ADMITTED_CATALOG_CHANGED") => false,
                 _ => was_live,
@@ -1061,6 +1074,24 @@ impl Parser {
                         });
                         continue;
                     }
+                    let finalized_witness = if cfg.finalized_witness_rpc_urls.is_empty() {
+                        None
+                    } else {
+                        self.stream_update(&chain.key, |s| s.phase = "AWAITING_FINALIZED_WITNESS".into());
+                        let witness_budget = Duration::from_millis(cfg.connect_timeout_ms.min(cfg.idle_timeout_ms));
+                        let witness_deadline = (tokio::time::Instant::now() + witness_budget)
+                            .min(stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover).0);
+                        Some(tokio::select! {
+                            biased;
+                            _ = stop.wait_for(|closed| *closed) => return Ok(()),
+                            result = self.rpc.finalized_bank_witness(
+                                &cfg.finalized_witness_rpc_urls,
+                                &chain.genesis_hash,
+                                &committed,
+                                witness_deadline,
+                            ) => result?,
+                        })
+                    };
                     finalized_block_deadline = None;
                     let full=Arc::new(committed);
                     let material=ScopeMaterial{chain:admitted.clone(),bank:full,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
@@ -1089,6 +1120,7 @@ impl Parser {
                         bank_account_state: Some(bank_account_state(
                             &material.bank.accounts, || check_account_state_stop(stop),
                         )?),
+                        finalized_witness,
                         catalog_revision: catalog.revision,
                         catalog_identity: identity.clone(),
                     };
@@ -1396,6 +1428,7 @@ fn failover_eligible(code: &str) -> bool {
                 | "STREAM_FINALIZED_PARENT_STATE_CONFLICT"
                 | "STREAM_FINALIZED_BANK_REGRESSION"
                 | "STREAM_FINALIZED_BANK_STATE_CONFLICT"
+                | "STREAM_FINALIZED_WITNESS_CONFLICT"
         )
 }
 

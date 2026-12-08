@@ -6,6 +6,45 @@ import (
 	"testing"
 )
 
+func TestFactoryDefersOneCandidateWithoutBlockingHealthyAdmission(t *testing.T) {
+	d, block, published := factoryFixture(t)
+	d.options.Limits.MaxPools = 1
+	second := block.Receipts[0].Logs[0]
+	second.LogIndex = 1
+	second.Data = "0x" + factoryWord(21) + factoryWord(2)
+	block.Receipts[0].Logs = append(block.Receipts[0].Logs, second)
+	ctx := context.Background()
+	candidates, err := d.Discover(ctx, block)
+	if err != nil || len(candidates) != 2 {
+		t.Fatal(candidates, err)
+	}
+	validRead := d.options.ReadCurrent
+	d.options.ReadCurrent = func(ctx context.Context, candidate FactoryCandidate, anchor CatalogAnchor) (PoolAdmission, error) {
+		if candidate.Pool == factoryAddr(20) {
+			return PoolAdmission{}, ErrFactoryCandidateDeferred
+		}
+		return validRead(ctx, candidate, anchor)
+	}
+	anchor := CatalogAnchor{Chain: block.Chain, Height: 10, Hash: headHash("ee"), Generation: 1}
+	if err = d.Admit(ctx, CatalogOnline, anchor, candidates); err != nil {
+		t.Fatal(err)
+	}
+	got := d.Snapshot(CatalogOnline)
+	if len(got) != 1 || got[0].Candidate.Pool != factoryAddr(21) || published.Load() != 1 {
+		t.Fatalf("deferred candidate consumed healthy admission capacity: %+v", got)
+	}
+	proofErr := errors.New("bad current proof")
+	d.options.ReadCurrent = func(ctx context.Context, candidate FactoryCandidate, anchor CatalogAnchor) (PoolAdmission, error) {
+		if candidate.Pool == factoryAddr(20) {
+			return PoolAdmission{}, errors.Join(ErrFactoryCandidateDeferred, proofErr)
+		}
+		return validRead(ctx, candidate, anchor)
+	}
+	if err = d.Admit(ctx, CatalogOnline, anchor, candidates); !errors.Is(err, proofErr) || published.Load() != 1 {
+		t.Fatalf("proof failure downgraded to candidate deferral: %v", err)
+	}
+}
+
 func TestFactoryGlobalGenerationAndRevocation(t *testing.T) {
 	d, b, _ := factoryFixture(t)
 	candidates, err := d.Discover(context.Background(), b)

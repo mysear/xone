@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,10 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/rpc"
 )
+
+var ErrV3PoolUninitialized = errors.New("V3_POOL_UNINITIALIZED")
+
+type v3CatalogCandidateKey struct{}
 
 var (
 	v3InitializeTopic = crypto.Keccak256Hash([]byte("Initialize(uint160,int24)")).Hex()
@@ -403,6 +408,8 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	if p.Protocol == "aerodrome-slipstream" {
 		slotWords = 6
 	}
+	candidateSpacing, catalogCandidate := ctx.Value(v3CatalogCandidateKey{}).(int32)
+	allowUninitialized := catalogCandidate && candidateSpacing > 0 && options.expectedPancakeLm == "" && (p.Protocol == "uniswap-v3" || p.Protocol == "pancake-v3")
 	var price, tick *big.Int
 	slot, e := reader.callValidated(ctx, "0x3850c7bd", slotWords, func(slot []byte) error {
 		var err error
@@ -413,6 +420,9 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		tick, err = wordInt(slot[32:64], 24)
 		if err != nil {
 			return errors.New("V3_TICK_RANGE")
+		}
+		if allowUninitialized && price.Sign() == 0 && bytes.Equal(slot, make([]byte, len(slot))) {
+			return nil
 		}
 		if err = domain.ValidateV3PriceTick(price, int32(tick.Int64())); err != nil {
 			return err
@@ -472,6 +482,16 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		}
 	}
 	state := &domain.V3State{Implementation: v.ExpectedImplementation, ImplementationCodeSHA256: v.ExpectedImplementationCodeSHA256, FactoryCodeSHA256: v.ExpectedFactoryCodeSHA256, FeeProtocol: feeProtocol, SqrtPriceX96: domain.Amount(price.String()), Tick: int32(tick.Int64()), Liquidity: domain.Amount(liquidity.String()), TickSpacing: space, Factory: v.ExpectedFactory, CodeSHA256: v.ExpectedCodeSHA256, MaxSteps: v.MaxSteps, TickWords: []domain.V3BitmapWord{}}
+	pool := domain.Pool{ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: fee.Uint64(), FeeDenominator: 1000000, AdapterVersion: profile.AdapterVersion, TokenBehavior: "standard", V3: state}
+	if price.Sign() == 0 {
+		if space != candidateSpacing {
+			return domain.Pool{}, errors.New("V3_SPACING_MISMATCH")
+		}
+		if liquidity.Sign() != 0 {
+			return domain.Pool{}, errors.New("V3_UNINITIALIZED_LIQUIDITY")
+		}
+		return pool, ErrV3PoolUninitialized
+	}
 	center := floorDiv(floorDiv(state.Tick, space), 256)
 	lower := center - int32(v.TickWordRadius)
 	upper := center + int32(v.TickWordRadius)
@@ -537,7 +557,6 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 	if e != nil {
 		return domain.Pool{}, e
 	}
-	pool := domain.Pool{ChainKey: a.Chain.Key, PoolID: p.ID, Protocol: p.Protocol, Token0: p.Token0, Token1: p.Token1, Reserve0: "0", Reserve1: "0", FeeNumerator: fee.Uint64(), FeeDenominator: 1000000, AdapterVersion: profile.AdapterVersion, TokenBehavior: "standard", V3: state}
 	return pool, pool.Validate()
 }
 

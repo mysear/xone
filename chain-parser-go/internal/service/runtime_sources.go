@@ -357,7 +357,7 @@ func (s *Service) ensureRuntimeCatalogAnchor(ctx context.Context, ch config.Chai
 	catalog.mu.Lock()
 	// begin installs the anchor before candidate admission. A retry can
 	// reuse it only if online admission completed or there is no work.
-	onlineAdmitted := catalog.online.Ready || len(catalog.candidates[ingest.CatalogOnline]) == 0
+	onlineAdmitted := catalog.onlineChecked || len(catalog.candidates[ingest.CatalogOnline]) == 0
 	same := catalog.active && !catalog.blocked && !catalog.closed &&
 		catalog.disk.Fence == f && catalog.anchor == a && onlineAdmitted
 	catalog.mu.Unlock()
@@ -923,7 +923,8 @@ type runtimeDiscoveryQueue struct {
 	Version int
 	Chain   string
 	Cursor  uint64
-	// ReorgProcessed counts replacement blocks consumed from Cursor+1.
+	// Keep the stored key for old queues. It counts blocks consumed from
+	// Cursor+1, including normal multi-block Avalanche settlements.
 	ReorgProcessed int `json:",omitempty"`
 	Boundary       domain.SnapshotRef
 	Covered        domain.SnapshotRef

@@ -1,5 +1,6 @@
 use crate::source_wal::{BaselineRead, Recorder, SourceWal, WalLimits};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,47 @@ pub struct Rpc {
     pub max_bytes: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FinalizedBankWitness {
+    pub source_sha256: String,
+    pub slot: u64,
+    pub blockhash: String,
+    pub parent_slot: u64,
+    pub previous_blockhash: String,
+}
+
+impl FinalizedBankWitness {
+    pub(crate) fn matches_bank(
+        &self,
+        slot: u64,
+        blockhash: &str,
+        parent_slot: u64,
+        previous_blockhash: &str,
+    ) -> bool {
+        self.slot == slot
+            && self.blockhash == blockhash
+            && self.parent_slot == parent_slot
+            && self.previous_blockhash == previous_blockhash
+            && parent_slot < slot
+            && self.source_sha256.len() == 64
+            && self.source_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }
+
+    pub(crate) fn admitted_by(&self, urls: &[String], block: &BlockRef) -> bool {
+        self.matches_bank(
+            block.number_or_slot,
+            &block.hash,
+            self.parent_slot,
+            &block.parent_hash,
+        ) && urls.iter().any(|url| source_fingerprint(url) == self.source_sha256)
+    }
+}
+
+fn source_fingerprint(url: &str) -> String {
+    hex::encode(Sha256::digest(url.as_bytes()))
+}
+
 pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
@@ -58,6 +100,93 @@ pub(crate) fn provider_deadline(deadline: Instant, remaining_providers: usize) -
 }
 
 impl Rpc {
+    pub(crate) async fn finalized_bank_witness(
+        &self,
+        urls: &[String],
+        genesis_hash: &str,
+        bank: &crate::stream::CommittedBank,
+        deadline: Instant,
+    ) -> Result<FinalizedBankWitness> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+        let mut unavailable = err("STREAM_FINALIZED_WITNESS_UNAVAILABLE");
+        loop {
+            for (index, url) in urls.iter().enumerate() {
+                let attempt_deadline = provider_deadline(deadline, urls.len() - index);
+                match tokio::time::timeout_at(
+                    attempt_deadline,
+                    self.finalized_bank_witness_at(url, genesis_hash, bank),
+                )
+                .await
+                {
+                    Ok(Ok(witness)) => return Ok(witness),
+                    Ok(Err(error)) if error.0 == "STREAM_FINALIZED_WITNESS_CONFLICT" => {
+                        return Err(error);
+                    }
+                    Ok(Err(error)) if error.0 == "STREAM_FINALIZED_WITNESS_GENESIS" => {
+                        unavailable = error;
+                    }
+                    _ => {}
+                }
+            }
+            let retry_at = Instant::now() + RETRY_INTERVAL;
+            if retry_at >= deadline {
+                return Err(unavailable);
+            }
+            // The native finalized notification can arrive just before another
+            // node makes that slot available through its public RPC.
+            tokio::time::sleep_until(retry_at).await;
+        }
+    }
+
+    async fn finalized_bank_witness_at(
+        &self,
+        url: &str,
+        expected_genesis: &str,
+        bank: &crate::stream::CommittedBank,
+    ) -> Result<FinalizedBankWitness> {
+        let remaining = AtomicUsize::new(self.max_bytes.min(16 * 1024));
+        let remaining = &remaining;
+        let read = |method, params| async move {
+            let body = self
+                .response_with_budget(url, method, params, remaining, "RPC_RESPONSE_LIMIT")
+                .await?;
+            decode_reply(&body)
+        };
+        let slot = bank.bank.slot;
+        let genesis_params = json!([]);
+        let slot_params = json!([{"commitment":"finalized"}]);
+        let header_params = crate::history_runtime::finalized_header_params(slot);
+        let (genesis, finalized, block) = tokio::try_join!(
+            read("getGenesisHash", &genesis_params),
+            read("getSlot", &slot_params),
+            read("getBlock", &header_params),
+        )?;
+        if genesis.as_str() != Some(expected_genesis) {
+            return Err(err("STREAM_FINALIZED_WITNESS_GENESIS"));
+        }
+        if finalized.as_u64().is_none_or(|root| root < slot) {
+            return Err(err("STREAM_FINALIZED_WITNESS_UNAVAILABLE"));
+        }
+        let (blockhash, parent_slot, previous_blockhash) =
+            crate::history_runtime::header(slot, &block, xone_observability::now_ms())?;
+        let witness = FinalizedBankWitness {
+            source_sha256: source_fingerprint(url),
+            slot,
+            blockhash,
+            parent_slot,
+            previous_blockhash,
+        };
+        if !witness.matches_bank(
+            slot,
+            &bank.blockhash,
+            bank.parent.bank.slot,
+            &bank.parent.blockhash,
+        ) {
+            return Err(err("STREAM_FINALIZED_WITNESS_CONFLICT"));
+        }
+        Ok(witness)
+    }
+
     pub async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value> {
         let body = self
             .response(url, method, &params, self.max_bytes, "RPC_RESPONSE_LIMIT")

@@ -317,6 +317,20 @@ func TestRuntimeSourcesFollowIntermediateSettlementBlocksAfterUndoPruning(t *tes
 	if err = store.ApplyLocal(journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next, NormalizedFacts: facts}); err != nil {
 		t.Fatal(err)
 	}
+	service := Service{stores: map[string]*reducer.Store{chain.Key: store}}
+	records, err := store.Records(initial.Reference.JournalSeq, 1)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("load durable settlement: %v, %v", records, err)
+	}
+	for offset, want := range []domain.BlockRef{first, second, settled} {
+		block, finished, err := service.runtimeDiscoveryBlock(ctx, chain, records[0], offset)
+		if err != nil || block != want || finished != (want == settled) {
+			t.Fatalf("discovery offset %d: block=%+v finished=%v err=%v", offset, block, finished, err)
+		}
+	}
+	if _, _, err := service.runtimeDiscoveryBlock(ctx, chain, records[0], 3); !errors.Is(err, ingest.ErrCorrupt) {
+		t.Fatalf("invalid discovery offset: %v", err)
+	}
 	next.Reference.OnlineGeneration++
 	next.Reference.WriterEpoch++
 	next.Reference.JournalSeq++
@@ -325,7 +339,6 @@ func TestRuntimeSourcesFollowIntermediateSettlementBlocksAfterUndoPruning(t *tes
 	if err = store.InstallBaseline(next); err != nil {
 		t.Fatal(err)
 	}
-	service := Service{stores: map[string]*reducer.Store{chain.Key: store}}
 	view, err := service.runtimeCanonicalView(chain)
 	if err != nil {
 		t.Fatal(err)

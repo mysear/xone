@@ -324,6 +324,12 @@ func (a *Adapter) ReadState(ctx context.Context, tag string, complete bool) (dom
 	return b, p, e
 }
 
+// ReadCatalogCandidateState distinguishes an uninitialized V3 pool from an
+// invalid quote state after qualifying the candidate and its fixed block.
+func (a *Adapter) ReadCatalogCandidateState(ctx context.Context, tag string, tickSpacing int32) (domain.BlockRef, []domain.Pool, error) {
+	return a.ReadState(context.WithValue(ctx, v3CatalogCandidateKey{}, tickSpacing), tag, false)
+}
+
 // ReadStateWithRoot returns the state root retained by the final anchor check.
 func (a *Adapter) ReadStateWithRoot(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, string, error) {
 	var root string
@@ -424,11 +430,18 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 			return ref, nil, domain.FactBlock{}, e
 		}
 	}
-	pools, e := a.readPoolsAt(ctx, b, ref)
-	if e != nil {
-		return ref, nil, domain.FactBlock{}, e
+	pools, stateErr := a.readPoolsAt(ctx, b, ref)
+	if stateErr != nil && !errors.Is(stateErr, ErrV3PoolUninitialized) {
+		return ref, nil, domain.FactBlock{}, stateErr
 	}
-	if checkReceiptState {
+	if stateErr != nil && len(a.Chain.Pools) == 1 {
+		for _, log := range qualifiedLogStream(completedReceipts) {
+			if strings.EqualFold(log.Address, a.Chain.Pools[0].ID) && len(log.Topics) != 0 && strings.EqualFold(log.Topics[0], v3InitializeTopic) {
+				return ref, nil, domain.FactBlock{}, errors.New("V3_CANDIDATE_INITIALIZATION_CONFLICT")
+			}
+		}
+	}
+	if stateErr == nil && checkReceiptState {
 		logs := qualifiedLogStream(completedReceipts)
 		if e = verifyPairReserveEvents(ctx, logs, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
@@ -479,6 +492,12 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 		if e = bootstrap.CheckTimestampMS(ref.TimestampMS, uint64(time.Now().UnixMilli()), a.OnlineMaxAgeMS); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
+	}
+	if stateErr != nil {
+		if e = ctx.Err(); e != nil {
+			return ref, nil, domain.FactBlock{}, e
+		}
+		return ref, nil, domain.FactBlock{}, stateErr
 	}
 	if completeBlock && a.OnComplete != nil {
 		if ctx.Err() != nil {
@@ -606,8 +625,10 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 			pool, e = stateReader.readV3Context(ctx, p, anchor, v3ReadContext{height: ref.Number, bankUnixTimestamp: ref.TimestampMS / 1000})
 			needsProof := (a.Chain.UniswapV3StateProof && p.Protocol == "uniswap-v3") ||
 				((a.Chain.PancakeV3StateProof || a.Chain.PancakeBscLmStateProof) && p.Protocol == "pancake-v3")
-			if e == nil && needsProof {
-				e = a.verifyNativeV3State(ctx, stateReader, b, pool)
+			if needsProof && (e == nil || errors.Is(e, ErrV3PoolUninitialized)) {
+				if proofErr := a.verifyNativeV3State(ctx, stateReader, b, pool, errors.Is(e, ErrV3PoolUninitialized)); proofErr != nil {
+					e = proofErr
+				}
 			} else if e != nil && a.Chain.PancakeBscLmStateProof && p.Protocol == "pancake-v3" && p.V3 != nil {
 				e = a.verifyNativePancakeLmChange(ctx, stateReader, b, p.ID, p.V3.ExpectedCodeSHA256, e)
 			}

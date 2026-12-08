@@ -6,9 +6,42 @@
 
 状态：`PARTIAL_LOCAL`为部分实现并完成本地验证，`LOCAL_SCOPE_VERIFIED`为注明范围通过本地验收，`NOT_STARTED`为未开始；只有完整设计验收通过才可记为`ACCEPTED`。截至阶段256，26 个工作包完整验收为 0，25 个为 `PARTIAL_LOCAL`，WP22 为 `NOT_STARTED`。生产准入关闭。VERIFIED 报价已通过配置启用的 Cancun 固定块单池本地验收。
 
-第一优先级是首批支持链的区块解析和精确兑换量计算。下单、签名广播与分析功能排在本批验收之后。
+第一优先级是首批支持链的区块解析。区块解析、最佳兑换量计算和真实兑换改为按业务流依次完整交付。
 
-2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署差分留到两部分代码补齐后统一运行。
+### 依次交付的开发计划（2026-12-08）
+
+当前推进第 1 阶段。每个阶段先写齐该阶段的代码，再集中运行设计规定的功能和集成验收，修复后以同一提交复验。每轮整理全部已有改动、提交并推送到 `origin/main`。上一阶段验收完成后开启下一阶段的新增开发。历史记录中区块解析与兑换量统一验收的安排自本计划生效起替换为逐阶段验收。
+
+| 阶段 | 实施范围 | 退出条件 |
+|---|---|---|
+| 1. 区块解析 | Go EVM 与 Rust Solana 的正常 owner 入口。定链和来源核验、完整块或 Bank、目录发现及依赖、当前基线、最终性和分叉、持久提交、断线/重启/旧主隔离、Router 状态消费 | 同一提交覆盖首批八条链及 16 个组合。当前状态与独立参考一致，连续处理和恢复后的状态可复算，注入故障后错误 ready 为零，并核对覆盖、历史缺口和所有权。Solana 主网严格范围附同节点冻结 Bank 与独立 finalized 见证。 |
+| 2. 最佳兑换量计算 | 同一已验收快照上的 ExactIn、ExactOut、单池公式、多跳、拆单和共享池、费用净额排序、请求预算与质量披露 | 16 个组合至少覆盖双向 ExactIn 和 ExactOut 共 64 格。固定样本与独立原合约或原程序的金额差为零原子单位。多跳逐腿复算、小图独立穷举、共享池顺序、预算截断和净成本排序通过各自门槛。 |
+| 3. 真实兑换 | 交易准备与独立执行验证、资金与授权、签名广播、交易状态、真实链上结算与独立核账 | 按获准链与协议复核同计划、同来源和有效期内的执行限制。在设计允许的验收环境验证签名、广播、接收方余额、实际费用、失败和恢复的完整流程。 |
+
+首批范围见 [`planned_protocols`](integration/config/chain-targets.json)。其他工作包按其所属业务阶段或实际依赖推进，验收要求见[设计工作包](XONE_SYSTEM_DESIGN.md#28-实施工作包与交付验收)。
+
+| 解析阶段证据输入 | 首批组合 | 已有样本 |
+|---|---|---|
+| Ethereum | Uniswap V2、Uniswap V3 | 块 `26511767` |
+| Base | Uniswap V3、Aerodrome V2、Slipstream | 块 `63180533`。Uniswap V3 有独立连续窗口。 |
+| BSC | Pancake V2、Pancake V3 | 块 `136159243`、`136166651`。普通 V3 另有块 `136939292` 的原始回执。 |
+| Arbitrum | Uniswap V3 | 块 `528150486` 与独立连续窗口。 |
+| OP Mainnet | Uniswap V3、Velodrome | 块 `160113647`。Uniswap V3 有独立连续窗口。 |
+| Polygon PoS | Uniswap V3 | 块 `98087772` |
+| Avalanche C-Chain | Uniswap V3、LFJ Liquidity Book | 块 `101597996`、`101598757`。另有 V3 连续解析窗口。 |
+| Solana | Raydium CPMM、Raydium CLMM、Orca | 三组固定主网账户与程序归档。本机尚缺可核对的主网同节点冻结 Bank、对应 Yellowstone 流及独立 finalized 见证。 |
+
+以上为第一阶段的验收输入。封版时用同一提交重新构建正常服务并逐项记录结果。 [EVM 固定输入](integration/test/source/deployment-catalog/README.md) · [Solana 冻结 Bank 取证](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
+本阶段已确认的代码缺口包括 EVM 无静态种子冷启动。当前无池配置可读取并检查当前链头，但发现任务依赖已经发布的 owner 池基线。需接通受预算约束的当前候选来源和固定锚点状态复核，再由正常 owner 路径发布首个池基线。 [冷启动入口](chain-parser-go/internal/service/service.go) · [发现调度](chain-parser-go/internal/service/runtime_sources.go)
+
+本轮修复两处 Go 动态解析缺口。Avalanche 按 owner 结算记录内的所有区块顺序扫描，逐块保存处理位置，再推进 journal 游标。旧版游标已跨过的区间仍需通过规范链受控回扫。Uniswap V3 和 Pancake V3 的工厂候选若已核验身份与零初始化状态，保留原创建证据并延后该池准入。同批其余池可继续入目录。后续锚点或重启后重新读取候选状态，只有初始化并通过校验后才准入。 [Avalanche 发现](chain-parser-go/internal/service/runtime_sources_discovery.go) · [候选准入](chain-parser-go/internal/service/catalog_runtime.go)
+
+Solana 正常 Yellowstone owner 可配置 `finalized_witness_rpc_urls`。发布前向独立 RPC 核对链身份、finalized 水位、本块和父块身份，并将见证绑定到发布证据和封存终点。`capture-native-archive --parser-only` 直接从正常 Parser 采集两个父子相连的已发布 Bank，校验 v5 完整回执、独立 finalized RPC 与 Rust 离线重建，后续用 `replay-native-capture` 复验。 [在线发布](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [只解析采集和复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
+Go EVM、ingest 与 service 测试二进制编译通过。Rust 配置和 Solana ingest 全目标编译、Python 语法及 Git 差异检查通过。Solana 动态候选自动采集和上述 EVM 冷启动仍待补齐，解析阶段统一功能验收尚未开始。
+
+2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 
 Solana 历史积压仍可在在线范围撤销后查看。调度器在撤权期间将补扫标记为未运行。
 数据源切换期间，Solana 补扫调度、领取和冷恢复共用已登记来源校验。等待队列重新绑定时，旧数据集不占用补扫调度配额。

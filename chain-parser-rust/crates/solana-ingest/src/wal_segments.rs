@@ -915,6 +915,7 @@ mod tests {
             },
             blockhash: "bank".into(),
             commit_id: "controlled-owner-commit".into(),
+            finalized_witness: None,
         }
     }
 

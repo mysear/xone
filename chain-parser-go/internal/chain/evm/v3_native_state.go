@@ -27,7 +27,7 @@ var pancakeV3StateLayout = v3StateLayout{factorySpacing: 1, factoryPools: 2, liq
 // verifyNativeV3State authenticates the fields published for quoting.
 // The approved factory binds the pair, immutable fee and spacing to this pool.
 // All reads use the block's native execution anchor and remaining proof budget.
-func (a *Adapter) verifyNativeV3State(ctx context.Context, reader *Adapter, block RawBlock, pool domain.Pool) (err error) {
+func (a *Adapter) verifyNativeV3State(ctx context.Context, reader *Adapter, block RawBlock, pool domain.Pool, uninitialized bool) (err error) {
 	template := config.OfficialUniswapV3Pool076
 	layout := uniswapV3StateLayout
 	prefix := "UNISWAP_V3_STATE_PROOF"
@@ -56,8 +56,10 @@ func (a *Adapter) verifyNativeV3State(ctx context.Context, reader *Adapter, bloc
 		defer s.mu.Unlock()
 		s.rejectOnError(&err)
 	}()
-	if err = pool.Validate(); err != nil {
-		return err
+	if !uninitialized {
+		if err = pool.Validate(); err != nil {
+			return err
+		}
 	}
 	if state.Oracle != nil {
 		timestampMS, timestampErr := checkedEVMTimestampMS(block.Timestamp)
@@ -78,11 +80,24 @@ func (a *Adapter) verifyNativeV3State(ctx context.Context, reader *Adapter, bloc
 	if err = batch.verifyV3Slots(reader, state.Factory, state.FactoryCodeSHA256, prefix, layout.factorySlots(pool), nil); err != nil {
 		return err
 	}
+	if uninitialized {
+		return batch.verifyV3Slots(reader, pool.PoolID, state.CodeSHA256, prefix, layout.uninitializedSlots(), validatePoolCode)
+	}
 	slots, err := layout.poolSlots(state)
 	if err != nil {
 		return err
 	}
 	return batch.verifyV3Slots(reader, pool.PoolID, state.CodeSHA256, prefix, slots, validatePoolCode)
+}
+
+func (layout v3StateLayout) uninitializedSlots() []v3ProofSlot {
+	// An uninitialized pool has zero Slot0 and active liquidity. Pancake's
+	// protocol fee and lock flag are packed into the second Slot0 word.
+	slots := []v3ProofSlot{{key: evmSlotWord(0)}, {key: evmSlotWord(uint64(layout.liquidity))}}
+	if layout.lmPool != 0 {
+		slots = append(slots, v3ProofSlot{key: evmSlotWord(1)}, v3ProofSlot{key: evmSlotWord(uint64(layout.lmPool))})
+	}
+	return slots
 }
 
 type v3ProofSlot struct {
