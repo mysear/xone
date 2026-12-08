@@ -79,6 +79,19 @@ async fn main() {
 }
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--verify-committed-stream-source") {
+        const USAGE: &str = "usage: source-evidence-rust --verify-committed-stream-source FILE --expected-unit-sha256 SHA256";
+        let [_, _, path, flag, digest] = args.as_slice() else {
+            return Err(USAGE.into());
+        };
+        if flag != "--expected-unit-sha256" {
+            return Err(USAGE.into());
+        }
+        let report = xone_solana_ingest::verify_committed_stream_source(Path::new(path), digest)
+            .map_err(|error| error.0)?;
+        println!("{report}");
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--verify-discovery") {
         const USAGE: &str = "usage: source-evidence-rust --verify-discovery --config FILE --chain KEY --evidence FILE --checksum SHA256";
         let [_, _, config_flag, config, chain_flag, chain, evidence_flag, evidence, checksum_flag, checksum] = args.as_slice() else {

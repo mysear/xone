@@ -3144,25 +3144,22 @@ async fn reconnect_cannot_publish_a_known_conflicting_finalized_parent() {
     assert_eq!(serde_json::to_value(persisted.reference).unwrap(), expected);
 }
 
-/// The isolated PG/Kafka runner enables this explicitly. Missing infrastructure
-/// fails this test; ordinary unit runs do not claim external authority coverage.
 #[cfg(feature = "external-authority-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn actual_postgres_kafka_scope_publish_revoke_restart_and_fence() {
-    let mut h = Harness::new().await;
+const NORMAL_AUTHORITY_TOPIC: &str = "canonical.solana-localnet.v1";
+
+#[cfg(feature = "external-authority-tests")]
+fn configure_normal_authority(h: &mut Harness, instance: &str) -> String {
     let dsn_path = std::env::var("XONE_AUTHORITY_TEST_DSN_FILE").expect("isolated PG DSN required");
     let broker = std::env::var("XONE_AUTHORITY_TEST_BROKER").expect("isolated Kafka required");
     h.cfg.control_dsn = std::fs::read_to_string(&dsn_path).unwrap();
     h.cfg.config.control.dsn_file = dsn_path;
     h.cfg.config.journal.transport = "kafka".into();
     h.cfg.config.journal.kafka.brokers = vec![broker.clone()];
-    h.cfg.config.journal.kafka.topics = BTreeMap::from([(
-        "solana:localnet".into(),
-        "canonical.solana-localnet.v1".into(),
-    )]);
+    h.cfg.config.journal.kafka.topics =
+        BTreeMap::from([("solana:localnet".into(), NORMAL_AUTHORITY_TOPIC.into())]);
     h.cfg.config.journal.kafka.transaction_timeout_ms = 4000;
     h.cfg.config.control.backend = "postgres".into();
-    h.cfg.config.control.instance_id = "normal-yellowstone-authority".into();
+    h.cfg.config.control.instance_id = instance.into();
     h.cfg.config.control.lease_ttl_ms = 30000;
     h.cfg.config.control.renewal_ms = 2000;
     h.cfg.config.control.min_commit_remaining_ms = 7000;
@@ -3173,6 +3170,278 @@ async fn actual_postgres_kafka_scope_publish_revoke_restart_and_fence() {
         .get_mut("solana:localnet")
         .unwrap()
         .idle_timeout_ms = 30000;
+    broker
+}
+
+#[cfg(feature = "external-authority-tests")]
+async fn capture_failover_source(
+    cfg: &ConfigSnapshot,
+    url: &str,
+    manifest: &BankManifest,
+    manifest_harness: &Harness,
+    output: &Path,
+) -> (Value, Value) {
+    let snapshot: xone_domain::Snapshot = baseline(url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reference = snapshot.reference;
+    assert_eq!(reference.block.number_or_slot, manifest.bank.slot);
+    assert_eq!(reference.block.hash, manifest.bank.blockhash);
+    let source: Value = serde_json::from_str(&snapshot.source).unwrap();
+    assert_eq!(source["source_id"], manifest.source_id);
+    assert_eq!(source["session_id"], manifest.session_id);
+    assert_eq!(source["bank_id"], manifest.bank.bank_id);
+    let raw_manifest = std::fs::read(manifest_harness.directory.0.join("manifests").join(format!(
+        "{}-{}-{}.json",
+        manifest.session_id, manifest.bank.slot, manifest.bank.bank_id,
+    )))
+    .unwrap();
+    let captured_manifest: BankManifest = serde_json::from_slice(&raw_manifest).unwrap();
+    assert_eq!(
+        source["manifest_sha256"],
+        xone_domain::hash(&captured_manifest).unwrap()
+    );
+    std::fs::create_dir(output).unwrap();
+    std::fs::write(output.join("bank-manifest.json"), raw_manifest).unwrap();
+
+    let temporary = Temp::new();
+    let settings = temporary.0.join("observer.json");
+    let ref_path = temporary.0.join("reference.json");
+    write_json(
+        &settings,
+        &json!({
+            "version": 1, "postgres_dsn_file": cfg.config.control.dsn_file, "timeout_ms": 7000,
+            "allow_plaintext_development": true,
+            "kafka": {"brokers": cfg.config.journal.kafka.brokers, "topic": NORMAL_AUTHORITY_TOPIC,
+                "security_protocol": "PLAINTEXT", "max_payload_bytes": cfg.config.journal.max_payload_bytes,
+                "max_tail_records": cfg.config.journal.kafka.max_tail_records}
+        }),
+    );
+    write_json(&ref_path, &reference);
+    let observation = output.join("kafka-tip.json");
+    let unit = output.join("journal-unit.pb");
+    let observer =
+        std::env::var_os("XONE_GO_SOURCE_EVIDENCE").expect("Go source-evidence required");
+    let observation_path = observation.clone();
+    let unit_path = unit.clone();
+    let captured = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(observer)
+            .args([
+                "--observe-parser-checkpoint",
+                "--require-tail-tip",
+                "--config",
+            ])
+            .arg(settings)
+            .arg("--reference")
+            .arg(ref_path)
+            .arg("--out")
+            .arg(observation_path)
+            .arg("--unit-out")
+            .arg(unit_path)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let safe_error = String::from_utf8_lossy(&captured.stderr);
+    let safe_error = safe_error.trim();
+    assert!(
+        captured.status.success(),
+        "Kafka checkpoint observer failed: {}",
+        if safe_error.starts_with("EVIDENCE_")
+            && safe_error
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_')
+        {
+            safe_error
+        } else {
+            "CHECKPOINT_COMMAND_FAILED"
+        }
+    );
+    let kafka: Value = serde_json::from_slice(&std::fs::read(observation).unwrap()).unwrap();
+    let unit_pin = hex::encode(Sha256::digest(std::fs::read(&unit).unwrap()));
+    assert_eq!(kafka["scope"], "PARSER_COMMITTED_CHECKPOINT");
+    assert_eq!(kafka["version"], 2);
+    assert_eq!(
+        kafka["reference"],
+        serde_json::to_value(&reference).unwrap()
+    );
+    assert_eq!(
+        kafka["topic_sha256"],
+        hex::encode(Sha256::digest(NORMAL_AUTHORITY_TOPIC.as_bytes()))
+    );
+    assert_eq!(kafka["partition"], 0);
+    assert_eq!(kafka["unit_sha256"], unit_pin);
+    assert_eq!(
+        kafka["holder_sha256"],
+        hex::encode(Sha256::digest(cfg.config.control.instance_id.as_bytes()))
+    );
+    assert!(kafka["begin_offset"].as_u64().unwrap() < kafka["next_offset"].as_u64().unwrap());
+
+    let reader =
+        std::env::var_os("XONE_SOURCE_EVIDENCE_RUST").expect("Rust source-evidence required");
+    let verified = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(reader)
+            .arg("--verify-committed-stream-source")
+            .arg(unit)
+            .arg("--expected-unit-sha256")
+            .arg(unit_pin)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        verified.status.success(),
+        "Rust committed stream-source reader rejected the Kafka unit"
+    );
+    let projection: Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(projection["scope"], "SOLANA_COMMITTED_STREAM_SOURCE");
+    assert_eq!(projection["version"], 1);
+    for field in ["reference", "unit_kind", "unit_sha256"] {
+        assert_eq!(projection[field], kafka[field], "Kafka projection {field}");
+    }
+    for (field, value) in projection["source"].as_object().unwrap() {
+        assert_eq!(value, &source[field], "normal owner source {field}");
+    }
+    assert!(projection["source"]["bank_account_state"].is_object());
+    std::fs::write(output.join("committed-stream-source.json"), verified.stdout).unwrap();
+    (kafka, projection)
+}
+
+#[cfg(feature = "external-authority-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires disposable PG/Kafka and explicit Go/Rust evidence binaries and output"]
+async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
+    let output = PathBuf::from(
+        std::env::var_os("XONE_FAILOVER_EVIDENCE_OUTPUT")
+            .expect("isolated evidence output required"),
+    );
+    assert!(output.is_dir() && std::fs::read_dir(&output).unwrap().next().is_none());
+    let mut primary = Harness::new().await;
+    let mut backup = Harness::new().await;
+    configure_normal_authority(&mut primary, "controlled-yellowstone-failover");
+    let mut source = backup.cfg.config.yellowstone["solana:localnet"].primary_source();
+    source.source_id = "backup-geyser".into();
+    let cfg = primary
+        .cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap();
+    assert_ne!(cfg.endpoint, source.endpoint);
+    let endpoints = BTreeMap::from([
+        (
+            cfg.source_id.clone(),
+            hex::encode(Sha256::digest(cfg.endpoint.as_bytes())),
+        ),
+        (
+            source.source_id.clone(),
+            hex::encode(Sha256::digest(source.endpoint.as_bytes())),
+        ),
+    ]);
+    cfg.failover_sources.push(source);
+
+    let parser = Parser::new(primary.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let first = primary.connection().await;
+    let first_manifest = primary.manifest(&first, 100);
+    primary.save_manifest(&first_manifest);
+    primary.send_block(&first, 100, true).await;
+    wait(&parser, |s| {
+        s.phase == "LIVE" && s.published_bank_slot == Some(100)
+    })
+    .await;
+    let (mut previous, first_proof) = capture_failover_source(
+        &primary.cfg,
+        &url,
+        &first_manifest,
+        &primary,
+        &output.join("primary-100"),
+    )
+    .await;
+
+    primary.replay_floor.store(105, Ordering::SeqCst);
+    backup.replay_floor.store(101, Ordering::SeqCst);
+    drop(first);
+    let connection = backup.connection().await;
+    assert_eq!(connection.request.from_slot, Some(101));
+    assert!(primary.connections.try_recv().is_err());
+    let rejected = baseline(&url).await.status();
+    assert_eq!(rejected, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let mut proofs = vec![first_proof];
+    for slot in [101, 102] {
+        let mut manifest = backup.manifest(&connection, slot);
+        manifest.source_id = "backup-geyser".into();
+        backup.save_manifest(&manifest);
+        backup.send_block(&connection, slot, true).await;
+        wait(&parser, |s| {
+            s.phase == "LIVE" && s.published_bank_slot == Some(slot)
+        })
+        .await;
+        let (kafka, proof) = capture_failover_source(
+            &primary.cfg,
+            &url,
+            &manifest,
+            &backup,
+            &output.join(format!("backup-{slot}")),
+        )
+        .await;
+        assert_eq!(kafka["topic_id"], previous["topic_id"]);
+        assert_eq!(kafka["holder_sha256"], previous["holder_sha256"]);
+        let writer = kafka["reference"]["writer_epoch"].as_u64().unwrap();
+        let previous_writer = previous["reference"]["writer_epoch"].as_u64().unwrap();
+        if slot == 101 {
+            assert!(writer > previous_writer);
+        } else {
+            assert_eq!(writer, previous_writer);
+            assert_eq!(
+                kafka["reference"]["journal_seq"].as_u64().unwrap(),
+                previous["reference"]["journal_seq"].as_u64().unwrap() + 1
+            );
+        }
+        assert_eq!(
+            kafka["reference"]["block"]["parent_hash"],
+            previous["reference"]["block"]["hash"]
+        );
+        assert!(
+            kafka["reference"]["journal_seq"].as_u64().unwrap()
+                > previous["reference"]["journal_seq"].as_u64().unwrap()
+        );
+        assert!(
+            kafka["begin_offset"].as_u64().unwrap() >= previous["next_offset"].as_u64().unwrap()
+        );
+        previous = kafka;
+        proofs.push(proof);
+    }
+    let status = parser.stream_status("solana:localnet").unwrap();
+    assert!(status.replay_sufficient);
+    assert_eq!(status.source_switches, 1);
+    assert_eq!(status.source_id, "backup-geyser");
+    write_json(
+        &output.join("source-failover.json"),
+        &json!({
+            "scope": "LOCAL_CONTROLLED_YELLOWSTONE_FAILOVER_PG_KAFKA",
+            "source_endpoints_sha256": endpoints, "withdrawn_http_status": rejected.as_u16(),
+            "topic_id": previous["topic_id"], "projections": proofs,
+        }),
+    );
+    parser.close().await;
+    http.close().await;
+}
+
+/// The isolated PG/Kafka runner enables this explicitly. Missing infrastructure
+/// fails this test; ordinary unit runs do not claim external authority coverage.
+#[cfg(feature = "external-authority-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actual_postgres_kafka_scope_publish_revoke_restart_and_fence() {
+    let mut h = Harness::new().await;
+    let broker = configure_normal_authority(&mut h, "normal-yellowstone-authority");
 
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();

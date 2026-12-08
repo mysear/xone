@@ -21,9 +21,11 @@ pub mod manifest_recovery;
 
 pub mod owner_scope;
 
+mod committed_stream_source;
 mod segment_audit;
 mod storage_bytes;
 mod wal_segments;
+pub use committed_stream_source::verify_committed_stream_source;
 pub use segment_audit::{
     verify_archived_bank, verify_archived_bank_pair, verify_archived_scope_handoff,
     verify_archived_segment, ArchivedBankPin,

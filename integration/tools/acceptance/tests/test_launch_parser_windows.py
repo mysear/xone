@@ -259,6 +259,7 @@ class Stage1SealLauncher(unittest.TestCase):
         field = dict(verdict='PASS', unproven_design_scopes=['independent checkpoint archive'])
         with (patch('parser_stage1_replay.verify_stage1_replay', return_value={'verdict': 'PASS'}),
               patch('parser_stage1_field.verify_stage1_field', return_value=field),
+              patch('parser_stage1_solana_sources.verify_stage1_solana_sources', return_value={'verdict': 'PASS'}),
               patch('parser_stage1_snapshots.verify_stage1_snapshots', return_value={'verdict': 'PASS'})):
             result = launcher.stage1_seal(summary, {}, {}, 'b' * 64, targets={}, output=Path('unused'))
         self.assertEqual(result['prerequisites_verdict'], 'PASS')
