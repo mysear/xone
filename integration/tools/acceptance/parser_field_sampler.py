@@ -22,11 +22,20 @@ from configuration import known_rpc_operator
 from joint_quote_window import NoRedirect
 from parser_build_manifest import file_identity, is_hex, require, unique_object
 from parser_field_evidence import (MAX_BODY_BYTES, MAX_CAPTURE_BODY_BYTES, MAX_CAPTURE_BYTES, MAX_POLICY_BYTES,
-                                   SOLANA_BLOCK_OPTIONS, canonical_peer_ip, quantity, report_capture, validate_policy)
+                                   SOLANA_BLOCK_OPTIONS, canonical_peer_ip, quantity, report_capture, rpc_block, uint,
+                                   validate_policy)
 
 
 SOL_FINALIZED = {'commitment': 'finalized'}
 SOL_HEADER = SOLANA_BLOCK_OPTIONS
+
+
+def ready_height(owner):
+    reference = owner.get('snapshot_ref')
+    block = reference.get('block') if isinstance(reference, dict) else None
+    if owner.get('ready') is True and isinstance(block, dict):
+        return block.get('number_or_slot')
+    return None
 
 
 def pinned_json(path, digest, limit):
@@ -279,10 +288,8 @@ class Sampler:
         budget = time.monotonic() + self.policy['max_sample_ms'] / 1000
         deadline = budget if deadline is None else min(budget, deadline)
         status, owner = self.owner_read(self.chain_route + '/status', deadline)
-        reference = owner.get('snapshot_ref')
-        block = reference.get('block') if isinstance(reference, dict) else None
-        height = block.get('number_or_slot') if owner.get('ready') is True and isinstance(block, dict) else None
-        head_slot = head = anchor = head_number = status_after = head_recheck = None
+        height = ready_height(owner)
+        head_slot = head = anchor = head_number = status_after = anchor_after = head_recheck = None
         if self.solana:
             head_slot, head_number = self.rpc_read('getSlot', [SOL_FINALIZED], deadline)
             if type(head_number) is int and 0 <= head_number < 1 << 64:
@@ -293,14 +300,21 @@ class Sampler:
             head, head_block = self.rpc_read('eth_getBlockByNumber', [self.policy['confirmation_tag'], False], deadline)
             if isinstance(head_block, dict):
                 head_number = quantity(head_block.get('number'))
-        if type(height) is int and type(head_number) is int and 0 < height <= head_number < 1 << 64:
+        if uint(head_number, 1) and uint(height, 1, head_number):
             anchor, _ = (self.rpc_read('getBlock', [height, SOL_HEADER], deadline) if self.solana
                          else self.rpc_read('eth_getBlockByNumber', [hex(height), False], deadline))
-            status_after, _ = self.owner_read(self.chain_route + '/status', deadline)
+            status_after, owner_after = self.owner_read(self.chain_route + '/status', deadline)
+            after_height = ready_height(owner_after)
+            if uint(after_height, 1, head_number) and after_height not in (height, head_number):
+                call = rpc_block(after_height if self.solana else hex(after_height), self.solana)
+                anchor_after, _ = self.rpc_read(call['method'], call['params'], deadline)
             if self.policy['confirmation_tag'] in ('latest', 'safe'):
                 head_recheck, _ = self.rpc_read('eth_getBlockByNumber', [hex(head_number), False], deadline)
-        return dict(status=status, head_slot=head_slot, head=head, anchor=anchor, status_after=status_after,
-                    head_recheck=head_recheck)
+        sample = dict(status=status, head_slot=head_slot, head=head, anchor=anchor,
+                      status_after=status_after, head_recheck=head_recheck)
+        if anchor_after is not None:
+            sample['anchor_after'] = anchor_after
+        return sample
 
 
 def configured_sampler(policy, parser_url, witness_url, token_file, *, started=None, parser_tls=None):

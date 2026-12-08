@@ -144,6 +144,22 @@ class CaptureReader:
         self.clock_uncertainty_ms = clock_uncertainty_ms
         self.clock_discontinuities = 0
         self.body_bytes = 0
+        self.owner_position = None
+        self.owner_reference = None
+
+    def observe_ready_reference(self, ref, fence):
+        position = (fence['writer_epoch'], fence['journal_seq'])
+        identity = json.dumps(ref, sort_keys=True)
+        if self.owner_position is not None:
+            if position[0] < self.owner_position[0]:
+                return 'WRITER_EPOCH_REGRESSION'
+            if position[1] < self.owner_position[1]:
+                return 'WRITER_JOURNAL_REGRESSION'
+            if position == self.owner_position and identity != self.owner_reference:
+                return 'WRITER_JOURNAL_REFERENCE_CONFLICT'
+        self.owner_position = position
+        self.owner_reference = identity
+        return None
 
     def read(self, wire, request):
         peer = fields(request, {'path'}) and isinstance(wire, dict) and not TLS_PEER_FIELDS.isdisjoint(wire)
@@ -305,7 +321,25 @@ def time_limit(age_min, age_max, max_age, max_future_skew):
     return None
 
 
-def compare_sample(policy, timing, ref, parser, head, anchor, after_ref, rechecked_head):
+def witness_order(older, newer):
+    if (older['number'] > newer['number'] or older['height'] > newer['height']
+            or older['timestamp_ms'] > newer['timestamp_ms']):
+        return 'WITNESS_ANCHOR_POSITION'
+    if older['number'] == newer['number']:
+        return None if older == newer else 'WITNESS_HEAD_CONFLICT'
+    lag = newer['height'] - older['height']
+    parent_distance = newer['parent_slot'] - older['number']
+    if (not 0 < lag <= parent_distance + 1
+            or lag == 1 and (parent_distance != 0 or newer['parent_hash'] != older['hash'])):
+        return 'WITNESS_CHAIN_CONFLICT'
+    return None
+
+
+def same_witness_block(block, witness):
+    return all(block[key] == witness[key] for key in ('hash', 'parent_hash', 'timestamp_ms'))
+
+
+def compare_sample(policy, timing, ref, parser, head, anchor, after_ref, after_block, after_anchor, rechecked_head):
     state_time = time_limit(timing['state_age_min_ms'], timing['state_age_max_ms'], policy['max_state_age_ms'],
                             policy['max_future_skew_ms'])
     after_time = (time_limit(timing['after_state_age_min_ms'], timing['after_state_age_max_ms'],
@@ -329,18 +363,10 @@ def compare_sample(policy, timing, ref, parser, head, anchor, after_ref, recheck
         return 'INCONCLUSIVE', 'WITNESS_BEHIND'
     if anchor is None:
         return 'INCONCLUSIVE', 'WITNESS_ANCHOR_UNAVAILABLE'
-    if (anchor['number'] != parser['number_or_slot'] or anchor['height'] > head['height']
-            or anchor['timestamp_ms'] > head['timestamp_ms']):
+    if anchor['number'] != parser['number_or_slot']:
         return 'INCONCLUSIVE', 'WITNESS_ANCHOR_POSITION'
-    if head['number'] == anchor['number'] and head != anchor:
-        return 'INCONCLUSIVE', 'WITNESS_HEAD_CONFLICT'
-    if head['number'] != anchor['number']:
-        block_lag = timing['block_lag']
-        parent_distance = head['parent_slot'] - anchor['number']
-        if not 0 < block_lag <= parent_distance + 1:
-            return 'INCONCLUSIVE', 'WITNESS_CHAIN_CONFLICT'
-        if block_lag == 1 and (parent_distance != 0 or head['parent_hash'] != anchor['hash']):
-            return 'INCONCLUSIVE', 'WITNESS_CHAIN_CONFLICT'
+    if problem := witness_order(anchor, head):
+        return 'INCONCLUSIVE', problem
     if policy['confirmation_tag'] in ('latest', 'safe'):
         if rechecked_head is None:
             return 'INCONCLUSIVE', 'WITNESS_HEAD_RECHECK_UNAVAILABLE'
@@ -348,13 +374,29 @@ def compare_sample(policy, timing, ref, parser, head, anchor, after_ref, recheck
             return 'INCONCLUSIVE', 'WITNESS_HEAD_RECHECK_CONFLICT'
     if after_ref is None:
         return 'INCONCLUSIVE', 'OWNER_RECHECK_UNAVAILABLE'
-    contradicts_anchor = (parser['hash'] != anchor['hash'] or parser['parent_hash'] != anchor['parent_hash']
-                          or parser['timestamp_ms'] != anchor['timestamp_ms'])
-    exceeds_lag = timing['block_lag'] > policy['max_block_lag']
-    if contradicts_anchor or exceeds_lag:
-        reason = 'STATE_ANCHOR_CONFLICT' if contradicts_anchor else 'STATE_BLOCK_LAG'
-        stable_ref = json.dumps(after_ref, sort_keys=True) == json.dumps(ref, sort_keys=True)
-        return ('FALSE_READY', reason) if stable_ref else ('INCONCLUSIVE', 'OWNER_REFERENCE_CHANGED')
+    initial_problem = ('STATE_ANCHOR_CONFLICT' if not same_witness_block(parser, anchor) else
+                       'STATE_BLOCK_LAG' if timing['block_lag'] > policy['max_block_lag'] else None)
+    if any(after_ref[key] != ref[key] for key in ('writer_epoch', 'canonical_epoch')):
+        return 'INCONCLUSIVE', 'OWNER_REFERENCE_CHANGED'
+    after_number = after_block['number_or_slot']
+    if after_number == anchor['number']:
+        witness = anchor
+    elif after_number == head['number']:
+        witness = head
+    else:
+        witness = after_anchor
+    if witness is None:
+        return 'INCONCLUSIVE', 'OWNER_RECHECK_ANCHOR_UNAVAILABLE'
+    if witness['number'] != after_number or witness_order(anchor, witness) or witness_order(witness, head):
+        return 'INCONCLUSIVE', 'OWNER_RECHECK_WITNESS_CHAIN_CONFLICT'
+    if not same_witness_block(after_block, witness):
+        if initial_problem and json.dumps(after_ref, sort_keys=True) == json.dumps(ref, sort_keys=True):
+            return 'FALSE_READY', initial_problem
+        return 'FALSE_READY', 'OWNER_RECHECK_ANCHOR_CONFLICT'
+    if head['height'] - witness['height'] > policy['max_block_lag']:
+        return 'FALSE_READY', initial_problem or 'OWNER_RECHECK_BLOCK_LAG'
+    if initial_problem:
+        return 'INCONCLUSIVE', 'OWNER_REFERENCE_CHANGED'
     return 'QUALIFIED', None
 
 
@@ -367,7 +409,7 @@ def observed_age(wire, block, clock_uncertainty_ms):
 
 
 def sample_report(reader, sample, policy, chain_path, solana):
-    require(fields(sample, SAMPLE_FIELDS), 'FIELD_SAMPLE_FIELDS')
+    require(fields(sample, SAMPLE_FIELDS) or fields(sample, SAMPLE_FIELDS | {'anchor_after'}), 'FIELD_SAMPLE_FIELDS')
     initial_clock = reader.clock_discontinuities
     status_wire = sample['status']
     status = reader.read(status_wire, {'path': chain_path + '/status'})
@@ -411,6 +453,18 @@ def sample_report(reader, sample, policy, chain_path, solana):
             after_ref = after.get('snapshot_ref')
             after_block = owner_block(after_ref, solana)
             after_fence = owner_fence(policy, after, after_ref, after_block, solana)
+    after_anchor = None
+    if sample.get('anchor_after') is not None:
+        claimed = after_ref.get('block') if isinstance(after_ref, dict) else None
+        after_number = claimed.get('number_or_slot') if isinstance(claimed, dict) else None
+        head_number = head_slot
+        if not solana and isinstance(head_result, dict):
+            head_number = quantity(head_result.get('number'))
+        require(uint(number, 1) and uint(head_number) and uint(after_number, 1, head_number)
+                and after_number not in (number, head_number), 'FIELD_UNEXPECTED_OWNER_RECHECK_ANCHOR')
+        wire = sample['anchor_after']
+        request = rpc_block(after_number if solana else hex(after_number), solana)
+        after_anchor = observed_block(rpc_result(wire, reader.read(wire, request)), solana, after_number)
     rechecked_head = None
     if sample['head_recheck'] is not None:
         require(not solana and policy['confirmation_tag'] in ('latest', 'safe') and sample['anchor'] is not None
@@ -437,13 +491,19 @@ def sample_report(reader, sample, policy, chain_path, solana):
     elif reader.clock_discontinuities != initial_clock:
         result, reason = 'INCONCLUSIVE', 'WALL_CLOCK_DISCONTINUITY'
     elif ready is True:
-        result, reason = compare_sample(policy, timing, reference, parser, head, anchor, after_ref, rechecked_head)
+        result, reason = compare_sample(policy, timing, reference, parser, head, anchor,
+                                        after_ref, after_block, after_anchor, rechecked_head)
     elif timing['sample_elapsed_ms'] > policy['max_sample_ms']:
         result, reason = 'INCONCLUSIVE', 'SAMPLE_TIME_LIMIT'
     elif ready is False:
         result, reason = 'NOT_READY', 'OWNER_NOT_READY'
     else:
         result, reason = 'INCONCLUSIVE', 'STATUS_UNAVAILABLE'
+    fence_regression = {}
+    for observation, ref, owner in (('status', reference, fence), ('status_after', after_ref, after_fence)):
+        if owner is not None and (problem := reader.observe_ready_reference(ref, owner)) and not fence_regression:
+            result, reason = 'FALSE_READY', problem
+            fence_regression['fence_regression_observation'] = observation
     return {'result': result, 'reason': reason, 'ready': ready, 'ready_after': after_ready, 'owner_error': owner_error,
             'started_ms': status_wire['started_ms'], 'started_unix_ms': status_wire['started_unix_ms'],
             'unix_ms': status_wire['unix_ms'], 'sample_finished_unix_ms': reader.unix_ms,
@@ -453,7 +513,7 @@ def sample_report(reader, sample, policy, chain_path, solana):
             'owner_block_hash': parser['hash'] if parser else None,
             'witness_head_number_or_slot': head['number'] if head else head_slot,
             'witness_head_block_height': head['height'] if head else None,
-            'witness_anchor_block_height': anchor['height'] if anchor else None, **timing}
+            'witness_anchor_block_height': anchor['height'] if anchor else None, **timing, **fence_regression}
 
 
 def sample_distribution(values):
@@ -495,24 +555,10 @@ def report_capture(policy, capture, policy_sha256):
     reader = CaptureReader(policy['clock_uncertainty_ms'])
     opened, opening_errors = bracket(reader, capture['opening'], policy, solana, chain_path)
     samples = []
-    fence_floor = None
     for sample in capture['samples']:
         row = sample_report(reader, sample, policy, chain_path, solana)
         require(not samples or row['started_ms'] - samples[-1]['started_ms'] >= policy['interval_ms'],
                 'FIELD_CAPTURE_INTERVAL')
-        for observation, key in (('status', 'owner_fence'), ('status_after', 'owner_fence_after')):
-            fence = row[key]
-            if fence is None:
-                continue
-            position = (fence['writer_epoch'], fence['journal_seq'])
-            if fence_floor is not None and position < fence_floor:
-                if 'fence_regression_observation' not in row:
-                    row['result'] = 'FALSE_READY'
-                    row['reason'] = ('WRITER_EPOCH_REGRESSION' if position[0] < fence_floor[0]
-                                     else 'WRITER_JOURNAL_REGRESSION')
-                    row['fence_regression_observation'] = observation
-            else:
-                fence_floor = position
         samples.append(row)
     closed, closing_errors = bracket(reader, capture['closing'], policy, solana, chain_path)
     binding_errors = ({'opening': opening_errors, 'closing': closing_errors} if opening_errors or closing_errors else {})

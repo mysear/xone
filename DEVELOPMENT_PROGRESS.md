@@ -26,8 +26,8 @@
 
 | 封版待办 | 负责人协调的输入 | 复核结果 |
 |---|---|---|
-| Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
-| Base Slipstream 旧固定窗口 | 块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
+| Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。 | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
+| Base Slipstream 旧固定窗口 | 由覆盖两高度的归档节点取得块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明。先将 EIP-1186 原始证明与固定块状态根核对。 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | 获批候选部署、磁盘、节点和可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
 
@@ -601,6 +601,14 @@ Anza 的主网版本下限已升至 Agave v4.4.1。本轮移植同进程冻结 B
 本地真实 Kafka 和 PostgreSQL 联验三种状态，各采集 3 次。确认单主库、同步物理备库以及配置最小 ISR 为 2 而 ISR 为 1 时的原始观测。Go 三个相关包和 PostgreSQL 集成测试通过。Python 解析验收运行 337 项，329 项通过，8 项可选测试跳过。共享契约及三个服务边界检查通过。 [本地依赖联验结果](integration/artifacts/local/parser-round57-physical/native-summary.json)
 
 本轮证据覆盖已观测的 Kafka ISR 和 PostgreSQL 主库连接及物理复制余量。实际生产演练、幸存依赖整机容量、源 RPC 和归档、八链同窗、Solana 主网同节点及 Base 固定窗口证明仍待收齐。主网解析覆盖为 13/16。
+
+### 解析阶段集中验收第五十八轮（2026-12-09）
+
+修复现场同窗和接管共用的 ready 复验。初次状态和复查状态分别绑定独立规范块，窗口内推进到新位置时采集精确高度或槽位的见证。相同写者与日志序号出现相互冲突的引用时记为错误 ready。留存旧采样继续可重放，缺少推进位置见证时记为证据不足。 [采集和复验](integration/README.md#解析现场状态采样)
+
+Python 解析验收运行 345 项，337 项通过，默认跳过 8 项。另启用的 5 项正常 Parser 与接管进程用例均通过，其中 Go mTLS 用例用当前源码重建后通过。两个本地 HTTP 端点同次联验证实 EVM 和 Solana 推进可复验，EVM 后置引用冲突判失败、缺少见证判证据不足，四组原始采样的离线结果均一致。共享契约和服务边界通过。 [进程原件](integration/artifacts/local/parser-round58/normal-captures) · [推进见证结果](integration/artifacts/local/parser-round58/live-transport.log)
+
+Base 旧窗口对四个此前未试的公开端点各预检一次。两个返回超出证明窗口，一个无该高度状态，一个返回 HTTP 403。四个均未返回 `48157126` 的证明，后续改用覆盖固定锚点的历史 trie 归档输入。Solana 的现有同节点原生验收来自本地网，主网 Bank、批准池及独立终局响应仍待收集。首批主网解析覆盖仍为 13/16。 [Base 预检原始判定](integration/artifacts/local/parser-round58/base-fixed-preflight.D5x0Kv/summary.json)
 
 ### 交付效率复盘（2026-12-08）
 

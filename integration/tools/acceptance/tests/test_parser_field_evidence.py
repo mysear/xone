@@ -167,6 +167,84 @@ class ParserFieldEvidenceTests(unittest.TestCase):
         self.assertEqual(report['counts']['FALSE_READY'], 1)
         self.assertEqual(report['samples'][0]['fence_regression_observation'], 'status_after')
 
+    def test_ready_recheck_same_height_must_match_independent_anchor(self):
+        fixture = EvidenceFixture()
+        capture = fixture.capture()
+        after = copy.deepcopy(fixture.reference)
+        after['journal_seq'] += 1
+        after['block']['hash'] = evm_hash('9')
+        fixture.set_body(capture['samples'][0]['status_after'], fixture.ready(after))
+        report = fixture.report(capture)
+        self.assertEqual(report['verdict'], 'FAIL')
+        self.assertEqual(report['samples'][0]['reason'], 'OWNER_RECHECK_ANCHOR_CONFLICT')
+
+    def test_conflicting_full_reference_at_same_sequence_fails_across_samples(self):
+        fixture = EvidenceFixture()
+        capture = fixture.capture()
+        fixture.offset += fixture.policy['interval_ms']
+        later = fixture.capture()
+        second = later['samples'][0]
+        updated = copy.deepcopy(fixture.reference)
+        updated['online_generation'] += 1
+        for key in ('status', 'status_after'):
+            fixture.set_body(second[key], fixture.ready(updated))
+        capture['samples'].append(second)
+        capture['closing'] = later['closing']
+        fixture.policy['sample_count'] = 2
+        report = fixture.report(capture)
+        self.assertEqual(report['counts']['QUALIFIED'], 1)
+        self.assertEqual(report['counts']['FALSE_READY'], 1)
+        self.assertEqual(report['samples'][1]['reason'], 'WRITER_JOURNAL_REFERENCE_CONFLICT')
+        self.assertEqual(report['samples'][1]['fence_regression_observation'], 'status')
+
+    def test_same_sequence_conflict_is_detected_without_a_witness(self):
+        fixture = EvidenceFixture()
+        capture = fixture.capture()
+        sample = capture['samples'][0]
+        after = copy.deepcopy(fixture.reference)
+        after['block']['hash'] = evm_hash('9')
+        fixture.set_body(sample['status_after'], fixture.ready(after))
+        fixture.set_body(sample['anchor'], rpc_reply(None))
+        report = fixture.report(capture)
+        self.assertEqual(report['verdict'], 'FAIL')
+        self.assertEqual(report['samples'][0]['reason'], 'WRITER_JOURNAL_REFERENCE_CONFLICT')
+
+    def test_progress_to_an_independently_observed_head_stays_qualified(self):
+        fixture = EvidenceFixture()
+        fixture.policy['confirmation_tag'] = 'safe'
+        capture = fixture.capture()
+        sample = capture['samples'][0]
+        after = copy.deepcopy(fixture.reference)
+        after['journal_seq'] += 1
+        after['block'].update(number_or_slot=102, hash=evm_hash('4'), parent_hash=evm_hash('3'),
+                              timestamp_ms=(fixture.timestamp + 1) * 1000)
+        fixture.set_body(sample['status_after'], fixture.ready(after))
+        self.assertEqual(fixture.report(capture)['verdict'], 'PASS')
+        after['block']['parent_hash'] = evm_hash('8')
+        fixture.set_body(sample['status_after'], fixture.ready(after))
+        self.assertEqual(fixture.report(capture)['samples'][0]['reason'], 'OWNER_RECHECK_ANCHOR_CONFLICT')
+
+    def test_progress_to_an_intermediate_height_requires_exact_additive_anchor(self):
+        fixture = EvidenceFixture()
+        capture = fixture.capture()
+        sample = capture['samples'][0]
+        after = copy.deepcopy(fixture.reference)
+        after['journal_seq'] += 1
+        after['block'].update(number_or_slot=101, hash=evm_hash('3'), parent_hash=evm_hash('1'),
+                              timestamp_ms=(fixture.timestamp + 1) * 1000)
+        fixture.set_body(sample['status_after'], fixture.ready(after))
+        self.assertEqual(fixture.report(capture)['samples'][0]['reason'], 'OWNER_RECHECK_ANCHOR_UNAVAILABLE')
+        fixture.offset = sample['status_after']['finished_ms'] + 1
+        sample['anchor_after'] = fixture.rpc('eth_getBlockByNumber', ['0x65', False],
+                                              evm_block(101, '3', '1', fixture.timestamp + 1))
+        capture['closing'] = fixture.bracket()
+        self.assertEqual(fixture.report(capture)['verdict'], 'PASS')
+        fixture.set_body(sample['anchor_after'], rpc_reply(evm_block(101, '3', '9', fixture.timestamp + 1)))
+        self.assertEqual(fixture.report(capture)['samples'][0]['reason'], 'OWNER_RECHECK_WITNESS_CHAIN_CONFLICT')
+        sample['anchor_after']['request']['params'][0] = '0x64'
+        with self.assertRaisesRegex(ValueError, 'FIELD_WIRE_REQUEST'):
+            fixture.report(capture)
+
     def test_clock_uncertainty_and_exact_on_chain_time(self):
         fixture = EvidenceFixture()
         capture = fixture.capture()

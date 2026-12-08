@@ -312,7 +312,7 @@ python3.11 -B integration/tools/acceptance/parser_field_sampler.py replay \
 
 采集使用与 Parser 服务端证书 SAN 匹配的 HTTPS 地址，客户端证书、私钥和批准的 CA 三项一并提供。见证 RPC 使用独立连接和常规证书验证，Parser 的证书及 Bearer 只用于 Parser 请求。受控回环场景仍可使用显式 HTTP。离线复核只读取已固定摘要的政策和采集记录。
 
-采集目录以私有权限保存 `capture.json` 和 `report.json`。离线入口从原请求、响应、墙钟和单调计时复算报告。每次采样核对公开状态、独立头及同高度或同槽位的规范锚点。冲突样本复核同一实例是否继续公开相同引用。EVM `latest` 和 `safe` 样本另复读最初的见证头。报告单列合格、错误 ready、未就绪和证据不足。Solana 的槽位差单独展示，实际块差取两个已见证块的 `blockHeight`。
+采集目录以私有权限保存 `capture.json` 和 `report.json`。离线入口从原请求、响应、墙钟和单调计时复算报告。每次采样核对初次和复查的 ready 状态、独立头及对应的规范锚点。复查引用同一高度或见证头时，复用已有的独立响应。若复查引用窗口内的另一高度或槽位，原始采样保存该位置的额外独立响应 `anchor_after`。缺少对应见证时，推进的样本记为证据不足。EVM `latest` 和 `safe` 样本最后复读最初的见证头。相同写者和日志序号发布相互冲突的引用时记为错误 ready。报告单列合格、错误 ready、未就绪和证据不足。Solana 的槽位差单独展示，实际块差取已见证块的 `blockHeight`。
 
 EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settlement 的原生终局证据，以及现场接管、独立物理故障域和同一发布来源，分别按阶段门槛验收。
 
