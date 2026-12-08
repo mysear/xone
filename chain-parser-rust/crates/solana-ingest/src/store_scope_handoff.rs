@@ -12,6 +12,7 @@ use xone_domain::{err, Record, Result, Snapshot, SnapshotRef};
 
 const PREFIX: &str = "native-scope-handoff/";
 const BASELINE_COMMIT: &str = "ONLINE_BASELINE_COMMIT";
+const BANK_PAIR: &[u8] = b"native-bank-pair/v1";
 
 fn handoff_key(sequence: u64) -> String {
     format!("{PREFIX}{sequence:020}")
@@ -70,12 +71,105 @@ impl Observation {
             },
         })
     }
+
+    fn ordinary_bank(snapshot: &Snapshot) -> Option<Self> {
+        let mut source = serde_json::from_str::<StreamEvidence>(&snapshot.source).ok()?;
+        source.scope_transition = None;
+        Self::from_snapshot(snapshot.reference.clone(), source)
+    }
 }
 
 #[derive(Serialize)]
-pub(crate) struct ScopeHandoff {
+pub(crate) struct NativeCommitPair {
     observations: [Observation; 2],
     journal: [Record; 2],
+}
+
+fn same_native_scope(before: &SnapshotRef, after: &SnapshotRef) -> bool {
+    before.block.chain_key == after.block.chain_key
+        && before.scope_hash == after.scope_hash
+        && before.adapter_set_hash == after.adapter_set_hash
+        && before.schema_version == after.schema_version
+        && before.writer_epoch == after.writer_epoch
+        && before.canonical_epoch == after.canonical_epoch
+        && before.owner_service == after.owner_service
+        && before.owner_assignment_version == after.owner_assignment_version
+}
+
+fn consecutive_native_refs(before: &SnapshotRef, after: &SnapshotRef) -> bool {
+    same_native_scope(before, after)
+        && before.journal_seq.checked_add(1) == Some(after.journal_seq)
+        && before.online_generation <= after.online_generation
+        && before.block.number_or_slot < after.block.number_or_slot
+        && before.block.hash == after.block.parent_hash
+        && before.block.timestamp_ms <= after.block.timestamp_ms
+}
+
+fn is_witnessed_native_pair(before: &Observation, after: &Observation) -> bool {
+    let first = &before.snapshot_ref.block;
+    let second = &after.snapshot_ref.block;
+    let first_witness = &before.owner_source.finalized_witness;
+    consecutive_native_refs(&before.snapshot_ref, &after.snapshot_ref)
+        && before.owner_source.catalog_identity == after.owner_source.catalog_identity
+        && before.owner_source.scope_transition.is_none()
+        && after.owner_source.scope_transition.is_none()
+        && first_witness.matches_bank(
+            first.number_or_slot,
+            &first.hash,
+            first_witness.parent_slot,
+            &first.parent_hash,
+        )
+        && after.owner_source.finalized_witness.matches_bank(
+            second.number_or_slot,
+            &second.hash,
+            first.number_or_slot,
+            &first.hash,
+        )
+}
+
+pub(super) fn stage_native_bank_pair(
+    store: &Store,
+    next: &Snapshot,
+    kind: &str,
+    has_cursor: bool,
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    let Some(previous) = store.previous.as_ref() else {
+        return Ok(());
+    };
+    if kind != BASELINE_COMMIT {
+        // Rotation can revoke the current scope before the pair is sealed. Keep
+        // the original receipt for a subsequent baseline in the same scope.
+        // Reads never expose it while the latest journal record is a revocation.
+        return Ok(());
+    }
+    if !has_cursor || !same_native_scope(previous, &next.reference) {
+        batch.delete(BANK_PAIR);
+        return Ok(());
+    }
+    if !consecutive_native_refs(previous, &next.reference) {
+        return Ok(());
+    }
+    let Some(current) = store
+        .current
+        .as_ref()
+        .filter(|state| &state.reference == previous)
+    else {
+        return Ok(());
+    };
+    let (Some(before), Some(after)) = (
+        Observation::ordinary_bank(current),
+        Observation::ordinary_bank(next),
+    ) else {
+        return Ok(());
+    };
+    if is_witnessed_native_pair(&before, &after) {
+        batch.put(
+            BANK_PAIR,
+            serde_json::to_vec(&[before, after]).map_err(|_| err("NATIVE_BANK_PAIR_ENCODING"))?,
+        );
+    }
+    Ok(())
 }
 
 fn is_pool_handoff(before: &SnapshotRef, after: &SnapshotRef) -> bool {
@@ -142,7 +236,71 @@ pub(super) fn stage(
 }
 
 impl Store {
-    pub(crate) fn scope_handoff(&self, after: u64) -> Result<Option<ScopeHandoff>> {
+    pub(crate) fn native_bank_pair(
+        &self,
+        writer_epoch: Option<u64>,
+    ) -> Result<Option<NativeCommitPair>> {
+        if self.uncertain {
+            return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+        }
+        let Some(latest) = self.previous.as_ref().filter(|reference| {
+            reference.owner_service == self.owner
+                && reference.owner_assignment_version == self.assignment
+                && writer_epoch.is_none_or(|epoch| reference.writer_epoch == epoch)
+        }) else {
+            return Ok(None);
+        };
+        let Some(raw) = self.db.get(BANK_PAIR).map_err(|_| err("ROCKSDB_READ"))? else {
+            return Ok(None);
+        };
+        let observations: [Observation; 2] =
+            serde_json::from_slice(&raw).map_err(|_| err("NATIVE_BANK_PAIR_CORRUPT"))?;
+        let [before, after] = &observations;
+        if !is_witnessed_native_pair(before, after) {
+            return Err(err("NATIVE_BANK_PAIR_CORRUPT"));
+        }
+        let end = &after.snapshot_ref;
+        if !same_native_scope(end, latest)
+            || latest.journal_seq < end.journal_seq
+            || latest.online_generation < end.online_generation
+            || latest.block.number_or_slot < end.block.number_or_slot
+            || (latest.block.number_or_slot == end.block.number_or_slot
+                && latest.block != end.block)
+            || (latest.journal_seq == end.journal_seq && latest != end)
+        {
+            return Ok(None);
+        }
+        if latest != end && self.baseline_record(latest)?.is_none() {
+            return Ok(None);
+        }
+        let journal = match self
+            .publication_records(&observations, "NATIVE_BANK_PAIR_JOURNAL_MISSING")
+        {
+            Ok(records) => records,
+            Err(error) if error.0 == "NATIVE_BANK_PAIR_JOURNAL_MISSING" => {
+                let first_retained = self
+                    .db
+                    .iterator(IteratorMode::From(b"journal/", Direction::Forward))
+                    .next()
+                    .transpose()
+                    .map_err(|_| err("ROCKSDB_READ"))?;
+                if first_retained.is_some_and(|(key, _)| {
+                    key.starts_with(b"journal/")
+                        && key.as_ref() > journal_key(before.snapshot_ref.journal_seq).as_bytes()
+                }) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Some(NativeCommitPair {
+            observations,
+            journal,
+        }))
+    }
+
+    pub(crate) fn scope_handoff(&self, after: u64) -> Result<Option<NativeCommitPair>> {
         if self.uncertain {
             return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
         }
@@ -176,16 +334,25 @@ impl Store {
         {
             return Err(err("SCOPE_HANDOFF_CORRUPT"));
         }
-        let old = self
-            .baseline_record(&before.snapshot_ref)?
-            .ok_or_else(|| err("SCOPE_HANDOFF_JOURNAL_MISSING"))?;
-        let new = self
-            .baseline_record(&after.snapshot_ref)?
-            .ok_or_else(|| err("SCOPE_HANDOFF_JOURNAL_MISSING"))?;
-        Ok(Some(ScopeHandoff {
+        let journal = self.publication_records(&observations, "SCOPE_HANDOFF_JOURNAL_MISSING")?;
+        Ok(Some(NativeCommitPair {
             observations,
-            journal: [old, new],
+            journal,
         }))
+    }
+
+    fn publication_records(
+        &self,
+        observations: &[Observation; 2],
+        missing: &str,
+    ) -> Result<[Record; 2]> {
+        let [before, after] = observations;
+        Ok([
+            self.baseline_record(&before.snapshot_ref)?
+                .ok_or_else(|| err(missing))?,
+            self.baseline_record(&after.snapshot_ref)?
+                .ok_or_else(|| err(missing))?,
+        ])
     }
 
     fn baseline_record(&self, reference: &SnapshotRef) -> Result<Option<Record>> {
@@ -202,4 +369,100 @@ impl Store {
         }
         Ok(Some(record))
     }
+}
+
+#[test]
+fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocation() {
+    use xone_kafka_transport::{Cursor, Unit};
+
+    let base = crate::owner_baseline::snapshot(xone_observability::now_ms());
+    let path = std::env::temp_dir().join(format!("native-bank-pair-{}", std::process::id()));
+    let mut store = Store::open(
+        &path,
+        &base.reference.owner_service,
+        base.reference.owner_assignment_version,
+    )
+    .unwrap();
+    let bank = |slot: u8, sequence: u64| {
+        let mut snapshot = base.clone();
+        snapshot.reference.block.number_or_slot = u64::from(slot);
+        snapshot.reference.block.hash = bs58::encode([slot; 32]).into_string();
+        snapshot.reference.block.parent_hash = bs58::encode([slot - 1; 32]).into_string();
+        for pool in &mut snapshot.pools {
+            if let Some(cpmm) = &mut pool.raydium_cpmm {
+                cpmm.bank_slot = u64::from(slot);
+            }
+        }
+        snapshot.reference.journal_seq = sequence;
+        snapshot.reference.online_generation = sequence;
+        snapshot.source = serde_json::json!({
+            "version": 1, "kind": "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK",
+            "source_id": "native-source", "session_id": "native-session", "proto_commit": "fixture",
+            "bank_id": slot, "wal_generation": 1, "wal_cursor": sequence,
+            "wal_record_sha256": "a".repeat(64), "manifest_sha256": "b".repeat(64),
+            "catalog_revision": 1, "catalog_identity": "c".repeat(64),
+            "finalized_witness": {
+                "source_sha256": "d".repeat(64), "slot": slot,
+                "blockhash": snapshot.reference.block.hash, "parent_slot": slot - 1,
+                "previous_blockhash": snapshot.reference.block.parent_hash,
+            },
+        })
+        .to_string();
+        snapshot
+    };
+    let apply = |store: &mut Store, snapshot: &Snapshot| {
+        store
+            .prepare(&Unit {
+                kind: BASELINE_COMMIT.into(),
+                snapshot: snapshot.clone(),
+                normalized_facts: None,
+            })
+            .unwrap();
+        store
+            .apply_prepared(Cursor {
+                topic: "local-owner/solana:localnet".into(),
+                partition: 0,
+                offset: i64::try_from(snapshot.reference.journal_seq).unwrap(),
+            })
+            .unwrap();
+    };
+    let first = bank(100, 1);
+    let second = bank(101, 2);
+    let later = bank(104, 3);
+    apply(&mut store, &first);
+    assert!(store.native_bank_pair(None).unwrap().is_none());
+    apply(&mut store, &second);
+    apply(&mut store, &later);
+    store.reopen().unwrap();
+    assert!(store.current().is_none());
+    let pair = store
+        .native_bank_pair(Some(first.reference.writer_epoch))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pair.observations[0].snapshot_ref, first.reference);
+    assert_eq!(pair.observations[1].snapshot_ref, second.reference);
+    assert_eq!(pair.journal[0].pools, first.pools);
+    assert_eq!(pair.journal[1].pools, second.pools);
+    assert!(store
+        .native_bank_pair(Some(first.reference.writer_epoch + 1))
+        .unwrap()
+        .is_none());
+
+    store.revoke_local(later).unwrap();
+    assert!(store.native_bank_pair(None).unwrap().is_none());
+    apply(&mut store, &bank(106, 5));
+    assert_eq!(
+        store.native_bank_pair(None).unwrap().unwrap().journal[1].reference,
+        second.reference
+    );
+
+    store.db.delete(journal_key(2)).unwrap();
+    assert_eq!(
+        store.native_bank_pair(None).err().unwrap().0,
+        "NATIVE_BANK_PAIR_JOURNAL_MISSING"
+    );
+    store.db.delete(journal_key(1)).unwrap();
+    assert!(store.native_bank_pair(None).unwrap().is_none());
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
 }

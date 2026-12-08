@@ -512,6 +512,18 @@ Rust 在正常写者和执行恢复扫描的客户端上核对同一原生 Topic
 
 首批主网解析覆盖仍为 13/16。Solana 三组主网证据、旧 Slipstream 窗口证明、独立故障域和八链同窗 SLO 继续按阶段退出条件核对。
 
+### 解析阶段集中验收第四十八轮（2026-12-09）
+
+从 `dff78ad1` 的隔离发布构建取出 Go Parser 验收和 BSC 来源审计二进制，用前次记录的原始归档及摘要并行复验七条 EVM 链。八个窗口均通过正常 owner 重启和双源末态核验，首批主网解析覆盖为 13/16。活跃 Slipstream 复验两次连续提交、三笔指定 Swap 和 52 项状态字段。BSC 正常 owner 留存提交的签名样本复验通过，检查了 983 票。本轮没有重新采集这些主网窗口。 [归档复验汇总](integration/artifacts/local/parser-round48/stage1-mainnet/summary.json)
+
+`dff78ad1` 的七个发布产物已完成隔离构建。逐项核对了发布清单和文件摘要，并确认归档复验实际使用的两个 Go 可执行文件与同一清单完全一致。下述新增 Solana 采集代码用本轮工作树独立验证。 [受控构建清单](integration/artifacts/local/parser-round48/candidate/manifest.json) · [归档复验构建核对](integration/artifacts/local/parser-round48/candidate-evm-binding.json)
+
+Solana 普通原生发布在同一持久写批次保存最近一对符合条件的父子 Bank 凭据。采集器通过认证接口取得配对及两条原始 journal，无需恰好轮询到两次提交。采集包固定 journal 摘要，离线复验将两条记录与原生封存重放和独立 finalized RPC 逐项核对。旧 Parser 缺少接口时沿用原来的基线轮询。
+
+正常 Yellowstone 受控进程用例在两个 Bank 均已发布后才启动 HTTP 读取，认证接口返回两条准确提交，未认证请求返回 401。持久层回归覆盖后续提交、状态库重开、撤权和 journal 保留边界。Rust 库 113 项、采集与构建绑定的 Python 18 项通过。 [正常发布回归](integration/artifacts/local/parser-round48/rust-native-source-final.log) · [Rust 库回归](integration/artifacts/local/parser-round48/rust-pair-lib-final.log) · [采集复验](integration/artifacts/local/parser-round48/python-native-pair-final.log)
+
+封版仍需要三个 Solana 主网组合的同节点 Bank 和独立 finalized 见证、原 Slipstream 固定窗口状态证明、独立故障域和主网八链同窗 SLO。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

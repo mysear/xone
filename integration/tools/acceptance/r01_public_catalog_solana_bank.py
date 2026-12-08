@@ -1652,7 +1652,9 @@ class CapturedBank:
 
 RETRY_RETAINED_BANK = object()
 SCOPE_HANDOFF_ROUTE_UNAVAILABLE = object()
+NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE = object()
 MAX_OWNER_REPORT_BYTES = 32 << 20
+MAX_PUBLICATION_PAIR_BYTES = 2 * MAX_OWNER_REPORT_BYTES + (64 << 10)
 # Captures retain two bounded owner reports and both the raw and parsed RPC responses.
 MAX_PARSER_CAPTURE_EVIDENCE_BYTES = 512 << 20
 
@@ -1678,6 +1680,12 @@ def read_committed_scope_handoff(owner_url, token, chain, after, timeout):
     return read_retained_report(owner_url, token, (chain, 'scope-handoff'), timeout, MAX_OWNER_REPORT_BYTES,
                                 query={'after': after}, missing_route=True,
                                 missing_route_result=SCOPE_HANDOFF_ROUTE_UNAVAILABLE)
+
+
+def read_committed_native_bank_pair(owner_url, token, chain, timeout):
+    return read_retained_report(owner_url, token, (chain, 'native-bank-pair'), timeout,
+                                MAX_PUBLICATION_PAIR_BYTES, missing_route=True,
+                                missing_route_result=NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE)
 
 
 def read_retained_report(owner_url, token, parts, timeout, limit, *, query=None, missing_route=False,
@@ -2040,15 +2048,16 @@ def scope_handoff_pins(scopes):
     return {label: canonical_json_digest(pools) for label, pools in scopes.items()} if scopes is not None else None
 
 
-def verify_handoff_journal(records, observations, chain):
-    require(isinstance(records, list) and len(records) == len(observations) == 2, 'native-capture-handoff-journal')
+def verify_publication_journal(records, observations, chain, *, label='handoff'):
+    error = f'native-capture-{label}-journal'
+    require(isinstance(records, list) and len(records) == len(observations) == 2, error)
     for record, observation in zip(records, observations, strict=True):
         reference = observation['snapshot_ref']
         record_id = f"{chain}/{reference['online_generation']}/{reference['journal_seq']}"
         require(reference['block']['chain_key'] == chain and record['reference'] == reference
                 and record['kind'] == 'ONLINE_BASELINE_COMMIT' and record['record_id'] == record_id
                 and canonical_json_digest(record['pools']) == record['payload_hash'],
-                'native-capture-handoff-journal-binding')
+                f'{error}-binding')
 
 
 def committed_handoff_for_scope(receipt, chain, cursor, approved):
@@ -2062,7 +2071,7 @@ def committed_handoff_for_scope(receipt, chain, cursor, approved):
     require(type(before) is int and type(after) is int and 0 < before < after < 1 << 64 and after > cursor,
             'native-capture-committed-handoff-cursor')
     require(published_scope_handoff(*observations), 'native-capture-scope-handoff')
-    verify_handoff_journal(records, observations, chain)
+    verify_publication_journal(records, observations, chain)
     witnessed = {}
     for label, observation, record in zip(('before', 'after'), observations, records, strict=True):
         pools = parser_scope_pool_ids([pool['pool_id'] for pool in record['pools']])
@@ -2074,6 +2083,35 @@ def committed_handoff_for_scope(receipt, chain, cursor, approved):
     return after, [dict(row, observation_method='committed_scope_handoff') for row in observations], records
 
 
+def committed_native_bank_pair_for_scope(receipt, chain, cursor, approved):
+    require(isinstance(receipt, dict) and set(receipt) == {'observations', 'journal'},
+            'native-capture-committed-bank-pair-shape')
+    observations, records = receipt['observations'], receipt['journal']
+    require(isinstance(observations, list) and len(observations) == 2
+            and all(isinstance(row, dict) and set(row) == {'snapshot_ref', 'owner_source'}
+                    and isinstance(row['owner_source'], dict)
+                    and isinstance(row['owner_source'].get('finalized_witness'), dict)
+                    for row in observations), 'native-capture-publication-witness')
+    first, second = (row['snapshot_ref'] for row in observations)
+    sequence = second['journal_seq']
+    catalog = observations[0]['owner_source'].get('catalog_identity')
+    require(type(sequence) is int and 0 < sequence < 1 << 64
+            and consecutive_live_banks(first, second, allow_generation_advance=True)
+            and is_hex(catalog) and catalog == observations[1]['owner_source'].get('catalog_identity')
+            and observations[1]['owner_source']['finalized_witness'].get('parent_slot') == first['block']['number_or_slot'],
+            'native-capture-bank-continuity')
+    verify_publication_journal(records, observations, chain, label='bank-pair')
+    witnessed = []
+    for observation, record in zip(observations, records, strict=True):
+        pools = parser_scope_pool_ids([pool['pool_id'] for pool in record['pools']])
+        require(canonical_json_digest(pools) == observation['snapshot_ref']['scope_hash'],
+                'native-capture-live-exact-scope')
+        witnessed.append(pools)
+    if sequence <= cursor or approved is not None and any(pools != approved for pools in witnessed):
+        return max(sequence, cursor), [], []
+    return sequence, [dict(row, observation_method='committed_native_bank_pair') for row in observations], records
+
+
 def capture_parser_banks(parser, config, archives, log, timeout, *, expected_scope=None, expected_handoff=None):
     from r01_public_catalog_solana_process import read_http
 
@@ -2083,17 +2121,19 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
     owner_url = 'http://' + api['listen']
     baseline = f'{owner_url}/internal/chains/{chain}/baseline'
     observations = []
-    handoff_records = []
+    publication_records = []
     prior_observations = []
     last_sequence = 0
     handoff_cursor = 0
     committed_handoff_supported = expected_handoff is not None
+    native_pair_cursor = 0
+    native_pair_supported = expected_handoff is None
     scope_pin = canonical_json_digest(expected_scope) if expected_scope is not None else None
     handoff_pins = ({canonical_json_digest(pool_ids): pool_ids for pool_ids in expected_handoff.values()}
                     if expected_handoff is not None else {})
 
     def observe(deadline):
-        nonlocal last_sequence, handoff_cursor, committed_handoff_supported
+        nonlocal last_sequence, handoff_cursor, committed_handoff_supported, native_pair_cursor, native_pair_supported
         if len(observations) == 2:
             return
         remaining = deadline - time.monotonic()
@@ -2108,7 +2148,19 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
                     handoff_cursor, published, records = committed_handoff_for_scope(
                         receipt, chain, handoff_cursor, expected_handoff)
                     observations.extend(published)
-                    handoff_records.extend(records)
+                    publication_records.extend(records)
+                return
+        if native_pair_supported:
+            receipt = read_committed_native_bank_pair(owner_url, api['auth_token'], chain, min(remaining, 3))
+            if receipt is NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE:
+                native_pair_supported = False
+            else:
+                if receipt is not None and receipt is not RETRY_RETAINED_BANK:
+                    native_pair_cursor, published, records = committed_native_bank_pair_for_scope(
+                        receipt, chain, native_pair_cursor, expected_scope)
+                    if published:
+                        observations[:] = published
+                        publication_records[:] = records
                 return
         response = read_http(baseline, api['auth_token'], timeout=min(remaining, 3))
         if response.get('http_status') != 200:
@@ -2154,8 +2206,8 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
                     records = [record for record in response['body'] if record['reference'] == observation['snapshot_ref']]
                     require(len(records) == 1 and records[0]['kind'] == 'ONLINE_BASELINE_COMMIT',
                             'native-capture-handoff-journal')
-                    handoff_records.append(records[0])
-                verify_handoff_journal(handoff_records, (before, row), chain)
+                    publication_records.append(records[0])
+                verify_publication_journal(publication_records, (before, row), chain)
                 observations.extend((before, row))
             return
         if observations and not consecutive_live_banks(observations[-1]['snapshot_ref'], reference,
@@ -2165,7 +2217,7 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
 
     sealed = capture_sealed_archive(parser, config, archives, log, timeout, observe, observations,
                                     scope_handoff=expected_handoff is not None, allow_generation_advance=True)
-    return sealed, observations, handoff_records
+    return sealed, observations, publication_records
 
 
 def quote_route_commitment(quote):
@@ -2446,8 +2498,11 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     observations = capture['published_banks']
     require(isinstance(observations, list) and len(observations) == 2, 'native-capture-bank-continuity')
     observation_method = observations[0].get('observation_method')
+    native_pair = observation_method == 'committed_native_bank_pair'
     require(observation_method == observations[1].get('observation_method')
-            and (observation_method is None or handoff is not None and observation_method == 'committed_scope_handoff'),
+            and (observation_method is None or handoff is not None and observation_method == 'committed_scope_handoff'
+                 or handoff is None and native_pair)
+            and native_pair == ('bank_pair_journal_sha256' in capture),
             'native-capture-publication-observation-method')
     if handoff is not None:
         transition = read_bounded_json(directory / 'handoff-certificate.json', MAX_OWNER_REPORT_BYTES,
@@ -2542,19 +2597,27 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
                                                 observations[0], retained_predecessor, audited_first, first_scope)
     result, second_evidence, second = verify(capture, 'owner-bank.json', observations[1], retained, audited_second,
                                              second_scope)
+    if handoff is not None or native_pair:
+        label = 'bank-pair' if native_pair else 'handoff'
+        pin = 'bank_pair_journal_sha256' if native_pair else 'handoff_journal_sha256'
+        require(is_hex(capture.get(pin)), f'native-capture-{label}-journal-pin')
+        records = read_bounded_json(directory / f'{label}-journal.json',
+                                    MAX_PUBLICATION_PAIR_BYTES if native_pair else MAX_OWNER_REPORT_BYTES,
+                                    f'native-capture-{label}-journal', expected_sha256=capture[pin],
+                                    unique_keys=native_pair, no_follow=native_pair)
+        verify_publication_journal(records, observations, capture['chain'], label=label)
+        for record, selected in zip(records, (first, second), strict=True):
+            require(sorted(record['pools'], key=lambda pool: pool['pool_id'])
+                    == sorted(selected['pools'], key=lambda pool: pool['pool_id']),
+                    f'native-capture-{label}-journal-binding')
     if handoff is None:
         require(first_evidence['catalog_identity'] == second_evidence['catalog_identity'],
                 'native-capture-bank-continuity')
         result['verification'].update(scope='PARSER_ONLY_CONSECUTIVE_FROZEN_BANKS_WITH_FINALIZED_RPC_RECEIPT_WITNESSES',
                                       parent_account_state_verified=True)
+        if native_pair:
+            result['verification'].update(journal_publications_verified=True, publication_observation=observation_method)
     else:
-        records = read_bounded_json(directory / 'handoff-journal.json', MAX_OWNER_REPORT_BYTES,
-                                    'native-capture-handoff-journal', expected_sha256=capture['handoff_journal_sha256'])
-        verify_handoff_journal(records, observations, capture['chain'])
-        for record, selected in zip(records, (first, second), strict=True):
-            require(sorted(record['pools'], key=lambda pool: pool['pool_id'])
-                    == sorted(selected['pools'], key=lambda pool: pool['pool_id']),
-                    'native-capture-handoff-journal-binding')
         anchors = [bank for bank in result['owner_replay']['banks'] if bank.get('scope_transition')
                    and all(bank[field] == second[field] for field in ('session_id', 'wal_generation'))
                    and bank['cursor']['sequence'] <= second['cursor']['sequence']]
@@ -2636,6 +2699,14 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
         capture['scope_handoff'] = scope_handoff_pins(expected_handoff)
         capture['handoff_journal_sha256'] = digest(data)
         capture['handoff_certificate_sha256'] = digest(encoded_transition)
+    elif records:
+        require(len(observations) == 2
+                and all(row.get('observation_method') == 'committed_native_bank_pair' for row in observations),
+                'native-capture-publication-observation-method')
+        data = json.dumps(records, ensure_ascii=False, separators=(',', ':')).encode()
+        require(len(data) <= MAX_PUBLICATION_PAIR_BYTES, 'native-capture-bank-pair-journal-size')
+        (directory / 'bank-pair-journal.json').write_bytes(data)
+        capture['bank_pair_journal_sha256'] = digest(data)
     manifest_path = directory / 'capture.json'
     # Preserve the ordinary capture for retry if the audit or final binary check fails.
     write_capture_manifest(manifest_path, capture)

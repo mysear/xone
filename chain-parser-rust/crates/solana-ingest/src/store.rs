@@ -14,7 +14,7 @@ use xone_kafka_transport::{Bootstrap, Cursor, Unit};
 
 #[path = "store_scope_handoff.rs"]
 mod scope_handoff;
-pub(crate) use scope_handoff::ScopeHandoff;
+pub(crate) use scope_handoff::NativeCommitPair;
 
 fn journal_key(sequence: u64) -> String {
     format!("journal/{sequence:020}")
@@ -211,6 +211,7 @@ impl Store {
         }
         crate::owner_scope::apply_scope_batch(self, &s, cursor.as_ref(), kind, &mut batch)?;
         scope_handoff::stage(self, &s, kind, &mut batch)?;
+        scope_handoff::stage_native_bank_pair(self, &s, kind, cursor.is_some(), &mut batch)?;
         crate::history_queue::stage_snapshot(self, &s, kind, &mut batch);
         self.owner_write(batch)?;
         if cursor.is_some() {

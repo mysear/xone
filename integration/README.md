@@ -241,6 +241,8 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 
 Solana `capture-native-archive --parser-only` 也接受相同的候选清单和摘要参数，并记录原采集 Parser、审计器、配置和池目录摘要。汇总时固定原 `capture.json`，可以把该次采集记录与候选清单核对。旧归档沿用原数据复验，其采集进程只在原数据已记录构建身份时纳入这项核对。
 
+普通 Solana 父子 Bank 采集通过认证接口读取最近一对已提交的原生 Bank。两条实际 journal 记录的摘要一并写入 `capture.json`，离线复验时逐条与原生封存重放核对。旧 Parser 缺少接口时仍可按当前基线观察。两种方式均要求独立 finalized RPC 见证和原生归档验证。
+
 EVM 状态见证使用两个 HTTPS RPC，由相互独立且不同于该采集用例 Parser 来源的运营方提供。校验拒绝已知同运营方的 Alchemy 和 Blast API 域名被用于重复作证。它按末块哈希核对实际发布池的原合约状态，报告列出已核对的字段。
 
 ```sh

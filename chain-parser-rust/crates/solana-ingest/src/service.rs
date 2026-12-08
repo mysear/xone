@@ -845,6 +845,7 @@ impl Parser {
             )
             .route("/internal/chains/{chain}/journal", get(journal))
             .route("/internal/chains/{chain}/scope-handoff", get(scope_handoff))
+            .route("/internal/chains/{chain}/native-bank-pair", get(native_bank_pair))
             .route(
                 "/internal/chains/{chain}/source-evidence",
                 get(source_evidence),
@@ -1234,7 +1235,7 @@ async fn scope_handoff(
     headers: HeaderMap,
     Path(chain): Path<String>,
     Query(q): Query<BTreeMap<String, String>>,
-) -> std::result::Result<Json<Option<crate::store::ScopeHandoff>>, (StatusCode, Json<Value>)> {
+) -> std::result::Result<Json<Option<crate::store::NativeCommitPair>>, (StatusCode, Json<Value>)> {
     s.authorize(&headers).map_err(failure)?;
     let after = q
         .get("after")
@@ -1247,6 +1248,51 @@ async fn scope_handoff(
         .lock()
         .map_err(|_| failure(err("STATE_LOCK_POISONED")))?;
     Ok(Json(store.scope_handoff(after).map_err(failure)?))
+}
+async fn native_bank_pair(
+    State(s): State<Parser>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> std::result::Result<Json<Option<crate::store::NativeCommitPair>>, (StatusCode, Json<Value>)> {
+    if s.config.token.is_empty() {
+        return Err(failure(err("UNAUTHORIZED")));
+    }
+    s.authorize(&headers).map_err(failure)?;
+    let chain = s
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == key)
+        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
+    if *s.stream_stop.borrow() || !s.config.config.yellowstone.contains_key(&key) {
+        return Ok(Json(None));
+    }
+    let lease = if s.config.config.journal.transport == "kafka" {
+        let writer = s.writers[&key].lock().await;
+        let Some(writer) = writer.as_ref() else {
+            return Ok(Json(None));
+        };
+        Some(writer.lease.clone())
+    } else {
+        None
+    };
+    let pair = s.stores[&key]
+        .lock()
+        .map_err(|_| failure(err("STATE_LOCK_POISONED")))?
+        .native_bank_pair(lease.as_ref().map(|lease| lease.writer_epoch))
+        .map_err(failure)?;
+    if pair.is_some() && lease.is_some() {
+        match s.check_owner_authority(chain, lease.as_ref()).await {
+            Ok(()) => (),
+            Err(error) if error.0 == "LEASE_EXPIRED_OR_FENCED" => return Ok(Json(None)),
+            Err(error) => return Err(failure(error)),
+        }
+    }
+    if *s.stream_stop.borrow() {
+        return Ok(Json(None));
+    }
+    Ok(Json(pair))
 }
 async fn stream_status(
     State(s): State<Parser>,

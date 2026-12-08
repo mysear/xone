@@ -3857,6 +3857,35 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     let handoff_url = |after| format!("{chain_url}/scope-handoff?after={after}");
     let before: Value = read_baseline().await.unwrap().json().await.unwrap();
     assert_eq!(before["pools"].as_array().unwrap().len(), 1);
+    // The HTTP observer started after both ordinary Banks had been published.
+    let pair_url = format!("{chain_url}/native-bank-pair");
+    assert_eq!(client.get(&pair_url).send().await.unwrap().status(), 401);
+    let pair: Value = client
+        .get(&pair_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        pair["observations"][0]["snapshot_ref"]["block"]["number_or_slot"],
+        100
+    );
+    assert_eq!(pair["observations"][1]["snapshot_ref"], before["reference"]);
+    for index in 0..2 {
+        let observation = &pair["observations"][index];
+        let record = &pair["journal"][index];
+        assert_eq!(record["reference"], observation["snapshot_ref"]);
+        assert_eq!(record["kind"], "ONLINE_BASELINE_COMMIT");
+        assert_eq!(
+            observation["owner_source"]["finalized_witness"]["slot"],
+            100 + index
+        );
+    }
     let reply = client
         .post(format!("{chain_url}/ensure-pool-scope"))
         .bearer_auth(token)

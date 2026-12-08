@@ -423,6 +423,70 @@ class NativeArchiveWitnessTests(unittest.TestCase):
         self.assertIs(archived, sealed)
         return observations, records, [call.args[:4] for call in read.call_args_list]
 
+    def test_native_capture_reads_both_committed_banks_without_observing_either_live(self):
+        pools = [b58encode(bytes(32))]
+        receipt = self.committed_handoff({'before': pools, 'after': pools}, 8)
+        first, second = receipt['observations']
+        second['owner_source'].pop('scope_transition')
+        for row in (first, second):
+            row['owner_source']['catalog_identity'] = 'a' * 64
+        second['owner_source']['finalized_witness']['parent_slot'] = first['snapshot_ref']['block']['number_or_slot']
+        sealed = object()
+
+        def capture_archive(_parser, _config, _archives, _log, timeout, observe, published, *,
+                            scope_handoff, allow_generation_advance):
+            self.assertFalse(scope_handoff)
+            self.assertTrue(allow_generation_advance)
+            deadline = bank.time.monotonic() + timeout
+            observe(deadline)
+            self.assertEqual(published, [])
+            observe(deadline)
+            self.assertEqual(len(published), 2)
+            return sealed
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            config = directory / 'config.json'
+            config.write_text(json.dumps({'chains': [{'key': 'solana:localnet'}],
+                                          'api': {'auth_token': 'test', 'listen': '127.0.0.1:9001'}}))
+            with (patch.object(bank, 'capture_sealed_archive', side_effect=capture_archive),
+                  patch.object(bank, 'read_committed_native_bank_pair', side_effect=[None, receipt]),
+                  patch('r01_public_catalog_solana_process.read_http',
+                        side_effect=AssertionError('retained Bank pair must not require live baseline samples'))):
+                archived, observations, records = bank.capture_parser_banks(
+                    Path('parser'), config, directory, directory / 'parser.log', 5, expected_scope=pools)
+        self.assertIs(archived, sealed)
+        self.assertEqual(observations, [dict(row, observation_method='committed_native_bank_pair')
+                                       for row in receipt['observations']])
+        self.assertEqual(records, receipt['journal'])
+        self.assertEqual(bank.committed_native_bank_pair_for_scope(receipt, 'solana:localnet', 9, pools), (9, [], []))
+
+    def test_native_pair_archive_revalidates_both_journal_rows_against_the_replayed_banks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            config, witness, reports, capture = self.parser_source_capture(directory, 'primary')
+            records = []
+            for report, observation in zip(reports, capture['published_banks'], strict=True):
+                observation['observation_method'] = 'committed_native_bank_pair'
+                reference = observation['snapshot_ref']
+                pools = report['bank_evidence']['selected']['pools']
+                record_id = f"{reference['block']['chain_key']}/{reference['online_generation']}/{reference['journal_seq']}"
+                records.append(dict(reference=reference, kind='ONLINE_BASELINE_COMMIT', record_id=record_id,
+                                    pools=pools, payload_hash=bank.canonical_json_digest(pools)))
+            path = directory / 'bank-pair-journal.json'
+            path.write_text(json.dumps(records))
+            capture['bank_pair_journal_sha256'] = bank.digest(path.read_bytes())
+            with (patch.object(bank, 'audit_native_archive_pair', return_value=reports),
+                  patch.object(bank, 'verify_native_report', side_effect=lambda *args, **kw: {'verification': {}})):
+                result = bank.verify_parser_capture(directory, Path(sys.executable), witness, config, capture)
+                self.assertTrue(result['verification']['journal_publications_verified'])
+                records[1]['pools'] = [{'pool_id': 'other-pool'}]
+                records[1]['payload_hash'] = bank.canonical_json_digest(records[1]['pools'])
+                path.write_text(json.dumps(records))
+                capture['bank_pair_journal_sha256'] = bank.digest(path.read_bytes())
+                with self.assertRaisesRegex(VerificationError, 'native-capture-bank-pair-journal-binding'):
+                    bank.verify_parser_capture(directory, Path(sys.executable), witness, config, capture)
+
     def test_committed_scope_handoff_waits_then_advances_past_unrelated_publication(self):
         approved = {'before': [b58encode(bytes(32))], 'after': sorted([b58encode(bytes(32)), b58encode(b'a' * 32)])}
         unrelated = {'before': [b58encode(b'b' * 32)], 'after': sorted([b58encode(b'b' * 32), b58encode(b'c' * 32)])}
