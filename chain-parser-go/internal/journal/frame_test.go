@@ -25,7 +25,7 @@ func fixture(t *testing.T) domain.Snapshot {
 
 func TestCommittedTailTransitions(t *testing.T) {
 	first := Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: fixture(t)}
-	if e := validateTailTransition(first, first); e != nil {
+	if e := ValidateTailTransition(first, first); e != nil {
 		t.Fatal(e)
 	}
 	tests := []struct {
@@ -50,7 +50,7 @@ func TestCommittedTailTransitions(t *testing.T) {
 			next := first
 			next.Kind = test.kind
 			test.edit(&next.Snapshot.Reference)
-			e := validateTailTransition(first, next)
+			e := ValidateTailTransition(first, next)
 			if test.code == "" && e != nil || test.code != "" && (e == nil || e.Error() != test.code) {
 				t.Fatalf("expected %q, got %v", test.code, e)
 			}

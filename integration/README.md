@@ -346,6 +346,20 @@ XONE_PARSER_FIELD_RUST_TAKEOVER_TEST=1 XONE_FIELD_RUST_PARSER=/path/to/chain-par
   -p test_parser_field_takeover_process.py -k test_rust_owner_mtls_takeover_collects_and_replays -v
 ```
 
+### 备用 Parser 持久跟读复验
+
+使用两个正常解析器构建运行以下用例。Go 和 Rust 分别启动主、备进程，使用同一组隔离 PostgreSQL、Kafka 和 mTLS 连接。备用实例初次启动时，其 RPC 返回 503。用主实例的状态和 Bootstrap 校验备用实例持久化的提交及游标。随后恢复备用实例的 RPC，用同一状态目录重启，复验旧游标并接收下一笔提交。最后暂停并恢复旧主，确认新主取得更高的写入代际，旧主的状态和检查点读取都被拒绝。
+
+```sh
+XONE_PARSER_STANDBY_PROCESS_TEST=1 \
+  XONE_FIELD_GO_PARSER=/path/to/chain-parser-go XONE_FIELD_RUST_PARSER=/path/to/chain-parser-rust \
+  XONE_FIELD_ARTIFACTS=/path/to/new-local-artifacts \
+  python3.11 -B -m unittest discover -s integration/tools/acceptance/tests \
+  -p test_parser_standby_process.py -v
+```
+
+报告写入 `standby-follow/report.json`，记录同一宿主机的受控复验。
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)

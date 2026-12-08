@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xone/chain-parser-go/internal/bootstrap"
@@ -13,12 +14,14 @@ import (
 // One owner operation at a time may mutate a chain's writer, recovery or scope.
 // Its worker and one buffered wake bound scheduling independently of other chains.
 type chainActor struct {
-	mu        sync.Mutex
-	wake      chan context.Context
-	wsWake    chan struct{}
-	wsPending bool // guarded by the service lifecycle lock
-	nextHTTP  time.Time
-	probeDone chan struct{}
+	mu              sync.Mutex
+	wake            chan context.Context
+	wsWake          chan struct{}
+	wsPending       bool // guarded by the service lifecycle lock
+	nextHTTP        time.Time
+	probeDone       chan struct{}
+	standby         *standbyWorker // guarded by the chain actor
+	standbyObserved atomic.Bool
 }
 
 type startupAttempt struct {
@@ -176,7 +179,7 @@ func (s *Service) runChainActor(ctx context.Context, chain config.Chain, index i
 		}
 	}()
 	a.mu.Lock()
-	active, err := s.initializeChain(ctx, chain)
+	active, err := s.initializeChain(ctx, chain, a)
 	if err != nil {
 		s.failChain(ctx, chain, err, "chain_start_failed")
 	}
@@ -252,6 +255,7 @@ func (s *Service) runChainActor(ctx context.Context, chain config.Chain, index i
 // catalogues and the shared PG connection remain available for a later Start.
 func (s *Service) resetStartupRun() {
 	s.actorWG.Wait()
+	s.standbyWG.Wait()
 	if s.providerCancel != nil {
 		s.providerCancel()
 		s.providerWG.Wait()

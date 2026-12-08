@@ -64,6 +64,9 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		defer stop()
 		_ = pg.Release(cleanup, lease)
 	}()
+	if e = s.actor(ch.Key).stopStandby(timeout); e != nil {
+		return nil, e
+	}
 	kctx, kcancel := context.WithTimeout(ctx, time.Duration(kcfg.TransactionTimeoutMS)*time.Millisecond)
 	defer kcancel()
 	producer, e := journal.OpenKafka(kctx, kcfg.Brokers, kcfg.Topics[ch.Key], fmt.Sprintf("xone.canonical.%s", ch.Key), kcfg.ChunkBytes, s.cfg.Config.Journal.MaxBytes, kcfg.MaxTailRecords, time.Duration(kcfg.TransactionTimeoutMS)*time.Millisecond, transport)

@@ -27,7 +27,19 @@ impl Parser {
                     };
                     let _ = initial.send((index, result));
                     drop(initial);
-                    parser.run_chain_worker(&chain, receiver, &mut stop).await;
+                    if let Some(standby) = parser.standby.get(&chain.key) {
+                        let (stop_mirror, mirror_stop) = watch::channel(false);
+                        let run = async {
+                            parser.run_chain_worker(&chain, receiver, &mut stop).await;
+                            stop_mirror.send_replace(true);
+                        };
+                        tokio::join!(
+                            run,
+                            parser.run_standby_mirror(&chain, standby.subscribe(), mirror_stop)
+                        );
+                    } else {
+                        parser.run_chain_worker(&chain, receiver, &mut stop).await;
+                    }
                 });
                 workers.push(Worker { wake, task });
             }
@@ -56,7 +68,14 @@ impl Parser {
             Err(error) => {
                 self.isolate_start_failure(chain, &error).await?;
                 if error.0 != "LEASE_NOT_OWNED" {
-                    return Err(error);
+                    if matches!(
+                        error.0.as_str(),
+                        "STATE_LOCK_POISONED" | "PARSER_ALREADY_STARTED_OR_CLOSED"
+                    ) || !self.standby_permitted(chain).await
+                    {
+                        return Err(error);
+                    }
+                    self.check_startup_open()?;
                 }
                 self.logger
                     .event("info", "writer_standby", json!({"chain_key":chain.key}));

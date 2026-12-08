@@ -39,9 +39,10 @@ def require(condition, reason):
 
 
 class TLSAuthorityFixture:
-    def __init__(self, *, owner_http_tls=False, router_peer_tls=False):
+    def __init__(self, *, owner_http_tls=False, router_peer_tls=False, parser_standby=False):
         self.owner_http_tls = owner_http_tls
         self.router_peer_tls = router_peer_tls
+        self.parser_standby = parser_standby
 
     def __enter__(self):
         with ExitStack() as startup:
@@ -198,6 +199,8 @@ class TLSAuthorityFixture:
             self.acl('xone_' + role, ('Write',), ['--transactional-id', 'xone.canonical.' + CHAINS[role]])
             self.acl('xone_' + role, ('Read',), ['--group', 'xone-owner-bootstrap-tail'])
             self.acl('xone_router', ('Read',), ['--topic', topic])
+        if self.parser_standby:
+            self.acl('xone_rust', ('Read',), ['--resource-pattern-type', 'prefixed', '--group', 'xone-parser-standby.'])
         self.acl('xone_router', ('Read',), ['--resource-pattern-type', 'prefixed', '--group', 'quote.'])
 
     def acl(self, role, operations, resource):

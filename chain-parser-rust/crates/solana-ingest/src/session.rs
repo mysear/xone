@@ -20,9 +20,10 @@ impl Writer {
         chain: &Chain,
         previous: Option<SnapshotRef>,
         pending: Option<Unit>,
+        standby: Option<&tokio::sync::watch::Sender<()>>,
     ) -> Result<(Self, Option<Cursor>)> {
         let budget = Duration::from_millis(cfg.config.control.renewal_ms);
-        tokio::time::timeout(
+        let projection = tokio::time::timeout(
             budget,
             pg.project(
                 &chain.key,
@@ -33,7 +34,14 @@ impl Writer {
             ),
         )
         .await
-        .map_err(|_| err("CONTROL_DEADLINE"))??;
+        .map_err(|_| err("CONTROL_DEADLINE"))
+        .and_then(|result| result);
+        if projection.is_err() {
+            if let Some(standby) = standby {
+                standby.send_replace(());
+            }
+        }
+        projection?;
         let acquire_started = Instant::now();
         let lease = tokio::time::timeout(
             budget,
@@ -46,7 +54,14 @@ impl Writer {
             ),
         )
         .await
-        .map_err(|_| err("CONTROL_DEADLINE"))??;
+        .map_err(|_| err("CONTROL_DEADLINE"))
+        .and_then(|result| result);
+        if let (Ok(_), Some(standby)) = (&lease, standby) {
+            // This instance now holds the lease. Invalidate observations that
+            // the read-only mirror started before the acquire completed.
+            standby.send_replace(());
+        }
+        let lease = lease?;
         // The acquired lease is not yet installed in Parser.writers. Every
         // initialization/validation Result error must release it here, or a
         // tolerant peer can mistake this process's leaked lease for standby.

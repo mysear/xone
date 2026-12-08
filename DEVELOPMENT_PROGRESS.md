@@ -343,6 +343,14 @@ Rust 的已提交状态读取要求本地引用的 `writer_epoch` 与 PostgreSQL
 
 原 Go 回环 HTTP 接管也通过复验。本机明文 Kafka 夹具未能创建测试主题，复验沿用 Go 的 HTTP 采集及接管逻辑，将 PostgreSQL 和 Kafka 切换为本机 mTLS 夹具。 [Go HTTP 接管报告](integration/artifacts/local/parser-round28.hGlISWJ8/captures/takeover/report.json)
 
+### 解析阶段集中验收第二十九轮（2026-12-08）
+
+正常 Go 和 Rust Parser 增加备用实例的 Kafka 已提交状态镜像。控制面确认同一链和 assignment 下存在其他有效租约后，备用实例有界续读已提交单元，在自己的 Pebble 或 RocksDB 同步持久化完整单元与后继游标。重新启动时从 Kafka 核对原单元，保留重组与撤权记录。镜像与当前可服务状态及写事务准备记录分开。晋升沿用 PostgreSQL 租约、Kafka 写者隔离和当前基线验证。 [运行配置](README.md#kafka--postgresql-集成) · [复验命令](integration/README.md#备用-parser-持久跟读复验)
+
+最终正常二进制的双链 mTLS 联验通过。两个备主自身 RPC 返回 503 时都持久化了两笔新提交，恢复 RPC 并保留状态重启后各核对游标 `11`，随后接续至 `15`。两者均在晋升前拒绝读取，晋升后以更高的写入代际提交到游标 `19`。旧主恢复可达后仍拒绝基线和 Bootstrap。Go 核对连续区块提交，Rust RPC 核对 finalized Bank 基线和代际推进。隔离 PostgreSQL 定向回归、镜像重启与撤权屏障回归及共享契约检查均通过。 [最终联验](integration/artifacts/local/parser-round29.VBoWH2Jq/final-captures/standby-follow/report.json) · [候选摘要](integration/artifacts/local/parser-round29.VBoWH2Jq/final-candidate-binaries.json)
+
+首批严格主网覆盖仍为 12/16。Base Slipstream 固定窗口历史证明与重启、Solana 三组同节点主网证据、现场独立故障域、同一生产发布构建及主网 SLO 仍待验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

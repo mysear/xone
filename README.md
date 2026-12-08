@@ -74,6 +74,8 @@ make -C integration kafka-smoke-test
 
 生产 Kafka 配置使用 `journal.kafka.security_protocol=SSL` 和 `journal.kafka.allow_plaintext_development=false`。在 `tls_ca_file`、`tls_cert_file`、`tls_key_file` 填写挂载的 PEM 路径，相对路径以服务配置目录解析。Broker 的引导与广播 DNS 名须匹配证书 SAN，监听器须强制验证客户端证书，并按身份限制 topic 和事务 ID。Router 使用只读身份。开发 PostgreSQL 使用显式 `sslmode=disable`，Kafka 使用 `PLAINTEXT`，各自须启用 `allow_plaintext_development`。 [生产连接本地复验](integration/README.md#生产连接本地复验)
 
+部署备用 Parser 时，为各实例使用独立的 `control.instance_id`、`journal.kafka.replica_id` 和 `state.path`，链及 owner assignment 与当前主实例一致。未取得租约的备用实例从当前链的 Kafka 分区读取已提交单元，并在自己的 KV 维护单元及游标。Rust Parser 的 Kafka 读权限包含 `xone-parser-standby.` 消费组前缀。日志 `standby_checkpoint_applied` 记录新持久游标，`standby_checkpoint_resumed` 记录重启后重新核对旧游标的结果。接管时仍须取得新租约、建立 Kafka 写者隔离并校验当前基线，之后才能返回当前状态。 [本地复验](integration/README.md#备用-parser-持久跟读复验)
+
 解析器的私有 HTTP 状态入口通过 `api.tls` 启用 mTLS。`ca_file` 指定信任的客户端 CA，`cert_file` 和 `key_file` 指定本机服务端证书及私钥。将入口部署在私有网络并为 `/internal/` 配置 `api.auth_token`。Router 从 `journal.source_tls` 加载 Parser 服务端 CA 与专用客户端证书及私钥。`journal.source_urls` 使用与证书匹配的 HTTPS 地址，`journal.source_auth_tokens` 按每个完整地址分别配置令牌。两处 TLS 字段使用相同的文件名，路径相对于各自配置文件。 [HTTP 状态链路复验](integration/README.md#生产连接本地复验)
 
 Parser 的 gRPC `StateControl` 通过 `api.state_control_listen` 开启，沿用 `api.tls` 和 Bearer，提供水位、检查点和池范围任务。示例监听回环地址，跨容器或跨主机部署需改为实际私网接口，并让 Router 通过匹配服务端证书 SAN 的地址访问。`journal.state_control_sources` 将每个 owner HTTPS 基地址映射到独立的 HTTPS gRPC 地址。已配置映射的直接 owner 检查点通过 gRPC 获取，后续继续校验 Kafka 游标和所有权。已保留的本地、对象存储和同行恢复路径仍可使用。 [跨语言契约](common/protoc/proto/dex/v1/state_control.proto)

@@ -261,7 +261,8 @@ impl KafkaProducer {
         timeout: Duration,
     ) -> Result<Self> {
         let delivery = Delivery::default();
-        let producer: BaseProducer<Delivery> = connection.client_config()
+        let producer: BaseProducer<Delivery> = connection
+            .client_config()
             .set("transactional.id", transaction_id)
             .set("transaction.timeout.ms", timeout.as_millis().to_string())
             .set("enable.idempotence", "true")
@@ -388,6 +389,7 @@ pub struct Reader {
 enum ReaderFence {
     Sequence(u64),
     Anchored(SnapshotRef),
+    Standby(SnapshotRef),
 }
 
 impl ReaderFence {
@@ -408,6 +410,14 @@ impl ReaderFence {
             Self::Anchored(reference) => {
                 validate_transition(reference, unit)?;
                 reference.clone_from(next);
+            }
+            Self::Standby(reference) => {
+                // The mirror maintains the complete previous unit and checks
+                // a repeated sequence against its exact payload.
+                if reference != next {
+                    validate_transition(reference, unit)?;
+                    reference.clone_from(next);
+                }
             }
         }
         Ok(())
@@ -459,6 +469,31 @@ impl Reader {
         )
     }
 
+    /// Follow the committed journal. The caller validates every returned unit
+    /// against its previous complete unit before advancing its durable cursor.
+    pub fn open_standby_with_connection(
+        connection: &BrokerConnection,
+        group: &str,
+        cursor: &Cursor,
+        reference: &SnapshotRef,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if reference.journal_seq == 0 {
+            return Err(err("JOURNAL_CURSOR_INVALID"));
+        }
+        Self::open_for_fence(
+            connection,
+            group,
+            cursor,
+            ReaderFence::Standby(reference.clone()),
+            max_bytes,
+            max_tail,
+            timeout,
+        )
+    }
+
     /// Inspect the sequence of committed records without qualifying a replica.
     pub fn open_unanchored(
         brokers: &[String],
@@ -491,7 +526,8 @@ impl Reader {
         if cursor.partition != 0 || cursor.offset < 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
         }
-        let consumer: BaseConsumer = connection.client_config()
+        let consumer: BaseConsumer = connection
+            .client_config()
             .set("group.id", group)
             .set("isolation.level", "read_committed")
             .set("enable.auto.commit", "false")
@@ -556,7 +592,7 @@ impl Reader {
     }
     pub fn reference(&self) -> Option<&SnapshotRef> {
         match &self.fence {
-            ReaderFence::Anchored(reference) => Some(reference),
+            ReaderFence::Anchored(reference) | ReaderFence::Standby(reference) => Some(reference),
             ReaderFence::Sequence(_) => None,
         }
     }
@@ -600,9 +636,10 @@ impl Reader {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TailPolicy {
+enum TailPolicy<'a> {
     Owner,
     Consumer,
+    Standby(&'a str),
 }
 
 fn reconnecting(error: &KafkaError) -> bool {
@@ -643,6 +680,42 @@ pub fn tail(
 pub struct TailMatch {
     pub unit: Unit,
     pub cursor: Cursor,
+}
+
+/// Read the bounded committed tail using the standby's read-only consumer
+/// identity. An exact anchor, when supplied, must end at that unit's cursor.
+pub fn standby_checkpoint_with_connection(
+    connection: &BrokerConnection,
+    group: &str,
+    topic: &str,
+    exact: Option<&Cursor>,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+) -> Result<Option<TailMatch>> {
+    if exact
+        .is_some_and(|cursor| cursor.topic != topic || cursor.partition != 0 || cursor.offset < 1)
+    {
+        return Err(err("JOURNAL_CURSOR_INVALID"));
+    }
+    let (unit, cursor) = read_tail(
+        connection,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        exact.map(|cursor| cursor.offset),
+        TailPolicy::Standby(group),
+        |_, _| Ok(()),
+    )?;
+    if exact.is_some_and(|expected| *expected != cursor) {
+        return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
+    }
+    Ok(unit.map(|unit| TailMatch { unit, cursor }))
+}
+
+pub fn validate_standby_transition(previous: &Unit, next: &Unit) -> Result<()> {
+    validate_tail_transition(previous, next, TailPolicy::Owner)
 }
 
 /// Scan the normal bounded committed tail and retain the unit ending at the
@@ -754,7 +827,7 @@ fn checkpoint_at_with_policy(
     max_bytes: usize,
     max_records: usize,
     timeout: Duration,
-    policy: TailPolicy,
+    policy: TailPolicy<'_>,
 ) -> Result<Unit> {
     if cursor.partition != 0 || cursor.offset < 1 {
         return Err(err("JOURNAL_CURSOR_INVALID"));
@@ -782,17 +855,20 @@ fn read_tail(
     max_records: usize,
     timeout: Duration,
     checkpoint_offset: Option<i64>,
-    policy: TailPolicy,
+    policy: TailPolicy<'_>,
     mut observe: impl FnMut(&Unit, &Cursor) -> Result<()>,
 ) -> Result<(Option<Unit>, Cursor)> {
     let group = match policy {
         TailPolicy::Owner => "xone-owner-bootstrap-tail",
         TailPolicy::Consumer => "quote.peer-checkpoint",
+        TailPolicy::Standby(group) => group,
     };
-    let consumer: BaseConsumer = connection.client_config()
+    let consumer: BaseConsumer = connection
+        .client_config()
         .set("group.id", group)
         .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
         .set("enable.partition.eof", "true")
         .set("auto.offset.reset", "error")
         .set("allow.auto.create.topics", "false")
@@ -916,11 +992,11 @@ fn validate_transition(old: &SnapshotRef, next: &Unit) -> Result<()> {
     Ok(())
 }
 
-fn validate_tail_transition(previous: &Unit, next: &Unit, policy: TailPolicy) -> Result<()> {
+fn validate_tail_transition(previous: &Unit, next: &Unit, policy: TailPolicy<'_>) -> Result<()> {
     let old = &previous.snapshot.reference;
     let new = &next.snapshot.reference;
     if new.journal_seq == old.journal_seq {
-        if policy == TailPolicy::Owner {
+        if policy != TailPolicy::Consumer {
             validate_owner(old, new)?;
         }
         if encode_unit(previous)? != encode_unit(next)? {

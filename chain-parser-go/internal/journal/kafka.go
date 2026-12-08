@@ -12,14 +12,15 @@ import (
 )
 
 type Kafka struct {
-	client     *kgo.Client
-	brokers    []string
-	Topic      string
-	chunkBytes int
-	maxBytes   int
-	maxTail    int
-	topicID    [16]byte
-	sealed     bool
+	client         *kgo.Client
+	brokers        []string
+	Topic          string
+	chunkBytes     int
+	maxBytes       int
+	maxTail        int
+	topicID        [16]byte
+	requireTopicID bool
+	sealed         bool
 }
 
 func brokerOptions(brokers []string, transport []*tls.Config) ([]kgo.Opt, error) {
@@ -93,7 +94,7 @@ func (k *Kafka) leader(ctx context.Context) (int32, error) {
 		return 0, errors.New("KAFKA_METADATA")
 	}
 	r, ok := raw.(*kmsg.MetadataResponse)
-	if !ok || len(r.Topics) != 1 || r.Topics[0].ErrorCode != 0 || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].Partition != 0 || r.Topics[0].Partitions[0].ErrorCode != 0 {
+	if !ok || len(r.Topics) != 1 || r.Topics[0].Topic == nil || *r.Topics[0].Topic != k.Topic || r.Topics[0].ErrorCode != 0 || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].Partition != 0 || r.Topics[0].Partitions[0].ErrorCode != 0 {
 		return 0, errors.New("KAFKA_REQUIRES_SINGLE_PARTITION")
 	}
 	if k.topicID != ([16]byte{}) && k.topicID != r.Topics[0].TopicID {
@@ -164,17 +165,33 @@ func (k *Kafka) offset(ctx context.Context, leader int32, timestamp int64) (int6
 	if e != nil {
 		return 0, errors.New("KAFKA_OFFSETS")
 	}
-	r := raw.(*kmsg.ListOffsetsResponse)
-	if len(r.Topics) != 1 || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].ErrorCode != 0 {
+	r, ok := raw.(*kmsg.ListOffsetsResponse)
+	if !ok || len(r.Topics) != 1 || r.Topics[0].Topic != k.Topic || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].Partition != 0 || r.Topics[0].Partitions[0].ErrorCode != 0 || r.Topics[0].Partitions[0].Offset < 0 {
 		return 0, errors.New("KAFKA_OFFSETS")
 	}
 	return r.Topics[0].Partitions[0].Offset, nil
 }
 
+func (k *Kafka) fetchPartition(raw any, responseError string) (*kmsg.FetchResponseTopicPartition, error) {
+	r, ok := raw.(*kmsg.FetchResponse)
+	if !ok || r.ErrorCode != 0 || len(r.Topics) != 1 || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].Partition != 0 {
+		return nil, errors.New(responseError)
+	}
+	topic := &r.Topics[0]
+	if r.Version >= 13 {
+		if topic.TopicID != k.topicID {
+			return nil, errors.New("KAFKA_TOPIC_ID_CHANGED")
+		}
+	} else if k.requireTopicID || topic.Topic != k.Topic {
+		return nil, errors.New("KAFKA_FETCH_TOPIC_IDENTITY")
+	}
+	return &topic.Partitions[0], nil
+}
+
 // Tail scans a finite read_committed window after fencing, including aborted/control offsets.
 // The exported Kafka parser returns the physical next offset even for filtered control batches.
 func (k *Kafka) Tail(ctx context.Context) (*Unit, Cursor, error) {
-	return k.tail(ctx, nil)
+	return k.tail(ctx, nil, nil)
 }
 
 type TailMatch struct {
@@ -186,20 +203,20 @@ type TailMatch struct {
 // committed window used to establish the writer's latest journal floor.
 func (k *Kafka) TailWithSequence(ctx context.Context, sequence uint64) (*Unit, Cursor, *TailMatch, error) {
 	var match *TailMatch
-	latest, cursor, err := k.tail(ctx, func(unit *Unit, cursor Cursor) error {
+	latest, cursor, err := k.tail(ctx, func(unit *Unit, position UnitPosition) error {
 		if unit.Snapshot.Reference.JournalSeq != sequence {
 			return nil
 		}
-		match = &TailMatch{Unit: *unit, Cursor: cursor}
+		match = &TailMatch{Unit: *unit, Cursor: position.Cursor}
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		return nil, Cursor{}, nil, err
 	}
 	return latest, cursor, match, nil
 }
 
-func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*Unit, Cursor, error) {
+func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) error, windowStart *int64) (*Unit, Cursor, error) {
 	leader, e := k.leader(ctx)
 	if e != nil {
 		return nil, Cursor{}, e
@@ -213,7 +230,11 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 		return nil, Cursor{}, e
 	}
 	start := max(low, end-int64(k.maxTail))
+	if windowStart != nil {
+		*windowStart = start
+	}
 	at := start
+	var beginOffset int64
 	assembler := NewAssembler(k.maxBytes)
 	var latest *Unit
 	sawCommittedRecord := false
@@ -234,11 +255,10 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 		if e != nil {
 			return nil, Cursor{}, errors.New("KAFKA_TAIL_FETCH")
 		}
-		r := raw.(*kmsg.FetchResponse)
-		if len(r.Topics) != 1 || len(r.Topics[0].Partitions) != 1 {
-			return nil, Cursor{}, errors.New("KAFKA_TAIL_RESPONSE")
+		partition, e := k.fetchPartition(raw, "KAFKA_TAIL_RESPONSE")
+		if e != nil {
+			return nil, Cursor{}, e
 		}
-		partition := &r.Topics[0].Partitions[0]
 		if partition.LogStartOffset > at {
 			return nil, Cursor{}, errors.New("KAFKA_REANCHOR_REQUIRED")
 		}
@@ -258,20 +278,23 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 			if assembler.begin == nil && frame.Kind != "BEGIN" && latest == nil && start != 0 {
 				continue
 			}
+			if frame.Kind == "BEGIN" {
+				beginOffset = record.Offset
+			}
 			unit, e := assembler.Push(frame)
 			if e != nil {
 				return nil, Cursor{}, e
 			}
 			if unit != nil {
 				if latest != nil {
-					if err := validateTailTransition(*latest, *unit); err != nil {
+					if err := ValidateTailTransition(*latest, *unit); err != nil {
 						return nil, Cursor{}, err
 					}
 				}
 				latest = unit
 				cursor.Offset = record.Offset + 1
 				if observe != nil {
-					if err := observe(unit, cursor); err != nil {
+					if err := observe(unit, UnitPosition{BeginOffset: beginOffset, Cursor: cursor}); err != nil {
 						return nil, Cursor{}, err
 					}
 				}
@@ -293,7 +316,8 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, Cursor) error) (*U
 	return latest, cursor, nil
 }
 
-func validateTailTransition(previous, next Unit) error {
+// ValidateTailTransition checks adjacent complete units in the canonical Kafka journal.
+func ValidateTailTransition(previous, next Unit) error {
 	old, ref := previous.Snapshot.Reference, next.Snapshot.Reference
 	if old.Block.ChainKey != ref.Block.ChainKey || ref.OwnerAssignmentVersion < old.OwnerAssignmentVersion ||
 		ref.OwnerAssignmentVersion == old.OwnerAssignmentVersion && ref.OwnerService != old.OwnerService {

@@ -611,7 +611,15 @@ impl Parser {
             }
             (db.previous(), db.prepared()?)
         };
-        let (opened, recovery) = Writer::open(pg, &self.config, chain, previous, pending).await?;
+        let (opened, recovery) = Writer::open(
+            pg,
+            &self.config,
+            chain,
+            previous,
+            pending,
+            self.standby.get(&chain.key),
+        )
+        .await?;
         *active = self
             .reconcile_opened_writer(pg, chain, opened, recovery)
             .await?;

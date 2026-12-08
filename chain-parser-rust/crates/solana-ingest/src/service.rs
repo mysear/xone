@@ -34,6 +34,8 @@ mod checkpoint;
 #[path = "service_scope_runtime.rs"]
 mod scope_runtime;
 use scope_runtime::ScopeMaterial;
+#[path = "service_standby.rs"]
+mod standby;
 #[path = "service_startup.rs"]
 mod startup_isolation;
 #[path = "service_state_control.rs"]
@@ -58,6 +60,7 @@ pub struct Parser {
     chain_actors: Arc<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     workers: Arc<Mutex<Vec<chain_workers::Worker>>>,
     pending_starts: Arc<Mutex<BTreeMap<String, String>>>,
+    standby: Arc<BTreeMap<String, tokio::sync::watch::Sender<()>>>,
     started: Arc<std::sync::atomic::AtomicBool>,
     control: Arc<tokio::sync::OnceCell<Postgres>>,
     writers: Arc<BTreeMap<String, tokio::sync::Mutex<Option<Writer>>>>,
@@ -78,6 +81,16 @@ impl Parser {
         if config.config.service.role != "online" {
             return Err(err("ANALYTICS_ROLE_NOT_ENABLED"));
         }
+        let standby = if source.is_none() && config.config.journal.transport == "kafka" {
+            config
+                .config
+                .chains
+                .iter()
+                .map(|chain| (chain.key.clone(), tokio::sync::watch::channel(()).0))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut stores = BTreeMap::new();
         for chain in &config.config.chains {
             stores.insert(
@@ -156,6 +169,7 @@ impl Parser {
             ),
             workers: Arc::new(Mutex::new(Vec::new())),
             pending_starts: Arc::new(Mutex::new(BTreeMap::new())),
+            standby: Arc::new(standby),
             started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             control: Arc::new(tokio::sync::OnceCell::new()),
             writers: Arc::new(writers),
@@ -246,8 +260,15 @@ impl Parser {
             old.close(pg, &self.config).await;
         }
         *writer = None;
-        let (opened, recovery) =
-            Writer::open(pg, &self.config, chain, Some(previous), Some(pending)).await?;
+        let (opened, recovery) = Writer::open(
+            pg,
+            &self.config,
+            chain,
+            Some(previous),
+            Some(pending),
+            self.standby.get(&chain.key),
+        )
+        .await?;
         *writer = Some(
             self.reconcile_opened_writer(pg, chain, opened, recovery)
                 .await?,
@@ -422,8 +443,15 @@ impl Parser {
                         store.prepared()?,
                     )
                 };
-                let (opened, recovery) =
-                    Writer::open(pg, &self.config, chain, previous, pending).await?;
+                let (opened, recovery) = Writer::open(
+                    pg,
+                    &self.config,
+                    chain,
+                    previous,
+                    pending,
+                    self.standby.get(&chain.key),
+                )
+                .await?;
                 *writer = Some(
                     self.reconcile_opened_writer(pg, chain, opened, recovery)
                         .await?,

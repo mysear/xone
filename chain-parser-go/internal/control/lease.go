@@ -23,6 +23,8 @@ type Lease struct {
 }
 type Postgres struct{ pool *pgxpool.Pool }
 
+var ErrLeaseNotOwned = errors.New("LEASE_NOT_OWNED")
+
 func Open(ctx context.Context, dsn string) (*Postgres, error) {
 	return OpenConfigured(ctx, dsn, "", true)
 }
@@ -65,7 +67,7 @@ func scanLease(row pgx.Row, lease Lease) (Lease, error) {
 	var epoch, expires, gen, canonical, seq int64
 	if e := row.Scan(&epoch, &expires, &gen, &canonical, &seq); e != nil {
 		if errors.Is(e, pgx.ErrNoRows) {
-			return Lease{}, errors.New("LEASE_NOT_OWNED")
+			return Lease{}, ErrLeaseNotOwned
 		}
 		return Lease{}, errors.New("CONTROL_LEASE_QUERY")
 	}
@@ -84,6 +86,27 @@ func (p *Postgres) Acquire(ctx context.Context, chain, owner string, assignment 
 		return Lease{}, errors.New("LEASE_ARGUMENT")
 	}
 	return scanLease(p.pool.QueryRow(ctx, `WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired`, chain, owner, int64(assignment), holder, int64(ttlMS)), Lease{Chain: chain, Holder: holder, Owner: owner, Assignment: assignment})
+}
+
+// CheckStandbyAuthority distinguishes a live peer with this same assignment
+// from an acquisition rejected because the registry changed or the lease ended.
+func (p *Postgres) CheckStandbyAuthority(ctx context.Context, chain, owner string, assignment uint64, holder string) error {
+	if assignment == 0 || assignment > math.MaxInt64 || holder == "" {
+		return errors.New("CONTROL_STANDBY_ARGUMENT")
+	}
+	var allowed bool
+	err := p.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM xone.chain_registry r JOIN xone.chain_lease l ON l.chain_key=r.chain_key
+		WHERE r.chain_key=$1 AND r.owner_service=$2 AND r.assignment_version=$3
+		  AND l.holder<>$4 AND l.expires_at>clock_timestamp()
+	)`, chain, owner, int64(assignment), holder).Scan(&allowed)
+	if err != nil {
+		return errors.New("CONTROL_STANDBY_UNAVAILABLE")
+	}
+	if !allowed {
+		return errors.New("CONTROL_STANDBY_NOT_OWNED_BY_PEER")
+	}
+	return nil
 }
 func (p *Postgres) Renew(ctx context.Context, l Lease, ttlMS uint64) (Lease, error) {
 	if ttlMS > 3600000 {

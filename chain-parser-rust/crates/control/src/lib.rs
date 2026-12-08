@@ -164,6 +164,33 @@ impl Postgres {
         let row=self.client().await?.query_opt("WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired",&[&chain,&owner,&i(assignment)?,&holder,&i(ttl)?]).await.map_err(|_|err("CONTROL_LEASE_QUERY"))?;
         lease(row, chain, owner, assignment, holder)
     }
+
+    pub async fn standby_permitted(
+        &self,
+        chain: &str,
+        owner: &str,
+        assignment: u64,
+        holder: &str,
+    ) -> Result<bool> {
+        if assignment == 0 || holder.is_empty() {
+            return Err(err("CONTROL_STANDBY_ARGUMENT"));
+        }
+        let row = self
+            .client()
+            .await?
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM xone.chain_registry r JOIN xone.chain_lease l USING (chain_key)
+                    WHERE r.chain_key=$1 AND r.owner_service=$2 AND r.assignment_version=$3
+                      AND l.holder<>$4 AND l.expires_at>clock_timestamp()
+                 )",
+                &[&chain, &owner, &i(assignment)?, &holder],
+            )
+            .await
+            .map_err(|_| err("CONTROL_STANDBY_UNAVAILABLE"))?;
+        Ok(row.get(0))
+    }
+
     pub async fn renew(&self, l: &Lease, ttl: u64) -> Result<Lease> {
         let row = self.client().await?.query_opt(
             "WITH owned AS (
@@ -461,11 +488,15 @@ mod tests {
         let chain = format!("solana:control-assignment-{}", std::process::id());
         let owner = "chain-parser-rust";
         let (lease, mut reference) = commit_fixture(&pg, &chain).await;
+        assert!(pg.standby_permitted(&chain, owner, 1, "standby").await.unwrap());
+        assert!(!pg.standby_permitted(&chain, owner, 1, &lease.holder).await.unwrap());
+        assert!(!pg.standby_permitted(&chain, owner, 2, "standby").await.unwrap());
         let audit = pg.client().await.unwrap().query_one(
             "SELECT xone.migrate_owner_assignment($1,$2,$3,$2,$4,$5,$6)",
             &[&chain, &owner, &1i64, &2i64, &"new-hash", &"next-release"],
         ).await.unwrap();
         assert!(audit.get::<_, i64>(0) > 0);
+        assert!(!pg.standby_permitted(&chain, owner, 1, "standby").await.unwrap());
         assert_eq!(pg.check(&lease, 0).await.unwrap_err().0, "LEASE_EXPIRED_OR_FENCED");
         assert_eq!(pg.renew(&lease, 120_000).await.unwrap_err().0, "LEASE_NOT_OWNED");
         assert_eq!(pg.allocate_baseline(&lease, &reference).await.unwrap_err().0, "LEASE_NOT_OWNED");
@@ -480,6 +511,7 @@ mod tests {
         assert!(!pg.check_journal_assignment(&next, &reference).await.unwrap());
         pg.check(&next, 0).await.unwrap();
         pg.release(&next).await.unwrap();
+        assert!(!pg.standby_permitted(&chain, owner, 2, "standby").await.unwrap());
     }
 
     #[tokio::test]

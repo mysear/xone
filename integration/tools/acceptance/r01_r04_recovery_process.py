@@ -21,6 +21,7 @@ import urllib.request
 
 from infrastructure import Infrastructure, ROOT, port
 from configuration import config_for, save_config, service_command
+from joint_quote_window import NoRedirect
 from smoke import http, wait_scope
 from kafka_smoke import wait
 from weighted_evidence import source_hash, write_result
@@ -138,12 +139,14 @@ def stalled_owner_bootstrap():
             thread.join()
 
 
-def owner_cursor(base, token, *, chain='evm:31337', topic=TOPIC):
+def owner_cursor(base, token, *, chain='evm:31337', topic=TOPIC, context=None):
     request = urllib.request.Request(
         f'{base}/internal/chains/{chain}/bootstrap',
         headers={'Authorization': 'Bearer ' + token},
     )
-    with urllib.request.urlopen(request, timeout=3) as response:
+    opener = urllib.request.urlopen if context is None else urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect()).open
+    with opener(request, timeout=3) as response:
         raw = response.read(8 * 1024**2 + 1)
     require(len(raw) <= 8 * 1024**2, 'owner bootstrap exceeded the payload limit')
     proto = ROOT / 'common/protoc/proto'

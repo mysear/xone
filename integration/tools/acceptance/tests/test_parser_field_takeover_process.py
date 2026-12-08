@@ -44,19 +44,24 @@ def rpc_endpoint(server):
             server.server_close()
 
 
-def go_owner_config(directory, infra, source, instance):
+def go_owner_config(directory, infra, source, instance, *, secure=False):
     config = config_for('chain-parser-go', directory, secrets.token_urlsafe(32), port())
     config['history']['enabled'] = False
     config['startup']['max_baseline_age_ms'] = 120_000
+    if secure:
+        parser_config(config, infra, 'go')
+    else:
+        config['control'].update(backend='postgres', dsn_file=str(infra.dsnfile))
+        config['journal']['kafka'].update(brokers=[infra.broker], topics={CHAIN: TOPIC})
     config['control'].update(
-        backend='postgres', dsn_file=str(infra.dsnfile), instance_id=instance,
-        lease_ttl_ms=8000, renewal_ms=500, min_commit_remaining_ms=3000,
+        instance_id=instance, lease_ttl_ms=12_000 if secure else 8000,
+        renewal_ms=1000 if secure else 500, min_commit_remaining_ms=7000 if secure else 3000,
     )
     config['journal'].update(
         transport='kafka', source_urls=[], poll_interval_ms=100, request_timeout_ms=10000,
     )
     config['journal']['kafka'].update(
-        brokers=[infra.broker], topics={CHAIN: TOPIC}, replica_id=instance, transaction_timeout_ms=2000,
+        replica_id=instance, transaction_timeout_ms=4000 if secure else 2000,
     )
     config['chains'][0].update(
         genesis_hash=GENESIS, confirmation_tag='finalized', auto_reorg_window=2, rpc_urls=[source],
@@ -73,22 +78,39 @@ def owner_read(owner, path, timeout=0.5):
     return read_http(url, owner['token'], timeout=timeout)
 
 
+def owner_ready(owner, result):
+    return owner_status({'status': result.get('http_status')}, result.get('body'),
+                        owner['chain']['key'].startswith('solana:'))[0]
+
+
+def start_owner(stack, binary, directory, config, *, ready, client_tls=None):
+    chain, = config['chains']
+    owner = dict(process=stack.enter_context(running(str(binary), directory, config)),
+                 url=origin(config), token=config['api']['auth_token'], chain=chain,
+                 status_path=f"/internal/chains/{chain['key']}/status", client_tls=client_tls,
+                 context=tls_context(client_tls) if client_tls else None, log=directory / 'process.log')
+    owner['status_before'] = await_http(
+        owner['process'], lambda: owner_read(owner, owner['status_path']),
+        lambda result: owner_ready(owner, result) is ready,
+        time.monotonic() + 25, directory.name,
+    )
+    return owner
+
+
 def start_owners(stack, binary, root, configs, client_tls=None):
-    context = tls_context(client_tls) if client_tls else None
-    owners = {}
-    for role, config in configs.items():
-        chain, = config['chains']
-        owner = dict(process=stack.enter_context(running(str(binary), root / role, config)),
-                     url=origin(config), token=config['api']['auth_token'], chain=chain,
-                     status_path=f"/internal/chains/{chain['key']}/status", client_tls=client_tls, context=context)
-        owner['status_before'] = await_http(
-            owner['process'], lambda: owner_read(owner, owner['status_path']),
-            lambda result: owner_status({'status': result.get('http_status')}, result.get('body'),
-                                        chain['key'].startswith('solana:'))[0] is (role == 'old'),
-            time.monotonic() + 25, role,
-        )
-        owners[role] = owner
-    return owners
+    return {role: start_owner(stack, binary, root / role, config, ready=role == 'old', client_tls=client_tls)
+            for role, config in configs.items()}
+
+
+def go_reference(chain):
+    block = chain.block(chain.head)
+    return dict(chain_key=CHAIN, number_or_slot=chain.head, hash=block['hash'],
+                parent_hash=block['parentHash'], timestamp_ms=int(block['timestamp'], 16) * 1000)
+
+
+def rust_reference(bank, chain_key):
+    return dict(chain_key=chain_key, number_or_slot=bank.slot, hash=bank.block['blockhash'],
+                parent_hash=bank.block['previousBlockhash'], timestamp_ms=bank.block['blockTime'] * 1000)
 
 
 @contextmanager
@@ -101,11 +123,19 @@ def go_takeover_fixture(binary, root):
 
         def advance():
             chain.head = 102
-            block = chain.block(chain.head)
-            return dict(chain_key=CHAIN, number_or_slot=chain.head, hash=block['hash'],
-                        parent_hash=block['parentHash'], timestamp_ms=int(block['timestamp'], 16) * 1000)
+            return go_reference(chain)
 
         yield advance, witness, start_owners(stack, binary, root, configs)
+
+
+def rust_owner_config(directory, infra, source, instance, bank, identity):
+    parser = make_configs(bank, directory, source, port(), port(), secrets.token_urlsafe(32))['parser']
+    parser_config(parser, infra, 'rust')
+    parser['api']['tls'] = identity
+    parser['control'].update(instance_id=instance, lease_ttl_ms=12_000, renewal_ms=1000, min_commit_remaining_ms=7000)
+    parser['journal']['poll_interval_ms'] = 200
+    parser['journal']['kafka'].update(replica_id=instance, transaction_timeout_ms=4000)
+    return parser
 
 
 @contextmanager
@@ -117,22 +147,13 @@ def rust_takeover_fixture(binary, root):
         witness = stack.enter_context(rpc_endpoint(bank.serve()))
         # Both fixture server profiles identify localhost and have different private keys.
         identities = {'old': infra.http_tls_fields('rust'), 'new': infra.http_tls_fields('go')}
-        configs = {}
-        for role, identity in identities.items():
-            parser = make_configs(bank, root / role, source, port(), port(), secrets.token_urlsafe(32))['parser']
-            parser_config(parser, infra, 'rust')
-            parser['api']['tls'] = identity
-            parser['control'].update(instance_id=f'field-rust-{role}', lease_ttl_ms=12_000,
-                                     renewal_ms=1000, min_commit_remaining_ms=7000)
-            parser['journal']['poll_interval_ms'] = 200
-            parser['journal']['kafka'].update(replica_id=f'field-rust-{role}', transaction_timeout_ms=4000)
-            configs[role] = parser
+        configs = {role: rust_owner_config(root / role, infra, source, f'field-rust-{role}', bank, identity)
+                   for role, identity in identities.items()}
         chain_key = configs['old']['chains'][0]['key']
 
         def advance():
             bank.advance(1)
-            return dict(chain_key=chain_key, number_or_slot=bank.slot, hash=bank.block['blockhash'],
-                        parent_hash=bank.block['previousBlockhash'], timestamp_ms=bank.block['blockTime'] * 1000)
+            return rust_reference(bank, chain_key)
 
         yield advance, witness, start_owners(stack, binary, root, configs, infra.http_tls_fields('router'))
 

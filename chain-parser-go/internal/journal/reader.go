@@ -35,7 +35,41 @@ func OpenReadOnly(ctx context.Context, brokers []string, topic string, maxBytes,
 }
 func (r *Reader) Close()          { r.k.Close() }
 func (r *Reader) TopicID() string { return hex.EncodeToString(r.k.topicID[:]) }
+
+// RequireTopicID prohibits name-only fetches for durable recovery checkpoints.
+func (r *Reader) RequireTopicID() error {
+	if r.k.topicID == ([16]byte{}) {
+		return errors.New("KAFKA_TOPIC_ID_REQUIRED")
+	}
+	r.k.requireTopicID = true
+	return nil
+}
+
+// UnitPosition identifies both physical endpoints of a complete journal unit.
+type UnitPosition struct {
+	BeginOffset int64
+	Cursor      Cursor
+}
+
+// ObserveTail shares writer fencing's bounded read_committed scan. Its caller
+// can distinguish a cut unit from a missing unit fully inside the scanned range.
+func (r *Reader) ObserveTail(ctx context.Context, observe func(*Unit, UnitPosition) error) (*Unit, UnitPosition, int64, error) {
+	var latest UnitPosition
+	var start int64
+	unit, _, err := r.k.tail(ctx, func(unit *Unit, position UnitPosition) error {
+		latest = position
+		return observe(unit, position)
+	}, &start)
+	return unit, latest, start, err
+}
+
 func (r *Reader) Consume(ctx context.Context, cursor Cursor, apply func(Unit, Cursor) error) error {
+	return r.ConsumePositioned(ctx, cursor, func(unit Unit, position UnitPosition) error {
+		return apply(unit, position.Cursor)
+	})
+}
+
+func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply func(Unit, UnitPosition) error) error {
 	k := r.k
 	if cursor.Topic != k.Topic || cursor.Partition != 0 || cursor.Offset < 0 {
 		return errors.New("ANALYTICS_CURSOR_IDENTITY")
@@ -60,6 +94,7 @@ func (r *Reader) Consume(ctx context.Context, cursor Cursor, apply func(Unit, Cu
 	}
 	at := cursor.Offset
 	a := NewAssembler(k.maxBytes)
+	var beginOffset int64
 	for at < end {
 		if ctx.Err() != nil {
 			return errors.New("ANALYTICS_READ_DEADLINE")
@@ -79,11 +114,14 @@ func (r *Reader) Consume(ctx context.Context, cursor Cursor, apply func(Unit, Cu
 		if e != nil {
 			return errors.New("ANALYTICS_FETCH")
 		}
-		response, ok := raw.(*kmsg.FetchResponse)
-		if !ok || len(response.Topics) != 1 || len(response.Topics[0].Partitions) != 1 {
-			return errors.New("ANALYTICS_FETCH_RESPONSE")
+		partition, e := k.fetchPartition(raw, "ANALYTICS_FETCH_RESPONSE")
+		if e != nil {
+			return e
 		}
-		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted()}, &response.Topics[0].Partitions[0], kgo.DefaultDecompressor(), nil)
+		if partition.LogStartOffset > at {
+			return errors.New("ANALYTICS_RETENTION_GAP")
+		}
+		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted()}, partition, kgo.DefaultDecompressor(), nil)
 		if fp.Err != nil {
 			return errors.New("ANALYTICS_FETCH_PARTITION")
 		}
@@ -95,12 +133,16 @@ func (r *Reader) Consume(ctx context.Context, cursor Cursor, apply func(Unit, Cu
 			if e != nil {
 				return e
 			}
+			if f.Kind == "BEGIN" {
+				beginOffset = record.Offset
+			}
 			unit, e := a.Push(f)
 			if e != nil {
 				return e
 			}
 			if unit != nil {
-				if e = apply(*unit, Cursor{Topic: k.Topic, Partition: 0, Offset: record.Offset + 1}); e != nil {
+				position := UnitPosition{BeginOffset: beginOffset, Cursor: Cursor{Topic: k.Topic, Partition: 0, Offset: record.Offset + 1}}
+				if e = apply(*unit, position); e != nil {
 					return e
 				}
 			}

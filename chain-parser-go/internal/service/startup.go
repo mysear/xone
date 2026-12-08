@@ -7,6 +7,7 @@ import (
 
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/control"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/rpc"
 )
@@ -14,15 +15,27 @@ import (
 // Shared resources are opened before this call. A failed chain attempt must not
 // prevent independent chains from acquiring and publishing their own baseline.
 // false, nil denotes a legitimate writer standby, not an ignored source error.
-func (s *Service) initializeChain(ctx context.Context, chain config.Chain) (bool, error) {
+func (s *Service) initializeChain(ctx context.Context, chain config.Chain, actor *chainActor) (bool, error) {
+	if s.control != nil {
+		budget := min(s.cfg.Config.Control.RenewalMS, s.cfg.Config.Journal.TimeoutMS)
+		check, cancel := context.WithTimeout(ctx, time.Duration(budget)*time.Millisecond)
+		peerOwnsLease := s.checkStandbyAuthority(check, chain) == nil
+		cancel()
+		if peerOwnsLease {
+			s.stores[chain.Key].Suspend()
+			s.startStandby(chain, actor)
+			return false, nil
+		}
+	}
 	if err := s.waitInitialProbe(ctx, chain.Key); err != nil {
 		return false, err
 	}
 	if s.control != nil {
 		session, err := s.openSession(ctx, chain)
 		if err != nil {
-			if err.Error() == "LEASE_NOT_OWNED" {
+			if errors.Is(err, control.ErrLeaseNotOwned) {
 				s.stores[chain.Key].Suspend()
+				s.startStandby(chain, actor)
 				return false, nil
 			}
 			return false, err

@@ -74,6 +74,7 @@ type Service struct {
 	activeContext     context.Context
 	operationWG       sync.WaitGroup
 	actorWG           sync.WaitGroup
+	standbyWG         sync.WaitGroup
 	actors            map[string]*chainActor
 	startup           *startupAttempt
 	sessionsMu        sync.RWMutex
@@ -611,6 +612,9 @@ func (s *Service) tickChain(ctx context.Context, chain config.Chain, actor *chai
 			}
 			writer, e := s.openSession(ctx, chain)
 			if e != nil {
+				if errors.Is(e, control.ErrLeaseNotOwned) {
+					s.startStandby(chain, actor)
+				}
 				return
 			}
 			s.setSession(chain.Key, writer)
@@ -1255,6 +1259,7 @@ func (s *Service) Close() {
 	// scope/replay calls and workers may still need those locks to unwind.
 	s.actorWG.Wait()
 	s.operationWG.Wait()
+	s.standbyWG.Wait()
 	s.closeHistoryLifecycle()
 	s.closeRuntimeSources()
 	if s.wsCancel != nil {
