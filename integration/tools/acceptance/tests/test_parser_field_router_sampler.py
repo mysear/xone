@@ -85,6 +85,20 @@ class RouterFieldSamplerTests(unittest.TestCase):
         sampler.assert_not_called()
         self.assertFalse(self.args.output.exists())
 
+    def test_archive_capture_uses_only_the_private_archive_route_and_preserves_failures(self):
+        self.args.archive_recovery = True
+        wires = [self.wire(), self.wire(b'{"scope":"ROUTER_ARCHIVE_RECOVERY"}'), self.wire()]
+        with (patch.object(router, 'Sampler') as sampler, patch.object(router.time, 'sleep'),
+              patch.object(router.time, 'monotonic', side_effect=(10, 11, 12))):
+            sampler.return_value.owner_read.side_effect = [(wire, {}) for wire in wires]
+            router.collect(self.args, self.policy)
+        route = '/internal/chains/evm:8453/archive-recovery-evidence'
+        self.assertEqual(sampler.return_value.mock_calls, [call.owner_read(route, 11), call.owner_read(route, 12),
+                                                          call.owner_read(route, 13)])
+        raw = json.loads((self.args.output / 'capture.json').read_bytes())
+        self.assertEqual(raw['scope'], router.ARCHIVE_CAPTURE_SCOPE)
+        self.assertEqual(raw['samples'], wires)
+
     def test_rejects_an_echoed_bearer_without_writing_it_to_the_capture(self):
         with patch.object(router, 'Sampler') as sampler:
             sampler.return_value.owner_read.return_value = self.wire(TOKEN.encode()), {}

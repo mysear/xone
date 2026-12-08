@@ -151,3 +151,25 @@ class ParserStage1FieldTests(unittest.TestCase):
         zone['isolated_dependency_observation'] = valid
         zone['isolated_workload_capacity']['workload']['router_topic_id'] = 'b' * 32
         self.assertNotIn('zone_fault', self.verify()['router_handoffs'])
+
+    def test_archive_restore_clears_only_observed_isolation_gap(self):
+        zone = self.operational['cases']['zone_fault']
+        recovery = dict(scope='FIELD_ROUTER_ARCHIVE_RECOVERY', verdict='PASS', router_archive_recovery_verified=True,
+                        manifest_sha256=MANIFEST, event_id=zone['event_id'], chain_key=zone['chain_key'],
+                        native_event_id=zone['native_event_id'], topic_id=TOPIC, approval_sha256='1' * 64,
+                        checkpoint_manifest_sha256='2' * 64, checkpoint_payload_sha256='3' * 64,
+                        recovery_unix_ns=[12_100_000_000, 12_300_000_000])
+        isolated = 'checkpoint_archive_recovery_during_observed_isolation'
+        placement = 'checkpoint_archive_independent_failure_domain_placement'
+        self.assertIn(isolated, self.verify()['unproven_design_scopes'])
+        zone['isolated_archive_recovery'] = recovery
+        result = self.verify()
+        self.assertIn('zone_fault', result['archive_recoveries'])
+        self.assertNotIn(isolated, result['unproven_design_scopes'])
+        self.assertIn(placement, result['unproven_design_scopes'])
+        for change in ({'native_event_id': 'f' * 64}, {'topic_id': '0' * 32},
+                       {'recovery_unix_ns': [11_000_000_000, 12_300_000_000]}):
+            with self.subTest(change=change):
+                zone['isolated_archive_recovery'] = dict(recovery, **change)
+                self.assertEqual(self.verify()['archive_recoveries'], {})
+                self.assertIn(isolated, self.verify()['unproven_design_scopes'])

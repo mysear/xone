@@ -333,6 +333,14 @@ class ParserFieldReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^FIELD_DEPENDENCIES_REQUIRE_CAPACITY$'):
             verify_release(args)
 
+    def test_archive_recovery_requires_zonal_and_router_evidence_before_opening_any_files(self):
+        pins = (self.directory / 'unread-archive-approval.json', 'b' * 64)
+        for supplied in ({}, {'zone_fault': pins}, {'router_consumption': pins}, {
+                'mode': 'sample', 'zone_fault': pins, 'router_consumption': pins}):
+            args = SimpleNamespace(**(dict(mode='takeover', archive_recovery=pins) | supplied))
+            with self.subTest(supplied=supplied), self.assertRaisesRegex(ValueError, '^FIELD_ARCHIVE_REQUIRES_ZONE_AND_ROUTER$'):
+                verify_release(args)
+
     def test_rejects_ebs_and_other_fault_evidence_for_the_same_ack(self):
         pins = (self.directory / 'unread-approval.json', 'e' * 64)
         for other in ('ec2_node_fault', 'process_fault', 'zone_fault'):

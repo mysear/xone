@@ -1,13 +1,90 @@
 //! Read a current owner-qualified catalogue, download only configured immutable
 //! objects, and re-attest the same catalogue before handing state to recovery.
 use super::{Api, Duration};
-use xone_domain::{err, Result};
+use std::time::{SystemTime, UNIX_EPOCH};
+use xone_domain::{err, Result, SnapshotRef};
 use xone_kafka_transport::{
     checkpoint::{
         self, recovery_compatible, recovery_target, RecoveryCatalog, RemotePublication as Catalog,
     },
-    Bootstrap,
+    Bootstrap, Cursor, Reader,
 };
+
+pub(super) struct ArchiveRecoveryAttempt {
+    manifest_sha256: String,
+    payload_sha256: String,
+    checkpoint_reference: SnapshotRef,
+    checkpoint_cursor: Cursor,
+    started_unix_ns: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub(super) struct ArchiveRecoveryReceipt {
+    manifest_sha256: String,
+    payload_sha256: String,
+    checkpoint_reference: SnapshotRef,
+    checkpoint_cursor: Cursor,
+    activated_reference: SnapshotRef,
+    activated_cursor: Cursor,
+    topic_id: String,
+    recovery_unix_ns: [u64; 2],
+}
+
+fn unix_ns() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
+impl ArchiveRecoveryAttempt {
+    pub(super) fn installed(
+        self,
+        reference: &SnapshotRef,
+        cursor: &Cursor,
+        topic_id: Option<&str>,
+    ) -> Option<ArchiveRecoveryReceipt> {
+        let finished_unix_ns = unix_ns()?;
+        if finished_unix_ns <= self.started_unix_ns {
+            return None;
+        }
+        Some(ArchiveRecoveryReceipt {
+            manifest_sha256: self.manifest_sha256,
+            payload_sha256: self.payload_sha256,
+            checkpoint_reference: self.checkpoint_reference,
+            checkpoint_cursor: self.checkpoint_cursor,
+            activated_reference: reference.clone(),
+            activated_cursor: cursor.clone(),
+            topic_id: topic_id?.into(),
+            recovery_unix_ns: [self.started_unix_ns, finished_unix_ns],
+        })
+    }
+}
+
+impl ArchiveRecoveryReceipt {
+    pub(super) fn applies_to(
+        &self,
+        reference: &SnapshotRef,
+        cursor: &Cursor,
+        topic_id: &str,
+    ) -> bool {
+        if self.topic_id != topic_id
+            || self.activated_cursor.topic != cursor.topic
+            || self.activated_cursor.partition != cursor.partition
+            || !checkpoint::same_era(&self.activated_reference, reference)
+        {
+            return false;
+        }
+        if self.activated_reference.journal_seq == reference.journal_seq {
+            return &self.activated_reference == reference && &self.activated_cursor == cursor;
+        }
+        reference.journal_seq > self.activated_reference.journal_seq
+            && reference.block.number_or_slot > self.activated_reference.block.number_or_slot
+            && cursor.offset > self.activated_cursor.offset
+    }
+}
 
 async fn download(
     client: &reqwest::Client,
@@ -175,11 +252,12 @@ impl Api {
             .await?;
         serde_json::from_slice(&raw).map_err(|_| err("CHECKPOINT_RECOVERY_CATALOG_INVALID"))
     }
-    pub(crate) async fn replay_remote_checkpoint(
+    pub(super) async fn replay_remote_checkpoint(
         &self,
         source: &str,
         chain: &str,
-    ) -> Result<(Bootstrap, xone_kafka_transport::Reader)> {
+    ) -> Result<(Bootstrap, Reader, Option<ArchiveRecoveryAttempt>)> {
+        let started = unix_ns();
         let timeout = Duration::from_millis(self.config.config.journal.request_timeout_ms);
         let deadline = std::time::Instant::now() + timeout;
         tokio::time::timeout(timeout, async {
@@ -193,6 +271,15 @@ impl Api {
             let boot = self
                 .download_checkpoint(&catalog.checkpoint, chain, timeout)
                 .await?;
+            // download_checkpoint verified both object digests and the full
+            // manifest/Bootstrap identity before the native journal replay.
+            let attempt = started.map(|started_unix_ns| ArchiveRecoveryAttempt {
+                manifest_sha256: catalog.checkpoint.manifest_sha256.clone(),
+                payload_sha256: catalog.checkpoint.manifest.sha256.clone(),
+                checkpoint_reference: boot.snapshot.reference.clone(),
+                checkpoint_cursor: boot.cursor.clone(),
+                started_unix_ns,
+            });
             let expected = catalog.head_reference.clone();
             let version = catalog.schema_version;
             if expected.block.timestamp_ms > xone_observability::now_ms().saturating_add(30000)
@@ -301,7 +388,7 @@ impl Api {
             })
             .await
             .map_err(|_| err("CHECKPOINT_REPLAY_TASK"))??;
-            Ok((boot, reader))
+            Ok((boot, reader, attempt))
         })
         .await
         .map_err(|_| err("CHECKPOINT_REPLAY_DEADLINE"))?

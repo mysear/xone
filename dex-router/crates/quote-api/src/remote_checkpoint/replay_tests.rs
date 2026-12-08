@@ -86,6 +86,40 @@ fn recovery_catalog_target_preserves_wide_cursor_and_rejects_era_and_head_confus
         assert!(recovery_target(&c, 8 << 20, limit).is_err(), "{mode}");
     }
 }
+
+#[test]
+fn archive_receipt_requires_the_same_topic_and_authority_after_activation() {
+    let base = boot();
+    let mut activated = base.snapshot.reference.clone();
+    activated.journal_seq += 1;
+    activated.block.number_or_slot += 1;
+    let mut cursor = base.cursor.clone();
+    cursor.offset += 4;
+    let receipt = ArchiveRecoveryReceipt {
+        manifest_sha256: "a".repeat(64),
+        payload_sha256: "b".repeat(64),
+        checkpoint_reference: base.snapshot.reference,
+        checkpoint_cursor: base.cursor,
+        activated_reference: activated.clone(),
+        activated_cursor: cursor.clone(),
+        topic_id: "verified-topic".into(),
+        recovery_unix_ns: [1, 2],
+    };
+    assert!(receipt.applies_to(&activated, &cursor, "verified-topic"));
+    let mut replaced = activated.clone();
+    replaced.block.hash = format!("0x{}", "c".repeat(64));
+    assert!(!receipt.applies_to(&replaced, &cursor, "verified-topic"));
+    assert!(!receipt.applies_to(&activated, &cursor, "replacement-topic"));
+    let mut next = activated;
+    next.journal_seq += 1;
+    next.block.number_or_slot += 1;
+    assert!(!receipt.applies_to(&next, &cursor, "verified-topic"));
+    cursor.offset += 4;
+    assert!(receipt.applies_to(&next, &cursor, "verified-topic"));
+    next.online_generation += 1;
+    assert!(!receipt.applies_to(&next, &cursor, "verified-topic"));
+}
+
 #[tokio::test]
 #[ignore = "requires explicitly owned Kafka and exercises bounded replay before any public activation"]
 async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_only_attested_head()
@@ -179,7 +213,7 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
         s.mode.clear();
         s.recovery_reads = 0;
     }
-    let (staged, reader) = f
+    let (staged, reader, _) = f
         .api
         .replay_remote_checkpoint(&f.owner, "evm:31337")
         .await
@@ -232,6 +266,19 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
         s.recovery = Some(serde_json::to_vec(&good).unwrap());
         s.recovery_reads = 0;
     }
+    use tower::ServiceExt;
+    let private = super::super::peer_checkpoint::private_handler(f.api.clone(), "archive-peer");
+    let request = || {
+        axum::http::Request::get("/internal/chains/evm:31337/archive-recovery-evidence")
+            .header("authorization", "Bearer archive-peer")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        private.clone().oneshot(request()).await.unwrap().status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let before_recovery = unix_ns().unwrap();
     f.api.sync_sources().await;
     assert_eq!(
         f.api.replica.view("evm:31337").unwrap().reference,
@@ -247,7 +294,38 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
             .1,
         target
     );
-    use tower::ServiceExt;
+    let response = private.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let archive: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 << 10)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(archive["manifest_sha256"], good.checkpoint.manifest_sha256);
+    assert_eq!(archive["payload_sha256"], good.checkpoint.manifest.sha256);
+    assert_eq!(
+        archive["checkpoint_reference"],
+        json!(base.snapshot.reference)
+    );
+    assert_eq!(archive["checkpoint_cursor"], json!(base.cursor));
+    assert_eq!(
+        archive["activated_reference"],
+        json!(final_snapshot.reference)
+    );
+    assert_eq!(archive["activated_cursor"], json!(target));
+    assert_eq!(
+        archive["topic_id"],
+        json!(f.api.kafka_topic_id("evm:31337").unwrap().unwrap())
+    );
+    let interval = archive["recovery_unix_ns"].as_array().unwrap();
+    let started_at = interval[0].as_u64().unwrap();
+    let finished_at = interval[1].as_u64().unwrap();
+    assert!(
+        before_recovery <= started_at
+            && started_at < finished_at
+            && finished_at <= unix_ns().unwrap()
+    );
     let request = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"B","sellAmount":"1000","caller":"alice","recipient":"alice","slippageBps":100,"verification":"FAST"});
     let response = f
         .api

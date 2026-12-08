@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retain authenticated Router consumption observations around a FIELD takeover."""
+"""Retain authenticated Router consumption or archive recovery observations."""
 
 import argparse
 from base64 import b64decode
@@ -19,6 +19,7 @@ from parser_field_sampler import ParserTLS, Sampler, atomic_json, endpoint, pinn
 
 POLICY_SCOPE = 'FIELD_ROUTER_CONSUMPTION_POLICY'
 CAPTURE_SCOPE = 'FIELD_ROUTER_CONSUMPTION_CAPTURE'
+ARCHIVE_CAPTURE_SCOPE = 'FIELD_ROUTER_ARCHIVE_RECOVERY_CAPTURE'
 POLICY_FIELDS = {'version', 'scope', 'chain_key', 'router_url_sha256', 'config', 'sample_count',
                  'interval_ms', 'max_sample_ms', 'clock_uncertainty_ms', 'max_sample_gap_ms',
                  'max_recovery_ms', 'max_reference_lag_ms'}
@@ -58,6 +59,10 @@ def replica_path(chain):
     return '/internal/chains/' + quote(chain, safe=':') + '/replica-evidence'
 
 
+def archive_path(chain):
+    return '/internal/chains/' + quote(chain, safe=':') + '/archive-recovery-evidence'
+
+
 def collect(args, policy):
     router_url = read_router_url(args.router_url_file)
     endpoint(router_url, policy['router_url_sha256'], parser=True)
@@ -67,7 +72,8 @@ def collect(args, policy):
     require(len(token) >= 24, 'FIELD_ROUTER_TOKEN_FILE')
     tls = ParserTLS(args.router_tls_ca_file, args.router_tls_cert_file, args.router_tls_key_file)
     sampler = Sampler(policy, router_url, '', token, parser_tls=tls)
-    route = replica_path(policy['chain_key'])
+    archive = getattr(args, 'archive_recovery', False)
+    route = archive_path(policy['chain_key']) if archive else replica_path(policy['chain_key'])
     output = args.output
     output.mkdir(mode=0o700)
     samples = []
@@ -81,7 +87,8 @@ def collect(args, policy):
             require(not any(secret in body for secret in secrets), 'FIELD_ROUTER_CAPTURE_PRIVATE_BODY')
         samples.append(wire)
     path = output / 'capture.json'
-    atomic_json(path, dict(version=1, scope=CAPTURE_SCOPE, policy_sha256=args.policy_sha256, samples=samples))
+    atomic_json(path, dict(version=1, scope=ARCHIVE_CAPTURE_SCOPE if archive else CAPTURE_SCOPE,
+                           policy_sha256=args.policy_sha256, samples=samples))
     return dict(capture_sha256=file_identity(path)['sha256'], sample_count=len(samples))
 
 
@@ -94,6 +101,8 @@ def main():
     for part in ('ca', 'cert', 'key'):
         cli.add_argument(f'--router-tls-{part}-file', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
+    cli.add_argument('--archive-recovery', action='store_true',
+                     help='capture the private archive recovery evidence route')
     args = cli.parse_args()
     try:
         policy = validate_router_policy(pinned_json(args.policy, args.policy_sha256, MAX_POLICY_BYTES))

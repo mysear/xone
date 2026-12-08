@@ -372,6 +372,7 @@ struct ChainSync {
     applying_barrier: AtomicBool,
     observed_revocation_seq: AtomicU64,
     kafka_topic_id: Mutex<Option<String>>,
+    archive_recovery: Mutex<Option<remote_checkpoint::ArchiveRecoveryReceipt>>,
 }
 
 struct JournalBatchFence<'a>(&'a AtomicBool);
@@ -1541,6 +1542,7 @@ impl Api {
                 let mut ok = true;
                 for (u, cursor) in units {
                     let reference = u.snapshot.reference.clone();
+                    let reanchor_or_barrier = u.kind != "BLOCK_COMMIT";
                     if let Err(e) = apply_kafka_unit(&self.replica, chain, u) {
                         ok = false;
                         self.logger.event(
@@ -1551,6 +1553,9 @@ impl Api {
                         break;
                     }
                     if let Ok(mut applied) = self.applied_cursors.lock() {
+                        if reanchor_or_barrier {
+                            self.clear_archive_recovery(chain);
+                        }
                         applied.insert(chain.to_owned(), (reference, cursor));
                     } else {
                         ok = false;
@@ -1583,6 +1588,7 @@ impl Api {
                     if let Ok(mut applied) = self.applied_cursors.lock() {
                         applied.remove(chain);
                     }
+                    self.clear_archive_recovery(chain);
                     // The per-chain identity remains pinned when this cursor is discarded.
                     return;
                 }
@@ -1612,6 +1618,14 @@ impl Api {
             .lock()
             .map_err(|_| err("KAFKA_TOPIC_ID_LOCK"))?
             .clone())
+    }
+
+    fn clear_archive_recovery(&self, chain: &str) {
+        if let Some(state) = self.chain_sync.get(chain) {
+            if let Ok(mut receipt) = state.archive_recovery.lock() {
+                *receipt = None;
+            }
+        }
     }
 
     async fn restore_owner_sources(&self, chain: &str) -> bool {
@@ -1698,12 +1712,13 @@ impl Api {
             let replay =
                 self.replay_remote_checkpoint(source, chain)
                     .await
-                    .and_then(|(boot, reader)| {
+                    .and_then(|(boot, reader, archive)| {
                         self.activate_recovery(
                             chain,
                             boot,
                             reader,
                             "REMOTE_CHECKPOINT_BOUNDED_REPLAY",
+                            archive,
                         )
                     });
             match replay {
@@ -1771,7 +1786,7 @@ impl Api {
         })
         .await
         .map_err(|_| err("KAFKA_READER_TASK"))??;
-        self.activate_recovery(chain, boot, reader, recovery_source)
+        self.activate_recovery(chain, boot, reader, recovery_source, None)
     }
     fn activate_recovery(
         &self,
@@ -1779,6 +1794,7 @@ impl Api {
         boot: Bootstrap,
         reader: Reader,
         recovery_source: &str,
+        archive: Option<remote_checkpoint::ArchiveRecoveryAttempt>,
     ) -> Result<()> {
         let now = now_ms();
         let timestamp = boot.snapshot.reference.block.timestamp_ms;
@@ -1792,21 +1808,35 @@ impl Api {
             .lock()
             .map_err(|_| err("CURSOR_LOCK"))?;
         let mut readers = self.readers.lock().map_err(|_| err("READER_LOCK"))?;
-        let mut topic_id = self
+        let state = self
             .chain_sync
             .get(chain)
-            .ok_or_else(|| err("UNKNOWN_CHAIN"))?
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        let mut topic_id = state
             .kafka_topic_id
             .lock()
             .map_err(|_| err("KAFKA_TOPIC_ID_LOCK"))?;
-        if topic_id.as_deref().is_some_and(|id| reader.topic_id() != Some(id)) {
+        if topic_id
+            .as_deref()
+            .is_some_and(|id| reader.topic_id() != Some(id))
+        {
             return Err(err("KAFKA_TOPIC_ID_CHANGED"));
         }
+        let mut receipt = state
+            .archive_recovery
+            .lock()
+            .map_err(|_| err("ARCHIVE_RECOVERY_EVIDENCE_UNAVAILABLE"))?;
         let applied_reference = boot.snapshot.reference.clone();
         self.replica.restore_owner_checkpoint(boot.snapshot)?;
         *topic_id = reader.topic_id().map(str::to_owned);
-        applied.insert(chain.into(), (applied_reference, boot.cursor));
+        applied.insert(
+            chain.into(),
+            (applied_reference.clone(), boot.cursor.clone()),
+        );
         readers.insert(chain.into(), reader);
+        *receipt = archive.and_then(|attempt| {
+            attempt.installed(&applied_reference, &boot.cursor, topic_id.as_deref())
+        });
         self.logger.event(
             "info",
             "quote_scope_restored",
@@ -2052,6 +2082,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "QUOTE_HEAD_UNAVAILABLE"
         | "PREPARATION_BLOCK_UNAVAILABLE"
         | "CHECKPOINT_PEER_UNAVAILABLE"
+        | "ARCHIVE_RECOVERY_EVIDENCE_UNAVAILABLE"
         | "NATIVE_VALUATION_DURABLE_UNAVAILABLE"
         | "NATIVE_VALUATION_DURABLE_ACK_UNCERTAIN"
         | "PRICE_PUBLICATION_JOURNAL_COMMIT_UNCERTAIN"

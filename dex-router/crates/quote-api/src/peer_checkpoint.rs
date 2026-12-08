@@ -1,7 +1,13 @@
-use super::{failure, Api, Duration, HttpError, QuoteView};
+use super::{
+    failure, remote_checkpoint::ArchiveRecoveryReceipt, Api, Duration, HttpError, QuoteView,
+};
 use axum::{
     extract::{Path, State},
-    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    http::{
+        header::{AUTHORIZATION, CACHE_CONTROL},
+        HeaderMap, StatusCode,
+    },
+    response::IntoResponse,
     routing::get,
     Json, Router,
 };
@@ -19,6 +25,7 @@ use xone_kafka_transport::{
 
 pub(super) const PATH: &str = "/internal/chains/{chain}/peer-checkpoint";
 const REPLICA_EVIDENCE_PATH: &str = "/internal/chains/{chain}/replica-evidence";
+const ARCHIVE_RECOVERY_EVIDENCE_PATH: &str = "/internal/chains/{chain}/archive-recovery-evidence";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +73,11 @@ pub(super) fn private_handler(api: Api, token: &str) -> Router {
         .route(
             REPLICA_EVIDENCE_PATH,
             get(private_replica_evidence).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .route(
+            ARCHIVE_RECOVERY_EVIDENCE_PATH,
+            get(private_archive_recovery_evidence)
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
         )
         .with_state(state)
 }
@@ -137,6 +149,36 @@ async fn private_replica_evidence(
     Ok(Json(evidence))
 }
 
+async fn private_archive_recovery_evidence(
+    State(peer): State<PrivatePeer>,
+    headers: HeaderMap,
+    Path(chain): Path<String>,
+) -> std::result::Result<impl IntoResponse, HttpError> {
+    authorize_peer(&headers, &peer.token_hash)?;
+    let receipt = peer
+        .api
+        .local_archive_recovery_receipt(&chain)
+        .map_err(|_| failure(err("ARCHIVE_RECOVERY_EVIDENCE_UNAVAILABLE")))?;
+    #[derive(Serialize)]
+    struct Response {
+        version: u32,
+        scope: &'static str,
+        chain_key: String,
+        config: Value,
+        #[serde(flatten)]
+        receipt: ArchiveRecoveryReceipt,
+    }
+    let config = &peer.api.config;
+    let response = Response {
+        version: 1,
+        scope: "ROUTER_ARCHIVE_RECOVERY",
+        chain_key: chain,
+        config: json!({"release": config.release, "public_hash": config.public_hash, "economic_hash": config.economic_hash}),
+        receipt,
+    };
+    Ok(([(CACHE_CONTROL, "no-store")], Json(response)))
+}
+
 impl Api {
     fn local_peer_checkpoint(&self, chain: &str) -> Result<PeerCheckpoint> {
         let (view, cursor, _) = self.local_peer_view(chain)?;
@@ -154,6 +196,15 @@ impl Api {
         let (reference, cursor) = applied
             .get(chain)
             .ok_or_else(|| err("CHECKPOINT_PEER_UNAVAILABLE"))?;
+        let view = self.confirmed_applied_view(chain, reference)?;
+        Ok((view, cursor.clone(), self.kafka_topic_id(chain)?))
+    }
+
+    fn confirmed_applied_view(
+        &self,
+        chain: &str,
+        reference: &SnapshotRef,
+    ) -> Result<Arc<QuoteView>> {
         let view = self.replica.view(chain)?;
         self.check_view(&view)?;
         // Kafka can install a new view before acquiring the cursor lock. Read
@@ -161,7 +212,32 @@ impl Api {
         if reference != &view.reference || !Arc::ptr_eq(&view, &self.replica.view(chain)?) {
             return Err(err("CHECKPOINT_PEER_UNAVAILABLE"));
         }
-        Ok((view, cursor.clone(), self.kafka_topic_id(chain)?))
+        Ok(view)
+    }
+
+    fn local_archive_recovery_receipt(&self, chain: &str) -> Result<ArchiveRecoveryReceipt> {
+        let unavailable = || err("ARCHIVE_RECOVERY_EVIDENCE_UNAVAILABLE");
+        let applied = self.applied_cursors.lock().map_err(|_| unavailable())?;
+        let (reference, cursor) = applied.get(chain).ok_or_else(unavailable)?;
+        let journal = &self.config.config.journal;
+        if journal.transport != "kafka"
+            || journal.kafka.topics.get(chain) != Some(&cursor.topic)
+            || cursor.partition != 0
+            || cursor.offset < 1
+        {
+            return Err(unavailable());
+        }
+        let topic_id = self.kafka_topic_id(chain)?.ok_or_else(unavailable)?;
+        let state = self.chain_sync.get(chain).ok_or_else(unavailable)?;
+        let archive = state.archive_recovery.lock().map_err(|_| unavailable())?;
+        let receipt = archive.as_ref().ok_or_else(unavailable)?;
+        if !receipt.applies_to(reference, cursor, &topic_id) {
+            return Err(unavailable());
+        }
+        // Keep the cursor and receipt pinned until the active view has been
+        // checked, including its barrier, authorization and freshness fences.
+        self.confirmed_applied_view(chain, reference)?;
+        Ok(receipt.clone())
     }
 
     pub(super) async fn restore_peer_checkpoint(&self, chain: &str) -> Result<()> {
@@ -180,7 +256,7 @@ impl Api {
                     let candidate = serde_json::from_slice::<PeerCheckpoint>(&raw)
                         .map_err(|_| err("CHECKPOINT_PEER_RESPONSE_INVALID"))?;
                     let (boot, reader) = api.attest_peer_checkpoint(&chain, candidate).await?;
-                    api.activate_recovery(&chain, boot, reader, "PEER_CHECKPOINT_AND_KAFKA")
+                    api.activate_recovery(&chain, boot, reader, "PEER_CHECKPOINT_AND_KAFKA", None)
                 }
             })
             .buffer_unordered(MAX_IN_FLIGHT_PEERS);
@@ -313,6 +389,7 @@ mod tests {
         const PUBLIC_TOKEN: &str = "router-public-test-token";
         const PATH: &str = "/internal/chains/evm:31337/peer-checkpoint";
         const EVIDENCE: &str = "/internal/chains/evm:31337/replica-evidence";
+        const ARCHIVE: &str = "/internal/chains/evm:31337/archive-recovery-evidence";
         let auth = format!("Bearer {PEER_TOKEN}");
         let public_auth = format!("Bearer {PUBLIC_TOKEN}");
         // Test route selection and handler isolation without opening a real broker.
@@ -325,6 +402,10 @@ mod tests {
         );
         assert_eq!(
             status(api.handler(), Method::GET, EVIDENCE, &[&auth]).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(api.handler(), Method::GET, ARCHIVE, &[&auth]).await,
             StatusCode::NOT_FOUND
         );
         let cfg = Arc::make_mut(&mut api.config);
@@ -352,7 +433,7 @@ mod tests {
         );
 
         let private = private_handler(api, PEER_TOKEN);
-        for route in [PATH, EVIDENCE] {
+        for route in [PATH, EVIDENCE, ARCHIVE] {
             for rejected in [
                 vec![],
                 vec![public_auth.as_str()],

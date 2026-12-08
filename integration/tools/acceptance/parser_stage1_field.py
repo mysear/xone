@@ -21,10 +21,12 @@ UNPROVEN_DESIGN_SCOPES = (
     'per_chain_owner_and_router_replica_placement_across_independent_failure_domains',
     'kafka_broker_and_kraft_controller_failure_domains_and_failover',
     'postgres_primary_failover_and_backup_recovery',
-    'independent_chain_source_and_checkpoint_archive_failure_domains_and_recovery',
+    'independent_chain_source_failure_domains_and_recovery',
+    'checkpoint_archive_independent_failure_domain_placement',
     'process_exit_and_local_disk_failure_beyond_observed_suspend_and_volume_detach',
     'availability_zone_loss_beyond_the_observed_approved_vpc_network_isolation',
 )
+ARCHIVE_ISOLATION_SCOPE = 'checkpoint_archive_recovery_during_observed_isolation'
 
 
 def binding_status(report, scope, manifest, targets):
@@ -180,6 +182,20 @@ def exact_zone_workload(row, manifest):
             and uint(dependencies.get('complete_samples'), 2) and uint(dependencies.get('projected_journal_positions'), 2))
 
 
+def approved_archive_recovery(row, manifest):
+    archive = row.get('isolated_archive_recovery')
+    isolated = row['isolated_workload_capacity']['workload']['isolation_interval_unix_ns']
+    return (isinstance(archive, dict) and archive.get('scope') == 'FIELD_ROUTER_ARCHIVE_RECOVERY'
+            and archive.get('verdict') == 'PASS' and archive.get('router_archive_recovery_verified') is True
+            and archive.get('manifest_sha256') == manifest
+            and all(archive.get(key) == row[key] for key in ('event_id', 'chain_key', 'native_event_id'))
+            and archive.get('topic_id') == row['router_handoff']['kafka_topic_id']
+            and all(digest(archive.get(key)) for key in ('approval_sha256', 'checkpoint_manifest_sha256',
+                                                         'checkpoint_payload_sha256'))
+            and ns_interval(archive.get('recovery_unix_ns'))
+            and isolated[0] <= archive['recovery_unix_ns'][0] < archive['recovery_unix_ns'][1] <= isolated[1])
+
+
 def verify_operational(report, binding, targets, manifest):
     usable = binding not in ('NOT_EVALUATED', 'INVALID_ARTIFACT')
     versioned = usable and uint(report.get('version'), 2, 2)
@@ -189,6 +205,7 @@ def verify_operational(report, binding, targets, manifest):
     modes = {mode: [] for mode in FAULT_MODES}
     owners = {target['owner']: [] for target in targets.values()}
     router_handoffs = {}
+    archive_recoveries = {}
     seen_captures, seen_events, seen_native_zones = set(), set(), set()
     duplicate_or_invalid = False
     false_ready = False
@@ -215,6 +232,8 @@ def verify_operational(report, binding, targets, manifest):
                 duplicate_or_invalid = True
                 continue
             seen_native_zones.add(native_event)
+            if approved_archive_recovery(row, manifest):
+                archive_recoveries[case] = row['isolated_archive_recovery']
         modes[mode].append(case)
         owners[targets[row['chain_key']]['owner']].append(case)
         if versioned:
@@ -227,7 +246,7 @@ def verify_operational(report, binding, targets, manifest):
                 owner_runtimes={owner: sorted(cases) for owner, cases in owners.items()},
                 missing_fault_modes=sorted(mode for mode, cases in modes.items() if not cases),
                 missing_owner_runtimes=sorted(owner for owner, cases in owners.items() if not cases),
-                router_handoffs=router_handoffs)
+                router_handoffs=router_handoffs, archive_recoveries=archive_recoveries)
 
 
 def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha256, expected_targets_sha256):
@@ -244,6 +263,9 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
     verdict = next((value for value in ('FAIL', 'INVALID_ARTIFACT') if value in verdicts),
                    'PASS' if verdicts == {'PASS'} else 'INCONCLUSIVE')
     checks = dict(steady_state_slo=steady['verdict'] == 'PASS', operational_takeover_slo=operational['verdict'] == 'PASS')
+    unproven = list(UNPROVEN_DESIGN_SCOPES)
+    if not operational['archive_recoveries']:
+        unproven.append(ARCHIVE_ISOLATION_SCOPE)
     return dict(version=1, scope=SCOPE, verdict=verdict, machine_checks_met=all(checks.values()),
                 manifest_sha256=manifest, targets_sha256=targets_sha256, checks=checks,
                 missing_checks=[name for name, checked in checks.items() if not checked],
@@ -252,4 +274,4 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 missing_owner_runtimes=operational['missing_owner_runtimes'],
                 qualifying_zone_cases=operational['fault_modes']['zone_fault'],
                 router_handoffs=operational['router_handoffs'],
-                unproven_design_scopes=list(UNPROVEN_DESIGN_SCOPES))
+                archive_recoveries=operational['archive_recoveries'], unproven_design_scopes=unproven)

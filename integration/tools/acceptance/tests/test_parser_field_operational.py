@@ -36,8 +36,10 @@ class FieldOperationalTests(unittest.TestCase):
         self.zone_events = {}
         self.capacity_verdict = 'PASS'
         self.dependencies_verdict = 'PASS'
+        self.archive_verdict = 'PASS'
 
-    def add_case(self, name, mode='process_fault', *, false_ready=False, nonce=None, capacity=False, dependencies=False):
+    def add_case(self, name, mode='process_fault', *, false_ready=False, nonce=None, capacity=False, dependencies=False,
+                 archive=False):
         fixture = continuity_fixtures.ParserFieldContinuityTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -87,6 +89,8 @@ class FieldOperationalTests(unittest.TestCase):
             extra.add('capacity')
         if dependencies:
             extra.add('dependencies')
+        if archive:
+            extra.add('archive_recovery')
         for key in CONTINUATION_PINS | {mode} | extra:
             paths[key] = f'{name}/{key}.json'
             pins[key] = artifact(self.root / paths[key], dict(kind=key, event=event_id))
@@ -98,7 +102,8 @@ class FieldOperationalTests(unittest.TestCase):
 
     def replay(self, args):
         base_vars = {key: value for key, value in vars(args).items()
-                     if key not in CONTINUATION_PINS | FAULT_MODES.keys() | {'placement', 'capacity', 'dependencies'}}
+                     if key not in CONTINUATION_PINS | FAULT_MODES.keys()
+                     | {'placement', 'capacity', 'dependencies', 'archive_recovery'}}
         # The original takeover policies, capture, TLS responses and runtime receipts
         # go through the real release verifier. Existing per-fault tests cover the
         # provider, Kafka and Router-specific receipt shapes behind that verifier.
@@ -121,6 +126,8 @@ class FieldOperationalTests(unittest.TestCase):
             result['capacity'] = dict(approval_sha256=case['pins']['capacity'], verdict=self.capacity_verdict)
         if 'dependencies' in case['pins']:
             result['dependencies'] = dict(approval_sha256=case['pins']['dependencies'], verdict=self.dependencies_verdict)
+        if 'archive_recovery' in case['pins']:
+            result['archive_recovery'] = dict(approval_sha256=case['pins']['archive_recovery'], verdict=self.archive_verdict)
         result['writer_checkpoints'] = dict(version=self.writer_version, writer_checkpoint_evidence_verified=True)
         result['writer_journal_interval'] = dict(version=self.writer_version, writer_journal_verified=True,
                                                  post_return_units=1)
@@ -217,6 +224,19 @@ class FieldOperationalTests(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result['verdict'], 'PASS')
         self.assertEqual(result['cases']['zone-b']['native_event_id'], self.zone_events['zone-b'])
+
+    def test_archive_recovery_is_bound_to_zonal_case_and_approved_failure_blocks_it(self):
+        self.approval['version'] = 2
+        self.add_case('zone', mode='zone_fault', archive=True)
+        row = self.verify()['cases']['zone']
+        self.assertEqual(row['isolated_archive_recovery']['approval_sha256'],
+                         self.approval['cases']['zone']['pins']['archive_recovery'])
+        self.archive_verdict = 'INCONCLUSIVE'
+        row = self.verify()['cases']['zone']
+        self.assertEqual((row['verdict'], row['reason']), ('INCONCLUSIVE', 'FIELD_OPERATIONAL_ARCHIVE_RECOVERY'))
+        self.add_case('node', mode='ec2_node_fault', archive=True)
+        with self.assertRaisesRegex(ValueError, 'FIELD_OPERATIONAL_CASE_PINS'):
+            self.verify()
 
     def test_zonal_recovery_policy_is_separate_from_full_exercise_duration(self):
         self.add_case('zone', mode='zone_fault')

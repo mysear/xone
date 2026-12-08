@@ -551,6 +551,14 @@ source-evidence --observe-parser-dependencies --config /path/to/native-observer.
 
 复验将 Kafka leader、replica、ISR 和生效的最小 ISR 与已验证原生 Topic UUID 对齐，同时把 PostgreSQL 主库、持有者、分配和日志进度绑定到已复验提交。同步或 quorum 候选只在确认是物理 WAL 发送时计入，WAL flush 落后以字节计算。结果覆盖已观测窗口的副本、连接和同步复制余量。Broker 控制面、PostgreSQL 备用节点的故障域和提升、底层资源、源 RPC、归档和全链容量各需相应现场证据。 [Kafka 最小 ISR](https://kafka.apache.org/documentation/#topicconfigs_min.insync.replicas) · [PostgreSQL 物理复制](https://www.postgresql.org/docs/16/warm-standby.html)
 
+#### 核验隔离期间从远端检查点恢复
+
+Router 的私有 checkpoint mTLS 监听器提供 `GET /internal/chains/{chain}/archive-recovery-evidence`，使用现有的同伴证书和 Bearer 凭据。成功响应记录真正走完远端目录、清单与数据校验、Kafka 原生提交校验、有限重放和本地安装的恢复。响应包括远端检查点和恢复终点的完整引用、Kafka 物理游标与原生 Topic UUID，以及恢复开始和结束时间。用现有 Router 现场采样政策与文件参数，向 `parser_field_router_sampler.py` 加 `--archive-recovery` 留存专用路由的原始响应。开启演练观察时先留存目标 Router 的运行回执，并在隔离窗口内使恢复输入可用，以便对齐实际恢复。
+
+为带有可用区和 Router 消费证据的 `parser_field_release.py takeover` 加 `--archive-recovery APPROVAL SHA256`。独立批准使用 `version: 1`、`scope: FIELD_ROUTER_ARCHIVE_RECOVERY`，固定 `manifest_sha256`、`parser_capture_sha256`、`parser_release_approval_sha256`、`writer_checkpoint_approval_sha256`、`writer_journal_approval_sha256`、`zone_approval_sha256`、`native_event_id`、`event_id`、`nonce` 和 `recovery_clock_uncertainty_ms`。批准的 `policy` 与 `capture` 各填原始文件 `path` 和 `sha256`，`checkpoint` 内填写原始 `manifest: {path, sha256}` 与 `payload_sha256`，`runtime` 使用 `before`、`after`、`instance` 的现有 Router 运行绑定。现场汇总用例可用同名 `archive_recovery` 批准摘要与文件路径。
+
+复验要求保守时间窗口落在已核实的隔离及 Router 运行期间，原始目录清单与回执一致，且起点和终点对应同一物理 Topic 上已复验的原生提交。通过范围为所测隔离中实际发生的一次归档恢复。归档物理放置和源节点独立性各有单独的证据项。
+
 #### 核验 Router 接管前后实际消费的引用
 
 Router 的私有 checkpoint mTLS 监听器提供 `GET /internal/chains/{chain}/replica-evidence`，使用现有的同伴证书和 Bearer 凭据。该接口在同一次读取中核对当前视图与实际应用的 Kafka 游标，返回完整快照引用、游标、配置摘要和历史缺口。作用域撤权、状态过期或视图与游标不一致时返回 `503 CHAIN_NOT_READY`。

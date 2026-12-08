@@ -50,7 +50,7 @@ async fn actual_rust_owner_remote_checkpoint_replays_into_independent_router_and
     );
     let api = Api::new(cfg).unwrap();
     assert!(api.replica.view(chain).is_err());
-    let (staged, reader) = api.replay_remote_checkpoint(source, chain).await.unwrap();
+    let (staged, reader, _) = api.replay_remote_checkpoint(source, chain).await.unwrap();
     assert_eq!(staged.snapshot.reference, target);
     assert_eq!(staged.cursor, cursor);
     assert!(reader.at_committed_boundary());
