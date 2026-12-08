@@ -23,6 +23,7 @@ FAULT_MODES = {
     'process_fault': ('FIELD_LINUX_PROCESS_SUSPEND', 'fault_execution_verified'),
     'ec2_node_fault': ('FIELD_EC2_NODE_STOP_START', 'node_fault_execution_verified'),
     'ebs_volume_fault': ('FIELD_EBS_VOLUME_DETACH_ATTACH', 'volume_fault_execution_verified'),
+    'zone_fault': ('FIELD_AWS_FIS_AZ_NETWORK_ISOLATION', 'zone_fault_execution_verified'),
 }
 MAX_CASES = 32
 MAX_CASE_LIMIT_MS = 3_600_000
@@ -35,7 +36,7 @@ def identifier(value):
 
 
 def validate_approval(approval, targets, manifest_sha256, targets_sha256):
-    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1) and approval['scope'] == SCOPE,
+    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 2) and approval['scope'] == SCOPE,
             'FIELD_OPERATIONAL_APPROVAL')
     require(digest(manifest_sha256) and approval['manifest_sha256'] == manifest_sha256
             and digest(targets_sha256) and approval['targets_sha256'] == targets_sha256,
@@ -45,14 +46,19 @@ def validate_approval(approval, targets, manifest_sha256, targets_sha256):
             and uint(window['end_unix_ms'], window['start_unix_ms'] + 1), 'FIELD_OPERATIONAL_WINDOW')
     cases = approval['cases']
     require(isinstance(cases, dict) and 1 <= len(cases) <= MAX_CASES, 'FIELD_OPERATIONAL_APPROVED_CASES')
+    checks_parser_recovery = approval['version'] == 2
+    case_fields = CASE_FIELDS | {'max_parser_recovery_ms'} if checks_parser_recovery else CASE_FIELDS
     events = set()
     captures = set()
     for name, case in cases.items():
-        require(identifier(name) and fields(case, CASE_FIELDS) and identifier(case['event_id'])
+        require(identifier(name) and fields(case, case_fields) and identifier(case['event_id'])
                 and isinstance(case['mode'], str) and case['mode'] in FAULT_MODES
                 and isinstance(case['chain_key'], str) and case['chain_key'] in targets
                 and uint(case['max_handoff_ms'], 1, MAX_CASE_LIMIT_MS)
                 and uint(case['max_router_recovery_ms'], 1, MAX_CASE_LIMIT_MS), 'FIELD_OPERATIONAL_CASE_POLICY')
+        require((checks_parser_recovery and uint(case['max_parser_recovery_ms'], 1, MAX_CASE_LIMIT_MS))
+                or (not checks_parser_recovery and case['mode'] != 'zone_fault'),
+                'FIELD_OPERATIONAL_PARSER_RECOVERY_POLICY')
         pins = BASE_PINS | CONTINUATION_PINS | {case['mode']}
         if case['mode'] != 'process_fault':
             pins |= {'placement'}
@@ -104,6 +110,9 @@ def resolution(report, case, counters):
         return 'FAIL', 'FIELD_OPERATIONAL_UNSAFE_SERVING'
     if observed != 'PASS' or report['old_read_rejection_verified'] is not True:
         return 'INCONCLUSIVE', 'FIELD_OPERATIONAL_HANDOFF_NOT_PROVEN'
+    recovery_limit = case.get('max_parser_recovery_ms')
+    if recovery_limit is not None and not uint(report['first_qualified_upper_ms'], 1, recovery_limit):
+        return 'INCONCLUSIVE', 'FIELD_OPERATIONAL_PARSER_RECOVERY_BOUND'
     handoff = report['serving_handoff_upper_ms']
     if not uint(handoff, 1, case['max_handoff_ms']):
         return 'INCONCLUSIVE', 'FIELD_OPERATIONAL_HANDOFF_BOUND'
@@ -131,6 +140,9 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
                   reason=reason, capture_sha256=args.capture_sha256, observation_window=capture_window(capture, sides, window),
                   sampled_false_ready=counters, handoff_upper_ms=report['serving_handoff_upper_ms'],
                   max_handoff_ms=case['max_handoff_ms'], max_router_recovery_ms=case['max_router_recovery_ms'])
+    if 'max_parser_recovery_ms' in case:
+        result.update(parser_recovery_upper_ms=report['first_qualified_upper_ms'],
+                      max_parser_recovery_ms=case['max_parser_recovery_ms'])
     event = capture['event']
     if verdict != 'PASS':
         return result, event['nonce'], set()
@@ -157,6 +169,11 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
                   router_native_topic_identity_verified=router['router_native_topic_identity_verified'])
     native_events = {action['event_id'] for action in fault.get('actions', {}).values()
                      if isinstance(action, dict) and identifier(action.get('event_id'))}
+    if mode == 'zone_fault':
+        event_id = fault.get('native_event_id')
+        require(digest(event_id), 'FIELD_OPERATIONAL_ZONE_EVENT_UNVERIFIED')
+        native_events.add(event_id)
+        result['native_event_id'] = event_id
     return result, event['nonce'], native_events
 
 
@@ -191,6 +208,6 @@ def verify_operational_campaign(approval_path, approval_sha256, inputs_path, man
         cases[name] = result
     verdicts = {row['verdict'] for row in cases.values()}
     verdict = 'FAIL' if 'FAIL' in verdicts else 'PASS' if verdicts == {'PASS'} else 'INCONCLUSIVE'
-    return dict(version=1, scope=SCOPE, verdict=verdict, approval_sha256=approval_sha256,
+    return dict(version=approval['version'], scope=SCOPE, verdict=verdict, approval_sha256=approval_sha256,
                 manifest_sha256=expected_manifest_sha256, targets_sha256=targets_sha256, approved_window=approval['window'],
                 missing_cases=sorted(approved_cases.keys() - inputs.keys()), cases=cases)

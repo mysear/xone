@@ -33,6 +33,7 @@ class FieldOperationalTests(unittest.TestCase):
         self.native_id = True
         self.router_recovery = 300
         self.writer_version = 2
+        self.zone_events = {}
 
     def add_case(self, name, mode='process_fault', *, false_ready=False, nonce=None):
         fixture = continuity_fixtures.ParserFieldContinuityTests()
@@ -85,6 +86,8 @@ class FieldOperationalTests(unittest.TestCase):
         self.inputs[name] = paths
         self.approval['cases'][name] = dict(chain_key=chain, event_id=event_id, mode=mode,
                                            max_handoff_ms=3_000, max_router_recovery_ms=1_000, pins=pins)
+        if self.approval['version'] == 2:
+            self.approval['cases'][name]['max_parser_recovery_ms'] = 1_000
 
     def replay(self, args):
         base_vars = {key: value for key, value in vars(args).items()
@@ -105,6 +108,8 @@ class FieldOperationalTests(unittest.TestCase):
             self.assertEqual(pin, case['pins'][key])
         scope, predicate = FAULT_MODES[mode]
         result[mode] = dict(scope=scope, approval_sha256=case['pins'][mode], **{predicate: True})
+        if mode == 'zone_fault':
+            result[mode]['native_event_id'] = self.zone_events.get(name, 'b' * 64)
         result['writer_checkpoints'] = dict(version=self.writer_version, writer_checkpoint_evidence_verified=True)
         result['writer_journal_interval'] = dict(version=self.writer_version, writer_journal_verified=True,
                                                  post_return_units=1)
@@ -124,13 +129,16 @@ class FieldOperationalTests(unittest.TestCase):
                                                **(expected | overrides))
 
     def test_replays_all_approved_modes_with_scope_limited_to_cases(self):
+        self.approval['version'] = 2
         self.add_case('process')
         self.add_case('node', mode='ec2_node_fault')
         self.add_case('volume', mode='ebs_volume_fault')
+        self.add_case('zone', mode='zone_fault')
         result = self.verify()
         self.assertEqual((result['scope'], result['verdict']), (SCOPE, 'PASS'))
-        self.assertEqual(self.replayed, ['node', 'process', 'volume'])
+        self.assertEqual(self.replayed, ['node', 'process', 'volume', 'zone'])
         self.assertEqual(result['cases']['volume']['native_fault_scope'], 'FIELD_EBS_VOLUME_DETACH_ATTACH')
+        self.assertEqual(result['cases']['zone']['native_fault_scope'], 'FIELD_AWS_FIS_AZ_NETWORK_ISOLATION')
         self.assertNotIn('physical_fault_domains_verified', result)
 
     def test_missing_approved_case_is_inconclusive_and_unapproved_case_is_rejected(self):
@@ -176,6 +184,34 @@ class FieldOperationalTests(unittest.TestCase):
         self.add_case('node', mode='ec2_node_fault', nonce='1' * 32)
         with self.assertRaisesRegex(ValueError, 'FIELD_OPERATIONAL_REUSED_FAULT_EVENT'):
             self.verify()
+
+    def test_zonal_case_requires_a_distinct_verified_provider_experiment(self):
+        self.approval['version'] = 2
+        self.add_case('zone-a', mode='zone_fault')
+        self.add_case('zone-b', mode='zone_fault')
+        with self.assertRaisesRegex(ValueError, 'FIELD_OPERATIONAL_REUSED_FAULT_EVENT'):
+            self.verify()
+        self.zone_events['zone-b'] = 'unverified'
+        with self.assertRaisesRegex(ValueError, 'FIELD_OPERATIONAL_ZONE_EVENT_UNVERIFIED'):
+            self.verify()
+        self.zone_events['zone-b'] = 'c' * 64
+        result = self.verify()
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertEqual(result['cases']['zone-b']['native_event_id'], self.zone_events['zone-b'])
+
+    def test_zonal_recovery_policy_is_separate_from_full_exercise_duration(self):
+        self.add_case('zone', mode='zone_fault')
+        with self.assertRaisesRegex(ValueError, 'FIELD_OPERATIONAL_PARSER_RECOVERY_POLICY'):
+            self.verify()
+        self.approval['version'] = 2
+        case = self.approval['cases']['zone']
+        case['max_parser_recovery_ms'] = 1
+        result = self.verify()['cases']['zone']
+        self.assertEqual(result['reason'], 'FIELD_OPERATIONAL_PARSER_RECOVERY_BOUND')
+        self.assertGreater(result['parser_recovery_upper_ms'], 1)
+        self.assertLess(result['parser_recovery_upper_ms'], result['handoff_upper_ms'])
+        case['max_parser_recovery_ms'] = result['parser_recovery_upper_ms']
+        self.assertEqual(self.verify()['verdict'], 'PASS')
 
 
 if __name__ == '__main__':

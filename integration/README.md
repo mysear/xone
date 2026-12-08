@@ -342,9 +342,9 @@ python3.11 -B integration/tools/acceptance/parser_field_slo.py \
 
 ### 同一候选的现场接管复验
 
-首批汇总可加 `--field-operational-plan APPROVAL SHA256 INPUTS`，同时提供候选构建清单和独立摘要。批准文件的 `version` 为 `1`，`scope` 为 `FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN`，并固定 `manifest_sha256`、`targets_sha256`、`window` 和 `cases`。`window` 使用 UTC 毫秒整数 `start_unix_ms`、`end_unix_ms`。每个用例固定 `chain_key`、`event_id`、`mode`、`max_handoff_ms`、`max_router_recovery_ms` 和 `pins`。当前故障模式为 `process_fault`、`ec2_node_fault`、`ebs_volume_fault`。
+首批汇总可加 `--field-operational-plan APPROVAL SHA256 INPUTS`，同时提供候选构建清单和独立摘要。批准文件的 `scope` 为 `FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN`，并固定 `manifest_sha256`、`targets_sha256`、`window` 和 `cases`。`window` 使用 UTC 毫秒整数 `start_unix_ms`、`end_unix_ms`。每个用例固定 `chain_key`、`event_id`、`mode`、`max_handoff_ms`、`max_router_recovery_ms` 和 `pins`。`version: 2` 用例还须固定 `max_parser_recovery_ms`，从演练就绪信号计至首次合格 Parser 响应结束。`max_handoff_ms` 覆盖故障保持、恢复、旧主拒绝和后续新主观测，因此可以分别验收恢复速度与完整演练时长。`process_fault`、`ec2_node_fault` 和 `ebs_volume_fault` 仍可使用 v1，`zone_fault` 使用 v2。
 
-`pins` 固定 `policy`、`capture`、`approval`、`writer_checkpoints`、`writer_journal_interval`、`router_consumption` 和同名 `mode` 证据的 SHA-256。EC2 和 EBS 用例另固定 `placement` 摘要。本机输入以相同用例名为键，提供上述原始文件的路径，另外填 `old_policy`、`new_policy` 和 `runtime_receipts`，后者为 `[路径, SHA256]` 数组。相对路径从输入文件所在目录解析。采集现场使用同一候选的取证入口，离线复验从原始记录核对进程、故障动作、旧主拒绝、Kafka 写入推进和 Router 实际读取的原生 topic UUID。缺少获批用例的输入、恢复观测不足或超过获批上界时，验收返回非零。结果中的 `operational_takeover_slo` 覆盖获批用例实际采到的区间。完整运行 SLO 还需可用区故障域和幸存服务容量验收。
+`pins` 固定 `policy`、`capture`、`approval`、`writer_checkpoints`、`writer_journal_interval`、`router_consumption` 和同名 `mode` 证据的 SHA-256。EC2、EBS 和可用区用例另固定 `placement` 摘要。本机输入以相同用例名为键，提供上述原始文件的路径，另外填 `old_policy`、`new_policy` 和 `runtime_receipts`，后者为 `[路径, SHA256]` 数组。相对路径从输入文件所在目录解析。采集现场使用同一候选的取证入口，离线复验从原始记录核对进程、故障动作、旧主拒绝、Kafka 写入推进和 Router 实际读取的原生 topic UUID。缺少获批用例的输入、恢复观测不足或超过获批上界时，验收返回非零。结果中的 `operational_takeover_slo` 覆盖获批用例实际采到的区间。完整运行 SLO 另需覆盖设计规定的故障类型及幸存服务容量。
 
 ### 现场进程发布来源复验
 
@@ -497,6 +497,14 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 独立批准沿用 EC2 节点停启审批字段，`scope` 为 `FIELD_EBS_VOLUME_DETACH_ATTACH`。`phases` 的 `before`、`detached`、`held`、`resumed` 各包含 `instances` 和 `volumes` 两个 `{path, sha256}`。观察方分别用 `AWS_EC2_DESCRIBE_INSTANCES` 和 `AWS_EC2_DESCRIBE_VOLUMES` 封装两台实际实例和两个实际卷的原始响应，带上 `version: 1`、`event_id`、`nonce`、`observation_unix_ns` 和 `response`。采集 ACK 绑定 `detached.volumes` 原件的摘要。`audit` 固定完整的 AWS 管理事件导出，覆盖四次观察、旧主返回和新主后续采样。 [DescribeVolumes 原始字段](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-volumes.html) · [CloudTrail 事件样例](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-cloud-watch-events.html#detach-volume)
 
 两台实例的观察状态均须为运行中，且各自的 EBS 根卷与 Parser 数据卷分离。旧数据卷必须在 ACK 前观测为 `available` 且无附加，备主首次合格后复核仍保持该状态。待卷复挂至原实例和设备后，旧主须从同一 Linux boot 提供已认证的拒绝响应，新主继续提交。新主卷的实例、附加设备和附加时间须保持一致。CloudTrail 核对同一旧卷的一次 `DetachVolume` 和一次 `AttachVolume`，并检查两侧的额外卷和节点生命周期操作。通过时报告 `volume_fault_execution_verified`。磁盘 I/O 故障、可用区故障、幸存服务容量和完整现场接管结论分别取证。 [DetachVolume API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DetachVolume.html) · [AttachVolume API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AttachVolume.html)
+
+#### 核验工作负载 VPC 内的可用区网络隔离
+
+通过 `parser_field_release.py takeover --zone-fault APPROVAL SHA256` 复验获批 AWS FIS 实验的留存材料。核验单账户实际完成的 `aws:network:disrupt-connectivity`，动作参数 `scope` 为 `all`。原件可使用 AWS CLI v2 的 ISO 时间或 API 的 epoch 秒时间戳。使用 `--placement` 的 v2 点验和包含旧主返回后持续提交的 `--writer-journal-interval`。独立批准固定 `version: 1`、`scope: FIELD_AWS_FIS_AZ_NETWORK_ISOLATION`、`manifest_sha256`、`capture_sha256`、`placement_approval_sha256`、`writer_journal_approval_sha256`、`event_id`、`nonce`、`chain_key`、`cluster_id`、`account_id` 和 `observer_clock_uncertainty_ms`，以及 `vpc_id`、`experiment_arn` 和 `action_name`。结果按 AWS 可用区 ID 和实际 Parser 私有地址绑定两侧实例。 [FIS GetExperiment](https://docs.aws.amazon.com/fis/latest/APIReference/API_GetExperiment.html) · [FIS 网络动作](https://docs.aws.amazon.com/fis/latest/userguide/fis-actions-reference.html#aws-network-disrupt-connectivity)
+
+`experiment` 和 `resolved_targets` 各用 `{path, sha256}` 固定原始 API 响应。封装的 `scope` 分别为 `AWS_FIS_GET_EXPERIMENT` 和 `AWS_FIS_LIST_EXPERIMENT_RESOLVED_TARGETS`，后者加 `requested_experiment_id`，填写读取实际目标时发出的实验 ID。`phases` 的 `before`、`isolated`、`held`、`resumed` 各固定 `subnets`、`network_interfaces` 和 `network_acls`，对应 `AWS_EC2_DESCRIBE_SUBNETS`、`AWS_EC2_DESCRIBE_NETWORK_INTERFACES`、`AWS_EC2_DESCRIBE_NETWORK_ACLS`。每份封装带 `version: 1`、`scope`、`event_id`、`nonce`、整数 UTC 纳秒区间 `observation_unix_ns` 和原始 `response`。子网封装另含原始 `request`，只按批准的 VPC ID 过滤，确保清单覆盖整个获批 VPC。独立观察方确认账户、区域、采集覆盖范围及原始响应完整性。故障 ACK 绑定 `phases.isolated.network_acls` 原件的摘要。 [FIS 实际目标](https://docs.aws.amazon.com/fis/latest/APIReference/API_ListExperimentResolvedTargets.html) · [EC2 网络 ACL](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeNetworkAcls.html)
+
+复验核对目标区全部获批工作负载子网、隔离期间的实际 ACL 关联和有效规则、未受影响的新主网络路径，以及恢复后的原 ACL 和旧主已认证的拒绝响应。旧主须有隔离期间的不可达观测，新主须在该期间合格并在旧主返回后继续提交。成功时报告 `zone_fault_execution_verified`。此证据覆盖经过子网边界的网络流量。可用区供电、同子网流量、托管依赖和幸存服务容量各有独立的验收范围。 [VPC 网络 ACL 的适用范围](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-network-acls.html)
 
 #### 核验 Router 接管前后实际消费的引用
 

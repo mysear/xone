@@ -124,8 +124,9 @@ def verify_release(args):
     process_fault = getattr(args, 'process_fault', None)
     ec2_node_fault = getattr(args, 'ec2_node_fault', None)
     ebs_volume_fault = getattr(args, 'ebs_volume_fault', None)
+    zone_fault = getattr(args, 'zone_fault', None)
     router_consumption = getattr(args, 'router_consumption', None)
-    require(sum(value is not None for value in (process_fault, ec2_node_fault, ebs_volume_fault)) <= 1,
+    require(sum(value is not None for value in (process_fault, ec2_node_fault, ebs_volume_fault, zone_fault)) <= 1,
             'FIELD_EC2_NODE_CONFLICTING_ACK')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
     receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
@@ -224,6 +225,18 @@ def verify_release(args):
         report['volume_fault_execution_verified'] = True
         report['fault_execution_verified'] = True
         report['reason'] = 'FAULT_DOMAIN_CAMPAIGN_AND_CAPACITY_REQUIRED'
+    if takeover and zone_fault is not None:
+        from parser_field_zone import verify_zone_fault
+
+        require('placement' in result and 'writer_journal_interval' in result,
+                'FIELD_ZONE_REQUIRES_PLACEMENT_AND_JOURNAL')
+        plan, pin = zone_fault
+        result['zone_fault'] = verify_zone_fault(
+            plan, pin, capture, report, args.manifest_sha256, args.capture_sha256, sides,
+            result['placement'], result['writer_journal_interval'], bindings['old'], receipts)
+        report['zone_fault_execution_verified'] = True
+        report['fault_execution_verified'] = True
+        report['reason'] = 'FAULT_DOMAIN_CAMPAIGN_AND_CAPACITY_REQUIRED'
     if takeover and router_consumption is not None:
         from parser_field_router import verify_router_consumption
 
@@ -249,6 +262,8 @@ def main():
                            help='bind approved EC2 stop/start audit and independent node observations')
     execution.add_argument('--ebs-volume-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
                            help='bind approved EBS volume detach/attach and independent provider observations')
+    execution.add_argument('--zone-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                           help='bind approved zonal network isolation and independent provider observations')
     takeover.add_argument('--writer-checkpoints', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
     takeover.add_argument('--writer-journal-interval', nargs=2, metavar=('APPROVAL', 'SHA256'),
@@ -271,7 +286,7 @@ def main():
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
         prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
-                    'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ROUTER_')
+                    'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_FIS_', 'FIELD_ROUTER_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))

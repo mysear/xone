@@ -294,6 +294,9 @@ class ParserFieldReleaseTests(unittest.TestCase):
         ebs_volume_fault = (self.directory / 'unread-ebs-approval.json', 'e' * 64)
         with self.assertRaisesRegex(ValueError, '^FIELD_EBS_VOLUME_REQUIRES_NVME_PLACEMENT_AND_JOURNAL$'):
             verify_release(SimpleNamespace(**dict(vars(args), ebs_volume_fault=ebs_volume_fault)))
+        zone_fault = (self.directory / 'unread-zone-approval.json', 'e' * 64)
+        with self.assertRaisesRegex(ValueError, '^FIELD_ZONE_REQUIRES_PLACEMENT_AND_JOURNAL$'):
+            verify_release(SimpleNamespace(**dict(vars(args), zone_fault=zone_fault)))
 
         approved['new'] = [self.approval(wires('new'), 'go-parser', 21, PEER_B, socket_inode=335)]
         seal()
@@ -319,7 +322,7 @@ class ParserFieldReleaseTests(unittest.TestCase):
 
     def test_rejects_ebs_and_other_fault_evidence_for_the_same_ack(self):
         pins = (self.directory / 'unread-approval.json', 'e' * 64)
-        for other in ('ec2_node_fault', 'process_fault'):
+        for other in ('ec2_node_fault', 'process_fault', 'zone_fault'):
             args = SimpleNamespace(mode='takeover', ebs_volume_fault=pins, **{other: pins})
             with self.subTest(other=other), self.assertRaisesRegex(ValueError, '^FIELD_EC2_NODE_CONFLICTING_ACK$'):
                 verify_release(args)
