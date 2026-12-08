@@ -9,6 +9,7 @@ from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
 import ipaddress
 import json
+from math import inf, nextafter
 from pathlib import Path
 import signal
 import ssl
@@ -99,6 +100,14 @@ class ParserTLS:
         except (OSError, TypeError, ValueError):
             raise ValueError('invalid Parser TLS credentials') from None
         return context
+
+
+@dataclass(frozen=True)
+class SampleWindow:
+    start: float
+    end: float
+    start_unix_ms: int
+    end_unix_ms: int
 
 
 def add_parser_tls_arguments(command, prefix='parser'):
@@ -254,8 +263,9 @@ class Sampler:
             return captured, None
         return captured, reply.get('result')
 
-    def identity(self):
-        deadline = time.monotonic() + self.policy['max_sample_ms'] / 1000
+    def identity(self, *, deadline=None):
+        budget = time.monotonic() + self.policy['max_sample_ms'] / 1000
+        deadline = budget if deadline is None else min(budget, deadline)
         config, _ = self.owner_read('/internal/config', deadline)
         source = chain_id = None
         if not self.solana:
@@ -265,8 +275,9 @@ class Sampler:
                       else self.rpc_read('eth_getBlockByNumber', ['0x0', False], deadline))
         return dict(config=config, source_evidence=source, chain_id=chain_id, genesis=genesis)
 
-    def sample(self):
-        deadline = time.monotonic() + self.policy['max_sample_ms'] / 1000
+    def sample(self, *, deadline=None):
+        budget = time.monotonic() + self.policy['max_sample_ms'] / 1000
+        deadline = budget if deadline is None else min(budget, deadline)
         status, owner = self.owner_read(self.chain_route + '/status', deadline)
         reference = owner.get('snapshot_ref')
         block = reference.get('block') if isinstance(reference, dict) else None
@@ -303,19 +314,38 @@ def configured_sampler(policy, parser_url, witness_url, token_file, *, started=N
     return Sampler(policy, parser_url, witness_url, read_token(token_file), started=started, parser_tls=parser_tls)
 
 
-def collect(args, policy):
-    sampler = configured_sampler(policy, args.parser_url, args.witness_url, args.parser_token_file,
-                                 parser_tls=parser_tls_from_args(args))
+def collect(args, policy, *, sampler=None, window=None):
+    if sampler is None:
+        sampler = configured_sampler(policy, args.parser_url, args.witness_url, args.parser_token_file,
+                                     parser_tls=parser_tls_from_args(args))
     output = args.output
     output.mkdir(mode=0o700)
-    capture = dict(version=1, policy_sha256=args.policy_sha256, opening=sampler.identity(), samples=[])
+    if window is not None:
+        time.sleep(max(0, window.start - policy['max_sample_ms'] / 1000 - time.monotonic()))
+    opening = sampler.identity() if window is None else sampler.identity(deadline=window.start)
+    capture = dict(version=1, policy_sha256=args.policy_sha256, opening=opening, samples=[])
+    next_sample = window.start if window is not None else None
     for index in range(policy['sample_count']):
-        if index:
-            time.sleep(policy['interval_ms'] / 1000)
-        capture['samples'].append(sampler.sample())
+        if window is None:
+            if index:
+                time.sleep(policy['interval_ms'] / 1000)
+            sample = sampler.sample()
+        else:
+            if next_sample >= window.end:
+                break
+            time.sleep(max(0, next_sample - time.monotonic()))
+            wall_ms = time.time_ns() // 1_000_000
+            if not (window.start_unix_ms <= wall_ms < window.end_unix_ms and time.monotonic() < window.end):
+                break
+            sample = sampler.sample(deadline=window.end)
+            # Respect the policy's minimum spacing as recorded on the wire.
+            next_offset = sample['status']['started_ms'] + policy['interval_ms']
+            next_sample = nextafter(sampler.started + next_offset / 1000, inf)
+        capture['samples'].append(sample)
     capture['closing'] = sampler.identity()
     capture_path = output / 'capture.json'
     atomic_json(capture_path, capture)
+    require(len(capture['samples']) == policy['sample_count'], 'FIELD_SLO_COLLECTION_WINDOW_EXHAUSTED')
     report = report_capture(policy, capture, args.policy_sha256)
     report['capture_sha256'] = file_identity(capture_path)['sha256']
     atomic_json(output / 'report.json', report)

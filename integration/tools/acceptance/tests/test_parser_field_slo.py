@@ -12,7 +12,7 @@ from unittest.mock import patch
 TESTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTS.parent), str(TESTS)]
 from parser_field_evidence import RESULTS, sampling_statistics
-from parser_field_slo import verify_campaign
+from parser_field_slo import PREFLIGHT_SCOPE, verify_campaign
 from test_parser_build_manifest import manifest
 from test_parser_field_release import field_fixture
 from test_parser_runtime_receipt import artifact
@@ -67,11 +67,13 @@ class FieldSloTests(unittest.TestCase):
         self.observations[chain] = dict(scope='FIELD', chain_key=chain, policy_sha256=policy_pin)
         self.sample(chain, [offset + index for offset in (50, 270, 490, 710)])
 
-    def sample(self, chain, offsets, *, false_ready=False):
+    def sample(self, chain, offsets, *, false_ready=False, not_ready=()):
         rows = []
         for index, offset in enumerate(offsets):
             start = START_MS + offset
             result = 'FALSE_READY' if false_ready and index == 1 else 'QUALIFIED'
+            if index in not_ready:
+                result = 'NOT_READY'
             rows.append(dict(result=result, started_ms=10 + offset - offsets[0], started_unix_ms=start,
                              unix_ms=start + 3, sample_finished_unix_ms=start + 15, sample_elapsed_ms=15,
                              status_http_complete=True, status_elapsed_ms=3, state_age_max_ms=800,
@@ -80,9 +82,20 @@ class FieldSloTests(unittest.TestCase):
         self.observations[chain].update(verdict='FAIL' if false_ready else 'PASS', counts=counts, samples=rows,
                                         sampling_statistics=sampling_statistics(rows, SAMPLE_COUNT, chain.startswith('solana:')))
 
-    def run_campaign(self):
+    def bind_common_plan(self, *, minimum=2):
+        plan = self.directory / 'preflight.json'
+        preflight = {key: self.approval[key] for key in ('version', 'manifest_sha256', 'targets_sha256', 'window')}
+        preflight['scope'] = PREFLIGHT_SCOPE
+        preflight['chains'] = {chain: dict(policy_sha256=row['policy_sha256'], max_sample_gap_ms=row['max_sample_gap_ms'],
+                                          min_common_qualified_samples=minimum)
+                               for chain, row in self.approval['chains'].items()}
+        capture_pins = {chain: {key: row[key] for key in ('capture_sha256', 'approval_sha256')}
+                        for chain, row in self.approval['chains'].items() if chain in self.inputs}
+        return dict(version=2, preflight=dict(path=plan.name, sha256=artifact(plan, preflight)), captures=capture_pins)
+
+    def run_campaign(self, approval_document=None):
         approval = self.directory / 'campaign.json'
-        pin = artifact(approval, self.approval)
+        pin = artifact(approval, self.approval if approval_document is None else approval_document)
         inputs = self.directory / 'inputs.json'
         artifact(inputs, self.inputs)
         replayed = set()
@@ -112,7 +125,43 @@ class FieldSloTests(unittest.TestCase):
         self.assertEqual(replayed, set(self.inputs))
         self.assertEqual(set(report['chains']), set(self.inputs))
         self.assertEqual(report['missing_chains'], [])
-        self.assertEqual(report['common_observation_ms'], 640)
+        self.assertEqual(report['common_observation_ms'], 628)
+        self.assertTrue(all(row['common_window']['counts']['QUALIFIED'] == 2 for row in report['chains'].values()))
+
+    def test_qualification_outside_the_shared_interval_cannot_pass(self):
+        chain = next(iter(self.inputs))
+        policy = self.directory / self.inputs[chain]['policy']
+        pinned = artifact(policy, dict(json.loads(policy.read_bytes()), min_qualified_samples=2))
+        self.approval['chains'][chain]['policy_sha256'] = pinned
+        self.observations[chain]['policy_sha256'] = pinned
+        self.sample(chain, [50, 270, 490, 710], not_ready=(1, 2))
+        report, _ = self.run_campaign()
+        self.assertGreaterEqual(report['common_observation_ms'], 600)
+        self.assertEqual(report['chains'][chain]['verdict'], 'PASS')
+        self.assertEqual(report['chains'][chain]['common_window']['counts']['NOT_READY'], 2)
+        self.assertEqual(report['chains'][chain]['common_window']['verdict'], 'FAIL')
+        self.assertEqual(report['verdict'], 'FAIL')
+
+        for index, row in enumerate(self.observations[chain]['samples']):
+            for field in ('started_unix_ms', 'unix_ms', 'sample_finished_unix_ms'):
+                row[field] += 5 * index
+        report, _ = self.run_campaign()
+        self.assertFalse(report['chains'][chain]['checks']['clock_consistent'])
+        self.assertEqual(report['chains'][chain]['common_window']['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(report['verdict'], 'INCONCLUSIVE')
+
+    def test_preflight_pins_common_threshold_separately_from_post_capture_approval(self):
+        approval = self.bind_common_plan()
+        report, _ = self.run_campaign(approval)
+        self.assertEqual(report['version'], 2)
+        self.assertEqual(report['preflight_sha256'], approval['preflight']['sha256'])
+        self.assertEqual(report['verdict'], 'PASS')
+        plan = self.directory / approval['preflight']['path']
+        plan.write_bytes(plan.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'evidence size or SHA-256 mismatch'):
+            self.run_campaign(approval)
+        with self.assertRaisesRegex(ValueError, '^FIELD_SLO_PREFLIGHT_SAMPLE_COUNT$'):
+            self.run_campaign(self.bind_common_plan(minimum=3))
 
     def test_serial_sparse_and_missing_observations_do_not_pass(self):
         first, second, *_ = self.inputs
