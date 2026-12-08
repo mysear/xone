@@ -2017,7 +2017,7 @@ def parser_scope_pool_ids(pool_ids):
 
 
 def read_expected_scope_handoff(path):
-    scopes = read_bounded_json(path, 5 << 20, 'native-capture-expected-handoff')
+    scopes = read_bounded_json(path, 5 << 20, 'native-capture-expected-handoff', unique_keys=True)
     require(isinstance(scopes, dict) and set(scopes) == {'before', 'after'}, 'native-capture-handoff-scopes')
     scopes = {label: parser_scope_pool_ids(pools) for label, pools in scopes.items()}
     require(scopes['before'] != scopes['after'], 'native-capture-handoff-scopes')
@@ -2211,26 +2211,58 @@ def mainnet_endpoint_operator(endpoint, *, witness=False):
 
 
 def require_parser_witness_independence(chain, source, witness, owner_rpc_urls=()):
-    if chain != 'solana:mainnet-beta':
-        require_independent_witness(source['endpoint'], witness)
-        return
-    witness_operator = mainnet_endpoint_operator(witness, witness=True)
     owner_endpoints = [source['endpoint'], *(row['endpoint'] for row in source.get('failover_sources', [])),
                        *owner_rpc_urls]
+    if chain != 'solana:mainnet-beta':
+        for endpoint in owner_endpoints:
+            require_independent_witness(endpoint, witness)
+        return
+    witness_operator = mainnet_endpoint_operator(witness, witness=True)
     owner_operators = {mainnet_endpoint_operator(endpoint) for endpoint in owner_endpoints}
     require(witness_operator not in owner_operators, 'native-capture-mainnet-witness-not-independent')
 
 
-def record_captured_bank(directory, bank, chain, source_id, report_file):
+def parser_capture_sources(stream):
+    failovers = stream.get('failover_sources', [])
+    require(isinstance(failovers, list) and len(failovers) <= 7, 'native-capture-configured-sources')
+    sources = {}
+    for source in (stream, *failovers):
+        require(isinstance(source, dict), 'native-capture-configured-sources')
+        source_id, endpoint = source.get('source_id'), source.get('endpoint')
+        require(isinstance(source_id, str) and source_id and source_id not in sources
+                and isinstance(endpoint, str) and endpoint, 'native-capture-configured-sources')
+        sources[source_id] = digest(endpoint.encode())
+    return sources
+
+
+def parser_capture_source_pin(sources, source_id):
+    require(isinstance(source_id, str) and source_id in sources, 'native-capture-owner-identity')
+    return {'source_id': source_id, 'endpoint_sha256': sources[source_id]}
+
+
+def record_captured_bank(directory, bank, chain, source_id, report_file, parser_sources=None):
     commit = bank.receipt['commit']
-    require(commit['chain'] == chain and commit['source_id'] == source_id, 'native-capture-owner-identity')
+    require(commit['chain'] == chain, 'native-capture-owner-identity')
+    if parser_sources is None:
+        require(commit['source_id'] == source_id, 'native-capture-owner-identity')
+        source_pin = None
+    else:
+        selected = bank.report['bank_evidence']['selected']
+        source_pin = parser_capture_source_pin(parser_sources, selected.get('source_id'))
+        # The segment's terminal commit can come from a later source/session.
+        terminal_source = bank.report['banks'][-1].get('source_id')
+        require(commit['source_id'] == terminal_source and terminal_source in parser_sources,
+                'native-capture-owner-identity')
     encoded = json.dumps(bank.report, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     require(len(encoded) <= MAX_OWNER_REPORT_BYTES, 'native-capture-owner-report-size')
     (directory / report_file).write_bytes(encoded)
-    return {'segment': str(bank.segment.relative_to(directory)), 'chain': chain, 'slot': bank.slot,
-            'blockhash': bank.blockhash, 'archive_checksum': bank.receipt['checksum'],
-            'terminal_slot': commit['bank']['slot'], 'terminal_blockhash': commit['blockhash'],
-            'owner_report_sha256': digest(encoded)}
+    pin = {'segment': str(bank.segment.relative_to(directory)), 'chain': chain, 'slot': bank.slot,
+           'blockhash': bank.blockhash, 'archive_checksum': bank.receipt['checksum'],
+           'terminal_slot': commit['bank']['slot'], 'terminal_blockhash': commit['blockhash'],
+           'owner_report_sha256': digest(encoded)}
+    if source_pin is not None:
+        pin['selected_source'] = source_pin
+    return pin
 
 
 def captured_bank_pin(capture):
@@ -2363,6 +2395,9 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     else:
         require(consecutive_live_banks(*(bank['snapshot_ref'] for bank in observations), allow_generation_advance=True),
                 'native-capture-bank-continuity')
+    sources = parser_capture_sources(stream)
+    has_source_pins = 'selected_source' in capture
+    require(has_source_pins == ('selected_source' in capture['predecessor']), 'native-capture-owner-source-pin')
     audited_first, audited_second = audit_native_archive_pair(auditor, config, directory, capture['chain'],
                                                              capture['predecessor'], capture,
                                                              scope_handoff=handoff is not None)
@@ -2375,15 +2410,20 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         terminal = report['banks'][-1]
         require((terminal['bank']['slot'], terminal['blockhash']) == (pin['terminal_slot'], pin['terminal_blockhash']),
                 'native-capture-terminal-pin')
+        parser_capture_source_pin(sources, terminal.get('source_id'))
         terminal_witness = report.get('finalized_witness')
         require(isinstance(terminal_witness, dict)
                 and terminal_witness['source_sha256'] == capture['publication_witness_sha256'],
                 'native-capture-terminal-finality-witness')
         reference, source = observation['snapshot_ref'], observation['owner_source']
+        source_pin = parser_capture_source_pin(sources, source.get('source_id'))
+        if has_source_pins:
+            require(pin['selected_source'] == source_pin, 'native-capture-owner-source-pin')
+        else:
+            require(source_pin['source_id'] == stream['source_id'], 'native-capture-owner-source-pin')
         publication_witness = source['finalized_witness']
         require(block == reference['block'] and selected['scope_hash'] == reference['scope_hash']
                 and selected['adapter_set_hash'] == reference['adapter_set_hash']
-                and source['source_id'] == stream['source_id']
                 and bank_matches_publication(evidence, selected, source), 'native-capture-owner-publication-binding')
         require(publication_witness['source_sha256'] == capture['publication_witness_sha256']
                 and publication_witness['slot'] == block['number_or_slot']
@@ -2424,6 +2464,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         result['verification']['offline_archive_verified'] = True
         result['verification']['rpc_witness_mode'] = 'retained' if retained_bank is not None else 'fresh'
         result['verification']['retained_rpc_responses_bound'] = retained_rpc_responses_bound
+        result['verification']['selected_source'] = source_pin
         result['verification']['pool_ids'] = pool_ids
         if pool_scope is not None:
             result['verification']['exact_scope_set'] = True
@@ -2497,6 +2538,7 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
     directory.mkdir(mode=0o700)
     config, archives, source, catalog = capture_owner_config(source_file, directory, free_port(),
                                                              publication_witness=witness_endpoint)
+    sources = parser_capture_sources(source)
     if expected_handoff is not None:
         require(isinstance(source.get('catalog_discovery'), dict)
                 and parser_scope_pool_ids([pool['id'] for pool in catalog['pools']]) == expected_handoff['before']
@@ -2514,13 +2556,13 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
     if owner_build is not None:
         verify_build_artifact(candidate, 'rust-parser', parser)
         require(parser_capture_build_inputs(config) == build_inputs, 'native-capture-build-input-changed')
-    capture = record_captured_bank(directory, bank, chain, source['source_id'], 'owner-bank.json')
+    capture = record_captured_bank(directory, bank, chain, None, 'owner-bank.json', sources)
     capture.update(version=3, mode='parser-only', witness_transaction_metadata=True,
                    source_fingerprint=digest(source['endpoint'].encode()),
                    publication_witness_sha256=digest(witness_endpoint.encode()),
                    published_banks=observations, duration_ms=round((time.monotonic() - started) * 1000))
-    capture['predecessor'] = record_captured_bank(directory, predecessor, chain, source['source_id'],
-                                                 'owner-bank-predecessor.json')
+    capture['predecessor'] = record_captured_bank(directory, predecessor, chain, None,
+                                                 'owner-bank-predecessor.json', sources)
     if expected_handoff is not None:
         transition = observations[1]['owner_source'].pop('scope_transition')
         encoded_transition = json.dumps(transition, ensure_ascii=False, separators=(',', ':')).encode()

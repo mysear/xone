@@ -480,7 +480,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
     witness_digests = capture.get('rpc_witness_response_sha256')
     if not isinstance(witness_digests, dict) or set(witness_digests) != {'predecessor', 'terminal'}:
         witness_digests = {}
-    proofs, blocks, pool_sets = [], [], []
+    proofs, blocks, pool_sets, scope_hashes = [], [], [], []
     for label, bank, result, pin, observation in zip(
         ('before', 'after'), ('predecessor', 'terminal'), (predecessor, report),
         (capture['predecessor'], capture), observations, strict=True,
@@ -507,6 +507,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
         pools = selected['pools']
         pool_ids = {pool['pool_id'] for pool in pools}
         require(len(pools) == proof['pools'] == len(pool_ids) and proof['pool_ids'] == sorted(pool_ids)
+                and reference['scope_hash'] == canonical_json_digest(sorted(pool_ids))
                 and (expected_scope is None and expected_handoff is None or proof['exact_scope_set'] is True),
                 'PARSER_WINDOW_SOLANA_POOL_SCOPE')
         if expected_handoff is not None:
@@ -515,6 +516,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
             require(proof['pool_ids'] == expected_scope, 'PARSER_WINDOW_SOLANA_EXPECTED_SCOPE')
         pool_sets.append({(pool['pool_id'], pool['protocol']) for pool in pools})
         blocks.append(block)
+        scope_hashes.append(reference['scope_hash'])
         response_digests = witness_digests.get(bank)
         responses_bound = (witness_mode == 'retained' and proof.get('retained_rpc_responses_bound') is True
                            and isinstance(response_digests, dict) and set(response_digests) == {'genesis', 'block'}
@@ -528,6 +530,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
                     scope_handoff_verified=True, rpc_witness_mode=witness_mode, exact_scope_set=True,
                     retained_rpc_responses_bound=retained_responses_bound,
                     before_pool_ids=expected_handoff['before'], after_pool_ids=expected_handoff['after'],
+                    before_scope_hash=scope_hashes[0], after_scope_hash=scope_hashes[1],
                     handoff_anchor_slot=verification['handoff_anchor_slot'],
                     handoff_anchor_blockhash=verification['handoff_anchor_blockhash'],
                     live_mainnet_observed=False)
@@ -537,6 +540,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
         'chain_key': chain, 'pools': [dict(pool_id=pool, protocol=protocol, role='published')
                                      for pool, protocol in sorted(pool_sets[0])],
         'first': blocks[0], 'last': blocks[1], 'successor_blocks': 1,
+        'scope_hash': scope_hashes[0],
         'restart_replayed': False, 'banks': proofs,
         'authority': 'FROZEN_BANK_WAL_WITH_FINALIZED_RPC_RECEIPT_WITNESS',
         'rpc_witness_mode': witness_mode,
@@ -546,8 +550,18 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
     }
 
 
+def stage_solana_approval(path, expected_digest, output):
+    with path.open('rb') as source:
+        data = source.read(MAX_SOLANA_SCOPE_BYTES + 1)
+    require(0 < len(data) <= MAX_SOLANA_SCOPE_BYTES and sha(data) == expected_digest,
+            'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
+    output.write_bytes(data)
+    return data
+
+
 def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_digest, directory, timeout, *,
-               handoff_file=None, capture_digest=None):
+               scope_approval_pin=None, handoff_file=None, handoff_digest=None, handoff_approval_pin=None,
+               capture_digest=None):
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
     require(capture_digest is None or manifest_digest == capture_digest, 'PARSER_WINDOW_CAPTURE_DIGEST')
@@ -561,23 +575,20 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
     if expected_scope is not None:
         from r01_public_catalog_solana_bank import parser_scope_pool_ids
 
-        with expected_scope.open('rb') as source:
-            data = source.read(MAX_SOLANA_SCOPE_BYTES + 1)
-        require(0 < len(data) <= MAX_SOLANA_SCOPE_BYTES and sha(data) == expected_scope_digest,
-                'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
-        expected_pool_ids = parser_scope_pool_ids(json.loads(data))
         pinned_scope = directory / 'expected-scope-pools.json'
-        pinned_scope.write_bytes(data)
+        data = stage_solana_approval(expected_scope, expected_scope_digest, pinned_scope)
+        expected_pool_ids = parser_scope_pool_ids(json.loads(data))
         witness_args.extend(['--expected-scope-pools', str(pinned_scope)])
-    expected_handoff = handoff_digest = None
+    expected_handoff = None
     if handoff_file is not None:
         from r01_public_catalog_solana_bank import read_expected_scope_handoff
 
-        handoff_digest = bounded_file_sha256(handoff_file, MAX_SOLANA_SCOPE_BYTES)
-        expected_handoff = read_expected_scope_handoff(handoff_file)
+        pinned_handoff = directory / 'expected-scope-handoff.json'
+        stage_solana_approval(handoff_file, handoff_digest, pinned_handoff)
+        expected_handoff = read_expected_scope_handoff(pinned_handoff)
         require(capture['scope_handoff'] == {label: canonical_json_digest(pools) for label, pools in expected_handoff.items()},
                 'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')
-        witness_args.extend(['--expected-scope-handoff', str(handoff_file)])
+        witness_args.extend(['--expected-scope-handoff', str(pinned_handoff)])
     command = [
         sys.executable, '-B', str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'replay-native-capture',
         '--capture-directory', str(path), '--auditor', str(binary), '--output', str(directory / 'replay'),
@@ -600,14 +611,20 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
             outcome['recorded_capture_owner_build'] = capture['owner_build']
         if expected_pool_ids is not None:
             outcome['expected_scope_sha256'] = expected_scope_digest
+            if scope_approval_pin == expected_scope_digest:
+                outcome['independent_scope_approval_sha256'] = scope_approval_pin
         if handoff_digest is not None:
             outcome['expected_handoff_sha256'] = handoff_digest
+            if handoff_approval_pin == handoff_digest:
+                outcome['independent_handoff_approval_sha256'] = handoff_approval_pin
     return outcome
 
 
-def run_solana_handoff(path, handoff_file, target, binary, endpoint, directory, timeout, *, capture_digest=None):
+def run_solana_handoff(path, handoff_file, target, binary, endpoint, directory, timeout, *,
+                       handoff_digest, handoff_approval_pin=None, capture_digest=None):
     return run_solana(path, target, binary, endpoint, None, None, directory, timeout,
-                      handoff_file=handoff_file, capture_digest=capture_digest)
+                      handoff_file=handoff_file, handoff_digest=handoff_digest, handoff_approval_pin=handoff_approval_pin,
+                      capture_digest=capture_digest)
 
 
 def planned_matrix(targets, results):
@@ -649,6 +666,11 @@ def strict_solana_rpc_witness(window):
             and hex_digest(digest) and digest == window.get('capture_manifest_sha256'))
 
 
+def strict_solana_approval(window, kind):
+    observed = window.get(f'expected_{kind}_sha256')
+    return hex_digest(observed) and observed == window.get(f'independent_{kind}_approval_sha256')
+
+
 def stage1_evidence(matrix, outcomes, supplemental, *, required):
     runs = {result['run']: result for result in outcomes if result['status'] == 'PASSED'}
     passed_supplemental = [result for result in supplemental if result['status'] == 'PASSED']
@@ -686,21 +708,30 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
                                                         and pool['owner_endpoint_hosts_checked'] is True}),
                                witnessed_pools=candidates))
     solana_pairs = []
+    solana_runs_by_scope = {}
     for row in solana_rows:
         qualified = [runs[item['run']] for item in row['evidence']
                      if runs[item['run']].get('parent_account_state_verified') is True
                      and runs[item['run']].get('independent_scope_list_verified') is True
-                     and hex_digest(runs[item['run']].get('expected_scope_sha256'))
+                     and hex_digest(runs[item['run']].get('scope_hash'))
+                     and strict_solana_approval(runs[item['run']], 'scope')
                      and strict_solana_rpc_witness(runs[item['run']])]
+        for window in qualified:
+            solana_runs_by_scope.setdefault(window['scope_hash'], set()).add(window['run'])
         solana_pairs.append(dict(planned_protocol=row['planned_protocol'], qualifying_runs=[
             dict(run=window['run'], rpc_witness_mode=window['rpc_witness_mode'],
-                 expected_scope_sha256=window['expected_scope_sha256']) for window in qualified]))
+                 expected_scope_sha256=window['expected_scope_sha256'], scope_hash=window['scope_hash'])
+            for window in qualified]))
     bsc_captures = [row['run'] for row in passed_supplemental
                     if row.get('evidence_scope') == BSC_OWNER_SAMPLE and row.get('owner_receipt_verified') is True]
-    handoffs = [dict(run=row['run'], rpc_witness_mode=row['rpc_witness_mode']) for row in passed_supplemental
-                if row.get('evidence_scope') == PARSER_HANDOFF_SCOPE and row.get('scope_handoff_verified') is True
-                and row.get('exact_scope_set') is True and hex_digest(row.get('expected_handoff_sha256'))
-                and strict_solana_rpc_witness(row)]
+    handoff_candidates = [dict(run=row['run'], rpc_witness_mode=row['rpc_witness_mode'],
+                               after_scope_hash=row['after_scope_hash'],
+                               matching_pair_runs=sorted(solana_runs_by_scope.get(row['after_scope_hash'], set())))
+                          for row in passed_supplemental
+                          if row.get('evidence_scope') == PARSER_HANDOFF_SCOPE and row.get('scope_handoff_verified') is True
+                          and row.get('exact_scope_set') is True and hex_digest(row.get('after_scope_hash'))
+                          and strict_solana_approval(row, 'handoff') and strict_solana_rpc_witness(row)]
+    handoffs = [row for row in handoff_candidates if row['matching_pair_runs']]
     faults = [dict(run=row['run'], takeover_ms=row['takeover_ms']) for row in passed_supplemental
               if row.get('evidence_scope') == PARSER_FAULT_SCOPE and row.get('execution') == 'LIVE_LOCAL_CONTROLLED']
     fixed_slipstream_runs = [run for row in evm_states if row['chain_key'] == 'evm:8453' and row['planned_protocol'] == 'Slipstream'
@@ -723,7 +754,8 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
                 fixed_slipstream_regression=dict(case=BASE_SLIPSTREAM_FIXED_CASE, qualifying_runs=fixed_slipstream_runs,
                                                 status='PASSED' if fixed_slipstream_runs else 'MISSING_OR_UNVERIFIED'),
                 bsc_owner_capture_runs=bsc_captures,
-                solana_pairs=solana_pairs, solana_handoff_runs=handoffs, live_local_fault_runs=faults,
+                solana_pairs=solana_pairs, solana_handoff_runs=handoffs, solana_handoff_candidates=handoff_candidates,
+                live_local_fault_runs=faults,
                 mainnet_operational_slo='NOT_EVALUATED', independent_physical_failure_domains='NOT_EVALUATED',
                 same_release_build_provenance='NOT_EVALUATED')
 
@@ -775,6 +807,19 @@ def solana_scope_inputs(captures, overrides, default_scope, *, resolve_capture=N
     return inputs
 
 
+def solana_approval_inputs(files, capture_paths, supplied_pins):
+    require(not any(path.is_relative_to(capture) for path in files for capture in capture_paths),
+            'approved Solana pool lists must be supplied outside the capture directories')
+    approvals = {Path(path).resolve(): digest for path, digest in supplied_pins}
+    require(len(approvals) == len(supplied_pins) and approvals.keys() <= files
+            and all(hex_digest(digest) for digest in approvals.values()),
+            '--solana-scope-sha256 requires a requested approval, a unique file and a lowercase SHA-256')
+    digests = {path: bounded_file_sha256(path, MAX_SOLANA_SCOPE_BYTES) for path in files}
+    require(all(digests[path] == digest for path, digest in approvals.items()),
+            'approved Solana scope file SHA-256 did not match')
+    return digests, approvals
+
+
 def recorded_solana_owner_binding(outcome, manifest, manifest_digest):
     recorded = outcome.get('recorded_capture_owner_build')
     if recorded is None:
@@ -805,6 +850,8 @@ def main():
                         help='use an independently approved JSON pool list for the matching Solana capture')
     parser.add_argument('--solana-scope-handoff', action='append', nargs=2, default=[], metavar=('CAPTURE', 'EXPECTED_SCOPES'),
                         help='reverify a Solana scope handoff against independently pinned before and after pool lists')
+    parser.add_argument('--solana-scope-sha256', action='append', nargs=2, default=[], metavar=('FILE', 'SHA256'),
+                        help='SHA-256 of an approved Solana pool list or handoff file from an independent input')
     parser.add_argument('--parser-acceptance-bin', '--parser-bin', dest='parser_bin', type=Path,
                         help='chain-parser-acceptance binary used by the EVM verifier')
     parser.add_argument('--evm-pool-witness', action='append', nargs=4, default=[], metavar=('CASE', 'FILE', 'URL_A', 'URL_B'),
@@ -885,7 +932,7 @@ def main():
         path, sources = args.base_slipstream_active_capture
         active_slipstream = resolve_capture(path), Path(sources).resolve()
     solana_captures = [resolve_capture(path) for path in args.solana_capture]
-    handoffs = [(resolve_capture(path), Path(scopes).absolute()) for path, scopes in args.solana_scope_handoff]
+    handoffs = [(resolve_capture(path), Path(scopes).resolve()) for path, scopes in args.solana_scope_handoff]
     capture_paths = {path for _, path in evm_captures} | set(solana_captures) | {path for path, _ in handoffs}
     if active_slipstream is not None:
         capture_paths.add(active_slipstream[0])
@@ -922,8 +969,8 @@ def main():
     try:
         solana_scopes = solana_scope_inputs(args.solana_capture, args.solana_capture_scope, default_scope,
                                            resolve_capture=resolve_capture)
-        scope_digests = {scope: bounded_file_sha256(scope, MAX_SOLANA_SCOPE_BYTES)
-                         for scope in set(solana_scopes.values()) | {default_scope} if scope is not None}
+        scope_files = (set(solana_scopes.values()) - {None}) | {scope for _, scope in handoffs}
+        scope_digests, scope_approvals = solana_approval_inputs(scope_files, capture_paths, args.solana_scope_sha256)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     config, config_digest = read_object(TARGETS, 128 << 10)
@@ -955,7 +1002,7 @@ def main():
                           (path, sources, by_chain['evm:8453'], evm_binary)))
     outcomes = run_evm_tasks(evm_tasks, output, args.case_timeout, args.evm_jobs)
     solana_tasks = [
-        ('solana', partial(run_solana, capture_digest=capture_pins.get(path)),
+        ('solana', partial(run_solana, capture_digest=capture_pins.get(path), scope_approval_pin=scope_approvals.get(scope)),
          (path, targets['solana'], solana_binary, args.witness_endpoint, scope, scope_digests.get(scope)))
         for path, scope in solana_scopes.items()
     ]
@@ -970,7 +1017,8 @@ def main():
     ] + [
         ('retained-parser-faults', retain_fault_report, (path,)) for path in args.retained_parser_fault_report
     ] + [
-        ('solana-scope-handoff', partial(run_solana_handoff, capture_digest=capture_pins.get(path)),
+        ('solana-scope-handoff', partial(run_solana_handoff, capture_digest=capture_pins.get(path),
+                                        handoff_digest=scope_digests[scopes], handoff_approval_pin=scope_approvals.get(scopes)),
          (path, scopes, targets['solana'], solana_binary, args.witness_endpoint))
         for path, scopes in handoffs
     ]

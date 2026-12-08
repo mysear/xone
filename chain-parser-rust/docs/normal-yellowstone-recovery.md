@@ -899,10 +899,20 @@ owner reports. `--offline-witness` rechecks the retained finalized HTTP
 responses, and `--expected-scope-pools` optionally checks an independent list
 of exact pool IDs.
 
+Each new parser-only Bank pin records the configured source ID and endpoint
+SHA-256 used for that publication. A configured failover may supply either Bank
+if the owner publication, sealed archive and offline audit agree on that source.
+The independent finalized RPC must be separate from every configured source.
+Older captures without per-Bank source pins can still replay primary-source
+publications.
+
 New Parser-only captures pin the raw genesis and block response digests for
 both Banks in `capture.json`. Supply its independently approved SHA-256 when
 using retained responses for the strict launch check. Older captures can still
 be replayed, and a fresh independent finalized RPC can witness their Banks.
+For the launch check, use `--solana-scope-sha256 FILE SHA256` to pin each approved
+scope file outside the capture directory. A scope handoff qualifies when its
+approved `after` pool set also has a qualifying same-scope pair.
 
 For `solana:mainnet-beta`, use an independently operated HTTPS finalized RPC.
 The normal Parser, Parser-only capture and replay compare normalized hosts

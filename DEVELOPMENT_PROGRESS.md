@@ -381,6 +381,14 @@ HTTPS Parser 采样留存实际响应连接的服务端证书摘要、对端 IP 
 
 解析仍待封版。三组 Solana 主网窗口及范围交接仍需同节点冻结 Bank 和 Yellowstone、独立 finalized 见证，旧 Slipstream 固定回归仍缺 `48157126` 的 MessagePasser 账户证明和 `48157130` 的池及依赖状态证明。本批集中复验了 EVM 窗口，现场独立故障域、生产构建来源和主网 SLO 继续按阶段门槛验收。
 
+### 解析阶段集中验收第三十四轮
+
+Solana parser-only 采集和回放将每个 Bank 绑定到正常 owner 实际发布的主源或配置内备用源，并核对原生 WAL、归档和独立 finalized 见证。首批严格汇总对池名单和前后范围审批要求独立文件摘要，只有交接后的范围已通过同范围双 Bank 复验才计入交接验收。三种协议可由同一份符合条件的主网双 Bank 覆盖。 [同节点采集和复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment) · [严格汇总参数](integration/README.md#首批链区块解析窗口)
+
+定向回归覆盖合法备用源、未知来源、源指纹篡改、旧主源封存兼容、缺失审批以及无关范围交接。正常 Rust owner 的主备切换联验通过。本地 V5 原生封存的 99、100 两个 Bank 均重新核验 212 条 WAL 帧、37 个账户和三种协议的池状态，并生成到实际来源的绑定。 [主备联验](integration/artifacts/local/parser-round34.ES3de2Dx/owner-failover.log) · [三协议来源绑定](integration/artifacts/local/parser-round34.ES3de2Dx/verified-local-source-pins.json)
+
+补丁版 Agave 与 Yellowstone 在同一进程的本地联验通过，正常 Parser 连续发布槽 `1–3`，断流回放至 `36`，同账本重启后发布 `143`。Python 54 项定向测试、进度文档及共享契约检查通过。首批主网覆盖仍为 13/16。Solana 三组及范围交接仍缺主网同节点采集、独立 finalized 见证和独立批准的池名单。旧 Slipstream 固定回归和各项生产现场门槛继续验收。 [本地验证器联验](integration/artifacts/local/parser-round34.ES3de2Dx/native-validator-summary.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

@@ -283,6 +283,104 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             observations.append({'snapshot_ref': reference})
         return (first, second), observations
 
+    def parser_source_capture(self, directory, successor_source):
+        reports, observations = self.consecutive_reports()
+        chain = reports[0]['chain']
+        witness = 'https://independent.test/rpc'
+        witness_sha256 = bank.digest(witness.encode())
+        stream = dict(source_id='primary', endpoint='https://primary.test:10000',
+                      failover_sources=[dict(source_id='backup', endpoint='https://backup.test:10000')],
+                      finalized_witness_rpc_urls=[witness], require_native_receipt_details_witness=True)
+        config = directory / 'config.json'
+        config.write_text(json.dumps({'yellowstone': {chain: stream}}))
+        sources = bank.parser_capture_sources(stream)
+        pool = '11111111111111111111111111111111'
+        pins = []
+        sources_in_order = ('primary', successor_source)
+        for index, (report, observation, source_id) in enumerate(zip(reports, observations, sources_in_order, strict=True)):
+            evidence = report['bank_evidence']
+            selected = evidence['selected']
+            selected['bank']['bank_id'] = 7 + index
+            selected.update(source_id=source_id, session_id=f'session-{index}', wal_generation=index + 1,
+                            manifest_sha256='5' * 64, cursor=dict(sequence=8 + index, record_sha256='6' * 64),
+                            pools=[{'pool_id': pool}], scope_hash=bank.canonical_json_digest([pool]),
+                            native_transactions=dict(ordered_receipts_sha256='7' * 64,
+                                                     ordered_receipt_details_sha256='8' * 64))
+            report['bank_evidence_sha256'] = bank.canonical_json_digest(evidence)
+            block = selected['block']
+            witnessed = dict(source_sha256=witness_sha256, slot=block['number_or_slot'], blockhash=block['hash'],
+                             parent_slot=selected['parent_bank']['slot'], previous_blockhash=block['parent_hash'])
+            observation['snapshot_ref']['scope_hash'] = selected['scope_hash']
+            observation['owner_source'] = dict(
+                source_id=source_id, session_id=selected['session_id'], wal_generation=selected['wal_generation'],
+                manifest_sha256=selected['manifest_sha256'], bank_id=selected['bank']['bank_id'],
+                wal_cursor=selected['cursor']['sequence'], wal_record_sha256=selected['cursor']['record_sha256'],
+                catalog_identity=evidence['catalog_identity'], finalized_witness=witnessed,
+            )
+            # The predecessor's segment may end on a later Bank from the backup.
+            terminal = dict(source_id='backup' if index == 0 else source_id, bank=selected['bank'], blockhash=block['hash'])
+            report['finalized_witness'] = witnessed
+            if index == 0:
+                terminal.update(bank={'slot': 44, 'bank_id': 8}, blockhash='second')
+                report['finalized_witness'] = dict(witnessed, slot=44, blockhash='second',
+                                                   parent_slot=42, previous_blockhash='first')
+            report['banks'] = [terminal]
+            receipt = dict(checksum=report['checksum'], commit=dict(chain=chain, **terminal))
+            captured = bank.CapturedBank(directory / report['commit_id'], receipt, block['number_or_slot'], block['hash'], report)
+            name = 'owner-bank.json' if index else 'owner-bank-predecessor.json'
+            pins.append(bank.record_captured_bank(directory, captured, chain, None, name, sources))
+        capture = dict(pins[1], predecessor=pins[0], mode='parser-only', witness_transaction_metadata=True,
+                       source_fingerprint=bank.digest(stream['endpoint'].encode()),
+                       publication_witness_sha256=witness_sha256, published_banks=observations)
+        return config, witness, reports, capture
+
+    def test_configured_failover_bank_replays_with_its_pinned_endpoint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            auditor = Path(sys.executable)
+            config, witness, reports, capture = self.parser_source_capture(root, 'backup')
+            self.assertEqual(capture['predecessor']['selected_source']['source_id'], 'primary')
+            self.assertEqual(reports[0]['banks'][-1]['source_id'], 'backup')
+            self.assertEqual(capture['selected_source'], {
+                'source_id': 'backup', 'endpoint_sha256': bank.digest(b'https://backup.test:10000'),
+            })
+            with (patch.object(bank, 'audit_native_archive_pair', return_value=reports),
+                  patch.object(bank, 'verify_native_report', side_effect=lambda *args, **kw: {'verification': {}})):
+                result = bank.verify_parser_capture(root, auditor, witness, config, capture)
+                self.assertEqual(result['verification']['selected_source'], capture['selected_source'])
+                self.assertEqual(result['consecutive_predecessor']['verification']['selected_source'],
+                                 capture['predecessor']['selected_source'])
+
+                corrupt = copy.deepcopy(capture)
+                corrupt['published_banks'][1]['owner_source']['source_id'] = 'unconfigured'
+                with self.assertRaisesRegex(VerificationError, 'native-capture-owner-identity'):
+                    bank.verify_parser_capture(root, auditor, witness, config, corrupt)
+                corrupt = copy.deepcopy(capture)
+                corrupt['selected_source']['endpoint_sha256'] = '0' * 64
+                with self.assertRaisesRegex(VerificationError, 'native-capture-owner-source-pin'):
+                    bank.verify_parser_capture(root, auditor, witness, config, corrupt)
+                corrupt = copy.deepcopy(capture)
+                corrupt['published_banks'][1]['owner_source']['source_id'] = 'primary'
+                corrupt['selected_source'] = copy.deepcopy(corrupt['predecessor']['selected_source'])
+                with self.assertRaisesRegex(VerificationError, 'native-capture-owner-publication-binding'):
+                    bank.verify_parser_capture(root, auditor, witness, config, corrupt)
+                corrupt = copy.deepcopy(capture)
+                del corrupt['selected_source'], corrupt['predecessor']['selected_source']
+                with self.assertRaisesRegex(VerificationError, 'native-capture-owner-source-pin'):
+                    bank.verify_parser_capture(root, auditor, witness, config, corrupt)
+
+    def test_legacy_parser_only_archive_without_source_pins_still_replays_primary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            auditor = Path(sys.executable)
+            config, witness, reports, capture = self.parser_source_capture(root, 'primary')
+            del capture['selected_source'], capture['predecessor']['selected_source']
+            with (patch.object(bank, 'audit_native_archive_pair', return_value=reports),
+                  patch.object(bank, 'verify_native_report', side_effect=lambda *args, **kw: {'verification': {}})):
+                result = bank.verify_parser_capture(root, auditor, witness, config, capture)
+            self.assertEqual(result['verification']['selected_source']['source_id'], 'primary')
+            self.assertTrue(result['verification']['parent_account_state_verified'])
+
     def test_live_window_retries_joint_read_for_distinct_segments(self):
         reports, observations = self.consecutive_reports()
         receipts = []
