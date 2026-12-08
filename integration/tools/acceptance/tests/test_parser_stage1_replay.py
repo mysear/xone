@@ -79,6 +79,9 @@ class Stage1CandidateReplayTests(unittest.TestCase):
             independent_capture_manifest_sha256=PIN, journal_publications_verified=True, journal_sha256=JOURNAL,
             owner_journal_transport='kafka', owner_kafka_publications_verified=True,
             owner_kafka_topic_sha256=JOURNAL, owner_transport_approval_sha256=APPROVAL,
+            retained_kafka_pair=dict(verdict='PASS', scope='STAGE1_SOLANA_KAFKA_PAIR', approval_sha256=APPROVAL,
+                                     observation_sha256=REPORT, topic_id='1' * 32, topic_sha256=JOURNAL,
+                                     units=[dict(reference=ref, unit_sha256=JOURNAL) for ref in (first, last)]),
             rpc_witness_mode='retained', retained_rpc_responses_bound=True, snapshot_refs=[first, last],
             recorded_capture_owner_binding='PINNED_CAPTURE_METADATA_MATCHES',
             recorded_capture_owner_build=dict(
@@ -158,6 +161,13 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         self.assertFalse(result['checks']['solana_scope_handoff'])
         self.assertEqual(result['qualifying_runs']['solana_handoffs']['rejected_runs'],
                          [dict(run='handoff', reason='SOLANA_COMMITTED_JOURNAL_UNVERIFIED')])
+
+    def test_owner_report_alone_cannot_pass_strict_replay(self):
+        self.supplemental[0].pop('retained_kafka_pair')
+        result = self.report()
+        self.assertFalse(result['checks']['solana_scope_handoff'])
+        self.assertEqual(result['qualifying_runs']['solana_handoffs']['rejected_runs'],
+                         [dict(run='handoff', reason='SOLANA_RETAINED_KAFKA_PAIR_UNBOUND')])
 
     def test_local_owner_cursor_and_unpinned_topic_cannot_promote_a_verified_archive(self):
         run = self.gate['solana_handoff_runs'][0]['matching_pair_runs'][0]

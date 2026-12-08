@@ -576,7 +576,7 @@ def stage_solana_approval(path, expected_digest, output):
 
 def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_digest, directory, timeout, *,
                scope_approval_pin=None, handoff_file=None, handoff_digest=None, handoff_approval_pin=None,
-               capture_digest=None):
+               capture_digest=None, retained_pair=None):
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
     require(capture_digest is None or manifest_digest == capture_digest, 'PARSER_WINDOW_CAPTURE_DIGEST')
@@ -642,14 +642,18 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
             outcome['expected_handoff_sha256'] = handoff_digest
             if handoff_approval_pin == handoff_digest:
                 outcome['independent_handoff_approval_sha256'] = handoff_approval_pin
+        if retained_pair is not None:
+            from parser_stage1_solana_retained_pair import verify_solana_retained_pair
+
+            outcome['retained_kafka_pair'] = verify_solana_retained_pair(*retained_pair, outcome, binary, directory, timeout)
     return outcome
 
 
 def run_solana_handoff(path, handoff_file, target, binary, endpoint, directory, timeout, *,
-                       handoff_digest, handoff_approval_pin=None, capture_digest=None):
+                       handoff_digest, handoff_approval_pin=None, capture_digest=None, retained_pair=None):
     return run_solana(path, target, binary, endpoint, None, None, directory, timeout,
                       handoff_file=handoff_file, handoff_digest=handoff_digest, handoff_approval_pin=handoff_approval_pin,
-                      capture_digest=capture_digest)
+                      capture_digest=capture_digest, retained_pair=retained_pair)
 
 
 def planned_matrix(targets, results):
@@ -956,6 +960,9 @@ def main():
     parser.add_argument('--base-slipstream-active-capture', nargs=2, metavar=('DIRECTORY', 'SOURCES_JSON'),
                         help='reverify the active Base Slipstream historical admission window against a pinned capture')
     parser.add_argument('--solana-capture', action='append', type=Path, default=[])
+    parser.add_argument('--solana-retained-pair', action='append', nargs=3, default=[],
+                        metavar=('CAPTURE', 'APPROVAL', 'SHA256'),
+                        help='verify two retained Kafka units against an independently pinned Solana capture or handoff')
     parser.add_argument('--solana-capture-scope', action='append', nargs=2, default=[], metavar=('DIRECTORY', 'EXPECTED_POOLS'),
                         help='use an independently approved JSON pool list for the matching Solana capture')
     parser.add_argument('--solana-scope-handoff', action='append', nargs=2, default=[], metavar=('CAPTURE', 'EXPECTED_SCOPES'),
@@ -1089,6 +1096,13 @@ def main():
         parser.error('--capture-sha256 requires a requested capture, a unique directory and a lowercase SHA-256')
     if active_slipstream is not None and active_slipstream[0] not in capture_pins:
         parser.error('--base-slipstream-active-capture requires an independently supplied --capture-sha256')
+    retained_pairs = {resolve_capture(capture): (Path(plan).absolute(), digest)
+                      for capture, plan, digest in args.solana_retained_pair}
+    solana_paths = set(solana_captures) | {path for path, _ in handoffs}
+    if (len(retained_pairs) != len(args.solana_retained_pair)
+            or not retained_pairs.keys() <= (solana_paths & capture_pins.keys())
+            or not all(hex_digest(digest) for _, digest in retained_pairs.values())):
+        parser.error('--solana-retained-pair requires one approval and SHA-256 per independently pinned Solana capture or handoff')
     evm_binary = args.parser_bin.resolve() if evm_requested else None
     bsc_binary = args.source_evidence_bin.resolve() if needs_go_source_evidence else None
     solana_binary = args.solana_auditor.resolve() if needs_solana_auditor else None
@@ -1150,7 +1164,8 @@ def main():
                           (path, sources, by_chain['evm:8453'], evm_binary)))
     outcomes = run_evm_tasks(evm_tasks, output, args.case_timeout, args.evm_jobs)
     solana_tasks = [
-        ('solana', partial(run_solana, capture_digest=capture_pins.get(path), scope_approval_pin=scope_approvals.get(scope)),
+        ('solana', partial(run_solana, capture_digest=capture_pins.get(path), scope_approval_pin=scope_approvals.get(scope),
+                           retained_pair=retained_pairs.get(path)),
          (path, targets['solana'], solana_binary, args.witness_endpoint, scope, scope_digests.get(scope)))
         for path, scope in solana_scopes.items()
     ]
@@ -1166,7 +1181,8 @@ def main():
         ('retained-parser-faults', retain_fault_report, (path,)) for path in args.retained_parser_fault_report
     ] + [
         ('solana-scope-handoff', partial(run_solana_handoff, capture_digest=capture_pins.get(path),
-                                        handoff_digest=scope_digests[scopes], handoff_approval_pin=scope_approvals.get(scopes)),
+                                        handoff_digest=scope_digests[scopes], handoff_approval_pin=scope_approvals.get(scopes),
+                                        retained_pair=retained_pairs.get(path)),
          (path, scopes, targets['solana'], solana_binary, args.witness_endpoint))
         for path, scopes in handoffs
     ]

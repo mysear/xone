@@ -2256,6 +2256,9 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
         source_fields = ('source_id', 'session_id', 'bank_id', 'wal_generation', 'wal_cursor',
                          'wal_record_sha256', 'manifest_sha256', 'catalog_identity', 'finalized_witness')
         row = {'snapshot_ref': reference, 'owner_source': {field: source[field] for field in source_fields}}
+        for field in ('proto_commit', 'manifest_bytes', 'catalog_revision', 'bank_account_state'):
+            if source.get(field) is not None:
+                row['owner_source'][field] = source[field]
         if expected_handoff is not None:
             pools = handoff_pins.get(reference['scope_hash'])
             if pools is None:

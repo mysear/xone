@@ -58,6 +58,8 @@ func run() error {
 			return runParserCheckpointObservation(os.Args[2:], os.Args[1] == "--observe-parser-checkpoint-tip")
 		case "--observe-parser-journal":
 			return runParserJournalObservation(os.Args[2:])
+		case "--observe-solana-retained-pair":
+			return runSolanaRetainedPairObservation(os.Args[2:])
 		case "--observe-parser-dependencies":
 			return runParserDependencyObservation(os.Args[2:])
 		case "--verify-committed-evm-body-source":

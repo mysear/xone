@@ -5,6 +5,7 @@ use crate::{
         scope_transition::{ScopeTransitionOrigin, ScopeTransitionProof},
         StreamEvidence,
     },
+    stream::BankAccountState,
 };
 use rocksdb::{Direction, IteratorMode, WriteBatch};
 use serde::{Deserialize, Serialize};
@@ -23,12 +24,20 @@ fn handoff_key(sequence: u64) -> String {
 struct OwnerSource {
     source_id: String,
     session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proto_commit: Option<String>,
     bank_id: u64,
     wal_generation: u64,
     wal_cursor: u64,
     wal_record_sha256: String,
     manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_revision: Option<u64>,
     catalog_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bank_account_state: Option<BankAccountState>,
     finalized_witness: FinalizedBankWitness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope_transition: Option<ScopeTransitionProof>,
@@ -60,12 +69,16 @@ impl Observation {
             owner_source: OwnerSource {
                 source_id: source.source_id,
                 session_id: source.session_id,
+                proto_commit: (!source.proto_commit.is_empty()).then_some(source.proto_commit),
                 bank_id: source.bank_id,
                 wal_generation: source.wal_generation,
                 wal_cursor: source.wal_cursor,
                 wal_record_sha256: source.wal_record_sha256,
                 manifest_sha256: source.manifest_sha256,
+                manifest_bytes: (source.manifest_bytes != 0).then_some(source.manifest_bytes),
+                catalog_revision: (source.catalog_revision != 0).then_some(source.catalog_revision),
                 catalog_identity: source.catalog_identity,
+                bank_account_state: source.bank_account_state,
                 finalized_witness: witness,
                 scope_transition: source.scope_transition,
             },
@@ -399,8 +412,11 @@ fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocati
             "version": 1, "kind": "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK",
             "source_id": "native-source", "session_id": "native-session", "proto_commit": "fixture",
             "bank_id": slot, "wal_generation": 1, "wal_cursor": sequence,
-            "wal_record_sha256": "a".repeat(64), "manifest_sha256": "b".repeat(64),
+            "wal_record_sha256": "a".repeat(64), "manifest_sha256": "b".repeat(64), "manifest_bytes": slot,
             "catalog_revision": 1, "catalog_identity": "c".repeat(64),
+            "bank_account_state": {
+                "scope_sha256": "e".repeat(64), "state_sha256": format!("{slot:064x}"),
+            },
             "finalized_witness": {
                 "source_sha256": "d".repeat(64), "slot": slot,
                 "blockhash": snapshot.reference.block.hash, "parent_slot": slot - 1,
@@ -429,6 +445,17 @@ fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocati
     let first = bank(100, 1);
     let second = bank(101, 2);
     let later = bank(104, 3);
+    let mut incomplete = later.clone();
+    let mut source: serde_json::Value = serde_json::from_str(&incomplete.source).unwrap();
+    source.as_object_mut().unwrap().remove("bank_account_state");
+    incomplete.source = source.to_string();
+    let observation = Observation::ordinary_bank(&incomplete).unwrap();
+    assert!(observation.owner_source.bank_account_state.is_none());
+    let incomplete = serde_json::to_value(observation).unwrap();
+    assert!(incomplete["owner_source"]
+        .get("bank_account_state")
+        .is_none());
+
     apply(&mut store, &first);
     assert!(store.native_bank_pair(None).unwrap().is_none());
     apply(&mut store, &second);
@@ -443,6 +470,34 @@ fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocati
     assert_eq!(pair.observations[1].snapshot_ref, second.reference);
     assert_eq!(pair.journal[0].pools, first.pools);
     assert_eq!(pair.journal[1].pools, second.pools);
+    let lineage_fields = [
+        "proto_commit",
+        "manifest_bytes",
+        "catalog_revision",
+        "bank_account_state",
+    ];
+    for (observation, snapshot) in pair.observations.iter().zip([&first, &second]) {
+        let projected = serde_json::to_value(&observation.owner_source).unwrap();
+        let committed: serde_json::Value = serde_json::from_str(&snapshot.source).unwrap();
+        for field in lineage_fields {
+            assert_eq!(projected[field], committed[field], "{field}");
+        }
+    }
+
+    let mut legacy = serde_json::to_value(&pair.observations).unwrap();
+    for row in legacy.as_array_mut().unwrap() {
+        let source = row["owner_source"].as_object_mut().unwrap();
+        for field in lineage_fields {
+            assert!(source.remove(field).is_some(), "{field}");
+        }
+    }
+    store
+        .db
+        .put(BANK_PAIR, serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    store.reopen().unwrap();
+    let retained = store.native_bank_pair(None).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(retained.observations).unwrap(), legacy);
     assert!(store
         .native_bank_pair(Some(first.reference.writer_epoch + 1))
         .unwrap()

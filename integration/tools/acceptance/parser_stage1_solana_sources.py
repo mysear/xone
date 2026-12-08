@@ -163,6 +163,11 @@ def verify_stage1_solana_sources(approval_path, pin, *, candidate, manifest_sha2
                                window['banks'][index]['source_lineage'])
         require(checked['topic_sha256'] == window.get('owner_kafka_topic_sha256'),
                 'STAGE1_SOLANA_SOURCE_ARCHIVE_TOPIC')
+        broker = window['retained_kafka_pair']
+        require(checked['topic_id'] == broker['topic_id']
+                and all(checked[key] == broker['units'][index][key]
+                        for key in ('begin_offset', 'next_offset', 'unit_sha256')),
+                'STAGE1_SOLANA_SOURCE_ARCHIVE_POSITION')
         tips[role] = dict(checked, observation_sha256=observation_pin, decoded_sha256=decoded_pin,
                           endpoint_sha256=window['banks'][index]['source_lineage']['endpoint_sha256'])
     verify_transition(tips)

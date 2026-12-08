@@ -4155,6 +4155,21 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
             100 + index
         );
     }
+    let before_source: Value = serde_json::from_str(before["source"].as_str().unwrap()).unwrap();
+    let lineage_fields = [
+        "proto_commit",
+        "manifest_bytes",
+        "catalog_revision",
+        "bank_account_state",
+    ];
+    for field in lineage_fields {
+        assert!(!pair["observations"][0]["owner_source"][field].is_null());
+        assert!(!before_source[field].is_null());
+        assert_eq!(
+            pair["observations"][1]["owner_source"][field], before_source[field],
+            "{field}"
+        );
+    }
     let reply = client
         .post(format!("{chain_url}/ensure-pool-scope"))
         .bearer_auth(token)
@@ -4428,7 +4443,11 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
             "manifest_sha256",
             "catalog_identity",
             "finalized_witness",
-        ] {
+        ]
+        .into_iter()
+        .chain(lineage_fields)
+        {
+            assert!(!expected_source[field].is_null(), "{field}");
             assert_eq!(
                 observation["owner_source"][field], expected_source[field],
                 "{field}"

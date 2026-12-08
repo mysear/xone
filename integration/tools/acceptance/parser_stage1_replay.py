@@ -59,6 +59,8 @@ def evm_run(window, chain, artifacts):
 
 
 def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
+    from parser_stage1_solana_retained_pair import SCOPE, native_topic_id
+
     if 'rust-source-evidence' not in artifacts:
         return None, 'SOLANA_REPLAY_EXECUTABLE_UNVERIFIED'
     if window is None or window.get('chain_key') != SOLANA:
@@ -109,10 +111,19 @@ def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
         block = reference_block(ref, SOLANA, 'chain-parser-rust')
         if block is None or block != window.get(block_key) or ref.get('scope_hash') != scope:
             return None, 'SOLANA_JOURNAL_REFERENCES_UNBOUND'
+    pair = window.get('retained_kafka_pair')
+    if (not isinstance(pair, dict) or pair.get('scope') != SCOPE or pair.get('verdict') != 'PASS'
+            or not all(is_hex(pair.get(key)) for key in ('approval_sha256', 'observation_sha256'))
+            or pair.get('topic_sha256') != window['owner_kafka_topic_sha256'] or not native_topic_id(pair.get('topic_id'))
+            or not isinstance(pair.get('units'), list) or len(pair['units']) != 2
+            or any(not isinstance(unit, dict) or unit.get('reference') != ref or not is_hex(unit.get('unit_sha256'))
+                   for unit, ref in zip(pair['units'], refs, strict=True))):
+        return None, 'SOLANA_RETAINED_KAFKA_PAIR_UNBOUND'
     return dict(run=window['run'], snapshot_refs=refs, scope_hash=scopes[-1],
                 rpc_witness_mode=mode, journal_sha256=window['journal_sha256'],
                 owner_kafka_topic_sha256=window['owner_kafka_topic_sha256'],
                 owner_transport_approval_sha256=window['owner_transport_approval_sha256'],
+                retained_kafka_pair=pair,
                 publication_observation=window['publication_observation'],
                 scope_approval_sha256=window[f'expected_{approval_kind}_sha256'],
                 report_sha256=window['report_sha256'], capture_manifest_sha256=window['capture_manifest_sha256']), None

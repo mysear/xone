@@ -275,6 +275,10 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 来源批准使用 `version: 1`、`scope: STAGE1_SOLANA_SOURCE_TRANSITION`、`manifest_sha256`、`targets_sha256`、`chain_key`、`sources`、`primary_capture_sha256`、`backup_capture_sha256` 和 `checkpoints`。在 `sources.primary` 和 `sources.backup` 独立固定不同的 `source_id`、`operator` 和 `endpoint_sha256`。在 `checkpoints.primary`、`backup_first`、`backup_continued` 中分别为 `observation` 和 `unit` 提供相对路径与摘要。复验将原始提交与同一候选的两个独立冻结 Bank 窗口逐一核对，并要求备用来源实际发布连续的规范状态。来源故障的触发、物理故障域和错就绪仍需现场取证。
 
+**Solana 留存 Kafka 双 Bank。** 在获批只读 Kafka 配置中填写独立取得的 `kafka.expected_topic_id`。从原 `capture.json` 按顺序将两个 `published_banks[*].snapshot_ref` 保存为 JSON 数组。运行 `source-evidence --observe-solana-retained-pair --config FILE --references FILE --out NEW_DIR`，留存 `receipt.json`、`first.pb`、`second.pb`。命令在真实 `read_committed` 区间中重新核对完整事务和 Bank 引用，支持从仍在 Kafka 保留范围内的提交补采。现场当前尾端仍用 `--observe-parser-checkpoint-tip` 同时核对当前租约。
+
+统一入口给每个 Solana 同范围窗口或范围交接传入 `--solana-retained-pair CAPTURE APPROVAL SHA256`，并传入独立的 `--capture-sha256`。批准文件使用 `version: 1`、`scope: STAGE1_SOLANA_KAFKA_PAIR`、`capture_manifest_sha256`、`topic_id`，并以 `path` 与 `sha256` 固定 `observation`、`first_unit`、`second_unit`。严格复验将 Broker 物理游标、事务生产者、两份原始单元、冻结 Bank 来源和复算池状态逐一对齐。来源切换的实时尾端证明须对应同一组物理提交。
+
 **EVM 区块正文来源切换。** 开启 Go Parser 的原始证据留存，在获批的私有接口为三个实时尾端逐次读取 `GET /internal/chains/{chain}/committed-body-source/{unit_sha256}?sequence=N`。每次使用 `source-evidence --observe-parser-checkpoint-tip --unit-out FILE` 将 PostgreSQL 当前写者和 Kafka 原始 JournalUnit 与同一完整引用绑定。最后用 `source-evidence --observe-parser-journal --old-checkpoint PRIMARY --new-checkpoint BACKUP_CONTINUED` 留存包含三次提交的事务区间。现场留存实际故障事件和来源独立性证据，用于故障域验收。
 
 单件复验用 `source-evidence --verify-committed-evm-body-source RECEIPT --expected-receipt-sha256 SHA --unit FILE --expected-unit-sha256 SHA`，复算原始 RPC result 对应的区块头及交易承诺，并核对完整引用、提交类型和规范 Kafka 单元。正常解析使用逐交易原文回退时仍可发布，完整 JSON 正文的单来源证明只在相应正文可独立复验时提供。该报告的端点归因范围是已验证区块正文。池状态、回执、终局和物理故障域有各自的采集及验证路径。

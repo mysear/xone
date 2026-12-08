@@ -304,9 +304,17 @@ impl Parser {
         };
         let lease = writer.as_ref().map(|w| w.lease.clone());
         let authority = self.scope_authority(lease.clone(), fence.clone());
-        let until = lease
-            .as_ref()
-            .map_or(now.saturating_add(ttl), |l| l.expires_ms);
+        let until = match writer.as_ref() {
+            Some(active) => scope_lease_until(
+                now,
+                ttl,
+                active.lease.expires_ms,
+                active
+                    .deadline(&self.config)
+                    .saturating_duration_since(std::time::Instant::now()),
+            )?,
+            None => now.saturating_add(ttl),
+        };
         let limits = FileScopeLimits {
             max_jobs: cfg.max_catalog_pools.min(cfg.max_wal_records) as u64,
             max_account_bytes: cfg.max_stream_bytes as u64,
@@ -626,6 +634,49 @@ impl Parser {
         Ok(())
     }
 }
+
+fn scope_lease_until(now: u64, ttl_ms: u64, expires_ms: u64, remaining: Duration) -> Result<u64> {
+    // Translate the writer's conservative monotonic window to the local wall
+    // clock. The PostgreSQL wall-clock expiry can come from a different host.
+    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    let until = expires_ms.min(now.saturating_add(ttl_ms.min(remaining_ms)));
+    if until <= now {
+        return Err(scope_error(ScopeError::FenceChanged));
+    }
+    Ok(until)
+}
+
 fn scope_error(error: ScopeError) -> xone_domain::Error {
     err(&error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_deadline_respects_writer_budget_and_database_expiry() {
+        let now = 1_000;
+        let ttl = 100;
+        assert_eq!(
+            scope_lease_until(now, ttl, 1_150, Duration::from_millis(90)).unwrap(),
+            1_090
+        );
+        assert_eq!(
+            scope_lease_until(now, ttl, 1_150, Duration::from_millis(110)).unwrap(),
+            1_100
+        );
+        assert_eq!(
+            scope_lease_until(now, ttl, 1_080, Duration::from_millis(90)).unwrap(),
+            1_080
+        );
+        for (expires_ms, remaining) in [(1_150, Duration::ZERO), (1_000, Duration::from_millis(90))] {
+            assert_eq!(
+                scope_lease_until(now, ttl, expires_ms, remaining)
+                    .unwrap_err()
+                    .0,
+                "SCOPE_FENCE_CHANGED"
+            );
+        }
+    }
 }

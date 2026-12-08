@@ -664,6 +664,18 @@ Python 验收回归 305 项通过，14 项可选测试跳过。Rust 可执行程
 
 对 Base 固定 `48157126` 的 MessagePasser 账户和 `48157130` 的池首个存储槽试取 EIP-1186 原始证明。四个公开入口的八次请求均未得到证明，记录显示服务拒绝、鉴权需求或历史窗口限制。固定窗口继续依赖能读取对应状态根的获批归档节点。 [原始响应](integration/artifacts/local/parser-round64)
 
+### 解析阶段集中验收第六十五轮（2026-12-09）
+
+Solana 私有 Bank 对与范围交接回执新增同提交的 `proto_commit`、`manifest_bytes`、`catalog_revision` 和 `bank_account_state`。旧持久记录仍可恢复，缺失账户见证时继续省略。新增 Kafka 只读留存入口，按独立固定的 Topic UUID 和完整快照引用定位两次提交，再从同一个 Broker 事务区间重读并导出原始 JournalUnit。严格回放将两份单元的来源和池状态与正常 owner 的冻结 Bank 回放对齐，实时来源切换还复核同一物理游标。 [留存复验入口](integration/README.md#解析阶段统一验收)
+
+真实本地 Agave v4.4.1、匹配的 Yellowstone 插件和 TLS PostgreSQL/Kafka 的首次严格采集暴露了重锚故障。首次 `SCOPE_DATA_INVALID` 后反复出现 `CONTROL_SCOPE_FENCE_MISMATCH`，该次采集未封存原生 Bank 对。留存 PG 显示 generation 5、journal seq 6，RocksDB WAL 尾部记录保留了 generation 4、seq 6 和 seq 7。现场状态与提前分配新 generation 后仍按旧引用准备撤权的路径一致。新代码把本地 scope 截止时间限制在 PostgreSQL 到期时间、配置 TTL 和当前写者单调时钟剩余预算的最早边界。已处于该状态的旧代撤权恢复仍待修复和复验。 [Parser 运行日志](integration/artifacts/local/parser-round65/local-agave-kafka-final/native-capture/parser.log) [PostgreSQL 留存](integration/artifacts/local/parser-round65/local-agave-kafka-final/blocked-pg-authority.json)
+
+使用修正后的 Rust 可执行程序和全新的本地账本复验，通过真实 Agave v5、正常 owner、TLS PostgreSQL/Kafka 封存了父子 Bank `5→6`。同一 writer epoch `1` 的两次提交序号是 `1→2`，Kafka next offset 是 `3→7`。停掉 owner 后，Go 留存观察器重读两个原始单元，Rust 逐份审计，再由严格复验入口绑定到归档 Bank 来源和复算池状态。错误 Topic UUID 被拒绝。该场景的 finalized 见证来自同一台受控 Agave 节点。 [采集与离线回放](integration/artifacts/local/parser-round65/local-agave-kafka-clock-fixed/capture-report.json) [Kafka 双端复验](integration/artifacts/local/parser-round65/local-agave-kafka-clock-fixed/offline-stage1-pair/report.json)
+
+受控 v1 Bank 场景中，Rust owner 退出后从真实 Kafka 取回备用来源 `101`、`102` 的两个原始 JournalUnit。写者 epoch 为 2，物理 next offset 分别为 11、15，两份字节与在线采集逐字节相同，错误 Topic UUID 被拒绝。Rust 原始单元审计及 Python 留存双端复验通过。 [Kafka 留存联验](integration/artifacts/local/parser-round65/retained-pair-fallback/report.json) [受控双端复验](integration/artifacts/local/parser-round65/retained-pair-fallback/controlled-python-pair-replay/report.json)
+
+Go `source-evidence`、三项 Rust 定向回归、310 项 Python 验收、共享契约及服务边界测试通过，14 项可选 Python 测试跳过。解析主网覆盖仍为 13/16。剩余三组要求获批 Solana 主网同节点 Bank 与独立 finalized 见证，Base 旧固定窗口、实际独立故障域和八链同窗 SLO 仍待封版验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
