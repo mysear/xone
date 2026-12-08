@@ -333,17 +333,15 @@ impl KafkaProducer {
             validate_topic(self.producer.client(), &self.topic, self.timeout)?;
         }
         let frames = encode(unit, self.chunk_bytes)?;
-        let boot = encode_bootstrap(&Bootstrap {
-            snapshot: unit.snapshot.clone(),
-            cursor: Cursor {
-                topic: self.topic.clone(),
-                partition: 0,
-                offset: i64::MAX,
-            },
-        })?;
-        if frames[0].payload_bytes > self.max_bytes as u64 || boot.len() > self.max_bytes {
-            return Err(err("JOURNAL_UNIT_LIMIT"));
-        }
+        let bootstrap = wire::OwnerBootstrap {
+            snapshot: Some(wc::snapshot_to_proto(&unit.snapshot)?),
+            cursor: Some(capacity_cursor(&self.topic)?),
+        };
+        check_payload_lengths(
+            frames[0].payload_bytes as usize,
+            bootstrap.encoded_len(),
+            self.max_bytes,
+        )?;
         self.delivery.last.store(-1, Ordering::Relaxed);
         self.delivery.failed.store(false, Ordering::Relaxed);
         self.producer
@@ -1716,6 +1714,106 @@ pub fn encode_unit(u: &Unit) -> Result<Vec<u8>> {
     }
     .encode_to_vec())
 }
+
+fn check_payload_lengths(journal: usize, bootstrap: usize, max_bytes: usize) -> Result<()> {
+    let limit = max_bytes.min(64 << 20);
+    if journal > limit || bootstrap > limit {
+        return Err(err("JOURNAL_UNIT_LIMIT"));
+    }
+    Ok(())
+}
+
+fn capacity_cursor(topic: &str) -> Result<wire::JournalCursor> {
+    cursor_to_proto(&Cursor {
+        topic: topic.to_owned(),
+        partition: 0,
+        offset: i64::MAX,
+    })
+}
+
+fn check_snapshot_capacity(
+    snapshot: wire::OnlineSnapshot,
+    kind: &str,
+    cursor: &wire::JournalCursor,
+    max_bytes: usize,
+) -> Result<wire::OnlineSnapshot> {
+    let mut journal = wire::JournalUnit {
+        kind: kind.into(),
+        snapshot: Some(snapshot),
+        normalized_facts: None,
+    };
+    let journal_len = journal.encoded_len();
+    let bootstrap = wire::OwnerBootstrap {
+        snapshot: journal.snapshot.take(),
+        cursor: Some(cursor.clone()),
+    };
+    check_payload_lengths(journal_len, bootstrap.encoded_len(), max_bytes)?;
+    bootstrap.snapshot.ok_or_else(|| err("WIRE_SNAPSHOT_REQUIRED"))
+}
+
+/// Check a stamped owner baseline and the exact next-sequence revocation
+/// before reserving authority. Both can be served as a complete bootstrap.
+pub fn check_baseline_capacity(snapshot: &Snapshot, topic: &str, max_bytes: usize) -> Result<()> {
+    let cursor = capacity_cursor(topic)?;
+    let wire_snapshot = wc::snapshot_to_proto(snapshot)?;
+    let mut revoked =
+        check_snapshot_capacity(wire_snapshot, "ONLINE_BASELINE_COMMIT", &cursor, max_bytes)?;
+    let reference = revoked
+        .reference
+        .as_mut()
+        .ok_or_else(|| err("WIRE_REFERENCE_REQUIRED"))?;
+    reference.journal_seq = reference
+        .journal_seq
+        .checked_add(1)
+        .ok_or_else(|| err("SEQUENCE_OVERFLOW"))?;
+    check_snapshot_capacity(revoked, "ONLINE_SCOPE_REVOKED", &cursor, max_bytes)?;
+    Ok(())
+}
+
+#[test]
+fn baseline_capacity_reserves_revocation_bootstrap_at_varint_boundary() {
+    let mut snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    snapshot.reference.journal_seq = 127;
+    let cursor = Cursor {
+        topic: "canonical.solana-localnet.scope-budget".into(),
+        partition: 0,
+        offset: i64::MAX,
+    };
+    let baseline = encode_unit(&Unit {
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        snapshot: snapshot.clone(),
+        normalized_facts: None,
+    })
+    .unwrap();
+    let bootstrap = encode_bootstrap(&Bootstrap {
+        snapshot: snapshot.clone(),
+        cursor: cursor.clone(),
+    })
+    .unwrap();
+    let mut revoked = snapshot.clone();
+    revoked.reference.journal_seq += 1;
+    let revoked_unit = encode_unit(&Unit {
+        kind: "ONLINE_SCOPE_REVOKED".into(),
+        snapshot: revoked.clone(),
+        normalized_facts: None,
+    })
+    .unwrap();
+    let revoked_bootstrap = encode_bootstrap(&Bootstrap {
+        snapshot: revoked,
+        cursor: cursor.clone(),
+    })
+    .unwrap();
+    assert!(baseline.len() <= bootstrap.len());
+    assert!(revoked_unit.len() <= bootstrap.len());
+    assert!(bootstrap.len() < revoked_bootstrap.len());
+    assert_eq!(
+        check_baseline_capacity(&snapshot, &cursor.topic, bootstrap.len()).unwrap_err().0,
+        "JOURNAL_UNIT_LIMIT"
+    );
+    check_baseline_capacity(&snapshot, &cursor.topic, revoked_bootstrap.len()).unwrap();
+}
+
 pub fn decode_unit(raw: &[u8]) -> Result<Unit> {
     if raw.len() > 64 << 20 {
         return Err(err("JOURNAL_UNIT_LIMIT"));
@@ -1780,16 +1878,21 @@ pub fn encode_bootstrap(b: &Bootstrap) -> Result<Vec<u8>> {
 }
 
 pub fn bootstrap_to_proto(b: &Bootstrap) -> Result<wire::OwnerBootstrap> {
-    if b.cursor.partition != 0 || b.cursor.topic.is_empty() || b.cursor.offset < 1 {
-        return Err(err("BOOTSTRAP_CURSOR_IDENTITY"));
-    }
+    let cursor = cursor_to_proto(&b.cursor)?;
     Ok(wire::OwnerBootstrap {
         snapshot: Some(wc::snapshot_to_proto(&b.snapshot)?),
-        cursor: Some(wire::JournalCursor {
-            topic: b.cursor.topic.clone(),
-            partition: b.cursor.partition,
-            next_offset: b.cursor.offset,
-        }),
+        cursor: Some(cursor),
+    })
+}
+
+fn cursor_to_proto(cursor: &Cursor) -> Result<wire::JournalCursor> {
+    if cursor.partition != 0 || cursor.topic.is_empty() || cursor.offset < 1 {
+        return Err(err("BOOTSTRAP_CURSOR_IDENTITY"));
+    }
+    Ok(wire::JournalCursor {
+        topic: cursor.topic.clone(),
+        partition: cursor.partition,
+        next_offset: cursor.offset,
     })
 }
 pub fn decode_bootstrap(raw: &[u8]) -> Result<Bootstrap> {

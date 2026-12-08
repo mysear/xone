@@ -710,6 +710,14 @@ Solana 原生 Yellowstone 在历史缺口与最终已提交 Bank 对齐后检查
 
 119 项 Rust 单元测试、41 项常规 Yellowstone 集成测试、两项真实 PostgreSQL/Kafka 用例、生成类型、共享契约和服务边界检查通过。长期 RPC 缺口累积接近 Kafka 载荷上限时的保留与提交预算仍待处理。主网覆盖仍为 13/16。 [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
 
+### 解析阶段集中验收第七十轮（2026-12-09）
+
+Solana Kafka 写者根据当前租约和已验证提交水位预计算候选引用，用实际 protobuf 编码长度检查基线、下一序号的原样撤权及各自的 bootstrap。分配请求在同一 PostgreSQL 更新中核对写者、generation、canonical epoch 和序号四项预期结果。载荷超限或预期失效时，在写入新代际和 RocksDB 待提交记录前返回；Kafka Producer 仍按相同编码规则复核。共享 Kafka 源码与 Router 同步。 [候选发布](chain-parser-rust/crates/solana-ingest/src/session.rs) [编码预算](chain-parser-rust/crates/kafka-transport/src/lib.rs) [控制面分配](chain-parser-rust/crates/control/src/lib.rs)
+
+真实 PostgreSQL/Kafka 的隔离验收使用已由本地 RPC 解析器产生的快照与受控历史缺口输入。在 `4608` 字节上限下，超限候选保持 PostgreSQL generation 和序号均为 `1`，RocksDB 没有待提交记录，Kafka 留存快照一致。随后合规快照提交到 generation 和序号 `2`。控制面拒绝序号或代际预期不一致的分配。两个 Kafka crate 的用例各通过 5 项，覆盖序号 `127→128` 导致撤权 bootstrap 变大的边界。119 项 Solana 单元测试、41 项 Yellowstone 常规集成测试和正常 owner 的真实 PG/Kafka 发布、撤权及重开联验通过。 [发布与控制面实测](integration/artifacts/local/parser-round70/owner-capacity-final/report.json) [正常 owner 联验](integration/artifacts/local/parser-round70/normal-authority/test.log)
+
+既有历史缺口继续逐段披露。需要可分页、可从冷盘恢复的历史缺口账本与归档凭证，才能长期保持快照有界并留存逐段审计能力。主网覆盖仍为 13/16。 [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

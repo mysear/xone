@@ -447,8 +447,9 @@ impl Parser {
             snapshot: snapshot.clone(),
             normalized_facts: None,
         };
-        if xone_kafka_transport::encode_unit(&unit)?.len()
-            > self.config.config.journal.max_payload_bytes
+        if writer.is_none()
+            && xone_kafka_transport::encode_unit(&unit)?.len()
+                > self.config.config.journal.max_payload_bytes
         {
             return Err(err("SCOPE_UNIT_BUDGET"));
         }

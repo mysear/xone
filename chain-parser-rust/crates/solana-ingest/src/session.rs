@@ -5,11 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 use xone_config::{Chain, ConfigSnapshot};
-use xone_control::{Lease, Postgres};
+use xone_control::{BaselineStamp, Lease, Postgres};
 use xone_domain::{err, Gap, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{
-    encode_unit, owner_replay_from_anchor_with_topic_id, owner_replay_tail_with_topic_id, Cursor,
-    KafkaProducer, OwnerTailReplay, Unit,
+    check_baseline_capacity, encode_unit, owner_replay_from_anchor_with_topic_id,
+    owner_replay_tail_with_topic_id, Cursor, KafkaProducer, OwnerTailReplay, Unit,
 };
 pub struct Writer {
     pub lease: Lease,
@@ -403,9 +403,29 @@ impl Writer {
         if snapshot.reference.canonical_epoch > floor.canonical_epoch {
             floor.canonical_epoch = snapshot.reference.canonical_epoch;
         }
+        if snapshot.reference.block.chain_key != self.lease.chain {
+            return Err(err("JOURNAL_CHAIN_MISMATCH"));
+        }
+        let stamp = BaselineStamp::preview(&self.lease, &floor)?;
+        let topic = cfg
+            .config
+            .journal
+            .kafka
+            .topics
+            .get(&self.lease.chain)
+            .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
+        {
+            let mut proposed = snapshot.clone();
+            proposed.reference.writer_epoch = stamp.writer_epoch;
+            proposed.reference.online_generation = stamp.generation;
+            proposed.reference.canonical_epoch = stamp.canonical_epoch;
+            proposed.reference.journal_seq = stamp.journal_seq + 1;
+            proposed.validate(&self.lease.owner_service, self.lease.assignment)?;
+            check_baseline_capacity(&proposed, topic, cfg.config.journal.max_payload_bytes)?;
+        }
         let lease = tokio::time::timeout(
             Duration::from_millis(cfg.config.control.renewal_ms),
-            pg.allocate_baseline(&self.lease, &floor),
+            pg.allocate_baseline_checked(&self.lease, &floor, &stamp),
         )
         .await
         .map_err(|_| err("CONTROL_DEADLINE"))??;

@@ -9,6 +9,7 @@ const GOOD_TOPIC: &str = "test.rust-startup-post-open-b";
 const FINALIZED_TAKEOVER_TOPIC: &str = "test.rust-finalized-rpc-takeover";
 const EMPTY_REPLACEMENT_TOPIC: &str = "test.rust-replacement-cold";
 const OLD_GENERATION_REVOCATION_TOPIC: &str = "test.rust-old-generation-revocation";
+const BASELINE_PAYLOAD_TOPIC: &str = "test.rust-baseline-payload-capacity";
 
 fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&Chain, &str)]) {
     let dsn_path =
@@ -56,6 +57,78 @@ async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
     takeover_tail(parser, FINALIZED_TAKEOVER_TOPIC)
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Kafka with test.rust-baseline-payload-capacity"]
+async fn oversized_baseline_leaves_authority_and_prepared_state_unchanged() {
+    let (chain, rpc_source, rpc) = provider("baseline-payload-capacity", 0, 70).await;
+    let (seed_config, seed_path) = configuration(vec![chain.clone()]);
+    let seed = Parser::new(seed_config).unwrap();
+    seed.start().await.unwrap();
+    let valid = seed.current(&chain.key).unwrap();
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    configure_authority(&mut cfg, "baseline-payload-capacity".into(), &[(&chain, BASELINE_PAYLOAD_TOPIC)]);
+    cfg.config.journal.request_timeout_ms = 30_000;
+    cfg.config.startup.max_baseline_age_ms = 120_000;
+    let cursor = xone_kafka_transport::Cursor { topic: BASELINE_PAYLOAD_TOPIC.into(), partition: 0, offset: i64::MAX };
+    let bootstrap_size = xone_kafka_transport::encode_bootstrap(&xone_kafka_transport::Bootstrap {
+        snapshot: valid.clone(), cursor,
+    }).unwrap().len();
+    let limit = bootstrap_size.max(4 << 10) + 512;
+    let gap_end = 200 + (limit / 8) as u64 * 2;
+    rpc_source.slot.store(101, Ordering::Release);
+    seed.reanchor(&chain, false).await.unwrap();
+    let next_snapshot = seed.current(&chain.key).unwrap();
+    rpc_source.slot.store(gap_end + 1, Ordering::Release);
+    seed.reanchor(&chain, false).await.unwrap();
+    let mut oversized = seed.current(&chain.key).unwrap();
+    oversized.history_gaps = (200..=gap_end).step_by(2).map(|slot| Gap {
+        from: slot, to: slot, reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    }).collect();
+    seed.close().await;
+    drop(seed);
+    rpc.abort();
+    let _ = rpc.await;
+
+    cfg.config.journal.max_payload_bytes = limit;
+    let input = Arc::new(Mutex::new(valid.clone()));
+    let submitted = input.clone();
+    let parser = Parser::with_source(cfg, Some(Arc::new(move |_| Ok(submitted.lock().unwrap().clone())))).unwrap();
+    parser.start().await.unwrap();
+    let actor = parser.chain_actors[&chain.key].lock().await;
+    let first = parser.current(&chain.key).unwrap();
+    let pg = parser.control.get().unwrap();
+    let lease = parser.writers[&chain.key].lock().await.as_ref().unwrap().lease.clone();
+    let before = pg.renew(&lease, 120_000).await.unwrap();
+    assert_eq!(before.journal_seq, first.reference.journal_seq);
+    let committed = takeover_unit(&parser, BASELINE_PAYLOAD_TOPIC).await.unwrap();
+    assert_eq!(committed.snapshot, first);
+
+    *input.lock().unwrap() = oversized;
+    assert_eq!(parser.reanchor_locked(&chain, false).await.unwrap_err().0, "JOURNAL_UNIT_LIMIT");
+    let after = pg.renew(&lease, 120_000).await.unwrap();
+    assert_eq!(after.writer_epoch, before.writer_epoch);
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.canonical_epoch, before.canonical_epoch);
+    assert_eq!(after.journal_seq, before.journal_seq);
+    assert!(parser.stores[&chain.key].lock().unwrap().prepared().unwrap().is_none());
+    assert_eq!(takeover_unit(&parser, BASELINE_PAYLOAD_TOPIC).await.unwrap().snapshot, first);
+
+    *input.lock().unwrap() = next_snapshot;
+    parser.reanchor_locked(&chain, false).await.unwrap();
+    let next = parser.current(&chain.key).unwrap();
+    assert_eq!(next.reference.journal_seq, before.journal_seq + 1);
+    assert_eq!(next.reference.online_generation, before.generation + 1);
+    assert_eq!(takeover_unit(&parser, BASELINE_PAYLOAD_TOPIC).await.unwrap().snapshot, next);
+    println!("{}", json!({"scope":"LOCAL_CONTROLLED_BASELINE_PAYLOAD_CAPACITY", "max_bytes":limit,
+        "unchanged_seq":after.journal_seq,"unchanged_generation":after.generation,
+        "next_seq":next.reference.journal_seq,"next_generation":next.reference.online_generation}));
+    drop(actor);
+    parser.close().await;
+    drop(parser);
+    std::fs::remove_dir_all(seed_path).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

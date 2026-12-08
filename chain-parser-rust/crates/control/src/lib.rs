@@ -21,6 +21,39 @@ pub struct Lease {
     pub canonical_epoch: u64,
     pub journal_seq: u64,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaselineStamp {
+    pub writer_epoch: u64,
+    pub generation: u64,
+    pub canonical_epoch: u64,
+    /// The projected predecessor. The baseline itself is the next sequence.
+    pub journal_seq: u64,
+}
+
+impl BaselineStamp {
+    pub fn preview(lease: &Lease, floor: &SnapshotRef) -> Result<Self> {
+        let advance = |value: u64, steps: u64| {
+            let value = value
+                .checked_add(steps)
+                .ok_or_else(|| err("CONTROL_VERSION_RANGE"))?;
+            i(value)?;
+            Ok::<_, xone_domain::Error>(value)
+        };
+        let stamp = Self {
+            writer_epoch: lease.writer_epoch.max(advance(floor.writer_epoch, 1)?),
+            generation: advance(lease.generation.max(floor.online_generation), 1)?,
+            canonical_epoch: lease.canonical_epoch.max(floor.canonical_epoch),
+            journal_seq: lease.journal_seq.max(floor.journal_seq),
+        };
+        i(stamp.writer_epoch)?;
+        i(stamp.canonical_epoch)?;
+        // Both the baseline and its possible revocation must be projectable.
+        advance(stamp.journal_seq, 2)?;
+        Ok(stamp)
+    }
+}
+
 #[derive(Clone)]
 pub struct Postgres {
     connection: Arc<PostgresConnection>,
@@ -308,6 +341,30 @@ impl Postgres {
     }
 
     pub async fn allocate_baseline(&self, l: &Lease, f: &SnapshotRef) -> Result<Lease> {
+        self.allocate_baseline_inner(l, f, None).await
+    }
+
+    /// Mutate the lease only if the resulting stamp is exactly the one sized
+    /// by the caller. The comparison runs under the same locks as allocation.
+    pub async fn allocate_baseline_checked(
+        &self,
+        l: &Lease,
+        f: &SnapshotRef,
+        expected: &BaselineStamp,
+    ) -> Result<Lease> {
+        self.allocate_baseline_inner(l, f, Some(expected)).await
+    }
+
+    async fn allocate_baseline_inner(
+        &self,
+        l: &Lease,
+        f: &SnapshotRef,
+        expected: Option<&BaselineStamp>,
+    ) -> Result<Lease> {
+        let expected_writer = expected.map(|stamp| i(stamp.writer_epoch)).transpose()?;
+        let expected_generation = expected.map(|stamp| i(stamp.generation)).transpose()?;
+        let expected_canonical = expected.map(|stamp| i(stamp.canonical_epoch)).transpose()?;
+        let expected_sequence = expected.map(|stamp| i(stamp.journal_seq)).transpose()?;
         let row = self.client().await?.query_opt(
             "WITH owned AS (
                 SELECT chain_key FROM xone.chain_registry
@@ -321,6 +378,11 @@ impl Postgres {
                 FROM owned
                 WHERE l.chain_key=owned.chain_key AND l.holder=$2
                   AND l.writer_epoch=$3 AND l.expires_at>clock_timestamp()
+                  AND ($10::bigint IS NULL OR (
+                       GREATEST(l.writer_epoch,$4::bigint+1)=$10
+                       AND GREATEST(l.online_generation,$5::bigint)+1=$11::bigint
+                       AND GREATEST(l.canonical_epoch,$6::bigint)=$12::bigint
+                       AND GREATEST(l.journal_seq,$7::bigint)=$13::bigint))
                 RETURNING l.*
              ), audit AS (
                 INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch)
@@ -329,7 +391,8 @@ impl Postgres {
              SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,
                     online_generation,canonical_epoch,journal_seq FROM changed",
             &[&l.chain, &l.holder, &i(l.writer_epoch)?, &i(f.writer_epoch)?, &i(f.online_generation)?,
-              &i(f.canonical_epoch)?, &i(f.journal_seq)?, &l.owner_service, &i(l.assignment)?],
+              &i(f.canonical_epoch)?, &i(f.journal_seq)?, &l.owner_service, &i(l.assignment)?,
+              &expected_writer, &expected_generation, &expected_canonical, &expected_sequence],
         ).await.map_err(|_| err("CONTROL_LEASE_QUERY"))?;
         lease(row, &l.chain, &l.owner_service, l.assignment, &l.holder)
     }
@@ -553,6 +616,53 @@ mod tests {
         pg.committed(&lease, &reference).await.unwrap();
         pg.check_committed_reference(&lease, &reference).await.unwrap();
         (lease, reference)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn baseline_allocation_commits_only_the_exact_preflight_stamp() {
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new("."))
+            .await
+            .unwrap();
+        let chain = format!("solana:control-baseline-stamp-{}", std::process::id());
+        let (lease, mut floor) = commit_fixture(&pg, &chain).await;
+        assert!(lease.journal_seq < floor.journal_seq);
+        floor.writer_epoch = 0;
+        floor.canonical_epoch += 1;
+        let expected = BaselineStamp::preview(&lease, &floor).unwrap();
+        assert_eq!(expected.journal_seq, floor.journal_seq);
+        assert_eq!(expected.writer_epoch, lease.writer_epoch);
+        assert_eq!(expected.canonical_epoch, floor.canonical_epoch);
+
+        let mut wrong = expected;
+        wrong.journal_seq += 1;
+        assert_eq!(
+            pg.allocate_baseline_checked(&lease, &floor, &wrong)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_NOT_OWNED"
+        );
+        let actual = pg
+            .allocate_baseline_checked(&lease, &floor, &expected)
+            .await
+            .unwrap();
+        assert_eq!(actual.writer_epoch, expected.writer_epoch);
+        assert_eq!(actual.generation, expected.generation);
+        assert_eq!(actual.canonical_epoch, expected.canonical_epoch);
+        assert_eq!(actual.journal_seq, expected.journal_seq);
+        // The holder and writer are still current, but the generation changed.
+        assert_eq!(
+            pg.allocate_baseline_checked(&lease, &floor, &expected)
+                .await
+                .unwrap_err()
+                .0,
+            "LEASE_NOT_OWNED"
+        );
+        let current = pg.renew(&actual, 120_000).await.unwrap();
+        assert_eq!(current.generation, expected.generation);
+        assert_eq!(current.journal_seq, expected.journal_seq);
+        pg.release(&current).await.unwrap();
     }
 
     #[tokio::test]
