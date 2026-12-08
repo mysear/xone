@@ -105,7 +105,7 @@ def request_deadline(deadline):
 
 
 class Sampler:
-    def __init__(self, policy, parser_url, witness_url, token):
+    def __init__(self, policy, parser_url, witness_url, token, *, started=None):
         self.policy = policy
         self.parser_url = parser_url.rstrip('/')
         self.witness_url = witness_url
@@ -113,7 +113,7 @@ class Sampler:
         self.solana = policy['chain_key'].startswith('solana:')
         self.chain_route = '/internal/chains/' + parse.quote(policy['chain_key'], safe=':')
         self.opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
-        self.started = time.monotonic()
+        self.started = time.monotonic() if started is None else started
         self.remaining_bytes = MAX_CAPTURE_BODY_BYTES
 
     def offset(self):
@@ -208,18 +208,21 @@ class Sampler:
                     head_recheck=head_recheck)
 
 
-def collect(args, policy):
-    parser_host, parser_port, _ = endpoint(args.parser_url, policy['parser_url_sha256'], parser=True)
-    witness_host, witness_port, witness_local = endpoint(args.witness_url, policy['witness_url_sha256'])
+def configured_sampler(policy, parser_url, witness_url, token_file, *, started=None):
+    parser_host, parser_port, _ = endpoint(parser_url, policy['parser_url_sha256'], parser=True)
+    witness_host, witness_port, witness_local = endpoint(witness_url, policy['witness_url_sha256'])
     require((parser_host, parser_port) != (witness_host, witness_port), 'Parser and witness must use separate endpoints')
     if policy['scope'] == 'FIELD':
         owner_hosts = [parser_host, *(normalized_host(host)[0] for host in policy['source_operators']['owner_hosts'])]
         require(not witness_local and known_rpc_operator(witness_host) not in map(known_rpc_operator, owner_hosts),
                 'field witness must use an HTTPS host separate from the approved owner sources')
-    token = read_token(args.parser_token_file)
+    return Sampler(policy, parser_url, witness_url, read_token(token_file), started=started)
+
+
+def collect(args, policy):
+    sampler = configured_sampler(policy, args.parser_url, args.witness_url, args.parser_token_file)
     output = args.output
     output.mkdir(mode=0o700)
-    sampler = Sampler(policy, args.parser_url, args.witness_url, token)
     capture = dict(version=1, policy_sha256=args.policy_sha256, opening=sampler.identity(), samples=[])
     for index in range(policy['sample_count']):
         if index:

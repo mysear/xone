@@ -15,7 +15,8 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from r02_public_factory_process import (
-    CASES, archived_factory_sources, check_probe_audit, factory_source_hosts, prefetch_receipts,
+    CASES, SLIPSTREAM_SUCCESSOR_ARCHIVE, SLIPSTREAM_SWAP, archived_factory_sources, check_probe_audit,
+    factory_receipt_logs, factory_source_hosts, load_slipstream_successors, prefetch_evm_block, prefetch_receipts,
     probe_archive_digests, proxy, rpc_request_key, slipstream_reference, refresh_provider_at_head, verify_probe_archive,
 )
 from public_evm_window import fact_decoder_base
@@ -210,6 +211,124 @@ class CapturedRPCProxyTests(unittest.TestCase):
             self.assertEqual(send(requests), expected)
             self.assertEqual(send(requests[1:]), expected[1:])
             self.assertEqual(send(requests[0]), expected[0])
+            upstream.assert_not_called()
+
+
+class SealedSlipstreamSuccessorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.case = CASES['slipstream-swaps-follow']
+        cls.sealed = load_slipstream_successors(cls.case)
+
+    def test_release_package_keeps_only_exact_hash_requests_per_original_source(self):
+        self.assertEqual(tuple(self.sealed), self.case.sources)
+        for source, blocks in self.sealed.items():
+            self.assertEqual(tuple(blocks), tuple(range(48157127, 48157131)))
+            for block_hash, (height, records), count in zip(self.case.quote_successors, blocks.items(),
+                                                           (156, 141, 122, 156), strict=True):
+                with self.subTest(source=source, height=height):
+                    receipt_key = rpc_request_key('eth_getBlockReceipts', [block_hash])
+                    block_key = rpc_request_key('eth_getBlockByHash', [block_hash, True])
+                    self.assertEqual(records.keys(), {block_key, receipt_key})
+                    self.assertEqual(len(records[receipt_key]), count)
+                    self.assertEqual(records[block_key]['hash'], block_hash)
+        with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_SUCCESSOR_ARCHIVE_SCOPE'):
+            load_slipstream_successors(replace(self.case, sources=tuple(reversed(self.case.sources))))
+
+    def test_reject_modified_package_before_reading_its_members(self):
+        with TemporaryDirectory() as directory:
+            candidate = Path(directory) / 'modified.tar.gz'
+            candidate.write_bytes(SLIPSTREAM_SUCCESSOR_ARCHIVE.read_bytes() + b'\n')
+            with (patch('r02_public_factory_process.SLIPSTREAM_SUCCESSOR_ARCHIVE', candidate),
+                  self.assertRaisesRegex(ValueError, 'SLIPSTREAM_SUCCESSOR_ARCHIVE_DIGEST')):
+                load_slipstream_successors(self.case)
+
+    def test_prefetch_reuses_eight_bulk_results_but_pins_live_height_and_keeps_missing_requests_live(self):
+        def number_batch(source, calls):
+            if calls[0][0] == 'eth_chainId':
+                return ['0x2105', {'hash': self.case.genesis}]
+            label = int(calls[0][1][0], 16)
+            self.assertEqual(calls, [('eth_getBlockByNumber', [hex(label), mode]) for mode in (False, True)])
+            if label in self.sealed[source]:
+                block_hash = self.case.quote_successors[label-self.case.creation_height-1]
+                body = self.sealed[source][label][rpc_request_key('eth_getBlockByHash', [block_hash, True])]
+            else:
+                block_hash = self.case.creation_hash if label == self.case.creation_height else self.case.probe_hash
+                body = {'number': hex(label), 'hash': block_hash, 'transactions': []}
+            return [dict(body, transactions=[tx['hash'] for tx in body['transactions']]), dict(body, live_number=True)]
+
+        raw_case = replace(self.case, quote_height=self.case.creation_height + len(self.case.quote_successors))
+        with (patch('r02_public_factory_process.capture_rpc_batch', side_effect=number_batch),
+              patch('r02_public_factory_process.capture_rpc_reply',
+                    return_value={'jsonrpc': '2.0', 'id': 0, 'result': []}) as upstream):
+            recorded = prefetch_receipts(raw_case, sealed=self.sealed)
+        self.assertEqual(sorted((call.args[0], call.args[1]['params'][0]) for call in upstream.call_args_list),
+                         sorted((source, block_hash) for source in self.case.sources
+                                for block_hash in (self.case.probe_hash, self.case.creation_hash)))
+        height = raw_case.quote_height
+        block_hash = self.case.quote_successors[-1]
+        number_key = rpc_request_key('eth_getBlockByNumber', [hex(height), True])
+        body_key = rpc_request_key('eth_getBlockByHash', [block_hash, True])
+        for source, records in recorded.items():
+            self.assertTrue(records[number_key]['live_number'])
+            self.assertNotIn('live_number', records[body_key])
+            self.assertFalse(any(json.loads(key)[0] == 'eth_getTransactionReceipt' for key in records))
+            body = records[body_key]
+            block = dict(chain_key=self.case.chain, number_or_slot=height, hash=block_hash,
+                         parent_hash=body['parentHash'], timestamp_ms=int(body['timestamp'], 16) * 1000)
+            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_SUCCESSOR_RECEIPT_SOURCE_UNBOUND'):
+                factory_receipt_logs(records, block, {self.case.new_pool: (SLIPSTREAM_SWAP,)})
+            logs = factory_receipt_logs(records, block, {self.case.new_pool: (SLIPSTREAM_SWAP,)}, sealed_successors=True)
+            [log] = logs
+            self.assertEqual(int(log['logIndex'], 16), 297)
+
+    def test_prefetch_rejects_live_header_disagreement_before_reusing_receipts(self):
+        source = self.case.sources[0]
+        height = self.case.creation_height + 1
+        block_hash = self.case.quote_successors[0]
+        sealed = self.sealed[source][height]
+        body = sealed[rpc_request_key('eth_getBlockByHash', [block_hash, True])]
+        changed = dict(body, receiptsRoot='0x' + '0' * 64)
+        header = dict(changed, transactions=[tx['hash'] for tx in body['transactions']])
+        with (patch('r02_public_factory_process.capture_rpc_batch', return_value=[header, changed]),
+              patch('r02_public_factory_process.capture_rpc_reply') as upstream,
+              self.assertRaisesRegex(ValueError, 'SLIPSTREAM_SUCCESSOR_PREFETCH_HEADER')):
+            prefetch_evm_block(source, height, True, sealed=sealed)
+        upstream.assert_not_called()
+
+    def test_unsealed_state_query_uses_original_upstream_live_and_no_upstream_offline(self):
+        source = self.case.sources[0]
+        height = self.case.creation_height + 1
+        block_hash = self.case.quote_successors[0]
+        sealed = self.sealed[source][height].copy()
+        proof = dict(jsonrpc='2.0', id=1, method='eth_getProof',
+                     params=['0x4200000000000000000000000000000000000016', [], {'blockHash': block_hash, 'requireCanonical': True}])
+        bulk = dict(jsonrpc='2.0', id=7, method='eth_getBlockReceipts', params=[block_hash])
+        rpc_error = dict(jsonrpc='2.0', id=1, error={'code': -32603, 'message': 'historical state unavailable'})
+
+        def send(url, body):
+            req = Request(url, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+            with urlopen(req, timeout=3) as reply:
+                return json.load(reply)
+
+        reply = CompletedProcess([], 0, stdout=json.dumps(rpc_error).encode() + b'200')
+        with (ExitStack() as stack, redirect_stderr(StringIO()),
+              patch('r02_public_factory_process.subprocess.run', return_value=reply) as upstream):
+            address = proxy(stack, source, lambda: height, sealed, retain_all=True)
+            self.assertEqual(len(send(address, bulk)['result']), 156)
+            upstream.assert_not_called()
+            self.assertEqual(send(address, proof), rpc_error)
+            self.assertEqual(upstream.call_args.args[0][-1], source)
+            self.assertEqual(json.loads(upstream.call_args.kwargs['input']), proof)
+        miss = Event()
+        with (ExitStack() as stack, redirect_stderr(StringIO()),
+              patch('r02_public_factory_process.subprocess.run') as upstream):
+            address = proxy(stack, source, lambda: height, sealed, offline=True, offline_miss=miss)
+            self.assertEqual(send(address, proof), rpc_error)
+            with self.assertRaises(HTTPError) as failed:
+                send(address, dict(proof, params=proof['params'][:-1] + ['0x1']))
+            self.assertEqual(failed.exception.code, 502)
+            self.assertTrue(miss.is_set())
             upstream.assert_not_called()
 
 

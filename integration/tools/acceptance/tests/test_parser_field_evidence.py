@@ -244,7 +244,7 @@ class ParserFieldTransportTests(unittest.TestCase):
         policy['witness_url_sha256'] = sha256(witness_url.encode()).hexdigest()
         validate_policy(policy)
         with self.assertRaisesRegex(ValueError, 'separate from the approved owner sources'):
-            collect(SimpleNamespace(parser_url=parser_url, witness_url=witness_url), policy)
+            collect(SimpleNamespace(parser_url=parser_url, parser_token_file=None, witness_url=witness_url), policy)
 
     def test_redirect_stops_at_origin_and_slow_response_has_a_deadline(self):
         class Handler(BaseHTTPRequestHandler):

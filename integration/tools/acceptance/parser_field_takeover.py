@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Observe a Parser serving handoff on one clock and reverify the original responses offline."""
+
+import argparse
+import json
+from pathlib import Path
+import secrets
+import sys
+import time
+
+from parser_build_manifest import file_identity, unique_object
+from parser_field_evidence import (CaptureReader, bracket, digest, fields, matches, owner_status, report_capture,
+                                   require, sample_report, uint, validate_policy)
+from parser_field_sampler import (MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, atomic_json, configured_sampler, endpoint,
+                                  pinned_json)
+
+
+ROLES = ('old', 'new')
+RETURN_ROUTES = ('live', 'status', 'baseline', 'bootstrap')
+RECEIPT_FIELDS = {'version', 'event_id', 'nonce', 'fault_evidence_sha256'}
+MAX_RECEIPT_BYTES = 4096
+
+
+def read_policies(args):
+    policy = pinned_json(args.policy, args.policy_sha256, MAX_POLICY_BYTES)
+    require(fields(policy, {'version', 'scope', 'event_id', 'old_policy_sha256', 'new_policy_sha256', 'max_takeover_ms'})
+            and uint(policy['version'], 1, 1) and policy['scope'] in ('LOCAL_CONTROLLED', 'FIELD')
+            and matches(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', policy['event_id'])
+            and uint(policy['max_takeover_ms'], 1, 3_600_000), 'TAKEOVER_POLICY')
+    sides = {role: validate_policy(pinned_json(getattr(args, role + '_policy'), policy[role + '_policy_sha256'],
+                                             MAX_POLICY_BYTES)) for role in ROLES}
+    old, new = (sides[role] for role in ROLES)
+    require(old['scope'] == new['scope'] == policy['scope'] and old['parser_url_sha256'] != new['parser_url_sha256']
+            and all(old[key] == new[key] for key in ('chain_key', 'genesis_hash', 'confirmation_tag', 'witness_url_sha256',
+                                                     'assignment_version', 'scope_hash', 'adapter_set_hash',
+                                                     'interval_ms', 'sample_count'))
+            and old['sample_count'] >= 3, 'TAKEOVER_SIDE_POLICIES')
+    require(old['sample_count'] * (old['max_sample_ms'] + new['max_sample_ms'] + old['interval_ms']) <= 3_600_000,
+            'TAKEOVER_WINDOW_LIMIT')
+    if policy['scope'] == 'FIELD':
+        require(old['source_operators']['witness'] == new['source_operators']['witness'], 'TAKEOVER_WITNESS_OPERATOR')
+    return policy, sides
+
+
+def valid_receipt(receipt, event_id, nonce):
+    return (fields(receipt, RECEIPT_FIELDS) and uint(receipt['version'], 1, 1) and receipt['event_id'] == event_id
+            and receipt['nonce'] == nonce and digest(receipt['fault_evidence_sha256']))
+
+
+def read_receipt(path, event_id, nonce):
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open('rb') as stream:
+            raw = stream.read(MAX_RECEIPT_BYTES + 1)
+        if len(raw) <= MAX_RECEIPT_BYTES:
+            receipt = json.loads(raw, object_pairs_hook=unique_object)
+            if valid_receipt(receipt, event_id, nonce):
+                return receipt
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def return_paths(chain_route):
+    return ('/health/live', chain_route + '/status', chain_route + '/baseline', chain_route + '/bootstrap')
+
+
+def observe_old_return(sampler):
+    deadline = time.monotonic() + sampler.policy['max_sample_ms'] / 1000
+    return {key: sampler.owner_read(path, deadline)[0] for key, path in zip(RETURN_ROUTES, return_paths(sampler.chain_route))}
+
+
+def elapsed(group):
+    wires = [wire for wire in group.values() if wire is not None]
+    return min(wire['started_ms'] for wire in wires), max(wire['finished_ms'] for wire in wires)
+
+
+def verify_old_return(evidence, policy):
+    require(fields(evidence, set(RETURN_ROUTES)), 'TAKEOVER_OLD_RETURN_FIELDS')
+    reader = CaptureReader(policy['clock_uncertainty_ms'])
+    chain_route = '/internal/chains/' + policy['chain_key']
+    bodies = {key: reader.read(evidence[key], {'path': path})
+              for key, path in zip(RETURN_ROUTES, return_paths(chain_route))}
+    solana = policy['chain_key'].startswith('solana:')
+    live = (evidence['live']['status'] == 200 and isinstance(bodies['live'], dict) and bodies['live'].get('live') is True)
+    ready, _ = owner_status(evidence['status'], bodies['status'], solana)
+    ref = bodies['baseline'].get('reference') if isinstance(bodies['baseline'], dict) else None
+    served_snapshot = (evidence['baseline']['status'] == 200 and isinstance(ref, dict)
+                       and ref.get('owner_assignment_version') == policy['assignment_version']
+                       and ref.get('scope_hash') == policy['scope_hash'])
+    declined = True
+    for key, error in (('baseline', 'CHAIN_NOT_READY'), ('bootstrap', 'BOOTSTRAP_NOT_READY')):
+        body = bodies[key]
+        declined = (declined and evidence[key]['status'] == 503 and isinstance(body, dict)
+                    and (matches(r'[A-Z][A-Z0-9_]{0,127}', body.get('error')) if solana else body.get('error') == error))
+    window = elapsed(evidence)
+    return {'started_ms': window[0], 'finished_ms': window[1], 'live': live, 'ready': ready,
+            'served_current': ready is True or served_snapshot,
+            'read_rejection': live and ready is False and declined and window[1] - window[0] <= policy['max_sample_ms']}
+
+
+def ordered_rounds(capture, old_return):
+    old, new = (capture[role] for role in ROLES)
+    groups = [old['opening'], new['opening']]
+    for index, (left, right) in enumerate(zip(old['samples'], new['samples'], strict=True)):
+        groups.append(left)
+        if index == len(old['samples']) - 1:
+            groups.append(capture['old_return'])
+        groups.append(right)
+    groups.extend((old['closing'], new['closing']))
+    ranges = [elapsed(group) for group in groups]
+    require(all(previous[1] <= following[0] for previous, following in zip(ranges, ranges[1:])),
+            'TAKEOVER_SHARED_CLOCK_ORDER')
+    return elapsed(new['samples'][0])[1], old_return['started_ms']
+
+
+def transition(report, old, new, event, old_return, budget):
+    before = old['samples'][0]
+    if old['binding_errors'] or new['binding_errors'] or old['confirmation_policy'] != new['confirmation_policy']:
+        return 'INCONCLUSIVE', 'INSTANCE_OR_CONFIRMATION_IDENTITY_UNBOUND'
+    if old['counts']['FALSE_READY'] or new['counts']['FALSE_READY']:
+        return 'FAIL', 'FALSE_READY_OBSERVED'
+    if before['result'] != 'QUALIFIED' or new['samples'][0]['result'] != 'NOT_READY':
+        return 'INCONCLUSIVE', 'PRE_FAULT_ROLES_UNPROVEN'
+    report['old_fence'] = before['owner_fence']
+    acknowledged = event['acknowledged_ms']
+    if acknowledged is None:
+        return 'INCONCLUSIVE', 'FAULT_RECEIPT_MISSING'
+    first = next((index for index, row in enumerate(new['samples'])
+                  if index and row['started_ms'] >= acknowledged and row['result'] == 'QUALIFIED'), None)
+    if first is None:
+        return 'INCONCLUSIVE', 'NEW_OWNER_NOT_WITNESSED'
+    candidate = new['samples'][first]
+    fence = candidate['owner_fence']
+    report['new_fence'] = fence
+    prior_fences = [row[key] for row in old['samples'][:first + 1] for key in ('owner_fence', 'owner_fence_after')
+                    if row.get(key) is not None]
+    if any(fence['writer_epoch'] <= prior['writer_epoch'] or fence['journal_seq'] <= prior['journal_seq']
+           for prior in prior_fences):
+        return 'FAIL', 'NEW_OWNER_FENCE_NOT_ADVANCED'
+    if (any(fence['canonical_epoch'] != prior['canonical_epoch'] for prior in prior_fences)
+            or candidate['owner_number_or_slot'] < before['owner_number_or_slot']
+            or candidate['owner_number_or_slot'] == before['owner_number_or_slot']
+            and candidate['owner_block_hash'] != before['owner_block_hash']):
+        return 'INCONCLUSIVE', 'CANONICAL_CONTINUITY_UNPROVEN'
+    finished = candidate['started_ms'] + candidate['sample_elapsed_ms']
+    # Millisecond offsets are truncated; round the resulting upper bound outward.
+    report['first_qualified_upper_ms'] = finished - event['armed_ms'] + 1
+    if any(row['ready'] is True for row in old['samples'][first + 1:]):
+        return 'FAIL', 'OLD_OWNER_STILL_READY'
+    if first == len(new['samples']) - 1 or old_return['started_ms'] < finished:
+        return 'INCONCLUSIVE', 'OLD_RETURN_PRECEDES_VERIFIED_TAKEOVER'
+    if old_return['served_current']:
+        return 'FAIL', 'OLD_OWNER_STILL_SERVING'
+    if not old_return['read_rejection']:
+        return 'INCONCLUSIVE', 'OLD_READ_REJECTION_UNPROVEN'
+    report['old_read_rejection_verified'] = True
+    if any(row['result'] != 'QUALIFIED' or row['owner_fence']['writer_epoch'] != fence['writer_epoch']
+           or row['owner_fence']['canonical_epoch'] != fence['canonical_epoch'] for row in new['samples'][first:]):
+        return 'INCONCLUSIVE', 'NEW_OWNER_SERVING_NOT_STABLE'
+    final = new['samples'][-1]
+    final_end = final['started_ms'] + final['sample_elapsed_ms']
+    report['serving_handoff_upper_ms'] = max(old_return['finished_ms'], final_end) - event['armed_ms'] + 1
+    if report['serving_handoff_upper_ms'] > budget:
+        return 'INCONCLUSIVE', 'SAMPLING_UPPER_BOUND_EXCEEDS_BUDGET'
+    return 'PASS', None
+
+
+def report_takeover(policy, sides, capture, policy_sha256):
+    require(fields(capture, {'version', 'policy_sha256', 'old', 'new', 'event', 'old_return'})
+            and uint(capture['version'], 1, 1) and capture['policy_sha256'] == policy_sha256, 'TAKEOVER_CAPTURE')
+    reports = {role: report_capture(sides[role], capture[role], policy[role + '_policy_sha256']) for role in ROLES}
+    old_return = verify_old_return(capture['old_return'], sides['old'])
+    baseline_end, observed_end = ordered_rounds(capture, old_return)
+    event = capture['event']
+    require(fields(event, {'armed_ms', 'nonce', 'acknowledged_ms', 'receipt'}), 'TAKEOVER_EVENT_FIELDS')
+    armed, acknowledged, receipt = event['armed_ms'], event['acknowledged_ms'], event['receipt']
+    if armed is None:
+        require(event['nonce'] is None and acknowledged is None and receipt is None, 'TAKEOVER_UNARMED_EVENT')
+    else:
+        require(uint(armed, baseline_end, observed_end) and matches(r'[0-9a-f]{32}', event['nonce']), 'TAKEOVER_ARMED_EVENT')
+        require(acknowledged is None and receipt is None or uint(acknowledged, armed, observed_end)
+                and valid_receipt(receipt, policy['event_id'], event['nonce']), 'TAKEOVER_FAULT_RECEIPT')
+    report = dict(version=1, scope=policy['scope'], policy_sha256=policy_sha256, event_id=policy['event_id'],
+                  chain_key=sides['old']['chain_key'], fault_evidence_sha256=receipt['fault_evidence_sha256'] if receipt else None,
+                  fault_armed_ms=armed, fault_acknowledged_ms=acknowledged, max_takeover_ms=policy['max_takeover_ms'],
+                  old_fence=None, new_fence=None, first_qualified_upper_ms=None, serving_handoff_upper_ms=None,
+                  old_read_rejection_verified=False,
+                  old_unreachable_samples=sum(sample['status']['status'] is None for sample in capture['old']['samples']),
+                  old_return=old_return, fault_execution_verified=False, field_release_verified=False, writer_journal_verified=False,
+                  physical_fault_domains_verified=False, observations=reports)
+    report['verdict'], report['reason'] = transition(report, reports['old'], reports['new'], event, old_return,
+                                                     policy['max_takeover_ms'])
+    report['serving_observation_verdict'] = report['verdict']
+    if policy['scope'] == 'FIELD' and report['verdict'] == 'PASS':
+        report['verdict'], report['reason'] = 'INCONCLUSIVE', 'FAULT_EXECUTION_ATTESTATION_REQUIRED'
+    return report
+
+
+def initial_observation(sampler, capture):
+    reader = CaptureReader(sampler.policy['clock_uncertainty_ms'])
+    _, errors = bracket(reader, capture['opening'], sampler.policy, sampler.solana, sampler.chain_route)
+    row = sample_report(reader, capture['samples'][0], sampler.policy, sampler.chain_route, sampler.solana)
+    return row['result'] if not errors else 'INCONCLUSIVE'
+
+
+def collect(args, policy, sides):
+    started = time.monotonic()
+    samplers = {role: configured_sampler(sides[role], getattr(args, role + '_parser_url'), args.witness_url,
+                                         getattr(args, role + '_token_file'), started=started) for role in ROLES}
+    require(len({endpoint(getattr(args, role + '_parser_url'), sides[role]['parser_url_sha256'], parser=True)[:2]
+                 for role in ROLES}) == 2, 'TAKEOVER_DISTINCT_PARSER_ENDPOINTS')
+    args.output.mkdir(mode=0o700)
+    capture = dict(version=1, policy_sha256=args.policy_sha256,
+                   event=dict(armed_ms=None, nonce=None, acknowledged_ms=None, receipt=None))
+    for role in ROLES:
+        capture[role] = dict(version=1, policy_sha256=policy[role + '_policy_sha256'],
+                             opening=samplers[role].identity(), samples=[])
+    for role in ROLES:
+        capture[role]['samples'].append(samplers[role].sample())
+    event = capture['event']
+    if tuple(initial_observation(samplers[role], capture[role]) for role in ROLES) == ('QUALIFIED', 'NOT_READY'):
+        event.update(armed_ms=samplers['old'].offset(), nonce=secrets.token_hex(16))
+        atomic_json(args.output / 'armed.json', dict(version=1, event_id=policy['event_id'], nonce=event['nonce']))
+    count = sides['old']['sample_count']
+    for index in range(1, count):
+        time.sleep(sides['old']['interval_ms'] / 1000)
+        if event['armed_ms'] is not None and event['receipt'] is None:
+            receipt = read_receipt(args.output / 'fault-ack.json', policy['event_id'], event['nonce'])
+            if receipt is not None:
+                event.update(acknowledged_ms=samplers['old'].offset(), receipt=receipt)
+        capture['old']['samples'].append(samplers['old'].sample())
+        if index == count - 1:
+            capture['old_return'] = observe_old_return(samplers['old'])
+        capture['new']['samples'].append(samplers['new'].sample())
+    for role in ROLES:
+        capture[role]['closing'] = samplers[role].identity()
+    capture_path = args.output / 'capture.json'
+    atomic_json(capture_path, capture)
+    report = report_takeover(policy, sides, capture, args.policy_sha256)
+    report['capture_sha256'] = file_identity(capture_path)['sha256']
+    atomic_json(args.output / 'report.json', report)
+    return report
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest='mode', required=True)
+    capture = commands.add_parser('collect')
+    for role in ROLES:
+        capture.add_argument('--' + role + '-parser-url', required=True)
+        capture.add_argument('--' + role + '-token-file', type=Path)
+    capture.add_argument('--witness-url', required=True)
+    capture.add_argument('--output', required=True, type=Path)
+    replay = commands.add_parser('replay')
+    replay.add_argument('--capture', required=True, type=Path)
+    replay.add_argument('--capture-sha256', required=True)
+    for command in (capture, replay):
+        command.add_argument('--policy', required=True, type=Path)
+        command.add_argument('--policy-sha256', required=True)
+        for role in ROLES:
+            command.add_argument('--' + role + '-policy', required=True, type=Path)
+    args = cli.parse_args()
+    try:
+        policy, sides = read_policies(args)
+        if args.mode == 'collect':
+            report = collect(args, policy, sides)
+        else:
+            recorded = pinned_json(args.capture, args.capture_sha256, 2 * MAX_CAPTURE_BYTES)
+            report = report_takeover(policy, sides, recorded, args.policy_sha256)
+            report['capture_sha256'] = args.capture_sha256
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f'Parser takeover evidence rejected ({type(exc).__name__}).', file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report['verdict'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

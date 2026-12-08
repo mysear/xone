@@ -308,6 +308,28 @@ python3.11 -B integration/tools/acceptance/parser_field_sampler.py replay \
 
 EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settlement 的原生终局证据，以及现场接管、独立物理故障域和同一发布来源，分别按阶段门槛验收。
 
+### 解析接管状态复验
+
+在同一采样进程中固定旧、新 Parser 的直连端点和各自的采样政策，使用共同的独立 RPC。两份政策的链、确认层级、assignment、池范围、适配器和采样计划应一致。接管政策包含 `version: 1`、`scope`、`event_id`、两份政策的 `old_policy_sha256` 和 `new_policy_sha256`，以及 `max_takeover_ms`。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_takeover.py collect \
+  --policy /path/to/takeover-policy.json --policy-sha256 "$approved_takeover_policy_sha256" \
+  --old-policy /path/to/old-policy.json --new-policy /path/to/new-policy.json \
+  --old-parser-url "$old_parser_instance_url" --old-token-file /path/to/old-token \
+  --new-parser-url "$new_parser_instance_url" --new-token-file /path/to/new-token \
+  --witness-url "$independent_rpc_url" --output /path/to/new-takeover-capture
+
+python3.11 -B integration/tools/acceptance/parser_field_takeover.py replay \
+  --policy /path/to/takeover-policy.json --policy-sha256 "$approved_takeover_policy_sha256" \
+  --old-policy /path/to/old-policy.json --new-policy /path/to/new-policy.json \
+  --capture /path/to/new-takeover-capture/capture.json --capture-sha256 "$approved_capture_sha256"
+```
+
+旧实例合格且备用实例未就绪后，采样器原子写入 `armed.json`。已批准的演练操作等待该文件后执行故障，并在该目录原子写入 `fault-ack.json`，保留 `version`、`event_id` 和本次 `nonce`，加入原始执行凭据的 `fault_evidence_sha256`。恢复旧实例后，采样核对其可达且拒绝状态、基线及 Bootstrap，再核对新实例合格。超时单列为不可达。首次合格和完整读接管分别报告从 `armed` 时刻起算的保守上界。
+
+现场验收须从可信渠道核对故障与恢复凭据、实例与发布来源、PostgreSQL holder、Kafka 已提交日志及独立物理故障域。`FIELD` 报告保留 `serving_observation_verdict`，外部执行凭据待核对时整体结论为 `INCONCLUSIVE`。
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)
@@ -320,6 +342,8 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 ```
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
+
+`slipstream-swaps-follow --slipstream-state-proof --parser-only` 复用两条原始来源在 `48157127–48157130` 的整块回执，按来源、原请求和区块哈希匹配。按高度读取的区块仍核对封存区块的父哈希、有序交易和承诺根。新采集记录封存包摘要，离线从同一封存包重验复用响应。历史状态证明由原归档入口获取并验证。 [后继块封存包](test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
 
 区块解析阶段可单独采集和重放 `48157125–48157130` 的工厂窗口。采集保留双源原始 JSON-RPC 响应、能力探测记录和摘要，重放用验收二进制中的正常 Go Parser 验证准入前拒绝、原生创池和初始化、重启后恢复、连续提交及 Swap 事实。
 
