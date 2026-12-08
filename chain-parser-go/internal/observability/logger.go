@@ -2,12 +2,14 @@ package observability
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"xone/chain-parser-go/internal/config"
 )
@@ -119,9 +121,37 @@ type PebbleLogger struct{ Log *Logger }
 func (p PebbleLogger) Infof(format string, args ...interface{}) {
 	p.Log.Event("debug", "state_store_event", map[string]any{"message": fmt.Sprintf(format, args...)})
 }
-func (p PebbleLogger) Fatalf(_ string, _ ...interface{}) {
-	event := map[string]any{"timestamp_ms": time.Now().UnixMilli(), "service": p.Log.service, "role": p.Log.role, "level": "error", "event": "state_store_fatal", "config_release": p.Log.release, "config_public_hash": p.Log.hash, "fields": map[string]any{"error_code": "STATE_STORE_FATAL"}}
+func (p PebbleLogger) Fatalf(format string, args ...interface{}) {
+	event := map[string]any{"timestamp_ms": time.Now().UnixMilli(), "service": p.Log.service, "role": p.Log.role, "level": "error", "event": "state_store_fatal", "config_release": p.Log.release, "config_public_hash": p.Log.hash, "fields": pebbleFatalFields(format, args...)}
 	raw, _ := json.Marshal(event)
 	_, _ = os.Stderr.Write(append(raw, '\n'))
 	os.Exit(1)
+}
+
+func pebbleFatalFields(format string, args ...interface{}) map[string]any {
+	fields := map[string]any{"error_code": "STATE_STORE_FATAL"}
+	// Only the commit pipeline's exact format in the pinned Pebble release
+	// identifies this operation. Raw diagnostics may contain local paths.
+	if format == "pebble: fatal commit error: %v" {
+		fields["storage_operation"] = "commit"
+	}
+	for _, arg := range args {
+		err, ok := arg.(error)
+		if !ok {
+			continue
+		}
+		for _, code := range []struct {
+			errno syscall.Errno
+			name  string
+		}{
+			{syscall.EFBIG, "EFBIG"}, {syscall.ENOSPC, "ENOSPC"}, {syscall.EDQUOT, "EDQUOT"},
+			{syscall.EROFS, "EROFS"}, {syscall.EIO, "EIO"},
+		} {
+			if errors.Is(err, code.errno) {
+				fields["io_errno"] = code.name
+				return fields
+			}
+		}
+	}
+	return fields
 }

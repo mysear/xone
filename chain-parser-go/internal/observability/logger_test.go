@@ -2,10 +2,20 @@ package observability
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
+
 	"xone/chain-parser-go/internal/config"
 )
 
@@ -70,5 +80,63 @@ func TestStorageLoggerUsesConfiguredStructuredStream(t *testing.T) {
 	}
 	if event["event"] != "state_store_event" {
 		t.Fatal(event)
+	}
+}
+
+func TestPebbleFatalReportsTypedStorageErrnoWithoutErrorText(t *testing.T) {
+	const childMode = "XONE_OBSERVABILITY_PEBBLE_FATAL_FIXTURE"
+	const privatePath = "/internal/private-state/000004.log"
+	const commitFormat = "pebble: fatal commit error: %v"
+	if mode := os.Getenv(childMode); mode != "" {
+		logger := PebbleLogger{Log: New(io.Discard, "chain-parser-go", "online", "r", "h", config.Logging{
+			Level: "debug", Format: "json", Queue: 4, MaxBytes: 2048,
+		})}
+		switch mode {
+		case "typed":
+			err := &os.PathError{Op: "write", Path: privatePath, Err: syscall.EFBIG}
+			logger.Fatalf(commitFormat, fmt.Errorf("WAL append: %w", err))
+		case "untyped":
+			logger.Fatalf(commitFormat, errors.New("write "+privatePath+": EFBIG file too large"))
+		case "unknown-operation":
+			logger.Fatalf("other operation: pebble: fatal commit error: %v", errors.New(privatePath))
+		default:
+			t.Fatalf("unknown subprocess fixture %q", mode)
+		}
+		t.Fatal("Pebble Fatalf returned")
+	}
+
+	for _, tc := range []struct {
+		mode string
+		want map[string]string
+	}{
+		{"typed", map[string]string{"error_code": "STATE_STORE_FATAL", "storage_operation": "commit", "io_errno": "EFBIG"}},
+		{"untyped", map[string]string{"error_code": "STATE_STORE_FATAL", "storage_operation": "commit"}},
+		{"unknown-operation", map[string]string{"error_code": "STATE_STORE_FATAL"}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPebbleFatalReportsTypedStorageErrnoWithoutErrorText$")
+			child.Env = append(os.Environ(), childMode+"="+tc.mode)
+			_, err := child.Output()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("fatal subprocess exit: %v", err)
+			}
+			if bytes.Contains(exit.Stderr, []byte(privatePath)) || bytes.Contains(exit.Stderr, []byte("file too large")) {
+				t.Fatal("fatal storage log exposed raw error text")
+			}
+			var event struct {
+				Name   string            `json:"event"`
+				Level  string            `json:"level"`
+				Fields map[string]string `json:"fields"`
+			}
+			if err := json.Unmarshal(exit.Stderr, &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.Name != "state_store_fatal" || event.Level != "error" || !maps.Equal(event.Fields, tc.want) {
+				t.Fatalf("unexpected storage event: %+v", event)
+			}
+		})
 	}
 }

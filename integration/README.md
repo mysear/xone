@@ -472,6 +472,8 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 
 Linux 受控容量回归由 `XONE_PARSER_STORAGE_FAULT_TEST=1` 启用，`XONE_STORAGE_FAULT_GO_PARSER` 指向正常 Go Parser。夹具要求 `/runtime` 是空的独立 32–96 MiB tmpfs，使用两个同链受控 RPC 端点。运行 `test_parser_storage_fault_process.py` 会把专用测试文件写到 `ENOSPC`，检查活跃写入和满卷重启，并在释放空间后核对同一卷上的精确快照和进程锁。如果活跃进程在满卷时还能从已分配空间继续提交，活跃写入失败结论保持待验证。满卷重启验收要求 Parser 自身报告 `ENOSPC` 且拒绝对外就绪。
 
+同一测试文件以 `XONE_PARSER_FSIZE_FAULT_TEST=1` 启用活跃 WAL 写失败场景。夹具先核对就绪状态、链 KV 锁和实际打开的 WAL，然后只把受控子进程的软 `RLIMIT_FSIZE` 降至该 WAL 的逻辑末尾。随后推进受控链，要求 Parser 输出 `state_store_fatal` 事件，`storage_operation` 为 `commit` 且 `io_errno` 为 `EFBIG`，并证实读请求退场。解除限制后用正常进程同卷复验精确链头及 KV 锁。此场景测量 Linux 文件大小限制下的活跃提交失败及同卷恢复，真实活跃满盘和现场物理故障分别验收。 [Linux 文件大小限制](https://www.man7.org/linux/man-pages/man2/prlimit.2.html)
+
 本机可用两个正常 Rust Parser 和受控 finalized Bank 复验 mTLS 接管。测试使用独立状态目录及 TLS 服务端证书，暂停旧进程并在恢复后直接检查其状态和检查点读取。
 
 ```sh

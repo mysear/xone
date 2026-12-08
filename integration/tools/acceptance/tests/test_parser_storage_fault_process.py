@@ -1,4 +1,4 @@
-"""Apply an ENOSPC fault to a normal Linux Go Parser in a disposable tmpfs."""
+"""Observe Go Parser storage faults on a disposable Linux mount."""
 
 from collections import deque
 from contextlib import contextmanager
@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
 import secrets
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,7 +88,69 @@ def fill_until_enospc(filler, capacity, *, refill=False):
 
 
 @contextmanager
-def live_go_parser(binary, root, config, token):
+def controlled_config(root):
+    chain = DiskFaultChain()
+    with fixture_endpoint(chain.provider(False)) as rpc, fixture_endpoint(chain.provider(True)) as witness:
+        token = secrets.token_urlsafe(32)
+        config = config_for('chain-parser-go', root, token, free_port())
+        config['chains'][0].update(genesis_hash=GENESIS, confirmation_tag='finalized', rpc_urls=[rpc, witness],
+                                   pools=[dict(id=POOL, protocol='uniswap-v2', token0=TOKEN0, token1=TOKEN1,
+                                               fee_numerator=3, fee_denominator=1000, program_id='', accounts=[])])
+        config['history']['enabled'] = False
+        yield chain, config, token
+
+
+def active_wal(process, state_path):
+    chain_directory = Path(state_path) / CHAIN.replace(':', '-')
+    proc = Path(f'/proc/{process.pid}')
+    writers = {}
+    for descriptor in (proc / 'fd').iterdir():
+        try:
+            path = Path(os.readlink(descriptor))
+            if not path.is_relative_to(chain_directory) or not re.fullmatch(r'[0-9]+\.log', path.name):
+                continue
+            fdinfo = dict(line.split(':', 1) for line in (proc / 'fdinfo' / descriptor.name).read_text().splitlines())
+            flags = int(fdinfo['flags'], 8)
+            if (flags & os.O_ACCMODE) not in (os.O_WRONLY, os.O_RDWR):
+                continue
+            info = descriptor.stat()
+            actual = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(actual.st_mode) and (info.st_dev, info.st_ino) == (actual.st_dev, actual.st_ino):
+            writers[path] = dict(path=str(path), inode=info.st_ino, logical_bytes=info.st_size,
+                                 fd_position=int(fdinfo['pos']), allocated_bytes=info.st_blocks * 512)
+    if len(writers) != 1:
+        raise RuntimeError(f'expected one active writable Pebble WAL descriptor, found {len(writers)}')
+    return next(iter(writers.values()))
+
+
+@contextmanager
+def constrain_file_size(process, limit, report):
+    if process.poll() is not None:
+        raise RuntimeError('the controlled Go Parser exited before applying the file size limit')
+    old = resource.prlimit(process.pid, resource.RLIMIT_FSIZE)
+    if old[0] != resource.RLIM_INFINITY and old[0] <= limit:
+        raise RuntimeError('fixture requires an initial file size limit greater than the WAL size')
+    limited = (limit, old[1])
+    resource.prlimit(process.pid, resource.RLIMIT_FSIZE, limited)
+    try:
+        applied = resource.prlimit(process.pid, resource.RLIMIT_FSIZE)
+        if applied != limited:
+            raise RuntimeError('kernel did not apply the requested process file size limit')
+        report['file_size_limit'] = dict(pid=process.pid, original=list(old), applied=list(applied),
+                                         monotonic_ns=time.monotonic_ns())
+        yield old
+    finally:
+        report['file_size_limit_restored_in_old_process'] = process.poll() is None
+        if report['file_size_limit_restored_in_old_process']:
+            resource.prlimit(process.pid, resource.RLIMIT_FSIZE, old)
+            if resource.prlimit(process.pid, resource.RLIMIT_FSIZE) != old:
+                raise RuntimeError('original file size limit was not restored on the controlled process')
+
+
+@contextmanager
+def live_go_parser(binary, root, config, token, *, file_size_fault=False):
     config_path = root / 'config-test.yaml'
     if not config_path.is_file():
         config_path = save_config(root, config)
@@ -98,7 +163,20 @@ def live_go_parser(binary, root, config, token):
             for line in process.stdout:
                 clean = line.rstrip().replace(token, '[redacted]')[:520]
                 diagnostics.append(clean)
-                if ENOSPC.search(line) and len(faults) < 8:
+                if file_size_fault:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict) or event.get('event') != 'state_store_fatal':
+                        continue
+                    fields = event.get('fields', {})
+                    if (isinstance(fields, dict) and fields.get('error_code') == 'STATE_STORE_FATAL'
+                            and fields.get('io_errno') == 'EFBIG' and fields.get('storage_operation') == 'commit'
+                            and len(faults) < 8):
+                        faults.append(dict(monotonic_ns=time.monotonic_ns(), event=event['event'],
+                                           fields={key: fields[key] for key in ('error_code', 'io_errno', 'storage_operation')}))
+                elif ENOSPC.search(line) and len(faults) < 8:
                     faults.append(dict(monotonic_ns=time.monotonic_ns(), line=clean))
 
         watcher = threading.Thread(target=read_native_errors, daemon=True)
@@ -189,15 +267,55 @@ def observe_full_restart(process, faults, url, token):
     return dict(outcome=outcome, native_errors=list(faults), samples=list(samples))
 
 
-@unittest.skipUnless(platform.system() == 'Linux' and os.environ.get('XONE_PARSER_STORAGE_FAULT_TEST') == '1',
-                     'requires opt-in Linux fixture with an empty disposable /runtime tmpfs')
+def observe_file_size_failure(process, faults, chain, url, token):
+    samples = deque(maxlen=12)
+    deadline = time.monotonic() + 12
+    outcome = 'INCONCLUSIVE_NO_TYPED_ACTIVE_COMMIT_FAILURE'
+    typed_fault = None
+    while time.monotonic() < deadline:
+        started = time.monotonic_ns()
+        status, baseline, bootstrap = (read_owner(url, token, route) for route in ('status', 'baseline', 'bootstrap'))
+        returncode = process.poll()
+        samples.append(dict(monotonic_ns=started, status=status, baseline=baseline, bootstrap=bootstrap,
+                            process_returncode=returncode))
+        requested = chain.first_fault_block_rpc
+        typed_fault = next((fault for fault in faults if requested and fault['monotonic_ns'] >= requested['monotonic_ns']),
+                           None)
+        if typed_fault is None or started < typed_fault['monotonic_ns']:
+            if returncode == -signal.SIGXFSZ:
+                outcome = 'INCONCLUSIVE_SIGXFSZ_WITHOUT_TYPED_EFBIG'
+                break
+        else:
+            unavailable = all(row['http_status'] is None for row in (status, baseline, bootstrap))
+            if returncode is not None and unavailable:
+                outcome = 'PARSER_EXITED_AFTER_ACTIVE_COMMIT_EFBIG'
+                break
+            if status['ready'] is False and status['http_status'] in (200, 503) and all(
+                    row['http_status'] == 503 for row in (baseline, bootstrap)):
+                outcome = 'PARSER_WITHDREW_AFTER_ACTIVE_COMMIT_EFBIG'
+                break
+            if status['ready'] is True or any(row['http_status'] == 200 for row in (baseline, bootstrap)):
+                outcome = 'PARSER_SERVED_AFTER_ACTIVE_COMMIT_EFBIG'
+                break
+            outcome = 'INCONCLUSIVE_NO_HTTP_FENCE_AFTER_ACTIVE_COMMIT_EFBIG'
+        time.sleep(0.08)
+    return dict(outcome=outcome, typed_fault=typed_fault, fault_block_rpc=chain.first_fault_block_rpc,
+                observations=list(samples))
+
+
+@unittest.skipUnless(platform.system() == 'Linux', 'requires a Linux /proc and resource.prlimit')
 class ParserStorageFaultProcessTests(unittest.TestCase):
-    def test_go_parser_fences_when_disposable_kv_mount_cannot_accept_a_write(self):
+    def fixture_binary(self):
         executable = os.environ.get('XONE_STORAGE_FAULT_GO_PARSER')
         self.assertTrue(executable, 'set XONE_STORAGE_FAULT_GO_PARSER to a normal Linux Go Parser binary')
         binary = Path(executable).resolve(strict=True)
         self.assertTrue(is_private_tmpfs() and os.path.ismount(MOUNT) and not any(MOUNT.iterdir()),
                         'only use an empty private /runtime tmpfs mount')
+        return binary
+
+    @unittest.skipUnless(os.environ.get('XONE_PARSER_STORAGE_FAULT_TEST') == '1', 'opt in to the disk-full fixture')
+    def test_go_parser_fences_when_disposable_kv_mount_cannot_accept_a_write(self):
+        binary = self.fixture_binary()
         capacity, _ = mount_bytes(MOUNT)
         self.assertTrue(32 * MIB <= capacity <= 96 * MIB, 'fixture requires a 32–96 MiB private mount')
         report = dict(scope='LOCAL_CONTROLLED_LINUX_GO_PARSER_STORAGE_FAULT', capacity_bytes=capacity,
@@ -208,25 +326,59 @@ class ParserStorageFaultProcessTests(unittest.TestCase):
             print(json.dumps(report, sort_keys=True), flush=True)
         self.assertIn(report['outcome'], ('LIVE_ENOSPC_FENCED_AND_RECOVERED', 'STARTUP_ENOSPC_FENCED_AND_RECOVERED'))
 
-    def exercise_disk_fault(self, binary, capacity, report):
-        with tempfile.TemporaryDirectory(prefix='xone-storage-fault-', dir=MOUNT) as temporary:
+    @unittest.skipUnless(os.environ.get('XONE_PARSER_FSIZE_FAULT_TEST') == '1', 'opt in to the active WAL EFBIG fixture')
+    def test_go_parser_rejects_reads_after_active_wal_file_size_limit(self):
+        binary = self.fixture_binary()
+        report = dict(scope='LOCAL_CONTROLLED_LINUX_GO_PARSER_ACTIVE_WAL_EFBIG',
+                      parser_executable=file_identity(binary), manifest_source='CONTROLLED_LOCAL_FIXTURE')
+        try:
+            self.exercise_file_size_fault(binary, report)
+        finally:
+            print(json.dumps(report, sort_keys=True), flush=True)
+        self.assertEqual(report['outcome'], 'ACTIVE_WAL_EFBIG_FENCED_AND_RECOVERED')
+
+    def exercise_file_size_fault(self, binary, report):
+        with tempfile.TemporaryDirectory(prefix='xone-fsize-fault-', dir=MOUNT) as temporary:
             root = Path(temporary)
-            chain = DiskFaultChain()
-            with fixture_endpoint(chain.provider(False)) as rpc, fixture_endpoint(chain.provider(True)) as witness:
-                token = secrets.token_urlsafe(32)
-                config = config_for('chain-parser-go', root, token, free_port())
-                config['chains'][0].update(genesis_hash=GENESIS, confirmation_tag='finalized', rpc_urls=[rpc, witness],
-                                           pools=[dict(id=POOL, protocol='uniswap-v2', token0=TOKEN0, token1=TOKEN1,
-                                                       fee_numerator=3, fee_denominator=1000, program_id='', accounts=[])])
-                config['history']['enabled'] = False
+            with controlled_config(root) as (chain, config, token):
                 url = origin(config)
                 listen = urlsplit(url)
                 state_path = config['state']['path']
-                candidate = manifest()
-                candidate['build']['rust_profile'] = 'release'
-                candidate['build']['platform']['machine'] = platform.machine()
-                candidate['artifacts']['go-parser'].update(report['parser_executable'])
-                manifest_pin = artifact(root / 'manifest.json', candidate)
+                candidate, manifest_pin = self.fixture_candidate(root, report['parser_executable'])
+                with live_go_parser(binary, root, config, token, file_size_fault=True) as (process, faults, diagnostics):
+                    self.observe_healthy_store(process, chain, url, token, listen, state_path, candidate,
+                                               manifest_pin, report)
+                    report['bootstrap_before'] = read_owner(url, token, 'bootstrap')
+                    wal = active_wal(process, state_path)
+                    self.assertGreater(wal['logical_bytes'], 0)
+                    self.assertEqual(wal['fd_position'], wal['logical_bytes'], 'the WAL is not appending at logical EOF')
+                    report['wal_before'] = wal
+                    with constrain_file_size(process, wal['logical_bytes'], report) as original_limit:
+                        self.assertEqual(active_wal(process, state_path), wal)
+                        self.advance_fault_window(chain, report, blocks=2)
+                        report['active_fault'] = observe_file_size_failure(process, faults, chain, url, token)
+                        report['active_fault']['diagnostics'] = list(diagnostics)
+                    self.assertIn(report['active_fault']['outcome'], ('PARSER_EXITED_AFTER_ACTIVE_COMMIT_EFBIG',
+                                                                     'PARSER_WITHDREW_AFTER_ACTIVE_COMMIT_EFBIG'))
+                self.verify_same_volume_recovery(binary, root, config, token, url, listen, state_path,
+                                                 candidate, manifest_pin, report, expected_file_size_limit=original_limit)
+                report['outcome'] = 'ACTIVE_WAL_EFBIG_FENCED_AND_RECOVERED'
+
+    def fixture_candidate(self, root, executable):
+        candidate = manifest()
+        candidate['build']['rust_profile'] = 'release'
+        candidate['build']['platform']['machine'] = platform.machine()
+        candidate['artifacts']['go-parser'].update(executable)
+        return candidate, artifact(root / 'manifest.json', candidate)
+
+    def exercise_disk_fault(self, binary, capacity, report):
+        with tempfile.TemporaryDirectory(prefix='xone-storage-fault-', dir=MOUNT) as temporary:
+            root = Path(temporary)
+            with controlled_config(root) as (chain, config, token):
+                url = origin(config)
+                listen = urlsplit(url)
+                state_path = config['state']['path']
+                candidate, manifest_pin = self.fixture_candidate(root, report['parser_executable'])
                 filler = root / 'private-enospc-filler'
                 try:
                     outcome = self.exercise_live_parser(binary, root, config, token, url, listen, state_path,
@@ -254,22 +406,7 @@ class ParserStorageFaultProcessTests(unittest.TestCase):
     def exercise_live_parser(self, binary, root, config, token, url, listen, state_path, candidate,
                              manifest_pin, chain, filler, capacity, report):
         with live_go_parser(binary, root, config, token) as (process, faults, _):
-            ready = await_http(process, lambda: read_http(f'{url}/internal/chains/{CHAIN}/status', token),
-                               lambda response: response.get('http_status') == 200
-                               and response.get('body', {}).get('ready') is True,
-                               time.monotonic() + 20, 'normal Go Parser before disk fault')
-            report['before_reference'] = ready['snapshot_ref']
-            self.assertEqual(ready['snapshot_ref']['block']['number_or_slot'], chain.head)
-            baseline = read_owner(url, token, 'baseline')
-            self.assertEqual((baseline['http_status'], baseline['reference']), (200, ready['snapshot_ref']))
-
-            receipt = capture_storage(candidate, manifest_pin, 'go-parser', process.pid, listen.hostname,
-                                      listen.port, state_path, chain_key=CHAIN)
-            report['storage_receipt'] = receipt
-            self.assertEqual((receipt['version'], receipt['chain_key']), (2, CHAIN))
-            self.assertEqual((receipt['filesystem'], receipt['mount_path']), ('tmpfs', str(MOUNT)))
-            self.assertEqual(receipt['kv_lock_kind'], 'POSIX')
-            self.assertGreater(receipt['kv_lock_inode'], 0)
+            self.observe_healthy_store(process, chain, url, token, listen, state_path, candidate, manifest_pin, report)
             empty = root / 'without-kv'
             empty.mkdir()
             with self.assertRaisesRegex(ValueError, 'PARSER_STORAGE_LOCK_PATH'):
@@ -280,23 +417,49 @@ class ParserStorageFaultProcessTests(unittest.TestCase):
             report['allocation_fault'] = fill_until_enospc(filler, capacity)
             self.assertEqual(report['allocation_fault']['free_bytes'], 0)
             # An allocated WAL page can still accept writes while the mount is full.
-            old_head = chain.head
-            target = old_head + 8
-            native_head = Chain.block(chain, target)
-            report['expected_head'] = dict(chain_key=CHAIN, number_or_slot=target, hash=native_head['hash'],
-                                           parent_hash=native_head['parentHash'],
-                                           timestamp_ms=int(native_head['timestamp'], 16) * 1000)
-            report['advanced_monotonic_ns'] = time.monotonic_ns()
-            chain.failed_window_start = old_head + 1
-            chain.head = target
+            self.advance_fault_window(chain, report, blocks=8)
             return observe_failure(process, faults, chain, url, token, report)
 
+    def observe_healthy_store(self, process, chain, url, token, listen, state_path, candidate, manifest_pin, report):
+        ready = await_http(process, lambda: read_http(f'{url}/internal/chains/{CHAIN}/status', token),
+                           lambda response: response.get('http_status') == 200
+                           and response.get('body', {}).get('ready') is True,
+                           time.monotonic() + 20, 'normal Go Parser before storage fault')
+        report['before_reference'] = ready['snapshot_ref']
+        self.assertEqual(ready['snapshot_ref']['block']['number_or_slot'], chain.head)
+        baseline = read_owner(url, token, 'baseline')
+        self.assertEqual((baseline['http_status'], baseline['reference']), (200, ready['snapshot_ref']))
+
+        receipt = capture_storage(candidate, manifest_pin, 'go-parser', process.pid, listen.hostname,
+                                  listen.port, state_path, chain_key=CHAIN)
+        report['storage_receipt'] = receipt
+        self.assertEqual((receipt['version'], receipt['chain_key']), (2, CHAIN))
+        self.assertEqual((receipt['filesystem'], receipt['mount_path']), ('tmpfs', str(MOUNT)))
+        self.assertEqual(receipt['kv_lock_kind'], 'POSIX')
+        self.assertGreater(receipt['kv_lock_inode'], 0)
+
+    def advance_fault_window(self, chain, report, *, blocks):
+        old_head = chain.head
+        target = old_head + blocks
+        native_head = Chain.block(chain, target)
+        report['expected_head'] = dict(chain_key=CHAIN, number_or_slot=target, hash=native_head['hash'],
+                                       parent_hash=native_head['parentHash'],
+                                       timestamp_ms=int(native_head['timestamp'], 16) * 1000)
+        report['advanced_monotonic_ns'] = time.monotonic_ns()
+        chain.failed_window_start = old_head + 1
+        chain.head = target
+
     def verify_same_volume_recovery(self, binary, root, config, token, url, listen, state_path,
-                                    candidate, manifest_pin, report):
+                                    candidate, manifest_pin, report, *, expected_file_size_limit=None):
         expected = report['expected_head']
         started = time.monotonic_ns()
         with live_go_parser(binary, root, config, token) as (process, _, diagnostics):
             try:
+                if expected_file_size_limit is not None:
+                    restored = resource.prlimit(process.pid, resource.RLIMIT_FSIZE)
+                    self.assertEqual(restored, expected_file_size_limit)
+                    report['reopened_file_size_limit'] = list(restored)
+
                 def ready_exact(probe):
                     body = probe.get('body') or {}
                     return (probe.get('http_status') == 200 and body.get('ready') is True
