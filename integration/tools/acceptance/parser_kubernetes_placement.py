@@ -19,6 +19,8 @@ from parser_build_manifest import require, unique_object
 
 
 SCOPE = 'KUBERNETES_PARSER_PLACEMENT'
+ROUTER_SCOPE = 'KUBERNETES_ROUTER_PLACEMENT'
+ROUTER_ROLES = {'first', 'second'}
 CAPTURE_SECONDS = 60
 MAX_RESPONSE_BYTES = 4 << 20
 MAX_CAPTURE_BYTES = 32 << 20
@@ -114,13 +116,14 @@ def started_unix_ns(value):
     return result
 
 
-def running_container(pod, container, mount_path):
+def running_container(pod, container, mount_path=None):
     status = object_member(pod, 'status')
     require(status.get('phase') == 'Running', 'PARSER_PLACEMENT_POD_NOT_RUNNING')
     selected = exactly_one([entry for entry in list_member(status, 'containerStatuses') if entry.get('name') == container],
                            'PARSER_PLACEMENT_CONTAINER_STATUS')
-    require(all(entry.get('readOnly', False) is False for entry in list_member(selected, 'volumeMounts')
-                if entry.get('mountPath') == mount_path), 'PARSER_PLACEMENT_STATE_MOUNT')
+    if mount_path is not None:
+        require(all(entry.get('readOnly', False) is False for entry in list_member(selected, 'volumeMounts')
+                    if entry.get('mountPath') == mount_path), 'PARSER_PLACEMENT_STATE_MOUNT')
     state = object_member(selected, 'state')
     require(set(state) == {'running'}, 'PARSER_PLACEMENT_CONTAINER_NOT_RUNNING')
     running = object_member(state, 'running')
@@ -161,16 +164,31 @@ def attached_volume(attachments, pv_name, node_name, driver):
     return metadata(attachment)
 
 
-def project_instance(pod, node, pvc, pv, attachments, container, mount_path):
-    """Project one exact approved Pod, Node and read-write CSI state directory."""
-    pod_meta, node_meta, claim_meta, pv_meta = map(metadata, (pod, node, pvc, pv))
+def project_workload(pod, node, container, mount_path=None):
+    pod_meta, node_meta = map(metadata, (pod, node))
     namespace = identifier(pod_meta.get('namespace'))
-    claim_name = state_claim(pod, container, mount_path)
     node_name = node_meta['name']
     require(object_member(pod, 'spec').get('nodeName') == node_name, 'PARSER_PLACEMENT_NODE')
+    pod_ip, container_id, restart_count, started = running_container(pod, container, mount_path)
+    labels = object_member(node_meta, 'labels')
+    node_spec = object_member(node, 'spec')
+    node_info = object_member(object_member(node, 'status'), 'nodeInfo')
+    return dict(namespace=namespace, pod_name=pod_meta['name'], pod_uid=pod_meta['uid'], pod_ip=pod_ip,
+                container=container, container_id=container_id, container_restart_count=restart_count,
+                container_started_unix_ns=started, node_name=node_name, node_uid=node_meta['uid'],
+                provider_id=identifier(node_spec.get('providerID')), boot_id=identifier(node_info.get('bootID')),
+                region=identifier(labels.get('topology.kubernetes.io/region')),
+                zone=identifier(labels.get('topology.kubernetes.io/zone')))
+
+
+def project_instance(pod, node, pvc, pv, attachments, container, mount_path):
+    """Project one exact approved Pod, Node and read-write CSI state directory."""
+    workload = project_workload(pod, node, container, mount_path)
+    claim_meta, pv_meta = map(metadata, (pvc, pv))
+    namespace, node_name = workload['namespace'], workload['node_name']
+    claim_name = state_claim(pod, container, mount_path)
     require(claim_meta.get('namespace') == namespace and claim_meta['name'] == claim_name,
             'PARSER_PLACEMENT_CLAIM')
-    pod_ip, container_id, restart_count, started = running_container(pod, container, mount_path)
     claim_spec, pv_spec = object_member(pvc, 'spec'), object_member(pv, 'spec')
     require(object_member(pvc, 'status').get('phase') == 'Bound' and object_member(pv, 'status').get('phase') == 'Bound'
             and claim_spec.get('volumeName') == pv_meta['name'], 'PARSER_PLACEMENT_BOUND_VOLUME')
@@ -187,15 +205,7 @@ def project_instance(pod, node, pvc, pv, attachments, container, mount_path):
     require(csi.get('readOnly', False) is False, 'PARSER_PLACEMENT_VOLUME_MODE')
     driver = identifier(csi.get('driver'))
     attachment = attached_volume(attachments, pv_meta['name'], node_name, driver)
-    labels = object_member(node_meta, 'labels')
-    node_spec = object_member(node, 'spec')
-    node_info = object_member(object_member(node, 'status'), 'nodeInfo')
-    return dict(namespace=namespace, pod_name=pod_meta['name'], pod_uid=pod_meta['uid'], pod_ip=pod_ip,
-                container=container, container_id=container_id, container_restart_count=restart_count,
-                container_started_unix_ns=started, node_name=node_name, node_uid=node_meta['uid'],
-                provider_id=identifier(node_spec.get('providerID')), boot_id=identifier(node_info.get('bootID')),
-                region=identifier(labels.get('topology.kubernetes.io/region')),
-                zone=identifier(labels.get('topology.kubernetes.io/zone')), mount_path=mount_path,
+    return dict(workload, mount_path=mount_path,
                 claim_name=claim_name, claim_uid=claim_meta['uid'], pv_name=pv_meta['name'], pv_uid=pv_meta['uid'],
                 csi_driver=driver, volume_handle=identifier(csi.get('volumeHandle')), attachment_uid=attachment['uid'])
 
@@ -317,15 +327,50 @@ def capture_placement(context, cluster_id, instances):
     return dict(version=1, scope=SCOPE, cluster_id=cluster_id, observation_unix_ns=[started, finished], instances=after)
 
 
+def read_router_instances(reader, instances):
+    observed, versions = {}, {}
+    for role, namespace, pod_name, container in instances:
+        scope = f'/api/v1/namespaces/{resource_name(namespace)}'
+        pod = reader.get(f'{scope}/pods/{resource_name(pod_name)}', 'Pod')
+        pod_meta = metadata(pod)
+        require((pod_meta['name'], pod_meta.get('namespace')) == (pod_name, namespace), 'PARSER_PLACEMENT_POD')
+        node_name = object_member(pod, 'spec').get('nodeName')
+        node = reader.get(f'/api/v1/nodes/{resource_name(node_name)}', 'Node')
+        observed[role] = project_workload(pod, node, container)
+        versions[role] = tuple(identifier(metadata(item).get('resourceVersion')) for item in (pod, node))
+    return observed, versions
+
+
+def capture_router_placement(context, cluster_id, instances):
+    require({entry[0] for entry in instances} == ROUTER_ROLES and len(instances) == len(ROUTER_ROLES),
+            'ROUTER_PLACEMENT_ROLES')
+    cluster_id = identifier(cluster_id)
+    reader = KubernetesReader(context, time.monotonic() + CAPTURE_SECONDS)
+    started = time.time_ns()
+    before, versions = read_router_instances(reader, instances)
+    after, after_versions = read_router_instances(reader, instances)
+    finished = time.time_ns()
+    reader.remaining()
+    require(before == after and versions == after_versions, 'PARSER_PLACEMENT_CHANGED')
+    require(0 < started <= finished, 'PARSER_PLACEMENT_CLOCK')
+    return dict(version=1, scope=ROUTER_SCOPE, cluster_id=cluster_id, observation_unix_ns=[started, finished], instances=after)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--context', required=True)
     parser.add_argument('--cluster-id', required=True)
-    parser.add_argument('--instance', required=True, action='append', nargs=5,
-                        metavar=('ROLE', 'NAMESPACE', 'POD', 'CONTAINER', 'MOUNT_PATH'))
+    workload = parser.add_mutually_exclusive_group(required=True)
+    workload.add_argument('--instance', action='append', nargs=5,
+                          metavar=('ROLE', 'NAMESPACE', 'POD', 'CONTAINER', 'MOUNT_PATH'))
+    workload.add_argument('--router-instance', action='append', nargs=4,
+                          metavar=('ROLE', 'NAMESPACE', 'POD', 'CONTAINER'))
     args = parser.parse_args()
     try:
-        receipt = capture_placement(args.context, args.cluster_id, args.instance)
+        if args.router_instance is not None:
+            receipt = capture_router_placement(args.context, args.cluster_id, args.router_instance)
+        else:
+            receipt = capture_placement(args.context, args.cluster_id, args.instance)
     except (OSError, UnicodeError, RecursionError):
         print('PARSER_PLACEMENT_UNAVAILABLE', file=sys.stderr)
         return 1

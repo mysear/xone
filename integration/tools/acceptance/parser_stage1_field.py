@@ -7,6 +7,7 @@ from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_fault import NS_PER_MS
 from parser_field_operational import FAULT_MODES, SCOPE as OPERATIONAL_SCOPE, identifier
 from parser_field_slo import SCOPE as SLO_SCOPE, WINDOW_FIELDS, launch_targets
+from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN_SCOPE, SCOPE as REPLICA_PLACEMENT_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN_SCOPE, SCOPE as SOURCE_SCOPE
 
 
@@ -21,7 +22,7 @@ DEPENDENCY_CHECKS = {
 }
 ARCHIVE_ISOLATION_SCOPE = 'checkpoint_archive_recovery_during_observed_isolation'
 DESIGN_SCOPE_INPUTS = {
-    'per_chain_owner_and_router_replica_placement_across_independent_failure_domains': (
+    REPLICA_DESIGN_SCOPE: (
         'Per-chain Parser owner and standby plus independently consuming Router replica inventories, '
         'bound to their effective candidate runtimes, state storage, physical domains, and journal consumption.'
     ),
@@ -230,6 +231,26 @@ def approved_archive_recovery(row, manifest):
             and isolated[0] <= archive['recovery_unix_ns'][0] < archive['recovery_unix_ns'][1] <= isolated[1])
 
 
+def approved_replica_placement(row, manifest):
+    placement = row.get('replica_placement')
+    handoff = row['router_handoff']
+    if (not isinstance(placement, dict) or placement.get('scope') != REPLICA_PLACEMENT_SCOPE
+            or placement.get('verdict') != 'PASS' or not uint(placement.get('version'), 1, 1)
+            or placement.get('manifest_sha256') != manifest
+            or placement.get('parser_capture_sha256') != row['capture_sha256']
+            or any(placement.get(key) != row[key] for key in ('chain_key', 'event_id'))
+            or any(placement.get(key) != handoff[key]
+                   for key in ('kafka_topic_id', 'kafka_topic_sha256', 'evidence_interval_sha256'))
+            or not all(digest(placement.get(key)) for key in ('approval_sha256', 'parser_placement_approval_sha256'))
+            or not fields(placement.get('inventory_sha256'), {'before', 'after', 'infrastructure'})
+            or not all(digest(pin) for pin in placement['inventory_sha256'].values())
+            or not fields(placement.get('router_approvals'), {'first', 'second'})):
+        return False
+    routers = placement['router_approvals']
+    return (routers['first'] == handoff['approval_sha256'] and digest(routers['second'])
+            and routers['first'] != routers['second'])
+
+
 def verify_operational(report, binding, targets, manifest):
     usable = binding not in ('NOT_EVALUATED', 'INVALID_ARTIFACT')
     versioned = usable and uint(report.get('version'), 2, 2)
@@ -240,6 +261,7 @@ def verify_operational(report, binding, targets, manifest):
     owners = {target['owner']: [] for target in targets.values()}
     router_handoffs = {}
     archive_recoveries = {}
+    replica_placement = {}
     seen_captures, seen_events, seen_native_zones = set(), set(), set()
     duplicate_or_invalid = False
     false_ready = False
@@ -272,6 +294,8 @@ def verify_operational(report, binding, targets, manifest):
         owners[targets[row['chain_key']]['owner']].append(case)
         if versioned:
             router_handoffs[case] = row['router_handoff']
+            if approved_replica_placement(row, manifest):
+                replica_placement.setdefault(row['chain_key'], []).append(case)
     coverage = (versioned and bool(rows) and report.get('missing_cases') == [] and not duplicate_or_invalid
                 and all(modes.values()) and all(owners.values()))
     verdict = scoped_verdict(binding, coverage, observed_false_ready=false_ready or failed_case)
@@ -280,7 +304,9 @@ def verify_operational(report, binding, targets, manifest):
                 owner_runtimes={owner: sorted(cases) for owner, cases in owners.items()},
                 missing_fault_modes=sorted(mode for mode, cases in modes.items() if not cases),
                 missing_owner_runtimes=sorted(owner for owner, cases in owners.items() if not cases),
-                router_handoffs=router_handoffs, archive_recoveries=archive_recoveries)
+                router_handoffs=router_handoffs, archive_recoveries=archive_recoveries,
+                replica_placement={chain: sorted(cases) for chain, cases in replica_placement.items()},
+                missing_replica_placement_chains=sorted(targets.keys() - replica_placement.keys()))
 
 
 def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha256, expected_targets_sha256,
@@ -308,6 +334,9 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
             unproven.remove(SOURCE_DESIGN_SCOPE)
     if operational['archive_recoveries']:
         unproven.remove(ARCHIVE_ISOLATION_SCOPE)
+    replica_placement_complete = not operational['missing_replica_placement_chains']
+    if replica_placement_complete:
+        unproven.remove(REPLICA_DESIGN_SCOPE)
     return dict(version=1, scope=SCOPE, verdict=verdict, machine_checks_met=all(checks.values()),
                 manifest_sha256=manifest, targets_sha256=targets_sha256, checks=checks,
                 missing_checks=[name for name, checked in checks.items() if not checked],
@@ -316,5 +345,8 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 missing_owner_runtimes=operational['missing_owner_runtimes'],
                 qualifying_zone_cases=operational['fault_modes']['zone_fault'],
                 router_handoffs=operational['router_handoffs'],
+                replica_placement=operational['replica_placement'],
+                replica_placement_verdict='PASS' if replica_placement_complete else 'INCONCLUSIVE',
+                missing_replica_placement_chains=operational['missing_replica_placement_chains'],
                 archive_recoveries=operational['archive_recoveries'], unproven_design_scopes=unproven,
                 missing_design_scope_inputs={scope: DESIGN_SCOPE_INPUTS[scope] for scope in unproven})

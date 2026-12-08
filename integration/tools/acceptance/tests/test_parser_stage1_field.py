@@ -12,6 +12,7 @@ from parser_field_dependencies import SCOPE as DEPENDENCIES_SCOPE
 from parser_field_operational import FAULT_MODES, SCOPE as OPERATIONAL_SCOPE
 from parser_field_slo import SCOPE as SLO_SCOPE, launch_targets
 from parser_stage1_field import DEPENDENCY_CHECKS, verified_router_handoff, verify_stage1_field
+from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN, SCOPE as REPLICA_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN, SCOPE as SOURCE_SCOPE
 
 
@@ -91,6 +92,32 @@ class ParserStage1FieldTests(unittest.TestCase):
                         dict(source, verdict='INCONCLUSIVE')):
             with self.subTest(altered=altered):
                 self.assertIn(SOURCE_DESIGN, self.verify(source_report=altered)['unproven_design_scopes'])
+
+    def test_replica_placement_requires_native_handoff_coverage_on_every_chain(self):
+        cases = self.operational['cases']
+        template = deepcopy(cases['process_fault'])
+        for index, chain in enumerate(sorted(self.targets), 20):
+            handoff = router_handoff(chain)
+            row = dict(template, chain_key=chain, capture_sha256=f'{index:064x}', event_id=f'placement-{index}',
+                       router_handoff=handoff)
+            row['replica_placement'] = dict(
+                version=1, scope=REPLICA_SCOPE, verdict='PASS', manifest_sha256=MANIFEST, chain_key=chain,
+                event_id=row['event_id'], parser_capture_sha256=row['capture_sha256'], approval_sha256='1' * 64,
+                parser_placement_approval_sha256='9' * 64,
+                router_approvals={'first': handoff['approval_sha256'], 'second': '8' * 64},
+                inventory_sha256=dict(before='2' * 64, after='3' * 64, infrastructure='4' * 64),
+                **{key: handoff[key] for key in ('kafka_topic_id', 'kafka_topic_sha256', 'evidence_interval_sha256')},
+            )
+            cases[f'replica-{index}'] = row
+        result = self.verify()
+        self.assertEqual(result['replica_placement_verdict'], 'PASS')
+        self.assertNotIn(REPLICA_DESIGN, result['unproven_design_scopes'])
+        first = cases['replica-20']
+        first['replica_placement']['kafka_topic_id'] = '8' * 32
+        result = self.verify()
+        self.assertEqual(result['replica_placement_verdict'], 'INCONCLUSIVE')
+        self.assertEqual(result['missing_replica_placement_chains'], [first['chain_key']])
+        self.assertIn(REPLICA_DESIGN, result['unproven_design_scopes'])
 
     def test_scoped_pass_covers_eight_chains_four_modes_and_both_runtimes(self):
         result = self.verify()

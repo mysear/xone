@@ -126,6 +126,7 @@ def verify_release(args):
     ebs_volume_fault = getattr(args, 'ebs_volume_fault', None)
     zone_fault = getattr(args, 'zone_fault', None)
     router_consumption = getattr(args, 'router_consumption', None)
+    replica_placement = getattr(args, 'replica_placement', None)
     capacity = getattr(args, 'capacity', None)
     dependencies = getattr(args, 'dependencies', None)
     archive_recovery = getattr(args, 'archive_recovery', None)
@@ -136,6 +137,8 @@ def verify_release(args):
     require(dependencies is None or capacity is not None, 'FIELD_DEPENDENCIES_REQUIRE_CAPACITY')
     require(archive_recovery is None or (args.mode == 'takeover' and zone_fault is not None
                                         and router_consumption is not None), 'FIELD_ARCHIVE_REQUIRES_ZONE_AND_ROUTER')
+    require(replica_placement is None or (args.mode == 'takeover' and getattr(args, 'placement', None) is not None
+                                         and router_consumption is not None), 'STAGE1_REPLICA_REQUIRES_PLACEMENT_AND_ROUTER')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
     receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
                 for path, sha256 in args.runtime_receipt}
@@ -251,10 +254,18 @@ def verify_release(args):
         require(journal_units is not None, 'FIELD_ROUTER_REQUIRES_COMMITTED_JOURNAL')
         plan, pin = router_consumption
         parser_instances = [(instance_key(receipt), socket_key(receipt)) for receipt in receipts.values()]
-        result['router_consumption'], router_samples, router_receipts = replay_router_consumption(
+        router_replay = replay_router_consumption(
             plan, pin, capture, result, journal_units, sides, candidate, parser_instances)
+        result['router_consumption'], router_samples, router_receipts = router_replay
         report['router_consumption_verified'] = True
         report['router_native_topic_identity_verified'] = result['router_consumption']['router_native_topic_identity_verified']
+        if replica_placement is not None:
+            from parser_stage1_field_placement import verify_replica_placement
+
+            plan, pin = replica_placement
+            result['replica_placement'] = verify_replica_placement(
+                plan, pin, capture=capture, parser_release=result, units=journal_units, sides=sides, candidate=candidate,
+                parser_instances=parser_instances, first_router=router_replay)
     if capacity is not None:
         from parser_field_capacity import verify_field_capacity
 
@@ -299,6 +310,8 @@ def main():
                           help='bind a surviving Router view and cursor to the committed takeover interval')
     takeover.add_argument('--placement', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind Parser deployment and mounted volume placement to this takeover')
+    takeover.add_argument('--replica-placement', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='reverify two physically separated Router runtimes and their common committed takeover interval')
     takeover.add_argument('--capacity', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='reverify live Kafka work and Parser/Router resource headroom during zonal isolation')
     takeover.add_argument('--dependencies', nargs=2, metavar=('APPROVAL', 'SHA256'),
@@ -320,7 +333,8 @@ def main():
         reason = str(error)
         prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
                     'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_FIS_', 'FIELD_ROUTER_',
-                    'FIELD_CAPACITY_', 'FIELD_CGROUP_', 'FIELD_DEPENDENCIES_', 'FIELD_DEPENDENCY_', 'FIELD_ARCHIVE_')
+                    'FIELD_CAPACITY_', 'FIELD_CGROUP_', 'FIELD_DEPENDENCIES_', 'FIELD_DEPENDENCY_', 'FIELD_ARCHIVE_',
+                    'STAGE1_REPLICA_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))

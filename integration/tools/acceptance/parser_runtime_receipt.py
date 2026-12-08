@@ -84,10 +84,12 @@ def executable_stamp(info):
 
 
 def validate_receipt(receipt, candidate, manifest_sha256):
-    require(isinstance(receipt, dict)
-            and set(receipt) == {'version', 'scope', 'manifest_sha256', 'source_commit', 'role', 'executable',
-                                 'machine', 'process', 'listener', 'observation_unix_ns'}
-            and type(receipt['version']) is int and receipt['version'] == 1 and receipt['scope'] == SCOPE,
+    version = receipt.get('version') if isinstance(receipt, dict) else None
+    fields = {'version', 'scope', 'manifest_sha256', 'source_commit', 'role', 'executable',
+              'machine', 'process', 'listener', 'observation_unix_ns'}
+    if version == 2:
+        fields.add('container_id')
+    require(type(version) is int and version in (1, 2) and receipt.keys() == fields and receipt['scope'] == SCOPE,
             'invalid runtime receipt')
     build = candidate['build']
     require(build['platform']['system'] == 'linux' and build['rust_profile'] == 'release'
@@ -96,6 +98,9 @@ def validate_receipt(receipt, candidate, manifest_sha256):
             'runtime receipt candidate mismatch')
     role = receipt['role']
     require(role in ROLES, 'invalid runtime receipt role')
+    if version == 2:
+        require(role == 'dex-router' and isinstance(receipt['container_id'], str)
+                and re.fullmatch(r'[0-9a-f]{64}', receipt['container_id']), 'invalid runtime container identity')
     expected = candidate['artifacts'][role]
     executable = receipt['executable']
     require(isinstance(executable, dict) and type(executable.get('size_bytes')) is int
@@ -120,7 +125,7 @@ def validate_receipt(receipt, candidate, manifest_sha256):
     return receipt
 
 
-def capture_runtime(candidate, manifest_sha256, role, pid, address, port):
+def capture_runtime(candidate, manifest_sha256, role, pid, address, port, *, kubernetes_container=False):
     require(platform.system() == 'Linux', 'runtime capture requires Linux /proc')
     require(pid > 0 and 1 <= port <= 65535, 'invalid process ID or listener port')
     address = listener_address(address)
@@ -128,6 +133,12 @@ def capture_runtime(candidate, manifest_sha256, role, pid, address, port):
     process = proc / str(pid)
     started = time.time_ns()
     before = process_identity(proc, process, address, port)
+    if kubernetes_container:
+        from parser_storage_receipt import process_container_id
+
+        require(role == 'dex-router', 'container receipts require a Router executable')
+        container_id = process_container_id(process)
+        require(container_id is not None, 'runtime container identity not found')
     exe = process / 'exe'
     with exe.open('rb') as stream:
         stamp = executable_stamp(os.fstat(stream.fileno()))
@@ -135,10 +146,14 @@ def capture_runtime(candidate, manifest_sha256, role, pid, address, port):
         require(before == process_identity(proc, process, address, port)
                 and stamp == executable_stamp(exe.stat()),
                 'process, listening socket or executable changed during capture')
+        if kubernetes_container:
+            require(container_id == process_container_id(process), 'runtime container changed during capture')
     receipt = dict(version=1, scope=SCOPE, manifest_sha256=manifest_sha256, source_commit=candidate['source']['commit'],
                    role=role, machine=platform.machine(), executable=executable, process=dict(pid=pid, **before),
                    listener=dict(address=str(address), port=port),
                    observation_unix_ns=[started, time.time_ns()])
+    if kubernetes_container:
+        receipt.update(version=2, container_id=container_id)
     return validate_receipt(receipt, candidate, manifest_sha256)
 
 
@@ -161,6 +176,8 @@ def main():
     capture.add_argument('--pid', type=int, required=True)
     capture.add_argument('--address', required=True)
     capture.add_argument('--port', type=int, required=True)
+    capture.add_argument('--kubernetes-container', action='store_true',
+                         help='bind a Router listener to its Linux cgroup container identity')
     verify = commands.add_parser('verify', help='check a separately pinned observation offline')
     verify.add_argument('--receipt', type=Path, required=True)
     verify.add_argument('--receipt-sha256', required=True)
@@ -168,7 +185,8 @@ def main():
     try:
         candidate = read_build_manifest(args.manifest, args.manifest_sha256)
         if args.command == 'capture':
-            receipt = capture_runtime(candidate, args.manifest_sha256, args.role, args.pid, args.address, args.port)
+            receipt = capture_runtime(candidate, args.manifest_sha256, args.role, args.pid, args.address, args.port,
+                                      kubernetes_container=args.kubernetes_container)
         else:
             receipt = read_runtime_receipt(args.receipt, args.receipt_sha256, candidate, args.manifest_sha256)
     except (OSError, ValueError, IndexError, StopIteration) as error:

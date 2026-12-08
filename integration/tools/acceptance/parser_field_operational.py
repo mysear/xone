@@ -62,6 +62,8 @@ def validate_approval(approval, targets, manifest_sha256, targets_sha256):
         pins = BASE_PINS | CONTINUATION_PINS | {case['mode']}
         if case['mode'] != 'process_fault':
             pins |= {'placement'}
+        if checks_parser_recovery and isinstance(case['pins'], dict) and 'replica_placement' in case['pins']:
+            pins |= {'placement', 'replica_placement'}
         if case['mode'] == 'zone_fault' and isinstance(case['pins'], dict) and 'capacity' in case['pins']:
             pins |= {'capacity'}
             if 'dependencies' in case['pins']:
@@ -206,6 +208,15 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
         result['isolated_archive_recovery'] = archive
         if archive['verdict'] == 'FAIL' or (archive['verdict'] == 'INCONCLUSIVE' and result['verdict'] == 'PASS'):
             result.update(verdict=archive['verdict'], reason='FIELD_OPERATIONAL_ARCHIVE_RECOVERY')
+    if 'replica_placement' in case['pins']:
+        from parser_stage1_field_placement import SCOPE as REPLICA_PLACEMENT_SCOPE
+
+        placement = release.get('replica_placement')
+        require(isinstance(placement, dict) and placement.get('scope') == REPLICA_PLACEMENT_SCOPE
+                and placement.get('approval_sha256') == case['pins']['replica_placement']
+                and placement.get('parser_placement_approval_sha256') == case['pins']['placement'],
+                'FIELD_OPERATIONAL_REPLICA_PLACEMENT_UNVERIFIED')
+        result['replica_placement'] = placement
     return result, event['nonce'], native_events
 
 

@@ -566,7 +566,23 @@ source-evidence-rust --seal-history-gap-archive --config config.yaml \
 ```
 
 Sealing advances only after the entire archive matches the exact local ledger.
-On the target node, with the Parser stopped and an empty owner database, run:
+An empty Parser can recover its current scope when the retained Kafka tail
+under the active owner assignment already carries a committed archive pin.
+The owner retains the same pin and queues new exact gap declarations from
+committed snapshots. Until the prefix becomes readable, the unpinned ledger
+endpoint reports `pending: true` and a request for the fixed prefix returns a
+pending error. Current state can advance while history remains pending.
+
+To complete that prefix while the Parser stays online, POST the raw page JSON
+to the same authenticated `/internal/chains/{chain}/history-gaps` endpoint.
+Send the final page first. The result's `next_through.ordinal` identifies the
+last record of the next file to send. A null value means the prefix is complete.
+The endpoint accepts only the prefix already recognized from Kafka or existing
+pages for an idempotent retry. Each request is capped at 8 MiB and the
+configured API body limit. Export narrower pages if the API limit is lower.
+
+For offline recovery, stop the target Parser and run this command against its
+waiting owner database or an empty owner database:
 
 ```sh
 source-evidence-rust --restore-history-gap-archive --config config.yaml \
@@ -576,11 +592,12 @@ source-evidence-rust --restore-history-gap-archive --config config.yaml \
 The offline tool verifies pages in reverse order against that fixed digest. It
 persists verified pages as it goes, so supplying a missing page and retrying
 with the same pin resumes the restore. The owner can read the ledger after the
-first page in the original order has also been verified. The restored records
-provide historical declarations. The normal owner still acquires its lease and
-verifies its own Kafka and chain state on startup. The retained Kafka tail must
-cover the last restored declaration's reference and cursor so the new owner
-can safely continue the ledger.
+first page in the original order has also been verified. For a waiting owner,
+the prefix must match the pin that it recorded from Kafka. Once it is installed,
+the normal indexer appends queued declarations and deduplicates against the
+restored records. For an import into a completely empty database, the normal
+owner verifies that the retained Kafka tail covers the last restored
+declaration's reference and cursor before continuing the ledger.
 
 ## Same owner RocksDB transaction
 

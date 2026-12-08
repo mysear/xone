@@ -100,6 +100,23 @@ async fn wait_for_indexed_gap_page(client: &reqwest::Client, url: &str, limit: u
     .expect("committed history gap declarations were not indexed")
 }
 
+async fn assert_pending_gap_prefix(client: &reqwest::Client, url: &str, pin_query: &str) {
+    let pending = history_gap_page(client, url, "limit=6").await;
+    assert_eq!(pending["pending"], true);
+    assert!(pending["pin"].is_null());
+    assert!(pending["next_after"].is_null());
+    assert_eq!(pending["records"], json!([]));
+    let response = client
+        .get(format!("{url}?{pin_query}"))
+        .bearer_auth("local-history-gap-fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"], "HISTORY_GAP_LEDGER_PREFIX_PENDING");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Kafka with test.rust-committed-history-gaps"]
 async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
@@ -199,9 +216,11 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
         .windows(2)
         .all(|pair| pair[0].0.offset < pair[1].0.offset));
 
+    let kafka = cfg.config.journal.kafka.clone();
+    let config_root = cfg.root.clone();
+    let maximum = cfg.config.journal.max_payload_bytes;
     let verify_original_units = |checks: Vec<(Cursor, Snapshot)>| {
-        let connection = cfg.config.journal.kafka.connection(&cfg.root).unwrap();
-        let maximum = cfg.config.journal.max_payload_bytes;
+        let connection = kafka.connection(&config_root).unwrap();
         tokio::task::spawn_blocking(move || {
             let timeout = Duration::from_secs(6);
             let topic_id = consumer_topic_id(&connection, COMMITTED_HISTORY_GAPS_TOPIC, timeout)
@@ -463,6 +482,284 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
         history_gap_page(&client, &url, &archive_tail_query).await,
         archive_tail
     );
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+
+    // This successor has the compact Kafka watermark and has never imported its archive.
+    let delayed_path = path.join("pending-cold-owner");
+    assert!(!delayed_path.exists());
+    cfg.config.state.path = delayed_path.to_str().unwrap().into();
+    let parser = Parser::new(cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let delayed_first = parser.current(&chain.key).unwrap();
+    assert_eq!(delayed_first.reference.block, continued.reference.block);
+    assert_eq!(
+        delayed_first.history_gap_archive.as_ref(),
+        Some(&archive_pin)
+    );
+    assert_eq!(delayed_first.history_gaps, continued.history_gaps);
+    let delayed_first_cursor = parser.stores[&chain.key]
+        .lock()
+        .unwrap()
+        .bootstrap_head()
+        .unwrap()
+        .1;
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    assert_pending_gap_prefix(&client, &url, &archive_query).await;
+
+    source.slot.store(121, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    let sixth = Gap {
+        from: 119,
+        to: 120,
+        reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    };
+    let mut pending_inline = delayed_first.history_gaps.clone();
+    pending_inline.push(sixth.clone());
+    let delayed_next = parser.current(&chain.key).unwrap();
+    assert_eq!(delayed_next.reference.block.number_or_slot, 121);
+    assert_eq!(
+        delayed_next.history_gap_archive.as_ref(),
+        Some(&archive_pin)
+    );
+    assert_eq!(delayed_next.history_gaps, pending_inline);
+    let delayed_next_cursor = parser.stores[&chain.key]
+        .lock()
+        .unwrap()
+        .bootstrap_head()
+        .unwrap()
+        .1;
+    assert!(delayed_next_cursor.offset > delayed_first_cursor.offset);
+    assert_eq!(
+        verify_original_units(vec![
+            (delayed_first_cursor.clone(), delayed_first.clone()),
+            (delayed_next_cursor.clone(), delayed_next.clone()),
+        ])
+        .await
+        .unwrap(),
+        topic_id,
+    );
+    assert_pending_gap_prefix(&client, &url, &archive_query).await;
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+
+    let parser = Parser::new(cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let delayed_reopened = parser.current(&chain.key).unwrap();
+    assert_eq!(
+        delayed_reopened.reference.block,
+        delayed_next.reference.block
+    );
+    assert!(delayed_reopened.reference.journal_seq > delayed_next.reference.journal_seq);
+    assert_eq!(
+        delayed_reopened.history_gap_archive.as_ref(),
+        Some(&archive_pin)
+    );
+    assert_eq!(delayed_reopened.history_gaps, pending_inline);
+    assert_eq!(
+        takeover_unit(&parser, COMMITTED_HISTORY_GAPS_TOPIC)
+            .await
+            .unwrap()
+            .snapshot,
+        delayed_reopened,
+    );
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    assert_pending_gap_prefix(&client, &url, &archive_query).await;
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+
+    let restore_delayed = || restore_history_gap_archive(&cfg, &chain.key, &archive, 3, sha256);
+    std::fs::remove_file(&early_file).unwrap();
+    for (page, error) in [
+        (None, "HISTORY_GAP_ARCHIVE_PAGE_MISSING"),
+        (Some(&altered), "HISTORY_GAP_LEDGER_IMPORT_PAGE_INVALID"),
+    ] {
+        if let Some(page) = page {
+            std::fs::write(&early_file, serde_json::to_vec(page).unwrap()).unwrap();
+        }
+        assert_eq!(restore_delayed().unwrap_err().0, error);
+        let parser = Parser::new(cfg.clone()).unwrap();
+        let (url, http) = history_gap_server(&parser, &chain.key).await;
+        assert_pending_gap_prefix(&client, &url, &archive_query).await;
+        parser.close().await;
+        http.abort();
+        let _ = http.await;
+        drop(parser);
+    }
+
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    let current = parser.current(&chain.key).unwrap();
+    assert_eq!(current.reference.block, delayed_next.reference.block);
+    assert_eq!(current.history_gap_archive.as_ref(), Some(&archive_pin));
+    assert_eq!(current.history_gaps, pending_inline);
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    assert_pending_gap_prefix(&client, &url, &archive_query).await;
+    let status_url = format!("{}/status", url.strip_suffix("/history-gaps").unwrap());
+    let status = || async {
+        client
+            .get(&status_url)
+            .bearer_auth("local-history-gap-fixture")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let post = |page: &Value| {
+        client
+            .post(&url)
+            .bearer_auth("local-history-gap-fixture")
+            .json(page)
+            .send()
+    };
+
+    let response = client.post(&url).json(&archive_first).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_pending_gap_prefix(&client, &url, &archive_query).await;
+    let tail_progress: Value = post(&archive_tail)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tail_progress["pin"], latest["pin"]);
+    assert_eq!(
+        tail_progress["next_through"],
+        archive_tail["records"][0]["previous"]
+    );
+    assert_pending_gap_prefix(&client, &url, &archive_query).await;
+
+    let response = post(&altered).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "HISTORY_GAP_LEDGER_IMPORT_PAGE_INVALID");
+    let mut wrong_pin = archive_tail.clone();
+    wrong_pin["pin"]["sha256"] = json!("0".repeat(64));
+    let response = post(&wrong_pin).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "HISTORY_GAP_LEDGER_IMPORT_CONFLICT");
+    assert_pending_gap_prefix(&client, &url, &archive_query).await;
+    assert_eq!(status().await["snapshot_ref"], json!(current.reference));
+
+    let complete: Value = post(&archive_first)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(complete["pin"], latest["pin"]);
+    assert!(complete["next_through"].is_null());
+    let repaired = wait_for_indexed_gap_page(&client, &url, 6, 6).await;
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_query).await,
+        archive_first
+    );
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_tail_query).await,
+        archive_tail
+    );
+    let repaired_records = repaired["records"].as_array().unwrap();
+    assert_eq!(repaired_records.len(), 6);
+    assert_eq!(&repaired_records[..3], records.as_slice());
+    for (index, (gap, snapshot, cursor)) in [
+        (&pending_inline[0], &delayed_first, &delayed_first_cursor),
+        (&pending_inline[1], &delayed_first, &delayed_first_cursor),
+        (&sixth, &delayed_next, &delayed_next_cursor),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ordinal = 4 + index;
+        let record = &repaired_records[ordinal - 1];
+        assert_eq!(record["ordinal"], ordinal);
+        assert_eq!(record["gap"], json!(gap));
+        assert_eq!(record["reference"], json!(snapshot.reference));
+        assert_eq!(record["cursor"], json!(cursor));
+        assert_eq!(
+            record["previous"],
+            json!({
+                "ordinal": ordinal - 1, "sha256": repaired_records[ordinal - 2]["sha256"],
+            })
+        );
+    }
+    assert!(repaired["next_after"].is_null());
+    for page in [&archive_first, &archive_tail] {
+        let retried: Value = post(page)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(retried, complete);
+    }
+    assert_eq!(history_gap_page(&client, &url, "limit=6").await, repaired);
+    assert_eq!(status().await["snapshot_ref"], json!(current.reference));
+
+    source.slot.store(124, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    let seventh = Gap {
+        from: 122,
+        to: 123,
+        reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    };
+    let published = parser.current(&chain.key).unwrap();
+    assert_eq!(
+        published.reference.writer_epoch,
+        current.reference.writer_epoch
+    );
+    assert_eq!(
+        published.reference.journal_seq,
+        current.reference.journal_seq + 1
+    );
+    assert_eq!(published.reference.block.number_or_slot, 124);
+    assert_eq!(published.history_gap_archive.as_ref(), Some(&archive_pin));
+    pending_inline.push(seventh.clone());
+    assert_eq!(published.history_gaps, pending_inline);
+    let published_cursor = parser.stores[&chain.key]
+        .lock()
+        .unwrap()
+        .bootstrap_head()
+        .unwrap()
+        .1;
+    assert_eq!(
+        verify_original_units(vec![(published_cursor.clone(), published.clone())])
+            .await
+            .unwrap(),
+        topic_id,
+    );
+    let after_post = wait_for_indexed_gap_page(&client, &url, 7, 7).await;
+    let last_record = &after_post["records"][6];
+    assert_eq!(last_record["ordinal"], 7);
+    assert_eq!(last_record["gap"], json!(seventh));
+    assert_eq!(last_record["reference"], json!(published.reference));
+    assert_eq!(last_record["cursor"], json!(published_cursor));
+    assert_eq!(last_record["previous"], repaired["pin"]);
+    assert_eq!(status().await["snapshot_ref"], json!(published.reference));
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_query).await,
+        archive_first
+    );
+    assert_eq!(
+        history_gap_page(&client, &url, &archive_tail_query).await,
+        archive_tail
+    );
 
     println!(
         "{}",
@@ -477,6 +774,15 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
             "cold_continued_reference": continued.reference,
             "cold_continued_inline_gaps": continued.history_gaps,
             "extended_pin": extended["pin"],
+            "unavailable_archive_kept_owner_ready": true,
+            "unavailable_archive_pending_survived_reopen": true,
+            "pending_archival_inputs_replayed_once": true,
+            "pending_recovery_reference": delayed_reopened.reference,
+            "repaired_archive_tail": repaired["pin"],
+            "online_archive_restored_without_revocation": true,
+            "online_page_retry_verified": true,
+            "continued_after_online_repair": published.reference,
+            "continued_archive_tail": after_post["pin"],
         })
     );
     parser.close().await;

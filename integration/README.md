@@ -372,6 +372,10 @@ python3.11 -B integration/tools/acceptance/parser_field_slo.py \
 
 ### 同一候选的现场接管复验
 
+副本独立放置使用现场接管 v2 用例已有的 `placement` 输入，并增加 `replica_placement` 批准摘要。复验对同一事件读取 Parser 主备的实际 KV 挂载、两台 Router 各自的 mTLS 消费原件，以及每台 Router 的 Linux 采样前后回执。Linux 回执在有主机 PID 和 cgroup 视图的节点上用 `parser_runtime_receipt.py capture --role dex-router --kubernetes-container` 采集。两份 Kubernetes 快照各用 `parser_kubernetes_placement.py --router-instance first NAMESPACE POD CONTAINER --router-instance second NAMESPACE POD CONTAINER` 读取。
+
+用 `parser_field_release.py takeover --replica-placement APPROVAL SHA256` 纳入这个验收。批准使用 `scope: FIELD_PARSER_ROUTER_REPLICA_PLACEMENT_APPROVAL`，绑定候选清单、接管采样、事件、nonce、Parser 放置批准和第一台 Router 批准。以 `{path, sha256}` 固定第二台 Router 批准、采样前后两份 Kubernetes 快照及独立 Provider Node 清单。Node 原件使用 `INDEPENDENT_ROUTER_NODE_INVENTORY`，逐台记录 `provider_id`、`host_id`、`region`、`zone` 和 `zone_id`。两台 Router 必须用各自进程和容器读到同一物理 Topic UUID 和三个已提交检查点。首批八条链全部通过才关闭副本放置待验项。
+
 首批汇总可加 `--field-operational-plan APPROVAL SHA256 INPUTS`，同时提供候选构建清单和独立摘要。批准文件的 `scope` 为 `FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN`，并固定 `manifest_sha256`、`targets_sha256`、`window` 和 `cases`。`window` 使用 UTC 毫秒整数 `start_unix_ms`、`end_unix_ms`。每个用例固定 `chain_key`、`event_id`、`mode`、`max_handoff_ms`、`max_router_recovery_ms` 和 `pins`。`version: 2` 用例还须固定 `max_parser_recovery_ms`，从演练就绪信号计至首次合格 Parser 响应结束。`max_handoff_ms` 覆盖故障保持、恢复、旧主拒绝和后续新主观测，因此可以分别验收恢复速度与完整演练时长。`process_fault`、`ec2_node_fault` 和 `ebs_volume_fault` 仍可使用 v1，`zone_fault` 使用 v2。
 
 `pins` 固定 `policy`、`capture`、`approval`、`writer_checkpoints`、`writer_journal_interval`、`router_consumption` 和同名 `mode` 证据的 SHA-256。EC2、EBS 和可用区用例另固定 `placement` 摘要。本机输入以相同用例名为键，提供上述原始文件的路径，另外填 `old_policy`、`new_policy` 和 `runtime_receipts`，后者为 `[路径, SHA256]` 数组。相对路径从输入文件所在目录解析。采集现场使用同一候选的取证入口，离线复验从原始记录核对进程、故障动作、旧主拒绝、Kafka 写入推进和 Router 实际读取的原生 topic UUID。缺少获批用例的输入、恢复观测不足或超过获批上界时，验收返回非零。结果中的 `operational_takeover_slo` 覆盖获批用例实际采到的区间。完整运行 SLO 另需覆盖设计规定的故障类型及幸存服务容量。

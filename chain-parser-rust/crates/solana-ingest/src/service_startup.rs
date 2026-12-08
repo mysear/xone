@@ -97,11 +97,15 @@ impl Parser {
             let mut store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            let result = if let Some(cursor) = recovery {
-                store.apply_prepared(cursor)
-            } else {
-                store.discard_prepared()
-            };
+            let archive = opened
+                .take_opened_gap_archive()
+                .map_or(Ok(()), |(floor, cursor, pin)| {
+                    store.remember_committed_history_gap_archive(&floor, &cursor, &pin)
+                });
+            let result = archive.and_then(|()| match recovery {
+                Some(cursor) => store.apply_prepared(cursor),
+                None => store.discard_prepared(),
+            });
             store.suspend();
             if result.is_ok() {
                 store.set_authority_deadline(opened.deadline(&self.config));

@@ -1461,7 +1461,12 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
                             Ok(record.ordinal)
                         });
                 match result {
-                    Ok(ordinal) => state.archive_replayed_through = ordinal,
+                    Ok(ordinal) => {
+                        state.archive_replayed_through = ordinal;
+                        if state.last_error == "HISTORY_GAP_LEDGER_PREFIX_PENDING" {
+                            state.last_error.clear();
+                        }
+                    }
                     Err(error) => state.last_error = error.0,
                 }
             }

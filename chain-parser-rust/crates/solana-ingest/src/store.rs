@@ -192,7 +192,25 @@ impl Store {
         reference: &SnapshotRef,
         archive: &HistoryGapArchiveRef,
     ) -> Result<()> {
-        history_gap_ledger::require_archive(self, reference, archive)
+        history_gap_ledger::require_archive(self, reference, Some(archive)).map(|_| ())
+    }
+
+    pub(crate) fn remember_committed_history_gap_archive(
+        &mut self,
+        reference: &SnapshotRef,
+        cursor: &Cursor,
+        archive: &HistoryGapArchiveRef,
+    ) -> Result<()> {
+        history_gap_ledger::remember_committed_archive(self, reference, cursor, archive)
+    }
+
+    pub(crate) fn import_waiting_history_gap_page(
+        &mut self,
+        expected_chain: &str,
+        pin: &LedgerPin,
+        records: &[LedgerRecord],
+    ) -> Result<LedgerImportProgress> {
+        history_gap_ledger::import_waiting_archive_page(self, expected_chain, pin, records)
     }
 
     pub(crate) fn compact_history_gaps(
@@ -274,9 +292,7 @@ impl Store {
     pub(crate) fn validate_unit(&self, s: &Snapshot, kind: &str) -> Result<()> {
         s.validate(&self.owner, self.assignment)?;
         check_import_ready(self, &s.reference.block.chain_key)?;
-        if let Some(archive) = &s.history_gap_archive {
-            self.check_history_gap_archive(&s.reference, archive)?;
-        }
+        history_gap_ledger::require_archive(self, &s.reference, s.history_gap_archive.as_ref())?;
         if kind == "ONLINE_SCOPE_REVOKED" {
             let old: Snapshot = serde_json::from_slice(
                 &self

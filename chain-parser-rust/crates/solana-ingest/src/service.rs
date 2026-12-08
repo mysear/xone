@@ -45,6 +45,26 @@ mod state_control;
 mod chain_workers;
 
 pub type SnapshotSource = Arc<dyn Fn(&Chain) -> Result<Snapshot> + Send + Sync>;
+const MAX_HISTORY_GAP_ARCHIVE_BYTES: usize = 8 << 20;
+
+fn verify_archive_page(
+    page: &crate::store::LedgerPage,
+    pin: &crate::store::LedgerPin,
+    last: u64,
+    topic: &str,
+) -> Result<()> {
+    if page.pin.as_ref() != Some(pin)
+        || page.records.last().map(|record| record.ordinal) != Some(last)
+        || page.next_after != (last < pin.ordinal).then_some(last)
+        || page
+            .records
+            .iter()
+            .any(|record| record.cursor.topic != topic)
+    {
+        return Err(err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"));
+    }
+    Ok(())
+}
 
 /// Restore an independently pinned ledger into an offline owner database.
 pub fn restore_history_gap_archive(
@@ -131,15 +151,10 @@ fn process_history_gap_archive(
         if !metadata.is_file() {
             return Err(err("HISTORY_GAP_ARCHIVE_PAGE_FILE"));
         }
-        let page: LedgerPage = crate::bank_manifest::read_bounded(&path, 8 << 20)
-            .map_err(|_| err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"))?;
-        if page.pin.as_ref() != Some(&pin)
-            || page.records.last().map(|record| record.ordinal) != Some(last)
-            || page.next_after != (last < through).then_some(last)
-            || page.records.iter().any(|record| record.cursor.topic != *topic)
-        {
-            return Err(err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"));
-        }
+        let page: LedgerPage =
+            crate::bank_manifest::read_bounded(&path, MAX_HISTORY_GAP_ARCHIVE_BYTES)
+                .map_err(|_| err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"))?;
+        verify_archive_page(&page, &pin, last, topic)?;
         let imported = match action {
             ArchiveAction::Restore => import_page(&mut store, chain_key, &pin, &page.records)?,
             ArchiveAction::Seal => seal_archive_page(&mut store, chain_key, &pin, &page.records)?,
@@ -1095,7 +1110,10 @@ impl Parser {
                 "/internal/chains/{chain}/history-status",
                 get(history_status).post(history_pause),
             )
-            .route("/internal/chains/{chain}/history-gaps", get(history_gap_ledger))
+            .route(
+                "/internal/chains/{chain}/history-gaps",
+                get(history_gap_ledger).post(restore_waiting_history_gap_page),
+            )
             .route(
                 "/internal/chains/{chain}/history-archive/{dataset}/{revision}/{from}/{to}",
                 get(history_archive_receipt),
@@ -1291,11 +1309,16 @@ fn failure(e: xone_domain::Error) -> (StatusCode, Json<Value>) {
     let status = match e.0.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
         "UNKNOWN_CHAIN" | "SOLANA_DISCOVERY_EVIDENCE_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "HISTORY_GAP_LEDGER_PIN_MISMATCH" => StatusCode::CONFLICT,
+        "HISTORY_GAP_LEDGER_PIN_MISMATCH"
+        | "HISTORY_GAP_LEDGER_PREFIX_PENDING"
+        | "HISTORY_GAP_LEDGER_IMPORT_NOT_WAITING"
+        | "HISTORY_GAP_LEDGER_IMPORT_CONFLICT" => StatusCode::CONFLICT,
         "INVALID_CURSOR"
         | "SOLANA_DISCOVERY_EVIDENCE_REQUEST"
         | "HISTORY_GAP_LEDGER_QUERY"
         | "HISTORY_GAP_LEDGER_PIN_INVALID"
+        | "HISTORY_GAP_ARCHIVE_PAGE_INVALID"
+        | "HISTORY_GAP_LEDGER_IMPORT_PAGE_INVALID"
         | "HISTORY_GAP_LEDGER_PAGE_LIMIT" => StatusCode::BAD_REQUEST,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -1352,6 +1375,71 @@ async fn history_gap_ledger(
         .map_err(|_| failure(err("HISTORY_GAP_LEDGER_WORKER")))?
         .map_err(failure)?;
     Ok(Json(page))
+}
+
+async fn restore_waiting_history_gap_page(
+    State(parser): State<Parser>,
+    Path(chain): Path<String>,
+    request: axum::extract::Request,
+) -> std::result::Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    use crate::store::LedgerPage;
+
+    if parser.config.token.is_empty() {
+        return Err(failure(err("UNAUTHORIZED")));
+    }
+    parser.authorize(request.headers()).map_err(failure)?;
+    if !parser.started.load(Ordering::Acquire) || *parser.stream_stop.borrow() {
+        return Err(failure(err("PARSER_NOT_STARTED")));
+    }
+    let store = parser
+        .stores
+        .get(&chain)
+        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?
+        .clone();
+    let topic = parser
+        .config
+        .config
+        .journal
+        .kafka
+        .topics
+        .get(&chain)
+        .ok_or_else(|| failure(err("KAFKA_TOPIC_CONFIG")))?
+        .clone();
+    let permit = parser
+        .history_gap_reads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("HISTORY_GAP_LEDGER_BUSY")))?;
+    let timeout = Duration::from_millis(parser.config.config.journal.request_timeout_ms);
+    let max_body = MAX_HISTORY_GAP_ARCHIVE_BYTES.min(parser.config.config.api.max_body_bytes);
+    let progress = tokio::time::timeout(timeout, async {
+        let raw = axum::body::to_bytes(request.into_body(), max_body)
+            .await
+            .map_err(|_| err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let page: LedgerPage = serde_json::from_slice(&raw)
+                .map_err(|_| err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"))?;
+            let pin = page
+                .pin
+                .as_ref()
+                .ok_or_else(|| err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"))?;
+            let last = page
+                .records
+                .last()
+                .ok_or_else(|| err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"))?
+                .ordinal;
+            verify_archive_page(&page, pin, last, &topic)?;
+            let mut store = store.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
+            store.import_waiting_history_gap_page(&chain, pin, &page.records)
+        })
+        .await
+        .map_err(|_| err("HISTORY_GAP_LEDGER_WORKER"))?
+    })
+    .await
+    .map_err(|_| failure(err("HISTORY_GAP_LEDGER_DEADLINE")))?
+    .map_err(failure)?;
+    Ok(Json(progress))
 }
 
 async fn discovery_evidence(

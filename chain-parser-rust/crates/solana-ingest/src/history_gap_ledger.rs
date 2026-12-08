@@ -14,6 +14,7 @@ const KEY_PREFIX: &[u8] = b"history-gap-ledger/v1/";
 const MAX_PAGE_RECORDS: usize = 128;
 const MAX_PAGE_BYTES: usize = 8 << 20;
 const PAGE_ENVELOPE_BYTES: usize = 1024;
+const MAX_STATE_BYTES: usize = 8 << 10;
 const MAX_CHUNK_GAPS: usize = 32;
 const TARGET_CHUNK_BYTES: usize = 64 << 10;
 
@@ -53,6 +54,16 @@ struct State {
     queued: u64,
     indexed: u64,
     next_chunk: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaiting_archive: Option<AwaitingArchive>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AwaitingArchive {
+    pin: LedgerPin,
+    reference: SnapshotRef,
+    cursor: Cursor,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -181,21 +192,18 @@ fn load_state(store: &Store, expected_chain: &str) -> Result<Option<State>> {
         .db
         .get_pinned(STATE_KEY)
         .map_err(|_| err("ROCKSDB_READ"))?;
-    if load_import(store, expected_chain)?.is_some() {
-        return if raw.is_some() {
-            Err(err("HISTORY_GAP_LEDGER_CORRUPT"))
-        } else {
-            Ok(None)
-        };
-    }
+    let import = load_import(store, expected_chain)?;
     let Some(raw) = raw else {
+        if import.is_some() {
+            return Ok(None);
+        }
         if has_prefix(store, KEY_PREFIX)? {
             return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
         }
         return Ok(None);
     };
     let bytes = &raw;
-    if bytes.len() > PAGE_ENVELOPE_BYTES {
+    if bytes.len() > MAX_STATE_BYTES {
         return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
     }
     let state: State =
@@ -206,12 +214,34 @@ fn load_state(store: &Store, expected_chain: &str) -> Result<Option<State>> {
             .last_input_sha256
             .as_ref()
             .is_some_and(|digest| !valid_digest(digest))
-        || (state.queued == 0 && (state.head.is_none() || state.last_input_sha256.is_some()))
+        || (state.queued == 0
+            && ((state.head.is_none() && state.awaiting_archive.is_none())
+                || state.last_input_sha256.is_some()))
         || (state.queued != 0 && state.last_input_sha256.is_none())
         || state.indexed > state.queued
         || (state.indexed == state.queued && state.next_chunk != 0)
     {
         return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+    }
+    match &state.awaiting_archive {
+        Some(awaiting) => {
+            if state.head.is_some()
+                || state.indexed != 0
+                || state.next_chunk != 0
+                || !valid_pin(&awaiting.pin)
+                || !valid_awaiting_anchor(
+                    store,
+                    expected_chain,
+                    &awaiting.reference,
+                    &awaiting.cursor,
+                )
+                || import.is_some_and(|import| import.pin != awaiting.pin)
+            {
+                return Err(err("HISTORY_GAP_LEDGER_CORRUPT"));
+            }
+        }
+        None if import.is_some() => return Err(err("HISTORY_GAP_LEDGER_CORRUPT")),
+        None => {}
     }
     Ok(Some(state))
 }
@@ -292,10 +322,79 @@ fn mark_available(
 }
 
 pub fn check_import_ready(store: &Store, expected_chain: &str) -> Result<()> {
-    if load_import(store, expected_chain)?.is_some() {
+    if load_import(store, expected_chain)?.is_some() && load_state(store, expected_chain)?.is_none()
+    {
         return Err(err("HISTORY_GAP_LEDGER_IMPORT_PENDING"));
     }
     Ok(())
+}
+
+fn valid_awaiting_anchor(
+    store: &Store,
+    chain: &str,
+    reference: &SnapshotRef,
+    cursor: &Cursor,
+) -> bool {
+    reference.block.chain_key == chain
+        && chain.starts_with("solana:")
+        && reference.owner_service == store.owner
+        && (1..=store.assignment).contains(&reference.owner_assignment_version)
+        && reference.journal_seq > 0
+        && kafka_cursor(cursor)
+}
+
+pub(super) fn remember_committed_archive(
+    store: &mut Store,
+    reference: &SnapshotRef,
+    cursor: &Cursor,
+    archive: &HistoryGapArchiveRef,
+) -> Result<()> {
+    if store.uncertain {
+        return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+    }
+    let chain = &reference.block.chain_key;
+    archive.validate(chain)?;
+    if !valid_awaiting_anchor(store, chain, reference, cursor) {
+        return Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"));
+    }
+    check_import_ready(store, chain)?;
+    let pin = LedgerPin {
+        ordinal: archive.through,
+        sha256: archive.sha256.clone(),
+    };
+    if let Some(state) = load_state(store, chain)? {
+        if let Some(awaiting) = state.awaiting_archive {
+            // The first observed physical commit anchors the queued suffix.
+            // Reopening this writer must never move that anchor forward.
+            if awaiting.pin != pin
+                || !position_at_or_before(&awaiting.reference, &awaiting.cursor, reference, cursor)
+            {
+                return Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"));
+            }
+        } else {
+            let record = installed_archive_tip(store, reference, archive)?;
+            if !position_at_or_before(&record.reference, &record.cursor, reference, cursor) {
+                return Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"));
+            }
+        }
+        return Ok(());
+    }
+    let state = State {
+        chain_key: chain.clone(),
+        head: None,
+        last_input_sha256: None,
+        queued: 0,
+        indexed: 0,
+        next_chunk: 0,
+        awaiting_archive: Some(AwaitingArchive {
+            pin,
+            reference: reference.clone(),
+            cursor: cursor.clone(),
+        }),
+    };
+    let mut batch = WriteBatch::default();
+    put_json(&mut batch, STATE_KEY, &state)?;
+    store.owner_write(batch)
 }
 
 pub(crate) fn restored_floor(
@@ -329,6 +428,12 @@ pub(super) fn stage(
     batch: &mut WriteBatch,
 ) -> Result<()> {
     let Some(cursor) = cursor.filter(|cursor| !cursor.topic.starts_with("local-owner/")) else {
+        if snapshot.history_gap_archive.is_some()
+            && load_state(store, &snapshot.reference.block.chain_key)?
+                .is_some_and(|state| state.awaiting_archive.is_some())
+        {
+            return Err(err("HISTORY_GAP_LEDGER_PREFIX_UNAVAILABLE"));
+        }
         return Ok(());
     };
     if kind != "ONLINE_BASELINE_COMMIT" || snapshot.history_gaps.is_empty() {
@@ -340,6 +445,19 @@ pub(super) fn stage(
     let scope = scope_fingerprint(&snapshot.reference)?;
     let input = hash(&(&scope, &snapshot.history_gaps))?;
     let state = load_state(store, &snapshot.reference.block.chain_key)?;
+    if let Some(awaiting) = state
+        .as_ref()
+        .and_then(|state| state.awaiting_archive.as_ref())
+    {
+        if !position_at_or_before(
+            &awaiting.reference,
+            &awaiting.cursor,
+            &snapshot.reference,
+            cursor,
+        ) {
+            return Err(err("HISTORY_GAP_LEDGER_COMMIT_ORDER"));
+        }
+    }
     if state
         .as_ref()
         .is_some_and(|old| old.last_input_sha256.as_deref() == Some(input.as_str()))
@@ -366,6 +484,7 @@ pub(super) fn stage(
         queued: 0,
         indexed: 0,
         next_chunk: 0,
+        awaiting_archive: None,
     });
     let sequence = state
         .queued
@@ -430,7 +549,7 @@ pub(crate) fn index_pending(store: &mut Store, expected_chain: &str) -> Result<b
     let Some(mut state) = load_state(store, expected_chain)? else {
         return Ok(false);
     };
-    if state.indexed == state.queued {
+    if state.awaiting_archive.is_some() || state.indexed == state.queued {
         return Ok(false);
     }
     let sequence = state.indexed + 1;
@@ -570,11 +689,25 @@ fn validate_record(expected_chain: &str, ordinal: u64, record: &LedgerRecord) ->
 
 fn consecutive_records(earlier: &LedgerRecord, later: &LedgerRecord) -> bool {
     later.previous.as_ref() == Some(&earlier.pin())
-        && ((earlier.reference == later.reference && earlier.cursor == later.cursor)
-            || (earlier.reference.journal_seq < later.reference.journal_seq
-                && earlier.cursor.topic == later.cursor.topic
-                && earlier.cursor.partition == later.cursor.partition
-                && earlier.cursor.offset < later.cursor.offset))
+        && position_at_or_before(
+            &earlier.reference,
+            &earlier.cursor,
+            &later.reference,
+            &later.cursor,
+        )
+}
+
+fn position_at_or_before(
+    earlier: &SnapshotRef,
+    earlier_cursor: &Cursor,
+    later: &SnapshotRef,
+    later_cursor: &Cursor,
+) -> bool {
+    (earlier == later && earlier_cursor == later_cursor)
+        || (earlier.journal_seq < later.journal_seq
+            && earlier_cursor.topic == later_cursor.topic
+            && earlier_cursor.partition == later_cursor.partition
+            && earlier_cursor.offset < later_cursor.offset)
 }
 
 fn validate_import_records(
@@ -636,8 +769,31 @@ pub fn import_page(
     let encoded_rows = validate_import_records(expected_chain, pin, records)?;
     let first = &records[0];
     let last = &records[records.len() - 1];
-    if let Some(state) = load_state(store, expected_chain)? {
-        if state.head.is_none_or(|head| pin.ordinal > head.ordinal)
+    let mut state = load_state(store, expected_chain)?;
+    let awaiting = state
+        .as_ref()
+        .and_then(|state| state.awaiting_archive.as_ref());
+    if let Some(awaiting) = awaiting {
+        if awaiting.pin != *pin {
+            return Err(err("HISTORY_GAP_LEDGER_IMPORT_CONFLICT"));
+        }
+        if last.ordinal == pin.ordinal
+            && !position_at_or_before(
+                &last.reference,
+                &last.cursor,
+                &awaiting.reference,
+                &awaiting.cursor,
+            )
+        {
+            return Err(err("HISTORY_GAP_LEDGER_IMPORT_CONFLICT"));
+        }
+    } else if let Some(state) = &state {
+        // The requested archive can be an older, immutable prefix of a
+        // local ledger which already includes newer confirmed declarations.
+        if state
+            .head
+            .as_ref()
+            .is_none_or(|head| pin.ordinal > head.ordinal)
             || read_record(store, expected_chain, pin.ordinal)?.0.pin() != *pin
         {
             return Err(err("HISTORY_GAP_LEDGER_IMPORT_CONFLICT"));
@@ -649,14 +805,15 @@ pub fn import_page(
         });
     }
 
-    if store.previous.is_some()
-        || store.cursor.is_some()
-        || store
-            .db
-            .get_pinned(b"online/prepared")
-            .map_err(|_| err("ROCKSDB_READ"))?
-            .is_some()
-        || has_prefix(store, b"journal/")?
+    if awaiting.is_none()
+        && (store.previous.is_some()
+            || store.cursor.is_some()
+            || store
+                .db
+                .get_pinned(b"online/prepared")
+                .map_err(|_| err("ROCKSDB_READ"))?
+                .is_some()
+            || has_prefix(store, b"journal/")?)
     {
         return Err(err("HISTORY_GAP_LEDGER_IMPORT_NOT_COLD"));
     }
@@ -721,18 +878,18 @@ pub fn import_page(
             },
         )?;
     } else {
-        put_json(
-            &mut batch,
-            STATE_KEY,
-            &State {
-                chain_key: expected_chain.into(),
-                head: Some(pin.clone()),
-                last_input_sha256: None,
-                queued: 0,
-                indexed: 0,
-                next_chunk: 0,
-            },
-        )?;
+        let mut installed = state.take().unwrap_or_else(|| State {
+            chain_key: expected_chain.into(),
+            head: None,
+            last_input_sha256: None,
+            queued: 0,
+            indexed: 0,
+            next_chunk: 0,
+            awaiting_archive: None,
+        });
+        installed.head = Some(pin.clone());
+        installed.awaiting_archive = None;
+        put_json(&mut batch, STATE_KEY, &installed)?;
         mark_available(store, &mut batch, expected_chain, pin)?;
         batch.delete(IMPORT_KEY);
     }
@@ -746,6 +903,24 @@ pub fn import_page(
         pin: pin.clone(),
         next_through,
     })
+}
+
+/// Allow imports on an online-configured Store only when a real Kafka commit
+/// has established the missing prefix. Installed pages can be retried safely.
+pub(super) fn import_waiting_archive_page(
+    store: &mut Store,
+    expected_chain: &str,
+    pin: &LedgerPin,
+    records: &[LedgerRecord],
+) -> Result<LedgerImportProgress> {
+    if store.uncertain {
+        return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
+    }
+    let state = load_state(store, expected_chain)?;
+    if state.is_none_or(|state| state.awaiting_archive.is_none() && state.head.is_none()) {
+        return Err(err("HISTORY_GAP_LEDGER_IMPORT_NOT_WAITING"));
+    }
+    import_page(store, expected_chain, pin, records)
 }
 
 /// Certify an independently retained archive against the exact local ledger.
@@ -816,13 +991,12 @@ pub fn seal_archive_page(
     })
 }
 
-pub(super) fn require_archive(
+fn installed_archive_tip(
     store: &Store,
     reference: &SnapshotRef,
     archive: &HistoryGapArchiveRef,
-) -> Result<()> {
+) -> Result<LedgerRecord> {
     let chain = &reference.block.chain_key;
-    archive.validate(chain)?;
     if load_available(store, chain)?.is_none_or(|available| available.ordinal < archive.through) {
         return Err(err("HISTORY_GAP_LEDGER_PREFIX_UNAVAILABLE"));
     }
@@ -833,7 +1007,32 @@ pub(super) fn require_archive(
     {
         return Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"));
     }
-    Ok(())
+    Ok(record)
+}
+
+/// Validate the carried pointer. A true result means the verified prefix is
+/// still missing locally and cannot be used to compact the inline declarations.
+pub(super) fn require_archive(
+    store: &Store,
+    reference: &SnapshotRef,
+    archive: Option<&HistoryGapArchiveRef>,
+) -> Result<bool> {
+    let chain = &reference.block.chain_key;
+    if let Some(awaiting) = load_state(store, chain)?.and_then(|state| state.awaiting_archive) {
+        if archive.is_none_or(|archive| {
+            archive.through != awaiting.pin.ordinal || archive.sha256 != awaiting.pin.sha256
+        }) || (reference != &awaiting.reference
+            && reference.journal_seq <= awaiting.reference.journal_seq)
+        {
+            return Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"));
+        }
+        return Ok(true);
+    }
+    if let Some(archive) = archive {
+        archive.validate(chain)?;
+        installed_archive_tip(store, reference, archive)?;
+    }
+    Ok(false)
 }
 
 pub(super) fn compact(
@@ -845,10 +1044,9 @@ pub(super) fn compact(
     let Some(floor) = floor else {
         return Ok(());
     };
-    if let Some(archive) = &snapshot.history_gap_archive {
-        require_archive(store, floor, archive)?;
-    }
-    if snapshot.history_gaps.is_empty() {
+    if require_archive(store, floor, snapshot.history_gap_archive.as_ref())?
+        || snapshot.history_gaps.is_empty()
+    {
         return Ok(());
     }
     let chain = &snapshot.reference.block.chain_key;
@@ -865,7 +1063,7 @@ pub(super) fn compact(
         through: available.ordinal,
         sha256: available.sha256,
     };
-    require_archive(store, floor, &archived)?;
+    installed_archive_tip(store, floor, &archived)?;
     let mut kept = Vec::new();
     let mut removed = false;
     for gap in std::mem::take(&mut snapshot.history_gaps) {
@@ -918,9 +1116,20 @@ pub(crate) fn read_page(
         return Err(err("HISTORY_GAP_LEDGER_PIN_INVALID"));
     }
     let state = load_state(store, expected_chain)?;
-    let pending = state
+    let awaiting = state
         .as_ref()
-        .is_some_and(|state| state.indexed < state.queued);
+        .and_then(|state| state.awaiting_archive.as_ref());
+    if let (Some(awaiting), Some(pin)) = (awaiting, pin) {
+        return if awaiting.pin == *pin {
+            Err(err("HISTORY_GAP_LEDGER_PREFIX_PENDING"))
+        } else {
+            Err(err("HISTORY_GAP_LEDGER_PIN_MISMATCH"))
+        };
+    }
+    let pending = awaiting.is_some()
+        || state
+            .as_ref()
+            .is_some_and(|state| state.indexed < state.queued);
     let head = state.and_then(|state| state.head);
     let through = pin.cloned().or_else(|| head.clone());
     let Some(through) = through else {
@@ -971,6 +1180,80 @@ pub(crate) fn read_page(
 mod tests {
     use super::*;
     use xone_kafka_transport::Unit;
+
+    #[test]
+    fn missing_archive_keeps_the_first_verified_commit_as_its_anchor() {
+        let snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/solana/baseline.json"))
+                .unwrap();
+        let reference = snapshot.reference;
+        let chain = &reference.block.chain_key;
+        let cursor = Cursor {
+            topic: "test.history-gap-ledger-anchor".into(),
+            partition: 0,
+            offset: 91,
+        };
+        let archive = HistoryGapArchiveRef {
+            through: 2,
+            sha256: "1".repeat(64),
+        };
+        let pin = LedgerPin {
+            ordinal: archive.through,
+            sha256: archive.sha256.clone(),
+        };
+        let path =
+            std::env::temp_dir().join(format!("xone-gap-ledger-anchor-{}", std::process::id()));
+        let open = || {
+            Store::open(
+                &path,
+                &reference.owner_service,
+                reference.owner_assignment_version,
+            )
+            .unwrap()
+        };
+        {
+            let mut store = open();
+            assert_eq!(
+                import_waiting_archive_page(&mut store, chain, &pin, &[])
+                    .unwrap_err()
+                    .0,
+                "HISTORY_GAP_LEDGER_IMPORT_NOT_WAITING"
+            );
+            remember_committed_archive(&mut store, &reference, &cursor, &archive).unwrap();
+        }
+        {
+            let mut store = open();
+            let mut next = reference.clone();
+            next.journal_seq += 1;
+            let mut next_cursor = cursor.clone();
+            next_cursor.offset += 1;
+            remember_committed_archive(&mut store, &next, &next_cursor, &archive).unwrap();
+            let awaiting = load_state(&store, chain)
+                .unwrap()
+                .unwrap()
+                .awaiting_archive
+                .unwrap();
+            assert_eq!(awaiting.reference, reference);
+            assert_eq!(awaiting.cursor, cursor);
+            assert_eq!(
+                remember_committed_archive(&mut store, &reference, &next_cursor, &archive)
+                    .unwrap_err()
+                    .0,
+                "HISTORY_GAP_LEDGER_PIN_MISMATCH"
+            );
+            assert_eq!(
+                require_archive(&store, &next, None).unwrap_err().0,
+                "HISTORY_GAP_LEDGER_PIN_MISMATCH"
+            );
+            let page = read_page(&store, chain, 1, 0, None).unwrap();
+            assert!(page.pending && page.pin.is_none() && page.records.is_empty());
+            assert_eq!(
+                read_page(&store, chain, 1, 0, Some(&pin)).unwrap_err().0,
+                "HISTORY_GAP_LEDGER_PREFIX_PENDING"
+            );
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn pending_chunks_resume_from_the_last_committed_index_after_reopen() {

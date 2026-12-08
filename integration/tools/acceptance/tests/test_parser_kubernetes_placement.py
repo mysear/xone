@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from parser_kubernetes_placement import KubernetesReader, capture_placement, project_instance
+from parser_kubernetes_placement import KubernetesReader, capture_placement, capture_router_placement, project_instance
 
 
 class ParserKubernetesPlacementTests(unittest.TestCase):
@@ -103,6 +103,26 @@ class ParserKubernetesPlacementTests(unittest.TestCase):
         self.pod['spec']['containers'].append(dict(name='sidecar', securityContext=dict(privileged=True)))
         with self.assertRaisesRegex(ValueError, 'PARSER_PLACEMENT_PRIVILEGED_CONTAINER'):
             self.project()
+
+    def test_router_projects_pod_and_node_without_a_persistent_volume(self):
+        # Router replicas do not depend on a local KV volume.
+        self.pod['spec'].pop('volumes')
+        second = deepcopy(self.pod)
+        second['metadata'].update(name='router-1', uid='second-router')
+        second['status']['podIP'] = '10.40.1.18'
+        paths = {
+            ('/api/v1/namespaces/xone/pods/chain-parser-go-0', 'Pod'): self.pod,
+            ('/api/v1/namespaces/xone/pods/router-1', 'Pod'): second,
+            ('/api/v1/nodes/' + self.node_name, 'Node'): self.node,
+        }
+        instances = [('first', 'xone', 'chain-parser-go-0', 'parser'), ('second', 'xone', 'router-1', 'parser')]
+        with patch.object(KubernetesReader, 'get', side_effect=lambda path, kind: paths[path, kind]) as get:
+            observed = capture_router_placement('field-context', 'field-cluster', instances)
+        self.assertEqual(observed['scope'], 'KUBERNETES_ROUTER_PLACEMENT')
+        self.assertEqual(observed['instances']['second']['pod_ip'], '10.40.1.18')
+        self.assertNotIn('mount_path', observed['instances']['first'])
+        self.assertNotIn(self.secret, json.dumps(observed))
+        self.assertEqual(get.call_count, 8)
 
     def test_capture_reads_exact_resources_twice_and_rejects_pod_version_drift(self):
         pod = ('/api/v1/namespaces/xone/pods/chain-parser-go-0', 'Pod')

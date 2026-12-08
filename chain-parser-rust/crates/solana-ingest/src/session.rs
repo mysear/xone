@@ -16,6 +16,7 @@ pub struct Writer {
     producer: Option<KafkaProducer>,
     floor: Option<SnapshotRef>,
     floor_evidence: Option<(String, Vec<Gap>, Option<HistoryGapArchiveRef>)>,
+    opened_gap_archive: Option<(SnapshotRef, Cursor, HistoryGapArchiveRef)>,
     takeover: bool,
     renewed: Instant,
 }
@@ -267,18 +268,18 @@ impl Writer {
                 )?;
             }
             let latest_progress = latest.as_ref().map(|row| (row.unit.snapshot.reference.journal_seq, row.cursor.offset));
-            let latest = latest.map(|row| row.unit);
-            let (floor, pending) = tokio::time::timeout(budget, async {
+            let (floor, pending, latest_current_assignment) = tokio::time::timeout(budget, async {
                 if warm.is_some() {
                     pg.check(&lease, 0).await?;
                 }
                 if let Some(reference) = previous.as_ref().filter(|r| r.journal_seq != 0) {
                     pg.check_journal_assignment(&lease, reference).await?;
                 }
-                let latest_reference = latest.as_ref().map(|unit| &unit.snapshot.reference);
-                if let Some(reference) = latest_reference {
-                    pg.check_journal_assignment(&lease, reference).await?;
-                }
+                let latest_reference = latest.as_ref().map(|row| &row.unit.snapshot.reference);
+                let latest_current_assignment = match latest_reference {
+                    Some(reference) => pg.check_journal_assignment(&lease, reference).await?,
+                    None => false,
+                };
                 // PG can allocate a generation before Kafka commits, and Kafka can
                 // commit before PG projects the sequence. Compare PG's committed
                 // sequence and the exact local commitment before any recovery write.
@@ -309,18 +310,35 @@ impl Writer {
                 } else {
                     None
                 };
-                Ok::<_, xone_domain::Error>((floor, pending))
+                Ok::<_, xone_domain::Error>((floor, pending, latest_current_assignment))
             })
             .await
             .map_err(|_| err("CONTROL_DEADLINE"))??;
-            let floor_evidence = latest
+            let observed_floor = latest
                 .as_ref()
-                .filter(|unit| floor.as_ref() == Some(&unit.snapshot.reference))
-                .map(|unit| (
-                    unit.snapshot.source.clone(),
-                    unit.snapshot.history_gaps.clone(),
-                    unit.snapshot.history_gap_archive.clone(),
-                ));
+                .filter(|row| floor.as_ref() == Some(&row.unit.snapshot.reference));
+            let floor_evidence = observed_floor.map(|row| {
+                let snapshot = &row.unit.snapshot;
+                (
+                    snapshot.source.clone(),
+                    snapshot.history_gaps.clone(),
+                    snapshot.history_gap_archive.clone(),
+                )
+            });
+            let opened_gap_archive = observed_floor
+                .filter(|row| {
+                    latest_current_assignment
+                        && matches!(
+                            row.unit.kind.as_str(),
+                            "ONLINE_BASELINE_COMMIT" | "ONLINE_SCOPE_REVOKED"
+                        )
+                })
+                .and_then(|row| {
+                    let snapshot = &row.unit.snapshot;
+                    snapshot.history_gap_archive.as_ref().map(|archive| {
+                        (snapshot.reference.clone(), row.cursor.clone(), archive.clone())
+                    })
+                });
             let mut recovery = None;
             let mut retry = None;
             if let Some(p) = pending {
@@ -359,7 +377,7 @@ impl Writer {
                     }
                 }
                 if recovery.is_none() && p.kind == "ONLINE_SCOPE_REVOKED" {
-                    if let Some(actual) = latest {
+                    if let Some(actual) = latest.map(|row| row.unit) {
                         let predecessor = revocation_predecessor(&p)?;
                         if predecessor == actual.snapshot && actual.kind == "ONLINE_BASELINE_COMMIT"
                         {
@@ -384,6 +402,7 @@ impl Writer {
                 producer: Some(producer),
                 floor,
                 floor_evidence,
+                opened_gap_archive,
                 takeover: true,
                 renewed: acquire_started,
             };
@@ -477,6 +496,12 @@ impl Writer {
         self.floor_evidence
             .as_ref()
             .map(|(source, gaps, archive)| (source.as_str(), gaps.as_slice(), archive.as_ref()))
+    }
+
+    pub(super) fn take_opened_gap_archive(
+        &mut self,
+    ) -> Option<(SnapshotRef, Cursor, HistoryGapArchiveRef)> {
+        self.opened_gap_archive.take()
     }
 
     pub fn revocation(&self, old: &Snapshot) -> Result<Unit> {

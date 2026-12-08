@@ -73,6 +73,17 @@ class ParserRuntimeReceiptTests(unittest.TestCase):
         self.assertEqual((code, stdout), (1, ''))
         self.assertIn(reason, stderr)
 
+    def test_router_workload_receipt_requires_exact_linux_container_identity(self):
+        receipt = self.offline_observation()
+        identity = {key: self.candidate['artifacts']['dex-router'][key] for key in ('sha256', 'size_bytes')}
+        receipt.update(version=2, role='dex-router', executable=identity, container_id='3' * 64)
+        digest = artifact(self.receipt_path, receipt)
+        code, stdout, stderr = self.verify(digest)
+        self.assertEqual((code, stderr), (0, ''))
+        self.assertEqual(json.loads(stdout), receipt)
+        altered = dict(receipt, container_id='unbound')
+        self.assert_rejected(self.verify(artifact(self.receipt_path, altered)), 'invalid runtime container identity')
+
     def test_offline_receipt_rejects_tampering_and_wrong_candidate_role(self):
         receipt = self.offline_observation()
         digest = artifact(self.receipt_path, receipt)
