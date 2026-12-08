@@ -4,7 +4,10 @@ use super::*;
 // broker. The runner tears down that broker and its topics after the test.
 const BAD_TOPIC: &str = "test.rust-startup-post-open-a";
 const GOOD_TOPIC: &str = "test.rust-startup-post-open-b";
+// Provision both topics for the finalized takeover test. The second must be
+// empty and represents a configuration pointing to a different topic.
 const FINALIZED_TAKEOVER_TOPIC: &str = "test.rust-finalized-rpc-takeover";
+const EMPTY_REPLACEMENT_TOPIC: &str = "test.rust-replacement-cold";
 
 fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&Chain, &str)]) {
     let dsn_path =
@@ -29,22 +32,23 @@ fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&C
     cfg.config.journal.kafka.transaction_timeout_ms = 4_000;
 }
 
-async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
+async fn takeover_tail(parser: &Parser, topic: &'static str) -> Option<SnapshotRef> {
     let brokers = parser.config.config.journal.kafka.brokers.clone();
     let max_bytes = parser.config.config.journal.max_payload_bytes;
     tokio::task::spawn_blocking(move || {
-        let (latest, _) = xone_kafka_transport::tail(
-            &brokers,
-            FINALIZED_TAKEOVER_TOPIC,
-            max_bytes,
-            128,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        latest.unwrap().snapshot.reference
+        let (latest, _) =
+            xone_kafka_transport::tail(&brokers, topic, max_bytes, 128, Duration::from_secs(5))
+                .unwrap();
+        latest.map(|unit| unit.snapshot.reference)
     })
     .await
     .unwrap()
+}
+
+async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
+    takeover_tail(parser, FINALIZED_TAKEOVER_TOPIC)
+        .await
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -133,11 +137,50 @@ async fn finalized_rpc_takeover_rejects_stale_and_conflicting_source_at_the_kafk
     );
 
     successor.close().await;
+    let closed_tip = finalized_takeover_tail(&successor).await;
+    assert!(closed_tip.journal_seq >= recovered.reference.journal_seq);
+    assert!(takeover_tail(&successor, EMPTY_REPLACEMENT_TOPIC)
+        .await
+        .is_none());
+
+    let (_, replacement_path) = configuration(vec![chain.clone()]);
+    let mut wrong_topic = successor.config.as_ref().clone();
+    wrong_topic.config.state.path = replacement_path.to_string_lossy().into();
+    wrong_topic.config.control.instance_id = format!("{unique}-replacement");
+    wrong_topic
+        .config
+        .journal
+        .kafka
+        .topics
+        .insert(chain.key.clone(), EMPTY_REPLACEMENT_TOPIC.into());
+    let replacement = Parser::new(wrong_topic).unwrap();
+    assert_eq!(
+        replacement.start().await.unwrap_err().0,
+        "JOURNAL_COMMITTED_FLOOR_MISSING"
+    );
+    assert_eq!(
+        chain_status(&replacement, &chain.key).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(replacement.writers[&chain.key].lock().await.is_none());
+    {
+        let store = replacement.stores[&chain.key].lock().unwrap();
+        assert!(store.persisted_snapshot().unwrap().is_none());
+        assert!(store.prepared().unwrap().is_none());
+    }
+    assert!(takeover_tail(&replacement, EMPTY_REPLACEMENT_TOPIC)
+        .await
+        .is_none());
+    assert_eq!(finalized_takeover_tail(&replacement).await, closed_tip);
+
+    replacement.close().await;
     server.abort();
     let _ = server.await;
+    drop(replacement);
     drop(successor);
     std::fs::remove_dir_all(old_path).unwrap();
     std::fs::remove_dir_all(new_path).unwrap();
+    std::fs::remove_dir_all(replacement_path).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

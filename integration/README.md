@@ -507,6 +507,21 @@ XONE_PARSER_STANDBY_PROCESS_TEST=1 \
 
 报告写入 `standby-follow/report.json`，记录同一宿主机的受控复验。
 
+### Kafka 日志裁剪后的接管
+
+在隔离 PostgreSQL 和 Kafka 中启动正常 Go Parser，留存已提交检查点。停主后通过 `DeleteRecords` 完全裁剪原 topic。用空 KV 启动新主时，核对新主实际取得租约并报告 `JOURNAL_COMMITTED_FLOOR_MISSING`，同时确认 PostgreSQL 提交水位和 Kafka 尾端均未推进。随后从原 KV 重启并推进来源，接管须在同一 topic 上发布新基线。报告包含裁剪前后的 Topic ID、偏移、控制面水位和检查点。
+
+```sh
+XONE_PARSER_KAFKA_LOSS_TEST=1 \
+  XONE_KAFKA_LOSS_GO_PARSER=/path/to/chain-parser-go \
+  XONE_KAFKA_LOSS_SOURCE_EVIDENCE=/path/to/source-evidence \
+  XONE_KAFKA_LOSS_ARTIFACTS=/path/to/new-local-artifacts \
+  python3.11 -B -m unittest discover -s integration/tools/acceptance/tests \
+  -p test_parser_kafka_loss_process.py -v
+```
+
+Rust 普通 finalized RPC 的真实接管回归还检查空盘误配到另一个全新 topic。为 `finalized_rpc_takeover_rejects_stale_and_conflicting_source_at_the_kafka_tip` 准备隔离的 PostgreSQL 和 Kafka，以及两个空的单分区 topic `test.rust-finalized-rpc-takeover`、`test.rust-replacement-cold`。该用例验证替换日志保持为空、旧日志保留原提交尾端。
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)

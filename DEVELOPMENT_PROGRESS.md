@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新日期为 2026-12-08。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新日期为 2026-12-09。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -489,6 +489,18 @@ Rust 普通 finalized RPC 路径在创世指纹和候选状态通过校验后打
 新增的 Rust 独立环境用例使用真实 PostgreSQL 和 Kafka，通过 `read_committed` 复读核对空盘备主接管。Kafka 水位为槽 `103` 时，落后的槽 `100`、同槽身份冲突及祖先不一致的较新候选均被拒绝。匹配原锚点后取得新写者代际，随后推进到槽 `106` 并保留 `104–105` 的历史缺口。 [Rust 接管报告](integration/artifacts/local/parser-round45.TQauGbUh/rust-authority-summary.json)
 
 首批主网解析覆盖仍为 13/16。当前封版等待 Solana 同节点主网 Bank 与独立 finalized 见证、旧 Slipstream 状态证明、获批独立故障域及同候选的八链主网 SLO。
+
+### 解析阶段集中验收第四十六轮（2026-12-09）
+
+Go 和 Rust 在安装 Kafka 写者及处理待提交记录前核对 `read_committed` 尾部、PostgreSQL 提交序号与本地已提交引用。留存尾部必须覆盖两个水位。同一序号的完整引用必须相同，已提交代际不得倒退。Kafka 尾部可以领先 PostgreSQL 投影，保留事务已提交而投影尚未来得及更新的恢复路径。
+
+恢复扫描区分从起点确认无提交的日志和完全裁剪后的空窗口。已知提交水位却找不到对应尾部时，空盘备主停止接管。完全裁剪后，原库只有在已提交序号与 PostgreSQL 精确一致且没有待提交记录时才可从当前可信来源重建。裁剪前的待提交记录如果无法确认是否已写入 Kafka，将继续留存以供对账。
+
+真实本地 Go、PostgreSQL 和 Kafka 联验通过。完全裁剪同一 topic 后，最早和最新 offset 均为 `8`。空盘备主取得租约后报告 `JOURNAL_COMMITTED_FLOOR_MISSING` 并退出。Kafka 偏移和 PostgreSQL 提交序号 `2` 保持原值。使用原 KV 重启后，正常 owner 对齐 finalized 区块 `102`，发布序号 `3` 的基线，独立观察器复核了实际启用的 Kafka `read_committed` 检查点。 [Go 接管记录](integration/artifacts/local/parser-round46/go-kafka-retention-final/summary.json) · [复验入口](integration/README.md#kafka-日志裁剪后的接管)
+
+真实本地 Rust、PostgreSQL 和 Kafka 联验通过。旧主提交后，空盘备主连接另一个全新 topic，正常启动入口拒绝接管。`read_committed` 复读确认新 topic 为空，旧 topic 尾端未变。Go 定向回归、Rust Solana 库 111 项回归及 Kafka transport 3 项回归通过。完全裁剪后保留不确定待提交记录的分支由水位门禁的定向用例覆盖。 [Rust 接管记录](integration/artifacts/local/parser-round46/rust-authority-summary.json) · [Rust 库回归](integration/artifacts/local/parser-round46/rust-solana-final.log)
+
+首批主网解析覆盖仍为 13/16。Solana 三组主网同节点证据、旧 Slipstream 窗口状态证明、独立故障域和八链同窗 SLO 继续按解析封版条件核对。
 
 ### 交付效率复盘（2026-12-08）
 

@@ -87,3 +87,58 @@ func TestFinalizedBaselineRespectsCommittedWriterFloor(t *testing.T) {
 		})
 	}
 }
+
+func TestCommittedRecoveryFloorRequiresMatchingWatermarks(t *testing.T) {
+	var empty domain.SnapshotRef
+	committed := domain.SnapshotRef{
+		Block:      domain.BlockRef{ChainKey: "evm:31337", Number: 102, Hash: "committed"},
+		JournalSeq: 8, WriterEpoch: 4, OnlineGeneration: 3, CanonicalEpoch: 2,
+	}
+	older, conflicting, advanced, epochRegression := committed, committed, committed, committed
+	older.JournalSeq--
+	conflicting.Block.Hash = "different"
+	advanced.JournalSeq++
+	advanced.Block.Number++
+	advanced.Block.Hash = "advanced"
+	epochRegression.JournalSeq++
+	epochRegression.CanonicalEpoch--
+	for _, tc := range []struct {
+		name         string
+		pg           uint64
+		local        domain.SnapshotRef
+		tail         domain.SnapshotRef
+		fullyExpired bool
+		hasPrepare   bool
+		want         domain.SnapshotRef
+		wantErr      string
+	}{
+		{name: "first commit"},
+		{name: "first uncommitted prepare with proven full empty prefix", hasPrepare: true},
+		{name: "fresh store cannot identify a fully expired journal", fullyExpired: true, wantErr: "JOURNAL_COMMITTED_FLOOR_MISSING"},
+		{name: "cold owner lost journal", pg: 8, fullyExpired: true, wantErr: "JOURNAL_COMMITTED_FLOOR_MISSING"},
+		{name: "stale local after full retention", pg: 8, local: older, fullyExpired: true, wantErr: "JOURNAL_COMMITTED_FLOOR_MISSING"},
+		{name: "unconfirmed local ahead of postgres without tail", pg: 7, local: committed, fullyExpired: true, wantErr: "JOURNAL_COMMITTED_FLOOR_MISSING"},
+		{name: "local exact floor after full retention", pg: 8, local: committed, fullyExpired: true, want: committed},
+		{name: "warm owner found empty replacement journal", pg: 8, local: committed, wantErr: "JOURNAL_COMMITTED_FLOOR_MISSING"},
+		{name: "local exact floor cannot prove expired prepare", pg: 8, local: committed, fullyExpired: true, hasPrepare: true, wantErr: "JOURNAL_PENDING_COMMIT_UNPROVEN"},
+		{name: "short retained tail below postgres", pg: 8, tail: older, wantErr: "JOURNAL_COMMITTED_FLOOR_CONFLICT"},
+		{name: "short retained tail below local", pg: 7, local: committed, tail: older, wantErr: "JOURNAL_COMMITTED_FLOOR_CONFLICT"},
+		{name: "same sequence conflict", pg: 8, local: committed, tail: conflicting, wantErr: "JOURNAL_COMMITTED_FLOOR_CONFLICT"},
+		{name: "retained epoch regression", pg: 8, local: committed, tail: epochRegression, wantErr: "JOURNAL_COMMITTED_FLOOR_CONFLICT"},
+		{name: "exact retained floor", pg: 8, local: committed, tail: committed, want: committed},
+		{name: "kafka committed before postgres", pg: 8, local: committed, tail: advanced, want: advanced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref, err := selectCommittedRecoveryFloor(tc.pg, tc.local, tc.tail, tc.fullyExpired, tc.hasPrepare)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr || ref != empty {
+					t.Fatalf("want %s without a usable floor, got %+v and %v", tc.wantErr, ref, err)
+				}
+				return
+			}
+			if err != nil || ref != tc.want {
+				t.Fatalf("want floor %+v, got %+v and %v", tc.want, ref, err)
+			}
+		})
+	}
+}

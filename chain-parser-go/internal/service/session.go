@@ -94,34 +94,42 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	var tailCursor journal.Cursor
 	var matched *journal.TailMatch
 	var anchor *standbyTakeoverProof
+	fullyExpired := false
 	if pending == nil {
 		latest, tailCursor, anchor = session.standbyTail(kctx)
-		if latest == nil {
-			latest, tailCursor, e = producer.Tail(kctx)
+	}
+	if latest == nil {
+		var sequence uint64
+		if pending != nil {
+			sequence = pending.Snapshot.Reference.JournalSeq
 		}
-	} else {
-		latest, tailCursor, matched, e = producer.TailWithSequence(kctx, pending.Snapshot.Reference.JournalSeq)
+		recovery, err := producer.ReadRecoveryTail(kctx, sequence)
+		if err != nil {
+			return nil, err
+		}
+		latest, tailCursor, matched, fullyExpired = recovery.Latest, recovery.Cursor, recovery.Prepared, recovery.FullyExpired
 	}
-	if e != nil {
-		return nil, e
-	}
-	session.store.SetAuthorityDeadline(acquireStarted.Add(time.Duration(s.cfg.Config.Control.LeaseTTLMS) * time.Millisecond))
-	session.floor = session.store.DurableRef()
-	if session.floor.JournalSeq != 0 {
-		if _, e = pg.CheckJournalAssignment(kctx, lease, session.floor); e != nil {
+	local := session.store.DurableRef()
+	if local.JournalSeq != 0 {
+		if _, e = pg.CheckJournalAssignment(kctx, lease, local); e != nil {
 			return nil, e
 		}
 	}
+	var tail domain.SnapshotRef
 	if latest != nil {
-		ref := latest.Snapshot.Reference
-		if _, e = pg.CheckJournalAssignment(kctx, lease, ref); e != nil {
+		tail = latest.Snapshot.Reference
+		if _, e = pg.CheckJournalAssignment(kctx, lease, tail); e != nil {
 			return nil, e
 		}
-		session.floor = ref
 		if latest.Kind == "REORG_BEGIN" || latest.Kind == "ONLINE_SCOPE_REVOKED" {
 			session.reorgUnresolved = latest.Kind
 		}
 	}
+	session.floor, e = selectCommittedRecoveryFloor(lease.JournalSeq, local, tail, fullyExpired, pending != nil)
+	if e != nil {
+		return nil, e
+	}
+	session.store.SetAuthorityDeadline(acquireStarted.Add(time.Duration(s.cfg.Config.Control.LeaseTTLMS) * time.Millisecond))
 	if pending != nil {
 		current, err := pg.CheckJournalAssignment(kctx, lease, pending.Snapshot.Reference)
 		if err != nil {
@@ -155,6 +163,29 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	}
 	return session, nil
 }
+
+// A fully expired tail still permits HEAD_FIRST from a durable local commit
+// that matches the control-plane watermark. A retained tail must agree with or
+// extend that commit. PostgreSQL can lag Kafka after a crash after commit.
+func selectCommittedRecoveryFloor(committedSeq uint64, local, tail domain.SnapshotRef, fullyExpired, hasPrepare bool) (domain.SnapshotRef, error) {
+	if tail.JournalSeq == 0 {
+		if fullyExpired && hasPrepare {
+			return domain.SnapshotRef{}, errors.New("JOURNAL_PENDING_COMMIT_UNPROVEN")
+		}
+		expectsCommittedHistory := committedSeq != 0
+		if local.JournalSeq != committedSeq || fullyExpired != expectsCommittedHistory {
+			return domain.SnapshotRef{}, errors.New("JOURNAL_COMMITTED_FLOOR_MISSING")
+		}
+		return local, nil
+	}
+	if tail.JournalSeq < max(committedSeq, local.JournalSeq) ||
+		tail.JournalSeq == local.JournalSeq && tail != local ||
+		tail.WriterEpoch < local.WriterEpoch || tail.OnlineGeneration < local.OnlineGeneration || tail.CanonicalEpoch < local.CanonicalEpoch {
+		return domain.SnapshotRef{}, errors.New("JOURNAL_COMMITTED_FLOOR_CONFLICT")
+	}
+	return tail, nil
+}
+
 func (w *writerSession) baseline(ctx context.Context, snapshot *domain.Snapshot, fork bool) error {
 	floor := w.floor
 	local := w.store.DurableRef()

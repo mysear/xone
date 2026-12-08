@@ -676,7 +676,7 @@ pub fn tail(
     max_records: usize,
     timeout: Duration,
 ) -> Result<(Option<Unit>, Cursor)> {
-    let (unit, cursor, _) = read_tail(
+    let TailRead { unit, cursor, .. } = read_tail(
         &BrokerConnection::plaintext(brokers),
         topic,
         max_bytes,
@@ -726,7 +726,12 @@ pub fn standby_checkpoint_with_connection(
     {
         return Err(err("JOURNAL_CURSOR_INVALID"));
     }
-    let (unit, cursor, position) = read_tail(
+    let TailRead {
+        unit,
+        cursor,
+        position,
+        ..
+    } = read_tail(
         connection,
         topic,
         max_bytes,
@@ -797,8 +802,40 @@ pub fn owner_replay_tail_with_connection(
     timeout: Duration,
     sequence: Option<u64>,
 ) -> Result<(Option<TailMatch>, Option<TailMatch>)> {
+    let replay = owner_replay_tail_with_metadata(
+        connection,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        sequence,
+    )?;
+    Ok((replay.latest, replay.matched))
+}
+
+pub struct OwnerTailReplay {
+    pub latest: Option<TailMatch>,
+    pub matched: Option<TailMatch>,
+    /// Both partition watermarks coincide above the origin. Earlier commits
+    /// may have existed even though there are no retained records now.
+    pub fully_clipped: bool,
+}
+
+pub fn owner_replay_tail_with_metadata(
+    connection: &BrokerConnection,
+    topic: &str,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    sequence: Option<u64>,
+) -> Result<OwnerTailReplay> {
     let mut matched: Option<TailMatch> = None;
-    let (latest, cursor, position) = read_tail(
+    let TailRead {
+        unit,
+        cursor,
+        position,
+        fully_clipped,
+    } = read_tail(
         connection,
         topic,
         max_bytes,
@@ -817,14 +854,15 @@ pub fn owner_replay_tail_with_connection(
             Ok(())
         },
     )?;
-    Ok((
-        latest.map(|unit| TailMatch {
+    Ok(OwnerTailReplay {
+        latest: unit.map(|unit| TailMatch {
             unit,
             cursor,
             position,
         }),
         matched,
-    ))
+        fully_clipped,
+    })
 }
 
 /// Verify a standby's exact first transaction, then replay through the
@@ -837,7 +875,12 @@ pub fn owner_replay_from_anchor(
     max_records: usize,
     deadline: std::time::Instant,
 ) -> Result<TailMatch> {
-    let (latest, cursor, position) = read_tail(
+    let TailRead {
+        unit,
+        cursor,
+        position,
+        ..
+    } = read_tail(
         connection,
         topic,
         max_bytes,
@@ -848,7 +891,7 @@ pub fn owner_replay_from_anchor(
         |_, _, _| Ok(()),
     )?;
     Ok(TailMatch {
-        unit: latest.ok_or_else(|| err("KAFKA_WARM_ANCHOR_MISSING"))?,
+        unit: unit.ok_or_else(|| err("KAFKA_WARM_ANCHOR_MISSING"))?,
         cursor,
         position,
     })
@@ -918,7 +961,11 @@ fn checkpoint_at_with_policy(
     if cursor.partition != 0 || cursor.offset < 1 {
         return Err(err("JOURNAL_CURSOR_INVALID"));
     }
-    let (unit, actual, _) = read_tail(
+    let TailRead {
+        unit,
+        cursor: actual,
+        ..
+    } = read_tail(
         connection,
         &cursor.topic,
         max_bytes,
@@ -1024,6 +1071,13 @@ fn warm_tail_requires_a_shorter_scan_and_exact_physical_unit() {
     assert!(warm_start(&anchor, "journal", 2, 25).is_err());
 }
 
+struct TailRead {
+    unit: Option<Unit>,
+    cursor: Cursor,
+    position: Option<UnitPosition>,
+    fully_clipped: bool,
+}
+
 fn read_tail(
     connection: &BrokerConnection,
     topic: &str,
@@ -1033,7 +1087,7 @@ fn read_tail(
     bounds: TailBounds<'_>,
     policy: TailPolicy<'_>,
     mut observe: impl FnMut(&Unit, &Cursor, &UnitPosition) -> Result<()>,
-) -> Result<(Option<Unit>, Cursor, Option<UnitPosition>)> {
+) -> Result<TailRead> {
     let (checkpoint_offset, warm, deadline) = match bounds {
         TailBounds::Full => (None, None, None),
         TailBounds::Exact(offset) => (Some(offset), None, None),
@@ -1083,7 +1137,12 @@ fn read_tail(
         offset: high,
     };
     if low == high {
-        return Ok((None, cursor, None));
+        return Ok(TailRead {
+            unit: None,
+            cursor,
+            position: None,
+            fully_clipped: low > 0,
+        });
     }
     loop {
         let wait = tail_remaining(Some(deadline), timeout)?.min(Duration::from_millis(100));
@@ -1170,7 +1229,12 @@ fn read_tail(
     if latest.is_none() && (checkpoint_offset.is_some() || start != 0 || saw_committed_record) {
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
     }
-    Ok((latest, cursor, latest_position))
+    Ok(TailRead {
+        unit: latest,
+        cursor,
+        position: latest_position,
+        fully_clipped: false,
+    })
 }
 
 fn validate_owner(old: &SnapshotRef, new: &SnapshotRef) -> Result<()> {

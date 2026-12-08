@@ -8,8 +8,8 @@ use xone_config::{Chain, ConfigSnapshot};
 use xone_control::{Lease, Postgres};
 use xone_domain::{err, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{
-    encode_unit, owner_replay_from_anchor, owner_replay_tail_with_connection, Cursor,
-    KafkaProducer, Unit,
+    encode_unit, owner_replay_from_anchor, owner_replay_tail_with_metadata, Cursor, KafkaProducer,
+    OwnerTailReplay, Unit,
 };
 pub struct Writer {
     pub lease: Lease,
@@ -30,18 +30,53 @@ fn warm_floor_is_current(
         || floor.writer_epoch >= lease.writer_epoch
         || floor.online_generation < lease.generation
         || floor.canonical_epoch < lease.canonical_epoch
-        || floor.journal_seq < lease.journal_seq
     {
         return false;
     }
-    previous
-        .filter(|reference| reference.journal_seq != 0)
-        .is_none_or(|previous| {
-            floor.writer_epoch >= previous.writer_epoch
-                && floor.online_generation >= previous.online_generation
-                && floor.canonical_epoch >= previous.canonical_epoch
-                && (floor.journal_seq > previous.journal_seq || floor == previous)
+    check_retained_journal_floor(lease.journal_seq, previous, floor).is_ok()
+}
+
+fn check_retained_journal_floor(
+    pg_sequence: u64,
+    local: Option<&SnapshotRef>,
+    tail: &SnapshotRef,
+) -> Result<()> {
+    let local = local.filter(|reference| reference.journal_seq != 0);
+    if tail.journal_seq < pg_sequence
+        || local.is_some_and(|previous| {
+            tail.journal_seq < previous.journal_seq
+                || tail.writer_epoch < previous.writer_epoch
+                || tail.online_generation < previous.online_generation
+                || tail.canonical_epoch < previous.canonical_epoch
+                || (tail.journal_seq == previous.journal_seq && tail != previous)
         })
+    {
+        return Err(err("JOURNAL_COMMITTED_FLOOR_CONFLICT"));
+    }
+    Ok(())
+}
+
+fn recovery_journal_floor<'a>(
+    pg_sequence: u64,
+    local: Option<&'a SnapshotRef>,
+    tail: Option<&'a SnapshotRef>,
+    fully_clipped: bool,
+    has_pending: bool,
+) -> Result<&'a SnapshotRef> {
+    if let Some(tail) = tail {
+        check_retained_journal_floor(pg_sequence, local, tail)?;
+        return Ok(tail);
+    }
+    if fully_clipped && has_pending {
+        return Err(err("JOURNAL_PENDING_COMMIT_UNPROVEN"));
+    }
+    // An expired log needs a durable local commit at the exact PG watermark.
+    // A full scan that proves no commits from the origin is only a fresh start.
+    let local_sequence = local.map_or(0, |reference| reference.journal_seq);
+    if local_sequence != pg_sequence || fully_clipped != (pg_sequence != 0) {
+        return Err(err("JOURNAL_COMMITTED_FLOOR_MISSING"));
+    }
+    local.ok_or_else(|| err("EMPTY_JOURNAL_INITIAL_REFERENCE_REQUIRED"))
 }
 impl Writer {
     pub(crate) async fn open(
@@ -136,9 +171,17 @@ impl Writer {
                     Some((latest, (anchor.cursor.offset, begin)))
                 });
                 if let Some((latest, offsets)) = warm {
-                    return Ok((producer, Some(latest), None, Some(offsets)));
+                    return Ok((
+                        producer,
+                        OwnerTailReplay {
+                            latest: Some(latest),
+                            matched: None,
+                            fully_clipped: false,
+                        },
+                        Some(offsets),
+                    ));
                 }
-                let (latest, matched) = owner_replay_tail_with_connection(
+                let replay = owner_replay_tail_with_metadata(
                     &connection,
                     topic,
                     max_bytes,
@@ -146,11 +189,16 @@ impl Writer {
                     timeout,
                     prepared_sequence,
                 )?;
-                Ok::<_, xone_domain::Error>((producer, latest, matched, None))
+                Ok::<_, xone_domain::Error>((producer, replay, None))
             })
             .await
             .map_err(|_| err("KAFKA_INIT_TASK"))?;
-            let (producer, latest, matched, warm) = opened?;
+            let (producer, replay, warm) = opened?;
+            let OwnerTailReplay {
+                latest,
+                matched,
+                fully_clipped,
+            } = replay;
             let latest_progress = latest.as_ref().map(|row| (row.unit.snapshot.reference.journal_seq, row.cursor.offset));
             let latest = latest.map(|row| row.unit);
             let (floor, pending) = tokio::time::timeout(budget, async {
@@ -160,13 +208,21 @@ impl Writer {
                 if let Some(reference) = previous.as_ref().filter(|r| r.journal_seq != 0) {
                     pg.check_journal_assignment(&lease, reference).await?;
                 }
-                let floor = if let Some(u) = &latest {
-                    let reference = &u.snapshot.reference;
+                let latest_reference = latest.as_ref().map(|unit| &unit.snapshot.reference);
+                if let Some(reference) = latest_reference {
                     pg.check_journal_assignment(&lease, reference).await?;
-                    reference.clone()
-                } else {
-                    previous.ok_or_else(|| err("EMPTY_JOURNAL_INITIAL_REFERENCE_REQUIRED"))?
-                };
+                }
+                // PG can allocate a generation before Kafka commits, and Kafka can
+                // commit before PG projects the sequence. Compare PG's committed
+                // sequence and the exact local commitment before any recovery write.
+                let floor = recovery_journal_floor(
+                    lease.journal_seq,
+                    previous.as_ref(),
+                    latest_reference,
+                    fully_clipped,
+                    pending.is_some(),
+                )?
+                .clone();
                 // A prepare from a previous assignment can never be applied
                 // or republished by the new assignment, even if it committed.
                 let pending = if let Some(intent) = pending {
@@ -440,4 +496,121 @@ fn warm_floor_requires_current_assignment_and_all_authoritative_watermarks() {
     let mut changed = previous;
     changed.journal_seq -= 1;
     assert!(!warm_floor_is_current(&lease, None, &changed));
+}
+
+#[test]
+fn full_tail_must_cover_committed_watermarks_and_equal_local_reference() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let mut local = snapshot.reference;
+    local.journal_seq = 12;
+    let mut tail = local.clone();
+    tail.journal_seq = 11;
+    assert_eq!(
+        recovery_journal_floor(12, None, Some(&tail), false, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_CONFLICT"
+    );
+    assert_eq!(
+        recovery_journal_floor(11, Some(&local), Some(&tail), false, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_CONFLICT"
+    );
+
+    tail.journal_seq = local.journal_seq;
+    tail.block.timestamp_ms += 1;
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), Some(&tail), false, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_CONFLICT"
+    );
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), Some(&local), false, false).unwrap(),
+        &local
+    );
+
+    // The broker commit may survive a crash before PG projects it.
+    tail = local.clone();
+    tail.journal_seq += 1;
+    tail.online_generation += 1;
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), Some(&tail), false, true).unwrap(),
+        &tail
+    );
+    tail.online_generation = local.online_generation - 1;
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), Some(&tail), false, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_CONFLICT"
+    );
+}
+
+#[test]
+fn empty_tail_startup_distinguishes_retention_from_an_unwritten_origin() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let mut local = snapshot.reference;
+    local.journal_seq = 12;
+    assert_eq!(
+        recovery_journal_floor(12, None, None, false, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_MISSING"
+    );
+    assert_eq!(
+        recovery_journal_floor(13, Some(&local), None, true, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_MISSING"
+    );
+    assert_eq!(
+        recovery_journal_floor(11, Some(&local), None, true, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_MISSING"
+    );
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), None, true, false).unwrap(),
+        &local
+    );
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), None, false, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_MISSING"
+    );
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), None, true, true)
+            .unwrap_err()
+            .0,
+        "JOURNAL_PENDING_COMMIT_UNPROVEN"
+    );
+
+    local.journal_seq = 0;
+    assert_eq!(
+        recovery_journal_floor(12, Some(&local), None, false, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_MISSING"
+    );
+    assert_eq!(
+        recovery_journal_floor(0, Some(&local), None, true, false)
+            .unwrap_err()
+            .0,
+        "JOURNAL_COMMITTED_FLOOR_MISSING"
+    );
+    assert_eq!(
+        recovery_journal_floor(0, Some(&local), None, true, true)
+            .unwrap_err()
+            .0,
+        "JOURNAL_PENDING_COMMIT_UNPROVEN"
+    );
+    assert_eq!(
+        recovery_journal_floor(0, Some(&local), None, false, true).unwrap(),
+        &local
+    );
 }

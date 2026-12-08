@@ -214,21 +214,36 @@ type TailMatch struct {
 	Cursor Cursor
 }
 
+type RecoveryTail struct {
+	Latest       *Unit
+	Cursor       Cursor
+	Prepared     *TailMatch
+	FullyExpired bool
+}
+
 // TailWithSequence finds a prepared unit's sequence inside the same bounded
 // committed window used to establish the writer's latest journal floor.
 func (k *Kafka) TailWithSequence(ctx context.Context, sequence uint64) (*Unit, Cursor, *TailMatch, error) {
+	tail, err := k.ReadRecoveryTail(ctx, sequence)
+	return tail.Latest, tail.Cursor, tail.Prepared, err
+}
+
+// ReadRecoveryTail also distinguishes verified empty prefixes from an empty
+// bounded window whose prefix is no longer retained.
+func (k *Kafka) ReadRecoveryTail(ctx context.Context, sequence uint64) (RecoveryTail, error) {
 	var match *TailMatch
+	var start int64
 	latest, cursor, err := k.tail(ctx, func(unit *Unit, position UnitPosition) error {
 		if unit.Snapshot.Reference.JournalSeq != sequence {
 			return nil
 		}
 		match = &TailMatch{Unit: *unit, Cursor: position.Cursor}
 		return nil
-	}, nil, nil)
+	}, &start, nil)
 	if err != nil {
-		return nil, Cursor{}, nil, err
+		return RecoveryTail{}, err
 	}
-	return latest, cursor, match, nil
+	return RecoveryTail{Latest: latest, Cursor: cursor, Prepared: match, FullyExpired: latest == nil && start > 0}, nil
 }
 
 func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) error, windowStart *int64, anchor *TailAnchor) (*Unit, Cursor, error) {
