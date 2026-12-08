@@ -45,7 +45,8 @@ func TestNativeBNBHistorySwapFactDatasetAndLegacyArchive(t *testing.T) {
 	legacy := chain
 	// Pin a test admitted pool scope to one real Swap-emitting receipt address.
 	// Current contract identity at pinned mainnet pools is checked by the owner.
-	pool := config.PoolConfig{ID: "0x52f3eabf77ce5d3c9d96d9d298153936b0e2fd44", Protocol: "pancake-v2", Token0: "token0", Token1: "token1",
+	pool := config.PoolConfig{ID: "0x52f3eabf77ce5d3c9d96d9d298153936b0e2fd44", Protocol: "pancake-v2",
+		Token0: "0x55d398326f99059ff775485246999027b3197955", Token1: "0xc1bf1611c1aca0e02291e4bf025177643f167648",
 		V2: &config.V2PoolConfig{ExpectedFactory: "0x" + strings.Repeat("11", 20), ExpectedCodeSHA256: strings.Repeat("ab", 32)}}
 	chain.Pools = []config.PoolConfig{pool}
 	limits, err := NativeRuntimeLimits(chain)
@@ -63,28 +64,61 @@ func TestNativeBNBHistorySwapFactDatasetAndLegacyArchive(t *testing.T) {
 	}
 	canonical := coverage.Block
 	canonical.NativeCoverage = &coverage
-	version := swapDecoderVersion(chain)
-	facts, err := decodeSwapFacts(ref, coverage.CanonicalReceipts, chain.Pools, version)
-	if err != nil || len(facts) != 3 || version != domain.NativeBNBV2SwapDecoder {
+	version := HistorySwapDecoderVersion(chain)
+	if want := domain.NativeBNBV2SwapDecoder + domain.PairLiquidityDecoderSuffix; version != want || swapDecoderVersion(chain) != want {
+		t.Fatalf("history decoder = %q, want %q", version, want)
+	}
+	facts, err := decodeBlockFacts(ctx, ref, coverage.CanonicalReceipts, chain.Pools, version)
+	if err != nil || len(facts.Swaps) != 3 || len(facts.Liquidity) != 3 {
 		t.Fatal(facts, err)
 	}
-	if first := facts[0]; first.LogIndex != 8 || first.TxHash != "0xe1ef2c67ff1c0a87449213bdf18352ecc6cf9972f6b864ac3a053fcafa9ca421" ||
+	if first := facts.Swaps[0]; first.LogIndex != 8 || first.TxHash != "0xe1ef2c67ff1c0a87449213bdf18352ecc6cf9972f6b864ac3a053fcafa9ca421" ||
 		first.Amount1In != "134697929870442109124" || first.Amount0Out != "7913541731018265147" {
 		t.Fatal(first)
 	}
+	for i, want := range []struct {
+		index              uint64
+		reserve0, reserve1 domain.Amount
+	}{
+		{7, "156426060232556132386332", "2656036636565657584318741"},
+		{11, "156418147492434097806086", "2656171334495528026427866"},
+		{18, "156354158210855955492085", "2657261119881373810363020"},
+	} {
+		sync := facts.Liquidity[i]
+		if sync.Kind != "SYNC" || sync.LogIndex != want.index || sync.Amount0 != want.reserve0 || sync.Amount1 != want.reserve1 {
+			t.Fatal("wrong Pancake reserve event", sync, want)
+		}
+	}
 	archive, err := buildNativeHistoryEvidence(chain, canonical, domain.FactBatch{SchemaVersion: 1, DecoderVersion: version,
-		Blocks: []domain.FactBlock{{Block: ref, Swaps: facts}}}, nil)
+		Blocks: []domain.FactBlock{facts}}, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// A prior writer emitted swaps with its own dataset and decoder. Rebuild
+	// that envelope without permitting the current writer to emit old scope.
+	swapOnly := archive
+	swapOnly.Facts = domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.NativeBNBV2SwapDecoder,
+		Blocks: []domain.FactBlock{{Block: ref, Swaps: facts.Swaps}}}
+	if _, err := buildNativeHistoryEvidence(chain, canonical, swapOnly.Facts, nil); err == nil || err.Error() != "HISTORY_SWAP_DECODER_SCOPE" {
+		t.Fatal("current history writer accepted the prior decoder", err)
+	}
+	swapOnly.ScopeDatasetID, err = historyDatasetID(chain, swapOnly.Facts.DecoderVersion)
+	if err != nil || swapOnly.ScopeDatasetID == archive.ScopeDatasetID {
+		t.Fatal("swap-only scope reused for the pair decoder", err)
+	}
+	swapOnly.DatasetID, err = nativeHistoryDatasetIDForScope(chain, coverage, swapOnly.ScopeDatasetID)
+	if err != nil || swapOnly.DatasetID == archive.DatasetID {
+		t.Fatal("swap-only dataset reused for the pair decoder", err)
 	}
 	old, err := buildNativeHistoryEvidence(legacy, canonical, domain.FactBatch{SchemaVersion: 1, DecoderVersion: domain.LegacyV2SwapDecoder,
 		Blocks: []domain.FactBlock{{Block: ref, Swaps: []domain.SwapFact{}}}}, nil)
 	if err != nil || old.ScopeDatasetID == archive.ScopeDatasetID || old.DatasetID == archive.DatasetID {
 		t.Fatal("old scope reused", err)
 	}
-	for _, record := range []NativeHistoryEvidence{old, archive} {
+	for _, record := range []NativeHistoryEvidence{old, swapOnly, archive} {
 		batch, _, err := VerifyNativeHistoryEvidence(ctx, chain, record)
-		if err != nil || batch.DecoderVersion != record.Facts.DecoderVersion || len(batch.Blocks[0].Swaps) != len(record.Facts.Blocks[0].Swaps) {
+		if err != nil || batch.DecoderVersion != record.Facts.DecoderVersion || len(batch.Blocks[0].Swaps) != len(record.Facts.Blocks[0].Swaps) ||
+			len(batch.Blocks[0].Liquidity) != len(record.Facts.Blocks[0].Liquidity) {
 			t.Fatal(batch, err)
 		}
 	}
@@ -96,9 +130,13 @@ func TestNativeBNBHistorySwapFactDatasetAndLegacyArchive(t *testing.T) {
 	if _, _, err = VerifyNativeHistoryEvidence(ctx, changed, archive); err == nil || err.Error() != "HISTORY_NATIVE_SCOPE_MISMATCH" {
 		t.Fatal("accepted an archive for a different pool runtime", err)
 	}
-	archive.Facts.Blocks[0].Swaps = old.Facts.Blocks[0].Swaps
+	archive.Facts = swapOnly.Facts
+	if _, _, err = VerifyNativeHistoryEvidence(ctx, chain, archive); err == nil || err.Error() != "HISTORY_NATIVE_SCOPE_MISMATCH" {
+		t.Fatal("accepted swap-only decoding under the current pair dataset", err)
+	}
+	archive.Facts = domain.FactBatch{SchemaVersion: 1, DecoderVersion: version, Blocks: []domain.FactBlock{{Block: ref, Swaps: facts.Swaps}}}
 	if _, _, err = VerifyNativeHistoryEvidence(ctx, chain, archive); err == nil || err.Error() != "HISTORY_NATIVE_FACT_PROJECTION_MISMATCH" {
-		t.Fatal("accepted an empty projection as Pancake coverage", err)
+		t.Fatal("accepted missing reserve events in the current pair dataset", err)
 	}
 }
 

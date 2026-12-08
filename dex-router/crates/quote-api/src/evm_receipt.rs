@@ -99,10 +99,10 @@ fn execution_header_layout(fork: &str) -> &str {
 
 #[test]
 fn mainnet_requests_hash_is_part_of_the_execution_header_commitment() {
-    let evidence: Value = serde_json::from_str(include_str!(
-        "../../../../chain-parser-go/test/fixtures/source/testdata/ethereum-mainnet/uniswap-v2-26355865-evidence.json"
-    )).unwrap();
-    let mut header = evidence["block"].clone();
+    let mut header: Value = serde_json::from_str(include_str!(
+        "../../../test/fixtures/ethereum-mainnet/prague-execution-header.json"
+    ))
+    .unwrap();
     assert_eq!(header_fork(&header), "prague");
     verify_execution_header(&header, "prague").unwrap();
     assert!(verify_execution_header(&header, "cancun").is_err());

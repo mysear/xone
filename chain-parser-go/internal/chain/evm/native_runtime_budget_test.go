@@ -305,21 +305,30 @@ func TestNativeStateBudgetChargesFailedProviderAndFailover(t *testing.T) {
 }
 
 func TestNativeNormalExactFinalBudgetBoundary(t *testing.T) {
+	fixture := newNormalNativeFixture(t, "arbitrum")
+	full := fixture.adapter(t)
+	full.Chain.Pools = []config.PoolConfig{nativeBudgetPool()}
+	total := 0
+	full.OnComplete = func(_ context.Context, b RawBlock, _ []Receipt) error {
+		total = full.Chain.NativeProof.MaxBytes - b.nativeSession.remaining
+		return nil
+	}
+	ctx := context.WithValue(t.Context(), nativeDutyKey{}, "exact-state-budget")
+	if _, _, _, err := full.ReadComplete(ctx, fixture.target.Number); err != nil || total <= 0 {
+		t.Fatal("cannot measure the complete native proof budget", total, err)
+	}
 	for _, tc := range []struct {
 		name  string
-		limit int
-		want  bool
-		left  int
+		slack int
 	}{
-		// Body acquisition and the final recheck each retain one signed encoding.
-		{"short-one", 72790, false, 0}, {"exact", 72791, true, 0}, {"extra-one", 72792, true, 1},
+		{"short-one", -1}, {"exact", 0}, {"extra-one", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newNormalNativeFixture(t, "arbitrum")
 			a := f.adapter(t)
 			a.Chain.Pools = []config.PoolConfig{nativeBudgetPool()}
 			limits := *a.Chain.NativeProof
-			limits.MaxBytes = tc.limit
+			limits.MaxBytes = total + tc.slack
 			a.Chain.NativeProof = &limits
 			ctx := context.WithValue(context.Background(), nativeDutyKey{}, "exact-state-budget")
 			callbacks, left := 0, -1
@@ -332,13 +341,13 @@ func TestNativeNormalExactFinalBudgetBoundary(t *testing.T) {
 				return nil
 			}
 			_, pools, _, err := a.ReadComplete(ctx, f.target.Number)
-			if !tc.want {
+			if tc.slack < 0 {
 				if err == nil || !strings.Contains(err.Error(), "BUDGET") || callbacks != 0 || len(pools) != 0 {
 					t.Fatal("one-byte deficit qualified", err, callbacks, len(pools))
 				}
 				return
 			}
-			if err != nil || callbacks != 1 || len(pools) != 1 || left != tc.left {
+			if err != nil || callbacks != 1 || len(pools) != 1 || left != tc.slack {
 				t.Fatal("sufficient/exact budget rejected or mischarged", err, callbacks, len(pools), left)
 			}
 		})

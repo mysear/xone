@@ -190,11 +190,38 @@ func publicV2Adapter(t *testing.T, fault string) (*Adapter, publicV2Manifest, *a
 	return publicV2AdapterAt(t, publicV2FixtureRoot, fault, false)
 }
 
+func verifyRecapturedV2Parent(t *testing.T, manifest publicV2Manifest, endpoint, parentKey string, index map[string]json.RawMessage) {
+	t.Helper()
+	var parent, child struct {
+		Result json.RawMessage
+	}
+	childKey := fmt.Sprintf(`eth_getBlockByNumber:["0x%x",true]`, manifest.Block.Number)
+	if err := json.Unmarshal(index[parentKey], &parent); err != nil {
+		t.Fatalf("%s: missing exact captured fee parent %s: %v", endpoint, manifest.Block.ParentHash, err)
+	}
+	if err := json.Unmarshal(index[childKey], &child); err != nil {
+		t.Fatalf("%s: missing captured child %s: %v", endpoint, manifest.Block.Hash, err)
+	}
+	projected, _, err := projectFullRPCBlock(child.Result)
+	if err != nil {
+		t.Fatalf("%s: malformed captured child %s: %v", endpoint, manifest.Block.Hash, err)
+	}
+	ctx := context.Background()
+	header, err := VerifyChainHeaderJSON(ctx, manifest.Block.ChainKey, projected)
+	if err != nil || header.Block.Hash != manifest.Block.Hash {
+		t.Fatalf("%s: captured child does not match the pinned header: %s: %v", endpoint, header.Block.Hash, err)
+	}
+	if err := verifyEthereumFeeParent(ctx, header, parent.Result); err != nil {
+		t.Fatalf("%s: invalid captured fee parent %s: %v", endpoint, manifest.Block.ParentHash, err)
+	}
+}
+
 func publicV2AdapterAt(t *testing.T, root, fault string, separateProof bool) (*Adapter, publicV2Manifest, *atomic.Int64) {
 	t.Helper()
 	m, records := publicV2FixtureAt(t, root)
 	var mutations atomic.Int64
 	urls := []string{}
+	parentKey := fmt.Sprintf(`eth_getBlockByHash:[%q,false]`, m.Block.ParentHash)
 	for _, endpoint := range m.Endpoints {
 		id := "rpc-" + publicV2Digest([]byte(endpoint))[:24]
 		rows := records[id]
@@ -215,6 +242,9 @@ func publicV2AdapterAt(t *testing.T, root, fault string, separateProof bool) (*A
 				index[key] = row.Body
 			}
 		}
+		if separateProof && fault == "" {
+			verifyRecapturedV2Parent(t, m, endpoint, parentKey, index)
+		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var q struct {
 				ID     int
@@ -225,7 +255,8 @@ func publicV2AdapterAt(t *testing.T, root, fault string, separateProof bool) (*A
 				t.Error(e)
 				return
 			}
-			body, ok := index[publicV2RequestKey(q.Method, q.Params)]
+			key := publicV2RequestKey(q.Method, q.Params)
+			body, ok := index[key]
 			if !ok {
 				t.Error("unrecorded source request", q.Method, stringMustJSON(q.Params))
 				http.Error(w, "unrecorded", 400)
@@ -241,7 +272,8 @@ func publicV2AdapterAt(t *testing.T, root, fault string, separateProof bool) (*A
 				value["result"], _ = json.Marshal(result)
 				changed = true
 			}
-			if fault == "header-root" && q.Method == "eth_getBlockByNumber" && string(q.Params[0]) != `"0x0"` {
+			if (fault == "header-root" && q.Method == "eth_getBlockByNumber" && string(q.Params[0]) != `"0x0"`) ||
+				(fault == "parent-root" && key == parentKey) {
 				var result map[string]json.RawMessage
 				json.Unmarshal(value["result"], &result)
 				result["stateRoot"], _ = json.Marshal("0x" + strings.Repeat("11", 32))
@@ -320,7 +352,7 @@ func TestV2RecapturedHistoricalBlocks(t *testing.T) {
 			if err != nil || ref != pinned.Block || len(pools) != 1 || !reflect.DeepEqual(pools[0], pinned.Expected) {
 				t.Fatalf("historical pool replay: block=%v pools=%d error=%+v", ref, len(pools), err)
 			}
-			for _, fault := range []string{"proof-node", "header-root"} {
+			for _, fault := range []string{"proof-node", "header-root", "parent-root"} {
 				t.Run(fault, func(t *testing.T) {
 					altered, _, mutations := publicV2AdapterAt(t, root, fault, true)
 					_, pools, _, err := altered.ReadComplete(ctx, fmt.Sprintf("0x%x", pinned.Block.Number))

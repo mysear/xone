@@ -37,26 +37,40 @@ func TestEthereumCompleteV2JournalKeepsSwapsWithVersionedCoverage(t *testing.T) 
 	block := domain.BlockRef{ChainKey: "evm:1", Number: 100, Hash: "0x" + strings.Repeat("1", 64), ParentHash: "0x" + strings.Repeat("0", 64), TimestampMS: 1000}
 	pool := config.PoolConfig{ID: "0x" + strings.Repeat("3", 40), Protocol: domain.V2CompleteProtocol, Token0: "A", Token1: "B"}
 	log := Log{Address: pool.ID, BlockHash: block.Hash, TxHash: "0x" + strings.Repeat("a", 64), TxIndex: "0x1", Index: "0x3", Topics: []string{V2SwapTopic, "0x" + strings.Repeat("0", 64), "0x" + strings.Repeat("0", 64)}, Data: "0x" + fmt.Sprintf("%064x%064x%064x%064x", 10, 0, 0, 20)}
+	sync := log
+	sync.Index, sync.Topics, sync.Data = "0x2", []string{v2SyncTopic}, fmt.Sprintf("0x%064x%064x", 110, 180)
+	receipts := []Receipt{{TxHash: log.TxHash, Logs: []Log{sync, log}}}
 	chain := config.Chain{Key: block.ChainKey, BlockIntegrity: ChainNativeCommitmentsV2, Pools: []config.PoolConfig{pool}}
-	facts, err := decodeSwapFacts(block, []Receipt{{Logs: []Log{log}}}, chain.Pools, swapDecoderVersion(chain))
-	if err != nil || len(facts) != 1 {
-		t.Fatal(facts, err)
+	historyVersion := HistorySwapDecoderVersion(chain)
+	if want := domain.LegacyV2SwapDecoder + domain.PairLiquidityDecoderSuffix; historyVersion != want {
+		t.Fatalf("history decoder = %q, want %q", historyVersion, want)
+	}
+	history, err := decodeBlockFacts(t.Context(), block, receipts, chain.Pools, historyVersion)
+	if err != nil || len(history.Swaps) != 1 || len(history.Liquidity) != 1 {
+		t.Fatal(history, err)
+	}
+	if after := history.Liquidity[0]; after.Kind != "SYNC" || after.LogIndex != 2 || after.Amount0 != "110" || after.Amount1 != "180" {
+		t.Fatal("wrong history reserve projection", after)
 	}
 	pools := []domain.Pool{{ChainKey: block.ChainKey, PoolID: pool.ID, Protocol: pool.Protocol, V2: &domain.V2State{Swap: &domain.V2SwapState{}}}}
-	blocks := []domain.FactBlock{{Block: block, Swaps: facts}}
+	blocks := []domain.FactBlock{{Block: block, Swaps: history.Swaps}}
 	if got := SwapJournalFacts(chain, pools, blocks, nil); got != nil {
 		t.Fatal("legacy archive acquired new journal facts", got)
 	}
 	chain.V2CompleteJournal = true
 	got := SwapJournalFacts(chain, pools, blocks, nil)
-	if got == nil || got.DecoderVersion != domain.NativeEthereumV2SwapDecoder || len(got.Blocks[0].Swaps) != 1 || got.Blocks[0].Swaps[0] != facts[0] {
+	if got == nil || got.DecoderVersion != domain.NativeEthereumV2SwapDecoder || len(got.Blocks[0].Swaps) != 1 || got.Blocks[0].Swaps[0] != history.Swaps[0] {
 		t.Fatal(got)
 	}
 	if err := got.Validate("BLOCK_COMMIT", block); err != nil {
 		t.Fatal(err)
 	}
-	if HistorySwapDecoderVersion(chain) != domain.LegacyV2SwapDecoder {
+	if HistorySwapDecoderVersion(chain) != historyVersion {
 		t.Fatal("online journal changed history decoder identity")
+	}
+	legacy, err := decodeBlockFacts(t.Context(), block, receipts, chain.Pools, domain.LegacyV2SwapDecoder)
+	if err != nil || len(legacy.Swaps) != 1 || legacy.Swaps[0] != history.Swaps[0] || len(legacy.Liquidity) != 0 {
+		t.Fatal("legacy archive layout changed", legacy, err)
 	}
 }
 
@@ -187,19 +201,38 @@ func TestPancakeV3ProtocolFeesFollowInputOnMinedBSCReceipts(t *testing.T) {
 
 func TestUniswapV3JournalPreservesLegacyScopeAndIncludesCompleteV2(t *testing.T) {
 	chain := config.Chain{Key: "evm:1", BlockIntegrity: ChainNativeCommitmentsV2, V2CompleteJournal: true}
-	v3 := config.PoolConfig{Protocol: "uniswap-v3", V3: &config.V3PoolConfig{
+	v3 := config.PoolConfig{ID: "v3", Protocol: "uniswap-v3", V3: &config.V3PoolConfig{
 		ExpectedFactory: "0x1f98431c8ad98523631ae4a59f267346ea31f984", ExpectedCodeSHA256: strings.Repeat("a", 64)}}
-	chain.Pools = []config.PoolConfig{{Protocol: domain.V2CompleteProtocol}, v3}
+	chain.Pools = []config.PoolConfig{{ID: "v2", Protocol: domain.V2CompleteProtocol}, v3}
 	poolV2 := domain.Pool{ChainKey: chain.Key, PoolID: "v2", Protocol: domain.V2CompleteProtocol, V2: &domain.V2State{Swap: &domain.V2SwapState{}}}
 	poolV3 := domain.Pool{ChainKey: chain.Key, PoolID: "v3", Protocol: "uniswap-v3", V3: &domain.V3State{}}
 	pools := []domain.Pool{poolV2, poolV3}
-	if version := SwapJournalDecoder(chain, pools); version != domain.NativeEthereumV2SwapDecoder || HistorySwapDecoderVersion(chain) != domain.LegacyV2SwapDecoder {
-		t.Fatal("legacy decoder changed", version)
+	legacyHistory := domain.LegacyV2SwapDecoder + domain.PairLiquidityDecoderSuffix
+	if version := SwapJournalDecoder(chain, pools); version != domain.NativeEthereumV2SwapDecoder || HistorySwapDecoderVersion(chain) != legacyHistory {
+		t.Fatal("unexpected V2 decoder", version, HistorySwapDecoderVersion(chain))
+	}
+	legacyDataset, err := HistoryDatasetID(chain)
+	if err != nil {
+		t.Fatal(err)
 	}
 	chain.UniswapV3Journal = true
 	version := HistorySwapDecoderVersion(chain)
-	if domain.SettlementDecoderBase(version) != domain.NativeUniswapV3SwapDecoder || !swapFactPool(chain.Key, v3, version) || !swapFactPool(chain.Key, chain.Pools[0], version) {
+	if version != domain.NativeUniswapV3SwapDecoder+domain.PairLiquidityDecoderSuffix+domain.CLLiquidityDecoderSuffix+domain.CLSwapStateDecoderSuffix+domain.CLInitializationDecoderSuffix ||
+		!swapFactPool(chain.Key, v3, version) || !swapFactPool(chain.Key, chain.Pools[0], version) {
 		t.Fatal("new scope did not cover both admitted protocols", version)
+	}
+	currentDataset, err := HistoryDatasetID(chain)
+	if err != nil || currentDataset == legacyDataset {
+		t.Fatal("expanded decoder reused the V2 dataset", err)
+	}
+	if got, err := historyDatasetID(chain, legacyHistory); err != nil || got != legacyDataset ||
+		swapFactPool(chain.Key, v3, legacyHistory) || !swapFactPool(chain.Key, chain.Pools[0], legacyHistory) {
+		t.Fatal("expanded scope changed the published V2 pair dataset or eligible pools", got, err)
+	}
+	withoutV2 := chain
+	withoutV2.Pools = []config.PoolConfig{v3}
+	if _, err := historyDatasetID(withoutV2, legacyHistory); err == nil {
+		t.Fatal("approved pair archive replay without any eligible V2 pool")
 	}
 	facts := []domain.FactBlock{{Swaps: []domain.SwapFact{{PoolID: "v2"}, {PoolID: "v3"}}}}
 	for _, ordered := range [][]domain.Pool{pools, {poolV3, poolV2}} {

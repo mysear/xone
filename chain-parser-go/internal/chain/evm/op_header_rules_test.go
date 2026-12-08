@@ -151,27 +151,10 @@ func TestOPMainnetFixedHeaderRules(t *testing.T) {
 			} {
 				t.Run(fault.name, func(t *testing.T) {
 					changed := opBlockWithHeaderMutation(t, evidence.Block, fault.change)
-					var fields map[string]json.RawMessage
-					var transactions struct{ Transactions []struct{ Hash string } }
-					if err := json.Unmarshal(changed, &fields); err != nil {
-						t.Fatal(err)
-					}
-					if err := json.Unmarshal(changed, &transactions); err != nil {
-						t.Fatal(err)
-					}
-					var hashes []string
-					for _, transaction := range transactions.Transactions {
-						hashes = append(hashes, transaction.Hash)
-					}
-					fields["transactions"], _ = json.Marshal(hashes)
-					headerOnly, err := json.Marshal(fields)
-					if err != nil {
-						t.Fatal(err)
-					}
-					// Check only the shared RLP serializer/hash here, without granting
-					// another chain's provenance to this OP payload.
-					if _, err := VerifyChainHeaderJSON(ctx, "evm:1", headerOnly); err != nil {
-						t.Fatal("rehashing control failed", err)
+					var header types.Header
+					var response struct{ Hash common.Hash }
+					if json.Unmarshal(changed, &header) != nil || json.Unmarshal(changed, &response) != nil || header.Hash() != response.Hash {
+						t.Fatal("rehashing control failed")
 					}
 					if _, err := VerifyChainBlockJSON(ctx, "evm:10", changed, 32<<20); err == nil || err.Error() != fault.want {
 						t.Fatal("invalid OP fixed header accepted", err)

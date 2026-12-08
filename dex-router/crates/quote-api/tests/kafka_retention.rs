@@ -744,7 +744,7 @@ async fn solana_cold_router_rejects_readable_checkpoint_below_kafka_retention() 
     const SOLANA: &str = "solana:localnet";
     let (kafka, broker, topic, mut producer) = kafka_producer("solana-retention").await;
     let mut baseline: Snapshot = serde_json::from_str(include_str!(
-        "../../../../integration/test/solana/baseline.json"
+        "../../../test/fixtures/solana/baseline.json"
     ))
     .unwrap();
     baseline.reference.block.timestamp_ms = now_ms();

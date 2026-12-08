@@ -1,0 +1,419 @@
+{
+  "schema_version": 1,
+  "reference": {
+    "name": "@uniswap/v3-sdk",
+    "version": "3.10.0",
+    "integrity": "sha512-sbmSA1O+Ct960r66Ie/c1rOmVadpwRu8nQ79pGICv0pZJdnFIQ/SReG3F+iC2C2UNNjNP6aC2WDUggXrjyrgnA==",
+    "scope": "Pool/getOutputAmount + TickListDataProvider + SwapMath, bounded proven words/steps"
+  },
+  "cases": [
+    {
+      "name": "case-0-true-1",
+      "pool": {
+        "chain_key": "evm:31337",
+        "pool_id": "0x0303030303030303030303030303030303030303",
+        "protocol": "uniswap-v3",
+        "token0": "0x0101010101010101010101010101010101010101",
+        "token1": "0x0202020202020202020202020202020202020202",
+        "reserve0": "0",
+        "reserve1": "0",
+        "fee_numerator": 3000,
+        "fee_denominator": 1000000,
+        "adapter_version": "uniswap-v3/core-1",
+        "token_behavior": "standard",
+        "v3": {
+          "sqrt_price_x96": "79228162514264337593543950336",
+          "tick": 0,
+          "liquidity": "3000000000",
+          "tick_spacing": 60,
+          "factory": "0x0404040404040404040404040404040404040404",
+          "code_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "max_steps": 512,
+          "tick_words": [
+            {
+              "word_pos": -1,
+              "bitmap": "29061100521474865452986077292219523748330455135810180623184178798861010075648"
+            },
+            {
+              "word_pos": 0,
+              "bitmap": "1028"
+            }
+          ],
+          "ticks": [
+            {
+              "tick": -600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "1000000000"
+            },
+            {
+              "tick": -120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "2000000000"
+            },
+            {
+              "tick": 120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "-2000000000"
+            },
+            {
+              "tick": 600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "-1000000000"
+            }
+          ]
+        }
+      },
+      "input": "1",
+      "zero_for_one": true,
+      "expected": {
+        "amount_out": "0",
+        "consumed_in": "1",
+        "remaining_in": "0",
+        "sqrt_price_x96": "79228162514264337593543950336",
+        "tick": -1,
+        "liquidity": "3000000000",
+        "steps": 2
+      }
+    },
+    {
+      "name": "case-0-true-20000000",
+      "pool": {
+        "chain_key": "evm:31337",
+        "pool_id": "0x0303030303030303030303030303030303030303",
+        "protocol": "uniswap-v3",
+        "token0": "0x0101010101010101010101010101010101010101",
+        "token1": "0x0202020202020202020202020202020202020202",
+        "reserve0": "0",
+        "reserve1": "0",
+        "fee_numerator": 3000,
+        "fee_denominator": 1000000,
+        "adapter_version": "uniswap-v3/core-1",
+        "token_behavior": "standard",
+        "v3": {
+          "sqrt_price_x96": "79228162514264337593543950336",
+          "tick": 0,
+          "liquidity": "3000000000",
+          "tick_spacing": 60,
+          "factory": "0x0404040404040404040404040404040404040404",
+          "code_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "max_steps": 512,
+          "tick_words": [
+            {
+              "word_pos": -1,
+              "bitmap": "29061100521474865452986077292219523748330455135810180623184178798861010075648"
+            },
+            {
+              "word_pos": 0,
+              "bitmap": "1028"
+            }
+          ],
+          "ticks": [
+            {
+              "tick": -600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "1000000000"
+            },
+            {
+              "tick": -120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "2000000000"
+            },
+            {
+              "tick": 120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "-2000000000"
+            },
+            {
+              "tick": 600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "-1000000000"
+            }
+          ]
+        }
+      },
+      "input": "20000000",
+      "zero_for_one": true,
+      "expected": {
+        "amount_out": "19806013",
+        "consumed_in": "20000000",
+        "remaining_in": "0",
+        "sqrt_price_x96": "78606812584852057823864134119",
+        "tick": -158,
+        "liquidity": "1000000000",
+        "steps": 3
+      }
+    },
+    {
+      "name": "case-0-false-30000000",
+      "pool": {
+        "chain_key": "evm:31337",
+        "pool_id": "0x0303030303030303030303030303030303030303",
+        "protocol": "uniswap-v3",
+        "token0": "0x0101010101010101010101010101010101010101",
+        "token1": "0x0202020202020202020202020202020202020202",
+        "reserve0": "0",
+        "reserve1": "0",
+        "fee_numerator": 3000,
+        "fee_denominator": 1000000,
+        "adapter_version": "uniswap-v3/core-1",
+        "token_behavior": "standard",
+        "v3": {
+          "sqrt_price_x96": "79228162514264337593543950336",
+          "tick": 0,
+          "liquidity": "3000000000",
+          "tick_spacing": 60,
+          "factory": "0x0404040404040404040404040404040404040404",
+          "code_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "max_steps": 512,
+          "tick_words": [
+            {
+              "word_pos": -1,
+              "bitmap": "29061100521474865452986077292219523748330455135810180623184178798861010075648"
+            },
+            {
+              "word_pos": 0,
+              "bitmap": "1028"
+            }
+          ],
+          "ticks": [
+            {
+              "tick": -600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "1000000000"
+            },
+            {
+              "tick": -120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "2000000000"
+            },
+            {
+              "tick": 120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "-2000000000"
+            },
+            {
+              "tick": 600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "-1000000000"
+            }
+          ]
+        }
+      },
+      "input": "30000000",
+      "zero_for_one": false,
+      "expected": {
+        "amount_out": "29524117",
+        "consumed_in": "30000000",
+        "remaining_in": "0",
+        "sqrt_price_x96": "80644328703268400204824969782",
+        "tick": 354,
+        "liquidity": "1000000000",
+        "steps": 2
+      }
+    },
+    {
+      "name": "case-2-false-10000000",
+      "pool": {
+        "chain_key": "evm:31337",
+        "pool_id": "0x0303030303030303030303030303030303030303",
+        "protocol": "uniswap-v3",
+        "token0": "0x0101010101010101010101010101010101010101",
+        "token1": "0x0202020202020202020202020202020202020202",
+        "reserve0": "0",
+        "reserve1": "0",
+        "fee_numerator": 3000,
+        "fee_denominator": 1000000,
+        "adapter_version": "uniswap-v3/core-1",
+        "token_behavior": "standard",
+        "v3": {
+          "sqrt_price_x96": "78754240422856966435523493930",
+          "tick": -121,
+          "liquidity": "1000000000",
+          "tick_spacing": 60,
+          "factory": "0x0404040404040404040404040404040404040404",
+          "code_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "max_steps": 512,
+          "tick_words": [
+            {
+              "word_pos": -1,
+              "bitmap": "29061100521474865452986077292219523748330455135810180623184178798861010075648"
+            },
+            {
+              "word_pos": 0,
+              "bitmap": "1028"
+            }
+          ],
+          "ticks": [
+            {
+              "tick": -600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "1000000000"
+            },
+            {
+              "tick": -120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "2000000000"
+            },
+            {
+              "tick": 120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "-2000000000"
+            },
+            {
+              "tick": 600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "-1000000000"
+            }
+          ]
+        }
+      },
+      "input": "10000000",
+      "zero_for_one": false,
+      "expected": {
+        "amount_out": "10056729",
+        "consumed_in": "10000000",
+        "remaining_in": "0",
+        "sqrt_price_x96": "79017541974388712520160520320",
+        "tick": -54,
+        "liquidity": "3000000000",
+        "steps": 3
+      }
+    },
+    {
+      "name": "case-5-true-1000000",
+      "pool": {
+        "chain_key": "evm:31337",
+        "pool_id": "0x0303030303030303030303030303030303030303",
+        "protocol": "uniswap-v3",
+        "token0": "0x0101010101010101010101010101010101010101",
+        "token1": "0x0202020202020202020202020202020202020202",
+        "reserve0": "0",
+        "reserve1": "0",
+        "fee_numerator": 3000,
+        "fee_denominator": 1000000,
+        "adapter_version": "uniswap-v3/core-1",
+        "token_behavior": "standard",
+        "v3": {
+          "sqrt_price_x96": "79228162514264337593543950336",
+          "tick": 0,
+          "liquidity": "0",
+          "tick_spacing": 60,
+          "factory": "0x0404040404040404040404040404040404040404",
+          "code_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "max_steps": 512,
+          "tick_words": [
+            {
+              "word_pos": -1,
+              "bitmap": "29061100521474865452986077292219523748330455135810180623184178798861010075648"
+            },
+            {
+              "word_pos": 0,
+              "bitmap": "1028"
+            }
+          ],
+          "ticks": [
+            {
+              "tick": -600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "1000000000"
+            },
+            {
+              "tick": -120,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "-1000000000"
+            },
+            {
+              "tick": 120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "2000000000"
+            },
+            {
+              "tick": 600,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "-2000000000"
+            }
+          ]
+        }
+      },
+      "input": "1000000",
+      "zero_for_one": true,
+      "expected": {
+        "amount_out": "984132",
+        "consumed_in": "1000000",
+        "remaining_in": "0",
+        "sqrt_price_x96": "78676269391222956236550718717",
+        "tick": -140,
+        "liquidity": "1000000000",
+        "steps": 3
+      }
+    },
+    {
+      "name": "case-5-false-10000000",
+      "pool": {
+        "chain_key": "evm:31337",
+        "pool_id": "0x0303030303030303030303030303030303030303",
+        "protocol": "uniswap-v3",
+        "token0": "0x0101010101010101010101010101010101010101",
+        "token1": "0x0202020202020202020202020202020202020202",
+        "reserve0": "0",
+        "reserve1": "0",
+        "fee_numerator": 3000,
+        "fee_denominator": 1000000,
+        "adapter_version": "uniswap-v3/core-1",
+        "token_behavior": "standard",
+        "v3": {
+          "sqrt_price_x96": "79228162514264337593543950336",
+          "tick": 0,
+          "liquidity": "0",
+          "tick_spacing": 60,
+          "factory": "0x0404040404040404040404040404040404040404",
+          "code_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "max_steps": 512,
+          "tick_words": [
+            {
+              "word_pos": -1,
+              "bitmap": "29061100521474865452986077292219523748330455135810180623184178798861010075648"
+            },
+            {
+              "word_pos": 0,
+              "bitmap": "1028"
+            }
+          ],
+          "ticks": [
+            {
+              "tick": -600,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "1000000000"
+            },
+            {
+              "tick": -120,
+              "liquidity_gross": "1000000000",
+              "liquidity_net": "-1000000000"
+            },
+            {
+              "tick": 120,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "2000000000"
+            },
+            {
+              "tick": 600,
+              "liquidity_gross": "2000000000",
+              "liquidity_net": "-2000000000"
+            }
+          ]
+        }
+      },
+      "input": "10000000",
+      "zero_for_one": false,
+      "expected": {
+        "amount_out": "9802507",
+        "consumed_in": "10000000",
+        "remaining_in": "0",
+        "sqrt_price_x96": "80099888933015528586807004838",
+        "tick": 218,
+        "liquidity": "2000000000",
+        "steps": 2
+      }
+    }
+  ]
+}

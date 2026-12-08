@@ -18,7 +18,7 @@ func TestOPOwnerSpanMembership(t *testing.T) {
 	const fixtures = "op-mainnet-batches/"
 	var observation OPChannelObservation
 	var submission OPChannelSubmission
-	readOriginFixture(t, fixtures+"batch-26453870.json.gz", &submission.Evidence)
+	readOPBatchFixture(t, fixtures+"batch-26453870.json.gz", &submission.Evidence)
 	readOriginFixture(t, fixtures+"authority-26453870.json.gz", &submission.Authority)
 	observation.Submissions = []OPChannelSubmission{submission}
 	readOriginFixture(t, fixtures+"l2-159774755-159774778.json.gz", &observation.Blocks)
@@ -36,8 +36,7 @@ func TestOPOwnerSpanMembership(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(dir, "channel.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	var headers []json.RawMessage
-	readOriginFixture(t, fixtures+"origins-26453871-26453857.json.gz", &headers)
+	headers := readOPOriginHeaders(t, fixtures+"origins-26453871-26453857.json.gz")
 	byNumber := map[string]json.RawMessage{}
 	for _, h := range headers {
 		var b RawBlock

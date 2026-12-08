@@ -24,10 +24,18 @@ func TestOPMessagePasserArchiveAccountRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var parentFixture struct{ Header json.RawMessage }
+	if err := json.Unmarshal(readChainReceiptArtifact(t, opProofSupplements, "optimism-message-passer-parent.json"), &parentFixture); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := VerifyChainHeaderJSON(ctx, "evm:10", parentFixture.Header)
+	if err != nil || parent.Block.Hash != body.Block.ParentHash {
+		t.Fatal("MessagePasser fixture lost the fixed parent commitment", err)
+	}
 	genesis, _ := knownBodyGenesis("evm:10")
 	chain := config.Chain{Key: "evm:10", Genesis: genesis, BlockIntegrity: ChainNativeCommitmentsV2, ReceiptsMode: "bulk-auto", NativeProof: &config.NativeProofConfig{MaxBytes: 32 << 20, MaxTransactions: 4096, MaxHeaders: 64, MaxWindowBlocks: 16, MaxLookahead: 32}}
 	for _, bad := range []bool{false, true} {
-		f := normalNativeFixture{chain: chain, target: body.Block, observed: body.Block.Number, headers: map[string]json.RawMessage{body.Block.Number: body.Header}, full: map[string]json.RawMessage{body.Block.Number: sample.Block}, receipts: map[string][]Receipt{body.Block.Hash: sample.Receipts}}
+		f := normalNativeFixture{chain: chain, target: body.Block, observed: body.Block.Number, headers: map[string]json.RawMessage{body.Block.Number: body.Header, parent.Block.Number: parentFixture.Header}, full: map[string]json.RawMessage{body.Block.Number: sample.Block}, receipts: map[string][]Receipt{body.Block.Hash: sample.Receipts}}
 		a := f.adapter(t)
 		proofs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req struct {

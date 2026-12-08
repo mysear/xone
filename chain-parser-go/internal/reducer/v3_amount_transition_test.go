@@ -76,7 +76,7 @@ func TestV3PositionAmountsWithoutSwap(t *testing.T) {
 }
 
 func TestV3CoveredCrossingReplaysUniswapSDKAmounts(t *testing.T) {
-	raw, err := os.ReadFile("../../../dex-router/test/contracts/v3-quotes.json")
+	raw, err := os.ReadFile("../../test/contracts/v3-reducer-crossings.json")
 	if err != nil {
 		t.Fatal(err)
 	}

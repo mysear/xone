@@ -317,6 +317,12 @@ func historyDecoderInScope(chain config.Chain, version string) bool {
 	if version == domain.LegacyV2SwapDecoder || trident && version == base+domain.TridentShareDecoderSuffix {
 		return true
 	}
+	// Enabling a newer protocol can change the current decoder's base. The
+	// older pair decoder still replays only pools eligible under the V2 base.
+	if !wantsInfinity && wantsV4 == 0 && version == domain.LegacyV2SwapDecoder+domain.PairLiquidityDecoderSuffix &&
+		withLiquidityDecoders(chain, domain.LegacyV2SwapDecoder) == version {
+		return true
+	}
 	for _, decoder := range []string{current, withoutState, withoutCL, withoutLiquidity} {
 		if version == decoder ||
 			base == domain.AvalancheLFJHistoryDecoder && version == domain.AvalancheLFJLegacyHistoryDecoder+strings.TrimPrefix(decoder, base) {

@@ -159,7 +159,7 @@ mod tests {
     fn standard_pool_and_dependencies_match_original_program_fixture() {
         let raw = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../integration/tools/reference/raydium-clmm/base-fixture.json",
+            "/../../test/fixtures/solana/rayclmm-base.json",
         ));
         let fixture: Value = serde_json::from_str(raw).unwrap();
         let template: PoolConfig = serde_json::from_value(fixture["pool_config"].clone()).unwrap();

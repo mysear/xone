@@ -143,6 +143,18 @@ Go 回归补齐合成头的分叉字段与父区块承诺，恢复固定公开 O
 
 首批完整窗口仍为 12/16。原固定 Slipstream 窗口仍需其旧锚原生状态证明，Solana 三个组合仍需主网同节点冻结 Bank、对应 Yellowstone 流和独立 finalized 见证。
 
+### 解析阶段集中验收第九轮（2026-12-08）
+
+补齐 OP 回归中的真实 L1 提款列表和 L2 固定父块。两家 Ethereum RPC 对 27 个区块的提款列表与头部承诺一致，两家 OP RPC 对 MessagePasser 样本的父块一致。原生验证器仍重算头部哈希与提款根。六组 OP 定向回归通过，包括消息通道来源、父块分叉拒绝、MessagePasser 证明、原生区块头约束和 owner 区间归属。56 条原始响应封存于本地 `integration/artifacts/local/evm-parser-round9.Q4O9uw/raw-op-parent-and-eth-withdrawals-rpc.json.gz`。
+
+Ethereum V2 的两份历史样本各补入 QuickNode 和 Tenderly 的固定父哈希响应。四份父头均通过独立 RLP 哈希复算。正常回放验证父子费用衔接。竞态回归通过，并验证篡改父头、区块头或证明节点均被拒绝。 [V2 留存来源](integration/test/source/deployment-catalog/README.md)
+
+V3 启用后，已发布的旧 V2 pair-liquidity 归档仍按原数据集和旧池范围复验。新归档须使用当前 decoder，按原生回执重算全部事实。BSC 样本验证当前归档缺 `SYNC` 或改用旧 decoder 时拒绝。定向回归还覆盖额度刚好足够与少一字节时的区别，以及 RPC 取消保留调用方截止错误。 [历史事实校验](chain-parser-go/internal/chain/evm/history_facts.go)
+
+Go EVM 全包回归通过，上轮余下的 12 个失败全部关闭。V3 reducer、Rust Solana 发现及 Router 消费端测试改用各自项目内的夹具，内容仍与原始来源对账。Rust 复用本机 RocksDB 8.10 静态库后，四项 Solana 目录发现测试通过。Router 的 Ethereum 头测试通过，Kafka retention 测试目标已编译。仓库级契约检查已继续运行到 Rust 共用 crate 副本比较，仍发现 `domain`、`config` 和 `kafka-transport` 差异。本地输出 `integration/artifacts/local/evm-parser-round9.Q4O9uw/go-evm-all.log`。
+
+首批完整主网窗口仍为 12/16。固定 Slipstream 原窗口需保留旧状态根的归档节点提供 MessagePasser 账户及池储存槽证明。Solana 三组仍需同节点冻结 Bank、对应 Yellowstone 流和独立 finalized 见证。后续继续补齐解析阶段的 service 回归与跨服务兼容检查。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

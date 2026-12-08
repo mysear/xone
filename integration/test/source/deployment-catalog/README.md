@@ -28,7 +28,7 @@ python3 integration/tools/acceptance/r01_fixed_evm_replay.py \
 
 ### Ethereum Current V2 原高度回采
 
-[回采归档](evidence/ethereum-historical-current-v2/)保留高度 26,438,995 和 26,439,090 的各 32 条 RPC 记录。QuickNode 提供状态证明，Tenderly 提供独立区块及回执。离线测试核对原清单中的块哈希、池配置和完整池状态，并在高度 26,439,090 执行原 WETH 和池字节码，验证报价到账量以及多取一个最小单位的回退。回采归档使用各自的摘要。R01 聚合仍依赖原封存输入。
+[回采归档](evidence/ethereum-historical-current-v2/)保留高度 26,438,995 和 26,439,090 的各 34 条 RPC 记录。QuickNode 提供状态证明，Tenderly 提供独立区块及回执。两家均保留按精确哈希取得的父区块头，离线测试分别验证其原生区块头哈希和父子费用衔接，并验证篡改父区块头会被拒绝。离线测试也核对原清单中的块哈希、池配置和完整池状态，并在高度 26,439,090 执行原 WETH 和池字节码，验证报价到账量以及多取一个最小单位的回退。回采归档使用各自的摘要。R01 聚合仍依赖原封存输入。
 
 ```sh
 execution_output=$(mktemp -d)

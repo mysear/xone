@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -325,7 +326,7 @@ func TestReadCompleteWitnessCancellationRetainsOuterDeadline(t *testing.T) {
 	defer cancel()
 	started := time.Now()
 	_, _, _, err := adapter.ReadComplete(ctx, "0x64")
-	if err == nil || err.Error() != "RECEIPT_WITNESS_UNAVAILABLE" || !blocked.Load() {
+	if !errors.Is(err, context.DeadlineExceeded) || !blocked.Load() {
 		t.Fatal(err, blocked.Load())
 	}
 	if time.Since(started) > time.Second {

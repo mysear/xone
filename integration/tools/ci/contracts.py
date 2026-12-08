@@ -62,7 +62,7 @@ if {path.name for path in go_wire.iterdir() if path.is_file()} != set(wire_names
 for name in wire_names:
     check_copy(router_wire / name, go_wire / name)
 
-for chain, owners in [('evm', services), ('solana', ['chain-parser-rust'])]:
+for chain, owners in [('evm', services), ('solana', ['chain-parser-rust', 'dex-router'])]:
     for service in owners:
         check_copy(root / 'integration/test' / chain / 'baseline.json', root / service / 'test/fixtures' / chain / 'baseline.json')
 
@@ -78,6 +78,27 @@ for name in ['Pool.sol', 'Reference.sol']:
 
 check_copy(root/'integration/tools/acceptance/solana_prepare_simulation_worker.py',root/'dex-router/test/tools/solana_prepare_simulation_worker.py')
 check_copy(root/'integration/tools/acceptance/solana_wallet_worker.py',root/'dex-router/test/tools/solana_wallet_worker.py')
+
+# The parser runs independently with its own pinned subset of SDK vectors.
+router_v3 = json.loads((root / 'dex-router/test/contracts/v3-quotes.json').read_bytes())
+parser_v3_path = root / 'chain-parser-go/test/contracts/v3-reducer-crossings.json'
+parser_v3 = json.loads(parser_v3_path.read_bytes())
+router_v3_cases = {case['name']: case for case in router_v3['cases']}
+parser_v3_names = {case['name'] for case in parser_v3['cases']}
+if (parser_v3['schema_version'] != router_v3['schema_version'] or parser_v3['reference'] != router_v3['reference']
+        or not parser_v3_names or len(parser_v3['cases']) != len(parser_v3_names)
+        or any(router_v3_cases.get(case['name']) != case for case in parser_v3['cases'])):
+    raise SystemExit('Parser V3 SDK vector subset mismatch')
+checked.append(str(parser_v3_path.relative_to(root)))
+
+ethereum_source = root / 'integration/test/source/ethereum-mainnet/uniswap-v2-26355865-evidence.json'
+router_header_path = root / 'dex-router/test/fixtures/ethereum-mainnet/prague-execution-header.json'
+ethereum_header = json.loads(ethereum_source.read_bytes())['block']
+for body_field in ('size', 'transactions', 'uncles', 'withdrawals'):
+    ethereum_header.pop(body_field, None)
+if json.loads(router_header_path.read_bytes()) != ethereum_header:
+    raise SystemExit('Router Ethereum header fixture differs from the fixed source')
+checked.append(str(router_header_path.relative_to(root)))
 
 # Shared Rust implementation copies remain synchronized; wire types come from common/protoc.
 for crate in ['domain','config','observability','kafka-transport']:

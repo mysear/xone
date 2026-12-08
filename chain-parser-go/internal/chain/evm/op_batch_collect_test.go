@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"xone/chain-parser-go/internal/provenance"
 	"xone/chain-parser-go/internal/rpc"
@@ -22,9 +23,12 @@ func TestCollectOPSubmissionChecksEveryHeight(t *testing.T) {
 	var authority OPBatchSenderProof
 	var head json.RawMessage
 	readOriginFixture(t, dir+"beacon-26453871.json.gz", &beacon)
-	readOriginFixture(t, dir+"batch-26453870.json.gz", &evidence)
+	readOPBatchFixture(t, dir+"batch-26453870.json.gz", &evidence)
 	readOriginFixture(t, dir+"authority-26453870.json.gz", &authority)
 	readOriginFixture(t, dir+"search-head-26453871.json.gz", &head)
+	wrongParent := opBlockWithHeaderMutation(t, evidence.Block, func(header *types.Header) {
+		header.MixDigest[0] ^= 1
+	})
 	proof, err := provenance.VerifyExecutionFinality("0x48176a8eb6476fee86b5540b0764721cb93572a1d83234db95dbedcc845907c7", beacon.Bootstrap, beacon.Finality, beacon.Updates)
 	if err != nil {
 		t.Fatal(err)
@@ -51,8 +55,10 @@ func TestCollectOPSubmissionChecksEveryHeight(t *testing.T) {
 				case "eth_getBlockByNumber":
 					if first == "0x193a76f" && string(req.Params[1]) == "false" {
 						result = evidence.Descendants[0]
-					} else if first == "0x193a76f" || tc.name == "wrong parent" {
+					} else if first == "0x193a76f" {
 						result = head
+					} else if tc.name == "wrong parent" {
+						result = wrongParent
 					} else {
 						result = evidence.Block
 					}

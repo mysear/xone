@@ -48,7 +48,7 @@ func TestOPBatchSystemConfigSender(t *testing.T) {
 	}
 	var evidence OPBatchEvidence
 	var proof OPBatchSenderProof
-	readOriginFixture(t, "op-mainnet-batches/batch-26453870.json.gz", &evidence)
+	readOPBatchFixture(t, "op-mainnet-batches/batch-26453870.json.gz", &evidence)
 	readOriginFixture(t, "op-mainnet-batches/authority-26453870.json.gz", &proof)
 	evidence.SenderProof = &proof
 	ctx := context.Background()

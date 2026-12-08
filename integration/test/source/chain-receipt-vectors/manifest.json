@@ -178,6 +178,16 @@
       "sha256": "fa29bc35dde6cb3c5c94d760687f5cfd1632eddd538a3aa8a06bf826d9274657"
     },
     {
+      "path": "op-proof-supplements/ethereum-l1-withdrawals.json",
+      "bytes": 63897,
+      "sha256": "4ed4f2dce974963b2b4b89b0641f995161296f047959bc7e624ebdbed0ba309d"
+    },
+    {
+      "path": "op-proof-supplements/optimism-message-passer-parent.json",
+      "bytes": 8730,
+      "sha256": "bafc5469b026cc1070ef767d419aafbed5b076fee7292d4c182bcb1b046aeabf"
+    },
+    {
       "path": "optimism-canyon/rpc.json",
       "bytes": 287317,
       "sha256": "da07cd1ae2a268997b84b7f8093d6d2563a57896b456d0bb9c7759fbaad15e2d"

@@ -313,7 +313,7 @@ mod tests {
     fn approved_clmm_pool_replaces_only_its_tick_array_window() {
         let fixture: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../integration/tools/reference/raydium-clmm/base-fixture.json",
+            "/../../test/fixtures/solana/rayclmm-base.json",
         )))
         .unwrap();
         let approved: PoolConfig = serde_json::from_value(fixture["pool_config"].clone()).unwrap();

@@ -69,8 +69,7 @@ func TestOPSpanMainnetBlockContents(t *testing.T) {
 // The first and last epochs can both match while an intermediate deposit names
 // the wrong hash. A single authenticated traversal must check all four epochs.
 func TestOPSpanOriginRange(t *testing.T) {
-	var headers []json.RawMessage
-	readOriginFixture(t, "op-mainnet-batches/origins-26453043-26453032.json.gz", &headers)
+	headers := readOPOriginHeaders(t, "op-mainnet-batches/origins-26453043-26453032.json.gz")
 	var origins []OPL1Origin
 	for i := len(headers) - 1; i >= 8; i-- {
 		var h RawBlock
