@@ -41,6 +41,10 @@ fn power10(n: &BigUint, low: u32, high: u32) -> bool {
     (low..=high).any(|p| n == &BigUint::from(10u8).pow(p))
 }
 impl StableState {
+    pub fn raw_balances(&self) -> Option<[&Amount; 2]> {
+        Some([self.raw_balance0.as_ref()?, self.raw_balance1.as_ref()?])
+    }
+
     pub fn validate(&self, family: &str) -> Result<()> {
         if !digest(&self.code_sha256) || self.max_iterations != 255 {
             return Err(err("STABLE_CODE_OR_BUDGET"));

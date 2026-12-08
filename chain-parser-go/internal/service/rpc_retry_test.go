@@ -61,26 +61,49 @@ func TestOwnerRPCRetryOnBoundWitness(t *testing.T) {
 }
 
 func TestOwnerRPCRateBudgetSharesEndpointQuotaAndReportsUsage(t *testing.T) {
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
-	}))
-	defer server.Close()
 	cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Config.State.Path = t.TempDir()
 	ch := &cfg.Config.Chains[0]
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var request struct {
+			Method string
+			Params []json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		var result any = "0x7a69"
+		if request.Method == "eth_getBlockByNumber" && len(request.Params) == 2 && string(request.Params[0]) == `"0x0"` {
+			result = map[string]string{"hash": ch.Genesis, "number": "0x0"}
+		} else if request.Method != "eth_chainId" {
+			t.Error("unexpected quota fixture request", request.Method)
+			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
 	ch.RPCURLs = []string{server.URL}
-	ch.RPCRateLimit = &config.RPCRateLimitConfig{RequestsPerSecond: 0.01, Burst: 2}
+	ch.RPCRateLimit = &config.RPCRateLimitConfig{RequestsPerSecond: 0.01, Burst: 4}
 	service, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer service.Close()
 	online := service.adapters[ch.Key].Client
+	if err = online.VerifyEVM(context.Background(), ch.Key, ch.Genesis); err != nil {
+		t.Fatal(err)
+	}
+	qualified := online.Providers()[0]
 	history := online.WithSeparateReadLimits(time.Second, 4096)
 	defer history.HTTP.CloseIdleConnections()
 	var recorded atomic.Int32
@@ -90,13 +113,13 @@ func TestOwnerRPCRateBudgetSharesEndpointQuotaAndReportsUsage(t *testing.T) {
 	})
 	var id string
 	for _, client := range []*rpc.Client{history, online} {
-		if err := client.Call(context.Background(), "eth_chainId", []any{}, &id); err != nil || id != "0x1" {
+		if err := client.Call(context.Background(), "eth_chainId", []any{}, &id); err != nil || id != "0x7a69" {
 			t.Fatalf("read failed: %s (%v)", id, err)
 		}
 	}
 	_, children := online.ProviderClients()
 	err = children[0].VerifyEVM(context.Background(), ch.Key, ch.Genesis)
-	if rpc.Classify(err) != rpc.BudgetExceeded || calls.Load() != 2 || recorded.Load() != 1 {
+	if rpc.Classify(err) != rpc.BudgetExceeded || calls.Load() != 4 || recorded.Load() != 1 {
 		t.Fatalf("quota or recorder leaked across consumers: %v calls=%d recorded=%d", err, calls.Load(), recorded.Load())
 	}
 	recorder := httptest.NewRecorder()
@@ -108,9 +131,9 @@ func TestOwnerRPCRateBudgetSharesEndpointQuotaAndReportsUsage(t *testing.T) {
 		t.Fatalf("source status unavailable: %d %s", recorder.Code, recorder.Body.String())
 	}
 	obs := status.Providers[0]
-	if obs.Quarantined || obs.Attempts != 1 || obs.BudgetRejections != 1 ||
-		obs.Burst != 2 || obs.RequestsPerSecond != 0.01 || obs.LatencySamples != 1 ||
-		obs.LatencyP50 <= 0 || obs.LatencyP50 != obs.LatencyP95 || obs.LatencyP95 != obs.LatencyP99 {
+	if obs.Quarantined || obs.Attempts != qualified.Attempts+1 || obs.BudgetRejections != qualified.BudgetRejections+1 ||
+		obs.Burst != 4 || obs.RequestsPerSecond != 0.01 || obs.LatencySamples != qualified.LatencySamples+1 ||
+		obs.LatencyP50 <= 0 || obs.LatencyP50 > obs.LatencyP95 || obs.LatencyP95 > obs.LatencyP99 {
 		t.Fatalf("wrong live provider telemetry: %+v", obs)
 	}
 }

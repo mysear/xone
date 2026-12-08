@@ -213,9 +213,6 @@ func officialV3ReadFixture(t *testing.T, mode string) (*CatalogRuntime, *rpc.Cli
 			result = "0x1"
 		case "eth_blockNumber":
 			result = fmt.Sprintf("0x%x", anchor.Height)
-			if deferred {
-				result = fmt.Sprintf("0x%x", anchor.Height+1)
-			}
 		case "eth_getBalance":
 			result = "0x1"
 		case "eth_getStorageAt":
@@ -494,6 +491,14 @@ func checkOfficialV3RestartAdmission(t *testing.T, mode string, initialized int)
 	if mode != "" {
 		anchor.Height++
 		anchor.Hash = runtimeHash("e")
+		// Qualify the next numbered hash as the normal owner does before
+		// revalidation. Old head capability must not authorize it on its own.
+		if err := provider.Gate(anchor); !errors.Is(err, ErrProviderGate) {
+			t.Fatal("unqualified restart anchor passed the provider gate", err)
+		}
+		if err := provider.VerifyAnchor(context.Background(), anchor); err != nil {
+			t.Fatal("cannot qualify initialized restart anchor", err)
+		}
 	}
 	if err = runtime.Revalidate(context.Background(), anchor, fence); err != nil {
 		t.Fatal(err)

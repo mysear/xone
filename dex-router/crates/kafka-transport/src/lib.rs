@@ -362,9 +362,40 @@ pub struct Reader {
     next_offset: i64,
     startup_high: i64,
     max_tail: i64,
-    reference: SnapshotRef,
+    fence: ReaderFence,
 }
+
+enum ReaderFence {
+    Sequence(u64),
+    Anchored(SnapshotRef),
+}
+
+impl ReaderFence {
+    fn advance(&mut self, unit: &Unit) -> Result<()> {
+        let next = &unit.snapshot.reference;
+        match self {
+            Self::Sequence(last) => {
+                if *last != 0
+                    && last
+                        .checked_add(1)
+                        .ok_or_else(|| err("JOURNAL_SEQUENCE_OVERFLOW"))?
+                        != next.journal_seq
+                {
+                    return Err(err("JOURNAL_SEQUENCE_GAP"));
+                }
+                *last = next.journal_seq;
+            }
+            Self::Anchored(reference) => {
+                validate_transition(reference, unit)?;
+                reference.clone_from(next);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Reader {
+    /// Read a replica's journal from its already qualified snapshot and cursor.
     pub fn open(
         brokers: &[String],
         group: &str,
@@ -374,7 +405,50 @@ impl Reader {
         max_tail: usize,
         timeout: Duration,
     ) -> Result<Self> {
-        if cursor.partition != 0 || cursor.offset < 0 || reference.journal_seq == 0 {
+        if reference.journal_seq == 0 {
+            return Err(err("JOURNAL_CURSOR_INVALID"));
+        }
+        Self::open_for_fence(
+            brokers,
+            group,
+            cursor,
+            ReaderFence::Anchored(reference.clone()),
+            max_bytes,
+            max_tail,
+            timeout,
+        )
+    }
+
+    /// Inspect the sequence of committed records without qualifying a replica.
+    pub fn open_unanchored(
+        brokers: &[String],
+        group: &str,
+        cursor: &Cursor,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Self::open_for_fence(
+            brokers,
+            group,
+            cursor,
+            ReaderFence::Sequence(0),
+            max_bytes,
+            max_tail,
+            timeout,
+        )
+    }
+
+    fn open_for_fence(
+        brokers: &[String],
+        group: &str,
+        cursor: &Cursor,
+        fence: ReaderFence,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if cursor.partition != 0 || cursor.offset < 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
         }
         let consumer: BaseConsumer = ClientConfig::new()
@@ -410,7 +484,7 @@ impl Reader {
             next_offset: cursor.offset,
             startup_high: high,
             max_tail: max_tail as i64,
-            reference: reference.clone(),
+            fence,
         })
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<Unit>> {
@@ -433,14 +507,16 @@ impl Reader {
             .checked_add(1)
             .ok_or_else(|| err("JOURNAL_CURSOR_OVERFLOW"))?;
         let unit = self.assembler.push(frame)?;
-        if let Some(u) = &unit {
-            validate_transition(&self.reference, u)?;
-            self.reference = u.snapshot.reference.clone();
+        if let Some(unit) = &unit {
+            self.fence.advance(unit)?;
         }
         Ok(unit)
     }
-    pub fn reference(&self) -> &SnapshotRef {
-        &self.reference
+    pub fn reference(&self) -> Option<&SnapshotRef> {
+        match &self.fence {
+            ReaderFence::Anchored(reference) => Some(reference),
+            ReaderFence::Sequence(_) => None,
+        }
     }
     pub fn cursor(&self) -> Cursor {
         Cursor {
@@ -481,59 +557,10 @@ impl Reader {
     }
 }
 
-fn validate_transition(previous: &SnapshotRef, unit: &Unit) -> Result<()> {
-    let next = &unit.snapshot.reference;
-    if next.block.chain_key != previous.block.chain_key
-        || next.owner_assignment_version < previous.owner_assignment_version
-        || next.owner_assignment_version == previous.owner_assignment_version
-            && next.owner_service != previous.owner_service
-    {
-        return Err(err("JOURNAL_OWNER_MISMATCH"));
-    }
-    if next.journal_seq <= previous.journal_seq
-        || next.writer_epoch < previous.writer_epoch
-        || next.canonical_epoch < previous.canonical_epoch
-    {
-        return Err(err("KAFKA_TAIL_FENCE_REGRESSION"));
-    }
-    // A complete higher-generation baseline can recover a lost prefix.
-    // Within one generation every committed record must be contiguous.
-    if unit.kind == "ONLINE_BASELINE_COMMIT" {
-        if next.online_generation <= previous.online_generation {
-            return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
-        }
-    } else {
-        if next.online_generation != previous.online_generation
-            || next.owner_assignment_version != previous.owner_assignment_version
-        {
-            return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
-        }
-        if next.journal_seq - previous.journal_seq != 1 {
-            return Err(err("JOURNAL_SEQUENCE_GAP"));
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn only_forward_baselines_can_bridge_sequence_gaps() {
-    let snapshot: Snapshot =
-        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
-    let previous = snapshot.reference.clone();
-    let mut next = Unit { snapshot, kind: "BLOCK_COMMIT".into(), normalized_facts: None };
-    next.snapshot.reference.journal_seq += 1;
-    assert!(validate_transition(&previous, &next).is_ok());
-    next.snapshot.reference.journal_seq += 2;
-    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "JOURNAL_SEQUENCE_GAP");
-    next.kind = "ONLINE_BASELINE_COMMIT".into();
-    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "KAFKA_TAIL_GENERATION_MISMATCH");
-    next.snapshot.reference.online_generation += 1;
-    assert!(validate_transition(&previous, &next).is_ok());
-    next.snapshot.reference.writer_epoch -= 1;
-    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "KAFKA_TAIL_FENCE_REGRESSION");
-    next.snapshot.reference.writer_epoch = previous.writer_epoch;
-    next.snapshot.reference.block.chain_key = "evm:1".into();
-    assert_eq!(validate_transition(&previous, &next).unwrap_err().0, "JOURNAL_OWNER_MISMATCH");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailPolicy {
+    Owner,
+    Consumer,
 }
 
 pub fn tail(
@@ -543,7 +570,53 @@ pub fn tail(
     max_records: usize,
     timeout: Duration,
 ) -> Result<(Option<Unit>, Cursor)> {
-    read_tail(brokers, topic, max_bytes, max_records, timeout, None)
+    read_tail(
+        brokers,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        None,
+        TailPolicy::Owner,
+        |_, _| Ok(()),
+    )
+}
+
+pub struct TailMatch {
+    pub unit: Unit,
+    pub cursor: Cursor,
+}
+
+/// Scan the normal bounded committed tail and retain the unit ending at the
+/// requested sequence, even if a newer complete unit establishes the floor.
+pub fn tail_with_sequence(
+    brokers: &[String],
+    topic: &str,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    sequence: Option<u64>,
+) -> Result<(Option<Unit>, Option<TailMatch>)> {
+    let mut matched: Option<TailMatch> = None;
+    let (latest, _) = read_tail(
+        brokers,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        None,
+        TailPolicy::Owner,
+        |unit, cursor| {
+            if Some(unit.snapshot.reference.journal_seq) == sequence {
+                matched = Some(TailMatch {
+                    unit: unit.clone(),
+                    cursor: cursor.clone(),
+                });
+            }
+            Ok(())
+        },
+    )?;
+    Ok((latest, matched))
 }
 
 /// Read the complete, retained transaction unit ending at an application cursor.
@@ -553,6 +626,43 @@ pub fn checkpoint_at(
     max_bytes: usize,
     max_records: usize,
     timeout: Duration,
+) -> Result<Unit> {
+    checkpoint_at_with_policy(
+        brokers,
+        cursor,
+        max_bytes,
+        max_records,
+        timeout,
+        TailPolicy::Owner,
+    )
+}
+
+/// Read the retained unit at a replica's cursor. The replica validates full
+/// snapshot transitions separately when it applies journal units.
+pub fn consumer_checkpoint_at(
+    brokers: &[String],
+    cursor: &Cursor,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+) -> Result<Unit> {
+    checkpoint_at_with_policy(
+        brokers,
+        cursor,
+        max_bytes,
+        max_records,
+        timeout,
+        TailPolicy::Consumer,
+    )
+}
+
+fn checkpoint_at_with_policy(
+    brokers: &[String],
+    cursor: &Cursor,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    policy: TailPolicy,
 ) -> Result<Unit> {
     if cursor.partition != 0 || cursor.offset < 1 {
         return Err(err("JOURNAL_CURSOR_INVALID"));
@@ -564,6 +674,8 @@ pub fn checkpoint_at(
         max_records,
         timeout,
         Some(cursor.offset),
+        policy,
+        |_, _| Ok(()),
     )?;
     if actual != *cursor {
         return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
@@ -578,6 +690,8 @@ fn read_tail(
     max_records: usize,
     timeout: Duration,
     checkpoint_offset: Option<i64>,
+    policy: TailPolicy,
+    mut observe: impl FnMut(&Unit, &Cursor) -> Result<()>,
 ) -> Result<(Option<Unit>, Cursor)> {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers.join(","))
@@ -604,7 +718,7 @@ fn read_tail(
     consumer.assign(&list).map_err(|_| err("KAFKA_ASSIGN"))?;
     let deadline = std::time::Instant::now() + timeout;
     let mut assembler = Assembler::new(max_bytes);
-    let mut latest: Option<Unit> = None;
+    let mut latest = None;
     let mut saw_committed_record = false;
     let mut cursor = Cursor {
         topic: topic.into(),
@@ -644,16 +758,11 @@ fn read_tail(
                 }
                 if let Some(u) = assembler.push(f)? {
                     if let Some(previous) = &latest {
-                        if previous.snapshot.reference.journal_seq == u.snapshot.reference.journal_seq {
-                            if encode_unit(previous)? != encode_unit(&u)? {
-                                return Err(err("KAFKA_TAIL_SEQUENCE_CONFLICT"));
-                            }
-                        } else {
-                            validate_transition(&previous.snapshot.reference, &u)?;
-                        }
+                        validate_tail_transition(previous, &u, policy)?;
                     }
-                    latest = Some(u);
                     cursor.offset = m.offset() + 1;
+                    observe(&u, &cursor)?;
+                    latest = Some(u);
                     if checkpoint_offset == Some(cursor.offset) {
                         break;
                     }
@@ -664,10 +773,165 @@ fn read_tail(
     if assembler.in_progress() {
         return Err(err("KAFKA_INCOMPLETE_TRANSACTION_UNIT"));
     }
+    // A fenced initial transaction can leave only aborted/control offsets.
+    // Require the full prefix and no visible frames before treating it as empty.
     if latest.is_none() && (checkpoint_offset.is_some() || start != 0 || saw_committed_record) {
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
     }
     Ok((latest, cursor))
+}
+
+fn validate_owner(old: &SnapshotRef, new: &SnapshotRef) -> Result<()> {
+    if new.block.chain_key != old.block.chain_key
+        || new.owner_assignment_version < old.owner_assignment_version
+        || new.owner_assignment_version == old.owner_assignment_version
+            && new.owner_service != old.owner_service
+    {
+        return Err(err("JOURNAL_OWNER_MISMATCH"));
+    }
+    Ok(())
+}
+
+fn validate_transition(old: &SnapshotRef, next: &Unit) -> Result<()> {
+    let new = &next.snapshot.reference;
+    validate_owner(old, new)?;
+    if new.journal_seq <= old.journal_seq
+        || new.writer_epoch < old.writer_epoch
+        || new.canonical_epoch < old.canonical_epoch
+    {
+        return Err(err("KAFKA_TAIL_FENCE_REGRESSION"));
+    }
+    // A new baseline can cross a lost journal range. Following records
+    // must remain contiguous within that generation.
+    if next.kind == "ONLINE_BASELINE_COMMIT" {
+        if new.online_generation <= old.online_generation {
+            return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
+        }
+        return Ok(());
+    }
+    if new.online_generation != old.online_generation
+        || new.owner_assignment_version != old.owner_assignment_version
+    {
+        return Err(err("KAFKA_TAIL_GENERATION_MISMATCH"));
+    }
+    if new.journal_seq - old.journal_seq != 1 {
+        return Err(err("JOURNAL_SEQUENCE_GAP"));
+    }
+    Ok(())
+}
+
+fn validate_tail_transition(previous: &Unit, next: &Unit, policy: TailPolicy) -> Result<()> {
+    let old = &previous.snapshot.reference;
+    let new = &next.snapshot.reference;
+    if new.journal_seq == old.journal_seq {
+        if policy == TailPolicy::Owner {
+            validate_owner(old, new)?;
+        }
+        if encode_unit(previous)? != encode_unit(next)? {
+            return Err(err("KAFKA_TAIL_SEQUENCE_CONFLICT"));
+        }
+        return Ok(());
+    }
+    validate_transition(old, next)?;
+    if policy == TailPolicy::Consumer || next.kind == "ONLINE_BASELINE_COMMIT" {
+        return Ok(());
+    }
+    if next.kind == "REORG_BEGIN" {
+        if new.canonical_epoch - old.canonical_epoch != 1 || previous.kind == "REORG_BEGIN" {
+            return Err(err("KAFKA_TAIL_REORG_TRANSITION"));
+        }
+    } else if new.canonical_epoch != old.canonical_epoch
+        || (next.kind == "REORG_COMMIT") != (previous.kind == "REORG_BEGIN")
+        || previous.kind == "ONLINE_SCOPE_REVOKED"
+    {
+        return Err(err("KAFKA_TAIL_REORG_TRANSITION"));
+    }
+    Ok(())
+}
+
+#[test]
+fn committed_tail_enforces_sequence_and_reorg_boundaries() {
+    let verify =
+        |previous: &Unit, next: &Unit| validate_tail_transition(previous, next, TailPolicy::Owner);
+    let first = Unit {
+        snapshot: serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json"))
+            .unwrap(),
+        normalized_facts: None,
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+    };
+    assert!(verify(&first, &first).is_ok());
+    let mut block = first.clone();
+    block.kind = "BLOCK_COMMIT".into();
+    assert_eq!(
+        verify(&first, &block).unwrap_err().0,
+        "KAFKA_TAIL_SEQUENCE_CONFLICT"
+    );
+    block.snapshot.reference.journal_seq += 1;
+    assert!(verify(&first, &block).is_ok());
+    block.snapshot.reference.journal_seq += 1;
+    assert_eq!(
+        verify(&first, &block).unwrap_err().0,
+        "JOURNAL_SEQUENCE_GAP"
+    );
+    block.kind = "ONLINE_BASELINE_COMMIT".into();
+    block.snapshot.reference.online_generation += 1;
+    assert!(verify(&first, &block).is_ok());
+    block.snapshot.reference.writer_epoch -= 1;
+    assert_eq!(
+        verify(&first, &block).unwrap_err().0,
+        "KAFKA_TAIL_FENCE_REGRESSION"
+    );
+
+    let mut begin = first.clone();
+    begin.kind = "REORG_BEGIN".into();
+    begin.snapshot.reference.journal_seq += 1;
+    begin.snapshot.reference.canonical_epoch += 1;
+    assert!(verify(&first, &begin).is_ok());
+    let mut commit = begin.clone();
+    commit.kind = "REORG_COMMIT".into();
+    commit.snapshot.reference.journal_seq += 1;
+    assert!(verify(&begin, &commit).is_ok());
+    commit.snapshot.reference.journal_seq -= 1;
+    assert_eq!(
+        verify(&first, &commit).unwrap_err().0,
+        "KAFKA_TAIL_REORG_TRANSITION"
+    );
+    assert!(validate_tail_transition(&first, &commit, TailPolicy::Consumer).is_ok());
+}
+
+#[test]
+fn anchored_reader_only_bridges_gaps_with_forward_baselines() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let mut fence = ReaderFence::Anchored(snapshot.reference.clone());
+    let mut next = Unit {
+        snapshot,
+        kind: "BLOCK_COMMIT".into(),
+        normalized_facts: None,
+    };
+    next.snapshot.reference.journal_seq += 1;
+    assert!(fence.advance(&next).is_ok());
+    next.snapshot.reference.journal_seq += 3;
+    assert_eq!(fence.advance(&next).unwrap_err().0, "JOURNAL_SEQUENCE_GAP");
+    next.kind = "ONLINE_BASELINE_COMMIT".into();
+    assert_eq!(
+        fence.advance(&next).unwrap_err().0,
+        "KAFKA_TAIL_GENERATION_MISMATCH"
+    );
+    next.snapshot.reference.online_generation += 1;
+    assert!(fence.advance(&next).is_ok());
+    next.snapshot.reference.journal_seq += 1;
+    next.snapshot.reference.online_generation += 1;
+    next.snapshot.reference.writer_epoch -= 1;
+    assert_eq!(
+        fence.advance(&next).unwrap_err().0,
+        "KAFKA_TAIL_FENCE_REGRESSION"
+    );
+    next.snapshot.reference.block.chain_key = "evm:1".into();
+    assert_eq!(
+        fence.advance(&next).unwrap_err().0,
+        "JOURNAL_OWNER_MISMATCH"
+    );
 }
 
 pub fn encode_unit(u: &Unit) -> Result<Vec<u8>> {

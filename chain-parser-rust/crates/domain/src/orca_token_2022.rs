@@ -16,6 +16,10 @@ pub struct OrcaToken2022Asset {
     pub vault_data: String,
 }
 impl OrcaToken2022Asset {
+    pub fn withheld_fee(&self) -> Result<u64> {
+        Ok(TransferFeeAccount::unpack(&decode(&self.vault_data)?)?.withheld)
+    }
+
     pub fn transfer_fee(&self, epoch: u64) -> Result<TransferFee> {
         TransferFee::from_mint(&decode(&self.mint_data)?, epoch)
     }

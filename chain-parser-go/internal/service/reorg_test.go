@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -376,16 +379,42 @@ func (f *forkFixture) ReadComplete(ctx context.Context, tag string) (domain.Bloc
 // A corrupt discovery queue must not keep the last branch readable or prevent
 // consumers from observing the revocation in the owner journal.
 func TestForkRevocationSurvivesDiscoveryCleanupFailure(t *testing.T) {
-	s, _, old := runtimeBridgeFixture(t)
-	ch := s.cfg.Config.Chains[0]
+	s, ch, parent := runtimeQueueFixture(t)
+	ctx := t.Context()
+	adapter := s.adapters[ch.Key].CopyWithChain(ch)
+	primary := adapter.Client
+	endpoint, err := url.Parse(primary.URLs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two controlled endpoints corroborate the replacement in this fixture.
+	peer := httptest.NewServer(httputil.NewSingleHostReverseProxy(endpoint))
+	t.Cleanup(peer.Close)
+	adapter.Client = rpc.New([]string{primary.URLs[0], peer.URL}, primary.HTTP.Timeout, primary.MaxBytes)
+	adapter.Client.HTTP.Transport = primary.HTTP.Transport
+	if err = adapter.Client.VerifyEVM(ctx, ch.Key, ch.Genesis); err != nil {
+		t.Fatal(err)
+	}
+	s.adapters[ch.Key] = adapter
+	replacement, err := adapter.Header(ctx, "0xb")
+	if err != nil || !replacement.Extends(parent.Reference.Block) {
+		t.Fatalf("invalid replacement fixture: %+v, %v", replacement, err)
+	}
+	old := parent
+	old.Reference.JournalSeq++
+	old.Reference.Block = replacement
+	old.Reference.Block.Hash = runtimeHash("7")
+	store := s.stores[ch.Key]
+	if err = store.Commit(old); err != nil {
+		t.Fatal(err)
+	}
 	catalog := s.catalogRuntime[ch.Key]
 	if err := catalog.db.Set(runtimeDiscoveryKey, []byte(`{"digest":"invalid"}`), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.recoverFork(context.Background(), ch, old, nil); !errors.Is(err, ingest.ErrCorrupt) {
+	if err := s.recoverForkFrom(ctx, ch, old, nil, &forkObservation{head: replacement}); !errors.Is(err, ingest.ErrCorrupt) {
 		t.Fatalf("expected discovery corruption, got %v", err)
 	}
-	store := s.stores[ch.Key]
 	if _, ready := store.Current(); ready {
 		t.Fatal("discovery cleanup failure left the old baseline online")
 	}

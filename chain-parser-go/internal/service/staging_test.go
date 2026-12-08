@@ -41,7 +41,7 @@ func (r stageReader) ReadComplete(ctx context.Context, tag string) (domain.Block
 	b.Number = h
 	b.Hash = fmt.Sprintf("0x%064x", h+1000)
 	b.ParentHash = fmt.Sprintf("0x%064x", h-1+1000)
-	b.TimestampMS = uint64(time.Now().UnixMilli())
+	b.TimestampMS += (h - r.initial.Reference.Block.Number) * 1000
 	if h == r.initial.Reference.Block.Number+1 {
 		b.ParentHash = r.initial.Reference.Block.Hash
 	}

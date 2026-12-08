@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,16 +124,28 @@ func TestHistoryRuntimePauseCancelRetryDoesNotChangeOnline(t *testing.T) {
 	defer r.Close()
 	done := make(chan error, 1)
 	go func() { _, e := r.Tick(context.Background()); done <- e }()
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("history source did not start")
+	}
 	r.Pause(true)
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("pause lost the source cancellation", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("pause did not cancel source")
 	}
 	status, e := r.SourceStatus(context.Background())
-	if e != nil || !status.Paused || status.Queue.Jobs[0].Attempts != 1 || status.Queue.FactBlocks != 0 {
+	if e != nil || !status.Paused || status.Running || status.LastError != reducer.HistoryCanceledRetry ||
+		status.Queue.FactBlocks != 0 || len(status.Queue.Jobs) != 1 {
 		t.Fatal(status, e)
+	}
+	job := status.Queue.Jobs[0]
+	if job.Attempts != 0 || job.Next != job.From || !job.RetryAt.IsZero() || job.Token != "" || job.LastError != reducer.HistoryCanceledRetry {
+		t.Fatal("administrative cancellation did not return the unused claim", job)
 	}
 	after, ready := store.Current()
 	if !ready || before.Reference != after.Reference {
@@ -405,7 +419,8 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	cfg.Config.History = config.History{Enabled: true, Namespace: "history", MaxShare: .15}
 	ch := cfg.Config.Chains[0]
 	var forbidden atomic.Int32
-	var staleReads, backupReads atomic.Int32
+	var staleReads, primaryQualifiedReads, backupReads atomic.Int32
+	var canonicalSeen atomic.Bool
 	parent := "0x" + strings.Repeat("aa", 32)
 	canonicalChild := "0x" + strings.Repeat("bb", 32)
 	handler := func(w http.ResponseWriter, r *http.Request, primary bool) {
@@ -426,12 +441,19 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 			} else {
 				hash, parentHash := parent, parent
 				if tag == "0x2" {
-					if primary {
+					if primary && !canonicalSeen.Load() {
 						staleReads.Add(1)
 						hash, parentHash = "0x"+strings.Repeat("cc", 32), "0x"+strings.Repeat("dd", 32)
 					} else {
-						backupReads.Add(1)
 						hash = canonicalChild
+						if primary {
+							primaryQualifiedReads.Add(1)
+						} else {
+							backupReads.Add(1)
+							// The stale endpoint catches up after ancestry failover,
+							// so both sources can witness the same complete block.
+							canonicalSeen.Store(true)
+						}
 					}
 				}
 				result = map[string]any{"number": tag, "hash": hash, "parentHash": parentHash, "timestamp": "0x64", "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
@@ -481,8 +503,8 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	}
 	facts, err := history.options.Queue.Facts(step, 2)
 	if err != nil || len(facts.Blocks) != 1 || facts.Blocks[0].Block.Hash != canonicalChild ||
-		facts.Blocks[0].Block.ParentHash != parent || staleReads.Load() == 0 || backupReads.Load() == 0 || forbidden.Load() != 0 {
-		t.Fatal("wrong branch was committed", facts, err, staleReads.Load(), backupReads.Load(), forbidden.Load())
+		facts.Blocks[0].Block.ParentHash != parent || staleReads.Load() == 0 || primaryQualifiedReads.Load() < 2 || backupReads.Load() < 3 || forbidden.Load() != 0 {
+		t.Fatal("expected ancestry failover and two complete witnesses", facts, err, staleReads.Load(), primaryQualifiedReads.Load(), backupReads.Load(), forbidden.Load())
 	}
 	// The actual independent source is also callable under a caller-owned deadline.
 	// Exhaust its aggregate response budget while every response still fits RPC's
@@ -492,7 +514,7 @@ func TestHistoryRuntimeNormalPublicSourceSuccessBudgetAndPrivateStateForbidden(t
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	batch, _, e := source.read(ctx, 2)
-	if e == nil || len(batch.Blocks) != 0 {
+	if !errors.Is(e, rpc.ErrRecordingFailed) || len(batch.Blocks) != 0 {
 		t.Fatal("aggregate budget ignored", batch, e)
 	}
 }
@@ -640,12 +662,18 @@ func TestHistoryReviewNormalFactoryScopeReopenInvalidatesEmptyFacts(t *testing.T
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = h.options.Queue.Complete(ctx, c, runtimeHistoryBatch(1), nil); e != nil {
+	facts := runtimeHistoryBatch(1)
+	facts.DecoderVersion = evm.HistorySwapDecoderVersion(cfg.Config.Chains[0])
+	if e = h.options.Queue.Complete(ctx, c, facts, nil); e != nil {
 		t.Fatal(e)
+	}
+	before, e := h.SourceStatus(ctx)
+	if e != nil || !before.Queue.Complete || before.Queue.FactBlocks != 1 {
+		t.Fatal("first dataset did not retain its empty fact block", before, e)
 	}
 	h.Close()
 	s.Close()
-	added := config.PoolConfig{ID: "0x" + strings.Repeat("aa", 20), Protocol: "uniswap-v2", Token0: "0x" + strings.Repeat("11", 20), Token1: "0x" + strings.Repeat("22", 20), FeeNumerator: 3, FeeDenominator: 1000}
+	added := cfg.Config.Chains[0].Pools[0]
 	added.ID = "0x" + strings.Repeat("bb", 20)
 	cfg.Config.Chains[0].Pools = append(cfg.Config.Chains[0].Pools, added)
 	s, e = NewWithSource(cfg, historySnapshotSource)
@@ -659,8 +687,12 @@ func TestHistoryReviewNormalFactoryScopeReopenInvalidatesEmptyFacts(t *testing.T
 	}
 	defer h.Close()
 	st, e := h.SourceStatus(ctx)
-	if e != nil || st.Queue.Complete || len(st.Queue.Covered) > 0 || st.Queue.Jobs[0].Next != 1 {
+	if e != nil || st.Queue.Complete || st.Queue.DatasetID == before.Queue.DatasetID || st.Queue.DecoderVersion != facts.DecoderVersion ||
+		st.Queue.ScopeStale || len(st.Queue.Covered) != 0 || len(st.Queue.Jobs) != 1 || st.Queue.Jobs[0].Next != 1 {
 		t.Fatal("A-only empty result still complete after adding B", st, e)
+	}
+	if _, err := h.options.Queue.CurrentFactsForRevision(ctx, 1, before.Queue.DatasetID, before.Queue.Revision); !errors.Is(err, reducer.ErrHistoryRevision) {
+		t.Fatal("prior scope was still readable as the current dataset", err)
 	}
 }
 func TestHistoryReviewCompletedStepReleasesOnlyItsPins(t *testing.T) {
@@ -740,7 +772,10 @@ func TestHistoryPaginatesRawRecoveryWithoutInterruptingBlockReads(t *testing.T) 
 	}
 	cfg.Config.State.Path = t.TempDir()
 	cfg.Config.History = config.History{Enabled: true, Namespace: "history", MaxShare: .15}
-	cfg.Config.Journal.RawEvidence = &config.RawEvidenceConfig{MaxBytes: 64 << 20, MaxRecords: 32, MaxRecordBytes: int64(cfg.Config.Journal.MaxBytes)*4 + 16384}
+	const blocks = 20
+	// Retain the captured RPCs and their acquire/release records for the full
+	// range. The recovery page size is independent of this storage allowance.
+	cfg.Config.Journal.RawEvidence = &config.RawEvidenceConfig{MaxBytes: 64 << 20, MaxRecords: 128, MaxRecordBytes: int64(cfg.Config.Journal.MaxBytes)*4 + 16384}
 	ch := cfg.Config.Chains[0]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -758,7 +793,12 @@ func TestHistoryPaginatesRawRecoveryWithoutInterruptingBlockReads(t *testing.T) 
 			if tag == "0x0" {
 				result = map[string]any{"hash": ch.Genesis}
 			} else {
-				result = map[string]any{"number": tag, "hash": "0x" + strings.Repeat("aa", 32), "parentHash": "0x" + strings.Repeat("aa", 32), "timestamp": "0x64", "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
+				height, err := strconv.ParseUint(tag, 0, 64)
+				if err != nil || height == 0 {
+					t.Error("invalid history block tag", tag)
+					return
+				}
+				result = map[string]any{"number": tag, "hash": fmt.Sprintf("0x%064x", height), "parentHash": fmt.Sprintf("0x%064x", height-1), "timestamp": "0x64", "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
 			}
 		default:
 			t.Error("private RPC", req.Method)
@@ -779,10 +819,10 @@ func TestHistoryPaginatesRawRecoveryWithoutInterruptingBlockReads(t *testing.T) 
 		t.Fatal(e)
 	}
 	defer h.Close()
-	const blocks = 20
 	if e = h.Enqueue(context.Background(), []domain.Gap{{From: 1, To: blocks}}); e != nil {
 		t.Fatal(e)
 	}
+	paged := false
 	for n := 1; n <= blocks; n++ {
 		h.scheduler.mu.Lock()
 		h.scheduler.next = time.Time{}
@@ -790,6 +830,7 @@ func TestHistoryPaginatesRawRecoveryWithoutInterruptingBlockReads(t *testing.T) 
 		if worked, e := h.Tick(context.Background()); e != nil || !worked {
 			t.Fatalf("block %d: worked=%v err=%v", n, worked, e)
 		}
+		paged = paged || h.recoveryCursor != ""
 		records, e := h.HistoryArchive().RawRecords()
 		if e != nil {
 			t.Fatal(e)
@@ -801,7 +842,7 @@ func TestHistoryPaginatesRawRecoveryWithoutInterruptingBlockReads(t *testing.T) 
 		}
 	}
 	st, e := h.SourceStatus(context.Background())
-	if e != nil || st.Queue.FactBlocks != blocks || !st.Queue.Complete {
+	if e != nil || st.Queue.FactBlocks != blocks || !st.Queue.Complete || !paged {
 		t.Fatal(st, e)
 	}
 }
@@ -1053,15 +1094,29 @@ func TestHistoryReviewScopedRebuildPreservesExactDataset(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
+	ctx := context.Background()
 	scope := cfg.Config.Chains[0]
 	scope.Pools = append([]config.PoolConfig(nil), scope.Pools...)
-	scope.Pools = append(scope.Pools, config.PoolConfig{ID: "dynamic-B", Protocol: "uniswap-v2", Token0: "A", Token1: "B"})
-	expected := s.stores[scope.Key].DurableRef()
+	baseline, e := historySnapshotSource(ctx, scope)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pool := baseline.Pools[0]
+	scope.Pools = append(scope.Pools, config.PoolConfig{ID: pool.PoolID, Protocol: pool.Protocol, Token0: pool.Token0, Token1: pool.Token1,
+		FeeNumerator: pool.FeeNumerator, FeeDenominator: pool.FeeDenominator})
+	facts := runtimeHistoryBatch(1)
+	facts.DecoderVersion = evm.HistorySwapDecoderVersion(scope)
+	baseline.Reference.Block = facts.Blocks[0].Block
+	baseline.HistoryGaps = nil
+	store := s.stores[scope.Key]
+	if e = store.InstallBaseline(baseline); e != nil {
+		t.Fatal(e)
+	}
+	expected := store.DurableRef()
 	h, e := s.NewChainHistoryRuntimeForScope(scope.Key, &HistoryScheduler{}, scope, expected)
 	if e != nil {
 		t.Fatal(e)
 	}
-	ctx := context.Background()
 	if e = h.Enqueue(ctx, []domain.Gap{{From: 1, To: 1}}); e != nil {
 		t.Fatal(e)
 	}
@@ -1069,18 +1124,32 @@ func TestHistoryReviewScopedRebuildPreservesExactDataset(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = h.options.Queue.Complete(ctx, c, runtimeHistoryBatch(1), nil); e != nil {
+	if e = h.options.Queue.Complete(ctx, c, facts, nil); e != nil {
 		t.Fatal(e)
 	}
-	before, _ := h.SourceStatus(ctx)
+	before, e := h.SourceStatus(ctx)
+	if e != nil || !before.Queue.Complete || before.Queue.FactBlocks != 1 || before.Queue.CanonicalEpoch != expected.CanonicalEpoch {
+		t.Fatal("scoped dataset was not committed", before, e)
+	}
 	h.Close()
+	stale := expected
+	stale.CanonicalEpoch++
+	if _, err := s.NewChainHistoryRuntimeForScope(scope.Key, &HistoryScheduler{}, scope, stale); !errors.Is(err, reducer.ErrHistoryDataset) {
+		t.Fatal("scope reopened against a different canonical epoch", err)
+	}
 	h, e = s.NewChainHistoryRuntimeForScope(scope.Key, &HistoryScheduler{}, scope, expected)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer h.Close()
 	after, e := h.SourceStatus(ctx)
-	if e != nil || !after.Queue.Complete || after.Queue.DatasetID != before.Queue.DatasetID || after.Queue.FactBlocks != 1 {
+	if e != nil || !after.Queue.Complete || after.Queue.ScopeStale || after.Queue.DatasetID != before.Queue.DatasetID ||
+		after.Queue.Revision != before.Queue.Revision || after.Queue.DecoderVersion != facts.DecoderVersion ||
+		after.Queue.CanonicalEpoch != expected.CanonicalEpoch || after.Queue.FactBlocks != 1 {
 		t.Fatal("scoped rebuild temporarily rebound root config", after, e)
+	}
+	retained, e := h.options.Queue.CurrentFactsForRevision(ctx, 1, before.Queue.DatasetID, before.Queue.Revision)
+	if e != nil || len(retained.Facts.Blocks) != 1 || retained.Facts.Blocks[0].Block != expected.Block {
+		t.Fatal("scoped rebuild lost the committed fact block", retained, e)
 	}
 }

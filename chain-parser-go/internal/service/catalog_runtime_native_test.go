@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +30,7 @@ type nativeServiceFixture struct {
 	chain              config.Chain
 	block              evm.RawBlock
 	headers            map[string]json.RawMessage
+	feeParents         map[string]json.RawMessage
 	full               map[string]json.RawMessage
 	receipts           map[string]json.RawMessage
 	state              map[string]json.RawMessage
@@ -68,25 +71,15 @@ func nativeServicePublicFixture(t *testing.T, name string) *nativeServiceFixture
 		f.headers[parent.Number] = fixture["parent"]
 		return serveNativeServiceFixture(t, f)
 	case "ethereum-v2-factory":
-		fixture := readNativeServiceFixture(t, "ethereum-26514620")
-		f := nativeServiceFromResults(t, "evm:1", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
-		return serveNativeServiceFixture(t, f)
+		return nativeServiceFactoryWithFeeParent(t, "ethereum-26514620", "evm:1")
 	case "base-factory":
-		fixture := readNativeServiceFixture(t, "base-63467852")
-		f := nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
-		return serveNativeServiceFixture(t, f)
+		return nativeServiceFactoryWithFeeParent(t, "base-63467852", "evm:8453")
 	case "aerodrome-factory":
-		fixture := readNativeServiceFixture(t, "base-3647441")
-		f := nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
-		return serveNativeServiceFixture(t, f)
+		return nativeServiceFactoryWithFeeParent(t, "base-3647441", "evm:8453")
 	case "velodrome-factory":
-		fixture := readNativeServiceFixture(t, "optimism-109523217")
-		f := nativeServiceFromResults(t, "evm:10", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
-		return serveNativeServiceFixture(t, f)
+		return nativeServiceFactoryWithFeeParent(t, "optimism-109523217", "evm:10")
 	case "optimism-factory":
-		fixture := readNativeServiceFixture(t, "optimism-160079821")
-		f := nativeServiceFromResults(t, "evm:10", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
-		return serveNativeServiceFixture(t, f)
+		return nativeServiceFactoryWithFeeParent(t, "optimism-160079821", "evm:10")
 	case "polygon-factory":
 		fixture := readNativeServiceFixture(t, "polygon-98088499")
 		f := nativeServiceFromResults(t, "evm:137", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
@@ -171,7 +164,7 @@ func TestNativeBSCHistoryReplaysPancakeV3Swap(t *testing.T) {
 	}
 	a.Chain.PancakeV3Journal = true
 	read, err := a.ReadFacts(ctx, f.block.Number)
-	if err != nil || read.DecoderVersion != domain.NativeBNBPancakeSwapDecoder || len(read.Blocks) != 1 {
+	if err != nil || read.DecoderVersion != nativeHistoryExpectedDecoder(domain.NativeBNBPancakeSwapDecoder) || len(read.Blocks) != 1 {
 		t.Fatalf("Pancake V3 facts: %+v, %v", read, err)
 	}
 	row := read.Blocks[0]
@@ -180,15 +173,20 @@ func TestNativeBSCHistoryReplaysPancakeV3Swap(t *testing.T) {
 	}
 	want := domain.SwapFact{EventID: domain.SwapEventID(row.Block, 1, 18), TxHash: txHash,
 		TxIndex: 1, LogIndex: 18, PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1,
-		Amount0In: "692545782304186436232", Amount1In: "0", Amount0Out: "0", Amount1Out: "691404829627035266116"}
-	if replayed.Blocks[0].Block != row.Block || row.Swaps[0] != want || replayed.Blocks[0].Swaps[0] != want {
+		Amount0In: "692545782304186436232", Amount1In: "0", Amount0Out: "0", Amount1Out: "691404829627035266116",
+		Concentrated: &domain.ConcentratedSwapState{SqrtPriceX96: "79182663707568893616551032833", Tick: -12, Liquidity: "4032466187979901982420646966"},
+	}
+	if !reflect.DeepEqual(read, replayed) || !reflect.DeepEqual(row.Swaps[0], want) {
 		t.Fatalf("amount or identity mismatch: %+v, %+v", row.Swaps[0], replayed.Blocks[0].Swaps[0])
 	}
 }
 
 func TestNativeBaseHistoryReplaysUniswapV3Swap(t *testing.T) {
-	fixture := readNativeServiceFixture(t, "base-uniswap-v3-64002241")
-	f := serveNativeServiceFixture(t, nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"]))
+	const name = "base-uniswap-v3-64002241"
+	fixture := readNativeServiceFixture(t, name)
+	f := nativeServiceFromResults(t, "evm:8453", fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+	attachNativeFeeParents(t, name, f)
+	serveNativeServiceFixture(t, f)
 	pool := config.PoolConfig{
 		ID: "0xd0b53d9277642d899df5c87a3966a349a798f224", Protocol: "uniswap-v3",
 		Token0: "0x4200000000000000000000000000000000000006", Token1: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
@@ -201,6 +199,9 @@ func TestNativeBaseHistoryReplaysUniswapV3Swap(t *testing.T) {
 	ctx := context.Background()
 	var replayed domain.FactBatch
 	a.OnHistoryEvidence = func(ctx context.Context, evidence evm.NativeHistoryEvidence) error {
+		if len(evidence.Evidence.OPFeeParent) == 0 {
+			return errors.New("missing native fee parent in history evidence")
+		}
 		var err error
 		replayed, _, err = evm.VerifyNativeHistoryEvidence(ctx, a.Chain, evidence)
 		return err
@@ -211,7 +212,7 @@ func TestNativeBaseHistoryReplaysUniswapV3Swap(t *testing.T) {
 	}
 	a.Chain.UniswapV3Journal = true
 	read, err := a.ReadFacts(ctx, f.block.Number)
-	if err != nil || read.DecoderVersion != domain.NativeUniswapV3SwapDecoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
+	if err != nil || read.DecoderVersion != nativeHistoryExpectedDecoder(domain.NativeUniswapV3SwapDecoder) || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
 		t.Fatalf("Base facts: %+v, replayed %+v, %v", read, replayed, err)
 	}
 	row := read.Blocks[0]
@@ -220,8 +221,10 @@ func TestNativeBaseHistoryReplaysUniswapV3Swap(t *testing.T) {
 	}
 	want := domain.SwapFact{EventID: domain.SwapEventID(row.Block, 28, 99), TxHash: "0xcfb4a04249c930822f4bc2b6781e1347a8fde09bbccba7d221fd4caa1cebf76b",
 		TxIndex: 28, LogIndex: 99, PoolID: pool.ID, Token0: pool.Token0, Token1: pool.Token1,
-		Amount0In: "0", Amount1In: "68602", Amount0Out: "41887168069259", Amount1Out: "0"}
-	if replayed.DecoderVersion != read.DecoderVersion || replayed.Blocks[0].Block != row.Block || row.Swaps[0] != want || replayed.Blocks[0].Swaps[0] != want {
+		Amount0In: "0", Amount1In: "68602", Amount0Out: "41887168069259", Amount1Out: "0",
+		Concentrated: &domain.ConcentratedSwapState{SqrtPriceX96: "3205506477052187176843171", Tick: -202315, Liquidity: "673924920422273461"},
+	}
+	if !reflect.DeepEqual(read, replayed) || !reflect.DeepEqual(row.Swaps[0], want) {
 		t.Fatalf("Base amount or identity mismatch: %+v, %+v", row.Swaps[0], replayed.Blocks[0].Swaps[0])
 	}
 }
@@ -237,9 +240,11 @@ func TestNativeOptimismHistoryReplaysBothUniswapV3Directions(t *testing.T) {
 	verifyNativeSwapHistoryFromPublicRPCs(t, domain.NativeUniswapV3SwapDecoder, "optimism-uniswap-v3-160197943", "evm:10", 160197943,
 		"0xfa439ca0aea9b20bfa03495dbd928d216cdf02785fb0583ef1b58c2f6541f490", pool, []domain.SwapFact{
 			{TxHash: "0xc33b27bcd9d7189806c6de4c1980f637aa3d5667704836b194a8e4a977fab451", TxIndex: 9, LogIndex: 25,
-				Amount0In: "0", Amount1In: "20000000000000000", Amount0Out: "32561880", Amount1Out: "0"},
+				Amount0In: "0", Amount1In: "20000000000000000", Amount0Out: "32561880", Amount1Out: "0",
+				Concentrated: &domain.ConcentratedSwapState{SqrtPriceX96: "1963134735156658767027491360465073", Tick: 202364, Liquidity: "9285621277479898"}},
 			{TxHash: "0x5169bcbc6ddcfa122c86d803aa2809858a793d3de8aed2db52b644f3df67a2b2", TxIndex: 10, LogIndex: 29,
-				Amount0In: "34335", Amount1In: "0", Amount0Out: "0", Amount1Out: "21069310444764"},
+				Amount0In: "34335", Amount1In: "0", Amount0Out: "0", Amount1Out: "21069310444764",
+				Concentrated: &domain.ConcentratedSwapState{SqrtPriceX96: "1963134555385946382948871718929429", Tick: 202364, Liquidity: "9285621277479898"}},
 		})
 }
 
@@ -254,7 +259,8 @@ func TestNativeArbitrumHistoryReplaysUniswapV3Swap(t *testing.T) {
 	verifyNativeSwapHistoryFromPublicRPCs(t, domain.NativeUniswapV3SwapDecoder, "arbitrum-uniswap-v3-529368807", "evm:42161", 529368807,
 		"0xfbc3656e4e96959b444494011ef41d1f12131c0f130551cc8b47ccd9f25f4ef8", pool, []domain.SwapFact{
 			{TxHash: "0xaf569b401350ed292c722f3c840f7a3550765f0dbe7e03a8d0c6fa5e792a6fb1", TxIndex: 3, LogIndex: 11,
-				Amount0In: "58711585181677649", Amount1In: "0", Amount0Out: "0", Amount1Out: "97885554"},
+				Amount0In: "58711585181677649", Amount1In: "0", Amount0Out: "0", Amount1Out: "97885554",
+				Concentrated: &domain.ConcentratedSwapState{SqrtPriceX96: "3235826093628313592956667", Tick: -202127, Liquidity: "1264242314155641456"}},
 		})
 }
 
@@ -308,7 +314,8 @@ func TestNativeBaseHistoryReplaysSlipstreamSwap(t *testing.T) {
 		},
 	}
 	want := []domain.SwapFact{{TxHash: "0xf33bf9c3caca3af44d058b873a4d08b96b3f7106d684a065cf0a2ddcdd95699b", TxIndex: 20, LogIndex: 120,
-		Amount0In: "0", Amount1In: "223755488", Amount0Out: "133748815117474026", Amount1Out: "0"}}
+		Amount0In: "0", Amount1In: "223755488", Amount0Out: "133748815117474026", Amount1Out: "0",
+		Concentrated: &domain.ConcentratedSwapState{SqrtPriceX96: "3240385455045567133515776", Tick: -202099, Liquidity: "114259768301300556"}}}
 	verifyNativeSwapHistoryFromPublicRPCs(t, domain.NativeSlipstreamSwapDecoder, "base-slipstream-65037273", "evm:8453", 65037273,
 		"0x6d57e2df145a71aef368fb485ca4368ef8c5aa91fcddce1b4bc1ef62f8389797", pool, want)
 }
@@ -331,11 +338,12 @@ func TestNativeAvalancheHistoryReplaysLFJV21SwapBinsWithGrossInput(t *testing.T)
 	}
 	const first = "0x8ae8dadc2ab088cb9abc8ebaa22c7e792d36fabc1f55adfd6a1573f3962587b6"
 	const second = "0xac18b0008d7089468f6598d30d08b152df42b14670e455e61c900dd8ef2e085d"
+	left, right := uint32(8375820), uint32(8372483)
 	want := []domain.SwapFact{
-		{TxHash: first, TxIndex: 0, LogIndex: 1, Amount0In: "14013034185704", Amount1In: "0", Amount0Out: "0", Amount1Out: "112"},
-		{TxHash: first, TxIndex: 0, LogIndex: 2, Amount0In: "24783328443934710", Amount1In: "0", Amount0Out: "0", Amount1Out: "249"},
-		{TxHash: second, TxIndex: 2, LogIndex: 16, Amount0In: "0", Amount1In: "257", Amount0Out: "24754084116370867", Amount1Out: "0"},
-		{TxHash: second, TxIndex: 2, LogIndex: 17, Amount0In: "0", Amount1In: "230035", Amount0Out: "28663210488666543", Amount1Out: "0"},
+		{TxHash: first, TxIndex: 0, LogIndex: 1, Amount0In: "14013034185704", Amount1In: "0", Amount0Out: "0", Amount1Out: "112", LFJBinID: &left},
+		{TxHash: first, TxIndex: 0, LogIndex: 2, Amount0In: "24783328443934710", Amount1In: "0", Amount0Out: "0", Amount1Out: "249", LFJBinID: &right},
+		{TxHash: second, TxIndex: 2, LogIndex: 16, Amount0In: "0", Amount1In: "257", Amount0Out: "24754084116370867", Amount1Out: "0", LFJBinID: &right},
+		{TxHash: second, TxIndex: 2, LogIndex: 17, Amount0In: "0", Amount1In: "230035", Amount0Out: "28663210488666543", Amount1Out: "0", LFJBinID: &left},
 	}
 	t.Run("own receipt root", func(t *testing.T) {
 		verifyNativeSwapHistoryFromPublicRPCs(t, domain.AvalancheLFJHistoryDecoder, "avalanche-lfj-v21-90003091", "evm:43114", 90003091,
@@ -343,10 +351,11 @@ func TestNativeAvalancheHistoryReplaysLFJV21SwapBinsWithGrossInput(t *testing.T)
 	})
 	t.Run("successor receipt root", func(t *testing.T) {
 		const tx = "0xe6862f4cdcefeedd5842fca1beab4fc2e63168bed856b36473538b107a430284"
+		firstBin, secondBin, thirdBin := uint32(8375872), uint32(8375873), uint32(8375874)
 		want := []domain.SwapFact{
-			{TxHash: tx, TxIndex: 8, LogIndex: 36, Amount0In: "0", Amount1In: "828425", Amount0Out: "93042424600571329", Amount1Out: "0"},
-			{TxHash: tx, TxIndex: 8, LogIndex: 37, Amount0In: "0", Amount1In: "498889", Amount0Out: "55918301001723220", Amount1Out: "0"},
-			{TxHash: tx, TxIndex: 8, LogIndex: 38, Amount0In: "0", Amount1In: "2283", Amount0Out: "255340496423591", Amount1Out: "0"},
+			{TxHash: tx, TxIndex: 8, LogIndex: 36, Amount0In: "0", Amount1In: "828425", Amount0Out: "93042424600571329", Amount1Out: "0", LFJBinID: &firstBin},
+			{TxHash: tx, TxIndex: 8, LogIndex: 37, Amount0In: "0", Amount1In: "498889", Amount0Out: "55918301001723220", Amount1Out: "0", LFJBinID: &secondBin},
+			{TxHash: tx, TxIndex: 8, LogIndex: 38, Amount0In: "0", Amount1In: "2283", Amount0Out: "255340496423591", Amount1Out: "0", LFJBinID: &thirdBin},
 		}
 		verifyNativeSwapHistoryFromPublicRPCs(t, domain.AvalancheLFJHistoryDecoder, "avalanche-lfj-v21-98608171", "evm:43114", 98608171,
 			"0x9cd0ab92770ae0fc04dcee000e3a88dad0559c22fa08155ebd2670aa2629f133", pool, want)
@@ -415,11 +424,52 @@ func TestNativePolygonHistoryReplaysV2Swaps(t *testing.T) {
 	}
 }
 
+func nativeHistoryExpectedDecoder(base string) string {
+	switch base {
+	case domain.NativeBNBPancakeSwapDecoder, domain.NativeUniswapV3SwapDecoder, domain.NativeSlipstreamSwapDecoder:
+		return base + domain.CLLiquidityDecoderSuffix + domain.CLSwapStateDecoderSuffix + domain.CLInitializationDecoderSuffix
+	case domain.LegacyV2SwapDecoder, domain.NativeOPStackSwapDecoder, domain.NativeArbitrumSushiSwapDecoder:
+		return base + domain.PairLiquidityDecoderSuffix
+	}
+	return base
+}
+
+func verifyNativeHistorySync(t *testing.T, name string, row domain.FactBlock, swaps []domain.SwapFact) {
+	t.Helper()
+	// Each of these archived V2 swaps directly follows its pair's Sync log.
+	reserves := map[string][2]domain.Amount{
+		"base-v2-swaps-65027083":        {"193653115921722515089", "322729444864"},
+		"optimism-v2-swaps-160298309":   {"1098355558", "658614120610115120"},
+		"arbitrum-sushi-v2-500000664":   {"330333584070774679", "826849462"},
+		"arbitrum-sushi-v2-500000671":   {"329666586168247976", "828527420"},
+		"polygon-uniswap-v2-98331506":   {"1791722301411263664590", "134467101"},
+		"polygon-quickswap-v2-98330707": {"8112877828607111624960", "609723271"},
+	}
+	expected, ok := reserves[name]
+	if !ok {
+		t.Fatalf("missing pinned Sync reserves for %s", name)
+	}
+	if len(swaps) != 1 || len(row.Liquidity) != 1 || swaps[0].LogIndex == 0 {
+		t.Fatalf("missing unique Sync and Swap for %s: %+v", name, row)
+	}
+	swap := swaps[0]
+	index := swap.LogIndex - 1
+	want := domain.LiquidityFact{EventID: domain.SwapEventID(row.Block, swap.TxIndex, index),
+		TxHash: swap.TxHash, TxIndex: swap.TxIndex, LogIndex: index, PoolID: swap.PoolID, Token0: swap.Token0,
+		Token1: swap.Token1, Kind: "SYNC", Amount0: expected[0], Amount1: expected[1], AmountUnit: domain.TokenAtomAmountUnit}
+	if !reflect.DeepEqual(row.Liquidity[0], want) {
+		t.Fatalf("wrong native Sync fact: got %+v, want %+v", row.Liquidity[0], want)
+	}
+}
+
 func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain string, height uint64, hash string, pool config.PoolConfig, want []domain.SwapFact) {
 	t.Helper()
 	fixture := readNativeServiceFixture(t, name)
 	first := nativeServiceFromResults(t, chain, fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
 	peer := nativeServiceFromResults(t, chain, fixture["peer_genesis"], fixture["peer_block"], fixture["peer_full_block"], fixture["peer_receipts"])
+	if chain == "evm:10" || chain == "evm:8453" {
+		attachNativeFeeParents(t, name, first, peer)
+	}
 	if chain == "evm:137" {
 		// Match the live Polygon window's budget for the native block and both witnesses.
 		first.chain.NativeProof.MaxBytes = 32 << 20
@@ -460,6 +510,9 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 	adapter := evm.Adapter{Client: client, Chain: first.chain}
 	var replayed domain.FactBatch
 	adapter.OnHistoryEvidence = func(ctx context.Context, evidence evm.NativeHistoryEvidence) error {
+		if len(first.feeParents) != 0 && len(evidence.Evidence.OPFeeParent) == 0 {
+			return errors.New("missing native fee parent in history evidence")
+		}
 		var err error
 		replayed, _, err = evm.VerifyNativeHistoryEvidence(ctx, adapter.Chain, evidence)
 		return err
@@ -480,7 +533,8 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		adapter.Chain.LfjV21Journal = true
 	}
 	read, err := adapter.ReadFacts(ctx, first.block.Number)
-	if err != nil || read.DecoderVersion != decoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
+	expectedDecoder := nativeHistoryExpectedDecoder(decoder)
+	if err != nil || read.DecoderVersion != expectedDecoder || len(read.Blocks) != 1 || len(replayed.Blocks) != 1 {
 		t.Fatalf("history facts: %+v, replayed %+v, %v (cause: %v)", read, replayed, err, errors.Unwrap(err))
 	}
 	row := read.Blocks[0]
@@ -492,13 +546,15 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		fact.EventID = domain.SwapEventID(row.Block, fact.TxIndex, fact.LogIndex)
 		fact.PoolID, fact.Token0, fact.Token1 = pool.ID, pool.Token0, pool.Token1
 	}
-	if replayed.DecoderVersion != read.DecoderVersion || replayed.Blocks[0].Block != row.Block ||
-		!slices.Equal(row.Swaps, want) || !slices.Equal(replayed.Blocks[0].Swaps, want) {
+	if !reflect.DeepEqual(row.Swaps, want) || !reflect.DeepEqual(read, replayed) {
 		t.Fatalf("amount or identity mismatch: %+v, replayed %+v", read, replayed)
+	}
+	if strings.HasSuffix(expectedDecoder, domain.PairLiquidityDecoderSuffix) {
+		verifyNativeHistorySync(t, name, row, want)
 	}
 	if decoder == domain.NativeOPStackSwapDecoder {
 		ref, pools, swaps, err := adapter.ReadComplete(ctx, first.block.Number)
-		if err != nil || ref != row.Block || len(pools) != 1 || pools[0].PoolID != pool.ID || pools[0].Stable == nil || !slices.Equal(swaps, want) {
+		if err != nil || ref != row.Block || len(pools) != 1 || pools[0].PoolID != pool.ID || pools[0].Stable == nil || !reflect.DeepEqual(swaps, want) {
 			t.Fatalf("complete block and pool state: %+v %+v %+v %v (cause: %v)", ref, pools, swaps, err, errors.Unwrap(err))
 		}
 		facts := evm.SwapJournalFacts(adapter.Chain, pools, []domain.FactBlock{{Block: ref, Swaps: swaps}}, nil)
@@ -512,14 +568,17 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		}
 	}
 	if decoder == domain.NativeSlipstreamSwapDecoder {
+		state := want[len(want)-1].Concentrated
 		pools := []domain.Pool{{ChainKey: chain, PoolID: pool.ID, Protocol: pool.Protocol, Token0: pool.Token0,
-			Token1: pool.Token1, SlipstreamContext: &domain.SlipstreamState{Core: &domain.V3State{}}}}
+			Token1: pool.Token1, SlipstreamContext: &domain.SlipstreamState{Core: &domain.V3State{
+				SqrtPriceX96: state.SqrtPriceX96, Tick: state.Tick, Liquidity: state.Liquidity,
+			}}}}
 		facts := evm.SwapJournalFacts(adapter.Chain, pools, read.Blocks, nil)
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: domain.SnapshotRef{Block: row.Block}, Pools: pools}, NormalizedFacts: facts}
-		if facts == nil || facts.DecoderVersion != decoder || unit.ValidateFacts() != nil {
-			t.Fatalf("journal rejected native Slipstream facts: %+v", facts)
+		if err := unit.ValidateFacts(); facts == nil || facts.DecoderVersion != decoder+domain.CLSwapStateDecoderSuffix || err != nil {
+			t.Fatalf("journal rejected native Slipstream facts: %v", err)
 		}
-		unit.NormalizedFacts.DecoderVersion = domain.NativeUniswapV3SwapDecoder
+		unit.NormalizedFacts.DecoderVersion = domain.NativeUniswapV3SwapDecoder + domain.CLSwapStateDecoderSuffix
 		if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
 			t.Fatalf("legacy Uniswap V3 scope accepted a Slipstream pool: %v", err)
 		}
@@ -549,11 +608,12 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 	}
 	if decoder == domain.NativeArbitrumSushiSwapDecoder {
 		pools := []domain.Pool{{ChainKey: chain, PoolID: pool.ID, Protocol: pool.Protocol, Token0: pool.Token0, Token1: pool.Token1,
+			Reserve0: row.Liquidity[0].Amount0, Reserve1: row.Liquidity[0].Amount1,
 			V2: &domain.V2State{Factory: pool.V2.ExpectedFactory, CodeSHA256: pool.V2.ExpectedCodeSHA256}}}
 		facts := evm.SwapJournalFacts(adapter.Chain, pools, read.Blocks, nil)
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: domain.SnapshotRef{Block: row.Block}, Pools: pools}, NormalizedFacts: facts}
-		if facts == nil || facts.DecoderVersion != decoder || unit.ValidateFacts() != nil {
-			t.Fatalf("journal rejected admitted Sushi Swap facts: %+v", facts)
+		if err := unit.ValidateFacts(); facts == nil || facts.DecoderVersion != expectedDecoder || err != nil {
+			t.Fatalf("journal rejected admitted Sushi Swap facts: %v", err)
 		}
 		pools[0].V2.CodeSHA256 = strings.Repeat("a", 64)
 		if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
@@ -561,17 +621,22 @@ func verifyNativeSwapHistoryFromPublicRPCs(t *testing.T, decoder, name, chain st
 		}
 	}
 	if decoder == domain.AvalancheLFJHistoryDecoder {
+		bin := *want[len(want)-1].LFJBinID
+		parameters := new(big.Int).Lsh(new(big.Int).SetUint64(uint64(bin)), 232)
 		pools := []domain.Pool{{ChainKey: chain, PoolID: pool.ID, Protocol: pool.Protocol, Token0: pool.Token0,
-			Token1: pool.Token1, Lfj: &domain.LfjState{}}}
+			Token1: pool.Token1, Lfj: &domain.LfjState{Parameters: domain.Amount(parameters.String())}}}
 		facts := domain.FactBatch{SchemaVersion: 1, DecoderVersion: evm.AvalancheSettlementSwapDecoder(adapter.Chain), Blocks: read.Blocks}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: domain.Snapshot{Reference: domain.SnapshotRef{Block: row.Block}, Pools: pools}, NormalizedFacts: &facts}
-		if facts.DecoderVersion != domain.AvalancheLFJSettlementDecoder || unit.ValidateFacts() != nil {
-			t.Fatalf("journal rejected native LFJ facts: %+v", facts)
+		if err := unit.ValidateFacts(); facts.DecoderVersion != domain.AvalancheLFJSettlementDecoder || err != nil {
+			t.Fatalf("journal rejected native LFJ facts: %v", err)
 		}
-		for _, wrongScope := range []string{domain.AvalancheLFJHistoryDecoder, domain.AvalancheSettlementDecoder} {
-			facts.DecoderVersion = wrongScope
-			if err := unit.ValidateFacts(); err == nil || err.Error() != "FACT_POOL_SCOPE" {
-				t.Fatalf("journal accepted LFJ facts with %s: %v", wrongScope, err)
+		for _, mismatch := range []struct{ decoder, code string }{
+			{domain.AvalancheLFJHistoryDecoder, "FACT_POOL_SCOPE"},
+			{domain.AvalancheSettlementDecoder, "FACT_LFJ_BIN_ID"},
+		} {
+			facts.DecoderVersion = mismatch.decoder
+			if err := unit.ValidateFacts(); err == nil || err.Error() != mismatch.code {
+				t.Fatalf("journal accepted LFJ facts with %s: %v", mismatch.decoder, err)
 			}
 		}
 	}
@@ -610,6 +675,10 @@ func serveNativeServiceFixture(t *testing.T, f *nativeServiceFixture) *nativeSer
 			json.Unmarshal(q.Params[0], &tag)
 			json.Unmarshal(q.Params[1], &full)
 			if q.Method == "eth_getBlockByHash" {
+				if parent, ok := f.feeParents[tag]; ok && !full {
+					result = parent
+					break
+				}
 				tag = heights[tag]
 			}
 			if tag == "0x0" {
@@ -731,6 +800,15 @@ func TestNativeFactoryActualPublicProofNormalAndReplay(t *testing.T) {
 			}
 			if proof.NativeEvidence == nil || proof.NativeSemanticsID == "" {
 				t.Fatal("normal callback archive lost native successor/system evidence")
+			}
+			if len(f.feeParents) != 0 {
+				parent := proof.NativeEvidence.OPFeeParent
+				if f.chain.Key == "evm:1" {
+					parent = proof.NativeEvidence.EthereumFeeParent
+				}
+				if len(parent) == 0 {
+					t.Fatal("normal factory archive lost the native fee parent")
+				}
 			}
 			projected, e := r.projectHTTPProofContext(ctx, proof)
 			if e != nil {

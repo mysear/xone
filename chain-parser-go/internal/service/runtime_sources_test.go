@@ -131,7 +131,8 @@ func runtimeBridgeFixtureWithSeed(t *testing.T, seeded bool) (*Service, *catalog
 	f.httpProofEnabled.Store(true)
 	endpoint, _ := url.Parse(f.options.Client.URLs[0])
 	proxy := httputil.NewSingleHostReverseProxy(endpoint)
-	timestamp := fmt.Sprintf("0x%x", time.Now().Unix())
+	baseTimestamp := time.Now().Unix() - 3
+	timestamp := fmt.Sprintf("0x%x", baseTimestamp)
 	proxy.ModifyResponse = func(response *http.Response) error {
 		raw, err := io.ReadAll(response.Body)
 		if err != nil {
@@ -168,7 +169,8 @@ func runtimeBridgeFixtureWithSeed(t *testing.T, seeded bool) (*Service, *catalog
 	ch.ProviderProbe = &probe
 	catalog := f.options.Config
 	ch.DynamicCatalog = &catalog
-	pin := f.options.Config.Sources[0].PoolCodeSHA256
+	staticCode := sha256.Sum256([]byte{0x60, 0x00})
+	pin := hex.EncodeToString(staticCode[:])
 	ch.Pools = []config.PoolConfig{{ID: catalogAddr(30), Protocol: "uniswap-v2", Token0: catalogAddr(1), Token1: catalogAddr(2), FeeNumerator: 3, FeeDenominator: 1000, V2: &config.V2PoolConfig{ExpectedFactory: catalogAddr(10), ExpectedCodeSHA256: pin}}}
 	if !seeded {
 		ch.Pools = nil
@@ -183,7 +185,7 @@ func runtimeBridgeFixtureWithSeed(t *testing.T, seeded bool) (*Service, *catalog
 	static := domain.Pool{ChainKey: ch.Key, PoolID: catalogAddr(30), Protocol: "uniswap-v2", Token0: catalogAddr(1), Token1: catalogAddr(2), Reserve0: "1000", Reserve1: "2000", FeeNumerator: 3, FeeDenominator: 1000, AdapterVersion: "uniswap-v2/1", TokenBehavior: "standard", V2: &domain.V2State{Factory: catalogAddr(10), CodeSHA256: pin}}
 	adapterHash, _ := domain.Hash([]string{static.AdapterVersion})
 	scopeHash, _ := domain.ScopeHash([]domain.Pool{static})
-	snap := domain.Snapshot{Reference: domain.SnapshotRef{Block: domain.BlockRef{ChainKey: ch.Key, Number: 10, Hash: runtimeHash("c"), ParentHash: runtimeHash("d"), TimestampMS: uint64(time.Now().UnixMilli())}, WriterEpoch: 1, CanonicalEpoch: 1, OnlineGeneration: 1, JournalSeq: 1, SchemaVersion: domain.SchemaVersion, AdapterSetHash: adapterHash, ScopeHash: scopeHash, OwnerService: ch.Owner, OwnerAssignmentVersion: 1}, Pools: []domain.Pool{static}, HistoryGaps: []domain.Gap{}}
+	snap := domain.Snapshot{Reference: domain.SnapshotRef{Block: domain.BlockRef{ChainKey: ch.Key, Number: 10, Hash: runtimeHash("c"), ParentHash: runtimeHash("d"), TimestampMS: uint64(baseTimestamp) * 1000}, WriterEpoch: 1, CanonicalEpoch: 1, OnlineGeneration: 1, JournalSeq: 1, SchemaVersion: domain.SchemaVersion, AdapterSetHash: adapterHash, ScopeHash: scopeHash, OwnerService: ch.Owner, OwnerAssignmentVersion: 1}, Pools: []domain.Pool{static}, HistoryGaps: []domain.Gap{}}
 	if seeded {
 		if err = store.InstallBaseline(snap); err != nil {
 			t.Fatal(err)
@@ -577,10 +579,10 @@ type runtimeTestTransport func(*http.Request) (*http.Response, error)
 func (f runtimeTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func runtimeQueueFixture(t *testing.T) (*Service, config.Chain, domain.Snapshot) {
 	t.Helper()
-	return runtimeQueueFixtureWithSeed(t, true)
+	return runtimeQueueFixtureWithSeed(t, true, nil)
 }
 
-func runtimeQueueFixtureWithSeed(t *testing.T, seeded bool) (*Service, config.Chain, domain.Snapshot) {
+func runtimeQueueFixtureWithSeed(t *testing.T, seeded bool, fault func(string, []json.RawMessage) error) (*Service, config.Chain, domain.Snapshot) {
 	t.Helper()
 	s, _, snap := runtimeBridgeFixtureWithSeed(t, seeded)
 	ch := s.cfg.Config.Chains[0]
@@ -611,6 +613,11 @@ func runtimeQueueFixtureWithSeed(t *testing.T, seeded bool) (*Service, config.Ch
 			Params []json.RawMessage `json:"params"`
 		}
 		_ = json.Unmarshal(raw, &q)
+		if fault != nil {
+			if err := fault(q.Method, q.Params); err != nil {
+				return nil, err
+			}
+		}
 		var result any
 		intercept := false
 		if q.Method == "eth_getBlockByNumber" {
@@ -625,9 +632,11 @@ func runtimeQueueFixtureWithSeed(t *testing.T, seeded bool) (*Service, config.Ch
 				header.Number = tag
 				header.Hash = runtimeHash("f")
 				header.ParentHash = runtimeHash("e")
+				header.Timestamp = fmt.Sprintf("0x%x", snap.Reference.Block.TimestampMS/1000+2)
 				if tag == "0xd" {
 					header.Hash = runtimeHash("9")
 					header.ParentHash = runtimeHash("f")
+					header.Timestamp = fmt.Sprintf("0x%x", snap.Reference.Block.TimestampMS/1000+3)
 				}
 				header.Transactions = []string{}
 				header.ReceiptsRoot = types.EmptyReceiptsHash.Hex()
@@ -671,7 +680,7 @@ func runtimeQueueFixtureWithSeed(t *testing.T, seeded bool) (*Service, config.Ch
 }
 
 func TestRuntimeSourcesColdStartPublishesOnlyAProvenDiscoveredPool(t *testing.T) {
-	s, chain, _ := runtimeQueueFixtureWithSeed(t, false)
+	s, chain, _ := runtimeQueueFixtureWithSeed(t, false, nil)
 	s.log = observability.New(io.Discard, chain.Owner, "online", "test", s.cfg.PublicHash, s.cfg.Config.Logging)
 	t.Cleanup(s.log.Close)
 	ctx := context.Background()
@@ -763,7 +772,30 @@ func TestRuntimeSourcesContinuousQueueCoversEveryCommittedBlockInsideProbeInterv
 }
 
 func TestRuntimeSourcesDiscoversCommittedReplacementBranchAndResumesAtFailedBlock(t *testing.T) {
-	s, ch, snap := runtimeQueueFixture(t)
+	readFailure := errors.New("replacement receipt source read interrupted")
+	var failReplacement atomic.Bool
+	var interruptedReads atomic.Int32
+	var catalog *CatalogRuntime
+	s, ch, snap := runtimeQueueFixtureWithSeed(t, true, func(method string, params []json.RawMessage) error {
+		if !failReplacement.Load() || method != "eth_getBlockByNumber" || len(params) != 2 || string(params[0]) != `"0xc"` {
+			return nil
+		}
+		// Interrupt the next source read only once the first replacement's
+		// discovery progress has been committed. Anchor probes run earlier.
+		if catalog.mu.TryLock() {
+			queue, err := loadRuntimeDiscoveryLocked(catalog)
+			catalog.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			if queue.ReorgProcessed == 1 {
+				interruptedReads.Add(1)
+				return readFailure
+			}
+		}
+		return nil
+	})
+	catalog = s.catalogRuntime[ch.Key]
 	ctx := context.Background()
 	store := s.stores[ch.Key]
 	old := snap
@@ -823,23 +855,15 @@ func TestRuntimeSourcesDiscoversCommittedReplacementBranchAndResumesAtFailedBloc
 	if err != nil || len(legacy) != 2 || legacy[0] != branch[1].Reference.Block || legacy[1] != tip.Reference.Block {
 		t.Fatal("legacy journal and undo did not recover the exact replacement range", legacy, err)
 	}
-	adapter := s.adapters[ch.Key]
-	complete := adapter.OnComplete
-	readFailure := errors.New("replacement receipt read interrupted")
-	adapter.OnComplete = func(ctx context.Context, header evm.RawBlock, receipts []evm.Receipt) error {
-		if header.Number == "0xc" {
-			return readFailure
-		}
-		return complete(ctx, header, receipts)
-	}
-	if err = s.tickRuntimeSources(ctx, ch); !errors.Is(err, readFailure) {
+	failReplacement.Store(true)
+	if err = s.tickRuntimeSources(ctx, ch); rpc.Classify(err) != rpc.Transient || interruptedReads.Load() == 0 {
 		t.Fatal("expected the second replacement to stop the worker", err)
 	}
 	progress, err = s.runtimeDiscoveryProgress(ch.Key)
 	if err != nil || progress["discovery_journal_seq"] != begin.Reference.JournalSeq || progress["replacement_blocks_processed"] != 1 {
 		t.Fatal("first replacement was not checkpointed", progress, err)
 	}
-	adapter.OnComplete = complete
+	failReplacement.Store(false)
 	state := s.providerRuntime[ch.Key].normal
 	state.mu.Lock()
 	state.next = time.Time{}
@@ -851,9 +875,9 @@ func TestRuntimeSourcesDiscoversCommittedReplacementBranchAndResumesAtFailedBloc
 	if err != nil || progress["discovery_journal_seq"] != tip.Reference.JournalSeq || progress["replacement_blocks_processed"] != 0 {
 		t.Fatal("replacement discovery did not reach the committed tip", progress, err)
 	}
-	catalog := s.catalogRuntime[ch.Key].CatalogSnapshot(ingest.CatalogOnline)
-	if !catalog.Ready || len(catalog.Entries) != 1 || catalog.Entries[0].Admission.Candidate.Height != 11 || catalog.Anchor.Height != 12 {
-		t.Fatal("replacement factory event did not pass current admission", catalog)
+	view := catalog.CatalogSnapshot(ingest.CatalogOnline)
+	if !view.Ready || len(view.Entries) != 1 || view.Entries[0].Admission.Candidate.Height != 11 || view.Anchor.Height != 12 {
+		t.Fatal("replacement factory event did not pass current admission", view)
 	}
 }
 func TestRuntimeSourcesQueueSurvivesRestartAndDoesNotConsumeUncommittedProof(t *testing.T) {

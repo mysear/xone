@@ -76,7 +76,8 @@ func TestLargeGapWeightedAdmissionFailureStillPublishesRevocation(t *testing.T) 
 		t.Fatal("missing initial state")
 	}
 	head := original.Reference.Block.Number + 10
-	ch.Genesis = "0x" + strings.Repeat("9", 64)
+	// The fresh head must retain its exact timestamp across pinned rereads.
+	headUnix := time.Now().Add(-time.Second).Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			ID     json.RawMessage   `json:"id"`
@@ -92,12 +93,16 @@ func TestLargeGapWeightedAdmissionFailureStillPublishesRevocation(t *testing.T) 
 			var tag string
 			json.Unmarshal(q.Params[0], &tag)
 			n := head
-			hash := "0x" + strings.Repeat("a", 64)
+			hash := fmt.Sprintf("0x%064x", head+1000)
 			if tag == "0x0" {
 				n = 0
 				hash = ch.Genesis
+			} else if tag == fmt.Sprintf("0x%x", original.Reference.Block.Number) {
+				n = original.Reference.Block.Number
+				hash = "0x" + strings.Repeat("c", 64)
 			}
-			out = map[string]any{"number": fmt.Sprintf("0x%x", n), "hash": hash, "parentHash": "0x" + strings.Repeat("b", 64), "timestamp": fmt.Sprintf("0x%x", time.Now().Unix()), "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
+			blockUnix := headUnix - int64(head-n)
+			out = map[string]any{"number": fmt.Sprintf("0x%x", n), "hash": hash, "parentHash": "0x" + strings.Repeat("b", 64), "timestamp": fmt.Sprintf("0x%x", blockUnix), "transactions": []string{}, "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}
 		case "eth_getCode":
 			out = "0x6002"
 		default:

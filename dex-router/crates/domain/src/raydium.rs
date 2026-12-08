@@ -26,7 +26,10 @@ pub(super) fn validate_dependencies<'a>(pools: impl IntoIterator<Item = &'a Pool
             state.deployed_slot,
             state.program_code_sha256.as_str(),
         );
-        if programs.insert(key, identity).is_some_and(|prior| prior != identity) {
+        if programs
+            .insert(key, identity)
+            .is_some_and(|prior| prior != identity)
+        {
             return Err(err("RAYDIUM_PROGRAM_VERSION_CONFLICT"));
         }
     }
@@ -111,7 +114,11 @@ impl RaydiumCPMMObservationState {
 
     fn from_proto(state: wire::RaydiumCpmmObservationState) -> Result<Self> {
         let amount = |value: Option<wire::Amount>| -> Result<Amount> {
-            Amount::from_be_bytes(&value.ok_or_else(|| err("RAYDIUM_OBSERVATION_STATE"))?.uint256_be)
+            Amount::from_be_bytes(
+                &value
+                    .ok_or_else(|| err("RAYDIUM_OBSERVATION_STATE"))?
+                    .uint256_be,
+            )
         };
         Ok(Self {
             initialized: state.initialized,
@@ -264,7 +271,10 @@ impl RaydiumCPMMState {
             return Err(err("RAYDIUM_LEGACY_CREATOR_FIELDS"));
         }
         if p.protocol == LEGACY_PROFILE
-            && self.observation.as_ref().is_some_and(|state| state.last_update_timestamp != 0)
+            && self
+                .observation
+                .as_ref()
+                .is_some_and(|state| state.last_update_timestamp != 0)
         {
             return Err(err("RAYDIUM_OBSERVATION_STATE"));
         }
@@ -332,7 +342,11 @@ impl RaydiumCPMMState {
             recent_epoch: self.recent_epoch,
             mint0_decimals: self.mint0_decimals,
             mint1_decimals: self.mint1_decimals,
-            observation: self.observation.as_ref().map(RaydiumCPMMObservationState::to_proto).transpose()?,
+            observation: self
+                .observation
+                .as_ref()
+                .map(RaydiumCPMMObservationState::to_proto)
+                .transpose()?,
         })
     }
     pub fn from_proto(s: wire::RaydiumCpmmState) -> Result<Self> {
@@ -371,7 +385,10 @@ impl RaydiumCPMMState {
             recent_epoch: s.recent_epoch,
             mint0_decimals: s.mint0_decimals,
             mint1_decimals: s.mint1_decimals,
-            observation: s.observation.map(RaydiumCPMMObservationState::from_proto).transpose()?,
+            observation: s
+                .observation
+                .map(RaydiumCPMMObservationState::from_proto)
+                .transpose()?,
         };
         out.validate_wire()?;
         Ok(out)

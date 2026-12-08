@@ -258,11 +258,12 @@ func (r *currentOwnerRecoverySource) FixAnchor(ctx context.Context, j bootstrap.
 		return bootstrap.ScopeAnchor{}, bootstrap.ErrScopeData
 	}
 	if adapter := r.service.adapters[r.chain.Key]; adapter != nil {
-		block, e := adapter.Header(ctx, fmt.Sprintf("0x%x", r.snapshot.Reference.Block.Number))
+		expected := r.snapshot.Reference.Block
+		block, e := adapter.Header(evm.WithPinnedBlockReference(ctx, expected), fmt.Sprintf("0x%x", expected.Number))
 		if e != nil {
 			return bootstrap.ScopeAnchor{}, e
 		}
-		if block != r.snapshot.Reference.Block {
+		if block != expected {
 			return bootstrap.ScopeAnchor{}, errors.New("SCOPE_BASELINE_ANCHOR_CHANGED")
 		}
 	}

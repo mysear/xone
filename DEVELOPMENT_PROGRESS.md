@@ -155,6 +155,22 @@ Go EVM 全包回归通过，上轮余下的 12 个失败全部关闭。V3 reduce
 
 首批完整主网窗口仍为 12/16。固定 Slipstream 原窗口需保留旧状态根的归档节点提供 MessagePasser 账户及池储存槽证明。Solana 三组仍需同节点冻结 Bank、对应 Yellowstone 流和独立 finalized 见证。后续继续补齐解析阶段的 service 回归与跨服务兼容检查。
 
+### 解析阶段集中验收第十轮（2026-12-08）
+
+Go owner 使用已固定的完整区块引用复验基线锚。首源返回另一分支时，RPC 选择可继续检查其他来源，只有完整引用一致才提交。定向回归覆盖从正确备源恢复、分叉后即使目录清理失败也撤权、第二个替代块读取失败后从已持久化的第一个替代块继续，以及 WebSocket 提示延后后补齐两块。历史运行时回归覆盖暂停、双源复核、数据集与规范代次隔离、分批回收原始证据。 [基线复验](chain-parser-go/internal/service/scope_owner_recovery.go)
+
+Go `internal/service` 集中回归的顶层结果为 252 通过、9 跳过、1 失败，耗时 644.935 秒。失败的加权池换锚用例把每次请求时间当作同一固定区块的时间戳，跨秒时在到达预期的池代码校验前被拒绝。夹具改为按区块高度生成固定时间后，该用例连续 20 次通过，并断言池校验失败后旧范围仍被撤权。本地全跑及定向复验输出位于 `integration/artifacts/local/parser-service-round10.1TCF1r/`。 [加权池换锚回归](chain-parser-go/internal/service/weighted_reanchor_test.go)
+
+11 组主网历史回归及 14 个工厂目录子例通过。10 个样本的手续费父块由 20 份直接的固定哈希响应补齐，全部独立复算 RLP 哈希。回归逐项核对正常服务与离线重放的交易事实，包括浓缩流动性状态、LFJ bin 变化以及 V2 `SYNC`，并保留不同范围间的拒绝校验。本地输出 `integration/artifacts/local/native-history-0c942273.2izaIgBW/history-and-factory.log`。 [历史样本测试](chain-parser-go/internal/service/catalog_runtime_native_test.go)
+
+Ethereum Beacon 签名祖先链使用原固定的 193 个执行区块。两家 RPC 按哈希读取并逐项核对 3,088 条提款。193 个提款根均经 EthereumJS 独立复算，`cmd/replay-beacon-window` 整包测试通过。本地原始请求、响应、复算结果与测试日志位于 `integration/artifacts/local/beacon-window-0c942273.WVIXzMvD/`。 [Beacon 回放样本](chain-parser-go/test/fixtures/native-catalog-replay/ethereum-uniswap-v3-beacon-26540441.json.gz)
+
+Go Parser 使用的 topic 帧与 Rust 生产和消费路径继续使用原 Protobuf 编解码。Rust 的两份 Kafka transport 实现已统一，Parser 尾扫仍校验重组和撤权顺序，Router 正常消费仍要求已验证的快照引用。已同步 Raydium、Stable、Orca Token-2022 和 EVM 准备配置中的四份共用源码。两侧 65 项 Rust 定向测试通过，Router `quote-api` 和 Parser `solana-ingest` 的相应用法编译通过。仓库级契约检查仍需处理 domain 8 份及 config 1 份共用源码差异。 [Kafka 读取与恢复](chain-parser-rust/crates/kafka-transport/src/lib.rs)
+
+本轮同一候选二进制离线复验七个 EVM 窗口，全部通过正常发布及重启，首批仍为 12/16。严格汇总内 Base、Ethereum、Avalanche 各两个池的独立末态复验通过，BSC 持久 owner 签名样本通过。BSC、Polygon、OP Mainnet 的独立末态另行复验通过并留档。Arbitrum 已有原回复和本轮同案重启，第一见证来源的原 URL 暂未定位，末态归档继续待复验。本地报告为 `integration/artifacts/local/current-sealed-evm.ufvIqz/stage1/summary.json` 和 `supplemental-state-witnesses.json`。
+
+解析阶段尚未退出。固定 Slipstream 窗口仍缺旧锚原生证明，Solana 三组仍缺同范围冻结 Bank、Yellowstone 和独立 finalized 见证及范围交接。本轮候选还需补齐同案末态、受控故障和同一发布构建来源，现场独立物理故障域及主网 SLO 继续单列。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
@@ -166,6 +182,8 @@ Git 记录从 11 月 4 日首次导入起算。11 月 10–12 日已经并行推
 三天用于检验提速方案。第一天从已通过实时采集的 OP Mainnet 窗口入手，补录原始探测请求并验证离线复用，同时确认外部依赖和分派剩余失败。第二天集中修复并并行收集缺失证据。第三天用同一待交付提交跑严格汇总，逐项给出通过项和仍缺的证据。如果外部输入未到位，继续完成本地可验证的工作并记录对应的验收缺项。记录首次拿到可复用证据的耗时、重复采集次数和剩余失败项，决定下一轮是否扩大并行度。
 
 第四轮把固定锚点的取证预检提前到完整采集前。Arbitrum 在替代来源通过历史状态和回执预检后完成完整采集；Slipstream 的预检确认缺失具体证明，停止重复运行长窗口。后续沿用这一分工：开发修复可复现的缺口，验收锁定能提供所需响应的节点和现场环境，审查同步核对阶段门槛。已有窗口使用原始归档集中复验，只有缺失新证据的窗口重新采集。
+
+第十轮服务全包约 11 分钟，七个独立窗口串行也约 11 分钟，两项已错峰并行。下轮将同一候选二进制的离线窗口分两路运行，先验证各自隔离存储和端口，再比对逐窗口覆盖、重启引用、证据绑定及总耗时。严格汇总仍统一出具。共用源码差异按依赖分为 domain 回执与协议、Solana 账户访问、config 三项，可并行修改后统一编译及测试。
 
 本轮已接通 EVM 无静态种子的正常冷启动。Parser 使用现有 HEAD_FIRST 尾窗预算验证创池回执，也可重验保留的规范创建证据。工厂和池身份通过校验后，在同一锚点复核依赖和实际池状态，通过正常 owner 基线提交发布首个池。保留提示若已发生分叉，由现有多端点 fork 核验确认后撤销。找不到合格候选时持续观测链头并保持池范围未就绪。 [冷启动](chain-parser-go/internal/service/runtime_sources_cold.go) · [基线提交](chain-parser-go/internal/service/service.go)
 

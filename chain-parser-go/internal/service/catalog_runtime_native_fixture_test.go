@@ -1,7 +1,10 @@
 package service
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"path/filepath"
 	"testing"
 
@@ -103,6 +106,75 @@ func readNativeServiceFixture(t *testing.T, name string) nativeServiceResults {
 	var results nativeServiceResults
 	readCatalogReplayFixture(t, name, &results)
 	return results
+}
+
+// Native fee verification reads the actual parent by hash before
+// qualifying the native receipts. Keep each provider's original RPC body.
+func attachNativeFeeParents(t *testing.T, name string, sources ...*nativeServiceFixture) {
+	t.Helper()
+	var bundle struct {
+		Schema int `json:"schema_version"`
+		Cases  map[string][]struct {
+			Endpoint string
+			Method   string
+			Params   []json.RawMessage
+			Response []byte
+			SHA256   string
+		}
+	}
+	readCatalogReplayFixture(t, "native-fee-parents", &bundle)
+	members := bundle.Cases[name]
+	if bundle.Schema != 1 || len(sources) == 0 || len(sources) > 2 || len(members) != 2 {
+		t.Fatalf("invalid native fee parent inventory for %s", name)
+	}
+	child := sources[0]
+	wantHash := child.block.ParentHash
+	wantNumber := fmt.Sprintf("0x%x", child.height(t)-1)
+	for _, source := range sources {
+		if source.chain.Key != child.chain.Key || source.block.Hash != child.block.Hash ||
+			source.block.Number != child.block.Number || source.block.ParentHash != wantHash {
+			t.Fatalf("different target blocks for %s", name)
+		}
+	}
+	hosts := make(map[string]bool, 2)
+	for i, member := range members {
+		endpoint, err := url.Parse(member.Endpoint)
+		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || hosts[endpoint.Hostname()] {
+			t.Fatalf("non-independent native fee parent source for %s: %q", name, member.Endpoint)
+		}
+		hosts[endpoint.Hostname()] = true
+		var hash string
+		if member.Method != "eth_getBlockByHash" || len(member.Params) != 2 ||
+			json.Unmarshal(member.Params[0], &hash) != nil || hash != wantHash || string(member.Params[1]) != "false" ||
+			fmt.Sprintf("%x", sha256.Sum256(member.Response)) != member.SHA256 {
+			t.Fatalf("incorrect native fee parent request or digest for %s", name)
+		}
+		var envelope struct {
+			JSONRPC string `json:"jsonrpc"`
+			ID      int
+			Result  json.RawMessage
+			Error   json.RawMessage
+		}
+		if err := json.Unmarshal(member.Response, &envelope); err != nil || envelope.JSONRPC != "2.0" ||
+			envelope.ID != 1 || len(envelope.Error) != 0 {
+			t.Fatalf("invalid native fee parent RPC for %s: %v", name, err)
+		}
+		parent, err := evm.VerifyChainHeaderJSON(t.Context(), child.chain.Key, envelope.Result)
+		if err != nil || parent.Block.Hash != wantHash || parent.Block.Number != wantNumber {
+			t.Fatalf("invalid native fee parent header for %s: %v", name, err)
+		}
+		if i < len(sources) {
+			sources[i].feeParents = map[string]json.RawMessage{hash: envelope.Result}
+		}
+	}
+}
+
+func nativeServiceFactoryWithFeeParent(t *testing.T, name, chain string) *nativeServiceFixture {
+	t.Helper()
+	fixture := readNativeServiceFixture(t, name)
+	f := nativeServiceFromResults(t, chain, fixture["genesis"], fixture["block"], fixture["full_block"], fixture["receipts"])
+	attachNativeFeeParents(t, name, f)
+	return serveNativeServiceFixture(t, f)
 }
 
 func readCatalogReplayFixture(t *testing.T, name string, dest any) {

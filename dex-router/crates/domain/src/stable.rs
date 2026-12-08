@@ -59,9 +59,9 @@ impl StableState {
         }
         match (&self.raw_balance0, &self.raw_balance1) {
             (None, None) => {}
-            (Some(balance0), Some(balance1)) if family == "aero" => {
-                balance0.to_be_bytes()?;
-                balance1.to_be_bytes()?;
+            (Some(b0), Some(b1)) if family == "aero" => {
+                b0.to_be_bytes()?;
+                b1.to_be_bytes()?;
             }
             _ => return Err(err("STABLE_RAW_BALANCE_SCOPE")),
         }
@@ -177,14 +177,8 @@ impl StableState {
             amplification: amount(s.amplification)?,
             admin_fee: s.admin_fee,
             max_iterations: s.max_iterations,
-            raw_balance0: s
-                .raw_balance0
-                .map(|a| Amount::from_be_bytes(&a.uint256_be))
-                .transpose()?,
-            raw_balance1: s
-                .raw_balance1
-                .map(|a| Amount::from_be_bytes(&a.uint256_be))
-                .transpose()?,
+            raw_balance0: s.raw_balance0.map(|value| amount(Some(value))).transpose()?,
+            raw_balance1: s.raw_balance1.map(|value| amount(Some(value))).transpose()?,
         })
     }
 }

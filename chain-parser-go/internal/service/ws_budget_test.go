@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/gorilla/websocket"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/gorilla/websocket"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/ingest"
 )
@@ -68,7 +70,8 @@ func auditNormalRPCWSConfig(t *testing.T, adjust func(*config.Snapshot)) (*Servi
 				h = 0
 				hash = cfg.Config.Chains[0].Genesis
 			}
-			result = map[string]any{"number": fmt.Sprintf("0x%x", h), "hash": hash, "parentHash": fmt.Sprintf("0x%064x", h+999), "timestamp": fmt.Sprintf("0x%x", bankTimestamp), "transactions": []string{}}
+			result = map[string]any{"number": fmt.Sprintf("0x%x", h), "hash": hash, "parentHash": fmt.Sprintf("0x%064x", h+999), "timestamp": fmt.Sprintf("0x%x", bankTimestamp+h-100),
+				"transactions": []string{}, "transactionsRoot": types.EmptyTxsHash.Hex(), "receiptsRoot": types.EmptyReceiptsHash.Hex()}
 		case "eth_getLogs", "eth_getBlockReceipts":
 			result = []any{}
 		case "eth_call":

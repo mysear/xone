@@ -28,6 +28,7 @@ type checkpointObjects struct {
 	fail, hold                             bool
 	entered                                chan struct{}
 	active, maxActive, cancelled, requests int
+	failedDigestRequests                   int
 }
 
 func checkpointWorkerService(t *testing.T, interval uint64) (*Service, *checkpointObjects) {
@@ -47,7 +48,11 @@ func checkpointWorkerServiceConfigured(t *testing.T, interval uint64, parent con
 		if objects.active > objects.maxActive {
 			objects.maxActive = objects.active
 		}
-		hold, fail := objects.hold, objects.fail || objects.failedSHA != "" && strings.Contains(r.URL.Path, "/"+objects.failedSHA+"/")
+		rejectDigest := objects.failedSHA != "" && strings.Contains(r.URL.Path, "/"+objects.failedSHA+"/")
+		if rejectDigest {
+			objects.failedDigestRequests++
+		}
+		hold, fail := objects.hold, objects.fail || rejectDigest
 		objects.mu.Unlock()
 		defer func() { objects.mu.Lock(); objects.active--; objects.mu.Unlock() }()
 		if hold {
@@ -362,8 +367,26 @@ func TestCheckpointWorkerFairRotationIsolatesPersistentChainFailureAndRecovers(t
 	objects.mu.Lock()
 	objects.fail = true
 	objects.mu.Unlock()
-	bad := workerBootstrapChain(t, s, "evm:31337", 9007199254741031)
-	healthy := workerBootstrapChain(t, s, "evm:31338", 9007199254741041)
+	installCursor := func(key string, offset int64) journal.Bootstrap {
+		store := s.stores[key]
+		workerWait(t, func() bool {
+			_, ready := store.CurrentReference()
+			return ready
+		})
+		// Start returns after the first successful chain. Finish this chain's
+		// startup fence before emulating its committed Kafka cursor.
+		actor := s.chainLock(key)
+		actor.Lock()
+		defer actor.Unlock()
+		prepared := workerBootstrapChain(t, s, key, offset)
+		boot, err := store.Bootstrap()
+		if err != nil || boot.Snapshot.Reference != prepared.Snapshot.Reference || boot.Cursor != prepared.Cursor {
+			t.Fatal("checkpoint fixture lost the committed owner cursor", key, boot.Cursor, err)
+		}
+		return boot
+	}
+	bad := installCursor("evm:31337", 9007199254741031)
+	healthy := installCursor("evm:31338", 9007199254741041)
 	payload, e := checkpoint.EncodeBootstrap(bad, s.cfg.Config.Journal.MaxBytes)
 	if e != nil {
 		t.Fatal(e)
@@ -380,16 +403,19 @@ func TestCheckpointWorkerFairRotationIsolatesPersistentChainFailureAndRecovers(t
 	workerWait(t, func() bool {
 		w := catalog("evm:31338")
 		// Either chain may be first after both bootstraps become visible.
-		return w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &publication) == nil && s.checkpointErrors.Load() > 0
+		objects.mu.Lock()
+		rejected := objects.failedDigestRequests
+		objects.mu.Unlock()
+		return w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &publication) == nil && rejected > 0 && s.checkpointErrors.Load() > 0
 	})
 	if publication.Reference.Reference != healthy.Snapshot.Reference {
 		t.Fatal("healthy chain published the wrong checkpoint")
 	}
-	if w := catalog("evm:31337"); w.Code != 503 {
-		t.Fatal("failed chain was advertised", w.Code)
+	if w := catalog("evm:31337"); w.Code != 503 || !strings.Contains(w.Body.String(), "CHECKPOINT_CATALOG_UNPUBLISHED") {
+		t.Fatal("failed publication should leave a ready owner without an advertised checkpoint", w.Code, w.Body.String())
 	}
 	previous := publication.ManifestSHA256
-	healthy = workerBootstrapChain(t, s, "evm:31338", 9007199254741043)
+	healthy = installCursor("evm:31338", 9007199254741043)
 	workerWait(t, func() bool {
 		w := catalog("evm:31338")
 		return w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &publication) == nil && publication.ManifestSHA256 != previous
@@ -398,8 +424,11 @@ func TestCheckpointWorkerFairRotationIsolatesPersistentChainFailureAndRecovers(t
 		t.Fatal("healthy updates stopped behind bad chain")
 	}
 	// Manual batch keeps its explicit failure response without changing worker rotation.
-	if w := workerRequest(s, context.Background(), "POST", "/internal/checkpoints"); w.Code != 503 {
+	if w := workerRequest(s, context.Background(), "POST", "/internal/checkpoints"); w.Code != 503 || !strings.Contains(w.Body.String(), "CHECKPOINT_REMOTE_PUBLICATION_FAILED") {
 		t.Fatal(w.Code, w.Body.String())
+	}
+	if boot, err := s.stores["evm:31337"].Bootstrap(); err != nil || boot.Snapshot.Reference != bad.Snapshot.Reference || boot.Cursor != bad.Cursor {
+		t.Fatal("checkpoint upload failure withdrew the chain owner", boot.Snapshot.Reference, err)
 	}
 	objects.mu.Lock()
 	objects.failedSHA = ""

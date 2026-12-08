@@ -209,7 +209,7 @@ fn align_kafka_reader(
     deadline: Instant,
     max_frames: usize,
 ) -> Result<(Bootstrap, Reader)> {
-    if reader.reference() != &boot.snapshot.reference || reader.cursor() != boot.cursor {
+    if reader.reference() != Some(&boot.snapshot.reference) || reader.cursor() != boot.cursor {
         return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
     }
     if reader.reached_startup_watermark()? {

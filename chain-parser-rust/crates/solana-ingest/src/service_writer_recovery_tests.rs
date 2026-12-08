@@ -227,7 +227,7 @@ async fn slow_peer_and_cancelled_tick_preserve_authority_and_kafka_commit() {
     let journal_limit = parser.config.config.journal.max_payload_bytes;
     let records = tokio::task::spawn_blocking(move || {
         use xone_kafka_transport::{Cursor, Reader};
-        let mut reader = Reader::open(
+        let mut reader = Reader::open_unanchored(
             &brokers,
             &unique,
             &Cursor {
