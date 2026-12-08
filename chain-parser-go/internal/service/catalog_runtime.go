@@ -434,55 +434,60 @@ func (r *CatalogRuntime) discover(ctx context.Context, namespace ingest.CatalogN
 	if err = r.check(ctx, revision); err != nil {
 		return nil, err
 	}
-	// Serialize and decode to sever receipt/log/topic slice ownership.
-	encoded, err := json.Marshal(b)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(encoded)) > r.options.Config.MaxBytes {
-		return nil, ingest.ErrBudget
-	}
-	var detached ingest.FactoryBlock
-	if err = json.Unmarshal(encoded, &detached); err != nil {
-		return nil, err
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if revision != r.revision || !r.active {
 		return nil, ingest.ErrFactoryStale
 	}
-	oldBlocks := r.disk.Blocks
-	exists := false
-	for _, saved := range oldBlocks {
-		if saved.Namespace == namespace && saved.Block.Anchor == b.Anchor {
-			exists = true
-			break
-		}
-	}
-	if !exists {
-		if len(oldBlocks) >= r.options.Config.MaxCandidates {
-			return nil, ingest.ErrBudget
-		}
-		r.disk.Blocks = append(append([]catalogSavedBlock(nil), oldBlocks...), catalogSavedBlock{namespace, detached})
-		raw, err := r.encodeLocked()
-		if err != nil {
-			r.disk.Blocks = oldBlocks
-			return nil, err
-		}
-		if err = r.options.Archive.PinRaw(b.Raw, r.pinReference(namespace, b.Anchor.Hash)); err != nil {
-			r.disk.Blocks = oldBlocks
-			return nil, err
-		}
-		if err = r.db.Set(catalogKey, raw, pebble.Sync); err != nil {
-			// A failed sync may have written the entry. Keep its raw pin.
-			r.disk.Blocks = oldBlocks
-			return nil, err
-		}
+	if err = r.rememberFactoryBlockLocked(namespace, b); err != nil {
+		return nil, err
 	}
 	for _, c := range candidates {
 		r.candidates[namespace][c.ID] = c
 	}
 	return candidates, nil
+}
+
+// rememberFactoryBlockLocked retains creation evidence independently of any
+// published pool state. The caller holds mu and has verified the block.
+func (r *CatalogRuntime) rememberFactoryBlockLocked(namespace ingest.CatalogNamespace, b ingest.FactoryBlock) error {
+	for _, saved := range r.disk.Blocks {
+		if saved.Namespace == namespace && saved.Block.Anchor == b.Anchor {
+			return nil
+		}
+	}
+	oldBlocks := r.disk.Blocks
+	if len(oldBlocks) >= r.options.Config.MaxCandidates {
+		return ingest.ErrBudget
+	}
+	// Serialize and decode to sever receipt/log/topic slice ownership.
+	encoded, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	if int64(len(encoded)) > r.options.Config.MaxBytes {
+		return ingest.ErrBudget
+	}
+	var detached ingest.FactoryBlock
+	if err = json.Unmarshal(encoded, &detached); err != nil {
+		return err
+	}
+	r.disk.Blocks = append(append([]catalogSavedBlock(nil), oldBlocks...), catalogSavedBlock{namespace, detached})
+	raw, err := r.encodeLocked()
+	if err != nil {
+		r.disk.Blocks = oldBlocks
+		return err
+	}
+	if err = r.options.Archive.PinRaw(b.Raw, r.pinReference(namespace, b.Anchor.Hash)); err != nil {
+		r.disk.Blocks = oldBlocks
+		return err
+	}
+	if err = r.db.Set(catalogKey, raw, pebble.Sync); err != nil {
+		// A failed sync may have written the entry. Keep its raw pin.
+		r.disk.Blocks = oldBlocks
+		return err
+	}
+	return nil
 }
 func (r *CatalogRuntime) Admit(ctx context.Context, namespace ingest.CatalogNamespace, candidates []ingest.FactoryCandidate) error {
 	ctx, done, revision, err := r.operation(ctx)
@@ -800,13 +805,13 @@ func (r *CatalogRuntime) Close() error {
 	return r.db.Close()
 }
 
-func (r *CatalogRuntime) makeDiscovery(client *rpc.Client, revision uint64, staged map[string]RuntimeCatalogEntry) (*ingest.FactoryDiscovery, error) {
+func (r *CatalogRuntime) factoryOptions(client *rpc.Client) ingest.FactoryOptions {
 	cfg := r.options.Config
 	sources := make([]ingest.FactorySource, 0, len(cfg.Sources))
 	for _, s := range cfg.Sources {
 		sources = append(sources, ingest.FactorySource{Chain: r.options.Chain.Key, Address: s.Address, Version: s.Version, ProvenanceID: s.ProvenanceID, Since: s.Since, Until: s.Until})
 	}
-	return ingest.NewFactoryDiscovery(ingest.FactoryOptions{FilterSources: true, Sources: sources, Archive: r.options.Archive, Limits: ingest.FactoryLimits{Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, MaxReceipts: cfg.MaxReceipts, MaxLogs: cfg.MaxLogs, MaxBytes: cfg.MaxBytes, MaxCandidates: cfg.MaxCandidates, MaxPools: cfg.MaxPools}, VerifyBlock: func(ctx context.Context, b ingest.FactoryBlock) error {
+	return ingest.FactoryOptions{FilterSources: true, Sources: sources, Archive: r.options.Archive, Limits: ingest.FactoryLimits{Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, MaxReceipts: cfg.MaxReceipts, MaxLogs: cfg.MaxLogs, MaxBytes: cfg.MaxBytes, MaxCandidates: cfg.MaxCandidates, MaxPools: cfg.MaxPools}, VerifyBlock: func(ctx context.Context, b ingest.FactoryBlock) error {
 		if r.options.VerifyBlock != nil {
 			return r.options.VerifyBlock(ctx, b)
 		}
@@ -819,21 +824,26 @@ func (r *CatalogRuntime) makeDiscovery(client *rpc.Client, revision uint64, stag
 			source, err := r.deployment(c.Factory)
 			return err == nil && source.AllowsTokens(c.Token0, c.Token1)
 		},
-		VerifyCurrent: func(ctx context.Context, a ingest.CatalogAnchor) error {
-			if err := r.check(ctx, revision); err != nil {
-				return err
-			}
-			return r.verifyAnchor(ctx, client, a)
-		},
-		ReadCurrent: func(ctx context.Context, c ingest.FactoryCandidate, a ingest.CatalogAnchor) (ingest.PoolAdmission, error) {
-			entry, err := r.readCurrent(ctx, client, c, a)
-			if err == nil {
-				staged[c.ID] = entry
-			}
-			return entry.Admission, err
-		},
-		Publish: func(ctx context.Context, b ingest.CatalogBatch) error { return r.publish(ctx, b, revision, staged) },
-	})
+	}
+}
+
+func (r *CatalogRuntime) makeDiscovery(client *rpc.Client, revision uint64, staged map[string]RuntimeCatalogEntry) (*ingest.FactoryDiscovery, error) {
+	options := r.factoryOptions(client)
+	options.VerifyCurrent = func(ctx context.Context, a ingest.CatalogAnchor) error {
+		if err := r.check(ctx, revision); err != nil {
+			return err
+		}
+		return r.verifyAnchor(ctx, client, a)
+	}
+	options.ReadCurrent = func(ctx context.Context, c ingest.FactoryCandidate, a ingest.CatalogAnchor) (ingest.PoolAdmission, error) {
+		entry, err := r.readCurrent(ctx, client, c, a)
+		if err == nil {
+			staged[c.ID] = entry
+		}
+		return entry.Admission, err
+	}
+	options.Publish = func(ctx context.Context, b ingest.CatalogBatch) error { return r.publish(ctx, b, revision, staged) }
+	return ingest.NewFactoryDiscovery(options)
 }
 func (r *CatalogRuntime) publish(ctx context.Context, b ingest.CatalogBatch, revision uint64, staged map[string]RuntimeCatalogEntry) error {
 	if err := r.check(ctx, revision); err != nil {

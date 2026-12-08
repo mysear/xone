@@ -1543,6 +1543,31 @@ pub(crate) fn snapshot_from_archived_bank(
     decode_bank_scope(ch, bank, timestamp_ms, false)
 }
 
+pub(crate) fn filter_discovered_pools(
+    chain: &mut Chain,
+    bank: &crate::stream::CommittedBank,
+    timestamp_ms: u64,
+    discovered: &BTreeMap<String, u64>,
+) {
+    if discovered.is_empty() {
+        return;
+    }
+    let mut isolated = chain.clone();
+    isolated.pools.clear();
+    chain.pools.retain(|pool| {
+        let Some(qualified_at) = discovered.get(&pool.id) else {
+            return true;
+        };
+        if bank.bank.slot <= *qualified_at {
+            return false;
+        }
+        isolated.pools.push(pool.clone());
+        let decoded = decode_bank_scope(&isolated, bank, timestamp_ms, false);
+        isolated.pools.clear();
+        decoded.is_ok()
+    });
+}
+
 fn decode_bank_scope(
     ch: &Chain,
     bank: &crate::stream::CommittedBank,

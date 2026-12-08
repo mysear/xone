@@ -781,14 +781,10 @@ impl Observer {
             bytes: 0,
         });
         let mut rows = BTreeMap::new();
-        let mut finals = vec![];
         let mut bytes = 0usize;
-        let accounts_have_parent = parent
-            .as_ref()
-            .is_some_and(|p| p.rows.keys().eq(self.scope.iter()));
-        let mut can_export = accounts_have_parent
+        let complete_transition = parent.is_some()
             && (native_transaction_count.is_none() || native_transactions.is_some());
-        if accounts_have_parent && native_transaction_count.is_some() && native_transactions.is_none() {
+        if parent.is_some() && native_transaction_count.is_some() && native_transactions.is_none() {
             eprintln!(
                 "xone native bank scope export skipped: incomplete transactions at slot {} bank {}",
                 id.slot, id.bank_id
@@ -813,7 +809,6 @@ impl Observer {
             } else {
                 // Explicit frozen-bank baseline state, version 0; this is never presented
                 // as a historical native write. The consumer gets it only as parent state.
-                can_export = false;
                 ManifestAccount {
                     pubkey: pubkey.clone(),
                     owner: frozen.owner,
@@ -837,69 +832,28 @@ impl Observer {
             if bytes > self.config.max_bytes {
                 return self.poison("NATIVE_SOURCE_BYTE_BUDGET");
             }
-            finals.push(FinalVersion {
-                pubkey: pubkey.clone(),
-                write_version: row.write_version,
-                account_sha256: fingerprint(&row)?,
-            });
             rows.insert(pubkey.clone(), row);
-        }
-        let mut manifests = vec![];
-        if can_export {
-            let p = parent.ok_or_else(|| err("NATIVE_SOURCE_PARENT"))?;
-            // A skipped range is accepted only from actual parent/child Bank identities.
-            if id.slot <= p.identity.slot
-                || id.slot - p.identity.slot - 1 > self.config.max_banks as u64
-            {
-                return Err(err("NATIVE_SOURCE_SKIP_BUDGET"));
-            }
-            let skipped = (p.identity.slot + 1..id.slot).collect::<Vec<_>>();
-            self.gc_manifests()?;
-            for request in requests
-                .iter()
-                .filter(|r| r.from_slot.is_none_or(|from| id.slot >= from))
-            {
-                let m = BankManifest {
-                    version: native_manifest_version(native_transactions.as_ref()),
-                    chain_key: self.config.chain_key.clone(),
-                    genesis_hash: self.config.genesis_hash.clone(),
-                    source_id: self.config.source_id.clone(),
-                    session_id: request.session_id.clone(),
-                    catalog_identity: request.catalog_identity.clone(),
-                    parent: ManifestAnchor {
-                        slot: p.identity.slot,
-                        bank_id: p.identity.bank_id,
-                        blockhash: p.identity.blockhash.clone(),
-                    },
-                    bank: ManifestAnchor {
-                        slot: id.slot,
-                        bank_id: id.bank_id,
-                        blockhash: id.blockhash.clone(),
-                    },
-                    timestamp_ms: id.timestamp_ms,
-                    parent_accounts: p.rows.values().cloned().collect(),
-                    expected_account_updates: updates
-                        .rows
-                        .iter()
-                        .filter(|((id, _), _)| self.scope.contains(id))
-                        .count() as u64,
-                    final_versions: finals.clone(),
-                    skipped_slots: skipped.clone(),
-                    native_writes: updates
-                        .rows
-                        .values()
-                        .filter(|r| self.scope.contains(&r.pubkey))
-                        .cloned()
-                        .collect(),
-                    native_transactions: native_transactions.clone(),
-                };
-                atomic_manifest(&self.config.manifest_directory, &m, self.config.max_bytes)?;
-                manifests.push(m);
-            }
         }
         let cache_bytes = bytes.saturating_add(updates.bytes);
         if cache_bytes > self.config.max_bytes {
             return self.poison("NATIVE_SOURCE_BYTE_BUDGET");
+        }
+        let frozen = Frozen {
+            identity: id,
+            rows,
+            complete_transition,
+            native_transactions,
+            writes: updates.rows.into_values().filter(|r| self.scope.contains(&r.pubkey)).collect(),
+        };
+        let mut manifests = vec![];
+        if let Some(parent) = parent.as_ref().filter(|_| complete_transition) {
+            self.gc_manifests()?;
+            for request in &requests {
+                if let Some(manifest) = self.scoped_manifest(request, parent, &frozen)? {
+                    atomic_manifest(&self.config.manifest_directory, &manifest, self.config.max_bytes)?;
+                    manifests.push(manifest);
+                }
+            }
         }
         while !self.banks.is_empty()
             && self
@@ -928,20 +882,7 @@ impl Observer {
                 .ok_or_else(|| err("NATIVE_SOURCE_BANK_BUDGET"))?;
             self.banks.remove(&old);
         }
-        self.banks.insert(
-            id.bank_id,
-            Frozen {
-                identity: id,
-                rows,
-                complete_transition: can_export,
-                native_transactions,
-                writes: updates
-                    .rows
-                    .into_values()
-                    .filter(|r| self.scope.contains(&r.pubkey))
-                    .collect(),
-            },
-        );
+        self.banks.insert(frozen.identity.bank_id, frozen);
         while self.banks.len() > self.config.max_banks {
             let old = *self
                 .banks
@@ -968,12 +909,6 @@ impl Observer {
                 else {
                     continue;
                 };
-                if !bank.complete_transition
-                    || !bank.rows.keys().eq(self.scope.iter())
-                    || !parent.rows.keys().eq(self.scope.iter())
-                {
-                    continue;
-                }
                 let path = self.config.manifest_directory.join(format!(
                     "{}-{}-{}.json",
                     request.session_id, bank.identity.slot, bank.identity.bank_id
@@ -981,52 +916,62 @@ impl Observer {
                 if path.exists() {
                     continue;
                 }
-                if bank.identity.slot <= parent.identity.slot
-                    || bank.identity.slot - parent.identity.slot - 1 > self.config.max_banks as u64
-                {
-                    return Err(err("NATIVE_SOURCE_SKIP_BUDGET"));
+                if let Some(manifest) = self.scoped_manifest(request, parent, bank)? {
+                    atomic_manifest(&self.config.manifest_directory, &manifest, self.config.max_bytes)?;
+                    manifests.push(manifest);
                 }
-                let skipped = (parent.identity.slot + 1..bank.identity.slot).collect::<Vec<_>>();
-                let m = BankManifest {
-                    version: native_manifest_version(bank.native_transactions.as_ref()),
-                    chain_key: self.config.chain_key.clone(),
-                    genesis_hash: self.config.genesis_hash.clone(),
-                    source_id: self.config.source_id.clone(),
-                    session_id: request.session_id.clone(),
-                    catalog_identity: request.catalog_identity.clone(),
-                    parent: ManifestAnchor {
-                        slot: parent.identity.slot,
-                        bank_id: parent.identity.bank_id,
-                        blockhash: parent.identity.blockhash.clone(),
-                    },
-                    bank: ManifestAnchor {
-                        slot: bank.identity.slot,
-                        bank_id: bank.identity.bank_id,
-                        blockhash: bank.identity.blockhash.clone(),
-                    },
-                    timestamp_ms: bank.identity.timestamp_ms,
-                    parent_accounts: parent.rows.values().cloned().collect(),
-                    expected_account_updates: bank.writes.len() as u64,
-                    final_versions: bank
-                        .rows
-                        .values()
-                        .map(|r| {
-                            Ok(FinalVersion {
-                                pubkey: r.pubkey.clone(),
-                                write_version: r.write_version,
-                                account_sha256: fingerprint(r)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    skipped_slots: skipped,
-                    native_writes: bank.writes.clone(),
-                    native_transactions: bank.native_transactions.clone(),
-                };
-                atomic_manifest(&self.config.manifest_directory, &m, self.config.max_bytes)?;
-                manifests.push(m);
             }
         }
         Ok(manifests)
+    }
+    fn scoped_manifest(&self, request: &SessionRequest, parent: &Frozen, bank: &Frozen) -> Result<Option<BankManifest>> {
+        let scope: BTreeSet<_> = request.scope_accounts.iter().collect();
+        if !bank.complete_transition
+            || request.from_slot.is_some_and(|from| bank.identity.slot < from)
+            || scope.is_empty()
+            || scope.iter().any(|id| !parent.rows.contains_key(*id) || !bank.rows.contains_key(*id))
+        {
+            return Ok(None);
+        }
+        // A skipped range is accepted only from actual parent/child Bank identities.
+        if bank.identity.slot <= parent.identity.slot
+            || bank.identity.slot - parent.identity.slot - 1 > self.config.max_banks as u64
+        {
+            return Err(err("NATIVE_SOURCE_SKIP_BUDGET"));
+        }
+        let native_writes = bank.writes.iter().filter(|row| scope.contains(&row.pubkey)).cloned().collect::<Vec<_>>();
+        Ok(Some(BankManifest {
+            version: native_manifest_version(bank.native_transactions.as_ref()),
+            chain_key: self.config.chain_key.clone(),
+            genesis_hash: self.config.genesis_hash.clone(),
+            source_id: self.config.source_id.clone(),
+            session_id: request.session_id.clone(),
+            catalog_identity: request.catalog_identity.clone(),
+            parent: ManifestAnchor {
+                slot: parent.identity.slot,
+                bank_id: parent.identity.bank_id,
+                blockhash: parent.identity.blockhash.clone(),
+            },
+            bank: ManifestAnchor {
+                slot: bank.identity.slot,
+                bank_id: bank.identity.bank_id,
+                blockhash: bank.identity.blockhash.clone(),
+            },
+            timestamp_ms: bank.identity.timestamp_ms,
+            parent_accounts: scope.iter().map(|id| parent.rows[*id].clone()).collect(),
+            expected_account_updates: native_writes.len() as u64,
+            final_versions: scope.iter().map(|id| {
+                let row = &bank.rows[*id];
+                Ok(FinalVersion {
+                    pubkey: row.pubkey.clone(),
+                    write_version: row.write_version,
+                    account_sha256: fingerprint(row)?,
+                })
+            }).collect::<Result<Vec<_>>>()?,
+            skipped_slots: (parent.identity.slot + 1..bank.identity.slot).collect(),
+            native_writes,
+            native_transactions: bank.native_transactions.clone(),
+        }))
     }
     fn gc_manifests(&self) -> Result<()> {
         let Some(endpoint) = &self.config.refs_endpoint else {
@@ -1198,6 +1143,7 @@ impl Observer {
         std::fs::create_dir_all(&self.config.manifest_directory)
             .map_err(|_| err("NATIVE_SOURCE_IO"))?;
         let mut requests = vec![];
+        let mut scout: Option<SessionRequest> = None;
         let mut examined = 0;
         for row in std::fs::read_dir(&self.config.manifest_directory)
             .map_err(|_| err("NATIVE_SOURCE_IO"))?
@@ -1210,8 +1156,24 @@ impl Observer {
             if path.extension().and_then(|s| s.to_str()) != Some("request") {
                 continue;
             }
-            let r: SessionRequest =
-                read_bounded(&path, self.config.max_bytes.min(4 * 1024 * 1024))?;
+            let scouting = path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("scout-"));
+            let read = read_bounded(&path, self.config.max_bytes.min(4 * 1024 * 1024));
+            if scouting {
+                // Discovery can use a spare session. A rejected, stale or
+                // concurrently removed request must not interrupt the owner.
+                if let Ok(candidate) = read {
+                    if self.owned_request(&path, &candidate)
+                        && candidate.expires_ms > now
+                        && candidate.catalog_revision == self.catalog.revision
+                        && scout.as_ref().is_none_or(|prior| candidate.session_id < prior.session_id)
+                    {
+                        scout = Some(candidate);
+                    }
+                }
+                continue;
+            }
+            let r: SessionRequest = read?;
             if r.expires_ms <= now {
                 continue;
             }
@@ -1232,6 +1194,13 @@ impl Observer {
                 return Err(err("NATIVE_SOURCE_SESSION_BUDGET"));
             }
             requests.push(r);
+        }
+        if let Some(scout) = scout.filter(|_| requests.len() < self.config.max_sessions) {
+            let all_keys = requests.iter().chain(std::iter::once(&scout))
+                .flat_map(|request| &request.scope_accounts).collect::<BTreeSet<_>>();
+            if all_keys.len() <= self.config.max_updates {
+                requests.push(scout);
+            }
         }
         Ok(requests)
     }

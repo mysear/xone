@@ -33,13 +33,17 @@
 
 以上为第一阶段的验收输入。封版时用同一提交重新构建正常服务并逐项记录结果。 [EVM 固定输入](integration/test/source/deployment-catalog/README.md) · [Solana 冻结 Bank 取证](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
-本阶段已确认的代码缺口包括 EVM 无静态种子冷启动。当前无池配置可读取并检查当前链头，但发现任务依赖已经发布的 owner 池基线。需接通受预算约束的当前候选来源和固定锚点状态复核，再由正常 owner 路径发布首个池基线。 [冷启动入口](chain-parser-go/internal/service/service.go) · [发现调度](chain-parser-go/internal/service/runtime_sources.go)
+本轮已接通 EVM 无静态种子的正常冷启动。Parser 使用现有 HEAD_FIRST 尾窗预算验证创池回执，也可重验保留的规范创建证据。工厂和池身份通过校验后，在同一锚点复核依赖和实际池状态，通过正常 owner 基线提交发布首个池。保留提示若已发生分叉，由现有多端点 fork 核验确认后撤销。找不到合格候选时持续观测链头并保持池范围未就绪。 [冷启动](chain-parser-go/internal/service/runtime_sources_cold.go) · [基线提交](chain-parser-go/internal/service/service.go)
 
 本轮修复两处 Go 动态解析缺口。Avalanche 按 owner 结算记录内的所有区块顺序扫描，逐块保存处理位置，再推进 journal 游标。旧版游标已跨过的区间仍需通过规范链受控回扫。Uniswap V3 和 Pancake V3 的工厂候选若已核验身份与零初始化状态，保留原创建证据并延后该池准入。同批其余池可继续入目录。后续锚点或重启后重新读取候选状态，只有初始化并通过校验后才准入。 [Avalanche 发现](chain-parser-go/internal/service/runtime_sources_discovery.go) · [候选准入](chain-parser-go/internal/service/catalog_runtime.go)
 
 Solana 正常 Yellowstone owner 可配置 `finalized_witness_rpc_urls`。发布前向独立 RPC 核对链身份、finalized 水位、本块和父块身份，并将见证绑定到发布证据和封存终点。`capture-native-archive --parser-only` 直接从正常 Parser 采集两个父子相连的已发布 Bank，校验 v5 完整回执、独立 finalized RPC 与 Rust 离线重建，后续用 `replay-native-capture` 复验。 [在线发布](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [只解析采集和复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
 
-Go EVM、ingest 与 service 测试二进制编译通过。Rust 配置和 Solana ingest 全目标编译、Python 语法及 Git 差异检查通过。Solana 动态候选自动采集和上述 EVM 冷启动仍待补齐，解析阶段统一功能验收尚未开始。
+Avalanche 为旧发现游标已经覆盖的结算区间保存独立补扫位置。按保留的 owner journal 对非末块逐个核验规范身份和原始回执。发现曾遗漏的工厂事件时，在当前 owner 锚复核池状态，完成后原子替换目录。正常发现游标和池基线可继续推进。已不在保留 journal 内的结算记录需靠归档证据另行复核。LFJ v2.1 另有 Parser 单独采集和离线重验入口，保留创池前拒绝、创池后发现与重启恢复证据。 [Avalanche 补扫](chain-parser-go/internal/service/runtime_sources_settlement_repair.go) · [LFJ 采集和重验](integration/tools/acceptance/r02_public_factory_process.py)
+
+Solana 的 `yellowstone.<chain>.catalog_discovery` 增加 Raydium CPMM 经典 SPL 标准 PDA 池的自动发现。使用已认可模板和指定交易对派生候选，从同源冻结 Bank 重建依赖，由独立 finalized RPC 核对后保存候选。正常 owner 在随后更晚的合格 Bank 再验证并发布。原生 exporter 按各会话要求的账户范围生成证据，使探查新池时已有范围仍可导出。CLMM、Orca 的动态 tick array 依赖以及 CPMM 首次探查的原始证明长期留存仍需补齐。 [候选发现](chain-parser-rust/crates/solana-ingest/src/catalog_discovery.rs) · [原生 exporter](chain-parser-rust/crates/bank-source/src/lib.rs)
+
+Go service 回归二进制、Rust 配置、原生 Bank exporter 和 Solana ingest 全目标编译通过，LFJ 采集脚本的 Python 语法和 Git 差异检查通过。非标准 CPMM 池发现继续待补。解析阶段代码齐备后统一运行功能与集成验收。
 
 2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 

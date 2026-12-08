@@ -22,6 +22,8 @@ use xone_observability::{now_ms, Logger};
 #[path = "normal_stream.rs"]
 mod normal_stream;
 pub use normal_stream::{StreamEvidence, StreamStatus};
+#[path = "catalog_discovery.rs"]
+mod catalog_discovery;
 #[path = "service_checkpoint.rs"]
 mod checkpoint;
 #[path = "service_scope_runtime.rs"]
@@ -454,6 +456,7 @@ impl Parser {
             self.logger.event("info","baseline_committed",json!({"chain_key":chain.key,"online_generation":snapshot.reference.online_generation,"journal_seq":snapshot.reference.journal_seq,"writer_epoch":snapshot.reference.writer_epoch,"transport":"kafka"}));
             return Ok(());
         }
+        self.validate_stream_publication(chain, &snapshot)?;
         {
             let store = self
                 .stores
@@ -488,7 +491,6 @@ impl Parser {
                     snapshot.reference.canonical_epoch += 1;
                 }
             }
-            self.validate_stream_publication(chain, &snapshot)?;
             if scope.is_none() {
                 store.publish_baseline(snapshot.clone())?;
             }
@@ -1238,7 +1240,7 @@ async fn ensure_pool_scope(
         return failure(StatusCode::NOT_FOUND, "UNKNOWN_CHAIN");
     };
     let config = match s.admitted_chain(&config) {
-        Ok((chain, _)) => chain,
+        Ok((chain, _, _)) => chain,
         Err(_) => {
             return failure(
                 StatusCode::SERVICE_UNAVAILABLE,

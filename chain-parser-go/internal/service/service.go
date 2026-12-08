@@ -361,11 +361,23 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 		}
 		anchorTag = fmt.Sprintf("0x%x", fixed.Number)
 	}
+	var selection *RuntimeScopeSelection
 	if len(chain.Pools) == 0 && s.source == nil {
-		// D0 is a chain observation. It cannot publish qualified pool state,
-		// allocate an online generation, or fabricate a recovery ScopeJob.
 		s.setScopeTarget(chain.Key, 0)
-		return s.observeChainHeader(ctx, chain)
+		head, err := s.observeChainHeader(ctx, chain, anchorTag)
+		if err != nil {
+			return err
+		}
+		if fixed != nil && head != *fixed {
+			return ingest.ErrFactoryStale
+		}
+		selection, err = s.prepareColdRuntimeScope(ctx, chain, head)
+		if err != nil || selection == nil {
+			return err
+		}
+		chain.Pools = selection.Frozen.Configs()
+		fixed = &head
+		anchorTag = fmt.Sprintf("0x%x", head.Number)
 	}
 	finishMetrics := s.startScopeMetrics(chain.Key)
 	defer func() { finishMetrics(result) }()
@@ -381,9 +393,11 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 		defer finish()
 	}
 	s.setScopeTarget(chain.Key, len(chain.Pools))
-	selection, err := s.freezeRuntimeScope(ctx, chain)
-	if err != nil {
-		return err
+	if selection == nil {
+		selection, err = s.freezeRuntimeScope(ctx, chain)
+		if err != nil {
+			return err
+		}
 	}
 	buffer, err := s.beginScopeAcquisition(chain)
 	if err != nil {

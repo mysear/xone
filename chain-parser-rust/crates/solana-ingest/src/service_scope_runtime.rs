@@ -23,7 +23,12 @@ struct PublishRequest {
     reply: tokio::sync::oneshot::Sender<ScopeResult<()>>,
 }
 impl Parser {
-    pub(super) fn scope_target(&self, boot: &Chain, admitted: &Chain) -> Result<Chain> {
+    pub(super) fn scope_target(
+        &self,
+        boot: &Chain,
+        admitted: &Chain,
+        discovered: &BTreeMap<String, u64>,
+    ) -> Result<Chain> {
         let db = self.stores[&boot.key]
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
@@ -38,6 +43,7 @@ impl Parser {
             })
             .unwrap_or_else(|| boot.pools.iter().map(|p| p.id.clone()).collect());
         ids.extend(db.scope_demands()?);
+        ids.extend(discovered.keys().cloned());
         let mut target = admitted.clone();
         target.pools.retain(|p| ids.contains(&p.id));
         if target.pools.is_empty() {
@@ -99,14 +105,17 @@ impl Parser {
         {
             return Err(err("POOL_SCOPE_STREAM_RECOVERY_PENDING"));
         }
-        let (admitted, identity) = self.admitted_chain(original)?;
+        let (admitted, identity, discovered) = self.admitted_chain(original)?;
         let evidence: StreamEvidence =
             serde_json::from_str(&material.source).map_err(|_| err("SCOPE_CACHE_PROVENANCE"))?;
         if identity.as_deref() != Some(&evidence.catalog_identity) {
             return Err(err("POOL_SCOPE_STREAM_RECOVERY_PENDING"));
         }
-        let mut target = self.scope_target(original, &admitted)?;
+        let mut target = self.scope_target(original, &admitted, &BTreeMap::new())?;
         for id in ids {
+            if discovered.get(id).is_some_and(|slot| material.bank.bank.slot <= *slot) {
+                return Err(err("POOL_SCOPE_STREAM_RECOVERY_PENDING"));
+            }
             if !target.pools.iter().any(|p| p.id == *id) {
                 target.pools.push(
                     admitted

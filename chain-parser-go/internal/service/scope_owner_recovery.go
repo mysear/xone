@@ -397,6 +397,8 @@ func (s *Service) publishRecoveredScope(ctx context.Context, chain config.Chain,
 // A catalog may be much larger than the first qualified online scope. Reuse
 // only prior pool identities (never their numeric state), restore at most 32 on
 // a cold start, and expand an existing scope only through admitted requests.
+const initialOwnerPoolLimit = 32
+
 func (s *Service) targetScopeChain(chain config.Chain, requested []string) (config.Chain, error) {
 	if len(chain.Pools) == 0 {
 		return chain, nil
@@ -426,7 +428,7 @@ func (s *Service) targetScopeChain(chain config.Chain, requested []string) (conf
 	if len(wanted) == 0 {
 		for _, p := range chain.Pools {
 			wanted[p.ID] = true
-			if len(wanted) == 32 {
+			if len(wanted) == initialOwnerPoolLimit {
 				break
 			}
 		}

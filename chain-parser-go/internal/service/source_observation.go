@@ -87,12 +87,12 @@ func (s *Service) readObservedReference(ctx context.Context, ch config.Chain, re
 	return block, err
 }
 
-// An empty catalog can establish chain identity/head observations, but has no
-// qualified pool Snapshot. The observation ticket owns only these HTTP inputs.
-func (s *Service) observeChainHeader(ctx context.Context, chain config.Chain) error {
+// Read the fixed chain observation for an empty catalog. The observation
+// ticket owns only these HTTP inputs, independently of any pool publication.
+func (s *Service) observeChainHeader(ctx context.Context, chain config.Chain, tag string) (domain.BlockRef, error) {
 	base := s.adapters[chain.Key]
 	if base == nil {
-		return errors.New("RUNTIME_NORMAL_ADAPTER_REQUIRED")
+		return domain.BlockRef{}, errors.New("RUNTIME_NORMAL_ADAPTER_REQUIRED")
 	}
 	adapter := base.CopyWithChain(chain)
 	var head domain.BlockRef
@@ -101,15 +101,8 @@ func (s *Service) observeChainHeader(ctx context.Context, chain config.Chain) er
 			return err
 		}
 		var err error
-		tag := chain.Confirmation
 		view, _ := ctx.Value(beaconOwnerKey{}).(*beaconOwnerView)
 		parlia, _ := ctx.Value(parliaOwnerKey{}).(*parliaOwnerView)
-		if view != nil {
-			tag = view.proof.BlockTag()
-		}
-		if parlia != nil {
-			tag = parlia.tag()
-		}
 		head, err = readHeaderWithLease(source, adapter, s.session(chain.Key), tag)
 		if err == nil && view != nil {
 			err = view.check(head)
@@ -117,14 +110,19 @@ func (s *Service) observeChainHeader(ctx context.Context, chain config.Chain) er
 		if err != nil {
 			return err
 		}
-		if parlia != nil && head != parlia.proof.FinalizedReference() {
-			return errors.New("PARLIA_FINALITY_HEAD_CONFLICT")
+		if parlia != nil {
+			if tag == parlia.tag() && head != parlia.proof.FinalizedReference() {
+				return errors.New("PARLIA_FINALITY_HEAD_CONFLICT")
+			}
+			if err := parlia.check(head); err != nil {
+				return err
+			}
 		}
 		return bootstrap.CheckFresh(domain.Snapshot{Reference: domain.SnapshotRef{Block: head}}, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
 	}
 	if err := s.rawMaintenance.Observe(ctx, chain.Key, RawObserveChainBaseline, observe); err != nil {
-		return err
+		return domain.BlockRef{}, err
 	}
 	s.log.Event("info", "chain_header_observed", map[string]any{"chain_key": chain.Key, "height": head.Number, "pool_scope_ready": false})
-	return nil
+	return head, nil
 }

@@ -230,17 +230,22 @@ func (r *CatalogRuntime) readCurrent(ctx context.Context, client *rpc.Client, c 
 	}
 	// Existing adapter validation is the authority for reserve/tick/fee state.
 	// The digest commits all of that actual state rather than a config or event.
-	digest, err := domain.Hash(struct {
-		Anchor ingest.CatalogAnchor
-		Pool   domain.Pool
-	}{a, pool})
+	digest, err := catalogPoolStateDigest(a, pool)
 	if err != nil {
 		return fail(err)
 	}
-	if !strings.HasPrefix(digest, "0x") {
-		digest = "0x" + digest
-	}
 	return RuntimeCatalogEntry{Admission: ingest.PoolAdmission{Candidate: c, At: a, StateDigest: digest}, Config: poolConfig, Pool: pool, TemplateBinding: templateBinding}, nil
+}
+
+func catalogPoolStateDigest(anchor ingest.CatalogAnchor, pool domain.Pool) (string, error) {
+	digest, err := domain.Hash(struct {
+		Anchor ingest.CatalogAnchor
+		Pool   domain.Pool
+	}{anchor, pool})
+	if err != nil {
+		return "", err
+	}
+	return "0x" + digest, nil
 }
 
 // CatalogConfigs returns only admitted entries at the exact owner fence. The

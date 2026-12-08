@@ -241,6 +241,32 @@ fn replay_attests_the_native_bank_observed_during_a_short_registration_gap() {
 }
 
 #[test]
+fn the_active_owner_exports_while_a_scout_seeds_a_new_parent_account() {
+    let dir = Temp::new();
+    let mut observer = observer(&dir.0);
+    assert!(frozen(&mut observer, 10).is_empty());
+    let path = dir.0.join("scout-cpmm.request");
+    request(&dir.0, "scout-cpmm");
+    let mut scout: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    scout["scope_accounts"] = json!([key(3)]);
+    std::fs::write(&path, serde_json::to_vec(&scout).unwrap()).unwrap();
+
+    let seeding = frozen(&mut observer, 11);
+    assert_eq!(seeding.len(), 1);
+    assert_eq!(seeding[0].session_id, "first");
+    assert_eq!(seeding[0].parent_accounts.len(), 1);
+    assert_eq!(seeding[0].final_versions[0].pubkey, key(1));
+    let next = frozen(&mut observer, 12);
+    let first = next.iter().find(|manifest| manifest.session_id == "first").unwrap();
+    let scout = next.iter().find(|manifest| manifest.session_id == "scout-cpmm").unwrap();
+    assert_eq!(first.final_versions[0].pubkey, key(1));
+    assert_eq!(scout.parent_accounts.len(), 1);
+    assert_eq!(scout.parent_accounts[0].write_slot, 11);
+    assert_eq!(scout.parent_accounts[0].write_version, 0);
+    assert_eq!(scout.final_versions[0].pubkey, key(3));
+}
+
+#[test]
 fn frozen_baseline_without_observed_parent_is_never_reattested_as_a_transition() {
     let dir = Temp::new();
     let mut o = observer(&dir.0);

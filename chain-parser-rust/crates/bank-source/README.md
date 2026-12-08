@@ -91,6 +91,15 @@ read. The directory entry cap is derived from max_banks/max_sessions; size each
 exporter bank window/session budget to cover the receiver's rotation and audit
 windows. Insufficient budgets stop export rather than delete protected proofs.
 
+The Parser's optional `yellowstone.<chain>.catalog_discovery` finds standard
+Raydium CPMM pools for configured `token_pairs` under the AMM config of an
+active `template_pool_id`. Set `interval_ms`, `max_dynamic_pools`, and the
+chain's independent `finalized_witness_rpc_urls`. Token pairs use ascending
+decoded mint bytes. Discovery takes one spare native session when available.
+The native source attests each request's own accounts, allowing existing scope
+to continue while a new scope seeds its parent. Once qualified, the pool is
+eligible for a later normal frozen Bank and Yellowstone owner commit.
+
 Retained native banks are re-attested for new receiver sessions within the bank
 and byte window; no old receiver sequence is reused. Configure that window to
 cover the validator's finality lag plus receiver buffering. Initial manifest

@@ -340,6 +340,7 @@ func (s *Service) tickRuntimeSourcesObserved(ctx context.Context, ch config.Chai
 	if err := s.initializeRuntimeDiscovery(ch, owner.Ref); err != nil {
 		return finish(err)
 	}
+	repair, repairErr := s.prepareSettlementDiscoveryRepair(ch)
 	catalog.mu.Lock()
 	needsAnchor := !catalog.active || catalog.disk.Fence != runtimeFence(owner.Ref)
 	catalog.mu.Unlock()
@@ -348,7 +349,16 @@ func (s *Service) tickRuntimeSourcesObserved(ctx context.Context, ch config.Chai
 			return finish(err)
 		}
 	}
-	return finish(s.drainRuntimeDiscovery(ctx, ch, owner.Ref))
+	if err := s.drainRuntimeDiscovery(ctx, ch, owner.Ref); err != nil {
+		return finish(err)
+	}
+	if repairErr == nil {
+		repairErr = s.drainSettlementDiscoveryRepair(ctx, ch, owner.Ref, repair)
+	}
+	if repairErr != nil {
+		s.log.Event("warn", "settlement_discovery_repair_pending", map[string]any{"chain_key": ch.Key, "error_code": repairErr.Error()})
+	}
+	return finish(nil)
 }
 
 func (s *Service) ensureRuntimeCatalogAnchor(ctx context.Context, ch config.Chain, ref domain.SnapshotRef) error {
@@ -456,6 +466,7 @@ type RuntimeScopeSelection struct {
 	Assignment uint64
 	Base       domain.SnapshotRef
 	Frozen     FrozenCatalogScope
+	seedAnchor *domain.BlockRef
 }
 
 // freezeRuntimeScope receives the targetScopeChain result, before allocating
@@ -629,6 +640,9 @@ func (s *Service) runtimeScopeGate(ctx context.Context, selection *RuntimeScopeS
 			return nil
 		}
 		base, ref := selection.Base, target.Reference
+		if selection.seedAnchor != nil {
+			return s.validateColdRuntimeScope(selection, target)
+		}
 		if ref.Block.ChainKey != selection.Chain || ref.OwnerService != selection.Owner || ref.OwnerAssignmentVersion != selection.Assignment || ref.CanonicalEpoch != base.CanonicalEpoch || ref.WriterEpoch < base.WriterEpoch || ref.OnlineGeneration < base.OnlineGeneration || ref.JournalSeq <= base.JournalSeq || ref.Block.Number < selection.Frozen.Anchor.Height || !runtimeDigest(ref.Block.Hash) {
 			return ingest.ErrFactoryStale
 		}

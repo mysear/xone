@@ -71,14 +71,16 @@ pub struct StreamEvidence {
     pub(crate) finalized_witness: Option<FinalizedBankWitness>,
     pub catalog_revision: u64,
     pub catalog_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operator_catalog_identity: Option<String>,
 }
-struct SourceRegistration {
+pub(super) struct SourceRegistration {
     path: std::path::PathBuf,
     body: serde_json::Value,
     ttl: u64,
 }
 impl SourceRegistration {
-    fn open(
+    pub(super) fn open(
         parser: &Parser,
         target: &Chain,
         source: &YellowstoneSourceConfig,
@@ -148,13 +150,13 @@ impl Parser {
             update(&mut status);
         }
     }
-    pub(super) fn admitted_chain(&self, chain: &Chain) -> Result<(Chain, Option<String>)> {
+    pub(super) fn admitted_chain(&self, chain: &Chain) -> Result<(Chain, Option<String>, BTreeMap<String, u64>)> {
         let Some(cfg) = self.config.config.yellowstone.get(&chain.key) else {
-            return Ok((chain.clone(), None));
+            return Ok((chain.clone(), None, BTreeMap::new()));
         };
-        let catalog = AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?;
+        let super::catalog_discovery::RuntimeCatalog { catalog, discovered, .. } = self.load_runtime_catalog(chain, cfg)?;
         let admitted = self.validate_admitted_catalog(chain, &catalog)?;
-        Ok((admitted, Some(catalog.identity()?)))
+        Ok((admitted, Some(catalog.identity()?), discovered))
     }
     pub(super) fn stream_catalog_identity(&self, chain: &Chain) -> Result<Option<String>> {
         self.config
@@ -162,12 +164,11 @@ impl Parser {
             .yellowstone
             .get(&chain.key)
             .map(|cfg| {
-                AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?
-                    .identity()
+                self.load_runtime_catalog(chain, cfg)?.catalog.identity()
             })
             .transpose()
     }
-    fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
+    pub(super) fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
         let chain = catalog.chain(chain);
         let mut validated = self.config.config.clone();
         let target = validated
@@ -218,7 +219,8 @@ impl Parser {
     ) {
         tokio::join!(
             self.run_stream_sessions(&chain, &cfg, stop.clone()),
-            self.reconcile_archive_handoffs(&chain, &cfg, stop),
+            self.reconcile_archive_handoffs(&chain, &cfg, stop.clone()),
+            self.run_catalog_discovery(&chain, &cfg, stop),
         );
     }
 
@@ -584,11 +586,11 @@ impl Parser {
         let writer = StreamWalWriter::open(wal, cfg.wal_ack_timeout_ms)?;
         let mut rotation = None;
         let result = async {
-            let catalog_path = self.config.resolve(&cfg.catalog_file);
-            let catalog = AdmittedCatalog::load(&catalog_path, chain, cfg)?;
+            let super::catalog_discovery::RuntimeCatalog { catalog, operator_identity, discovered } =
+                self.load_runtime_catalog(chain, cfg)?;
             let identity = catalog.identity()?;
             let admitted = self.validate_admitted_catalog(chain, &catalog)?;
-            let target = self.scope_target(chain, &admitted)?;
+            let target = self.scope_target(chain, &admitted, &discovered)?;
             let mut registration = None;
             let register = |effective_from_slot: Option<u64>| {
                 if defer_expired_replay && from.is_some() && effective_from_slot.is_none() {
@@ -722,10 +724,10 @@ impl Parser {
                 if buffered_sequence.is_none() {
                     subscription.respond_to_ping(&record)?;
                 }
-                if AdmittedCatalog::load(&catalog_path, chain, cfg)?.identity()? != identity {
+                if self.stream_catalog_identity(chain)?.as_deref() != Some(&identity) {
                     return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
                 }
-                let target = self.scope_target(chain, &admitted)?;
+                let target = self.scope_target(chain, &admitted, &discovered)?;
                 let requested_accounts = crate::rpc::required_scope(&target)?;
                 let requested_scope = requested_accounts.iter()
                     .map(|id| crate::bank_manifest::key(id)).collect::<Result<std::collections::BTreeSet<_>>>()?;
@@ -1093,6 +1095,8 @@ impl Parser {
                         })
                     };
                     finalized_block_deadline = None;
+                    let mut target = target.clone();
+                    crate::rpc::filter_discovered_pools(&mut target, &committed, proof.manifest.timestamp_ms, &discovered);
                     let full=Arc::new(committed);
                     let material=ScopeMaterial{chain:admitted.clone(),bank:full,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
                     let subset=Self::bank_subset(&material,&target)?;
@@ -1123,6 +1127,7 @@ impl Parser {
                         finalized_witness,
                         catalog_revision: catalog.revision,
                         catalog_identity: identity.clone(),
+                        operator_catalog_identity: (operator_identity != identity).then(|| operator_identity.clone()),
                     };
                     snapshot.source =
                         serde_json::to_string(&evidence).map_err(|_| err("STREAM_EVIDENCE_ENCODING"))?;
@@ -1166,9 +1171,10 @@ impl Parser {
                             .and_then(|old| old.bank_account_state.as_ref());
                         if let Some(previous) = &durable {
                             if let Some(old) = &durable_evidence {
+                                let previous_operator_identity = old.operator_catalog_identity.as_ref().unwrap_or(&old.catalog_identity);
                                 if catalog.revision < old.catalog_revision
                                     || (catalog.revision == old.catalog_revision
-                                        && identity != old.catalog_identity)
+                                        && operator_identity != *previous_operator_identity)
                                 {
                                     return Err(err("STREAM_CATALOG_REVISION_REGRESSION"));
                                 }

@@ -564,6 +564,16 @@ pub struct ArchiveRetention {
     pub max_segments: usize,
     pub max_bytes: u64,
 }
+/// Bounded current-account discovery under one operator-approved CPMM deployment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolanaCatalogDiscovery {
+    pub template_pool_id: String,
+    pub token_pairs: Vec<[String; 2]>,
+    pub interval_ms: u64,
+    pub max_dynamic_pools: usize,
+}
+
 /// Explicit per-chain budgets. A public/self-hosted Geyser needs no token.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -579,6 +589,8 @@ pub struct YellowstoneConfig {
     /// Operator-selected independent finalized JSON-RPC providers, in fallback order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finalized_witness_rpc_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_discovery: Option<SolanaCatalogDiscovery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failover_sources: Vec<YellowstoneSourceConfig>,
     pub endpoint: String,
@@ -694,6 +706,24 @@ impl YellowstoneConfig {
             let port = url.port_or_known_default().filter(|port| *port != 0).ok_or_else(fail)?;
             if !endpoints.insert((host, port)) {
                 return Err(fail());
+            }
+        }
+        if let Some(discovery) = &self.catalog_discovery {
+            if self.finalized_witness_rpc_urls.is_empty()
+                || !(1..=64).contains(&discovery.token_pairs.len())
+                || !(1_000..=300_000).contains(&discovery.interval_ms)
+                || !(1..=32.min(self.max_catalog_pools)).contains(&discovery.max_dynamic_pools)
+            {
+                return Err(fail());
+            }
+            xone_domain::raydium::validate_pubkey(&discovery.template_pool_id)?;
+            let mut pairs = std::collections::BTreeSet::new();
+            for [token0, token1] in &discovery.token_pairs {
+                let first = xone_domain::raydium::validate_pubkey(token0)?;
+                let second = xone_domain::raydium::validate_pubkey(token1)?;
+                if first >= second || !pairs.insert((first, second)) {
+                    return Err(fail());
+                }
             }
         }
         Ok(())

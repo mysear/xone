@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Follow a fixed public factory event through the Go owner and Router."""
+"""Follow a fixed public factory event through the normal Go owner."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
+import gzip
+import hashlib
+import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -637,7 +640,7 @@ def prefetch_receipts(case):
         return {endpoint: task.result() for endpoint, task in sources.items()}
 
 
-def proxy(stack, source, current_height, recorded=None, *, record_state=False):
+def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False):
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -679,6 +682,9 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
                 replies = [dict(jsonrpc='2.0', id=request['id'], result=recorded[key])
                            for request, key in zip(requests, keys, strict=True)]
                 status = 200
+            elif offline:
+                self.send_error(502, 'RPC response absent from retained evidence')
+                return
             else:
                 replies = None
                 upstream = subprocess.run(
@@ -700,7 +706,7 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
                                and query['params'][-1].get('requireCanonical') is True
                                and 'blockHash' in query['params'][-1])
                 reply = None
-                if status == 200 and (len(payload) <= 1 << 20 or record_call or 'eth_getProof' in methods):
+                if status == 200 and (retain_all or len(payload) <= 1 << 20 or record_call or 'eth_getProof' in methods):
                     try:
                         reply = json.loads(payload)
                     except ValueError:
@@ -717,6 +723,13 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
                         and reply.get('id') == query['id'] and 'error' not in reply
                         and isinstance(reply.get('result'), str) and reply['result'].startswith('0x')):
                     recorded.setdefault(keys[0], reply['result'])
+                if retain_all and isinstance(reply, (dict, list)):
+                    results = reply if isinstance(reply, list) else [reply]
+                    by_id = {item['id']: item['result'] for item in results if isinstance(item, dict)
+                             and item.get('jsonrpc') == '2.0' and 'id' in item and 'result' in item and 'error' not in item}
+                    for request, key in zip(requests, keys, strict=True):
+                        if request['id'] in by_id:
+                            recorded.setdefault(key, by_id[request['id']])
             if replies is not None:
                 payload = json.dumps(replies if isinstance(query, list) else replies[0]).encode()
             self.send_response(status)
@@ -735,9 +748,9 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False):
     return f'http://127.0.0.1:{server.server_port}'
 
 
-def configure_proof_rpc(stack, chain, source, current_height, block_number, storage_batch_size=0):
+def configure_proof_rpc(stack, chain, source, current_height, block_number, storage_batch_size=0, **proxy_options):
     if source:
-        chain['proof_rpc_url'] = proxy(stack, source, current_height)
+        chain['proof_rpc_url'] = proxy(stack, source, current_height, **proxy_options)
         if block_number:
             chain['proof_rpc_block_number'] = True
         if storage_batch_size:
@@ -1607,26 +1620,32 @@ def check_lfj_quotes(router, token, case, references):
     return dict(exact_in=quotes, exact_out=check_exact_out(router, token, case, snapshot, orders))
 
 
-def lfj_window_swaps(endpoint, case, first):
-    topic = '0xad7d6f97abf51ce18e17a38f4d70e975be9c0708474987bb3e26ad21bd93ca70'
-    pool = LFJ_POOL['id']
-    logs = rpc(endpoint, 'eth_getLogs', [dict(address=pool, topics=[topic],
-                                             fromBlock=hex(first), toBlock=hex(case.quote_height))])
+LFJ_SWAP_TOPIC = '0xad7d6f97abf51ce18e17a38f4d70e975be9c0708474987bb3e26ad21bd93ca70'
+
+
+def decode_lfj_logs(logs, chain, pool, token0, token1):
     result = []
     for log in logs:
-        require(log['address'] == pool and log['topics'][0] == topic and not log.get('removed', False),
+        require(log['address'] == pool and log['topics'][0] == LFJ_SWAP_TOPIC and not log.get('removed', False),
                 'LFJ_WINDOW_LOG_SCOPE')
         data = bytes.fromhex(log['data'][2:])
-        require(len(data) == 192, 'LFJ_WINDOW_LOG_LAYOUT')
+        require(len(data) == 192 and data[:29] == bytes(29) and data[96:125] == bytes(29), 'LFJ_WINDOW_LOG_LAYOUT')
         amount = lambda start: int.from_bytes(data[start:start + 16], 'big')
         block, tx, index = (int(log[key], 16) for key in ('blockNumber', 'transactionIndex', 'logIndex'))
-        result.append((block, dict(event_id=f"{case.chain}/{log['blockHash']}/{tx}/{index}",
+        result.append((block, dict(event_id=f"{chain}/{log['blockHash']}/{tx}/{index}",
                                    tx_hash=log['transactionHash'], tx_index=tx, log_index=index, pool_id=pool,
-                                   token0=LFJ_POOL['token0'], token1=LFJ_POOL['token1'],
+                                   token0=token0, token1=token1,
                                    lfj_bin_id=int.from_bytes(data[:32], 'big'),
                                    amount0_in=str(amount(48) + amount(176)), amount1_in=str(amount(32) + amount(160)),
                                    amount0_out=str(amount(80)), amount1_out=str(amount(64)))))
     return result
+
+
+def lfj_window_swaps(endpoint, case, first):
+    pool = LFJ_POOL['id']
+    logs = rpc(endpoint, 'eth_getLogs', [dict(address=pool, topics=[LFJ_SWAP_TOPIC],
+                                             fromBlock=hex(first), toBlock=hex(case.quote_height))])
+    return decode_lfj_logs(logs, case.chain, pool, LFJ_POOL['token0'], LFJ_POOL['token1'])
 
 
 def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=False, settled=False,
@@ -1894,11 +1913,148 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
     write_window_report(out, report)
 
 
+LFJ_RPC_ARCHIVE_MAX = 512 << 20
+
+
+def lfj_archive_digest(path):
+    require(path.stat().st_size <= LFJ_RPC_ARCHIVE_MAX, 'LFJ_RPC_ARCHIVE_SIZE')
+    checksum = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def lfj_rpc_archive(directory, index, *, responses=None, expected=None):
+    path = directory / f'lfj-rpc-{index}.json.gz'
+    if responses is not None:
+        with gzip.open(path, 'xb') as compressed:
+            with io.TextIOWrapper(compressed, encoding='utf-8') as stream:
+                json.dump(responses, stream, separators=(',', ':'))
+                stream.flush()
+                require(compressed.tell() <= LFJ_RPC_ARCHIVE_MAX, 'LFJ_RPC_ARCHIVE_SIZE')
+        return lfj_archive_digest(path)
+    require(lfj_archive_digest(path) == expected, 'LFJ_RPC_ARCHIVE_DIGEST')
+    with gzip.open(path, 'rb') as stream:
+        raw = stream.read(LFJ_RPC_ARCHIVE_MAX + 1)
+    require(len(raw) <= LFJ_RPC_ARCHIVE_MAX, 'LFJ_RPC_ARCHIVE_SIZE')
+    recorded = json.loads(raw)
+    require(isinstance(recorded, dict), 'LFJ_RPC_ARCHIVE_SHAPE')
+    return recorded
+
+
+def lfj_receipt_facts(recorded, case, block, pool):
+    number = block['number_or_slot']
+    header = recorded[rpc_request_key('eth_getBlockByNumber', [hex(number), False])]
+    require(header['number'] == hex(number) and header['hash'] == block['hash']
+            and header['parentHash'] == block['parent_hash'] and int(header['timestamp'], 16) * 1000 == block['timestamp_ms'],
+            'LFJ_RECEIPT_BLOCK_IDENTITY')
+    logs = []
+    for index, transaction in enumerate(header['transactions']):
+        receipt = recorded[rpc_request_key('eth_getTransactionReceipt', [transaction])]
+        require(receipt['blockHash'] == block['hash'] and receipt['transactionHash'] == transaction
+                and int(receipt['transactionIndex'], 16) == index, 'LFJ_RECEIPT_TRANSACTION_IDENTITY')
+        for log in receipt['logs']:
+            if log['address'] != case.new_pool or not log['topics'] or log['topics'][0] != LFJ_SWAP_TOPIC:
+                continue
+            require(log['blockHash'] == block['hash'] and int(log['blockNumber'], 16) == number
+                    and log['transactionHash'] == transaction and int(log['transactionIndex'], 16) == index,
+                    'LFJ_RECEIPT_LOG_IDENTITY')
+            logs.append(log)
+    return decode_lfj_logs(logs, case.chain, case.new_pool, pool['token0'], pool['token1'])
+
+
+def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, restart):
+    pool_protocols = {case.static_pool['id']: case.static_pool['protocol'], case.new_pool: 'lfj-lb-v21'}
+    baseline_url = prefix + '/baseline'
+
+    def read_baseline(block_hash):
+        snapshot = wait(owner, baseline_url, token,
+                        lambda state: state['reference']['block']['hash'] == block_hash)
+        require({pool['pool_id']: pool['protocol'] for pool in snapshot['pools']} == pool_protocols,
+                'LFJ_PARSER_POOL_SCOPE')
+        pool = next(pool for pool in snapshot['pools'] if pool['pool_id'] == case.new_pool)
+        state, block = pool['lfj'], snapshot['reference']['block']
+        require(state['factory'] == case.factory['address']
+                and state['implementation'] == case.factory['pool_implementation']
+                and {pool['token0'], pool['token1']} == {case.base_token, case.new_token}
+                and state['block_number'] == block['number_or_slot'] and state['block_hash'] == block['hash']
+                and state['timestamp'] * 1000 == block['timestamp_ms'], 'LFJ_PARSER_STATE_ANCHOR')
+        return snapshot, pool
+
+    def advance(previous, height, expected_hash):
+        headers = [source[rpc_request_key('eth_getBlockByNumber', [hex(height), False])]
+                   for source in recorded.values()]
+        hashes = {header['hash'] for header in headers}
+        require(len(hashes) == 1 and (expected_hash is None or expected_hash in hashes), 'LFJ_PARSER_TARGET_HASH')
+        set_head(height)
+        snapshot, pool = read_baseline(hashes.pop())
+        current = snapshot['reference']
+        require(current == dict(previous, block=current['block'], journal_seq=previous['journal_seq'] + 1)
+                and current['block']['number_or_slot'] == height, 'LFJ_PARSER_SUCCESSOR_FENCE')
+        response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
+        require(response['status'] == 200 and len(response['body']) == 1, 'LFJ_PARSER_SUCCESSOR_JOURNAL')
+        record, = response['body']
+        batch = record['normalized_facts']
+        members = batch['blocks']
+        require(record['reference'] == current and record['pools'] == snapshot['pools']
+                and record['kind'] == 'BLOCK_COMMIT' and not batch.get('reverted_blocks')
+                and fact_decoder_base(batch['decoder_version']) == 'avalanche-lfj-v21-settled-swaps/2'
+                and members and members[-1]['block'] == current['block'], 'LFJ_PARSER_SUCCESSOR_FACT_SCOPE')
+        parent = previous['block']
+        last_swap = None
+        for member in members:
+            block = member['block']
+            require(block['chain_key'] == case.chain and block['number_or_slot'] == parent['number_or_slot'] + 1
+                    and block['parent_hash'] == parent['hash'], 'LFJ_PARSER_EXECUTION_BLOCK_CONTINUITY')
+            observed = [(block['number_or_slot'], swap) for swap in member['swaps'] if swap['pool_id'] == case.new_pool]
+            for source in recorded.values():
+                require(lfj_receipt_facts(source, case, block, pool) == observed, 'LFJ_PARSER_RECEIPT_FACTS')
+            if observed:
+                last_swap = observed[-1][1]
+            parent = block
+        if last_swap is not None:
+            require(int(pool['lfj']['parameters']) >> 232 == last_swap['lfj_bin_id'], 'LFJ_PARSER_TERMINAL_ACTIVE_BIN')
+        return snapshot, pool, record
+
+    created, pool = read_baseline(case.creation_hash)
+    require(created['reference'] == scope['snapshot_ref'] and pool['lfj']['bins'] == []
+            and pool['lfj']['raw_reserve0'] == pool['lfj']['raw_reserve1'] == '0', 'LFJ_PARSER_EMPTY_CREATION')
+    previous = created['reference']
+    report = dict(created=created, blocks=[])
+    for height in range(case.creation_height + 1, case.quote_height + 1):
+        expected = case.quote_hash if height == case.quote_height else None
+        snapshot, pool, record = advance(previous, height, expected)
+        report['blocks'].append(record)
+        previous = snapshot['reference']
+    require(pool['lfj']['bins'] and int(pool['lfj']['raw_reserve0']) > 0
+            and int(pool['lfj']['raw_reserve1']) > 0, 'LFJ_PARSER_FUNDED_STATE')
+    if restart is not None:
+        owner, recovery = restart(previous)
+        restored, _ = read_baseline(case.quote_hash)
+        require(restored['reference'] == recovery['scope']['snapshot_ref']
+                and restored['pools'] == snapshot['pools'], 'LFJ_PARSER_RESTORED_STATE')
+        previous = restored['reference']
+        report['restart'] = dict(recovery, baseline=restored)
+    report['successors'] = []
+    for height, expected in enumerate(case.quote_successors, case.quote_height + 1):
+        snapshot, _, record = advance(previous, height, expected)
+        previous = snapshot['reference']
+        report['successors'].append(record)
+    fact_blocks = [member for record in (*report['blocks'], *report['successors'])
+                   for member in record['normalized_facts']['blocks']]
+    report['execution_blocks'] = len(fact_blocks)
+    report['discovered_pool_swap_facts'] = sum(swap['pool_id'] == case.new_pool
+                                              for member in fact_blocks for swap in member['swaps'])
+    return report
+
+
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None,
         uniswap_v2_state_proof=False, pancake_v2_state_proof=False, pancake_v3_state_proof=False,
         pancake_v3_swap_state=False,
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
-        sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0):
+        sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0,
+        parser_only=False, replay_directory=None):
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     sushi = case.chain == 'evm:42161' and case.static_pool['protocol'] == 'sushiswap-v2'
@@ -1918,7 +2074,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     stable = uses_stable_curve(static)
     static_quote_field = 'v2_pair_quotes' if 'v2' in static else (
         'stable_pool_quotes' if stable else 'volatile_pool_quotes')
-    if not case.expect_empty and (stable or uniswap_v2_state_proof or pancake_v2_state_proof or sushi_v2_state_proof or (
+    if not parser_only and not case.expect_empty and (stable or uniswap_v2_state_proof or pancake_v2_state_proof or sushi_v2_state_proof or (
             op_stack_v2_state_proof and static['protocol'] in ('velodrome-v2-volatile', 'aerodrome-v2-volatile')) or (
             case.quote_successors and ('v2' in static or static['protocol'] in
             ('velodrome-v2-volatile', 'aerodrome-v2-volatile')))):
@@ -1926,7 +2082,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     mixed_exact_out = None
     successors = []
     successor_direct = {}
-    if case.lfj_quote_inputs:
+    if case.lfj_quote_inputs and not parser_only:
         def mixed_lfj_reference(block_case, endpoint):
             return lfj_reference(endpoint, block_case, True, include_direct=True)
 
@@ -1980,11 +2136,38 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
                 genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8)
     pool_ids = {case.static_pool['id'], case.new_pool}
-    recorded = (prefetch_receipts(replace(case, quote_height=case.quote_height + len(successors)))
-                if case.prefetch_bulk_receipts else {})
+    proof_records = {}
+    if replay_directory is not None:
+        manifest = replay_directory / 'capture.json'
+        require(manifest.stat().st_size <= 64 << 10, 'LFJ_RPC_ARCHIVE_MANIFEST_SIZE')
+        archived = json.loads(manifest.read_text())
+        require(archived['scope'] == 'AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1'
+                and archived['creation_hash'] == case.creation_hash and archived['target_hash'] == case.quote_hash
+                and archived['successor_hashes'] == list(case.quote_successors), 'LFJ_RPC_ARCHIVE_CASE')
+        captured_proof = archived['proof_rpc']
+        hashes = archived['rpc_sha256']
+        require(type(archived['restart_owner']) is bool and type(captured_proof['enabled']) is bool
+                and type(captured_proof['by_number']) is bool and type(captured_proof['batch_size']) is int
+                and 0 <= captured_proof['batch_size'] <= 256
+                and (captured_proof['enabled'] or not (captured_proof['by_number'] or captured_proof['batch_size']))
+                and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
+                'LFJ_RPC_ARCHIVE_SOURCES')
+        recorded = {source: lfj_rpc_archive(replay_directory, index, expected=hashes[index])
+                    for index, source in enumerate(case.sources)}
+        restart_owner = archived['restart_owner']
+        proof_rpc = 'http://127.0.0.1' if captured_proof['enabled'] else None
+        proof_rpc_block_number = captured_proof['by_number']
+        proof_rpc_storage_batch_size = captured_proof['batch_size']
+        if proof_rpc:
+            proof_records = lfj_rpc_archive(replay_directory, len(case.sources), expected=hashes[-1])
+    else:
+        successor_count = len(case.quote_successors) if parser_only else len(successors)
+        recorded = (prefetch_receipts(replace(case, quote_height=case.quote_height + successor_count))
+                    if case.prefetch_bulk_receipts else {})
     with ExitStack() as stack:
         sources = case.sources[::-1] if case.lfj_quote_inputs else case.sources
-        readers = [proxy(stack, endpoint, lambda: height, recorded.get(endpoint), record_state=bool(case.lfj_quote_inputs))
+        readers = [proxy(stack, endpoint, lambda: height, recorded.get(endpoint), record_state=bool(case.lfj_quote_inputs),
+                         retain_all=parser_only and replay_directory is None, offline=replay_directory is not None)
                    for endpoint in sources]
         parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
         parser_cfg['history']['enabled'] = False
@@ -2030,8 +2213,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             parser_cfg['chains'][0]['sushiswap_v2_journal'] = True
         if sushi_v2_state_proof:
             parser_cfg['chains'][0]['sushiswap_v2_state_proof'] = True
+        proof_options = dict(recorded=proof_records, retain_all=replay_directory is None,
+                             offline=replay_directory is not None) if parser_only else {}
         configure_proof_rpc(stack, parser_cfg['chains'][0], proof_rpc, lambda: height, proof_rpc_block_number,
-                            proof_rpc_storage_batch_size)
+                            proof_rpc_storage_batch_size, **proof_options)
         if polygon_v3:
             parser_cfg['chains'][0]['uniswap_v3_journal'] = True
         if case.lfj_quote_inputs:
@@ -2070,6 +2255,43 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         require(scope['ready'] and set(scope['pool_ids']) == pool_ids
                 and ref['block']['hash'] == case.creation_hash and ref['online_generation'] == generation + 1,
                 'FACTORY_SCOPE_MISSING_COMMITTED_POOL')
+
+        if parser_only:
+            def set_head(target):
+                nonlocal height
+                height = target
+
+            def restart_parser(previous):
+                stop(owner)
+                restarted = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_binary)
+                qualified = wait(restarted, source_status, token, lambda state:
+                                 state.get('catalog', {}).get('ready')
+                                 and state['catalog']['anchor']['Hash'] == case.quote_hash
+                                 and state['catalog']['pool_count'] == case.admitted_pool_count)
+                expanded = ensure_scope(scope_url, token, qualified['catalog']['fence']['Generation'], pool_ids)
+                current = expanded['snapshot_ref']
+                require(expanded['ready'] and set(expanded['pool_ids']) == pool_ids
+                        and current['online_generation'] > previous['online_generation']
+                        and current['journal_seq'] > previous['journal_seq'], 'FACTORY_RESTART_REUSED_FENCE')
+                return restarted, dict(catalog=qualified['catalog'], scope=expanded)
+
+            report = follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head,
+                                      restart_parser if restart_owner else None)
+            stack.close()
+            report.update(mode='parser-only', initial=initial, absent=absent, admission=admitted, scope=scope,
+                          replayed_rpc_evidence=replay_directory is not None)
+            if replay_directory is None:
+                captures = [recorded[source] for source in case.sources]
+                if proof_rpc:
+                    captures.append(proof_records)
+                bundle = dict(scope='AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1', creation_hash=case.creation_hash,
+                              target_hash=case.quote_hash, successor_hashes=case.quote_successors, restart_owner=restart_owner,
+                              rpc_sha256=[lfj_rpc_archive(out, index, responses=rows) for index, rows in enumerate(captures)],
+                              proof_rpc=dict(enabled=bool(proof_rpc), by_number=proof_rpc_block_number,
+                                             batch_size=proof_rpc_storage_batch_size))
+                (out / 'capture.json').write_text(json.dumps(bundle, indent=2) + '\n')
+            (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+            return
 
         router_cfg = config_for('dex-router', out / 'router', token, router_port)
         router_cfg['chains'] = [dict(base, rpc_urls=[], pools=[])]
@@ -2374,9 +2596,12 @@ if __name__ == '__main__':
     args.add_argument('--case', choices=(*CASES, 'bsc', *lfj_cases, *V2_WINDOWS, slipstream_window), default='ethereum')
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
+    args.add_argument('--parser-only', action='store_true',
+                      help='verify the discovered LFJ pool through the normal Go Parser')
     args.add_argument('--restart-owner', action='store_true',
-                      help='verify quote withdrawal, catalog replay and authenticated scope recovery after parser restart')
+                      help='verify catalog replay and authenticated scope recovery after parser restart')
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
+    args.add_argument('--replay-directory', type=Path, help='re-run a parser-only capture from retained RPC responses')
     args.add_argument('--lfj-rpc-replay', type=Path, help='replay fixed-block LFJ state calls captured by the Go acceptance test')
     args.add_argument('--uniswap-v2-state-proof', action='store_true',
                       help='read static and discovered Ethereum Uniswap V2 pools from same-block state proofs')
@@ -2399,6 +2624,11 @@ if __name__ == '__main__':
     args.add_argument('--proof-rpc-storage-batch-size', type=int,
                       help='limit storage keys per request to a dedicated Avalanche LFJ proof RPC (1–256)')
     opts = args.parse_args()
+    if opts.parser_only and (opts.case != 'avalanche-lfj-follow' or not opts.lfj_v21_state_proof or opts.router_bin):
+        args.error('--parser-only requires --case avalanche-lfj-follow and --lfj-v21-state-proof without --router-bin')
+    if opts.replay_directory and (not opts.parser_only or opts.proof_rpc_block_number
+                                  or opts.proof_rpc_storage_batch_size is not None or opts.restart_owner):
+        args.error('--replay-directory requires --parser-only and uses the captured restart and proof settings')
     if opts.uniswap_v2_state_proof and opts.case != 'ethereum':
         args.error('--uniswap-v2-state-proof requires --case ethereum')
     if opts.pancake_v3_state_proof and opts.case not in ('bsc-v3', 'bsc-v3-recovery', 'bsc-v3-follow'):
@@ -2493,5 +2723,6 @@ if __name__ == '__main__':
                 slipstream_state_proof=opts.slipstream_state_proof,
                 sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc,
                 proof_rpc_block_number=opts.proof_rpc_block_number,
-                proof_rpc_storage_batch_size=opts.proof_rpc_storage_batch_size)
+                proof_rpc_storage_batch_size=opts.proof_rpc_storage_batch_size,
+                parser_only=opts.parser_only, replay_directory=opts.replay_directory)
     print(f'Passed public factory process acceptance for {opts.case}')

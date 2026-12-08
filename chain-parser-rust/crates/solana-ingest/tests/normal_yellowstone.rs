@@ -4,6 +4,9 @@
 mod live_validator;
 #[path = "support/normal_bank.rs"]
 mod normal_bank;
+#[path = "support/raydium_fixture.rs"]
+#[allow(dead_code)]
+mod raydium_fixture;
 mod orca_support;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use live_validator::ExpectedRoute;
@@ -1301,6 +1304,125 @@ async fn strict_finalized_rpc_witness_gates_publication_and_cold_recovery() {
     h.send_block(&recovered, 101, true).await;
     wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
     assert!(baseline(&url).await.status().is_success());
+    parser.close().await;
+    http.close().await;
+    witness_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
+    const CANDIDATE: &str = "ETCqv19UewamQUe6BAvLkiYjVXAPU5bC46vfrHZqu3Pk";
+    let vaults = ["EjbYv4tfs5d9TvauB4hATY8tLD2iH7bcrXG3MMkhuaTs", "DQke2AHLmt9eDchGQaAeeLbQRHNx7GN4r5UMjCNfuoHJ"];
+    let mut fixture = raydium_fixture::Fixture::new();
+    fixture.chain.key = "solana:localnet".into();
+    fixture.chain.owner_service = "chain-parser-rust".into();
+    let mut candidate = fixture.accounts[&fixture.pool.id].clone();
+    for (offset, address) in [(72, vaults[0]), (104, vaults[1]),
+        (136, "3RDYwd9LdDxUqyQBWppg8j5kaywGtvUoTwqtY1wJDwBj"), (296, "HGzWBgKhaouoJ28ctpmM36JX9m38q4Ff6xuy4wfjYHnS")]
+    {
+        raydium_fixture::put_key(&mut candidate.data, offset, address);
+    }
+    fixture.accounts.insert(CANDIDATE.into(), candidate.clone());
+    for (address, original) in vaults.into_iter().zip(&fixture.pool.accounts[1..3]) {
+        fixture.accounts.insert(address.into(), fixture.accounts[original].clone());
+    }
+    let timestamp = xone_observability::now_ms() / 1000;
+    raydium_fixture::put_u64(&mut fixture.accounts.get_mut(raydium_fixture::CLOCK).unwrap().data, 32, timestamp);
+    let executable = fixture.accounts.iter().filter(|(_, account)| account.executable)
+        .map(|(id, _)| id.clone()).collect();
+    let accounts = fixture.accounts.into_iter().map(|(id, account)| (id, Account { owner: account.owner, data: account.data })).collect();
+    let mut h = Harness::with_accounts(fixture.chain, accounts, executable).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let witness_url = format!("http://{}", listener.local_addr().unwrap());
+    let genesis = h.catalog.genesis_hash.clone();
+    let handler = axum::Router::new().route("/", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+        let genesis = genesis.clone();
+        let candidate = candidate.clone();
+        async move {
+            let result = match request["method"].as_str().unwrap() {
+                "getAccountInfo" => {
+                    assert_eq!(request["params"][0], CANDIDATE);
+                    assert_eq!(request["params"][1]["minContextSlot"], 100);
+                    json!({"context":{"slot":101},"value":{"owner":candidate.owner,"executable":false,
+                        "lamports":candidate.lamports,"data":[STANDARD.encode(candidate.data),"base64"]}})
+                }
+                "getGenesisHash" => json!(genesis),
+                "getSlot" => json!(102),
+                "getBlock" => {
+                    let slot = request["params"][0].as_u64().unwrap();
+                    json!({"blockhash":blockhash(slot),"previousBlockhash":blockhash(slot-1),"parentSlot":slot-1})
+                }
+                _ => panic!("unexpected witness RPC request {request}"),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+        }
+    }));
+    let witness_server = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+    let stream = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    stream.idle_timeout_ms = 5_000;
+    stream.finalized_witness_rpc_urls = vec![witness_url];
+    stream.catalog_discovery = Some(xone_config::SolanaCatalogDiscovery {
+        template_pool_id: fixture.pool.id,
+        token_pairs: vec![[fixture.pool.token0, fixture.pool.token1]],
+        interval_ms: 1_000,
+        max_dynamic_pools: 1,
+    });
+
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let publish_manifest = |h: &mut Harness, first: &Connection, slot: u64, request: &Value| {
+        raydium_fixture::put_u64(&mut h.accounts.get_mut(raydium_fixture::CLOCK).unwrap().data, 0, slot);
+        let mut manifest = h.manifest(first, slot);
+        manifest.version = 2;
+        manifest.session_id = request["session_id"].as_str().unwrap().into();
+        manifest.catalog_identity = request["catalog_identity"].as_str().unwrap().into();
+        manifest.timestamp_ms = timestamp * 1000;
+        manifest.native_writes = manifest.parent_accounts.iter().cloned().map(|mut account| {
+            account.write_slot = manifest.bank.slot;
+            account.write_bank_id = manifest.bank.bank_id;
+            account.write_version += 1;
+            account
+        }).collect();
+        h.save_manifest(&manifest);
+    };
+    let native = h.directory.0.join("manifests");
+    let request = |session: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(native.join(format!("{session}.request"))).unwrap()).unwrap()
+    };
+    let initial = h.connection().await;
+    publish_manifest(&mut h, &initial, 100, &request(&initial.session));
+    h.send_block(&initial, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let scout_request: Value = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(path) = std::fs::read_dir(&native).unwrap().flatten().map(|entry| entry.path()).find(|p| {
+                p.extension().is_some_and(|extension| extension == "request") && p.file_name().unwrap().to_string_lossy().starts_with("scout-")
+            }) {
+                break serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let before: Value = baseline(&url).await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(before["pools"].as_array().unwrap().len(), 1);
+    publish_manifest(&mut h, &initial, 101, &scout_request);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while baseline(&url).await.status().is_success() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    initial.send.send(Ok(bytes(6, &[]))).await.unwrap();
+    let expanded = h.connection().await;
+    let expanded_request = request(&expanded.session);
+    assert!(expanded_request["scope_accounts"].as_array().unwrap().contains(&json!(CANDIDATE)));
+    publish_manifest(&mut h, &expanded, 102, &expanded_request);
+    h.send_block(&expanded, 102, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(102)).await;
+    let after: Value = baseline(&url).await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(after["pools"].as_array().unwrap().len(), 2);
+    assert!(after["pools"].as_array().unwrap().iter().any(|pool| pool["pool_id"] == CANDIDATE));
     parser.close().await;
     http.close().await;
     witness_server.abort();

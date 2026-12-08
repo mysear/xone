@@ -27,6 +27,7 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/observability"
 	"xone/chain-parser-go/internal/reducer"
 	"xone/chain-parser-go/internal/rpc"
 )
@@ -121,6 +122,11 @@ func TestRuntimeSourcesFastHeadRejectsWrongIdentityAndCancellation(t *testing.T)
 
 func runtimeBridgeFixture(t *testing.T) (*Service, *catalogFixtureState, domain.Snapshot) {
 	t.Helper()
+	return runtimeBridgeFixtureWithSeed(t, true)
+}
+
+func runtimeBridgeFixtureWithSeed(t *testing.T, seeded bool) (*Service, *catalogFixtureState, domain.Snapshot) {
+	t.Helper()
 	f := catalogFixture(t)
 	f.httpProofEnabled.Store(true)
 	endpoint, _ := url.Parse(f.options.Client.URLs[0])
@@ -164,6 +170,10 @@ func runtimeBridgeFixture(t *testing.T) (*Service, *catalogFixtureState, domain.
 	ch.DynamicCatalog = &catalog
 	pin := f.options.Config.Sources[0].PoolCodeSHA256
 	ch.Pools = []config.PoolConfig{{ID: catalogAddr(30), Protocol: "uniswap-v2", Token0: catalogAddr(1), Token1: catalogAddr(2), FeeNumerator: 3, FeeDenominator: 1000, V2: &config.V2PoolConfig{ExpectedFactory: catalogAddr(10), ExpectedCodeSHA256: pin}}}
+	if !seeded {
+		ch.Pools = nil
+		cfg.Config.History.Enabled = false
+	}
 	cfg.Config.Chains = []config.Chain{ch}
 	store, err := reducer.Open(filepath.Join(t.TempDir(), "state"), ch.Owner, 1, 128)
 	if err != nil {
@@ -174,8 +184,10 @@ func runtimeBridgeFixture(t *testing.T) (*Service, *catalogFixtureState, domain.
 	adapterHash, _ := domain.Hash([]string{static.AdapterVersion})
 	scopeHash, _ := domain.ScopeHash([]domain.Pool{static})
 	snap := domain.Snapshot{Reference: domain.SnapshotRef{Block: domain.BlockRef{ChainKey: ch.Key, Number: 10, Hash: runtimeHash("c"), ParentHash: runtimeHash("d"), TimestampMS: uint64(time.Now().UnixMilli())}, WriterEpoch: 1, CanonicalEpoch: 1, OnlineGeneration: 1, JournalSeq: 1, SchemaVersion: domain.SchemaVersion, AdapterSetHash: adapterHash, ScopeHash: scopeHash, OwnerService: ch.Owner, OwnerAssignmentVersion: 1}, Pools: []domain.Pool{static}, HistoryGaps: []domain.Gap{}}
-	if err = store.InstallBaseline(snap); err != nil {
-		t.Fatal(err)
+	if seeded {
+		if err = store.InstallBaseline(snap); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s := &Service{cfg: cfg, stores: map[string]*reducer.Store{ch.Key: store}, adapters: map[string]*evm.Adapter{ch.Key: {Client: client, Chain: ch}}, rawSources: map[string]*rawRecorder{ch.Key: newRawRecorder(ch.Key, f.options.Archive)}}
 	if err = s.initRuntimeSources(); err != nil {
@@ -565,7 +577,12 @@ type runtimeTestTransport func(*http.Request) (*http.Response, error)
 func (f runtimeTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func runtimeQueueFixture(t *testing.T) (*Service, config.Chain, domain.Snapshot) {
 	t.Helper()
-	s, _, snap := runtimeBridgeFixture(t)
+	return runtimeQueueFixtureWithSeed(t, true)
+}
+
+func runtimeQueueFixtureWithSeed(t *testing.T, seeded bool) (*Service, config.Chain, domain.Snapshot) {
+	t.Helper()
+	s, _, snap := runtimeBridgeFixtureWithSeed(t, seeded)
 	ch := s.cfg.Config.Chains[0]
 	ch.ProviderProbe.IntervalMS = 30000
 	ch.ProviderProbe.MaxBackoffMS = 60000
@@ -645,10 +662,49 @@ func runtimeQueueFixture(t *testing.T) (*Service, config.Chain, domain.Snapshot)
 		return upstream.RoundTrip(r)
 	})
 	s.startRuntimeSources(context.Background())
-	if err := s.tickRuntimeSources(context.Background(), ch); err != nil {
-		t.Fatal(err)
+	if seeded {
+		if err := s.tickRuntimeSources(context.Background(), ch); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return s, ch, snap
+}
+
+func TestRuntimeSourcesColdStartPublishesOnlyAProvenDiscoveredPool(t *testing.T) {
+	s, chain, _ := runtimeQueueFixtureWithSeed(t, false)
+	s.log = observability.New(io.Discard, chain.Owner, "online", "test", s.cfg.PublicHash, s.cfg.Config.Logging)
+	t.Cleanup(s.log.Close)
+	ctx := context.Background()
+	s.cfg.Config.Startup.MaxTail = 1
+	if err := s.reanchor(ctx, chain, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ready := s.stores[chain.Key].Current(); ready {
+		t.Fatal("published an empty startup scope")
+	}
+	s.cfg.Config.Startup.MaxTail = 2
+	head, err := s.adapters[chain.Key].Header(ctx, "0xc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := s.prepareColdRuntimeScope(ctx, chain, head)
+	if err != nil || seed == nil {
+		t.Fatalf("find retained creation at H-1: %v", err)
+	}
+	if s.catalogRuntime[chain.Key].CatalogSnapshot(ingest.CatalogOnline).Ready {
+		t.Fatal("provisional catalog became externally ready")
+	}
+	if err = s.reanchorScopeAt(ctx, chain, false, nil, &head); err != nil {
+		t.Fatal(err)
+	}
+	current, ready := s.stores[chain.Key].Current()
+	if !ready || current.Reference.Block != head || len(current.Pools) != 1 || current.Pools[0].PoolID != catalogAddr(20) {
+		t.Fatalf("discovered pool was not published through the owner baseline: %+v", current)
+	}
+	discovered := s.catalogRuntime[chain.Key].CatalogSnapshot(ingest.CatalogOnline)
+	if !discovered.Ready || len(discovered.Entries) != 1 || discovered.Entries[0].Admission.Candidate.Height != head.Number-1 {
+		t.Fatalf("creation proof did not survive publication: %+v", discovered)
+	}
 }
 func runtimeCompleteRange(t *testing.T, s *Service, ch config.Chain, snap domain.Snapshot, commit bool) domain.Snapshot {
 	t.Helper()
