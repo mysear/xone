@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
 use xone_solana_ingest::{
-    bank_manifest::{AdmittedCatalog, BankManifest},
+    bank_manifest::{read_bounded, AdmittedCatalog, BankManifest},
     raydium::RpcAccount,
     raydium_clmm::decode_raydium_clmm,
     rpc::{Rpc, TOKEN_PROGRAM},
@@ -517,8 +517,27 @@ fn native_manifest_identity(filename: &str) -> (&str, u64, u64) {
 }
 
 struct DurableReplayRefs {
-    banks: BTreeMap<(u64, String), Value>,
+    banks: BTreeMap<(u64, String), DurableReplayBank>,
     sealed_heads: BTreeMap<(String, u64), (u64, String)>,
+}
+
+struct DurableReplayBank {
+    reference: Value,
+    archive: Option<PathBuf>,
+}
+
+fn read_replay_segment(path: &Path) -> Option<Value> {
+    let bytes = match fs::read(path.join("OWNER_SEGMENT.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return None,
+        Err(error) => panic!("owner replay archive: {error}"),
+    };
+    let mut sealed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sealed["version"], 1);
+    let checksum = sealed["checksum"].as_str().unwrap().to_owned();
+    sealed["checksum"] = json!("");
+    assert_eq!(xone_domain::hash(&sealed).unwrap(), checksum);
+    Some(sealed)
 }
 
 fn durable_replay_refs(output: &Path, first: u64, last: u64) -> DurableReplayRefs {
@@ -533,45 +552,48 @@ fn durable_replay_refs(output: &Path, first: u64, last: u64) -> DurableReplayRef
     // active refs first: rotation can release them only after sealing the archive.
     let ledger: Value =
         serde_json::from_slice(&owner.get(b"scope/ledger-v1").unwrap().unwrap()).unwrap();
-    let mut banks = BTreeMap::<(u64, String), Value>::new();
+    let mut banks = BTreeMap::<(u64, String), DurableReplayBank>::new();
     let mut sealed_heads = BTreeMap::new();
-    let mut include = |reference: &Value| {
+    let mut include = |reference: &Value, archive: Option<&Path>| {
         let name = reference["filename"].as_str().unwrap();
         let (_, slot, _) = native_manifest_identity(name);
         if (first..=last).contains(&slot) {
             let hash = reference["blockhash"].as_str().unwrap();
-            if let Some(previous) = banks.insert((slot, hash.into()), reference.clone()) {
-                assert_eq!(previous["filename"], reference["filename"]);
-                assert_eq!(previous["sha256"], reference["sha256"]);
+            let bank = banks.entry((slot, hash.into())).or_insert_with(|| DurableReplayBank {
+                reference: reference.clone(),
+                archive: archive.map(Path::to_path_buf),
+            });
+            assert_eq!(bank.reference["filename"], reference["filename"]);
+            assert_eq!(bank.reference["sha256"], reference["sha256"]);
+            if let Some(path) = archive {
+                assert!(bank.archive.as_deref().is_none_or(|existing| existing == path));
+                bank.archive = Some(path.to_path_buf());
             }
         }
     };
     for reference in ledger["manifests"].as_object().unwrap().values() {
-        include(reference);
+        include(reference, None);
     }
     let archives = state.join("yellowstone/solana-localnet.archives");
     match fs::read_dir(archives) {
         Ok(segments) => {
             for segment in segments {
-                match fs::read(segment.unwrap().path().join("OWNER_SEGMENT.json")) {
-                    Ok(bytes) => {
-                        let sealed: Value = serde_json::from_slice(&bytes).unwrap();
-                        let commit = &sealed["commit"];
-                        let session = commit["session_id"].as_str().unwrap();
-                        let slot = commit["bank"]["slot"].as_u64().unwrap();
-                        let bank_id = commit["bank"]["bank_id"].as_u64().unwrap();
-                        let hash = commit["blockhash"].as_str().unwrap();
-                        if let Some((previous_id, previous_hash)) =
-                            sealed_heads.insert((session.to_owned(), slot), (bank_id, hash.to_owned()))
-                        {
-                            assert_eq!((previous_id, previous_hash.as_str()), (bank_id, hash));
-                        }
-                        for reference in sealed["native_refs"].as_array().unwrap() {
-                            include(reference);
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::NotFound => {},
-                    Err(error) => panic!("owner replay archive: {error}"),
+                let path = segment.unwrap().path();
+                let Some(sealed) = read_replay_segment(&path) else {
+                    continue;
+                };
+                let commit = &sealed["commit"];
+                let session = commit["session_id"].as_str().unwrap();
+                let slot = commit["bank"]["slot"].as_u64().unwrap();
+                let bank_id = commit["bank"]["bank_id"].as_u64().unwrap();
+                let hash = commit["blockhash"].as_str().unwrap();
+                if let Some((previous_id, previous_hash)) =
+                    sealed_heads.insert((session.to_owned(), slot), (bank_id, hash.to_owned()))
+                {
+                    assert_eq!((previous_id, previous_hash.as_str()), (bank_id, hash));
+                }
+                for reference in sealed["native_refs"].as_array().unwrap() {
+                    include(reference, Some(&path));
                 }
             }
         }
@@ -579,6 +601,51 @@ fn durable_replay_refs(output: &Path, first: u64, last: u64) -> DurableReplayRef
         Err(error) => panic!("owner replay archive directory: {error}"),
     }
     DurableReplayRefs { banks, sealed_heads }
+}
+
+fn read_owner_replay_manifest(output: &Path, bank: &DurableReplayBank, max_bytes: usize) -> BankManifest {
+    let filename = bank.reference["filename"].as_str().unwrap();
+    let active = output.join("state/yellowstone/solana-localnet");
+    let read = |directory: &Path| match read_bounded(&directory.join(filename), max_bytes) {
+        Ok(manifest) => Some(manifest),
+        Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => None,
+        Err(error) => panic!("failed to read owner replay manifest {filename}: {error}"),
+    };
+    let read_sealed = |path: &Path| {
+        read(&path.join("NATIVE_MANIFESTS")).unwrap_or_else(|| {
+            panic!("owner replay manifest {filename} is missing from {}", path.display())
+        })
+    };
+    if let Some(archive) = &bank.archive {
+        return read_sealed(archive);
+    }
+
+    // Sealing copies the captured proof before removing it, then moves the
+    // completed segment into the archive. Look in that same order.
+    for directory in ["CAPTURED_MANIFESTS", "NATIVE_MANIFESTS"] {
+        if let Some(manifest) = read(&active.join(directory)) {
+            return manifest;
+        }
+    }
+    match fs::read_dir(active.with_extension("archives")) {
+        Ok(segments) => {
+            for segment in segments {
+                let path = segment.unwrap().path();
+                if let Some(sealed) = read_replay_segment(&path) {
+                    if let Some(reference) = sealed["native_refs"].as_array().unwrap().iter().find(|reference| {
+                        reference["filename"] == filename
+                    }) {
+                        assert_eq!(reference["sha256"], bank.reference["sha256"]);
+                        assert_eq!(reference["blockhash"], bank.reference["blockhash"]);
+                        return read_sealed(&path);
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => panic!("owner replay archive directory: {error}"),
+    }
+    panic!("owner replay manifest {filename} is missing from both capture and archive");
 }
 
 pub(super) fn raydium_without_creator_fees() -> Fixture {
@@ -782,6 +849,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         .unwrap(),
     );
     cfg.config.logging.level = "info".into();
+    write_json(&output.join("parser-config.json"), &json!(&cfg.config));
     let mut parser = Parser::new(cfg.clone()).unwrap();
     parser.logger = xone_observability::Logger::with_writer(
         &cfg,
@@ -1077,9 +1145,13 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     );
     // A finalized publication can cover preceding intermediate Banks without
     // publishing a separate ready snapshot for each of them.
-    let journal = tokio::time::timeout(Duration::from_secs(90), async {
-        let mut sequence = snapshot["reference"]["journal_seq"].as_u64().unwrap();
-        let mut journal = Vec::new();
+    // Allow a full debug-build replay across WAL rotation, while still failing
+    // promptly when the owner journal stops advancing.
+    let mut sequence = snapshot["reference"]["journal_seq"].as_u64().unwrap();
+    let mut published_slot = snapshot["reference"]["block"]["number_or_slot"].as_u64().unwrap();
+    let mut journal = Vec::new();
+    let covered = tokio::time::timeout(Duration::from_secs(150), async {
+        let mut last_progress = tokio::time::Instant::now();
         loop {
             let page: Vec<Value> = reqwest::get(format!(
                 "{url}/internal/chains/{}/journal?after={sequence}",
@@ -1092,26 +1164,37 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             .json()
             .await
             .unwrap();
-            let covered = page.iter().any(|row| {
-                row["kind"] == "ONLINE_BASELINE_COMMIT"
-                    && row["reference"]["block"]["number_or_slot"].as_u64().unwrap() >= after
-            });
             for row in page {
                 let next = row["reference"]["journal_seq"].as_u64().unwrap();
                 assert!(next > sequence, "owner journal cursor did not advance");
                 sequence = next;
+                if row["kind"] == "ONLINE_BASELINE_COMMIT" {
+                    let slot = row["reference"]["block"]["number_or_slot"].as_u64().unwrap();
+                    if slot > published_slot {
+                        published_slot = slot;
+                        last_progress = tokio::time::Instant::now();
+                    }
+                }
                 journal.push(row);
             }
-            if covered {
-                break journal;
+            if published_slot >= after {
+                return true;
+            }
+            if last_progress.elapsed() >= Duration::from_secs(45) {
+                return false;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("owner failed to publish through retained slot {after}"));
+    .unwrap_or(false);
     write_json(&output.join("replay-journal.json"), &json!(journal));
+    assert!(covered,
+        "owner published through slot {published_slot} at sequence {sequence}, needed retained slot {after}: {:?}",
+        parser.stream_status(&chain.key),
+    );
     let owner_refs = durable_replay_refs(&output, from, after);
+    let max_manifest_bytes = cfg.config.yellowstone[&chain.key].max_manifest_bytes;
     let recovered_parent = if from == write_slot + 1 {
         &snapshot["reference"]["block"]
     } else {
@@ -1149,11 +1232,12 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         if let Some(reference) = reference {
             assert_eq!(reference["block"]["hash"], blockhash);
         }
-        let owner_ref = owner_refs.banks.get(&(slot, blockhash.into()))
+        let owner_bank = owner_refs.banks.get(&(slot, blockhash.into()))
             .unwrap_or_else(|| panic!("owner did not durably reference replayed slot {slot}"));
+        let owner_ref = &owner_bank.reference;
         let filename = owner_ref["filename"].as_str().unwrap();
         let (session, bound_slot, bank_id) = native_manifest_identity(filename);
-        let proof: BankManifest = serde_json::from_slice(&fs::read(manifests.join(filename)).unwrap()).unwrap();
+        let proof = read_owner_replay_manifest(&output, owner_bank, max_manifest_bytes);
         assert_eq!(proof.session_id, session);
         assert_eq!((proof.bank.slot, proof.bank.bank_id), (bound_slot, bank_id));
         assert_eq!(proof.bank.blockhash, blockhash);

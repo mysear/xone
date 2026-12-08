@@ -237,6 +237,18 @@ Agave 原生回调只检查 Observer 是否安装，会话准入在冻结入口�
 
 最终两项真实本地联验均通过。双协议逐槽核对 39–71 共 33 个 Bank，验证断流期间槽 70 的实际账户写入，并在同账本重启后发布槽 139。三协议逐槽核对 53–100 共 48 个 Bank，验证槽 99 的实际账户写入及重启后槽 238 的快照。Router 对首次发布、回放、撤权和恢复各执行 12 项检查。验证器与 Yellowstone 插件在同一进程，本地 finalized RPC 核对签名、核心回执和账户证据。严格主网窗口仍为 12/16，Base Slipstream 固定证明、Solana 三组同节点主网证据和现场发布验收继续按原退出条件推进。 [双协议通过报告](integration/artifacts/local/parser-round17.rXaWpuNL/final-native_validator_stream_publishes_consecutive_frozen_banks-result.json) · [三协议通过报告](integration/artifacts/local/parser-round17.rXaWpuNL/final-native_validator_publishes_three_protocol_quotes-result.json)
 
+### 解析阶段集中验收第十八轮（2026-12-08）
+
+真实验证器的回放探针按 Owner 持久引用，从活动捕获目录、轮转中目录或封存段读取 Bank 清单，并核对封存索引校验和与清单摘要。测试保留实际 Parser 配置，供封存复验。
+
+隔离复制第十七轮三协议 Owner 封存段。示例配置指向不存在的在线导出与目录路径，审计器只读重放 212 条 Yellowstone 帧及 100 个 V5 Bank。槽 53–100 的 48 个 Bank 逐槽与线上留档的区块哈希、父哈希及清单摘要一致。槽 99→100 的相邻 Bank 校验通过。保留原封存摘要和文件长度，只改副本中槽 99 清单的 lamports，审计器以 `WAL_NATIVE_MANIFEST_DIGEST` 拒绝。把另一份副本中的槽 99 清单移至封存目录之外后，指定封存段以 `WAL_NATIVE_MANIFEST_INVENTORY` 被拒绝。 [离线核验汇总](integration/artifacts/local/parser-round18.vJegtdxb/detached-audit-summary.json) · [双 Bank 复验](integration/artifacts/local/parser-round18.vJegtdxb/sealed-pair.json) · [篡改检查](integration/artifacts/local/parser-round18.vJegtdxb/tampered-manifest-result.json) · [缺件检查](integration/artifacts/local/parser-round18.vJegtdxb/missing-sealed-manifest-result.json)
+
+首次三协议对槽 55–117 共 63 个 Bank 续订，在槽 100 封存，90 秒等待结束时 Owner 已继续提交到槽 111，已持久捕获槽 112。探针轮询采用 150 秒总上限和 45 秒公开提交停滞上限，保留实际日志与目标槽位。主网吞吐和 SLO 继续单独验收。 [首轮复跑日志](integration/artifacts/local/parser-round18.vJegtdxb/three.log)
+
+最终两项真实用例均通过，同一测试程序及验证器、插件与 Router 摘要在运行前后一致。双协议逐槽核对 46–78 的 33 个 Bank 和槽 77 的实际写入，重启后发布槽 153。三协议从槽 55 恢复至 115，在前一会话封存槽 100 后继续逐槽核对至 115，验证槽 114 的实际写入与重启后槽 296 的快照。Router 四个阶段各通过 12 项报价检查。新封存段单独离线复验 210 条帧和 100 个 V5 Bank，并核对本次联验槽 55–100 的 46 个 Bank。 [双协议联验](integration/artifacts/local/parser-round18.vJegtdxb/final/two.log) · [三协议联验](integration/artifacts/local/parser-round18.vJegtdxb/final/three.log) · [固定输入](integration/artifacts/local/parser-round18.vJegtdxb/final/inputs-before.sha256) · [本轮封存复验](integration/artifacts/local/parser-round18.vJegtdxb/detached-current/summary.json)
+
+Base 本轮排查了 90 份相关压缩归档和 160 份旧运行文件。首锚 `48157126` 已有区块头、整块回执与工厂代码，仍缺绑定原状态根的 MessagePasser 账户证明。末态 `48157130` 缺原池及依赖合约的账户和储存证明，旧窗后继区块头与回执包也需补齐。严格主网窗口仍为 12/16，Solana 三组同节点主网及现场发布验收按原退出条件推进。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
