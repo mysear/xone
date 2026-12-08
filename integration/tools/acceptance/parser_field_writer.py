@@ -16,12 +16,12 @@ CHECKPOINT_FIELDS = {'version', 'scope', 'reference', 'holder_sha256', 'topic_id
                      'begin_offset', 'next_offset', 'unit_kind', 'unit_sha256', 'observation_unix_ms'}
 
 
-def read_checkpoint(approval, role, approval_path):
+def read_checkpoint(approval, role, approval_path, *, require_tip=False):
     entry = approval['instances'][role]
     require(fields(entry, INSTANCE_FIELDS) and digest(entry['holder_sha256'])
             and isinstance(entry['path'], str) and bool(entry['path']), 'FIELD_WRITER_CHECKPOINT_INPUT')
     row = pinned_json(approval_path.parent / entry['path'], entry['sha256'], MAX_POLICY_BYTES)
-    minimum_version = 2 if role in ('recovered', 'continued') else 1
+    minimum_version = 2 if require_tip or role in ('recovered', 'continued') else 1
     require(fields(row, CHECKPOINT_FIELDS) and uint(row['version'], minimum_version, 2) and row['scope'] == SCOPE
             and row['holder_sha256'] == entry['holder_sha256'] and row['topic_id'] == approval['topic_id']
             and row['topic_sha256'] == approval['topic_sha256'] and uint(row['partition'], 0, 0)

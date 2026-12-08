@@ -126,8 +126,11 @@ def verify_release(args):
     ebs_volume_fault = getattr(args, 'ebs_volume_fault', None)
     zone_fault = getattr(args, 'zone_fault', None)
     router_consumption = getattr(args, 'router_consumption', None)
+    capacity = getattr(args, 'capacity', None)
     require(sum(value is not None for value in (process_fault, ec2_node_fault, ebs_volume_fault, zone_fault)) <= 1,
             'FIELD_EC2_NODE_CONFLICTING_ACK')
+    require(capacity is None or (args.mode == 'takeover' and zone_fault is not None and router_consumption is not None),
+            'FIELD_CAPACITY_REQUIRES_ZONE_AND_ROUTER')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
     receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
                 for path, sha256 in args.runtime_receipt}
@@ -238,15 +241,22 @@ def verify_release(args):
         report['fault_execution_verified'] = True
         report['reason'] = 'FAULT_DOMAIN_CAMPAIGN_AND_CAPACITY_REQUIRED'
     if takeover and router_consumption is not None:
-        from parser_field_router import verify_router_consumption
+        from parser_field_router import replay_router_consumption
 
         require(journal_units is not None, 'FIELD_ROUTER_REQUIRES_COMMITTED_JOURNAL')
         plan, pin = router_consumption
         parser_instances = [(instance_key(receipt), socket_key(receipt)) for receipt in receipts.values()]
-        result['router_consumption'] = verify_router_consumption(
+        result['router_consumption'], router_samples, router_receipts = replay_router_consumption(
             plan, pin, capture, result, journal_units, sides, candidate, parser_instances)
         report['router_consumption_verified'] = True
         report['router_native_topic_identity_verified'] = result['router_consumption']['router_native_topic_identity_verified']
+    if capacity is not None:
+        from parser_field_capacity import verify_field_capacity
+
+        plan, pin = capacity
+        result['capacity'] = verify_field_capacity(
+            plan, pin, parser_release=result, candidate=candidate, capture=capture, sides=sides, runtime_receipts=receipts,
+            router_runtime_receipts=router_receipts, router_samples=router_samples, journal_units=journal_units)
     return result
 
 
@@ -272,6 +282,8 @@ def main():
                           help='bind a surviving Router view and cursor to the committed takeover interval')
     takeover.add_argument('--placement', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind Parser deployment and mounted volume placement to this takeover')
+    takeover.add_argument('--capacity', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='reverify live Kafka work and Parser/Router resource headroom during zonal isolation')
     for name in ROLES:
         takeover.add_argument(f'--{name}-policy', required=True, type=Path)
     for command in (sample, takeover):
@@ -286,11 +298,12 @@ def main():
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
         prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
-                    'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_FIS_', 'FIELD_ROUTER_')
+                    'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_FIS_', 'FIELD_ROUTER_',
+                    'FIELD_CAPACITY_', 'FIELD_CGROUP_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
-    return 0
+    return int('capacity' in report and report['capacity']['verdict'] != 'PASS')
 
 
 if __name__ == '__main__':

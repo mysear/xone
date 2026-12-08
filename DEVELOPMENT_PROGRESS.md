@@ -584,6 +584,16 @@ Anza 的主网版本下限已升至 Agave v4.4.1。本轮移植同进程冻结 B
 
 验收工具覆盖获批工作负载 VPC 中经过子网边界的流量。实际 AWS 演练原件、幸存服务容量、八链同窗、Solana 主网同节点取证和 Base 固定窗口的两组证明仍待收齐。主网严格组合为 13/16，继续推进解析阶段。 [封版待办](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
 
+### 解析阶段集中验收第五十六轮（2026-12-09）
+
+解析现场容量复验将可用区隔离期间两次独立 Kafka `read_committed` 尾部点验、对应 Parser 状态、Router 原生 Topic UUID 及实际游标，与同一候选的 Linux cgroup v2 采样对齐。用前后原生提交区间测量规范单元及速率下界，核对备用 Parser 与幸存 Router 的进程身份、CPU、内存和节流，避免把回放积压误算为新增写入。按用例批准采样间隔、持续时间、最低提交速率和资源上界。 [容量采集与复验](integration/README.md#核验可用区隔离期间的提交与资源余量)
+
+解析定向回归 320 项通过、8 项按条件跳过。新增用例覆盖历史或错序尾部、隔离窗口越界、Router 游标及就绪状态不符、吞吐不足、共享 cgroup、祖先配额与内存事件、计数器回退及采样不足。共享契约和服务边界检查通过。 [集中回归](integration/artifacts/local/parser-round56/python-parser.log) · [契约检查](integration/artifacts/local/parser-round56/contracts.log)
+
+在本机 Linux VM 上给受控监听进程设置 0.75 CPU 与 96 MiB 限额。宿主机原始采集发现 `cpu.stat` 的 `core_sched.force_idle_usec` 计数器格式问题，修正后使用同一原始采集复验通过，使用了 3 个样本。此联验覆盖真实 Linux 文件和采集路径。 [原始采集](integration/artifacts/local/parser-round56/cgroup-vm.axL2EE/capture.json) · [离线复验](integration/artifacts/local/parser-round56/cgroup-vm.axL2EE/synthetic-verification.json)
+
+该复验覆盖工作负载 VPC 隔离期间的实测提交和进程预算。实际现场采集、幸存依赖和整机容量、同一候选八链同窗、Solana 主网同节点证据和 Base 固定窗口的两组证明均待收齐。首批主网解析组合仍为 13/16。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

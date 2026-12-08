@@ -143,8 +143,9 @@ def verify_zone_fault(approval_path, approval_sha256, capture, report, manifest_
                                   region=region, vpc_id=approval['vpc_id'], zone_ids=zone_ids, instances=instances,
                                   parser_ips=placement['pod_ips'], experiment_arn=approval['experiment_arn'],
                                   action_name=approval['action_name'])
+    observer_clock_uncertainty_ns = approval['observer_clock_uncertainty_ms'] * NS_PER_MS
     qualified, unavailable = verify_timeline(capture, report, sides, times, fis_time, native,
-                                             approval['observer_clock_uncertainty_ms'] * NS_PER_MS)
+                                             observer_clock_uncertainty_ns)
     sample = capture['new']['samples'][qualified]
     survivor_ip = placement['pod_ips']['new']
     require(survivor_ip in native['addresses']['held']['new']
@@ -160,7 +161,8 @@ def verify_zone_fault(approval_path, approval_sha256, capture, report, manifest_
                 native_event_id=sha256(experiment.encode('utf-8')).hexdigest(), experiment_arn=experiment,
                 action_name=native['action_name'], region=region, vpc_id=approval['vpc_id'], zone_ids=zone_ids,
                 target_subnets=native['target_subnets'], survivor_subnets=native['survivor_subnets'],
-                observation_unix_ns=times, receipt_sha256=hashes, fis_receipt_sha256=fis_hashes,
+                observation_unix_ns=times, observer_clock_uncertainty_ns=observer_clock_uncertainty_ns,
+                receipt_sha256=hashes, fis_receipt_sha256=fis_hashes,
                 action_unix_ns=[native['action_start_unix_ns'], native['action_end_unix_ns']],
                 action_precision_ns=[native['action_start_precision_ns'], native['action_end_precision_ns']],
                 old_unavailable_requests=unavailable, returned_runtime_receipt_sha256=returned)

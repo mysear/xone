@@ -320,6 +320,13 @@ class ParserFieldReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^FIELD_EC2_NODE_CONFLICTING_ACK$'):
             verify_release(args)
 
+    def test_capacity_requires_zonal_and_router_evidence_before_opening_any_files(self):
+        pins = (self.directory / 'unread-capacity-approval.json', 'b' * 64)
+        for supplied in ({}, {'zone_fault': pins}, {'router_consumption': pins}):
+            args = SimpleNamespace(mode='takeover', capacity=pins, **supplied)
+            with self.subTest(supplied=supplied), self.assertRaisesRegex(ValueError, '^FIELD_CAPACITY_REQUIRES_ZONE_AND_ROUTER$'):
+                verify_release(args)
+
     def test_rejects_ebs_and_other_fault_evidence_for_the_same_ack(self):
         pins = (self.directory / 'unread-approval.json', 'e' * 64)
         for other in ('ec2_node_fault', 'process_fault', 'zone_fault'):

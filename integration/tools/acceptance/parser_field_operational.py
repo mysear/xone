@@ -62,6 +62,8 @@ def validate_approval(approval, targets, manifest_sha256, targets_sha256):
         pins = BASE_PINS | CONTINUATION_PINS | {case['mode']}
         if case['mode'] != 'process_fault':
             pins |= {'placement'}
+        if case['mode'] == 'zone_fault' and isinstance(case['pins'], dict) and 'capacity' in case['pins']:
+            pins |= {'capacity'}
         require(fields(case['pins'], pins) and all(digest(pin) for pin in case['pins'].values()),
                 'FIELD_OPERATIONAL_CASE_PINS')
         require(case['event_id'] not in events and case['pins']['capture'] not in captures,
@@ -174,6 +176,13 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
         require(digest(event_id), 'FIELD_OPERATIONAL_ZONE_EVENT_UNVERIFIED')
         native_events.add(event_id)
         result['native_event_id'] = event_id
+    if 'capacity' in case['pins']:
+        capacity = release.get('capacity')
+        require(isinstance(capacity, dict) and capacity.get('approval_sha256') == case['pins']['capacity']
+                and capacity.get('verdict') in ('PASS', 'INCONCLUSIVE', 'FAIL'), 'FIELD_OPERATIONAL_CAPACITY_UNVERIFIED')
+        result['isolated_workload_capacity'] = capacity
+        if capacity['verdict'] == 'FAIL' or (capacity['verdict'] == 'INCONCLUSIVE' and result['verdict'] == 'PASS'):
+            result.update(verdict=capacity['verdict'], reason='FIELD_OPERATIONAL_CAPACITY')
     return result, event['nonce'], native_events
 
 

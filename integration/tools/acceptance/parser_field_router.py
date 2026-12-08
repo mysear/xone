@@ -109,7 +109,7 @@ def bind_router_runtime(root, approvals, samples, candidate, manifest_sha256, cl
     runtime = receipts[pins['before'][1]]
     require(all(instance_key(runtime) != process and socket_key(runtime) != socket for process, socket in parser_instances),
             'FIELD_ROUTER_RUNTIME_REUSED')
-    return periods[0]
+    return periods[0], tuple(receipts[pins[name][1]] for name in ('before', 'after'))
 
 
 def match_anchors(samples, policy, capture, report, checkpoints, sides):
@@ -181,6 +181,12 @@ def verify_coverage(samples, matched, units, policy, sides):
 
 def verify_router_consumption(approval_path, approval_sha256, capture, parser_release, units, sides, candidate,
                               parser_instances):
+    return replay_router_consumption(approval_path, approval_sha256, capture, parser_release, units, sides, candidate,
+                                     parser_instances)[0]
+
+
+def replay_router_consumption(approval_path, approval_sha256, capture, parser_release, units, sides, candidate,
+                              parser_instances):
     report = parser_release['observation']
     journal = parser_release['writer_journal_interval']
     checkpoints = parser_release['writer_checkpoints']
@@ -206,15 +212,16 @@ def verify_router_consumption(approval_path, approval_sha256, capture, parser_re
     observed = pinned_json(source_path, source_sha256, MAX_CAPTURE_BYTES)
     old = checkpoints['checkpoints']['old']
     samples = read_router_samples(observed, policy, policy_sha256, sides, old['topic_sha256'], old['topic_id'])
-    period = bind_router_runtime(root, approval['runtime'], samples, candidate, approval['manifest_sha256'],
-                                 policy['clock_uncertainty_ms'], parser_instances)
+    period, receipts = bind_router_runtime(root, approval['runtime'], samples, candidate, approval['manifest_sha256'],
+                                           policy['clock_uncertainty_ms'], parser_instances)
     matched, recovery = match_anchors(samples, policy, capture, report, checkpoints, sides)
     outcomes = verify_coverage(samples, matched, units, policy, sides)
-    native = all(row['topic_id'] == old['topic_id'] for row in samples[matched['old']:matched['continued'] + 1]
-                 if row['ready'])
-    return dict(version=1, scope=SCOPE, approval_sha256=approval_sha256, router_consumption_verified=True,
-                router_native_topic_identity_verified=native,
-                capture_sha256=source_sha256, policy_sha256=policy_sha256, evidence_interval_sha256=journal['evidence_sha256'],
-                runtime=period, matching_sample_indices=matched, recovery_upper_ms=recovery, observed_samples=outcomes,
-                checkpoints={phase: {key: checkpoints['checkpoints'][phase][key] for key in ('reference', 'next_offset')}
-                             for phase in ANCHORS})
+    corridor = samples[matched['old']:matched['continued'] + 1]
+    native = all(row['topic_id'] == old['topic_id'] for row in corridor if row['ready'])
+    result = dict(version=1, scope=SCOPE, approval_sha256=approval_sha256, router_consumption_verified=True,
+                  router_native_topic_identity_verified=native,
+                  capture_sha256=source_sha256, policy_sha256=policy_sha256, evidence_interval_sha256=journal['evidence_sha256'],
+                  runtime=period, matching_sample_indices=matched, recovery_upper_ms=recovery, observed_samples=outcomes,
+                  checkpoints={phase: {key: checkpoints['checkpoints'][phase][key] for key in ('reference', 'next_offset')}
+                               for phase in ANCHORS})
+    return result, corridor, receipts

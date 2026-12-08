@@ -346,6 +346,8 @@ python3.11 -B integration/tools/acceptance/parser_field_slo.py \
 
 `pins` 固定 `policy`、`capture`、`approval`、`writer_checkpoints`、`writer_journal_interval`、`router_consumption` 和同名 `mode` 证据的 SHA-256。EC2、EBS 和可用区用例另固定 `placement` 摘要。本机输入以相同用例名为键，提供上述原始文件的路径，另外填 `old_policy`、`new_policy` 和 `runtime_receipts`，后者为 `[路径, SHA256]` 数组。相对路径从输入文件所在目录解析。采集现场使用同一候选的取证入口，离线复验从原始记录核对进程、故障动作、旧主拒绝、Kafka 写入推进和 Router 实际读取的原生 topic UUID。缺少获批用例的输入、恢复观测不足或超过获批上界时，验收返回非零。结果中的 `operational_takeover_slo` 覆盖获批用例实际采到的区间。完整运行 SLO 另需覆盖设计规定的故障类型及幸存服务容量。
 
+可用区用例还可批准 `capacity` 的独立摘要，并在本机输入中提供同名批准文件路径。结果逐案报告 `isolated_workload_capacity`。批准后，该项的失败或证据不足也使本用例无法通过。
+
 ### 现场进程发布来源复验
 
 在 Linux 上从同一份已批准的 release 候选清单分别采集 `go-parser`、`rust-parser` 和 `dex-router` 的运行证据。对演练涉及的各实例重复采集。使用进程实际绑定的地址和端口。通配监听按内核记录使用 `0.0.0.0` 或 `::`。采集账号需要在目标 PID 可见的 `/proc` 中读取该进程的可执行文件和文件描述符。容器内运行时使用目标 PID 命名空间中可见的 PID。
@@ -505,6 +507,23 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 `experiment` 和 `resolved_targets` 各用 `{path, sha256}` 固定原始 API 响应。封装的 `scope` 分别为 `AWS_FIS_GET_EXPERIMENT` 和 `AWS_FIS_LIST_EXPERIMENT_RESOLVED_TARGETS`，后者加 `requested_experiment_id`，填写读取实际目标时发出的实验 ID。`phases` 的 `before`、`isolated`、`held`、`resumed` 各固定 `subnets`、`network_interfaces` 和 `network_acls`，对应 `AWS_EC2_DESCRIBE_SUBNETS`、`AWS_EC2_DESCRIBE_NETWORK_INTERFACES`、`AWS_EC2_DESCRIBE_NETWORK_ACLS`。每份封装带 `version: 1`、`scope`、`event_id`、`nonce`、整数 UTC 纳秒区间 `observation_unix_ns` 和原始 `response`。子网封装另含原始 `request`，只按批准的 VPC ID 过滤，确保清单覆盖整个获批 VPC。独立观察方确认账户、区域、采集覆盖范围及原始响应完整性。故障 ACK 绑定 `phases.isolated.network_acls` 原件的摘要。 [FIS 实际目标](https://docs.aws.amazon.com/fis/latest/APIReference/API_ListExperimentResolvedTargets.html) · [EC2 网络 ACL](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeNetworkAcls.html)
 
 复验核对目标区全部获批工作负载子网、隔离期间的实际 ACL 关联和有效规则、未受影响的新主网络路径，以及恢复后的原 ACL 和旧主已认证的拒绝响应。旧主须有隔离期间的不可达观测，新主须在该期间合格并在旧主返回后继续提交。成功时报告 `zone_fault_execution_verified`。此证据覆盖经过子网边界的网络流量。可用区供电、同子网流量、托管依赖和幸存服务容量各有独立的验收范围。 [VPC 网络 ACL 的适用范围](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-network-acls.html)
+
+#### 核验可用区隔离期间的提交与资源余量
+
+在新主就绪后、隔离仍持续时取得两份独立的 Kafka `read_committed` 当前尾部点验。按[持续提交采集](#复验旧主恢复后的持续提交)的命令，分别以新主合格状态的精确引用和 `--require-tail-tip` 取得 `opening`、`closing`。两份点验均须使用同一候选、同一 PostgreSQL holder、相同原生 Kafka topic UUID，且匹配到隔离时的 Parser 和 Router 原始响应。复验从前后两个实际尾部之间的原生 Kafka 区间统计新提交的规范状态单元，用保守时间上界计算提交速率下界。已有积压的回放和同一引用的重复发布不能计作新规范进度。
+
+在备用 Parser 和幸存 Router 所在 Linux 主机上并行采集各自的 cgroup v2。使用宿主机初始 cgroup 命名空间和实际 PID、监听地址及端口。每个进程使用只有该进程的叶子 cgroup，采样时段包住两次尾部与服务观察的整个可能区间。示例中的参数按已批准的负载时长及采样间距填写。 [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_cgroup_capacity.py capture \
+  --manifest /path/to/manifest.json --manifest-sha256 "$approved_manifest_sha256" \
+  --role "$candidate_role" --pid "$host_pid" --address "$bind_ip" --port "$bind_port" \
+  --sample-count "$sample_count" --interval-ms "$interval_ms" > /path/to/cgroup-capture.json
+```
+
+传入 `parser_field_release.py takeover --capacity APPROVAL SHA256`，同时提供可用区、写者、原生 journal 和 Router 的现场复验证据。批准文件使用 `version: 1`、`scope: FIELD_PARSER_ISOLATED_WORKLOAD_CAPACITY`，固定 `manifest_sha256`、`capture_sha256`、`release_approval_sha256`、`zone_approval_sha256`、`router_approval_sha256`、`writer_journal_approval_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms` 和 `max_parser_tip_distance_ms`。`tips` 的 `opening`、`closing` 各固定 `{path, sha256}`。`workload` 固定 `min_isolated_duration_ms`、`max_router_sample_gap_ms`、`min_canonical_commits` 和 `min_canonical_commits_per_minute`。
+
+`resources` 的 `parser`、`router` 各填原始 cgroup 采集的 `capture: {path, sha256}` 和 `policy`。逐角色政策字段为 `min_samples`、`max_sample_gap_ms`、`max_cpu_usage_bps`、`max_cpu_throttle_bps`、`max_memory_usage_bps` 和 `clock_uncertainty_ms`。所有路径相对批准文件解析。复验核对同一 Linux 进程及 cgroup 祖先配额，使用各主机的单调时钟计算计数器速率，以保守 UTC 窗口关联工作量与资源样本。结果覆盖实测提交速率下的进程 CPU、内存和节流余量。宿主机、Kafka、PostgreSQL、源 RPC、对象归档和线上整体容量仍需独立测量。 [Linux cgroup 配额和事件](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 
 #### 核验 Router 接管前后实际消费的引用
 
