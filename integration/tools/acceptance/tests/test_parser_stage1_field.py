@@ -13,6 +13,7 @@ from parser_field_operational import (
     DEPENDENCY_RECOVERY_SCOPES, FAULT_MODES, SCOPE as OPERATIONAL_SCOPE, TERMINAL_FAULT_MODES,
 )
 from parser_field_slo import SCOPE as SLO_SCOPE, launch_targets
+from parser_field_zone import OUTAGE_SCOPE
 from parser_stage1_field import (
     ARCHIVE_ISOLATION_SCOPE, ARCHIVE_PLACEMENT_SCOPE, DEPENDENCY_CHECKS, DEPENDENCY_DESIGN_SCOPES,
     TERMINAL_FAILURE_SCOPE, verified_router_handoff, verify_stage1_field,
@@ -23,6 +24,7 @@ from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN, SCOPE as 
 
 MANIFEST = '7' * 64
 TOPIC = '9' * 32
+ZONE_LOSS_DESIGN = 'availability_zone_loss_beyond_the_observed_approved_vpc_network_isolation'
 CASE_CHAINS = {
     'process_fault': 'solana:mainnet-beta', 'ec2_node_fault': 'evm:1',
     'ebs_volume_fault': 'evm:8453', 'zone_fault': 'evm:10',
@@ -41,6 +43,20 @@ def router_handoff(chain):
                     'unit_kind': 'BLOCK_COMMIT',
                 } for name, sequence, writer, offset in (('old', 100, 3, 401), ('new', 102, 4, 414),
                                                           ('continued', 106, 4, 452))})
+
+
+def replica_placement(row):
+    handoff = row['router_handoff']
+    return dict(
+        version=1, scope=REPLICA_SCOPE, verdict='PASS', manifest_sha256=MANIFEST, chain_key=row['chain_key'],
+        event_id=row['event_id'], parser_capture_sha256=row['capture_sha256'], approval_sha256='1' * 64,
+        parser_placement_approval_sha256='9' * 64,
+        router_approvals={'first': handoff['approval_sha256'], 'second': '8' * 64},
+        inventory_sha256=dict(before='2' * 64, after='3' * 64, infrastructure='4' * 64),
+        router_domains={'first': dict(host_id='router-host-1', region='us-east-1', zone_id='use1-az2'),
+                        'second': dict(host_id='router-host-2', region='us-east-1', zone_id='use1-az3')},
+        **{key: handoff[key] for key in ('kafka_topic_id', 'kafka_topic_sha256', 'evidence_interval_sha256')},
+    )
 
 
 class ParserStage1FieldTests(unittest.TestCase):
@@ -100,6 +116,30 @@ class ParserStage1FieldTests(unittest.TestCase):
                 row[key].update(chain_key=chain, event_id=row['event_id'], native_event_id=row['native_event_id'])
             row['isolated_workload_capacity']['workload']['router_topic_id'] = handoff['kafka_topic_id']
         return row
+
+    def observed_zone_case(self, chain='evm:10', index=111):
+        row = self.field_case('zone_fault', chain, index)
+        start, end = row['isolated_workload_capacity']['workload']['isolation_interval_unix_ns']
+        row['native_fault_scope'] = OUTAGE_SCOPE
+        row['replica_placement'] = replica_placement(row)
+        row['observed_zone_outage'] = dict(
+            version=1, scope=OUTAGE_SCOPE, zone_fault_execution_verified=True, manifest_sha256=MANIFEST,
+            approval_sha256=row['fault_approval_sha256'], capture_sha256=row['capture_sha256'],
+            event_id=row['event_id'], chain_key=row['chain_key'], native_event_id=row['native_event_id'],
+            evidence_interval_sha256=row['router_handoff']['evidence_interval_sha256'],
+            region='us-east-1', zone_ids={'old': 'use1-az1', 'new': 'use1-az2'},
+            provider_receipt_sha256={'health': 'b' * 64, 'affected': 'c' * 64}, old_unavailable_requests=1,
+            observation_unix_ns={'before': [start - 300, start - 200], 'isolated': [start - 1, start],
+                                 'held': [end, end + 1], 'resumed': [end + 200, end + 300]},
+            observer_clock_uncertainty_ns=0,
+        )
+        return row
+
+    def assert_unproven_zone_loss(self):
+        result = self.verify()
+        self.assertEqual(result['observed_zone_outages'], [])
+        self.assertIn(ZONE_LOSS_DESIGN, result['unproven_design_scopes'])
+        self.assertIn(ZONE_LOSS_DESIGN, result['missing_design_scope_inputs'])
 
     def add_dependency_recovery_cases(self):
         """Supply model verifier reports, with a different approved event per case."""
@@ -253,14 +293,7 @@ class ParserStage1FieldTests(unittest.TestCase):
             handoff = router_handoff(chain)
             row = dict(template, chain_key=chain, capture_sha256=f'{index:064x}', event_id=f'placement-{index}',
                        router_handoff=handoff)
-            row['replica_placement'] = dict(
-                version=1, scope=REPLICA_SCOPE, verdict='PASS', manifest_sha256=MANIFEST, chain_key=chain,
-                event_id=row['event_id'], parser_capture_sha256=row['capture_sha256'], approval_sha256='1' * 64,
-                parser_placement_approval_sha256='9' * 64,
-                router_approvals={'first': handoff['approval_sha256'], 'second': '8' * 64},
-                inventory_sha256=dict(before='2' * 64, after='3' * 64, infrastructure='4' * 64),
-                **{key: handoff[key] for key in ('kafka_topic_id', 'kafka_topic_sha256', 'evidence_interval_sha256')},
-            )
+            row['replica_placement'] = replica_placement(row)
             cases[f'replica-{index}'] = row
         result = self.verify()
         self.assertEqual(result['replica_placement_verdict'], 'PASS')
@@ -360,6 +393,71 @@ class ParserStage1FieldTests(unittest.TestCase):
         zone['isolated_dependency_observation'] = valid
         zone['isolated_workload_capacity']['workload']['router_topic_id'] = 'b' * 32
         self.assertNotIn('zone_fault', self.verify()['router_handoffs'])
+
+    def test_observed_zone_outage_closes_only_its_design_scope(self):
+        self.assert_unproven_zone_loss()
+        baseline = set(self.verify()['unproven_design_scopes'])
+        row = self.observed_zone_case()
+        self.operational['cases']['observed-zone'] = row
+        result = self.verify()
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertEqual(result['observed_zone_outages'], ['observed-zone'])
+        self.assertIn('observed-zone', result['qualifying_zone_cases'])
+        self.assertEqual(set(result['unproven_design_scopes']), baseline - {ZONE_LOSS_DESIGN})
+        self.assertNotIn(ZONE_LOSS_DESIGN, result['missing_design_scope_inputs'])
+
+        row['native_fault_scope'] = FAULT_MODES['zone_fault'][0]
+        self.assert_unproven_zone_loss()
+
+    def test_one_outage_can_cover_distinct_chains_once_each(self):
+        rows = self.operational['cases']
+        rows['outage-base'] = self.observed_zone_case('evm:8453', 111)
+        rows['outage-optimism'] = self.observed_zone_case('evm:10', 112)
+        incident = rows['outage-base']['native_event_id']
+        for report in (rows['outage-optimism'], rows['outage-optimism']['observed_zone_outage'],
+                       rows['outage-optimism']['isolated_workload_capacity'],
+                       rows['outage-optimism']['isolated_dependency_observation']):
+            report['native_event_id'] = incident
+        result = self.verify()
+        self.assertEqual(result['observed_zone_outages'], ['outage-base', 'outage-optimism'])
+        self.assertEqual(result['verdict'], 'PASS')
+
+    def test_observed_zone_outage_requires_the_native_receipt_and_exact_context(self):
+        cases = self.operational['cases']
+        for key, invalid in (('manifest_sha256', '8' * 64), ('approval_sha256', '8' * 64),
+                             ('capture_sha256', 'a' * 64), ('event_id', 'another-event'),
+                             ('chain_key', 'evm:8453'), ('native_event_id', 'b' * 64),
+                             ('evidence_interval_sha256', 'd' * 64), ('old_unavailable_requests', 0),
+                             ('provider_receipt_sha256', {'health': 'b' * 64}),
+                             ('provider_receipt_sha256', dict.fromkeys(('health', 'affected'), 'b' * 64)),
+                             ('observer_clock_uncertainty_ns', 1)):
+            with self.subTest(key=key, invalid=invalid):
+                row = self.observed_zone_case()
+                row['observed_zone_outage'][key] = invalid
+                cases['observed-zone'] = row
+                self.assert_unproven_zone_loss()
+        del cases['observed-zone']['observed_zone_outage']
+        self.assert_unproven_zone_loss()
+
+    def test_observed_zone_outage_requires_bound_surviving_router_and_workload(self):
+        cases = self.operational['cases']
+        for label, path, invalid in (
+            ('router-in-affected-zone', ('replica_placement', 'router_domains', 'first', 'zone_id'), 'use1-az1'),
+            ('router-in-other-region', ('replica_placement', 'router_domains', 'first', 'region'), 'us-west-2'),
+            ('router-approval-from-other-case', ('replica_placement', 'router_approvals', 'first'), 'd' * 64),
+            ('router-observing-another-topic', ('replica_placement', 'kafka_topic_id'), 'f' * 32),
+            ('router-placement-missing', ('replica_placement',), None),
+            ('wrong-outage-workload', ('isolated_workload_capacity', 'native_event_id'), 'a' * 64),
+            ('dependency-probe-missing', ('isolated_dependency_observation',), None),
+        ):
+            with self.subTest(label=label):
+                row = self.observed_zone_case()
+                target = row
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = invalid
+                cases['observed-zone'] = row
+                self.assert_unproven_zone_loss()
 
     def test_archive_restore_clears_only_observed_isolation_gap(self):
         zone = self.operational['cases']['zone_fault']

@@ -31,7 +31,7 @@ class TestFieldKafkaRecovery(unittest.TestCase):
                            unit_kind='BLOCK_COMMIT', unit_sha256=f'{index + 1:064x}') for index in range(4)]
         self.zone = dict(scope=ZONE_SCOPE, zone_fault_execution_verified=True, approval_sha256='a' * 64,
                          native_event_id='9' * 64,
-                         experiment_arn=f'arn:aws:fis:us-east-1:{self.account}:experiment/EXP01',
+                         account_id=self.account,
                          action_unix_ns=[self.at(2), self.at(6)], action_precision_ns=[1, 1],
                          observer_clock_uncertainty_ns=0, observation_unix_ns={
                              'isolated': [self.at(2), self.at(2, 900)], 'held': [self.at(5), self.at(5, 500)]},

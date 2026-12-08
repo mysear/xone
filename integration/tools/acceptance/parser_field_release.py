@@ -337,7 +337,7 @@ def main():
     execution.add_argument('--ebs-volume-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
                            help='bind approved EBS volume detach/attach and independent provider observations')
     execution.add_argument('--zone-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
-                           help='bind approved zonal network isolation and independent provider observations')
+                           help='bind observed zonal network isolation or an independently witnessed provider outage')
     execution.add_argument('--process-exit', nargs=2, metavar=('APPROVAL', 'SHA256'),
                            help='reverify a witnessed Parser process exit and fenced replacement')
     execution.add_argument('--local-disk-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
@@ -376,7 +376,7 @@ def main():
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
         prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
-                    'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_FIS_', 'FIELD_ROUTER_',
+                    'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_AZ_OUTAGE_', 'FIELD_FIS_', 'FIELD_ROUTER_',
                     'FIELD_CAPACITY_', 'FIELD_CGROUP_', 'FIELD_DEPENDENCIES_', 'FIELD_DEPENDENCY_', 'FIELD_ARCHIVE_',
                     'FIELD_KAFKA_', 'FIELD_POSTGRES_', 'FIELD_TERMINAL_', 'STAGE1_REPLICA_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)

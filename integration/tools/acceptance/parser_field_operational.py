@@ -11,6 +11,7 @@ from parser_field_release import verify_release
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
 from parser_field_slo import launch_targets
 from parser_field_takeover import elapsed, read_policies
+from parser_field_zone import OUTAGE_SCOPE
 
 
 SCOPE = 'FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN'
@@ -46,6 +47,10 @@ MAX_INPUTS_BYTES = 512 << 10
 
 def identifier(value):
     return matches(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', value)
+
+
+def native_fault_scope(mode, scope):
+    return scope == ALL_FAULT_MODES[mode][0] or (mode == 'zone_fault' and scope == OUTAGE_SCOPE)
 
 
 def validate_approval(approval, targets, manifest_sha256, targets_sha256):
@@ -174,9 +179,9 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
         return result, event['nonce'], set()
     release = verify_release(SimpleNamespace(**vars(args), **supplemental))
     mode = case['mode']
-    expected_scope, verified = ALL_FAULT_MODES[mode]
+    _, verified = ALL_FAULT_MODES[mode]
     fault = release.get(mode)
-    require(isinstance(fault, dict) and fault.get('scope') == expected_scope
+    require(isinstance(fault, dict) and native_fault_scope(mode, fault.get('scope'))
             and fault.get('approval_sha256') == case['pins'][mode], 'FIELD_OPERATIONAL_NATIVE_FAULT_UNVERIFIED')
     if mode in TERMINAL_FAULT_MODES:
         require(fault.get('verdict') in ('PASS', 'INCONCLUSIVE', 'FAIL')
@@ -198,7 +203,7 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
         result.update(verdict='INCONCLUSIVE', reason='FIELD_OPERATIONAL_ROUTER_TOPIC_ID_UNPROVEN')
     elif recovery > case['max_router_recovery_ms']:
         result.update(verdict='INCONCLUSIVE', reason='FIELD_OPERATIONAL_ROUTER_BOUND')
-    result.update(native_fault_scope=expected_scope, fault_approval_sha256=fault['approval_sha256'],
+    result.update(native_fault_scope=fault['scope'], fault_approval_sha256=fault['approval_sha256'],
                   writer_post_return_units=interval['post_return_units'], router_recovery_upper_ms=recovery,
                   router_native_topic_identity_verified=router['router_native_topic_identity_verified'],
                   router_handoff={key: router[key] for key in ('approval_sha256', 'capture_sha256',
@@ -209,8 +214,12 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
     if mode == 'zone_fault':
         event_id = fault.get('native_event_id')
         require(digest(event_id), 'FIELD_OPERATIONAL_ZONE_EVENT_UNVERIFIED')
-        native_events.add(event_id)
         result['native_event_id'] = event_id
+        if fault['scope'] == OUTAGE_SCOPE:
+            native_events.add((event_id, case['chain_key']))
+            result['observed_zone_outage'] = fault
+        else:
+            native_events.add(event_id)
     if 'capacity' in case['pins']:
         capacity = release.get('capacity')
         require(isinstance(capacity, dict) and capacity.get('approval_sha256') == case['pins']['capacity']

@@ -766,6 +766,14 @@ Router 为实际通过 HTTPS 读取的检查点 manifest 和 payload 记录版�
 
 Python 定向回归 133 项通过，1 项按默认条件跳过。Router 定向回归 13 项及本地真实 Kafka 上的旧检查点追尾回归通过，Router 二进制构建成功。隔离 Linux 上的被动 PIDFD 采集证实被观察进程自然退出。生成类型、共享契约和服务边界检查通过。现场 S3 请求、生产旧主退出、物理磁盘 I/O、可用区故障与八链同窗 SLO 原件仍待核验，主网严格覆盖维持 13/16。 [字段回归](integration/artifacts/local/parser-round76/field-tests.log) · [真实 Kafka 追尾](integration/artifacts/local/parser-round76/router-native-archive.log) · [Linux 退出观测](integration/artifacts/local/parser-round76/native-pidfd.log)
 
+### 解析阶段集中验收第七十七轮（2026-12-09）
+
+封版入口接入已观测的 AWS 可用区事故。复验绑定账号专属原件、受损旧实例、实际 AZ 和原始时钟窗口，核对隔离期间 Router 位于幸存区、Kafka 推进、PostgreSQL 租约以及依赖和资源余量，并核对旧节点恢复后的拒权。同一事故可复用到不同链的独立原始采样，同链同事故只计一次。FIS 子网隔离保持原有复验路径。199 项 Python 定向回归通过，1 项按默认条件跳过。生成类型、共享契约和三服务边界检查通过。真实 AWS 现场事故验收仍需获批原件。 [事故证据入口](integration/README.md#已观测可用区事故) · [集中回归](integration/artifacts/local/parser-round77/field-tests.log)
+
+Base 的三个新增归档来源在固定两高度共返回六次证明窗口超限。两块状态根已核对。本次读取到的官方快照清单未提供最早可证明高度，已知较早清单返回 404。旧窗口的正常 owner 重启仍需覆盖原高度的 EIP-1186 原件。 [Base 预检原件](integration/artifacts/local/parser-round77/base/summary.json)
+
+Solana 已核对留存的同节点原件及严格入口。主网三组合可共用一组覆盖三池的连续双 Bank，并另留一组范围交接。两组都须附同候选正常 owner 的 Kafka 原件、独立 finalized 见证及独立批准的池清单。本机留存的同节点联验使用本地链。主网覆盖仍为 13/16。 [Solana 采集合同](chain-parser-rust/docs/normal-yellowstone-recovery.md) · [本地同节点原件](integration/artifacts/local/parser-round65/local-agave-kafka-clock-fixed/capture-report.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

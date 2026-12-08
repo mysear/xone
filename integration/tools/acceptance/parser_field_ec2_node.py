@@ -63,7 +63,8 @@ def bind_old_return(capture, sides, placement, old_periods, runtime_receipts, re
             label + '_RETURN_RUNTIME')
     first_boot = runtime_receipts[initial['before_sha256']]['process']['boot_id']
     returned_boot = runtime_receipts[returned['before_sha256']]['process']['boot_id']
-    require((first_boot == returned_boot) == same_boot, label + '_RETURN_BOOT')
+    if same_boot is not None:
+        require((first_boot == returned_boot) == same_boot, label + '_RETURN_BOOT')
     return returned['before_sha256']
 
 

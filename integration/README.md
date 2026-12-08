@@ -613,6 +613,14 @@ Router 的私有 checkpoint mTLS 监听器提供 `GET /internal/chains/{chain}/a
 
 为带有可用区和 Router 消费证据的 `parser_field_release.py takeover` 加 `--archive-recovery APPROVAL SHA256`。独立批准使用 `version: 1`、`scope: FIELD_ROUTER_ARCHIVE_RECOVERY`，固定 `manifest_sha256`、`parser_capture_sha256`、`parser_release_approval_sha256`、`writer_checkpoint_approval_sha256`、`writer_journal_approval_sha256`、`zone_approval_sha256`、`native_event_id`、`event_id`、`nonce` 和 `recovery_clock_uncertainty_ms`。批准的 `policy` 与 `capture` 各填原始文件 `path` 和 `sha256`，`checkpoint` 内填写原始 `manifest: {path, sha256}` 与 `payload_sha256`，`runtime` 使用 `before`、`after`、`instance` 的现有 Router 运行绑定。现场汇总用例可用同名 `archive_recovery` 批准摘要与文件路径。
 
+#### 已观测可用区事故
+
+使用现有 `--zone-fault APPROVAL SHA256` 和 `zone_fault` 现场用例。事故批准使用 `version: 1`、`scope: FIELD_AWS_OBSERVED_AZ_OUTAGE`，固定候选、原始采样、放置、写者区间、用例事件、nonce、链、集群、账号、VPC 和独立时钟误差。使用 `event_arn` 关联 AWS Health 账号专属 EC2 事故；`health` 固定已经结束的原始事件，`affected` 固定事故期间 AWS 标记旧实例受损的原始响应。 [AWS Health 事件](https://docs.aws.amazon.com/health/latest/APIReference/API_Event.html) · [受影响资源](https://docs.aws.amazon.com/health/latest/APIReference/API_AffectedEntity.html)
+
+`phases` 使用 `before`、`impaired`、`held`、`resumed`。每期分别固定原始 `subnets`、`instances` 和 `status`。文件封套含 `version`、`scope`、`event_id`、`nonce`、`observation_unix_ns` 与 AWS 原始 `response`。子网封套另保留整 VPC 查询的 `request`。事故中的 `status` 包含旧实例的系统级不可达及幸存实例正常。采样期间的确认回执固定 `impaired.status`，恢复后核对旧节点的拒权响应，可绑定事故后重新启动的旧节点进程。 [EC2 系统状态](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstanceStatus.html)
+
+严格汇总还需同事件容量、依赖和副本放置证据。核对旧主不可达、实际 Kafka 提交推进、PostgreSQL 租约、幸存 Router 消费与资源余量，验证正在服务的 Router 位于事故区外。同一事故可绑定不同链各自的原始采样与提交。同一链的同一事故只计一次。FIS 子网隔离继续使用原批准格式。
+
 复验要求保守时间窗口落在已核实的隔离及 Router 运行期间，原始目录清单与回执一致，且起点和终点对应同一物理 Topic 上已复验的原生提交。通过范围为所测隔离中实际发生的一次归档恢复。归档物理放置和源节点独立性各有单独的证据项。
 
 #### 核验 Router 接管前后实际消费的引用

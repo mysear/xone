@@ -13,6 +13,7 @@ from parser_fis_zone_evidence import PHASES, verify_zone_evidence
 
 
 SCOPE = 'FIELD_AWS_FIS_AZ_NETWORK_ISOLATION'
+OUTAGE_SCOPE = 'FIELD_AWS_OBSERVED_AZ_OUTAGE'
 LABEL = 'FIELD_FIS_AZ'
 NETWORK_SCOPES = {
     'subnets': 'AWS_EC2_DESCRIBE_SUBNETS',
@@ -26,17 +27,17 @@ FIS_SCOPES = {
 ZONE_APPROVAL_FIELDS = (APPROVAL_FIELDS - {'audit'}) | {'vpc_id', 'experiment_arn', 'action_name', *FIS_SCOPES}
 
 
-def read_request_bound(root, pin, approval, scope, request_field, expected_request, failure):
+def read_request_bound(root, pin, approval, scope, request_field, expected_request, failure, *, label=LABEL):
     require(fields(pin, {'path', 'sha256'}) and isinstance(pin['path'], str) and bool(pin['path'])
-            and digest(pin['sha256']), LABEL + '_INPUT')
+            and digest(pin['sha256']), label + '_INPUT')
     raw = pinned_json(root / pin['path'], pin['sha256'], MAX_DESCRIBE_BYTES)
     require(fields(raw, RAW_FIELDS | {'observation_unix_ns', request_field})
             and uint(raw['version'], 1, 1) and raw['scope'] == scope
-            and raw['event_id'] == approval['event_id'] and raw['nonce'] == approval['nonce'], LABEL + '_INPUT_IDENTITY')
+            and raw['event_id'] == approval['event_id'] and raw['nonce'] == approval['nonce'], label + '_INPUT_IDENTITY')
     require(raw[request_field] == expected_request, failure)
     window = raw['observation_unix_ns']
     require(isinstance(window, list) and len(window) == 2 and uint(window[0], 1)
-            and uint(window[1], window[0]), LABEL + '_CLOCK')
+            and uint(window[1], window[0]), label + '_CLOCK')
     return raw['response'], window
 
 
@@ -60,13 +61,13 @@ def read_group(root, inputs, approval, scopes):
     return raw, [min(row[0] for row in times.values()), max(row[1] for row in times.values())], hashes
 
 
-def verify_timeline(capture, report, sides, times, fis_time, native, uncertainty):
+def verify_timeline(capture, report, sides, times, provider_time, native, uncertainty, *, label=LABEL):
     event = capture['event']
     ack = event['acknowledged_ms']
     first = next(((index, row) for index, row in enumerate(report['observations']['new']['samples'])
                   if row['result'] == 'QUALIFIED'), None)
     require(uint(ack) and first is not None and first[0] > 0 and first[1]['started_ms'] >= ack,
-            LABEL + '_NEW_OWNER_UNWITNESSED')
+            label + '_NEW_OWNER_UNWITNESSED')
     index, qualified = first
     qualified_end = qualified['started_ms'] + qualified['sample_elapsed_ms']
     lower, upper = sampler_origin(capture, sides)
@@ -83,8 +84,8 @@ def verify_timeline(capture, report, sides, times, fis_time, native, uncertainty
             and held[1] + uncertainty <= end - uncertainty
             and end_latest + uncertainty <= resumed[0] - uncertainty
             and resumed[1] + uncertainty <= lower + report['old_return']['started_ms'] * NS_PER_MS,
-            LABEL + '_TAKEOVER_CLOCK')
-    require(fis_time[0] - uncertainty >= end_latest + uncertainty, LABEL + '_FIS_OBSERVATION_CLOCK')
+            label + '_TAKEOVER_CLOCK')
+    require(provider_time[0] - uncertainty >= end_latest + uncertainty, label + '_PROVIDER_OBSERVATION_CLOCK')
 
     outage_start, outage_end = isolated[1] + uncertainty, held[0] - uncertainty
     unavailable = 0
@@ -95,10 +96,10 @@ def verify_timeline(capture, report, sides, times, fis_time, native, uncertainty
                                     and upper + (wire['finished_ms'] + 1) * NS_PER_MS <= outage_end):
                 continue
             require(wire['status'] is None and TLS_PEER_FIELDS.isdisjoint(wire),
-                    LABEL + '_OLD_RESPONDED_WHILE_ISOLATED')
+                    label + '_OLD_RESPONDED_WHILE_ISOLATED')
             if wire['failure'] == 'IO':
                 unavailable += 1
-    require(unavailable > 0, LABEL + '_OLD_ISOLATION_UNWITNESSED')
+    require(unavailable > 0, label + '_OLD_ISOLATION_UNWITNESSED')
     return index, unavailable
 
 
@@ -113,6 +114,12 @@ def verify_zone_fault(approval_path, approval_sha256, capture, report, manifest_
             and uint(writer_journal.get('post_return_units'), 1), LABEL + '_REQUIRES_PLACEMENT_AND_JOURNAL')
     approval_path = Path(approval_path)
     approval = pinned_json(approval_path, approval_sha256, MAX_POLICY_BYTES)
+    if isinstance(approval, dict) and approval.get('scope') == OUTAGE_SCOPE:
+        from parser_field_zone_outage import verify_observed_zone_outage
+
+        return verify_observed_zone_outage(
+            approval_path.parent, approval, approval_sha256, capture, report, manifest_sha256, capture_sha256,
+            sides, placement, writer_journal, old_periods, runtime_receipts)
     event = capture['event']
     require(fields(approval, ZONE_APPROVAL_FIELDS) and uint(approval['version'], 1, 1) and approval['scope'] == SCOPE
             and approval['manifest_sha256'] == manifest_sha256 and approval['capture_sha256'] == capture_sha256
@@ -159,7 +166,8 @@ def verify_zone_fault(approval_path, approval_sha256, capture, report, manifest_
     experiment = native['experiment_arn']
     return dict(version=1, scope=SCOPE, approval_sha256=approval_sha256, zone_fault_execution_verified=True,
                 native_event_id=sha256(experiment.encode('utf-8')).hexdigest(), experiment_arn=experiment,
-                action_name=native['action_name'], region=region, vpc_id=approval['vpc_id'], zone_ids=zone_ids,
+                action_name=native['action_name'], region=region, account_id=approval['account_id'],
+                vpc_id=approval['vpc_id'], zone_ids=zone_ids,
                 target_subnets=native['target_subnets'], survivor_subnets=native['survivor_subnets'],
                 observation_unix_ns=times, observer_clock_uncertainty_ns=observer_clock_uncertainty_ns,
                 receipt_sha256=hashes, fis_receipt_sha256=fis_hashes,

@@ -231,7 +231,6 @@ def verify_field_kafka(approval_path, approval_sha256, parser_release, journal_u
     isolation = isolation_window(zone)
     path = Path(approval_path)
     policy = pinned_json(path, approval_sha256, MAX_POLICY_BYTES)
-    experiment = zone['experiment_arn'].split(':', 5)
     require(fields(policy, POLICY_FIELDS) and uint(policy['version'], 1, 1) and policy['scope'] == SCOPE
             and all(policy[key] == parser_release[key] for key in ('manifest_sha256', 'capture_sha256'))
             and policy['event_id'] == parser_release['observation']['event_id']
@@ -240,7 +239,7 @@ def verify_field_kafka(approval_path, approval_sha256, parser_release, journal_u
             and policy['journal_approval_sha256'] == journal['approval_sha256']
             and matches(r'[0-9a-f]{32}', capture_nonce) and policy['nonce'] == capture_nonce
             and matches(r'[0-9]{12}', policy['account_id'])
-            and len(experiment) == 6 and policy['account_id'] == experiment[4]
+            and policy['account_id'] == zone.get('account_id')
             and cluster_uuid(policy['kafka_cluster_id'])
             and uint(policy['observer_clock_uncertainty_ms'], 0, 60_000)
             and uint(policy['max_observation_ms'], 1, 60_000) and uint(policy['max_phase_gap_ms'], 1, 3_600_000)

@@ -1,4 +1,4 @@
-"""Reverify observed Parser and Router capacity during a proven network isolation."""
+"""Reverify observed Parser and Router capacity during a proven zonal disruption."""
 
 from pathlib import Path
 

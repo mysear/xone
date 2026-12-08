@@ -7,9 +7,10 @@ from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_fault import NS_PER_MS
 from parser_field_operational import (
     ALL_FAULT_MODES, DEPENDENCY_RECOVERY_SCOPES, FAULT_FAMILIES, FAULT_MODES,
-    SCOPE as OPERATIONAL_SCOPE, TERMINAL_FAULT_MODES, identifier,
+    SCOPE as OPERATIONAL_SCOPE, TERMINAL_FAULT_MODES, identifier, native_fault_scope,
 )
 from parser_field_slo import SCOPE as SLO_SCOPE, WINDOW_FIELDS, launch_targets
+from parser_field_zone import OUTAGE_SCOPE
 from parser_s3_archive_evidence import PROVIDER_SCOPE, REGION, REQUEST_ID, STORAGE_CLASSES
 from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN_SCOPE, SCOPE as REPLICA_PLACEMENT_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN_SCOPE, SCOPE as SOURCE_SCOPE
@@ -27,6 +28,7 @@ DEPENDENCY_CHECKS = {
 ARCHIVE_ISOLATION_SCOPE = 'checkpoint_archive_recovery_during_observed_isolation'
 ARCHIVE_PLACEMENT_SCOPE = 'checkpoint_archive_independent_failure_domain_placement'
 TERMINAL_FAILURE_SCOPE = 'process_exit_and_local_disk_failure_beyond_observed_suspend_and_volume_detach'
+ZONE_OUTAGE_SCOPE = 'availability_zone_loss_beyond_the_observed_approved_vpc_network_isolation'
 DEPENDENCY_DESIGN_SCOPES = {
     'kafka_recovery': 'kafka_broker_and_kraft_controller_failure_domains_and_failover',
     'postgres_recovery': 'postgres_primary_failover_and_backup_recovery',
@@ -56,7 +58,7 @@ DESIGN_SCOPE_INPUTS = {
         'Observed process exit and storage I/O failure with an independently placed replacement, old writer '
         'fencing, and exact Parser and Router recovery.'
     ),
-    'availability_zone_loss_beyond_the_observed_approved_vpc_network_isolation': (
+    ZONE_OUTAGE_SCOPE: (
         'Independent evidence of the affected zone and dependencies, unavailable targets and continued '
         'serving and committed progression from a surviving zone.'
     ),
@@ -180,7 +182,7 @@ def native_case(row, targets, window):
     timing = row.get('observation_window')
     return (row.get('verdict') == 'PASS' and isinstance(row.get('chain_key'), str) and row['chain_key'] in targets
             and identifier(row.get('event_id')) and digest(row.get('capture_sha256'))
-            and row.get('native_fault_scope') == ALL_FAULT_MODES[row['mode']][0]
+            and native_fault_scope(row['mode'], row.get('native_fault_scope'))
             and digest(row.get('fault_approval_sha256'))
             and fields(counts, {'old', 'new'}) and all(uint(count, 0, 0) for count in counts.values())
             and uint(row.get('writer_post_return_units'), 1) and row.get('router_native_topic_identity_verified') is True
@@ -295,6 +297,33 @@ def approved_replica_placement(row, manifest):
             and routers['first'] != routers['second'])
 
 
+def approved_zone_outage(row, manifest):
+    outage = row.get('observed_zone_outage')
+    handoff = row['router_handoff']
+    if (row['native_fault_scope'] != OUTAGE_SCOPE or not isinstance(outage, dict) or outage.get('scope') != OUTAGE_SCOPE
+            or not uint(outage.get('version'), 1, 1) or outage.get('zone_fault_execution_verified') is not True
+            or outage.get('manifest_sha256') != manifest or outage.get('approval_sha256') != row['fault_approval_sha256']
+            or any(outage.get(key) != row[key] for key in ('chain_key', 'capture_sha256', 'event_id', 'native_event_id'))
+            or outage.get('evidence_interval_sha256') != handoff['evidence_interval_sha256']
+            or not uint(outage.get('old_unavailable_requests'), 1) or not approved_replica_placement(row, manifest)):
+        return False
+    pins, zones = outage.get('provider_receipt_sha256'), outage.get('zone_ids')
+    times, clock = outage.get('observation_unix_ns'), outage.get('observer_clock_uncertainty_ns')
+    if (not fields(pins, {'health', 'affected'}) or not all(digest(pin) for pin in pins.values())
+            or pins['health'] == pins['affected'] or not fields(zones, {'old', 'new'})
+            or not all(matches(r'[a-z0-9]+-az[0-9]+', zone) for zone in zones.values()) or zones['old'] == zones['new']
+            or not isinstance(times, dict) or not all(ns_interval(times.get(key)) for key in ('isolated', 'held'))
+            or not uint(clock, 0, 60_000 * NS_PER_MS)):
+        return False
+    window = row['isolated_workload_capacity']['workload']['isolation_interval_unix_ns']
+    domains = row['replica_placement'].get('router_domains')
+    primary = domains.get('first') if isinstance(domains, dict) else None
+    return (window == [times['isolated'][1] + clock, times['held'][0] - clock]
+            and matches(REGION, outage.get('region'))
+            and isinstance(primary, dict) and primary.get('region') == outage['region']
+            and matches(r'[a-z0-9]+-az[0-9]+', primary.get('zone_id')) and primary['zone_id'] != zones['old'])
+
+
 def approved_dependency_recovery(row, manifest, name):
     evidence = row.get(name)
     handoff = row['router_handoff']
@@ -323,6 +352,7 @@ def verify_operational(report, binding, targets, manifest):
     router_handoffs = {}
     archive_recoveries = {}
     archive_placement = {}
+    observed_zone_outages = []
     terminal_faults = {name: {} for name in TERMINAL_FAULT_MODES}
     replica_placement = {}
     dependency_recovery = {name: {} for name in DEPENDENCY_RECOVERY_SCOPES}
@@ -352,10 +382,14 @@ def verify_operational(report, binding, targets, manifest):
             terminal_faults[mode].setdefault(owner, []).append(case)
         if mode == 'zone_fault':
             native_event = row.get('native_event_id')
-            if not digest(native_event) or native_event in seen_native_zones:
+            if not digest(native_event):
                 duplicate_or_invalid = True
                 continue
-            seen_native_zones.add(native_event)
+            zone_event = (native_event, row['chain_key']) if row['native_fault_scope'] == OUTAGE_SCOPE else native_event
+            if zone_event in seen_native_zones:
+                duplicate_or_invalid = True
+                continue
+            seen_native_zones.add(zone_event)
         if versioned:
             for name, chains in dependency_recovery.items():
                 if approved_dependency_recovery(row, manifest, name):
@@ -363,6 +397,8 @@ def verify_operational(report, binding, targets, manifest):
         if mode == 'zone_fault':
             if not exact_zone_workload(row, manifest):
                 continue
+            if versioned and approved_zone_outage(row, manifest):
+                observed_zone_outages.append(case)
             if approved_archive_recovery(row, manifest):
                 archive_recoveries[case] = row['isolated_archive_recovery']
                 if approved_archive_placement(row):
@@ -384,6 +420,7 @@ def verify_operational(report, binding, targets, manifest):
                 router_handoffs=router_handoffs, archive_recoveries=archive_recoveries,
                 archive_placement={chain: sorted(cases) for chain, cases in archive_placement.items()},
                 missing_archive_placement_chains=sorted(targets.keys() - archive_placement.keys()),
+                observed_zone_outages=sorted(observed_zone_outages),
                 terminal_faults={
                     name: dict(owner_runtimes={owner: sorted(cases) for owner, cases in covered.items()},
                                missing_owner_runtimes=sorted(owners.keys() - covered.keys()))
@@ -425,6 +462,8 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
         unproven.remove(ARCHIVE_ISOLATION_SCOPE)
     if not operational['missing_archive_placement_chains']:
         unproven.remove(ARCHIVE_PLACEMENT_SCOPE)
+    if operational['observed_zone_outages']:
+        unproven.remove(ZONE_OUTAGE_SCOPE)
     if all(not terminal['missing_owner_runtimes'] for terminal in operational['terminal_faults'].values()):
         unproven.remove(TERMINAL_FAILURE_SCOPE)
     replica_placement_complete = not operational['missing_replica_placement_chains']
@@ -441,6 +480,7 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 missing_fault_modes=operational['missing_fault_modes'],
                 missing_owner_runtimes=operational['missing_owner_runtimes'],
                 qualifying_zone_cases=operational['fault_modes']['zone_fault'],
+                observed_zone_outages=operational['observed_zone_outages'],
                 router_handoffs=operational['router_handoffs'],
                 replica_placement=operational['replica_placement'],
                 replica_placement_verdict='PASS' if replica_placement_complete else 'INCONCLUSIVE',
