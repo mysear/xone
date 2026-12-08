@@ -456,32 +456,67 @@ impl Parser {
         &self,
         pg: &Postgres,
         chain: &Chain,
-        initial: &SnapshotRef,
     ) -> Result<Writer> {
         let (previous, pending) = {
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            let previous = store.previous().unwrap_or_else(|| {
-                let mut reference = initial.clone();
-                reference.writer_epoch = 0;
-                reference.online_generation = 0;
-                reference.journal_seq = 0;
-                reference
-            });
-            (previous, store.prepared()?)
+            (store.previous(), store.prepared()?)
         };
         let (opened, recovery) = Writer::open(
             pg,
             &self.config,
             chain,
-            Some(previous),
+            previous,
             pending,
             self.standby_takeover(&chain.key),
         )
         .await?;
         self.reconcile_opened_writer(pg, chain, opened, recovery)
             .await
+    }
+
+    // Normal native capture holds the chain actor through this guard and any
+    // subsequent scope change. A Bank with no quotable pools still needs it.
+    async fn check_native_bank_floor(
+        &self,
+        chain: &Chain,
+        block: &BlockRef,
+        parent: &crate::stream::BankAnchor,
+        verify_evidence: impl FnOnce(&SnapshotRef, &str) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(pg) = self.control.get() else {
+            return Ok(false);
+        };
+        let mut writer = self.writers[&chain.key].lock().await;
+        let opened = writer.is_none();
+        if opened {
+            *writer = Some(self.open_snapshot_writer(pg, chain).await?);
+        }
+        let active = writer.as_mut().ok_or_else(|| err("LEASE_NOT_OWNED"))?;
+        if std::time::Instant::now() >= active.deadline(&self.config) {
+            return Err(err("LEASE_EXPIRED_OR_FENCED"));
+        }
+        if let Some(floor) = active.committed_floor() {
+            normal_stream::check_finalized_bank_position(block, parent, &floor.block)?;
+            if let Some((source, _)) = active.committed_floor_evidence() {
+                verify_evidence(floor, source)?;
+            } else {
+                let local = self.stores[&chain.key]
+                    .lock()
+                    .map_err(|_| err("STATE_LOCK_POISONED"))?
+                    .persisted_snapshot()?;
+                if let Some(local) = local.filter(|local| &local.reference == floor) {
+                    verify_evidence(floor, &local.source)?;
+                }
+            }
+        }
+        active.heartbeat(pg, &self.config).await?;
+        if std::time::Instant::now() >= active.deadline(&self.config) {
+            return Err(err("LEASE_EXPIRED_OR_FENCED"));
+        }
+        self.check_startup_open()?;
+        Ok(opened)
     }
 
     async fn confirm_rpc_takeover_anchor(
@@ -497,9 +532,7 @@ impl Parser {
             return Ok(());
         }
         let rpc_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let mut opened = self
-            .open_snapshot_writer(pg, chain, &snapshot.reference)
-            .await?;
+        let mut opened = self.open_snapshot_writer(pg, chain).await?;
         let result = async {
             let actual = finalized_rpc_floor(previous.clone(), opened.committed_floor())?;
             if actual != *previous {
@@ -556,10 +589,7 @@ impl Parser {
                 .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
             let mut writer = writer.lock().await;
             if writer.is_none() {
-                *writer = Some(
-                    self.open_snapshot_writer(pg, chain, &snapshot.reference)
-                        .await?,
-                );
+                *writer = Some(self.open_snapshot_writer(pg, chain).await?);
             }
             let active = writer.as_mut().ok_or_else(|| err("LEASE_NOT_OWNED"))?;
             let mut reconciled_floor = false;

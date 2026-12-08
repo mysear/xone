@@ -692,6 +692,16 @@ Go `source-evidence`、三项 Rust 定向回归、310 项 Python 验收、共享
 
 Rust 单元测试 117 项、常规 Yellowstone 集成测试 41 项和两项独立真实 PostgreSQL/Kafka 用例通过，生成类型、共享契约和服务边界通过。主网覆盖仍为 13/16。解析退出还需获批 Solana 主网三组证据、Base 固定历史状态证明、独立故障域及八链同窗 SLO。 [正常 owner 联验](integration/artifacts/local/parser-round67/normal-authority/test.log) [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
 
+### 解析阶段集中验收第六十八轮（2026-12-09）
+
+原生 Yellowstone 处理静态池价格窗口前，先核对已绑定 Kafka Topic 的最后已提交 Bank 位置、可比较的同 Bank 或父 Bank 账户摘要，以及运营目录。即使候选过滤后没有可报价池，也须通过已提交位置校验。为处理空范围临时取得的租约在等待新窗口前释放。 [原生发布路径](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
+
+修复 Solana 两种来源 WAL 的首次打开切口。元数据已同步写入 RocksDB、头文件尚未生成时，可写实例在确认存储确实为空后重新生成头。已有记录、已有损坏头和已初始化的只读空段缺头时仍拒绝。 [Yellowstone WAL](chain-parser-rust/crates/solana-ingest/src/stream.rs) [RPC 来源 WAL](chain-parser-rust/crates/solana-ingest/src/source_wal.rs)
+
+在本地 Yellowstone 和独立 finalized 来源夹具、真实 PostgreSQL/Kafka 中，旧 Bank `501` 和父账户摘要冲突的子 Bank `503` 均返回 `503`，RocksDB 未留下静态窗口。合法子 Bank `503` 暂存了 Orca 窗口，仍处于等待资格核验状态，临时租约已释放。三次均保留原 Bank `502` 的撤权日志、序号 `2`、Kafka next offset `7`。另一组联验使用同一个从空盘启动的 Parser，连续拒绝三个冲突 Bank 后经四个独立订阅会话恢复到正确子 Bank，提交序号由 `3` 变为 `4`。 [静态窗口原始验收](integration/artifacts/local/parser-round68/static-window/test.log) [同实例连续恢复](integration/artifacts/local/parser-round68/reconnect-final/report.json)
+
+119 项 Rust 单元测试、41 项常规 Yellowstone 集成测试和四项隔离真实 PostgreSQL/Kafka 用例通过，生成类型、共享契约和服务边界通过。历史缺口数量上限仍在本地缺口归并到 Kafka 锚之前检查，落后盘的相应误拒风险待处理。主网覆盖仍为 13/16，解析阶段继续按既定退出条件推进。 [正常 owner 复验](integration/artifacts/local/parser-round68/normal-authority/test.log) [旧代撤权复验](integration/artifacts/local/parser-round68/old-revocation/report.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

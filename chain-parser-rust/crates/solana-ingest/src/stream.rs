@@ -1682,7 +1682,7 @@ impl FrameWal {
             };
         }
         wal.verify(cancelled)?;
-        wal.verify_head()?;
+        wal.verify_head(read_only)?;
         if !read_only {
             wal.generation = wal.generation.checked_add(1).ok_or_else(corrupt)?;
             wal.persist(None)?;
@@ -1745,16 +1745,25 @@ impl FrameWal {
             .and_then(|d| d.sync_all())
             .map_err(|_| err("STREAM_WAL_WRITE"))
     }
-    fn verify_head(&self) -> Result<()> {
+    fn verify_head(&self, read_only: bool) -> Result<()> {
         let path = self.path.join("STREAM_HEAD");
-        let file = match std::fs::File::open(path) {
+        let file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    && self.generation == 0
-                    && self.sequence == 0 =>
+                    && self.is_empty()
+                    && self.bytes == 0
+                    && self.last_hash == ZERO_HASH
+                    && self.cursor == WalCursor::start()
+                    && (!read_only || self.generation == 0)
+                    && path
+                        .symlink_metadata()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
-                return Ok(())
+                // The initial metadata write can reach RocksDB before its head
+                // file. Full verification has already proved there are no frames
+                // or checkpoints to lose. Writable open will persist a new head.
+                return Ok(());
             }
             Err(_) => return Err(corrupt()),
         };
@@ -2009,6 +2018,78 @@ impl FrameWal {
         Ok(())
     }
 }
+
+#[test]
+fn writable_empty_wal_recovers_missing_initial_head() {
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = Temp(std::env::temp_dir().join(format!(
+        "xone-empty-wal-head-{}-{nonce}",
+        std::process::id()
+    )));
+    let limits = FrameWalLimits {
+        max_frame_bytes: 4096,
+        max_total_bytes: 16_384,
+        max_records: 8,
+    };
+    let chain = "solana:test";
+    let wal = FrameWal::open(&path.0, chain, limits).unwrap();
+    assert_eq!(wal.generation(), 1);
+    assert!(wal.is_empty());
+    drop(wal);
+
+    let head = path.0.join("STREAM_HEAD");
+    std::fs::write(&head, b"invalid head").unwrap();
+    assert_eq!(
+        FrameWal::open(&path.0, chain, limits).err().unwrap().0,
+        "STREAM_WAL_CORRUPT"
+    );
+    std::fs::remove_file(&head).unwrap();
+    assert_eq!(
+        FrameWal::open_sealed(&path.0, chain, limits)
+            .err()
+            .unwrap()
+            .0,
+        "STREAM_WAL_CORRUPT"
+    );
+
+    let mut wal = FrameWal::open(&path.0, chain, limits).unwrap();
+    assert_eq!(wal.generation(), 2);
+    assert_eq!(wal.recovery_cursor(), WalCursor::start());
+    assert!(head.is_file());
+    let cursor = wal
+        .capture(RawFrame {
+            source: SourceSession {
+                source_id: "source".into(),
+                session_id: "session".into(),
+            },
+            sequence: 1,
+            receive_timestamp_ms: 1,
+            protobuf: b"first frame".to_vec(),
+        })
+        .unwrap();
+    assert_eq!(cursor.sequence, 1);
+    drop(wal);
+    let sealed = FrameWal::open_sealed(&path.0, chain, limits).unwrap();
+    assert_eq!(sealed.read(1).unwrap().cursor, cursor);
+    drop(sealed);
+
+    std::fs::remove_file(&head).unwrap();
+    assert_eq!(
+        FrameWal::open(&path.0, chain, limits).err().unwrap().0,
+        "STREAM_WAL_CORRUPT"
+    );
+}
+
 /// Synchronous capture/decode/admit boundary. Run on a bounded blocking worker;
 /// callers must apply backpressure before accepting more network data. Decode
 /// failure leaves the exact frame replayable and immediately invalidates online

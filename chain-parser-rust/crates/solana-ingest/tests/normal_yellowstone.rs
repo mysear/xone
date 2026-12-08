@@ -3250,6 +3250,7 @@ async fn finalized_floor_projection(dsn: &str) -> Value {
                 "SELECT json_build_object('writer_epoch', l.writer_epoch,
                     'online_generation', l.online_generation,
                     'canonical_epoch', l.canonical_epoch, 'journal_seq', l.journal_seq,
+                    'active', l.expires_at > clock_timestamp(),
                     'topic_name', b.topic_name, 'topic_id', replace(b.topic_id::text, '-', ''))
                  FROM xone.chain_lease l JOIN xone.chain_journal_binding b USING (chain_key)
                  WHERE l.chain_key = 'solana:localnet'",
@@ -3311,19 +3312,22 @@ async fn actual_postgres_kafka_empty_owner_rejects_finalized_bank_regression() {
 
     let client = reqwest::Client::new();
     let mut rejected = Vec::new();
-    for (attempt, (slot, hash, parent_hash, error)) in [
+    let mut successor = Harness::new().await;
+    configure_normal_authority(&mut successor, "finalized-floor-recovering-owner");
+    configure_floor_topic(&mut successor);
+    successor.cfg.config.yellowstone.get_mut("solana:localnet").unwrap().reconnect_delay_ms = 100;
+    assert!(!successor.directory.0.join("state").exists());
+    let parser = Parser::new(successor.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let mut previous_session = None;
+    for (slot, hash, parent_hash, error) in [
         (501, blockhash(501), blockhash(500), "STREAM_FINALIZED_BANK_REGRESSION"),
         (502, blockhash(434), blockhash(501), "STREAM_FINALIZED_BANK_REGRESSION"),
         (503, blockhash(503), blockhash(434), "STREAM_FINALIZED_PARENT_CONFLICT"),
-    ].into_iter().enumerate() {
-        let mut successor = Harness::new().await;
-        configure_normal_authority(&mut successor, &format!("finalized-floor-reject-{attempt}"));
-        configure_floor_topic(&mut successor);
-        assert!(!successor.directory.0.join("state").exists());
-        let parser = Parser::new(successor.cfg.clone()).unwrap();
-        parser.start().await.unwrap();
-        let (url, http) = api(&parser).await;
-        let connection = successor.connection().await;
+    ] {
+        let connection = floor_reconnect(&mut successor, &parser).await;
+        assert_ne!(previous_session.as_ref(), Some(&connection.session));
         assert_eq!(connection.request.from_slot, None);
         let mut bank = successor.manifest(&connection, slot);
         bank.bank.blockhash = hash.clone();
@@ -3333,7 +3337,12 @@ async fn actual_postgres_kafka_empty_owner_rejects_finalized_bank_regression() {
         successor
             .send_block_with_hash(&connection, slot, slot - 1, &hash, true)
             .await;
-        wait(&parser, |status| status.last_error == error).await;
+        wait(&parser, |status| {
+            status.phase == "HEAD_FIRST_REQUIRED"
+                && status.session_id == connection.session
+                && status.last_error == error
+        })
+        .await;
         let mut denied_routes = BTreeMap::new();
         for path in ["status", "baseline", "bootstrap"] {
             let status = client
@@ -3352,6 +3361,7 @@ async fn actual_postgres_kafka_empty_owner_rejects_finalized_bank_regression() {
             xone_kafka_transport::encode_unit(&floor).unwrap(),
         );
         let current = finalized_floor_projection(&successor.cfg.control_dsn).await;
+        assert!(current["writer_epoch"].as_u64().unwrap() > floor.snapshot.reference.writer_epoch);
         for key in ["canonical_epoch", "online_generation", "journal_seq", "topic_id"] {
             assert_eq!(
                 current[key], projection[key],
@@ -3360,20 +3370,14 @@ async fn actual_postgres_kafka_empty_owner_rejects_finalized_bank_regression() {
         }
         rejected.push(json!({
             "slot": slot, "hash": hash, "error": error, "http_status": denied_routes,
-            "kafka_offset": cursor.offset, "postgres": current,
+            "session_id": connection.session, "kafka_offset": cursor.offset, "postgres": current,
         }));
-        parser.close().await;
-        http.close().await;
+        previous_session = Some(connection.session.clone());
     }
 
-    let mut successor = Harness::new().await;
-    configure_normal_authority(&mut successor, "finalized-floor-valid-owner");
-    configure_floor_topic(&mut successor);
-    assert!(!successor.directory.0.join("state").exists());
-    let parser = Parser::new(successor.cfg.clone()).unwrap();
-    parser.start().await.unwrap();
-    let (url, http) = api(&parser).await;
-    let connection = successor.connection().await;
+    successor.wire_parent_hash = None;
+    let connection = floor_reconnect(&mut successor, &parser).await;
+    assert_ne!(previous_session.as_ref(), Some(&connection.session));
     successor.save_manifest(&successor.manifest(&connection, 503));
     successor.send_block(&connection, 503, true).await;
     wait(&parser, |status| {
@@ -3409,11 +3413,279 @@ async fn actual_postgres_kafka_empty_owner_rejects_finalized_bank_regression() {
             "scope": "LOCAL_CONTROLLED_YELLOWSTONE_KAFKA_FINALIZED_FLOOR",
             "floor": floor.snapshot.reference, "floor_kafka_offset": floor_cursor.offset,
             "rejected": rejected, "recovered": recovered.reference,
+            "recovered_session_id": connection.session,
             "recovered_kafka_offset": cursor.offset, "postgres": current,
         })
     );
     parser.close().await;
     http.close().await;
+}
+
+#[cfg(feature = "external-authority-tests")]
+async fn floor_reconnect(h: &mut Harness, parser: &Parser) -> Connection {
+    tokio::time::timeout(Duration::from_secs(12), h.connections.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!("owner did not reconnect: {:?}", parser.stream_status("solana:localnet").unwrap())
+        })
+        .expect("test Yellowstone server stopped")
+}
+
+#[cfg(feature = "external-authority-tests")]
+const STATIC_WINDOW_FLOOR_TOPIC: &str = "canonical.solana-localnet-static-floor-r68.v1";
+
+#[cfg(feature = "external-authority-tests")]
+async fn static_window_harness(
+    mut chain: xone_config::Chain,
+    witness_url: &str,
+    instance: &str,
+) -> (Harness, String) {
+    let fixture = orca_support::Fixture::new(false);
+    chain.pools = vec![fixture.pool];
+    let mut executable = BTreeSet::new();
+    let accounts = fixture
+        .accounts
+        .into_iter()
+        .map(|(id, account)| {
+            if account.executable {
+                executable.insert(id.clone());
+            }
+            (
+                id,
+                Account {
+                    owner: account.owner,
+                    data: account.data,
+                },
+            )
+        })
+        .collect();
+    let mut h = Harness::with_accounts(chain, accounts, executable).await;
+    let broker = configure_normal_authority(&mut h, instance);
+    h.cfg.config.journal.kafka.topics.insert(
+        h.catalog.chain_key.clone(),
+        STATIC_WINDOW_FLOOR_TOPIC.into(),
+    );
+    let stream = h
+        .cfg
+        .config
+        .yellowstone
+        .get_mut(&h.catalog.chain_key)
+        .unwrap();
+    stream.finalized_witness_rpc_urls = vec![witness_url.into()];
+    stream.validate().unwrap();
+    (h, broker)
+}
+
+#[cfg(feature = "external-authority-tests")]
+async fn send_static_window_bank(
+    h: &mut Harness,
+    connection: &Connection,
+    slot: u64,
+    seconds: u64,
+    tick: i32,
+    conflicting_parent: bool,
+) {
+    let clock = h.accounts.get_mut(orca_support::CLOCK).unwrap();
+    orca_support::put64(&mut clock.data, 0, slot - 1);
+    orca_support::put64(&mut clock.data, 32, seconds);
+    let mut parent_accounts = h.manifest(connection, slot).parent_accounts;
+    if conflicting_parent {
+        let parent_clock = parent_accounts.iter_mut()
+            .find(|account| account.pubkey == orca_support::CLOCK).unwrap();
+        parent_clock.lamports += 1;
+    }
+    let clock = h.accounts.get_mut(orca_support::CLOCK).unwrap();
+    orca_support::put64(&mut clock.data, 0, slot);
+    let pool = &mut h.accounts.get_mut(&h.catalog.pools[0].id).unwrap().data;
+    pool[81..85].copy_from_slice(&tick.to_le_bytes());
+    let sqrt_price = xone_domain::orca_math::sqrt_price_from_tick(tick).unwrap();
+    orca_support::put128(pool, 65, sqrt_price.to_string().parse().unwrap());
+    let mut manifest = h.manifest(connection, slot);
+    manifest.timestamp_ms = seconds * 1000;
+    manifest.parent_accounts = parent_accounts;
+    h.save_manifest(&manifest);
+    h.send_block(connection, slot, true).await;
+}
+
+#[cfg(feature = "external-authority-tests")]
+fn static_window_overlay(directory: &Temp) -> Option<Value> {
+    let db = rocksdb::DB::open_for_read_only(
+        &rocksdb::Options::default(),
+        directory.0.join("state/solana-localnet"),
+        false,
+    )
+    .unwrap();
+    db.get(b"scope/discovered-cpmm/v1")
+        .unwrap()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
+#[cfg(feature = "external-authority-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Kafka with canonical.solana-localnet-static-floor-r68.v1"]
+async fn actual_postgres_kafka_stale_bank_cannot_stage_static_price_window() {
+    const OUTSIDE_TICK: i32 = 12_000;
+    let (chain, _) = normal_bank::archive();
+    let genesis = chain.genesis_hash.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let witness_url = format!("http://{}", listener.local_addr().unwrap());
+    let seen_slots = Arc::new(AtomicU64::new(0));
+    let observed = seen_slots.clone();
+    let handler = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let genesis = genesis.clone();
+            let observed = observed.clone();
+            async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "getGenesisHash" => json!(genesis),
+                    "getSlot" => {
+                        assert_eq!(request["params"][0]["commitment"], "finalized");
+                        json!(503)
+                    }
+                    "getBlock" => {
+                        let slot = request["params"][0].as_u64().unwrap();
+                        assert!((501..=503).contains(&slot));
+                        assert_eq!(request["params"][1]["commitment"], "finalized");
+                        assert_eq!(request["params"][1]["transactionDetails"], "none");
+                        observed.fetch_or(1 << (slot - 501), Ordering::Relaxed);
+                        json!({"blockhash":blockhash(slot),"previousBlockhash":blockhash(slot-1),"parentSlot":slot-1})
+                    }
+                    _ => panic!("unexpected finalized witness RPC method"),
+                };
+                axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            }
+        }),
+    );
+    let witness = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+    let (mut owner, broker) =
+        static_window_harness(chain.clone(), &witness_url, "static-floor-owner").await;
+    let read_tail = || {
+        let brokers = vec![broker.clone()];
+        tokio::task::spawn_blocking(move || {
+            xone_kafka_transport::tail(
+                &brokers,
+                STATIC_WINDOW_FLOOR_TOPIC,
+                16 << 20,
+                1024,
+                Duration::from_secs(6),
+            )
+            .unwrap()
+        })
+    };
+    let seconds = xone_observability::now_ms() / 1000;
+    let parser = Parser::new(owner.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let connection = owner.connection().await;
+    send_static_window_bank(&mut owner, &connection, 502, seconds, 0, false).await;
+    wait(&parser, |status| {
+        status.phase == "LIVE" && status.published_bank_slot == Some(502)
+    })
+    .await;
+    let published: xone_domain::Snapshot = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(published.pools.len(), 1);
+    assert_eq!(published.pools[0].pool_id, owner.catalog.pools[0].id);
+    parser.close().await;
+    http.close().await;
+    let (floor, cursor) = read_tail().await.unwrap();
+    let floor = floor.unwrap();
+    assert_eq!(floor.kind, "ONLINE_SCOPE_REVOKED");
+    assert_eq!(floor.snapshot.reference.block, published.reference.block);
+    let projection = finalized_floor_projection(&owner.cfg.control_dsn).await;
+    assert_eq!(projection["topic_name"], STATIC_WINDOW_FLOOR_TOPIC);
+    assert_eq!(
+        projection["journal_seq"],
+        floor.snapshot.reference.journal_seq
+    );
+
+    let mut observed = Vec::new();
+    for (slot, instance, outcome, conflicting_parent) in [
+        (
+            501,
+            "static-floor-stale",
+            "STREAM_FINALIZED_BANK_REGRESSION",
+            false,
+        ),
+        (503, "static-floor-parent", "STREAM_FINALIZED_PARENT_STATE_CONFLICT", true),
+        (503, "static-floor-valid", "AWAITING_STATIC_WINDOW", false),
+    ] {
+        let (mut h, _) = static_window_harness(chain.clone(), &witness_url, instance).await;
+        assert!(!h.directory.0.join("state").exists());
+        let parser = Parser::new(h.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let (url, http) = api(&parser).await;
+        let connection = h.connection().await;
+        assert_eq!(connection.request.from_slot, None);
+        send_static_window_bank(&mut h, &connection, slot, seconds, OUTSIDE_TICK, conflicting_parent).await;
+        let stage_window = outcome == "AWAITING_STATIC_WINDOW";
+        wait(&parser, |status| {
+            if stage_window {
+                status.phase == outcome
+            } else {
+                status.last_error == outcome
+            }
+        })
+        .await;
+        assert_eq!(baseline(&url).await.status(), 503);
+        if stage_window {
+            let waiting = finalized_floor_projection(&h.cfg.control_dsn).await;
+            assert_eq!(waiting["active"], false, "empty scope holds the newly acquired lease");
+        }
+        parser.close().await;
+        http.close().await;
+        drop(parser);
+        let overlay = static_window_overlay(&h.directory);
+        let overlay_written = overlay.is_some();
+        if !stage_window {
+            assert!(
+                overlay.is_none(),
+                "rejected Bank wrote a static price-window overlay"
+            );
+        } else {
+            let overlay = overlay.expect("new direct child stages the price window");
+            let window = &overlay["pending_windows"][&h.catalog.pools[0].id];
+            assert_eq!(window["observed_slot"], slot);
+            assert_eq!(
+                window["next"]["orca_whirlpool"]["tick_array_starts"],
+                json!([5632, 11264, 16896])
+            );
+            assert_eq!(overlay["pools"], json!({}));
+        }
+        let (latest, current_cursor) = read_tail().await.unwrap();
+        assert_eq!(current_cursor, cursor);
+        assert_eq!(
+            xone_kafka_transport::encode_unit(&latest.unwrap()).unwrap(),
+            xone_kafka_transport::encode_unit(&floor).unwrap()
+        );
+        let current = finalized_floor_projection(&h.cfg.control_dsn).await;
+        for key in [
+            "canonical_epoch",
+            "online_generation",
+            "journal_seq",
+            "topic_id",
+        ] {
+            assert_eq!(current[key], projection[key]);
+        }
+        observed.push(
+            json!({"slot": slot, "outcome": outcome, "overlay_written": overlay_written,
+            "http_status": 503, "kafka_offset": current_cursor.offset, "postgres": current}),
+        );
+    }
+    assert_eq!(seen_slots.load(Ordering::Relaxed), 0b111);
+    println!(
+        "{}",
+        json!({"scope": "LOCAL_CONTROLLED_YELLOWSTONE_KAFKA_STATIC_WINDOW_FLOOR",
+        "finalized_floor": floor.snapshot.reference, "floor_kafka_offset": cursor.offset,
+        "observed": observed})
+    );
+    witness.abort();
 }
 
 #[cfg(feature = "external-authority-tests")]

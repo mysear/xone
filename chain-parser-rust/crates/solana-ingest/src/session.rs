@@ -14,7 +14,7 @@ use xone_kafka_transport::{
 pub struct Writer {
     pub lease: Lease,
     producer: Option<KafkaProducer>,
-    floor: SnapshotRef,
+    floor: Option<SnapshotRef>,
     floor_evidence: Option<(String, Vec<Gap>)>,
     takeover: bool,
     renewed: Instant,
@@ -63,10 +63,10 @@ fn recovery_journal_floor<'a>(
     tail: Option<&'a SnapshotRef>,
     fully_clipped: bool,
     has_pending: bool,
-) -> Result<&'a SnapshotRef> {
+) -> Result<Option<&'a SnapshotRef>> {
     if let Some(tail) = tail {
         check_retained_journal_floor(pg_sequence, local, tail)?;
-        return Ok(tail);
+        return Ok(Some(tail));
     }
     if fully_clipped && has_pending {
         return Err(err("JOURNAL_PENDING_COMMIT_UNPROVEN"));
@@ -77,7 +77,7 @@ fn recovery_journal_floor<'a>(
     if local_sequence != pg_sequence || fully_clipped != (pg_sequence != 0) {
         return Err(err("JOURNAL_COMMITTED_FLOOR_MISSING"));
     }
-    local.ok_or_else(|| err("EMPTY_JOURNAL_INITIAL_REFERENCE_REQUIRED"))
+    Ok(local.filter(|reference| reference.journal_seq != 0))
 }
 
 fn may_bind_journal_topic(
@@ -262,7 +262,7 @@ impl Writer {
                     fully_clipped,
                     pending.is_some(),
                 )?
-                .clone();
+                .cloned();
                 let allow_initialize = may_bind_journal_topic(
                     lease.journal_seq,
                     previous.as_ref(),
@@ -288,7 +288,7 @@ impl Writer {
             .map_err(|_| err("CONTROL_DEADLINE"))??;
             let floor_evidence = latest
                 .as_ref()
-                .filter(|unit| unit.snapshot.reference == floor)
+                .filter(|unit| floor.as_ref() == Some(&unit.snapshot.reference))
                 .map(|unit| (unit.snapshot.source.clone(), unit.snapshot.history_gaps.clone()));
             let mut recovery = None;
             let mut retry = None;
@@ -313,7 +313,9 @@ impl Writer {
                         }
                         if p.kind == "ONLINE_SCOPE_REVOKED" && lease.journal_seq < actual.reference.journal_seq {
                             let predecessor = revocation_predecessor(&p)?;
-                            if previous.as_ref() != Some(&predecessor.reference) || floor != actual.reference {
+                            if previous.as_ref() != Some(&predecessor.reference)
+                                || floor.as_ref() != Some(&actual.reference)
+                            {
                                 return Err(err("REVOCATION_FLOOR_CONFLICT"));
                             }
                             // Kafka committed before the previous owner could project the
@@ -386,7 +388,15 @@ impl Writer {
         cfg: &ConfigSnapshot,
         snapshot: &mut Snapshot,
     ) -> Result<()> {
-        let mut floor = self.floor.clone();
+        let mut floor = self.floor.clone().unwrap_or_else(|| {
+            // An attested empty origin has no previous snapshot. The actual
+            // first candidate is available once scope decoding is complete.
+            let mut origin = snapshot.reference.clone();
+            origin.writer_epoch = 0;
+            origin.online_generation = 0;
+            origin.journal_seq = 0;
+            origin
+        });
         if !self.takeover {
             floor.writer_epoch = 0;
         }
@@ -409,7 +419,7 @@ impl Writer {
     }
 
     pub(super) fn committed_floor(&self) -> Option<&SnapshotRef> {
-        (self.floor.journal_seq != 0).then_some(&self.floor)
+        self.floor.as_ref()
     }
 
     pub(super) fn committed_floor_evidence(&self) -> Option<(&str, &[Gap])> {
@@ -419,7 +429,9 @@ impl Writer {
     }
 
     pub fn revocation(&self, old: &Snapshot) -> Result<Unit> {
-        if old.reference != self.floor || old.reference.writer_epoch != self.lease.writer_epoch {
+        if self.floor.as_ref() != Some(&old.reference)
+            || old.reference.writer_epoch != self.lease.writer_epoch
+        {
             return Err(err("REVOCATION_FLOOR_MISMATCH"));
         }
         let mut revoked = old.clone();
@@ -478,7 +490,7 @@ impl Writer {
         unit: Unit,
         predecessor: &Snapshot,
     ) -> Result<Cursor> {
-        if predecessor.reference != self.floor
+        if self.floor.as_ref() != Some(&predecessor.reference)
             || (!self.takeover && predecessor.reference.writer_epoch != self.lease.writer_epoch)
             || revocation_predecessor(&unit)? != *predecessor
         {
@@ -543,7 +555,7 @@ impl Writer {
         )
         .await
         .map_err(|_| err("CONTROL_DEADLINE"))??;
-        self.floor = unit.snapshot.reference;
+        self.floor = Some(unit.snapshot.reference);
         self.floor_evidence = Some((unit.snapshot.source, unit.snapshot.history_gaps));
         Ok(cursor)
     }
@@ -628,7 +640,7 @@ fn full_tail_must_cover_committed_watermarks_and_equal_local_reference() {
     );
     assert_eq!(
         recovery_journal_floor(12, Some(&local), Some(&local), false, false).unwrap(),
-        &local
+        Some(&local)
     );
 
     // The broker commit may survive a crash before PG projects it.
@@ -637,7 +649,7 @@ fn full_tail_must_cover_committed_watermarks_and_equal_local_reference() {
     tail.online_generation += 1;
     assert_eq!(
         recovery_journal_floor(12, Some(&local), Some(&tail), false, true).unwrap(),
-        &tail
+        Some(&tail)
     );
     tail.online_generation = local.online_generation - 1;
     assert_eq!(
@@ -674,7 +686,7 @@ fn empty_tail_startup_distinguishes_retention_from_an_unwritten_origin() {
     );
     assert_eq!(
         recovery_journal_floor(12, Some(&local), None, true, false).unwrap(),
-        &local
+        Some(&local)
     );
     assert_eq!(
         recovery_journal_floor(12, Some(&local), None, false, false)
@@ -710,8 +722,9 @@ fn empty_tail_startup_distinguishes_retention_from_an_unwritten_origin() {
     );
     assert_eq!(
         recovery_journal_floor(0, Some(&local), None, false, true).unwrap(),
-        &local
+        None
     );
+    assert_eq!(recovery_journal_floor(0, None, None, false, false).unwrap(), None);
 }
 
 #[test]

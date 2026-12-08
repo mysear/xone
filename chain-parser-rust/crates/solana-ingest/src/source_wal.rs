@@ -259,7 +259,7 @@ impl SourceWal {
             last_hash,
             last: BTreeMap::new(),
         };
-        let acknowledged = wal.verify_durable_head()?;
+        let acknowledged = wal.verify_durable_head(read_only)?;
         wal.verify(&acknowledged)?;
         wal.acknowledged_reads = acknowledged.reads.count;
         Ok(wal)
@@ -276,15 +276,23 @@ impl SourceWal {
     fn metadata(&self) -> Value {
         json!({"schema":1,"chain_key":self.chain,"session":self.session,"sequence":self.sequence,"bytes":self.bytes,"last_hash":self.last_hash,"baseline_reads":self.reads})
     }
-    fn verify_durable_head(&self) -> Result<AcknowledgedHead> {
+    fn verify_durable_head(&self, read_only: bool) -> Result<AcknowledgedHead> {
         let head = self.path.join("SOURCE_HEAD");
         let mut file = match std::fs::File::open(&head) {
             Ok(file) => file,
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    && self.session == 0
-                    && self.sequence == 0 =>
+                    && self.is_empty()
+                    && self.bytes == 0
+                    && self.last_hash == ZERO_HASH
+                    && self.reads == ReadIndex::default()
+                    && (!read_only || self.session == 0)
+                    && head.symlink_metadata().is_err_and(|error| {
+                        error.kind() == std::io::ErrorKind::NotFound
+                    }) =>
             {
+                // Initialization fsyncs metadata before the head. The caller
+                // verifies every DB key before any writable open rebuilds it.
                 return Ok(AcknowledgedHead::default())
             }
             Err(_) => return Err(corrupt()),
@@ -746,6 +754,43 @@ mod admission_tests {
             }
         }
     }
+
+    #[test]
+    fn interrupted_empty_source_wal_initialization_can_resume_capture() {
+        let path = std::env::temp_dir().join(format!(
+            "xone-source-wal-first-open-{}",
+            std::process::id()
+        ));
+        let chain = "solana:localnet";
+        let limits = WalLimits {
+            max_response_bytes: 4096,
+            max_records: 4,
+        };
+        let first = SourceWal::open(&path, chain, limits).unwrap();
+        assert_eq!(first.session, 1);
+        drop(first);
+        let head = path.join("SOURCE_HEAD");
+        std::fs::remove_file(&head).unwrap();
+        assert_eq!(
+            SourceWal::open_read_only(&path, chain, limits).err().unwrap().0,
+            "SOURCE_WAL_CORRUPT"
+        );
+
+        let mut reopened = SourceWal::open(&path, chain, limits).unwrap();
+        assert_eq!(reopened.session, 2);
+        assert_eq!(
+            reopened.append("rpc", "getBlock", &json!([1]), b"one", 1).unwrap(),
+            1
+        );
+        drop(reopened);
+        std::fs::remove_file(&head).unwrap();
+        assert_eq!(
+            SourceWal::open(&path, chain, limits).err().unwrap().0,
+            "SOURCE_WAL_CORRUPT"
+        );
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn read_index_is_bounded_and_only_acknowledged_reads_can_be_replayed() {
         let path = std::env::temp_dir().join(format!("xone-wal-read-index-{}", std::process::id()));

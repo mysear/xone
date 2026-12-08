@@ -1575,17 +1575,32 @@ pub(crate) fn filter_discovered_pools(
     });
 }
 
+pub(crate) fn committed_bank_block(
+    chain_key: &str,
+    bank: &crate::stream::CommittedBank,
+    timestamp_ms: u64,
+) -> Result<BlockRef> {
+    if bank.block_time.is_some_and(|time| {
+        u64::try_from(time).ok() != Some(timestamp_ms / 1000)
+    }) {
+        return Err(err("BANK_BLOCK_TIME_MISMATCH"));
+    }
+    Ok(BlockRef {
+        chain_key: chain_key.into(),
+        number_or_slot: bank.bank.slot,
+        hash: bank.blockhash.clone(),
+        parent_hash: bank.parent.blockhash.clone(),
+        timestamp_ms,
+    })
+}
+
 fn decode_bank_scope(
     ch: &Chain,
     bank: &crate::stream::CommittedBank,
     timestamp_ms: u64,
     exact_scope: bool,
 ) -> Result<Snapshot> {
-    if bank.block_time.is_some_and(|time| {
-        u64::try_from(time).ok() != Some(timestamp_ms / 1000)
-    }) {
-        return Err(err("BANK_BLOCK_TIME_MISMATCH"));
-    }
+    let block = committed_bank_block(&ch.key, bank, timestamp_ms)?;
     let required = required_scope(ch)?;
     let values = bank
         .accounts
@@ -1725,13 +1740,7 @@ fn decode_bank_scope(
         .collect::<Vec<_>>();
     Ok(Snapshot {
         reference: SnapshotRef {
-            block: BlockRef {
-                chain_key: ch.key.clone(),
-                number_or_slot: bank.bank.slot,
-                hash: bank.blockhash.clone(),
-                parent_hash: bank.parent.blockhash.clone(),
-                timestamp_ms,
-            },
+            block,
             canonical_epoch: 1,
             journal_seq: 1,
             schema_version: 1,

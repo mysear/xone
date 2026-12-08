@@ -129,20 +129,20 @@ pub(super) fn check_finalized_bank_position(
 }
 
 fn check_finalized_bank_evidence(
-    evidence: &StreamEvidence,
+    catalog_revision: u64,
+    operator: &str,
+    account_state: Option<&BankAccountState>,
     previous: &StreamEvidence,
     same_bank: bool,
 ) -> Result<()> {
-    let operator = evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity);
     let previous_operator = previous.operator_catalog_identity.as_ref().unwrap_or(&previous.catalog_identity);
-    if evidence.catalog_revision < previous.catalog_revision
-        || (evidence.catalog_revision == previous.catalog_revision
-            && operator != previous_operator)
+    if catalog_revision < previous.catalog_revision
+        || (catalog_revision == previous.catalog_revision && operator != previous_operator)
     {
         return Err(err("STREAM_CATALOG_REVISION_REGRESSION"));
     }
     if same_bank
-        && previous.bank_account_state.as_ref().zip(evidence.bank_account_state.as_ref())
+        && previous.bank_account_state.as_ref().zip(account_state)
             .is_some_and(|(old, new)| old.scope_sha256 == new.scope_sha256 && old.state_sha256 != new.state_sha256)
     {
         return Err(err("STREAM_FINALIZED_BANK_STATE_CONFLICT"));
@@ -163,7 +163,13 @@ pub(super) fn reconcile_finalized_bank_floor(
     let parent = &material.bank.parent;
     let mut parent_proves_continuity = false;
     if let Ok(previous) = serde_json::from_str::<StreamEvidence>(committed_source) {
-        check_finalized_bank_evidence(&evidence, &previous, snapshot.reference.block == floor.block)?;
+        check_finalized_bank_evidence(
+            evidence.catalog_revision,
+            evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity),
+            evidence.bank_account_state.as_ref(),
+            &previous,
+            snapshot.reference.block == floor.block,
+        )?;
         if parent.bank.slot == floor.block.number_or_slot && parent.blockhash == floor.block.hash {
             if let Some((old, new)) = previous.bank_account_state.as_ref()
                 .zip(material.parent_account_state.as_ref())
@@ -1704,6 +1710,44 @@ impl Parser {
                         }
                         target.pools = healthy;
                     }
+                    let parent_account_state = if published_in_session {
+                        None
+                    } else if let Some((_, state)) = initial_parent.as_ref()
+                        .filter(|(parent, _)| parent == &committed.parent)
+                    {
+                        Some(state.clone())
+                    } else if proof.parent.anchor == committed.parent {
+                        Some(bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?)
+                    } else {
+                        None
+                    };
+                    let (opened_for_bank, account_state) = if self.control.get().is_some() {
+                        let block = crate::rpc::committed_bank_block(
+                            &chain.key, &committed, proof.manifest.timestamp_ms,
+                        )?;
+                        require_fresh(self, block.timestamp_ms)?;
+                        let state = bank_account_state(&committed.accounts, || check_account_state_stop(stop))?;
+                        let opened = self.check_native_bank_floor(
+                            chain, &block, &committed.parent, |floor, source| {
+                                if let Ok(previous) = serde_json::from_str::<StreamEvidence>(source) {
+                                    check_finalized_bank_evidence(
+                                        catalog.revision, &operator_identity, Some(&state), &previous,
+                                        block == floor.block,
+                                    )?;
+                                    if let Some(parent_state) = &parent_account_state {
+                                        check_parent_state(
+                                            Some(floor), previous.bank_account_state.as_ref(), None,
+                                            &committed.parent, parent_state,
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            },
+                        ).await?;
+                        (opened, Some(state))
+                    } else {
+                        (false, None)
+                    };
                     let unavailable_static = self.observe_static_windows(
                         chain, cfg, &target, &latest_identity, &record.frame.source.source_id, &committed, finalized_witness.as_ref(),
                     )?;
@@ -1711,6 +1755,16 @@ impl Parser {
                     crate::rpc::filter_discovered_pools(&mut target, &committed, proof.manifest.timestamp_ms, &discovered);
                     if target.pools.is_empty() {
                         self.revoke_scope(chain).await?;
+                        if opened_for_bank {
+                            // A cold candidate with no quotable scope must not
+                            // hold the writer lease over another capable owner.
+                            if let Some(pg) = self.control.get() {
+                                let mut writer = self.writers[&chain.key].lock().await;
+                                if let Some(mut temporary) = writer.take() {
+                                    temporary.close(pg, &self.config).await;
+                                }
+                            }
+                        }
                         intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
                             filename,
                             blockhash: committed.blockhash,
@@ -1728,17 +1782,6 @@ impl Parser {
                         });
                         continue;
                     }
-                    let parent_account_state = if published_in_session {
-                        None
-                    } else if let Some((_, state)) = initial_parent.as_ref()
-                        .filter(|(parent, _)| parent == &committed.parent)
-                    {
-                        Some(state.clone())
-                    } else if proof.parent.anchor == committed.parent {
-                        Some(bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?)
-                    } else {
-                        None
-                    };
                     let full=Arc::new(committed);
                     let material=ScopeMaterial{chain:admitted.clone(),bank:full,parent_account_state,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
                     let subset=Self::bank_subset(&material,&target)?;
@@ -1763,9 +1806,12 @@ impl Parser {
                         manifest_bytes:proof.source_bytes as u64,
                         manifest_pool_ids: proof.pool_ids.clone(),
                         intermediate_manifests: std::mem::take(&mut intermediate_manifests),
-                        bank_account_state: Some(bank_account_state(
-                            &material.bank.accounts, || check_account_state_stop(stop),
-                        )?),
+                        bank_account_state: Some(match account_state {
+                            Some(state) => state,
+                            None => bank_account_state(
+                                &material.bank.accounts, || check_account_state_stop(stop),
+                            )?,
+                        }),
                         finalized_witness,
                         catalog_revision: catalog.revision,
                         catalog_identity: identity.clone(),
@@ -1794,7 +1840,11 @@ impl Parser {
                             .and_then(|old| old.bank_account_state.as_ref());
                         if let Some(previous) = &durable {
                             if let Some(old) = &durable_evidence {
-                                check_finalized_bank_evidence(&evidence, old, previous.reference.block == snapshot.reference.block)?;
+                                check_finalized_bank_evidence(
+                                    evidence.catalog_revision, &operator_identity,
+                                    evidence.bank_account_state.as_ref(), old,
+                                    previous.reference.block == snapshot.reference.block,
+                                )?;
                             }
                             snapshot.history_gaps.clone_from(&previous.history_gaps);
                         }
