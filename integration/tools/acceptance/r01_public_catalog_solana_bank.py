@@ -2554,9 +2554,10 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
 
 
 def replay_native_capture(directory, auditor, witness_endpoint, binary, router_config, output, *, offline_witness=False,
-                          expected_scope=None, expected_handoff=None):
+                          expected_scope=None, expected_handoff=None, expected_capture_sha256=None):
     directory = directory.resolve(strict=True)
-    capture = read_bounded_json(directory / 'capture.json', 64 << 10, 'native-capture-pin', unique_keys=True)
+    capture = read_bounded_json(directory / 'capture.json', 64 << 10, 'native-capture-pin',
+                                expected_sha256=expected_capture_sha256, unique_keys=True)
     version = capture.get('version', 1)
     config = directory / 'config-test.yaml'
     if type(version) is int and version == 3:
@@ -2653,6 +2654,7 @@ def main():
     for flag in ('router-replay', 'router-config'):
         replay.add_argument(f'--{flag}', type=Path, help='required for quote captures')
     replay.add_argument('--auditor', type=Path, help='offline WAL auditor for parser-only and legacy captures')
+    replay.add_argument('--expected-capture-sha256', help='expected SHA-256 of replayed capture.json')
     replay_witness = replay.add_mutually_exclusive_group(required=True)
     replay_witness.add_argument('--witness-endpoint', help='fetch independent finalized RPC evidence again')
     replay_witness.add_argument('--offline-witness', action='store_true',
@@ -2679,7 +2681,8 @@ def main():
         result = replay_native_capture(args.capture_directory, args.auditor, args.witness_endpoint,
                                        args.router_replay, args.router_config, args.output,
                                        offline_witness=args.offline_witness, expected_scope=expected_scope,
-                                       expected_handoff=expected_handoff)
+                                       expected_handoff=expected_handoff,
+                                       expected_capture_sha256=args.expected_capture_sha256)
         print(json.dumps(result, indent=2))
         return
     if args.command == 'capture-native-archive':

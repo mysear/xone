@@ -2583,8 +2583,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         pancake_v3_swap_state=False,
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
         sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0,
-        parser_only=False, replay_directory=None, case_name=None, parser_acceptance_binary=None):
+        parser_only=False, replay_directory=None, case_name=None, parser_acceptance_binary=None,
+        expected_capture_sha256=None):
     require(replay_directory is None or parser_only and parser_acceptance_binary, 'FACTORY_PROBE_REPLAY_BINARY')
+    require(expected_capture_sha256 is None or replay_directory is not None, 'FACTORY_RPC_ARCHIVE_MANIFEST_PIN')
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     sushi = case.chain == 'evm:42161' and case.static_pool['protocol'] == 'sushiswap-v2'
@@ -2689,6 +2691,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         with manifest.open('rb') as stream:
             raw = stream.read((64 << 10) + 1)
         require(len(raw) <= 64 << 10, 'FACTORY_RPC_ARCHIVE_MANIFEST_SIZE')
+        require(expected_capture_sha256 is None or hashlib.sha256(raw).hexdigest() == expected_capture_sha256,
+                'FACTORY_RPC_ARCHIVE_MANIFEST_SHA256')
         archived = json.loads(raw, object_pairs_hook=unique_json_pairs)
         require(archived['scope'] == archive_scope
                 and archived['creation_hash'] == case.creation_hash and archived['target_hash'] == case.quote_hash
@@ -3263,6 +3267,7 @@ if __name__ == '__main__':
                       help='verify catalog replay and authenticated scope recovery after parser restart')
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
     args.add_argument('--replay-directory', type=Path, help='re-run a parser-only capture from retained RPC responses')
+    args.add_argument('--expected-capture-sha256', help='expected SHA-256 of replayed capture.json')
     args.add_argument('--lfj-rpc-replay', type=Path, help='replay fixed-block LFJ state calls captured by the Go acceptance test')
     args.add_argument('--uniswap-v2-state-proof', action='store_true',
                       help='read static and discovered Ethereum Uniswap V2 pools from same-block state proofs')
@@ -3306,6 +3311,8 @@ if __name__ == '__main__':
         args.error('--replay-directory requires --parser-only and uses the captured restart and proof settings')
     if opts.replay_directory and not opts.parser_acceptance_bin:
         args.error('--replay-directory requires --parser-acceptance-bin')
+    if opts.expected_capture_sha256 is not None and opts.replay_directory is None:
+        args.error('--expected-capture-sha256 requires --replay-directory')
     if opts.uniswap_v2_state_proof and opts.case != 'ethereum':
         args.error('--uniswap-v2-state-proof requires --case ethereum')
     if opts.pancake_v3_state_proof and opts.case not in ('bsc-v3', 'bsc-v3-recovery', 'bsc-v3-follow'):
@@ -3403,5 +3410,6 @@ if __name__ == '__main__':
                 proof_rpc_block_number=opts.proof_rpc_block_number,
                 proof_rpc_storage_batch_size=opts.proof_rpc_storage_batch_size,
                 parser_only=opts.parser_only, replay_directory=opts.replay_directory, case_name=opts.case,
-                parser_acceptance_binary=parser_acceptance_binary)
+                parser_acceptance_binary=parser_acceptance_binary,
+                expected_capture_sha256=opts.expected_capture_sha256)
     print(f'Passed public factory process acceptance for {opts.case}')

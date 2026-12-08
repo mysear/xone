@@ -193,6 +193,7 @@ def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, sto
     command = [
         sys.executable, '-B', str(TOOLS / 'r02_public_factory_process.py'), '--case', name,
         '--parser-acceptance-bin', str(binary), '--parser-only', '--replay-directory', str(path),
+        '--expected-capture-sha256', manifest_digest,
         '--capture-directory', str(directory / 'replay'), *EVM_CASES[name],
     ]
     outcome = run_case(command, directory / 'verify.log', timeout, stop_event=stop_event)
@@ -374,7 +375,7 @@ def run_fault_command(command, log_path, timeout):
     return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}
 
 
-def run_local_faults(directory, timeout, *, fault_binaries=None):
+def run_local_faults(directory, timeout, *, fault_binaries=None, expected_binaries=None):
     script = TOOLS / 'reorg_smoke.py'
     script_digest = file_sha256(script)
     report_file = directory / 'fault-report.json'
@@ -397,6 +398,7 @@ def run_local_faults(directory, timeout, *, fault_binaries=None):
         require(set(binaries) == paths
                 and all(hex_digest(digest) and file_sha256(ROOT / path) == digest for path, digest in binaries.items()),
             'PARSER_WINDOW_FAULT_PROCESS_BINARIES')
+        require(expected_binaries is None or binaries == expected_binaries, 'PARSER_WINDOW_FAULT_CANDIDATE_BINARIES')
         outcome.update(fault_report_summary(report, report_digest))
         outcome['process_binaries_sha256'] = binaries
     return outcome
@@ -504,6 +506,7 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
     command = [
         sys.executable, '-B', str(TOOLS / 'r01_public_catalog_solana_bank.py'), 'replay-native-capture',
         '--capture-directory', str(path), '--auditor', str(binary), '--output', str(directory / 'replay'),
+        '--expected-capture-sha256', manifest_digest,
         *witness_args,
     ]
     outcome = run_case(command, directory / 'verify.log', timeout)
@@ -663,11 +666,14 @@ def run_evm_tasks(tasks, output, timeout, jobs):
             stop_event.set()
 
 
-def solana_scope_inputs(captures, overrides, default_scope):
-    inputs = {path.resolve(): default_scope for path in captures}
+def solana_scope_inputs(captures, overrides, default_scope, *, resolve_capture=None):
+    if resolve_capture is None:
+        def resolve_capture(path):
+            return Path(path).resolve()
+    inputs = {resolve_capture(path): default_scope for path in captures}
     seen = set()
     for capture, scope in overrides:
-        path = Path(capture).resolve()
+        path = resolve_capture(capture)
         require(path in inputs, '--solana-capture-scope requires a matching --solana-capture')
         require(path not in seen, '--solana-capture-scope accepts one file per capture')
         seen.add(path)
@@ -771,18 +777,30 @@ def main():
         parser.error('--witness-endpoint requires a Solana capture or scope handoff')
     if args.solana_expected_scope_pools and (not args.solana_capture or not args.solana_expected_scope_pools.is_file()):
         parser.error('--solana-expected-scope-pools requires --solana-capture and a JSON file')
-    capture_paths = {Path(path).resolve() for _, path in args.evm_capture}
-    capture_paths.update(path.resolve() for path in args.solana_capture)
-    capture_paths.update(Path(path).resolve() for path, _ in args.solana_scope_handoff)
-    capture_pins = {Path(path).resolve(): digest for path, digest in args.capture_sha256}
+    resolved_captures = {}
+
+    def resolve_capture(path):
+        path = Path(path).absolute()
+        if path not in resolved_captures:
+            resolved_captures[path] = path.resolve()
+        return resolved_captures[path]
+
+    evm_captures = [(case, resolve_capture(path)) for case, path in args.evm_capture]
+    solana_captures = [resolve_capture(path) for path in args.solana_capture]
+    handoffs = [(resolve_capture(path), Path(scopes).absolute()) for path, scopes in args.solana_scope_handoff]
+    capture_paths = {path for _, path in evm_captures} | set(solana_captures) | {path for path, _ in handoffs}
+    capture_pins = {resolve_capture(path): digest for path, digest in args.capture_sha256}
     if (len(capture_pins) != len(args.capture_sha256) or not capture_pins.keys() <= capture_paths
             or not all(hex_digest(digest) for digest in capture_pins.values())):
         parser.error('--capture-sha256 requires a requested capture, a unique directory and a lowercase SHA-256')
+    evm_binary = args.parser_bin.resolve() if evm_captures else None
+    bsc_binary = args.source_evidence_bin.resolve() if bsc_requested else None
+    solana_binary = args.solana_auditor.resolve() if solana_requested else None
+    expected_fault_binaries = None
     if candidate is not None:
-        artifact_paths = {role: path.resolve() for role, path in (
-            ('go-parser-acceptance', args.parser_bin if args.evm_capture else None),
-            ('go-source-evidence', args.source_evidence_bin if bsc_requested else None),
-            ('rust-source-evidence', args.solana_auditor if solana_requested else None),
+        artifact_paths = {role: path for role, path in (
+            ('go-parser-acceptance', evm_binary), ('go-source-evidence', bsc_binary),
+            ('rust-source-evidence', solana_binary),
         ) if path is not None}
         if fault_binaries is not None:
             fault_binaries = {role: path.resolve() for role, path in fault_binaries.items()}
@@ -791,13 +809,17 @@ def main():
             parser.error('candidate build verification requires at least one executable replay or fault check')
         try:
             artifact_digests = {role: verify_build_artifact(candidate, role, path) for role, path in artifact_paths.items()}
+            if fault_binaries is not None:
+                expected_fault_binaries = {process_binary_key(path): artifact_digests[role]
+                                           for role, path in fault_binaries.items()}
         except (OSError, ValueError) as error:
             parser.error(str(error))
     default_scope = args.solana_expected_scope_pools
     if default_scope is not None:
         default_scope = default_scope.resolve()
     try:
-        solana_scopes = solana_scope_inputs(args.solana_capture, args.solana_capture_scope, default_scope)
+        solana_scopes = solana_scope_inputs(args.solana_capture, args.solana_capture_scope, default_scope,
+                                           resolve_capture=resolve_capture)
         scope_digests = {scope: bounded_file_sha256(scope, MAX_SOLANA_SCOPE_BYTES)
                          for scope in set(solana_scopes.values()) | {default_scope} if scope is not None}
     except (OSError, ValueError) as error:
@@ -810,10 +832,10 @@ def main():
                     and len(set(target['planned_protocols'])) == len(target['planned_protocols'])
                     for target in targets.values()), 'PARSER_WINDOW_PLANNED_PROTOCOLS')
     tooling = {
-        name: file_sha256(path.resolve()) for name, path in (
-            ('evm_parser_sha256', args.parser_bin if args.evm_capture else None),
-            ('bsc_source_evidence_sha256', args.source_evidence_bin if bsc_requested else None),
-            ('solana_auditor_sha256', args.solana_auditor if solana_requested else None),
+        name: file_sha256(path) for name, path in (
+            ('evm_parser_sha256', evm_binary),
+            ('bsc_source_evidence_sha256', bsc_binary),
+            ('solana_auditor_sha256', solana_binary),
         ) if path is not None
     }
     if default_scope is not None:
@@ -821,33 +843,34 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     evm_tasks = [
-        (name, partial(run_evm, capture_digest=capture_pins.get(Path(path).resolve())),
-         (Path(path), name, by_chain[CASES[name].chain], args.parser_bin.resolve(), evm_witnesses.get(name)))
-        for name, path in args.evm_capture
+        (name, partial(run_evm, capture_digest=capture_pins.get(path)),
+         (path, name, by_chain[CASES[name].chain], evm_binary, evm_witnesses.get(name)))
+        for name, path in evm_captures
     ]
     outcomes = run_evm_tasks(evm_tasks, output, args.case_timeout, args.evm_jobs)
     solana_tasks = [
         ('solana', partial(run_solana, capture_digest=capture_pins.get(path)),
-         (path, targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint, scope, scope_digests.get(scope)))
+         (path, targets['solana'], solana_binary, args.witness_endpoint, scope, scope_digests.get(scope)))
         for path, scope in solana_scopes.items()
     ]
     outcomes.extend(run_tasks(solana_tasks, output, args.case_timeout, first=len(evm_tasks) + 1))
     supplemental_tasks = [
-        ('bsc-parlia', run_bsc_parlia, (Path(unit), Path(bundle), anchor, commit, args.source_evidence_bin.resolve(), targets['bsc']))
+        ('bsc-parlia', run_bsc_parlia, (Path(unit), Path(bundle), anchor, commit, bsc_binary, targets['bsc']))
         for unit, bundle, anchor, commit in args.bsc_parlia_owner
     ] + [
         ('bsc-parlia-owner-capture', run_bsc_owner_sample,
-         (Path(path), anchor, commit, args.source_evidence_bin.resolve(), targets['bsc']))
+         (Path(path), anchor, commit, bsc_binary, targets['bsc']))
         for path, anchor, commit in args.bsc_parlia_capture
     ] + [
         ('retained-parser-faults', retain_fault_report, (path,)) for path in args.retained_parser_fault_report
     ] + [
-        ('solana-scope-handoff', partial(run_solana_handoff, capture_digest=capture_pins.get(Path(path).resolve())),
-         (Path(path), Path(scopes).absolute(), targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint))
-        for path, scopes in args.solana_scope_handoff
+        ('solana-scope-handoff', partial(run_solana_handoff, capture_digest=capture_pins.get(path)),
+         (path, scopes, targets['solana'], solana_binary, args.witness_endpoint))
+        for path, scopes in handoffs
     ]
     if args.run_parser_faults:
-        supplemental_tasks.append(('live-local-parser-faults', partial(run_local_faults, fault_binaries=fault_binaries), ()))
+        verifier = partial(run_local_faults, fault_binaries=fault_binaries, expected_binaries=expected_fault_binaries)
+        supplemental_tasks.append(('live-local-parser-faults', verifier, ()))
     supplemental = run_tasks(supplemental_tasks, output, args.case_timeout, prefix='supplemental-')
     matrix = planned_matrix(targets, outcomes)
     missing = sum(row['window_status'] != 'REPLAY_VERIFIED' for row in matrix)

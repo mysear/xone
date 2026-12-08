@@ -41,7 +41,7 @@ class OfflineReplayScheduling(unittest.TestCase):
 
 
 class LiveFaultBinaryBinding(unittest.TestCase):
-    def test_fault_report_rejects_process_binary_modified_after_scenario(self):
+    def test_fault_report_matches_both_runtime_files_and_initial_candidate(self):
         paths = [
             'chain-parser-go/bin/chain-parser-go',
             'chain-parser-rust/target/debug/fixture-parser-rust',
@@ -62,15 +62,57 @@ class LiveFaultBinaryBinding(unittest.TestCase):
                     measured_at_unix_ms=time.time_ns() // 1_000_000,
                     process_binaries_sha256=binaries,
                 )))
-                (root / paths[-1]).write_bytes(b'replaced')
                 return dict(status='PASSED')
 
             with patch.object(launcher, 'ROOT', root), patch.object(launcher, 'run_fault_command', run):
+                with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_FAULT_CANDIDATE_BINARIES'):
+                    launcher.run_local_faults(root, 5, expected_binaries={**binaries, paths[-1]: '0' * 64})
+                (root / paths[-1]).write_bytes(b'replaced')
                 with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_FAULT_PROCESS_BINARIES'):
                     launcher.run_local_faults(root, 5)
 
 
 class CaptureBuildBinding(unittest.TestCase):
+    def test_launcher_keeps_artifact_and_capture_selected_before_aliases_change(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original, replacement = root / 'original', root / 'replacement'
+            for folder in (original, replacement):
+                folder.mkdir()
+                (folder / 'binary').write_bytes(folder.name.encode())
+            binary_alias, capture_alias = root / 'bin-latest', root / 'capture-latest'
+            binary_alias.symlink_to(original / 'binary')
+            capture_alias.symlink_to(original, target_is_directory=True)
+            manifest = dict(source={'commit': '1' * 40}, artifacts={
+                role: {'path': f'bin/{role}'}
+                for role in ('go-parser-acceptance', 'go-source-evidence', 'rust-source-evidence')
+            })
+            capture_digest = '1' * 64
+            argv = ['launcher', '--output', str(root / 'out'), '--evm-capture', 'base-follow', str(capture_alias),
+                    '--capture-sha256', str(capture_alias), capture_digest, '--parser-acceptance-bin', str(binary_alias),
+                    '--candidate-build-manifest', str(root / 'manifest.json'), '--candidate-build-manifest-sha256', '2' * 64]
+
+            def verify(_manifest, role, path):
+                self.assertEqual(role, 'go-parser-acceptance')
+                self.assertEqual(path, (original / 'binary').resolve())
+                binary_alias.unlink()
+                binary_alias.symlink_to(replacement / 'binary')
+                capture_alias.unlink()
+                capture_alias.symlink_to(replacement, target_is_directory=True)
+                return launcher.file_sha256(path)
+
+            def replay(path, _name, _target, binary, _pool_witness, _policy_dir, _timeout, *, capture_digest):
+                self.assertEqual(path, original.resolve())
+                self.assertEqual(binary, (original / 'binary').resolve())
+                self.assertEqual(capture_digest, '1' * 64)
+                return dict(status='PASSED', chain_key='evm:8453', pools=[], restart_replayed=False)
+
+            with patch.object(sys, 'argv', argv), patch.object(launcher, 'read_build_manifest', return_value=manifest), \
+                    patch.object(launcher, 'verify_build_artifact', verify), patch.object(launcher, 'run_evm', replay):
+                self.assertEqual(launcher.main(), 0)
+            summary = json.loads((root / 'out/summary.json').read_text())
+            self.assertEqual(summary['tools']['evm_parser_sha256'], launcher.file_sha256(original / 'binary'))
+
     def test_evm_capture_pin_is_checked_before_starting_the_parser(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
