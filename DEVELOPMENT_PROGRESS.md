@@ -676,6 +676,14 @@ Solana 私有 Bank 对与范围交接回执新增同提交的 `proto_commit`、`
 
 Go `source-evidence`、三项 Rust 定向回归、310 项 Python 验收、共享契约及服务边界测试通过，14 项可选 Python 测试跳过。解析主网覆盖仍为 13/16。剩余三组要求获批 Solana 主网同节点 Bank 与独立 finalized 见证，Base 旧固定窗口、实际独立故障域和八链同窗 SLO 仍待封版验收。
 
+### 解析阶段集中验收第六十六轮（2026-12-09）
+
+修复 Solana 已分配新 generation 或 canonical epoch、候选尚未提交时的撤权恢复。正常 owner 先暂停旧范围，按原快照准备撤权。Kafka 事务在开始前及提交前核对当前租约和 PostgreSQL 的精确前驱序号，并保留撤权单元原有的代际、快照和序号。提交后仅将 PostgreSQL 序号推进一步。重新打开写者时，从绑定的 Kafka Topic 核对旧基线和完整待提交记录。若撤权已提交，只补缺失的 PostgreSQL 投影，再应用原游标。 [写者恢复](chain-parser-rust/crates/solana-ingest/src/session.rs) [控制面投影](chain-parser-rust/crates/control/src/lib.rs)
+
+在真实本地 PostgreSQL 和 Kafka 中集中验收三条路径。在线撤权、本地已准备后的写者重新打开、Kafka 已提交但 PostgreSQL 尚未投影后的写者重新打开均通过。逐字节核对留存单元，已提交路径复用原 Kafka 游标；撤权后返回 `503`，后续新基线恢复可用。两种恢复均在同一测试进程中重新打开写者。Kafka Topic UUID 与 PostgreSQL 绑定一致，最终序号为 `8`、写者 epoch 为 `3`。隔离 PostgreSQL 的序号及租约负例通过，Rust 两个包的本地常规测试共 119 项通过，生成代码、共享契约和服务边界通过。 [真实联验](integration/artifacts/local/parser-round66/authority/report.json)
+
+主网解析覆盖维持 13/16。按业务流排期，当前只调度解析封版。Solana 主网同节点 Bank 与独立 finalized 见证、Base 固定窗口历史证明、独立故障域及八链同窗 SLO 通过后，使用已验收快照开启最佳兑换量计算。 [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

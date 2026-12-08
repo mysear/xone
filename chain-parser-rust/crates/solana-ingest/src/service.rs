@@ -671,7 +671,7 @@ impl Parser {
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?
                 .prepare(&unit)?;
-            let cursor = active.publish(pg, &self.config, unit).await?;
+            let cursor = active.publish_revocation(pg, &self.config, unit, &old).await?;
             self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?

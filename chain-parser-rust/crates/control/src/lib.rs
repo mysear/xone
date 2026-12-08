@@ -359,10 +359,65 @@ impl Postgres {
         }
         Ok(())
     }
+
+    /// Project an exact, already committed Kafka revocation. The caller checks
+    /// the immutable Unit against the committed predecessor on the bound topic.
+    pub async fn commit_revocation(&self, l: &Lease, predecessor: &SnapshotRef) -> Result<()> {
+        let next = revocation_next_sequence(l, predecessor)?;
+        let changed = self
+            .client()
+            .await?
+            .execute(
+                "WITH owned AS (
+                    SELECT chain_key FROM xone.chain_registry
+                    WHERE chain_key=$1 AND owner_service=$6 AND assignment_version=$7 FOR SHARE
+                 )
+                 UPDATE xone.chain_lease l SET journal_seq=$9
+                 FROM owned
+                 WHERE l.chain_key=owned.chain_key AND l.holder=$2 AND l.writer_epoch=$3
+                   AND l.online_generation=$4 AND l.canonical_epoch=$5
+                   AND l.expires_at>clock_timestamp() AND l.journal_seq IN ($8,$9)",
+                &[
+                    &l.chain,
+                    &l.holder,
+                    &i(l.writer_epoch)?,
+                    &i(l.generation)?,
+                    &i(l.canonical_epoch)?,
+                    &l.owner_service,
+                    &i(l.assignment)?,
+                    &i(predecessor.journal_seq)?,
+                    &next,
+                ],
+            )
+            .await
+            .map_err(|_| err("CONTROL_COMMIT_PROJECTION"))?;
+        if changed != 1 {
+            return Err(err("CONTROL_SCOPE_FENCE_CHANGED"));
+        }
+        Ok(())
+    }
+
     pub async fn release(&self, l: &Lease) -> Result<()> {
         self.client().await?.execute("UPDATE xone.chain_lease SET expires_at=clock_timestamp() WHERE chain_key=$1 AND holder=$2 AND writer_epoch=$3",&[&l.chain,&l.holder,&i(l.writer_epoch)?]).await.map_err(|_|err("CONTROL_RELEASE"))?;
         Ok(())
     }
+}
+
+fn revocation_next_sequence(l: &Lease, predecessor: &SnapshotRef) -> Result<i64> {
+    if predecessor.block.chain_key != l.chain
+        || predecessor.owner_service != l.owner_service
+        || predecessor.owner_assignment_version != l.assignment
+        || predecessor.journal_seq == 0
+        || !(1..=l.writer_epoch).contains(&predecessor.writer_epoch)
+        || !(1..=l.generation).contains(&predecessor.online_generation)
+        || !(1..=l.canonical_epoch).contains(&predecessor.canonical_epoch)
+    {
+        return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
+    }
+    i(predecessor
+        .journal_seq
+        .checked_add(1)
+        .ok_or_else(|| err("CONTROL_VERSION_RANGE"))?)
 }
 
 pub struct OwnerFence<'a> {
@@ -415,6 +470,31 @@ impl Postgres {
         )
         .await
     }
+
+    /// Authorize only the next revocation of the caller-verified Kafka
+    /// predecessor, under the active lease's exact authority.
+    pub async fn check_revocation_authority(
+        &self,
+        l: &Lease,
+        predecessor: &SnapshotRef,
+        remaining: u64,
+    ) -> Result<()> {
+        revocation_next_sequence(l, predecessor)?;
+        self.check_scope_authority(
+            l,
+            OwnerFence {
+                chain_key: &l.chain,
+                owner_service: &l.owner_service,
+                assignment: l.assignment,
+                generation: l.generation,
+                canonical_epoch: l.canonical_epoch,
+                journal_seq: Some(predecessor.journal_seq),
+            },
+            remaining,
+        )
+        .await
+    }
+
     pub async fn check_committed_reference(&self, l: &Lease, r: &SnapshotRef) -> Result<()> {
         if r.writer_epoch != l.writer_epoch {
             return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
@@ -473,6 +553,93 @@ mod tests {
         pg.committed(&lease, &reference).await.unwrap();
         pg.check_committed_reference(&lease, &reference).await.unwrap();
         (lease, reference)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn revocation_projects_only_the_exact_predecessor_under_current_lease() {
+        let pg = Postgres::open(&isolated_dsn(), true, Path::new("."))
+            .await
+            .unwrap();
+        let chain = format!("solana:control-revocation-{}", std::process::id());
+        let (old, predecessor) = commit_fixture(&pg, &chain).await;
+        let active = pg.allocate_baseline(&old, &predecessor).await.unwrap();
+        assert!(active.generation > predecessor.online_generation);
+        assert_eq!(active.journal_seq, predecessor.journal_seq);
+        assert_eq!(
+            pg.check_owner_fence(&active, &predecessor, 0)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_MISMATCH"
+        );
+        assert_eq!(
+            pg.check_revocation_authority(&old, &predecessor, 0)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_CHANGED"
+        );
+        assert_eq!(
+            pg.commit_revocation(&old, &predecessor).await.unwrap_err().0,
+            "CONTROL_SCOPE_FENCE_CHANGED"
+        );
+        pg.check_revocation_authority(&active, &predecessor, 1_000)
+            .await
+            .unwrap();
+        let mut wrong = predecessor.clone();
+        wrong.owner_assignment_version += 1;
+        assert_eq!(
+            pg.check_revocation_authority(&active, &wrong, 0)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_MISMATCH"
+        );
+        wrong = predecessor.clone();
+        wrong.journal_seq += 1;
+        assert_eq!(
+            pg.check_revocation_authority(&active, &wrong, 0)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_CHANGED"
+        );
+        assert_eq!(
+            pg.commit_revocation(&active, &wrong).await.unwrap_err().0,
+            "CONTROL_SCOPE_FENCE_CHANGED"
+        );
+
+        pg.commit_revocation(&active, &predecessor).await.unwrap();
+        pg.commit_revocation(&active, &predecessor).await.unwrap();
+        assert_eq!(
+            pg.check_revocation_authority(&active, &predecessor, 0)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_CHANGED"
+        );
+        let projected = pg.renew(&active, 120_000).await.unwrap();
+        assert_eq!(projected.journal_seq, predecessor.journal_seq + 1);
+        assert_eq!(projected.generation, active.generation);
+        assert_eq!(projected.canonical_epoch, active.canonical_epoch);
+        assert_eq!(projected.writer_epoch, active.writer_epoch);
+
+        let mut later = predecessor.clone();
+        later.writer_epoch = active.writer_epoch;
+        later.online_generation = active.generation;
+        later.canonical_epoch = active.canonical_epoch;
+        later.journal_seq += 2;
+        pg.committed(&active, &later).await.unwrap();
+        assert_eq!(
+            pg.commit_revocation(&active, &predecessor)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_CHANGED"
+        );
+        pg.check_committed_reference(&active, &later).await.unwrap();
+        pg.release(&active).await.unwrap();
     }
 
     async fn terminate_fixture_client(admin: &Client, closed: &Client) {

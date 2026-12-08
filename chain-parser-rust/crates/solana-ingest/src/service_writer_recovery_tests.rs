@@ -8,6 +8,7 @@ const GOOD_TOPIC: &str = "test.rust-startup-post-open-b";
 // empty and represents a configuration pointing to a different topic.
 const FINALIZED_TAKEOVER_TOPIC: &str = "test.rust-finalized-rpc-takeover";
 const EMPTY_REPLACEMENT_TOPIC: &str = "test.rust-replacement-cold";
+const OLD_GENERATION_REVOCATION_TOPIC: &str = "test.rust-old-generation-revocation";
 
 fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&Chain, &str)]) {
     let dsn_path =
@@ -49,6 +50,122 @@ async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
     takeover_tail(parser, FINALIZED_TAKEOVER_TOPIC)
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PG/Kafka via XONE_AUTHORITY_TEST_DSN_FILE and XONE_AUTHORITY_TEST_BROKER"]
+async fn solana_old_generation_revocation_projects_and_recovers() {
+    use xone_kafka_transport::{encode_unit, tail, KafkaProducer};
+
+    let topic = OLD_GENERATION_REVOCATION_TOPIC;
+    let (chain, _, rpc) = provider("old-generation-revocation", 0, 70).await;
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    configure_authority(&mut cfg, "revocation-recovery-owner".into(), &[(&chain, topic)]);
+    cfg.config.journal.request_timeout_ms = 30_000;
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    let pg = parser.control.get().unwrap();
+    let actor = parser.chain_actors[&chain.key].lock().await;
+    let read_tail = || {
+        let cfg = parser.config.clone();
+        tokio::task::spawn_blocking(move || {
+            tail(
+                &cfg.config.journal.kafka.brokers,
+                topic,
+                cfg.config.journal.max_payload_bytes,
+                128,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        })
+    };
+
+    for scenario in ["live", "prepared", "kafka-committed"] {
+        let committed = parser.current(&chain.key).unwrap();
+        let (intent, allocated) = {
+            let mut writer = parser.writers[&chain.key].lock().await;
+            let active = writer.as_mut().unwrap();
+            let mut unpublished = committed.clone();
+            unpublished.reference.canonical_epoch += 1;
+            active.baseline(pg, &parser.config, &mut unpublished).await.unwrap();
+            assert_eq!(unpublished.reference.journal_seq, committed.reference.journal_seq + 1);
+            assert!(active.lease.generation > committed.reference.online_generation);
+            assert!(active.lease.canonical_epoch > committed.reference.canonical_epoch);
+            assert!(pg.check_owner_fence(&active.lease, &committed.reference, 0).await.is_err());
+            (active.revocation(&committed).unwrap(), active.lease.clone())
+        };
+        let (before, before_cursor) = read_tail().await.unwrap();
+        assert_eq!(before.unwrap().snapshot, committed);
+
+        let existing_cursor = if scenario == "live" {
+            parser.revoke_scope(&chain).await.unwrap();
+            None
+        } else {
+            parser.stores[&chain.key].lock().unwrap().prepare(&intent).unwrap();
+            assert!(parser.current(&chain.key).is_err());
+            let already_committed = if scenario == "kafka-committed" {
+                // Stop at the real Kafka/PG boundary with the prepared intent on disk.
+                let cfg = parser.config.clone();
+                let transaction_id = format!("xone.canonical.{}", chain.key);
+                let unit = intent.clone();
+                Some(tokio::task::spawn_blocking(move || {
+                    let kafka = &cfg.config.journal.kafka;
+                    let connection = kafka.connection(&cfg.root).unwrap();
+                    let mut producer = KafkaProducer::open_with_connection(
+                        &connection,
+                        topic,
+                        &transaction_id,
+                        kafka.chunk_bytes,
+                        cfg.config.journal.max_payload_bytes,
+                        Duration::from_millis(kafka.transaction_timeout_ms),
+                    )
+                    .unwrap();
+                    producer.observe_topic_id().unwrap();
+                    producer.publish(&unit, || Ok(())).unwrap()
+                }).await.unwrap())
+            } else {
+                None
+            };
+            parser.recover_revocation(&chain).await.unwrap();
+            already_committed
+        };
+
+        let (tail, cursor) = read_tail().await.unwrap();
+        assert_eq!(encode_unit(&tail.unwrap()).unwrap(), encode_unit(&intent).unwrap());
+        assert!(cursor.offset > before_cursor.offset);
+        if let Some(existing_cursor) = existing_cursor {
+            assert_eq!(cursor, existing_cursor);
+        }
+        {
+            let store = parser.stores[&chain.key].lock().unwrap();
+            assert!(store.prepared().unwrap().is_none());
+            assert_eq!(store.previous().unwrap(), intent.snapshot.reference);
+        }
+        assert_eq!(chain_status(&parser, &chain.key).await, StatusCode::SERVICE_UNAVAILABLE);
+        {
+            let writer = parser.writers[&chain.key].lock().await;
+            let active = writer.as_ref().unwrap();
+            let projection = pg.renew(&active.lease, 120_000).await.unwrap();
+            assert_eq!(projection.journal_seq, intent.snapshot.reference.journal_seq);
+            assert_eq!(projection.generation, allocated.generation);
+            assert_eq!(projection.canonical_epoch, allocated.canonical_epoch);
+            if scenario != "live" {
+                assert!(projection.writer_epoch > allocated.writer_epoch);
+            }
+        }
+        parser.commit_snapshot(&chain, committed, true, None).await.unwrap();
+        let resumed = parser.current(&chain.key).unwrap().reference;
+        assert_eq!(resumed.journal_seq, intent.snapshot.reference.journal_seq + 1);
+        assert!(resumed.online_generation > allocated.generation);
+        assert_eq!(resumed.canonical_epoch, allocated.canonical_epoch);
+    }
+
+    drop(actor);
+    parser.close().await;
+    rpc.abort();
+    let _ = rpc.await;
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -93,6 +93,20 @@ fn may_bind_journal_topic(
     }
 }
 
+fn revocation_predecessor(unit: &Unit) -> Result<Snapshot> {
+    if unit.kind != "ONLINE_SCOPE_REVOKED" || unit.normalized_facts.is_some() {
+        return Err(err("REVOCATION_SCOPE_MISMATCH"));
+    }
+    let mut predecessor = unit.snapshot.clone();
+    predecessor.reference.journal_seq = predecessor
+        .reference
+        .journal_seq
+        .checked_sub(1)
+        .filter(|sequence| *sequence != 0)
+        .ok_or_else(|| err("REVOCATION_FLOOR_MISMATCH"))?;
+    Ok(predecessor)
+}
+
 impl Writer {
     pub(crate) async fn open(
         pg: &Postgres,
@@ -292,23 +306,29 @@ impl Writer {
                         {
                             return Err(err("PREPARED_JOURNAL_CONFLICT"));
                         }
+                        if p.kind == "ONLINE_SCOPE_REVOKED" && lease.journal_seq < actual.reference.journal_seq {
+                            let predecessor = revocation_predecessor(&p)?;
+                            if previous.as_ref() != Some(&predecessor.reference) || floor != actual.reference {
+                                return Err(err("REVOCATION_FLOOR_CONFLICT"));
+                            }
+                            // Kafka committed before the previous owner could project the
+                            // sequence. Use the proven cursor without a second Kafka write.
+                            tokio::time::timeout(budget, pg.commit_revocation(&lease, &predecessor.reference))
+                                .await
+                                .map_err(|_| err("CONTROL_DEADLINE"))??;
+                        }
                         recovery = Some(proof.cursor.clone());
                     }
                 }
                 if recovery.is_none() && p.kind == "ONLINE_SCOPE_REVOKED" {
                     if let Some(actual) = latest {
-                        let mut predecessor = p.snapshot.clone();
-                        predecessor.reference.journal_seq = predecessor
-                            .reference
-                            .journal_seq
-                            .checked_sub(1)
-                            .ok_or_else(|| err("SEQUENCE_OVERFLOW"))?;
+                        let predecessor = revocation_predecessor(&p)?;
                         if predecessor == actual.snapshot && actual.kind == "ONLINE_BASELINE_COMMIT"
                         {
                             // Recover the exact immutable intent under the newly acquired lease
                             // and Kafka transactional fence. Its original reference must match
                             // the committed predecessor; it is not a new old-writer proposal.
-                            retry = Some(p);
+                            retry = Some((p, actual.snapshot));
                         } else if actual.snapshot.reference.journal_seq
                             <= p.snapshot.reference.journal_seq
                             || actual.snapshot.reference.online_generation
@@ -328,8 +348,8 @@ impl Writer {
                 takeover: true,
                 renewed: acquire_started,
             };
-            if let Some(intent) = retry {
-                recovery = Some(writer.publish(pg, cfg, intent).await?);
+            if let Some((intent, predecessor)) = retry {
+                recovery = Some(writer.publish_revocation(pg, cfg, intent, &predecessor).await?);
             }
             if let (Some(standby), Some((journal_seq, offset))) = (standby, latest_progress) {
                 if let Some((anchor_offset, scan_start)) = warm {
@@ -433,16 +453,37 @@ impl Writer {
         gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
     ) -> Result<Cursor> {
         let reference = &unit.snapshot.reference;
-        if reference.writer_epoch != self.lease.writer_epoch {
-            let mut revocation = self.floor.clone();
-            revocation.journal_seq = revocation.journal_seq.checked_add(1)
-                .ok_or_else(|| err("SEQUENCE_OVERFLOW"))?;
-            // Takeover can replay the exact prepared revocation of the
-            // committed predecessor under its original journal reference.
-            if !self.takeover || unit.kind != "ONLINE_SCOPE_REVOKED" || *reference != revocation {
-                return Err(err("CONTROL_COMMIT_FENCE_MISMATCH"));
-            }
+        if reference.writer_epoch != self.lease.writer_epoch || unit.kind == "ONLINE_SCOPE_REVOKED" {
+            return Err(err("CONTROL_COMMIT_FENCE_MISMATCH"));
         }
+        self.publish_unit(pg, cfg, unit, None, gate).await
+    }
+
+    pub(super) async fn publish_revocation(
+        &mut self,
+        pg: &Postgres,
+        cfg: &Arc<ConfigSnapshot>,
+        unit: Unit,
+        predecessor: &Snapshot,
+    ) -> Result<Cursor> {
+        if predecessor.reference != self.floor
+            || (!self.takeover && predecessor.reference.writer_epoch != self.lease.writer_epoch)
+            || revocation_predecessor(&unit)? != *predecessor
+        {
+            return Err(err("REVOCATION_FLOOR_MISMATCH"));
+        }
+        self.publish_unit(pg, cfg, unit, Some(predecessor.reference.clone()), |_| Ok(()))
+            .await
+    }
+
+    async fn publish_unit(
+        &mut self,
+        pg: &Postgres,
+        cfg: &Arc<ConfigSnapshot>,
+        unit: Unit,
+        predecessor: Option<SnapshotRef>,
+        gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
+    ) -> Result<Cursor> {
         let mut producer = self
             .producer
             .take()
@@ -452,16 +493,20 @@ impl Writer {
         let lease = self.lease.clone();
         let config = cfg.clone();
         let work_unit = unit.clone();
+        let committed_predecessor = predecessor.clone();
         let (producer, result) = tokio::task::spawn_blocking(move || {
             let result = producer.publish(&work_unit, || {
                 handle.block_on(async {
                     tokio::time::timeout(
                         Duration::from_millis(config.config.control.renewal_ms),
-                        control.check_owner_fence(
-                            &lease,
-                            &work_unit.snapshot.reference,
-                            config.config.control.min_commit_remaining_ms,
-                        ),
+                        async {
+                            let remaining = config.config.control.min_commit_remaining_ms;
+                            if let Some(predecessor) = &committed_predecessor {
+                                control.check_revocation_authority(&lease, predecessor, remaining).await
+                            } else {
+                                control.check_owner_fence(&lease, &work_unit.snapshot.reference, remaining).await
+                            }
+                        },
                     )
                     .await
                     .map_err(|_| err("CONTROL_DEADLINE"))?
@@ -476,7 +521,13 @@ impl Writer {
         let cursor = result?;
         tokio::time::timeout(
             Duration::from_millis(cfg.config.control.renewal_ms),
-            pg.committed(&self.lease, &unit.snapshot.reference),
+            async {
+                if let Some(predecessor) = &predecessor {
+                    pg.commit_revocation(&self.lease, predecessor).await
+                } else {
+                    pg.committed(&self.lease, &unit.snapshot.reference).await
+                }
+            },
         )
         .await
         .map_err(|_| err("CONTROL_DEADLINE"))??;
