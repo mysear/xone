@@ -91,14 +91,32 @@ read. The directory entry cap is derived from max_banks/max_sessions; size each
 exporter bank window/session budget to cover the receiver's rotation and audit
 windows. Insufficient budgets stop export rather than delete protected proofs.
 
-The Parser's optional `yellowstone.<chain>.catalog_discovery` finds standard
-Raydium CPMM pools for configured `token_pairs` under the AMM config of an
-active `template_pool_id`. Set `interval_ms`, `max_dynamic_pools`, and the
-chain's independent `finalized_witness_rpc_urls`. Token pairs use ascending
-decoded mint bytes. Discovery takes one spare native session when available.
-The native source attests each request's own accounts, allowing existing scope
-to continue while a new scope seeds its parent. Once qualified, the pool is
-eligible for a later normal frozen Bank and Yellowstone owner commit.
+The Parser's optional `yellowstone.<chain>.catalog_discovery` accepts one
+`template_pool_id` with `token_pairs` or multiple entries in `templates`.
+Each entry uses an active operator-approved pool as its template. Standard
+pool addresses are derived from `token_pairs`. An entry in `explicit_pools`
+supplies `pool_id` and `token_pair` for layouts that need the actual address,
+such as a nonstandard CPMM pool, a custom-seed CLMM pool, or an adaptive
+Whirlpool whose fee tier differs from its tick spacing. Mints use ascending
+decoded bytes. Set `interval_ms`, `max_dynamic_pools`, and the chain's
+independent `finalized_witness_rpc_urls`.
+
+Discovery takes one spare native session and qualifies the full dependency
+scope in a frozen Bank. The source attests each request's own accounts,
+allowing existing scopes to continue while a new request seeds its parent.
+Only a later normal frozen Bank and Yellowstone owner commit can publish the
+pool. A discovered CLMM or Whirlpool pool whose tick leaves its window must
+qualify the new dependency window in another frozen Bank.
+
+An authenticated request to `/internal/chains/{chain}/discovery-evidence/{pool}/{phase}`
+exports the earliest retained or latest proof with `phase` set to `first` or
+`latest`. The export contains the original manifest bytes, effective catalog,
+qualification policy, and recorded finalized witness. This evidence is stored
+atomically with discovery. The proof budget uses the chain's `max_catalog_pools`
+and `max_wal_bytes`. Under pressure it releases the oldest inactive pool's
+proofs first. To replay an exported report without the owner database, use
+`source-evidence-rust --verify-discovery --config FILE --chain KEY --evidence FILE --checksum SHA256`
+with the independently retained digest of the full export.
 
 Retained native banks are re-attested for new receiver sessions within the bank
 and byte window; no old receiver sequence is reused. Configure that window to

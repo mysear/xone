@@ -1,5 +1,15 @@
 //! RPC supplies addresses and prospective dependencies. Qualification reads all
 //! of them from one native frozen Bank before the normal stream can request them.
+#[path = "catalog_discovery_clmm.rs"]
+mod catalog_discovery_clmm;
+#[path = "catalog_discovery_cpmm.rs"]
+mod catalog_discovery_cpmm;
+#[path = "catalog_discovery_evidence.rs"]
+mod catalog_discovery_evidence;
+#[path = "catalog_discovery_orca.rs"]
+mod catalog_discovery_orca;
+pub use catalog_discovery_evidence::verify_discovery_export;
+
 use super::{normal_stream::SourceRegistration, Parser, Store};
 use crate::{
     bank_manifest::{AdmittedCatalog, BankManifest, VerifiedManifest},
@@ -7,9 +17,10 @@ use crate::{
     rpc::{self, FinalizedBankWitness, Rpc},
     stream::{AccountCompletion, BankId, CommittedBank, ExpectedAccountVersion, SourceSession},
 };
+use catalog_discovery_evidence::DiscoveryEvidence;
 use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -81,8 +92,15 @@ impl DiscoveryCatalog {
         })
     }
 
-    fn persist(&self, db: &mut Store) -> Result<()> {
+    fn persist(
+        &self,
+        db: &mut Store,
+        id: &str,
+        evidence: DiscoveryEvidence,
+        cfg: &YellowstoneConfig,
+    ) -> Result<()> {
         let mut batch = WriteBatch::default();
+        evidence.stage(db, id, &self.pools, cfg, &mut batch)?;
         batch.put(
             CATALOG_KEY,
             serde_json::to_vec(self).map_err(|_| err("SOLANA_DISCOVERY_CATALOG_ENCODING"))?,
@@ -139,19 +157,23 @@ impl Parser {
         let Some(policy) = &cfg.catalog_discovery else {
             return;
         };
-        let mut pair_index = 0;
+        let candidates = policy.candidates().collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return;
+        }
+        let mut candidate_index = 0;
         loop {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|closed| *closed) => return,
                 _ = tokio::time::sleep(Duration::from_millis(policy.interval_ms)) => {},
             }
-            let index = pair_index;
-            pair_index = (pair_index + 1) % policy.token_pairs.len();
+            let candidate = candidates[candidate_index];
+            candidate_index = (candidate_index + 1) % candidates.len();
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|closed| *closed) => return,
-                result = self.discover_cpmm_pool(chain, cfg, policy, &policy.token_pairs[index]) => result,
+                result = self.discover_pool(chain, cfg, policy, candidate) => result,
             };
             if let Err(error) = result {
                 self.logger.event(
@@ -165,12 +187,12 @@ impl Parser {
         }
     }
 
-    async fn discover_cpmm_pool(
+    async fn discover_pool(
         &self,
         chain: &Chain,
         cfg: &YellowstoneConfig,
         policy: &SolanaCatalogDiscovery,
-        pair: &[String; 2],
+        (template_id, pair, explicit_id): (&str, &[String; 2], Option<&str>),
     ) -> Result<()> {
         let status = self.stream_status(&chain.key)?;
         let Some(floor) = status
@@ -189,36 +211,41 @@ impl Parser {
             operator_identity,
             discovered,
         } = self.load_runtime_catalog(chain, cfg)?;
-        if discovered.len() >= policy.max_dynamic_pools
-            || catalog.pools.len() >= cfg.max_catalog_pools
-        {
-            return Ok(());
-        }
         let template = catalog
             .pools
             .iter()
-            .find(|pool| {
-                pool.id == policy.template_pool_id
-                    && !discovered.contains_key(&pool.id)
-                    && matches!(
-                        pool.protocol.as_str(),
-                        xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE
-                    )
-            })
+            .find(|pool| pool.id == template_id && !discovered.contains_key(&pool.id))
             .ok_or_else(|| err("SOLANA_DISCOVERY_TEMPLATE"))?;
         let target = self.scope_target(chain, &catalog.chain(chain), &discovered)?;
-        // The active template already budgets the locked program, Token program,
-        // shared AMM config and Clock. A scout adds just the candidate dependencies.
         if !target.pools.iter().any(|pool| pool.id == template.id) {
             return Err(err("SOLANA_DISCOVERY_TEMPLATE_NOT_ACTIVE"));
         }
-        let mut pool = cpmm_candidate(template, pair)?;
-        if catalog.pools.iter().any(|known| known.id == pool.id) {
+        let family = DiscoveryFamily::from_template(template)?;
+        let id = match explicit_id {
+            Some(id) => id.to_owned(),
+            None => family.pool_id(template, pair)?,
+        };
+        let previous = catalog.pools.iter().find(|known| known.id == id);
+        if previous.is_some() && !discovered.contains_key(&id) {
             return Ok(());
         }
-        let Some(hint_slot) = self.cpmm_hint_slot(chain, cfg, &pool, floor).await? else {
+        if previous.is_none()
+            && (discovered.len() >= policy.max_dynamic_pools
+                || catalog.pools.len() >= cfg.max_catalog_pools)
+        {
+            return Ok(());
+        }
+        let Some((hint_slot, hint)) = self.discovery_hint(chain, cfg, &id, floor).await? else {
             return Ok(());
         };
+        let mut pool = family.build(template, pair, &id, explicit_id.is_some(), &hint)?;
+        if let Some(previous) = previous {
+            family.retain_window(previous, &mut pool, &hint)?;
+            pool.fee_numerator = previous.fee_numerator;
+            if hash(previous)? == hash(&pool)? && self.has_discovery_evidence(chain, &id)? {
+                return Ok(());
+            }
+        }
 
         let mut probe_chain = catalog.chain(chain);
         probe_chain.pools = vec![pool.clone()];
@@ -227,8 +254,8 @@ impl Parser {
         if scope.len() > cfg.max_stream_updates {
             return Err(err("SOLANA_DISCOVERY_ACCOUNT_LIMIT"));
         }
-        let (proof, bank) = self
-            .probe_cpmm_bank(cfg, source, &catalog, &probe_chain, hint_slot)
+        let (proof, bank, manifest_bytes) = self
+            .probe_discovery_bank(cfg, source, &catalog, &probe_chain, hint_slot)
             .await?;
         let timestamp_ms = proof.manifest.timestamp_ms;
         let now = now_ms();
@@ -237,9 +264,20 @@ impl Parser {
         {
             return Err(err("SOLANA_DISCOVERY_BANK_STALE"));
         }
+        let native_account = native_pool_account(&bank, &id)?;
+        let mut native_pool =
+            family.build(template, pair, &id, explicit_id.is_some(), &native_account)?;
+        family.retain_window(&pool, &mut native_pool, &native_account)?;
+        // The hint can lag the frozen Bank. Use only a dependency window that
+        // the native proof actually contains and whose shape the Bank confirms.
+        let witnessed_scope = rpc::required_scope(&probe_chain)?;
+        probe_chain.pools[0] = native_pool.clone();
+        if witnessed_scope != rpc::required_scope(&probe_chain)? {
+            return Err(err("SOLANA_DISCOVERY_DEPENDENCIES_MOVED"));
+        }
         let snapshot = rpc::snapshot_from_bank(&probe_chain, &bank, timestamp_ms)?;
         snapshot.validate(&chain.owner_service, chain.assignment_version)?;
-        pool.fee_numerator = snapshot.pools[0].fee_numerator;
+        native_pool.fee_numerator = snapshot.pools[0].fee_numerator;
         let finalized = self
             .rpc
             .finalized_bank_witness(
@@ -251,7 +289,7 @@ impl Parser {
             )
             .await?;
         let qualified = QualifiedPool {
-            pool,
+            pool: native_pool,
             native_manifest_sha256: hash(&proof.manifest)?,
             finalized,
         };
@@ -265,19 +303,28 @@ impl Parser {
         self.check_owner_authority(chain, lease.as_ref()).await?;
         let current = self.load_runtime_catalog(chain, cfg)?;
         if current.operator_identity != operator_identity
-            || current
-                .catalog
-                .pools
-                .iter()
-                .any(|p| p.id == qualified.pool.id)
-            || current.discovered.len() >= policy.max_dynamic_pools
-            || current.catalog.pools.len() >= cfg.max_catalog_pools
+            || self.stream_status(&chain.key)?.source_id != source.source_id
         {
             return Ok(());
         }
         // Validate the actual effective catalog before making it visible to the owner.
         let mut effective = current.catalog;
-        effective.pools.push(qualified.pool.clone());
+        if let Some(previous) = effective.pools.iter_mut().find(|pool| pool.id == id) {
+            let Some(slot) = current.discovered.get(&id) else {
+                return Ok(());
+            };
+            if qualified.finalized.slot <= *slot {
+                return Ok(());
+            }
+            *previous = qualified.pool.clone();
+        } else {
+            if current.discovered.len() >= policy.max_dynamic_pools
+                || effective.pools.len() >= cfg.max_catalog_pools
+            {
+                return Ok(());
+            }
+            effective.pools.push(qualified.pool.clone());
+        }
         self.validate_admitted_catalog(chain, &effective)?;
         if serde_json::to_vec(&effective)
             .map_err(|_| err("SOLANA_DISCOVERY_CATALOG_ENCODING"))?
@@ -296,8 +343,19 @@ impl Parser {
         )?;
         let id = qualified.pool.id.clone();
         let slot = qualified.finalized.slot;
+        let evidence = DiscoveryEvidence::new(
+            &qualified,
+            catalog,
+            template_id,
+            &proof.manifest,
+            operator_identity,
+            manifest_bytes,
+            discovered.keys().cloned().collect(),
+            cfg,
+            explicit_id.is_some(),
+        )?;
         overlay.pools.insert(id.clone(), qualified);
-        overlay.persist(&mut db)?;
+        overlay.persist(&mut db, &id, evidence, cfg)?;
         self.logger.event(
             "info",
             "solana_catalog_pool_qualified",
@@ -308,14 +366,15 @@ impl Parser {
         Ok(())
     }
 
-    async fn cpmm_hint_slot(
+    async fn discovery_hint(
         &self,
         chain: &Chain,
         cfg: &YellowstoneConfig,
-        pool: &PoolConfig,
+        id: &str,
         floor: u64,
-    ) -> Result<Option<u64>> {
-        let params = json!([pool.id, {"encoding":"base64", "commitment":"finalized", "minContextSlot":floor}]);
+    ) -> Result<Option<(u64, RpcAccount)>> {
+        let params =
+            json!([id, {"encoding":"base64", "commitment":"finalized", "minContextSlot":floor}]);
         let rpc = Rpc {
             http: self.rpc.http.clone(),
             max_bytes: self.rpc.max_bytes.min(16 * 1024),
@@ -344,22 +403,22 @@ impl Parser {
                 if value.is_null() {
                     return Ok(None);
                 }
-                if cpmm_hint_matches(value, pool) {
-                    return Ok(Some(slot));
+                if let Ok(account) = RpcAccount::decode(value) {
+                    return Ok(Some((slot, account)));
                 }
             }
         }
         Err(err("SOLANA_DISCOVERY_HINT_UNAVAILABLE"))
     }
 
-    async fn probe_cpmm_bank(
+    async fn probe_discovery_bank(
         &self,
         cfg: &YellowstoneConfig,
         source: &YellowstoneSourceConfig,
         catalog: &AdmittedCatalog,
         probe: &Chain,
         from: u64,
-    ) -> Result<(VerifiedManifest, CommittedBank)> {
+    ) -> Result<(VerifiedManifest, CommittedBank, Vec<u8>)> {
         let session = format!(
             "scout-{:x}-{:x}-{:x}",
             now_ms(),
@@ -391,16 +450,18 @@ impl Parser {
             let input = Arc::clone(&probe_inputs);
             let directory = directory.clone();
             let read = tokio::task::spawn_blocking(
-                move || -> Result<Option<(VerifiedManifest, CommittedBank)>> {
+                move || -> Result<Option<(VerifiedManifest, CommittedBank, Vec<u8>)>> {
                     let (cfg, probe, catalog, source) = input.as_ref();
                     let Some((path, bank)) = latest_probe(&directory, &source.session_id, from)?
                     else {
                         return Ok(None);
                     };
+                    let bytes =
+                        crate::bank_manifest::read_bounded_bytes(&path, cfg.max_manifest_bytes)?;
                     let mut proof =
-                        BankManifest::load_live(&path, cfg, probe, catalog, source, &bank)?;
+                        BankManifest::load_live_bytes(&bytes, cfg, probe, catalog, source, &bank)?;
                     let bank = reconstruct_probe_bank(&mut proof)?;
-                    Ok(Some((proof, bank)))
+                    Ok(Some((proof, bank, bytes)))
                 },
             );
             if let Some(proven) = tokio::time::timeout_at(deadline, read)
@@ -419,11 +480,94 @@ impl Parser {
     }
 }
 
-fn cpmm_hint_matches(value: &Value, pool: &PoolConfig) -> bool {
-    let Ok(account) = RpcAccount::decode(value) else {
-        return false;
-    };
-    let data = account.data;
+fn native_pool_account(bank: &CommittedBank, id: &str) -> Result<RpcAccount> {
+    let account = bank
+        .accounts
+        .get(&pubkey(id)?)
+        .ok_or_else(|| err("SOLANA_DISCOVERY_POOL_ACCOUNT_MISSING"))?;
+    Ok(RpcAccount {
+        owner: bs58::encode(account.owner).into_string(),
+        data: account.data.clone(),
+        executable: account.executable,
+        lamports: account.lamports,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum DiscoveryFamily {
+    Cpmm,
+    Clmm,
+    Whirlpool,
+}
+
+impl DiscoveryFamily {
+    fn from_template(template: &PoolConfig) -> Result<Self> {
+        match template.protocol.as_str() {
+            xone_domain::raydium::PROFILE | xone_domain::raydium::LEGACY_PROFILE => Ok(Self::Cpmm),
+            family if family.starts_with("raydium-clmm-") => Ok(Self::Clmm),
+            family if family.starts_with("orca-whirlpools-") => Ok(Self::Whirlpool),
+            _ => Err(err("SOLANA_DISCOVERY_TEMPLATE_PROTOCOL")),
+        }
+    }
+
+    fn pool_id(self, template: &PoolConfig, pair: &[String; 2]) -> Result<String> {
+        match self {
+            Self::Cpmm => Ok(cpmm_candidate(template, pair)?.id),
+            Self::Clmm => catalog_discovery_clmm::pool_id(template, pair),
+            Self::Whirlpool => catalog_discovery_orca::pool_id(template, pair),
+        }
+    }
+
+    fn build(
+        self,
+        template: &PoolConfig,
+        pair: &[String; 2],
+        id: &str,
+        explicit: bool,
+        account: &RpcAccount,
+    ) -> Result<PoolConfig> {
+        match self {
+            Self::Cpmm if explicit && id != cpmm_candidate(template, pair)?.id => {
+                catalog_discovery_cpmm::build(template, pair, id, account)
+            }
+            Self::Cpmm => {
+                let pool = cpmm_candidate(template, pair)?;
+                if pool.id != id || !cpmm_hint_matches(account, &pool) {
+                    return Err(err("SOLANA_DISCOVERY_POOL_LAYOUT"));
+                }
+                Ok(pool)
+            }
+            Self::Clmm => catalog_discovery_clmm::build(template, pair, id, account),
+            Self::Whirlpool => catalog_discovery_orca::build(template, pair, id, account),
+        }
+    }
+
+    fn retain_window(
+        self,
+        old: &PoolConfig,
+        candidate: &mut PoolConfig,
+        account: &RpcAccount,
+    ) -> Result<()> {
+        match self {
+            Self::Clmm if crate::raydium_clmm::refreshed_tick_window(old, account)?.is_none() => {
+                if let (Some(old), Some(new)) = (&old.raydium_clmm, &mut candidate.raydium_clmm) {
+                    new.tick_array_starts.clone_from(&old.tick_array_starts);
+                }
+            }
+            Self::Whirlpool if crate::orca::refreshed_tick_window(old, account)?.is_none() => {
+                if let (Some(old), Some(new)) = (&old.orca_whirlpool, &mut candidate.orca_whirlpool)
+                {
+                    new.tick_array_starts.clone_from(&old.tick_array_starts);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn cpmm_hint_matches(account: &RpcAccount, pool: &PoolConfig) -> bool {
+    let data = &account.data;
     if account.owner != rpc::CPMM_PROGRAM
         || account.executable
         || account.lamports == 0

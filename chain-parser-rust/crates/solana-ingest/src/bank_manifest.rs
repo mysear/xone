@@ -30,6 +30,12 @@ pub fn read_bounded<T: serde::de::DeserializeOwned>(path: &Path, max: usize) -> 
 }
 
 fn read_bounded_with_len<T: serde::de::DeserializeOwned>(path: &Path, max: usize) -> Result<(T, usize)> {
+    let bytes = read_bounded_bytes(path, max)?;
+    let value = serde_json::from_slice(&bytes).map_err(|_| err("BANK_AUTHORITY_SCHEMA"))?;
+    Ok((value, bytes.len()))
+}
+
+pub(crate) fn read_bounded_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path).map_err(|error| {
         err(if error.kind() == std::io::ErrorKind::NotFound {
             "BANK_AUTHORITY_UNAVAILABLE"
@@ -51,8 +57,7 @@ fn read_bounded_with_len<T: serde::de::DeserializeOwned>(path: &Path, max: usize
     if bytes.len() > max {
         return Err(err("BANK_AUTHORITY_LIMIT"));
     }
-    let value = serde_json::from_slice(&bytes).map_err(|_| err("BANK_AUTHORITY_SCHEMA"))?;
-    Ok((value, bytes.len()))
+    Ok(bytes)
 }
 impl AdmittedCatalog {
     pub fn load(path: &Path, chain: &Chain, cfg: &YellowstoneConfig) -> Result<Self> {
@@ -202,7 +207,19 @@ impl BankManifest {
         source: &SourceSession,
         bank: &BankId,
     ) -> Result<VerifiedManifest> {
-        let proof = Self::load(path, config, chain, catalog, source, bank)?;
+        let bytes = read_bounded_bytes(path, config.max_manifest_bytes)?;
+        Self::load_live_bytes(&bytes, config, chain, catalog, source, bank)
+    }
+
+    pub(crate) fn load_live_bytes(
+        bytes: &[u8],
+        config: &YellowstoneConfig,
+        chain: &Chain,
+        catalog: &AdmittedCatalog,
+        source: &SourceSession,
+        bank: &BankId,
+    ) -> Result<VerifiedManifest> {
+        let proof = Self::load_bytes(bytes, config, chain, catalog, source, bank)?;
         if config.require_native_transaction_witness && proof.manifest.native_transactions.is_none() {
             return Err(err("BANK_NATIVE_TRANSACTION_WITNESS_REQUIRED"));
         }
@@ -223,7 +240,23 @@ impl BankManifest {
         source: &SourceSession,
         bank: &BankId,
     ) -> Result<VerifiedManifest> {
-        let (m, source_bytes): (Self, _) = read_bounded_with_len(path, config.max_manifest_bytes)?;
+        let bytes = read_bounded_bytes(path, config.max_manifest_bytes)?;
+        Self::load_bytes(&bytes, config, chain, catalog, source, bank)
+    }
+
+    pub(crate) fn load_bytes(
+        bytes: &[u8],
+        config: &YellowstoneConfig,
+        chain: &Chain,
+        catalog: &AdmittedCatalog,
+        source: &SourceSession,
+        bank: &BankId,
+    ) -> Result<VerifiedManifest> {
+        let source_bytes = bytes.len();
+        if source_bytes > config.max_manifest_bytes {
+            return Err(err("BANK_AUTHORITY_LIMIT"));
+        }
+        let m: Self = serde_json::from_slice(bytes).map_err(|_| err("BANK_AUTHORITY_SCHEMA"))?;
         if !matches!(m.version, 1..=5)
             || m.chain_key != chain.key
             || m.genesis_hash != chain.genesis_hash

@@ -76,7 +76,7 @@ impl FinalizedBankWitness {
     }
 }
 
-fn source_fingerprint(url: &str) -> String {
+pub(crate) fn source_fingerprint(url: &str) -> String {
     hex::encode(Sha256::digest(url.as_bytes()))
 }
 

@@ -564,14 +564,51 @@ pub struct ArchiveRetention {
     pub max_segments: usize,
     pub max_bytes: u64,
 }
-/// Bounded current-account discovery under one operator-approved CPMM deployment.
+/// Bounded current-account discovery under operator-approved deployments.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolanaCatalogDiscovery {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template_pool_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_pairs: Vec<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<SolanaDiscoveryTemplate>,
     pub interval_ms: u64,
     pub max_dynamic_pools: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolanaDiscoveryTemplate {
+    pub template_pool_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_pairs: Vec<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_pools: Vec<SolanaDiscoveryAddress>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolanaDiscoveryAddress {
+    pub pool_id: String,
+    pub token_pair: [String; 2],
+}
+
+impl SolanaCatalogDiscovery {
+    pub fn candidates(&self) -> impl Iterator<Item = (&str, &[String; 2], Option<&str>)> {
+        self.token_pairs
+            .iter()
+            .map(|pair| (self.template_pool_id.as_str(), pair, None))
+            .chain(self.templates.iter().flat_map(|template| {
+                let id = template.template_pool_id.as_str();
+                template.token_pairs.iter().map(move |pair| (id, pair, None)).chain(
+                    template.explicit_pools.iter().map(move |entry| {
+                        (id, &entry.token_pair, Some(entry.pool_id.as_str()))
+                    }),
+                )
+            }))
+    }
 }
 
 /// Explicit per-chain budgets. A public/self-hosted Geyser needs no token.
@@ -710,18 +747,31 @@ impl YellowstoneConfig {
         }
         if let Some(discovery) = &self.catalog_discovery {
             if self.finalized_witness_rpc_urls.is_empty()
-                || !(1..=64).contains(&discovery.token_pairs.len())
+                || !(1..=64).contains(&discovery.candidates().take(65).count())
                 || !(1_000..=300_000).contains(&discovery.interval_ms)
                 || !(1..=32.min(self.max_catalog_pools)).contains(&discovery.max_dynamic_pools)
+                || discovery.template_pool_id.is_empty() != discovery.token_pairs.is_empty()
+                || discovery.templates.iter().any(|template| {
+                    template.token_pairs.is_empty() && template.explicit_pools.is_empty()
+                })
             {
                 return Err(fail());
             }
-            xone_domain::raydium::validate_pubkey(&discovery.template_pool_id)?;
             let mut pairs = std::collections::BTreeSet::new();
-            for [token0, token1] in &discovery.token_pairs {
+            let mut explicit = std::collections::BTreeSet::new();
+            for (template, [token0, token1], pool) in discovery.candidates() {
+                xone_domain::raydium::validate_pubkey(template)?;
                 let first = xone_domain::raydium::validate_pubkey(token0)?;
                 let second = xone_domain::raydium::validate_pubkey(token1)?;
-                if first >= second || !pairs.insert((first, second)) {
+                if first >= second {
+                    return Err(fail());
+                }
+                if let Some(pool) = pool {
+                    xone_domain::raydium::validate_pubkey(pool)?;
+                    if pool == template || !explicit.insert(pool) {
+                        return Err(fail());
+                    }
+                } else if !pairs.insert((template, first, second)) {
                     return Err(fail());
                 }
             }

@@ -24,6 +24,7 @@ mod normal_stream;
 pub use normal_stream::{StreamEvidence, StreamStatus};
 #[path = "catalog_discovery.rs"]
 mod catalog_discovery;
+pub use catalog_discovery::verify_discovery_export;
 #[path = "service_checkpoint.rs"]
 mod checkpoint;
 #[path = "service_scope_runtime.rs"]
@@ -677,6 +678,10 @@ impl Parser {
                 "/internal/chains/{chain}/history-native-bank-pair/{first_segment}/{first_checksum}/{first_slot}/{first_hash}/{second_segment}/{second_checksum}/{second_slot}/{second_hash}",
                 get(history_native_bank_pair_across_segments),
             )
+            .route(
+                "/internal/chains/{chain}/discovery-evidence/{pool}/{phase}",
+                get(discovery_evidence),
+            )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
             .route("/internal/chains/{chain}/baseline", get(baseline))
             .route("/internal/chains/{chain}/quote-head", get(quote_head))
@@ -799,12 +804,34 @@ impl Parser {
 fn failure(e: xone_domain::Error) -> (StatusCode, Json<Value>) {
     let status = match e.0.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
-        "UNKNOWN_CHAIN" => StatusCode::NOT_FOUND,
-        "INVALID_CURSOR" => StatusCode::BAD_REQUEST,
+        "UNKNOWN_CHAIN" | "SOLANA_DISCOVERY_EVIDENCE_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "INVALID_CURSOR" | "SOLANA_DISCOVERY_EVIDENCE_REQUEST" => StatusCode::BAD_REQUEST,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     (status, Json(json!({"error":e.0})))
 }
+
+async fn discovery_evidence(
+    State(s): State<Parser>,
+    headers: HeaderMap,
+    Path((chain, pool, phase)): Path<(String, String, String)>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    if s.config.token.is_empty() {
+        return Err(failure(err("UNAUTHORIZED")));
+    }
+    s.authorize(&headers).map_err(failure)?;
+    let permit = s.archived_bank_reads.get(&chain).ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?
+        .clone().try_lock_owned().map_err(|_| failure(err("WAL_ARCHIVED_BANK_READ_BUSY")))?;
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        s.read_discovery_evidence(&chain, &pool, &phase)
+    });
+    tokio::time::timeout(Duration::from_secs(30), work).await
+        .map_err(|_| failure(err("WAL_ARCHIVED_BANK_DEADLINE")))?
+        .map_err(|_| failure(err("WAL_SEGMENT_WORKER")))?
+        .map(|body| ([(CONTENT_TYPE, "application/json")], body)).map_err(failure)
+}
+
 async fn startup(State(s): State<Parser>) -> impl IntoResponse {
     let started = s.started.load(Ordering::Acquire);
     (

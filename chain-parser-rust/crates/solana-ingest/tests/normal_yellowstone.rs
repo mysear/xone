@@ -1365,13 +1365,21 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
     stream.catalog_discovery = Some(xone_config::SolanaCatalogDiscovery {
         template_pool_id: fixture.pool.id,
         token_pairs: vec![[fixture.pool.token0, fixture.pool.token1]],
+        templates: vec![],
         interval_ms: 1_000,
         max_dynamic_pools: 1,
     });
+    h.cfg.token = "test-discovery-evidence".into();
 
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
+    let client = reqwest::Client::new();
+    let token = h.cfg.token.clone();
+    let baseline_url = format!("{url}/internal/chains/solana:localnet/baseline");
+    let first_url = format!("{url}/internal/chains/solana:localnet/discovery-evidence/{CANDIDATE}/first");
+    let read_baseline = || client.get(&baseline_url).bearer_auth(&token).send();
+    assert_eq!(client.get(&first_url).bearer_auth(&token).send().await.unwrap().status(), 404);
     let publish_manifest = |h: &mut Harness, first: &Connection, slot: u64, request: &Value| {
         raydium_fixture::put_u64(&mut h.accounts.get_mut(raydium_fixture::CLOCK).unwrap().data, 0, slot);
         let mut manifest = h.manifest(first, slot);
@@ -1405,14 +1413,37 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
-    let before: Value = baseline(&url).await.error_for_status().unwrap().json().await.unwrap();
+    let before: Value = read_baseline().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(before["pools"].as_array().unwrap().len(), 1);
     publish_manifest(&mut h, &initial, 101, &scout_request);
     tokio::time::timeout(Duration::from_secs(3), async {
-        while baseline(&url).await.status().is_success() {
+        while read_baseline().await.unwrap().status().is_success() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
+    let scout_id = scout_request["session_id"].as_str().unwrap();
+    let scout_manifest = std::fs::read_dir(&native).unwrap().flatten().map(|entry| entry.path()).find(|path| {
+        path.file_name().unwrap().to_string_lossy().starts_with(&format!("{scout_id}-101-"))
+            && path.extension().is_some_and(|ext| ext == "json")
+    }).unwrap();
+    let original_bytes = std::fs::read(&scout_manifest).unwrap();
+    std::fs::remove_file(&scout_manifest).unwrap();
+    assert_eq!(client.get(&first_url).send().await.unwrap().status(), 401);
+    let retained_bytes = client.get(&first_url).bearer_auth(&token).send().await.unwrap()
+        .error_for_status().unwrap().bytes().await.unwrap();
+    let retained: Value = serde_json::from_slice(&retained_bytes).unwrap();
+    assert_eq!(retained["evidence"]["finalized"]["slot"], 101);
+    assert_eq!(retained["evidence"]["session_id"], scout_id);
+    assert_eq!(STANDARD.decode(retained["native_manifest_base64"].as_str().unwrap()).unwrap(), original_bytes);
+    let exported = h.directory.0.join("discovery-first.json");
+    std::fs::write(&exported, &retained_bytes).unwrap();
+    let mut stricter = h.cfg.clone();
+    stricter.config.yellowstone.get_mut("solana:localnet").unwrap().require_native_receipt_details_witness = true;
+    let checksum = hex::encode(Sha256::digest(&retained_bytes));
+    let revalidated = xone_solana_ingest::verify_discovery_export(&stricter, "solana:localnet", &exported, &checksum).unwrap();
+    let revalidated: Value = serde_json::from_str(&revalidated).unwrap();
+    assert_eq!(revalidated["snapshot"]["pools"][0]["pool_id"], CANDIDATE);
+    assert!(xone_solana_ingest::verify_discovery_export(&stricter, "solana:localnet", &exported, &"0".repeat(64)).is_err());
     initial.send.send(Ok(bytes(6, &[]))).await.unwrap();
     let expanded = h.connection().await;
     let expanded_request = request(&expanded.session);
@@ -1420,7 +1451,7 @@ async fn cpmm_discovery_admits_only_after_native_proof_and_a_new_owner_bank() {
     publish_manifest(&mut h, &expanded, 102, &expanded_request);
     h.send_block(&expanded, 102, true).await;
     wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(102)).await;
-    let after: Value = baseline(&url).await.error_for_status().unwrap().json().await.unwrap();
+    let after: Value = read_baseline().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(after["pools"].as_array().unwrap().len(), 2);
     assert!(after["pools"].as_array().unwrap().iter().any(|pool| pool["pool_id"] == CANDIDATE));
     parser.close().await;

@@ -43,7 +43,15 @@ Avalanche 为旧发现游标已经覆盖的结算区间保存独立补扫位置�
 
 Solana 的 `yellowstone.<chain>.catalog_discovery` 增加 Raydium CPMM 经典 SPL 标准 PDA 池的自动发现。使用已认可模板和指定交易对派生候选，从同源冻结 Bank 重建依赖，由独立 finalized RPC 核对后保存候选。正常 owner 在随后更晚的合格 Bank 再验证并发布。原生 exporter 按各会话要求的账户范围生成证据，使探查新池时已有范围仍可导出。CLMM、Orca 的动态 tick array 依赖以及 CPMM 首次探查的原始证明长期留存仍需补齐。 [候选发现](chain-parser-rust/crates/solana-ingest/src/catalog_discovery.rs) · [原生 exporter](chain-parser-rust/crates/bank-source/src/lib.rs)
 
-Go service 回归二进制、Rust 配置、原生 Bank exporter 和 Solana ingest 全目标编译通过，LFJ 采集脚本的 Python 语法和 Git 差异检查通过。非标准 CPMM 池发现继续待补。解析阶段代码齐备后统一运行功能与集成验收。
+上轮 Go service 回归二进制、Rust 配置、原生 Bank exporter 和 Solana ingest 全目标编译通过，LFJ 采集脚本的 Python 语法和 Git 差异检查通过。
+
+Solana 动态发现扩展至已批准部署下的经典 SPL Raydium CLMM 和 Orca Whirlpool。标准候选按模板配置和代币对派生。非标准 CPMM、自定义种子 CLMM 和使用独立 fee tier 的 Whirlpool 可提供显式池地址，仍按各程序核对身份和派生账户。动态池出窗后重新申请覆盖新 tick arrays 的冻结 Bank，留在旧范围内的 tick 移动复用现有窗口。所有候选依赖须由同一个冻结 Bank 证明，并经过更晚的正常 owner Bank 才发布。 [发现入口和协议分派](chain-parser-rust/crates/solana-ingest/src/catalog_discovery.rs)
+
+候选准入记录、首次和最新留存的原始 scout manifest、当时的有效目录及见证策略在同一批次写入 RocksDB。认证端点可导出证据，`source-evidence-rust --verify-discovery` 使用独立保存的导出摘要，在无 owner 数据库的环境重建 Bank 和池状态。容量达到上限后优先释放已退出当前目录的最旧证据。 [证据留存与复验](chain-parser-rust/crates/solana-ingest/src/catalog_discovery_evidence.rs) · [使用方式](chain-parser-rust/crates/bank-source/README.md)
+
+待补的解析代码包括运营目录中既有 CLMM、Whirlpool 池出旧 tick 窗口后的自动恢复，以及新旧账户范围切换时的连续性校验和目录原子晋升。当前扩大或移动范围会重新建立正常流，历史缺口按实际情况披露。 [正常流目录切换](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
+
+本轮配置与 Solana ingest 全目标、`source-evidence-rust` 二进制编译通过，格式和 Git 差异检查通过。新增原协议和原始证据归档回归留待解析阶段代码齐备后统一执行。
 
 2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 
