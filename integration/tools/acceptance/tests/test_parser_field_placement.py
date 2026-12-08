@@ -122,7 +122,7 @@ class ParserFieldPlacementTests(unittest.TestCase):
         self.receipts[pin] = read_runtime_receipt(path, pin, self.candidate, self.manifest_pin)
         return pin
 
-    def pin(self, **substitutions):
+    def pin(self, *, version=1, **substitutions):
         def entry(name, data):
             path = self.directory / f'{name}.json'
             return dict(path=path.name, sha256=artifact(path, data))
@@ -130,7 +130,7 @@ class ParserFieldPlacementTests(unittest.TestCase):
         documents = dict(pre=self.pre, survivor=self.survivor, infrastructure=self.infrastructure)
         documents.update({name: substitutions[name] for name in documents if name in substitutions})
         mounts = substitutions.get('mounts', self.mounts)
-        approval = dict(version=1, manifest_sha256=self.manifest_pin, capture_sha256=self.capture_pin,
+        approval = dict(version=version, manifest_sha256=self.manifest_pin, capture_sha256=self.capture_pin,
                         event_id=EVENT, nonce=NONCE, max_inventory_age_ms=5000, observer_clock_uncertainty_ms=2,
                         cluster_id=self.cluster, instances={role: dict(pod_uid=self.instances[role]['pod_uid'],
                                                                        state_path=self.mounts[role]['state_path'])
@@ -143,11 +143,24 @@ class ParserFieldPlacementTests(unittest.TestCase):
         return verify_parser_placement(self.approval_path, pin, self.capture, self.report, self.manifest_pin,
                                        self.capture_pin, self.sides, self.candidate, self.bindings, self.receipts)
 
+    def kv_mounts(self):
+        mounts = deepcopy(self.mounts)
+        for inode, mount in enumerate(mounts.values(), 1001):
+            mount.update(version=2, chain_key=self.report['chain_key'], kv_lock_kind='POSIX', kv_lock_inode=inode)
+        survivor = deepcopy(mounts['new'])
+        self.survivor_mount_at(survivor, self.closing + 210)
+        return dict(mounts, survivor=survivor)
+
+    def survivor_mount_at(self, mount, started):
+        mount['observation_unix_ns'] = self.interval(started, started + 10)
+        mount['runtime']['observation_unix_ns'] = self.interval(started + 2, started + 8)
+
     def test_binds_both_runtime_placements_and_reports_survivor_without_promoting_fault_domains(self):
         original = deepcopy(self.report)
         result = self.verify(self.pin())
         self.assertEqual(result['scope'], 'FIELD_PARSER_PLACEMENT')
         self.assertIs(result['parser_placement_verified'], True)
+        self.assertIs(result['parser_kv_mount_verified'], False)
         self.assertEqual(self.report, original)
         self.assertIs(self.report['physical_fault_domains_verified'], False)
 
@@ -185,6 +198,42 @@ class ParserFieldPlacementTests(unittest.TestCase):
         path.write_bytes(path.read_bytes() + b'\n')
         with self.assertRaises(ValueError):
             self.verify(pin)
+
+    def test_binds_both_chain_locks_and_the_unchanged_survivor_mount(self):
+        result = self.verify(self.pin(version=2, mounts=self.kv_mounts()))
+        self.assertIs(result['parser_placement_verified'], True)
+        self.assertIs(result['parser_kv_mount_verified'], True)
+        self.assertIs(self.report['physical_fault_domains_verified'], False)
+
+    def test_legacy_approval_can_verify_placement_with_a_single_v2_mount(self):
+        mounts = dict(self.mounts, old=self.kv_mounts()['old'])
+        result = self.verify(self.pin(mounts=mounts))
+        self.assertIs(result['parser_placement_verified'], True)
+        self.assertIs(result['parser_kv_mount_verified'], False)
+
+    def test_rejects_wrong_chain_bad_inode_and_unrecognized_kernel_lock_kind(self):
+        for field, bad in (('chain_key', 'evm:1'), ('kv_lock_inode', 0), ('kv_lock_kind', 'READ')):
+            mounts = self.kv_mounts()
+            mounts['old'][field] = bad
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.verify(self.pin(version=2, mounts=mounts))
+
+        mounts = dict(self.mounts, old=dict(self.kv_mounts()['old'], chain_key='solana:mainnet-beta'))
+        with self.assertRaises(ValueError):
+            self.verify(self.pin(mounts=mounts))
+
+    def test_rejects_changed_survivor_inode_and_observations_outside_its_approved_period(self):
+        mounts = self.kv_mounts()
+        mounts['survivor']['kv_lock_inode'] += 1
+        with self.assertRaises(ValueError):
+            self.verify(self.pin(version=2, mounts=mounts))
+
+        after_period = self.bindings['new'][0]['closing_unix_ns'] // NS_PER_MS + 10
+        for started in (self.closing - 30, after_period):
+            mounts = self.kv_mounts()
+            self.survivor_mount_at(mounts['survivor'], started)
+            with self.subTest(started=started), self.assertRaises(ValueError):
+                self.verify(self.pin(version=2, mounts=mounts))
 
 
 if __name__ == '__main__':

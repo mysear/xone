@@ -464,6 +464,14 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 
 为 `parser_field_release.py takeover` 附加 `--placement APPROVAL SHA256`。批准文件以 `version: 1` 固定 `manifest_sha256`、`capture_sha256`、`event_id`、`nonce`、`cluster_id`、`max_inventory_age_ms`、`observer_clock_uncertainty_ms` 和 `instances`，其中 `old` 与 `new` 各给出 `pod_uid`、`state_path`。`pre`、`survivor`、`infrastructure` 和 `mounts.old`、`mounts.new` 分别填相关回执的 `path` 和 `sha256`。集群身份与状态目录由部署验收方独立核对。放置结论覆盖开场时的旧主及从开场至结束留在同一运行实例的接管新主。实际 KV 文件对该卷的使用、获批磁盘或节点或可用区故障，以及 Kafka、PostgreSQL、RPC 和归档的剩余容量，仍须各自取证。
 
+##### 点验实际使用的链状态库
+
+为 Linux 挂载采集命令加 `--chain-key` 取得 v2 回执。该模式从目标进程打开目录，核对链专属 KV 的 `LOCK` 文件、inode、设备和挂载 ID，并用内核 `fdinfo` 确认完整文件的排他写锁由该进程持有。Go Pebble 和 Rust RocksDB 使用同一目录约定。采集仅读取路径和内核状态。 [Linux proc 文件系统](https://docs.kernel.org/6.1/filesystems/proc.html)
+
+在开场前分别采 `old` 与 `new`，在最后一个现场样本结束后、结束运行时回执前再次采接管新主，记为 `survivor`。放置批准用 `version: 2`，在 `mounts` 中为三份 v2 回执分别固定 `path` 和 `sha256`。复验要求三份回执的链均吻合，且接管新主前后的挂载、锁文件 inode 和运行身份保持一致。`parser_kv_mount_verified` 记录这些采样点上的实际使用。持续持锁、物理磁盘故障及跨节点、跨可用区恢复继续按各自证据验收。
+
+Linux 受控容量回归由 `XONE_PARSER_STORAGE_FAULT_TEST=1` 启用，`XONE_STORAGE_FAULT_GO_PARSER` 指向正常 Go Parser。夹具要求 `/runtime` 是空的独立 32–96 MiB tmpfs，使用两个同链受控 RPC 端点。运行 `test_parser_storage_fault_process.py` 会把专用测试文件写到 `ENOSPC`，检查活跃写入和满卷重启，并在释放空间后核对同一卷上的精确快照和进程锁。如果活跃进程在满卷时还能从已分配空间继续提交，活跃写入失败结论保持待验证。满卷重启验收要求 Parser 自身报告 `ENOSPC` 且拒绝对外就绪。
+
 本机可用两个正常 Rust Parser 和受控 finalized Bank 复验 mTLS 接管。测试使用独立状态目录及 TLS 服务端证书，暂停旧进程并在恢复后直接检查其状态和检查点读取。
 
 ```sh

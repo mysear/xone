@@ -22,6 +22,7 @@ NODE_FIELDS = {'provider_id', 'host_id', 'region', 'zone', 'zone_id'}
 VOLUME_FIELDS = {'csi_driver', 'volume_handle', 'disk_id', 'storage_domain', 'provider_id', 'region', 'zone', 'zone_id'}
 MOUNT_FIELDS = {'version', 'scope', 'runtime', 'state_path', 'mount_path', 'mount_id', 'mount_namespace',
                 'device_major', 'device_minor', 'filesystem', 'observation_unix_ns', 'container_id'}
+KV_FIELDS = {'chain_key', 'kv_lock_inode', 'kv_lock_kind'}
 
 
 def identifier(value):
@@ -99,8 +100,11 @@ def runtime_period_for_wire(periods, wire, clock):
     raise ValueError('FIELD_PLACEMENT_RUNTIME_PERIOD')
 
 
-def bind_mount(raw, pod, approved, period, runtime, manifest_sha256, candidate):
-    require(fields(raw, MOUNT_FIELDS) and uint(raw['version'], 1, 1) and raw['scope'] == 'LINUX_PARSER_STATE_MOUNT'
+def bind_mount(raw, pod, approved, period, runtime, manifest_sha256, candidate, chain_key):
+    version = raw.get('version') if isinstance(raw, dict) else None
+    uses_kv_lock = uint(version, 2, 2)
+    expected = MOUNT_FIELDS | KV_FIELDS if uses_kv_lock else MOUNT_FIELDS
+    require(fields(raw, expected) and uint(version, 1, 2) and raw['scope'] == 'LINUX_PARSER_STATE_MOUNT'
             and uint(raw['mount_id'], 1) and uint(raw['mount_namespace'], 1)
             and uint(raw['device_major']) and uint(raw['device_minor'])
             and identifier(raw['filesystem']) and raw['filesystem'] not in ('tmpfs', 'ramfs', 'overlay', 'rootfs')
@@ -108,6 +112,9 @@ def bind_mount(raw, pod, approved, period, runtime, manifest_sha256, candidate):
             and raw['container_id'] == pod['container_id'].split('://', 1)[1]
             and raw['state_path'] == approved['state_path'] and raw['mount_path'] == pod['mount_path']
             and PurePosixPath(raw['state_path']).is_relative_to(raw['mount_path']), 'FIELD_PLACEMENT_MOUNT')
+    if uses_kv_lock:
+        require(raw['chain_key'] == chain_key and uint(raw['kv_lock_inode'], 1)
+                and raw['kv_lock_kind'] in ('FLOCK', 'POSIX'), 'FIELD_PLACEMENT_KV_LOCK')
     actual = validate_receipt(raw['runtime'], candidate, manifest_sha256)
     require(all(actual[key] == runtime[key] for key in ('process', 'listener', 'role', 'executable', 'machine'))
             and pod['boot_id'] == runtime['process']['boot_id'] and pod['pod_ip'] == period['tls_peer_ip']
@@ -117,6 +124,7 @@ def bind_mount(raw, pod, approved, period, runtime, manifest_sha256, candidate):
     native_start, native_end = actual['observation_unix_ns']
     require(period['opening_unix_ns'] <= started <= native_start <= native_end <= ended <= period['closing_unix_ns'],
             'FIELD_PLACEMENT_MOUNT_WINDOW')
+    return uses_kv_lock
 
 
 def verify_parser_placement(approval_path, approval_sha256, capture, report, manifest_sha256, capture_sha256, sides,
@@ -126,14 +134,17 @@ def verify_parser_placement(approval_path, approval_sha256, capture, report, man
             'FIELD_PLACEMENT_REQUIRES_BOUND_TAKEOVER')
     approval_path = Path(approval_path)
     approval = pinned_json(approval_path, approval_sha256, MAX_POLICY_BYTES)
-    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1)
+    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 2)
             and approval['manifest_sha256'] == manifest_sha256 and approval['capture_sha256'] == capture_sha256
             and approval['event_id'] == report['event_id'] and approval['nonce'] == capture['event']['nonce']
             and matches(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}', approval['cluster_id'])
             and uint(approval['observer_clock_uncertainty_ms'], 0, 60_000)
             and uint(approval['max_inventory_age_ms'], 1, 3_600_000)
-            and fields(approval['instances'], set(ROLES)) and fields(approval['mounts'], set(ROLES)),
+            and fields(approval['instances'], set(ROLES)),
             'FIELD_PLACEMENT_APPROVAL')
+    requires_kv = approval['version'] == 2
+    mount_names = (*ROLES, 'survivor') if requires_kv else ROLES
+    require(fields(approval['mounts'], set(mount_names)), 'FIELD_PLACEMENT_APPROVAL')
     root, cluster = approval_path.parent, approval['cluster_id']
     pre, survivor, provider = (approved_input(root, approval[key]) for key in ('pre', 'survivor', 'infrastructure'))
     placed = deployment_snapshot(pre, cluster, set(ROLES))
@@ -147,6 +158,7 @@ def verify_parser_placement(approval_path, approval_sha256, capture, report, man
     domains = infrastructure(provider, cluster, placed)
 
     mounts = {}
+    periods = {}
     runtime_receipt_pins = {}
     for role in ROLES:
         selected = approval['instances'][role]
@@ -161,16 +173,25 @@ def verify_parser_placement(approval_path, approval_sha256, capture, report, man
         if role == 'new':
             require(runtime_period_for_wire(bindings[role], capture[role]['closing']['config'], clock) == period,
                     'FIELD_PLACEMENT_SURVIVOR_RUNTIME_CHANGED')
+        periods[role] = period
         runtime_receipt_pins[role] = period['before_sha256']
-        mounts[role] = approved_input(root, approval['mounts'][role])
-        bind_mount(mounts[role], placed[role], selected, period, receipts[period['before_sha256']],
-                   manifest_sha256, candidate)
+    for name in mount_names:
+        role = 'new' if name == 'survivor' else name
+        period = periods[role]
+        mounts[name] = approved_input(root, approval['mounts'][name])
+        uses_kv_lock = bind_mount(mounts[name], placed[role], approval['instances'][role], period,
+                                  receipts[period['before_sha256']], manifest_sha256, candidate, report['chain_key'])
+        require(not requires_kv or uses_kv_lock, 'FIELD_PLACEMENT_KV_REQUIRED')
+    if requires_kv:
+        mount_identity = (MOUNT_FIELDS | KV_FIELDS) - {'runtime', 'observation_unix_ns'}
+        require(all(mounts['new'][key] == mounts['survivor'][key] for key in mount_identity),
+                'FIELD_PLACEMENT_SURVIVOR_KV_CHANGED')
     verify_inventory_times(pre, survivor, provider, mounts, capture, sides, approval)
-    return dict(version=1, scope='FIELD_PARSER_PLACEMENT', approval_sha256=approval_sha256,
-                parser_placement_verified=True, cluster_id=cluster, domains=domains,
+    return dict(version=approval['version'], scope='FIELD_PARSER_PLACEMENT', approval_sha256=approval_sha256,
+                parser_placement_verified=True, parser_kv_mount_verified=requires_kv, cluster_id=cluster, domains=domains,
                 runtime_receipt_sha256=runtime_receipt_pins,
                 inventory_sha256={key: approval[key]['sha256'] for key in ('pre', 'survivor', 'infrastructure')},
-                mount_sha256={role: approval['mounts'][role]['sha256'] for role in ROLES})
+                mount_sha256={name: approval['mounts'][name]['sha256'] for name in mount_names})
 
 
 def verify_inventory_times(pre, survivor, provider, mounts, capture, sides, approval):
@@ -184,10 +205,12 @@ def verify_inventory_times(pre, survivor, provider, mounts, capture, sides, appr
     last_upper = max(closed[role] + clock[role] for role in ROLES) * NS_PER_MS
     margin = approval['observer_clock_uncertainty_ms'] * NS_PER_MS
     budget = approval['max_inventory_age_ms'] * NS_PER_MS
-    for document in (pre, provider, *mounts.values()):
+    for document in (pre, provider, mounts['old'], mounts['new']):
         start, end = window(document)
         require(end + margin <= first_lower and first_upper - (start - margin) <= budget,
                 'FIELD_PLACEMENT_PRE_CAPTURE_WINDOW')
-    start, end = window(survivor)
-    require(start - margin >= last_upper and end + margin - last_lower <= budget,
-            'FIELD_PLACEMENT_SURVIVOR_WINDOW')
+    for document in (survivor, mounts.get('survivor')):
+        if document is not None:
+            start, end = window(document)
+            require(start - margin >= last_upper and end + margin - last_lower <= budget,
+                    'FIELD_PLACEMENT_SURVIVOR_WINDOW')

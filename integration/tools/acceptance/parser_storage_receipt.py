@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import stat
 import sys
 import time
 
@@ -19,6 +20,13 @@ SCOPE = 'LINUX_PARSER_STATE_MOUNT'
 ROLES = ('go-parser', 'rust-parser')
 MOUNT_ESCAPES = {'040': ' ', '011': '\t', '012': '\n', '134': '\\'}
 CONTAINER_LEAF = re.compile(r'(?:docker|cri-containerd|containerd|crio)-([0-9a-f]{64})\.scope|([0-9a-f]{64})')
+CHAIN_KEY = re.compile(r'(?:evm:[1-9][0-9]*|solana:[A-Za-z0-9_-]+)')
+WHOLE_FILE_LOCK = re.compile(rb'lock:\s+[0-9]+:\s+(FLOCK|POSIX)\s+ADVISORY\s+WRITE\s+([0-9]+)'
+                             rb'\s+([0-9a-f]+):([0-9a-f]+):([0-9]+)\s+0\s+EOF')
+MAX_FD_SCAN = 65_536
+MAX_LOCK_FD_SCAN = 64
+MAX_FDINFO_BYTES = 16 << 10
+MAX_PROCESS_STATUS_BYTES = 64 << 10
 
 
 def directory_components(path):
@@ -55,6 +63,107 @@ def descriptor_mount_id(proc, descriptor):
         values = [line.split()[-1] for line in stream if line.startswith('mnt_id:')]
     require(len(values) == 1 and values[0].isdecimal() and int(values[0]) > 0, 'PARSER_STORAGE_MOUNT_ID')
     return int(values[0])
+
+
+@contextmanager
+def open_chain_lock(directory, chain_key):
+    if chain_key is None:
+        yield None
+        return
+    flags = os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        chain_directory = os.open(chain_key.replace(':', '-'), flags | os.O_DIRECTORY, dir_fd=directory)
+    except OSError as error:
+        raise ValueError('PARSER_STORAGE_LOCK_PATH') from error
+    try:
+        try:
+            lock = os.open('LOCK', flags, dir_fd=chain_directory)
+        except OSError as error:
+            raise ValueError('PARSER_STORAGE_LOCK_PATH') from error
+        try:
+            info = os.fstat(lock)
+            require(stat.S_ISREG(info.st_mode) and info.st_ino > 0 and info.st_nlink == 1,
+                    'PARSER_STORAGE_LOCK_PATH')
+            yield chain_directory, lock
+        finally:
+            os.close(lock)
+    finally:
+        os.close(chain_directory)
+
+
+def fdinfo_lock_kind(raw, pid, mount_id, device, inode):
+    flags, mounts, inodes, locks = [], [], [], []
+    for line in raw.splitlines():
+        if line.startswith(b'flags:'):
+            flags.append(line.partition(b':')[2].strip())
+        elif line.startswith(b'mnt_id:'):
+            mounts.append(line.partition(b':')[2].strip())
+        elif line.startswith(b'ino:'):
+            inodes.append(line.partition(b':')[2].strip())
+        elif line.startswith(b'lock:'):
+            locks.append(line)
+    if (len(flags) != 1 or re.fullmatch(rb'[0-7]+', flags[0]) is None
+            or (int(flags[0], 8) & os.O_ACCMODE) not in (os.O_WRONLY, os.O_RDWR)
+            or mounts != [str(mount_id).encode('ascii')] or inodes != [str(inode).encode('ascii')]):
+        return set()
+    found = set()
+    for line in locks:
+        match = WHOLE_FILE_LOCK.fullmatch(line)
+        if match is None:
+            continue
+        kind, owner, major, minor, locked_inode = match.groups()
+        if int(owner) == pid and (int(major, 16), int(minor, 16), int(locked_inode)) == (*device, inode):
+            found.add(kind.decode('ascii'))
+    return found
+
+
+def owned_lock_kind(process, pid, device_id, inode, mount_id):
+    with (process / 'status').open('rb') as stream:
+        status = stream.read(MAX_PROCESS_STATUS_BYTES + 1)
+    # The kernel translates both fdinfo lock owner PID and Tgid to the PID
+    # namespace in which /proc was mounted. The process's innermost PID can differ.
+    groups = [line.partition(b':')[2].strip() for line in status.splitlines() if line.startswith(b'Tgid:')]
+    require(len(status) <= MAX_PROCESS_STATUS_BYTES and groups == [str(pid).encode('ascii')],
+            'PARSER_STORAGE_LOCK_OWNER_PID')
+    device = os.major(device_id), os.minor(device_id)
+    found, scanned = set(), 0
+
+    def matches(info):
+        return info.st_dev == device_id and info.st_ino == inode and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+    with os.scandir(process / 'fd') as descriptors:
+        for index, descriptor in enumerate(descriptors):
+            require(index < MAX_FD_SCAN, 'PARSER_STORAGE_LOCK_FD_LIMIT')
+            if not descriptor.name.isascii() or not descriptor.name.isdecimal():
+                continue
+            try:
+                if not matches(os.stat(descriptor.path)):
+                    continue
+                scanned += 1
+                require(scanned <= MAX_LOCK_FD_SCAN, 'PARSER_STORAGE_LOCK_FD_LIMIT')
+                with (process / 'fdinfo' / descriptor.name).open('rb') as stream:
+                    raw = stream.read(MAX_FDINFO_BYTES + 1)
+                require(len(raw) <= MAX_FDINFO_BYTES, 'PARSER_STORAGE_LOCK_FD_LIMIT')
+                kinds = fdinfo_lock_kind(raw, pid, mount_id, device, inode)
+                if kinds and matches(os.stat(descriptor.path)):
+                    found.update(kinds)
+            except FileNotFoundError:
+                continue  # A descriptor closed or changed while being inspected.
+    require(found, 'PARSER_STORAGE_LOCK_NOT_OWNED')
+    require(len(found) == 1, 'PARSER_STORAGE_LOCK_AMBIGUOUS')
+    return next(iter(found))
+
+
+def observe_chain_lock(proc, process, pid, target, mount):
+    chain_directory, lock = target
+    chain_info, info = os.fstat(chain_directory), os.fstat(lock)
+    device = os.makedev(mount['device_major'], mount['device_minor'])
+    mount_id = mount['mount_id']
+    require(info.st_nlink == 1 and chain_info.st_dev == info.st_dev == device
+            and descriptor_mount_id(proc, chain_directory) == descriptor_mount_id(proc, lock) == mount_id,
+            'PARSER_STORAGE_LOCK_MOUNT')
+    kind = owned_lock_kind(process, pid, info.st_dev, info.st_ino, mount_id)
+    return chain_info.st_ino, info.st_ino, kind
 
 
 def mount_record(stream, mount_id, state_path, device):
@@ -104,27 +213,37 @@ def observe_mount(proc, process, root, directory, state_path):
     return public, comparison
 
 
-def capture_storage(candidate, manifest_sha256, role, pid, address, port, state_path):
+def capture_storage(candidate, manifest_sha256, role, pid, address, port, state_path, *, chain_key=None):
     require(platform.system() == 'Linux', 'PARSER_STORAGE_LINUX_REQUIRED')
     require(role in ROLES and type(pid) is int and pid > 0 and type(port) is int and 1 <= port <= 65535,
             'PARSER_STORAGE_CAPTURE_ARGUMENTS')
+    require(chain_key is None or (isinstance(chain_key, str) and len(chain_key) <= 255 and CHAIN_KEY.fullmatch(chain_key)),
+            'PARSER_STORAGE_CHAIN_KEY')
     components = directory_components(state_path)
     address = listener_address(address)
     proc = Path('/proc')
     process = proc / str(pid)
     started = time.time_ns()
     identity = process_identity(proc, process, address, port)
-    with open_state_directory(process, components) as (root, directory):
+    with open_state_directory(process, components) as (root, directory), open_chain_lock(directory, chain_key) as target:
         before = observe_mount(proc, process, root, directory, state_path)
+        lock_before = observe_chain_lock(proc, process, pid, target, before[0]) if target is not None else None
         runtime = capture_runtime(candidate, manifest_sha256, role, pid, str(address), port)
-        with open_state_directory(process, components) as (new_root, new_directory):
+        with (open_state_directory(process, components) as (new_root, new_directory),
+              open_chain_lock(new_directory, chain_key) as new_target):
             after = observe_mount(proc, process, new_root, new_directory, state_path)
+            lock_after = observe_chain_lock(proc, process, pid, new_target, after[0]) if new_target is not None else None
+        require(lock_before == lock_after, 'PARSER_STORAGE_LOCK_CHANGED')
         require(before == after and runtime['process'] == dict(pid=pid, **identity)
                 and identity == process_identity(proc, process, address, port), 'PARSER_STORAGE_PROCESS_OR_MOUNT_CHANGED')
     finished = time.time_ns()
     runtime_start, runtime_end = runtime['observation_unix_ns']
     require(0 < started <= runtime_start <= runtime_end <= finished, 'PARSER_STORAGE_CLOCK')
-    return dict(version=1, scope=SCOPE, runtime=runtime, **before[0], observation_unix_ns=[started, finished])
+    receipt = dict(version=1, scope=SCOPE, runtime=runtime, **before[0], observation_unix_ns=[started, finished])
+    if lock_before is not None:
+        _, inode, kind = lock_before
+        receipt.update(version=2, chain_key=chain_key, kv_lock_inode=inode, kv_lock_kind=kind)
+    return receipt
 
 
 def main():
@@ -136,11 +255,12 @@ def main():
     cli.add_argument('--address', required=True)
     cli.add_argument('--port', type=int, required=True)
     cli.add_argument('--state-path', required=True)
+    cli.add_argument('--chain-key', help='also verify the running owner holds this chain KV lock')
     args = cli.parse_args()
     try:
         candidate = read_build_manifest(args.manifest, args.manifest_sha256)
         receipt = capture_storage(candidate, args.manifest_sha256, args.role, args.pid, args.address, args.port,
-                                  args.state_path)
+                                  args.state_path, chain_key=args.chain_key)
     except (OSError, IndexError, StopIteration):
         print('PARSER_STORAGE_OBSERVATION_UNAVAILABLE', file=sys.stderr)
         return 1

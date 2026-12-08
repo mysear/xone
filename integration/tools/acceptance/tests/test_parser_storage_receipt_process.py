@@ -16,13 +16,34 @@ TESTS = Path(__file__).resolve().parent
 TOOLS = TESTS.parent
 sys.path[:0] = [str(TOOLS), str(TESTS)]
 from parser_build_manifest import file_identity
-from parser_storage_receipt import mount_record, process_container_id
+from parser_storage_receipt import fdinfo_lock_kind, mount_record, process_container_id
 from test_parser_build_manifest import manifest
 from test_parser_fault_receipt_process import ADDRESS, LISTENER, ROLE
 from test_parser_runtime_receipt import artifact
 
 
 class StorageMountKernelProjectionTests(unittest.TestCase):
+    def test_fdinfo_requires_a_writable_whole_file_lock_bound_to_process_and_mount(self):
+        raw = (b'pos:\t0\nflags:\t0100002\nmnt_id:\t63\nino:\t80314\n'
+               b'lock:\t1: POSIX ADVISORY WRITE 213 103:02:80314 0 EOF\n')
+        expected = (213, 63, (259, 2), 80314)
+        self.assertEqual(fdinfo_lock_kind(raw, *expected), {'POSIX'})
+        self.assertEqual(fdinfo_lock_kind(raw.replace(b'POSIX', b'FLOCK'), *expected), {'FLOCK'})
+        replacements = {
+            'foreign PID': (b'WRITE 213', b'WRITE 214'),
+            'partial lock': (b'0 EOF', b'0 4095'),
+            'read lock': (b'ADVISORY WRITE', b'ADVISORY READ'),
+            'read-only descriptor': (b'0100002', b'0100000'),
+            'other mount of the same file': (b'mnt_id:\t63', b'mnt_id:\t64'),
+            'other lock device': (b'103:02:', b'103:03:'),
+            'other lock inode': (b'103:02:80314', b'103:02:80315'),
+            'duplicate mount metadata': (b'mnt_id:\t63', b'mnt_id:\t63\nmnt_id:\t63'),
+            'invalid flags': (b'0100002', b'0100008'),
+        }
+        for description, (original, replacement) in replacements.items():
+            with self.subTest(description=description):
+                self.assertEqual(fdinfo_lock_kind(raw.replace(original, replacement), *expected), set())
+
     def test_mount_paths_decode_kernel_escapes_and_both_layers_must_be_writable(self):
         line = r'42 31 0:15 /root\040source /mount\040with\134slash rw,nosuid - tmpfs none rw,size=100' + '\n'
         state_path = '/mount with\\slash/parser'

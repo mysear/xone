@@ -189,6 +189,7 @@ def verify_release(args):
         result['placement'] = verify_parser_placement(plan, pin, capture, report, args.manifest_sha256,
                                                       args.capture_sha256, sides, candidate, bindings, receipts)
         report['parser_placement_verified'] = True
+        report['parser_kv_mount_verified'] = result['placement']['parser_kv_mount_verified']
     return result
 
 
