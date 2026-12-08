@@ -142,6 +142,7 @@ pub(crate) fn quote_accounts(pool: &Pool) -> crate::Result<Vec<String>> {
     }))
 }
 
+/// Account roles used to check shared dependencies in a snapshot with Meteora pools.
 pub(crate) fn account_access(pool: &Pool) -> crate::Result<(Vec<String>, Vec<&str>)> {
     Ok(pool_accounts(pool)?.map_or_else(
         || (vec![pool.pool_id.clone()], Vec::new()),
@@ -154,6 +155,7 @@ pub(crate) fn account_access(pool: &Pool) -> crate::Result<(Vec<String>, Vec<&st
     ))
 }
 
+/// Candidate exclusions for pools whose swaps need consistent account and Bank state.
 /// These adapters model each writable account through its owning pool.
 /// Shared read-only inputs are allowed, including mints and program config.
 pub(crate) fn blocked_pools<'a>(

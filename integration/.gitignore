@@ -62,10 +62,6 @@ test/source/**
 !test/source/**/*.cjs
 !test/source/**/*.sh
 !test/source/**/*.md
-# Compact immutable inputs used by the offline Go fork-handover regression.
-!test/source/beacon-fork-handover/deneb-bootstrap.json.gz
-!test/source/beacon-fork-handover/electra-fulu.json.gz
-!test/source/beacon-fork-handover/fulu-rotation-bootstrap.json.gz
 test/source/**/sources/
 test/source/**/official-inputs/
 test/source/**/historical-tool-snapshots/
@@ -96,20 +92,3 @@ tools/reference/velodrome-v2/Pool.sol
 tools/reference/pump-bonding/packages/
 
 tools/reference/pump-amm/upstream/
-
-# Pinned OP Mainnet block used to regress the withdrawal and receipt checks.
-!test/source/op-mainnet-withdrawals/block-159769967.json.gz
-!test/source/op-mainnet-withdrawals/usdc-159770518.json.gz
-!test/source/op-mainnet-withdrawals/passer-159769967.json.gz
-!test/source/op-mainnet-withdrawals/origin-144644465.json.gz
-!test/source/op-mainnet-batches/batch-26453870.json.gz
-!test/source/op-mainnet-batches/authority-26453870.json.gz
-!test/source/op-mainnet-batches/beacon-26453871.json.gz
-!test/source/op-mainnet-batches/interval-26453040-26453042.json.gz
-!test/source/op-mainnet-batches/origins-26453871-26453857.json.gz
-!test/source/op-mainnet-batches/search-head-26453871.json.gz
-!test/source/op-mainnet-batches/origins-26453043-26453032.json.gz
-!test/source/op-mainnet-batches/l2-159774755-159774778.json.gz
-!test/source/op-mainnet-batches/l2-159769779-159769799.json.gz
-!test/source/op-mainnet-batches/batch-26453043.json.gz
-!test/source/op-mainnet-batches/beacon-26453043.json.gz

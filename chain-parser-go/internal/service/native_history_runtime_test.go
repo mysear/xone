@@ -15,6 +15,8 @@ func TestNormalHistoryRuntimeInstallsNativeEvidenceResponsibilitySink(t *testing
 		t.Fatal(err)
 	}
 	cfg.Config.State.Path = t.TempDir()
+	// The native fixture reads full receipts over loopback before pinning its proof.
+	cfg.Config.Journal.TimeoutMS = 10_000
 	f.chain.Owner = "chain-parser-go"
 	f.chain.Assignment = 1
 	f.chain.Confirmation = "finalized"

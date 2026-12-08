@@ -171,6 +171,18 @@ Go Parser 使用的 topic 帧与 Rust 生产和消费路径继续使用原 Proto
 
 解析阶段尚未退出。固定 Slipstream 窗口仍缺旧锚原生证明，Solana 三组仍缺同范围冻结 Bank、Yellowstone 和独立 finalized 见证及范围交接。本轮候选还需补齐同案末态、受控故障和同一发布构建来源，现场独立物理故障域及主网 SLO 继续单列。
 
+### 解析阶段集中验收第十一轮（2026-12-08）
+
+补齐 Rust Parser 与 Router 的 domain、config 共用源码。两侧使用相同的完整 CL 回执解码和状态转移复核，保留旧标签。混合 Meteora 范围增加奖励 mint 和 Token-2022 程序依赖的读写冲突检查，共享只读 mint 仍可使用。配置继续按角色拒绝另一角色的专属键，包括显式空值，有效配置原有的公开和经济摘要规则保持一致。 [共享配置](chain-parser-rust/crates/config/src/lib.rs) · [账户依赖](chain-parser-rust/crates/domain/src/solana_pool_accounts.rs)
+
+integration 的 `unit`、`check` 和 `contract-test` 先用固定 Git 提交还原历史 OP 和 Beacon 的 20 份归档，两处镜像分别检验原始字节。仓库契约检查通过 342 份契约、37 份夹具和 182 份公开来源夹具。Go 和 Rust 生成类型与 Protobuf 源一致，三服务的来源权限边界通过。 [夹具还原](integration/tools/acceptance/restore_parser_source_fixtures.py)
+
+Rust 两侧 `domain`、`config`、`kafka-transport` 全包测试合计 524 通过、24 忽略。Parser `solana-ingest` 和 Router `quote-api` 的库与测试目标编译检查也通过。对应日志位于 `integration/artifacts/local/parser-round11.5WlbzDIk/`。
+
+Go service 首次全包在并行编译时到达 14 分钟上限，留下 223 个通过、9 个跳过和 3 个失败结果。根据日志修正三个测试夹具的请求或观察时限，全部生产时限和拒绝断言沿用。按编译出的 262 个顶层用例清单集中补跑 30 个失败或未结束的用例，全部通过。两轮合计 253 通过、9 跳过。本地原始日志及合计在 `integration/artifacts/local/parser-round11.5WlbzDIk/go-service-combined.json` 的同目录。
+
+找回 Arbitrum 末态归档的原始两源地址 `https://arb-pokt.nodies.app/` 和 `https://rpc.sentio.xyz/arbitrum-one`。逐一比对归档指纹后，在本轮重启后的 `527279496` 复验两个池。结合 BSC、Polygon、OP 补充归档及正式汇总的三路见证，已有 12/13 个 EVM 组合满足同案独立末态与重启，剩余为固定 Slipstream。首批窗口覆盖仍为 12/16，Solana 三组、现场故障域和 SLO 继续单列。本地摘要 `integration/artifacts/local/parser-round11.5WlbzDIk/dual-evm/supplemental-state-witnesses.json`。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
@@ -184,6 +196,8 @@ Git 记录从 11 月 4 日首次导入起算。11 月 10–12 日已经并行推
 第四轮把固定锚点的取证预检提前到完整采集前。Arbitrum 在替代来源通过历史状态和回执预检后完成完整采集；Slipstream 的预检确认缺失具体证明，停止重复运行长窗口。后续沿用这一分工：开发修复可复现的缺口，验收锁定能提供所需响应的节点和现场环境，审查同步核对阶段门槛。已有窗口使用原始归档集中复验，只有缺失新证据的窗口重新采集。
 
 第十轮服务全包约 11 分钟，七个独立窗口串行也约 11 分钟，两项已错峰并行。下轮将同一候选二进制的离线窗口分两路运行，先验证各自隔离存储和端口，再比对逐窗口覆盖、重启引用、证据绑定及总耗时。严格汇总仍统一出具。共用源码差异按依赖分为 domain 回执与协议、Solana 账户访问、config 三项，可并行修改后统一编译及测试。
+
+第十一轮使用同一二进制及同样七份 EVM 归档，串行用时 691 秒，双路按原顺序用时 660 秒，双路优先启动 Avalanche 和 BSC 等长窗口用时 482 秒，比串行缩短约 30%。逐案对比确认覆盖、执行区块、回执窗口、末态与重启引用、能力探测消费和严格门槛一致。按窗口独立保存目录和日志，保留输入顺序出具汇总。后续同批重放优先把耗时较长的窗口排在前面。实验记录 `integration/artifacts/local/parser-round11.5WlbzDIk/evm-scheduling-comparison.json`。 [双路重放入口](integration/tools/acceptance/launch_parser_windows.py)
 
 本轮已接通 EVM 无静态种子的正常冷启动。Parser 使用现有 HEAD_FIRST 尾窗预算验证创池回执，也可重验保留的规范创建证据。工厂和池身份通过校验后，在同一锚点复核依赖和实际池状态，通过正常 owner 基线提交发布首个池。保留提示若已发生分叉，由现有多端点 fork 核验确认后撤销。找不到合格候选时持续观测链头并保持池范围未就绪。 [冷启动](chain-parser-go/internal/service/runtime_sources_cold.go) · [基线提交](chain-parser-go/internal/service/service.go)
 
@@ -1717,7 +1731,7 @@ Avalanche 恢复后继续提交 `32617509–32617510`。Router 在代次 4 的 j
 |pancake-infinity|其他CL/hook及Bin版本|EVM|4,12.2,12.11|WP11|NOT_IMPLEMENTED|NOT_IMPLEMENTED|NOT_IMPLEMENTED|pancake-infinity-cl/cl-1静态零hook标准域另列PARTIAL_LOCAL；其他CL参数/动态swap hook与native完整结算、Bin其他动态/hook/native组合及完整执行未完成；静态零hook完整树独立服务已在对应版本完成有限验收|
 |pancake-v3-lm-context|pancake-v3/98684794-lm-1|EVM|4,7.3,11.3,12.2,12.11,12.14|WP02,WP03,WP04,WP05,WP11,WP12,WP13,WP18,WP25|PARTIAL_LOCAL|PARTIAL_LOCAL|NOT_IMPLEMENTED|固定98684794 Pool/LM/MasterChef、独立field33、完整费用/奖励/tick/Oracle及共享池顺序重算已通过主目录限定验收，13实际API/13原swap及9负控通过；阶段46新增标准Token单池ExactOut80完整/20部分拒绝/12连续及49实际API原swap/9负控通过；第四代范围另列，净链费、可信来源与公开执行仍未完成|
 |pancake-v3-bsc-lm-v4|pancake-v3/bsc-p400-lm1000000-mc999-v4|EVM|3,7.3,11.3,12.2,12.11,12.14|WP02,WP03,WP04,WP05,WP11,WP12,WP13,WP18,WP25|PARTIAL_LOCAL|PARTIAL_LOCAL|NOT_IMPLEMENTED|独立field34、三代前置真实tick/flag与按优先级惰性迁移；64原案例/15连续步和13实际API/6迁移的原程序回放已通过；proto深拷贝补修后Go全检/双Rust全目标lint及定向/当前13API原程序回放均通过；标准Token有限ExactIn，不含位置修改/领取/可信历史/净链费/生产执行|
-|sushiswap-trident-constant-product|sushiswap-trident/b4f1e3bd-constant-product-1|EVM|7.3,12.2,12.11,12.14|WP02,WP03,WP05,WP11,WP14,WP20|代码已接，待联验|代码已接，待联验|配置启用，待联验|独立 field37、BentoBox 份额结算、交易及流动性事实、同工厂多跳 ExactIn/ExactOut。Polygon 候选已完成固定区块双 RPC 池状态复核，独立执行和上线准入待完成。见 [Trident 开发记录](#trident-常数乘积开发记录)。|
+|sushiswap-trident-constant-product|sushiswap-trident/b4f1e3bd-constant-product-1|EVM|7.3,12.2,12.11,12.14|WP02,WP03,WP05,WP11,WP14,WP20|PARTIAL_LOCAL|IN_PROGRESS|IN_PROGRESS|独立 field37、BentoBox 份额结算、交易及流动性事实、同工厂多跳 ExactIn/ExactOut。Polygon 候选已完成固定区块双 RPC 池状态复核。计算代码和执行配置已接入，链路联验、独立执行和上线准入待完成。见 [Trident 开发记录](#trident-常数乘积开发记录)。|
 |lfj-liquidity-book|离散bin的具体版本待固定|EVM|4,12.2,12.11|WP11,WP18|NOT_IMPLEMENTED|NOT_IMPLEMENTED|NOT_IMPLEMENTED|bin/动态费用专属模型；协议/合约或program升级后重新固定身份并验证，未知版本拒绝|
 |raydium-cpmm|archived cpmm-v1 decoder only; nonzero creator extension rejected|Solana|4,12.2,12.11|WP20|PARTIAL_LOCAL|NOT_IMPLEMENTED|NOT_IMPLEMENTED|仅archive旧零扩展布局有限解析，不报价；当前creator源码profile另列独立支持；此旧标签不自动升级；版本身份/Token扩展/执行不从新profile借用|
 |raydium-clmm|其他order/reward/Token与程序协议版本|Solana|4,12.2,12.11|WP20|NOT_IMPLEMENTED|NOT_IMPLEMENTED|NOT_IMPLEMENTED|raydium-clmm-static/token-fee/bitmap/custom-seed/dynamic五个固定6d7a0f82经典SPL范围另列局部实现；初始化奖励/限价订单/Token2022/其他程序版本及完整SBF执行未实现|

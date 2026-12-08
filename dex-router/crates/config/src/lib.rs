@@ -36,12 +36,28 @@ config_struct!(Startup {
     max_baseline_age_ms: u64,
     max_tail_blocks: u64
 });
-config_struct!(History {
-    enabled: bool,
-    namespace: String,
-    online_write_permission: bool,
-    max_worker_share: f64
-});
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    pub enabled: bool,
+    pub namespace: String,
+    pub online_write_permission: bool,
+    pub max_worker_share: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub solana_rpc_urls: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solana_dedicated_rpc_pacing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_rpc_read_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_parallel_pages: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_archive_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_archive_max_pages: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solana_archive_offload: bool,
+}
 config_struct!(Logging {
     level: String,
     format: String,
@@ -146,7 +162,6 @@ impl Routing {
             .unwrap_or(self.max_expansions)
     }
 }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
@@ -556,6 +571,9 @@ pub struct Chain {
     pub rpc_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_rpc_account_batch_size: Option<usize>,
+    /// Resolved from the admitted Yellowstone catalog.
+    #[serde(skip)]
+    pub solana_capture_execution_accounts: bool,
     pub pools: Vec<PoolConfig>,
     pub confirmation_tag: String,
     pub auto_reorg_window: u64,
@@ -568,12 +586,70 @@ pub struct ArchiveRetention {
     pub max_segments: usize,
     pub max_bytes: u64,
 }
+/// Bounded current-account discovery under operator-approved deployments.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolanaCatalogDiscovery {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_pool_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_pairs: Vec<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<SolanaDiscoveryTemplate>,
+    pub interval_ms: u64,
+    pub max_dynamic_pools: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolanaDiscoveryTemplate {
+    pub template_pool_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_pairs: Vec<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_pools: Vec<SolanaDiscoveryAddress>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolanaDiscoveryAddress {
+    pub pool_id: String,
+    pub token_pair: [String; 2],
+}
+
+impl SolanaCatalogDiscovery {
+    pub fn candidates(&self) -> impl Iterator<Item = (&str, &[String; 2], Option<&str>)> {
+        self.token_pairs
+            .iter()
+            .map(|pair| (self.template_pool_id.as_str(), pair, None))
+            .chain(self.templates.iter().flat_map(|template| {
+                let id = template.template_pool_id.as_str();
+                template.token_pairs.iter().map(move |pair| (id, pair, None)).chain(
+                    template.explicit_pools.iter().map(move |entry| {
+                        (id, &entry.token_pair, Some(entry.pool_id.as_str()))
+                    }),
+                )
+            }))
+    }
+}
+
 /// Explicit per-chain budgets. A public/self-hosted Geyser needs no token.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct YellowstoneConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_retention: Option<ArchiveRetention>,
+    #[serde(default)]
+    pub require_native_transaction_witness: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_native_receipt_witness: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_native_receipt_details_witness: bool,
+    /// Operator-selected independent finalized JSON-RPC providers, in fallback order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finalized_witness_rpc_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_discovery: Option<SolanaCatalogDiscovery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failover_sources: Vec<YellowstoneSourceConfig>,
     pub endpoint: String,
@@ -638,6 +714,7 @@ impl YellowstoneConfig {
         }
         if self.proto_commit != "10f0af69d150637d8e3eaaf83b179d640988dd3c"
             || self.failover_sources.len() > 7
+            || self.finalized_witness_rpc_urls.len() > 8
             || self.catalog_file.is_empty()
             || [
                 self.connect_timeout_ms,
@@ -666,6 +743,59 @@ impl YellowstoneConfig {
         for source in std::iter::once(&primary).chain(&self.failover_sources) {
             if !ids.insert(&source.source_id) || !endpoints.insert(source.validate_endpoint()?) {
                 return Err(fail());
+            }
+        }
+        for endpoint in &self.finalized_witness_rpc_urls {
+            let url = url::Url::parse(endpoint).map_err(|_| fail())?;
+            let host = url.host_str().ok_or_else(fail)?;
+            let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+            if !(url.scheme() == "https"
+                || url.scheme() == "http" && self.allow_loopback_plaintext && loopback)
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(fail());
+            }
+            let host = host
+                .trim_end_matches('.')
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase();
+            let port = url.port_or_known_default().filter(|port| *port != 0).ok_or_else(fail)?;
+            if !endpoints.insert((host, port)) {
+                return Err(fail());
+            }
+        }
+        if let Some(discovery) = &self.catalog_discovery {
+            if self.finalized_witness_rpc_urls.is_empty()
+                || !(1..=64).contains(&discovery.candidates().take(65).count())
+                || !(1_000..=300_000).contains(&discovery.interval_ms)
+                || !(1..=32.min(self.max_catalog_pools)).contains(&discovery.max_dynamic_pools)
+                || discovery.template_pool_id.is_empty() != discovery.token_pairs.is_empty()
+                || discovery.templates.iter().any(|template| {
+                    template.token_pairs.is_empty() && template.explicit_pools.is_empty()
+                })
+            {
+                return Err(fail());
+            }
+            let mut pairs = std::collections::BTreeSet::new();
+            let mut explicit = std::collections::BTreeSet::new();
+            for (template, [token0, token1], pool) in discovery.candidates() {
+                xone_domain::raydium::validate_pubkey(template)?;
+                let first = xone_domain::raydium::validate_pubkey(token0)?;
+                let second = xone_domain::raydium::validate_pubkey(token1)?;
+                if first >= second {
+                    return Err(fail());
+                }
+                if let Some(pool) = pool {
+                    xone_domain::raydium::validate_pubkey(pool)?;
+                    if pool == template || !explicit.insert(pool) {
+                        return Err(fail());
+                    }
+                } else if !pairs.insert((template, first, second)) {
+                    return Err(fail());
+                }
             }
         }
         Ok(())
@@ -784,9 +914,6 @@ pub struct Config {
 impl Default for Routing {
     fn default() -> Self {
         Self {
-            max_touched_ticks: None,
-            max_pools_per_hop: None,
-            max_allocation_evaluations: None,
             max_hops: 0,
             max_candidates: 0,
             max_expansions: 0,
@@ -795,6 +922,9 @@ impl Default for Routing {
             route_activation_cost: "0".parse().expect("zero amount"),
             max_state_age_ms: 0,
             quote_ttl_ms: 0,
+            max_touched_ticks: None,
+            max_pools_per_hop: None,
+            max_allocation_evaluations: None,
         }
     }
 }
@@ -899,6 +1029,102 @@ pub fn decode_document(b: &[u8]) -> Result<serde_json::Value> {
     }
     Ok(v)
 }
+
+fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
+    fn has_key(value: &serde_json::Value, keys: &[&str]) -> bool {
+        keys.iter().any(|key| value.get(*key).is_some())
+    }
+
+    // The role-specific schemas previously rejected these keys even when their
+    // values were empty. Check the document before serde supplies defaults.
+    let foreign_key = match expected {
+        "chain-parser-rust" => {
+            has_key(
+                &value["api"],
+                &["pancake_v3_preparation", "trident_execution"],
+            ) || has_key(
+                &value["routing"],
+                &[
+                    "max_touched_ticks",
+                    "max_pools_per_hop",
+                    "max_allocation_evaluations",
+                ],
+            )
+        }
+        "dex-router" => {
+            has_key(
+                &value["history"],
+                &[
+                    "solana_rpc_urls",
+                    "solana_dedicated_rpc_pacing",
+                    "solana_rpc_read_timeout_ms",
+                    "solana_parallel_pages",
+                    "solana_archive_max_bytes",
+                    "solana_archive_max_pages",
+                    "solana_archive_offload",
+                ],
+            ) || value["yellowstone"].as_object().is_some_and(|streams| {
+                streams.values().any(|stream| {
+                    has_key(
+                        stream,
+                        &[
+                            "require_native_transaction_witness",
+                            "require_native_receipt_witness",
+                            "require_native_receipt_details_witness",
+                            "finalized_witness_rpc_urls",
+                            "catalog_discovery",
+                        ],
+                    )
+                })
+            })
+        }
+        _ => false,
+    };
+    if foreign_key {
+        return Err(err("CONFIG_SCHEMA_MISMATCH"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod role_schema_tests {
+    use super::check_role_schema;
+    use serde_json::json;
+
+    #[test]
+    fn explicit_empty_values_do_not_bypass_role_schemas() {
+        let documents = [
+            (
+                json!({"routing": {"max_touched_ticks": null}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"trident_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"history": {"solana_archive_offload": false}}),
+                "dex-router",
+                "chain-parser-rust",
+            ),
+            (
+                json!({"yellowstone": {"solana:test": {"finalized_witness_rpc_urls": []}}}),
+                "dex-router",
+                "chain-parser-rust",
+            ),
+        ];
+        for (document, forbidden, allowed) in documents {
+            assert_eq!(
+                check_role_schema(&document, forbidden).unwrap_err().0,
+                "CONFIG_SCHEMA_MISMATCH",
+            );
+            check_role_schema(&document, allowed).unwrap();
+        }
+    }
+}
+
 pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     let provider = FileConfigProvider;
     let path = fs::canonicalize(path).map_err(|_| err("CONFIG_PATH"))?;
@@ -907,6 +1133,7 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
         .ok_or_else(|| err("CONFIG_PATH"))?
         .to_path_buf();
     let value = decode_document(&provider.load(&path)?)?;
+    check_role_schema(&value, expected)?;
     let config: Config =
         serde_json::from_value(value.clone()).map_err(|_| err("CONFIG_SCHEMA_MISMATCH"))?;
     config.validate(expected)?;
@@ -967,11 +1194,66 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     })
 }
 impl Config {
+    pub fn validate_dedicated_history_rpc(&self) -> Result<()> {
+        let history = &self.history;
+        if !history.solana_dedicated_rpc_pacing {
+            return Ok(());
+        }
+        let invalid = || err("SOLANA_HISTORY_DEDICATED_RPC_CONFIG");
+        if self.service.name != "chain-parser-rust"
+            || !history.enabled
+            || self.chains.iter().any(|chain| {
+                history
+                    .solana_rpc_urls
+                    .get(&chain.key)
+                    .is_none_or(Vec::is_empty)
+            })
+        {
+            return Err(invalid());
+        }
+        let host = |endpoint: &str| {
+            url::Url::parse(endpoint)
+                .ok()
+                .and_then(|url| {
+                    url.host_str()
+                        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+                })
+                .ok_or_else(invalid)
+        };
+        let online_hosts = self
+            .chains
+            .iter()
+            .flat_map(|chain| chain.rpc_urls.iter().map(String::as_str))
+            .chain(
+                self.yellowstone
+                    .values()
+                    .flat_map(|config| {
+                        std::iter::once(config.endpoint.as_str()).chain(
+                            config.failover_sources.iter().map(|source| source.endpoint.as_str()),
+                        )
+                    }),
+            )
+            .map(host)
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        for endpoint in history.solana_rpc_urls.values().flatten() {
+            if online_hosts.contains(&host(endpoint)?) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, expected: &str) -> Result<()> {
         let fail = || err("CONFIG_CONSTRAINT_VIOLATION");
         for (chain, stream) in &self.yellowstone {
             stream.validate()?;
             if !chain.starts_with("solana:")
+                || (expected != "chain-parser-rust"
+                    && (stream.require_native_transaction_witness
+                        || stream.require_native_receipt_witness
+                        || stream.require_native_receipt_details_witness
+                        || !stream.finalized_witness_rpc_urls.is_empty()
+                        || stream.catalog_discovery.is_some()))
                 || !self.chains.iter().any(|c| {
                     c.key == *chain
                         && c.owner_service == "chain-parser-rust"
@@ -1112,9 +1394,44 @@ impl Config {
             || h.online_write_permission
             || h.namespace != "history"
             || !(0.0..=0.25).contains(&h.max_worker_share)
+            || h.solana_rpc_read_timeout_ms.is_some_and(|timeout| {
+                expected != "chain-parser-rust" || !(1..=15_000).contains(&timeout)
+            })
+            || h.solana_parallel_pages
+                .is_some_and(|pages| expected != "chain-parser-rust" || !(1..=32).contains(&pages))
+            || h.solana_archive_max_bytes.is_some_and(|bytes| {
+                expected != "chain-parser-rust" || !(1..=(4 << 30)).contains(&bytes)
+            })
+            || h.solana_archive_max_pages.is_some_and(|pages| {
+                expected != "chain-parser-rust" || !(1..=65_536).contains(&pages)
+            })
         {
             return Err(fail());
         }
+        for (chain, urls) in &h.solana_rpc_urls {
+            let invalid = || err("SOLANA_HISTORY_RPC_CONFIG");
+            if expected != "chain-parser-rust"
+                || !chain.starts_with("solana:")
+                || !self.chains.iter().any(|entry| &entry.key == chain)
+                || urls.is_empty()
+            {
+                return Err(invalid());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for url in urls {
+                let parsed = url::Url::parse(url).map_err(|_| invalid())?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.fragment().is_some()
+                    || !seen.insert(parsed)
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        self.validate_dedicated_history_rpc()?;
         let l = &self.logging;
         if l.format != "json"
             || !["debug", "info", "warn", "error"].contains(&l.level.as_str())
@@ -1124,6 +1441,11 @@ impl Config {
             return Err(fail());
         }
         let j = &self.journal;
+        if h.solana_archive_offload
+            && (expected != "chain-parser-rust" || !h.enabled || j.checkpoint_store.is_none())
+        {
+            return Err(err("SOLANA_HISTORY_ARCHIVE_CONFIG"));
+        }
         if !j.checkpoint_peer_urls.is_empty() {
             if expected != "dex-router"
                 || j.transport != "kafka"
@@ -1270,6 +1592,11 @@ impl Config {
             if self.api.quote_timeout_ms == 0 || !(1..=256).contains(&self.api.quote_concurrency) {
                 return Err(fail());
             }
+        } else if r.max_touched_ticks.is_some()
+            || r.max_pools_per_hop.is_some()
+            || r.max_allocation_evaluations.is_some()
+        {
+            return Err(fail());
         }
         if sim.candidate_cost_max_plans > 0
             && (expected != "dex-router"

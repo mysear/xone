@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 from configuration import ROOT
@@ -35,25 +36,41 @@ EVM_CASES = (
 TOOLS = Path(__file__).resolve().parent
 
 
-def run_case(command, log_path, timeout):
+def stop_case(child):
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            child.poll()
+            os.killpg(child.pid, 0)
+            time.sleep(0.1)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        child.wait()
+
+
+def run_case(command, log_path, timeout, *, stop_event=None):
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError('Acceptance replay cancelled')
     with log_path.open('xb') as log:
         child = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                  start_new_session=True)
         try:
-            return_code = child.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-                child.wait(timeout=15)
-            except ProcessLookupError:
-                child.wait()
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.wait()
-            if isinstance(error, KeyboardInterrupt):
+            if stop_event is None:
+                return_code = child.wait(timeout=timeout)
+            else:
+                deadline = time.monotonic() + timeout
+                while (return_code := child.poll()) is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    if stop_event.wait(min(remaining, 0.25)):
+                        raise InterruptedError('Acceptance replay cancelled')
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, InterruptedError) as error:
+            stop_case(child)
+            if not isinstance(error, subprocess.TimeoutExpired):
                 raise
             return {'status': 'TIMED_OUT'}
     return {'status': 'PASSED' if return_code == 0 else 'FAILED', 'return_code': return_code}

@@ -16,6 +16,7 @@ fn configured() -> Value {
         route_activation_cost: "0".parse().unwrap(),
         max_state_age_ms: 180000,
         quote_ttl_ms: 5000,
+        ..Routing::default()
     };
     base.api.quote_timeout_ms = 1000;
     base.api.quote_concurrency = 8;

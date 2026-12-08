@@ -1,11 +1,14 @@
 .DEFAULT_GOAL := test
-.PHONY: compose-prepare test build check fmt-check lint unit contract-test config-contract-test config-invalid-input-test log-schema-test log-redaction-test log-pressure-test fixture-test reducer-replay-test protocol-differential-test optimizer-oracle-test simulation-integration-test reorg-test fencing-test restore-test head-first-startup-test benchmark acceptance-report journal-integration-test kafka-smoke-test durable-journal-test
+.PHONY: compose-prepare test build check fmt-check lint unit contract-test config-contract-test config-invalid-input-test log-schema-test log-redaction-test log-pressure-test fixture-test reducer-replay-test protocol-differential-test optimizer-oracle-test simulation-integration-test reorg-test fencing-test restore-test head-first-startup-test benchmark acceptance-report journal-integration-test kafka-smoke-test durable-journal-test parser-source-fixtures
 
 # Build and test behavior belongs to each service's own Makefile.
 build fmt-check lint unit:
 	$(MAKE) -C ../chain-parser-go $@
 	$(MAKE) -C ../chain-parser-rust $@
 	$(MAKE) -C ../dex-router $@
+unit check contract-test: parser-source-fixtures
+parser-source-fixtures:
+	python3 -B tools/acceptance/restore_parser_source_fixtures.py
 check: progress-document-test
 	python3 tools/acceptance/verify.py
 contract-test:

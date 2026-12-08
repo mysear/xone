@@ -24,6 +24,7 @@ fn continuous_analytics_is_explicit_go_only_read_only_journal_role() {
             auto_reorg_window: 32,
             analysis_interval_ms: 60000,
             solana_rpc_account_batch_size: None,
+            solana_capture_execution_accounts: false,
         }];
         config.service.mode = mode.into();
         assert!(config.validate("chain-parser-go").is_err());

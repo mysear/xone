@@ -10,6 +10,12 @@ use self::singleton::{
     validate_singleton_transitions,
 };
 
+fn concentrated_states(pools: &[Pool]) -> BTreeMap<&str, &crate::v3::V3State> {
+    pools.iter().filter_map(|pool| {
+        pool.concentrated_core().map(|state| (pool.pool_id.as_str(), state))
+    }).collect()
+}
+
 fn covers_position_tick(state: &crate::v3::V3State, tick: i32) -> bool {
     if state.tick_spacing <= 0 || tick % state.tick_spacing != 0 {
         return false;
@@ -18,7 +24,8 @@ fn covers_position_tick(state: &crate::v3::V3State, tick: i32) -> bool {
     state.tick_words.binary_search_by_key(&word, |row| row.word_pos).is_ok()
 }
 
-fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigInt, BigInt)> {
+/// Read gross and signed net liquidity for a tick in a covered bitmap word.
+pub fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigInt, BigInt)> {
     let Ok(index) = state.ticks.binary_search_by_key(&tick, |row| row.tick) else {
         return Ok((BigInt::default(), BigInt::default()));
     };
@@ -29,7 +36,8 @@ fn position_tick_amounts(state: &crate::v3::V3State, tick: i32) -> Result<(BigIn
     ))
 }
 
-fn apply_position_tick((gross, net): &mut (BigInt, BigInt), delta: &BigInt, upper: bool) -> bool {
+/// Apply a Mint or Burn to a tick's (gross, net) liquidity amounts.
+pub fn apply_position_tick((gross, net): &mut (BigInt, BigInt), delta: &BigInt, upper: bool) -> bool {
     *gross += delta;
     if upper {
         *net -= delta;
@@ -168,6 +176,7 @@ pub struct FactBatch {
 }
 const SINGLETON_JOURNAL: &str = "+singleton-journal/1";
 const FULL_SINGLETON_JOURNAL: &str = "+singleton-journal/2";
+const FULL_CL_JOURNAL: &str = "+cl-journal/1";
 
 fn split_singleton_journal(version: &str) -> (&str, u8) {
     if let Some(base) = version.strip_suffix(FULL_SINGLETON_JOURNAL) {
@@ -177,6 +186,14 @@ fn split_singleton_journal(version: &str) -> (&str, u8) {
         return (base, 1);
     }
     (version, 0)
+}
+
+fn full_cl_decoder(version: &str) -> Option<&str> {
+    let (version, _) = split_singleton_journal(version);
+    let decoder = version.strip_suffix(FULL_CL_JOURNAL)?;
+    let decoder = decoder.strip_suffix("+pair-liquidity/1").unwrap_or(decoder);
+    Some(decoder.strip_suffix("+trident-shares/2")
+        .or_else(|| decoder.strip_suffix("+trident-shares/1")).unwrap_or(decoder))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,6 +254,104 @@ fn valid_block(b: &BlockRef, chain: &str) -> bool {
         && b.timestamp_ms > 0
 }
 impl FactBatch {
+    /// Replay position boundaries covered by both validated bitmap snapshots.
+    /// Complete receipt windows also account for all untouched boundaries.
+    pub fn validate_tick_transition(&self, parent: &[Pool], child: &[Pool]) -> Result<()> {
+        let mut positions = self.blocks.iter().flat_map(|block| {
+            block.liquidity.iter().filter_map(|event| {
+                event.concentrated.as_ref().map(|change| (event, change))
+            })
+        }).peekable();
+        let mut initialized = self.blocks.iter().flat_map(|block| {
+            block.liquidity.iter().filter(|event| event.initialization.is_some())
+        }).peekable();
+        let full_cl = full_cl_decoder(&self.decoder_version).is_some();
+        if !full_cl && positions.peek().is_none() && initialized.peek().is_none() {
+            return Ok(());
+        }
+        let before = concentrated_states(parent);
+        if initialized.any(|event| before.contains_key(event.pool_id.as_str())) {
+            return Err(err("FACT_CL_INITIALIZATION_ORDER"));
+        }
+        let after = concentrated_states(child);
+        let mut boundaries = BTreeMap::new();
+        for (event, change) in positions {
+            let id = event.pool_id.as_str();
+            let Some((prior, next)) = before.get(id).zip(after.get(id)) else {
+                continue;
+            };
+            if prior.tick_spacing != next.tick_spacing {
+                return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+            }
+            let sign = if event.kind == "BURN" { Sign::Minus } else { Sign::Plus };
+            let delta = BigInt::from_biguint(sign, change.liquidity.0.clone());
+            for (upper, tick) in [(false, change.tick_lower), (true, change.tick_upper)] {
+                let liquidity = match boundaries.entry((id, tick)) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        if !covers_position_tick(prior, tick) || !covers_position_tick(next, tick) {
+                            continue;
+                        }
+                        entry.insert(position_tick_amounts(prior, tick)?)
+                    }
+                };
+                if !apply_position_tick(liquidity, &delta, upper) {
+                    return Err(err("V3_PARENT_TICK_LIQUIDITY_WIDTH"));
+                }
+            }
+        }
+        for (&(id, tick), expected) in &boundaries {
+            if &position_tick_amounts(after[id], tick)? != expected {
+                return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+            }
+        }
+        if full_cl {
+            for pool in child.iter().filter(|pool| self.complete_cl_covers(pool)) {
+                let id = pool.pool_id.as_str();
+                let Some((prior, next)) = before.get(id).zip(after.get(id)) else {
+                    continue;
+                };
+                if prior.tick_spacing != next.tick_spacing {
+                    return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+                }
+                let prior_untouched = prior.ticks.iter().filter(|row| {
+                    covers_position_tick(next, row.tick) && !boundaries.contains_key(&(id, row.tick))
+                });
+                let next_untouched = next.ticks.iter().filter(|row| {
+                    covers_position_tick(prior, row.tick) && !boundaries.contains_key(&(id, row.tick))
+                });
+                if prior_untouched.ne(next_untouched) {
+                    return Err(err("V3_PARENT_TICK_LIQUIDITY_MISMATCH"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the producer qualified complete concentrated-pool receipts for this pool.
+    pub fn complete_cl_covers(&self, pool: &Pool) -> bool {
+        if self.blocks.first().is_none_or(|block| block.block.chain_key != pool.chain_key) {
+            return false;
+        }
+        let uniswap = pool.protocol == "uniswap-v3" && pool.v3.is_some();
+        match full_cl_decoder(&self.decoder_version) {
+            Some("uniswap-v2-v3-swaps/1" | "op-stack-v2-v3-swaps/1" | "arbitrum-sushiswap-v2-swaps/1") => uniswap,
+            Some("base-slipstream-swaps/1") => uniswap || match pool.protocol.as_str() {
+                "aerodrome-slipstream" => pool.v3.is_some(),
+                crate::slipstream_context::PROFILE => pool.slipstream_context.is_some(),
+                _ => false,
+            },
+            Some("bsc-pancake-swaps/1") => match pool.protocol.as_str() {
+                "pancake-v3" => pool.v3.is_some(),
+                crate::pancake_lm::PROFILE => pool.pancake_lm.is_some(),
+                crate::pancake_bsc_lm::PROFILE => pool.pancake_bsc_lm.is_some(),
+                _ => false,
+            },
+            Some("avalanche-settled-swaps/1" | "avalanche-lfj-v21-settled-swaps/1" | "avalanche-lfj-v21-settled-swaps/2") => uniswap,
+            _ => false,
+        }
+    }
+
     pub fn validate_singleton_parent_transition(&self, parent: &[Pool], child: &[Pool]) -> Result<()> {
         let (_, revision) = split_singleton_journal(&self.decoder_version);
         if revision == 0 {
@@ -254,6 +369,7 @@ impl FactBatch {
     pub fn is_avalanche_settlement(&self) -> bool {
         let version = self.decoder_version.as_str();
         let (version, _) = split_singleton_journal(version);
+        let version = version.strip_suffix(FULL_CL_JOURNAL).unwrap_or(version);
         let version = version.strip_suffix("+cl-initialize/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-swap-state/1").unwrap_or(version);
         let version = version.strip_suffix("+cl-liquidity/1").unwrap_or(version);
@@ -270,12 +386,18 @@ impl FactBatch {
 
     pub(crate) fn validate_scope(&self, kind: &str, tip: &BlockRef, pools: &[Pool]) -> Result<()> {
         let (version, singleton_revision) = split_singleton_journal(&self.decoder_version);
+        let full_cl_version = version.strip_suffix(FULL_CL_JOURNAL);
+        let full_cl = full_cl_version.is_some();
+        let version = full_cl_version.unwrap_or(version);
         let cl_init = version.strip_suffix("+cl-initialize/1");
         let version = cl_init.unwrap_or(version);
         let cl_swap = version.strip_suffix("+cl-swap-state/1");
         let decoder = cl_swap.unwrap_or(version);
         let cl_decoder = decoder.strip_suffix("+cl-liquidity/1");
         let decoder = cl_decoder.unwrap_or(decoder);
+        if full_cl && (cl_init.is_some() || cl_swap.is_some() || cl_decoder.is_some()) {
+            return Err(err("FACT_SCHEMA_OR_LIMIT"));
+        }
         let pair_decoder = decoder.strip_suffix("+pair-liquidity/1");
         let decoder = pair_decoder.unwrap_or(decoder);
         let liquidity_decoder = decoder.strip_suffix("+trident-shares/2");
@@ -388,6 +510,7 @@ impl FactBatch {
             || (slipstream && !pools.iter().any(slipstream_scope))
             || (sushi && !pools.iter().any(sushi_scope))
             || (lfj && !pools.iter().any(lfj_scope))
+            || (full_cl && !pools.iter().any(|pool| self.complete_cl_covers(pool)))
         {
             return Err(err("FACT_POOL_SCOPE"));
         }
@@ -401,15 +524,15 @@ impl FactBatch {
             BTreeMap::new()
         };
         let mut seen = BTreeSet::new();
+        let mut last_sync = BTreeMap::new();
+        let mut last_bin = BTreeMap::new();
         for (i, b) in self.blocks.iter().enumerate() {
             if !valid_block(&b.block, &tip.chain_key) {
                 return Err(err("FACT_BLOCK_IDENTITY"));
             }
             if i > 0 {
                 let p = &self.blocks[i - 1].block;
-                if b.block.number_or_slot.checked_sub(p.number_or_slot) != Some(1)
-                    || b.block.parent_hash != p.hash
-                {
+                if !b.block.extends(p) {
                     return Err(err("FACT_BLOCK_SEQUENCE"));
                 }
             }
@@ -425,11 +548,11 @@ impl FactBatch {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
                 let token_atoms = event.amount_unit == "token-atom";
-                let cl_event = cl_decoder.is_some() && token_atoms && event.concentrated.is_some();
+                let cl_event = (cl_decoder.is_some() || full_cl) && token_atoms && event.concentrated.is_some();
                 let pair_event =
                     pair_decoder.is_some() && token_atoms && event.concentrated.is_none()
                         && event.initialization.is_none();
-                let init_event = (cl_init.is_some() || singleton_pool.is_some())
+                let init_event = (cl_init.is_some() || full_cl || singleton_pool.is_some())
                     && token_atoms && event.concentrated.is_none()
                     && event.initialization.is_some();
                 let trident_event = liquidity_decoder.is_some()
@@ -499,6 +622,13 @@ impl FactBatch {
                     }
                     state.validate()?;
                 } else if let Some(change) = &event.concentrated {
+                    if !pool.concentrated_core().is_some_and(|core| {
+                        core.tick_spacing > 0
+                            && change.tick_lower % core.tick_spacing == 0
+                            && change.tick_upper % core.tick_spacing == 0
+                    }) {
+                        return Err(err("FACT_CL_TICK_SPACING"));
+                    }
                     let sender_valid = match event.kind.as_str() {
                         "MINT" => crate::protocols::validate_address(&event.sender).is_ok(),
                         "BURN" => event.sender.is_empty(),
@@ -536,6 +666,9 @@ impl FactBatch {
                 }
                 event.amount0.to_be_bytes()?;
                 event.amount1.to_be_bytes()?;
+                if event.kind == "SYNC" {
+                    last_sync.insert(&event.pool_id, (event, pool));
+                }
             }
             for (j, s) in b.swaps.iter().enumerate() {
                 let id = format!(
@@ -597,7 +730,7 @@ impl FactBatch {
                 if !supported_pool || pool.token0 != s.token0 || pool.token1 != s.token1 {
                     return Err(err("FACT_POOL_SCOPE"));
                 }
-                if s.concentrated.is_some() != ((cl_swap.is_some() || cl_init.is_some()) && pool.concentrated_core().is_some()) {
+                if s.concentrated.is_some() != ((cl_swap.is_some() || cl_init.is_some() || full_cl) && pool.concentrated_core().is_some()) {
                     return Err(err("FACT_CL_SWAP_STATE"));
                 }
                 if let Some(state) = &s.concentrated {
@@ -614,13 +747,45 @@ impl FactBatch {
                 {
                     return Err(err("FACT_AMOUNT_UNIT"));
                 }
+                if s.amount_unit == "bentobox-share"
+                    && !(s.amount1_in == Amount::zero() && s.amount0_out == Amount::zero())
+                    && !(s.amount0_in == Amount::zero() && s.amount1_out == Amount::zero())
+                {
+                    return Err(err("FACT_TRIDENT_SWAP_DIRECTION"));
+                }
                 for amount in [&s.amount0_in, &s.amount1_in, &s.amount0_out, &s.amount1_out] {
                     amount.to_be_bytes()?;
+                }
+                if let Some(bin) = s.lfj_bin_id {
+                    let state = pool.lfj.as_ref().ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                    last_bin.insert(&s.pool_id, (bin, state));
                 }
             }
         }
         if self.blocks.last().is_some_and(|b| &b.block != tip) {
             return Err(err("FACT_TIP_MISMATCH"));
+        }
+        // Logs are ordered within each block, and block indices reset at each
+        // settlement boundary. Compare only the last update for each pool.
+        for (event, pool) in last_sync.into_values() {
+            if event.amount_unit == "bentobox-share" {
+                let state = pool
+                    .trident_constant_product
+                    .as_ref()
+                    .ok_or_else(|| err("FACT_POOL_SCOPE"))?;
+                if event.amount0 != state.tokens[0].reserve_shares
+                    || event.amount1 != state.tokens[1].reserve_shares
+                {
+                    return Err(err("TRIDENT_SYNC_RESERVE_MISMATCH"));
+                }
+            } else if event.amount0 != pool.reserve0 || event.amount1 != pool.reserve1 {
+                return Err(err("V2_SYNC_RESERVE_MISMATCH"));
+            }
+        }
+        for (bin, state) in last_bin.into_values() {
+            if u64::from(bin) != crate::lfj::field(&state.parameters, 232, 24) {
+                return Err(err("LFJ_SWAP_ACTIVE_BIN_MISMATCH"));
+            }
         }
         for (i, b) in self.reverted_blocks.iter().enumerate() {
             if !valid_block(b, &tip.chain_key) {
@@ -628,9 +793,7 @@ impl FactBatch {
             }
             if i > 0 {
                 let p = &self.reverted_blocks[i - 1];
-                if p.number_or_slot.checked_sub(b.number_or_slot) != Some(1)
-                    || p.parent_hash != b.hash
-                {
+                if !p.extends(b) {
                     return Err(err("FACT_REVERT_SEQUENCE"));
                 }
             }
@@ -646,16 +809,14 @@ impl FactBatch {
                 {
                     return Err(err("FACT_REORG_ANCESTOR"));
                 }
-            } else if tip.hash != last.parent_hash
-                || last.number_or_slot.checked_sub(tip.number_or_slot) != Some(1)
-            {
+            } else if !last.extends(tip) {
                 return Err(err("FACT_REORG_ANCESTOR"));
             }
         }
         if !singleton_pools.is_empty() {
             validate_singleton_transitions(&self.blocks, &singleton_pools, &BTreeMap::new(), false)?;
         }
-        if cl_swap.is_some() || cl_init.is_some() {
+        if cl_swap.is_some() || cl_init.is_some() || full_cl {
             self.validate_concentrated_swap_snapshots(pools)?;
         }
         Ok(())

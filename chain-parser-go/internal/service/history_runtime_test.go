@@ -244,6 +244,8 @@ func TestHistoryRuntimeDedicatedRPCRequiresBothWitnessesWithoutOnlineFallback(t 
 				t.Fatal(err)
 			}
 			cfg.Config.State.Path = t.TempDir()
+			// Leave enough time for both loopback RPC witnesses and the history commit.
+			cfg.Config.Journal.TimeoutMS = 10_000
 			ch := &cfg.Config.Chains[0]
 			var onlineCalls atomic.Int32
 			online := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

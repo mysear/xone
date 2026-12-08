@@ -221,6 +221,8 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 
 对其他窗口重复传入 `--evm-capture CASE DIRECTORY`。用 `--solana-capture DIRECTORY --solana-auditor /path/to/auditor` 加入 Solana 的两份连续 Bank，默认重验留存的独立 finalized RPC 响应。不同窗口各自批准池名单时，重复传入 `--solana-capture-scope DIRECTORY EXPECTED_POOLS`，其中目录必须已通过 `--solana-capture` 声明。共享池名单可通过 `--solana-expected-scope-pools /path/to/pools.json` 提供，适用于未单独指定名单的窗口。从采集目录之外提供批准的池名单。完整汇总可加 `--require-all-windows`，缺少窗口时输出覆盖矩阵并返回失败。主网终局、故障恢复、范围切换及协议变体仍有各自的验收项。 [Solana Bank 采集](../chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
+`--evm-jobs 2` 可同时运行两个留存 EVM 窗口。把历史耗时较长的窗口放在前面，避免尾部剩一个长窗口独自运行。每个窗口有自己的本机代理、Parser 状态目录和日志，汇总仍按参数顺序输出。默认逐个运行。Solana、BSC 签名和受控故障仍逐项复验。
+
 EVM 状态见证使用两个 HTTPS RPC，由相互独立且不同于该采集用例 Parser 来源的运营方提供。校验拒绝已知同运营方的 Alchemy 和 Blast API 域名被用于重复作证。它按末块哈希核对实际发布池的原合约状态，报告列出已核对的字段。
 
 ```sh
@@ -241,7 +243,7 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 使用 `--case slipstream-active-history-follow --active-evidence-directory DIR` 可复用活跃 WETH/USDC 窗口的留存响应，检查固定旧创池、近期动态准入、重启及三个指定 Swap。`DIR` 包含 `recorded-rpc.json.gz`、两份 `active-witness-*.json`、两份 `oracle-witness-*.json.gz` 和可选的 `ticks-witness-*.json.gz`。脚本核对固定哈希、Multicall 代码、执行高度、原始调用和返回值，并把见证绑定到新封存。离线运行使用同一用例、验收二进制和来源参数，加 `--replay-directory` 及新的输出目录。早期封存若缺工厂代码的固定哈希负控，需要由原历史来源补录。正式汇总的原固定用例继续检查其自身区块和状态证明。
 
-Go 的历史 OP 与 Beacon 回归夹具可用 `python3.11 -B integration/tools/acceptance/restore_parser_source_fixtures.py` 从固定 Git 提交还原到 Go 的测试目录。该命令不发送 RPC，发现同名内容不一致时停止。旧数据需满足当前原生验证器要求的全部承诺和字段。
+Go 的历史 OP 与 Beacon 回归夹具可用 `python3.11 -B integration/tools/acceptance/restore_parser_source_fixtures.py` 从固定 Git 提交还原到 Go 测试目录和 integration 源目录。integration 下的 `unit`、`check` 和 `contract-test` 会先执行此步骤。还原使用本地 Git 对象，需要检出历史包含固定提交。发现两份内容不同或同名文件已被修改时停止。旧数据需满足当前原生验证器要求的全部承诺和字段。
 
 使用本机受控区块源和 PostgreSQL、Kafka，可单独验收解析持久化、撤权、同盘恢复、旧主隔离以及两个 Router 消费新主的状态引用。
 

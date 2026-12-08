@@ -9,12 +9,62 @@ pub const FEE_DENOMINATOR: u32 = 10_000;
 pub const POLYGON_USDC_E: &str = "0x2791bca1f2de4661ed88a30c99a7a9449aa84174";
 pub const POLYGON_USDC_E_PROXY_SHA256: &str =
     "edca5f058a3c0bc46ad3dd4073a7ff525338aad88cf2c502aa049432addad0ba";
+pub const POLYGON_USDC_E_IMPLEMENTATION_SLOT: &str =
+    "0xbaab7dbf64751104133af04abc7d9979f0fda3b059a322a8333f533d3f32bf7f";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ContractIdentity {
     pub address: String,
     pub code_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Executor {
+    pub contract: ContractIdentity,
+    pub factory: ContractIdentity,
+    pub master_deployer: ContractIdentity,
+    pub bento_box: ContractIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_out: bool,
+}
+
+impl Executor {
+    pub fn validate(&self) -> Result<()> {
+        let mut addresses = BTreeSet::new();
+        for contract in [
+            &self.contract,
+            &self.factory,
+            &self.master_deployer,
+            &self.bento_box,
+        ] {
+            crate::protocols::validate_address(&contract.address)?;
+            digest(&contract.code_sha256)?;
+            if contract.address == crate::singleton::ZERO_ADDRESS
+                || !addresses.insert(&contract.address)
+            {
+                return Err(err("TRIDENT_EXECUTION_IDENTITY"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matches_pool(&self, pool: &Pool) -> bool {
+        pool.protocol == PROFILE
+            && pool.trident_constant_product.as_ref().is_some_and(|state| {
+                state.factory == self.factory
+                    && state.master_deployer == self.master_deployer
+                    && state.bento_box == self.bento_box
+                    && (pool.chain_key != "evm:137"
+                        || [&pool.token0, &pool.token1]
+                            .into_iter()
+                            .zip(&state.tokens)
+                            .all(|(address, token)| {
+                                address != POLYGON_USDC_E || token.implementation.is_some()
+                            }))
+            })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

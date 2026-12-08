@@ -149,6 +149,9 @@ func TestRawReplayReacquiresChainActorAfterSourceReads(t *testing.T) {
 		}
 		return upstream.RoundTrip(r)
 	})
+	// Fresh RPC verification and archive writes share the fixture's replay budget.
+	// Allow extra time for completion to be reported after that budget expires.
+	watchdog := time.Duration(maintenance.cfg.ReplayTimeoutMS)*time.Millisecond + 5*time.Second
 	finished := make(chan error, 1)
 	go func() {
 		_, err := maintenance.Replay(context.Background(), key, request)
@@ -158,7 +161,7 @@ func TestRawReplayReacquiresChainActorAfterSourceReads(t *testing.T) {
 	case <-entered:
 	case err := <-finished:
 		t.Fatal("replay failed before fresh source reads", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(watchdog):
 		t.Fatal("replay did not start fresh source reads")
 	}
 	actor := s.chainLock(key)
@@ -172,8 +175,8 @@ func TestRawReplayReacquiresChainActorAfterSourceReads(t *testing.T) {
 		if !errors.Is(err, ingest.ErrReplayBusy) {
 			t.Fatal("replay did not recheck the actor before owner commit", err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("replay waited on a busy actor instead of rejecting its commit")
+	case <-time.After(watchdog):
+		t.Fatal("replay did not return while the actor was held")
 	}
 	after, ready := s.stores[key].Current()
 	if !ready || after.Reference != before.Reference {

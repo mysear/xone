@@ -100,6 +100,8 @@ pub struct Api {
     pub listen: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pancake_v3_preparation: Option<PancakeV3PreparationConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub v4_execution: BTreeMap<String, evm_preparation::V4ExecutionConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -108,6 +110,9 @@ pub struct Api {
     /// Chain key -> pool address -> CurveNGSingleSwap executor address.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub curve_ng_execution: BTreeMap<String, BTreeMap<String, String>>,
+    /// Chain key -> Trident constant-product factory address -> share executor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trident_execution: BTreeMap<String, BTreeMap<String, xone_domain::trident::Executor>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -132,16 +137,31 @@ pub struct Api {
 fn api_zero_u16(value: &u16) -> bool {
     *value == 0
 }
-config_struct!(Routing {
-    max_hops: usize,
-    max_candidates: usize,
-    max_expansions: usize,
-    split_parts: usize,
-    max_splits: usize,
-    route_activation_cost: Amount,
-    max_state_age_ms: u64,
-    quote_ttl_ms: u64
-});
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Routing {
+    pub max_hops: usize,
+    pub max_candidates: usize,
+    pub max_expansions: usize,
+    pub split_parts: usize,
+    pub max_splits: usize,
+    pub route_activation_cost: Amount,
+    pub max_state_age_ms: u64,
+    pub quote_ttl_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_touched_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pools_per_hop: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_allocation_evaluations: Option<usize>,
+}
+
+impl Routing {
+    pub fn allocation_evaluation_limit(&self) -> usize {
+        self.max_allocation_evaluations
+            .unwrap_or(self.max_expansions)
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
@@ -902,6 +922,9 @@ impl Default for Routing {
             route_activation_cost: "0".parse().expect("zero amount"),
             max_state_age_ms: 0,
             quote_ttl_ms: 0,
+            max_touched_ticks: None,
+            max_pools_per_hop: None,
+            max_allocation_evaluations: None,
         }
     }
 }
@@ -1006,6 +1029,102 @@ pub fn decode_document(b: &[u8]) -> Result<serde_json::Value> {
     }
     Ok(v)
 }
+
+fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
+    fn has_key(value: &serde_json::Value, keys: &[&str]) -> bool {
+        keys.iter().any(|key| value.get(*key).is_some())
+    }
+
+    // The role-specific schemas previously rejected these keys even when their
+    // values were empty. Check the document before serde supplies defaults.
+    let foreign_key = match expected {
+        "chain-parser-rust" => {
+            has_key(
+                &value["api"],
+                &["pancake_v3_preparation", "trident_execution"],
+            ) || has_key(
+                &value["routing"],
+                &[
+                    "max_touched_ticks",
+                    "max_pools_per_hop",
+                    "max_allocation_evaluations",
+                ],
+            )
+        }
+        "dex-router" => {
+            has_key(
+                &value["history"],
+                &[
+                    "solana_rpc_urls",
+                    "solana_dedicated_rpc_pacing",
+                    "solana_rpc_read_timeout_ms",
+                    "solana_parallel_pages",
+                    "solana_archive_max_bytes",
+                    "solana_archive_max_pages",
+                    "solana_archive_offload",
+                ],
+            ) || value["yellowstone"].as_object().is_some_and(|streams| {
+                streams.values().any(|stream| {
+                    has_key(
+                        stream,
+                        &[
+                            "require_native_transaction_witness",
+                            "require_native_receipt_witness",
+                            "require_native_receipt_details_witness",
+                            "finalized_witness_rpc_urls",
+                            "catalog_discovery",
+                        ],
+                    )
+                })
+            })
+        }
+        _ => false,
+    };
+    if foreign_key {
+        return Err(err("CONFIG_SCHEMA_MISMATCH"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod role_schema_tests {
+    use super::check_role_schema;
+    use serde_json::json;
+
+    #[test]
+    fn explicit_empty_values_do_not_bypass_role_schemas() {
+        let documents = [
+            (
+                json!({"routing": {"max_touched_ticks": null}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"trident_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"history": {"solana_archive_offload": false}}),
+                "dex-router",
+                "chain-parser-rust",
+            ),
+            (
+                json!({"yellowstone": {"solana:test": {"finalized_witness_rpc_urls": []}}}),
+                "dex-router",
+                "chain-parser-rust",
+            ),
+        ];
+        for (document, forbidden, allowed) in documents {
+            assert_eq!(
+                check_role_schema(&document, forbidden).unwrap_err().0,
+                "CONFIG_SCHEMA_MISMATCH",
+            );
+            check_role_schema(&document, allowed).unwrap();
+        }
+    }
+}
+
 pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     let provider = FileConfigProvider;
     let path = fs::canonicalize(path).map_err(|_| err("CONFIG_PATH"))?;
@@ -1014,6 +1133,7 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
         .ok_or_else(|| err("CONFIG_PATH"))?
         .to_path_buf();
     let value = decode_document(&provider.load(&path)?)?;
+    check_role_schema(&value, expected)?;
     let config: Config =
         serde_json::from_value(value.clone()).map_err(|_| err("CONFIG_SCHEMA_MISMATCH"))?;
     config.validate(expected)?;
@@ -1128,6 +1248,12 @@ impl Config {
         for (chain, stream) in &self.yellowstone {
             stream.validate()?;
             if !chain.starts_with("solana:")
+                || (expected != "chain-parser-rust"
+                    && (stream.require_native_transaction_witness
+                        || stream.require_native_receipt_witness
+                        || stream.require_native_receipt_details_witness
+                        || !stream.finalized_witness_rpc_urls.is_empty()
+                        || stream.catalog_discovery.is_some()))
                 || !self.chains.iter().any(|c| {
                     c.key == *chain
                         && c.owner_service == "chain-parser-rust"
@@ -1167,6 +1293,19 @@ impl Config {
                 || digest.bytes().all(|b| b == b'0')
             {
                 return Err(err("EVM_PREPARATION_CONFIG"));
+            }
+        }
+        if let Some(preparation) = &self.api.pancake_v3_preparation {
+            preparation.validate()?;
+            if expected != "dex-router"
+                || !self.chains.iter().any(|chain| {
+                    chain.key == "evm:56"
+                        && chain.rpc_urls.len() == 1
+                        && chain.genesis_hash
+                            == "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b"
+                })
+            {
+                return Err(err("EVM_PANCAKE_V3_PREPARATION_CONFIG"));
             }
         }
         for (chain, execution) in &self.api.v4_execution {
@@ -1222,6 +1361,27 @@ impl Config {
                 })
             {
                 return Err(err("CURVE_NG_EXECUTION_CONFIG"));
+            }
+        }
+        for (chain, factories) in &self.api.trident_execution {
+            if expected != "dex-router"
+                || !chain.starts_with("evm:")
+                || !(1..=128).contains(&factories.len())
+                || !self.chains.iter().any(|c| {
+                    &c.key == chain
+                        && c.rpc_urls.len() == 1
+                        && c.genesis_hash
+                            .strip_prefix("0x")
+                            .is_some_and(evm_preparation::valid_digest)
+                })
+            {
+                return Err(err("TRIDENT_EXECUTION_CONFIG"));
+            }
+            for (factory, executor) in factories {
+                executor.validate()?;
+                if factory != &executor.factory.address {
+                    return Err(err("TRIDENT_EXECUTION_CONFIG"));
+                }
             }
         }
         let s = &self.startup;
@@ -1408,11 +1568,15 @@ impl Config {
         let r = &self.routing;
         let sim = &self.simulation;
         if expected == "dex-router" {
-            if !(1..=4).contains(&r.max_hops)
-                || !(1..=256).contains(&r.max_candidates)
-                || !(1..=100000).contains(&r.max_expansions)
-                || !(1..=100).contains(&r.split_parts)
-                || !(1..=8).contains(&r.max_splits)
+            if !xone_domain::valid_route_search_budget(
+                r.max_hops,
+                r.max_candidates,
+                r.max_expansions,
+                r.split_parts,
+            ) || !(1..=8).contains(&r.max_splits)
+                || r.max_touched_ticks == Some(0)
+                || r.max_pools_per_hop.is_some_and(|limit| limit == 0)
+                || !(1..=1_000_000).contains(&r.allocation_evaluation_limit())
                 || r.max_state_age_ms == 0
                 || r.quote_ttl_ms == 0
             {
@@ -1428,6 +1592,11 @@ impl Config {
             if self.api.quote_timeout_ms == 0 || !(1..=256).contains(&self.api.quote_concurrency) {
                 return Err(fail());
             }
+        } else if r.max_touched_ticks.is_some()
+            || r.max_pools_per_hop.is_some()
+            || r.max_allocation_evaluations.is_some()
+        {
+            return Err(fail());
         }
         if sim.candidate_cost_max_plans > 0
             && (expected != "dex-router"

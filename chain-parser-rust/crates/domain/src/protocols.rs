@@ -1,5 +1,17 @@
 use crate::{err, Result};
 use serde::{Deserialize, Serialize};
+
+/// Original program used by a supported Solana atomic swap instruction.
+pub fn solana_atomic_swap_program(protocol: &str) -> Option<&'static str> {
+    match protocol {
+        crate::raydium::PROFILE => Some(crate::raydium::PROGRAM_ID),
+        name if crate::orca::supports_swap_profile(name) => Some(crate::orca::PROGRAM_ID),
+        name if crate::raydium_clmm::supports_classic_profile(name) => {
+            Some(crate::raydium_clmm::PROGRAM_ID)
+        }
+        _ => None,
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Profile {
     pub family: &'static str,
@@ -11,6 +23,7 @@ pub struct Profile {
 }
 /// Complete explicitly registered model names, independent of currently loaded pools.
 pub const NAMES: &[&str] = &[
+    crate::trident::PROFILE,
     crate::v2_swap::PROFILE,
     crate::raydium_clmm::LIMIT_ORDERS_PROFILE,
     crate::raydium_clmm::ADVANCED_PROFILE,
@@ -91,6 +104,7 @@ pub fn curve_exact_out(name: &str) -> bool {
 
 pub fn protocol(name: &str) -> Option<Profile> {
     let (family, adapter, n, d, bits, identity) = match name {
+        crate::trident::PROFILE => ("trident", crate::trident::ADAPTER, 0, 10_000, 0, true),
         crate::v2_swap::PROFILE => ("v2", crate::v2_swap::ADAPTER, 3, 1000, 0, true),
         crate::raydium_clmm::LIMIT_ORDERS_PROFILE => (
             "rayclmm",

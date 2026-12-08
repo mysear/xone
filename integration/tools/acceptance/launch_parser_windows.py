@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Reverify retained launch Parser windows and map their observed coverage."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import hashlib
 import json
 import os
@@ -9,6 +11,7 @@ import re
 import signal
 import subprocess
 import sys
+from threading import Event
 import time
 
 from configuration import ROOT
@@ -175,7 +178,7 @@ def evm_window(report, capture, name, target):
     }
 
 
-def run_evm(path, name, target, binary, pool_witness, directory, timeout):
+def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, stop_event=None):
     case = CASES[name]
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
@@ -190,7 +193,7 @@ def run_evm(path, name, target, binary, pool_witness, directory, timeout):
         '--parser-acceptance-bin', str(binary), '--parser-only', '--replay-directory', str(path),
         '--capture-directory', str(directory / 'replay'), *EVM_CASES[name],
     ]
-    outcome = run_case(command, directory / 'verify.log', timeout)
+    outcome = run_case(command, directory / 'verify.log', timeout, stop_event=stop_event)
     outcome['capture_manifest_sha256'] = manifest_digest
     if outcome['status'] == 'PASSED':
         require(read_object(path / 'capture.json', 64 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
@@ -609,18 +612,33 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
                 same_release_build_provenance='NOT_EVALUATED')
 
 
-def run_tasks(tasks, output, timeout, *, prefix=''):
-    outcomes = []
-    for number, (name, verifier, inputs) in enumerate(tasks, 1):
-        run = f'{prefix}{number:02d}-{name}'
-        directory = output / run
-        directory.mkdir(mode=0o700)
+def run_task(numbered_task, output, timeout, prefix, *, stop_event=None):
+    number, (name, verifier, inputs) = numbered_task
+    run = f'{prefix}{number:02d}-{name}'
+    directory = output / run
+    directory.mkdir(mode=0o700)
+    options = {'stop_event': stop_event} if stop_event is not None else {}
+    try:
+        outcome = verifier(*inputs, directory, timeout, **options)
+    except (OSError, ImportError, KeyError, ValueError, TypeError, IndexError, RuntimeError) as error:
+        outcome = dict(status='INVALID_ARTIFACT', error=str(error))
+    return dict(outcome, run=run)
+
+
+def run_tasks(tasks, output, timeout, *, prefix='', first=1):
+    return [run_task(task, output, timeout, prefix) for task in enumerate(tasks, first)]
+
+
+def run_evm_tasks(tasks, output, timeout, jobs):
+    if jobs == 1 or len(tasks) < 2:
+        return run_tasks(tasks, output, timeout)
+    stop_event = Event()
+    run = partial(run_task, output=output, timeout=timeout, prefix='', stop_event=stop_event)
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
         try:
-            outcome = verifier(*inputs, directory, timeout)
-        except (OSError, ImportError, KeyError, ValueError, TypeError, IndexError, RuntimeError) as error:
-            outcome = dict(status='INVALID_ARTIFACT', error=str(error))
-        outcomes.append(dict(outcome, run=run))
-    return outcomes
+            return list(executor.map(run, enumerate(tasks, 1)))
+        finally:
+            stop_event.set()
 
 
 def solana_scope_inputs(captures, overrides, default_scope):
@@ -665,6 +683,8 @@ def main():
                         help='default independently approved JSON pool list for Solana captures without a per-capture list')
     parser.add_argument('--witness-endpoint', help='explicitly requery a Solana witness instead of replaying the retained responses')
     parser.add_argument('--case-timeout', type=int, default=1200)
+    parser.add_argument('--evm-jobs', type=int, choices=(1, 2), default=1,
+                        help='maximum concurrent offline EVM replays, default 1')
     parser.add_argument('--require-all-windows', action='store_true', help='exit nonzero if any planned combination lacks replay evidence')
     parser.add_argument('--require-stage1-evidence', action='store_true',
                         help='exit nonzero if any required replay or controlled fault evidence is missing or fails')
@@ -719,15 +739,17 @@ def main():
         tooling['solana_expected_scope_sha256'] = scope_digests[default_scope]
     output = args.output.resolve()
     output.mkdir(mode=0o700)
-    tasks = [
+    evm_tasks = [
         (name, run_evm, (Path(path), name, by_chain[CASES[name].chain], args.parser_bin.resolve(), evm_witnesses.get(name)))
         for name, path in args.evm_capture
-    ] + [
+    ]
+    outcomes = run_evm_tasks(evm_tasks, output, args.case_timeout, args.evm_jobs)
+    solana_tasks = [
         ('solana', run_solana, (path, targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint,
                                 scope, scope_digests.get(scope)))
         for path, scope in solana_scopes.items()
     ]
-    outcomes = run_tasks(tasks, output, args.case_timeout)
+    outcomes.extend(run_tasks(solana_tasks, output, args.case_timeout, first=len(evm_tasks) + 1))
     supplemental_tasks = [
         ('bsc-parlia', run_bsc_parlia, (Path(unit), Path(bundle), anchor, commit, args.source_evidence_bin.resolve(), targets['bsc']))
         for unit, bundle, anchor, commit in args.bsc_parlia_owner
@@ -768,5 +790,13 @@ def main():
                or args.require_stage1_evidence and not evidence_gate['machine_checks_met'])
 
 
+def interrupt_replay(_signal, _frame):
+    raise KeyboardInterrupt
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    signal.signal(signal.SIGTERM, interrupt_replay)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
