@@ -14,7 +14,10 @@ use xone_kafka_transport::{Bootstrap, Cursor, Unit};
 
 #[path = "history_gap_ledger.rs"]
 mod history_gap_ledger;
-pub(crate) use history_gap_ledger::{index_pending, read_page, LedgerPin};
+pub use history_gap_ledger::{
+    check_import_ready, import_page, LedgerImportProgress, LedgerPage, LedgerPin, LedgerRecord,
+};
+pub(crate) use history_gap_ledger::{index_pending, read_page, restored_floor};
 
 #[path = "store_scope_handoff.rs"]
 mod scope_handoff;
@@ -240,6 +243,7 @@ impl Store {
     }
     pub(crate) fn validate_unit(&self, s: &Snapshot, kind: &str) -> Result<()> {
         s.validate(&self.owner, self.assignment)?;
+        check_import_ready(self, &s.reference.block.chain_key)?;
         if kind == "ONLINE_SCOPE_REVOKED" {
             let old: Snapshot = serde_json::from_slice(
                 &self

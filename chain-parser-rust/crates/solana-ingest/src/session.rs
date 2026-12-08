@@ -57,6 +57,26 @@ fn check_retained_journal_floor(
     Ok(())
 }
 
+fn check_restored_gap_floor(
+    archived: &(SnapshotRef, Cursor),
+    latest: Option<(&SnapshotRef, &Cursor)>,
+) -> Result<()> {
+    let (reference, cursor) = archived;
+    let (tail, position) = latest.ok_or_else(|| err("HISTORY_GAP_ARCHIVE_JOURNAL_CONFLICT"))?;
+    if check_retained_journal_floor(0, Some(reference), tail).is_err()
+        || position.topic != cursor.topic
+        || position.partition != cursor.partition
+        || if tail.journal_seq == reference.journal_seq {
+            position.offset != cursor.offset
+        } else {
+            position.offset <= cursor.offset
+        }
+    {
+        return Err(err("HISTORY_GAP_ARCHIVE_JOURNAL_CONFLICT"));
+    }
+    Ok(())
+}
+
 fn recovery_journal_floor<'a>(
     pg_sequence: u64,
     local: Option<&'a SnapshotRef>,
@@ -115,6 +135,7 @@ impl Writer {
         chain: &Chain,
         previous: Option<SnapshotRef>,
         pending: Option<Unit>,
+        archived_gap_floor: Option<(SnapshotRef, Cursor)>,
         standby: Option<Takeover<'_>>,
     ) -> Result<(Self, Option<Cursor>)> {
         let budget = Duration::from_millis(cfg.config.control.renewal_ms);
@@ -239,6 +260,12 @@ impl Writer {
                 matched,
                 fully_clipped,
             } = replay;
+            if let Some(archived) = &archived_gap_floor {
+                check_restored_gap_floor(
+                    archived,
+                    latest.as_ref().map(|row| (&row.unit.snapshot.reference, &row.cursor)),
+                )?;
+            }
             let latest_progress = latest.as_ref().map(|row| (row.unit.snapshot.reference.journal_seq, row.cursor.offset));
             let latest = latest.map(|row| row.unit);
             let (floor, pending) = tokio::time::timeout(budget, async {
@@ -745,6 +772,40 @@ fn empty_tail_startup_distinguishes_retention_from_an_unwritten_origin() {
         None
     );
     assert_eq!(recovery_journal_floor(0, None, None, false, false).unwrap(), None);
+}
+
+#[test]
+fn restored_gap_floor_requires_a_matching_or_later_retained_commit() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let reference = snapshot.reference;
+    let cursor = Cursor {
+        topic: "canonical".into(),
+        partition: 0,
+        offset: 5,
+    };
+    let archive = (reference.clone(), cursor.clone());
+    assert!(check_restored_gap_floor(&archive, Some((&reference, &cursor))).is_ok());
+
+    let mut later = reference.clone();
+    later.journal_seq += 1;
+    let later_cursor = Cursor {
+        offset: cursor.offset + 1,
+        ..cursor.clone()
+    };
+    assert!(check_restored_gap_floor(&archive, Some((&later, &later_cursor))).is_ok());
+    let newer_archive = (later.clone(), later_cursor.clone());
+    for tail in [
+        None,
+        Some((&reference, &cursor)),
+        Some((&later, &cursor)),
+    ] {
+        assert_eq!(
+            check_restored_gap_floor(&newer_archive, tail).unwrap_err().0,
+            "HISTORY_GAP_ARCHIVE_JOURNAL_CONFLICT"
+        );
+    }
+    assert!(check_restored_gap_floor(&archive, Some((&later, &cursor))).is_err());
 }
 
 #[test]

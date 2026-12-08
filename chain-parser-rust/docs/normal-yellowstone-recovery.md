@@ -548,6 +548,25 @@ its ownership and scope, the committed snapshot reference, and the Kafka topic
 and cursor recorded by the owner. The endpoint exposes local committed evidence.
 Readers can obtain the current full list of declared gaps from the online snapshot.
 
+To archive a pin, save the complete JSON from each of its pages in one directory.
+Name each file `page-{last_record_ordinal:020}.json`. Keep the fixed ordinal and
+SHA-256 through the operator's trusted release or recovery records. On the
+target node, with the Parser stopped and an empty owner database, run:
+
+```sh
+source-evidence-rust --restore-history-gap-archive --config config.yaml \
+  --chain solana:mainnet-beta --archive gap-pages --through "$through" --sha256 "$sha256"
+```
+
+The offline tool verifies pages in reverse order against that fixed digest. It
+persists verified pages as it goes, so supplying a missing page and retrying
+with the same pin resumes the restore. The owner can read the ledger after the
+first page in the original order has also been verified. The restored records
+provide historical declarations. The normal owner still acquires its lease and
+verifies its own Kafka and chain state on startup. The retained Kafka tail must
+cover the last restored declaration's reference and cursor so the new owner
+can safely continue the ledger.
+
 ## Same owner RocksDB transaction
 
 `owner_scope::OwnerScopeStore` implements `ProductionTransactions` on the existing

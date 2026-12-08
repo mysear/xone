@@ -45,6 +45,85 @@ mod state_control;
 mod chain_workers;
 
 pub type SnapshotSource = Arc<dyn Fn(&Chain) -> Result<Snapshot> + Send + Sync>;
+
+/// Restore an independently pinned ledger into an offline owner database.
+pub fn restore_history_gap_archive(
+    config: &ConfigSnapshot,
+    chain_key: &str,
+    archive_dir: &std::path::Path,
+    through: u64,
+    sha256: &str,
+) -> Result<()> {
+    use crate::store::{import_page, LedgerPage, LedgerPin};
+
+    if through == 0
+        || sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(err("HISTORY_GAP_LEDGER_PIN_INVALID"));
+    }
+    let chain = config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == chain_key && chain.owner_service == "chain-parser-rust")
+        .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+    if config.config.journal.transport != "kafka" {
+        return Err(err("HISTORY_GAP_ARCHIVE_KAFKA_REQUIRED"));
+    }
+    let topic = config
+        .config
+        .journal
+        .kafka
+        .topics
+        .get(chain_key)
+        .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
+    if !archive_dir.is_dir() {
+        return Err(err("HISTORY_GAP_ARCHIVE_DIRECTORY"));
+    }
+    let state = config
+        .resolve(&config.config.state.path)
+        .join(chain.key.replace(':', "-"));
+    let mut store = Store::open(&state, &chain.owner_service, chain.assignment_version)?;
+    let pin = LedgerPin {
+        ordinal: through,
+        sha256: sha256.into(),
+    };
+    let mut last = through;
+    loop {
+        let path = archive_dir.join(format!("page-{last:020}.json"));
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            err(if error.kind() == std::io::ErrorKind::NotFound {
+                "HISTORY_GAP_ARCHIVE_PAGE_MISSING"
+            } else {
+                "HISTORY_GAP_ARCHIVE_PAGE_READ"
+            })
+        })?;
+        if !metadata.is_file() {
+            return Err(err("HISTORY_GAP_ARCHIVE_PAGE_FILE"));
+        }
+        let page: LedgerPage = crate::bank_manifest::read_bounded(&path, 8 << 20)
+            .map_err(|_| err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"))?;
+        if page.pin.as_ref() != Some(&pin)
+            || page.records.last().map(|record| record.ordinal) != Some(last)
+            || page.next_after != (last < through).then_some(last)
+            || page.records.iter().any(|record| record.cursor.topic != *topic)
+        {
+            return Err(err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"));
+        }
+        let imported = import_page(&mut store, chain_key, &pin, &page.records)?;
+        let Some(next) = imported.next_through else {
+            return Ok(());
+        };
+        if next.ordinal == 0 || next.ordinal >= last {
+            return Err(err("HISTORY_GAP_ARCHIVE_PAGE_INVALID"));
+        }
+        last = next.ordinal;
+    }
+}
+
 #[derive(Clone)]
 pub struct Parser {
     checkpoint_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -275,6 +354,12 @@ impl Parser {
     }
 
     async fn recover_prepared_owner(&self, chain: &Chain, revocation_only: bool) -> Result<()> {
+        {
+            let store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            crate::store::check_import_ready(&store, &chain.key)?;
+        }
         if !revocation_only && self.control.get().is_none() {
             return self.reconcile_local_scope(chain);
         }
@@ -316,6 +401,7 @@ impl Parser {
             chain,
             Some(previous),
             Some(pending),
+            None,
             self.standby_takeover(&chain.key),
         )
         .await?;
@@ -532,11 +618,15 @@ impl Parser {
         pg: &Postgres,
         chain: &Chain,
     ) -> Result<Writer> {
-        let (previous, pending) = {
+        let (previous, pending, archived_gap_floor) = {
             let store = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            (store.previous(), store.prepared()?)
+            (
+                store.previous(),
+                store.prepared()?,
+                crate::store::restored_floor(&store, &chain.key)?,
+            )
         };
         let (opened, recovery) = Writer::open(
             pg,
@@ -544,6 +634,7 @@ impl Parser {
             chain,
             previous,
             pending,
+            archived_gap_floor,
             self.standby_takeover(&chain.key),
         )
         .await?;

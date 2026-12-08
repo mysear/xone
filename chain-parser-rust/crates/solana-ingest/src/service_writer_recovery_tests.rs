@@ -285,7 +285,7 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
     let _ = http.await;
     drop(parser);
 
-    let parser = Parser::new(cfg).unwrap();
+    let parser = Parser::new(cfg.clone()).unwrap();
     parser.start().await.unwrap();
     assert_eq!(
         parser.current(&chain.key).unwrap().history_gaps,
@@ -295,12 +295,75 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
     assert_eq!(history_gap_page(&client, &url, &first_query).await, first);
     assert_eq!(history_gap_page(&client, &url, &next_query).await, second);
     assert_eq!(history_gap_page(&client, &url, "limit=3").await, latest);
+
+    let sha256 = latest["pin"]["sha256"].as_str().unwrap();
+    let archive_query = format!("limit=2&through=3&sha256={sha256}");
+    let archive_tail_query = format!("{archive_query}&after=2");
+    let archive_first = history_gap_page(&client, &url, &archive_query).await;
+    let archive_tail = history_gap_page(&client, &url, &archive_tail_query).await;
+    parser.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(parser);
+
+    let archive = path.join("gap-archive");
+    std::fs::create_dir(&archive).unwrap();
+    let early_file = archive.join("page-00000000000000000002.json");
+    let tail_file = archive.join("page-00000000000000000003.json");
+    std::fs::write(&tail_file, serde_json::to_vec(&archive_tail).unwrap()).unwrap();
+    cfg.config.state.path = path.join("restored-owner").to_str().unwrap().into();
+    let restore = || restore_history_gap_archive(&cfg, &chain.key, &archive, 3, sha256);
+    assert_eq!(restore().unwrap_err().0, "HISTORY_GAP_ARCHIVE_PAGE_MISSING");
+
+    let partial = Parser::new(cfg.clone()).unwrap();
+    let (url, http) = history_gap_server(&partial, &chain.key).await;
+    let pending = history_gap_page(&client, &url, "limit=3").await;
+    assert!(pending["pin"].is_null());
+    assert_eq!(pending["records"], json!([]));
+    assert_eq!(
+        partial.start().await.unwrap_err().0,
+        "HISTORY_GAP_LEDGER_IMPORT_PENDING"
+    );
+    partial.close().await;
+    http.abort();
+    let _ = http.await;
+    drop(partial);
+
+    let mut altered = archive_first.clone();
+    altered["records"][0]["gap"]["to"] = json!(104);
+    std::fs::write(&early_file, serde_json::to_vec(&altered).unwrap()).unwrap();
+    assert_eq!(
+        restore().unwrap_err().0,
+        "HISTORY_GAP_LEDGER_IMPORT_PAGE_INVALID"
+    );
+    std::fs::write(&early_file, serde_json::to_vec(&archive_first).unwrap()).unwrap();
+    restore().unwrap();
+    restore().unwrap();
+
+    let parser = Parser::new(cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = history_gap_server(&parser, &chain.key).await;
+    assert_eq!(wait_for_indexed_gap_page(&client, &url, 3, 3).await, latest);
+    assert_eq!(history_gap_page(&client, &url, &archive_query).await, archive_first);
+    assert_eq!(history_gap_page(&client, &url, &archive_tail_query).await, archive_tail);
+
+    source.slot.store(115, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    let extended = wait_for_indexed_gap_page(&client, &url, 4, 4).await;
+    assert_eq!(extended["records"][3]["previous"], latest["pin"]);
+    assert_eq!(extended["records"][3]["gap"]["from"], 113);
+    assert_eq!(extended["records"][3]["gap"]["to"], 114);
+    assert_eq!(history_gap_page(&client, &url, &archive_tail_query).await, archive_tail);
+
     println!(
         "{}",
         json!({
             "scope": "LOCAL_CONTROLLED_COMMITTED_SOLANA_HISTORY_GAP_LEDGER",
             "topic_id": topic_id, "older_pin": pin, "latest_page": latest,
             "prepared_only_excluded": true, "same_disk_reopen_verified": true,
+            "partial_archive_hidden": true, "altered_page_rejected": true,
+            "cold_owner_recovered_exact_pin": true, "next_gap_extends_restored_pin": true,
+            "extended_pin": extended["pin"],
         })
     );
     parser.close().await;

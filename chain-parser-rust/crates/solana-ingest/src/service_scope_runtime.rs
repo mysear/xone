@@ -613,14 +613,18 @@ impl Parser {
     async fn reconcile_scope_writer(&self, chain: &Chain, active: &mut Writer) -> Result<()> {
         let pg = self.control.get().ok_or_else(|| err("CONTROL_REQUIRED"))?;
         active.close(pg, &self.config).await;
-        let (previous, pending) = {
+        let (previous, pending, archived_gap_floor) = {
             let mut db = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
             if db.is_uncertain() {
                 db.reopen()?;
             }
-            (db.previous(), db.prepared()?)
+            (
+                db.previous(),
+                db.prepared()?,
+                crate::store::restored_floor(&db, &chain.key)?,
+            )
         };
         let (opened, recovery) = Writer::open(
             pg,
@@ -628,6 +632,7 @@ impl Parser {
             chain,
             previous,
             pending,
+            archived_gap_floor,
             self.standby_takeover(&chain.key),
         )
         .await?;

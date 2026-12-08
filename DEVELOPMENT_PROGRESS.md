@@ -33,6 +33,8 @@
 
 计算需用到但目前仍缺的源状态，归入解析待办。依赖解析交付的公式、路由和执行工作保留在第 2、3 阶段的排期。下方历次工作包和计算优先记录作为既有实现及验证的索引，当前调度以本节为准。
 
+解析剩余的软件工作集中为两项。在线快照保留有界缺口摘要，并提供可复核到归档固定点的引用。封版入口按候选版本逐项核对故障域和恢复原件，证据覆盖对应设计条件后才解除该项待验状态。开发可并行完成这两项和各自回归，验收同时准备上表原件。代码和原件齐备后使用同一候选构建执行完整阶段验收。 [封版入口](integration/tools/acceptance/launch_parser_windows.py) · [现场验收规则](integration/tools/acceptance/parser_stage1_field.py)
+
 | 解析阶段证据输入 | 首批组合 | 已有样本 |
 |---|---|---|
 | Ethereum | Uniswap V2、Uniswap V3 | 块 `26511767` |
@@ -725,6 +727,14 @@ Solana owner 将精确的历史缺口输入与已提交 Kafka 基线写入同一
 真实 PostgreSQL/Kafka 联验通过。HTTP 账本的 `104–105`、`107–108`、`110–111` 分别从同一物理 Topic 的 next offset `7`、`11`、`15` 回读原始提交核对。追加第三条后仍可用旧摘要读完前两条，同盘重开后页面结果一致。仅写入待提交区的新缺口未进入账本。独立 RocksDB 回归覆盖部分索引后重启继续，以及修改分片计数后拒绝错误进度。 [Kafka 与 HTTP 实测](integration/artifacts/local/parser-round71/history-gap-authority-final/report.json)
 
 120 项 Rust 单元测试和 41 项 Yellowstone 常规集成测试通过，生成类型、共享契约与服务边界检查通过。本轮建立本地可分页账本。跨盘归档、冷恢复及在线缺口摘要切换仍待实现，在线快照提供完整缺口列表。主网覆盖仍为 13/16。 [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
+
+### 解析阶段集中验收第七十二轮（2026-12-09）
+
+Solana 历史缺口页可按独立保存的序号和摘要恢复到空 RocksDB。离线工具逆向核验固定页，每页同步写暂存进度，缺页可从已验证位置续跑。全部页面通过后原子公开原固定点并启用去重索引。正常 owner 复用真实 Kafka 尾部核对归档末条的提交水位，同序时校验快照引用和游标，更旧和冲突的尾部在发布前拒绝。归档保留 topic 名和游标，原物理 Topic UUID 仍需在现场独立核对。 [归档与恢复](chain-parser-rust/docs/normal-yellowstone-recovery.md#committed-history-gap-declarations)
+
+隔离 PostgreSQL/Kafka 联验使用正常 owner 导出三个缺口和两页归档。缺页时查询没有可用固定点，启动被阻止。篡改早期页被拒绝，补齐后新盘恢复了原两页，重复导入未重复索引。新缺口 `113–114` 接在恢复的固定点后，原固定页仍可重读。测试单独核对原始提交及物理 Topic UUID。Rust 单元测试 121 项、归档命令入口、生成类型、共享契约、服务边界检查已通过。 [联验报告](integration/artifacts/local/parser-round72/restored-gap-authority/report.json)
+
+主网严格覆盖仍为 13/16。本轮实现逐页人工归档和离线恢复。后续集中补齐在线有界摘要与现场证据封版入口。Solana 主网真实双 Bank、Base 旧窗证明、独立故障域和八链同窗 SLO 原件继续并行筹集。 [解析阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
 
 ### 交付效率复盘（2026-12-08）
 
