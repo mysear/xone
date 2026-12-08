@@ -43,7 +43,9 @@ Solana 双 Bank 离线复验现在复用正常 owner 的成对校验，重建子
 
 Solana 新增动态入池双端验收入口。使用外部批准的新旧池清单，核对前后两次发布、journal 及冻结 Bank，从新段重算共享父账户证明，并用旧段独立重建的 manifest、账户状态和 WAL 位置校验来源。报告独立记录证书锚点和实际发布 Bank。该证据对应已观测的同 owner 交接。 [范围切换采集和复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
 
-首批汇总可复核 EVM 末块两份独立原合约状态响应，按协议列出实际匹配字段，并调用 BSC 签名样本、Solana 范围切换和受控本地故障验证。旧故障报告登记为未复验。LFJ 的全 bin 和 Oracle、Slipstream 的完整观察历史和动态费率尚无这条双源入口的覆盖，主网动态采样与集中功能验收仍待执行。 [首批汇总](integration/README.md#首批链区块解析窗口)
+首批汇总可复核 EVM 末块两份原合约状态响应，按协议列出实际匹配字段，并调用 BSC 签名样本、Solana 范围切换和受控本地故障验证。旧故障报告登记为未复验。 [首批汇总](integration/README.md#首批链区块解析窗口)
+
+LFJ 双源入口从原合约按双向链接核对所有非空 bin、储备、份额、静态和动态费参数，以及 Parser 发布的 Oracle 当前和下一条样本。Slipstream 逐条核对配置的 tick 窗口、观察环、费用模块及不同 origin 的费用。汇总新增严格缺项检查，要求同一 EVM 用例具备状态和重启证据，BSC 具备持久 owner 回执，Solana 具备精确池范围和交接，故障场景现场执行。通过该检查仍需补齐主网采样、独立物理故障域和同一构建的阶段验收。 [状态与严格汇总入口](integration/README.md#首批链区块解析窗口)
 
 本轮已接通 EVM 无静态种子的正常冷启动。Parser 使用现有 HEAD_FIRST 尾窗预算验证创池回执，也可重验保留的规范创建证据。工厂和池身份通过校验后，在同一锚点复核依赖和实际池状态，通过正常 owner 基线提交发布首个池。保留提示若已发生分叉，由现有多端点 fork 核验确认后撤销。找不到合格候选时持续观测链头并保持池范围未就绪。 [冷启动](chain-parser-go/internal/service/runtime_sources_cold.go) · [基线提交](chain-parser-go/internal/service/service.go)
 

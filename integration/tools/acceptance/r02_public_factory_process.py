@@ -1944,6 +1944,12 @@ V3_FACTORY_PROOF_OPTIONS = {
 }
 
 
+def rpc_host_digest(url):
+    host = urllib.parse.urlsplit(url).hostname
+    require(bool(host), 'FACTORY_RPC_SOURCE_HOST')
+    return hashlib.sha256(host.rstrip('.').lower().encode()).hexdigest()
+
+
 def factory_archive_digest(path):
     require(path.stat().st_size <= FACTORY_RPC_ARCHIVE_MAX, 'FACTORY_RPC_ARCHIVE_SIZE')
     checksum = hashlib.sha256()
@@ -2538,6 +2544,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 genesis_hash=case.genesis, confirmation_tag='finalized', auto_reorg_window=8)
     pool_ids = {case.static_pool['id'], case.new_pool}
     proof_records = {}
+    proof_host_digest = rpc_host_digest(proof_rpc) if parser_only and proof_rpc and replay_directory is None else None
     archive_family, archive_scope = ('slipstream', SLIPSTREAM_PARSER_ARCHIVE) if slipstream else ('lfj', LFJ_PARSER_ARCHIVE)
     if factory_decoder:
         archive_family, archive_scope = 'factory', V3_FACTORY_PARSER_ARCHIVE
@@ -2565,11 +2572,15 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             op_stack_v2_state_proof = factory_flags['op_stack_v2_state_proof']
             sushi_v2_state_proof = factory_flags['sushi_v2_state_proof']
         captured_proof = archived['proof_rpc']
+        proof_host_digest = captured_proof.get('host_sha256')
         hashes = archived['rpc_sha256']
         require(type(archived['restart_owner']) is bool and type(captured_proof['enabled']) is bool
                 and type(captured_proof['by_number']) is bool and type(captured_proof['batch_size']) is int
                 and 0 <= captured_proof['batch_size'] <= 256
                 and (captured_proof['enabled'] or not (captured_proof['by_number'] or captured_proof['batch_size']))
+                and (proof_host_digest is None
+                     or captured_proof['enabled'] and isinstance(proof_host_digest, str) and len(proof_host_digest) == 64
+                     and all(char in '0123456789abcdef' for char in proof_host_digest))
                 and (not factory_decoder or (not captured_proof['batch_size']
                      and (not captured_proof['enabled'] or any(factory_flags.values()))))
                 and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
@@ -2717,6 +2728,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             stack.close()
             report.update(mode='parser-only', initial=initial, absent=absent, admission=admitted, scope=scope,
                           case=case_name, replayed_rpc_evidence=replay_directory is not None,
+                          dedicated_proof_rpc=bool(proof_rpc), dedicated_proof_rpc_host_sha256=proof_host_digest,
                           verified_pools=[dict(pool_id=pool['pool_id'], protocol=pool['protocol'],
                                                role='discovered' if pool['pool_id'] == case.new_pool else 'existing')
                                           for pool in report['created']['pools']])
@@ -2729,7 +2741,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                               rpc_sha256=[factory_rpc_archive(out, archive_family, index, responses=rows)
                                           for index, rows in enumerate(captures)],
                               proof_rpc=dict(enabled=bool(proof_rpc), by_number=proof_rpc_block_number,
-                                             batch_size=proof_rpc_storage_batch_size))
+                                             batch_size=proof_rpc_storage_batch_size, host_sha256=proof_host_digest))
                 if factory_decoder:
                     bundle['parser_flags'] = factory_flags
                 (out / 'capture.json').write_text(json.dumps(bundle, indent=2) + '\n')

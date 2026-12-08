@@ -29,6 +29,7 @@ SPECIALIZED_EVM_CASES = {'avalanche-lfj-follow', 'slipstream-swaps-follow'}
 PARSER_BANK_SCOPE = 'PARSER_ONLY_CONSECUTIVE_FROZEN_BANKS_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
 PARSER_HANDOFF_SCOPE = 'PARSER_ONLY_FROZEN_BANK_SCOPE_HANDOFF_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
 BSC_PARLIA_SCOPE = 'OFFLINE_PARLIA_OWNER_FINALITY'
+BSC_OWNER_SAMPLE = 'BSC_PARLIA_COMMITTED_OWNER_SAMPLE'
 PARSER_FAULT_SCOPE = 'PARSER_STATE_READINESS_AND_FENCING'
 PARSER_FAULT_CHECKS = {
     'normal-owner-persists-consecutive-blocks-and-receipt-facts',
@@ -56,6 +57,26 @@ PROFILES = {
     },
     'Velodrome variants': {'velodrome-v2-stable', 'velodrome-v2-volatile'},
     'LFJ Liquidity Book': {'lfj-lb-v21'},
+}
+LAUNCH_CHAINS = {'evm:1', 'evm:10', 'evm:56', 'evm:137', 'evm:8453', 'evm:42161', 'evm:43114', 'solana:mainnet-beta'}
+POOL_IDENTITY_FIELDS = {'factory', 'token0', 'token1', 'runtime_sha256'}
+V3_CORE_FIELDS = {'sqrt_price_x96', 'tick', 'liquidity', 'tick_spacing'}
+V3_TICK_FIELDS = V3_CORE_FIELDS | {'fee_numerator', 'tick_words', 'ticks'}
+OP_STACK_FIELDS = {'reserve0', 'reserve1', 'fee_numerator', 'rate0', 'rate1',
+                   'factory_runtime_sha256', 'implementation_runtime_sha256'}
+EVM_WITNESS_FIELDS = {
+    'Uniswap V2': {'reserve0', 'reserve1'},
+    'Uniswap V3': V3_TICK_FIELDS,
+    'Aerodrome V2': OP_STACK_FIELDS,
+    'Slipstream': V3_CORE_FIELDS | {'observation_index', 'observation_cardinality', 'observation_cardinality_next', 'unlocked',
+                                   'observations', 'ticks', 'tick_words', 'swap_fee_module', 'unstaked_fee_module',
+                                   'origins', 'view_swap_fee', 'view_unstaked_fee', 'raw_balance0', 'raw_balance1'},
+    'Pancake V2': {'reserve0', 'reserve1'},
+    'Pancake V3': V3_TICK_FIELDS | {'fee_protocol'},
+    'Velodrome variants': OP_STACK_FIELDS,
+    'LFJ Liquidity Book': {'active_id', 'bin_step', 'raw_reserve0', 'raw_reserve1', 'protocol_fees0', 'protocol_fees1',
+                          'implementation_runtime_sha256', 'parameters', 'static_fee_parameters', 'variable_fee_parameters',
+                          'bins', 'bin_boundaries', 'oracle_samples'},
 }
 
 
@@ -140,6 +161,7 @@ def evm_window(report, capture, name, target):
                 'PARSER_WINDOW_EVM_RESTART_SCOPE')
     return {
         'chain_key': case.chain, 'pools': pools,
+        'case': name,
         'first': start, 'last': blocks[-1], 'successor_blocks': len(blocks),
         'restart_replayed': restart is not None,
         'discovered_pool_swap_facts': report.get('discovered_pool_swap_facts'),
@@ -220,6 +242,39 @@ def run_bsc_parlia(unit_path, bundle_path, trust_root, commit_id, binary, target
                 and audit['finality']['verified_votes'] > 0, 'PARSER_WINDOW_BSC_PARLIA_AUDIT')
         outcome.update(reference=reference, archive_id=audit['archive_id'], verified_windows=audit['verified_windows'],
                        report_sha256=audit_digest, authority='REVERIFIED_PARLIA_OWNER_SIGNATURES')
+    return outcome
+
+
+def run_bsc_owner_sample(path, trust_root, commit_id, binary, target, directory, timeout):
+    path = path.resolve(strict=True)
+    manifest_path = path / 'owner-capture.json'
+    manifest, manifest_digest = read_object(manifest_path, 128 << 10)
+    files = manifest['files_sha256']
+    reference = manifest['reference']
+    require(manifest['scope'] == BSC_OWNER_SAMPLE and manifest['trust_root'] == trust_root
+            and manifest['commit_id'] == commit_id and reference['block']['chain_key'] == target['chain_key'] == 'evm:56'
+            and reference['owner_service'] == target['owner']
+            and set(files) == {'owner-unit.json', 'owner-receipt.json', 'parlia-evidence.json'}
+            and all(map(hex_digest, files.values())), 'PARSER_WINDOW_BSC_OWNER_CAPTURE')
+    report_path = directory / 'parlia-owner-audit.json'
+    command = [sys.executable, '-B', str(TOOLS / 'r02_bsc_parlia_gap.py'), '--replay-owner-directory', str(path),
+               '--source-evidence-bin', str(binary), '--trust-anchor', trust_root, '--expected-commit-id', commit_id]
+    outcome = run_case(command, report_path, timeout)
+    outcome.update(evidence_scope=BSC_OWNER_SAMPLE, capture_manifest_sha256=manifest_digest, trust_root=trust_root,
+                   expected_commit_id=commit_id, live_mainnet_observed=False)
+    if outcome['status'] == 'PASSED':
+        require(read_object(manifest_path, 128 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
+        report, report_digest = read_object(report_path, 128 << 10)
+        require(report['scope'] == BSC_PARLIA_SCOPE and report['reference'] == reference
+                and report['trust_root'] == trust_root and report['commit_id'] == commit_id
+                and report['evidence_sha256'] == files['parlia-evidence.json'] and hex_digest(report['archive_id'])
+                and type(report['verified_windows']) is int and 1 <= report['verified_windows'] <= 16
+                and report['finality']['finalized']['height'] >= reference['block']['number_or_slot']
+                and report['finality']['verified_votes'] > 0,
+                'PARSER_WINDOW_BSC_OWNER_CAPTURE_AUDIT')
+        outcome.update(owner_receipt_verified=True, reference=reference, verified_windows=report['verified_windows'],
+                       owner_receipt_sha256=files['owner-receipt.json'], report_sha256=report_digest,
+                       authority='REPLAYED_COMMITTED_OWNER_RECEIPT_AND_PARLIA_SIGNATURES')
     return outcome
 
 
@@ -450,7 +505,10 @@ def planned_matrix(targets, results):
                 if witness is not None and witness['status'] == 'PASSED':
                     witnessed = [pool for pool in witness['pools'] if pool['protocol'] in PROFILES[protocol]]
                     if witnessed:
-                        state_witnesses.append(dict(run=result['run'], pools=witnessed,
+                        state_witnesses.append(dict(run=result['run'], pools=witnessed, case=result['case'],
+                                                    reference=witness['reference'], source_ids=witness['witness_source_ids'],
+                                                    owner_endpoint_hosts_checked=witness.get('owner_endpoint_hosts_checked') is True,
+                                                    restart_replayed=result['restart_replayed'],
                                                     evidence_sha256=witness['evidence_sha256']))
             row = dict(chain_key=chain, planned_protocol=protocol,
                        window_status='REPLAY_VERIFIED' if evidence else 'MISSING_WINDOW', evidence=evidence)
@@ -458,6 +516,76 @@ def planned_matrix(targets, results):
                 row['independent_evm_state_witnesses'] = state_witnesses
             rows.append(row)
     return rows
+
+
+def stage1_evidence(matrix, outcomes, supplemental, *, required):
+    runs = {result['run']: result for result in outcomes if result['status'] == 'PASSED'}
+    passed_supplemental = [result for result in supplemental if result['status'] == 'PASSED']
+    failed_runs = [result['run'] for result in outcomes if result['status'] != 'PASSED'
+                   or result.get('independent_pool_state', {}).get('status', 'PASSED') != 'PASSED']
+    failed_runs.extend(result['run'] for result in supplemental
+                       if result['status'] not in {'PASSED', 'RETAINED_REPORT_UNREVERIFIED'})
+    evm_rows = [row for row in matrix if row['chain_key'].startswith('evm:')]
+    solana_rows = [row for row in matrix if row['chain_key'] == 'solana:mainnet-beta']
+    missing_windows = [{key: row[key] for key in ('chain_key', 'planned_protocol')}
+                       for row in matrix if row['window_status'] != 'REPLAY_VERIFIED']
+    evm_states = []
+    for row in evm_rows:
+        protocol = row['planned_protocol']
+        fields = POOL_IDENTITY_FIELDS | EVM_WITNESS_FIELDS[protocol]
+        evidence_by_run = {entry['run']: entry for entry in row['evidence']}
+        candidates = []
+        for witness in row['independent_evm_state_witnesses']:
+            run = runs[witness['run']]
+            published = evidence_by_run.get(witness['run'], {}).get('pools', [])
+            identities = {(pool['pool_id'], pool['protocol']) for pool in published}
+            case_bound = (witness['case'] == run['case'] and witness['reference']['block'] == run['last']
+                          and len(witness['source_ids']) == len(set(witness['source_ids'])) == 2
+                          and all(re.fullmatch(r'rpc-[0-9a-f]{24}', source) for source in witness['source_ids'])
+                          and hex_digest(witness['evidence_sha256']))
+            for pool in witness['pools']:
+                candidates.append(dict(run=witness['run'], case=witness['case'], pool_id=pool['pool_id'],
+                                       same_case_pool_and_block=case_bound and (pool['pool_id'], pool['protocol']) in identities,
+                                       owner_endpoint_hosts_checked=witness['owner_endpoint_hosts_checked'],
+                                       missing_fields=sorted(fields.difference(pool['fields'])),
+                                       restart_replayed=witness['restart_replayed']))
+        evm_states.append(dict(chain_key=row['chain_key'], planned_protocol=protocol, required_fields=sorted(fields),
+                               qualifying_runs=sorted({pool['run'] for pool in candidates if pool['same_case_pool_and_block']
+                                                        and not pool['missing_fields'] and pool['restart_replayed'] is True
+                                                        and pool['owner_endpoint_hosts_checked'] is True}),
+                               witnessed_pools=candidates))
+    solana_pairs = []
+    for row in solana_rows:
+        qualified = [runs[item['run']] for item in row['evidence']
+                     if runs[item['run']].get('parent_account_state_verified') is True
+                     and runs[item['run']].get('independent_scope_list_verified') is True]
+        solana_pairs.append(dict(planned_protocol=row['planned_protocol'], qualifying_runs=[
+            dict(run=window['run'], rpc_witness_mode=window['rpc_witness_mode']) for window in qualified]))
+    bsc_captures = [row['run'] for row in passed_supplemental
+                    if row.get('evidence_scope') == BSC_OWNER_SAMPLE and row.get('owner_receipt_verified') is True]
+    handoffs = [dict(run=row['run'], rpc_witness_mode=row['rpc_witness_mode']) for row in passed_supplemental
+                if row.get('evidence_scope') == PARSER_HANDOFF_SCOPE and row.get('scope_handoff_verified') is True
+                and row.get('exact_scope_set') is True and hex_digest(row.get('expected_handoff_sha256'))]
+    faults = [dict(run=row['run'], takeover_ms=row['takeover_ms']) for row in passed_supplemental
+              if row.get('evidence_scope') == PARSER_FAULT_SCOPE and row.get('execution') == 'LIVE_LOCAL_CONTROLLED']
+    checks = {
+        'launch_matrix': {row['chain_key'] for row in matrix} == LAUNCH_CHAINS
+        and len(matrix) == 16 and len(evm_rows) == 13 and len(solana_rows) == 3,
+        'all_windows_replayed': not missing_windows,
+        'same_case_evm_state_and_restart': bool(evm_states) and all(row['qualifying_runs'] for row in evm_states),
+        'bsc_committed_owner_signature_sample': bool(bsc_captures),
+        'solana_same_scope_pairs': bool(solana_pairs) and all(row['qualifying_runs'] for row in solana_pairs),
+        'solana_scope_handoff': bool(handoffs),
+        'live_local_parser_faults': bool(faults),
+        'requested_runs_succeeded': not failed_runs,
+    }
+    return dict(scope='STAGE1_REPLAY_AND_CONTROLLED_FAILURE_EVIDENCE', required=required,
+                machine_checks_met=all(checks.values()), missing_checks=[name for name, met in checks.items() if not met],
+                checks=checks, failed_runs=failed_runs, missing_windows=missing_windows, evm_states=evm_states,
+                bsc_owner_capture_runs=bsc_captures,
+                solana_pairs=solana_pairs, solana_handoff_runs=handoffs, live_local_fault_runs=faults,
+                mainnet_operational_slo='NOT_EVALUATED', independent_physical_failure_domains='NOT_EVALUATED',
+                same_release_build_provenance='NOT_EVALUATED')
 
 
 def run_tasks(tasks, output, timeout, *, prefix=''):
@@ -486,6 +614,8 @@ def main():
                         help='reverify retained state from two independently pinned sources on a fresh EVM Parser replay')
     parser.add_argument('--bsc-parlia-owner', action='append', nargs=4, default=[], metavar=('UNIT', 'BUNDLE', 'TRUST_ROOT', 'COMMIT_ID'),
                         help='reverify BSC owner finality against an independently pinned root and owner commit')
+    parser.add_argument('--bsc-parlia-capture', action='append', nargs=3, default=[], metavar=('DIRECTORY', 'TRUST_ROOT', 'COMMIT_ID'),
+                        help='reverify a retained BSC committed owner sample, including its durable owner receipt')
     parser.add_argument('--source-evidence-bin', type=Path, help='Go source-evidence binary for BSC signature verification')
     parser.add_argument('--run-parser-faults', action='store_true',
                         help='run the controlled local PG/Kafka Parser and Router fault workflow now')
@@ -497,6 +627,8 @@ def main():
     parser.add_argument('--witness-endpoint', help='explicitly requery a Solana witness instead of replaying the retained responses')
     parser.add_argument('--case-timeout', type=int, default=1200)
     parser.add_argument('--require-all-windows', action='store_true', help='exit nonzero if any planned combination lacks replay evidence')
+    parser.add_argument('--require-stage1-evidence', action='store_true',
+                        help='exit nonzero if any required replay or controlled fault evidence is missing or fails')
     args = parser.parse_args()
     if not 1 <= args.case_timeout <= 3600:
         parser.error('--case-timeout must be within 1 to 3600 seconds')
@@ -508,11 +640,12 @@ def main():
                      for name, path, first, second in args.evm_pool_witness}
     if len(evm_witnesses) != len(args.evm_pool_witness) or not set(evm_witnesses) <= {name for name, _ in args.evm_capture}:
         parser.error('--evm-pool-witness requires a matching --evm-capture and accepts one file per case')
-    if args.bsc_parlia_owner and (args.source_evidence_bin is None or not args.source_evidence_bin.is_file()):
-        parser.error('--bsc-parlia-owner requires --source-evidence-bin')
+    bsc_requested = args.bsc_parlia_owner or args.bsc_parlia_capture
+    if bsc_requested and (args.source_evidence_bin is None or not args.source_evidence_bin.is_file()):
+        parser.error('BSC Parlia evidence requires --source-evidence-bin')
     if any(not evm_block_hash(anchor) or anchor == '0x' + '0' * 64 or not hex_digest(commit)
-           for _, _, anchor, commit in args.bsc_parlia_owner):
-        parser.error('--bsc-parlia-owner requires a nonzero 0x-prefixed trust root and a 64-character lowercase commit ID')
+           for *_, anchor, commit in args.bsc_parlia_owner + args.bsc_parlia_capture):
+        parser.error('BSC Parlia evidence requires a nonzero 0x-prefixed trust root and a 64-character lowercase commit ID')
     solana_requested = args.solana_capture or args.solana_scope_handoff
     if solana_requested and (args.solana_auditor is None or not args.solana_auditor.is_file()):
         parser.error('Solana captures and scope handoffs require --solana-auditor')
@@ -530,7 +663,7 @@ def main():
     tooling = {
         name: file_sha256(path.resolve()) for name, path in (
             ('evm_parser_sha256', args.parser_bin if args.evm_capture else None),
-            ('bsc_source_evidence_sha256', args.source_evidence_bin if args.bsc_parlia_owner else None),
+            ('bsc_source_evidence_sha256', args.source_evidence_bin if bsc_requested else None),
             ('solana_auditor_sha256', args.solana_auditor if solana_requested else None),
             ('solana_expected_scope_sha256', args.solana_expected_scope_pools),
         ) if path is not None
@@ -553,6 +686,10 @@ def main():
         ('bsc-parlia', run_bsc_parlia, (Path(unit), Path(bundle), anchor, commit, args.source_evidence_bin.resolve(), targets['bsc']))
         for unit, bundle, anchor, commit in args.bsc_parlia_owner
     ] + [
+        ('bsc-parlia-owner-capture', run_bsc_owner_sample,
+         (Path(path), anchor, commit, args.source_evidence_bin.resolve(), targets['bsc']))
+        for path, anchor, commit in args.bsc_parlia_capture
+    ] + [
         ('retained-parser-faults', retain_fault_report, (path,)) for path in args.retained_parser_fault_report
     ] + [
         ('solana-scope-handoff', run_solana_handoff, (Path(path), Path(scopes).absolute(), targets['solana'],
@@ -564,23 +701,25 @@ def main():
     supplemental = run_tasks(supplemental_tasks, output, args.case_timeout, prefix='supplemental-')
     matrix = planned_matrix(targets, outcomes)
     missing = sum(row['window_status'] != 'REPLAY_VERIFIED' for row in matrix)
+    evidence_gate = stage1_evidence(matrix, outcomes, supplemental, required=args.require_stage1_evidence)
     summary = dict(
         scope='LAUNCH_PARSER_WINDOW_REPLAY_EVIDENCE', targets_sha256=config_digest, tools=tooling,
         target_chains=len(targets), target_combinations=len(matrix), replay_verified_combinations=len(matrix) - missing,
         parser_stage_accepted=False,
         separate_acceptance_required=[
-            'live mainnet finality, publication and source independence',
-            'independent negative, failure recovery and scope-transition cases',
-            'coverage of protocol variants and independent protocol-specific fact comparisons',
+            'live mainnet Parser publication and cross-provider continuity outside the verified windows',
+            'independent physical fault domains and measured mainnet Parser recovery and readiness SLOs',
+            'same-release build provenance and protocol variants outside the verified deployed profiles',
         ],
-        windows=outcomes, matrix=matrix, supplemental_evidence=supplemental,
+        windows=outcomes, matrix=matrix, supplemental_evidence=supplemental, stage1_evidence=evidence_gate,
     )
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(f'Reverified {len(matrix) - missing}/{len(matrix)} launch Parser combinations. Report {output / "summary.json"}')
-    return int(any(item['status'] != 'PASSED' or item.get('independent_pool_state', {}).get('status', 'PASSED') != 'PASSED'
-                   for item in outcomes)
-               or any(item['status'] not in {'PASSED', 'RETAINED_REPORT_UNREVERIFIED'} for item in supplemental)
-               or args.require_all_windows and missing > 0)
+    if args.require_stage1_evidence and not evidence_gate['machine_checks_met']:
+        print('Missing required replay or controlled fault evidence: ' + ', '.join(evidence_gate['missing_checks']))
+    return int(bool(evidence_gate['failed_runs'])
+               or args.require_all_windows and missing > 0
+               or args.require_stage1_evidence and not evidence_gate['machine_checks_met'])
 
 
 if __name__ == '__main__':

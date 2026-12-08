@@ -144,24 +144,35 @@ def multicall_v3_ticks(url, address, pool, height, selectors, *, read=None):
     return answers
 
 
-def v3_tick_state(url, pool, height, tick, config, *, read=None, exchange=None):
+def v3_tick_window(url, pool, height, tick, config, *, read=None):
     read = read or rpc
     spacing, = abi_words(url, pool, "0xd0c93a7c", height, 1, read=read)
     if not 0 < spacing < 16384:
         raise RuntimeError("invalid V3 tick spacing")
     center = (tick // spacing) // 256
     radius = config["tick_word_radius"]
-    batch_size = max(1, config.get("tick_read_batch_size", 0))
-    if not 0 <= radius <= 16 or batch_size > 16:
+    if not 0 <= radius <= 16:
         raise RuntimeError("V3 witness scope exceeds configured limits")
-    words, indices, ticks = [], [], []
-    for pos in range(center - radius, center + radius + 1):
+    lower = max(center - radius, (-887272 // spacing) // 256)
+    upper = min(center + radius, (887272 // spacing) // 256)
+    words, indices = [], []
+    for pos in range(lower, upper + 1):
         selector = "0x5339c296" + f"{pos % (1 << 256):064x}"
         bitmap, = abi_words(url, pool, selector, height, 1, read=read)
         words.append(dict(word_pos=pos, bitmap=str(bitmap)))
         indices.extend((pos * 256 + bit) * spacing for bit in range(256) if bitmap & (1 << bit))
     if len(indices) > config["max_initialized_ticks"] or any(not -887272 <= index <= 887272 for index in indices):
         raise RuntimeError("invalid V3 initialized tick coverage")
+    return spacing, words, indices
+
+
+def v3_tick_state(url, pool, height, tick, config, *, read=None, exchange=None):
+    read = read or rpc
+    batch_size = max(1, config.get("tick_read_batch_size", 0))
+    if batch_size > 16:
+        raise RuntimeError("V3 witness scope exceeds configured limits")
+    spacing, words, indices = v3_tick_window(url, pool, height, tick, config, read=read)
+    ticks = []
     multicall = config.get('multicall_witness') if indices else None
     if multicall:
         address, expected_digest = V3_MULTICALL[multicall]

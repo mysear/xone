@@ -9,9 +9,11 @@ import subprocess
 from urllib.parse import urlsplit
 
 from current_v2_evidence import canonical, pairs, provider_id, require, sha
+from lfj_parser_pool_witness import MAX_LFJ_BINS, read_lfj_detail
 from public_evm_window import MAX_POOL_WITNESS_BYTES, MAX_POOL_WITNESS_CALLS
 from public_rpc_smoke import abi_words, block_from_provider, decode_abi_words, rpc, rpc_wire, v3_tick_state
-from r02_public_factory_process import CASES
+from r02_public_factory_process import CASES, rpc_host_digest
+from slipstream_parser_pool_witness import read_slipstream_detail
 
 
 SCOPE = 'EVM_PARSER_DUAL_SOURCE_STATE'
@@ -26,13 +28,16 @@ SLIPSTREAM = {'aerodrome-slipstream', 'aerodrome-slipstream-context'}
 LFJ = 'lfj-lb-v21'
 
 
-def endpoint_ids(case, endpoints):
+def endpoint_ids(case, endpoints, report):
     urls = [urlsplit(url) for url in endpoints]
     hosts = {url.hostname.rstrip('.').lower() for url in urls if url.hostname}
     owner_hosts = {urlsplit(url).hostname.rstrip('.').lower() for url in case.sources}
     require(len(urls) == len(hosts) == 2 and hosts.isdisjoint(owner_hosts)
             and all(url.scheme == 'https' and not (url.username or url.password or url.fragment) for url in urls),
             'PARSER_POOL_WITNESS_ENDPOINTS')
+    proof_host = report.get('dedicated_proof_rpc_host_sha256')
+    if proof_host is not None:
+        require(proof_host not in {rpc_host_digest(url) for url in endpoints}, 'PARSER_POOL_WITNESS_PROOF_ENDPOINT')
     return [provider_id(url) for url in endpoints]
 
 
@@ -57,17 +62,18 @@ def terminal_scope(case_name, report, *, replay):
 
 
 class WitnessRPC:
-    def __init__(self, endpoint, retained=None):
-        require(retained is None or isinstance(retained, list) and 0 < len(retained) <= MAX_POOL_WITNESS_CALLS,
+    def __init__(self, endpoint, call_limit, retained=None):
+        require(retained is None or isinstance(retained, list) and 0 < len(retained) <= call_limit,
                 'PARSER_POOL_WITNESS_RECORDS')
         self.endpoint = endpoint
+        self.call_limit = call_limit
         self.retained = retained
         self.records = []
         self.offset = 0
         self.bytes = 0
 
     def exchange(self, url, request, method):
-        if url != self.endpoint or self.offset >= MAX_POOL_WITNESS_CALLS:
+        if url != self.endpoint or self.offset >= self.call_limit:
             raise RuntimeError('PARSER_POOL_WITNESS_REQUEST')
         genesis = method == 'eth_getBlockByNumber' and request['params'] == ['0x0', False]
         if self.retained is None:
@@ -209,6 +215,7 @@ def contract_state(endpoint, read, block, case, pool):
             observed.update(observation_index=slot[2], observation_cardinality=slot[3],
                             observation_cardinality_next=slot[4], unlocked=True)
             expected = dict(context, **expected)
+            state.update(read_slipstream_detail(endpoint, read, runtime, block, pool, case.factory, slot))
         else:
             fee = one('0xddca3f43')
             require(fee == pool['fee_numerator'] and (pinned_fee is None or fee == pinned_fee)
@@ -238,7 +245,10 @@ def contract_state(endpoint, read, block, case, pool):
                 and active < 1 << 24 and active == int(expected['parameters']) >> 232, 'PARSER_POOL_WITNESS_LFJ_STATE')
         observed = dict(bin_step=step, raw_reserve0=str(reserve0 + fees0), raw_reserve1=str(reserve1 + fees1),
                         protocol_fees0=str(fees0), protocol_fees1=str(fees1))
-        state['active_id'] = active
+        token_code = case.factory['lfj']['token_code_sha256']
+        for index, token in enumerate((token0, token1)):
+            observed[f'token{index}_code_sha256'] = runtime(token, token_code[token])
+        state.update(read_lfj_detail(endpoint, read, block, address, expected))
     else:
         raise ValueError(f'PARSER_POOL_WITNESS_PROFILE {protocol}')
     require(all(expected[key] == value for key, value in observed.items()),
@@ -262,9 +272,15 @@ def read_endpoint(case, reference, pools, witness):
     return states
 
 
+def witness_call_limit(case):
+    if case.factory['version'] == LFJ:
+        return 4 * MAX_LFJ_BINS + MAX_POOL_WITNESS_CALLS
+    return MAX_POOL_WITNESS_CALLS
+
+
 def verify_parser_pool_witness(case_name, fresh_r02_report, evidence, witness_urls):
     case, reference, pools = terminal_scope(case_name, fresh_r02_report, replay=True)
-    ids = endpoint_ids(case, witness_urls)
+    ids = endpoint_ids(case, witness_urls, fresh_r02_report)
     require(isinstance(evidence, dict) and set(evidence) == {'version', 'scope', 'case', 'reference', 'sources'}
             and type(evidence['version']) is int and evidence['version'] == 1
             and evidence['scope'] == SCOPE and evidence['case'] == case_name and evidence['reference'] == reference
@@ -274,17 +290,22 @@ def verify_parser_pool_witness(case_name, fresh_r02_report, evidence, witness_ur
     for url, source in zip(witness_urls, evidence['sources'], strict=True):
         require(set(source) == {'source_id', 'records'} and isinstance(source['records'], list),
                 'PARSER_POOL_WITNESS_RECORDS')
-        state.append(read_endpoint(case, reference, pools, WitnessRPC(url, source['records'])))
+        state.append(read_endpoint(case, reference, pools, WitnessRPC(url, witness_call_limit(case), source['records'])))
     require(state[0] == state[1], 'PARSER_POOL_WITNESS_SOURCE_DISAGREEMENT')
+    proof_source_known = (fresh_r02_report.get('dedicated_proof_rpc') is False
+                          or isinstance(fresh_r02_report.get('dedicated_proof_rpc_host_sha256'), str))
     return dict(scope=SCOPE, chain_key=case.chain, reference=reference, witness_source_ids=ids,
-                pools=[dict(pool_id=pool['pool_id'], protocol=pool['protocol'], fields=sorted(fields))
-                       for pool, fields in zip(pools, state[0], strict=True)])
+                owner_endpoint_hosts_checked=proof_source_known,
+                pools=[dict(pool_id=pool['pool_id'], protocol=pool['protocol'], fields=sorted(values),
+                            observed_counts={field: len(value) for field, value in values.items()
+                                             if isinstance(value, list)})
+                       for pool, values in zip(pools, state[0], strict=True)])
 
 
 def capture_parser_pool_witness(case_name, report, witness_urls):
     case, reference, pools = terminal_scope(case_name, report, replay=False)
-    ids = endpoint_ids(case, witness_urls)
-    witnesses = [WitnessRPC(url) for url in witness_urls]
+    ids = endpoint_ids(case, witness_urls, report)
+    witnesses = [WitnessRPC(url, witness_call_limit(case)) for url in witness_urls]
     first, second = [read_endpoint(case, reference, pools, witness) for witness in witnesses]
     require(first == second, 'PARSER_POOL_WITNESS_SOURCE_DISAGREEMENT')
     return dict(version=1, scope=SCOPE, case=case_name, reference=reference,
