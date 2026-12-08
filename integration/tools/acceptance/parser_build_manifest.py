@@ -51,14 +51,18 @@ def is_hex(value, size=64):
     return isinstance(value, str) and len(value) == size and re.fullmatch('[0-9a-f]+', value) is not None
 
 
-def file_identity(path):
+def stream_identity(stream):
     digest = hashlib.sha256()
     size = 0
-    with Path(path).open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b''):
-            digest.update(chunk)
-            size += len(chunk)
+    for chunk in iter(lambda: stream.read(1 << 20), b''):
+        digest.update(chunk)
+        size += len(chunk)
     return {'size_bytes': size, 'sha256': digest.hexdigest()}
+
+
+def file_identity(path):
+    with Path(path).open('rb') as stream:
+        return stream_identity(stream)
 
 
 def unique_object(pairs):

@@ -14,9 +14,9 @@
 
 | 阶段 | 实施范围 | 退出条件 |
 |---|---|---|
-| 1. 区块解析 | Go EVM 与 Rust Solana 的正常 owner 入口。定链和来源核验、完整块或 Bank、目录发现及依赖、当前基线、最终性和分叉、持久提交、断线/重启/旧主隔离、Router 状态消费 | 同一提交覆盖首批八条链及 16 个组合。当前状态与独立参考一致，连续处理和恢复后的状态可复算，注入故障后错误 ready 为零，并核对覆盖、历史缺口和所有权。Solana 主网严格范围附同节点冻结 Bank 与独立 finalized 见证。 |
-| 2. 最佳兑换量计算 | 同一已验收快照上的 ExactIn、ExactOut、单池公式、多跳、拆单和共享池、费用净额排序、请求预算与质量披露 | 16 个组合至少覆盖双向 ExactIn 和 ExactOut 共 64 格。固定样本与独立原合约或原程序的金额差为零原子单位。多跳逐腿复算、小图独立穷举、共享池顺序、预算截断和净成本排序通过各自门槛。 |
-| 3. 真实兑换 | 交易准备与独立执行验证、资金与授权、签名广播、交易状态、真实链上结算与独立核账 | 按获准链与协议复核同计划、同来源和有效期内的执行限制。在设计允许的验收环境验证签名、广播、接收方余额、实际费用、失败和恢复的完整流程。 |
+| 1. 区块解析 | Go EVM 与 Rust Solana 的正常 owner 入口。定链和来源核验、完整块或 Bank、目录发现及依赖、当前基线、最终性和分叉、持久提交、断线/重启/旧主隔离、Router 状态消费 | 同一发布构建覆盖首批八条链及 16 个组合。当前状态与独立参考一致，连续处理和恢复后的状态可复算，独立故障域演练错误 ready 为零，核对主网 SLO、历史缺口和所有权。交付 Router 可消费的合格快照。Solana 主网严格范围附同节点冻结 Bank 与独立 finalized 见证。 |
+| 2. 最佳兑换量计算 | 同一已验收快照上的 ExactIn、ExactOut、单池公式、多跳、拆单和共享池、费用净额排序、请求预算与质量披露 | 16 个组合至少覆盖双向 ExactIn 和 ExactOut 共 64 格。固定样本与独立原合约或原程序的金额差为零原子单位。通过多跳、拆单、共享池和预算验收后，交付绑定快照、调用者、收款人、池顺序、费用、限额和期限的兑换计划。 |
+| 3. 真实兑换 | 交易准备与独立执行验证、资金与授权、授权钱包或独立执行系统签名广播、交易状态、真实链上结算与独立核账 | 按获准链与协议复核同计划、同来源和有效期内的执行限制。在设计允许的验收环境核对独立仿真、执行载荷、接收方余额、实际消耗、退款、链上费用、失败和恢复。生产准入另须完成设计 §23.10。 |
 
 [`planned_protocols`](integration/config/chain-targets.json) 定义首批必须验收的 8 条链和 16 个组合。阶段退出同时要求完成设计中归属本阶段的工作包和验收项，共用工作包在首次依赖时完成当前阶段所需部分。 [设计工作包](XONE_SYSTEM_DESIGN.md#28-实施工作包与交付验收)
 
@@ -35,7 +35,7 @@
 
 以上为第一阶段的验收输入。封版时用同一提交重新构建正常服务并逐项记录结果。 [EVM 固定输入](integration/test/source/deployment-catalog/README.md) · [Solana 冻结 Bank 取证](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
-首批解析窗口可独立于 Router 采集和复验。Go Parser 新增 Ethereum、Base、OP Mainnet、Arbitrum、Polygon 和 BSC 六个 V3 工厂窗口，复用 Avalanche LFJ 与 Base Slipstream 窗口。Solana 可用两份留存的独立 RPC 见证重建冻结 Bank 并校验完整回执，也可逐个核对批准的池 ID。汇总按配置列出 8 链 16 个组合，只有实际重放通过并核对已发布池才记录窗口覆盖。 [采集与复验入口](integration/README.md#首批链区块解析窗口)
+首批解析窗口可独立于 Router 采集和复验。Go Parser 新增 Ethereum、Base、OP Mainnet、Arbitrum、Polygon 和 BSC 六个 V3 工厂窗口，复用 Avalanche LFJ 与 Base Slipstream 窗口。Solana 从同节点的正常采集归档重建冻结 Bank，使用留存的独立 finalized RPC 响应见证锚点，并核对批准的池 ID。汇总按配置列出 8 链 16 个组合，只有实际重放通过并核对已发布池才记录窗口覆盖。 [采集与复验入口](integration/README.md#首批链区块解析窗口)
 
 第 1 阶段已进入集中验收和修复。BSC 已有正常 owner 提交的主网签名终局样本。Solana 主网同节点 Yellowstone 和冻结 Bank 的联合取证、剩余链与协议覆盖、独立状态来源和独立故障域仍需按阶段退出条件收齐。各窗口的回放结果与实时验收分开记录。
 
@@ -358,6 +358,14 @@ Go 和 Rust Parser 取得新租约并完成 Kafka 写者隔离后，可用经过
 隔离 mTLS PostgreSQL 与 Kafka 的正常 Go、Rust 进程联验通过。两条链均从物理 offset `12` 核验镜像至游标 `15`，追完主实例后来提交的记录至 `19`，再以新写入代际发布至 `23`。用空状态目录启动的第三实例全窗核对非空尾至 `23`，随后提交至 `27`。夹具通过暂停和核对租约到期固定预期日志尾，前任实例恢复可达后仍拒绝检查点读取。错锚、截窗、版本兼容及本地／控制面水位定向回归通过，共享 Kafka transport 两份源码一致，Router 正常二进制复编通过。 [最终联验](integration/artifacts/local/parser-round30.c6pjkyUa/captures/standby-follow/report.json) · [候选摘要](integration/artifacts/local/parser-round30.c6pjkyUa/candidate-binaries.json)
 
 首批严格主网覆盖仍为 12/16。Base Slipstream 固定窗口的历史证明及重启、Solana 三组同节点主网证据、独立物理故障域、生产发布构建来源和主网 SLO 仍待验收。
+
+### 解析阶段集中验收第三十一轮
+
+设计排期、工作包依赖和进度统一为区块解析、最佳兑换量计算、真实兑换三个交付阶段。共用恢复工作包分别留存首次合格状态、同视图可复验报价和 `first-verified-quote` 证据。原技术里程碑编号与生产门槛保留。 [设计排期](XONE_SYSTEM_DESIGN.md#24-实施阶段迁移与排期)
+
+新增 Linux 现场发布来源的采集与离线复验。对 Go Parser、Rust Parser 和 Router 实例，采集器从内核核对 TCP 监听、进程身份和正在运行的文件，回执绑定获批候选的角色与清单。现场仍需核对采样、实例及配置发布的关联。 [现场采集与复验](integration/README.md#现场进程发布来源复验)
+
+受控 Linux 进程通过采集及退出后的离线复验。错误 PID、错角色、用具体地址替代通配监听以及候选清单或回执篡改均被拒绝。首批严格主网覆盖仍为 12/16。Base Slipstream 固定窗、Solana 三组同节点证据、生产实例回执、独立物理故障域和主网 SLO 仍待验收。
 
 ### 交付效率复盘（2026-12-08）
 

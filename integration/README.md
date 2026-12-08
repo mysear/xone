@@ -312,6 +312,25 @@ python3.11 -B integration/tools/acceptance/parser_field_sampler.py replay \
 
 EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settlement 的原生终局证据，以及现场接管、独立物理故障域和同一发布来源，分别按阶段门槛验收。
 
+### 现场进程发布来源复验
+
+在 Linux 上从同一份已批准的 release 候选清单分别采集 `go-parser`、`rust-parser` 和 `dex-router` 的运行证据。对演练涉及的各实例重复采集。使用进程实际绑定的地址和端口。通配监听按内核记录使用 `0.0.0.0` 或 `::`。采集账号需要在目标 PID 可见的 `/proc` 中读取该进程的可执行文件和文件描述符。容器内运行时使用目标 PID 命名空间中可见的 PID。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_runtime_receipt.py \
+  --manifest /path/to/manifest.json --manifest-sha256 "$approved_manifest_sha256" \
+  capture --role go-parser --pid "$parser_pid" --address "$bind_ip" --port "$bind_port" \
+  > /path/to/go-parser-runtime.json
+
+python3.11 -B integration/tools/acceptance/parser_runtime_receipt.py \
+  --manifest /path/to/manifest.json --manifest-sha256 "$approved_manifest_sha256" \
+  verify --receipt /path/to/go-parser-runtime.json --receipt-sha256 "$approved_runtime_sha256"
+```
+
+采集器核对目标进程实际持有的 TCP 监听套接字，并从内核指向的已运行文件计算摘要。散列前后复核进程启动标记、PID 与网络命名空间、套接字与文件身份。回执记录观察时间区间、文件摘要及大小，并绑定候选构建提交、角色和清单摘要。离线核对所用的两个摘要由可信验收渠道独立提供。
+
+现场验收还需将观察区间与采样时序对齐，核对实例、环境配置发布、进程与获批直连地址的对应关系，并保留现场接管和主网 SLO 证据。网络代理、多进程共享套接字及物理故障域由现场记录核对。
+
 ### 解析接管状态复验
 
 在同一采样进程中固定旧、新 Parser 的直连端点和各自的采样政策，使用共同的独立 RPC。两份政策的链、确认层级、assignment、池范围、适配器和采样计划应一致。接管政策包含 `version: 1`、`scope`、`event_id`、两份政策的 `old_policy_sha256` 和 `new_policy_sha256`，以及 `max_takeover_ms`。
