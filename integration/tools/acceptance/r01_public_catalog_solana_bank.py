@@ -44,6 +44,7 @@ WSOL='So11111111111111111111111111111111111111112'
 COMPUTE_BUDGET='ComputeBudget111111111111111111111111111111'
 GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
 READ_METHODS={'getMultipleAccounts','getBlock','getBlocks','getBlocksWithLimit','getBlockTime','getGenesisHash','minimumLedgerSlot','getFirstAvailableBlock'}
+MAX_RPC_RESPONSE_BYTES = 32 << 20
 DEPS=ROOT/'integration/artifacts/local/r01-solana-rebuild/python'
 CATALOG = BASE / 'catalog.json'
 
@@ -82,12 +83,13 @@ def rpc_read(endpoint,method,params,*,timeout=45,allow_redirects=True):
 
         open_request = urllib.request.build_opener(NoRedirect()).open
     with open_request(urllib.request.Request(endpoint,data=json.dumps(request).encode(),headers={'Content-Type':'application/json','User-Agent':'XONE-public-native-bank/1.0'}),timeout=timeout) as response:
-        raw=response.read(32*1024*1024+1);require(len(raw)<=32*1024*1024,'rpc-response-budget')
+        raw=response.read(MAX_RPC_RESPONSE_BYTES+1);require(len(raw)<=MAX_RPC_RESPONSE_BYTES,'rpc-response-budget')
         return {'endpoint':endpoint,'method':method,'params':params,'observed_at':started,'http_status':response.status,'raw_response_sha256':digest(raw),'raw_response_base64':base64.b64encode(raw).decode(),'response':json.loads(raw)}
 
 
 def verify_rpc_record(record):
     raw=base64.b64decode(record['raw_response_base64'],validate=True)
+    require(len(raw) <= MAX_RPC_RESPONSE_BYTES, 'rpc-response-budget')
     require(digest(raw)==record['raw_response_sha256'],'rpc-raw-response-hash')
     require(canonical_json_digest(json.loads(raw)) == canonical_json_digest(record['response']),
             'rpc-parsed-response-substitution')
@@ -1622,6 +1624,8 @@ class CapturedBank:
 
 RETRY_RETAINED_BANK = object()
 MAX_OWNER_REPORT_BYTES = 32 << 20
+# Captures retain two bounded owner reports and both the raw and parsed RPC responses.
+MAX_PARSER_CAPTURE_EVIDENCE_BYTES = 512 << 20
 
 
 def read_retained_bank(owner_url, token, chain, segment_id, checksum, slot, blockhash, timeout):
@@ -1930,7 +1934,14 @@ def capture_with_live_router(parser, config, archives, router, directory, reques
     return sealed, observations
 
 
-def capture_parser_banks(parser, config, archives, log, timeout):
+def parser_scope_pool_ids(pool_ids):
+    require(isinstance(pool_ids, list) and 0 < len(pool_ids) <= 100_000
+            and all(isinstance(pool, str) and 32 <= len(pool) <= 44 and len(b58decode(pool)) == 32
+                    for pool in pool_ids) and len(set(pool_ids)) == len(pool_ids), 'native-capture-scope-pool-ids')
+    return sorted(pool_ids)
+
+
+def capture_parser_banks(parser, config, archives, log, timeout, *, expected_scope=None):
     from r01_public_catalog_solana_process import read_http
 
     owner = read_bounded_json(config, 4 << 20, 'native-capture-owner-config')
@@ -1939,6 +1950,7 @@ def capture_parser_banks(parser, config, archives, log, timeout):
     baseline = f'http://{api["listen"]}/internal/chains/{chain}/baseline'
     observations = []
     last_sequence = 0
+    scope_pin = canonical_json_digest(expected_scope) if expected_scope is not None else None
 
     def observe(deadline):
         nonlocal last_sequence
@@ -1954,6 +1966,13 @@ def capture_parser_banks(parser, config, archives, log, timeout):
         reference = snapshot['reference']
         if reference['journal_seq'] <= last_sequence:
             return
+        if scope_pin is not None:
+            if reference['scope_hash'] != scope_pin:
+                observations.clear()
+                last_sequence = reference['journal_seq']
+                return
+            require(parser_scope_pool_ids([pool['pool_id'] for pool in snapshot['pools']]) == expected_scope,
+                    'native-capture-live-exact-scope')
         source = json.loads(snapshot['source'])
         require(source.get('kind') == 'YELLOWSTONE_INDEPENDENT_VERSIONED_BANK'
                 and isinstance(source.get('finalized_witness'), dict), 'native-capture-publication-witness')
@@ -2088,7 +2107,8 @@ def attach_consecutive_predecessor(result, predecessor):
     result['consecutive_predecessor'] = predecessor
 
 
-def verify_parser_capture(directory, auditor, witness_endpoint, config, capture):
+def verify_parser_capture(directory, auditor, witness_endpoint, config, capture, *, offline_witness=False,
+                          expected_scope=None):
     require(auditor is not None and auditor.is_file() and os.access(auditor, os.X_OK),
             'native-capture-parser-only-auditor-required')
     require(capture.get('mode') == 'parser-only' and capture.get('witness_transaction_metadata') is True,
@@ -2102,13 +2122,23 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture)
             and digest(stream['endpoint'].encode()) == capture['source_fingerprint'],
             'native-capture-publication-witness-config')
     require_independent_witness(stream['endpoint'], publication_rpc[0])
-    require_independent_witness(stream['endpoint'], witness_endpoint)
+    retained = None
+    if offline_witness:
+        require(witness_endpoint is None, 'native-capture-witness-mode')
+        retained = read_bounded_json(directory / 'evidence.json', MAX_PARSER_CAPTURE_EVIDENCE_BYTES,
+                                     'native-capture-retained-witness')
+        require(isinstance(retained, dict) and retained.get('capture') == capture
+                and isinstance(retained.get('consecutive_predecessor'), dict),
+                'native-capture-retained-witness-binding')
+    else:
+        require(witness_endpoint is not None, 'native-capture-witness-mode')
+        require_independent_witness(stream['endpoint'], witness_endpoint)
     observations = capture['published_banks']
     require(isinstance(observations, list) and len(observations) == 2
             and consecutive_live_banks(*(bank['snapshot_ref'] for bank in observations)),
             'native-capture-bank-continuity')
 
-    def verify(pin, report_file, observation):
+    def verify(pin, report_file, observation, retained_bank):
         segment = (directory / pin['segment']).resolve(strict=True)
         require(segment.is_relative_to(directory), 'native-capture-segment-path')
         coordinates = captured_bank_pin(pin)
@@ -2144,14 +2174,42 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture)
                 'native-capture-parser-only-v5-receipt-witness-required')
         offline = audit_native_archive(auditor, config, segment, *coordinates)
         require(offline == report, 'native-capture-owner-offline-report-conflict')
-        result = verify_native_report(report, *coordinates, witness_endpoint, transaction_metadata=True,
-                                      allow_witness_redirects=False)
+        pool_ids = parser_scope_pool_ids([pool['pool_id'] for pool in selected['pools']])
+        require(canonical_json_digest(pool_ids) == selected['scope_hash'], 'native-capture-scope-pool-digest')
+        if expected_scope is not None:
+            require(pool_ids == expected_scope, 'native-capture-archived-exact-scope')
+        if retained_bank is None:
+            result = verify_native_report(report, *coordinates, witness_endpoint, transaction_metadata=True,
+                                          allow_witness_redirects=False)
+        else:
+            records = retained_bank.get('rpc_witness')
+            require(retained_bank.get('owner_replay') == report
+                    and retained_bank.get('publication_witness') == publication_witness
+                    and isinstance(records, dict) and set(records) == {'genesis', 'block'},
+                    'native-capture-retained-witness-binding')
+            record_fields = {'method', 'params', 'observed_at', 'http_status', 'raw_response_sha256',
+                             'raw_response_base64', 'response', 'endpoint_fingerprint'}
+            max_encoded = 4 * ((MAX_RPC_RESPONSE_BYTES + 2) // 3)
+            require(all(isinstance(row, dict) and set(row) == record_fields
+                        and row['endpoint_fingerprint'] == capture['publication_witness_sha256']
+                        and isinstance(row['response'], dict) and isinstance(row['raw_response_base64'], str)
+                        and len(row['raw_response_base64']) <= max_encoded for row in records.values()),
+                    'native-capture-retained-witness-source')
+            proof = verify_archived_bank_witness(report, *coordinates, records['genesis'], records['block'],
+                                                 transaction_metadata=True)
+            result = {'verification': proof, 'owner_replay': report, 'rpc_witness': records}
         result['publication_witness'] = publication_witness
         result['verification']['offline_archive_verified'] = True
+        result['verification']['rpc_witness_mode'] = 'retained' if retained_bank is not None else 'fresh'
+        result['verification']['pool_ids'] = pool_ids
+        if expected_scope is not None:
+            result['verification']['exact_scope_set'] = True
         return result, evidence, selected
 
-    predecessor, first_evidence, first = verify(capture['predecessor'], 'owner-bank-predecessor.json', observations[0])
-    result, second_evidence, second = verify(capture, 'owner-bank.json', observations[1])
+    retained_predecessor = retained['consecutive_predecessor'] if retained is not None else None
+    predecessor, first_evidence, first = verify(capture['predecessor'], 'owner-bank-predecessor.json',
+                                                observations[0], retained_predecessor)
+    result, second_evidence, second = verify(capture, 'owner-bank.json', observations[1], retained)
     require(first_evidence['catalog_identity'] == second_evidence['catalog_identity']
             and second['parent_bank']['slot'] == first['bank']['slot']
             and (first['session_id'] != second['session_id'] or (
@@ -2168,7 +2226,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture)
     return result
 
 
-def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, directory, timeout):
+def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, directory, timeout, *, expected_scope=None):
     from r01_public_catalog_solana_process import free_port
 
     require(1 <= timeout <= 3600, 'native-capture-timeout-range')
@@ -2180,7 +2238,8 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
                                                              publication_witness=witness_endpoint)
     chain = catalog['chain_key']
     started = time.monotonic()
-    (predecessor, bank), observations = capture_parser_banks(parser, config, archives, directory / 'parser.log', timeout)
+    (predecessor, bank), observations = capture_parser_banks(parser, config, archives, directory / 'parser.log', timeout,
+                                                             expected_scope=expected_scope)
     capture = record_captured_bank(directory, bank, chain, source['source_id'], 'owner-bank.json')
     capture.update(version=3, mode='parser-only', witness_transaction_metadata=True,
                    source_fingerprint=digest(source['endpoint'].encode()),
@@ -2189,7 +2248,7 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
     capture['predecessor'] = record_captured_bank(directory, predecessor, chain, source['source_id'],
                                                  'owner-bank-predecessor.json')
     (directory / 'capture.json').write_text(json.dumps(capture, indent=2) + '\n', encoding='utf-8')
-    result = verify_parser_capture(directory, auditor, witness_endpoint, config, capture)
+    result = verify_parser_capture(directory, auditor, witness_endpoint, config, capture, expected_scope=expected_scope)
     write_native_capture_evidence(directory, result)
     return result['verification']
 
@@ -2262,20 +2321,24 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
     return result['verification']
 
 
-def replay_native_capture(directory, auditor, witness_endpoint, binary, router_config, output):
+def replay_native_capture(directory, auditor, witness_endpoint, binary, router_config, output, *, offline_witness=False,
+                          expected_scope=None):
     directory = directory.resolve(strict=True)
     capture = read_bounded_json(directory / 'capture.json', 64 << 10, 'native-capture-pin')
     version = capture.get('version', 1)
     config = directory / 'config-test.yaml'
     if type(version) is int and version == 3:
         require(binary is None and router_config is None, 'native-capture-parser-only-router-arguments')
-        result = verify_parser_capture(directory, auditor, witness_endpoint, config, capture)
+        result = verify_parser_capture(directory, auditor, witness_endpoint, config, capture, offline_witness=offline_witness,
+                                       expected_scope=expected_scope)
         output.mkdir(mode=0o700)
         write_native_capture_evidence(output, result)
         return result['verification']
     require(type(version) is int and version in (1, 2)
             and (version == 1 or type(capture.get('live_router')) is bool),
             'native-capture-version')
+    require(not offline_witness and witness_endpoint is not None and expected_scope is None,
+            'native-capture-parser-only-options')
     require(binary is not None and router_config is not None, 'native-capture-router-arguments')
     prior_capture = None
     if version == 2 and capture['live_router']:
@@ -2356,14 +2419,26 @@ def main():
     for flag in ('router-replay', 'router-config'):
         replay.add_argument(f'--{flag}', type=Path, help='required for quote captures')
     replay.add_argument('--auditor', type=Path, help='offline WAL auditor for parser-only and legacy captures')
-    replay.add_argument('--witness-endpoint', required=True)
+    replay_witness = replay.add_mutually_exclusive_group(required=True)
+    replay_witness.add_argument('--witness-endpoint', help='fetch independent finalized RPC evidence again')
+    replay_witness.add_argument('--offline-witness', action='store_true',
+                                help='revalidate both recorded parser-only RPC witnesses and the sealed WAL without network access')
+    for command in (window, replay):
+        command.add_argument('--expected-scope-pools', type=Path,
+                             help='independently approved JSON array of exact pool IDs for both parser-only Banks')
     for command in (cap, run, verify):
         command.add_argument('--catalog', type=Path, default=CATALOG,
                              help='trusted catalog with the pinned deployment identity')
     args=parser.parse_args()
+    expected_scope = getattr(args, 'expected_scope_pools', None)
+    if expected_scope is not None:
+        if args.command == 'capture-native-archive' and not args.parser_only:
+            window.error('--expected-scope-pools requires --parser-only')
+        expected_scope = parser_scope_pool_ids(read_bounded_json(expected_scope, 5 << 20, 'native-capture-expected-scope'))
     if args.command == 'replay-native-capture':
         result = replay_native_capture(args.capture_directory, args.auditor, args.witness_endpoint,
-                                       args.router_replay, args.router_config, args.output)
+                                       args.router_replay, args.router_config, args.output,
+                                       offline_witness=args.offline_witness, expected_scope=expected_scope)
         print(json.dumps(result, indent=2))
         return
     if args.command == 'capture-native-archive':
@@ -2372,7 +2447,7 @@ def main():
             if args.auditor is None or any(replay_args):
                 window.error('--parser-only requires --auditor and disallows Router arguments')
             result = capture_parser_only_archive(args.parser, args.auditor, args.source, args.witness_endpoint,
-                                                 args.output, args.timeout)
+                                                 args.output, args.timeout, expected_scope=expected_scope)
         else:
             if not all(replay_args):
                 window.error('provide --router-replay, --router-config and --quote-requests or use --parser-only')

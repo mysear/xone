@@ -165,6 +165,35 @@ python3.11 -O -B integration/tools/acceptance/public_evm_window.py \
   --quote-binary dex-router/target/debug/dex-router
 ```
 
+### 首批链区块解析窗口
+
+Go Parser 的 `--parser-only` 可使用下表中的固定窗口采集和重放。每次采集保留两个公开 RPC 来源的响应，核对创池回执、已发布池范围、连续提交及交易事实。V3 窗口还核对新池初始化和流动性事件。传入 `--restart-owner` 会在目标块重启 Parser、复核恢复的快照并继续处理后继块。
+
+| 链 | `--case` |
+|---|---|
+| Ethereum | `ethereum-v3-follow` |
+| Base | `base-follow`、`slipstream-swaps-follow` |
+| BNB Smart Chain | `bsc-v3-follow` |
+| Arbitrum One | `arbitrum-sushi-v2-follow` |
+| OP Mainnet | `optimism-velodrome-uniswap-follow` |
+| Polygon PoS | `polygon-follow` |
+| Avalanche C-Chain | `avalanche-lfj-follow` |
+
+`slipstream-swaps-follow` 还需 `--slipstream-state-proof`，`avalanche-lfj-follow` 还需 `--lfj-v21-state-proof`。用新的输出目录收集采集和重放结果。
+
+```sh
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case base-follow --parser-only --restart-owner \
+  --parser-bin chain-parser-go/bin/chain-parser-go --capture-directory /path/to/base-capture
+
+python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
+  --parser-bin chain-parser-go/bin/chain-parser-go \
+  --evm-capture base-follow /path/to/base-capture \
+  --output /path/to/parser-window-results
+```
+
+对其他窗口重复传入 `--evm-capture CASE DIRECTORY`。用 `--solana-capture DIRECTORY --solana-auditor /path/to/auditor` 加入 Solana 的两份连续 Bank，默认重验留存的独立 finalized RPC 响应。提供 `--solana-expected-scope-pools /path/to/pools.json` 可核对单独批准的池 ID 列表。完整汇总可加 `--require-all-windows`，缺少窗口时输出覆盖矩阵并返回失败。主网终局、故障恢复、范围切换及协议变体仍有各自的验收项。 [Solana Bank 采集](../chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)

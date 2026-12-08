@@ -1916,6 +1916,21 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
 FACTORY_RPC_ARCHIVE_MAX = 512 << 20
 SLIPSTREAM_PARSER_ARCHIVE = 'BASE_SLIPSTREAM_DYNAMIC_PARSER_ONLY_V1'
 LFJ_PARSER_ARCHIVE = 'AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1'
+V3_FACTORY_PARSER_ARCHIVE = 'EVM_V3_FACTORY_PARSER_ONLY_V1'
+V3_FACTORY_PARSER_DECODERS = {
+    'ethereum-v3-follow': 'uniswap-v2-v3-swaps/1',
+    'base-follow': 'op-stack-v2-v3-swaps/1',
+    'optimism-velodrome-uniswap-follow': 'op-stack-v2-v3-swaps/1',
+    'arbitrum-sushi-v2-follow': 'arbitrum-sushiswap-v2-swaps/1',
+    'polygon-follow': 'uniswap-v2-v3-swaps/1',
+    'bsc-v3-follow': 'bsc-pancake-swaps/1',
+}
+V3_FACTORY_PROOF_OPTIONS = {
+    'base-follow': {'op_stack_v2_state_proof'},
+    'optimism-velodrome-uniswap-follow': {'op_stack_v2_state_proof'},
+    'arbitrum-sushi-v2-follow': {'sushi_v2_state_proof'},
+    'bsc-v3-follow': {'pancake_v2_state_proof', 'pancake_v3_state_proof'},
+}
 
 
 def factory_archive_digest(path):
@@ -2202,17 +2217,234 @@ def follow_slipstream_owner(case, prefix, token, scope, recorded, owner, set_hea
     return report
 
 
+V3_POOL_CREATED = '0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118'
+V2_SWAP = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822'
+OP_STACK_V2_SWAP = '0xb3e2773606abfd36b5bd91394b3a54d1398336c65005baf7bf7a05efeffaf75b'
+PANCAKE_V3_SWAP = '0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83'
+V3_MINT = '0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde'
+V3_BURN = '0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c'
+FACTORY_SWAP_TOPICS = {
+    'uniswap-v2': V2_SWAP, 'uniswap-v2-complete': V2_SWAP, 'sushiswap-v2': V2_SWAP, 'pancake-v2': V2_SWAP,
+    'aerodrome-v2-volatile': OP_STACK_V2_SWAP, 'velodrome-v2-volatile': OP_STACK_V2_SWAP,
+    'uniswap-v3': SLIPSTREAM_SWAP, 'pancake-v3': PANCAKE_V3_SWAP,
+}
+
+
+def v3_creation_receipt(source, case, block, pool):
+    address = case.factory['address']
+    logs = factory_receipt_logs(source, block, {address: (V3_POOL_CREATED,)})
+    encoded_pool = bytes.fromhex(case.new_pool[2:]).rjust(32, b'\x00')
+    matches = [(log, bytes.fromhex(log['data'][2:])) for log in logs
+               if log['data'][66:] == encoded_pool.hex()]
+    require(len(matches) == 1, 'V3_FACTORY_CREATION_RECEIPT')
+    (log, data), = matches
+    topics = log['topics']
+    require(len(data) == 64 and len(topics) == 4
+            and topics[1:3] == ['0x' + pool[name][2:].rjust(64, '0') for name in ('token0', 'token1')]
+            and len(bytes.fromhex(topics[3][2:])) == 32, 'V3_FACTORY_CREATION_LAYOUT')
+    fee = int(topics[3], 16)
+    spacing = int.from_bytes(data[:32], 'big', signed=True)
+    require(0 < spacing < 1 << 23 and fee < 10**6 and spacing == pool['v3']['tick_spacing']
+            and pool['fee_numerator'] * 10**6 == fee * pool['fee_denominator'], 'V3_FACTORY_CREATION_POOL_STATE')
+    return dict(slipstream_receipt_position(log), factory=address, pool_id=pool['pool_id'],
+                token0=pool['token0'], token1=pool['token1'], fee=fee, tick_spacing=spacing)
+
+
+def v3_position_receipt(log, data, identity):
+    topic, owner, lower, upper = log['topics']
+    mint = topic == V3_MINT
+    offset = 32 if mint else 0
+    require(len(data) == offset + 96 and len(owner) == 66 and owner[2:26] == '0' * 24
+            and len(lower) == len(upper) == 66, 'V3_FACTORY_POSITION_LAYOUT')
+    tick_lower, tick_upper = (int.from_bytes(bytes.fromhex(word[2:]), 'big', signed=True) for word in (lower, upper))
+    liquidity, amount0, amount1 = (int.from_bytes(data[i:i + 32], 'big') for i in range(offset, offset + 96, 32))
+    require(-887272 <= tick_lower < tick_upper <= 887272 and liquidity < 1 << 128, 'V3_FACTORY_POSITION_BOUNDS')
+    position = dict(identity, kind='MINT' if mint else 'BURN', amount_unit='token-atom',
+                    amount0=str(amount0), amount1=str(amount1),
+                    concentrated=dict(owner='0x' + owner[26:].lower(), tick_lower=tick_lower,
+                                      tick_upper=tick_upper, liquidity=str(liquidity)))
+    if mint:
+        require(not any(data[:12]), 'V3_FACTORY_POSITION_SENDER')
+        position['sender'] = '0x' + data[12:32].hex()
+    return position
+
+
+def v3_window_receipt_facts(source, case, block, pools):
+    topics = {pool_id: (FACTORY_SWAP_TOPICS[pool['protocol']],) for pool_id, pool in pools.items()}
+    topics[case.new_pool] += (SLIPSTREAM_INITIALIZE, V3_MINT, V3_BURN)
+    logs = factory_receipt_logs(source, block, topics)
+    swaps, liquidity_facts = [], []
+    for log in logs:
+        topic = log['topics'][0]
+        pool = pools[log['address']]
+        data = bytes.fromhex(log['data'][2:])
+        position = slipstream_receipt_position(log)
+        identity = dict(position, pool_id=pool['pool_id'], token0=pool['token0'], token1=pool['token1'],
+                        event_id=f"{case.chain}/{block['hash']}/{position['tx_index']}/{position['log_index']}")
+        if topic == SLIPSTREAM_INITIALIZE:
+            require(len(log['topics']) == 1 and len(data) == 64, 'V3_FACTORY_INITIALIZATION_LAYOUT')
+            price = dict(slipstream_receipt_price(data), liquidity='0')
+            liquidity_facts.append(dict(identity, kind='INITIALIZE', initialization=price, amount_unit='token-atom',
+                                        amount0='0', amount1='0'))
+            continue
+        if topic in (V3_MINT, V3_BURN):
+            require(len(log['topics']) == 4, 'V3_FACTORY_POSITION_TOPICS')
+            liquidity_facts.append(v3_position_receipt(log, data, identity))
+            continue
+        require(len(log['topics']) == 3 and all(len(subject) == 66 and subject[2:26] == '0' * 24
+                                               for subject in log['topics'][1:]), 'V3_FACTORY_SWAP_TOPICS')
+        if topic in (V2_SWAP, OP_STACK_V2_SWAP):
+            require(len(data) == 128, 'V3_FACTORY_PAIR_SWAP_LAYOUT')
+            amounts = [int.from_bytes(data[i:i + 32], 'big') for i in range(0, 128, 32)]
+        else:
+            require(len(data) == (224 if topic == PANCAKE_V3_SWAP else 160), 'V3_FACTORY_CL_SWAP_LAYOUT')
+            deltas = [int.from_bytes(data[i:i + 32], 'big', signed=True) for i in (0, 32)]
+            amounts = [max(delta, 0) for delta in (*deltas, *(-delta for delta in deltas))]
+            require(not (amounts[0] and amounts[1]) and not (amounts[2] and amounts[3]), 'V3_FACTORY_CL_SWAP_SIGNS')
+            if topic == PANCAKE_V3_SWAP:
+                fees = [int.from_bytes(data[i:i + 32], 'big') for i in (160, 192)]
+                require(all(fee < 1 << 128 and fee <= amount for fee, amount in zip(fees, amounts[:2], strict=True)),
+                        'V3_FACTORY_PANCAKE_PROTOCOL_FEES')
+        swap = dict(identity, amount0_in=str(amounts[0]), amount1_in=str(amounts[1]),
+                    amount0_out=str(amounts[2]), amount1_out=str(amounts[3]))
+        if topic in (SLIPSTREAM_SWAP, PANCAKE_V3_SWAP):
+            liquidity = int.from_bytes(data[96:128], 'big')
+            require(liquidity < 1 << 128, 'V3_FACTORY_CL_SWAP_LIQUIDITY')
+            swap['concentrated'] = dict(slipstream_receipt_price(data[64:160]), liquidity=str(liquidity))
+        swaps.append(swap)
+    require(sum(fact['kind'] == 'INITIALIZE' for fact in liquidity_facts) <= 1
+            and len({fact['log_index'] for fact in (*swaps, *liquidity_facts)}) == len(swaps) + len(liquidity_facts),
+            'V3_FACTORY_RECEIPT_EVENT_IDENTITIES')
+    return dict(swaps=swaps, liquidity_facts=liquidity_facts)
+
+
+def follow_v3_factory_owner(case, decoder, prefix, token, scope, recorded, owner, set_head, restart):
+    static = case.static_pool
+
+    def read_baseline(block_hash):
+        snapshot = wait(owner, prefix + '/baseline', token,
+                        lambda state: state['reference']['block']['hash'] == block_hash)
+        pools = {pool['pool_id']: pool for pool in snapshot['pools']}
+        require(len(snapshot['pools']) == len(pools) == 2 and set(pools) == {static['id'], case.new_pool}
+                and all(pool['chain_key'] == case.chain for pool in pools.values()), 'V3_FACTORY_PARSER_POOL_SCOPE')
+        existing, new = pools[static['id']], pools[case.new_pool]
+        protocols = {static['protocol']}
+        if static['protocol'] == 'uniswap-v2':
+            protocols.add('uniswap-v2-complete')
+        require(existing['protocol'] in protocols and (existing['token0'], existing['token1']) == (static['token0'], static['token1'])
+                and new['protocol'] == case.factory['version']
+                and [new['token0'], new['token1']] == sorted((case.new_token, case.base_token))
+                and new['v3']['factory'] == case.factory['address']
+                and new['v3'].get('factory_code_sha256', case.factory['factory_code_sha256']) == case.factory['factory_code_sha256'],
+                'V3_FACTORY_PARSER_POOL_IDENTITY')
+        return snapshot, pools
+
+    def shared_facts(block, pools):
+        facts = [v3_window_receipt_facts(source, case, block, pools) for source in recorded.values()]
+        require(all(value == facts[0] for value in facts), 'V3_FACTORY_RECEIPT_DISAGREEMENT')
+        return facts[0]
+
+    def check_price(facts, pool_state):
+        positions_with_price = [dict(fact['initialization'], log_index=fact['log_index'])
+                                for fact in facts['liquidity_facts'] if fact['kind'] == 'INITIALIZE']
+        positions_with_price.extend(dict(swap['concentrated'], log_index=swap['log_index'])
+                                    for swap in facts['swaps'] if swap['pool_id'] == case.new_pool)
+        if positions_with_price:
+            latest = max(positions_with_price, key=lambda event: event['log_index'])
+            require(all(pool_state[key] == latest[key] for key in ('sqrt_price_x96', 'tick')),
+                    'V3_FACTORY_PARSER_PRICE')
+
+    created, pools = read_baseline(case.creation_hash)
+    previous = created['reference']
+    block = previous['block']
+    require(previous == scope['snapshot_ref'] and block['number_or_slot'] == case.creation_height
+            and block['parent_hash'] == case.probe_hash, 'V3_FACTORY_PARSER_CREATION_SCOPE')
+    creations = [v3_creation_receipt(source, case, block, pools[case.new_pool]) for source in recorded.values()]
+    require(all(creation == creations[0] for creation in creations), 'V3_FACTORY_CREATION_RECEIPT_DISAGREEMENT')
+    creation_facts = shared_facts(block, pools)
+    check_price(creation_facts, pools[case.new_pool]['v3'])
+    report = dict(created=created, creation_receipts=dict(pool_created=creations[0], **creation_facts),
+                  successors=[], receipt_windows=[])
+
+    def advance(height, pinned_hash=None):
+        nonlocal previous
+        headers = [source[rpc_request_key('eth_getBlockByNumber', [hex(height), False])] for source in recorded.values()]
+        hashes = {header['hash'] for header in headers if header['number'] == hex(height)}
+        require(len(hashes) == 1 and all(header['hash'] in hashes and header['number'] == hex(height)
+                                         for header in headers), 'V3_FACTORY_BLOCK_DISAGREEMENT')
+        block_hash, = hashes
+        require(pinned_hash is None or block_hash == pinned_hash, 'V3_FACTORY_PINNED_BLOCK_CHANGED')
+        set_head(height)
+        snapshot, scoped = read_baseline(block_hash)
+        current = snapshot['reference']
+        block = current['block']
+        require(block['number_or_slot'] == height and block['parent_hash'] == previous['block']['hash']
+                and current == dict(previous, block=block, journal_seq=previous['journal_seq'] + 1),
+                'V3_FACTORY_PARSER_SUCCESSOR_FENCE')
+        response = read_http(f"{prefix}/journal?after={previous['journal_seq']}", token)
+        require(response['status'] == 200 and len(response['body']) == 1, 'V3_FACTORY_PARSER_JOURNAL')
+        record, = response['body']
+        batch = record['normalized_facts']
+        decoder_version = batch['decoder_version']
+        require(record['reference'] == current and record['pools'] == snapshot['pools']
+                and record['kind'] == 'BLOCK_COMMIT' and not batch.get('reverted_blocks')
+                and decoder_version.partition('+')[0] == decoder and decoder_version.endswith('+cl-journal/1')
+                and len(batch['blocks']) == 1 and batch['blocks'][0]['block'] == block, 'V3_FACTORY_PARSER_FACT_SCOPE')
+        facts = shared_facts(block, scoped)
+        check_price(facts, scoped[case.new_pool]['v3'])
+        parsed = batch['blocks'][0]
+        require((parsed['swaps'] or []) == facts['swaps'], 'V3_FACTORY_PARSER_RECEIPT_SWAPS')
+        liquidity = [fact for fact in (parsed.get('liquidity') or []) if fact['pool_id'] == case.new_pool]
+        require(liquidity == facts['liquidity_facts'], 'V3_FACTORY_PARSER_RECEIPT_LIQUIDITY')
+        report['receipt_windows'].append(dict(
+            block=block, swap_facts=len(facts['swaps']), liquidity_facts=liquidity,
+            discovered_pool_swap_facts=sum(swap['pool_id'] == case.new_pool for swap in facts['swaps']),
+        ))
+        previous = current
+        return snapshot, record
+
+    target = created
+    for height in range(case.creation_height + 1, case.quote_height + 1):
+        target, _ = advance(height, case.quote_hash if height == case.quote_height else None)
+    require(previous['block']['hash'] == case.quote_hash, 'V3_FACTORY_TARGET_BLOCK')
+    target_pool = next(pool for pool in target['pools'] if pool['pool_id'] == case.new_pool)
+    require(int(target_pool['v3']['sqrt_price_x96']) > 0 and int(target_pool['v3']['liquidity']) > 0,
+            'V3_FACTORY_TARGET_LIQUIDITY')
+    if int(pools[case.new_pool]['v3']['liquidity']) == 0:
+        require(any(fact['kind'] == 'MINT' and int(fact['concentrated']['liquidity']) > 0
+                    for row in report['receipt_windows'] for fact in row['liquidity_facts']),
+                'V3_FACTORY_FUNDING_RECEIPT')
+    report['target'] = target
+    if restart is not None:
+        owner, recovery = restart(previous)
+        restored, _ = read_baseline(case.quote_hash)
+        require(restored['reference'] == recovery['scope']['snapshot_ref']
+                and restored['reference']['block'] == previous['block']
+                and restored['reference']['canonical_epoch'] == previous['canonical_epoch']
+                and restored['pools'] == target['pools'], 'V3_FACTORY_PARSER_RESTORED_STATE')
+        previous = restored['reference']
+        report['restart'] = dict(recovery, baseline=restored)
+
+    for height, block_hash in enumerate(case.quote_successors, case.quote_height + 1):
+        _, record = advance(height, block_hash)
+        report['successors'].append(record)
+    report.update(execution_blocks=len(report['receipt_windows']),
+                  discovered_pool_swap_facts=sum(row['discovered_pool_swap_facts'] for row in report['receipt_windows']))
+    return report
+
+
 def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_owner=False, quote_sources=None,
         uniswap_v2_state_proof=False, pancake_v2_state_proof=False, pancake_v3_state_proof=False,
         pancake_v3_swap_state=False,
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
         sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0,
-        parser_only=False, replay_directory=None):
+        parser_only=False, replay_directory=None, case_name=None):
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     sushi = case.chain == 'evm:42161' and case.static_pool['protocol'] == 'sushiswap-v2'
     polygon_v3 = case.chain == 'evm:137' and case.factory['version'] == 'uniswap-v3'
     pancake = case.factory['version'] == 'pancake-v3'
+    factory_decoder = V3_FACTORY_PARSER_DECODERS.get(case_name) if parser_only else None
     static_token = None
     if case.cross_dex_sell_amount is not None:
         pair = {case.static_pool['token0'], case.static_pool['token1']}
@@ -2293,19 +2525,39 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     pool_ids = {case.static_pool['id'], case.new_pool}
     proof_records = {}
     archive_family, archive_scope = ('slipstream', SLIPSTREAM_PARSER_ARCHIVE) if slipstream else ('lfj', LFJ_PARSER_ARCHIVE)
+    if factory_decoder:
+        archive_family, archive_scope = 'factory', V3_FACTORY_PARSER_ARCHIVE
+        factory_flags = dict(pancake_v2_state_proof=pancake_v2_state_proof, pancake_v3_state_proof=pancake_v3_state_proof,
+                             op_stack_v2_state_proof=op_stack_v2_state_proof, sushi_v2_state_proof=sushi_v2_state_proof)
+        require(len(case.sources) == len({urllib.parse.urlsplit(source).hostname for source in case.sources}) == 2
+                and len(case.prefetch_bulk_receipts) == 2, 'V3_FACTORY_DISTINCT_SOURCES')
     if replay_directory is not None:
         manifest = replay_directory / 'capture.json'
         require(manifest.stat().st_size <= 64 << 10, 'FACTORY_RPC_ARCHIVE_MANIFEST_SIZE')
         archived = json.loads(manifest.read_text())
         require(archived['scope'] == archive_scope
                 and archived['creation_hash'] == case.creation_hash and archived['target_hash'] == case.quote_hash
-                and archived['successor_hashes'] == list(case.quote_successors), 'FACTORY_RPC_ARCHIVE_CASE')
+                and archived['successor_hashes'] == list(case.quote_successors)
+                and archived.get('case', None if factory_decoder else case_name) == case_name, 'FACTORY_RPC_ARCHIVE_CASE')
+        if factory_decoder:
+            captured_flags = archived['parser_flags']
+            require(isinstance(captured_flags, dict) and captured_flags.keys() == factory_flags.keys()
+                    and all(type(value) is bool for value in captured_flags.values())
+                    and {key for key, enabled in captured_flags.items() if enabled}
+                    <= V3_FACTORY_PROOF_OPTIONS.get(case_name, set()), 'V3_FACTORY_ARCHIVE_PROOF_SETTINGS')
+            factory_flags = captured_flags
+            pancake_v2_state_proof = factory_flags['pancake_v2_state_proof']
+            pancake_v3_state_proof = factory_flags['pancake_v3_state_proof']
+            op_stack_v2_state_proof = factory_flags['op_stack_v2_state_proof']
+            sushi_v2_state_proof = factory_flags['sushi_v2_state_proof']
         captured_proof = archived['proof_rpc']
         hashes = archived['rpc_sha256']
         require(type(archived['restart_owner']) is bool and type(captured_proof['enabled']) is bool
                 and type(captured_proof['by_number']) is bool and type(captured_proof['batch_size']) is int
                 and 0 <= captured_proof['batch_size'] <= 256
                 and (captured_proof['enabled'] or not (captured_proof['by_number'] or captured_proof['batch_size']))
+                and (not factory_decoder or (not captured_proof['batch_size']
+                     and (not captured_proof['enabled'] or any(factory_flags.values()))))
                 and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
                 'FACTORY_RPC_ARCHIVE_SOURCES')
         recorded = {source: factory_rpc_archive(replay_directory, archive_family, index, expected=hashes[index])
@@ -2320,6 +2572,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         successor_count = len(case.quote_successors) if parser_only else len(successors)
         recorded = (prefetch_receipts(replace(case, quote_height=case.quote_height + successor_count))
                     if case.prefetch_bulk_receipts else {})
+    if factory_decoder:
+        require(all(source[rpc_request_key('eth_chainId', [])] == hex(int(case.chain.split(':')[1]))
+                    and source[rpc_request_key('eth_getBlockByNumber', ['0x0', False])]['hash'] == case.genesis
+                    for source in recorded.values()), 'V3_FACTORY_ARCHIVE_CHAIN_IDENTITY')
     with ExitStack() as stack:
         sources = case.sources[::-1] if case.lfj_quote_inputs else case.sources
         readers = [proxy(stack, endpoint, lambda: height, recorded.get(endpoint), record_state=bool(case.lfj_quote_inputs),
@@ -2333,7 +2589,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             raw_evidence=dict(max_bytes=256 << 20, max_records=5000, max_record_bytes=80 << 20),
         )
         parser_cfg['chains'] = [dict(
-            base, rpc_urls=readers, block_integrity='known-evm-native-commitments-v2', receipts_mode=case.receipts_mode,
+            base, rpc_urls=readers, block_integrity='known-evm-native-commitments-v2',
+            receipts_mode='per-tx' if factory_decoder else case.receipts_mode,
             native_proof=dict(max_bytes=64 << 20, max_headers=64, max_window_blocks=16,
                               max_transactions=4096, max_lookahead=32),
             provider_probe=dict(
@@ -2373,8 +2630,12 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                              offline=replay_directory is not None) if parser_only else {}
         configure_proof_rpc(stack, parser_cfg['chains'][0], proof_rpc, lambda: height, proof_rpc_block_number,
                             proof_rpc_storage_batch_size, **proof_options)
-        if polygon_v3:
+        if polygon_v3 or factory_decoder == 'uniswap-v2-v3-swaps/1':
             parser_cfg['chains'][0]['uniswap_v3_journal'] = True
+        if factory_decoder == 'op-stack-v2-v3-swaps/1':
+            parser_cfg['chains'][0]['op_stack_swap_journal'] = True
+        if factory_decoder == 'bsc-pancake-swaps/1':
+            parser_cfg['chains'][0]['pancake_v3_journal'] = True
         if case.lfj_quote_inputs:
             parser_cfg['chains'][0]['lfj_v21_journal'] = True
         if case.expect_empty or case.lfj_quote_inputs or slipstream:
@@ -2432,21 +2693,30 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                         and current['journal_seq'] > previous['journal_seq'], 'FACTORY_RESTART_REUSED_FENCE')
                 return restarted, dict(catalog=qualified['catalog'], scope=expanded)
 
-            follow = follow_slipstream_owner if slipstream else follow_lfj_owner
-            report = follow(case, prefix, token, scope, recorded, owner, set_head, restart_parser if restart_owner else None)
+            restart = restart_parser if restart_owner else None
+            if factory_decoder:
+                report = follow_v3_factory_owner(case, factory_decoder, prefix, token, scope, recorded, owner, set_head, restart)
+            else:
+                follow = follow_slipstream_owner if slipstream else follow_lfj_owner
+                report = follow(case, prefix, token, scope, recorded, owner, set_head, restart)
             stack.close()
             report.update(mode='parser-only', initial=initial, absent=absent, admission=admitted, scope=scope,
-                          replayed_rpc_evidence=replay_directory is not None)
+                          case=case_name, replayed_rpc_evidence=replay_directory is not None,
+                          verified_pools=[dict(pool_id=pool['pool_id'], protocol=pool['protocol'],
+                                               role='discovered' if pool['pool_id'] == case.new_pool else 'existing')
+                                          for pool in report['created']['pools']])
             if replay_directory is None:
                 captures = [recorded[source].copy() for source in case.sources]
                 if proof_rpc:
                     captures.append(proof_records.copy())
-                bundle = dict(scope=archive_scope, creation_hash=case.creation_hash,
+                bundle = dict(scope=archive_scope, case=case_name, creation_hash=case.creation_hash,
                               target_hash=case.quote_hash, successor_hashes=case.quote_successors, restart_owner=restart_owner,
                               rpc_sha256=[factory_rpc_archive(out, archive_family, index, responses=rows)
                                           for index, rows in enumerate(captures)],
                               proof_rpc=dict(enabled=bool(proof_rpc), by_number=proof_rpc_block_number,
                                              batch_size=proof_rpc_storage_batch_size))
+                if factory_decoder:
+                    bundle['parser_flags'] = factory_flags
                 (out / 'capture.json').write_text(json.dumps(bundle, indent=2) + '\n')
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return
@@ -2755,7 +3025,7 @@ if __name__ == '__main__':
     args.add_argument('--parser-bin', type=Path)
     args.add_argument('--router-bin', type=Path)
     args.add_argument('--parser-only', action='store_true',
-                      help='verify a discovered LFJ or Slipstream pool through the normal Go Parser')
+                      help='verify supported fixed discovery windows through the normal Go Parser without a Router')
     args.add_argument('--restart-owner', action='store_true',
                       help='verify catalog replay and authenticated scope recovery after parser restart')
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
@@ -2785,11 +3055,17 @@ if __name__ == '__main__':
     parser_only_cases = {'avalanche-lfj-follow': ('--lfj-v21-state-proof', opts.lfj_v21_state_proof),
                          'slipstream-swaps-follow': ('--slipstream-state-proof', opts.slipstream_state_proof)}
     if opts.parser_only:
-        if opts.case not in parser_only_cases or opts.router_bin:
-            args.error('--parser-only requires avalanche-lfj-follow or slipstream-swaps-follow without --router-bin')
-        proof_option, proof_enabled = parser_only_cases[opts.case]
-        if not proof_enabled:
-            args.error(f'--parser-only with --case {opts.case} requires {proof_option}')
+        if opts.router_bin or opts.case not in parser_only_cases and opts.case not in V3_FACTORY_PARSER_DECODERS:
+            args.error('--parser-only requires a supported fixed discovery window without --router-bin')
+        if opts.case in parser_only_cases:
+            proof_option, proof_enabled = parser_only_cases[opts.case]
+            if not proof_enabled:
+                args.error(f'--parser-only with --case {opts.case} requires {proof_option}')
+        elif opts.pancake_v3_swap_state:
+            args.error('--pancake-v3-swap-state requires the independent state comparison outside --parser-only')
+        elif opts.replay_directory and any((opts.pancake_v2_state_proof, opts.pancake_v3_state_proof,
+                                          opts.op_stack_v2_state_proof, opts.sushiswap_v2_state_proof)):
+            args.error('--replay-directory restores the V3 factory proof settings from the capture')
     if opts.replay_directory and (not opts.parser_only or opts.proof_rpc_block_number
                                   or opts.proof_rpc_storage_batch_size is not None or opts.restart_owner):
         args.error('--replay-directory requires --parser-only and uses the captured restart and proof settings')
@@ -2888,5 +3164,5 @@ if __name__ == '__main__':
                 sushi_v2_state_proof=opts.sushiswap_v2_state_proof, proof_rpc=proof_rpc,
                 proof_rpc_block_number=opts.proof_rpc_block_number,
                 proof_rpc_storage_batch_size=opts.proof_rpc_storage_batch_size,
-                parser_only=opts.parser_only, replay_directory=opts.replay_directory)
+                parser_only=opts.parser_only, replay_directory=opts.replay_directory, case_name=opts.case)
     print(f'Passed public factory process acceptance for {opts.case}')
