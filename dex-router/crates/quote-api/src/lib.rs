@@ -1,6 +1,7 @@
 mod approval_sequence;
 mod cache_gc;
 mod candidate_costs;
+pub mod checkpoint_replay;
 mod cost_fallback;
 mod curve_ng_execution;
 mod estimate;

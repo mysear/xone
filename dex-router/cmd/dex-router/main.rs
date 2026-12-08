@@ -13,6 +13,12 @@ async fn run() -> xone_domain::Result<()> {
     if args.len() == 2 && args[1] == "--evm-simulation-worker" {
         return xone_simulation::worker::run_stdio();
     }
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--verify-routing-checkpoint")
+    {
+        return verify_routing_checkpoint(&args[2..]);
+    }
     let (path, check) = xone_config::cli_args()?;
     let config = xone_config::load(path, "dex-router")?;
     if check {
@@ -23,4 +29,50 @@ async fn run() -> xone_domain::Result<()> {
         return Ok(());
     }
     xone_quote_api::run(config).await
+}
+
+fn verify_routing_checkpoint(args: &[String]) -> xone_domain::Result<()> {
+    use std::{collections::BTreeMap, io::Write, path::Path};
+    use xone_domain::err;
+
+    let invalid = || err("ROUTER_CHECKPOINT_REPLAY_ARGUMENTS");
+    let mut options = BTreeMap::new();
+    for pair in args.chunks(2) {
+        let [name, value] = pair else {
+            return Err(invalid());
+        };
+        if !matches!(
+            name.as_str(),
+            "--checkpoint-manifest"
+                | "--checkpoint-manifest-sha256"
+                | "--checkpoint-payload"
+                | "--checkpoint-payload-sha256"
+                | "--checkpoint-journal-unit"
+                | "--checkpoint-journal-unit-sha256"
+        ) || value.is_empty()
+            || options.insert(name.as_str(), value.as_str()).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    let required = |name: &str| options.get(name).copied().ok_or_else(invalid);
+    let journal = match (
+        options.get("--checkpoint-journal-unit").copied(),
+        options.get("--checkpoint-journal-unit-sha256").copied(),
+    ) {
+        (Some(path), Some(digest)) => Some((Path::new(path), digest)),
+        (None, None) => None,
+        _ => return Err(invalid()),
+    };
+    let report = xone_quote_api::checkpoint_replay::verify(
+        Path::new(required("--checkpoint-manifest")?),
+        required("--checkpoint-manifest-sha256")?,
+        Path::new(required("--checkpoint-payload")?),
+        required("--checkpoint-payload-sha256")?,
+        journal,
+    )?;
+    std::io::stdout()
+        .lock()
+        .write_all(&report)
+        .map_err(|_| err("ROUTER_CHECKPOINT_REPLAY_REPORT_WRITE"))
 }

@@ -54,8 +54,8 @@ func writeNew(path string, data []byte) error {
 func run() error {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "--observe-parser-checkpoint":
-			return runParserCheckpointObservation(os.Args[2:])
+		case "--observe-parser-checkpoint", "--observe-parser-checkpoint-tip":
+			return runParserCheckpointObservation(os.Args[2:], os.Args[1] == "--observe-parser-checkpoint-tip")
 		case "--observe-parser-journal":
 			return runParserJournalObservation(os.Args[2:])
 		case "--observe-parser-dependencies":

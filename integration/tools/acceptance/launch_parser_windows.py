@@ -852,9 +852,11 @@ def recorded_solana_owner_binding(outcome, manifest, manifest_digest):
     return 'PINNED_CAPTURE_METADATA_MATCHES'
 
 
-def stage1_seal(summary, candidate, artifact_digests, manifest_sha256):
+def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
+                targets, output, snapshot_plan=None, snapshot_router=None, timeout=30):
     from parser_stage1_field import verify_stage1_field
     from parser_stage1_replay import verify_stage1_replay
+    from parser_stage1_snapshots import verify_stage1_snapshots
 
     candidate_result = summary.get('candidate_build', {})
     replay = verify_stage1_replay(summary['stage1_evidence'], summary['windows'], summary['supplemental_evidence'],
@@ -862,25 +864,40 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256):
     field = verify_stage1_field(summary.get('field_steady_state_slo'), summary.get('field_operational_takeover'),
                                 expected_manifest_sha256=manifest_sha256,
                                 expected_targets_sha256=summary['targets_sha256'])
+    snapshot_approval, snapshot_pin = snapshot_plan if snapshot_plan is not None else (None, None)
+    try:
+        snapshots = verify_stage1_snapshots(
+            Path(snapshot_approval) if snapshot_approval is not None else None, snapshot_pin,
+            manifest=candidate, manifest_sha256=manifest_sha256, targets=targets, targets_sha256=summary['targets_sha256'],
+            router=snapshot_router, output=output / 'router-checkpoints', evidence=summary['stage1_evidence'],
+            replay=replay, field=field, windows=summary['windows'], profiles=PROFILES, timeout=timeout,
+        )
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        reason = str(error)
+        snapshots = dict(verdict='INVALID_ARTIFACT',
+                         error=reason if reason.startswith('STAGE1_CHECKPOINT_') else 'STAGE1_CHECKPOINT_REJECTED')
     checks = {
         'candidate_executables': candidate_result.get('status', 'NOT_EVALUATED'),
         'candidate_replay': replay['verdict'],
         'field_observations': field['verdict'],
+        'router_snapshots': snapshots['verdict'],
     }
-    unresolved = [*field['unproven_design_scopes'], 'verified_router_consumable_snapshot_payloads_for_launch_matrix']
+    unresolved = list(field['unproven_design_scopes'])
+    if snapshots['verdict'] != 'PASS':
+        unresolved.append('verified_router_consumable_snapshot_payloads_for_launch_matrix')
     if 'INVALID_ARTIFACT' in checks.values():
         prerequisites = 'INVALID_ARTIFACT'
     elif 'FAIL' in checks.values():
         prerequisites = 'FAIL'
     elif (checks['candidate_executables'] == 'PASSED'
-          and checks['candidate_replay'] == checks['field_observations'] == 'PASS'):
+          and checks['candidate_replay'] == checks['field_observations'] == checks['router_snapshots'] == 'PASS'):
         prerequisites = 'PASS'
     else:
         prerequisites = 'INCONCLUSIVE'
     verdict = 'INCONCLUSIVE' if unresolved and prerequisites == 'PASS' else prerequisites
     return dict(version=1, scope='PARSER_STAGE1_SEAL', verdict=verdict, prerequisites_verdict=prerequisites, checks=checks,
                 manifest_sha256=manifest_sha256, targets_sha256=summary['targets_sha256'],
-                replay=replay, field=field, unverified_design_scopes=unresolved)
+                replay=replay, field=field, router_snapshots=snapshots, unverified_design_scopes=unresolved)
 
 
 def main():
@@ -931,11 +948,15 @@ def main():
                         help='exit nonzero if any required replay or controlled fault evidence is missing or fails')
     parser.add_argument('--require-stage1-seal', action='store_true',
                         help='require the full Parser stage exit and report missing or failed verification scopes')
+    parser.add_argument('--stage1-snapshot-plan', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                        help='verify an approved portable Parser checkpoint set in this stage candidate')
     args = parser.parse_args()
     if (args.candidate_build_manifest is None) != (args.candidate_build_manifest_sha256 is None):
         parser.error('candidate build manifest and digest must be supplied together')
     if args.require_stage1_seal and args.candidate_build_manifest is None:
         parser.error('--require-stage1-seal requires the candidate build manifest and its digest')
+    if args.stage1_snapshot_plan is not None and not args.require_stage1_seal:
+        parser.error('--stage1-snapshot-plan requires --require-stage1-seal')
     if args.field_slo_plan is not None and args.candidate_build_manifest is None:
         parser.error('--field-slo-plan requires the candidate build manifest and its digest')
     if args.field_operational_plan is not None and args.candidate_build_manifest is None:
@@ -943,6 +964,7 @@ def main():
     candidate = None
     artifact_paths = {}
     fault_binaries = None
+    snapshot_router = None
     if args.candidate_build_manifest is not None:
         try:
             candidate = read_build_manifest(args.candidate_build_manifest, args.candidate_build_manifest_sha256)
@@ -954,6 +976,8 @@ def main():
                     setattr(args, attribute, bundle / candidate['artifacts'][role]['path'])
             if args.run_parser_faults:
                 fault_binaries = {role: bundle / candidate['artifacts'][role]['path'] for role in PARSER_FAULT_BINARIES}
+            if args.stage1_snapshot_plan is not None:
+                snapshot_router = (bundle / candidate['artifacts']['dex-router']['path']).resolve()
         except (OSError, ValueError) as error:
             parser.error(str(error))
     if not 1 <= args.case_timeout <= 3600:
@@ -1017,7 +1041,7 @@ def main():
     if candidate is not None:
         artifact_paths = {role: path for role, path in (
             ('go-parser-acceptance', evm_binary), ('go-source-evidence', bsc_binary),
-            ('rust-source-evidence', solana_binary),
+            ('rust-source-evidence', solana_binary), ('dex-router', snapshot_router),
         ) if path is not None}
         if fault_binaries is not None:
             fault_binaries = {role: path.resolve() for role, path in fault_binaries.items()}
@@ -1165,7 +1189,9 @@ def main():
         from parser_field_sampler import atomic_json
 
         seal = stage1_seal(summary, candidate, artifact_digests if not candidate_failed and candidate else {},
-                           args.candidate_build_manifest_sha256)
+                           args.candidate_build_manifest_sha256, targets=by_chain, output=output,
+                           snapshot_plan=args.stage1_snapshot_plan if not candidate_failed else None,
+                           snapshot_router=snapshot_router, timeout=args.case_timeout)
         summary['stage1_seal'] = seal
         summary['parser_stage_accepted'] = seal['verdict'] == 'PASS'
         summary['separate_acceptance_required'] = list(seal['unverified_design_scopes'])

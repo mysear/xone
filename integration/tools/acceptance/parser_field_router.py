@@ -223,9 +223,12 @@ def replay_router_consumption(approval_path, approval_sha256, capture, parser_re
                   capture_sha256=source_sha256, policy_sha256=policy_sha256, evidence_interval_sha256=journal['evidence_sha256'],
                   runtime=period, matching_sample_indices=matched, recovery_upper_ms=recovery, observed_samples=outcomes,
                   kafka_topic_id=old['topic_id'] if native else None,
+                  kafka_topic_sha256=old['topic_sha256'],
                   checkpoints={
                       phase: dict(reference=checkpoints['checkpoints'][phase]['reference'],
                                   next_offset=checkpoints['checkpoints'][phase]['next_offset'],
+                                  unit_sha256=checkpoints['checkpoints'][phase]['unit_sha256'],
+                                  unit_kind=checkpoints['checkpoints'][phase]['unit_kind'],
                                   history_gaps=samples[matched[phase]]['gaps'])
                       for phase in ANCHORS
                   })

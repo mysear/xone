@@ -101,15 +101,18 @@ def approved_recovery(row, kind):
 
 
 def verified_router_handoff(handoff, chain_key):
-    if (not fields(handoff, {'approval_sha256', 'capture_sha256', 'evidence_interval_sha256', 'kafka_topic_id', 'checkpoints'})
-            or not all(digest(handoff[key]) for key in ('approval_sha256', 'capture_sha256', 'evidence_interval_sha256'))
+    pins = {'approval_sha256', 'capture_sha256', 'evidence_interval_sha256', 'kafka_topic_sha256'}
+    if (not fields(handoff, pins | {'kafka_topic_id', 'checkpoints'})
+            or not all(digest(handoff[key]) for key in pins)
             or not matches(r'[0-9a-f]{32}', handoff['kafka_topic_id']) or handoff['kafka_topic_id'] == '0' * 32
             or not fields(handoff['checkpoints'], set(ROUTER_ANCHORS))):
         return False
     seqs, offsets, writers = [], [], []
     for name in ROUTER_ANCHORS:
         anchor = handoff['checkpoints'][name]
-        if (not fields(anchor, {'reference', 'next_offset', 'history_gaps'}) or not uint(anchor['next_offset'], 1)
+        if (not fields(anchor, {'reference', 'next_offset', 'history_gaps', 'unit_sha256', 'unit_kind'})
+                or not uint(anchor['next_offset'], 1) or not digest(anchor['unit_sha256'])
+                or anchor['unit_kind'] not in ('ONLINE_BASELINE_COMMIT', 'BLOCK_COMMIT', 'REORG_COMMIT')
                 or not isinstance(anchor['history_gaps'], list) or not isinstance(anchor['reference'], dict)):
             return False
         ref = anchor['reference']

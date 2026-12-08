@@ -28,9 +28,10 @@ def time_window(start, end):
 
 def router_handoff(chain):
     return dict(approval_sha256='2' * 64, capture_sha256='3' * 64, evidence_interval_sha256='4' * 64,
-                kafka_topic_id=TOPIC, checkpoints={name: {
+                kafka_topic_id=TOPIC, kafka_topic_sha256='5' * 64, checkpoints={name: {
                     'reference': dict(block={'chain_key': chain}, journal_seq=sequence, writer_epoch=writer),
-                    'next_offset': offset, 'history_gaps': [],
+                    'next_offset': offset, 'history_gaps': [], 'unit_sha256': f'{sequence:064x}',
+                    'unit_kind': 'BLOCK_COMMIT',
                 } for name, sequence, writer, offset in (('old', 100, 3, 401), ('new', 102, 4, 414),
                                                           ('continued', 106, 4, 452))})
 

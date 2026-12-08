@@ -130,6 +130,7 @@ class FieldOperationalTests(unittest.TestCase):
                                              approval_sha256=case['pins']['router_consumption'],
                                              capture_sha256='c' * 64, evidence_interval_sha256='d' * 64,
                                              kafka_topic_id='e' * 32 if self.native_id else None,
+                                             kafka_topic_sha256='f' * 64,
                                              checkpoints={'continued': {'history_gaps': []}})
         return result
 

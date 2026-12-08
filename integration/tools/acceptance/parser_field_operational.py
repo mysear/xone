@@ -172,7 +172,8 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
                   writer_post_return_units=interval['post_return_units'], router_recovery_upper_ms=recovery,
                   router_native_topic_identity_verified=router['router_native_topic_identity_verified'],
                   router_handoff={key: router[key] for key in ('approval_sha256', 'capture_sha256',
-                                                              'evidence_interval_sha256', 'kafka_topic_id', 'checkpoints')})
+                                                              'evidence_interval_sha256', 'kafka_topic_id',
+                                                              'kafka_topic_sha256', 'checkpoints')})
     native_events = {action['event_id'] for action in fault.get('actions', {}).values()
                      if isinstance(action, dict) and identifier(action.get('event_id'))}
     if mode == 'zone_fault':

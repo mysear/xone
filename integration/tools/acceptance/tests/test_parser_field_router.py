@@ -148,6 +148,8 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         self.assertEqual(result['checkpoints']['continued']['next_offset'],
                          self.fixture.points['continued']['next_offset'])
         self.assertEqual(result['checkpoints']['continued']['history_gaps'], self.body('continued')['history_gaps'])
+        self.assertEqual(result['checkpoints']['continued']['unit_sha256'],
+                         self.fixture.points['continued']['unit_sha256'])
         self.assertIsNone(result['kafka_topic_id'])
         self.assertEqual(result['runtime']['role'], 'dex-router')
         self.assertEqual(self.release, original)

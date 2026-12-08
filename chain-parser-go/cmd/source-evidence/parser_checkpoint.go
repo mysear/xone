@@ -53,14 +53,16 @@ type parserCheckpointObservation struct {
 	ObservationUnixMS [2]int64           `json:"observation_unix_ms"`
 }
 
-func runParserCheckpointObservation(args []string) error {
+func runParserCheckpointObservation(args []string, forceTailTip bool) error {
 	flags := flag.NewFlagSet("--observe-parser-checkpoint", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	configFile := flags.String("config", "", "read-only PostgreSQL and Kafka connection configuration")
 	referenceFile := flags.String("reference", "", "exact Parser SnapshotRef as JSON")
 	output := flags.String("out", "", "new checkpoint observation file")
+	unitOutput := flags.String("unit-out", "", "optional new file for the matched canonical JournalUnit protobuf (written before the observation)")
 	requireTailTip := flags.Bool("require-tail-tip", false, "require the checkpoint to be the latest Unit in the observed read_committed tail")
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *configFile == "" || *referenceFile == "" || *output == "" {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *configFile == "" || *referenceFile == "" || *output == "" ||
+		(*unitOutput != "" && filepath.Clean(*unitOutput) == filepath.Clean(*output)) {
 		return errors.New("EVIDENCE_PARSER_CHECKPOINT_ARGUMENTS")
 	}
 	config, err := readParserCheckpointConfig(*configFile)
@@ -75,13 +77,21 @@ func runParserCheckpointObservation(args []string) error {
 	if _, err := domain.RefToProto(ref); err != nil {
 		return errors.New("EVIDENCE_PARSER_CHECKPOINT_REFERENCE")
 	}
-	report, err := observeParserCheckpoint(config, filepath.Dir(*configFile), ref, *requireTailTip)
+	report, unit, err := observeParserCheckpoint(config, filepath.Dir(*configFile), ref, forceTailTip || *requireTailTip, *unitOutput != "")
 	if err != nil {
 		return err
 	}
 	data, err := json.Marshal(report)
 	if err != nil {
 		return errors.New("EVIDENCE_PARSER_CHECKPOINT_ENCODING")
+	}
+	if *unitOutput != "" {
+		// Only the completed observation names the Unit as an accepted checkpoint.
+		// If publishing the observation fails, use new paths for the retry and
+		// discard the unpaired Unit once the failed attempt has been inspected.
+		if err := writeNew(*unitOutput, unit); err != nil {
+			return err
+		}
 	}
 	return writeNew(*output, append(data, '\n'))
 }
@@ -155,40 +165,41 @@ func isParserCheckpointUnitKind(kind string) bool {
 	return kind == "ONLINE_BASELINE_COMMIT" || kind == "BLOCK_COMMIT" || kind == "REORG_COMMIT"
 }
 
-func observeParserCheckpoint(config parserCheckpointConfig, directory string, ref domain.SnapshotRef, requireTailTip bool) (parserCheckpointObservation, error) {
+func observeParserCheckpoint(config parserCheckpointConfig, directory string, ref domain.SnapshotRef, requireTailTip, exportUnit bool) (parserCheckpointObservation, []byte, error) {
 	var report parserCheckpointObservation
 	if config.PostgresDSNFile == "" {
-		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_CONFIG")
+		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_CONFIG")
 	}
 	kafkaTLS, err := config.kafkaTLS(directory)
 	if err != nil {
-		return report, err
+		return report, nil, err
 	}
 	dsnPath := checkpointFilePath(directory, config.PostgresDSNFile)
 	dsn, err := readParserCheckpointFile(dsnPath, 8192)
 	if err != nil {
-		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_DSN")
+		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_DSN")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(config.TimeoutMS)*time.Millisecond)
 	defer cancel()
 	pg, err := control.OpenConfigured(ctx, strings.TrimSpace(string(dsn)), filepath.Dir(dsnPath), config.AllowPlaintext)
 	if err != nil {
-		return report, err
+		return report, nil, err
 	}
 	defer pg.Close()
 	started := time.Now().UnixMilli()
 	holder, err := pg.ObserveCommittedHolder(ctx, ref)
 	if err != nil {
-		return report, err
+		return report, nil, err
 	}
 	reader, err := config.openKafka(ctx, kafkaTLS)
 	if err != nil {
-		return report, err
+		return report, nil, err
 	}
 	defer reader.Close()
 	topicID := reader.TopicID()
 	var position journal.UnitPosition
 	var unitKind, unitHash string
+	var unitBytes []byte
 	tip, tipPosition, _, err := reader.ObserveTail(ctx, func(unit *journal.Unit, matched journal.UnitPosition) error {
 		if unit.Snapshot.Reference.JournalSeq != ref.JournalSeq {
 			return nil
@@ -201,36 +212,43 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		}
 		// The Reader verifies the original frame digest. The report identifies
 		// the decoded Unit by its canonical deterministic protobuf encoding.
-		hash, err := unit.CanonicalHash()
+		raw, err := journal.EncodeUnit(*unit)
 		if err != nil {
 			return err
 		}
-		position, unitKind, unitHash = matched, unit.Kind, hash
+		hash := sha256.Sum256(raw)
+		position, unitKind, unitHash = matched, unit.Kind, hex.EncodeToString(hash[:])
+		if exportUnit {
+			if len(raw) == 0 || len(raw) > config.Kafka.MaxPayloadBytes {
+				return errors.New("EVIDENCE_PARSER_CHECKPOINT_UNIT_LIMIT")
+			}
+			unitBytes = raw
+		}
 		return nil
 	})
 	if err != nil {
-		return report, err
+		return report, nil, err
 	}
 	version := 1
 	if requireTailTip {
 		if err := checkParserCheckpointTailTip(tip, tipPosition, ref, position, unitKind, unitHash); err != nil {
-			return report, err
+			return report, nil, err
 		}
 		version = 2
 	}
 	if unitHash == "" {
-		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_NOT_RETAINED")
+		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_NOT_RETAINED")
 	}
 	afterHolder, err := pg.ObserveCommittedHolder(ctx, ref)
 	if err != nil {
-		return report, err
+		return report, nil, err
 	}
 	if afterHolder != holder {
-		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_HOLDER_CHANGED")
+		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_HOLDER_CHANGED")
 	}
 	finished := time.Now().UnixMilli()
 	if finished < started || ctx.Err() != nil {
-		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_CLOCK_OR_DEADLINE")
+		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_CLOCK_OR_DEADLINE")
 	}
 	holderHash := sha256.Sum256([]byte(holder))
 	topicHash := sha256.Sum256([]byte(config.Kafka.Topic))
@@ -239,7 +257,7 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		HolderSHA256: hex.EncodeToString(holderHash[:]), TopicSHA256: hex.EncodeToString(topicHash[:]), TopicID: topicID,
 		Partition: position.Cursor.Partition, BeginOffset: position.BeginOffset, NextOffset: position.Cursor.Offset,
 		UnitKind: unitKind, UnitSHA256: unitHash, ObservationUnixMS: [2]int64{started, finished},
-	}, nil
+	}, unitBytes, nil
 }
 
 func checkParserCheckpointTailTip(tip *journal.Unit, tipPosition journal.UnitPosition, ref domain.SnapshotRef, position journal.UnitPosition, kind, unitSHA string) error {

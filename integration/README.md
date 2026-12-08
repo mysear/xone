@@ -265,7 +265,11 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 为同一个候选构建运行 `launch_parser_windows.py --require-stage1-seal`，传入候选清单及独立摘要。这个入口复用窗口、原生接管和常态 SLO 的实际复验。窗口输入按原参数提供。对每个普通 EVM 状态见证另传 `--evm-pool-witness-sha256 CASE SHA256`。为原始窗口补 `--capture-sha256 DIR SHA256`，BSC 使用原 `owner-capture.json` 的独立摘要。Solana 保留双方原生提交记录、原捕获的同候选 owner 构建及独立池范围批准。绑定候选执行 `--run-parser-faults`，现场输入使用 `--field-slo-plan` 与 `--field-operational-plan`。
 
-`summary.json` 的 `stage1_seal` 汇总本次实际复验，列出候选可执行文件、覆盖组合、固定窗口、常态同窗、实地接管及缺项。现场接管结果附 Router 核对的旧主、接管、后续提交引用、Kafka Topic UUID 和物理游标、双方一致的历史缺口。报告分别给出可机器复验前置条件 `prerequisites_verdict` 和阶段结果 `verdict`。当前仍需逐链副本与依赖故障域、RPC 和归档恢复、独立故障验证以及首批 Router 可消费的完整快照交付。严格入口对这些未证实范围给出 `INCONCLUSIVE` 并返回非零。原窗口验收入口仍可用于逐案复验。 [阶段划分](../XONE_SYSTEM_DESIGN.md#241-阶段划分)
+`summary.json` 的 `stage1_seal` 汇总本次实际复验，列出候选可执行文件、覆盖组合、固定窗口、常态同窗、实地接管、可重新载入的快照及缺项。现场接管结果附 Router 核对的旧主、接管、后续提交引用、Kafka Topic UUID、JournalUnit 摘要、物理游标和双方一致的历史缺口。报告分别给出可机器复验前置条件 `prerequisites_verdict` 和阶段结果 `verdict`。严格入口对未证实范围给出 `INCONCLUSIVE` 并返回非零，原窗口验收入口仍可逐案使用。 [阶段划分](../XONE_SYSTEM_DESIGN.md#241-阶段划分)
+
+**快照交付。** 将 owner 发布的规范 `manifest.json` 和 `bootstrap.pb` 字节保留在一起。在获批原生观察账号下，对同一引用运行 `source-evidence --observe-parser-checkpoint --require-tail-tip`，加 `--unit-out FILE` 保存原生已提交单元。观察失败时重取同一组证据并使用新输出名。只有同时留存且摘要一致的 Unit 和回执才可使用。离线单件回放用候选 `dex-router --verify-routing-checkpoint`，传入 `--checkpoint-manifest`、`--checkpoint-payload`、`--checkpoint-journal-unit` 三个文件及同名的 `-sha256` 参数。Router 使用正常解码、快照复原和图初始化路径，核对整个快照与 JournalUnit 一致。
+
+统一入口传入 `--stage1-snapshot-plan APPROVAL SHA256`。独立批准使用 `version: 1`、`scope: PARSER_STAGE1_ROUTER_CHECKPOINTS`、候选 `manifest_sha256`、`targets_sha256` 和以条目标识为键的 `snapshots`。每个条目固定 `chain_key`、`checkpoint_manifest`、`checkpoint_payload`、`journal_observation`、`journal_unit` 和完整的 `expected_pools`。四个文件项使用相对批准文件的 `path` 及独立 `sha256`，每个池列出 `pool_id`、`protocol` 和 `adapter_version`。与已核验窗口引用完全一致时，`field_case` 填 `null`。较新快照可绑定现场后续提交，`field_case` 填用例的 `name` 和 `router_approval_sha256`。对应协议仍须有同一候选的独立窗口和一致池身份。结果保存 Router 实际载入的原始清单和快照、物理游标及历史缺口，并逐组合列出合格与短缺。
 
 用留存 Solana RPC 响应通过严格检查时，为每个同范围或交接捕获提供 `--capture-sha256 DIR SHA256`，从独立渠道取得摘要。采集清单须包含前后两个 Bank 的原始 RPC 响应摘要。旧清单可从独立 finalized RPC 重新取证，使用 `--witness-endpoint` 执行实时核对。普通池名单与交接的 `before`、`after` 文件从采集目录之外提供，各自使用 `--solana-scope-sha256 FILE SHA256` 固定独立批准的原始文件摘要。严格汇总要求交接的 `after` 范围在某个严格通过的同范围双 Bank 捕获中实际完成复验。若两 Bank 在同一批准范围都发布三种协议，一个捕获即可计入 Raydium CPMM、Raydium CLMM 和 Orca 三组。
 
