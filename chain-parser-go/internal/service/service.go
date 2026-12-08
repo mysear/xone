@@ -470,6 +470,9 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 		if fixed != nil {
 			stateCtx = evm.WithPinnedBlockReference(ctx, *fixed)
 		}
+		if group, _ := ctx.Value(rawCaptureKey{}).(*rawCapture); group != nil {
+			stateCtx = group.captureNativeBody(stateCtx)
+		}
 		block, pools, e := a.ReadState(stateCtx, anchorTag, false)
 		if e != nil {
 			return e
@@ -943,6 +946,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/chains/{chain}/quote-head", s.quoteHead)
 	mux.HandleFunc("GET /internal/chains/{chain}/parlia-owner/{sequence}", s.parliaOwnerUnit)
 	mux.HandleFunc("GET /internal/chains/{chain}/parlia-evidence/{id}", s.parliaOwnerEvidence)
+	mux.HandleFunc("GET /internal/chains/{chain}/committed-body-source/{commit_id}", s.committedBodySource)
 	if s.rawMaintenance != nil {
 		mux.Handle("/internal/chains/", s.rawMaintenance.Handler())
 	}

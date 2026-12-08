@@ -2,6 +2,7 @@ package reducer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,6 +115,46 @@ func (s *Store) OwnerRecord(key string) (OwnerRecord, error) {
 		return OwnerRecord{}, errors.New("OWNER_RECORD_CORRUPT")
 	}
 	return proof, nil
+}
+
+// OnlineOwnerRecordsForCommit reads the bounded active indexes when an
+// exact commit has completed locally but its raw ledger is not yet handed off.
+func (s *Store) OnlineOwnerRecordsForCommit(ctx context.Context, id string, ref domain.SnapshotRef) ([]OwnerRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.failed {
+		return nil, ErrOwnerReopenRequired
+	}
+	const prefix = "owner/records/online-replay/"
+	iter, err := s.db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte(prefix),
+		UpperBound: []byte("owner/records/online-replay0"),
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var match []OwnerRecord
+	count, used := 0, 0
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		count++
+		used += len(iter.Key()) + len(iter.Value()) + 256
+		if count > maxOwnerRecords || used > maxOwnerRecordBytes {
+			return nil, errors.New("OWNER_RECORD_CAPACITY")
+		}
+		var record OwnerRecord
+		if len(iter.Value()) > 131072 || json.Unmarshal(iter.Value(), &record) != nil ||
+			string(iter.Key()) != "owner/records/"+record.Key || !validOwnerRecordKey(record.Key, "online") {
+			return nil, errors.New("OWNER_RECORD_CORRUPT")
+		}
+		if record.CommitID == id && record.Reference == ref {
+			match = append(match, record)
+		}
+	}
+	return match, iter.Error()
 }
 func (s *Store) appendOwnerRecords(batch *pebble.Batch, kind, id string, reference domain.SnapshotRef, records map[string]json.RawMessage) error {
 	return s.planOwnerRecords(batch, kind, id, reference, records)

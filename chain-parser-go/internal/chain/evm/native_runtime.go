@@ -256,6 +256,11 @@ func (a *Adapter) recheckBlock(ctx context.Context, block RawBlock) (_ RawBlock,
 		var proof ChainBlockBodyProof
 		proof, err = a.ReadNativeBlockProof(ctx, block.Number, limits)
 		observed, used = proof.Block, proof.ProofBytesUsed
+		if err == nil {
+			// Retain the local source token only for the canonical recheck
+			// actually accepted below, never for the opening state reader.
+			observed.NativeBodyProof = &proof
+		}
 	}
 	if err != nil {
 		return RawBlock{}, err

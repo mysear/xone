@@ -127,9 +127,17 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if err = facts.Validate("BLOCK_COMMIT", tip); err != nil {
 		return empty, nil, nil, err
 	}
-	if err = a.RecheckQualifiedBlock(ctx, stateBlock); err != nil {
+	checked, err := a.recheckBlock(ctx, stateBlock)
+	if err != nil {
 		return empty, nil, nil, err
 	}
+	if !sameReceiptAnchor(stateBlock, checked) {
+		return empty, nil, nil, errNativeAnchorReorged
+	}
+	if err := ctx.Err(); err != nil {
+		return empty, nil, nil, err
+	}
+	recordNativeRPCBodySource(ctx, tip, checked.NativeBodyProof)
 	return tip, pools, facts, nil
 }
 

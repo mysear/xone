@@ -23,14 +23,16 @@ type RawPin struct {
 }
 type rawCaptureKey struct{}
 type rawCapture struct {
-	mu           sync.Mutex
-	ID, Chain    string
-	Max          int
-	Pins         []RawPin
-	Kind         string
-	Sealed       bool
-	OwnerUnitID  string
-	OwnerRecords map[string]json.RawMessage
+	mu                  sync.Mutex
+	ID, Chain           string
+	Max                 int
+	Pins                []RawPin
+	Kind                string
+	Sealed              bool
+	OwnerUnitID         string
+	OwnerRecords        map[string]json.RawMessage
+	NativeBodyResponses map[nativeBodyObservationKey]ingest.RawRef
+	NativeBody          *nativeBodyCapture
 }
 type stagedAcquisition struct {
 	Kind  string
@@ -58,10 +60,11 @@ func (m *RawMaintenance) newCapture(key string) (context.Context, *rawCapture) {
 }
 
 type maintenanceReader struct {
-	m      *RawMaintenance
-	chain  config.Chain
-	base   domain.SnapshotRef
-	reader stateBlockReader
+	m            *RawMaintenance
+	chain        config.Chain
+	base         domain.SnapshotRef
+	reader       stateBlockReader
+	onNativeBody func(*nativeBodyCapture)
 }
 
 func (m *RawMaintenance) ProtectReader(key string, base domain.SnapshotRef, reader stateBlockReader) stateBlockReader {
@@ -71,8 +74,8 @@ func (m *RawMaintenance) ProtectReader(key string, base domain.SnapshotRef, read
 	}
 	return m.protectStagedReader(chain, base, reader)
 }
-func (m *RawMaintenance) protectStagedReader(chain config.Chain, base domain.SnapshotRef, reader stateBlockReader) stateBlockReader {
-	return maintenanceReader{m, chain, base, reader}
+func (m *RawMaintenance) protectStagedReader(chain config.Chain, base domain.SnapshotRef, reader stateBlockReader) maintenanceReader {
+	return maintenanceReader{m: m, chain: chain, base: base, reader: reader}
 }
 func (r maintenanceReader) ReadComplete(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
 	block, pools, facts, err := r.ReadCompleteFacts(ctx, tag)
@@ -90,7 +93,7 @@ func (r maintenanceReader) ReadCompleteFacts(ctx context.Context, tag string) (d
 	}
 	// Completion seals and unregisters this read; it never releases its inputs.
 	defer finish()
-	block, pools, facts, e := readCompleteFacts(ctx, r.reader, tag)
+	block, pools, facts, e := readCompleteFacts(group.captureNativeBody(ctx), r.reader, tag)
 	if e != nil {
 		return block, pools, facts, e
 	}
@@ -104,6 +107,7 @@ func (r maintenanceReader) ReadCompleteFacts(ctx context.Context, tag string) (d
 	}
 	group.mu.Lock()
 	pins := append([]RawPin(nil), group.Pins...)
+	nativeBody := group.NativeBody
 	group.mu.Unlock()
 	pins = append(pins, RawPin{ref, "staged-" + group.ID})
 	acq := stagedAcquisition{Kind: "staged-acquisition-v1", Group: group.ID, Raw: ref, Base: r.base, Pins: pins}
@@ -118,6 +122,9 @@ func (r maintenanceReader) ReadCompleteFacts(ctx context.Context, tag string) (d
 	r.m.mu.Lock()
 	r.m.chains[key].acquisitions = append(r.m.chains[key].acquisitions, acq)
 	r.m.mu.Unlock()
+	if nativeBody != nil && r.onNativeBody != nil {
+		r.onNativeBody(nativeBody)
+	}
 	return block, pools, facts, nil
 }
 func acquisitionPins(a stagedAcquisition) []RawPin {
@@ -137,13 +144,18 @@ type rawOwnerProof struct {
 	Groups           []rawPinGroup `json:",omitempty"`
 	Raw              ingest.RawRef
 	DecoderVersion   string
-	ScopeJob         string `json:",omitempty"`
-	ScopeFenceDigest string `json:",omitempty"`
+	ScopeJob         string             `json:",omitempty"`
+	ScopeFenceDigest string             `json:",omitempty"`
+	NativeBody       *nativeBodyCapture `json:",omitempty"`
 }
 
 // OwnerRecordsForUnit is used under the normal chain actor, before the same
 // prepared+apply owner batch. No pin release is inferred from cursor proximity.
 func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json.RawMessage, error) {
+	return m.ownerRecordsForUnit(unit, nil)
+}
+
+func (m *RawMaintenance) ownerRecordsForUnit(unit journal.Unit, nativeBody *nativeBodyCapture) (map[string]json.RawMessage, error) {
 	id, e := unit.CanonicalHash()
 	if e != nil {
 		return nil, e
@@ -211,6 +223,7 @@ func (m *RawMaintenance) OwnerRecordsForUnit(unit journal.Unit) (map[string]json
 			return nil, errors.New("RAW_CAPTURE_UNIT_FACTS_CONFLICT")
 		}
 		p := rawOwnerProof{Kind: "raw-capture-owner-v1", CommitID: id, Reference: r, Groups: []rawPinGroup{acquisitionGroup(a)}, Raw: a.Raw, DecoderVersion: version}
+		bindNativeBodyProof(&p, nativeBody, a.Pins)
 		encoded, e := json.Marshal(p)
 		if e != nil || len(encoded) > 65536 {
 			return nil, ingest.ErrBudget

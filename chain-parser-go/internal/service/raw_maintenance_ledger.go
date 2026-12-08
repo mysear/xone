@@ -184,6 +184,11 @@ func decodeOwnerProof(record reducer.OwnerRecord, key string) (rawOwnerProof, er
 	if d.Decode(&p) != nil || len(record.CommitID) != 64 || record.CommitID != p.CommitID || record.Reference != p.Reference || p.Raw.Owner.Chain != key {
 		return p, ingest.ErrCorrupt
 	}
+	if p.NativeBody != nil && (p.Intent != nil || !validNativeBodyUnitKind(record.Kind) ||
+		(p.Kind != "raw-capture-owner-v1" && p.Kind != RawBaselineOwnerKind && p.Kind != rawSettlementOwnerKind) ||
+		!p.NativeBody.matches(record.Reference.Block) || len(p.Groups) != 1) {
+		return p, ingest.ErrOwnership
+	}
 	if p.Intent == nil {
 		if !strings.HasPrefix(record.Key, "online-replay/") {
 			return p, ingest.ErrOwnership
@@ -243,6 +248,7 @@ func (m *RawMaintenance) persistOwnerLedger(ctx context.Context, key string, rec
 	defer state.ledgerMu.Unlock()
 	m.mu.Lock()
 	old, exists := state.ledgers[record.Key]
+	bodyKey := state.nativeBodyOwnerRecords[record.CommitID]
 	var settlementAt int
 	if p.Kind == rawSettlementOwnerKind && !exists {
 		settlementAt, e = state.settlementLedgerPosition(record.Reference.JournalSeq)
@@ -250,6 +256,9 @@ func (m *RawMaintenance) persistOwnerLedger(ctx context.Context, key string, rec
 	m.mu.Unlock()
 	if e != nil {
 		return rawOwnerLedgerEntry{}, e
+	}
+	if p.NativeBody != nil && bodyKey != "" && bodyKey != record.Key {
+		return rawOwnerLedgerEntry{}, ingest.ErrOwnership
 	}
 	if exists {
 		a, _ := json.Marshal(old.Ledger.Record)
@@ -286,6 +295,9 @@ func (m *RawMaintenance) persistOwnerLedger(ctx context.Context, key string, rec
 		state.insertSettlementLedger(settlementAt, record)
 	}
 	state.ledgers[record.Key] = entry
+	if p.NativeBody != nil {
+		state.nativeBodyOwnerRecords[record.CommitID] = record.Key
+	}
 	return entry, nil
 }
 func (m *RawMaintenance) resolvedAudit(key string, p rawOwnerProof) error {

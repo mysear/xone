@@ -18,14 +18,15 @@ const RawStagedDecoderVersion = "staged-state/public-adapter-v1"
 const RawObservationVersion = "raw-observation-only/1"
 
 type rawChainMaintenance struct {
-	recorder     *rawRecorder
-	sink         *ingest.BoundedLocalArchiveSink
-	acquisitions []stagedAcquisition
-	cursor       string
-	ledgerMu     sync.Mutex
-	ledgers      map[string]rawOwnerLedgerEntry
-	settlements  []rawSettlementLedgerRef
-	observations map[string]*rawObservationEntry
+	recorder               *rawRecorder
+	sink                   *ingest.BoundedLocalArchiveSink
+	acquisitions           []stagedAcquisition
+	cursor                 string
+	ledgerMu               sync.Mutex
+	ledgers                map[string]rawOwnerLedgerEntry
+	nativeBodyOwnerRecords map[string]string // canonical commit ID -> existing ledger key
+	settlements            []rawSettlementLedgerRef
+	observations           map[string]*rawObservationEntry
 }
 type RawMaintenance struct {
 	s                     *Service
@@ -76,7 +77,7 @@ func NewRawMaintenance(s *Service, c *config.RawMaintenanceConfig) (*RawMaintena
 			m.Close()
 			return nil, e
 		}
-		state := &rawChainMaintenance{recorder: recorder, sink: sink, ledgers: map[string]rawOwnerLedgerEntry{}, observations: map[string]*rawObservationEntry{}}
+		state := &rawChainMaintenance{recorder: recorder, sink: sink, ledgers: map[string]rawOwnerLedgerEntry{}, observations: map[string]*rawObservationEntry{}, nativeBodyOwnerRecords: map[string]string{}}
 		m.chains[key] = state
 		recorder.mu.Lock()
 		recorder.maintenance = m
@@ -120,6 +121,13 @@ func NewRawMaintenance(s *Service, c *config.RawMaintenanceConfig) (*RawMaintena
 				}
 			} else if proof.Kind == rawSettlementOwnerKind && ledger.Record.Reference.JournalSeq != 0 {
 				state.settlements = append(state.settlements, rawSettlementLedgerRef{ledger.Record.Reference.JournalSeq, ledger.Record.Key})
+			}
+			if proof.NativeBody != nil {
+				if key := state.nativeBodyOwnerRecords[ledger.Record.CommitID]; key != "" && key != ledger.Record.Key {
+					m.Close()
+					return nil, ingest.ErrCorrupt
+				}
+				state.nativeBodyOwnerRecords[ledger.Record.CommitID] = ledger.Record.Key
 			}
 			state.ledgers[ledger.Record.Key] = rawOwnerLedgerEntry{Raw: r.Raw, Ledger: ledger}
 		}

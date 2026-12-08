@@ -13,13 +13,17 @@ import (
 // current state and journal/cursor use the same reducer prepared/apply batches.
 // Never release acquisition pins on a mere source read or cursor comparison.
 func (m *RawMaintenance) PublishStaged(ctx context.Context, unit journal.Unit, selection *RuntimeScopeSelection) error {
+	return m.publishStaged(ctx, unit, selection, nil)
+}
+
+func (m *RawMaintenance) publishStaged(ctx context.Context, unit journal.Unit, selection *RuntimeScopeSelection, body *nativeBodyCapture) error {
 	key := unit.Snapshot.Reference.Block.ChainKey
 	store := m.s.stores[key]
 	current, ok := store.Current()
 	if !ok || unit.Kind != "BLOCK_COMMIT" || unit.Snapshot.Reference.Block.Number != current.Reference.Block.Number+1 || unit.Snapshot.Reference.Block.ParentHash != current.Reference.Block.Hash {
 		return ingest.ErrReplayFence
 	}
-	records, e := m.OwnerRecordsForUnit(unit)
+	records, e := m.ownerRecordsForUnit(unit, body)
 	if e != nil {
 		return e
 	}

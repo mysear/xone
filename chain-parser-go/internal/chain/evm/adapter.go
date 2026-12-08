@@ -510,6 +510,7 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 	if e = ctx.Err(); e != nil {
 		return ref, nil, domain.FactBlock{}, e
 	}
+	recordNativeRPCBodySource(ctx, ref, check.NativeBodyProof)
 	if stateRoot != nil {
 		*stateRoot = b.StateRoot
 		if b.CurrentStateAnchor != nil {

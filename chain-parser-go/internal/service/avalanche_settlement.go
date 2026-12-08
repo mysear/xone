@@ -84,6 +84,9 @@ func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.C
 		return current, err
 	}
 	defer finish()
+	if group, _ := capture.Value(rawCaptureKey{}).(*rawCapture); group != nil {
+		capture = group.captureNativeBody(capture)
+	}
 	first := current.Reference.Block.Number + 1
 	block, pools, facts, err := adapter.ReadSettlement(capture, first, head)
 	if capture.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrAttemptTimeout)) {

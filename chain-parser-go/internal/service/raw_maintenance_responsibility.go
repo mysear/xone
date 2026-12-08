@@ -185,6 +185,7 @@ func (m *RawMaintenance) BaselineOwnerRecords(ctx context.Context, unit journal.
 	g.Sealed = true
 	g.OwnerUnitID = id
 	pins := append([]RawPin(nil), g.Pins...)
+	nativeBody := g.NativeBody
 	g.mu.Unlock()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -216,6 +217,7 @@ func (m *RawMaintenance) BaselineOwnerRecords(ctx context.Context, unit journal.
 		return nil, e
 	}
 	p := rawOwnerProof{Kind: RawBaselineOwnerKind, CommitID: id, Reference: unit.Snapshot.Reference, Groups: []rawPinGroup{root}, Raw: ref, DecoderVersion: RawBaselineDecoderVersion, ScopeJob: job, ScopeFenceDigest: fd}
+	bindNativeBodyProof(&p, nativeBody, pins)
 	payload, e := json.Marshal(p)
 	if e != nil || len(payload) > 65536 {
 		return nil, ingest.ErrBudget

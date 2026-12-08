@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/chain/evm"
@@ -106,8 +107,13 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 		end := current.Reference.Block.Number + min(uint64(workers), target-current.Reference.Block.Number)
 		base := current
 		windowReader := reader
+		var bodyReads sync.Map
 		if s.rawMaintenance != nil {
-			windowReader = s.rawMaintenance.protectStagedReader(ch, base.Reference, reader)
+			protected := s.rawMaintenance.protectStagedReader(ch, base.Reference, reader)
+			protected.onNativeBody = func(body *nativeBodyCapture) {
+				bodyReads.Store(body.Block, body)
+			}
+			windowReader = protected
 		}
 		_, bounded := ctx.Deadline()
 		pipe := &ingest.Pipeline{Chain: ch.Key, Archive: tracker.archive, Limits: limits,
@@ -173,7 +179,9 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,
 					NormalizedFacts: projectFacts(ch, next.Pools, []domain.FactBlock{facts}, nil)}
 				if s.rawMaintenance != nil {
-					if e := s.rawMaintenance.PublishStaged(ctx, unit, selection); e != nil {
+					captured, _ := bodyReads.Load(data.Block)
+					body, _ := captured.(*nativeBodyCapture)
+					if e := s.rawMaintenance.publishStaged(ctx, unit, selection, body); e != nil {
 						return e
 					}
 				} else if writer := s.session(ch.Key); writer != nil {

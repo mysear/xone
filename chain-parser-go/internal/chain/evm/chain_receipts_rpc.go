@@ -217,6 +217,9 @@ func (r *nativeProofReader) checkProviderIdentity() error {
 	return err
 }
 func (r *nativeProofReader) call(method string, params []any) (json.RawMessage, error) {
+	if r.client == nil {
+		return nil, errors.New("EVM_BODY_SOURCE_RAW_FETCH_REQUIRED")
+	}
 	switch method {
 	case "eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getTransactionReceipt", "eth_getRawTransactionByHash", "eth_getProof", "eth_getCode":
 	default:
@@ -810,10 +813,10 @@ func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body Executi
 	if !sem.Admitted {
 		return empty, errors.New("NATIVE_SOURCE_ACTIVATION_NOT_ADMITTED")
 	}
-	scope := "all-header-body-transactions"
+	scope := fullBodyCoverage
 	height, _ := canonicalIndex(header.Block.Number)
 	if r.chainKey == "evm:137" && height < 80084800 {
-		scope = "canonical-header-transactions/system-observations-isolated"
+		scope = borBodyCoverage
 	}
 	return ChainBlockBodyProof{
 		verifiedRPCBodyDigest: r.fullBodyDigest, bodyProvider: r.providerDigest(),
@@ -825,6 +828,9 @@ func (r *nativeProofReader) proveBody(header ChainHeaderCommitment, body Executi
 }
 
 func (r *nativeProofReader) providerDigest() [32]byte {
+	if r.client == nil {
+		return [32]byte{} // Offline verifier has no endpoint.
+	}
 	return sha256.Sum256([]byte(r.client.URLs[0]))
 }
 

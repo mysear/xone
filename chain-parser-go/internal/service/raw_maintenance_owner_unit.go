@@ -74,6 +74,7 @@ func (m *RawMaintenance) OwnerUnitRecords(ctx context.Context, unit journal.Unit
 	g.Sealed = true
 	g.OwnerUnitID = id
 	pins := append([]RawPin(nil), g.Pins...)
+	body := g.NativeBody
 	g.mu.Unlock()
 	payload, e := json.Marshal(unit)
 	if e != nil || int64(len(payload)) > m.cfg.MaxRawBytes {
@@ -98,6 +99,9 @@ func (m *RawMaintenance) OwnerUnitRecords(ctx context.Context, unit journal.Unit
 		return nil, e
 	}
 	p := rawOwnerProof{Kind: ownerKind, CommitID: id, Reference: unit.Snapshot.Reference, Groups: []rawPinGroup{root}, Raw: ref, DecoderVersion: decoder}
+	if ownerKind == rawSettlementOwnerKind {
+		bindNativeBodyProof(&p, body, pins)
+	}
 	encoded, e := json.Marshal(p)
 	if e != nil || len(encoded) > 65536 {
 		return nil, ingest.ErrBudget

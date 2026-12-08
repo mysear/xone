@@ -25,6 +25,14 @@ type rawRecorder struct {
 	maintenance *RawMaintenance
 }
 
+type rawRPCResponse struct {
+	Kind       string          `json:"source_kind"`
+	Method     string          `json:"method"`
+	Params     json.RawMessage `json:"params"`
+	Response   []byte          `json:"response"`
+	HTTPStatus int             `json:"http_status,omitempty"`
+}
+
 func newRawRecorder(chain string, archive *ingest.Archive) *rawRecorder {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
@@ -43,17 +51,18 @@ func (r *rawRecorder) captureHTTP(ctx context.Context, provider, method string, 
 	if status == http.StatusOK {
 		status = 0 // The original successful observation format implies HTTP 200.
 	}
-	data, e := json.Marshal(struct {
-		Kind       string          `json:"source_kind"`
-		Method     string          `json:"method"`
-		Params     json.RawMessage `json:"params"`
-		Response   []byte          `json:"response"`
-		HTTPStatus int             `json:"http_status,omitempty"`
-	}{"raw-json-rpc-response", method, params, response, status})
+	observation := rawRPCResponse{"raw-json-rpc-response", method, params, response, status}
+	data, e := json.Marshal(observation)
 	if e != nil {
 		return errors.New("SOURCE_ARCHIVE_ENCODING")
 	}
-	return r.captureObservation(ctx, provider, data)
+	var bodyKey nativeBodyObservationKey
+	if group, _ := ctx.Value(rawCaptureKey{}).(*rawCapture); group != nil && group.tracksNativeBody() {
+		if tag, body := observation.nativeBodyResult(); body != nil {
+			bodyKey = nativeBodyObservationKey{provider: provider, number: tag, digest: rawDigest(body)}
+		}
+	}
+	return r.captureObservation(ctx, provider, data, bodyKey)
 }
 
 func (r *rawRecorder) captureTransportFailure(ctx context.Context, provider, method string, params json.RawMessage, failure rpc.TransportFailure) error {
@@ -66,10 +75,10 @@ func (r *rawRecorder) captureTransportFailure(ctx context.Context, provider, met
 	if err != nil {
 		return errors.New("SOURCE_ARCHIVE_ENCODING")
 	}
-	return r.captureObservation(ctx, provider, data)
+	return r.captureObservation(ctx, provider, data, nativeBodyObservationKey{})
 }
 
-func (r *rawRecorder) captureObservation(ctx context.Context, provider string, data []byte) error {
+func (r *rawRecorder) captureObservation(ctx context.Context, provider string, data []byte, bodyKey nativeBodyObservationKey) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -108,6 +117,12 @@ func (r *rawRecorder) captureObservation(ctx context.Context, provider string, d
 		}
 		if e == nil {
 			group.Pins = append(group.Pins, RawPin{Raw: ref, Reference: pin})
+			if bodyKey.digest != "" {
+				if group.NativeBodyResponses == nil {
+					group.NativeBodyResponses = make(map[nativeBodyObservationKey]ingest.RawRef)
+				}
+				group.NativeBodyResponses[bodyKey] = ref
+			}
 		}
 	}
 	if e != nil {

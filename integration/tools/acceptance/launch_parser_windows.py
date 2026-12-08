@@ -860,7 +860,8 @@ def recorded_solana_owner_binding(outcome, manifest, manifest_digest):
 
 def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
                 targets, output, snapshot_plan=None, snapshot_router=None, solana_source_plan=None,
-                solana_auditor=None, timeout=30):
+                solana_auditor=None, evm_body_source_plan=None, evm_source_auditor=None, timeout=30):
+    from parser_stage1_evm_body_sources import verify_stage1_evm_body_sources
     from parser_stage1_field import verify_stage1_field
     from parser_stage1_replay import verify_stage1_replay
     from parser_stage1_snapshots import verify_stage1_snapshots
@@ -896,12 +897,25 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
         source_transition = dict(verdict='INVALID_ARTIFACT',
                                  error=reason if reason.startswith('STAGE1_SOLANA_SOURCE_') else
                                  'STAGE1_SOLANA_SOURCE_REJECTED')
+    evm_approval, evm_pin = evm_body_source_plan if evm_body_source_plan is not None else (None, None)
+    try:
+        evm_body_transition = verify_stage1_evm_body_sources(
+            evm_approval, evm_pin, candidate=candidate, manifest_sha256=manifest_sha256,
+            targets_sha256=summary['targets_sha256'], targets=targets, auditor=evm_source_auditor,
+            output=output / 'evm-body-source-transition', timeout=timeout,
+        )
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        reason = str(error)
+        evm_body_transition = dict(verdict='INVALID_ARTIFACT',
+                                   error=reason if reason.startswith('STAGE1_EVM_BODY_SOURCE_') else
+                                   'STAGE1_EVM_BODY_SOURCE_REJECTED')
     checks = {
         'candidate_executables': candidate_result.get('status', 'NOT_EVALUATED'),
         'candidate_replay': replay['verdict'],
         'field_observations': field['verdict'],
         'router_snapshots': snapshots['verdict'],
         'solana_source_transition': source_transition['verdict'],
+        'evm_body_source_transition': evm_body_transition['verdict'],
     }
     unresolved = list(field['unproven_design_scopes'])
     if snapshots['verdict'] != 'PASS':
@@ -922,6 +936,7 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
     return dict(version=1, scope='PARSER_STAGE1_SEAL', verdict=verdict, prerequisites_verdict=prerequisites, checks=checks,
                 manifest_sha256=manifest_sha256, targets_sha256=summary['targets_sha256'],
                 replay=replay, field=field, router_snapshots=snapshots, solana_source_transition=source_transition,
+                evm_body_source_transition=evm_body_transition,
                 unverified_design_scopes=unresolved)
 
 
@@ -952,7 +967,7 @@ def main():
                         help='reverify BSC owner finality against an independently pinned root and owner commit')
     parser.add_argument('--bsc-parlia-capture', action='append', nargs=3, default=[], metavar=('DIRECTORY', 'TRUST_ROOT', 'COMMIT_ID'),
                         help='reverify a retained BSC committed owner sample, including its durable owner receipt')
-    parser.add_argument('--source-evidence-bin', type=Path, help='Go source-evidence binary for BSC signature verification')
+    parser.add_argument('--source-evidence-bin', type=Path, help='Go source-evidence binary for BSC and EVM source verification')
     parser.add_argument('--run-parser-faults', action='store_true',
                         help='run the controlled local PG/Kafka Parser and Router fault workflow now')
     parser.add_argument('--retained-parser-fault-report', action='append', type=Path, default=[],
@@ -977,6 +992,8 @@ def main():
                         help='verify an approved portable Parser checkpoint set in this stage candidate')
     parser.add_argument('--stage1-solana-source-plan', nargs=2, metavar=('APPROVAL', 'SHA256'),
                         help='verify approved same-candidate Solana source transition against the durable journal')
+    parser.add_argument('--stage1-evm-body-source-plan', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                        help='verify approved EVM block body sources across three transactional commits')
     args = parser.parse_args()
     if (args.candidate_build_manifest is None) != (args.candidate_build_manifest_sha256 is None):
         parser.error('candidate build manifest and digest must be supplied together')
@@ -986,6 +1003,8 @@ def main():
         parser.error('--stage1-snapshot-plan requires --require-stage1-seal')
     if args.stage1_solana_source_plan is not None and not args.require_stage1_seal:
         parser.error('--stage1-solana-source-plan requires --require-stage1-seal')
+    if args.stage1_evm_body_source_plan is not None and not args.require_stage1_seal:
+        parser.error('--stage1-evm-body-source-plan requires --require-stage1-seal')
     if args.field_slo_plan is not None and args.candidate_build_manifest is None:
         parser.error('--field-slo-plan requires the candidate build manifest and its digest')
     if args.field_operational_plan is not None and args.candidate_build_manifest is None:
@@ -1025,8 +1044,9 @@ def main():
             or not all(hex_digest(pin) for pin in evm_witness_pins.values())):
         parser.error('--evm-pool-witness-sha256 requires one matching witness and a lowercase SHA-256 per case')
     bsc_requested = args.bsc_parlia_owner or args.bsc_parlia_capture
-    if bsc_requested and (args.source_evidence_bin is None or not args.source_evidence_bin.is_file()):
-        parser.error('BSC Parlia evidence requires --source-evidence-bin')
+    needs_go_source_evidence = bool(bsc_requested) or args.stage1_evm_body_source_plan is not None
+    if needs_go_source_evidence and (args.source_evidence_bin is None or not args.source_evidence_bin.is_file()):
+        parser.error('BSC Parlia and EVM block body evidence require --source-evidence-bin')
     if any(not evm_block_hash(anchor) or anchor == '0x' + '0' * 64 or not hex_digest(commit)
            for *_, anchor, commit in args.bsc_parlia_owner + args.bsc_parlia_capture):
         parser.error('BSC Parlia evidence requires a nonzero 0x-prefixed trust root and a 64-character lowercase commit ID')
@@ -1065,7 +1085,7 @@ def main():
     if active_slipstream is not None and active_slipstream[0] not in capture_pins:
         parser.error('--base-slipstream-active-capture requires an independently supplied --capture-sha256')
     evm_binary = args.parser_bin.resolve() if evm_requested else None
-    bsc_binary = args.source_evidence_bin.resolve() if bsc_requested else None
+    bsc_binary = args.source_evidence_bin.resolve() if needs_go_source_evidence else None
     solana_binary = args.solana_auditor.resolve() if needs_solana_auditor else None
     expected_fault_binaries = None
     if candidate is not None:
@@ -1223,7 +1243,9 @@ def main():
                            snapshot_plan=args.stage1_snapshot_plan if not candidate_failed else None,
                            snapshot_router=snapshot_router,
                            solana_source_plan=args.stage1_solana_source_plan if not candidate_failed else None,
-                           solana_auditor=solana_binary, timeout=args.case_timeout)
+                           solana_auditor=solana_binary,
+                           evm_body_source_plan=args.stage1_evm_body_source_plan if not candidate_failed else None,
+                           evm_source_auditor=bsc_binary, timeout=args.case_timeout)
         summary['stage1_seal'] = seal
         summary['parser_stage_accepted'] = seal['verdict'] == 'PASS'
         summary['separate_acceptance_required'] = list(seal['unverified_design_scopes'])
