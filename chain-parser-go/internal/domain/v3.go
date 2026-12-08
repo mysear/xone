@@ -48,6 +48,7 @@ type V3State struct {
 	Ticks                    []V3Tick       `json:"ticks"`
 
 	SwapFees *V3SwapFeeState `json:"swap_fees,omitempty"`
+	Oracle   *V3OracleState  `json:"oracle,omitempty"`
 }
 
 func (v *V3State) CoversPositionTick(tick int32) bool {
@@ -268,6 +269,11 @@ func (v V3State) Validate() error {
 	}
 	if len(expected) != len(v.Ticks) {
 		return errors.New("V3_INCOMPLETE_TICKS")
+	}
+	if v.Oracle != nil {
+		if err := v.Oracle.validate(v.Ticks); err != nil {
+			return err
+		}
 	}
 	if fees := v.SwapFees; fees != nil {
 		if len(fees.Ticks) != len(v.Ticks) {
@@ -571,6 +577,11 @@ func (p Pool) Clone() Pool {
 			fees := *copy.SwapFees
 			fees.Ticks = append([]V3TickFeeGrowth{}, fees.Ticks...)
 			copy.SwapFees = &fees
+		}
+		if copy.Oracle != nil {
+			oracle := *copy.Oracle
+			oracle.Ticks = append([]V3TickOracle{}, oracle.Ticks...)
+			copy.Oracle = &oracle
 		}
 		p.V3 = &copy
 	}

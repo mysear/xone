@@ -110,6 +110,41 @@ pub struct V3SwapFeeState {
     #[prost(message, repeated, tag = "5")]
     pub ticks: ::prost::alloc::vec::Vec<V3TickFeeGrowth>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct V3OracleObservation {
+    #[prost(uint32, tag = "1")]
+    pub block_timestamp: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub tick_cumulative: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub seconds_per_liquidity_cumulative_x128: ::core::option::Option<Amount>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct V3TickOracle {
+    #[prost(sint32, tag = "1")]
+    pub tick: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub tick_cumulative_outside: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub seconds_per_liquidity_outside_x128: ::core::option::Option<Amount>,
+    #[prost(uint32, tag = "4")]
+    pub seconds_outside: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct V3OracleState {
+    #[prost(uint64, tag = "1")]
+    pub bank_unix_timestamp: u64,
+    #[prost(uint32, tag = "2")]
+    pub observation_index: u32,
+    #[prost(uint32, tag = "3")]
+    pub observation_cardinality: u32,
+    #[prost(uint32, tag = "4")]
+    pub observation_cardinality_next: u32,
+    #[prost(message, optional, tag = "5")]
+    pub latest_observation: ::core::option::Option<V3OracleObservation>,
+    #[prost(message, repeated, tag = "6")]
+    pub ticks: ::prost::alloc::vec::Vec<V3TickOracle>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct V3State {
     #[prost(message, optional, tag = "1")]
@@ -140,6 +175,8 @@ pub struct V3State {
     pub implementation_code_sha256: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "24")]
     pub swap_fees: ::core::option::Option<V3SwapFeeState>,
+    #[prost(message, optional, tag = "25")]
+    pub oracle: ::core::option::Option<V3OracleState>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StableState {

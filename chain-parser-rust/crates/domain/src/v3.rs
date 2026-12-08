@@ -1,4 +1,4 @@
-use crate::{err, wire, Amount, Result};
+use crate::{err, v3_oracle::V3OracleState, wire, Amount, Result};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ pub struct V3State {
     pub ticks: Vec<V3Tick>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_fees: Option<V3SwapFeeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle: Option<V3OracleState>,
 }
 const FACTORS: [&str; 20] = [
     "fffcb933bd6fad37aa2d162d1a594001",
@@ -178,6 +180,9 @@ impl V3State {
                 return Err(err("V3_PROTOCOL_FEE_RANGE"));
             }
         }
+        if let Some(oracle) = &self.oracle {
+            oracle.validate(&self.ticks)?;
+        }
         let price = &self.sqrt_price_x96.0;
         if price < &sqrt_ratio_at_tick(self.tick)?
             || price > &sqrt_ratio_at_tick(self.tick + 1)?
@@ -291,6 +296,11 @@ impl V3State {
                 .as_ref()
                 .map(V3SwapFeeState::to_proto)
                 .transpose()?,
+            oracle: self
+                .oracle
+                .as_ref()
+                .map(V3OracleState::to_proto)
+                .transpose()?,
         })
     }
     pub fn from_proto(v: wire::V3State) -> Result<Self> {
@@ -302,6 +312,12 @@ impl V3State {
             .is_some_and(|fees| fees.ticks.len() != v.ticks.len())
         {
             return Err(err("V3_SWAP_FEE_STATE"));
+        }
+        if v.oracle
+            .as_ref()
+            .is_some_and(|oracle| oracle.ticks.len() != v.ticks.len())
+        {
+            return Err(err("V3_ORACLE_TICKS"));
         }
         if v.code_sha256.len() != 32 {
             return Err(err("V3_CODE_IDENTITY"));
@@ -350,6 +366,7 @@ impl V3State {
                 })
                 .collect::<Result<Vec<_>>>()?,
             swap_fees: v.swap_fees.map(V3SwapFeeState::from_proto).transpose()?,
+            oracle: v.oracle.map(V3OracleState::from_proto).transpose()?,
         };
         state.validate()?;
         Ok(state)

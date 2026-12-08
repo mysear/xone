@@ -30,10 +30,23 @@ message V3SwapFeeState {
  Amount protocol_fees0 = 3; Amount protocol_fees1 = 4;
  repeated V3TickFeeGrowth ticks = 5;
 }
+message V3OracleObservation {
+ uint32 block_timestamp = 1; bytes tick_cumulative = 2;
+ Amount seconds_per_liquidity_cumulative_x128 = 3;
+}
+message V3TickOracle {
+ sint32 tick = 1; bytes tick_cumulative_outside = 2;
+ Amount seconds_per_liquidity_outside_x128 = 3; uint32 seconds_outside = 4;
+}
+message V3OracleState {
+ uint64 bank_unix_timestamp = 1; uint32 observation_index = 2;
+ uint32 observation_cardinality = 3; uint32 observation_cardinality_next = 4;
+ V3OracleObservation latest_observation = 5; repeated V3TickOracle ticks = 6;
+}
 message V3State {
  Amount sqrt_price_x96 = 1; sint32 tick = 2; Amount liquidity = 3; sint32 tick_spacing = 4;
  string factory = 5; bytes code_sha256 = 6; uint32 max_steps = 7;
- repeated V3BitmapWord tick_words = 8; repeated V3Tick ticks = 9; uint32 fee_protocol = 20; bytes factory_code_sha256 = 21; string implementation = 22; bytes implementation_code_sha256 = 23; V3SwapFeeState swap_fees = 24; reserved 10 to 19;
+ repeated V3BitmapWord tick_words = 8; repeated V3Tick ticks = 9; uint32 fee_protocol = 20; bytes factory_code_sha256 = 21; string implementation = 22; bytes implementation_code_sha256 = 23; V3SwapFeeState swap_fees = 24; V3OracleState oracle = 25; reserved 10 to 19;
 }
 message StableState {
  bytes code_sha256 = 1; string implementation = 2; bytes implementation_code_sha256 = 3;

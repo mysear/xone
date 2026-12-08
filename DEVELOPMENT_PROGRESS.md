@@ -8055,6 +8055,12 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- 标准 Uniswap V3 可单独启用 `uniswap_v3_swap_oracle`。Go 在同一块读取观察环索引、容量、最新观察行及已覆盖 tick 的累计值，原生证明复核对应池存储槽。快照校验绑定区块时间。ExactIn、ExactOut 用交换起始 tick 和流动性计算累计值，按原合约模宽更新穿越 tick，只在满足条件时写最新观察行。同块后续交换复用更新后的状态。 [采集](chain-parser-go/internal/chain/evm/v3_oracle.go) · [状态推进](dex-router/crates/protocol-math/src/v3/oracle.rs)
+
+- Uniswap V3 独立 REVM 复验用固定 H+1 执行时间重放有序成交，逐池核对已开启的手续费、Oracle 和穿越 tick 的实际存储，重复使用的池以最后一次交换为准。Ethereum 26511767 原始交易重放补充了环索引和新旧观察槽断言。报价策略升级至 `/184`。功能与集成回归留待统一执行。 [REVM 对账](dex-router/crates/simulation/src/evm_fixture/v3_storage.rs) · [原交易回归](chain-parser-go/internal/chain/evm/uniswap_v3_mined_execution_test.go)
+
+- 本轮 Protobuf 重新生成一致性通过。Go 域模型与 EVM 解析测试二进制、Rust Parser 领域、Router 领域与数学、REVM 模拟和报价 API 的编译检查通过。
+
 - Solana 冻结 Bank 清单 v5 在 v4 核心回执外，绑定有序 CPI 及栈高、日志、SPL 代币余额、两组加载地址和返回数据。CPI 与日志的缺省态和空列表分别承诺。实时提交和封存重放校验两个回执摘要，`require_native_receipt_details_witness` 可要求实时来源采用 v5。独立 finalized RPC 入口复算完整收据。Agave 固定源码哈希、补丁应用和 Python 语法检查通过，原生非空 Bank 差分待统一验收。 [原生采集](chain-parser-rust/crates/bank-source/agave-4.3.0/native-observer.patch) · [封存核对](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
 
 - 标准 Uniswap V3 可用 `uniswap_v3_swap_fees` 在同块采集全局 LP 费用增长、协议费用和已覆盖初始化 tick 的外部费用增长。开启原生状态证明时，一并校验对应存储槽。ExactIn、ExactOut 按原合约顺序逐步取整、记账并跨越 tick，后续同池报价复用更新后的账本。旧快照可继续读取，报价策略更新至 `/183`。Oracle 状态和实际执行存储差分仍待补齐及统一验收。 [同块读取](chain-parser-go/internal/chain/evm/v3.go) · [逐步费用复算](dex-router/crates/protocol-math/src/v3.rs)

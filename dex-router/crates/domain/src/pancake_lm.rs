@@ -297,6 +297,9 @@ impl PancakeLmState {
         if self.core.swap_fees.is_some() {
             return Err(err("V3_SWAP_FEE_SCOPE"));
         }
+        if self.core.oracle.is_some() {
+            return Err(err("V3_ORACLE_SCOPE"));
+        }
         if self.tick != self.core.tick || self.fee_protocol != self.core.fee_protocol {
             return Err(err("PANCAKE_LM_CORE_OBSERVATION_BINDING"));
         }

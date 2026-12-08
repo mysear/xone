@@ -9,6 +9,7 @@ use xone_domain::{
     Amount, Pool, Result,
 };
 
+mod oracle;
 mod receipt;
 pub use receipt::validate_receipt_amounts;
 
@@ -283,7 +284,7 @@ fn quote_inner(
             }
             &remaining - &consumed
         };
-        if collect || state.swap_fees.is_some() {
+        if collect || state.swap_fees.is_some() || state.oracle.is_some() {
             traces.push(V3StepTrace {
                 liquidity: liquidity.clone(),
                 fee_amount: fee_amount.clone(),
@@ -333,6 +334,7 @@ fn quote_inner(
     next_state.tick = tick;
     next_state.liquidity = Amount::checked(liquidity)?;
     apply_swap_fees(next_state, zero, &traces)?;
+    oracle::apply(state, next_state, &traces)?;
     next_pool.validate()?;
     Ok((
         Swap {
@@ -470,7 +472,7 @@ fn quote_exact_out_inner(
         }
         .min(remaining.clone());
         let fee_amount = ceil_div(&consumed * &fee, &factor)?;
-        if collect || state.swap_fees.is_some() {
+        if collect || state.swap_fees.is_some() || state.oracle.is_some() {
             traces.push(V3StepTrace {
                 liquidity: liquidity.clone(),
                 fee_amount: fee_amount.clone(),
@@ -516,6 +518,7 @@ fn quote_exact_out_inner(
     next_state.tick = tick;
     next_state.liquidity = Amount::checked(liquidity)?;
     apply_swap_fees(next_state, zero, &traces)?;
+    oracle::apply(state, next_state, &traces)?;
     next_pool.validate()?;
     Ok((
         Swap {

@@ -1,12 +1,48 @@
 package domain
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestV3OracleWireKeepsSignedLimitsAndTickOrder(t *testing.T) {
+	p := v3TestPool()
+	p.V3.TickWords[1].Bitmap = "1"
+	p.V3.Ticks = []V3Tick{{Tick: 0, LiquidityGross: "100", LiquidityNet: "100"}}
+	p.V3.Oracle = &V3OracleState{
+		BankUnixTimestamp: (1 << 32) + 5, ObservationIndex: 2, ObservationCardinality: 3, ObservationCardinalityNext: 4,
+		LatestObservation: V3OracleObservation{BlockTimestamp: ^uint32(0), TickCumulative: "-36028797018963968", SecondsPerLiquidityCumulativeX128: "12"},
+		Ticks:             []V3TickOracle{{Tick: 0, TickCumulativeOutside: "36028797018963967", SecondsPerLiquidityOutsideX128: "15", SecondsOutside: ^uint32(0)}},
+	}
+	wire, err := V3ToProto(p.V3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(wire.Oracle.LatestObservation.TickCumulative) != "80000000000000" || hex.EncodeToString(wire.Oracle.Ticks[0].TickCumulativeOutside) != "7fffffffffffff" {
+		t.Fatal("oracle cumulative used a noncanonical signed width")
+	}
+	got, err := V3FromProto(wire)
+	if err != nil || !reflect.DeepEqual(got.Oracle, p.V3.Oracle) {
+		t.Fatalf("oracle state did not round trip: %v, %v", got, err)
+	}
+	cloned := p.Clone()
+	cloned.V3.Oracle.Ticks[0].TickCumulativeOutside = "0"
+	if p.V3.Oracle.Ticks[0].TickCumulativeOutside == "0" {
+		t.Fatal("oracle ticks alias the original pool")
+	}
+	wire.Oracle.Ticks[0].Tick++
+	if _, err = V3FromProto(wire); err == nil {
+		t.Fatal("oracle for an uncovered tick accepted")
+	}
+	wire.Oracle = nil
+	if got, err = V3FromProto(wire); err != nil || got.Oracle != nil {
+		t.Fatal("legacy V3 wire was not preserved", err)
+	}
+}
 
 func TestV3SwapFeeWireAndClone(t *testing.T) {
 	p := v3TestPool()

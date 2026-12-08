@@ -200,6 +200,9 @@ func (s *PancakeLmState) ValidateWire() error {
 	if s.Core.SwapFees != nil {
 		return errors.New("V3_SWAP_FEE_SCOPE")
 	}
+	if s.Core.Oracle != nil {
+		return errors.New("V3_ORACLE_SCOPE")
+	}
 	if s.Tick != s.Core.Tick || s.FeeProtocol != s.Core.FeeProtocol {
 		return errors.New("PANCAKE_LM_CORE_OBSERVATION_BINDING")
 	}

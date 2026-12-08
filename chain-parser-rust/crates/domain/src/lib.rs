@@ -97,6 +97,7 @@ pub mod spl_token_2022;
 pub mod stable;
 pub mod v2_swap;
 pub mod v3;
+pub mod v3_oracle;
 pub mod weighted;
 pub use xone_proto as wire;
 pub const SCHEMA_VERSION: u32 = 1;
@@ -523,6 +524,9 @@ impl Pool {
                 if v.swap_fees.is_some() && self.protocol != "uniswap-v3" {
                     return Err(err("V3_SWAP_FEE_SCOPE"));
                 }
+                if v.oracle.is_some() && self.protocol != "uniswap-v3" {
+                    return Err(err("V3_ORACLE_SCOPE"));
+                }
                 if self.protocol == "aerodrome-slipstream" {
                     protocols::validate_identity(&v.factory, &v.factory_code_sha256)?;
                     if v.fee_protocol != 0 || self.fee_numerator > 100000 {
@@ -637,6 +641,11 @@ impl Snapshot {
                     || v.bank_unix_timestamp.checked_mul(1000) != Some(r.block.timestamp_ms)
                 {
                     return Err(err("V2_SWAP_SNAPSHOT_BANK"));
+                }
+            }
+            if let Some(oracle) = p.v3.as_ref().and_then(|v| v.oracle.as_ref()) {
+                if oracle.bank_unix_timestamp.checked_mul(1000) != Some(r.block.timestamp_ms) {
+                    return Err(err("V3_ORACLE_SNAPSHOT_BANK"));
                 }
             }
             if let Some(s) = &p.pancake_bsc_lm {

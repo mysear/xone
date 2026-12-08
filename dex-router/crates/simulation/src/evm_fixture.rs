@@ -4,6 +4,7 @@ mod approval;
 mod singleton;
 mod trident;
 mod v2_projection;
+mod v3_storage;
 mod v3_swap;
 pub use v3_swap::{MIXED_V2_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION};
 pub(crate) use v3_swap::{simulate_concentrated_swap, ConcentratedSwap};
@@ -1221,6 +1222,23 @@ impl Runner<'_> {
     /// Private Pair lock access uses the same strict DB and remaining aggregate
     /// read/byte/control budgets as EVM calls. Missing storage is never zero-filled.
     fn pair_lock(&mut self, image: Arc<core::StateImage>, pair: &str, phase: &str) -> Result<()> {
+        if self.storage_word(image, pair, U256::from(12), phase)? != U256::from(1) {
+            return Err(self.error(
+                SimulationObservationMismatch,
+                phase,
+                "Pair lock slot12 must equal 1",
+            ));
+        }
+        Ok(())
+    }
+
+    fn storage_word(
+        &mut self,
+        image: Arc<core::StateImage>,
+        target: &str,
+        slot: U256,
+        phase: &str,
+    ) -> Result<U256> {
         control_check(&self.control, phase).map_err(|e| self.observe_error(e))?;
         let reads = self
             .budget
@@ -1240,8 +1258,7 @@ impl Runner<'_> {
             },
             self.control.clone(),
         );
-        let slot = U256::from(12);
-        let result = db.storage(address(pair)?, slot);
+        let result = db.storage(address(target)?, slot);
         let used = db.usage();
         self.usage.reads =
             self.usage.reads.checked_add(used.reads).ok_or_else(|| {
@@ -1264,7 +1281,7 @@ impl Runner<'_> {
         control_check(&self.control, phase).map_err(|e| self.observe_error(e))?;
         self.observations.push(Observation {
             phase: phase.into(),
-            target: pair.into(),
+            target: target.into(),
             calldata: String::new(),
             observation_type: Some(ObservationType::Storage),
             slot: Some(format!("0x{slot:064x}")),
@@ -1275,14 +1292,7 @@ impl Runner<'_> {
                 ..Default::default()
             },
         });
-        if value != U256::from(1) {
-            return Err(self.error(
-                SimulationObservationMismatch,
-                phase,
-                "Pair lock slot12 must equal 1",
-            ));
-        }
-        Ok(())
+        Ok(value)
     }
 
     /// Observe the actual overlay and reconcile it with the replayed V2 state.

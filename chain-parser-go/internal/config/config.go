@@ -395,6 +395,7 @@ type Chain struct {
 	UniswapV3Journal       bool                  `json:"uniswap_v3_journal,omitempty"`
 	UniswapV3StateProof    bool                  `json:"uniswap_v3_state_proof,omitempty"`
 	UniswapV3SwapFees      bool                  `json:"uniswap_v3_swap_fees,omitempty"`
+	UniswapV3SwapOracle    bool                  `json:"uniswap_v3_swap_oracle,omitempty"`
 	PancakeV3StateProof    bool                  `json:"pancake_v3_state_proof,omitempty"`
 	PancakeBscLmStateProof bool                  `json:"pancake_bsc_lm_state_proof,omitempty"`
 	OPStackV2StateProof    bool                  `json:"op_stack_v2_state_proof,omitempty"`
@@ -838,6 +839,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.UniswapV3SwapFees && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !strings.HasPrefix(ch.Key, "evm:")) {
 			return errors.New("CONFIG_UNISWAP_V3_SWAP_FEES")
+		}
+		if ch.UniswapV3SwapOracle && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !strings.HasPrefix(ch.Key, "evm:")) {
+			return errors.New("CONFIG_UNISWAP_V3_SWAP_ORACLE")
 		}
 		if ch.PancakeV3StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validV3StateProof("pancake-v3", OfficialPancakeV3BSCPool076)) {
 			return errors.New("CONFIG_PANCAKE_V3_STATE_PROOF")

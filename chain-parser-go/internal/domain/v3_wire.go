@@ -1,9 +1,11 @@
 package domain
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"strconv"
 	pb "xone/common/protoc/golang/dexpb"
 )
 
@@ -43,6 +45,29 @@ func V3ToProto(v *V3State) (*pb.V3State, error) {
 				Tick:                  row.Tick,
 				FeeGrowthOutside0X128: amount(row.FeeGrowthOutside0X128),
 				FeeGrowthOutside1X128: amount(row.FeeGrowthOutside1X128),
+			})
+		}
+	}
+	if oracle := v.Oracle; oracle != nil {
+		latest := oracle.LatestObservation
+		out.Oracle = &pb.V3OracleState{
+			BankUnixTimestamp:          oracle.BankUnixTimestamp,
+			ObservationIndex:           oracle.ObservationIndex,
+			ObservationCardinality:     oracle.ObservationCardinality,
+			ObservationCardinalityNext: oracle.ObservationCardinalityNext,
+			LatestObservation: &pb.V3OracleObservation{
+				BlockTimestamp:                    latest.BlockTimestamp,
+				TickCumulative:                    v3OracleSignedWire(latest.TickCumulative),
+				SecondsPerLiquidityCumulativeX128: amount(latest.SecondsPerLiquidityCumulativeX128),
+			},
+			Ticks: make([]*pb.V3TickOracle, 0, len(oracle.Ticks)),
+		}
+		for _, row := range oracle.Ticks {
+			out.Oracle.Ticks = append(out.Oracle.Ticks, &pb.V3TickOracle{
+				Tick:                           row.Tick,
+				TickCumulativeOutside:          v3OracleSignedWire(row.TickCumulativeOutside),
+				SecondsPerLiquidityOutsideX128: amount(row.SecondsPerLiquidityOutsideX128),
+				SecondsOutside:                 row.SecondsOutside,
 			})
 		}
 	}
@@ -141,5 +166,70 @@ func V3FromProto(v *pb.V3State) (*V3State, error) {
 			})
 		}
 	}
+	if oracle := v.Oracle; oracle != nil {
+		latest := oracle.LatestObservation
+		if latest == nil {
+			return nil, errors.New("V3_ORACLE_OBSERVATION_REQUIRED")
+		}
+		if len(oracle.Ticks) != len(out.Ticks) {
+			return nil, errors.New("V3_ORACLE_TICKS")
+		}
+		latestTick, err := v3OracleDecodeSignedWire(latest.TickCumulative)
+		if err != nil {
+			return nil, err
+		}
+		latestSeconds, err := amount(latest.SecondsPerLiquidityCumulativeX128)
+		if err != nil {
+			return nil, err
+		}
+		out.Oracle = &V3OracleState{
+			BankUnixTimestamp:          oracle.BankUnixTimestamp,
+			ObservationIndex:           oracle.ObservationIndex,
+			ObservationCardinality:     oracle.ObservationCardinality,
+			ObservationCardinalityNext: oracle.ObservationCardinalityNext,
+			LatestObservation: V3OracleObservation{
+				BlockTimestamp:                    latest.BlockTimestamp,
+				TickCumulative:                    latestTick,
+				SecondsPerLiquidityCumulativeX128: latestSeconds,
+			},
+			Ticks: make([]V3TickOracle, 0, len(oracle.Ticks)),
+		}
+		for _, row := range oracle.Ticks {
+			if row == nil {
+				return nil, errors.New("V3_ORACLE_TICKS")
+			}
+			tick, err := v3OracleDecodeSignedWire(row.TickCumulativeOutside)
+			if err != nil {
+				return nil, err
+			}
+			seconds, err := amount(row.SecondsPerLiquidityOutsideX128)
+			if err != nil {
+				return nil, err
+			}
+			out.Oracle.Ticks = append(out.Oracle.Ticks, V3TickOracle{
+				Tick:                           row.Tick,
+				TickCumulativeOutside:          tick,
+				SecondsPerLiquidityOutsideX128: seconds,
+				SecondsOutside:                 row.SecondsOutside,
+			})
+		}
+	}
 	return out, out.Validate()
+}
+
+func v3OracleSignedWire(value string) []byte {
+	n, _ := ParseV3OracleCumulative(value)
+	var word [8]byte
+	binary.BigEndian.PutUint64(word[:], uint64(n))
+	return word[1:]
+}
+
+func v3OracleDecodeSignedWire(raw []byte) (string, error) {
+	if len(raw) != 7 {
+		return "", errors.New("V3_ORACLE_SIGNED_WIDTH")
+	}
+	var word [8]byte
+	copy(word[:7], raw)
+	n := int64(binary.BigEndian.Uint64(word[:])) >> 8
+	return strconv.FormatInt(n, 10), nil
 }

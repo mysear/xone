@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -9,6 +10,48 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"xone/chain-parser-go/internal/domain"
 )
+
+func TestUniswapV3ProofBindsLatestOracleAndPackedTicks(t *testing.T) {
+	state := &domain.V3State{
+		SqrtPriceX96: "79228162514264337593543950336", Tick: -1, Liquidity: "200",
+		Ticks: []domain.V3Tick{{Tick: -1, LiquidityGross: "5", LiquidityNet: "-2"}},
+		Oracle: &domain.V3OracleState{
+			BankUnixTimestamp: 101, ObservationIndex: 2, ObservationCardinality: 3, ObservationCardinalityNext: 4,
+			LatestObservation: domain.V3OracleObservation{BlockTimestamp: 100, TickCumulative: "-2", SecondsPerLiquidityCumulativeX128: "18"},
+			Ticks:             []domain.V3TickOracle{{Tick: -1, TickCumulativeOutside: "-3", SecondsPerLiquidityOutsideX128: "52", SecondsOutside: 77}},
+		},
+	}
+	slots, err := uniswapV3StateLayout.poolSlots(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	negativeIndex := common.HexToHash(strings.Repeat("ff", 32))
+	ticksSlot := common.HexToHash("0x05")
+	tickKey := crypto.Keccak256Hash(negativeIndex[:], ticksSlot[:])
+	want := map[common.Hash]string{
+		{}:                       "0x000100000400030002ffffff" + fmt.Sprintf("%040x", state.SqrtPriceX96.Big()),
+		common.HexToHash("0x0a"): "0x01" + strings.Repeat("00", 19) + "12" + strings.Repeat("ff", 6) + "fe00000064",
+		common.BigToHash(new(big.Int).Add(tickKey.Big(), big.NewInt(3))): "0x010000004d" + strings.Repeat("00", 19) + "34" + strings.Repeat("ff", 6) + "fd",
+	}
+	for _, slot := range slots {
+		if value, ok := want[slot.key]; ok {
+			if !slot.matches(value) {
+				t.Fatalf("incorrectly packed oracle slot %s", slot.key)
+			}
+			for i := range slot.value {
+				changed := slot.value
+				changed[i] ^= 1
+				if slot.matches(changed.Hex()) {
+					t.Fatalf("oracle slot %s leaves byte %d unbound", slot.key, i)
+				}
+			}
+			delete(want, slot.key)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing oracle slots %v", want)
+	}
+}
 
 func TestPancakeV3ProofUsesOriginalPoolSlots(t *testing.T) {
 	bitmap := new(big.Int).Lsh(big.NewInt(1), 255)

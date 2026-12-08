@@ -4,8 +4,8 @@ use revm::primitives::Log;
 use xone_domain::SnapshotRef;
 use xone_execution_plan::{mixed_v2_v3, v3_swap};
 
-pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v3";
-pub const MIXED_V2_V3_SIMULATOR_VERSION: &str = "provided-local-state/mixed-v2-v3-swap-v3";
+pub const V3_SWAP_SIMULATOR_VERSION: &str = "provided-local-state/uniswap-v3-swap-router-v4";
+pub const MIXED_V2_V3_SIMULATOR_VERSION: &str = "provided-local-state/mixed-v2-v3-swap-v4";
 
 #[derive(Clone, Copy)]
 pub(crate) enum ConcentratedSwap<'a> {
@@ -290,8 +290,36 @@ pub(crate) fn simulate_concentrated_swap(
             }
         }?
         .ok_or_else(invalid_settlement)?;
-        matches_amounts
-            && check_pool_projections(pools, actual.result.logs(), exact_out, env.timestamp, &runner.control)?
+        if !matches_amounts {
+            false
+        } else if let Some(projected) = replay_pool_projections(
+            pools,
+            actual.result.logs(),
+            exact_out,
+            env.timestamp,
+            &runner.control,
+        )? {
+            let mut matches_storage = true;
+            for pool in pools {
+                if let (Some(before), Some(after)) =
+                    (pool.v3.as_ref(), projected.get(&pool.pool_id))
+                {
+                    if let Some(after_state) = &after.pool.v3 {
+                        matches_storage &= v3_storage::verify(
+                            &mut runner,
+                            (&pre, &post),
+                            &pool.pool_id,
+                            (before, after_state),
+                            &after.crossed_ticks,
+                            (fixture.state_anchor.timestamp, env.timestamp),
+                        )?;
+                    }
+                }
+            }
+            matches_storage
+        } else {
+            false
+        }
     } else {
         if !spent.is_zero() || !bought.is_zero() {
             return Err(invalid_settlement());
@@ -379,16 +407,21 @@ pub(crate) fn simulate_concentrated_swap(
     Ok(outcome)
 }
 
-fn check_pool_projections(
+struct ProjectedPool {
+    pool: Pool,
+    crossed_ticks: BTreeSet<i32>,
+}
+
+fn replay_pool_projections(
     pools: &[Pool],
     logs: &[Log],
     exact_out: bool,
     timestamp: u64,
     control: &core::ExecutionControl,
-) -> Result<bool> {
+) -> Result<Option<BTreeMap<String, ProjectedPool>>> {
     let v3_swap_topic = keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)");
     let v2_swap_topic = v2_projection::swap_topic();
-    let mut updated = BTreeMap::<String, Pool>::new();
+    let mut updated = BTreeMap::<String, ProjectedPool>::new();
     for (index, log) in logs.iter().enumerate() {
         let topic = log.data.topics().first();
         let v3 = topic == Some(&v3_swap_topic);
@@ -397,23 +430,31 @@ fn check_pool_projections(
         }
         control_check(control, "post_swap_state")?;
         let pool_id = format!("{:#x}", log.address);
-        let Some(pool) = updated
-            .get(&pool_id)
+        let previous = updated.remove(&pool_id);
+        let Some(pool) = previous
+            .as_ref()
+            .map(|state| &state.pool)
             .or_else(|| pools.iter().find(|pool| pool.pool_id == pool_id))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if !v3 {
             let sync = index.checked_sub(1).and_then(|previous| logs.get(previous));
             let Some(next) = v2_projection::project(pool, log, sync, exact_out, timestamp)? else {
-                return Ok(false);
+                return Ok(None);
             };
-            updated.insert(pool_id, next);
+            updated.insert(
+                pool_id,
+                ProjectedPool {
+                    pool: next,
+                    crossed_ticks: BTreeSet::new(),
+                },
+            );
             continue;
         }
         let data = log.data.data.as_ref();
         if data.len() != 160 {
-            return Ok(false);
+            return Ok(None);
         }
         // Settlement has already checked the signs, pool and recipient.
         let word = |offset| U256::from_be_slice(&data[offset..offset + 32]);
@@ -422,11 +463,41 @@ fn check_pool_projections(
         let output_offset = 32 - input_offset;
         let paid = as_amount(word(input_offset))?;
         let received = as_amount(U256::ZERO.wrapping_sub(word(output_offset)))?;
-        let calculate = || {
-            if exact_out {
-                xone_protocol_math::v3::quote_exact_out(pool, &received, zero_for_one)
-            } else {
-                xone_protocol_math::v3::quote_exact_in(pool, &paid, zero_for_one)
+        // Quote snapshots use H's fixed clock. REVM executes at H+1 and the
+        // replay must use that declared clock for every leg in the transaction.
+        let adjusted = pool
+            .v3
+            .as_ref()
+            .and_then(|state| state.oracle.as_ref())
+            .filter(|oracle| oracle.bank_unix_timestamp != timestamp)
+            .map(|_| {
+                let mut pool = pool.clone();
+                if let Some(oracle) = pool.v3.as_mut().and_then(|state| state.oracle.as_mut()) {
+                    oracle.bank_unix_timestamp = timestamp;
+                }
+                pool
+            });
+        let quote_pool = adjusted.as_ref().unwrap_or(pool);
+        let track_storage = quote_pool
+            .v3
+            .as_ref()
+            .is_some_and(|state| state.oracle.is_some() || state.swap_fees.is_some());
+        let calculate = || match (exact_out, track_storage) {
+            (true, true) => xone_protocol_math::v3::quote_exact_out_with_trace(
+                quote_pool,
+                &received,
+                zero_for_one,
+            ),
+            (false, true) => {
+                xone_protocol_math::v3::quote_exact_in_with_trace(quote_pool, &paid, zero_for_one)
+            }
+            (true, false) => {
+                xone_protocol_math::v3::quote_exact_out(quote_pool, &received, zero_for_one)
+                    .map(|swap| (swap, Vec::new()))
+            }
+            (false, false) => {
+                xone_protocol_math::v3::quote_exact_in(quote_pool, &paid, zero_for_one)
+                    .map(|swap| (swap, Vec::new()))
             }
         };
         let projection = if let Some(deadline) = control.deadline {
@@ -435,11 +506,11 @@ fn check_pool_projections(
             calculate()
         };
         control_check(control, "post_swap_state")?;
-        let Ok(projection) = projection else {
-            return Ok(false);
+        let Ok((projection, trace)) = projection else {
+            return Ok(None);
         };
         let Some(state) = projection.next_pool.v3.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut tick = [if state.tick < 0 { 0xff } else { 0 }; 32];
         tick[28..].copy_from_slice(&state.tick.to_be_bytes());
@@ -449,12 +520,31 @@ fn check_pool_projections(
             || word(96) != amount(&state.liquidity)?
             || data[128..] != tick
         {
-            return Ok(false);
+            return Ok(None);
         }
         // Splits can touch a pool again in a later leg.
-        updated.insert(pool_id, projection.next_pool);
+        let mut crossed_ticks = previous.map_or_else(BTreeSet::new, |before| before.crossed_ticks);
+        crossed_ticks.extend(trace.into_iter().filter_map(|step| step.crossed_tick));
+        updated.insert(
+            pool_id,
+            ProjectedPool {
+                pool: projection.next_pool,
+                crossed_ticks,
+            },
+        );
     }
-    Ok(true)
+    Ok(Some(updated))
+}
+
+#[cfg(test)]
+fn check_pool_projections(
+    pools: &[Pool],
+    logs: &[Log],
+    exact_out: bool,
+    timestamp: u64,
+    control: &core::ExecutionControl,
+) -> Result<bool> {
+    Ok(replay_pool_projections(pools, logs, exact_out, timestamp, control)?.is_some())
 }
 
 fn check_settlement(

@@ -306,6 +306,9 @@ func (p Pool) Validate() error {
 			if p.V3.SwapFees != nil && p.Protocol != "uniswap-v3" {
 				return errors.New("V3_SWAP_FEE_SCOPE")
 			}
+			if p.V3.Oracle != nil && p.Protocol != "uniswap-v3" {
+				return errors.New("V3_ORACLE_SCOPE")
+			}
 			if p.Protocol == "aerodrome-slipstream" && (ValidateEVMIdentity(p.V3.Factory, p.V3.FactoryCodeSHA256) != nil || p.V3.FeeProtocol != 0 || p.FeeNumerator > 100000) {
 				return errors.New("SLIPSTREAM_STATE_IDENTITY")
 			}
@@ -432,6 +435,12 @@ func (s Snapshot) Validate(owner string, assignment uint64) error {
 			v := p.V2.Swap
 			if v.BankBlockNumber != r.Block.Number || v.BankBlockHash != r.Block.Hash || v.BankUnixTimestamp > ^uint64(0)/1000 || v.BankUnixTimestamp*1000 != r.Block.TimestampMS {
 				return errors.New("V2_SWAP_SNAPSHOT_BANK")
+			}
+		}
+		if p.V3 != nil && p.V3.Oracle != nil {
+			stamp := p.V3.Oracle.BankUnixTimestamp
+			if stamp > ^uint64(0)/1000 || stamp*1000 != r.Block.TimestampMS {
+				return errors.New("V3_ORACLE_SNAPSHOT_BANK")
 			}
 		}
 		if s := p.PancakeBscLm; s != nil {

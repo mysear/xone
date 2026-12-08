@@ -176,7 +176,7 @@ func TestV3TickBatchPreservesCallerAnchorOrderAndTail(t *testing.T) {
 			for i := range indices {
 				indices[i] = int32(i - 8)
 			}
-			ticks, err := readV3Ticks(context.Background(), indices, 2, 16, false, nil, reader.readTicks)
+			ticks, err := readV3Ticks(context.Background(), indices, 2, 16, false, nil, nil, reader.readTicks)
 			if invalid {
 				if err == nil || err.Error() != "V3_ABI_SIZE" || ticks != nil {
 					t.Fatal(ticks, err)
@@ -195,9 +195,10 @@ func TestV3TickBatchPreservesCallerAnchorOrderAndTail(t *testing.T) {
 	}
 }
 func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
-	for _, mode := range []string{"ok", "code", "missing-tick", "bad-net", "locked", "anchor", "word-budget", "minimum-price", "pancake-ok", "pancake-lm", "pancake-bad-protocol-fee", "uniswap-wide-protocol-fee", "slipstream-ok", "slipstream-module", "slipstream-unstaked-module", "slipstream-clone-unpinned", "factory-code-ok", "factory-code-mismatch", "swap-fees", "swap-fees-wide"} {
+	for _, mode := range []string{"ok", "code", "missing-tick", "bad-net", "locked", "anchor", "word-budget", "minimum-price", "pancake-ok", "pancake-lm", "pancake-bad-protocol-fee", "uniswap-wide-protocol-fee", "slipstream-ok", "slipstream-module", "slipstream-unstaked-module", "slipstream-clone-unpinned", "factory-code-ok", "factory-code-mismatch", "swap-fees", "swap-fees-wide", "swap-oracle", "swap-oracle-uninitialized"} {
 		t.Run(mode, func(t *testing.T) {
 			captureSwapFees := strings.HasPrefix(mode, "swap-fees")
+			captureOracle := strings.HasPrefix(mode, "swap-oracle")
 			fixture := "../../../test/contracts/v3-state.json"
 			if mode == "minimum-price" {
 				fixture = "../../../test/contracts/v3-minimum-state.json"
@@ -308,6 +309,15 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 						if mode == "swap-fees-wide" {
 							out = "0x" + fmt.Sprintf("%064x", new(big.Int).Lsh(big.NewInt(1), 128)) + abiInt(22)
 						}
+					case singletonSelector("observations(uint256)"):
+						if !captureOracle || call["data"][10:] != abiInt(2) {
+							t.Error("requested unexpected V3 observation")
+						}
+						initialized := int64(1)
+						if mode == "swap-oracle-uninitialized" {
+							initialized = 0
+						}
+						out = "0x" + abiInt(71) + abiInt(-110) + abiInt(45) + abiInt(initialized)
 					case "0x3850c7bd":
 						unlocked := int64(1)
 						if mode == "locked" {
@@ -321,6 +331,9 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 							feeProtocol = 65535
 						}
 						out = "0x" + fmt.Sprintf("%064x", pool.V3.SqrtPriceX96.Big()) + abiInt(int64(pool.V3.Tick)) + abiInt(0) + abiInt(1) + abiInt(1) + abiInt(feeProtocol) + abiInt(unlocked)
+						if captureOracle {
+							out = "0x" + fmt.Sprintf("%064x", pool.V3.SqrtPriceX96.Big()) + abiInt(int64(pool.V3.Tick)) + abiInt(2) + abiInt(3) + abiInt(10) + abiInt(feeProtocol) + abiInt(unlocked)
+						}
 						if strings.HasPrefix(mode, "slipstream-") {
 							out = "0x" + fmt.Sprintf("%064x", pool.V3.SqrtPriceX96.Big()) + abiInt(int64(pool.V3.Tick)) + abiInt(0) + abiInt(1) + abiInt(1) + abiInt(unlocked)
 						}
@@ -359,6 +372,9 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 								if captureSwapFees {
 									out = "0x" + fmt.Sprintf("%064x%064x", tick.LiquidityGross.Big(), net) + abiInt(int64(tick.Tick)+900000) + abiInt(int64(tick.Tick)+1000000) + strings.Repeat("0", 64*3) + abiInt(initialized)
 								}
+								if captureOracle {
+									out = "0x" + fmt.Sprintf("%064x%064x", tick.LiquidityGross.Big(), net) + strings.Repeat("0", 64*2) + abiInt(int64(tick.Tick)) + abiInt(255) + abiInt(83) + abiInt(initialized)
+								}
 								if strings.HasPrefix(mode, "slipstream-") {
 									out = "0x" + fmt.Sprintf("%064x%064x", tick.LiquidityGross.Big(), net) + strings.Repeat("0", 64*7) + abiInt(initialized)
 								}
@@ -379,9 +395,9 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": out})
 			}))
 			defer server.Close()
-			a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: config.Chain{Key: pool.ChainKey, Pools: []config.PoolConfig{cfg}, UniswapV3SwapFees: captureSwapFees}}
+			a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: config.Chain{Key: pool.ChainKey, Pools: []config.PoolConfig{cfg}, UniswapV3SwapFees: captureSwapFees, UniswapV3SwapOracle: captureOracle}}
 			_, pools, e := a.ReadState(context.Background(), "latest", true)
-			if mode != "ok" && mode != "minimum-price" && mode != "pancake-ok" && mode != "slipstream-ok" && mode != "factory-code-ok" && mode != "swap-fees" {
+			if mode != "ok" && mode != "minimum-price" && mode != "pancake-ok" && mode != "slipstream-ok" && mode != "factory-code-ok" && mode != "swap-fees" && mode != "swap-oracle" {
 				if e == nil {
 					t.Fatal("bad V3 state accepted", mode)
 				}
@@ -404,6 +420,21 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 				}
 			} else if fees != nil {
 				t.Fatal("swap fees captured without opt-in")
+			}
+			if oracle := pools[0].V3.Oracle; mode == "swap-oracle" {
+				if oracle == nil || oracle.BankUnixTimestamp != 100 || oracle.ObservationIndex != 2 || oracle.ObservationCardinality != 3 || oracle.ObservationCardinalityNext != 10 || len(oracle.Ticks) != len(pool.V3.Ticks) {
+					t.Fatalf("incomplete oracle %+v", oracle)
+				}
+				if oracle.LatestObservation != (domain.V3OracleObservation{BlockTimestamp: 71, TickCumulative: "-110", SecondsPerLiquidityCumulativeX128: "45"}) {
+					t.Fatalf("wrong latest observation %+v", oracle.LatestObservation)
+				}
+				for i, row := range oracle.Ticks {
+					if row.Tick != pools[0].V3.Ticks[i].Tick || row.TickCumulativeOutside != fmt.Sprint(row.Tick) || row.SecondsPerLiquidityOutsideX128 != "255" || row.SecondsOutside != 83 {
+						t.Fatalf("wrong tick oracle %+v", row)
+					}
+				}
+			} else if oracle != nil {
+				t.Fatal("oracle captured without opt-in")
 			}
 			wantWords := 3
 			if mode == "minimum-price" {
@@ -451,7 +482,7 @@ func TestV3TickReadsBoundConcurrencyKeepOrderAndRejectPartialState(t *testing.T)
 			}
 			done := make(chan result, 1)
 			go func() {
-				ticks, err := readV3Ticks(ctx, indices, 4, 0, false, nil, func(ctx context.Context, batch []int32, words int) ([][]byte, error) {
+				ticks, err := readV3Ticks(ctx, indices, 4, 0, false, nil, nil, func(ctx context.Context, batch []int32, words int) ([][]byte, error) {
 					raw, err := call(ctx, "0xf30dba93"+signedArg(batch[0]), words)
 					return [][]byte{raw}, err
 				})

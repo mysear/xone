@@ -58,6 +58,12 @@ func (a *Adapter) verifyNativeV3State(ctx context.Context, reader *Adapter, bloc
 	if err = pool.Validate(); err != nil {
 		return err
 	}
+	if state.Oracle != nil {
+		timestampMS, timestampErr := checkedEVMTimestampMS(block.Timestamp)
+		if timestampErr != nil || state.Oracle.BankUnixTimestamp*1000 != timestampMS {
+			return errors.New("V3_ORACLE_SNAPSHOT_BANK")
+		}
+	}
 	profile := config.V3PoolTemplateConfig{Profile: template}
 	deployment, err := profile.Deployment(a.Chain.Key, a.Chain.Genesis, state.Factory, state.FactoryCodeSHA256)
 	if err != nil || state.Implementation != "" || state.ImplementationCodeSHA256 != "" || pool.Token0 >= pool.Token1 {
@@ -156,6 +162,15 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 	if layout.lmPool == 0 {
 		slot0[1], slot0[2] = 1, byte(state.FeeProtocol)
 	}
+	oracle := state.Oracle
+	if oracle != nil {
+		putPackedProofField(&slot0, 23, 2, new(big.Int).SetUint64(uint64(oracle.ObservationIndex)))
+		putPackedProofField(&slot0, 25, 2, new(big.Int).SetUint64(uint64(oracle.ObservationCardinality)))
+		putPackedProofField(&slot0, 27, 2, new(big.Int).SetUint64(uint64(oracle.ObservationCardinalityNext)))
+		for i := 3; i < 9; i++ {
+			slot0Mask[i] = 0xff
+		}
+	}
 	slots := make([]v3ProofSlot, 0, 4+len(state.TickWords)+2*len(state.Ticks))
 	slots = append(slots, v3ProofSlot{value: slot0, mask: slot0Mask}, v3ProofSlot{
 		key: common.BigToHash(big.NewInt(layout.liquidity)), value: common.BigToHash(state.Liquidity.Big()),
@@ -179,6 +194,19 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 			v3ProofSlot{key: evmSlotWord(3), value: protocolFees},
 		)
 	}
+	if oracle != nil {
+		latest := oracle.LatestObservation
+		cumulative, err := domain.ParseV3OracleCumulative(latest.TickCumulative)
+		if err != nil {
+			return nil, err
+		}
+		var observation common.Hash
+		observation[0] = 1
+		putPackedProofField(&observation, 0, 4, new(big.Int).SetUint64(uint64(latest.BlockTimestamp)))
+		putPackedProofField(&observation, 4, 7, big.NewInt(cumulative))
+		putPackedProofField(&observation, 11, 20, latest.SecondsPerLiquidityCumulativeX128.Big())
+		slots = append(slots, v3ProofSlot{key: evmSlotWord(8 + uint64(oracle.ObservationIndex)), value: observation})
+	}
 	mappingKey := func(index int32, base int64) common.Hash {
 		return crypto.Keccak256Hash(common.FromHex(signedArg(index)), common.BigToHash(big.NewInt(base)).Bytes())
 	}
@@ -197,10 +225,19 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 		net.Mod(net, width).FillBytes(liquidity[:16])
 		tick.LiquidityGross.Big().FillBytes(liquidity[16:])
 		key := mappingKey(tick.Tick, layout.ticks)
-		flagWord := new(big.Int).Add(key.Big(), big.NewInt(3))
-		slots = append(slots, v3ProofSlot{key: key, value: liquidity}, v3ProofSlot{
-			key: common.BigToHash(flagWord), value: initialized, mask: initializedMask,
-		})
+		flag := v3ProofSlot{key: proofSlotOffset(key, 3), value: initialized, mask: initializedMask}
+		if oracle != nil {
+			row := oracle.Ticks[i]
+			cumulative, err := domain.ParseV3OracleCumulative(row.TickCumulativeOutside)
+			if err != nil {
+				return nil, err
+			}
+			putPackedProofField(&flag.value, 0, 7, big.NewInt(cumulative))
+			putPackedProofField(&flag.value, 7, 20, row.SecondsPerLiquidityOutsideX128.Big())
+			putPackedProofField(&flag.value, 27, 4, new(big.Int).SetUint64(uint64(row.SecondsOutside)))
+			flag.mask = common.Hash{}
+		}
+		slots = append(slots, v3ProofSlot{key: key, value: liquidity}, flag)
 		if state.SwapFees != nil {
 			fees := state.SwapFees.Ticks[i]
 			slots = append(slots,

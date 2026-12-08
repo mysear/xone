@@ -598,7 +598,7 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 		} else if profile.Family == "aero" || profile.Family == "curve" || profile.Family == "balancer" {
 			pool, e = stateReader.readStable(ctx, p, anchor)
 		} else if profile.Family == "v3" {
-			pool, e = stateReader.readV3Context(ctx, p, anchor, v3ReadContext{height: ref.Number})
+			pool, e = stateReader.readV3Context(ctx, p, anchor, v3ReadContext{height: ref.Number, bankUnixTimestamp: ref.TimestampMS / 1000})
 			needsProof := (a.Chain.UniswapV3StateProof && p.Protocol == "uniswap-v3") ||
 				((a.Chain.PancakeV3StateProof || a.Chain.PancakeBscLmStateProof) && p.Protocol == "pancake-v3")
 			if e == nil && needsProof {

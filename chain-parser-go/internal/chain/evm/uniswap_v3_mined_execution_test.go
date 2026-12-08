@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -90,7 +91,22 @@ func TestUniswapV3MinedMainnetReverseSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := readV3ParentState(t, &header, fixture.Prestate)
+	poolAddress := common.HexToAddress(pool)
+	previousObservationSlot := common.HexToHash("0x33") // observations[43] at slot 8 + 43.
+	previousObservation := db.GetState(poolAddress, previousObservationSlot)
 	replayMinedEthereumTransaction(t, &header, fixture.RawTransaction, db, nil, body.Block, fixture.Receipts, mined)
+	slot0 := db.GetState(poolAddress, common.Hash{})
+	if head := binary.BigEndian.Uint16(slot0[7:9]); head != 44 {
+		t.Fatalf("observation index = %d, want 44", head)
+	}
+	if got := db.GetState(poolAddress, previousObservationSlot); got != previousObservation {
+		t.Fatalf("observations[43] = %s, want unchanged %s", got, previousObservation)
+	}
+	// The 48-second interval used tick 202202 and the pre-swap liquidity.
+	const expectedObservation = "0x01000000000000000204fbb1227799a73049928278001fb5a04e693b6b0a6cd7"
+	if got := db.GetState(poolAddress, common.HexToHash("0x34")); got != common.HexToHash(expectedObservation) {
+		t.Fatalf("observations[44] = %s, want %s", got, expectedObservation)
+	}
 }
 
 func readV3ParentState(t *testing.T, header *types.Header, prestate map[common.Address]minedEVMAccount) *state.StateDB {

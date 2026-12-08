@@ -297,6 +297,7 @@ type v3ReadContext struct {
 	allowKnownSlipstreamModules bool
 	origin                      string
 	height                      uint64
+	bankUnixTimestamp           uint64
 }
 
 func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor map[string]any, options v3ReadContext) (domain.Pool, error) {
@@ -523,7 +524,15 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		}
 		feeTicks = state.SwapFees.Ticks
 	}
-	state.Ticks, e = readV3Ticks(ctx, initialized, v.TickReadConcurrency, batchSize, p.Protocol == "aerodrome-slipstream", feeTicks, read)
+	var oracleTicks []domain.V3TickOracle
+	if a.Chain.UniswapV3SwapOracle && p.Protocol == "uniswap-v3" {
+		state.Oracle, e = reader.readSwapOracle(ctx, slot, options.bankUnixTimestamp, len(initialized))
+		if e != nil {
+			return domain.Pool{}, e
+		}
+		oracleTicks = state.Oracle.Ticks
+	}
+	state.Ticks, e = readV3Ticks(ctx, initialized, v.TickReadConcurrency, batchSize, p.Protocol == "aerodrome-slipstream", feeTicks, oracleTicks, read)
 	if e != nil {
 		return domain.Pool{}, e
 	}
@@ -642,7 +651,7 @@ func (r v3PoolReader) readTicks(ctx context.Context, indices []int32, words int)
 
 // Each batch uses the same block hash and caller for all of its getters.
 // Install in bitmap order only after every bounded group has completed.
-func readV3Ticks(ctx context.Context, indices []int32, concurrency, batchSize uint32, slipstream bool, feeTicks []domain.V3TickFeeGrowth, read func(context.Context, []int32, int) ([][]byte, error)) ([]domain.V3Tick, error) {
+func readV3Ticks(ctx context.Context, indices []int32, concurrency, batchSize uint32, slipstream bool, feeTicks []domain.V3TickFeeGrowth, oracleTicks []domain.V3TickOracle, read func(context.Context, []int32, int) ([][]byte, error)) ([]domain.V3Tick, error) {
 	words := 8
 	if slipstream {
 		words = 10
@@ -662,7 +671,11 @@ func readV3Ticks(ctx context.Context, indices []int32, concurrency, batchSize ui
 				return err
 			}
 			for i, index := range batch {
-				tick, err := decodeV3Tick(index, values[i], slipstream)
+				var oracle *domain.V3TickOracle
+				if oracleTicks != nil {
+					oracle = &oracleTicks[first+i]
+				}
+				tick, err := decodeV3Tick(index, values[i], slipstream, oracle)
 				if err != nil {
 					return err
 				}
@@ -710,7 +723,7 @@ func checkV3TickLiquidity(b []byte) error {
 	return err
 }
 
-func decodeV3Tick(index int32, b []byte, slipstream bool) (domain.V3Tick, error) {
+func decodeV3Tick(index int32, b []byte, slipstream bool, oracle *domain.V3TickOracle) (domain.V3Tick, error) {
 	offset := 0
 	if slipstream {
 		offset = 64
@@ -727,18 +740,29 @@ func decodeV3Tick(index int32, b []byte, slipstream bool) (domain.V3Tick, error)
 			return domain.V3Tick{}, e
 		}
 	}
-	if _, e = wordInt(b[128+offset:160+offset], 56); e != nil {
+	tickCumulative, e := wordInt(b[128+offset:160+offset], 56)
+	if e != nil {
 		return domain.V3Tick{}, e
 	}
-	if _, e = wordUint(b[160+offset:192+offset], 160); e != nil {
+	secondsPerLiquidity, e := wordUint(b[160+offset:192+offset], 160)
+	if e != nil {
 		return domain.V3Tick{}, e
 	}
-	if _, e = wordUint(b[192+offset:224+offset], 32); e != nil {
+	seconds, e := wordUint(b[192+offset:224+offset], 32)
+	if e != nil {
 		return domain.V3Tick{}, e
 	}
 	flag, e := wordUint(b[224+offset:256+offset], 1)
 	if e != nil || flag.Uint64() != 1 {
 		return domain.V3Tick{}, errors.New("V3_INCOMPLETE_TICKS")
+	}
+	if oracle != nil {
+		*oracle = domain.V3TickOracle{
+			Tick:                           index,
+			TickCumulativeOutside:          tickCumulative.String(),
+			SecondsPerLiquidityOutsideX128: domain.Amount(secondsPerLiquidity.String()),
+			SecondsOutside:                 uint32(seconds.Uint64()),
+		}
 	}
 	return domain.V3Tick{Tick: index, LiquidityGross: domain.Amount(gross.String()), LiquidityNet: net.String()}, nil
 }

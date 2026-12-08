@@ -22,26 +22,36 @@ pub(crate) fn wrap_signed(value: i128, bits: u32) -> i64 {
 pub fn wrapping_tick_cumulative(value: i128) -> i64 {
     wrap_signed(value, 56)
 }
+pub(crate) fn transform_cumulatives(
+    tick_cumulative: i64,
+    seconds_per_liquidity: &Amount,
+    elapsed: u32,
+    tick: i32,
+    liquidity: &Amount,
+) -> (i64, Amount) {
+    let cumulative = wrapping_tick_cumulative(
+        i128::from(tick_cumulative) + i128::from(tick) * i128::from(elapsed),
+    );
+    let growth = (BigUint::from(elapsed) << 128usize) / liquidity.0.clone().max(BigUint::one());
+    (cumulative, Amount(add(&seconds_per_liquidity.0, &growth, 160)))
+}
 pub fn transform(
     observation: &SlipstreamObservation,
     time: u32,
     tick: i32,
     liquidity: &Amount,
 ) -> Result<SlipstreamObservation> {
-    let dt = time.wrapping_sub(observation.block_timestamp);
-    let cumulative = wrap_signed(
-        i128::from(signed56(&observation.tick_cumulative)?) + i128::from(tick) * i128::from(dt),
-        56,
+    let (cumulative, seconds_per_liquidity_cumulative_x128) = transform_cumulatives(
+        signed56(&observation.tick_cumulative)?,
+        &observation.seconds_per_liquidity_cumulative_x128,
+        time.wrapping_sub(observation.block_timestamp),
+        tick,
+        liquidity,
     );
-    let growth = (BigUint::from(dt) << 128usize) / liquidity.0.clone().max(BigUint::one());
     Ok(SlipstreamObservation {
         block_timestamp: time,
         tick_cumulative: cumulative.to_string(),
-        seconds_per_liquidity_cumulative_x128: Amount(add(
-            &observation.seconds_per_liquidity_cumulative_x128.0,
-            &growth,
-            160,
-        )),
+        seconds_per_liquidity_cumulative_x128,
         initialized: true,
     })
 }
