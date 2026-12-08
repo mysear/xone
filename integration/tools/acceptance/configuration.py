@@ -10,6 +10,14 @@ PARSER_FAULT_BINARIES = {
 }
 
 
+def known_rpc_operator(host):
+    # Blast API was acquired and integrated into Alchemy's RPC service.
+    for domain in ('alchemy.com', 'blastapi.io'):
+        if host == domain or host.endswith('.' + domain):
+            return 'alchemy.com'
+    return host
+
+
 def process_binary_key(path):
     return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
 

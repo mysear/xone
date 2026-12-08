@@ -4,7 +4,47 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from launch_parser_windows import PARSER_BANK_SCOPE, solana_scope_inputs, solana_window
+from launch_parser_windows import (
+    PARSER_BANK_SCOPE, PARSER_HANDOFF_SCOPE, planned_matrix, solana_scope_inputs, solana_window, stage1_evidence,
+)
+
+
+def replayed_scope_fixture(mode='retained', *, handoff=False):
+    target = dict(chain_key='solana:mainnet-beta', genesis_hash='fixture-genesis', family='solana',
+                  planned_protocols=['Raydium CPMM'])
+    scope = PARSER_HANDOFF_SCOPE if handoff else PARSER_BANK_SCOPE
+
+    def bank(slot, pool_ids):
+        block = dict(chain_key=target['chain_key'], number_or_slot=slot,
+                     hash=f'bank-{slot}', parent_hash=f'bank-{slot - 1}')
+        pin = dict(chain=target['chain_key'], slot=slot, blockhash=block['hash'], archive_checksum='archive')
+        scope_hash = ','.join(pool_ids)
+        reference = dict(block=block, scope_hash=scope_hash, adapter_set_hash='adapter-set')
+        digest = '1' * 64
+        selected = dict(block=block, scope_hash=scope_hash, adapter_set_hash='adapter-set',
+                        native_transactions=dict(ordered_receipt_details_sha256=digest),
+                        pools=[dict(pool_id=pool_id, protocol='raydium-cpmm') for pool_id in pool_ids])
+        verification = dict(**pin, scope=scope, rpc_witness_mode=mode,
+                            verified=True, evidence_only=True, offline_archive_verified=True,
+                            transaction_metadata_verified=True, parent_account_state_verified=True,
+                            bank_evidence_sha256=digest, ordered_receipt_details_sha256=digest,
+                            scope_hash=scope_hash, exact_scope_set=True, pool_ids=pool_ids, pools=len(pool_ids))
+        audit = dict(checksum=pin['archive_checksum'], bank_evidence_sha256=digest,
+                     bank_evidence=dict(genesis_hash=target['genesis_hash'], selected=selected))
+        return pin, dict(snapshot_ref=reference), dict(verification=verification, owner_replay=audit)
+
+    first_pin, before, first = bank(10, ['pool-a'])
+    last_pin, after, report = bank(11, ['pool-a', 'pool-b'] if handoff else ['pool-a'])
+    capture = dict(**last_pin, predecessor=first_pin, published_banks=[before, after])
+    report.update(capture=capture, consecutive_predecessor=first)
+    if handoff:
+        report['verification'].update(scope_handoff_verified=True, journal_publications_verified=True,
+                                      handoff_anchor_slot=10, handoff_anchor_blockhash='bank-10')
+    return report, capture, target
+
+
+def retained_response_digests():
+    return dict(predecessor=dict(genesis='2' * 64, block='3' * 64), terminal=dict(genesis='4' * 64, block='5' * 64))
 
 
 class SolanaCaptureScopes(unittest.TestCase):
@@ -40,34 +80,71 @@ class SolanaCaptureScopes(unittest.TestCase):
                 solana_scope_inputs([capture], [(capture, scope)], None)
 
     def test_replayed_scope_must_equal_approved_pools(self):
-        target = dict(chain_key='solana:mainnet-beta', genesis_hash='fixture-genesis')
-
-        def bank(slot):
-            block = dict(chain_key=target['chain_key'], number_or_slot=slot,
-                         hash=f'bank-{slot}', parent_hash=f'bank-{slot - 1}')
-            pin = dict(chain=target['chain_key'], slot=slot, blockhash=block['hash'], archive_checksum='archive')
-            reference = dict(block=block, scope_hash='pool-scope', adapter_set_hash='adapter-set')
-            digest = '1' * 64
-            selected = dict(block=block, scope_hash='pool-scope', adapter_set_hash='adapter-set',
-                            native_transactions=dict(ordered_receipt_details_sha256=digest),
-                            pools=[dict(pool_id='pool-a', protocol='raydium-cpmm')])
-            verification = dict(**pin, scope=PARSER_BANK_SCOPE, rpc_witness_mode='retained',
-                                verified=True, evidence_only=True, offline_archive_verified=True,
-                                transaction_metadata_verified=True, parent_account_state_verified=True,
-                                bank_evidence_sha256=digest, ordered_receipt_details_sha256=digest,
-                                scope_hash='pool-scope', exact_scope_set=True, pool_ids=['pool-a'], pools=1)
-            audit = dict(checksum=pin['archive_checksum'], bank_evidence_sha256=digest,
-                         bank_evidence=dict(genesis_hash=target['genesis_hash'], selected=selected))
-            return pin, dict(snapshot_ref=reference), dict(verification=verification, owner_replay=audit)
-
-        first_pin, before, first = bank(10)
-        last_pin, after, report = bank(11)
-        capture = dict(**last_pin, predecessor=first_pin, published_banks=[before, after])
-        report.update(capture=capture, consecutive_predecessor=first)
+        report, capture, target = replayed_scope_fixture()
         result = solana_window(report, capture, target, 'retained', ['pool-a'], None)
         self.assertTrue(result['independent_scope_list_verified'])
         with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_SOLANA_EXPECTED_SCOPE'):
             solana_window(report, capture, target, 'retained', ['pool-other'], None)
+
+    def test_both_bank_audits_and_each_manifest_digest_are_required(self):
+        report, capture, target = replayed_scope_fixture()
+        predecessor = report['consecutive_predecessor']['verification']
+        terminal = report['verification']
+        predecessor['retained_rpc_responses_bound'] = True
+        terminal['retained_rpc_responses_bound'] = True
+        result = solana_window(report, capture, target, 'retained', ['pool-a'], None)
+        self.assertFalse(result['retained_rpc_responses_bound'])
+
+        capture['rpc_witness_response_sha256'] = retained_response_digests()
+        for index, audit in enumerate((predecessor, terminal)):
+            with self.subTest(bank=index):
+                del audit['retained_rpc_responses_bound']
+                result = solana_window(report, capture, target, 'retained', ['pool-a'], None)
+                self.assertFalse(result['retained_rpc_responses_bound'])
+                self.assertFalse(result['banks'][index]['retained_rpc_responses_bound'])
+                self.assertTrue(result['banks'][1 - index]['retained_rpc_responses_bound'])
+                audit['retained_rpc_responses_bound'] = True
+        result = solana_window(report, capture, target, 'retained', ['pool-a'], None)
+        self.assertTrue(result['retained_rpc_responses_bound'])
+        capture['rpc_witness_response_sha256']['terminal']['block'] = 'malformed'
+        result = solana_window(report, capture, target, 'retained', ['pool-a'], None)
+        self.assertFalse(result['retained_rpc_responses_bound'])
+        self.assertFalse(result['banks'][1]['retained_rpc_responses_bound'])
+
+    def test_stage1_applies_retained_pins_without_changing_ordinary_coverage(self):
+        pin = '6' * 64
+        for mode, bound, independent_pin, qualifies in (
+            ('retained', True, pin, True),
+            ('retained', False, pin, False),
+            ('retained', True, None, False),
+            ('retained', True, '7' * 64, False),
+            ('fresh', False, None, True),
+        ):
+            with self.subTest(mode=mode, bound=bound, independent_pin=independent_pin):
+                outcomes = []
+                for handoff in (False, True):
+                    report, capture, target = replayed_scope_fixture(mode, handoff=handoff)
+                    capture['rpc_witness_response_sha256'] = retained_response_digests()
+                    for bank in (report['consecutive_predecessor'], report):
+                        bank['verification']['retained_rpc_responses_bound'] = bound
+                    expected_handoff = dict(before=['pool-a'], after=['pool-a', 'pool-b']) if handoff else None
+                    expected_scope = None if handoff else ['pool-a']
+                    outcome = solana_window(report, capture, target, mode, expected_scope, expected_handoff)
+                    outcome.update(run='handoff' if handoff else 'same-scope', status='PASSED',
+                                   capture_manifest_sha256=pin)
+                    outcome['expected_handoff_sha256' if handoff else 'expected_scope_sha256'] = '8' * 64
+                    if independent_pin is not None:
+                        outcome['independent_capture_manifest_sha256'] = independent_pin
+                    outcomes.append(outcome)
+
+                windows, supplemental = outcomes[:1], outcomes[1:]
+                matrix = planned_matrix({'solana': target}, windows)
+                self.assertEqual(matrix[0]['window_status'], 'REPLAY_VERIFIED')
+                self.assertEqual(windows[0]['retained_rpc_responses_bound'], mode == 'retained' and bound)
+                gate = stage1_evidence(matrix, windows, supplemental, required=True)
+                self.assertEqual(gate['checks']['solana_same_scope_pairs'], qualifies)
+                self.assertEqual(gate['checks']['solana_scope_handoff'], qualifies)
+                self.assertTrue(gate['checks']['all_windows_replayed'])
 
 
 if __name__ == '__main__':

@@ -899,6 +899,18 @@ owner reports. `--offline-witness` rechecks the retained finalized HTTP
 responses, and `--expected-scope-pools` optionally checks an independent list
 of exact pool IDs.
 
+New Parser-only captures pin the raw genesis and block response digests for
+both Banks in `capture.json`. Supply its independently approved SHA-256 when
+using retained responses for the strict launch check. Older captures can still
+be replayed, and a fresh independent finalized RPC can witness their Banks.
+
+For `solana:mainnet-beta`, use an independently operated HTTPS finalized RPC.
+The normal Parser, Parser-only capture and replay compare normalized hosts
+against the primary Yellowstone source, its failovers and any normal chain RPC
+in the Owner configuration. Changing a port or switching between known aliases
+of the same provider cannot satisfy this check. Confirm the operators and
+underlying nodes when approving endpoints with different hostnames.
+
 ```sh
 source-evidence-rust --verify-bank-pair --config /path/to/config-test.yaml --chain solana:mainnet-beta \
   --first /path/to/parent-segment "$parent_checksum" "$parent_slot" "$parent_hash" \

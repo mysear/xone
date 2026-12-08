@@ -8,6 +8,7 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
+from configuration import known_rpc_operator
 from current_v2_evidence import canonical, pairs, provider_id, require, sha
 from lfj_parser_pool_witness import MAX_LFJ_BINS, read_lfj_detail
 from public_evm_window import MAX_POOL_WITNESS_BYTES, MAX_POOL_WITNESS_CALLS
@@ -26,14 +27,6 @@ OP_STACK = {
 V3 = {'uniswap-v3', 'pancake-v3'}
 SLIPSTREAM = {'aerodrome-slipstream', 'aerodrome-slipstream-context'}
 LFJ = 'lfj-lb-v21'
-
-
-def known_rpc_operator(host):
-    # Blast API was acquired and integrated into Alchemy's RPC service.
-    for domain in ('alchemy.com', 'blastapi.io'):
-        if host == domain or host.endswith('.' + domain):
-            return 'alchemy.com'
-    return host
 
 
 def endpoint_ids(case, endpoints, report):

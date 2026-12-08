@@ -646,6 +646,7 @@ pub struct YellowstoneConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_native_receipt_details_witness: bool,
     /// Operator-selected independent finalized JSON-RPC providers, in fallback order.
+    /// On mainnet their hosts and known operators must differ from the online sources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finalized_witness_rpc_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -800,6 +801,56 @@ impl YellowstoneConfig {
         }
         Ok(())
     }
+
+    fn validate_mainnet_finalized_witnesses(&self, rpc_urls: &[String]) -> Result<()> {
+        if self.finalized_witness_rpc_urls.is_empty() {
+            return Ok(());
+        }
+        let operators = std::iter::once(&self.endpoint)
+            .chain(self.failover_sources.iter().map(|source| &source.endpoint))
+            .chain(rpc_urls)
+            .map(|endpoint| mainnet_witness_operator(endpoint, false))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        for endpoint in &self.finalized_witness_rpc_urls {
+            if operators.contains(&mainnet_witness_operator(endpoint, true)?) {
+                return Err(err("YELLOWSTONE_FINALIZED_WITNESS_INDEPENDENCE"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mainnet_witness_operator(endpoint: &str, witness: bool) -> Result<String> {
+    let invalid = || err("YELLOWSTONE_FINALIZED_WITNESS_INDEPENDENCE");
+    let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
+    if witness && url.scheme() != "https" {
+        return Err(invalid());
+    }
+    use std::net::IpAddr;
+    let ip = match url.host().ok_or_else(invalid)? {
+        url::Host::Domain(host) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() || witness && (host == "localhost" || host.ends_with(".localhost")) {
+                return Err(invalid());
+            }
+            // Alchemy acquired Blast API. Keep this alias aligned with the independent RPC verifier.
+            if ["alchemy.com", "blastapi.io"].into_iter().any(|domain| {
+                host == domain
+                    || host
+                        .strip_suffix(domain)
+                        .is_some_and(|stem| stem.ends_with('.'))
+            }) {
+                return Ok("alchemy.com".into());
+            }
+            return Ok(host);
+        }
+        url::Host::Ipv4(addr) => IpAddr::V4(addr),
+        url::Host::Ipv6(addr) => addr.to_ipv4_mapped().map_or(IpAddr::V6(addr), IpAddr::V4),
+    };
+    if witness && (ip.is_loopback() || ip.is_unspecified()) {
+        return Err(invalid());
+    }
+    Ok(ip.to_string())
 }
 
 impl YellowstoneSourceConfig {
@@ -1254,13 +1305,20 @@ impl Config {
                         || stream.require_native_receipt_details_witness
                         || !stream.finalized_witness_rpc_urls.is_empty()
                         || stream.catalog_discovery.is_some()))
-                || !self.chains.iter().any(|c| {
+            {
+                return Err(err("YELLOWSTONE_CHAIN_CONFIG"));
+            }
+            let chain = self
+                .chains
+                .iter()
+                .find(|c| {
                     c.key == *chain
                         && c.owner_service == "chain-parser-rust"
                         && c.confirmation_tag == "finalized"
                 })
-            {
-                return Err(err("YELLOWSTONE_CHAIN_CONFIG"));
+                .ok_or_else(|| err("YELLOWSTONE_CHAIN_CONFIG"))?;
+            if chain.key == "solana:mainnet-beta" {
+                stream.validate_mainnet_finalized_witnesses(&chain.rpc_urls)?;
             }
         }
         if self.service.name != expected

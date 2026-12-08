@@ -14,6 +14,7 @@ import datetime
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ import urllib.parse
 import urllib.error
 import urllib.request
 
+from configuration import known_rpc_operator
 from parser_build_manifest import is_hex, read_build_manifest, unique_object, verify_build_artifact
 from r01_public_catalog_solana_rebuild import ROOT,BASE,LOADER,VerificationError,require,digest,b58encode,b58decode,bind_programdata,token_delta,programdata_pda,inspect_elf
 from r01_public_catalog_solana_rebuild import find_pda as pda
@@ -1589,13 +1591,17 @@ def capture_owner_config(source_file, directory, port=0, *, publication_witness=
     if publication_witness is None:
         require(catalog.get('capture_execution_accounts') is True, 'native-capture-execution-catalog')
     else:
-        require_independent_witness(source['endpoint'], publication_witness)
+        require_parser_witness_independence(catalog['chain_key'], source, publication_witness)
         source['finalized_witness_rpc_urls'] = [publication_witness]
         source['require_native_receipt_details_witness'] = True
     chain = catalog['chain_key']
     require(chain.startswith('solana:') and chain[len('solana:'):]
             and all(char.isascii() and (char.isalnum() or char in '-_') for char in chain[len('solana:'):]),
             'native-capture-chain')
+    for failover in source.get('failover_sources', []):
+        for field in ('manifest_directory', 'token_file'):
+            if failover.get(field):
+                failover[field] = str((source_file.parent / failover[field]).resolve())
     pinned_catalog = directory / 'catalog.json'
     pinned_catalog.write_text(json.dumps(catalog, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     source['catalog_file'] = str(pinned_catalog) if publication_witness is None else pinned_catalog.name
@@ -2175,6 +2181,46 @@ def require_independent_witness(source_endpoint, witness_endpoint):
     require(authority(witness_endpoint) != authority(source_endpoint), 'native-capture-witness-address')
 
 
+def mainnet_endpoint_operator(endpoint, *, witness=False):
+    error = 'native-capture-mainnet-witness-address'
+    require(isinstance(endpoint, str) and endpoint.isascii()
+            and all(32 < ord(char) < 127 and char != '\\' for char in endpoint), error)
+    try:
+        url = urllib.parse.urlsplit(endpoint)
+        port = url.port
+    except ValueError as cause:
+        raise VerificationError(error) from cause
+    host = (url.hostname or '').rstrip('.')
+    require(host and '%' not in host and port != 0 and url.scheme in ('http', 'https'), error)
+    if witness:
+        require(url.scheme == 'https' and url.username is None and url.password is None and '#' not in endpoint,
+                error)
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Reject legacy number spellings that URL clients can reinterpret as IP literals.
+        tail = host.rsplit('.', 1)[-1]
+        require(not tail.isdecimal() and not (tail.startswith('0x')
+                and all(char in '0123456789abcdef' for char in tail[2:])), error)
+        require(not witness or not (host == 'localhost' or host.endswith('.localhost')), error)
+        return known_rpc_operator(host)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    require(not witness or not (address.is_loopback or address.is_unspecified), error)
+    return str(address)
+
+
+def require_parser_witness_independence(chain, source, witness, owner_rpc_urls=()):
+    if chain != 'solana:mainnet-beta':
+        require_independent_witness(source['endpoint'], witness)
+        return
+    witness_operator = mainnet_endpoint_operator(witness, witness=True)
+    owner_endpoints = [source['endpoint'], *(row['endpoint'] for row in source.get('failover_sources', [])),
+                       *owner_rpc_urls]
+    owner_operators = {mainnet_endpoint_operator(endpoint) for endpoint in owner_endpoints}
+    require(witness_operator not in owner_operators, 'native-capture-mainnet-witness-not-independent')
+
+
 def record_captured_bank(directory, bank, chain, source_id, report_file):
     commit = bank.receipt['commit']
     require(commit['chain'] == chain and commit['source_id'] == source_id, 'native-capture-owner-identity')
@@ -2244,6 +2290,17 @@ def parser_capture_build_inputs(config):
     )
 
 
+def parser_capture_witness_digests(result):
+    digests = {}
+    for label, bank in (('predecessor', result['consecutive_predecessor']), ('terminal', result)):
+        records = bank.get('rpc_witness')
+        require(isinstance(records, dict) and set(records) == {'genesis', 'block'}
+                and all(isinstance(row, dict) and is_hex(row.get('raw_response_sha256'))
+                        for row in records.values()), 'native-capture-witness-response-digests')
+        digests[label] = {kind: record['raw_response_sha256'] for kind, record in records.items()}
+    return digests
+
+
 def verify_parser_capture(directory, auditor, witness_endpoint, config, capture, *, offline_witness=False,
                           expected_scope=None, expected_handoff=None):
     require(auditor is not None and auditor.is_file() and os.access(auditor, os.X_OK),
@@ -2269,18 +2326,30 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
             and digest(publication_rpc[0].encode()) == capture['publication_witness_sha256']
             and digest(stream['endpoint'].encode()) == capture['source_fingerprint'],
             'native-capture-publication-witness-config')
-    require_independent_witness(stream['endpoint'], publication_rpc[0])
+    owner_rpc_urls = ()
+    if capture['chain'] == 'solana:mainnet-beta':
+        owner_chains = [row for row in owner['chains'] if row['key'] == capture['chain']]
+        require(len(owner_chains) == 1, 'native-capture-owner-chain-config')
+        owner_rpc_urls = owner_chains[0]['rpc_urls']
+    require_parser_witness_independence(capture['chain'], stream, publication_rpc[0], owner_rpc_urls)
     retained = None
+    retained_rpc_responses_bound = False
     if offline_witness:
         require(witness_endpoint is None, 'native-capture-witness-mode')
+        has_witness_digests = 'rpc_witness_response_sha256' in capture
         retained = read_bounded_json(directory / 'evidence.json', MAX_PARSER_CAPTURE_EVIDENCE_BYTES,
-                                     'native-capture-retained-witness', unique_keys=build is not None)
+                                     'native-capture-retained-witness',
+                                     unique_keys=build is not None or has_witness_digests)
         require(isinstance(retained, dict) and retained.get('capture') == capture
                 and isinstance(retained.get('consecutive_predecessor'), dict),
                 'native-capture-retained-witness-binding')
+        if has_witness_digests:
+            require(parser_capture_witness_digests(retained) == capture['rpc_witness_response_sha256'],
+                    'native-capture-retained-witness-response-digest')
+            retained_rpc_responses_bound = True
     else:
         require(witness_endpoint is not None, 'native-capture-witness-mode')
-        require_independent_witness(stream['endpoint'], witness_endpoint)
+        require_parser_witness_independence(capture['chain'], stream, witness_endpoint, owner_rpc_urls)
     observations = capture['published_banks']
     require(isinstance(observations, list) and len(observations) == 2, 'native-capture-bank-continuity')
     if handoff is not None:
@@ -2354,6 +2423,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         result['publication_witness'] = publication_witness
         result['verification']['offline_archive_verified'] = True
         result['verification']['rpc_witness_mode'] = 'retained' if retained_bank is not None else 'fresh'
+        result['verification']['retained_rpc_responses_bound'] = retained_rpc_responses_bound
         result['verification']['pool_ids'] = pool_ids
         if pool_scope is not None:
             result['verification']['exact_scope_set'] = True
@@ -2472,7 +2542,8 @@ def capture_parser_only_archive(parser, auditor, source_file, witness_endpoint, 
                                    expected_handoff=expected_handoff)
     if owner_build is not None:
         verify_build_artifact(candidate, 'rust-source-evidence', auditor)
-        write_capture_manifest(manifest_path, capture)
+    capture['rpc_witness_response_sha256'] = parser_capture_witness_digests(result)
+    write_capture_manifest(manifest_path, capture)
     write_native_capture_evidence(directory, result)
     return result['verification']
 

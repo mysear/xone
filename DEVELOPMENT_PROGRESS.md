@@ -249,6 +249,18 @@ Agave 原生回调只检查 Observer 是否安装，会话准入在冻结入口�
 
 Base 本轮排查了 90 份相关压缩归档和 160 份旧运行文件。首锚 `48157126` 已有区块头、整块回执与工厂代码，仍缺绑定原状态根的 MessagePasser 账户证明。末态 `48157130` 缺原池及依赖合约的账户和储存证明，旧窗后继区块头与回执包也需补齐。严格主网窗口仍为 12/16，Solana 三组同节点主网及现场发布验收按原退出条件推进。
 
+### 解析阶段集中验收第十九轮（2026-12-08）
+
+Solana 主网正常配置、只解析采集和复验同时核对 finalized RPC 的独立性。见证须使用 HTTPS，其规范主机和已知运营方须与主备 Yellowstone 及普通链 RPC 分开。不同端口、等价 IP 和已知 Alchemy／Blast API 域名不能绕过校验。采集时按源配置目录解析备用 Yellowstone 的清单和令牌路径。现场验收仍需确认实际运营方和节点。 [配置校验](chain-parser-rust/crates/config/src/lib.rs) · [采集与复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
+只解析捕获固定两个 Bank 的原始创世哈希及区块响应摘要。严格汇总对同范围和交接证据均检查这四个摘要，并核对独立提供的 `capture.json` 摘要。旧捕获仍可普通复验，严格复验可用独立 finalized RPC 新取证。负例覆盖同运营方的地址别名、语义相同但字节被替换的响应以及清单缺少外部摘要。 [严格汇总](integration/tools/acceptance/launch_parser_windows.py)
+
+本轮构建 Rust Parser 和离线审计器。最终 Rust 配置 9 项、正常 Yellowstone 与 Router 联验 44 项、Python 55 项通过。Rust 默认并发首跑有 8 项失败，涉及重连、提交时序及归档读取。降为两路并发后这些用例通过。三项 Router 联验在显式提供测试配置后通过。第十八轮的封存段用本轮审计器再次核对 210 条帧和 100 个 Bank，槽 100 的选定报告一致。 [Rust 复验](integration/artifacts/local/parser-round19.V97g9e19/rust-test-reviewed.log) · [Python 复验](integration/artifacts/local/parser-round19.V97g9e19/python-final.log) · [封存复验](integration/artifacts/local/parser-round19.V97g9e19/sealed-recheck-summary.json)
+
+Base 与 Tenderly 分别提供固定后继块 `48157127–48157130` 的块体和整块回执。两源独立重算区块头哈希、交易及回执 trie，核对父哈希、顺序、Bloom、Gas 及末块原 Slipstream 池的 Swap。四块分别有 156、141、122、156 笔回执。原始 16 份响应和离线复算入口已入库，从入库包解封复验通过。原窗继续缺 MessagePasser 与原池依赖的历史 MPT，以及同窗口正常 Parser 的重启复验。新试探的两家归档端点也未返回首锚账户证明。 [Base 后继块证据](integration/test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
+
+严格主网窗口仍为 12/16。Solana 全量三协议可使用覆盖批准池范围的一份主网同节点连续双 Bank 捕获，另需一份扩容交接捕获。本机查到的原生封存均来自本地账本。现场发布来源、独立物理故障域和主网 SLO 仍按阶段退出条件验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

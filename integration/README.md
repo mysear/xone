@@ -259,6 +259,8 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 `--require-stage1-evidence` 同时检查 8 条链、16 个组合的窗口回放、同一 EVM 用例的状态及重启、Solana 精确池范围和交接、BSC 持久回执验签及本次受控故障演练。BSC 使用 `--bsc-parlia-capture DIR ROOT COMMIT --source-evidence-bin BIN`，信任根与提交摘要从目录之外提供。汇总始终记录缺项。主网 SLO、物理故障域和同一发布构建的来源仍有各自的验收。
 
+用留存 Solana RPC 响应通过严格检查时，为每个同范围或交接捕获提供 `--capture-sha256 DIR SHA256`，从独立渠道取得摘要。采集清单须包含前后两个 Bank 的原始 RPC 响应摘要。旧清单可从独立 finalized RPC 重新取证，使用 `--witness-endpoint` 执行实时核对。
+
 使用 `--case slipstream-active-history-follow --active-evidence-directory DIR` 可复用活跃 WETH/USDC 窗口的留存响应，检查固定旧创池、近期动态准入、重启及三个指定 Swap。`DIR` 包含 `recorded-rpc.json.gz`、两份 `active-witness-*.json`、两份 `oracle-witness-*.json.gz` 和可选的 `ticks-witness-*.json.gz`。脚本核对固定哈希、Multicall 代码、执行高度、原始调用和返回值，并把见证绑定到新封存。离线运行使用同一用例、验收二进制和来源参数，加 `--replay-directory` 及新的输出目录。早期封存若缺工厂代码的固定哈希负控，需要由原历史来源补录。正式汇总的原固定用例继续检查其自身区块和状态证明。
 
 Go 的历史 OP 与 Beacon 回归夹具可用 `python3.11 -B integration/tools/acceptance/restore_parser_source_fixtures.py` 从固定 Git 提交还原到 Go 测试目录和 integration 源目录。integration 下的 `unit`、`check` 和 `contract-test` 会先执行此步骤。还原使用本地 Git 对象，需要检出历史包含固定提交。发现两份内容不同或同名文件已被修改时停止。旧数据需满足当前原生验证器要求的全部承诺和字段。

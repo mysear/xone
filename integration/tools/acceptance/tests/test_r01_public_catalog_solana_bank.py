@@ -16,6 +16,79 @@ from r01_public_catalog_solana_rebuild import VerificationError,b58encode
 RECAPTURE = bank.BASE.relative_to(bank.ROOT) / 'solana-rebuild/recapture-2026-11-28'
 
 
+class MainnetWitnessIndependenceTests(unittest.TestCase):
+    chain = 'solana:mainnet-beta'
+    source = dict(endpoint='https://validator.test:10000',
+                  failover_sources=[dict(endpoint='https://stream.blastapi.io:10000')])
+
+    def test_different_ports_and_known_operator_aliases_do_not_create_independence(self):
+        owner_rpc_urls = ['https://ledger.test:8899', 'https://[2001:db8:0::2]:8899']
+        for url in ('https://VALIDATOR.test.:8899/rpc', 'https://stream.blastapi.io:8899',
+                    'https://solana.alchemy.com/v2/key', 'https://ledger.test', 'https://[2001:db8::2]'):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(VerificationError, 'mainnet-witness-not-independent'):
+                    bank.require_parser_witness_independence(self.chain, self.source, url, owner_rpc_urls)
+        bank.require_parser_witness_independence(self.chain, self.source, 'https://independent.test/rpc', owner_rpc_urls)
+
+    def test_mainnet_requires_an_unambiguous_non_loopback_https_witness(self):
+        for url in ('http://independent.test', 'https://localhost.:8899', 'https://[::ffff:127.0.0.1]',
+                    'https://[::]', 'https://127.1', 'https://%76alidator.test', 'https://independent.test:0',
+                    'https://@independent.test', 'https://independent.test#'):
+            with self.subTest(url=url), self.assertRaisesRegex(VerificationError, 'mainnet-witness-address'):
+                bank.require_parser_witness_independence(self.chain, self.source, url)
+        bank.require_parser_witness_independence('solana:localnet', dict(endpoint='http://127.0.0.1:10000'),
+                                                 'http://127.0.0.1:8899')
+
+    def test_capture_rejects_a_failover_operator_before_writing_the_owner_config(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'catalog.json').write_text(json.dumps(dict(version=1, chain_key=self.chain,
+                                                             genesis_hash=bank.GENESIS, pools=[{'id': 'pool'}])))
+            source = root / 'source.json'
+            source.write_text(json.dumps(dict(self.source, catalog_file='catalog.json', manifest_directory='.',
+                                              source_id='primary')))
+            output = root / 'capture'
+            output.mkdir()
+            with self.assertRaisesRegex(VerificationError, 'mainnet-witness-not-independent'):
+                bank.capture_owner_config(source, output, publication_witness='https://solana.alchemy.com/v2/key')
+            self.assertEqual(list(output.iterdir()), [])
+            backup = dict(self.source['failover_sources'][0], source_id='backup',
+                          manifest_directory='backup-manifests', token_file='backup-token')
+            source.write_text(json.dumps(dict(self.source, catalog_file='catalog.json', manifest_directory='.',
+                                              source_id='primary', failover_sources=[backup])))
+            config, _, _, _ = bank.capture_owner_config(source, output, publication_witness='https://independent.test')
+            saved = json.loads(config.read_text())['yellowstone'][self.chain]['failover_sources'][0]
+            for field in ('manifest_directory', 'token_file'):
+                self.assertEqual(saved[field], str((root / backup[field]).resolve()))
+
+    def test_offline_and_fresh_replay_recheck_witness_independence_before_auditing_banks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            auditor = root / 'auditor'
+            auditor.touch(mode=0o700)
+            config = root / 'config-test.yaml'
+            owner_rpc = 'https://ledger.test:8899'
+            owner_witness = 'https://ledger.test/rpc'
+            capture = dict(mode='parser-only', chain=self.chain, witness_transaction_metadata=True,
+                           source_fingerprint=bank.digest(self.source['endpoint'].encode()))
+
+            def configure(publication):
+                config.write_text(json.dumps(dict(chains=[dict(key=self.chain, rpc_urls=[owner_rpc])], yellowstone={
+                    self.chain: dict(self.source, finalized_witness_rpc_urls=[publication],
+                                     require_native_receipt_details_witness=True),
+                })))
+                capture['publication_witness_sha256'] = bank.digest(publication.encode())
+
+            with patch.object(bank, 'audit_native_archive_pair') as audit:
+                configure(owner_witness)
+                with self.assertRaisesRegex(VerificationError, 'mainnet-witness-not-independent'):
+                    bank.verify_parser_capture(root, auditor, None, config, capture, offline_witness=True)
+                configure('https://independent.test/rpc')
+                with self.assertRaisesRegex(VerificationError, 'mainnet-witness-not-independent'):
+                    bank.verify_parser_capture(root, auditor, owner_witness, config, capture)
+                audit.assert_not_called()
+
+
 class ParserCaptureBuildTests(unittest.TestCase):
     @staticmethod
     def executable(path):
@@ -59,7 +132,12 @@ class ParserCaptureBuildTests(unittest.TestCase):
                     ))
                     if change_auditor:
                         auditor.write_bytes(b'other executable bytes')
-                    return {'verification': {'passed': True}, 'capture': capture}
+                    return {'verification': {'passed': True}, 'capture': capture,
+                            'consecutive_predecessor': {'rpc_witness': {
+                                'genesis': {'raw_response_sha256': 'c' * 64},
+                                'block': {'raw_response_sha256': 'd' * 64},
+                            }}, 'rpc_witness': {'genesis': {'raw_response_sha256': 'e' * 64},
+                                                'block': {'raw_response_sha256': 'f' * 64}}}
 
                 def capture():
                     return bank.capture_parser_only_archive(
@@ -82,11 +160,57 @@ class ParserCaptureBuildTests(unittest.TestCase):
                 self.assertEqual(live.call_args.args[0], parser)
                 recorded = json.loads((output / 'capture.json').read_bytes())
                 self.assertEqual('owner_build' in recorded, not change_auditor)
+                self.assertEqual('rpc_witness_response_sha256' in recorded, not change_auditor)
                 self.assertEqual(recorded['version'], 3)
                 evidence_file = output / 'evidence.json'
                 self.assertEqual(evidence_file.exists(), not change_auditor)
                 if not change_auditor:
                     self.assertEqual(json.loads(evidence_file.read_bytes())['capture'], recorded)
+                    self.assertEqual(recorded['rpc_witness_response_sha256'], {
+                        'predecessor': {'genesis': 'c' * 64, 'block': 'd' * 64},
+                        'terminal': {'genesis': 'e' * 64, 'block': 'f' * 64},
+                    })
+
+    def test_replay_rejects_reencoded_witness_responses_even_with_valid_body_digests(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source, witness = 'https://source.test', 'https://witness.test'
+            chain = 'solana:localnet'
+            config = root / 'config-test.yaml'
+            config.write_text(json.dumps({'yellowstone': {chain: {
+                'endpoint': source, 'finalized_witness_rpc_urls': [witness],
+                'require_native_receipt_details_witness': True,
+            }}}))
+            capture = dict(mode='parser-only', chain=chain, witness_transaction_metadata=True,
+                           source_fingerprint=bank.digest(source.encode()), published_banks=[],
+                           publication_witness_sha256=bank.digest(witness.encode()))
+
+            def rpc_witness(raw):
+                return dict(raw_response_sha256=bank.digest(raw), raw_response_base64=base64.b64encode(raw).decode(),
+                            endpoint_fingerprint=capture['publication_witness_sha256'], response=json.loads(raw))
+
+            responses = {'genesis': rpc_witness(b'{"result":"genesis"}'), 'block': rpc_witness(b'{"result":{}}')}
+            evidence = dict(capture=capture, consecutive_predecessor={'rpc_witness': copy.deepcopy(responses)},
+                            rpc_witness=copy.deepcopy(responses))
+            capture['rpc_witness_response_sha256'] = bank.parser_capture_witness_digests(evidence)
+            auditor = self.executable(root / 'auditor')
+            path = root / 'evidence.json'
+
+            def replay():
+                path.write_text(json.dumps(evidence))
+                return bank.verify_parser_capture(root, auditor, None, config, capture, offline_witness=True)
+
+            with self.assertRaisesRegex(VerificationError, 'native-capture-bank-continuity'):
+                replay()
+            for selected in (evidence['consecutive_predecessor'], evidence):
+                with self.subTest(terminal=selected is evidence):
+                    records = selected['rpc_witness']
+                    replacement = rpc_witness(b'{ "result": {} }')
+                    self.assertEqual(replacement['response'], records['block']['response'])
+                    records['block'] = replacement
+                    with self.assertRaisesRegex(VerificationError, 'native-capture-retained-witness-response-digest'):
+                        replay()
+                    records['block'] = responses['block']
 
     def test_replay_rejects_changed_build_inputs_or_retained_capture(self):
         with tempfile.TemporaryDirectory() as temporary:

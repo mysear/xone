@@ -97,3 +97,122 @@ fn independent_archive_budget_is_optional_bounded_and_consumed() {
         .validate("chain-parser-rust")
         .is_err());
 }
+
+const MAINNET: &str = "solana:mainnet-beta";
+const WITNESS_INDEPENDENCE: &str = "YELLOWSTONE_FINALIZED_WITNESS_INDEPENDENCE";
+
+fn mainnet_config() -> Config {
+    let mut config = configured();
+    config["chains"][0]["key"] = json!(MAINNET);
+    config["chains"][0]["rpc_urls"] = json!(["https://rpc.owner.example"]);
+    let mut source = stream();
+    source["endpoint"] = json!("https://geyser.owner.example:10000");
+    source["failover_sources"] = json!([{
+        "endpoint": "https://geyser.backup.example:10000",
+        "source_id": "backup-geyser",
+        "allow_loopback_plaintext": false,
+        "manifest_directory": "backup-bank-manifests"
+    }]);
+    config["yellowstone"] = json!({MAINNET:source});
+    serde_json::from_value(config).unwrap()
+}
+
+fn set_mainnet_witnesses(config: &mut Config, endpoints: &[&str]) {
+    config
+        .yellowstone
+        .get_mut(MAINNET)
+        .unwrap()
+        .finalized_witness_rpc_urls = endpoints.iter().map(|endpoint| (*endpoint).into()).collect();
+}
+
+#[test]
+fn mainnet_finalized_witness_rejects_online_hosts_regardless_of_port() {
+    for host in [
+        "https://GEYSER.owner.example.:8899",
+        "https://geyser.backup.example:8899",
+        "https://rpc.owner.example:8899",
+    ] {
+        let mut config = mainnet_config();
+        set_mainnet_witnesses(&mut config, &[host]);
+        assert_eq!(
+            config.validate("chain-parser-rust").unwrap_err().0,
+            WITNESS_INDEPENDENCE,
+            "{host}"
+        );
+    }
+    let mut config = mainnet_config();
+    config.chains[0].rpc_urls = vec!["https://192.0.2.10".into()];
+    set_mainnet_witnesses(&mut config, &["https://[::ffff:c000:20a]:8899"]);
+    assert_eq!(
+        config.validate("chain-parser-rust").unwrap_err().0,
+        WITNESS_INDEPENDENCE
+    );
+}
+
+#[test]
+fn mainnet_finalized_witness_rejects_local_addresses() {
+    for host in [
+        "http://127.0.0.1:8899",
+        "https://localhost.:8899",
+        "https://rpc.localhost:8899",
+        "https://127.1:8899",
+        "https://[::ffff:127.0.0.2]:8899",
+        "https://[::1]:8899",
+        "https://0.0.0.0:8899",
+        "https://[::]:8899",
+    ] {
+        let mut config = mainnet_config();
+        set_mainnet_witnesses(&mut config, &[host]);
+        assert_eq!(
+            config.validate("chain-parser-rust").unwrap_err().0,
+            WITNESS_INDEPENDENCE,
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn mainnet_finalized_witness_checks_known_online_operator_aliases() {
+    let mut config = mainnet_config();
+    set_mainnet_witnesses(
+        &mut config,
+        &["https://solana.alchemy.com", "https://solana-mainnet.blastapi.io"],
+    );
+    config.validate("chain-parser-rust").unwrap();
+    config.chains[0].rpc_urls = vec!["https://solana-mainnet.blastapi.io".into()];
+    assert_eq!(
+        config.validate("chain-parser-rust").unwrap_err().0,
+        WITNESS_INDEPENDENCE
+    );
+    set_mainnet_witnesses(&mut config, &["https://solana.alchemy.com"]);
+    assert_eq!(
+        config.validate("chain-parser-rust").unwrap_err().0,
+        WITNESS_INDEPENDENCE
+    );
+}
+
+#[test]
+fn mainnet_finalized_witness_accepts_independent_hosts_and_remains_optional() {
+    let mut config = mainnet_config();
+    config.chains[0].rpc_urls = vec!["https://solana.alchemy.com".into()];
+    set_mainnet_witnesses(
+        &mut config,
+        &["https://rpc.notalchemy.com/token", "https://rpc.witness.example"],
+    );
+    config.validate("chain-parser-rust").unwrap();
+    set_mainnet_witnesses(&mut config, &[]);
+    config.validate("chain-parser-rust").unwrap();
+}
+
+#[test]
+fn localnet_finalized_witness_can_share_loopback_with_owner_on_another_port() {
+    let mut config = configured();
+    let chain = config["chains"][0]["key"].as_str().unwrap().to_owned();
+    let mut source = stream();
+    source["finalized_witness_rpc_urls"] = json!(["http://127.0.0.1:18899"]);
+    config["yellowstone"] = json!({chain:source});
+    serde_json::from_value::<Config>(config)
+        .unwrap()
+        .validate("chain-parser-rust")
+        .unwrap();
+}

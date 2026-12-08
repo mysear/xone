@@ -415,9 +415,14 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
                  else verification['scope_handoff_verified'] is True
                  and verification['journal_publications_verified'] is True), 'PARSER_WINDOW_SOLANA_REPLAY')
     predecessor = report['consecutive_predecessor']
+    witness_digests = capture.get('rpc_witness_response_sha256')
+    if not isinstance(witness_digests, dict) or set(witness_digests) != {'predecessor', 'terminal'}:
+        witness_digests = {}
     proofs, blocks, pool_sets = [], [], []
-    for label, result, pin, observation in zip(('before', 'after'), (predecessor, report),
-                                               (capture['predecessor'], capture), observations, strict=True):
+    for label, bank, result, pin, observation in zip(
+        ('before', 'after'), ('predecessor', 'terminal'), (predecessor, report),
+        (capture['predecessor'], capture), observations, strict=True,
+    ):
         proof = result['verification']
         audit = result['owner_replay']
         evidence = audit['bank_evidence']
@@ -448,11 +453,18 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
             require(proof['pool_ids'] == expected_scope, 'PARSER_WINDOW_SOLANA_EXPECTED_SCOPE')
         pool_sets.append({(pool['pool_id'], pool['protocol']) for pool in pools})
         blocks.append(block)
-        proofs.append(dict(archive_checksum=proof['archive_checksum'], bank_evidence_sha256=proof['bank_evidence_sha256']))
+        response_digests = witness_digests.get(bank)
+        responses_bound = (witness_mode == 'retained' and proof.get('retained_rpc_responses_bound') is True
+                           and isinstance(response_digests, dict) and set(response_digests) == {'genesis', 'block'}
+                           and all(hex_digest(value) for value in response_digests.values()))
+        proofs.append(dict(archive_checksum=proof['archive_checksum'], bank_evidence_sha256=proof['bank_evidence_sha256'],
+                           retained_rpc_responses_bound=responses_bound))
+    retained_responses_bound = all(bank['retained_rpc_responses_bound'] for bank in proofs)
     if expected_handoff is not None:
         require(pool_sets[0] != pool_sets[1] and pool_sets[0] and pool_sets[1], 'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')
         return dict(evidence_scope=scope, chain_key=chain, before=blocks[0], after=blocks[1], banks=proofs,
                     scope_handoff_verified=True, rpc_witness_mode=witness_mode, exact_scope_set=True,
+                    retained_rpc_responses_bound=retained_responses_bound,
                     before_pool_ids=expected_handoff['before'], after_pool_ids=expected_handoff['after'],
                     handoff_anchor_slot=verification['handoff_anchor_slot'],
                     handoff_anchor_blockhash=verification['handoff_anchor_blockhash'],
@@ -466,6 +478,7 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
         'restart_replayed': False, 'banks': proofs,
         'authority': 'FROZEN_BANK_WAL_WITH_FINALIZED_RPC_RECEIPT_WITNESS',
         'rpc_witness_mode': witness_mode,
+        'retained_rpc_responses_bound': retained_responses_bound,
         'parent_account_state_verified': True,
         'independent_scope_list_verified': expected_scope is not None,
     }
@@ -565,6 +578,15 @@ def planned_matrix(targets, results):
     return rows
 
 
+def strict_solana_rpc_witness(window):
+    mode = window.get('rpc_witness_mode')
+    if mode == 'fresh':
+        return True
+    digest = window.get('independent_capture_manifest_sha256')
+    return (mode == 'retained' and window.get('retained_rpc_responses_bound') is True
+            and hex_digest(digest) and digest == window.get('capture_manifest_sha256'))
+
+
 def stage1_evidence(matrix, outcomes, supplemental, *, required):
     runs = {result['run']: result for result in outcomes if result['status'] == 'PASSED'}
     passed_supplemental = [result for result in supplemental if result['status'] == 'PASSED']
@@ -606,7 +628,8 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
         qualified = [runs[item['run']] for item in row['evidence']
                      if runs[item['run']].get('parent_account_state_verified') is True
                      and runs[item['run']].get('independent_scope_list_verified') is True
-                     and hex_digest(runs[item['run']].get('expected_scope_sha256'))]
+                     and hex_digest(runs[item['run']].get('expected_scope_sha256'))
+                     and strict_solana_rpc_witness(runs[item['run']])]
         solana_pairs.append(dict(planned_protocol=row['planned_protocol'], qualifying_runs=[
             dict(run=window['run'], rpc_witness_mode=window['rpc_witness_mode'],
                  expected_scope_sha256=window['expected_scope_sha256']) for window in qualified]))
@@ -614,7 +637,8 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
                     if row.get('evidence_scope') == BSC_OWNER_SAMPLE and row.get('owner_receipt_verified') is True]
     handoffs = [dict(run=row['run'], rpc_witness_mode=row['rpc_witness_mode']) for row in passed_supplemental
                 if row.get('evidence_scope') == PARSER_HANDOFF_SCOPE and row.get('scope_handoff_verified') is True
-                and row.get('exact_scope_set') is True and hex_digest(row.get('expected_handoff_sha256'))]
+                and row.get('exact_scope_set') is True and hex_digest(row.get('expected_handoff_sha256'))
+                and strict_solana_rpc_witness(row)]
     faults = [dict(run=row['run'], takeover_ms=row['takeover_ms']) for row in passed_supplemental
               if row.get('evidence_scope') == PARSER_FAULT_SCOPE and row.get('execution') == 'LIVE_LOCAL_CONTROLLED']
     checks = {

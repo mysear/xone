@@ -39,6 +39,19 @@ XONE_PUBLIC_V2_EXECUTION_OUTPUT="$execution_output" \
     -p xone-protocol-math --test public_v2_execution -- --include-ignored
 ```
 
+### Base Slipstream 固定后继块
+
+[后继块归档](evidence/base-slipstream-fixed-successors-48157127-48157130.tar.gz)保存 Base 与 Tenderly 在 `48157127–48157130` 的 16 份原始块体和回执响应。两源分别复算区块头哈希、交易及回执 trie，并核对父块、日志 Bloom 和末块原池的 Swap。原固定窗口的 MessagePasser 与池依赖历史状态证明及正常 Parser 重启另行验收。
+
+归档 SHA-256 为 `55434947a2c0bbfafe6fe8cf7cbbd2a8d5812457bf508118f854e4577e4bb101`。按本页开头安装两套 Node 参考依赖，从仓库根目录离线执行。
+
+```sh
+base_evidence_dir=$(mktemp -d)
+tar -xzf integration/test/source/deployment-catalog/evidence/base-slipstream-fixed-successors-48157127-48157130.tar.gz \
+  -C "$base_evidence_dir"
+node "$base_evidence_dir/verify.cjs"
+```
+
 ### 采集新的固定块
 
 在仓库根目录执行以下命令。每链写入独立目录，保留链 ID、创世块、primary 的 finalized 完整块与 witness 的同高度头。两源身份均与 `integration/config/chain-targets.json` 一致才会选用。重建区块头和交易根时，使用 `r01_public_catalog_evm_commitments.cjs` 导出的 `verifyBody(chain, header)`，其中 `header` 是 `anchor.json` 的 `header` 引用所指 RPC 回应的 `response.result`。Avalanche 的目标高度状态证明还需要其后继结算头。
