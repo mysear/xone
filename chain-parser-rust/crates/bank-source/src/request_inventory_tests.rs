@@ -87,7 +87,8 @@ fn unregister_between_enumeration_and_read_keeps_the_other_session() {
         .unwrap();
     let sessions = observer
         .sessions_from_entries(session_entries.into_iter(), 1)
-        .unwrap();
+        .unwrap()
+        .requests;
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, "active");
 

@@ -388,6 +388,10 @@ enum TransactionEvidence {
     ReceiptCore,
     ReceiptDetails,
 }
+struct SessionInventory {
+    requests: Vec<SessionRequest>,
+    entries: usize,
+}
 pub struct Observer {
     config: SourceConfig,
     catalog: Catalog,
@@ -453,8 +457,8 @@ impl Observer {
         // Native freeze is gated by configured_keys(), so crash cleanup must
         // also be reachable before this Observer has ever admitted a scope.
         self.clean_expired_requests(now)?;
-        let requests = self.sessions(now)?;
-        self.scope_from_requests(&requests, now)
+        let inventory = self.sessions(now)?;
+        self.scope_from_requests(&inventory.requests, now)
     }
     fn scope_from_requests(&mut self, requests: &[SessionRequest], now: u64) -> Result<()> {
         // Keep observing the admitted accounts through a transport reconnect
@@ -744,7 +748,7 @@ impl Observer {
         // One bounded maintenance pass + one admission pass replaces the three
         // former directory scans; neither the scan nor per-file byte cap grows.
         self.clean_expired_requests(control_now)?;
-        let requests = self.sessions(control_now)?;
+        let SessionInventory { requests, entries } = self.sessions(control_now)?;
         self.scope_from_requests(&requests, control_now)?;
         let observed_transactions = self.take_transactions(id.bank_id);
         let native_transactions = native_transaction_count.and_then(|(transaction_count, evidence)| {
@@ -861,16 +865,9 @@ impl Observer {
             native_transactions,
             writes: updates.rows.into_values().filter(|r| self.scope.contains(&r.pubkey)).collect(),
         };
-        let mut manifests = vec![];
-        if let Some(parent) = parent.as_ref().filter(|_| complete_transition) {
-            self.gc_manifests()?;
-            for request in &requests {
-                if let Some(manifest) = self.scoped_manifest(request, parent, &frozen)? {
-                    atomic_manifest(&self.config.manifest_directory, &manifest, self.config.max_bytes)?;
-                    manifests.push(manifest);
-                }
-            }
-        }
+        let exported = self.export_manifests(&requests, entries, parent.as_ref(), &frozen);
+        // The frozen state has already passed the native account and transaction
+        // checks. Keep it as the next Bank's parent even if file delivery failed.
         while !self.banks.is_empty()
             && self
                 .banks
@@ -907,38 +904,122 @@ impl Observer {
                 .ok_or_else(|| err("NATIVE_SOURCE_BANK_BUDGET"))?;
             self.banks.remove(&old);
         }
-        // Re-attest retained immutable native banks for a new receiver session.
-        // This is bounded replay from real Bank observations, never a comparison
-        // of write versions across receiver connections.
-        for request in &requests {
-            for bank in self.banks.values() {
-                if request
-                    .from_slot
-                    .is_some_and(|from| bank.identity.slot < from)
-                {
+        exported
+    }
+    fn export_manifests(
+        &self,
+        requests: &[SessionRequest],
+        entries: usize,
+        parent: Option<&Frozen>,
+        frozen: &Frozen,
+    ) -> Result<Vec<BankManifest>> {
+        let current_parent = parent.filter(|_| frozen.complete_transition);
+        let mut remaining = if current_parent.is_some() && self.gc_manifests()? > 0 {
+            self.current_manifest_slots()?
+        } else {
+            self.manifest_slots(entries)?
+        };
+        let mut manifests = vec![];
+        let mut at_capacity = false;
+        let mut transitions = self
+            .banks
+            .values()
+            .filter(|bank| bank.complete_transition)
+            .filter_map(|bank| {
+                let parent = self.banks.get(&bank.identity.parent_bank_id?)?;
+                self.within_skip_budget(parent, bank).then_some((parent, bank))
+            })
+            .collect::<Vec<_>>();
+        if let Some(parent) = current_parent {
+            transitions.push((parent, frozen));
+        }
+        transitions.sort_unstable_by_key(|(_, bank)| (bank.identity.slot, bank.identity.bank_id));
+        for request in requests {
+            // A receiver may need an earlier Bank before it can commit a newer
+            // one. Give its oldest eligible transition the first available slot.
+            for (parent, bank) in &transitions {
+                if request.from_slot.is_some_and(|from| bank.identity.slot < from) {
                     continue;
                 }
-                let Some(parent) = bank
-                    .identity
-                    .parent_bank_id
-                    .and_then(|id| self.banks.get(&id))
-                else {
-                    continue;
-                };
-                let path = self.config.manifest_directory.join(format!(
-                    "{}-{}-{}.json",
-                    request.session_id, bank.identity.slot, bank.identity.bank_id
-                ));
-                if path.exists() {
-                    continue;
-                }
-                if let Some(manifest) = self.scoped_manifest(request, parent, bank)? {
-                    atomic_manifest(&self.config.manifest_directory, &manifest, self.config.max_bytes)?;
-                    manifests.push(manifest);
+                match self.publish_scoped_manifest(
+                    request,
+                    parent,
+                    bank,
+                    &mut remaining,
+                    &mut manifests,
+                ) {
+                    Ok(blocked) => at_capacity |= blocked,
+                    Err(error)
+                        if bank.identity.bank_id != frozen.identity.bank_id
+                            && error.0 == "NATIVE_SOURCE_BYTE_BUDGET" =>
+                    {
+                        eprintln!(
+                            "xone retained bank manifest exceeds byte budget at slot {}",
+                            bank.identity.slot
+                        );
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
+        if at_capacity {
+            return Err(err("NATIVE_SOURCE_DIRECTORY_BUDGET"));
+        }
         Ok(manifests)
+    }
+    // Returns whether a missing, otherwise publishable manifest hit the cap.
+    fn publish_scoped_manifest(
+        &self,
+        request: &SessionRequest,
+        parent: &Frozen,
+        bank: &Frozen,
+        remaining: &mut usize,
+        published: &mut Vec<BankManifest>,
+    ) -> Result<bool> {
+        let root = &self.config.manifest_directory;
+        let path = root.join(manifest_filename(
+            &request.session_id,
+            bank.identity.slot,
+            bank.identity.bank_id,
+        ));
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(err("NATIVE_SOURCE_IO")),
+        }
+        let Some(manifest) = self.scoped_manifest(request, parent, bank)? else {
+            return Ok(false);
+        };
+        if *remaining <= self.config.max_sessions {
+            *remaining = self.current_manifest_slots()?;
+        }
+        if *remaining == 0 {
+            return Ok(true);
+        }
+        atomic_manifest(root, &path, &manifest, self.config.max_bytes)?;
+        *remaining -= 1;
+        published.push(manifest);
+        Ok(false)
+    }
+    fn manifest_slots(&self, entries: usize) -> Result<usize> {
+        // Request registrations and renewals run in the receiver process.
+        // Keep one spare entry per session for their concurrent control writes.
+        Ok(self
+            .directory_budget()?
+            .saturating_sub(entries)
+            .saturating_sub(self.config.max_sessions))
+    }
+    fn current_manifest_slots(&self) -> Result<usize> {
+        let entries = std::fs::read_dir(&self.config.manifest_directory)
+            .map_err(|_| err("NATIVE_SOURCE_IO"))?
+            .take(self.directory_budget()?)
+            .try_fold(0, |count, entry| entry.map(|_| count + 1))
+            .map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        self.manifest_slots(entries)
+    }
+    fn within_skip_budget(&self, parent: &Frozen, bank: &Frozen) -> bool {
+        bank.identity.slot > parent.identity.slot
+            && bank.identity.slot - parent.identity.slot - 1 <= self.config.max_banks as u64
     }
     fn scoped_manifest(&self, request: &SessionRequest, parent: &Frozen, bank: &Frozen) -> Result<Option<BankManifest>> {
         let scope: BTreeSet<_> = request.scope_accounts.iter().collect();
@@ -950,9 +1031,7 @@ impl Observer {
             return Ok(None);
         }
         // A skipped range is accepted only from actual parent/child Bank identities.
-        if bank.identity.slot <= parent.identity.slot
-            || bank.identity.slot - parent.identity.slot - 1 > self.config.max_banks as u64
-        {
+        if !self.within_skip_budget(parent, bank) {
             return Err(err("NATIVE_SOURCE_SKIP_BUDGET"));
         }
         let native_writes = bank.writes.iter().filter(|row| scope.contains(&row.pubkey)).cloned().collect::<Vec<_>>();
@@ -989,43 +1068,62 @@ impl Observer {
             native_transactions: bank.native_transactions.clone(),
         }))
     }
-    fn gc_manifests(&self) -> Result<()> {
+    fn gc_manifests(&self) -> Result<usize> {
         let Some(endpoint) = &self.config.refs_endpoint else {
-            return Ok(());
+            return Ok(0);
         };
-        let refs = live_refs(
+        let refs = match live_refs(
             endpoint,
             self.config.refs_token_file.as_deref(),
             self.config.max_bytes,
-        )?;
-        if refs.chain_key != self.config.chain_key || !refs.gc_permitted {
-            return Err(err("NATIVE_SOURCE_REFS_UNAVAILABLE"));
-        }
+        ) {
+            Ok(refs) if refs.chain_key == self.config.chain_key && refs.gc_permitted => refs,
+            Ok(_) => return Ok(0),
+            Err(error) => {
+                eprintln!("xone native bank manifest reclamation deferred: {error}");
+                return Ok(0);
+            }
+        };
         let retained = self
             .banks
             .values()
             .map(|b| b.identity.blockhash.as_str())
             .collect::<BTreeSet<_>>();
+        let mut reclaimed = 0;
         for entry in std::fs::read_dir(&self.config.manifest_directory)
             .map_err(|_| err("NATIVE_SOURCE_IO"))?
+            .take(self.directory_budget()?)
         {
-            let path = entry.map_err(|_| err("NATIVE_SOURCE_IO"))?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            let entry = entry.map_err(|_| err("NATIVE_SOURCE_IO"))?;
+            let path = entry.path();
+            if !is_manifest_filename(&path)
+                || !entry.file_type().map_err(|_| err("NATIVE_SOURCE_IO"))?.is_file()
+            {
                 continue;
             }
             let manifest: BankManifest = read_bounded(&path, self.config.max_bytes)?;
-            if manifest.bank.slot <= refs.committed_slot
+            if manifest.chain_key == self.config.chain_key
+                && manifest.genesis_hash == self.config.genesis_hash
+                && manifest.source_id == self.config.source_id
+                && path.file_name().is_some_and(|name| name == manifest_filename(
+                    &manifest.session_id, manifest.bank.slot, manifest.bank.bank_id,
+                ).as_str())
+                && manifest.bank.slot <= refs.committed_slot
                 && !retained.contains(manifest.bank.blockhash.as_str())
                 && !refs
                     .protected_blockhashes
                     .contains(&manifest.bank.blockhash)
             {
                 std::fs::remove_file(path).map_err(|_| err("NATIVE_SOURCE_GC_UNKNOWN"))?;
+                reclaimed += 1;
             }
         }
-        std::fs::File::open(&self.config.manifest_directory)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| err("NATIVE_SOURCE_GC_UNKNOWN"))
+        if reclaimed > 0 {
+            std::fs::File::open(&self.config.manifest_directory)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| err("NATIVE_SOURCE_GC_UNKNOWN"))?;
+        }
+        Ok(reclaimed)
     }
     fn directory_budget(&self) -> Result<usize> {
         self.config
@@ -1164,25 +1262,35 @@ impl Observer {
         }
         Ok(())
     }
-    fn sessions(&self, now: u64) -> Result<Vec<SessionRequest>> {
+    fn sessions(&self, now: u64) -> Result<SessionInventory> {
         std::fs::create_dir_all(&self.config.manifest_directory)
             .map_err(|_| err("NATIVE_SOURCE_IO"))?;
-        let entries = std::fs::read_dir(&self.config.manifest_directory)
-            .map_err(|_| err("NATIVE_SOURCE_IO"))?;
-        self.sessions_from_entries(entries, now)
+        let entries = || {
+            std::fs::read_dir(&self.config.manifest_directory).map_err(|_| err("NATIVE_SOURCE_IO"))
+        };
+        match self.sessions_from_entries(entries()?, now) {
+            Err(error) if error.0 == "NATIVE_SOURCE_DIRECTORY_BUDGET" => {
+                if self.gc_manifests()? == 0 {
+                    return Err(error);
+                }
+                self.sessions_from_entries(entries()?, now)
+            }
+            result => result,
+        }
     }
     fn sessions_from_entries(
         &self,
         entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
         now: u64,
-    ) -> Result<Vec<SessionRequest>> {
+    ) -> Result<SessionInventory> {
         let mut requests = vec![];
         let mut scout: Option<SessionRequest> = None;
         let mut examined = 0;
+        let limit = self.directory_budget()?;
         for row in entries {
             let path = row.map_err(|_| err("NATIVE_SOURCE_IO"))?.path();
             examined += 1;
-            if examined > self.directory_budget()? {
+            if examined > limit {
                 return Err(err("NATIVE_SOURCE_DIRECTORY_BUDGET"));
             }
             if path.extension().and_then(|s| s.to_str()) != Some("request") {
@@ -1238,7 +1346,7 @@ impl Observer {
                 requests.push(scout);
             }
         }
-        Ok(requests)
+        Ok(SessionInventory { requests, entries: examined })
     }
 }
 fn same_state(a: &ManifestAccount, b: &FrozenAccount) -> bool {
@@ -1256,15 +1364,28 @@ fn same_state(a: &ManifestAccount, b: &FrozenAccount) -> bool {
         && a.rent_epoch == b.rent_epoch
         && a.data_base64 == b.data_base64
 }
-fn atomic_manifest(root: &std::path::Path, m: &BankManifest, max: usize) -> Result<()> {
+fn manifest_filename(session_id: &str, slot: u64, bank_id: u64) -> String {
+    format!("{session_id}-{slot}-{bank_id}.json")
+}
+fn is_manifest_filename(path: &std::path::Path) -> bool {
+    if path.extension().and_then(|value| value.to_str()) != Some("json") {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(3, '-');
+    parts.next().is_some_and(|id| id.parse::<u64>().is_ok())
+        && parts.next().is_some_and(|slot| slot.parse::<u64>().is_ok())
+        && parts.next().is_some_and(|session| {
+            !session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+fn atomic_manifest(root: &std::path::Path, path: &std::path::Path, m: &BankManifest, max: usize) -> Result<()> {
     let bytes = serde_json::to_vec(m).map_err(|_| err("NATIVE_SOURCE_ENCODING"))?;
     if bytes.len() > max {
         return Err(err("NATIVE_SOURCE_BYTE_BUDGET"));
     }
-    let path = root.join(format!(
-        "{}-{}-{}.json",
-        m.session_id, m.bank.slot, m.bank.bank_id
-    ));
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::File::create(&tmp).map_err(|_| err("NATIVE_SOURCE_IO"))?;
     file.write_all(&bytes)

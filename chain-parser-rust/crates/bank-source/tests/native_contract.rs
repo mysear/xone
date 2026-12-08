@@ -1,7 +1,11 @@
 use serde_json::json;
 use std::{
-    path::PathBuf,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 use xone_bank_source::*;
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -29,6 +33,14 @@ fn request(root: &std::path::Path, session: &str) {
     std::fs::write(root.join(format!("{session}.request")),json!({"version":1,"chain_key":"solana:localnet","genesis_hash":"localnet","source_id":"public","session_id":session,"catalog_identity":"ab".repeat(32),"catalog_revision":1,"scope_accounts":[key(1)],"expires_ms":u64::MAX}).to_string()).unwrap();
 }
 fn observer(root: &std::path::Path) -> Observer {
+    observer_with_refs(root, 8, 4, None)
+}
+fn observer_with_refs(
+    root: &Path,
+    max_banks: usize,
+    max_sessions: usize,
+    refs_endpoint: Option<String>,
+) -> Observer {
     let catalog = root.join("catalog");
     std::fs::write(
         &catalog,
@@ -45,9 +57,9 @@ fn observer(root: &std::path::Path) -> Observer {
         manifest_directory: root.into(),
         max_bytes: 1000000,
         max_updates: 100,
-        max_banks: 8,
-        max_sessions: 4,
-        refs_endpoint: None,
+        max_banks,
+        max_sessions,
+        refs_endpoint,
         refs_token_file: None,
     })
     .unwrap();
@@ -69,13 +81,23 @@ fn write(slot: u64) -> ManifestAccount {
     }
 }
 fn frozen(o: &mut Observer, slot: u64) -> Vec<BankManifest> {
+    try_frozen(o, slot).unwrap()
+}
+fn try_frozen(o: &mut Observer, slot: u64) -> xone_bank_source::Result<Vec<BankManifest>> {
+    try_frozen_from(o, slot, if slot == 10 { None } else { Some(slot - 1) })
+}
+fn try_frozen_from(
+    o: &mut Observer,
+    slot: u64,
+    parent_bank_id: Option<u64>,
+) -> xone_bank_source::Result<Vec<BankManifest>> {
     o.frozen(
         NativeIdentity {
             slot,
             bank_id: slot,
             blockhash: key(slot as u8),
             state_hash: key(90),
-            parent_bank_id: if slot == 10 { None } else { Some(slot - 1) },
+            parent_bank_id,
             timestamp_ms: 1000 + slot,
         },
         |id| {
@@ -89,7 +111,188 @@ fn frozen(o: &mut Observer, slot: u64) -> Vec<BankManifest> {
             })
         },
     )
-    .unwrap()
+}
+
+#[test]
+fn a_gap_over_the_skip_budget_does_not_block_the_next_complete_bank() {
+    let directory = Temp::new();
+    let mut source = observer_with_refs(&directory.0, 4, 1, None);
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    source.observe(write(16)).unwrap();
+    let gap = try_frozen_from(&mut source, 16, Some(10))
+        .err()
+        .expect("an oversized gap cannot be certified");
+    assert_eq!(gap.to_string(), "NATIVE_SOURCE_SKIP_BUDGET");
+
+    source.observe(write(17)).unwrap();
+    let next = frozen(&mut source, 17);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].bank.slot, 17);
+    assert_eq!(next[0].parent.slot, 16);
+    assert_eq!(next[0].parent_accounts[0].write_version, 16);
+    assert!(!directory.0.join("first-16-16.json").exists());
+}
+
+fn refs_server(
+    responses: Vec<(&'static str, serde_json::Value)>,
+    on_request: impl Fn() + Send + 'static,
+) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/source-refs", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for (status, value) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut line = String::new();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            assert_eq!(line, "GET /source-refs HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            on_request();
+            let body = value.to_string();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    (endpoint, server)
+}
+
+#[test]
+fn refs_http_failure_and_wrong_chain_preserve_files_and_bank_continuity() {
+    let directory = Temp::new();
+    let (endpoint, server) = refs_server(vec![
+        ("503 Service Unavailable", json!({})),
+        ("200 OK", json!({"chain_key":"solana:foreign","gc_permitted":true,
+                          "committed_slot":100,"protected_blockhashes":[]})),
+    ], || {});
+    let mut source = observer_with_refs(&directory.0, 4, 1, Some(endpoint));
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    let first = frozen(&mut source, 11);
+    let mut old = first[0].clone();
+    old.bank.slot = 1;
+    old.bank.bank_id = 1;
+    old.bank.blockhash = key(1);
+    let retained = directory.0.join("first-1-1.json");
+    let original = serde_json::to_vec(&old).unwrap();
+    std::fs::write(&retained, &original).unwrap();
+    source.observe(write(12)).unwrap();
+    let next = frozen(&mut source, 12);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].parent.blockhash, first[0].bank.blockhash);
+    assert_eq!(next[0].native_writes[0].write_version, 12);
+    assert_eq!(std::fs::read(retained).unwrap(), original);
+    server.join().unwrap();
+}
+
+#[test]
+fn directory_cap_retains_frozen_bank_and_replays_it_after_refs_recovery() {
+    let directory = Temp::new();
+    let allowed = json!({"chain_key":"solana:localnet","gc_permitted":true,
+                         "committed_slot":11,"protected_blockhashes":[key(4)]});
+    let (endpoint, server) = refs_server(vec![
+        ("503 Service Unavailable", json!({})),
+        ("200 OK", json!({"chain_key":"solana:localnet","gc_permitted":false,
+                          "committed_slot":11,"protected_blockhashes":[]})),
+        ("200 OK", allowed.clone()),
+        ("200 OK", allowed.clone()),
+        ("200 OK", allowed),
+    ], || {});
+    let root = &directory.0;
+    let mut source = observer_with_refs(root, 4, 1, Some(endpoint));
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    let first = frozen(&mut source, 11).remove(0);
+    for slot in [1, 2, 3, 4, 5, 20] {
+        let mut old = first.clone();
+        old.bank.slot = slot;
+        old.bank.bank_id = slot;
+        old.bank.blockhash = key(slot as u8);
+        if slot == 5 {
+            old.source_id = "foreign".into();
+        }
+        std::fs::write(root.join(format!("first-{slot}-{slot}.json")), serde_json::to_vec(&old).unwrap()).unwrap();
+    }
+    std::fs::write(root.join("another-catalog.json"), b"{}").unwrap();
+    std::fs::write(root.join("control-1"), b"").unwrap();
+    std::fs::write(root.join("control-2"), b"").unwrap();
+    let cap = 4 + 8;
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), cap);
+
+    source.observe(write(12)).unwrap();
+    let refused = try_frozen(&mut source, 12)
+        .err()
+        .expect("directory must refuse a new manifest at capacity");
+    assert_eq!(refused.to_string(), "NATIVE_SOURCE_DIRECTORY_BUDGET");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), cap);
+    assert!(!root.join("first-12-12.json").exists());
+    assert!(root.join("first-1-1.json").exists());
+
+    // A pre-existing over-budget directory must also admit scope once enough
+    // previously committed, unprotected files can be safely reclaimed.
+    std::fs::write(root.join("control-3"), b"").unwrap();
+    assert_eq!(source.keys(), vec![key(1)]);
+    assert!(std::fs::read_dir(root).unwrap().count() < cap);
+    source.observe(write(13)).unwrap();
+    let pending = try_frozen(&mut source, 13)
+        .err()
+        .expect("only one manifest fits after accounting for receiver headroom");
+    assert_eq!(pending.to_string(), "NATIVE_SOURCE_DIRECTORY_BUDGET");
+    let replayed: BankManifest = serde_json::from_slice(
+        &std::fs::read(root.join("first-12-12.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replayed.parent.blockhash, first.bank.blockhash);
+    assert_eq!(replayed.native_writes[0].write_version, 12);
+    assert!(!root.join("first-13-13.json").exists());
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), cap - 1);
+
+    std::fs::remove_file(root.join("control-2")).unwrap();
+    std::fs::remove_file(root.join("control-3")).unwrap();
+    source.observe(write(14)).unwrap();
+    let recovered = frozen(&mut source, 14);
+    assert_eq!(recovered.iter().map(|manifest| manifest.bank.slot).collect::<Vec<_>>(), vec![13, 14]);
+    assert_eq!(recovered[0].parent.blockhash, replayed.bank.blockhash);
+    assert_eq!(recovered[1].parent.blockhash, recovered[0].bank.blockhash);
+    for slot in [1, 2, 3] {
+        assert!(!root.join(format!("first-{slot}-{slot}.json")).exists());
+    }
+    for slot in [4, 5, 11, 12, 13, 14, 20] {
+        assert!(root.join(format!("first-{slot}-{slot}.json")).exists());
+    }
+    assert_eq!(std::fs::read(root.join("another-catalog.json")).unwrap(), b"{}");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), cap - 1);
+    server.join().unwrap();
+}
+
+#[test]
+fn receiver_renewal_between_inventory_and_export_keeps_control_headroom() {
+    let directory = Temp::new();
+    let pending_renewal = directory.0.join("first.request.tmp");
+    let (endpoint, server) = refs_server(vec![("503 Service Unavailable", json!({}))], move || {
+        std::fs::write(&pending_renewal, b"receiver is renewing its request").unwrap();
+    });
+    let mut source = observer_with_refs(&directory.0, 4, 1, Some(endpoint));
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    for index in 0..8 {
+        std::fs::write(directory.0.join(format!("control-{index}")), b"").unwrap();
+    }
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 10);
+    let refused = try_frozen(&mut source, 11)
+        .err()
+        .expect("concurrent request renewal must consume the available headroom");
+    assert_eq!(refused.to_string(), "NATIVE_SOURCE_DIRECTORY_BUDGET");
+    assert!(!directory.0.join("first-11-11.json").exists());
+    assert!(directory.0.join("first.request.tmp").is_file());
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 11);
+    server.join().unwrap();
 }
 #[test]
 fn native_transactions_bind_order_fork_and_frozen_count() {

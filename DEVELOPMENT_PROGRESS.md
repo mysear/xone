@@ -213,6 +213,14 @@ Solana Bank 导出器枚举 `.request` 后若其中一个会话正常注销，�
 
 用本轮普通 Go Parser 和已通过的 Rust 夹具及 Router 复验本机 PostgreSQL/Kafka，六项故障检查通过，备主接管实测 9,082 毫秒。现场采样说明明确逐链状态、独立同终局链头、新鲜度预算和故障事件的计时关系。Bank 导出器的远端回收证明不可用时，当前仍会暂停该次导出，后续需验证在目录硬预算内保留已有文件并继续导出的路径。 [本机故障报告](integration/artifacts/local/parser-round14.FbwlXMKM/local-faults.json) · [现场采样入口](integration/README.md#首批链区块解析窗口)
 
+### 解析阶段集中验收第十五轮（2026-12-08）
+
+Solana Bank 导出在保护引用不可用、链身份不匹配或接收端拒绝回收时保留旧文件，当前导出和留存重放共用目录预算。导出保留会话续约余量，在容量接近上限时重新计数，并优先补发接收端缺少的最早父子过渡。目录满时停止新增文件，已验证的 Bank 留在有界缓存，容量恢复后可在留存父子范围内补发。超限目录可在会话准入前进行一次有界回收。实际删除继续要求当前同链授权、已提交槽位、同源文件身份以及无在途、持久引用或本地留存保护。 [导出与回收说明](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
+Bank 导出器 24 项通过。回归使用本机 TCP 模拟引用接口，验证 HTTP 503、异链及拒绝授权时的保留与导出，覆盖并发续约、超限回收和只腾出一个位置时先补前序 Bank。受保护、跨源、未提交和留存的文件仍可用，重放核对了父 Bank 及原始写入版本。跳槽跨度超预算时拒绝该过渡，下一次冻结可从已验证父状态导出合格后继。 [本轮 Bank 回归](integration/artifacts/local/parser-round15.HwAQD7oJ/bank-source-reviewed.log)
+
+使用同一轮编译的 `source-evidence-rust` 复验正常 Yellowstone owner，41 项通过，5 项需独立 Router 或真实 Agave 环境而跳过。正常 gRPC 导入、主备接管和封存离线复验通过。首批严格窗口仍为 12/16，Base Slipstream 固定锚与 Solana 三个组合的主网取证继续按原退出条件推进。引用查询当前使用单次读取超时，整体耗时仍需另行验证。 [正常 owner 回归](integration/artifacts/local/parser-round15.HwAQD7oJ/normal-yellowstone-reviewed.log)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

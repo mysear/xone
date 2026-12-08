@@ -695,9 +695,21 @@ The authenticated source-refs endpoint returns a coherent union of owner DB
 references and ingress staging references. A native exporter configured with its
 loopback refs_endpoint can remove only manifests outside its bank window and
 outside that live reference set and no newer than the receiver's acknowledged
-committed slot. Unavailable/uncertain receiver state does not
-authorize GC. Without that endpoint the exporter retains files and stops at its
-explicit directory budget instead of deleting unknown references.
+committed slot. If the receiver is unavailable, the chain differs, or the
+response declines permission, the exporter retains files and continues current
+export and retained replay within the same directory budget. Both paths charge
+new manifests against `max_sessions * (max_banks + 8)` using the directory
+inventory, including unrelated and temporary entries. The exporter reserves one
+entry per configured session for receiver control writes and refreshes the
+count near capacity. If only one manifest fits, it serves the receiver's
+oldest missing eligible transition first. At capacity, the exporter keeps the
+verified Bank in its bounded memory window and reports
+`NATIVE_SOURCE_DIRECTORY_BUDGET` for pending manifests. A later freeze can
+replay those Banks once capacity is available and both endpoints of the
+transition remain in the window. When an existing directory exceeds the limit,
+scope admission attempts one bounded collection and retries the inventory only
+after eligible files have been reclaimed. With no refs endpoint, capacity can
+be restored by the operator's authorized retention workflow.
 
 ### Offline verification of a sealed segment
 
