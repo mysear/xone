@@ -30,6 +30,22 @@ func V3ToProto(v *V3State) (*pb.V3State, error) {
 		b := net.FillBytes(make([]byte, 16))
 		out.Ticks = append(out.Ticks, &pb.V3Tick{Tick: t.Tick, LiquidityGross: amount(t.LiquidityGross), LiquidityNetI128Be: b})
 	}
+	if fees := v.SwapFees; fees != nil {
+		out.SwapFees = &pb.V3SwapFeeState{
+			FeeGrowthGlobal0X128: amount(fees.FeeGrowthGlobal0X128),
+			FeeGrowthGlobal1X128: amount(fees.FeeGrowthGlobal1X128),
+			ProtocolFees0:        amount(fees.ProtocolFees0),
+			ProtocolFees1:        amount(fees.ProtocolFees1),
+			Ticks:                make([]*pb.V3TickFeeGrowth, 0, len(fees.Ticks)),
+		}
+		for _, row := range fees.Ticks {
+			out.SwapFees.Ticks = append(out.SwapFees.Ticks, &pb.V3TickFeeGrowth{
+				Tick:                  row.Tick,
+				FeeGrowthOutside0X128: amount(row.FeeGrowthOutside0X128),
+				FeeGrowthOutside1X128: amount(row.FeeGrowthOutside1X128),
+			})
+		}
+	}
 	return out, nil
 }
 func V3FromProto(v *pb.V3State) (*V3State, error) {
@@ -86,6 +102,44 @@ func V3FromProto(v *pb.V3State) (*V3State, error) {
 			net.Sub(net, new(big.Int).Lsh(big.NewInt(1), 128))
 		}
 		out.Ticks = append(out.Ticks, V3Tick{Tick: t.Tick, LiquidityGross: gross, LiquidityNet: net.String()})
+	}
+	if fees := v.SwapFees; fees != nil {
+		if len(fees.Ticks) != len(out.Ticks) {
+			return nil, errors.New("V3_SWAP_FEE_TICKS")
+		}
+		out.SwapFees = &V3SwapFeeState{Ticks: make([]V3TickFeeGrowth, 0, len(fees.Ticks))}
+		for _, field := range [...]struct {
+			wire  *pb.Amount
+			value *Amount
+		}{
+			{fees.FeeGrowthGlobal0X128, &out.SwapFees.FeeGrowthGlobal0X128},
+			{fees.FeeGrowthGlobal1X128, &out.SwapFees.FeeGrowthGlobal1X128},
+			{fees.ProtocolFees0, &out.SwapFees.ProtocolFees0},
+			{fees.ProtocolFees1, &out.SwapFees.ProtocolFees1},
+		} {
+			*field.value, e = amount(field.wire)
+			if e != nil {
+				return nil, e
+			}
+		}
+		for _, row := range fees.Ticks {
+			if row == nil {
+				return nil, errors.New("V3_SWAP_FEE_TICKS")
+			}
+			outside0, e := amount(row.FeeGrowthOutside0X128)
+			if e != nil {
+				return nil, e
+			}
+			outside1, e := amount(row.FeeGrowthOutside1X128)
+			if e != nil {
+				return nil, e
+			}
+			out.SwapFees.Ticks = append(out.SwapFees.Ticks, V3TickFeeGrowth{
+				Tick:                  row.Tick,
+				FeeGrowthOutside0X128: outside0,
+				FeeGrowthOutside1X128: outside1,
+			})
+		}
 	}
 	return out, out.Validate()
 }

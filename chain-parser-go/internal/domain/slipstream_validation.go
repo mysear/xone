@@ -216,6 +216,9 @@ func (s *SlipstreamState) ValidateWire() error {
 	if e := s.Core.Validate(); e != nil {
 		return e
 	}
+	if s.Core.SwapFees != nil {
+		return errors.New("V3_SWAP_FEE_SCOPE")
+	}
 	if s.Core.FeeProtocol != 0 || !s.Unlocked || !s.FactoryRegistered || s.ImplementationTemplateSHA256 != SlipstreamImplementationTemplate || s.FactoryTemplateSHA256 != SlipstreamFactoryTemplate || s.VoterCodeSHA256 != SlipstreamVoterSHA256 {
 		return errors.New("SLIPSTREAM_CONTEXT_CODE_OR_LOCK")
 	}

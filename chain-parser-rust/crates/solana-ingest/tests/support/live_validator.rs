@@ -735,7 +735,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             "max_stream_bytes":33554432, "max_stream_slots":128, "max_stream_updates":65536,
             "max_manifest_bytes":4194304, "max_catalog_pools":16,
             "manifest_directory":manifests, "catalog_file":catalog_file,
-            "require_native_receipt_witness":true,
+            "require_native_receipt_details_witness":true,
         }))
         .unwrap(),
     );
@@ -1101,7 +1101,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         let proof = manifests_by_block
             .remove(&(slot, blockhash.into()))
             .expect("replay bank is missing a native manifest");
-        assert_eq!(proof.version, 4);
+        assert_eq!(proof.version, 5);
         assert_eq!(proof.source_id, evidence.source_id);
         assert_eq!(proof.chain_key, chain.key);
         assert_eq!(proof.genesis_hash, chain.genesis_hash);
@@ -1129,6 +1129,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             .as_ref()
             .expect("missing frozen Bank transactions");
         assert_eq!(native.transaction_count, transactions.len() as u64);
+        assert!(native.ordered_receipt_details_sha256.is_some());
         let ordered = transactions.iter().map(|transaction| {
             let mut bytes = [0; 64];
             let count = bs58::decode(transaction["transaction"]["signatures"][0].as_str().unwrap())
@@ -1190,10 +1191,9 @@ async fn run_native_validator(three_protocol_quotes: bool) {
                 bs58::encode(update.txn_signature.unwrap()).into_string(),
                 replay_signature
             );
-            assert!(block["signatures"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(replay_signature)));
+            assert!(transactions.iter().any(|transaction| {
+                transaction["transaction"]["signatures"][0].as_str() == Some(replay_signature.as_str())
+            }));
             let version = proof
                 .final_versions
                 .iter()

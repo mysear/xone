@@ -176,7 +176,7 @@ func TestV3TickBatchPreservesCallerAnchorOrderAndTail(t *testing.T) {
 			for i := range indices {
 				indices[i] = int32(i - 8)
 			}
-			ticks, err := readV3Ticks(context.Background(), indices, 2, 16, false, reader.readTicks)
+			ticks, err := readV3Ticks(context.Background(), indices, 2, 16, false, nil, reader.readTicks)
 			if invalid {
 				if err == nil || err.Error() != "V3_ABI_SIZE" || ticks != nil {
 					t.Fatal(ticks, err)
@@ -195,8 +195,9 @@ func TestV3TickBatchPreservesCallerAnchorOrderAndTail(t *testing.T) {
 	}
 }
 func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
-	for _, mode := range []string{"ok", "code", "missing-tick", "bad-net", "locked", "anchor", "word-budget", "minimum-price", "pancake-ok", "pancake-lm", "pancake-bad-protocol-fee", "uniswap-wide-protocol-fee", "slipstream-ok", "slipstream-module", "slipstream-unstaked-module", "slipstream-clone-unpinned", "factory-code-ok", "factory-code-mismatch"} {
+	for _, mode := range []string{"ok", "code", "missing-tick", "bad-net", "locked", "anchor", "word-budget", "minimum-price", "pancake-ok", "pancake-lm", "pancake-bad-protocol-fee", "uniswap-wide-protocol-fee", "slipstream-ok", "slipstream-module", "slipstream-unstaked-module", "slipstream-clone-unpinned", "factory-code-ok", "factory-code-mismatch", "swap-fees", "swap-fees-wide"} {
 		t.Run(mode, func(t *testing.T) {
+			captureSwapFees := strings.HasPrefix(mode, "swap-fees")
 			fixture := "../../../test/contracts/v3-state.json"
 			if mode == "minimum-price" {
 				fixture = "../../../test/contracts/v3-minimum-state.json"
@@ -298,6 +299,15 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 						out = "0x" + abiInt(int64(pool.V3.TickSpacing))
 					case "0x1a686502":
 						out = "0x" + fmt.Sprintf("%064x", pool.V3.Liquidity.Big())
+					case singletonSelector("feeGrowthGlobal0X128()"):
+						out = "0x" + abiInt(101)
+					case singletonSelector("feeGrowthGlobal1X128()"):
+						out = "0x" + abiInt(102)
+					case singletonSelector("protocolFees()"):
+						out = "0x" + abiInt(21) + abiInt(22)
+						if mode == "swap-fees-wide" {
+							out = "0x" + fmt.Sprintf("%064x", new(big.Int).Lsh(big.NewInt(1), 128)) + abiInt(22)
+						}
 					case "0x3850c7bd":
 						unlocked := int64(1)
 						if mode == "locked" {
@@ -346,6 +356,9 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 									initialized = 0
 								}
 								out = "0x" + fmt.Sprintf("%064x%064x", tick.LiquidityGross.Big(), net) + strings.Repeat("0", 64*5) + abiInt(initialized)
+								if captureSwapFees {
+									out = "0x" + fmt.Sprintf("%064x%064x", tick.LiquidityGross.Big(), net) + abiInt(int64(tick.Tick)+900000) + abiInt(int64(tick.Tick)+1000000) + strings.Repeat("0", 64*3) + abiInt(initialized)
+								}
 								if strings.HasPrefix(mode, "slipstream-") {
 									out = "0x" + fmt.Sprintf("%064x%064x", tick.LiquidityGross.Big(), net) + strings.Repeat("0", 64*7) + abiInt(initialized)
 								}
@@ -366,9 +379,9 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": out})
 			}))
 			defer server.Close()
-			a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: config.Chain{Key: pool.ChainKey, Pools: []config.PoolConfig{cfg}}}
+			a := Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: config.Chain{Key: pool.ChainKey, Pools: []config.PoolConfig{cfg}, UniswapV3SwapFees: captureSwapFees}}
 			_, pools, e := a.ReadState(context.Background(), "latest", true)
-			if mode != "ok" && mode != "minimum-price" && mode != "pancake-ok" && mode != "slipstream-ok" && mode != "factory-code-ok" {
+			if mode != "ok" && mode != "minimum-price" && mode != "pancake-ok" && mode != "slipstream-ok" && mode != "factory-code-ok" && mode != "swap-fees" {
 				if e == nil {
 					t.Fatal("bad V3 state accepted", mode)
 				}
@@ -379,6 +392,18 @@ func TestV3HashPinnedReadChecksCodeBitmapAndEveryTick(t *testing.T) {
 			}
 			if mode == "pancake-ok" && (pools[0].Protocol != "pancake-v3" || pools[0].V3.FeeProtocol != 209718400) {
 				t.Fatal("wrong version/layout")
+			}
+			if fees := pools[0].V3.SwapFees; mode == "swap-fees" {
+				if fees == nil || fees.FeeGrowthGlobal0X128 != "101" || fees.FeeGrowthGlobal1X128 != "102" || fees.ProtocolFees0 != "21" || fees.ProtocolFees1 != "22" || len(fees.Ticks) != len(pool.V3.Ticks) {
+					t.Fatalf("incomplete swap fees %+v", fees)
+				}
+				for i, row := range fees.Ticks {
+					if row.Tick != pools[0].V3.Ticks[i].Tick || row.FeeGrowthOutside0X128 != domain.Amount(fmt.Sprint(int64(row.Tick)+900000)) || row.FeeGrowthOutside1X128 != domain.Amount(fmt.Sprint(int64(row.Tick)+1000000)) {
+						t.Fatalf("wrong tick fee growth %+v", row)
+					}
+				}
+			} else if fees != nil {
+				t.Fatal("swap fees captured without opt-in")
 			}
 			wantWords := 3
 			if mode == "minimum-price" {
@@ -426,7 +451,7 @@ func TestV3TickReadsBoundConcurrencyKeepOrderAndRejectPartialState(t *testing.T)
 			}
 			done := make(chan result, 1)
 			go func() {
-				ticks, err := readV3Ticks(ctx, indices, 4, 0, false, func(ctx context.Context, batch []int32, words int) ([][]byte, error) {
+				ticks, err := readV3Ticks(ctx, indices, 4, 0, false, nil, func(ctx context.Context, batch []int32, words int) ([][]byte, error) {
 					raw, err := call(ctx, "0xf30dba93"+signedArg(batch[0]), words)
 					return [][]byte{raw}, err
 				})

@@ -102,12 +102,15 @@ def main():
     env['CARGO_PROFILE_TEST_DEBUG'] = '0'
     env['XONE_REAL_BANK_OUTPUT'] = str(output/'bank-evidence')
     env['XONE_BANK_SOURCE_CONFIG'] = str(output/'bank-evidence/source-config.json')
+    bank_source = HERE.parents[1]/'src'
+    receipt_source = bank_source/'receipt.rs'
     record = {
         'command':cmd, 'cwd':str(root), 'timeout_seconds':args.timeout,
         'started_unix':time.time(), 'archive_sha256':sha(archive),
         'pin_sha256':sha(HERE.parent/'source-pin.json'),
         'patch_sha256':pin['patch_sha256'], 'harness_sha256':sha(HERE/'bank_export.rs'),
-        'kernel_sha256':sha(HERE.parents[1]/'src/lib.rs'),
+        'kernel_sha256':sha(bank_source/'lib.rs'),
+        'receipt_sha256':sha(receipt_source),
         'input_files':{r['path']:sha(root/r['path']) for r in pin['files']},
         'environment':{k:env[k] for k in ['CARGO_TARGET_DIR','CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_TEST_DEBUG','XONE_REAL_BANK_OUTPUT', 'XONE_BANK_SOURCE_CONFIG', 'RUSTC', 'RUSTDOC']},
         'upstream_inputs_verified':True, 'timed_out':False,
@@ -154,11 +157,16 @@ def main():
     record['removed_or_changed_upstream_lock_inputs'] = sorted(identities(original_lock)-identities(locked), key=str)
     if record['removed_or_changed_upstream_lock_inputs']:
         record['status'] = 'failed'
-    record['kernel_sha256_after'] = sha(HERE.parents[1]/'src/lib.rs')
+    record['kernel_sha256_after'] = sha(bank_source/'lib.rs')
     record['kernel_changed_during_run'] = record['kernel_sha256_after'] != record['kernel_sha256']
-    if record['status'] == 'passed' and record['kernel_changed_during_run']:
+    try:
+        record['receipt_sha256_after'] = sha(receipt_source)
+    except FileNotFoundError:
+        record['receipt_sha256_after'] = None
+    record['receipt_changed_during_run'] = record['receipt_sha256_after'] != record['receipt_sha256']
+    if record['status'] == 'passed' and (record['kernel_changed_during_run'] or record['receipt_changed_during_run']):
         record['status'] = 'inputs_changed'
-        record['error'] = 'kernel changed during validation; rerun to bind one exact source version'
+        record['error'] = 'bank source changed during validation; rerun to bind one exact source version'
     config = Path(env['CARGO_HOME'])/'config.toml' if env.get('CARGO_HOME') else None
     record['cargo_config_sha256'] = sha(config) if config and config.exists() else None
     record['ended_unix'] = time.time()

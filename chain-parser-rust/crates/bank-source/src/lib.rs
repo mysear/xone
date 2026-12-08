@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
+pub mod receipt;
 #[derive(Debug)]
 pub struct SourceError(String);
 impl std::fmt::Display for SourceError {
@@ -76,6 +77,8 @@ pub struct NativeTransactionWitness {
     pub ordered_signatures_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordered_receipts_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_receipt_details_sha256: Option<String>,
 }
 impl NativeTransactionWitness {
     pub fn valid(&self, max_updates: usize) -> bool {
@@ -85,6 +88,9 @@ impl NativeTransactionWitness {
         self.transaction_count <= max_updates as u64
             && digest(&self.ordered_signatures_sha256)
             && self.ordered_receipts_sha256.as_deref().is_none_or(digest)
+            && self.ordered_receipt_details_sha256.as_deref().is_none_or(|value| {
+                self.ordered_receipts_sha256.is_some() && digest(value)
+            })
     }
 }
 
@@ -160,13 +166,42 @@ pub fn ordered_receipt_digest(
     transaction_count: u64,
     rows: impl IntoIterator<Item = ([u8; 64], [u8; 32])>,
 ) -> String {
-    let mut digest = transaction_digest_prefix(
+    ordered_receipts_for(
         b"xone/solana/frozen-bank-receipts-v1\0",
         slot,
         bank_id,
         blockhash,
         transaction_count,
-    );
+        rows,
+    )
+}
+
+pub fn ordered_receipt_details_digest(
+    slot: u64,
+    bank_id: u64,
+    blockhash: &str,
+    transaction_count: u64,
+    rows: impl IntoIterator<Item = ([u8; 64], [u8; 32])>,
+) -> String {
+    ordered_receipts_for(
+        b"xone/solana/frozen-bank-receipt-details-v1\0",
+        slot,
+        bank_id,
+        blockhash,
+        transaction_count,
+        rows,
+    )
+}
+
+fn ordered_receipts_for(
+    domain: &[u8],
+    slot: u64,
+    bank_id: u64,
+    blockhash: &str,
+    transaction_count: u64,
+    rows: impl IntoIterator<Item = ([u8; 64], [u8; 32])>,
+) -> String {
+    let mut digest = transaction_digest_prefix(domain, slot, bank_id, blockhash, transaction_count);
     for (signature, receipt) in rows {
         digest.update(signature);
         digest.update(receipt);
@@ -176,6 +211,7 @@ pub fn ordered_receipt_digest(
 
 fn native_manifest_version(transactions: Option<&NativeTransactionWitness>) -> u32 {
     match transactions {
+        Some(witness) if witness.ordered_receipt_details_sha256.is_some() => 5,
         Some(witness) if witness.ordered_receipts_sha256.is_some() => 4,
         Some(_) => 3,
         None => 2,
@@ -326,8 +362,16 @@ struct CommittedTransactions {
 struct CommittedRow {
     signature: [u8; 64],
     receipt: Option<[u8; 32]>,
+    details: Option<[u8; 32]>,
 }
-const NATIVE_TRANSACTION_ROW_BYTES: usize = 160;
+const NATIVE_TRANSACTION_ROW_BYTES: usize = 192;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TransactionEvidence {
+    Signatures,
+    ReceiptCore,
+    ReceiptDetails,
+}
 pub struct Observer {
     config: SourceConfig,
     catalog: Catalog,
@@ -509,7 +553,7 @@ impl Observer {
         self.observe_transaction_rows(
             slot,
             bank_id,
-            transactions.into_iter().map(|(index, signature)| (index, signature, None)),
+            transactions.into_iter().map(|(index, signature)| (index, signature, None, None)),
         )
     }
 
@@ -522,7 +566,22 @@ impl Observer {
         self.observe_transaction_rows(
             slot,
             bank_id,
-            receipts.into_iter().map(|(index, signature, digest)| (index, signature, Some(digest))),
+            receipts.into_iter().map(|(index, signature, digest)| (index, signature, Some(digest), None)),
+        )
+    }
+
+    pub fn observe_transaction_receipt_details<'a>(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        receipts: impl IntoIterator<Item = (usize, &'a [u8], [u8; 32], [u8; 32])>,
+    ) -> Result<()> {
+        self.observe_transaction_rows(
+            slot,
+            bank_id,
+            receipts.into_iter().map(|(index, signature, core, details)| {
+                (index, signature, Some(core), Some(details))
+            }),
         )
     }
 
@@ -530,7 +589,7 @@ impl Observer {
         &mut self,
         slot: u64,
         bank_id: u64,
-        transactions: impl IntoIterator<Item = (usize, &'a [u8], Option<[u8; 32]>)>,
+        transactions: impl IntoIterator<Item = (usize, &'a [u8], Option<[u8; 32]>, Option<[u8; 32]>)>,
     ) -> Result<()> {
         if self.scope.is_empty() || self.banks.contains_key(&bank_id) {
             return Ok(());
@@ -543,7 +602,7 @@ impl Observer {
             .values()
             .map(|writes| writes.bytes)
             .sum::<usize>();
-        for (index, signature, receipt) in transactions {
+        for (index, signature, receipt, details) in transactions {
             let Ok(signature) = <[u8; 64]>::try_from(signature) else {
                 return self.poison("NATIVE_SOURCE_TRANSACTION_SIGNATURE");
             };
@@ -561,7 +620,7 @@ impl Observer {
             if bank.slot != slot {
                 return self.poison("NATIVE_SOURCE_TRANSACTION_BANK");
             }
-            let row = CommittedRow { signature, receipt };
+            let row = CommittedRow { signature, receipt, details };
             if let Some(previous) = bank.rows.get(&index) {
                 if *previous != row {
                     return self.poison("NATIVE_SOURCE_TRANSACTION_CONFLICT");
@@ -609,7 +668,7 @@ impl Observer {
         count: u64,
         read: impl Fn(&str) -> Result<FrozenAccount>,
     ) -> Result<Vec<BankManifest>> {
-        self.freeze(id, Some((count, false)), read)
+        self.freeze(id, Some((count, TransactionEvidence::Signatures)), read)
     }
 
     pub fn frozen_with_receipts(
@@ -618,13 +677,22 @@ impl Observer {
         count: u64,
         read: impl Fn(&str) -> Result<FrozenAccount>,
     ) -> Result<Vec<BankManifest>> {
-        self.freeze(id, Some((count, true)), read)
+        self.freeze(id, Some((count, TransactionEvidence::ReceiptCore)), read)
+    }
+
+    pub fn frozen_with_receipt_details(
+        &mut self,
+        id: NativeIdentity,
+        count: u64,
+        read: impl Fn(&str) -> Result<FrozenAccount>,
+    ) -> Result<Vec<BankManifest>> {
+        self.freeze(id, Some((count, TransactionEvidence::ReceiptDetails)), read)
     }
 
     fn freeze(
         &mut self,
         id: NativeIdentity,
-        native_transaction_count: Option<(u64, bool)>,
+        native_transaction_count: Option<(u64, TransactionEvidence)>,
         read: impl Fn(&str) -> Result<FrozenAccount>,
     ) -> Result<Vec<BankManifest>> {
         if let Some(reason) = self.failed.as_deref() {
@@ -663,15 +731,18 @@ impl Observer {
         let requests = self.sessions(control_now)?;
         self.scope_from_requests(&requests, control_now)?;
         let observed_transactions = self.take_transactions(id.bank_id);
-        let native_transactions = native_transaction_count.and_then(|(transaction_count, receipts_required)| {
+        let native_transactions = native_transaction_count.and_then(|(transaction_count, evidence)| {
             let rows = match observed_transactions {
                 Some(observed) if observed.slot == id.slot => observed.rows,
                 None if transaction_count == 0 => BTreeMap::new(),
                 _ => return None,
             };
+            let receipts_required = evidence >= TransactionEvidence::ReceiptCore;
+            let details_required = evidence == TransactionEvidence::ReceiptDetails;
             if rows.len() as u64 != transaction_count
                 || !rows.keys().copied().eq(0..rows.len())
                 || (receipts_required && rows.values().any(|row| row.receipt.is_none()))
+                || (details_required && rows.values().any(|row| row.details.is_none()))
             {
                 return None;
             }
@@ -691,6 +762,15 @@ impl Observer {
                         &id.blockhash,
                         transaction_count,
                         rows.values().filter_map(|row| Some((row.signature, row.receipt?))),
+                    )
+                }),
+                ordered_receipt_details_sha256: details_required.then(|| {
+                    ordered_receipt_details_digest(
+                        id.slot,
+                        id.bank_id,
+                        &id.blockhash,
+                        transaction_count,
+                        rows.values().filter_map(|row| Some((row.signature, row.details?))),
                     )
                 }),
             })
@@ -1297,6 +1377,19 @@ pub fn observe_committed_receipts<'a>(
     }
 }
 
+/// Record the full receipt projection before the status batch is published.
+pub fn observe_committed_receipt_details<'a>(
+    slot: u64,
+    bank_id: u64,
+    receipts: impl IntoIterator<Item = (usize, &'a [u8], [u8; 32], [u8; 32])>,
+) {
+    if let Ok(mut g) = global().lock() {
+        if let Some(observer) = g.as_mut() {
+            let _ = observer.observe_transaction_receipt_details(slot, bank_id, receipts);
+        }
+    }
+}
+
 pub fn frozen_bank(
     identity: NativeIdentity,
     executed_transaction_count: u64,
@@ -1307,6 +1400,20 @@ pub fn frozen_bank(
             if let Err(error) =
                 observer.frozen_with_receipts(identity, executed_transaction_count, read)
             {
+                eprintln!("xone native bank scope export refused: {error}");
+            }
+        }
+    }
+}
+
+pub fn frozen_bank_with_receipt_details(
+    identity: NativeIdentity,
+    executed_transaction_count: u64,
+    read: impl Fn(&str) -> Result<FrozenAccount>,
+) {
+    if let Ok(mut g) = global().lock() {
+        if let Some(observer) = g.as_mut() {
+            if let Err(error) = observer.frozen_with_receipt_details(identity, executed_transaction_count, read) {
                 eprintln!("xone native bank scope export refused: {error}");
             }
         }

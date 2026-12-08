@@ -325,6 +325,9 @@ impl SlipstreamState {
     }
     pub fn validate_wire(&self) -> Result<()> {
         self.core.validate()?;
+        if self.core.swap_fees.is_some() {
+            return Err(err("V3_SWAP_FEE_SCOPE"));
+        }
         if self.core.fee_protocol != 0
             || !self.unlocked
             || !self.factory_registered

@@ -159,28 +159,43 @@ fn out_of_order_versions_counts_and_explicit_barrier_commit() {
 #[test]
 fn native_transaction_witness_rejects_count_order_and_receipt_conflicts() {
     use xone_bank_source::{
-        ordered_receipt_digest, ordered_transaction_digest, receipt_core_digest,
+        ordered_receipt_details_digest, ordered_receipt_digest, ordered_transaction_digest,
+        receipt::ReceiptDetails, receipt_core_digest,
         NativeTransactionWitness,
     };
 
     let mut first = tx(11);
     first.fee_lamports = 2;
     first.compute_units_consumed = Some(8);
-    first.meta = vec![0x10, 2, 0x18, 9, 0x20, 7, 0x80, 0x01, 8];
+    first.transaction = [vec![0x12, 34, 0x12, 32], vec![1; 32]].concat();
+    first.meta = vec![0x10, 2, 0x18, 9, 0x20, 7, 0x78, 1, 0x80, 0x01, 8];
     let mut second = first.clone();
     second.index = 1;
     second.signature = [42; 64];
     let ordered = [first.signature, second.signature];
     let receipt = receipt_core_digest(2, 8, None, None, &[9], &[7]);
     let wrong_receipt = receipt_core_digest(2, 8, None, None, &[10], &[7]);
-    for (count, signatures, receipt_rows, expected) in [
-        (2, ordered, None, None),
-        (2, ordered, Some([receipt, receipt]), None),
-        (2, ordered, Some([receipt, wrong_receipt]), Some("STREAM_NATIVE_RECEIPT_DIGEST")),
-        (1, ordered, None, Some("STREAM_NATIVE_TRANSACTION_COUNT")),
+    let mut details = ReceiptDetails {
+        inner: Some(&[]),
+        logs: Some(&[]),
+        token_balances: [&[], &[]],
+        loaded_addresses: [&[], &[]],
+        return_data: None,
+    };
+    let details_hash = details.digest();
+    details.logs = None;
+    let missing_logs = details.digest();
+    for (count, signatures, receipt_rows, detail_rows, expected) in [
+        (2, ordered, None, None, None),
+        (2, ordered, Some([receipt, receipt]), None, None),
+        (2, ordered, Some([receipt, receipt]), Some([details_hash, details_hash]), None),
+        (2, ordered, Some([receipt, receipt]), Some([details_hash, missing_logs]), Some("STREAM_NATIVE_RECEIPT_DETAILS_DIGEST")),
+        (2, ordered, Some([receipt, wrong_receipt]), None, Some("STREAM_NATIVE_RECEIPT_DIGEST")),
+        (1, ordered, None, None, Some("STREAM_NATIVE_TRANSACTION_COUNT")),
         (
             2,
             [ordered[1], ordered[0]],
+            None,
             None,
             Some("STREAM_NATIVE_TRANSACTION_DIGEST"),
         ),
@@ -206,6 +221,10 @@ fn native_transaction_witness_rejects_count_order_and_receipt_conflicts() {
                 signatures,
             ),
             ordered_receipts_sha256: receipt_rows.map(|rows| ordered_receipt_digest(
+                metadata.bank.slot, metadata.bank.bank_id, &metadata.blockhash,
+                count, signatures.into_iter().zip(rows),
+            )),
+            ordered_receipt_details_sha256: detail_rows.map(|rows| ordered_receipt_details_digest(
                 metadata.bank.slot, metadata.bank.bank_id, &metadata.blockhash,
                 count, signatures.into_iter().zip(rows),
             )),

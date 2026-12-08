@@ -8055,6 +8055,12 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Solana 冻结 Bank 清单 v5 在 v4 核心回执外，绑定有序 CPI 及栈高、日志、SPL 代币余额、两组加载地址和返回数据。CPI 与日志的缺省态和空列表分别承诺。实时提交和封存重放校验两个回执摘要，`require_native_receipt_details_witness` 可要求实时来源采用 v5。独立 finalized RPC 入口复算完整收据。Agave 固定源码哈希、补丁应用和 Python 语法检查通过，原生非空 Bank 差分待统一验收。 [原生采集](chain-parser-rust/crates/bank-source/agave-4.3.0/native-observer.patch) · [封存核对](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
+
+- 标准 Uniswap V3 可用 `uniswap_v3_swap_fees` 在同块采集全局 LP 费用增长、协议费用和已覆盖初始化 tick 的外部费用增长。开启原生状态证明时，一并校验对应存储槽。ExactIn、ExactOut 按原合约顺序逐步取整、记账并跨越 tick，后续同池报价复用更新后的账本。旧快照可继续读取，报价策略更新至 `/183`。Oracle 状态和实际执行存储差分仍待补齐及统一验收。 [同块读取](chain-parser-go/internal/chain/evm/v3.go) · [逐步费用复算](dex-router/crates/protocol-math/src/v3.rs)
+
+- 本轮恢复了本机编译。共享 Go 和 Rust Protobuf 重新生成后逐字节复核通过。Go `internal/domain`、`internal/chain/evm` 的测试二进制编译通过。Rust Parser 的 Bank Source、Solana Ingest、领域模块，以及 Router 的领域、协议数学、路由、优化、执行准备、模拟和报价 API 全目标编译检查通过。功能和集成测试留待统一执行。
+
 - Solana 冻结 Bank 清单 v4 在有序主签名外，绑定每笔交易的执行错误、手续费、计算单位、可选成本单位及前后 lamport 余额。Agave 在把状态批次交给 Yellowstone 之前取值。实时提交与归档重放共用校验，`require_native_receipt_witness` 可要求实时来源采用 v4。独立 finalized RPC 验收为含 v4 摘要的归档自动取得完整交易并重算两个摘要。原始 Agave 输入哈希、补丁应用、Python 语法和静态检查通过。Rust 与 Go 最终编译检查受宿主工具加载阻塞。日志、CPI 和 SPL 余额的原生承诺及功能验收仍待完成。 [Agave 采集](chain-parser-rust/crates/bank-source/agave-4.3.0/native-observer.patch) · [实时和离线校验](chain-parser-rust/crates/solana-ingest/src/stream.rs)
 
 - Raydium CPMM Creator 的独立 SBF 执行按报价和固定 Bank 核对 Observation 前态，再逐字节核对实际执行后账户摘要。多腿复用同一池时，以 Router 按执行顺序复算的最后一次状态为准。独立原厂辅助程序保留完整 64 位 Clock 时间。待统一执行功能回归和原程序差分。 [执行准备](dex-router/crates/execution-preparation/src/raydium_route.rs) · [SBF 对账](dex-router/crates/simulation/workers/solana_sbf.py)

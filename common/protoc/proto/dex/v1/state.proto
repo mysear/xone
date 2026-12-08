@@ -22,10 +22,18 @@ message V2SwapState {
 message V2State { string factory = 1; bytes code_sha256 = 2; V2SwapState swap = 20; reserved 3 to 19; }
 message V3BitmapWord { sint32 word_pos = 1; Amount bitmap = 2; reserved 3 to 19; }
 message V3Tick { sint32 tick = 1; Amount liquidity_gross = 2; bytes liquidity_net_i128_be = 3; reserved 4 to 19; }
+message V3TickFeeGrowth {
+ sint32 tick = 1; Amount fee_growth_outside0_x128 = 2; Amount fee_growth_outside1_x128 = 3;
+}
+message V3SwapFeeState {
+ Amount fee_growth_global0_x128 = 1; Amount fee_growth_global1_x128 = 2;
+ Amount protocol_fees0 = 3; Amount protocol_fees1 = 4;
+ repeated V3TickFeeGrowth ticks = 5;
+}
 message V3State {
  Amount sqrt_price_x96 = 1; sint32 tick = 2; Amount liquidity = 3; sint32 tick_spacing = 4;
  string factory = 5; bytes code_sha256 = 6; uint32 max_steps = 7;
- repeated V3BitmapWord tick_words = 8; repeated V3Tick ticks = 9; uint32 fee_protocol = 20; bytes factory_code_sha256 = 21; string implementation = 22; bytes implementation_code_sha256 = 23; reserved 10 to 19;
+ repeated V3BitmapWord tick_words = 8; repeated V3Tick ticks = 9; uint32 fee_protocol = 20; bytes factory_code_sha256 = 21; string implementation = 22; bytes implementation_code_sha256 = 23; V3SwapFeeState swap_fees = 24; reserved 10 to 19;
 }
 message StableState {
  bytes code_sha256 = 1; string implementation = 2; bytes implementation_code_sha256 = 3;

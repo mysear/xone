@@ -20,6 +20,18 @@ type V3Tick struct {
 	LiquidityGross Amount `json:"liquidity_gross"`
 	LiquidityNet   string `json:"liquidity_net"`
 }
+type V3TickFeeGrowth struct {
+	Tick                  int32  `json:"tick"`
+	FeeGrowthOutside0X128 Amount `json:"fee_growth_outside0_x128"`
+	FeeGrowthOutside1X128 Amount `json:"fee_growth_outside1_x128"`
+}
+type V3SwapFeeState struct {
+	FeeGrowthGlobal0X128 Amount            `json:"fee_growth_global0_x128"`
+	FeeGrowthGlobal1X128 Amount            `json:"fee_growth_global1_x128"`
+	ProtocolFees0        Amount            `json:"protocol_fees0"`
+	ProtocolFees1        Amount            `json:"protocol_fees1"`
+	Ticks                []V3TickFeeGrowth `json:"ticks"`
+}
 type V3State struct {
 	Implementation           string         `json:"implementation,omitempty"`
 	ImplementationCodeSHA256 string         `json:"implementation_code_sha256,omitempty"`
@@ -34,6 +46,8 @@ type V3State struct {
 	MaxSteps                 uint32         `json:"max_steps"`
 	TickWords                []V3BitmapWord `json:"tick_words"`
 	Ticks                    []V3Tick       `json:"ticks"`
+
+	SwapFees *V3SwapFeeState `json:"swap_fees,omitempty"`
 }
 
 func (v *V3State) CoversPositionTick(tick int32) bool {
@@ -254,6 +268,37 @@ func (v V3State) Validate() error {
 	}
 	if len(expected) != len(v.Ticks) {
 		return errors.New("V3_INCOMPLETE_TICKS")
+	}
+	if fees := v.SwapFees; fees != nil {
+		if len(fees.Ticks) != len(v.Ticks) {
+			return errors.New("V3_SWAP_FEE_TICKS")
+		}
+		for _, rate := range [...]uint32{v.FeeProtocol & 15, v.FeeProtocol >> 4} {
+			if rate != 0 && (rate < 4 || rate > 10) {
+				return errors.New("V3_PROTOCOL_FEE_RANGE")
+			}
+		}
+		for _, value := range [...]Amount{fees.FeeGrowthGlobal0X128, fees.FeeGrowthGlobal1X128} {
+			if _, e := ParseAmount(string(value)); e != nil {
+				return errors.New("V3_SWAP_FEE_GROWTH")
+			}
+		}
+		for _, value := range [...]Amount{fees.ProtocolFees0, fees.ProtocolFees1} {
+			amount, e := ParseAmount(string(value))
+			if e != nil || amount.Big().BitLen() > 128 {
+				return errors.New("V3_SWAP_PROTOCOL_FEES")
+			}
+		}
+		for i, row := range fees.Ticks {
+			if row.Tick != v.Ticks[i].Tick {
+				return errors.New("V3_SWAP_FEE_TICKS")
+			}
+			for _, value := range [...]Amount{row.FeeGrowthOutside0X128, row.FeeGrowthOutside1X128} {
+				if _, e := ParseAmount(string(value)); e != nil {
+					return errors.New("V3_SWAP_FEE_GROWTH")
+				}
+			}
+		}
 	}
 	maxGross, e := V3MaxLiquidityPerTick(v.TickSpacing)
 	if e != nil {
@@ -522,6 +567,11 @@ func (p Pool) Clone() Pool {
 		copy := *p.V3
 		copy.TickWords = append([]V3BitmapWord{}, p.V3.TickWords...)
 		copy.Ticks = append([]V3Tick{}, p.V3.Ticks...)
+		if copy.SwapFees != nil {
+			fees := *copy.SwapFees
+			fees.Ticks = append([]V3TickFeeGrowth{}, fees.Ticks...)
+			copy.SwapFees = &fees
+		}
 		p.V3 = &copy
 	}
 	return p

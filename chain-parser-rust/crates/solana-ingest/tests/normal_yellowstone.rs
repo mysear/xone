@@ -1284,6 +1284,7 @@ async fn a_required_live_transaction_witness_cannot_be_replaced_by_an_account_ma
             [],
         ),
         ordered_receipts_sha256: None,
+        ordered_receipt_details_sha256: None,
     });
     h.save_manifest(&witnessed);
     h.send_block(&next, 100, true).await;

@@ -88,6 +88,28 @@ pub struct V3Tick {
     #[prost(bytes = "vec", tag = "3")]
     pub liquidity_net_i128_be: ::prost::alloc::vec::Vec<u8>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct V3TickFeeGrowth {
+    #[prost(sint32, tag = "1")]
+    pub tick: i32,
+    #[prost(message, optional, tag = "2")]
+    pub fee_growth_outside0_x128: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "3")]
+    pub fee_growth_outside1_x128: ::core::option::Option<Amount>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct V3SwapFeeState {
+    #[prost(message, optional, tag = "1")]
+    pub fee_growth_global0_x128: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "2")]
+    pub fee_growth_global1_x128: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "3")]
+    pub protocol_fees0: ::core::option::Option<Amount>,
+    #[prost(message, optional, tag = "4")]
+    pub protocol_fees1: ::core::option::Option<Amount>,
+    #[prost(message, repeated, tag = "5")]
+    pub ticks: ::prost::alloc::vec::Vec<V3TickFeeGrowth>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct V3State {
     #[prost(message, optional, tag = "1")]
@@ -116,6 +138,8 @@ pub struct V3State {
     pub implementation: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "23")]
     pub implementation_code_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "24")]
+    pub swap_fees: ::core::option::Option<V3SwapFeeState>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StableState {

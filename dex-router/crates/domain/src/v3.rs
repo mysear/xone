@@ -61,6 +61,22 @@ pub struct V3Tick {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct V3TickFeeGrowth {
+    pub tick: i32,
+    pub fee_growth_outside0_x128: Amount,
+    pub fee_growth_outside1_x128: Amount,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct V3SwapFeeState {
+    pub fee_growth_global0_x128: Amount,
+    pub fee_growth_global1_x128: Amount,
+    pub protocol_fees0: Amount,
+    pub protocol_fees1: Amount,
+    pub ticks: Vec<V3TickFeeGrowth>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct V3State {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub implementation: String,
@@ -79,6 +95,8 @@ pub struct V3State {
     pub max_steps: u32,
     pub tick_words: Vec<V3BitmapWord>,
     pub ticks: Vec<V3Tick>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_fees: Option<V3SwapFeeState>,
 }
 const FACTORS: [&str; 20] = [
     "fffcb933bd6fad37aa2d162d1a594001",
@@ -190,6 +208,16 @@ impl V3State {
         }
         if self.liquidity.0.bits() > 128 {
             return Err(err("V3_LIQUIDITY_WIDTH"));
+        }
+        if let Some(fees) = &self.swap_fees {
+            fees.validate(&self.ticks)?;
+            if self.fee_protocol > 255
+                || [self.fee_protocol & 15, self.fee_protocol >> 4]
+                    .into_iter()
+                    .any(|fee| fee != 0 && !(4..=10).contains(&fee))
+            {
+                return Err(err("V3_PROTOCOL_FEE_RANGE"));
+            }
         }
         let price = &self.sqrt_price_x96.0;
         if price < &sqrt_ratio_at_tick(self.tick)?
@@ -304,14 +332,22 @@ impl V3State {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
+            swap_fees: self
+                .swap_fees
+                .as_ref()
+                .map(V3SwapFeeState::to_proto)
+                .transpose()?,
         })
     }
     pub fn from_proto(v: wire::V3State) -> Result<Self> {
         if v.tick_words.len() > 33 || v.ticks.len() > 4096 {
             return Err(err("V3_STATE_LIMIT"));
         }
-        fn amount(a: Option<wire::Amount>) -> Result<Amount> {
-            Amount::from_be_bytes(&a.ok_or_else(|| err("V3_AMOUNT_REQUIRED"))?.uint256_be)
+        if v.swap_fees
+            .as_ref()
+            .is_some_and(|fees| fees.ticks.len() != v.ticks.len())
+        {
+            return Err(err("V3_SWAP_FEE_STATE"));
         }
         if v.code_sha256.len() != 32 {
             return Err(err("V3_CODE_IDENTITY"));
@@ -359,9 +395,78 @@ impl V3State {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
+            swap_fees: v.swap_fees.map(V3SwapFeeState::from_proto).transpose()?,
         };
         state.validate()?;
         Ok(state)
+    }
+}
+
+fn amount(a: Option<wire::Amount>) -> Result<Amount> {
+    Amount::from_be_bytes(&a.ok_or_else(|| err("V3_AMOUNT_REQUIRED"))?.uint256_be)
+}
+
+impl V3SwapFeeState {
+    fn validate(&self, ticks: &[V3Tick]) -> Result<()> {
+        if self.fee_growth_global0_x128.0.bits() > 256
+            || self.fee_growth_global1_x128.0.bits() > 256
+            || self.protocol_fees0.0.bits() > 128
+            || self.protocol_fees1.0.bits() > 128
+            || self.ticks.len() != ticks.len()
+            || self.ticks.iter().zip(ticks).any(|(fees, tick)| {
+                fees.tick != tick.tick
+                    || fees.fee_growth_outside0_x128.0.bits() > 256
+                    || fees.fee_growth_outside1_x128.0.bits() > 256
+            })
+        {
+            return Err(err("V3_SWAP_FEE_STATE"));
+        }
+        Ok(())
+    }
+
+    fn to_proto(&self) -> Result<wire::V3SwapFeeState> {
+        fn encode(amount: &Amount) -> Result<Option<wire::Amount>> {
+            Ok(Some(wire::Amount {
+                uint256_be: amount.to_be_bytes()?.to_vec(),
+            }))
+        }
+        Ok(wire::V3SwapFeeState {
+            fee_growth_global0_x128: encode(&self.fee_growth_global0_x128)?,
+            fee_growth_global1_x128: encode(&self.fee_growth_global1_x128)?,
+            protocol_fees0: encode(&self.protocol_fees0)?,
+            protocol_fees1: encode(&self.protocol_fees1)?,
+            ticks: self
+                .ticks
+                .iter()
+                .map(|tick| {
+                    Ok(wire::V3TickFeeGrowth {
+                        tick: tick.tick,
+                        fee_growth_outside0_x128: encode(&tick.fee_growth_outside0_x128)?,
+                        fee_growth_outside1_x128: encode(&tick.fee_growth_outside1_x128)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn from_proto(state: wire::V3SwapFeeState) -> Result<Self> {
+        Ok(Self {
+            fee_growth_global0_x128: amount(state.fee_growth_global0_x128)?,
+            fee_growth_global1_x128: amount(state.fee_growth_global1_x128)?,
+            protocol_fees0: amount(state.protocol_fees0)?,
+            protocol_fees1: amount(state.protocol_fees1)?,
+            ticks: state
+                .ticks
+                .into_iter()
+                .map(|tick| {
+                    Ok(V3TickFeeGrowth {
+                        tick: tick.tick,
+                        fee_growth_outside0_x128: amount(tick.fee_growth_outside0_x128)?,
+                        fee_growth_outside1_x128: amount(tick.fee_growth_outside1_x128)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })
     }
 }
 

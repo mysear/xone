@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use xone_bank_source::receipt as native;
 use xone_domain::{err, Result};
 
 struct TokenBalance<'a> {
@@ -267,6 +268,78 @@ fn verify_post_token_balance(update: &AccountUpdate, balance: &TokenBalance<'_>)
 }
 
 impl ReceiptMetadata<'_> {
+    pub(super) fn native_details(
+        &self,
+        status: &Fields<'_>,
+        limits: StreamLimits,
+    ) -> Result<[u8; 32]> {
+        let invalid = || err("STREAM_NATIVE_RECEIPT_DETAILS_FORMAT");
+        // The pinned status service never includes transaction rewards.
+        if status.repeated(9).next().is_some() || status.boolean(15)? != self.return_data.is_none() {
+            return Err(invalid());
+        }
+        let mut groups = Vec::new();
+        for group in status.repeated(5) {
+            let group = fields(group?, limits)?;
+            let index = u8::try_from(group.number(1)?).map_err(|_| invalid())?;
+            let instructions = group
+                .repeated(2)
+                .map(|instruction| {
+                    let instruction = fields(instruction?, limits)?;
+                    let program_index = u8::try_from(instruction.number(1)?).map_err(|_| invalid())?;
+                    let stack_height = instruction.optional_number(4)?
+                        .ok_or_else(invalid)
+                        .and_then(|height| u32::try_from(height).map_err(|_| invalid()))?;
+                    Ok(native::InnerInstruction {
+                        program_index,
+                        accounts: instruction.optional_bytes(2)?.unwrap_or_default(),
+                        data: instruction.optional_bytes(3)?.unwrap_or_default(),
+                        stack_height: Some(stack_height),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if instructions.is_empty() {
+                return Err(invalid());
+            }
+            groups.push(native::InnerGroup { index, instructions });
+        }
+        let inner_none = status.boolean(10)?;
+        if inner_none && !groups.is_empty() {
+            return Err(invalid());
+        }
+        let mut tokens = [Vec::new(), Vec::new()];
+        for (projected, balances) in tokens.iter_mut().zip(&self.tokens) {
+            for balance in balances {
+                if balance.owner.is_empty() || balance.program.is_empty() {
+                    return Err(invalid());
+                }
+                projected.push(native::TokenBalance {
+                    account_index: u8::try_from(balance.index).map_err(|_| invalid())?,
+                    mint: balance.mint,
+                    owner: balance.owner,
+                    program: balance.program,
+                    decimals: u8::try_from(balance.decimals).map_err(|_| invalid())?,
+                    amount: balance.amount,
+                });
+            }
+        }
+        let address = |raw: &[u8]| <[u8; 32]>::try_from(raw).map_err(|_| invalid());
+        let loaded_addresses = |field| {
+            status.repeated(field).map(|raw| address(raw?)).collect::<Result<Vec<_>>>()
+        };
+        let writable = loaded_addresses(12)?;
+        let readonly = loaded_addresses(13)?;
+        Ok(native::ReceiptDetails {
+            inner: (!inner_none).then_some(groups.as_slice()),
+            logs: (!status.boolean(11)?).then_some(self.logs.as_slice()),
+            token_balances: [&tokens[0], &tokens[1]],
+            loaded_addresses: [&writable, &readonly],
+            return_data: self.return_data
+                .map(|(program, data)| -> Result<_> { Ok((address(program)?, data)) })
+                .transpose()?,
+        }.digest())
+    }
+
     pub(super) fn update_digest(&self, digest: &mut Sha256) {
         for balances in &self.lamports {
             digest.update((balances.len() as u64).to_le_bytes());

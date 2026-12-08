@@ -206,8 +206,11 @@ impl BankManifest {
         if config.require_native_transaction_witness && proof.manifest.native_transactions.is_none() {
             return Err(err("BANK_NATIVE_TRANSACTION_WITNESS_REQUIRED"));
         }
-        if config.require_native_receipt_witness && proof.manifest.version != 4 {
+        if config.require_native_receipt_witness && proof.manifest.version < 4 {
             return Err(err("BANK_NATIVE_RECEIPT_WITNESS_REQUIRED"));
+        }
+        if config.require_native_receipt_details_witness && proof.manifest.version < 5 {
+            return Err(err("BANK_NATIVE_RECEIPT_DETAILS_WITNESS_REQUIRED"));
         }
         Ok(proof)
     }
@@ -221,7 +224,7 @@ impl BankManifest {
         bank: &BankId,
     ) -> Result<VerifiedManifest> {
         let (m, source_bytes): (Self, _) = read_bounded_with_len(path, config.max_manifest_bytes)?;
-        if !matches!(m.version, 1..=4)
+        if !matches!(m.version, 1..=5)
             || m.chain_key != chain.key
             || m.genesis_hash != chain.genesis_hash
             || m.source_id != source.source_id
@@ -239,8 +242,9 @@ impl BankManifest {
             return Err(err("BANK_MANIFEST_IDENTITY"));
         }
         match (m.version, &m.native_transactions) {
-            (3 | 4, Some(witness)) if witness.valid(config.max_stream_updates)
-                && (m.version == 4) == witness.ordered_receipts_sha256.is_some() => {}
+            (3..=5, Some(witness)) if witness.valid(config.max_stream_updates)
+                && (m.version >= 4) == witness.ordered_receipts_sha256.is_some()
+                && (m.version == 5) == witness.ordered_receipt_details_sha256.is_some() => {}
             (1 | 2, None) => {}
             _ => return Err(err("BANK_NATIVE_TRANSACTION_SCHEMA")),
         }

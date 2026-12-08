@@ -515,7 +515,15 @@ func (a *Adapter) readV3Context(ctx context.Context, p config.PoolConfig, anchor
 		multicall := v3MulticallReader{client: a.Client, address: address, pool: p.ID, anchor: anchor, height: options.height}
 		read, batchSize = multicall.readTicks, v3MulticallTickLimit
 	}
-	state.Ticks, e = readV3Ticks(ctx, initialized, v.TickReadConcurrency, batchSize, p.Protocol == "aerodrome-slipstream", read)
+	var feeTicks []domain.V3TickFeeGrowth
+	if a.Chain.UniswapV3SwapFees && p.Protocol == "uniswap-v3" {
+		state.SwapFees, e = reader.readSwapFees(ctx, len(initialized))
+		if e != nil {
+			return domain.Pool{}, e
+		}
+		feeTicks = state.SwapFees.Ticks
+	}
+	state.Ticks, e = readV3Ticks(ctx, initialized, v.TickReadConcurrency, batchSize, p.Protocol == "aerodrome-slipstream", feeTicks, read)
 	if e != nil {
 		return domain.Pool{}, e
 	}
@@ -527,6 +535,39 @@ type v3PoolReader struct {
 	client          *rpc.Client
 	address, origin string
 	anchor          map[string]any
+}
+
+func (r v3PoolReader) readSwapFees(ctx context.Context, tickCount int) (*domain.V3SwapFeeState, error) {
+	fees := &domain.V3SwapFeeState{Ticks: make([]domain.V3TickFeeGrowth, tickCount)}
+	for _, item := range []struct {
+		signature string
+		value     *domain.Amount
+	}{
+		{"feeGrowthGlobal0X128()", &fees.FeeGrowthGlobal0X128},
+		{"feeGrowthGlobal1X128()", &fees.FeeGrowthGlobal1X128},
+	} {
+		raw, err := r.call(ctx, singletonSelector(item.signature), 1)
+		if err != nil {
+			return nil, err
+		}
+		*item.value = domain.Amount(new(big.Int).SetBytes(raw).String())
+	}
+	_, err := r.callValidated(ctx, singletonSelector("protocolFees()"), 2, func(raw []byte) error {
+		fee0, err := wordUint(raw[:32], 128)
+		if err != nil {
+			return err
+		}
+		fee1, err := wordUint(raw[32:], 128)
+		if err != nil {
+			return err
+		}
+		fees.ProtocolFees0, fees.ProtocolFees1 = domain.Amount(fee0.String()), domain.Amount(fee1.String())
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fees, nil
 }
 
 func (r v3PoolReader) params(data string) []any {
@@ -601,7 +642,7 @@ func (r v3PoolReader) readTicks(ctx context.Context, indices []int32, words int)
 
 // Each batch uses the same block hash and caller for all of its getters.
 // Install in bitmap order only after every bounded group has completed.
-func readV3Ticks(ctx context.Context, indices []int32, concurrency, batchSize uint32, slipstream bool, read func(context.Context, []int32, int) ([][]byte, error)) ([]domain.V3Tick, error) {
+func readV3Ticks(ctx context.Context, indices []int32, concurrency, batchSize uint32, slipstream bool, feeTicks []domain.V3TickFeeGrowth, read func(context.Context, []int32, int) ([][]byte, error)) ([]domain.V3Tick, error) {
 	words := 8
 	if slipstream {
 		words = 10
@@ -626,6 +667,13 @@ func readV3Ticks(ctx context.Context, indices []int32, concurrency, batchSize ui
 					return err
 				}
 				ticks[first+i] = tick
+				if feeTicks != nil {
+					feeTicks[first+i] = domain.V3TickFeeGrowth{
+						Tick:                  index,
+						FeeGrowthOutside0X128: domain.Amount(new(big.Int).SetBytes(values[i][64:96]).String()),
+						FeeGrowthOutside1X128: domain.Amount(new(big.Int).SetBytes(values[i][96:128]).String()),
+					}
+				}
 			}
 			return nil
 		})

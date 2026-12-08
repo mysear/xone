@@ -169,6 +169,16 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 			v3ProofSlot{key: common.BigToHash(big.NewInt(layout.lmPool))},
 		)
 	}
+	if fees := state.SwapFees; fees != nil {
+		var protocolFees common.Hash
+		putPackedProofField(&protocolFees, 0, 16, fees.ProtocolFees0.Big())
+		putPackedProofField(&protocolFees, 16, 16, fees.ProtocolFees1.Big())
+		slots = append(slots,
+			v3ProofSlot{key: evmSlotWord(1), value: common.BigToHash(fees.FeeGrowthGlobal0X128.Big())},
+			v3ProofSlot{key: evmSlotWord(2), value: common.BigToHash(fees.FeeGrowthGlobal1X128.Big())},
+			v3ProofSlot{key: evmSlotWord(3), value: protocolFees},
+		)
+	}
 	mappingKey := func(index int32, base int64) common.Hash {
 		return crypto.Keccak256Hash(common.FromHex(signedArg(index)), common.BigToHash(big.NewInt(base)).Bytes())
 	}
@@ -178,7 +188,7 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 	var initialized, initializedMask common.Hash
 	initialized[0], initializedMask[0] = 1, 0xff
 	width := new(big.Int).Lsh(big.NewInt(1), 128)
-	for _, tick := range state.Ticks {
+	for i, tick := range state.Ticks {
 		net, err := domain.ParseLiquidityNet(tick.LiquidityNet)
 		if err != nil {
 			return nil, err
@@ -191,6 +201,13 @@ func (layout v3StateLayout) poolSlots(state *domain.V3State) ([]v3ProofSlot, err
 		slots = append(slots, v3ProofSlot{key: key, value: liquidity}, v3ProofSlot{
 			key: common.BigToHash(flagWord), value: initialized, mask: initializedMask,
 		})
+		if state.SwapFees != nil {
+			fees := state.SwapFees.Ticks[i]
+			slots = append(slots,
+				v3ProofSlot{key: proofSlotOffset(key, 1), value: common.BigToHash(fees.FeeGrowthOutside0X128.Big())},
+				v3ProofSlot{key: proofSlotOffset(key, 2), value: common.BigToHash(fees.FeeGrowthOutside1X128.Big())},
+			)
+		}
 	}
 	return slots, nil
 }

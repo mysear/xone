@@ -60,3 +60,40 @@ func TestPancakeV3ProofUsesOriginalPoolSlots(t *testing.T) {
 		t.Fatal("the high half of the protocol fee must match the proven word")
 	}
 }
+
+func TestUniswapV3SwapFeeProofBindsProtocolHalvesAndTickGrowth(t *testing.T) {
+	state := &domain.V3State{
+		SqrtPriceX96: "79228162514264337593543950336", Tick: -1, Liquidity: "200",
+		Ticks: []domain.V3Tick{{Tick: -1, LiquidityGross: "5", LiquidityNet: "-2"}},
+		SwapFees: &domain.V3SwapFeeState{
+			FeeGrowthGlobal0X128: "15", FeeGrowthGlobal1X128: "16", ProtocolFees0: "17", ProtocolFees1: "18",
+			Ticks: []domain.V3TickFeeGrowth{{Tick: -1, FeeGrowthOutside0X128: "19", FeeGrowthOutside1X128: "20"}},
+		},
+	}
+	slots, err := uniswapV3StateLayout.poolSlots(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	negativeIndex := common.HexToHash(strings.Repeat("ff", 32))
+	ticksSlot := common.HexToHash("0x05")
+	tickKey := crypto.Keccak256Hash(negativeIndex[:], ticksSlot[:])
+	protocolFees := "0x12" + strings.Repeat("00", 15) + "11"
+	want := map[common.Hash]string{
+		common.HexToHash("0x01"): "0x0f",
+		common.HexToHash("0x02"): "0x10",
+		common.HexToHash("0x03"): protocolFees,
+		common.BigToHash(new(big.Int).Add(tickKey.Big(), big.NewInt(1))): "0x13",
+		common.BigToHash(new(big.Int).Add(tickKey.Big(), big.NewInt(2))): "0x14",
+	}
+	for _, slot := range slots {
+		if value, ok := want[slot.key]; ok {
+			if !slot.matches(value) || slot.matches("0x00") {
+				t.Fatalf("incorrectly bound swap fee slot %s", slot.key)
+			}
+			delete(want, slot.key)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing swap fee slots %v", want)
+	}
+}

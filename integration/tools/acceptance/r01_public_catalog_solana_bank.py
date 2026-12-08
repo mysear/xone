@@ -433,11 +433,15 @@ def native_receipt_witness(report):
         return None
     require(isinstance(witness, dict), 'historical-bank-native-transaction-witness')
     receipt_digest = witness.get('ordered_receipts_sha256')
-    if receipt_digest is None:
+    details_digest = witness.get('ordered_receipt_details_sha256')
+    if receipt_digest is None and details_digest is None:
         return None
-    require(isinstance(receipt_digest, str) and len(receipt_digest) == 64
-            and all(char in '0123456789abcdef' for char in receipt_digest),
-            'historical-bank-native-receipt-witness')
+    digests = [receipt_digest]
+    if details_digest is not None:
+        digests.append(details_digest)
+    for digest_value in digests:
+        require(isinstance(digest_value, str) and len(digest_value) == 64
+                and all(char in '0123456789abcdef' for char in digest_value), 'historical-bank-native-receipt-witness')
     return witness
 
 
@@ -471,6 +475,100 @@ def rpc_native_receipt_digest(meta):
         checksum.update(native_witness_u64(len(balances)))
         for balance in balances:
             checksum.update(native_witness_u64(balance))
+    return checksum.digest()
+
+
+def rpc_native_receipt_details_digest(meta):
+    checksum = hashlib.sha256(b'xone/solana/native-receipt-details-v1\0')
+    label = 'historical-bank-native-receipt-details'
+
+    def count(value):
+        checksum.update(native_witness_u64(value))
+
+    def framed(value):
+        count(len(value))
+        checksum.update(value)
+
+    def byte(value):
+        require(type(value) is int and 0 <= value < 256, label)
+        checksum.update(bytes([value]))
+
+    def pubkey(value):
+        require(isinstance(value, str) and 0 < len(value) <= 44, label)
+        key = b58decode(value)
+        require(len(key) == 32, label)
+        return key
+
+    require(meta.get('rewards') in (None, []), label)
+    groups = meta.get('innerInstructions')
+    byte(int(groups is not None))
+    if groups is not None:
+        require(isinstance(groups, list), label)
+        count(len(groups))
+        for group in groups:
+            require(isinstance(group, dict) and isinstance(group.get('instructions'), list)
+                    and group['instructions'], label)
+            byte(group.get('index'))
+            count(len(group['instructions']))
+            for instruction in group['instructions']:
+                require(isinstance(instruction, dict), label)
+                byte(instruction.get('programIdIndex'))
+                accounts = instruction.get('accounts')
+                data = instruction.get('data')
+                require(isinstance(accounts, list) and isinstance(data, str)
+                        and all(type(index) is int and 0 <= index < 256 for index in accounts), label)
+                framed(bytes(accounts))
+                framed(b58decode(data) if data else b'')
+                stack = instruction.get('stackHeight')
+                require(type(stack) is int and 0 <= stack < (1 << 32), label)
+                byte(1)
+                checksum.update(stack.to_bytes(4, 'big'))
+
+    logs = meta.get('logMessages')
+    byte(int(logs is not None))
+    if logs is not None:
+        require(isinstance(logs, list) and all(isinstance(line, str) for line in logs), label)
+        count(len(logs))
+        for line in logs:
+            framed(line.encode('utf-8'))
+
+    for name in ('preTokenBalances', 'postTokenBalances'):
+        balances = meta.get(name)
+        require(isinstance(balances, list), label)
+        count(len(balances))
+        for balance in balances:
+            require(isinstance(balance, dict), label)
+            byte(balance.get('accountIndex'))
+            for field in ('mint', 'owner', 'programId'):
+                address = balance.get(field)
+                pubkey(address)
+                framed(address.encode('utf-8'))
+            token_amount = balance.get('uiTokenAmount')
+            require(isinstance(token_amount, dict), label)
+            byte(token_amount.get('decimals'))
+            amount = token_amount.get('amount')
+            require(isinstance(amount, str) and 0 < len(amount) <= 20 and amount.isascii()
+                    and amount.isdecimal() and (amount == '0' or amount[0] != '0')
+                    and int(amount) < (1 << 64), label)
+            framed(amount.encode('utf-8'))
+
+    loaded = meta.get('loadedAddresses')
+    require(isinstance(loaded, dict), label)
+    for role in ('writable', 'readonly'):
+        addresses = loaded.get(role)
+        require(isinstance(addresses, list), label)
+        count(len(addresses))
+        for address in addresses:
+            checksum.update(pubkey(address))
+
+    returned = meta.get('returnData')
+    byte(int(returned is not None))
+    if returned is not None:
+        require(isinstance(returned, dict), label)
+        checksum.update(pubkey(returned.get('programId')))
+        data = returned.get('data')
+        require(isinstance(data, list) and len(data) == 2 and isinstance(data[0], str) and data[1] == 'base64', label)
+        framed(base64.b64decode(data[0], validate=True))
     return checksum.digest()
 
 
@@ -669,6 +767,7 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
                 'historical-bank-witness-block-height')
     transactions = selected['transactions']
     signatures = [transaction['signature'] for transaction in transactions]
+    native_details = None
     if native_witness is not None:
         require(type(native_witness.get('transaction_count')) is int
                 and native_witness['transaction_count'] == len(transactions),
@@ -678,6 +777,9 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
             b'xone/solana/frozen-bank-transactions-v1\0', slot, bank_id, blockhash, len(transactions))
         native_receipts = frozen_bank_transaction_hasher(
             b'xone/solana/frozen-bank-receipts-v1\0', slot, bank_id, blockhash, len(transactions))
+        if native_witness.get('ordered_receipt_details_sha256') is not None:
+            native_details = frozen_bank_transaction_hasher(
+                b'xone/solana/frozen-bank-receipt-details-v1\0', slot, bank_id, blockhash, len(transactions))
     if transaction_metadata:
         witness_transactions = witness.get('transactions')
         require(isinstance(witness_transactions, list) and len(witness_transactions) == len(transactions),
@@ -734,6 +836,9 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
                 native_signatures.update(raw_signature)
                 native_receipts.update(raw_signature)
                 native_receipts.update(rpc_native_receipt_digest(meta))
+                if native_details is not None:
+                    native_details.update(raw_signature)
+                    native_details.update(rpc_native_receipt_details_digest(meta))
     else:
         witness_signatures = witness.get('signatures')
     require([transaction['index'] for transaction in transactions] == list(range(len(transactions)))
@@ -751,6 +856,11 @@ def verify_archived_bank_witness(report, checksum, chain, slot, blockhash, genes
         require(receipts_sha256 == native_witness['ordered_receipts_sha256'],
                 'historical-bank-native-receipt-digest')
         result['ordered_receipts_sha256'] = receipts_sha256
+    if native_details is not None:
+        details_sha256 = native_details.hexdigest()
+        require(details_sha256 == native_witness['ordered_receipt_details_sha256'],
+                'historical-bank-native-receipt-details-digest')
+        result['ordered_receipt_details_sha256'] = details_sha256
     return result
 
 

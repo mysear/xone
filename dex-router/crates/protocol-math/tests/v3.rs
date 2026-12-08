@@ -1,4 +1,9 @@
-use xone_domain::{Amount, Pool};
+use num_bigint::BigUint;
+use num_traits::One;
+use xone_domain::{
+    v3::{V3State, V3SwapFeeState, V3TickFeeGrowth},
+    Amount, Pool,
+};
 use xone_protocol_math::quote_exact_in;
 fn pool() -> Pool {
     serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap()
@@ -15,6 +20,88 @@ fn v3_uses_concentrated_liquidity_and_preserves_input() {
             q.next_pool.v3.as_ref().unwrap().sqrt_price_x96,
             p.v3.unwrap().sqrt_price_x96
         );
+    }
+}
+
+#[test]
+fn uniswap_v3_carries_fee_growth_and_protocol_fees_through_a_reverse_swap() {
+    let input: Amount = "20000000".parse().unwrap();
+    let target: Amount = "18000000".parse().unwrap();
+    let q128 = BigUint::one() << 128usize;
+    let q256 = BigUint::one() << 256usize;
+    for zero in [true, false] {
+        let mut before = pool();
+        let state = before.v3.as_mut().unwrap();
+        state.fee_protocol = 0x74;
+        state.swap_fees = Some(V3SwapFeeState {
+            fee_growth_global0_x128: Amount(&q256 - 1u8),
+            fee_growth_global1_x128: Amount(&q256 - 1u8),
+            protocol_fees0: Amount(&q128 - 1u8),
+            protocol_fees1: Amount(&q128 - 1u8),
+            ticks: state
+                .ticks
+                .iter()
+                .map(|entry| V3TickFeeGrowth {
+                    tick: entry.tick,
+                    fee_growth_outside0_x128: Amount::zero(),
+                    fee_growth_outside1_x128: Amount::zero(),
+                })
+                .collect(),
+        });
+        let initial = state.clone();
+        assert_eq!(
+            V3State::from_proto(initial.to_proto().unwrap()).unwrap(),
+            initial
+        );
+        let crossed = if zero { -120 } else { 120 };
+        let index = initial
+            .ticks
+            .iter()
+            .position(|tick| tick.tick == crossed)
+            .unwrap();
+        let first = quote_exact_in(&before, &input, zero).unwrap();
+        let state = first.next_pool.v3.as_ref().unwrap();
+        assert!(if zero {
+            state.tick < crossed
+        } else {
+            state.tick >= crossed
+        });
+        let fees = state.swap_fees.as_ref().unwrap();
+        if zero {
+            assert!(fees.protocol_fees0.0 < &q128 - 1u8);
+            assert_eq!(fees.protocol_fees1, Amount(&q128 - 1u8));
+            assert_eq!(
+                fees.ticks[index].fee_growth_outside1_x128,
+                Amount(&q256 - 1u8)
+            );
+        } else {
+            assert!(fees.protocol_fees1.0 < &q128 - 1u8);
+            assert_eq!(fees.protocol_fees0, Amount(&q128 - 1u8));
+            assert_eq!(
+                fees.ticks[index].fee_growth_outside0_x128,
+                Amount(&q256 - 1u8)
+            );
+        }
+        let second =
+            xone_protocol_math::exact_out::quote_exact_out(&first.next_pool, &target, !zero)
+                .unwrap();
+        let state_after = second.next_pool.v3.as_ref().unwrap();
+        let after = state_after.swap_fees.as_ref().unwrap();
+        let (global, outside, prior_outside) = if zero {
+            (
+                &after.fee_growth_global0_x128.0,
+                &after.ticks[index].fee_growth_outside0_x128.0,
+                &fees.ticks[index].fee_growth_outside0_x128.0,
+            )
+        } else {
+            (
+                &after.fee_growth_global1_x128.0,
+                &after.ticks[index].fee_growth_outside1_x128.0,
+                &fees.ticks[index].fee_growth_outside1_x128.0,
+            )
+        };
+        assert_eq!((outside + prior_outside) % &q256, *global);
+        assert_eq!(before.v3.unwrap(), initial);
     }
 }
 #[test]

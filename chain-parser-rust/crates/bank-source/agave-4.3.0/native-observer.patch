@@ -118,7 +118,7 @@
 +                timestamp_ms: u64::try_from(self.clock().unix_timestamp)
 +                    .unwrap_or(0).saturating_mul(1000),
 +            };
-+            xone_bank_source::frozen_bank(identity, self.executed_transaction_count(), |key| {
++            xone_bank_source::frozen_bank_with_receipt_details(identity, self.executed_transaction_count(), |key| {
 +                let pubkey = Pubkey::from_str(key)
 +                    .map_err(|_| xone_bank_source::source_error("NATIVE_SOURCE_KEY"))?;
 +                let Some(account) = self.get_account(&pubkey) else {
@@ -250,13 +250,14 @@
                  }
 --- a/runtime/src/transaction_execution.rs
 +++ b/runtime/src/transaction_execution.rs
-@@ -246,6 +246,28 @@
+@@ -246,6 +246,72 @@
          costs: Vec<Option<u64>>,
          transaction_indexes: Vec<usize>,
      ) {
 +        // Bind the committed native receipt before the status service and
 +        // Yellowstone observe this batch.
-+        xone_bank_source::observe_committed_receipts(
++        use xone_bank_source::receipt::{InnerGroup, InnerInstruction, ReceiptDetails, TokenBalance};
++        xone_bank_source::observe_committed_receipt_details(
 +            slot,
 +            bank_id,
 +            transactions.iter().zip(&commit_results).zip(&transaction_indexes)
@@ -264,7 +265,7 @@
 +                    let committed = result.as_ref().ok()?;
 +                    let error = committed.status.as_ref().err()
 +                        .map(serde_json::to_value).transpose().ok()?;
-+                    let digest = xone_bank_source::receipt_core_digest(
++                    let core = xone_bank_source::receipt_core_digest(
 +                        committed.fee_details.total_fee(),
 +                        committed.executed_units,
 +                        *costs.get(row)?,
@@ -272,7 +273,50 @@
 +                        balances.pre_balances.get(row)?,
 +                        balances.post_balances.get(row)?,
 +                    );
-+                    Some((*index, transaction.signature().as_ref(), digest))
++                    // Match the status service: it preserves outer indices and
++                    // omits empty groups created by the runtime recorder.
++                    let inner = committed.inner_instructions.as_ref().map(|groups| {
++                        groups.iter().enumerate().filter(|(_, rows)| !rows.is_empty())
++                            .map(|(index, rows)| InnerGroup {
++                                index: index as u8,
++                                instructions: rows.iter().map(|entry| InnerInstruction {
++                                    program_index: entry.instruction.program_id_index,
++                                    accounts: &entry.instruction.accounts,
++                                    data: &entry.instruction.data,
++                                    stack_height: Some(u32::from(entry.stack_height)),
++                                }).collect(),
++                            }).collect::<Vec<_>>()
++                    });
++                    let logs = committed.log_messages.as_ref().map(|rows| {
++                        rows.iter().map(String::as_bytes).collect::<Vec<_>>()
++                    });
++                    let tokens = [
++                        token_balances.pre_token_balances.get(row)?,
++                        token_balances.post_token_balances.get(row)?,
++                    ].map(|rows| {
++                        rows.iter().map(|balance| TokenBalance {
++                            account_index: balance.account_index,
++                            mint: balance.mint.as_bytes(),
++                            owner: balance.owner.as_bytes(),
++                            program: balance.program_id.as_bytes(),
++                            decimals: balance.ui_token_amount.decimals,
++                            amount: balance.ui_token_amount.amount.as_bytes(),
++                        }).collect::<Vec<_>>()
++                    });
++                    let addresses = transaction.get_loaded_addresses();
++                    let loaded = [addresses.writable, addresses.readonly].map(|keys| {
++                        keys.into_iter().map(|key| key.to_bytes()).collect::<Vec<_>>()
++                    });
++                    let details = ReceiptDetails {
++                        inner: inner.as_deref(),
++                        logs: logs.as_deref(),
++                        token_balances: [&tokens[0], &tokens[1]],
++                        loaded_addresses: [&loaded[0], &loaded[1]],
++                        return_data: committed.return_data.as_ref().map(|returned| {
++                            (returned.program_id.to_bytes(), returned.data.as_slice())
++                        }),
++                    }.digest();
++                    Some((*index, transaction.signature().as_ref(), core, details))
 +                }),
 +        );
 +

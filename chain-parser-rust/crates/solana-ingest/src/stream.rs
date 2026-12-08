@@ -24,8 +24,8 @@ use std::{
     sync::Arc,
 };
 use xone_bank_source::{
-    ordered_receipt_digest, ordered_transaction_digest, receipt_core_digest,
-    NativeTransactionWitness,
+    ordered_receipt_details_digest, ordered_receipt_digest, ordered_transaction_digest,
+    receipt_core_digest, NativeTransactionWitness,
 };
 use xone_domain::{err, Result};
 
@@ -1273,6 +1273,23 @@ impl StreamAssembler {
                     return Err(err("STREAM_NATIVE_RECEIPT_DIGEST"));
                 }
             }
+            if let Some(expected) = &proof.ordered_receipt_details_sha256 {
+                let receipts = b
+                    .transactions
+                    .values()
+                    .map(|tx| Ok((tx.signature, native_receipt_details(tx, self.limits)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let actual = ordered_receipt_details_digest(
+                    bank.slot,
+                    bank.bank_id,
+                    &metadata.blockhash,
+                    transactions,
+                    receipts,
+                );
+                if actual != *expected {
+                    return Err(err("STREAM_NATIVE_RECEIPT_DETAILS_DIGEST"));
+                }
+            }
         }
         transaction_metadata::verify_account_writes(&b.versions, &b.transactions, self.limits)?;
         let mut accounts = self.parent_accounts.clone();
@@ -1469,6 +1486,7 @@ fn retained_bytes(event: &YellowstoneEvent) -> Result<usize> {
                     native_transactions.as_ref().map_or(0, |proof| {
                         proof.ordered_signatures_sha256.capacity()
                             + proof.ordered_receipts_sha256.as_ref().map_or(0, String::capacity)
+                            + proof.ordered_receipt_details_sha256.as_ref().map_or(0, String::capacity)
                     }),
                 )
             })
@@ -2280,6 +2298,22 @@ fn native_receipt_core(update: &TransactionUpdate, limits: StreamLimits) -> Resu
         &transaction_metadata::lamport_balances(&status, 3)?,
         &transaction_metadata::lamport_balances(&status, 4)?,
     ))
+}
+
+fn native_receipt_details(update: &TransactionUpdate, limits: StreamLimits) -> Result<[u8; 32]> {
+    let transaction = fields(&update.transaction, limits)?;
+    let message = fields(transaction.bytes(2)?, limits)?;
+    let status = fields(&update.meta, limits)?;
+    let failure = project_transaction_failure(&status, limits)?;
+    let accounts = message.repeated(2).count()
+        + status.repeated(12).count()
+        + status.repeated(13).count();
+    transaction_metadata::decode(
+        &status,
+        accounts,
+        failed_before_execution(failure.as_ref().map(|failure| &failure.error), &status),
+        limits,
+    )?.native_details(&status, limits)
 }
 
 impl TransactionFailure<'_> {

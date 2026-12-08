@@ -3,9 +3,48 @@ package domain
 import (
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestV3SwapFeeWireAndClone(t *testing.T) {
+	p := v3TestPool()
+	p.V3.TickWords[1].Bitmap = "1"
+	p.V3.Ticks = []V3Tick{{Tick: 0, LiquidityGross: "100", LiquidityNet: "100"}}
+	p.V3.FeeProtocol = 4 | 9<<4
+	p.V3.SwapFees = &V3SwapFeeState{
+		FeeGrowthGlobal0X128: "4294967296", FeeGrowthGlobal1X128: "32", ProtocolFees0: "23", ProtocolFees1: "24",
+		Ticks: []V3TickFeeGrowth{{Tick: 0, FeeGrowthOutside0X128: "10", FeeGrowthOutside1X128: "99"}},
+	}
+	wire, err := V3ToProto(p.V3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := V3FromProto(wire)
+	if err != nil || !reflect.DeepEqual(got.SwapFees, p.V3.SwapFees) {
+		t.Fatalf("swap fee state did not round trip: %v, %v", got, err)
+	}
+	cloned := p.Clone()
+	cloned.V3.SwapFees.Ticks[0].FeeGrowthOutside0X128 = "11"
+	if p.V3.SwapFees.Ticks[0].FeeGrowthOutside0X128 != "10" {
+		t.Fatal("swap fee tick aliases the original pool")
+	}
+	wire.SwapFees.Ticks[0].Tick = 1
+	if _, err = V3FromProto(wire); err == nil {
+		t.Fatal("fee growth for an unproven tick accepted")
+	}
+	wire.SwapFees = nil
+	if got, err = V3FromProto(wire); err != nil || got.SwapFees != nil {
+		t.Fatal("reserve-only V3 wire was not preserved", err)
+	}
+	if err := (&PancakeLmState{Core: p.V3}).ValidateWire(); err == nil || err.Error() != "V3_SWAP_FEE_SCOPE" {
+		t.Fatal("Pancake LM core accepted Uniswap fee state", err)
+	}
+	if err := (&SlipstreamState{Core: p.V3}).ValidateWire(); err == nil || err.Error() != "V3_SWAP_FEE_SCOPE" {
+		t.Fatal("Slipstream core accepted Uniswap fee state", err)
+	}
+}
 
 func v3TestPool() Pool {
 	return Pool{ChainKey: "evm:31337", PoolID: "0x" + strings.Repeat("3", 40), Protocol: "uniswap-v3", Token0: "A", Token1: "B", Reserve0: "0", Reserve1: "0", FeeNumerator: 3000, FeeDenominator: 1000000, AdapterVersion: "uniswap-v3/core-1", TokenBehavior: "standard", V3: &V3State{SqrtPriceX96: "79228162514264337593543950336", Tick: 0, Liquidity: "1000000", TickSpacing: 60, Factory: "0x" + strings.Repeat("1", 40), CodeSHA256: strings.Repeat("a", 64), MaxSteps: 512, TickWords: []V3BitmapWord{{WordPos: -1, Bitmap: "0"}, {WordPos: 0, Bitmap: "0"}}, Ticks: []V3Tick{}}}

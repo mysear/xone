@@ -543,6 +543,9 @@ impl Pool {
                 }
                 let v = self.v3.as_ref().ok_or_else(|| err("V3_STATE_REQUIRED"))?;
                 v.validate()?;
+                if v.swap_fees.is_some() && self.protocol != "uniswap-v3" {
+                    return Err(err("V3_SWAP_FEE_SCOPE"));
+                }
                 if self.protocol == "aerodrome-slipstream" {
                     protocols::validate_identity(&v.factory, &v.factory_code_sha256)?;
                     if v.fee_protocol != 0 || self.fee_numerator > 100000 {

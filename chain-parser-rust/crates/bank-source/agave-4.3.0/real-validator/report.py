@@ -102,19 +102,24 @@ def main():
     retired = [r for r in trace if 10 <= r['slot'] < 26]
     assert len(retired) == len({r['bank_id'] for r in retired}) == 16
     manifests = []
+    receipt_source_required = False
     for name, expected_updates in [('child', 2), ('sibling', 1)]:
         bank = result[name]
         assert bank['complete'] and bank['frozen']
         path = root/'manifests'/f"real-bank-{bank['slot']}-{bank['bank_id']}.json"
         m = json.loads(path.read_text())
-        assert m['version'] in (3, 4) and m['expected_account_updates'] == expected_updates
+        version = m['version']
+        assert version in (3, 4, 5) and m['expected_account_updates'] == expected_updates
         expected_witness = {
             'transaction_count': 0,
             'ordered_signatures_sha256': empty_bank_witness_digest(b'xone/solana/frozen-bank-transactions-v1\0', bank),
         }
-        if m['version'] == 4:
+        if version >= 4:
             expected_witness['ordered_receipts_sha256'] = empty_bank_witness_digest(
                 b'xone/solana/frozen-bank-receipts-v1\0', bank)
+        if version == 5:
+            expected_witness['ordered_receipt_details_sha256'] = empty_bank_witness_digest(
+                b'xone/solana/frozen-bank-receipt-details-v1\0', bank)
         assert m['native_transactions'] == expected_witness
         assert len(m['native_writes']) == expected_updates
         for key in ['slot', 'bank_id', 'blockhash']:
@@ -137,9 +142,19 @@ def main():
             assert version['account_sha256'] == fingerprint(row)
         manifest = {'path': str(path), 'sha256': digest(path), 'bank_id': bank['bank_id'],
                     'slot': bank['slot'], 'native_updates': expected_updates}
-        if m['version'] == 4:
+        if version >= 4:
             manifest['ordered_receipts_sha256'] = expected_witness['ordered_receipts_sha256']
+        if version == 5:
+            manifest['ordered_receipt_details_sha256'] = expected_witness['ordered_receipt_details_sha256']
+            receipt_source_required = True
         manifests.append(manifest)
+    receipt_sha256 = None
+    if receipt_source_required or any('receipt_sha256' in s or 'receipt_sha256_after' in s for s in stages.values()):
+        receipt_sha256 = digest(HERE.parents[1]/'src/receipt.rs')
+        for name, stage in stages.items():
+            assert stage.get('receipt_sha256') == stage.get('receipt_sha256_after') == receipt_sha256, (
+                name, 'receipt source digest missing or mismatched',
+            )
     outputs = {str(path.relative_to(root)): digest(path) for path in root.rglob('*') if path.is_file()}
     report = {
         'schema_version': 1, 'status': 'passed', 'real_bank_export_passed': True,
@@ -152,6 +167,8 @@ def main():
         'required_private_user_inputs': [], 'production_ready': False,
         'scope': 'Pinned native libraries and one real staked-genesis BankForks/notifier/freeze/drop integration; no mainnet sync or transaction-execution claim.',
     }
+    if receipt_sha256 is not None:
+        report['receipt_sha256'] = receipt_sha256
     args.output.write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps({'status': report['status'], 'kernel_sha256': args.kernel_sha256,
                       'raw_native_callbacks': len(trace), 'manifest_count': len(manifests)}, indent=2))

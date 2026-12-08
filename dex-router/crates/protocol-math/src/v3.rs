@@ -120,6 +120,78 @@ pub struct V3StepTrace {
     pub fee_amount: BigUint,
     pub crossed_tick: Option<i32>,
 }
+
+fn apply_swap_fees(state: &mut V3State, zero: bool, steps: &[V3StepTrace]) -> Result<()> {
+    let Some(fees) = &mut state.swap_fees else {
+        return Ok(());
+    };
+    let (divisor, global, other, protocol) = if zero {
+        (
+            state.fee_protocol & 15,
+            &mut fees.fee_growth_global0_x128,
+            &fees.fee_growth_global1_x128,
+            &mut fees.protocol_fees0,
+        )
+    } else {
+        (
+            state.fee_protocol >> 4,
+            &mut fees.fee_growth_global1_x128,
+            &fees.fee_growth_global0_x128,
+            &mut fees.protocol_fees1,
+        )
+    };
+    let modulus = BigUint::one() << 256usize;
+    let mask = &modulus - BigUint::one();
+    let mut protocol_earned = BigUint::zero();
+    for step in steps {
+        let cut = if divisor == 0 {
+            BigUint::zero()
+        } else {
+            &step.fee_amount / divisor
+        };
+        if !step.liquidity.is_zero() {
+            let growth = ((&step.fee_amount - &cut) << 128usize) / &step.liquidity;
+            // FullMath.mulDiv checks that its result fits before the wrapping addition.
+            if growth.bits() > 256 {
+                return Err(err("V3_FEE_GROWTH_OVERFLOW"));
+            }
+            global.0 = (&global.0 + growth) & &mask;
+        }
+        protocol_earned += cut;
+        if let Some(tick) = step.crossed_tick {
+            let index = fees
+                .ticks
+                .binary_search_by_key(&tick, |entry| entry.tick)
+                .map_err(|_| err("V3_SWAP_FEE_STATE"))?;
+            let entry = &mut fees.ticks[index];
+            let (outside, other_outside) = if zero {
+                (
+                    &mut entry.fee_growth_outside0_x128,
+                    &mut entry.fee_growth_outside1_x128,
+                )
+            } else {
+                (
+                    &mut entry.fee_growth_outside1_x128,
+                    &mut entry.fee_growth_outside0_x128,
+                )
+            };
+            let subtract = |global: &BigUint, outside: &BigUint| {
+                if global >= outside {
+                    global - outside
+                } else {
+                    &modulus - (outside - global)
+                }
+            };
+            outside.0 = subtract(&global.0, &outside.0);
+            other_outside.0 = subtract(&other.0, &other_outside.0);
+        }
+    }
+    // Casting each cut to uint128 and accumulating there is equivalent to
+    // reducing the sum at the end, including the addition to the storage counter.
+    protocol.0 = (&protocol.0 + protocol_earned) & ((BigUint::one() << 128usize) - BigUint::one());
+    Ok(())
+}
+
 pub fn quote_exact_in(pool: &Pool, input: &Amount, zero: bool) -> Result<Swap> {
     Ok(quote_inner(pool, input, zero, false)?.0)
 }
@@ -211,7 +283,7 @@ fn quote_inner(
             }
             &remaining - &consumed
         };
-        if collect {
+        if collect || state.swap_fees.is_some() {
             traces.push(V3StepTrace {
                 liquidity: liquidity.clone(),
                 fee_amount: fee_amount.clone(),
@@ -260,6 +332,7 @@ fn quote_inner(
     next_state.sqrt_price_x96 = Amount::checked(sqrt)?;
     next_state.tick = tick;
     next_state.liquidity = Amount::checked(liquidity)?;
+    apply_swap_fees(next_state, zero, &traces)?;
     next_pool.validate()?;
     Ok((
         Swap {
@@ -397,7 +470,7 @@ fn quote_exact_out_inner(
         }
         .min(remaining.clone());
         let fee_amount = ceil_div(&consumed * &fee, &factor)?;
-        if collect {
+        if collect || state.swap_fees.is_some() {
             traces.push(V3StepTrace {
                 liquidity: liquidity.clone(),
                 fee_amount: fee_amount.clone(),
@@ -442,6 +515,7 @@ fn quote_exact_out_inner(
     next_state.sqrt_price_x96 = Amount::checked(sqrt)?;
     next_state.tick = tick;
     next_state.liquidity = Amount::checked(liquidity)?;
+    apply_swap_fees(next_state, zero, &traces)?;
     next_pool.validate()?;
     Ok((
         Swap {

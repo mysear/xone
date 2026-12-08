@@ -101,9 +101,13 @@ frames durable and waits for a qualified current manifest on the same session.
 
 Set `require_native_transaction_witness: true` in the Parser's Yellowstone
 configuration to require at least a v3 manifest for each live source, including
-failover. Set `require_native_receipt_witness: true` to require v4. The v4
+failover. Set `require_native_receipt_witness: true` to require at least v4. The v4
 manifest binds each ordered transaction's execution error, fee, compute and
 cost units, and lamport balances before and after execution to the frozen Bank.
+Set `require_native_receipt_details_witness: true` to require v5. It also binds
+CPI instructions, logs, token balances, loaded addresses, and return data to
+the same ordered transactions. CPI and log availability is committed separately
+from an empty recorded list.
 Offline archive replay accepts older manifests and verifies the evidence present
 for each version.
 
