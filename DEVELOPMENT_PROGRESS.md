@@ -417,6 +417,14 @@ Go 单包回归耗尽 `internal/service` 的默认十分钟预算，其他包通
 
 主网解析覆盖仍为 13/16。复核现有配置和归档后，剩余的 Raydium CPMM、Raydium CLMM 和 Orca 可共用一对获批的连续主网 Bank，前提是两块均覆盖三协议的获批池范围，并附同节点 Yellowstone、冻结 Bank 及独立 finalized 见证。当前还需获批生产候选的接管回执、新检查点之后的持续写入、物理故障域和八链共同窗口 SLO。 [Solana 取证条件](integration/README.md#首批链区块解析窗口)
 
+### 解析阶段集中验收第三十九轮
+
+接管验收新增 Linux 旧主运行、暂停、接管后仍暂停以及恢复的四次线程状态点验。复验把四份回执绑定到同一发布候选、旧实例监听、演练 nonce、原始故障 ACK 与新旧实例采样时间。采样器在故障 ACK 后取得首个合格的新主样本时写出现场标记，便于操作员在恢复前取证。 [Linux 暂停与恢复](integration/README.md#核对-linux-旧主暂停与恢复)
+
+正常 Linux Go Parser 的 8 个线程在四次观察中均符合各阶段状态。暂停期间 HTTP 探测超时，恢复后同一进程及 socket 返回原快照。双线程 Linux 夹具通过采集 CLI，错误状态和不同 PID 被拒绝。Go 双实例的 PostgreSQL、mTLS Kafka 接管通过，现场标记与离线重算均选中零起算索引 18，恢复后的旧主拒绝读取。Python 现场验收 46 项通过，默认运行另跳过 5 项可选进程用例。 [Linux 进程观察](integration/artifacts/local/parser-round39.67b9jlr9/linux-go-process-summary.json) · [接管采集](integration/artifacts/local/parser-round39.67b9jlr9/captures/takeover/report.json)
+
+首批解析覆盖仍为 13/16。此次具备核对已批准生产进程暂停演练的入口。生产实例回执、各时点之间的连续证据、完整 journal、独立磁盘、节点与可用区故障、八链同窗 SLO 及三个 Solana 组合仍需按现场条件验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

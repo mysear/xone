@@ -416,6 +416,22 @@ python3.11 -B integration/tools/acceptance/parser_field_takeover.py replay \
 
 现场验收须从可信渠道核对故障与恢复凭据、实例与发布来源、PostgreSQL holder、Kafka 已提交日志及独立物理故障域。`FIELD` 报告保留 `serving_observation_verdict`，外部执行凭据待核对时整体结论为 `INCONCLUSIVE`。
 
+#### 核对 Linux 旧主暂停与恢复
+
+对获批的进程暂停演练，在旧实例所在的 Linux 主机和运行时回执使用的同一 `/proc` 视图采样。采样器通过候选执行文件、进程启动时间、PID 和网络命名空间及监听 socket 识别实例。它读取两遍线程组状态，暂停样本要求每个线程均处于内核 `T` 且两遍线程身份一致。演练操作员负责执行暂停和恢复。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_fault_receipt.py \
+  --manifest /path/to/manifest.json --manifest-sha256 "$approved_manifest_sha256" \
+  --armed /path/to/capture/armed.json --armed-sha256 "$armed_sha256" \
+  --role go-parser --pid "$old_pid" --address "$old_bind_address" --port "$old_port" \
+  --state STOPPED > /path/to/stopped.json
+```
+
+保留四份原始回执。`before` 在演练 armed 后暂停前取 `RUNNING`，`stopped` 在确认暂停后取 `STOPPED`，其原始文件摘要写入 `fault-ack.json`。采样器在故障 ACK 后首次观测到完整合格的新主样本时写出 `new-qualified.json`，操作员用其事件与 nonce 确认本次采集，再取 `held` 的 `STOPPED`。恢复后取 `resumed` 的 `RUNNING`，须早于采样器对旧主的最后一轮恢复探测。采样时长应给四次点验及跨主机时钟误差留出余量。最终复验从原始样本重算该时序。
+
+复验给 `parser_field_release.py takeover` 加 `--process-fault APPROVAL SHA256`。批准文件包含 `version` 为 `1`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms` 和 `phases`。`phases` 的 `before`、`stopped`、`held` 和 `resumed` 各含原始文件 `path` 与 `sha256`。从独立可信渠道固定审批和回执摘要。工具核对整个过程属于同一获批旧实例及监听段，并用原始 STATUS 和独立链见证的采样时序校验接管。结果证明四次观察中的 Linux 线程状态及恢复后的读取拒绝。连续暂停证明、独立磁盘、节点与可用区故障及完整现场接管继续按各自证据验收。
+
 本机可用两个正常 Rust Parser 和受控 finalized Bank 复验 mTLS 接管。测试使用独立状态目录及 TLS 服务端证书，暂停旧进程并在恢复后直接检查其状态和检查点读取。
 
 ```sh

@@ -440,6 +440,13 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
             self.assertGreater(report['first_qualified_upper_ms'], 0)
             self.assertGreaterEqual(report['serving_handoff_upper_ms'], report['first_qualified_upper_ms'])
             self.assertLessEqual(report['serving_handoff_upper_ms'], 60_000)
+            new_samples = report['observations']['new']['samples']
+            first_qualified = next(index for index, row in enumerate(new_samples)
+                                   if row['started_ms'] >= report['fault_acknowledged_ms']
+                                   and row['result'] == 'QUALIFIED')
+            qualified_marker = output / 'new-qualified.json'
+            self.assertEqual(json.loads(qualified_marker.read_bytes()),
+                             dict(version=1, event_id=event_id, nonce=arm['nonce'], sample_index=first_qualified))
 
             # Only the retained policy and capture are accessible to offline replay.
             replay = subprocess.run(
@@ -454,7 +461,7 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                 destination = Path(artifact_root) / artifact_name
                 destination.mkdir(mode=0o700, parents=True)
                 for source in (root / 'policy.json', root / 'old-policy.json', root / 'new-policy.json',
-                               fault_receipt, restoration_receipt, capture, output / 'report.json',
+                               fault_receipt, restoration_receipt, capture, output / 'report.json', qualified_marker,
                                *(checkpoint['path'] for checkpoint in checkpoints), journal_interval):
                     if source is None:
                         continue

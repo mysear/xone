@@ -198,10 +198,10 @@ def report_takeover(policy, sides, capture, policy_sha256):
     return report
 
 
-def initial_observation(sampler, capture):
+def observed_sample(sampler, capture, index):
     reader = CaptureReader(sampler.policy['clock_uncertainty_ms'])
     _, errors = bracket(reader, capture['opening'], sampler.policy, sampler.solana, sampler.chain_route)
-    row = sample_report(reader, capture['samples'][0], sampler.policy, sampler.chain_route, sampler.solana)
+    row = sample_report(reader, capture['samples'][index], sampler.policy, sampler.chain_route, sampler.solana)
     return row['result'] if not errors else 'INCONCLUSIVE'
 
 
@@ -224,10 +224,11 @@ def collect(args, policy, sides):
     for role in ROLES:
         capture[role]['samples'].append(samplers[role].sample())
     event = capture['event']
-    if tuple(initial_observation(samplers[role], capture[role]) for role in ROLES) == ('QUALIFIED', 'NOT_READY'):
+    if tuple(observed_sample(samplers[role], capture[role], 0) for role in ROLES) == ('QUALIFIED', 'NOT_READY'):
         event.update(armed_ms=samplers['old'].offset(), nonce=secrets.token_hex(16))
         atomic_json(args.output / 'armed.json', dict(version=1, event_id=policy['event_id'], nonce=event['nonce']))
     count = sides['old']['sample_count']
+    notified = False
     for index in range(1, count):
         time.sleep(sides['old']['interval_ms'] / 1000)
         if event['armed_ms'] is not None and event['receipt'] is None:
@@ -238,6 +239,11 @@ def collect(args, policy, sides):
         if index == count - 1:
             capture['old_return'] = observe_old_return(samplers['old'])
         capture['new']['samples'].append(samplers['new'].sample())
+        if (not notified and index < count - 1 and event['receipt'] is not None
+                and observed_sample(samplers['new'], capture['new'], index) == 'QUALIFIED'):
+            atomic_json(args.output / 'new-qualified.json', dict(version=1, event_id=policy['event_id'],
+                                                                nonce=event['nonce'], sample_index=index))
+            notified = True
     for role in ROLES:
         capture[role]['closing'] = samplers[role].identity()
     capture_path = args.output / 'capture.json'
