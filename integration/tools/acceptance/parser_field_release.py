@@ -8,8 +8,10 @@ import sys
 
 from parser_build_manifest import read_build_manifest
 from parser_field_evidence import digest, fields, report_capture, require, uint
+from parser_field_journal import verify_committed_interval
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
 from parser_field_takeover import RETURN_ROUTES, ROLES, read_policies, report_takeover
+from parser_field_writer import verify_writer_checkpoints
 from parser_runtime_receipt import listener_address, read_runtime_receipt
 
 
@@ -162,11 +164,14 @@ def verify_release(args):
                   capture_sha256=args.capture_sha256, manifest_sha256=args.manifest_sha256, source=candidate['source'],
                   field_release_verified=True, instances=bindings, observation=report)
     if takeover and getattr(args, 'writer_checkpoints', None) is not None:
-        from parser_field_writer import verify_writer_checkpoints
-
         plan, pin = args.writer_checkpoints
         result['writer_checkpoints'] = verify_writer_checkpoints(plan, pin, capture, report, args.manifest_sha256,
                                                                 args.capture_sha256, sides)
+    if takeover and getattr(args, 'writer_journal_interval', None) is not None:
+        require('writer_checkpoints' in result, 'FIELD_JOURNAL_REQUIRES_WRITER_CHECKPOINTS')
+        plan, pin = args.writer_journal_interval
+        result['writer_journal_interval'] = verify_committed_interval(
+            plan, pin, result['writer_checkpoints'], capture, report, args.manifest_sha256, args.capture_sha256, sides)
     return result
 
 
@@ -177,6 +182,8 @@ def main():
     takeover = commands.add_parser('takeover')
     takeover.add_argument('--writer-checkpoints', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
+    takeover.add_argument('--writer-journal-interval', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='reverify every committed Kafka unit between the bound checkpoints')
     for name in ROLES:
         takeover.add_argument(f'--{name}-policy', required=True, type=Path)
     for command in (sample, takeover):
@@ -190,8 +197,8 @@ def main():
     except (OSError, ValueError, RecursionError) as error:
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
-        print(reason if reason.startswith(('FIELD_RELEASE_', 'FIELD_WRITER_')) else 'Field release inputs rejected.',
-              file=sys.stderr)
+        prefixes = ('FIELD_RELEASE_', 'FIELD_WRITER_', 'FIELD_JOURNAL_')
+        print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
     return 0

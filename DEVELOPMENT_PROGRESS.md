@@ -407,6 +407,16 @@ Solana owner 将范围交接的前后发布来源与正规提交同批持久化�
 
 Go EVM 和 Rust Solana 正常进程均通过 PostgreSQL、mTLS Kafka 和接管 STATUS 的本地受控联验。两次演练分别将原写者检查点映射到停机前采样，将新写者检查点映射到恢复后采样，且 Kafka 物理游标区间依次为 `[0, 3)` 和 `[4, 7)`。Go 三个相关包通过，Python 现场验收回归通过 40 项，另有 5 项可选本地进程验收在默认运行中跳过。首批主网解析覆盖仍为 13/16。正式封版仍需生产候选的现场回执、连续写入与物理故障域证据、主网共同窗口 SLO 及剩余 Solana 组合。 [双实现检查点复验](integration/artifacts/local/parser-round37.QrS3FIzK/checkpoint-sample-matches.json)
 
+### 解析阶段集中验收第三十八轮
+
+新增两份接管检查点之间的 Kafka 已提交区间取证。只读采集固定 topic UUID 和物理范围，从旧侧 BEGIN 重组到新侧 COMMIT，并核对每条完整 Unit 的实际事务生产者。现场复验绑定原始观测、候选和两份原始检查点，校验无间断的逻辑序号、状态范围、基线切换和一次生产者变更。观察器在旧主恢复并拒绝读取后归档。 [Kafka 区间复验](integration/README.md#复验检查点之间的-kafka-提交)
+
+Go EVM 与 Rust Solana 的正常进程均通过受控 mTLS Kafka 联验及离线逐条复验。两次的物理范围都是 `[0, 7)`，完整提交序号为 `1`、`2`，Kafka 生产者 `(ID, epoch)` 均从 `(0, 0)` 切换到 `(0, 1)`。截断新侧 COMMIT 的实物负例被拒绝且不生成报告。Python 现场验收通过 43 项，默认跳过 5 项可选现场测试，本轮另开启了上述两项进程测试。 [双实现区间复验](integration/artifacts/local/parser-round38.XVFhJgep/committed-journal-intervals.json)
+
+Go 单包回归耗尽 `internal/service` 的默认十分钟预算，其他包通过。服务包分 23 组复验，两个触发用例时限的测试随即隔离串行复验通过。合计列出的 266 项中通过 257 项，按本机环境条件跳过 9 项。后续全量回归优先使用仓库已有的分组入口，给依赖严格响应时限的用例预留隔离复验。 [全量日志](integration/artifacts/local/parser-round38.XVFhJgep/go-all.log) · [服务包分组](integration/artifacts/local/parser-round38.XVFhJgep/go-service-shards.log) · [隔离复验](integration/artifacts/local/parser-round38.XVFhJgep/go-service-isolated-retry.log)
+
+主网解析覆盖仍为 13/16。复核现有配置和归档后，剩余的 Raydium CPMM、Raydium CLMM 和 Orca 可共用一对获批的连续主网 Bank，前提是两块均覆盖三协议的获批池范围，并附同节点 Yellowstone、冻结 Bank 及独立 finalized 见证。当前还需获批生产候选的接管回执、新检查点之后的持续写入、物理故障域和八链共同窗口 SLO。 [Solana 取证条件](integration/README.md#首批链区块解析窗口)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

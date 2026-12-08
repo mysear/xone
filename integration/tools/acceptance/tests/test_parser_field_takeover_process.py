@@ -20,6 +20,7 @@ sys.path[:0] = [str(TOOLS), str(TESTS)]
 from configuration import ROOT, config_for
 from infrastructure import Infrastructure, port
 from parser_field_evidence import owner_status
+from parser_field_journal import interval_units
 from parser_field_sampler import atomic_json
 from parser_tls_process import origin, parser_config, tls_context, verified_http
 from r01_r04_recovery_process import owner_cursor
@@ -254,6 +255,22 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
         self.assert_takeover(rust_takeover_fixture, 'XONE_FIELD_RUST_PARSER', 'chain-parser-rust/target/debug/chain-parser-rust',
                              'takeover-rust', sample_count=44, standby_timeout=25)
 
+    def read_writer_observation(self, observer, mode, output, *arguments):
+        started_ns, started_unix_ms = time.monotonic_ns(), time.time_ns() // 1_000_000
+        result = subprocess.run([str(observer), f'--observe-parser-{mode}', *arguments, '--out', str(output)],
+                                capture_output=True, text=True, timeout=6, cwd=ROOT)
+        finished_ns, finished_unix_ms = time.monotonic_ns(), time.time_ns() // 1_000_000
+        # Connection diagnostics may contain configuration values. Expose only a stable evidence code.
+        error = result.stderr.strip()
+        self.assertEqual(result.returncode, 0, error if re.fullmatch(r'EVIDENCE_[A-Z0-9_]{1,96}', error)
+                         else f'writer {mode} observer failed')
+        report = json.loads(output.read_bytes())
+        before, after = report['observation_unix_ms']
+        self.assertLessEqual(started_unix_ms, before)
+        self.assertLessEqual(before, after)
+        self.assertLessEqual(after, finished_unix_ms)
+        return dict(path=output, report=report, started_ns=started_ns, finished_ns=finished_ns)
+
     def observe_checkpoint(self, observer, root, role, owner, reference, *, expected_topic_id=None):
         config = checkpoint_config(owner)
         if expected_topic_id is not None:
@@ -264,16 +281,9 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
         atomic_json(config_path, config)
         atomic_json(reference_path, reference)
 
-        started_ns, started_unix_ms = time.monotonic_ns(), time.time_ns() // 1_000_000
-        result = subprocess.run([str(observer), '--observe-parser-checkpoint', '--config', str(config_path),
-                                 '--reference', str(reference_path), '--out', str(output)],
-                                capture_output=True, text=True, timeout=6, cwd=ROOT)
-        finished_ns, finished_unix_ms = time.monotonic_ns(), time.time_ns() // 1_000_000
-        # Connection diagnostics may contain configuration values. Expose only a stable evidence code.
-        error = result.stderr.strip()
-        self.assertEqual(result.returncode, 0, error if re.fullmatch(r'EVIDENCE_[A-Z0-9_]{1,96}', error)
-                         else f'{role} writer checkpoint observer failed')
-        report = json.loads(output.read_bytes())
+        observation = self.read_writer_observation(observer, 'checkpoint', output, '--config', str(config_path),
+                                                   '--reference', str(reference_path))
+        report = observation['report']
         self.assertEqual((report['version'], report['scope']), (1, 'PARSER_COMMITTED_CHECKPOINT'))
         self.assertEqual(report['reference'], reference)
         self.assertEqual(report['holder_sha256'], sha256(owner['control']['instance_id'].encode()))
@@ -288,11 +298,7 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                                                              topic=topic, context=owner['context']))
         self.assertIn(report['unit_kind'], ('ONLINE_BASELINE_COMMIT', 'BLOCK_COMMIT', 'REORG_COMMIT'))
         self.assertRegex(report['unit_sha256'], r'^[a-f0-9]{64}$')
-        before, after = report['observation_unix_ms']
-        self.assertLessEqual(started_unix_ms, before)
-        self.assertLessEqual(before, after)
-        self.assertLessEqual(after, finished_unix_ms)
-        return dict(path=output, report=report, started_ns=started_ns, finished_ns=finished_ns)
+        return dict(observation, config_path=config_path)
 
     def assert_checkpoint_transition(self, old, new, *, fault):
         self.assertLessEqual(old['finished_ns'], fault['started_monotonic_ns'])
@@ -302,6 +308,31 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
         self.assertLessEqual(before['next_offset'], after['begin_offset'])
         self.assertNotEqual(before['holder_sha256'], after['holder_sha256'])
         self.assertNotEqual(before['unit_sha256'], after['unit_sha256'])
+
+    def observe_journal_interval(self, observer, root, old, new, *, restored, old_return):
+        output = root / 'writer-journal-interval.json'
+        interval = self.read_writer_observation(observer, 'journal', output, '--config', str(new['config_path']),
+                                                '--old-checkpoint', str(old['path']), '--new-checkpoint', str(new['path']))
+        report = interval['report']
+        self.assertEqual((report['version'], report['scope']), (1, 'PARSER_COMMITTED_JOURNAL_INTERVAL'))
+        self.assertLessEqual(restored['finished_monotonic_ns'], interval['started_ns'])
+        last_old_response = max(wire['unix_ms'] for wire in old_return.values() if wire is not None)
+        self.assertLessEqual(last_old_response, report['observation_unix_ms'][0])
+        points = {role: dict(point['report'], evidence_sha256=sha256(point['path'].read_bytes()))
+                  for role, point in (('old', old), ('new', new))}
+        side = json.loads((root / 'old-policy.json').read_bytes())
+        interval_units(report, points, side)
+
+        partial = root / 'partial-checkpoint.json'
+        atomic_json(partial, dict(new['report'], next_offset=new['report']['next_offset'] - 1))
+        rejected = root / 'partial-journal-interval.json'
+        result = subprocess.run([str(observer), '--observe-parser-journal', '--config', str(new['config_path']),
+                                 '--old-checkpoint', str(old['path']), '--new-checkpoint', str(partial),
+                                 '--out', str(rejected)], capture_output=True, text=True, timeout=6, cwd=ROOT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ANALYTICS_INCOMPLETE_UNIT', result.stderr)
+        self.assertFalse(rejected.exists())
+        return output
 
     def assert_takeover(self, fixture, variable, default, artifact_name, *, sample_count, standby_timeout):
         binary = Path(os.environ.get(variable, str(ROOT / default))).resolve()
@@ -320,6 +351,7 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
             fault_receipt = root / 'fault-receipt.json'
             restoration_receipt = root / 'restoration-receipt.json'
             checkpoints = []
+            journal_interval = None
             with fixture(binary, root) as (advance, witness, owners):
                 command_args, tokens, event_id = write_policies(root, owners, witness, sample_count)
                 old, new = owners['old'], owners['new']
@@ -386,6 +418,13 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                     finally:
                         stop(collector)
 
+                if observer is not None:
+                    self.assertIsNone(old_process.poll(), 'old owner must still be running after fencing')
+                    self.assertTrue(json.loads((output / 'report.json').read_bytes())['old_read_rejection_verified'])
+                    old_return = json.loads((output / 'capture.json').read_bytes())['old_return']
+                    journal_interval = self.observe_journal_interval(observer, root, *checkpoints,
+                                                                     restored=restored, old_return=old_return)
+
             capture = output / 'capture.json'
             report = json.loads((output / 'report.json').read_bytes())
             self.assertEqual(report['scope'], 'LOCAL_CONTROLLED')
@@ -416,7 +455,9 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                 destination.mkdir(mode=0o700, parents=True)
                 for source in (root / 'policy.json', root / 'old-policy.json', root / 'new-policy.json',
                                fault_receipt, restoration_receipt, capture, output / 'report.json',
-                               *(checkpoint['path'] for checkpoint in checkpoints)):
+                               *(checkpoint['path'] for checkpoint in checkpoints), journal_interval):
+                    if source is None:
+                        continue
                     shutil.copyfile(source, destination / source.name)
 
 

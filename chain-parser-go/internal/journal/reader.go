@@ -51,6 +51,12 @@ type UnitPosition struct {
 	Cursor      Cursor
 }
 
+// UnitProducer identifies the Kafka record-batch producer of a complete Unit.
+type UnitProducer struct {
+	ID    int64
+	Epoch int16
+}
+
 // ObserveTail shares writer fencing's bounded read_committed scan. Its caller
 // can distinguish a cut unit from a missing unit fully inside the scanned range.
 func (r *Reader) ObserveTail(ctx context.Context, observe func(*Unit, UnitPosition) error) (*Unit, UnitPosition, int64, error) {
@@ -70,6 +76,24 @@ func (r *Reader) Consume(ctx context.Context, cursor Cursor, apply func(Unit, Cu
 }
 
 func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply func(Unit, UnitPosition) error) error {
+	return r.consumePositioned(ctx, cursor, nil, func(unit Unit, position UnitPosition, _ UnitProducer) error {
+		return apply(unit, position)
+	})
+}
+
+// ObserveCommittedInterval reads exactly [cursor.Offset, end) from one topic ID.
+// Both bounds must delimit complete transactional Units present under READ_COMMITTED.
+func (r *Reader) ObserveCommittedInterval(ctx context.Context, cursor Cursor, end int64, observe func(Unit, UnitPosition, UnitProducer) error) error {
+	if end <= cursor.Offset {
+		return errors.New("KAFKA_JOURNAL_INTERVAL_BOUNDS")
+	}
+	if err := r.RequireTopicID(); err != nil {
+		return err
+	}
+	return r.consumePositioned(ctx, cursor, &end, observe)
+}
+
+func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requestedEnd *int64, apply func(Unit, UnitPosition, UnitProducer) error) error {
 	k := r.k
 	if cursor.Topic != k.Topic || cursor.Partition != 0 || cursor.Offset < 0 {
 		return errors.New("ANALYTICS_CURSOR_IDENTITY")
@@ -89,12 +113,22 @@ func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply fun
 	if cursor.Offset < low {
 		return errors.New("ANALYTICS_RETENTION_GAP")
 	}
+	strict := requestedEnd != nil
+	if strict {
+		if *requestedEnd > end {
+			return errors.New("KAFKA_JOURNAL_INTERVAL_NOT_COMMITTED")
+		}
+		end = *requestedEnd
+	}
 	if cursor.Offset > end || end-cursor.Offset > int64(k.maxTail) {
 		return errors.New("ANALYTICS_TAIL_LIMIT")
 	}
 	at := cursor.Offset
 	a := NewAssembler(k.maxBytes)
 	var beginOffset int64
+	var producer UnitProducer
+	lastRecordOffset := cursor.Offset - 1
+	var lastUnitEnd int64
 	for at < end {
 		if ctx.Err() != nil {
 			return errors.New("ANALYTICS_READ_DEADLINE")
@@ -121,6 +155,9 @@ func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply fun
 		if partition.LogStartOffset > at {
 			return errors.New("ANALYTICS_RETENTION_GAP")
 		}
+		if strict && (partition.LogStartOffset < 0 || partition.LogStartOffset > cursor.Offset || partition.LastStableOffset < end) {
+			return errors.New("KAFKA_JOURNAL_INTERVAL_WATERMARK_CHANGED")
+		}
 		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted()}, partition, kgo.DefaultDecompressor(), nil)
 		if fp.Err != nil {
 			return errors.New("ANALYTICS_FETCH_PARTITION")
@@ -133,6 +170,22 @@ func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply fun
 			if e != nil {
 				return e
 			}
+			if strict {
+				if record.Offset < at || record.Offset <= lastRecordOffset ||
+					lastRecordOffset < cursor.Offset && (record.Offset != cursor.Offset || f.Kind != "BEGIN") {
+					return errors.New("KAFKA_JOURNAL_INTERVAL_OFFSET")
+				}
+				lastRecordOffset = record.Offset
+				if !record.Attrs.IsTransactional() || record.ProducerID < 0 || record.ProducerEpoch < 0 {
+					return errors.New("KAFKA_JOURNAL_INTERVAL_NOT_TRANSACTIONAL")
+				}
+				actual := UnitProducer{ID: record.ProducerID, Epoch: record.ProducerEpoch}
+				if f.Kind == "BEGIN" {
+					producer = actual
+				} else if actual != producer {
+					return errors.New("KAFKA_JOURNAL_INTERVAL_PRODUCER_CONFLICT")
+				}
+			}
 			if f.Kind == "BEGIN" {
 				beginOffset = record.Offset
 			}
@@ -142,7 +195,8 @@ func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply fun
 			}
 			if unit != nil {
 				position := UnitPosition{BeginOffset: beginOffset, Cursor: Cursor{Topic: k.Topic, Partition: 0, Offset: record.Offset + 1}}
-				if e = apply(*unit, position); e != nil {
+				lastUnitEnd = position.Cursor.Offset
+				if e = apply(*unit, position, producer); e != nil {
 					return e
 				}
 			}
@@ -154,6 +208,31 @@ func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply fun
 	}
 	if a.begin != nil {
 		return errors.New("ANALYTICS_INCOMPLETE_UNIT")
+	}
+	if strict {
+		if lastUnitEnd != end {
+			return errors.New("KAFKA_JOURNAL_INTERVAL_OFFSET")
+		}
+		return k.checkCommittedIntervalWatermarks(ctx, cursor.Offset, end)
+	}
+	return nil
+}
+
+func (k *Kafka) checkCommittedIntervalWatermarks(ctx context.Context, begin, end int64) error {
+	leader, err := k.leader(ctx)
+	if err != nil {
+		return err
+	}
+	low, err := k.offset(ctx, leader, -2)
+	if err != nil {
+		return err
+	}
+	stable, err := k.offset(ctx, leader, -1)
+	if err != nil {
+		return err
+	}
+	if begin < low || stable < end {
+		return errors.New("KAFKA_JOURNAL_INTERVAL_WATERMARK_CHANGED")
 	}
 	return nil
 }

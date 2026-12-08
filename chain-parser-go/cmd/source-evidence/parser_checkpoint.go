@@ -62,10 +62,9 @@ func runParserCheckpointObservation(args []string) error {
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *configFile == "" || *referenceFile == "" || *output == "" {
 		return errors.New("EVIDENCE_PARSER_CHECKPOINT_ARGUMENTS")
 	}
-	var config parserCheckpointConfig
-	configRaw, err := readParserCheckpointFile(*configFile, 32<<10)
-	if err != nil || !decodeEvidenceJSON(configRaw, &config) {
-		return errors.New("EVIDENCE_PARSER_CHECKPOINT_CONFIG")
+	config, err := readParserCheckpointConfig(*configFile)
+	if err != nil {
+		return err
 	}
 	var ref domain.SnapshotRef
 	referenceRaw, err := readParserCheckpointFile(*referenceFile, 32<<10)
@@ -86,42 +85,85 @@ func runParserCheckpointObservation(args []string) error {
 	return writeNew(*output, append(data, '\n'))
 }
 
-func observeParserCheckpoint(config parserCheckpointConfig, directory string, ref domain.SnapshotRef) (parserCheckpointObservation, error) {
-	var report parserCheckpointObservation
+func readParserCheckpointConfig(path string) (parserCheckpointConfig, error) {
+	var config parserCheckpointConfig
+	raw, err := readParserCheckpointFile(path, 32<<10)
+	if err != nil || !decodeEvidenceJSON(raw, &config) {
+		return config, errors.New("EVIDENCE_PARSER_CHECKPOINT_CONFIG")
+	}
 	k := config.Kafka
-	if config.Version != 1 || config.PostgresDSNFile == "" || config.TimeoutMS < 1 || config.TimeoutMS > 60000 ||
+	if config.Version != 1 || config.TimeoutMS < 1 || config.TimeoutMS > 60000 ||
 		len(k.Brokers) == 0 || k.Topic == "" || k.MaxPayloadBytes < 1024 || k.MaxPayloadBytes > 64<<20 ||
 		k.MaxTailRecords < 3 || k.MaxTailRecords > 100000 {
-		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_CONFIG")
+		return config, errors.New("EVIDENCE_PARSER_CHECKPOINT_CONFIG")
 	}
-	if k.ExpectedTopicID != "" {
-		decoded, err := hex.DecodeString(k.ExpectedTopicID)
-		if err != nil || len(decoded) != 16 || strings.ToLower(k.ExpectedTopicID) != k.ExpectedTopicID {
-			return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_TOPIC_ID")
-		}
+	if k.ExpectedTopicID != "" && !checkpointHex(k.ExpectedTopicID, 16) {
+		return config, errors.New("EVIDENCE_PARSER_CHECKPOINT_TOPIC_ID")
 	}
-	resolve := func(path string) string {
-		if filepath.IsAbs(path) {
-			return path
-		}
-		return filepath.Join(directory, path)
+	return config, nil
+}
+
+func checkpointHex(value string, byteLength int) bool {
+	if len(value) != byteLength*2 || strings.ToLower(value) != value {
+		return false
 	}
-	var kafkaTLS *tls.Config
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func checkpointFilePath(directory, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(directory, path)
+}
+
+func (config parserCheckpointConfig) kafkaTLS(directory string) (*tls.Config, error) {
+	k := config.Kafka
 	if config.AllowPlaintext {
 		if k.SecurityProtocol != "PLAINTEXT" || k.TLSCAFile != "" || k.TLSCertFile != "" || k.TLSKeyFile != "" {
-			return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_TLS_PROFILE")
+			return nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_TLS_PROFILE")
 		}
-	} else {
-		if k.SecurityProtocol != "SSL" || k.TLSCAFile == "" || k.TLSCertFile == "" || k.TLSKeyFile == "" {
-			return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_TLS_PROFILE")
-		}
-		var err error
-		kafkaTLS, err = mtls.Load(resolve(k.TLSCAFile), resolve(k.TLSCertFile), resolve(k.TLSKeyFile))
-		if err != nil {
-			return report, err
-		}
+		return nil, nil
 	}
-	dsnPath := resolve(config.PostgresDSNFile)
+	if k.SecurityProtocol != "SSL" || k.TLSCAFile == "" || k.TLSCertFile == "" || k.TLSKeyFile == "" {
+		return nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_TLS_PROFILE")
+	}
+	return mtls.Load(checkpointFilePath(directory, k.TLSCAFile), checkpointFilePath(directory, k.TLSCertFile),
+		checkpointFilePath(directory, k.TLSKeyFile))
+}
+
+func (config parserCheckpointConfig) openKafka(ctx context.Context, kafkaTLS *tls.Config) (*journal.Reader, error) {
+	k := config.Kafka
+	reader, err := journal.OpenReadOnly(ctx, k.Brokers, k.Topic, k.MaxPayloadBytes, k.MaxTailRecords, kafkaTLS)
+	if err != nil {
+		return nil, err
+	}
+	if err := reader.RequireTopicID(); err != nil {
+		reader.Close()
+		return nil, err
+	}
+	if k.ExpectedTopicID != "" && reader.TopicID() != k.ExpectedTopicID {
+		reader.Close()
+		return nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_TOPIC_ID")
+	}
+	return reader, nil
+}
+
+func isParserCheckpointUnitKind(kind string) bool {
+	return kind == "ONLINE_BASELINE_COMMIT" || kind == "BLOCK_COMMIT" || kind == "REORG_COMMIT"
+}
+
+func observeParserCheckpoint(config parserCheckpointConfig, directory string, ref domain.SnapshotRef) (parserCheckpointObservation, error) {
+	var report parserCheckpointObservation
+	if config.PostgresDSNFile == "" {
+		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_CONFIG")
+	}
+	kafkaTLS, err := config.kafkaTLS(directory)
+	if err != nil {
+		return report, err
+	}
+	dsnPath := checkpointFilePath(directory, config.PostgresDSNFile)
 	dsn, err := readParserCheckpointFile(dsnPath, 8192)
 	if err != nil {
 		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_DSN")
@@ -138,18 +180,12 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 	if err != nil {
 		return report, err
 	}
-	reader, err := journal.OpenReadOnly(ctx, k.Brokers, k.Topic, k.MaxPayloadBytes, k.MaxTailRecords, kafkaTLS)
+	reader, err := config.openKafka(ctx, kafkaTLS)
 	if err != nil {
 		return report, err
 	}
 	defer reader.Close()
-	if err := reader.RequireTopicID(); err != nil {
-		return report, err
-	}
 	topicID := reader.TopicID()
-	if k.ExpectedTopicID != "" && topicID != k.ExpectedTopicID {
-		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_TOPIC_ID")
-	}
 	var position journal.UnitPosition
 	var unitKind, unitHash string
 	_, _, _, err = reader.ObserveTail(ctx, func(unit *journal.Unit, matched journal.UnitPosition) error {
@@ -159,9 +195,7 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		if unit.Snapshot.Reference != ref || unitHash != "" {
 			return errors.New("EVIDENCE_PARSER_CHECKPOINT_JOURNAL_CONFLICT")
 		}
-		switch unit.Kind {
-		case "ONLINE_BASELINE_COMMIT", "BLOCK_COMMIT", "REORG_COMMIT":
-		default:
+		if !isParserCheckpointUnitKind(unit.Kind) {
 			return errors.New("EVIDENCE_PARSER_CHECKPOINT_JOURNAL_KIND")
 		}
 		// The Reader verifies the original frame digest. The report identifies
@@ -191,7 +225,7 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		return report, errors.New("EVIDENCE_PARSER_CHECKPOINT_CLOCK_OR_DEADLINE")
 	}
 	holderHash := sha256.Sum256([]byte(holder))
-	topicHash := sha256.Sum256([]byte(k.Topic))
+	topicHash := sha256.Sum256([]byte(config.Kafka.Topic))
 	return parserCheckpointObservation{
 		Version: 1, Scope: "PARSER_COMMITTED_CHECKPOINT", Reference: ref,
 		HolderSHA256: hex.EncodeToString(holderHash[:]), TopicSHA256: hex.EncodeToString(topicHash[:]), TopicID: topicID,

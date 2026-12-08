@@ -91,4 +91,5 @@ def verify_writer_checkpoints(approval_path, approval_sha256, capture, report, m
             and old['reference']['journal_seq'] < new['reference']['journal_seq']
             and old['observation_unix_ms'][1] <= new['observation_unix_ms'][0], 'FIELD_WRITER_CHECKPOINT_ORDER')
     return dict(version=1, scope='FIELD_PARSER_WRITER_CHECKPOINTS', approval_sha256=approval_sha256,
+                observer_clock_uncertainty_ms=approval['observer_clock_uncertainty_ms'],
                 writer_checkpoint_evidence_verified=True, checkpoints=checkpoints)

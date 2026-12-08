@@ -374,7 +374,21 @@ source-evidence --observe-parser-checkpoint --config /path/to/observer.json \
   --reference /path/to/snapshot-ref.json --out /path/to/checkpoint.json
 ```
 
-输出固定实际 holder 与 topic 名称的摘要、topic ID、完整快照引用、物理 offset、规范 Unit 的摘要和观察时间区间。为 `parser_field_release.py takeover` 加 `--writer-checkpoints APPROVAL SHA256`。批准 JSON 固定 `version`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`topic_id`、`topic_sha256`、观测距离预算 `max_sample_distance_ms` 和检查点观察器的时钟误差 `observer_clock_uncertainty_ms`。`instances` 含 `old`、`new`，分别给出可信映射到已绑定实例的 `holder_sha256`、检查点文件的 `path` 和 `sha256`。相对路径从批准文件所在目录解析。结果单列两次已提交检查点和对应 STATUS 样本。整个接管区间的连续写入、故障实际执行和物理故障域继续各自验收。
+输出固定实际 holder 与 topic 名称的摘要、topic ID、完整快照引用、物理 offset、规范 Unit 的摘要和观察时间区间。为 `parser_field_release.py takeover` 加 `--writer-checkpoints APPROVAL SHA256`。批准 JSON 固定 `version`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`topic_id`、`topic_sha256`、观测距离预算 `max_sample_distance_ms` 和检查点观察器的时钟误差 `observer_clock_uncertainty_ms`。`instances` 含 `old`、`new`，分别给出可信映射到已绑定实例的 `holder_sha256`、检查点文件的 `path` 和 `sha256`。相对路径从批准文件所在目录解析。结果单列两次已提交检查点和对应 STATUS 样本。
+
+#### 复验检查点之间的 Kafka 提交
+
+等旧实例重新可达且拒绝服务的观测完成后，用同一只读观察配置归档两份检查点之间的 Kafka 提交。两份检查点均须仍在原 topic 的 `read_committed` 水位内。
+
+```sh
+source-evidence --observe-parser-journal --config /path/to/observer.json \
+  --old-checkpoint /path/to/old-checkpoint.json --new-checkpoint /path/to/new-checkpoint.json \
+  --out /path/to/writer-journal-interval.json
+```
+
+归档从旧侧 BEGIN 起读到新侧 COMMIT 为止，保留原检查点摘要、每个完整 Unit 的物理 offset、规范摘要、完整快照引用，以及 Kafka 事务记录上的 producer ID 和 epoch。验收方从可信渠道固定归档摘要，再为 `parser_field_release.py takeover` 同时传 `--writer-checkpoints APPROVAL SHA256` 和 `--writer-journal-interval APPROVAL SHA256`。区间批准目录下的 JSON 固定 `version` 为 `1`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms`、`max_archive_delay_ms` 和含 `path`、`sha256` 的 `interval`。检查点和区间观察器均须满足批准的时钟误差。归档必须晚于旧主恢复后的拒绝响应，并在现场采样结束后规定的时限内完成。
+
+区间验收核对连续逻辑序号、物理顺序、同范围的规范状态和一次写者切换。各写者的事务 producer 身份在区间内保持一致，沿用同一 producer ID 时 Kafka producer epoch 必须增加。证据覆盖两份已绑定检查点之间的提交。新检查点之后的持续写入、实际故障执行和独立物理故障域按对应现场证据验收。
 
 ### 解析接管状态复验
 
