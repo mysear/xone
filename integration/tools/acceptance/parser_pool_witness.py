@@ -12,7 +12,7 @@ from current_v2_evidence import canonical, pairs, provider_id, require, sha
 from lfj_parser_pool_witness import MAX_LFJ_BINS, read_lfj_detail
 from public_evm_window import MAX_POOL_WITNESS_BYTES, MAX_POOL_WITNESS_CALLS
 from public_rpc_smoke import abi_words, block_from_provider, decode_abi_words, rpc, rpc_wire, v3_tick_state
-from r02_public_factory_process import CASES, rpc_host_digest
+from r02_public_factory_process import CASES, archived_factory_sources, rpc_host_digest
 from slipstream_parser_pool_witness import read_slipstream_detail
 
 
@@ -28,13 +28,25 @@ SLIPSTREAM = {'aerodrome-slipstream', 'aerodrome-slipstream-context'}
 LFJ = 'lfj-lb-v21'
 
 
+def known_rpc_operator(host):
+    # Blast API was acquired and integrated into Alchemy's RPC service.
+    for domain in ('alchemy.com', 'blastapi.io'):
+        if host == domain or host.endswith('.' + domain):
+            return 'alchemy.com'
+    return host
+
+
 def endpoint_ids(case, endpoints, report):
     urls = [urlsplit(url) for url in endpoints]
     hosts = {url.hostname.rstrip('.').lower() for url in urls if url.hostname}
-    owner_hosts = {urlsplit(url).hostname.rstrip('.').lower() for url in case.sources}
+    owner_sources = archived_factory_sources(case, report.get('rpc_source_hosts_sha256'))
+    owner_hosts = {urlsplit(url).hostname.rstrip('.').lower() for url in owner_sources}
     require(len(urls) == len(hosts) == 2 and hosts.isdisjoint(owner_hosts)
             and all(url.scheme == 'https' and not (url.username or url.password or url.fragment) for url in urls),
             'PARSER_POOL_WITNESS_ENDPOINTS')
+    operators = {known_rpc_operator(host) for host in hosts}
+    require(len(operators) == 2 and operators.isdisjoint(map(known_rpc_operator, owner_hosts)),
+            'PARSER_POOL_WITNESS_OPERATORS')
     proof_host = report.get('dedicated_proof_rpc_host_sha256')
     if proof_host is not None:
         require(proof_host not in {rpc_host_digest(url) for url in endpoints}, 'PARSER_POOL_WITNESS_PROOF_ENDPOINT')

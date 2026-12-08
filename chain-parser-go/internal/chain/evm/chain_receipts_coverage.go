@@ -61,6 +61,7 @@ type SystemReceiptObservation struct {
 // canonical prefix proof never upgrades excluded observations to proven logs.
 type VerifiedReceiptCoverage struct {
 	opMessagePasserRoot           string
+	saeWindowEndBody              *ChainBlockBodyProof
 	OPRegolithFeeInputs           *OPRegolithFeeInputs       `json:"op_regolith_fee_inputs,omitempty"`
 	OPPackedFeeInputs             *OPPackedFeeInputs         `json:"op_packed_fee_inputs,omitempty"`
 	OPParentBaseFeeProven         bool                       `json:"op_parent_base_fee_proven,omitempty"`

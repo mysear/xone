@@ -15,7 +15,7 @@ from configuration import ROOT
 from current_v2_evidence import pairs, require, sha
 from launch_quote_windows import run_case
 from r01_public_catalog_solana_bank import MAX_PARSER_CAPTURE_EVIDENCE_BYTES, canonical_json_digest
-from r02_public_factory_process import CASES, V3_FACTORY_PARSER_DECODERS, probe_archive_digests
+from r02_public_factory_process import CASES, V3_FACTORY_PARSER_DECODERS, archived_factory_sources, probe_archive_digests
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -28,6 +28,7 @@ EVM_CASES = {
 SPECIALIZED_EVM_CASES = {'avalanche-lfj-follow', 'slipstream-swaps-follow'}
 PARSER_BANK_SCOPE = 'PARSER_ONLY_CONSECUTIVE_FROZEN_BANKS_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
 PARSER_HANDOFF_SCOPE = 'PARSER_ONLY_FROZEN_BANK_SCOPE_HANDOFF_WITH_FINALIZED_RPC_RECEIPT_WITNESSES'
+MAX_SOLANA_SCOPE_BYTES = 5 << 20
 BSC_PARLIA_SCOPE = 'OFFLINE_PARLIA_OWNER_FINALITY'
 BSC_OWNER_SAMPLE = 'BSC_PARLIA_COMMITTED_OWNER_SAMPLE'
 PARSER_FAULT_SCOPE = 'PARSER_STATE_READINESS_AND_FENCING'
@@ -124,6 +125,8 @@ def evm_window(report, capture, name, target):
     require(report.get('probe_controls_sha256') == probe_archive_digests(capture), 'PARSER_WINDOW_EVM_PROBE_REPLAY')
     require(report.get('probe_refresh_schedule') == (capture.get('probe_refresh_schedule') or 'startup-only'),
             'PARSER_WINDOW_EVM_PROBE_SCHEDULE')
+    require(archived_factory_sources(case, report.get('rpc_source_hosts_sha256'))
+            == archived_factory_sources(case, capture.get('rpc_source_hosts_sha256')), 'PARSER_WINDOW_EVM_RPC_SOURCES')
     require(report['absent']['status'] == 404 and report['absent']['body']['error'] == 'POOL_NOT_IN_ADMITTED_CATALOG'
             and report['admission']['catalog']['anchor']['Hash'] == case.creation_hash, 'PARSER_WINDOW_EVM_ADMISSION')
     scope = report['scope']
@@ -421,6 +424,8 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
                 'PARSER_WINDOW_SOLANA_POOL_SCOPE')
         if expected_handoff is not None:
             require(proof['pool_ids'] == expected_handoff[label], 'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')
+        elif expected_scope is not None:
+            require(proof['pool_ids'] == expected_scope, 'PARSER_WINDOW_SOLANA_EXPECTED_SCOPE')
         pool_sets.append({(pool['pool_id'], pool['protocol']) for pool in pools})
         blocks.append(block)
         proofs.append(dict(archive_checksum=proof['archive_checksum'], bank_evidence_sha256=proof['bank_evidence_sha256']))
@@ -455,14 +460,23 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
             'PARSER_WINDOW_SOLANA_MANIFEST')
     mode = 'fresh' if endpoint else 'retained'
     witness_args = ['--witness-endpoint', endpoint] if endpoint else ['--offline-witness']
+    expected_pool_ids = None
     if expected_scope is not None:
-        require(file_sha256(expected_scope) == expected_scope_digest, 'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
-        witness_args.extend(['--expected-scope-pools', str(expected_scope)])
+        from r01_public_catalog_solana_bank import parser_scope_pool_ids
+
+        with expected_scope.open('rb') as source:
+            data = source.read(MAX_SOLANA_SCOPE_BYTES + 1)
+        require(0 < len(data) <= MAX_SOLANA_SCOPE_BYTES and sha(data) == expected_scope_digest,
+                'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
+        expected_pool_ids = parser_scope_pool_ids(json.loads(data))
+        pinned_scope = directory / 'expected-scope-pools.json'
+        pinned_scope.write_bytes(data)
+        witness_args.extend(['--expected-scope-pools', str(pinned_scope)])
     expected_handoff = handoff_digest = None
     if handoff_file is not None:
         from r01_public_catalog_solana_bank import read_expected_scope_handoff
 
-        handoff_digest = bounded_file_sha256(handoff_file, 5 << 20)
+        handoff_digest = bounded_file_sha256(handoff_file, MAX_SOLANA_SCOPE_BYTES)
         expected_handoff = read_expected_scope_handoff(handoff_file)
         require(capture['scope_handoff'] == {label: canonical_json_digest(pools) for label, pools in expected_handoff.items()},
                 'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')
@@ -476,12 +490,14 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
     outcome['capture_manifest_sha256'] = manifest_digest
     if outcome['status'] == 'PASSED':
         require(read_object(path / 'capture.json', 64 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
-        require(expected_scope is None or file_sha256(expected_scope) == expected_scope_digest,
+        require(expected_scope is None or bounded_file_sha256(expected_scope, MAX_SOLANA_SCOPE_BYTES) == expected_scope_digest,
                 'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
-        require(handoff_file is None or bounded_file_sha256(handoff_file, 5 << 20) == handoff_digest,
+        require(handoff_file is None or bounded_file_sha256(handoff_file, MAX_SOLANA_SCOPE_BYTES) == handoff_digest,
                 'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
         report, report_digest = read_object(directory / 'replay/evidence.json', MAX_PARSER_CAPTURE_EVIDENCE_BYTES)
-        outcome.update(solana_window(report, capture, target, mode, expected_scope, expected_handoff), report_sha256=report_digest)
+        outcome.update(solana_window(report, capture, target, mode, expected_pool_ids, expected_handoff), report_sha256=report_digest)
+        if expected_pool_ids is not None:
+            outcome['expected_scope_sha256'] = expected_scope_digest
         if handoff_digest is not None:
             outcome['expected_handoff_sha256'] = handoff_digest
     return outcome
@@ -561,9 +577,11 @@ def stage1_evidence(matrix, outcomes, supplemental, *, required):
     for row in solana_rows:
         qualified = [runs[item['run']] for item in row['evidence']
                      if runs[item['run']].get('parent_account_state_verified') is True
-                     and runs[item['run']].get('independent_scope_list_verified') is True]
+                     and runs[item['run']].get('independent_scope_list_verified') is True
+                     and hex_digest(runs[item['run']].get('expected_scope_sha256'))]
         solana_pairs.append(dict(planned_protocol=row['planned_protocol'], qualifying_runs=[
-            dict(run=window['run'], rpc_witness_mode=window['rpc_witness_mode']) for window in qualified]))
+            dict(run=window['run'], rpc_witness_mode=window['rpc_witness_mode'],
+                 expected_scope_sha256=window['expected_scope_sha256']) for window in qualified]))
     bsc_captures = [row['run'] for row in passed_supplemental
                     if row.get('evidence_scope') == BSC_OWNER_SAMPLE and row.get('owner_receipt_verified') is True]
     handoffs = [dict(run=row['run'], rpc_witness_mode=row['rpc_witness_mode']) for row in passed_supplemental
@@ -605,11 +623,28 @@ def run_tasks(tasks, output, timeout, *, prefix=''):
     return outcomes
 
 
+def solana_scope_inputs(captures, overrides, default_scope):
+    inputs = {path.resolve(): default_scope for path in captures}
+    seen = set()
+    for capture, scope in overrides:
+        path = Path(capture).resolve()
+        require(path in inputs, '--solana-capture-scope requires a matching --solana-capture')
+        require(path not in seen, '--solana-capture-scope accepts one file per capture')
+        seen.add(path)
+        inputs[path] = Path(scope).resolve()
+    for scope in set(inputs.values()) - {None}:
+        require(not any(scope.is_relative_to(path) for path in inputs),
+                'approved Solana pool lists must be supplied outside the capture directories')
+    return inputs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='new directory for the summary and verifier outputs')
     parser.add_argument('--evm-capture', action='append', nargs=2, default=[], metavar=('CASE', 'DIRECTORY'))
     parser.add_argument('--solana-capture', action='append', type=Path, default=[])
+    parser.add_argument('--solana-capture-scope', action='append', nargs=2, default=[], metavar=('DIRECTORY', 'EXPECTED_POOLS'),
+                        help='use an independently approved JSON pool list for the matching Solana capture')
     parser.add_argument('--solana-scope-handoff', action='append', nargs=2, default=[], metavar=('CAPTURE', 'EXPECTED_SCOPES'),
                         help='reverify a Solana scope handoff against independently pinned before and after pool lists')
     parser.add_argument('--parser-acceptance-bin', '--parser-bin', dest='parser_bin', type=Path,
@@ -627,7 +662,7 @@ def main():
                         help='inventory a previously captured local fault report without rerunning it')
     parser.add_argument('--solana-auditor', type=Path, help='Solana native WAL archive auditor')
     parser.add_argument('--solana-expected-scope-pools', type=Path,
-                        help='independently approved JSON list of Solana pool IDs for the supplied windows')
+                        help='default independently approved JSON pool list for Solana captures without a per-capture list')
     parser.add_argument('--witness-endpoint', help='explicitly requery a Solana witness instead of replaying the retained responses')
     parser.add_argument('--case-timeout', type=int, default=1200)
     parser.add_argument('--require-all-windows', action='store_true', help='exit nonzero if any planned combination lacks replay evidence')
@@ -657,6 +692,15 @@ def main():
         parser.error('--witness-endpoint requires a Solana capture or scope handoff')
     if args.solana_expected_scope_pools and (not args.solana_capture or not args.solana_expected_scope_pools.is_file()):
         parser.error('--solana-expected-scope-pools requires --solana-capture and a JSON file')
+    default_scope = args.solana_expected_scope_pools
+    if default_scope is not None:
+        default_scope = default_scope.resolve()
+    try:
+        solana_scopes = solana_scope_inputs(args.solana_capture, args.solana_capture_scope, default_scope)
+        scope_digests = {scope: bounded_file_sha256(scope, MAX_SOLANA_SCOPE_BYTES)
+                         for scope in set(solana_scopes.values()) | {default_scope} if scope is not None}
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     config, config_digest = read_object(TARGETS, 128 << 10)
     targets = config['targets']
     by_chain = {target['chain_key']: target for target in targets.values()}
@@ -669,12 +713,10 @@ def main():
             ('evm_parser_sha256', args.parser_bin if args.evm_capture else None),
             ('bsc_source_evidence_sha256', args.source_evidence_bin if bsc_requested else None),
             ('solana_auditor_sha256', args.solana_auditor if solana_requested else None),
-            ('solana_expected_scope_sha256', args.solana_expected_scope_pools),
         ) if path is not None
     }
-    expected_scope = args.solana_expected_scope_pools
-    if expected_scope is not None:
-        expected_scope = expected_scope.resolve()
+    if default_scope is not None:
+        tooling['solana_expected_scope_sha256'] = scope_digests[default_scope]
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     tasks = [
@@ -682,8 +724,8 @@ def main():
         for name, path in args.evm_capture
     ] + [
         ('solana', run_solana, (path, targets['solana'], args.solana_auditor.resolve(), args.witness_endpoint,
-                                expected_scope, tooling.get('solana_expected_scope_sha256')))
-        for path in args.solana_capture
+                                scope, scope_digests.get(scope)))
+        for path, scope in solana_scopes.items()
     ]
     outcomes = run_tasks(tasks, output, args.case_timeout)
     supplemental_tasks = [

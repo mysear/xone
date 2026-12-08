@@ -219,9 +219,9 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
   --output /path/to/parser-window-results
 ```
 
-对其他窗口重复传入 `--evm-capture CASE DIRECTORY`。用 `--solana-capture DIRECTORY --solana-auditor /path/to/auditor` 加入 Solana 的两份连续 Bank，默认重验留存的独立 finalized RPC 响应。提供 `--solana-expected-scope-pools /path/to/pools.json` 可核对单独批准的池 ID 列表。完整汇总可加 `--require-all-windows`，缺少窗口时输出覆盖矩阵并返回失败。主网终局、故障恢复、范围切换及协议变体仍有各自的验收项。 [Solana Bank 采集](../chain-parser-rust/docs/normal-yellowstone-recovery.md)
+对其他窗口重复传入 `--evm-capture CASE DIRECTORY`。用 `--solana-capture DIRECTORY --solana-auditor /path/to/auditor` 加入 Solana 的两份连续 Bank，默认重验留存的独立 finalized RPC 响应。不同窗口各自批准池名单时，重复传入 `--solana-capture-scope DIRECTORY EXPECTED_POOLS`，其中目录必须已通过 `--solana-capture` 声明。共享池名单可通过 `--solana-expected-scope-pools /path/to/pools.json` 提供，适用于未单独指定名单的窗口。从采集目录之外提供批准的池名单。完整汇总可加 `--require-all-windows`，缺少窗口时输出覆盖矩阵并返回失败。主网终局、故障恢复、范围切换及协议变体仍有各自的验收项。 [Solana Bank 采集](../chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
-EVM 状态见证使用两个与该采集用例的 Parser 端点不同的 HTTPS RPC。它按末块哈希核对实际发布池的原合约状态，报告列出已核对的字段。
+EVM 状态见证使用两个 HTTPS RPC，由相互独立且不同于该采集用例 Parser 来源的运营方提供。校验拒绝已知同运营方的 Alchemy 和 Blast API 域名被用于重复作证。它按末块哈希核对实际发布池的原合约状态，报告列出已核对的字段。
 
 ```sh
 python3.11 -B integration/tools/acceptance/parser_pool_witness.py \

@@ -81,13 +81,37 @@ Solana 在 RPC 成功基线进入归档索引前校验快照与 Bank 的绑定�
 
 阶段退出仍需补齐 Base Slipstream、Arbitrum、Avalanche 和 Solana 的 7 个组合，核对其余用例的独立合约状态和重启，以及 Solana 主网同范围 Bank、范围交接、独立物理故障域与主网 SLO。各项按解析阶段门槛继续验收。
 
+### 解析阶段集中验收第四轮（2026-12-08）
+
+Arbitrum 先验证同一固定区块的历史状态和完整逐笔回执，再用两家可用来源完成正常 owner 采集、重启与离线回放。该窗口发布已纳入首批配置的 Uniswap V3 池。回放按归档记录选择已批准的来源对，兼容旧归档，并排除同批来源参与独立合约状态复核。 [采集与复验入口](integration/README.md#首批链区块解析窗口)
+
+Avalanche 在 Helicon 后使用 SAE 窗口末块自己的已验证原生正文，沿用原分支引用和读取预算，并在提交前复核末块正文与结算头。旧代码在同一真实双成员夹具下缺少末块证明，修复后通过。新主网窗口 `102537062–102537064` 的两次连续提交完成采集及严格对账。现有旧格式归档通过原生复验，事实版本和两条 V3 事件的集中流动性字段与当前版本仍有差异。 [结算末块验证](chain-parser-go/internal/chain/evm/settlement.go)
+
+Avalanche 的 LFJ 与 Uniswap V3 固定主网窗口已连续提交 48 块并成功重启，恢复后再提交两块至 `32617510`。本轮候选构建用双源归档重放该窗口，通过启动、重启和两阶段能力探测校验。首批 16 个组合累计有 12 个完成离线窗口复验，剩余 Base Slipstream 和 Solana 三个协议。 [窗口入口](integration/README.md#首批链区块解析窗口)
+
+独立状态预检发现 Blast API 与现用 Arbitrum Parser 端点之一 Alchemy 属同一运营方，已排除该见证并补充回归。随后用独立供应商完成 Arbitrum `527279496` 和 Polygon `98088501` 的正常重启末块状态核验，两链均通过原始响应离线复算。 [运营方公告](https://www.alchemy.com/blog/alchemy-acquires-bware-labs)
+
+OP Mainnet `160079823` 的重启后快照通过两家独立运营方各 26 条固定哈希 RPC 核验，覆盖 Uniswap V3 和 Velodrome。BSC `136279236` 各 25 条，覆盖 Pancake V2 和 V3。Avalanche `32617510` 各 94 条，核对 LFJ 的 13 个 bin 和 Uniswap V3 的 6 个 tick。加上此前 Ethereum、Base 以及本轮 Arbitrum、Polygon，同一候选构建已验证 12 个首批组合的独立状态和重启。 [状态见证入口](integration/README.md#首批链区块解析窗口)
+
+Solana 汇总支持各连续 Bank 窗口分别绑定批准的池清单，两份 Bank 都要逐项相符。主网验收仍需要同一 Agave 节点的冻结 Bank、对应 Yellowstone 流和独立 finalized 见证。现有重建样本可继续用于回归。 [Solana Bank 采集](chain-parser-rust/docs/normal-yellowstone-recovery.md)
+
+Base Slipstream 固定窗口的历史来源均未返回所需的 MessagePasser 原生状态证明。使用原工厂在较近 50,001 块内查询实际创池事件，未找到可替换的完整创池窗口。按设计可以增加历史回补验收，独立核验旧创建回执和工厂代码，再在近期锚点核对完整池状态、提交和重启。目前新 owner 的在线目录从近期基线起步，历史任务尚未把旧候选交给在线准入。固定窗口继续等待旧锚点证明。 [OP 原生验证](chain-parser-go/internal/chain/evm/op_withdrawals.go) · [在线目录入口](chain-parser-go/internal/service/runtime_sources_discovery.go)
+
+本轮集中运行 Python 解析验收回归 150 项，以及 Go SAE、双成员结算、分支重验和共享预算回归，全部通过。同一轮构建的 Go owner 在本机受控 PostgreSQL/Kafka 演练中通过 6 项检查，接管耗时 8,171 毫秒。 [Go 真实双成员夹具](chain-parser-go/internal/chain/evm/native_runtime_test.go) · [故障演练](integration/tools/acceptance/reorg_smoke.py)
+
+第 1 阶段仍待 Base Slipstream 固定窗口的原生证明、Solana 主网同节点证据及范围交接，以及主网 SLO、独立物理故障域和同一发布构建验收。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
 
+Git 记录从 11 月 4 日首次导入起算。11 月 10–12 日已经并行推进解析、ExactOut、Solana 路由和无签名兑换准备，前三部分的独立验收后来才按业务顺序收拢。当前解析封版耗时集中在真实来源可用性、旧归档回放及启动、重启后的证据绑定。阶段计划把这些检查前移到解析交付，计算阶段直接复用验收后的快照。
+
 下一轮由负责人按验收用例分派三件可并行的事。开发修复离线探测重放并集中处理 Go 和 Rust 回归，优先处理会拒绝全新 Solana owner 首次导入的归档字节计数校验顺序。审查核对修复后的原生证据、回执和故障保护。验收先确认并锁定同节点 Solana Bank、BSC 签名终局和独立故障域的输入及可用环境。在获得证据前继续能在本地完成的修复。记录每个失败用例的归属及复验条件，同一提交只构建一次，保留原始公开样本和失败响应供队内复用，随后集中执行受影响用例和阶段总验收。
 
 三天用于检验提速方案。第一天从已通过实时采集的 OP Mainnet 窗口入手，补录原始探测请求并验证离线复用，同时确认外部依赖和分派剩余失败。第二天集中修复并并行收集缺失证据。第三天用同一待交付提交跑严格汇总，逐项给出通过项和仍缺的证据。如果外部输入未到位，继续完成本地可验证的工作并记录对应的验收缺项。记录首次拿到可复用证据的耗时、重复采集次数和剩余失败项，决定下一轮是否扩大并行度。
+
+第四轮把固定锚点的取证预检提前到完整采集前。Arbitrum 在替代来源通过历史状态和回执预检后完成完整采集；Slipstream 的预检确认缺失具体证明，停止重复运行长窗口。后续沿用这一分工：开发修复可复现的缺口，验收锁定能提供所需响应的节点和现场环境，审查同步核对阶段门槛。已有窗口使用原始归档集中复验，只有缺失新证据的窗口重新采集。
 
 本轮已接通 EVM 无静态种子的正常冷启动。Parser 使用现有 HEAD_FIRST 尾窗预算验证创池回执，也可重验保留的规范创建证据。工厂和池身份通过校验后，在同一锚点复核依赖和实际池状态，通过正常 owner 基线提交发布首个池。保留提示若已发生分叉，由现有多端点 fork 核验确认后撤销。找不到合格候选时持续观测链头并保持池范围未就绪。 [冷启动](chain-parser-go/internal/service/runtime_sources_cold.go) · [基线提交](chain-parser-go/internal/service/service.go)
 

@@ -58,6 +58,7 @@ class FactoryCase:
     prefetch_bulk_receipts: tuple[bool, ...] = ()
     quote_successors: tuple[str, ...] = ()
     expected_slipstream_swaps: tuple[tuple[int, dict], ...] = ()
+    prior_sources: tuple[str, ...] = ()
 
 
 ETH_FACTORY = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
@@ -461,6 +462,8 @@ CASES['arbitrum-sushi-v2-discovery'] = replace(
 
 CASES['arbitrum-sushi-v2-follow'] = replace(
     CASES['arbitrum-sushi-v2'],
+    sources=('https://arbitrum.gateway.tenderly.co', 'https://arb-mainnet.g.alchemy.com/public'),
+    prior_sources=CASES['arbitrum-sushi-v2'].sources,
     prefetch_bulk_receipts=(True, False),
     quote_successors=(
         '0xb8214efa0c61a3216026b12aa7bd2262011ee0bd517a19c8f6b368e8eef42d16',
@@ -1980,6 +1983,20 @@ def rpc_host_digest(url):
     return hashlib.sha256(host.rstrip('.').lower().encode()).hexdigest()
 
 
+def factory_source_hosts(sources):
+    return [rpc_host_digest(source) for source in sources]
+
+
+def archived_factory_sources(case, hosts):
+    prior = case.prior_sources or case.sources
+    if hosts is None:
+        return prior
+    for sources in (case.sources, prior):
+        if hosts == factory_source_hosts(sources):
+            return sources
+    raise ValueError('FACTORY_RPC_ARCHIVE_SOURCE_BINDING')
+
+
 def factory_archive_digest(path):
     require(path.stat().st_size <= FACTORY_RPC_ARCHIVE_MAX, 'FACTORY_RPC_ARCHIVE_SIZE')
     checksum = hashlib.sha256()
@@ -2698,6 +2715,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         probe_digests = probe_archive_digests(archived)
         probe_refresh_schedule = archived.get('probe_refresh_schedule')
         require(probe_refresh_schedule in (None, PROBE_HEAD_STEP_SCHEDULE), 'FACTORY_PROBE_REFRESH_SCHEDULE')
+        case = replace(case, sources=archived_factory_sources(case, archived.get('rpc_source_hosts_sha256')))
         archived_receipts_mode = archived.get('receipts_mode', legacy_receipts_mode)
         require(archived_receipts_mode in (legacy_receipts_mode, receipts_mode), 'FACTORY_RPC_ARCHIVE_RECEIPTS_MODE')
         receipts_mode = archived_receipts_mode
@@ -2897,6 +2915,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                               probe_refresh_schedule=probe_refresh_schedule or 'startup-only')
             report.update(mode='parser-only', initial=initial, absent=absent, admission=admitted, scope=scope,
                           case=case_name, replayed_rpc_evidence=replay_directory is not None,
+                          rpc_source_hosts_sha256=factory_source_hosts(case.sources),
                           dedicated_proof_rpc=bool(proof_rpc), dedicated_proof_rpc_host_sha256=proof_host_digest,
                           verified_pools=[dict(pool_id=pool['pool_id'], protocol=pool['protocol'],
                                                role='discovered' if pool['pool_id'] == case.new_pool else 'existing')
@@ -2908,6 +2927,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 bundle = dict(scope=archive_scope, case=case_name, creation_hash=case.creation_hash,
                               target_hash=case.quote_hash, successor_hashes=case.quote_successors, restart_owner=restart_owner,
                               receipts_mode=receipts_mode,
+                              rpc_source_hosts_sha256=report['rpc_source_hosts_sha256'],
                               rpc_sha256=[factory_rpc_archive(out, archive_family, index, responses=rows)
                                           for index, rows in enumerate(captures)],
                               proof_rpc=dict(enabled=bool(proof_rpc), by_number=proof_rpc_block_number,

@@ -526,6 +526,49 @@ func TestNormalNativeFinalAnchorRechecksSettlingAuthority(t *testing.T) {
 		t.Fatal("final anchor ignored orphaned/tampered settling authority")
 	}
 }
+
+func TestSAESettlementBindsTheVerifiedWindowEndBody(t *testing.T) {
+	ctx := context.Background()
+	f := newNormalNativeFixture(t, "avalanche-current")
+	limits, err := NativeRuntimeLimits(f.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proof SAEExecutionProof
+	if err = json.Unmarshal(readChainReceiptArtifact(t, "avalanche-current", "settlement-multi.json"), &proof); err != nil {
+		t.Fatal(err)
+	}
+	var first, last RawBlock
+	if err = json.Unmarshal(proof.Window[0].Header, &first); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(proof.Window[len(proof.Window)-1].Header, &last); err != nil {
+		t.Fatal(err)
+	}
+	if first.Number == last.Number {
+		t.Fatal("fixture needs distinct first and last execution blocks")
+	}
+	coverage, err := VerifySAEExecutionProof(ctx, first, proof, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := blockReference(f.chain.Key, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opening := &ChainBlockBodyProof{Block: first, observedSettlement: []domain.BlockRef{pinned}}
+	for _, invalid := range []*ChainBlockBodyProof{nil, opening} {
+		if err = bindSAEWindowEndBody(&last, opening, invalid); err == nil || err.Error() != "SAE_SETTLEMENT_TERMINAL_BODY" {
+			t.Fatalf("accepted missing or foreign window-end body: %v", err)
+		}
+	}
+	if err = bindSAEWindowEndBody(&last, opening, coverage.saeWindowEndBody); err != nil {
+		t.Fatal(err)
+	}
+	if last.NativeBodyProof.Block.Hash != pinned.Hash || last.NativeBodyProof.observedSettlement[0] != pinned {
+		t.Fatal("lost the terminal body or the opening session's branch pins")
+	}
+}
 func TestNormalNativeBudgetCannotResetBetweenBodyReceiptsAndFinalAnchor(t *testing.T) {
 	f := newNormalNativeFixture(t, "arbitrum")
 	a := f.adapter(t)

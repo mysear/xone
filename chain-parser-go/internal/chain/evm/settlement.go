@@ -97,6 +97,12 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	stateBlock.NativeCoverage = coverage
 	stateBlock.CurrentStateAnchor = coverage.StateAnchor
 	stateBlock.nativeSession = b.nativeSession
+	stateBlock.nativeContext = b.nativeContext
+	if coverage.Evidence.SAE != nil {
+		if err = bindSAEWindowEndBody(&stateBlock, b.NativeBodyProof, coverage.saeWindowEndBody); err != nil {
+			return empty, nil, nil, err
+		}
+	}
 	pools, err := a.readPoolsAt(ctx, stateBlock, tip)
 	if err != nil {
 		return empty, nil, nil, err
@@ -125,6 +131,18 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 		return empty, nil, nil, err
 	}
 	return tip, pools, facts, nil
+}
+
+func bindSAEWindowEndBody(stateBlock *RawBlock, opening, terminal *ChainBlockBodyProof) error {
+	if opening == nil || terminal == nil || !sameReceiptAnchor(terminal.Block, *stateBlock) {
+		return errors.New("SAE_SETTLEMENT_TERMINAL_BODY")
+	}
+	// Retain the observed branch pins in the original read session. The final
+	// body recheck uses the terminal execution member's own verified header.
+	body := *terminal
+	body.observedSettlement = opening.observedSettlement
+	stateBlock.NativeBodyProof = &body
+	return nil
 }
 
 func SettlementFactBatch(version string, blocks []domain.FactBlock, reverted []domain.BlockRef, pools []domain.Pool) *domain.FactBatch {

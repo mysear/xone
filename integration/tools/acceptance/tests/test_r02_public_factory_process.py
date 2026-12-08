@@ -15,13 +15,29 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from r02_public_factory_process import (
-    CASES, check_probe_audit, prefetch_receipts, probe_archive_digests, proxy, rpc_request_key, slipstream_reference,
-    refresh_provider_at_head, verify_probe_archive,
+    CASES, archived_factory_sources, check_probe_audit, factory_source_hosts, prefetch_receipts,
+    probe_archive_digests, proxy, rpc_request_key, slipstream_reference, refresh_provider_at_head, verify_probe_archive,
 )
 from public_evm_window import fact_decoder_base
+from parser_pool_witness import endpoint_ids
 
 
 class CapturedRPCProxyTests(unittest.TestCase):
+    def test_replacement_sources_keep_legacy_archive_identity_and_witness_disjointness(self):
+        case = CASES['arbitrum-sushi-v2-follow']
+        current = factory_source_hosts(case.sources)
+        self.assertEqual(archived_factory_sources(case, current), case.sources)
+        self.assertEqual(archived_factory_sources(case, None), case.prior_sources)
+        with self.assertRaisesRegex(ValueError, 'FACTORY_RPC_ARCHIVE_SOURCE_BINDING'):
+            archived_factory_sources(case, list(reversed(current)))
+        with self.assertRaisesRegex(ValueError, 'PARSER_POOL_WITNESS_ENDPOINTS'):
+            endpoint_ids(case, [case.sources[1], 'https://witness.example'], {'rpc_source_hosts_sha256': current})
+        with self.assertRaisesRegex(ValueError, 'PARSER_POOL_WITNESS_OPERATORS'):
+            endpoint_ids(case, [case.prior_sources[1], 'https://witness.example'], {'rpc_source_hosts_sha256': current})
+        with self.assertRaisesRegex(ValueError, 'PARSER_POOL_WITNESS_OPERATORS'):
+            endpoint_ids(case, [case.sources[1], 'https://witness.example'], {})
+        self.assertEqual(len(endpoint_ids(case, ['https://one.example', 'https://two.example'], {})), 2)
+
     def test_full_cl_journal_keeps_the_base_protocol_decoder(self):
         for profile in ('avalanche-lfj-v21-settled-swaps/2', 'base-slipstream-swaps/1'):
             with self.subTest(profile=profile):

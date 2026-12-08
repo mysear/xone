@@ -84,6 +84,7 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 	}
 	encoded := encodedChainReceipts{}
 	var targetReceipts []Receipt
+	var windowEndBody ChainBlockBodyProof
 	var bloom types.Bloom
 	transactions := 0
 	for i, block := range proof.Window {
@@ -142,6 +143,13 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 		if start+uint64(i) == targetHeight {
 			targetReceipts = block.Receipts
 		}
+		if start+uint64(i) == end {
+			windowEndBody = ChainBlockBodyProof{
+				Block: header.Block, CanonicalBlock: header.Block, Header: block.Header, HeaderCommitment: header,
+				RawTransactions: block.RawTransactions, BodyCoverageScope: "all-header-body-transactions",
+				TransactionEncodingAuthority: "sae-verified-execution-window",
+			}
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return out, err
@@ -162,6 +170,7 @@ func VerifySAEExecutionProof(ctx context.Context, target RawBlock, proof SAEExec
 	stateBlock := headers[end-start].Block
 	out = VerifiedReceiptCoverage{
 		ChainKey: proof.ChainKey, Block: target, CanonicalBlock: target, CanonicalReceipts: targetReceipts,
+		saeWindowEndBody:    &windowEndBody,
 		CanonicalBodyProven: true, CanonicalReceiptsProven: true, WholeBlockReceiptEventsProven: true, SystemObservationCoverage: "all-evm-receipts-committed",
 		NativeSemanticsID: "avalanche-mainnet/coreth-helicon-sae@983815fd993acf846a27749b598f0fea4d876a75", ActivationID: "helicon-2026-09-22T15:00:00Z",
 		ReceiptAuthority: "sae-settling-window", ReceiptRoot: root.Hex(), WindowStart: start, WindowEnd: end,
