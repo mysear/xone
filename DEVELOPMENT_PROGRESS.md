@@ -395,6 +395,12 @@ Solana owner 将范围交接的前后发布来源与正规提交同批持久化�
 
 在受控正常 owner 测试中，槽 `104` 覆盖实时基线后，认证接口仍返回槽 `102→103` 的交接和原始发布见证。Python 使用同一份 Rust 接口响应复验批准范围和 journal，拒绝重复游标。Rust 正常 owner 的 41 项用例和 Python 56 项用例通过，Parser 与离线审计器用 Rust 1.90.0 重编通过。首批主网覆盖为 13/16，Solana 三组及范围交接仍需主网同节点采集、独立见证和批准范围。 [正常 owner 复验](integration/artifacts/local/parser-round35.zrJuW7qn/normal-owner.log) · [跨语言回执复验](integration/artifacts/local/parser-round35.zrJuW7qn/collector-receipt-verification.json)
 
+### 解析阶段集中验收第三十六轮
+
+新增首批八链常态解析 SLO 汇总。每条链用原始现场采样和实际进程回执复验同一候选构建。使用独立批准的分链政策核对状态年龄、块差和最低合格样本数，再核对八链实际共同 UTC 窗口、最大采样间隔和错误 ready。缺失、未就绪或证据不足的尝试继续计入分母。接管、恢复和独立故障域继续由各自的现场证据验收。 [八链常态 SLO](integration/README.md#首批八链解析常态-slo)
+
+受控八链夹具用真实复验程序核对原始采样、审批和回执，独立入口和首批汇总均得到相同的 522 毫秒共同观测期。定向回归覆盖串行采样、样本间隔过大、缺链、单链错误就绪以及候选和政策摘要不符。正常 Go 和 Rust Parser 的本地采集及离线复验也通过。首批主网解析覆盖为 13/16。正式常态 SLO 仍需获批八链同窗采样和生产实例回执，全面运行 SLO 仍需真实接管与资源余量记录。 [受控八链复验](integration/artifacts/local/parser-round36.nAy4WiQV/eight-chain-fixture-slo.json) · [正常进程复验](integration/artifacts/local/parser-round36.nAy4WiQV/process.log)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

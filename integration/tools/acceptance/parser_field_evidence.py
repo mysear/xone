@@ -423,7 +423,8 @@ def sample_report(reader, sample, policy, chain_path, solana):
     state_age, state_min, state_max = observed_age(status_wire, parser, uncertainty)
     after_age, after_min, after_max = observed_age(sample['status_after'], after_block, uncertainty)
     head_age, head_min, head_max = observed_age(sample['head'], head, uncertainty)
-    timing = {'sample_elapsed_ms': reader.finished_ms - status_wire['started_ms'],
+    timing = {'status_elapsed_ms': status_wire['finished_ms'] - status_wire['started_ms'],
+              'sample_elapsed_ms': reader.finished_ms - status_wire['started_ms'],
               'state_age_ms': state_age, 'state_age_min_ms': state_min, 'state_age_max_ms': state_max,
               'after_state_age_ms': after_age, 'after_state_age_min_ms': after_min, 'after_state_age_max_ms': after_max,
               'head_age_ms': head_age, 'head_age_min_ms': head_min, 'head_age_max_ms': head_max,
@@ -444,13 +445,41 @@ def sample_report(reader, sample, policy, chain_path, solana):
     else:
         result, reason = 'INCONCLUSIVE', 'STATUS_UNAVAILABLE'
     return {'result': result, 'reason': reason, 'ready': ready, 'ready_after': after_ready, 'owner_error': owner_error,
-            'started_ms': status_wire['started_ms'], 'unix_ms': status_wire['unix_ms'],
+            'started_ms': status_wire['started_ms'], 'started_unix_ms': status_wire['started_unix_ms'],
+            'unix_ms': status_wire['unix_ms'], 'sample_finished_unix_ms': reader.unix_ms,
+            'status_http_complete': status_wire['failure'] is None,
             'owner_fence': fence, 'owner_fence_after': after_fence,
             'owner_number_or_slot': parser['number_or_slot'] if parser else None,
             'owner_block_hash': parser['hash'] if parser else None,
             'witness_head_number_or_slot': head['number'] if head else head_slot,
             'witness_head_block_height': head['height'] if head else None,
             'witness_anchor_block_height': anchor['height'] if anchor else None, **timing}
+
+
+def sample_distribution(values):
+    ordered = sorted(value for value in values if value is not None)
+    count = len(ordered)
+    percentiles = {name: ordered[(count * percentile + 99) // 100 - 1] if count else None
+                   for name, percentile in (('p50', 50), ('p95', 95), ('p99', 99), ('max', 100))}
+    return {'count': count, **percentiles}
+
+
+def sampling_statistics(samples, planned_samples, solana):
+    qualified = [row for row in samples if row['result'] == 'QUALIFIED']
+    metrics = {'state_age_upper_ms': 'state_age_max_ms', 'witness_head_age_upper_ms': 'head_age_max_ms',
+               'block_lag': 'block_lag'}
+    if solana:
+        metrics['slot_lag'] = 'slot_lag'
+    return {
+        'quantile_method': 'NEAREST_RANK',
+        'verified_readiness': {'qualified_samples': len(qualified), 'planned_samples': planned_samples},
+        'qualified': {name: sample_distribution(row[key] for row in qualified) for name, key in metrics.items()},
+        # Complete HTTP responses include explicit failures such as 503. The
+        # sample span includes all evidence requests and transport failures.
+        'status_http_elapsed_ms': sample_distribution(row['status_elapsed_ms'] for row in samples
+                                                       if row['status_http_complete']),
+        'sample_elapsed_ms': sample_distribution(row['sample_elapsed_ms'] for row in samples),
+    }
 
 
 def report_capture(policy, capture, policy_sha256):
@@ -505,4 +534,5 @@ def report_capture(policy, capture, policy_sha256):
             'lag_basis': 'FINALIZED_BLOCK_HEIGHT' if solana else 'CONFIGURED_RPC_TAG_BLOCK_NUMBER',
             'native_finality_verified': False,
             'verdict': verdict, 'counts': counts, 'samples': samples, 'binding_errors': binding_errors,
+            'sampling_statistics': sampling_statistics(samples, policy['sample_count'], solana),
             'field_release_verified': False, 'physical_fault_domains_verified': False}

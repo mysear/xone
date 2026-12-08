@@ -314,6 +314,20 @@ python3.11 -B integration/tools/acceptance/parser_field_sampler.py replay \
 
 EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settlement 的原生终局证据，以及现场接管、独立物理故障域和同一发布来源，分别按阶段门槛验收。
 
+### 首批八链解析常态 SLO
+
+对首批八条链在同一获批 UTC 窗口并行采样。逐链政策仍固定确认层级、状态和见证年龄、落后块数以及最低合格样本数。跨链批准文件为 `version: 1` 的 JSON，包含 `manifest_sha256`、`targets_sha256`、`window` 与 `chains`。`window` 固定整数 `start_unix_ms`、`end_unix_ms` 和 `min_common_overlap_ms`。`chains` 以 `chain_key` 为键，每项固定 `policy_sha256`、`capture_sha256`、实例审批的 `approval_sha256` 和 `max_sample_gap_ms`。在采样前批准窗口及预算，归档后从独立渠道固定原始采样与实例审批摘要。
+
+本机输入 JSON 也以 `chain_key` 为键，每项提供 `policy`、`capture`、`approval` 路径和 `runtime_receipts`。后者为 `[文件路径, SHA256]` 数组。相对路径从输入文件所在目录解析，凭据需要的端点仍由采样命令单独提供。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_slo.py \
+  --approval /path/to/approved-campaign.json --approval-sha256 "$approved_campaign_sha256" \
+  --inputs /path/to/field-inputs.json --manifest /path/to/manifest.json
+```
+
+复验直接读取原始采样和同一候选的实例回执。时钟误差计入窗口边界和相邻间隔，所有尝试均进入样本分母。报告逐链列出错误 ready、未就绪、证据不足及合格样本，分别给出状态年龄、块差、Solana 槽差、完整状态请求耗时与整次采样耗时的分布。缺链、时间窗不足或超采样间隔会列为未能证明达标，任一错误 ready 直接失败。首批汇总可加 `--field-slo-plan APPROVAL SHA256 INPUTS`，并使用同一候选清单和摘要。常态采样结果单列为 `mainnet_steady_state_slo`，全面运行 SLO 仍需实际恢复、资源负载、日志压力和独立故障域证据。
+
 ### 现场进程发布来源复验
 
 在 Linux 上从同一份已批准的 release 候选清单分别采集 `go-parser`、`rust-parser` 和 `dex-router` 的运行证据。对演练涉及的各实例重复采集。使用进程实际绑定的地址和端口。通配监听按内核记录使用 `0.0.0.0` 或 `::`。采集账号需要在目标 PID 可见的 `/proc` 中读取该进程的可执行文件和文件描述符。容器内运行时使用目标 PID 命名空间中可见的 PID。
