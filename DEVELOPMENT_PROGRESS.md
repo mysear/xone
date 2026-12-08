@@ -57,7 +57,9 @@ Solana 动态发现扩展至已批准部署下的经典 SPL Raydium CLMM 和 Orc
 
 Base Slipstream 的动态发现窗口增加纯解析采集和离线重播。正常 Go Parser 使用固定主网窗口验证创池前不可用、原生创池和初始化回执、范围准入、复启隔离及后续四块的连续交易事实。该入口复用双源 RPC 响应留存，供阶段验收使用。此前有 11 个 EVM 组合的真实创池回执可离线重播。Base Slipstream 和 Avalanche LFJ 的动态窗口还需另行留存完整采集包。 [Slipstream 纯解析采集和重播](integration/README.md#base-aerodrome-slipstream-swap)
 
-解析封版前仍要处理两处在线链路。Solana 自动扩容或调窗目前会重建正常流，同链健康池在交接中可短暂未就绪。需要由单一 owner 保持已合格范围，并在候选范围完成真实流取证后原子晋升。BSC 已有可配置的在线 Parlia 签名最终性门禁，自动跨 epoch 锚轮换和按 owner 提交归档签名窗口仍待接线。 [Solana 正常流](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [在线 Parlia 门禁](chain-parser-go/internal/service/parlia_finality.go)
+Solana 同一运营目录内的自动扩容和调窗增加独立候选会话。旧正常会话继续处理仍合格的池。候选完成首个 Bank 的原生账户证明和配置要求的独立最终性见证后，只有共享父 Bank 仍与当前 owner 引用一致时才交接。候选原始帧由同一正式 WAL 依次确认，再由唯一 owner 提交。候选落后或未通过预核验时，旧正常会话可继续处理。真实断流、分叉、失租和缺证沿用撤权门禁。 [候选预热](chain-parser-rust/crates/solana-ingest/src/scope_prewarm.rs) · [正常流交接](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
+
+BSC 在线 Parlia 支持通过原子更新的签名窗口索引换锚。旧窗口须授权新 epoch 锚，新窗口须覆盖旧签名最终化水位和已提交区块。Parser 先持久化固定信任根、新锚及水位，再继续发布。在线换锚的主网联验、按 owner 提交归档签名窗口仍待完成。 [在线换锚](chain-parser-go/internal/service/parlia_rotation.go) · [轮换配置](integration/README.md#bsc-parlia-finality)
 
 2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 

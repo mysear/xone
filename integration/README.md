@@ -66,7 +66,19 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 在 `chain-parser-go` 下可用 `go run ./cmd/verify-parlia-window --headers "$proof_file" --anchor "$anchor_hash" --anchor-height "$anchor_height" --refresh-rpc "$rpc_url" --refresh-interval 5s` 从已核对的 epoch 开始续采。命令在替换文件前校验签名和既有最终化头，采集失败时保留上一次有效文件。省略 `--refresh-interval` 执行一次刷新。
 
-轮换信任锚前，先生成新锚对应的签名窗口，再运行 `go run ./cmd/verify-parlia-window --headers "$next_proof" --anchor "$next_anchor" --previous-headers "$previous_proof" --previous-anchor "$previous_anchor"`。旧窗口必须已最终化新锚，新窗口必须覆盖旧窗口最终化头的完整区块引用。验证完成后可用新的 `anchor_hash` 和 `proof_file` 重启 Parser。
+可用 `go run ./cmd/verify-parlia-window --headers "$next_proof" --anchor "$next_anchor" --previous-headers "$previous_proof" --previous-anchor "$previous_anchor"` 独立核验两个签名窗口。在线换锚使用 `rotation_file` 指向窗口索引，链配置中的 `anchor_hash` 保持为最初独立核对的固定信任根。索引包含 1 至 8 个窗口，每项填写与索引同目录的证明文件名。前驱窗口提供其文件字节的 SHA-256，末窗可用同一续采命令原子刷新。
+
+```json
+{
+  "version": 1,
+  "windows": [
+    {"anchor_hash": "<固定信任根>", "proof_file": "previous.ndjson", "sha256": "<64 位十六进制摘要>"},
+    {"anchor_hash": "<新 epoch 锚哈希>", "proof_file": "current.ndjson"}
+  ]
+}
+```
+
+先准备全部证明文件，再原子替换索引。旧窗口必须已最终化新锚，新窗口必须覆盖旧签名最终化头和该 owner 已提交的区块引用。Parser 持久化新锚和水位后才使用新窗口。持久化之后，可将索引缩短到当前已接受的锚开头。停机太久而无法取得覆盖旧提交的新窗口时，该链继续等待可验证的证据。
 
 指定 `--max-finalized-age-seconds` 可为本次公开窗口设置基线年龄上限。在线 owner、首末池状态复核和离线回放使用同一时限，报告的 `max_baseline_age_ms` 记录实际配置值。省略时使用开发配置的 20 分钟。
 

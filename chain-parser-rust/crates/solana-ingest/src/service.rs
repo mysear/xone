@@ -21,6 +21,8 @@ use xone_kafka_transport::Unit;
 use xone_observability::{now_ms, Logger};
 #[path = "normal_stream.rs"]
 mod normal_stream;
+#[path = "scope_prewarm.rs"]
+mod scope_prewarm;
 pub use normal_stream::{StreamEvidence, StreamStatus};
 #[path = "catalog_discovery.rs"]
 mod catalog_discovery;
@@ -767,7 +769,7 @@ impl Parser {
         if *self.stream_stop.borrow() {
             return Err(err("CHAIN_NOT_READY"));
         }
-        if self.source.is_none() && self.config.config.yellowstone.contains_key(chain) {
+        let stream = if self.source.is_none() && self.config.config.yellowstone.contains_key(chain) {
             let status = self.stream_status(chain)?;
             if status.phase != "LIVE" {
                 return Err(err("CHAIN_NOT_READY"));
@@ -779,28 +781,26 @@ impl Parser {
                 .iter()
                 .find(|c| c.key == chain)
                 .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-            let identity = self.stream_catalog_identity(original)?;
-            if identity.as_deref() != Some(&status.catalog_identity) {
-                return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
-            }
-        }
-        self.stores
+            Some((original, status))
+        } else {
+            None
+        };
+        let snapshot = self.stores
             .get(chain)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?
             .current()
-            .ok_or_else(|| err("CHAIN_NOT_READY"))
-            .and_then(|snapshot| {
-                if self.source.is_none()
-                    && self.config.config.yellowstone.contains_key(chain)
-                    && now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
-                        > self.config.config.startup.max_baseline_age_ms
-                {
-                    return Err(err("BASELINE_TOO_OLD"));
-                }
-                Ok(snapshot)
-            })
+            .ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        if let Some((original, status)) = stream {
+            self.check_serving_receipt(original, &snapshot, &status)?;
+            if now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
+                > self.config.config.startup.max_baseline_age_ms
+            {
+                return Err(err("BASELINE_TOO_OLD"));
+            }
+        }
+        Ok(snapshot)
     }
 }
 fn failure(e: xone_domain::Error) -> (StatusCode, Json<Value>) {

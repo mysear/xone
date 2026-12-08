@@ -606,6 +606,18 @@ versions within its own session. An older receipt without usable native evidence
 can establish a HEAD_FIRST baseline. Conflicting contents for a provable shared
 parent are rejected, including during HEAD_FIRST.
 
+When the approved operator catalog is unchanged, the normal owner can start a
+second Yellowstone session for an expanded or moved scope. The existing
+session stays authoritative for the unchanged pools while the candidate checks
+its first Bank within the configured replay and stream budgets. No candidate
+frame enters the official WAL until the old session is at a complete Bank and
+the candidate still identifies the exact current owner parent. The normal
+owner then captures the candidate's original frames and repeats validation
+before changing the published scope. If the old session advances first, the
+candidate can retry from its newer parent. Actual source failure, conflicting
+finality, lease loss and missing old Bank proof still use the regular readiness
+and revocation gates.
+
 ## WAL checkpoint and whole-segment retention
 
 Only `Store::committed_wal` can mint the normal committed capability from the

@@ -1,6 +1,7 @@
 //! Normal Parser-owned public Yellowstone ingestion. All owner publication goes
 //! through Parser::commit_snapshot; raw receipts and independent proofs are separate.
 use super::*;
+use super::scope_prewarm::PrewarmedScope;
 use super::scope_transition::{
     previous_scope, reconstruct_committed_scope, verify_parent_transition, ScopeTransitionProof,
 };
@@ -12,7 +13,7 @@ use crate::{
     yellowstone::{Subscription, TransportConfig},
 };
 use serde::{Deserialize, Serialize};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::{collections::VecDeque, ops::Bound::{Excluded, Unbounded}};
 use xone_config::{YellowstoneConfig, YellowstoneSourceConfig};
 use xone_domain::SnapshotRef;
 
@@ -30,6 +31,8 @@ pub struct StreamStatus {
     pub replay_records: u64,
     pub replay_sufficient: bool,
     pub session_committed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_scope_session: Option<String>,
     pub requested_from_slot: Option<u64>,
     pub replay_first_available_slot: Option<u64>,
     pub received_bank_slot: Option<u64>,
@@ -52,6 +55,24 @@ struct ReplayedScopeTransition {
     proof: ScopeTransitionProof,
     previous_manifest: BankManifest,
     previous_catalog: AdmittedCatalog,
+}
+
+struct ScopePrewarmTask {
+    session_id: String,
+    identity: String,
+    pool_ids: Vec<String>,
+    handle: tokio::task::JoinHandle<Result<PrewarmedScope>>,
+}
+
+impl Drop for ScopePrewarmTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+enum StreamInput {
+    Captured(CapturedFrame),
+    Prewarmed(Result<PrewarmedScope>),
 }
 /// Stored inside Snapshot.source so the existing prepared Unit, local owner DB,
 /// Kafka JournalUnit and bootstrap all bind the same immutable evidence hashes.
@@ -124,7 +145,7 @@ impl SourceRegistration {
         result.refresh()?;
         Ok(result)
     }
-    fn refresh(&mut self) -> Result<()> {
+    pub(super) fn refresh(&mut self) -> Result<()> {
         let now = now_ms();
         if self.body["expires_ms"].as_u64().unwrap_or(0) > now.saturating_add(self.ttl / 2) {
             return Ok(());
@@ -169,26 +190,30 @@ impl Parser {
         let admitted = self.validate_admitted_catalog(chain, &runtime.catalog)?;
         Ok((admitted, Some(runtime.catalog.identity()?), runtime.tracked_pool_slots()))
     }
-    pub(super) fn stream_catalog_identity(&self, chain: &Chain) -> Result<Option<String>> {
-        self.config
-            .config
-            .yellowstone
-            .get(&chain.key)
-            .map(|cfg| {
-                self.load_runtime_catalog(chain, cfg)?.catalog.identity()
-            })
-            .transpose()
-    }
-    fn check_effective_catalog(&self, chain: &Chain, cfg: &YellowstoneConfig, identity: &str, operator_identity: &str) -> Result<super::catalog_discovery::RuntimeCatalog> {
+    fn same_operator_catalog(&self, chain: &Chain, cfg: &YellowstoneConfig, operator_identity: &str) -> Result<super::catalog_discovery::RuntimeCatalog> {
         let runtime = self.load_runtime_catalog(chain, cfg)?;
-        if runtime.catalog.identity()? == identity {
-            return Ok(runtime);
+        if runtime.operator_identity != operator_identity {
+            return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
         }
-        Err(err(if runtime.operator_identity == operator_identity {
-            "STREAM_QUALIFIED_CATALOG_CHANGED"
-        } else {
-            "STREAM_ADMITTED_CATALOG_CHANGED"
-        }))
+        Ok(runtime)
+    }
+
+    pub(super) fn check_serving_receipt(&self, chain: &Chain, snapshot: &Snapshot, status: &StreamStatus) -> Result<()> {
+        let cfg = &self.config.config.yellowstone[&chain.key];
+        let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
+            .map_err(|_| err("STREAM_OWNER_EVIDENCE_REQUIRED"))?;
+        let authorized = AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?;
+        if !status.session_committed
+            || status.session_id != evidence.session_id
+            || status.source_id != evidence.source_id
+            || status.wal_generation != evidence.wal_generation
+            || status.committed_cursor != evidence.wal_cursor
+            || status.catalog_identity != evidence.catalog_identity
+            || evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity) != &authorized.identity()?
+        {
+            return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+        }
+        Ok(())
     }
 
     fn pending_scope_replay(&self, chain: &Chain, cfg: &YellowstoneConfig) -> Result<bool> {
@@ -313,6 +338,28 @@ impl Parser {
         let proof = verify_parent_transition(&previous.reference, previous_evidence, &old, &manifest, target, cfg.max_stream_updates, check)?;
         Ok(ReplayedScopeTransition { proof, previous_manifest: manifest, previous_catalog: catalog })
     }
+    fn check_prewarmed_scope(
+        &self,
+        chain: &Chain,
+        cfg: &YellowstoneConfig,
+        path: &std::path::Path,
+        candidate: &PrewarmedScope,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let current = self.current(&chain.key)?;
+        if candidate.previous != current.reference || candidate.first_bank.parent_hash != current.reference.block.hash {
+            return Err(err("STREAM_PREWARM_ANCHOR_CHANGED"));
+        }
+        let old: StreamEvidence = serde_json::from_str(&current.source)
+            .map_err(|_| err("STREAM_OWNER_EVIDENCE_REQUIRED"))?;
+        let runtime = self.same_operator_catalog(chain, cfg, old.operator_catalog_identity.as_ref().unwrap_or(&old.catalog_identity))?;
+        let desired = self.scope_target(chain, &runtime.catalog.chain(chain), &runtime.tracked_pool_slots())?;
+        if candidate.catalog_identity != runtime.catalog.identity()? || candidate.pool_ids != pool_ids(&desired) {
+            return Err(err("STREAM_PREWARM_SCOPE_CHANGED"));
+        }
+        self.prove_replayed_scope(chain, cfg, path, &current, &old, &candidate.first_proof, stop)?;
+        Ok(())
+    }
     pub(super) fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
         let chain = catalog.chain(chain);
         let mut validated = self.config.config.clone();
@@ -330,6 +377,14 @@ impl Parser {
         chain: &Chain,
         snapshot: &Snapshot,
     ) -> Result<()> {
+        self.validate_stream_evidence(chain, snapshot, false)
+    }
+
+    pub(super) fn validate_applied_stream_publication(&self, chain: &Chain, snapshot: &Snapshot) -> Result<()> {
+        self.validate_stream_evidence(chain, snapshot, true)
+    }
+
+    fn validate_stream_evidence(&self, chain: &Chain, snapshot: &Snapshot, applied: bool) -> Result<()> {
         if self.source.is_some() {
             return Ok(());
         }
@@ -338,14 +393,37 @@ impl Parser {
         };
         let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
             .map_err(|_| err("STREAM_OWNER_EVIDENCE_REQUIRED"))?;
-        let identity = self.stream_catalog_identity(chain)?;
+        let runtime = self.same_operator_catalog(
+            chain, cfg, evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity),
+        )?;
         if evidence.version != 1
             || evidence.proto_commit != PROJECTION_SCHEMA_COMMIT
             || !cfg.has_source(&evidence.source_id)
             || evidence.wal_cursor == 0
-            || identity.as_deref() != Some(&evidence.catalog_identity)
         {
             return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+        }
+        if runtime.catalog.identity()? != evidence.catalog_identity {
+            let durable = self.stores[&chain.key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+                .persisted_snapshot()?.ok_or_else(|| err("STREAM_OWNER_EVIDENCE_CHANGED"))?;
+            let serving = self.stream_status(&chain.key)?;
+            if serving.session_id != evidence.session_id || serving.source_id != evidence.source_id
+                || serving.wal_generation != evidence.wal_generation || serving.catalog_identity != evidence.catalog_identity
+                || serving.committed_cursor >= evidence.wal_cursor
+            {
+                return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+            }
+            if applied {
+                if durable.reference != snapshot.reference || durable.source != snapshot.source {
+                    return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+                }
+            } else {
+                self.check_serving_receipt(chain, &durable, &serving)?;
+                if !chain.pools.iter().all(|pool| durable.pools.iter().any(|old| old.pool_id == pool.id)) {
+                    return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+                }
+            }
+            check_unchanged_pools(chain, &runtime.catalog)?;
         }
         if !cfg.finalized_witness_rpc_urls.is_empty()
             && evidence.finalized_witness.as_ref().is_none_or(|witness| {
@@ -376,6 +454,7 @@ impl Parser {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
         let mut try_replay = self.pending_scope_replay(chain, cfg).unwrap_or(false);
+        let mut prewarmed = None;
         let primary = cfg.primary_source();
         let sources: Vec<_> = std::iter::once(&primary).chain(&cfg.failover_sources).collect();
         let mut source_index = 0;
@@ -387,13 +466,16 @@ impl Parser {
                 break;
             }
             let source = sources[source_index];
-            self.stream_update(&chain.key, |s| {
-                s.phase = "CONNECTING".into();
-                s.session_committed = false;
-                s.received_bank_slot = None;
-                s.complete_bank_slot = None;
-                s.source_id = source.source_id.clone();
-            });
+            if prewarmed.is_none() {
+                self.stream_update(&chain.key, |s| {
+                    s.phase = "CONNECTING".into();
+                    s.session_committed = false;
+                    s.pending_scope_session = None;
+                    s.received_bank_slot = None;
+                    s.complete_bank_slot = None;
+                    s.source_id = source.source_id.clone();
+                });
+            }
             let defer_expired_replay = sources.len() > 1 && !replay_peers_exhausted;
             let result = self
                 .stream_connection(
@@ -403,8 +485,14 @@ impl Parser {
                     &mut stop,
                     try_replay,
                     defer_expired_replay,
+                    &mut prewarmed,
                 )
                 .await;
+            if prewarmed.is_some() && result.as_ref().is_err_and(|e| e.0 == "STREAM_SCOPE_PREWARMED") && !*stop.borrow() {
+                try_replay = true;
+                continue;
+            }
+            prewarmed = None;
             let was_live = self
                 .stream_status(&chain.key)
                 .is_ok_and(|s| s.session_committed);
@@ -412,6 +500,7 @@ impl Parser {
             // owner actor. Kafka publication, if started, must settle under it.
             self.stream_update(&chain.key, |s| {
                 s.phase = "HEAD_FIRST_REQUIRED".into();
+                s.pending_scope_session = None;
                 s.last_error = result.as_ref().err().map_or(String::new(), |e| e.0.clone());
             });
             {
@@ -586,7 +675,10 @@ impl Parser {
         stop: &mut tokio::sync::watch::Receiver<bool>,
         try_replay: bool,
         defer_expired_replay: bool,
+        next_connection: &mut Option<PrewarmedScope>,
     ) -> Result<()> {
+        let prewarmed = next_connection.take();
+        let planned_handoff = prewarmed.is_some();
         let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
         {
             let _actor = self.chain_actors[&chain.key].lock().await;
@@ -682,10 +774,10 @@ impl Parser {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| err("YELLOWSTONE_SESSION_CLOCK"))?
             .as_nanos();
-        let session_id = format!(
+        let session_id = prewarmed.as_ref().map(|candidate| candidate.session_id.clone()).unwrap_or_else(|| format!(
             "wal-{generation:016x}-{nonce:032x}-{:x}",
             std::process::id()
-        );
+        ));
         let from = if try_replay && !projection_failed && pending <= cfg.max_replay_records as u64 {
             let store = self.stores[&chain.key]
                 .lock()
@@ -715,7 +807,7 @@ impl Parser {
         } else {
             None
         };
-        self.stream_update(&chain.key, |s| {
+        if !planned_handoff { self.stream_update(&chain.key, |s| {
             s.session_id = session_id.clone();
             s.wal_generation = generation;
             s.captured_cursor = wal.len();
@@ -726,7 +818,7 @@ impl Parser {
             s.replay_sufficient = false;
             s.requested_from_slot = from;
             s.replay_first_available_slot = None;
-        });
+        }); }
         let mut retained_estimate = wal.retained_bytes() as u64;
         let max_capture_bytes = cfg
             .archive_retention
@@ -740,41 +832,55 @@ impl Parser {
             let super::catalog_discovery::RuntimeCatalog { catalog, operator_identity, discovered, .. } = runtime;
             let identity = catalog.identity()?;
             let admitted = self.validate_admitted_catalog(chain, &catalog)?;
-            let target = self.scope_target(chain, &admitted, &target_ids)?;
-            let mut registration = None;
-            let register = |effective_from_slot: Option<u64>| {
-                if defer_expired_replay && from.is_some() && effective_from_slot.is_none() {
-                    return Err(err("STREAM_SOURCE_REPLAY_EXPIRED"));
+            let mut serving_target = self.scope_target(chain, &admitted, &target_ids)?;
+            let expected_first = prewarmed.as_ref().map(|candidate| {
+                Ok::<_, xone_domain::Error>((candidate.first_proof.manifest.bank.anchor().bank, xone_domain::hash(&candidate.first_proof.manifest)?))
+            }).transpose()?;
+            let (mut subscription, mut native_request, mut prepared_frames) = if let Some(candidate) = prewarmed {
+                if candidate.catalog_identity != identity || candidate.pool_ids != pool_ids(&serving_target)
+                    || from != candidate.previous.block.number_or_slot.checked_add(1)
+                    || self.stores[&chain.key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+                        .persisted_snapshot()?.is_none_or(|snapshot| snapshot.reference != candidate.previous)
+                {
+                    return Err(err("STREAM_PREWARM_ANCHOR_CHANGED"));
                 }
-                registration = Some(SourceRegistration::open(
-                    self, &target, source, (&catalog, &identity), &session_id, effective_from_slot,
-                )?);
-                Ok(())
+                (candidate.subscription, candidate.registration, candidate.frames)
+            } else {
+                let mut registration = None;
+                let register = |effective_from_slot: Option<u64>| {
+                    if defer_expired_replay && from.is_some() && effective_from_slot.is_none() {
+                        return Err(err("STREAM_SOURCE_REPLAY_EXPIRED"));
+                    }
+                    registration = Some(SourceRegistration::open(
+                        self, &serving_target, source, (&catalog, &identity), &session_id, effective_from_slot,
+                    )?);
+                    Ok(())
+                };
+                let token = read_optional_token(self, source)?;
+                let transport = TransportConfig {
+                    endpoint: source.endpoint.clone(),
+                    source_id: source.source_id.clone(),
+                    connect_timeout_ms: cfg.connect_timeout_ms,
+                    idle_timeout_ms: cfg.idle_timeout_ms,
+                    max_frame_bytes: cfg.max_frame_bytes,
+                    allow_loopback_plaintext: source.allow_loopback_plaintext,
+                };
+                let subscription = tokio::select! {
+                    biased;
+                    _ = stop.changed() => { return Ok(()); }
+                    result = Subscription::connect_finalized_registered(
+                        transport, session_id.clone(), token.as_deref(), from, register,
+                    ) => { result? }
+                };
+                (subscription, registration.ok_or_else(|| err("NATIVE_SOURCE_REQUEST_IO"))?, VecDeque::new())
             };
-            let token = read_optional_token(self, source)?;
-            let transport = TransportConfig {
-                endpoint: source.endpoint.clone(),
-                source_id: source.source_id.clone(),
-                connect_timeout_ms: cfg.connect_timeout_ms,
-                idle_timeout_ms: cfg.idle_timeout_ms,
-                max_frame_bytes: cfg.max_frame_bytes,
-                allow_loopback_plaintext: source.allow_loopback_plaintext,
-            };
-            let mut subscription = tokio::select! {
-                biased;
-                _ = stop.changed() => { return Ok(()); }
-                result = Subscription::connect_finalized_registered(
-                    transport, session_id.clone(), token.as_deref(), from, register,
-                ) => { result? }
-            };
-            let mut native_request = registration.ok_or_else(|| err("NATIVE_SOURCE_REQUEST_IO"))?;
             let (effective_from, first_available) = subscription.replay_window();
             let replay_expired = from.is_some() && effective_from.is_none();
             let from = effective_from;
-            self.stream_update(&chain.key, |s| {
+            if !planned_handoff { self.stream_update(&chain.key, |s| {
                 s.requested_from_slot = from;
                 s.replay_first_available_slot = first_available;
-            });
+            }); }
             let mut assembler: Option<StreamAssembler> = None;
             let mut assembly_scope = std::collections::BTreeSet::new();
             let mut proofs = BTreeMap::<BankId, PendingBank>::new();
@@ -785,6 +891,9 @@ impl Parser {
             let mut initial_parent = None;
             let mut initial_scope_transition = None;
             let mut expired_head_first_through = None;
+            let mut prewarm_task: Option<ScopePrewarmTask> = None;
+            let mut prewarm_retry = tokio::time::Instant::now();
+            let mut old_tail_clean = true;
             let mut finalized_block_deadline = None;
             // Only cursors are held here. The exact buffered frames already
             // belong to this source session in the same bounded WAL.
@@ -875,13 +984,75 @@ impl Parser {
                     return Ok(());
                 }
                 native_request.refresh()?;
-                let buffered_sequence = buffered.next();
-                let record = {
-                    let capture = async {
-                        match buffered_sequence {
-                            Some(sequence) => writer.read_captured(sequence).await,
-                            None => subscription.capture_next(&writer).await,
+                let runtime = self.same_operator_catalog(chain, cfg, &operator_identity)?;
+                let desired_identity = runtime.catalog.identity()?;
+                let desired = self.scope_target(chain, &runtime.catalog.chain(chain), &runtime.tracked_pool_slots())?;
+                let desired_ids = pool_ids(&desired);
+                let desired_scope = crate::rpc::required_scope(&desired)?.iter()
+                    .map(|key| crate::bank_manifest::key(key)).collect::<Result<BTreeSet<_>>>()?;
+                let scope_changed = desired_identity != identity || (assembler.is_some() && !desired_scope.is_subset(&assembly_scope));
+                if !scope_changed || prewarm_task.as_ref().is_some_and(|task| task.identity != desired_identity || task.pool_ids != desired_ids) {
+                    if prewarm_task.take().is_some() {
+                        self.stream_update(&chain.key, |s| s.pending_scope_session = None);
+                    }
+                }
+                if scope_changed {
+                    if !published_in_session
+                        || self.stream_status(&chain.key)?.phase == "AWAITING_STATIC_WINDOW"
+                        || (!old_tail_clean && intermediate_manifests.len() >= cfg.max_stream_slots.saturating_sub(1))
+                    {
+                        return Err(err("STREAM_QUALIFIED_CATALOG_CHANGED"));
+                    }
+                    if prewarm_task.is_none() && tokio::time::Instant::now() >= prewarm_retry {
+                        if !self.pending_scope_replay(chain, cfg)? {
+                            return Err(err("STREAM_SCOPE_CHANGED"));
                         }
+                        if let Ok(previous) = self.current(&chain.key) {
+                            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                .map_err(|_| err("YELLOWSTONE_SESSION_CLOCK"))?.as_nanos();
+                            let candidate_session = format!("scope-{generation:016x}-{nonce:032x}-{:x}", std::process::id());
+                            let parser = self.clone();
+                            let owner_chain = chain.clone();
+                            let candidate_cfg = cfg.clone();
+                            let candidate_source = source.clone();
+                            let registration_session = candidate_session.clone();
+                            let catalog = runtime.catalog.clone();
+                            let handle = tokio::spawn(async move {
+                                parser.prewarm_scope(&owner_chain, &candidate_cfg, &candidate_source, desired, catalog, previous.reference, registration_session).await
+                            });
+                            prewarm_task = Some(ScopePrewarmTask { session_id: candidate_session, identity: desired_identity, pool_ids: desired_ids, handle });
+                            self.stream_update(&chain.key, |s| {
+                                s.pending_scope_session = prewarm_task.as_ref().map(|task| task.session_id.clone());
+                            });
+                        }
+                    }
+                } else {
+                    serving_target = desired;
+                }
+                let target = serving_target.clone();
+                let buffered_sequence = buffered.next();
+                if planned_handoff && !published_in_session && prepared_frames.is_empty() && buffered_sequence.is_none() {
+                    return Err(err("STREAM_PREWARM_INCOMPLETE"));
+                }
+                let input = {
+                    let capture = async {
+                        if let Some(sequence) = buffered_sequence {
+                            return writer.read_captured(sequence).await.map(StreamInput::Captured);
+                        }
+                        if let Some(frame) = prepared_frames.pop_front() {
+                            return writer.capture(frame).await.map(StreamInput::Captured);
+                        }
+                        if let Some(task) = prewarm_task.as_mut().filter(|_| old_tail_clean && proofs.is_empty() && intermediate_manifests.is_empty()) {
+                            // Waiting on raw receive can be cancelled without sealing
+                            // the WAL. Immediately capture any frame it returns.
+                            let raw = tokio::select! {
+                                biased;
+                                result = &mut task.handle => return Ok(StreamInput::Prewarmed(result.unwrap_or_else(|_| Err(err("STREAM_PREWARM_WORKER"))))),
+                                result = subscription.receive_raw_frame() => result?,
+                            };
+                            return writer.capture(raw).await.map(StreamInput::Captured);
+                        }
+                        subscription.capture_next(&writer).await.map(StreamInput::Captured)
                     };
                     tokio::pin!(capture);
                     let (deadline, reason) = stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover);
@@ -892,6 +1063,35 @@ impl Parser {
                             _ = tokio::time::sleep_until(deadline) => return Err(err(reason)),
                             _ = refresh.tick() => native_request.refresh()?,
                             result = &mut capture => break result?,
+                        }
+                    }
+                };
+                let record = match input {
+                    StreamInput::Captured(record) => record,
+                    StreamInput::Prewarmed(candidate) => {
+                        prewarm_task = None;
+                        let candidate = candidate.and_then(|candidate| {
+                            self.check_prewarmed_scope(chain, cfg, &path, &candidate, stop)?;
+                            let status = self.stream_status(&chain.key)?;
+                            if status.captured_cursor.saturating_add(candidate.frames.len() as u64) > wal_limits.max_records as u64
+                                || candidate.frames.iter().fold(retained_estimate, |n, frame| n.saturating_add(frame.protobuf.len() as u64 + 4096))
+                                    > max_capture_bytes.min(wal_limits.max_total_bytes as u64)
+                            {
+                                return Err(err("STREAM_PREWARM_WAL_BUDGET"));
+                            }
+                            Ok(candidate)
+                        });
+                        match candidate {
+                            Ok(candidate) => {
+                                *next_connection = Some(candidate);
+                                return Err(err("STREAM_SCOPE_PREWARMED"));
+                            }
+                            Err(error) => {
+                                self.stream_update(&chain.key, |s| s.pending_scope_session = None);
+                                self.logger.event("warn", "stream_scope_prewarm_deferred", json!({"chain_key":chain.key,"error_code":error.0}));
+                                prewarm_retry = tokio::time::Instant::now() + Duration::from_millis(cfg.reconnect_delay_ms);
+                                continue 'receive_session;
+                            }
                         }
                     }
                 };
@@ -920,8 +1120,6 @@ impl Parser {
                 if buffered_sequence.is_none() {
                     subscription.respond_to_ping(&record)?;
                 }
-                let runtime = self.check_effective_catalog(chain, cfg, &identity, &operator_identity)?;
-                let target = self.scope_target(chain, &admitted, &runtime.tracked_pool_slots())?;
                 let requested_accounts = crate::rpc::required_scope(&target)?;
                 let requested_scope = requested_accounts.iter()
                     .map(|id| crate::bank_manifest::key(id)).collect::<Result<std::collections::BTreeSet<_>>>()?;
@@ -939,6 +1137,7 @@ impl Parser {
                 }
                 let bank = event.bank().cloned();
                 if let Some(bank) = bank {
+                    old_tail_clean = false;
                     self.stream_update(&chain.key, |s| {
                         s.received_bank_slot = s.received_bank_slot.max(Some(bank.slot));
                     });
@@ -997,7 +1196,7 @@ impl Parser {
                                     &path, cfg, &target, &catalog, &record.frame.source, &bank,
                                 ) {
                                     Ok(proof) => Some(proof),
-                                    Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => None,
+                                    Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" && !(planned_handoff && !published_in_session) => None,
                                     Err(error) => return Err(error),
                                 };
                             }
@@ -1182,6 +1381,13 @@ impl Parser {
                                 }
                             }
                         };
+                        if !published_in_session {
+                            if let Some((expected_bank, digest)) = &expected_first {
+                                if &bank != expected_bank || &xone_domain::hash(&proof.manifest)? != digest {
+                                    return Err(err("STREAM_PREWARM_MANIFEST_CHANGED"));
+                                }
+                            }
+                        }
                         if proofs
                             .values()
                             .map(|pending| pending.proof.retained_bytes)
@@ -1230,7 +1436,7 @@ impl Parser {
                 };
                 a.admit_captured(&record, event)?;
                 if proofs.values().map(|pending|pending.proof.retained_bytes).sum::<usize>().checked_add(a.usage().bytes).is_none_or(|n|n>cfg.max_stream_bytes){return Err(err("STREAM_COMBINED_BUFFER_LIMIT"));}
-                if a.pending_barrier() {
+                if a.pending_barrier() && (!planned_handoff || published_in_session) {
                     self.stream_update(&chain.key, |s| s.phase = "ASSEMBLING_UNCERTAIN".into());
                 }
                 while let Some(committed) = a.commit_next()? {
@@ -1282,7 +1488,9 @@ impl Parser {
                     let finalized_witness = if cfg.finalized_witness_rpc_urls.is_empty() {
                         None
                     } else {
-                        self.stream_update(&chain.key, |s| s.phase = "AWAITING_FINALIZED_WITNESS".into());
+                        if !planned_handoff || published_in_session {
+                            self.stream_update(&chain.key, |s| s.phase = "AWAITING_FINALIZED_WITNESS".into());
+                        }
                         let witness_budget = Duration::from_millis(cfg.connect_timeout_ms.min(cfg.idle_timeout_ms));
                         let witness_deadline = (tokio::time::Instant::now() + witness_budget)
                             .min(stream_bank_deadline(finalized_block_deadline, bank_progress_deadline, has_failover).0);
@@ -1302,10 +1510,23 @@ impl Parser {
                     if *stop.borrow() {
                         return Ok(());
                     }
-                    self.check_effective_catalog(chain, cfg, &identity, &operator_identity)?;
+                    let latest = self.same_operator_catalog(chain, cfg, &operator_identity)?;
+                    let latest_identity = latest.catalog.identity()?;
                     let mut target = target.clone();
+                    if latest_identity != identity {
+                        if !published_in_session {
+                            return Err(err("STREAM_QUALIFIED_CATALOG_CHANGED"));
+                        }
+                        let mut healthy = Vec::new();
+                        for pool in std::mem::take(&mut target.pools) {
+                            if unchanged_pool(&pool, &latest.catalog)? {
+                                healthy.push(pool);
+                            }
+                        }
+                        target.pools = healthy;
+                    }
                     let unavailable_static = self.observe_static_windows(
-                        chain, cfg, &target, &identity, &record.frame.source.source_id, &committed, finalized_witness.as_ref(),
+                        chain, cfg, &target, &latest_identity, &record.frame.source.source_id, &committed, finalized_witness.as_ref(),
                     )?;
                     target.pools.retain(|pool| !unavailable_static.contains(&pool.id));
                     crate::rpc::filter_discovered_pools(&mut target, &committed, proof.manifest.timestamp_ms, &discovered);
@@ -1487,7 +1708,9 @@ impl Parser {
                             .map_err(|_| err("SCOPE_CACHE_LOCK"))?
                             .insert(chain.key.clone(), material);
                     }
+                    let transferred_scope = planned_handoff && !published_in_session;
                     published_in_session = true;
+                    old_tail_clean = proofs.is_empty() && buffered.is_empty() && !a.pending_barrier();
                     bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
                     let publish_timestamp_ms = now_ms();
                     let native_refs=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.active_manifest_refs()?;
@@ -1500,6 +1723,12 @@ impl Parser {
                         // the owner receipt so cached scope cannot supersede it.
                         s.phase = if should_rotate { "DRAIN_AND_MARK_UNCERTAIN" } else { "LIVE" }.into();
                         s.session_committed = true;
+                        s.session_id = session_id.clone();
+                        s.wal_generation = generation;
+                        s.requested_from_slot = from;
+                        s.replay_first_available_slot = first_available;
+                        s.replay_records = replay_records;
+                        if transferred_scope { s.pending_scope_session = None; }
                         s.replay_sufficient = replay_sufficient;
                         s.last_error.clear();
                         s.committed_cursor = committed_wal.cursor.sequence;
@@ -1526,10 +1755,12 @@ impl Parser {
         }.await;
         // Seal live visibility before any bounded drain wait: an unacknowledged
         // write may still finish durably, but can no longer sustain online scope.
-        self.stream_update(&chain.key, |s| {
-            s.phase = "DRAIN_AND_MARK_UNCERTAIN".into();
-            s.buffered_frames = 0;
-        });
+        if next_connection.is_none() {
+            self.stream_update(&chain.key, |s| {
+                s.phase = "DRAIN_AND_MARK_UNCERTAIN".into();
+                s.buffered_frames = 0;
+            });
+        }
         // Never open a replacement while the previous worker still owns RocksDB.
         writer.close().await?;
         self.ingest_refs[&chain.key]
@@ -1757,7 +1988,27 @@ fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {
         Err(err("BANK_MANIFEST_STALE"))
     }
 }
-fn read_optional_token(parser: &Parser, source: &YellowstoneSourceConfig) -> Result<Option<String>> {
+fn pool_ids(chain: &Chain) -> Vec<String> {
+    chain.pools.iter().map(|pool| pool.id.clone()).collect()
+}
+
+fn unchanged_pool(pool: &xone_config::PoolConfig, catalog: &AdmittedCatalog) -> Result<bool> {
+    let Some(latest) = catalog.pools.iter().find(|latest| latest.id == pool.id) else {
+        return Ok(false);
+    };
+    Ok(xone_domain::hash(latest)? == xone_domain::hash(pool)?)
+}
+
+fn check_unchanged_pools(chain: &Chain, catalog: &AdmittedCatalog) -> Result<()> {
+    for pool in &chain.pools {
+        if !unchanged_pool(pool, catalog)? {
+            return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn read_optional_token(parser: &Parser, source: &YellowstoneSourceConfig) -> Result<Option<String>> {
     use std::io::Read;
     let Some(path) = &source.token_file else {
         return Ok(None);

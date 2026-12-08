@@ -331,6 +331,10 @@ impl Subscription {
     /// Respond only after the strict projection of this durable receipt. The
     /// pinned upstream SubscribeRequest.ping is tag 9 (id=1); no filter changes.
     pub fn respond_to_ping(&self, receipt: &CapturedFrame) -> Result<()> {
+        self.respond_to_uncommitted_ping(&receipt.frame)
+    }
+
+    pub(crate) fn respond_to_uncommitted_ping(&self, frame: &RawFrame) -> Result<()> {
         #[derive(Clone, PartialEq, Message)]
         struct Empty {}
         #[derive(Clone, PartialEq, Message)]
@@ -338,7 +342,7 @@ impl Subscription {
             #[prost(message, optional, tag = "6")]
             ping: Option<Empty>,
         }
-        let update = Probe::decode(receipt.frame.protobuf.as_slice())
+        let update = Probe::decode(frame.protobuf.as_slice())
             .map_err(|_| err("YELLOWSTONE_PING_FORMAT"))?;
         if update.ping.is_some() {
             use tokio::sync::mpsc::error::TrySendError;

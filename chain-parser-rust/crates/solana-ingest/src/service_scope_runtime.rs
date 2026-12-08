@@ -99,6 +99,7 @@ impl Parser {
         let status = self.stream_status(&original.key)?;
         if status.phase != "LIVE"
             || !status.session_committed
+            || status.pending_scope_session.is_some()
             || status.session_id != material.receipt.frame.source.session_id
             || status.wal_generation != material.receipt.wal_generation
             || status.committed_cursor != material.receipt.cursor.sequence
@@ -478,7 +479,7 @@ impl Parser {
                self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.apply_prepared(cursor)?;
                // Final I/O is followed by both real authority and original bank freshness.
                self.check_owner_authority(chain,lease.as_ref()).await?;
-               self.validate_stream_publication(chain,&unit.snapshot)?;
+               self.validate_applied_stream_publication(chain,&unit.snapshot)?;
                Ok::<_,xone_domain::Error>(())
               }.await;
               if result.is_err(){if let Ok(mut store)=self.stores[&chain.key].lock(){store.mark_uncertain();}}

@@ -7,8 +7,9 @@ import (
 )
 
 type ParliaFinalityConfig struct {
-	AnchorHash string `json:"anchor_hash"`
-	ProofFile  string `json:"proof_file"`
+	AnchorHash   string `json:"anchor_hash"`
+	ProofFile    string `json:"proof_file,omitempty"`
+	RotationFile string `json:"rotation_file,omitempty"`
 }
 
 func (p *ParliaFinalityConfig) valid(c Chain, service string) bool {
@@ -20,5 +21,16 @@ func (p *ParliaFinalityConfig) valid(c Chain, service string) bool {
 		return false
 	}
 	_, err := hex.DecodeString(p.AnchorHash[2:])
-	return err == nil && strings.TrimSpace(p.ProofFile) != "" && p.ProofFile != "." && filepath.Clean(p.ProofFile) == p.ProofFile
+	if err != nil {
+		return false
+	}
+	if p.RotationFile == "" {
+		return validParliaConfigPath(p.ProofFile)
+	}
+	return validParliaConfigPath(p.RotationFile) &&
+		(p.ProofFile == "" || validParliaConfigPath(p.ProofFile) && p.RotationFile != p.ProofFile)
+}
+
+func validParliaConfigPath(path string) bool {
+	return strings.TrimSpace(path) != "" && path != "." && filepath.Clean(path) == path
 }

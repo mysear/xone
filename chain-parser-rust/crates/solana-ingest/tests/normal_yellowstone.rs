@@ -3569,7 +3569,7 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     let stream = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
     stream.connect_timeout_ms = 2_000;
     stream.idle_timeout_ms = 3_000;
-    stream.max_wal_records = 9;
+    stream.max_wal_records = 10;
     stream.max_replay_records = 8;
     let mut pool = h.catalog.pools[0].clone();
     let old = pool.id.clone();
@@ -3681,7 +3681,7 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         "a smaller certified bank cannot invent the new pool"
     );
     c.send.send(Ok(bytes(6, &[]))).await.unwrap();
-    let next = h.connection().await;
+    let mut next = h.connection().await;
     assert_ne!(c.session, next.session);
     assert_eq!(next.request.from_slot, Some(102));
     let request: Value = serde_json::from_slice(
@@ -3709,16 +3709,52 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     old_session_proof.session_id.clone_from(&c.session);
     h.save_manifest(&old_session_proof);
     h.send_block(&next, 102, true).await;
+    // A candidate ping confirms that the session received both Bank frames.
+    // Its responses grant no owner or WAL publication authority.
+    next.send.send(Ok(bytes(6, &[]))).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), next.client_requests.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        vec![0x4a, 0x02, 0x08, 0x01]
+    );
     wait(&parser, |s| {
-        s.session_id == next.session && s.phase == "AWAITING_NATIVE_MANIFEST"
+        s.pending_scope_session.as_deref() == Some(next.session.as_str())
+            && s.phase == "LIVE"
+            && s.session_id == c.session
+            && s.published_bank_slot == Some(101)
     })
     .await;
-    assert_eq!(baseline(&url).await.status(), 503);
+    let pending: Value = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending["reference"], before["reference"]);
+    assert_eq!(pending["pools"], before["pools"]);
+    assert_eq!(pending["pools"][0]["pool_id"], old);
+    let pending_new_pool = reqwest::Client::new()
+        .post(format!(
+            "{url}/internal/chains/solana:localnet/ensure-pool-scope"
+        ))
+        .json(&json!({"pool_ids":[id],"expected_online_generation":before["reference"]["online_generation"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pending_new_pool.status(), 503);
+    assert_eq!(
+        pending_new_pool.json::<Value>().await.unwrap()["error"],
+        "POOL_SCOPE_STREAM_RECOVERY_PENDING"
+    );
 
     h.save_manifest(&replayed);
     wait(&parser, |s| {
         s.session_id == next.session
             && s.phase == "LIVE"
+            && s.pending_scope_session.is_none()
             && s.published_bank_slot == Some(102)
             && s.replay_sufficient
     })
@@ -3741,7 +3777,11 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         current["online_generation"].as_u64().unwrap()
             > previous["online_generation"].as_u64().unwrap()
     );
-    assert!(current["journal_seq"].as_u64().unwrap() > previous["journal_seq"].as_u64().unwrap());
+    assert_eq!(
+        current["journal_seq"].as_u64().unwrap(),
+        previous["journal_seq"].as_u64().unwrap() + 1,
+        "scope promotion must not insert an intervening revocation"
+    );
     assert_eq!(after["history_gaps"], before["history_gaps"]);
     let source: Value = serde_json::from_str(after["source"].as_str().unwrap()).unwrap();
     let transition = &source["scope_transition"];

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -37,38 +38,75 @@ func (v *parliaOwnerView) check(block domain.BlockRef) error {
 
 func (s *Service) parliaContext(ctx context.Context, ch config.Chain) (context.Context, *parliaOwnerView, error) {
 	policy := ch.ParliaFinality
+	if ch.Key != "evm:56" && policy == nil {
+		return ctx, nil, nil
+	}
+	store := s.stores[ch.Key]
+	if store == nil {
+		return ctx, nil, errors.New("PARLIA_OWNER_STORE_REQUIRED")
+	}
+	saved, err := store.ReadParliaFinalityState()
+	if err != nil {
+		return ctx, nil, err
+	}
+	if len(saved) != 0 && (policy == nil || policy.RotationFile == "") {
+		return ctx, nil, errors.New("PARLIA_ROTATION_CONFIG_REQUIRED")
+	}
 	if policy == nil {
 		return ctx, nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, err
 	}
-	data, err := evm.ReadParliaProof(s.cfg.Resolve(policy.ProofFile))
+	var view *parliaOwnerView
+	if policy.RotationFile != "" {
+		view, err = s.parliaRotatedView(ctx, ch, saved)
+	} else {
+		view, err = s.readParliaOwnerWindow(ctx, evm.ParliaRotationWindow{
+			AnchorHash: common.HexToHash(policy.AnchorHash), ProofFile: s.cfg.Resolve(policy.ProofFile),
+		})
+		if err == nil {
+			err = checkParliaOwnerFloor(view, store.DurableRef().Block)
+		}
+	}
 	if err != nil {
-		return ctx, nil, errors.New("PARLIA_OWNER_PROOF_FILE")
-	}
-	anchor := common.HexToHash(policy.AnchorHash)
-	digest := sha256.Sum256(data)
-	view := s.parliaProof.Load()
-	if view == nil || view.digest != digest || view.proof.Anchor.Hash != anchor {
-		proof, err := evm.VerifyParliaWindow(ctx, bytes.NewReader(data), anchor)
-		if err != nil {
-			return ctx, nil, err
-		}
-		view = &parliaOwnerView{proof: proof, digest: digest, maxAge: s.cfg.Config.Startup.MaxAge}
-	}
-	if err := view.check(view.proof.FinalizedReference()); err != nil {
 		return ctx, nil, err
-	}
-	floor := s.stores[ch.Key].DurableRef().Block
-	if floor.ChainKey != "" {
-		if err := view.check(floor); err != nil {
-			return ctx, nil, errors.New("PARLIA_FINALITY_DURABLE_CONFLICT")
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, err
 	}
 	s.parliaProof.Store(view)
 	return context.WithValue(ctx, parliaOwnerKey{}, view), view, nil
+}
+
+func (s *Service) readParliaOwnerWindow(ctx context.Context, window evm.ParliaRotationWindow) (*parliaOwnerView, error) {
+	data, err := evm.ReadParliaProof(window.ProofFile)
+	if err != nil {
+		return nil, errors.New("PARLIA_OWNER_PROOF_FILE")
+	}
+	digest := sha256.Sum256(data)
+	if window.SHA256 != "" && window.SHA256 != hex.EncodeToString(digest[:]) {
+		return nil, errors.New("PARLIA_ROTATION_PROOF_DIGEST")
+	}
+	view := s.parliaProof.Load()
+	if view == nil || view.digest != digest || view.proof.Anchor.Hash != window.AnchorHash {
+		proof, err := evm.VerifyParliaWindow(ctx, bytes.NewReader(data), window.AnchorHash)
+		if err != nil {
+			return nil, err
+		}
+		view = &parliaOwnerView{proof: proof, digest: digest, maxAge: s.cfg.Config.Startup.MaxAge}
+	}
+	return view, nil
+}
+
+func checkParliaOwnerFloor(view *parliaOwnerView, floor domain.BlockRef) error {
+	if err := view.check(view.proof.FinalizedReference()); err != nil {
+		return err
+	}
+	if floor.ChainKey != "" {
+		if err := view.check(floor); err != nil {
+			return errors.New("PARLIA_FINALITY_DURABLE_CONFLICT")
+		}
+	}
+	return nil
 }

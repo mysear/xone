@@ -2752,14 +2752,23 @@ pub fn project_yellowstone(
     record: &CapturedFrame,
     limits: StreamLimits,
 ) -> Result<YellowstoneEvent> {
+    project_uncommitted_yellowstone(&record.frame, limits)
+}
+
+/// A candidate can preflight its payload without a WAL receipt. Only the
+/// owner capture path can feed a durable `Admission::Live`.
+pub(crate) fn project_uncommitted_yellowstone(
+    frame: &RawFrame,
+    limits: StreamLimits,
+) -> Result<YellowstoneEvent> {
     if limits.max_bytes == 0
         || limits.max_updates == 0
         || limits.max_slots == 0
-        || record.frame.protobuf.len() > limits.max_bytes
+        || frame.protobuf.len() > limits.max_bytes
     {
         return Err(err("STREAM_PROJECTION_LIMIT"));
     }
-    let f = fields(&record.frame.protobuf, limits)?;
+    let f = fields(&frame.protobuf, limits)?;
     f.allowed(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])?;
     let updates =
         f.0.iter()
