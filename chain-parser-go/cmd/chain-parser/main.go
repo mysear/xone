@@ -48,6 +48,16 @@ func run() error {
 	if e != nil {
 		return e
 	}
+	chainKey, hasChainKey := os.LookupEnv("XONE_EXPECTED_CHAIN_KEY")
+	chainOwner, hasChainOwner := os.LookupEnv("XONE_EXPECTED_CHAIN_OWNER")
+	chainGenesis, hasChainGenesis := os.LookupEnv("XONE_EXPECTED_CHAIN_GENESIS")
+	if hasChainKey || hasChainOwner || hasChainGenesis {
+		chains := cfg.Config.Chains
+		if cfg.Config.Service.Role != "online" || len(chains) != 1 ||
+			chains[0].Key != chainKey || chains[0].Owner != chainOwner || chains[0].Genesis != chainGenesis {
+			return fmt.Errorf("WORKLOAD_CHAIN_CONFIG_MISMATCH")
+		}
+	}
 	if *scanFrom != "" && *latestSpan == "" {
 		return fmt.Errorf("INVALID_CLI")
 	}

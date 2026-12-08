@@ -28,7 +28,7 @@
 |---|---|---|
 | Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。 | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
 | Base Slipstream 旧固定窗口 | 由覆盖两高度的归档节点取得块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明。先将 EIP-1186 原始证明与固定块状态根核对。 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
-| 接管与独立故障域 | 获批候选部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
+| 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
 
 计算需用到但目前仍缺的源状态，归入解析待办。依赖解析交付的公式、路由和执行工作保留在第 2、3 阶段的排期。下方历次工作包和计算优先记录作为既有实现及验证的索引，当前调度以本节为准。
@@ -787,6 +787,20 @@ Router 可从已载入的 QuoteView 导出原始池状态。EVM 交付快照按�
 使用提交 `e83ef7cf` 重新编译同一组 Go 验收二进制。八个留存主网窗口的同例重启和双源状态通过，独立 BSC 签名 owner 回执通过，严格主网矩阵仍为 13/16。随后将本次重放产生的 15 个池在本地编码后交给本轮 Router，八组的解码值均与原始双源证据一致。受控样本在相同引用和池身份下同时改动 Bootstrap 和 Unit 的价格，独立状态校验拒绝。Go 和 Rust 两份留存本地真实 Kafka 检查点的四份原件已逐个复验和复制。Python 99 项、Rust 检查点 6 项、Router 构建、共享契约与服务边界通过。 [主网矩阵](integration/artifacts/local/parser-round79/replay/stage1-mainnet/summary.json) · [交付联验](integration/artifacts/local/parser-round79/checked-router-delivery.json)
 
 Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 个 Git 证据对象和 9,320 个留存文件，两个老状态根均未匹配。此轮确认过的其他高度原生证明继续保留，旧窗仍需覆盖原高度的归档来源。Solana 三个主网组合、现场故障和八链同窗 SLO 原件仍待补齐。 [旧状态根审计](integration/artifacts/local/parser-round79/base/trie-scan.json)
+
+### 解析阶段集中验收第八十轮（2026-12-09）
+
+新增首批八链的 Kubernetes 候选部署入口。每链在两个可用区分别放置 Parser 和 Router 副本。Parser 使用独立持久卷，Router 使用独立临时卷。Parser 探针检查 mTLS，启动和存活与接流就绪分开。三个服务按声明校验单链、owner 和创世指纹，拒绝同运行时的 Secret 串链。启动时将 Pod 名和 UID 分别绑定消费和租约身份，在内存卷以 `0400` 保存 PostgreSQL DSN。 [部署与配置](deploy/kubernetes/README.md)
+
+最终候选清单的 80 个对象通过 Kubernetes v1.34.1 OpenAPI 离线校验，16 组跨区放置与 32 个工作负载的链身份核对通过。重复 Secret、错误创世指纹及同区部署负例被拒绝。三个正常服务二进制的 13 项配置检查及启动脚本的 6 项检查通过。隔离 Linux 容器中的 12 个实际 mTLS 探针用例、20 个既有放置测试，以及共享协议、契约和服务边界通过。 [清单校验](integration/artifacts/local/parser-round80/acceptance/final/schema-report.json) · [放置及链身份](integration/artifacts/local/parser-round80/acceptance/final/placement-report.json) · [探针](integration/artifacts/local/parser-round80/mtls-probe/result.json) · [正常服务](integration/artifacts/local/parser-round80/acceptance/native-startup-report.json) · [启动器](integration/artifacts/local/parser-round80/acceptance/launcher-report.json)
+
+本轮为本地候选部署验证。集群准入、实际调度、CSI 跨区能力和获批故障演练仍待现场取证。Solana Bank 交换的两份 PVC 必须都支持跨区并发使用，并在获批单区故障时保持存活区可挂载。保留的主网组合仍为 13/16。Solana 三个主网组合、Base 旧窗证明、现场独立故障域及八链同窗 SLO 继续作为解析封版待办。
+
+### 第八十轮交付效率复盘（2026-12-09）
+
+早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
+
+负责人按当前阶段的退出条件合并开发，只为已有原始输入或可重现缺陷分派开发工作。验收工程师并行确认四项外部输入的交付人、原件、最早可用窗口和预检结果。缺证据的路径停在具体缺项，拿到新输入后再启动长流程。同一批只为受影响服务构建候选，先执行短负例和配置预检，再并行复用有原件的长窗口，最后在同一候选上做阶段验收。第十一轮相同归档从 691 秒缩短到 482 秒。本轮清单预检提前发现了串链就绪风险，现场候选部署增加了可复验入口。三天内衡量首份可复验证据用时、重复构建次数和阶段退出项关闭数，外部输入到位时间单列。
 
 ### 交付效率复盘（2026-12-08）
 
@@ -2295,7 +2309,7 @@ Avalanche 恢复后继续提交 `32617509–32617510`。Router 在代次 4 的 j
 |WP14|执行计划与calldata|§28.16|PARTIAL_LOCAL|caller/recipient/滑点/截止/快照/策略进入plan hash、单路径V2 ABI构造、目标白名单拒绝；Edge绑定protocol，V3/其他协议路径不能误编码为V2 router calldata；新增singleton profile只生成指示性计划，明确拒绝套V2 calldata，专属执行器/settlement未实现；T32新增标准V2单hop完整BOUND信封/执行器身份/精确calldata与本地独立执行绑定，限定本地验收通过；截至阶段84已完成21/61限定执行准备，Meteora/Pump/Raydium/Orca经典SPL单池的显式ATA/WSOL、unsigned wire、独立SBF和钱包回执按各批范围验证|限定Solana单池准备/签名/广播/回执和v2-complete EVM准备已实现；其余协议执行适配、通用多hop/拆单DAG、资金授权/完整费用/ExactOut退款组合、受审计执行器及EVM钱包交易闭环仍需完成；生产VERIFIED保持关闭|
 |WP15|独立交易仿真|§28.17|PARTIAL_LOCAL|验证接口明确拒绝无后端的VERIFIED；固定blockHash eth_call仅标RPC_CALL_CHECKED；新增Shanghai单hop V2的严格REVM本地状态DB、独立真实余额差、执行预算与可终止子进程接口，原合约全状态差分、双副本故障恢复、全量及双审通过限定本地验收；阶段58–84限定Solana原SBF/Token-CPI、实际wire/收款差和钱包回执按独立批次验证|可信历史bank、生产独立验证、多链hardfork/L2费用、未覆盖协议/多池/拆单仿真与规模化容量仍缺，VERIFIED保持关闭|
 |WP16|报价API、认证、配额及质量语义|§28.18|PARTIAL_LOCAL|FAST指示性ExactIn、字符串金额、鉴权、单凭据配额、并发/期限、single-flight、证据、缓存版本、旧quote build拒绝；新增认证simulate API、缓存前后新鲜度复核、实际余额/费用/worker证据。两种报价和无地址估算均执行 `allowSources`，当前可用来源为 `local-amm`，13 项 HTTP 测试通过|多租户独立额度、statePolicy 请求契约、任意仿真隔离、成本完整性、VERIFIED可执行闭环与完整业务成功率SLO待完成|
-|WP17|多副本、高可用、监控与发布|§28.19|PARTIAL_LOCAL|进程health/startup/按链状态、SIGTERM、日志/报价低基数指标、三个独立Dockerfile及本地compose|多区主备、PG/Kafka故障/磁盘满/节点或区丢失演练、OTel、灰度/发布控制与生产readiness待完成|
+|WP17|多副本、高可用、监控与发布|§28.19|PARTIAL_LOCAL|进程health/startup/按链状态、SIGTERM、日志/报价低基数指标、本地compose、[首批八链双区候选清单](deploy/kubernetes/README.md)及离线预检|现场多区主备、PG/Kafka故障/磁盘满/节点或区丢失演练、OTel、灰度/发布控制与生产readiness待完成|
 |WP18|第二与第三条EVM链|§28.20|PARTIAL_LOCAL|七条 EVM 主网以正式 Go 解析器发布指定池的 finalized 快照。六个新增部署的同高度合约状态与快照一致。已验证每链独立启动、工作队列和租约|逐协议版本与升级审计、各链 hardfork 和 Gas/原生币费用差异、同时负载下缓存与预算隔离及逐链生产 SLO 仍待验收|
 |WP19|分析事件与worker基础|§28.21|PARTIAL_LOCAL|现有Go解析二进制analytics角色已接只读Kafka有限Job及显式常驻journal-continuous模式；持久cursor、topic身份、事实去重、毒消息暂停及失败状态checkpoint已实现；不占用在线KV/PG|持续调度/取消/故障停止与实际重启已验；持久DLQ/raw回放、ClickHouse重试/发布、跨插件隔离配额与故障验收待完成|
 |WP20|Solana数据与执行适配|§28.22|PARTIAL_LOCAL|Rust RocksDB、账户依赖/完成屏障、来源session/write_version隔离、skipped范围验证；RPC整批限定布局CPMM数据解码；固定6d7a0f82动态费独立profile，classicSPL/backedWSOL、fee0/1/2、seed0..65535及mandatoryextension，原解析/分段exact-in和41真实PG-Kafka双router检查通过；本批限定范围整体验收通过；正常Solana RPC原始响应证据WAL、独立耐久head/损坏封闭与重启新会话验证通过；当前RPC分片bootstrap、失败整批丢弃/切源重新采集、全scope/报价快照引用及WAL新会话恢复局部验证完成；经典SPL静态费Orca/Raydium奖励增长及完整后状态已由联合批次局部验证；本批新增固定Orca原FeeRateManager的逐group/时间/波动原native差分，限定adaptive在线解析由本批独立版本完成；其他组合未完成；本批新增经典SPL三fixed数组/未初始化奖励的Orca adaptive账户解析及正常分派；其余组合和完整SBF执行待补；新增独立adaptive-rewards版classic SPL/三fixed数组/完整Oracle/初始化奖励增长与跨tick状态，20原bank及双router/13故障恢复限定验收通过；新增classic SPL/完整Oracle/三完整dynamic或fixed混合数组与初始化奖励的解析/报价/双副本限定验收；normal tonic/帧WAL/manifest/owner发布桥与认证scope控制已接本地持久后端；截至阶段84的Meteora/Pump/Raydium/Orca执行范围以逐批表为准|真实同源Yellowstone连续性/fork/补洞资格、完整版本化bank与动态scope联验、订单/奖励领取/Token2022交叉及未覆盖协议版本、生产CU/账户锁/交易负载仍待完成|

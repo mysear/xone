@@ -21,6 +21,7 @@ async fn run() -> xone_domain::Result<()> {
     }
     let (path, check) = xone_config::cli_args()?;
     let config = xone_config::load(path, "dex-router")?;
+    config.validate_workload_chain()?;
     if check {
         println!(
             "{}",

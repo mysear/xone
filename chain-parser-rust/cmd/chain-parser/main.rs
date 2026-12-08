@@ -11,6 +11,7 @@ async fn main() {
 async fn run() -> xone_domain::Result<()> {
     let (path, check) = xone_config::cli_args()?;
     let config = xone_config::load(path, "chain-parser-rust")?;
+    config.validate_workload_chain()?;
     if config.config.control.backend == "postgres" {
         let secret = config.control_secret_path();
         let directory = secret.parent().ok_or_else(|| xone_domain::err("CONFIG_PATH"))?;

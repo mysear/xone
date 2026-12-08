@@ -3287,6 +3287,26 @@ fn valid_private_listener(listen: &str) -> bool {
 }
 
 impl ConfigSnapshot {
+    pub fn validate_workload_chain(&self) -> Result<()> {
+        use std::ffi::OsStr;
+
+        let key = std::env::var_os("XONE_EXPECTED_CHAIN_KEY");
+        let owner = std::env::var_os("XONE_EXPECTED_CHAIN_OWNER");
+        let genesis = std::env::var_os("XONE_EXPECTED_CHAIN_GENESIS");
+        if key.is_none() && owner.is_none() && genesis.is_none() {
+            return Ok(());
+        }
+        if self.config.service.role == "online"
+            && matches!(self.config.chains.as_slice(), [chain]
+                if key.as_deref() == Some(OsStr::new(&chain.key))
+                    && owner.as_deref() == Some(OsStr::new(&chain.owner_service))
+                    && genesis.as_deref() == Some(OsStr::new(&chain.genesis_hash)))
+        {
+            return Ok(());
+        }
+        Err(err("WORKLOAD_CHAIN_CONFIG_MISMATCH"))
+    }
+
     pub fn resolve(&self, p: &str) -> PathBuf {
         self.root.join(p)
     }
