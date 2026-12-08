@@ -4,15 +4,9 @@ use super::*;
 // broker. The runner tears down that broker and its topics after the test.
 const BAD_TOPIC: &str = "test.rust-startup-post-open-a";
 const GOOD_TOPIC: &str = "test.rust-startup-post-open-b";
+const FINALIZED_TAKEOVER_TOPIC: &str = "test.rust-finalized-rpc-takeover";
 
-fn configure_authority(
-    cfg: &mut ConfigSnapshot,
-    instance: String,
-    a: &Chain,
-    topic_a: &str,
-    b: &Chain,
-    topic_b: &str,
-) {
+fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&Chain, &str)]) {
     let dsn_path =
         std::env::var("XONE_AUTHORITY_TEST_DSN_FILE").expect("isolated PG DSN file required");
     let broker = std::env::var("XONE_AUTHORITY_TEST_BROKER").expect("isolated Kafka required");
@@ -28,11 +22,122 @@ fn configure_authority(
     cfg.config.control.min_commit_remaining_ms = 7_000;
     cfg.config.journal.transport = "kafka".into();
     cfg.config.journal.kafka.brokers = vec![broker];
-    cfg.config.journal.kafka.topics = BTreeMap::from([
-        (a.key.clone(), topic_a.into()),
-        (b.key.clone(), topic_b.into()),
-    ]);
+    cfg.config.journal.kafka.topics = topics
+        .iter()
+        .map(|(chain, topic)| (chain.key.clone(), (*topic).into()))
+        .collect();
     cfg.config.journal.kafka.transaction_timeout_ms = 4_000;
+}
+
+async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
+    let brokers = parser.config.config.journal.kafka.brokers.clone();
+    let max_bytes = parser.config.config.journal.max_payload_bytes;
+    tokio::task::spawn_blocking(move || {
+        let (latest, _) = xone_kafka_transport::tail(
+            &brokers,
+            FINALIZED_TAKEOVER_TOPIC,
+            max_bytes,
+            128,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        latest.unwrap().snapshot.reference
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PG/Kafka via XONE_AUTHORITY_TEST_DSN_FILE and XONE_AUTHORITY_TEST_BROKER"]
+async fn finalized_rpc_takeover_rejects_stale_and_conflicting_source_at_the_kafka_tip() {
+    let unique = format!(
+        "finalized-floor-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let (chain, source, server) = provider(&unique, 0, 70).await;
+    let (mut cfg, old_path) = configuration(vec![chain.clone()]);
+    configure_authority(
+        &mut cfg,
+        format!("{unique}-first"),
+        &[(&chain, FINALIZED_TAKEOVER_TOPIC)],
+    );
+    cfg.config.journal.request_timeout_ms = 30_000;
+    cfg.config.startup.max_baseline_age_ms = 120_000;
+    source.slot.store(103, Ordering::Release);
+    let owner = Parser::new(cfg.clone()).unwrap();
+    owner.start().await.unwrap();
+    let committed = owner.current(&chain.key).unwrap().reference;
+    assert_eq!(committed.block.number_or_slot, 103);
+    owner.close().await;
+    let tip = finalized_takeover_tail(&owner).await;
+    assert_eq!(tip.block, committed.block);
+    drop(owner);
+
+    let (_, new_path) = configuration(vec![chain.clone()]);
+    cfg.config.state.path = new_path.to_string_lossy().into();
+    cfg.config.control.instance_id = format!("{unique}-second");
+    let successor = Parser::new(cfg).unwrap();
+    source.slot.store(100, Ordering::Release);
+    assert_eq!(
+        successor.start().await.unwrap_err().0,
+        "ACCOUNT_CONTEXT_BEFORE_FINALIZED"
+    );
+    assert_eq!(
+        chain_status(&successor, &chain.key).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(successor.writers[&chain.key].lock().await.is_none());
+    assert!(successor.stores[&chain.key]
+        .lock()
+        .unwrap()
+        .previous()
+        .is_none());
+    assert_eq!(finalized_takeover_tail(&successor).await, tip);
+
+    source.slot.store(103, Ordering::Release);
+    source.fault.store(4, Ordering::Release);
+    assert_eq!(
+        successor.start().await.unwrap_err().0,
+        "FINALIZED_BASELINE_CONFLICT"
+    );
+    assert!(successor.current(&chain.key).is_err());
+    assert!(successor.writers[&chain.key].lock().await.is_none());
+    assert_eq!(finalized_takeover_tail(&successor).await, tip);
+
+    source.fault.store(0, Ordering::Release);
+    successor.start().await.unwrap();
+    let matching = successor.current(&chain.key).unwrap().reference;
+    assert_eq!(matching.block, tip.block);
+    assert!(matching.journal_seq > tip.journal_seq);
+    assert!(matching.writer_epoch > tip.writer_epoch);
+
+    source.slot.store(106, Ordering::Release);
+    source.fault.store(4, Ordering::Release);
+    assert_eq!(
+        successor.reanchor(&chain, false).await.unwrap_err().0,
+        "FINALIZED_BASELINE_ANCESTOR_CONFLICT"
+    );
+    assert_eq!(finalized_takeover_tail(&successor).await, matching);
+    source.fault.store(0, Ordering::Release);
+    successor.reanchor(&chain, false).await.unwrap();
+    let recovered = successor.current(&chain.key).unwrap();
+    assert_eq!(recovered.reference.block.number_or_slot, 106);
+    assert!(recovered
+        .history_gaps
+        .iter()
+        .any(|gap| gap.from == 104 && gap.to == 105));
+    assert_eq!(
+        finalized_takeover_tail(&successor).await,
+        recovered.reference
+    );
+
+    successor.close().await;
+    server.abort();
+    let _ = server.await;
+    drop(successor);
+    std::fs::remove_dir_all(old_path).unwrap();
+    std::fs::remove_dir_all(new_path).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -46,7 +151,7 @@ async fn rust_post_open_store_failure_releases_lease_and_keeps_peer_ready() {
     let (bad, _, bad_task) = provider(&format!("{unique}-a"), 0, 70).await;
     let (good, _, good_task) = provider(&format!("{unique}-b"), 0, 72).await;
     let (mut cfg, path) = configuration(vec![bad.clone(), good.clone()]);
-    configure_authority(&mut cfg, unique, &bad, BAD_TOPIC, &good, GOOD_TOPIC);
+    configure_authority(&mut cfg, unique, &[(&bad, BAD_TOPIC), (&good, GOOD_TOPIC)]);
     let parser = Parser::new(cfg).unwrap();
     let corrupt = b"invalid-json";
     parser.stores[&bad.key]
@@ -155,10 +260,7 @@ async fn slow_peer_and_cancelled_tick_preserve_authority_and_kafka_commit() {
     configure_authority(
         &mut cfg,
         unique.clone(),
-        &a,
-        "test.rust-chain-actor-a",
-        &b,
-        topic,
+        &[(&a, "test.rust-chain-actor-a"), (&b, topic)],
     );
     cfg.config.journal.request_timeout_ms = 30_000;
     let parser = Parser::new(cfg).unwrap();

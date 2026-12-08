@@ -519,6 +519,9 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 					if anchor.Hash == previous.Block.Hash && anchor != previous.Block {
 						return errors.New("BASELINE_BLOCK_METADATA_CONFLICT")
 					}
+					if chain.Confirmation == "finalized" && anchor.Number == block.Number && anchor != block {
+						return errors.New("FINALIZED_BASELINE_CONFLICT")
+					}
 					fork = anchor.Hash != previous.Block.Hash
 				}
 			}

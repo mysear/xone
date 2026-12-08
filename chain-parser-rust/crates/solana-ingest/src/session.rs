@@ -290,6 +290,11 @@ impl Writer {
         self.takeover = false;
         Ok(())
     }
+
+    pub(super) fn committed_floor(&self) -> Option<&SnapshotRef> {
+        (self.floor.journal_seq != 0).then_some(&self.floor)
+    }
+
     pub fn revocation(&self, old: &Snapshot) -> Result<Unit> {
         if old.reference != self.floor || old.reference.writer_epoch != self.lease.writer_epoch {
             return Err(err("REVOCATION_FLOOR_MISMATCH"));

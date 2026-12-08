@@ -257,6 +257,12 @@ def checkpoint_config(owner):
                 and kafka['allow_plaintext_development'], kafka=options)
 
 
+class WriterObservationClockError(AssertionError):
+    def __init__(self, path, message):
+        super().__init__(message)
+        self.path = path
+
+
 class ParserFieldTakeoverProcessTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('XONE_PARSER_FIELD_TAKEOVER_TEST') == '1',
                          'set XONE_PARSER_FIELD_TAKEOVER_TEST=1 to run the local Go PG/Kafka takeover')
@@ -281,9 +287,9 @@ class ParserFieldTakeoverProcessTests(unittest.TestCase):
                          else f'writer {mode} observer failed')
         report = json.loads(output.read_bytes())
         before, after = report['observation_unix_ms']
-        self.assertLessEqual(started_unix_ms, before)
-        self.assertLessEqual(before, after)
-        self.assertLessEqual(after, finished_unix_ms)
+        if not started_unix_ms <= before <= after <= finished_unix_ms:
+            raise WriterObservationClockError(
+                output, f'writer {mode} clock: {started_unix_ms} <= {before} <= {after} <= {finished_unix_ms}')
         return dict(path=output, report=report, started_ns=started_ns, finished_ns=finished_ns)
 
     def observe_checkpoint(self, observer, root, role, owner, reference, *, expected_topic_id=None, tail_tip=False):

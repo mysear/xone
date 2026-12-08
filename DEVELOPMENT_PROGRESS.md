@@ -478,6 +478,18 @@ Go 的两项定向回归通过，覆盖已关闭或提交结果不确定的存�
 
 首批主网解析覆盖为 13/16。该轮恢复证据来自本地受控环境。解析封版继续等待 Solana 三组主网原始证据、旧 Slipstream 固定窗口证明、独立故障域与八链同窗主网 SLO。
 
+### 解析阶段集中验收第四十五轮
+
+旧 Base Slipstream 固定窗口先点验两个历史状态根。对块 `48157126` 的 MessagePasser 账户和块 `48157130` 的池账户及一个储存槽，分别按高度和规范块哈希向 10 个公开 RPC 发出 40 次 `eth_getProof`，均未得到所需证明。留存结果包含历史证明窗口限制、状态缺失、访问限制和服务错误。后续取证需要能读取这些历史状态根的归档节点，或可重放到相应高度的历史状态库。原始后继块体和回执归档继续用于执行承诺复验。 [请求与响应摘要](integration/artifacts/local/parser-round45.TQauGbUh/base-proof-preflight/summary.json) · [原始后继块归档](integration/test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
+
+Go 在分配 Kafka 写者的新基线前对照已提交水位，拒绝低于该水位的 finalized 高度，并在普通重锚拒绝同高度身份冲突。定向测试和正常 Linux 双进程用例通过。区块 `100` 已提交后，旧主触发 WAL `EFBIG` 退出，备主的 RPC 仍报区块 `99`。备主记录 `FINALIZED_BASELINE_BEHIND`，保持未就绪，基线和检查点返回 503。源推进后，备主发布 `102` 并继续提交 `103`。独立观察器核对 Kafka 仅有这三次提交，旧主同库重启后继续被隔离。Linux 夹具遇到墙钟误序后可重新采单个回执，成功样本仍需满足原始时间边界。 [Go 定向回归](integration/artifacts/local/parser-round45.TQauGbUh/go-reorg-final.log) · [Linux 接管报告](integration/artifacts/local/parser-round45.TQauGbUh/live-storage-takeover-final-r3/summary.json)
+
+Rust 普通 finalized RPC 路径在创世指纹和候选状态通过校验后打开写者。接管发现更高的已提交锚点时，必须重新读取同槽身份或校验向前的祖先连续性。失败即关闭新写者，提交前再核对已提交锚点。本地间隙在待提交记录对账后读取，新间隙从已验证锚点计算。Rust 库回归 109 项通过、4 项列入独立环境测试。 [Rust 回归](integration/artifacts/local/parser-round45.TQauGbUh/rust-solana-final.log)
+
+新增的 Rust 独立环境用例使用真实 PostgreSQL 和 Kafka，通过 `read_committed` 复读核对空盘备主接管。Kafka 水位为槽 `103` 时，落后的槽 `100`、同槽身份冲突及祖先不一致的较新候选均被拒绝。匹配原锚点后取得新写者代际，随后推进到槽 `106` 并保留 `104–105` 的历史缺口。 [Rust 接管报告](integration/artifacts/local/parser-round45.TQauGbUh/rust-authority-summary.json)
+
+首批主网解析覆盖仍为 13/16。当前封版等待 Solana 同节点主网 Bank 与独立 finalized 见证、旧 Slipstream 状态证明、获批独立故障域及同候选的八链主网 SLO。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

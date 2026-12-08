@@ -43,6 +43,21 @@ def docker(*arguments, timeout=30, check=True):
     return subprocess.run(['docker', *map(str, arguments)], capture_output=True, text=True, timeout=timeout, check=check)
 
 
+def capture_with_clock_retry(capture, *args, **kwargs):
+    # A VM wall clock can step during a sample. Repeat the observation with
+    # unchanged strict bounds while the fixture holds the source head fixed.
+    for attempt in (1, 2):
+        try:
+            return capture(*args, **kwargs)
+        except takeover_fixture.WriterObservationClockError as error:
+            path = error.path
+            path.rename(path.with_name(f'{path.stem}.clock-retry-{attempt}{path.suffix}'))
+        except ValueError as error:
+            if str(error) != 'PARSER_STORAGE_CLOCK':
+                raise
+    return capture(*args, **kwargs)
+
+
 def archive_private(stream, path, content):
     data = content.encode() if isinstance(content, str) else content
     entry = tarfile.TarInfo(str(path).lstrip('/'))
@@ -196,8 +211,8 @@ class StorageTakeoverWorker:
         artifact(ref, reference)
         path = EVIDENCE / f'{label}-writer-checkpoint.json'
         flags = ('--require-tail-tip',) if require_tip else ()
-        raw = self.checks.read_writer_observation(self.observer, 'checkpoint', path, '--config', str(conf),
-                                                 '--reference', str(ref), *flags)['report']
+        raw = capture_with_clock_retry(self.checks.read_writer_observation, self.observer, 'checkpoint',
+                                       path, '--config', str(conf), '--reference', str(ref), *flags)['report']
         self.checks.assertEqual(raw['version'], 2 if require_tip else 1)
         self.checks.assertEqual(raw['reference'], reference)
         self.checks.assertEqual(raw['holder_sha256'], sha256(owner['control']['instance_id'].encode()))
@@ -208,8 +223,8 @@ class StorageTakeoverWorker:
 
     def receipt(self, label, owner, config):
         address, port = config['api']['listen'].rsplit(':', 1)
-        point = capture_storage(self.candidate, self.manifest_pin, 'go-parser', owner['process'].pid,
-                                address, int(port), config['state']['path'], chain_key=CHAIN)
+        point = capture_with_clock_retry(capture_storage, self.candidate, self.manifest_pin, 'go-parser',
+                                         owner['process'].pid, address, int(port), config['state']['path'], chain_key=CHAIN)
         self.checks.assertEqual((point['version'], point['mount_path'], point['kv_lock_kind']), (2, '/runtime', 'POSIX'))
         artifact(EVIDENCE / f'{label}-storage.json', point)
         return point
@@ -250,6 +265,7 @@ class StorageTakeoverWorker:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir='/runtime')))
             first_chain, promoted_chain = DiskFaultChain(), DiskFaultChain()
             promoted_chain.timestamp = first_chain.timestamp
+            promoted_chain.head = first_chain.head - 1
             configs, owners = {}, {}
             for role, chain, http_role in (('old', first_chain, 'go'), ('new', promoted_chain, 'rust')):
                 source = stack.enter_context(fixture_endpoint(chain.provider(False)))
@@ -270,6 +286,24 @@ class StorageTakeoverWorker:
             points = {'old': self.checkpoint(root, 'old', old, old_ref)}
             topic_id = points['old']['raw']['topic_id']
             target = self.fault(old, configs['old'], first_chain, report)
+            deadline = time.monotonic() + 30
+            rejection = None
+            while rejection is None and time.monotonic() < deadline and new['process'].poll() is None:
+                for line in list(new['diagnostics']):
+                    if 'FINALIZED_BASELINE_BEHIND' not in line:
+                        continue
+                    event = json.loads(line)
+                    fields = event.get('fields', {})
+                    if (event.get('event') == 'chain_sync_failed' and fields.get('chain_key') == CHAIN
+                            and fields.get('error_code') == 'FINALIZED_BASELINE_BEHIND'):
+                        rejection = event
+                        break
+                if rejection is None:
+                    time.sleep(0.02)
+            self.checks.assertIsNotNone(rejection, 'standby never rejected the stale finalized head')
+            report['stale_takeover_rejected'] = dict(candidate=go_reference(promoted_chain),
+                                                    last_committed=old_ref, diagnostic=rejection,
+                                                    reads=self.read_fence(new))
             promoted_chain.head = target['number_or_slot']
             ready = self.wait_owner(new, target, timeout=30)['snapshot_ref']
             report['first_new_ready_monotonic_ns'] = time.monotonic_ns()
@@ -298,8 +332,9 @@ class StorageTakeoverWorker:
             points['continued'] = self.checkpoint(root, 'continued', new, continued, topic_id=topic_id, require_tip=True)
             report['old_reads_after_continuation'] = self.read_fence(returned)
             end = points['continued']
-            interval = self.checks.read_writer_observation(
-                self.observer, 'journal', EVIDENCE / 'writer-journal-interval.json', '--config', str(end['config']),
+            interval = capture_with_clock_retry(
+                self.checks.read_writer_observation, self.observer, 'journal',
+                EVIDENCE / 'writer-journal-interval.json', '--config', str(end['config']),
                 '--old-checkpoint', str(points['old']['path']), '--new-checkpoint', str(end['path']),
             )['report']
             pinned = {role: dict(point['raw'], evidence_sha256=sha256(point['path'].read_bytes()))

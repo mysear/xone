@@ -780,6 +780,41 @@ async fn normal_rpc_reanchor_reconciles_uncertain_local_store() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn finalized_rpc_floor_retains_the_newest_confirmed_block() {
+    let journal = crate::owner_baseline::snapshot(now_ms()).reference;
+    let mut local = journal.block.clone();
+    local.number_or_slot -= 1;
+    assert_eq!(
+        finalized_rpc_floor(Some(local.clone()), Some(&journal)).unwrap(),
+        Some(journal.block.clone())
+    );
+    assert_eq!(
+        check_finalized_rpc_position(&local, &journal.block)
+            .unwrap_err()
+            .0,
+        "FINALIZED_BASELINE_REGRESSION"
+    );
+    local = journal.block.clone();
+    assert!(check_finalized_rpc_position(&local, &journal.block).is_ok());
+    local.timestamp_ms -= 1;
+    assert_eq!(
+        finalized_rpc_floor(Some(local.clone()), Some(&journal))
+            .unwrap_err()
+            .0,
+        "FINALIZED_BASELINE_CONFLICT"
+    );
+    local.number_or_slot += 1;
+    assert_eq!(
+        finalized_rpc_floor(Some(local.clone()), Some(&journal)).unwrap(),
+        Some(local.clone())
+    );
+    assert_eq!(
+        finalized_rpc_floor(Some(local.clone()), None).unwrap(),
+        Some(local)
+    );
+}
+
 #[tokio::test]
 async fn finalized_refresh_checks_the_committed_block_across_a_gap_and_replays_it() {
     let (mut chain, primary, primary_task) = provider("finalized-gap", 1, 70).await;

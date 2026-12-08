@@ -14,6 +14,8 @@ import (
 	"xone/chain-parser-go/internal/reducer"
 )
 
+var errFinalizedBaselineBehind = errors.New("FINALIZED_BASELINE_BEHIND")
+
 type writerAuthority interface {
 	Renew(context.Context, control.Lease, uint64) (control.Lease, error)
 	Check(context.Context, control.Lease, uint64) error
@@ -158,6 +160,15 @@ func (w *writerSession) baseline(ctx context.Context, snapshot *domain.Snapshot,
 	local := w.store.DurableRef()
 	if local.JournalSeq > floor.JournalSeq {
 		floor = local
+	}
+	if w.chain.Confirmation == "finalized" && floor.JournalSeq != 0 {
+		block := snapshot.Reference.Block
+		if block.Number < floor.Block.Number {
+			return errFinalizedBaselineBehind
+		}
+		if !fork && block.Number == floor.Block.Number && block != floor.Block {
+			return errors.New("FINALIZED_BASELINE_CONFLICT")
+		}
 	}
 	if snapshot.Reference.CanonicalEpoch > floor.CanonicalEpoch {
 		floor.CanonicalEpoch = snapshot.Reference.CanonicalEpoch

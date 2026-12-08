@@ -16,7 +16,7 @@ use std::{
 };
 use xone_config::{Chain, ConfigSnapshot};
 use xone_control::Postgres;
-use xone_domain::{err, Gap, Result, Snapshot};
+use xone_domain::{err, BlockRef, Gap, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::Unit;
 use xone_observability::{now_ms, Logger};
 #[path = "normal_stream.rs"]
@@ -322,98 +322,67 @@ impl Parser {
         } else {
             self.recover_revocation(chain).await?;
         }
-        let (previous, mut known_gaps) = {
-            let store = self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            let previous = store.previous().map(|reference| reference.block);
-            let known = previous
-                .as_ref()
-                .filter(|_| chain.confirmation_tag == "finalized")
-                .map_or_else(Vec::new, |block| {
-                    store
-                        .previous_history_gaps()
-                        .iter()
-                        .filter(|gap| {
-                            gap.reason.starts_with("HEAD_FIRST_")
-                                && gap.from <= gap.to
-                                && gap.to < block.number_or_slot
-                        })
-                        .cloned()
-                        .collect()
-                });
-            (previous, known)
-        };
-        let previous_finalized = previous
-            .as_ref()
-            .filter(|_| chain.confirmation_tag == "finalized");
-        let admit = |snapshot: &Snapshot, parent_slot: Option<u64>| {
-            if let Some(previous) = previous_finalized {
-                let block = &snapshot.reference.block;
-                if block.number_or_slot < previous.number_or_slot {
-                    return Err(err("FINALIZED_BASELINE_REGRESSION"));
-                }
-                if block.number_or_slot == previous.number_or_slot && block != previous {
-                    return Err(err("FINALIZED_BASELINE_CONFLICT"));
-                }
-                if block.number_or_slot > previous.number_or_slot
-                    && parent_slot.is_some_and(|parent| {
-                        parent < previous.number_or_slot
-                            || (parent == previous.number_or_slot
-                                && block.parent_hash != previous.hash)
-                    })
-                {
-                    return Err(err("FINALIZED_BASELINE_PARENT_CONFLICT"));
-                }
-            }
-            let timestamp = snapshot.reference.block.timestamp_ms;
-            let now = now_ms();
-            if timestamp > now.saturating_add(30_000)
-                || now.saturating_sub(timestamp) > self.config.config.startup.max_baseline_age_ms
-            {
-                return Err(err("BASELINE_TOO_OLD"));
-            }
-            Ok(())
-        };
+        let mut previous = self.stores[&chain.key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
+            .previous()
+            .map(|reference| reference.block);
+        let finalized = chain.confirmation_tag == "finalized";
+        let authority = self
+            .control
+            .get()
+            .filter(|_| finalized && self.source.is_none());
+        if authority.is_some() {
+            let writer = self.writers[&chain.key].lock().await;
+            previous =
+                finalized_rpc_floor(previous, writer.as_ref().and_then(Writer::committed_floor))?;
+        }
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(self.config.config.journal.request_timeout_ms);
         let mut snapshot: Snapshot = if let Some(source) = &self.source {
             source(chain)?
         } else {
-            let mut stop = self.stream_stop.subscribe();
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_millis(self.config.config.journal.request_timeout_ms);
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|closed| *closed) => return Err(err("PARSER_ALREADY_STARTED_OR_CLOSED")),
-                result = tokio::time::timeout_at(
-                    deadline,
-                    self.rpc.select_current_baseline(
-                        chain,
-                        self.source_wals.get(&chain.key),
-                        previous_finalized,
-                        Some(deadline),
-                        admit,
-                    ),
-                ) => result.map_err(|_| err("BASELINE_DEADLINE"))??,
-            }
+            self.select_rpc_baseline(chain, previous.as_ref().filter(|_| finalized), deadline)
+                .await?
         };
         self.check_startup_open()?;
         snapshot.validate(&chain.owner_service, chain.assignment_version)?;
         if snapshot.reference.block.chain_key != chain.key {
             return Err(err("BASELINE_WRONG_CHAIN"));
         }
-        if snapshot.pools.is_empty() {
-            return Err(err("EMPTY_POOL_SCOPE"));
+        self.check_rpc_baseline(&snapshot, previous.as_ref().filter(|_| finalized), None)?;
+        if let Some(pg) = authority {
+            self.confirm_rpc_takeover_anchor(pg, chain, &mut previous, &mut snapshot, deadline)
+                .await?;
         }
-        admit(&snapshot, None)?;
         // A new finalized snapshot does not establish the history between old anchors.
-        // Carry forward discontinuities, while the history queue tracks incremental RPC gaps.
+        // Reconciliation can commit a prepared snapshot with additional durable gaps.
+        let mut known_gaps = if finalized {
+            let store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            store.previous().map_or_else(Vec::new, |local| {
+                store
+                    .previous_history_gaps()
+                    .iter()
+                    .filter(|gap| {
+                        gap.reason.starts_with("HEAD_FIRST_")
+                            && gap.from <= gap.to
+                            && gap.to < local.block.number_or_slot
+                    })
+                    .cloned()
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
         known_gaps.append(&mut snapshot.history_gaps);
         snapshot.history_gaps = known_gaps;
         if let Some(old) = &previous {
             let slot = snapshot.reference.block.number_or_slot;
             if slot > old.number_or_slot.saturating_add(1) {
                 // A steady finalized RPC refresh rechecks the previous anchor.
-                let reason = if !startup && self.source.is_none() && previous_finalized.is_some() {
+                let reason = if !startup && self.source.is_none() && finalized {
                     "FINALIZED_RPC_HISTORY_GAP"
                 } else {
                     "HEAD_FIRST_HISTORY_DECOUPLED"
@@ -428,6 +397,144 @@ impl Parser {
         self.commit_snapshot(chain, snapshot, startup, None).await?;
         Ok(())
     }
+
+    fn check_rpc_baseline(
+        &self,
+        snapshot: &Snapshot,
+        previous: Option<&BlockRef>,
+        parent_slot: Option<u64>,
+    ) -> Result<()> {
+        if let Some(previous) = previous {
+            let block = &snapshot.reference.block;
+            check_finalized_rpc_position(block, previous)?;
+            if block.number_or_slot > previous.number_or_slot
+                && parent_slot.is_some_and(|parent| {
+                    parent < previous.number_or_slot
+                        || (parent == previous.number_or_slot && block.parent_hash != previous.hash)
+                })
+            {
+                return Err(err("FINALIZED_BASELINE_PARENT_CONFLICT"));
+            }
+        }
+        if snapshot.pools.is_empty() {
+            return Err(err("EMPTY_POOL_SCOPE"));
+        }
+        let timestamp = snapshot.reference.block.timestamp_ms;
+        let now = now_ms();
+        if timestamp > now.saturating_add(30_000)
+            || now.saturating_sub(timestamp) > self.config.config.startup.max_baseline_age_ms
+        {
+            return Err(err("BASELINE_TOO_OLD"));
+        }
+        Ok(())
+    }
+
+    async fn select_rpc_baseline(
+        &self,
+        chain: &Chain,
+        previous: Option<&BlockRef>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Snapshot> {
+        let mut stop = self.stream_stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|closed| *closed) => Err(err("PARSER_ALREADY_STARTED_OR_CLOSED")),
+            result = tokio::time::timeout_at(
+                deadline,
+                self.rpc.select_current_baseline(
+                    chain,
+                    self.source_wals.get(&chain.key),
+                    previous,
+                    Some(deadline),
+                    |snapshot, parent| self.check_rpc_baseline(snapshot, previous, parent),
+                ),
+            ) => result.map_err(|_| err("BASELINE_DEADLINE"))?,
+        }
+    }
+
+    async fn open_snapshot_writer(
+        &self,
+        pg: &Postgres,
+        chain: &Chain,
+        initial: &SnapshotRef,
+    ) -> Result<Writer> {
+        let (previous, pending) = {
+            let store = self.stores[&chain.key]
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            let previous = store.previous().unwrap_or_else(|| {
+                let mut reference = initial.clone();
+                reference.writer_epoch = 0;
+                reference.online_generation = 0;
+                reference.journal_seq = 0;
+                reference
+            });
+            (previous, store.prepared()?)
+        };
+        let (opened, recovery) = Writer::open(
+            pg,
+            &self.config,
+            chain,
+            Some(previous),
+            pending,
+            self.standby_takeover(&chain.key),
+        )
+        .await?;
+        self.reconcile_opened_writer(pg, chain, opened, recovery)
+            .await
+    }
+
+    async fn confirm_rpc_takeover_anchor(
+        &self,
+        pg: &Postgres,
+        chain: &Chain,
+        previous: &mut Option<BlockRef>,
+        snapshot: &mut Snapshot,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut writer = self.writers[&chain.key].lock().await;
+        if writer.is_some() {
+            return Ok(());
+        }
+        let rpc_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut opened = self
+            .open_snapshot_writer(pg, chain, &snapshot.reference)
+            .await?;
+        let result = async {
+            let actual = finalized_rpc_floor(previous.clone(), opened.committed_floor())?;
+            if actual != *previous {
+                if let Some(floor) = actual
+                    .as_ref()
+                    .filter(|floor| **floor != snapshot.reference.block)
+                {
+                    // The first selection ran before Kafka fencing and may have used
+                    // an older local anchor. A second selection must prove continuity
+                    // against the actual committed tip using the remaining RPC budget.
+                    if rpc_remaining.is_zero() {
+                        return Err(err("BASELINE_DEADLINE"));
+                    }
+                    *snapshot = self
+                        .select_rpc_baseline(
+                            chain,
+                            Some(floor),
+                            tokio::time::Instant::now() + rpc_remaining,
+                        )
+                        .await?;
+                }
+                *previous = actual;
+            }
+            self.check_rpc_baseline(snapshot, previous.as_ref(), None)?;
+            self.check_startup_open()
+        }
+        .await;
+        if let Err(error) = result {
+            opened.close(pg, &self.config).await;
+            return Err(error);
+        }
+        *writer = Some(opened);
+        Ok(())
+    }
+
     async fn commit_snapshot(
         &self,
         chain: &Chain,
@@ -447,39 +554,17 @@ impl Parser {
                 .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
             let mut writer = writer.lock().await;
             if writer.is_none() {
-                let (previous, pending) = {
-                    let store = self
-                        .stores
-                        .get(&chain.key)
-                        .ok_or_else(|| err("UNKNOWN_CHAIN"))?
-                        .lock()
-                        .map_err(|_| err("STATE_LOCK_POISONED"))?;
-                    (
-                        store.previous().or_else(|| {
-                            let mut r = snapshot.reference.clone();
-                            r.writer_epoch = 0;
-                            r.online_generation = 0;
-                            r.journal_seq = 0;
-                            Some(r)
-                        }),
-                        store.prepared()?,
-                    )
-                };
-                let (opened, recovery) = Writer::open(
-                    pg,
-                    &self.config,
-                    chain,
-                    previous,
-                    pending,
-                    self.standby_takeover(&chain.key),
-                )
-                .await?;
                 *writer = Some(
-                    self.reconcile_opened_writer(pg, chain, opened, recovery)
+                    self.open_snapshot_writer(pg, chain, &snapshot.reference)
                         .await?,
                 );
             }
             let active = writer.as_mut().ok_or_else(|| err("LEASE_NOT_OWNED"))?;
+            if scope.is_none() && chain.confirmation_tag == "finalized" {
+                if let Some(floor) = active.committed_floor() {
+                    check_finalized_rpc_position(&snapshot.reference.block, &floor.block)?;
+                }
+            }
             active.heartbeat(pg, &self.config).await?;
             self.stores[&chain.key]
                 .lock()
@@ -864,6 +949,32 @@ impl Parser {
         Ok(snapshot)
     }
 }
+fn check_finalized_rpc_position(block: &BlockRef, previous: &BlockRef) -> Result<()> {
+    if block.number_or_slot < previous.number_or_slot {
+        return Err(err("FINALIZED_BASELINE_REGRESSION"));
+    }
+    if block.number_or_slot == previous.number_or_slot && block != previous {
+        return Err(err("FINALIZED_BASELINE_CONFLICT"));
+    }
+    Ok(())
+}
+
+fn finalized_rpc_floor(
+    local: Option<BlockRef>,
+    journal: Option<&SnapshotRef>,
+) -> Result<Option<BlockRef>> {
+    let Some(journal) = journal.map(|reference| &reference.block) else {
+        return Ok(local);
+    };
+    if let Some(local) = &local {
+        if local.number_or_slot >= journal.number_or_slot {
+            check_finalized_rpc_position(local, journal)?;
+            return Ok(Some(local.clone()));
+        }
+    }
+    Ok(Some(journal.clone()))
+}
+
 fn failure(e: xone_domain::Error) -> (StatusCode, Json<Value>) {
     let status = match e.0.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
