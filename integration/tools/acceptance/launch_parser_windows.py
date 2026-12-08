@@ -181,7 +181,8 @@ def evm_window(report, capture, name, target):
     }
 
 
-def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, stop_event=None, capture_digest=None):
+def run_evm(path, name, target, binary, pool_witness, directory, timeout, *,
+            stop_event=None, capture_digest=None, pool_witness_digest=None):
     case = CASES[name]
     path = path.resolve(strict=True)
     capture, manifest_digest = read_object(path / 'capture.json', 64 << 10)
@@ -212,12 +213,16 @@ def run_evm(path, name, target, binary, pool_witness, directory, timeout, *, sto
                 from parser_pool_witness import MAX_WITNESS_BUNDLE_BYTES, verify_parser_pool_witness
 
                 witness, witness_digest = read_object(witness_file, MAX_WITNESS_BUNDLE_BYTES)
+                require(pool_witness_digest is None or witness_digest == pool_witness_digest,
+                        'PARSER_WINDOW_EVM_WITNESS_DIGEST')
                 proof = verify_parser_pool_witness(name, report, witness, sources)
                 require(proof['scope'] == 'EVM_PARSER_DUAL_SOURCE_STATE' and proof['chain_key'] == case.chain
                         and proof['reference'] == report['successors'][-1]['reference']
                         and proof['pools'] and len(set(proof['witness_source_ids'])) == 2,
                         'PARSER_WINDOW_EVM_WITNESS_RESULT')
                 outcome['independent_pool_state'] = dict(proof, status='PASSED', evidence_sha256=witness_digest)
+                if pool_witness_digest is not None:
+                    outcome['independent_pool_state']['independent_evidence_sha256'] = pool_witness_digest
             except (OSError, ImportError, KeyError, ValueError, TypeError, IndexError, RuntimeError) as error:
                 outcome['independent_pool_state'] = dict(status='INVALID_ARTIFACT', error=str(error))
     return outcome
@@ -279,7 +284,8 @@ def run_base_slipstream_active(path, sources_file, target, binary, directory, ti
                    independent_pool_state=dict(status='PASSED', reference=successors[-1]['reference'],
                                                pools=[dict(pool_identity, fields=witness['fields'])],
                                                witness_source_ids=witness_source_ids, owner_endpoint_hosts_checked=True,
-                                               evidence_sha256=report['witness_sha256']))
+                                               evidence_sha256=report['witness_sha256'],
+                                               independent_evidence_sha256=capture['witness_sha256']))
     return outcome
 
 
@@ -321,10 +327,11 @@ def run_bsc_parlia(unit_path, bundle_path, trust_root, commit_id, binary, target
     return outcome
 
 
-def run_bsc_owner_sample(path, trust_root, commit_id, binary, target, directory, timeout):
+def run_bsc_owner_sample(path, trust_root, commit_id, binary, target, directory, timeout, *, capture_digest=None):
     path = path.resolve(strict=True)
     manifest_path = path / 'owner-capture.json'
     manifest, manifest_digest = read_object(manifest_path, 128 << 10)
+    require(capture_digest is None or capture_digest == manifest_digest, 'PARSER_WINDOW_CAPTURE_DIGEST')
     files = manifest['files_sha256']
     reference = manifest['reference']
     require(manifest['scope'] == BSC_OWNER_SAMPLE and manifest['trust_root'] == trust_root
@@ -338,6 +345,8 @@ def run_bsc_owner_sample(path, trust_root, commit_id, binary, target, directory,
     outcome = run_case(command, report_path, timeout)
     outcome.update(evidence_scope=BSC_OWNER_SAMPLE, capture_manifest_sha256=manifest_digest, trust_root=trust_root,
                    expected_commit_id=commit_id, live_mainnet_observed=False)
+    if capture_digest is not None:
+        outcome['independent_capture_manifest_sha256'] = capture_digest
     if outcome['status'] == 'PASSED':
         require(read_object(manifest_path, 128 << 10)[1] == manifest_digest, 'PARSER_WINDOW_INPUT_CHANGED')
         report, report_digest = read_object(report_path, 128 << 10)
@@ -607,6 +616,12 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
                 'PARSER_WINDOW_SCOPE_INPUT_CHANGED')
         report, report_digest = read_object(directory / 'replay/evidence.json', MAX_PARSER_CAPTURE_EVIDENCE_BYTES)
         outcome.update(solana_window(report, capture, target, mode, expected_pool_ids, expected_handoff), report_sha256=report_digest)
+        observation = report['verification']
+        publication_pin = 'bank_pair_journal_sha256' if handoff_file is None else 'handoff_journal_sha256'
+        outcome.update(journal_publications_verified=observation.get('journal_publications_verified') is True,
+                       publication_observation=observation.get('publication_observation'),
+                       journal_sha256=capture.get(publication_pin),
+                       snapshot_refs=[row['snapshot_ref'] for row in capture['published_banks']])
         if 'owner_build' in capture:
             outcome['recorded_capture_owner_build'] = capture['owner_build']
         if expected_pool_ids is not None:
@@ -837,13 +852,44 @@ def recorded_solana_owner_binding(outcome, manifest, manifest_digest):
     return 'PINNED_CAPTURE_METADATA_MATCHES'
 
 
+def stage1_seal(summary, candidate, artifact_digests, manifest_sha256):
+    from parser_stage1_field import verify_stage1_field
+    from parser_stage1_replay import verify_stage1_replay
+
+    candidate_result = summary.get('candidate_build', {})
+    replay = verify_stage1_replay(summary['stage1_evidence'], summary['windows'], summary['supplemental_evidence'],
+                                  candidate, manifest_sha256, artifact_digests)
+    field = verify_stage1_field(summary.get('field_steady_state_slo'), summary.get('field_operational_takeover'),
+                                expected_manifest_sha256=manifest_sha256,
+                                expected_targets_sha256=summary['targets_sha256'])
+    checks = {
+        'candidate_executables': candidate_result.get('status', 'NOT_EVALUATED'),
+        'candidate_replay': replay['verdict'],
+        'field_observations': field['verdict'],
+    }
+    unresolved = [*field['unproven_design_scopes'], 'verified_router_consumable_snapshot_payloads_for_launch_matrix']
+    if 'INVALID_ARTIFACT' in checks.values():
+        prerequisites = 'INVALID_ARTIFACT'
+    elif 'FAIL' in checks.values():
+        prerequisites = 'FAIL'
+    elif (checks['candidate_executables'] == 'PASSED'
+          and checks['candidate_replay'] == checks['field_observations'] == 'PASS'):
+        prerequisites = 'PASS'
+    else:
+        prerequisites = 'INCONCLUSIVE'
+    verdict = 'INCONCLUSIVE' if unresolved and prerequisites == 'PASS' else prerequisites
+    return dict(version=1, scope='PARSER_STAGE1_SEAL', verdict=verdict, prerequisites_verdict=prerequisites, checks=checks,
+                manifest_sha256=manifest_sha256, targets_sha256=summary['targets_sha256'],
+                replay=replay, field=field, unverified_design_scopes=unresolved)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='new directory for the summary and verifier outputs')
     parser.add_argument('--candidate-build-manifest', type=Path, help='controlled build manifest for the artifacts used in this run')
     parser.add_argument('--candidate-build-manifest-sha256', help='SHA-256 of the candidate manifest from an independent input')
     parser.add_argument('--capture-sha256', action='append', nargs=2, default=[], metavar=('DIRECTORY', 'SHA256'),
-                        help='SHA-256 of the original capture.json from an independent input')
+                        help='independent SHA-256 of the capture.json or BSC owner-capture.json')
     parser.add_argument('--evm-capture', action='append', nargs=2, default=[], metavar=('CASE', 'DIRECTORY'))
     parser.add_argument('--base-slipstream-active-capture', nargs=2, metavar=('DIRECTORY', 'SOURCES_JSON'),
                         help='reverify the active Base Slipstream historical admission window against a pinned capture')
@@ -858,6 +904,8 @@ def main():
                         help='chain-parser-acceptance binary used by the EVM verifier')
     parser.add_argument('--evm-pool-witness', action='append', nargs=4, default=[], metavar=('CASE', 'FILE', 'URL_A', 'URL_B'),
                         help='reverify retained state from two independently pinned sources on a fresh EVM Parser replay')
+    parser.add_argument('--evm-pool-witness-sha256', action='append', nargs=2, default=[], metavar=('CASE', 'SHA256'),
+                        help='independently approved SHA-256 of the retained pool witness for that case')
     parser.add_argument('--bsc-parlia-owner', action='append', nargs=4, default=[], metavar=('UNIT', 'BUNDLE', 'TRUST_ROOT', 'COMMIT_ID'),
                         help='reverify BSC owner finality against an independently pinned root and owner commit')
     parser.add_argument('--bsc-parlia-capture', action='append', nargs=3, default=[], metavar=('DIRECTORY', 'TRUST_ROOT', 'COMMIT_ID'),
@@ -881,9 +929,13 @@ def main():
     parser.add_argument('--require-all-windows', action='store_true', help='exit nonzero if any planned combination lacks replay evidence')
     parser.add_argument('--require-stage1-evidence', action='store_true',
                         help='exit nonzero if any required replay or controlled fault evidence is missing or fails')
+    parser.add_argument('--require-stage1-seal', action='store_true',
+                        help='require the full Parser stage exit and report missing or failed verification scopes')
     args = parser.parse_args()
     if (args.candidate_build_manifest is None) != (args.candidate_build_manifest_sha256 is None):
         parser.error('candidate build manifest and digest must be supplied together')
+    if args.require_stage1_seal and args.candidate_build_manifest is None:
+        parser.error('--require-stage1-seal requires the candidate build manifest and its digest')
     if args.field_slo_plan is not None and args.candidate_build_manifest is None:
         parser.error('--field-slo-plan requires the candidate build manifest and its digest')
     if args.field_operational_plan is not None and args.candidate_build_manifest is None:
@@ -915,6 +967,10 @@ def main():
                      for name, path, first, second in args.evm_pool_witness}
     if len(evm_witnesses) != len(args.evm_pool_witness) or not set(evm_witnesses) <= {name for name, _ in args.evm_capture}:
         parser.error('--evm-pool-witness requires a matching --evm-capture and accepts one file per case')
+    evm_witness_pins = dict(args.evm_pool_witness_sha256)
+    if (len(evm_witness_pins) != len(args.evm_pool_witness_sha256) or not evm_witness_pins.keys() <= evm_witnesses.keys()
+            or not all(hex_digest(pin) for pin in evm_witness_pins.values())):
+        parser.error('--evm-pool-witness-sha256 requires one matching witness and a lowercase SHA-256 per case')
     bsc_requested = args.bsc_parlia_owner or args.bsc_parlia_capture
     if bsc_requested and (args.source_evidence_bin is None or not args.source_evidence_bin.is_file()):
         parser.error('BSC Parlia evidence requires --source-evidence-bin')
@@ -943,7 +999,9 @@ def main():
         active_slipstream = resolve_capture(path), Path(sources).resolve()
     solana_captures = [resolve_capture(path) for path in args.solana_capture]
     handoffs = [(resolve_capture(path), Path(scopes).resolve()) for path, scopes in args.solana_scope_handoff]
-    capture_paths = {path for _, path in evm_captures} | set(solana_captures) | {path for path, _ in handoffs}
+    bsc_captures = [(resolve_capture(path), anchor, commit) for path, anchor, commit in args.bsc_parlia_capture]
+    capture_paths = ({path for _, path in evm_captures} | set(solana_captures) | {path for path, _ in handoffs}
+                     | {path for path, _, _ in bsc_captures})
     if active_slipstream is not None:
         capture_paths.add(active_slipstream[0])
     capture_pins = {resolve_capture(path): digest for path, digest in args.capture_sha256}
@@ -964,7 +1022,8 @@ def main():
         if fault_binaries is not None:
             fault_binaries = {role: path.resolve() for role, path in fault_binaries.items()}
             artifact_paths.update(fault_binaries)
-        if not artifact_paths and args.field_slo_plan is None and args.field_operational_plan is None:
+        if (not artifact_paths and args.field_slo_plan is None and args.field_operational_plan is None
+                and not args.require_stage1_seal):
             parser.error('candidate build verification requires at least one executable replay or fault check')
         try:
             artifact_digests = {role: verify_build_artifact(candidate, role, path) for role, path in artifact_paths.items()}
@@ -999,10 +1058,10 @@ def main():
     }
     if default_scope in scope_digests:
         tooling['solana_expected_scope_sha256'] = scope_digests[default_scope]
-    output = args.output.resolve()
+    output = args.output.absolute()
     output.mkdir(mode=0o700)
     evm_tasks = [
-        (name, partial(run_evm, capture_digest=capture_pins.get(path)),
+        (name, partial(run_evm, capture_digest=capture_pins.get(path), pool_witness_digest=evm_witness_pins.get(name)),
          (path, name, by_chain[CASES[name].chain], evm_binary, evm_witnesses.get(name)))
         for name, path in evm_captures
     ]
@@ -1021,9 +1080,9 @@ def main():
         ('bsc-parlia', run_bsc_parlia, (Path(unit), Path(bundle), anchor, commit, bsc_binary, targets['bsc']))
         for unit, bundle, anchor, commit in args.bsc_parlia_owner
     ] + [
-        ('bsc-parlia-owner-capture', run_bsc_owner_sample,
-         (Path(path), anchor, commit, bsc_binary, targets['bsc']))
-        for path, anchor, commit in args.bsc_parlia_capture
+        ('bsc-parlia-owner-capture', partial(run_bsc_owner_sample, capture_digest=capture_pins.get(path)),
+         (path, anchor, commit, bsc_binary, targets['bsc']))
+        for path, anchor, commit in bsc_captures
     ] + [
         ('retained-parser-faults', retain_fault_report, (path,)) for path in args.retained_parser_fault_report
     ] + [
@@ -1101,11 +1160,25 @@ def main():
             result.update(status='INVALID_ARTIFACT', error=str(error))
             candidate_failed = True
         summary['candidate_build'] = result
-    (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    seal_failed = False
+    if args.require_stage1_seal:
+        from parser_field_sampler import atomic_json
+
+        seal = stage1_seal(summary, candidate, artifact_digests if not candidate_failed and candidate else {},
+                           args.candidate_build_manifest_sha256)
+        summary['stage1_seal'] = seal
+        summary['parser_stage_accepted'] = seal['verdict'] == 'PASS'
+        summary['separate_acceptance_required'] = list(seal['unverified_design_scopes'])
+        seal_failed = not summary['parser_stage_accepted']
+        atomic_json(output / 'summary.json', summary)
+    else:
+        (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(f'Reverified {len(matrix) - missing}/{len(matrix)} launch Parser combinations. Report {output / "summary.json"}')
     if args.require_stage1_evidence and not evidence_gate['machine_checks_met']:
         print('Missing required replay or controlled fault evidence: ' + ', '.join(evidence_gate['missing_checks']))
-    return int(candidate_failed or field_slo_failed or field_operational_failed or bool(evidence_gate['failed_runs'])
+    if args.require_stage1_seal:
+        print('Parser stage seal: ' + summary['stage1_seal']['verdict'])
+    return int(seal_failed or candidate_failed or field_slo_failed or field_operational_failed or bool(evidence_gate['failed_runs'])
                or args.require_all_windows and missing > 0
                or args.require_stage1_evidence and not evidence_gate['machine_checks_met'])
 

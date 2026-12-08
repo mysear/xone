@@ -115,6 +115,19 @@ class EvidenceFixture:
     def report(self, capture):
         return report_capture(self.policy, capture, self.policy_pin)
 
+    def capture_ready_snapshots(self, *later_references):
+        capture = self.capture()
+        for reference in later_references:
+            self.offset += self.policy['interval_ms']
+            later = self.capture()
+            second = later['samples'][0]
+            for key in ('status', 'status_after'):
+                self.set_body(second[key], self.ready(reference))
+            capture['samples'].append(second)
+            capture['closing'] = later['closing']
+        self.policy['sample_count'] = len(capture['samples'])
+        return capture
+
 
 class ParserFieldEvidenceTests(unittest.TestCase):
     def test_solana_slots_and_block_height_are_distinct(self):
@@ -179,23 +192,37 @@ class ParserFieldEvidenceTests(unittest.TestCase):
         self.assertEqual(report['samples'][0]['reason'], 'OWNER_RECHECK_ANCHOR_CONFLICT')
 
     def test_conflicting_full_reference_at_same_sequence_fails_across_samples(self):
+        for next_writer in (2, 3):
+            with self.subTest(next_writer=next_writer):
+                fixture = EvidenceFixture()
+                updated = dict(fixture.reference, writer_epoch=next_writer, online_generation=2)
+                report = fixture.report(fixture.capture_ready_snapshots(updated))
+                self.assertEqual(report['counts']['QUALIFIED'], 1)
+                self.assertEqual(report['counts']['FALSE_READY'], 1)
+                self.assertEqual(report['samples'][1]['reason'], 'WRITER_JOURNAL_REFERENCE_CONFLICT')
+                self.assertEqual(report['samples'][1]['fence_regression_observation'], 'status')
+
+    def test_new_writer_and_new_sequence_cannot_hide_durable_era_regression(self):
+        for changes, reason in (({'canonical_epoch': 2}, 'CANONICAL_EPOCH_REGRESSION'),
+                                ({'online_generation': 3, 'canonical_epoch': 4}, 'ONLINE_GENERATION_REGRESSION')):
+            with self.subTest(changes=changes):
+                fixture = EvidenceFixture()
+                fixture.reference.update(canonical_epoch=3, online_generation=4)
+                updated = dict(fixture.reference, writer_epoch=3, journal_seq=2)
+                updated.update(changes)
+                report = fixture.report(fixture.capture_ready_snapshots(updated))
+                self.assertEqual(report['counts']['FALSE_READY'], 1)
+                self.assertEqual(report['samples'][1]['reason'], reason)
+
+    def test_reorg_can_keep_generation_and_following_writer_can_advance_it(self):
         fixture = EvidenceFixture()
-        capture = fixture.capture()
-        fixture.offset += fixture.policy['interval_ms']
-        later = fixture.capture()
-        second = later['samples'][0]
-        updated = copy.deepcopy(fixture.reference)
-        updated['online_generation'] += 1
-        for key in ('status', 'status_after'):
-            fixture.set_body(second[key], fixture.ready(updated))
-        capture['samples'].append(second)
-        capture['closing'] = later['closing']
-        fixture.policy['sample_count'] = 2
+        reorg = dict(fixture.reference, canonical_epoch=2, journal_seq=4)
+        restarted = dict(reorg, writer_epoch=3, online_generation=2, journal_seq=7)
+        capture = fixture.capture_ready_snapshots(reorg, restarted)
+        fixture.policy['min_qualified_samples'] = 3
         report = fixture.report(capture)
-        self.assertEqual(report['counts']['QUALIFIED'], 1)
-        self.assertEqual(report['counts']['FALSE_READY'], 1)
-        self.assertEqual(report['samples'][1]['reason'], 'WRITER_JOURNAL_REFERENCE_CONFLICT')
-        self.assertEqual(report['samples'][1]['fence_regression_observation'], 'status')
+        self.assertEqual(report['counts']['QUALIFIED'], 3)
+        self.assertEqual(report['verdict'], 'PASS')
 
     def test_same_sequence_conflict_is_detected_without_a_witness(self):
         fixture = EvidenceFixture()

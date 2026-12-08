@@ -261,6 +261,12 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 `--require-stage1-evidence` 同时检查 8 条链、16 个组合的窗口回放、同一 EVM 用例的状态及重启、Solana 精确池范围和交接、BSC 持久回执验签及本次受控故障演练。BSC 使用 `--bsc-parlia-capture DIR ROOT COMMIT --source-evidence-bin BIN`，信任根与提交摘要从目录之外提供。汇总始终记录缺项。主网 SLO、物理故障域和同一发布构建的来源仍有各自的验收。
 
+#### 解析阶段统一验收
+
+为同一个候选构建运行 `launch_parser_windows.py --require-stage1-seal`，传入候选清单及独立摘要。这个入口复用窗口、原生接管和常态 SLO 的实际复验。窗口输入按原参数提供。对每个普通 EVM 状态见证另传 `--evm-pool-witness-sha256 CASE SHA256`。为原始窗口补 `--capture-sha256 DIR SHA256`，BSC 使用原 `owner-capture.json` 的独立摘要。Solana 保留双方原生提交记录、原捕获的同候选 owner 构建及独立池范围批准。绑定候选执行 `--run-parser-faults`，现场输入使用 `--field-slo-plan` 与 `--field-operational-plan`。
+
+`summary.json` 的 `stage1_seal` 汇总本次实际复验，列出候选可执行文件、覆盖组合、固定窗口、常态同窗、实地接管及缺项。现场接管结果附 Router 核对的旧主、接管、后续提交引用、Kafka Topic UUID 和物理游标、双方一致的历史缺口。报告分别给出可机器复验前置条件 `prerequisites_verdict` 和阶段结果 `verdict`。当前仍需逐链副本与依赖故障域、RPC 和归档恢复、独立故障验证以及首批 Router 可消费的完整快照交付。严格入口对这些未证实范围给出 `INCONCLUSIVE` 并返回非零。原窗口验收入口仍可用于逐案复验。 [阶段划分](../XONE_SYSTEM_DESIGN.md#241-阶段划分)
+
 用留存 Solana RPC 响应通过严格检查时，为每个同范围或交接捕获提供 `--capture-sha256 DIR SHA256`，从独立渠道取得摘要。采集清单须包含前后两个 Bank 的原始 RPC 响应摘要。旧清单可从独立 finalized RPC 重新取证，使用 `--witness-endpoint` 执行实时核对。普通池名单与交接的 `before`、`after` 文件从采集目录之外提供，各自使用 `--solana-scope-sha256 FILE SHA256` 固定独立批准的原始文件摘要。严格汇总要求交接的 `after` 范围在某个严格通过的同范围双 Bank 捕获中实际完成复验。若两 Bank 在同一批准范围都发布三种协议，一个捕获即可计入 Raydium CPMM、Raydium CLMM 和 Orca 三组。
 
 使用 `--case slipstream-active-history-follow --active-evidence-directory DIR` 可复用活跃 WETH/USDC 窗口的留存响应，检查固定旧创池、近期动态准入、重启及三个指定 Swap。`DIR` 包含 `recorded-rpc.json.gz`、两份 `active-witness-*.json`、两份 `oracle-witness-*.json.gz` 和可选的 `ticks-witness-*.json.gz`。脚本核对固定哈希、Multicall 代码、执行高度、原始调用和返回值，并把见证绑定到新封存。离线运行使用同一用例、验收二进制和来源参数，加 `--replay-directory` 及新的输出目录。完整封存可通过 `--expected-capture-sha256` 核对原清单。早期封存若缺工厂代码的固定哈希负控，需要由原历史来源补录。

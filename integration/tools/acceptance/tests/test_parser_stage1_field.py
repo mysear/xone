@@ -1,0 +1,152 @@
+"""Exercise stage-one field joins using the verifier report contracts."""
+
+from copy import deepcopy
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from parser_field_capacity import SCOPE as CAPACITY_SCOPE
+from parser_field_capacity_workload import SCOPE as WORKLOAD_SCOPE
+from parser_field_dependencies import SCOPE as DEPENDENCIES_SCOPE
+from parser_field_operational import FAULT_MODES, SCOPE as OPERATIONAL_SCOPE
+from parser_field_slo import SCOPE as SLO_SCOPE, launch_targets
+from parser_stage1_field import DEPENDENCY_CHECKS, verify_stage1_field
+
+
+MANIFEST = '7' * 64
+TOPIC = '9' * 32
+CASE_CHAINS = {
+    'process_fault': 'solana:mainnet-beta', 'ec2_node_fault': 'evm:1',
+    'ebs_volume_fault': 'evm:8453', 'zone_fault': 'evm:10',
+}
+
+
+def time_window(start, end):
+    return dict(start_unix_ms=start, end_unix_ms=end)
+
+
+def router_handoff(chain):
+    return dict(approval_sha256='2' * 64, capture_sha256='3' * 64, evidence_interval_sha256='4' * 64,
+                kafka_topic_id=TOPIC, checkpoints={name: {
+                    'reference': dict(block={'chain_key': chain}, journal_seq=sequence, writer_epoch=writer),
+                    'next_offset': offset, 'history_gaps': [],
+                } for name, sequence, writer, offset in (('old', 100, 3, 401), ('new', 102, 4, 414),
+                                                          ('continued', 106, 4, 452))})
+
+
+class ParserStage1FieldTests(unittest.TestCase):
+    def setUp(self):
+        self.targets, self.targets_pin = launch_targets()
+        self.slo = dict(version=2, scope=SLO_SCOPE, verdict='PASS', approval_sha256='1' * 64,
+                        preflight_sha256='5' * 64, manifest_sha256=MANIFEST, targets_sha256=self.targets_pin,
+                        approved_window=dict(time_window(1_000, 7_000), min_common_overlap_ms=3_000),
+                        common_window=time_window(2_000, 5_500), common_observation_ms=3_500, missing_chains=[],
+                        chains={chain: dict(verdict='PASS', counts={'FALSE_READY': 0, 'QUALIFIED': 8},
+                                            coverage_start_unix_ms=1_650, coverage_end_unix_ms=5_800,
+                                            common_window=dict(verdict='PASS', required_qualified_samples=3,
+                                                               counts={'FALSE_READY': 0, 'QUALIFIED': 5}))
+                                for chain in self.targets})
+        cases = {}
+        for index, (mode, chain) in enumerate(CASE_CHAINS.items(), 1):
+            cases[mode] = dict(verdict='PASS', chain_key=chain, mode=mode, event_id=f'accepted-case-{index}',
+                               capture_sha256=f'{index:064x}', fault_approval_sha256='9' * 64,
+                               native_fault_scope=FAULT_MODES[mode][0], sampled_false_ready={'old': 0, 'new': 0},
+                               observation_window=time_window(11_000, 13_500), parser_recovery_upper_ms=900,
+                               handoff_upper_ms=1_400, router_recovery_upper_ms=1_200,
+                               max_parser_recovery_ms=1_000, max_handoff_ms=1_800, max_router_recovery_ms=1_500,
+                               writer_post_return_units=2, router_native_topic_identity_verified=True,
+                               router_handoff=router_handoff(chain))
+        zone = cases['zone_fault']
+        zone['native_event_id'] = 'e' * 64
+        match = {key: zone[key] for key in ('event_id', 'chain_key', 'native_event_id')}
+        match.update(verdict='PASS', manifest_sha256=MANIFEST, resource_interval_unix_ns=[12_000_000_000, 13_000_000_000])
+        zone['isolated_workload_capacity'] = dict(**match, scope=CAPACITY_SCOPE, approval_sha256='c' * 64,
+                                                 resources={'parser': {'verdict': 'PASS'}, 'router': {'verdict': 'PASS'}},
+                                                 workload=dict(scope=WORKLOAD_SCOPE, verdict='PASS', capacity_workload_verified=True,
+                                                               canonical_commits=3, router_topic_id=TOPIC, writer_epoch=4,
+                                                               isolation_interval_unix_ns=[11_900_000_000, 13_200_000_000],
+                                                               workload_outer_interval_unix_ns=[12_050_000_000, 12_900_000_000]))
+        zone['isolated_dependency_observation'] = dict(**match, scope=DEPENDENCIES_SCOPE, approval_sha256='b' * 64,
+                                                      complete_samples=3, projected_journal_positions=2,
+                                                      checks=dict.fromkeys(DEPENDENCY_CHECKS, True))
+        self.operational = dict(version=2, scope=OPERATIONAL_SCOPE, verdict='PASS', approval_sha256='a' * 64,
+                                manifest_sha256=MANIFEST, targets_sha256=self.targets_pin, missing_cases=[],
+                                approved_window=time_window(10_000, 15_000), cases=cases)
+
+    def verify(self):
+        return verify_stage1_field(self.slo, self.operational, expected_manifest_sha256=MANIFEST,
+                                   expected_targets_sha256=self.targets_pin)
+
+    def test_scoped_pass_covers_eight_chains_four_modes_and_both_runtimes(self):
+        result = self.verify()
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertTrue(result['machine_checks_met'])
+        self.assertEqual(result['steady_state_slo']['qualified_chains'], sorted(self.targets))
+        self.assertEqual(result['missing_fault_modes'], [])
+        self.assertEqual(result['missing_owner_runtimes'], [])
+        self.assertEqual(result['qualifying_zone_cases'], ['zone_fault'])
+        self.assertEqual(set(result['router_handoffs']), set(CASE_CHAINS))
+        self.assertIn('postgres_primary_failover_and_backup_recovery', result['unproven_design_scopes'])
+        self.assertNotIn('parser_stage_accepted', result)
+
+    def test_requires_same_candidate_exact_targets_and_new_approval_version(self):
+        self.slo['manifest_sha256'] = '4' * 64
+        self.assertEqual(self.verify()['verdict'], 'INVALID_ARTIFACT')
+        self.slo['manifest_sha256'] = MANIFEST
+        self.operational['targets_sha256'] = '4' * 64
+        self.assertEqual(self.verify()['verdict'], 'INVALID_ARTIFACT')
+        self.operational['targets_sha256'] = self.targets_pin
+        self.slo['version'] = 1
+        self.assertEqual(self.verify()['steady_state_slo']['verdict'], 'INCONCLUSIVE')
+        self.slo['version'] = 2
+        self.operational['version'] = 1
+        self.assertEqual(self.verify()['operational_takeover_slo']['verdict'], 'INCONCLUSIVE')
+        with self.assertRaisesRegex(ValueError, 'STAGE1_FIELD_CANDIDATE_AND_TARGETS'):
+            verify_stage1_field(self.slo, self.operational, expected_manifest_sha256=MANIFEST,
+                                expected_targets_sha256='4' * 64)
+
+    def test_no_report_or_incomplete_common_window_contributes_no_pass(self):
+        self.assertEqual(verify_stage1_field(None, None, expected_manifest_sha256=MANIFEST,
+                                            expected_targets_sha256=self.targets_pin)['verdict'], 'INCONCLUSIVE')
+        self.slo['common_observation_ms'] -= 1
+        self.assertEqual(self.verify()['steady_state_slo']['verdict'], 'INCONCLUSIVE')
+        self.slo['common_observation_ms'] += 1
+        del self.slo['chains']['evm:1']
+        result = self.verify()
+        self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(result['steady_state_slo']['missing_chains'], ['evm:1'])
+
+    def test_false_ready_on_an_individual_chain_or_fault_cannot_be_masked(self):
+        self.slo['chains']['evm:1']['counts']['FALSE_READY'] = 1
+        self.assertEqual(self.verify()['steady_state_slo']['verdict'], 'FAIL')
+        self.slo['chains']['evm:1']['counts']['FALSE_READY'] = 0
+        self.operational['cases']['process_fault']['sampled_false_ready']['old'] = 1
+        self.assertEqual(self.verify()['operational_takeover_slo']['verdict'], 'FAIL')
+
+    def test_missing_runtime_and_router_native_checkpoints_are_explicit(self):
+        cases = self.operational['cases']
+        cases['process_fault']['chain_key'] = 'evm:56'
+        cases['process_fault']['router_handoff'] = router_handoff('evm:56')
+        result = self.verify()
+        self.assertEqual(result['missing_fault_modes'], [])
+        self.assertEqual(result['missing_owner_runtimes'], ['chain-parser-rust'])
+        del cases['ebs_volume_fault']['router_handoff']['checkpoints']['continued']
+        result = self.verify()
+        self.assertEqual(result['missing_fault_modes'], ['ebs_volume_fault'])
+        self.assertNotIn('ebs_volume_fault', result['router_handoffs'])
+
+    def test_zone_dependencies_must_cover_the_same_workload_and_native_event(self):
+        zone = self.operational['cases']['zone_fault']
+        valid = deepcopy(zone['isolated_dependency_observation'])
+        for change in (None, {'resource_interval_unix_ns': [12_000_000_000, 13_100_000_000]},
+                       {'native_event_id': 'd' * 64}, {'verdict': 'INCONCLUSIVE'}):
+            with self.subTest(change=change):
+                zone['isolated_dependency_observation'] = None if change is None else dict(valid, **change)
+                result = self.verify()
+                self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+                self.assertEqual(result['missing_fault_modes'], ['zone_fault'])
+                self.assertEqual(result['qualifying_zone_cases'], [])
+        zone['isolated_dependency_observation'] = valid
+        zone['isolated_workload_capacity']['workload']['router_topic_id'] = 'b' * 32
+        self.assertNotIn('zone_fault', self.verify()['router_handoffs'])

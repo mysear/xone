@@ -147,6 +147,8 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         self.assertEqual(result['observed_samples'], dict(READY=4, NOT_READY=1, UNAVAILABLE=0))
         self.assertEqual(result['checkpoints']['continued']['next_offset'],
                          self.fixture.points['continued']['next_offset'])
+        self.assertEqual(result['checkpoints']['continued']['history_gaps'], self.body('continued')['history_gaps'])
+        self.assertIsNone(result['kafka_topic_id'])
         self.assertEqual(result['runtime']['role'], 'dex-router')
         self.assertEqual(self.release, original)
         self.assertIs(self.release['observation']['physical_fault_domains_verified'], False)
@@ -163,6 +165,7 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         result = self.verify(self.pin(samples))
         self.assertIs(result['router_native_topic_identity_verified'], True)
         self.assertIs(result['router_consumption_verified'], True)
+        self.assertEqual(result['kafka_topic_id'], TOPIC_ID)
 
         # A READY v1 response between matched anchors still proves its exact
         # cursor, but prevents native identity from being claimed for the window.

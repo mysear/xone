@@ -126,7 +126,11 @@ class FieldOperationalTests(unittest.TestCase):
                                                  post_return_units=1)
         result['router_consumption'] = dict(router_consumption_verified=True,
                                              router_native_topic_identity_verified=self.native_id,
-                                             recovery_upper_ms=self.router_recovery)
+                                             recovery_upper_ms=self.router_recovery,
+                                             approval_sha256=case['pins']['router_consumption'],
+                                             capture_sha256='c' * 64, evidence_interval_sha256='d' * 64,
+                                             kafka_topic_id='e' * 32 if self.native_id else None,
+                                             checkpoints={'continued': {'history_gaps': []}})
         return result
 
     def verify(self, **overrides):
@@ -150,6 +154,9 @@ class FieldOperationalTests(unittest.TestCase):
         self.assertEqual(self.replayed, ['node', 'process', 'volume', 'zone'])
         self.assertEqual(result['cases']['volume']['native_fault_scope'], 'FIELD_EBS_VOLUME_DETACH_ATTACH')
         self.assertEqual(result['cases']['zone']['native_fault_scope'], 'FIELD_AWS_FIS_AZ_NETWORK_ISOLATION')
+        handoff = result['cases']['zone']['router_handoff']
+        self.assertEqual(handoff['kafka_topic_id'], 'e' * 32)
+        self.assertEqual(handoff['checkpoints']['continued']['history_gaps'], [])
         self.assertNotIn('physical_fault_domains_verified', result)
 
     def test_missing_approved_case_is_inconclusive_and_unapproved_case_is_rejected(self):

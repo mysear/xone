@@ -144,20 +144,21 @@ class CaptureReader:
         self.clock_uncertainty_ms = clock_uncertainty_ms
         self.clock_discontinuities = 0
         self.body_bytes = 0
-        self.owner_position = None
+        self.owner_fence = None
         self.owner_reference = None
 
     def observe_ready_reference(self, ref, fence):
-        position = (fence['writer_epoch'], fence['journal_seq'])
         identity = json.dumps(ref, sort_keys=True)
-        if self.owner_position is not None:
-            if position[0] < self.owner_position[0]:
-                return 'WRITER_EPOCH_REGRESSION'
-            if position[1] < self.owner_position[1]:
-                return 'WRITER_JOURNAL_REGRESSION'
-            if position == self.owner_position and identity != self.owner_reference:
+        if self.owner_fence is not None:
+            for key, error in (('writer_epoch', 'WRITER_EPOCH_REGRESSION'),
+                               ('journal_seq', 'WRITER_JOURNAL_REGRESSION'),
+                               ('canonical_epoch', 'CANONICAL_EPOCH_REGRESSION'),
+                               ('online_generation', 'ONLINE_GENERATION_REGRESSION')):
+                if fence[key] < self.owner_fence[key]:
+                    return error
+            if fence['journal_seq'] == self.owner_fence['journal_seq'] and identity != self.owner_reference:
                 return 'WRITER_JOURNAL_REFERENCE_CONFLICT'
-        self.owner_position = position
+        self.owner_fence = fence
         self.owner_reference = identity
         return None
 

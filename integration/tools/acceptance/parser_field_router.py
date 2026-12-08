@@ -222,6 +222,11 @@ def replay_router_consumption(approval_path, approval_sha256, capture, parser_re
                   router_native_topic_identity_verified=native,
                   capture_sha256=source_sha256, policy_sha256=policy_sha256, evidence_interval_sha256=journal['evidence_sha256'],
                   runtime=period, matching_sample_indices=matched, recovery_upper_ms=recovery, observed_samples=outcomes,
-                  checkpoints={phase: {key: checkpoints['checkpoints'][phase][key] for key in ('reference', 'next_offset')}
-                               for phase in ANCHORS})
+                  kafka_topic_id=old['topic_id'] if native else None,
+                  checkpoints={
+                      phase: dict(reference=checkpoints['checkpoints'][phase]['reference'],
+                                  next_offset=checkpoints['checkpoints'][phase]['next_offset'],
+                                  history_gaps=samples[matched[phase]]['gaps'])
+                      for phase in ANCHORS
+                  })
     return result, corridor, receipts

@@ -101,10 +101,12 @@ class CaptureBuildBinding(unittest.TestCase):
                 capture_alias.symlink_to(replacement, target_is_directory=True)
                 return launcher.file_sha256(path)
 
-            def replay(path, _name, _target, binary, _pool_witness, _policy_dir, _timeout, *, capture_digest):
+            def replay(path, _name, _target, binary, _pool_witness, _policy_dir, _timeout, *,
+                       capture_digest, pool_witness_digest):
                 self.assertEqual(path, original.resolve())
                 self.assertEqual(binary, (original / 'binary').resolve())
                 self.assertEqual(capture_digest, '1' * 64)
+                self.assertIsNone(pool_witness_digest)
                 return dict(status='PASSED', chain_key='evm:8453', pools=[], restart_replayed=False)
 
             with patch.object(sys, 'argv', argv), patch.object(launcher, 'read_build_manifest', return_value=manifest), \
@@ -122,6 +124,33 @@ class CaptureBuildBinding(unittest.TestCase):
                     launcher.run_evm(root, 'base-follow', {}, root / 'binary', None, root, 5,
                                      capture_digest='a' * 64)
                 run.assert_not_called()
+
+    def test_bsc_owner_manifest_pin_is_checked_before_starting_the_replay(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'owner-capture.json').write_text('{}')
+            with patch.object(launcher, 'run_case') as run:
+                with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_CAPTURE_DIGEST'):
+                    launcher.run_bsc_owner_sample(root, 'root', 'commit', root / 'binary', {}, root, 5,
+                                                  capture_digest='a' * 64)
+                run.assert_not_called()
+
+    def test_independently_pinned_evm_witness_cannot_be_replaced(self):
+        case = launcher.CASES['base-follow']
+        capture = dict(case='base-follow', creation_hash=case.creation_hash, target_hash=case.quote_hash,
+                       successor_hashes=list(case.quote_successors), rpc_sha256=['1' * 64] * len(case.sources))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prior = [(capture, '2' * 64), (capture, '2' * 64), ({}, '3' * 64), ({}, '4' * 64)]
+            with (patch.object(launcher, 'read_object', side_effect=prior),
+                  patch.object(launcher, 'run_case', return_value={'status': 'PASSED'}),
+                  patch.object(launcher, 'evm_window', return_value={}),
+                  patch('parser_pool_witness.verify_parser_pool_witness') as verify):
+                outcome = launcher.run_evm(root, 'base-follow', {}, root / 'binary', (root / 'witness', []),
+                                           root, 5, capture_digest='2' * 64, pool_witness_digest='9' * 64)
+            self.assertEqual(outcome['independent_pool_state'],
+                             dict(status='INVALID_ARTIFACT', error='PARSER_WINDOW_EVM_WITNESS_DIGEST'))
+            verify.assert_not_called()
 
     def test_active_slipstream_requires_an_independent_capture_pin_before_replay(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -192,6 +221,48 @@ class FieldOperationalLauncher(unittest.TestCase):
                     self.assertEqual(result['stage1_evidence']['operational_takeover_slo'], verdict)
                     self.assertEqual(result['stage1_evidence']['mainnet_operational_slo'], 'NOT_EVALUATED')
                     self.assertFalse(result['parser_stage_accepted'])
+
+
+class Stage1SealLauncher(unittest.TestCase):
+    def test_strict_mode_requires_a_candidate_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'summary'
+            argv = ['launcher', '--output', str(output), '--require-stage1-seal']
+            with patch.object(sys, 'argv', argv), patch.object(sys.stderr, 'write') as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    launcher.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn('--require-stage1-seal requires the candidate', stderr.call_args.args[0])
+            self.assertFalse(output.exists())
+
+    def test_strict_mode_reports_unproven_scopes_and_exits_nonzero_on_a_candidate_only(self):
+        from test_parser_build_manifest import manifest
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / 'summary'
+            argv = ['launcher', '--output', str(output), '--require-stage1-seal',
+                    '--candidate-build-manifest', str(root / 'manifest.json'),
+                    '--candidate-build-manifest-sha256', 'b' * 64]
+            with patch.object(sys, 'argv', argv), patch.object(launcher, 'read_build_manifest', return_value=manifest()):
+                self.assertEqual(launcher.main(), 1)
+            report = json.loads((output / 'summary.json').read_text())
+            self.assertFalse(report['parser_stage_accepted'])
+            self.assertEqual(report['stage1_seal']['verdict'], 'INCONCLUSIVE')
+            self.assertEqual(report['stage1_seal']['checks']['candidate_executables'], 'MANIFEST_VERIFIED')
+            self.assertIn('verified_router_consumable_snapshot_payloads_for_launch_matrix',
+                          report['stage1_seal']['unverified_design_scopes'])
+
+    def test_passing_machine_prerequisites_do_not_certify_unverified_field_scopes(self):
+        summary = dict(stage1_evidence={}, windows=[], supplemental_evidence=[], targets_sha256='a' * 64,
+                       candidate_build={'status': 'PASSED'})
+        field = dict(verdict='PASS', unproven_design_scopes=['independent checkpoint archive'])
+        with (patch('parser_stage1_replay.verify_stage1_replay', return_value={'verdict': 'PASS'}),
+              patch('parser_stage1_field.verify_stage1_field', return_value=field)):
+            result = launcher.stage1_seal(summary, {}, {}, 'b' * 64)
+        self.assertEqual(result['prerequisites_verdict'], 'PASS')
+        self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+        self.assertIn('independent checkpoint archive', result['unverified_design_scopes'])
 
 
 class Stage1SlipstreamCoverage(unittest.TestCase):
