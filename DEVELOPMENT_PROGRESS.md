@@ -39,7 +39,7 @@
 
 Solana 正常 Yellowstone owner 可配置 `finalized_witness_rpc_urls`。发布前向独立 RPC 核对链身份、finalized 水位、本块和父块身份，并将见证绑定到发布证据和封存终点。`capture-native-archive --parser-only` 直接从正常 Parser 采集两个父子相连的已发布 Bank，校验 v5 完整回执、独立 finalized RPC 与 Rust 离线重建，后续用 `replay-native-capture` 复验。 [在线发布](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [只解析采集和复验](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
 
-Avalanche 为旧发现游标已经覆盖的结算区间保存独立补扫位置。按保留的 owner journal 对非末块逐个核验规范身份和原始回执。发现曾遗漏的工厂事件时，在当前 owner 锚复核池状态，完成后原子替换目录。正常发现游标和池基线可继续推进。已不在保留 journal 内的结算记录需靠归档证据另行复核。LFJ v2.1 另有 Parser 单独采集和离线重验入口，保留创池前拒绝、创池后发现与重启恢复证据。 [Avalanche 补扫](chain-parser-go/internal/service/runtime_sources_settlement_repair.go) · [LFJ 采集和重验](integration/tools/acceptance/r02_public_factory_process.py)
+Avalanche 为旧发现游标已经覆盖的结算区间保存独立补扫位置。按保留的 owner journal 对非末块逐个核验规范身份和原始回执。已离开 journal 的记录由已确认的归档 owner 账本恢复，复算原提交摘要、终点和执行块连续性，使用单独的归档游标续跑。这一步恢复已提交的块范围，工厂事件仍需读取并验证原生回执，发现曾遗漏的工厂事件时仍在当前 owner 锚复核池状态。没有可信账本或原生回执的窗口保留为待核对范围。补扫不推进正常发现游标。Go Parser 和 service 回归二进制已编译，功能回归留待解析封版验收。LFJ v2.1 另有 Parser 单独采集和离线重验入口。 [Avalanche 补扫](chain-parser-go/internal/service/runtime_sources_settlement_repair.go) · [归档恢复](chain-parser-go/internal/service/runtime_sources_settlement_archive.go) · [LFJ 采集和重验](integration/tools/acceptance/r02_public_factory_process.py)
 
 Solana 的 `yellowstone.<chain>.catalog_discovery` 增加 Raydium CPMM 经典 SPL 标准 PDA 池的自动发现。使用已认可模板和指定交易对派生候选，从同源冻结 Bank 重建依赖，由独立 finalized RPC 核对后保存候选。正常 owner 在随后更晚的合格 Bank 再验证并发布。原生 exporter 按各会话要求的账户范围生成证据，使探查新池时已有范围仍可导出。CLMM、Orca 的动态 tick array 依赖以及 CPMM 首次探查的原始证明长期留存仍需补齐。 [候选发现](chain-parser-rust/crates/solana-ingest/src/catalog_discovery.rs) · [原生 exporter](chain-parser-rust/crates/bank-source/src/lib.rs)
 
@@ -56,6 +56,8 @@ Solana 动态发现扩展至已批准部署下的经典 SPL Raydium CLMM 和 Orc
 上轮配置与 Solana ingest 全目标、`source-evidence-rust` 二进制编译通过。本轮 Solana ingest 全目标编译、改动模块的格式和 Git 差异检查通过。新增原协议、范围变更和原始证据归档回归留待解析阶段代码齐备后统一执行。
 
 Base Slipstream 的动态发现窗口增加纯解析采集和离线重播。正常 Go Parser 使用固定主网窗口验证创池前不可用、原生创池和初始化回执、范围准入、复启隔离及后续四块的连续交易事实。该入口复用双源 RPC 响应留存，供阶段验收使用。此前有 11 个 EVM 组合的真实创池回执可离线重播。Base Slipstream 和 Avalanche LFJ 的动态窗口还需另行留存完整采集包。 [Slipstream 纯解析采集和重播](integration/README.md#base-aerodrome-slipstream-swap)
+
+解析封版前仍要处理两处在线链路。Solana 自动扩容或调窗目前会重建正常流，同链健康池在交接中可短暂未就绪。需要由单一 owner 保持已合格范围，并在候选范围完成真实流取证后原子晋升。BSC 已有可配置的在线 Parlia 签名最终性门禁，自动跨 epoch 锚轮换和按 owner 提交归档签名窗口仍待接线。 [Solana 正常流](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [在线 Parlia 门禁](chain-parser-go/internal/service/parlia_finality.go)
 
 2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 

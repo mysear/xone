@@ -22,7 +22,9 @@ type rawChainMaintenance struct {
 	sink         *ingest.BoundedLocalArchiveSink
 	acquisitions []stagedAcquisition
 	cursor       string
+	ledgerMu     sync.Mutex
 	ledgers      map[string]rawOwnerLedgerEntry
+	settlements  []rawSettlementLedgerRef
 	observations map[string]*rawObservationEntry
 }
 type RawMaintenance struct {
@@ -104,7 +106,8 @@ func NewRawMaintenance(s *Service, c *config.RawMaintenanceConfig) (*RawMaintena
 				m.Close()
 				return nil, ingest.ErrCorrupt
 			}
-			if _, e = decodeOwnerProof(ledger.Record, key); e != nil {
+			proof, e := decodeOwnerProof(ledger.Record, key)
+			if e != nil {
 				m.Close()
 				return nil, e
 			}
@@ -115,9 +118,12 @@ func NewRawMaintenance(s *Service, c *config.RawMaintenanceConfig) (*RawMaintena
 					m.Close()
 					return nil, ingest.ErrCorrupt
 				}
+			} else if proof.Kind == rawSettlementOwnerKind && ledger.Record.Reference.JournalSeq != 0 {
+				state.settlements = append(state.settlements, rawSettlementLedgerRef{ledger.Record.Reference.JournalSeq, ledger.Record.Key})
 			}
 			state.ledgers[ledger.Record.Key] = rawOwnerLedgerEntry{Raw: r.Raw, Ledger: ledger}
 		}
+		sort.Slice(state.settlements, func(i, j int) bool { return state.settlements[i].sequence < state.settlements[j].sequence })
 		for _, r := range records {
 			if r.Reclaimed || r.Raw.Owner.ProviderID != "staged-acquisition-v1" {
 				continue

@@ -217,12 +217,23 @@ func decodeOwnerProof(record reducer.OwnerRecord, key string) (rawOwnerProof, er
 	return p, nil
 }
 func (m *RawMaintenance) persistOwnerLedger(ctx context.Context, key string, record reducer.OwnerRecord) (rawOwnerLedgerEntry, error) {
-	if _, e := decodeOwnerProof(record, key); e != nil {
+	p, e := decodeOwnerProof(record, key)
+	if e != nil {
 		return rawOwnerLedgerEntry{}, e
 	}
+	state := m.chains[key]
+	state.ledgerMu.Lock()
+	defer state.ledgerMu.Unlock()
 	m.mu.Lock()
-	old, exists := m.chains[key].ledgers[record.Key]
+	old, exists := state.ledgers[record.Key]
+	var settlementAt int
+	if p.Kind == rawSettlementOwnerKind && !exists {
+		settlementAt, e = state.settlementLedgerPosition(record.Reference.JournalSeq)
+	}
 	m.mu.Unlock()
+	if e != nil {
+		return rawOwnerLedgerEntry{}, e
+	}
 	if exists {
 		a, _ := json.Marshal(old.Ledger.Record)
 		b, _ := json.Marshal(record)
@@ -230,10 +241,6 @@ func (m *RawMaintenance) persistOwnerLedger(ctx context.Context, key string, rec
 			return old, errors.New("RAW_OWNER_LEDGER_CONFLICT")
 		}
 		return old, nil
-	}
-	p, e := decodeOwnerProof(record, key)
-	if e != nil {
-		return rawOwnerLedgerEntry{}, e
 	}
 	var scope *reducer.ScopeOwnerCommit
 	if p.Kind == RawBaselineOwnerKind {
@@ -257,8 +264,11 @@ func (m *RawMaintenance) persistOwnerLedger(ctx context.Context, key string, rec
 	}
 	entry := rawOwnerLedgerEntry{Raw: ref, Ledger: ledger}
 	m.mu.Lock()
-	m.chains[key].ledgers[record.Key] = entry
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if p.Kind == rawSettlementOwnerKind {
+		state.insertSettlementLedger(settlementAt, record)
+	}
+	state.ledgers[record.Key] = entry
 	return entry, nil
 }
 func (m *RawMaintenance) resolvedAudit(key string, p rawOwnerProof) error {

@@ -22,9 +22,12 @@ var settlementDiscoveryRepairKey = []byte("settlement-discovery-repair/v1")
 const settlementRepairJournalPage = 16
 
 type settlementDiscoveryRepair struct {
-	Through     uint64
-	Cursor      uint64
-	BlockOffset int `json:",omitempty"`
+	Through            uint64
+	Cursor             uint64
+	BlockOffset        int    `json:",omitempty"`
+	ArchiveCursor      uint64 `json:",omitempty"`
+	ArchiveBlockOffset int    `json:",omitempty"`
+	ArchiveLedgerCount int    `json:",omitempty"`
 }
 
 // Freeze the old normal cursor before draining it with the fixed selector.
@@ -64,11 +67,17 @@ func loadSettlementDiscoveryRepairLocked(catalog *CatalogRuntime) (*settlementDi
 	digest := sha256.Sum256(envelope.Data)
 	var repair settlementDiscoveryRepair
 	if envelope.Digest != hex.EncodeToString(digest[:]) || json.Unmarshal(envelope.Data, &repair) != nil ||
-		repair.Cursor > repair.Through || repair.BlockOffset < 0 || repair.BlockOffset >= 127 ||
-		(repair.Cursor == repair.Through && repair.BlockOffset != 0) {
+		!validSettlementRepairPosition(repair.Cursor, repair.Through, repair.BlockOffset) ||
+		!validSettlementRepairPosition(repair.ArchiveCursor, repair.Through, repair.ArchiveBlockOffset) ||
+		repair.ArchiveLedgerCount < 0 ||
+		(repair.Cursor != repair.Through && (repair.ArchiveCursor != 0 || repair.ArchiveBlockOffset != 0 || repair.ArchiveLedgerCount != 0)) {
 		return nil, ingest.ErrCorrupt
 	}
 	return &repair, nil
+}
+
+func validSettlementRepairPosition(cursor, through uint64, offset int) bool {
+	return cursor <= through && offset >= 0 && offset < 127 && (cursor < through || offset == 0)
 }
 
 func saveSettlementDiscoveryRepairLocked(catalog *CatalogRuntime, repair settlementDiscoveryRepair) error {
@@ -83,22 +92,34 @@ func saveSettlementDiscoveryRepairLocked(catalog *CatalogRuntime, repair settlem
 }
 
 func (s *Service) drainSettlementDiscoveryRepair(ctx context.Context, ch config.Chain, owner domain.SnapshotRef, progress *settlementDiscoveryRepair) error {
-	if progress == nil || progress.Cursor >= progress.Through {
+	if progress == nil || progress.Through == 0 {
 		return nil
-	}
-	normal := s.providerRuntime[ch.Key].normal
-	if err := normal.check(ctx, runtimeFence(owner)); err != nil {
-		return err
 	}
 	if progress.Through > owner.JournalSeq {
 		return ingest.ErrFactoryStale
 	}
-	records, err := s.stores[ch.Key].Records(progress.Cursor, settlementRepairJournalPage)
+	var next settlementDiscoveryRepair
+	var block domain.BlockRef
+	var epoch uint64
+	var err error
+	if progress.Cursor < progress.Through {
+		var records []domain.Record
+		records, err = s.stores[ch.Key].Records(progress.Cursor, settlementRepairJournalPage)
+		if err != nil {
+			return err
+		}
+		next, block, epoch, err = nextSettlementRepairBlock(ch.Key, *progress, records)
+	} else {
+		next, block, epoch, err = s.nextArchivedSettlementRepair(ctx, ch.Key, *progress)
+	}
 	if err != nil {
 		return err
 	}
-	next, block, epoch, err := nextSettlementRepairBlock(ch.Key, *progress, records)
-	if err != nil {
+	if next == *progress {
+		return nil
+	}
+	normal := s.providerRuntime[ch.Key].normal
+	if err := normal.check(ctx, runtimeFence(owner)); err != nil {
 		return err
 	}
 	if block.ChainKey != "" {
@@ -106,12 +127,16 @@ func (s *Service) drainSettlementDiscoveryRepair(ctx context.Context, ch config.
 			return err
 		}
 	}
-	if err := normal.check(ctx, runtimeFence(owner)); err != nil {
-		return err
-	}
 	catalog := s.catalogRuntime[ch.Key]
 	catalog.mu.Lock()
 	defer catalog.mu.Unlock()
+	fence := runtimeFence(owner)
+	if !catalog.active || catalog.disk.Fence != fence {
+		return ingest.ErrFactoryStale
+	}
+	if err := normal.check(ctx, fence); err != nil {
+		return err
+	}
 	stored, err := loadSettlementDiscoveryRepairLocked(catalog)
 	if err != nil {
 		return err
