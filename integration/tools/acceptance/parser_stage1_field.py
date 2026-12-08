@@ -5,7 +5,9 @@ from parser_field_capacity_workload import SCOPE as WORKLOAD_SCOPE
 from parser_field_dependencies import SCOPE as DEPENDENCIES_SCOPE
 from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_fault import NS_PER_MS
-from parser_field_operational import FAULT_MODES, SCOPE as OPERATIONAL_SCOPE, identifier
+from parser_field_operational import (
+    DEPENDENCY_RECOVERY_SCOPES, FAULT_MODES, SCOPE as OPERATIONAL_SCOPE, identifier,
+)
 from parser_field_slo import SCOPE as SLO_SCOPE, WINDOW_FIELDS, launch_targets
 from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN_SCOPE, SCOPE as REPLICA_PLACEMENT_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN_SCOPE, SCOPE as SOURCE_SCOPE
@@ -21,16 +23,20 @@ DEPENDENCY_CHECKS = {
     'connection_headroom_met', 'synchronous_standbys_met', 'sync_flush_lag_met',
 }
 ARCHIVE_ISOLATION_SCOPE = 'checkpoint_archive_recovery_during_observed_isolation'
+DEPENDENCY_DESIGN_SCOPES = {
+    'kafka_recovery': 'kafka_broker_and_kraft_controller_failure_domains_and_failover',
+    'postgres_recovery': 'postgres_primary_failover_and_backup_recovery',
+}
 DESIGN_SCOPE_INPUTS = {
     REPLICA_DESIGN_SCOPE: (
         'Per-chain Parser owner and standby plus independently consuming Router replica inventories, '
         'bound to their effective candidate runtimes, state storage, physical domains, and journal consumption.'
     ),
-    'kafka_broker_and_kraft_controller_failure_domains_and_failover': (
+    DEPENDENCY_DESIGN_SCOPES['kafka_recovery']: (
         'Broker and controller membership and placement, independent native failure and leadership observations, '
         'and exact same-topic committed journal continuity after failover.'
     ),
-    'postgres_primary_failover_and_backup_recovery': (
+    DEPENDENCY_DESIGN_SCOPES['postgres_recovery']: (
         'Primary and replica placement, observed promotion on the expected PostgreSQL system, '
         'and independent backup restore verification including owner fencing and durable journal floors.'
     ),
@@ -251,6 +257,23 @@ def approved_replica_placement(row, manifest):
             and routers['first'] != routers['second'])
 
 
+def approved_dependency_recovery(row, manifest, name):
+    evidence = row.get(name)
+    handoff = row['router_handoff']
+    if (not isinstance(evidence, dict) or evidence.get('scope') != DEPENDENCY_RECOVERY_SCOPES[name]
+            or evidence.get('verdict') != 'PASS' or not uint(evidence.get('version'), 1, 1)
+            or evidence.get('manifest_sha256') != manifest or not digest(evidence.get('approval_sha256'))
+            or any(evidence.get(key) != row[key] for key in ('capture_sha256', 'chain_key', 'event_id'))
+            or evidence.get('topic_id') != handoff['kafka_topic_id']
+            or evidence.get('evidence_interval_sha256') != handoff['evidence_interval_sha256']):
+        return False
+    if name == 'kafka_recovery':
+        return (row['mode'] == 'zone_fault' and digest(row.get('native_event_id'))
+                and evidence.get('native_event_id') == row['native_event_id'])
+    return all(isinstance(evidence.get(key), dict) and evidence[key].get('verdict') == 'PASS'
+               for key in ('promotion', 'backup_restore'))
+
+
 def verify_operational(report, binding, targets, manifest):
     usable = binding not in ('NOT_EVALUATED', 'INVALID_ARTIFACT')
     versioned = usable and uint(report.get('version'), 2, 2)
@@ -262,6 +285,7 @@ def verify_operational(report, binding, targets, manifest):
     router_handoffs = {}
     archive_recoveries = {}
     replica_placement = {}
+    dependency_recovery = {name: {} for name in DEPENDENCY_RECOVERY_SCOPES}
     seen_captures, seen_events, seen_native_zones = set(), set(), set()
     duplicate_or_invalid = False
     false_ready = False
@@ -281,13 +305,18 @@ def verify_operational(report, binding, targets, manifest):
         seen_captures.add(capture)
         seen_events.add(event)
         if mode == 'zone_fault':
-            if not exact_zone_workload(row, manifest):
-                continue
-            native_event = row['native_event_id']
-            if native_event in seen_native_zones:
+            native_event = row.get('native_event_id')
+            if not digest(native_event) or native_event in seen_native_zones:
                 duplicate_or_invalid = True
                 continue
             seen_native_zones.add(native_event)
+        if versioned:
+            for name, chains in dependency_recovery.items():
+                if approved_dependency_recovery(row, manifest, name):
+                    chains.setdefault(row['chain_key'], []).append(case)
+        if mode == 'zone_fault':
+            if not exact_zone_workload(row, manifest):
+                continue
             if approved_archive_recovery(row, manifest):
                 archive_recoveries[case] = row['isolated_archive_recovery']
         modes[mode].append(case)
@@ -306,7 +335,12 @@ def verify_operational(report, binding, targets, manifest):
                 missing_owner_runtimes=sorted(owner for owner, cases in owners.items() if not cases),
                 router_handoffs=router_handoffs, archive_recoveries=archive_recoveries,
                 replica_placement={chain: sorted(cases) for chain, cases in replica_placement.items()},
-                missing_replica_placement_chains=sorted(targets.keys() - replica_placement.keys()))
+                missing_replica_placement_chains=sorted(targets.keys() - replica_placement.keys()),
+                dependency_recovery={
+                    name: dict(cases={chain: sorted(cases) for chain, cases in chains.items()},
+                               missing_chains=sorted(targets.keys() - chains.keys()))
+                    for name, chains in dependency_recovery.items()
+                })
 
 
 def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha256, expected_targets_sha256,
@@ -337,6 +371,10 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
     replica_placement_complete = not operational['missing_replica_placement_chains']
     if replica_placement_complete:
         unproven.remove(REPLICA_DESIGN_SCOPE)
+    for name, recovery in operational['dependency_recovery'].items():
+        recovery['verdict'] = 'INCONCLUSIVE' if recovery['missing_chains'] else 'PASS'
+        if recovery['verdict'] == 'PASS':
+            unproven.remove(DEPENDENCY_DESIGN_SCOPES[name])
     return dict(version=1, scope=SCOPE, verdict=verdict, machine_checks_met=all(checks.values()),
                 manifest_sha256=manifest, targets_sha256=targets_sha256, checks=checks,
                 missing_checks=[name for name, checked in checks.items() if not checked],
@@ -348,5 +386,6 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 replica_placement=operational['replica_placement'],
                 replica_placement_verdict='PASS' if replica_placement_complete else 'INCONCLUSIVE',
                 missing_replica_placement_chains=operational['missing_replica_placement_chains'],
+                dependency_recovery=operational['dependency_recovery'],
                 archive_recoveries=operational['archive_recoveries'], unproven_design_scopes=unproven,
                 missing_design_scope_inputs={scope: DESIGN_SCOPE_INPUTS[scope] for scope in unproven})

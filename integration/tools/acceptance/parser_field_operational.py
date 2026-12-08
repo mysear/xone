@@ -18,6 +18,10 @@ APPROVAL_FIELDS = {'version', 'scope', 'manifest_sha256', 'targets_sha256', 'win
 CASE_FIELDS = {'chain_key', 'event_id', 'mode', 'max_handoff_ms', 'max_router_recovery_ms', 'pins'}
 BASE_PINS = {'policy', 'capture', 'approval'}
 CONTINUATION_PINS = {'writer_checkpoints', 'writer_journal_interval', 'router_consumption'}
+DEPENDENCY_RECOVERY_SCOPES = {
+    'kafka_recovery': 'FIELD_PARSER_KAFKA_KRAFT_RECOVERY',
+    'postgres_recovery': 'FIELD_PARSER_POSTGRES_RECOVERY',
+}
 CASE_INPUTS = {'old_policy', 'new_policy', 'runtime_receipts'}
 FAULT_MODES = {
     'process_fault': ('FIELD_LINUX_PROCESS_SUSPEND', 'fault_execution_verified'),
@@ -70,6 +74,11 @@ def validate_approval(approval, targets, manifest_sha256, targets_sha256):
                 pins |= {'dependencies'}
         if case['mode'] == 'zone_fault' and isinstance(case['pins'], dict) and 'archive_recovery' in case['pins']:
             pins |= {'archive_recovery'}
+        if checks_parser_recovery and isinstance(case['pins'], dict):
+            optional = {'postgres_recovery'}
+            if case['mode'] == 'zone_fault':
+                optional.add('kafka_recovery')
+            pins |= optional & case['pins'].keys()
         require(fields(case['pins'], pins) and all(digest(pin) for pin in case['pins'].values()),
                 'FIELD_OPERATIONAL_CASE_PINS')
         require(case['event_id'] not in events and case['pins']['capture'] not in captures,
@@ -217,6 +226,17 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
                 and placement.get('parser_placement_approval_sha256') == case['pins']['placement'],
                 'FIELD_OPERATIONAL_REPLICA_PLACEMENT_UNVERIFIED')
         result['replica_placement'] = placement
+    for name, scope in DEPENDENCY_RECOVERY_SCOPES.items():
+        if name not in case['pins']:
+            continue
+        recovery = release.get(name)
+        require(isinstance(recovery, dict) and recovery.get('scope') == scope
+                and recovery.get('approval_sha256') == case['pins'][name]
+                and recovery.get('verdict') in ('PASS', 'INCONCLUSIVE', 'FAIL'),
+                'FIELD_OPERATIONAL_DEPENDENCY_RECOVERY_UNVERIFIED')
+        result[name] = recovery
+        if recovery['verdict'] == 'FAIL':
+            result.update(verdict='FAIL', reason='FIELD_OPERATIONAL_DEPENDENCY_RECOVERY')
     return result, event['nonce'], native_events
 
 

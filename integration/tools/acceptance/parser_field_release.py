@@ -130,6 +130,8 @@ def verify_release(args):
     capacity = getattr(args, 'capacity', None)
     dependencies = getattr(args, 'dependencies', None)
     archive_recovery = getattr(args, 'archive_recovery', None)
+    kafka_recovery = getattr(args, 'kafka_recovery', None)
+    postgres_recovery = getattr(args, 'postgres_recovery', None)
     require(sum(value is not None for value in (process_fault, ec2_node_fault, ebs_volume_fault, zone_fault)) <= 1,
             'FIELD_EC2_NODE_CONFLICTING_ACK')
     require(capacity is None or (args.mode == 'takeover' and zone_fault is not None and router_consumption is not None),
@@ -139,6 +141,10 @@ def verify_release(args):
                                         and router_consumption is not None), 'FIELD_ARCHIVE_REQUIRES_ZONE_AND_ROUTER')
     require(replica_placement is None or (args.mode == 'takeover' and getattr(args, 'placement', None) is not None
                                          and router_consumption is not None), 'STAGE1_REPLICA_REQUIRES_PLACEMENT_AND_ROUTER')
+    require(kafka_recovery is None or (args.mode == 'takeover' and zone_fault is not None
+                                      and router_consumption is not None), 'FIELD_KAFKA_RECOVERY_REQUIRES_ZONE_AND_ROUTER')
+    require(postgres_recovery is None or (args.mode == 'takeover' and router_consumption is not None),
+            'FIELD_POSTGRES_RECOVERY_REQUIRES_ROUTER')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
     receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
                 for path, sha256 in args.runtime_receipt}
@@ -266,6 +272,18 @@ def verify_release(args):
             result['replica_placement'] = verify_replica_placement(
                 plan, pin, capture=capture, parser_release=result, units=journal_units, sides=sides, candidate=candidate,
                 parser_instances=parser_instances, first_router=router_replay)
+        if kafka_recovery is not None:
+            from parser_field_kafka import verify_field_kafka
+
+            plan, pin = kafka_recovery
+            result['kafka_recovery'] = verify_field_kafka(
+                plan, pin, result, journal_units, capture_nonce=capture['event']['nonce'])
+        if postgres_recovery is not None:
+            from parser_field_postgres import verify_postgres_recovery
+
+            plan, pin = postgres_recovery
+            result['postgres_recovery'] = verify_postgres_recovery(
+                plan, pin, parser_release=result, capture=capture, sides=sides, journal_units=journal_units)
     if capacity is not None:
         from parser_field_capacity import verify_field_capacity
 
@@ -316,6 +334,10 @@ def main():
                           help='reverify live Kafka work and Parser/Router resource headroom during zonal isolation')
     takeover.add_argument('--dependencies', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='reverify Kafka ISR and PostgreSQL primary headroom during the same observed workload')
+    takeover.add_argument('--kafka-recovery', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='reverify native Kafka partition and KRaft recovery for this zonal exercise')
+    takeover.add_argument('--postgres-recovery', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='reverify PostgreSQL promotion and isolated backup restore against the committed journal')
     takeover.add_argument('--archive-recovery', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='reverify a Router restore from the archive and Kafka within the observed isolation')
     for name in ROLES:

@@ -752,6 +752,12 @@ Solana 空盘从当前属主的真实 Kafka 已提交尾部接收归档固定点
 
 现场接管验收可分别核对 Parser 主备的 KV 放置和两台 Router 的独立进程、容器、物理域及 Kafka 消费。该项只有八条链都由同一候选构建的原件复验通过才关闭。获批现场原件仍待收齐，主网严格覆盖维持 13/16。 [副本放置验收](integration/README.md#同一候选的现场接管复验)
 
+### 解析阶段集中验收第七十五轮（2026-12-09）
+
+现场接管复验接入 Kafka broker 与 KRaft 控制器的原生观测。可用区证据将 broker 和 voter 绑定到各自物理实例及同一物理 Topic，核对隔离期间的领导权变更、已提交日志进展以及恢复后的 ISR 和仲裁追平。PostgreSQL 复验独立核对同一系统的主备提升、timeline 与 WAL 连续性，以及隔离备份恢复后只读暂停的目标位置。两类结果分别绑定同候选、事件和已复验日志摘要，八链齐备才关闭对应待验项。 [依赖恢复验收](integration/README.md#kafka-与-postgresql-恢复原件)
+
+受控环境使用真实 Kafka 3.9.1 动态 KRaft 读取控制器和分区，并核对已提交尾部。真实 PostgreSQL 通过证书校验连接，获得系统、timeline、WAL 与租约原件。本机观测验证了采集和解析入口。现场独立故障域、实际提升与备份恢复原件仍待采集，主网严格覆盖维持 13/16。 [Kafka 原生验证](integration/artifacts/local/parser-round75/native-kafka-final.log) · [PostgreSQL 原生验证](integration/artifacts/local/parser-round75/native-postgres.log)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

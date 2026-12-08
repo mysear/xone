@@ -11,6 +11,49 @@ import (
 )
 
 var broker = flag.String("kafka-test-broker", "", "isolated Kafka broker")
+var topologyFixture = flag.Bool("kafka-kraft-topology-fixture", false, "enable the dedicated dynamic KRaft topology fixture")
+
+func TestRealKafkaKraftTopologyObservation(t *testing.T) {
+	if !*topologyFixture {
+		t.Skip("requires a dedicated dynamic KRaft broker with test.topology")
+	}
+	if *broker == "" {
+		t.Fatal("dedicated test requires --kafka-test-broker")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	const topic = "test.topology"
+	writer, err := OpenKafka(ctx, []string{*broker}, topic, "test.topology-writer", 1024, 8<<20, 128, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	snapshot := fixture(t)
+	cursor, err := writer.Publish(ctx, Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: snapshot}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnly(ctx, []string{*broker}, topic, 8<<20, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	observation, err := reader.ObserveTopology(ctx, "CONTROLLER")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation.Partition.TopicID != reader.TopicID() || reader.TopicID() == "" ||
+		len(observation.Brokers) != 1 || len(observation.Quorum.Voters) != 1 ||
+		observation.Partition.LeaderID != observation.Brokers[0].ID ||
+		observation.Quorum.LeaderID != observation.Quorum.Voters[0].ID ||
+		observation.Quorum.Voters[0].Port == observation.Brokers[0].Port {
+		t.Fatalf("native broker and controller observations did not match the dedicated fixture: %+v", observation)
+	}
+	unit, position, _, err := reader.ObserveTail(ctx, func(*Unit, UnitPosition) error { return nil })
+	if err != nil || unit == nil || unit.Snapshot.Reference != snapshot.Reference || position.Cursor != cursor {
+		t.Fatalf("topology did not link to the committed journal tip: unit present=%t cursor=%+v err=%v", unit != nil, position.Cursor, err)
+	}
+}
 
 func TestRealKafkaTransactionsAbortAndFencing(t *testing.T) {
 	if *broker == "" {

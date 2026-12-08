@@ -9,9 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from parser_field_capacity import SCOPE as CAPACITY_SCOPE
 from parser_field_capacity_workload import SCOPE as WORKLOAD_SCOPE
 from parser_field_dependencies import SCOPE as DEPENDENCIES_SCOPE
-from parser_field_operational import FAULT_MODES, SCOPE as OPERATIONAL_SCOPE
+from parser_field_operational import DEPENDENCY_RECOVERY_SCOPES, FAULT_MODES, SCOPE as OPERATIONAL_SCOPE
 from parser_field_slo import SCOPE as SLO_SCOPE, launch_targets
-from parser_stage1_field import DEPENDENCY_CHECKS, verified_router_handoff, verify_stage1_field
+from parser_stage1_field import DEPENDENCY_CHECKS, DEPENDENCY_DESIGN_SCOPES, verified_router_handoff, verify_stage1_field
 from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN, SCOPE as REPLICA_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN, SCOPE as SOURCE_SCOPE
 
@@ -80,6 +80,106 @@ class ParserStage1FieldTests(unittest.TestCase):
     def verify(self, **kwargs):
         return verify_stage1_field(self.slo, self.operational, expected_manifest_sha256=MANIFEST,
                                    expected_targets_sha256=self.targets_pin, **kwargs)
+
+    def add_dependency_recovery_cases(self):
+        """Supply model verifier reports, with a different approved event per case."""
+        cases = self.operational['cases']
+        names = {}
+        for name, mode, start in (('kafka_recovery', 'zone_fault', 30),
+                                  ('postgres_recovery', 'process_fault', 50)):
+            names[name] = {}
+            for chain_index, chain in enumerate(sorted(self.targets), 1):
+                index = start + chain_index
+                case = f'{name}-{index}'
+                row = deepcopy(cases[mode])
+                handoff = router_handoff(chain)
+                handoff.update(kafka_topic_id=f'{chain_index:032x}', kafka_topic_sha256=f'{chain_index:064x}',
+                               evidence_interval_sha256=f'{index + 100:064x}')
+                row.update(chain_key=chain, event_id=f'dependency-event-{index}', capture_sha256=f'{index:064x}',
+                           router_handoff=handoff)
+                evidence = dict(version=1, scope=DEPENDENCY_RECOVERY_SCOPES[name], verdict='PASS',
+                                manifest_sha256=MANIFEST, approval_sha256=f'{index + 200:064x}',
+                                chain_key=chain, event_id=row['event_id'], capture_sha256=row['capture_sha256'],
+                                topic_id=handoff['kafka_topic_id'],
+                                evidence_interval_sha256=handoff['evidence_interval_sha256'])
+                if mode == 'zone_fault':
+                    native_event_id = f'{index + 300:064x}'
+                    row['native_event_id'] = evidence['native_event_id'] = native_event_id
+                    for key in ('isolated_workload_capacity', 'isolated_dependency_observation'):
+                        row[key].update(chain_key=chain, event_id=row['event_id'], native_event_id=native_event_id)
+                    row['isolated_workload_capacity']['workload']['router_topic_id'] = handoff['kafka_topic_id']
+                else:
+                    evidence.update(promotion={'verdict': 'PASS'}, backup_restore={'verdict': 'PASS'})
+                row[name] = evidence
+                cases[case] = row
+                names[name][chain] = case
+        return names
+
+    def assert_dependency_recovery(self, result, name, missing):
+        recovery = result['dependency_recovery'][name]
+        self.assertEqual(recovery['missing_chains'], missing)
+        self.assertEqual(recovery['verdict'], 'INCONCLUSIVE' if missing else 'PASS')
+        scope = DEPENDENCY_DESIGN_SCOPES[name]
+        self.assertEqual(scope in result['unproven_design_scopes'], bool(missing))
+        self.assertEqual(scope in result['missing_design_scope_inputs'], bool(missing))
+        self.assertEqual(set(recovery['cases']), set(self.targets) - set(missing))
+
+    def test_dependency_recovery_gates_each_require_all_launch_chains(self):
+        baseline = set(self.verify()['unproven_design_scopes'])
+        names = self.add_dependency_recovery_cases()
+        result = self.verify()
+        self.assertEqual(set(result['unproven_design_scopes']), baseline - set(DEPENDENCY_DESIGN_SCOPES.values()))
+        cases = self.operational['cases']
+        for name, other in (('kafka_recovery', 'postgres_recovery'), ('postgres_recovery', 'kafka_recovery')):
+            with self.subTest(recovery=name):
+                self.assert_dependency_recovery(result, name, [])
+                self.assertEqual(result['dependency_recovery'][name]['cases'],
+                                 {chain: [case] for chain, case in names[name].items()})
+                missing = 'solana:mainnet-beta'
+                row = cases[names[name][missing]]
+                saved = row.pop(name)
+                incomplete = self.verify()
+                self.assert_dependency_recovery(incomplete, name, [missing])
+                self.assert_dependency_recovery(incomplete, other, [])
+                row[name] = saved
+
+    def test_dependency_recovery_requires_the_matching_replayed_case(self):
+        names = self.add_dependency_recovery_cases()
+        cases = self.operational['cases']
+        chain = 'evm:1'
+        for name, other in (('kafka_recovery', 'postgres_recovery'), ('postgres_recovery', 'kafka_recovery')):
+            row = cases[names[name][chain]]
+            foreign = cases[names[name]['evm:8453']][name]
+            valid = row[name]
+            for key, wrong in (('manifest_sha256', '8' * 64), ('capture_sha256', foreign['capture_sha256']),
+                               ('event_id', foreign['event_id']), ('chain_key', foreign['chain_key']),
+                               ('topic_id', foreign['topic_id']),
+                               ('evidence_interval_sha256', foreign['evidence_interval_sha256'])):
+                with self.subTest(recovery=name, key=key):
+                    row[name] = dict(valid, **{key: wrong})
+                    result = self.verify()
+                    self.assert_dependency_recovery(result, name, [chain])
+                    self.assert_dependency_recovery(result, other, [])
+            row[name] = valid
+
+    def test_kafka_requires_a_zone_case_and_postgres_requires_both_subresults(self):
+        names = self.add_dependency_recovery_cases()
+        cases = self.operational['cases']
+        chain = 'evm:1'
+        kafka = cases[names['kafka_recovery'][chain]]
+        kafka.update(mode='process_fault', native_fault_scope=FAULT_MODES['process_fault'][0])
+        self.assert_dependency_recovery(self.verify(), 'kafka_recovery', [chain])
+        self.assert_dependency_recovery(self.verify(), 'postgres_recovery', [])
+        kafka.update(mode='zone_fault', native_fault_scope=FAULT_MODES['zone_fault'][0])
+
+        postgres = cases[names['postgres_recovery'][chain]]
+        evidence = postgres['postgres_recovery']
+        for key in ('backup_restore', 'promotion'):
+            with self.subTest(subresult=key):
+                postgres['postgres_recovery'] = dict(evidence, **{key: {'verdict': 'INCONCLUSIVE'}})
+                result = self.verify()
+                self.assert_dependency_recovery(result, 'postgres_recovery', [chain])
+                self.assert_dependency_recovery(result, 'kafka_recovery', [])
 
     def test_only_all_chain_source_coverage_clears_the_matching_scope(self):
         row = dict(verdict='PASS', transition_approval_sha256='d' * 64, topology_sha256='e' * 64)

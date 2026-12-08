@@ -62,6 +62,8 @@ func run() error {
 			return runSolanaRetainedPairObservation(os.Args[2:])
 		case "--observe-parser-dependencies":
 			return runParserDependencyObservation(os.Args[2:])
+		case "--observe-parser-kafka-topology":
+			return runParserKafkaTopologyObservation(os.Args[2:])
 		case "--verify-committed-evm-body-source":
 			return runCommittedEVMBodySource(os.Args[2:])
 		}
