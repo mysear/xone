@@ -18,7 +18,7 @@
 | 2. 最佳兑换量计算 | 同一已验收快照上的 ExactIn、ExactOut、单池公式、多跳、拆单和共享池、费用净额排序、请求预算与质量披露 | 16 个组合至少覆盖双向 ExactIn 和 ExactOut 共 64 格。固定样本与独立原合约或原程序的金额差为零原子单位。多跳逐腿复算、小图独立穷举、共享池顺序、预算截断和净成本排序通过各自门槛。 |
 | 3. 真实兑换 | 交易准备与独立执行验证、资金与授权、签名广播、交易状态、真实链上结算与独立核账 | 按获准链与协议复核同计划、同来源和有效期内的执行限制。在设计允许的验收环境验证签名、广播、接收方余额、实际费用、失败和恢复的完整流程。 |
 
-首批范围见 [`planned_protocols`](integration/config/chain-targets.json)。其他工作包按其所属业务阶段或实际依赖推进，验收要求见[设计工作包](XONE_SYSTEM_DESIGN.md#28-实施工作包与交付验收)。
+[`planned_protocols`](integration/config/chain-targets.json) 定义首批必须验收的 8 条链和 16 个组合。阶段退出同时要求完成设计中归属本阶段的工作包和验收项，共用工作包在首次依赖时完成当前阶段所需部分。 [设计工作包](XONE_SYSTEM_DESIGN.md#28-实施工作包与交付验收)
 
 | 解析阶段证据输入 | 首批组合 | 已有样本 |
 |---|---|---|
@@ -51,13 +51,13 @@ LFJ 双源入口从原合约按双向链接核对所有非空 bin、储备、份
 
 基线 `cd291ccc` 的正常 Go Parser 完成 OP Mainnet、Polygon PoS 和 BSC 的固定主网窗口采集和进程重启。BSC 该窗口使用执行承诺，签名 owner 样本另行验收。Arbitrum 的 64 块留存连续窗口回放通过；另一动态 Sushi V2 采集遇到历史 RPC 网络错误。Ethereum 固定窗口未通过回执见证。两组独立状态 RPC 取证分别遇到历史状态已裁剪和 HTTP 403。 [窗口入口](integration/README.md#首批链区块解析窗口)
 
-Base 主网两个 RPC 返回了连续高度但同秒的原生头。修复按 Denim 的固定高度时间表验证秒级头，并继续核验父哈希及基础费。修复后 `base-follow` 完成主网采集、重启及后继块检查。旧 Base 归档缺独立父块原生头，仍需补齐。Avalanche SAE 修复按执行块验证逐笔收据、按结算块验证整窗 Bloom 及根，真实固定样本和负例通过；旧连续归档仍缺后继块的完整原生正文证明。 [Base Denim 说明](https://docs.base.org/upgrades/denim/overview) · [SAE 复验](chain-parser-go/internal/chain/evm/chain_receipts_sae_test.go)
+Base 主网两个 RPC 返回了连续高度但同秒的原生头。修复按 Denim 的固定高度时间表验证秒级头，并继续核验父哈希及基础费。修复后 `base-follow` 完成主网采集、重启及后继块检查。旧 Base 归档缺独立父块原生头，仍需补齐。Avalanche SAE 修复按执行块验证逐笔收据、按结算块验证整窗 Bloom 及根，真实固定样本和负例通过。旧连续归档仍缺后继块的完整原生正文证明。LFJ 在线复验已越过此前失败的第一个后继块，外层 8 分钟时限内未完成 48 块和重启走查。 [Base Denim 说明](https://docs.base.org/upgrades/denim/overview) · [SAE 复验](chain-parser-go/internal/chain/evm/chain_receipts_sae_test.go)
 
 同机 PostgreSQL/Kafka 故障演练通过六项断言，实测备主接管为 8,086 毫秒。Docker 镜像拉取超时后，复用本机 Kafka 和 Java 启动独立实例。演练覆盖撤权、恢复、旧主隔离、双 Router 状态及 107、108 两块重组。 [故障演练](integration/tools/acceptance/reorg_smoke.py)
 
 集中验证还发现旧采集清单将未设批量限额写作 null，并丢弃探测用 JSON-RPC 错误，导致离线重放中断。新归档保留返回的错误，旧 null 兼容缺省值，缺少原始响应仍拒绝。OP Mainnet 新窗口再次通过实时采集，离线运行生成新的随机能力探测哈希，现有归档无法按原请求重放，仍待修复。Solana 正常 owner 相邻 Bank 可推进在线代次，纯解析采集和复验改用同 scope、同 writer、精确父引用及连续 journal 判定。 [EVM 采集](integration/tools/acceptance/r02_public_factory_process.py) · [Solana 采集](integration/tools/acceptance/r01_public_catalog_solana_bank.py)
 
-Go 初轮八包测试有五包通过，EVM、reducer 和 service 有失败。修复后 Base 与 Avalanche SAE 相关检查、reducer 整包，以及 Python 3.11 的 15 个解析验收测试模块共 142 项全部通过。全量遗留失败包括缺少部分 Beacon/OP 固定归档、旧 mock 缺新增原生头请求，以及部分历史 decoder 断言落后于当前协议。Rust 1.90.0 的基线复验覆盖 14 个目标，共 264 项通过、8 项失败、8 项忽略。修正后的范围交接竞速单测通过，其余 7 项基线失败仍待处理。同节点 Solana 主网 Bank 和 BSC 签名 owner 样本在本机仍缺。
+Go 初轮八包测试有五包通过，EVM、reducer 和 service 有失败。修复后 Base 与 Avalanche SAE 相关检查、reducer 整包，以及 Python 3.11 的 15 个解析验收测试模块共 142 项全部通过。EVM 全包复验的顶层失败从 67 项降到 47 项，service 从 24 项降到 22 项。遗留失败包括缺少部分 Beacon/OP 固定归档、旧 mock 缺新增原生头请求，以及部分历史 decoder 断言落后于当前协议。Rust 1.90.0 的基线复验覆盖 14 个目标，共 264 项通过、8 项失败、8 项忽略。修正后的范围交接竞速单测通过，其余 7 项基线失败仍待处理。同节点 Solana 主网 Bank 和 BSC 签名 owner 样本在本机仍缺。
 
 ### 交付效率复盘（2026-12-08）
 
@@ -65,7 +65,7 @@ Go 初轮八包测试有五包通过，EVM、reducer 和 service 有失败。修
 
 下一轮由负责人按验收用例分派三件可并行的事。开发修复离线探测重放并集中处理 Go 和 Rust 回归，审查核对修复后的原生证据、回执和故障保护，验收先确认并锁定同节点 Solana Bank、BSC 签名终局和独立故障域的输入及可用环境。在获得证据前继续能在本地完成的修复。记录每个失败用例的归属及复验条件，同一提交只构建一次，保留原始公开样本和失败响应供队内复用，随后集中执行受影响用例和阶段总验收。
 
-三天用于检验提速方案。第一天用一份已留存主网归档跑通离线复验并确认外部依赖是否可用，同时分派剩余代码与测试失败。第二天集中修复并并行收集缺失证据。第三天用同一待交付提交跑严格汇总，逐项给出通过项和仍缺的证据。如果外部输入未到位，继续完成本地可验证的工作并记录对应的验收缺项。记录首次拿到可复用证据的耗时、重复采集次数和剩余失败项，决定下一轮是否扩大并行度。
+三天用于检验提速方案。第一天用已留存的 OP Mainnet 窗口跑通离线复验并确认外部依赖是否可用，同时分派剩余代码与测试失败。第二天集中修复并并行收集缺失证据。第三天用同一待交付提交跑严格汇总，逐项给出通过项和仍缺的证据。如果外部输入未到位，继续完成本地可验证的工作并记录对应的验收缺项。记录首次拿到可复用证据的耗时、重复采集次数和剩余失败项，决定下一轮是否扩大并行度。
 
 本轮已接通 EVM 无静态种子的正常冷启动。Parser 使用现有 HEAD_FIRST 尾窗预算验证创池回执，也可重验保留的规范创建证据。工厂和池身份通过校验后，在同一锚点复核依赖和实际池状态，通过正常 owner 基线提交发布首个池。保留提示若已发生分叉，由现有多端点 fork 核验确认后撤销。找不到合格候选时持续观测链头并保持池范围未就绪。 [冷启动](chain-parser-go/internal/service/runtime_sources_cold.go) · [基线提交](chain-parser-go/internal/service/service.go)
 
