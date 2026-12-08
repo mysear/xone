@@ -189,6 +189,8 @@ def verify_parser_placement(approval_path, approval_sha256, capture, report, man
     verify_inventory_times(pre, survivor, provider, mounts, capture, sides, approval)
     return dict(version=approval['version'], scope='FIELD_PARSER_PLACEMENT', approval_sha256=approval_sha256,
                 parser_placement_verified=True, parser_kv_mount_verified=requires_kv, cluster_id=cluster, domains=domains,
+                provider_ids={role: pod['provider_id'] for role, pod in placed.items()},
+                pod_ips={role: pod['pod_ip'] for role, pod in placed.items()},
                 runtime_receipt_sha256=runtime_receipt_pins,
                 inventory_sha256={key: approval[key]['sha256'] for key in ('pre', 'survivor', 'infrastructure')},
                 mount_sha256={name: approval['mounts'][name]['sha256'] for name in mount_names})

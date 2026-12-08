@@ -288,6 +288,10 @@ class ParserFieldReleaseTests(unittest.TestCase):
         self.assertEqual(report['observation']['serving_observation_verdict'], 'PASS')
         self.assertEqual(report['observation']['verdict'], 'INCONCLUSIVE')
 
+        ec2_node_fault = (self.directory / 'unread-ec2-approval.json', 'e' * 64)
+        with self.assertRaisesRegex(ValueError, '^FIELD_EC2_NODE_REQUIRES_PLACEMENT_AND_JOURNAL$'):
+            verify_release(SimpleNamespace(**dict(vars(args), ec2_node_fault=ec2_node_fault)))
+
         approved['new'] = [self.approval(wires('new'), 'go-parser', 21, PEER_B, socket_inode=335)]
         seal()
         with self.assertRaisesRegex(ValueError, 'FIELD_RELEASE_TAKEOVER_INSTANCE_REUSED'):
@@ -301,6 +305,13 @@ class ParserFieldReleaseTests(unittest.TestCase):
         approved['new'] = [self.approval(wires('new'), 'go-parser', 35, PEER_B)]
         seal()
         with self.assertRaisesRegex(ValueError, 'FIELD_RELEASE_WIRE_CLOCK'):
+            verify_release(args)
+
+    def test_rejects_process_and_ec2_fault_evidence_for_the_same_ack(self):
+        args = SimpleNamespace(mode='takeover',
+                               process_fault=(self.directory / 'unread-process-approval.json', 'f' * 64),
+                               ec2_node_fault=(self.directory / 'unread-ec2-approval.json', 'e' * 64))
+        with self.assertRaisesRegex(ValueError, '^FIELD_EC2_NODE_CONFLICTING_ACK$'):
             verify_release(args)
 
 

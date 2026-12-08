@@ -466,6 +466,14 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 
 为 `parser_field_release.py takeover` 附加 `--placement APPROVAL SHA256`。批准文件以 `version: 1` 固定 `manifest_sha256`、`capture_sha256`、`event_id`、`nonce`、`cluster_id`、`max_inventory_age_ms`、`observer_clock_uncertainty_ms` 和 `instances`，其中 `old` 与 `new` 各给出 `pod_uid`、`state_path`。`pre`、`survivor`、`infrastructure` 和 `mounts.old`、`mounts.new` 分别填相关回执的 `path` 和 `sha256`。集群身份与状态目录由部署验收方独立核对。放置结论覆盖开场时的旧主及从开场至结束留在同一运行实例的接管新主。实际 KV 文件对该卷的使用、获批磁盘或节点或可用区故障，以及 Kafka、PostgreSQL、RPC 和归档的剩余容量，仍须各自取证。
 
+#### 核验 EC2 节点停启
+
+现场接管可为一个获批的 EC2 节点停启事件传入 `--ec2-node-fault APPROVAL SHA256`。此模式需要 `--placement` 的 v2 点验和含旧主返回后持续提交的 `--writer-journal-interval`。审批由独立验收方固定，包含 `version` 为 `1`、`scope` 为 `FIELD_EC2_NODE_STOP_START`、候选及采集摘要、放置及 journal 批准摘要、链和集群身份、事件 ID、nonce、AWS 账户及观察时钟误差。一次采集只使用一种故障 ACK。 [EC2 实例状态](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_InstanceState.html) · [CloudTrail 原始事件](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-examples.html)
+
+`phases` 为 `before`、`stopped`、`held`、`resumed` 各固定一份 `path` 和 `sha256`。节点故障域之外的观察方用 `AWS_EC2_DESCRIBE_INSTANCES` 封装原始 `DescribeInstances` 响应，记录 `version`、`event_id`、`nonce`、`observation_unix_ns` 和 `response`。`stopped` 文件的摘要必须与采样 ACK 相同。两台实例都要包含在响应内。使用已分配给实例网络接口的 IPv4，将最早的新主合格响应及旧主返回后的已认证拒绝绑定到对应实例。旧主还须提供与停机前不同的 Linux boot ID。 [DescribeInstances 响应格式](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-instances.html)
+
+`audit` 固定覆盖四次观察的独立 AWS 管理事件导出，封装为 `AWS_CLOUDTRAIL_MANAGEMENT_AUDIT`，包含 `version`、`event_id`、`nonce`、`covered_unix_ns` 和原始 `response.Records`。验收方确认导出的服务、账户、区域、时段及完整性。复验要求同一目标的一次跳过 OS 关机的 `StopInstances` 和一次 `StartInstances`，分别核对已停止、接管后仍停止及恢复运行的实际观察。通过后报告 `node_fault_execution_verified`，磁盘、可用区和存活服务余量仍有各自的现场验收。 [StopInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_StopInstances.html) · [CloudTrail 时间及响应字段](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html)
+
 ##### 点验实际使用的链状态库
 
 为 Linux 挂载采集命令加 `--chain-key` 取得 v2 回执。该模式从目标进程打开目录，核对链专属 KV 的 `LOCK` 文件、inode、设备和挂载 ID，并用内核 `fdinfo` 确认完整文件的排他写锁由该进程持有。Go Pebble 和 Rust RocksDB 使用同一目录约定。采集仅读取路径和内核状态。 [Linux proc 文件系统](https://docs.kernel.org/6.1/filesystems/proc.html)

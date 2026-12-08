@@ -118,6 +118,9 @@ def bind_instance(policy, capture, approval, receipts, *, returned=None):
 
 
 def verify_release(args):
+    process_fault = getattr(args, 'process_fault', None)
+    ec2_node_fault = getattr(args, 'ec2_node_fault', None)
+    require(process_fault is None or ec2_node_fault is None, 'FIELD_EC2_NODE_CONFLICTING_ACK')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
     receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
                 for path, sha256 in args.runtime_receipt}
@@ -165,8 +168,8 @@ def verify_release(args):
     result = dict(version=1, scope='FIELD_PARSER_RELEASE_BINDING', approval_sha256=args.approval_sha256,
                   capture_sha256=args.capture_sha256, manifest_sha256=args.manifest_sha256, source=candidate['source'],
                   field_release_verified=True, instances=bindings, observation=report)
-    if takeover and getattr(args, 'process_fault', None) is not None:
-        plan, pin = args.process_fault
+    if takeover and process_fault is not None:
+        plan, pin = process_fault
         result['process_fault'] = verify_process_fault(plan, pin, capture, report, args.manifest_sha256,
                                                       args.capture_sha256, sides, candidate, bindings['old'], receipts)
         report['fault_execution_verified'] = True
@@ -190,6 +193,18 @@ def verify_release(args):
                                                       args.capture_sha256, sides, candidate, bindings, receipts)
         report['parser_placement_verified'] = True
         report['parser_kv_mount_verified'] = result['placement']['parser_kv_mount_verified']
+    if takeover and ec2_node_fault is not None:
+        from parser_field_ec2_node import verify_ec2_node_fault
+
+        require('placement' in result and 'writer_journal_interval' in result,
+                'FIELD_EC2_NODE_REQUIRES_PLACEMENT_AND_JOURNAL')
+        plan, pin = ec2_node_fault
+        result['ec2_node_fault'] = verify_ec2_node_fault(
+            plan, pin, capture, report, args.manifest_sha256, args.capture_sha256, sides,
+            result['placement'], result['writer_journal_interval'], bindings['old'], receipts)
+        report['node_fault_execution_verified'] = True
+        report['fault_execution_verified'] = True
+        report['reason'] = 'FAULT_DOMAIN_CAMPAIGN_AND_CAPACITY_REQUIRED'
     return result
 
 
@@ -198,8 +213,11 @@ def main():
     commands = cli.add_subparsers(dest='mode', required=True)
     sample = commands.add_parser('sample')
     takeover = commands.add_parser('takeover')
-    takeover.add_argument('--process-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
-                          help='bind observed Linux process suspension and recovery to this takeover')
+    execution = takeover.add_mutually_exclusive_group()
+    execution.add_argument('--process-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                           help='bind observed Linux process suspension and recovery to this takeover')
+    execution.add_argument('--ec2-node-fault', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                           help='bind approved EC2 stop/start audit and independent node observations')
     takeover.add_argument('--writer-checkpoints', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
     takeover.add_argument('--writer-journal-interval', nargs=2, metavar=('APPROVAL', 'SHA256'),
@@ -219,7 +237,8 @@ def main():
     except (OSError, ValueError, RecursionError) as error:
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
-        prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_')
+        prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
+                    'FIELD_EC2_NODE_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
