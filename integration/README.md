@@ -280,6 +280,34 @@ Go Parser 使用 Kafka 时，当前态返回前从 PostgreSQL 核对租约及提
 
 从经批准的故障或启动事件到首次合格快照及目标范围恢复，用同一采样端的单调时钟计时，并核对旧主隔离、错误 ready 和历史缺口。现场按设计分别提供可用区、独立存储、消息层及控制面的证据，验收采用已批准的分链窗口与新鲜度预算。
 
+### 解析现场状态采样
+
+每次采集固定一条链、一个 Parser 实例和一个独立 RPC。用外部批准的政策 JSON 固定端点、配置、确认层级、池范围及采样预算。生产采样使用 `scope` 为 `FIELD` 的政策，受控场景使用 `LOCAL_CONTROLLED`。现场审批另外核对实际 RPC 运营方、Parser 实例身份和可执行文件摘要。URL 的 SHA-256 以命令中完整 URL 的 UTF-8 字节计算，原 URL 和令牌无需写入政策。
+
+| 政策字段 | 内容 |
+|---|---|
+| `version`, `scope`, `chain_key`, `genesis_hash`, `confirmation_tag` | 版本 `1`，链键、创世哈希及确认层级。EVM 使用 `latest`、`safe` 或 `finalized`，Solana 使用 `finalized`。 |
+| `parser_url_sha256`, `witness_url_sha256`, `config_release`, `config_public_hash` | Parser/Witness URL 摘要及 Parser 配置标识，从可信发布及采样配置获得。 |
+| `source_operators` | `FIELD` 政策附外部审批记录。`owner` 填实际在线及备用来源运营方，`owner_hosts` 填其主机，`witness` 填独立 RPC 的运营方标识。 |
+| `assignment_version`, `scope_hash`, `adapter_set_hash` | 获批 owner assignment、池范围与适配器摘要。 |
+| `sample_count`, `interval_ms`, `max_sample_ms`, `min_qualified_samples` | 采样次数、采样间隔、单次时限与最低合格次数。 |
+| `max_state_age_ms`, `max_head_age_ms`, `max_block_lag`, `max_future_skew_ms`, `clock_uncertainty_ms` | 分链批准的状态与见证年龄、落后块数、未来时间容忍值，以及采样端墙钟误差上界。 |
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_sampler.py collect \
+  --policy /path/to/approved-policy.json --policy-sha256 "$approved_policy_sha256" \
+  --parser-url "$parser_instance_url" --parser-token-file /path/to/parser-token \
+  --witness-url "$independent_rpc_url" --output /path/to/new-field-capture
+
+python3.11 -B integration/tools/acceptance/parser_field_sampler.py replay \
+  --policy /path/to/approved-policy.json --policy-sha256 "$approved_policy_sha256" \
+  --capture /path/to/new-field-capture/capture.json --capture-sha256 "$approved_capture_sha256"
+```
+
+采集目录以私有权限保存 `capture.json` 和 `report.json`。离线入口从原请求、响应、墙钟和单调计时复算报告。每次采样核对公开状态、独立头及同高度或同槽位的规范锚点。冲突样本复核同一实例是否继续公开相同引用。EVM `latest` 和 `safe` 样本另复读最初的见证头。报告单列合格、错误 ready、未就绪和证据不足。Solana 的槽位差单独展示，实际块差取两个已见证块的 `blockHeight`。
+
+EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settlement 的原生终局证据，以及现场接管、独立物理故障域和同一发布来源，分别按阶段门槛验收。
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)

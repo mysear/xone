@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Collect normal Parser status against one approved RPC and replay the observations offline."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+from hashlib import sha256
+from http.client import HTTPException
+import ipaddress
+import json
+from pathlib import Path
+import signal
+import stat
+import sys
+import time
+from urllib import error, parse, request
+
+from configuration import known_rpc_operator
+from joint_quote_window import NoRedirect
+from parser_build_manifest import file_identity, is_hex, require, unique_object
+from parser_field_evidence import (MAX_BODY_BYTES, MAX_CAPTURE_BODY_BYTES, MAX_CAPTURE_BYTES, MAX_POLICY_BYTES,
+                                   SOLANA_BLOCK_OPTIONS, quantity, report_capture, validate_policy)
+
+
+SOL_FINALIZED = {'commitment': 'finalized'}
+SOL_HEADER = SOLANA_BLOCK_OPTIONS
+
+
+def pinned_json(path, digest, limit):
+    require(is_hex(digest), 'an independently recorded lowercase SHA-256 is required')
+    require(path.is_file() and not path.is_symlink(), 'evidence input must be a regular file')
+    with path.open('rb') as stream:
+        raw = stream.read(limit + 1)
+    require(len(raw) <= limit and sha256(raw).hexdigest() == digest, 'evidence size or SHA-256 mismatch')
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+def normalized_host(host):
+    host = host.rstrip('.')
+    require(host and '%' not in host, 'endpoint hostname is required')
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        # URL stacks can interpret legacy numeric DNS spellings as IP literals.
+        tail = host.rsplit('.', 1)[-1]
+        require(not tail.isdecimal() and not (tail.startswith('0x') and all(c in '0123456789abcdef' for c in tail[2:])),
+                'endpoint has an ambiguous numeric host')
+        loopback = host == 'localhost' or host.endswith('.localhost')
+    else:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        host, loopback = str(addr), addr.is_loopback or addr.is_unspecified
+    return host, loopback
+
+
+def endpoint(raw, expected, *, parser=False):
+    require(raw.isascii() and all(32 < ord(char) < 127 and char != '\\' for char in raw)
+            and sha256(raw.encode()).hexdigest() == expected, 'endpoint does not match the approved URL digest')
+    url = parse.urlsplit(raw)
+    host, loopback = normalized_host(url.hostname or '')
+    port = url.port
+    require(url.scheme in {'http', 'https'} and port != 0
+            and url.username is None and url.password is None and '#' not in raw,
+            'endpoint must be an HTTP origin with no user information or fragment')
+    require(not parser or url.path in ('', '/') and '?' not in raw, 'Parser endpoint must be a base URL')
+    require(url.scheme == 'https' or loopback, 'plain HTTP is restricted to local endpoints')
+    return host, port or (443 if url.scheme == 'https' else 80), loopback
+
+
+def read_token(path):
+    if path is None:
+        return None
+    with path.open('rb') as stream:
+        token = stream.read(8193).strip()
+    require(len(token) <= 8192 and token and all(32 < byte < 127 for byte in token), 'invalid Parser bearer token file')
+    return token.decode('ascii')
+
+
+def atomic_json(path, data):
+    temporary = path.with_suffix('.tmp')
+    with temporary.open('x', encoding='utf-8') as stream:
+        temporary.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        json.dump(data, stream, separators=(',', ':'), allow_nan=False)
+        stream.write('\n')
+    temporary.replace(path)
+
+
+def expired(_signal, _frame):
+    raise TimeoutError
+
+
+@contextmanager
+def request_deadline(deadline):
+    """Bound the whole request, including a peer that sends headers or body slowly."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield remaining
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+class Sampler:
+    def __init__(self, policy, parser_url, witness_url, token):
+        self.policy = policy
+        self.parser_url = parser_url.rstrip('/')
+        self.witness_url = witness_url
+        self.token = token
+        self.solana = policy['chain_key'].startswith('solana:')
+        self.chain_route = '/internal/chains/' + parse.quote(policy['chain_key'], safe=':')
+        self.opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+        self.started = time.monotonic()
+        self.remaining_bytes = MAX_CAPTURE_BODY_BYTES
+
+    def offset(self):
+        return int((time.monotonic() - self.started) * 1000)
+
+    def exchange(self, url, wire_request, deadline, *, data=None, headers=None):
+        started = self.offset()
+        started_unix_ms = time.time_ns() // 1_000_000
+        http_status = None
+        raw = None
+        failure = None
+        value = None
+        try:
+            with request_deadline(deadline) as remaining:
+                message = request.Request(url, data=data, headers=headers or {}, method='POST' if data else 'GET')
+                try:
+                    response = self.opener.open(message, timeout=remaining)
+                except error.HTTPError as response_error:
+                    response = response_error
+                with response:
+                    http_status = response.code
+                    limit = min(MAX_BODY_BYTES, self.remaining_bytes)
+                    raw = response.read(limit + 1)
+                    if len(raw) > limit:
+                        raw, failure = None, 'LIMIT'
+                    else:
+                        self.remaining_bytes -= len(raw)
+        except (OSError, HTTPException):
+            http_status, raw, failure = None, None, 'IO'
+        finished = self.offset()
+        unix_ms = time.time_ns() // 1_000_000
+        if raw is not None:
+            try:
+                value = json.loads(raw, object_pairs_hook=unique_object)
+            except (ValueError, RecursionError):
+                pass
+        return dict(request=wire_request, started_ms=started, finished_ms=finished, started_unix_ms=started_unix_ms,
+                    unix_ms=unix_ms,
+                    status=http_status, body_base64=None if raw is None else base64.b64encode(raw).decode('ascii'),
+                    failure=failure), value if http_status == 200 and isinstance(value, dict) else {}
+
+    def owner_read(self, path, deadline):
+        headers = {'Accept': 'application/json'}
+        if self.token is not None:
+            headers['Authorization'] = 'Bearer ' + self.token
+        return self.exchange(self.parser_url + path, {'path': path}, deadline, headers=headers)
+
+    def rpc_read(self, method, params, deadline):
+        call = {'method': method, 'params': params}
+        encoded = json.dumps({'jsonrpc': '2.0', 'id': 1, **call}, separators=(',', ':')).encode()
+        captured, reply = self.exchange(self.witness_url, call, deadline, data=encoded,
+                                        headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
+        if reply.get('jsonrpc') != '2.0' or type(reply.get('id')) is not int or reply['id'] != 1 or 'error' in reply:
+            return captured, None
+        return captured, reply.get('result')
+
+    def identity(self):
+        deadline = time.monotonic() + self.policy['max_sample_ms'] / 1000
+        config, _ = self.owner_read('/internal/config', deadline)
+        source = chain_id = None
+        if not self.solana:
+            source, _ = self.owner_read(self.chain_route + '/source-evidence', deadline)
+            chain_id, _ = self.rpc_read('eth_chainId', [], deadline)
+        genesis, _ = (self.rpc_read('getGenesisHash', [], deadline) if self.solana
+                      else self.rpc_read('eth_getBlockByNumber', ['0x0', False], deadline))
+        return dict(config=config, source_evidence=source, chain_id=chain_id, genesis=genesis)
+
+    def sample(self):
+        deadline = time.monotonic() + self.policy['max_sample_ms'] / 1000
+        status, owner = self.owner_read(self.chain_route + '/status', deadline)
+        reference = owner.get('snapshot_ref')
+        block = reference.get('block') if isinstance(reference, dict) else None
+        height = block.get('number_or_slot') if owner.get('ready') is True and isinstance(block, dict) else None
+        head_slot = head = anchor = head_number = status_after = head_recheck = None
+        if self.solana:
+            head_slot, head_number = self.rpc_read('getSlot', [SOL_FINALIZED], deadline)
+            if type(head_number) is int and 0 <= head_number < 1 << 64:
+                head, head_block = self.rpc_read('getBlock', [head_number, SOL_HEADER], deadline)
+                if not isinstance(head_block, dict):
+                    head_number = None
+        else:
+            head, head_block = self.rpc_read('eth_getBlockByNumber', [self.policy['confirmation_tag'], False], deadline)
+            if isinstance(head_block, dict):
+                head_number = quantity(head_block.get('number'))
+        if type(height) is int and type(head_number) is int and 0 < height <= head_number < 1 << 64:
+            anchor, _ = (self.rpc_read('getBlock', [height, SOL_HEADER], deadline) if self.solana
+                         else self.rpc_read('eth_getBlockByNumber', [hex(height), False], deadline))
+            status_after, _ = self.owner_read(self.chain_route + '/status', deadline)
+            if self.policy['confirmation_tag'] in ('latest', 'safe'):
+                head_recheck, _ = self.rpc_read('eth_getBlockByNumber', [hex(head_number), False], deadline)
+        return dict(status=status, head_slot=head_slot, head=head, anchor=anchor, status_after=status_after,
+                    head_recheck=head_recheck)
+
+
+def collect(args, policy):
+    parser_host, parser_port, _ = endpoint(args.parser_url, policy['parser_url_sha256'], parser=True)
+    witness_host, witness_port, witness_local = endpoint(args.witness_url, policy['witness_url_sha256'])
+    require((parser_host, parser_port) != (witness_host, witness_port), 'Parser and witness must use separate endpoints')
+    if policy['scope'] == 'FIELD':
+        owner_hosts = [parser_host, *(normalized_host(host)[0] for host in policy['source_operators']['owner_hosts'])]
+        require(not witness_local and known_rpc_operator(witness_host) not in map(known_rpc_operator, owner_hosts),
+                'field witness must use an HTTPS host separate from the approved owner sources')
+    token = read_token(args.parser_token_file)
+    output = args.output
+    output.mkdir(mode=0o700)
+    sampler = Sampler(policy, args.parser_url, args.witness_url, token)
+    capture = dict(version=1, policy_sha256=args.policy_sha256, opening=sampler.identity(), samples=[])
+    for index in range(policy['sample_count']):
+        if index:
+            time.sleep(policy['interval_ms'] / 1000)
+        capture['samples'].append(sampler.sample())
+    capture['closing'] = sampler.identity()
+    capture_path = output / 'capture.json'
+    atomic_json(capture_path, capture)
+    report = report_capture(policy, capture, args.policy_sha256)
+    report['capture_sha256'] = file_identity(capture_path)['sha256']
+    atomic_json(output / 'report.json', report)
+    return report
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest='command', required=True)
+    capture = commands.add_parser('collect')
+    capture.add_argument('--parser-url', required=True)
+    capture.add_argument('--parser-token-file', type=Path)
+    capture.add_argument('--witness-url', required=True)
+    capture.add_argument('--output', type=Path, required=True)
+    replay = commands.add_parser('replay')
+    replay.add_argument('--capture', type=Path, required=True)
+    replay.add_argument('--capture-sha256', required=True)
+    for command in (capture, replay):
+        command.add_argument('--policy', type=Path, required=True)
+        command.add_argument('--policy-sha256', required=True)
+    args = cli.parse_args()
+    try:
+        policy = pinned_json(args.policy, args.policy_sha256, MAX_POLICY_BYTES)
+        validate_policy(policy)
+        if args.command == 'collect':
+            report = collect(args, policy)
+        else:
+            raw = pinned_json(args.capture, args.capture_sha256, MAX_CAPTURE_BYTES)
+            report = report_capture(policy, raw, args.policy_sha256)
+            report['capture_sha256'] = args.capture_sha256
+    except (OSError, ValueError, RecursionError) as exc:
+        # Endpoint errors and response bodies can include credentials.
+        print(f'Parser field evidence rejected ({type(exc).__name__}).', file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report['verdict'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

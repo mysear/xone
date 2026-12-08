@@ -269,6 +269,14 @@ Base 与 Tenderly 分别提供固定后继块 `48157127–48157130` 的块体和
 
 Base 固定窗口按证明首节点的 Keccak 哈希排查 93 个原始文件及 9 份归档，未命中首末锚的状态根。后继块共用 MessagePasser 储存根。各块的账户路径仍需绑定各自的状态根。新检查的匿名历史入口未返回目标证明。严格主网窗口仍为 12/16，Base 原窗、Solana 同节点主网取证和现场发布验收仍待完成。现场采样已核对 Go/Rust 的原始 HTTP 状态协议及独立 RPC 的同确认层级和精确锚点要求。 [Base 后继块证据](integration/test/source/deployment-catalog/README.md#base-slipstream-固定后继块) · [现场采样要求](integration/README.md#首批链区块解析窗口)
 
+### 解析阶段集中验收第二十一轮（2026-12-08）
+
+新增 Parser 状态采集和离线复验入口。采集固定每链政策、单个 Parser 实例、候选配置、批准范围及独立 RPC，留存原始请求与响应。复验核对创世指纹、配置及确认层级、同位置规范块、状态年龄、见证水位及两次 ready 的 writer epoch 和 journal 序号。EVM 在 `latest` 和 `safe` 下复读初次见证头。Solana 根据独立 `blockHeight` 计算生产块差，单列槽位差并校验跳槽。报告给出合格、错误 ready、未就绪及证据不足。 [采集和复验命令](integration/README.md#解析现场状态采样)
+
+27 项测试通过。正常 Go 和 Rust Parser 在受控的 EVM 与 Solana RPC 环境各取得 2 个合格样本。停止 Parser 和 RPC 后，原材料离线复验得出完全一致的报告。保留审批摘要并更改捕获文件的字节，两个用例均被拒绝。Solana 首轮夹具的见证未提供实际块高，结果为证据不足，补齐受控账本的块高后通过。 [测试结果](integration/artifacts/local/parser-round21.ilPdEIFA/reviewed.log) · [证据摘要](integration/artifacts/local/parser-round21.ilPdEIFA/verification.json)
+
+严格主网窗口仍为 12/16。Base 固定窗口历史状态与重启、Solana 同节点主网连续 Bank 与范围交接，以及现场真实运行来源、物理故障域和主网 SLO 继续按阶段退出条件认证。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

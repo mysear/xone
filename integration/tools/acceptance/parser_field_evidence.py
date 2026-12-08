@@ -1,0 +1,488 @@
+"""Offline verifier for bounded samples of Parser status and an RPC witness."""
+
+import base64
+import binascii
+import json
+import re
+
+
+MAX_BODY_BYTES = 1 << 20
+MAX_CAPTURE_BODY_BYTES = 32 << 20
+MAX_POLICY_BYTES = 32 << 10
+MAX_CAPTURE_BYTES = 64 << 20
+MAX_U64 = (1 << 64) - 1
+MAX_SAMPLES = 1000
+MAX_SAMPLE_MS = 30_000
+MAX_INTERVAL_MS = 60_000
+MAX_WINDOW_MS = 3_600_000
+POLICY_FIELDS = set('''version scope chain_key genesis_hash confirmation_tag parser_url_sha256
+    witness_url_sha256 config_public_hash config_release assignment_version scope_hash adapter_set_hash
+    sample_count interval_ms max_sample_ms max_state_age_ms max_head_age_ms max_block_lag
+    max_future_skew_ms clock_uncertainty_ms min_qualified_samples'''.split())
+WIRE_FIELDS = {'request', 'started_ms', 'finished_ms', 'started_unix_ms', 'unix_ms', 'status',
+               'body_base64', 'failure'}
+BRACKET_FIELDS = {'config', 'source_evidence', 'chain_id', 'genesis'}
+SAMPLE_FIELDS = {'status', 'head_slot', 'head', 'anchor', 'status_after', 'head_recheck'}
+RESULTS = ('QUALIFIED', 'FALSE_READY', 'NOT_READY', 'INCONCLUSIVE')
+SOLANA_BLOCK_OPTIONS = {'commitment': 'finalized', 'transactionDetails': 'none', 'rewards': False,
+                        'maxSupportedTransactionVersion': 0}
+BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+
+
+def require(condition, code):
+    if not condition:
+        raise ValueError(code)
+
+
+def fields(value, expected):
+    return isinstance(value, dict) and value.keys() == expected
+
+
+def uint(value, minimum=0, maximum=MAX_U64):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def digest(value):
+    return matches(r'[0-9a-f]{64}', value)
+
+
+def block_hash(value, solana):
+    if not solana:
+        return matches(r'0x[0-9a-f]{64}', value)
+    if not isinstance(value, str) or not 32 <= len(value) <= 44 or any(ch not in BASE58 for ch in value):
+        return False
+    number = 0
+    for ch in value:
+        number = number * 58 + BASE58.index(ch)
+    return len(value) - len(value.lstrip('1')) + (number.bit_length() + 7) // 8 == 32
+
+
+def validate_policy(policy):
+    field_scope = isinstance(policy, dict) and policy.get('scope') == 'FIELD'
+    require(fields(policy, POLICY_FIELDS | {'source_operators'} if field_scope else POLICY_FIELDS),
+            'FIELD_POLICY_FIELDS')
+    require(uint(policy['version'], 1, 1) and policy['scope'] in ('LOCAL_CONTROLLED', 'FIELD'),
+            'FIELD_POLICY_VERSION_SCOPE')
+    chain = policy['chain_key']
+    evm = matches(r'evm:[1-9][0-9]{0,19}', chain) and uint(int(chain[4:]), 1)
+    solana = matches(r'solana:[A-Za-z0-9_-]+', chain)
+    require(evm or solana, 'FIELD_POLICY_CHAIN')
+    tags = ('finalized',) if solana else ('latest', 'safe', 'finalized')
+    require(block_hash(policy['genesis_hash'], solana) and policy['confirmation_tag'] in tags, 'FIELD_POLICY_IDENTITY')
+    require(all(digest(policy[key]) for key in ('parser_url_sha256', 'witness_url_sha256', 'config_public_hash',
+                                                 'scope_hash', 'adapter_set_hash'))
+            and policy['parser_url_sha256'] != policy['witness_url_sha256'], 'FIELD_POLICY_DIGEST')
+    require(nonempty(policy['config_release']) and uint(policy['assignment_version'], 1), 'FIELD_POLICY_RELEASE')
+    if field_scope:
+        approval = policy['source_operators']
+        operator = r'[a-z0-9][a-z0-9._-]{0,127}'
+        require(fields(approval, {'owner', 'owner_hosts', 'witness'}) and matches(operator, approval['witness'])
+                and isinstance(approval['owner'], list) and 1 <= len(approval['owner']) <= 32
+                and all(matches(operator, value) for value in approval['owner'])
+                and approval['witness'] not in approval['owner']
+                and isinstance(approval['owner_hosts'], list) and 1 <= len(approval['owner_hosts']) <= 32
+                and all(matches(r'[a-z0-9._:-]{1,253}', host) for host in approval['owner_hosts']),
+                'FIELD_SOURCE_OPERATOR_APPROVAL')
+    require(all(uint(policy[key], 1) for key in ('sample_count', 'interval_ms', 'max_sample_ms',
+                                                  'max_state_age_ms', 'max_head_age_ms', 'min_qualified_samples'))
+            and all(uint(policy[key]) for key in ('max_block_lag', 'max_future_skew_ms', 'clock_uncertainty_ms'))
+            and policy['min_qualified_samples'] <= policy['sample_count'], 'FIELD_POLICY_BUDGET')
+    count, sample_ms, interval_ms = policy['sample_count'], policy['max_sample_ms'], policy['interval_ms']
+    require(count <= MAX_SAMPLES and sample_ms <= MAX_SAMPLE_MS and interval_ms <= MAX_INTERVAL_MS
+            and count * sample_ms + (count - 1) * interval_ms <= MAX_WINDOW_MS, 'FIELD_POLICY_WINDOW_LIMIT')
+    return policy
+
+
+def json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'FIELD_DUPLICATE_JSON_KEY')
+        result[key] = value
+    return result
+
+
+def invalid_json_constant(_value):
+    raise ValueError('FIELD_JSON_CONSTANT')
+
+
+def rpc(method, params):
+    return {'method': method, 'params': params}
+
+
+def rpc_block(identifier, solana):
+    if solana:
+        return rpc('getBlock', [identifier, SOLANA_BLOCK_OPTIONS])
+    return rpc('eth_getBlockByNumber', [identifier, False])
+
+
+class CaptureReader:
+    def __init__(self, clock_uncertainty_ms):
+        self.finished_ms = 0
+        self.unix_ms = None
+        self.clock_uncertainty_ms = clock_uncertainty_ms
+        self.clock_discontinuities = 0
+        self.body_bytes = 0
+
+    def read(self, wire, request):
+        require(fields(wire, WIRE_FIELDS) and request is not None, 'FIELD_WIRE_FIELDS')
+        # Canonical JSON equality distinguishes booleans from integers in RPC requests.
+        require(json.dumps(wire['request'], sort_keys=True) == json.dumps(request, sort_keys=True),
+                'FIELD_WIRE_REQUEST')
+        started, ended = wire['started_ms'], wire['finished_ms']
+        wall_start, wall_end = wire['started_unix_ms'], wire['unix_ms']
+        require(uint(started, self.finished_ms) and uint(ended, started)
+                and uint(wall_start, 1) and uint(wall_end, 1), 'FIELD_WIRE_CLOCK')
+        # Wall and monotonic offsets are independently rounded to milliseconds.
+        tolerance = self.clock_uncertainty_ms + 2
+        wall_delta = wall_end - wall_start
+        if wall_delta < 0 or abs(wall_delta - (ended - started)) > tolerance:
+            self.clock_discontinuities += 1
+        if self.unix_ms is not None:
+            wall_gap = wall_start - self.unix_ms
+            if wall_gap < 0 or abs(wall_gap - (started - self.finished_ms)) > tolerance:
+                self.clock_discontinuities += 1
+        self.finished_ms = wire['finished_ms']
+        self.unix_ms = wire['unix_ms']
+        status, body, failure = wire['status'], wire['body_base64'], wire['failure']
+        if failure in ('IO', 'LIMIT'):
+            require(body is None and (status is None or failure == 'LIMIT' and uint(status, 100, 599)),
+                    'FIELD_WIRE_FAILURE')
+            return None
+        require(failure is None and uint(status, 100, 599) and isinstance(body, str), 'FIELD_WIRE_RESPONSE')
+        require(len(body) <= ((MAX_BODY_BYTES + 2) // 3) * 4, 'FIELD_WIRE_BODY_LIMIT')
+        try:
+            raw = base64.b64decode(body, validate=True)
+        except (ValueError, binascii.Error) as error:
+            raise ValueError('FIELD_WIRE_BODY_ENCODING') from error
+        self.body_bytes += len(raw)
+        require(len(raw) <= MAX_BODY_BYTES and self.body_bytes <= MAX_CAPTURE_BODY_BYTES, 'FIELD_WIRE_BODY_LIMIT')
+        try:
+            return json.loads(raw.decode('utf-8'), object_pairs_hook=json_object, parse_constant=invalid_json_constant)
+        except (ValueError, RecursionError):
+            return None
+
+
+def rpc_result(wire, body):
+    if (wire['status'] == 200 and isinstance(body, dict) and body.get('jsonrpc') == '2.0'
+            and uint(body.get('id'), 1, 1) and 'error' not in body):
+        return body.get('result')
+    return None
+
+
+def quantity(value):
+    if matches(r'0x(?:0|[1-9a-f][0-9a-f]{0,15})', value):
+        return int(value, 16)
+    return None
+
+
+def bracket(reader, section, policy, solana, chain_path):
+    require(fields(section, BRACKET_FIELDS), 'FIELD_BRACKET_FIELDS')
+    config_wire = section['config']
+    config = reader.read(config_wire, {'path': '/internal/config'})
+    errors = []
+    if (config_wire['status'] != 200 or not isinstance(config, dict)
+            or config.get('public_hash') != policy['config_public_hash'] or config.get('release') != policy['config_release']):
+        errors.append('CONFIG_BINDING')
+    confirmation_policy = None
+    if solana:
+        require(section['source_evidence'] is None and section['chain_id'] is None, 'FIELD_SOLANA_BRACKET_REQUEST')
+    else:
+        source_wire = section['source_evidence']
+        source = reader.read(source_wire, {'path': chain_path + '/source-evidence'})
+        if (source_wire['status'] == 200 and isinstance(source, dict)
+                and source.get('confirmation_tag') == policy['confirmation_tag']
+                and matches(r'[A-Z][A-Z0-9_]{0,127}', source.get('confirmation_policy'))):
+            confirmation_policy = source['confirmation_policy']
+        else:
+            errors.append('CONFIRMATION_POLICY_BINDING')
+        chain_wire = section['chain_id']
+        chain = rpc_result(chain_wire, reader.read(chain_wire, rpc('eth_chainId', [])))
+        if quantity(chain) != int(policy['chain_key'][4:]):
+            errors.append('CHAIN_ID_BINDING')
+    genesis_wire = section['genesis']
+    request = rpc('getGenesisHash', []) if solana else rpc_block('0x0', False)
+    genesis = rpc_result(genesis_wire, reader.read(genesis_wire, request))
+    if not solana:
+        genesis = genesis.get('hash') if isinstance(genesis, dict) and quantity(genesis.get('number')) == 0 else None
+    if genesis != policy['genesis_hash']:
+        errors.append('GENESIS_BINDING')
+    return confirmation_policy, errors
+
+
+def observed_block(body, solana, slot=None):
+    if not isinstance(body, dict):
+        return None
+    if solana:
+        number, height, parent_slot = slot, body.get('blockHeight'), body.get('parentSlot')
+        block_id, parent, seconds = body.get('blockhash'), body.get('previousBlockhash'), body.get('blockTime')
+        if not uint(parent_slot) or not uint(number) or (number and parent_slot >= number):
+            return None
+    else:
+        number = height = quantity(body.get('number'))
+        parent_slot = number - 1 if number else None
+        block_id, parent, seconds = body.get('hash'), body.get('parentHash'), quantity(body.get('timestamp'))
+    if (not uint(number) or not uint(height, maximum=number) or not uint(seconds, 1, MAX_U64 // 1000)
+            or not block_hash(block_id, solana) or not block_hash(parent, solana) or number and block_id == parent):
+        return None
+    return {'number': number, 'height': height, 'hash': block_id, 'parent_hash': parent,
+            'parent_slot': parent_slot, 'timestamp_ms': seconds * 1000}
+
+
+def owner_status(wire, body, solana):
+    if not isinstance(body, dict):
+        return None, None
+    if (solana and wire['status'] == 503 and matches(r'[A-Z][A-Z0-9_]{0,127}', body.get('error')) and 'ready' not in body
+            and 'snapshot_ref' not in body):
+        return False, body['error']
+    if wire['status'] == 200 and type(body.get('ready')) is bool and 'error' not in body:
+        if body['ready'] or not solana and body.get('readiness_scope') == 'PARSER_STATE_SCOPE':
+            return body['ready'], None
+    return None, None
+
+
+def owner_block(ref, solana):
+    if not isinstance(ref, dict) or not isinstance(ref.get('block'), dict):
+        return None
+    block = ref['block']
+    if (not uint(block.get('number_or_slot')) or not uint(block.get('timestamp_ms'), 1)
+            or not block_hash(block.get('hash'), solana) or not block_hash(block.get('parent_hash'), solana)
+            or block['number_or_slot'] and block['hash'] == block['parent_hash']):
+        return None
+    return block
+
+
+def owner_bound(policy, status, ref, block, solana):
+    return (status.get('readiness_scope') == 'PARSER_STATE_SCOPE' and block.get('chain_key') == policy['chain_key']
+            and block['timestamp_ms'] % 1000 == 0
+            and ref.get('owner_service') == ('chain-parser-rust' if solana else 'chain-parser-go')
+            and uint(ref.get('owner_assignment_version'), policy['assignment_version'], policy['assignment_version'])
+            and uint(ref.get('schema_version'), 1, 1) and ref.get('scope_hash') == policy['scope_hash']
+            and ref.get('adapter_set_hash') == policy['adapter_set_hash']
+            and all(uint(ref.get(key), 1) for key in ('writer_epoch', 'online_generation', 'canonical_epoch', 'journal_seq')))
+
+
+def owner_fence(policy, status, ref, block, solana):
+    if block is not None and owner_bound(policy, status, ref, block, solana):
+        return {key: ref[key] for key in ('writer_epoch', 'journal_seq', 'canonical_epoch', 'online_generation')}
+    return None
+
+
+def time_limit(age_min, age_max, max_age, max_future_skew):
+    if age_max < -max_future_skew:
+        return 'FUTURE_TIMESTAMP'
+    if age_min > max_age:
+        return 'STALE'
+    if age_min < -max_future_skew or age_max > max_age:
+        return 'TIME_LIMIT_UNCERTAIN'
+    return None
+
+
+def compare_sample(policy, timing, ref, parser, head, anchor, after_ref, rechecked_head):
+    state_time = time_limit(timing['state_age_min_ms'], timing['state_age_max_ms'], policy['max_state_age_ms'],
+                            policy['max_future_skew_ms'])
+    after_time = (time_limit(timing['after_state_age_min_ms'], timing['after_state_age_max_ms'],
+                             policy['max_state_age_ms'], policy['max_future_skew_ms'])
+                  if timing['after_state_age_ms'] is not None else None)
+    if state_time in ('STALE', 'FUTURE_TIMESTAMP'):
+        return 'FALSE_READY', 'STATE_' + state_time
+    if after_time in ('STALE', 'FUTURE_TIMESTAMP'):
+        return 'FALSE_READY', 'OWNER_RECHECK_STATE_' + after_time
+    if 'TIME_LIMIT_UNCERTAIN' in (state_time, after_time):
+        return 'INCONCLUSIVE', 'STATE_TIME_LIMIT_UNCERTAIN'
+    if timing['sample_elapsed_ms'] > policy['max_sample_ms']:
+        return 'INCONCLUSIVE', 'SAMPLE_TIME_LIMIT'
+    if head is None:
+        return 'INCONCLUSIVE', 'WITNESS_HEAD_UNAVAILABLE'
+    head_time = time_limit(timing['head_age_min_ms'], timing['head_age_max_ms'], policy['max_head_age_ms'],
+                           policy['max_future_skew_ms'])
+    if head_time:
+        return 'INCONCLUSIVE', 'WITNESS_HEAD_' + head_time
+    if head['number'] < parser['number_or_slot']:
+        return 'INCONCLUSIVE', 'WITNESS_BEHIND'
+    if anchor is None:
+        return 'INCONCLUSIVE', 'WITNESS_ANCHOR_UNAVAILABLE'
+    if (anchor['number'] != parser['number_or_slot'] or anchor['height'] > head['height']
+            or anchor['timestamp_ms'] > head['timestamp_ms']):
+        return 'INCONCLUSIVE', 'WITNESS_ANCHOR_POSITION'
+    if head['number'] == anchor['number'] and head != anchor:
+        return 'INCONCLUSIVE', 'WITNESS_HEAD_CONFLICT'
+    if head['number'] != anchor['number']:
+        block_lag = timing['block_lag']
+        parent_distance = head['parent_slot'] - anchor['number']
+        if not 0 < block_lag <= parent_distance + 1:
+            return 'INCONCLUSIVE', 'WITNESS_CHAIN_CONFLICT'
+        if block_lag == 1 and (parent_distance != 0 or head['parent_hash'] != anchor['hash']):
+            return 'INCONCLUSIVE', 'WITNESS_CHAIN_CONFLICT'
+    if policy['confirmation_tag'] in ('latest', 'safe'):
+        if rechecked_head is None:
+            return 'INCONCLUSIVE', 'WITNESS_HEAD_RECHECK_UNAVAILABLE'
+        if rechecked_head != head:
+            return 'INCONCLUSIVE', 'WITNESS_HEAD_RECHECK_CONFLICT'
+    if after_ref is None:
+        return 'INCONCLUSIVE', 'OWNER_RECHECK_UNAVAILABLE'
+    contradicts_anchor = (parser['hash'] != anchor['hash'] or parser['parent_hash'] != anchor['parent_hash']
+                          or parser['timestamp_ms'] != anchor['timestamp_ms'])
+    exceeds_lag = timing['block_lag'] > policy['max_block_lag']
+    if contradicts_anchor or exceeds_lag:
+        reason = 'STATE_ANCHOR_CONFLICT' if contradicts_anchor else 'STATE_BLOCK_LAG'
+        stable_ref = json.dumps(after_ref, sort_keys=True) == json.dumps(ref, sort_keys=True)
+        return ('FALSE_READY', reason) if stable_ref else ('INCONCLUSIVE', 'OWNER_REFERENCE_CHANGED')
+    return 'QUALIFIED', None
+
+
+def observed_age(wire, block, clock_uncertainty_ms):
+    if block is None:
+        return None, None, None
+    timestamp = block['timestamp_ms']
+    age = wire['unix_ms'] - timestamp
+    return age, wire['started_unix_ms'] - timestamp - clock_uncertainty_ms, age + clock_uncertainty_ms
+
+
+def sample_report(reader, sample, policy, chain_path, solana):
+    require(fields(sample, SAMPLE_FIELDS), 'FIELD_SAMPLE_FIELDS')
+    initial_clock = reader.clock_discontinuities
+    status_wire = sample['status']
+    status = reader.read(status_wire, {'path': chain_path + '/status'})
+    ready, owner_error = owner_status(status_wire, status, solana)
+    reference = status.get('snapshot_ref') if ready else None
+    parser = owner_block(reference, solana)
+    fence = owner_fence(policy, status, reference, parser, solana)
+    # Even an otherwise malformed READY reference may have sent a scoped anchor request.
+    raw_block = reference.get('block') if isinstance(reference, dict) else None
+    number = raw_block.get('number_or_slot') if isinstance(raw_block, dict) else None
+    head_slot = None
+    if solana and sample['head_slot'] is not None:
+        wire = sample['head_slot']
+        result = rpc_result(wire, reader.read(wire, rpc('getSlot', [{'commitment': 'finalized'}])))
+        if uint(result):
+            head_slot = result
+    else:
+        require(sample['head_slot'] is None, 'FIELD_EVM_HEAD_SLOT')
+    head = None
+    head_result = None
+    if sample['head'] is not None:
+        wire = sample['head']
+        target = head_slot if solana else policy['confirmation_tag']
+        head_result = rpc_result(wire, reader.read(wire, rpc_block(target, solana) if target is not None else None))
+        head = observed_block(head_result, solana, head_slot)
+    anchor = None
+    if sample['anchor'] is not None:
+        wire = sample['anchor']
+        request = rpc_block(number if solana else hex(number), solana) if uint(number) else None
+        anchor = observed_block(rpc_result(wire, reader.read(wire, request)), solana, number)
+    after_ref = None
+    after_fence = None
+    after_block = None
+    after_ready = None
+    if sample['status_after'] is not None:
+        require(sample['anchor'] is not None, 'FIELD_UNEXPECTED_OWNER_RECHECK')
+        after_wire = sample['status_after']
+        after = reader.read(after_wire, {'path': chain_path + '/status'})
+        after_ready, _ = owner_status(after_wire, after, solana)
+        if after_ready:
+            after_ref = after.get('snapshot_ref')
+            after_block = owner_block(after_ref, solana)
+            after_fence = owner_fence(policy, after, after_ref, after_block, solana)
+    rechecked_head = None
+    if sample['head_recheck'] is not None:
+        require(not solana and policy['confirmation_tag'] in ('latest', 'safe') and sample['anchor'] is not None
+                and sample['status_after'] is not None, 'FIELD_UNEXPECTED_HEAD_RECHECK')
+        wire = sample['head_recheck']
+        head_number = quantity(head_result.get('number')) if isinstance(head_result, dict) else None
+        request = rpc_block(hex(head_number), False) if head_number is not None else None
+        rechecked_head = observed_block(rpc_result(wire, reader.read(wire, request)), False)
+    uncertainty = policy['clock_uncertainty_ms']
+    state_age, state_min, state_max = observed_age(status_wire, parser, uncertainty)
+    after_age, after_min, after_max = observed_age(sample['status_after'], after_block, uncertainty)
+    head_age, head_min, head_max = observed_age(sample['head'], head, uncertainty)
+    timing = {'sample_elapsed_ms': reader.finished_ms - status_wire['started_ms'],
+              'state_age_ms': state_age, 'state_age_min_ms': state_min, 'state_age_max_ms': state_max,
+              'after_state_age_ms': after_age, 'after_state_age_min_ms': after_min, 'after_state_age_max_ms': after_max,
+              'head_age_ms': head_age, 'head_age_min_ms': head_min, 'head_age_max_ms': head_max,
+              'slot_lag': head_slot - number if solana and head_slot is not None and uint(number) else None,
+              'block_lag': head['height'] - anchor['height'] if head and anchor else None}
+    if ready is True and fence is None:
+        result, reason = 'FALSE_READY', 'READY_REFERENCE_INVALID' if parser is None else 'READY_REFERENCE_BINDING'
+    elif after_ready is True and after_fence is None:
+        result, reason = 'FALSE_READY', 'READY_REFERENCE_INVALID' if after_block is None else 'READY_REFERENCE_BINDING'
+    elif reader.clock_discontinuities != initial_clock:
+        result, reason = 'INCONCLUSIVE', 'WALL_CLOCK_DISCONTINUITY'
+    elif ready is True:
+        result, reason = compare_sample(policy, timing, reference, parser, head, anchor, after_ref, rechecked_head)
+    elif timing['sample_elapsed_ms'] > policy['max_sample_ms']:
+        result, reason = 'INCONCLUSIVE', 'SAMPLE_TIME_LIMIT'
+    elif ready is False:
+        result, reason = 'NOT_READY', 'OWNER_NOT_READY'
+    else:
+        result, reason = 'INCONCLUSIVE', 'STATUS_UNAVAILABLE'
+    return {'result': result, 'reason': reason, 'ready': ready, 'ready_after': after_ready, 'owner_error': owner_error,
+            'started_ms': status_wire['started_ms'], 'unix_ms': status_wire['unix_ms'],
+            'owner_fence': fence, 'owner_fence_after': after_fence,
+            'owner_number_or_slot': parser['number_or_slot'] if parser else None,
+            'owner_block_hash': parser['hash'] if parser else None,
+            'witness_head_number_or_slot': head['number'] if head else head_slot,
+            'witness_head_block_height': head['height'] if head else None,
+            'witness_anchor_block_height': anchor['height'] if anchor else None, **timing}
+
+
+def report_capture(policy, capture, policy_sha256):
+    """Verify transport evidence and report only the sampled Parser serving behavior."""
+    validate_policy(policy)
+    require(fields(capture, {'version', 'policy_sha256', 'opening', 'samples', 'closing'})
+            and uint(capture['version'], 1, 1), 'FIELD_CAPTURE_FIELDS')
+    require(digest(policy_sha256) and capture['policy_sha256'] == policy_sha256, 'FIELD_CAPTURE_POLICY_BINDING')
+    require(isinstance(capture['samples'], list) and len(capture['samples']) == policy['sample_count'],
+            'FIELD_CAPTURE_SAMPLE_COUNT')
+    solana = policy['chain_key'].startswith('solana:')
+    chain_path = '/internal/chains/' + policy['chain_key']
+    reader = CaptureReader(policy['clock_uncertainty_ms'])
+    opened, opening_errors = bracket(reader, capture['opening'], policy, solana, chain_path)
+    samples = []
+    fence_floor = None
+    for sample in capture['samples']:
+        row = sample_report(reader, sample, policy, chain_path, solana)
+        require(not samples or row['started_ms'] - samples[-1]['started_ms'] >= policy['interval_ms'],
+                'FIELD_CAPTURE_INTERVAL')
+        for observation, key in (('status', 'owner_fence'), ('status_after', 'owner_fence_after')):
+            fence = row[key]
+            if fence is None:
+                continue
+            position = (fence['writer_epoch'], fence['journal_seq'])
+            if fence_floor is not None and position < fence_floor:
+                if 'fence_regression_observation' not in row:
+                    row['result'] = 'FALSE_READY'
+                    row['reason'] = ('WRITER_EPOCH_REGRESSION' if position[0] < fence_floor[0]
+                                     else 'WRITER_JOURNAL_REGRESSION')
+                    row['fence_regression_observation'] = observation
+            else:
+                fence_floor = position
+        samples.append(row)
+    closed, closing_errors = bracket(reader, capture['closing'], policy, solana, chain_path)
+    binding_errors = ({'opening': opening_errors, 'closing': closing_errors} if opening_errors or closing_errors else {})
+    if opened != closed:
+        binding_errors['confirmation'] = ['CONFIRMATION_POLICY_CHANGED']
+    if binding_errors:
+        for row in samples:
+            row['result'], row['reason'] = 'INCONCLUSIVE', 'CAPTURE_IDENTITY_UNBOUND'
+            row.pop('fence_regression_observation', None)
+    counts = {result: sum(row['result'] == result for row in samples) for result in RESULTS}
+    if counts['FALSE_READY']:
+        verdict = 'FAIL'
+    elif counts['QUALIFIED'] >= policy['min_qualified_samples']:
+        verdict = 'PASS'
+    else:
+        verdict = 'INCONCLUSIVE'
+    return {'version': 1, 'scope': policy['scope'], 'chain_key': policy['chain_key'], 'policy_sha256': policy_sha256,
+            'confirmation_tag': policy['confirmation_tag'], 'confirmation_policy': opened if not binding_errors else None,
+            'lag_basis': 'FINALIZED_BLOCK_HEIGHT' if solana else 'CONFIGURED_RPC_TAG_BLOCK_NUMBER',
+            'native_finality_verified': False,
+            'verdict': verdict, 'counts': counts, 'samples': samples, 'binding_errors': binding_errors,
+            'field_release_verified': False, 'physical_fault_domains_verified': False}
