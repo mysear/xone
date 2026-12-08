@@ -3432,6 +3432,113 @@ async fn floor_reconnect(h: &mut Harness, parser: &Parser) -> Connection {
 }
 
 #[cfg(feature = "external-authority-tests")]
+const GAP_BUDGET_TOPIC: &str = "canonical.solana-localnet-gap-budget-r69.v1";
+
+#[cfg(feature = "external-authority-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Kafka with canonical.solana-localnet-gap-budget-r69.v1"]
+async fn actual_postgres_kafka_checks_history_budget_after_aligning_the_bank_floor() {
+    const LIMIT: usize = 4;
+    let configure = |h: &mut Harness, instance: &str| {
+        let broker = configure_normal_authority(h, instance);
+        h.cfg.config.journal.kafka.topics.insert(h.catalog.chain_key.clone(), GAP_BUDGET_TOPIC.into());
+        broker
+    };
+    let mut upstream = Harness::new().await;
+    let broker = configure(&mut upstream, "gap-budget-origin");
+    let read_tail = || {
+        let brokers = vec![broker.clone()];
+        tokio::task::spawn_blocking(move || {
+            let (unit, cursor) = xone_kafka_transport::tail(
+                &brokers, GAP_BUDGET_TOPIC, 16 << 20, 1024, Duration::from_secs(6),
+            ).unwrap();
+            (unit.unwrap(), cursor)
+        })
+    };
+
+    let mut stash = None;
+    for slot in [100, 102, 104, 106, 107] {
+        upstream.replay_floor.store(slot, Ordering::SeqCst);
+        let parser = Parser::new(upstream.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let (url, http) = api(&parser).await;
+        let connection = floor_reconnect(&mut upstream, &parser).await;
+        if slot < 107 {
+            assert_eq!(connection.request.from_slot, None);
+        }
+        upstream.save_manifest(&upstream.manifest(&connection, slot));
+        upstream.send_block(&connection, slot, true).await;
+        wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(slot)).await;
+        if slot == 106 {
+            let snapshot: xone_domain::Snapshot = baseline(&url).await
+                .error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(snapshot.history_gaps.len(), LIMIT);
+            stash = Some(snapshot);
+        }
+        parser.close().await;
+        http.close().await;
+    }
+    let cached = stash.unwrap();
+    let (floor, floor_cursor) = read_tail().await.unwrap();
+    let before = finalized_floor_projection(&upstream.cfg.control_dsn).await;
+    assert_eq!(floor.kind, "ONLINE_SCOPE_REVOKED");
+    assert_eq!(floor.snapshot.reference.block.number_or_slot, 107);
+    assert_eq!(floor.snapshot.history_gaps, cached.history_gaps);
+
+    for slot in [109, 108] {
+        let mut successor = Harness::new().await;
+        configure(&mut successor, &format!("gap-budget-{slot}"));
+        let stream = successor.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+        stream.max_wal_records = LIMIT;
+        stream.max_replay_records = LIMIT;
+        let path = successor.directory.0.join("state/solana-localnet");
+        std::fs::create_dir_all(&path).unwrap();
+        // Use an exact previously published snapshot as the old local owner
+        // watermark. This replica has no active receipt from the old source.
+        {
+            let mut store = xone_solana_ingest::store::Store::open(
+                &path, &cached.reference.owner_service, cached.reference.owner_assignment_version,
+            ).unwrap();
+            store.publish_baseline(cached.clone()).unwrap();
+        }
+        let parser = Parser::new(successor.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let (url, http) = api(&parser).await;
+        let connection = floor_reconnect(&mut successor, &parser).await;
+        assert_eq!(connection.request.from_slot, None);
+        successor.save_manifest(&successor.manifest(&connection, slot));
+        successor.send_block(&connection, slot, true).await;
+        if slot == 109 {
+            wait(&parser, |status| status.last_error == "STREAM_HISTORY_GAP_LIMIT").await;
+            assert_eq!(baseline(&url).await.status(), 503);
+            let (latest, cursor) = read_tail().await.unwrap();
+            assert_eq!(cursor, floor_cursor);
+            assert_eq!(xone_kafka_transport::encode_unit(&latest).unwrap(), xone_kafka_transport::encode_unit(&floor).unwrap());
+            let after = finalized_floor_projection(&successor.cfg.control_dsn).await;
+            for key in ["online_generation", "canonical_epoch", "journal_seq", "topic_id"] {
+                assert_eq!(after[key], before[key]);
+            }
+        } else {
+            wait(&parser, |status| status.phase == "LIVE" && status.published_bank_slot == Some(slot)).await;
+            let live: xone_domain::Snapshot = baseline(&url).await
+                .error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(live.history_gaps, cached.history_gaps);
+            assert!(live.reference.block.extends(&floor.snapshot.reference.block));
+            let (latest, cursor) = read_tail().await.unwrap();
+            assert_eq!(latest.snapshot, live);
+            assert!(cursor.offset > floor_cursor.offset);
+            assert_eq!(live.reference.journal_seq, floor.snapshot.reference.journal_seq + 1);
+            println!("{}", json!({"scope":"LOCAL_CONTROLLED_YELLOWSTONE_HISTORY_GAP_BUDGET",
+                "limit":LIMIT,"cached_slot":106,"floor_slot":107,"rejected_slot":109,
+                "committed_slot":slot,"committed_gaps":live.history_gaps,
+                "original_cursor":floor_cursor.offset,"committed_cursor":cursor.offset}));
+        }
+        parser.close().await;
+        http.close().await;
+    }
+}
+
+#[cfg(feature = "external-authority-tests")]
 const STATIC_WINDOW_FLOOR_TOPIC: &str = "canonical.solana-localnet-static-floor-r68.v1";
 
 #[cfg(feature = "external-authority-tests")]

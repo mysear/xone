@@ -156,7 +156,6 @@ pub(super) fn reconcile_finalized_bank_floor(
     floor: &SnapshotRef,
     committed_source: &str,
     committed_gaps: &[Gap],
-    max_gaps: usize,
 ) -> Result<()> {
     let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
         .map_err(|_| err("STREAM_EVIDENCE_ENCODING"))?;
@@ -196,9 +195,6 @@ pub(super) fn reconcile_finalized_bank_floor(
             to,
             reason: "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN".into(),
         });
-    }
-    if snapshot.history_gaps.len() > max_gaps {
-        return Err(err("STREAM_HISTORY_GAP_LIMIT"));
     }
     Ok(())
 }
@@ -1890,9 +1886,6 @@ impl Parser {
                                     reason: "HEAD_FIRST_CURRENT_BANK_BASELINE".into(),
                                 });
                             }
-                        }
-                        if snapshot.history_gaps.len() > cfg.max_wal_records {
-                            return Err(err("STREAM_HISTORY_GAP_LIMIT"));
                         }
                     }
                     let catalog_bytes = match archived_catalog_bytes {

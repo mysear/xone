@@ -358,21 +358,8 @@ impl Parser {
         // A new finalized snapshot does not establish the history between old anchors.
         // Reconciliation can commit a prepared snapshot with additional durable gaps.
         let mut known_gaps = if finalized {
-            let store = self.stores[&chain.key]
-                .lock()
-                .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            store.previous().map_or_else(Vec::new, |local| {
-                store
-                    .previous_history_gaps()
-                    .iter()
-                    .filter(|gap| {
-                        gap.reason.starts_with("HEAD_FIRST_")
-                            && gap.from <= gap.to
-                            && gap.to < local.block.number_or_slot
-                    })
-                    .cloned()
-                    .collect()
-            })
+            self.finalized_rpc_history_prefix(chain, previous.as_ref(), authority.is_some())
+                .await?
         } else {
             Vec::new()
         };
@@ -396,6 +383,44 @@ impl Parser {
         }
         self.commit_snapshot(chain, snapshot, startup, None).await?;
         Ok(())
+    }
+
+    async fn finalized_rpc_history_prefix(
+        &self,
+        chain: &Chain,
+        previous: Option<&BlockRef>,
+        use_journal: bool,
+    ) -> Result<Vec<Gap>> {
+        let Some(previous) = previous else {
+            return Ok(Vec::new());
+        };
+        let journal_floor = if use_journal {
+            let writer = self.writers[&chain.key].lock().await;
+            let writer = writer.as_ref();
+            let floor = writer
+                .and_then(Writer::committed_floor)
+                .filter(|floor| floor.block == *previous);
+            if let Some((_, gaps)) = floor.and(writer.and_then(Writer::committed_floor_evidence)) {
+                return Ok(finalized_history_prefix(gaps, previous.number_or_slot));
+            }
+            floor.cloned()
+        } else {
+            None
+        };
+
+        let store = self.stores[&chain.key]
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let local_matches = store.previous().is_some_and(|local| {
+            local.block == *previous && journal_floor.as_ref().is_none_or(|floor| &local == floor)
+        });
+        if !local_matches {
+            return Ok(Vec::new());
+        }
+        Ok(finalized_history_prefix(
+            store.previous_history_gaps(),
+            previous.number_or_slot,
+        ))
     }
 
     fn check_rpc_baseline(
@@ -578,8 +603,23 @@ impl Parser {
         scope: Option<ScopeMaterial>,
     ) -> Result<bool> {
         self.check_startup_open()?;
-        if scope.is_some() && self.control.get().is_none() {
-            self.reconcile_local_scope(chain)?;
+        let max_history_gaps = if scope.is_some() {
+            Some(
+                self.config
+                    .config
+                    .yellowstone
+                    .get(&chain.key)
+                    .ok_or_else(|| err("SCOPE_STREAM_CONFIG"))?
+                    .max_wal_records,
+            )
+        } else {
+            None
+        };
+        if let Some(limit) = max_history_gaps {
+            if self.control.get().is_none() {
+                check_stream_history_gap_budget(&snapshot, limit)?;
+                self.reconcile_local_scope(chain)?;
+            }
         }
         self.validate_stream_publication(chain, &snapshot)?;
         if let Some(pg) = self.control.get() {
@@ -603,15 +643,12 @@ impl Parser {
                             .map_err(|_| err("STATE_LOCK_POISONED"))?
                             .previous();
                         if local.as_ref() != Some(floor) {
-                            let stream = self.config.config.yellowstone.get(&chain.key)
-                                .ok_or_else(|| err("SCOPE_STREAM_CONFIG"))?;
                             normal_stream::reconcile_finalized_bank_floor(
                                 &mut snapshot,
                                 material,
                                 floor,
                                 source,
                                 gaps,
-                                stream.max_wal_records,
                             )?;
                             reconciled_floor = true;
                         }
@@ -619,6 +656,11 @@ impl Parser {
                 } else if chain.confirmation_tag == "finalized" {
                     check_finalized_rpc_position(&snapshot.reference.block, &floor.block)?;
                 }
+            }
+            if let Some(limit) = max_history_gaps {
+                // The old local gaps are provisional until the fenced Kafka
+                // floor has had a chance to replace them.
+                check_stream_history_gap_budget(&snapshot, limit)?;
             }
             active.heartbeat(pg, &self.config).await?;
             self.stores[&chain.key]
@@ -1011,6 +1053,24 @@ fn check_finalized_rpc_position(block: &BlockRef, previous: &BlockRef) -> Result
         return Err(err("FINALIZED_BASELINE_CONFLICT"));
     }
     Ok(())
+}
+
+fn check_stream_history_gap_budget(snapshot: &Snapshot, limit: usize) -> Result<()> {
+    if snapshot.history_gaps.len() > limit {
+        return Err(err("STREAM_HISTORY_GAP_LIMIT"));
+    }
+    Ok(())
+}
+
+fn finalized_history_prefix(gaps: &[Gap], anchor_slot: u64) -> Vec<Gap> {
+    gaps.iter()
+        .filter(|gap| {
+            (gap.reason.starts_with("HEAD_FIRST_") || gap.reason == "FINALIZED_RPC_HISTORY_GAP")
+                && gap.from <= gap.to
+                && gap.to < anchor_slot
+        })
+        .cloned()
+        .collect()
 }
 
 fn finalized_rpc_floor(

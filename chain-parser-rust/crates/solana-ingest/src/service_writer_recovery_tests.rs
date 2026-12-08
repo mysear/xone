@@ -33,17 +33,23 @@ fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&C
     cfg.config.journal.kafka.transaction_timeout_ms = 4_000;
 }
 
-async fn takeover_tail(parser: &Parser, topic: &'static str) -> Option<SnapshotRef> {
+async fn takeover_unit(parser: &Parser, topic: &'static str) -> Option<Unit> {
     let brokers = parser.config.config.journal.kafka.brokers.clone();
     let max_bytes = parser.config.config.journal.max_payload_bytes;
     tokio::task::spawn_blocking(move || {
         let (latest, _) =
             xone_kafka_transport::tail(&brokers, topic, max_bytes, 128, Duration::from_secs(5))
                 .unwrap();
-        latest.map(|unit| unit.snapshot.reference)
+        latest
     })
     .await
     .unwrap()
+}
+
+async fn takeover_tail(parser: &Parser, topic: &'static str) -> Option<SnapshotRef> {
+    takeover_unit(parser, topic)
+        .await
+        .map(|unit| unit.snapshot.reference)
 }
 
 async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
@@ -244,18 +250,64 @@ async fn finalized_rpc_takeover_rejects_stale_and_conflicting_source_at_the_kafk
     successor.reanchor(&chain, false).await.unwrap();
     let recovered = successor.current(&chain.key).unwrap();
     assert_eq!(recovered.reference.block.number_or_slot, 106);
-    assert!(recovered
-        .history_gaps
-        .iter()
-        .any(|gap| gap.from == 104 && gap.to == 105));
+    let mut history_gaps = vec![Gap {
+        from: 104,
+        to: 105,
+        reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    }];
+    assert_eq!(recovered.history_gaps, history_gaps);
     assert_eq!(
         finalized_takeover_tail(&successor).await,
         recovered.reference
     );
 
+    source.slot.store(109, Ordering::Release);
+    successor.reanchor(&chain, false).await.unwrap();
+    history_gaps.push(Gap {
+        from: 107,
+        to: 108,
+        reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    });
+    let refreshed = successor.current(&chain.key).unwrap();
+    assert_eq!(refreshed.reference.block.number_or_slot, 109);
+    assert_eq!(refreshed.history_gaps, history_gaps);
+    assert_eq!(
+        takeover_unit(&successor, FINALIZED_TAKEOVER_TOPIC)
+            .await.unwrap().snapshot,
+        refreshed
+    );
     successor.close().await;
-    let closed_tip = finalized_takeover_tail(&successor).await;
-    assert!(closed_tip.journal_seq >= recovered.reference.journal_seq);
+
+    let (_, cold_path) = configuration(vec![chain.clone()]);
+    let mut cold_config = successor.config.as_ref().clone();
+    cold_config.config.state.path = cold_path.to_string_lossy().into();
+    cold_config.config.control.instance_id = format!("{unique}-cold");
+    let cold = Parser::new(cold_config).unwrap();
+    source.slot.store(112, Ordering::Release);
+    cold.start().await.unwrap();
+    history_gaps.push(Gap {
+        from: 110,
+        to: 111,
+        reason: "HEAD_FIRST_HISTORY_DECOUPLED".into(),
+    });
+    let reopened = cold.current(&chain.key).unwrap();
+    assert_eq!(reopened.reference.block.number_or_slot, 112);
+    assert_eq!(reopened.history_gaps, history_gaps);
+    assert_eq!(
+        takeover_unit(&cold, FINALIZED_TAKEOVER_TOPIC)
+            .await.unwrap().snapshot,
+        reopened
+    );
+    println!("{}", json!({
+        "scope": "LOCAL_CONTROLLED_FINALIZED_RPC_HISTORY_TAKEOVER",
+        "refreshed_slot": refreshed.reference.block.number_or_slot,
+        "refreshed_gaps": refreshed.history_gaps,
+        "reopened_slot": reopened.reference.block.number_or_slot,
+        "reopened_gaps": reopened.history_gaps,
+    }));
+    cold.close().await;
+    let closed_tip = finalized_takeover_tail(&cold).await;
+    assert!(closed_tip.journal_seq >= reopened.reference.journal_seq);
     assert!(takeover_tail(&successor, EMPTY_REPLACEMENT_TOPIC)
         .await
         .is_none());
@@ -294,9 +346,11 @@ async fn finalized_rpc_takeover_rejects_stale_and_conflicting_source_at_the_kafk
     server.abort();
     let _ = server.await;
     drop(replacement);
+    drop(cold);
     drop(successor);
     std::fs::remove_dir_all(old_path).unwrap();
     std::fs::remove_dir_all(new_path).unwrap();
+    std::fs::remove_dir_all(cold_path).unwrap();
     std::fs::remove_dir_all(replacement_path).unwrap();
 }
 

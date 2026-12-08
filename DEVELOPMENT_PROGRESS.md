@@ -702,6 +702,14 @@ Rust 单元测试 117 项、常规 Yellowstone 集成测试 41 项和两项独�
 
 119 项 Rust 单元测试、41 项常规 Yellowstone 集成测试和四项隔离真实 PostgreSQL/Kafka 用例通过，生成类型、共享契约和服务边界通过。历史缺口数量上限仍在本地缺口归并到 Kafka 锚之前检查，落后盘的相应误拒风险待处理。主网覆盖仍为 13/16，解析阶段继续按既定退出条件推进。 [正常 owner 复验](integration/artifacts/local/parser-round68/normal-authority/test.log) [旧代撤权复验](integration/artifacts/local/parser-round68/old-revocation/report.json)
 
+### 解析阶段集中验收第六十九轮（2026-12-09）
+
+Solana 原生 Yellowstone 在历史缺口与最终已提交 Bank 对齐后检查上限。检查仍在 PostgreSQL 分配新代际和准备提交之前。嵌入式与缓存范围恢复共用发布限制。普通 finalized RPC 继承已选锚的历史缺口，优先使用经核验的 Kafka 单元，并保留前次 `FINALIZED_RPC_HISTORY_GAP`。Topic 已裁剪而接管依赖本地水位时，继承具备相同完整引用的本地记录。 [发布与继承规则](chain-parser-rust/crates/solana-ingest/src/service.rs)
+
+真实 PostgreSQL 和 Kafka 的本地联验通过。Yellowstone 测试用实际发布过的 Bank `106` 重建落后盘缓存，Kafka 已提交到 Bank `107`，历史缺口上限为 4。父锚为 `108` 的候选 `109` 会形成真实的第 5 段缺口，返回 `503` 并保留原水位。已证实直接继承 `107` 的 Bank `108` 则保留原 4 段并成功发布，Kafka next offset 从 `39` 推进到 `43`。普通 finalized RPC 测试在 `109` 保留连续两次刷新的缺口，空盘接管到 `112` 后继承两段并追加新的一段。使用异名空 Topic 的负例继续拒绝。 [原生上限联验](integration/artifacts/local/parser-round69/native-budget-final/test.log) [RPC 缺口继承联验](integration/artifacts/local/parser-round69/rpc-history/test.log)
+
+119 项 Rust 单元测试、41 项常规 Yellowstone 集成测试、两项真实 PostgreSQL/Kafka 用例、生成类型、共享契约和服务边界检查通过。长期 RPC 缺口累积接近 Kafka 载荷上限时的保留与提交预算仍待处理。主网覆盖仍为 13/16。 [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
