@@ -229,6 +229,14 @@ Agave 原生回调只检查 Observer 是否安装，会话准入在冻结入口�
 
 修正 Raydium CPMM 与 CLMM 联验夹具中 Clock 和 manifest 的时间不一致，保留原双向金额、费率变更、两跳路径和快照引用断言。用本轮 Parser 与审计器、源码无差异且摘要已复核的第十三轮 Router 产物，集中通过 44 项正常 Yellowstone 与 Router 联验，其中包括三项 Router 快照消费。另两项需要完整补丁版 Agave 和 Yellowstone 插件构建，本轮只完成固定源码补丁预检。严格主网窗口仍为 12/16，Base Slipstream 固定证明、Solana 三个组合的主网同节点证据以及现场发布验收继续按原退出条件推进。 [联验结果](integration/artifacts/local/parser-round16.zwNE50A5/yellowstone-router-final.log) · [Router 摘要](integration/artifacts/local/parser-round16.zwNE50A5/router-pin.log)
 
+### 解析阶段集中验收第十七轮（2026-12-08）
+
+从完整上游源码构建补丁版 Agave v4.3.0 和固定提交 Yellowstone 插件。Agave 标签指向 `825efd18`，核对 12 个原始输入后应用本项目补丁，锁文件只加入 Bank 导出器及三处内部依赖关系。Agave 与插件分别用 Rust 1.97.1 构建。联验程序由 Rust 1.94.1 与 Cargo 1.90.0 生成，Router 复用源码一致且摘要已核验的第十三轮产物。两项运行前后复核验证器、插件、联验程序、Router、补丁和锁文件的摘要。 [固定运行输入](integration/artifacts/local/parser-round17.rXaWpuNL/native-runtime-inputs-final.json)
+
+首轮双协议用例将保留的两个中间 Bank 当作缺失的公开基线。实际 Owner 日志从槽 49 继续发布，槽 47–79 的 33 份同会话清单及父链在封存记录中齐全。三协议首轮触发正常 WAL 轮转，在槽 100 封存后从槽 101 续订。用持久 Owner 引用和原清单复算了槽 55–115 的 61 个 Bank，并核对切换处的封存槽位、Bank ID 和哈希。修正后的联验按真实游标读取公开日志，同时以 Owner 持久引用、原始清单摘要及 finalized RPC 逐槽核验回放。跨会话续订另外核对封存末端的父 Bank 身份。 [中间 Bank 排查](integration/artifacts/local/parser-round17.rXaWpuNL/failed-case-replay-evidence.json) · [轮转证据](integration/artifacts/local/parser-round17.rXaWpuNL/rotation-replay-evidence.json)
+
+最终两项真实本地联验均通过。双协议逐槽核对 39–71 共 33 个 Bank，验证断流期间槽 70 的实际账户写入，并在同账本重启后发布槽 139。三协议逐槽核对 53–100 共 48 个 Bank，验证槽 99 的实际账户写入及重启后槽 238 的快照。Router 对首次发布、回放、撤权和恢复各执行 12 项检查。验证器与 Yellowstone 插件在同一进程，本地 finalized RPC 核对签名、核心回执和账户证据。严格主网窗口仍为 12/16，Base Slipstream 固定证明、Solana 三组同节点主网证据和现场发布验收继续按原退出条件推进。 [双协议通过报告](integration/artifacts/local/parser-round17.rXaWpuNL/final-native_validator_stream_publishes_consecutive_frozen_banks-result.json) · [三协议通过报告](integration/artifacts/local/parser-round17.rXaWpuNL/final-native_validator_publishes_three_protocol_quotes-result.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

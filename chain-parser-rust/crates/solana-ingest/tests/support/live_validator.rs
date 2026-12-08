@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
+    io::ErrorKind,
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -506,37 +507,78 @@ async fn airdrop(rpc: &Rpc, rpc_url: &str, key: &str, lamports: u64) -> (String,
     (signature, slot)
 }
 
-fn replay_manifests(
-    directory: &Path,
-    session: &str,
-    first: u64,
-    last: u64,
-) -> BTreeMap<(u64, String), BankManifest> {
-    let prefix = format!("{session}-");
-    let mut manifests = BTreeMap::new();
-    for result in fs::read_dir(directory).unwrap() {
-        let file = result.unwrap();
-        let name = file.file_name();
-        let Some((slot, bank_id)) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(&prefix))
-            .and_then(|name| name.strip_suffix(".json"))
-            .and_then(|name| name.split_once('-'))
-            .and_then(|(slot, bank)| Some((slot.parse::<u64>().ok()?, bank.parse::<u64>().ok()?)))
-        else {
-            continue;
-        };
-        if !(first..=last).contains(&slot) {
-            continue;
+fn native_manifest_identity(filename: &str) -> (&str, u64, u64) {
+    let mut parts = filename.strip_suffix(".json").unwrap().rsplitn(3, '-');
+    let bank_id = parts.next().unwrap().parse().unwrap();
+    let slot = parts.next().unwrap().parse().unwrap();
+    let session = parts.next().unwrap();
+    assert!(!session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    (session, slot, bank_id)
+}
+
+struct DurableReplayRefs {
+    banks: BTreeMap<(u64, String), Value>,
+    sealed_heads: BTreeMap<(String, u64), (u64, String)>,
+}
+
+fn durable_replay_refs(output: &Path, first: u64, last: u64) -> DurableReplayRefs {
+    let state = output.join("state");
+    let owner = rocksdb::DB::open_for_read_only(
+        &rocksdb::Options::default(),
+        state.join("solana-localnet"),
+        false,
+    )
+    .unwrap();
+    // The owner records these refs in the same batch as the checkpoint. Read
+    // active refs first: rotation can release them only after sealing the archive.
+    let ledger: Value =
+        serde_json::from_slice(&owner.get(b"scope/ledger-v1").unwrap().unwrap()).unwrap();
+    let mut banks = BTreeMap::<(u64, String), Value>::new();
+    let mut sealed_heads = BTreeMap::new();
+    let mut include = |reference: &Value| {
+        let name = reference["filename"].as_str().unwrap();
+        let (_, slot, _) = native_manifest_identity(name);
+        if (first..=last).contains(&slot) {
+            let hash = reference["blockhash"].as_str().unwrap();
+            if let Some(previous) = banks.insert((slot, hash.into()), reference.clone()) {
+                assert_eq!(previous["filename"], reference["filename"]);
+                assert_eq!(previous["sha256"], reference["sha256"]);
+            }
         }
-        let proof: BankManifest = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
-        assert_eq!(proof.session_id, session);
-        assert_eq!((proof.bank.slot, proof.bank.bank_id), (slot, bank_id));
-        assert!(manifests
-            .insert((slot, proof.bank.blockhash.clone()), proof)
-            .is_none());
+    };
+    for reference in ledger["manifests"].as_object().unwrap().values() {
+        include(reference);
     }
-    manifests
+    let archives = state.join("yellowstone/solana-localnet.archives");
+    match fs::read_dir(archives) {
+        Ok(segments) => {
+            for segment in segments {
+                match fs::read(segment.unwrap().path().join("OWNER_SEGMENT.json")) {
+                    Ok(bytes) => {
+                        let sealed: Value = serde_json::from_slice(&bytes).unwrap();
+                        let commit = &sealed["commit"];
+                        let session = commit["session_id"].as_str().unwrap();
+                        let slot = commit["bank"]["slot"].as_u64().unwrap();
+                        let bank_id = commit["bank"]["bank_id"].as_u64().unwrap();
+                        let hash = commit["blockhash"].as_str().unwrap();
+                        if let Some((previous_id, previous_hash)) =
+                            sealed_heads.insert((session.to_owned(), slot), (bank_id, hash.to_owned()))
+                        {
+                            assert_eq!((previous_id, previous_hash.as_str()), (bank_id, hash));
+                        }
+                        for reference in sealed["native_refs"].as_array().unwrap() {
+                            include(reference);
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {},
+                    Err(error) => panic!("owner replay archive: {error}"),
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => panic!("owner replay archive directory: {error}"),
+    }
+    DurableReplayRefs { banks, sealed_heads }
 }
 
 pub(super) fn raydium_without_creator_fees() -> Fixture {
@@ -1033,16 +1075,15 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         &output.join("replay-status.json"),
         &serde_json::to_value(&replay_status).unwrap(),
     );
-    // The first committed replay bank can appear while later banks are still
-    // going through durable WAL, proof verification and owner commits.
+    // A finalized publication can cover preceding intermediate Banks without
+    // publishing a separate ready snapshot for each of them.
     let journal = tokio::time::timeout(Duration::from_secs(90), async {
+        let mut sequence = snapshot["reference"]["journal_seq"].as_u64().unwrap();
+        let mut journal = Vec::new();
         loop {
-            let journal: Value = reqwest::get(format!(
-                "{url}/internal/chains/{}/journal?after={}",
-                chain.key,
-                snapshot["reference"]["journal_seq"]
-                    .as_u64()
-                    .unwrap_or_default()
+            let page: Vec<Value> = reqwest::get(format!(
+                "{url}/internal/chains/{}/journal?after={sequence}",
+                chain.key
             ))
             .await
             .unwrap()
@@ -1051,29 +1092,30 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             .json()
             .await
             .unwrap();
-            let rows = journal.as_array().unwrap();
-            if (from..=after).all(|slot| {
-                rows.iter().any(|row| {
-                    row["kind"] == "ONLINE_BASELINE_COMMIT"
-                        && row["reference"]["block"]["number_or_slot"] == slot
-                })
-            }) {
+            let covered = page.iter().any(|row| {
+                row["kind"] == "ONLINE_BASELINE_COMMIT"
+                    && row["reference"]["block"]["number_or_slot"].as_u64().unwrap() >= after
+            });
+            for row in page {
+                let next = row["reference"]["journal_seq"].as_u64().unwrap();
+                assert!(next > sequence, "owner journal cursor did not advance");
+                sequence = next;
+                journal.push(row);
+            }
+            if covered {
                 break journal;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("missing retained slots {from}–{after}"));
-    write_json(&output.join("replay-journal.json"), &journal);
-    let mut manifests_by_block =
-        replay_manifests(&manifests, &replay_status.session_id, from, after);
+    .unwrap_or_else(|_| panic!("owner failed to publish through retained slot {after}"));
+    write_json(&output.join("replay-journal.json"), &json!(journal));
+    let owner_refs = durable_replay_refs(&output, from, after);
     let recovered_parent = if from == write_slot + 1 {
         &snapshot["reference"]["block"]
     } else {
         journal
-            .as_array()
-            .unwrap()
             .iter()
             .find(|row| {
                 row["kind"] == "ONLINE_BASELINE_COMMIT"
@@ -1084,28 +1126,59 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     };
     let mut verified_banks = Vec::new();
     let mut previous_bank = None;
-    let mut previous_seq = snapshot["reference"]["journal_seq"].as_u64().unwrap();
+    let mut previous_session = replay_status.session_id.as_str();
+    let mut published = BTreeMap::new();
+    let mut previous_published_slot = from - 1;
+    for row in journal.iter().filter(|row| row["kind"] == "ONLINE_BASELINE_COMMIT") {
+        let reference = &row["reference"];
+        let slot = reference["block"]["number_or_slot"].as_u64().unwrap();
+        if (from..=after).contains(&slot) {
+            assert!(slot > previous_published_slot, "owner published slot {slot} out of order or twice");
+            previous_published_slot = slot;
+            published.insert(slot, reference);
+        }
+    }
     let final_lamports = write.lamports + replay_increment;
     for slot in from..=after {
-        let mut rows = journal.as_array().unwrap().iter().filter(|row| {
-            row["kind"] == "ONLINE_BASELINE_COMMIT"
-                && row["reference"]["block"]["number_or_slot"] == slot
-        });
-        let row = rows.next().unwrap();
-        assert!(rows.next().is_none(), "slot {slot} was published twice");
-        let reference = &row["reference"];
-        let seq = reference["journal_seq"].as_u64().unwrap();
-        assert!(seq > previous_seq);
-        previous_seq = seq;
-        let blockhash = reference["block"]["hash"].as_str().unwrap();
-        let proof = manifests_by_block
-            .remove(&(slot, blockhash.into()))
-            .expect("replay bank is missing a native manifest");
+        let block = rpc.call(&rpc_url, "getBlock", json!([slot, {
+            "commitment":"finalized", "transactionDetails":"full", "encoding":"json",
+            "maxSupportedTransactionVersion":1, "rewards":false,
+        }])).await.unwrap();
+        let blockhash = block["blockhash"].as_str().unwrap();
+        let reference = published.get(&slot).copied();
+        if let Some(reference) = reference {
+            assert_eq!(reference["block"]["hash"], blockhash);
+        }
+        let owner_ref = owner_refs.banks.get(&(slot, blockhash.into()))
+            .unwrap_or_else(|| panic!("owner did not durably reference replayed slot {slot}"));
+        let filename = owner_ref["filename"].as_str().unwrap();
+        let (session, bound_slot, bank_id) = native_manifest_identity(filename);
+        let proof: BankManifest = serde_json::from_slice(&fs::read(manifests.join(filename)).unwrap()).unwrap();
+        assert_eq!(proof.session_id, session);
+        assert_eq!((proof.bank.slot, proof.bank.bank_id), (bound_slot, bank_id));
+        assert_eq!(proof.bank.blockhash, blockhash);
         assert_eq!(proof.version, 5);
         assert_eq!(proof.source_id, evidence.source_id);
         assert_eq!(proof.chain_key, chain.key);
         assert_eq!(proof.genesis_hash, chain.genesis_hash);
         assert_eq!(proof.catalog_identity, evidence.catalog_identity);
+        let manifest_sha256 = xone_domain::hash(&proof).unwrap();
+        assert_eq!(owner_ref["sha256"], manifest_sha256);
+        assert_eq!(owner_ref["blockhash"], blockhash);
+        assert_eq!(owner_ref["catalog_identity"], proof.catalog_identity);
+        if slot == from {
+            assert_eq!(session, replay_status.session_id);
+        } else if session != previous_session {
+            // Normal WAL rotation renews the native session. Continuation must
+            // begin immediately after the old session's sealed owner head.
+            assert_eq!(
+                owner_refs.sealed_heads.get(&(previous_session.into(), slot - 1))
+                    .map(|(bank_id, hash)| (*bank_id, hash.as_str())),
+                Some((proof.parent.bank_id, proof.parent.blockhash.as_str())),
+                "replay session changed without a matching sealed parent at slot {slot}"
+            );
+            previous_session = session;
+        }
         if let Some(previous) = previous_bank {
             assert_eq!(proof.parent.anchor(), previous);
         } else {
@@ -1116,11 +1189,6 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             );
         }
         previous_bank = Some(proof.bank.anchor());
-        let block = rpc.call(&rpc_url, "getBlock", json!([slot, {
-            "commitment":"finalized", "transactionDetails":"full", "encoding":"json",
-            "maxSupportedTransactionVersion":1, "rewards":false,
-        }])).await.unwrap();
-        assert_eq!(block["blockhash"], blockhash);
         assert_eq!(block["parentSlot"], proof.parent.slot);
         assert_eq!(block["previousBlockhash"], proof.parent.blockhash);
         let transactions = block["transactions"].as_array().unwrap();
@@ -1207,7 +1275,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
             write_json(&output.join("replay-native-write.json"), replayed);
         }
         verified_banks.push(
-            json!({"reference":reference,"manifest_sha256":xone_domain::hash(&proof).unwrap(),
+            json!({"reference":reference,"owner_manifest":owner_ref,"manifest_sha256":manifest_sha256,
             "bank":proof.bank,"parent":proof.parent,"finalized_rpc":block}),
         );
     }
@@ -1215,12 +1283,10 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     write_json(&output.join("replay-verified-banks.json"), &verified_banks);
     if let Some(router) = &mut router {
         let replayed = journal
-            .as_array()
-            .unwrap()
             .iter()
             .find(|row| {
                 row["kind"] == "ONLINE_BASELINE_COMMIT"
-                    && row["reference"]["block"]["number_or_slot"] == after
+                    && row["reference"]["block"]["number_or_slot"].as_u64().unwrap() >= after
             })
             .unwrap();
         let min_seq = replayed["reference"]["journal_seq"].as_u64().unwrap();
