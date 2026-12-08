@@ -117,7 +117,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				if e != nil {
 					return ingest.Fetched{}, e
 				}
-				raw, e := json.Marshal(ingest.StagedPoolState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
+				raw, e := json.Marshal(ingest.StagedPoolState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity, NativeV3: facts.NativeV3})
 				if e != nil {
 					return ingest.Fetched{}, errors.New("STAGING_ENCODING")
 				}

@@ -1,6 +1,7 @@
 pub mod curve_ng;
 pub mod exact_out;
 pub mod ordered_v2;
+pub mod pancake_v3;
 pub mod solana_signed;
 pub mod solana_unsigned;
 pub mod solana_wsol;

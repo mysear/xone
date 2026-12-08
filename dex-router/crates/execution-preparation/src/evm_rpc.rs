@@ -1,4 +1,4 @@
-//! Bounded, block-hash pinned RPC observations for the declared Router02 adapter.
+//! Bounded, block-hash pinned RPC observations for declared EVM executors.
 //! RPC agreement is provenance, not consensus or independent execution proof.
 use crate::evm::{self, FeeContext, FundingObservation};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -7,9 +7,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tiny_keccak::{Hasher, Keccak};
 use xone_domain::{err, hash, v2_swap, Amount, Pool, Result, SnapshotRef};
 use xone_execution_plan::{
-    curve_ng::BoundSwap, v4_single::BoundV4Swap, BoundEvmExactOutExecution, BoundEvmExecution,
+    curve_ng::BoundSwap, pancake_v3, v4_single::BoundV4Swap, BoundEvmExactOutExecution, BoundEvmExecution,
     Context, ExecutorIdentity, Transaction,
 };
 
@@ -455,6 +456,7 @@ pub struct CapturedPreparation {
 pub enum Bound<'a> {
     ExactIn(&'a BoundEvmExecution),
     ExactOut(&'a BoundEvmExactOutExecution),
+    PancakeV3(&'a pancake_v3::BoundSwap<'a>),
 }
 impl Bound<'_> {
     fn parts(
@@ -480,6 +482,13 @@ impl Bound<'_> {
                 &b.executor,
                 &b.transaction,
                 &b.touched_pool_ids,
+            ),
+            Self::PancakeV3(b) => (
+                b.context(),
+                b.snapshot(),
+                b.executor(),
+                b.transaction(),
+                std::slice::from_ref(&b.pool().pool_id),
             ),
         }
     }
@@ -541,6 +550,26 @@ fn address_result(value: &Value, expected: &str) -> Result<()> {
         return Err(err("EVM_RPC_CONTRACT_IDENTITY"));
     }
     Ok(())
+}
+
+fn selector(signature: &str) -> String {
+    let mut hasher = Keccak::v256();
+    hasher.update(signature.as_bytes());
+    let mut output = [0u8; 32];
+    hasher.finalize(&mut output);
+    format!("0x{}", hex::encode(&output[..4]))
+}
+
+fn signed_word(value: i64) -> [u8; 32] {
+    let mut word = [if value < 0 { 255 } else { 0 }; 32];
+    word[24..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+fn uint_word(value: u64) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[24..].copy_from_slice(&value.to_be_bytes());
+    word
 }
 fn digest(text: &str) -> bool {
     text.len() == 64
@@ -743,6 +772,63 @@ impl Rpc {
         }
         Ok(())
     }
+
+    async fn pancake_v3_pool(&mut self, pool: &Pool) -> Result<()> {
+        let state = pool.v3.as_ref().ok_or_else(|| err("V3_STATE_REQUIRED"))?;
+        let oracle = state.oracle.as_ref().ok_or_else(|| err("V3_ORACLE_LATEST_REQUIRED"))?;
+        let fees = state.swap_fees.as_ref().ok_or_else(|| err("V3_SWAP_FEE_STATE"))?;
+        self.code(&pool.pool_id, &state.code_sha256, false).await?;
+        for (signature, expected) in [
+            ("factory()", state.factory.as_str()),
+            ("token0()", pool.token0.as_str()),
+            ("token1()", pool.token1.as_str()),
+            ("lmPool()", xone_domain::singleton::ZERO_ADDRESS),
+        ] {
+            address_result(&self.contract(&pool.pool_id, &selector(signature)).await?, expected)?;
+        }
+        let slot = self.call("eth_getStorageAt", json!([pool.pool_id, "0x10008", self.anchor])).await?;
+        if data(&slot, Some(32))? != [0u8; 32] {
+            return Err(err("PANCAKE_LM_POOL_UNSUPPORTED"));
+        }
+        for (from, to) in [(&pool.token0, &pool.token1), (&pool.token1, &pool.token0)] {
+            let calldata = format!(
+                "{}{}{}{}", selector("getPool(address,address,uint24)"),
+                word_address(from)?, word_address(to)?, hex::encode(uint_word(pool.fee_numerator))
+            );
+            address_result(&self.contract(&state.factory, &calldata).await?, &pool.pool_id)?;
+        }
+        let slot0 = [
+            state.sqrt_price_x96.to_be_bytes()?, signed_word(i64::from(state.tick)),
+            uint_word(u64::from(oracle.observation_index)),
+            uint_word(u64::from(oracle.observation_cardinality)),
+            uint_word(u64::from(oracle.observation_cardinality_next)),
+            uint_word(u64::from(state.fee_protocol)), uint_word(1),
+        ].concat();
+        let protocol_fees = [fees.protocol_fees0.to_be_bytes()?, fees.protocol_fees1.to_be_bytes()?].concat();
+        let latest = &oracle.latest_observation;
+        let observation = [
+            uint_word(u64::from(latest.block_timestamp)),
+            signed_word(xone_domain::v3_oracle::tick_cumulative(&latest.tick_cumulative)?),
+            latest.seconds_per_liquidity_cumulative_x128.to_be_bytes()?, uint_word(1),
+        ].concat();
+        for (calldata, expected) in [
+            (selector("slot0()"), slot0),
+            (selector("liquidity()"), state.liquidity.to_be_bytes()?.to_vec()),
+            (selector("fee()"), uint_word(pool.fee_numerator).to_vec()),
+            (selector("protocolFees()"), protocol_fees),
+            (selector("feeGrowthGlobal0X128()"), fees.fee_growth_global0_x128.to_be_bytes()?.to_vec()),
+            (selector("feeGrowthGlobal1X128()"), fees.fee_growth_global1_x128.to_be_bytes()?.to_vec()),
+            (
+                format!("{}{}", selector("observations(uint256)"), hex::encode(uint_word(u64::from(oracle.observation_index)))),
+                observation,
+            ),
+        ] {
+            if data(&self.contract(&pool.pool_id, &calldata).await?, Some(expected.len()))? != expected {
+                return Err(err("QUOTE_STATE_CHANGED"));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn prepare(
@@ -803,6 +889,16 @@ pub async fn prepare(
         Bound::ExactIn(b) => xone_execution_plan::validate_bound_execution(b, pools, &allowed)?,
         Bound::ExactOut(b) => {
             xone_execution_plan::validate_bound_exact_out_execution(b, pools, &allowed)?
+        }
+        Bound::PancakeV3(b) => {
+            if config.genesis_hash != pancake_v3::GENESIS
+                || !pools.iter().any(|pool| pool == b.pool())
+                || b.token_code_sha256().iter().any(|(token, code)| {
+                    config.token_code_sha256.get(token) != Some(code)
+                })
+            {
+                return Err(err("EVM_RPC_CONFIG"));
+            }
         }
     }
     let remaining = context
@@ -889,13 +985,28 @@ async fn resolve(
         &rpc.contract(&executor.target, "0xc45a0155").await?,
         &executor.factory,
     )?;
+    if matches!(bound, Bound::PancakeV3(_)) {
+        for (signature, expected) in [("deployer()", pancake_v3::DEPLOYER), ("WETH9()", pancake_v3::WBNB)] {
+            address_result(&rpc.contract(&executor.target, &selector(signature)).await?, expected)?;
+        }
+        if context.sell_token == pancake_v3::WBNB
+            && quantity(&rpc.call("eth_getBalance", json!([executor.target, rpc.anchor])).await?)?
+                != Amount::zero()
+        {
+            return Err(err("EVM_PANCAKE_V3_ROUTER_NATIVE_BALANCE"));
+        }
+    }
     let mut tokens = BTreeSet::new();
     for id in touched {
         let pool = pools
             .iter()
             .find(|pool| &pool.pool_id == id)
             .ok_or_else(|| err("MISSING_POOL"))?;
-        rpc.pool(pool).await?;
+        if matches!(bound, Bound::PancakeV3(_)) {
+            rpc.pancake_v3_pool(pool).await?;
+        } else {
+            rpc.pool(pool).await?;
+        }
         tokens.insert(pool.token0.clone());
         tokens.insert(pool.token1.clone());
     }
@@ -978,6 +1089,23 @@ async fn resolve(
             &fees,
             clock_ms(),
         )?),
+        Bound::PancakeV3(b) => {
+            let prepared = evm::prepare_bound(
+                b.context(), b.snapshot(), b.plan_hash(), b.binding_hash(), b.transaction(),
+                b.required_input(), &observed, &fees, clock_ms(),
+            )?;
+            if prepared.ready {
+                let tx = b.transaction();
+                let result = rpc.call("eth_call", json!([{
+                    "from": tx.from, "to": tx.to, "data": tx.data,
+                    "value": "0x0", "gas": format!("0x{:x}", request.gas_limit),
+                }, rpc.anchor])).await?;
+                if Amount::from_be_bytes(&data(&result, Some(32))?)? != *b.quoted_result() {
+                    return Err(err("EVM_PANCAKE_V3_SETTLEMENT_MISMATCH"));
+                }
+            }
+            serde_json::to_value(prepared)
+        }
     }
     .map_err(|_| err("HASH_ENCODING"))?;
     // Recheck canonical bank and live nonce after all reads, even for blocked funding.
@@ -1005,6 +1133,9 @@ async fn resolve(
         "rpc_observation":{"schemaVersion":1,"authority":"HASH_PINNED_RPC_OBSERVATION","snapshotHash":hash(snapshot)?,
         "captureHash":capture_hash,"observedAtMs":clock_ms().to_string(),"calls":rpc.observations.len(),"consensusVerified":false,
         "independentExecutionVerified":false,"currentNonceRechecked":true,"chainFeesComplete":false}});
+    if matches!(bound, Bound::PancakeV3(_)) {
+        result["rpc_observation"]["sameCalldataReturnChecked"] = result["component"]["ready"].clone();
+    }
     // Preserve the component hash as a nested commitment; this outer hash binds
     // the RPC evidence as well. No URL, credentials or provider error text is exposed.
     result["rpc_preparation_hash"] = hash(&result)?.into();

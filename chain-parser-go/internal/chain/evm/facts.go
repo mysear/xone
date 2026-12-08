@@ -605,10 +605,12 @@ func decodeSwapAmounts(raw []byte, topic string) ([4]domain.Amount, error) {
 		}
 		return amounts, nil
 	}
+	var pancakeProtocolFees []byte
 	if topic == pancakeV3SwapTopic {
 		if len(raw) != 224 || !bytes.Equal(raw[160:176], make([]byte, 16)) || !bytes.Equal(raw[192:208], make([]byte, 16)) {
 			return amounts, errors.New("SWAP_ABI_PANCAKE_V3_FEES")
 		}
+		pancakeProtocolFees = raw[160:]
 		raw = raw[:160]
 	}
 	// sqrtPriceX96 and liquidity are zero-extended uint160 and uint128.
@@ -624,7 +626,14 @@ func decodeSwapAmounts(raw []byte, topic string) ([4]domain.Amount, error) {
 	for token := 0; token < 2; token++ {
 		word := raw[token*32 : (token+1)*32]
 		amount := new(big.Int).SetBytes(word)
-		if word[0]&0x80 != 0 {
+		output := word[0]&0x80 != 0
+		if pancakeProtocolFees != nil {
+			fee := new(big.Int).SetBytes(pancakeProtocolFees[token*32 : (token+1)*32])
+			if (output && fee.Sign() != 0) || fee.Cmp(amount) > 0 {
+				return amounts, errors.New("SWAP_ABI_PANCAKE_V3_FEES")
+			}
+		}
+		if output {
 			modulus := new(big.Int).Lsh(big.NewInt(1), 256)
 			amounts[token+2] = domain.Amount(modulus.Sub(modulus, amount).String())
 		} else {

@@ -8055,6 +8055,10 @@ Rust 定向回归 181 项通过、3 项独立环境用例跳过。Python 普通�
 
 ## 区块解析与最佳兑换量开发（2026-12-08，P0-1/P0-2）
 
+- Go EVM 原生回执路径按事件顺序复算 V3 最新 Oracle 观察和可核对的 tick 累计量。对已绑定原生回执范围的 Pancake V3 池逐块对账 Swap、Flash、CollectProtocol 和 SetFeeProtocol，检查协议费累加器和费率。暂存、原始回执封存和恢复保留内部见证，公开事实格式沿用现有版本。 [Oracle 连续性](chain-parser-go/internal/chain/evm/v3_parent_transition.go) · [协议费对账](chain-parser-go/internal/chain/evm/v3_storage_receipts.go)
+
+- `/prepare-evm` 接入 BSC 官方 Pancake V3 Router 的单池 ExactIn、ExactOut。准备过程绑定官方运行时代码、工厂、已准入代币和同块状态，对实际 calldata 在同一块复跑并核对金额。当前证据类型为 RPC 准备，独立执行验收仍待统一运行。 [执行绑定](dex-router/crates/execution-plan/src/pancake_v3.rs) · [准备入口](dex-router/crates/quote-api/src/evm_preparation.rs)
+
 - BSC 官方无 LM Pancake V3 可启用 `pancake_v3_swap_state`，用既有原生证明核对全局手续费、协议费、最新观察行、已覆盖 tick 和零 LM 指针。ExactIn、ExactOut 按方向费率逐步计算协议费和 LP 手续费增长，沿用原版 Oracle 的同块写入与穿越 tick 规则。旧快照与 LM 专用协议维持原准入。报价策略升至 `/185`。 [固定槽位](chain-parser-go/internal/chain/evm/v3_native_state.go) · [手续费复算](dex-router/crates/protocol-math/src/v3.rs)
 
 - 普通 Uniswap V3 与 Pancake V3 的原生连续回执校验加入 Oracle 约束。静默窗口检查观察索引、当前容量、最新观察值和未触及 tick，允许原合约合法提高目标容量。Pancake V3 主网验收入口接入同块独立 getter 核对和后继块协议费日志对账，按原始 Swap、Flash、CollectProtocol、SetFeeProtocol 复算。功能和集成回归留待统一执行。 [连续性](chain-parser-go/internal/chain/evm/v3_parent_transition.go) · [主网验收](integration/tools/acceptance/r02_public_factory_process.py)

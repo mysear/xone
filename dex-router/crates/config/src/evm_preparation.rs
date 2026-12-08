@@ -73,6 +73,33 @@ pub struct EvmPreparationConfig {
     pub max_calls: usize,
     pub max_response_bytes: usize,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PancakeV3PreparationConfig {
+    pub token_code_sha256: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+    pub max_calls: usize,
+    pub max_response_bytes: usize,
+}
+
+impl PancakeV3PreparationConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(2..=128).contains(&self.token_code_sha256.len())
+            || self.token_code_sha256.iter().any(|(token, code)| {
+                xone_domain::protocols::validate_address(token).is_err()
+                    || token == xone_domain::singleton::ZERO_ADDRESS
+                    || !valid_digest(code)
+            })
+            || !(100..=15000).contains(&self.timeout_ms)
+            || !(48..=256).contains(&self.max_calls)
+            || !(262144..=16777216).contains(&self.max_response_bytes)
+        {
+            return Err(err("EVM_PANCAKE_V3_PREPARATION_CONFIG"));
+        }
+        Ok(())
+    }
+}
 impl EvmPreparationConfig {
     pub fn validate(&self) -> Result<()> {
         let address = |s: &str| {

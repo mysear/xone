@@ -411,6 +411,15 @@ pub fn encode_bytes_array(values: &[impl AsRef<[u8]>]) -> Vec<u8> {
 }
 
 fn matches_pool_address(pool: &Pool, factory: &str, fee: u32) -> Result<bool> {
+    matches_pool_address_from(pool, factory, fee, INIT_CODE_HASH)
+}
+
+pub(crate) fn matches_pool_address_from(
+    pool: &Pool,
+    deployer: &str,
+    fee: u32,
+    init_code_hash: &str,
+) -> Result<bool> {
     let token0 = address(&pool.token0)?;
     let token1 = address(&pool.token1)?;
     if token0 >= token1 {
@@ -424,9 +433,9 @@ fn matches_pool_address(pool: &Pool, factory: &str, fee: u32) -> Result<bool> {
     seed.finalize(&mut salt);
     let mut create = Keccak::v256();
     create.update(&[0xff]);
-    create.update(&address(factory)?);
+    create.update(&address(deployer)?);
     create.update(&salt);
-    create.update(&hex::decode(INIT_CODE_HASH).map_err(|_| err("EXECUTION_ADAPTER_UNSUPPORTED"))?);
+    create.update(&hex::decode(init_code_hash).map_err(|_| err("EXECUTION_ADAPTER_UNSUPPORTED"))?);
     let mut digest = [0; 32];
     create.finalize(&mut digest);
     Ok(digest[12..] == address(&pool.pool_id)?)

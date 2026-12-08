@@ -3047,6 +3047,10 @@ async fn quote_options(
                     && evm_backend.is_some_and(|backend| {
                         backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                     });
+                let evm_preparation = evm_preparation || (available
+                    && api.config.config.api.pancake_v3_preparation.as_ref().is_some_and(|cfg| {
+                        xone_execution_plan::pancake_v3::supports_pool(pool, &cfg.token_code_sha256)
+                    }));
                 let concentrated_local = available && evm_backend.is_some_and(|backend| {
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                         && (backend.covers_v3_pool(pool) || backend.covers_mixed_pool(pool))

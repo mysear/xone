@@ -225,6 +225,29 @@ type FactBlock struct {
 	Block     BlockRef        `json:"block"`
 	Swaps     []SwapFact      `json:"swaps"`
 	Liquidity []LiquidityFact `json:"liquidity,omitempty"`
+	// NativeV3 is owner-side evidence derived from the same qualified raw
+	// receipts. It is retained by staging, but not in the public fact codec.
+	NativeV3 *NativeV3ReceiptWitness `json:"-"`
+}
+
+type NativeV3ReceiptScope struct {
+	Oracle      bool `json:"oracle,omitempty"`
+	PancakeFees bool `json:"pancake_fees,omitempty"`
+}
+
+type NativeV3ReceiptEvent struct {
+	PoolID     string `json:"pool_id"`
+	LogIndex   uint64 `json:"log_index"`
+	Kind       string `json:"kind"`
+	Amount0    Amount `json:"amount0,omitempty"`
+	Amount1    Amount `json:"amount1,omitempty"`
+	OldSetting uint32 `json:"old_setting,omitempty"`
+	NewSetting uint32 `json:"new_setting,omitempty"`
+}
+
+type NativeV3ReceiptWitness struct {
+	Pools  map[string]NativeV3ReceiptScope `json:"pools"`
+	Events []NativeV3ReceiptEvent          `json:"events"`
 }
 
 type LiquidityFact struct {

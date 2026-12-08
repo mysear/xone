@@ -30,9 +30,10 @@ type rawReplayOutput struct {
 	CompleteReceipts bool `json:"complete_receipts,omitempty"`
 	Snapshot         domain.Snapshot
 	Swaps            []domain.SwapFact
-	Pins             []RawPin               `json:",omitempty"`
-	Groups           []rawPinGroup          `json:",omitempty"`
-	Liquidity        []domain.LiquidityFact `json:"liquidity,omitempty"`
+	Pins             []RawPin                       `json:",omitempty"`
+	Groups           []rawPinGroup                  `json:",omitempty"`
+	Liquidity        []domain.LiquidityFact         `json:"liquidity,omitempty"`
+	NativeV3         *domain.NativeV3ReceiptWitness `json:"native_v3,omitempty"`
 }
 
 func replayVersions(pools []domain.Pool) string {
@@ -297,7 +298,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 		if provenance != nil && s.Namespace == ingest.NamespaceOnline {
 			groups = append(groups, acquisitionGroup(*provenance))
 		}
-		output, e := json.Marshal(rawReplayOutput{Snapshot: next, Swaps: facts.Swaps, Liquidity: facts.Liquidity, Groups: groups,
+		output, e := json.Marshal(rawReplayOutput{Snapshot: next, Swaps: facts.Swaps, Liquidity: facts.Liquidity, NativeV3: facts.NativeV3, Groups: groups,
 			CompleteReceipts: s.Namespace == ingest.NamespaceOnline && chain.BlockIntegrity == evm.ChainNativeCommitmentsV2})
 		if e != nil || int64(len(output)) > max {
 			return nil, ingest.ErrBudget
@@ -344,7 +345,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 		if e := gate(); e != nil {
 			return ingest.CommitReceipt{}, e
 		}
-		facts := domain.FactBlock{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps, Liquidity: result.Liquidity}
+		facts := domain.FactBlock{Block: result.Snapshot.Reference.Block, Swaps: result.Swaps, Liquidity: result.Liquidity, NativeV3: result.NativeV3}
 		projectFacts := evm.SwapJournalFacts
 		if i.Spec.Namespace == ingest.NamespaceOnline {
 			if result.CompleteReceipts {

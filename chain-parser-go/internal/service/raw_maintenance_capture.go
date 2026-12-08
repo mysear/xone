@@ -94,7 +94,7 @@ func (r maintenanceReader) ReadCompleteFacts(ctx context.Context, tag string) (d
 	if e != nil {
 		return block, pools, facts, e
 	}
-	raw, e := json.Marshal(ingest.StagedPoolState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity})
+	raw, e := json.Marshal(ingest.StagedPoolState{Block: block, Pools: pools, Swaps: facts.Swaps, Liquidity: facts.Liquidity, NativeV3: facts.NativeV3})
 	if e != nil || int64(len(raw)) > r.m.cfg.MaxRawBytes {
 		return block, nil, domain.FactBlock{}, ingest.ErrBudget
 	}

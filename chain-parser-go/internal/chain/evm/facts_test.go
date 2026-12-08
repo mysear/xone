@@ -1,12 +1,17 @@
 package evm
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
+	"os"
 	"strings"
 	"testing"
+
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 )
@@ -91,6 +96,92 @@ func TestPancakeV3FactABIAndMixedScope(t *testing.T) {
 		if _, err := decodeSwapAmounts(invalid, pancakeV3SwapTopic); err == nil {
 			t.Fatalf("accepted noncanonical word at byte %d", index)
 		}
+	}
+}
+
+func TestPancakeV3ProtocolFeesFollowInputOnMinedBSCReceipts(t *testing.T) {
+	file, err := os.Open("../../../test/fixtures/native-catalog-replay/bsc-pancake-v3-136939292.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	compressed, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compressed.Close()
+	var fixture struct {
+		Block    RawBlock  `json:"block"`
+		Receipts []Receipt `json:"receipts"`
+	}
+	if err := json.NewDecoder(io.LimitReader(compressed, 8<<20)).Decode(&fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.Block.Hash != "0xfcdaaccf0237495a5957bb415be2728229f5272b33f4bf8b071ae50a06ba34e5" || len(fixture.Receipts) != 128 {
+		t.Fatal("unexpected BSC receipt fixture")
+	}
+	if err := VerifyReceiptRoot(t.Context(), fixture.Block, fixture.Receipts); err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range []struct {
+		pool, logIndex string
+		inputToken     int
+		amounts        [4]domain.Amount
+		fee            string
+	}{
+		{"0x4f31fa980a675570939b737ebdde0471a4be40eb", "0x12", 0,
+			[4]domain.Amount{"692545782304186436232", "0", "0", "691404829627035266116"}, "117732782991711694"},
+		{"0x172fcd41e0913e95784454622d1c3724f546f849", "0x81", 1,
+			[4]domain.Amount{"0", "78930482627504", "44790768909628889", "0"}, "2604705926"},
+	} {
+		t.Run(sample.logIndex, func(t *testing.T) {
+			var raw []byte
+			for _, receipt := range fixture.Receipts {
+				for _, log := range receipt.Logs {
+					if log.Address != sample.pool || log.Index != sample.logIndex || len(log.Topics) == 0 || log.Topics[0] != pancakeV3SwapTopic {
+						continue
+					}
+					decoded, err := hex.DecodeString(strings.TrimPrefix(log.Data, "0x"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					raw = decoded
+				}
+			}
+			amounts, err := decodeSwapAmounts(raw, pancakeV3SwapTopic)
+			if err != nil || amounts != sample.amounts {
+				t.Fatalf("mined swap: got %v, want %v, error %v", amounts, sample.amounts, err)
+			}
+			inputFeeOffset := 160 + sample.inputToken*32
+			outputFeeOffset := 160 + (1-sample.inputToken)*32
+			if fee := new(big.Int).SetBytes(raw[inputFeeOffset : inputFeeOffset+32]); fee.String() != sample.fee {
+				t.Fatalf("mined fee: got %s, want %s", fee, sample.fee)
+			}
+			input := sample.amounts[sample.inputToken].Big()
+			mutated := append([]byte(nil), raw...)
+			input.FillBytes(mutated[inputFeeOffset : inputFeeOffset+32])
+			if _, err := decodeSwapAmounts(mutated, pancakeV3SwapTopic); err != nil {
+				t.Fatalf("fee equal to input: %v", err)
+			}
+			new(big.Int).Add(input, big.NewInt(1)).FillBytes(mutated[inputFeeOffset : inputFeeOffset+32])
+			if _, err := decodeSwapAmounts(mutated, pancakeV3SwapTopic); err == nil || err.Error() != "SWAP_ABI_PANCAKE_V3_FEES" {
+				t.Fatalf("fee larger than input: %v", err)
+			}
+			copy(mutated, raw)
+			mutated[outputFeeOffset+31] = 1
+			if _, err := decodeSwapAmounts(mutated, pancakeV3SwapTopic); err == nil || err.Error() != "SWAP_ABI_PANCAKE_V3_FEES" {
+				t.Fatalf("fee on output token: %v", err)
+			}
+			clear(mutated[:64])
+			clear(mutated[160:])
+			if zero, err := decodeSwapAmounts(mutated, pancakeV3SwapTopic); err != nil || zero != ([4]domain.Amount{"0", "0", "0", "0"}) {
+				t.Fatalf("zero swap: %v, %v", zero, err)
+			}
+			mutated[inputFeeOffset+31] = 1
+			if _, err := decodeSwapAmounts(mutated, pancakeV3SwapTopic); err == nil || err.Error() != "SWAP_ABI_PANCAKE_V3_FEES" {
+				t.Fatalf("fee on zero input: %v", err)
+			}
+		})
 	}
 }
 

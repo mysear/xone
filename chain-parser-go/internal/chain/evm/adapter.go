@@ -444,6 +444,11 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 			if e = a.verifySingletonSnapshots(ctx, window, [][]Receipt{completedReceipts}, pools, completeBlock); e != nil {
 				return ref, nil, domain.FactBlock{}, e
 			}
+			if completeBlock {
+				if e = attachNativeV3ReceiptWitness(ctx, window, [][]Receipt{completedReceipts}, pools); e != nil {
+					return ref, nil, domain.FactBlock{}, e
+				}
+			}
 			facts = window[0]
 		}
 		liquidity := facts.Liquidity

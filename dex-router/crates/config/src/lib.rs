@@ -1,7 +1,9 @@
 mod checkpoint_store;
 pub use checkpoint_store::{CheckpointBudget, CheckpointRetention, CheckpointStore};
 mod evm_preparation;
-pub use evm_preparation::{EvmPreparationConfig, InfinityExecutionConfig, V4ExecutionConfig};
+pub use evm_preparation::{
+    EvmPreparationConfig, InfinityExecutionConfig, PancakeV3PreparationConfig, V4ExecutionConfig,
+};
 mod lfj;
 mod meteora;
 mod pancake_bsc_lm;
@@ -82,6 +84,8 @@ pub struct Api {
     pub listen: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pancake_v3_preparation: Option<PancakeV3PreparationConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub v4_execution: BTreeMap<String, evm_preparation::V4ExecutionConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1007,6 +1011,19 @@ impl Config {
                 || digest.bytes().all(|b| b == b'0')
             {
                 return Err(err("EVM_PREPARATION_CONFIG"));
+            }
+        }
+        if let Some(preparation) = &self.api.pancake_v3_preparation {
+            preparation.validate()?;
+            if expected != "dex-router"
+                || !self.chains.iter().any(|chain| {
+                    chain.key == "evm:56"
+                        && chain.rpc_urls.len() == 1
+                        && chain.genesis_hash
+                            == "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b"
+                })
+            {
+                return Err(err("EVM_PANCAKE_V3_PREPARATION_CONFIG"));
             }
         }
         for (chain, execution) in &self.api.v4_execution {

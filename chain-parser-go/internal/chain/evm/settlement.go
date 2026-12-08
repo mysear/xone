@@ -114,6 +114,9 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 	if err = a.verifySingletonSnapshots(ctx, blocks, receiptGroups, pools, true); err != nil {
 		return empty, nil, nil, err
 	}
+	if err = attachNativeV3ReceiptWitness(ctx, blocks, receiptGroups, pools); err != nil {
+		return empty, nil, nil, err
+	}
 	facts := SettlementFactBatch(version, blocks, []domain.BlockRef{}, pools)
 	if err = facts.Validate("BLOCK_COMMIT", tip); err != nil {
 		return empty, nil, nil, err
