@@ -413,6 +413,7 @@ struct PublicHistoryRpc {
     mode: std::sync::atomic::AtomicUsize,
     head: std::sync::atomic::AtomicU64,
     first_available_block: AtomicU64,
+    large_archive_block: std::sync::atomic::AtomicBool,
     calls: std::sync::Mutex<Vec<Value>>,
     pending: tokio::sync::watch::Sender<bool>,
     block_wave: tokio::sync::Barrier,
@@ -492,10 +493,15 @@ async fn public_history_rpc(
         && reads_bound_head
         && s.bound_head_reads.fetch_add(1, Ordering::SeqCst) > 0
         && matches!(mode, 22 | 62);
-    if mode == 18 {
+    if matches!(mode, 18 | 81) {
+        let status = if mode == 18 {
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        } else {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        };
         return (
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":429}})),
+            status,
+            axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":status.as_u16()}})),
         );
     }
     if method == "getBlocks" && mode == 4 {
@@ -851,7 +857,7 @@ async fn public_history_rpc(
                 } else {
                     json!([])
                 };
-                if mode == 24 && slot == 98 && details == "full" {
+                if s.large_archive_block.load(Ordering::SeqCst) && slot == 98 && details == "full" {
                     transactions[0]["meta"]["logMessages"] = json!(["x".repeat((4 << 20) + 1024)]);
                 }
                 if mode == 75 && slot == 99 && details == "full" {
@@ -895,10 +901,11 @@ async fn public_history_rpc(
                 } else {
                     blockhash(slot)
                 };
-                let block_time = if matches!(mode, 59 | 76..=80) {
-                    1_700_000_000
+                // Opening, body and closing reads describe the same fixed Bank.
+                let block_time = if mode == 6 {
+                    xone_observability::now_ms() / 1000 + 60
                 } else {
-                    xone_observability::now_ms() / 1000 + if mode == 6 { 60 } else { 0 }
+                    1_700_000_000
                 };
                 let mut block = json!({"blockhash":hash, "previousBlockhash":previous,
                        "parentSlot":parent, "blockTime":block_time});
@@ -927,10 +934,15 @@ async fn public_history_rpc(
         && matches!(body["params"][0].as_u64(), Some(98 | 99))
         && body["params"][1]["transactionDetails"] == "full"
     {
-        let target = if mode == 51 { 7 << 20 } else { (6 << 20) - 800 };
+        let target = if mode == 51 { 7 << 20 } else { (6 << 20) - (4 << 10) };
         let overhead = serde_json::to_vec(&reply).unwrap().len();
         reply["result"]["transactions"][0]["meta"]["logMessages"][0] =
             json!("x".repeat(target - overhead));
+    }
+    if mode == 52 && method == "getBlocks" {
+        // The bodies fit the early Base64 estimate. The raw enumeration
+        // receipt makes the closed page exceed its serialization budget.
+        reply["test_padding"] = json!("x".repeat(16 << 10));
     }
     (axum::http::StatusCode::OK, axum::Json(reply))
 }
@@ -950,6 +962,7 @@ async fn history_rpc(
         mode: std::sync::atomic::AtomicUsize::new(mode),
         head: std::sync::atomic::AtomicU64::new(100),
         first_available_block: AtomicU64::new(0),
+        large_archive_block: std::sync::atomic::AtomicBool::new(mode == 24),
         calls: std::sync::Mutex::new(Vec::new()),
         pending,
         block_wave: tokio::sync::Barrier::new(if matches!(mode, 69 | 70) { 5 } else { 4 }),
@@ -1958,6 +1971,7 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     let (backup_url, backup, backup_server) =
         history_rpc(&h.cfg.config.chains[0].genesis_hash, "backup", 0).await;
     backup.head.store(102, Ordering::SeqCst);
+    backup.large_archive_block.store(true, Ordering::SeqCst);
     h.cfg.config.chains[0].rpc_urls.push(backup_url);
 
     let cold = Parser::new(h.cfg.clone()).unwrap();
@@ -2106,7 +2120,9 @@ async fn archived_history_reclaims_one_page_only_after_verified_manifest_and_res
     assert_eq!(still_empty["queue"]["records"], 0);
     assert_eq!(still_empty["queue"]["covered_ranges"], json!([]));
 
-    source.mode.store(18, Ordering::SeqCst);
+    // Use an unavailable source that leaves the subsequent restore's source
+    // order intact. Rate limiting sets a cooldown across restore requests.
+    source.mode.store(81, Ordering::SeqCst);
     backup.mode.store(59, Ordering::SeqCst);
     *store.restore_wave.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
     let result = restore(pins.clone())
@@ -2450,13 +2466,15 @@ async fn a_retention_hint_above_the_bound_head_cannot_split_the_queue() {
     wait(&parser, |s| s.phase == "LIVE").await;
     let (url, http) = api(&parser).await;
     let state = wait_history(&url, |s| {
-        s["queue"]["last_error"] == "HISTORY_RPC_UNAVAILABLE"
+        s["queue"]["last_error"] == "HISTORY_RPC_PRUNED"
     })
     .await;
     assert_eq!(state["queue"]["covered_ranges"], json!([]));
+    assert_eq!(state["queue"]["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(state["queue"]["jobs"][0]["next"], 1);
     assert_eq!(
         state["queue"]["missing_ranges"],
-        json!([{"from":1,"to":99,"reason":"HISTORY_RPC_UNAVAILABLE"}])
+        json!([{"from":1,"to":99,"reason":"HISTORY_RPC_PRUNED"}])
     );
     assert!(baseline(&url).await.status().is_success());
     parser.close().await;
@@ -2958,14 +2976,14 @@ async fn history_widens_when_another_observed_slot_fits_both_page_budgets() {
         let (mut h, source, server) = setup(mode).await;
         h.cfg.config.history.solana_archive_max_pages = Some(3);
         h.cfg.config.journal.request_timeout_ms = 5000;
-        h.cfg.config.startup.max_baseline_age_ms = 20_000;
+        h.cfg.config.startup.max_baseline_age_ms = 25_000;
         h.cfg.config.history.solana_rpc_read_timeout_ms = Some(15_000);
         h.cfg
             .config
             .yellowstone
             .get_mut("solana:localnet")
             .unwrap()
-            .idle_timeout_ms = 15_000;
+            .idle_timeout_ms = 25_000;
         let parser = Parser::new(h.cfg.clone()).unwrap();
         parser.start().await.unwrap();
         let c = h.connection().await;
@@ -2973,7 +2991,9 @@ async fn history_widens_when_another_observed_slot_fits_both_page_budgets() {
         h.send_block(&c, 100, true).await;
         wait(&parser, |s| s.phase == "LIVE").await;
         let (url, http) = api(&parser).await;
-        let state = wait_history_within(&url, Duration::from_secs(10), |s| {
+        // This spans several turns under the shared worker's 15% budget,
+        // including cooldown after each large page.
+        let state = wait_history_within(&url, Duration::from_secs(20), |s| {
             s["queue"]["records"] == 3
         })
         .await;
@@ -3595,8 +3615,10 @@ async fn history_retries_the_first_unread_slot_on_the_backup_after_committing_a_
         first["queue"]["jobs"][0]["deferred_rpc_source_fingerprint"],
         source_hash(&primary_url)
     );
+    // The timed-out portion of the primary read is charged to the shared
+    // worker. The next claim can only start after that turn's cooldown.
     tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(12),
         backup.pending.subscribe().wait_for(|listed| *listed),
     )
     .await
@@ -3701,7 +3723,8 @@ async fn history_preserves_contiguous_block_evidence_when_a_parallel_read_times_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_preserves_only_the_proven_prefix_on_parallel_read_errors() {
     for (mode, expected_end, error) in [
-        (32, Some(98), "HISTORY_HTTP_RATE_LIMIT"),
+        // The provider cooldown also blocks the follow-up prefix witness.
+        (32, None, "HISTORY_HTTP_RETRY_AFTER"),
         (34, Some(98), "HISTORY_HTTP_STATUS"),
         (35, Some(99), "HISTORY_HTTP_STATUS"),
         (33, None, "HISTORY_HTTP_STATUS"),
@@ -4121,49 +4144,43 @@ async fn history_chains_progress_and_pause_independently() {
             (slow_status.parallel_pages, fast_status.parallel_pages),
             (page_budget - page_budget / 2, 1)
         );
-        for (key, store) in &stores {
+        let publish_history_baseline = |key: &str| {
             let mut snapshot = owner_baseline::snapshot(xone_observability::now_ms());
-            snapshot.reference.block.chain_key = key.clone();
-            snapshot.pools[0].chain_key = key.clone();
+            snapshot.reference.block.chain_key = key.into();
+            snapshot.pools[0].chain_key = key.into();
             snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
             snapshot.history_gaps.push(xone_domain::Gap {
                 from: 1,
                 to: 99,
                 reason: "HEAD_FIRST_CURRENT_BANK_BASELINE".into(),
             });
-            store.lock().unwrap().publish_baseline(snapshot).unwrap();
-        }
+            stores[key].lock().unwrap().publish_baseline(snapshot).unwrap();
+        };
+        publish_history_baseline(slow);
         let (stop, receiver) = tokio::sync::watch::channel(false);
         runtime.start(receiver).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let (slow_wait, fast_wait) = tokio::join!(
-                async {
-                    slow_source
-                        .pending
-                        .subscribe()
-                        .wait_for(|reading| *reading)
-                        .await
-                        .map(|_| ())
-                },
-                async {
-                    fast_source
-                        .pending
-                        .subscribe()
-                        .wait_for(|reading| *reading)
-                        .await
-                        .map(|_| ())
-                },
-            );
-            slow_wait.unwrap();
-            fast_wait.unwrap();
-        })
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            slow_source.pending.subscribe().wait_for(|reading| *reading),
+        )
         .await
-        .expect("the fast chain must start its read while the slow chain is held");
-
+        .expect("the slow chain must acquire a permit and start reading")
+        .unwrap();
+        publish_history_baseline(fast);
         if pause {
+            // With one process-wide permit, pausing the in-flight read must
+            // return its permit before the other chain can start.
+            assert_eq!(runtime.status(fast).unwrap().available_process_pages, 0);
+            assert!(!*fast_source.pending.borrow());
             runtime.pause(slow, true).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fast_source.pending.subscribe().wait_for(|reading| *reading),
+        )
+        .await
+        .expect("the fast chain must start when a process-wide permit is available")
+        .unwrap();
         fast_source.release_first_page.add_permits(1);
         let fast_queue = tokio::time::timeout(Duration::from_secs(2), async {
             loop {

@@ -8,7 +8,9 @@ use xone_solana_ingest::rpc::{CPMM_PROGRAM, TOKEN_PROGRAM};
 
 #[path = "support/raydium_fixture.rs"]
 mod raydium_fixture;
-use raydium_fixture::{key, put_key, put_u64, Fixture, AUTH, CLOCK, LOADER, LOADER2, PROGRAMDATA};
+use raydium_fixture::{
+    key, put_key, put_u64, Fixture, AUTH, BANK_UNIX_TIMESTAMP, CLOCK, LOADER, LOADER2, PROGRAMDATA,
+};
 
 impl Fixture {
     fn decode(&self) -> Result<Pool> {
@@ -436,7 +438,7 @@ async fn server(
         requests: vec![],
         change_hash: false,
         truncate_batch: false,
-        block: json!({"blockhash":key(21),"previousBlockhash":key(22),"parentSlot":99,"blockTime":999}),
+        block: json!({"blockhash":key(21),"previousBlockhash":key(22),"parentSlot":99,"blockTime":BANK_UNIX_TIMESTAMP}),
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -464,14 +466,17 @@ async fn current_rpc_batches_all_proofs_and_rechecks_same_finalized_block() {
     handle.abort();
     snapshot.validate("test-parser", 1).unwrap();
     assert_eq!(snapshot.reference.block.number_or_slot, 100);
-    assert_eq!(snapshot.reference.block.timestamp_ms, 999000);
+    assert_eq!(
+        snapshot.reference.block.timestamp_ms,
+        BANK_UNIX_TIMESTAMP * 1000
+    );
     assert_eq!(
         snapshot.pools[0]
             .raydium_cpmm
             .as_ref()
             .unwrap()
             .bank_unix_timestamp,
-        1000
+        BANK_UNIX_TIMESTAMP
     );
     assert_eq!(
         snapshot.reference.adapter_set_hash,
@@ -521,6 +526,54 @@ async fn current_rpc_rejects_changed_anchor_and_invalid_parent_slot() {
         );
         handle.abort();
     }
+}
+
+#[tokio::test]
+async fn mismatched_bank_clock_is_not_recorded_as_a_successful_baseline() {
+    use xone_solana_ingest::{
+        rpc::replay_baseline,
+        source_wal::{Recorder, SourceWal, WalLimits},
+    };
+
+    let mut f = Fixture::new();
+    let (bad_url, bad_state, bad_task) = server(&f).await;
+    bad_state.lock().unwrap().block["blockTime"] = json!(BANK_UNIX_TIMESTAMP - 1);
+    f.chain.rpc_urls = vec![bad_url];
+    assert_eq!(
+        rpc().current_baseline(&f.chain).await.unwrap_err().0,
+        "RAYDIUM_SNAPSHOT_BANK"
+    );
+
+    let (good_url, _, good_task) = server(&f).await;
+    f.chain.rpc_urls.push(good_url);
+    let path =
+        std::env::temp_dir().join(format!("xone-raydium-bank-replay-{}", std::process::id()));
+    let limits = WalLimits {
+        max_response_bytes: 1_000_000,
+        max_records: 10,
+    };
+    let recorder = Recorder::new(SourceWal::open(&path, &f.chain.key, limits).unwrap());
+    let current = rpc()
+        .current_baseline_recorded(&f.chain, Some(&recorder))
+        .await
+        .unwrap();
+    assert_eq!(
+        current.reference.block.timestamp_ms,
+        BANK_UNIX_TIMESTAMP * 1000
+    );
+    assert!(
+        recorder.len().unwrap() > 4,
+        "failed provider reads must be retained"
+    );
+    drop(recorder);
+    bad_task.abort();
+    good_task.abort();
+    let (replayed, index, _) = replay_baseline(&path, &f.chain, limits, None)
+        .await
+        .unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(replayed, current);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test]

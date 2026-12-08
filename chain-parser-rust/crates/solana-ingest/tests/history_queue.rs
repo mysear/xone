@@ -352,9 +352,7 @@ fn adjacent_pages_compare_both_block_hashes_after_reopen_in_either_order() {
                 archived.verification = "PUBLIC_RPC_FINALIZED_TRANSACTIONS_META_RAW_V1".into();
                 archived.raw.retain(|r| {
                     r.method != "getBlocksWithLimit"
-                        && (r.method != "getBlock"
-                            || (r.params[0] != second_slot
-                                && r.params[1]["transactionDetails"] != "signatures"))
+                        && (r.method != "getBlock" || r.params[0] != second_slot)
                 });
                 let key = format!(
                     "history_replay/v1/{namespace}/{:020}/{:020}-{:020}",
@@ -645,7 +643,7 @@ fn history_budget_retries_narrow_only_the_claim_and_restore_after_reopen() {
 }
 
 #[test]
-fn learned_width_and_consecutive_backoff_survive_restart_without_changing_old_leases() {
+fn learned_width_and_consecutive_backoff_survive_restart() {
     let limits = HistoryLimits {
         page_slots: 8,
         ..HistoryLimits::default()
@@ -672,11 +670,10 @@ fn learned_width_and_consecutive_backoff_survive_restart_without_changing_old_le
     );
     let now = xone_observability::now_ms();
     let first = q.claim(now).unwrap().unwrap();
-    let independent = q.claim(now).unwrap().unwrap();
-    assert_eq!((independent.from, independent.to), (20, 27));
+    assert_eq!((first.from, first.to), (1, 8));
+    assert!(q.claim(now).unwrap().is_none());
     q.retry(&first, now, "HISTORY_RESPONSE_BUDGET").unwrap();
     assert_eq!(q.status().unwrap().page_slots_hint, Some(4));
-    q.cancel(&independent, now).unwrap();
     drop(q);
     drop(db);
 

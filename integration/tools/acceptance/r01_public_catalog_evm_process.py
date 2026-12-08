@@ -193,10 +193,10 @@ def captured_calls(capture):
 
 def free_port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-def read_http(url,token,body=None):
+def read_http(url,token,body=None,*,timeout=10):
     try:
         request=urllib.request.Request(url,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
-        with urllib.request.urlopen(request,timeout=10) as r:return {'status':r.status,'body':json.load(r)}
+        with urllib.request.urlopen(request,timeout=timeout) as r:return {'status':r.status,'body':json.load(r)}
     except urllib.error.HTTPError as e:
         try:value=json.loads(e.read())
         except ValueError:value={}

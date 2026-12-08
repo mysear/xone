@@ -122,6 +122,8 @@ def evm_window(report, capture, name, target):
             and report['replayed_rpc_evidence'] is True
             and report.get('case', name) == name, 'PARSER_WINDOW_EVM_REPLAY')
     require(report.get('probe_controls_sha256') == probe_archive_digests(capture), 'PARSER_WINDOW_EVM_PROBE_REPLAY')
+    require(report.get('probe_refresh_schedule') == (capture.get('probe_refresh_schedule') or 'startup-only'),
+            'PARSER_WINDOW_EVM_PROBE_SCHEDULE')
     require(report['absent']['status'] == 404 and report['absent']['body']['error'] == 'POOL_NOT_IN_ADMITTED_CATALOG'
             and report['admission']['catalog']['anchor']['Hash'] == case.creation_hash, 'PARSER_WINDOW_EVM_ADMISSION')
     scope = report['scope']
@@ -320,7 +322,7 @@ def fault_report_summary(report, digest):
             and final['writer_epoch'] == takeover['writer_epoch'] and final['online_generation'] == takeover['online_generation'],
             'PARSER_WINDOW_FAULT_FENCES')
     return dict(evidence_scope=PARSER_FAULT_SCOPE, report_sha256=digest, tool_sha256=report['tool_sha256'],
-                measured_at_unix_ms=report['measured_at_unix_ms'], local_controlled_sources=True,
+                measured_at_unix_ms=report['measured_at_unix_ms'], takeover_ms=report['takeover_ms'], local_controlled_sources=True,
                 independent_physical_failure_domains_verified=False, final_reference=final)
 
 

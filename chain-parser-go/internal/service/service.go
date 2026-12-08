@@ -58,6 +58,7 @@ type Service struct {
 	historyBoundScope map[string]domain.SnapshotRef
 	closed            atomic.Bool
 	providerRuntime   map[string]*ProviderRuntime
+	manualProbes      bool
 	catalogRuntime    map[string]*CatalogRuntime
 	providerCancel    context.CancelFunc
 	providerWG        sync.WaitGroup
@@ -115,16 +116,16 @@ func newChainRPC(chain config.Chain, timeout time.Duration, maxBytes int) (*rpc.
 func New(cfg *config.Snapshot) (*Service, error) { return NewWithSource(cfg, nil) }
 
 func NewWithSource(cfg *config.Snapshot, source SnapshotSource) (*Service, error) {
-	return newService(cfg, source, nil)
+	return newService(cfg, source, nil, false)
 }
 
 // NewWithBlockHashControls runs the normal RPC owner with a supplied control
-// source for the standalone acceptance harness.
-func NewWithBlockHashControls(cfg *config.Snapshot, controls rpc.BlockHashControlSource) (*Service, error) {
-	return newService(cfg, nil, controls)
+// source and optional manual probe scheduling for the acceptance harness.
+func NewWithBlockHashControls(cfg *config.Snapshot, controls rpc.BlockHashControlSource, manualProbes bool) (*Service, error) {
+	return newService(cfg, nil, controls, manualProbes)
 }
 
-func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockHashControlSource) (*Service, error) {
+func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockHashControlSource, manualProbes bool) (*Service, error) {
 	if e := cfg.Config.Validate("chain-parser-go"); e != nil {
 		return nil, e
 	}
@@ -147,6 +148,7 @@ func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockH
 	checkpointContext, checkpointStop := context.WithCancel(context.Background())
 	runContext, runCancel := context.WithCancel(context.Background())
 	s := &Service{runContext: runContext, runCancel: runCancel, actors: map[string]*chainActor{}, checkpointContext: checkpointContext, checkpointStop: checkpointStop, checkpointGate: make(chan struct{}, 1), constructedAt: time.Now(), scopeTimings: map[string]*scopeRestoreStats{}, recoveries: map[string]*bootstrap.EmbeddedScopeStore{}, cfg: cfg, source: source, stores: map[string]*reducer.Store{}, adapters: map[string]*evm.Adapter{}, log: observability.New(os.Stdout, "chain-parser-go", cfg.Config.Service.Role, cfg.Release, cfg.PublicHash, cfg.Config.Logging)}
+	s.manualProbes = manualProbes
 	s.rawSources = map[string]*rawRecorder{}
 	s.wake = make(chan struct{}, 1)
 	for _, chain := range cfg.Config.Chains {
@@ -900,6 +902,9 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 }
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.manualProbes {
+		mux.HandleFunc("POST /internal/chains/{chain}/acceptance-provider-refresh", s.acceptanceProviderRefresh)
+	}
 	mux.HandleFunc("POST /internal/chains/{chain}/ensure-pool-scope", s.ensurePoolScope)
 	mux.HandleFunc("GET /internal/chains/{chain}/source-status", s.runtimeSourceStatus)
 	mux.HandleFunc("GET /internal/chains/{chain}/quote-head", s.quoteHead)

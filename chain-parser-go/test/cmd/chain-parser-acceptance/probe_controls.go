@@ -22,6 +22,7 @@ import (
 
 const maxControlDraws = 8192
 const maxControlBytes = 8 << 20
+const headStepSchedule = "head-step-v1"
 
 type controlKey struct {
 	rpc.BlockHashControlRequest
@@ -35,9 +36,10 @@ type controlDraw struct {
 }
 
 type controlTranscript struct {
-	Version int           `json:"version"`
-	Phase   string        `json:"phase"`
-	Draws   []controlDraw `json:"draws"`
+	Version         int           `json:"version"`
+	Phase           string        `json:"phase"`
+	RefreshSchedule string        `json:"refresh_schedule,omitempty"`
+	Draws           []controlDraw `json:"draws"`
 }
 
 type controlSources struct {
@@ -79,11 +81,11 @@ type controlPlan struct {
 	cancel     context.CancelFunc
 }
 
-func loadControlPlan(chain config.Chain, sources map[string]string, phase, recordPath, replayPath string, cancel context.CancelFunc) (*controlPlan, error) {
+func loadControlPlan(chain config.Chain, sources map[string]string, phase, schedule, recordPath, replayPath string, cancel context.CancelFunc) (*controlPlan, error) {
 	plan := &controlPlan{
 		chain: chain, sources: sources, recordPath: recordPath, cancel: cancel,
 		draws: map[controlKey][][32]byte{}, cursor: map[controlKey]int{}, seen: map[[32]byte]bool{}, groups: map[controlGroup]bool{},
-		transcript: controlTranscript{Version: 1, Phase: phase, Draws: []controlDraw{}},
+		transcript: controlTranscript{Version: 1, Phase: phase, RefreshSchedule: schedule, Draws: []controlDraw{}},
 	}
 	if recordPath != "" {
 		if err := writeControlJSON(recordPath, plan.transcript); err != nil {
@@ -91,13 +93,15 @@ func loadControlPlan(chain config.Chain, sources map[string]string, phase, recor
 		}
 		return plan, nil
 	}
-	if err := readControlJSON(replayPath, maxControlBytes, &plan.transcript); err != nil {
+	var recorded controlTranscript
+	if err := readControlJSON(replayPath, maxControlBytes, &recorded); err != nil {
 		return nil, err
 	}
-	if plan.transcript.Version != 1 || plan.transcript.Phase != phase ||
-		len(plan.transcript.Draws) == 0 || len(plan.transcript.Draws) > maxControlDraws {
+	if recorded.Version != 1 || recorded.Phase != phase || recorded.RefreshSchedule != schedule ||
+		len(recorded.Draws) == 0 || len(recorded.Draws) > maxControlDraws {
 		return nil, errors.New("PROBE_CONTROL_TRANSCRIPT_SCOPE")
 	}
+	plan.transcript = recorded
 	for _, draw := range plan.transcript.Draws {
 		value, err := decodeControlHash(draw.ControlHash)
 		if err != nil || draw.ControlHash == draw.AnchorHash || !plan.validKey(draw.controlKey) ||
@@ -204,6 +208,13 @@ func (p *controlPlan) finish(ownerErr error) (controlAudit, error) {
 			for group, consumed := range p.groups {
 				if !consumed {
 					missing = append(missing, group.source+"/"+string(group.purpose))
+				}
+			}
+			if p.transcript.RefreshSchedule == headStepSchedule {
+				for key, draws := range p.draws {
+					if key.Purpose != rpc.CatalogMethodsControl && p.cursor[key] != len(draws) {
+						missing = append(missing, key.SourceID+"/"+string(key.Purpose)+"/"+key.AnchorHash)
+					}
 				}
 			}
 			if len(missing) > 0 {

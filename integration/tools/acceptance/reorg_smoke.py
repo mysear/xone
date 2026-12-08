@@ -208,10 +208,18 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
     await_condition(lambda: owner_closed('go'), 'Parser did not withdraw baseline and bootstrap during source failure')
     require_other_chain_ready()
     revoked_ref = dict(before, journal_seq=before['journal_seq'] + 1)
-    revoked_records = journal('go', before['journal_seq'])
-    require(len(revoked_records) == 1 and revoked_records[0]['kind'] == 'ONLINE_SCOPE_REVOKED'
-            and revoked_records[0]['reference'] == revoked_ref,
-            'source failure did not persist the exact scope revocation')
+
+    def durable_revocation():
+        records = journal('go', before['journal_seq'])
+        if not records:
+            return None
+        require(len(records) == 1 and records[0]['kind'] == 'ONLINE_SCOPE_REVOKED'
+                and records[0]['reference'] == revoked_ref,
+                f'wrong durable scope revocation after sequence {before["journal_seq"]}: '
+                f'{[(row["kind"], row["reference"]) for row in records]}')
+        return records
+
+    revoked_records = await_condition(durable_revocation, 'source failure did not persist the exact scope revocation')
     checks.append('durable-revocation-withdraws-the-affected-router-scopes-only')
 
     stop('go', kill=True)

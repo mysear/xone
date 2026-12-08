@@ -25,6 +25,7 @@ func run() error {
 	recordPath := flag.String("probe-controls-record", "", "create a transcript of random block hash controls")
 	replayPath := flag.String("probe-controls-replay", "", "consume the recorded exact block hash controls")
 	auditPath := flag.String("probe-controls-audit", "", "write the final probe-control audit on exit")
+	refreshSchedule := flag.String("probe-controls-refresh-schedule", "", "bind probe refreshes to acceptance head steps")
 	flag.Parse()
 	if flag.NArg() != 0 || *path == "" {
 		return errors.New("PROBE_CONTROL_ARGUMENTS")
@@ -38,13 +39,14 @@ func run() error {
 		return err
 	}
 	if *check {
-		if *sourcePath != "" || *recordPath != "" || *replayPath != "" || *auditPath != "" {
+		if *sourcePath != "" || *recordPath != "" || *replayPath != "" || *auditPath != "" || *refreshSchedule != "" {
 			return errors.New("PROBE_CONTROL_ARGUMENTS")
 		}
 		fmt.Println(`{"service":"chain-parser-go","valid":true,"scope":"loopback-acceptance"}`)
 		return nil
 	}
-	if *sourcePath == "" || *auditPath == "" || (*recordPath == "") == (*replayPath == "") {
+	if *sourcePath == "" || *auditPath == "" || (*recordPath == "") == (*replayPath == "") ||
+		(*refreshSchedule != "" && *refreshSchedule != headStepSchedule) || cfg.Token == "" {
 		return errors.New("PROBE_CONTROL_ARGUMENTS")
 	}
 	if err := requireNewOutput(*auditPath); err != nil {
@@ -65,12 +67,16 @@ func run() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	plan, err := loadControlPlan(chain, sources, phase, *recordPath, *replayPath, cancel)
+	plan, err := loadControlPlan(chain, sources, phase, *refreshSchedule, *recordPath, *replayPath, cancel)
 	if err != nil {
 		audit := controlAudit{Version: 1, Phase: phase, Status: "failed", Error: err.Error()}
 		return errors.Join(err, writeControlJSON(*auditPath, audit))
 	}
-	ownerErr := app.RunWithBlockHashControls(ctx, cfg, plan.next)
+	// A legacy replay only runs the recorded initial observation for each
+	// owner process. Exact per-block anchor checks still run and the initial
+	// capability evidence expires under its original age limit.
+	manualProbes := *refreshSchedule == headStepSchedule || *replayPath != ""
+	ownerErr := app.RunWithBlockHashControls(ctx, cfg, plan.next, manualProbes)
 	audit, err := plan.finish(ownerErr)
 	return errors.Join(err, writeControlJSON(*auditPath, audit))
 }

@@ -647,19 +647,42 @@ fn original_program_account_fixture_matches_full_independent_state() {
     );
 }
 #[tokio::test]
-async fn rpc_rejects_null_proof_or_array_and_mismatched_clock_bank() {
+async fn rpc_binds_missing_accounts_to_the_bitmap_and_rejects_wrong_clock_bank() {
     let mut f = Fixture::new();
     f.accounts.remove(CLOCK);
     let (r, _) = run_rpc(f, false).await;
     assert!(r.is_err());
-    let mut f = Fixture::new();
-    f.accounts.remove(&f.arrays[2]);
-    let (r, _) = run_rpc(f, false).await;
-    assert!(r.is_err());
+    for index in 0..3 {
+        let f = Fixture::new();
+        let id = f.arrays[index].clone();
+        assert_rpc_dependency_observation(f, &id).await;
+    }
     let mut f = Fixture::new();
     put64(&mut f.accounts.get_mut(CLOCK).unwrap().data, 0, 101);
     let (r, _) = run_rpc(f, false).await;
     assert_eq!(r.unwrap_err().0, "CLOCK_CONTEXT_MISMATCH");
+}
+
+async fn assert_rpc_dependency_observation(mut fixture: Fixture, id: &str) {
+    // These fixtures share the raw pool bitmap: array 0 (middle) is active;
+    // the requested arrays on each side have clear bits.
+    let array_index = fixture.arrays.iter().position(|address| address == id);
+    let expected_sparse = array_index.filter(|&index| index != 1).map(|index| {
+        let mut pool = fixture.decode().unwrap();
+        let array = &mut pool.raydium_clmm.as_mut().unwrap().tick_arrays[index];
+        assert!(array.ticks.is_empty());
+        array.recent_epoch = 0;
+        pool
+    });
+    fixture.accounts.remove(id).unwrap();
+    let (result, _) = run_rpc(fixture, false).await;
+    if let Some(pool) = expected_sparse {
+        assert_eq!(result.unwrap().pools, vec![pool]);
+    } else if array_index == Some(1) {
+        assert_eq!(result.unwrap_err().0, "RAYCLMM_BITMAP_PROOF");
+    } else {
+        assert!(result.is_err(), "missing RPC dependency {id}");
+    }
 }
 #[tokio::test]
 async fn rpc_clmm_shards_without_clock_reject_before_anchor() {

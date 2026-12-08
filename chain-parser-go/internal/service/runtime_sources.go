@@ -197,9 +197,43 @@ func (s *Service) startRuntimeSourcesAsync(ctx context.Context) {
 			defer s.providerWG.Done()
 			_ = p.Refresh(run)
 			close(done)
-			p.Run(run)
+			if !s.manualProbes {
+				p.Run(run)
+			}
 		}(p)
 	}
+}
+
+func (s *Service) acceptanceProviderRefresh(w http.ResponseWriter, r *http.Request) {
+	p := s.providerRuntime[r.PathValue("chain")]
+	if p == nil || !s.started.Load() {
+		http.Error(w, "ACCEPTANCE_PROVIDER_NOT_READY", http.StatusServiceUnavailable)
+		return
+	}
+	started := time.Now()
+	if err := p.Refresh(r.Context()); err != nil {
+		if errors.Is(err, ErrProviderBackoff) || errors.Is(err, ingest.ErrFactoryBusy) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if errors.Is(err, rpc.ErrRecordingFailed) || r.Context().Err() != nil {
+			http.Error(w, "ACCEPTANCE_PROVIDER_REFRESH_FAILED", http.StatusServiceUnavailable)
+			return
+		}
+		// Historical reads may be unavailable on a provider with fresh,
+		// usable current evidence. Return the actual published observation.
+	}
+	snapshot := p.Snapshot()
+	fresh := false
+	for _, provider := range snapshot.Providers {
+		fresh = fresh || (providerQualified(provider) && !provider.CheckedAt.Before(started))
+	}
+	if !fresh {
+		http.Error(w, "ACCEPTANCE_PROVIDER_REFRESH_UNQUALIFIED", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(snapshot)
 }
 
 func (s *Service) waitInitialProbe(ctx context.Context, key string) error {

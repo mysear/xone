@@ -354,6 +354,13 @@ impl Rpc {
             };
             match reader.current_baseline(ch).await {
                 Ok((snapshot, parent_slot)) => {
+                    // Record a completed read only if the decoded state belongs to
+                    // the same bank, and let another provider supply a valid read.
+                    if let Err(error) = snapshot.validate(&ch.owner_service, ch.assignment_version)
+                    {
+                        last = error;
+                        continue;
+                    }
                     if let Err(error) = admit(&snapshot, parent_slot) {
                         last = error;
                         continue;

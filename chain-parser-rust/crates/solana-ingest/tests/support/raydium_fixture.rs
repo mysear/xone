@@ -8,6 +8,7 @@ use xone_solana_ingest::rpc::{CPMM_PROGRAM, TOKEN_PROGRAM};
 pub(crate) const AUTH: &str = "GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL";
 pub(crate) const PROGRAMDATA: &str = "DMawCQzbgNTmbzaESc7o6pvL1KAeetY8zA7jNpzntHhU";
 pub(crate) const CLOCK: &str = "SysvarC1ock11111111111111111111111111111111";
+pub(crate) const BANK_UNIX_TIMESTAMP: u64 = 1000;
 const SYSVAR: &str = "Sysvar1111111111111111111111111111111111111";
 pub(crate) const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 pub(crate) const LOADER2: &str = "BPFLoader2111111111111111111111111111111111";
@@ -144,7 +145,13 @@ impl Fixture {
             account(LOADER2, token_code.to_vec(), true),
         );
         let mut clock = vec![0; 40];
-        for (off, n) in [(0, 100), (8, 900), (16, 7), (24, 8), (32, 1000)] {
+        for (off, n) in [
+            (0, 100),
+            (8, 900),
+            (16, 7),
+            (24, 8),
+            (32, BANK_UNIX_TIMESTAMP),
+        ] {
             put_u64(&mut clock, off, n);
         }
         accounts.insert(CLOCK.into(), account(SYSVAR, clock, false));

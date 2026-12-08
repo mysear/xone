@@ -204,6 +204,8 @@ Go Parser 的 `--parser-only` 可使用下表中的固定窗口采集和重放�
 
 `slipstream-swaps-follow` 还需 `--slipstream-state-proof`，`avalanche-lfj-follow` 还需 `--lfj-v21-state-proof`。使用验收二进制和新的输出目录收集采集与重放结果。验收二进制以正常 owner 流程运行，按来源和进程阶段归档随机能力探测的区块哈希。重放只连接本机代理，使用原请求取得原 JSON-RPC 响应，并核对启动和重启各自的探测摘要与审计结果。已有归档若没有探测记录，需重新采集后才能通过离线验收。
 
+新版采集在每次推进测试用的链头后等待一次实际能力探测完成，重放按相同顺序执行并消耗这些探测记录。较早的归档复验每次启动的首轮探测和逐块编号、哈希，报告标记为 `startup-only`。使用原能力证据有效期，过期或缺少原 RPC 响应时拒绝。生产 Parser 继续使用定时探测。
+
 ```sh
 (cd chain-parser-go && go build -o bin/chain-parser-acceptance ./test/cmd/chain-parser-acceptance)
 

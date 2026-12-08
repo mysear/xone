@@ -194,6 +194,10 @@ async fn adaptive_dynamic_normal_rpc_requests_and_decodes_supplemental_arrays() 
     let mut wanted = wanted;
     wanted.orca_whirlpool.as_mut().unwrap().tick_arrays[6].layout = "sparse".into();
     let (snapshot, _) = normal_rpc(bank.clone(), &case, false).await;
+    assert_eq!(snapshot.unwrap().pools, vec![wanted.clone()]);
+
+    bank["accounts"][address] = Value::Null;
+    let (snapshot, _) = normal_rpc(bank.clone(), &case, false).await;
     assert_eq!(snapshot.unwrap().pools, vec![wanted]);
 
     for invalid in [
@@ -201,10 +205,16 @@ async fn adaptive_dynamic_normal_rpc_requests_and_decodes_supplemental_arrays() 
                "data": ["AQ==", "base64"], "lamports": 1_000_000, "executable": false}),
         json!({"owner": "11111111111111111111111111111111",
                "data": ["", "base64"], "lamports": 1_000_000, "executable": true}),
-        Value::Null,
     ] {
         bank["accounts"][address] = invalid;
-        assert!(normal_rpc(bank.clone(), &case, false).await.0.is_err());
+        assert_eq!(
+            normal_rpc(bank.clone(), &case, false)
+                .await
+                .0
+                .unwrap_err()
+                .0,
+            "ORCA_SYSTEM_ACCOUNT_NOT_EMPTY"
+        );
     }
 }
 
@@ -357,6 +367,17 @@ async fn adaptive_dynamic_normal_rpc_exact_compact_layout_and_array_faults() {
         .unwrap();
     let bitmap = u128::from_le_bytes(original[44..60].try_into().unwrap());
     assert_eq!(original.len(), 148 + 112 * bitmap.count_ones() as usize);
+    let set_array_bytes = |bank: &mut Value, data: Vec<u8>| {
+        let account = &mut bank["accounts"][address];
+        account["space"] = json!(data.len());
+        account["data"][0] = json!(STANDARD.encode(data));
+    };
+    let mut bad_space = bank.clone();
+    bad_space["accounts"][address]["space"] = json!(original.len() + 1);
+    assert_eq!(
+        normal_rpc(bad_space, case, false).await.0.unwrap_err().0,
+        "ACCOUNT_DATA_LENGTH"
+    );
     for bad in 0..12 {
         let mut b = bank.clone();
         let mut data = original.clone();
@@ -376,12 +397,18 @@ async fn adaptive_dynamic_normal_rpc_exact_compact_layout_and_array_faults() {
             10 => b["accounts"][address]["owner"] = json!("11111111111111111111111111111111"),
             _ => b["accounts"][address]["executable"] = json!(true),
         }
-        b["accounts"][address]["data"][0] = json!(STANDARD.encode(data));
+        set_array_bytes(&mut b, data);
         assert!(normal_rpc(b, case, false).await.0.is_err(), "bad {bad}");
     }
     let mut missing = bank.clone();
     missing["accounts"][address] = Value::Null;
-    assert!(normal_rpc(missing, case, false).await.0.is_err());
+    let sparse = normal_rpc(missing, case, false).await.0.unwrap();
+    let mut expected: xone_domain::Pool = serde_json::from_value(case["pool"].clone()).unwrap();
+    let array = &mut expected.orca_whirlpool.as_mut().unwrap().tick_arrays[0];
+    array.layout = "sparse".into();
+    array.initialized_bitmap = xone_domain::Amount::zero();
+    array.ticks.clear();
+    assert_eq!(sparse.pools, vec![expected]);
     // Empty and fully initialized compact arrays exercise the exact 148/10004-byte bounds.
     for initialized in [false, true] {
         let mut data = original[..60].to_vec();
@@ -397,7 +424,7 @@ async fn adaptive_dynamic_normal_rpc_exact_compact_layout_and_array_faults() {
         }
         assert_eq!(data.len(), if initialized { 10004 } else { 148 });
         let mut b = bank.clone();
-        b["accounts"][address]["data"][0] = json!(STANDARD.encode(data));
+        set_array_bytes(&mut b, data);
         let result = normal_rpc(b, case, false).await.0.unwrap();
         let a = &result.pools[0].orca_whirlpool.as_ref().unwrap().tick_arrays[0];
         assert_eq!(a.layout, "dynamic");

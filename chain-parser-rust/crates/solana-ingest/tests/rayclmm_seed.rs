@@ -380,7 +380,7 @@ async fn seed_rpc_fetches_complete_finalized_15_to_19_account_batches() {
 }
 
 #[tokio::test]
-async fn seed_rpc_rejects_nonfinalized_missing_dependencies_clock_and_postblock_changes() {
+async fn seed_rpc_checks_dependency_observations_and_rejects_unproven_banks() {
     let mut f = seed_fixture(256);
     f.chain.confirmation_tag = "confirmed".into();
     let (result, calls) = run_rpc(f, false).await;
@@ -390,10 +390,7 @@ async fn seed_rpc_rejects_nonfinalized_missing_dependencies_clock_and_postblock_
     assert_eq!(result.unwrap_err().0, "ACCOUNT_BANK_ANCHOR_CHANGED");
     assert_eq!(calls.len(), 4);
     for id in required_accounts(&seed_fixture(256).pool).unwrap() {
-        let mut f = seed_fixture(256);
-        f.accounts.remove(&id);
-        let (result, _) = run_rpc(f, false).await;
-        assert!(result.is_err(), "missing atomic dependency {id}");
+        assert_rpc_dependency_observation(seed_fixture(256), &id).await;
     }
     let mut f = seed_fixture(256);
     put64(&mut f.accounts.get_mut(CLOCK).unwrap().data, 0, 101);

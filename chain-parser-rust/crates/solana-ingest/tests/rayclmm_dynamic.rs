@@ -422,13 +422,10 @@ fn dynamic_wsol_backing_is_preserved_for_zero_and_nonzero_seed() {
 }
 
 #[tokio::test]
-async fn dynamic_rpc_rejects_missing_dependencies_clock_and_preserves_fee_modes() {
+async fn dynamic_rpc_checks_dependency_observations_clock_and_fee_modes() {
     let ids = required_accounts(&dynamic_fixture(256).pool).unwrap();
     for id in ids {
-        let mut f = dynamic_fixture(256);
-        f.accounts.remove(&id);
-        let (result, _) = run_rpc(f, false).await;
-        assert!(result.is_err(), "missing RPC dependency {id}");
+        assert_rpc_dependency_observation(dynamic_fixture(256), &id).await;
     }
     let mut f = dynamic_fixture(256);
     put64(&mut f.accounts.get_mut(CLOCK).unwrap().data, 0, 101);

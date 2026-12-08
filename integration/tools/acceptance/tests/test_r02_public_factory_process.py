@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from r02_public_factory_process import (
     CASES, check_probe_audit, prefetch_receipts, probe_archive_digests, proxy, rpc_request_key, slipstream_reference,
-    verify_probe_archive,
+    refresh_provider_at_head, verify_probe_archive,
 )
 from public_evm_window import fact_decoder_base
 
@@ -89,6 +89,26 @@ class CapturedRPCProxyTests(unittest.TestCase):
             audit_file.write_text(json.dumps(dict(audit, consumed=0, remaining=3)))
             with self.assertRaisesRegex(ValueError, 'FACTORY_PROBE_OWNER_AUDIT'):
                 check_probe_audit(audit_file, 'restart', success, 3, True)
+
+    def test_explicit_refresh_waits_for_the_recorded_head(self):
+        head_hash = '0x' + 'a' * 64
+        anchor = dict(Chain='evm:10', Height=22, Hash=head_hash)
+        capabilities = dict.fromkeys(('Identity', 'Head', 'CurrentHashPinned', 'CurrentCodePinned',
+                                      'CurrentCallPinned'), {'Status': 'supported'})
+        owner = SimpleNamespace(poll=lambda: None)
+        block_key = rpc_request_key('eth_getBlockByNumber', ['0x16', False])
+        recorded = {'primary': {block_key: {'hash': head_hash}}}
+
+        def response(head):
+            return {'status': 200, 'body': dict(Chain='evm:10', Providers=[dict(capabilities, HTTPHead=head)])}
+
+        with (patch('r02_public_factory_process.read_http', side_effect=[{'status': 429}, response(anchor)]) as read,
+              patch('r02_public_factory_process.time.sleep')):
+            refresh_provider_at_head(owner, 'http://127.0.0.1', 'token', 'evm:10', 22, recorded)
+            self.assertEqual(read.call_count, 2)
+        with patch('r02_public_factory_process.read_http', return_value=response(dict(anchor, Height=21))):
+            with self.assertRaisesRegex(ValueError, 'FACTORY_PROBE_REFRESH_HEAD'):
+                refresh_provider_at_head(owner, 'http://127.0.0.1', 'token', 'evm:10', 22, recorded)
 
     def test_proxy_reports_jsonrpc_codes_once_and_leaves_response_intact(self):
         upstream_reply = [{'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': 'provider detail'}},

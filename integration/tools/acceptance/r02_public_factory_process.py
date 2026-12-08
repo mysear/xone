@@ -1954,6 +1954,7 @@ def run_v2_window(out, parser_binary, router_binary, window, *, sushi_v2_state_p
 
 FACTORY_RPC_ARCHIVE_MAX = 512 << 20
 FACTORY_PROBE_ARCHIVE_MAX = 8 << 20
+PROBE_HEAD_STEP_SCHEDULE = 'head-step-v1'
 SLIPSTREAM_PARSER_ARCHIVE = 'BASE_SLIPSTREAM_DYNAMIC_PARSER_ONLY_V1'
 LFJ_PARSER_ARCHIVE = 'AVALANCHE_LFJ_V21_DYNAMIC_PARSER_ONLY_V1'
 V3_FACTORY_PARSER_ARCHIVE = 'EVM_V3_FACTORY_PARSER_ONLY_V1'
@@ -2050,6 +2051,27 @@ def check_probe_audit(path, phase, process, recorded, replaying):
             and (0 < audit['consumed'] <= recorded and audit['consumed'] + audit['remaining'] == recorded
                  if replaying else audit['consumed'] == audit['remaining'] == 0), 'FACTORY_PROBE_OWNER_AUDIT')
     return {key: audit[key] for key in counts}
+
+
+def refresh_provider_at_head(owner, prefix, token, chain, height, recorded):
+    deadline = time.monotonic() + 40
+    while True:
+        result = read_http(prefix + '/acceptance-provider-refresh', token, {}, timeout=35)
+        if result['status'] == 200:
+            observation = result['body']
+            break
+        require(result['status'] == 429 and owner.poll() is None and time.monotonic() < deadline,
+                'FACTORY_PROBE_REFRESH_FAILED')
+        time.sleep(0.25)
+    require(observation['Chain'] == chain, 'FACTORY_PROBE_REFRESH_CHAIN')
+    supported = ('Identity', 'Head', 'CurrentHashPinned', 'CurrentCodePinned', 'CurrentCallPinned')
+    qualified_heads = [row['HTTPHead'] for row in observation['Providers']
+                       if all(row[key]['Status'] == 'supported' for key in supported)]
+    block_key = rpc_request_key('eth_getBlockByNumber', [hex(height), False])
+    hashes = {source[block_key]['hash'] for source in recorded.values() if block_key in source}
+    require(len(hashes) == 1 and qualified_heads
+            and all(head['Chain'] == chain and head['Height'] == height and head['Hash'] in hashes
+                    for head in qualified_heads), 'FACTORY_PROBE_REFRESH_HEAD')
 
 
 def factory_receipt_logs(recorded, block, topics_by_address):
@@ -2623,6 +2645,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     pool_ids = {case.static_pool['id'], case.new_pool}
     proof_records = {}
     proof_host_digest = rpc_host_digest(proof_rpc) if parser_only and proof_rpc and replay_directory is None else None
+    probe_refresh_schedule = PROBE_HEAD_STEP_SCHEDULE if parser_acceptance_binary else None
     probe_digests = {}
     archive_family, archive_scope = ('slipstream', SLIPSTREAM_PARSER_ARCHIVE) if slipstream else ('lfj', LFJ_PARSER_ARCHIVE)
     if factory_decoder:
@@ -2631,6 +2654,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                              op_stack_v2_state_proof=op_stack_v2_state_proof, sushi_v2_state_proof=sushi_v2_state_proof)
         require(len(case.sources) == len({urllib.parse.urlsplit(source).hostname for source in case.sources}) == 2
                 and len(case.prefetch_bulk_receipts) == 2, 'V3_FACTORY_DISTINCT_SOURCES')
+    legacy_receipts_mode = 'per-tx' if factory_decoder else case.receipts_mode
+    receipts_mode = case.receipts_mode if parser_acceptance_binary and all(case.prefetch_bulk_receipts) else legacy_receipts_mode
     if replay_directory is not None:
         manifest = replay_directory / 'capture.json'
         with manifest.open('rb') as stream:
@@ -2671,6 +2696,11 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
                 'FACTORY_RPC_ARCHIVE_SOURCES')
         probe_digests = probe_archive_digests(archived)
+        probe_refresh_schedule = archived.get('probe_refresh_schedule')
+        require(probe_refresh_schedule in (None, PROBE_HEAD_STEP_SCHEDULE), 'FACTORY_PROBE_REFRESH_SCHEDULE')
+        archived_receipts_mode = archived.get('receipts_mode', legacy_receipts_mode)
+        require(archived_receipts_mode in (legacy_receipts_mode, receipts_mode), 'FACTORY_RPC_ARCHIVE_RECEIPTS_MODE')
+        receipts_mode = archived_receipts_mode
         recorded = {source: factory_rpc_archive(replay_directory, archive_family, index, expected=hashes[index])
                     for index, source in enumerate(case.sources)}
         restart_owner = archived['restart_owner']
@@ -2703,12 +2733,13 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         )
         parser_cfg['chains'] = [dict(
             base, rpc_urls=readers, block_integrity='known-evm-native-commitments-v2',
-            receipts_mode='per-tx' if factory_decoder else case.receipts_mode,
+            receipts_mode=receipts_mode,
             native_proof=dict(max_bytes=64 << 20, max_headers=64, max_window_blocks=16,
                               max_transactions=4096, max_lookahead=32),
             provider_probe=dict(
                 historical_height=case.probe_height, historical_hash=case.probe_hash,
-                account='0x1111111111111111111111111111111111111111', timeout_ms=30000, interval_ms=20000,
+                account='0x1111111111111111111111111111111111111111', timeout_ms=30000,
+                interval_ms=250 if probe_refresh_schedule else 20000,
                 max_backoff_ms=30000, max_age_ms=120000, max_providers=2,
             ),
             dynamic_catalog=dict(
@@ -2781,11 +2812,22 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 mode = 'replay'
             child = start(stack, 'chain-parser-go', parser_cfg, out / 'parser', parser_acceptance_binary,
                           arguments=(f'--probe-controls-{mode}', str(transcript),
-                                     '--probe-controls-sources', str(sources_file), '--probe-controls-audit', str(audit_file)))
+                                     '--probe-controls-sources', str(sources_file), '--probe-controls-audit', str(audit_file),
+                                     '--probe-controls-refresh-schedule', probe_refresh_schedule or ''))
             probe_processes[phase] = child, transcript, audit_file
             return child
 
         owner = start_parser('startup')
+        active_owner = owner
+
+        def set_head(target):
+            nonlocal height
+            if height == target:
+                return
+            height = target
+            if probe_refresh_schedule:
+                refresh_provider_at_head(active_owner, prefix, token, case.chain, height, recorded)
+
         initial = wait(owner, source_status, token, lambda state:
                        state.get('discovery', {}).get('baseline_boundary_height') == case.creation_height - 1)
         require(initial['catalog']['pool_count'] == 0, 'FACTORY_POOL_ALREADY_ADMITTED')
@@ -2793,7 +2835,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         absent = read_http(scope_url, token, dict(pool_ids=[case.new_pool], expected_online_generation=1))
         require(absent['status'] == 404 and absent['body']['error'] == 'POOL_NOT_IN_ADMITTED_CATALOG',
                 'FACTORY_POOL_ACCEPTED_BEFORE_CREATION')
-        height = admission_tip
+        set_head(admission_tip)
         admitted = wait(owner, source_status, token, lambda state:
                         state.get('catalog', {}).get('ready')
                         and state['catalog']['pool_count'] == case.admitted_pool_count
@@ -2819,13 +2861,11 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 'FACTORY_SCOPE_MISSING_COMMITTED_POOL')
 
         if parser_only:
-            def set_head(target):
-                nonlocal height
-                height = target
-
             def restart_parser(previous):
+                nonlocal active_owner
                 stop(owner)
                 restarted = start_parser('restart')
+                active_owner = restarted
                 qualified = wait(restarted, source_status, token, lambda state:
                                  state.get('catalog', {}).get('ready')
                                  and state['catalog']['anchor']['Hash'] == case.quote_hash
@@ -2853,7 +2893,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     probe_audits[phase] = check_probe_audit(audit_file, phase, child, recorded_count,
                                                           replay_directory is not None)
                     probe_digests[phase] = digest
-                report.update(probe_controls_sha256=probe_digests, probe_control_audits=probe_audits)
+                report.update(probe_controls_sha256=probe_digests, probe_control_audits=probe_audits,
+                              probe_refresh_schedule=probe_refresh_schedule or 'startup-only')
             report.update(mode='parser-only', initial=initial, absent=absent, admission=admitted, scope=scope,
                           case=case_name, replayed_rpc_evidence=replay_directory is not None,
                           dedicated_proof_rpc=bool(proof_rpc), dedicated_proof_rpc_host_sha256=proof_host_digest,
@@ -2866,6 +2907,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     captures.append(proof_records.copy())
                 bundle = dict(scope=archive_scope, case=case_name, creation_hash=case.creation_hash,
                               target_hash=case.quote_hash, successor_hashes=case.quote_successors, restart_owner=restart_owner,
+                              receipts_mode=receipts_mode,
                               rpc_sha256=[factory_rpc_archive(out, archive_family, index, responses=rows)
                                           for index, rows in enumerate(captures)],
                               proof_rpc=dict(enabled=bool(proof_rpc), by_number=proof_rpc_block_number,
@@ -2874,6 +2916,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     bundle['parser_flags'] = factory_flags
                 if probe_digests:
                     bundle['probe_controls_sha256'] = probe_digests
+                    bundle['probe_refresh_schedule'] = probe_refresh_schedule
                 (out / 'capture.json').write_text(json.dumps(bundle, indent=2) + '\n')
             (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
             return

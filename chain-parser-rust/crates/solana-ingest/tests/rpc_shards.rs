@@ -113,7 +113,9 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
                 && (s.fault == "parallel-slot"
                     || (s.fault == "parallel-slot-once"
                         && n <= (s.accounts.len() - 1).div_ceil(9)));
-            let slot = if (n > 1 && s.fault == "slot") || parallel_drift {
+            let advanced =
+                s.fault == "parallel-slot-once" && q["params"][1]["minContextSlot"] == 101;
+            let slot = if (n > 1 && s.fault == "slot") || parallel_drift || advanced {
                 101
             } else if n > 1 && s.fault == "old-slot" {
                 99
@@ -122,7 +124,7 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
             };
             if n > 1 {
                 match s.fault {
-                    _ if parallel_drift => {
+                    _ if parallel_drift || advanced => {
                         let clock = values.last_mut().unwrap();
                         let mut bytes =
                             STANDARD.decode(clock["data"][0].as_str().unwrap()).unwrap();
@@ -164,17 +166,23 @@ async fn serve(State(s): State<Mock>, Json(q): Json<Value>) -> Json<Value> {
             json!({"context":{"slot":slot},"value":values})
         }
         "getBlock" => {
-            let hash = key(if s.fault == "anchor" && block_n > 1 {
-                72
-            } else {
-                70
-            });
-            let parent_slot = match s.fault {
-                "initial-anchor" => 100,
-                "parent-slot" if block_n > 1 => 98,
-                _ => 99,
-            };
-            json!({"blockTime":1000,"blockhash":hash,"previousBlockhash":key(71),"parentSlot":parent_slot})
+            let (hash, previous, parent_slot) =
+                if s.fault == "parallel-slot-once" && q["params"][0] == 101 {
+                    (73, 70, 100)
+                } else {
+                    let hash = if s.fault == "anchor" && block_n > 1 {
+                        72
+                    } else {
+                        70
+                    };
+                    let parent_slot = match s.fault {
+                        "initial-anchor" => 100,
+                        "parent-slot" if block_n > 1 => 98,
+                        _ => 99,
+                    };
+                    (hash, 71, parent_slot)
+                };
+            json!({"blockTime":1000,"blockhash":key(hash),"previousBlockhash":key(previous),"parentSlot":parent_slot})
         }
         _ => panic!("unexpected {q}"),
     };
@@ -806,6 +814,8 @@ async fn offline_replay_consumes_the_exact_successful_provider_reads() {
             .unwrap();
         let calls = calls.lock().unwrap().clone();
         if batch_size.is_some() {
+            assert_eq!(online.reference.block.number_or_slot, 101);
+            assert_eq!(online.reference.block.hash, key(73));
             assert_eq!(
                 calls
                     .iter()
@@ -843,6 +853,7 @@ async fn offline_replay_consumes_the_exact_successful_provider_reads() {
             .unwrap();
         assert_eq!(number, 1);
         assert_eq!(online, offline);
+        assert_eq!(read.min_shard_slot, batch_size.map(|_| 101));
         assert_eq!(read.sequences.len(), expected_calls);
         assert_eq!(read.source_id, hex::encode(Sha256::digest(good.as_bytes())));
         let unique: BTreeSet<_> = read.sequences.iter().collect();
