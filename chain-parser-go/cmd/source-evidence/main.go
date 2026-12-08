@@ -58,6 +58,8 @@ func run() error {
 			return runParserCheckpointObservation(os.Args[2:])
 		case "--observe-parser-journal":
 			return runParserJournalObservation(os.Args[2:])
+		case "--observe-parser-dependencies":
+			return runParserDependencyObservation(os.Args[2:])
 		}
 	}
 	primary := flag.String("rpc", "", "primary read-only EVM RPC endpoint")

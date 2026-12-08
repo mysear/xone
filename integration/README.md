@@ -348,6 +348,8 @@ python3.11 -B integration/tools/acceptance/parser_field_slo.py \
 
 可用区用例还可批准 `capacity` 的独立摘要，并在本机输入中提供同名批准文件路径。结果逐案报告 `isolated_workload_capacity`。批准后，该项的失败或证据不足也使本用例无法通过。
 
+同一用例批准 `capacity` 后还可固定 `dependencies` 的独立摘要及对应文件路径。报告以 `isolated_dependency_observation` 给出该负载窗口内的 Kafka 和 PostgreSQL 证据。
+
 ### 现场进程发布来源复验
 
 在 Linux 上从同一份已批准的 release 候选清单分别采集 `go-parser`、`rust-parser` 和 `dex-router` 的运行证据。对演练涉及的各实例重复采集。使用进程实际绑定的地址和端口。通配监听按内核记录使用 `0.0.0.0` 或 `::`。采集账号需要在目标 PID 可见的 `/proc` 中读取该进程的可执行文件和文件描述符。容器内运行时使用目标 PID 命名空间中可见的 PID。
@@ -524,6 +526,20 @@ python3.11 -B integration/tools/acceptance/parser_cgroup_capacity.py capture \
 传入 `parser_field_release.py takeover --capacity APPROVAL SHA256`，同时提供可用区、写者、原生 journal 和 Router 的现场复验证据。批准文件使用 `version: 1`、`scope: FIELD_PARSER_ISOLATED_WORKLOAD_CAPACITY`，固定 `manifest_sha256`、`capture_sha256`、`release_approval_sha256`、`zone_approval_sha256`、`router_approval_sha256`、`writer_journal_approval_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms` 和 `max_parser_tip_distance_ms`。`tips` 的 `opening`、`closing` 各固定 `{path, sha256}`。`workload` 固定 `min_isolated_duration_ms`、`max_router_sample_gap_ms`、`min_canonical_commits` 和 `min_canonical_commits_per_minute`。
 
 `resources` 的 `parser`、`router` 各填原始 cgroup 采集的 `capture: {path, sha256}` 和 `policy`。逐角色政策字段为 `min_samples`、`max_sample_gap_ms`、`max_cpu_usage_bps`、`max_cpu_throttle_bps`、`max_memory_usage_bps` 和 `clock_uncertainty_ms`。所有路径相对批准文件解析。复验核对同一 Linux 进程及 cgroup 祖先配额，使用各主机的单调时钟计算计数器速率，以保守 UTC 窗口关联工作量与资源样本。结果覆盖实测提交速率下的进程 CPU、内存和节流余量。宿主机、Kafka、PostgreSQL、源 RPC、对象归档和线上整体容量仍需独立测量。 [Linux cgroup 配额和事件](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+
+#### 核验同一隔离负载下的 Kafka 与 PostgreSQL
+
+在确认的工作负载 VPC 隔离期间，从独立观察节点运行候选的 `source-evidence`。用现有检查点观察配置中的只读 PostgreSQL DSN 和 Kafka mTLS 客户端，并固定 `kafka.expected_topic_id`。Kafka 观察账号需要读取 Topic 元数据和当前分区 leader 的 Topic 配置。PostgreSQL 观察账号需要读取 `xone.chain_registry`、`xone.chain_lease`、`xone.chain_journal_binding`，并具备读取统计视图和 `pg_control_system()` 所需权限。采集器只发出读取请求，原件保留两侧每次尝试的独立时间、成功结果或错误码。 [Kafka 请求和响应协议](https://kafka.apache.org/protocol.html) · [PostgreSQL 统计视图](https://www.postgresql.org/docs/16/monitoring-stats.html)
+
+```sh
+source-evidence --observe-parser-dependencies --config /path/to/native-observer.json \
+  --chain "$chain_key" --event-id "$event_id" --nonce "$armed_nonce" \
+  --count "$sample_count" --interval-ms "$interval_ms" --out /path/to/dependency-observations.json
+```
+
+在启用可用区与容量复验的命令中另传 `--dependencies APPROVAL SHA256`。独立批准使用 `version: 1`、`scope: FIELD_PARSER_ISOLATED_DEPENDENCIES`，固定 `manifest_sha256`、`capture_sha256`、`capacity_approval_sha256`、`writer_journal_approval_sha256`、`event_id`、`nonce`、`native_event_id`、`chain_key`、原始记录 `capture: {path, sha256}`、`kafka_cluster_id` 和 `postgres_cluster_id`。后者为 PostgreSQL system identifier 的十进制字符串 SHA-256。批准的采样门槛是 `observer_clock_uncertainty_ms`、`min_samples`、`max_sample_gap_ms`、`max_probe_elapsed_ms` 和 `max_pair_skew_ms`。依赖门槛是 `kafka_expected_min_isr`、`min_kafka_isr_headroom`、`min_postgres_connection_headroom`、`min_postgres_sync_standbys` 和 `max_postgres_sync_flush_lag_bytes`。
+
+复验将 Kafka leader、replica、ISR 和生效的最小 ISR 与已验证原生 Topic UUID 对齐，同时把 PostgreSQL 主库、持有者、分配和日志进度绑定到已复验提交。同步或 quorum 候选只在确认是物理 WAL 发送时计入，WAL flush 落后以字节计算。结果覆盖已观测窗口的副本、连接和同步复制余量。Broker 控制面、PostgreSQL 备用节点的故障域和提升、底层资源、源 RPC、归档和全链容量各需相应现场证据。 [Kafka 最小 ISR](https://kafka.apache.org/documentation/#topicconfigs_min.insync.replicas) · [PostgreSQL 物理复制](https://www.postgresql.org/docs/16/warm-standby.html)
 
 #### 核验 Router 接管前后实际消费的引用
 

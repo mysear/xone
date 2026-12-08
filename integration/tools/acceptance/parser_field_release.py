@@ -127,10 +127,12 @@ def verify_release(args):
     zone_fault = getattr(args, 'zone_fault', None)
     router_consumption = getattr(args, 'router_consumption', None)
     capacity = getattr(args, 'capacity', None)
+    dependencies = getattr(args, 'dependencies', None)
     require(sum(value is not None for value in (process_fault, ec2_node_fault, ebs_volume_fault, zone_fault)) <= 1,
             'FIELD_EC2_NODE_CONFLICTING_ACK')
     require(capacity is None or (args.mode == 'takeover' and zone_fault is not None and router_consumption is not None),
             'FIELD_CAPACITY_REQUIRES_ZONE_AND_ROUTER')
+    require(dependencies is None or capacity is not None, 'FIELD_DEPENDENCIES_REQUIRE_CAPACITY')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
     receipts = {sha256: read_runtime_receipt(Path(path), sha256, candidate, args.manifest_sha256)
                 for path, sha256 in args.runtime_receipt}
@@ -257,6 +259,11 @@ def verify_release(args):
         result['capacity'] = verify_field_capacity(
             plan, pin, parser_release=result, candidate=candidate, capture=capture, sides=sides, runtime_receipts=receipts,
             router_runtime_receipts=router_receipts, router_samples=router_samples, journal_units=journal_units)
+    if dependencies is not None:
+        from parser_field_dependencies import verify_field_dependencies
+
+        plan, pin = dependencies
+        result['dependencies'] = verify_field_dependencies(plan, pin, result, journal_units)
     return result
 
 
@@ -284,6 +291,8 @@ def main():
                           help='bind Parser deployment and mounted volume placement to this takeover')
     takeover.add_argument('--capacity', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='reverify live Kafka work and Parser/Router resource headroom during zonal isolation')
+    takeover.add_argument('--dependencies', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='reverify Kafka ISR and PostgreSQL primary headroom during the same observed workload')
     for name in ROLES:
         takeover.add_argument(f'--{name}-policy', required=True, type=Path)
     for command in (sample, takeover):
@@ -299,11 +308,11 @@ def main():
         reason = str(error)
         prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
                     'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ZONE_', 'FIELD_FIS_', 'FIELD_ROUTER_',
-                    'FIELD_CAPACITY_', 'FIELD_CGROUP_')
+                    'FIELD_CAPACITY_', 'FIELD_CGROUP_', 'FIELD_DEPENDENCIES_', 'FIELD_DEPENDENCY_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
-    return int('capacity' in report and report['capacity']['verdict'] != 'PASS')
+    return int(any(scope in report and report[scope]['verdict'] != 'PASS' for scope in ('capacity', 'dependencies')))
 
 
 if __name__ == '__main__':

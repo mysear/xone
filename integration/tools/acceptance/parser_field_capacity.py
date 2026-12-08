@@ -110,6 +110,6 @@ def verify_field_capacity(approval_path, approval_sha256, *, parser_release, can
     verdicts = {workload['verdict'], *(result['verdict'] for result in resources.values())}
     verdict = 'FAIL' if 'FAIL' in verdicts else 'PASS' if verdicts == {'PASS'} else 'INCONCLUSIVE'
     return dict(version=1, scope=SCOPE, verdict=verdict, approval_sha256=approval_sha256,
-                manifest_sha256=parser_release['manifest_sha256'], event_id=approval['event_id'],
+                manifest_sha256=parser_release['manifest_sha256'], event_id=approval['event_id'], nonce=approval['nonce'],
                 chain_key=report['chain_key'], native_event_id=fault['native_event_id'], workload=workload,
                 resource_interval_unix_ns=window, resources=resources)
