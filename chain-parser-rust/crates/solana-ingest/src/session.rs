@@ -8,8 +8,8 @@ use xone_config::{Chain, ConfigSnapshot};
 use xone_control::{Lease, Postgres};
 use xone_domain::{err, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{
-    encode_unit, owner_replay_from_anchor, owner_replay_tail_with_metadata, Cursor, KafkaProducer,
-    OwnerTailReplay, Unit,
+    encode_unit, owner_replay_from_anchor_with_topic_id, owner_replay_tail_with_topic_id, Cursor,
+    KafkaProducer, OwnerTailReplay, Unit,
 };
 pub struct Writer {
     pub lease: Lease,
@@ -78,6 +78,21 @@ fn recovery_journal_floor<'a>(
     }
     local.ok_or_else(|| err("EMPTY_JOURNAL_INITIAL_REFERENCE_REQUIRED"))
 }
+
+fn may_bind_journal_topic(
+    pg_sequence: u64,
+    local: Option<&SnapshotRef>,
+    tail: Option<&SnapshotRef>,
+    fully_clipped: bool,
+    has_pending: bool,
+) -> bool {
+    let durable = local.filter(|reference| reference.journal_seq != 0);
+    match tail {
+        Some(tail) => durable == Some(tail),
+        None => !fully_clipped && pg_sequence == 0 && durable.is_none() && !has_pending,
+    }
+}
+
 impl Writer {
     pub(crate) async fn open(
         pg: &Postgres,
@@ -146,7 +161,7 @@ impl Writer {
                     .topics
                     .get(&ch.key)
                     .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
-                let producer = KafkaProducer::open_with_connection(
+                let mut producer = KafkaProducer::open_with_connection(
                     &connection,
                     topic,
                     &format!("xone.canonical.{}", ch.key),
@@ -154,46 +169,56 @@ impl Writer {
                     config.config.journal.max_payload_bytes,
                     timeout,
                 )?;
+                let topic_id = producer.observe_topic_id()?;
                 let max_bytes = config.config.journal.max_payload_bytes;
-                let warm = mirror_store.and_then(|store| {
+                let warm = mirror_store.map(|store| {
                     // The optimisation gets one shared deadline. The fallback
                     // retains its original independent full-tail budget.
                     let deadline = Instant::now() + (timeout / 4).min(Duration::from_secs(2));
-                    let anchor = read_warm_anchor(&store, &ch, topic, max_bytes, config.config.startup.max_baseline_age_ms).ok().flatten()?;
+                    let Some(anchor) = read_warm_anchor(&store, &ch, topic, max_bytes, config.config.startup.max_baseline_age_ms).ok().flatten() else {
+                        return Ok(None);
+                    };
                     if anchor.unit.snapshot.reference.writer_epoch >= replay_lease.writer_epoch {
-                        return None;
+                        return Ok(None);
                     }
-                    let latest = owner_replay_from_anchor(&connection, topic, &anchor, max_bytes, k.max_tail_records, deadline).ok()?;
+                    let latest = match owner_replay_from_anchor_with_topic_id(&connection, topic, &anchor, max_bytes, k.max_tail_records, deadline, Some(&topic_id)) {
+                        Ok(latest) => latest,
+                        Err(error) if error.0 == "KAFKA_TOPIC_ID_CHANGED" => return Err(error),
+                        Err(_) => return Ok(None),
+                    };
                     if !warm_floor_is_current(&replay_lease, replay_previous.as_ref(), &latest.unit.snapshot.reference) {
-                        return None;
+                        return Ok(None);
                     }
-                    let begin = anchor.position.as_ref()?.begin_offset;
-                    Some((latest, (anchor.cursor.offset, begin)))
-                });
-                if let Some((latest, offsets)) = warm {
-                    return Ok((
-                        producer,
+                    let Some(position) = anchor.position else { return Ok(None) };
+                    Ok(Some((latest, (anchor.cursor.offset, position.begin_offset))))
+                }).transpose()?.flatten();
+                let (replay, warm_offsets) = if let Some((latest, offsets)) = warm {
+                    (
                         OwnerTailReplay {
                             latest: Some(latest),
                             matched: None,
                             fully_clipped: false,
                         },
                         Some(offsets),
-                    ));
-                }
-                let replay = owner_replay_tail_with_metadata(
-                    &connection,
-                    topic,
-                    max_bytes,
-                    k.max_tail_records,
-                    timeout,
-                    prepared_sequence,
-                )?;
-                Ok::<_, xone_domain::Error>((producer, replay, None))
+                    )
+                } else {
+                    let replay = owner_replay_tail_with_topic_id(
+                        &connection,
+                        topic,
+                        max_bytes,
+                        k.max_tail_records,
+                        timeout,
+                        prepared_sequence,
+                        Some(&topic_id),
+                    )?;
+                    (replay, None)
+                };
+                producer.observe_topic_id()?;
+                Ok::<_, xone_domain::Error>((producer, replay, warm_offsets, topic_id))
             })
             .await
             .map_err(|_| err("KAFKA_INIT_TASK"))?;
-            let (producer, replay, warm) = opened?;
+            let (producer, replay, warm, topic_id) = opened?;
             let OwnerTailReplay {
                 latest,
                 matched,
@@ -223,6 +248,16 @@ impl Writer {
                     pending.is_some(),
                 )?
                 .clone();
+                let allow_initialize = may_bind_journal_topic(
+                    lease.journal_seq,
+                    previous.as_ref(),
+                    latest_reference,
+                    fully_clipped,
+                    pending.is_some(),
+                );
+                let topic = cfg.config.journal.kafka.topics.get(&chain.key)
+                    .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
+                pg.bind_journal_topic(&lease, topic, &topic_id, allow_initialize).await?;
                 // A prepare from a previous assignment can never be applied
                 // or republished by the new assignment, even if it committed.
                 let pending = if let Some(intent) = pending {
@@ -613,4 +648,64 @@ fn empty_tail_startup_distinguishes_retention_from_an_unwritten_origin() {
         recovery_journal_floor(0, Some(&local), None, false, true).unwrap(),
         &local
     );
+}
+
+#[test]
+fn topic_binding_initialization_requires_an_empty_origin_or_exact_durable_tail() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let durable = snapshot.reference;
+    let mut initial = durable.clone();
+    initial.journal_seq = 0;
+    assert!(may_bind_journal_topic(
+        0,
+        Some(&initial),
+        None,
+        false,
+        false
+    ));
+    assert!(!may_bind_journal_topic(
+        0,
+        Some(&initial),
+        None,
+        false,
+        true
+    ));
+    assert!(!may_bind_journal_topic(
+        0,
+        Some(&initial),
+        None,
+        true,
+        false
+    ));
+    assert!(!may_bind_journal_topic(
+        durable.journal_seq,
+        Some(&durable),
+        None,
+        true,
+        false,
+    ));
+    assert!(may_bind_journal_topic(
+        durable.journal_seq,
+        Some(&durable),
+        Some(&durable),
+        false,
+        true,
+    ));
+    assert!(!may_bind_journal_topic(
+        durable.journal_seq,
+        None,
+        Some(&durable),
+        false,
+        false,
+    ));
+    let mut ahead = durable.clone();
+    ahead.journal_seq += 1;
+    assert!(!may_bind_journal_topic(
+        durable.journal_seq,
+        Some(&durable),
+        Some(&ahead),
+        false,
+        false,
+    ));
 }

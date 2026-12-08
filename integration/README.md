@@ -522,6 +522,19 @@ XONE_PARSER_KAFKA_LOSS_TEST=1 \
 
 Rust 普通 finalized RPC 的真实接管回归还检查空盘误配到另一个全新 topic。为 `finalized_rpc_takeover_rejects_stale_and_conflicting_source_at_the_kafka_tip` 准备隔离的 PostgreSQL 和 Kafka，以及两个空的单分区 topic `test.rust-finalized-rpc-takeover`、`test.rust-replacement-cold`。该用例验证替换日志保持为空、旧日志保留原提交尾端。
 
+正常 Parser 按 `xone.chain_journal_binding` 中的 topic 名称和 Kafka 原生 Topic ID 核对日志身份。升级时先向 PostgreSQL 应用新版 `postgres/schema.sql`，再向已授权的解析写角色授予 `xone.bind_journal_topic(text,text,bigint,text,bigint,text,uuid,boolean)` 的执行权限。已有日志首次绑定时保留与原 KV 最后提交完全相同的 Kafka 尾部。遇到 `JOURNAL_TOPIC_BINDING_UNPROVEN` 时，从留存的原日志恢复该证据。旧版本 Parser 仍可能取得租约时，这项保护只覆盖采用新版本的实例。
+
+同名 topic 重建夹具删除真实旧 topic，再在替换 topic 中写入并裁剪占位记录，使其物理起止 offset 与旧日志裁剪场景一致。原 KV 重启时须报告 `JOURNAL_TOPIC_ID_CHANGED`，绑定和两侧提交水位保持原样。
+
+```sh
+XONE_PARSER_KAFKA_REPLACEMENT_TEST=1 \
+  XONE_KAFKA_REPLACEMENT_GO_PARSER=/path/to/chain-parser-go \
+  XONE_KAFKA_REPLACEMENT_SOURCE_EVIDENCE=/path/to/source-evidence \
+  XONE_KAFKA_REPLACEMENT_ARTIFACTS=/path/to/new-local-artifacts \
+  python3.11 -B integration/tools/acceptance/tests/test_parser_kafka_loss_process.py \
+  -v ParserKafkaLossProcessTests.test_go_warm_owner_rejects_same_name_replacement_after_full_retention
+```
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)

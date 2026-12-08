@@ -27,6 +27,73 @@ CREATE TABLE IF NOT EXISTS xone.control_audit (
  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+CREATE TABLE IF NOT EXISTS xone.chain_journal_binding (
+ chain_key text PRIMARY KEY REFERENCES xone.chain_registry(chain_key),
+ topic_name text COLLATE "C" NOT NULL CHECK(topic_name ~ '^[A-Za-z0-9._-]{1,249}$' AND topic_name NOT IN ('.','..')),
+ topic_id uuid NOT NULL CHECK(topic_id <> '00000000-0000-0000-0000-000000000000'::uuid)
+);
+
+-- The caller proves first-use eligibility independently from the broker read.
+-- Normal writers can initialize or compare, but cannot replace a binding.
+-- Grant EXECUTE to Parser writer roles without granting table mutation.
+CREATE OR REPLACE FUNCTION xone.bind_journal_topic(
+ target_chain text, target_owner text, target_assignment bigint, target_holder text,
+ target_writer_epoch bigint, target_name text, target_id uuid, allow_initialize boolean
+) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, xone, pg_temp AS $$
+DECLARE
+ lease_expires_at timestamptz;
+ bound_name text;
+ bound_id uuid;
+ binding_exists boolean;
+BEGIN
+ IF target_name IS NULL OR target_name COLLATE "C" !~ '^[A-Za-z0-9._-]{1,249}$'
+    OR target_name COLLATE "C" IN ('.','..') OR target_id IS NULL
+    OR target_id = '00000000-0000-0000-0000-000000000000'::uuid THEN
+  RETURN 'JOURNAL_TOPIC_BINDING_INVALID';
+ END IF;
+
+ -- Match the lock order of owner-assignment migration.
+ PERFORM 1 FROM xone.chain_registry r
+ WHERE r.chain_key=target_chain AND r.owner_service=target_owner
+   AND r.assignment_version=target_assignment FOR SHARE;
+ IF NOT FOUND THEN
+  RETURN 'LEASE_EXPIRED_OR_FENCED';
+ END IF;
+ SELECT l.expires_at INTO lease_expires_at FROM xone.chain_lease l
+ WHERE l.chain_key=target_chain AND l.holder=target_holder
+   AND l.writer_epoch=target_writer_epoch FOR UPDATE;
+ IF NOT FOUND THEN
+  RETURN 'LEASE_EXPIRED_OR_FENCED';
+ END IF;
+
+ SELECT b.topic_name,b.topic_id INTO bound_name,bound_id
+ FROM xone.chain_journal_binding b WHERE b.chain_key=target_chain FOR SHARE;
+ binding_exists := FOUND;
+ IF lease_expires_at <= clock_timestamp() THEN
+  RETURN 'LEASE_EXPIRED_OR_FENCED';
+ END IF;
+ IF binding_exists THEN
+  IF bound_name COLLATE "C" IS DISTINCT FROM target_name OR bound_id IS DISTINCT FROM target_id THEN
+   RETURN 'JOURNAL_TOPIC_ID_CHANGED';
+  END IF;
+  RETURN 'OK';
+ END IF;
+ IF allow_initialize IS NOT TRUE THEN
+  RETURN 'JOURNAL_TOPIC_BINDING_UNPROVEN';
+ END IF;
+
+ INSERT INTO xone.chain_journal_binding(chain_key,topic_name,topic_id)
+ VALUES(target_chain,target_name,target_id);
+ INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch,details)
+ VALUES(target_chain,'JOURNAL_TOPIC_BOUND',target_holder,target_writer_epoch,
+        jsonb_build_object('topicName',target_name,'topicId',target_id,'assignmentVersion',target_assignment));
+ RETURN 'OK';
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION xone.bind_journal_topic(text,text,bigint,text,bigint,text,uuid,boolean) FROM PUBLIC;
+
 CREATE TABLE IF NOT EXISTS xone.owner_assignment_migration (
  chain_key text NOT NULL REFERENCES xone.chain_registry(chain_key),
  old_owner text NOT NULL CHECK(old_owner IN ('chain-parser-go','chain-parser-rust')),

@@ -142,3 +142,31 @@ func TestCommittedRecoveryFloorRequiresMatchingWatermarks(t *testing.T) {
 		})
 	}
 }
+
+func TestJournalBindingNeedsFirstUseOrExactRetainedCommit(t *testing.T) {
+	committed := domain.SnapshotRef{JournalSeq: 8, Block: domain.BlockRef{Hash: "committed"}}
+	conflicting := committed
+	conflicting.Block.Hash = "other"
+	for _, tc := range []struct {
+		name         string
+		pg           uint64
+		local, tail  domain.SnapshotRef
+		fullyExpired bool
+		hasPrepare   bool
+		allow        bool
+	}{
+		{name: "new journal", allow: true},
+		{name: "first prepare without established identity", hasPrepare: true},
+		{name: "fully expired unbound journal", fullyExpired: true},
+		{name: "old local with no retained unit", pg: 8, local: committed, fullyExpired: true},
+		{name: "tail alone with no durable witness", pg: 8, tail: committed},
+		{name: "legacy exact retained unit", pg: 8, local: committed, tail: committed, allow: true},
+		{name: "legacy conflicting retained unit", pg: 8, local: committed, tail: conflicting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canEstablishJournalBinding(tc.pg, tc.local, tc.tail, tc.fullyExpired, tc.hasPrepare); got != tc.allow {
+				t.Fatalf("binding permitted: got %t, want %t", got, tc.allow)
+			}
+		})
+	}
+}

@@ -1,4 +1,4 @@
-"""Exercise Go owner cold rejection and same-KV recovery after real Kafka retention."""
+"""Exercise Go owner recovery after Kafka retention and same-name Kafka replacement."""
 
 import base64
 from contextlib import ExitStack
@@ -16,7 +16,7 @@ TESTS = Path(__file__).resolve().parent
 TOOLS = TESTS.parent
 sys.path[:0] = [str(TOOLS), str(TESTS)]
 from configuration import ROOT
-from infrastructure import Infrastructure, PG, command
+from infrastructure import Infrastructure, KAFKA, KAFKA_TOOL_HEAP, PG, command
 from parser_build_manifest import file_identity
 from parser_tls_process import origin
 from r01_r04_recovery_process import expire_owner_cursor, topic_offset
@@ -31,6 +31,7 @@ from test_parser_standby_process import recent_status_errors
 CHAIN, TOPIC = takeover.CHAIN, takeover.TOPIC
 COLD_ID = 'r46-empty-local-owner'
 GUARD = 'JOURNAL_COMMITTED_FLOOR_MISSING'
+REPLACED_GUARD = 'JOURNAL_TOPIC_ID_CHANGED'
 COUNTERS = ('online_generation', 'canonical_epoch', 'journal_seq')
 
 
@@ -50,6 +51,53 @@ def watermark(infra):
                 latest=topic_offset(infra, 'latest', topic=TOPIC))
 
 
+def replace_topic(infra):
+    topics = ['kafka-topics.sh', '--bootstrap-server', infra.broker]
+    infra.kafka_command([*topics, '--delete', '--topic', TOPIC])
+    deadline = time.monotonic() + 15
+    while TOPIC in infra.kafka_command([*topics, '--list']).splitlines():
+        if time.monotonic() >= deadline:
+            raise RuntimeError('disposable original topic did not disappear')
+        time.sleep(0.2)
+    infra.kafka_command([*topics, '--create', '--topic', TOPIC, '--partitions', '1', '--replication-factor', '1'])
+
+
+def seed_replacement(infra, count):
+    if not 0 < count <= 256:
+        raise RuntimeError('unexpected tiny fixture topic high watermark')
+    # Use plain synchronous writes to generate exactly count physical offsets. The replacement
+    # records will all be clipped while every Parser is stopped.
+    payload = ''.join(f'disposable-replacement-offset-{i}\n' for i in range(count))
+    args = ['--topic', TOPIC, '--sync', '--producer-property', 'enable.idempotence=false',
+            '--producer-property', 'acks=all', '--producer-property', 'max.block.ms=5000',
+            '--producer-property', 'request.timeout.ms=3000', '--producer-property', 'delivery.timeout.ms=5000']
+    producer = 'kafka-console-producer.sh'
+    if infra.kafka_container:
+        infra.docker(['exec', '-i', '-e', f'KAFKA_HEAP_OPTS={KAFKA_TOOL_HEAP}', infra.kafka_container,
+                      '/opt/kafka/bin/' + producer, '--bootstrap-server', 'localhost:9092', *args],
+                     input=payload, timeout=15)
+    else:
+        command([KAFKA / 'bin' / producer, '--bootstrap-server', infra.broker, *args], input=payload, timeout=15,
+                env=dict(infra.env, KAFKA_HEAP_OPTS=KAFKA_TOOL_HEAP))
+
+
+def pg_query(infra, sql):
+    flags = ['-XAt', '-U', 'xone_test', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+             '-v', f'chain={CHAIN}', '-v', f'cold_holder={COLD_ID}']
+    if infra.pg_container:
+        return infra.docker(['exec', '-i', infra.pg_container, 'psql', *flags], input=sql, timeout=8)
+    return command([PG / 'psql', '-h', '127.0.0.1', '-p', infra.pgport, *flags], input=sql, timeout=8)
+
+
+def journal_binding(infra):
+    sql = """SELECT json_build_object('topic_name', b.topic_name, 'topic_id', replace(b.topic_id::text, '-', ''),
+      'audit_bindings', (SELECT count(*) FROM xone.control_audit WHERE chain_key = b.chain_key
+        AND event = 'JOURNAL_TOPIC_BOUND'))
+      FROM xone.chain_journal_binding b WHERE b.chain_key = :'chain';"""
+    result = pg_query(infra, sql).strip()
+    return json.loads(result) if result else None
+
+
 def lease_projection(infra):
     sql = """SELECT json_build_object('holder', l.holder, 'writer_epoch', l.writer_epoch,
       'expired', l.expires_at <= clock_timestamp(), 'online_generation', l.online_generation,
@@ -57,13 +105,7 @@ def lease_projection(infra):
       'cold_acquires', (SELECT count(*) FROM xone.control_audit WHERE chain_key = l.chain_key
         AND holder = :'cold_holder' AND event = 'LEASE_ACQUIRED'))
       FROM xone.chain_lease l WHERE l.chain_key = :'chain';"""
-    flags = ['-XAt', '-U', 'xone_test', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
-             '-v', f'chain={CHAIN}', '-v', f'cold_holder={COLD_ID}']
-    if infra.pg_container:
-        result = infra.docker(['exec', '-i', infra.pg_container, 'psql', *flags], input=sql, timeout=8)
-    else:
-        result = command([PG / 'psql', '-h', '127.0.0.1', '-p', infra.pgport, *flags], input=sql, timeout=8)
-    return json.loads(result)
+    return json.loads(pg_query(infra, sql))
 
 
 def expired_lease(infra):
@@ -98,20 +140,28 @@ def keep_log(path, output, token, dsn):
     output.write_bytes(tail)
 
 
-@unittest.skipUnless(os.environ.get('XONE_PARSER_KAFKA_LOSS_TEST') == '1', 'opt in to isolated Kafka retention acceptance')
 class ParserKafkaLossProcessTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('XONE_PARSER_KAFKA_LOSS_TEST') == '1', 'opt in to isolated Kafka retention')
     def test_go_cold_owner_fails_closed_but_same_kv_recovers_after_full_retention(self):
-        binary = Path(os.environ['XONE_KAFKA_LOSS_GO_PARSER']).resolve(strict=True)
-        auditor = Path(os.environ['XONE_KAFKA_LOSS_SOURCE_EVIDENCE']).resolve(strict=True)
-        output = Path(os.environ.get('XONE_KAFKA_LOSS_ARTIFACTS',
-                                     str(ROOT / 'integration/artifacts/local/parser-round46/go-kafka-retention-cold')))
+        self.exercise_scenario(self.exercise_go, 'LOSS', 'parser-round46/go-kafka-retention-cold',
+                               'LOCAL_CONTROLLED_GO_OWNER_KAFKA_RETENTION')
+
+    @unittest.skipUnless(os.environ.get('XONE_PARSER_KAFKA_REPLACEMENT_TEST') == '1', 'opt in to isolated Kafka replacement')
+    def test_go_warm_owner_rejects_same_name_replacement_after_full_retention(self):
+        self.exercise_scenario(self.exercise_replacement, 'REPLACEMENT', 'parser-round47/go-kafka-replacement',
+                               'LOCAL_CONTROLLED_GO_OWNER_KAFKA_TOPIC_REPLACEMENT')
+
+    def exercise_scenario(self, exercise, kind, default_output, scope):
+        binary = Path(os.environ[f'XONE_KAFKA_{kind}_GO_PARSER']).resolve(strict=True)
+        auditor = Path(os.environ[f'XONE_KAFKA_{kind}_SOURCE_EVIDENCE']).resolve(strict=True)
+        output = Path(os.environ.get(f'XONE_KAFKA_{kind}_ARTIFACTS', str(ROOT / 'integration/artifacts/local' / default_output)))
         output.mkdir(mode=0o700, parents=True)
-        report = dict(scope='LOCAL_CONTROLLED_GO_OWNER_KAFKA_RETENTION', verdict='INCONCLUSIVE',
+        report = dict(scope=scope, verdict='INCONCLUSIVE',
                       parser_binary=file_identity(binary), auditor_binary=file_identity(auditor))
         try:
             with (Infrastructure(topics=(TOPIC,)) as infra, tempfile.TemporaryDirectory(prefix='xone-kafka-loss-') as temp,
                   ExitStack() as providers):
-                self.exercise_go(binary, auditor, infra, Path(temp), providers, output, report)
+                exercise(binary, auditor, infra, Path(temp), providers, output, report)
             self.assertEqual(file_identity(binary), report['parser_binary'])
             self.assertEqual(file_identity(auditor), report['auditor_binary'])
             report['verdict'] = 'PASS'
@@ -136,6 +186,9 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
 
     def observe_cold_guard(self, binary, config, directory, output, dsn):
         self.assertFalse(Path(config['state']['path']).exists())
+        return self.observe_startup_rejection(binary, config, directory, output, dsn, 'cold', GUARD)
+
+    def observe_startup_rejection(self, binary, config, directory, output, dsn, label, guard):
         url, token = origin(config), config['api']['auth_token']
         samples = []
         observed = []
@@ -148,22 +201,79 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
                     if len(samples) < 24 or current != samples[-1]:
                         samples.append(current)
                         samples = samples[-24:]
-                    self.assertIsNot(current['status']['ready'], True, 'cold owner published cleared state')
-                    self.assertNotEqual(current['baseline']['http_status'], 200, 'cold owner exposed an online baseline')
-                    self.assertNotEqual(current['bootstrap']['http_status'], 200, 'cold owner exposed a bootstrap')
+                    self.assertIsNot(current['status']['ready'], True, 'rejected owner published ready state')
+                    self.assertNotEqual(current['baseline']['http_status'], 200, 'rejected owner exposed an online baseline')
+                    self.assertNotEqual(current['bootstrap']['http_status'], 200, 'rejected owner exposed a bootstrap')
                     observed = recent_status_errors(log, CHAIN)
-                    if any(row['error_code'] == GUARD for row in observed):
+                    if any(row['error_code'] == guard for row in observed):
                         if (current['status']['ready'] is False and current['status']['http_status'] in (200, 503)
                                 and current['baseline']['http_status'] == current['bootstrap']['http_status'] == 503):
-                            return dict(guard=GUARD, outcome='NOT_READY', observations=samples)
+                            return dict(guard=guard, outcome='NOT_READY', observations=samples)
                         if process.poll() is not None and all(row['http_status'] is None for row in current.values()):
-                            return dict(guard=GUARD, outcome='EXITED_WITHOUT_READY', observations=samples)
+                            return dict(guard=guard, outcome='EXITED_WITHOUT_READY', observations=samples)
                     time.sleep(0.15)
-                self.fail(f'cold owner did not demonstrate the missing-commit-floor guard: {observed}')
+                self.fail(f'{label} owner did not demonstrate {guard}: {observed}')
         finally:
-            takeover.atomic_json(output / 'cold-reads.json', {'observations': samples, 'errors': observed})
+            takeover.atomic_json(output / f'{label}-reads.json', {'observations': samples, 'errors': observed})
             if log.is_file():
-                keep_log(log, output / 'cold-process.log', token, dsn)
+                keep_log(log, output / f'{label}-process.log', token, dsn)
+
+    def exercise_replacement(self, binary, auditor, infra, root, providers, output, report):
+        self.assertIsNone(journal_binding(infra), 'disposable PostgreSQL unexpectedly already has a binding')
+        chain = Chain()
+        source = providers.enter_context(fixture_endpoint(chain.provider(False)))
+        witness = providers.enter_context(fixture_endpoint(chain.provider(True)))
+        original_dir = root / 'original'
+        original = takeover.go_owner_config(original_dir, infra, source, 'r47-original-owner')
+        original['chains'][0]['rpc_urls'] = [source, witness]
+        original_id = topic_identity(infra)
+        expected_binding = dict(topic_name=TOPIC, topic_id=original_id, audit_bindings=1)
+        with ExitStack() as owner:
+            active = takeover.start_owner(owner, binary, original_dir, original, ready=True)
+            reference = active['status_before']['snapshot_ref']
+            self.assertEqual(reference['block'], takeover.go_reference(chain))
+            original_point = self.checkpoint(auditor, root, output, 'original', active, reference, topic_id=original_id)
+            report['first_binding'] = journal_binding(infra)
+            self.assertEqual(report['first_binding'], expected_binding)
+        original_kv = Path(original['state']['path']) / CHAIN.replace(':', '-')
+        lock = original_kv / 'LOCK'
+        lock_identity = (lock.stat().st_dev, lock.stat().st_ino)
+        report['original_lock'] = dict(device=lock_identity[0], inode=lock_identity[1])
+        floor = report['original_pg_floor'] = expired_lease(infra)
+        self.assertTrue(all(floor[key] > 0 for key in COUNTERS))
+        self.assertGreaterEqual(floor['journal_seq'], reference['journal_seq'])
+        before = report['original_watermark'] = watermark(infra)
+        self.assertEqual(before['topic_id'], original_id)
+        self.assertEqual(before['earliest'], 0)
+        self.assertGreaterEqual(before['latest'], original_point['next_offset'])
+
+        replace_topic(infra)
+        fresh = report['replacement_created'] = watermark(infra)
+        replacement_id = fresh['topic_id']
+        self.assertNotEqual(replacement_id, original_id)
+        self.assertEqual((fresh['earliest'], fresh['latest']), (0, 0))
+        seed_replacement(infra, before['latest'])
+        seeded = report['replacement_seeded'] = watermark(infra)
+        self.assertEqual(seeded, dict(topic_id=replacement_id, earliest=0, latest=before['latest']))
+        expire_owner_cursor(infra, root, 0, topic=TOPIC)
+        clipped = report['replacement_after_clipping'] = watermark(infra)
+        self.assertEqual(clipped, dict(topic_id=replacement_id, earliest=before['latest'], latest=before['latest']))
+
+        chain.head += 2
+        report['healthy_finalized_head'] = takeover.go_reference(chain)
+        restarted_dir = root / 'restart'
+        restarted = takeover.go_owner_config(restarted_dir, infra, source, 'r47-restart-owner')
+        restarted['chains'][0]['rpc_urls'] = [source, witness]
+        restarted['state']['path'] = original['state']['path']
+        report['replacement_restart'] = self.observe_startup_rejection(
+            binary, restarted, restarted_dir, output, infra.dsnfile.read_bytes().strip(), 'restart', REPLACED_GUARD)
+        self.assertEqual((lock.stat().st_dev, lock.stat().st_ino), lock_identity)
+        after = report['restart_pg_floor'] = expired_lease(infra)
+        report['restart_pg_binding'] = journal_binding(infra)
+        report['restart_kafka_watermark'] = watermark(infra)
+        self.assertEqual(tuple(after[key] for key in COUNTERS), tuple(floor[key] for key in COUNTERS))
+        self.assertEqual(report['restart_pg_binding'], expected_binding)
+        self.assertEqual(report['restart_kafka_watermark'], clipped, 'restarted owner appended to replacement topic')
 
     def exercise_go(self, binary, auditor, infra, root, providers, output, report):
         chain = Chain()

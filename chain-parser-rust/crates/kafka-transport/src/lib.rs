@@ -1,5 +1,6 @@
 pub mod checkpoint;
 mod connection;
+mod topic_identity;
 pub use connection::BrokerConnection;
 use prost::Message as ProstMessage;
 use rdkafka::{
@@ -228,6 +229,7 @@ pub struct KafkaProducer {
     producer: BaseProducer<Delivery>,
     delivery: Delivery,
     topic: String,
+    topic_id: Option<String>,
     chunk_bytes: usize,
     max_bytes: usize,
     timeout: Duration,
@@ -279,12 +281,42 @@ impl KafkaProducer {
             producer,
             delivery,
             topic: topic.into(),
+            topic_id: None,
             chunk_bytes,
             max_bytes,
             timeout,
             sealed: false,
         })
     }
+
+    /// Observe the UUID through the configured producer client. Once observed,
+    /// this instance accepts only that UUID on later observations.
+    pub fn observe_topic_id(&mut self) -> Result<String> {
+        let observation =
+            topic_identity::describe(self.producer.client(), &self.topic, self.timeout).and_then(
+                |observed| {
+                    if self
+                        .topic_id
+                        .as_ref()
+                        .is_some_and(|expected| *expected != observed)
+                    {
+                        return Err(err("KAFKA_TOPIC_ID_CHANGED"));
+                    }
+                    Ok(observed)
+                },
+            );
+        match observation {
+            Ok(observed) => {
+                self.topic_id = Some(observed.clone());
+                Ok(observed)
+            }
+            Err(error) => {
+                self.sealed = true;
+                Err(error)
+            }
+        }
+    }
+
     pub fn publish(
         &mut self,
         unit: &Unit,
@@ -294,7 +326,12 @@ impl KafkaProducer {
             return Err(err("KAFKA_SESSION_SEALED"));
         }
         before_commit()?;
-        validate_topic(self.producer.client(), &self.topic, self.timeout)?;
+        let bound = self.topic_id.is_some();
+        if bound {
+            self.observe_topic_id()?;
+        } else {
+            validate_topic(self.producer.client(), &self.topic, self.timeout)?;
+        }
         let frames = encode(unit, self.chunk_bytes)?;
         let boot = encode_bootstrap(&Bootstrap {
             snapshot: unit.snapshot.clone(),
@@ -334,6 +371,9 @@ impl KafkaProducer {
             self.sealed = true;
             return Err(err("KAFKA_PRODUCE_FAILED"));
         }
+        if bound {
+            self.observe_topic_id()?;
+        }
         if let Err(e) = before_commit() {
             self.sealed = true;
             return Err(e);
@@ -345,6 +385,11 @@ impl KafkaProducer {
         {
             self.sealed = true;
             return Err(err("KAFKA_COMMIT_OUTCOME_UNKNOWN"));
+        }
+        // Kafka's Produce request still names the topic. Do not expose the
+        // commit cursor if broker metadata changed during the transaction.
+        if bound && self.observe_topic_id().is_err() {
+            return Err(err("KAFKA_TOPIC_ID_COMMIT_OUTCOME_UNKNOWN"));
         }
         let offset = self.delivery.last.load(Ordering::Relaxed);
         if offset < 0 {
@@ -829,6 +874,26 @@ pub fn owner_replay_tail_with_metadata(
     timeout: Duration,
     sequence: Option<u64>,
 ) -> Result<OwnerTailReplay> {
+    owner_replay_tail_with_topic_id(
+        connection,
+        topic,
+        max_bytes,
+        max_records,
+        timeout,
+        sequence,
+        None,
+    )
+}
+
+pub fn owner_replay_tail_with_topic_id(
+    connection: &BrokerConnection,
+    topic: &str,
+    max_bytes: usize,
+    max_records: usize,
+    timeout: Duration,
+    sequence: Option<u64>,
+    expected_topic_id: Option<&str>,
+) -> Result<OwnerTailReplay> {
     let mut matched: Option<TailMatch> = None;
     let TailRead {
         unit,
@@ -841,7 +906,7 @@ pub fn owner_replay_tail_with_metadata(
         max_bytes,
         max_records,
         timeout,
-        TailBounds::Full,
+        expected_topic_id.map_or(TailBounds::Full, TailBounds::TopicId),
         TailPolicy::Owner,
         |unit, cursor, position| {
             if Some(unit.snapshot.reference.journal_seq) == sequence {
@@ -875,6 +940,26 @@ pub fn owner_replay_from_anchor(
     max_records: usize,
     deadline: std::time::Instant,
 ) -> Result<TailMatch> {
+    owner_replay_from_anchor_with_topic_id(
+        connection,
+        topic,
+        anchor,
+        max_bytes,
+        max_records,
+        deadline,
+        None,
+    )
+}
+
+pub fn owner_replay_from_anchor_with_topic_id(
+    connection: &BrokerConnection,
+    topic: &str,
+    anchor: &TailMatch,
+    max_bytes: usize,
+    max_records: usize,
+    deadline: std::time::Instant,
+    expected_topic_id: Option<&str>,
+) -> Result<TailMatch> {
     let TailRead {
         unit,
         cursor,
@@ -886,7 +971,11 @@ pub fn owner_replay_from_anchor(
         max_bytes,
         max_records,
         Duration::ZERO,
-        TailBounds::Warm { anchor, deadline },
+        TailBounds::Warm {
+            anchor,
+            deadline,
+            expected_topic_id,
+        },
         TailPolicy::Owner,
         |_, _, _| Ok(()),
     )?;
@@ -983,10 +1072,12 @@ fn checkpoint_at_with_policy(
 
 enum TailBounds<'a> {
     Full,
+    TopicId(&'a str),
     Exact(i64),
     Warm {
         anchor: &'a TailMatch,
         deadline: std::time::Instant,
+        expected_topic_id: Option<&'a str>,
     },
 }
 
@@ -1088,10 +1179,20 @@ fn read_tail(
     policy: TailPolicy<'_>,
     mut observe: impl FnMut(&Unit, &Cursor, &UnitPosition) -> Result<()>,
 ) -> Result<TailRead> {
-    let (checkpoint_offset, warm, deadline) = match bounds {
-        TailBounds::Full => (None, None, None),
-        TailBounds::Exact(offset) => (Some(offset), None, None),
-        TailBounds::Warm { anchor, deadline } => (None, Some(anchor), Some(deadline)),
+    let (checkpoint_offset, warm, deadline, expected_topic_id) = match bounds {
+        TailBounds::Full => (None, None, None, None),
+        TailBounds::TopicId(topic_id) => (
+            None,
+            None,
+            Some(std::time::Instant::now() + timeout),
+            Some(topic_id),
+        ),
+        TailBounds::Exact(offset) => (Some(offset), None, None, None),
+        TailBounds::Warm {
+            anchor,
+            deadline,
+            expected_topic_id,
+        } => (None, Some(anchor), Some(deadline), expected_topic_id),
     };
     let group = match policy {
         TailPolicy::Owner => "xone-owner-bootstrap-tail",
@@ -1109,7 +1210,24 @@ fn read_tail(
         .set("allow.auto.create.topics", "false")
         .create()
         .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
-    validate_topic(consumer.client(), topic, tail_remaining(deadline, timeout)?)?;
+    let verify_topic_id = || {
+        if let Some(expected) = expected_topic_id {
+            let observed = topic_identity::describe(
+                consumer.client(),
+                topic,
+                tail_remaining(deadline, timeout)?,
+            )?;
+            if observed != expected {
+                return Err(err("KAFKA_TOPIC_ID_CHANGED"));
+            }
+        }
+        Ok(())
+    };
+    if expected_topic_id.is_some() {
+        verify_topic_id()?;
+    } else {
+        validate_topic(consumer.client(), topic, tail_remaining(deadline, timeout)?)?;
+    }
     let (low, high) = consumer
         .fetch_watermarks(topic, 0, Timeout::After(tail_remaining(deadline, timeout)?))
         .map_err(|_| err("KAFKA_WATERMARKS"))?;
@@ -1137,6 +1255,7 @@ fn read_tail(
         offset: high,
     };
     if low == high {
+        verify_topic_id()?;
         return Ok(TailRead {
             unit: None,
             cursor,
@@ -1229,6 +1348,7 @@ fn read_tail(
     if latest.is_none() && (checkpoint_offset.is_some() || start != 0 || saw_committed_record) {
         return Err(err("KAFKA_TAIL_BASELINE_NOT_FOUND"));
     }
+    verify_topic_id()?;
     Ok(TailRead {
         unit: latest,
         cursor,

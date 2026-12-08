@@ -165,6 +165,66 @@ impl Postgres {
         lease(row, chain, owner, assignment, holder)
     }
 
+    /// Compare the broker's topic identity under the active PG lease.
+    /// Initialization requires proof from the journal read.
+    pub async fn bind_journal_topic(
+        &self,
+        lease: &Lease,
+        name: &str,
+        topic_id: &str,
+        allow_initialize: bool,
+    ) -> Result<()> {
+        if lease.assignment == 0 || lease.writer_epoch == 0 || lease.holder.is_empty() {
+            return Err(err("LEASE_ARGUMENT"));
+        }
+        let assignment = i(lease.assignment).map_err(|_| err("LEASE_ARGUMENT"))?;
+        let writer_epoch = i(lease.writer_epoch).map_err(|_| err("LEASE_ARGUMENT"))?;
+        let valid_name = !name.is_empty()
+            && name.len() <= 249
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        let valid_id = topic_id.len() == 32
+            && topic_id != "00000000000000000000000000000000"
+            && topic_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid_name || !valid_id {
+            return Err(err("JOURNAL_TOPIC_BINDING_INVALID"));
+        }
+        let row = self
+            .client()
+            .await?
+            .query_one(
+                "SELECT xone.bind_journal_topic($1,$2,$3,$4,$5,$6,$7::text::uuid,$8)",
+                &[
+                    &lease.chain,
+                    &lease.owner_service,
+                    &assignment,
+                    &lease.holder,
+                    &writer_epoch,
+                    &name,
+                    &topic_id,
+                    &allow_initialize,
+                ],
+            )
+            .await
+            .map_err(|_| err("CONTROL_JOURNAL_TOPIC_BINDING"))?;
+        let status: &str = row
+            .try_get(0)
+            .map_err(|_| err("CONTROL_JOURNAL_TOPIC_BINDING"))?;
+        match status {
+            "OK" => Ok(()),
+            "LEASE_EXPIRED_OR_FENCED" => Err(err("LEASE_EXPIRED_OR_FENCED")),
+            "JOURNAL_TOPIC_ID_CHANGED" => Err(err("JOURNAL_TOPIC_ID_CHANGED")),
+            "JOURNAL_TOPIC_BINDING_UNPROVEN" => Err(err("JOURNAL_TOPIC_BINDING_UNPROVEN")),
+            "JOURNAL_TOPIC_BINDING_INVALID" => Err(err("JOURNAL_TOPIC_BINDING_INVALID")),
+            _ => Err(err("CONTROL_JOURNAL_TOPIC_BINDING")),
+        }
+    }
+
     pub async fn standby_permitted(
         &self,
         chain: &str,

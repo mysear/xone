@@ -89,6 +89,9 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 			producer.Close()
 		}
 	}()
+	if e = producer.RequireTopicID(); e != nil {
+		return nil, e
+	}
 	session := &writerSession{pg: pg, lease: lease, kafka: producer, store: store, cfg: s.cfg, chain: ch, takeover: true, renewed: acquireStarted}
 	var latest *journal.Unit
 	var tailCursor journal.Cursor
@@ -129,6 +132,10 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	if e != nil {
 		return nil, e
 	}
+	if e = pg.BindJournalTopic(kctx, lease, producer.Topic, producer.TopicID(),
+		canEstablishJournalBinding(lease.JournalSeq, local, tail, fullyExpired, pending != nil)); e != nil {
+		return nil, e
+	}
 	session.store.SetAuthorityDeadline(acquireStarted.Add(time.Duration(s.cfg.Config.Control.LeaseTTLMS) * time.Millisecond))
 	if pending != nil {
 		current, err := pg.CheckJournalAssignment(kctx, lease, pending.Snapshot.Reference)
@@ -162,6 +169,13 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		}
 	}
 	return session, nil
+}
+
+func canEstablishJournalBinding(committedSeq uint64, local, tail domain.SnapshotRef, fullyExpired, hasPrepare bool) bool {
+	if tail.JournalSeq != 0 {
+		return local == tail
+	}
+	return committedSeq == 0 && local.JournalSeq == 0 && !fullyExpired && !hasPrepare
 }
 
 // A fully expired tail still permits HEAD_FIRST from a durable local commit

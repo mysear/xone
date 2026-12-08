@@ -3,10 +3,12 @@ package control
 import (
 	"context"
 	"errors"
+	"math"
+	"strings"
+	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"math"
-	"time"
 	"xone/chain-parser-go/internal/domain"
 )
 
@@ -86,6 +88,37 @@ func (p *Postgres) Acquire(ctx context.Context, chain, owner string, assignment 
 		return Lease{}, errors.New("LEASE_ARGUMENT")
 	}
 	return scanLease(p.pool.QueryRow(ctx, `WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired`, chain, owner, int64(assignment), holder, int64(ttlMS)), Lease{Chain: chain, Holder: holder, Owner: owner, Assignment: assignment})
+}
+
+// BindJournalTopic compares an active lease's broker topic identity with the
+// durable binding. Initialization requires proof from the journal read.
+func (p *Postgres) BindJournalTopic(ctx context.Context, l Lease, name, topicID string, allowInitialize bool) error {
+	if l.Assignment == 0 || l.Assignment > math.MaxInt64 || l.WriterEpoch == 0 || l.WriterEpoch > math.MaxInt64 || l.Holder == "" {
+		return errors.New("LEASE_ARGUMENT")
+	}
+	invalidName := len(name) == 0 || len(name) > 249 || name == "." || name == ".." || strings.IndexFunc(name, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-')
+	}) >= 0
+	invalidID := len(topicID) != 32 || topicID == "00000000000000000000000000000000" || strings.IndexFunc(topicID, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f')
+	}) >= 0
+	if invalidName || invalidID {
+		return errors.New("JOURNAL_TOPIC_BINDING_INVALID")
+	}
+	var result string
+	err := p.pool.QueryRow(ctx, `SELECT xone.bind_journal_topic($1,$2,$3,$4,$5,$6,$7::text::uuid,$8)`,
+		l.Chain, l.Owner, int64(l.Assignment), l.Holder, int64(l.WriterEpoch), name, topicID, allowInitialize).Scan(&result)
+	if err != nil {
+		return errors.New("CONTROL_JOURNAL_TOPIC_BINDING")
+	}
+	switch result {
+	case "OK":
+		return nil
+	case "LEASE_EXPIRED_OR_FENCED", "JOURNAL_TOPIC_ID_CHANGED", "JOURNAL_TOPIC_BINDING_UNPROVEN", "JOURNAL_TOPIC_BINDING_INVALID":
+		return errors.New(result)
+	default:
+		return errors.New("CONTROL_JOURNAL_TOPIC_BINDING")
+	}
 }
 
 // CheckStandbyAuthority distinguishes a live peer with this same assignment

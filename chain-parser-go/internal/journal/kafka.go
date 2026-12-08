@@ -104,6 +104,18 @@ func (k *Kafka) leader(ctx context.Context) (int32, error) {
 	k.topicID = r.Topics[0].TopicID
 	return r.Topics[0].Partitions[0].Leader, nil
 }
+
+func (k *Kafka) TopicID() string { return hex.EncodeToString(k.topicID[:]) }
+
+// RequireTopicID prohibits name-only reads for a bound canonical journal.
+func (k *Kafka) RequireTopicID() error {
+	if k.topicID == ([16]byte{}) {
+		return errors.New("KAFKA_TOPIC_ID_REQUIRED")
+	}
+	k.requireTopicID = true
+	return nil
+}
+
 func (k *Kafka) Publish(ctx context.Context, unit Unit, beforeCommit func(context.Context) error) (Cursor, error) {
 	if k.sealed {
 		return Cursor{}, errors.New("KAFKA_SESSION_SEALED")
@@ -142,6 +154,13 @@ func (k *Kafka) Publish(ctx context.Context, unit Unit, beforeCommit func(contex
 	}
 	if beforeCommit != nil {
 		if e = beforeCommit(ctx); e != nil {
+			k.sealed = true
+			k.client.Close()
+			return Cursor{}, e
+		}
+	}
+	if k.requireTopicID {
+		if _, e = k.leader(ctx); e != nil {
 			k.sealed = true
 			k.client.Close()
 			return Cursor{}, e

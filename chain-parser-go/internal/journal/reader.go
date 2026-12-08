@@ -3,7 +3,6 @@ package journal
 import (
 	"context"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -34,15 +33,11 @@ func OpenReadOnly(ctx context.Context, brokers []string, topic string, maxBytes,
 	return &Reader{k: k}, nil
 }
 func (r *Reader) Close()          { r.k.Close() }
-func (r *Reader) TopicID() string { return hex.EncodeToString(r.k.topicID[:]) }
+func (r *Reader) TopicID() string { return r.k.TopicID() }
 
 // RequireTopicID prohibits name-only fetches for durable recovery checkpoints.
 func (r *Reader) RequireTopicID() error {
-	if r.k.topicID == ([16]byte{}) {
-		return errors.New("KAFKA_TOPIC_ID_REQUIRED")
-	}
-	r.k.requireTopicID = true
-	return nil
+	return r.k.RequireTopicID()
 }
 
 // UnitPosition identifies both physical endpoints of a complete journal unit.

@@ -502,6 +502,16 @@ Go 和 Rust 在安装 Kafka 写者及处理待提交记录前核对 `read_commit
 
 首批主网解析覆盖仍为 13/16。Solana 三组主网同节点证据、旧 Slipstream 窗口状态证明、独立故障域和八链同窗 SLO 继续按解析封版条件核对。
 
+### 解析阶段集中验收第四十七轮（2026-12-09）
+
+规范日志以 PostgreSQL 持久绑定每条链的 topic 名称和 Kafka 原生 Topic ID。Go 与 Rust 正常 owner 在使用留存提交、处理待提交记录或开始发布前，按当前租约核对绑定。正常写者可为满足首用条件的日志建立绑定，后续接管和 owner 交接会沿用该绑定。名称相同但 Topic ID 已变时拒绝接管。真正首次启动可从已确认没有提交的日志建立绑定。升级前的日志需要保留与本地已提交引用完全一致的尾部作为首次绑定依据。裁剪后只剩旧本地记录的未绑定日志保持未就绪。
+
+两项 Go 正常 owner 进程联验使用独立 PostgreSQL 和真实 Kafka。同名替换 topic 获得新 Topic ID 后，被写入并裁空至旧最大 offset `8`。原 KV 重启取得租约，报告 `JOURNAL_TOPIC_ID_CHANGED` 并退出。原绑定和 PostgreSQL 提交序号 `2` 不变，替换 topic 保持 `8/8`。同一 Topic ID 的裁剪对照中，空盘仍被拒绝，原 KV 正常恢复 finalized 区块 `102` 并发布序号 `3` 的基线。 [同名重建](integration/artifacts/local/parser-round47/go-kafka-replacement/summary.json) · [同 topic 裁剪](integration/artifacts/local/parser-round47/go-same-topic-retention/summary.json)
+
+Rust 在正常写者和执行恢复扫描的客户端上核对同一原生 Topic ID。真实 Kafka 用例独立比较 Kafka 管理命令的 UUID 与 Rust 客户端结果，普通 finalized RPC 写者通过真实 PostgreSQL/Kafka 接管回归。Rust Solana 库 112 项及 Kafka transport 3 项常规用例通过。Rust 本轮的真实验收覆盖原生 UUID 与正常接管。同名重建反例由 Go 正常 owner 用例验收。 [Rust 联验](integration/artifacts/local/parser-round47/rust-authority-summary.json) · [Rust 库回归](integration/artifacts/local/parser-round47/rust-solana-final.log)
+
+首批主网解析覆盖仍为 13/16。Solana 三组主网证据、旧 Slipstream 窗口证明、独立故障域和八链同窗 SLO 继续按阶段退出条件核对。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
