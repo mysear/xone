@@ -7,10 +7,18 @@ import (
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/control"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/reducer"
 )
 
 func (s *Service) currentReferenceFresh(ref domain.SnapshotRef) bool {
 	return bootstrap.CheckTimestampMS(ref.Block.TimestampMS, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil
+}
+
+// A caller must also check canServeReference after building its response.
+func (s *Service) currentBootstrap(store *reducer.Store) (journal.Bootstrap, bool) {
+	boot, err := store.Bootstrap()
+	return boot, err == nil && s.currentReferenceFresh(boot.Snapshot.Reference)
 }
 
 // Check the committed control-plane projection without reading the chain

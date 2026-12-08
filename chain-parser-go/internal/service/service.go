@@ -1023,8 +1023,8 @@ func (s *Service) Handler() http.Handler {
 			write(w, 404, map[string]string{"error": "UNKNOWN_CHAIN"})
 			return
 		}
-		boot, e := store.Bootstrap()
-		if e != nil || !s.currentReferenceFresh(boot.Snapshot.Reference) {
+		boot, ready := s.currentBootstrap(store)
+		if !ready {
 			write(w, 503, map[string]string{"error": "BOOTSTRAP_NOT_READY"})
 			return
 		}
@@ -1222,9 +1222,7 @@ func (s *Service) Handler() http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/internal/") && s.cfg.Token != "" {
-			expected := "Bearer " + s.cfg.Token
-			got := r.Header.Get("Authorization")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			if !s.matchesAPIBearer(r.Header.Get("Authorization")) {
 				write(w, 401, map[string]string{"error": "UNAUTHORIZED"})
 				return
 			}
@@ -1232,6 +1230,11 @@ func (s *Service) Handler() http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 }
+
+func (s *Service) matchesAPIBearer(value string) bool {
+	return s.cfg.Token != "" && subtle.ConstantTimeCompare([]byte(value), []byte("Bearer "+s.cfg.Token)) == 1
+}
+
 func (s *Service) Close() {
 	s.lifecycleMu.Lock()
 	if !s.closed.CompareAndSwap(false, true) {

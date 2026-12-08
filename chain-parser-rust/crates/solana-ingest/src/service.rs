@@ -38,6 +38,8 @@ use scope_runtime::ScopeMaterial;
 mod startup_isolation;
 #[path = "service_tls_listener.rs"]
 mod tls_listener;
+#[path = "service_state_control.rs"]
+mod state_control;
 
 #[path = "service_chain_workers.rs"]
 mod chain_workers;
@@ -906,25 +908,39 @@ async fn bootstrap(
     Path(chain): Path<String>,
 ) -> std::result::Result<([(&'static str, &'static str); 1], Vec<u8>), (StatusCode, Json<Value>)> {
     s.authorize(&headers).map_err(failure)?;
-    let before = s.checked_current(&chain).await.map_err(failure)?;
-    let bytes = {
-        let store = s
-            .stores
-            .get(&chain)
-            .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?
-            .lock()
-            .map_err(|_| failure(err("STATE_LOCK_POISONED")))?;
-        let boot = store.bootstrap().map_err(failure)?;
-        if boot.snapshot.reference != before.reference {
-            return Err(failure(err("SCOPE_READY_REFERENCE_CHANGED")));
-        }
-        xone_kafka_transport::encode_bootstrap(&boot).map_err(failure)?
-    };
-    let after = s.checked_current(&chain).await.map_err(failure)?;
-    if before.reference != after.reference {
-        return Err(failure(err("SCOPE_READY_REFERENCE_CHANGED")));
-    }
+    let bytes = s
+        .checked_bootstrap(&chain, xone_kafka_transport::encode_bootstrap)
+        .await
+        .map_err(failure)?;
     Ok(([("content-type", "application/x-protobuf")], bytes))
+}
+
+impl Parser {
+    async fn checked_bootstrap<T>(
+        &self,
+        chain: &str,
+        convert: impl FnOnce(&xone_kafka_transport::Bootstrap) -> Result<T>,
+    ) -> Result<T> {
+        let before = self.checked_current(chain).await?;
+        let encoded = {
+            let store = self
+                .stores
+                .get(chain)
+                .ok_or_else(|| err("UNKNOWN_CHAIN"))?
+                .lock()
+                .map_err(|_| err("STATE_LOCK_POISONED"))?;
+            let boot = store.bootstrap()?;
+            if boot.snapshot.reference != before.reference {
+                return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
+            }
+            convert(&boot)?
+        };
+        let after = self.checked_current(chain).await?;
+        if before.reference != after.reference {
+            return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
+        }
+        Ok(encoded)
+    }
 }
 async fn baseline(
     State(s): State<Parser>,
@@ -1154,16 +1170,24 @@ pub(super) async fn serve_started_until(
     listener: tokio::net::TcpListener,
     signal: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let tls = parser
-        .config
-        .config
-        .api
-        .tls
-        .as_ref()
-        .map(|files| files.server_config(&parser.config.root))
-        .transpose();
-    let tls = match tls {
-        Ok(config) => config,
+    let listeners = async {
+        let api = &parser.config.config.api;
+        let tls = api.tls.as_ref()
+            .map(|files| files.server_config(&parser.config.root))
+            .transpose()?;
+        let grpc = match &api.state_control_listen {
+            Some(address) => {
+                let grpc_tls = tls.clone().ok_or_else(|| err("STATE_CONTROL_TLS_REQUIRED"))?;
+                let tcp = tokio::net::TcpListener::bind(address).await
+                    .map_err(|_| err("STATE_CONTROL_LISTENER_FAILED"))?;
+                Some((tcp, grpc_tls))
+            }
+            None => None,
+        };
+        Ok::<_, xone_domain::Error>((tls, grpc))
+    }.await;
+    let (tls, grpc) = match listeners {
+        Ok(listeners) => listeners,
         Err(error) => {
             parser.close().await;
             return Err(error);
@@ -1184,27 +1208,54 @@ pub(super) async fn serve_started_until(
             }
         }
     });
-    let stop = parser.stream_stop.clone();
-    let graceful = async move {
-        signal.await;
-        stop.send_replace(true);
+    let http = async {
+        let shutdown = wait_for_server_shutdown(parser.stream_stop.subscribe());
+        let result = match tls {
+            Some(config) => {
+                axum::serve(tls_listener::TlsListener::new(listener, config), parser.handler())
+                    .with_graceful_shutdown(shutdown)
+                    .await
+            }
+            None => axum::serve(listener, parser.handler())
+                .with_graceful_shutdown(shutdown)
+                .await,
+        };
+        result.map_err(|_| err("HTTP_SERVER_FAILED"))
     };
-    let result = match tls {
-        Some(config) => {
-            axum::serve(tls_listener::TlsListener::new(listener, config), parser.handler())
-                .with_graceful_shutdown(graceful)
-                .await
+    let grpc = async {
+        let shutdown = wait_for_server_shutdown(parser.stream_stop.subscribe());
+        if let Some((tcp, config)) = grpc {
+            state_control::serve(parser.clone(), tcp, config, shutdown).await
+        } else {
+            shutdown.await;
+            Ok(())
         }
-        None => axum::serve(listener, parser.handler())
-            .with_graceful_shutdown(graceful)
-            .await,
     };
-    parser.stream_stop.send_replace(true);
+    tokio::pin!(http, grpc, signal);
+    let (http_result, grpc_result) = tokio::select! {
+        _ = &mut signal => {
+            parser.stream_stop.send_replace(true);
+            tokio::join!(&mut http, &mut grpc)
+        }
+        result = &mut http => {
+            parser.stream_stop.send_replace(true);
+            (result, grpc.await)
+        }
+        result = &mut grpc => {
+            parser.stream_stop.send_replace(true);
+            (http.await, result)
+        }
+    };
     let _ = task.await;
     parser.close().await;
     parser.logger.flush();
-    result.map_err(|_| err("HTTP_SERVER_FAILED"))
+    http_result.and(grpc_result)
 }
+
+async fn wait_for_server_shutdown(mut stop: tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -1266,6 +1317,13 @@ struct EnsureScopeRequest {
     pool_ids: Vec<String>,
     expected_online_generation: u64,
 }
+
+struct EnsureScopeOutcome {
+    reference: xone_domain::SnapshotRef,
+    pool_ids: Vec<String>,
+    strict_historical_bank_proof: bool,
+}
+
 async fn ensure_pool_scope(
     State(s): State<Parser>,
     Path(chain): Path<String>,
@@ -1284,10 +1342,28 @@ async fn ensure_pool_scope(
             Ok(b) => b,
             Err(_) => return failure(StatusCode::BAD_REQUEST, "INVALID_POOL_SCOPE"),
         };
-    let mut requested: EnsureScopeRequest = match serde_json::from_slice(&body) {
+    let requested: EnsureScopeRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => return failure(StatusCode::BAD_REQUEST, "INVALID_POOL_SCOPE"),
     };
+    match ensure_scope(&s, chain, requested).await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({"ready":true,"scope":"PARSER_STATE_SCOPE","pool_ids":outcome.pool_ids,"snapshot_ref":outcome.reference,"history_blocks_readiness":false,"strict_historical_bank_proof":outcome.strict_historical_bank_proof})),
+        ),
+        Err((status, error)) => failure(status, &error.0),
+    }
+}
+
+async fn ensure_scope(
+    s: &Parser,
+    chain: String,
+    mut requested: EnsureScopeRequest,
+) -> std::result::Result<EnsureScopeOutcome, (StatusCode, xone_domain::Error)> {
+    let failure = |code, reason: &str| Err((code, err(reason)));
+    if !s.started.load(Ordering::Acquire) {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "PARSER_NOT_STARTED");
+    }
     if requested.pool_ids.is_empty() || requested.pool_ids.len() > 1024 {
         return failure(StatusCode::BAD_REQUEST, "INVALID_POOL_SCOPE");
     }
@@ -1414,7 +1490,7 @@ async fn ensure_pool_scope(
         }
         // Source reads already have their own budget. Once publication starts,
         // retain the actor until Kafka's bounded transaction settles, including
-        // when the HTTP waiter is dropped. Never timeout/drop a publish future.
+        // when the request waiter is dropped. Never timeout/drop a publish future.
         let recovery = s.clone();
         let recovery_chain = config.clone();
         let task = spawn_owned_scope_recovery(actor.take().expect("scope actor"), async move {
@@ -1468,12 +1544,11 @@ async fn ensure_pool_scope(
     }
     let _actor = actor;
     requested.pool_ids.sort();
-    (
-        StatusCode::OK,
-        Json(
-            json!({"ready":true,"scope":"PARSER_STATE_SCOPE","pool_ids":requested.pool_ids,"snapshot_ref":snapshot.reference,"history_blocks_readiness":false,"strict_historical_bank_proof":s.source.is_none() && s.config.config.yellowstone.contains_key(&chain)}),
-        ),
-    )
+    Ok(EnsureScopeOutcome {
+        reference: snapshot.reference,
+        pool_ids: requested.pool_ids,
+        strict_historical_bank_proof: s.source.is_none() && s.config.config.yellowstone.contains_key(&chain),
+    })
 }
 
 #[cfg(test)]

@@ -75,6 +75,14 @@ func DecodeFrame(raw []byte) (Frame, error) {
 	return Frame{SchemaVersion: f.SchemaVersion, UnitID: f.UnitId, Kind: f.Kind, Reference: r, PayloadSHA256: hex.EncodeToString(f.PayloadSha256), PayloadBytes: f.PayloadBytes, ChunkCount: f.ChunkCount, ChunkIndex: f.ChunkIndex, DataHex: hex.EncodeToString(f.Data)}, nil
 }
 func EncodeBootstrap(b Bootstrap) ([]byte, error) {
+	wire, err := BootstrapToProto(b)
+	if err != nil {
+		return nil, err
+	}
+	return proto.MarshalOptions{Deterministic: true}.Marshal(wire)
+}
+
+func BootstrapToProto(b Bootstrap) (*pb.OwnerBootstrap, error) {
 	s, e := domain.SnapshotToProto(b.Snapshot)
 	if e != nil {
 		return nil, e
@@ -82,7 +90,7 @@ func EncodeBootstrap(b Bootstrap) ([]byte, error) {
 	if b.Cursor.Partition != 0 || b.Cursor.Topic == "" || b.Cursor.Offset < 1 {
 		return nil, errors.New("BOOTSTRAP_CURSOR_IDENTITY")
 	}
-	return proto.MarshalOptions{Deterministic: true}.Marshal(&pb.OwnerBootstrap{Snapshot: s, Cursor: &pb.JournalCursor{Topic: b.Cursor.Topic, Partition: b.Cursor.Partition, NextOffset: b.Cursor.Offset}})
+	return &pb.OwnerBootstrap{Snapshot: s, Cursor: &pb.JournalCursor{Topic: b.Cursor.Topic, Partition: b.Cursor.Partition, NextOffset: b.Cursor.Offset}}, nil
 }
 
 // CanonicalHash binds the public deterministic protobuf, not private JSON nil

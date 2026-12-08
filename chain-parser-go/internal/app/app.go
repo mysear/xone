@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"google.golang.org/grpc"
 	"xone/chain-parser-go/internal/analysis"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/observability"
@@ -52,6 +54,25 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 		return e
 	}
 	defer s.Close()
+	var stateControl *grpc.Server
+	var stateListener net.Listener
+	stateControlStopped := false
+	if addr := cfg.Config.API.StateControlListen; addr != "" {
+		stateControl, e = s.NewStateControlServer(transport)
+		if e != nil {
+			return e
+		}
+		stateListener, e = net.Listen("tcp", addr)
+		if e != nil {
+			return fmt.Errorf("STATE_CONTROL_LISTENER_FAILED")
+		}
+		defer stateListener.Close()
+		defer func() {
+			if !stateControlStopped {
+				go stateControl.Stop()
+			}
+		}()
+	}
 	if e = s.Start(ctx); e != nil {
 		return e
 	}
@@ -60,6 +81,7 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 		writeTimeout = 5 * time.Second
 	}
 	server := &http.Server{Addr: cfg.Config.API.Listen, Handler: s.Handler(), TLSConfig: transport, ReadHeaderTimeout: time.Duration(cfg.Config.Journal.TimeoutMS) * time.Millisecond, ReadTimeout: 5 * time.Second, WriteTimeout: writeTimeout, MaxHeaderBytes: 16384}
+	defer server.Close()
 	fail := make(chan error, 1)
 	go func() {
 		listener, err := net.Listen("tcp", server.Addr)
@@ -69,6 +91,10 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 		}
 		fail <- serveAPI(server, listener)
 	}()
+	stateFail := make(chan error, 1)
+	if stateControl != nil {
+		go func() { stateFail <- stateControl.Serve(stateListener) }()
+	}
 	ticker := time.NewTicker(time.Duration(cfg.Config.Journal.PollMS) * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -76,10 +102,26 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 		case <-ctx.Done():
 			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			return server.Shutdown(shutdown)
+			if stateControl == nil {
+				return server.Shutdown(shutdown)
+			}
+			stateStopped := make(chan struct{})
+			go func() {
+				stopStateControl(shutdown, stateControl)
+				close(stateStopped)
+			}()
+			err := server.Shutdown(shutdown)
+			<-stateStopped
+			stateControlStopped = true
+			return err
 		case e := <-fail:
 			if e != http.ErrServerClosed {
 				return fmt.Errorf("HTTP_LISTENER_FAILED")
+			}
+			return nil
+		case e := <-stateFail:
+			if e != nil && e != grpc.ErrServerStopped {
+				return fmt.Errorf("STATE_CONTROL_LISTENER_FAILED")
 			}
 			return nil
 		case <-ticker.C:
@@ -87,6 +129,21 @@ func run(parent context.Context, cfg *config.Snapshot, owner func() (*service.Se
 		case <-s.Wake():
 			s.ScheduleWebsocketTicks()
 		}
+	}
+}
+
+func stopStateControl(ctx context.Context, server *grpc.Server) {
+	done := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		// Force-close transports even if a graceful drain is still awaiting a
+		// handler. Do not extend the process shutdown deadline.
+		go server.Stop()
 	}
 }
 

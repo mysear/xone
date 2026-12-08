@@ -61,6 +61,7 @@
   },
   "api": {
     "listen": "127.0.0.1:8092",
+    "state_control_listen": "127.0.0.1:8192",
     "tls": {
       "ca_file": "/run/secrets/parser-client-ca.pem",
       "cert_file": "/run/secrets/parser-server-cert.pem",

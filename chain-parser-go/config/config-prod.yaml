@@ -66,6 +66,7 @@
   },
   "api": {
     "listen": "127.0.0.1:8091",
+    "state_control_listen": "127.0.0.1:8191",
     "max_body_bytes": 1048576,
     "requests_per_minute": 120,
     "auth_token": "",

@@ -73,6 +73,16 @@ impl TlsFiles {
             .with_client_auth_cert(chain, key)
             .map_err(|_| err("STATE_TLS_IDENTITY_INVALID"))
     }
+
+    pub fn grpc_client_config(&self, root: &Path) -> Result<tonic::transport::ClientTlsConfig> {
+        use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+        let ca = read_pem(&root.join(&self.ca_file))?;
+        let cert = read_pem(&root.join(&self.cert_file))?;
+        let key = read_pem(&root.join(&self.key_file))?;
+        Ok(ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(ca))
+            .identity(Identity::from_pem(cert, key)))
+    }
 }
 
 fn read_pem(path: &Path) -> Result<Vec<u8>> {

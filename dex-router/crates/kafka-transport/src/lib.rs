@@ -1080,6 +1080,10 @@ pub fn decode_frame(raw: &[u8]) -> Result<Frame> {
 }
 
 pub fn encode_bootstrap(b: &Bootstrap) -> Result<Vec<u8>> {
+    Ok(bootstrap_to_proto(b)?.encode_to_vec())
+}
+
+pub fn bootstrap_to_proto(b: &Bootstrap) -> Result<wire::OwnerBootstrap> {
     if b.cursor.partition != 0 || b.cursor.topic.is_empty() || b.cursor.offset < 1 {
         return Err(err("BOOTSTRAP_CURSOR_IDENTITY"));
     }
@@ -1090,14 +1094,17 @@ pub fn encode_bootstrap(b: &Bootstrap) -> Result<Vec<u8>> {
             partition: b.cursor.partition,
             next_offset: b.cursor.offset,
         }),
-    }
-    .encode_to_vec())
+    })
 }
 pub fn decode_bootstrap(raw: &[u8]) -> Result<Bootstrap> {
     if raw.len() > 64 << 20 {
         return Err(err("BOOTSTRAP_SIZE"));
     }
     let b = wire::OwnerBootstrap::decode(raw).map_err(|_| err("BOOTSTRAP_PROTOBUF"))?;
+    bootstrap_from_proto(b)
+}
+
+pub fn bootstrap_from_proto(b: wire::OwnerBootstrap) -> Result<Bootstrap> {
     let c = b.cursor.ok_or_else(|| err("BOOTSTRAP_CURSOR_REQUIRED"))?;
     if c.partition != 0 || c.topic.is_empty() || c.next_offset < 1 {
         return Err(err("BOOTSTRAP_CURSOR_IDENTITY"));

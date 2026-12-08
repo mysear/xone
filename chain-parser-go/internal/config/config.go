@@ -103,6 +103,7 @@ type API struct {
 	QuoteTimeoutMS               uint64   `json:"quote_timeout_ms"`
 	QuoteConcurrency             int      `json:"quote_concurrency"`
 	TLS                          *APITLS  `json:"tls,omitempty"`
+	StateControlListen           string   `json:"state_control_listen,omitempty"`
 }
 type APITLS struct {
 	CAFile   string `json:"ca_file"`
@@ -727,6 +728,9 @@ func (c Config) Validate(expected string) error {
 		return invalid()
 	}
 	if e := c.API.TLS.validate(c.API.AuthToken); e != nil {
+		return e
+	}
+	if e := c.API.validateStateControl(c.Service.Role); e != nil {
 		return e
 	}
 	if expected == "dex-router" && (c.Routing.MaxHops < 1 || c.Routing.MaxHops > 4 || c.Routing.MaxCandidates < 1 || c.Routing.MaxCandidates > 256 || c.Routing.MaxExpansions < 1 || c.Routing.MaxExpansions > 100000 || c.Routing.SplitParts < 1 || c.Routing.SplitParts > 100 || c.Routing.MaxSplits < 1 || c.Routing.MaxSplits > 8 || c.Routing.MaxAge == 0 || c.Routing.TTL == 0) {

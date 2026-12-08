@@ -313,6 +313,14 @@ Go 与 Rust 正常 Parser 支持使用 mTLS 的私有 HTTP 状态入口，保留
 
 此次覆盖现用的 Parser HTTP 入口及 Router 作为客户端的 owner 状态通道。设计中的 gRPC `StateControl`、Router 同行服务端 mTLS 及现场故障域和 SLO 仍待完成。此轮未取得 Base 固定历史证明或 Solana 同节点主网 Bank 的新增输入，严格主网覆盖仍为 12/16。
 
+### 解析阶段集中验收第二十六轮（2026-12-08）
+
+共享 Protobuf 契约新增私有 gRPC `StateControl` 的水位、检查点和池范围任务。Go 与 Rust 正常 Parser 使用独立私网监听、双向 TLS、Bearer 鉴权与消息限额，并复用已有 owner 门禁及范围发布流程。Router 接入直接 owner 检查点的 gRPC 路径，仍按既有规则校验 Kafka 游标、引用和所有权。 [接口契约](common/protoc/proto/dex/v1/state_control.proto) · [本地复验命令](integration/README.md#生产连接本地复验)
+
+两种语言的生成契约、共享文件检查、Go 定向回归和 Rust 私网监听及范围回归通过。三进程最终联验核对两个 gRPC 检查点的完整 protobuf 内容与 HTTPS Bootstrap 一致，并覆盖无证书、错误主机名、无 Bearer、未知链和代际前置条件。Go 实际返回已准入池范围，Rust 受控 RPC 样本明确拒绝缺少版本化来源的范围任务。Router 两链均从 `OWNER_STATE_CONTROL_AND_KAFKA` 恢复，并继续消费与 owner 一致的后继。 [最终证据](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-exact.json) · [Rust 回归](integration/artifacts/local/parser-round26.Nkk9rW6F/rust-targeted-tests.log)
+
+一次三进程联验中 Go 链恢复超时，未定位到原因。增加状态码记录后，使用同一批服务二进制的两次后续联验均通过。本轮未新增 Base 固定历史证明或 Solana 同节点主网 Bank，严格主网覆盖仍为 12/16。Router 同行服务端 mTLS、现场故障域及主网 SLO 仍待验收。 [超时记录](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-verified.log) · [通过的首次复验](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-recovery.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

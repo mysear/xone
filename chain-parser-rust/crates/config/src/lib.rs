@@ -87,6 +87,8 @@ pub struct Journal {
     pub source_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_tls: Option<TlsFiles>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub state_control_sources: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoint_peer_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -105,6 +107,8 @@ pub struct Api {
     pub listen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsFiles>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_control_listen: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1093,7 +1097,9 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
         keys.iter().any(|key| value.get(*key).is_some())
     }
 
-    if value["api"].get("tls").is_some_and(serde_json::Value::is_null)
+    if ["tls", "state_control_listen"].iter().any(|key| {
+        value["api"].get(*key).is_some_and(serde_json::Value::is_null)
+    })
         || value["journal"]
             .get("source_tls")
             .is_some_and(serde_json::Value::is_null)
@@ -1156,6 +1162,23 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
 mod role_schema_tests {
     use super::check_role_schema;
     use serde_json::json;
+
+    #[test]
+    fn state_control_listener_requires_explicit_private_ip_and_port() {
+        for address in ["127.0.0.1:8192", "10.2.1.1:8192", "[fd00::1]:8192"] {
+            assert!(super::valid_private_listener(address), "{address}");
+        }
+        for address in [
+            "0.0.0.0:8192",
+            "127.0.0.1:0",
+            "localhost:8192",
+            "203.0.113.1:8192",
+            "[::]:8192",
+            "[::ffff:127.0.0.1]:8192",
+        ] {
+            assert!(!super::valid_private_listener(address), "{address}");
+        }
+    }
 
     #[test]
     fn explicit_empty_values_do_not_bypass_role_schemas() {
@@ -1543,6 +1566,29 @@ impl Config {
                 }))
         {
             return Err(err("STATE_SOURCE_TLS_CONFIG_INVALID"));
+        }
+        if self.api.state_control_listen.as_ref().is_some_and(|listen| {
+            expected != "chain-parser-rust"
+                || self.service.role != "online"
+                || self.api.tls.is_none()
+                || listen == &self.api.listen
+                || !valid_private_listener(listen)
+        }) {
+            return Err(err("STATE_CONTROL_LISTENER_CONFIG_INVALID"));
+        }
+        if !j.state_control_sources.is_empty()
+            && (expected != "dex-router"
+                || j.transport != "kafka"
+                || j.source_tls.is_none()
+                || j.state_control_sources.iter().any(|(owner, endpoint)| {
+                    !j.source_urls.contains(owner)
+                        || checkpoint_store::validate_base_url(endpoint, false).is_err()
+                        || endpoint
+                            .strip_prefix("https://")
+                            .is_none_or(|authority| authority.contains('/'))
+                }))
+        {
+            return Err(err("STATE_CONTROL_SOURCE_CONFIG_INVALID"));
         }
         if h.solana_archive_offload
             && (expected != "chain-parser-rust" || !h.enabled || j.checkpoint_store.is_none())
@@ -3151,6 +3197,18 @@ impl Config {
         Ok(())
     }
 }
+fn valid_private_listener(listen: &str) -> bool {
+    use std::net::{IpAddr, SocketAddr};
+    let Ok(address) = listen.parse::<SocketAddr>() else {
+        return false;
+    };
+    address.port() != 0
+        && match address.ip() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+        }
+}
+
 impl ConfigSnapshot {
     pub fn resolve(&self, p: &str) -> PathBuf {
         self.root.join(p)

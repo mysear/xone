@@ -1,0 +1,35 @@
+syntax = "proto3";
+package dex.v1;
+option go_package = "xone/common/protoc/golang/dexpb";
+
+import "dex/v1/state.proto";
+
+// Parser-owner operations on the private mutual-TLS listener. Calls also
+// require the owner authorization token. Failed owner qualification produces
+// a gRPC status, rather than a replayable stale reference.
+service StateControl {
+  rpc GetWatermark(StateChainRequest) returns (StateWatermark);
+  rpc GetCheckpoint(StateChainRequest) returns (OwnerBootstrap);
+  rpc EnsurePoolScope(StateScopeRequest) returns (StateScopeResult);
+}
+
+message StateChainRequest {
+  string chain_key = 1;
+}
+
+message StateWatermark {
+  SnapshotRef reference = 1;
+  repeated HistoryGap history_gaps = 2;
+}
+
+message StateScopeRequest {
+  string chain_key = 1;
+  repeated string pool_ids = 2;
+  uint64 expected_online_generation = 3;
+}
+
+message StateScopeResult {
+  SnapshotRef reference = 1;
+  repeated string pool_ids = 2;
+  bool strict_historical_bank_proof = 3;
+}

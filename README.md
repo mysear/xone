@@ -76,6 +76,8 @@ make -C integration kafka-smoke-test
 
 解析器的私有 HTTP 状态入口通过 `api.tls` 启用 mTLS。`ca_file` 指定信任的客户端 CA，`cert_file` 和 `key_file` 指定本机服务端证书及私钥。将入口部署在私有网络并为 `/internal/` 配置 `api.auth_token`。Router 从 `journal.source_tls` 加载 Parser 服务端 CA 与专用客户端证书及私钥。`journal.source_urls` 使用与证书匹配的 HTTPS 地址，`journal.source_auth_tokens` 按每个完整地址分别配置令牌。两处 TLS 字段使用相同的文件名，路径相对于各自配置文件。 [HTTP 状态链路复验](integration/README.md#生产连接本地复验)
 
+Parser 的 gRPC `StateControl` 通过 `api.state_control_listen` 开启，沿用 `api.tls` 和 Bearer，提供水位、检查点和池范围任务。示例监听回环地址，跨容器或跨主机部署需改为实际私网接口，并让 Router 通过匹配服务端证书 SAN 的地址访问。`journal.state_control_sources` 将每个 owner HTTPS 基地址映射到独立的 HTTPS gRPC 地址。已配置映射的直接 owner 检查点通过 gRPC 获取，后续继续校验 Kafka 游标和所有权。已保留的本地、对象存储和同行恢复路径仍可使用。 [跨语言契约](common/protoc/proto/dex/v1/state_control.proto)
+
 
 限定V2 Swap事实与隔离analytics Job现按§7.9.7/§16接入同一journal，使用`service.role=analytics`、`service.mode=journal`和独立配置/state目录；完整契约、运行要求、watermark/删除修订及剩余范围见[规范化事实与分析Job](docs/TECHNICAL_REFERENCE.md#normalized-facts-and-analytics)。当前仍无ClickHouse发布或正式分析API。
 

@@ -6,6 +6,8 @@ rust-version = "1.90"
 
 [dependencies]
 prost = "=0.14.4"
+tonic = { version = "=0.14.9", default-features = false, features = ["transport", "codegen"] }
+tonic-prost = "=0.14.6"
 
 [lib]
 path = "dexpb/lib.rs"

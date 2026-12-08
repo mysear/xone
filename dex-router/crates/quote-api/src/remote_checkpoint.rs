@@ -146,6 +146,9 @@ impl Api {
         .map_err(|_| err("CHECKPOINT_DOWNLOAD_DEADLINE"))?
     }
     pub(crate) async fn owner_bootstrap(&self, source: &str, chain: &str) -> Result<Bootstrap> {
+        if let Some(endpoint) = self.owner_state_control.get(source) {
+            return self.state_control_checkpoint(endpoint, source, chain).await;
+        }
         let raw = self
             .fetch_raw(source, &format!("{source}/internal/chains/{chain}/bootstrap"))
             .await?;

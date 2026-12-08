@@ -30,6 +30,7 @@ mod local_simulation;
 mod peer_checkpoint;
 mod quote_verification;
 mod recovery_metrics;
+mod state_control;
 mod state_policy;
 use axum::{
     body::Bytes,
@@ -311,6 +312,7 @@ pub struct Api {
     applied_cursors: AppliedCursors,
     pub config: Arc<ConfigSnapshot>,
     owner_tls_client: Option<reqwest::Client>,
+    owner_state_control: BTreeMap<String, tonic::transport::Endpoint>,
     pub replica: Arc<Replica>,
     pub logger: Logger,
     cache: Arc<Mutex<BTreeMap<String, Cached>>>,
@@ -347,6 +349,7 @@ fn state_url_in_scope(path: &str, base: &str) -> bool {
 impl Api {
     pub fn new(config: ConfigSnapshot) -> Result<Self> {
         config.config.validate("dex-router")?;
+        let owner_state_control = state_control::owner_endpoints(&config)?;
         let journal = &config.config.journal;
         let owner_tls_client = match &journal.source_tls {
             Some(tls) => Some(
@@ -424,6 +427,7 @@ impl Api {
             applied_cursors: Arc::new(Mutex::new(BTreeMap::new())),
             config: Arc::new(config),
             owner_tls_client,
+            owner_state_control,
             replica: Arc::new(Replica::new(owners)),
             logger,
             cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1610,7 +1614,12 @@ impl Api {
             }
         }
         let boot = self.owner_bootstrap(source, chain).await?;
-        self.restore_kafka_checkpoint(chain, boot, "OWNER_CHECKPOINT_AND_KAFKA")
+        let recovery_source = if self.owner_state_control.contains_key(source) {
+            "OWNER_STATE_CONTROL_AND_KAFKA"
+        } else {
+            "OWNER_CHECKPOINT_AND_KAFKA"
+        };
+        self.restore_kafka_checkpoint(chain, boot, recovery_source)
             .await
     }
     async fn restore_kafka_checkpoint(

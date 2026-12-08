@@ -29,6 +29,10 @@
       "cert_file": "/run/secrets/router-client-cert.pem",
       "key_file": "/run/secrets/router-client-key.pem"
     },
+    "state_control_sources": {
+      "https://chain-parser-go:8091": "https://chain-parser-go:8191",
+      "https://chain-parser-rust:8092": "https://chain-parser-rust:8192"
+    },
     "poll_interval_ms": 200,
     "request_timeout_ms": 2000,
     "max_payload_bytes": 8388608,

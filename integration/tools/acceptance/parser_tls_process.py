@@ -18,10 +18,10 @@ from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Requ
 from configuration import config_for, save_config
 from parser_field_sampler import atomic_json
 from r01_public_catalog_solana_process import archived_live_bank_inputs, free_port, make_configs, read_http
-from r01_public_catalog_solana_rebuild import require
+from r01_public_catalog_solana_rebuild import VerificationError, require
 from r04_solana_head_first_recovery import RecoveryBankRPC, await_http, running
 from reorg_smoke import Chain, GENESIS, POOL, TOKEN0, TOKEN1
-from tls_authority_fixture import TLSAuthorityFixture
+from tls_authority_fixture import TLSAuthorityFixture, private_file
 
 
 def endpoint(stack, server):
@@ -131,7 +131,7 @@ def verify_owner_http(config, chain, context, ca_only, expected):
                 bootstrap_http_status=bootstrap['http_status'], bootstrap_sha256=bootstrap['body_sha256'])
 
 
-def owner_bootstrap_sources(path, chains):
+def owner_bootstrap_sources(path, chains, recovery_source):
     expected = set(chains)
     sources = {}
     deadline = time.monotonic() + 4
@@ -147,14 +147,38 @@ def owner_bootstrap_sources(path, chains):
                 continue
             if isinstance(event, dict) and event.get('event') == 'quote_scope_restored':
                 fields = event['fields']
-                if fields.get('source') == 'OWNER_CHECKPOINT_AND_KAFKA' and fields.get('chain_key') in expected:
+                if fields.get('source') == recovery_source and fields.get('chain_key') in expected:
                     sources[fields['chain_key']] = fields['source']
                     if sources.keys() == expected:
                         return sources
     require(False, 'router-did-not-recover-both-chains-from-owner-bootstrap')
 
 
-def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False):
+def verify_state_control(binary, workdir, config, client, control_origin, expected):
+    chain = config['chains'][0]
+    chain_key = chain['key']
+    require(len(chain['pools']) == 1, f'{chain_key}:probe-expects-one-pool')
+    topic = config['journal']['kafka']['topics'][chain_key]
+    with tempfile.TemporaryDirectory(prefix='state-control-probe-', dir=workdir) as temp:
+        request_path = private_file(Path(temp) / 'input.json', json.dumps({
+            'owner_origin': origin(config), 'control_origin': control_origin,
+            'token': config['api']['auth_token'], 'tls': client, 'pool_id': chain['pools'][0]['id'],
+            'topic': topic, 'reference': expected,
+        }))
+        with tempfile.TemporaryFile() as recorded:
+            result = subprocess.run([binary, '--input', request_path], stdout=recorded,
+                                    stderr=subprocess.STDOUT, timeout=30)
+            recorded.seek(0)
+            raw = recorded.read((64 << 10) + 1)
+    require(len(raw) <= 64 << 10, f'{chain_key}:state-control-probe-report-size')
+    require(result.returncode == 0, f'{chain_key}:state-control-probe:{raw.decode(errors="replace")[:300]}')
+    report = json.loads(raw)
+    require(report.get('scope') == 'LOCAL_CONTROLLED_STATE_CONTROL_PROBE' and report.get('reference') == expected
+            and report.get('cursor', {}).get('topic') == topic, f'{chain_key}:state-control-probe-report-context')
+    return report
+
+
+def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False, state_control_probe=None):
     evm = Chain()
     bank = RecoveryBankRPC('cpmm', **inputs)
     bank.advance(1)
@@ -182,6 +206,14 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False):
         context, ca_only = tls_context(client), tls_context(client, client_certificate=False)
     sources = {origin(rust): rust_token, origin(go): go_token}
     router['journal'].update(source_urls=list(sources), source_auth_tokens=sources)
+    control_sources = {}
+    if state_control_probe:
+        for config in (go, rust):
+            listen_port = free_port()
+            config['api']['state_control_listen'] = f'127.0.0.1:{listen_port}'
+            control_sources[origin(config)] = f'https://localhost:{listen_port}'
+        router['journal']['state_control_sources'] = control_sources
+        router['logging']['level'] = 'debug'
     router['journal']['kafka'].update(infra.kafka_fields('router'), transaction_timeout_ms=5000)
     router['control']['min_commit_remaining_ms'] = 8000
     evm_chain = go['chains'][0]['key']
@@ -199,6 +231,7 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False):
             check_config(binaries[role], root / f'{role}-mixed-pg', mixed_pg, expected[role])
     if owner_http_mtls:
         downgraded = copy.deepcopy(router)
+        downgraded['journal'].pop('state_control_sources', None)
         source = downgraded['journal']['source_urls'][0]
         plaintext = source.replace('https://', 'http://', 1)
         downgraded['journal']['source_urls'][0] = plaintext
@@ -206,6 +239,7 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False):
         check_config(binaries['router'], root / 'router-plaintext-owner', downgraded,
                      'STATE_SOURCE_TLS_CONFIG_INVALID')
         without_token = copy.deepcopy(router)
+        without_token['journal'].pop('state_control_sources', None)
         del without_token['journal']['source_auth_tokens'][source]
         check_config(binaries['router'], root / 'router-no-owner-token', without_token,
                      'STATE_SOURCE_TLS_CONFIG_INVALID')
@@ -219,11 +253,35 @@ def exercise(binaries, root, stack, inputs, infra, *, owner_http_mtls=False):
     if owner_http_mtls:
         evidence['owner_https'] = {role: verify_owner_http(profiles[role], chain, context, ca_only, initial[role])
                                    for role, chain in chains.items()}
+    if state_control_probe:
+        evidence['state_control'] = {
+            role: verify_state_control(state_control_probe, root, profiles[role], client,
+                                       control_sources[origin(profiles[role])], initial[role])
+            for role in chains
+        }
     replica = stack.enter_context(running(str(binaries['router']), root / 'router', router))
-    for role, chain in chains.items():
-        status(replica, router, chain, f'{role}-router-initial', lambda ref: ref == initial[role])
+    try:
+        for role, chain in chains.items():
+            status(replica, router, chain, f'{role}-router-initial', lambda ref: ref == initial[role])
+    except VerificationError as error:
+        if state_control_probe:
+            log = root / 'router' / 'process.log'
+            rows = []
+            with log.open('rb') as stream:
+                stream.seek(max(0, log.stat().st_size - 65_536))
+                for line in stream.read().splitlines():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        continue
+            failures = sorted({(row.get('fields', {}).get('chain_key', ''),
+                               row.get('fields', {}).get('error_code', '')) for row in rows
+                               if row.get('event') == 'kafka_restore_source_unavailable'})
+            raise VerificationError(f'{error}:router-recovery-codes:{failures}') from error
+        raise
     if owner_http_mtls:
-        evidence['router_initial_recovery'] = owner_bootstrap_sources(root / 'router' / 'process.log', chains.values())
+        recovery = 'OWNER_STATE_CONTROL_AND_KAFKA' if state_control_probe else 'OWNER_CHECKPOINT_AND_KAFKA'
+        evidence['router_initial_recovery'] = owner_bootstrap_sources(root / 'router' / 'process.log', chains.values(), recovery)
 
     evm.head += 2
     bank.advance(1)
@@ -245,22 +303,32 @@ def main():
         parser.add_argument(f'--{role}', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--owner-http-mtls', action='store_true', help='also exercise Parser HTTPS and Router client authentication')
+    parser.add_argument('--state-control-probe', type=Path, help='add actual StateControl gRPC checks in owner HTTPS mode')
     args = parser.parse_args()
+    if args.state_control_probe and not args.owner_http_mtls:
+        parser.error('--state-control-probe requires --owner-http-mtls')
     if args.owner_http_mtls:
         require(not args.output.exists() and not args.output.is_symlink(), 'owner-http-report-path-must-be-new')
     binaries = {role: getattr(args, role).resolve(strict=True) for role in ('go', 'rust', 'router')}
+    probe = args.state_control_probe.resolve(strict=True) if args.state_control_probe else None
+    if probe:
+        binaries['state_control_probe'] = probe
     identities = {role: sha256(path.read_bytes()).hexdigest() for role, path in binaries.items()}
     with tempfile.TemporaryDirectory(prefix='xone-parser-tls-process-') as temp, ExitStack() as stack:
         infra = stack.enter_context(TLSAuthorityFixture(owner_http_tls=args.owner_http_mtls))
         inputs = stack.enter_context(archived_live_bank_inputs())
-        observations = exercise(binaries, Path(temp), stack, inputs, infra, owner_http_mtls=args.owner_http_mtls)
+        observations = exercise(binaries, Path(temp), stack, inputs, infra, owner_http_mtls=args.owner_http_mtls,
+                                state_control_probe=probe)
     require(all(sha256(path.read_bytes()).hexdigest() == identities[role] for role, path in binaries.items()),
             'binary-changed-during-transport-acceptance')
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    scope = 'LOCAL_CONTROLLED_OWNER_HTTP_MTLS' if args.owner_http_mtls else 'LOCAL_CONTROLLED_MTLS'
+    if probe:
+        scope = 'LOCAL_CONTROLLED_STATE_CONTROL_MTLS'
+    else:
+        scope = 'LOCAL_CONTROLLED_OWNER_HTTP_MTLS' if args.owner_http_mtls else 'LOCAL_CONTROLLED_MTLS'
     atomic_json(args.output, {'scope': scope, 'verdict': 'PASS',
                               'binary_sha256': identities, **observations})
-    print(json.dumps({'verdict': 'PASS', 'scope': scope, 'roles': sorted(binaries)}))
+    print(json.dumps({'verdict': 'PASS', 'scope': scope, 'roles': ['go', 'router', 'rust']}))
 
 
 if __name__ == '__main__':

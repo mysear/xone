@@ -6,7 +6,7 @@ rust-version = "1.90"
 publish = false
 
 [dependencies]
-prost-build = "=0.14.4"
+tonic-prost-build = "=0.14.6"
 
 [[bin]]
 name = "xone-proto-generator"

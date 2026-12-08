@@ -3,10 +3,35 @@ package config
 import (
 	"crypto/tls"
 	"errors"
+	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 
 	"xone/chain-parser-go/internal/mtls"
 )
+
+func (k API) validateStateControl(role string) error {
+	if k.StateControlListen == "" {
+		return nil
+	}
+	if k.TLS == nil || role != "online" {
+		return errors.New("STATE_CONTROL_TLS_REQUIRED")
+	}
+	if len(k.AuthToken) < 24 || len(k.AuthToken) > 8192 || strings.IndexFunc(k.AuthToken, func(r rune) bool {
+		return r < '!' || r > '~'
+	}) >= 0 {
+		return errors.New("STATE_CONTROL_AUTH_REQUIRED")
+	}
+	host, port, err := net.SplitHostPort(k.StateControlListen)
+	ip, ipErr := netip.ParseAddr(host)
+	number, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || ipErr != nil || portErr != nil || number == 0 || ip.Zone() != "" || ip.Is4In6() ||
+		(!ip.IsLoopback() && !ip.IsPrivate()) || k.StateControlListen == k.Listen {
+		return errors.New("STATE_CONTROL_PRIVATE_LISTEN_REQUIRED")
+	}
+	return nil
+}
 
 func (k *APITLS) validate(token string) error {
 	if k == nil {
