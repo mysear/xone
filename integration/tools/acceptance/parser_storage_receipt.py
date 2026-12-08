@@ -21,12 +21,16 @@ ROLES = ('go-parser', 'rust-parser')
 MOUNT_ESCAPES = {'040': ' ', '011': '\t', '012': '\n', '134': '\\'}
 CONTAINER_LEAF = re.compile(r'(?:docker|cri-containerd|containerd|crio)-([0-9a-f]{64})\.scope|([0-9a-f]{64})')
 CHAIN_KEY = re.compile(r'(?:evm:[1-9][0-9]*|solana:[A-Za-z0-9_-]+)')
+NVME_NAMESPACE = re.compile(r'(nvme[0-9]+)n[1-9][0-9]*')
+NVME_PARTITION = re.compile(r'(nvme[0-9]+n[1-9][0-9]*)p([1-9][0-9]*)')
+EBS_VOLUME_SERIAL = re.compile(rb'vol-?([0-9a-f]{8}|[0-9a-f]{17})')
 WHOLE_FILE_LOCK = re.compile(rb'lock:\s+[0-9]+:\s+(FLOCK|POSIX)\s+ADVISORY\s+WRITE\s+([0-9]+)'
                              rb'\s+([0-9a-f]+):([0-9a-f]+):([0-9]+)\s+0\s+EOF')
 MAX_FD_SCAN = 65_536
 MAX_LOCK_FD_SCAN = 64
 MAX_FDINFO_BYTES = 16 << 10
 MAX_PROCESS_STATUS_BYTES = 64 << 10
+MAX_SYSFS_VALUE_BYTES = 128
 
 
 def directory_components(path):
@@ -213,7 +217,43 @@ def observe_mount(proc, process, root, directory, state_path):
     return public, comparison
 
 
-def capture_storage(candidate, manifest_sha256, role, pid, address, port, state_path, *, chain_key=None):
+def sysfs_value(path):
+    with path.open('rb') as stream:
+        value = stream.read(MAX_SYSFS_VALUE_BYTES + 1)
+    require(0 < len(value) <= MAX_SYSFS_VALUE_BYTES, 'PARSER_STORAGE_EBS_NVME_DEVICE')
+    return value.strip()
+
+
+def observe_ebs_nvme_volume(sysfs, major, minor):
+    """Return the EBS volume ID and kernel identity for a directly mounted device."""
+    try:
+        sysfs = sysfs.resolve(strict=True)
+        number = f'{major}:{minor}'
+        device = (sysfs / 'dev/block' / number).resolve(strict=True)
+        devices = sysfs / 'devices'
+        require(devices in device.parents and devices / 'virtual' not in device.parents
+                and sysfs_value(device / 'dev') == number.encode('ascii'), 'PARSER_STORAGE_EBS_NVME_DEVICE')
+        partition = NVME_PARTITION.fullmatch(device.name)
+        namespace = device
+        if partition is not None:
+            namespace = device.parent
+            require(namespace.name == partition[1] and sysfs_value(device / 'partition') == partition[2].encode('ascii'),
+                    'PARSER_STORAGE_EBS_NVME_DEVICE')
+        nvme = NVME_NAMESPACE.fullmatch(namespace.name)
+        controller = namespace.parent
+        require(nvme is not None and controller.name == nvme[1], 'PARSER_STORAGE_EBS_NVME_DEVICE')
+        require(sysfs_value(controller / 'model') == b'Amazon Elastic Block Store', 'PARSER_STORAGE_EBS_NVME_MODEL')
+        serial = EBS_VOLUME_SERIAL.fullmatch(sysfs_value(controller / 'serial'))
+        require(serial is not None, 'PARSER_STORAGE_EBS_NVME_VOLUME_ID')
+        device_info, controller_info = device.stat(), controller.stat()
+    except (OSError, RuntimeError) as error:
+        raise ValueError('PARSER_STORAGE_EBS_NVME_DEVICE') from error
+    return 'vol-' + serial[1].decode('ascii'), (device, device_info.st_dev, device_info.st_ino,
+                                               controller_info.st_dev, controller_info.st_ino)
+
+
+def capture_storage(candidate, manifest_sha256, role, pid, address, port, state_path, *, chain_key=None, ebs_nvme=False):
+    require(not ebs_nvme or chain_key is not None, 'PARSER_STORAGE_EBS_NVME_CHAIN_REQUIRED')
     require(platform.system() == 'Linux', 'PARSER_STORAGE_LINUX_REQUIRED')
     require(role in ROLES and type(pid) is int and pid > 0 and type(port) is int and 1 <= port <= 65535,
             'PARSER_STORAGE_CAPTURE_ARGUMENTS')
@@ -222,18 +262,24 @@ def capture_storage(candidate, manifest_sha256, role, pid, address, port, state_
     components = directory_components(state_path)
     address = listener_address(address)
     proc = Path('/proc')
+    sysfs = Path('/sys')
     process = proc / str(pid)
     started = time.time_ns()
     identity = process_identity(proc, process, address, port)
     with open_state_directory(process, components) as (root, directory), open_chain_lock(directory, chain_key) as target:
         before = observe_mount(proc, process, root, directory, state_path)
+        ebs_before = (observe_ebs_nvme_volume(sysfs, before[0]['device_major'], before[0]['device_minor'])
+                      if ebs_nvme else None)
         lock_before = observe_chain_lock(proc, process, pid, target, before[0]) if target is not None else None
         runtime = capture_runtime(candidate, manifest_sha256, role, pid, str(address), port)
         with (open_state_directory(process, components) as (new_root, new_directory),
               open_chain_lock(new_directory, chain_key) as new_target):
             after = observe_mount(proc, process, new_root, new_directory, state_path)
             lock_after = observe_chain_lock(proc, process, pid, new_target, after[0]) if new_target is not None else None
+            ebs_after = (observe_ebs_nvme_volume(sysfs, after[0]['device_major'], after[0]['device_minor'])
+                         if ebs_nvme else None)
         require(lock_before == lock_after, 'PARSER_STORAGE_LOCK_CHANGED')
+        require(ebs_before == ebs_after, 'PARSER_STORAGE_EBS_NVME_CHANGED')
         require(before == after and runtime['process'] == dict(pid=pid, **identity)
                 and identity == process_identity(proc, process, address, port), 'PARSER_STORAGE_PROCESS_OR_MOUNT_CHANGED')
     finished = time.time_ns()
@@ -243,6 +289,8 @@ def capture_storage(candidate, manifest_sha256, role, pid, address, port, state_
     if lock_before is not None:
         _, inode, kind = lock_before
         receipt.update(version=2, chain_key=chain_key, kv_lock_inode=inode, kv_lock_kind=kind)
+    if ebs_before is not None:
+        receipt.update(version=3, ebs_nvme_volume_id=ebs_before[0])
     return receipt
 
 
@@ -256,11 +304,12 @@ def main():
     cli.add_argument('--port', type=int, required=True)
     cli.add_argument('--state-path', required=True)
     cli.add_argument('--chain-key', help='also verify the running owner holds this chain KV lock')
+    cli.add_argument('--ebs-nvme', action='store_true', help='also bind the chain KV lock device to its EC2 EBS NVMe volume')
     args = cli.parse_args()
     try:
         candidate = read_build_manifest(args.manifest, args.manifest_sha256)
         receipt = capture_storage(candidate, args.manifest_sha256, args.role, args.pid, args.address, args.port,
-                                  args.state_path, chain_key=args.chain_key)
+                                  args.state_path, chain_key=args.chain_key, ebs_nvme=args.ebs_nvme)
     except (OSError, IndexError, StopIteration):
         print('PARSER_STORAGE_OBSERVATION_UNAVAILABLE', file=sys.stderr)
         return 1

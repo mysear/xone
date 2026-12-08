@@ -23,6 +23,8 @@ VOLUME_FIELDS = {'csi_driver', 'volume_handle', 'disk_id', 'storage_domain', 'pr
 MOUNT_FIELDS = {'version', 'scope', 'runtime', 'state_path', 'mount_path', 'mount_id', 'mount_namespace',
                 'device_major', 'device_minor', 'filesystem', 'observation_unix_ns', 'container_id'}
 KV_FIELDS = {'chain_key', 'kv_lock_inode', 'kv_lock_kind'}
+EBS_VOLUME = r'vol-(?:[a-f0-9]{8}|[a-f0-9]{17})'
+EBS_DRIVER = 'ebs.csi.aws.com'
 
 
 def identifier(value):
@@ -102,9 +104,11 @@ def runtime_period_for_wire(periods, wire, clock):
 
 def bind_mount(raw, pod, approved, period, runtime, manifest_sha256, candidate, chain_key):
     version = raw.get('version') if isinstance(raw, dict) else None
-    uses_kv_lock = uint(version, 2, 2)
+    uses_kv_lock = uint(version, 2, 3)
     expected = MOUNT_FIELDS | KV_FIELDS if uses_kv_lock else MOUNT_FIELDS
-    require(fields(raw, expected) and uint(version, 1, 2) and raw['scope'] == 'LINUX_PARSER_STATE_MOUNT'
+    if version == 3:
+        expected |= {'ebs_nvme_volume_id'}
+    require(fields(raw, expected) and uint(version, 1, 3) and raw['scope'] == 'LINUX_PARSER_STATE_MOUNT'
             and uint(raw['mount_id'], 1) and uint(raw['mount_namespace'], 1)
             and uint(raw['device_major']) and uint(raw['device_minor'])
             and identifier(raw['filesystem']) and raw['filesystem'] not in ('tmpfs', 'ramfs', 'overlay', 'rootfs')
@@ -115,6 +119,9 @@ def bind_mount(raw, pod, approved, period, runtime, manifest_sha256, candidate, 
     if uses_kv_lock:
         require(raw['chain_key'] == chain_key and uint(raw['kv_lock_inode'], 1)
                 and raw['kv_lock_kind'] in ('FLOCK', 'POSIX'), 'FIELD_PLACEMENT_KV_LOCK')
+    if version == 3:
+        require(pod['csi_driver'] == EBS_DRIVER and matches(EBS_VOLUME, raw['ebs_nvme_volume_id'])
+                and raw['ebs_nvme_volume_id'] == pod['volume_handle'], 'FIELD_PLACEMENT_EBS_NVME_VOLUME')
     actual = validate_receipt(raw['runtime'], candidate, manifest_sha256)
     require(all(actual[key] == runtime[key] for key in ('process', 'listener', 'role', 'executable', 'machine'))
             and pod['boot_id'] == runtime['process']['boot_id'] and pod['pod_ip'] == period['tls_peer_ip']
@@ -183,14 +190,18 @@ def verify_parser_placement(approval_path, approval_sha256, capture, report, man
                                   receipts[period['before_sha256']], manifest_sha256, candidate, report['chain_key'])
         require(not requires_kv or uses_kv_lock, 'FIELD_PLACEMENT_KV_REQUIRED')
     if requires_kv:
-        mount_identity = (MOUNT_FIELDS | KV_FIELDS) - {'runtime', 'observation_unix_ns'}
-        require(all(mounts['new'][key] == mounts['survivor'][key] for key in mount_identity),
-                'FIELD_PLACEMENT_SURVIVOR_KV_CHANGED')
+        current_mount, survivor_mount = ({key: value for key, value in mounts[name].items()
+                                         if key not in ('runtime', 'observation_unix_ns')}
+                                        for name in ('new', 'survivor'))
+        require(current_mount == survivor_mount, 'FIELD_PLACEMENT_SURVIVOR_KV_CHANGED')
     verify_inventory_times(pre, survivor, provider, mounts, capture, sides, approval)
     return dict(version=approval['version'], scope='FIELD_PARSER_PLACEMENT', approval_sha256=approval_sha256,
                 parser_placement_verified=True, parser_kv_mount_verified=requires_kv, cluster_id=cluster, domains=domains,
+                ebs_nvme_mounts_verified=requires_kv and all(mount['version'] == 3 for mount in mounts.values()),
                 provider_ids={role: pod['provider_id'] for role, pod in placed.items()},
                 pod_ips={role: pod['pod_ip'] for role, pod in placed.items()},
+                volumes={role: {key: pod[key] for key in ('csi_driver', 'volume_handle')}
+                         for role, pod in placed.items()},
                 runtime_receipt_sha256=runtime_receipt_pins,
                 inventory_sha256={key: approval[key]['sha256'] for key in ('pre', 'survivor', 'infrastructure')},
                 mount_sha256={name: approval['mounts'][name]['sha256'] for name in mount_names})

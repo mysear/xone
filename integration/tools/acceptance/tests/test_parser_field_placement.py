@@ -203,7 +203,26 @@ class ParserFieldPlacementTests(unittest.TestCase):
         result = self.verify(self.pin(version=2, mounts=self.kv_mounts()))
         self.assertIs(result['parser_placement_verified'], True)
         self.assertIs(result['parser_kv_mount_verified'], True)
+        self.assertIs(result['ebs_nvme_mounts_verified'], False)
         self.assertIs(self.report['physical_fault_domains_verified'], False)
+
+    def test_binds_ebs_nvme_serial_to_approved_csi_volume_on_all_three_mounts(self):
+        mounts = self.kv_mounts()
+        for name, mount in mounts.items():
+            role = 'old' if name == 'old' else 'new'
+            mount.update(version=3, ebs_nvme_volume_id=self.instances[role]['volume_handle'])
+        result = self.verify(self.pin(version=2, mounts=mounts))
+        self.assertIs(result['ebs_nvme_mounts_verified'], True)
+        self.assertEqual(result['volumes']['old'], dict(csi_driver='ebs.csi.aws.com',
+                                                        volume_handle=self.instances['old']['volume_handle']))
+        for name in mounts:
+            changed = deepcopy(mounts)
+            changed[name]['ebs_nvme_volume_id'] = 'vol-000000000000000ff'
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'FIELD_PLACEMENT_EBS_NVME_VOLUME'):
+                self.verify(self.pin(version=2, mounts=changed))
+        mounts['survivor'] = self.kv_mounts()['survivor']
+        with self.assertRaisesRegex(ValueError, 'FIELD_PLACEMENT_SURVIVOR_KV_CHANGED'):
+            self.verify(self.pin(version=2, mounts=mounts))
 
     def test_legacy_approval_can_verify_placement_with_a_single_v2_mount(self):
         mounts = dict(self.mounts, old=self.kv_mounts()['old'])

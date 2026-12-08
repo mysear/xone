@@ -474,6 +474,14 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 
 `audit` 固定覆盖四次观察的独立 AWS 管理事件导出，封装为 `AWS_CLOUDTRAIL_MANAGEMENT_AUDIT`，包含 `version`、`event_id`、`nonce`、`covered_unix_ns` 和原始 `response.Records`。验收方确认导出的服务、账户、区域、时段及完整性。复验要求同一目标的一次跳过 OS 关机的 `StopInstances` 和一次 `StartInstances`，分别核对已停止、接管后仍停止及恢复运行的实际观察。通过后报告 `node_fault_execution_verified`，磁盘、可用区和存活服务余量仍有各自的现场验收。 [StopInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_StopInstances.html) · [CloudTrail 时间及响应字段](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html)
 
+#### 核验 EBS 数据卷摘除和复挂
+
+现场接管可为一个获批的 EBS 数据卷摘除事件传入 `--ebs-volume-fault APPROVAL SHA256`。该模式核验独立留存的材料。放置批准仍使用 `version: 2`，三份 Linux 挂载回执都用 `--chain-key "$chain_key" --ebs-nvme` 采集为 v3。Linux 采集从实际持有链 KV 锁的设备读取底层 NVMe 卷 ID，放置复验将其与各自 `ebs.csi.aws.com` 的 PV 卷标识匹配。支持直接 NVMe 设备及其直接分区。另须传入含旧主返回后持续提交的 `--writer-journal-interval`。 [EBS NVMe 卷映射](https://docs.aws.amazon.com/ebs/latest/userguide/identify-nvme-ebs-device.html)
+
+独立批准沿用 EC2 节点停启审批字段，`scope` 为 `FIELD_EBS_VOLUME_DETACH_ATTACH`。`phases` 的 `before`、`detached`、`held`、`resumed` 各包含 `instances` 和 `volumes` 两个 `{path, sha256}`。观察方分别用 `AWS_EC2_DESCRIBE_INSTANCES` 和 `AWS_EC2_DESCRIBE_VOLUMES` 封装两台实际实例和两个实际卷的原始响应，带上 `version: 1`、`event_id`、`nonce`、`observation_unix_ns` 和 `response`。采集 ACK 绑定 `detached.volumes` 原件的摘要。`audit` 固定完整的 AWS 管理事件导出，覆盖四次观察、旧主返回和新主后续采样。 [DescribeVolumes 原始字段](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-volumes.html) · [CloudTrail 事件样例](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-cloud-watch-events.html#detach-volume)
+
+两台实例的观察状态均须为运行中，且各自的 EBS 根卷与 Parser 数据卷分离。旧数据卷必须在 ACK 前观测为 `available` 且无附加，备主首次合格后复核仍保持该状态。待卷复挂至原实例和设备后，旧主须从同一 Linux boot 提供已认证的拒绝响应，新主继续提交。新主卷的实例、附加设备和附加时间须保持一致。CloudTrail 核对同一旧卷的一次 `DetachVolume` 和一次 `AttachVolume`，并检查两侧的额外卷和节点生命周期操作。通过时报告 `volume_fault_execution_verified`。磁盘 I/O 故障、可用区故障、幸存服务容量和完整现场接管结论分别取证。 [DetachVolume API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DetachVolume.html) · [AttachVolume API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AttachVolume.html)
+
 ##### 点验实际使用的链状态库
 
 为 Linux 挂载采集命令加 `--chain-key` 取得 v2 回执。该模式从目标进程打开目录，核对链专属 KV 的 `LOCK` 文件、inode、设备和挂载 ID，并用内核 `fdinfo` 确认完整文件的排他写锁由该进程持有。Go Pebble 和 Rust RocksDB 使用同一目录约定。采集仅读取路径和内核状态。 [Linux proc 文件系统](https://docs.kernel.org/6.1/filesystems/proc.html)

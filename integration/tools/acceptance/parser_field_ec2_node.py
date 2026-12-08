@@ -36,63 +36,72 @@ def target_instances(placement):
     return region, targets
 
 
-def read_provider_input(root, pin, approval, scope, window_name, limit):
+def read_provider_input(root, pin, approval, scope, window_name, limit, *, label='FIELD_EC2_NODE'):
     require(fields(pin, {'path', 'sha256'}) and isinstance(pin['path'], str) and bool(pin['path'])
-            and digest(pin['sha256']), 'FIELD_EC2_NODE_INPUT')
+            and digest(pin['sha256']), label + '_INPUT')
     raw = pinned_json(root / pin['path'], pin['sha256'], limit)
     require(fields(raw, RAW_FIELDS | {window_name}) and uint(raw['version'], 1, 1) and raw['scope'] == scope
             and raw['event_id'] == approval['event_id'] and raw['nonce'] == approval['nonce'],
-            'FIELD_EC2_NODE_INPUT_IDENTITY')
+            label + '_INPUT_IDENTITY')
     window = raw[window_name]
     require(isinstance(window, list) and len(window) == 2 and uint(window[0], 1)
-            and uint(window[1], window[0]), 'FIELD_EC2_NODE_CLOCK')
+            and uint(window[1], window[0]), label + '_CLOCK')
     return raw['response'], window
 
 
-def bind_old_return(capture, sides, placement, old_periods, runtime_receipts, resumed_addresses):
+def bind_old_return(capture, sides, placement, old_periods, runtime_receipts, resumed_addresses, *,
+                    same_boot=False, label='FIELD_EC2_NODE'):
     clock = sides['old']['clock_uncertainty_ms']
     initial = runtime_period_for_wire(old_periods, capture['old']['opening']['config'], clock)
     returned = None
     for wire in capture['old_return'].values():
-        require(wire is not None and wire.get('tls_peer_ip') in resumed_addresses, 'FIELD_EC2_NODE_RETURN_ADDRESS')
+        require(wire is not None and wire.get('tls_peer_ip') in resumed_addresses, label + '_RETURN_ADDRESS')
         period = runtime_period_for_wire(old_periods, wire, clock)
-        require(returned is None or returned == period, 'FIELD_EC2_NODE_RETURN_RUNTIME')
+        require(returned is None or returned == period, label + '_RETURN_RUNTIME')
         returned = period
     require(returned is not None and initial['before_sha256'] == placement['runtime_receipt_sha256']['old'],
-            'FIELD_EC2_NODE_RETURN_RUNTIME')
+            label + '_RETURN_RUNTIME')
     first_boot = runtime_receipts[initial['before_sha256']]['process']['boot_id']
     returned_boot = runtime_receipts[returned['before_sha256']]['process']['boot_id']
-    require(first_boot != returned_boot, 'FIELD_EC2_NODE_RETURN_BOOT')
+    require((first_boot == returned_boot) == same_boot, label + '_RETURN_BOOT')
     return returned['before_sha256']
 
 
-def verify_windows(times, audit_window, actions, capture, report, sides, uncertainty):
+def verify_provider_windows(phase_times, audit_window, action_times, capture, report, sides, uncertainty, *, label):
     event = capture['event']
     armed, ack = event['armed_ms'], event['acknowledged_ms']
     sample = next(((index, row) for index, row in enumerate(report['observations']['new']['samples'])
                    if index and row['started_ms'] >= ack and row['result'] == 'QUALIFIED'), None)
-    require(sample is not None, 'FIELD_EC2_NODE_NEW_OWNER_UNWITNESSED')
+    require(sample is not None, label + '_NEW_OWNER_UNWITNESSED')
     index, qualified = sample
     finished = qualified['started_ms'] + qualified['sample_elapsed_ms']
     returned = report['old_return']['started_ms']
     lower, upper = sampler_origin(capture, sides)
-    before, stopped, held, resumed = (times[name] for name in PHASE_STATES)
+    before, absent, held, restored = phase_times
     require(before[0] - uncertainty >= upper + (armed + 1) * NS_PER_MS
-            and stopped[1] + uncertainty <= lower + ack * NS_PER_MS
+            and absent[1] + uncertainty <= lower + ack * NS_PER_MS
             and held[0] - uncertainty >= upper + (finished + 1) * NS_PER_MS
-            and resumed[1] + uncertainty <= lower + returned * NS_PER_MS,
-            'FIELD_EC2_NODE_TAKEOVER_CLOCK')
-    require(audit_window[0] <= before[0] - uncertainty and resumed[1] + uncertainty <= audit_window[1],
-            'FIELD_EC2_NODE_AUDIT_COVERAGE')
+            and restored[1] + uncertainty <= lower + returned * NS_PER_MS, label + '_TAKEOVER_CLOCK')
+    require(audit_window[0] <= before[0] - uncertainty and restored[1] + uncertainty <= audit_window[1],
+            label + '_AUDIT_COVERAGE')
     # CloudTrail records whole-second timestamps. Compare their whole possible
     # interval rather than claiming a sub-second order from the displayed time.
-    stop, start = (actions[name]['unix_ns'] for name in ('stop', 'start'))
+    remove, restore = action_times
     second = 1000 * NS_PER_MS
-    require(before[1] + uncertainty <= stop - uncertainty
-            and stop + second + uncertainty <= stopped[0] - uncertainty
-            and stopped[1] + uncertainty <= held[0] - uncertainty
-            and held[1] + uncertainty <= start - uncertainty
-            and start + second + uncertainty <= resumed[0] - uncertainty, 'FIELD_EC2_NODE_ACTION_CLOCK')
+    require(before[1] + uncertainty <= remove - uncertainty
+            and remove + second + uncertainty <= absent[0] - uncertainty
+            and absent[1] + uncertainty <= held[0] - uncertainty
+            and held[1] + uncertainty <= restore - uncertainty
+            and restore + second + uncertainty <= restored[0] - uncertainty, label + '_ACTION_CLOCK')
+    return index
+
+
+def verify_windows(times, audit_window, actions, capture, report, sides, uncertainty):
+    index = verify_provider_windows(tuple(times[name] for name in PHASE_STATES), audit_window,
+                                    (actions['stop']['unix_ns'], actions['start']['unix_ns']),
+                                    capture, report, sides, uncertainty, label='FIELD_EC2_NODE')
+    lower, upper = sampler_origin(capture, sides)
+    stopped, held = times['stopped'], times['held']
     for old_sample in capture['old']['samples']:
         for key in ('status', 'status_after'):
             wire = old_sample[key]

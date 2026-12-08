@@ -1,5 +1,6 @@
 """Exercise Parser state mount capture against a controlled Linux listener."""
 
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -10,11 +11,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 TESTS = Path(__file__).resolve().parent
 TOOLS = TESTS.parent
 sys.path[:0] = [str(TOOLS), str(TESTS)]
+import parser_storage_receipt as storage
 from parser_build_manifest import file_identity
 from parser_storage_receipt import fdinfo_lock_kind, mount_record, process_container_id
 from test_parser_build_manifest import manifest
@@ -75,6 +78,96 @@ class StorageMountKernelProjectionTests(unittest.TestCase):
             cgroup.write_text(f'1:cpu:/docker/{container}\n2:memory:/other/{other}\n')
             with self.assertRaisesRegex(ValueError, 'PARSER_STORAGE_CGROUP_AMBIGUOUS'):
                 process_container_id(process)
+
+
+class StorageEbsNvmeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.sysfs = Path(temporary.name) / 'sys'
+        self.controller = self.sysfs / 'devices/pci0000:00/0000:00:17.0/nvme/nvme0'
+        self.namespace = self.controller / 'nvme0n1'
+        self.partition = self.namespace / 'nvme0n1p2'
+        self.partition.mkdir(parents=True)
+        self.model = self.controller / 'model'
+        self.model.write_bytes(b'Amazon Elastic Block Store               \n')
+        self.serial = self.controller / 'serial'
+        self.serial.write_bytes(b'vol01324f611e2463981\n')
+        (self.partition / 'partition').write_bytes(b'2\n')
+        self.links = self.sysfs / 'dev/block'
+        self.links.mkdir(parents=True)
+        self.add_device('259:0', self.namespace)
+        self.add_device('259:2', self.partition)
+
+    def add_device(self, number, device):
+        device.mkdir(parents=True, exist_ok=True)
+        (device / 'dev').write_text(number + '\n', encoding='ascii')
+        (self.links / number).symlink_to(device, target_is_directory=True)
+
+    def test_projects_direct_namespace_and_its_partition_using_the_same_ebs_serial(self):
+        for minor in (0, 2):
+            with self.subTest(minor=minor):
+                volume, _ = storage.observe_ebs_nvme_volume(self.sysfs, 259, minor)
+                self.assertEqual(volume, 'vol-01324f611e2463981')
+        self.serial.write_bytes(b'vol-01234567\n')
+        self.assertEqual(storage.observe_ebs_nvme_volume(self.sysfs, 259, 2)[0], 'vol-01234567')
+
+    def test_rejects_layered_devices_wrong_sysfs_device_and_unbound_partition(self):
+        self.add_device('253:0', self.sysfs / 'devices/virtual/block/dm-0')
+        (self.links / '259:3').symlink_to(self.partition, target_is_directory=True)
+        (self.partition / 'partition').write_bytes(b'3\n')
+        for device in ((253, 0), (259, 3), (259, 2)):
+            with self.subTest(device=device), self.assertRaisesRegex(ValueError, 'PARSER_STORAGE_EBS_NVME_DEVICE'):
+                storage.observe_ebs_nvme_volume(self.sysfs, *device)
+
+    def test_rejects_instance_storage_and_invalid_serial(self):
+        self.model.write_bytes(b'Amazon EC2 NVMe Instance Storage\n')
+        with self.assertRaisesRegex(ValueError, 'PARSER_STORAGE_EBS_NVME_MODEL'):
+            storage.observe_ebs_nvme_volume(self.sysfs, 259, 0)
+        self.model.write_bytes(b'Amazon Elastic Block Store\n')
+        self.serial.write_bytes(b'vol-01234g67\n')
+        with self.assertRaisesRegex(ValueError, 'PARSER_STORAGE_EBS_NVME_VOLUME_ID'):
+            storage.observe_ebs_nvme_volume(self.sysfs, 259, 0)
+
+    def capture(self, enabled, *, replace_serial=False):
+        identity = {'boot_id': 'candidate-process'}
+        mount = {'device_major': 259, 'device_minor': 2}
+        observe = storage.observe_ebs_nvme_volume
+
+        def observed_volume(_, major, minor):
+            return observe(self.sysfs, major, minor)
+
+        def runtime(*_):
+            if replace_serial:
+                self.serial.write_bytes(b'vol01324f611e2463982\n')
+            return dict(process=dict(pid=21, **identity), observation_unix_ns=[100, 110])
+
+        with (patch.object(storage.platform, 'system', return_value='Linux'),
+              patch.object(storage.time, 'time_ns', side_effect=[90, 120]),
+              patch.object(storage, 'process_identity', return_value=identity),
+              patch.object(storage, 'open_state_directory', side_effect=lambda *_: nullcontext((1, 2))),
+              patch.object(storage, 'open_chain_lock', side_effect=lambda *_: nullcontext((3, 4))),
+              patch.object(storage, 'observe_mount', return_value=(mount, 'same mount')),
+              patch.object(storage, 'observe_chain_lock', return_value=(10, 11, 'POSIX')),
+              patch.object(storage, 'observe_ebs_nvme_volume', side_effect=observed_volume) as nvme,
+              patch.object(storage, 'capture_runtime', side_effect=runtime)):
+            receipt = storage.capture_storage(None, '', ROLE, 21, ADDRESS, 9443, '/var/lib/xone',
+                                              chain_key='evm:8453', ebs_nvme=enabled)
+        self.assertEqual(nvme.call_count, 2 if enabled else 0)
+        return receipt
+
+    def test_opt_in_adds_v3_identity_and_rechecks_it_across_the_lock_observation(self):
+        legacy = self.capture(False)
+        self.assertEqual(legacy['version'], 2)
+        self.assertNotIn('ebs_nvme_volume_id', legacy)
+        versioned = self.capture(True)
+        self.assertEqual(versioned, dict(legacy, version=3, ebs_nvme_volume_id='vol-01324f611e2463981'))
+        with self.assertRaisesRegex(ValueError, 'PARSER_STORAGE_EBS_NVME_CHANGED'):
+            self.capture(True, replace_serial=True)
+
+    def test_opt_in_requires_a_chain_lock(self):
+        with self.assertRaisesRegex(ValueError, 'PARSER_STORAGE_EBS_NVME_CHAIN_REQUIRED'):
+            storage.capture_storage(None, '', ROLE, 21, ADDRESS, 9443, '/var/lib/xone', ebs_nvme=True)
 
 
 @unittest.skipUnless(platform.system() == 'Linux', 'live state mount capture requires Linux /proc')
