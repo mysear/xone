@@ -11,6 +11,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 pub mod receipt;
+#[cfg(test)]
+mod request_inventory_tests;
 #[derive(Debug)]
 pub struct SourceError(String);
 impl std::fmt::Display for SourceError {
@@ -34,16 +36,30 @@ fn key(value: &str) -> Result<[u8; 32]> {
         .map_err(|_| err("NATIVE_SOURCE_PUBKEY"))
 }
 fn read_bounded<T: serde::de::DeserializeOwned>(path: &std::path::Path, max: usize) -> Result<T> {
+    let file = std::fs::File::open(path).map_err(|_| err("NATIVE_SOURCE_IO"))?;
+    read_bounded_file(file, max)
+}
+fn read_bounded_file<T: serde::de::DeserializeOwned>(file: std::fs::File, max: usize) -> Result<T> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|_| err("NATIVE_SOURCE_IO"))?;
     let mut b = Vec::new();
-    f.take(max as u64 + 1)
+    file.take(max as u64 + 1)
         .read_to_end(&mut b)
         .map_err(|_| err("NATIVE_SOURCE_IO"))?;
     if b.len() > max {
         return Err(err("NATIVE_SOURCE_BYTE_BUDGET"));
     }
     serde_json::from_slice(&b).map_err(|_| err("NATIVE_SOURCE_SCHEMA"))
+}
+fn request_entry_disappeared(path: &std::path::Path, error: &std::io::Error) -> bool {
+    // An absent target of an existing symlink, or an absent inventory
+    // directory, must still fail closed.
+    error.kind() == std::io::ErrorKind::NotFound
+        && std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && path
+            .parent()
+            .and_then(|parent| std::fs::metadata(parent).ok())
+            .is_some_and(|metadata| metadata.is_dir())
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ManifestAccount {
@@ -1051,21 +1067,30 @@ impl Observer {
         std::fs::remove_file(staged).map_err(|_| err("NATIVE_SOURCE_GC_UNKNOWN"))
     }
     fn clean_expired_requests(&self, now: u64) -> Result<()> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let directory = &self.config.manifest_directory;
         std::fs::create_dir_all(directory).map_err(|_| err("NATIVE_SOURCE_IO"))?;
-        let mut changed = false;
         let entries = std::fs::read_dir(directory).map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        self.clean_expired_request_entries(entries, now)
+    }
+    fn clean_expired_request_entries(
+        &self,
+        entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+        now: u64,
+    ) -> Result<()> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = &self.config.manifest_directory;
+        let mut changed = false;
         for entry in entries.take(self.directory_budget()?) {
             let path = entry.map_err(|_| err("NATIVE_SOURCE_IO"))?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("request") {
                 continue;
             }
-            if !std::fs::symlink_metadata(&path)
-                .map_err(|_| err("NATIVE_SOURCE_IO"))?
-                .file_type()
-                .is_file()
-            {
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if request_entry_disappeared(&path, &error) => continue,
+                Err(_) => return Err(err("NATIVE_SOURCE_IO")),
+            };
+            if !metadata.file_type().is_file() {
                 continue;
             }
             let Ok(r) =
@@ -1142,12 +1167,19 @@ impl Observer {
     fn sessions(&self, now: u64) -> Result<Vec<SessionRequest>> {
         std::fs::create_dir_all(&self.config.manifest_directory)
             .map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        let entries = std::fs::read_dir(&self.config.manifest_directory)
+            .map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        self.sessions_from_entries(entries, now)
+    }
+    fn sessions_from_entries(
+        &self,
+        entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+        now: u64,
+    ) -> Result<Vec<SessionRequest>> {
         let mut requests = vec![];
         let mut scout: Option<SessionRequest> = None;
         let mut examined = 0;
-        for row in std::fs::read_dir(&self.config.manifest_directory)
-            .map_err(|_| err("NATIVE_SOURCE_IO"))?
-        {
+        for row in entries {
             let path = row.map_err(|_| err("NATIVE_SOURCE_IO"))?.path();
             examined += 1;
             if examined > self.directory_budget()? {
@@ -1158,11 +1190,10 @@ impl Observer {
             }
             let scouting = path.file_name().and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("scout-"));
-            let read = read_bounded(&path, self.config.max_bytes.min(4 * 1024 * 1024));
             if scouting {
                 // Discovery can use a spare session. A rejected, stale or
                 // concurrently removed request must not interrupt the owner.
-                if let Ok(candidate) = read {
+                if let Ok(candidate) = read_bounded(&path, self.config.max_bytes.min(4 * 1024 * 1024)) {
                     if self.owned_request(&path, &candidate)
                         && candidate.expires_ms > now
                         && candidate.catalog_revision == self.catalog.revision
@@ -1173,7 +1204,12 @@ impl Observer {
                 }
                 continue;
             }
-            let r: SessionRequest = read?;
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if request_entry_disappeared(&path, &error) => continue,
+                Err(_) => return Err(err("NATIVE_SOURCE_IO")),
+            };
+            let r: SessionRequest = read_bounded_file(file, self.config.max_bytes.min(4 * 1024 * 1024))?;
             if r.expires_ms <= now {
                 continue;
             }

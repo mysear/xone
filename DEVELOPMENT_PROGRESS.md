@@ -20,7 +20,7 @@
 
 [`planned_protocols`](integration/config/chain-targets.json) 定义首批必须验收的 8 条链和 16 个组合。阶段退出同时要求完成设计中归属本阶段的工作包和验收项，共用工作包在首次依赖时完成当前阶段所需部分。 [设计工作包](XONE_SYSTEM_DESIGN.md#28-实施工作包与交付验收)
 
-负责人只为当前阶段分派开发、代码审查和验收。独立窗口及外部取证可并行准备，影响同一 owner 或验收入口的改动由一人合并，再集中构建和验证。解析封版记录应包含同一发布构建的来源、各组合证据、独立故障域演练及主网 SLO。外部条件缺失时记录具体依赖，继续推进解析阶段内可独立完成的项。
+负责人只为当前阶段分派开发、代码审查和验收。独立窗口及外部取证可并行准备，影响同一 owner 或验收入口的改动由一人合并，再集中构建和验证。解析封版记录应包含同一发布构建的来源、各组合证据、独立故障域演练及主网 SLO。计算阶段从该记录读取验收快照、协议覆盖和历史缺口，封版时交付通过验收的兑换计划及其快照引用，作为真实兑换的输入。外部条件缺失时记录具体依赖，继续推进当前阶段内可独立完成的项。
 
 | 解析阶段证据输入 | 首批组合 | 已有样本 |
 |---|---|---|
@@ -202,6 +202,16 @@ Rust 正常 Yellowstone 测试首跑 38 通过、3 失败、5 忽略。三处夹
 用这一个候选复验七个留存 EVM 窗口、BSC 持久 owner 签名样本及本机 PostgreSQL/Kafka 故障演练，逐项通过。七个窗口的原始归档摘要、发布池和重启结果与先前证据吻合，五种实际执行角色的文件均与候选清单一致。备主接管实测 8,278 毫秒。后续验收接线修正仅涉及 integration 测试工具，三服务和共享协议源码仍与候选提交一致。 [候选验收汇总](integration/artifacts/local/parser-round13.BB40lW1e/candidate-stage1/summary.json)
 
 严格窗口覆盖维持 12/16。同案独立末态与重启覆盖 12/13 个 EVM 组合。Base Slipstream 仍需能为两个旧锚提供原生账户与储存证明的已授权归档；三个 Solana 组合仍需在同一主网节点上提供 Yellowstone 和冻结 Bank，另提供独立 finalized 见证与批准的池名单及交接范围。现场发布来源、物理故障域和主网 SLO 继续单独验收。
+
+### 解析阶段集中验收第十四轮（2026-12-08）
+
+Go Parser 在健康探针、链级状态、baseline、bootstrap 和两个当前 checkpoint catalog 入口统一检查在线快照的新鲜度。链级状态在过期时仍返回快照引用和历史缺口，并报告 `ready:false`。两个 catalog 等待远端读操作后重新核对引用、游标和新鲜度。历史 journal 与持久游标继续可读。Go service 整包回归用时约 12 分钟，254 项通过，9 项跳过，包含过期和健康双链的正常入口回归。 [读取端校验](chain-parser-go/internal/service/service.go) · [本轮 Go 回归](integration/artifacts/local/parser-round14.FbwlXMKM/go-service.jsonl)
+
+Solana Bank 导出器枚举 `.request` 后若其中一个会话正常注销，继续处理其他请求。整个目录缺失、悬空链接、活动请求损坏和其他 I/O 错误仍拒绝导出。真实文件枚举后的删除回归和目录消失回归通过。Bank 导出器合计 20 项通过，补全了旧 scout 用例应有的首个账户回调。正常本地 gRPC owner 导出通过，主备回放测试首次在 3 秒连接等待超时，单独复验通过。 [请求读取](chain-parser-rust/crates/bank-source/src/lib.rs) · [目录竞态回归](chain-parser-rust/crates/bank-source/src/request_inventory_tests.rs)
+
+用本轮 Go 验收程序和原始归档摘要重放已通过的 Base Uniswap V3 与 Aerodrome V2，重启及独立末态复验通过。该次定向回放覆盖 2/16，累计严格进度仍为 12/16。固定 Slipstream 及 Solana 三组继续等待原主网输入。 [本轮 Base 报告](integration/artifacts/local/parser-round14.FbwlXMKM/pinned-base-window/summary.json)
+
+用本轮普通 Go Parser 和已通过的 Rust 夹具及 Router 复验本机 PostgreSQL/Kafka，六项故障检查通过，备主接管实测 9,082 毫秒。现场采样说明明确逐链状态、独立同终局链头、新鲜度预算和故障事件的计时关系。Bank 导出器的远端回收证明不可用时，当前仍会暂停该次导出，后续需验证在目录硬预算内保留已有文件并继续导出的路径。 [本机故障报告](integration/artifacts/local/parser-round14.FbwlXMKM/local-faults.json) · [现场采样入口](integration/README.md#首批链区块解析窗口)
 
 ### 交付效率复盘（2026-12-08）
 

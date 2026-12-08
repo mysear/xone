@@ -244,6 +244,7 @@ fn replay_attests_the_native_bank_observed_during_a_short_registration_gap() {
 fn the_active_owner_exports_while_a_scout_seeds_a_new_parent_account() {
     let dir = Temp::new();
     let mut observer = observer(&dir.0);
+    observer.observe(write(10)).unwrap();
     assert!(frozen(&mut observer, 10).is_empty());
     let path = dir.0.join("scout-cpmm.request");
     request(&dir.0, "scout-cpmm");

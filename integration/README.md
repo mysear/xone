@@ -272,6 +272,10 @@ python3.11 -B integration/tools/acceptance/reorg_smoke.py --parser-only \
 
 该报告记录本次普通 Go Parser、Rust 夹具进程和 Router 的二进制摘要。演练前后摘要需一致，由汇总器再次核对实际文件。现场 Rust owner 的构建来源、主网 SLO 和物理故障域继续单独验收。
 
+现场采样时，先固定运行产物摘要、配置公开摘要、链的确认层级和获批池范围。逐链读取 `/internal/chains/{chain}/status` 核对当前快照与 ready，辅以 Go 的 `/source-status` 或 Rust 的 `/stream-status` 解释来源和提交水位。Go 的链级状态接口在未就绪时返回 HTTP 200 和 `ready:false`，故障演练应使用响应中的 ready，Rust 未就绪会返回 503。用独立同确认层级的链头校验高度和时间年龄。Solana slot 差直接记录为 slot，块数差取已验证的 block height。
+
+从经批准的故障或启动事件到首次合格快照及目标范围恢复，用同一采样端的单调时钟计时，并核对旧主隔离、错误 ready 和历史缺口。现场按设计分别提供可用区、独立存储、消息层及控制面的证据，验收采用已批准的分链窗口与新鲜度预算。
+
 ### Base Aerodrome Slipstream Swap
 
 Base Go Parser 使用 `slipstream_journal: true` 时，已准入的 `aerodrome-slipstream` 或 `aerodrome-slipstream-context` 池可发布 `base-slipstream-swaps/1`。同一范围的 Aerodrome V2 和标准 Uniswap V2、V3 事实也由此版本保留。Slipstream 的事件主题与标准 V3 相同，池归属由已准入的合约身份决定。 [Slipstream 合约事件](https://raw.githubusercontent.com/aerodrome-finance/slipstream/main/contracts/core/interfaces/pool/ICLPoolEvents.sol)
