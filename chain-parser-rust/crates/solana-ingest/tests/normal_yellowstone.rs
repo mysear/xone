@@ -3564,8 +3564,11 @@ async fn unrequested_missing_dependency_does_not_block_boot_subset() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_target_proof_projects_native_count_and_reconnects_for_scope_expansion() {
+async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     let mut h = Harness::new().await;
+    let stream = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    stream.connect_timeout_ms = 2_000;
+    stream.idle_timeout_ms = 3_000;
     let mut pool = h.catalog.pools[0].clone();
     let old = pool.id.clone();
     let id = bs58::encode([42u8; 32]).into_string();
@@ -3601,19 +3604,32 @@ async fn v2_target_proof_projects_native_count_and_reconnects_for_scope_expansio
             .contains(&json!(id)),
         "native request must use target scope"
     );
-    let mut m = h.manifest(&c, 100);
-    m.version = 2;
-    m.native_writes = m
-        .parent_accounts
-        .iter()
-        .map(|a| {
-            let mut row = a.clone();
-            row.write_slot = 100;
-            row.write_bank_id = 200;
-            row.write_version = 2;
-            row
-        })
-        .collect();
+    let native_manifest = |h: &Harness, connection: &Connection, slot| {
+        let mut manifest = h.manifest(connection, slot);
+        manifest.version = 2;
+        for account in &mut manifest.parent_accounts {
+            if let Some(previous) = h.wire_versions.get(&account.pubkey) {
+                account.write_version = *previous;
+            }
+        }
+        manifest.native_writes = manifest
+            .parent_accounts
+            .iter()
+            .cloned()
+            .map(|mut account| {
+                account.write_slot = manifest.bank.slot;
+                account.write_bank_id = manifest.bank.bank_id;
+                account.write_version += 1;
+                account
+            })
+            .collect();
+        for (final_version, row) in manifest.final_versions.iter_mut().zip(&manifest.native_writes) {
+            final_version.write_version = row.write_version;
+            final_version.account_sha256 = hex::encode(account_fingerprint(&row.account().unwrap()));
+        }
+        manifest
+    };
+    let mut m = native_manifest(&h, &c, 100);
     let mut repeated = m
         .native_writes
         .iter()
@@ -3643,6 +3659,13 @@ async fn v2_target_proof_projects_native_count_and_reconnects_for_scope_expansio
     let extra = h.accounts.remove(&id).unwrap();
     h.send_block(&c, 100, true).await;
     wait(&parser, |s| s.phase == "LIVE").await;
+
+    // The persisted predecessor is an exact native proof of the old scope.
+    let predecessor = native_manifest(&h, &c, 101);
+    h.wire_versions.insert(old.clone(), 4);
+    h.save_manifest(&predecessor);
+    h.send_block(&c, 101, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(101)).await;
     let (url, http) = api(&parser).await;
     let before: Value = baseline(&url).await.json().await.unwrap();
     assert_eq!(before["pools"].as_array().unwrap().len(), 1);
@@ -3655,7 +3678,7 @@ async fn v2_target_proof_projects_native_count_and_reconnects_for_scope_expansio
     c.send.send(Ok(bytes(6, &[]))).await.unwrap();
     let next = h.connection().await;
     assert_ne!(c.session, next.session);
-    assert_eq!(next.request.from_slot, None);
+    assert_eq!(next.request.from_slot, Some(102));
     let request: Value = serde_json::from_slice(
         &std::fs::read(
             h.directory
@@ -3670,15 +3693,57 @@ async fn v2_target_proof_projects_native_count_and_reconnects_for_scope_expansio
         .as_array()
         .unwrap()
         .contains(&json!(id)));
-    h.accounts.insert(id, extra);
+    assert!(request["scope_accounts"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(old)));
+    h.accounts.insert(id.clone(), extra);
     h.wire_versions.clear();
-    let m = h.manifest(&next, 102);
-    h.save_manifest(&m);
+    let replayed = native_manifest(&h, &next, 102);
+    let mut old_session_proof = replayed.clone();
+    old_session_proof.session_id.clone_from(&c.session);
+    h.save_manifest(&old_session_proof);
     h.send_block(&next, 102, true).await;
-    wait(&parser, |s| s.phase == "LIVE").await;
+    wait(&parser, |s| {
+        s.session_id == next.session && s.phase == "AWAITING_NATIVE_MANIFEST"
+    })
+    .await;
+    assert_eq!(baseline(&url).await.status(), 503);
+
+    h.save_manifest(&replayed);
+    wait(&parser, |s| {
+        s.session_id == next.session
+            && s.phase == "LIVE"
+            && s.published_bank_slot == Some(102)
+            && s.replay_sufficient
+    })
+    .await;
     let after: Value = baseline(&url).await.json().await.unwrap();
-    assert_eq!(after["pools"].as_array().unwrap().len(), 2);
-    assert_eq!(after["reference"]["block"]["number_or_slot"], 102);
+    let pool_ids = after["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pool| pool["pool_id"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(pool_ids, BTreeSet::from([old.as_str(), id.as_str()]));
+    let previous = &before["reference"];
+    let current = &after["reference"];
+    assert_eq!(current["block"]["number_or_slot"], 102);
+    assert_eq!(current["block"]["parent_hash"], previous["block"]["hash"]);
+    assert_eq!(current["canonical_epoch"], previous["canonical_epoch"]);
+    assert_ne!(current["scope_hash"], previous["scope_hash"]);
+    assert!(
+        current["online_generation"].as_u64().unwrap()
+            > previous["online_generation"].as_u64().unwrap()
+    );
+    assert!(current["journal_seq"].as_u64().unwrap() > previous["journal_seq"].as_u64().unwrap());
+    assert_eq!(after["history_gaps"], before["history_gaps"]);
+    let source: Value = serde_json::from_str(after["source"].as_str().unwrap()).unwrap();
+    let transition = &source["scope_transition"];
+    assert_eq!(&transition["previous"], previous);
+    assert_eq!(transition["first_bank"]["slot"], 102);
+    assert_eq!(transition["session_id"], next.session);
+    assert_eq!(transition["previous_manifest_sha256"], xone_domain::hash(&predecessor).unwrap());
     parser.close().await;
     http.close().await;
     drop(parser);

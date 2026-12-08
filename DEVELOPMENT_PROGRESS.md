@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新：2026-12-03。设计基线：[XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新日期为 2026-12-08。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -10,7 +10,7 @@
 
 ### 依次交付的开发计划（2026-12-08）
 
-当前推进第 1 阶段。每个阶段先写齐该阶段的代码，再集中运行设计规定的功能和集成验收，修复后以同一提交复验。每轮整理全部已有改动、提交并推送到 `origin/main`。上一阶段验收完成后开启下一阶段的新增开发。历史记录中区块解析与兑换量统一验收的安排自本计划生效起替换为逐阶段验收。
+当前推进第 1 阶段。每个阶段先写齐该阶段的代码，再集中运行设计规定的功能和集成验收，修复后以同一提交复验。每轮整理全部已有改动、提交并推送到 `origin/main`。上一阶段验收完成后开启下一阶段的新增开发。历史记录中区块解析与兑换量统一验收的安排自本计划生效起替换为逐阶段验收。小队在当前阶段内并行处理互不冲突的工作。开发期间汇总需要进入阶段验收的证据与用例，避免每次局部修改都触发整套验收。
 
 | 阶段 | 实施范围 | 退出条件 |
 |---|---|---|
@@ -49,9 +49,11 @@ Solana 动态发现扩展至已批准部署下的经典 SPL Raydium CLMM 和 Orc
 
 候选准入记录、首次和最新留存的原始 scout manifest、当时的有效目录及见证策略在同一批次写入 RocksDB。认证端点可导出证据，`source-evidence-rust --verify-discovery` 使用独立保存的导出摘要，在无 owner 数据库的环境重建 Bank 和池状态。容量达到上限后优先释放已退出当前目录的最旧证据。 [证据留存与复验](chain-parser-rust/crates/solana-ingest/src/catalog_discovery_evidence.rs) · [使用方式](chain-parser-rust/crates/bank-source/README.md)
 
-待补的解析代码包括运营目录中既有 CLMM、Whirlpool 池出旧 tick 窗口后的自动恢复，以及新旧账户范围切换时的连续性校验和目录原子晋升。当前扩大或移动范围会重新建立正常流，历史缺口按实际情况披露。 [正常流目录切换](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
+既有 Raydium CLMM、Orca Whirlpool 池出旧 tick 窗口后，正常流暂停发布受影响的池。后台使用同源冻结 Bank 和独立 finalized 见证复核新窗口，资格和证据随待恢复记录一起原子更新。更晚的正常 owner Bank 完整覆盖新依赖后才可发布。静态窗口恢复独立于动态池发现开关。 [静态窗口恢复](chain-parser-rust/crates/solana-ingest/src/catalog_discovery_static_window.rs)
 
-本轮配置与 Solana ingest 全目标、`source-evidence-rust` 二进制编译通过，格式和 Git 差异检查通过。新增原协议和原始证据归档回归留待解析阶段代码齐备后统一执行。
+在同一运营目录下调整有效范围时，若有旧 owner 的原生 V2 及以上证据，正常流尝试从已提交 Bank 的下一槽重播。它比较同一个规范父 Bank 在新旧范围中共有账户的状态，并在首次发布中保留证明。重建会话期间可短暂未就绪，无法证明连续性时按现有基线路径披露实际缺口。还需完成目录跨窗口的离线归档复验，并用真实主网来源完成阶段验收。 [正常流目录切换](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [范围连续性证明](chain-parser-rust/crates/solana-ingest/src/scope_transition.rs)
+
+上轮配置与 Solana ingest 全目标、`source-evidence-rust` 二进制编译通过。本轮 Solana ingest 全目标编译、改动模块的格式和 Git 差异检查通过。新增原协议、范围变更和原始证据归档回归留待解析阶段代码齐备后统一执行。
 
 2026-12-07，Uniswap V3 的 ExactIn、ExactOut 已接入原版 SwapRouter 的单路和同工厂原子拆单。标准 ERC-20 每腿可经过同一工厂的 1 至 8 个不同池，整笔最多八腿。Uniswap 完整 V2 与标准 V3 也已接入混合多跳和原子拆单执行器。独立 EVM Worker 核对合约摘要、授权、逐池成交和钱包余额，报价排序使用同一执行块的费用。真实部署的报价差分和交易执行核验分别列入第 2、3 阶段。
 

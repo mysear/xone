@@ -1,4 +1,5 @@
 use super::{
+    catalog_discovery_static_window::{refreshed_static_pool, validate_window_replacement},
     native_pool_account, reconstruct_probe_bank, DiscoveryFamily, Parser, QualifiedPool, Store,
 };
 use crate::{
@@ -26,6 +27,10 @@ struct EvidenceMetadata {
     operator_identity: String,
     template_pool_id: String,
     previously_discovered: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    static_window_originals: Vec<PoolConfig>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    static_window: bool,
     policy: QualificationPolicy,
     pool: PoolConfig,
     source_id: String,
@@ -39,7 +44,8 @@ struct EvidenceMetadata {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct QualificationPolicy {
-    discovery: SolanaCatalogDiscovery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discovery: Option<SolanaCatalogDiscovery>,
     explicit: bool,
     finalized_providers: Vec<String>,
     require_native_transactions: bool,
@@ -59,6 +65,15 @@ impl EvidenceMetadata {
                 .ok_or_else(invalid)?;
             operator_catalog.pools.remove(index);
         }
+        for original in &self.static_window_originals {
+            let active = operator_catalog
+                .pools
+                .iter_mut()
+                .find(|pool| pool.id == original.id)
+                .ok_or_else(invalid)?;
+            validate_window_replacement(original, active)?;
+            *active = original.clone();
+        }
         if operator_catalog.identity()? != self.operator_identity
             || !self
                 .policy
@@ -75,8 +90,18 @@ impl EvidenceMetadata {
                 pool.id == self.template_pool_id && !self.previously_discovered.contains(&pool.id)
             })
             .ok_or_else(invalid)?;
+        if self.static_window {
+            validate_window_replacement(template, &self.pool)?;
+            return Ok(template);
+        }
         let family = DiscoveryFamily::from_template(template)?;
-        for (id, pair, explicit) in self.policy.discovery.candidates() {
+        for (id, pair, explicit) in self
+            .policy
+            .discovery
+            .as_ref()
+            .ok_or_else(invalid)?
+            .candidates()
+        {
             if id == template.id
                 && pair[0] == self.pool.token0
                 && pair[1] == self.pool.token1
@@ -137,6 +162,7 @@ impl DiscoveryEvidence {
         previously_discovered: Vec<String>,
         cfg: &YellowstoneConfig,
         explicit: bool,
+        static_window_originals: Vec<PoolConfig>,
     ) -> Result<Self> {
         if catalog.identity()? != manifest.catalog_identity {
             return Err(err("SOLANA_DISCOVERY_EVIDENCE_IDENTITY"));
@@ -147,11 +173,10 @@ impl DiscoveryEvidence {
             operator_identity,
             template_pool_id: template_pool_id.into(),
             previously_discovered,
+            static_window_originals,
+            static_window: qualified.static_window,
             policy: QualificationPolicy {
-                discovery: cfg
-                    .catalog_discovery
-                    .clone()
-                    .ok_or_else(|| err("SOLANA_DISCOVERY_EVIDENCE_BINDING"))?,
+                discovery: cfg.catalog_discovery.clone(),
                 explicit,
                 finalized_providers: cfg
                     .finalized_witness_rpc_urls
@@ -407,19 +432,30 @@ fn verify_receipt(
     {
         return Err(invalid());
     }
-    let family = DiscoveryFamily::from_template(template)?;
-    let pair = [evidence.pool.token0.clone(), evidence.pool.token1.clone()];
-    let id = &evidence.pool.id;
-    let account = native_pool_account(&bank, id)?;
-    let mut derived = family.build(template, &pair, id, policy.explicit, &account)?;
-    family.retain_window(&evidence.pool, &mut derived, &account)?;
-    derived.fee_numerator = evidence.pool.fee_numerator;
-    if hash(&derived)? != hash(&evidence.pool)? {
-        return Err(invalid());
+    let account = native_pool_account(&bank, &evidence.pool.id)?;
+    if evidence.static_window {
+        if refreshed_static_pool(&evidence.pool, &account)?.is_some() {
+            return Err(invalid());
+        }
+    } else {
+        let family = DiscoveryFamily::from_template(template)?;
+        let pair = [evidence.pool.token0.clone(), evidence.pool.token1.clone()];
+        let mut derived = family.build(
+            template,
+            &pair,
+            &evidence.pool.id,
+            policy.explicit,
+            &account,
+        )?;
+        family.retain_window(&evidence.pool, &mut derived, &account)?;
+        derived.fee_numerator = evidence.pool.fee_numerator;
+        if hash(&derived)? != hash(&evidence.pool)? {
+            return Err(invalid());
+        }
     }
     let snapshot = rpc::snapshot_from_bank(&probe, &bank, proof.manifest.timestamp_ms)?;
     snapshot.validate(&chain.owner_service, chain.assignment_version)?;
-    if snapshot.pools[0].fee_numerator != evidence.pool.fee_numerator {
+    if !evidence.static_window && snapshot.pools[0].fee_numerator != evidence.pool.fee_numerator {
         return Err(invalid());
     }
     Ok(snapshot)

@@ -1,6 +1,7 @@
 //! Normal Parser-owned public Yellowstone ingestion. All owner publication goes
 //! through Parser::commit_snapshot; raw receipts and independent proofs are separate.
 use super::*;
+use super::scope_transition::{reconstruct_committed_scope, verify_parent_transition, ScopeTransitionProof};
 use crate::{
     async_frame_wal::StreamWalWriter,
     bank_manifest::{AdmittedCatalog, BankManifest, VerifiedManifest},
@@ -73,6 +74,8 @@ pub struct StreamEvidence {
     pub catalog_identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operator_catalog_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope_transition: Option<ScopeTransitionProof>,
 }
 pub(super) struct SourceRegistration {
     path: std::path::PathBuf,
@@ -154,9 +157,9 @@ impl Parser {
         let Some(cfg) = self.config.config.yellowstone.get(&chain.key) else {
             return Ok((chain.clone(), None, BTreeMap::new()));
         };
-        let super::catalog_discovery::RuntimeCatalog { catalog, discovered, .. } = self.load_runtime_catalog(chain, cfg)?;
-        let admitted = self.validate_admitted_catalog(chain, &catalog)?;
-        Ok((admitted, Some(catalog.identity()?), discovered))
+        let runtime = self.load_runtime_catalog(chain, cfg)?;
+        let admitted = self.validate_admitted_catalog(chain, &runtime.catalog)?;
+        Ok((admitted, Some(runtime.catalog.identity()?), runtime.tracked_pool_slots()))
     }
     pub(super) fn stream_catalog_identity(&self, chain: &Chain) -> Result<Option<String>> {
         self.config
@@ -167,6 +170,99 @@ impl Parser {
                 self.load_runtime_catalog(chain, cfg)?.catalog.identity()
             })
             .transpose()
+    }
+    fn check_effective_catalog(&self, chain: &Chain, cfg: &YellowstoneConfig, identity: &str, operator_identity: &str) -> Result<super::catalog_discovery::RuntimeCatalog> {
+        let runtime = self.load_runtime_catalog(chain, cfg)?;
+        if runtime.catalog.identity()? == identity {
+            return Ok(runtime);
+        }
+        Err(err(if runtime.operator_identity == operator_identity {
+            "STREAM_QUALIFIED_CATALOG_CHANGED"
+        } else {
+            "STREAM_ADMITTED_CATALOG_CHANGED"
+        }))
+    }
+
+    fn pending_scope_replay(&self, chain: &Chain, cfg: &YellowstoneConfig) -> Result<bool> {
+        let Some(previous) = self.stores[&chain.key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?.persisted_snapshot()? else {
+            return Ok(false);
+        };
+        let Ok(evidence) = serde_json::from_str::<StreamEvidence>(&previous.source) else {
+            return Ok(false);
+        };
+        if evidence.bank_account_state.is_none() {
+            return Ok(false);
+        }
+        let runtime = self.load_runtime_catalog(chain, cfg)?;
+        let previous_operator = evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity);
+        if &runtime.operator_identity != previous_operator {
+            return Ok(false);
+        }
+        let target = self.scope_target(chain, &runtime.catalog.chain(chain), &runtime.tracked_pool_slots())?;
+        let target_ids = target.pools.iter().map(|pool| &pool.id).collect::<BTreeSet<_>>();
+        let previous_ids = evidence.manifest_pool_ids.iter().collect::<BTreeSet<_>>();
+        if runtime.catalog.identity()? == evidence.catalog_identity
+            && (previous_ids.is_empty() || target_ids == previous_ids)
+        {
+            return Ok(false);
+        }
+        let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
+        match self.load_scope_manifest(cfg, &path, &previous, &evidence) {
+            Ok(manifest) => Ok(manifest.version >= 2),
+            Err(error) if error.0 == "STREAM_SCOPE_TRANSITION_OLD_MANIFEST_UNAVAILABLE" => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn load_scope_manifest(
+        &self,
+        cfg: &YellowstoneConfig,
+        wal_path: &std::path::Path,
+        previous: &Snapshot,
+        previous_evidence: &StreamEvidence,
+    ) -> Result<BankManifest> {
+        let chain = &previous.reference.block.chain_key;
+        let commit = self.stores[chain].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+            .recover_committed_wal()?;
+        let filename = format!("{}-{}-{}.json", previous_evidence.session_id, previous.reference.block.number_or_slot, previous_evidence.bank_id);
+        if !previous_evidence.session_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || commit.session_id != previous_evidence.session_id || commit.cursor.sequence != previous_evidence.wal_cursor
+        {
+            return Err(err("STREAM_SCOPE_TRANSITION_SOURCE_CHANGED"));
+        }
+        let archive = wal_path.with_extension("archives").join(crate::wal_segments::owner_segment_name(&commit));
+        for path in [wal_path.join("CAPTURED_MANIFESTS"), wal_path.join("NATIVE_MANIFESTS"), archive.join("NATIVE_MANIFESTS")] {
+            match crate::bank_manifest::read_bounded::<BankManifest>(&path.join(&filename), cfg.max_manifest_bytes) {
+                Ok(manifest) => return Ok(manifest),
+                Err(error) if error.0 == "BANK_AUTHORITY_UNAVAILABLE" => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(err("STREAM_SCOPE_TRANSITION_OLD_MANIFEST_UNAVAILABLE"))
+    }
+
+    fn prove_replayed_scope(
+        &self,
+        cfg: &YellowstoneConfig,
+        wal_path: &std::path::Path,
+        previous: &Snapshot,
+        previous_evidence: &StreamEvidence,
+        target: &VerifiedManifest,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ScopeTransitionProof> {
+        let chain = &previous.reference.block.chain_key;
+        let manifest = self.load_scope_manifest(cfg, wal_path, previous, previous_evidence)?;
+        if manifest.version < 2 {
+            return Err(err("STREAM_SCOPE_TRANSITION_OLD_NATIVE_WRITES_REQUIRED"));
+        }
+        let cached = self.certified.lock().map_err(|_| err("SCOPE_CACHE_LOCK"))?
+            .get(chain).filter(|material| material.source == previous.source).map(|material| material.bank.clone());
+        let check = || check_account_state_stop(stop);
+        let old = match cached {
+            Some(bank) => bank,
+            None => Arc::new(reconstruct_committed_scope(&previous.reference, previous_evidence, &manifest, cfg.max_stream_updates, check)?),
+        };
+        verify_parent_transition(&previous.reference, previous_evidence, &old, &manifest, target, cfg.max_stream_updates, check)
     }
     pub(super) fn validate_admitted_catalog(&self, chain: &Chain, catalog: &AdmittedCatalog) -> Result<Chain> {
         let chain = catalog.chain(chain);
@@ -230,7 +326,7 @@ impl Parser {
         cfg: &YellowstoneConfig,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
-        let mut try_replay = false;
+        let mut try_replay = self.pending_scope_replay(chain, cfg).unwrap_or(false);
         let primary = cfg.primary_source();
         let sources: Vec<_> = std::iter::once(&primary).chain(&cfg.failover_sources).collect();
         let mut source_index = 0;
@@ -336,7 +432,10 @@ impl Parser {
                     | "STREAM_FINALIZED_WITNESS_GENESIS"
                     | "STREAM_FINALIZED_WITNESS_CONFLICT",
                 ) => previous_replay,
-                Some("STREAM_SCOPE_CHANGED" | "STREAM_ADMITTED_CATALOG_CHANGED") => false,
+                Some("STREAM_QUALIFIED_CATALOG_CHANGED" | "STREAM_SCOPE_CHANGED") => {
+                    self.pending_scope_replay(chain, cfg).unwrap_or(false)
+                }
+                Some("STREAM_ADMITTED_CATALOG_CHANGED") => false,
                 _ => was_live,
             };
             if sources.len() > 1 && code.is_some_and(failover_eligible) {
@@ -586,11 +685,12 @@ impl Parser {
         let writer = StreamWalWriter::open(wal, cfg.wal_ack_timeout_ms)?;
         let mut rotation = None;
         let result = async {
-            let super::catalog_discovery::RuntimeCatalog { catalog, operator_identity, discovered } =
-                self.load_runtime_catalog(chain, cfg)?;
+            let runtime = self.load_runtime_catalog(chain, cfg)?;
+            let target_ids = runtime.tracked_pool_slots();
+            let super::catalog_discovery::RuntimeCatalog { catalog, operator_identity, discovered, .. } = runtime;
             let identity = catalog.identity()?;
             let admitted = self.validate_admitted_catalog(chain, &catalog)?;
-            let target = self.scope_target(chain, &admitted, &discovered)?;
+            let target = self.scope_target(chain, &admitted, &target_ids)?;
             let mut registration = None;
             let register = |effective_from_slot: Option<u64>| {
                 if defer_expired_replay && from.is_some() && effective_from_slot.is_none() {
@@ -633,6 +733,7 @@ impl Parser {
             let mut archived_catalog_bytes = None;
             let mut replay_sufficient = false;
             let mut initial_parent = None;
+            let mut initial_scope_transition = None;
             let mut expired_head_first_through = None;
             let mut finalized_block_deadline = None;
             // Only cursors are held here. The exact buffered frames already
@@ -657,13 +758,34 @@ impl Parser {
                 let previous_evidence = previous.as_ref().and_then(|snapshot| {
                     serde_json::from_str::<StreamEvidence>(&snapshot.source).ok()
                 });
-                check_parent_state(
-                    previous.as_ref().map(|snapshot| &snapshot.reference),
-                    previous_evidence.as_ref().and_then(|evidence| evidence.bank_account_state.as_ref()),
-                    from,
-                    &proof.parent.anchor,
-                    &parent_state,
-                )?;
+                let mut scope_transition = None;
+                if let Some((previous, old)) = previous.as_ref().zip(previous_evidence.as_ref()).filter(|(previous, old)| {
+                    proof.manifest.version >= 2
+                        && proof.parent.anchor.bank.slot == previous.reference.block.number_or_slot
+                        && proof.parent.anchor.blockhash == previous.reference.block.hash
+                        && from.is_none_or(|slot| proof.parent.anchor.bank.slot.checked_add(1) == Some(slot))
+                        && old.operator_catalog_identity.as_ref().unwrap_or(&old.catalog_identity) == &operator_identity
+                        && old.bank_account_state.as_ref().is_some_and(|old| old.scope_sha256 != parent_state.scope_sha256)
+                }) {
+                    match self.prove_replayed_scope(cfg, &path, previous, old, proof, stop) {
+                        Ok(certificate) => {
+                            scope_transition = Some((previous.reference.clone(), old.manifest_sha256.clone(), certificate));
+                        }
+                        Err(error) if from.is_none() && matches!(error.0.as_str(),
+                            "STREAM_SCOPE_TRANSITION_OLD_MANIFEST_UNAVAILABLE" | "STREAM_SCOPE_TRANSITION_OLD_NATIVE_WRITES_REQUIRED"
+                        ) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+                if scope_transition.is_none() {
+                    check_parent_state(
+                        previous.as_ref().map(|snapshot| &snapshot.reference),
+                        previous_evidence.as_ref().and_then(|evidence| evidence.bank_account_state.as_ref()),
+                        from,
+                        &proof.parent.anchor,
+                        &parent_state,
+                    )?;
+                }
                 let mut assembler = StreamAssembler::new(limits)?;
                 assembler.anchor_accounts(
                     proof.parent.clone(),
@@ -672,7 +794,7 @@ impl Parser {
                     proof.scope.clone(),
                     record.wal_generation,
                 )?;
-                Ok::<_, xone_domain::Error>((assembler, (proof.parent.anchor.clone(), parent_state)))
+                Ok::<_, xone_domain::Error>((assembler, (proof.parent.anchor.clone(), parent_state), scope_transition))
             };
             'receive_session: loop {
                 if *stop.borrow() {
@@ -724,10 +846,8 @@ impl Parser {
                 if buffered_sequence.is_none() {
                     subscription.respond_to_ping(&record)?;
                 }
-                if self.stream_catalog_identity(chain)?.as_deref() != Some(&identity) {
-                    return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
-                }
-                let target = self.scope_target(chain, &admitted, &discovered)?;
+                let runtime = self.check_effective_catalog(chain, cfg, &identity, &operator_identity)?;
+                let target = self.scope_target(chain, &admitted, &runtime.tracked_pool_slots())?;
                 let requested_accounts = crate::rpc::required_scope(&target)?;
                 let requested_scope = requested_accounts.iter()
                     .map(|id| crate::bank_manifest::key(id)).collect::<Result<std::collections::BTreeSet<_>>>()?;
@@ -858,9 +978,10 @@ impl Parser {
                                     }
                                     // Initialize at the first held cursor. All frames are
                                     // still projected in their original durable order.
-                                    let (new_assembler, evidence) = anchor(&anchor_proof, &record, stop)?;
+                                    let (new_assembler, evidence, transition) = anchor(&anchor_proof, &record, stop)?;
                                     assembly_scope = anchor_proof.scope;
                                     initial_parent = Some(evidence);
+                                    initial_scope_transition = transition;
                                     assembler = Some(new_assembler);
                                     if let Some(proof) = waiting_proof.take() {
                                         break 'manifest proof;
@@ -997,8 +1118,9 @@ impl Parser {
                             return Err(err("BANK_MANIFEST_STALE"));
                         }
                         if assembler.is_none() {
-                            let (a, evidence) = anchor(&proof, &record, stop)?;
+                            let (a, evidence, transition) = anchor(&proof, &record, stop)?;
                             initial_parent = Some(evidence);
+                            initial_scope_transition = transition;
                             assembly_scope = proof.scope.clone();
                             assembler = Some(a);
                         }
@@ -1095,8 +1217,35 @@ impl Parser {
                         })
                     };
                     finalized_block_deadline = None;
+                    let _actor = self.chain_actors[&chain.key].lock().await;
+                    if *stop.borrow() {
+                        return Ok(());
+                    }
+                    self.check_effective_catalog(chain, cfg, &identity, &operator_identity)?;
                     let mut target = target.clone();
+                    let unavailable_static = self.observe_static_windows(
+                        chain, cfg, &target, &identity, &record.frame.source.source_id, &committed, finalized_witness.as_ref(),
+                    )?;
+                    target.pools.retain(|pool| !unavailable_static.contains(&pool.id));
                     crate::rpc::filter_discovered_pools(&mut target, &committed, proof.manifest.timestamp_ms, &discovered);
+                    if target.pools.is_empty() {
+                        self.revoke_scope(chain).await?;
+                        intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
+                            filename,
+                            blockhash: committed.blockhash,
+                            sha256: manifest_sha256,
+                            bytes: proof.source_bytes as u64,
+                            pool_ids: proof.pool_ids,
+                            load_pool_ids: Vec::new(),
+                            catalog_identity: identity.clone(),
+                        });
+                        finalized_notices.retain(|&slot, _| slot >= committed.bank.slot);
+                        bank_progress_deadline = tokio::time::Instant::now() + bank_progress_window;
+                        self.stream_update(&chain.key, |s| {
+                            s.phase = "AWAITING_STATIC_WINDOW".into();
+                        });
+                        continue;
+                    }
                     let full=Arc::new(committed);
                     let material=ScopeMaterial{chain:admitted.clone(),bank:full,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
                     let subset=Self::bank_subset(&material,&target)?;
@@ -1128,17 +1277,12 @@ impl Parser {
                         catalog_revision: catalog.revision,
                         catalog_identity: identity.clone(),
                         operator_catalog_identity: (operator_identity != identity).then(|| operator_identity.clone()),
+                        scope_transition: if published_in_session { None } else {
+                            initial_scope_transition.as_ref().map(|(_, _, certificate)| certificate.clone())
+                        },
                     };
                     snapshot.source =
                         serde_json::to_string(&evidence).map_err(|_| err("STREAM_EVIDENCE_ENCODING"))?;
-                    let _actor = self.chain_actors[&chain.key].lock().await;
-                    if *stop.borrow() {
-                        return Ok(());
-                    }
-                    let current_identity = self.stream_catalog_identity(chain)?;
-                    if current_identity != Some(identity.clone()) {
-                        return Err(err("STREAM_ADMITTED_CATALOG_CHANGED"));
-                    }
                     require_fresh(self, snapshot.reference.block.timestamp_ms)?;
                     snapshot.validate(&admitted.owner_service, admitted.assignment_version)?;
                     {
@@ -1190,11 +1334,19 @@ impl Parser {
                         if !published_in_session {
                             let (parent, parent_state) = initial_parent.as_ref()
                                 .ok_or_else(|| err("STREAM_ANCHOR"))?;
-                            check_parent_state(
-                                durable.as_ref().map(|snapshot| &snapshot.reference),
-                                durable_account_state, from, parent, parent_state,
-                            )?;
-                            if from.is_some() {
+                            if let Some((reference, manifest, _)) = &initial_scope_transition {
+                                if durable.as_ref().is_none_or(|snapshot| &snapshot.reference != reference)
+                                    || durable_evidence.as_ref().is_none_or(|evidence| &evidence.manifest_sha256 != manifest)
+                                {
+                                    return Err(err("STREAM_SCOPE_TRANSITION_SOURCE_CHANGED"));
+                                }
+                            } else {
+                                check_parent_state(
+                                    durable.as_ref().map(|snapshot| &snapshot.reference),
+                                    durable_account_state, from, parent, parent_state,
+                                )?;
+                            }
+                            if from.is_some() || initial_scope_transition.is_some() {
                                 // The assembler proved every link from the initial
                                 // replay anchor, including complete intermediate
                                 // banks that could not reopen quotes by themselves.

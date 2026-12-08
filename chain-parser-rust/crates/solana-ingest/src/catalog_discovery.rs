@@ -8,6 +8,8 @@ mod catalog_discovery_cpmm;
 mod catalog_discovery_evidence;
 #[path = "catalog_discovery_orca.rs"]
 mod catalog_discovery_orca;
+#[path = "catalog_discovery_static_window.rs"]
+mod catalog_discovery_static_window;
 pub use catalog_discovery_evidence::verify_discovery_export;
 
 use super::{normal_stream::SourceRegistration, Parser, Store};
@@ -22,7 +24,7 @@ use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -47,6 +49,25 @@ pub(super) struct RuntimeCatalog {
     pub catalog: AdmittedCatalog,
     pub operator_identity: String,
     pub discovered: BTreeMap<String, u64>,
+    pub static_windows: BTreeMap<String, u64>,
+    pub pending_windows: BTreeSet<String>,
+    static_window_originals: Vec<PoolConfig>,
+}
+
+impl RuntimeCatalog {
+    pub(super) fn tracked_pool_slots(&self) -> BTreeMap<String, u64> {
+        let mut tracked = self.discovered.clone();
+        tracked.extend(
+            self.static_windows
+                .iter()
+                .map(|(id, slot)| (id.clone(), *slot)),
+        );
+        for id in &self.pending_windows {
+            // Keep the pool in the subscription while blocking cached publication.
+            tracked.insert(id.clone(), u64::MAX);
+        }
+        tracked
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,6 +76,34 @@ struct QualifiedPool {
     pool: PoolConfig,
     native_manifest_sha256: String,
     finalized: FinalizedBankWitness,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    static_window: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PendingWindow {
+    source_id: String,
+    observed_slot: u64,
+    previous_sha256: String,
+    next: PoolConfig,
+}
+
+struct CandidateProbe<'a> {
+    catalog: &'a AdmittedCatalog,
+    source: &'a YellowstoneSourceConfig,
+    target: &'a Chain,
+    template: &'a PoolConfig,
+    pool: PoolConfig,
+    from_slot: u64,
+    explicit: bool,
+    static_window: bool,
+}
+
+struct ProvenCandidate {
+    qualified: QualifiedPool,
+    manifest: BankManifest,
+    manifest_bytes: Vec<u8>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -63,6 +112,8 @@ struct DiscoveryCatalog {
     operator_identity: String,
     policy_identity: String,
     pools: BTreeMap<String, QualifiedPool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_windows: BTreeMap<String, PendingWindow>,
 }
 
 impl DiscoveryCatalog {
@@ -101,12 +152,20 @@ impl DiscoveryCatalog {
     ) -> Result<()> {
         let mut batch = WriteBatch::default();
         evidence.stage(db, id, &self.pools, cfg, &mut batch)?;
+        self.write(db, batch)
+    }
+
+    fn write(&self, db: &mut Store, mut batch: WriteBatch) -> Result<()> {
         batch.put(
             CATALOG_KEY,
             serde_json::to_vec(self).map_err(|_| err("SOLANA_DISCOVERY_CATALOG_ENCODING"))?,
         );
         db.owner_write(batch)
     }
+}
+
+fn policy_identity(cfg: &YellowstoneConfig) -> Result<String> {
+    hash(&(&cfg.catalog_discovery, &cfg.finalized_witness_rpc_urls))
 }
 
 impl Parser {
@@ -119,32 +178,63 @@ impl Parser {
             AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?;
         let operator_identity = catalog.identity()?;
         let mut discovered = BTreeMap::new();
-        if let Some(policy) = &cfg.catalog_discovery {
+        let mut static_windows = BTreeMap::new();
+        let mut pending_windows = BTreeSet::new();
+        let mut static_window_originals = Vec::new();
+        if !cfg.finalized_witness_rpc_urls.is_empty() {
             let db = self.stores[&chain.key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            let overlay = DiscoveryCatalog::load(
-                &db,
-                &operator_identity,
-                &hash(&(policy, &cfg.finalized_witness_rpc_urls))?,
-            )?;
-            if overlay.pools.len() > policy.max_dynamic_pools
-                || catalog.pools.len().saturating_add(overlay.pools.len()) > cfg.max_catalog_pools
+            let overlay = DiscoveryCatalog::load(&db, &operator_identity, &policy_identity(cfg)?)?;
+            let dynamic_count = overlay
+                .pools
+                .values()
+                .filter(|pool| !pool.static_window)
+                .count();
+            if dynamic_count
+                > cfg
+                    .catalog_discovery
+                    .as_ref()
+                    .map_or(0, |policy| policy.max_dynamic_pools)
+                || catalog.pools.len().saturating_add(dynamic_count) > cfg.max_catalog_pools
+                || overlay.pending_windows.len() > catalog.pools.len()
             {
                 return Err(err("SOLANA_DISCOVERY_CATALOG_LIMIT"));
             }
             for (id, qualified) in overlay.pools {
-                if id != qualified.pool.id || catalog.pools.iter().any(|pool| pool.id == id) {
+                if id != qualified.pool.id {
                     return Err(err("SOLANA_DISCOVERY_CATALOG_CONFLICT"));
                 }
-                discovered.insert(id, qualified.finalized.slot);
-                catalog.pools.push(qualified.pool);
+                if qualified.static_window {
+                    let original = catalog
+                        .pools
+                        .iter_mut()
+                        .find(|pool| pool.id == id)
+                        .ok_or_else(|| err("SOLANA_DISCOVERY_CATALOG_CONFLICT"))?;
+                    catalog_discovery_static_window::validate_window_replacement(
+                        original,
+                        &qualified.pool,
+                    )?;
+                    static_window_originals.push(original.clone());
+                    *original = qualified.pool;
+                    static_windows.insert(id, qualified.finalized.slot);
+                } else {
+                    if catalog.pools.iter().any(|pool| pool.id == id) {
+                        return Err(err("SOLANA_DISCOVERY_CATALOG_CONFLICT"));
+                    }
+                    discovered.insert(id, qualified.finalized.slot);
+                    catalog.pools.push(qualified.pool);
+                }
             }
+            pending_windows.extend(overlay.pending_windows.into_keys());
         }
         Ok(RuntimeCatalog {
             catalog,
             operator_identity,
             discovered,
+            static_windows,
+            pending_windows,
+            static_window_originals,
         })
     }
 
@@ -154,26 +244,48 @@ impl Parser {
         cfg: &YellowstoneConfig,
         mut stop: watch::Receiver<bool>,
     ) {
-        let Some(policy) = &cfg.catalog_discovery else {
-            return;
-        };
-        let candidates = policy.candidates().collect::<Vec<_>>();
-        if candidates.is_empty() {
+        if cfg.finalized_witness_rpc_urls.is_empty() {
             return;
         }
+        let policy = cfg.catalog_discovery.as_ref();
+        let candidates = policy
+            .into_iter()
+            .flat_map(SolanaCatalogDiscovery::candidates)
+            .collect::<Vec<_>>();
+        let interval = policy.map_or(cfg.reconnect_delay_ms.clamp(100, 1_000), |policy| {
+            policy.interval_ms
+        });
         let mut candidate_index = 0;
+        let mut pending_after = None;
+        let mut static_first = true;
         loop {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|closed| *closed) => return,
-                _ = tokio::time::sleep(Duration::from_millis(policy.interval_ms)) => {},
+                _ = tokio::time::sleep(Duration::from_millis(interval)) => {},
             }
-            let candidate = candidates[candidate_index];
-            candidate_index = (candidate_index + 1) % candidates.len();
+            let check_static = static_first || candidates.is_empty();
+            static_first = !static_first;
+            let work = async {
+                if check_static
+                    && self
+                        .recover_static_window(chain, cfg, &mut pending_after)
+                        .await?
+                {
+                    return Ok(());
+                }
+                if let Some((policy, candidate)) =
+                    policy.zip(candidates.get(candidate_index).copied())
+                {
+                    candidate_index = (candidate_index + 1) % candidates.len();
+                    self.discover_pool(chain, cfg, policy, candidate).await?;
+                }
+                Ok::<(), xone_domain::Error>(())
+            };
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|closed| *closed) => return,
-                result = self.discover_pool(chain, cfg, policy, candidate) => result,
+                result = work => result,
             };
             if let Err(error) = result {
                 self.logger.event(
@@ -206,17 +318,21 @@ impl Parser {
             .chain(&cfg.failover_sources)
             .find(|source| source.source_id == status.source_id)
             .ok_or_else(|| err("SOLANA_DISCOVERY_SOURCE_CHANGED"))?;
+        let runtime = self.load_runtime_catalog(chain, cfg)?;
+        let tracked = runtime.tracked_pool_slots();
         let RuntimeCatalog {
             catalog,
             operator_identity,
             discovered,
-        } = self.load_runtime_catalog(chain, cfg)?;
+            static_window_originals,
+            ..
+        } = runtime;
         let template = catalog
             .pools
             .iter()
             .find(|pool| pool.id == template_id && !discovered.contains_key(&pool.id))
             .ok_or_else(|| err("SOLANA_DISCOVERY_TEMPLATE"))?;
-        let target = self.scope_target(chain, &catalog.chain(chain), &discovered)?;
+        let target = self.scope_target(chain, &catalog.chain(chain), &tracked)?;
         if !target.pools.iter().any(|pool| pool.id == template.id) {
             return Err(err("SOLANA_DISCOVERY_TEMPLATE_NOT_ACTIVE"));
         }
@@ -247,52 +363,26 @@ impl Parser {
             }
         }
 
-        let mut probe_chain = catalog.chain(chain);
-        probe_chain.pools = vec![pool.clone()];
-        let mut scope = rpc::required_scope(&target)?;
-        scope.extend(rpc::required_scope(&probe_chain)?);
-        if scope.len() > cfg.max_stream_updates {
-            return Err(err("SOLANA_DISCOVERY_ACCOUNT_LIMIT"));
-        }
-        let (proof, bank, manifest_bytes) = self
-            .probe_discovery_bank(cfg, source, &catalog, &probe_chain, hint_slot)
-            .await?;
-        let timestamp_ms = proof.manifest.timestamp_ms;
-        let now = now_ms();
-        if timestamp_ms > now.saturating_add(30_000)
-            || now.saturating_sub(timestamp_ms) > self.config.config.startup.max_baseline_age_ms
-        {
-            return Err(err("SOLANA_DISCOVERY_BANK_STALE"));
-        }
-        let native_account = native_pool_account(&bank, &id)?;
-        let mut native_pool =
-            family.build(template, pair, &id, explicit_id.is_some(), &native_account)?;
-        family.retain_window(&pool, &mut native_pool, &native_account)?;
-        // The hint can lag the frozen Bank. Use only a dependency window that
-        // the native proof actually contains and whose shape the Bank confirms.
-        let witnessed_scope = rpc::required_scope(&probe_chain)?;
-        probe_chain.pools[0] = native_pool.clone();
-        if witnessed_scope != rpc::required_scope(&probe_chain)? {
-            return Err(err("SOLANA_DISCOVERY_DEPENDENCIES_MOVED"));
-        }
-        let snapshot = rpc::snapshot_from_bank(&probe_chain, &bank, timestamp_ms)?;
-        snapshot.validate(&chain.owner_service, chain.assignment_version)?;
-        native_pool.fee_numerator = snapshot.pools[0].fee_numerator;
-        let finalized = self
-            .rpc
-            .finalized_bank_witness(
-                &cfg.finalized_witness_rpc_urls,
-                &chain.genesis_hash,
-                &bank,
-                Instant::now()
-                    + Duration::from_millis(cfg.connect_timeout_ms.min(cfg.idle_timeout_ms)),
+        let ProvenCandidate {
+            qualified,
+            manifest,
+            manifest_bytes,
+        } = self
+            .qualify_candidate(
+                chain,
+                cfg,
+                CandidateProbe {
+                    catalog: &catalog,
+                    source,
+                    target: &target,
+                    template,
+                    pool,
+                    from_slot: hint_slot,
+                    explicit: explicit_id.is_some(),
+                    static_window: false,
+                },
             )
             .await?;
-        let qualified = QualifiedPool {
-            pool: native_pool,
-            native_manifest_sha256: hash(&proof.manifest)?,
-            finalized,
-        };
 
         let _actor = self.chain_actors[&chain.key].lock().await;
         let lease = self.writers[&chain.key]
@@ -336,23 +426,20 @@ impl Parser {
         let mut db = self.stores[&chain.key]
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        let mut overlay = DiscoveryCatalog::load(
-            &db,
-            &operator_identity,
-            &hash(&(policy, &cfg.finalized_witness_rpc_urls))?,
-        )?;
+        let mut overlay = DiscoveryCatalog::load(&db, &operator_identity, &policy_identity(cfg)?)?;
         let id = qualified.pool.id.clone();
         let slot = qualified.finalized.slot;
         let evidence = DiscoveryEvidence::new(
             &qualified,
             catalog,
             template_id,
-            &proof.manifest,
+            &manifest,
             operator_identity,
             manifest_bytes,
             discovered.keys().cloned().collect(),
             cfg,
             explicit_id.is_some(),
+            static_window_originals,
         )?;
         overlay.pools.insert(id.clone(), qualified);
         overlay.persist(&mut db, &id, evidence, cfg)?;
@@ -364,6 +451,85 @@ impl Parser {
             }),
         );
         Ok(())
+    }
+
+    async fn qualify_candidate(
+        &self,
+        chain: &Chain,
+        cfg: &YellowstoneConfig,
+        probe: CandidateProbe<'_>,
+    ) -> Result<ProvenCandidate> {
+        let mut probe_chain = probe.catalog.chain(chain);
+        probe_chain.pools = vec![probe.pool.clone()];
+        let witnessed_scope = rpc::required_scope(&probe_chain)?;
+        let mut scope = rpc::required_scope(probe.target)?;
+        scope.extend(witnessed_scope.iter().cloned());
+        if scope.len() > cfg.max_stream_updates {
+            return Err(err("SOLANA_DISCOVERY_ACCOUNT_LIMIT"));
+        }
+        let (proof, bank, manifest_bytes) = self
+            .probe_discovery_bank(
+                cfg,
+                probe.source,
+                probe.catalog,
+                &probe_chain,
+                probe.from_slot,
+            )
+            .await?;
+        let timestamp_ms = proof.manifest.timestamp_ms;
+        let now = now_ms();
+        if timestamp_ms > now.saturating_add(30_000)
+            || now.saturating_sub(timestamp_ms) > self.config.config.startup.max_baseline_age_ms
+        {
+            return Err(err("SOLANA_DISCOVERY_BANK_STALE"));
+        }
+        let native_account = native_pool_account(&bank, &probe.pool.id)?;
+        let mut native_pool = if probe.static_window {
+            catalog_discovery_static_window::refreshed_static_pool(&probe.pool, &native_account)?
+                .unwrap_or(probe.pool)
+        } else {
+            let family = DiscoveryFamily::from_template(probe.template)?;
+            let pair = [probe.pool.token0.clone(), probe.pool.token1.clone()];
+            let mut pool = family.build(
+                probe.template,
+                &pair,
+                &probe.pool.id,
+                probe.explicit,
+                &native_account,
+            )?;
+            family.retain_window(&probe.pool, &mut pool, &native_account)?;
+            pool
+        };
+        // Retain only a dependency window the independent native proof contains.
+        probe_chain.pools[0] = native_pool.clone();
+        if witnessed_scope != rpc::required_scope(&probe_chain)? {
+            return Err(err("SOLANA_DISCOVERY_DEPENDENCIES_MOVED"));
+        }
+        let snapshot = rpc::snapshot_from_bank(&probe_chain, &bank, timestamp_ms)?;
+        snapshot.validate(&chain.owner_service, chain.assignment_version)?;
+        if !probe.static_window {
+            native_pool.fee_numerator = snapshot.pools[0].fee_numerator;
+        }
+        let finalized = self
+            .rpc
+            .finalized_bank_witness(
+                &cfg.finalized_witness_rpc_urls,
+                &chain.genesis_hash,
+                &bank,
+                Instant::now()
+                    + Duration::from_millis(cfg.connect_timeout_ms.min(cfg.idle_timeout_ms)),
+            )
+            .await?;
+        Ok(ProvenCandidate {
+            qualified: QualifiedPool {
+                pool: native_pool,
+                native_manifest_sha256: hash(&proof.manifest)?,
+                finalized,
+                static_window: probe.static_window,
+            },
+            manifest: proof.manifest,
+            manifest_bytes,
+        })
     }
 
     async fn discovery_hint(
