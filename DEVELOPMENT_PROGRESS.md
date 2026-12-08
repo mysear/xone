@@ -544,6 +544,14 @@ Solana 普通原生发布在同一持久写批次保存最近一对符合条件�
 
 Base 固定窗口新增四个公开归档入口的八次精确证明探查，分别遇到历史状态缺失、证明窗口限制和限流。仍缺块 `48157126` 的 MessagePasser 及块 `48157130` 的原池依赖证明。Solana 三个组合可共用一对覆盖三种协议的主网冻结 Bank，再另采同范围交接。已核对现存原生归档为受控本地链，仍需已同步且获授权的主网同节点输入。首批主网组合覆盖仍为 13/16。 [Base 探查原始响应](integration/artifacts/local/parser-round51/base-probe/summary.json) · [Solana 采集入口](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
 
+### 解析阶段集中验收第五十二轮（2026-12-09）
+
+Router 在现有私有 mTLS 监听器返回已就绪视图、实际应用的 Kafka 游标和历史缺口。现场复验将原始响应绑定同一候选的 Router 进程、私有证书和获批配置，再与独立 Kafka 已提交区间核对故障前、备主接管后和旧主返回后的完整快照引用及 next offset。检查拒绝区间内无对应提交的就绪引用、游标错配、历史缺口差异和就绪引用回退。Router 回执覆盖实际配置的 topic 名、分区和游标，物理 topic UUID 取自独立 Kafka 记录。 [现场采集与复验](integration/README.md#核验-router-接管前后实际消费的引用)
+
+解析验收工具回归 123 项通过、14 项按条件跳过。Router 私有入口的 2 项 Rust 定向回归通过，涵盖鉴权、同一活跃视图的实际游标、不匹配及撤权。 [Python 回归](integration/artifacts/local/parser-round52/python-final.log) · [Rust 回归](integration/artifacts/local/parser-round52/rust-acceptance.log)
+
+本机真实 PostgreSQL、Kafka 和双 Router 联验通过六项故障检查。保留并复核了 19 条私有 mTLS 原始响应。备主接管后两侧应用序号 6、next offset 23，旧主恢复可达时保持相同引用，随后推进到序号 8、next offset 31。仅连接失权旧主的空状态 Router 返回 503，开放新主来源后恢复到同一引用。分叉撤权和替代提交亦通过，两台 Router 最终读取 next offset 43。受控接管观测为 8313 毫秒。联验使用本轮重建的 Router、第 48 轮正常 Go Parser 和独立 Rust 受控来源。首批主网解析覆盖仍为 13/16，实际现场 Router、独立故障域和存活服务容量仍待取证。 [真实本机联验原件](integration/artifacts/local/parser-round52/local-router-takeover.json)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

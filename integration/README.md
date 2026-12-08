@@ -492,6 +492,26 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 
 两台实例的观察状态均须为运行中，且各自的 EBS 根卷与 Parser 数据卷分离。旧数据卷必须在 ACK 前观测为 `available` 且无附加，备主首次合格后复核仍保持该状态。待卷复挂至原实例和设备后，旧主须从同一 Linux boot 提供已认证的拒绝响应，新主继续提交。新主卷的实例、附加设备和附加时间须保持一致。CloudTrail 核对同一旧卷的一次 `DetachVolume` 和一次 `AttachVolume`，并检查两侧的额外卷和节点生命周期操作。通过时报告 `volume_fault_execution_verified`。磁盘 I/O 故障、可用区故障、幸存服务容量和完整现场接管结论分别取证。 [DetachVolume API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DetachVolume.html) · [AttachVolume API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AttachVolume.html)
 
+#### 核验 Router 接管前后实际消费的引用
+
+Router 的私有 checkpoint mTLS 监听器提供 `GET /internal/chains/{chain}/replica-evidence`，使用现有的同伴证书和 Bearer 凭据。该接口在同一次读取中核对当前视图与实际应用的 Kafka 游标，返回完整快照引用、游标、配置摘要和历史缺口。作用域撤权、状态过期或视图与游标不一致时返回 `503 CHAIN_NOT_READY`。
+
+在 Parser 接管采集之前启动一份 Router 采集，持续至旧主返回后新主继续提交。逐链政策为 `version: 1`、`scope: FIELD_ROUTER_CONSUMPTION_POLICY`。固定 `chain_key`、私有直接 HTTPS origin 的 `router_url_sha256`、`config` 中的 `release`、`public_hash` 和 `economic_hash`，以及 `sample_count`、`interval_ms`、`max_sample_ms`、`clock_uncertainty_ms`、`max_sample_gap_ms`、`max_recovery_ms` 和 `max_reference_lag_ms`。至少采样三次，实际次数要覆盖完整接管时序。URL 文件仅存一行直接访问地址。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_router_sampler.py \
+  --policy /path/to/router-policy.json --policy-sha256 "$approved_router_policy_sha256" \
+  --router-url-file /path/to/router-private-url --router-token-file /path/to/router-peer-token \
+  --router-tls-ca-file /path/to/ca.pem --router-tls-cert-file /path/to/collector.pem \
+  --router-tls-key-file /path/to/collector.key --output /path/to/new-router-capture
+```
+
+复验时给 `parser_field_release.py takeover` 加 `--router-consumption APPROVAL SHA256`，同时提供 v2 写者检查点和包含旧主返回后提交的 `--writer-journal-interval`。Router 批准为 `version: 1`、`scope: FIELD_ROUTER_CONSUMPTION`，固定 `manifest_sha256`、`parser_capture_sha256`、`parser_release_approval_sha256`、`writer_checkpoint_approval_sha256`、`writer_journal_approval_sha256`、`event_id` 和 `nonce`。`policy`、`capture` 各自填写文件的 `path` 和 `sha256`。`runtime` 的 `before`、`after` 分别固定 `dex-router` 进程对私有监听地址与端口的 Linux 回执，`instance` 按现场运行时期间的格式填写端点及两个回执摘要。现场验收方独立确认私有端点与实际进程、发布配置和 Kafka 部署的对应关系。
+
+复验核对同一 Router 在故障前、备主接管后和旧主返回后的完整引用及游标。实际就绪的样本必须命中已复验 Kafka 区间中的原记录，使用批准的 topic 名称摘要、partition 和精确 next offset。三个锚点核对正常 Parser 发布的历史缺口。报告区分已认证的未就绪响应与不可达样本，采样间隔和首次恢复时间使用保守上界。通过记录 `router_consumption_verified`。现场物理 topic UUID 仍来自独立 Kafka 取证，Router 回执记录实际配置的 topic 名、分区与游标。生产故障域、持续容量和完整发布准入各有独立验收。
+
+本地用 `reorg_smoke.py --transport kafka --parser-only --parser-router-consumption` 运行真实 PostgreSQL、Kafka 和双 Router 回归。该用例保留私有 mTLS 响应，并检查仅连接被围栏旧主的空状态 Router 无法提供旧快照。
+
 ##### 点验实际使用的链状态库
 
 为 Linux 挂载采集命令加 `--chain-key` 取得 v2 回执。该模式从目标进程打开目录，核对链专属 KV 的 `LOCK` 文件、inode、设备和挂载 ID，并用内核 `fdinfo` 确认完整文件的排他写锁由该进程持有。Go Pebble 和 Rust RocksDB 使用同一目录约定。采集仅读取路径和内核状态。 [Linux proc 文件系统](https://docs.kernel.org/6.1/filesystems/proc.html)

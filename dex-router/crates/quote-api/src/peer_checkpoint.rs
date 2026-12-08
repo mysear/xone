@@ -1,4 +1,4 @@
-use super::{failure, Api, Duration, HttpError};
+use super::{failure, Api, Duration, HttpError, QuoteView};
 use axum::{
     extract::{Path, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
@@ -7,12 +7,15 @@ use axum::{
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use xone_domain::{err, Result, SnapshotRef};
 use xone_kafka_transport::{Bootstrap, Cursor};
 
 pub(super) const PATH: &str = "/internal/chains/{chain}/peer-checkpoint";
+const REPLICA_EVIDENCE_PATH: &str = "/internal/chains/{chain}/replica-evidence";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -57,14 +60,14 @@ pub(super) fn private_handler(api: Api, token: &str) -> Router {
             PATH,
             get(private_checkpoint).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
         )
+        .route(
+            REPLICA_EVIDENCE_PATH,
+            get(private_replica_evidence).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
         .with_state(state)
 }
 
-async fn private_checkpoint(
-    State(peer): State<PrivatePeer>,
-    headers: HeaderMap,
-    Path(chain): Path<String>,
-) -> std::result::Result<Json<PeerCheckpoint>, HttpError> {
+fn authorize_peer(headers: &HeaderMap, expected: &[u8; 32]) -> std::result::Result<(), HttpError> {
     let credentials = headers.get_all(AUTHORIZATION);
     let mut provided = credentials.iter();
     let token = provided
@@ -73,30 +76,84 @@ async fn private_checkpoint(
         .filter(|token| !token.is_empty() && provided.next().is_none())
         .ok_or_else(|| failure(err("UNAUTHORIZED")))?;
     let digest: [u8; 32] = Sha256::digest(token).into();
-    if !bool::from(digest.ct_eq(&peer.token_hash)) {
+    if !bool::from(digest.ct_eq(expected)) {
         return Err(failure(err("UNAUTHORIZED")));
     }
+    Ok(())
+}
+
+async fn private_checkpoint(
+    State(peer): State<PrivatePeer>,
+    headers: HeaderMap,
+    Path(chain): Path<String>,
+) -> std::result::Result<Json<PeerCheckpoint>, HttpError> {
+    authorize_peer(&headers, &peer.token_hash)?;
     peer.api
         .local_peer_checkpoint(&chain)
         .map(Json)
         .map_err(failure)
 }
 
+async fn private_replica_evidence(
+    State(peer): State<PrivatePeer>,
+    headers: HeaderMap,
+    Path(chain): Path<String>,
+) -> std::result::Result<Json<Value>, HttpError> {
+    authorize_peer(&headers, &peer.token_hash)?;
+    let unavailable = || failure(err("CHAIN_NOT_READY"));
+    let (view, cursor) = peer
+        .api
+        .local_peer_view(&chain)
+        .map_err(|_| unavailable())?;
+    let config = &peer.api.config;
+    let journal = &config.config.journal;
+    if journal.transport != "kafka"
+        || journal.kafka.topics.get(&chain) != Some(&cursor.topic)
+        || cursor.partition != 0
+        || cursor.offset < 1
+    {
+        return Err(unavailable());
+    }
+    Ok(Json(json!({
+        "version": 1,
+        "chain_key": chain,
+        "ready": true,
+        "readiness_scope": "LOCAL_QUOTE_SCOPE",
+        "config": {"release": config.release, "public_hash": config.public_hash, "economic_hash": config.economic_hash},
+        "reference": view.reference,
+        "cursor": cursor,
+        "quote_view_id": view.view_id,
+        "graph_version": view.graph_version,
+        "scope_pool_count": view.pools.len(),
+        "history_gaps": view.history_gaps,
+    })))
+}
+
 impl Api {
     fn local_peer_checkpoint(&self, chain: &str) -> Result<PeerCheckpoint> {
-        let (reference, cursor) = self
+        let (view, cursor) = self.local_peer_view(chain)?;
+        Ok(PeerCheckpoint {
+            reference: view.reference.clone(),
+            cursor,
+        })
+    }
+
+    fn local_peer_view(&self, chain: &str) -> Result<(Arc<QuoteView>, Cursor)> {
+        let applied = self
             .applied_cursors
             .lock()
-            .map_err(|_| err("CURSOR_LOCK"))?
+            .map_err(|_| err("CURSOR_LOCK"))?;
+        let (reference, cursor) = applied
             .get(chain)
-            .cloned()
             .ok_or_else(|| err("CHECKPOINT_PEER_UNAVAILABLE"))?;
         let view = self.replica.view(chain)?;
         self.check_view(&view)?;
-        if reference != view.reference {
+        // Kafka can install a new view before acquiring the cursor lock. Read
+        // the active view again while the matched cursor is still pinned.
+        if reference != &view.reference || !Arc::ptr_eq(&view, &self.replica.view(chain)?) {
             return Err(err("CHECKPOINT_PEER_UNAVAILABLE"));
         }
-        Ok(PeerCheckpoint { reference, cursor })
+        Ok((view, cursor.clone()))
     }
 
     pub(super) async fn restore_peer_checkpoint(&self, chain: &str) -> Result<()> {
@@ -190,11 +247,11 @@ impl Api {
 mod tests {
     use super::*;
     use axum::{
-        body::Body,
+        body::{to_bytes, Body},
         http::{Method, Request},
     };
-    use std::sync::Arc;
     use tower::ServiceExt;
+    use xone_domain::{Gap, Snapshot};
 
     async fn status(routes: Router, method: Method, path: &str, tokens: &[&str]) -> StatusCode {
         let mut request = Request::builder().method(method).uri(path);
@@ -215,6 +272,7 @@ mod tests {
         const PEER_TOKEN: &str = "router-peer-checkpoint-test-token";
         const PUBLIC_TOKEN: &str = "router-public-test-token";
         const PATH: &str = "/internal/chains/evm:31337/peer-checkpoint";
+        const EVIDENCE: &str = "/internal/chains/evm:31337/replica-evidence";
         let auth = format!("Bearer {PEER_TOKEN}");
         let public_auth = format!("Bearer {PUBLIC_TOKEN}");
         // Test route selection and handler isolation without opening a real broker.
@@ -224,6 +282,10 @@ mod tests {
         assert_eq!(
             status(api.handler(), Method::GET, PATH, &[]).await,
             StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(api.handler(), Method::GET, EVIDENCE, &[&auth]).await,
+            StatusCode::NOT_FOUND
         );
         let cfg = Arc::make_mut(&mut api.config);
         cfg.config.journal.kafka.security_protocol = "SSL".into();
@@ -250,29 +312,125 @@ mod tests {
         );
 
         let private = private_handler(api, PEER_TOKEN);
-        for rejected in [
-            vec![],
-            vec![public_auth.as_str()],
-            vec![auth.as_str(), auth.as_str()],
-        ] {
+        for route in [PATH, EVIDENCE] {
+            for rejected in [
+                vec![],
+                vec![public_auth.as_str()],
+                vec![auth.as_str(), auth.as_str()],
+            ] {
+                assert_eq!(
+                    status(private.clone(), Method::GET, route, &rejected).await,
+                    StatusCode::UNAUTHORIZED
+                );
+            }
             assert_eq!(
-                status(private.clone(), Method::GET, PATH, &rejected).await,
-                StatusCode::UNAUTHORIZED
+                status(private.clone(), Method::GET, route, &[&auth]).await,
+                StatusCode::SERVICE_UNAVAILABLE
             );
-        }
-        assert_eq!(
-            status(private.clone(), Method::GET, PATH, &[&auth]).await,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        for method in [Method::HEAD, Method::POST] {
-            assert_eq!(
-                status(private.clone(), method, PATH, &[&auth]).await,
-                StatusCode::METHOD_NOT_ALLOWED
-            );
+            for method in [Method::HEAD, Method::POST] {
+                assert_eq!(
+                    status(private.clone(), method, route, &[&auth]).await,
+                    StatusCode::METHOD_NOT_ALLOWED
+                );
+            }
         }
         assert_eq!(
             status(private, Method::GET, "/internal/config", &[&auth]).await,
             StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn replica_evidence_requires_the_exact_active_view_and_its_committed_cursor() {
+        const CHAIN: &str = "evm:31337";
+        const ROUTE: &str = "/internal/chains/evm:31337/replica-evidence";
+        const TOKEN: &str = "router-replica-evidence-test-token";
+        let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let mut api = Api::new(config).unwrap();
+        let journal = &mut Arc::make_mut(&mut api.config).config.journal;
+        journal.transport = "kafka".into();
+        let cursor = Cursor {
+            topic: "test.replica-evidence".into(),
+            partition: 0,
+            offset: 44,
+        };
+        journal
+            .kafka
+            .topics
+            .insert(CHAIN.into(), cursor.topic.clone());
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        snapshot.reference.block.timestamp_ms = xone_observability::now_ms();
+        snapshot.history_gaps = vec![Gap {
+            from: 1,
+            to: 2,
+            reason: "test-gap".into(),
+        }];
+        api.replica.install_baseline(snapshot.clone()).unwrap();
+        let reference = snapshot.reference;
+        let mut wrong_ref = reference.clone();
+        wrong_ref.journal_seq += 1;
+        api.applied_cursors
+            .lock()
+            .unwrap()
+            .insert(CHAIN.into(), (wrong_ref, cursor.clone()));
+        let private = private_handler(api.clone(), TOKEN);
+        let auth = format!("Bearer {TOKEN}");
+        assert_eq!(
+            status(private.clone(), Method::GET, ROUTE, &[&auth]).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let wrong_cursor = Cursor {
+            partition: 1,
+            ..cursor.clone()
+        };
+        api.applied_cursors
+            .lock()
+            .unwrap()
+            .insert(CHAIN.into(), (reference.clone(), wrong_cursor));
+        assert_eq!(
+            status(private.clone(), Method::GET, ROUTE, &[&auth]).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        api.applied_cursors
+            .lock()
+            .unwrap()
+            .insert(CHAIN.into(), (reference.clone(), cursor.clone()));
+        let view = api.replica.view(CHAIN).unwrap();
+        let response = private
+            .clone()
+            .oneshot(
+                Request::get(ROUTE)
+                    .header(AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let actual: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 64 << 10).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            actual,
+            json!({
+                "version": 1, "chain_key": CHAIN, "ready": true, "readiness_scope": "LOCAL_QUOTE_SCOPE",
+                "config": {"release": api.config.release, "public_hash": api.config.public_hash,
+                    "economic_hash": api.config.economic_hash},
+                "reference": reference, "cursor": cursor, "quote_view_id": view.view_id,
+                "graph_version": view.graph_version, "scope_pool_count": view.pools.len(), "history_gaps": snapshot.history_gaps,
+            })
+        );
+        let _barrier = api.fence_journal_batch(CHAIN, ["REORG_BEGIN"].into_iter());
+        assert_eq!(
+            status(private.clone(), Method::GET, ROUTE, &[&auth]).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(_barrier);
+        api.replica.suspend(CHAIN);
+        assert_eq!(
+            status(private, Method::GET, ROUTE, &[&auth]).await,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 }

@@ -7,16 +7,20 @@ The two loopback RPC endpoints validate protocol behavior, not independence of
 real chain providers or production chain correctness.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 import argparse
+import base64
 from contextlib import nullcontext
 from types import SimpleNamespace
 import hashlib
 import json
+import re
 import secrets
 import os
 import shutil
 import signal
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -150,7 +154,137 @@ def await_condition(predicate, message, timeout=25):
     raise RuntimeError(message)
 
 
-def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
+class RouterConsumptionEvidence:
+    chain = 'evm:31337'
+    topic = 'canonical.evm-31337.v1'
+    route = f'/internal/chains/{chain}/replica-evidence'
+    body_limit = 1 << 20
+
+    def __init__(self, root, used_ports):
+        from tls_authority_fixture import TLSAuthorityFixture
+
+        authority = TLSAuthorityFixture(router_peer_tls=True)
+        authority.directory, authority.peer_directory = root / 'pkifiles', root / 'router-peer-pki'
+        for directory in (authority.directory, authority.peer_directory):
+            directory.mkdir(mode=0o700)
+        authority._certificates()
+        self.server = authority.peer_tls_fields('server')
+        client = authority.peer_tls_fields('client')
+        self.ca_only = ssl.create_default_context(cafile=client['ca_file'])
+        self.client = ssl.create_default_context(cafile=client['ca_file'])
+        self.client.load_cert_chain(client['cert_file'], client['key_file'])
+        self.used_ports = set(used_ports)
+        self.listeners = {}
+        self.latest = {}
+        self.observations = []
+        self.old_owner_checks = []
+        self.privacy_checks = {}
+
+    def configure(self, alias, config):
+        listener_port = port()
+        while listener_port in self.used_ports:
+            listener_port = port()
+        self.used_ports.add(listener_port)
+        token = secrets.token_urlsafe(32)
+        self.listeners[alias] = dict(port=listener_port, token=token, public_token=config['api']['auth_token'])
+        config['api']['checkpoint_peer'] = dict(listen=f'127.0.0.1:{listener_port}', tls=self.server, auth_token=token)
+
+    def read(self, alias, *, credential='private', certificate=True, host='localhost'):
+        listener = self.listeners[alias]
+        token = {'private': listener['token'], 'public': listener['public_token'], 'missing': None}[credential]
+        headers = {'Authorization': f'Bearer {token}'} if token is not None else {}
+        connection = HTTPSConnection(host, listener['port'], context=self.client if certificate else self.ca_only, timeout=2)
+        started = time.time_ns()
+        try:
+            connection.request('GET', self.route, headers=headers)
+            with connection.getresponse() as response:
+                body = response.read(self.body_limit + 1)
+                status = response.status
+        except (OSError, HTTPException) as error:
+            return dict(http_status=None, tls_reason=getattr(error, 'reason', None),
+                        certificate_verify_code=getattr(error, 'verify_code', None))
+        finally:
+            connection.close()
+        if len(body) > self.body_limit:
+            raise RuntimeError(f'{alias} replica evidence exceeds response budget')
+        return dict(method='GET', path=self.route, http_status=status, started_unix_ns=started,
+                    finished_unix_ns=time.time_ns(), body_sha256=hashlib.sha256(body).hexdigest(),
+                    body_base64=base64.b64encode(body).decode('ascii'), body=json.loads(body))
+
+    def verify_private(self, alias, request):
+        for credential in ('missing', 'public'):
+            rejected = self.read(alias, credential=credential)
+            if rejected['http_status'] != 401 or rejected['body'].get('error') != 'UNAUTHORIZED':
+                raise RuntimeError(f'{alias} accepted {credential} bearer on the private replica evidence route')
+        no_cert = self.read(alias, certificate=False)
+        wrong_host = self.read(alias, host='127.0.0.1')
+        public_status, _ = request(alias, self.route)
+        if (no_cert['http_status'] is not None or no_cert['tls_reason'] not in (
+                'TLSV13_ALERT_CERTIFICATE_REQUIRED', 'SSLV3_ALERT_BAD_CERTIFICATE', 'SSLV3_ALERT_HANDSHAKE_FAILURE')
+                or wrong_host['http_status'] is not None or wrong_host['certificate_verify_code'] not in (62, 64)
+                or public_status != 404):
+            raise RuntimeError(f'{alias} replica evidence escaped its private mTLS listener')
+        self.privacy_checks[alias] = dict(no_bearer_http_status=401, wrong_bearer_http_status=401,
+                                           missing_certificate_tls_reason=no_cert['tls_reason'],
+                                           wrong_hostname_verify_code=wrong_host['certificate_verify_code'],
+                                           public_http_status=public_status)
+
+    def ready(self, alias, phase, reference, request):
+        def exact_sample():
+            wire = self.read(alias)
+            if wire['http_status'] != 200:
+                return None
+            body = wire['body']
+            observed = body.get('reference')
+            previous = self.latest.get(alias)
+            if previous is not None:
+                previous_ref = previous['reference']
+                fence_fields = ('journal_seq', 'writer_epoch', 'canonical_epoch', 'online_generation')
+                if (not isinstance(observed, dict)
+                        or any(type(observed.get(key)) is not int or observed[key] < previous_ref[key] for key in fence_fields)
+                        or observed['journal_seq'] == previous_ref['journal_seq'] and observed != previous_ref):
+                    raise RuntimeError(f'{alias} exposed a regressed replica reference during {phase}')
+            return wire if observed == reference else None
+
+        wire = await_condition(exact_sample, f'{alias} did not expose the exact private evidence during {phase}')
+        body = wire['body']
+        config_code, expected_config = request(alias, '/internal/config')
+        cursor = body.get('cursor', {})
+        if (body.get('version') != 1 or body.get('chain_key') != self.chain or body.get('ready') is not True
+                or body.get('readiness_scope') != 'LOCAL_QUOTE_SCOPE' or config_code != 200
+                or not isinstance(expected_config.get('release'), str) or body.get('config') != expected_config
+                or any(not isinstance(expected_config.get(key), str) or not re.fullmatch('[0-9a-f]{64}', expected_config[key])
+                       for key in ('public_hash', 'economic_hash'))
+                or cursor.get('topic') != self.topic or type(cursor.get('partition')) is not int or cursor['partition'] != 0
+                or type(cursor.get('offset')) is not int or cursor['offset'] <= 0
+                or not isinstance(body.get('quote_view_id'), str) or not body['quote_view_id']
+                or type(body.get('graph_version')) is not int or body['graph_version'] < 0
+                or type(body.get('scope_pool_count')) is not int or body['scope_pool_count'] < 1
+                or not isinstance(body.get('history_gaps'), list)):
+            raise RuntimeError(f'{alias} returned malformed private replica evidence during {phase}')
+        previous = self.latest.get(alias)
+        if previous is not None:
+            old_offset = previous['cursor']['offset']
+            if (reference == previous['reference'] and cursor['offset'] != old_offset
+                    or reference != previous['reference'] and cursor['offset'] <= old_offset):
+                raise RuntimeError(f'{alias} cursor did not track reference changes during {phase}')
+        self.latest[alias] = body
+        self.observations.append(dict(router=alias, phase=phase, wire=wire))
+
+    def unavailable(self, alias, phase):
+        wire = self.read(alias)
+        if (wire['http_status'] != 503 or wire['body'].get('error') != 'CHAIN_NOT_READY'
+                or not {'reference', 'cursor', 'snapshot_ref'}.isdisjoint(wire['body'])):
+            raise RuntimeError(f'{alias} served private replica evidence during {phase}')
+        self.observations.append(dict(router=alias, phase=phase, wire=wire))
+
+    def report(self):
+        return dict(scope='LOCAL_CONTROLLED_ROUTER_CONSUMPTION', transport='kafka',
+                    private_listener='LOCAL_MTLS', router_checks=self.privacy_checks,
+                    observations=self.observations, old_owner_checks=self.old_owner_checks)
+
+
+def run_parser_faults(chain, request, bootstrap_code, start, stop, processes, *, router_consumption=None, cold_start=None):
     chain_path = '/internal/chains/evm:31337'
     routers = ['router1', 'router2']
     checks = []
@@ -171,20 +305,24 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
             return reference
         return None
 
-    def expect_replicas(reference):
+    def expect_replicas(reference, phase):
         for alias in routers:
             await_condition(lambda: ready_ref(alias, reference['block']) == reference,
                             f'{alias} did not apply the exact Parser reference')
+            if router_consumption is not None:
+                router_consumption.ready(alias, phase, reference, request)
 
     def router_revoked(alias):
         code, body = request(alias, chain_path + '/status')
         return code == 503 and body.get('error') == 'CHAIN_NOT_READY' and 'snapshot_ref' not in body
 
+    def other_chain_ready(alias):
+        code, body = request(alias, '/internal/chains/solana:localnet/status')
+        return code == 200 and body.get('ready') is True
+
     def require_other_chain_ready():
         for alias in routers:
-            code, body = request(alias, '/internal/chains/solana:localnet/status')
-            require(code == 200 and body.get('ready') is True,
-                    f'{alias} withdrew the unaffected Solana scope')
+            require(other_chain_ready(alias), f'{alias} withdrew the unaffected Solana scope')
 
     def owner_closed(alias):
         status_code, status_body = request(alias, chain_path + '/status')
@@ -199,9 +337,24 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
         require(code == 200 and isinstance(records, list), f'{alias} journal is unreadable')
         return records
 
+    def capture_fenced_old_owner(phase):
+        if router_consumption is not None:
+            status, body = request('go', chain_path + '/status')
+            baseline, baseline_body = request('go', chain_path + '/baseline')
+            bootstrap = bootstrap_code('go')
+            require(status == 200 and body.get('ready') is False and body.get('readiness_scope') == 'PARSER_STATE_SCOPE'
+                    and baseline == bootstrap == 503 and baseline_body.get('error') == 'CHAIN_NOT_READY',
+                    'resumed old owner served a fenced snapshot')
+            router_consumption.old_owner_checks.append(dict(phase=phase, status_http_status=status, status=body,
+                                                           baseline_http_status=baseline, baseline=baseline_body,
+                                                           bootstrap_http_status=bootstrap))
+
     chain.head = 102
     before = await_condition(lambda: ready_ref('go', block_ref(102)), 'Parser did not commit block 102')
-    expect_replicas(before)
+    expect_replicas(before, 'before_fault')
+    if router_consumption is not None:
+        for alias in routers:
+            router_consumption.verify_private(alias, request)
     tail = journal('go', before['journal_seq'] - 2)
     require(len(tail) == 2 and [row['kind'] for row in tail] == ['BLOCK_COMMIT'] * 2
             and [row['reference']['block'] for row in tail] == [block_ref(101), block_ref(102)]
@@ -215,6 +368,8 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
     chain.unavailable = True
     for alias in routers:
         await_condition(lambda: router_revoked(alias), f'{alias} kept serving the withdrawn EVM scope')
+        if router_consumption is not None:
+            router_consumption.unavailable(alias, 'source_revoked')
     await_condition(lambda: owner_closed('go'), 'Parser did not withdraw baseline and bootstrap during source failure')
     require_other_chain_ready()
     revoked_ref = dict(before, journal_seq=before['journal_seq'] + 1)
@@ -255,7 +410,7 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
     start('go')
     recovered = await_condition(lambda: ready_ref('go', block_ref(106)),
                                 'same-disk restart did not recover from the verified current head', timeout=40)
-    expect_replicas(recovered)
+    expect_replicas(recovered, 'same_disk_recovery')
     recovered_records = journal('go', before['journal_seq'])
     require(len(recovered_records) == 2 and recovered_records[0] == revoked_records[0]
             and recovered_records[1]['kind'] == 'ONLINE_BASELINE_COMMIT'
@@ -276,7 +431,7 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
     processes['go'].send_signal(signal.SIGSTOP)
     takeover = await_condition(lambda: ready_ref('go-standby', block_ref(106)),
                                'separate standby did not take over the expired lease', timeout=40)
-    expect_replicas(takeover)
+    expect_replicas(takeover, 'promoted')
     require(takeover['writer_epoch'] > recovered['writer_epoch']
             and takeover['online_generation'] > recovered['online_generation']
             and takeover['canonical_epoch'] == recovered['canonical_epoch']
@@ -287,11 +442,14 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
     await_condition(lambda: request('go', '/health/live')[0] == 200, 'old owner did not resume as a live process')
     require(owner_closed('go'), 'resumed old owner still exposes current state')
     require(journal('go', recovered['journal_seq']) == [], 'old owner appended records after losing the fence')
+    if router_consumption is not None:
+        capture_fenced_old_owner('old_resumed')
+        expect_replicas(takeover, 'old_resumed')
 
     chain.head = 108
     final = await_condition(lambda: ready_ref('go-standby', block_ref(108)),
                             'new owner failed to extend the canonical journal')
-    expect_replicas(final)
+    expect_replicas(final, 'new_owner_advanced')
     after_takeover = journal('go-standby', takeover['journal_seq'])
     require(len(after_takeover) == 2 and [row['kind'] for row in after_takeover] == ['BLOCK_COMMIT'] * 2
             and [row['reference']['block'] for row in after_takeover] == [block_ref(107), block_ref(108)]
@@ -303,11 +461,20 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
             'new owner journal does not contain the fenced consecutive recovery blocks')
     require(owner_closed('go') and journal('go', recovered['journal_seq']) == [],
             'old owner resumed state or publication while the new owner advanced')
+    capture_fenced_old_owner('new_owner_advanced')
     checks.append('old-process-resumes-fenced-while-only-the-new-owner-advances')
 
     stop('router1', kill=True)
-    start('router1')
-    expect_replicas(final)
+    if router_consumption is not None:
+        cold_start('router1', fenced_only=True)
+        await_condition(lambda: other_chain_ready('router1'), 'cold Router could not restore the unaffected Solana scope')
+        require(router_revoked('router1'), 'cold Router accepted a snapshot from the fenced old Go owner')
+        router_consumption.unavailable('router1', 'cold_fenced_source')
+        stop('router1', kill=True)
+        cold_start('router1')
+    else:
+        start('router1')
+    expect_replicas(final, 'cold_router_restart')
     require_other_chain_ready()
     checks.append('cold-router-recovers-the-exact-new-owner-reference')
     chain.hold = True
@@ -316,6 +483,8 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
     try:
         for alias in routers:
             await_condition(lambda: router_revoked(alias), f'{alias} kept serving the abandoned branch')
+            if router_consumption is not None:
+                router_consumption.unavailable(alias, 'fork_revoked')
         await_condition(lambda: owner_closed('go-standby'), 'new owner served state during rollback')
         require_other_chain_ready()
     finally:
@@ -323,7 +492,7 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
         chain.release.set()
     replacement = await_condition(lambda: ready_ref('go-standby', block_ref(108)),
                                   'new owner did not commit the replacement branch', timeout=40)
-    expect_replicas(replacement)
+    expect_replicas(replacement, 'fork_replacement')
     rollback = journal('go-standby', final['journal_seq'])
     require([row['kind'] for row in rollback] == ['ONLINE_SCOPE_REVOKED', 'REORG_BEGIN', 'REORG_COMMIT']
             and [row['reference']['journal_seq'] for row in rollback] == [final['journal_seq'] + i for i in (1, 2, 3)]
@@ -340,6 +509,7 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
                     for block in facts['blocks']), 'fork recovery did not replace the orphaned receipt facts')
     require(owner_closed('go') and journal('go', recovered['journal_seq']) == [],
             'old owner regained publication authority during the new owner fork')
+    capture_fenced_old_owner('fork_replacement')
     checks.append('fork-withdraws-both-router-scopes-and-replaces-orphaned-blocks')
     return {'checks': checks, 'scope': 'PARSER_STATE_READINESS_AND_FENCING',
             'outage_restart': outage_restart, 'takeover_ms': takeover_ms,
@@ -351,9 +521,11 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes):
             'local_controlled_sources': True, 'independent_physical_failure_domains_verified': False}
 
 
-def run(transport, *, parser_only=False, fault_binaries=None):
+def run(transport, *, parser_only=False, fault_binaries=None, parser_router_consumption=False):
     if parser_only and transport != 'kafka':
         raise RuntimeError('Parser-only fencing requires PostgreSQL and Kafka')
+    if parser_router_consumption and not parser_only:
+        raise RuntimeError('Router consumption evidence requires the Parser-only Kafka scenario')
     profile = 'synthetic-parser-faults-kafka' if parser_only else 'synthetic-evm-fork-' + transport
     report = {'profile': profile, 'production_ready': False, 'checks': []}
     if transport == 'kafka' and not parser_only:
@@ -393,6 +565,7 @@ def run(transport, *, parser_only=False, fault_binaries=None):
             ports = {alias: port() for alias in names}
             configs = {}
             sources = [f'http://127.0.0.1:{ports[a]}' for a in names if names[a] != 'dex-router']
+            router_consumption = RouterConsumptionEvidence(root, ports.values()) if parser_router_consumption else None
             for alias, name in names.items():
                 directory=root/alias
                 service=config_for(name,directory,token,ports[alias])
@@ -409,7 +582,10 @@ def run(transport, *, parser_only=False, fault_binaries=None):
                     service['journal']['kafka']['transaction_timeout_ms'] = 2000
                     service['control'].update(lease_ttl_ms=8000, renewal_ms=500, min_commit_remaining_ms=3000)
                 service['logging']['level']='debug';service['startup']['max_baseline_age_ms']=120000
-                if name=='dex-router':service['routing'].update(max_state_age_ms=120000,quote_ttl_ms=60000)
+                if name == 'dex-router':
+                    service['routing'].update(max_state_age_ms=120000, quote_ttl_ms=60000)
+                    if router_consumption is not None:
+                        router_consumption.configure(alias, service)
                 configs[alias]=save_config(directory/'config',service)
 
             analysis_runs=0
@@ -452,6 +628,20 @@ def run(transport, *, parser_only=False, fault_binaries=None):
                 name = names[alias]
                 logs[alias] = (log_directory / f'reorg-{transport}-{alias}.log').open('ab')
                 processes[alias] = subprocess.Popen(commands[alias], cwd=ROOT / name, stdout=logs[alias], stderr=subprocess.STDOUT)
+
+            def cold_start(alias, *, fenced_only=False):
+                config = json.loads(configs[alias].read_text())
+                label = 'fenced-source' if fenced_only else 'fresh'
+                fresh = root / alias / f'{label}-state'
+                if fresh.exists() or config['journal'].get('checkpoint_store') is not None:
+                    raise RuntimeError('cold Router must open without an existing state or checkpoint store')
+                config['state']['path'] = str(fresh)
+                if fenced_only:
+                    target = config['journal']
+                    target['source_urls'] = [base(owner) for owner in ('go', 'rust')]
+                    target['source_auth_tokens'] = {url: target['source_auth_tokens'][url] for url in target['source_urls']}
+                commands[alias][2] = str(save_config(root / alias / f'{label}-config', config))
+                start(alias)
 
             def stop(alias, *, kill=False):
                 process = processes.pop(alias, None)
@@ -513,9 +703,17 @@ def run(transport, *, parser_only=False, fault_binaries=None):
                     wait_scope(base(alias), token, 'solana:localnet')
                 if parser_only:
                     try:
-                        evidence = run_parser_faults(chain, request, bootstrap_code, start, stop, processes)
+                        evidence = run_parser_faults(chain, request, bootstrap_code, start, stop, processes,
+                                                     router_consumption=router_consumption,
+                                                     cold_start=cold_start if router_consumption else None)
                     except Exception as error:
                         raise RuntimeError(f'{error} (logs: {log_directory})') from error
+                    finally:
+                        if router_consumption is not None:
+                            raw = router_consumption.report()
+                            (log_directory / 'router-consumption.json').write_text(json.dumps(raw, indent=2) + '\n')
+                    if router_consumption is not None:
+                        evidence['router_consumption'] = raw
                     if process_binary_digests(commands) != binary_digests:
                         raise RuntimeError('Parser fault process binary changed during the scenario')
                     report.update(evidence, passed=True,
@@ -647,12 +845,16 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--transport', choices=['kafka', 'http-development'], default='kafka')
     parser.add_argument('--parser-only', action='store_true', help='exercise real PG/Kafka Parser and Router readiness fences')
+    parser.add_argument('--parser-router-consumption', action='store_true',
+                        help='retain private mTLS Router evidence from the Parser-only Kafka scenario')
     parser.add_argument('--fault-binary', action='append', nargs=2, default=[], metavar=('ROLE', 'FILE'),
                         help='use the named candidate executable in the Parser fault scenario')
     parser.add_argument('--output', type=Path, help='JSON report path')
     args = parser.parse_args()
     if args.parser_only and args.transport != 'kafka':
         parser.error('--parser-only requires --transport kafka')
+    if args.parser_router_consumption and not args.parser_only:
+        parser.error('--parser-router-consumption requires --parser-only')
     binaries = {role: Path(path).resolve() for role, path in args.fault_binary}
     if args.fault_binary and (not args.parser_only or len(binaries) != len(args.fault_binary)
                               or set(binaries) != PARSER_FAULT_BINARIES.keys()
@@ -662,7 +864,8 @@ if __name__ == '__main__':
     output = args.output or OUT / name
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        result = run(args.transport, parser_only=args.parser_only, fault_binaries=binaries or None)
+        result = run(args.transport, parser_only=args.parser_only, fault_binaries=binaries or None,
+                     parser_router_consumption=args.parser_router_consumption)
     except Exception as error:
         result = {'passed': False, 'production_ready': False, 'error_type': type(error).__name__, 'error': str(error)}
         output.write_text(json.dumps(result, indent=2) + '\n')

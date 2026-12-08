@@ -9,7 +9,7 @@ import sys
 from parser_build_manifest import read_build_manifest
 from parser_field_evidence import digest, fields, report_capture, require, uint
 from parser_field_fault import verify_process_fault
-from parser_field_journal import verify_committed_interval
+from parser_field_journal import replay_committed_interval
 from parser_field_placement import verify_parser_placement
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
 from parser_field_takeover import RETURN_ROUTES, ROLES, read_policies, report_takeover
@@ -97,12 +97,15 @@ def bind_instance(policy, capture, approval, receipts, *, returned=None):
         require(fields(returned, set(RETURN_ROUTES)) and all(wire['status'] is not None for wire in returned.values()),
                 'FIELD_RELEASE_OLD_RETURN_RESPONSES_REQUIRED')
     role = 'rust-parser' if policy['chain_key'].startswith('solana:') else 'go-parser'
+    return bind_runtime_wires(owner_wires(capture, returned), approval, receipts, role, policy['clock_uncertainty_ms'])
+
+
+def bind_runtime_wires(wires, approval, receipts, role, clock):
     periods = approved_periods(approval, receipts, role)
-    clock = policy['clock_uncertainty_ms']
     # Use the approved uncertainty for each host clock and the wire's ms rounding.
     margin = 2 * clock + 1
     used = set()
-    for wire in ordered_responses(owner_wires(capture, returned), clock):
+    for wire in ordered_responses(wires, clock):
         require(all(key in wire for key in PEER_FIELDS), 'FIELD_RELEASE_MISSING_TLS_PEER')
         started, ended = wire['started_unix_ms'], wire['unix_ms']
         for index, (start, end, row, _) in enumerate(periods):
@@ -121,6 +124,7 @@ def verify_release(args):
     process_fault = getattr(args, 'process_fault', None)
     ec2_node_fault = getattr(args, 'ec2_node_fault', None)
     ebs_volume_fault = getattr(args, 'ebs_volume_fault', None)
+    router_consumption = getattr(args, 'router_consumption', None)
     require(sum(value is not None for value in (process_fault, ec2_node_fault, ebs_volume_fault)) <= 1,
             'FIELD_EC2_NODE_CONFLICTING_ACK')
     candidate = read_build_manifest(args.manifest, args.manifest_sha256)
@@ -170,6 +174,7 @@ def verify_release(args):
     result = dict(version=1, scope='FIELD_PARSER_RELEASE_BINDING', approval_sha256=args.approval_sha256,
                   capture_sha256=args.capture_sha256, manifest_sha256=args.manifest_sha256, source=candidate['source'],
                   field_release_verified=True, instances=bindings, observation=report)
+    journal_units = None
     if takeover and process_fault is not None:
         plan, pin = process_fault
         result['process_fault'] = verify_process_fault(plan, pin, capture, report, args.manifest_sha256,
@@ -183,7 +188,7 @@ def verify_release(args):
     if takeover and getattr(args, 'writer_journal_interval', None) is not None:
         require('writer_checkpoints' in result, 'FIELD_JOURNAL_REQUIRES_WRITER_CHECKPOINTS')
         plan, pin = args.writer_journal_interval
-        result['writer_journal_interval'] = verify_committed_interval(
+        result['writer_journal_interval'], journal_units = replay_committed_interval(
             plan, pin, result['writer_checkpoints'], capture, report, args.manifest_sha256, args.capture_sha256, sides)
         if result['writer_journal_interval'].get('writer_journal_verified') is True:
             report['writer_journal_verified'] = True
@@ -219,6 +224,15 @@ def verify_release(args):
         report['volume_fault_execution_verified'] = True
         report['fault_execution_verified'] = True
         report['reason'] = 'FAULT_DOMAIN_CAMPAIGN_AND_CAPACITY_REQUIRED'
+    if takeover and router_consumption is not None:
+        from parser_field_router import verify_router_consumption
+
+        require(journal_units is not None, 'FIELD_ROUTER_REQUIRES_COMMITTED_JOURNAL')
+        plan, pin = router_consumption
+        parser_instances = [(instance_key(receipt), socket_key(receipt)) for receipt in receipts.values()]
+        result['router_consumption'] = verify_router_consumption(
+            plan, pin, capture, result, journal_units, sides, candidate, parser_instances)
+        report['router_consumption_verified'] = True
     return result
 
 
@@ -238,6 +252,8 @@ def main():
                           help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
     takeover.add_argument('--writer-journal-interval', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='reverify every committed Kafka unit between the bound checkpoints')
+    takeover.add_argument('--router-consumption', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                          help='bind a surviving Router view and cursor to the committed takeover interval')
     takeover.add_argument('--placement', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind Parser deployment and mounted volume placement to this takeover')
     for name in ROLES:
@@ -254,7 +270,7 @@ def main():
         # Only print locally defined validation codes. File names and captured data may be private.
         reason = str(error)
         prefixes = ('FIELD_RELEASE_', 'FIELD_FAULT_', 'FIELD_WRITER_', 'FIELD_JOURNAL_', 'FIELD_PLACEMENT_',
-                    'FIELD_EC2_NODE_', 'FIELD_EBS_')
+                    'FIELD_EC2_NODE_', 'FIELD_EBS_', 'FIELD_ROUTER_')
         print(reason if reason.startswith(prefixes) else 'Field release inputs rejected.', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))

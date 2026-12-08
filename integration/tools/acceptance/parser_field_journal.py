@@ -112,6 +112,12 @@ def verify_recovery_units(rows, checkpoints, chain_key):
 
 def verify_committed_interval(approval_path, approval_sha256, checkpoints, capture, report, manifest_sha256,
                               capture_sha256, sides):
+    return replay_committed_interval(approval_path, approval_sha256, checkpoints, capture, report, manifest_sha256,
+                                     capture_sha256, sides)[0]
+
+
+def replay_committed_interval(approval_path, approval_sha256, checkpoints, capture, report, manifest_sha256,
+                              capture_sha256, sides):
     require(report['scope'] == 'FIELD' and report['field_release_verified'] is True
             and report['serving_observation_verdict'] == 'PASS' and report['old_read_rejection_verified'] is True
             and checkpoints['scope'] == 'FIELD_PARSER_WRITER_CHECKPOINTS'
@@ -155,4 +161,4 @@ def verify_committed_interval(approval_path, approval_sha256, checkpoints, captu
         continued_seq = endpoint['reference']['journal_seq']
         result.update(writer_journal_verified=True, post_return_units=continued_seq - recovered_seq,
                       recovered_journal_seq=recovered_seq, continued_journal_seq=continued_seq)
-    return result
+    return result, rows
