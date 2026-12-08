@@ -1,6 +1,10 @@
-use std::sync::Arc;
-use tokio_postgres::{Client, NoTls, Row};
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, task::JoinHandle};
+use tokio_postgres::{Client, Config, NoTls, Row};
 use xone_domain::{err, Result, SnapshotRef};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Clone, Debug)]
 pub struct Lease {
     pub chain: String,
@@ -15,8 +19,18 @@ pub struct Lease {
 }
 #[derive(Clone)]
 pub struct Postgres {
-    client: Arc<Client>,
+    connection: Arc<PostgresConnection>,
 }
+struct PostgresConnection {
+    config: Config,
+    client: Mutex<ConnectionClient>,
+}
+
+struct ConnectionClient {
+    active: Arc<Client>,
+    reconnect: Option<JoinHandle<Result<Arc<Client>>>>,
+}
+
 fn i(v: u64) -> Result<i64> {
     i64::try_from(v).map_err(|_| err("CONTROL_VERSION_RANGE"))
 }
@@ -39,7 +53,7 @@ fn lease(row: Option<Row>, chain: &str, owner: &str, assignment: u64, holder: &s
 }
 impl Postgres {
     pub async fn open(dsn: &str) -> Result<Self> {
-        let config: tokio_postgres::Config = dsn.parse().map_err(|_| err("CONTROL_DSN_INVALID"))?;
+        let config: Config = dsn.parse().map_err(|_| err("CONTROL_DSN_INVALID"))?;
         if config.get_ssl_mode() != tokio_postgres::config::SslMode::Disable
             || config.get_hosts().is_empty()
             || config.get_dbname().is_none()
@@ -47,17 +61,64 @@ impl Postgres {
         {
             return Err(err("CONTROL_EXPLICIT_DEVELOPMENT_DSN_REQUIRED"));
         }
-        let (client, connection) =
-            tokio::time::timeout(std::time::Duration::from_secs(3), config.connect(NoTls))
-                .await
-                .map_err(|_| err("CONTROL_CONNECT"))?
-                .map_err(|_| err("CONTROL_CONNECT"))?;
+        let client = tokio::time::timeout(CONNECT_TIMEOUT, Self::connect(&config))
+            .await
+            .map_err(|_| err("CONTROL_CONNECT"))??;
+        Ok(Self {
+            connection: Arc::new(PostgresConnection {
+                config,
+                client: Mutex::new(ConnectionClient {
+                    active: client,
+                    reconnect: None,
+                }),
+            }),
+        })
+    }
+
+    async fn connect(config: &Config) -> Result<Arc<Client>> {
+        let (client, connection) = config
+            .connect(NoTls)
+            .await
+            .map_err(|_| err("CONTROL_CONNECT"))?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        Ok(Self {
-            client: Arc::new(client),
+        Ok(Arc::new(client))
+    }
+
+    // Each SQL operation selects one client before sending its request. A
+    // closed connection can be replaced for the next operation, but a failed
+    // request is never retried because its effect may already be committed.
+    async fn client(&self) -> Result<Arc<Client>> {
+        self.client_with(|config| async move { Self::connect(&config).await })
+            .await
+    }
+
+    async fn client_with<F>(&self, connect: impl FnOnce(Config) -> F + Send) -> Result<Arc<Client>>
+    where
+        F: Future<Output = Result<Arc<Client>>> + Send + 'static,
+    {
+        tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let mut client = self.connection.client.lock().await;
+            if client.active.is_closed() {
+                let reconnect = client.reconnect.get_or_insert_with(|| {
+                    let handshake = connect(self.connection.config.clone());
+                    tokio::spawn(async move {
+                        tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+                            .await
+                            .map_err(|_| err("CONTROL_CONNECT"))?
+                    })
+                });
+                // Await by reference: a shorter caller deadline can abandon
+                // its wait without resetting the shared handshake.
+                let connected = reconnect.await;
+                client.reconnect = None;
+                client.active = connected.map_err(|_| err("CONTROL_CONNECT"))??;
+            }
+            Ok(Arc::clone(&client.active))
         })
+        .await
+        .map_err(|_| err("CONTROL_CONNECT"))?
     }
     pub async fn project(
         &self,
@@ -67,7 +128,7 @@ impl Postgres {
         hash: &str,
         release: &str,
     ) -> Result<()> {
-        let changed=self.client.execute("INSERT INTO xone.chain_registry(chain_key,owner_service,assignment_version,config_public_hash,config_release) VALUES($1,$2,$3,$4,$5) ON CONFLICT(chain_key) DO UPDATE SET config_public_hash=EXCLUDED.config_public_hash,config_release=EXCLUDED.config_release WHERE chain_registry.owner_service=EXCLUDED.owner_service AND chain_registry.assignment_version=EXCLUDED.assignment_version",&[&chain,&owner,&i(assignment)?,&hash,&release]).await.map_err(|_|err("CONTROL_PROJECTION_FAILED"))?;
+        let changed=self.client().await?.execute("INSERT INTO xone.chain_registry(chain_key,owner_service,assignment_version,config_public_hash,config_release) VALUES($1,$2,$3,$4,$5) ON CONFLICT(chain_key) DO UPDATE SET config_public_hash=EXCLUDED.config_public_hash,config_release=EXCLUDED.config_release WHERE chain_registry.owner_service=EXCLUDED.owner_service AND chain_registry.assignment_version=EXCLUDED.assignment_version",&[&chain,&owner,&i(assignment)?,&hash,&release]).await.map_err(|_|err("CONTROL_PROJECTION_FAILED"))?;
         if changed != 1 {
             return Err(err("CONTROL_OWNER_ASSIGNMENT_MISMATCH"));
         }
@@ -81,11 +142,11 @@ impl Postgres {
         holder: &str,
         ttl: u64,
     ) -> Result<Lease> {
-        let row=self.client.query_opt("WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired",&[&chain,&owner,&i(assignment)?,&holder,&i(ttl)?]).await.map_err(|_|err("CONTROL_LEASE_QUERY"))?;
+        let row=self.client().await?.query_opt("WITH owned AS (SELECT chain_key FROM xone.chain_registry WHERE chain_key=$1 AND owner_service=$2 AND assignment_version=$3 FOR SHARE), acquired AS (INSERT INTO xone.chain_lease(chain_key,holder,writer_epoch,expires_at) SELECT chain_key,$4,nextval('xone.writer_epoch_sequence'),clock_timestamp()+$5::bigint*interval '1 millisecond' FROM owned ON CONFLICT(chain_key) DO UPDATE SET holder=EXCLUDED.holder,writer_epoch=GREATEST(chain_lease.writer_epoch+1,EXCLUDED.writer_epoch),expires_at=EXCLUDED.expires_at WHERE chain_lease.expires_at<=clock_timestamp() RETURNING *), audit AS (INSERT INTO xone.control_audit(chain_key,event,holder,writer_epoch) SELECT chain_key,'LEASE_ACQUIRED',holder,writer_epoch FROM acquired) SELECT writer_epoch,(extract(epoch FROM expires_at)*1000)::bigint,online_generation,canonical_epoch,journal_seq FROM acquired",&[&chain,&owner,&i(assignment)?,&holder,&i(ttl)?]).await.map_err(|_|err("CONTROL_LEASE_QUERY"))?;
         lease(row, chain, owner, assignment, holder)
     }
     pub async fn renew(&self, l: &Lease, ttl: u64) -> Result<Lease> {
-        let row = self.client.query_opt(
+        let row = self.client().await?.query_opt(
             "WITH owned AS (
                 SELECT chain_key FROM xone.chain_registry
                 WHERE chain_key=$1 AND owner_service=$5 AND assignment_version=$6 FOR SHARE
@@ -102,7 +163,7 @@ impl Postgres {
         lease(row, &l.chain, &l.owner_service, l.assignment, &l.holder)
     }
     pub async fn check(&self, l: &Lease, remaining: u64) -> Result<()> {
-        let row = self.client.query_one(
+        let row = self.client().await?.query_one(
             "SELECT EXISTS(
                 SELECT 1 FROM xone.chain_lease l JOIN xone.chain_registry r USING (chain_key)
                 WHERE l.chain_key=$1 AND l.holder=$2 AND l.writer_epoch=$3
@@ -130,7 +191,7 @@ impl Postgres {
             }
             return Ok(true);
         }
-        let row = self.client.query_one(
+        let row = self.client().await?.query_one(
             "SELECT xone.owner_assignment_precedes($1,$2,$3,$4,$5)",
             &[&l.chain, &r.owner_service, &i(r.owner_assignment_version)?, &l.owner_service, &i(l.assignment)?],
         ).await.map_err(|_| err("CONTROL_OWNER_MIGRATION_QUERY"))?;
@@ -141,7 +202,7 @@ impl Postgres {
     }
 
     pub async fn allocate_baseline(&self, l: &Lease, f: &SnapshotRef) -> Result<Lease> {
-        let row = self.client.query_opt(
+        let row = self.client().await?.query_opt(
             "WITH owned AS (
                 SELECT chain_key FROM xone.chain_registry
                 WHERE chain_key=$1 AND owner_service=$8 AND assignment_version=$9 FOR SHARE
@@ -175,7 +236,7 @@ impl Postgres {
         {
             return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
         }
-        let changed = self.client.execute(
+        let changed = self.client().await?.execute(
             "WITH owned AS (
                 SELECT chain_key FROM xone.chain_registry
                 WHERE chain_key=$1 AND owner_service=$7 AND assignment_version=$8 FOR SHARE
@@ -193,7 +254,7 @@ impl Postgres {
         Ok(())
     }
     pub async fn release(&self, l: &Lease) -> Result<()> {
-        self.client.execute("UPDATE xone.chain_lease SET expires_at=clock_timestamp() WHERE chain_key=$1 AND holder=$2 AND writer_epoch=$3",&[&l.chain,&l.holder,&i(l.writer_epoch)?]).await.map_err(|_|err("CONTROL_RELEASE"))?;
+        self.client().await?.execute("UPDATE xone.chain_lease SET expires_at=clock_timestamp() WHERE chain_key=$1 AND holder=$2 AND writer_epoch=$3",&[&l.chain,&l.holder,&i(l.writer_epoch)?]).await.map_err(|_|err("CONTROL_RELEASE"))?;
         Ok(())
     }
 }
@@ -222,7 +283,7 @@ impl Postgres {
         {
             return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
         }
-        let row=self.client.query_one("SELECT EXISTS(SELECT 1 FROM xone.chain_lease l JOIN xone.chain_registry r ON r.chain_key=l.chain_key WHERE l.chain_key=$1 AND l.holder=$2 AND l.writer_epoch=$3 AND l.online_generation=$4 AND l.canonical_epoch=$5 AND r.owner_service=$6 AND r.assignment_version=$7 AND l.expires_at>clock_timestamp()+$8::bigint*interval '1 millisecond' AND ($9::bigint IS NULL OR l.journal_seq=$9))",&[&l.chain,&l.holder,&i(l.writer_epoch)?,&i(expected.generation)?,&i(expected.canonical_epoch)?,&expected.owner_service,&i(expected.assignment)?,&i(remaining)?,&expected.journal_seq.map(i).transpose()?]).await.map_err(|_|err("CONTROL_UNAVAILABLE"))?;
+        let row=self.client().await?.query_one("SELECT EXISTS(SELECT 1 FROM xone.chain_lease l JOIN xone.chain_registry r ON r.chain_key=l.chain_key WHERE l.chain_key=$1 AND l.holder=$2 AND l.writer_epoch=$3 AND l.online_generation=$4 AND l.canonical_epoch=$5 AND r.owner_service=$6 AND r.assignment_version=$7 AND l.expires_at>clock_timestamp()+$8::bigint*interval '1 millisecond' AND ($9::bigint IS NULL OR l.journal_seq=$9))",&[&l.chain,&l.holder,&i(l.writer_epoch)?,&i(expected.generation)?,&i(expected.canonical_epoch)?,&expected.owner_service,&i(expected.assignment)?,&i(remaining)?,&expected.journal_seq.map(i).transpose()?]).await.map_err(|_|err("CONTROL_UNAVAILABLE"))?;
         if !row.get::<_, bool>(0) {
             return Err(err("CONTROL_SCOPE_FENCE_CHANGED"));
         }
@@ -270,20 +331,19 @@ mod tests {
     use super::*;
     use xone_domain::BlockRef;
 
-    #[tokio::test]
-    #[ignore = "requires the isolated authority PostgreSQL schema"]
-    async fn reassignment_fences_rust_lease_before_expiry() {
+    fn isolated_dsn() -> String {
         let path = std::env::var("XONE_AUTHORITY_TEST_DSN_FILE").expect("isolated PG DSN required");
-        let dsn = std::fs::read_to_string(path).unwrap();
-        let pg = Postgres::open(dsn.trim()).await.unwrap();
-        let chain = format!("solana:control-assignment-{}", std::process::id());
+        std::fs::read_to_string(path).unwrap().trim().to_owned()
+    }
+
+    async fn commit_fixture(pg: &Postgres, chain: &str) -> (Lease, SnapshotRef) {
         let owner = "chain-parser-rust";
-        pg.project(&chain, owner, 1, "test-hash", "test-release").await.unwrap();
-        let lease = pg.acquire(&chain, owner, 1, "before-assignment", 120_000).await.unwrap();
+        pg.project(chain, owner, 1, "test-hash", "test-release").await.unwrap();
+        let lease = pg.acquire(chain, owner, 1, "before-assignment", 120_000).await.unwrap();
         pg.check(&lease, 1_000).await.unwrap();
         let mut reference = SnapshotRef {
             block: BlockRef {
-                chain_key: chain.clone(), number_or_slot: 1, hash: String::new(),
+                chain_key: chain.into(), number_or_slot: 1, hash: String::new(),
                 parent_hash: String::new(), timestamp_ms: 1,
             },
             canonical_epoch: lease.canonical_epoch,
@@ -303,8 +363,17 @@ mod tests {
         pg.check_owner_fence(&lease, &reference, 0).await.unwrap();
         pg.committed(&lease, &reference).await.unwrap();
         pg.check_committed_reference(&lease, &reference).await.unwrap();
+        (lease, reference)
+    }
 
-        let audit = pg.client.query_one(
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn reassignment_fences_rust_lease_before_expiry() {
+        let pg = Postgres::open(&isolated_dsn()).await.unwrap();
+        let chain = format!("solana:control-assignment-{}", std::process::id());
+        let owner = "chain-parser-rust";
+        let (lease, mut reference) = commit_fixture(&pg, &chain).await;
+        let audit = pg.client().await.unwrap().query_one(
             "SELECT xone.migrate_owner_assignment($1,$2,$3,$2,$4,$5,$6)",
             &[&chain, &owner, &1i64, &2i64, &"new-hash", &"next-release"],
         ).await.unwrap();
@@ -323,5 +392,123 @@ mod tests {
         assert!(!pg.check_journal_assignment(&next, &reference).await.unwrap());
         pg.check(&next, 0).await.unwrap();
         pg.release(&next).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated authority PostgreSQL schema"]
+    async fn reconnect_preserves_committed_reference_and_owner_fence() {
+        let dsn = isolated_dsn();
+        let pg = Postgres::open(&dsn).await.unwrap();
+        let observer = Postgres::open(&dsn).await.unwrap();
+        let admin = observer.client().await.unwrap();
+        let chain = format!("solana:control-reconnect-{}", std::process::id());
+        let owner = "chain-parser-rust";
+        let (lease, mut reference) = commit_fixture(&pg, &chain).await;
+
+        // Bind the target to the backend of this exact client. The independent
+        // connection cannot terminate itself or another database/user session.
+        let closed = pg.client().await.unwrap();
+        let backend = closed
+            .query_one(
+                "SELECT pid, backend_start::text FROM pg_stat_activity WHERE pid=pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap();
+        let pid: i32 = backend.get(0);
+        let started: String = backend.get(1);
+        let terminated = admin
+            .query_one(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE pid=$1 AND backend_start::text=$2 AND pid<>pg_backend_pid()
+                   AND datname=current_database() AND usename=current_user",
+                &[&pid, &started],
+            )
+            .await
+            .unwrap();
+        assert!(terminated.get::<_, bool>(0));
+        tokio::time::timeout(CONNECT_TIMEOUT, async {
+            while !closed.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("terminated backend must close the original client");
+
+        let (handshake_started, started) = tokio::sync::oneshot::channel();
+        let (allow_handshake, allowed) = tokio::sync::oneshot::channel();
+        let caller = pg.clone();
+        let abandoned = tokio::spawn(async move {
+            caller
+                .client_with(|config| async move {
+                    handshake_started.send(()).unwrap();
+                    allowed.await.unwrap();
+                    Postgres::connect(&config).await
+                })
+                .await
+        });
+        tokio::time::timeout(CONNECT_TIMEOUT, started)
+            .await
+            .expect("reconnect did not start")
+            .unwrap();
+        // Abort the original wait exactly while the connection task is pending.
+        abandoned.abort();
+        assert!(matches!(abandoned.await, Err(error) if error.is_cancelled()));
+
+        let peer = pg.clone();
+        let (first, (), read, check, second) = tokio::join!(
+            biased;
+            peer.client_with(|_| async { panic!("replacement handshake is already in flight") }),
+            async { allow_handshake.send(()).unwrap() },
+            pg.check_committed_reference(&lease, &reference),
+            peer.check(&lease, 0),
+            pg.client(),
+        );
+        read.unwrap();
+        check.unwrap();
+        let first = first.unwrap();
+        assert!(!Arc::ptr_eq(&first, &closed));
+        assert!(Arc::ptr_eq(&first, &second.unwrap()));
+
+        let audit = admin
+            .query_one(
+                "SELECT xone.migrate_owner_assignment($1,$2,$3,$2,$4,$5,$6)",
+                &[&chain, &owner, &1i64, &2i64, &"new-hash", &"next-release"],
+            )
+            .await
+            .unwrap();
+        assert!(audit.get::<_, i64>(0) > 0);
+        let new = observer
+            .acquire(&chain, owner, 2, "after-reconnect", 120_000)
+            .await
+            .unwrap();
+        assert!(new.writer_epoch > lease.writer_epoch);
+        assert_eq!(new.journal_seq, reference.journal_seq);
+        assert_eq!(
+            pg.project(&chain, owner, 1, "test-hash", "test-release")
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_OWNER_ASSIGNMENT_MISMATCH"
+        );
+        assert_eq!(
+            pg.renew(&lease, 120_000).await.unwrap_err().0,
+            "LEASE_NOT_OWNED"
+        );
+        assert_eq!(
+            pg.check_committed_reference(&lease, &reference)
+                .await
+                .unwrap_err()
+                .0,
+            "CONTROL_SCOPE_FENCE_CHANGED"
+        );
+        reference.journal_seq += 1;
+        assert_eq!(
+            pg.committed(&lease, &reference).await.unwrap_err().0,
+            "LEASE_EXPIRED_OR_FENCED"
+        );
+        pg.release(&lease).await.unwrap();
+        observer.check(&new, 0).await.unwrap();
+        observer.release(&new).await.unwrap();
     }
 }

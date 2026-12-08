@@ -285,6 +285,16 @@ Base 固定窗口按证明首节点的 Keccak 哈希排查 93 个原始文件及
 
 Base Slipstream 固定用例的只解析采集按原 RPC 来源和区块哈希复用 `48157127–48157130` 八份整块回执。复验要求封存包摘要及同源请求和响应匹配，按高度的新块响应继续核对封存的身份、承诺根及有序交易。实际从 Base 与 Tenderly 完成后继块预取，每源分别核对 156、141、122、156 笔回执。原窗历史 MPT 与正常 Parser 重启、Solana 主网同节点 Bank 和范围交接、现场发布条件继续验收。严格主网窗口仍为 12/16。 [Base 实际预取](integration/artifacts/local/parser-round22.JIvWAOa8/base-live-prefetch.json)
 
+### 解析阶段集中验收第二十三轮（2026-12-08）
+
+由同一源码提交 `41d83396` 构建 7 个本地候选程序。七个 EVM 窗口双路复验全部通过，每个窗口均重启重放并核对两份独立状态。汇总用时 524 秒，12 个组合符合严格回放及独立状态要求。BSC 复验使用已固定信任根和提交 ID 的留存 owner 签名样本，新取样在公开 RPC 查询 finalized 块时超时。本机故障演练通过，接管记录 7,898 毫秒。 [集中验收](integration/artifacts/local/parser-round23.yl3mGR1W/stage1/summary.json) · [源码、耗时及缺项](integration/artifacts/local/parser-round23.yl3mGR1W/stage1-execution.json)
+
+正常 Go 与 Rust 进程采样通过。双 Go 接管首次启动遇到 Kafka 事务初始化失败，独立重跑通过，首次合格及读接管观测上界分别为 9,193 和 14,197 毫秒。本地 Rust 候选复核 Solana 封存段的 210 条记录和 100 个原生 Bank。Go 和 Rust 的本地明文配置检查通过，直接连接 PostgreSQL 或 Kafka 的 TLS 配置均被候选拒绝，生产传输与访问控制继续按设计验收。 [接管报告](integration/artifacts/local/parser-round23.yl3mGR1W/candidate-observations-retest/takeover/report.json) · [Bank 复验](integration/artifacts/local/parser-round23.yl3mGR1W/candidate-solana-sealed.json) · [传输配置结果](integration/artifacts/local/parser-round23.yl3mGR1W/transport-config-final.json)
+
+集中复验后修复 Rust PostgreSQL 会话关闭后无法恢复的问题。旧客户端关闭时，同一控制面对象共享一次限时握手，调用超时或取消后其他调用可继续等候。每个 SQL 操作只发送一次，原租约、所有权及提交校验继续生效。两个隔离 PostgreSQL 回归通过，覆盖终止原会话、取消首个等待者、并发复用新连接、读回原提交及拒绝旧租约。集中复验所用候选来自修复前的提交。 [重连实现](chain-parser-rust/crates/control/src/lib.rs) · [数据库回归](integration/artifacts/local/parser-round23.yl3mGR1W/rust-control-final.log)
+
+解析封版仍需 Base Slipstream 固定 `48157125–48157130` 原窗的历史状态证明及正常 owner 重启，Solana 三个主网组合的同节点 Bank、独立 finalized 与范围交接，及现场发布、物理故障域和主网 SLO。先完成这些独立项并复用已锁定的窗口；阶段封版时再用合并后的同一候选跑严格汇总。兑换量计算及真实兑换按阶段顺序推进。
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。
