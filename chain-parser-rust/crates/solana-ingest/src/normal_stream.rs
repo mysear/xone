@@ -107,6 +107,96 @@ pub struct StreamEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scope_transition: Option<ScopeTransitionProof>,
 }
+
+pub(super) fn check_finalized_bank_position(
+    block: &BlockRef,
+    parent: &BankAnchor,
+    previous: &BlockRef,
+) -> Result<()> {
+    let parent_slot = parent.bank.slot;
+    if block.number_or_slot > previous.number_or_slot
+        && (parent_slot < previous.number_or_slot
+            || (parent_slot == previous.number_or_slot && parent.blockhash != previous.hash))
+    {
+        return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
+    }
+    if block.number_or_slot < previous.number_or_slot
+        || (block.number_or_slot == previous.number_or_slot && block != previous)
+    {
+        return Err(err("STREAM_FINALIZED_BANK_REGRESSION"));
+    }
+    Ok(())
+}
+
+fn check_finalized_bank_evidence(
+    evidence: &StreamEvidence,
+    previous: &StreamEvidence,
+    same_bank: bool,
+) -> Result<()> {
+    let operator = evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity);
+    let previous_operator = previous.operator_catalog_identity.as_ref().unwrap_or(&previous.catalog_identity);
+    if evidence.catalog_revision < previous.catalog_revision
+        || (evidence.catalog_revision == previous.catalog_revision
+            && operator != previous_operator)
+    {
+        return Err(err("STREAM_CATALOG_REVISION_REGRESSION"));
+    }
+    if same_bank
+        && previous.bank_account_state.as_ref().zip(evidence.bank_account_state.as_ref())
+            .is_some_and(|(old, new)| old.scope_sha256 == new.scope_sha256 && old.state_sha256 != new.state_sha256)
+    {
+        return Err(err("STREAM_FINALIZED_BANK_STATE_CONFLICT"));
+    }
+    Ok(())
+}
+
+pub(super) fn reconcile_finalized_bank_floor(
+    snapshot: &mut Snapshot,
+    material: &ScopeMaterial,
+    floor: &SnapshotRef,
+    committed_source: &str,
+    committed_gaps: &[Gap],
+    max_gaps: usize,
+) -> Result<()> {
+    let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
+        .map_err(|_| err("STREAM_EVIDENCE_ENCODING"))?;
+    let parent = &material.bank.parent;
+    let mut parent_proves_continuity = false;
+    if let Ok(previous) = serde_json::from_str::<StreamEvidence>(committed_source) {
+        check_finalized_bank_evidence(&evidence, &previous, snapshot.reference.block == floor.block)?;
+        if parent.bank.slot == floor.block.number_or_slot && parent.blockhash == floor.block.hash {
+            if let Some((old, new)) = previous.bank_account_state.as_ref()
+                .zip(material.parent_account_state.as_ref())
+                .filter(|(old, new)| old.scope_sha256 == new.scope_sha256)
+            {
+                check_parent_state(Some(floor), Some(old), None, parent, new)?;
+                parent_proves_continuity = true;
+            }
+        }
+    }
+    if evidence.scope_transition.as_ref().is_some_and(|transition| transition.previous() != floor) {
+        return Err(err("STREAM_SCOPE_TRANSITION_SOURCE_CHANGED"));
+    }
+
+    // This candidate was built against a different disk watermark. Inherit
+    // canonical gaps from the verified Kafka Unit. A matching direct parent
+    // and its account state also prove continuity across skipped slots.
+    snapshot.history_gaps = committed_gaps.to_vec();
+    let from = floor.block.number_or_slot.saturating_add(1);
+    let to = snapshot.reference.block.number_or_slot.saturating_sub(1);
+    if !parent_proves_continuity && from <= to {
+        snapshot.history_gaps.push(Gap {
+            from,
+            to,
+            reason: "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN".into(),
+        });
+    }
+    if snapshot.history_gaps.len() > max_gaps {
+        return Err(err("STREAM_HISTORY_GAP_LIMIT"));
+    }
+    Ok(())
+}
+
 pub(super) struct SourceRegistration {
     path: std::path::PathBuf,
     body: serde_json::Value,
@@ -1638,8 +1728,19 @@ impl Parser {
                         });
                         continue;
                     }
+                    let parent_account_state = if published_in_session {
+                        None
+                    } else if let Some((_, state)) = initial_parent.as_ref()
+                        .filter(|(parent, _)| parent == &committed.parent)
+                    {
+                        Some(state.clone())
+                    } else if proof.parent.anchor == committed.parent {
+                        Some(bank_account_state(&proof.parent.accounts, || check_account_state_stop(stop))?)
+                    } else {
+                        None
+                    };
                     let full=Arc::new(committed);
-                    let material=ScopeMaterial{chain:admitted.clone(),bank:full,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
+                    let material=ScopeMaterial{chain:admitted.clone(),bank:full,parent_account_state,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
                     let subset=Self::bank_subset(&material,&target)?;
                     let mut snapshot = crate::manifest_recovery::restore_snapshot(
                         &target,
@@ -1682,22 +1783,8 @@ impl Parser {
                             .lock()
                             .map_err(|_| err("STATE_LOCK_POISONED"))?;
                         let previous = store.previous();
-                        if previous.as_ref().is_some_and(|r| {
-                            let previous_slot = r.block.number_or_slot;
-                            let parent_slot = proof.manifest.parent.slot;
-                            snapshot.reference.block.number_or_slot > previous_slot
-                                && (parent_slot < previous_slot
-                                    || (parent_slot == previous_slot
-                                        && proof.manifest.parent.blockhash != r.block.hash))
-                        }) {
-                            return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
-                        }
-                        if previous.as_ref().is_some_and(|r| {
-                            r.block.number_or_slot > snapshot.reference.block.number_or_slot
-                                || (r.block.number_or_slot == snapshot.reference.block.number_or_slot
-                                    && r.block != snapshot.reference.block)
-                        }) {
-                            return Err(err("STREAM_FINALIZED_BANK_REGRESSION"));
+                        if let Some(previous) = &previous {
+                            check_finalized_bank_position(&snapshot.reference.block, &material.bank.parent, &previous.block)?;
                         }
                         let durable = store.persisted_snapshot()?;
                         let durable_evidence = durable.as_ref().and_then(|previous| {
@@ -1707,19 +1794,7 @@ impl Parser {
                             .and_then(|old| old.bank_account_state.as_ref());
                         if let Some(previous) = &durable {
                             if let Some(old) = &durable_evidence {
-                                let previous_operator_identity = old.operator_catalog_identity.as_ref().unwrap_or(&old.catalog_identity);
-                                if catalog.revision < old.catalog_revision
-                                    || (catalog.revision == old.catalog_revision
-                                        && operator_identity != *previous_operator_identity)
-                                {
-                                    return Err(err("STREAM_CATALOG_REVISION_REGRESSION"));
-                                }
-                            }
-                            if previous.reference.block == snapshot.reference.block
-                                && durable_account_state.zip(evidence.bank_account_state.as_ref())
-                                    .is_some_and(|(old, new)| old.scope_sha256 == new.scope_sha256 && old.state_sha256 != new.state_sha256)
-                            {
-                                return Err(err("STREAM_FINALIZED_BANK_STATE_CONFLICT"));
+                                check_finalized_bank_evidence(&evidence, old, previous.reference.block == snapshot.reference.block)?;
                             }
                             snapshot.history_gaps.clone_from(&previous.history_gaps);
                         }
@@ -1779,7 +1854,9 @@ impl Parser {
                         }
                     };
                     let mut material=material;material.source=snapshot.source.clone();
-                    self.commit_snapshot(&target,snapshot.clone(),false,Some(material.clone())).await?;
+                    if self.commit_snapshot(&target, snapshot, false, Some(material.clone())).await? {
+                        replay_sufficient = false;
+                    }
                     *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values().flat_map(|pending|[pending.proof.manifest.bank.blockhash.clone(),pending.proof.manifest.parent.blockhash.clone()]).collect();
                     // Checkpoint belongs to the committed owner state. Failed or
                     // ambiguous checkpoints force revocation and a new session.

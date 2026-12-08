@@ -315,9 +315,21 @@ impl Harness {
         self.send_block_from(c, slot, slot - 1, finalize).await;
     }
     async fn send_block_from(&self, c: &Connection, slot: u64, parent: u64, finalize: bool) {
+        self.send_block_with_hash(c, slot, parent, &blockhash(slot), finalize)
+            .await;
+    }
+
+    async fn send_block_with_hash(
+        &self,
+        c: &Connection,
+        slot: u64,
+        parent: u64,
+        hash: &str,
+        finalize: bool,
+    ) {
         let mut block = [
             scalar(1, slot),
-            bytes(2, blockhash(slot).as_bytes()),
+            bytes(2, hash.as_bytes()),
             scalar(7, parent),
             bytes(
                 8,
@@ -3171,6 +3183,237 @@ fn configure_normal_authority(h: &mut Harness, instance: &str) -> String {
         .unwrap()
         .idle_timeout_ms = 30000;
     broker
+}
+
+#[cfg(feature = "external-authority-tests")]
+const FINALIZED_FLOOR_TOPIC: &str = "canonical.solana-localnet-floor-r67.v1";
+
+#[cfg(feature = "external-authority-tests")]
+async fn finalized_floor_tail(
+    broker: &str,
+) -> (xone_kafka_transport::Unit, xone_kafka_transport::Cursor) {
+    let brokers = vec![broker.to_owned()];
+    let (unit, cursor) = tokio::task::spawn_blocking(move || {
+        xone_kafka_transport::tail(
+            &brokers,
+            FINALIZED_FLOOR_TOPIC,
+            16 << 20,
+            1024,
+            Duration::from_secs(6),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    (unit.expect("committed Kafka floor"), cursor)
+}
+
+#[cfg(feature = "external-authority-tests")]
+async fn finalized_floor_projection(dsn: &str) -> Value {
+    let dsn = reqwest::Url::parse(dsn.trim()).expect("isolated PostgreSQL fixture URL required");
+    assert_eq!(dsn.host_str(), Some("127.0.0.1"));
+    let port = dsn.port().expect("isolated PostgreSQL fixture port");
+    let database = dsn.path().strip_prefix('/').unwrap().to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = if let Some(container) = std::env::var_os("XONE_AUTHORITY_TEST_PG_CONTAINER")
+        {
+            let mut command = std::process::Command::new("docker");
+            command
+                .args([
+                    "exec",
+                    "-e",
+                    "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=3000",
+                ])
+                .arg(container)
+                .args(["psql", "-U", dsn.username(), "-d", &database]);
+            command
+        } else {
+            let psql = std::env::var_os("XONE_AUTHORITY_PG_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/usr/local/opt/postgresql@13/bin"))
+                .join("psql");
+            let mut command = std::process::Command::new(psql);
+            command
+                .env("PGHOST", "127.0.0.1")
+                .env("PGPORT", port.to_string())
+                .env("PGDATABASE", database)
+                .env("PGUSER", dsn.username())
+                .env("PGPASSWORD", dsn.password().unwrap_or_default())
+                .env("PGSSLMODE", "disable")
+                .env("PGCONNECT_TIMEOUT", "3")
+                .env("PGOPTIONS", "-c default_transaction_read_only=on -c statement_timeout=3000");
+            command
+        };
+        command
+            .args(["-X", "-w", "-Aqt", "-v", "ON_ERROR_STOP=1", "-c"])
+            .arg(
+                "SELECT json_build_object('writer_epoch', l.writer_epoch,
+                    'online_generation', l.online_generation,
+                    'canonical_epoch', l.canonical_epoch, 'journal_seq', l.journal_seq,
+                    'topic_name', b.topic_name, 'topic_id', replace(b.topic_id::text, '-', ''))
+                 FROM xone.chain_lease l JOIN xone.chain_journal_binding b USING (chain_key)
+                 WHERE l.chain_key = 'solana:localnet'",
+            )
+            .output()
+    })
+    .await
+    .unwrap()
+    .expect("invoke isolated PostgreSQL fixture psql");
+    assert!(output.status.success(), "read isolated PostgreSQL projection");
+    serde_json::from_slice(&output.stdout).expect("one PostgreSQL projection row")
+}
+
+#[cfg(feature = "external-authority-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Kafka with canonical.solana-localnet-floor-r67.v1"]
+async fn actual_postgres_kafka_empty_owner_rejects_finalized_bank_regression() {
+    let mut old = Harness::new().await;
+    let broker = configure_normal_authority(&mut old, "finalized-floor-initial-owner");
+    let configure_floor_topic = |h: &mut Harness| {
+        h.cfg.config.journal.kafka.topics.insert(h.catalog.chain_key.clone(), FINALIZED_FLOOR_TOPIC.into());
+    };
+    configure_floor_topic(&mut old);
+    let parser = Parser::new(old.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let connection = old.connection().await;
+    for slot in [501, 502] {
+        old.save_manifest(&old.manifest(&connection, slot));
+        old.send_block(&connection, slot, true).await;
+        wait(&parser, |status| {
+            status.phase == "LIVE" && status.published_bank_slot == Some(slot)
+        })
+        .await;
+    }
+    let published: xone_domain::Snapshot = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    parser.close().await;
+    http.close().await;
+    let (floor, floor_cursor) = finalized_floor_tail(&broker).await;
+    assert_eq!(floor.kind, "ONLINE_SCOPE_REVOKED");
+    assert_eq!(floor.snapshot.reference.block, published.reference.block);
+    assert_eq!(
+        floor.snapshot.reference.journal_seq,
+        published.reference.journal_seq + 1
+    );
+
+    let projection = finalized_floor_projection(&old.cfg.control_dsn).await;
+    assert_eq!(projection["topic_name"], FINALIZED_FLOOR_TOPIC);
+    assert_eq!(
+        projection["journal_seq"],
+        floor.snapshot.reference.journal_seq
+    );
+
+    let client = reqwest::Client::new();
+    let mut rejected = Vec::new();
+    for (attempt, (slot, hash, parent_hash, error)) in [
+        (501, blockhash(501), blockhash(500), "STREAM_FINALIZED_BANK_REGRESSION"),
+        (502, blockhash(434), blockhash(501), "STREAM_FINALIZED_BANK_REGRESSION"),
+        (503, blockhash(503), blockhash(434), "STREAM_FINALIZED_PARENT_CONFLICT"),
+    ].into_iter().enumerate() {
+        let mut successor = Harness::new().await;
+        configure_normal_authority(&mut successor, &format!("finalized-floor-reject-{attempt}"));
+        configure_floor_topic(&mut successor);
+        assert!(!successor.directory.0.join("state").exists());
+        let parser = Parser::new(successor.cfg.clone()).unwrap();
+        parser.start().await.unwrap();
+        let (url, http) = api(&parser).await;
+        let connection = successor.connection().await;
+        assert_eq!(connection.request.from_slot, None);
+        let mut bank = successor.manifest(&connection, slot);
+        bank.bank.blockhash = hash.clone();
+        bank.parent.blockhash = parent_hash.clone();
+        successor.wire_parent_hash = Some(parent_hash);
+        successor.save_manifest(&bank);
+        successor
+            .send_block_with_hash(&connection, slot, slot - 1, &hash, true)
+            .await;
+        wait(&parser, |status| status.last_error == error).await;
+        let mut denied_routes = BTreeMap::new();
+        for path in ["status", "baseline", "bootstrap"] {
+            let status = client
+                .get(format!("{url}/internal/chains/solana:localnet/{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            denied_routes.insert(path, status.as_u16());
+        }
+        let (latest, cursor) = finalized_floor_tail(&broker).await;
+        assert_eq!(cursor, floor_cursor, "rejected {error} advanced Kafka");
+        assert_eq!(
+            xone_kafka_transport::encode_unit(&latest).unwrap(),
+            xone_kafka_transport::encode_unit(&floor).unwrap(),
+        );
+        let current = finalized_floor_projection(&successor.cfg.control_dsn).await;
+        for key in ["canonical_epoch", "online_generation", "journal_seq", "topic_id"] {
+            assert_eq!(
+                current[key], projection[key],
+                "rejected {error} changed PG {key}"
+            );
+        }
+        rejected.push(json!({
+            "slot": slot, "hash": hash, "error": error, "http_status": denied_routes,
+            "kafka_offset": cursor.offset, "postgres": current,
+        }));
+        parser.close().await;
+        http.close().await;
+    }
+
+    let mut successor = Harness::new().await;
+    configure_normal_authority(&mut successor, "finalized-floor-valid-owner");
+    configure_floor_topic(&mut successor);
+    assert!(!successor.directory.0.join("state").exists());
+    let parser = Parser::new(successor.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let connection = successor.connection().await;
+    successor.save_manifest(&successor.manifest(&connection, 503));
+    successor.send_block(&connection, 503, true).await;
+    wait(&parser, |status| {
+        status.phase == "LIVE" && status.published_bank_slot == Some(503)
+    })
+    .await;
+    let recovered: xone_domain::Snapshot = baseline(&url)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (latest, cursor) = finalized_floor_tail(&broker).await;
+    let current = finalized_floor_projection(&successor.cfg.control_dsn).await;
+    assert_eq!(latest.kind, "ONLINE_BASELINE_COMMIT");
+    assert_eq!(latest.snapshot, recovered);
+    assert!(recovered.reference.block.extends(&floor.snapshot.reference.block));
+    assert_eq!(recovered.history_gaps, published.history_gaps);
+    assert!(recovered.reference.writer_epoch > floor.snapshot.reference.writer_epoch);
+    assert!(recovered.reference.online_generation > floor.snapshot.reference.online_generation);
+    assert_eq!(
+        recovered.reference.journal_seq,
+        floor.snapshot.reference.journal_seq + 1
+    );
+    assert_eq!(current["journal_seq"], recovered.reference.journal_seq);
+    assert_eq!(current["writer_epoch"], recovered.reference.writer_epoch);
+    assert_eq!(current["topic_id"], projection["topic_id"]);
+    assert!(cursor.offset > floor_cursor.offset);
+    println!(
+        "{}",
+        json!({
+            "scope": "LOCAL_CONTROLLED_YELLOWSTONE_KAFKA_FINALIZED_FLOOR",
+            "floor": floor.snapshot.reference, "floor_kafka_offset": floor_cursor.offset,
+            "rejected": rejected, "recovered": recovered.reference,
+            "recovered_kafka_offset": cursor.offset, "postgres": current,
+        })
+    );
+    parser.close().await;
+    http.close().await;
 }
 
 #[cfg(feature = "external-authority-tests")]

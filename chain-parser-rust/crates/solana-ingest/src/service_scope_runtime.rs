@@ -5,13 +5,14 @@ use crate::{
     manifest_recovery::ManifestRecoverySource,
     owner_scope::*,
     scope::*,
-    stream::{CapturedFrame, CommittedBank},
+    stream::{BankAccountState, CapturedFrame, CommittedBank},
 };
 use xone_control::Lease;
 #[derive(Clone)]
 pub(super) struct ScopeMaterial {
     pub chain: Chain,
     pub bank: Arc<CommittedBank>,
+    pub parent_account_state: Option<BankAccountState>,
     pub receipt: CapturedFrame,
     pub timestamp_ms: u64,
     pub source: String,
@@ -141,7 +142,8 @@ impl Parser {
         snapshot.source = material.source.clone();
         snapshot.history_gaps = published.history_gaps;
         self.commit_snapshot(&target, snapshot, false, Some(material))
-            .await
+            .await?;
+        Ok(())
     }
     pub(super) async fn checked_current(&self, key: &str) -> Result<Snapshot> {
         if self.source.is_some() {

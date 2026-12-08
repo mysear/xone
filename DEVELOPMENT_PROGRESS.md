@@ -684,6 +684,14 @@ Go `source-evidence`、三项 Rust 定向回归、310 项 Python 验收、共享
 
 主网解析覆盖维持 13/16。按业务流排期，当前只调度解析封版。Solana 主网同节点 Bank 与独立 finalized 见证、Base 固定窗口历史证明、独立故障域及八链同窗 SLO 通过后，使用已验收快照开启最佳兑换量计算。 [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
 
+### 解析阶段集中验收第六十七轮（2026-12-09）
+
+修复 Solana 原生 Yellowstone 的冷盘接管。新写者完成 Kafka 事务围栏和 Topic UUID 核对后，以 `read_committed` 恢复的最后提交锚校验候选 Bank，再分配新 generation。同槽比较完整块引用；更高 Bank 校验父锚，以及同范围、可比较的父账户摘要。冷盘或落后盘从已提交单元继承目录与账户核对依据和已有历史缺口，只对新锚之后尚无连续性凭证的区间追加缺口。来源状态清除依据旧锚得出的回放完成标志。 [发布校验](chain-parser-rust/crates/solana-ingest/src/service.rs) [Bank 与历史校验](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)
+
+本地 Yellowstone 夹具和真实 PostgreSQL、Kafka 联验以已撤权的 Bank `502` 为锚，提交序号 `3`、Kafka next offset `11`。三个独立空盘实例分别提交旧 Bank `501`、同槽异哈希 `502`、父锚不匹配的 `503`，正常 owner 均拒绝，状态、基线和恢复入口均返回 `503`。原 Kafka 单元、游标和 PostgreSQL 提交水位保持一致。正确的子 Bank `503` 随后提交为序号 `4`、next offset `15`，继承已有历史缺口并恢复服务。 [冷盘接管联验](integration/artifacts/local/parser-round67/authority-final/report.json)
+
+Rust 单元测试 117 项、常规 Yellowstone 集成测试 41 项和两项独立真实 PostgreSQL/Kafka 用例通过，生成类型、共享契约和服务边界通过。主网覆盖仍为 13/16。解析退出还需获批 Solana 主网三组证据、Base 固定历史状态证明、独立故障域及八链同窗 SLO。 [正常 owner 联验](integration/artifacts/local/parser-round67/normal-authority/test.log) [阶段退出条件](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
+
 ### 交付效率复盘（2026-12-08）
 
 第 1 阶段尚未封版。近期提交已覆盖各链正常入口、留存证据和恢复逻辑，集中验收仍同时发现生产校验、过期测试数据和独立取证的问题。主网重采样受历史裁剪、HTTP 403 和签名样本限制，离线重放又在能力探测处中断。继续拆分功能或增加开发人数无法消除这些依赖。保留首批 8 链 16 个组合和各阶段的退出条件，压缩重复采样、重建及串行等待。

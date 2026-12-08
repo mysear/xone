@@ -535,13 +535,15 @@ impl Parser {
         Ok(())
     }
 
+    // A true result means the native candidate was reconciled against a
+    // different Kafka watermark than the one used to construct its replay.
     async fn commit_snapshot(
         &self,
         chain: &Chain,
         mut snapshot: Snapshot,
         startup: bool,
         scope: Option<ScopeMaterial>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.check_startup_open()?;
         if scope.is_some() && self.control.get().is_none() {
             self.reconcile_local_scope(chain)?;
@@ -560,8 +562,31 @@ impl Parser {
                 );
             }
             let active = writer.as_mut().ok_or_else(|| err("LEASE_NOT_OWNED"))?;
-            if scope.is_none() && chain.confirmation_tag == "finalized" {
-                if let Some(floor) = active.committed_floor() {
+            let mut reconciled_floor = false;
+            if let Some(floor) = active.committed_floor() {
+                if let Some(material) = &scope {
+                    let parent = &material.bank.parent;
+                    normal_stream::check_finalized_bank_position(&snapshot.reference.block, parent, &floor.block)?;
+                    if let Some((source, gaps)) = active.committed_floor_evidence() {
+                        let local = self.stores[&chain.key]
+                            .lock()
+                            .map_err(|_| err("STATE_LOCK_POISONED"))?
+                            .previous();
+                        if local.as_ref() != Some(floor) {
+                            let stream = self.config.config.yellowstone.get(&chain.key)
+                                .ok_or_else(|| err("SCOPE_STREAM_CONFIG"))?;
+                            normal_stream::reconcile_finalized_bank_floor(
+                                &mut snapshot,
+                                material,
+                                floor,
+                                source,
+                                gaps,
+                                stream.max_wal_records,
+                            )?;
+                            reconciled_floor = true;
+                        }
+                    }
+                } else if chain.confirmation_tag == "finalized" {
                     check_finalized_rpc_position(&snapshot.reference.block, &floor.block)?;
                 }
             }
@@ -579,14 +604,13 @@ impl Parser {
                         c.reference.block == snapshot.reference.block && c.pools == snapshot.pools
                     })
                 {
-                    return Ok(());
+                    return Ok(reconciled_floor);
                 }
             }
             active.baseline(pg, &self.config, &mut snapshot).await?;
             if let Some(material) = scope {
-                return self
-                    .publish_scope_unit(chain, snapshot, material, Some(active))
-                    .await;
+                self.publish_scope_unit(chain, snapshot, material, Some(active)).await?;
+                return Ok(reconciled_floor);
             }
             let unit = Unit {
                 normalized_facts: None,
@@ -604,7 +628,7 @@ impl Parser {
                 .map_err(|_| err("STATE_LOCK_POISONED"))?
                 .apply_prepared(cursor)?;
             self.logger.event("info","baseline_committed",json!({"chain_key":chain.key,"online_generation":snapshot.reference.online_generation,"journal_seq":snapshot.reference.journal_seq,"writer_epoch":snapshot.reference.writer_epoch,"transport":"kafka"}));
-            return Ok(());
+            return Ok(false);
         }
         self.validate_stream_publication(chain, &snapshot)?;
         {
@@ -618,7 +642,7 @@ impl Parser {
                     if current.reference.block.hash == snapshot.reference.block.hash
                         && current.pools == snapshot.pools
                     {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
@@ -646,12 +670,11 @@ impl Parser {
             }
         }
         if let Some(material) = scope {
-            return self
-                .publish_scope_unit(chain, snapshot, material, None)
-                .await;
+            self.publish_scope_unit(chain, snapshot, material, None).await?;
+            return Ok(false);
         }
         self.logger.event("info","baseline_committed",json!({"chain_key":chain.key,"online_generation":snapshot.reference.online_generation,"journal_seq":snapshot.reference.journal_seq,"source":snapshot.source}));
-        Ok(())
+        Ok(false)
     }
     async fn revoke_scope(&self, chain: &Chain) -> Result<()> {
         let old = {
