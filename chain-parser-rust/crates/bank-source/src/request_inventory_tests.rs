@@ -42,6 +42,7 @@ impl Fixture {
             max_sessions: 2,
             refs_endpoint: None,
             refs_token_file: None,
+            shared_reclamation: false,
         })
         .unwrap()
     }

@@ -1143,6 +1143,10 @@ impl Parser {
                 get(discovery_evidence),
             )
             .route("/internal/chains/{chain}/source-refs", get(source_refs))
+            .route(
+                "/internal/chains/{chain}/source-reclamation-refs",
+                get(source_reclamation_refs),
+            )
             .route("/internal/chains/{chain}/baseline", get(baseline))
             .route("/internal/chains/{chain}/quote-head", get(quote_head))
             .route(
@@ -1782,8 +1786,119 @@ async fn source_refs(
         .map_err(|_| failure(err("STATE_LOCK_POISONED")))?;
     let mut refs = db.protected_manifest_hashes().map_err(failure)?;
     refs.extend(ingress.iter().cloned());
+    let shared = s.config.config.yellowstone.get(&chain).is_some_and(|stream| stream.shared_reclamation);
     Ok(Json(
-        json!({"chain_key":chain,"protected_blockhashes":refs,"committed_slot":db.native_committed_slot().map_err(failure)?,"gc_permitted":true,"ready":false}),
+        json!({"chain_key":chain,"protected_blockhashes":refs,"committed_slot":db.native_committed_slot().map_err(failure)?,"gc_permitted":!shared,"ready":false}),
+    ))
+}
+async fn source_reclamation_refs(
+    State(s): State<Parser>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    if s.config.token.is_empty() {
+        return Err(failure(err("UNAUTHORIZED")));
+    }
+    s.authorize(&headers).map_err(failure)?;
+    let config = &s.config.config;
+    let chain = config
+        .chains
+        .iter()
+        .find(|chain| chain.key == key)
+        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
+    let stream = config
+        .yellowstone
+        .get(&key)
+        .ok_or_else(|| failure(err("SOURCE_RECLAMATION_NOT_CONFIGURED")))?;
+    if config.api.tls.is_none() || config.journal.transport != "kafka" || s.source.is_some() {
+        return Err(failure(err("SOURCE_RECLAMATION_NOT_CONFIGURED")));
+    }
+    let source_ids = std::iter::once(stream.source_id.as_str())
+        .chain(
+            stream
+                .failover_sources
+                .iter()
+                .map(|source| source.source_id.as_str()),
+        )
+        .collect::<BTreeSet<_>>();
+    if !stream.shared_reclamation || source_ids.len() != 2 {
+        return Err(failure(err("SOURCE_RECLAMATION_NOT_CONFIGURED")));
+    }
+    let pg = s
+        .control
+        .get()
+        .filter(|_| s.started.load(Ordering::Acquire) && !*s.stream_stop.borrow())
+        .ok_or_else(|| failure(err("SOURCE_RECLAMATION_NOT_READY")))?;
+    // Serialize the read with local commits and promotion. No owner DB guard is
+    // held during PostgreSQL I/O, and a busy actor does not block the requester.
+    let _actor = s.chain_actors[&key]
+        .try_lock()
+        .map_err(|_| failure(err("SOURCE_RECLAMATION_NOT_READY")))?;
+    let lease = s.writers[&key]
+        .try_lock()
+        .map_err(|_| failure(err("SOURCE_RECLAMATION_NOT_READY")))?
+        .as_ref()
+        .map(|writer| writer.lease.clone());
+    let (mut refs, watermark) = {
+        let ingress = s.ingest_refs[&key]
+            .lock()
+            .map_err(|_| failure(err("SOURCE_REFS_LOCK")))?;
+        let store = s.stores[&key]
+            .lock()
+            .map_err(|_| failure(err("STATE_LOCK_POISONED")))?;
+        let (mut refs, watermark) = store
+            .native_reclamation_state(
+                &key,
+                lease.as_ref().map(|l| l.writer_epoch),
+                &chain.genesis_hash,
+            )
+            .map_err(failure)?;
+        refs.extend(ingress.iter().cloned());
+        (refs, watermark)
+    };
+    if let (Some(lease), Some(watermark)) = (&lease, &watermark) {
+        if lease.chain != key
+            || lease.holder != config.control.instance_id
+            || lease.owner_service != chain.owner_service
+            || lease.assignment != chain.assignment_version
+            || !source_ids.contains(watermark.source_id.as_str())
+        {
+            return Err(failure(err("SOURCE_RECLAMATION_OWNER_BINDING")));
+        }
+        // This check covers the exact holder, writer epoch, registry assignment,
+        // generation, canonical epoch, unexpired lease and committed sequence.
+        tokio::time::timeout(
+            Duration::from_millis(config.control.renewal_ms),
+            pg.check_committed_reference(lease, &watermark.reference),
+        )
+        .await
+        .map_err(|_| failure(err("CONTROL_DEADLINE")))?
+        .map_err(failure)?;
+    }
+    refs.extend(
+        s.ingest_refs[&key]
+            .lock()
+            .map_err(|_| failure(err("SOURCE_REFS_LOCK")))?
+            .iter()
+            .cloned(),
+    );
+    if *s.stream_stop.borrow() {
+        return Err(failure(err("SOURCE_RECLAMATION_NOT_READY")));
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "version": 1,
+            "chain_key": key,
+            "genesis_hash": chain.genesis_hash,
+            "owner_service": chain.owner_service,
+            "owner_assignment_version": chain.assignment_version,
+            "instance_id_sha256": crate::raydium::digest(config.control.instance_id.as_bytes()),
+            "replica_id": config.journal.kafka.replica_id,
+            "native_source_ids": source_ids,
+            "protected_blockhashes": refs,
+            "writer_watermark": watermark,
+        })),
     ))
 }
 async fn source_evidence(

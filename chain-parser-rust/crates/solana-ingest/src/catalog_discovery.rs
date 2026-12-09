@@ -585,14 +585,14 @@ impl Parser {
         probe: &Chain,
         from: u64,
     ) -> Result<(VerifiedManifest, CommittedBank, Vec<u8>)> {
-        let session = format!(
+        let session = self.source_session_id(cfg, format!(
             "scout-{:x}-{:x}-{:x}",
             now_ms(),
             std::process::id(),
             SCOUT_NONCE.fetch_add(1, Ordering::Relaxed)
-        );
+        ));
         let identity = catalog.identity()?;
-        let _request = SourceRegistration::open(
+        let request = SourceRegistration::open(
             self,
             probe,
             source,
@@ -615,8 +615,11 @@ impl Parser {
         loop {
             let input = Arc::clone(&probe_inputs);
             let directory = directory.clone();
+            let retention_pin = request.retention_pin();
             let read = tokio::task::spawn_blocking(
                 move || -> Result<Option<(VerifiedManifest, CommittedBank, Vec<u8>)>> {
+                    // The read can outlive the async timeout and registration.
+                    let _retention_pin = retention_pin;
                     let (cfg, probe, catalog, source) = input.as_ref();
                     let Some((path, bank)) = latest_probe(&directory, &source.session_id, from)?
                     else {

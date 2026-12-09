@@ -688,6 +688,8 @@ impl SolanaCatalogDiscovery {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct YellowstoneConfig {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_reclamation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_retention: Option<ArchiveRetention>,
     #[serde(default)]
@@ -792,6 +794,12 @@ impl YellowstoneConfig {
         let mut ids = std::collections::BTreeSet::new();
         let mut endpoints = std::collections::BTreeSet::new();
         let primary = self.primary_source();
+        if self.shared_reclamation
+            && (self.failover_sources.len() != 1
+                || self.failover_sources[0].manifest_directory == primary.manifest_directory)
+        {
+            return Err(fail());
+        }
         for source in std::iter::once(&primary).chain(&self.failover_sources) {
             if !ids.insert(&source.source_id) || !endpoints.insert(source.validate_endpoint()?) {
                 return Err(fail());

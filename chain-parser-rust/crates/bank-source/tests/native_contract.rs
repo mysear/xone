@@ -72,6 +72,7 @@ fn source_config(
         max_sessions,
         refs_endpoint,
         refs_token_file: None,
+        shared_reclamation: false,
     }
 }
 fn write(slot: u64) -> ManifestAccount {
@@ -223,6 +224,70 @@ fn refs_response(status: &str, body: &str) -> String {
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_gc_needs_fresh_bridge_authority_and_skips_pinned_stripes() {
+    let directory = Temp::new();
+    let root = &directory.0;
+    let mut allowed = json!({
+        "chain_key": "solana:localnet",
+        "gc_permitted": true,
+        "committed_slot": 5,
+        "protected_blockhashes": [key(5)],
+    });
+    let legacy_reply = allowed.clone();
+    allowed["shared_reclamation_version"] = json!(1);
+    let bridge_directory = root.clone();
+    let (endpoint, server) = refs_server(vec![("200 OK", legacy_reply), ("200 OK", allowed)], move || {
+        // A new consumer cannot enter a stripe the exporter is about to reclaim.
+        assert_eq!(pin_shared_session(&bridge_directory, "candidate-0-gc1").unwrap_err().to_string(),
+                   "NATIVE_SOURCE_SHARED_LOCK_BUSY");
+    });
+    let mut config = source_config(root, 4, 2, Some(endpoint));
+    config.shared_reclamation = true;
+    request(root, "first");
+    let mut source = Observer::new(config).unwrap();
+    source.genesis("localnet").unwrap();
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    source.observe(write(11)).unwrap();
+    let template = frozen(&mut source, 11).pop().unwrap();
+    let fixtures = [
+        ("first", 1),
+        ("candidate-1-gc1", 2),
+        ("candidate-8-gc1", 3),
+        ("candidate-0-gc1", 4),
+        ("candidate-2-gc1", 5),
+        ("candidate-3-gc1", 6),
+    ];
+    let paths: Vec<_> = fixtures.iter().map(|&(session, slot)| {
+        let mut manifest = template.clone();
+        manifest.session_id = session.into();
+        manifest.bank.slot = slot;
+        manifest.bank.bank_id = slot;
+        manifest.bank.blockhash = key(slot as u8);
+        let path = root.join(format!("{session}-{slot}-{slot}.json"));
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        path
+    }).collect();
+    let reader = pin_shared_session(root, "candidate-1-gc1").unwrap();
+
+    source.observe(write(12)).unwrap();
+    assert_eq!(frozen(&mut source, 12)[0].bank.slot, 12);
+    assert!(paths.iter().all(|path| path.is_file()));
+
+    source.observe(write(13)).unwrap();
+    assert_eq!(frozen(&mut source, 13)[0].bank.slot, 13);
+    assert!(!paths[3].exists());
+    for index in [0, 1, 2, 4, 5] {
+        assert!(paths[index].is_file(), "protected manifest {} was removed", paths[index].display());
+    }
+    drop(reader);
+    assert!(pin_shared_session(root, "candidate-0-gc1").is_ok());
+    assert!(pin_shared_session(root, "first").is_err());
+    server.join().unwrap();
 }
 
 #[test]
@@ -1061,6 +1126,7 @@ fn cold_keys_still_create_an_absent_manifest_directory() {
         max_sessions: 4,
         refs_endpoint: None,
         refs_token_file: None,
+        shared_reclamation: false,
     })
     .unwrap();
     o.genesis("localnet").unwrap();

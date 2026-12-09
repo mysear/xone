@@ -89,13 +89,20 @@ Patch applicability is checked against the public source files. These tests do
 not build/run the full patched Agave validator or establish mainnet deployment
 qualification; that requires the validator's build and operating environment.
 
-For long-running manifest retention, configure optional `refs_endpoint` to the
-normal Parser's loopback `/internal/chains/{chain}/source-refs`; optional
-`refs_token_file` authenticates that local control read if required. This is not
-a private chain-data provider. GC refuses deletion on a failed/uncertain reference
-read. The directory entry cap is derived from max_banks/max_sessions; size each
-exporter bank window/session budget to cover the receiver's rotation and audit
-windows. Insufficient budgets stop export rather than delete protected proofs.
+For a single consumer, set `refs_endpoint` to the Parser's loopback
+`/internal/chains/{chain}/source-refs`. `refs_token_file` authenticates the local
+read. For two replicas sharing an exchange, use a distinct directory per native
+source, enable `shared_reclamation` on both Parsers and the exporter, and run the
+[two-peer mTLS reference bridge](../../../deploy/solana/README.md). The bridge
+fetches both reference views for each request and returns `shared_reclamation_version: 1`.
+
+The exchange filesystem must provide advisory locking across its nodes. Keep
+`.xone-retention-locks` and its stripe files in place and writable by the
+exporter and both readers. GC keeps files when a reference read fails, its
+authorization is uncertain, or a reader holds the stripe. Reclaim older unmarked
+files through the authorized workflow after checking both readers' durable
+references. Size the `max_banks` and `max_sessions` directory budget to cover
+rotation and audit windows. Export pauses when the budget is exhausted.
 
 The Parser's optional `yellowstone.<chain>.catalog_discovery` accepts one
 `template_pool_id` with `token_pairs` or multiple entries in `templates`.

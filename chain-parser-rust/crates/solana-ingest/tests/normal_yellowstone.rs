@@ -466,6 +466,76 @@ async fn baseline(url: &str) -> reqwest::Response {
         .await
         .unwrap()
 }
+
+#[tokio::test]
+async fn shared_source_references_require_bearer_and_production_profile() {
+    let mut harness = Harness::new().await;
+    harness.cfg.token = "isolated-source-references".into();
+    let parser = Parser::new(harness.cfg.clone()).unwrap();
+    let (url, listener) = api(&parser).await;
+    let http = reqwest::Client::new();
+    let path = format!("{url}/internal/chains/solana:localnet/source-reclamation-refs");
+    let unauthorized = http.get(&path).send().await.unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let unavailable = http
+        .get(path)
+        .bearer_auth(&harness.cfg.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unavailable.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        unavailable.json::<Value>().await.unwrap(),
+        json!({"error":"SOURCE_RECLAMATION_NOT_CONFIGURED"})
+    );
+    let legacy = http
+        .get(format!("{url}/internal/chains/solana:localnet/source-refs"))
+        .bearer_auth(&harness.cfg.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy,
+        json!({
+            "chain_key": "solana:localnet", "protected_blockhashes": [], "committed_slot": 0,
+            "gc_permitted": true, "ready": false,
+        })
+    );
+    listener.close().await;
+    drop(parser);
+
+    let stream = harness.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
+    let mut backup = stream.primary_source();
+    backup.endpoint = "http://127.0.0.1:3".into();
+    backup.source_id = "backup".into();
+    backup.manifest_directory = "backup-manifests".into();
+    stream.failover_sources.push(backup);
+    stream.shared_reclamation = true;
+    let parser = Parser::new(harness.cfg.clone()).unwrap();
+    let (url, api) = api(&parser).await;
+    let shared = http
+        .get(format!("{url}/internal/chains/solana:localnet/source-refs"))
+        .bearer_auth(&harness.cfg.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(shared["gc_permitted"], json!(false));
+    api.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalized_stream_commits_raydium_and_orca_in_one_snapshot() {
     check_finalized_raydium_and_orca(None, false).await;
@@ -2930,6 +3000,7 @@ async fn native_public_bank_observer_exports_completion_into_real_grpc_owner_sco
         max_sessions: 4,
         refs_endpoint: None,
         refs_token_file: None,
+        shared_reclamation: false,
     })
     .unwrap();
     source.genesis("localnet").unwrap();

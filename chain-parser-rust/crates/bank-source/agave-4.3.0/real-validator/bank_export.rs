@@ -159,6 +159,7 @@ fn xone_real_bank_freeze_accounts_export() {
         max_sessions: 4,
         refs_endpoint: None,
         refs_token_file: None,
+        shared_reclamation: false,
     };
     let config_path =
         PathBuf::from(std::env::var_os("XONE_BANK_SOURCE_CONFIG").expect("runner config path"));

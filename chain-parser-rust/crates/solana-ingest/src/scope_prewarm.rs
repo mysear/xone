@@ -151,7 +151,9 @@ impl Parser {
                         let inputs = Arc::clone(&manifest_inputs);
                         let native_session = source_session.clone();
                         let id = id.clone();
+                        let retention_pin = registration.retention_pin();
                         let read = tokio::task::spawn_blocking(move || {
+                            let _retention_pin = retention_pin;
                             let (cfg, target, catalog) = inputs.as_ref();
                             BankManifest::load_live(&path, cfg, target, catalog, &native_session, &id)
                         });

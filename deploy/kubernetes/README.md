@@ -46,6 +46,8 @@ python3 deploy/kubernetes/render.py --plan "$XONE_DEPLOYMENT_PLAN" > xone-stage1
 - Router 主 API 监听 `0.0.0.0:8080`，使用 `control.backend=disabled`。其 `journal.source_urls` 指向两份 Parser Pod DNS 的 HTTPS 主 API，`journal.state_control_sources` 以对应主 API URL 为键，值为同 Pod 的私有 StateControl HTTPS URL，同时提供 `journal.source_tls`。Pod DNS 格式为 `xone-<chain>-parser-<a|b>-0.xone-<chain>-parser-nodes.<namespace>.svc.<cluster_domain>`。
 - Rust Parser 的 Solana 主来源使用 `/run/xone-bank/primary` 作为 `manifest_directory`，备用来源使用 `/run/xone-bank/backup`。每个来源仍需绑定实际同节点 Yellowstone、冻结 Bank 和独立 finalized 见证。 [来源配置与原件](../../chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
+启用 Solana 共享卷自动回收时，两套 Parser 的 `yellowstone.<chain>.shared_reclamation` 均设为 `true`。每个 Agave 导出器在自己的节点及网络命名空间运行一个引用桥。桥经 mTLS 和 bearer 直连两个有独立证书和副本身份的 Parser Pod DNS。发布前验证交换卷在两个可用区和导出节点之间对同一文件提供一致的共享及排他锁。 [引用桥配置与验证](../solana/README.md)
+
 ## 现场复核
 
 同链 headless Service 为两个有稳定名称的 Pod 提供 DNS，包括温备。普通 ClusterIP Service 的业务端点由 readiness 控制。Parser 健康探针验证 mTLS，启动和存活探针读取 `/health/live`，就绪探针读取 `/health/ready`。Router 使用集群内 HTTP 检查这两个路由。

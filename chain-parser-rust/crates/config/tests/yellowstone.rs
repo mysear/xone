@@ -27,6 +27,29 @@ fn normal_config_consumes_public_yellowstone_without_token() {
     let config: Config = serde_json::from_value(v).expect("normal Config must consume Yellowstone");
     config.validate("chain-parser-rust").unwrap();
 }
+
+#[test]
+fn shared_reclamation_requires_two_separate_source_directories() {
+    let mut value = configured();
+    let chain = value["chains"][0]["key"].as_str().unwrap().to_owned();
+    let mut source = stream();
+    source["shared_reclamation"] = json!(true);
+    value["yellowstone"] = json!({chain.clone():source});
+    let validate = |value| serde_json::from_value::<Config>(value).unwrap().validate("chain-parser-rust");
+    assert!(validate(value.clone()).is_err());
+
+    value["yellowstone"][&chain]["failover_sources"] = json!([{
+        "endpoint": "http://127.0.0.1:10001",
+        "source_id": "backup-geyser",
+        "allow_loopback_plaintext": true,
+        "manifest_directory": "bank-manifests",
+    }]);
+    assert!(validate(value.clone()).is_err());
+
+    value["yellowstone"][&chain]["failover_sources"][0]["manifest_directory"] = json!("backup-bank-manifests");
+    validate(value).unwrap();
+}
+
 #[test]
 fn normal_yellowstone_rejects_wrong_pin_missing_and_unbounded_budgets() {
     for (field, replacement) in [

@@ -26,7 +26,7 @@
 
 | 封版待办 | 负责人协调的输入 | 复核结果 |
 |---|---|---|
-| Solana Bank 长期留存 | 保留 Agave 导出器的目录预算，明确外接导出器与两套 Rust Parser 的引用交接和回收路径。 | 长时间导出可持续推进，保护仍被任一实例持有的原始文件，引用状态不可确认时保留。 |
+| Solana Bank 长期留存 | 已实现两套 Rust Parser 与 Agave 的共享卷回收。现场需提供两个可直连的 mTLS 副本、外接导出器和跨区锁互斥证据。 | 长时间导出可持续推进，保护仍被任一实例持有的原始文件，引用状态不可确认时保留。 |
 | Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。 | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
 | Base Slipstream 旧固定窗口 | 由覆盖两高度的归档节点取得块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明。先将 EIP-1186 原始证明与固定块状态根核对。 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
@@ -852,6 +852,16 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 集中运行 332 项 Parser 采集、现场证据和封版回归，318 项通过，14 项按 Linux 或显式环境条件跳过。EVM 错误初次响应随后更正、Solana 跨跳槽父块冲突后不可用、合法时钟窗口和不可达日程均通过。 [回归日志](integration/artifacts/local/parser-round85/field-regressions.log)
 
 本轮未收到新增封版原件，主网组合仍为 13/16。部署审查确认 Solana Bank 外接导出器只支持本地引用读取，正式部署的两套 Rust Parser 通过 mTLS 分别暴露各自状态。长期回收需要同时保护两个实例保留的引用，并用当前写者已提交槽位约束候选文件。现有目录预算和人工授权保留流程继续适用。此项归入解析阶段，同三组合主网取证、旧 Slipstream 证明、跨区故障和八链 SLO 一起保留在解析排期。 [导出器回收约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#wal-checkpoint-and-whole-segment-retention) · [部署契约](deploy/kubernetes/README.md)
+
+### 解析阶段集中验收第八十六轮（2026-12-09）
+
+实现 Solana 主备共享交换卷回收。新的普通、预热与发现会话在原件读取期间保持共享锁，导出器持排他锁获取两套 Parser 的实时保护集合，并用 PostgreSQL 核实的当前写者原生提交槽位限制删除。旧单副本接口在共享模式下停止授予回收权限。已完成归档的终态审计记录释放共享原件，未决发布、当前快照、活动 WAL 和待归档交接仍保留。 [部署与回收入口](deploy/solana/README.md) · [保护集合](chain-parser-rust/crates/solana-ingest/src/owner_scope.rs)
+
+最终 Rust 回归 220 项通过、12 项需要另启运行环境的用例跳过。真实双 mTLS 桥 3 项通过，覆盖身份错配、单侧失联、切换写者和恢复授权。原生导出器用例实际验证排他锁阻挡并发读取、保护引用保留及满足回收条件后的删除。Agave `4.4.1` 已使用固定静态依赖重链，复用 Yellowstone 插件和受控账本环境。 [Rust 回归](integration/artifacts/local/parser-round86/rust-final-regressions.log) · [双 mTLS 回归](integration/artifacts/local/parser-round86/bridge-regressions.log) · [Agave 构建](integration/artifacts/local/parser-round86/agave-rebuild-retained-rocksdb.log)
+
+在受控 Agave、Yellowstone 与 TLS PostgreSQL/Kafka 上，两个正常 Rust Parser 的 mTLS 响应核对通过。桥在 16.876 ms 内返回 slot `6` 的已提交水位和两侧共 6 个保护哈希，前后的双副本响应验证了精确并集。分别暂停两个 Parser 时桥拒绝授权，恢复后重新授权。当前写者 journal seq `8`、writer epoch `1` 的引用与 PostgreSQL 租约、Kafka `read_committed` 的物理区间 `[28,31)` 和 Rust 来源复验一致。 [桥接权限独立复验](integration/artifacts/local/parser-round86/shared-native-final/verified-shared-reference-authority.json) · [Kafka 与写者原件](integration/artifacts/local/parser-round86/shared-native-final/writer-checkpoint.json)
+
+原生联验脚本最后一项误将导出文件原始字节摘要与 Parser 的规范化 JSON 摘要比较，在留存文件前退出。已纠正复验脚本，本次没有留存该 Bank 的导出原件用于独立摘要复验。正常路径的回收权限已在本地实测，原生回收用例验证了实际删除。跨节点共享卷锁、长时间主网运行和现场跨区故障仍待验，首批主网覆盖保持 13/16。 [联验完整结果](integration/artifacts/local/parser-round86/shared-native-final/observed-result.json) · [原始运行日志](integration/artifacts/local/parser-round86/shared-native-final.log)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

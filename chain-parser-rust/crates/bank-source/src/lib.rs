@@ -7,10 +7,122 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 pub mod receipt;
+mod retention {
+    use crate::{err, Result};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::{self, File, OpenOptions, TryLockError},
+        io::ErrorKind,
+        path::{Path, PathBuf},
+    };
+
+    const LOCK_DIRECTORY: &str = ".xone-retention-locks";
+    const STRIPES: u8 = 64;
+
+    pub(crate) fn session_stripe(session: &str) -> Option<u8> {
+        let prefix = session.strip_suffix("-gc1")?;
+        if prefix.is_empty()
+            || session.len() > 128
+            || !session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        Some(Sha256::digest(session.as_bytes())[0] % STRIPES)
+    }
+
+    fn open_stripe(directory: &Path, stripe: u8) -> Result<(File, PathBuf)> {
+        let lock_directory = directory.join(LOCK_DIRECTORY);
+        match fs::create_dir(&lock_directory) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO")),
+        }
+        if !fs::symlink_metadata(&lock_directory)
+            .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?
+            .is_dir()
+        {
+            return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO"));
+        }
+        let path = lock_directory.join(format!("{stripe:02x}.lock"));
+        let options = || {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            options
+        };
+        let file = match options().create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&path)
+                    .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?
+                    .is_file()
+                {
+                    return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO"));
+                }
+                options()
+                    .open(&path)
+                    .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?
+            }
+            Err(_) => return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO")),
+        };
+        Ok((file, path))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn check_inode(file: &File, path: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let opened = file
+            .metadata()
+            .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?;
+        let named = fs::symlink_metadata(path).map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?;
+        if !opened.is_file()
+            || !named.is_file()
+            || (opened.dev(), opened.ino()) != (named.dev(), named.ino())
+        {
+            return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn check_inode(_file: &File, _path: &Path) -> Result<()> {
+        Err(err("NATIVE_SOURCE_SHARED_LOCK_IO"))
+    }
+
+    /// Keep this handle open while the session can read the shared source directory.
+    /// The exchange filesystem must provide locks across its clients. Stripe files
+    /// are permanent and remain in place while either side can use the exchange.
+    pub fn pin_shared_session(directory: &Path, session: &str) -> Result<File> {
+        let stripe = session_stripe(session).ok_or_else(|| err("NATIVE_SOURCE_SHARED_SESSION"))?;
+        let (file, path) = open_stripe(directory, stripe)?;
+        match file.try_lock_shared() {
+            Ok(()) => (),
+            Err(TryLockError::WouldBlock) => return Err(err("NATIVE_SOURCE_SHARED_LOCK_BUSY")),
+            Err(TryLockError::Error(_)) => return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO")),
+        }
+        check_inode(&file, &path)?;
+        Ok(file)
+    }
+
+    pub(crate) fn try_reclaim_stripe(directory: &Path, stripe: u8) -> Result<Option<File>> {
+        let (file, path) = open_stripe(directory, stripe)?;
+        match file.try_lock() {
+            Ok(()) => {
+                check_inode(&file, &path)?;
+                Ok(Some(file))
+            }
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(_)) => Err(err("NATIVE_SOURCE_SHARED_LOCK_IO")),
+        }
+    }
+}
+pub use retention::pin_shared_session;
 #[cfg(test)]
 mod request_inventory_tests;
 #[derive(Debug)]
@@ -39,7 +151,7 @@ fn read_bounded<T: serde::de::DeserializeOwned>(path: &std::path::Path, max: usi
     let file = std::fs::File::open(path).map_err(|_| err("NATIVE_SOURCE_IO"))?;
     read_bounded_file(file, max)
 }
-fn read_bounded_file<T: serde::de::DeserializeOwned>(file: std::fs::File, max: usize) -> Result<T> {
+fn read_bounded_file<T: serde::de::DeserializeOwned>(file: impl std::io::Read, max: usize) -> Result<T> {
     use std::io::Read;
     let mut b = Vec::new();
     file.take(max as u64 + 1)
@@ -342,6 +454,8 @@ pub struct SourceConfig {
     pub refs_endpoint: Option<String>,
     #[serde(default)]
     pub refs_token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub shared_reclamation: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1084,36 +1198,114 @@ impl Observer {
         let Some(endpoint) = &self.config.refs_endpoint else {
             return Ok(0);
         };
-        let refs = match live_refs(
+        if self.config.shared_reclamation {
+            return self.gc_shared_manifests(endpoint);
+        }
+        let Some(refs) = self.gc_refs(endpoint) else {
+            return Ok(0);
+        };
+        self.reclaim_manifests(
+            self.manifest_paths()?.filter(|path| {
+                // Shared-reader files need shared authorization even if the
+                // exporter has not yet been configured for the shared bridge.
+                path.as_ref().map_or(true, |path| {
+                    manifest_session(path).and_then(retention::session_stripe).is_none()
+                })
+            }),
+            &refs,
+        )
+    }
+
+    fn gc_refs(&self, endpoint: &str) -> Option<LiveRefs> {
+        match live_refs(
             endpoint,
             self.config.refs_token_file.as_deref(),
             self.config.max_bytes,
         ) {
-            Ok(refs) if refs.chain_key == self.config.chain_key && refs.gc_permitted => refs,
-            Ok(_) => return Ok(0),
+            Ok(refs)
+                if refs.chain_key == self.config.chain_key
+                    && refs.gc_permitted
+                    && (!self.config.shared_reclamation || refs.shared_reclamation_version == Some(1)) =>
+            {
+                Some(refs)
+            }
+            Ok(_) => None,
             Err(error) => {
                 eprintln!("xone native bank manifest reclamation deferred: {error}");
-                return Ok(0);
+                None
             }
+        }
+    }
+
+    fn gc_shared_manifests(&self, endpoint: &str) -> Result<usize> {
+        let mut stripes = BTreeMap::<u8, Vec<PathBuf>>::new();
+        for path in self.manifest_paths()? {
+            let path = path?;
+            if let Some(stripe) = manifest_session(&path).and_then(retention::session_stripe) {
+                stripes.entry(stripe).or_default().push(path);
+            }
+        }
+        let mut locks = Vec::new();
+        let mut candidates = Vec::new();
+        for (stripe, paths) in stripes {
+            match retention::try_reclaim_stripe(&self.config.manifest_directory, stripe) {
+                Ok(Some(lock)) => {
+                    locks.push(lock);
+                    candidates.extend(paths);
+                }
+                Ok(None) => (),
+                Err(error) => eprintln!("xone native bank manifest reclamation deferred: {error}"),
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        // Read fresh references once, after excluding new readers on these
+        // stripes. Keep their locks through the removal and directory sync.
+        let Some(refs) = self.gc_refs(endpoint) else {
+            return Ok(0);
         };
+        let reclaimed = self.reclaim_manifests(candidates.into_iter().map(Ok), &refs);
+        drop(locks);
+        reclaimed
+    }
+
+    fn manifest_paths(&self) -> Result<impl Iterator<Item = Result<PathBuf>>> {
+        let entries = std::fs::read_dir(&self.config.manifest_directory)
+            .map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        Ok(entries.take(self.directory_budget()?).filter_map(|entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => return Some(Err(err("NATIVE_SOURCE_IO"))),
+            };
+            let path = entry.path();
+            manifest_session(&path)?;
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => Some(Ok(path)),
+                Ok(_) => None,
+                Err(_) => Some(Err(err("NATIVE_SOURCE_IO"))),
+            }
+        }))
+    }
+
+    fn reclaim_manifests(
+        &self,
+        paths: impl IntoIterator<Item = Result<PathBuf>>,
+        refs: &LiveRefs,
+    ) -> Result<usize> {
         let retained = self
             .banks
             .values()
             .map(|b| b.identity.blockhash.as_str())
             .collect::<BTreeSet<_>>();
         let mut reclaimed = 0;
-        for entry in std::fs::read_dir(&self.config.manifest_directory)
-            .map_err(|_| err("NATIVE_SOURCE_IO"))?
-            .take(self.directory_budget()?)
-        {
-            let entry = entry.map_err(|_| err("NATIVE_SOURCE_IO"))?;
-            let path = entry.path();
-            if !is_manifest_filename(&path)
-                || !entry.file_type().map_err(|_| err("NATIVE_SOURCE_IO"))?.is_file()
-            {
+        for path in paths {
+            let path = path?;
+            let file = std::fs::File::open(&path).map_err(|_| err("NATIVE_SOURCE_IO"))?;
+            if self.config.shared_reclamation && retention::check_inode(&file, &path).is_err() {
                 continue;
             }
-            let manifest: BankManifest = read_bounded(&path, self.config.max_bytes)?;
+            let manifest: BankManifest = read_bounded_file(&file, self.config.max_bytes)?;
             if manifest.chain_key == self.config.chain_key
                 && manifest.genesis_hash == self.config.genesis_hash
                 && manifest.source_id == self.config.source_id
@@ -1126,6 +1318,9 @@ impl Observer {
                     .protected_blockhashes
                     .contains(&manifest.bank.blockhash)
             {
+                if self.config.shared_reclamation && retention::check_inode(&file, &path).is_err() {
+                    continue;
+                }
                 std::fs::remove_file(path).map_err(|_| err("NATIVE_SOURCE_GC_UNKNOWN"))?;
                 reclaimed += 1;
             }
@@ -1385,19 +1580,16 @@ fn same_state(a: &ManifestAccount, b: &FrozenAccount) -> bool {
 fn manifest_filename(session_id: &str, slot: u64, bank_id: u64) -> String {
     format!("{session_id}-{slot}-{bank_id}.json")
 }
-fn is_manifest_filename(path: &std::path::Path) -> bool {
-    if path.extension().and_then(|value| value.to_str()) != Some("json") {
-        return false;
+fn manifest_session(path: &Path) -> Option<&str> {
+    if path.extension()?.to_str()? != "json" {
+        return None;
     }
-    let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    let mut parts = stem.rsplitn(3, '-');
-    parts.next().is_some_and(|id| id.parse::<u64>().is_ok())
-        && parts.next().is_some_and(|slot| slot.parse::<u64>().is_ok())
-        && parts.next().is_some_and(|session| {
-            !session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+    let mut parts = path.file_stem()?.to_str()?.rsplitn(3, '-');
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    let session = parts.next()?;
+    (!session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .then_some(session)
 }
 fn atomic_manifest(root: &std::path::Path, path: &std::path::Path, m: &BankManifest, max: usize) -> Result<()> {
     let bytes = serde_json::to_vec(m).map_err(|_| err("NATIVE_SOURCE_ENCODING"))?;
@@ -1576,6 +1768,8 @@ struct LiveRefs {
     gc_permitted: bool,
     #[serde(default)]
     committed_slot: u64,
+    #[serde(default)]
+    shared_reclamation_version: Option<u32>,
 }
 fn live_refs(endpoint: &str, token: Option<&std::path::Path>, max: usize) -> Result<LiveRefs> {
     use std::io::Read;

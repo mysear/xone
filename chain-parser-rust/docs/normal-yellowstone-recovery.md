@@ -761,13 +761,18 @@ account/snapshot budgets derive from max_stream_bytes. These are explicit caps,
 not RSS or throughput measurements. RocksDB physical amplification remains an
 operator disk-quota concern for the active database.
 
-The authenticated source-refs endpoint returns a coherent union of owner DB
-references and ingress staging references. A native exporter configured with its
-loopback refs_endpoint can remove only manifests outside its bank window and
-outside that live reference set and no newer than the receiver's acknowledged
-committed slot. If the receiver is unavailable, the chain differs, or the
-response declines permission, the exporter retains files and continues current
-export and retained replay within the same directory budget. A reference read
+For a single receiver, the authenticated source-refs endpoint returns a coherent
+union of owner DB and ingress staging references. Shared exchanges use the
+[two-peer reference bridge](../../deploy/solana/README.md) and per-session locks
+on the exchange volume. Readers pin their session before publishing its request
+and keep the pin through detached manifest reads. The exporter takes exclusive
+locks for reclaimable session stripes before the reference read and holds them
+through removal and directory sync. The two Parser peers report their local
+references, and the bridge uses the current writer's verified native committed
+reference as the watermark. GC only removes unprotected manifests outside the
+exporter's bank window at or below that watermark. If either peer is unavailable
+or the response declines permission, the exporter keeps files and continues
+current export and retained replay within the same directory budget. A reference read
 uses one 100 ms monotonic deadline across connect, request writes and response
 reads. Slow fragments use the remaining time, and a late response grants no
 reclamation authority. The optional local regular token file is read

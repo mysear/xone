@@ -8,7 +8,7 @@ use crate::{
 use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 use xone_domain::{err, hash, Snapshot, SnapshotRef};
@@ -61,6 +61,16 @@ struct Ledger {
     manifests: BTreeMap<String, NativeManifestRef>,
 }
 impl Ledger {
+    fn job_needs_native_input(&self, entry: &Entry) -> bool {
+        // Terminal audit rows cannot resume recovery. Current and prepared
+        // snapshots retain their own inputs, and unresolved intents retain theirs.
+        !entry.job.phase.terminal()
+            || self
+                .intent
+                .as_ref()
+                .is_some_and(|intent| intent.job_id == entry.job.id)
+    }
+
     fn record_native_manifest(&mut self, snapshot: &Snapshot) -> ScopeResult<()> {
         let Ok(source) = serde_json::from_str::<crate::service::StreamEvidence>(&snapshot.source)
         else {
@@ -1248,15 +1258,7 @@ impl Store {
             }
         }
         if let Some(l) = load(self).map_err(|e| err(&e.to_string()))? {
-            for entry in l.jobs.values() {
-                // Terminal audit rows cannot resume recovery. Current committed
-                // and prepared snapshots above independently retain their WAL.
-                // An unresolved publish intent remains protected until reconcile.
-                if entry.job.phase.terminal()
-                    && l.intent.as_ref().is_none_or(|i| i.job_id != entry.job.id)
-                {
-                    continue;
-                }
+            for entry in l.jobs.values().filter(|entry| l.job_needs_native_input(entry)) {
                 if let Some(session) = entry.job.buffer_id.split('/').next() {
                     if !session.is_empty() {
                         sessions.insert(session.into());
@@ -1317,22 +1319,39 @@ impl Store {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct NativeReclamationWatermark {
+    pub(crate) reference: SnapshotRef,
+    pub(crate) source_id: String,
+}
+
 impl Store {
     pub(crate) fn protected_manifest_hashes(
         &self,
     ) -> xone_domain::Result<std::collections::BTreeSet<String>> {
-        if self.uncertain {
-            return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
-        }
+        let snapshot = self.persisted_snapshot()?;
+        self.protected_manifest_hashes_for(snapshot.as_ref(), true)
+    }
+
+    fn protected_manifest_hashes_for(
+        &self,
+        snapshot: Option<&Snapshot>,
+        include_terminal_jobs: bool,
+    ) -> xone_domain::Result<BTreeSet<String>> {
         let mut refs = std::collections::BTreeSet::new();
-        if let Some(s) = self.persisted_snapshot()? {
-            refs.insert(s.reference.block.hash);
+        if let Some(s) = snapshot {
+            refs.insert(s.reference.block.hash.clone());
         }
         if let Some(u) = self.prepared()? {
             refs.insert(u.snapshot.reference.block.hash);
         }
         if let Some(l) = load(self).map_err(|e| err(&e.to_string()))? {
-            refs.extend(l.jobs.values().map(|e| e.job.anchor.hash.clone()));
+            refs.extend(
+                l.jobs
+                    .values()
+                    .filter(|entry| include_terminal_jobs || l.job_needs_native_input(entry))
+                    .map(|entry| entry.job.anchor.hash.clone()),
+            );
             refs.extend(l.manifests.values().map(|m| m.blockhash.clone()));
         }
         for handoff in self.archive_handoffs()?.into_values() {
@@ -1340,6 +1359,66 @@ impl Store {
             refs.extend(handoff.refs.into_iter().map(|reference| reference.blockhash));
         }
         Ok(refs)
+    }
+
+    pub(crate) fn native_reclamation_state(
+        &self,
+        chain_key: &str,
+        writer_epoch: Option<u64>,
+        genesis_hash: &str,
+    ) -> xone_domain::Result<(BTreeSet<String>, Option<NativeReclamationWatermark>)> {
+        let snapshot = self.persisted_snapshot()?;
+        if snapshot
+            .as_ref()
+            .is_some_and(|s| s.reference.block.chain_key != chain_key)
+        {
+            return Err(err("SOURCE_RECLAMATION_OWNER_BINDING"));
+        }
+        let refs = self.protected_manifest_hashes_for(snapshot.as_ref(), false)?;
+        let Some(snapshot) = snapshot.filter(|s| Some(s.reference.writer_epoch) == writer_epoch)
+        else {
+            return Ok((refs, None));
+        };
+        let Some(raw) = self
+            .db
+            .get(NATIVE_WAL_CHECKPOINT_KEY)
+            .map_err(|_| err("SCOPE_WAL_CHECKPOINT_READ"))?
+        else {
+            return Ok((refs, None));
+        };
+        let checkpoint: StoredWalCommit =
+            serde_json::from_slice(&raw).map_err(|_| err("SCOPE_WAL_CHECKPOINT_ENCODING"))?;
+        // A revocation carries forward the prior snapshot bytes with a new sequence.
+        // Recovery can use that older receipt. Reclamation authority requires exact equality.
+        if checkpoint.reference != snapshot.reference {
+            return Ok((refs, None));
+        }
+        let reference = &snapshot.reference;
+        if checkpoint.proof.fence
+            != (Fence {
+                chain_key: reference.block.chain_key.clone(),
+                chain_identity: genesis_hash.to_owned(),
+                owner: reference.owner_service.clone(),
+                assignment: reference.owner_assignment_version,
+                generation: reference.online_generation,
+                canonical_epoch: reference.canonical_epoch,
+                writer_epoch: reference.writer_epoch,
+                adapter_version: reference.adapter_set_hash.clone(),
+                schema_version: reference.schema_version.to_string(),
+            })
+        {
+            return Err(err("SCOPE_WAL_CHECKPOINT_BINDING"));
+        }
+        let evidence = serde_json::from_str(&snapshot.source)
+            .map_err(|_| err("SCOPE_RAW_PROVENANCE_REQUIRED"))?;
+        let committed = CommittedWal::from_evidence(&snapshot, evidence, &checkpoint.proof)?;
+        Ok((
+            refs,
+            Some(NativeReclamationWatermark {
+                reference: snapshot.reference,
+                source_id: committed.source_id,
+            }),
+        ))
     }
 }
 impl Store {
@@ -1557,7 +1636,7 @@ mod budget_tests {
             catalog_identity: String::new(),
             scope_transition: None,
         };
-        let ledger = Ledger {
+        let mut ledger = Ledger {
             version: 1,
             max_bytes: 1_000_000,
             session: db.scope_session,
@@ -1570,6 +1649,74 @@ mod budget_tests {
             demands: BTreeMap::new(),
             manifests: BTreeMap::from([(reference.filename.clone(), reference.clone())]),
         };
+        for (hash, phase) in [
+            (reference.blockhash.as_str(), ScopePhase::Failed),
+            ("live-bank", ScopePhase::Restoring),
+            ("pending-publish-bank", ScopePhase::Failed),
+        ] {
+            let mut job = ScopeJob {
+                id: String::new(),
+                fence: fence.clone(),
+                anchor: ScopeAnchor {
+                    height: 99,
+                    hash: hash.into(),
+                    timestamp_ms: 1000,
+                    cursor: 1,
+                },
+                pool_ids: vec!["pool".into()],
+                budget: ScopeLimits {
+                    max_jobs: 10,
+                    max_account_bytes: 10000,
+                    max_tail_events: 10,
+                    max_tail_bytes: 10000,
+                    max_tail_age_ms: 5000,
+                    max_baseline_age_ms: 5000,
+                    shard_accounts: 1,
+                },
+                history_after: 0,
+                dependencies: vec![ScopeDependency {
+                    id: "account".into(),
+                    max_bytes: 100,
+                }],
+                reserved_bytes: 100,
+                phase,
+                attempt: 1,
+                buffer_id: format!("{hash}/1"),
+                baseline_hash: "0".repeat(64),
+                cursor: 1,
+                restored_accounts: 1,
+                failure: String::new(),
+                history_gap: None,
+            };
+            job.id = scope_job_id(&job);
+            if hash == "pending-publish-bank" {
+                ledger.intent = Some(Intent {
+                    job_id: job.id.clone(),
+                    attempt: job.attempt,
+                    session: db.scope_session,
+                    unit_hash: "0".repeat(64),
+                    publication: Publication {
+                        fence: job.fence.clone(),
+                        anchor: job.anchor.clone(),
+                        pool_ids: job.pool_ids.clone(),
+                        dependencies: job.dependencies.clone(),
+                        accounts: Vec::new(),
+                        baseline_hash: job.baseline_hash.clone(),
+                        buffer_id: job.buffer_id.clone(),
+                        cursor: job.cursor,
+                        history_gap: None,
+                    },
+                });
+            }
+            ledger.jobs.insert(
+                job.id.clone(),
+                Entry {
+                    job,
+                    session: db.scope_session,
+                    deadline: 5000,
+                },
+            );
+        }
         let receipt = StoredWalCommit {
             reference: r.clone(),
             proof: OnlineScopeCommit {
@@ -1593,17 +1740,69 @@ mod budget_tests {
 
         assert_eq!(db.defer_archive_handoff(0).unwrap_err().0, "WAL_ARCHIVE_HANDOFF_LIMIT");
         assert_eq!(db.active_manifest_refs().unwrap(), [reference.clone()]);
+        let (protected, _) = db
+            .native_reclamation_state(&receipt.reference.block.chain_key, None, "localnet")
+            .unwrap();
+        assert!(protected.contains(&reference.blockhash));
         assert_eq!(db.defer_archive_handoff(1).unwrap(), 1);
         db.reopen().unwrap();
         assert!(db.active_manifest_refs().unwrap().is_empty());
         assert_eq!(db.defer_archive_handoff(1).unwrap(), 1);
         assert!(db.protected_manifest_hashes().unwrap().contains(&reference.blockhash));
+        let (protected, watermark) = db
+            .native_reclamation_state(
+                &receipt.reference.block.chain_key,
+                Some(receipt.reference.writer_epoch),
+                "localnet",
+            )
+            .unwrap();
+        assert!(protected.contains(&reference.blockhash));
+        assert!(protected.contains(&receipt.reference.block.hash));
+        assert!(protected.contains("live-bank"));
+        assert!(protected.contains("pending-publish-bank"));
+        let watermark = watermark.unwrap();
+        assert_eq!(watermark.reference, receipt.reference);
+        assert_eq!(watermark.source_id, "public");
+        let (standby, watermark) = db
+            .native_reclamation_state(&receipt.reference.block.chain_key, None, "localnet")
+            .unwrap();
+        assert_eq!(standby, protected);
+        assert!(watermark.is_none());
+        assert!(matches!(
+            db.native_reclamation_state(
+                &receipt.reference.block.chain_key,
+                Some(receipt.reference.writer_epoch),
+                "other-genesis",
+            ),
+            Err(error) if error.0 == "SCOPE_WAL_CHECKPOINT_BINDING"
+        ));
+        assert!(matches!(
+            db.native_reclamation_state("solana:wrong-chain", None, "localnet"),
+            Err(error) if error.0 == "SOURCE_RECLAMATION_OWNER_BINDING"
+        ));
         assert_eq!(db.archive_handoffs().unwrap()["last-2"].refs, [reference.clone()]);
         assert!(db.finish_archive_handoff("last-2", "unrelated-commit").is_err());
         db.finish_archive_handoff("last-2", "owner-commit").unwrap();
         db.reopen().unwrap();
         assert!(db.archive_handoffs().unwrap().is_empty());
-        assert!(!db.protected_manifest_hashes().unwrap().contains(&reference.blockhash));
+        assert!(db.protected_manifest_hashes().unwrap().contains(&reference.blockhash));
+        let (after_archive, _) = db
+            .native_reclamation_state(&receipt.reference.block.chain_key, None, "localnet")
+            .unwrap();
+        assert!(!after_archive.contains(&reference.blockhash));
+        assert!(after_archive.contains("live-bank"));
+        assert!(after_archive.contains("pending-publish-bank"));
+        let prior = db.persisted_snapshot().unwrap().unwrap();
+        db.revoke_local(prior).unwrap();
+        let (revoked, watermark) = db
+            .native_reclamation_state(
+                &receipt.reference.block.chain_key,
+                Some(receipt.reference.writer_epoch),
+                "localnet",
+            )
+            .unwrap();
+        assert!(revoked.contains(&receipt.reference.block.hash));
+        assert!(watermark.is_none());
         drop(db);
         std::fs::remove_dir_all(path).unwrap();
     }

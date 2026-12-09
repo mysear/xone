@@ -13,6 +13,7 @@ use crate::{
     yellowstone::{Subscription, TransportConfig},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, ops::Bound::{Excluded, Unbounded}};
 use xone_config::{YellowstoneConfig, YellowstoneSourceConfig};
 use xone_domain::{BlockRef, SnapshotRef};
@@ -203,6 +204,7 @@ pub(super) struct SourceRegistration {
     path: std::path::PathBuf,
     body: serde_json::Value,
     ttl: u64,
+    retention_pin: Option<Arc<std::fs::File>>,
 }
 impl SourceRegistration {
     pub(super) fn open(
@@ -215,6 +217,12 @@ impl SourceRegistration {
     ) -> Result<Self> {
         let directory = parser.config.resolve(&source.manifest_directory);
         std::fs::create_dir_all(&directory).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
+        let retention_pin = if parser.config.config.yellowstone[&target.key].shared_reclamation {
+            Some(Arc::new(xone_bank_source::pin_shared_session(&directory, session)
+                .map_err(|error| err(&error.to_string()))?))
+        } else {
+            None
+        };
         let (catalog, identity) = catalog;
         let mut body = json!({
             "version": 1,
@@ -234,9 +242,13 @@ impl SourceRegistration {
             path: directory.join(format!("{session}.request")),
             body,
             ttl: parser.config.config.control.lease_ttl_ms.min(300_000),
+            retention_pin,
         };
         result.refresh()?;
         Ok(result)
+    }
+    pub(super) fn retention_pin(&self) -> Option<Arc<std::fs::File>> {
+        self.retention_pin.clone()
     }
     pub(super) fn refresh(&mut self) -> Result<()> {
         let now = now_ms();
@@ -258,6 +270,19 @@ impl Drop for SourceRegistration {
 }
 
 impl Parser {
+    pub(super) fn source_session_id(&self, config: &YellowstoneConfig, session: String) -> String {
+        if !config.shared_reclamation {
+            return session;
+        }
+        // Include the stable replica and the process incarnation supplied by
+        // deployment. Pod PID and local clocks can agree across replicas.
+        let mut identity = Sha256::new();
+        identity.update(self.config.config.journal.kafka.replica_id.as_bytes());
+        identity.update([0]);
+        identity.update(self.config.config.control.instance_id.as_bytes());
+        format!("{session}-{}-gc1", hex::encode(&identity.finalize()[..16]))
+    }
+
     pub fn stream_status(&self, chain: &str) -> Result<StreamStatus> {
         self.stream_statuses
             .get(chain)
@@ -685,6 +710,8 @@ impl Parser {
                     | "YELLOWSTONE_NOT_READY"
                     | "YELLOWSTONE_SUBSCRIBE_UNAVAILABLE"
                     | "YELLOWSTONE_SUBSCRIBE_DEADLINE"
+                    | "NATIVE_SOURCE_SHARED_LOCK_BUSY"
+                    | "NATIVE_SOURCE_SHARED_LOCK_IO"
                     | "STREAM_FINALIZED_WITNESS_UNAVAILABLE"
                     | "STREAM_FINALIZED_WITNESS_GENESIS"
                     | "STREAM_FINALIZED_WITNESS_CONFLICT",
@@ -893,10 +920,9 @@ impl Parser {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| err("YELLOWSTONE_SESSION_CLOCK"))?
             .as_nanos();
-        let session_id = prewarmed.as_ref().map(|candidate| candidate.session_id.clone()).unwrap_or_else(|| format!(
-            "wal-{generation:016x}-{nonce:032x}-{:x}",
-            std::process::id()
-        ));
+        let session_id = prewarmed.as_ref().map(|candidate| candidate.session_id.clone()).unwrap_or_else(|| {
+            self.source_session_id(cfg, format!("wal-{generation:016x}-{nonce:032x}-{:x}", std::process::id()))
+        });
         let from = if try_replay && !projection_failed && pending <= cfg.max_replay_records as u64 {
             let store = self.stores[&chain.key]
                 .lock()
@@ -1158,7 +1184,9 @@ impl Parser {
                             };
                             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                                 .map_err(|_| err("YELLOWSTONE_SESSION_CLOCK"))?.as_nanos();
-                            let candidate_session = format!("scope-{generation:016x}-{nonce:032x}-{:x}", std::process::id());
+                            let candidate_session = self.source_session_id(cfg, format!(
+                                "scope-{generation:016x}-{nonce:032x}-{:x}", std::process::id()
+                            ));
                             let parser = self.clone();
                             let owner_chain = chain.clone();
                             let candidate_cfg = cfg.clone();
@@ -2097,6 +2125,7 @@ fn failover_eligible(code: &str) -> bool {
         || matches!(
             code,
             "NATIVE_SOURCE_REQUEST_IO"
+                | "NATIVE_SOURCE_SHARED_LOCK_IO"
                 | "STREAM_BANK_PROGRESS_DEADLINE"
                 | "STREAM_FINALIZED_BLOCK_DEADLINE"
                 | "STREAM_NATIVE_MANIFEST_TIMEOUT"
@@ -2274,6 +2303,7 @@ mod registration_tests {
             path: path.clone(),
             body: json!({"expires_ms": 0}),
             ttl: 1000,
+            retention_pin: None,
         };
 
         let result = registration.refresh();
