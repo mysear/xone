@@ -324,6 +324,8 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
 
 使用 `version: 2` 时，在三次尾端观测前后用 `parser_runtime_receipt.py capture` 留存同一 Linux `go-parser` 进程、可执行字节和监听 socket 的前后证据。每次尾端使用 `parser_field_evm_body_capture.py --parser-url URL --parser-url-sha256 SHA --chain-key CHAIN --sequence N --unit-sha256 SHA --parser-token-file FILE`，同时提供 `--parser-tls-ca-file`、`--parser-tls-cert-file`、`--parser-tls-key-file` 和 `--output-directory`。该入口保留原始 `receipt.json` 与同一 mTLS 连接的 `wire.json`。各 `checkpoints` 项增加 `wire` 文件固定，顶层 `runtime` 提供 `before`、`after` 文件固定及 `clock_uncertainty_ms`、`max_checkpoint_distance_ms`。复验将三次 HTTPS 请求和 Kafka 尾端的时间范围与同一批准进程对齐，核对监听地址、证书指纹及原始响应摘要。`evm_body_source_transition.recorded_owner_build_verified` 记录候选进程绑定结果。上游物理故障域仍需独立现场验收。
 
+用于现场封版时，三次请求均在能读取 owner `/proc` 的 Linux 节点上运行，并提供 `--owner-pid "$owner_pid"`。采集器在发送 HTTP 前核对已连接 TCP 四元组和持有 socket 的 owner。复验将每份 `wire.json` 的连接归属与前后回执及原始响应绑定。`recorded_owner_accepted_sockets_verified` 记录三次连接是否全部通过。旧版原件仍可独立复验正文及提交，现场来源拓扑缺少连接归属时保持待验。
+
 用留存 Solana RPC 响应通过严格检查时，为每个同范围或交接捕获提供 `--capture-sha256 DIR SHA256`，从独立渠道取得摘要。采集清单须包含前后两个 Bank 的原始 RPC 响应摘要。旧清单可从独立 finalized RPC 重新取证，使用 `--witness-endpoint` 执行实时核对。普通池名单与交接的 `before`、`after` 文件从采集目录之外提供，各自使用 `--solana-scope-sha256 FILE SHA256` 固定独立批准的原始文件摘要。严格汇总要求交接的 `after` 范围在某个严格通过的同范围双 Bank 捕获中实际完成复验。若两 Bank 在同一批准范围都发布三种协议，一个捕获即可计入 Raydium CPMM、Raydium CLMM 和 Orca 三组。
 
 使用 `--case slipstream-active-history-follow --active-evidence-directory DIR` 可复用活跃 WETH/USDC 窗口的留存响应，检查固定旧创池、近期动态准入、重启及三个指定 Swap。`DIR` 包含 `recorded-rpc.json.gz`、两份 `active-witness-*.json`、两份 `oracle-witness-*.json.gz` 和可选的 `ticks-witness-*.json.gz`。脚本核对固定哈希、Multicall 代码、执行高度、原始调用和返回值，并把见证绑定到新封存。离线运行使用同一用例、验收二进制和来源参数，加 `--replay-directory` 及新的输出目录。完整封存可通过 `--expected-capture-sha256` 核对原清单。早期封存若缺工厂代码的固定哈希负控，需要由原历史来源补录。
@@ -657,7 +659,7 @@ source-evidence --observe-parser-dependencies --config /path/to/native-observer.
 
 #### 核验隔离期间从远端检查点恢复
 
-Router 的私有 checkpoint mTLS 监听器提供 `GET /internal/chains/{chain}/archive-recovery-evidence`，使用现有的同伴证书和 Bearer 凭据。成功响应记录真正走完远端目录、清单与数据校验、Kafka 原生提交校验、有限重放和本地安装的恢复。响应包括远端检查点和恢复终点的完整引用、Kafka 物理游标与原生 Topic UUID，以及恢复开始和结束时间。用现有 Router 现场采样政策与文件参数，向 `parser_field_router_sampler.py` 加 `--archive-recovery` 留存专用路由的原始响应。开启演练观察时先留存目标 Router 的运行回执，并在隔离窗口内使恢复输入可用，以便对齐实际恢复。
+Router 的私有 checkpoint mTLS 监听器提供 `GET /internal/chains/{chain}/archive-recovery-evidence`，使用现有的同伴证书和 Bearer 凭据。成功响应记录真正走完远端目录、清单与数据校验、Kafka 原生提交校验、有限重放和本地安装的恢复。响应包括远端检查点和恢复终点的完整引用、Kafka 物理游标与原生 Topic UUID，以及恢复开始和结束时间。用现有 Router 现场采样政策与文件参数，向 `parser_field_router_sampler.py` 加 `--archive-recovery --owner-pid "$router_pid"` 留存专用路由的原始响应和连接归属。采集器在对应 Linux 节点直连 Router。开启演练观察时先留存目标 Router 的运行回执，并在隔离窗口内使恢复输入可用，以便对齐实际恢复。
 
 为带有可用区和 Router 消费证据的 `parser_field_release.py takeover` 加 `--archive-recovery APPROVAL SHA256`。独立批准使用 `version: 1`、`scope: FIELD_ROUTER_ARCHIVE_RECOVERY`，固定 `manifest_sha256`、`parser_capture_sha256`、`parser_release_approval_sha256`、`writer_checkpoint_approval_sha256`、`writer_journal_approval_sha256`、`zone_approval_sha256`、`native_event_id`、`event_id`、`nonce` 和 `recovery_clock_uncertainty_ms`。批准的 `policy` 与 `capture` 各填原始文件 `path` 和 `sha256`，`checkpoint` 内填写原始 `manifest: {path, sha256}` 与 `payload_sha256`，`runtime` 使用 `before`、`after`、`instance` 的现有 Router 运行绑定。现场汇总用例可用同名 `archive_recovery` 批准摘要与文件路径。
 
@@ -682,8 +684,10 @@ python3.11 -B integration/tools/acceptance/parser_field_router_sampler.py \
   --policy /path/to/router-policy.json --policy-sha256 "$approved_router_policy_sha256" \
   --router-url-file /path/to/router-private-url --router-token-file /path/to/router-peer-token \
   --router-tls-ca-file /path/to/ca.pem --router-tls-cert-file /path/to/collector.pem \
-  --router-tls-key-file /path/to/collector.key --output /path/to/new-router-capture
+  --router-tls-key-file /path/to/collector.key --owner-pid "$router_pid" --output /path/to/new-router-capture
 ```
+
+在目标 Router 所在的 Linux 节点运行采集，进程须能读取指定 PID 的 `/proc` 和 socket 描述符。严格封版逐条核对实际 HTTP 响应的连接归属，包括 `503 CHAIN_NOT_READY`。副本放置复验使用两台 Router 各自的连接原件，归档恢复使用归档路由的连接原件。旧采集仍可独立复验，严格封版把缺少该绑定的接管用例列在 `missing_router_socket_binding_cases`。
 
 复验时给 `parser_field_release.py takeover` 加 `--router-consumption APPROVAL SHA256`，同时提供 v2 写者检查点和包含旧主返回后提交的 `--writer-journal-interval`。Router 批准为 `version: 1`、`scope: FIELD_ROUTER_CONSUMPTION`，固定 `manifest_sha256`、`parser_capture_sha256`、`parser_release_approval_sha256`、`writer_checkpoint_approval_sha256`、`writer_journal_approval_sha256`、`event_id` 和 `nonce`。`policy`、`capture` 各自填写文件的 `path` 和 `sha256`。`runtime` 的 `before`、`after` 分别固定 `dex-router` 进程对私有监听地址与端口的 Linux 回执，`instance` 按现场运行时期间的格式填写端点及两个回执摘要。现场验收方独立确认私有端点与实际进程、发布配置和 Kafka 部署的对应关系。
 

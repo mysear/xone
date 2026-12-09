@@ -91,6 +91,8 @@ def verify_source_chain(chain, entry, base, *, candidate, manifest_sha256, targe
     require(transition['verdict'] == 'PASS' and transition['scope'] == scope and build_bound
             and transition['targets_sha256'] == targets_sha256 and transition['chain_key'] == chain,
             'STAGE1_FIELD_SOURCE_NATIVE_TRANSITION')
+    if not is_solana and transition.get('recorded_owner_accepted_sockets_verified') is not True:
+        return dict(result, verdict='INCONCLUSIVE', reason='STAGE1_FIELD_SOURCE_EVM_OWNER_SOCKET_UNPROVEN')
     tips = transition['checkpoints']
     for role in TIPS:
         expected = topology['primary' if role == 'primary' else 'backup']['endpoint_sha256']

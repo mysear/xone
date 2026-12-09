@@ -4,7 +4,9 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from parser_field_evidence import CaptureReader, digest, fields, matches, nonempty, owner_block, owner_fence, require, uint
+from parser_field_evidence import (
+    ACCEPTED_SOCKET_FIELDS, CaptureReader, digest, fields, matches, nonempty, owner_block, owner_fence, require, uint,
+)
 from parser_field_fault import NS_PER_MS, sampler_origin
 from parser_field_router_sampler import CAPTURE_SCOPE, replica_path, validate_router_policy
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
@@ -117,13 +119,16 @@ def bind_router_runtime(root, approvals, samples, candidate, manifest_sha256, cl
     require(fields(approvals, {'instance', 'before', 'after'}), 'FIELD_ROUTER_RUNTIME_APPROVAL')
     pins = {name: approved_input(root, approvals[name]) for name in ('before', 'after')}
     receipts = {pin: read_runtime_receipt(path, pin, candidate, manifest_sha256) for path, pin in pins.values()}
-    periods = bind_runtime_wires((row['wire'] for row in samples), [approvals['instance']], receipts, 'dex-router', clock)
+    responses = [row['wire'] for row in samples if row['wire']['status'] is not None]
+    periods = bind_runtime_wires(responses, [approvals['instance']], receipts, 'dex-router', clock)
     require({pin for _, pin in pins.values()} == {periods[0][name + '_sha256'] for name in ('before', 'after')},
             'FIELD_ROUTER_RUNTIME_PIN')
     runtime = receipts[pins['before'][1]]
     require(all(instance_key(runtime) != process and socket_key(runtime) != socket for process, socket in parser_instances),
             'FIELD_ROUTER_RUNTIME_REUSED')
-    return periods[0], tuple(receipts[pins[name][1]] for name in ('before', 'after'))
+    accepted = bool(responses) and all(ACCEPTED_SOCKET_FIELDS <= wire.keys() for wire in responses)
+    return (dict(periods[0], router_accepted_sockets_verified=accepted),
+            tuple(receipts[pins[name][1]] for name in ('before', 'after')))
 
 
 def match_anchors(samples, policy, capture, report, checkpoints, sides):
@@ -236,6 +241,7 @@ def replay_router_consumption(approval_path, approval_sha256, capture, parser_re
     native = all(row['topic_id'] == old['topic_id'] for row in corridor if row['ready'])
     result = dict(version=1, scope=SCOPE, approval_sha256=approval_sha256, router_consumption_verified=True,
                   router_native_topic_identity_verified=native,
+                  router_accepted_sockets_verified=period['router_accepted_sockets_verified'],
                   capture_sha256=source_sha256, policy_sha256=policy_sha256, evidence_interval_sha256=journal['evidence_sha256'],
                   runtime=period, matching_sample_indices=matched, recovery_upper_ms=recovery, observed_samples=outcomes,
                   kafka_topic_id=old['topic_id'] if native else None,

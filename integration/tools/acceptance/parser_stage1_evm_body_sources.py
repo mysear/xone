@@ -123,7 +123,8 @@ def verify_transition(tips, interval):
 
 def verify_stage1_evm_body_sources(approval_path, pin, *, candidate, manifest_sha256, targets_sha256,
                                   targets, auditor, output, timeout):
-    result = dict(version=1, scope=SCOPE, verdict='NOT_EVALUATED', approval_sha256=pin)
+    result = dict(version=1, scope=SCOPE, verdict='NOT_EVALUATED', approval_sha256=pin,
+                  recorded_owner_accepted_sockets_verified=False)
     if approval_path is None:
         return result
     approval_path = Path(approval_path)
@@ -161,8 +162,9 @@ def verify_stage1_evm_body_sources(approval_path, pin, *, candidate, manifest_sh
     interval = pinned_json(interval_path, interval_pin, MAX_POLICY_BYTES)
     verify_transition(tips, interval)
     if with_runtime:
-        result['recorded_owner_runtime'] = verify_body_runtime(approval_path.parent, approval['runtime'], wires,
-                                                               candidate, manifest_sha256)
+        runtime = verify_body_runtime(approval_path.parent, approval['runtime'], wires, candidate, manifest_sha256)
+        result.update(recorded_owner_runtime=runtime,
+                      recorded_owner_accepted_sockets_verified=runtime['accepted_sockets_verified'])
     verify_build_artifact(candidate, 'go-source-evidence', auditor)
     return dict(result, verdict='PASS', verifier_manifest_sha256=manifest_sha256, targets_sha256=targets_sha256,
                 recorded_owner_build_verified=with_runtime, chain_key=approval['chain_key'], checkpoints=tips,

@@ -31,6 +31,7 @@ class FieldOperationalTests(unittest.TestCase):
         self.inputs = {}
         self.replayed = []
         self.native_id = True
+        self.router_socket_binding = True
         self.router_recovery = 300
         self.writer_version = 2
         self.zone_events = {}
@@ -133,6 +134,7 @@ class FieldOperationalTests(unittest.TestCase):
                                                  post_return_units=1)
         result['router_consumption'] = dict(router_consumption_verified=True,
                                              router_native_topic_identity_verified=self.native_id,
+                                             router_accepted_sockets_verified=self.router_socket_binding,
                                              recovery_upper_ms=self.router_recovery,
                                              approval_sha256=case['pins']['router_consumption'],
                                              capture_sha256='c' * 64, evidence_interval_sha256='d' * 64,
@@ -162,6 +164,7 @@ class FieldOperationalTests(unittest.TestCase):
         self.assertEqual(self.replayed, ['node', 'process', 'volume', 'zone'])
         self.assertEqual(result['cases']['volume']['native_fault_scope'], 'FIELD_EBS_VOLUME_DETACH_ATTACH')
         self.assertEqual(result['cases']['zone']['native_fault_scope'], 'FIELD_AWS_FIS_AZ_NETWORK_ISOLATION')
+        self.assertIs(result['cases']['zone']['router_accepted_sockets_verified'], True)
         handoff = result['cases']['zone']['router_handoff']
         self.assertEqual(handoff['kafka_topic_id'], 'e' * 32)
         self.assertEqual(handoff['checkpoints']['continued']['history_gaps'], [])
@@ -187,6 +190,14 @@ class FieldOperationalTests(unittest.TestCase):
         self.assertEqual(self.verify()['cases']['process']['reason'], 'FIELD_OPERATIONAL_ROUTER_BOUND')
         self.approval['cases']['process']['max_handoff_ms'] = 1
         self.assertEqual(self.verify()['cases']['process']['reason'], 'FIELD_OPERATIONAL_HANDOFF_BOUND')
+
+    def test_standalone_replay_preserves_the_case_result_with_legacy_router_evidence(self):
+        self.approval['version'] = 2
+        self.add_case('process')
+        self.router_socket_binding = False
+        row = self.verify()['cases']['process']
+        self.assertEqual(row['verdict'], 'PASS')
+        self.assertIs(row['router_accepted_sockets_verified'], False)
 
     def test_writer_v1_never_qualifies_and_bad_field_samples_fail(self):
         self.add_case('process')

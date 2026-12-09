@@ -243,6 +243,7 @@ def approved_archive_recovery(row, manifest):
     isolated = row['isolated_workload_capacity']['workload']['isolation_interval_unix_ns']
     return (isinstance(archive, dict) and archive.get('scope') == 'FIELD_ROUTER_ARCHIVE_RECOVERY'
             and archive.get('verdict') == 'PASS' and archive.get('router_archive_recovery_verified') is True
+            and archive.get('router_accepted_sockets_verified') is True
             and archive.get('manifest_sha256') == manifest
             and all(archive.get(key) == row[key] for key in ('event_id', 'chain_key', 'native_event_id'))
             and archive.get('topic_id') == row['router_handoff']['kafka_topic_id']
@@ -290,6 +291,7 @@ def approved_replica_placement(row, manifest):
     handoff = row['router_handoff']
     if (not isinstance(placement, dict) or placement.get('scope') != REPLICA_PLACEMENT_SCOPE
             or placement.get('verdict') != 'PASS' or not uint(placement.get('version'), 1, 1)
+            or placement.get('router_accepted_sockets_verified') is not True
             or placement.get('manifest_sha256') != manifest
             or placement.get('parser_capture_sha256') != row['capture_sha256']
             or any(placement.get(key) != row[key] for key in ('chain_key', 'event_id'))
@@ -364,6 +366,7 @@ def verify_operational(report, binding, targets, manifest):
     terminal_faults = {name: {} for name in TERMINAL_FAULT_MODES}
     replica_placement = {}
     dependency_recovery = {name: {} for name in DEPENDENCY_RECOVERY_SCOPES}
+    missing_router_socket_binding = []
     seen_captures, seen_events, seen_native_zones = set(), set(), set()
     duplicate_or_invalid = False
     false_ready = False
@@ -382,6 +385,9 @@ def verify_operational(report, binding, targets, manifest):
             continue
         seen_captures.add(capture)
         seen_events.add(event)
+        if row.get('router_accepted_sockets_verified') is not True:
+            missing_router_socket_binding.append(case)
+            continue
         owner = targets[row['chain_key']]['owner']
         if mode in TERMINAL_FAULT_MODES:
             if not versioned or not approved_terminal_fault(row, manifest):
@@ -418,6 +424,7 @@ def verify_operational(report, binding, targets, manifest):
             if approved_replica_placement(row, manifest):
                 replica_placement.setdefault(row['chain_key'], []).append(case)
     coverage = (versioned and bool(rows) and report.get('missing_cases') == [] and not duplicate_or_invalid
+                and not missing_router_socket_binding
                 and all(modes.values()) and all(owners.values()))
     verdict = scoped_verdict(binding, coverage, observed_false_ready=false_ready or failed_case)
     return dict(verdict=verdict, validated_campaign_v2=bool(versioned),
@@ -425,6 +432,7 @@ def verify_operational(report, binding, targets, manifest):
                 owner_runtimes={owner: sorted(cases) for owner, cases in owners.items()},
                 missing_fault_modes=sorted(mode for mode, cases in modes.items() if not cases),
                 missing_owner_runtimes=sorted(owner for owner, cases in owners.items() if not cases),
+                missing_router_socket_binding_cases=sorted(missing_router_socket_binding),
                 router_handoffs=router_handoffs, archive_recoveries=archive_recoveries,
                 archive_placement={chain: sorted(cases) for chain, cases in archive_placement.items()},
                 missing_archive_placement_chains=sorted(targets.keys() - archive_placement.keys()),
@@ -534,6 +542,7 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 steady_state_slo=steady, operational_takeover_slo=operational, steady_state_source_binding=sources,
                 missing_fault_modes=operational['missing_fault_modes'],
                 missing_owner_runtimes=operational['missing_owner_runtimes'],
+                missing_router_socket_binding_cases=operational['missing_router_socket_binding_cases'],
                 qualifying_zone_cases=operational['fault_modes']['zone_fault'],
                 observed_zone_outages=operational['observed_zone_outages'],
                 router_handoffs=operational['router_handoffs'],

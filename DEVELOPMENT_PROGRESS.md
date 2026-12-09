@@ -929,6 +929,14 @@ Base 固定 Slipstream 窗口接入可独立交付的 EIP-1186 证明包。归�
 
 隔离 Linux 中两个 mTLS 夹具在不同网络命名空间监听同一通配端口，两个进程都通过旧监听回执检查。实际采样器指向 A 并指定 B 的 PID 时，在发送 HTTP 和 Bearer 前拒绝。指定 A 得到 HTTP 200，离线以 A 的真实前后回执核验通过，以 B 的前后回执复验同一响应时拒绝。Parser 和封版入口回归共 370 项通过、15 项按条件跳过。现场同一候选的八链 SLO、独立故障域及链上原件仍待验，主网覆盖为 13/16。 [Linux 原始证据](integration/artifacts/local/parser-round94/product-sampler/result.json) · [Parser 回归](integration/artifacts/local/parser-round94/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round94/stage1-launch-regressions.log)
 
+### 解析阶段集中验收第九十五轮（2026-12-09）
+
+EVM 来源切换的三份正文原件，以及 Router 的消费和归档恢复响应，都可在对应 Linux 节点使用 `--owner-pid` 采集已连接 socket。采集在发送 HTTP 和凭据前核对实际连接归属。复验将每份响应与前后候选回执对应，并拒绝错进程或重复的连接证明。现场来源、接管、副本放置和归档门槛使用真实连接归属，旧原件保留单独复验入口。 [切源与现场取证说明](integration/README.md#解析阶段统一验收)
+
+隔离 Linux 使用不同网络命名空间的同端口 mTLS 夹具，通过正常命令采集 EVM 正文、Router 消费及归档响应各三条。九条响应与留存的原始正文逐字节一致，均通过连接归属复验。七次错 PID 连接均未发送 HTTP 或 Bearer，离线将正确响应配给错误进程也被拒绝。一次复跑因测试机墙钟调整造成前后回执间隔不足，复验按原界限拒绝，增大夹具取证间隔后复跑通过。本次链上响应及 Kafka 原件来自留存窗口，现场同候选八链 SLO、独立故障域和剩余主网证据仍待验，主网覆盖为 13/16。 [Linux 原件](integration/artifacts/local/parser-round95/netns-final/result.json)
+
+集中回归 380 项通过、15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round95/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round95/stage1-launch-regressions.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

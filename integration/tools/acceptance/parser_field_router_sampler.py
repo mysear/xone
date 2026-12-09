@@ -71,7 +71,7 @@ def collect(args, policy):
     token = read_token(args.router_token_file)
     require(len(token) >= 24, 'FIELD_ROUTER_TOKEN_FILE')
     tls = ParserTLS(args.router_tls_ca_file, args.router_tls_cert_file, args.router_tls_key_file)
-    sampler = Sampler(policy, router_url, '', token, parser_tls=tls)
+    sampler = Sampler(policy, router_url, '', token, parser_tls=tls, owner_pid=getattr(args, 'owner_pid', None))
     archive = getattr(args, 'archive_recovery', False)
     route = archive_path(policy['chain_key']) if archive else replica_path(policy['chain_key'])
     output = args.output
@@ -100,6 +100,7 @@ def main():
     cli.add_argument('--router-token-file', type=Path, required=True)
     for part in ('ca', 'cert', 'key'):
         cli.add_argument(f'--router-tls-{part}-file', type=Path, required=True)
+    cli.add_argument('--owner-pid', type=int, help='Linux host PID of the Router accepting these TLS connections')
     cli.add_argument('--output', type=Path, required=True)
     cli.add_argument('--archive-recovery', action='store_true',
                      help='capture the private archive recovery evidence route')

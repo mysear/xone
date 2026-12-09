@@ -136,6 +136,8 @@ def verify_replica_placement(approval_path, pin, *, capture, parser_release, uni
                 parser_capture_sha256=parser_release['capture_sha256'], parser_placement_approval_sha256=placement['approval_sha256'],
                 kafka_topic_id=first['kafka_topic_id'], kafka_topic_sha256=first['kafka_topic_sha256'],
                 evidence_interval_sha256=first['evidence_interval_sha256'],
+                router_accepted_sockets_verified=all(result.get('router_accepted_sockets_verified') is True
+                                                     for result in (first, second)),
                 router_approvals={role: result[0]['approval_sha256'] for role, result in routers.items()},
                 inventory_sha256={key: approval[key]['sha256'] for key in ('before', 'after', 'infrastructure')},
                 router_domains=domains)

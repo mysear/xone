@@ -116,6 +116,17 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         return dict(before=before, after=after,
                     instance=dict(PEER, before_sha256=before['sha256'], after_sha256=after['sha256']))
 
+    def add_accepted_socket_evidence(self, samples):
+        identity = self.router_runtime(0)['process']
+        del identity['socket_inode']
+        for index, wire in enumerate(samples):
+            if wire['status'] is not None:
+                wire.update(accepted_socket=dict(
+                    process=identity.copy(), socket_inode=900 + index,
+                    local=dict(address=PEER['tls_peer_ip'], port=PEER['tls_peer_port']),
+                    remote=dict(address='10.44.3.19', port=16000 + index),
+                ), socket_observed_unix_ns=wire['started_unix_ms'] * NS_PER_MS + NS_PER_MS // 2)
+
     def entry(self, name, value):
         path = self.root / f'{name}.json'
         return dict(path=path.name, sha256=artifact(path, value))
@@ -143,6 +154,7 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         result = self.verify(self.pin())
         self.assertIs(result['router_consumption_verified'], True)
         self.assertIs(result['router_native_topic_identity_verified'], False)
+        self.assertIs(result['router_accepted_sockets_verified'], False)
         self.assertEqual(result['matching_sample_indices'], dict(old=0, new=2, continued=4))
         self.assertEqual(result['observed_samples'], dict(READY=4, NOT_READY=1, UNAVAILABLE=0))
         self.assertEqual(result['checkpoints']['continued']['next_offset'],
@@ -175,6 +187,32 @@ class RouterFieldConsumptionTests(unittest.TestCase):
         result = self.verify(self.pin(samples))
         self.assertIs(result['router_native_topic_identity_verified'], False)
         self.assertIs(result['router_consumption_verified'], True)
+
+    def test_socket_binding_covers_every_response_including_503(self):
+        samples = self.native_samples()
+        self.add_accepted_socket_evidence(samples)
+        result = self.verify(self.pin(samples))
+        self.assertIs(result['router_accepted_sockets_verified'], True)
+        self.assertIs(result['router_native_topic_identity_verified'], True)
+
+        del samples[1]['accepted_socket'], samples[1]['socket_observed_unix_ns']
+        self.assertIs(self.verify(self.pin(samples))['router_accepted_sockets_verified'], False)
+
+        for key in PEER:
+            del samples[1][key]
+        samples[1].update(status=None, failure='IO', body_base64=None)
+        self.assertIs(self.verify(self.pin(samples))['router_accepted_sockets_verified'], True)
+
+    def test_socket_binding_rejects_another_process_or_reused_connection(self):
+        samples = self.native_samples()
+        self.add_accepted_socket_evidence(samples)
+        current = samples[1]['accepted_socket']
+        samples[1]['accepted_socket'] = dict(current, process=dict(current['process'], network_namespace=99))
+        with self.assertRaisesRegex(ValueError, 'accepted TCP socket process mismatch'):
+            self.verify(self.pin(samples))
+        samples[1]['accepted_socket'] = samples[0]['accepted_socket']
+        with self.assertRaisesRegex(ValueError, 'FIELD_RELEASE_ACCEPTED_SOCKET_REUSED'):
+            self.verify(self.pin(samples))
 
     def test_rejects_unbound_v2_topic_id_even_in_a_non_anchor_sample(self):
         for topic_id in ('f' * 32, '0' * 32, 'F' * 32, None):

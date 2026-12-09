@@ -186,6 +186,7 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
     receipt, samples = read_archive_samples(pinned_json(capture_path, capture_pin, MAX_CAPTURE_BYTES), policy, policy_pin)
     manifest, manifest_pin = read_archive_manifest(root, approval['checkpoint'])
     result = dict(version=version, scope=SCOPE, verdict='INCONCLUSIVE', router_archive_recovery_verified=False,
+                  router_accepted_sockets_verified=False,
                   archive_independent_fault_domain_verified=False, archive_provider=None,
                   approval_sha256=approval_sha256, manifest_sha256=approval['manifest_sha256'], capture_sha256=capture_pin,
                   parser_capture_sha256=approval['parser_capture_sha256'], chain_key=report['chain_key'],
@@ -197,6 +198,7 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
         return dict(result, reason='FIELD_ARCHIVE_RECEIPT_MISSING')
     runtime, _ = bind_router_runtime(root, approval['runtime'], samples, candidate, approval['manifest_sha256'],
                                      policy['clock_uncertainty_ms'], parser_instances)
+    result['router_accepted_sockets_verified'] = runtime['router_accepted_sockets_verified']
     if receipt is None:
         return dict(result, reason='FIELD_ARCHIVE_RECEIPT_MISSING')
     start_unit, activated_unit = verify_journal_recovery(receipt, checkpoints, journal_units)

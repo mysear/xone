@@ -1,10 +1,12 @@
 """Bind exact EVM source receipts and Kafka observations to an approved Go listener."""
 
-from parser_field_evidence import TLS_PEER_FIELDS, canonical_peer_ip, digest, fields, matches, require, uint
+from parser_field_evidence import (
+    ACCEPTED_SOCKET_FIELDS, TLS_PEER_FIELDS, canonical_peer_ip, digest, fields, matches, require, uint,
+)
 from parser_field_release import NS_PER_MS, approved_periods
 from parser_field_router import approved_input
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
-from parser_runtime_receipt import read_runtime_receipt
+from parser_runtime_receipt import read_runtime_receipt, validate_accepted_socket
 
 
 MAX_RECEIPT_BYTES = 64 << 20  # The Go private response cap.
@@ -26,7 +28,8 @@ def approved_runtime_policy(policy):
 
 def read_body_wire(wire, tip, receipt_bytes, receipt_pin, chain):
     path = body_receipt_path(chain, tip['reference']['journal_seq'], tip['unit_sha256'])
-    require(fields(wire, WIRE_FIELDS) and fields(wire['request'], {'path'}) and wire['request']['path'] == path
+    require((fields(wire, WIRE_FIELDS) or fields(wire, WIRE_FIELDS | ACCEPTED_SOCKET_FIELDS))
+            and fields(wire['request'], {'path'}) and wire['request']['path'] == path
             and uint(wire['status'], 200, 200) and wire['body_sha256'] == receipt_pin
             and uint(wire['body_bytes'], 1, MAX_RECEIPT_BYTES) and wire['body_bytes'] == receipt_bytes,
             'FIELD_EVM_BODY_SOURCE_HTTP_BINDING')
@@ -52,6 +55,7 @@ def bind_body_runtime(wires, policy, receipts, pins):
     margin = 2 * policy['clock_uncertainty_ms'] + 1
     last_end = 0
     samples = {}
+    sockets = set()
     for name in BODY_RUNTIME_ROLES:
         wire, span, pin = wires[name]
         start, end = span
@@ -60,11 +64,26 @@ def bind_body_runtime(wires, policy, receipts, pins):
         require(opening <= low * NS_PER_MS and high * NS_PER_MS <= closing and last_end <= low,
                 'FIELD_EVM_BODY_SOURCE_RUNTIME_PERIOD')
         require(high - low <= policy['max_checkpoint_distance_ms'], 'FIELD_EVM_BODY_SOURCE_CHECKPOINT_DISTANCE')
+        if not ACCEPTED_SOCKET_FIELDS.isdisjoint(wire):
+            socket_start = wire['started_unix_ms'] * NS_PER_MS
+            socket_end = (wire['unix_ms'] + 1) * NS_PER_MS - 1
+            require(ACCEPTED_SOCKET_FIELDS <= wire.keys()
+                    and uint(wire['socket_observed_unix_ns'], socket_start, socket_end),
+                    'FIELD_EVM_BODY_SOURCE_ACCEPTED_SOCKET_TIME')
+            try:
+                accepted = validate_accepted_socket(wire['accepted_socket'], receipt['process'],
+                                                    wire['tls_peer_ip'], wire['tls_peer_port'])
+            except ValueError:
+                raise ValueError('FIELD_EVM_BODY_SOURCE_ACCEPTED_SOCKET_MISMATCH') from None
+            remote = accepted['remote']
+            key = (accepted['socket_inode'], remote['address'], remote['port'])
+            require(key not in sockets, 'FIELD_EVM_BODY_SOURCE_ACCEPTED_SOCKET_REUSED')
+            sockets.add(key)
         samples[name] = dict(wire_sha256=pin, observation_unix_ms=[start, end])
         last_end = high
     return dict(scope='FIELD_EVM_COMMITTED_BODY_OWNER_RUNTIME', executable_sha256=receipt['executable']['sha256'],
                 observation_unix_ns=[opening, closing], before_sha256=before_pin, after_sha256=after_pin,
-                checkpoints=samples)
+                accepted_sockets_verified=len(sockets) == len(BODY_RUNTIME_ROLES), checkpoints=samples)
 
 
 def verify_body_runtime(root, policy, wires, candidate, manifest_sha256):

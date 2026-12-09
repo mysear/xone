@@ -88,6 +88,37 @@ class EVMBodyCollectorTests(unittest.TestCase):
             constructor.assert_not_called()
         self.assertFalse(self.output.exists())
 
+    def test_binds_exact_tls_socket_to_owner_before_sending_bearer(self):
+        connection, _, peer = self.make_connection(Response(BODY))
+        server, client = ('192.0.2.10', 8443), ('192.0.2.11', 12345)
+        connection.sock.getpeername.return_value = server
+        connection.sock.getsockname.return_value = client
+        accepted = dict(process={'pid': 42}, socket_inode=61, local={'port': 8443}, remote={'port': 12345})
+
+        def observe(pid, *, server_endpoint, client_endpoint):
+            self.assertEqual((pid, server_endpoint, client_endpoint), (42, server, client))
+            peer.assert_called_once_with(connection.sock)
+            connection.request.assert_not_called()
+            return accepted
+
+        with patch.object(collector, 'capture_accepted_socket', side_effect=observe) as proof:
+            wire = collector.capture(**self.args(owner_pid=42))
+        proof.assert_called_once()
+        connection.request.assert_called_once()
+        self.assertEqual(wire['accepted_socket'], accepted)
+        self.assertGreaterEqual(wire['socket_observed_unix_ns'], wire['started_unix_ms'] * 1_000_000)
+        self.assertLess(wire['socket_observed_unix_ns'], (wire['unix_ms'] + 1) * 1_000_000)
+        self.assertEqual(json.loads((self.output / 'wire.json').read_bytes()), wire)
+
+    def test_failed_accepted_socket_proof_sends_no_http_and_publishes_nothing(self):
+        connection, _, _ = self.make_connection(Response(BODY))
+        with patch.object(collector, 'capture_accepted_socket', side_effect=OSError('fixture private data')):
+            with self.assertRaisesRegex(ValueError, '^FIELD_EVM_BODY_CAPTURE_ACCEPTED_SOCKET$'):
+                collector.capture(**self.args(owner_pid=42))
+        connection.request.assert_not_called()
+        connection.close.assert_called_once()
+        self.assertEqual(list(self.root.iterdir()), [self.token])
+
     def test_redirect_and_short_response_leave_no_output(self):
         connection, constructor, _ = self.make_connection(Response(BODY, status=302, headers=[
             ('Location', 'https://redirect.example/credentials'),

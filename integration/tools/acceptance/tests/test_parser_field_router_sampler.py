@@ -58,6 +58,7 @@ class RouterFieldSamplerTests(unittest.TestCase):
             result = router.collect(self.args, self.policy)
         policy, url, witness, token = sampler.call_args.args
         self.assertEqual((policy, url, witness, token), (self.policy, URL, '', TOKEN))
+        self.assertIsNone(sampler.call_args.kwargs['owner_pid'])
         tls = sampler.call_args.kwargs['parser_tls']
         self.assertEqual((tls.ca_file, tls.cert_file, tls.key_file),
                          (self.args.router_tls_ca_file, self.args.router_tls_cert_file, self.args.router_tls_key_file))
@@ -87,11 +88,13 @@ class RouterFieldSamplerTests(unittest.TestCase):
 
     def test_archive_capture_uses_only_the_private_archive_route_and_preserves_failures(self):
         self.args.archive_recovery = True
+        self.args.owner_pid = 41
         wires = [self.wire(), self.wire(b'{"scope":"ROUTER_ARCHIVE_RECOVERY"}'), self.wire()]
         with (patch.object(router, 'Sampler') as sampler, patch.object(router.time, 'sleep'),
               patch.object(router.time, 'monotonic', side_effect=(10, 11, 12))):
             sampler.return_value.owner_read.side_effect = [(wire, {}) for wire in wires]
             router.collect(self.args, self.policy)
+        self.assertEqual(sampler.call_args.kwargs['owner_pid'], 41)
         route = '/internal/chains/evm:8453/archive-recovery-evidence'
         self.assertEqual(sampler.return_value.mock_calls, [call.owner_read(route, 11), call.owner_read(route, 12),
                                                           call.owner_read(route, 13)])
@@ -111,7 +114,7 @@ class RouterFieldSamplerTests(unittest.TestCase):
         raw = json.dumps(self.policy).encode()
         policy_file.write_bytes(raw)
         argv = ['sampler', '--policy', str(policy_file), '--policy-sha256', sha256(raw).hexdigest(),
-                '--output', str(self.args.output)]
+                '--output', str(self.args.output), '--owner-pid', '41']
         for key, value in vars(self.args).items():
             if key not in ('policy_sha256', 'output'):
                 argv.extend(['--' + key.replace('_', '-'), str(value)])
@@ -121,6 +124,7 @@ class RouterFieldSamplerTests(unittest.TestCase):
               redirect_stdout(stdout), redirect_stderr(stderr)):
             self.assertEqual(router.main(), 0)
         self.assertEqual(collect.call_args.args[1], self.policy)
+        self.assertEqual(collect.call_args.args[0].owner_pid, 41)
         self.assertEqual(json.loads(stdout.getvalue()), result)
         self.assertEqual(stderr.getvalue(), '')
 

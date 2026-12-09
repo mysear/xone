@@ -52,6 +52,7 @@ class Stage1ReplicaPlacementTests(unittest.TestCase):
                            process=dict(boot_id=boot, pid_namespace=index, namespace_pid=index, start_ticks=index,
                                         network_namespace=index, socket_inode=index))
             router = dict(router_consumption_verified=True, router_native_topic_identity_verified=True,
+                          router_accepted_sockets_verified=True,
                           approval_sha256=str(index) * 64, capture_sha256=str(index + 4) * 64,
                           kafka_topic_id='9' * 32, kafka_topic_sha256='f' * 64,
                           evidence_interval_sha256='d' * 64, checkpoints={'old': {'next_offset': 7}},
@@ -94,6 +95,9 @@ class Stage1ReplicaPlacementTests(unittest.TestCase):
         self.assertEqual((result['scope'], result['verdict']), (SCOPE, 'PASS'))
         self.assertEqual(result['chain_key'], CHAIN)
         self.assertEqual(result['router_domains']['second']['zone_id'], 'canonical-zone-2')
+        self.assertIs(result['router_accepted_sockets_verified'], True)
+        self.routers['second'][0].pop('router_accepted_sockets_verified')
+        self.assertIs(self.verify()['router_accepted_sockets_verified'], False)
 
     def test_second_router_cannot_repeat_first_tls_identity_or_cite_other_journal(self):
         router = self.routers['second'][0]

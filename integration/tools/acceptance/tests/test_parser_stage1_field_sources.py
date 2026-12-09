@@ -45,7 +45,7 @@ class Stage1FieldSourceTests(unittest.TestCase):
         }
         self.transition_result = dict(verdict='PASS', scope=EVM_SCOPE, chain_key=CHAIN, targets_sha256=TARGETS,
                                       verifier_manifest_sha256=MANIFEST, recorded_owner_build_verified=True,
-                                      checkpoints=self.tips)
+                                      recorded_owner_accepted_sockets_verified=True, checkpoints=self.tips)
 
     def put(self, name, document):
         data = json.dumps(document).encode()
@@ -84,6 +84,14 @@ class Stage1FieldSourceTests(unittest.TestCase):
             self.assertEqual(rejected['verdict'], 'INVALID_ARTIFACT')
             self.assertEqual(rejected['chains'][CHAIN]['reason'], 'STAGE1_FIELD_SOURCE_SHARED_DOMAIN')
         native.assert_not_called()
+
+    def test_legacy_evm_listener_evidence_does_not_qualify_the_field_source(self):
+        self.transition_result.pop('recorded_owner_accepted_sockets_verified')
+        with patch('parser_stage1_field_sources.verify_stage1_evm_body_sources', return_value=self.transition_result):
+            result = self.verify(self.write_plan())
+        self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+        self.assertIn(CHAIN, result['missing_chains'])
+        self.assertEqual(result['chains'][CHAIN]['reason'], 'STAGE1_FIELD_SOURCE_EVM_OWNER_SOCKET_UNPROVEN')
 
     def test_supplied_saved_pass_is_not_a_transition_plan(self):
         self.transition_plan = self.transition_result

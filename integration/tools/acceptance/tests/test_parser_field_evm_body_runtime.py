@@ -57,6 +57,17 @@ class EVMBodyRuntimeTests(unittest.TestCase):
     def verify(self):
         return verify_body_runtime(self.root, self.policy, self.wires, self.candidate, MANIFEST)
 
+    def set_up_accepted_sockets(self):
+        process = dict(self.before['process'])
+        del process['socket_inode']
+        for index, role in enumerate(TIP_ROLES):
+            wire = self.wires[role][0]
+            wire.update(accepted_socket=dict(process=dict(process), socket_inode=30 + index,
+                                             local=dict(address='127.0.0.1', port=8062),
+                                             remote=dict(address='127.0.0.1', port=12340 + index)),
+                        socket_observed_unix_ns=wire['started_unix_ms'] * 1_000_000 + 1)
+            self.wires[role] = (wire, read_body_wire(wire, self.tips[role], 512, BODY, CHAIN), '2' * 64)
+
     def test_version_two_requires_full_runtime_policy(self):
         approval = dict(version=2, scope=SCOPE, manifest_sha256=MANIFEST, targets_sha256=TARGETS, chain_key=CHAIN,
                         sources={name: dict(operator=name, provider_sha256=char * 64)
@@ -77,6 +88,7 @@ class EVMBodyRuntimeTests(unittest.TestCase):
 
     def test_candidate_pins_and_same_process_bracket(self):
         self.assertEqual(self.verify()['executable_sha256'], 'e' * 64)
+        self.assertIs(self.verify()['accepted_sockets_verified'], False)
         self.policy['after'] = self.pin('after', dict(self.after, manifest_sha256='3' * 64))
         with self.assertRaisesRegex(ValueError, 'runtime receipt candidate mismatch'):
             self.verify()
@@ -84,6 +96,33 @@ class EVMBodyRuntimeTests(unittest.TestCase):
         self.policy['after'] = self.pin('after', self.after)
         with self.assertRaisesRegex(ValueError, 'RUNTIME_CHANGED'):
             self.verify()
+
+    def test_exact_accepted_sockets_must_cover_all_three_wires(self):
+        self.set_up_accepted_sockets()
+        self.assertIs(self.verify()['accepted_sockets_verified'], True)
+        wire = self.wires['backup_continued'][0]
+        del wire['accepted_socket']
+        with self.assertRaisesRegex(ValueError, 'HTTP_BINDING'):
+            read_body_wire(wire, self.tips['backup_continued'], 512, BODY, CHAIN)
+        del wire['socket_observed_unix_ns']
+        self.assertIs(self.verify()['accepted_sockets_verified'], False)
+
+    def test_rejects_wrong_process_peer_time_or_a_reused_socket(self):
+        role = 'backup_first'
+        for defect, code in (('process', 'MISMATCH'), ('listener', 'MISMATCH'), ('clock', 'TIME'), ('reuse', 'REUSED')):
+            with self.subTest(defect=defect):
+                self.set_up_accepted_sockets()
+                wire = self.wires[role][0]
+                if defect == 'process':
+                    wire['accepted_socket']['process']['start_ticks'] += 1
+                elif defect == 'listener':
+                    wire['accepted_socket']['local']['address'] = '127.0.0.2'
+                elif defect == 'clock':
+                    wire['socket_observed_unix_ns'] = (wire['unix_ms'] + 1) * 1_000_000
+                else:
+                    wire['accepted_socket'] = deepcopy(self.wires['primary'][0]['accepted_socket'])
+                with self.assertRaisesRegex(ValueError, 'FIELD_EVM_BODY_SOURCE_ACCEPTED_SOCKET_' + code):
+                    self.verify()
 
     def test_peer_bypass_and_uncertain_clock_rejected(self):
         wire, span, pin = self.wires['backup_first']

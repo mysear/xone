@@ -50,7 +50,7 @@ def replica_placement(row):
     return dict(
         version=1, scope=REPLICA_SCOPE, verdict='PASS', manifest_sha256=MANIFEST, chain_key=row['chain_key'],
         event_id=row['event_id'], parser_capture_sha256=row['capture_sha256'], approval_sha256='1' * 64,
-        parser_placement_approval_sha256='9' * 64,
+        parser_placement_approval_sha256='9' * 64, router_accepted_sockets_verified=True,
         router_approvals={'first': handoff['approval_sha256'], 'second': '8' * 64},
         inventory_sha256=dict(before='2' * 64, after='3' * 64, infrastructure='4' * 64),
         router_domains={'first': dict(host_id='router-host-1', region='us-east-1', zone_id='use1-az2'),
@@ -81,7 +81,7 @@ class ParserStage1FieldTests(unittest.TestCase):
                                handoff_upper_ms=1_400, router_recovery_upper_ms=1_200,
                                max_parser_recovery_ms=1_000, max_handoff_ms=1_800, max_router_recovery_ms=1_500,
                                writer_post_return_units=2, router_native_topic_identity_verified=True,
-                               router_handoff=router_handoff(chain))
+                               router_accepted_sockets_verified=True, router_handoff=router_handoff(chain))
         zone = cases['zone_fault']
         zone['native_event_id'] = 'e' * 64
         match = {key: zone[key] for key in ('event_id', 'chain_key', 'native_event_id')}
@@ -196,6 +196,7 @@ class ParserStage1FieldTests(unittest.TestCase):
             handoff = row['router_handoff']
             row['isolated_archive_recovery'] = dict(
                 scope='FIELD_ROUTER_ARCHIVE_RECOVERY', verdict='PASS', router_archive_recovery_verified=True,
+                router_accepted_sockets_verified=True,
                 manifest_sha256=MANIFEST, event_id=row['event_id'], chain_key=chain, native_event_id=row['native_event_id'],
                 topic_id=handoff['kafka_topic_id'], approval_sha256='1' * 64, checkpoint_manifest_sha256='2' * 64,
                 checkpoint_payload_sha256='3' * 64, recovery_unix_ns=[12_100_000_000, 12_300_000_000],
@@ -435,6 +436,19 @@ class ParserStage1FieldTests(unittest.TestCase):
         evm['checkpoints']['continued']['history_gap_archive'] = archive
         self.assertFalse(verified_router_handoff(evm, 'evm:1'))
 
+    def test_strict_operational_handoff_requires_the_router_response_socket(self):
+        case = self.operational['cases']['process_fault']
+        for flag in (None, False, 1):
+            with self.subTest(router_socket_flag=flag):
+                if flag is None:
+                    case.pop('router_accepted_sockets_verified', None)
+                else:
+                    case['router_accepted_sockets_verified'] = flag
+                result = self.verify()
+                self.assertEqual(result['operational_takeover_slo']['verdict'], 'INCONCLUSIVE')
+                self.assertEqual(result['missing_router_socket_binding_cases'], ['process_fault'])
+                self.assertNotIn('process_fault', result['router_handoffs'])
+
     def test_missing_runtime_and_router_native_checkpoints_are_explicit(self):
         cases = self.operational['cases']
         cases['process_fault']['chain_key'] = 'evm:56'
@@ -530,6 +544,7 @@ class ParserStage1FieldTests(unittest.TestCase):
     def test_archive_restore_clears_only_observed_isolation_gap(self):
         zone = self.operational['cases']['zone_fault']
         recovery = dict(scope='FIELD_ROUTER_ARCHIVE_RECOVERY', verdict='PASS', router_archive_recovery_verified=True,
+                        router_accepted_sockets_verified=True,
                         manifest_sha256=MANIFEST, event_id=zone['event_id'], chain_key=zone['chain_key'],
                         native_event_id=zone['native_event_id'], topic_id=TOPIC, approval_sha256='1' * 64,
                         checkpoint_manifest_sha256='2' * 64, checkpoint_payload_sha256='3' * 64,
@@ -540,7 +555,7 @@ class ParserStage1FieldTests(unittest.TestCase):
         self.assertIn('zone_fault', result['archive_recoveries'])
         self.assertNotIn(ARCHIVE_ISOLATION_SCOPE, result['unproven_design_scopes'])
         self.assertIn(ARCHIVE_PLACEMENT_SCOPE, result['unproven_design_scopes'])
-        for change in ({'native_event_id': 'f' * 64}, {'topic_id': '0' * 32},
+        for change in ({'native_event_id': 'f' * 64}, {'topic_id': '0' * 32}, {'router_accepted_sockets_verified': False},
                        {'recovery_unix_ns': [11_000_000_000, 12_300_000_000]}):
             with self.subTest(change=change):
                 zone['isolated_archive_recovery'] = dict(recovery, **change)

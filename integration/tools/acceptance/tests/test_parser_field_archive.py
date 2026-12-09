@@ -44,7 +44,8 @@ class ParserFieldArchiveTests(unittest.TestCase):
         return deepcopy(row['reference']), dict(topic=router.TOPIC, partition=0, offset=row['next_offset'])
 
     def prepare(self, *, starting='new', activated='recovered', body_changes=None, manifest_changes=None,
-                approval_changes=None, wrong_tls=False, unavailable_status=0, sample_delay=0, provider=None):
+                approval_changes=None, wrong_tls=False, unavailable_status=0, sample_delay=0, provider=None,
+                socket_bound=False):
         context = self.context
         initial_ref, initial_cursor = self.anchor(starting)
         active_ref, active_cursor = self.anchor(activated)
@@ -72,6 +73,8 @@ class ParserFieldArchiveTests(unittest.TestCase):
                 wire.update(status=None, failure='IO', body_base64=None)
         if wrong_tls:
             samples[2]['tls_peer_sha256'] = 'f' * 64
+        if socket_bound:
+            context.add_accepted_socket_evidence(samples)
         policy = context.entry('archive-policy', self.policy)
         capture = context.entry('archive-capture', dict(version=1, scope=ARCHIVE_CAPTURE_SCOPE,
                                                         policy_sha256=policy['sha256'], samples=samples))
@@ -100,11 +103,20 @@ class ParserFieldArchiveTests(unittest.TestCase):
                 result = self.verify(self.prepare(activated=finish))
                 self.assertEqual(result['verdict'], 'PASS')
                 self.assertIs(result['router_archive_recovery_verified'], True)
+                self.assertIs(result['router_accepted_sockets_verified'], False)
                 self.assertEqual(result['activated_reference'], self.anchor(finish)[0])
                 self.assertEqual(result['topic_id'], router.TOPIC_ID)
                 self.assertEqual(result['recovery_upper_ms'], 24)
                 self.assertEqual(result['matched_sample_index'], 2)
         self.assertIs(self.release['observation']['physical_fault_domains_verified'], False)
+
+    def test_archive_replays_the_same_accepted_socket_evidence(self):
+        result = self.verify(self.prepare(socket_bound=True))
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertIs(result['router_accepted_sockets_verified'], True)
+        result = self.verify(self.prepare(socket_bound=True, unavailable_status='IO'))
+        self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+        self.assertIs(result['router_accepted_sockets_verified'], False)
 
     def test_rejects_unbound_checkpoint_or_activated_journal_position(self):
         cases = (
