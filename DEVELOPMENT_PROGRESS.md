@@ -32,7 +32,7 @@
 | Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。通过已部署只读入口采集候选身份、WAL 和连续发布或交接原件，单独保留对应 Kafka 已提交 Unit。 | 重建每个 Bank 并核对连续发布、状态、同一物理 Topic 和范围交接。 |
 | Base Slipstream 旧固定窗口 | 归档节点先验证能否提供 `48157126` 的 MessagePasser 证明和 `48157130` 的池状态证明，再按正常 owner 的请求交付固定窗口 `48157125–48157130` 的 EIP-1186 原件。`48157126–48157130` 各块都要复验状态证明。 | 正常 Go owner 逐块以执行状态根核对原始证明，完成固定窗口采集、重启和离线重放。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
-| 空盘且 Kafka 提交已过保留 | Go 与 Rust 将已提交引用、应用游标和历史缺口随提交序号原子写入 PostgreSQL，恢复时核对原物理 Topic 及其裁剪边界。 | 两实现已在实际 PostgreSQL 和 Kafka 上通过受控空盘恢复。Rust 原生 Agave 与 Yellowstone 路径也通过恢复和 Bank 离线复验。封版时纳入同一发布候选复验。 |
+| 空盘且 Kafka 提交已过保留 | Go 与 Rust 将已提交引用、应用游标和历史缺口随提交序号原子写入 PostgreSQL，恢复时核对原物理 Topic 及其裁剪边界。 | 两实现已在实际 PostgreSQL 和 Kafka 上通过受控空盘恢复。Rust 原生路径通过 Bank 离线复验，Go EVM 与 Router 同时空盘的联验也通过。封版时纳入同一发布候选复验。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
 
 计算需用到但目前仍缺的源状态，归入解析待办。依赖解析交付的公式、路由和执行工作保留在第 2、3 阶段的排期。下方历次工作包和计算优先记录作为既有实现及验证的索引，当前调度以本节为准。
@@ -1021,6 +1021,14 @@ Go 和 Rust 正常 owner 在 PostgreSQL 提交投影中同时保存完整引用�
 Bank 导出器将缺少原生回调的状态变化标为不完整过渡，保存同一冻结 Bank 的精确账户状态。该 Bank 不生成过渡证明，也不会在重放时补造写入。下一次完整过渡可引用该父状态。实际收到的原生回调与冻结字节冲突时继续拒绝导出。独立审查通过，冻结代码的 31 项 Rust 测试通过，覆盖缺失过渡、随后恢复和真实冲突拒绝。 [独立测试](integration/artifacts/local/parser-round103/independent-unit.log)
 
 修复后的独立联验将同一 Topic 的日志全部裁剪至 `40`。空盘备主在写者代次 `2` 发布槽 `93–94`，保留旧缺口 `1–1` 并登记 `8–90`。备主退出后，验证器由 finalized 槽 `115` 推进至 `127`，期间 PostgreSQL 提交投影保持过期且不变。第三个空盘实例在同一 Topic 上发布槽 `129–130`，序号 `21–22`、写者代次 `4`。三段 Bank、WAL 和 Kafka 发布证据均通过离线复验。验证器记录 35 次不完整账户写入跳过，整份本地日志未报告原生回调与冻结字节冲突。首轮联验的窗口观测调用未通过工具的 RPC 方法检查，改用现有只读入口后完成全程。 [全程报告](integration/artifacts/local/parser-round103/native-fixed-independent-retry/report.json) · [无活跃写者窗口](integration/artifacts/local/parser-round103/native-fixed-independent-retry/unowned-validator-window.json) · [验证器日志](integration/artifacts/local/parser-round103/native-fixed-independent-retry/validator-internal-tail.log)
+
+### 解析阶段集中验收第一百零四轮（2026-12-09）
+
+从 `13e3d030` 重建正常 Go Parser 和 Router，在实际 PostgreSQL 16、Kafka 3.9.1 和同一受控 EVM 链的两个 RPC 端点上验证同时停机、两端空盘和 Kafka 日志完全过保留。旧写者退出时撤权序号为 `2`。原物理 Topic 保持一致，裁剪后的起始偏移、稳定末端和高水位均为 `8`。先启动空盘 Router，在 Parser 缺席时健康检查与私有 mTLS 副本证据入口均返回 `503`，Kafka 与 PostgreSQL 水位未推进。
+
+从启动空盘 Parser 计时，`780` 毫秒时发布 finalized 块 `280`，序号 `3`、写者代次 `2`、在线代次 `2`、应用游标 `11`。`1831` 毫秒时 Router 的 mTLS 原始回执核对出同一快照、物理 Topic UUID、游标、单池图和历史缺口 `1–99`、`101–279`。无需同伴副本或归档，两端随后在同一在线代次跟到块 `281`、序号 `4`、游标 `15`。该结果覆盖本地受控的解析状态和图交接。 [联合恢复报告](integration/artifacts/local/parser-round104/joint-cold/report.json) · [同一源码版本的二进制摘要](integration/artifacts/local/parser-round104/binaries/binaries.sha256)
+
+Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130` 的池存储槽均返回该块状态不可用，finalized 对照返回证明窗口限制。旧窗口仍需能核对这两个历史根的获批归档。主网覆盖保持 `13/16`，Solana 同节点 Bank 和生产现场验收按封版表继续推进。 [演示入口](https://www.alchemy.com/docs/chains/base/base-api-endpoints/eth-get-proof) · [预检观察](integration/artifacts/local/parser-round104/base-proof/documented-demo-observations.json)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 
