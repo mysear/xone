@@ -966,8 +966,7 @@ impl Observer {
         });
         let mut rows = BTreeMap::new();
         let mut bytes = 0usize;
-        let complete_transition = parent.is_some()
-            && (native_transaction_count.is_none() || native_transactions.is_some());
+        let mut missing_writes = false;
         if parent.is_some() && native_transaction_count.is_some() && native_transactions.is_none() {
             eprintln!(
                 "xone native bank scope export skipped: incomplete transactions at slot {} bank {}",
@@ -984,13 +983,18 @@ impl Observer {
                 .iter()
                 .rfind(|((key, _), _)| key == pubkey)
                 .map(|(_, r)| r);
-            let observed = latest.or_else(|| parent.as_ref().and_then(|p| p.rows.get(pubkey)));
-            let row = if let Some(row) = observed {
+            let previous = parent.as_ref().and_then(|p| p.rows.get(pubkey));
+            let row = if let Some(row) = latest {
                 if !same_state(row, &frozen) {
                     return self.poison("NATIVE_SOURCE_FINAL_BYTES_MISMATCH");
                 }
                 row.clone()
+            } else if let Some(row) = previous.filter(|row| same_state(row, &frozen)) {
+                row.clone()
             } else {
+                // A changed parent row without a callback proves the transition
+                // incomplete. The immutable read can still seed the next Bank.
+                missing_writes |= previous.is_some();
                 // Explicit frozen-bank baseline state, version 0; this is never presented
                 // as a historical native write. The consumer gets it only as parent state.
                 ManifestAccount {
@@ -1018,6 +1022,15 @@ impl Observer {
             }
             rows.insert(pubkey.clone(), row);
         }
+        if missing_writes {
+            eprintln!(
+                "xone native bank scope export skipped: incomplete account writes at slot {} bank {}",
+                id.slot, id.bank_id
+            );
+        }
+        let complete_transition = parent.is_some()
+            && !missing_writes
+            && (native_transaction_count.is_none() || native_transactions.is_some());
         let cache_bytes = bytes.saturating_add(updates.bytes);
         if cache_bytes > self.config.max_bytes {
             return self.poison("NATIVE_SOURCE_BYTE_BUDGET");

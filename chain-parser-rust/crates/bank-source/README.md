@@ -41,6 +41,10 @@ that parent snapshot is an anchor-state token rather than a claim about a
 historical native write. An actual notifier callback may itself have version
 zero: Agave starts the counter there, and the exact observed value is retained. Every subsequent change
 must have an observed native version and independently matching Bank bytes.
+When the frozen account differs from its cached parent and no native callback
+was observed, the observer skips that transition for live export and replay.
+The trusted frozen read seeds the next Bank as a baseline. A native callback
+that conflicts with the frozen read invalidates the observer's authority.
 Account tombstones/missing dependencies refuse the scope. The observer must be
 paired with the Geyser endpoint from the same patched validator process.
 

@@ -32,7 +32,7 @@
 | Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。通过已部署只读入口采集候选身份、WAL 和连续发布或交接原件，单独保留对应 Kafka 已提交 Unit。 | 重建每个 Bank 并核对连续发布、状态、同一物理 Topic 和范围交接。 |
 | Base Slipstream 旧固定窗口 | 归档节点先验证能否提供 `48157126` 的 MessagePasser 证明和 `48157130` 的池状态证明，再按正常 owner 的请求交付固定窗口 `48157125–48157130` 的 EIP-1186 原件。`48157126–48157130` 各块都要复验状态证明。 | 正常 Go owner 逐块以执行状态根核对原始证明，完成固定窗口采集、重启和离线重放。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
-| 空盘且 Kafka 提交已过保留 | Go 与 Rust 将已提交引用、应用游标和历史缺口随提交序号原子写入 PostgreSQL，恢复时核对原物理 Topic 及其裁剪边界。 | 两实现已在实际 PostgreSQL 和 Kafka 上通过受控空盘恢复。封版时纳入同一发布候选复验。 |
+| 空盘且 Kafka 提交已过保留 | Go 与 Rust 将已提交引用、应用游标和历史缺口随提交序号原子写入 PostgreSQL，恢复时核对原物理 Topic 及其裁剪边界。 | 两实现已在实际 PostgreSQL 和 Kafka 上通过受控空盘恢复。Rust 原生 Agave 与 Yellowstone 路径也通过恢复和 Bank 离线复验。封版时纳入同一发布候选复验。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
 
 计算需用到但目前仍缺的源状态，归入解析待办。依赖解析交付的公式、路由和执行工作保留在第 2、3 阶段的排期。下方历次工作包和计算优先记录作为既有实现及验证的索引，当前调度以本节为准。
@@ -1011,6 +1011,16 @@ Go 和 Rust 正常 owner 在 PostgreSQL 提交投影中同时保存完整引用�
 同一冻结改动的 Rust 正常 writer 在实际 PostgreSQL 和 Kafka 上，从全部过期至物理边界 `12` 的同一 Topic 恢复。空盘实例在受控 finalized RPC 上从旧撤权槽 `106`、序号 `3`、写者代次 `1` 交接，发布槽 `109`、序号 `4`、写者代次 `2`，保留历史缺口 `104–105` 并新增 `107–108`。独立读取的 PostgreSQL 最终撤权序号为 `5`、游标为 `19`，Kafka 末端为 `20`。已导入的 Solana 历史缺口归档与过期提交位置的兼容性有两个定向单测覆盖。 [Rust 空盘实测](integration/artifacts/local/parser-round102/acceptance-final/rust-authority/report.json) · [归档边界用例](integration/artifacts/local/parser-round102/acceptance-final/rust-archive.log)
 
 独立审查发现的两项问题修复后复核通过。Rust 在核对已提交位置后再验证导入归档，Go 要求恢复投影明确保存历史缺口。最终 Go 控制、日志、取证和服务定向回归通过。修复前 Go 服务全包运行在 10 分钟总时限退出，当时的用例随后在定向批次通过。Python 两批共 422 项通过、15 项按条件跳过。主网组合仍为 13/16，Solana、Base 固定窗口和现场原件继续按封版表推进。 [Go 服务回归](integration/artifacts/local/parser-round102/acceptance-final/go-service.log) · [Parser 回归](integration/artifacts/local/parser-round102/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round102/stage1-launch-regressions.log)
+
+### 解析阶段集中验收第一百零三轮（2026-12-09）
+
+从 `755ea3f7` 重建正常 Rust Parser、审计器和包含当前 Bank 导出代码的 Agave 4.4.1 验证器，复用已固定的 Yellowstone 插件。实际 mTLS PostgreSQL 16 和 Kafka 3.9.1 上，旧 writer 最终撤权位于槽 `19`、序号 `27`、写者代次 `3`、应用游标 `107`。原 Topic UUID 保持一致，Kafka 保留日志全部裁剪至最早偏移及末端 `108`。空盘备主在写者代次 `4` 发布原生 Bank `63` 和 `64`，序号为 `28` 和 `29`。PostgreSQL 最终投影保留缺口 `1–1` 并登记 `20–62`。离线复验核对了两次运行的冻结 Bank、WAL、finalized 见证和原始 Kafka 发布证据。 [原生空盘恢复报告](integration/artifacts/local/parser-round103/native-03/report.json) · [恢复后 PostgreSQL 投影](integration/artifacts/local/parser-round103/native-03/recovered-physical-floor.json) · [二进制固定摘要](integration/artifacts/local/parser-round103/native-binaries/agave-and-plugin.sha256)
+
+该结果来自受控本地网。旧缓存验证器曾恢复写入，随后因 `NATIVE_SOURCE_FINAL_BYTES_MISMATCH` 无法封存。重建版本完成了两段采集和重放，同一运行的验证器日志也记录了持续的同类拒绝。主网覆盖仍为 13/16，继续等待 Solana 同节点 Bank 和独立见证、Base 固定窗口证明，以及获批现场原件。 [旧缓存对照](integration/artifacts/local/parser-round103/native-old-diagnostic/independent-pg-witness.json) · [重建版验证器日志](integration/artifacts/local/parser-round103/native-03/validator-internal-tail.log)
+
+Bank 导出器将缺少原生回调的状态变化标为不完整过渡，保存同一冻结 Bank 的精确账户状态。该 Bank 不生成过渡证明，也不会在重放时补造写入。下一次完整过渡可引用该父状态。实际收到的原生回调与冻结字节冲突时继续拒绝导出。独立审查通过，冻结代码的 31 项 Rust 测试通过，覆盖缺失过渡、随后恢复和真实冲突拒绝。 [独立测试](integration/artifacts/local/parser-round103/independent-unit.log)
+
+修复后的独立联验将同一 Topic 的日志全部裁剪至 `40`。空盘备主在写者代次 `2` 发布槽 `93–94`，保留旧缺口 `1–1` 并登记 `8–90`。备主退出后，验证器由 finalized 槽 `115` 推进至 `127`，期间 PostgreSQL 提交投影保持过期且不变。第三个空盘实例在同一 Topic 上发布槽 `129–130`，序号 `21–22`、写者代次 `4`。三段 Bank、WAL 和 Kafka 发布证据均通过离线复验。验证器记录 35 次不完整账户写入跳过，整份本地日志未报告原生回调与冻结字节冲突。首轮联验的窗口观测调用未通过工具的 RPC 方法检查，改用现有只读入口后完成全程。 [全程报告](integration/artifacts/local/parser-round103/native-fixed-independent-retry/report.json) · [无活跃写者窗口](integration/artifacts/local/parser-round103/native-fixed-independent-retry/unowned-validator-window.json) · [验证器日志](integration/artifacts/local/parser-round103/native-fixed-independent-retry/validator-internal-tail.log)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

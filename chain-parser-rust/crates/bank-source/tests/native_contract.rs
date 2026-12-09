@@ -825,6 +825,77 @@ fn frozen_baseline_without_observed_parent_is_never_reattested_as_a_transition()
     assert_eq!(baseline.parent_accounts[0].write_version, 0);
     assert_eq!(baseline.expected_account_updates, 0);
 }
+
+#[test]
+fn missing_native_write_refuses_the_bank_transition_and_seeds_the_next_parent() {
+    let dir = Temp::new();
+    let mut source = observer(&dir.0);
+    for slot in 10..=11 {
+        source.observe(write(slot)).unwrap();
+        frozen(&mut source, slot);
+    }
+    std::fs::remove_file(dir.0.join("first.request")).unwrap();
+    request(&dir.0, "replacement");
+    let published = source
+        .frozen(identity(12, Some(11)), |id| {
+            Ok(FrozenAccount {
+                lamports: 2,
+                ..read_frozen_account(id)?
+            })
+        })
+        .unwrap();
+    assert!(published.iter().all(|manifest| manifest.bank.slot < 12));
+
+    let mut observed = write(13);
+    observed.lamports = 3;
+    source.observe(observed.clone()).unwrap();
+    let published = source
+        .frozen(identity(13, Some(12)), |id| {
+            Ok(FrozenAccount {
+                lamports: 3,
+                ..read_frozen_account(id)?
+            })
+        })
+        .unwrap();
+    let resumed = published
+        .iter()
+        .find(|manifest| manifest.bank.slot == 13)
+        .unwrap();
+    assert_eq!(resumed.parent.slot, 12);
+    assert_eq!(resumed.parent_accounts[0].lamports, 2);
+    assert_eq!(resumed.parent_accounts[0].write_version, 0);
+    assert_eq!(resumed.expected_account_updates, 1);
+    assert_eq!(
+        serde_json::to_value(&resumed.native_writes).unwrap(),
+        json!([observed])
+    );
+    assert!(!dir.0.join("replacement-12-12.json").exists());
+}
+
+#[test]
+fn conflicting_native_write_and_frozen_read_poison_the_observer() {
+    let dir = Temp::new();
+    let mut source = observer(&dir.0);
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+
+    source.observe(write(11)).unwrap();
+    let error = source
+        .frozen(identity(11, Some(10)), |id| {
+            Ok(FrozenAccount {
+                lamports: 2,
+                ..read_frozen_account(id)?
+            })
+        })
+        .err()
+        .expect("a native callback contradicting frozen bytes must fail permanently");
+    assert_eq!(error.to_string(), "NATIVE_SOURCE_FINAL_BYTES_MISMATCH");
+    assert!(source.observe(write(12)).is_err());
+    assert!(try_frozen(&mut source, 12).is_err());
+    assert!(!dir.0.join("first-11-11.json").exists());
+    assert!(!dir.0.join("first-12-12.json").exists());
+}
+
 #[test]
 fn native_write_after_freeze_poisoning_never_creates_another_certificate() {
     let dir = Temp::new();
