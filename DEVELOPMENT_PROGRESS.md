@@ -899,6 +899,14 @@ macOS 上集中回归 379 项通过、15 项按环境条件跳过。隔离 Linux
 
 Go 三个受影响包通过，Python 381 项通过、15 项跳过。Rust 两线程集中复验 165 项通过、12 项忽略，另将真实 PG/Kafka 切换用例独立运行。默认并发的首跑出现恢复用例超时，两线程复验使用同一批次二进制通过。 [Go 回归](integration/artifacts/local/parser-round90/go-parser-regressions-final.log) · [Python 回归](integration/artifacts/local/parser-round90/parser-regressions-final.log) · [Python Solana 回归](integration/artifacts/local/parser-round90/solana-regressions.log) · [Rust 单元](integration/artifacts/local/parser-round90/rust-lib-serial.log) · [Rust Yellowstone](integration/artifacts/local/parser-round90/rust-yellowstone-serial.log)
 
+### 解析阶段集中验收第九十一轮（2026-12-09）
+
+严格 Solana 切源复验新增跨源账户边界。候选 Rust 审计器从封存原生清单和 WAL 分别重建父 Bank、当前 Bank 的账户范围及内容承诺。封版把当前 Bank 承诺与 Kafka 原始 Unit 绑定，并要求主源末块等于备用源首块的独立父账户状态。旧原始报告仍可按原字节比对，新审计器从原 WAL 补算承诺。已用 R89 真实保留的 `5–6` Bank 复验兼容路径。 [Rust 审计](chain-parser-rust/crates/solana-ingest/src/segment_audit.rs) · [严格切源复验](integration/tools/acceptance/parser_stage1_solana_sources.py) · [旧归档复验](integration/artifacts/local/parser-round91/legacy-archive-boundary.json)
+
+正常 Rust Parser 在隔离 PostgreSQL/Kafka 和两条受控 Yellowstone 流中发布 v5 Bank。主源 `100–101`、备用源 `102–103` 的正式发布、封存 WAL、独立回环 finalized RPC 原始响应和同一物理 Topic 四条 `read_committed` Unit 均完成复验。原始物理区间为 `[0,3)`、`[4,7)`、`[12,15)`、`[16,19)`，三份实时尾端回执与相应 Unit 一致。切源边界 `101→102` 的账户承诺一致。以该组原件构造父账户摘要不符的反例，严格核验拒绝；原样提交到主网链条件也被拒绝。两组 Bank 使用本地零交易夹具，现场主网覆盖仍为 13/16。 [双来源验收报告](integration/artifacts/local/parser-round91/live-native-dual-source-final/report.json) · [账户边界反例](integration/artifacts/local/parser-round91/live-native-dual-source-final/scope-and-parent-negative.json)
+
+集中回归为 Rust 165 项通过、12 项忽略，Python 384 项通过、15 项跳过。首次本地联验在夹具读取归档版本字段时退出，将版本断言改为对准重建 Bank 的记录后，完整链路通过。 [Rust Yellowstone](integration/artifacts/local/parser-round91/rust-yellowstone-regressions.log) · [Rust 单元](integration/artifacts/local/parser-round91/rust-lib-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round91/parser-regressions.log) · [Solana 回归](integration/artifacts/local/parser-round91/solana-regressions-final.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

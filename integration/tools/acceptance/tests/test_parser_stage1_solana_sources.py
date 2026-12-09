@@ -50,13 +50,18 @@ class ParserSolanaSourceTests(unittest.TestCase):
         self.first = snapshot(102, 100, 23, 6, 9)
         self.continued = snapshot(104, 102, 24, 6, 10)
         self.tips = {}
+        previous_state = dict(scope_sha256='6' * 64, state_sha256='0' * 64)
         for index, (role, ref, parent) in enumerate(zip(TIP_ROLES, (self.primary, self.first, self.continued),
                                                         (99, 100, 102), strict=True)):
             name = 'primary' if index == 0 else 'backup'
             body = source(name, ref['block']['number_or_slot'], parent, index + 10)
+            state = dict(scope_sha256='6' * 64, state_sha256=str(index + 1) * 64)
+            body['bank_account_state'] = state
             pool = [{'pool_id': 'pool-1', 'protocol': 'raydium-cpmm'}]
             lineage = archived_source_lineage({key: self.sources[name][key] for key in ('source_id', 'endpoint_sha256')},
                                               body, pool)
+            lineage['bank_account_boundary'] = dict(parent_state=previous_state, bank_state=state)
+            previous_state = state
             report = dict(version=1, scope='SOLANA_COMMITTED_STREAM_SOURCE', reference=ref,
                           unit_sha256=UNIT, unit_kind='ONLINE_BASELINE_COMMIT', source=body,
                           pool_state_sha256=lineage['pool_state_sha256'])
@@ -77,6 +82,26 @@ class ParserSolanaSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'BANK_CONTINUITY'):
             verify_transition(tips)
 
+    def test_matching_bank_hashes_do_not_substitute_for_matching_parent_accounts(self):
+        for key in ('scope_sha256', 'state_sha256'):
+            tips = deepcopy(self.tips)
+            boundary = tips['backup_first']['bank_account_boundary']
+            boundary['parent_state'] = dict(boundary['parent_state'], **{key: 'f' * 64})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'SOURCE_ACCOUNT_BOUNDARY'):
+                verify_transition(tips)
+        tips = deepcopy(self.tips)
+        del tips['backup_first']['bank_account_boundary']
+        with self.assertRaisesRegex(ValueError, 'SOURCE_ACCOUNT_BOUNDARY'):
+            verify_transition(tips)
+
+    def test_local_boundary_replay_does_not_qualify_as_the_mainnet_transition(self):
+        tips = deepcopy(self.tips)
+        for tip in tips.values():
+            tip['reference']['block']['chain_key'] = 'solana:localnet'
+        verify_transition(tips, expected_chain='solana:localnet')
+        with self.assertRaisesRegex(ValueError, 'SOURCE_TRANSITION'):
+            verify_transition(tips)
+
     def test_tips_bind_physical_topic_and_only_exact_native_source_and_pools(self):
         receipt, report, lineage = self.primary_input
         self.assertEqual(anchored_tip(receipt, report, UNIT, self.primary, lineage)['next_offset'], 12)
@@ -86,6 +111,10 @@ class ParserSolanaSourceTests(unittest.TestCase):
                         dict(report, source=dict(report['source'], session_id='unbound'))):
             with self.subTest(altered=altered), self.assertRaisesRegex(ValueError, 'UNIT_ARCHIVE_MISMATCH'):
                 anchored_tip(receipt, altered, UNIT, self.primary, lineage)
+        altered = deepcopy(lineage)
+        altered['bank_account_boundary']['bank_state']['state_sha256'] = 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'SOURCE_ACCOUNT_BOUNDARY'):
+            anchored_tip(receipt, report, UNIT, self.primary, altered)
 
     def test_archive_for_one_source_must_match_approved_endpoint_and_strict_pair(self):
         _, _, lineage = self.primary_input

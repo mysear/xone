@@ -546,6 +546,8 @@ def solana_window(report, capture, target, witness_mode, expected_scope, expecte
             lineage = archived_source_lineage(pin['selected_source'], observation.get('owner_source'), selected['pools'])
             if lineage is not None:
                 proofs[-1]['source_lineage'] = lineage
+                if 'bank_account_boundary' in proof:
+                    lineage['bank_account_boundary'] = proof['bank_account_boundary']
     retained_responses_bound = all(bank['retained_rpc_responses_bound'] for bank in proofs)
     if expected_handoff is not None:
         require(pool_sets[0] != pool_sets[1] and pool_sets[0] and pool_sets[1], 'PARSER_WINDOW_SOLANA_HANDOFF_SCOPE')

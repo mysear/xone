@@ -2626,6 +2626,24 @@ def parser_capture_witness_digests(result):
     return digests
 
 
+def verify_archive_account_boundary(offline, report, source):
+    key = 'bank_account_boundary'
+    comparable = offline
+    if key in offline and key not in report:
+        # Captures predating the boundary field keep their original report bytes.
+        comparable = {name: value for name, value in offline.items() if name != key}
+    require(comparable == report, 'native-capture-owner-offline-report-conflict')
+    if key not in offline:
+        return None
+    boundary = offline[key]
+    require(isinstance(boundary, dict) and set(boundary) == {'parent_state', 'bank_state'}
+            and all(isinstance(state, dict) and set(state) == {'scope_sha256', 'state_sha256'}
+                    and all(is_hex(value) for value in state.values()) for state in boundary.values())
+            and ('bank_account_state' not in source or source['bank_account_state'] == boundary['bank_state']),
+            'native-capture-bank-account-boundary')
+    return boundary
+
+
 def verify_parser_capture(directory, auditor, witness_endpoint, config, capture, *, offline_witness=False,
                           expected_scope=None, expected_handoff=None):
     require(auditor is not None and auditor.is_file() and os.access(auditor, os.X_OK),
@@ -2738,7 +2756,8 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     def verify(pin, report_file, observation, retained_bank, offline, pool_scope):
         coordinates = captured_bank_pin(pin)
         report = read_captured_bank(directory, pin, report_file)
-        require(offline == report, 'native-capture-owner-offline-report-conflict')
+        reference, source = observation['snapshot_ref'], observation['owner_source']
+        boundary = verify_archive_account_boundary(offline, report, source)
         evidence, selected, block = owner_bank_at_pin(report, *coordinates)
         terminal = report['banks'][-1]
         require((terminal['bank']['slot'], terminal['blockhash']) == (pin['terminal_slot'], pin['terminal_blockhash']),
@@ -2748,7 +2767,6 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         require(isinstance(terminal_witness, dict)
                 and terminal_witness['source_sha256'] == capture['publication_witness_sha256'],
                 'native-capture-terminal-finality-witness')
-        reference, source = observation['snapshot_ref'], observation['owner_source']
         source_pin = parser_capture_source_pin(sources, source.get('source_id'))
         if has_source_pins:
             require(pin['selected_source'] == source_pin, 'native-capture-owner-source-pin')
@@ -2799,6 +2817,8 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
         result['verification']['retained_rpc_responses_bound'] = retained_rpc_responses_bound
         result['verification']['selected_source'] = source_pin
         result['verification']['pool_ids'] = pool_ids
+        if boundary is not None:
+            result['verification']['bank_account_boundary'] = boundary
         if pool_scope is not None:
             result['verification']['exact_scope_set'] = True
         return result, evidence, selected
@@ -3043,7 +3063,7 @@ def capture_native_archive(parser, auditor, source_file, witness_endpoint, binar
         coordinates = captured_bank_pin(pin)
         if auditor is not None:
             offline = audit_native_archive(auditor, config, captured.segment, *coordinates)
-            require(offline == captured.report, 'native-capture-owner-offline-report-conflict')
+            verify_archive_account_boundary(offline, captured.report, {})
         verified = verify_native_report(captured.report, *coordinates, witness_endpoint,
                                         transaction_metadata=transaction_metadata)
         finish_captured_bank(verified, binary, router_config, request_file, capture, directory)

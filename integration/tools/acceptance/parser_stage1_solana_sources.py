@@ -98,17 +98,26 @@ def anchored_tip(receipt, report, unit_sha256, reference, lineage):
             and snapshot_key(report['reference']) == snapshot_key(reference)
             and snapshot_key(report['source']) == snapshot_key(lineage['source'])
             and report['pool_state_sha256'] == lineage['pool_state_sha256'], 'STAGE1_SOLANA_SOURCE_UNIT_ARCHIVE_MISMATCH')
-    return dict(reference=reference, source=report['source'], topic_id=receipt['topic_id'],
+    result = dict(reference=reference, source=report['source'], topic_id=receipt['topic_id'],
                 topic_sha256=receipt['topic_sha256'], holder_sha256=receipt['holder_sha256'],
                 begin_offset=receipt['begin_offset'], next_offset=receipt['next_offset'],
                 observation_unix_ms=times, unit_sha256=unit_sha256, pool_state_sha256=report['pool_state_sha256'])
+    if 'bank_account_boundary' in lineage:
+        boundary = lineage['bank_account_boundary']
+        require(fields(boundary, {'parent_state', 'bank_state'})
+                and all(fields(state, set(ACCOUNT_FIELDS)) and all(digest(value) for value in state.values())
+                        for state in boundary.values())
+                and boundary['bank_state'] == report['source']['bank_account_state'],
+                'STAGE1_SOLANA_SOURCE_ACCOUNT_BOUNDARY')
+        result['bank_account_boundary'] = boundary
+    return result
 
 
-def verify_transition(tips):
+def verify_transition(tips, *, expected_chain=CHAIN):
     primary, first, continued = (tips[key] for key in TIP_ROLES)
     old, new, last = (row['reference'] for row in (primary, first, continued))
     values = (primary, first, continued)
-    require(all(row['reference']['block']['chain_key'] == CHAIN for row in values)
+    require(all(row['reference']['block']['chain_key'] == expected_chain for row in values)
             and all(old[key] == new[key] == last[key] for key in REFERENCE_FENCE)
             and all(primary[key] == first[key] == continued[key] for key in ('holder_sha256', 'topic_sha256', 'topic_id'))
             and old['writer_epoch'] <= new['writer_epoch'] == last['writer_epoch']
@@ -127,6 +136,11 @@ def verify_transition(tips):
                 and parent['timestamp_ms'] <= block['timestamp_ms']
                 and witness['parent_slot'] == parent['number_or_slot'],
                 'STAGE1_SOLANA_SOURCE_BANK_CONTINUITY')
+        previous_state = earlier.get('bank_account_boundary')
+        next_state = later.get('bank_account_boundary')
+        require(previous_state is not None and next_state is not None
+                and previous_state['bank_state'] == next_state['parent_state'],
+                'STAGE1_SOLANA_SOURCE_ACCOUNT_BOUNDARY')
 
 
 def verify_stage1_solana_sources(approval_path, pin, *, candidate, manifest_sha256, targets_sha256,

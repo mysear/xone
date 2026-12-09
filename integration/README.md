@@ -310,7 +310,7 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
 
 候选 `source-evidence-rust --verify-committed-stream-source FILE --expected-unit-sha256 SHA` 校验规范编码并复算池状态摘要，输出来源、会话、WAL 和 Bank 承诺。完整阶段入口加 `--stage1-solana-source-plan APPROVAL SHA256`，同时传入对应的两个正常 Solana 窗口。逐笔 `source-evidence --observe-parser-checkpoint-tip --unit-out FILE` 继续适用于已知且仍是当前尾端的引用。
 
-来源批准使用 `version: 1`、`scope: STAGE1_SOLANA_SOURCE_TRANSITION`、`manifest_sha256`、`targets_sha256`、`chain_key`、`sources`、`primary_capture_sha256`、`backup_capture_sha256` 和 `checkpoints`。在 `sources.primary` 和 `sources.backup` 独立固定不同的 `source_id`、`operator` 和 `endpoint_sha256`。在 `checkpoints.primary`、`backup_first`、`backup_continued` 中分别为 `observation` 和 `unit` 提供相对路径与摘要。复验将原始提交与同一候选的两个独立冻结 Bank 窗口逐一核对，并要求备用来源实际发布连续的规范状态。来源故障的触发、物理故障域和错就绪仍需现场取证。
+来源批准使用 `version: 1`、`scope: STAGE1_SOLANA_SOURCE_TRANSITION`、`manifest_sha256`、`targets_sha256`、`chain_key`、`sources`、`primary_capture_sha256`、`backup_capture_sha256` 和 `checkpoints`。在 `sources.primary` 和 `sources.backup` 独立固定不同的 `source_id`、`operator` 和 `endpoint_sha256`。在 `checkpoints.primary`、`backup_first`、`backup_continued` 中分别为 `observation` 和 `unit` 提供相对路径与摘要。复验将原始提交与同一候选的两个独立冻结 Bank 窗口逐一核对。主源末块的账户范围与内容承诺须等于备用源首块独立重建的父账户承诺，备用源继续发布时也须保持同样的父账户连续性。旧归档仍可复验，严格切源须由本次候选审计器重建这些承诺。来源故障的触发、物理故障域和错就绪仍需现场取证。
 
 **Solana 留存 Kafka 双 Bank。** 在获批只读 Kafka 配置中填写独立取得的 `kafka.expected_topic_id`。从原 `capture.json` 按顺序将两个 `published_banks[*].snapshot_ref` 保存为 JSON 数组。运行 `source-evidence --observe-solana-retained-pair --config FILE --references FILE --out NEW_DIR`，留存 `receipt.json`、`first.pb`、`second.pb`。命令在真实 `read_committed` 区间中重新核对完整事务和 Bank 引用，支持从仍在 Kafka 保留范围内的提交补采。现场当前尾端仍用 `--observe-parser-checkpoint-tip` 同时核对当前租约。
 

@@ -2,6 +2,9 @@
 //! bank fixture. No supplier, token, live validator or mainnet access is required.
 #[path = "support/live_validator.rs"]
 mod live_validator;
+#[cfg(feature = "external-authority-tests")]
+#[path = "support/native_failover.rs"]
+mod native_failover;
 #[path = "support/normal_bank.rs"]
 mod normal_bank;
 #[path = "support/raydium_fixture.rs"]
@@ -3874,8 +3877,12 @@ async fn capture_failover_source(
     manifest_harness: &Harness,
     output: &Path,
 ) -> (Value, Value) {
-    let snapshot: xone_domain::Snapshot = baseline(url)
+    let snapshot: xone_domain::Snapshot = reqwest::Client::new()
+        .get(format!("{url}/internal/chains/solana:localnet/baseline"))
+        .bearer_auth(&cfg.token)
+        .send()
         .await
+        .unwrap()
         .error_for_status()
         .unwrap()
         .json()
@@ -3888,12 +3895,15 @@ async fn capture_failover_source(
     assert_eq!(source["source_id"], manifest.source_id);
     assert_eq!(source["session_id"], manifest.session_id);
     assert_eq!(source["bank_id"], manifest.bank.bank_id);
+    assert_eq!(source["finalized_witness"]["parent_slot"], manifest.parent.slot);
+    assert_eq!(source["finalized_witness"]["previous_blockhash"], manifest.parent.blockhash);
     let raw_manifest = std::fs::read(manifest_harness.directory.0.join("manifests").join(format!(
         "{}-{}-{}.json",
         manifest.session_id, manifest.bank.slot, manifest.bank.bank_id,
     )))
     .unwrap();
     let captured_manifest: BankManifest = serde_json::from_slice(&raw_manifest).unwrap();
+    assert_eq!(captured_manifest.version, 5);
     assert_eq!(
         source["manifest_sha256"],
         xone_domain::hash(&captured_manifest).unwrap()
@@ -4018,6 +4028,9 @@ async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
     let mut primary = Harness::new().await;
     let mut backup = Harness::new().await;
     configure_normal_authority(&mut primary, "controlled-yellowstone-failover");
+    primary.cfg.token = "controlled-native-failover-evidence".into();
+    let block_time = xone_observability::now_ms() / 1_000;
+    let witness = native_failover::Witness::start(primary.catalog.genesis_hash.clone(), block_time).await;
     let mut source = backup.cfg.config.yellowstone["solana:localnet"].primary_source();
     source.source_id = "backup-geyser".into();
     let cfg = primary
@@ -4038,28 +4051,30 @@ async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
         ),
     ]);
     cfg.failover_sources.push(source);
+    cfg.max_stream_slots = 6;
+    cfg.require_native_receipt_details_witness = true;
+    cfg.finalized_witness_rpc_urls = vec![witness.endpoint().into()];
+    native_failover::export_sources(&primary, &output);
 
     let parser = Parser::new(primary.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
     let first = primary.connection().await;
+    let mut primary_captures = Vec::new();
     for slot in [100, 101] {
-        primary.save_manifest(&primary.manifest(&first, slot));
+        let manifest = native_failover::manifest(&primary, &first, "public-geyser", slot, block_time);
+        primary.save_manifest(&manifest);
         primary.send_block(&first, slot, true).await;
         wait(&parser, |s| {
             s.phase == "LIVE" && s.published_bank_slot == Some(slot)
         })
         .await;
+        primary_captures.push(capture_failover_source(
+            &primary.cfg, &url, &manifest, &primary, &output.join(format!("primary-{slot}")),
+        ).await);
     }
-    let primary_end = primary.manifest(&first, 101);
-    let (mut previous, first_proof) = capture_failover_source(
-        &primary.cfg,
-        &url,
-        &primary_end,
-        &primary,
-        &output.join("primary-101"),
-    )
-    .await;
+    let [(primary_first, _), (mut previous, first_proof)]: [(Value, Value); 2] = primary_captures.try_into().unwrap();
+    let primary_terminal = previous["reference"].clone();
 
     primary.replay_floor.store(105, Ordering::SeqCst);
     backup.replay_floor.store(102, Ordering::SeqCst);
@@ -4067,12 +4082,14 @@ async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
     let connection = backup.connection().await;
     assert_eq!(connection.request.from_slot, Some(102));
     assert!(primary.connections.try_recv().is_err());
-    let rejected = baseline(&url).await.status();
+    let client = reqwest::Client::new();
+    let root = format!("{url}/internal/chains/solana:localnet");
+    let rejected = client.get(format!("{root}/baseline")).bearer_auth(&primary.cfg.token)
+        .send().await.unwrap().status();
     assert_eq!(rejected, reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let mut proofs = vec![first_proof];
     for slot in [102, 103] {
-        let mut manifest = backup.manifest(&connection, slot);
-        manifest.source_id = "backup-geyser".into();
+        let manifest = native_failover::manifest(&backup, &connection, "backup-geyser", slot, block_time);
         backup.save_manifest(&manifest);
         backup.send_block(&connection, slot, true).await;
         wait(&parser, |s| {
@@ -4118,6 +4135,36 @@ async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
     assert!(status.replay_sufficient);
     assert_eq!(status.source_switches, 1);
     assert_eq!(status.source_id, "backup-geyser");
+
+    // Move the latest pair past 102–103 before reading both exact pairs via the new writer.
+    let advanced_slot = 104;
+    backup.save_manifest(&native_failover::manifest(&backup, &connection, "backup-geyser", advanced_slot, block_time));
+    backup.send_block(&connection, advanced_slot, true).await;
+    wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(advanced_slot)).await;
+    let pair_url = format!("{root}/native-bank-pair");
+    let latest: Value = client.get(&pair_url).bearer_auth(&primary.cfg.token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(latest["observations"][1]["snapshot_ref"]["block"]["number_or_slot"], advanced_slot);
+    for (role, first, last) in [
+        ("primary", &primary_first["reference"], &primary_terminal),
+        ("backup", &proofs[1]["reference"], &proofs[2]["reference"]),
+    ] {
+        let ending = last["journal_seq"].as_u64().unwrap();
+        let response = client.get(format!("{pair_url}?ending={ending}")).bearer_auth(&primary.cfg.token)
+            .send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        let pair: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(&pair["observations"][0]["snapshot_ref"], first);
+        assert_eq!(&pair["observations"][1]["snapshot_ref"], last);
+        std::fs::write(output.join(format!("{role}-pair.json")), response).unwrap();
+    }
+
+    // The sixth witnessed Bank rotates the segment through the normal WAL path.
+    let terminal = native_failover::LAST_SLOT;
+    backup.save_manifest(&native_failover::manifest(&backup, &connection, "backup-geyser", terminal, block_time));
+    backup.send_block(&connection, terminal, true).await;
+    let next = backup.connection().await;
+    assert_eq!(next.request.from_slot, Some(terminal + 1));
+    native_failover::export_archives(&primary, &url, &output).await;
     write_json(
         &output.join("source-failover.json"),
         &json!({
@@ -4128,6 +4175,7 @@ async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
     );
     parser.close().await;
     http.close().await;
+    witness.export(&output.join("finalized-rpc.json")).await;
 }
 
 /// The isolated PG/Kafka runner enables this explicitly. Missing infrastructure

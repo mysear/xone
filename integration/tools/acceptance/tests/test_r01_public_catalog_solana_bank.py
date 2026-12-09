@@ -346,6 +346,22 @@ class ParserCaptureBuildTests(unittest.TestCase):
 
 
 class NativeArchiveWitnessTests(unittest.TestCase):
+    def test_sealed_bank_boundary_comes_from_the_new_audit_even_for_older_captures(self):
+        old = {'checksum': '1' * 64}
+        before = dict(scope_sha256='2' * 64, state_sha256='3' * 64)
+        after = dict(scope_sha256='2' * 64, state_sha256='4' * 64)
+        boundary = dict(parent_state=before, bank_state=after)
+        audited = dict(old, bank_account_boundary=boundary)
+        published = dict(bank_account_state=after)
+        self.assertEqual(bank.verify_archive_account_boundary(audited, old, published), boundary)
+        self.assertEqual(bank.verify_archive_account_boundary(audited, audited, published), boundary)
+        self.assertIsNone(bank.verify_archive_account_boundary(old, old, published))
+        with self.assertRaisesRegex(VerificationError, 'bank-account-boundary'):
+            bank.verify_archive_account_boundary(audited, audited, dict(bank_account_state=before))
+        modified = dict(audited, bank_account_boundary=dict(boundary, parent_state=after))
+        with self.assertRaisesRegex(VerificationError, 'owner-offline-report-conflict'):
+            bank.verify_archive_account_boundary(audited, modified, published)
+
     @staticmethod
     def owner_report(chain, checksum, slot, blockhash, commit_id):
         catalog = '2' * 64

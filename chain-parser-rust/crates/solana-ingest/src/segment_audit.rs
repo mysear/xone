@@ -260,6 +260,10 @@ struct SegmentAudit {
 
 fn bank_report(mut summary: Value, genesis_hash: &str, selected: SelectedBank) -> Result<Value> {
     summary["catalog_identity"] = selected.catalog_identity.into();
+    summary["bank_account_boundary"] = json!({
+        "parent_state": selected.parent_state,
+        "bank_state": selected.state,
+    });
     summary["bank_evidence"] = json!({
         "archive_checksum": summary["checksum"],
         "catalog_identity": summary["catalog_identity"],
