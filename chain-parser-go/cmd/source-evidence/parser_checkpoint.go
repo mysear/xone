@@ -40,19 +40,22 @@ type parserCheckpointConfig struct {
 }
 
 type parserCheckpointObservation struct {
-	Version           int                `json:"version"`
-	Scope             string             `json:"scope"`
-	Reference         domain.SnapshotRef `json:"reference"`
-	HolderSHA256      string             `json:"holder_sha256"`
-	TopicSHA256       string             `json:"topic_sha256"`
-	TopicID           string             `json:"topic_id"`
-	Partition         int32              `json:"partition"`
-	BeginOffset       int64              `json:"begin_offset"`
-	NextOffset        int64              `json:"next_offset"`
-	UnitKind          string             `json:"unit_kind"`
-	UnitSHA256        string             `json:"unit_sha256"`
-	ObservationUnixMS [2]int64           `json:"observation_unix_ms"`
+	Version             int                `json:"version"`
+	Scope               string             `json:"scope"`
+	Reference           domain.SnapshotRef `json:"reference"`
+	HolderSHA256        string             `json:"holder_sha256"`
+	TopicSHA256         string             `json:"topic_sha256"`
+	TopicID             string             `json:"topic_id"`
+	Partition           int32              `json:"partition"`
+	BeginOffset         int64              `json:"begin_offset"`
+	NextOffset          int64              `json:"next_offset"`
+	UnitKind            string             `json:"unit_kind"`
+	UnitSHA256          string             `json:"unit_sha256"`
+	CommitPayloadSHA256 string             `json:"commit_payload_sha256,omitempty"`
+	ObservationUnixMS   [2]int64           `json:"observation_unix_ms"`
 }
+
+const parserCheckpointPayloadVersion = 3
 
 func runParserCheckpointObservation(args []string, forceTailTip bool) error {
 	flags := flag.NewFlagSet("--observe-parser-checkpoint", flag.ContinueOnError)
@@ -60,7 +63,7 @@ func runParserCheckpointObservation(args []string, forceTailTip bool) error {
 	configFile := flags.String("config", "", "read-only PostgreSQL and Kafka connection configuration")
 	referenceFile := flags.String("reference", "", "exact Parser SnapshotRef as JSON")
 	output := flags.String("out", "", "new checkpoint observation file")
-	unitOutput := flags.String("unit-out", "", "optional new file for the matched canonical JournalUnit protobuf (written before the observation)")
+	unitOutput := flags.String("unit-out", "", "new file for the original Kafka JournalUnit protobuf (written before the observation)")
 	requireTailTip := flags.Bool("require-tail-tip", false, "require the checkpoint to be the latest Unit in the observed read_committed tail")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *configFile == "" || *referenceFile == "" || *output == "" ||
 		(*unitOutput != "" && filepath.Clean(*unitOutput) == filepath.Clean(*output)) {
@@ -212,7 +215,7 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		return report, nil, err
 	}
 	var position journal.UnitPosition
-	var unitKind, unitHash string
+	var unitKind, unitHash, commitHash string
 	var unitBytes []byte
 	observeTail := reader.ObserveTailPayloads
 	if !exportUnit {
@@ -244,6 +247,7 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 				return err
 			}
 			unitBytes = payload
+			commitHash = payloadSHA
 		}
 		return nil
 	})
@@ -256,6 +260,12 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 			return report, nil, err
 		}
 		version = 2
+		if exportUnit {
+			version = parserCheckpointPayloadVersion
+		}
+	}
+	if version != parserCheckpointPayloadVersion {
+		commitHash = ""
 	}
 	if unitHash == "" {
 		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_NOT_RETAINED")
@@ -280,7 +290,7 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		Version: version, Scope: "PARSER_COMMITTED_CHECKPOINT", Reference: ref,
 		HolderSHA256: hex.EncodeToString(holderHash[:]), TopicSHA256: hex.EncodeToString(topicHash[:]), TopicID: topicID,
 		Partition: position.Cursor.Partition, BeginOffset: position.BeginOffset, NextOffset: position.Cursor.Offset,
-		UnitKind: unitKind, UnitSHA256: unitHash, ObservationUnixMS: [2]int64{started, finished},
+		UnitKind: unitKind, UnitSHA256: unitHash, CommitPayloadSHA256: commitHash, ObservationUnixMS: [2]int64{started, finished},
 	}, unitBytes, nil
 }
 

@@ -38,7 +38,11 @@ class Stage1SnapshotTests(unittest.TestCase):
         return verify_checkpoint(anchor or self.anchor, report or self.report, CHAIN, OWNER, PINS, self.pools)
 
     def test_actual_loaded_snapshot_must_match_native_unit_cursor_and_exact_pool_scope(self):
-        self.verify()
+        self.assertFalse(self.verify())
+        original = dict(self.anchor, version=3, commit_payload_sha256=self.anchor['unit_sha256'])
+        self.assertTrue(self.verify(anchor=original))
+        with self.assertRaisesRegex(ValueError, 'CHECKPOINT_OBSERVATION'):
+            self.verify(anchor=dict(original, commit_payload_sha256='f' * 64))
         for changes, reason in (
             (dict(journal_unit_sha256='f' * 64), 'CHECKPOINT_OBSERVATION'),
             (dict(cursor=dict(self.report['cursor'], topic='wrong-topic')), 'REFERENCE_OR_CURSOR'),

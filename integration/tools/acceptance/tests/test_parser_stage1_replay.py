@@ -85,7 +85,9 @@ class Stage1CandidateReplayTests(unittest.TestCase):
             owner_kafka_topic_sha256=JOURNAL, owner_transport_approval_sha256=APPROVAL,
             retained_kafka_pair=dict(verdict='PASS', scope='STAGE1_SOLANA_KAFKA_PAIR', approval_sha256=APPROVAL,
                                      observation_sha256=REPORT, topic_id='1' * 32, topic_sha256=JOURNAL,
-                                     units=[dict(reference=ref, unit_sha256=JOURNAL) for ref in (first, last)]),
+                                     raw_kafka_payloads_verified=True, units=[
+                                         dict(reference=ref, unit_sha256=JOURNAL, commit_payload_sha256=JOURNAL)
+                                         for ref in (first, last)]),
             rpc_witness_mode='retained', retained_rpc_responses_bound=True, snapshot_refs=[first, last],
             recorded_capture_owner_binding='PINNED_CAPTURE_METADATA_MATCHES',
             recorded_capture_owner_build=dict(
@@ -183,6 +185,23 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         self.assertFalse(result['checks']['solana_scope_handoff'])
         self.assertEqual(result['qualifying_runs']['solana_handoffs']['rejected_runs'],
                          [dict(run='handoff', reason='SOLANA_RETAINED_KAFKA_PAIR_UNBOUND')])
+
+    def test_legacy_pair_and_handoff_without_exact_commit_payload_cannot_seal(self):
+        reason = 'SOLANA_RETAINED_KAFKA_PAYLOADS_UNVERIFIED'
+        run = self.gate['solana_handoff_runs'][0]['matching_pair_runs'][0]
+        pair = next(window['retained_kafka_pair'] for window in self.windows if window['run'] == run)
+        pair['raw_kafka_payloads_verified'] = False
+        result = self.report()
+        self.assertFalse(result['checks']['solana_bank_pairs'])
+        self.assertEqual([entry for row in result['qualifying_runs']['solana'] for entry in row['rejected_runs']],
+                         [dict(run=run, reason=reason)])
+
+        pair['raw_kafka_payloads_verified'] = True
+        self.supplemental[0]['retained_kafka_pair']['units'][-1]['commit_payload_sha256'] = '9' * 64
+        result = self.report()
+        self.assertFalse(result['checks']['solana_scope_handoff'])
+        self.assertEqual(result['qualifying_runs']['solana_handoffs']['rejected_runs'],
+                         [dict(run='handoff', reason=reason)])
 
     def test_local_owner_cursor_and_unpinned_topic_cannot_promote_a_verified_archive(self):
         run = self.gate['solana_handoff_runs'][0]['matching_pair_runs'][0]

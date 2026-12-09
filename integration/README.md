@@ -284,7 +284,7 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 #### 解析阶段统一验收
 
-`--stage1-field-source-plan APPROVAL SHA256` 按同一候选构建复验首批八链的独立来源。批准文件使用 `version: 1`、`scope: STAGE1_FIELD_SOURCE_EVIDENCE_APPROVAL`、`manifest_sha256`、`targets_sha256` 和以链键索引的 `chains`。每条链用 `transition` 固定原生切换批准，用 `topology` 固定独立核对的设施原件，两项都使用 `{path, sha256}`。EVM 需要下文带实例回执的 v2 正文切换批准，Solana 需要严格双 Bank 来源切换批准。
+`--stage1-field-source-plan APPROVAL SHA256` 按同一候选构建复验首批八链的独立来源。批准文件使用 `version: 1`、`scope: STAGE1_FIELD_SOURCE_EVIDENCE_APPROVAL`、`manifest_sha256`、`targets_sha256` 和以链键索引的 `chains`。每条链用 `transition` 固定原生切换批准，用 `topology` 固定独立核对的设施原件，两项都使用 `{path, sha256}`。EVM 使用带实例回执和 Kafka 原件的 v3 正文切换批准，Solana 使用带原始 Kafka COMMIT 摘要的双 Bank 来源切换批准。
 
 设施原件使用 `version: 1`、`scope: INDEPENDENT_CHAIN_SOURCE_TOPOLOGY`、`chain_key`、`observation_unix_ms` 及 `sources.primary` 和 `sources.backup`。两端分别填写设施记录核对后的 `operator`、`endpoint_sha256`、`control_plane_id`、`physical_zone_id`、`network_domain_id`。同一个设施或网络在不同账号中仍使用同一标识。验收核对两端和三个 Kafka 已提交尾端的实际来源，并要求观测时间落在原件窗口内。八条链都通过才关闭来源独立性待验项。其余现场缺项及所需原件继续由报告逐项列出。
 
@@ -292,7 +292,7 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 `summary.json` 的 `stage1_seal` 汇总本次实际复验，列出候选可执行文件、覆盖组合、固定窗口、常态同窗、实地接管、可重新载入的快照及缺项。现场接管结果附 Router 核对的旧主、接管、后续提交引用、Kafka Topic UUID、JournalUnit 摘要、物理游标和双方一致的历史缺口。报告分别给出可机器复验前置条件 `prerequisites_verdict` 和阶段结果 `verdict`。严格入口对未证实范围给出 `INCONCLUSIVE` 并返回非零，原窗口验收入口仍可逐案使用。 [阶段划分](../XONE_SYSTEM_DESIGN.md#241-阶段划分)
 
-**快照交付。** 将 owner 发布的规范 `manifest.json` 和 `bootstrap.pb` 字节保留在一起。在获批原生观察账号下，对同一引用运行 `source-evidence --observe-parser-checkpoint --require-tail-tip`，加 `--unit-out FILE` 保存原生已提交单元。观察失败时重取同一组证据并使用新输出名。只有同时留存且摘要一致的 Unit 和回执才可使用。离线单件回放用候选 `dex-router --verify-routing-checkpoint`，传入 `--checkpoint-manifest`、`--checkpoint-payload`、`--checkpoint-journal-unit` 三个文件及同名的 `-sha256` 参数。Router 使用正常解码、快照复原和图初始化路径，核对整个快照与 JournalUnit 一致。
+**快照交付。** 将 owner 发布的规范 `manifest.json` 和 `bootstrap.pb` 字节保留在一起。在获批原生观察账号下，对同一引用运行 `source-evidence --observe-parser-checkpoint --require-tail-tip --unit-out FILE`，保存原始单元和含 `commit_payload_sha256` 的 v3 回执。观察失败时重取同一组证据并使用新输出名。严格汇总要求 v3 回执和原件摘要一致，v2 回执仍可查看复验结果。离线单件回放用候选 `dex-router --verify-routing-checkpoint`，传入 `--checkpoint-manifest`、`--checkpoint-payload`、`--checkpoint-journal-unit` 三个文件及同名的 `-sha256` 参数。Router 使用正常解码、快照复原和图初始化路径，核对整个快照与 JournalUnit 一致。
 
 统一入口传入 `--stage1-snapshot-plan APPROVAL SHA256`。独立批准使用 `version: 1`、`scope: PARSER_STAGE1_ROUTER_CHECKPOINTS`、候选 `manifest_sha256`、`targets_sha256` 和以条目标识为键的 `snapshots`。每个条目固定 `chain_key`、`checkpoint_manifest`、`checkpoint_payload`、`journal_observation`、`journal_unit` 和完整的 `expected_pools`。四个文件项使用相对批准文件的 `path` 及独立 `sha256`，每个池列出 `pool_id`、`protocol` 和 `adapter_version`。与已核验窗口引用完全一致时，`field_case` 填 `null`。较新快照绑定现场后续提交，`field_case` 填现场用例的 `name` 和 `router_approval_sha256`。结果保留四份原件、Router 复验报告、物理游标和历史缺口，并逐组合列出合格与缺项。
 
@@ -306,7 +306,7 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
   --backup-source "$backup_source_id" --window-ms 120000 --poll-ms 50 --out "$new_tip_directory"
 ```
 
-配置沿用检查点观察器，须填独立取得的 `kafka.expected_topic_id`。`primary.json`、`backup_first.json`、`backup_continued.json` 为 v2 观察原件，各自配同名 `.pb`。在两个部署采集计划中，分别用 `primary.json` 和 `backup_continued.json` 的完整 `reference` 作为 `bank_pair_end`，重新批准各计划摘要。采集使用 `native-bank-pair?ending=N` 读取精确的同范围 Bank 对，随后等原 WAL 封存。端点只由持有当前租约的 owner 提供，可读取同范围和 canonical epoch 内最近 1024 个 journal 序号的已提交回执。切源引起 writer epoch 提升时，仍可查同一副本留存的主源回执。WAL 保留范围继续由原预算控制。
+配置沿用检查点观察器，须填独立取得的 `kafka.expected_topic_id`。`primary.json`、`backup_first.json`、`backup_continued.json` 为含 `commit_payload_sha256` 的 v3 观察原件，各自配同名 `.pb`。在两个部署采集计划中，分别用 `primary.json` 和 `backup_continued.json` 的完整 `reference` 作为 `bank_pair_end`，重新批准各计划摘要。采集使用 `native-bank-pair?ending=N` 读取精确的同范围 Bank 对，随后等原 WAL 封存。端点只由持有当前租约的 owner 提供，可读取同范围和 canonical epoch 内最近 1024 个 journal 序号的已提交回执。切源引起 writer epoch 提升时，仍可查同一副本留存的主源回执。WAL 保留范围继续由原预算控制。
 
 候选 `source-evidence-rust --verify-committed-stream-source FILE --expected-unit-sha256 SHA` 校验规范编码并复算池状态摘要，输出来源、会话、WAL 和 Bank 承诺。完整阶段入口加 `--stage1-solana-source-plan APPROVAL SHA256`，同时传入对应的两个正常 Solana 窗口。逐笔 `source-evidence --observe-parser-checkpoint-tip --unit-out FILE` 继续适用于已知且仍是当前尾端的引用。
 
@@ -314,9 +314,9 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
 
 **Solana 留存 Kafka 双 Bank。** 在获批只读 Kafka 配置中填写独立取得的 `kafka.expected_topic_id`。从原 `capture.json` 按顺序将两个 `published_banks[*].snapshot_ref` 保存为 JSON 数组。运行 `source-evidence --observe-solana-retained-pair --config FILE --references FILE --out NEW_DIR`，留存 `receipt.json`、`first.pb`、`second.pb`。命令在真实 `read_committed` 区间中重新核对完整事务和 Bank 引用，支持从仍在 Kafka 保留范围内的提交补采。现场当前尾端仍用 `--observe-parser-checkpoint-tip` 同时核对当前租约。
 
-统一入口给每个 Solana 同范围窗口或范围交接传入 `--solana-retained-pair CAPTURE APPROVAL SHA256`，并传入独立的 `--capture-sha256`。批准文件使用 `version: 1`、`scope: STAGE1_SOLANA_KAFKA_PAIR`、`capture_manifest_sha256`、`topic_id`，并以 `path` 与 `sha256` 固定 `observation`、`first_unit`、`second_unit`。严格复验将 Broker 物理游标、事务生产者、两份原始单元、冻结 Bank 来源和复算池状态逐一对齐。来源切换的实时尾端证明须对应同一组物理提交。
+统一入口给每个 Solana 同范围窗口或范围交接传入 `--solana-retained-pair CAPTURE APPROVAL SHA256`，并传入独立的 `--capture-sha256`。批准文件使用 `version: 1`、`scope: STAGE1_SOLANA_KAFKA_PAIR`、`capture_manifest_sha256`、`topic_id`，并以 `path` 与 `sha256` 固定 `observation`、`first_unit`、`second_unit`。严格复验使用逐条记录 `commit_payload_sha256` 的 v2 留存回执，将 Broker 物理游标、事务生产者、两份原始单元、冻结 Bank 来源和复算池状态逐一对齐。来源切换的实时尾端证明须对应同一组物理提交。
 
-**EVM 区块正文来源切换。** 开启 Go Parser 的原始证据留存，在获批的私有接口为三个实时尾端逐次读取 `GET /internal/chains/{chain}/committed-body-source/{unit_sha256}?sequence=N`。每次使用 `source-evidence --observe-parser-checkpoint-tip --unit-out FILE` 将 PostgreSQL 当前写者和 Kafka 原始 JournalUnit 与同一完整引用绑定。最后用 `source-evidence --observe-parser-journal --old-checkpoint PRIMARY --new-checkpoint BACKUP_CONTINUED` 留存包含三次提交的事务区间。现场留存实际故障事件和来源独立性证据，用于故障域验收。
+**EVM 区块正文来源切换。** 开启 Go Parser 的原始证据留存，在获批的私有接口为三个实时尾端逐次读取 `GET /internal/chains/{chain}/committed-body-source/{unit_sha256}?sequence=N`。每次使用 `source-evidence --observe-parser-checkpoint-tip --unit-out FILE` 将 PostgreSQL 当前写者和 Kafka 原始 JournalUnit 与同一完整引用绑定。最后用 `source-evidence --observe-parser-journal --old-checkpoint PRIMARY --new-checkpoint BACKUP_CONTINUED --units-out NEW_DIR` 留存 v3 事务区间和所有原始 Unit。现场留存实际故障事件和来源独立性证据，用于故障域验收。
 
 单件复验用 `source-evidence --verify-committed-evm-body-source RECEIPT --expected-receipt-sha256 SHA --unit FILE --expected-unit-sha256 SHA`，复算原始 RPC result 对应的区块头及交易承诺，并核对完整引用、提交类型和规范 Kafka 单元。正常解析使用逐交易原文回退时仍可发布，完整 JSON 正文的单来源证明只在相应正文可独立复验时提供。该报告的端点归因范围是已验证区块正文。池状态、回执、终局和物理故障域有各自的采集及验证路径。
 
@@ -324,7 +324,7 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
 
 使用 `version: 2` 时，在三次尾端观测前后用 `parser_runtime_receipt.py capture` 留存同一 Linux `go-parser` 进程、可执行字节和监听 socket 的前后证据。每次尾端使用 `parser_field_evm_body_capture.py --parser-url URL --parser-url-sha256 SHA --chain-key CHAIN --sequence N --unit-sha256 SHA --parser-token-file FILE`，同时提供 `--parser-tls-ca-file`、`--parser-tls-cert-file`、`--parser-tls-key-file` 和 `--output-directory`。该入口保留原始 `receipt.json` 与同一 mTLS 连接的 `wire.json`。各 `checkpoints` 项增加 `wire` 文件固定，顶层 `runtime` 提供 `before`、`after` 文件固定及 `clock_uncertainty_ms`、`max_checkpoint_distance_ms`。复验将三次 HTTPS 请求和 Kafka 尾端的时间范围与同一批准进程对齐，核对监听地址、证书指纹及原始响应摘要。`evm_body_source_transition.recorded_owner_build_verified` 记录候选进程绑定结果。上游物理故障域仍需独立现场验收。
 
-用于现场封版时，三次请求均在能读取 owner `/proc` 的 Linux 节点上运行，并提供 `--owner-pid "$owner_pid"`。采集器在发送 HTTP 前核对已连接 TCP 四元组和持有 socket 的 owner。复验将每份 `wire.json` 的连接归属与前后回执及原始响应绑定。`recorded_owner_accepted_sockets_verified` 记录三次连接是否全部通过。旧版原件仍可独立复验正文及提交，现场来源拓扑缺少连接归属时保持待验。
+用于现场封版时，使用 `version: 3` 的批准，在 v2 字段基础上增加相对批准文件的 `units_directory`。三次请求均在能读取 owner `/proc` 的 Linux 节点上运行，并提供 `--owner-pid "$owner_pid"`。采集器在发送 HTTP 前核对已连接 TCP 四元组和持有 socket 的 owner。复验将每份 `wire.json` 的连接归属与前后回执及原始响应绑定，由同一候选的 Go 取证器复核整个 Kafka 区间，包含期间发生的作用域撤销。`recorded_owner_accepted_sockets_verified` 和 `raw_journal_units_verified` 分别记录两项结果。v1、v2 批准仍可独立复验正文及提交。
 
 用留存 Solana RPC 响应通过严格检查时，为每个同范围或交接捕获提供 `--capture-sha256 DIR SHA256`，从独立渠道取得摘要。采集清单须包含前后两个 Bank 的原始 RPC 响应摘要。旧清单可从独立 finalized RPC 重新取证，使用 `--witness-endpoint` 执行实时核对。普通池名单与交接的 `before`、`after` 文件从采集目录之外提供，各自使用 `--solana-scope-sha256 FILE SHA256` 固定独立批准的原始文件摘要。严格汇总要求交接的 `after` 范围在某个严格通过的同范围双 Bank 捕获中实际完成复验。若两 Bank 在同一批准范围都发布三种协议，一个捕获即可计入 Raydium CPMM、Raydium CLMM 和 Orca 三组。
 

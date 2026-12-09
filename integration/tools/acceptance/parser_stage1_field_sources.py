@@ -13,7 +13,8 @@ from pathlib import Path
 from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_router import approved_input
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
-from parser_stage1_evm_body_sources import SCOPE as EVM_SCOPE, verify_stage1_evm_body_sources
+from parser_stage1_evm_body_sources import (RAW_JOURNAL_APPROVAL_VERSION, SCOPE as EVM_SCOPE,
+                                           verify_stage1_evm_body_sources)
 from parser_stage1_solana_sources import CHAIN as SOLANA, SCOPE as SOLANA_SCOPE, verify_stage1_solana_sources
 
 
@@ -59,8 +60,8 @@ def verify_source_chain(chain, entry, base, *, candidate, manifest_sha256, targe
     topology_path, topology_pin = approved_input(base, entry['topology'])
     topology, opening, closing = read_topology(topology_path, topology_pin, chain)
     is_solana = chain == SOLANA
-    scope, version = (SOLANA_SCOPE, 1) if is_solana else (EVM_SCOPE, 2)
-    require(isinstance(plan, dict) and plan.get('scope') == scope and uint(plan.get('version'), version, version)
+    scope, min_version, max_version = (SOLANA_SCOPE, 1, 1) if is_solana else (EVM_SCOPE, 2, RAW_JOURNAL_APPROVAL_VERSION)
+    require(isinstance(plan, dict) and plan.get('scope') == scope and uint(plan.get('version'), min_version, max_version)
             and plan.get('chain_key') == chain and plan.get('manifest_sha256') == manifest_sha256
             and plan.get('targets_sha256') == targets_sha256 and fields(plan.get('sources'), set(ROLES)),
             'STAGE1_FIELD_SOURCE_TRANSITION_BINDING')
@@ -81,6 +82,8 @@ def verify_source_chain(chain, entry, base, *, candidate, manifest_sha256, targe
                                                   windows=windows, **common)
         build_bound = transition.get('manifest_sha256') == manifest_sha256
     else:
+        if plan['version'] != RAW_JOURNAL_APPROVAL_VERSION:
+            return dict(result, verdict='INCONCLUSIVE', reason='STAGE1_FIELD_SOURCE_EVM_RAW_JOURNAL_UNPROVEN')
         if evm_auditor is None:
             return dict(result, verdict='INCONCLUSIVE', reason='STAGE1_FIELD_SOURCE_EVM_AUDITOR_MISSING')
         transition = verify_stage1_evm_body_sources(plan_path, plan_pin, auditor=evm_auditor, targets=targets, **common)
@@ -91,8 +94,13 @@ def verify_source_chain(chain, entry, base, *, candidate, manifest_sha256, targe
     require(transition['verdict'] == 'PASS' and transition['scope'] == scope and build_bound
             and transition['targets_sha256'] == targets_sha256 and transition['chain_key'] == chain,
             'STAGE1_FIELD_SOURCE_NATIVE_TRANSITION')
+    if is_solana and transition.get('raw_kafka_payloads_verified') is not True:
+        return dict(result, verdict='INCONCLUSIVE', reason='STAGE1_FIELD_SOURCE_SOLANA_RAW_JOURNAL_UNPROVEN')
     if not is_solana and transition.get('recorded_owner_accepted_sockets_verified') is not True:
         return dict(result, verdict='INCONCLUSIVE', reason='STAGE1_FIELD_SOURCE_EVM_OWNER_SOCKET_UNPROVEN')
+    if not is_solana and (transition.get('raw_journal_units_verified') is not True
+                          or not digest(transition.get('raw_journal_unit_verifier_sha256'))):
+        return dict(result, verdict='INCONCLUSIVE', reason='STAGE1_FIELD_SOURCE_EVM_RAW_JOURNAL_UNPROVEN')
     tips = transition['checkpoints']
     for role in TIPS:
         expected = topology['primary' if role == 'primary' else 'backup']['endpoint_sha256']

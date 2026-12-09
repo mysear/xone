@@ -193,7 +193,7 @@ func observeSolanaRetainedPair(config parserCheckpointConfig, directory string, 
 		return report, bodies, errors.New("EVIDENCE_SOLANA_RETAINED_PAIR_CHANGED")
 	}
 	topicHash := sha256.Sum256([]byte(config.Kafka.Topic))
-	report.Version = 1
+	report.Version = 2
 	report.Scope = "SOLANA_RETAINED_COMMITTED_PAIR"
 	report.TopicID = topicID
 	report.TopicSHA256 = hex.EncodeToString(topicHash[:])
@@ -214,7 +214,7 @@ func matchSolanaPairAnchor(unit journal.Unit, position journal.UnitPosition, pro
 	}
 	return parserJournalUnit{
 		BeginOffset: position.BeginOffset, NextOffset: position.Cursor.Offset, Reference: ref, UnitKind: unit.Kind,
-		UnitSHA256: commitSHA, ProducerID: producer.ID, ProducerEpoch: producer.Epoch,
+		UnitSHA256: commitSHA, CommitPayloadSHA256: commitSHA, ProducerID: producer.ID, ProducerEpoch: producer.Epoch,
 	}, nil
 }
 

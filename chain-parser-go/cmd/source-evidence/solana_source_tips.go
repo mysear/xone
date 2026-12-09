@@ -228,10 +228,10 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 	*last = projection
 	return &solanaSourceTip{
 		observation: parserCheckpointObservation{
-			Version: 2, Scope: "PARSER_COMMITTED_CHECKPOINT", Reference: ref,
+			Version: parserCheckpointPayloadVersion, Scope: "PARSER_COMMITTED_CHECKPOINT", Reference: ref,
 			HolderSHA256: hex.EncodeToString(holderHash[:]), TopicSHA256: hex.EncodeToString(topicHash[:]),
 			TopicID: config.Kafka.ExpectedTopicID, Partition: position.Cursor.Partition, BeginOffset: position.BeginOffset,
-			NextOffset: position.Cursor.Offset, UnitKind: tip.Kind, UnitSHA256: commitSHA,
+			NextOffset: position.Cursor.Offset, UnitKind: tip.Kind, UnitSHA256: commitSHA, CommitPayloadSHA256: commitSHA,
 			ObservationUnixMS: [2]int64{started, finished},
 		},
 		unit: raw, source: source, previous: previous, previousSource: previousSource,

@@ -9,7 +9,7 @@ from parser_field_evidence import digest, fields, matches, nonempty, require, ui
 from parser_field_operational import identifier
 from parser_field_router import checked_gaps, checked_history_gap_archive, snapshot_key
 from parser_field_sampler import pinned_json
-from parser_field_writer import CHECKPOINT_FIELDS
+from parser_field_writer import PAYLOAD_CHECKPOINT_VERSION, valid_checkpoint_shape
 
 
 SCOPE = 'PARSER_STAGE1_ROUTER_CHECKPOINTS'
@@ -58,7 +58,7 @@ def verify_checkpoint(anchor, report, chain, expected_owner, pins, expected_pool
     result_fields = RESULT_FIELDS
     if isinstance(report, dict) and 'history_gap_archive' in report:
         result_fields = result_fields | {'history_gap_archive'}
-    require(fields(anchor, CHECKPOINT_FIELDS) and uint(anchor['version'], 2, 2)
+    require(valid_checkpoint_shape(anchor, minimum_version=2)
             and anchor['scope'] == 'PARSER_COMMITTED_CHECKPOINT'
             and matches(r'[0-9a-f]{32}', anchor['topic_id']) and anchor['topic_id'] != '0' * 32
             and all(digest(anchor[key]) for key in ('holder_sha256', 'topic_sha256', 'unit_sha256'))
@@ -86,6 +86,7 @@ def verify_checkpoint(anchor, report, chain, expected_owner, pins, expected_pool
     checked_gaps(report['history_gaps'])
     checked_history_gap_archive(report, chain)
     require(pool_identity(report['pools']) == expected_pools, 'STAGE1_CHECKPOINT_APPROVED_SCOPE')
+    return anchor['version'] == PAYLOAD_CHECKPOINT_VERSION
 
 
 def same_field_checkpoint(field_case, handoffs, anchor, report):
@@ -240,7 +241,7 @@ def verify_snapshot(root, entry, directory, router, target, evidence, replay, fi
     from launch_parser_windows import read_object
 
     report, report_sha256 = read_object(report_file, MAX_REPORT_BYTES)
-    verify_checkpoint(anchor, report, chain, target['owner'], pins, expected_pools)
+    raw_payload_verified = verify_checkpoint(anchor, report, chain, target['owner'], pins, expected_pools)
     evm_state, evm_pins, state_files = [], [], []
     if state_witnesses:
         pools = read_pool_state(state_file, report, expected_pools)
@@ -250,15 +251,17 @@ def verify_snapshot(root, entry, directory, router, target, evidence, replay, fi
     witnessed = field_case is not None and same_field_checkpoint(field_case, field['router_handoffs'], anchor, report)
     protocols = covered_rows(chain, report, expected_pools, witnessed, evidence, replay, windows, profiles,
                              evm_state=evm_state, anchor=anchor)
-    if field_case is not None and not witnessed:
+    if not raw_payload_verified or (field_case is not None and not witnessed):
         protocols = []
-    reason = ('FIELD_CHECKPOINT_NOT_WITNESSED' if field_case is not None and not witnessed
+    reason = ('CHECKPOINT_COMMIT_PAYLOAD_UNPROVEN' if not raw_payload_verified
+              else 'FIELD_CHECKPOINT_NOT_WITNESSED' if field_case is not None and not witnessed
               else 'CHECKPOINT_STATE_OR_PARSER_WINDOW_UNPROVEN' if not protocols else None)
     result = dict(verdict='PASS' if protocols else 'INCONCLUSIVE', reason=reason, chain_key=chain,
                 covered_protocols=protocols, field_case=field_case['name'] if witnessed else None,
                 checkpoint_manifest_sha256=pins['checkpoint_manifest'],
                 checkpoint_payload_sha256=pins['checkpoint_payload'],
                 journal_observation_sha256=pins['journal_observation'], journal_unit_sha256=pins['journal_unit'],
+                raw_kafka_payload_verified=raw_payload_verified,
                 evm_state_witness_sha256=evm_pins,
                 kafka_topic_id=anchor['topic_id'], reference=report['reference'], cursor=report['cursor'],
                 history_gaps=report['history_gaps'], router_report_sha256=report_sha256,

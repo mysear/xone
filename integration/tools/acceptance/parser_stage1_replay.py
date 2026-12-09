@@ -148,6 +148,7 @@ def evm_run(window, chain, artifacts):
 
 def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
     from parser_stage1_solana_retained_pair import SCOPE, native_topic_id
+    from parser_stage1_solana_sources import RAW_KAFKA_PAYLOADS_UNVERIFIED
 
     if 'rust-source-evidence' not in artifacts:
         return None, 'SOLANA_REPLAY_EXECUTABLE_UNVERIFIED'
@@ -209,6 +210,9 @@ def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
             or any(not isinstance(unit, dict) or unit.get('reference') != ref or not is_hex(unit.get('unit_sha256'))
                    for unit, ref in zip(pair['units'], refs, strict=True))):
         return None, 'SOLANA_RETAINED_KAFKA_PAIR_UNBOUND'
+    if (pair.get('raw_kafka_payloads_verified') is not True
+            or any(unit.get('commit_payload_sha256') != unit['unit_sha256'] for unit in pair['units'])):
+        return None, RAW_KAFKA_PAYLOADS_UNVERIFIED
     return dict(run=window['run'], snapshot_refs=refs, scope_hash=scopes[-1],
                 rpc_witness_mode=mode, journal_sha256=window['journal_sha256'],
                 owner_kafka_topic_sha256=window['owner_kafka_topic_sha256'],

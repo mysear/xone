@@ -3968,7 +3968,11 @@ async fn capture_failover_source(
     let kafka: Value = serde_json::from_slice(&std::fs::read(observation).unwrap()).unwrap();
     let unit_pin = hex::encode(Sha256::digest(std::fs::read(&unit).unwrap()));
     assert_eq!(kafka["scope"], "PARSER_COMMITTED_CHECKPOINT");
-    assert_eq!(kafka["version"], 2);
+    match kafka["version"].as_u64() {
+        Some(2) => assert!(kafka.get("commit_payload_sha256").is_none()),
+        Some(3) => assert_eq!(kafka["commit_payload_sha256"], unit_pin),
+        version => panic!("unexpected Kafka checkpoint version: {version:?}"),
+    }
     assert_eq!(
         kafka["reference"],
         serde_json::to_value(&reference).unwrap()

@@ -966,6 +966,8 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
         unresolved.append('verified_router_consumable_snapshot_payloads_for_launch_matrix')
     if source_transition['verdict'] != 'PASS':
         unresolved.append('solana_source_transition_and_backup_publication')
+    elif source_transition.get('raw_kafka_payloads_verified') is not True:
+        unresolved.append('solana_source_transition_raw_kafka_payloads')
     if 'INVALID_ARTIFACT' in checks.values():
         prerequisites = 'INVALID_ARTIFACT'
     elif 'FAIL' in checks.values():

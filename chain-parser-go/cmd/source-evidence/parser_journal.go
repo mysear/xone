@@ -109,7 +109,9 @@ func runParserJournalObservation(args []string) error {
 func readJournalIntervalCheckpoint(path string) (parserCheckpointObservation, string, error) {
 	var checkpoint parserCheckpointObservation
 	data, err := readParserCheckpointFile(path, 32<<10)
-	if err != nil || !decodeEvidenceJSON(data, &checkpoint) || (checkpoint.Version != 1 && checkpoint.Version != 2) ||
+	if err != nil || !decodeEvidenceJSON(data, &checkpoint) || checkpoint.Version < 1 || checkpoint.Version > parserCheckpointPayloadVersion ||
+		(checkpoint.Version == parserCheckpointPayloadVersion && checkpoint.CommitPayloadSHA256 != checkpoint.UnitSHA256) ||
+		(checkpoint.Version != parserCheckpointPayloadVersion && checkpoint.CommitPayloadSHA256 != "") ||
 		checkpoint.Scope != "PARSER_COMMITTED_CHECKPOINT" || checkpoint.Partition != 0 ||
 		checkpoint.BeginOffset < 0 || checkpoint.NextOffset <= checkpoint.BeginOffset ||
 		!checkpointHex(checkpoint.TopicID, 16) || !checkpointHex(checkpoint.TopicSHA256, 32) ||
@@ -155,7 +157,7 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 		return report, errors.New("EVIDENCE_PARSER_JOURNAL_TOPIC")
 	}
 	cursor := journal.Cursor{Topic: k.Topic, Partition: old.Partition, Offset: old.BeginOffset}
-	version := newer.Version
+	version := min(newer.Version, 2)
 	if export != nil {
 		version = parserJournalPayloadVersion
 	}

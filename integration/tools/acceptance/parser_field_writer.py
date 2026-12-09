@@ -14,6 +14,16 @@ APPROVAL_FIELDS = {'version', 'capture_sha256', 'manifest_sha256', 'event_id', '
 INSTANCE_FIELDS = {'holder_sha256', 'path', 'sha256'}
 CHECKPOINT_FIELDS = {'version', 'scope', 'reference', 'holder_sha256', 'topic_id', 'topic_sha256', 'partition',
                      'begin_offset', 'next_offset', 'unit_kind', 'unit_sha256', 'observation_unix_ms'}
+PAYLOAD_CHECKPOINT_VERSION = 3
+
+
+def valid_checkpoint_shape(row, minimum_version=1):
+    if not isinstance(row, dict) or not uint(row.get('version'), minimum_version, PAYLOAD_CHECKPOINT_VERSION):
+        return False
+    if row['version'] == PAYLOAD_CHECKPOINT_VERSION:
+        return (fields(row, CHECKPOINT_FIELDS | {'commit_payload_sha256'}) and digest(row['unit_sha256'])
+                and row['commit_payload_sha256'] == row['unit_sha256'])
+    return fields(row, CHECKPOINT_FIELDS)
 
 
 def read_checkpoint(approval, role, approval_path, *, require_tip=False):
@@ -22,7 +32,7 @@ def read_checkpoint(approval, role, approval_path, *, require_tip=False):
             and isinstance(entry['path'], str) and bool(entry['path']), 'FIELD_WRITER_CHECKPOINT_INPUT')
     row = pinned_json(approval_path.parent / entry['path'], entry['sha256'], MAX_POLICY_BYTES)
     minimum_version = 2 if require_tip or role in ('recovered', 'continued') else 1
-    require(fields(row, CHECKPOINT_FIELDS) and uint(row['version'], minimum_version, 2) and row['scope'] == SCOPE
+    require(valid_checkpoint_shape(row, minimum_version) and row['scope'] == SCOPE
             and row['holder_sha256'] == entry['holder_sha256'] and row['topic_id'] == approval['topic_id']
             and row['topic_sha256'] == approval['topic_sha256'] and uint(row['partition'], 0, 0)
             and uint(row['begin_offset']) and uint(row['next_offset'], row['begin_offset'] + 1)

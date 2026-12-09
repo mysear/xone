@@ -44,6 +44,19 @@ class SolanaRetainedPairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'PAIR_APPROVAL'):
             validate_pair_observation(self.approval, self.observation, self.window)
 
+    def test_version_two_requires_each_physical_commit_digest_and_legacy_keeps_its_shape(self):
+        self.assertEqual(validate_pair_observation(self.approval, self.observation, self.window), self.units)
+        with self.assertRaisesRegex(ValueError, 'PAIR_REFERENCE'):
+            validate_pair_observation(self.approval, dict(self.observation, version=2), self.window)
+        units = [dict(row, commit_payload_sha256=row['unit_sha256']) for row in self.units]
+        modern = dict(self.observation, version=2, units=units)
+        self.assertEqual(validate_pair_observation(self.approval, modern, self.window), units)
+        with self.assertRaisesRegex(ValueError, 'PAIR_REFERENCE'):
+            validate_pair_observation(self.approval, dict(modern, version=1), self.window)
+        units[1]['commit_payload_sha256'] = 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'PAIR_COMMIT_PAYLOAD'):
+            validate_pair_observation(self.approval, modern, self.window)
+
     def test_different_producer_or_reused_physical_position_is_rejected(self):
         for change in (dict(producer_epoch=3), dict(begin_offset=6)):
             units = deepcopy(self.units)

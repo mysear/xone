@@ -6,10 +6,11 @@ from launch_quote_windows import run_case
 from parser_build_manifest import verify_build_artifact
 from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_evm_body_runtime import BODY_RUNTIME_ROLES, approved_runtime_policy, read_body_wire_input, verify_body_runtime
-from parser_field_journal import ANCHOR_FIELDS, INTERVAL_FIELDS, MAX_OFFSET, UNIT_FIELDS
+from parser_field_journal import (ANCHOR_FIELDS, INTERVAL_FIELDS, MAX_OFFSET, NATIVE_UNIT_SCOPE, PAYLOAD_INTERVAL_VERSION,
+                                  UNIT_FIELDS, verify_native_units)
 from parser_field_router import approved_input, snapshot_key
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
-from parser_field_writer import CHECKPOINT_FIELDS
+from parser_field_writer import valid_checkpoint_shape
 
 
 SCOPE = 'STAGE1_EVM_BODY_SOURCE_TRANSITION'
@@ -20,12 +21,17 @@ REPORT_FIELDS = {'version', 'scope', 'reference', 'unit_sha256', 'unit_kind', 's
 SOURCE_FIELDS = {'provider_id', 'provider_sha256', 'rpc_body_sha256', 'body_coverage_scope'}
 FENCE = ('schema_version', 'owner_service', 'owner_assignment_version', 'canonical_epoch',
          'scope_hash', 'adapter_set_hash')
+RAW_JOURNAL_APPROVAL_VERSION = 3
 
 
 def validate_approval(approval, manifest_sha256, targets_sha256, targets):
     version = approval.get('version') if isinstance(approval, dict) else None
-    required = APPROVAL_FIELDS | {'runtime'} if version == 2 else APPROVAL_FIELDS
-    require(fields(approval, required) and uint(version, 1, 2) and approval['scope'] == SCOPE
+    required = APPROVAL_FIELDS
+    if version in (2, RAW_JOURNAL_APPROVAL_VERSION):
+        required = required | {'runtime'}
+    if version == RAW_JOURNAL_APPROVAL_VERSION:
+        required = required | {'units_directory'}
+    require(fields(approval, required) and uint(version, 1, RAW_JOURNAL_APPROVAL_VERSION) and approval['scope'] == SCOPE
             and approval['manifest_sha256'] == manifest_sha256 and approval['targets_sha256'] == targets_sha256
             and matches(r'evm:[1-9][0-9]*', approval['chain_key']) and approval['chain_key'] in targets
             and fields(approval['sources'], {'primary', 'backup'})
@@ -36,8 +42,12 @@ def validate_approval(approval, manifest_sha256, targets_sha256, targets):
                 and source['provider_sha256'] != '0' * 64 for source in sources.values())
             and all(sources['primary'][key] != sources['backup'][key] for key in ('operator', 'provider_sha256')),
             'STAGE1_EVM_BODY_SOURCE_ENDPOINT_APPROVAL')
-    if version == 2:
+    if version >= 2:
         approved_runtime_policy(approval['runtime'])
+    if version == RAW_JOURNAL_APPROVAL_VERSION:
+        directory = approval['units_directory']
+        require(isinstance(directory, str) and directory and '\0' not in directory and not Path(directory).is_absolute(),
+                'STAGE1_EVM_BODY_SOURCE_UNITS_DIRECTORY')
 
 
 def observation_time(times):
@@ -45,7 +55,7 @@ def observation_time(times):
 
 
 def anchored_tip(checkpoint, report, chain, unit_pin, provider_pin):
-    require(fields(checkpoint, CHECKPOINT_FIELDS) and uint(checkpoint['version'], 2, 2)
+    require(valid_checkpoint_shape(checkpoint, minimum_version=2)
             and checkpoint['scope'] == 'PARSER_COMMITTED_CHECKPOINT'
             and checkpoint['unit_kind'] in ('BLOCK_COMMIT', 'ONLINE_BASELINE_COMMIT')
             and checkpoint['unit_sha256'] == unit_pin and digest(unit_pin)
@@ -68,7 +78,7 @@ def anchored_tip(checkpoint, report, chain, unit_pin, provider_pin):
     return dict(checkpoint, source=source)
 
 
-def verify_transition(tips, interval):
+def verify_transition(tips, interval, *, require_raw_units=False):
     primary, first, continued = (tips[role] for role in TIP_ROLES)
     old, new, last = (row['reference'] for row in (primary, first, continued))
     require(all(snapshot_key(old[key]) == snapshot_key(new[key]) == snapshot_key(last[key]) for key in FENCE)
@@ -86,7 +96,8 @@ def verify_transition(tips, interval):
                 and earlier['observation_unix_ms'][1] <= later['observation_unix_ms'][0]
                 and parent['number_or_slot'] + 1 == block['number_or_slot'] and parent['hash'] == block['parent_hash']
                 and parent['timestamp_ms'] <= block['timestamp_ms'], 'STAGE1_EVM_BODY_SOURCE_CONTINUITY')
-    require(fields(interval, INTERVAL_FIELDS) and uint(interval['version'], 2, 2)
+    interval_version = PAYLOAD_INTERVAL_VERSION if require_raw_units else 2
+    require(fields(interval, INTERVAL_FIELDS) and uint(interval['version'], interval_version, interval_version)
             and interval['scope'] == 'PARSER_COMMITTED_JOURNAL_INTERVAL' and uint(interval['partition'], 0, 0)
             and all(interval[key] == primary[key] for key in ('topic_id', 'topic_sha256'))
             and interval['old_checkpoint_sha256'] == primary['checkpoint_sha256']
@@ -95,9 +106,13 @@ def verify_transition(tips, interval):
             and interval['observation_unix_ms'][0] >= continued['observation_unix_ms'][1],
             'STAGE1_EVM_BODY_SOURCE_INTERVAL_BINDING')
     rows = interval['units']
+    row_fields = UNIT_FIELDS | {'commit_payload_sha256'} if require_raw_units else UNIT_FIELDS
     require(isinstance(rows, list) and len(rows) in (3, 4)
-            and all(fields(row, UNIT_FIELDS) and uint(row['producer_id'], 0, MAX_OFFSET)
+            and all(fields(row, row_fields) and uint(row['producer_id'], 0, MAX_OFFSET)
                     and uint(row['producer_epoch'], 0, 32767) for row in rows), 'STAGE1_EVM_BODY_SOURCE_INTERVAL_ROWS')
+    if require_raw_units:
+        require(all(digest(row['commit_payload_sha256']) and row['commit_payload_sha256'] == row['unit_sha256'] for row in rows),
+                'STAGE1_EVM_BODY_SOURCE_COMMIT_PAYLOAD_PIN')
     for receipt, row in zip((primary, first, continued), (rows[0], rows[-2], rows[-1]), strict=True):
         require(all(snapshot_key(receipt[key]) == snapshot_key(row[key]) for key in ANCHOR_FIELDS),
                 'STAGE1_EVM_BODY_SOURCE_INTERVAL_TIP')
@@ -124,13 +139,14 @@ def verify_transition(tips, interval):
 def verify_stage1_evm_body_sources(approval_path, pin, *, candidate, manifest_sha256, targets_sha256,
                                   targets, auditor, output, timeout):
     result = dict(version=1, scope=SCOPE, verdict='NOT_EVALUATED', approval_sha256=pin,
-                  recorded_owner_accepted_sockets_verified=False)
+                  recorded_owner_accepted_sockets_verified=False, raw_journal_units_verified=False)
     if approval_path is None:
         return result
     approval_path = Path(approval_path)
     approval = pinned_json(approval_path, pin, MAX_POLICY_BYTES)
     validate_approval(approval, manifest_sha256, targets_sha256, targets)
-    with_runtime = approval['version'] == 2
+    with_runtime = approval['version'] >= 2
+    with_raw_units = approval['version'] == RAW_JOURNAL_APPROVAL_VERSION
     result['version'] = approval['version']
     verify_build_artifact(candidate, 'go-source-evidence', auditor)
     output.mkdir(mode=0o700)
@@ -160,7 +176,15 @@ def verify_stage1_evm_body_sources(approval_path, pin, *, candidate, manifest_sh
                                                approval['chain_key'])
     interval_path, interval_pin = approved_input(approval_path.parent, approval['interval'])
     interval = pinned_json(interval_path, interval_pin, MAX_POLICY_BYTES)
-    verify_transition(tips, interval)
+    verify_transition(tips, interval, require_raw_units=with_raw_units)
+    if with_raw_units:
+        rows = interval['units']
+        expected = dict(version=2, scope=NATIVE_UNIT_SCOPE, verdict='PASS', interval_sha256=interval_pin,
+                        unit_count=len(rows), topic_id=interval['topic_id'], begin_offset=rows[0]['begin_offset'],
+                        next_offset=rows[-1]['next_offset'])
+        verifier = verify_native_units(candidate, auditor, interval_path, interval_pin,
+                                       approval_path.parent / approval['units_directory'], expected, timeout)
+        result.update(raw_journal_units_verified=True, raw_journal_unit_verifier_sha256=verifier)
     if with_runtime:
         runtime = verify_body_runtime(approval_path.parent, approval['runtime'], wires, candidate, manifest_sha256)
         result.update(recorded_owner_runtime=runtime,

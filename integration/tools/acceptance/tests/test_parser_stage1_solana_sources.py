@@ -6,8 +6,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from parser_stage1_solana_sources import (CHAIN, SCOPE, TIP_ROLES, archived_source_lineage, anchored_tip,
-                                         qualified_pair, validate_approval, verify_transition)
+from parser_stage1_solana_sources import (CHAIN, RAW_KAFKA_PAYLOADS_UNVERIFIED, SCOPE, TIP_ROLES, archived_source_lineage,
+                                         anchored_tip, qualified_pair, validate_approval, verify_transition)
 
 
 MANIFEST = 'a' * 64
@@ -116,6 +116,16 @@ class ParserSolanaSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'SOURCE_ACCOUNT_BOUNDARY'):
             anchored_tip(receipt, report, UNIT, self.primary, altered)
 
+    def test_tip_projects_raw_payload_only_from_version_three(self):
+        receipt, report, lineage = self.primary_input
+        legacy = anchored_tip(receipt, report, UNIT, self.primary, lineage)
+        self.assertNotIn('commit_payload_sha256', legacy)
+        modern = dict(receipt, version=3, commit_payload_sha256=UNIT)
+        self.assertEqual(anchored_tip(modern, report, UNIT, self.primary, lineage)['commit_payload_sha256'], UNIT)
+        for invalid in (dict(receipt, version=3), dict(modern, commit_payload_sha256='d' * 64), dict(modern, version=2)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'COMMITTED_TIP'):
+                anchored_tip(invalid, report, UNIT, self.primary, lineage)
+
     def test_archive_for_one_source_must_match_approved_endpoint_and_strict_pair(self):
         _, _, lineage = self.primary_input
         pin = self.approval['primary_capture_sha256']
@@ -125,6 +135,17 @@ class ParserSolanaSourceTests(unittest.TestCase):
         self.assertIs(qualified_pair(pin, self.sources['primary'], strict, [window]), window)
         self.assertIsNone(qualified_pair(pin, dict(self.sources['primary'], endpoint_sha256='0' * 64), strict, [window]))
         self.assertIsNone(qualified_pair(pin, self.sources['primary'], dict(qualifying_runs={'solana': []}), [window]))
+
+    def test_legacy_archive_remains_replayable_only_when_missing_the_raw_payload_proof(self):
+        _, _, lineage = self.primary_input
+        pin = self.approval['primary_capture_sha256']
+        window = dict(run='legacy', independent_capture_manifest_sha256=pin, capture_manifest_sha256=pin,
+                      banks=[dict(source_lineage=lineage), dict(source_lineage=lineage)])
+        rejection = dict(run='legacy', reason=RAW_KAFKA_PAYLOADS_UNVERIFIED)
+        diagnostic = dict(qualifying_runs={'solana': [{'qualifying_runs': [], 'rejected_runs': [rejection]}]})
+        self.assertIs(qualified_pair(pin, self.sources['primary'], diagnostic, [window]), window)
+        rejection['reason'] = 'SOLANA_SCOPE_APPROVAL_UNBOUND'
+        self.assertIsNone(qualified_pair(pin, self.sources['primary'], diagnostic, [window]))
 
     def test_approval_must_distinguish_source_operators_and_pinned_endpoints(self):
         validate_approval(self.approval, MANIFEST, TARGETS)

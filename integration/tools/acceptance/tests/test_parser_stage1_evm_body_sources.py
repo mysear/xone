@@ -1,12 +1,17 @@
 """Check exact source, Unit and physical journal bindings across an EVM transition."""
 
 from copy import deepcopy
+from hashlib import sha256
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from parser_stage1_evm_body_sources import ANCHOR_FIELDS, SCOPE, TIP_ROLES, anchored_tip, validate_approval, verify_transition
+from parser_stage1_evm_body_sources import (ANCHOR_FIELDS, SCOPE, TIP_ROLES, anchored_tip, validate_approval,
+                                           verify_stage1_evm_body_sources, verify_transition)
 
 
 CHAIN = 'evm:137'
@@ -93,9 +98,69 @@ class EVMBodySourceTests(unittest.TestCase):
             if role == 'backup_first':
                 tip['unit_kind'] = row['unit_kind'] = 'ONLINE_BASELINE_COMMIT'
         verify_transition(self.tips, self.interval)
+        self.interval['version'] = 3
+        for row in self.rows:
+            row['commit_payload_sha256'] = row['unit_sha256']
+        verify_transition(self.tips, self.interval, require_raw_units=True)
+        revoked['commit_payload_sha256'] = '6' * 64
+        with self.assertRaisesRegex(ValueError, 'COMMIT_PAYLOAD_PIN'):
+            verify_transition(self.tips, self.interval, require_raw_units=True)
+        revoked['commit_payload_sha256'] = revoked['unit_sha256']
         revoked['reference']['canonical_epoch'] += 1
         with self.assertRaisesRegex(ValueError, 'REVOCATION'):
-            verify_transition(self.tips, self.interval)
+            verify_transition(self.tips, self.interval, require_raw_units=True)
+
+    def test_v3_source_plan_replays_the_bound_raw_interval_with_candidate_auditor(self):
+        runtime = dict(before={}, after={}, clock_uncertainty_ms=0, max_checkpoint_distance_ms=500)
+        self.approval.update(version=3, runtime=runtime, units_directory='units')
+        self.interval['version'] = 3
+        for row in self.rows:
+            row['commit_payload_sha256'] = row['unit_sha256']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def pin(name, value):
+                raw = json.dumps(value).encode()
+                (root / name).write_bytes(raw)
+                return dict(path=name, sha256=sha256(raw).hexdigest())
+
+            reports = {}
+            for role, height in zip(TIP_ROLES, (100, 101, 102), strict=True):
+                provider = self.approval['sources']['primary' if role == 'primary' else 'backup']['provider_sha256']
+                checkpoint, reports[role] = projection(height, provider)
+                checkpoint.update(version=3, commit_payload_sha256=checkpoint['unit_sha256'])
+                entry = dict(checkpoint=pin(role + '-checkpoint.json', checkpoint), receipt=pin(role + '-receipt.json', {}),
+                             unit=dict(path=role + '.pb', sha256=checkpoint['unit_sha256']), wire=pin(role + '-wire.json', {}))
+                self.approval['checkpoints'][role] = entry
+            self.interval['old_checkpoint_sha256'] = self.approval['checkpoints']['primary']['checkpoint']['sha256']
+            self.interval['new_checkpoint_sha256'] = self.approval['checkpoints']['backup_continued']['checkpoint']['sha256']
+            self.approval['interval'] = pin('interval.json', self.interval)
+            approved = pin('approval.json', self.approval)
+
+            def verify_source(_command, output, _timeout):
+                output.write_text(json.dumps(reports[output.stem]))
+                return {'status': 'PASSED'}
+
+            inputs = dict(candidate={}, manifest_sha256=MANIFEST, targets_sha256=TARGETS, targets={CHAIN},
+                          auditor=root / 'candidate-go-source-evidence', timeout=5)
+            args = (root / approved['path'], approved['sha256'])
+            with (patch('parser_stage1_evm_body_sources.verify_build_artifact'),
+                  patch('parser_stage1_evm_body_sources.run_case', side_effect=verify_source),
+                  patch('parser_stage1_evm_body_sources.read_body_wire_input'),
+                  patch('parser_stage1_evm_body_sources.verify_body_runtime', return_value={'accepted_sockets_verified': True}),
+                  patch('parser_stage1_evm_body_sources.verify_native_units', return_value='f' * 64) as native):
+                verified = verify_stage1_evm_body_sources(*args, output=root / 'verified', **inputs)
+                self.assertTrue(verified['raw_journal_units_verified'])
+                self.assertEqual(verified['raw_journal_unit_verifier_sha256'], 'f' * 64)
+                interval_pin = self.approval['interval']['sha256']
+                native.assert_called_once_with(inputs['candidate'], inputs['auditor'], root / 'interval.json', interval_pin,
+                                               root / 'units', dict(version=2, scope='PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED',
+                                                                    verdict='PASS', interval_sha256=interval_pin,
+                                                                    unit_count=3, topic_id='c' * 32, begin_offset=0,
+                                                                    next_offset=19), 5)
+                native.side_effect = ValueError('FIELD_JOURNAL_NATIVE_VERIFICATION')
+                with self.assertRaisesRegex(ValueError, 'FIELD_JOURNAL_NATIVE_VERIFICATION'):
+                    verify_stage1_evm_body_sources(*args, output=root / 'rejected', **inputs)
 
     def test_parent_hash_must_match_even_across_endpoint_change(self):
         self.tips['backup_first']['reference']['block']['parent_hash'] = '0x' + '9' * 64

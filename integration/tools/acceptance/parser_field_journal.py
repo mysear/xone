@@ -8,6 +8,7 @@ import tempfile
 from parser_build_manifest import verify_build_artifact
 from parser_field_evidence import digest, fields, json_object, owner_block, owner_fence, require, uint
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
+from parser_field_writer import PAYLOAD_CHECKPOINT_VERSION
 
 
 MAX_INTERVAL_BYTES = 64 << 20
@@ -102,7 +103,7 @@ def verify_recovery_units(rows, checkpoints, chain_key):
         indices[name] = index
     recovered = indices['recovered']
     require(indices['new'] <= recovered, 'FIELD_JOURNAL_RECOVERY_ANCHOR_ORDER')
-    require(all(uint(checkpoints[name]['version'], 2, 2) for name in ('recovered', 'continued')),
+    require(all(uint(checkpoints[name]['version'], 2, PAYLOAD_CHECKPOINT_VERSION) for name in ('recovered', 'continued')),
             'FIELD_JOURNAL_RECOVERY_TIP_REQUIRED')
     solana = chain_key.startswith('solana:')
     for previous, row in zip(rows[recovered:-1], rows[recovered + 1:], strict=True):

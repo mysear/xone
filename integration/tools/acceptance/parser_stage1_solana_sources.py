@@ -7,12 +7,13 @@ from parser_build_manifest import verify_build_artifact
 from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_router import approved_input, snapshot_key
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
-from parser_field_writer import CHECKPOINT_FIELDS
+from parser_field_writer import PAYLOAD_CHECKPOINT_VERSION, valid_checkpoint_shape
 from r01_public_catalog_solana_rebuild import canonical_json_digest
 
 
 SCOPE = 'STAGE1_SOLANA_SOURCE_TRANSITION'
 UNIT_SCOPE = 'SOLANA_COMMITTED_STREAM_SOURCE'
+RAW_KAFKA_PAYLOADS_UNVERIFIED = 'SOLANA_RETAINED_KAFKA_PAYLOADS_UNVERIFIED'
 CHAIN = 'solana:mainnet-beta'
 TIP_ROLES = ('primary', 'backup_first', 'backup_continued')
 SOURCE_FIELDS = ('source_id', 'session_id', 'proto_commit', 'bank_id', 'wal_generation', 'wal_cursor',
@@ -65,9 +66,17 @@ def validate_approval(approval, manifest_sha256, targets_sha256):
                     for field in ('source_id', 'operator', 'endpoint_sha256')), 'STAGE1_SOLANA_SOURCE_INDEPENDENCE')
 
 
+def strict_pair_runs(replay):
+    return {entry['run'] for row in replay['qualifying_runs']['solana'] for entry in row['qualifying_runs']}
+
+
 def qualified_pair(capture_pin, source, replay, windows):
-    qualified = {entry['run'] for row in replay['qualifying_runs']['solana'] for entry in row['qualifying_runs']}
-    candidates = [row for row in windows if row['run'] in qualified
+    replayable = strict_pair_runs(replay)
+    # A pair rejected only at the raw Kafka gate can still be used for legacy
+    # source diagnostics. It cannot qualify the resulting transition for sealing.
+    replayable.update(entry['run'] for row in replay['qualifying_runs']['solana'] for entry in row.get('rejected_runs', [])
+                      if entry['reason'] == RAW_KAFKA_PAYLOADS_UNVERIFIED)
+    candidates = [row for row in windows if row['run'] in replayable
                   and row.get('independent_capture_manifest_sha256') == row.get('capture_manifest_sha256') == capture_pin]
     if len(candidates) != 1:
         return None
@@ -81,7 +90,7 @@ def qualified_pair(capture_pin, source, replay, windows):
 
 
 def anchored_tip(receipt, report, unit_sha256, reference, lineage):
-    require(fields(receipt, CHECKPOINT_FIELDS) and uint(receipt['version'], 2, 2)
+    require(valid_checkpoint_shape(receipt, minimum_version=2)
             and receipt['scope'] == 'PARSER_COMMITTED_CHECKPOINT'
             and receipt['unit_kind'] == 'ONLINE_BASELINE_COMMIT'
             and receipt['unit_sha256'] == unit_sha256 and digest(unit_sha256)
@@ -102,6 +111,8 @@ def anchored_tip(receipt, report, unit_sha256, reference, lineage):
                 topic_sha256=receipt['topic_sha256'], holder_sha256=receipt['holder_sha256'],
                 begin_offset=receipt['begin_offset'], next_offset=receipt['next_offset'],
                 observation_unix_ms=times, unit_sha256=unit_sha256, pool_state_sha256=report['pool_state_sha256'])
+    if receipt['version'] == PAYLOAD_CHECKPOINT_VERSION:
+        result['commit_payload_sha256'] = receipt['commit_payload_sha256']
     if 'bank_account_boundary' in lineage:
         boundary = lineage['bank_account_boundary']
         require(fields(boundary, {'parent_state', 'bank_state'})
@@ -145,7 +156,7 @@ def verify_transition(tips, *, expected_chain=CHAIN):
 
 def verify_stage1_solana_sources(approval_path, pin, *, candidate, manifest_sha256, targets_sha256,
                                  auditor, output, replay, windows, timeout):
-    result = dict(version=1, scope=SCOPE, verdict='NOT_EVALUATED', approval_sha256=pin)
+    result = dict(version=1, scope=SCOPE, verdict='NOT_EVALUATED', approval_sha256=pin, raw_kafka_payloads_verified=False)
     if approval_path is None:
         return result
     approval_path = Path(approval_path)
@@ -160,6 +171,8 @@ def verify_stage1_solana_sources(approval_path, pin, *, candidate, manifest_sha2
     output.mkdir(mode=0o700)
     targets = ((primary, 1), (backup, 0), (backup, 1))
     tips = {}
+    strict = strict_pair_runs(replay)
+    raw_payloads = primary['run'] in strict and backup['run'] in strict
     for role, (window, index) in zip(TIP_ROLES, targets, strict=True):
         entry = approval['checkpoints'][role]
         require(fields(entry, {'observation', 'unit'}), 'STAGE1_SOLANA_SOURCE_CHECKPOINT_INPUT')
@@ -182,10 +195,16 @@ def verify_stage1_solana_sources(approval_path, pin, *, candidate, manifest_sha2
                 and all(checked[key] == broker['units'][index][key]
                         for key in ('begin_offset', 'next_offset', 'unit_sha256')),
                 'STAGE1_SOLANA_SOURCE_ARCHIVE_POSITION')
+        if broker.get('raw_kafka_payloads_verified') is True and 'commit_payload_sha256' in checked:
+            require(checked['commit_payload_sha256'] == broker['units'][index].get('commit_payload_sha256'),
+                    'STAGE1_SOLANA_SOURCE_COMMIT_PAYLOAD')
+        else:
+            raw_payloads = False
         tips[role] = dict(checked, observation_sha256=observation_pin, decoded_sha256=decoded_pin,
                           endpoint_sha256=window['banks'][index]['source_lineage']['endpoint_sha256'])
     verify_transition(tips)
     verify_build_artifact(candidate, 'rust-source-evidence', auditor)
     return dict(result, verdict='PASS', manifest_sha256=manifest_sha256, targets_sha256=targets_sha256,
+                raw_kafka_payloads_verified=raw_payloads,
                 chain_key=CHAIN, primary_capture_sha256=approval['primary_capture_sha256'],
                 backup_capture_sha256=approval['backup_capture_sha256'], checkpoints=tips)

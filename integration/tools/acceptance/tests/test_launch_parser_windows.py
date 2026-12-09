@@ -267,6 +267,7 @@ class Stage1SealLauncher(unittest.TestCase):
         self.assertEqual(result['prerequisites_verdict'], 'PASS')
         self.assertEqual(result['verdict'], 'INCONCLUSIVE')
         self.assertIn('independent checkpoint archive', result['unverified_design_scopes'])
+        self.assertIn('solana_source_transition_raw_kafka_payloads', result['unverified_design_scopes'])
 
 
 class Stage1SlipstreamCoverage(unittest.TestCase):

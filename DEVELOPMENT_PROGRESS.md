@@ -973,6 +973,16 @@ Python 集中回归 414 项通过，15 项按条件跳过。Go 的取证、控�
 
 Go 取证、控制和日志包回归通过，Python 集中回归 415 项通过、15 项按条件跳过。Base 固定窗口未取得新增原始证明，Solana 仍缺主网同节点 Bank 和对应原件，完整部署、跨区故障和八链同窗 SLO 仍待同候选验收。主网覆盖保持 13/16。 [Go 回归](integration/artifacts/local/parser-round99/go-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round99/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round99/stage1-launch-regressions.log)
 
+### 解析阶段集中验收第一百轮（2026-12-09）
+
+EVM 切源现场验收使用带原始 Unit 目录的 v3 批准，由候选 Go 审计器复验完整 Kafka 区间和三次实际进程响应。Solana 切源点使用 v3 回执，留存双 Bank 使用带逐条 COMMIT 摘要的 v2 回执。Router 快照交付的尾端取证同样使用 v3。旧版证据仍可诊断回放，相应原件门槛需要本轮格式的数据。 [封版说明](integration/README.md#解析阶段统一验收)
+
+使用留存的 Polygon 正文数据，在隔离 Linux 的实际 Go Parser、TLS PostgreSQL 和 Kafka 上完成 `98088499–98088501` 主备切源。新版观察器单点取得的三个原始 Unit 与区间导出逐字节相同，三个正文响应均绑定实际接收进程。首块的真实 Bootstrap 与 Kafka Unit 完整快照和物理游标 `7` 一致。该联验使用 R99 Parser 和本轮审计器，尚无获批现场的候选构建和快照归档清单。 [Polygon 切源报告](integration/artifacts/local/parser-round100/polygon-v3-live/controlled-stage1-v3-result.json) · [Bootstrap 复核](integration/artifacts/local/parser-round100/compare-live-bootstrap.log)
+
+受控 Solana v5 切源使用本轮观察器、R91 留存的 Rust 测试进程和审计器，以及实际 PostgreSQL 和 Kafka。三个 v3 尾端与两组 v2 留存回执的 COMMIT 摘要、原始 Unit 和跨源账户连续性通过。旧尾端回执仍可诊断重放，复验保留原件缺项。旧编译测试进程单独读取派生 v2 点回执，验收保留未经改写的 v3 原件。新版 Rust 测试断言通过单独编译和运行，完整测试程序因需要重建原生依赖而沿用留存构建。 [Solana 切源报告](integration/artifacts/local/parser-round100/native-solana-payloads-final/report.json) · [Rust 断言检查](integration/artifacts/local/parser-round100/rust-checkpoint-assertion.log)
+
+Go 取证、控制和日志包回归通过，Python 集中回归 422 项通过、15 项按条件跳过。本轮未取得 Base 两个固定高度的归档证明、Solana 主网同节点 Bank 和获批现场原件，主网覆盖保持 13/16。 [Go 回归](integration/artifacts/local/parser-round100/go-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round100/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round100/stage1-launch-regressions.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

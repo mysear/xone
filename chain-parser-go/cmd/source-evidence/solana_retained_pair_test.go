@@ -106,7 +106,8 @@ func TestSolanaRetainedPairRefusesProducerReuseAndEquivocalUnit(t *testing.T) {
 	producer := journal.UnitProducer{ID: 12, Epoch: 2}
 	anchor := solanaPairAnchor{position: pos, kind: unit.Kind, digest: digest}
 	row, err := matchSolanaPairAnchor(unit, pos, producer, old, anchor, raw, digest, 16<<10)
-	if err != nil || row.UnitSHA256 != digest || row.ProducerID != producer.ID || row.ProducerEpoch != producer.Epoch {
+	if err != nil || row.UnitSHA256 != digest || row.CommitPayloadSHA256 != digest ||
+		row.ProducerID != producer.ID || row.ProducerEpoch != producer.Epoch {
 		t.Fatalf("matched row %+v, %v", row, err)
 	}
 	unit.Snapshot.Source = "equivocal payload at same full reference"
