@@ -26,7 +26,12 @@ WORKLOADS = {
     RUST_PARSER: ("rust-parser", "ca-certificates curl libssl3 libstdc++6"),
     ROUTER: ("dex-router", "ca-certificates libssl3 libstdc++6"),
 }
-PLATFORMS = {"x86_64": ("linux/amd64", 62), "aarch64": ("linux/arm64", 183)}
+PLATFORMS = {
+    "x86_64": ("linux/amd64", 62, "/lib64/ld-linux-x86-64.so.2"),
+    "aarch64": ("linux/arm64", 183, "/lib/ld-linux-aarch64.so.1"),
+}
+PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
+PT_INTERP = 3
 
 
 def git_bytes(*args):
@@ -35,14 +40,31 @@ def git_bytes(*args):
     ).stdout
 
 
-def verify_elf(path, machine):
+def verify_elf(path, machine, loader):
     with path.open("rb") as stream:
         header = stream.read(64)
-    require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01",
-            "candidate workload must be a 64-bit little-endian ELF executable")
-    kind, actual_machine, version, entry = struct.unpack_from("<HHIQ", header, 16)
-    require(kind in (2, 3) and actual_machine == machine and version == 1 and entry != 0,
-            "candidate executable does not match the release platform")
+        require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01",
+                "candidate workload must be a 64-bit little-endian ELF executable")
+        kind, actual_machine, version, entry, table = struct.unpack_from("<HHIQQ", header, 16)
+        require(kind in (2, 3) and actual_machine == machine and version == 1 and entry != 0,
+                "candidate executable does not match the release platform")
+        size, count = struct.unpack_from("<HH", header, 54)
+        file_size = os.fstat(stream.fileno()).st_size
+        require(size == PROGRAM_HEADER.size and 1 <= count <= 128
+                and 64 <= table <= file_size - size * count, "invalid ELF program header table")
+        stream.seek(table)
+        headers = stream.read(size * count)
+        interpreters = [(offset, length) for segment, _, offset, _, _, length, _, _
+                        in PROGRAM_HEADER.iter_unpack(headers) if segment == PT_INTERP]
+        if not interpreters:
+            return None
+        require(len(interpreters) == 1, "invalid ELF interpreter segments")
+        offset, length = interpreters[0]
+        expected = loader.encode("ascii") + b"\0"
+        require(length == len(expected) and offset <= file_size - length, "incompatible ELF interpreter")
+        stream.seek(offset)
+        require(stream.read(length) == expected, "incompatible ELF interpreter")
+        return loader
 
 
 def stage_candidate(manifest_path, manifest_sha256, base_image, output):
@@ -54,7 +76,7 @@ def stage_candidate(manifest_path, manifest_sha256, base_image, output):
     require(len(base_image) <= 384 and IMAGE.fullmatch(base_image) is not None,
             "the approved Debian Bookworm runtime base requires a SHA-256 image digest")
     require(output.parent.is_dir() and not os.path.lexists(output), "expected a new output directory")
-    platform_name, machine = PLATFORMS[host["machine"]]
+    platform_name, machine, loader = PLATFORMS[host["machine"]]
     commit = manifest["source"]["commit"]
     tree = git_bytes("rev-parse", "--verify", f"{commit}^{{tree}}").decode("ascii").strip()
     require(tree == manifest["source"]["tree"], "candidate source tree does not match the pinned commit")
@@ -85,7 +107,9 @@ def stage_candidate(manifest_path, manifest_sha256, base_image, output):
             shutil.copyfile(source, executable)
             executable.chmod(0o755)
             digest = verify_build_artifact(manifest, role, executable)
-            verify_elf(executable, machine)
+            interpreter = verify_elf(executable, machine, loader)
+            binary_path = f"/usr/local/bin/{service}"
+            loader_check = f"RUN {json.dumps([interpreter, '--list', binary_path])}\n" if interpreter else ""
             (context / "start-workload.sh").write_bytes(launcher)
             (context / "Dockerfile").write_text(
                 f"FROM {base_image}\n"
@@ -93,17 +117,20 @@ def stage_candidate(manifest_path, manifest_sha256, base_image, output):
                 f"LABEL org.opencontainers.image.revision={commit} io.xone.candidate.sha256={manifest_sha256}\n"
                 f'RUN test "$TARGETPLATFORM" = {platform_name} && apt-get update '
                 f"&& apt-get install -y --no-install-recommends {packages} "
-                "&& rm -rf /var/lib/apt/lists/*\n"
+                "&& rm -rf /var/lib/apt/lists/* && mkdir -p /usr/share/xone "
+                "&& LC_ALL=C dpkg-query -W -f='${binary:Package}\\t${Version}\\n' > /usr/share/xone/runtime-packages.tsv\n"
                 "WORKDIR /app\n"
-                f"COPY --chmod=0755 {service} /usr/local/bin/{service}\n"
+                f"COPY --chmod=0755 {service} {binary_path}\n"
                 "COPY --chmod=0755 start-workload.sh /usr/local/bin/xone-kubernetes-start\n"
-                f"RUN printf '%s\\n' '{digest}  /usr/local/bin/{service}' "
+                f"RUN printf '%s\\n' '{digest}  {binary_path}' "
                 f"'{launcher_sha256}  /usr/local/bin/xone-kubernetes-start' | sha256sum --check --strict\n"
+                f"{loader_check}"
                 'ENTRYPOINT ["/usr/local/bin/xone-kubernetes-start"]\n',
                 encoding="ascii",
             )
             release["workloads"][service] = {
                 "role": role, "context": service, "sha256": digest, "size_bytes": metadata["size_bytes"],
+                "elf_interpreter": interpreter,
             }
 
         (staged / "contexts.json").write_text(json.dumps(release, indent=2) + "\n", encoding="ascii")

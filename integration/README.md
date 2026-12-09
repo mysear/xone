@@ -225,6 +225,8 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 
 可从干净的本地提交构建七个解析候选产物。使用满足模块要求的已安装 Go、Rust 1.90.0 和预先缓存的依赖。清单记录源码树、工具链、依赖锁和各角色产物摘要。
 
+Linux release 构建需要 C/C++ 编译器、CMake、pkg-config、libclang、OpenSSL 和 libcurl 开发头。在 Debian Bookworm 上，libcurl 头由 `libcurl4-openssl-dev` 提供。构建器在检出和编译前检查 OpenSSL 与 libcurl 头。
+
 ```sh
 python3.11 -B integration/tools/acceptance/parser_build_manifest.py \
   --commit "$(git rev-parse HEAD)" --output /path/to/parser-candidate

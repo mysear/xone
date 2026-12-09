@@ -14,7 +14,7 @@ python3 deploy/kubernetes/stage_candidate.py \
   --output "$XONE_IMAGE_CONTEXTS"
 ```
 
-输出的 `contexts.json` 记录源提交、清单摘要、平台、启动器及三个镜像上下文所用的原始二进制摘要。用 Docker BuildKit 在输出记录的平台分别构建三个上下文，`--platform` 使用报告中的值。镜像构建会再次核对其内的可执行文件和启动器摘要。使用批准的镜像发布流程取得最终镜像摘要，再写入部署计划。现场流程使用同一份候选清单做运行进程和文件摘要比对。
+输出的 `contexts.json` 记录源提交、清单摘要、平台、启动器、各二进制摘要和 ELF 动态加载器。用 Docker BuildKit 在输出记录的平台分别构建三个上下文，`--platform` 使用报告中的值。镜像构建再次核对可执行文件和启动器摘要，由镜像内的加载器解析动态依赖，并在 `/usr/share/xone/runtime-packages.tsv` 留存实际系统包版本。使用批准的镜像发布流程取得最终镜像摘要，再写入部署计划。现场流程使用同一份候选清单做运行进程和文件摘要比对。
 
 ## 生成清单
 

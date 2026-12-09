@@ -808,6 +808,22 @@ Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 �
 
 本轮未发现可新增计入的主网同节点 Bank、Base 固定状态证明或真实现场批准原件。主网覆盖仍为 13/16，Solana 三组及范围交接、Base 旧证明、实际跨区故障和八链同窗 SLO 待封版。
 
+### 解析阶段集中验收第八十二轮（2026-12-09）
+
+Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 Debian 基础镜像内的加载器检查动态依赖，在生成的镜像中保留实际系统包版本。候选构建允许指定 Rustup 工具链目录，并继续记录实际 Cargo 和 rustc 的版本与摘要。 [候选镜像打包](deploy/kubernetes/README.md#打包同一候选)
+
+第一轮断网 Linux 构建在原生 librdkafka 编译时因缺少 libcurl 头文件失败。两个 Rust 镜像构建阶段明确安装该依赖，Linux 候选构建器在正式检出和编译前检查 OpenSSL 和 libcurl 头。补齐头文件后的实际 Linux 预检查通过。 [首次构建错误](integration/artifacts/local/parser-round82/bootstrap/f10-release-build-attempt1.log) · [头文件预检](integration/artifacts/local/parser-round82/linux-native-header-preflight.log)
+
+24 项候选清单、发布和现场放置回归通过。隔离 Debian BuildKit 构建验证了动态 ELF 与静态 ELF 的非 root 启动，镜像内软件包记录与独立查询逐字节一致。外来 ELF 加载器在生成上下文时被拒绝，缺失共享库在构建镜像时被拒绝。 [回归日志](integration/artifacts/local/parser-round82/manifest-release-tests.log) · [镜像用例](integration/artifacts/local/parser-round82/elf-loader-fixture/run-zig/result.json)
+
+在断网 Linux/amd64 环境中，从冻结提交 `8dbe393c` 构建全部七个 release 候选产物。Go 1.26.10 与 Rust 1.90.0 的工具链核对通过。产物导出后独立验证了每项可执行文件的 ELF 平台、大小及摘要。候选清单 SHA-256 为 `e93b77411154a0e99c5706896fe7c2c7dacc3a638ec41b07976c86a844e8944c`。 [候选清单](integration/artifacts/local/parser-round82/linux-build/manifest.json) · [导出核对](integration/artifacts/local/parser-round82/linux-build-verification.json) · [完整构建](integration/artifacts/local/parser-round82/bootstrap/f10-release-build.log)
+
+三个实际候选服务已分别打包到 Debian 运行镜像。镜像中的二进制与启动器摘要通过构建时复验。两个 Rust 服务的动态依赖均可解析，三个服务均以 UID/GID 65532 断网运行本机配置检查并通过。保留本地镜像清单及实际系统包清单的摘要。 [候选镜像联验](integration/artifacts/local/parser-round82/actual-release-images/actual-release-image-smoke.json) · [本地镜像摘要](integration/artifacts/local/parser-round82/actual-release-images/local-image-digests.json)
+
+同一 Linux 候选重放 Arbitrum 主网留存窗口，重启后在块 `527279496` 的完整引用和池状态与双源见证一致。候选 Router 加载匹配的留存检查点，两个池的完整状态与本次解析逐值一致。Router 同时成功载入留存的 Go 和 Rust Kafka 检查点，拒绝跨端 JournalUnit 和错误摘要。 [同候选解析与 Router 联验](integration/artifacts/local/parser-round82/acceptance/live-owned/result.json)
+
+主网组合仍保留 13/16。三个 Solana 主网组合及范围交接、Base 旧窗状态证明、实际跨区故障和八链同窗 SLO 仍待封版。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

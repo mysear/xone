@@ -1,5 +1,5 @@
 FROM rust:1.90.0-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends clang cmake libclang-dev libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends clang cmake libclang-dev libcurl4-openssl-dev libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
 COPY common/protoc/rust /src/common/protoc/rust
 COPY common/http-tls /src/common/http-tls
 WORKDIR /src/dex-router

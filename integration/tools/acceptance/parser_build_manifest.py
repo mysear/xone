@@ -178,7 +178,8 @@ def checked_go_revision(build_info, role, commit):
 
 def build_environment():
     # Clear inherited compiler overrides and Git exit/status behavior.
-    env = {name: os.environ[name] for name in ('PATH', 'HOME', 'TMPDIR', 'SYSTEMROOT') if name in os.environ}
+    env = {name: os.environ[name]
+           for name in ('PATH', 'HOME', 'TMPDIR', 'SYSTEMROOT', 'RUSTUP_HOME') if name in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS='0',
                GOENV='off', GOTOOLCHAIN='local', GOWORK='off', GOPROXY='off', CGO_ENABLED='0')
     return env
@@ -221,7 +222,15 @@ def check_go_version(version, checkout):
 def native_build_environment(checkout, env):
     host = {'system': sys.platform, 'machine': platform.machine(), 'macos_sdk': None}
     flags = {}
-    if sys.platform == 'darwin':
+    if sys.platform == 'linux':
+        # The locked librdkafka CMake build includes curl headers even with WITH_CURL disabled.
+        compiler = subprocess.run(
+            ['cc', '-fsyntax-only', '-x', 'c', '-'], cwd=checkout, env=env, timeout=30,
+            input=b'#include <openssl/ssl.h>\n#include <curl/curl.h>\n',
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        require(compiler.returncode == 0, 'Linux candidate requires C compiler, OpenSSL and libcurl headers')
+    elif sys.platform == 'darwin':
         xcrun = ['/usr/bin/xcrun', '--sdk', 'macosx']
         sdk = Path(output_of([*xcrun, '--show-sdk-path'], checkout, env)).resolve(strict=True)
         version = output_of([*xcrun, '--show-sdk-version'], checkout, env)

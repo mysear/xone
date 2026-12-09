@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -94,6 +95,21 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'found Go 1\.25\.7; select a locally installed Go 1\.26\.0'):
             builder.check_go_version('go version go1.25.7 darwin/amd64', root)
         builder.check_go_version('go version go1.26.1 darwin/amd64', root)
+
+    def test_container_toolchain_location_is_preserved_without_compiler_overrides(self):
+        with patch.dict(os.environ, {'RUSTUP_HOME': '/usr/local/rustup', 'RUSTFLAGS': '--cfg local_override',
+                                     'RUSTC': '/tmp/unpinned-rustc'}, clear=True):
+            environment = builder.build_environment()
+        self.assertEqual(environment['RUSTUP_HOME'], '/usr/local/rustup')
+        self.assertNotIn('RUSTFLAGS', environment)
+        self.assertNotIn('RUSTC', environment)
+
+    def test_linux_rejects_missing_native_headers_before_build(self):
+        with patch.object(builder.sys, 'platform', 'linux'), \
+                patch.object(builder.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)) as command:
+            with self.assertRaisesRegex(ValueError, 'requires C compiler, OpenSSL and libcurl headers'):
+                builder.native_build_environment(self.directory, {})
+        self.assertIn(b'#include <curl/curl.h>', command.call_args.kwargs['input'])
 
     def test_mac_build_uses_xcrun_sdk_for_cpp_and_bindgen(self):
         sdk = self.directory / 'macOS SDK'
