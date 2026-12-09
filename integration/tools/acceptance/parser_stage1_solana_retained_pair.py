@@ -25,6 +25,7 @@ def validate_pair_observation(approval, observation, window):
     topic_sha256 = window.get('owner_kafka_topic_sha256')
     require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1) and approval['scope'] == SCOPE
             and digest(approval['capture_manifest_sha256']) and native_topic_id(approval['topic_id'])
+            and window.get('owner_kafka_topic_id', approval['topic_id']) == approval['topic_id']
             and approval['capture_manifest_sha256'] == window.get('independent_capture_manifest_sha256')
             == window['capture_manifest_sha256'] and window.get('owner_kafka_publications_verified') is True
             and window.get('owner_journal_transport') == 'kafka'

@@ -642,6 +642,9 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
                        snapshot_refs=[row['snapshot_ref'] for row in capture['published_banks']])
         if 'owner_build' in capture:
             outcome['recorded_capture_owner_build'] = capture['owner_build']
+        if 'deployed_owner' in capture:
+            require(observation.get('deployed_owner_verified') is True, 'PARSER_WINDOW_DEPLOYED_OWNER')
+            outcome['owner_kafka_topic_id'] = observation['owner_kafka_topic_id']
         if expected_pool_ids is not None:
             outcome['expected_scope_sha256'] = expected_scope_digest
             if scope_approval_pin == expected_scope_digest:

@@ -243,7 +243,26 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 
 Solana `capture-native-archive --parser-only` 也接受相同的候选清单和摘要参数，并记录原采集 Parser、审计器、配置和池目录摘要。汇总时固定原 `capture.json`，可以把该次采集记录与候选清单核对。旧归档沿用原数据复验，其采集进程只在原数据已记录构建身份时纳入这项核对。
 
-普通 Solana 父子 Bank 采集通过认证接口读取最近一对已提交的原生 Bank。两条实际 journal 记录的摘要一并写入 `capture.json`，离线复验时逐条与原生封存重放核对。旧 Parser 缺少接口时仍可按当前基线观察。两种方式均要求独立 finalized RPC 见证和原生归档验证。
+已部署的 Solana Parser 使用 `capture-deployed-native-archive`。在能观察该进程 `/proc` 和读取其已封存 WAL 的 Linux 节点运行。采集只读取进程、直连 mTLS API 和封存目录。运行身份、公开配置摘要、正式发布回执和复制的 WAL 都通过复验后，输出可供 `replay-native-capture` 使用的 version 3 归档。
+
+独立批准 `version: 1`、`scope: SOLANA_DEPLOYED_OWNER_CAPTURE` 的 JSON。`manifest_sha256`、`owner_public_hash`、`catalog_sha256` 固定候选、运行配置公开摘要和目录。`chain_key`、`genesis_hash`、`owner_assignment_version` 固定链身份。`owner_origin`、`listener_address` 和 `peer` 固定直连地址、进程监听地址及 `tls_peer_sha256`、`tls_peer_ip`、`tls_peer_port`。`topic_sha256` 是 Kafka topic 名称的摘要，`topic_id` 是物理 Topic UUID。两条发布的序号都须高于 `after_sequence`。
+
+`source` 填公开的 Yellowstone 来源 ID、直连端点和验收预算，保留 `require_native_receipt_details_witness: true`。传入 `failover_sources` 时每项提供 `source_id`、`endpoint` 和 `allow_loopback_plaintext`。`owner_rpc_origins` 记录 owner RPC origins。`witness_origin` 固定独立 finalized RPC 的 origin，`witness_sha256` 固定完整 URL 摘要。采集包保存公开配置投影和摘要，凭据及完整见证 URL 通过本机文件提供。源配置字段见 [采集工具](tools/acceptance/parser_solana_deployed.py)。
+
+```sh
+python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_bank.py capture-deployed-native-archive \
+  --deployment-plan "$plan" --deployment-plan-sha256 "$plan_sha256" \
+  --candidate-build-manifest "$manifest" --candidate-build-manifest-sha256 "$manifest_sha256" \
+  --owner-pid "$host_pid" --archives "$sealed_wal_root" --catalog "$approved_catalog" \
+  --parser-token-file "$token_file" --parser-tls-ca-file "$client_ca" \
+  --parser-tls-cert-file "$client_cert" --parser-tls-key-file "$client_key" \
+  --witness-endpoint-file "$witness_url_file" --expected-scope-pools "$approved_pools" \
+  --auditor "$source_evidence_rust" --output "$new_capture"
+```
+
+范围交接使用 `--expected-scope-handoff`。采集包内的 `references.json` 提供与 `capture.json` 一致的两个发布引用，供下方独立只读 Kafka 取证。严格汇总还会复核独立固定的采集摘要、池范围、Kafka 两条已提交 Unit 和物理 Topic UUID。
+
+普通 Solana 父子 Bank 采集通过认证接口读取最近一对已提交的原生 Bank。两条实际 journal 记录的摘要一并写入 `capture.json`，离线复验时逐条与原生封存重放核对。独立开发采集兼容旧 Parser 的基线接口，部署采集要求正式发布接口。两种方式均要求独立 finalized RPC 见证和原生归档验证。
 
 EVM 状态见证使用两个 HTTPS RPC，由相互独立且不同于该采集用例 Parser 来源的运营方提供。校验拒绝已知同运营方的 Alchemy 和 Blast API 域名被用于重复作证。它按末块哈希核对实际发布池的原合约状态，报告列出已核对的字段。
 

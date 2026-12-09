@@ -8,9 +8,11 @@
 
 第一优先级是首批支持链的区块解析。区块解析、最佳兑换量计算和真实兑换改为按业务流依次完整交付。
 
-### 按业务流依次交付的开发计划（2026-12-08）
+### 按业务流依次交付的开发计划（2026-12-09）
 
 当前推进第 1 阶段。每个阶段先写齐该阶段的代码，再集中运行设计规定的功能和集成验收，修复后以同一提交复验。每轮整理全部已有改动、提交并推送到 `origin/main`。上一阶段完成设计验收后才开启下一阶段的开发。第 2 阶段使用第 1 阶段已验收的解析快照，第 3 阶段使用第 2 阶段已验收的兑换计划。此计划适用于后续排期，历史记录保留原安排。
+
+当前排期锁定在解析封版。优先并行准备 Solana 主网同节点原件、Base 固定高度证明和获批现场环境，有可复验输入的缺口同轮修复与验收。解析负责人以同一候选的严格汇总确认交接条件，随后开启最佳兑换量计算；真实兑换由计算阶段的验收通过触发。
 
 | 阶段 | 实施范围 | 退出条件 |
 |---|---|---|
@@ -27,7 +29,7 @@
 | 封版待办 | 负责人协调的输入 | 复核结果 |
 |---|---|---|
 | Solana Bank 长期留存 | 已实现两套 Rust Parser 与 Agave 的共享卷回收。现场需提供两个可直连的 mTLS 副本、外接导出器和跨区锁互斥证据。 | 长时间导出可持续推进，保护仍被任一实例持有的原始文件，引用状态不可确认时保留。 |
-| Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。 | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
+| Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。通过已部署只读入口采集候选身份、WAL 和连续发布或交接原件，单独保留对应 Kafka 已提交 Unit。 | 重建每个 Bank 并核对连续发布、状态、同一物理 Topic 和范围交接。 |
 | Base Slipstream 旧固定窗口 | 由覆盖两高度的归档节点取得块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明。先将 EIP-1186 原始证明与固定块状态根核对。 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
@@ -872,6 +874,14 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 在 `umask 077` 下集中运行导出器、Parser 请求原子置换和正常 Yellowstone 回归。73 项通过，5 项需要 Router 二进制的用例跳过。 [导出器回归](integration/artifacts/local/parser-round87/bank-regressions.log) · [请求发布回归](integration/artifacts/local/parser-round87/registration-regressions.log) · [Yellowstone 回归](integration/artifacts/local/parser-round87/yellowstone-regressions.log)
 
 已部署副本的发布回执和 Kafka 原始 Unit 可只读取得。严格 Solana 封版仍需把同一实际副本的运行身份、留存 WAL 和这些发布原件合成可复验采集。现行归档封装会启动隔离 owner，部署采集接法归入当前解析阶段。物理共享卷和首批主网组合覆盖待同候选现场验收，当前仍为 13/16。 [Solana 归档入口](integration/tools/acceptance/r01_public_catalog_solana_bank.py) · [Kafka 双 Bank 复验](integration/tools/acceptance/parser_stage1_solana_retained_pair.py)
+
+### 解析阶段集中验收第八十八轮（2026-12-09）
+
+已部署 Solana Parser 可通过只读入口采集连续 Bank 或范围交接。采集核对运行进程及监听器、实际 mTLS 对端、前后公开配置摘要和正式发布回执，只复制对应的封存 WAL。离线入口复验这些原件及候选审计器，重新核对确定的池范围、原生 v5 回执及独立 finalized 响应。采集包使用可移植配置投影，真实 Kafka Topic UUID 在独立留存 Unit 复验时再次核对。 [已部署采集入口](integration/README.md#首批链区块解析窗口) · [只读绑定与封存复制](integration/tools/acceptance/parser_solana_deployed.py)
+
+集中 Python 回归共 373 项通过，14 项按环境条件跳过。定向覆盖真实 mTLS、拒绝其他证书及物理 Topic UUID、超窗响应、候选与配置错配、owner 分配版本错配和跨封存段选择。保留的 R65 version 3 归档使用原 Rust 审计器离线复验通过，slot `5–6`、两池精确范围及 Kafka writer 发布均保持一致。 [Parser 回归](integration/artifacts/local/parser-round88/parser-regressions-final.log) · [Solana 回归](integration/artifacts/local/parser-round88/solana-regressions-final.log) · [旧归档复验](integration/artifacts/local/parser-round88/legacy-r65-replay/evidence.json)
+
+本地用真实回环 mTLS 和 R65 留存的 WAL、原始 RPC 响应及 Kafka 已提交 Unit 完成只读采集和封装，停止采集端后执行离线复验。原 Rust 审计器核对两份 v5 Bank，严格 Kafka 复验匹配物理 Topic UUID 及区间 `[0,3)`、`[4,7)`。25 份原始输入摘要一致，产物未留存凭据。Linux 进程原件由夹具生成，仍需实际 Linux 副本和主网同节点验收。主网覆盖保持 13/16。 [本地链路验收报告](integration/artifacts/local/parser-round88/composed-attachment-final/report.json)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

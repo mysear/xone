@@ -37,6 +37,13 @@ class SolanaRetainedPairTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'PAIR_TOPIC'):
                 validate_pair_observation(self.approval, dict(self.observation, **change), self.window)
 
+    def test_deployed_archive_pins_the_topic_instance(self):
+        self.window['owner_kafka_topic_id'] = self.approval['topic_id']
+        self.assertEqual(validate_pair_observation(self.approval, self.observation, self.window), self.units)
+        self.window['owner_kafka_topic_id'] = 'f' * 32
+        with self.assertRaisesRegex(ValueError, 'PAIR_APPROVAL'):
+            validate_pair_observation(self.approval, self.observation, self.window)
+
     def test_different_producer_or_reused_physical_position_is_rejected(self):
         for change in (dict(producer_epoch=3), dict(begin_offset=6)):
             units = deepcopy(self.units)
