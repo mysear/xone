@@ -32,6 +32,7 @@
 | Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。通过已部署只读入口采集候选身份、WAL 和连续发布或交接原件，单独保留对应 Kafka 已提交 Unit。 | 重建每个 Bank 并核对连续发布、状态、同一物理 Topic 和范围交接。 |
 | Base Slipstream 旧固定窗口 | 归档节点先验证能否提供 `48157126` 的 MessagePasser 证明和 `48157130` 的池状态证明，再按正常 owner 的请求交付固定窗口 `48157125–48157130` 的 EIP-1186 原件。`48157126–48157130` 各块都要复验状态证明。 | 正常 Go owner 逐块以执行状态根核对原始证明，完成固定窗口采集、重启和离线重放。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
+| 空盘且 Kafka 提交已过保留 | 已用实际 PostgreSQL 和 Kafka 复现 Go owner 拒绝启动。恢复需要能核对同一物理 Topic 的最后已提交引用、游标和历史缺口。 | 用新 KV 和当前可信来源恢复快照并登记历史缺口。验证错 Topic、缺提交下界或存在未确认提交时拒绝发布。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
 
 计算需用到但目前仍缺的源状态，归入解析待办。依赖解析交付的公式、路由和执行工作保留在第 2、3 阶段的排期。下方历次工作包和计算优先记录作为既有实现及验证的索引，当前调度以本节为准。
@@ -982,6 +983,16 @@ EVM 切源现场验收使用带原始 Unit 目录的 v3 批准，由候选 Go �
 受控 Solana v5 切源使用本轮观察器、R91 留存的 Rust 测试进程和审计器，以及实际 PostgreSQL 和 Kafka。三个 v3 尾端与两组 v2 留存回执的 COMMIT 摘要、原始 Unit 和跨源账户连续性通过。旧尾端回执仍可诊断重放，复验保留原件缺项。旧编译测试进程单独读取派生 v2 点回执，验收保留未经改写的 v3 原件。新版 Rust 测试断言通过单独编译和运行，完整测试程序因需要重建原生依赖而沿用留存构建。 [Solana 切源报告](integration/artifacts/local/parser-round100/native-solana-payloads-final/report.json) · [Rust 断言检查](integration/artifacts/local/parser-round100/rust-checkpoint-assertion.log)
 
 Go 取证、控制和日志包回归通过，Python 集中回归 422 项通过、15 项按条件跳过。本轮未取得 Base 两个固定高度的归档证明、Solana 主网同节点 Bank 和获批现场原件，主网覆盖保持 13/16。 [Go 回归](integration/artifacts/local/parser-round100/go-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round100/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round100/stage1-launch-regressions.log)
+
+### 解析阶段集中验收第一百零一轮（2026-12-09）
+
+留存 Polygon 原始数据回放中，使用 R82 同一 Linux 发布清单的正常 Go Parser 和 Router 完成快照交付。Parser 通过实际私有 mTLS 连接生成 `manifest.json` 和 `bootstrap.pb`。独立的 R100 观察器从实际 Kafka 保存块 `98088501` 的 v3 回执及原始 Unit，BEGIN 偏移 `12`、下一游标 `15` 与整个区间的后继端一致。Router 用原始文件恢复一个池的快照和图，拒绝篡改一个字节的 Unit 副本。该结果为受控环境，同版证明覆盖两个运行组件。 [原始归档交付报告](integration/artifacts/local/parser-round101/polygon-native-archive/original-checkpoint/result.json) · [原始区间比对](integration/artifacts/local/parser-round101/polygon-native-archive/original-checkpoint/verified-physical-interval-binding.json)
+
+WP08 组合故障已在实际 PostgreSQL 16 和 Kafka 3.9.1 上复现。正常 Go owner 发布受控块 `100` 并在退出时撤权，PG 保留序号 `2`。原 Topic UUID 保持一致，删除保留记录后，Kafka 最早偏移和已提交末端均为 `8`。两个受控 EVM 端点从不同 HTTP 连接返回相同的 finalized 块 `280` 和池状态。空盘正常 Go Parser 获取新租约后以 `JOURNAL_COMMITTED_FLOOR_MISSING` 中止，物理日志和 PG 提交水位未推进。Rust 正常启动路径也有相同的提交下界检查。 [复现报告](integration/artifacts/local/parser-round101/wp08-cold-empty/report.json) · [正常服务启动日志](integration/artifacts/local/parser-round101/wp08-cold-empty/cold-parser.log)
+
+后续同轮实现 Go 和 Rust 的空盘恢复时，需核对最后一个完整提交引用与实际 Topic UUID，以及其物理游标到裁剪后稳定末端的关系，排除 Kafka 已提交而 PostgreSQL 未投影的中断窗口。复验使用本次删除保留记录的场景，并保留缺原件、重建 Topic 和中断窗口的拒绝对照。 [设计 §18.3](XONE_SYSTEM_DESIGN.md#183-丢盘重启与恢复场景) · [设计 WP08](XONE_SYSTEM_DESIGN.md#2810-wp08当前基线归档与head_first空盘恢复)
+
+Base 官方在 12 月 9 日公布的含证明主网快照为 5.1 TB，快照顶端距固定证明窗口约 1,976 万块。默认历史证明窗口为 648 万块。本机存储容量不足以下载该快照，固定窗口继续从已有深度证明的获批归档取得。主网覆盖保持 13/16。 [Base 快照](https://chain.base.org/snapshots) · [Base 证明窗口发布说明](https://github.com/base/base/releases/tag/v1.5.0)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 
