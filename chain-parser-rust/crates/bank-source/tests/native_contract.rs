@@ -228,6 +228,68 @@ fn refs_response(status: &str, body: &str) -> String {
 
 #[cfg(unix)]
 #[test]
+fn shared_exchange_permissions_survive_the_workload_umask() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const CHILD: &str = "XONE_NATIVE_CONTRACT_PERMISSION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 077; exec \"$@\"", "bank-source-permissions"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "shared_exchange_permissions_survive_the_workload_umask", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let directory = Temp::new();
+    let root = &directory.0;
+    let session = "mode-test-gc1";
+    drop(pin_shared_session(root, session).unwrap());
+    let lock_directory = root.join(".xone-retention-locks");
+    assert_eq!(mode(&lock_directory), 0o2770);
+    let stripe = std::fs::read_dir(&lock_directory).unwrap().next().unwrap().unwrap().path();
+    let directory_inode = std::fs::metadata(&lock_directory).unwrap().ino();
+    let stripe_inode = std::fs::metadata(&stripe).unwrap().ino();
+    assert_eq!(mode(&stripe), 0o660);
+    std::fs::set_permissions(&lock_directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&stripe, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(pin_shared_session(root, session).unwrap());
+    assert_eq!(std::fs::metadata(&lock_directory).unwrap().ino(), directory_inode);
+    assert_eq!(std::fs::metadata(&stripe).unwrap().ino(), stripe_inode);
+    assert_eq!(mode(&lock_directory), 0o700);
+    assert_eq!(mode(&stripe), 0o600);
+
+    for shared in [false, true] {
+        let directory = Temp::new();
+        let root = &directory.0;
+        let mut config = source_config(root, 4, 2, None);
+        config.shared_reclamation = shared;
+        request(root, "first");
+        let mut source = Observer::new(config).unwrap();
+        source.genesis("localnet").unwrap();
+        source.observe(write(10)).unwrap();
+        frozen(&mut source, 10);
+        let stale = root.join("first-11-11.tmp");
+        if shared {
+            std::fs::write(&stale, b"previous incomplete publication").unwrap();
+        }
+        source.observe(write(11)).unwrap();
+        assert_eq!(frozen(&mut source, 11)[0].bank.slot, 11);
+        assert_eq!(mode(&root.join("first-11-11.json")), if shared { 0o640 } else { 0o600 });
+        if shared {
+            assert_eq!(std::fs::read(&stale).unwrap(), b"previous incomplete publication");
+            assert_eq!(mode(&stale), 0o600);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn shared_gc_needs_fresh_bridge_authority_and_skips_pinned_stripes() {
     let directory = Temp::new();
     let root = &directory.0;

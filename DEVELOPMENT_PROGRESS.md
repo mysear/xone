@@ -863,6 +863,16 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 原生联验脚本最后一项误将导出文件原始字节摘要与 Parser 的规范化 JSON 摘要比较，在留存文件前退出。已纠正复验脚本，本次没有留存该 Bank 的导出原件用于独立摘要复验。正常路径的回收权限已在本地实测，原生回收用例验证了实际删除。跨节点共享卷锁、长时间主网运行和现场跨区故障仍待验，首批主网覆盖保持 13/16。 [联验完整结果](integration/artifacts/local/parser-round86/shared-native-final/observed-result.json) · [原始运行日志](integration/artifacts/local/parser-round86/shared-native-final.log)
 
+### 解析阶段集中验收第八十七轮（2026-12-09）
+
+复用上一轮六项构建工件完成原生共享卷联验。桥合并两侧 6 个保护哈希，分别暂停任一 Parser 后拒绝授权，恢复后重新授权。PostgreSQL 写者、Kafka `read_committed` 区间 `[40,43)` 与冻结 Bank slot `6`、journal seq `11`、writer epoch `1` 一致。留存的 v5 Bank 文件为 53,917 字节，包含一笔交易。原始字节摘要用于固定导出文件，规范化 JSON 摘要与 Kafka 原生来源回执相符。 [联验报告](integration/artifacts/local/parser-round87/shared-native/report.json) · [原始 Bank](integration/artifacts/local/parser-round87/shared-native/writer-bank-manifest.json) · [独立摘要复验](integration/artifacts/local/parser-round87/shared-native/offline-raw-verification.json)
+
+修复跨 UID 的交换卷文件权限。共享模式在原子发布前将请求和 Bank 文件设为 `0640`，锁目录和分片分别使用 `02770`、`0660`。启动器继续以 `umask 077` 保护私有凭据。隔离 Linux 上两个不同 UID 通过同一 GID 互读实际请求和导出文件，组外读取和直接打开对方文件写入均被拒绝。旧 `0600` 文件无法跨 UID 读取。共享锁持有期间拒绝另一 UID 的排他锁，释放后排他锁成功。 [Linux 双 UID 验证](integration/artifacts/local/parser-round87/linux-two-uid/report.json) · [部署权限](deploy/solana/README.md)
+
+在 `umask 077` 下集中运行导出器、Parser 请求原子置换和正常 Yellowstone 回归。73 项通过，5 项需要 Router 二进制的用例跳过。 [导出器回归](integration/artifacts/local/parser-round87/bank-regressions.log) · [请求发布回归](integration/artifacts/local/parser-round87/registration-regressions.log) · [Yellowstone 回归](integration/artifacts/local/parser-round87/yellowstone-regressions.log)
+
+已部署副本的发布回执和 Kafka 原始 Unit 可只读取得。严格 Solana 封版仍需把同一实际副本的运行身份、留存 WAL 和这些发布原件合成可复验采集。现行归档封装会启动隔离 owner，部署采集接法归入当前解析阶段。物理共享卷和首批主网组合覆盖待同候选现场验收，当前仍为 13/16。 [Solana 归档入口](integration/tools/acceptance/r01_public_catalog_solana_bank.py) · [Kafka 双 Bank 复验](integration/tools/acceptance/parser_stage1_solana_retained_pair.py)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

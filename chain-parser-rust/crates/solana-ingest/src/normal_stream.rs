@@ -251,15 +251,50 @@ impl SourceRegistration {
         self.retention_pin.clone()
     }
     pub(super) fn refresh(&mut self) -> Result<()> {
+        use std::io::Write;
+
         let now = now_ms();
         if self.body["expires_ms"].as_u64().unwrap_or(0) > now.saturating_add(self.ttl / 2) {
             return Ok(());
         }
-        self.body["expires_ms"] = json!(now.saturating_add(self.ttl));
-        let bytes = serde_json::to_vec(&self.body).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
+        let expiry = json!(now.saturating_add(self.ttl));
+        let previous_expiry = std::mem::replace(&mut self.body["expires_ms"], expiry);
         let tmp = self.path.with_extension("request.tmp");
-        std::fs::write(&tmp, bytes).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
-        std::fs::rename(tmp, &self.path).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))
+        let result = (|| {
+            let bytes =
+                serde_json::to_vec(&self.body).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
+            if self.retention_pin.is_none() {
+                std::fs::write(&tmp, bytes).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
+                return std::fs::rename(&tmp, &self.path)
+                    .map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"));
+            }
+
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&tmp)
+                .map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
+            let published = (|| {
+                file.write_all(&bytes)
+                    .map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
+                xone_bank_source::share_exchange_file(&file)
+                    .map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))?;
+                std::fs::rename(&tmp, &self.path).map_err(|_| err("NATIVE_SOURCE_REQUEST_IO"))
+            })();
+            if published.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            published
+        })();
+        if result.is_err() {
+            self.body["expires_ms"] = previous_expiry;
+        }
+        result
     }
 }
 impl Drop for SourceRegistration {
@@ -2297,23 +2332,82 @@ mod registration_tests {
         let directory =
             std::env::temp_dir().join(format!("xone-request-rename-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
-        let path = directory.join("session.request");
-        std::fs::create_dir(&path).unwrap();
-        let mut registration = SourceRegistration {
-            path: path.clone(),
-            body: json!({"expires_ms": 0}),
-            ttl: 1000,
-            retention_pin: None,
-        };
+        for (session, shared) in [("session", false), ("session-gc1", true)]
+            .into_iter()
+            .filter(|(_, shared)| cfg!(unix) || !*shared)
+        {
+            let path = directory.join(format!("{session}.request"));
+            std::fs::create_dir(&path).unwrap();
+            let mut registration = SourceRegistration {
+                path: path.clone(),
+                body: json!({"expires_ms": 0}),
+                ttl: 1000,
+                retention_pin: shared.then(|| {
+                    Arc::new(xone_bank_source::pin_shared_session(&directory, session).unwrap())
+                }),
+            };
 
-        let result = registration.refresh();
-        let temporary = path.with_extension("request.tmp");
-        let wrote_temporary_file = temporary.is_file();
-        drop(registration);
-        let removed_temporary_file = !temporary.exists();
+            let result = registration.refresh();
+            let temporary = path.with_extension("request.tmp");
+            assert_eq!(result.unwrap_err().0, "NATIVE_SOURCE_REQUEST_IO");
+            assert!(path.is_dir());
+            assert_eq!(temporary.is_file(), !shared);
+            assert_eq!(registration.body["expires_ms"], 0);
+            if shared {
+                std::fs::remove_dir(&path).unwrap();
+                registration.refresh().unwrap();
+                assert!(path.is_file());
+            }
+            drop(registration);
+            assert!(!temporary.exists());
+        }
         std::fs::remove_dir_all(directory).unwrap();
+    }
 
-        assert_eq!(result.unwrap_err().0, "NATIVE_SOURCE_REQUEST_IO");
-        assert!(wrote_temporary_file && removed_temporary_file);
+    #[cfg(unix)]
+    #[test]
+    fn request_publication_and_renewals_keep_expected_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory =
+            std::env::temp_dir().join(format!("xone-request-permissions-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let private_probe = directory.join("process-default-mode");
+        std::fs::write(&private_probe, b"").unwrap();
+        let default_mode = mode(&private_probe);
+
+        for (session, shared) in [("session", false), ("session-gc1", true)] {
+            let path = directory.join(format!("{session}.request"));
+            let mut registration = SourceRegistration {
+                path: path.clone(),
+                body: json!({"expires_ms": 0}),
+                ttl: 1000,
+                retention_pin: shared.then(|| {
+                    Arc::new(xone_bank_source::pin_shared_session(&directory, session).unwrap())
+                }),
+            };
+            for sequence in 0..3 {
+                let previous = (sequence > 0).then(|| std::fs::File::open(&path).unwrap());
+                registration.body["expires_ms"] = json!(0);
+                registration.body["sequence"] = json!(sequence);
+                registration.refresh().unwrap();
+
+                assert_eq!(mode(&path), if shared { 0o640 } else { default_mode });
+                let current: Value =
+                    serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
+                assert_eq!(current["sequence"], sequence);
+                assert!(current["expires_ms"].as_u64().unwrap() > 0);
+                assert!(!path.with_extension("request.tmp").exists());
+                if let Some(previous) = previous {
+                    let old: Value = serde_json::from_reader(previous).unwrap();
+                    assert_eq!(old["sequence"], sequence - 1);
+                }
+            }
+            drop(registration);
+            assert!(!path.exists());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

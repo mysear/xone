@@ -12,7 +12,7 @@ use std::{
 };
 pub mod receipt;
 mod retention {
-    use crate::{err, Result};
+    use crate::{err, set_exchange_mode, Result};
     use sha2::{Digest, Sha256};
     use std::{
         fs::{self, File, OpenOptions, TryLockError},
@@ -38,16 +38,22 @@ mod retention {
 
     fn open_stripe(directory: &Path, stripe: u8) -> Result<(File, PathBuf)> {
         let lock_directory = directory.join(LOCK_DIRECTORY);
-        match fs::create_dir(&lock_directory) {
-            Ok(()) => (),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+        let created = match fs::create_dir(&lock_directory) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
             Err(_) => return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO")),
-        }
+        };
         if !fs::symlink_metadata(&lock_directory)
             .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?
             .is_dir()
         {
             return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO"));
+        }
+        if created {
+            let lock_dir = File::open(&lock_directory)
+                .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?;
+            check_named_inode(&lock_dir, &lock_directory, true)?;
+            set_exchange_mode(&lock_dir, 0o2770).map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?;
         }
         let path = lock_directory.join(format!("{stripe:02x}.lock"));
         let options = || {
@@ -56,7 +62,10 @@ mod retention {
             options
         };
         let file = match options().create_new(true).open(&path) {
-            Ok(file) => file,
+            Ok(file) => {
+                set_exchange_mode(&file, 0o660).map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?;
+                file
+            }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 if !fs::symlink_metadata(&path)
                     .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?
@@ -73,25 +82,31 @@ mod retention {
         Ok((file, path))
     }
 
-    #[cfg(unix)]
     pub(super) fn check_inode(file: &File, path: &Path) -> Result<()> {
+        check_named_inode(file, path, false)
+    }
+
+    #[cfg(unix)]
+    fn check_named_inode(file: &File, path: &Path, directory: bool) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
         let opened = file
             .metadata()
             .map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?;
         let named = fs::symlink_metadata(path).map_err(|_| err("NATIVE_SOURCE_SHARED_LOCK_IO"))?;
-        if !opened.is_file()
-            || !named.is_file()
-            || (opened.dev(), opened.ino()) != (named.dev(), named.ino())
-        {
+        let correct_type = if directory {
+            opened.is_dir() && named.is_dir()
+        } else {
+            opened.is_file() && named.is_file()
+        };
+        if !correct_type || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
             return Err(err("NATIVE_SOURCE_SHARED_LOCK_IO"));
         }
         Ok(())
     }
 
     #[cfg(not(unix))]
-    pub(super) fn check_inode(_file: &File, _path: &Path) -> Result<()> {
+    fn check_named_inode(_file: &File, _path: &Path, _directory: bool) -> Result<()> {
         Err(err("NATIVE_SOURCE_SHARED_LOCK_IO"))
     }
 
@@ -140,6 +155,33 @@ pub fn source_error(reason: &str) -> SourceError {
 fn err(reason: &str) -> SourceError {
     source_error(reason)
 }
+
+#[cfg(unix)]
+fn set_exchange_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    if file.metadata()?.permissions().mode() & 0o7777 != mode {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_exchange_mode(_file: &std::fs::File, _mode: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Set the permissions of a newly created request or manifest in a shared
+/// Bank exchange before publishing its pathname. Pass the new file's own handle.
+pub fn share_exchange_file(file: &std::fs::File) -> Result<()> {
+    let error = || err("NATIVE_SOURCE_SHARED_FILE_PERMISSIONS");
+    if !file.metadata().map_err(|_| error())?.is_file() {
+        return Err(error());
+    }
+    set_exchange_mode(file, 0o640).map_err(|_| error())
+}
+
 fn key(value: &str) -> Result<[u8; 32]> {
     bs58::decode(value)
         .into_vec()
@@ -1122,7 +1164,13 @@ impl Observer {
         if *remaining == 0 {
             return Ok(true);
         }
-        atomic_manifest(root, &path, &manifest, self.config.max_bytes)?;
+        atomic_manifest(
+            root,
+            &path,
+            &manifest,
+            self.config.max_bytes,
+            self.config.shared_reclamation,
+        )?;
         *remaining -= 1;
         published.push(manifest);
         Ok(false)
@@ -1591,20 +1639,47 @@ fn manifest_session(path: &Path) -> Option<&str> {
     (!session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then_some(session)
 }
-fn atomic_manifest(root: &std::path::Path, path: &std::path::Path, m: &BankManifest, max: usize) -> Result<()> {
+fn atomic_manifest(root: &Path, path: &Path, m: &BankManifest, max: usize, shared: bool) -> Result<()> {
     let bytes = serde_json::to_vec(m).map_err(|_| err("NATIVE_SOURCE_ENCODING"))?;
     if bytes.len() > max {
         return Err(err("NATIVE_SOURCE_BYTE_BUDGET"));
     }
-    let tmp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(|_| err("NATIVE_SOURCE_IO"))?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| err("NATIVE_SOURCE_IO"))?;
-    std::fs::rename(tmp, path).map_err(|_| err("NATIVE_SOURCE_IO"))?;
-    std::fs::File::open(root)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| err("NATIVE_SOURCE_IO"))
+    let (tmp, mut file) = if shared {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| err("NATIVE_SOURCE_IO"))?
+            .as_nanos();
+        let tmp = path.with_extension(format!("{:x}-{nonce:x}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&tmp).map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        (tmp, file)
+    } else {
+        let tmp = path.with_extension("tmp");
+        let file = std::fs::File::create(&tmp).map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        (tmp, file)
+    };
+    let result = (|| {
+        file.write_all(&bytes).map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        if shared {
+            share_exchange_file(&file)?;
+        }
+        file.sync_all().map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        std::fs::rename(&tmp, path).map_err(|_| err("NATIVE_SOURCE_IO"))?;
+        std::fs::File::open(root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| err("NATIVE_SOURCE_IO"))
+    })();
+    if shared && result.is_err() {
+        // The exclusive open only gives this publisher authority over its own temporary file.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 static OBSERVER: OnceLock<Mutex<Option<Observer>>> = OnceLock::new();
 fn global() -> &'static Mutex<Option<Observer>> {

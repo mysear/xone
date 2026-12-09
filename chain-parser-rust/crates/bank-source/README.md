@@ -96,9 +96,14 @@ source, enable `shared_reclamation` on both Parsers and the exporter, and run th
 [two-peer mTLS reference bridge](../../../deploy/solana/README.md). The bridge
 fetches both reference views for each request and returns `shared_reclamation_version: 1`.
 
-The exchange filesystem must provide advisory locking across its nodes. Keep
-`.xone-retention-locks` and its stripe files in place and writable by the
-exporter and both readers. GC keeps files when a reference read fails, its
+The exchange filesystem must provide advisory locking across its nodes. Set
+the exchange root's group to a GID shared by the exporter and both Parsers and
+enable setgid inheritance on that root. Shared mode publishes requests and
+manifests as `0640` and initializes `.xone-retention-locks` as `02770` with `0660`
+stripe files. If an existing exchange has restrictive modes, correct their
+group and mode in place under the approved retention procedure. Leave each
+lock inode in place. A restart does not change the modes of existing artifacts.
+GC keeps files when a reference read fails, its
 authorization is uncertain, or a reader holds the stripe. Reclaim older unmarked
 files through the authorized workflow after checking both readers' durable
 references. Size the `max_banks` and `max_sessions` directory budget to cover
