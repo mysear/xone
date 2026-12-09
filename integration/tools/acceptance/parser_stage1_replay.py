@@ -155,6 +155,8 @@ def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
         return None, 'SOLANA_WINDOW_UNVERIFIED'
     if not independently_pinned_capture(window):
         return None, 'SOLANA_CAPTURE_NOT_INDEPENDENTLY_PINNED'
+    if 'owner_kafka_topic_id' in window and window.get('deployed_owner_socket_bound') is not True:
+        return None, 'SOLANA_DEPLOYED_OWNER_SOCKET_UNBOUND'
     build = window.get('recorded_capture_owner_build') or {}
     if (window.get('recorded_capture_owner_binding') != 'PINNED_CAPTURE_METADATA_MATCHES'
             or build.get('manifest_sha256') != manifest_sha256

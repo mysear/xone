@@ -645,6 +645,7 @@ def run_solana(path, target, binary, endpoint, expected_scope, expected_scope_di
         if 'deployed_owner' in capture:
             require(observation.get('deployed_owner_verified') is True, 'PARSER_WINDOW_DEPLOYED_OWNER')
             outcome['owner_kafka_topic_id'] = observation['owner_kafka_topic_id']
+            outcome['deployed_owner_socket_bound'] = observation['deployed_owner_socket_bound']
         if expected_pool_ids is not None:
             outcome['expected_scope_sha256'] = expected_scope_digest
             if scope_approval_pin == expected_scope_digest:

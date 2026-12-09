@@ -243,7 +243,7 @@ python3.11 -B integration/tools/acceptance/launch_parser_windows.py \
 
 Solana `capture-native-archive --parser-only` 也接受相同的候选清单和摘要参数，并记录原采集 Parser、审计器、配置和池目录摘要。汇总时固定原 `capture.json`，可以把该次采集记录与候选清单核对。旧归档沿用原数据复验，其采集进程只在原数据已记录构建身份时纳入这项核对。
 
-已部署的 Solana Parser 使用 `capture-deployed-native-archive`。在能观察该进程 `/proc` 和读取其已封存 WAL 的 Linux 节点运行。采集只读取进程、直连 mTLS API 和封存目录。运行身份、公开配置摘要、正式发布回执和复制的 WAL 都通过复验后，输出可供 `replay-native-capture` 使用的 version 3 归档。
+已部署的 Solana Parser 使用 `capture-deployed-native-archive`。在能读取该进程 `/proc/PID/net/tcp*`、`/proc/PID/fd` 和已封存 WAL 的 Linux 节点运行。采集直连副本的 mTLS API。每次握手后、发送 bearer 前，按实际 TCP 四元组核对连接已建立且对应 socket 由指定 Parser PID 持有，支持 Parser 使用通配监听地址。现场使用无地址或端口转写的副本直连路径，Kubernetes 使用实际 Pod 地址及其证书对应的 DNS。运行身份、公开配置、发布回执和复制的 WAL 通过复验后，输出可供 `replay-native-capture` 使用的 version 3 归档。
 
 独立批准 `version: 1`、`scope: SOLANA_DEPLOYED_OWNER_CAPTURE` 的 JSON。`manifest_sha256`、`owner_public_hash`、`catalog_sha256` 固定候选、运行配置公开摘要和目录。`chain_key`、`genesis_hash`、`owner_assignment_version` 固定链身份。`owner_origin`、`listener_address` 和 `peer` 固定直连地址、进程监听地址及 `tls_peer_sha256`、`tls_peer_ip`、`tls_peer_port`。`topic_sha256` 是 Kafka topic 名称的摘要，`topic_id` 是物理 Topic UUID。两条发布的序号都须高于 `after_sequence`。
 
@@ -260,7 +260,7 @@ python3.11 -B integration/tools/acceptance/r01_public_catalog_solana_bank.py cap
   --auditor "$source_evidence_rust" --output "$new_capture"
 ```
 
-范围交接使用 `--expected-scope-handoff`。采集包内的 `references.json` 提供与 `capture.json` 一致的两个发布引用，供下方独立只读 Kafka 取证。严格汇总还会复核独立固定的采集摘要、池范围、Kafka 两条已提交 Unit 和物理 Topic UUID。
+范围交接使用 `--expected-scope-handoff`。采集包内的 `references.json` 提供与 `capture.json` 一致的两个发布引用，供下方独立只读 Kafka 取证。严格汇总复核独立固定的采集摘要、池范围、Kafka 两条已提交 Unit 和物理 Topic UUID。部署附件 version 2 同时保留两次配置读取及发布连接的内核归属记录。早期 version 1 附件仍可离线复验，部署候选的严格封版需要补采这份连接归属证据。
 
 普通 Solana 父子 Bank 采集通过认证接口读取最近一对已提交的原生 Bank。两条实际 journal 记录的摘要一并写入 `capture.json`，离线复验时逐条与原生封存重放核对。独立开发采集兼容旧 Parser 的基线接口，部署采集要求正式发布接口。两种方式均要求独立 finalized RPC 见证和原生归档验证。
 

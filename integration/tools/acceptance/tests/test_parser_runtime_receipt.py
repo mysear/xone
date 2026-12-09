@@ -3,11 +3,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -105,6 +107,107 @@ class ParserRuntimeReceiptTests(unittest.TestCase):
         changed = artifact(self.candidate_path, self.candidate)
         self.assert_rejected(self.verify(digest), 'build manifest SHA-256 did not match')
         self.assert_rejected(self.verify(digest, candidate_digest=changed), 'runtime receipt candidate mismatch')
+
+    def test_offline_accepted_socket_binds_exact_process_and_server(self):
+        process = self.offline_observation()['process']
+        observation = dict(process={key: value for key, value in process.items() if key != 'socket_inode'},
+                           socket_inode=18, local=dict(address=LOOPBACK, port=8062),
+                           remote=dict(address=LOOPBACK, port=16000))
+        self.assertEqual(runtime.validate_accepted_socket(observation, process, LOOPBACK, 8062), observation)
+        with self.assertRaisesRegex(ValueError, 'process mismatch'):
+            runtime.validate_accepted_socket(observation, dict(process, start_ticks=101), LOOPBACK, 8062)
+        with self.assertRaisesRegex(ValueError, 'invalid accepted TCP inode'):
+            runtime.validate_accepted_socket(dict(observation, socket_inode=process['socket_inode']),
+                                             process, LOOPBACK, 8062)
+        with self.assertRaisesRegex(ValueError, 'endpoint mismatch'):
+            runtime.validate_accepted_socket(observation, process, LOOPBACK, 8063)
+        mapped = dict(observation, local=dict(observation['local'], address='::ffff:127.0.0.1'))
+        with self.assertRaisesRegex(ValueError, 'noncanonical accepted TCP address'):
+            runtime.validate_accepted_socket(mapped, process, LOOPBACK, 8062)
+
+    def test_accepted_socket_requires_unique_established_tuple_and_descriptor(self):
+        process = self.receipt_path.parent / 'process'
+        network = process / 'net'
+        network.mkdir(parents=True)
+        descriptors = process / 'fd'
+        descriptors.mkdir()
+
+        def endpoint(address, port):
+            packed = ipaddress.ip_address(address).packed
+            kernel = b''.join(int.from_bytes(packed[i:i + 4], 'big').to_bytes(4, sys.byteorder)
+                              for i in range(0, len(packed), 4))
+            return f'{kernel.hex().upper()}:{port:04X}'
+
+        def entry(local, remote, state, inode):
+            return f'0: {endpoint(*local)} {endpoint(*remote)} {state} 0 0 0 0 0 {inode}\n'
+
+        server, client = ('127.0.0.1', 8062), ('127.0.0.1', 16000)
+        mapped_server, mapped_client = ('::ffff:127.0.0.1', 8062), ('::ffff:127.0.0.1', 16000)
+        native = 'header\n' + entry(client, server, '01', 71) + entry(server, client, '06', 72)
+        (network / 'tcp').write_text(native)
+        (network / 'tcp6').write_text('header\n' + entry(mapped_server, mapped_client, '01', 73))
+        local, remote = runtime.connection_endpoint(server), runtime.connection_endpoint(client)
+        self.assertEqual(runtime.connection_endpoint((*mapped_server, 0, 0)), local)
+        with self.assertRaisesRegex(ValueError, 'invalid connected TCP endpoint scope'):
+            runtime.connection_endpoint(('fe80::1', 8062, 0, 2))
+        with self.assertRaisesRegex(ValueError, 'process does not hold a unique'):
+            runtime.accepted_socket(process, local, remote)
+        (descriptors / '7').symlink_to('socket:[73]')
+        self.assertEqual(runtime.accepted_socket(process, local, remote), (73, '7'))
+
+        alias = descriptors / '8'
+        alias.symlink_to('socket:[73]')
+        with self.assertRaisesRegex(ValueError, 'process does not hold a unique'):
+            runtime.accepted_socket(process, local, remote)
+        alias.unlink()
+        (network / 'tcp').write_text(native + entry(server, client, '01', 74))
+        with self.assertRaisesRegex(ValueError, 'accepted TCP socket is missing or ambiguous'):
+            runtime.accepted_socket(process, local, remote)
+
+        server6, client6 = ('2001:db8::1', 8062), ('2001:db8::2', 16000)
+        (network / 'tcp6').write_text('header\n' + entry(server6, client6, '01', 73))
+        self.assertEqual(runtime.accepted_socket(process, runtime.connection_endpoint(server6),
+                                                 runtime.connection_endpoint(client6)), (73, '7'))
+
+    @unittest.skipUnless(platform.system() == 'Linux', 'accepted socket capture requires Linux /proc')
+    def test_linux_accepted_socket_belongs_to_accepting_process(self):
+        listener = subprocess.Popen(
+            [sys.executable, '-B', '-c',
+             'import socket,sys\n'
+             'with socket.socket() as listener:\n'
+             '    listener.bind(("0.0.0.0", 0))\n'
+             '    listener.listen()\n'
+             '    print(listener.getsockname()[1], flush=True)\n'
+             '    client, _ = listener.accept()\n'
+             '    with client:\n'
+             '        print("accepted", flush=True)\n'
+             '        sys.stdin.buffer.read(1)\n'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        try:
+            self.assertTrue(select.select([listener.stdout], [], [], 8)[0])
+            port = int(listener.stdout.readline())
+            with socket.create_connection((LOOPBACK, port), timeout=4) as client:
+                self.assertTrue(select.select([listener.stdout], [], [], 8)[0])
+                self.assertEqual(listener.stdout.readline(), b'accepted\n')
+                endpoints = dict(server_endpoint=client.getpeername(), client_endpoint=client.getsockname())
+                accepted = runtime.capture_accepted_socket(listener.pid, **endpoints)
+                proc = Path('/proc')
+                process = dict(pid=listener.pid, **runtime.process_identity(
+                    proc, proc / str(listener.pid), runtime.listener_address('0.0.0.0'), port))
+                self.assertEqual(runtime.validate_accepted_socket(accepted, process, LOOPBACK, port), accepted)
+                self.assertEqual(accepted['remote'], dict(address=LOOPBACK, port=client.getsockname()[1]))
+                with self.assertRaisesRegex(ValueError, 'process does not hold a unique'):
+                    runtime.capture_accepted_socket(os.getpid(), **endpoints)
+        finally:
+            listener.stdin.close()
+            try:
+                listener.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                listener.kill()
+                listener.wait(timeout=4)
+            finally:
+                listener.stdout.close()
 
     @unittest.skipUnless(platform.system() == 'Linux', 'live listener capture uses the Linux /proc filesystem')
     def test_linux_capture_requires_actual_listener_pid_and_candidate_role(self):

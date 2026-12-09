@@ -2843,6 +2843,7 @@ def verify_parser_capture(directory, auditor, witness_endpoint, config, capture,
     if attachment_transport is not None:
         result['verification']['owner_kafka_topic_id'] = attachment_transport['topic_id']
         result['verification']['deployed_owner_verified'] = True
+        result['verification']['deployed_owner_socket_bound'] = attachment_transport['socket_bound']
     result['consecutive_predecessor'] = predecessor
     result['capture'] = capture
     return result

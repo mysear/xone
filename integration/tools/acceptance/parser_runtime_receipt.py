@@ -19,6 +19,7 @@ from parser_build_manifest import is_hex, read_build_manifest, require, stream_i
 ROLES = ('go-parser', 'rust-parser', 'dex-router')
 SCOPE = 'LINUX_CANDIDATE_LISTENER_OBSERVATION'
 MAX_RECEIPT_BYTES = 4096
+PROCESS_IDENTITY_FIELDS = ('boot_id', 'start_ticks', 'network_namespace', 'pid_namespace', 'namespace_pid')
 
 
 def listener_address(value):
@@ -57,25 +58,131 @@ def listening_socket(process, address, port):
     require(len(candidates) == 1, 'listener is missing or ambiguous in the process network namespace')
     inode = candidates[0]
     require(inode > 0, 'invalid listener inode')
+    require(next(socket_descriptors(process, inode), None) is not None,
+            'process does not hold the selected listener')
+    return inode
+
+
+def socket_descriptors(process, inode):
     socket = f'socket:[{inode}]'
     for descriptor in (process / 'fd').iterdir():
         try:
             if os.readlink(descriptor) == socket:
-                return inode
+                yield descriptor.name
         except FileNotFoundError:
             continue  # An unrelated descriptor closed during enumeration.
-    raise ValueError('process does not hold the selected listener')
 
 
-def process_identity(proc, process, address, port):
+def process_namespace_identity(proc, process):
     # /proc/PID/stat field 2 is parenthesized and can itself contain spaces and parentheses.
     start_ticks = int((process / 'stat').read_bytes().rsplit(b')', 1)[1].split()[19])
     with (process / 'status').open('rb') as stream:
         namespace_pid = next(int(line.split()[-1]) for line in stream if line.startswith(b'NSpid:'))
     boot_id = (proc / 'sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
     return dict(boot_id=boot_id, start_ticks=start_ticks, network_namespace=(process / 'ns/net').stat().st_ino,
-                pid_namespace=(process / 'ns/pid').stat().st_ino, namespace_pid=namespace_pid,
-                socket_inode=listening_socket(process, address, port))
+                pid_namespace=(process / 'ns/pid').stat().st_ino, namespace_pid=namespace_pid)
+
+
+def process_identity(proc, process, address, port):
+    return dict(process_namespace_identity(proc, process), socket_inode=listening_socket(process, address, port))
+
+
+def connection_ip(address):
+    return getattr(address, 'ipv4_mapped', None) or address
+
+
+def connection_endpoint(endpoint):
+    require(isinstance(endpoint, (tuple, list)) and len(endpoint) in (2, 4)
+            and isinstance(endpoint[0], str) and type(endpoint[1]) is int and 1 <= endpoint[1] <= 65535,
+            'invalid connected TCP endpoint')
+    address = ipaddress.ip_address(endpoint[0])
+    require(getattr(address, 'scope_id', None) is None and (len(endpoint) == 2 or
+            address.version == 6 and type(endpoint[2]) is int and 0 <= endpoint[2] <= 0xfffff
+            and type(endpoint[3]) is int and endpoint[3] == 0), 'invalid connected TCP endpoint scope')
+    address = connection_ip(address)
+    require(not address.is_unspecified and not address.is_multicast, 'connected TCP endpoint requires a unicast address')
+    return address, endpoint[1]
+
+
+def established_socket_inodes(table, family, local, remote):
+    with table.open(encoding='ascii') as stream:
+        next(stream)
+        for line in stream:
+            fields = line.split()
+            require(len(fields) >= 10, 'invalid kernel TCP entry')
+            if fields[3] != '01':  # TCP_ESTABLISHED
+                continue
+            local_address, local_port = fields[1].split(':')
+            remote_address, remote_port = fields[2].split(':')
+            if ((int(local_port, 16), int(remote_port, 16)) == (local[1], remote[1])
+                    and connection_ip(linux_address(local_address, family)) == local[0]
+                    and connection_ip(linux_address(remote_address, family)) == remote[0]):
+                yield int(fields[9])
+
+
+def accepted_socket(process, local, remote):
+    network = process / 'net'
+    candidates = []
+    if local[0].version == 4:
+        candidates.extend(established_socket_inodes(network / 'tcp', 4, local, remote))
+    try:
+        # An IPv4 connection can be accepted on a dual-stack IPv6 listener.
+        candidates.extend(established_socket_inodes(network / 'tcp6', 6, local, remote))
+    except FileNotFoundError:
+        if local[0].version != 4:
+            raise
+    require(len(candidates) == 1 and candidates[0] > 0, 'accepted TCP socket is missing or ambiguous')
+    inode = candidates[0]
+    descriptors = list(socket_descriptors(process, inode))
+    require(len(descriptors) == 1, 'process does not hold a unique accepted TCP descriptor')
+    return inode, descriptors[0]
+
+
+def capture_accepted_socket(pid, *, server_endpoint, client_endpoint):
+    """Bind a connected client's exact TCP endpoints to a server process and its accepted descriptor."""
+    require(platform.system() == 'Linux', 'accepted socket capture requires Linux /proc')
+    require(type(pid) is int and pid > 0, 'invalid process ID')
+    local, remote = connection_endpoint(server_endpoint), connection_endpoint(client_endpoint)
+    require(local[0].version == remote[0].version and local != remote, 'invalid connected TCP endpoints')
+    proc = Path('/proc')
+    process = proc / str(pid)
+    identity = process_namespace_identity(proc, process)
+    inode, descriptor = accepted_socket(process, local, remote)
+    require((inode, descriptor) == accepted_socket(process, local, remote)
+            and identity == process_namespace_identity(proc, process),
+            'process or accepted TCP socket changed during capture')
+    return dict(process=dict(pid=pid, **identity), socket_inode=inode,
+                local=dict(address=str(local[0]), port=local[1]), remote=dict(address=str(remote[0]), port=remote[1]))
+
+
+def validate_accepted_socket(observation, process, server_ip, server_port):
+    """Bind the accepted socket projection to an existing runtime process and observed server endpoint."""
+    require(isinstance(observation, dict) and observation.keys() == {'process', 'socket_inode', 'local', 'remote'},
+            'invalid accepted TCP socket observation')
+    identity = observation['process']
+    fields = {'pid', *PROCESS_IDENTITY_FIELDS}
+    require(isinstance(identity, dict) and identity.keys() == fields
+            and isinstance(identity['boot_id'], str)
+            and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', identity['boot_id'])
+            and all(type(identity[key]) is int and identity[key] > 0 for key in fields - {'boot_id'})
+            and isinstance(process, dict) and all(identity[key] == process.get(key) for key in fields),
+            'accepted TCP socket process mismatch')
+    inode = observation['socket_inode']
+    require(type(inode) is int and inode > 0 and inode != process.get('socket_inode'),
+            'invalid accepted TCP inode')
+    ends = []
+    for role in ('local', 'remote'):
+        endpoint = observation[role]
+        require(isinstance(endpoint, dict) and endpoint.keys() == {'address', 'port'},
+                'invalid accepted TCP endpoint')
+        address, port = connection_endpoint((endpoint['address'], endpoint['port']))
+        require(endpoint['address'] == str(address), 'noncanonical accepted TCP address')
+        ends.append((address, port))
+    local, remote = ends
+    require(local[0].version == remote[0].version and local != remote
+            and local == connection_endpoint((server_ip, server_port)),
+            'accepted TCP socket endpoint mismatch')
+    return observation
 
 
 def executable_stamp(info):

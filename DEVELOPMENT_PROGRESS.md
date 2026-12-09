@@ -8,7 +8,7 @@
 
 第一优先级是首批支持链的区块解析。区块解析、最佳兑换量计算和真实兑换改为按业务流依次完整交付。
 
-### 按业务流依次交付的开发计划（2026-12-09）
+### 按业务流依次交付的开发计划（2026-12-08）
 
 当前推进第 1 阶段。每个阶段先写齐该阶段的代码，再集中运行设计规定的功能和集成验收，修复后以同一提交复验。每轮整理全部已有改动、提交并推送到 `origin/main`。上一阶段完成设计验收后才开启下一阶段的开发。第 2 阶段使用第 1 阶段已验收的解析快照，第 3 阶段使用第 2 阶段已验收的兑换计划。此计划适用于后续排期，历史记录保留原安排。
 
@@ -882,6 +882,14 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 集中 Python 回归共 373 项通过，14 项按环境条件跳过。定向覆盖真实 mTLS、拒绝其他证书及物理 Topic UUID、超窗响应、候选与配置错配、owner 分配版本错配和跨封存段选择。保留的 R65 version 3 归档使用原 Rust 审计器离线复验通过，slot `5–6`、两池精确范围及 Kafka writer 发布均保持一致。 [Parser 回归](integration/artifacts/local/parser-round88/parser-regressions-final.log) · [Solana 回归](integration/artifacts/local/parser-round88/solana-regressions-final.log) · [旧归档复验](integration/artifacts/local/parser-round88/legacy-r65-replay/evidence.json)
 
 本地用真实回环 mTLS 和 R65 留存的 WAL、原始 RPC 响应及 Kafka 已提交 Unit 完成只读采集和封装，停止采集端后执行离线复验。原 Rust 审计器核对两份 v5 Bank，严格 Kafka 复验匹配物理 Topic UUID 及区间 `[0,3)`、`[4,7)`。25 份原始输入摘要一致，产物未留存凭据。Linux 进程原件由夹具生成，仍需实际 Linux 副本和主网同节点验收。主网覆盖保持 13/16。 [本地链路验收报告](integration/artifacts/local/parser-round88/composed-attachment-final/report.json)
+
+### 解析阶段集中验收第八十九轮（2026-12-09）
+
+部署 Solana Parser 使用通配地址时，原采集分别核对监听 PID 和 TLS 对端，无法证明两者属于同一副本。新版本在每次 mTLS 握手后、发送 bearer 前，使用内核中的已连接 TCP 四元组、socket inode 及 `/proc/PID/fd` 核对实际响应进程。离线逐条复验两次公开配置和正式发布的连接归属。旧版部署附件可保留为离线证据，严格候选封版要求重新采集连接归属。 [Linux 进程取证](integration/tools/acceptance/parser_runtime_receipt.py) · [严格复验](integration/tools/acceptance/parser_stage1_replay.py)
+
+macOS 上集中回归 379 项通过、15 项按环境条件跳过。隔离 Linux 的 6 项运行身份回归全部通过，补验了 macOS 跳过的真实 accepted socket 用例。R88 留存的部署附件仍可复验原始 Bank，报告明确标记连接归属未验证。 [Parser 回归](integration/artifacts/local/parser-round89/parser-regressions.log) · [Solana 回归](integration/artifacts/local/parser-round89/solana-regressions.log) · [Linux 回归](integration/artifacts/local/parser-round89/runtime-linux-final.log) · [旧附件复验](integration/artifacts/local/parser-round89/v1-replay/evidence.json)
+
+隔离 Linux 的两个实际监听进程可分别取得进程原件。错传持有通配监听的 PID 时，mTLS 完成后、HTTP 及 bearer 发送前即拒绝。使用正确 PID 采集，停止监听端后用原始 R65 WAL、RPC 响应和 Kafka Unit 复验。Linux Rust 审计器核对 slot `5–6`、物理 Topic 与两条已提交记录，25 项原件摘要一致。首轮搬运生成的 macOS 元数据被严格原件清单拒绝，使用无附加文件的搬运方式后复验通过。TLS 服务为受控回放夹具，Linux 内核进程证据为实际观测。现场主网副本与其余解析门槛仍待验，主网覆盖为 13/16。 [Linux 链路报告](integration/artifacts/local/parser-round89/linux-accepted-socket-clean-transfer/evidence/report.json) · [错传 PID 原件](integration/artifacts/local/parser-round89/linux-accepted-socket-clean-transfer/evidence/wrong-pid-outcome.json)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

@@ -130,17 +130,24 @@ class DeployedOwnerReaderTests(unittest.TestCase):
         cls.server_sha = sha256(ssl.PEM_cert_to_DER_cert((cls.root / 'server.pem').read_text())).hexdigest()
         cls.client_sha = sha256(ssl.PEM_cert_to_DER_cert((cls.root / 'client.pem').read_text())).hexdigest()
 
-    def reader(self, server, **overrides):
+    def reader(self, server, *, observe_socket=None, **overrides):
         peer = dict(tls_peer_sha256=self.server_sha, tls_peer_ip='127.0.0.1', tls_peer_port=server.server_port)
         peer.update(overrides)
-        return DeployedOwnerReader(f'https://localhost:{server.server_port}', TOKEN, self.tls, peer), peer
+        if observe_socket is None:
+            def observe_socket(*, server_endpoint, client_endpoint):
+                self.assertEqual(server_endpoint, ('127.0.0.1', server.server_port))
+                self.assertEqual(client_endpoint[0], '127.0.0.1')
+                return dict(server_port=server_endpoint[1], client_port=client_endpoint[1])
+        return DeployedOwnerReader(f'https://localhost:{server.server_port}', TOKEN, self.tls, peer, observe_socket), peer
 
     def assert_wire(self, wire, path, body, peer):
         self.assertEqual(wire['status'], 200)
         self.assertEqual(wire['request'], path)
         self.assertEqual(base64.b64decode(wire['body_base64'], validate=True), body)
         self.assertGreater(wire['started_unix_ns'], 0)
-        self.assertGreaterEqual(wire['finished_unix_ns'], wire['started_unix_ns'])
+        self.assertLessEqual(wire['started_unix_ns'], wire['socket_observed_unix_ns'])
+        self.assertLessEqual(wire['socket_observed_unix_ns'], wire['finished_unix_ns'])
+        self.assertEqual(wire['accepted_socket']['server_port'], peer['tls_peer_port'])
         for key, value in peer.items():
             self.assertEqual(wire[key], value)
         self.assertNotIn(TOKEN, json.dumps(wire))
@@ -191,6 +198,18 @@ class DeployedOwnerReaderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reader(PAIR_ROUTE, 1, 64)
             self.assertEqual([path for path, _, _ in server.requests], [CONFIG_ROUTE, PAIR_ROUTE])
+
+    def test_wrong_process_refuses_after_tls_before_sending_bearer(self):
+        with deployed_endpoint(self.root) as server:
+            def wrong_process(*, server_endpoint, client_endpoint):
+                self.assertEqual(server_endpoint[1], server.server_port)
+                self.assertGreater(client_endpoint[1], 0)
+                raise ValueError('process does not hold the accepted TCP socket')
+
+            reader, _ = self.reader(server, observe_socket=wrong_process)
+            with self.assertRaisesRegex(ValueError, 'does not hold the accepted TCP socket'):
+                reader.sample_config('opening')
+            self.assertEqual(server.requests, [])
 
 
 class DeployedSolanaArchiveTests(unittest.TestCase):
@@ -299,12 +318,17 @@ class DeployedSolanaAttachmentTests(unittest.TestCase):
                       listener=dict(address=self.plan['listener_address'], port=peer['tls_peer_port']),
                       observation_unix_ns=[100, 110])
         after = dict(copy.deepcopy(before), observation_unix_ns=[320, 330])
+        identity = {key: value for key, value in before['process'].items() if key != 'socket_inode'}
 
         def wire(path, payload, started, finished):
+            socket = dict(process=copy.deepcopy(identity), socket_inode=started,
+                          local=dict(address=peer['tls_peer_ip'], port=peer['tls_peer_port']),
+                          remote=dict(address='192.0.2.16', port=20000 + started))
             return dict(peer, request=path, status=200, started_unix_ns=started, finished_unix_ns=finished,
+                        socket_observed_unix_ns=started + 1, accepted_socket=socket,
                         body_base64=base64.b64encode(encode(payload)).decode('ascii'))
 
-        self.attachment = dict(version=1, before=before, after=after,
+        self.attachment = dict(version=2, before=before, after=after,
                                opening=wire(CONFIG_ROUTE, CONFIG, 120, 130),
                                publication=wire(PAIR_ROUTE, self.publication, 200, 210),
                                closing=wire(CONFIG_ROUTE, CONFIG, 300, 310))
@@ -320,7 +344,8 @@ class DeployedSolanaAttachmentTests(unittest.TestCase):
     def test_candidate_bracket_and_kafka_physical_topic_join(self):
         verified = self.verify()
         self.assertEqual(verified, dict(approval_sha256=sha256(encode(self.plan)).hexdigest(),
-                                        topic_sha256=self.plan['topic_sha256'], topic_id=self.plan['topic_id']))
+                                        topic_sha256=self.plan['topic_sha256'], topic_id=self.plan['topic_id'],
+                                        socket_bound=True))
         capture_pin = '1' * 64
         refs = [row['snapshot_ref'] for row in self.observations]
         window = dict(owner_kafka_topic_sha256=verified['topic_sha256'], owner_kafka_topic_id=verified['topic_id'],
@@ -350,6 +375,31 @@ class DeployedSolanaAttachmentTests(unittest.TestCase):
                 changed = copy.deepcopy(self.attachment)
                 changed[section][field] = value
                 self.verify(attachment=changed)
+
+    def test_requires_each_recorded_tls_socket_to_belong_to_the_bracketed_pid(self):
+        for section in ('opening', 'publication', 'closing'):
+            with self.subTest(section=section):
+                changed = copy.deepcopy(self.attachment)
+                socket = changed[section]['accepted_socket']
+                socket['process']['network_namespace'] += 1
+                with self.assertRaisesRegex(ValueError, 'accepted TCP socket process mismatch'):
+                    self.verify(attachment=changed)
+        changed = copy.deepcopy(self.attachment)
+        changed['publication']['accepted_socket']['local']['address'] = '192.0.2.17'
+        with self.assertRaisesRegex(ValueError, 'accepted TCP socket endpoint mismatch'):
+            self.verify(attachment=changed)
+        changed = copy.deepcopy(self.attachment)
+        changed['publication']['socket_observed_unix_ns'] = 211
+        with self.assertRaisesRegex(ValueError, 'native-deployed-socket-time'):
+            self.verify(attachment=changed)
+
+    def test_legacy_attachment_replays_without_a_socket_binding(self):
+        legacy = copy.deepcopy(self.attachment)
+        legacy['version'] = 1
+        for key in ('opening', 'publication', 'closing'):
+            legacy[key].pop('accepted_socket')
+            legacy[key].pop('socket_observed_unix_ns')
+        self.assertFalse(self.verify(attachment=legacy)['socket_bound'])
 
     def test_rejects_different_candidate_or_config_projection(self):
         with self.assertRaisesRegex(ValueError, 'native-deployed-build-binding'):

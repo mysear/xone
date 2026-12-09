@@ -30,6 +30,7 @@ SOURCE_FIELDS = {'archive_retention', 'catalog_discovery', 'failover_sources', '
                  'require_native_receipt_witness', 'require_native_receipt_details_witness'}
 FAILOVER_FIELDS = {'endpoint', 'source_id', 'allow_loopback_plaintext'}
 WIRE_FIELDS = {*PEER_FIELDS, 'status', 'request', 'started_unix_ns', 'finished_unix_ns', 'body_base64'}
+SOCKET_WIRE_FIELDS = {'accepted_socket', 'socket_observed_unix_ns'}
 ATTACHMENT_FIELDS = {'version', 'plan_sha256', 'before', 'after', 'opening', 'closing', 'publication'}
 CONFIG_FIELDS = {'release', 'public_hash', 'economic_hash'}
 PLAN_LIMIT = 128 << 10
@@ -100,11 +101,12 @@ def validate_plan(plan, manifest_sha256):
 
 
 class DeployedOwnerReader:
-    def __init__(self, origin, token, tls, peer):
+    def __init__(self, origin, token, tls, peer, observe_socket):
         self.origin = urlsplit(check_origin(origin, https=True))
         self.token = token
         self.context = tls.context()
         self.peer = peer
+        self.observe_socket = observe_socket
         self.opening = self.closing = self.publication = None
 
     def exchange(self, path, timeout, limit):
@@ -117,6 +119,9 @@ class DeployedOwnerReader:
                 connection.connect()
                 peer = owner_tls_peer(connection.sock)
                 require(peer == self.peer, 'native-deployed-tls-peer')
+                accepted = self.observe_socket(server_endpoint=connection.sock.getpeername(),
+                                               client_endpoint=connection.sock.getsockname())
+                observed = time.time_ns()
                 connection.request('GET', path, headers={'Authorization': f'Bearer {self.token}', 'Connection': 'close'})
                 with connection.getresponse() as response:
                     require(not 300 <= response.status < 400, 'native-deployed-redirect')
@@ -126,7 +131,8 @@ class DeployedOwnerReader:
             finally:
                 connection.close()
         finished = time.time_ns()
-        return status, body, dict(request=path, status=status, started_unix_ns=start, finished_unix_ns=finished, **peer)
+        return status, body, dict(request=path, status=status, started_unix_ns=start, finished_unix_ns=finished,
+                                  accepted_socket=accepted, socket_observed_unix_ns=observed, **peer)
 
     @staticmethod
     def wire(metadata, body):
@@ -219,13 +225,21 @@ def copy_sealed_pair(directory, banks):
     return tuple(replace(bank, segment=destinations[bank.segment]) for bank in banks)
 
 
-def wire_body(wire, peer, path, limit, first, last):
-    require(isinstance(wire, dict) and wire.keys() == WIRE_FIELDS and wire['status'] == 200
+def wire_body(wire, peer, path, limit, first, last, runtime):
+    fields = WIRE_FIELDS if runtime is None else WIRE_FIELDS | SOCKET_WIRE_FIELDS
+    require(isinstance(wire, dict) and wire.keys() == fields and wire['status'] == 200
             and wire['request'] == path and all(wire[key] == peer[key] for key in PEER_FIELDS)
             and type(wire['started_unix_ns']) is int and type(wire['finished_unix_ns']) is int
             and first <= wire['started_unix_ns'] <= wire['finished_unix_ns'] <= last
             and isinstance(wire['body_base64'], str) and len(wire['body_base64']) <= 4 * ((limit + 2) // 3),
             'native-deployed-wire')
+    if runtime is not None:
+        from parser_runtime_receipt import validate_accepted_socket
+
+        observed = wire['socket_observed_unix_ns']
+        require(type(observed) is int and wire['started_unix_ns'] <= observed <= wire['finished_unix_ns'],
+                'native-deployed-socket-time')
+        validate_accepted_socket(wire['accepted_socket'], runtime['process'], peer['tls_peer_ip'], peer['tls_peer_port'])
     body = base64.b64decode(wire['body_base64'], validate=True)
     require(len(body) <= limit, 'native-deployed-response-size')
     return json.loads(body, object_pairs_hook=unique_object)
@@ -239,7 +253,7 @@ def verify_attachment(directory, capture, owner, build, observations, records, e
 
     _, artifact = read_pinned(directory / 'owner-attachment.json', capture['deployed_owner']['sha256'], ATTACHMENT_LIMIT)
     require(isinstance(artifact, dict) and artifact.keys() == ATTACHMENT_FIELDS and type(artifact['version']) is int
-            and artifact['version'] == 1, 'native-deployed-attachment')
+            and artifact['version'] in (1, 2), 'native-deployed-attachment')
     _, plan = read_pinned(directory / 'deployment-plan.json', artifact['plan_sha256'], PLAN_LIMIT)
     candidate = read_build_manifest(directory / 'candidate-manifest.json', build['manifest_sha256'])
     validate_plan(plan, build['manifest_sha256'])
@@ -258,8 +272,9 @@ def verify_attachment(directory, capture, owner, build, observations, records, e
     (first, last, _, _), = approved_periods(
         [dict(plan['peer'], before_sha256=receipt_pins['before'], after_sha256=receipt_pins['after'])],
         {receipt_pins[name]: value for name, value in receipts.items()}, 'rust-parser')
-    opening = wire_body(artifact['opening'], plan['peer'], '/internal/config', CONFIG_LIMIT, first, last)
-    closing = wire_body(artifact['closing'], plan['peer'], '/internal/config', CONFIG_LIMIT, first, last)
+    runtime = receipts['before'] if artifact['version'] == 2 else None
+    opening = wire_body(artifact['opening'], plan['peer'], '/internal/config', CONFIG_LIMIT, first, last, runtime)
+    closing = wire_body(artifact['closing'], plan['peer'], '/internal/config', CONFIG_LIMIT, first, last, runtime)
     require(isinstance(opening, dict) and opening.keys() == CONFIG_FIELDS and opening == closing
             and opening['public_hash'] == plan['owner_public_hash'], 'native-deployed-config-binding')
     route = f'/internal/chains/{quote(plan["chain_key"], safe="")}/'
@@ -278,19 +293,20 @@ def verify_attachment(directory, capture, owner, build, observations, records, e
         require(cursor >= plan['after_sequence'], 'native-deployed-handoff-cursor')
         route = prefix + str(cursor)
     raw = wire_body(artifact['publication'], plan['peer'], route, MAX_PUBLICATION_PAIR_BYTES,
-                    artifact['opening']['finished_unix_ns'], artifact['closing']['started_unix_ns'])
+                    artifact['opening']['finished_unix_ns'], artifact['closing']['started_unix_ns'], runtime)
     _, seen, journal = verify(raw, plan['chain_key'], cursor, expected)
     require(seen == observations and journal == records and all(
         row['snapshot_ref']['journal_seq'] > plan['after_sequence'] for row in seen), 'native-deployed-publication-binding')
     require(all(row['snapshot_ref']['owner_service'] == 'chain-parser-rust'
                 and row['snapshot_ref']['owner_assignment_version'] == plan['owner_assignment_version']
                 for row in seen), 'native-deployed-publication-assignment')
-    return dict(approval_sha256=artifact['plan_sha256'], topic_sha256=plan['topic_sha256'], topic_id=plan['topic_id'])
+    return dict(approval_sha256=artifact['plan_sha256'], topic_sha256=plan['topic_sha256'], topic_id=plan['topic_id'],
+                socket_bound=runtime is not None)
 
 
 def capture_deployed(args, expected_scope, expected_handoff):
     from parser_field_sampler import ParserTLS, read_token
-    from parser_runtime_receipt import capture_runtime
+    from parser_runtime_receipt import capture_accepted_socket, capture_runtime, validate_accepted_socket
     from r01_public_catalog_solana_bank import (
         capture_deployed_parser_banks, finish_parser_capture, parser_capture_build_inputs,
         parser_capture_sources, parser_scope_pool_ids, read_bounded_bytes, require_parser_witness_independence,
@@ -312,8 +328,6 @@ def capture_deployed(args, expected_scope, expected_handoff):
     parser_capture_sources(plan['source'])
     directory, archives = args.output.resolve(), args.archives.resolve(strict=True)
     require(archives.is_dir() and not directory.is_relative_to(archives), 'native-deployed-archive-root')
-    reader = DeployedOwnerReader(plan['owner_origin'], read_token(args.parser_token_file),
-                                  ParserTLS(args.parser_tls_ca_file, args.parser_tls_cert_file, args.parser_tls_key_file), plan['peer'])
     directory.mkdir(mode=0o700)
     config, catalog = archive_config(directory, plan, args.catalog)
     if expected_handoff is not None:
@@ -328,6 +342,15 @@ def capture_deployed(args, expected_scope, expected_handoff):
                                plan['listener_address'], plan['peer']['tls_peer_port'])
 
     before = runtime()
+
+    def observe_socket(*, server_endpoint, client_endpoint):
+        accepted = capture_accepted_socket(args.owner_pid, server_endpoint=server_endpoint, client_endpoint=client_endpoint)
+        validate_accepted_socket(accepted, before['process'], plan['peer']['tls_peer_ip'], plan['peer']['tls_peer_port'])
+        return accepted
+
+    reader = DeployedOwnerReader(plan['owner_origin'], read_token(args.parser_token_file),
+                                 ParserTLS(args.parser_tls_ca_file, args.parser_tls_cert_file, args.parser_tls_key_file),
+                                 plan['peer'], observe_socket)
     opening = reader.sample_config('opening')
     require(opening.get('public_hash') == plan['owner_public_hash'], 'native-deployed-config-binding')
     banks, observations, records = capture_deployed_parser_banks(
@@ -342,7 +365,7 @@ def capture_deployed(args, expected_scope, expected_handoff):
     for filename, raw in (('deployment-plan.json', raw_plan), ('candidate-manifest.json', raw_manifest)):
         with (directory / filename).open('xb') as target:
             target.write(raw)
-    attachment = dict(version=1, plan_sha256=args.deployment_plan_sha256, before=before, after=after,
+    attachment = dict(version=2, plan_sha256=args.deployment_plan_sha256, before=before, after=after,
                       opening=reader.opening, closing=reader.closing, publication=reader.publication)
     wire = json.dumps(attachment, separators=(',', ':')).encode('ascii')
     require(len(wire) <= ATTACHMENT_LIMIT, 'native-deployed-attachment-size')

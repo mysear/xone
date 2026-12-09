@@ -155,6 +155,17 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         rejected = [entry for row in result['qualifying_runs']['solana'] for entry in row['rejected_runs']]
         self.assertEqual(rejected, [dict(run=pair_run, reason='SOLANA_CAPTURE_CANDIDATE_UNBOUND')])
 
+    def test_deployed_owner_requires_the_accepted_socket_binding(self):
+        run = self.gate['solana_handoff_runs'][0]['matching_pair_runs'][0]
+        pair = next(window for window in self.windows if window['run'] == run)
+        pair['owner_kafka_topic_id'] = pair['retained_kafka_pair']['topic_id']
+        pair['deployed_owner_socket_bound'] = False
+        result = self.report()
+        rejected = [entry for row in result['qualifying_runs']['solana'] for entry in row['rejected_runs']]
+        self.assertEqual(rejected, [dict(run=run, reason='SOLANA_DEPLOYED_OWNER_SOCKET_UNBOUND')])
+        pair['deployed_owner_socket_bound'] = True
+        self.assertEqual(self.report()['verdict'], 'PASS')
+
     def test_strict_handoff_requires_the_committed_route_and_raw_journal_digest(self):
         handoff = self.supplemental[0]
         handoff['publication_observation'] = 'live_baseline'
