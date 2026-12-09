@@ -503,7 +503,7 @@ python3.11 -B integration/tools/acceptance/parser_field_release.py sample \
 
 ### 现场接管的已提交检查点
 
-在现场采样窗口内，为两侧各留一份完整 `snapshot_ref`。旧侧在故障确认前取证，新侧在故障确认后且采样结束前取证。观察器用独立只读 PostgreSQL 身份查询实际 holder 和租约水位，用只读 Kafka 身份从批准的 topic 读取 `read_committed` Unit。读取前后均复核有效租约与同一完整提交。观察配置使用 `version` 为 `1`、`postgres_dsn_file`、`timeout_ms` 和 `kafka`。Kafka 配置包含 `brokers`、`topic`、可选 `expected_topic_id`、`security_protocol`、TLS 文件和 `max_payload_bytes`、`max_tail_records`。生产使用 mTLS 及只读 ACL。
+在现场采样窗口内，为两侧各留一份完整 `snapshot_ref`。旧侧在故障确认前取证，新侧在故障确认后且采样结束前取证。观察器用独立只读 PostgreSQL 身份在实际主库核对 holder、租约水位和 `xone.chain_journal_binding`，用只读 Kafka 身份从批准的 topic 读取 `read_committed` Unit。读取前后均复核同一租约、完整提交及物理 Topic UUID。观察配置使用 `version` 为 `1`、`postgres_dsn_file`、`timeout_ms` 和 `kafka`。Kafka 配置包含 `brokers`、`topic`、可选 `expected_topic_id`、`security_protocol`、TLS 文件和 `max_payload_bytes`、`max_tail_records`。生产使用 mTLS 及只读 ACL。旧回执保留复验能力，主库与持久 Topic 绑定按本轮观察器重新采集。
 
 ```sh
 source-evidence --observe-parser-checkpoint --config /path/to/observer.json \
@@ -519,10 +519,12 @@ source-evidence --observe-parser-checkpoint --config /path/to/observer.json \
 ```sh
 source-evidence --observe-parser-journal --config /path/to/observer.json \
   --old-checkpoint /path/to/old-checkpoint.json --new-checkpoint /path/to/new-checkpoint.json \
-  --out /path/to/writer-journal-interval.json
+  --out /path/to/writer-journal-interval.json --units-out /path/to/new-journal-units
 ```
 
 归档从旧侧 BEGIN 起读到新侧 COMMIT 为止，保留原检查点摘要、每个完整 Unit 的物理 offset、规范摘要、完整快照引用，以及 Kafka 事务记录上的 producer ID 和 epoch。验收方从可信渠道固定归档摘要，再为 `parser_field_release.py takeover` 同时传 `--writer-checkpoints APPROVAL SHA256` 和 `--writer-journal-interval APPROVAL SHA256`。区间批准目录下的 JSON 固定 `version` 为 `1`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms`、`max_archive_delay_ms` 和含 `path`、`sha256` 的 `interval`。检查点和区间观察器均须满足批准的时钟误差。归档必须晚于旧主恢复后的拒绝响应，并在现场采样结束后规定的时限内完成。
+
+严格封版使用区间批准 `version: 2`，另填 `units_directory` 为相对批准文件的目录。`--units-out` 保留逐序号的已提交规范 protobuf，每份字节校验 Kafka COMMIT 中的 payload 摘要。接管复验从候选清单定位 `go-source-evidence`，也可用 `--source-evidence-bin` 提供同一摘要的可执行文件。该工具离线重算 Unit、完整引用、类型和块连续性，并将结果与批准的区间、物理游标和 Topic UUID 核对。旧区间批准仍可单独复验摘要，严格封版在 `missing_raw_journal_unit_cases` 列出缺少原始 Unit 的演练。
 
 区间验收核对连续逻辑序号、物理顺序、同范围的规范状态和一次写者切换。各写者的事务 producer 身份在区间内保持一致，沿用同一 producer ID 时 Kafka producer epoch 必须增加。证据覆盖两份已绑定检查点之间的提交。新检查点之后的持续写入、实际故障执行和独立物理故障域按对应现场证据验收。
 

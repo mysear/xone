@@ -131,7 +131,8 @@ class FieldOperationalTests(unittest.TestCase):
             result['archive_recovery'] = dict(approval_sha256=case['pins']['archive_recovery'], verdict=self.archive_verdict)
         result['writer_checkpoints'] = dict(version=self.writer_version, writer_checkpoint_evidence_verified=True)
         result['writer_journal_interval'] = dict(version=self.writer_version, writer_journal_verified=True,
-                                                 post_return_units=1)
+                                                 post_return_units=1, raw_units_verified=True,
+                                                 raw_unit_verifier_sha256='a' * 64)
         result['router_consumption'] = dict(router_consumption_verified=True,
                                              router_native_topic_identity_verified=self.native_id,
                                              router_accepted_sockets_verified=self.router_socket_binding,
@@ -165,6 +166,7 @@ class FieldOperationalTests(unittest.TestCase):
         self.assertEqual(result['cases']['volume']['native_fault_scope'], 'FIELD_EBS_VOLUME_DETACH_ATTACH')
         self.assertEqual(result['cases']['zone']['native_fault_scope'], 'FIELD_AWS_FIS_AZ_NETWORK_ISOLATION')
         self.assertIs(result['cases']['zone']['router_accepted_sockets_verified'], True)
+        self.assertIs(result['cases']['zone']['raw_journal_units_verified'], True)
         handoff = result['cases']['zone']['router_handoff']
         self.assertEqual(handoff['kafka_topic_id'], 'e' * 32)
         self.assertEqual(handoff['checkpoints']['continued']['history_gaps'], [])

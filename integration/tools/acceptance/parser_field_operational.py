@@ -150,8 +150,11 @@ def resolution(report, case, counters):
     return 'PASS', None
 
 
-def verify_case(case, paths, base, target, window, manifest_path, manifest_sha256):
+def verify_case(case, paths, base, target, window, manifest_path, manifest_sha256, *,
+                journal_auditor=None, journal_timeout=120):
     args, supplemental = release_args(case, paths, base, manifest_path, manifest_sha256)
+    args.source_evidence_bin = journal_auditor
+    args.journal_audit_timeout = journal_timeout
     policy, sides = read_policies(args)
     require(policy['scope'] == 'FIELD' and policy['version'] == 2 and policy['event_id'] == case['event_id']
             and all(side['chain_key'] == case['chain_key'] and side['genesis_hash'] == target['genesis_hash']
@@ -206,6 +209,8 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
         result.update(verdict='INCONCLUSIVE', reason='FIELD_OPERATIONAL_ROUTER_BOUND')
     result.update(native_fault_scope=fault['scope'], fault_approval_sha256=fault['approval_sha256'],
                   writer_post_return_units=interval['post_return_units'], router_recovery_upper_ms=recovery,
+                  raw_journal_units_verified=interval.get('raw_units_verified') is True,
+                  raw_journal_unit_verifier_sha256=interval.get('raw_unit_verifier_sha256'),
                   router_native_topic_identity_verified=router['router_native_topic_identity_verified'],
                   router_accepted_sockets_verified=router.get('router_accepted_sockets_verified') is True,
                   router_handoff={key: router[key] for key in ('approval_sha256', 'capture_sha256',
@@ -269,7 +274,8 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
 
 
 def verify_operational_campaign(approval_path, approval_sha256, inputs_path, manifest_path, *,
-                                expected_manifest_sha256, expected_targets_sha256):
+                                expected_manifest_sha256, expected_targets_sha256,
+                                journal_auditor=None, journal_timeout=120):
     from launch_parser_windows import read_object
 
     approval_path, inputs_path, manifest_path = map(Path, (approval_path, inputs_path, manifest_path))
@@ -290,7 +296,8 @@ def verify_operational_campaign(approval_path, approval_sha256, inputs_path, man
                                verdict='INCONCLUSIVE', reason='FIELD_OPERATIONAL_CASE_MISSING')
             continue
         result, nonce, events = verify_case(case, inputs[name], inputs_path.parent, targets[case['chain_key']],
-                                            approval['window'], manifest_path, expected_manifest_sha256)
+                                            approval['window'], manifest_path, expected_manifest_sha256,
+                                            journal_auditor=journal_auditor, journal_timeout=journal_timeout)
         require((nonce is None or nonce not in nonces) and native_events.isdisjoint(events),
                 'FIELD_OPERATIONAL_REUSED_FAULT_EVENT')
         if nonce is not None:

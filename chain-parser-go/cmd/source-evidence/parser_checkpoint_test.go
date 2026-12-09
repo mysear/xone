@@ -4,9 +4,32 @@ import (
 	"strings"
 	"testing"
 
+	"xone/chain-parser-go/internal/control"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/journal"
 )
+
+func TestParserCheckpointRequiresObservedJournalBinding(t *testing.T) {
+	const topic = "canonical.evm.1"
+	topicID := strings.Repeat("a", 32)
+	projection := control.CommittedProjection{Topic: topic, TopicID: topicID}
+	for _, tc := range []struct {
+		name, topic, topicID string
+		ok                   bool
+	}{
+		{"bound broker topic", topic, topicID, true},
+		{"configuration omits UUID before broker lookup", topic, "", true},
+		{"same name with recreated UUID", topic, strings.Repeat("b", 32), false},
+		{"different topic", "other.evm.1", topicID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkParserCheckpointJournal(projection, tc.topic, tc.topicID)
+			if tc.ok && err != nil || !tc.ok && (err == nil || err.Error() != "EVIDENCE_PARSER_CHECKPOINT_JOURNAL_BINDING") {
+				t.Fatalf("journal binding result: %v", err)
+			}
+		})
+	}
+}
 
 func TestParserCheckpointRequiresExactReadCommittedTailTip(t *testing.T) {
 	checksum := strings.Repeat("1", 64)

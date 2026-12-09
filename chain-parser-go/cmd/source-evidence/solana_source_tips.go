@@ -144,6 +144,9 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 	if err != nil {
 		return nil, err
 	}
+	if err := checkParserCheckpointJournal(projection, config.Kafka.Topic, reader.TopicID()); err != nil {
+		return nil, err
+	}
 	if projection == *last {
 		return nil, nil
 	}
@@ -174,6 +177,9 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := checkParserCheckpointJournal(after, config.Kafka.Topic, reader.TopicID()); err != nil {
 		return nil, err
 	}
 	if after != projection || !after.Matches(ref) {

@@ -98,7 +98,11 @@ func TestPostgresVerifyFullRequiresClientAuthentication(t *testing.T) {
 			return []string{"127.0.0.1", "127.0.0.2"}, nil
 		}
 		finished := make(chan error, 2)
-		dial.DialFunc = func(_ context.Context, _ string, addr string) (net.Conn, error) {
+		dial.DialFunc = func(_ context.Context, network, addr string) (net.Conn, error) {
+			// pgx may dial the pipe's synthetic address to cancel a closed connection.
+			if network != "tcp" || (addr != "127.0.0.1:5432" && addr != "127.0.0.2:5432") {
+				return nil, errors.New("unhandled test address")
+			}
 			client, server := net.Pipe()
 			mutual := addr == "127.0.0.1:5432"
 			go func() {

@@ -71,7 +71,7 @@ func (r *Reader) Consume(ctx context.Context, cursor Cursor, apply func(Unit, Cu
 }
 
 func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply func(Unit, UnitPosition) error) error {
-	return r.consumePositioned(ctx, cursor, nil, func(unit Unit, position UnitPosition, _ UnitProducer) error {
+	return r.consumePositioned(ctx, cursor, nil, func(unit Unit, position UnitPosition, _ UnitProducer, _ []byte, _ string) error {
 		return apply(unit, position)
 	})
 }
@@ -79,6 +79,15 @@ func (r *Reader) ConsumePositioned(ctx context.Context, cursor Cursor, apply fun
 // ObserveCommittedInterval reads exactly [cursor.Offset, end) from one topic ID.
 // Both bounds must delimit complete transactional Units present under READ_COMMITTED.
 func (r *Reader) ObserveCommittedInterval(ctx context.Context, cursor Cursor, end int64, observe func(Unit, UnitPosition, UnitProducer) error) error {
+	return r.ObserveCommittedIntervalPayloads(ctx, cursor, end, func(unit Unit, position UnitPosition, producer UnitProducer, _ []byte, _ string) error {
+		return observe(unit, position, producer)
+	})
+}
+
+// ObserveCommittedIntervalPayloads also supplies the original Unit bytes and
+// COMMIT frame SHA-256 after the assembler verifies their integrity and identity.
+// The callback must treat the payload as read-only.
+func (r *Reader) ObserveCommittedIntervalPayloads(ctx context.Context, cursor Cursor, end int64, observe func(Unit, UnitPosition, UnitProducer, []byte, string) error) error {
 	if end <= cursor.Offset {
 		return errors.New("KAFKA_JOURNAL_INTERVAL_BOUNDS")
 	}
@@ -88,7 +97,7 @@ func (r *Reader) ObserveCommittedInterval(ctx context.Context, cursor Cursor, en
 	return r.consumePositioned(ctx, cursor, &end, observe)
 }
 
-func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requestedEnd *int64, apply func(Unit, UnitPosition, UnitProducer) error) error {
+func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requestedEnd *int64, apply func(Unit, UnitPosition, UnitProducer, []byte, string) error) error {
 	k := r.k
 	if cursor.Topic != k.Topic || cursor.Partition != 0 || cursor.Offset < 0 {
 		return errors.New("ANALYTICS_CURSOR_IDENTITY")
@@ -184,6 +193,8 @@ func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requested
 			if f.Kind == "BEGIN" {
 				beginOffset = record.Offset
 			}
+			// Push clears the assembled buffer on a successful COMMIT.
+			payload := a.data
 			unit, e := a.Push(f)
 			if e != nil {
 				return e
@@ -191,7 +202,7 @@ func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requested
 			if unit != nil {
 				position := UnitPosition{BeginOffset: beginOffset, Cursor: Cursor{Topic: k.Topic, Partition: 0, Offset: record.Offset + 1}}
 				lastUnitEnd = position.Cursor.Offset
-				if e = apply(*unit, position, producer); e != nil {
+				if e = apply(*unit, position, producer, payload, f.PayloadSHA256); e != nil {
 					return e
 				}
 			}

@@ -1,8 +1,12 @@
 """Reverify the bounded read-committed Kafka interval of a field takeover."""
 
+import json
 from pathlib import Path
+import subprocess
+import tempfile
 
-from parser_field_evidence import digest, fields, owner_block, owner_fence, require, uint
+from parser_build_manifest import verify_build_artifact
+from parser_field_evidence import digest, fields, json_object, owner_block, owner_fence, require, uint
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
 
 
@@ -16,6 +20,7 @@ INTERVAL_FIELDS = {'version', 'scope', 'topic_id', 'topic_sha256', 'partition', 
                    'new_checkpoint_sha256', 'observation_unix_ms', 'units'}
 ANCHOR_FIELDS = ('begin_offset', 'next_offset', 'reference', 'unit_kind', 'unit_sha256')
 UNIT_FIELDS = set(ANCHOR_FIELDS) | {'producer_id', 'producer_epoch'}
+NATIVE_UNIT_SCOPE = 'PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED'
 
 
 def interval_units(interval, checkpoints, side):
@@ -111,20 +116,44 @@ def verify_recovery_units(rows, checkpoints, chain_key):
 
 
 def verify_committed_interval(approval_path, approval_sha256, checkpoints, capture, report, manifest_sha256,
-                              capture_sha256, sides):
+                              capture_sha256, sides, **native_options):
     return replay_committed_interval(approval_path, approval_sha256, checkpoints, capture, report, manifest_sha256,
-                                     capture_sha256, sides)[0]
+                                     capture_sha256, sides, **native_options)[0]
+
+
+def verify_native_units(candidate, auditor, interval_path, interval_pin, units_directory, expected, timeout):
+    require(candidate is not None and auditor is not None and uint(timeout, 1, 3600), 'FIELD_JOURNAL_NATIVE_VERIFIER')
+    verifier_pin = verify_build_artifact(candidate, 'go-source-evidence', auditor)
+    with tempfile.TemporaryFile() as output:
+        try:
+            result = subprocess.run([str(Path(auditor).absolute()), '--verify-parser-journal-units',
+                                     '--interval', str(interval_path), '--expected-interval-sha256', interval_pin,
+                                     '--units-dir', str(units_directory)], stdout=output, stderr=subprocess.DEVNULL,
+                                    timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError('FIELD_JOURNAL_NATIVE_VERIFICATION') from None
+        require(result.returncode == 0, 'FIELD_JOURNAL_NATIVE_VERIFICATION')
+        output.seek(0)
+        raw = output.read(MAX_POLICY_BYTES + 1)
+    require(0 < len(raw) <= MAX_POLICY_BYTES, 'FIELD_JOURNAL_NATIVE_VERIFICATION')
+    report = json.loads(raw, object_pairs_hook=json_object)
+    require(report == expected and uint(report['version'], 1, 1)
+            and uint(report['unit_count'], 2, MAX_UNITS) and uint(report['begin_offset'])
+            and uint(report['next_offset'], report['begin_offset'] + 1), 'FIELD_JOURNAL_NATIVE_REPORT')
+    require(verify_build_artifact(candidate, 'go-source-evidence', auditor) == verifier_pin, 'FIELD_JOURNAL_NATIVE_VERIFIER')
+    return verifier_pin
 
 
 def replay_committed_interval(approval_path, approval_sha256, checkpoints, capture, report, manifest_sha256,
-                              capture_sha256, sides):
+                              capture_sha256, sides, *, candidate=None, auditor=None, timeout=120):
     require(report['scope'] == 'FIELD' and report['field_release_verified'] is True
             and report['serving_observation_verdict'] == 'PASS' and report['old_read_rejection_verified'] is True
             and checkpoints['scope'] == 'FIELD_PARSER_WRITER_CHECKPOINTS'
             and checkpoints['writer_checkpoint_evidence_verified'] is True, 'FIELD_JOURNAL_REQUIRES_BOUND_TAKEOVER')
     approval_path = Path(approval_path)
     approval = pinned_json(approval_path, approval_sha256, MAX_POLICY_BYTES)
-    require(fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1)
+    require((fields(approval, APPROVAL_FIELDS) and uint(approval['version'], 1, 1)
+             or fields(approval, APPROVAL_FIELDS | {'units_directory'}) and uint(approval['version'], 2, 2))
             and approval['capture_sha256'] == capture_sha256 and approval['manifest_sha256'] == manifest_sha256
             and approval['event_id'] == report['event_id'] and approval['nonce'] == capture['event']['nonce']
             and uint(approval['observer_clock_uncertainty_ms'], 0, 60_000)
@@ -132,7 +161,8 @@ def replay_committed_interval(approval_path, approval_sha256, checkpoints, captu
     entry = approval['interval']
     require(fields(entry, {'path', 'sha256'}) and isinstance(entry['path'], str) and bool(entry['path']),
             'FIELD_JOURNAL_INPUT')
-    interval = pinned_json(approval_path.parent / entry['path'], entry['sha256'], MAX_INTERVAL_BYTES)
+    interval_path = approval_path.parent / entry['path']
+    interval = pinned_json(interval_path, entry['sha256'], MAX_INTERVAL_BYTES)
     points = checkpoints['checkpoints']
     extended = uint(checkpoints['version'], 2, 2)
     endpoint = points['continued'] if extended else points['new']
@@ -155,7 +185,17 @@ def replay_committed_interval(approval_path, approval_sha256, checkpoints, captu
     result = dict(version=checkpoints['version'], scope='FIELD_PARSER_COMMITTED_JOURNAL_INTERVAL',
                   approval_sha256=approval_sha256, evidence_sha256=entry['sha256'],
                   writer_journal_interval_verified=True, unit_count=len(rows),
-                  begin_offset=rows[0]['begin_offset'], next_offset=rows[-1]['next_offset'], observation_unix_ms=times)
+                  begin_offset=rows[0]['begin_offset'], next_offset=rows[-1]['next_offset'], observation_unix_ms=times,
+                  raw_units_verified=False)
+    if approval['version'] == 2:
+        directory = approval['units_directory']
+        require(isinstance(directory, str) and directory and '\0' not in directory, 'FIELD_JOURNAL_NATIVE_INPUT')
+        expected = dict(version=1, scope=NATIVE_UNIT_SCOPE, verdict='PASS', interval_sha256=entry['sha256'],
+                        unit_count=len(rows), topic_id=interval['topic_id'], begin_offset=result['begin_offset'],
+                        next_offset=result['next_offset'])
+        verifier = verify_native_units(candidate, auditor, interval_path, entry['sha256'], approval_path.parent / directory,
+                                       expected, timeout)
+        result.update(raw_units_verified=True, raw_unit_verifier_sha256=verifier)
     if extended:
         recovered_seq = points['recovered']['reference']['journal_seq']
         continued_seq = endpoint['reference']['journal_seq']

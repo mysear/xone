@@ -1,10 +1,13 @@
 """Reverify a retained FIELD takeover's finite committed Kafka interval."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
+from subprocess import CompletedProcess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 from parser_field_evidence import rpc_block
@@ -90,17 +93,49 @@ class ParserFieldJournalTests(unittest.TestCase):
                                       max_archive_delay_ms=500, interval=dict(path=source.name, sha256=artifact(source, document))))
         return approval, pin
 
-    def verify(self, approval, pin):
+    def verify(self, approval, pin, **native_options):
         return verify_committed_interval(approval, pin, self.checkpoints, self.capture, self.report,
-                                         MANIFEST_PIN, self.capture_pin, self.sides)
+                                         MANIFEST_PIN, self.capture_pin, self.sides, **native_options)
 
     def test_contiguous_commits_bind_the_anchors_with_a_fenced_producer_epoch(self):
         result = self.verify(*self.pin_interval())
         self.assertIs(result['writer_journal_interval_verified'], True)
+        self.assertIs(result['raw_units_verified'], False)
         self.assertEqual(self.report['verdict'], 'INCONCLUSIVE')
         self.assertIs(self.report['writer_journal_verified'], False)
         self.assertIs(self.report['fault_execution_verified'], False)
         self.assertIs(self.report['physical_fault_domains_verified'], False)
+
+    def test_pins_native_verifier_results_to_the_exact_interval_and_coverage(self):
+        approval, _ = self.pin_interval()
+        source = json.loads(approval.read_bytes())
+        source.update(version=2, units_directory='raw-units')
+        pin = artifact(approval, source)
+        interval = self.root / source['interval']['path']
+        expected = dict(version=1, scope='PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED', verdict='PASS',
+                        interval_sha256=source['interval']['sha256'], unit_count=4, topic_id=TOPIC_ID,
+                        begin_offset=10, next_offset=60)
+        auditor = self.root / 'source-evidence'
+
+        def native_result(command, *, stdout, **options):
+            self.assertEqual(command, [str(auditor), '--verify-parser-journal-units', '--interval', str(interval),
+                                       '--expected-interval-sha256', source['interval']['sha256'],
+                                       '--units-dir', str(self.root / 'raw-units')])
+            self.assertEqual(options['timeout'], 90)
+            stdout.write(json.dumps(expected).encode())
+            return CompletedProcess(command, 0)
+
+        with self.assertRaisesRegex(ValueError, 'FIELD_JOURNAL_NATIVE_VERIFIER'):
+            self.verify(approval, pin)
+        with (patch('parser_field_journal.verify_build_artifact', return_value='3' * 64) as verified,
+              patch('parser_field_journal.subprocess.run', side_effect=native_result)):
+            result = self.verify(approval, pin, candidate={}, auditor=auditor, timeout=90)
+            self.assertEqual(result['raw_unit_verifier_sha256'], '3' * 64)
+            self.assertIs(result['raw_units_verified'], True)
+            self.assertEqual(verified.call_count, 2)
+            expected.update(next_offset=61)
+            with self.assertRaisesRegex(ValueError, 'FIELD_JOURNAL_NATIVE_REPORT'):
+                self.verify(approval, pin, candidate={}, auditor=auditor, timeout=90)
 
     def test_rejects_gaps_bad_anchors_and_writers_that_do_not_follow_the_interval(self):
         with self.assertRaises(ValueError):

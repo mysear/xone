@@ -229,8 +229,12 @@ def verify_release(args):
     if takeover and getattr(args, 'writer_journal_interval', None) is not None:
         require('writer_checkpoints' in result, 'FIELD_JOURNAL_REQUIRES_WRITER_CHECKPOINTS')
         plan, pin = args.writer_journal_interval
+        auditor = getattr(args, 'source_evidence_bin', None)
+        if auditor is None:
+            auditor = Path(args.manifest).absolute().parent / candidate['artifacts']['go-source-evidence']['path']
         result['writer_journal_interval'], journal_units = replay_committed_interval(
-            plan, pin, result['writer_checkpoints'], capture, report, args.manifest_sha256, args.capture_sha256, sides)
+            plan, pin, result['writer_checkpoints'], capture, report, args.manifest_sha256, args.capture_sha256, sides,
+            candidate=candidate, auditor=auditor, timeout=getattr(args, 'journal_audit_timeout', 120))
         if result['writer_journal_interval'].get('writer_journal_verified') is True:
             report['writer_journal_verified'] = True
             if report['fault_execution_verified']:
@@ -363,6 +367,8 @@ def main():
                           help='bind independent PostgreSQL and Kafka checkpoint observations to this capture')
     takeover.add_argument('--writer-journal-interval', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='reverify every committed Kafka unit between the bound checkpoints')
+    takeover.add_argument('--source-evidence-bin', type=Path,
+                          help='candidate Go source-evidence executable for retained raw Kafka units')
     takeover.add_argument('--router-consumption', nargs=2, metavar=('APPROVAL', 'SHA256'),
                           help='bind a surviving Router view and cursor to the committed takeover interval')
     takeover.add_argument('--placement', nargs=2, metavar=('APPROVAL', 'SHA256'),

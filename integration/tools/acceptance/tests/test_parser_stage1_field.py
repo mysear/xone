@@ -81,6 +81,7 @@ class ParserStage1FieldTests(unittest.TestCase):
                                handoff_upper_ms=1_400, router_recovery_upper_ms=1_200,
                                max_parser_recovery_ms=1_000, max_handoff_ms=1_800, max_router_recovery_ms=1_500,
                                writer_post_return_units=2, router_native_topic_identity_verified=True,
+                               raw_journal_units_verified=True, raw_journal_unit_verifier_sha256='8' * 64,
                                parser_accepted_sockets_verified=True, router_accepted_sockets_verified=True,
                                router_handoff=router_handoff(chain))
         zone = cases['zone_fault']
@@ -459,6 +460,14 @@ class ParserStage1FieldTests(unittest.TestCase):
         self.assertNotIn('process_fault', result['router_handoffs'])
         case['sampled_false_ready']['old'] = 1
         self.assertEqual(self.verify()['verdict'], 'FAIL')
+
+    def test_strict_takeover_does_not_count_an_interval_summary_without_native_units(self):
+        case = self.operational['cases']['process_fault']
+        case.pop('raw_journal_units_verified')
+        result = self.verify()
+        self.assertEqual(result['operational_takeover_slo']['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(result['missing_raw_journal_unit_cases'], ['process_fault'])
+        self.assertNotIn('process_fault', result['router_handoffs'])
 
     def test_missing_runtime_and_router_native_checkpoints_are_explicit(self):
         cases = self.operational['cases']

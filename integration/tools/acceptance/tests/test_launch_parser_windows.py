@@ -210,7 +210,7 @@ class FieldOperationalLauncher(unittest.TestCase):
                 with self.subTest(verdict=verdict):
                     output = root / verdict
                     argv = ['launcher', '--output', str(output), *plan, '--candidate-build-manifest', str(manifest),
-                            '--candidate-build-manifest-sha256', candidate_digest]
+                            '--candidate-build-manifest-sha256', candidate_digest, '--case-timeout', '90']
                     with patch.object(sys, 'argv', argv), patch.object(launcher, 'read_build_manifest', return_value=candidate), \
                             patch('parser_field_operational.verify_operational_campaign',
                                   return_value={'verdict': verdict}) as verify:
@@ -218,7 +218,8 @@ class FieldOperationalLauncher(unittest.TestCase):
                     result = json.loads((output / 'summary.json').read_text())
                     verify.assert_called_once_with(approval, approval_digest, inputs, manifest,
                                                    expected_manifest_sha256=candidate_digest,
-                                                   expected_targets_sha256=result['targets_sha256'])
+                                                   expected_targets_sha256=result['targets_sha256'],
+                                                   journal_auditor=root / 'bin/go-source-evidence', journal_timeout=90)
                     self.assertEqual(result['stage1_evidence']['operational_takeover_slo'], verdict)
                     self.assertEqual(result['stage1_evidence']['mainnet_operational_slo'], 'NOT_EVALUATED')
                     self.assertFalse(result['parser_stage_accepted'])

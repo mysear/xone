@@ -165,6 +165,13 @@ func isParserCheckpointUnitKind(kind string) bool {
 	return kind == "ONLINE_BASELINE_COMMIT" || kind == "BLOCK_COMMIT" || kind == "REORG_COMMIT"
 }
 
+func checkParserCheckpointJournal(projection control.CommittedProjection, topic, topicID string) error {
+	if projection.Topic != topic || topicID != "" && projection.TopicID != topicID {
+		return errors.New("EVIDENCE_PARSER_CHECKPOINT_JOURNAL_BINDING")
+	}
+	return nil
+}
+
 func observeParserCheckpoint(config parserCheckpointConfig, directory string, ref domain.SnapshotRef, requireTailTip, exportUnit bool) (parserCheckpointObservation, []byte, error) {
 	var report parserCheckpointObservation
 	if config.PostgresDSNFile == "" {
@@ -187,8 +194,11 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 	}
 	defer pg.Close()
 	started := time.Now().UnixMilli()
-	holder, err := pg.ObserveCommittedHolder(ctx, ref)
+	projection, err := pg.ObserveCommittedJournal(ctx, ref)
 	if err != nil {
+		return report, nil, err
+	}
+	if err := checkParserCheckpointJournal(projection, config.Kafka.Topic, config.Kafka.ExpectedTopicID); err != nil {
 		return report, nil, err
 	}
 	reader, err := config.openKafka(ctx, kafkaTLS)
@@ -197,6 +207,9 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 	}
 	defer reader.Close()
 	topicID := reader.TopicID()
+	if err := checkParserCheckpointJournal(projection, config.Kafka.Topic, topicID); err != nil {
+		return report, nil, err
+	}
 	var position journal.UnitPosition
 	var unitKind, unitHash string
 	var unitBytes []byte
@@ -239,18 +252,21 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 	if unitHash == "" {
 		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_NOT_RETAINED")
 	}
-	afterHolder, err := pg.ObserveCommittedHolder(ctx, ref)
+	after, err := pg.ObserveCommittedJournal(ctx, ref)
 	if err != nil {
 		return report, nil, err
 	}
-	if afterHolder != holder {
+	if after.Holder != projection.Holder {
 		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_HOLDER_CHANGED")
+	}
+	if err := checkParserCheckpointJournal(after, config.Kafka.Topic, reader.TopicID()); err != nil {
+		return report, nil, err
 	}
 	finished := time.Now().UnixMilli()
 	if finished < started || ctx.Err() != nil {
 		return report, nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_CLOCK_OR_DEADLINE")
 	}
-	holderHash := sha256.Sum256([]byte(holder))
+	holderHash := sha256.Sum256([]byte(projection.Holder))
 	topicHash := sha256.Sum256([]byte(config.Kafka.Topic))
 	return parserCheckpointObservation{
 		Version: version, Scope: "PARSER_COMMITTED_CHECKPOINT", Reference: ref,

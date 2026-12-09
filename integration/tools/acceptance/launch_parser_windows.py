@@ -1270,6 +1270,7 @@ def main():
             operational = verify_operational_campaign(
                 Path(approval), approval_digest, Path(inputs), args.candidate_build_manifest,
                 expected_manifest_sha256=args.candidate_build_manifest_sha256, expected_targets_sha256=config_digest,
+                journal_auditor=args.source_evidence_bin, journal_timeout=args.case_timeout,
             )
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             reason = str(error)

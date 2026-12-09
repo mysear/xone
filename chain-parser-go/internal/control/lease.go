@@ -36,6 +36,7 @@ type Observer interface {
 	Close()
 	ObserveCommittedProjection(context.Context, string) (CommittedProjection, error)
 	ObserveCommittedHolder(context.Context, domain.SnapshotRef) (string, error)
+	ObserveCommittedJournal(context.Context, domain.SnapshotRef) (CommittedProjection, error)
 	ObserveDependency(context.Context, string) (PostgresDependencyObservation, error)
 }
 

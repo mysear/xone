@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -45,6 +47,7 @@ func runParserJournalObservation(args []string) error {
 	oldFile := flags.String("old-checkpoint", "", "observed Parser checkpoint at the beginning")
 	newFile := flags.String("new-checkpoint", "", "observed Parser checkpoint at the end")
 	output := flags.String("out", "", "new committed journal interval observation file")
+	unitsOut := flags.String("units-out", "", "new directory of original committed journal units")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *configFile == "" || *oldFile == "" || *newFile == "" || *output == "" {
 		return errors.New("EVIDENCE_PARSER_JOURNAL_ARGUMENTS")
 	}
@@ -60,7 +63,26 @@ func runParserJournalObservation(args []string) error {
 	if err != nil {
 		return err
 	}
-	report, err := observeParserJournal(config, filepath.Dir(*configFile), old, newer)
+	var export func(uint64, []byte) error
+	var bundle *parserJournalUnitExport
+	var published bool
+	if *unitsOut != "" {
+		// The interval file is separate from the directory of exact unit files.
+		if parent, err := os.Stat(filepath.Dir(*output)); err != nil || !parent.IsDir() {
+			return errors.New("EVIDENCE_OUTPUT")
+		}
+		bundle, err = newParserJournalUnitExport(*unitsOut)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if !published {
+				bundle.rollback()
+			}
+		}()
+		export = bundle.write
+	}
+	report, err := observeParserJournal(config, filepath.Dir(*configFile), old, newer, export)
 	if err != nil {
 		return err
 	}
@@ -69,7 +91,16 @@ func runParserJournalObservation(args []string) error {
 	if err != nil {
 		return errors.New("EVIDENCE_PARSER_JOURNAL_ENCODING")
 	}
-	return writeNew(*output, append(data, '\n'))
+	if bundle != nil {
+		if err := bundle.syncParent(); err != nil {
+			return err
+		}
+	}
+	if err := writeNew(*output, append(data, '\n')); err != nil {
+		return err
+	}
+	published = true
+	return nil
 }
 
 func readJournalIntervalCheckpoint(path string) (parserCheckpointObservation, string, error) {
@@ -93,7 +124,7 @@ func (unit parserJournalUnit) matchesCheckpoint(checkpoint parserCheckpointObser
 		unit.Reference == checkpoint.Reference && unit.UnitKind == checkpoint.UnitKind && unit.UnitSHA256 == checkpoint.UnitSHA256
 }
 
-func observeParserJournal(config parserCheckpointConfig, directory string, old, newer parserCheckpointObservation) (parserJournalObservation, error) {
+func observeParserJournal(config parserCheckpointConfig, directory string, old, newer parserCheckpointObservation, export func(uint64, []byte) error) (parserJournalObservation, error) {
 	var report parserJournalObservation
 	k := config.Kafka
 	topicDigest := sha256.Sum256([]byte(k.Topic))
@@ -124,19 +155,20 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 	version := newer.Version
 	var units []parserJournalUnit
 	var previous journal.Unit
-	err = reader.ObserveCommittedInterval(ctx, cursor, newer.NextOffset, func(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer) error {
+	err = reader.ObserveCommittedIntervalPayloads(ctx, cursor, newer.NextOffset, func(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer, payload []byte, commitSHA string) error {
 		if len(units) > 0 {
-			if err := journal.ValidateTailTransition(previous, unit); err != nil {
+			if err := validateParserJournalTransition(previous, unit, version); err != nil {
 				return err
 			}
-			if version == 2 && unit.Kind == "BLOCK_COMMIT" && strings.HasPrefix(unit.Snapshot.Reference.Block.ChainKey, "evm:") &&
-				!unit.Extends(previous.Snapshot.Reference.Block) {
-				return errors.New("EVIDENCE_PARSER_JOURNAL_BLOCK_DISCONTINUITY")
-			}
 		}
-		hash, err := unit.CanonicalHash()
+		canonical, err := journal.EncodeUnit(unit)
 		if err != nil {
 			return err
+		}
+		checksum := sha256.Sum256(canonical)
+		hash := hex.EncodeToString(checksum[:])
+		if export != nil && (hash != commitSHA || !bytes.Equal(canonical, payload)) {
+			return errors.New("EVIDENCE_PARSER_JOURNAL_PAYLOAD_NOT_CANONICAL")
 		}
 		row := parserJournalUnit{
 			BeginOffset: position.BeginOffset, NextOffset: position.Cursor.Offset, Reference: unit.Snapshot.Reference,
@@ -144,6 +176,11 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 		}
 		if len(units) == 0 && !row.matchesCheckpoint(old) {
 			return errors.New("EVIDENCE_PARSER_JOURNAL_OLD_CHECKPOINT_CONFLICT")
+		}
+		if export != nil {
+			if err := export(row.Reference.JournalSeq, payload); err != nil {
+				return err
+			}
 		}
 		units = append(units, row)
 		previous = unit
@@ -163,4 +200,15 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 		Version: version, Scope: "PARSER_COMMITTED_JOURNAL_INTERVAL", TopicID: old.TopicID, TopicSHA256: topicSHA,
 		Partition: old.Partition, ObservationUnixMS: [2]int64{started, finished}, Units: units,
 	}, nil
+}
+
+func validateParserJournalTransition(previous, next journal.Unit, version int) error {
+	if err := journal.ValidateTailTransition(previous, next); err != nil {
+		return err
+	}
+	if version == 2 && next.Kind == "BLOCK_COMMIT" && strings.HasPrefix(next.Snapshot.Reference.Block.ChainKey, "evm:") &&
+		!next.Extends(previous.Snapshot.Reference.Block) {
+		return errors.New("EVIDENCE_PARSER_JOURNAL_BLOCK_DISCONTINUITY")
+	}
+	return nil
 }

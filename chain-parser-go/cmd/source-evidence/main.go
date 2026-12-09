@@ -25,7 +25,7 @@ func main() {
 		os.Exit(1)
 	}
 }
-func writeNew(path string, data []byte) error {
+func writeNew(path string, data []byte) (result error) {
 	dir := filepath.Dir(path)
 	file, err := os.CreateTemp(dir, ".source-evidence-")
 	if err != nil {
@@ -44,6 +44,11 @@ func writeNew(path string, data []byte) error {
 	if err = os.Link(name, path); err != nil {
 		return errors.New("EVIDENCE_OUTPUT_EXISTS_OR_UNAVAILABLE")
 	}
+	defer func() {
+		if result != nil {
+			_ = os.Remove(path)
+		}
+	}()
 	directory, err := os.Open(dir)
 	if err != nil {
 		return errors.New("EVIDENCE_DIRECTORY")
@@ -58,6 +63,8 @@ func run() error {
 			return runParserCheckpointObservation(os.Args[2:], os.Args[1] == "--observe-parser-checkpoint-tip")
 		case "--observe-parser-journal":
 			return runParserJournalObservation(os.Args[2:])
+		case "--verify-parser-journal-units":
+			return runParserJournalUnitVerification(os.Args[2:])
 		case "--observe-solana-retained-pair":
 			return runSolanaRetainedPairObservation(os.Args[2:])
 		case "--observe-solana-source-tips":

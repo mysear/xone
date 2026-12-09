@@ -953,6 +953,16 @@ EVM 来源切换的三份正文原件，以及 Router 的消费和归档恢复�
 
 隔离 Linux 实际断开旧主和观察器后，确认五次直连 TCP 拒绝；旧主和观察器各自重启后恢复采样，旧主拒绝私有读取，新主从 `101` 推进到 `102`。封存原件离线复验一致，改写目标 IP 的反例被拒绝。仅断开观察器时，旧主保持可连及 mTLS 就绪，协调器中止并保留原因。联验使用本地受控服务与真实连接，现场物理故障域、同一候选八链 SLO 和剩余主网原件仍待验，主网覆盖为 13/16。 [联合故障原件](integration/artifacts/local/parser-round97/combined-quantized/result.json) · [仅观察器故障对照](integration/artifacts/local/parser-round97/management-only-quantized/result.json)
 
+### 解析阶段集中验收第九十八轮（2026-12-09）
+
+普通检查点和 Solana 尾端观察器在 Kafka 读取前后均查实际 PostgreSQL 主库，核对完整租约及持久化的 Topic 名称与物理 UUID。真实 PostgreSQL 流复制联验确认，主库只读会话在缺少 Topic 绑定时拒绝取证，补齐绑定后通过；热备即使拥有同一份未过期的复制记录也被拒绝。 [主备原始日志](integration/artifacts/local/parser-round98/review-primary-standby-297rnwip/go-primary-standby.log)
+
+Kafka 区间采集可留存经过 COMMIT 摘要核对的所有规范 Unit。候选离线工具重算每份 protobuf 的摘要、身份和连续提交，复核 Avalanche 多块结算批次的首块父链。严格封版使用带原始 Unit 目录的 v2 区间批准，旧摘要保留单独复验入口。 [Kafka 区间取证](integration/README.md#复验检查点之间的-kafka-提交)
+
+隔离 Linux 上，正常 Go Parser 在 WAL 写入 `EFBIG` 后退出，备主接管，旧主用原 KV 重启后仍拒绝私有读取。正常 Router 在同一物理 Topic 上核对区块 `100`、`102`、`103` 和游标 `3`、`7`、`11`。11 组 mTLS 采样核对实际接收进程。新观察器从这次真实 PostgreSQL/Kafka 演练留存三个原始 Unit，断网复验通过，改变一个副本字节后按摘要拒绝。生产 Go Parser 和 Router 使用此前留存的 Linux 构建，链 RPC 使用受控源，现场同一候选构建仍待验。 [实际接管报告](integration/artifacts/local/parser-round98/native-unit-final/summary.json) · [离线副本复验](integration/artifacts/local/parser-round98/native-unit-offline/verify.log)
+
+Python 集中回归 414 项通过，15 项按条件跳过。Go 的取证、控制和日志包回归通过。既有 PostgreSQL TLS 测试夹具偶尔误接异步取消连接，限定两条预期测试地址后，控制包重复 100 次通过。主网覆盖保持 13/16。 [Parser 回归](integration/artifacts/local/parser-round98/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round98/stage1-launch-regressions.log) · [Go 回归](integration/artifacts/local/parser-round98/go-regressions.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
