@@ -891,6 +891,14 @@ macOS 上集中回归 379 项通过、15 项按环境条件跳过。隔离 Linux
 
 隔离 Linux 的两个实际监听进程可分别取得进程原件。错传持有通配监听的 PID 时，mTLS 完成后、HTTP 及 bearer 发送前即拒绝。使用正确 PID 采集，停止监听端后用原始 R65 WAL、RPC 响应和 Kafka Unit 复验。Linux Rust 审计器核对 slot `5–6`、物理 Topic 与两条已提交记录，25 项原件摘要一致。首轮搬运生成的 macOS 元数据被严格原件清单拒绝，使用无附加文件的搬运方式后复验通过。TLS 服务为受控回放夹具，Linux 内核进程证据为实际观测。现场主网副本与其余解析门槛仍待验，主网覆盖为 13/16。 [Linux 链路报告](integration/artifacts/local/parser-round89/linux-accepted-socket-clean-transfer/evidence/report.json) · [错传 PID 原件](integration/artifacts/local/parser-round89/linux-accepted-socket-clean-transfer/evidence/wrong-pid-outcome.json)
 
+### 解析阶段集中验收第九十轮（2026-12-09）
+
+补齐 Solana 来源切换的尾端采集和精确归档入口。只读观察器提前启动，前后核对 PostgreSQL 主节点的租约和 Kafka `read_committed`，在主源末端、备用源首端和下一端仍为当前尾端时保留 v2 回执及原始单元。主源尾端必须有同源、同 writer epoch 的连续父 Bank；错过备用源首个提交时拒绝生成整组原件。部署归档按获批完整引用读取终止序号指定的原生双 Bank。当前有效 owner 可复取同范围内前一 writer epoch 的已提交回执，独立 WAL 和 finalized 复验门槛继续适用。 [现场取证命令](integration/README.md#解析阶段统一验收) · [精确留存](chain-parser-rust/crates/solana-ingest/src/store_scope_handoff.rs)
+
+使用本轮重建的正常 Rust Parser、隔离 PostgreSQL/Kafka 和两条受控 Yellowstone 流联验。主源连续发布 `100–101`，切源后备用源接续 `102–103`。观察器实取 `101/102/103` 的三份尾端回执，writer epoch 为 `1/2/2`，对应同一物理 Topic 的 `[4,7)`、`[12,15)`、`[16,19)`。三份 JournalUnit 与独立点验逐字节一致，错误 Topic UUID 被拒绝。该联验使用 v1 Bank 夹具，独立 finalized 原件与八链现场仍待验，主网覆盖保持 13/16。 [真实本地尾端原件](integration/artifacts/local/parser-round90/live-solana-source-tips-anonymous-volume/report.json)
+
+Go 三个受影响包通过，Python 381 项通过、15 项跳过。Rust 两线程集中复验 165 项通过、12 项忽略，另将真实 PG/Kafka 切换用例独立运行。默认并发的首跑出现恢复用例超时，两线程复验使用同一批次二进制通过。 [Go 回归](integration/artifacts/local/parser-round90/go-parser-regressions-final.log) · [Python 回归](integration/artifacts/local/parser-round90/parser-regressions-final.log) · [Python Solana 回归](integration/artifacts/local/parser-round90/solana-regressions.log) · [Rust 单元](integration/artifacts/local/parser-round90/rust-lib-serial.log) · [Rust Yellowstone](integration/artifacts/local/parser-round90/rust-yellowstone-serial.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

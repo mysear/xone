@@ -298,7 +298,17 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 EVM 条目的 `evm_state_witnesses` 为数组，每项填写对应 `case`、固定 `{path, sha256}` 的 `capture` 及两个 `witness_urls`。复验用候选 Router 的 `--checkpoint-pool-state-out FILE` 导出实际载入的池，再按交付区块哈希复核双源原始 RPC 中的身份及储备、tick 等协议所需状态。可以复用已复验同块且同摘要的固定窗口见证。含有扩展手续费或 Oracle 状态的 Uniswap V3 和 Pancake V3 快照，还须保留对应的同块 getter 原始响应。较新现场快照使用 `parser_delivered_evm_state.py` 采集同块见证，验收从同一物理 Topic 的已复验来源拓扑取得 owner 端点及运营方用于独立性核对。Solana 则将交付的原始 Unit 与通过冻结 Bank 重建核验的那一份 Unit、Topic UUID 和物理游标逐项比对。
 
-**Solana 来源切换。** 分别保留由主源和备用源发布的严格父子 Bank 窗口。将主源末个 Bank 和备用源连续两个 Bank 在各自仍是 Kafka 当前已提交尾端时，用 `source-evidence --observe-parser-checkpoint-tip` 和 `--unit-out` 留存回执及原始单元。候选 `source-evidence-rust --verify-committed-stream-source FILE --expected-unit-sha256 SHA` 校验规范编码并复算池状态摘要，输出所用来源、会话、WAL 和 Bank 承诺。完整阶段入口加 `--stage1-solana-source-plan APPROVAL SHA256`，同时传入对应的两个正常 Solana 窗口。
+**Solana 来源切换。** 在获批切换前启动只读尾端观察器，给主源留出一对连续父子 Bank。观察器复用 PostgreSQL 和 Kafka 连接，在每条发布仍是已提交尾端时以 PostgreSQL 主节点前后核对当前写者并保留原始单元。主源末个 Bank、备用源首个 Bank 和紧接的备用 Bank 必须连续，漏掉一条时需重新取证。
+
+```sh
+source-evidence --observe-solana-source-tips --config "$observer_config" \
+  --chain solana:mainnet-beta --primary-source "$primary_source_id" \
+  --backup-source "$backup_source_id" --window-ms 120000 --poll-ms 50 --out "$new_tip_directory"
+```
+
+配置沿用检查点观察器，须填独立取得的 `kafka.expected_topic_id`。`primary.json`、`backup_first.json`、`backup_continued.json` 为 v2 观察原件，各自配同名 `.pb`。在两个部署采集计划中，分别用 `primary.json` 和 `backup_continued.json` 的完整 `reference` 作为 `bank_pair_end`，重新批准各计划摘要。采集使用 `native-bank-pair?ending=N` 读取精确的同范围 Bank 对，随后等原 WAL 封存。端点只由持有当前租约的 owner 提供，可读取同范围和 canonical epoch 内最近 1024 个 journal 序号的已提交回执。切源引起 writer epoch 提升时，仍可查同一副本留存的主源回执。WAL 保留范围继续由原预算控制。
+
+候选 `source-evidence-rust --verify-committed-stream-source FILE --expected-unit-sha256 SHA` 校验规范编码并复算池状态摘要，输出来源、会话、WAL 和 Bank 承诺。完整阶段入口加 `--stage1-solana-source-plan APPROVAL SHA256`，同时传入对应的两个正常 Solana 窗口。逐笔 `source-evidence --observe-parser-checkpoint-tip --unit-out FILE` 继续适用于已知且仍是当前尾端的引用。
 
 来源批准使用 `version: 1`、`scope: STAGE1_SOLANA_SOURCE_TRANSITION`、`manifest_sha256`、`targets_sha256`、`chain_key`、`sources`、`primary_capture_sha256`、`backup_capture_sha256` 和 `checkpoints`。在 `sources.primary` 和 `sources.backup` 独立固定不同的 `source_id`、`operator` 和 `endpoint_sha256`。在 `checkpoints.primary`、`backup_first`、`backup_continued` 中分别为 `observation` 和 `unit` 提供相对路径与摘要。复验将原始提交与同一候选的两个独立冻结 Bank 窗口逐一核对，并要求备用来源实际发布连续的规范状态。来源故障的触发、物理故障域和错就绪仍需现场取证。
 

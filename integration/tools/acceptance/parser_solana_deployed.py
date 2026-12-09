@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from parser_build_manifest import MAX_MANIFEST_BYTES, is_hex, read_build_manifest, unique_object, verify_build_artifact
+from parser_field_evidence import fields, owner_block, uint
 from parser_field_release import approved_periods, PEER_FIELDS
 from parser_field_sampler import endpoint, owner_tls_peer, request_deadline
 from parser_runtime_receipt import listener_address, validate_receipt
@@ -22,6 +23,10 @@ PLAN_SCOPE = 'SOLANA_DEPLOYED_OWNER_CAPTURE'
 PLAN_FIELDS = {'version', 'scope', 'manifest_sha256', 'chain_key', 'genesis_hash', 'owner_assignment_version',
                'owner_origin', 'listener_address', 'peer', 'owner_public_hash', 'topic_sha256', 'topic_id',
                'catalog_sha256', 'source', 'owner_rpc_origins', 'witness_origin', 'witness_sha256', 'after_sequence'}
+BANK_PAIR_END = 'bank_pair_end'
+REF_COUNTERS = {'owner_assignment_version', 'writer_epoch', 'online_generation', 'canonical_epoch', 'journal_seq'}
+REF_FIELDS = {'block', 'schema_version', 'owner_service', 'scope_hash', 'adapter_set_hash', *REF_COUNTERS}
+BLOCK_FIELDS = {'chain_key', 'number_or_slot', 'hash', 'parent_hash', 'timestamp_ms'}
 SOURCE_FIELDS = {'archive_retention', 'catalog_discovery', 'failover_sources', 'endpoint', 'source_id', 'proto_commit',
                  'allow_loopback_plaintext', 'connect_timeout_ms', 'idle_timeout_ms', 'wal_ack_timeout_ms',
                  'reconnect_delay_ms', 'max_frame_bytes', 'max_wal_bytes', 'max_wal_records', 'max_replay_records',
@@ -65,7 +70,8 @@ def check_origin(url, *, https=False):
 def validate_plan(plan, manifest_sha256):
     import re
 
-    require(isinstance(plan, dict) and plan.keys() == PLAN_FIELDS and type(plan['version']) is int
+    require(isinstance(plan, dict) and plan.keys() in (PLAN_FIELDS, PLAN_FIELDS | {BANK_PAIR_END})
+            and type(plan['version']) is int
             and plan['version'] == 1 and plan['scope'] == PLAN_SCOPE and plan['manifest_sha256'] == manifest_sha256
             and all(is_hex(plan[key]) for key in ('owner_public_hash', 'topic_sha256', 'witness_sha256',
                                                   'catalog_sha256', 'manifest_sha256'))
@@ -76,6 +82,16 @@ def validate_plan(plan, manifest_sha256):
             and type(plan['owner_assignment_version']) is int and 0 < plan['owner_assignment_version'] < 1 << 64
             and type(plan['after_sequence']) is int and 0 <= plan['after_sequence'] < 1 << 64,
             'native-deployed-plan-chain')
+    if BANK_PAIR_END in plan:
+        reference = plan[BANK_PAIR_END]
+        block = owner_block(reference, True)
+        require(fields(reference, REF_FIELDS) and fields(block, BLOCK_FIELDS) and block['chain_key'] == plan['chain_key']
+                and reference['owner_service'] == 'chain-parser-rust' and uint(reference['schema_version'], 1, 1)
+                and all(uint(reference[key], 1) for key in REF_COUNTERS)
+                and reference['owner_assignment_version'] == plan['owner_assignment_version']
+                and reference['journal_seq'] - 1 > plan['after_sequence']
+                and all(is_hex(reference[key]) for key in ('scope_hash', 'adapter_set_hash')),
+                'native-deployed-bank-pair-end')
     owner_origin = check_origin(plan['owner_origin'], https=True)
     peer = plan['peer']
     require(isinstance(peer, dict) and peer.keys() == set(PEER_FIELDS) and is_hex(peer['tls_peer_sha256'])
@@ -278,11 +294,15 @@ def verify_attachment(directory, capture, owner, build, observations, records, e
     require(isinstance(opening, dict) and opening.keys() == CONFIG_FIELDS and opening == closing
             and opening['public_hash'] == plan['owner_public_hash'], 'native-deployed-config-binding')
     route = f'/internal/chains/{quote(plan["chain_key"], safe="")}/'
+    expected_end = plan.get(BANK_PAIR_END)
     if expected_handoff is None:
         route += 'native-bank-pair'
+        if expected_end is not None:
+            route += f'?ending={expected_end["journal_seq"]}'
         verify, expected = committed_native_bank_pair_for_scope, expected_scope
         cursor = plan['after_sequence']
     else:
+        require(expected_end is None, 'native-deployed-bank-pair-handoff')
         verify, expected = committed_handoff_for_scope, expected_handoff
         route += 'scope-handoff'
         published_route = artifact['publication']['request']
@@ -297,6 +317,7 @@ def verify_attachment(directory, capture, owner, build, observations, records, e
     _, seen, journal = verify(raw, plan['chain_key'], cursor, expected)
     require(seen == observations and journal == records and all(
         row['snapshot_ref']['journal_seq'] > plan['after_sequence'] for row in seen), 'native-deployed-publication-binding')
+    require(expected_end is None or seen[-1]['snapshot_ref'] == expected_end, 'native-deployed-bank-pair-end')
     require(all(row['snapshot_ref']['owner_service'] == 'chain-parser-rust'
                 and row['snapshot_ref']['owner_assignment_version'] == plan['owner_assignment_version']
                 for row in seen), 'native-deployed-publication-assignment')
@@ -316,6 +337,8 @@ def capture_deployed(args, expected_scope, expected_handoff):
             'native-deployed-capture-options')
     raw_plan, plan = read_pinned(args.deployment_plan, args.deployment_plan_sha256, PLAN_LIMIT)
     validate_plan(plan, args.candidate_build_manifest_sha256)
+    expected_end = plan.get(BANK_PAIR_END)
+    require(expected_end is None or expected_handoff is None, 'native-deployed-bank-pair-handoff')
     raw_manifest, _ = read_pinned(args.candidate_build_manifest, args.candidate_build_manifest_sha256, MAX_MANIFEST_BYTES)
     candidate = read_build_manifest(args.candidate_build_manifest, args.candidate_build_manifest_sha256)
     auditor = args.auditor.resolve(strict=True)
@@ -355,7 +378,8 @@ def capture_deployed(args, expected_scope, expected_handoff):
     require(opening.get('public_hash') == plan['owner_public_hash'], 'native-deployed-config-binding')
     banks, observations, records = capture_deployed_parser_banks(
         plan['chain_key'], archives, args.timeout, read_owner=reader,
-        expected_scope=expected_scope, expected_handoff=expected_handoff, after_sequence=plan['after_sequence'])
+        expected_scope=expected_scope, expected_handoff=expected_handoff, after_sequence=plan['after_sequence'],
+        expected_end=expected_end)
     predecessor, bank = copy_sealed_pair(directory, banks)
     require(reader.sample_config('closing') == opening, 'native-deployed-config-binding')
     after = runtime()

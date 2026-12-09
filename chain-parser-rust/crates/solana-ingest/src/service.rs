@@ -1715,11 +1715,22 @@ async fn native_bank_pair(
     State(s): State<Parser>,
     headers: HeaderMap,
     Path(key): Path<String>,
+    Query(q): Query<BTreeMap<String, String>>,
 ) -> std::result::Result<Json<Option<crate::store::NativeCommitPair>>, (StatusCode, Json<Value>)> {
     if s.config.token.is_empty() {
         return Err(failure(err("UNAUTHORIZED")));
     }
     s.authorize(&headers).map_err(failure)?;
+    let ending = q
+        .get("ending")
+        .map(|sequence| {
+            sequence
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value >= 2)
+                .ok_or_else(|| failure(err("INVALID_CURSOR")))
+        })
+        .transpose()?;
     let chain = s
         .config
         .config
@@ -1742,7 +1753,7 @@ async fn native_bank_pair(
     let pair = s.stores[&key]
         .lock()
         .map_err(|_| failure(err("STATE_LOCK_POISONED")))?
-        .native_bank_pair(lease.as_ref().map(|lease| lease.writer_epoch))
+        .native_bank_pair(lease.as_ref().map(|lease| lease.writer_epoch), ending)
         .map_err(failure)?;
     if pair.is_some() && lease.is_some() {
         match s.check_owner_authority(chain, lease.as_ref()).await {

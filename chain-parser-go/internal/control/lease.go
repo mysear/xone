@@ -34,6 +34,7 @@ const writableSession = `NOT pg_catalog.pg_is_in_recovery() AND NOT pg_catalog.c
 // observer does not assert that the endpoint can serve write authority.
 type Observer interface {
 	Close()
+	ObserveCommittedProjection(context.Context, string) (CommittedProjection, error)
 	ObserveCommittedHolder(context.Context, domain.SnapshotRef) (string, error)
 	ObserveDependency(context.Context, string) (PostgresDependencyObservation, error)
 }

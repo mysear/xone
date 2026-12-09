@@ -60,6 +60,8 @@ func run() error {
 			return runParserJournalObservation(os.Args[2:])
 		case "--observe-solana-retained-pair":
 			return runSolanaRetainedPairObservation(os.Args[2:])
+		case "--observe-solana-source-tips":
+			return runSolanaSourceTipObservation(os.Args[2:])
 		case "--observe-parser-dependencies":
 			return runParserDependencyObservation(os.Args[2:])
 		case "--observe-parser-kafka-topology":

@@ -1744,9 +1744,10 @@ def read_committed_scope_handoff(owner_url, token, chain, after, timeout, **tran
                                 missing_route_result=SCOPE_HANDOFF_ROUTE_UNAVAILABLE, **transport)
 
 
-def read_committed_native_bank_pair(owner_url, token, chain, timeout, **transport):
+def read_committed_native_bank_pair(owner_url, token, chain, timeout, *, ending=None, **transport):
     return read_retained_report(owner_url, token, (chain, 'native-bank-pair'), timeout,
-                                MAX_PUBLICATION_PAIR_BYTES, missing_route=True,
+                                MAX_PUBLICATION_PAIR_BYTES, query=None if ending is None else {'ending': ending},
+                                missing_route=True,
                                 missing_route_result=NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE, **transport)
 
 
@@ -2216,13 +2217,14 @@ def capture_parser_banks(parser, config, archives, log, timeout, *, expected_sco
 
 
 def capture_deployed_parser_banks(chain, archives, timeout, *, read_owner, expected_scope=None,
-                                  expected_handoff=None, after_sequence=0):
+                                  expected_handoff=None, after_sequence=0, expected_end=None):
     """Read native publications and sealed archives without starting or stopping the owner."""
     from contextlib import nullcontext
 
     require(type(after_sequence) is int and 0 <= after_sequence < 1 << 64
             and 1 <= timeout <= 3600 and callable(read_owner)
-            and (expected_scope is None or expected_handoff is None), 'native-capture-deployed-arguments')
+            and (expected_scope is None or expected_handoff is None)
+            and (expected_end is None or expected_handoff is None), 'native-capture-deployed-arguments')
 
     def seal(observe, observations):
         return _capture_sealed_archive(
@@ -2230,10 +2232,11 @@ def capture_deployed_parser_banks(chain, archives, timeout, *, read_owner, expec
             scope_handoff=expected_handoff is not None, allow_generation_advance=True, read_owner=read_owner)
 
     return _capture_parser_banks(chain, None, None, seal, expected_scope, expected_handoff, after_sequence,
-                                 read_owner=read_owner)
+                                 expected_end=expected_end, read_owner=read_owner)
 
 
-def _capture_parser_banks(chain, owner_url, token, seal, expected_scope, expected_handoff, after_sequence,
+def _capture_parser_banks(chain, owner_url, token, seal, expected_scope, expected_handoff, after_sequence, *,
+                          expected_end=None,
                           **transport):
     from r01_public_catalog_solana_process import read_http
 
@@ -2272,14 +2275,21 @@ def _capture_parser_banks(chain, owner_url, token, seal, expected_scope, expecte
                         publication_records.extend(records)
                 return
         if native_pair_supported:
-            receipt = read_committed_native_bank_pair(owner_url, token, chain, min(remaining, 3), **transport)
+            ending = expected_end['journal_seq'] if expected_end is not None else None
+            receipt = read_committed_native_bank_pair(owner_url, token, chain, min(remaining, 3),
+                                                      ending=ending, **transport)
             if receipt is NATIVE_BANK_PAIR_ROUTE_UNAVAILABLE:
                 require(allow_legacy, 'native-capture-owner-kafka-publication-route')
                 native_pair_supported = False
             else:
                 if receipt is not None and receipt is not RETRY_RETAINED_BANK:
-                    native_pair_cursor, published, records = committed_native_bank_pair_for_scope(
+                    sequence, published, records = committed_native_bank_pair_for_scope(
                         receipt, chain, native_pair_cursor, expected_scope)
+                    if expected_end is None:
+                        native_pair_cursor = sequence
+                    else:
+                        require(published and published[-1]['snapshot_ref'] == expected_end,
+                                'native-capture-bank-pair-end')
                     if published and published[0]['snapshot_ref']['journal_seq'] > after_sequence:
                         observations[:] = published
                         publication_records[:] = records

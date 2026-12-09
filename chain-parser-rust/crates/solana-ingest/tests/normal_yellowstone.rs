@@ -4043,32 +4043,34 @@ async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
     parser.start().await.unwrap();
     let (url, http) = api(&parser).await;
     let first = primary.connection().await;
-    let first_manifest = primary.manifest(&first, 100);
-    primary.save_manifest(&first_manifest);
-    primary.send_block(&first, 100, true).await;
-    wait(&parser, |s| {
-        s.phase == "LIVE" && s.published_bank_slot == Some(100)
-    })
-    .await;
+    for slot in [100, 101] {
+        primary.save_manifest(&primary.manifest(&first, slot));
+        primary.send_block(&first, slot, true).await;
+        wait(&parser, |s| {
+            s.phase == "LIVE" && s.published_bank_slot == Some(slot)
+        })
+        .await;
+    }
+    let primary_end = primary.manifest(&first, 101);
     let (mut previous, first_proof) = capture_failover_source(
         &primary.cfg,
         &url,
-        &first_manifest,
+        &primary_end,
         &primary,
-        &output.join("primary-100"),
+        &output.join("primary-101"),
     )
     .await;
 
     primary.replay_floor.store(105, Ordering::SeqCst);
-    backup.replay_floor.store(101, Ordering::SeqCst);
+    backup.replay_floor.store(102, Ordering::SeqCst);
     drop(first);
     let connection = backup.connection().await;
-    assert_eq!(connection.request.from_slot, Some(101));
+    assert_eq!(connection.request.from_slot, Some(102));
     assert!(primary.connections.try_recv().is_err());
     let rejected = baseline(&url).await.status();
     assert_eq!(rejected, reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let mut proofs = vec![first_proof];
-    for slot in [101, 102] {
+    for slot in [102, 103] {
         let mut manifest = backup.manifest(&connection, slot);
         manifest.source_id = "backup-geyser".into();
         backup.save_manifest(&manifest);
@@ -4089,7 +4091,7 @@ async fn actual_postgres_kafka_failover_commits_verified_stream_source() {
         assert_eq!(kafka["holder_sha256"], previous["holder_sha256"]);
         let writer = kafka["reference"]["writer_epoch"].as_u64().unwrap();
         let previous_writer = previous["reference"]["writer_epoch"].as_u64().unwrap();
-        if slot == 101 {
+        if slot == 102 {
             assert!(writer > previous_writer);
         } else {
             assert_eq!(writer, previous_writer);
@@ -4838,6 +4840,42 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
         100
     );
     assert_eq!(pair["observations"][1]["snapshot_ref"], before["reference"]);
+    let ending = before["reference"]["journal_seq"].as_u64().unwrap();
+    let selected: Value = client
+        .get(format!("{pair_url}?ending={ending}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(selected, pair);
+    let missing: Value = client
+        .get(format!("{pair_url}?ending={}", ending + 1))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(missing.is_null());
+    for invalid in ["", "1", "-1", "18446744073709551616"] {
+        let response = client
+            .get(format!("{pair_url}?ending={invalid}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"], "INVALID_CURSOR");
+    }
     for index in 0..2 {
         let observation = &pair["observations"][index];
         let record = &pair["journal"][index];

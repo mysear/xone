@@ -279,6 +279,22 @@ class DeployedSolanaArchiveTests(unittest.TestCase):
                                                        expected_handoff=expected_handoff, after_sequence=17)
                 self.assertEqual(calls, [request])
 
+    def test_pinned_pair_refuses_a_response_with_the_right_sequence_but_wrong_bank(self):
+        archives = self.temporary_archive()
+        _, pair = publication_fixture(archives)
+        expected = copy.deepcopy(pair['observations'][-1]['snapshot_ref'])
+        expected['block']['hash'] = pair['observations'][0]['snapshot_ref']['block']['hash']
+        calls = []
+
+        def owner(path, _timeout, _limit):
+            calls.append(path)
+            return 200, encode(pair)
+
+        with self.assertRaisesRegex(ValueError, 'native-capture-bank-pair-end'):
+            bank.capture_deployed_parser_banks(
+                CHAIN, archives, 1, read_owner=owner, expected_end=expected, after_sequence=4)
+        self.assertEqual(calls, [f'{PAIR_ROUTE}?ending={expected["journal_seq"]}'])
+
 
 class DeployedSolanaAttachmentTests(unittest.TestCase):
     def setUp(self):
@@ -421,6 +437,23 @@ class DeployedSolanaAttachmentTests(unittest.TestCase):
         owner = projected_config(self.directory, plan, catalog)
         with self.assertRaisesRegex(ValueError, 'native-deployed-publication-assignment'):
             self.verify(plan=plan, owner=owner)
+
+    def test_pinned_pair_binds_the_same_reference_in_the_plan_request_and_journal(self):
+        first, end = (row['snapshot_ref'] for row in self.observations)
+        first['block'].update(hash=bank.b58encode(b'a' * 32), parent_hash=bank.b58encode(b'b' * 32))
+        end['block'].update(hash=bank.b58encode(b'c' * 32), parent_hash=first['block']['hash'])
+        plan = dict(self.plan, bank_pair_end=end)
+        attachment = copy.deepcopy(self.attachment)
+        attachment['publication']['request'] = f'{PAIR_ROUTE}?ending={end["journal_seq"]}'
+        attachment['publication']['body_base64'] = base64.b64encode(encode(self.publication)).decode('ascii')
+        self.assertTrue(self.verify(plan=plan, attachment=attachment)['socket_bound'])
+        with self.assertRaisesRegex(ValueError, 'native-deployed-wire'):
+            self.verify(plan=plan)
+        other = dict(end, online_generation=end['online_generation'] + 1)
+        with self.assertRaisesRegex(ValueError, 'native-deployed-bank-pair-end'):
+            self.verify(plan=dict(plan, bank_pair_end=other), attachment=attachment)
+        with self.assertRaisesRegex(ValueError, 'native-deployed-bank-pair-end'):
+            self.verify(plan=dict(plan, after_sequence=end['journal_seq'] - 1), attachment=attachment)
 
 
 if __name__ == '__main__':

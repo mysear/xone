@@ -14,9 +14,14 @@ use xone_domain::{err, Record, Result, Snapshot, SnapshotRef};
 const PREFIX: &str = "native-scope-handoff/";
 const BASELINE_COMMIT: &str = "ONLINE_BASELINE_COMMIT";
 const BANK_PAIR: &[u8] = b"native-bank-pair/v1";
+const BANK_PAIR_WINDOW: u64 = 1024;
 
 fn handoff_key(sequence: u64) -> String {
     format!("{PREFIX}{sequence:020}")
+}
+
+fn retained_bank_pair_key(sequence: u64) -> String {
+    format!("native-bank-pair/retained/{}", sequence % BANK_PAIR_WINDOW)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -103,7 +108,6 @@ fn same_native_scope(before: &SnapshotRef, after: &SnapshotRef) -> bool {
         && before.scope_hash == after.scope_hash
         && before.adapter_set_hash == after.adapter_set_hash
         && before.schema_version == after.schema_version
-        && before.writer_epoch == after.writer_epoch
         && before.canonical_epoch == after.canonical_epoch
         && before.owner_service == after.owner_service
         && before.owner_assignment_version == after.owner_assignment_version
@@ -111,6 +115,7 @@ fn same_native_scope(before: &SnapshotRef, after: &SnapshotRef) -> bool {
 
 fn consecutive_native_refs(before: &SnapshotRef, after: &SnapshotRef) -> bool {
     same_native_scope(before, after)
+        && before.writer_epoch == after.writer_epoch
         && before.journal_seq.checked_add(1) == Some(after.journal_seq)
         && before.online_generation <= after.online_generation
         && before.block.number_or_slot < after.block.number_or_slot
@@ -156,7 +161,10 @@ pub(super) fn stage_native_bank_pair(
         // Reads never expose it while the latest journal record is a revocation.
         return Ok(());
     }
-    if !has_cursor || !same_native_scope(previous, &next.reference) {
+    if !has_cursor
+        || !same_native_scope(previous, &next.reference)
+        || previous.writer_epoch != next.reference.writer_epoch
+    {
         batch.delete(BANK_PAIR);
         return Ok(());
     }
@@ -177,10 +185,10 @@ pub(super) fn stage_native_bank_pair(
         return Ok(());
     };
     if is_witnessed_native_pair(&before, &after) {
-        batch.put(
-            BANK_PAIR,
-            serde_json::to_vec(&[before, after]).map_err(|_| err("NATIVE_BANK_PAIR_ENCODING"))?,
-        );
+        let raw =
+            serde_json::to_vec(&[before, after]).map_err(|_| err("NATIVE_BANK_PAIR_ENCODING"))?;
+        batch.put(BANK_PAIR, &raw);
+        batch.put(retained_bank_pair_key(next.reference.journal_seq), raw);
     }
     Ok(())
 }
@@ -252,6 +260,7 @@ impl Store {
     pub(crate) fn native_bank_pair(
         &self,
         writer_epoch: Option<u64>,
+        ending: Option<u64>,
     ) -> Result<Option<NativeCommitPair>> {
         if self.uncertain {
             return Err(err("OWNER_REOPEN_RECONCILE_REQUIRED"));
@@ -263,8 +272,28 @@ impl Store {
         }) else {
             return Ok(None);
         };
-        let Some(raw) = self.db.get(BANK_PAIR).map_err(|_| err("ROCKSDB_READ"))? else {
-            return Ok(None);
+        let retained = if let Some(sequence) = ending {
+            if sequence < 2
+                || latest
+                    .journal_seq
+                    .checked_sub(sequence)
+                    .is_none_or(|age| age >= BANK_PAIR_WINDOW)
+            {
+                return Ok(None);
+            }
+            self.db
+                .get(retained_bank_pair_key(sequence))
+                .map_err(|_| err("ROCKSDB_READ"))?
+        } else {
+            None
+        };
+        let raw = match retained {
+            Some(raw) => raw,
+            // Old stores have only the latest pair. It qualifies below when its sequence matches.
+            None => match self.db.get(BANK_PAIR).map_err(|_| err("ROCKSDB_READ"))? {
+                Some(raw) => raw,
+                None => return Ok(None),
+            },
         };
         let observations: [Observation; 2] =
             serde_json::from_slice(&raw).map_err(|_| err("NATIVE_BANK_PAIR_CORRUPT"))?;
@@ -273,7 +302,12 @@ impl Store {
             return Err(err("NATIVE_BANK_PAIR_CORRUPT"));
         }
         let end = &after.snapshot_ref;
-        if !same_native_scope(end, latest)
+        // A live owner can supply exact evidence from before a same-scope
+        // source cutover. The latest endpoint must still reflect its own epoch.
+        if ending.is_some_and(|sequence| sequence != end.journal_seq)
+            || !same_native_scope(end, latest)
+            || end.writer_epoch > latest.writer_epoch
+            || (ending.is_none() && end.writer_epoch != latest.writer_epoch)
             || latest.journal_seq < end.journal_seq
             || latest.online_generation < end.online_generation
             || latest.block.number_or_slot < end.block.number_or_slot
@@ -457,13 +491,13 @@ fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocati
         .is_none());
 
     apply(&mut store, &first);
-    assert!(store.native_bank_pair(None).unwrap().is_none());
+    assert!(store.native_bank_pair(None, None).unwrap().is_none());
     apply(&mut store, &second);
     apply(&mut store, &later);
     store.reopen().unwrap();
     assert!(store.current().is_none());
     let pair = store
-        .native_bank_pair(Some(first.reference.writer_epoch))
+        .native_bank_pair(Some(first.reference.writer_epoch), None)
         .unwrap()
         .unwrap();
     assert_eq!(pair.observations[0].snapshot_ref, first.reference);
@@ -495,29 +529,116 @@ fn native_bank_pair_survives_a_later_commit_and_reopen_but_hides_during_revocati
         .db
         .put(BANK_PAIR, serde_json::to_vec(&legacy).unwrap())
         .unwrap();
+    let second_key = retained_bank_pair_key(2);
+    store.db.delete(&second_key).unwrap();
     store.reopen().unwrap();
-    let retained = store.native_bank_pair(None).unwrap().unwrap();
+    let retained = store.native_bank_pair(None, Some(2)).unwrap().unwrap();
     assert_eq!(serde_json::to_value(retained.observations).unwrap(), legacy);
+    assert!(store.native_bank_pair(None, Some(3)).unwrap().is_none());
     assert!(store
-        .native_bank_pair(Some(first.reference.writer_epoch + 1))
+        .native_bank_pair(Some(first.reference.writer_epoch + 1), Some(2))
         .unwrap()
         .is_none());
+    store
+        .db
+        .put(&second_key, serde_json::to_vec(&pair.observations).unwrap())
+        .unwrap();
 
     store.revoke_local(later).unwrap();
-    assert!(store.native_bank_pair(None).unwrap().is_none());
-    apply(&mut store, &bank(106, 5));
+    assert!(store.native_bank_pair(None, None).unwrap().is_none());
+    assert!(store.native_bank_pair(None, Some(2)).unwrap().is_none());
+    let resumed = bank(106, 5);
+    apply(&mut store, &resumed);
     assert_eq!(
-        store.native_bank_pair(None).unwrap().unwrap().journal[1].reference,
+        store.native_bank_pair(None, None).unwrap().unwrap().journal[1].reference,
         second.reference
     );
+    let advanced = bank(107, 6);
+    apply(&mut store, &advanced);
+    store.reopen().unwrap();
+    let latest_pair = store.native_bank_pair(None, None).unwrap().unwrap();
+    assert_eq!(latest_pair.journal[1].reference, advanced.reference);
+    let selected = store.native_bank_pair(None, Some(2)).unwrap().unwrap();
+    assert_eq!(selected.journal[0].reference, first.reference);
+    assert_eq!(selected.journal[1].reference, second.reference);
+    for missing in [0, 1, 3, 5, 7] {
+        assert!(store
+            .native_bank_pair(None, Some(missing))
+            .unwrap()
+            .is_none());
+    }
+
+    // The circular key is only a locator. It cannot stand in for the sequence in a receipt.
+    store
+        .db
+        .put(
+            &second_key,
+            serde_json::to_vec(&latest_pair.observations).unwrap(),
+        )
+        .unwrap();
+    assert!(store.native_bank_pair(None, Some(2)).unwrap().is_none());
+    store
+        .db
+        .put(
+            &second_key,
+            serde_json::to_vec(&selected.observations).unwrap(),
+        )
+        .unwrap();
 
     store.db.delete(journal_key(2)).unwrap();
     assert_eq!(
-        store.native_bank_pair(None).err().unwrap().0,
+        store.native_bank_pair(None, Some(2)).err().unwrap().0,
         "NATIVE_BANK_PAIR_JOURNAL_MISSING"
     );
     store.db.delete(journal_key(1)).unwrap();
-    assert!(store.native_bank_pair(None).unwrap().is_none());
+    assert!(store.native_bank_pair(None, Some(2)).unwrap().is_none());
+
+    for record in &selected.journal {
+        store
+            .db
+            .put(
+                journal_key(record.reference.journal_seq),
+                serde_json::to_vec(record).unwrap(),
+            )
+            .unwrap();
+    }
+    // A gap can leave a circular slot untouched even when its sequence ages out.
+    apply(&mut store, &bank(109, 1 + BANK_PAIR_WINDOW));
+    assert!(store.native_bank_pair(None, Some(2)).unwrap().is_some());
+    apply(&mut store, &bank(111, 2 + BANK_PAIR_WINDOW));
+    assert!(store.native_bank_pair(None, Some(2)).unwrap().is_none());
+    assert!(store.native_bank_pair(None, None).unwrap().is_some());
+
+    let old_epoch = first.reference.writer_epoch;
+    let new_epoch = Some(old_epoch + 1);
+    let bank_after_cutover = |slot, sequence| {
+        let mut next_owner = bank(slot, sequence);
+        next_owner.reference.writer_epoch = old_epoch + 1;
+        next_owner
+    };
+    apply(&mut store, &bank_after_cutover(112, 3 + BANK_PAIR_WINDOW));
+    let archived = store.native_bank_pair(new_epoch, Some(6)).unwrap().unwrap();
+    assert_eq!(archived.journal[1].reference.writer_epoch, old_epoch);
+    assert!(store
+        .native_bank_pair(Some(old_epoch), Some(6))
+        .unwrap()
+        .is_none());
+    assert!(store.native_bank_pair(new_epoch, None).unwrap().is_none());
+    let latest_owner_bank = bank_after_cutover(113, 4 + BANK_PAIR_WINDOW);
+    apply(&mut store, &latest_owner_bank);
+    assert!(store
+        .native_bank_pair(new_epoch, Some(4 + BANK_PAIR_WINDOW))
+        .unwrap()
+        .is_some());
+    assert!(store
+        .native_bank_pair(new_epoch, Some(6))
+        .unwrap()
+        .is_some());
+    store.revoke_local(latest_owner_bank).unwrap();
+    assert!(store
+        .native_bank_pair(new_epoch, Some(6))
+        .unwrap()
+        .is_none());
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
