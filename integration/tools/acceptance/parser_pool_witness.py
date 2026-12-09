@@ -139,7 +139,45 @@ def trusted_pool_config(case, pool):
     ), None
 
 
-def contract_state(endpoint, read, block, case, pool):
+def v3_uint(value, bits):
+    require(0 <= value < 1 << bits, 'PARSER_POOL_WITNESS_V3_WORD_WIDTH')
+    return value
+
+
+def v3_int(value, bits):
+    if value >= 1 << 255:
+        value -= 1 << 256
+    require(-(1 << (bits - 1)) <= value < 1 << (bits - 1), 'PARSER_POOL_WITNESS_V3_WORD_WIDTH')
+    return value
+
+
+def v3_fee_witness(words, ticks):
+    global0, = words('0xf3058399', 1)
+    global1, = words('0x46141319', 1)
+    protocol0, protocol1 = words('0x1ad8b03b', 2)
+    return dict(fee_growth_global0_x128=str(global0), fee_growth_global1_x128=str(global1),
+                protocol_fees0=str(v3_uint(protocol0, 128)), protocol_fees1=str(v3_uint(protocol1, 128)),
+                ticks=[dict(tick=index, fee_growth_outside0_x128=str(row[2]), fee_growth_outside1_x128=str(row[3]))
+                       for index, row in ticks])
+
+
+def v3_oracle_witness(words, block, slot, ticks):
+    require(block['timestamp_ms'] % 1000 == 0, 'PARSER_POOL_WITNESS_V3_ORACLE_CLOCK')
+    bank_timestamp = block['timestamp_ms'] // 1000
+    index, cardinality, following_cardinality = [v3_uint(value, 16) for value in slot[2:5]]
+    require(index < cardinality <= following_cardinality, 'PARSER_POOL_WITNESS_V3_ORACLE_CARDINALITY')
+    timestamp, cumulative, seconds_per_liquidity, initialized = words(f'0x252c09d7{index:064x}', 4)
+    require(initialized == 1 and v3_uint(timestamp, 32) <= bank_timestamp, 'PARSER_POOL_WITNESS_V3_ORACLE_HEAD')
+    latest = dict(block_timestamp=timestamp, tick_cumulative=str(v3_int(cumulative, 56)),
+                  seconds_per_liquidity_cumulative_x128=str(v3_uint(seconds_per_liquidity, 160)))
+    return dict(bank_unix_timestamp=bank_timestamp, observation_index=index, observation_cardinality=cardinality,
+                observation_cardinality_next=following_cardinality, latest_observation=latest,
+                ticks=[dict(tick=tick, tick_cumulative_outside=str(v3_int(row[4], 56)),
+                            seconds_per_liquidity_outside_x128=str(v3_uint(row[5], 160)),
+                            seconds_outside=v3_uint(row[6], 32)) for tick, row in ticks])
+
+
+def contract_state(endpoint, read, block, case, pool, *, exchange=None):
     address, protocol = pool['pool_id'], pool['protocol']
     token0, token1 = pool['token0'], pool['token1']
     config, pinned_fee = trusted_pool_config(case, pool)
@@ -226,13 +264,37 @@ def contract_state(endpoint, read, block, case, pool):
             require(fee == pool['fee_numerator'] and (pinned_fee is None or fee == pinned_fee)
                     and one(f'0x1698ee82{address_words}{fee:064x}', factory) == int(address, 16),
                     'PARSER_POOL_WITNESS_FACTORY_MEMBERSHIP')
-            observed.update(v3_tick_state(endpoint, address, anchor, tick, config, read=read))
+            with_fees = 'swap_fees' in expected
+            with_oracle = 'oracle' in expected
+            extended = with_fees or with_oracle
+            raw_ticks = []
+
+            def observe_tick(index, raw):
+                raw_ticks.append((index, raw))
+
+            observed.update(v3_tick_state(endpoint, address, anchor, tick, config, read=read, exchange=exchange,
+                                          observe_tick=observe_tick if extended else None))
             state['fee_numerator'] = fee
             if protocol == 'pancake-v3':
                 require(one('0x540d4918') == 0 and slot[5] >> 16 <= 10000 and slot[5] & 65535 <= 10000,
                         'PARSER_POOL_WITNESS_PANCAKE_PROFILE')
+                if extended:
+                    require(case.chain == 'evm:56' and config.get('expected_factory_code_sha256')
+                            and not config.get('expected_implementation')
+                            and all(rate == 0 or 1000 <= rate <= 4000 for rate in (slot[5] & 65535, slot[5] >> 16)),
+                            'PARSER_POOL_WITNESS_PANCAKE_SWAP_SCOPE')
+            else:
+                fee_protocol = v3_uint(slot[5], 8)
+                if with_fees:
+                    require(all(rate == 0 or 4 <= rate <= 10 for rate in (fee_protocol & 15, fee_protocol >> 4)),
+                            'PARSER_POOL_WITNESS_UNISWAP_SWAP_SCOPE')
+            if protocol == 'pancake-v3' or extended or 'fee_protocol' in expected or slot[5] != 0:
                 observed['fee_protocol'] = slot[5]
                 expected = dict(expected, fee_protocol=expected.get('fee_protocol', 0))
+            if with_fees:
+                observed['swap_fees'] = v3_fee_witness(words, raw_ticks)
+            if with_oracle:
+                observed['oracle'] = v3_oracle_witness(words, block, slot, raw_ticks)
     elif protocol == LFJ:
         expected = pool['lfj']
         step = one('0x17f11ecc')
@@ -268,7 +330,7 @@ def read_endpoint(case, reference, pools, witness):
     target = dict(family='evm', chain_id=int(case.chain.split(':')[1]), chain_key=case.chain, genesis_hash=case.genesis)
     require(block_from_provider(target, endpoint, block['number_or_slot'], genesis_by_hash_fallback=True, read=read) == block,
             'PARSER_POOL_WITNESS_BLOCK')
-    states = [contract_state(endpoint, read, block, case, pool) for pool in pools]
+    states = [contract_state(endpoint, read, block, case, pool, exchange=witness.exchange) for pool in pools]
     height = hex(block['number_or_slot'])
     closing = read(endpoint, 'eth_getBlockByNumber', [height, False])
     require((closing['number'], closing['hash'], closing['parentHash'], int(closing['timestamp'], 16) * 1000)

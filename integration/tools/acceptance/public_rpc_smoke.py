@@ -166,7 +166,7 @@ def v3_tick_window(url, pool, height, tick, config, *, read=None):
     return spacing, words, indices
 
 
-def v3_tick_state(url, pool, height, tick, config, *, read=None, exchange=None):
+def v3_tick_state(url, pool, height, tick, config, *, read=None, exchange=None, observe_tick=None):
     read = read or rpc
     batch_size = max(1, config.get("tick_read_batch_size", 0))
     if batch_size > 16:
@@ -207,6 +207,8 @@ def v3_tick_state(url, pool, height, tick, config, *, read=None, exchange=None):
             if not 0 < gross < 1 << 128 or not -(1 << 127) <= net < 1 << 127 or abs(net) > gross or values[7] != 1:
                 raise RuntimeError("invalid V3 initialized tick")
             ticks.append(dict(tick=index, liquidity_gross=str(gross), liquidity_net=str(net)))
+            if observe_tick is not None:
+                observe_tick(index, values)
     return dict(tick_spacing=spacing, tick_words=words, ticks=ticks)
 
 

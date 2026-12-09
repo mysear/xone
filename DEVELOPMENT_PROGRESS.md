@@ -824,6 +824,18 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 主网组合仍保留 13/16。三个 Solana 主网组合及范围交接、Base 旧窗状态证明、实际跨区故障和八链同窗 SLO 仍待封版。
 
+### 解析阶段集中验收第八十三轮（2026-12-09）
+
+双源状态见证增加 Uniswap V3 和 Pancake V3 已发布的协议费率、全局和逐 tick 费用增长、协议费用余额及 Oracle。复用定位到相同区块哈希的槽位、位图和 tick 原始响应。快照携带额外状态时，核对实际原合约 getter 返回的头部、累积值和各 tick 状态。原有核心状态窗口继续复用既有原件。 [状态见证](integration/tools/acceptance/parser_pool_witness.py)
+
+67 项解析见证、快照、封版与 RPC 定向回归通过。本地对照将没有原始见证的 V3 费用状态加入同一 Bootstrap 和 JournalUnit。候选 Router 可加载这组内部一致的原件，旧独立复验曾接受它，本轮规则拒绝。扩展回归中的报价夹具因缺少 `tokens` 字段报错，在上一提交上复现，归入兑换量阶段。 [回归日志](integration/artifacts/local/parser-round83/witness-seal-tests.log) · [完整负例](integration/artifacts/local/parser-round83/delivery/advanced/advanced-result.json) · [报价基线复现](integration/artifacts/local/parser-round83/baseline-quotes-test.log)
+
+使用第八十二轮的同一 Linux release 候选在断网容器中重放八个 EVM 留存窗口，重启和双源末态通过，另行复核了 BSC 签名终局与持久 owner 原件。Router 解码的八份留存复验快照与本轮解析的完整引用及 16 份池状态逐值一致，独立 RPC 原件覆盖其中 15 份。改动价格的对照快照被独立见证拒绝。 [解析矩阵](integration/artifacts/local/parser-round83/mainnet-replay/live/stage1-mainnet/summary.json) · [Router 状态比对](integration/artifacts/local/parser-round83/delivery/run/result.json)
+
+同一 Linux 候选的 Rust 证据工具重建本地 Agave 冻结 Bank 槽位 `5–6`。两份原始 Kafka Unit 各自与 Bank、父账户和保留 finalized 响应核对一致，物理下一个游标分别为 `3` 和 `7`。候选 Router 从逐字节嵌入原始 Snapshot 的复验封套载入两份状态，状态结果与原始 Unit 及 Bank 复核一致。此用例使用本地账本，复验封套由留存 Unit 派生。 [原生双 Bank 和 Router 联验](integration/artifacts/local/parser-round83/solana-rehearsal/result.json)
+
+同一候选的主网覆盖为 13/16，离线封版诊断结论为 `INCONCLUSIVE`。旧 Slipstream 固定状态证明、Solana 三个主网组合及范围交接、同候选受控故障复验，以及现场跨区故障和八链同窗 SLO 仍待补齐。 [封版诊断](integration/artifacts/local/parser-round83/delivery/run/stage1-seal-diagnostic.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

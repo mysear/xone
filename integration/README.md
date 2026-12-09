@@ -277,7 +277,7 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 统一入口传入 `--stage1-snapshot-plan APPROVAL SHA256`。独立批准使用 `version: 1`、`scope: PARSER_STAGE1_ROUTER_CHECKPOINTS`、候选 `manifest_sha256`、`targets_sha256` 和以条目标识为键的 `snapshots`。每个条目固定 `chain_key`、`checkpoint_manifest`、`checkpoint_payload`、`journal_observation`、`journal_unit` 和完整的 `expected_pools`。四个文件项使用相对批准文件的 `path` 及独立 `sha256`，每个池列出 `pool_id`、`protocol` 和 `adapter_version`。与已核验窗口引用完全一致时，`field_case` 填 `null`。较新快照绑定现场后续提交，`field_case` 填现场用例的 `name` 和 `router_approval_sha256`。结果保留四份原件、Router 复验报告、物理游标和历史缺口，并逐组合列出合格与缺项。
 
-EVM 条目的 `evm_state_witnesses` 为数组，每项填写对应 `case`、固定 `{path, sha256}` 的 `capture` 及两个 `witness_urls`。复验用候选 Router 的 `--checkpoint-pool-state-out FILE` 导出实际载入的池，再按交付区块哈希复核双源原始 RPC 中的身份及储备、tick 等协议所需状态。可以复用已复验同块且同摘要的固定窗口见证。较新现场快照使用 `parser_delivered_evm_state.py` 采集同块见证，验收从同一物理 Topic 的已复验来源拓扑取得 owner 端点及运营方用于独立性核对。Solana 则将交付的原始 Unit 与通过冻结 Bank 重建核验的那一份 Unit、Topic UUID 和物理游标逐项比对。
+EVM 条目的 `evm_state_witnesses` 为数组，每项填写对应 `case`、固定 `{path, sha256}` 的 `capture` 及两个 `witness_urls`。复验用候选 Router 的 `--checkpoint-pool-state-out FILE` 导出实际载入的池，再按交付区块哈希复核双源原始 RPC 中的身份及储备、tick 等协议所需状态。可以复用已复验同块且同摘要的固定窗口见证。含有扩展手续费或 Oracle 状态的 Uniswap V3 和 Pancake V3 快照，还须保留对应的同块 getter 原始响应。较新现场快照使用 `parser_delivered_evm_state.py` 采集同块见证，验收从同一物理 Topic 的已复验来源拓扑取得 owner 端点及运营方用于独立性核对。Solana 则将交付的原始 Unit 与通过冻结 Bank 重建核验的那一份 Unit、Topic UUID 和物理游标逐项比对。
 
 **Solana 来源切换。** 分别保留由主源和备用源发布的严格父子 Bank 窗口。将主源末个 Bank 和备用源连续两个 Bank 在各自仍是 Kafka 当前已提交尾端时，用 `source-evidence --observe-parser-checkpoint-tip` 和 `--unit-out` 留存回执及原始单元。候选 `source-evidence-rust --verify-committed-stream-source FILE --expected-unit-sha256 SHA` 校验规范编码并复算池状态摘要，输出所用来源、会话、WAL 和 Bank 承诺。完整阶段入口加 `--stage1-solana-source-plan APPROVAL SHA256`，同时传入对应的两个正常 Solana 窗口。
 
