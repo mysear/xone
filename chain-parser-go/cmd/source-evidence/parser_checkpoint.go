@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -213,7 +214,15 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 	var position journal.UnitPosition
 	var unitKind, unitHash string
 	var unitBytes []byte
-	tip, tipPosition, _, err := reader.ObserveTail(ctx, func(unit *journal.Unit, matched journal.UnitPosition) error {
+	observeTail := reader.ObserveTailPayloads
+	if !exportUnit {
+		observeTail = func(ctx context.Context, observe func(*journal.Unit, journal.UnitPosition, []byte, string) error) (*journal.Unit, journal.UnitPosition, int64, error) {
+			return reader.ObserveTail(ctx, func(unit *journal.Unit, matched journal.UnitPosition) error {
+				return observe(unit, matched, nil, "")
+			})
+		}
+	}
+	tip, tipPosition, _, err := observeTail(ctx, func(unit *journal.Unit, matched journal.UnitPosition, payload []byte, payloadSHA string) error {
 		if unit.Snapshot.Reference.JournalSeq != ref.JournalSeq {
 			return nil
 		}
@@ -223,19 +232,18 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		if !isParserCheckpointUnitKind(unit.Kind) {
 			return errors.New("EVIDENCE_PARSER_CHECKPOINT_JOURNAL_KIND")
 		}
-		// The Reader verifies the original frame digest. The report identifies
-		// the decoded Unit by its canonical deterministic protobuf encoding.
-		raw, err := journal.EncodeUnit(*unit)
+		// Keep the canonical receipt hash used by existing checkpoint readers.
+		canonical, err := journal.EncodeUnit(*unit)
 		if err != nil {
 			return err
 		}
-		hash := sha256.Sum256(raw)
+		hash := sha256.Sum256(canonical)
 		position, unitKind, unitHash = matched, unit.Kind, hex.EncodeToString(hash[:])
 		if exportUnit {
-			if len(raw) == 0 || len(raw) > config.Kafka.MaxPayloadBytes {
-				return errors.New("EVIDENCE_PARSER_CHECKPOINT_UNIT_LIMIT")
+			if err := checkParserCheckpointUnitExport(canonical, unitHash, payload, payloadSHA, config.Kafka.MaxPayloadBytes); err != nil {
+				return err
 			}
-			unitBytes = raw
+			unitBytes = payload
 		}
 		return nil
 	})
@@ -274,6 +282,16 @@ func observeParserCheckpoint(config parserCheckpointConfig, directory string, re
 		Partition: position.Cursor.Partition, BeginOffset: position.BeginOffset, NextOffset: position.Cursor.Offset,
 		UnitKind: unitKind, UnitSHA256: unitHash, ObservationUnixMS: [2]int64{started, finished},
 	}, unitBytes, nil
+}
+
+func checkParserCheckpointUnitExport(canonical []byte, canonicalSHA string, payload []byte, payloadSHA string, maxBytes int) error {
+	if len(payload) == 0 || len(payload) > maxBytes {
+		return errors.New("EVIDENCE_PARSER_CHECKPOINT_UNIT_LIMIT")
+	}
+	if canonicalSHA != payloadSHA || !bytes.Equal(canonical, payload) {
+		return errors.New("EVIDENCE_PARSER_CHECKPOINT_UNIT_NOT_CANONICAL")
+	}
+	return nil
 }
 
 func checkParserCheckpointTailTip(tip *journal.Unit, tipPosition journal.UnitPosition, ref domain.SnapshotRef, position journal.UnitPosition, kind, unitSHA string) error {

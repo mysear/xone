@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -155,7 +156,7 @@ func observeSolanaRetainedPair(config parserCheckpointConfig, directory string, 
 	ended := false
 	var previous *journal.Unit
 	producers := solanaPairProducers{epochs: make(map[int64]int16)}
-	err = reader.ObserveCommittedInterval(ctx, start, second.position.Cursor.Offset, func(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer) error {
+	err = reader.ObserveCommittedIntervalPayloads(ctx, start, second.position.Cursor.Offset, func(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer, raw []byte, commitSHA string) error {
 		if ended {
 			return errors.New("EVIDENCE_SOLANA_RETAINED_PAIR_ANCHOR")
 		}
@@ -174,7 +175,7 @@ func observeSolanaRetainedPair(config parserCheckpointConfig, directory string, 
 			index = 1
 		}
 		if index >= 0 {
-			row, raw, err := matchSolanaPairAnchor(unit, position, producer, refs[index], pins[index], config.Kafka.MaxPayloadBytes)
+			row, err := matchSolanaPairAnchor(unit, position, producer, refs[index], pins[index], raw, commitSHA, config.Kafka.MaxPayloadBytes)
 			if err != nil {
 				return err
 			}
@@ -200,24 +201,38 @@ func observeSolanaRetainedPair(config parserCheckpointConfig, directory string, 
 	return report, bodies, nil
 }
 
-func matchSolanaPairAnchor(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer, ref domain.SnapshotRef, pin solanaPairAnchor, maxBytes int) (parserJournalUnit, []byte, error) {
+func matchSolanaPairAnchor(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer, ref domain.SnapshotRef, pin solanaPairAnchor, raw []byte, commitSHA string, maxBytes int) (parserJournalUnit, error) {
 	var empty parserJournalUnit
 	if position != pin.position || unit.Kind != pin.kind || unit.Snapshot.Reference != ref {
-		return empty, nil, errors.New("EVIDENCE_SOLANA_RETAINED_PAIR_ANCHOR")
+		return empty, errors.New("EVIDENCE_SOLANA_RETAINED_PAIR_ANCHOR")
 	}
-	raw, err := journal.EncodeUnit(unit)
-	if err != nil {
-		return empty, nil, err
+	if commitSHA != pin.digest {
+		return empty, errors.New("EVIDENCE_SOLANA_RETAINED_PAIR_DIGEST")
 	}
-	digest := sha256.Sum256(raw)
-	hexDigest := hex.EncodeToString(digest[:])
-	if len(raw) == 0 || len(raw) > maxBytes || hexDigest != pin.digest {
-		return empty, nil, errors.New("EVIDENCE_SOLANA_RETAINED_PAIR_DIGEST")
+	if err := verifySolanaJournalPayload(unit, raw, commitSHA, maxBytes); err != nil {
+		return empty, err
 	}
 	return parserJournalUnit{
 		BeginOffset: position.BeginOffset, NextOffset: position.Cursor.Offset, Reference: ref, UnitKind: unit.Kind,
-		UnitSHA256: hexDigest, ProducerID: producer.ID, ProducerEpoch: producer.Epoch,
-	}, raw, nil
+		UnitSHA256: commitSHA, ProducerID: producer.ID, ProducerEpoch: producer.Epoch,
+	}, nil
+}
+
+func verifySolanaJournalPayload(unit journal.Unit, raw []byte, commitSHA string, maxBytes int) error {
+	if len(raw) == 0 || len(raw) > maxBytes {
+		return errors.New("EVIDENCE_PARSER_CHECKPOINT_UNIT_LIMIT")
+	}
+	if !sourceEvidenceDigestMatches(raw, commitSHA) {
+		return errors.New("EVIDENCE_SOLANA_JOURNAL_PAYLOAD_CHECKSUM")
+	}
+	canonical, err := journal.EncodeUnit(unit)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(canonical, raw) {
+		return errors.New("EVIDENCE_SOLANA_JOURNAL_PAYLOAD_NOT_CANONICAL")
+	}
+	return nil
 }
 
 func validateSolanaPairTransition(previous, next journal.Unit) error {

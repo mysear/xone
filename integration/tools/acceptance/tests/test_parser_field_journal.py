@@ -107,12 +107,13 @@ class ParserFieldJournalTests(unittest.TestCase):
         self.assertIs(self.report['physical_fault_domains_verified'], False)
 
     def test_pins_native_verifier_results_to_the_exact_interval_and_coverage(self):
-        approval, _ = self.pin_interval()
+        units = [dict(row, commit_payload_sha256=row['unit_sha256']) for row in self.units]
+        approval, _ = self.pin_interval(version=3, units=units)
         source = json.loads(approval.read_bytes())
         source.update(version=2, units_directory='raw-units')
         pin = artifact(approval, source)
         interval = self.root / source['interval']['path']
-        expected = dict(version=1, scope='PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED', verdict='PASS',
+        expected = dict(version=2, scope='PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED', verdict='PASS',
                         interval_sha256=source['interval']['sha256'], unit_count=4, topic_id=TOPIC_ID,
                         begin_offset=10, next_offset=60)
         auditor = self.root / 'source-evidence'
@@ -136,6 +137,16 @@ class ParserFieldJournalTests(unittest.TestCase):
             expected.update(next_offset=61)
             with self.assertRaisesRegex(ValueError, 'FIELD_JOURNAL_NATIVE_REPORT'):
                 self.verify(approval, pin, candidate={}, auditor=auditor, timeout=90)
+
+    def test_legacy_summary_cannot_be_promoted_to_original_payload_evidence(self):
+        approval, _ = self.pin_interval(version=2)
+        source = json.loads(approval.read_bytes())
+        source.update(version=2, units_directory='raw-units')
+        pin = artifact(approval, source)
+        with (patch('parser_field_journal.verify_native_units') as verifier,
+              self.assertRaisesRegex(ValueError, 'FIELD_JOURNAL_COMMIT_PAYLOAD_REQUIRED')):
+            self.verify(approval, pin)
+        verifier.assert_not_called()
 
     def test_rejects_gaps_bad_anchors_and_writers_that_do_not_follow_the_interval(self):
         with self.assertRaises(ValueError):

@@ -3,15 +3,128 @@
 package journal
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 var broker = flag.String("kafka-test-broker", "", "isolated Kafka broker")
 var topologyFixture = flag.Bool("kafka-kraft-topology-fixture", false, "enable the dedicated dynamic KRaft topology fixture")
+var journalTransactionFixture = flag.Bool("kafka-journal-transaction-fixture", false, "enable the dedicated Kafka transaction-boundary fixture")
+
+func TestRealKafkaEvidenceRequiresOneTransactionPerUnit(t *testing.T) {
+	if !*journalTransactionFixture {
+		t.Skip("requires a disposable Kafka broker with topic creation")
+	}
+	if *broker == "" {
+		t.Fatal("dedicated test requires --kafka-test-broker")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	topic := fmt.Sprintf("test.journal-transaction-%d", time.Now().UnixNano())
+	admin, err := kgo.NewClient(kgo.SeedBrokers(*broker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	create := kmsg.NewPtrCreateTopicsRequest()
+	create.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: topic, NumPartitions: 1, ReplicationFactor: 1}}
+	created, err := create.RequestWith(ctx, admin)
+	if err != nil || len(created.Topics) != 1 || created.Topics[0].ErrorCode != 0 {
+		t.Fatalf("could not prepare disposable topic: %v", err)
+	}
+	producer, err := OpenKafka(ctx, []string{*broker}, topic, topic+"-writer", 1024, 8<<20, 128, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+	reader, err := OpenReadOnly(ctx, []string{*broker}, topic, 8<<20, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	unit := Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: fixture(t)}
+	want, err := EncodeUnit(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(want)
+	good, err := producer.Publish(ctx, unit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, position, _, err := reader.ObserveTailPayloads(ctx, func(_ *Unit, position UnitPosition, payload []byte, hashOnKafka string) error {
+		if position.BeginOffset != 0 || position.Cursor != good || !bytes.Equal(payload, want) || hashOnKafka != hex.EncodeToString(hash[:]) {
+			return errors.New("Kafka evidence did not return the original payload and physical positions")
+		}
+		return nil
+	})
+	if err != nil || observed == nil || position.Cursor != good || observed.Snapshot.Reference != unit.Snapshot.Reference {
+		t.Fatalf("valid transactional Unit did not qualify: %v", err)
+	}
+	unit.Snapshot.Reference.JournalSeq++
+	unit.Snapshot.Reference.OnlineGeneration++
+	frames, err := Encode(unit, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	produce := func(frames []Frame) (int64, int64, UnitProducer) {
+		t.Helper()
+		if err := producer.client.BeginTransaction(); err != nil {
+			t.Fatal(err)
+		}
+		var records []*kgo.Record
+		for _, frame := range frames {
+			value, err := EncodeFrame(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, &kgo.Record{Topic: topic, Partition: 0, Value: value})
+		}
+		if err := producer.client.ProduceSync(ctx, records...).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+		if err := producer.client.EndTransaction(ctx, kgo.TryCommit); err != nil {
+			t.Fatal(err)
+		}
+		identity := UnitProducer{ID: records[0].ProducerID, Epoch: records[0].ProducerEpoch}
+		for _, record := range records {
+			if record.ProducerID != identity.ID || record.ProducerEpoch != identity.Epoch {
+				t.Fatal("fixture changed producer within one transaction")
+			}
+		}
+		return records[0].Offset, records[len(records)-1].Offset + 1, identity
+	}
+	first, firstNext, firstProducer := produce(frames[:len(frames)-1])
+	second, end, secondProducer := produce(frames[len(frames)-1:])
+	if firstProducer != secondProducer || firstProducer.ID < 0 || firstProducer.Epoch < 0 || firstNext >= second {
+		t.Fatal("fixture did not commit two separately marked transactions with the same producer tuple")
+	}
+	t.Logf("valid Unit %d..%d, split Unit %d..%d at %d..%d, producer %d epoch %d", 0, good.Offset, first, end, firstNext, second, firstProducer.ID, firstProducer.Epoch)
+	ordinary, _, _, err := reader.ObserveTail(ctx, func(*Unit, UnitPosition) error { return nil })
+	if err != nil || ordinary == nil || ordinary.Snapshot.Reference != unit.Snapshot.Reference {
+		t.Fatalf("split fixture did not reach decoded journal assembly: %v", err)
+	}
+	const crossed = "KAFKA_JOURNAL_UNIT_CROSSES_TRANSACTION"
+	if _, _, _, err := reader.ObserveTailPayloads(ctx, func(*Unit, UnitPosition, []byte, string) error { return nil }); err == nil || err.Error() != crossed {
+		t.Fatalf("strict tail did not identify the transaction boundary: %v", err)
+	}
+	if err := reader.ObserveCommittedIntervalPayloads(ctx, Cursor{Topic: topic, Offset: first}, end,
+		func(Unit, UnitPosition, UnitProducer, []byte, string) error {
+			return errors.New("split Unit was emitted")
+		}); err == nil || err.Error() != crossed {
+		t.Fatalf("strict interval did not identify the transaction boundary: %v", err)
+	}
+}
 
 func TestRealKafkaKraftTopologyObservation(t *testing.T) {
 	if !*topologyFixture {

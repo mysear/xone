@@ -18,14 +18,17 @@ import (
 	"xone/chain-parser-go/internal/journal"
 )
 
+const parserJournalPayloadVersion = 3
+
 type parserJournalUnit struct {
-	BeginOffset   int64              `json:"begin_offset"`
-	NextOffset    int64              `json:"next_offset"`
-	Reference     domain.SnapshotRef `json:"reference"`
-	UnitKind      string             `json:"unit_kind"`
-	UnitSHA256    string             `json:"unit_sha256"`
-	ProducerID    int64              `json:"producer_id"`
-	ProducerEpoch int16              `json:"producer_epoch"`
+	BeginOffset         int64              `json:"begin_offset"`
+	NextOffset          int64              `json:"next_offset"`
+	Reference           domain.SnapshotRef `json:"reference"`
+	UnitKind            string             `json:"unit_kind"`
+	UnitSHA256          string             `json:"unit_sha256"`
+	CommitPayloadSHA256 string             `json:"commit_payload_sha256,omitempty"`
+	ProducerID          int64              `json:"producer_id"`
+	ProducerEpoch       int16              `json:"producer_epoch"`
 }
 
 type parserJournalObservation struct {
@@ -153,6 +156,9 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 	}
 	cursor := journal.Cursor{Topic: k.Topic, Partition: old.Partition, Offset: old.BeginOffset}
 	version := newer.Version
+	if export != nil {
+		version = parserJournalPayloadVersion
+	}
 	var units []parserJournalUnit
 	var previous journal.Unit
 	err = reader.ObserveCommittedIntervalPayloads(ctx, cursor, newer.NextOffset, func(unit journal.Unit, position journal.UnitPosition, producer journal.UnitProducer, payload []byte, commitSHA string) error {
@@ -178,6 +184,7 @@ func observeParserJournal(config parserCheckpointConfig, directory string, old, 
 			return errors.New("EVIDENCE_PARSER_JOURNAL_OLD_CHECKPOINT_CONFLICT")
 		}
 		if export != nil {
+			row.CommitPayloadSHA256 = commitSHA
 			if err := export(row.Reference.JournalSeq, payload); err != nil {
 				return err
 			}
@@ -206,7 +213,7 @@ func validateParserJournalTransition(previous, next journal.Unit, version int) e
 	if err := journal.ValidateTailTransition(previous, next); err != nil {
 		return err
 	}
-	if version == 2 && next.Kind == "BLOCK_COMMIT" && strings.HasPrefix(next.Snapshot.Reference.Block.ChainKey, "evm:") &&
+	if version >= 2 && next.Kind == "BLOCK_COMMIT" && strings.HasPrefix(next.Snapshot.Reference.Block.ChainKey, "evm:") &&
 		!next.Extends(previous.Snapshot.Reference.Block) {
 		return errors.New("EVIDENCE_PARSER_JOURNAL_BLOCK_DISCONTINUITY")
 	}

@@ -266,6 +266,15 @@ func (k *Kafka) ReadRecoveryTail(ctx context.Context, sequence uint64) (Recovery
 }
 
 func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) error, windowStart *int64, anchor *TailAnchor) (*Unit, Cursor, error) {
+	if observe == nil {
+		return k.tailPayloads(ctx, nil, windowStart, anchor, false)
+	}
+	return k.tailPayloads(ctx, func(unit *Unit, position UnitPosition, _ []byte, _ string) error {
+		return observe(unit, position)
+	}, windowStart, anchor, false)
+}
+
+func (k *Kafka) tailPayloads(ctx context.Context, observe func(*Unit, UnitPosition, []byte, string) error, windowStart *int64, anchor *TailAnchor, transactional bool) (*Unit, Cursor, error) {
 	leader, e := k.leader(ctx)
 	if e != nil {
 		return nil, Cursor{}, e
@@ -290,6 +299,8 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 	}
 	at := start
 	var beginOffset int64
+	var producer UnitProducer
+	lastRecordOffset := start - 1
 	assembler := NewAssembler(k.maxBytes)
 	var latest *Unit
 	sawCommittedRecord := false
@@ -314,16 +325,28 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 		if e != nil {
 			return nil, Cursor{}, e
 		}
-		if partition.LogStartOffset > at {
+		if partition.LogStartOffset > at || (transactional && partition.LastStableOffset < end) {
 			return nil, Cursor{}, errors.New("KAFKA_REANCHOR_REQUIRED")
 		}
-		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted()}, partition, kgo.DefaultDecompressor(), nil)
+		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted(), KeepControlRecords: transactional}, partition, kgo.DefaultDecompressor(), nil)
 		if fp.Err != nil {
 			return nil, Cursor{}, errors.New("KAFKA_TAIL_PARTITION")
 		}
 		for _, record := range fp.Records {
 			if record.Offset >= end {
 				break
+			}
+			if transactional {
+				if record.Offset < at || record.Offset <= lastRecordOffset {
+					return nil, Cursor{}, errors.New("KAFKA_JOURNAL_INTERVAL_OFFSET")
+				}
+				lastRecordOffset = record.Offset
+				if record.Attrs.IsControl() {
+					if err := checkUnitTransactionMarker(assembler, producer, record); err != nil {
+						return nil, Cursor{}, err
+					}
+					continue
+				}
 			}
 			if anchor != nil && ctx.Err() != nil {
 				return nil, Cursor{}, ctx.Err()
@@ -339,9 +362,16 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 			if anchor == nil && assembler.begin == nil && frame.Kind != "BEGIN" && latest == nil && start != 0 {
 				continue
 			}
+			if transactional {
+				if err := checkUnitTransactionFrame(&producer, record, frame.Kind); err != nil {
+					return nil, Cursor{}, err
+				}
+			}
 			if frame.Kind == "BEGIN" {
 				beginOffset = record.Offset
 			}
+			// Push clears the assembled buffer on a successful COMMIT.
+			payload := assembler.data
 			unit, e := assembler.Push(frame)
 			if e != nil {
 				return nil, Cursor{}, e
@@ -354,7 +384,7 @@ func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) erro
 				}
 				latest = unit
 				if observe != nil {
-					if err := observe(unit, position); err != nil {
+					if err := observe(unit, position, payload, frame.PayloadSHA256); err != nil {
 						return nil, Cursor{}, err
 					}
 				}

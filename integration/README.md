@@ -524,7 +524,7 @@ source-evidence --observe-parser-journal --config /path/to/observer.json \
 
 归档从旧侧 BEGIN 起读到新侧 COMMIT 为止，保留原检查点摘要、每个完整 Unit 的物理 offset、规范摘要、完整快照引用，以及 Kafka 事务记录上的 producer ID 和 epoch。验收方从可信渠道固定归档摘要，再为 `parser_field_release.py takeover` 同时传 `--writer-checkpoints APPROVAL SHA256` 和 `--writer-journal-interval APPROVAL SHA256`。区间批准目录下的 JSON 固定 `version` 为 `1`、`capture_sha256`、`manifest_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms`、`max_archive_delay_ms` 和含 `path`、`sha256` 的 `interval`。检查点和区间观察器均须满足批准的时钟误差。归档必须晚于旧主恢复后的拒绝响应，并在现场采样结束后规定的时限内完成。
 
-严格封版使用区间批准 `version: 2`，另填 `units_directory` 为相对批准文件的目录。`--units-out` 保留逐序号的已提交规范 protobuf，每份字节校验 Kafka COMMIT 中的 payload 摘要。接管复验从候选清单定位 `go-source-evidence`，也可用 `--source-evidence-bin` 提供同一摘要的可执行文件。该工具离线重算 Unit、完整引用、类型和块连续性，并将结果与批准的区间、物理游标和 Topic UUID 核对。旧区间批准仍可单独复验摘要，严格封版在 `missing_raw_journal_unit_cases` 列出缺少原始 Unit 的演练。
+严格封版使用区间批准 `version: 2`，另填 `units_directory` 为相对批准文件的目录。`--units-out` 产生 v3 区间，保留逐序号的已提交规范 protobuf 和每条 Kafka COMMIT 帧提供的 `commit_payload_sha256`。采集核对同一 Unit 的 Kafka 事务边界。接管复验从候选清单定位 `go-source-evidence`，也可用 `--source-evidence-bin` 提供同一摘要的可执行文件。该工具离线重算原件摘要、完整引用、类型和块连续性，并将结果与批准的区间、物理游标和 Topic UUID 核对。没有原始 COMMIT 摘要的 v1、v2 区间可继续用批准 v1 复验，严格封版会在 `missing_raw_journal_unit_cases` 列出相应演练。
 
 区间验收核对连续逻辑序号、物理顺序、同范围的规范状态和一次写者切换。各写者的事务 producer 身份在区间内保持一致，沿用同一 producer ID 时 Kafka producer epoch 必须增加。证据覆盖两份已绑定检查点之间的提交。新检查点之后的持续写入、实际故障执行和独立物理故障域按对应现场证据验收。
 
@@ -534,7 +534,7 @@ source-evidence --observe-parser-journal --config /path/to/observer.json \
 
 保留原 `old` 和 `new` 两侧检查点。拿到恢复后的采样标记后，读取新主 `/status` 的精确 `snapshot_ref`，以 `source-evidence --observe-parser-checkpoint --require-tail-tip` 取得 `recovered`。观察器在 PostgreSQL holder 复核之间核对该 Unit 确为本次 Kafka `read_committed` 扫描的尾端，产出 v2 回执。继续采样直至新主发布更高的块或 Bank，再用同一选项取得 `continued`。这两份 v2 回执须分别对应旧主恢复后的不同合格样本和同一新主 holder。`recovered` 可以是首次接管时的同一 Unit，回执须重新点验。采集窗口要容纳两个独立点验和新链状态推进。
 
-检查点批准改用 `version: 2`，`instances` 包含 `old`、`new`、`recovered` 和 `continued`。区间采集命令仍使用 `--old-checkpoint` 和 `--new-checkpoint`，分别传旧主和 `continued` 的回执，得到 v2 区间归档。录入原区间批准格式并复验时，四个检查点均须精确对应归档内的 Unit。恢复后每个 Unit 均须推进规范块或 Bank，同一写者持续使用同一个事务 producer 身份。Go 普通 EVM 提交核对父块，Avalanche 的多块结算用原生 Unit 的首块连接前一提交。Solana 的直系 finalized Bank 可通过 `ONLINE_BASELINE_COMMIT` 推进，要求父 Bank 和代际相符。`writer_journal_verified` 证明本次接管窗口内截至 `continued` 的顺序与持续写入；独立故障域仍由现场证据核对。
+检查点批准改用 `version: 2`，`instances` 包含 `old`、`new`、`recovered` 和 `continued`。区间采集命令使用 `--old-checkpoint` 和 `--new-checkpoint`，分别传旧主和 `continued` 的回执，附上 `--units-out` 取得 v3 区间归档。四个检查点均须精确对应归档内的 Unit。恢复后每个 Unit 均须推进规范块或 Bank，同一写者持续使用同一个事务 producer 身份。Go 普通 EVM 提交核对父块，Avalanche 的多块结算用原生 Unit 的首块连接前一提交。Solana 的直系 finalized Bank 可通过 `ONLINE_BASELINE_COMMIT` 推进，要求父 Bank 和代际相符。`writer_journal_verified` 证明本次接管窗口内截至 `continued` 的顺序与持续写入。独立故障域由现场证据核对。
 
 ### 解析接管状态复验
 

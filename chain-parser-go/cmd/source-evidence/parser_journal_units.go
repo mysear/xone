@@ -104,7 +104,7 @@ func readParserJournalInterval(path, pin string) (parserJournalObservation, erro
 	if err != nil || !sourceEvidenceDigestMatches(raw, pin) {
 		return report, errors.New("EVIDENCE_PARSER_JOURNAL_INTERVAL_PIN")
 	}
-	if !decodeEvidenceJSON(raw, &report) || (report.Version != 1 && report.Version != 2) ||
+	if !decodeEvidenceJSON(raw, &report) || report.Version != parserJournalPayloadVersion ||
 		report.Scope != "PARSER_COMMITTED_JOURNAL_INTERVAL" || report.Partition != 0 ||
 		!checkpointHex(report.TopicID, 16) || report.TopicID == strings.Repeat("0", 32) ||
 		!checkpointHex(report.TopicSHA256, 32) || !checkpointHex(report.OldCheckpointSHA256, 32) ||
@@ -162,12 +162,15 @@ func verifyParserJournalUnits(interval, pin, unitsDir string) (parserJournalUnit
 			sequence <= previous.Snapshot.Reference.JournalSeq || !checkpointHex(row.UnitSHA256, 32) {
 			return proof, errors.New("EVIDENCE_PARSER_JOURNAL_UNIT_POSITION")
 		}
+		if row.CommitPayloadSHA256 != row.UnitSHA256 {
+			return proof, errors.New("EVIDENCE_PARSER_JOURNAL_COMMIT_PAYLOAD_PIN")
+		}
 		raw, err := readParliaOwnerInput(filepath.Join(unitsDir, parserJournalUnitName(sequence)), min(remaining, maxParserJournalUnitBytes))
 		if err != nil {
 			return proof, errors.New("EVIDENCE_PARSER_JOURNAL_UNIT_INPUT_OR_LIMIT")
 		}
 		remaining -= len(raw)
-		if !sourceEvidenceDigestMatches(raw, row.UnitSHA256) {
+		if !sourceEvidenceDigestMatches(raw, row.CommitPayloadSHA256) {
 			return proof, errors.New("EVIDENCE_PARSER_JOURNAL_UNIT_PIN")
 		}
 		unit, err := journal.DecodeUnit(raw)
@@ -188,7 +191,7 @@ func verifyParserJournalUnits(interval, pin, unitsDir string) (parserJournalUnit
 		previous, previousNext = unit, row.NextOffset
 	}
 	return parserJournalUnitVerification{
-		Version: 1, Scope: "PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED", Verdict: "PASS", IntervalSHA256: pin,
+		Version: 2, Scope: "PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED", Verdict: "PASS", IntervalSHA256: pin,
 		UnitCount: len(report.Units), TopicID: report.TopicID, BeginOffset: firstOffset, NextOffset: previousNext,
 	}, nil
 }

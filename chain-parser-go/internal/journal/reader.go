@@ -64,6 +64,21 @@ func (r *Reader) ObserveTail(ctx context.Context, observe func(*Unit, UnitPositi
 	return unit, latest, start, err
 }
 
+// ObserveTailPayloads supplies the original Unit bytes and verified COMMIT
+// digest from one bounded read_committed scan of transactional Units.
+func (r *Reader) ObserveTailPayloads(ctx context.Context, observe func(*Unit, UnitPosition, []byte, string) error) (*Unit, UnitPosition, int64, error) {
+	if err := r.RequireTopicID(); err != nil {
+		return nil, UnitPosition{}, 0, err
+	}
+	var latest UnitPosition
+	var start int64
+	unit, _, err := r.k.tailPayloads(ctx, func(unit *Unit, position UnitPosition, payload []byte, sha string) error {
+		latest = position
+		return observe(unit, position, payload, sha)
+	}, &start, nil, true)
+	return unit, latest, start, err
+}
+
 func (r *Reader) Consume(ctx context.Context, cursor Cursor, apply func(Unit, Cursor) error) error {
 	return r.ConsumePositioned(ctx, cursor, func(unit Unit, position UnitPosition) error {
 		return apply(unit, position.Cursor)
@@ -162,13 +177,19 @@ func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requested
 		if strict && (partition.LogStartOffset < 0 || partition.LogStartOffset > cursor.Offset || partition.LastStableOffset < end) {
 			return errors.New("KAFKA_JOURNAL_INTERVAL_WATERMARK_CHANGED")
 		}
-		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted()}, partition, kgo.DefaultDecompressor(), nil)
+		fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Topic: k.Topic, Partition: 0, Offset: at, IsolationLevel: kgo.ReadCommitted(), KeepControlRecords: strict}, partition, kgo.DefaultDecompressor(), nil)
 		if fp.Err != nil {
 			return errors.New("ANALYTICS_FETCH_PARTITION")
 		}
 		for _, record := range fp.Records {
 			if record.Offset >= end {
 				break
+			}
+			if strict && record.Attrs.IsControl() {
+				if err := checkUnitTransactionMarker(a, producer, record); err != nil {
+					return err
+				}
+				continue
 			}
 			f, e := DecodeFrame(record.Value)
 			if e != nil {
@@ -180,14 +201,8 @@ func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requested
 					return errors.New("KAFKA_JOURNAL_INTERVAL_OFFSET")
 				}
 				lastRecordOffset = record.Offset
-				if !record.Attrs.IsTransactional() || record.ProducerID < 0 || record.ProducerEpoch < 0 {
-					return errors.New("KAFKA_JOURNAL_INTERVAL_NOT_TRANSACTIONAL")
-				}
-				actual := UnitProducer{ID: record.ProducerID, Epoch: record.ProducerEpoch}
-				if f.Kind == "BEGIN" {
-					producer = actual
-				} else if actual != producer {
-					return errors.New("KAFKA_JOURNAL_INTERVAL_PRODUCER_CONFLICT")
+				if err := checkUnitTransactionFrame(&producer, record, f.Kind); err != nil {
+					return err
 				}
 			}
 			if f.Kind == "BEGIN" {
@@ -220,6 +235,28 @@ func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requested
 			return errors.New("KAFKA_JOURNAL_INTERVAL_OFFSET")
 		}
 		return k.checkCommittedIntervalWatermarks(ctx, cursor.Offset, end)
+	}
+	return nil
+}
+
+func checkUnitTransactionMarker(assembler *Assembler, producer UnitProducer, record *kgo.Record) error {
+	// Kafka control markers delimit transactions even when the producer ID and
+	// epoch are unchanged. A marker cannot cut through one application Unit.
+	if assembler.begin != nil && record.ProducerID == producer.ID {
+		return errors.New("KAFKA_JOURNAL_UNIT_CROSSES_TRANSACTION")
+	}
+	return nil
+}
+
+func checkUnitTransactionFrame(producer *UnitProducer, record *kgo.Record, kind string) error {
+	if !record.Attrs.IsTransactional() || record.ProducerID < 0 || record.ProducerEpoch < 0 {
+		return errors.New("KAFKA_JOURNAL_INTERVAL_NOT_TRANSACTIONAL")
+	}
+	actual := UnitProducer{ID: record.ProducerID, Epoch: record.ProducerEpoch}
+	if kind == "BEGIN" {
+		*producer = actual
+	} else if actual != *producer {
+		return errors.New("KAFKA_JOURNAL_INTERVAL_PRODUCER_CONFLICT")
 	}
 	return nil
 }

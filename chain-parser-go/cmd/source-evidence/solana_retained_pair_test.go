@@ -1,11 +1,15 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/journal"
@@ -92,20 +96,72 @@ func TestSolanaRetainedPairRefusesProducerReuseAndEquivocalUnit(t *testing.T) {
 	}
 	old, _ := solanaRetainedPairRefs()
 	unit := retainedSolanaTestUnit("ONLINE_BASELINE_COMMIT", old)
-	digest, err := unit.CanonicalHash()
+	raw, err := journal.EncodeUnit(unit)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
 	pos := journal.UnitPosition{BeginOffset: 5, Cursor: journal.Cursor{Topic: "solana-test", Offset: 8}}
 	producer := journal.UnitProducer{ID: 12, Epoch: 2}
 	anchor := solanaPairAnchor{position: pos, kind: unit.Kind, digest: digest}
-	row, _, err := matchSolanaPairAnchor(unit, pos, producer, old, anchor, 16<<10)
+	row, err := matchSolanaPairAnchor(unit, pos, producer, old, anchor, raw, digest, 16<<10)
 	if err != nil || row.UnitSHA256 != digest || row.ProducerID != producer.ID || row.ProducerEpoch != producer.Epoch {
 		t.Fatalf("matched row %+v, %v", row, err)
 	}
 	unit.Snapshot.Source = "equivocal payload at same full reference"
-	if _, _, err = matchSolanaPairAnchor(unit, pos, producer, old, anchor, 16<<10); err == nil || err.Error() != "EVIDENCE_SOLANA_RETAINED_PAIR_DIGEST" {
+	other, err := journal.EncodeUnit(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSum := sha256.Sum256(other)
+	if _, err = matchSolanaPairAnchor(unit, pos, producer, old, anchor, other, hex.EncodeToString(otherSum[:]), 16<<10); err == nil || err.Error() != "EVIDENCE_SOLANA_RETAINED_PAIR_DIGEST" {
 		t.Fatalf("different Unit at same physical location: %v", err)
+	}
+}
+
+func TestSolanaJournalPayloadUsesActualCommitPinAndEncoding(t *testing.T) {
+	fixture, err := os.ReadFile("../../test/contracts/orca-state.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pool domain.Pool
+	if err := json.Unmarshal(fixture, &pool); err != nil || pool.OrcaWhirlpool == nil {
+		t.Fatalf("expected an Orca Whirlpool fixture: %v", err)
+	}
+	pools := []domain.Pool{pool}
+	ref, _ := solanaRetainedPairRefs()
+	ref.Block.Number = pool.OrcaWhirlpool.BankSlot
+	ref.ScopeHash, err = domain.ScopeHash(pools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := retainedSolanaTestUnit("ONLINE_BASELINE_COMMIT", ref)
+	unit.Snapshot.Pools = pools
+	raw, err := journal.EncodeUnit(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	pin := hex.EncodeToString(sum[:])
+	if err := verifySolanaJournalPayload(unit, raw, pin, 16<<10); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySolanaJournalPayload(unit, raw, pin, len(raw)-1); err == nil || err.Error() != "EVIDENCE_PARSER_CHECKPOINT_UNIT_LIMIT" {
+		t.Fatalf("oversized payload: %v", err)
+	}
+	noncanonical := protowire.AppendTag(append([]byte(nil), raw...), 99, protowire.VarintType)
+	noncanonical = protowire.AppendVarint(noncanonical, 1)
+	decoded, err := journal.DecodeUnit(noncanonical)
+	if err != nil {
+		t.Fatalf("fixture must still decode the same unit: %v", err)
+	}
+	if err := verifySolanaJournalPayload(decoded, noncanonical, pin, 16<<10); err == nil || err.Error() != "EVIDENCE_SOLANA_JOURNAL_PAYLOAD_CHECKSUM" {
+		t.Fatalf("mismatching physical digest: %v", err)
+	}
+	sum = sha256.Sum256(noncanonical)
+	if err := verifySolanaJournalPayload(decoded, noncanonical, hex.EncodeToString(sum[:]), 16<<10); err == nil || err.Error() != "EVIDENCE_SOLANA_JOURNAL_PAYLOAD_NOT_CANONICAL" {
+		t.Fatalf("noncanonical payload with a valid COMMIT digest: %v", err)
 	}
 }
 

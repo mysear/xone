@@ -46,7 +46,7 @@ func journalEvidenceFixture(t *testing.T) (parserJournalObservation, [2][]byte) 
 		SchemaVersion: 1, DecoderVersion: domain.AvalancheSettlementDecoder,
 		Blocks: []domain.FactBlock{{Block: first}, {Block: tip}},
 	}}
-	report := parserJournalObservation{Version: 2, Scope: "PARSER_COMMITTED_JOURNAL_INTERVAL",
+	report := parserJournalObservation{Version: parserJournalPayloadVersion, Scope: "PARSER_COMMITTED_JOURNAL_INTERVAL",
 		TopicID: strings.Repeat("1", 32), TopicSHA256: strings.Repeat("2", 64),
 		OldCheckpointSHA256: strings.Repeat("3", 64), NewCheckpointSHA256: strings.Repeat("4", 64),
 		ObservationUnixMS: [2]int64{10, 11},
@@ -58,9 +58,10 @@ func journalEvidenceFixture(t *testing.T) (parserJournalObservation, [2][]byte) 
 			t.Fatal(err)
 		}
 		begin := int64(4 + index*5) // Offsets can contain Kafka control records between Units.
+		pin := journalEvidenceDigest(payloads[index])
 		report.Units = append(report.Units, parserJournalUnit{
 			BeginOffset: begin, NextOffset: begin + 3, Reference: unit.Snapshot.Reference, UnitKind: unit.Kind,
-			UnitSHA256: journalEvidenceDigest(payloads[index]), ProducerID: 4, ProducerEpoch: 1,
+			UnitSHA256: pin, CommitPayloadSHA256: pin, ProducerID: 4, ProducerEpoch: 1,
 		})
 	}
 	return report, payloads
@@ -100,7 +101,7 @@ func TestVerifyParserJournalUnitExactCoverageAndPins(t *testing.T) {
 	report, payloads := journalEvidenceFixture(t)
 	interval, pin, unitsDir := writeJournalEvidenceFixture(t, report, payloads)
 	proof, err := verifyParserJournalUnits(interval, pin, unitsDir)
-	if err != nil || proof.Verdict != "PASS" || proof.UnitCount != 2 || proof.IntervalSHA256 != pin ||
+	if err != nil || proof.Version != 2 || proof.Verdict != "PASS" || proof.UnitCount != 2 || proof.IntervalSHA256 != pin ||
 		proof.BeginOffset != 4 || proof.NextOffset != 12 || proof.TopicID != report.TopicID {
 		t.Fatalf("proof %+v, error %v", proof, err)
 	}
@@ -131,6 +132,7 @@ func TestVerifyParserJournalUnitRejectsNoncanonicalProtobufDespitePins(t *testin
 	payloads[1] = protowire.AppendTag(payloads[1], 99, protowire.VarintType)
 	payloads[1] = protowire.AppendVarint(payloads[1], 1)
 	report.Units[1].UnitSHA256 = journalEvidenceDigest(payloads[1])
+	report.Units[1].CommitPayloadSHA256 = report.Units[1].UnitSHA256
 	interval, pin, unitsDir := writeJournalEvidenceFixture(t, report, payloads)
 	if _, err := verifyParserJournalUnits(interval, pin, unitsDir); err == nil || err.Error() != "EVIDENCE_PARSER_JOURNAL_PAYLOAD_NOT_CANONICAL" {
 		t.Fatalf("noncanonical unit: %v", err)
@@ -149,14 +151,27 @@ func TestVerifyParserJournalUnitChecksAvalancheBatchFirstParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	report.Units[1].UnitSHA256 = journalEvidenceDigest(payloads[1])
+	report.Units[1].CommitPayloadSHA256 = report.Units[1].UnitSHA256
 	interval, pin, unitsDir := writeJournalEvidenceFixture(t, report, payloads)
 	if _, err := verifyParserJournalUnits(interval, pin, unitsDir); err == nil || err.Error() != "EVIDENCE_PARSER_JOURNAL_BLOCK_DISCONTINUITY" {
 		t.Fatalf("unrelated first normalized block: %v", err)
 	}
-	report.Version = 1
+}
+
+func TestVerifyParserJournalUnitsRequiresOriginalCommitPayloadPins(t *testing.T) {
+	report, payloads := journalEvidenceFixture(t)
+	report.Units[1].CommitPayloadSHA256 = strings.Repeat("b", 64)
+	interval, pin, unitsDir := writeJournalEvidenceFixture(t, report, payloads)
+	if _, err := verifyParserJournalUnits(interval, pin, unitsDir); err == nil || err.Error() != "EVIDENCE_PARSER_JOURNAL_COMMIT_PAYLOAD_PIN" {
+		t.Fatalf("different COMMIT pin: %v", err)
+	}
+	report.Version = 2
+	for index := range report.Units {
+		report.Units[index].CommitPayloadSHA256 = ""
+	}
 	interval, pin, unitsDir = writeJournalEvidenceFixture(t, report, payloads)
-	if _, err := verifyParserJournalUnits(interval, pin, unitsDir); err != nil {
-		t.Fatalf("legacy v1 replay: %v", err)
+	if _, err := verifyParserJournalUnits(interval, pin, unitsDir); err == nil || err.Error() != "EVIDENCE_PARSER_JOURNAL_INTERVAL_SHAPE" {
+		t.Fatalf("summary-only interval with matching reconstructed files: %v", err)
 	}
 }
 

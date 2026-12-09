@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -8,6 +10,21 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/journal"
 )
+
+func TestParserCheckpointUnitExportRequiresOriginalCanonicalPayload(t *testing.T) {
+	canonical := []byte{0x0a, 0x01, 'x'}
+	hash := sha256.Sum256(canonical)
+	unitHash := hex.EncodeToString(hash[:])
+	// Field 100 is valid protobuf wire data but absent from the expected schema.
+	nonCanonical := append(append([]byte(nil), canonical...), 0xa0, 0x06, 0x01)
+	otherHash := sha256.Sum256(nonCanonical)
+	if err := checkParserCheckpointUnitExport(canonical, unitHash, canonical, unitHash, 1024); err != nil {
+		t.Fatalf("original canonical payload was rejected: %v", err)
+	}
+	if err := checkParserCheckpointUnitExport(canonical, unitHash, nonCanonical, hex.EncodeToString(otherHash[:]), 1024); err == nil || err.Error() != "EVIDENCE_PARSER_CHECKPOINT_UNIT_NOT_CANONICAL" {
+		t.Fatalf("a different original payload was accepted: %v", err)
+	}
+}
 
 func TestParserCheckpointRequiresObservedJournalBinding(t *testing.T) {
 	const topic = "canonical.evm.1"

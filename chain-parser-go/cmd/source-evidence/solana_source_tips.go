@@ -152,12 +152,18 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 	}
 	var previous, newest solanaTipPosition
 	var previousNativeSource, newestNativeSource string
-	tip, position, _, err := reader.ObserveTail(ctx, func(unit *journal.Unit, at journal.UnitPosition) error {
+	var matchingPosition journal.UnitPosition
+	var raw []byte
+	var commitSHA string
+	tip, position, _, err := reader.ObserveTailPayloads(ctx, func(unit *journal.Unit, at journal.UnitPosition, payload []byte, checksum string) error {
 		if isParserCheckpointUnitKind(unit.Kind) {
 			previous, newest = newest, solanaTipPosition{unit.Snapshot.Reference, at.BeginOffset, at.Cursor.Offset}
 			previousNativeSource, newestNativeSource = newestNativeSource, ""
 			if unit.Kind == "ONLINE_BASELINE_COMMIT" {
 				newestNativeSource = unit.Snapshot.Source
+				if projection.Matches(unit.Snapshot.Reference) {
+					matchingPosition, raw, commitSHA = at, payload, checksum
+				}
 			}
 		}
 		return nil
@@ -208,15 +214,14 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 		// metadata in the current commit still needs to decode above.
 		previousSource, _ = readSolanaTipSource(previousNativeSource, previous.reference.Block)
 	}
-	raw, err := journal.EncodeUnit(*tip)
-	if err != nil {
+	if matchingPosition != position {
+		return nil, errors.New("EVIDENCE_SOLANA_SOURCE_TIP_PAYLOAD_POSITION")
+	}
+	if err := verifySolanaJournalPayload(*tip, raw, commitSHA, config.Kafka.MaxPayloadBytes); err != nil {
 		return nil, err
 	}
-	if len(raw) == 0 || len(raw) > config.Kafka.MaxPayloadBytes {
-		return nil, errors.New("EVIDENCE_PARSER_CHECKPOINT_UNIT_LIMIT")
-	}
 	holderHash := sha256.Sum256([]byte(projection.Holder))
-	topicHash, unitHash := sha256.Sum256([]byte(config.Kafka.Topic)), sha256.Sum256(raw)
+	topicHash := sha256.Sum256([]byte(config.Kafka.Topic))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -226,7 +231,7 @@ func sampleSolanaSourceTip(ctx context.Context, pg control.Observer, reader *jou
 			Version: 2, Scope: "PARSER_COMMITTED_CHECKPOINT", Reference: ref,
 			HolderSHA256: hex.EncodeToString(holderHash[:]), TopicSHA256: hex.EncodeToString(topicHash[:]),
 			TopicID: config.Kafka.ExpectedTopicID, Partition: position.Cursor.Partition, BeginOffset: position.BeginOffset,
-			NextOffset: position.Cursor.Offset, UnitKind: tip.Kind, UnitSHA256: hex.EncodeToString(unitHash[:]),
+			NextOffset: position.Cursor.Offset, UnitKind: tip.Kind, UnitSHA256: commitSHA,
 			ObservationUnixMS: [2]int64{started, finished},
 		},
 		unit: raw, source: source, previous: previous, previousSource: previousSource,

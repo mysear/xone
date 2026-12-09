@@ -20,6 +20,7 @@ INTERVAL_FIELDS = {'version', 'scope', 'topic_id', 'topic_sha256', 'partition', 
                    'new_checkpoint_sha256', 'observation_unix_ms', 'units'}
 ANCHOR_FIELDS = ('begin_offset', 'next_offset', 'reference', 'unit_kind', 'unit_sha256')
 UNIT_FIELDS = set(ANCHOR_FIELDS) | {'producer_id', 'producer_epoch'}
+PAYLOAD_INTERVAL_VERSION = 3
 NATIVE_UNIT_SCOPE = 'PARSER_COMMITTED_JOURNAL_UNITS_VERIFIED'
 
 
@@ -27,7 +28,7 @@ def interval_units(interval, checkpoints, side):
     old = checkpoints['old']
     new = checkpoints.get('continued', checkpoints['new'])
     minimum_version = 2 if 'continued' in checkpoints else 1
-    require(fields(interval, INTERVAL_FIELDS) and uint(interval['version'], minimum_version, 2)
+    require(fields(interval, INTERVAL_FIELDS) and uint(interval['version'], minimum_version, PAYLOAD_INTERVAL_VERSION)
             and interval['scope'] == 'PARSER_COMMITTED_JOURNAL_INTERVAL' and uint(interval['partition'], 0, 0)
             and all(interval[key] == old[key] == new[key] for key in ('topic_id', 'topic_sha256'))
             and interval['old_checkpoint_sha256'] == old['evidence_sha256']
@@ -42,11 +43,15 @@ def interval_units(interval, checkpoints, side):
     ready = {'readiness_scope': 'PARSER_STATE_SCOPE'}
     producers = {}
     previous = None
+    has_payload_pins = interval['version'] == PAYLOAD_INTERVAL_VERSION
+    unit_fields = UNIT_FIELDS | {'commit_payload_sha256'} if has_payload_pins else UNIT_FIELDS
     for row in rows:
-        require(fields(row, UNIT_FIELDS) and uint(row['begin_offset'], 0, MAX_OFFSET)
+        require(fields(row, unit_fields) and uint(row['begin_offset'], 0, MAX_OFFSET)
                 and uint(row['next_offset'], row['begin_offset'] + 3, MAX_OFFSET)
                 and digest(row['unit_sha256']) and uint(row['producer_id'], 0, MAX_OFFSET)
                 and uint(row['producer_epoch'], 0, 32767), 'FIELD_JOURNAL_UNIT_FIELDS')
+        if has_payload_pins:
+            require(row['commit_payload_sha256'] == row['unit_sha256'], 'FIELD_JOURNAL_COMMIT_PAYLOAD_PIN')
         ref, kind = row['reference'], row['unit_kind']
         block = owner_block(ref, solana)
         require(fields(ref, old_ref.keys()) and fields(block, old_ref['block'].keys())
@@ -137,7 +142,7 @@ def verify_native_units(candidate, auditor, interval_path, interval_pin, units_d
         raw = output.read(MAX_POLICY_BYTES + 1)
     require(0 < len(raw) <= MAX_POLICY_BYTES, 'FIELD_JOURNAL_NATIVE_VERIFICATION')
     report = json.loads(raw, object_pairs_hook=json_object)
-    require(report == expected and uint(report['version'], 1, 1)
+    require(report == expected and uint(report['version'], 2, 2)
             and uint(report['unit_count'], 2, MAX_UNITS) and uint(report['begin_offset'])
             and uint(report['next_offset'], report['begin_offset'] + 1), 'FIELD_JOURNAL_NATIVE_REPORT')
     require(verify_build_artifact(candidate, 'go-source-evidence', auditor) == verifier_pin, 'FIELD_JOURNAL_NATIVE_VERIFIER')
@@ -188,9 +193,10 @@ def replay_committed_interval(approval_path, approval_sha256, checkpoints, captu
                   begin_offset=rows[0]['begin_offset'], next_offset=rows[-1]['next_offset'], observation_unix_ms=times,
                   raw_units_verified=False)
     if approval['version'] == 2:
+        require(interval['version'] == PAYLOAD_INTERVAL_VERSION, 'FIELD_JOURNAL_COMMIT_PAYLOAD_REQUIRED')
         directory = approval['units_directory']
         require(isinstance(directory, str) and directory and '\0' not in directory, 'FIELD_JOURNAL_NATIVE_INPUT')
-        expected = dict(version=1, scope=NATIVE_UNIT_SCOPE, verdict='PASS', interval_sha256=entry['sha256'],
+        expected = dict(version=2, scope=NATIVE_UNIT_SCOPE, verdict='PASS', interval_sha256=entry['sha256'],
                         unit_count=len(rows), topic_id=interval['topic_id'], begin_offset=result['begin_offset'],
                         next_offset=result['next_offset'])
         verifier = verify_native_units(candidate, auditor, interval_path, entry['sha256'], approval_path.parent / directory,

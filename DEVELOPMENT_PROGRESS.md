@@ -963,6 +963,16 @@ Kafka 区间采集可留存经过 COMMIT 摘要核对的所有规范 Unit。候�
 
 Python 集中回归 414 项通过，15 项按条件跳过。Go 的取证、控制和日志包回归通过。既有 PostgreSQL TLS 测试夹具偶尔误接异步取消连接，限定两条预期测试地址后，控制包重复 100 次通过。主网覆盖保持 13/16。 [Parser 回归](integration/artifacts/local/parser-round98/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round98/stage1-launch-regressions.log) · [Go 回归](integration/artifacts/local/parser-round98/go-regressions.log)
 
+### 解析阶段集中验收第九十九轮（2026-12-09）
+
+严格接管复验要求 v3 Kafka 区间。每个原始 Unit 对应 Kafka COMMIT 帧的 payload 摘要，旧区间和重新编码文件无法形成原件验收。Go 检查点、Solana 实时尾端和留存双 Bank 的二进制附件直接取自同一次 Kafka 扫描，发布前比对规范编码。真实 Kafka 3.9.1 对照确认，严格尾读和区间复验接受正常单事务，拒绝跨同一 producer ID 和 epoch 的两笔已提交事务拼接的 Unit。 [真实 Kafka 回归](integration/artifacts/local/parser-round99/review-kafka-atomicity-v9av3opl/go-kafka-atomicity.log)
+
+隔离 Linux 通过本轮 Go Parser、观察器和 R82 留存的正常 Router，在真实 TLS PostgreSQL、Kafka 与受控链 RPC 上演练接管。旧主因 WAL `EFBIG` 退出，原 KV 重启后仍拒绝读取。三个原始 Unit 的 COMMIT 摘要复验通过，Router 继续消费至块 `103`、游标 `11`。断网对照拒绝旧版摘要配文件和已改动的原件。 [接管报告](integration/artifacts/local/parser-round99/native-v3-live/summary.json) · [断网复验](integration/artifacts/local/parser-round99/native-v3-offline/verify.log)
+
+新版 Go 观察器与 R91 留存的 Rust 进程及审计器在本地真实 PostgreSQL、Kafka 上完成 Solana v5 切源联验。主源末槽 `101`、备用源首槽 `102` 和后续槽 `103` 的实时原件与单独采集的留存 Bank 对逐字节一致。Rust 审计器复验两对 WAL、受控 finalized 响应和跨源账户连续性，错误 Topic UUID 被拒绝。 [Solana 切源报告](integration/artifacts/local/parser-round99/live-solana-physical-unit-f10/report.json)
+
+Go 取证、控制和日志包回归通过，Python 集中回归 415 项通过、15 项按条件跳过。Base 固定窗口未取得新增原始证明，Solana 仍缺主网同节点 Bank 和对应原件，完整部署、跨区故障和八链同窗 SLO 仍待同候选验收。主网覆盖保持 13/16。 [Go 回归](integration/artifacts/local/parser-round99/go-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round99/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round99/stage1-launch-regressions.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
