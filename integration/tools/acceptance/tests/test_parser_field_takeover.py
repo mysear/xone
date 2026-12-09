@@ -4,9 +4,11 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from parser_field_takeover import ordered_rounds, takeover_samplers, transition, valid_receipt
+from parser_field_takeover import collect_old_sample, ordered_rounds, takeover_samplers, transition, valid_receipt
+from parser_field_takeover_client import ObserverUnavailable
 
 
 def observed(start, result, *, writer=0, seq=0, height=0, canonical=1):
@@ -57,6 +59,36 @@ class ParserFieldTakeoverTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'TAKEOVER_COLLECT_MODE'):
                 with takeover_samplers(SimpleNamespace(**mode), {}, {}, 0):
                     self.fail('invalid collection mode connected to an observer')
+
+    def test_old_observer_loss_counts_only_after_independent_tcp_failure(self):
+        old = Mock(process=object(), chain_route='/internal/chains/evm:1')
+        old.sample.side_effect = ObserverUnavailable('TAKEOVER_OBSERVER_TRANSPORT')
+        peer = {'ip': '127.0.0.1', 'port': 8020}
+        probe = dict(peer, outcome='REFUSED', started_ms=20, finished_ms=21, started_unix_ms=1010, unix_ms=1011)
+        with patch('parser_field_takeover.measure_old_peer', return_value=probe) as measure:
+            sample, retained = collect_old_sample(old, peer)
+        measure.assert_called_once_with(old, peer)
+        old.close.assert_called_once()
+        old.reconnect.assert_not_called()
+        self.assertIs(retained, probe)
+        self.assertEqual(sample['status']['failure'], 'IO')
+        self.assertIsNone(sample['head'])
+
+    def test_reachable_old_peer_and_failed_observer_cannot_create_an_outage(self):
+        old = Mock(process=None)
+        old.reconnect.side_effect = ObserverUnavailable('TAKEOVER_OBSERVER_TRANSPORT')
+        with (patch('parser_field_takeover.measure_old_peer', return_value={'outcome': 'CONNECTED'}),
+              self.assertRaisesRegex(ValueError, 'TAKEOVER_OLD_REACHABILITY_CONNECTED_OBSERVER_UNAVAILABLE')):
+            collect_old_sample(old, {})
+        old.sample.assert_not_called()
+
+    def test_protocol_failure_does_not_fall_back_to_tcp_unavailability(self):
+        old = Mock(process=object())
+        old.sample.side_effect = ValueError('TAKEOVER_OBSERVER_FRAME')
+        with (patch('parser_field_takeover.measure_old_peer') as measure,
+              self.assertRaisesRegex(ValueError, 'TAKEOVER_OBSERVER_FRAME')):
+            collect_old_sample(old, {})
+        measure.assert_not_called()
 
     def test_timeout_cannot_substitute_for_explicit_rejection(self):
         self.returned['read_rejection'] = False

@@ -945,6 +945,14 @@ EVM 来源切换的三份正文原件，以及 Router 的消费和归档恢复�
 
 集中回归 395 项通过、15 项按条件跳过，另对毫秒取整的时钟对齐独立重复 20 次全部通过。 [Parser 回归](integration/artifacts/local/parser-round96/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round96/stage1-launch-regressions.log) · [时钟复验](integration/artifacts/local/parser-round96/clock-repetition.log)
 
+### 解析阶段集中验收第九十七轮（2026-12-09）
+
+主备接管新增 `--probe-old-owner`。协调器在故障前从旧主已核验的响应取得实际 IP 和端口，并成功直连一次。旧主观察器失联时，只有同一端点的独立 TCP 检查失败才生成带原始探测的不可达样本。回环与链路本地地址不适用。端点可连时重新启动观察器、核对原策略与端点并校时；旧主返场仍使用实际 HTTPS 和进程归属证据。v3 原件逐条绑定失败探测及原始采样。 [接管取证说明](integration/README.md#解析接管状态复验)
+
+实测还复现了跨进程毫秒取整边界。工作侧记录的一个请求区间长 9 ms，协调器记录长 8 ms。校准按取整范围求交，映射后的端点保持在协调器实际发送和收回之间，原始 UTC 保留。该实测向量已加入回归。集中回归 412 项通过，15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round97/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round97/stage1-launch-regressions.log)
+
+隔离 Linux 实际断开旧主和观察器后，确认五次直连 TCP 拒绝；旧主和观察器各自重启后恢复采样，旧主拒绝私有读取，新主从 `101` 推进到 `102`。封存原件离线复验一致，改写目标 IP 的反例被拒绝。仅断开观察器时，旧主保持可连及 mTLS 就绪，协调器中止并保留原因。联验使用本地受控服务与真实连接，现场物理故障域、同一候选八链 SLO 和剩余主网原件仍待验，主网覆盖为 13/16。 [联合故障原件](integration/artifacts/local/parser-round97/combined-quantized/result.json) · [仅观察器故障对照](integration/artifacts/local/parser-round97/management-only-quantized/result.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

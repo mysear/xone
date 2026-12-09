@@ -579,6 +579,10 @@ python3.11 -B integration/tools/acceptance/parser_field_takeover.py collect \
 
 协调器用已批准的时钟误差校准节点单调计时，并核对每组采样位于该请求的发出和收回之间。分布式采集保留原始响应、UTC、TLS 及 socket 归属，将相对计时转换到协调器时钟，并将批准的误差计入恢复上界。封版汇总在 `missing_parser_socket_binding_cases` 列出缺少主备连接归属的演练。
 
+整节点故障可能同时中断旧主和它的观察器。协调器能直连旧主私有地址时，可在上述命令增加 `--probe-old-owner`。故障前先通过旧主已验证响应的实际 IP 和端口记录一次成功 TCP 连接，再启动演练。观察器失联后只对同一地址做限时 TCP 检查，凭据留在节点观察器。`capture.json` 的 v3 `old_reachability` 保留故障前的 TCP 原件和每次确认不可达的采样位置。已批准的物理故障与日志证据继续独立取证。
+
+旧主地址可连时，协调器重新启动观察器，核对原端点和政策，再校时并继续采样。此时观察器仍不可用会中止该次采集并给出原因。旧主返场仍须取得实际存活和拒绝状态读取的 HTTPS 响应，并用返场后的进程回执复验。
+
 旧实例合格且备用实例未就绪后，采样器原子写入 `armed.json`。已批准的演练操作等待该文件后执行故障，并在该目录原子写入 `fault-ack.json`，保留 `version`、`event_id` 和本次 `nonce`，加入原始执行凭据的 `fault_evidence_sha256`。恢复旧实例后，采样核对其可达且拒绝状态、基线及 Bootstrap，再核对新实例合格。超时单列为不可达。首次合格和完整读接管分别报告从 `armed` 时刻起算的保守上界。
 
 现场验收须从可信渠道核对故障与恢复凭据、实例与发布来源、PostgreSQL holder、Kafka 已提交日志及独立物理故障域。`FIELD` 报告保留 `serving_observation_verdict`，外部执行凭据待核对时整体结论为 `INCONCLUSIVE`。

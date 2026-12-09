@@ -20,6 +20,7 @@ ROLES = ('old', 'new')
 RETURN_ROUTES = ('live', 'status', 'baseline', 'bootstrap')
 RECEIPT_FIELDS = {'version', 'event_id', 'nonce', 'fault_evidence_sha256'}
 MAX_RECEIPT_BYTES = 4096
+MAX_OLD_PEER_PROBE_MS = 1_000
 POLICY_FIELDS = {'version', 'scope', 'event_id', 'old_policy_sha256', 'new_policy_sha256', 'max_takeover_ms'}
 
 
@@ -182,9 +183,11 @@ def transition(report, old, new, event, old_return, budget, *, followup=False, t
 
 def report_takeover(policy, sides, capture, policy_sha256):
     capture_fields = {'version', 'policy_sha256', 'old', 'new', 'event', 'old_return'}
+    observer_fields = capture_fields | {'observer_timing_uncertainty_ms'}
     remote_clock = max(sides[role]['clock_uncertainty_ms'] for role in ROLES) + 2
     require((fields(capture, capture_fields) and uint(capture['version'], 1, 1)
-             or fields(capture, capture_fields | {'observer_timing_uncertainty_ms'}) and uint(capture['version'], 2, 2)
+             or (fields(capture, observer_fields) and uint(capture['version'], 2, 2)
+                 or fields(capture, observer_fields | {'old_reachability'}) and uint(capture['version'], 3, 3))
              and uint(capture['observer_timing_uncertainty_ms'], remote_clock, remote_clock))
             and capture['policy_sha256'] == policy_sha256, 'TAKEOVER_CAPTURE')
     reports = {role: report_capture(sides[role], capture[role], policy[role + '_policy_sha256']) for role in ROLES}
@@ -203,6 +206,14 @@ def report_takeover(policy, sides, capture, policy_sha256):
         require(uint(armed, baseline_end, observed_end) and matches(r'[0-9a-f]{32}', event['nonce']), 'TAKEOVER_ARMED_EVENT')
         require(acknowledged is None and receipt is None or uint(acknowledged, armed, observed_end)
                 and valid_receipt(receipt, policy['event_id'], event['nonce']), 'TAKEOVER_FAULT_RECEIPT')
+    old_reachability = None
+    if capture['version'] == 3:
+        from parser_field_takeover_probe import verify_old_reachability
+
+        side = sides['old']
+        old_reachability = verify_old_reachability(capture, '/internal/chains/' + side['chain_key'],
+                                                    side['max_sample_ms'], side['clock_uncertainty_ms'],
+                                                    len(capture['old']['samples']) - post_return_samples)
     report = dict(version=1, scope=policy['scope'], policy_sha256=policy_sha256, event_id=policy['event_id'],
                   chain_key=sides['old']['chain_key'], fault_evidence_sha256=receipt['fault_evidence_sha256'] if receipt else None,
                   fault_armed_ms=armed, fault_acknowledged_ms=acknowledged, max_takeover_ms=policy['max_takeover_ms'],
@@ -211,6 +222,8 @@ def report_takeover(policy, sides, capture, policy_sha256):
                   old_unreachable_samples=sum(sample['status']['status'] is None for sample in capture['old']['samples']),
                   old_return=old_return, fault_execution_verified=False, field_release_verified=False, writer_journal_verified=False,
                   physical_fault_domains_verified=False, observations=reports)
+    if old_reachability is not None:
+        report['old_reachability'] = old_reachability
     report['verdict'], report['reason'] = transition(report, reports['old'], reports['new'], event, old_return,
                                                      policy['max_takeover_ms'], followup=followup,
                                                      timing_uncertainty_ms=capture.get('observer_timing_uncertainty_ms', 0))
@@ -263,8 +276,36 @@ def takeover_samplers(args, policy, sides, started):
 
 
 def collect(args, policy, sides):
+    if getattr(args, 'probe_old_owner', False):
+        require(all(getattr(args, role + '_observer_command', None) for role in ROLES), 'TAKEOVER_OLD_REACHABILITY_MODE')
     with takeover_samplers(args, policy, sides, time.monotonic()) as (samplers, distributed):
         return collect_samples(args, policy, sides, samplers, distributed=distributed)
+
+
+def measure_old_peer(old, peer):
+    from parser_field_takeover_probe import probe_owner_peer
+
+    return probe_owner_peer(peer['ip'], peer['port'], started=old.started,
+                            timeout_ms=min(MAX_OLD_PEER_PROBE_MS, old.policy['max_sample_ms']), off_host=True)
+
+
+def collect_old_sample(old, baseline):
+    from parser_field_takeover_client import ObserverUnavailable
+    from parser_field_takeover_probe import probe_unavailable_sample
+
+    if old.process is not None:
+        try:
+            return old.sample(), None
+        except ObserverUnavailable:
+            old.close()
+    probe = measure_old_peer(old, baseline)
+    if probe['outcome'] == 'CONNECTED':
+        try:
+            old.reconnect()
+            return old.sample(), None
+        except ObserverUnavailable:
+            raise ValueError('TAKEOVER_OLD_REACHABILITY_CONNECTED_OBSERVER_UNAVAILABLE') from None
+    return probe_unavailable_sample(probe, old.chain_route), probe
 
 
 def collect_samples(args, policy, sides, samplers, *, distributed):
@@ -279,9 +320,19 @@ def collect_samples(args, policy, sides, samplers, *, distributed):
                              opening=samplers[role].identity(), samples=[])
     for role in ROLES:
         capture[role]['samples'].append(samplers[role].sample())
+    old = samplers['old']
     event = capture['event']
+    reachability = None
     if tuple(observed_sample(samplers[role], capture[role], 0) for role in ROLES) == ('QUALIFIED', 'NOT_READY'):
-        event.update(armed_ms=samplers['old'].offset(), nonce=secrets.token_hex(16))
+        if getattr(args, 'probe_old_owner', False):
+            status = capture['old']['samples'][0]['status']
+            require(status.get('accepted_socket') is not None and 'tls_peer_ip' in status and 'tls_peer_port' in status,
+                    'TAKEOVER_OLD_REACHABILITY_BASELINE')
+            baseline = measure_old_peer(old, {'ip': status['tls_peer_ip'], 'port': status['tls_peer_port']})
+            require(baseline['outcome'] == 'CONNECTED', 'TAKEOVER_OLD_REACHABILITY_BASELINE')
+            reachability = dict(baseline=baseline, outages=[])
+            capture.update(version=3, old_reachability=reachability)
+        event.update(armed_ms=old.offset(), nonce=secrets.token_hex(16))
         atomic_json(args.output / 'armed.json', dict(version=1, event_id=policy['event_id'], nonce=event['nonce']))
     count = sides['old']['sample_count']
     return_index = count - policy.get('post_return_samples', 1)
@@ -292,10 +343,17 @@ def collect_samples(args, policy, sides, samplers, *, distributed):
         if event['armed_ms'] is not None and event['receipt'] is None:
             receipt = read_receipt(args.output / 'fault-ack.json', policy['event_id'], event['nonce'])
             if receipt is not None:
-                event.update(acknowledged_ms=samplers['old'].offset(), receipt=receipt)
-        capture['old']['samples'].append(samplers['old'].sample())
+                event.update(acknowledged_ms=old.offset(), receipt=receipt)
+        if reachability is not None and index < return_index:
+            sample, probe = collect_old_sample(old, reachability['baseline'])
+            if probe is not None:
+                reachability['outages'].append(dict(sample_index=index, probe=probe))
+        else:
+            if reachability is not None and old.process is None:
+                old.reconnect()
+            sample = old.sample()
+        capture['old']['samples'].append(sample)
         if index == return_index:
-            old = samplers['old']
             capture['old_return'] = old.old_return() if distributed else observe_old_return(old)
             if index < count - 1 and verify_old_return(capture['old_return'], sides['old'])['read_rejection']:
                 returned_marker = args.output / 'returned-qualified.json'
@@ -329,6 +387,8 @@ def main():
         capture.add_argument('--' + role + '-observer-command', type=Path, help='JSON argv for a node-local observer')
         add_parser_tls_arguments(capture, role + '-parser')
     capture.add_argument('--witness-url')
+    capture.add_argument('--probe-old-owner', action='store_true',
+                         help='verify independent TCP unreachability during old observer loss')
     capture.add_argument('--output', required=True, type=Path)
     replay = commands.add_parser('replay')
     replay.add_argument('--capture', required=True, type=Path)
@@ -350,6 +410,8 @@ def main():
     except (OSError, ValueError, RecursionError) as exc:
         if str(exc) == 'TAKEOVER_COLLECT_MODE':
             print('Provide both observer command files or both Parser URLs and a witness URL.', file=sys.stderr)
+        elif matches(r'TAKEOVER_(OBSERVER|OLD_REACHABILITY)_[A-Z_]{1,64}', str(exc)):
+            print(f'Parser takeover evidence rejected ({exc}).', file=sys.stderr)
         else:
             print(f'Parser takeover evidence rejected ({type(exc).__name__}).', file=sys.stderr)
         return 2

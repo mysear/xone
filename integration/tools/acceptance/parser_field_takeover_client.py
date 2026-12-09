@@ -23,6 +23,10 @@ HELLO_FIELDS = {'offset_ms', 'sampler_policy_sha256', 'endpoint_sha256'}
 OLD_RETURN_FIELDS = {'live', 'status', 'baseline', 'bootstrap'}
 
 
+class ObserverUnavailable(ValueError):
+    """The observer transport could not deliver a reply."""
+
+
 def _decode(raw):
     return json.loads(raw, object_pairs_hook=json_object, parse_constant=invalid_json_constant)
 
@@ -54,7 +58,8 @@ def _wait(pipe, events, deadline):
     with selectors.DefaultSelector() as selector:
         selector.register(pipe, events)
         remaining = deadline - time.monotonic()
-        require(remaining > 0 and selector.select(remaining), 'TAKEOVER_OBSERVER_TIMEOUT')
+        if remaining <= 0 or not selector.select(remaining):
+            raise ObserverUnavailable('TAKEOVER_OBSERVER_TIMEOUT')
 
 
 def _write(pipe, data, deadline):
@@ -65,23 +70,30 @@ def _write(pipe, data, deadline):
             sent = os.write(pipe.fileno(), pending)
         except BlockingIOError:
             continue
-        require(sent > 0, 'TAKEOVER_OBSERVER_TRANSPORT')
+        if sent == 0:
+            raise ObserverUnavailable('TAKEOVER_OBSERVER_TRANSPORT')
         pending = pending[sent:]
 
 
 def _read(pipe, deadline):
     raw = bytearray()
-    while len(raw) < MAX_REPLY_BYTES:
-        _wait(pipe, selectors.EVENT_READ, deadline)
-        try:
-            chunk = os.read(pipe.fileno(), min(64 << 10, MAX_REPLY_BYTES - len(raw)))
-        except BlockingIOError:
-            continue
-        require(bool(chunk), 'TAKEOVER_OBSERVER_TRANSPORT')
-        raw.extend(chunk)
-        if b'\n' in chunk:
-            require(chunk.count(b'\n') == 1 and chunk.endswith(b'\n'), 'TAKEOVER_OBSERVER_FRAME')
-            return raw
+    try:
+        while len(raw) < MAX_REPLY_BYTES:
+            _wait(pipe, selectors.EVENT_READ, deadline)
+            try:
+                chunk = os.read(pipe.fileno(), min(64 << 10, MAX_REPLY_BYTES - len(raw)))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                raise ObserverUnavailable('TAKEOVER_OBSERVER_TRANSPORT')
+            raw.extend(chunk)
+            if b'\n' in chunk:
+                require(chunk.count(b'\n') == 1 and chunk.endswith(b'\n'), 'TAKEOVER_OBSERVER_FRAME')
+                return raw
+    except (ObserverUnavailable, OSError):
+        if raw:
+            raise ValueError('TAKEOVER_OBSERVER_FRAME') from None
+        raise
     raise ValueError('TAKEOVER_OBSERVER_FRAME_LIMIT')
 
 
@@ -108,6 +120,18 @@ class RemoteTakeoverSampler:
 
     def __enter__(self):
         require(self.process is None and self._request_id == 0, 'TAKEOVER_OBSERVER_ALREADY_OPENED')
+        return self._open()
+
+    def reconnect(self):
+        """Reopen a closed observer with its original identity and remaining capture budget."""
+        require(self.process is None and self.endpoint_sha256 is not None, 'TAKEOVER_OBSERVER_RECONNECT_STATE')
+        self._request_id = 0
+        self._shift_ms = 0
+        self._shift_bounds_ms = (0, 0)
+        self._last_remote_ms = 0
+        return self._open()
+
+    def _open(self):
         try:
             try:
                 self.process = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -119,6 +143,8 @@ class RemoteTakeoverSampler:
             # Process startup is bounded separately. Only an already running
             # observer has a transport round trip suitable for clock alignment.
             first, _, _ = self._hello(max(STARTUP_TIMEOUT_S, self.policy['max_sample_ms'] / 1000))
+            require(self.endpoint_sha256 is None or first['endpoint_sha256'] == self.endpoint_sha256,
+                    'TAKEOVER_OBSERVER_RECONNECT_ENDPOINT')
             second, sent, received = self._hello(self.policy['max_sample_ms'] / 1000)
             require(first['endpoint_sha256'] == second['endpoint_sha256']
                     and first['offset_ms'] <= second['offset_ms'], 'TAKEOVER_OBSERVER_HELLO_CHANGED')
@@ -167,7 +193,7 @@ class RemoteTakeoverSampler:
             _write(self.process.stdin, request, deadline)
             raw = _read(self.process.stdout, deadline)
         except OSError:
-            raise ValueError('TAKEOVER_OBSERVER_TRANSPORT') from None
+            raise ObserverUnavailable('TAKEOVER_OBSERVER_TRANSPORT') from None
         received = self._mark()
         self._received_bytes += len(raw)
         require(self._received_bytes <= MAX_CAPTURE_BYTES, 'TAKEOVER_OBSERVER_CAPTURE_LIMIT')
@@ -212,12 +238,11 @@ class RemoteTakeoverSampler:
         ordered = sorted(wires, key=lambda wire: (wire['started_ms'], wire['finished_ms']))
         require(all(left['finished_ms'] <= right['started_ms'] for left, right in zip(ordered, ordered[1:])),
                 'TAKEOVER_OBSERVER_WIRE_ORDER')
-        # Rounding and transport asymmetry can place the midpoint outside an
-        # exchange. Any adjustment stays inside the measured calibration range
-        # and is identical for every wire from this operation.
+        # Independent truncation can make the worker interval a millisecond
+        # wider than the coordinator interval even when the request fits.
         lower, upper = self._shift_bounds_ms
-        lower = max(lower, sent[0] - ordered[0]['started_ms'])
-        upper = min(upper, received[0] - ordered[-1]['finished_ms'])
+        lower = max(lower, sent[0] - ordered[0]['started_ms'] - 1)
+        upper = min(upper, received[0] - ordered[-1]['finished_ms'] + 1)
         require(lower <= upper, 'TAKEOVER_OBSERVER_WIRE_TIME')
         shift = max(lower, min(self._shift_ms, upper))
         local_origin = sent[1] - sent[0]
@@ -228,8 +253,10 @@ class RemoteTakeoverSampler:
                     and abs(wire['unix_ms'] - local_origin - end) <= wall_margin, 'TAKEOVER_OBSERVER_WIRE_TIME')
         self._last_remote_ms = ordered[-1]['finished_ms']
         for wire in wires:
-            wire['started_ms'] += shift
-            wire['finished_ms'] += shift
+            # Both endpoints of an actual remote wire lie inside the local
+            # request. Clamp only the possible one-ms rounding at its edges.
+            for key in ('started_ms', 'finished_ms'):
+                wire[key] = min(received[0], max(sent[0], wire[key] + shift))
         return group
 
     def identity(self):
