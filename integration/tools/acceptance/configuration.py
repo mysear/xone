@@ -1,5 +1,6 @@
 """Temporary test configurations and explicit offline debug process selection."""
 from pathlib import Path
+from hashlib import sha256
 import json
 ROOT=Path(__file__).resolve().parents[3]
 
@@ -16,6 +17,10 @@ def known_rpc_operator(host):
         if host == domain or host.endswith('.' + domain):
             return 'alchemy.com'
     return host
+
+
+def rpc_operator_digest(host):
+    return sha256(known_rpc_operator(host).encode()).hexdigest()
 
 
 def process_binary_key(path):

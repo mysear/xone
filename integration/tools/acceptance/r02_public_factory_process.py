@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from configuration import ROOT, config_for, save_config, service_command
+from configuration import ROOT, config_for, rpc_operator_digest, save_config, service_command
 from current_v2_evidence import pairs as unique_json_pairs, provider_id
 from public_evm_window import V3_QUOTERS, fact_decoder_base
 from public_rpc_smoke import pool_amount_out, rpc, rpc_reply, volatile_minimum_input
@@ -744,7 +744,7 @@ def prefetch_receipts(case, *, sealed=None):
 
 
 def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False,
-          offline_miss=None, available=None, allowed_methods=None):
+          offline_miss=None, available=None, allowed_methods=None, proof_archive=None):
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -795,7 +795,29 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
                         and request['params'][0] in ('latest', 'safe', 'finalized')):
                     request['params'][0] = hex(height)
             keys = [rpc_request_key(request['method'], request.get('params', [])) for request in requests]
-            if len(requests) == 1 and requests[0]['method'] == 'eth_blockNumber':
+            if proof_archive is not None and any(request['method'] == 'eth_getProof' for request in requests):
+                if not all(request['method'] == 'eth_getProof' for request in requests):
+                    if offline_miss is not None:
+                        offline_miss.set()
+                    self.send_error(502, 'Archived proofs require a proof-only request')
+                    return
+                values = [proof_archive.lookup(request.get('params', [])) for request in requests]
+                with archive_lock:
+                    missing = any(value is None or offline and (key not in recorded or recorded[key] != value)
+                                  for key, value in zip(keys, values, strict=True))
+                    if not missing and retain_all:
+                        for key, value in zip(keys, values, strict=True):
+                            recorded[key] = value
+                if missing:
+                    if offline_miss is not None:
+                        offline_miss.set()
+                    note_failure(('eth_getProof',), 502, 0)
+                    self.send_error(502, 'Exact proof absent from bound archive or replay transcript')
+                    return
+                replies = [dict(jsonrpc='2.0', id=request['id'], result=value)
+                           for request, value in zip(requests, values, strict=True)]
+                status = 200
+            elif len(requests) == 1 and requests[0]['method'] == 'eth_blockNumber':
                 replies = [dict(jsonrpc='2.0', id=requests[0]['id'], result=hex(height))]
                 status = 200
             elif recorded is not None and keys and all(key in recorded or (offline and key in recorded_errors)
@@ -2085,6 +2107,18 @@ def rpc_host_digest(url):
     return hashlib.sha256(host.rstrip('.').lower().encode()).hexdigest()
 
 
+FIXED_PROOF_ARCHIVE_NAME = 'fixed-proof-archive.json'
+
+
+def fixed_proof_archive(path, pin, case):
+    from base_fixed_proof_archive import load_base_fixed_proof_archive
+
+    anchors = {case.probe_height: case.probe_hash, case.creation_height: case.creation_hash,
+               case.quote_height: case.quote_hash}
+    anchors.update(enumerate(case.quote_successors, case.quote_height + 1))
+    return load_base_fixed_proof_archive(path, pin, chain=case.chain, genesis=case.genesis, anchors=anchors)
+
+
 def factory_source_hosts(sources):
     return [rpc_host_digest(source) for source in sources]
 
@@ -2683,9 +2717,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
         sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0,
         parser_only=False, replay_directory=None, case_name=None, parser_acceptance_binary=None,
-        expected_capture_sha256=None):
+        expected_capture_sha256=None, proof_archive_path=None, proof_archive_sha256=None):
     require(replay_directory is None or parser_only and parser_acceptance_binary, 'FACTORY_PROBE_REPLAY_BINARY')
     require(expected_capture_sha256 is None or replay_directory is not None, 'FACTORY_RPC_ARCHIVE_MANIFEST_PIN')
+    require((proof_archive_path is None) == (proof_archive_sha256 is None), 'FACTORY_FIXED_PROOF_ARCHIVE_PIN')
     token = secrets.token_urlsafe(32)
     slipstream = case.factory['version'] == 'aerodrome-slipstream'
     sushi = case.chain == 'evm:42161' and case.static_pool['protocol'] == 'sushiswap-v2'
@@ -2774,9 +2809,16 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     pool_ids = {case.static_pool['id'], case.new_pool}
     proof_records = {}
     proof_host_digest = rpc_host_digest(proof_rpc) if parser_only and proof_rpc and replay_directory is None else None
+    proof_operator_pin = (rpc_operator_digest(urllib.parse.urlsplit(proof_rpc).hostname.rstrip('.').lower())
+                          if proof_host_digest else None)
     probe_refresh_schedule = PROBE_HEAD_STEP_SCHEDULE if parser_acceptance_binary else None
     probe_digests = {}
     sealed_successors_case = parser_only and slipstream_state_proof and case_name == 'slipstream-swaps-follow'
+    proof_archive = None
+    if proof_archive_path is not None:
+        require(sealed_successors_case and replay_directory is None and proof_rpc and parser_acceptance_binary,
+                'FACTORY_FIXED_PROOF_ARCHIVE_OPTIONS')
+        proof_archive = fixed_proof_archive(proof_archive_path, proof_archive_sha256, case)
     sealed_successors_digest = None
     archive_family, archive_scope = ('slipstream', SLIPSTREAM_PARSER_ARCHIVE) if slipstream else ('lfj', LFJ_PARSER_ARCHIVE)
     if factory_decoder:
@@ -2812,6 +2854,18 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             sushi_v2_state_proof = factory_flags['sushi_v2_state_proof']
         captured_proof = archived['proof_rpc']
         proof_host_digest = captured_proof.get('host_sha256')
+        proof_operator_pin = captured_proof.get('operator_sha256')
+        archive_fields = {'archive_sha256', 'archive_source_host_sha256', 'archive_source_operator_sha256'}
+        require(len(archive_fields.intersection(captured_proof)) in (0, len(archive_fields)),
+                'FACTORY_FIXED_PROOF_ARCHIVE_SOURCE')
+        if 'archive_sha256' in captured_proof:
+            require(sealed_successors_case and captured_proof['enabled'] is True and proof_host_digest and proof_operator_pin,
+                    'FACTORY_FIXED_PROOF_ARCHIVE_OPTIONS')
+            proof_archive = fixed_proof_archive(replay_directory / FIXED_PROOF_ARCHIVE_NAME,
+                                                captured_proof['archive_sha256'], case)
+            require(proof_archive.source_host_sha256 == captured_proof['archive_source_host_sha256']
+                    and proof_archive.source_operator_sha256 == captured_proof['archive_source_operator_sha256'],
+                    'FACTORY_FIXED_PROOF_ARCHIVE_SOURCE')
         captured_batch_size = captured_proof['batch_size']
         if captured_batch_size is None:
             # Older CLI captures wrote null when the optional limit was unset.
@@ -2824,6 +2878,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 and (proof_host_digest is None
                      or captured_proof['enabled'] and isinstance(proof_host_digest, str) and len(proof_host_digest) == 64
                      and all(char in '0123456789abcdef' for char in proof_host_digest))
+                and (proof_operator_pin is None
+                     or proof_host_digest and isinstance(proof_operator_pin, str) and len(proof_operator_pin) == 64
+                     and all(char in '0123456789abcdef' for char in proof_operator_pin))
                 and (not factory_decoder or (not captured_batch_size
                      and (not captured_proof['enabled'] or any(factory_flags.values()))))
                 and isinstance(hashes, list) and len(hashes) == len(case.sources) + int(captured_proof['enabled']),
@@ -2916,7 +2973,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         if sushi_v2_state_proof:
             parser_cfg['chains'][0]['sushiswap_v2_state_proof'] = True
         proof_options = dict(recorded=proof_records, retain_all=replay_directory is None,
-                             offline=replay_directory is not None, offline_miss=offline_miss) if parser_only else {}
+                             offline=replay_directory is not None, offline_miss=offline_miss,
+                             proof_archive=proof_archive) if parser_only else {}
         configure_proof_rpc(stack, parser_cfg['chains'][0], proof_rpc, lambda: height, proof_rpc_block_number,
                             proof_rpc_storage_batch_size, **proof_options)
         if polygon_v3 or factory_decoder == 'uniswap-v2-v3-swaps/1':
@@ -3046,11 +3104,16 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                           case=case_name, replayed_rpc_evidence=replay_directory is not None,
                           rpc_source_hosts_sha256=factory_source_hosts(case.sources),
                           dedicated_proof_rpc=bool(proof_rpc), dedicated_proof_rpc_host_sha256=proof_host_digest,
+                          dedicated_proof_rpc_operator_sha256=proof_operator_pin,
                           verified_pools=[dict(pool_id=pool['pool_id'], protocol=pool['protocol'],
                                                role='discovered' if pool['pool_id'] == case.new_pool else 'existing')
                                           for pool in report['created']['pools']])
             if sealed_successors_digest is not None:
                 report['sealed_successors_archive_sha256'] = sealed_successors_digest
+            if proof_archive is not None:
+                report.update(fixed_proof_archive_sha256=proof_archive.sha256,
+                              fixed_proof_archive_source_host_sha256=proof_archive.source_host_sha256,
+                              fixed_proof_archive_source_operator_sha256=proof_archive.source_operator_sha256)
             if replay_directory is None:
                 captures = [recorded[source].copy() for source in case.sources]
                 if proof_rpc:
@@ -3062,7 +3125,13 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                               rpc_sha256=[factory_rpc_archive(out, archive_family, index, responses=rows)
                                           for index, rows in enumerate(captures)],
                               proof_rpc=dict(enabled=bool(proof_rpc), by_number=proof_rpc_block_number,
-                                             batch_size=proof_rpc_storage_batch_size, host_sha256=proof_host_digest))
+                                             batch_size=proof_rpc_storage_batch_size, host_sha256=proof_host_digest,
+                                             operator_sha256=proof_operator_pin))
+                if proof_archive is not None:
+                    (out / FIXED_PROOF_ARCHIVE_NAME).write_bytes(proof_archive.raw)
+                    bundle['proof_rpc'].update(archive_sha256=proof_archive.sha256,
+                                               archive_source_host_sha256=proof_archive.source_host_sha256,
+                                               archive_source_operator_sha256=proof_archive.source_operator_sha256)
                 if factory_decoder:
                     bundle['parser_flags'] = factory_flags
                 if sealed_successors_digest is not None:
@@ -3386,6 +3455,8 @@ if __name__ == '__main__':
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
     args.add_argument('--replay-directory', type=Path, help='re-run a parser-only capture from retained RPC responses')
     args.add_argument('--expected-capture-sha256', help='expected SHA-256 of replayed capture.json')
+    args.add_argument('--fixed-proof-archive', type=Path, help='pinned Base fixed-window eth_getProof responses')
+    args.add_argument('--fixed-proof-archive-sha256', help='independent SHA-256 of the Base proof archive')
     args.add_argument('--lfj-rpc-replay', type=Path, help='replay fixed-block LFJ state calls captured by the Go acceptance test')
     args.add_argument('--uniswap-v2-state-proof', action='store_true',
                       help='read static and discovered Ethereum Uniswap V2 pools from same-block state proofs')
@@ -3452,6 +3523,11 @@ if __name__ == '__main__':
     proof_rpc = os.environ.get('XONE_EVM_STATE_PROOF_RPC', '').strip() if proof_enabled else ''
     if not proof_rpc and opts.sushiswap_v2_state_proof:
         proof_rpc = os.environ.get('XONE_ARBITRUM_STATE_PROOF_RPC', '').strip()
+    if (opts.fixed_proof_archive is None) != (opts.fixed_proof_archive_sha256 is None):
+        args.error('--fixed-proof-archive and --fixed-proof-archive-sha256 must be provided together')
+    if opts.fixed_proof_archive is not None and (opts.case != 'slipstream-swaps-follow' or not opts.parser_only
+            or not opts.parser_acceptance_bin or opts.replay_directory or not proof_rpc):
+        args.error('a fixed proof archive requires the Base parser-only capture and an ordinary dedicated RPC')
     if opts.proof_rpc_block_number and not proof_rpc:
         args.error('--proof-rpc-block-number requires a state proof option and a dedicated proof RPC')
     if opts.proof_rpc_storage_batch_size is not None and (
@@ -3529,5 +3605,6 @@ if __name__ == '__main__':
                 proof_rpc_storage_batch_size=opts.proof_rpc_storage_batch_size,
                 parser_only=opts.parser_only, replay_directory=opts.replay_directory, case_name=opts.case,
                 parser_acceptance_binary=parser_acceptance_binary,
-                expected_capture_sha256=opts.expected_capture_sha256)
+                expected_capture_sha256=opts.expected_capture_sha256, proof_archive_path=opts.fixed_proof_archive,
+                proof_archive_sha256=opts.fixed_proof_archive_sha256)
     print(f'Passed public factory process acceptance for {opts.case}')

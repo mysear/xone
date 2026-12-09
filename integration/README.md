@@ -766,7 +766,7 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
 
-`slipstream-swaps-follow --slipstream-state-proof --parser-only` 复用两条原始来源在 `48157127–48157130` 的整块回执，按来源、原请求和区块哈希匹配。按高度读取的区块仍核对封存区块的父哈希、有序交易和承诺根。新采集记录封存包摘要，离线从同一封存包重验复用响应。历史状态证明由原归档入口获取并验证。 [后继块封存包](test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
+`slipstream-swaps-follow --slipstream-state-proof --parser-only` 复用两条原始来源在 `48157127–48157130` 的整块回执，按来源、原请求和区块哈希匹配。按高度读取的区块仍核对封存区块的父哈希、有序交易和承诺根。新采集记录封存包摘要，离线从同一封存包重验复用响应。历史状态证明可通过归档 RPC 或下方的固定窗口证明包取得。 [后继块封存包](test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
 
 区块解析阶段可单独采集和重放 `48157125–48157130` 的工厂窗口。采集保留双源原始 JSON-RPC 响应、能力探测记录和摘要，重放用验收二进制中的正常 Go Parser 验证准入前拒绝、原生创池和初始化、重启后恢复、连续提交及 Swap 事实。
 
@@ -778,6 +778,20 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
   --case slipstream-swaps-follow --slipstream-state-proof --parser-only \
   --parser-acceptance-bin chain-parser-go/bin/chain-parser-acceptance --replay-directory /path/to/slipstream-capture
 ```
+
+归档运营方可以单独交付固定窗口的 `eth_getProof` 原始请求和响应。采集时配置 `XONE_EVM_STATE_PROOF_RPC` 指向可读 Base 链身份和能力探测的专用 RPC，并提供证明包及独立取得的文件 SHA-256。
+
+```sh
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case slipstream-swaps-follow --slipstream-state-proof --parser-only --restart-owner \
+  --parser-acceptance-bin chain-parser-go/bin/chain-parser-acceptance \
+  --fixed-proof-archive /path/to/base-fixed-proofs.json --fixed-proof-archive-sha256 "$BASE_FIXED_PROOFS_SHA256" \
+  --capture-directory /path/to/slipstream-capture
+```
+
+证明包是 JSON 对象，包含整数 `version`（`1`）、`scope`（`BASE_FIXED_SLIPSTREAM_STATE_PROOFS`）、`chain_key`（`evm:8453`）、`genesis_hash`、`source_host` 和 `proofs` 数组。`source_host` 只填写供应方的小写主机名并省略结尾点。数组每项包含整数 `block_number`、精确的 `block_hash`、原始 JSON-RPC `request` 和 `response` 对象。组合支持按固定高度、固定哈希或规范哈希选择器读取请求范围。同一账户的多个响应仅在账户证明及重叠槽位一致时合并。
+
+采集要求证明包覆盖正常 owner 在窗口内实际请求的账户及槽位。先用 `48157126` 的 MessagePasser 与 `48157130` 的 Slipstream 池状态确认归档能力，再准备所有相关块的请求。未命中或离线时与留存 RPC 响应不一致会使验收失败。Go owner 仍逐项以固定区块的执行状态根验证账户及存储证明。采集目录保留原始证明包 `fixed-proof-archive.json`，`capture.json` 记录其 SHA-256 及供应方主机与运营方摘要。独立状态见证同时校验这两个来源摘要。上面的离线命令直接使用留存文件和摘要，可通过 `--expected-capture-sha256` 固定独立取得的采集清单摘要。
 
 <a id="polygon-v2-swaps"></a>
 

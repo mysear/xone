@@ -30,7 +30,7 @@
 |---|---|---|
 | Solana Bank 长期留存 | 已实现两套 Rust Parser 与 Agave 的共享卷回收。现场需提供两个可直连的 mTLS 副本、外接导出器和跨区锁互斥证据。 | 长时间导出可持续推进，保护仍被任一实例持有的原始文件，引用状态不可确认时保留。 |
 | Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。通过已部署只读入口采集候选身份、WAL 和连续发布或交接原件，单独保留对应 Kafka 已提交 Unit。 | 重建每个 Bank 并核对连续发布、状态、同一物理 Topic 和范围交接。 |
-| Base Slipstream 旧固定窗口 | 由覆盖两高度的归档节点取得块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明。先将 EIP-1186 原始证明与固定块状态根核对。 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
+| Base Slipstream 旧固定窗口 | 归档节点先验证能否提供 `48157126` 的 MessagePasser 证明和 `48157130` 的池状态证明，再按正常 owner 的请求交付固定窗口 `48157125–48157130` 的 EIP-1186 原件。`48157126–48157130` 各块都要复验状态证明。 | 正常 Go owner 逐块以执行状态根核对原始证明，完成固定窗口采集、重启和离线重放。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
 | 首批八链同窗 SLO | 同一候选版本的八链正常 owner 回执、共同观测窗口和资源余量 | 复核逐链延迟、错误就绪、缺口和系统余量，绑定候选提交统一出具封版结果。 |
 
@@ -906,6 +906,14 @@ Go 三个受影响包通过，Python 381 项通过、15 项跳过。Rust 两线�
 正常 Rust Parser 在隔离 PostgreSQL/Kafka 和两条受控 Yellowstone 流中发布 v5 Bank。主源 `100–101`、备用源 `102–103` 的正式发布、封存 WAL、独立回环 finalized RPC 原始响应和同一物理 Topic 四条 `read_committed` Unit 均完成复验。原始物理区间为 `[0,3)`、`[4,7)`、`[12,15)`、`[16,19)`，三份实时尾端回执与相应 Unit 一致。切源边界 `101→102` 的账户承诺一致。以该组原件构造父账户摘要不符的反例，严格核验拒绝；原样提交到主网链条件也被拒绝。两组 Bank 使用本地零交易夹具，现场主网覆盖仍为 13/16。 [双来源验收报告](integration/artifacts/local/parser-round91/live-native-dual-source-final/report.json) · [账户边界反例](integration/artifacts/local/parser-round91/live-native-dual-source-final/scope-and-parent-negative.json)
 
 集中回归为 Rust 165 项通过、12 项忽略，Python 384 项通过、15 项跳过。首次本地联验在夹具读取归档版本字段时退出，将版本断言改为对准重建 Bank 的记录后，完整链路通过。 [Rust Yellowstone](integration/artifacts/local/parser-round91/rust-yellowstone-regressions.log) · [Rust 单元](integration/artifacts/local/parser-round91/rust-lib-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round91/parser-regressions.log) · [Solana 回归](integration/artifacts/local/parser-round91/solana-regressions-final.log)
+
+### 解析阶段集中验收第九十二轮（2026-12-09）
+
+Base 固定 Slipstream 窗口接入可独立交付的 EIP-1186 证明包。归档运营方提供原始请求和响应及文件摘要，专用 Base RPC 继续提供身份和能力探测，原有双源提供区块和回执。采集保留原始证明包及来源摘要，离线同时比对原包和留存 RPC 响应，独立见证校验主机及规范化运营方。正常 Go owner 继续以各块的固定状态根验证账户和存储证明。 [采集和重放说明](integration/README.md#base-aerodrome-slipstream-swap)
+
+集中回归通过证明包 6 项、工厂代理 16 项、Parser 338 项（另有 15 项按条件跳过）及 Go EVM 和 service 的 Slipstream、MessagePasser 用例。用活跃窗口 `67579267–67579269` 的 93 个真实 Base 证明响应复验导入、录制和离线重放。实测发现同一池跨批次的总槽位超过单次请求上限，修正后保留逐次请求限制，完整导入并逐项比对原始节点及值。全量 Python 探查在旧兑换准备夹具 `phase58-ata-preparation.json` 缺失后停止，未用于本轮验收结论。 [真实响应复验](integration/artifacts/local/parser-round92/retained-base-proof-smoke.log) · [Parser 回归](integration/artifacts/local/parser-round92/parser-regressions.log)
+
+`48157125–48157130` 固定窗口仍缺归档原件。`48157126` 和 `48157130` 用于先确认节点能力，中间各块也要提供正常 owner 请求的证明。活跃窗口已有独立通过记录，主网组合覆盖仍为 13/16。阶段继续按区块解析、最佳兑换量计算和真实兑换顺序交付。
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

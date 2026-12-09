@@ -14,10 +14,12 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from configuration import rpc_operator_digest
 from r02_public_factory_process import (
     CASES, SLIPSTREAM_SUCCESSOR_ARCHIVE, SLIPSTREAM_SWAP, archived_factory_sources, check_probe_audit,
     factory_receipt_logs, factory_source_hosts, load_slipstream_successors, prefetch_evm_block, prefetch_receipts,
-    probe_archive_digests, proxy, rpc_request_key, slipstream_reference, refresh_provider_at_head, verify_probe_archive,
+    probe_archive_digests, proxy, rpc_host_digest, rpc_request_key, slipstream_reference, refresh_provider_at_head,
+    verify_probe_archive,
 )
 from public_evm_window import fact_decoder_base
 from parser_pool_witness import endpoint_ids
@@ -38,6 +40,15 @@ class CapturedRPCProxyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'PARSER_POOL_WITNESS_OPERATORS'):
             endpoint_ids(case, [case.sources[1], 'https://witness.example'], {})
         self.assertEqual(len(endpoint_ids(case, ['https://one.example', 'https://two.example'], {})), 2)
+        for field in ('dedicated_proof_rpc_host_sha256', 'fixed_proof_archive_source_host_sha256'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'PARSER_POOL_WITNESS_PROOF_ENDPOINT'):
+                endpoint_ids(case, ['https://one.example', 'https://two.example'],
+                             {field: rpc_host_digest('https://two.example/supplier')})
+        for field in ('dedicated_proof_rpc_operator_sha256', 'fixed_proof_archive_source_operator_sha256'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'PARSER_POOL_WITNESS_PROOF_ENDPOINT'):
+                endpoint_ids(CASES['slipstream-swaps-follow'],
+                             ['https://one.example', 'https://base-mainnet.g.alchemy.com'],
+                             {field: rpc_operator_digest('base-mainnet.blastapi.io')})
 
     def test_full_cl_journal_keeps_the_base_protocol_decoder(self):
         for profile in ('avalanche-lfj-v21-settled-swaps/2', 'base-slipstream-swaps/1'):
@@ -69,6 +80,56 @@ class CapturedRPCProxyTests(unittest.TestCase):
             self.assertFalse(missing.is_set())
             with self.assertRaises(HTTPError) as failure:
                 send(replay_url, dict(lookup, params=['0x1234', '0x13']))
+            self.assertEqual(failure.exception.code, 502)
+            self.assertTrue(missing.is_set())
+            call_upstream.assert_not_called()
+
+    def test_fixed_proof_capture_and_offline_replay_require_the_bound_reply(self):
+        case = CASES['slipstream-swaps-follow']
+        params = ['0x4200000000000000000000000000000000000016', [],
+                  {'blockHash': case.creation_hash, 'requireCanonical': True}]
+        proof_request = dict(jsonrpc='2.0', id=1, method='eth_getProof', params=params)
+        identity_request = dict(jsonrpc='2.0', id=2, method='eth_chainId', params=[])
+        proof_value = dict(address=params[0], accountProof=['0xc0'], storageProof=[])
+        proof_reply = dict(jsonrpc='2.0', id=1, result=proof_value)
+        identity_reply = dict(jsonrpc='2.0', id=2, result='0x2105')
+        archive = SimpleNamespace(lookup=lambda query: proof_value if query == params else None)
+        recorded = {}
+        upstream = CompletedProcess([], 0, stdout=json.dumps(identity_reply).encode() + b'200')
+
+        def send(url, body):
+            with urlopen(Request(url, data=json.dumps(body).encode()), timeout=3) as reply:
+                return json.load(reply)
+
+        with (ExitStack() as stack, redirect_stderr(StringIO()),
+              patch('r02_public_factory_process.subprocess.run', return_value=upstream) as call_upstream):
+            url = proxy(stack, 'https://example.invalid', lambda: case.creation_height,
+                        recorded, retain_all=True, proof_archive=archive)
+            self.assertEqual(send(url, [proof_request, dict(proof_request, id=3)]),
+                             [proof_reply, dict(proof_reply, id=3)])
+            call_upstream.assert_not_called()
+            self.assertEqual(send(url, identity_request), identity_reply)
+            self.assertEqual(json.loads(call_upstream.call_args.kwargs['input']), identity_request)
+            for body in (dict(proof_request, params=[params[0], ['0x0'], params[2]]),
+                         [proof_request, identity_request]):
+                with self.assertRaises(HTTPError) as failure:
+                    send(url, body)
+                self.assertEqual(failure.exception.code, 502)
+            call_upstream.assert_called_once()
+
+        key = rpc_request_key('eth_getProof', params)
+        self.assertEqual(recorded[key], proof_value)
+        with (ExitStack() as stack, redirect_stderr(StringIO()),
+              patch('r02_public_factory_process.subprocess.run') as call_upstream):
+            missing = Event()
+            url = proxy(stack, 'https://example.invalid', lambda: case.creation_height, recorded,
+                        offline=True, offline_miss=missing, proof_archive=archive)
+            self.assertEqual(send(url, proof_request), proof_reply)
+            self.assertEqual(send(url, identity_request), identity_reply)
+            self.assertFalse(missing.is_set())
+            recorded[key] = dict(proof_value, accountProof=['0xc1'])
+            with self.assertRaises(HTTPError) as failure:
+                send(url, proof_request)
             self.assertEqual(failure.exception.code, 502)
             self.assertTrue(missing.is_set())
             call_upstream.assert_not_called()

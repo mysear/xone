@@ -8,7 +8,7 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
-from configuration import known_rpc_operator
+from configuration import known_rpc_operator, rpc_operator_digest
 from current_v2_evidence import canonical, pairs, provider_id, require, sha
 from lfj_parser_pool_witness import MAX_LFJ_BINS, read_lfj_detail
 from public_evm_window import MAX_POOL_WITNESS_BYTES, MAX_POOL_WITNESS_CALLS
@@ -40,9 +40,12 @@ def endpoint_ids(case, endpoints, report):
     operators = {known_rpc_operator(host) for host in hosts}
     require(len(operators) == 2 and operators.isdisjoint(map(known_rpc_operator, owner_hosts)),
             'PARSER_POOL_WITNESS_OPERATORS')
-    proof_host = report.get('dedicated_proof_rpc_host_sha256')
-    if proof_host is not None:
-        require(proof_host not in {rpc_host_digest(url) for url in endpoints}, 'PARSER_POOL_WITNESS_PROOF_ENDPOINT')
+    proof_hosts = {report.get('dedicated_proof_rpc_host_sha256'), report.get('fixed_proof_archive_source_host_sha256')}
+    proof_operators = {report.get('dedicated_proof_rpc_operator_sha256'),
+                       report.get('fixed_proof_archive_source_operator_sha256')}
+    require(proof_hosts.isdisjoint(rpc_host_digest(url) for url in endpoints)
+            and proof_operators.isdisjoint(rpc_operator_digest(host) for host in hosts),
+            'PARSER_POOL_WITNESS_PROOF_ENDPOINT')
     return [provider_id(url) for url in endpoints]
 
 
