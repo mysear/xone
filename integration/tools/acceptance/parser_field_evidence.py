@@ -373,9 +373,15 @@ def compare_sample(policy, timing, ref, parser, head, anchor, after_ref, after_b
             return 'INCONCLUSIVE', 'WITNESS_HEAD_RECHECK_UNAVAILABLE'
         if rechecked_head != head:
             return 'INCONCLUSIVE', 'WITNESS_HEAD_RECHECK_CONFLICT'
+    initial_anchor_conflict = not same_witness_block(parser, anchor)
+    # The witness order check binds an exact head or direct parent by hash.
+    # A more distant numbered response has no independent ancestry proof here.
+    if (initial_anchor_conflict and policy['confirmation_tag'] == 'finalized'
+            and (anchor == head or head['height'] == anchor['height'] + 1)):
+        return 'FALSE_READY', 'STATE_ANCHOR_CONFLICT'
     if after_ref is None:
         return 'INCONCLUSIVE', 'OWNER_RECHECK_UNAVAILABLE'
-    initial_problem = ('STATE_ANCHOR_CONFLICT' if not same_witness_block(parser, anchor) else
+    initial_problem = ('STATE_ANCHOR_CONFLICT' if initial_anchor_conflict else
                        'STATE_BLOCK_LAG' if timing['block_lag'] > policy['max_block_lag'] else None)
     if any(after_ref[key] != ref[key] for key in ('writer_epoch', 'canonical_epoch')):
         return 'INCONCLUSIVE', 'OWNER_REFERENCE_CHANGED'

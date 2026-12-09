@@ -72,8 +72,9 @@ class SloCollectionTests(unittest.TestCase):
 
     def test_common_window_uses_the_maximum_clock_error_on_both_edges(self):
         plan = {'window': dict(start_unix_ms=WALL_MS + 1000, end_unix_ms=WALL_MS + 5000,
-                               min_common_overlap_ms=3_000)}
-        policy = dict(sample_count=4, interval_ms=100, clock_uncertainty_ms=19)
+                               min_common_overlap_ms=3_000),
+                'chains': {chain: dict(max_sample_gap_ms=1_100) for chain in ('first', 'second')}}
+        policy = dict(sample_count=4, interval_ms=1_050, clock_uncertainty_ms=19)
         inputs = {'first': (policy, PIN, {}), 'second': (dict(policy, clock_uncertainty_ms=2), PIN, {})}
         with (patch.object(campaign.time, 'time_ns', return_value=WALL_MS * 1_000_000),
               patch.object(campaign.time, 'monotonic', return_value=20)):
@@ -81,6 +82,29 @@ class SloCollectionTests(unittest.TestCase):
         self.assertEqual((window.start_unix_ms, window.end_unix_ms), (WALL_MS + 1020, WALL_MS + 4980))
         self.assertAlmostEqual(window.start, 21.020)
         self.assertAlmostEqual(window.end, 24.980)
+
+    def test_infeasible_approved_campaign_is_rejected_before_worker_start(self):
+        for label, window_ms, max_gap, interval in (
+            ('spacing', 4_000, 1_100, 1_101),
+            ('common overlap after clock uncertainty', 4_000, 1_010, 950),
+            ('window edges', 6_000, 1_100, 1_050),
+        ):
+            with self.subTest(label=label):
+                start = WALL_MS + 1_000
+                plan = dict(window=dict(start_unix_ms=start, end_unix_ms=start + window_ms,
+                                        min_common_overlap_ms=3_000),
+                            chains={'evm:137': dict(max_sample_gap_ms=max_gap)})
+                policy = dict(sample_count=4, interval_ms=interval, clock_uncertainty_ms=19)
+                inputs = {'evm:137': (policy, PIN, {})}
+                output = self.root / 'output'
+                with (patch.object(campaign, 'read_slo_preflight', return_value=plan),
+                      patch.object(campaign, 'read_inputs', return_value=inputs),
+                      patch.object(campaign.time, 'time_ns', return_value=WALL_MS * 1_000_000),
+                      patch.object(campaign.multiprocessing, 'get_context') as spawn):
+                    with self.assertRaisesRegex(ValueError, 'FIELD_SLO_COLLECTION_WINDOW_INFEASIBLE'):
+                        campaign.collect_all(self.root / 'preflight', PIN, self.root / 'inputs', output)
+                spawn.assert_not_called()
+                self.assertFalse(output.exists())
 
     def test_worker_validates_local_credentials_before_releasing_first_request(self):
         endpoints = {}

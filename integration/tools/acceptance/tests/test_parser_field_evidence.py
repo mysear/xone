@@ -146,7 +146,7 @@ class ParserFieldEvidenceTests(unittest.TestCase):
                          blockTime=fixture.timestamp + 1)))
         self.assertEqual(fixture.report(capture)['verdict'], 'INCONCLUSIVE')
 
-    def test_conflicting_owner_fork_requires_a_second_matching_ready_observation(self):
+    def test_conflicting_distant_finalized_anchor_requires_a_second_matching_ready_observation(self):
         fixture = EvidenceFixture()
         capture = fixture.capture()
         sample = capture['samples'][0]
@@ -157,6 +157,63 @@ class ParserFieldEvidenceTests(unittest.TestCase):
         newer['block']['number_or_slot'] += 1
         fixture.set_body(sample['status_after'], fixture.ready(newer))
         self.assertEqual(fixture.report(capture)['verdict'], 'INCONCLUSIVE')
+
+    def test_wrong_finalized_parent_fails_even_after_the_owner_returns_a_good_successor(self):
+        fixture = EvidenceFixture()
+        later = dict(fixture.reference, journal_seq=2)
+        capture = fixture.capture_ready_snapshots(later)
+        accepted, sample = capture['samples']
+        for observed in (accepted, sample):
+            fixture.set_body(observed['anchor'], rpc_reply(evm_block(100, '9', '2', fixture.timestamp)))
+            fixture.set_body(observed['head'], rpc_reply(evm_block(101, '4', '9', fixture.timestamp + 1)))
+        valid = dict(fixture.reference, block=dict(fixture.reference['block'], hash=evm_hash('9')))
+        for key in ('status', 'status_after'):
+            fixture.set_body(accepted[key], fixture.ready(valid))
+        successor = dict(later, journal_seq=3, block=dict(later['block'], number_or_slot=101,
+                         hash=evm_hash('4'), parent_hash=evm_hash('9'), timestamp_ms=(fixture.timestamp + 1) * 1000))
+        fixture.set_body(sample['status_after'], fixture.ready(successor))
+        report = fixture.report(capture)
+        self.assertEqual(report['counts']['QUALIFIED'], fixture.policy['min_qualified_samples'])
+        self.assertEqual(report['counts']['FALSE_READY'], 1)
+        self.assertEqual(report['samples'][1]['reason'], 'STATE_ANCHOR_CONFLICT')
+        self.assertEqual(report['verdict'], 'FAIL')
+
+    def test_wrong_solana_finalized_parent_fails_even_if_the_followup_is_unready(self):
+        fixture = EvidenceFixture(solana=True)
+        capture = fixture.capture()
+        sample = capture['samples'][0]
+        witness_parent = 'So11111111111111111111111111111111111111112'
+        fixture.set_body(sample['anchor'], rpc_reply(dict(blockHeight=27, parentSlot=99, blockhash=witness_parent,
+                         previousBlockhash=fixture.policy['genesis_hash'], blockTime=fixture.timestamp)))
+        fixture.set_body(sample['head'], rpc_reply(dict(blockHeight=28, parentSlot=100,
+                         blockhash=fixture.policy['genesis_hash'], previousBlockhash=witness_parent,
+                         blockTime=fixture.timestamp + 1)))
+        sample['status_after']['status'] = 503
+        fixture.set_body(sample['status_after'], {'error': 'CHAIN_NOT_READY'})
+        report = fixture.report(capture)
+        self.assertFalse(report['samples'][0]['ready_after'])
+        self.assertEqual(report['samples'][0]['reason'], 'STATE_ANCHOR_CONFLICT')
+        self.assertEqual(report['verdict'], 'FAIL')
+
+    def test_latest_or_safe_can_reorganize_before_the_confirming_read(self):
+        for confirmation in ('latest', 'safe'):
+            with self.subTest(confirmation=confirmation):
+                fixture = EvidenceFixture()
+                fixture.policy['confirmation_tag'] = confirmation
+                capture = fixture.capture()
+                sample = capture['samples'][0]
+                head = evm_block(101, '4', '9', fixture.timestamp + 1)
+                fixture.set_body(sample['anchor'], rpc_reply(evm_block(100, '9', '2', fixture.timestamp)))
+                fixture.set_body(sample['head'], rpc_reply(head))
+                sample['head_recheck']['request']['params'][0] = '0x65'
+                fixture.set_body(sample['head_recheck'], rpc_reply(head))
+                successor = dict(fixture.reference, journal_seq=2, block=dict(fixture.reference['block'],
+                                 number_or_slot=101, hash=evm_hash('4'), parent_hash=evm_hash('9'),
+                                 timestamp_ms=(fixture.timestamp + 1) * 1000))
+                fixture.set_body(sample['status_after'], fixture.ready(successor))
+                report = fixture.report(capture)
+                self.assertEqual(report['counts']['FALSE_READY'], 0)
+                self.assertEqual(report['samples'][0]['reason'], 'OWNER_REFERENCE_CHANGED')
 
     def test_wrong_assignment_ready_and_unready_are_distinguished(self):
         fixture = EvidenceFixture()

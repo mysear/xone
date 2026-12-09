@@ -346,7 +346,7 @@ python3.11 -B integration/tools/acceptance/parser_field_sampler.py replay \
 
 采集使用与 Parser 服务端证书 SAN 匹配的 HTTPS 地址，客户端证书、私钥和批准的 CA 三项一并提供。见证 RPC 使用独立连接和常规证书验证，Parser 的证书及 Bearer 只用于 Parser 请求。受控回环场景仍可使用显式 HTTP。离线复核只读取已固定摘要的政策和采集记录。
 
-采集目录以私有权限保存 `capture.json` 和 `report.json`。离线入口从原请求、响应、墙钟和单调计时复算报告。每次采样核对初次和复查的 ready 状态、独立头及对应的规范锚点。复查引用同一高度或见证头时，复用已有的独立响应。若复查引用窗口内的另一高度或槽位，原始采样保存该位置的额外独立响应 `anchor_after`。缺少对应见证时，推进的样本记为证据不足。EVM `latest` 和 `safe` 样本最后复读最初的见证头。相同写者和日志序号发布相互冲突的引用时记为错误 ready。报告单列合格、错误 ready、未就绪和证据不足。Solana 的槽位差单独展示，实际块差取已见证块的 `blockHeight`。
+采集目录以私有权限保存 `capture.json` 和 `report.json`。离线入口从原请求、响应、墙钟和单调计时复算报告。每次采样核对初次和复查的 ready 状态、独立头及对应的规范锚点。复查引用同一高度或见证头时，复用已有的独立响应。若复查引用窗口内的另一高度或槽位，原始采样保存该位置的额外独立响应 `anchor_after`。缺少对应见证时，推进的样本记为证据不足。EVM `latest` 和 `safe` 样本最后复读最初的见证头。相同写者和日志序号发布相互冲突的引用时记为错误 ready。独立 `finalized` 头或其可按父哈希直接验证的父块与首次 ready 冲突时，即使复查已恢复或不可用，仍记录这次错误 ready。报告单列合格、错误 ready、未就绪和证据不足。Solana 的槽位差单独展示，实际块差取已见证块的 `blockHeight`。
 
 EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settlement 的原生终局证据，以及现场接管、独立物理故障域和同一发布来源，分别按阶段门槛验收。
 
@@ -354,7 +354,7 @@ EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settl
 
 对首批八条链在同一获批 UTC 窗口并行采样。逐链政策仍固定确认层级、状态和见证年龄、落后块数以及最低合格样本数。采样前固定 `version: 1`、`scope: FIELD_PARSER_STEADY_STATE_SLO_PREFLIGHT` 的预先批准文件，包含 `manifest_sha256`、`targets_sha256`、`window` 与 `chains`。`window` 固定整数 `start_unix_ms`、`end_unix_ms` 和 `min_common_overlap_ms`。`chains` 以 `chain_key` 为键，每项固定 `policy_sha256`、`max_sample_gap_ms` 和 `min_common_qualified_samples`。每条链至少安排四次采样，为共同区间两侧留出观测点。
 
-采集本机输入以 `chain_key` 为键，每项填写 `policy`、`parser_url_file`、`witness_url_file`、`parser_token_file`、`parser_tls_ca_file`、`parser_tls_cert_file` 及 `parser_tls_key_file` 路径，`parser_token_file` 可为 `null`。每个 URL 文件只含一行地址，路径相对输入文件解析。八个进程在批准的时钟窗口内调度请求。采集目录留存各链原始响应与 `capture-index.json` 摘要。
+采集本机输入以 `chain_key` 为键，每项填写 `policy`、`parser_url_file`、`witness_url_file`、`parser_token_file`、`parser_tls_ca_file`、`parser_tls_cert_file` 及 `parser_tls_key_file` 路径，`parser_token_file` 可为 `null`。每个 URL 文件只含一行地址，路径相对输入文件解析。启动八个进程前，采集器根据样本数量、允许间隔和时钟不确定性检查共同区间及窗口两端是否有足够的覆盖。通过预检后，进程在批准的时钟窗口内调度请求。采集目录留存各链原始响应与 `capture-index.json` 摘要。
 
 ```sh
 python3.11 -B integration/tools/acceptance/parser_field_slo_collect.py \

@@ -26,6 +26,7 @@
 
 | 封版待办 | 负责人协调的输入 | 复核结果 |
 |---|---|---|
+| Solana Bank 长期留存 | 保留 Agave 导出器的目录预算，明确外接导出器与两套 Rust Parser 的引用交接和回收路径。 | 长时间导出可持续推进，保护仍被任一实例持有的原始文件，引用状态不可确认时保留。 |
 | Solana 剩余三个主网组合 | 获批 Raydium CPMM、Raydium CLMM 和 Orca 池清单，符合当前主网版本要求的已同步节点，同节点 Yellowstone 和父子冻结 Bank，独立 finalized RPC。合并三协议与动态交接时，为被扩展的协议另批准一个同系列池。 | 重建每个 Bank 并核对连续发布、状态和范围交接。 |
 | Base Slipstream 旧固定窗口 | 由覆盖两高度的归档节点取得块 `48157126` 的 MessagePasser 证明、`48157130` 的池和依赖状态证明。先将 EIP-1186 原始证明与固定块状态根核对。 | 复验历史固定回归。已计入 13/16 的活跃 Slipstream 窗口有独立证据。 |
 | 接管与独立故障域 | [预检通过的候选清单生成入口](deploy/kubernetes/README.md)、获批现场部署、存储和进程原件、独立检查点归档、Kafka 与 PostgreSQL 恢复原件、可用区故障记录，以及正常 owner、备主和 Router 的原始发布回执 | 核对故障前后的租约、旧主隔离、历史缺口、恢复写入和 Router 消费。将现场原件绑定同一候选与物理日志。 |
@@ -843,6 +844,14 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 同一 Linux release 候选在隔离 PostgreSQL 和 Kafka 上执行了六项本地故障检查。实际接管耗时 9.658 秒。源停顿时旧作用域撤销，同盘重启保留历史缺口，备用写者接管后发布后续块。旧主恢复运行后仍遭隔离。两个 Router 的 19 条私有观测中有 14 条就绪与 5 条撤权拒绝。两台 Router 在相同引用下游标一致，分叉替换最终提交到本地块 `108`，共同下一游标为 `43`。候选进程文件、工具摘要和报告生成窗口均通过核对。 [真实本地故障报告](integration/artifacts/local/parser-round84/local-faults/run/fault-report.json) · [本轮执行记录](integration/artifacts/local/parser-round84/local-faults/run/runner.json)
 
 69 项候选清单、解析封版、快照与 Router 定向回归通过。独立复验确认同候选本地故障检查通过，主网窗口保留 13/16，候选回放汇总为 `INCONCLUSIVE`。Solana 三个主网组合及范围交接、Base Slipstream 旧窗证明、现场跨区故障和八链同窗 SLO 仍待封版。 [独立复验](integration/artifacts/local/parser-round84/acceptance/independent-result.json) · [定向回归](integration/artifacts/local/parser-round84/acceptance/regressions.log)
+
+### 解析阶段集中验收第八十五轮（2026-12-09）
+
+独立 finalized 头或可按父哈希直接核实的父块证实首次响应错误时，SLO 计入错误 ready，即使 Parser 复查已更正或转为未就绪。`latest`、`safe` 和缺少直接祖先证据的历史锚点保留相应复查判定。八链采集预检按批准的采样数、最大间隔和时钟不确定性拒绝无法覆盖共同区间或窗口两端的安排。 [原始响应复验](integration/tools/acceptance/parser_field_evidence.py) · [采集预检](integration/tools/acceptance/parser_field_slo_collect.py)
+
+集中运行 332 项 Parser 采集、现场证据和封版回归，318 项通过，14 项按 Linux 或显式环境条件跳过。EVM 错误初次响应随后更正、Solana 跨跳槽父块冲突后不可用、合法时钟窗口和不可达日程均通过。 [回归日志](integration/artifacts/local/parser-round85/field-regressions.log)
+
+本轮未收到新增封版原件，主网组合仍为 13/16。部署审查确认 Solana Bank 外接导出器只支持本地引用读取，正式部署的两套 Rust Parser 通过 mTLS 分别暴露各自状态。长期回收需要同时保护两个实例保留的引用，并用当前写者已提交槽位约束候选文件。现有目录预算和人工授权保留流程继续适用。此项归入解析阶段，同三组合主网取证、旧 Slipstream 证明、跨区故障和八链 SLO 一起保留在解析排期。 [导出器回收约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#wal-checkpoint-and-whole-segment-retention) · [部署契约](deploy/kubernetes/README.md)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

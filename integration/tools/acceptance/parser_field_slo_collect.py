@@ -57,6 +57,16 @@ def sample_window(plan, inputs):
             'FIELD_SLO_COLLECTION_WINDOW_NOT_AVAILABLE')
     require(all((policy['sample_count'] - 1) * policy['interval_ms'] < end - start
                 for policy, _, _ in inputs.values()), 'FIELD_SLO_COLLECTION_WINDOW_TOO_SHORT')
+    duration = approved['end_unix_ms'] - approved['start_unix_ms']
+    for chain, (policy, _, _) in inputs.items():
+        max_gap = plan['chains'][chain]['max_sample_gap_ms']
+        clock_margin = 2 * policy['clock_uncertainty_ms']
+        # Replay bounds wall-clock spacing and excludes uncertainty at both coverage edges.
+        max_coverage = (policy['sample_count'] - 1) * (max_gap - clock_margin) - clock_margin
+        require(policy['interval_ms'] <= max_gap
+                and max_coverage >= approved['min_common_overlap_ms']
+                and max_coverage + 2 * max_gap >= duration,
+                'FIELD_SLO_COLLECTION_WINDOW_INFEASIBLE')
     return SampleWindow(monotonic + (start - wall_ms) / 1000, monotonic + (end - wall_ms) / 1000, start, end)
 
 
@@ -142,8 +152,11 @@ def main():
     args = cli.parse_args()
     try:
         result = collect_all(args.preflight, args.preflight_sha256, args.inputs, args.output)
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        print('Parser SLO collection inputs or schedule rejected.', file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        if str(error) == 'FIELD_SLO_COLLECTION_WINDOW_INFEASIBLE':
+            print('Approved Parser SLO sample policy cannot cover the required window and spacing.', file=sys.stderr)
+        else:
+            print('Parser SLO collection inputs or schedule rejected.', file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130
