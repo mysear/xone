@@ -11,6 +11,7 @@ const EMPTY_REPLACEMENT_TOPIC: &str = "test.rust-replacement-cold";
 const OLD_GENERATION_REVOCATION_TOPIC: &str = "test.rust-old-generation-revocation";
 const COMMITTED_HISTORY_GAPS_TOPIC: &str = "test.rust-committed-history-gaps";
 const BASELINE_PAYLOAD_TOPIC: &str = "test.rust-baseline-payload-capacity";
+const EXPIRED_FLOOR_TOPIC: &str = "test.rust-expired-committed-floor";
 
 fn configure_authority(cfg: &mut ConfigSnapshot, instance: String, topics: &[(&Chain, &str)]) {
     let dsn_path =
@@ -58,6 +59,93 @@ async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
     takeover_tail(parser, FINALIZED_TAKEOVER_TOPIC)
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Kafka with test.rust-expired-committed-floor"]
+async fn finalized_rpc_cold_fully_expired_journal_recovers_exact_floor() {
+    use rdkafka::{admin::{AdminClient, AdminOptions}, client::DefaultClientContext, Offset, TopicPartitionList};
+    use xone_kafka_transport::{consumer_topic_id, owner_replay_tail_with_topic_id};
+
+    let unique = format!("expired-floor-{}", std::process::id());
+    let (chain, source, rpc) = provider(&unique, 0, 70).await;
+    let (mut config, owner_path) = configuration(vec![chain.clone()]);
+    configure_authority(&mut config, unique.clone(), &[(&chain, EXPIRED_FLOOR_TOPIC)]);
+    config.config.journal.request_timeout_ms = 30_000;
+    config.config.startup.max_baseline_age_ms = 120_000;
+    let connection = config.config.journal.kafka.connection(&config.root).unwrap();
+    let max_payload = config.config.journal.max_payload_bytes;
+    let timeout = Duration::from_secs(8);
+    let owner = Parser::new(config.clone()).unwrap();
+    source.slot.store(103, Ordering::Release);
+    owner.start().await.unwrap();
+    source.slot.store(106, Ordering::Release);
+    owner.reanchor(&chain, false).await.unwrap();
+    let previously_served = owner.current(&chain.key).unwrap();
+    assert_eq!(previously_served.reference.block.number_or_slot, 106);
+    assert_eq!(previously_served.history_gaps, vec![Gap {
+        from: 104, to: 105, reason: "FINALIZED_RPC_HISTORY_GAP".into(),
+    }]);
+    owner.close().await;
+    drop(owner);
+
+    let physical = config.config.journal.kafka.connection(&config.root).unwrap();
+    let (topic_id, revoked) = tokio::task::spawn_blocking(move || {
+        let id = consumer_topic_id(&physical, EXPIRED_FLOOR_TOPIC, timeout).unwrap().unwrap();
+        let replay = owner_replay_tail_with_topic_id(
+            &physical, EXPIRED_FLOOR_TOPIC, max_payload, 128, timeout, None, Some(&id),
+        ).unwrap();
+        (id, replay.latest.unwrap())
+    }).await.unwrap();
+    assert_eq!(revoked.unit.kind, "ONLINE_SCOPE_REVOKED");
+    assert_eq!(revoked.unit.snapshot.reference.block, previously_served.reference.block);
+    assert_eq!(revoked.unit.snapshot.reference.journal_seq, previously_served.reference.journal_seq + 1);
+    assert_eq!(revoked.unit.snapshot.history_gaps, previously_served.history_gaps);
+
+    let admin: AdminClient<DefaultClientContext> = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", config.config.journal.kafka.brokers.join(","))
+        .create().unwrap();
+    let mut prune = TopicPartitionList::new();
+    let boundary = revoked.cursor.offset.checked_add(1).unwrap();
+    prune.add_partition_offset(EXPIRED_FLOOR_TOPIC, 0, Offset::Offset(boundary)).unwrap();
+    let clipped = admin.delete_records(
+        &prune, &AdminOptions::new().request_timeout(Some(timeout)).operation_timeout(Some(timeout)),
+    ).await.unwrap();
+    let partition = clipped.find_partition(EXPIRED_FLOOR_TOPIC, 0).unwrap();
+    partition.error().unwrap();
+    assert_eq!(partition.offset(), Offset::Offset(boundary));
+
+    let (_, new_path) = configuration(vec![chain.clone()]);
+    config.config.state.path = new_path.to_string_lossy().into();
+    config.config.control.instance_id = format!("{unique}-successor");
+    let cold = Parser::new(config).unwrap();
+    assert!(cold.stores[&chain.key].lock().unwrap().persisted_snapshot().unwrap().is_none());
+    assert!(cold.stores[&chain.key].lock().unwrap().prepared().unwrap().is_none());
+    source.slot.store(109, Ordering::Release);
+    cold.start().await.unwrap();
+    let resumed = cold.current(&chain.key).unwrap();
+    let mut expected_gaps = previously_served.history_gaps;
+    expected_gaps.push(Gap { from: 107, to: 108, reason: "HEAD_FIRST_HISTORY_DECOUPLED".into() });
+    assert_eq!(resumed.reference.block.number_or_slot, 109);
+    assert_eq!(resumed.reference.journal_seq, revoked.unit.snapshot.reference.journal_seq + 1);
+    assert!(resumed.reference.writer_epoch > revoked.unit.snapshot.reference.writer_epoch);
+    assert_eq!(resumed.history_gaps, expected_gaps);
+    assert_eq!(chain_status(&cold, &chain.key).await, StatusCode::OK);
+    let pinned_topic = topic_id.clone();
+    let latest = tokio::task::spawn_blocking(move || owner_replay_tail_with_topic_id(
+        &connection, EXPIRED_FLOOR_TOPIC, max_payload, 128, timeout, None, Some(&pinned_topic),
+    ).unwrap().latest.unwrap()).await.unwrap();
+    assert_eq!(latest.unit.snapshot, resumed);
+    assert_eq!(latest.position.unwrap().begin_offset, boundary);
+    println!("{}", json!({"topic_id": topic_id, "expired_through": boundary,
+        "previous": revoked.unit.snapshot.reference, "resumed": resumed.reference,
+        "history_gaps": resumed.history_gaps}));
+    cold.close().await;
+    rpc.abort();
+    let _ = rpc.await;
+    drop(cold);
+    std::fs::remove_dir_all(owner_path).unwrap();
+    std::fs::remove_dir_all(new_path).unwrap();
 }
 
 async fn history_gap_server(parser: &Parser, chain: &str) -> (String, tokio::task::JoinHandle<()>) {

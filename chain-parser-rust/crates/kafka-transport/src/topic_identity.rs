@@ -1,6 +1,7 @@
 use rdkafka::{
     bindings as kafka,
     client::{Client, ClientContext},
+    Offset, TopicPartitionList,
 };
 use std::{
     ffi::{CStr, CString},
@@ -70,6 +71,90 @@ pub(crate) fn verify<C: ClientContext>(
         return Err(err("KAFKA_TOPIC_ID_CHANGED"));
     }
     Ok(())
+}
+
+/// Read the leader's native ListOffsets result. The legacy watermark query
+/// has no isolation argument and cannot establish the last stable offset.
+pub(crate) fn list_offset<C: ClientContext>(
+    client: &Client<C>,
+    topic: &str,
+    which: Offset,
+    isolation: kafka::rd_kafka_IsolationLevel_t,
+    timeout: Duration,
+) -> Result<(i64, Option<i32>)> {
+    let mut request = TopicPartitionList::new();
+    request
+        .add_partition_offset(topic, 0, which)
+        .map_err(|_| err("KAFKA_WATERMARKS"))?;
+    let name = CString::new(topic).map_err(|_| err("KAFKA_TOPIC_CONFIG"))?;
+    let timeout_ms =
+        i32::try_from(timeout.as_millis().max(1)).map_err(|_| err("KAFKA_WATERMARKS"))?;
+    let native = client.native_ptr();
+    let no_error = kafka::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR;
+    // The queue owns the response event; its result and partition pointers
+    // remain borrowed until the numeric offset has been copied.
+    unsafe {
+        let queue = Native::new(
+            kafka::rd_kafka_queue_new(native),
+            kafka::rd_kafka_queue_destroy,
+        )
+        .ok_or_else(|| err("KAFKA_WATERMARKS"))?;
+        let options = Native::new(
+            kafka::rd_kafka_AdminOptions_new(
+                native,
+                kafka::rd_kafka_admin_op_t::RD_KAFKA_ADMIN_OP_LISTOFFSETS,
+            ),
+            kafka::rd_kafka_AdminOptions_destroy,
+        )
+        .ok_or_else(|| err("KAFKA_WATERMARKS"))?;
+        let mut ignored = [0; 128];
+        if kafka::rd_kafka_AdminOptions_set_request_timeout(
+            options.as_ptr(),
+            timeout_ms,
+            ignored.as_mut_ptr(),
+            ignored.len(),
+        ) != no_error
+        {
+            return Err(err("KAFKA_WATERMARKS"));
+        }
+        let isolation_error = Native::new(
+            kafka::rd_kafka_AdminOptions_set_isolation_level(options.as_ptr(), isolation),
+            kafka::rd_kafka_error_destroy,
+        );
+        if isolation_error.is_some() {
+            return Err(err("KAFKA_WATERMARKS"));
+        }
+        kafka::rd_kafka_ListOffsets(native, request.ptr(), options.as_ptr(), queue.as_ptr());
+        let event = Native::new(
+            kafka::rd_kafka_queue_poll(queue.as_ptr(), timeout_ms),
+            kafka::rd_kafka_event_destroy,
+        )
+        .ok_or_else(|| err("KAFKA_WATERMARKS"))?;
+        if kafka::rd_kafka_event_error(event.as_ptr()) != no_error {
+            return Err(err("KAFKA_WATERMARKS"));
+        }
+        let response = kafka::rd_kafka_event_ListOffsets_result(event.as_ptr());
+        if response.is_null() {
+            return Err(err("KAFKA_WATERMARKS"));
+        }
+        let mut count = 0;
+        let results = kafka::rd_kafka_ListOffsets_result_infos(response, &mut count);
+        if count != 1 || results.is_null() || (*results).is_null() {
+            return Err(err("KAFKA_WATERMARKS"));
+        }
+        let partition = kafka::rd_kafka_ListOffsetsResultInfo_topic_partition(*results);
+        let row = partition.as_ref().ok_or_else(|| err("KAFKA_WATERMARKS"))?;
+        if row.err != no_error
+            || row.topic.is_null()
+            || CStr::from_ptr(row.topic) != name.as_c_str()
+            || row.partition != 0
+            || row.offset < 0
+        {
+            return Err(err("KAFKA_WATERMARKS"));
+        }
+        let epoch = kafka::rd_kafka_topic_partition_get_leader_epoch(partition);
+        Ok((row.offset, (epoch >= 0).then_some(epoch)))
+    }
 }
 
 pub(crate) fn describe<C: ClientContext>(

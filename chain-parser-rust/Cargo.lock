@@ -2843,6 +2843,8 @@ name = "xone-control"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
@@ -2924,6 +2926,7 @@ dependencies = [
  "hex",
  "httpdate",
  "prost",
+ "rdkafka",
  "reqwest",
  "ring",
  "rocksdb",

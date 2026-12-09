@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xone_config::{Chain, ConfigSnapshot};
-use xone_control::{BaselineStamp, Lease, Postgres};
+use xone_control::{BaselineStamp, JournalRecoveryFloor, Lease, Postgres};
 use xone_domain::{err, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::{
     check_baseline_capacity, encode_unit, owner_replay_from_anchor_with_topic_id,
@@ -14,6 +14,7 @@ use xone_kafka_transport::{
 pub struct Writer {
     pub lease: Lease,
     producer: Option<KafkaProducer>,
+    topic_id: String,
     floor: Option<SnapshotRef>,
     floor_evidence: Option<(String, Vec<Gap>, Option<HistoryGapArchiveRef>)>,
     opened_gap_archive: Option<(SnapshotRef, Cursor, HistoryGapArchiveRef)>,
@@ -60,10 +61,13 @@ fn check_retained_journal_floor(
 
 fn check_restored_gap_floor(
     archived: &(SnapshotRef, Cursor),
-    latest: Option<(&SnapshotRef, &Cursor)>,
+    retained: Option<(&SnapshotRef, &Cursor)>,
+    expired: Option<&(JournalRecoveryFloor, Cursor)>,
 ) -> Result<()> {
     let (reference, cursor) = archived;
-    let (tail, position) = latest.ok_or_else(|| err("HISTORY_GAP_ARCHIVE_JOURNAL_CONFLICT"))?;
+    let (tail, position) = retained
+        .or_else(|| expired.map(|(proof, position)| (&proof.reference, position)))
+        .ok_or_else(|| err("HISTORY_GAP_ARCHIVE_JOURNAL_CONFLICT"))?;
     if check_retained_journal_floor(0, Some(reference), tail).is_err()
         || position.topic != cursor.topic
         || position.partition != cursor.partition
@@ -127,6 +131,18 @@ fn revocation_predecessor(unit: &Unit) -> Result<Snapshot> {
         .filter(|sequence| *sequence != 0)
         .ok_or_else(|| err("REVOCATION_FLOOR_MISMATCH"))?;
     Ok(predecessor)
+}
+
+fn projected_floor(unit: &Unit, cursor: &Cursor, topic_id: &str) -> JournalRecoveryFloor {
+    JournalRecoveryFloor {
+        reference: unit.snapshot.reference.clone(),
+        kind: unit.kind.clone(),
+        source: unit.snapshot.source.clone(),
+        history_gaps: unit.snapshot.history_gaps.clone(),
+        history_gap_archive: unit.snapshot.history_gap_archive.clone(),
+        topic_id: topic_id.to_owned(),
+        next_offset: cursor.offset,
+    }
 }
 
 impl Writer {
@@ -261,10 +277,42 @@ impl Writer {
                 matched,
                 fully_clipped,
             } = replay;
+            let topic = cfg.config.journal.kafka.topics.get(&chain.key)
+                .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
+            let (producer, expired_floor) = if fully_clipped && previous.is_none()
+                && pending.is_none() && lease.journal_seq != 0
+            {
+                let proof = tokio::time::timeout(budget, async {
+                    pg.bind_journal_topic(&lease, topic, &topic_id, false).await?;
+                    pg.journal_recovery_floor(&lease, topic, &topic_id).await?
+                        .ok_or_else(|| err("JOURNAL_COMMITTED_FLOOR_MISSING"))
+                }).await.map_err(|_| err("CONTROL_DEADLINE"))??;
+                let next_offset = proof.next_offset;
+                let fenced = tokio::task::spawn_blocking(move || {
+                    producer.verify_fully_expired_floor(next_offset)?;
+                    Ok::<_, xone_domain::Error>(producer)
+                }).await.map_err(|_| err("KAFKA_INIT_TASK"))??;
+                let unchanged = tokio::time::timeout(budget, pg.journal_recovery_floor(&lease, topic, &topic_id))
+                    .await.map_err(|_| err("CONTROL_DEADLINE"))??;
+                if unchanged.as_ref() != Some(&proof) {
+                    return Err(err("JOURNAL_COMMITTED_FLOOR_CONFLICT"));
+                }
+                let position = Cursor {
+                    topic: topic.clone(),
+                    partition: 0,
+                    offset: proof.next_offset,
+                };
+                (fenced, Some((proof, position)))
+            } else {
+                (producer, None)
+            };
             if let Some(archived) = &archived_gap_floor {
                 check_restored_gap_floor(
                     archived,
-                    latest.as_ref().map(|row| (&row.unit.snapshot.reference, &row.cursor)),
+                    latest
+                        .as_ref()
+                        .map(|row| (&row.unit.snapshot.reference, &row.cursor)),
+                    expired_floor.as_ref(),
                 )?;
             }
             let latest_progress = latest.as_ref().map(|row| (row.unit.snapshot.reference.journal_seq, row.cursor.offset));
@@ -283,24 +331,26 @@ impl Writer {
                 // PG can allocate a generation before Kafka commits, and Kafka can
                 // commit before PG projects the sequence. Compare PG's committed
                 // sequence and the exact local commitment before any recovery write.
-                let floor = recovery_journal_floor(
-                    lease.journal_seq,
-                    previous.as_ref(),
-                    latest_reference,
-                    fully_clipped,
-                    pending.is_some(),
-                )?
-                .cloned();
-                let allow_initialize = may_bind_journal_topic(
-                    lease.journal_seq,
-                    previous.as_ref(),
-                    latest_reference,
-                    fully_clipped,
-                    pending.is_some(),
-                );
-                let topic = cfg.config.journal.kafka.topics.get(&chain.key)
-                    .ok_or_else(|| err("KAFKA_TOPIC_CONFIG"))?;
-                pg.bind_journal_topic(&lease, topic, &topic_id, allow_initialize).await?;
+                let floor = if let Some((floor, _)) = &expired_floor {
+                    Some(floor.reference.clone())
+                } else {
+                    let floor = recovery_journal_floor(
+                        lease.journal_seq,
+                        previous.as_ref(),
+                        latest_reference,
+                        fully_clipped,
+                        pending.is_some(),
+                    )?.cloned();
+                    let allow_initialize = may_bind_journal_topic(
+                        lease.journal_seq,
+                        previous.as_ref(),
+                        latest_reference,
+                        fully_clipped,
+                        pending.is_some(),
+                    );
+                    pg.bind_journal_topic(&lease, topic, &topic_id, allow_initialize).await?;
+                    floor
+                };
                 // A prepare from a previous assignment can never be applied
                 // or republished by the new assignment, even if it committed.
                 let pending = if let Some(intent) = pending {
@@ -324,7 +374,9 @@ impl Writer {
                     snapshot.history_gaps.clone(),
                     snapshot.history_gap_archive.clone(),
                 )
-            });
+            }).or_else(|| expired_floor.as_ref().map(|(row, _)| (
+                row.source.clone(), row.history_gaps.clone(), row.history_gap_archive.clone(),
+            )));
             let opened_gap_archive = observed_floor
                 .filter(|row| {
                     latest_current_assignment
@@ -338,7 +390,18 @@ impl Writer {
                     snapshot.history_gap_archive.as_ref().map(|archive| {
                         (snapshot.reference.clone(), row.cursor.clone(), archive.clone())
                     })
-                });
+                }).or_else(|| expired_floor.as_ref().and_then(|(row, position)| {
+                    if row.reference.owner_service != lease.owner_service
+                        || row.reference.owner_assignment_version != lease.assignment
+                    {
+                        return None;
+                    }
+                    row.history_gap_archive.as_ref().map(|archive| (
+                        row.reference.clone(),
+                        position.clone(),
+                        archive.clone(),
+                    ))
+                }));
             let mut recovery = None;
             let mut retry = None;
             if let Some(p) = pending {
@@ -369,7 +432,8 @@ impl Writer {
                             }
                             // Kafka committed before the previous owner could project the
                             // sequence. Use the proven cursor without a second Kafka write.
-                            tokio::time::timeout(budget, pg.commit_revocation(&lease, &predecessor.reference))
+                            let projected = projected_floor(&proof.unit, &proof.cursor, &topic_id);
+                            tokio::time::timeout(budget, pg.project_revocation(&lease, &predecessor.reference, topic, &projected))
                                 .await
                                 .map_err(|_| err("CONTROL_DEADLINE"))??;
                         }
@@ -400,6 +464,7 @@ impl Writer {
             let mut writer = Self {
                 lease,
                 producer: Some(producer),
+                topic_id,
                 floor,
                 floor_evidence,
                 opened_gap_archive,
@@ -619,13 +684,14 @@ impl Writer {
         .map_err(|_| err("KAFKA_PUBLISH_TASK"))?;
         self.producer = Some(producer);
         let cursor = result?;
+        let projected = projected_floor(&unit, &cursor, &self.topic_id);
         tokio::time::timeout(
             Duration::from_millis(cfg.config.control.renewal_ms),
             async {
                 if let Some(predecessor) = &predecessor {
-                    pg.commit_revocation(&self.lease, predecessor).await
+                    pg.project_revocation(&self.lease, predecessor, &cursor.topic, &projected).await
                 } else {
-                    pg.committed(&self.lease, &unit.snapshot.reference).await
+                    pg.project_committed(&self.lease, &cursor.topic, &projected).await
                 }
             },
         )
@@ -814,7 +880,7 @@ fn restored_gap_floor_requires_a_matching_or_later_retained_commit() {
         offset: 5,
     };
     let archive = (reference.clone(), cursor.clone());
-    assert!(check_restored_gap_floor(&archive, Some((&reference, &cursor))).is_ok());
+    assert!(check_restored_gap_floor(&archive, Some((&reference, &cursor)), None).is_ok());
 
     let mut later = reference.clone();
     later.journal_seq += 1;
@@ -822,7 +888,7 @@ fn restored_gap_floor_requires_a_matching_or_later_retained_commit() {
         offset: cursor.offset + 1,
         ..cursor.clone()
     };
-    assert!(check_restored_gap_floor(&archive, Some((&later, &later_cursor))).is_ok());
+    assert!(check_restored_gap_floor(&archive, Some((&later, &later_cursor)), None).is_ok());
     let newer_archive = (later.clone(), later_cursor.clone());
     for tail in [
         None,
@@ -830,11 +896,58 @@ fn restored_gap_floor_requires_a_matching_or_later_retained_commit() {
         Some((&later, &cursor)),
     ] {
         assert_eq!(
-            check_restored_gap_floor(&newer_archive, tail).unwrap_err().0,
+            check_restored_gap_floor(&newer_archive, tail, None).unwrap_err().0,
             "HISTORY_GAP_ARCHIVE_JOURNAL_CONFLICT"
         );
     }
-    assert!(check_restored_gap_floor(&archive, Some((&later, &cursor))).is_err());
+    assert!(check_restored_gap_floor(&archive, Some((&later, &cursor)), None).is_err());
+}
+
+#[test]
+fn restored_gap_floor_accepts_verified_expired_commit_at_exact_position() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let cursor = Cursor {
+        topic: "canonical".into(),
+        partition: 0,
+        offset: 5,
+    };
+    let floor = JournalRecoveryFloor {
+        reference: snapshot.reference,
+        kind: "ONLINE_BASELINE_COMMIT".into(),
+        source: snapshot.source,
+        history_gaps: snapshot.history_gaps,
+        history_gap_archive: snapshot.history_gap_archive,
+        topic_id: "01000000000000000000000000000000".into(),
+        next_offset: cursor.offset,
+    };
+    let archive = (floor.reference.clone(), cursor.clone());
+    let verified = (floor, cursor.clone());
+    assert!(check_restored_gap_floor(&archive, None, Some(&verified)).is_ok());
+
+    let mut conflicting_reference = archive.0.clone();
+    conflicting_reference.block.hash.push('0');
+    let mismatches = [
+        (conflicting_reference, cursor.clone()),
+        (
+            archive.0.clone(),
+            Cursor { topic: "other".into(), ..cursor.clone() },
+        ),
+        (
+            archive.0.clone(),
+            Cursor { partition: 1, ..cursor.clone() },
+        ),
+        (
+            archive.0.clone(),
+            Cursor { offset: cursor.offset + 1, ..cursor },
+        ),
+    ];
+    for mismatch in mismatches {
+        assert_eq!(
+            check_restored_gap_floor(&mismatch, None, Some(&verified)).unwrap_err().0,
+            "HISTORY_GAP_ARCHIVE_JOURNAL_CONFLICT"
+        );
+    }
 }
 
 #[test]

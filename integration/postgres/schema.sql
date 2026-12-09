@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS xone.chain_lease (
  canonical_epoch bigint NOT NULL DEFAULT 1,
  journal_seq bigint NOT NULL DEFAULT 0
 );
+-- Writers install recovery evidence alongside the exact committed sequence.
+-- Older rows keep NULL until a new publication supplies that evidence.
+ALTER TABLE xone.chain_lease
+ ADD COLUMN IF NOT EXISTS journal_recovery_floor jsonb;
 CREATE TABLE IF NOT EXISTS xone.control_audit (
  id bigserial PRIMARY KEY,
  chain_key text NOT NULL,

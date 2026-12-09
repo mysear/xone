@@ -86,23 +86,28 @@ func OpenKafka(ctx context.Context, brokers []string, topic, transactionID strin
 }
 func (k *Kafka) Close() { k.client.Close() }
 func (k *Kafka) leader(ctx context.Context) (int32, error) {
+	partition, err := k.leaderPartition(ctx)
+	return partition.Leader, err
+}
+
+func (k *Kafka) leaderPartition(ctx context.Context) (kmsg.MetadataResponseTopicPartition, error) {
 	q := kmsg.NewPtrMetadataRequest()
 	q.AllowAutoTopicCreation = false
 	topic := k.Topic
 	q.Topics = []kmsg.MetadataRequestTopic{{Topic: &topic}}
 	raw, e := k.client.Request(ctx, q)
 	if e != nil {
-		return 0, errors.New("KAFKA_METADATA")
+		return kmsg.MetadataResponseTopicPartition{}, errors.New("KAFKA_METADATA")
 	}
 	r, ok := raw.(*kmsg.MetadataResponse)
 	if !ok || len(r.Topics) != 1 || r.Topics[0].Topic == nil || *r.Topics[0].Topic != k.Topic || r.Topics[0].ErrorCode != 0 || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].Partition != 0 || r.Topics[0].Partitions[0].ErrorCode != 0 {
-		return 0, errors.New("KAFKA_REQUIRES_SINGLE_PARTITION")
+		return kmsg.MetadataResponseTopicPartition{}, errors.New("KAFKA_REQUIRES_SINGLE_PARTITION")
 	}
 	if k.topicID != ([16]byte{}) && k.topicID != r.Topics[0].TopicID {
-		return 0, errors.New("KAFKA_TOPIC_ID_CHANGED")
+		return kmsg.MetadataResponseTopicPartition{}, errors.New("KAFKA_TOPIC_ID_CHANGED")
 	}
 	k.topicID = r.Topics[0].TopicID
-	return r.Topics[0].Partitions[0].Leader, nil
+	return r.Topics[0].Partitions[0], nil
 }
 
 func (k *Kafka) TopicID() string { return hex.EncodeToString(k.topicID[:]) }
@@ -171,6 +176,13 @@ func (k *Kafka) Publish(ctx context.Context, unit Unit, beforeCommit func(contex
 		k.client.Close()
 		return Cursor{}, errors.New("KAFKA_COMMIT_OUTCOME_UNKNOWN")
 	}
+	if k.requireTopicID {
+		if _, e = k.leader(ctx); e != nil {
+			k.sealed = true
+			k.client.Close()
+			return Cursor{}, e
+		}
+	}
 	return Cursor{k.Topic, 0, records[len(records)-1].Offset + 1}, nil
 }
 func (k *Kafka) offset(ctx context.Context, leader int32, timestamp int64) (int64, error) {
@@ -206,6 +218,51 @@ func (k *Kafka) fetchPartition(raw any, responseError string, requireTopicID boo
 		return nil, errors.New("KAFKA_FETCH_TOPIC_IDENTITY")
 	}
 	return &topic.Partitions[0], nil
+}
+
+// VerifyEmptyRetainedBoundary checks all three watermarks in one UUID-addressed
+// Fetch response. The caller must already have fenced the previous writer.
+func (k *Kafka) VerifyEmptyRetainedBoundary(ctx context.Context, end int64) error {
+	if err := k.RequireTopicID(); err != nil {
+		return err
+	}
+	before, err := k.leaderPartition(ctx)
+	if err != nil {
+		return err
+	}
+	if before.LeaderEpoch < 0 || before.Leader < 0 || end <= 0 {
+		return errors.New("KAFKA_RECOVERY_EMPTY_BOUNDARY_UNPROVEN")
+	}
+	request := kmsg.NewPtrFetchRequest()
+	request.ReplicaID = -1
+	request.IsolationLevel = 1
+	request.MaxBytes = 1
+	partition := kmsg.NewFetchRequestTopicPartition()
+	partition.Partition = 0
+	partition.CurrentLeaderEpoch = before.LeaderEpoch
+	partition.FetchOffset = end
+	partition.PartitionMaxBytes = 1
+	request.Topics = []kmsg.FetchRequestTopic{{Topic: k.Topic, TopicID: k.topicID, Partitions: []kmsg.FetchRequestTopicPartition{partition}}}
+	response, err := k.client.Broker(int(before.Leader)).Request(ctx, request)
+	if err != nil {
+		return errors.New("KAFKA_RECOVERY_EMPTY_BOUNDARY_UNPROVEN")
+	}
+	observed, err := k.fetchPartition(response, "KAFKA_RECOVERY_EMPTY_BOUNDARY_UNPROVEN", true)
+	if err != nil {
+		return err
+	}
+	if observed.ErrorCode != 0 || observed.LogStartOffset != end || observed.LastStableOffset != end ||
+		observed.HighWatermark != end || len(observed.RecordBatches) != 0 {
+		return errors.New("KAFKA_RECOVERY_EMPTY_BOUNDARY_MISMATCH")
+	}
+	after, err := k.leaderPartition(ctx)
+	if err != nil {
+		return err
+	}
+	if before.Leader != after.Leader || before.LeaderEpoch != after.LeaderEpoch {
+		return errors.New("KAFKA_RECOVERY_EMPTY_BOUNDARY_UNPROVEN")
+	}
+	return nil
 }
 
 // Tail scans a finite read_committed window after fencing, including aborted/control offsets.

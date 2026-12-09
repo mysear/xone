@@ -1,4 +1,7 @@
 mod postgres_tls;
+mod recovery_floor;
+
+pub use recovery_floor::JournalRecoveryFloor;
 
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 
@@ -470,7 +473,25 @@ impl Postgres {
         let row = self.write_result(&client, result, "CONTROL_LEASE_QUERY").await?;
         lease(row, &l.chain, &l.owner_service, l.assignment, &l.holder)
     }
-    pub async fn committed(&self, l: &Lease, r: &SnapshotRef) -> Result<()> {
+    pub async fn project_committed(
+        &self,
+        lease: &Lease,
+        topic: &str,
+        floor: &JournalRecoveryFloor,
+    ) -> Result<()> {
+        floor.validate(lease)?;
+        if floor.kind == "ONLINE_SCOPE_REVOKED" || floor.reference.writer_epoch != lease.writer_epoch {
+            return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
+        }
+        self.committed_projection(lease, &floor.reference, Some((topic, floor))).await
+    }
+
+    #[cfg(test)]
+    async fn committed(&self, l: &Lease, r: &SnapshotRef) -> Result<()> {
+        self.committed_projection(l, r, None).await
+    }
+
+    async fn committed_projection(&self, l: &Lease, r: &SnapshotRef, floor: Option<(&str, &JournalRecoveryFloor)>) -> Result<()> {
         if r.block.chain_key != l.chain
             || r.owner_service != l.owner_service
             || r.owner_assignment_version != l.assignment
@@ -479,18 +500,27 @@ impl Postgres {
         {
             return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
         }
+        let (floor_json, topic, topic_id) = recovery_floor::encode_projection(floor)?;
         let client = self.client().await?;
         let result = client.execute(
             "WITH owned AS (
                 SELECT chain_key FROM xone.chain_registry
                 WHERE chain_key=$1 AND owner_service=$7 AND assignment_version=$8 FOR SHARE
              )
-             UPDATE xone.chain_lease l SET journal_seq=GREATEST(l.journal_seq,$6)
+             UPDATE xone.chain_lease l SET journal_seq=GREATEST(l.journal_seq,$6),
+                journal_recovery_floor=CASE WHEN $9::text IS NOT NULL THEN $9::text::jsonb
+                  WHEN $6 > l.journal_seq THEN NULL ELSE l.journal_recovery_floor END
              FROM owned
              WHERE l.chain_key=owned.chain_key AND l.holder=$2 AND l.writer_epoch=$3
-               AND l.online_generation=$4 AND l.canonical_epoch=$5 AND l.expires_at>clock_timestamp()",
+               AND l.online_generation=$4 AND l.canonical_epoch=$5 AND l.expires_at>clock_timestamp()
+               AND ($9::text IS NULL OR (
+                 (l.journal_seq < $6 OR (l.journal_seq=$6 AND
+                    (l.journal_recovery_floor IS NULL OR l.journal_recovery_floor=$9::text::jsonb)))
+                 AND EXISTS (SELECT 1 FROM xone.chain_journal_binding b
+                    WHERE b.chain_key=l.chain_key AND b.topic_name=$10 AND b.topic_id=$11::text::uuid)))",
             &[&l.chain, &l.holder, &i(l.writer_epoch)?, &i(r.online_generation)?,
-              &i(r.canonical_epoch)?, &i(r.journal_seq)?, &l.owner_service, &i(l.assignment)?],
+              &i(r.canonical_epoch)?, &i(r.journal_seq)?, &l.owner_service, &i(l.assignment)?,
+              &floor_json, &topic, &topic_id],
         ).await;
         let changed = self.write_result(&client, result, "CONTROL_COMMIT_PROJECTION").await?;
         if changed != 1 {
@@ -501,8 +531,31 @@ impl Postgres {
 
     /// Project an exact, already committed Kafka revocation. The caller checks
     /// the immutable Unit against the committed predecessor on the bound topic.
-    pub async fn commit_revocation(&self, l: &Lease, predecessor: &SnapshotRef) -> Result<()> {
+    pub async fn project_revocation(
+        &self,
+        lease: &Lease,
+        predecessor: &SnapshotRef,
+        topic: &str,
+        floor: &JournalRecoveryFloor,
+    ) -> Result<()> {
+        floor.validate(lease)?;
+        let mut expected = predecessor.clone();
+        expected.journal_seq = u64::try_from(revocation_next_sequence(lease, predecessor)?)
+            .map_err(|_| err("CONTROL_VERSION_RANGE"))?;
+        if floor.kind != "ONLINE_SCOPE_REVOKED" || floor.reference != expected {
+            return Err(err("CONTROL_SCOPE_FENCE_MISMATCH"));
+        }
+        self.commit_revocation_projection(lease, predecessor, Some((topic, floor))).await
+    }
+
+    #[cfg(test)]
+    async fn commit_revocation(&self, l: &Lease, predecessor: &SnapshotRef) -> Result<()> {
+        self.commit_revocation_projection(l, predecessor, None).await
+    }
+
+    async fn commit_revocation_projection(&self, l: &Lease, predecessor: &SnapshotRef, floor: Option<(&str, &JournalRecoveryFloor)>) -> Result<()> {
         let next = revocation_next_sequence(l, predecessor)?;
+        let (floor_json, topic, topic_id) = recovery_floor::encode_projection(floor)?;
         let client = self.client().await?;
         let result = client
             .execute(
@@ -510,11 +563,17 @@ impl Postgres {
                     SELECT chain_key FROM xone.chain_registry
                     WHERE chain_key=$1 AND owner_service=$6 AND assignment_version=$7 FOR SHARE
                  )
-                 UPDATE xone.chain_lease l SET journal_seq=$9
+                 UPDATE xone.chain_lease l SET journal_seq=$9,
+                   journal_recovery_floor=CASE WHEN $10::text IS NOT NULL THEN $10::text::jsonb
+                     WHEN $9 > l.journal_seq THEN NULL ELSE l.journal_recovery_floor END
                  FROM owned
                  WHERE l.chain_key=owned.chain_key AND l.holder=$2 AND l.writer_epoch=$3
                    AND l.online_generation=$4 AND l.canonical_epoch=$5
-                   AND l.expires_at>clock_timestamp() AND l.journal_seq IN ($8,$9)",
+                   AND l.expires_at>clock_timestamp() AND l.journal_seq IN ($8,$9)
+                   AND ($10::text IS NULL OR (
+                     (l.journal_seq=$8 OR l.journal_recovery_floor IS NULL OR l.journal_recovery_floor=$10::text::jsonb)
+                     AND EXISTS (SELECT 1 FROM xone.chain_journal_binding b
+                        WHERE b.chain_key=l.chain_key AND b.topic_name=$11 AND b.topic_id=$12::text::uuid)))",
                 &[
                     &l.chain,
                     &l.holder,
@@ -525,6 +584,9 @@ impl Postgres {
                     &i(l.assignment)?,
                     &i(predecessor.journal_seq)?,
                     &next,
+                    &floor_json,
+                    &topic,
+                    &topic_id,
                 ],
             )
             .await;

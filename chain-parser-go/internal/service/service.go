@@ -444,6 +444,10 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 	revoked := store.ReorgRevoked()
 	if w := s.session(chain.Key); w != nil {
 		revoked = revoked || w.reorgUnresolved == "ONLINE_SCOPE_REVOKED"
+		if w.expiredFloor != nil && old.JournalSeq == 0 {
+			old = w.expiredFloor.Reference
+			oldHistoryGaps = w.expiredFloor.HistoryGaps
+		}
 	}
 	var snapshot domain.Snapshot
 	if s.source != nil {

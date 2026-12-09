@@ -20,7 +20,7 @@ type writerAuthority interface {
 	Renew(context.Context, control.Lease, uint64) (control.Lease, error)
 	Check(context.Context, control.Lease, uint64) error
 	AllocateBaseline(context.Context, control.Lease, domain.SnapshotRef) (control.Lease, error)
-	Committed(context.Context, control.Lease, domain.SnapshotRef) error
+	CommitWithRecoveryFloor(context.Context, control.Lease, string, control.JournalRecoveryFloor) error
 	Release(context.Context, control.Lease) error
 }
 type writerSession struct {
@@ -31,6 +31,7 @@ type writerSession struct {
 	cfg             *config.Snapshot
 	chain           config.Chain
 	floor           domain.SnapshotRef
+	expiredFloor    *control.JournalRecoveryFloor
 	takeover        bool
 	reorgUnresolved string
 	renewed         time.Time
@@ -119,22 +120,52 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 		}
 	}
 	var tail domain.SnapshotRef
+	var floorKind string
 	if latest != nil {
 		tail = latest.Snapshot.Reference
 		if _, e = pg.CheckJournalAssignment(kctx, lease, tail); e != nil {
 			return nil, e
 		}
-		if latest.Kind == "REORG_BEGIN" || latest.Kind == "ONLINE_SCOPE_REVOKED" {
-			session.reorgUnresolved = latest.Kind
-		}
+		floorKind = latest.Kind
 	}
-	session.floor, e = selectCommittedRecoveryFloor(lease.JournalSeq, local, tail, fullyExpired, pending != nil)
-	if e != nil {
-		return nil, e
+	coldExpired := lease.JournalSeq != 0 && local.JournalSeq == 0 && latest == nil && fullyExpired && pending == nil
+	if !coldExpired {
+		session.floor, e = selectCommittedRecoveryFloor(lease.JournalSeq, local, tail, fullyExpired, pending != nil)
+		if e != nil {
+			return nil, e
+		}
 	}
 	if e = pg.BindJournalTopic(kctx, lease, producer.Topic, producer.TopicID(),
 		canEstablishJournalBinding(lease.JournalSeq, local, tail, fullyExpired, pending != nil)); e != nil {
 		return nil, e
+	}
+	if coldExpired {
+		floor, err := pg.ReadJournalRecoveryFloor(kctx, lease, producer.Topic, producer.TopicID())
+		if err != nil {
+			return nil, err
+		}
+		if floor.HistoryGapArchive != nil {
+			return nil, errors.New("JOURNAL_RECOVERY_HISTORY_ARCHIVE_UNAVAILABLE")
+		}
+		// One broker transaction marker may follow the application COMMIT.
+		// Extra physical offsets make the projected floor insufficient.
+		end := floor.NextOffset + 1
+		if tailCursor.Offset != end {
+			return nil, errors.New("KAFKA_RECOVERY_EMPTY_BOUNDARY_MISMATCH")
+		}
+		if err := producer.VerifyEmptyRetainedBoundary(kctx, end); err != nil {
+			return nil, err
+		}
+		if err := pg.Check(kctx, lease, 0); err != nil {
+			return nil, err
+		}
+		session.floor, session.expiredFloor, floorKind = floor.Reference, &floor, floor.Kind
+		s.log.Event("info", "expired_journal_recovery_floor_verified", map[string]any{
+			"chain_key": ch.Key, "journal_seq": floor.Reference.JournalSeq, "offset": end,
+		})
+	}
+	if floorKind == "REORG_BEGIN" || floorKind == "ONLINE_SCOPE_REVOKED" {
+		session.reorgUnresolved = floorKind
 	}
 	session.store.SetAuthorityDeadline(acquireStarted.Add(time.Duration(s.cfg.Config.Control.LeaseTTLMS) * time.Millisecond))
 	if pending != nil {
@@ -188,7 +219,7 @@ func selectCommittedRecoveryFloor(committedSeq uint64, local, tail domain.Snapsh
 		}
 		expectsCommittedHistory := committedSeq != 0
 		if local.JournalSeq != committedSeq || fullyExpired != expectsCommittedHistory {
-			return domain.SnapshotRef{}, errors.New("JOURNAL_COMMITTED_FLOOR_MISSING")
+			return domain.SnapshotRef{}, control.ErrCommittedRecoveryFloorMissing
 		}
 		return local, nil
 	}
@@ -308,7 +339,12 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 	if e = w.pg.Check(ctx, w.lease, 0); e != nil {
 		return e
 	}
-	if e = w.pg.Committed(ctx, w.lease, unit.Snapshot.Reference); e != nil {
+	snapshot := unit.Snapshot
+	floor := control.JournalRecoveryFloor{
+		Reference: snapshot.Reference, Kind: unit.Kind, Source: snapshot.Source, HistoryGaps: snapshot.HistoryGaps,
+		HistoryGapArchive: snapshot.HistoryGapArchive, TopicID: w.kafka.TopicID(), NextOffset: cursor.Offset,
+	}
+	if e = w.pg.CommitWithRecoveryFloor(ctx, w.lease, cursor.Topic, floor); e != nil {
 		return e
 	}
 	if e = w.store.ApplyPreparedScope(cursor, gate); e != nil {

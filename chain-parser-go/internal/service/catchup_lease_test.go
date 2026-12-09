@@ -29,7 +29,7 @@ func (*catchupAuthority) Check(context.Context, control.Lease, uint64) error { r
 func (*catchupAuthority) AllocateBaseline(context.Context, control.Lease, domain.SnapshotRef) (control.Lease, error) {
 	panic("unused")
 }
-func (*catchupAuthority) Committed(context.Context, control.Lease, domain.SnapshotRef) error {
+func (*catchupAuthority) CommitWithRecoveryFloor(context.Context, control.Lease, string, control.JournalRecoveryFloor) error {
 	return nil
 }
 func (*catchupAuthority) Release(context.Context, control.Lease) error { return nil }

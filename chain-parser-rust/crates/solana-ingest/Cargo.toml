@@ -40,6 +40,7 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["all
 
 [dev-dependencies]
 flate2 = "1"
+rdkafka = { version = "0.37", default-features = false }
 ring = "0.17"
 
 [features]

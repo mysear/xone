@@ -142,7 +142,7 @@ def keep_log(path, output, token, dsn):
 
 class ParserKafkaLossProcessTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('XONE_PARSER_KAFKA_LOSS_TEST') == '1', 'opt in to isolated Kafka retention')
-    def test_go_cold_owner_fails_closed_but_same_kv_recovers_after_full_retention(self):
+    def test_go_legacy_cold_owner_fails_closed_but_same_kv_recovers_after_full_retention(self):
         self.exercise_scenario(self.exercise_go, 'LOSS', 'parser-round46/go-kafka-retention-cold',
                                'LOCAL_CONTROLLED_GO_OWNER_KAFKA_RETENTION')
 
@@ -301,6 +301,9 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
         self.assertEqual(retained, dict(topic_id=before['topic_id'], earliest=before['latest'], latest=before['latest']))
         report['after_retention'] = retained
 
+        # Model an upgraded legacy deployment with a committed sequence but no
+        # exact projection from a writer that supports cold recovery.
+        pg_query(infra, "UPDATE xone.chain_lease SET journal_recovery_floor=NULL WHERE chain_key=:'chain';")
         chain.head += 2
         report['healthy_finalized_head'] = takeover.go_reference(chain)
         cold_dir = root / 'cold'

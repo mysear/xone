@@ -347,16 +347,29 @@ func (l Lease) ValidateCommit(r domain.SnapshotRef) error {
 	return nil
 }
 func (p *Postgres) Committed(ctx context.Context, l Lease, r domain.SnapshotRef) error {
+	return p.commitProjection(ctx, l, r, nil, "", "")
+}
+
+func (p *Postgres) commitProjection(ctx context.Context, l Lease, r domain.SnapshotRef, floor []byte, topic, topicID string) error {
 	if err := l.ValidateCommit(r); err != nil {
 		return err
 	}
 	tag, e := p.execWrite(ctx, `
 		UPDATE xone.chain_lease l
-		SET online_generation=GREATEST(l.online_generation,$4),canonical_epoch=GREATEST(l.canonical_epoch,$5),journal_seq=GREATEST(l.journal_seq,$6)
+		SET online_generation=GREATEST(l.online_generation,$4),canonical_epoch=GREATEST(l.canonical_epoch,$5),
+		    journal_seq=GREATEST(l.journal_seq,$6),
+		    journal_recovery_floor=CASE WHEN $6>l.journal_seq THEN $9::jsonb
+		         WHEN $6=l.journal_seq THEN COALESCE(l.journal_recovery_floor,$9::jsonb)
+		         ELSE l.journal_recovery_floor END
 		FROM xone.chain_registry r
 		WHERE l.chain_key=$1 AND l.holder=$2 AND l.writer_epoch=$3 AND l.expires_at>clock_timestamp()
 		  AND r.chain_key=l.chain_key AND r.owner_service=$7 AND r.assignment_version=$8
-	`, l.Chain, l.Holder, int64(l.WriterEpoch), int64(r.OnlineGeneration), int64(r.CanonicalEpoch), int64(r.JournalSeq), l.Owner, int64(l.Assignment))
+		  AND ($9::jsonb IS NULL OR (
+		    ($6>l.journal_seq OR ($6=l.journal_seq AND (l.journal_recovery_floor IS NULL OR l.journal_recovery_floor=$9::jsonb)))
+		    AND EXISTS (SELECT 1 FROM xone.chain_journal_binding b WHERE b.chain_key=l.chain_key
+		                AND b.topic_name=$10 AND replace(b.topic_id::text,'-','')=$11)
+		  ))
+	`, l.Chain, l.Holder, int64(l.WriterEpoch), int64(r.OnlineGeneration), int64(r.CanonicalEpoch), int64(r.JournalSeq), l.Owner, int64(l.Assignment), floor, topic, topicID)
 	if e != nil {
 		return errors.New("CONTROL_COMMIT_PROJECTION")
 	}
