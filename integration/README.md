@@ -391,6 +391,17 @@ python3.11 -B integration/tools/acceptance/parser_field_slo_collect.py \
   --inputs /path/to/local-collect-inputs.json --output /path/to/new-campaign-captures
 ```
 
+严格封版在每条链的 Linux owner 节点采集，八条链复用同一份预先批准的 UTC 窗口。各节点提供全部八份已固定摘要的 `policy`，只为所选链提供完整的本机输入。其余链可只填写 `policy`。采样进程须能读该 owner PID 的 `/proc` 进程及文件描述符，并通过证书对应的 HTTPS 地址直连 owner。取证需要 TLS 客户端观测的 TCP 四元组与 owner 节点所见一致。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_slo_collect.py \
+  --preflight /path/to/approved-preflight.json --preflight-sha256 "$approved_preflight_sha256" \
+  --inputs /path/to/local-collect-inputs.json --output /path/to/new-chain-capture \
+  --chain "$chain_key" --owner-pid "$owner_pid"
+```
+
+每次 mTLS 握手后、发送 HTTP 前，采集器以连接的 TCP 四元组核对 owner 进程持有的已连接 socket。每条链用 `parser_runtime_receipt.py capture` 在采样前后固定同一候选、PID 和监听 socket，`--role` 按链填写 `go-parser` 或 `rust-parser`。汇总使用各节点原始 `capture.json`、对应摘要和前后回执。旧集中采样仍可单独复验常态指标，严格封版报告把缺少连接归属的链列在 `missing_parser_socket_binding_chains`。
+
 归档后由现场验收方核对部署、进程前后回执和原始采样，固定 `version: 2` 复验批准。其 `preflight` 填预先批准文件的 `path` 和独立留存的 `sha256`，`captures` 中每条链填 `capture_sha256` 与实例审批的 `approval_sha256`。解析严格封版使用带预先批准文件的 v2。既有 v1 文件可单独复验，其中候选、窗口、逐链政策和采集摘要放在同一个批准文件。
 
 本机输入 JSON 也以 `chain_key` 为键，每项提供 `policy`、`capture`、`approval` 路径和 `runtime_receipts`。后者为 `[文件路径, SHA256]` 数组。相对路径从输入文件所在目录解析，凭据需要的端点仍由采样命令单独提供。

@@ -172,6 +172,7 @@ def verify_chain(chain, target, entry, paths, base, manifest_path, manifest_sha2
     return (dict(verdict=verdict, confirmation_tag=policy['confirmation_tag'], counts=counts, **timing,
                  approval_sha256=entry['approval_sha256'], policy_sha256=entry['policy_sha256'],
                  capture_sha256=entry['capture_sha256'], source_approval=source_approval, approved_limits=limits,
+                 parser_accepted_sockets_verified=report.get('parser_accepted_sockets_verified') is True,
                  statistics=observed['sampling_statistics']),
             observed['samples'])
 

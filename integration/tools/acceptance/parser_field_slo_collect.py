@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect eight independently approved Parser samples on one host clock."""
+"""Collect an approved eight-chain Parser SLO campaign centrally or one owner node at a time."""
 
 import argparse
 import json
@@ -25,7 +25,7 @@ MAX_ENDPOINT_BYTES = 8192
 NS_PER_MS = 1_000_000
 
 
-def read_inputs(path, plan):
+def read_inputs(path, plan, *, selected_chain=None):
     raw, _ = read_object(path, MAX_INPUT_BYTES)
     require(fields(raw, LAUNCH_CHAINS), 'FIELD_SLO_COLLECTION_INPUT_CHAINS')
     config, digest = read_object(TARGETS, MAX_INPUT_BYTES)
@@ -33,7 +33,11 @@ def read_inputs(path, plan):
     targets = {row['chain_key']: row for row in config['targets'].values()}
     result = {}
     for chain, row in raw.items():
-        require(fields(row, INPUT_FIELDS) and all(
+        local = selected_chain is None or chain == selected_chain
+        require(fields(row, INPUT_FIELDS) or (not local and fields(row, {'policy'})), 'FIELD_SLO_COLLECTION_INPUT')
+        if not local:
+            row = {'policy': row['policy']}
+        require(all(
             (key == 'parser_token_file' and value is None)
             or (isinstance(value, str) and bool(value) and '\0' not in value)
             for key, value in row.items()), 'FIELD_SLO_COLLECTION_INPUT')
@@ -92,12 +96,13 @@ def read_endpoint(path):
     return value.rstrip(b'\r\n').decode('ascii')
 
 
-def collect_worker(path, policy, policy_sha256, paths, window, barrier):
+def collect_worker(path, policy, policy_sha256, paths, window, barrier, *, owner_pid=None):
     try:
         tls = ParserTLS(*(paths[f'parser_tls_{part}_file'] for part in ('ca', 'cert', 'key')))
         sampler = configured_sampler(policy, read_endpoint(paths['parser_url_file']),
-                                     read_endpoint(paths['witness_url_file']), paths['parser_token_file'], parser_tls=tls)
-        # Let no worker begin sending requests until all eight have validated
+                                     read_endpoint(paths['witness_url_file']), paths['parser_token_file'],
+                                     parser_tls=tls, owner_pid=owner_pid)
+        # Let no worker begin sending requests until all participants have validated
         # their endpoint pins and local credentials.
         remaining = window.start - time.monotonic()
         require(remaining > 0, 'FIELD_SLO_COLLECTION_WINDOW_NOT_AVAILABLE')
@@ -113,22 +118,27 @@ def capture_name(chain):
     return chain.replace(':', '-') + '/capture.json'
 
 
-def collect_all(preflight_path, preflight_sha256, inputs_path, output):
+def collect_all(preflight_path, preflight_sha256, inputs_path, output, *, chain=None, owner_pid=None):
+    require((chain is None and owner_pid is None)
+            or (chain in LAUNCH_CHAINS and type(owner_pid) is int and owner_pid > 0),
+            'FIELD_SLO_COLLECTION_OWNER_MODE')
     plan = read_slo_preflight(preflight_path, preflight_sha256)
-    inputs = read_inputs(inputs_path, plan)
+    inputs = read_inputs(inputs_path, plan, selected_chain=chain)
     windows = sample_windows(plan, inputs)
+    selected = tuple(inputs) if chain is None else (chain,)
     output.mkdir(mode=0o700)
     context = multiprocessing.get_context('spawn')
-    barrier = context.Barrier(len(inputs))
+    barrier = context.Barrier(len(selected))
     workers = {}
-    deadline = max(window.end + inputs[chain][0]['max_sample_ms'] / 1000 for chain, window in windows.items()) + 10
+    deadline = max(windows[key].end + inputs[key][0]['max_sample_ms'] / 1000 for key in selected) + 10
     try:
-        for chain, (policy, policy_sha256, paths) in inputs.items():
+        for key in selected:
+            policy, policy_sha256, paths = inputs[key]
             process = context.Process(target=collect_worker,
-                                      args=(output / Path(capture_name(chain)).parent, policy, policy_sha256,
-                                            paths, windows[chain], barrier))
+                                      args=(output / Path(capture_name(key)).parent, policy, policy_sha256,
+                                            paths, windows[key], barrier), kwargs={'owner_pid': owner_pid})
             process.start()
-            workers[chain] = process
+            workers[key] = process
         for process in workers.values():
             process.join(timeout=max(0, deadline - time.monotonic()))
     finally:
@@ -152,7 +162,7 @@ def collect_all(preflight_path, preflight_sha256, inputs_path, output):
             row.update(path=name, sha256=file_identity(path)['sha256'])
         captures[chain] = row
         process.close()
-    complete = len(captures) == len(LAUNCH_CHAINS) and all(row['status'] == 'COLLECTED' for row in captures.values())
+    complete = len(captures) == len(selected) and all(row['status'] == 'COLLECTED' for row in captures.values())
     result = dict(version=1, scope=SCOPE, preflight_sha256=preflight_sha256, complete=complete, captures=captures)
     atomic_json(output / 'capture-index.json', result)
     return result
@@ -164,12 +174,17 @@ def main():
     cli.add_argument('--preflight-sha256', required=True)
     cli.add_argument('--inputs', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
+    cli.add_argument('--chain', choices=sorted(LAUNCH_CHAINS), help='collect only this approved chain on its owner node')
+    cli.add_argument('--owner-pid', type=int, help='Linux PID of the selected Parser owner (requires --chain)')
     args = cli.parse_args()
     try:
-        result = collect_all(args.preflight, args.preflight_sha256, args.inputs, args.output)
+        result = collect_all(args.preflight, args.preflight_sha256, args.inputs, args.output,
+                             chain=args.chain, owner_pid=args.owner_pid)
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
         if str(error) == 'FIELD_SLO_COLLECTION_WINDOW_INFEASIBLE':
             print('Approved Parser SLO sample policy cannot cover the required window and spacing.', file=sys.stderr)
+        elif str(error) == 'FIELD_SLO_COLLECTION_OWNER_MODE':
+            print('Single-chain collection requires both --chain and a positive --owner-pid.', file=sys.stderr)
         else:
             print('Parser SLO collection inputs or schedule rejected.', file=sys.stderr)
         return 2

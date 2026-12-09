@@ -21,7 +21,9 @@ PIN = '1' * 64
 WALL_MS = 1_760_000_001_000
 
 
-def local_worker(path, policy, policy_sha256, _paths, window, barrier):
+def local_worker(path, policy, policy_sha256, paths, window, barrier, *, owner_pid=None):
+    if owner_pid != paths.get('expected_pid'):
+        raise ValueError('Unexpected worker PID input')
     barrier.wait(timeout=8)
     path.mkdir(mode=0o700)
     sampler.atomic_json(path / 'capture.json', dict(policy_sha256=policy_sha256, chain=policy['chain_key'],
@@ -34,7 +36,7 @@ class SloCollectionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def test_all_input_policies_are_independently_pinned_before_worker_start(self):
+    def approved_inputs(self):
         targets, target_sha = campaign.read_object(campaign.TARGETS, campaign.MAX_INPUT_BYTES)
         plan = dict(version=1, scope=PREFLIGHT_SCOPE, manifest_sha256=PIN, targets_sha256=target_sha,
                     window=dict(start_unix_ms=WALL_MS + 1_000, end_unix_ms=WALL_MS + 6_000,
@@ -54,8 +56,12 @@ class SloCollectionTests(unittest.TestCase):
             rows[chain].update(policy=file.name, parser_token_file=None)
         inputs = self.root / 'inputs.json'
         plan_path = self.root / 'preflight.json'
-        artifact(inputs, rows)
         pin = artifact(plan_path, plan)
+        return plan, plan_path, pin, inputs, rows, local_path
+
+    def test_all_input_policies_are_independently_pinned_before_worker_start(self):
+        plan, plan_path, pin, inputs, rows, local_path = self.approved_inputs()
+        artifact(inputs, rows)
 
         loaded = campaign.read_inputs(inputs, plan)
         self.assertEqual(set(loaded), campaign.LAUNCH_CHAINS)
@@ -69,6 +75,43 @@ class SloCollectionTests(unittest.TestCase):
                 campaign.collect_all(plan_path, pin, inputs, self.root / 'output')
         spawn.assert_not_called()
         self.assertFalse((self.root / 'output').exists())
+
+    def test_node_local_input_requires_all_policies_and_only_selected_credentials(self):
+        plan, plan_path, pin, inputs, rows, local_path = self.approved_inputs()
+        chain = 'solana:mainnet-beta'
+        for key, row in rows.items():
+            if key == chain:
+                continue
+            if key == 'evm:1':
+                row['parser_tls_key_file'] = 'not-present-on-this-node'
+            else:
+                rows[key] = {'policy': row['policy']}
+        artifact(inputs, rows)
+        loaded = campaign.read_inputs(inputs, plan, selected_chain=chain)
+        self.assertEqual(set(loaded), campaign.LAUNCH_CHAINS)
+        self.assertEqual(loaded[chain][2]['parser_tls_key_file'], local_path)
+        for key in campaign.LAUNCH_CHAINS - {chain}:
+            self.assertEqual(loaded[key][2], {'policy': self.root / rows[key]['policy']})
+        with self.assertRaisesRegex(ValueError, 'FIELD_SLO_COLLECTION_INPUT'):
+            campaign.read_inputs(inputs, plan)
+
+        (self.root / rows['evm:1']['policy']).write_text('{}', encoding='ascii')
+        output = self.root / 'node-output'
+        with patch.object(campaign.multiprocessing, 'get_context') as spawn:
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                campaign.collect_all(plan_path, pin, inputs, output, chain=chain, owner_pid=42)
+        spawn.assert_not_called()
+        self.assertFalse(output.exists())
+
+    def test_owner_mode_requires_a_known_chain_and_positive_pid_before_preflight(self):
+        modes = [('evm:1', None), (None, 42), ('evm:1', 0), ('evm:1', -1), ('evm:31337', 42)]
+        with patch.object(campaign, 'read_slo_preflight') as preflight:
+            for chain, pid in modes:
+                with self.subTest(chain=chain, pid=pid):
+                    with self.assertRaisesRegex(ValueError, 'FIELD_SLO_COLLECTION_OWNER_MODE'):
+                        campaign.collect_all(self.root / 'preflight', PIN, self.root / 'inputs', self.root / 'output',
+                                             chain=chain, owner_pid=pid)
+        preflight.assert_not_called()
 
     def test_common_window_uses_the_maximum_clock_error_on_both_edges(self):
         plan = {'window': dict(start_unix_ms=WALL_MS + 1000, end_unix_ms=WALL_MS + 5000,
@@ -138,10 +181,11 @@ class SloCollectionTests(unittest.TestCase):
         with (patch.object(campaign, 'configured_sampler') as configure, patch.object(campaign, 'collect') as collect,
               patch.object(campaign.time, 'monotonic', return_value=5)):
             with self.assertRaises(SystemExit) as failure:
-                campaign.collect_worker(self.root / 'capture', {}, PIN, paths, window, barrier)
+                campaign.collect_worker(self.root / 'capture', {}, PIN, paths, window, barrier, owner_pid=42)
         self.assertEqual(failure.exception.code, 1)
         self.assertEqual(configure.call_args.args[1:3],
                          ('https://parser.example/private-sentinel', 'https://witness.example/private-sentinel'))
+        self.assertEqual(configure.call_args.kwargs['owner_pid'], 42)
         barrier.wait.assert_called_once_with(timeout=5)
         barrier.abort.assert_called_once()
         collect.assert_not_called()
@@ -165,6 +209,30 @@ class SloCollectionTests(unittest.TestCase):
             path = output / name
             self.assertEqual(row, dict(status='COLLECTED', path=name, sha256=campaign.file_identity(path)['sha256']))
             self.assertEqual(json.loads(path.read_bytes())['first_sample_unix_ms'], window.start_unix_ms)
+        self.assertEqual(json.loads((output / 'capture-index.json').read_bytes()), result)
+
+    def test_node_local_worker_uses_all_chain_schedule_and_indexes_only_its_capture(self):
+        chain = 'evm:1'
+        pid = 42
+        now = time.monotonic()
+        window = sampler.SampleWindow(now + 1, now + 8, WALL_MS + 1000, WALL_MS + 8000)
+        inputs = {key: (dict(chain_key=key, max_sample_ms=1000), PIN, {}) for key in campaign.LAUNCH_CHAINS}
+        inputs[chain][2]['expected_pid'] = pid
+        output = self.root / 'node-output'
+        plan = {'scope': PREFLIGHT_SCOPE}
+        inputs_path = self.root / 'inputs'
+        with (patch.object(campaign, 'read_slo_preflight', return_value=plan),
+              patch.object(campaign, 'read_inputs', return_value=inputs) as read_inputs,
+              patch.object(campaign, 'sample_windows', return_value=dict.fromkeys(inputs, window)) as schedule,
+              patch.object(campaign, 'collect_worker', local_worker)):
+            result = campaign.collect_all(self.root / 'preflight', PIN, inputs_path, output, chain=chain, owner_pid=pid)
+        read_inputs.assert_called_once_with(inputs_path, plan, selected_chain=chain)
+        schedule.assert_called_once_with(plan, inputs)
+        name = campaign.capture_name(chain)
+        self.assertEqual(result, dict(version=1, scope=campaign.SCOPE, preflight_sha256=PIN, complete=True,
+                                      captures={chain: dict(status='COLLECTED', path=name,
+                                                            sha256=campaign.file_identity(output / name)['sha256'])}))
+        self.assertEqual({path.name for path in output.iterdir()}, {'evm-1', 'capture-index.json'})
         self.assertEqual(json.loads((output / 'capture-index.json').read_bytes()), result)
 
     def timed_capture(self, name, end, last_sample=None, wall_offset_ms=0):

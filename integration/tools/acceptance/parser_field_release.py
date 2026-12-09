@@ -7,14 +7,14 @@ from pathlib import Path
 import sys
 
 from parser_build_manifest import read_build_manifest
-from parser_field_evidence import digest, fields, report_capture, require, uint
+from parser_field_evidence import ACCEPTED_SOCKET_FIELDS, digest, fields, report_capture, require, uint
 from parser_field_fault import verify_process_fault
 from parser_field_journal import replay_committed_interval
 from parser_field_placement import verify_parser_placement
 from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
 from parser_field_takeover import RETURN_ROUTES, ROLES, read_policies, report_takeover
 from parser_field_writer import verify_writer_checkpoints
-from parser_runtime_receipt import listener_address, read_runtime_receipt
+from parser_runtime_receipt import listener_address, read_runtime_receipt, validate_accepted_socket
 
 
 APPROVAL_FIELDS = {'version', 'capture_sha256', 'manifest_sha256', 'instances'}
@@ -105,12 +105,23 @@ def bind_runtime_wires(wires, approval, receipts, role, clock):
     # Use the approved uncertainty for each host clock and the wire's ms rounding.
     margin = 2 * clock + 1
     used = set()
+    observed_sockets = set()
     for wire in ordered_responses(wires, clock):
         require(all(key in wire for key in PEER_FIELDS), 'FIELD_RELEASE_MISSING_TLS_PEER')
         started, ended = wire['started_unix_ms'], wire['unix_ms']
-        for index, (start, end, row, _) in enumerate(periods):
+        for index, (start, end, row, receipt) in enumerate(periods):
             if start <= (started - margin) * NS_PER_MS and (ended + margin) * NS_PER_MS <= end:
                 require(all(row[key] == wire[key] for key in PEER_FIELDS), 'FIELD_RELEASE_TLS_PEER_MISMATCH')
+                if not ACCEPTED_SOCKET_FIELDS.isdisjoint(wire):
+                    require(ACCEPTED_SOCKET_FIELDS <= wire.keys() and uint(
+                        wire['socket_observed_unix_ns'], started * NS_PER_MS, (ended + 1) * NS_PER_MS - 1),
+                        'FIELD_RELEASE_ACCEPTED_SOCKET_TIME')
+                    accepted = validate_accepted_socket(wire['accepted_socket'], receipt['process'],
+                                                        wire['tls_peer_ip'], wire['tls_peer_port'])
+                    key = (socket_key(receipt), accepted['socket_inode'], accepted['local']['address'],
+                           accepted['local']['port'], accepted['remote']['address'], accepted['remote']['port'])
+                    require(key not in observed_sockets, 'FIELD_RELEASE_ACCEPTED_SOCKET_REUSED')
+                    observed_sockets.add(key)
                 used.add(index)
                 break
         else:
@@ -179,10 +190,15 @@ def verify_release(args):
     tls_peers = set()
     processes = set()
     sockets = set()
+    parser_accepted_sockets_verified = True
     for side in sorted(names):
         require(not observations[side]['binding_errors'], 'FIELD_RELEASE_CAPTURE_IDENTITY')
+        returned = capture['old_return'] if side == 'old' else None
         bindings[side] = bind_instance(sides[side], captures[side], approval['instances'][side], receipts,
-                                       returned=capture['old_return'] if side == 'old' else None)
+                                       returned=returned)
+        parser_accepted_sockets_verified &= all(ACCEPTED_SOCKET_FIELDS <= wire.keys()
+                                                 for wire in owner_wires(captures[side], returned)
+                                                 if wire['status'] is not None)
         side_peers = {period['tls_peer_sha256'] for period in bindings[side]}
         side_processes = {instance_key(receipts[period['before_sha256']]) for period in bindings[side]}
         side_sockets = {socket_key(receipts[period['before_sha256']]) for period in bindings[side]}
@@ -197,7 +213,8 @@ def verify_release(args):
     report['field_release_verified'] = True
     result = dict(version=1, scope='FIELD_PARSER_RELEASE_BINDING', approval_sha256=args.approval_sha256,
                   capture_sha256=args.capture_sha256, manifest_sha256=args.manifest_sha256, source=candidate['source'],
-                  field_release_verified=True, instances=bindings, observation=report)
+                  field_release_verified=True, parser_accepted_sockets_verified=parser_accepted_sockets_verified,
+                  instances=bindings, observation=report)
     journal_units = None
     if takeover and process_fault is not None:
         plan, pin = process_fault

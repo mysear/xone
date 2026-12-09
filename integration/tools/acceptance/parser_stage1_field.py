@@ -116,17 +116,20 @@ def verify_steady_state(report, binding, targets):
         overlap = common['end_unix_ms'] - common['start_unix_ms']
         common_verified = (uint(approved['min_common_overlap_ms'], 1, overlap)
                            and uint(report.get('common_observation_ms'), overlap, overlap))
+    socket_bound = set()
     qualified = []
     false_ready = False
     for chain, row in rows.items():
         if not isinstance(row, dict):
             continue
+        if row.get('parser_accepted_sockets_verified') is True:
+            socket_bound.add(chain)
         shared = row.get('common_window')
         whole_counts = row.get('counts')
         shared_counts = shared.get('counts') if isinstance(shared, dict) else None
         false_ready |= any(isinstance(counts, dict) and uint(counts.get('FALSE_READY'), 1)
                            for counts in (whole_counts, shared_counts))
-        if (common_verified and chain in targets and row.get('verdict') == 'PASS'
+        if (common_verified and chain in targets and chain in socket_bound and row.get('verdict') == 'PASS'
                 and isinstance(shared, dict) and shared.get('verdict') == 'PASS'
                 and no_false_ready(whole_counts) and no_false_ready(shared_counts)
                 and uint(shared.get('required_qualified_samples'), 1)
@@ -137,7 +140,9 @@ def verify_steady_state(report, binding, targets):
     verdict = scoped_verdict(binding, preflight and all_chains and common_verified and len(qualified) == len(targets),
                              observed_false_ready=false_ready)
     return dict(verdict=verdict, verified_preflight=bool(preflight), qualified_chains=sorted(qualified),
-                missing_chains=sorted(targets.keys() - set(qualified)), common_window=common if common_verified else None)
+                missing_chains=sorted(targets.keys() - set(qualified)),
+                missing_parser_socket_binding_chains=sorted(targets.keys() - socket_bound),
+                common_window=common if common_verified else None)
 
 
 def approved_recovery(row, kind):

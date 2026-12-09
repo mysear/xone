@@ -185,7 +185,7 @@ class ParserFieldReleaseTests(unittest.TestCase):
                 bind_instance(fixture.policy, modified, [approved], self.receipts)
 
     def test_sample_approval_is_bound_to_capture_and_field_policy(self):
-        fixture, capture, approved, _ = self.single()
+        fixture, capture, approved, wires = self.single()
         args = SimpleNamespace(mode='sample', policy=self.directory / 'policy.json', capture=self.directory / 'capture.json',
                                manifest=self.manifest_path, manifest_sha256=self.manifest_pin,
                                approval=self.directory / 'approval.json',
@@ -203,9 +203,35 @@ class ParserFieldReleaseTests(unittest.TestCase):
         seal()
         report = verify_release(args)
         self.assertIs(report['field_release_verified'], True)
+        self.assertIs(report['parser_accepted_sockets_verified'], False)
         self.assertEqual(report['instances']['parser'][0]['before_sha256'], approved['before_sha256'])
         with self.assertRaisesRegex(ValueError, 'FIELD_RELEASE_APPROVAL_BINDING'):
             verify_release(SimpleNamespace(**dict(vars(args), capture_sha256='0' * 64)))
+
+        process = self.receipts[approved['before_sha256']]['process']
+        identity = {key: value for key, value in process.items() if key != 'socket_inode'}
+        for index, wire in enumerate(wires):
+            wire.update(accepted_socket=dict(process=identity.copy(), socket_inode=1000 + index,
+                                             local=dict(address=PEER_IP, port=PEER_PORT),
+                                             remote=dict(address=PEER_IP, port=30123 + index)),
+                        socket_observed_unix_ns=wire['started_unix_ms'] * NS_PER_MS)
+        seal()
+        self.assertIs(verify_release(args)['parser_accepted_sockets_verified'], True)
+        last_proof = wires[-1]['accepted_socket']
+        wires[-1]['accepted_socket'] = wires[0]['accepted_socket']
+        seal()
+        with self.assertRaisesRegex(ValueError, 'FIELD_RELEASE_ACCEPTED_SOCKET_REUSED'):
+            verify_release(args)
+        wires[-1]['accepted_socket'] = last_proof
+        last_proof['process']['network_namespace'] += 1
+        seal()
+        with self.assertRaisesRegex(ValueError, 'accepted TCP socket process mismatch'):
+            verify_release(args)
+        wires[-1].pop('accepted_socket')
+        wires[-1].pop('socket_observed_unix_ns')
+        seal()
+        self.assertIs(verify_release(args)['parser_accepted_sockets_verified'], False)
+
         fixture.policy['scope'] = 'LOCAL_CONTROLLED'
         del fixture.policy['source_operators']
         seal()

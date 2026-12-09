@@ -923,6 +923,12 @@ Base 固定 Slipstream 窗口接入可独立交付的 EIP-1186 证明包。归�
 
 合并后集中运行 Parser 与封版入口回归，364 项通过，15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round93/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round93/stage1-launch-regressions.log)
 
+### 解析阶段集中验收第九十四轮（2026-12-09）
+
+八链常态 SLO 的严格封版绑定实际接收连接的候选 Parser 进程。每条链在 Linux owner 节点按同一预先批准窗口采集。采集器在 mTLS 握手后、发送 HTTP 前核对已连接 TCP 四元组和进程持有的 socket。离线逐响应对照同一 PID、启动代次、网络命名空间和前后候选回执，并拒绝复用同一 socket 证据。旧采样保留独立复验路径，缺少连接归属的链在封版逐链列出。 [现场采集说明](integration/README.md#首批八链解析常态-slo)
+
+隔离 Linux 中两个 mTLS 夹具在不同网络命名空间监听同一通配端口，两个进程都通过旧监听回执检查。实际采样器指向 A 并指定 B 的 PID 时，在发送 HTTP 和 Bearer 前拒绝。指定 A 得到 HTTP 200，离线以 A 的真实前后回执核验通过，以 B 的前后回执复验同一响应时拒绝。Parser 和封版入口回归共 370 项通过、15 项按条件跳过。现场同一候选的八链 SLO、独立故障域及链上原件仍待验，主网覆盖为 13/16。 [Linux 原始证据](integration/artifacts/local/parser-round94/product-sampler/result.json) · [Parser 回归](integration/artifacts/local/parser-round94/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round94/stage1-launch-regressions.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

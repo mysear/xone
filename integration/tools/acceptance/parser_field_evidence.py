@@ -23,6 +23,7 @@ POLICY_FIELDS = set('''version scope chain_key genesis_hash confirmation_tag par
 WIRE_FIELDS = {'request', 'started_ms', 'finished_ms', 'started_unix_ms', 'unix_ms', 'status',
                'body_base64', 'failure'}
 TLS_PEER_FIELDS = {'tls_peer_sha256', 'tls_peer_ip', 'tls_peer_port'}
+ACCEPTED_SOCKET_FIELDS = {'accepted_socket', 'socket_observed_unix_ns'}
 BRACKET_FIELDS = {'config', 'source_evidence', 'chain_id', 'genesis'}
 SAMPLE_FIELDS = {'status', 'head_slot', 'head', 'anchor', 'status_after', 'head_recheck'}
 RESULTS = ('QUALIFIED', 'FALSE_READY', 'NOT_READY', 'INCONCLUSIVE')
@@ -165,6 +166,9 @@ class CaptureReader:
     def read(self, wire, request):
         peer = fields(request, {'path'}) and isinstance(wire, dict) and not TLS_PEER_FIELDS.isdisjoint(wire)
         expected_fields = WIRE_FIELDS | TLS_PEER_FIELDS if peer else WIRE_FIELDS
+        accepted = peer and not ACCEPTED_SOCKET_FIELDS.isdisjoint(wire)
+        if accepted:
+            expected_fields |= ACCEPTED_SOCKET_FIELDS
         require(fields(wire, expected_fields) and request is not None, 'FIELD_WIRE_FIELDS')
         if peer:
             ip = canonical_peer_ip(wire['tls_peer_ip'])
@@ -177,6 +181,10 @@ class CaptureReader:
         wall_start, wall_end = wire['started_unix_ms'], wire['unix_ms']
         require(uint(started, self.finished_ms) and uint(ended, started)
                 and uint(wall_start, 1) and uint(wall_end, 1), 'FIELD_WIRE_CLOCK')
+        if accepted:
+            require(isinstance(wire['accepted_socket'], dict)
+                    and uint(wire['socket_observed_unix_ns'], wall_start * 1_000_000, (wall_end + 1) * 1_000_000 - 1),
+                    'FIELD_WIRE_ACCEPTED_SOCKET')
         # Wall and monotonic offsets are independently rounded to milliseconds.
         tolerance = self.clock_uncertainty_ms + 2
         wall_delta = wall_end - wall_start

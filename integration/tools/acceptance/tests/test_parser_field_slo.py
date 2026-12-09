@@ -41,6 +41,7 @@ class FieldSloTests(unittest.TestCase):
                                          min_common_overlap_ms=600), chains={})
         self.inputs = {}
         self.observations = {}
+        self.socket_bindings = {}
         for index, (name, target) in enumerate(targets.items()):
             self.add_chain(name, target, index)
 
@@ -111,10 +112,13 @@ class FieldSloTests(unittest.TestCase):
                 self.assertEqual(Path(getattr(args, key)), self.directory / source[key])
                 self.assertEqual(getattr(args, f'{key}_sha256'), approved[f'{key}_sha256'])
             replayed.add(chain)
-            return dict(scope='FIELD_PARSER_RELEASE_BINDING', field_release_verified=True,
-                        manifest_sha256=self.manifest_pin, source=self.candidate['source'],
-                        capture_sha256=args.capture_sha256, approval_sha256=args.approval_sha256,
-                        observation=dict(self.observations[chain], field_release_verified=True))
+            result = dict(scope='FIELD_PARSER_RELEASE_BINDING', field_release_verified=True,
+                          manifest_sha256=self.manifest_pin, source=self.candidate['source'],
+                          capture_sha256=args.capture_sha256, approval_sha256=args.approval_sha256,
+                          observation=dict(self.observations[chain], field_release_verified=True))
+            if chain in self.socket_bindings:
+                result['parser_accepted_sockets_verified'] = self.socket_bindings[chain]
+            return result
 
         with patch('parser_field_slo.verify_release', side_effect=replay):
             return verify_campaign(approval, pin, inputs, self.manifest), replayed
@@ -133,6 +137,13 @@ class FieldSloTests(unittest.TestCase):
                 owner_operators=sorted(set(policy['source_operators']['owner'])),
                 witness_operator=policy['source_operators']['witness'], witness_url_sha256=policy['witness_url_sha256'],
             ))
+
+    def test_release_socket_binding_is_projected_without_changing_standalone_verdict(self):
+        self.socket_bindings = {'evm:1': True, 'evm:10': False, 'evm:56': 1}
+        report, _ = self.run_campaign(self.bind_common_plan())
+        self.assertEqual(report['verdict'], 'PASS')
+        for chain, row in report['chains'].items():
+            self.assertIs(row['parser_accepted_sockets_verified'], chain == 'evm:1')
 
     def test_qualification_outside_the_shared_interval_cannot_pass(self):
         chain = next(iter(self.inputs))

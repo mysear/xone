@@ -11,6 +11,7 @@ import ipaddress
 import json
 from math import inf, nextafter
 from pathlib import Path
+import platform
 import signal
 import ssl
 import stat
@@ -24,6 +25,7 @@ from parser_build_manifest import file_identity, is_hex, require, unique_object
 from parser_field_evidence import (MAX_BODY_BYTES, MAX_CAPTURE_BODY_BYTES, MAX_CAPTURE_BYTES, MAX_POLICY_BYTES,
                                    SOLANA_BLOCK_OPTIONS, canonical_peer_ip, quantity, report_capture, rpc_block, uint,
                                    validate_policy)
+from parser_runtime_receipt import capture_accepted_socket
 
 
 SOL_FINALIZED = {'commitment': 'finalized'}
@@ -178,7 +180,7 @@ def owner_tls_peer(socket):
 
 
 class Sampler:
-    def __init__(self, policy, parser_url, witness_url, token, *, started=None, parser_tls=None):
+    def __init__(self, policy, parser_url, witness_url, token, *, started=None, parser_tls=None, owner_pid=None):
         if policy.get('scope') == 'FIELD' or parser_tls is not None:
             require(parse.urlsplit(parser_url).scheme == 'https', 'Parser TLS and FIELD collection require HTTPS')
         self.policy = policy
@@ -186,6 +188,10 @@ class Sampler:
         self.parser_origin = parse.urlsplit(self.parser_url)
         self.witness_url = witness_url
         self.token = token
+        if owner_pid is not None:
+            require(platform.system() == 'Linux' and type(owner_pid) is int and owner_pid > 0 and parser_tls is not None,
+                    'Parser accepted socket observation requires a Linux owner PID and Parser mTLS')
+        self.owner_pid = owner_pid
         self.solana = policy['chain_key'].startswith('solana:')
         self.chain_route = '/internal/chains/' + parse.quote(policy['chain_key'], safe=':')
         self.witness_opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
@@ -210,6 +216,7 @@ class Sampler:
         failure = None
         value = None
         peer = None
+        socket_evidence = None
         try:
             with request_deadline(deadline) as remaining, ExitStack() as sockets:
                 if owner_path is not None and self.parser_context is not None:
@@ -223,6 +230,13 @@ class Sampler:
                     # Read the verified leaf while this exact socket is still
                     # attached, including when the response will close it.
                     peer = owner_tls_peer(connection.sock)
+                    if self.owner_pid is not None:
+                        try:
+                            accepted = capture_accepted_socket(self.owner_pid, server_endpoint=connection.sock.getpeername(),
+                                                               client_endpoint=connection.sock.getsockname())
+                        except (ValueError, OSError, IndexError, StopIteration):
+                            raise OSError('could not bind Parser response to its accepted socket') from None
+                        socket_evidence = dict(accepted_socket=accepted, socket_observed_unix_ns=time.time_ns())
                     connection.request('GET', origin.path + owner_path, headers={**(headers or {}), 'Connection': 'close'})
                     response = connection.getresponse()
                 else:
@@ -255,6 +269,8 @@ class Sampler:
                         body_base64=None if raw is None else base64.b64encode(raw).decode('ascii'), failure=failure)
         if peer is not None:
             captured.update(peer)
+        if socket_evidence is not None:
+            captured.update(socket_evidence)
         return captured, value if http_status == 200 and isinstance(value, dict) else {}
 
     def owner_read(self, path, deadline):
@@ -318,7 +334,7 @@ class Sampler:
         return sample
 
 
-def configured_sampler(policy, parser_url, witness_url, token_file, *, started=None, parser_tls=None):
+def configured_sampler(policy, parser_url, witness_url, token_file, *, started=None, parser_tls=None, owner_pid=None):
     parser_host, parser_port, _ = endpoint(parser_url, policy['parser_url_sha256'], parser=True)
     witness_host, witness_port, witness_local = endpoint(witness_url, policy['witness_url_sha256'])
     require((parser_host, parser_port) != (witness_host, witness_port), 'Parser and witness must use separate endpoints')
@@ -326,7 +342,8 @@ def configured_sampler(policy, parser_url, witness_url, token_file, *, started=N
         owner_hosts = [parser_host, *(normalized_host(host)[0] for host in policy['source_operators']['owner_hosts'])]
         require(not witness_local and known_rpc_operator(witness_host) not in map(known_rpc_operator, owner_hosts),
                 'field witness must use an HTTPS host separate from the approved owner sources')
-    return Sampler(policy, parser_url, witness_url, read_token(token_file), started=started, parser_tls=parser_tls)
+    return Sampler(policy, parser_url, witness_url, read_token(token_file), started=started, parser_tls=parser_tls,
+                   owner_pid=owner_pid)
 
 
 def wait_for_sample(window, scheduled):
@@ -344,7 +361,7 @@ def wait_for_sample(window, scheduled):
 def collect(args, policy, *, sampler=None, window=None):
     if sampler is None:
         sampler = configured_sampler(policy, args.parser_url, args.witness_url, args.parser_token_file,
-                                     parser_tls=parser_tls_from_args(args))
+                                     parser_tls=parser_tls_from_args(args), owner_pid=getattr(args, 'owner_pid', None))
     output = args.output
     output.mkdir(mode=0o700)
     if window is not None:
@@ -384,6 +401,7 @@ def main():
     capture = commands.add_parser('collect')
     capture.add_argument('--parser-url', required=True)
     capture.add_argument('--parser-token-file', type=Path)
+    capture.add_argument('--owner-pid', type=int, help='bind every Parser response to this Linux process before HTTP')
     add_parser_tls_arguments(capture)
     capture.add_argument('--witness-url', required=True)
     capture.add_argument('--output', type=Path, required=True)

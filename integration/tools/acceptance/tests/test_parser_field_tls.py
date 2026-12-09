@@ -148,6 +148,34 @@ class ParserFieldTLS(unittest.TestCase):
                 self.assertEqual(value, {})
             self.assertEqual(owner_requests, [])
 
+    def test_owner_socket_binding_precedes_every_http_request(self):
+        witness = 'https://independent.test'
+        with (endpoint_fixture(self.root, ssl.CERT_REQUIRED) as (owner, parser_url, requests),
+              patch('parser_field_sampler.platform.system', return_value='Linux'),
+              patch('parser_field_sampler.capture_accepted_socket') as observe):
+            connected = {'socket_inode': 927}
+
+            def before_bearer(pid, *, server_endpoint, client_endpoint):
+                self.assertEqual(pid, 42)
+                self.assertEqual(server_endpoint, ('127.0.0.1', owner.server_port))
+                self.assertEqual(client_endpoint[0], '127.0.0.1')
+                self.assertNotEqual(client_endpoint[1], owner.server_port)
+                self.assertEqual(requests, [])
+                if observe.call_count == 1:
+                    raise ValueError('not owned by the selected process')
+                return connected
+
+            observe.side_effect = before_bearer
+            sampler = configured_sampler(fixture_policy(parser_url, witness), parser_url, witness, self.token_file,
+                                         parser_tls=self.profile, owner_pid=42)
+            rejected, _ = sampler.owner_read('/internal/config', time.monotonic() + 2)
+            self.assertEqual((rejected['status'], rejected['failure']), (None, 'IO'))
+            self.assertNotIn('accepted_socket', rejected)
+            accepted, _ = sampler.owner_read('/internal/config', time.monotonic() + 2)
+            self.assertEqual(accepted['accepted_socket'], connected)
+            self.assertGreaterEqual(accepted['socket_observed_unix_ns'], accepted['started_unix_ms'] * 1_000_000)
+            self.assertEqual(requests, [('/internal/config', 'Bearer ' + self.token, True)])
+
     def test_parser_certificate_must_prove_the_host_in_san(self):
         with endpoint_fixture(self.root, ssl.CERT_REQUIRED, server_identity='server-without-san') as (_, parser_url, calls):
             witness_url = 'https://independent.test'

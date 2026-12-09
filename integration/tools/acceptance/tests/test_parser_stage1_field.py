@@ -67,6 +67,7 @@ class ParserStage1FieldTests(unittest.TestCase):
                         approved_window=dict(time_window(1_000, 7_000), min_common_overlap_ms=3_000),
                         common_window=time_window(2_000, 5_500), common_observation_ms=3_500, missing_chains=[],
                         chains={chain: dict(verdict='PASS', counts={'FALSE_READY': 0, 'QUALIFIED': 8},
+                                            parser_accepted_sockets_verified=True,
                                             coverage_start_unix_ms=1_650, coverage_end_unix_ms=5_800,
                                             common_window=dict(verdict='PASS', required_qualified_samples=3,
                                                                counts={'FALSE_READY': 0, 'QUALIFIED': 5}))
@@ -396,6 +397,20 @@ class ParserStage1FieldTests(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result['verdict'], 'INCONCLUSIVE')
         self.assertEqual(result['steady_state_slo']['missing_chains'], ['evm:1'])
+        self.assertEqual(result['steady_state_slo']['missing_parser_socket_binding_chains'], ['evm:1'])
+
+    def test_strict_steady_state_requires_an_exact_socket_binding_for_every_chain(self):
+        key = 'parser_accepted_sockets_verified'
+        missing = 'solana:mainnet-beta'
+        false = 'evm:1'
+        del self.slo['chains'][missing][key]
+        self.slo['chains'][false][key] = False
+        result = self.verify()
+        self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+        self.assertFalse(result['machine_checks_met'])
+        self.assertEqual(result['steady_state_slo']['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(result['steady_state_slo']['missing_parser_socket_binding_chains'], [false, missing])
+        self.assertEqual(result['steady_state_slo']['missing_chains'], [false, missing])
 
     def test_false_ready_on_an_individual_chain_or_fault_cannot_be_masked(self):
         self.slo['chains']['evm:1']['counts']['FALSE_READY'] = 1
