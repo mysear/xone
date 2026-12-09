@@ -836,6 +836,14 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 同一候选的主网覆盖为 13/16，离线封版诊断结论为 `INCONCLUSIVE`。旧 Slipstream 固定状态证明、Solana 三个主网组合及范围交接、同候选受控故障复验，以及现场跨区故障和八链同窗 SLO 仍待补齐。 [封版诊断](integration/artifacts/local/parser-round83/delivery/run/stage1-seal-diagnostic.json)
 
+### 解析阶段集中验收第八十四轮（2026-12-09）
+
+受控故障入口使用空状态目录执行 Router 冷启动，先仅连接已被隔离的旧主确认拒绝，再从合格新主恢复。正式复验会读取两台 Router 的私有 mTLS 原始响应，核对发布引用、共同 Kafka Topic ID、同一引用的物理游标及撤权时拒绝服务的结果。封版回放需要上述本地证据与同候选进程摘要。 [受控故障入口](integration/README.md#解析阶段统一验收) · [原始响应复验](integration/tools/acceptance/parser_stage1_replay.py)
+
+同一 Linux release 候选在隔离 PostgreSQL 和 Kafka 上执行了六项本地故障检查。实际接管耗时 9.658 秒。源停顿时旧作用域撤销，同盘重启保留历史缺口，备用写者接管后发布后续块。旧主恢复运行后仍遭隔离。两个 Router 的 19 条私有观测中有 14 条就绪与 5 条撤权拒绝。两台 Router 在相同引用下游标一致，分叉替换最终提交到本地块 `108`，共同下一游标为 `43`。候选进程文件、工具摘要和报告生成窗口均通过核对。 [真实本地故障报告](integration/artifacts/local/parser-round84/local-faults/run/fault-report.json) · [本轮执行记录](integration/artifacts/local/parser-round84/local-faults/run/runner.json)
+
+69 项候选清单、解析封版、快照与 Router 定向回归通过。独立复验确认同候选本地故障检查通过，主网窗口保留 13/16，候选回放汇总为 `INCONCLUSIVE`。Solana 三个主网组合及范围交接、Base Slipstream 旧窗证明、现场跨区故障和八链同窗 SLO 仍待封版。 [独立复验](integration/artifacts/local/parser-round84/acceptance/independent-result.json) · [定向回归](integration/artifacts/local/parser-round84/acceptance/regressions.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

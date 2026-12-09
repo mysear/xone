@@ -56,6 +56,7 @@ class LiveFaultBinaryBinding(unittest.TestCase):
             binaries = {name: launcher.file_sha256(root / name) for name in paths}
 
             def run(command, _log_path, _timeout):
+                self.assertIn('--parser-router-consumption', command)
                 report_path = Path(command[command.index('--output') + 1])
                 report_path.write_text(json.dumps(dict(
                     tool_sha256=launcher.file_sha256(launcher.TOOLS / 'reorg_smoke.py'),

@@ -364,6 +364,8 @@ def run_bsc_owner_sample(path, trust_root, commit_id, binary, target, directory,
 
 
 def fault_report_summary(report, digest):
+    from parser_stage1_replay import local_router_consumption
+
     require(report['profile'] == 'synthetic-parser-faults-kafka' and report['scope'] == PARSER_FAULT_SCOPE
             and report['passed'] is True and report['production_ready'] is False
             and report['local_controlled_sources'] is True and report['independent_physical_failure_domains_verified'] is False
@@ -403,9 +405,14 @@ def fault_report_summary(report, digest):
             and rollback[-1]['reference'] == final and final['canonical_epoch'] == takeover['canonical_epoch'] + 1
             and final['writer_epoch'] == takeover['writer_epoch'] and final['online_generation'] == takeover['online_generation'],
             'PARSER_WINDOW_FAULT_FENCES')
+    router = local_router_consumption(report.get('router_consumption'), {
+        'before_fault': before, 'same_disk_recovery': recovered, 'promoted': takeover, 'old_resumed': takeover,
+        'new_owner_advanced': following[-1]['reference'], 'cold_router_restart': following[-1]['reference'],
+        'fork_replacement': final,
+    })
     return dict(evidence_scope=PARSER_FAULT_SCOPE, report_sha256=digest, tool_sha256=report['tool_sha256'],
                 measured_at_unix_ms=report['measured_at_unix_ms'], takeover_ms=report['takeover_ms'], local_controlled_sources=True,
-                independent_physical_failure_domains_verified=False, final_reference=final)
+                independent_physical_failure_domains_verified=False, final_reference=final, router_consumption=router)
 
 
 def retain_fault_report(path, _directory, _timeout):
@@ -450,7 +457,8 @@ def run_local_faults(directory, timeout, *, fault_binaries=None, expected_binari
     script = TOOLS / 'reorg_smoke.py'
     script_digest = file_sha256(script)
     report_file = directory / 'fault-report.json'
-    command = [sys.executable, '-B', str(script), '--parser-only', '--transport', 'kafka', '--output', str(report_file)]
+    command = [sys.executable, '-B', str(script), '--parser-only', '--transport', 'kafka',
+               '--parser-router-consumption', '--output', str(report_file)]
     if fault_binaries is not None:
         for role, binary in fault_binaries.items():
             command.extend(['--fault-binary', role, str(binary)])

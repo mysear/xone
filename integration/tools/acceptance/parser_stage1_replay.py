@@ -1,6 +1,11 @@
 """Bind Stage 1 verification runs to a single independently pinned candidate."""
 
+from base64 import b64decode
+import json
+
+from current_v2_evidence import canonical, pairs, sha
 from parser_build_manifest import is_hex, validate_build_manifest
+from parser_field_evidence import fields, require, uint
 
 
 SOLANA = 'solana:mainnet-beta'
@@ -11,6 +16,89 @@ PARSER_HANDOFF_SCOPE = 'PARSER_ONLY_FROZEN_BANK_SCOPE_HANDOFF_WITH_FINALIZED_RPC
 PARSER_FAULT_SCOPE = 'PARSER_STATE_READINESS_AND_FENCING'
 FAULT_ROLES = {'go-parser', 'rust-fixture-parser', 'dex-router'}
 REPLAY_ROLES = FAULT_ROLES | {'go-parser-acceptance', 'go-source-evidence', 'rust-source-evidence'}
+LOCAL_ROUTER_SCOPE = 'LOCAL_CONTROLLED_ROUTER_CONSUMPTION'
+LOCAL_ROUTERS = ('router1', 'router2')
+LOCAL_ROUTER_BODY_LIMIT = 1 << 20
+UNREADY_ROUTER_PHASES = {('router1', 'cold_fenced_source')} | {
+    (router, phase) for router in LOCAL_ROUTERS for phase in ('source_revoked', 'fork_revoked')
+}
+
+
+def local_router_body(wire):
+    require(fields(wire, {'method', 'path', 'http_status', 'started_unix_ns', 'finished_unix_ns',
+                          'body_sha256', 'body_base64', 'body'})
+            and wire['method'] == 'GET' and wire['path'] == '/internal/chains/evm:31337/replica-evidence'
+            and uint(wire['started_unix_ns'], 1) and uint(wire['finished_unix_ns'], wire['started_unix_ns'])
+            and isinstance(wire['body_base64'], str)
+            and len(wire['body_base64']) <= 4 * ((LOCAL_ROUTER_BODY_LIMIT + 2) // 3),
+            'PARSER_WINDOW_FAULT_ROUTER_WIRE')
+    raw = b64decode(wire['body_base64'], validate=True)
+    body = json.loads(raw, object_pairs_hook=pairs)
+    require(len(raw) <= LOCAL_ROUTER_BODY_LIMIT and sha(raw) == wire['body_sha256'] and isinstance(body, dict)
+            and canonical(body) == canonical(wire['body']), 'PARSER_WINDOW_FAULT_ROUTER_WIRE')
+    return body
+
+
+def local_router_consumption(value, references):
+    """Recheck private replica observations from the controlled Kafka fault run."""
+    require(fields(value, {'scope', 'transport', 'private_listener', 'router_checks', 'observations',
+                           'old_owner_checks', 'native_topic_id'})
+            and value['scope'] == LOCAL_ROUTER_SCOPE and value['transport'] == 'kafka'
+            and value['private_listener'] == 'LOCAL_MTLS' and is_hex(value['native_topic_id'], 32)
+            and value['native_topic_id'] != '0' * 32, 'PARSER_WINDOW_FAULT_ROUTER_SCOPE')
+    privacy = value['router_checks']
+    require(fields(privacy, set(LOCAL_ROUTERS)) and all(
+        isinstance(row, dict) and row.get('no_bearer_http_status') == row.get('wrong_bearer_http_status') == 401
+        and row.get('public_http_status') == 404 and row.get('wrong_hostname_verify_code') in (62, 64)
+        and row.get('missing_certificate_tls_reason') in (
+            'TLSV13_ALERT_CERTIFICATE_REQUIRED', 'SSLV3_ALERT_BAD_CERTIFICATE', 'SSLV3_ALERT_HANDSHAKE_FAILURE')
+        for row in privacy.values()), 'PARSER_WINDOW_FAULT_ROUTER_PRIVATE')
+
+    ready = {(router, name): reference for router in LOCAL_ROUTERS for name, reference in references.items()}
+    expected = ready.keys() | UNREADY_ROUTER_PHASES
+    observations = value['observations']
+    require(isinstance(observations, list) and len(observations) == len(expected), 'PARSER_WINDOW_FAULT_ROUTER_PHASE')
+    seen, cursors = set(), {phase: set() for phase in references}
+    for row in observations:
+        require(fields(row, {'router', 'phase', 'wire'}) and isinstance(row['router'], str)
+                and isinstance(row['phase'], str), 'PARSER_WINDOW_FAULT_ROUTER_PHASE')
+        key = row['router'], row['phase']
+        require(key in expected and key not in seen, 'PARSER_WINDOW_FAULT_ROUTER_PHASE')
+        seen.add(key)
+        wire = row['wire']
+        body = local_router_body(wire)
+        if key in UNREADY_ROUTER_PHASES:
+            require(wire['http_status'] == 503 and body.get('error') == 'CHAIN_NOT_READY'
+                    and {'reference', 'cursor', 'snapshot_ref'}.isdisjoint(body), 'PARSER_WINDOW_FAULT_ROUTER_REVOCATION')
+            continue
+        cursor = body.get('cursor')
+        require(wire['http_status'] == 200 and body.get('ready') is True and uint(body.get('version'), 2, 2)
+                and body.get('chain_key') == 'evm:31337' and body.get('readiness_scope') == 'LOCAL_QUOTE_SCOPE'
+                and canonical(body.get('reference')) == canonical(ready[key])
+                and body.get('topic_id') == value['native_topic_id'] and fields(cursor, {'topic', 'partition', 'offset'})
+                and cursor['topic'] == 'canonical.evm-31337.v1'
+                and uint(cursor['partition'], 0, 0) and uint(cursor['offset'], 1),
+                'PARSER_WINDOW_FAULT_ROUTER_REFERENCE')
+        cursors[row['phase']].add(cursor['offset'])
+
+    bookends = (('before_fault',), ('same_disk_recovery',), ('promoted', 'old_resumed'),
+                ('new_owner_advanced', 'cold_router_restart'), ('fork_replacement',))
+    offsets = [set().union(*(cursors[phase] for phase in group)) for group in bookends]
+    require(all(len(group) == 1 for group in offsets), 'PARSER_WINDOW_FAULT_ROUTER_CURSOR_MISMATCH')
+    points = [next(iter(group)) for group in offsets]
+    require(all(first < second for first, second in zip(points, points[1:])), 'PARSER_WINDOW_FAULT_ROUTER_CURSOR_ORDER')
+
+    old = value['old_owner_checks']
+    require(isinstance(old, list) and len(old) == 3 and all(
+        isinstance(row, dict) and row.get('status_http_status') == 200 and isinstance(row.get('status'), dict)
+        and row['status'].get('ready') is False and row['status'].get('readiness_scope') == 'PARSER_STATE_SCOPE'
+        and row.get('baseline_http_status') == row.get('bootstrap_http_status') == 503
+        and isinstance(row.get('baseline'), dict) and row['baseline'].get('error') == 'CHAIN_NOT_READY'
+        for row in old) and [row.get('phase') for row in old] == ['old_resumed', 'new_owner_advanced', 'fork_replacement'],
+        'PARSER_WINDOW_FAULT_ROUTER_OLD_OWNER')
+    return dict(scope=LOCAL_ROUTER_SCOPE, sha256=sha(canonical(value).encode()), topic_id=value['native_topic_id'],
+                ready_observations=len(ready), revoked_observations=len(UNREADY_ROUTER_PHASES),
+                next_offsets={phase: next(iter(offset)) for phase, offset in cursors.items()})
 
 
 def pinned_digest(record, observed, independent):
@@ -162,8 +250,13 @@ def fault_run(outcome, artifacts):
     reference = outcome.get('final_reference')
     if reference_block(reference, 'evm:31337', 'chain-parser-go') is None:
         return None, 'LOCAL_FAULT_FINAL_REFERENCE_UNBOUND'
+    router = outcome.get('router_consumption')
+    if (not isinstance(router, dict) or router.get('scope') != LOCAL_ROUTER_SCOPE
+            or not is_hex(router.get('sha256')) or not is_hex(router.get('topic_id'), 32)
+            or router['topic_id'] == '0' * 32):
+        return None, 'LOCAL_FAULT_ROUTER_CONSUMPTION_UNVERIFIED'
     return dict(run=outcome['run'], reference=reference, report_sha256=outcome['report_sha256'],
-                process_roles={role: artifacts[role] for role in sorted(FAULT_ROLES)}), None
+                process_roles={role: artifacts[role] for role in sorted(FAULT_ROLES)}, router_consumption=router), None
 
 
 def qualifying_runs(names, outcomes, verify):

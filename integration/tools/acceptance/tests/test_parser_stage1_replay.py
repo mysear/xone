@@ -1,3 +1,5 @@
+from base64 import b64encode
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -16,6 +18,7 @@ REPORT = 'c' * 64
 APPROVAL = 'd' * 64
 JOURNAL = 'e' * 64
 SCOPE = 'f' * 64
+TOPIC = '1' * 32
 
 
 def reference(chain, number, *, scope=SCOPE):
@@ -61,6 +64,7 @@ class Stage1CandidateReplayTests(unittest.TestCase):
             dict(run='fault', status='PASSED', evidence_scope=replay.PARSER_FAULT_SCOPE,
                  execution='LIVE_LOCAL_CONTROLLED', local_controlled_sources=True,
                  report_sha256=REPORT, final_reference=reference('evm:31337', 108),
+                 router_consumption=dict(scope=replay.LOCAL_ROUTER_SCOPE, sha256=STATE_PIN, topic_id=TOPIC),
                  process_binaries_sha256={f'/isolated/{role}': self.artifacts[role] for role in replay.FAULT_ROLES}),
         ]
 
@@ -190,6 +194,13 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         self.assertFalse(result['checks']['bsc_committed_owner_sample'])
         self.assertFalse(result['checks']['live_local_faults'])
 
+    def test_local_fault_requires_verified_router_consumption(self):
+        self.supplemental[2].pop('router_consumption')
+        result = self.report()
+        self.assertFalse(result['checks']['live_local_faults'])
+        self.assertEqual(result['qualifying_runs']['local_faults']['rejected_runs'],
+                         [dict(run='fault', reason='LOCAL_FAULT_ROUTER_CONSUMPTION_UNVERIFIED')])
+
     def test_bsc_roots_do_not_replace_an_independent_capture_pin(self):
         self.supplemental[1].pop('independent_capture_manifest_sha256')
         result = self.report()
@@ -203,3 +214,57 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         self.assertFalse(result['checks']['candidate_execution_artifacts'])
         self.assertFalse(result['checks']['live_local_faults'])
         self.assertNotIn('go-parser', result['verified_execution_artifacts'])
+
+
+class LocalFaultRouterEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def observation(router, phase, body, status=200):
+        raw = json.dumps(body).encode()
+        return dict(router=router, phase=phase,
+                    wire=dict(method='GET', path='/internal/chains/evm:31337/replica-evidence', http_status=status,
+                              started_unix_ns=10, finished_unix_ns=20, body_sha256=sha256(raw).hexdigest(),
+                              body_base64=b64encode(raw).decode(), body=body))
+
+    def setUp(self):
+        heights = dict(before_fault=102, same_disk_recovery=106, promoted=107, old_resumed=107,
+                       new_owner_advanced=108, cold_router_restart=108, fork_replacement=109)
+        self.references = {phase: reference('evm:31337', height) for phase, height in heights.items()}
+        observations = []
+        privacy = {}
+        for router in ('router1', 'router2'):
+            for phase, ref in self.references.items():
+                observations.append(self.observation(router, phase,
+                    dict(version=2, chain_key='evm:31337', ready=True, readiness_scope='LOCAL_QUOTE_SCOPE',
+                         reference=ref, topic_id=TOPIC, cursor=dict(topic='canonical.evm-31337.v1',
+                                                                     partition=0, offset=heights[phase]))))
+            privacy[router] = dict(no_bearer_http_status=401, wrong_bearer_http_status=401, public_http_status=404,
+                                   wrong_hostname_verify_code=62, missing_certificate_tls_reason='TLSV13_ALERT_CERTIFICATE_REQUIRED')
+        for router, phase in (('router1', 'cold_fenced_source'), ('router1', 'source_revoked'),
+                              ('router2', 'source_revoked'), ('router1', 'fork_revoked'), ('router2', 'fork_revoked')):
+            observations.append(self.observation(router, phase, dict(error='CHAIN_NOT_READY'), 503))
+        self.evidence = dict(scope=replay.LOCAL_ROUTER_SCOPE, transport='kafka', private_listener='LOCAL_MTLS',
+                             native_topic_id=TOPIC, router_checks=privacy, observations=observations,
+                             old_owner_checks=[dict(phase=phase, status_http_status=200,
+                                                    status=dict(ready=False, readiness_scope='PARSER_STATE_SCOPE'),
+                                                    baseline_http_status=503, baseline=dict(error='CHAIN_NOT_READY'),
+                                                    bootstrap_http_status=503)
+                                               for phase in ('old_resumed', 'new_owner_advanced', 'fork_replacement')])
+
+    def test_verifies_private_cold_start_and_both_replica_positions(self):
+        result = replay.local_router_consumption(self.evidence, self.references)
+        self.assertEqual(result['ready_observations'], 14)
+        self.assertEqual(result['revoked_observations'], 5)
+        self.assertEqual(result['next_offsets']['cold_router_restart'], 108)
+        index = next(i for i, item in enumerate(self.evidence['observations'])
+                     if item['router'] == 'router2' and item['phase'] == 'cold_router_restart')
+        body = self.evidence['observations'][index]['wire']['body']
+        body['cursor']['offset'] += 1
+        self.evidence['observations'][index] = self.observation('router2', 'cold_router_restart', body)
+        with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_FAULT_ROUTER_CURSOR_MISMATCH'):
+            replay.local_router_consumption(self.evidence, self.references)
+
+    def test_rejects_modified_raw_observations(self):
+        wire = self.evidence['observations'][0]['wire']
+        wire['body']['cursor']['offset'] += 1
+        with self.assertRaisesRegex(ValueError, 'PARSER_WINDOW_FAULT_ROUTER_WIRE'):
+            replay.local_router_consumption(self.evidence, self.references)

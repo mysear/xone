@@ -296,7 +296,7 @@ class RouterConsumptionEvidence:
                     native_topic_id=self.native_topic_id)
 
 
-def run_parser_faults(chain, request, bootstrap_code, start, stop, processes, *, router_consumption=None, cold_start=None):
+def run_parser_faults(chain, request, bootstrap_code, start, stop, processes, *, cold_start, router_consumption=None):
     chain_path = '/internal/chains/evm:31337'
     routers = ['router1', 'router2']
     checks = []
@@ -483,9 +483,7 @@ def run_parser_faults(chain, request, bootstrap_code, start, stop, processes, *,
         require(router_revoked('router1'), 'cold Router accepted a snapshot from the fenced old Go owner')
         router_consumption.unavailable('router1', 'cold_fenced_source')
         stop('router1', kill=True)
-        cold_start('router1')
-    else:
-        start('router1')
+    cold_start('router1')
     expect_replicas(final, 'cold_router_restart')
     require_other_chain_ready()
     checks.append('cold-router-recovers-the-exact-new-owner-reference')
@@ -717,7 +715,7 @@ def run(transport, *, parser_only=False, fault_binaries=None, parser_router_cons
                     try:
                         evidence = run_parser_faults(chain, request, bootstrap_code, start, stop, processes,
                                                      router_consumption=router_consumption,
-                                                     cold_start=cold_start if router_consumption else None)
+                                                     cold_start=cold_start)
                     except Exception as error:
                         raise RuntimeError(f'{error} (logs: {log_directory})') from error
                     finally:
