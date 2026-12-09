@@ -166,9 +166,13 @@ def verify_chain(chain, target, entry, paths, base, manifest_path, manifest_sha2
     limits = {name: policy[name] for name in ('min_qualified_samples', 'max_state_age_ms', 'max_head_age_ms',
                                                'max_block_lag', 'max_sample_ms', 'clock_uncertainty_ms')}
     limits['max_sample_gap_ms'] = entry['max_sample_gap_ms']
+    operators = policy['source_operators']
+    source_approval = dict(owner_operators=sorted(set(operators['owner'])), witness_operator=operators['witness'],
+                           witness_url_sha256=policy['witness_url_sha256'])
     return (dict(verdict=verdict, confirmation_tag=policy['confirmation_tag'], counts=counts, **timing,
                  approval_sha256=entry['approval_sha256'], policy_sha256=entry['policy_sha256'],
-                 capture_sha256=entry['capture_sha256'], approved_limits=limits, statistics=observed['sampling_statistics']),
+                 capture_sha256=entry['capture_sha256'], source_approval=source_approval, approved_limits=limits,
+                 statistics=observed['sampling_statistics']),
             observed['samples'])
 
 

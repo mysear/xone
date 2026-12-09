@@ -117,6 +117,7 @@ class SampleWindow:
     end: float
     start_unix_ms: int
     end_unix_ms: int
+    last_sample: float | None = None
 
 
 def add_parser_tls_arguments(command, prefix='parser'):
@@ -328,6 +329,18 @@ def configured_sampler(policy, parser_url, witness_url, token_file, *, started=N
     return Sampler(policy, parser_url, witness_url, read_token(token_file), started=started, parser_tls=parser_tls)
 
 
+def wait_for_sample(window, scheduled):
+    while True:
+        now = time.monotonic()
+        wall_ms = time.time_ns() // 1_000_000
+        if max(now, scheduled) >= window.end or wall_ms >= window.end_unix_ms:
+            return False
+        delay = max(scheduled - now, (window.start_unix_ms - wall_ms) / 1000)
+        if delay <= 0:
+            return True
+        time.sleep(min(delay, window.end - now))
+
+
 def collect(args, policy, *, sampler=None, window=None):
     if sampler is None:
         sampler = configured_sampler(policy, args.parser_url, args.witness_url, args.parser_token_file,
@@ -345,11 +358,10 @@ def collect(args, policy, *, sampler=None, window=None):
                 time.sleep(policy['interval_ms'] / 1000)
             sample = sampler.sample()
         else:
-            if next_sample >= window.end:
-                break
-            time.sleep(max(0, next_sample - time.monotonic()))
-            wall_ms = time.time_ns() // 1_000_000
-            if not (window.start_unix_ms <= wall_ms < window.end_unix_ms and time.monotonic() < window.end):
+            if window.last_sample is not None and index:
+                scheduled = window.start + index * (window.last_sample - window.start) / (policy['sample_count'] - 1)
+                next_sample = max(next_sample, scheduled)
+            if not wait_for_sample(window, next_sample):
                 break
             sample = sampler.sample(deadline=window.end)
             # Respect the policy's minimum spacing as recorded on the wire.

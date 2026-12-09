@@ -127,6 +127,12 @@ class FieldSloTests(unittest.TestCase):
         self.assertEqual(report['missing_chains'], [])
         self.assertEqual(report['common_observation_ms'], 628)
         self.assertTrue(all(row['common_window']['counts']['QUALIFIED'] == 2 for row in report['chains'].values()))
+        for chain, row in report['chains'].items():
+            policy = json.loads((self.directory / self.inputs[chain]['policy']).read_bytes())
+            self.assertEqual(row['source_approval'], dict(
+                owner_operators=sorted(set(policy['source_operators']['owner'])),
+                witness_operator=policy['source_operators']['witness'], witness_url_sha256=policy['witness_url_sha256'],
+            ))
 
     def test_qualification_outside_the_shared_interval_cannot_pass(self):
         chain = next(iter(self.inputs))

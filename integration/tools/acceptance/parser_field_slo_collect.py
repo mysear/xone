@@ -46,28 +46,43 @@ def read_inputs(path, plan):
     return result
 
 
-def sample_window(plan, inputs):
+def sample_windows(plan, inputs):
     # These monotonic deadlines are shared by all child processes on this host.
     wall_ms = time.time_ns() / NS_PER_MS
     monotonic = time.monotonic()
-    margin = max(policy['clock_uncertainty_ms'] for policy, _, _ in inputs.values()) + 1
+    clock = max(policy['clock_uncertainty_ms'] for policy, _, _ in inputs.values())
+    margin = clock + 1
     approved = plan['window']
     start, end = approved['start_unix_ms'] + margin, approved['end_unix_ms'] - margin
     require(wall_ms < approved['start_unix_ms'] and end - start >= approved['min_common_overlap_ms'],
             'FIELD_SLO_COLLECTION_WINDOW_NOT_AVAILABLE')
     require(all((policy['sample_count'] - 1) * policy['interval_ms'] < end - start
                 for policy, _, _ in inputs.values()), 'FIELD_SLO_COLLECTION_WINDOW_TOO_SHORT')
-    duration = approved['end_unix_ms'] - approved['start_unix_ms']
+    # Replay starts coverage after the first response and ends it before the
+    # final request. Keep both shared targets inside the approved window and
+    # account for the replay clock allowance when bounding their separation.
+    common_min = approved['min_common_overlap_ms'] + 2 * clock
+    limits = {}
     for chain, (policy, _, _) in inputs.items():
         max_gap = plan['chains'][chain]['max_sample_gap_ms']
-        clock_margin = 2 * policy['clock_uncertainty_ms']
-        # Replay bounds wall-clock spacing and excludes uncertainty at both coverage edges.
-        max_coverage = (policy['sample_count'] - 1) * (max_gap - clock_margin) - clock_margin
-        require(policy['interval_ms'] <= max_gap
-                and max_coverage >= approved['min_common_overlap_ms']
-                and max_coverage + 2 * max_gap >= duration,
-                'FIELD_SLO_COLLECTION_WINDOW_INFEASIBLE')
-    return SampleWindow(monotonic + (start - wall_ms) / 1000, monotonic + (end - wall_ms) / 1000, start, end)
+        uncertainty = policy['clock_uncertainty_ms']
+        intervals = policy['sample_count'] - 1
+        require(margin + uncertainty <= max_gap, 'FIELD_SLO_COLLECTION_WINDOW_INFEASIBLE')
+        lower = max(common_min, intervals * policy['interval_ms'],
+                    approved['end_unix_ms'] - start + uncertainty - max_gap)
+        upper = min(end - start - 1, intervals * (max_gap - 2 * uncertainty))
+        require(lower <= upper, 'FIELD_SLO_COLLECTION_WINDOW_INFEASIBLE')
+        limits[chain] = lower, upper
+    shared_max = min(upper for _, upper in limits.values())
+    shared_min = max((lower for lower, _ in limits.values() if lower <= shared_max), default=common_min)
+    # The midpoint leaves room both for the coverage lost to request latency
+    # and for wake-up delays before the maximum gap or deadline is reached.
+    shared_span = (shared_min + shared_max) // 2
+    first_sample = monotonic + (start - wall_ms) / 1000
+    deadline = monotonic + (end - wall_ms) / 1000
+    return {chain: SampleWindow(first_sample, deadline, start, end,
+                                last_sample=first_sample + max(lower, shared_span) / 1000)
+            for chain, (lower, _) in limits.items()}
 
 
 def read_endpoint(path):
@@ -101,17 +116,17 @@ def capture_name(chain):
 def collect_all(preflight_path, preflight_sha256, inputs_path, output):
     plan = read_slo_preflight(preflight_path, preflight_sha256)
     inputs = read_inputs(inputs_path, plan)
-    window = sample_window(plan, inputs)
+    windows = sample_windows(plan, inputs)
     output.mkdir(mode=0o700)
     context = multiprocessing.get_context('spawn')
     barrier = context.Barrier(len(inputs))
     workers = {}
-    deadline = window.end + max(policy['max_sample_ms'] for policy, _, _ in inputs.values()) / 1000 + 10
+    deadline = max(window.end + inputs[chain][0]['max_sample_ms'] / 1000 for chain, window in windows.items()) + 10
     try:
         for chain, (policy, policy_sha256, paths) in inputs.items():
             process = context.Process(target=collect_worker,
                                       args=(output / Path(capture_name(chain)).parent, policy, policy_sha256,
-                                            paths, window, barrier))
+                                            paths, windows[chain], barrier))
             process.start()
             workers[chain] = process
         for process in workers.values():

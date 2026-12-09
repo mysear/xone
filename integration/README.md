@@ -383,7 +383,7 @@ EVM 水位使用获批 RPC tag。Beacon、Parlia、OP origin 和 Avalanche settl
 
 对首批八条链在同一获批 UTC 窗口并行采样。逐链政策仍固定确认层级、状态和见证年龄、落后块数以及最低合格样本数。采样前固定 `version: 1`、`scope: FIELD_PARSER_STEADY_STATE_SLO_PREFLIGHT` 的预先批准文件，包含 `manifest_sha256`、`targets_sha256`、`window` 与 `chains`。`window` 固定整数 `start_unix_ms`、`end_unix_ms` 和 `min_common_overlap_ms`。`chains` 以 `chain_key` 为键，每项固定 `policy_sha256`、`max_sample_gap_ms` 和 `min_common_qualified_samples`。每条链至少安排四次采样，为共同区间两侧留出观测点。
 
-采集本机输入以 `chain_key` 为键，每项填写 `policy`、`parser_url_file`、`witness_url_file`、`parser_token_file`、`parser_tls_ca_file`、`parser_tls_cert_file` 及 `parser_tls_key_file` 路径，`parser_token_file` 可为 `null`。每个 URL 文件只含一行地址，路径相对输入文件解析。启动八个进程前，采集器根据样本数量、允许间隔和时钟不确定性检查共同区间及窗口两端是否有足够的覆盖。通过预检后，进程在批准的时钟窗口内调度请求。采集目录留存各链原始响应与 `capture-index.json` 摘要。
+采集本机输入以 `chain_key` 为键，每项填写 `policy`、`parser_url_file`、`witness_url_file`、`parser_token_file`、`parser_tls_ca_file`、`parser_tls_cert_file` 及 `parser_tls_key_file` 路径，`parser_token_file` 可为 `null`。每个 URL 文件只含一行地址，路径相对输入文件解析。启动八个进程前，采集器按逐链样本数量、最小采样间隔、最大间隔和时钟不确定性计算可行区间。各链对齐首次请求，尽量对齐末次请求，并将中间样本均匀安排在两者之间。单调时钟先到时，进程等待 UTC 开窗，并同时遵守两种时钟的截止时间。复验以实际请求和响应的时间计算覆盖。采集目录留存各链原始响应与 `capture-index.json` 摘要。
 
 ```sh
 python3.11 -B integration/tools/acceptance/parser_field_slo_collect.py \
@@ -391,7 +391,7 @@ python3.11 -B integration/tools/acceptance/parser_field_slo_collect.py \
   --inputs /path/to/local-collect-inputs.json --output /path/to/new-campaign-captures
 ```
 
-归档后由现场验收方核对部署、进程前后回执和原始采样，固定 `version: 2` 复验批准。其 `preflight` 填预先批准文件的 `path` 和独立留存的 `sha256`，`captures` 中每条链填 `capture_sha256` 与实例审批的 `approval_sha256`。既有 `version: 1` 复验批准仍可用。v1 把候选、窗口、逐链政策和采集摘要放在同一个批准文件。
+归档后由现场验收方核对部署、进程前后回执和原始采样，固定 `version: 2` 复验批准。其 `preflight` 填预先批准文件的 `path` 和独立留存的 `sha256`，`captures` 中每条链填 `capture_sha256` 与实例审批的 `approval_sha256`。解析严格封版使用带预先批准文件的 v2。既有 v1 文件可单独复验，其中候选、窗口、逐链政策和采集摘要放在同一个批准文件。
 
 本机输入 JSON 也以 `chain_key` 为键，每项提供 `policy`、`capture`、`approval` 路径和 `runtime_receipts`。后者为 `[文件路径, SHA256]` 数组。相对路径从输入文件所在目录解析，凭据需要的端点仍由采样命令单独提供。
 
@@ -401,7 +401,7 @@ python3.11 -B integration/tools/acceptance/parser_field_slo.py \
   --inputs /path/to/field-inputs.json --manifest /path/to/manifest.json
 ```
 
-复验直接读取原始采样和同一候选的实例回执。每链的完整首样本结束到末样本开始用于计算保守共同区间。只有全程处于共同区间内的样本可计入该区间的合格数、成功比例及采样间隔，时钟误差计入两侧边界。所有尝试继续计入完整采集统计，任一错误 ready 直接失败。报告逐链给出状态年龄、块差、Solana 槽差、状态请求与整次采样耗时的分布。缺链、时间窗不足或采样间隔超限时列为未能证明达标。首批汇总可加 `--field-slo-plan APPROVAL SHA256 INPUTS`，并使用同一候选清单和摘要。常态采样结果单列为 `mainnet_steady_state_slo`，全面运行 SLO 另需实际恢复、资源负载、日志压力和独立故障域证据。
+复验直接读取原始采样和同一候选的实例回执。每链的完整首样本结束到末样本开始用于计算保守共同区间。只有全程处于共同区间内的样本可计入该区间的合格数、成功比例及采样间隔，时钟误差计入两侧边界。所有尝试继续计入完整采集统计，任一错误 ready 直接失败。报告逐链给出状态年龄、块差、Solana 槽差、状态请求与整次采样耗时的分布。缺链、时间窗不足或采样间隔超限时列为未能证明达标。首批汇总可加 `--field-slo-plan APPROVAL SHA256 INPUTS`，并使用同一候选清单和摘要。严格封版还逐链对照现场已验的主备拓扑，SLO 政策须涵盖这两家来源的运营方，见证运营方及其 URL 摘要均须独立于两条来源。常态采样结果单列为 `mainnet_steady_state_slo`，全面运行 SLO 另需实际恢复、资源负载、日志压力和独立故障域证据。
 
 ### 同一候选的现场接管复验
 

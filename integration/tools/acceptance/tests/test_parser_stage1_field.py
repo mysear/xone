@@ -274,17 +274,70 @@ class ParserStage1FieldTests(unittest.TestCase):
                 self.assert_dependency_recovery(result, 'postgres_recovery', [chain])
                 self.assert_dependency_recovery(result, 'kafka_recovery', [])
 
+    def approved_sources(self):
+        rows = {}
+        for chain, slo in self.slo['chains'].items():
+            slo.update(policy_sha256='b' * 64, source_approval=dict(
+                owner_operators=['operator-a', 'operator-b', 'operator-c'], witness_operator='witness-a',
+                witness_url_sha256='c' * 64,
+            ))
+            rows[chain] = dict(verdict='PASS', transition_approval_sha256='d' * 64, topology_sha256='e' * 64,
+                               source_endpoints=[dict(operator='operator-a', endpoint_sha256='1' * 64),
+                                                 dict(operator='operator-b', endpoint_sha256='2' * 64)])
+        return dict(scope=SOURCE_SCOPE, manifest_sha256=MANIFEST, targets_sha256=self.targets_pin,
+                    verdict='PASS', approval_sha256='f' * 64, missing_chains=[], chains=rows)
+
     def test_only_all_chain_source_coverage_clears_the_matching_scope(self):
-        row = dict(verdict='PASS', transition_approval_sha256='d' * 64, topology_sha256='e' * 64)
-        source = dict(scope=SOURCE_SCOPE, manifest_sha256=MANIFEST, targets_sha256=self.targets_pin,
-                      verdict='PASS', approval_sha256='f' * 64, missing_chains=[], chains=dict.fromkeys(self.targets, row))
+        source = self.approved_sources()
         baseline = self.verify()['unproven_design_scopes']
-        self.assertEqual(set(self.verify(source_report=source)['unproven_design_scopes']), set(baseline) - {SOURCE_DESIGN})
+        report = self.verify(source_report=source)
+        self.assertEqual(set(report['unproven_design_scopes']), set(baseline) - {SOURCE_DESIGN})
+        self.assertEqual(report['steady_state_source_binding'], dict(
+            verdict='PASS', qualified_chains=sorted(self.targets), missing_chains=[], reasons={},
+        ))
         for altered in (dict(source, targets_sha256='a' * 64),
-                        dict(source, chains={'evm:1': row}),
+                        dict(source, chains={'evm:1': source['chains']['evm:1']}),
                         dict(source, verdict='INCONCLUSIVE')):
             with self.subTest(altered=altered):
                 self.assertIn(SOURCE_DESIGN, self.verify(source_report=altered)['unproven_design_scopes'])
+
+    def test_slo_witness_must_be_distinct_from_primary_and_backup(self):
+        for chain in ('evm:1', 'solana:mainnet-beta'):
+            for index in range(2):
+                with self.subTest(chain=chain, source_index=index):
+                    source = self.approved_sources()
+                    owner = source['chains'][chain]['source_endpoints'][index]
+                    approval = self.slo['chains'][chain]['source_approval']
+                    approval['witness_url_sha256'] = owner['endpoint_sha256']
+                    report = self.verify(source_report=source)
+                    self.assertIn(SOURCE_DESIGN, report['unproven_design_scopes'])
+                    self.assertEqual(report['steady_state_source_binding']['reasons'], {
+                        chain: 'STAGE1_SLO_WITNESS_URL_MATCHES_OWNER_SOURCE',
+                    })
+                    approval.update(witness_operator=owner['operator'], witness_url_sha256='c' * 64)
+                    approval['owner_operators'].remove(owner['operator'])
+                    report = self.verify(source_report=source)
+                    self.assertEqual(report['steady_state_source_binding']['reasons'], {
+                        chain: 'STAGE1_SLO_WITNESS_OPERATOR_MATCHES_OWNER_SOURCE',
+                    })
+
+    def test_slo_must_approve_both_native_operators(self):
+        chain = 'evm:1'
+        source = self.approved_sources()
+        slo = self.slo['chains'][chain]
+        slo['source_approval']['owner_operators'].remove('operator-b')
+        report = self.verify(source_report=source)
+        self.assertEqual(report['steady_state_slo']['verdict'], 'PASS')
+        self.assertIn(SOURCE_DESIGN, report['unproven_design_scopes'])
+        self.assertEqual(report['steady_state_source_binding']['reasons'], {
+            chain: 'STAGE1_SLO_OWNER_SOURCE_APPROVAL_INCOMPLETE',
+        })
+        del slo['source_approval']
+        report = self.verify(source_report=source)
+        self.assertIn(SOURCE_DESIGN, report['unproven_design_scopes'])
+        self.assertEqual(report['steady_state_source_binding']['reasons'], {
+            chain: 'STAGE1_SLO_SOURCE_APPROVAL_MISSING_OR_INVALID',
+        })
 
     def test_replica_placement_requires_native_handoff_coverage_on_every_chain(self):
         cases = self.operational['cases']

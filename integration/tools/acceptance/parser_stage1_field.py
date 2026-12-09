@@ -20,6 +20,9 @@ SCOPE = 'STAGE1_FIELD_PARSER_EVIDENCE'
 TIME_FIELDS = {'start_unix_ms', 'end_unix_ms'}
 ROUTER_ANCHORS = ('old', 'new', 'continued')
 ROUTER_ANCHOR_FIELDS = {'reference', 'next_offset', 'history_gaps', 'unit_sha256', 'unit_kind'}
+SOURCE_APPROVAL_FIELDS = {'owner_operators', 'witness_operator', 'witness_url_sha256'}
+# Operator labels must match the SLO policy and native EVM/Solana transition approvals.
+SOURCE_OPERATOR = r'[a-z0-9][a-z0-9._-]{0,127}'
 DEPENDENCY_CHECKS = {
     'probe_success', 'sufficient_paired_samples', 'covered_window', 'sample_gaps_met', 'probe_elapsed_met',
     'paired_skew_met', 'postgres_projected_journal_progress', 'isr_headroom_met', 'approved_min_isr_met',
@@ -48,7 +51,7 @@ DESIGN_SCOPE_INPUTS = {
     ),
     SOURCE_DESIGN_SCOPE: (
         'Independently approved endpoint topology and same-release native primary-to-backup transitions '
-        'for all launch chains.'
+        'for all launch chains, with both operators covered by each steady-state policy and a distinct witness.'
     ),
     ARCHIVE_PLACEMENT_SCOPE: (
         'Provider-backed archive placement and actual Router archive request identity matched to the '
@@ -435,6 +438,56 @@ def verify_operational(report, binding, targets, manifest):
                 })
 
 
+def source_approval_issue(slo_row, source_row):
+    approval = slo_row.get('source_approval') if isinstance(slo_row, dict) else None
+    if not (fields(approval, SOURCE_APPROVAL_FIELDS) and digest(slo_row.get('policy_sha256'))
+            and matches(SOURCE_OPERATOR, approval['witness_operator'])
+            and digest(approval['witness_url_sha256']) and approval['witness_url_sha256'] != '0' * 64
+            and isinstance(approval['owner_operators'], list) and approval['owner_operators']
+            and all(matches(SOURCE_OPERATOR, operator) for operator in approval['owner_operators'])):
+        return 'STAGE1_SLO_SOURCE_APPROVAL_MISSING_OR_INVALID'
+    if not (isinstance(source_row, dict) and source_row.get('verdict') == 'PASS'
+            and digest(source_row.get('transition_approval_sha256')) and digest(source_row.get('topology_sha256'))):
+        return 'STAGE1_NATIVE_SOURCE_TOPOLOGY_UNVERIFIED'
+    endpoints = source_row.get('source_endpoints')
+    if not (isinstance(endpoints, list) and len(endpoints) == 2
+            and all(fields(endpoint, {'operator', 'endpoint_sha256'})
+                    and matches(SOURCE_OPERATOR, endpoint['operator']) and digest(endpoint['endpoint_sha256'])
+                    and endpoint['endpoint_sha256'] != '0' * 64 for endpoint in endpoints)):
+        return 'STAGE1_NATIVE_SOURCE_TOPOLOGY_UNVERIFIED'
+    operators = {endpoint['operator'] for endpoint in endpoints}
+    urls = {endpoint['endpoint_sha256'] for endpoint in endpoints}
+    if len(operators) != 2 or len(urls) != 2:
+        return 'STAGE1_NATIVE_SOURCE_TOPOLOGY_UNVERIFIED'
+    if approval['witness_operator'] in operators:
+        return 'STAGE1_SLO_WITNESS_OPERATOR_MATCHES_OWNER_SOURCE'
+    if approval['witness_url_sha256'] in urls:
+        return 'STAGE1_SLO_WITNESS_URL_MATCHES_OWNER_SOURCE'
+    if not operators.issubset(approval['owner_operators']):
+        return 'STAGE1_SLO_OWNER_SOURCE_APPROVAL_INCOMPLETE'
+    if approval['witness_operator'] in approval['owner_operators']:
+        return 'STAGE1_SLO_SOURCE_APPROVAL_MISSING_OR_INVALID'
+    return None
+
+
+def verify_steady_state_source_binding(slo_report, slo_binding, source_report, source_binding, targets):
+    slo_rows = slo_report.get('chains') if slo_binding not in ('NOT_EVALUATED', 'INVALID_ARTIFACT') else None
+    source_rows = source_report.get('chains') if source_binding in ('PASS', 'INCONCLUSIVE') else None
+    if source_binding == 'PASS' and not (fields(source_rows, targets.keys()) and source_report.get('missing_chains') == []):
+        source_rows = None
+    slo_rows = slo_rows if isinstance(slo_rows, dict) else {}
+    source_rows = source_rows if isinstance(source_rows, dict) else {}
+    qualified, reasons = [], {}
+    for chain in sorted(targets):
+        issue = source_approval_issue(slo_rows.get(chain), source_rows.get(chain))
+        if issue is None:
+            qualified.append(chain)
+        else:
+            reasons[chain] = issue
+    return dict(verdict='PASS' if source_binding == 'PASS' and not reasons else 'INCONCLUSIVE',
+                qualified_chains=qualified, missing_chains=list(reasons), reasons=reasons)
+
+
 def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha256, expected_targets_sha256,
                         source_report=None):
     """Consume verifier results only. This gate does not accept saved summaries as inputs."""
@@ -451,13 +504,10 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                    'PASS' if verdicts == {'PASS'} else 'INCONCLUSIVE')
     checks = dict(steady_state_slo=steady['verdict'] == 'PASS', operational_takeover_slo=operational['verdict'] == 'PASS')
     unproven = list(DESIGN_SCOPE_INPUTS)
-    if binding_status(source_report, SOURCE_SCOPE, manifest, targets_sha256) == 'PASS':
-        rows = source_report.get('chains')
-        if (fields(rows, targets.keys()) and source_report.get('missing_chains') == []
-                and all(isinstance(row, dict) and row.get('verdict') == 'PASS'
-                        and digest(row.get('transition_approval_sha256')) and digest(row.get('topology_sha256'))
-                        for row in rows.values())):
-            unproven.remove(SOURCE_DESIGN_SCOPE)
+    source_binding = binding_status(source_report, SOURCE_SCOPE, manifest, targets_sha256)
+    sources = verify_steady_state_source_binding(slo_report, slo_binding, source_report, source_binding, targets)
+    if sources['verdict'] == 'PASS':
+        unproven.remove(SOURCE_DESIGN_SCOPE)
     if operational['archive_recoveries']:
         unproven.remove(ARCHIVE_ISOLATION_SCOPE)
     if not operational['missing_archive_placement_chains']:
@@ -476,7 +526,7 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
     return dict(version=1, scope=SCOPE, verdict=verdict, machine_checks_met=all(checks.values()),
                 manifest_sha256=manifest, targets_sha256=targets_sha256, checks=checks,
                 missing_checks=[name for name, checked in checks.items() if not checked],
-                steady_state_slo=steady, operational_takeover_slo=operational,
+                steady_state_slo=steady, operational_takeover_slo=operational, steady_state_source_binding=sources,
                 missing_fault_modes=operational['missing_fault_modes'],
                 missing_owner_runtimes=operational['missing_owner_runtimes'],
                 qualifying_zone_cases=operational['fault_modes']['zone_fault'],

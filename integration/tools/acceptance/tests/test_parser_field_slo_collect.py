@@ -78,14 +78,31 @@ class SloCollectionTests(unittest.TestCase):
         inputs = {'first': (policy, PIN, {}), 'second': (dict(policy, clock_uncertainty_ms=2), PIN, {})}
         with (patch.object(campaign.time, 'time_ns', return_value=WALL_MS * 1_000_000),
               patch.object(campaign.time, 'monotonic', return_value=20)):
-            window = campaign.sample_window(plan, inputs)
+            windows = campaign.sample_windows(plan, inputs)
+        window = windows['first']
+        self.assertEqual(windows['second'], window)
         self.assertEqual((window.start_unix_ms, window.end_unix_ms), (WALL_MS + 1020, WALL_MS + 4980))
         self.assertAlmostEqual(window.start, 21.020)
         self.assertAlmostEqual(window.end, 24.980)
+        self.assertAlmostEqual(window.last_sample, 24.188)
+
+    def test_unequal_policies_reach_a_common_window_without_violating_minimum_spacing(self):
+        start = WALL_MS + 1000
+        plan = dict(window=dict(start_unix_ms=start, end_unix_ms=start + 4201, min_common_overlap_ms=3000),
+                    chains={'four': dict(max_sample_gap_ms=1200), 'six': dict(max_sample_gap_ms=1200)})
+        four = dict(sample_count=4, interval_ms=250, clock_uncertainty_ms=0)
+        six = dict(sample_count=6, interval_ms=800, clock_uncertainty_ms=0)
+        with (patch.object(campaign.time, 'time_ns', return_value=WALL_MS * 1_000_000),
+              patch.object(campaign.time, 'monotonic', return_value=20)):
+            windows = campaign.sample_windows(plan, {'four': (four, PIN, {}), 'six': (six, PIN, {})})
+        self.assertEqual(windows['four'].start, windows['six'].start)
+        self.assertAlmostEqual(windows['four'].last_sample - windows['four'].start, 3.3)
+        self.assertAlmostEqual(windows['six'].last_sample - windows['six'].start, 4)
 
     def test_infeasible_approved_campaign_is_rejected_before_worker_start(self):
         for label, window_ms, max_gap, interval in (
             ('spacing', 4_000, 1_100, 1_101),
+            ('spacing after clock uncertainty', 4_000, 1_100, 1_070),
             ('common overlap after clock uncertainty', 4_000, 1_010, 950),
             ('window edges', 6_000, 1_100, 1_050),
         ):
@@ -137,7 +154,7 @@ class SloCollectionTests(unittest.TestCase):
         output = self.root / 'output'
         with (patch.object(campaign, 'read_slo_preflight', return_value={}),
               patch.object(campaign, 'read_inputs', return_value=inputs),
-              patch.object(campaign, 'sample_window', return_value=window),
+              patch.object(campaign, 'sample_windows', return_value=dict.fromkeys(inputs, window)),
               patch.object(campaign, 'collect_worker', local_worker)):
             result = campaign.collect_all(self.root / 'preflight', PIN, self.root / 'inputs', output)
         self.assertEqual(set(result), {'version', 'scope', 'preflight_sha256', 'complete', 'captures'})
@@ -150,7 +167,7 @@ class SloCollectionTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_bytes())['first_sample_unix_ms'], window.start_unix_ms)
         self.assertEqual(json.loads((output / 'capture-index.json').read_bytes()), result)
 
-    def timed_capture(self, name, end):
+    def timed_capture(self, name, end, last_sample=None, wall_offset_ms=0):
         clock = [5.]
         sampler_impl = Mock(started=0.)
         starts = []
@@ -164,13 +181,14 @@ class SloCollectionTests(unittest.TestCase):
 
         output = self.root / name
         policy = dict(sample_count=4, interval_ms=100, max_sample_ms=200)
-        window = sampler.SampleWindow(10, end, WALL_MS + 10_000, WALL_MS + round(end * 1000))
+        window = sampler.SampleWindow(10, end, WALL_MS + 10_000, WALL_MS + round(end * 1000), last_sample)
         sampler_impl.sample.side_effect = sample
         sampler_impl.identity.return_value = {}
 
         def run():
             with (patch.object(sampler.time, 'time_ns',
-                               side_effect=lambda: WALL_MS * 1_000_000 + round(clock[0] * 1_000_000_000)),
+                               side_effect=lambda: ((WALL_MS + wall_offset_ms) * 1_000_000
+                                                    + round(clock[0] * 1_000_000_000))),
                   patch.object(sampler.time, 'monotonic', side_effect=lambda: clock[0]),
                   patch.object(sampler.time, 'sleep', side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)),
                   patch.object(sampler, 'report_capture', return_value={'verdict': 'INCONCLUSIVE'})):
@@ -187,6 +205,23 @@ class SloCollectionTests(unittest.TestCase):
             self.assertAlmostEqual(actual, expected)
         self.assertEqual(sampler_impl.identity.call_args_list[0].kwargs, dict(deadline=10))
         self.assertTrue((output / 'report.json').is_file())
+
+    def test_campaign_worker_spreads_attempts_through_the_planned_last_sample(self):
+        run, _, starts, _ = self.timed_capture('paced', 11, last_sample=10.9)
+        run()
+        for actual, expected in zip(starts, (10, 10.3, 10.6, 10.9), strict=True):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_waits_for_utc_start_without_moving_the_monotonic_deadline(self):
+        run, _, starts, _ = self.timed_capture('utc-start', 11, last_sample=10.9, wall_offset_ms=-150)
+        run()
+        for actual, expected in zip(starts, (10.15, 10.3, 10.6, 10.9), strict=True):
+            self.assertAlmostEqual(actual, expected)
+        run, output, starts, _ = self.timed_capture('late-utc-start', 10.1, wall_offset_ms=-150)
+        with self.assertRaisesRegex(ValueError, 'FIELD_SLO_COLLECTION_WINDOW_EXHAUSTED'):
+            run()
+        self.assertEqual(starts, [])
+        self.assertTrue((output / 'capture.json').is_file())
 
     def test_expired_window_preserves_partial_capture_without_a_report(self):
         run, output, starts, _ = self.timed_capture('partial', 10.15)

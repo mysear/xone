@@ -915,6 +915,14 @@ Base 固定 Slipstream 窗口接入可独立交付的 EIP-1186 证明包。归�
 
 `48157125–48157130` 固定窗口仍缺归档原件。`48157126` 和 `48157130` 用于先确认节点能力，中间各块也要提供正常 owner 请求的证明。活跃窗口已有独立通过记录，主网组合覆盖仍为 13/16。阶段继续按区块解析、最佳兑换量计算和真实兑换顺序交付。
 
+### 解析阶段集中验收第九十三轮（2026-12-09）
+
+八链常态 SLO 采集按批准窗口、逐链样本数、最小间隔、最大间隔和时钟误差安排首尾。单调计时先到而 UTC 尚未开窗时，等待实际开窗，并保留原截止时间及离线时钟检查。严格封版逐链把 SLO 政策与已用原生发布证据验证的主备拓扑关联，政策须包含两家运营方，见证运营方及 URL 摘要均须独立。既有 v1 SLO 可单独复验，严格封版要求 v2 及预先批准文件。 [现场说明](integration/README.md#首批八链解析常态-slo)
+
+隔离 Linux 通过实际 mTLS 连接运行八个采集进程，使用受控 Parser 状态与见证响应。原调度在同一 UTC 修复、本地 220 ms 时钟误差预算和相同采集政策下得到 48 个合格样本，共同窗口仅 101 ms。新调度得到 48 个合格样本，八条链共同窗口 4,485 ms，超过本地批准的 3,800 ms。另一次 5 ms 预算的测试环境出现时钟跳变，离线复验按原限制拒绝。现场仍需同一候选的主网采样与独立故障域原件，主网覆盖保持 13/16。 [新调度](integration/artifacts/local/parser-round93/slo-rehearsal/planned-bounded-clock/result.json) · [旧调度对照](integration/artifacts/local/parser-round93/slo-rehearsal/legacy-cadence/result.json)
+
+合并后集中运行 Parser 与封版入口回归，364 项通过，15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round93/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round93/stage1-launch-regressions.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
