@@ -17,6 +17,7 @@ from parser_field_sampler import pinned_json
 from parser_runtime_receipt import (
     ROLES, capture_runtime, executable_stamp, listener_address, process_identity, validate_receipt,
 )
+from parser_storage_receipt import CONTAINER_LEAF
 
 
 SCOPE = 'LINUX_CGROUP_V2_CAPACITY'
@@ -27,6 +28,7 @@ MAX_CAPTURE_BYTES = 32 << 20
 MAX_KERNEL_FILE_BYTES = 16 << 10
 MAX_MOUNTINFO_BYTES = 4 << 20
 MAX_DEPTH = 64
+MAX_LEAF_PROCESSES = 1024
 MAX_SAMPLES = 1000
 MAX_CAPTURE_MS = 3_600_000
 POLICY_FIELDS = {'min_samples', 'max_sample_gap_ms', 'max_cpu_usage_bps', 'max_cpu_throttle_bps',
@@ -121,14 +123,55 @@ def open_hierarchy(stack, proc, mount, path):
     return levels, inodes
 
 
-def dedicated_leaf(directory, pid):
+def check_leaf(directory):
     require(read_control(directory, 'cgroup.type').strip() == 'domain', 'FIELD_CGROUP_DEDICATED_LEAF')
-    processes = read_control(directory, 'cgroup.procs')
-    require(processes.splitlines() == [str(pid)], 'FIELD_CGROUP_DEDICATED_LEAF')
     with os.scandir(directory) as children:
         require(all(index < 1024 and not child.is_dir(follow_symlinks=False) for index, child in enumerate(children)),
                 'FIELD_CGROUP_DEDICATED_LEAF')
+
+
+def dedicated_leaf(directory, pid):
+    check_leaf(directory)
+    processes = read_control(directory, 'cgroup.procs')
+    require(processes.splitlines() == [str(pid)], 'FIELD_CGROUP_DEDICATED_LEAF')
     return processes
+
+
+def check_container_path(path, container_id):
+    leaf = CONTAINER_LEAF.fullmatch(path_parts(path)[-1])
+    require(matches(r'[0-9a-f]{64}', container_id) and container_id != '0' * 64 and leaf is not None
+            and (leaf[1] or leaf[2]) == container_id, 'FIELD_CGROUP_CONTAINER_IDENTITY')
+
+
+def container_pids(raw, pid):
+    rows = raw.splitlines() if isinstance(raw, str) else []
+    require(1 <= len(rows) <= MAX_LEAF_PROCESSES and str(pid) in rows and len(set(rows)) == len(rows)
+            and all(matches(r'[1-9][0-9]{0,9}', value) and int(value) < 1 << 31 for value in rows),
+            'FIELD_CGROUP_CONTAINER_MEMBERSHIP')
+    return sorted(map(int, rows))
+
+
+def check_member_namespaces(processes, namespaces, pid_namespace):
+    require(isinstance(namespaces, list) and len(namespaces) == len(processes)
+            and all(isinstance(row, list) and len(row) == 2 and uint(row[0], pid, pid)
+                    and uint(row[1], pid_namespace, pid_namespace)
+                    for pid, row in zip(processes, namespaces, strict=True)), 'FIELD_CGROUP_CONTAINER_PID_NAMESPACE')
+
+
+def container_leaf(directory, proc, pid, pid_namespace):
+    check_leaf(directory)
+    for _ in range(8):
+        raw = read_control(directory, 'cgroup.procs')
+        processes = container_pids(raw, pid)
+        try:
+            namespaces = [[number, (proc / str(number) / 'ns/pid').stat().st_ino] for number in processes]
+        except FileNotFoundError:
+            # A probe may have exited between observing cgroup.procs and /proc.
+            continue
+        if container_pids(read_control(directory, 'cgroup.procs'), pid) == processes:
+            check_member_namespaces(processes, namespaces, pid_namespace)
+            return raw, namespaces
+    raise ValueError('FIELD_CGROUP_CONTAINER_MEMBERSHIP_UNSTABLE')
 
 
 def runtime_key(receipt):
@@ -136,16 +179,25 @@ def runtime_key(receipt):
                                           'process', 'listener'))
 
 
-def capture_cgroup_capacity(candidate, manifest_sha256, role, pid, address, port, *, sample_count, interval_ms):
+def capture_cgroup_capacity(candidate, manifest_sha256, role, pid, address, port, *, sample_count, interval_ms,
+                            kubernetes_container_id=None):
     require(platform.system() == 'Linux' and uint(sample_count, 2, MAX_SAMPLES)
             and uint(interval_ms, 1, 60_000) and (sample_count - 1) * interval_ms <= MAX_CAPTURE_MS,
             'FIELD_CGROUP_CAPTURE_SETTINGS')
     proc = Path('/proc')
     process = proc / str(pid)
     address = listener_address(address)
-    runtime_start = capture_runtime(candidate, manifest_sha256, role, pid, str(address), port)
+    in_container = kubernetes_container_id is not None
+    runtime_options = {'kubernetes_container': True} if in_container and role == 'dex-router' else {}
+    runtime_start = capture_runtime(candidate, manifest_sha256, role, pid, str(address), port, **runtime_options)
     stamp = executable_stamp((process / 'exe').stat())
     path, mount = member_path(process), mount_identity(proc)
+    if in_container:
+        check_container_path(path, kubernetes_container_id)
+        require(runtime_start['process']['namespace_pid'] == 1
+                and (role != 'dex-router' or runtime_start['container_id'] == kubernetes_container_id),
+                'FIELD_CGROUP_CONTAINER_IDENTITY')
+    pid_namespace = runtime_start['process']['pid_namespace']
 
     def check_process():
         require(dict(pid=pid, **process_identity(proc, process, address, port)) == runtime_start['process']
@@ -166,9 +218,15 @@ def capture_cgroup_capacity(candidate, manifest_sha256, role, pid, address, port
             with ExitStack() as observation:
                 levels, before = open_hierarchy(observation, proc, mount, path)
                 require(before == inodes, 'FIELD_CGROUP_HIERARCHY_CHANGED')
-                processes = dedicated_leaf(levels[-1], pid)
+                if in_container:
+                    processes, before_namespaces = container_leaf(levels[-1], proc, pid, pid_namespace)
+                else:
+                    processes = dedicated_leaf(levels[-1], pid)
                 rows = [{name: read_control(fd, name, optional=name != 'cpu.stat') for name in FILES} for fd in levels]
-                require(dedicated_leaf(levels[-1], pid) == processes, 'FIELD_CGROUP_DEDICATED_LEAF')
+                if in_container:
+                    processes_after, after_namespaces = container_leaf(levels[-1], proc, pid, pid_namespace)
+                else:
+                    require(dedicated_leaf(levels[-1], pid) == processes, 'FIELD_CGROUP_DEDICATED_LEAF')
             with ExitStack() as observation:
                 _, after = open_hierarchy(observation, proc, mount, path)
                 require(after == inodes, 'FIELD_CGROUP_HIERARCHY_CHANGED')
@@ -177,17 +235,22 @@ def capture_cgroup_capacity(candidate, manifest_sha256, role, pid, address, port
             finished_ns = time.monotonic_ns()
             sample = dict(started_ns=started_ns - capture_start, finished_ns=finished_ns - capture_start,
                           started_unix_ns=started_wall, finished_unix_ns=finished_wall, levels=rows, leaf_procs=processes)
+            if in_container:
+                sample.update(leaf_procs_after=processes_after, leaf_pid_namespaces=[before_namespaces, after_namespaces])
             size += len(json.dumps(sample)) + 2
             require(size <= MAX_CAPTURE_BYTES - 32768 and finished_ns - capture_start <= MAX_CAPTURE_MS * NS_PER_MS,
                     'FIELD_CGROUP_CAPTURE_LIMIT')
             samples.append(sample)
             next_sample = max(started_ns + interval_ms * NS_PER_MS, finished_ns + NS_PER_MS)
-        runtime_end = capture_runtime(candidate, manifest_sha256, role, pid, str(address), port)
+        runtime_end = capture_runtime(candidate, manifest_sha256, role, pid, str(address), port, **runtime_options)
         check_process()
-        require(runtime_key(runtime_start) == runtime_key(runtime_end), 'FIELD_CGROUP_PROCESS_CHANGED')
-    return dict(version=1, scope=SCOPE, runtime_start=runtime_start, runtime_end=runtime_end,
-                cgroup=dict(path=path, mount_id=mount[1], device=mount[2], namespace_inode=INITIAL_CGROUP_NS, inodes=inodes),
-                samples=samples)
+        require(runtime_key(runtime_start) == runtime_key(runtime_end)
+                and runtime_start.get('container_id') == runtime_end.get('container_id'), 'FIELD_CGROUP_PROCESS_CHANGED')
+    cgroup = dict(path=path, mount_id=mount[1], device=mount[2], namespace_inode=INITIAL_CGROUP_NS, inodes=inodes)
+    if in_container:
+        cgroup['container_id'] = kubernetes_container_id
+    return dict(version=2 if in_container else 1, scope=SCOPE, runtime_start=runtime_start, runtime_end=runtime_end,
+                cgroup=cgroup, samples=samples)
 
 
 def integer(value, minimum=0):
@@ -247,12 +310,21 @@ def read_level(raw):
         raw['memory.events'], {'oom', 'oom_kill', *PRESSURE_FIELDS})
 
 
-def observe_sample(raw, pid, count):
-    require(fields(raw, SAMPLE_CLOCK_FIELDS | {'levels', 'leaf_procs'})
+def observe_sample(raw, pid, count, *, pid_namespace=None):
+    expected_fields = SAMPLE_CLOCK_FIELDS | {'levels', 'leaf_procs'}
+    if pid_namespace is not None:
+        expected_fields |= {'leaf_procs_after', 'leaf_pid_namespaces'}
+    require(fields(raw, expected_fields)
             and all(uint(raw[key], 1 if key.endswith('unix_ns') else 0) for key in SAMPLE_CLOCK_FIELDS)
             and raw['started_ns'] < raw['finished_ns'] and isinstance(raw['leaf_procs'], str)
-            and raw['leaf_procs'].splitlines() == [str(pid)] and isinstance(raw['levels'], list)
-            and len(raw['levels']) == count, 'FIELD_CGROUP_SAMPLE')
+            and isinstance(raw['levels'], list) and len(raw['levels']) == count, 'FIELD_CGROUP_SAMPLE')
+    if pid_namespace is None:
+        require(raw['leaf_procs'].splitlines() == [str(pid)], 'FIELD_CGROUP_SAMPLE')
+    else:
+        namespaces = raw['leaf_pid_namespaces']
+        require(isinstance(namespaces, list) and len(namespaces) == 2, 'FIELD_CGROUP_CONTAINER_PID_NAMESPACE')
+        for field, member_namespaces in zip(('leaf_procs', 'leaf_procs_after'), namespaces, strict=True):
+            check_member_namespaces(container_pids(raw[field], pid), member_namespaces, pid_namespace)
     return [read_level(level) for level in raw['levels']]
 
 
@@ -328,28 +400,43 @@ def capacity_observation(samples, rows, policy):
                 effective_memory_max_bytes=min(hard), effective_memory_pressure_bytes=memory)
 
 
-def verify_cgroup_capacity(path, sha256, candidate, manifest_sha256, expected_receipts, window_ns, policy):
+def verify_cgroup_capacity(path, sha256, candidate, manifest_sha256, expected_receipts, window_ns, policy,
+                           *, expected_container_id=None):
     valid_capacity_policy(policy)
     require(isinstance(window_ns, (list, tuple)) and len(window_ns) == 2 and uint(window_ns[0], 1)
             and uint(window_ns[1], window_ns[0] + 1) and isinstance(expected_receipts, (list, tuple))
             and len(expected_receipts) == 2, 'FIELD_CGROUP_EXPECTED_WINDOW')
     capture = pinned_json(Path(path), sha256, MAX_CAPTURE_BYTES)
     require(fields(capture, {'version', 'scope', 'runtime_start', 'runtime_end', 'cgroup', 'samples'})
-            and uint(capture['version'], 1, 1) and capture['scope'] == SCOPE, 'FIELD_CGROUP_CAPTURE')
+            and uint(capture['version'], 1, 2) and capture['scope'] == SCOPE, 'FIELD_CGROUP_CAPTURE')
     start, end, approved_before, approved_after = [validate_receipt(receipt, candidate, manifest_sha256)
         for receipt in (capture['runtime_start'], capture['runtime_end'], *expected_receipts)]
     require(all(runtime_key(start) == runtime_key(receipt) for receipt in (end, approved_before, approved_after)),
             'FIELD_CGROUP_RUNTIME_BINDING')
     cgroup = capture['cgroup']
-    require(fields(cgroup, {'path', 'mount_id', 'device', 'namespace_inode', 'inodes'})
+    in_container = capture['version'] == 2
+    cgroup_fields = {'path', 'mount_id', 'device', 'namespace_inode', 'inodes'}
+    if in_container:
+        cgroup_fields.add('container_id')
+    require(fields(cgroup, cgroup_fields)
             and cgroup['namespace_inode'] == INITIAL_CGROUP_NS and uint(cgroup['mount_id'], 1)
             and isinstance(cgroup['device'], list) and len(cgroup['device']) == 2
             and all(uint(item) for item in cgroup['device']) and isinstance(cgroup['inodes'], list)
             and all(uint(item, 1) for item in cgroup['inodes']) and len(set(cgroup['inodes'])) == len(cgroup['inodes'])
             and len(cgroup['inodes']) == len(path_parts(cgroup['path'])) + 1, 'FIELD_CGROUP_HIERARCHY')
+    pid_namespace = None
+    if in_container:
+        require(cgroup['container_id'] == expected_container_id and start['process']['namespace_pid'] == 1,
+                'FIELD_CGROUP_CONTAINER_IDENTITY')
+        check_container_path(cgroup['path'], expected_container_id)
+        if start['role'] == 'dex-router':
+            require(all(receipt.get('container_id') == expected_container_id
+                        for receipt in (start, end, approved_before, approved_after)), 'FIELD_CGROUP_CONTAINER_IDENTITY')
+        pid_namespace = start['process']['pid_namespace']
     samples = capture['samples']
     require(isinstance(samples, list) and 2 <= len(samples) <= MAX_SAMPLES, 'FIELD_CGROUP_SAMPLE_COUNT')
-    rows = [observe_sample(sample, start['process']['pid'], len(cgroup['inodes'])) for sample in samples]
+    rows = [observe_sample(sample, start['process']['pid'], len(cgroup['inodes']), pid_namespace=pid_namespace)
+            for sample in samples]
     config = [entry[0] for entry in rows[0]]
     require(all([entry[0] for entry in row] == config for row in rows), 'FIELD_CGROUP_LIMITS_CHANGED')
     for earlier, later in zip(rows, rows[1:]):
@@ -375,8 +462,10 @@ def verify_cgroup_capacity(path, sha256, candidate, manifest_sha256, expected_re
                   and approved_before['observation_unix_ns'][1] + clock <= window_ns[0]
                   and approved_after['observation_unix_ns'][0] - clock >= window_ns[1]
                   and use_start is not None and use_end is not None and use_end - use_start + 1 >= policy['min_samples'])
-    report = dict(version=1, scope=SCOPE, role=start['role'], manifest_sha256=manifest_sha256,
+    report = dict(version=capture['version'], scope=SCOPE, role=start['role'], manifest_sha256=manifest_sha256,
                   capture_sha256=sha256, window_unix_ns=list(window_ns), sample_count=0)
+    if in_container:
+        report['container_id'] = expected_container_id
     if not sufficient:
         return dict(report, verdict='INCONCLUSIVE', reason='FIELD_CGROUP_WINDOW_UNPROVEN')
     selected = samples[use_start:use_end + 1]
@@ -404,11 +493,13 @@ def main():
     command.add_argument('--port', required=True, type=int)
     command.add_argument('--sample-count', required=True, type=int)
     command.add_argument('--interval-ms', required=True, type=int)
+    command.add_argument('--kubernetes-container-id', help='approved workload CRI container ID without runtime prefix')
     args = cli.parse_args()
     try:
         candidate = read_build_manifest(args.manifest, args.manifest_sha256)
         result = capture_cgroup_capacity(candidate, args.manifest_sha256, args.role, args.pid, args.address, args.port,
-                                         sample_count=args.sample_count, interval_ms=args.interval_ms)
+                                         sample_count=args.sample_count, interval_ms=args.interval_ms,
+                                         kubernetes_container_id=args.kubernetes_container_id)
     except (OSError, ValueError, IndexError, StopIteration) as error:
         print(str(error) if str(error).startswith('FIELD_CGROUP_') else 'Linux cgroup capacity capture rejected.', file=sys.stderr)
         return 2

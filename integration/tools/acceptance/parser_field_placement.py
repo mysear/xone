@@ -200,6 +200,7 @@ def verify_parser_placement(approval_path, approval_sha256, capture, report, man
                 ebs_nvme_mounts_verified=requires_kv and all(mount['version'] == 3 for mount in mounts.values()),
                 provider_ids={role: pod['provider_id'] for role, pod in placed.items()},
                 pod_ips={role: pod['pod_ip'] for role, pod in placed.items()},
+                container_ids={role: pod['container_id'].split('://', 1)[1] for role, pod in placed.items()},
                 volumes={role: {key: pod[key] for key in ('csi_driver', 'volume_handle')}
                          for role, pod in placed.items()},
                 runtime_receipt_sha256=runtime_receipt_pins,

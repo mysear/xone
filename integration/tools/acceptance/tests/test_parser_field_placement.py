@@ -204,6 +204,7 @@ class ParserFieldPlacementTests(unittest.TestCase):
         self.assertIs(result['parser_placement_verified'], True)
         self.assertIs(result['parser_kv_mount_verified'], True)
         self.assertIs(result['ebs_nvme_mounts_verified'], False)
+        self.assertEqual(result['container_ids'], {'old': '1' * 64, 'new': '2' * 64})
         self.assertIs(self.report['physical_fault_domains_verified'], False)
 
     def test_binds_ebs_nvme_serial_to_approved_csi_volume_on_all_three_mounts(self):

@@ -50,7 +50,7 @@ class FieldCapacityTests(unittest.TestCase):
                          workload_outer_interval_unix_ns=[150, 450])
         self.observed_resources = ([130, 470], [125, 475])
 
-    def verify(self, resource_verdicts=('PASS', 'PASS')):
+    def verify(self, resource_verdicts=('PASS', 'PASS'), *, container_ids=(None, None)):
         pin = artifact(self.path, self.approval)
         results = [dict(verdict=verdict, observed_interval_unix_ns=window)
                    for verdict, window in zip(resource_verdicts, self.observed_resources, strict=True)]
@@ -63,6 +63,7 @@ class FieldCapacityTests(unittest.TestCase):
                                            router_samples=[], journal_units=[])
         self.assertEqual([call.args[4] for call in read_resource.call_args_list], [self.parser_receipts, self.router_receipts])
         self.assertEqual([call.args[5] for call in read_resource.call_args_list], [[140, 460], [140, 460]])
+        self.assertEqual([call.kwargs['expected_container_id'] for call in read_resource.call_args_list], list(container_ids))
         return result
 
     def test_actor_resources_enclose_all_possible_work_time_and_give_a_scoped_verdict(self):
@@ -99,6 +100,17 @@ class FieldCapacityTests(unittest.TestCase):
         self.observed_resources[0][0] = 100
         with self.assertRaisesRegex(ValueError, 'FIELD_CAPACITY_RESOURCE_OUTSIDE_ISOLATION'):
             self.verify()
+
+    def test_container_bindings_come_from_same_verified_parser_period_and_native_router_receipts(self):
+        parser_id, router_id = 'a' * 64, 'b' * 64
+        self.release['placement'] = dict(parser_placement_verified=True, parser_kv_mount_verified=True,
+                                         runtime_receipt_sha256={'new': 'parser-start'}, container_ids={'new': parser_id})
+        for receipt in self.router_receipts:
+            receipt['container_id'] = router_id
+        self.verify(container_ids=(parser_id, router_id))
+        self.release['placement']['runtime_receipt_sha256']['new'] = 'other-period'
+        self.router_receipts[1]['container_id'] = 'c' * 64
+        self.verify()
 
     def test_capacity_tips_require_native_tail_receipts_and_distinct_authenticated_parser_samples(self):
         fixture = ParserFieldContinuityTests()

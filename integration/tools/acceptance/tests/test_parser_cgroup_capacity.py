@@ -1,4 +1,5 @@
 from copy import deepcopy
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-from parser_cgroup_capacity import INITIAL_CGROUP_NS, NS_PER_MS, SCOPE, verify_cgroup_capacity
+from parser_cgroup_capacity import INITIAL_CGROUP_NS, NS_PER_MS, SCOPE, container_leaf, verify_cgroup_capacity
 from parser_runtime_receipt import SCOPE as RUNTIME_SCOPE
 from test_parser_build_manifest import manifest
 from test_parser_runtime_receipt import artifact
@@ -16,6 +17,7 @@ from test_parser_runtime_receipt import artifact
 START = 1_800_000_000_000_000_000
 ROLE = 'dex-router'
 PID = 51
+CONTAINER_ID = 'a' * 64
 
 
 def wall(ms):
@@ -75,10 +77,22 @@ class ParserCgroupCapacityTests(unittest.TestCase):
                                  network_namespace=42, pid_namespace=7, namespace_pid=PID, socket_inode=17),
                     observation_unix_ns=[wall(before), wall(after)])
 
-    def verify(self, *, pin=None):
+    def verify(self, *, pin=None, container_id=None):
         actual_pin = artifact(self.path, self.capture)
         return verify_cgroup_capacity(self.path, pin or actual_pin, self.candidate, self.manifest_sha256,
-                                      self.runtime, self.window, self.policy)
+                                      self.runtime, self.window, self.policy, expected_container_id=container_id)
+
+    def use_container_capture(self, role):
+        self.capture['version'] = 2
+        self.capture['cgroup'].update(path=f'/workloads/cri-containerd-{CONTAINER_ID}.scope', container_id=CONTAINER_ID)
+        for receipt in (*self.runtime, self.capture['runtime_start'], self.capture['runtime_end']):
+            receipt.update(role=role, executable={key: self.candidate['artifacts'][role][key]
+                                                  for key in ('sha256', 'size_bytes')})
+            receipt['process']['namespace_pid'] = 1
+            if role == 'dex-router':
+                receipt.update(version=2, container_id=CONTAINER_ID)
+        for sample in self.capture['samples']:
+            sample.update(leaf_procs_after=f'{PID}\n', leaf_pid_namespaces=[[[PID, 7]], [[PID, 7]]])
 
     def test_finite_limits_from_visible_hierarchy_and_conservative_usage(self):
         report = self.verify()
@@ -126,6 +140,61 @@ class ParserCgroupCapacityTests(unittest.TestCase):
         self.capture['samples'][1]['levels'][1]['cpu.max'] = '100000 100000\n'
         with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_LIMITS_CHANGED$'):
             self.verify()
+
+    def test_kubernetes_parser_counts_probe_processes_and_requires_independent_container_match(self):
+        self.use_container_capture('go-parser')
+        sample = self.capture['samples'][1]
+        # The probe runs inside the Parser container and exits during the observation.
+        sample['leaf_procs'] = f'52\n{PID}\n53\n'
+        sample['leaf_pid_namespaces'][0] += [[52, 7], [53, 7]]
+        report = self.verify(container_id=CONTAINER_ID)
+        self.assertEqual((report['version'], report['verdict'], report['container_id']), (2, 'PASS', CONTAINER_ID))
+        self.assertEqual(report['observed_peaks']['cpu_usage_bps'], 3334)
+        for independent_id in (None, 'b' * 64):
+            with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_CONTAINER_IDENTITY$'):
+                self.verify(container_id=independent_id)
+        sample['leaf_pid_namespaces'][0][1][1] = 9
+        with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_CONTAINER_PID_NAMESPACE$'):
+            self.verify(container_id=CONTAINER_ID)
+        sample['leaf_procs_after'] = '52\n'
+        sample['leaf_pid_namespaces'][0][1][1] = 7
+        with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_CONTAINER_MEMBERSHIP$'):
+            self.verify(container_id=CONTAINER_ID)
+
+    def test_kubernetes_router_requires_router_runtime_v2_and_exact_recognized_cri_leaf(self):
+        self.use_container_capture('dex-router')
+        self.assertEqual(self.verify(container_id=CONTAINER_ID)['verdict'], 'PASS')
+        self.capture['cgroup']['path'] = f'/workloads/unrelated-{CONTAINER_ID}.scope'
+        with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_CONTAINER_IDENTITY$'):
+            self.verify(container_id=CONTAINER_ID)
+        self.capture['cgroup']['path'] = f'/workloads/cri-containerd-{CONTAINER_ID}.scope'
+        self.runtime[1]['container_id'] = 'b' * 64
+        with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_CONTAINER_IDENTITY$'):
+            self.verify(container_id=CONTAINER_ID)
+
+    def test_leaf_reader_accepts_probe_in_same_namespace_and_rejects_other_namespace_or_subtree(self):
+        root = Path(self.directory.name)
+        proc, leaf = root / 'proc', root / 'cgroup'
+        leaf.mkdir()
+        (leaf / 'cgroup.type').write_text('domain\n')
+        (leaf / 'cgroup.procs').write_text(f'52\n{PID}\n')
+        descriptor = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, descriptor)
+        owner_ns, probe_ns = (proc / str(number) / 'ns/pid' for number in (PID, 52))
+        owner_ns.parent.mkdir(parents=True)
+        owner_ns.touch()
+        probe_ns.parent.mkdir(parents=True)
+        probe_ns.hardlink_to(owner_ns)
+        inode = owner_ns.stat().st_ino
+        _, namespaces = container_leaf(descriptor, proc, PID, inode)
+        self.assertEqual(namespaces, [[PID, inode], [52, inode]])
+        probe_ns.unlink()
+        probe_ns.touch()
+        with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_CONTAINER_PID_NAMESPACE$'):
+            container_leaf(descriptor, proc, PID, inode)
+        (leaf / 'child-cgroup').mkdir()
+        with self.assertRaisesRegex(ValueError, '^FIELD_CGROUP_DEDICATED_LEAF$'):
+            container_leaf(descriptor, proc, PID, inode)
 
     def test_rejects_counter_rollback_and_records_missing_coverage(self):
         self.policy['max_sample_gap_ms'] = 105

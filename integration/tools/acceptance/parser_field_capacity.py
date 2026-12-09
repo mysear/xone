@@ -48,20 +48,20 @@ def read_tips(approval, approval_path, writer, capture, sides, report):
     return tips, parser_bounds
 
 
-def containing_runtime(periods, window, receipts):
+def containing_runtime_period(periods, window):
     start, end = window
     matching = [row for row in periods if row['opening_unix_ns'] <= start and end <= row['closing_unix_ns']]
     require(len(matching) == 1, 'FIELD_CAPACITY_PARSER_RUNTIME_WINDOW')
-    return tuple(receipts[matching[0][key + '_sha256']] for key in ('before', 'after'))
+    return matching[0]
 
 
-def read_resource(root, resource, candidate, manifest_sha256, expected, window):
+def read_resource(root, resource, candidate, manifest_sha256, expected, window, *, container_id):
     require(fields(resource, {'capture', 'policy'}), 'FIELD_CAPACITY_RESOURCE_INPUT')
     pin = resource['capture']
     require(fields(pin, {'path', 'sha256'}) and isinstance(pin['path'], str) and bool(pin['path'])
             and digest(pin['sha256']), 'FIELD_CAPACITY_RESOURCE_INPUT')
     return verify_cgroup_capacity(root / pin['path'], pin['sha256'], candidate, manifest_sha256, expected, window,
-                                  resource['policy'])
+                                  resource['policy'], expected_container_id=container_id)
 
 
 def verify_field_capacity(approval_path, approval_sha256, *, parser_release, candidate, capture, sides,
@@ -98,10 +98,21 @@ def verify_field_capacity(approval_path, approval_sha256, *, parser_release, can
     period = router['runtime']
     require(period['opening_unix_ns'] <= window[0] and window[1] <= period['closing_unix_ns'],
             'FIELD_CAPACITY_ROUTER_RUNTIME_WINDOW')
-    expected = dict(parser=containing_runtime(parser_release['instances']['new'], window, runtime_receipts),
+    parser_period = containing_runtime_period(parser_release['instances']['new'], window)
+    parser_before = parser_period['before_sha256']
+    expected = dict(parser=(runtime_receipts[parser_before], runtime_receipts[parser_period['after_sha256']]),
                     router=router_runtime_receipts)
+    placement = parser_release.get('placement', {})
+    parser_container = None
+    if (placement.get('parser_placement_verified') is True and placement.get('parser_kv_mount_verified') is True
+            and placement['runtime_receipt_sha256']['new'] == parser_before):
+        parser_container = placement.get('container_ids', {}).get('new')
+    router_ids = {receipt.get('container_id') for receipt in router_runtime_receipts}
+    router_container = next(iter(router_ids)) if len(router_ids) == 1 else None
+    containers = dict(parser=parser_container, router=router_container)
     resources = {role: read_resource(approval_path.parent, approval['resources'][role], candidate,
-                                     parser_release['manifest_sha256'], expected[role], window) for role in ROLES}
+                                     parser_release['manifest_sha256'], expected[role], window,
+                                     container_id=containers[role]) for role in ROLES}
     for resource in resources.values():
         if resource['verdict'] != 'INCONCLUSIVE':
             first, last = resource['observed_interval_unix_ns']

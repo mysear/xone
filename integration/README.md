@@ -584,7 +584,7 @@ python3.11 -B integration/tools/acceptance/parser_storage_receipt.py \
 
 在新主就绪后、隔离仍持续时取得两份独立的 Kafka `read_committed` 当前尾部点验。按[持续提交采集](#复验旧主恢复后的持续提交)的命令，分别以新主合格状态的精确引用和 `--require-tail-tip` 取得 `opening`、`closing`。两份点验均须使用同一候选、同一 PostgreSQL holder、相同原生 Kafka topic UUID，且匹配到隔离时的 Parser 和 Router 原始响应。复验从前后两个实际尾部之间的原生 Kafka 区间统计新提交的规范状态单元，用保守时间上界计算提交速率下界。已有积压的回放和同一引用的重复发布不能计作新规范进度。
 
-在备用 Parser 和幸存 Router 所在 Linux 主机上并行采集各自的 cgroup v2。使用宿主机初始 cgroup 命名空间和实际 PID、监听地址及端口。每个进程使用只有该进程的叶子 cgroup，采样时段包住两次尾部与服务观察的整个可能区间。示例中的参数按已批准的负载时长及采样间距填写。 [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+在备用 Parser 和幸存 Router 所在 Linux 主机上并行采集各自的 cgroup v2。使用宿主机初始 cgroup 命名空间和实际 PID、监听地址及端口。采样时段包住两次尾部与服务观察的整个可能区间。示例中的参数按已批准的负载时长及采样间距填写。普通进程版原件要求叶子 cgroup 仅有该进程。 [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 
 ```sh
 python3.11 -B integration/tools/acceptance/parser_cgroup_capacity.py capture \
@@ -593,9 +593,11 @@ python3.11 -B integration/tools/acceptance/parser_cgroup_capacity.py capture \
   --sample-count "$sample_count" --interval-ms "$interval_ms" > /path/to/cgroup-capture.json
 ```
 
+Kubernetes 工作负载在上述命令追加 `--kubernetes-container-id "$approved_container_id"`，使用已批准 Pod 的实际 CRI 容器 ID，去掉 `containerd://` 等运行时前缀。第 2 版原件要求候选进程是容器 PID 1、处于已确认的专用容器叶组且无子 cgroup。每次采样前后核对候选进程和同 PID 命名空间的成员，周期性健康探针使用的 CPU 和内存计入该容器的完整计数。Parser 复验使用 `--placement` 已核对的新主容器与状态卷，并匹配同一运行时收据。Router 复验使用前后两份 `parser_runtime_receipt.py capture --kubernetes-container` 容器收据。 [Kubernetes 存活和就绪探针](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
+
 传入 `parser_field_release.py takeover --capacity APPROVAL SHA256`，同时提供可用区、写者、原生 journal 和 Router 的现场复验证据。批准文件使用 `version: 1`、`scope: FIELD_PARSER_ISOLATED_WORKLOAD_CAPACITY`，固定 `manifest_sha256`、`capture_sha256`、`release_approval_sha256`、`zone_approval_sha256`、`router_approval_sha256`、`writer_journal_approval_sha256`、`event_id`、`nonce`、`observer_clock_uncertainty_ms` 和 `max_parser_tip_distance_ms`。`tips` 的 `opening`、`closing` 各固定 `{path, sha256}`。`workload` 固定 `min_isolated_duration_ms`、`max_router_sample_gap_ms`、`min_canonical_commits` 和 `min_canonical_commits_per_minute`。
 
-`resources` 的 `parser`、`router` 各填原始 cgroup 采集的 `capture: {path, sha256}` 和 `policy`。逐角色政策字段为 `min_samples`、`max_sample_gap_ms`、`max_cpu_usage_bps`、`max_cpu_throttle_bps`、`max_memory_usage_bps` 和 `clock_uncertainty_ms`。所有路径相对批准文件解析。复验核对同一 Linux 进程及 cgroup 祖先配额，使用各主机的单调时钟计算计数器速率，以保守 UTC 窗口关联工作量与资源样本。结果覆盖实测提交速率下的进程 CPU、内存和节流余量。宿主机、Kafka、PostgreSQL、源 RPC、对象归档和线上整体容量仍需独立测量。 [Linux cgroup 配额和事件](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+`resources` 的 `parser`、`router` 各填原始 cgroup 采集的 `capture: {path, sha256}` 和 `policy`。逐角色政策字段为 `min_samples`、`max_sample_gap_ms`、`max_cpu_usage_bps`、`max_cpu_throttle_bps`、`max_memory_usage_bps` 和 `clock_uncertainty_ms`。所有路径相对批准文件解析。复验核对同一 Linux 进程及 cgroup 祖先配额，使用各主机的单调时钟计算计数器速率，以保守 UTC 窗口关联工作量与资源样本。结果覆盖实测提交速率下的专用进程组或已验证容器的 CPU、内存和节流余量。宿主机、Kafka、PostgreSQL、源 RPC、对象归档和线上整体容量仍需独立测量。 [Linux cgroup 配额和事件](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 
 #### 核验同一隔离负载下的 Kafka 与 PostgreSQL
 

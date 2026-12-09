@@ -2,6 +2,20 @@
 
 本目录为首批八条链生成解析 owner 和下游 Router 的现场候选清单。每条链在两个可用区各放置一个正常 Parser 副本和一个 Router 副本。Parser 使用各自的状态卷，由 PostgreSQL 租约及 Kafka producer fencing 决定规范 writer。Router 使用独立消费身份和临时工作卷。
 
+## 打包同一候选
+
+使用获批的 Linux release 候选构建，其平台与两个可用区中的节点一致。镜像打包使用 [候选构建清单](../../integration/README.md#首批链区块解析窗口) 已固定的三个服务二进制，并从同一 Git 提交取出启动器。清单摘要由独立批准渠道提供。
+
+```sh
+python3 deploy/kubernetes/stage_candidate.py \
+  --manifest "$XONE_CANDIDATE/manifest.json" \
+  --manifest-sha256 "$XONE_APPROVED_MANIFEST_SHA256" \
+  --base-image "$XONE_APPROVED_BOOKWORM_BASE" \
+  --output "$XONE_IMAGE_CONTEXTS"
+```
+
+输出的 `contexts.json` 记录源提交、清单摘要、平台、启动器及三个镜像上下文所用的原始二进制摘要。用 Docker BuildKit 在输出记录的平台分别构建三个上下文，`--platform` 使用报告中的值。镜像构建会再次核对其内的可执行文件和启动器摘要。使用批准的镜像发布流程取得最终镜像摘要，再写入部署计划。现场流程使用同一份候选清单做运行进程和文件摘要比对。
+
 ## 生成清单
 
 ```sh
@@ -16,7 +30,7 @@ python3 deploy/kubernetes/render.py --plan "$XONE_DEPLOYMENT_PLAN" > xone-stage1
 | `namespace`、`cluster_domain` | 已批准的命名空间与实际集群 DNS 域 |
 | `zones` | 两个不同的 `topology.kubernetes.io/zone` 标签值，按副本 a、b 排列 |
 | `storage_class`、`parser_storage` | 已存在的 Parser 存储类与每副本容量，例如 `100Gi` |
-| `images` | 以 `chain-parser-go`、`chain-parser-rust`、`dex-router` 为键，值为含 `@sha256:` 摘要的发布镜像。三种镜像须从同一候选提交以仓库根目录为构建上下文生成 |
+| `images` | 以 `chain-parser-go`、`chain-parser-rust`、`dex-router` 为键，值为含 `@sha256:` 摘要的发布镜像。三种镜像使用同一候选清单固定的可执行文件 |
 | `resources` | 同一组镜像键。每个值包含 `requests` 与 `limits`，各含 `cpu`、`memory`、`ephemeral-storage`，例如 `500m`、`2Gi`、`2Gi` |
 | `chains` | `ethereum`、`base`、`bsc`、`solana`、`arbitrum`、`optimism`、`polygon`、`avalanche`。每条链提供 `parser` 和 `router` 两个 Secret 名称数组，均按副本 a、b 排列，所有名称唯一。Solana 另需 `bank_exchange`，其 `primary` 和 `backup` 各指向一个不同的现有 PVC |
 

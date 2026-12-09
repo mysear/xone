@@ -796,6 +796,18 @@ Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 �
 
 本轮为本地候选部署验证。集群准入、实际调度、CSI 跨区能力和获批故障演练仍待现场取证。Solana Bank 交换的两份 PVC 必须都支持跨区并发使用，并在获批单区故障时保持存活区可挂载。保留的主网组合仍为 13/16。Solana 三个主网组合、Base 旧窗证明、现场独立故障域及八链同窗 SLO 继续作为解析封版待办。
 
+### 解析阶段集中验收第八十一轮（2026-12-09）
+
+部署镜像可直接打包获批 Linux release 候选中的 Go Parser、Rust Parser 和 Router。打包核对源码树、二进制摘要、ELF 平台及同提交的启动器，镜像构建再次核对二进制和启动器摘要。进程采样因此可以复用同一份候选清单。 [候选镜像打包](deploy/kubernetes/README.md#打包同一候选)
+
+现场容量采样增加 Kubernetes 容器原件。正常健康探针与候选进程处于同一 PID 命名空间时，其开销计入实际容器的 CPU 和内存。采样前后核对容器叶组和候选进程，复验用已核对的新主 Pod、状态卷及 Router 运行时收据约束容器身份。普通进程的既有单进程原件继续可复验。 [容量采集与复验](integration/README.md#核验可用区隔离期间的提交与资源余量)
+
+82 项容量、放置及封版回归通过。隔离 Linux 容器内的四次实际容量采样都与探针类子进程重叠，容器模式采集和离线验证通过，单进程模式拒绝。另一次采集检测到主机时钟跳变，判定窗口证据不足。候选打包验证三种上下文的文件摘要及四项负例，用固定 Debian 基础镜像实际构建并运行 Go 打包夹具。 [回归日志](integration/artifacts/local/parser-round81/capacity-placement-tests.log) · [实测容器容量](integration/artifacts/local/parser-round81/cgroup-native/result.json) · [打包验收](integration/artifacts/local/parser-round81/stage-candidate-test/run-final/result.json)
+
+从 `36bdd404` 构建的真实 Linux Polygon Parser 以 UID 65532 经部署启动器运行。使用留存主网块 `98088498`、本地隔离的 mTLS Kafka 和 PostgreSQL，以及该块的独立 RPC 原件。三种生成的健康探针通过，两次采样合格且错误就绪为零。替换 TLS 对端地址被拒绝，监听进程前后原件与离线复验一致。 [部署到现场采样入口的本地联验](integration/artifacts/local/parser-round81/acceptance/live-first/compatibility.json)
+
+本轮未发现可新增计入的主网同节点 Bank、Base 固定状态证明或真实现场批准原件。主网覆盖仍为 13/16，Solana 三组及范围交接、Base 旧证明、实际跨区故障和八链同窗 SLO 待封版。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
