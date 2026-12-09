@@ -81,6 +81,13 @@ def endpoint(raw, expected, *, parser=False):
     return host, port or (443 if url.scheme == 'https' else 80), loopback
 
 
+def read_endpoint(path):
+    with path.open('rb') as stream:
+        value = stream.read(8193)
+    require(0 < len(value) <= 8192, 'invalid endpoint file')
+    return value.rstrip(b'\r\n').decode('ascii')
+
+
 def read_token(path):
     if path is None:
         return None

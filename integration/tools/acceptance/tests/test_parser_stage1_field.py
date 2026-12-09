@@ -81,7 +81,8 @@ class ParserStage1FieldTests(unittest.TestCase):
                                handoff_upper_ms=1_400, router_recovery_upper_ms=1_200,
                                max_parser_recovery_ms=1_000, max_handoff_ms=1_800, max_router_recovery_ms=1_500,
                                writer_post_return_units=2, router_native_topic_identity_verified=True,
-                               router_accepted_sockets_verified=True, router_handoff=router_handoff(chain))
+                               parser_accepted_sockets_verified=True, router_accepted_sockets_verified=True,
+                               router_handoff=router_handoff(chain))
         zone = cases['zone_fault']
         zone['native_event_id'] = 'e' * 64
         match = {key: zone[key] for key in ('event_id', 'chain_key', 'native_event_id')}
@@ -448,6 +449,16 @@ class ParserStage1FieldTests(unittest.TestCase):
                 self.assertEqual(result['operational_takeover_slo']['verdict'], 'INCONCLUSIVE')
                 self.assertEqual(result['missing_router_socket_binding_cases'], ['process_fault'])
                 self.assertNotIn('process_fault', result['router_handoffs'])
+
+    def test_strict_takeover_with_legacy_parser_sockets_preserves_false_ready_detection(self):
+        case = self.operational['cases']['process_fault']
+        case.pop('parser_accepted_sockets_verified')
+        result = self.verify()
+        self.assertEqual(result['operational_takeover_slo']['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(result['missing_parser_socket_binding_cases'], ['process_fault'])
+        self.assertNotIn('process_fault', result['router_handoffs'])
+        case['sampled_false_ready']['old'] = 1
+        self.assertEqual(self.verify()['verdict'], 'FAIL')
 
     def test_missing_runtime_and_router_native_checkpoints_are_explicit(self):
         cases = self.operational['cases']

@@ -536,7 +536,7 @@ source-evidence --observe-parser-journal --config /path/to/observer.json \
 
 ### 解析接管状态复验
 
-在同一采样进程中固定旧、新 Parser 的直连端点和各自的采样政策，使用共同的独立 RPC。两份政策的链、确认层级、assignment、池范围、适配器和采样计划应一致。接管政策包含 `version: 1`、`scope`、`event_id`、两份政策的 `old_policy_sha256` 和 `new_policy_sha256`，以及 `max_takeover_ms`。
+主备 Parser 使用各自的直连端点和采样政策，并使用共同的独立 RPC。两份政策的链、确认层级、assignment、池范围、适配器和采样计划应一致。接管政策包含 `version: 1`、`scope`、`event_id`、两份政策的 `old_policy_sha256` 和 `new_policy_sha256`，以及 `max_takeover_ms`。下方直连采样用于受控本地和既有结果复验。现场严格封版使用本节的节点观察器及 v2 接管政策。
 
 ```sh
 python3.11 -B integration/tools/acceptance/parser_field_takeover.py collect \
@@ -555,6 +555,29 @@ python3.11 -B integration/tools/acceptance/parser_field_takeover.py replay \
   --old-policy /path/to/old-policy.json --new-policy /path/to/new-policy.json \
   --capture /path/to/new-takeover-capture/capture.json --capture-sha256 "$approved_capture_sha256"
 ```
+
+现场严格取证时，在主备的 Linux 节点分别用 `parser_field_takeover_observer.py` 直连当地 Parser。各节点的已验证执行方式将标准输入和输出接到协调器。每个命令文件是一组 JSON 字符串，按顺序填写执行器、观察器和它的参数。URL、凭据和 TLS 文件在各自节点读取。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_takeover_observer.py \
+  --role old --policy /path/to/old-policy.json --policy-sha256 "$approved_old_policy_sha256" \
+  --parser-url-file /path/to/parser-url --witness-url-file /path/to/witness-url \
+  --parser-token-file /path/to/parser-token --parser-tls-ca-file /path/to/ca.pem \
+  --parser-tls-cert-file /path/to/collector.pem --parser-tls-key-file /path/to/collector.key \
+  --owner-pid-file /path/to/parser.pid
+```
+
+`new` 侧使用相同接口和对应政策。PID 文件初始写入正整数 PID，观察器须能读取该进程的 `/proc` 和 socket 描述符。文件暂时缺失时观察器可沿用最后已知 PID，重启后以原子替换写入新进程 PID。观察器在发送 HTTP 前逐连接核验进程。旧进程和重启后的进程分别使用各自的前后回执复验。
+
+```sh
+python3.11 -B integration/tools/acceptance/parser_field_takeover.py collect \
+  --policy /path/to/takeover-policy.json --policy-sha256 "$approved_takeover_policy_sha256" \
+  --old-policy /path/to/old-policy.json --new-policy /path/to/new-policy.json \
+  --old-observer-command /path/to/old-command.json --new-observer-command /path/to/new-command.json \
+  --output /path/to/new-takeover-capture
+```
+
+协调器用已批准的时钟误差校准节点单调计时，并核对每组采样位于该请求的发出和收回之间。分布式采集保留原始响应、UTC、TLS 及 socket 归属，将相对计时转换到协调器时钟，并将批准的误差计入恢复上界。封版汇总在 `missing_parser_socket_binding_cases` 列出缺少主备连接归属的演练。
 
 旧实例合格且备用实例未就绪后，采样器原子写入 `armed.json`。已批准的演练操作等待该文件后执行故障，并在该目录原子写入 `fault-ack.json`，保留 `version`、`event_id` 和本次 `nonce`，加入原始执行凭据的 `fault_evidence_sha256`。恢复旧实例后，采样核对其可达且拒绝状态、基线及 Bootstrap，再核对新实例合格。超时单列为不可达。首次合格和完整读接管分别报告从 `armed` 时刻起算的保守上界。
 

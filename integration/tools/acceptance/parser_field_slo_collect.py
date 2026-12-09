@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from launch_parser_windows import LAUNCH_CHAINS, TARGETS, read_object
 from parser_build_manifest import file_identity, require
 from parser_field_evidence import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, fields
-from parser_field_sampler import ParserTLS, SampleWindow, atomic_json, collect, configured_sampler, pinned_json
+from parser_field_sampler import ParserTLS, SampleWindow, atomic_json, collect, configured_sampler, pinned_json, read_endpoint
 from parser_field_slo import read_slo_preflight, validate_slo_policy
 
 
@@ -21,7 +21,6 @@ SCOPE = 'FIELD_PARSER_STEADY_STATE_SLO_COLLECTION'
 INPUT_FIELDS = {'policy', 'parser_url_file', 'witness_url_file', 'parser_token_file',
                 'parser_tls_ca_file', 'parser_tls_cert_file', 'parser_tls_key_file'}
 MAX_INPUT_BYTES = 128 << 10
-MAX_ENDPOINT_BYTES = 8192
 NS_PER_MS = 1_000_000
 
 
@@ -87,13 +86,6 @@ def sample_windows(plan, inputs):
     return {chain: SampleWindow(first_sample, deadline, start, end,
                                 last_sample=first_sample + max(lower, shared_span) / 1000)
             for chain, (lower, _) in limits.items()}
-
-
-def read_endpoint(path):
-    with path.open('rb') as stream:
-        value = stream.read(MAX_ENDPOINT_BYTES + 1)
-    require(0 < len(value) <= MAX_ENDPOINT_BYTES, 'FIELD_SLO_COLLECTION_ENDPOINT')
-    return value.rstrip(b'\r\n').decode('ascii')
 
 
 def collect_worker(path, policy, policy_sha256, paths, window, barrier, *, owner_pid=None):

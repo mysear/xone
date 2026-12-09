@@ -937,6 +937,14 @@ EVM 来源切换的三份正文原件，以及 Router 的消费和归档恢复�
 
 集中回归 380 项通过、15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round95/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round95/stage1-launch-regressions.log)
 
+### 解析阶段集中验收第九十六轮（2026-12-09）
+
+主备故障接管新增节点端观察器，支持在不同 Linux 节点分别读取本机凭据和 PID，再由协调器通过标准输入输出安排同一时序的采样和故障标记。每次私有 HTTP 请求在发送前核对实际连接归属。节点观察器支持进程暂时不可达和 PID 文件原子更换。分布式原件保留正文、墙钟和 socket 归属，校准后的单调计时用于复验，批准时钟误差与毫秒取整计入恢复上界。严格封版逐用例要求主、备和旧主返场的实际响应均能绑定到候选进程。 [接管采集与复验](integration/README.md#解析接管状态复验)
+
+隔离 Linux 运行同端口不同网络命名空间的两个 mTLS 端点、独立 HTTPS RPC 及两条实际标准输入输出采样链路。旧进程退出后实录五次不可达，新的 PID 返场后拒绝私有读取。新主以更高写者代次从 `101` 继续到 `102`。最终首次合格观测上界为 2,091 ms，完整交接观测上界为 5,122 ms。正确返场 PID 的原始响应通过复验，退出前的 PID 被拒绝，离线重放与采集报告一致。一次复跑在故障确认之后中止，具体原因尚未确认，下一轮同构建诊断复跑通过。本次使用受控状态和本地进程，现场跨节点连接、真实 Kafka 和 PostgreSQL 及独立故障域仍待验，主网覆盖为 13/16。 [本地接管原件](integration/artifacts/local/parser-round96/stdio-final-diagnostic/result.json) · [未完成的复跑](integration/artifacts/local/parser-round96/stdio-final/verify.log)
+
+集中回归 395 项通过、15 项按条件跳过，另对毫秒取整的时钟对齐独立重复 20 次全部通过。 [Parser 回归](integration/artifacts/local/parser-round96/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round96/stage1-launch-regressions.log) · [时钟复验](integration/artifacts/local/parser-round96/clock-repetition.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

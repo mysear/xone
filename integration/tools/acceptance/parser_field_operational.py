@@ -170,6 +170,7 @@ def verify_case(case, paths, base, target, window, manifest_path, manifest_sha25
     result = dict(chain_key=case['chain_key'], event_id=case['event_id'], mode=case['mode'], verdict=verdict,
                   reason=reason, capture_sha256=args.capture_sha256, observation_window=capture_window(capture, sides, window),
                   sampled_false_ready=counters, handoff_upper_ms=report['serving_handoff_upper_ms'],
+                  parser_accepted_sockets_verified=bound.get('parser_accepted_sockets_verified') is True,
                   max_handoff_ms=case['max_handoff_ms'], max_router_recovery_ms=case['max_router_recovery_ms'])
     if 'max_parser_recovery_ms' in case:
         result.update(parser_recovery_upper_ms=report['first_qualified_upper_ms'],

@@ -2,10 +2,11 @@
 
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from parser_field_takeover import ordered_rounds, transition, valid_receipt
+from parser_field_takeover import ordered_rounds, takeover_samplers, transition, valid_receipt
 
 
 def observed(start, result, *, writer=0, seq=0, height=0, canonical=1):
@@ -38,6 +39,24 @@ class ParserFieldTakeoverTests(unittest.TestCase):
         self.assertEqual(report['serving_handoff_upper_ms'], 453)
         verdict, reason, _ = self.measure(400)
         self.assertEqual((verdict, reason), ('INCONCLUSIVE', 'SAMPLING_UPPER_BOUND_EXCEEDS_BUDGET'))
+
+    def test_observer_uncertainty_is_added_to_both_recovery_upper_bounds(self):
+        report = {}
+        verdict, reason = transition(report, self.old, self.new, self.event, self.returned, 460,
+                                     timing_uncertainty_ms=20)
+        self.assertEqual((verdict, reason), ('INCONCLUSIVE', 'SAMPLING_UPPER_BOUND_EXCEEDS_BUDGET'))
+        self.assertEqual(report['first_qualified_upper_ms'], 203)
+        self.assertEqual(report['serving_handoff_upper_ms'], 473)
+
+    def test_observer_pair_and_direct_credential_inputs_cannot_be_mixed(self):
+        old, new = Path('old-command.json'), Path('new-command.json')
+        modes = (dict(old_observer_command=old),
+                 dict(old_observer_command=old, new_observer_command=new, old_parser_tls_key_file=Path('secret.pem')),
+                 dict(old_parser_url='https://old.example'))
+        for mode in modes:
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'TAKEOVER_COLLECT_MODE'):
+                with takeover_samplers(SimpleNamespace(**mode), {}, {}, 0):
+                    self.fail('invalid collection mode connected to an observer')
 
     def test_timeout_cannot_substitute_for_explicit_rejection(self):
         self.returned['read_rejection'] = False

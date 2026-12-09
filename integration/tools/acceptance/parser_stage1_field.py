@@ -366,6 +366,7 @@ def verify_operational(report, binding, targets, manifest):
     terminal_faults = {name: {} for name in TERMINAL_FAULT_MODES}
     replica_placement = {}
     dependency_recovery = {name: {} for name in DEPENDENCY_RECOVERY_SCOPES}
+    missing_parser_socket_binding = []
     missing_router_socket_binding = []
     seen_captures, seen_events, seen_native_zones = set(), set(), set()
     duplicate_or_invalid = False
@@ -385,8 +386,13 @@ def verify_operational(report, binding, targets, manifest):
             continue
         seen_captures.add(capture)
         seen_events.add(event)
-        if row.get('router_accepted_sockets_verified') is not True:
+        parser_bound = row.get('parser_accepted_sockets_verified') is True
+        router_bound = row.get('router_accepted_sockets_verified') is True
+        if not parser_bound:
+            missing_parser_socket_binding.append(case)
+        if not router_bound:
             missing_router_socket_binding.append(case)
+        if not (parser_bound and router_bound):
             continue
         owner = targets[row['chain_key']]['owner']
         if mode in TERMINAL_FAULT_MODES:
@@ -424,7 +430,7 @@ def verify_operational(report, binding, targets, manifest):
             if approved_replica_placement(row, manifest):
                 replica_placement.setdefault(row['chain_key'], []).append(case)
     coverage = (versioned and bool(rows) and report.get('missing_cases') == [] and not duplicate_or_invalid
-                and not missing_router_socket_binding
+                and not (missing_parser_socket_binding or missing_router_socket_binding)
                 and all(modes.values()) and all(owners.values()))
     verdict = scoped_verdict(binding, coverage, observed_false_ready=false_ready or failed_case)
     return dict(verdict=verdict, validated_campaign_v2=bool(versioned),
@@ -432,6 +438,7 @@ def verify_operational(report, binding, targets, manifest):
                 owner_runtimes={owner: sorted(cases) for owner, cases in owners.items()},
                 missing_fault_modes=sorted(mode for mode, cases in modes.items() if not cases),
                 missing_owner_runtimes=sorted(owner for owner, cases in owners.items() if not cases),
+                missing_parser_socket_binding_cases=sorted(missing_parser_socket_binding),
                 missing_router_socket_binding_cases=sorted(missing_router_socket_binding),
                 router_handoffs=router_handoffs, archive_recoveries=archive_recoveries,
                 archive_placement={chain: sorted(cases) for chain, cases in archive_placement.items()},
@@ -542,6 +549,7 @@ def verify_stage1_field(slo_report, operational_report, *, expected_manifest_sha
                 steady_state_slo=steady, operational_takeover_slo=operational, steady_state_source_binding=sources,
                 missing_fault_modes=operational['missing_fault_modes'],
                 missing_owner_runtimes=operational['missing_owner_runtimes'],
+                missing_parser_socket_binding_cases=operational['missing_parser_socket_binding_cases'],
                 missing_router_socket_binding_cases=operational['missing_router_socket_binding_cases'],
                 qualifying_zone_cases=operational['fault_modes']['zone_fault'],
                 observed_zone_outages=operational['observed_zone_outages'],

@@ -2,6 +2,7 @@
 """Observe a Parser serving handoff on one clock and reverify the original responses offline."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import secrets
@@ -119,7 +120,7 @@ def ordered_rounds(capture, old_return, post_return_samples=1):
     return elapsed(new['samples'][0])[1], old_return['started_ms']
 
 
-def transition(report, old, new, event, old_return, budget, *, followup=False):
+def transition(report, old, new, event, old_return, budget, *, followup=False, timing_uncertainty_ms=0):
     before = old['samples'][0]
     if old['binding_errors'] or new['binding_errors'] or old['confirmation_policy'] != new['confirmation_policy']:
         return 'INCONCLUSIVE', 'INSTANCE_OR_CONFIRMATION_IDENTITY_UNBOUND'
@@ -156,7 +157,7 @@ def transition(report, old, new, event, old_return, budget, *, followup=False):
         return 'INCONCLUSIVE', 'CANONICAL_CONTINUITY_UNPROVEN'
     finished = candidate['started_ms'] + candidate['sample_elapsed_ms']
     # Millisecond offsets are truncated; round the resulting upper bound outward.
-    report['first_qualified_upper_ms'] = finished - event['armed_ms'] + 1
+    report['first_qualified_upper_ms'] = finished - event['armed_ms'] + 1 + timing_uncertainty_ms
     if first == len(new['samples']) - 1 or old_return['started_ms'] < finished:
         return 'INCONCLUSIVE', 'OLD_RETURN_PRECEDES_VERIFIED_TAKEOVER'
     if not old_return['read_rejection']:
@@ -172,15 +173,20 @@ def transition(report, old, new, event, old_return, budget, *, followup=False):
         if final is None:
             return 'INCONCLUSIVE', 'POST_RETURN_NEW_OWNER_UNOBSERVED'
     final_end = final['started_ms'] + final['sample_elapsed_ms']
-    report['serving_handoff_upper_ms'] = max(old_return['finished_ms'], final_end) - event['armed_ms'] + 1
+    report['serving_handoff_upper_ms'] = (max(old_return['finished_ms'], final_end) - event['armed_ms']
+                                         + 1 + timing_uncertainty_ms)
     if report['serving_handoff_upper_ms'] > budget:
         return 'INCONCLUSIVE', 'SAMPLING_UPPER_BOUND_EXCEEDS_BUDGET'
     return 'PASS', None
 
 
 def report_takeover(policy, sides, capture, policy_sha256):
-    require(fields(capture, {'version', 'policy_sha256', 'old', 'new', 'event', 'old_return'})
-            and uint(capture['version'], 1, 1) and capture['policy_sha256'] == policy_sha256, 'TAKEOVER_CAPTURE')
+    capture_fields = {'version', 'policy_sha256', 'old', 'new', 'event', 'old_return'}
+    remote_clock = max(sides[role]['clock_uncertainty_ms'] for role in ROLES) + 2
+    require((fields(capture, capture_fields) and uint(capture['version'], 1, 1)
+             or fields(capture, capture_fields | {'observer_timing_uncertainty_ms'}) and uint(capture['version'], 2, 2)
+             and uint(capture['observer_timing_uncertainty_ms'], remote_clock, remote_clock))
+            and capture['policy_sha256'] == policy_sha256, 'TAKEOVER_CAPTURE')
     reports = {role: report_capture(sides[role], capture[role], policy[role + '_policy_sha256']) for role in ROLES}
     old_return = verify_old_return(capture['old_return'], sides['old'])
     followup = policy['version'] == 2
@@ -206,7 +212,8 @@ def report_takeover(policy, sides, capture, policy_sha256):
                   old_return=old_return, fault_execution_verified=False, field_release_verified=False, writer_journal_verified=False,
                   physical_fault_domains_verified=False, observations=reports)
     report['verdict'], report['reason'] = transition(report, reports['old'], reports['new'], event, old_return,
-                                                     policy['max_takeover_ms'], followup=followup)
+                                                     policy['max_takeover_ms'], followup=followup,
+                                                     timing_uncertainty_ms=capture.get('observer_timing_uncertainty_ms', 0))
     report['serving_observation_verdict'] = report['verdict']
     if policy['scope'] == 'FIELD' and report['verdict'] == 'PASS':
         report['verdict'], report['reason'] = 'INCONCLUSIVE', 'FAULT_EXECUTION_ATTESTATION_REQUIRED'
@@ -220,8 +227,30 @@ def observed_sample(sampler, capture, index):
     return row['result'] if not errors else 'INCONCLUSIVE'
 
 
-def collect(args, policy, sides):
-    started = time.monotonic()
+@contextmanager
+def takeover_samplers(args, policy, sides, started):
+    commands = {role: getattr(args, role + '_observer_command', None) for role in ROLES}
+    direct = [getattr(args, 'witness_url', None)]
+    for role in ROLES:
+        direct.extend(getattr(args, role + '_' + suffix, None) for suffix in (
+            'parser_url', 'token_file', 'parser_tls_ca_file', 'parser_tls_cert_file', 'parser_tls_key_file'))
+    if any(commands.values()):
+        require(all(commands.values()) and not any(direct), 'TAKEOVER_COLLECT_MODE')
+        from parser_field_takeover_client import RemoteTakeoverSampler, read_observer_command
+
+        argv = {role: read_observer_command(commands[role]) for role in ROLES}
+        with ExitStack() as stack:
+            samplers = {
+                role: stack.enter_context(RemoteTakeoverSampler(argv[role], sides[role], policy[role + '_policy_sha256'],
+                                                                 started=started))
+                for role in ROLES
+            }
+            require(len({sampler.endpoint_sha256 for sampler in samplers.values()}) == 2,
+                    'TAKEOVER_DISTINCT_PARSER_ENDPOINTS')
+            yield samplers, True
+        return
+    require(getattr(args, 'witness_url', None) and all(getattr(args, role + '_parser_url', None) for role in ROLES),
+            'TAKEOVER_COLLECT_MODE')
     samplers = {
         role: configured_sampler(sides[role], getattr(args, role + '_parser_url'), args.witness_url,
                                  getattr(args, role + '_token_file'), started=started,
@@ -230,9 +259,21 @@ def collect(args, policy, sides):
     }
     require(len({endpoint(getattr(args, role + '_parser_url'), sides[role]['parser_url_sha256'], parser=True)[:2]
                  for role in ROLES}) == 2, 'TAKEOVER_DISTINCT_PARSER_ENDPOINTS')
+    yield samplers, False
+
+
+def collect(args, policy, sides):
+    with takeover_samplers(args, policy, sides, time.monotonic()) as (samplers, distributed):
+        return collect_samples(args, policy, sides, samplers, distributed=distributed)
+
+
+def collect_samples(args, policy, sides, samplers, *, distributed):
     args.output.mkdir(mode=0o700)
     capture = dict(version=1, policy_sha256=args.policy_sha256,
                    event=dict(armed_ms=None, nonce=None, acknowledged_ms=None, receipt=None))
+    if distributed:
+        clock_margin = max(sides[role]['clock_uncertainty_ms'] for role in ROLES) + 2
+        capture.update(version=2, observer_timing_uncertainty_ms=clock_margin)
     for role in ROLES:
         capture[role] = dict(version=1, policy_sha256=policy[role + '_policy_sha256'],
                              opening=samplers[role].identity(), samples=[])
@@ -254,7 +295,8 @@ def collect(args, policy, sides):
                 event.update(acknowledged_ms=samplers['old'].offset(), receipt=receipt)
         capture['old']['samples'].append(samplers['old'].sample())
         if index == return_index:
-            capture['old_return'] = observe_old_return(samplers['old'])
+            old = samplers['old']
+            capture['old_return'] = old.old_return() if distributed else observe_old_return(old)
             if index < count - 1 and verify_old_return(capture['old_return'], sides['old'])['read_rejection']:
                 returned_marker = args.output / 'returned-qualified.json'
         capture['new']['samples'].append(samplers['new'].sample())
@@ -282,10 +324,11 @@ def main():
     commands = cli.add_subparsers(dest='mode', required=True)
     capture = commands.add_parser('collect')
     for role in ROLES:
-        capture.add_argument('--' + role + '-parser-url', required=True)
+        capture.add_argument('--' + role + '-parser-url')
         capture.add_argument('--' + role + '-token-file', type=Path)
+        capture.add_argument('--' + role + '-observer-command', type=Path, help='JSON argv for a node-local observer')
         add_parser_tls_arguments(capture, role + '-parser')
-    capture.add_argument('--witness-url', required=True)
+    capture.add_argument('--witness-url')
     capture.add_argument('--output', required=True, type=Path)
     replay = commands.add_parser('replay')
     replay.add_argument('--capture', required=True, type=Path)
@@ -305,7 +348,10 @@ def main():
             report = report_takeover(policy, sides, recorded, args.policy_sha256)
             report['capture_sha256'] = args.capture_sha256
     except (OSError, ValueError, RecursionError) as exc:
-        print(f'Parser takeover evidence rejected ({type(exc).__name__}).', file=sys.stderr)
+        if str(exc) == 'TAKEOVER_COLLECT_MODE':
+            print('Provide both observer command files or both Parser URLs and a witness URL.', file=sys.stderr)
+        else:
+            print(f'Parser takeover evidence rejected ({type(exc).__name__}).', file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report['verdict'] == 'PASS' else 1
