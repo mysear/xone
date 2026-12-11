@@ -1081,6 +1081,14 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 - **跨节点共享卷**。两台独立启动且可读写同一文件的 Linux 客体，在同一台 Mac 的 virtiofs 路径完成四组双向 `flock`。同客体冲突控制正确，对端却在持有侧仍活跃时四次取得排他锁，其中两次为双重排他。释放后写入及双方回读同一字节通过。该挂载组合不满足回收所需的跨客户端互斥，现场须对两份跨节点 RWX 卷各执行双向冲突和释放复核。 [互斥实测](integration/artifacts/local/parser-round111/cross-vm-lock.json) · [部署权限与锁要求](deploy/solana/README.md)
 - **多故障域与封版**。本机仅找到本地声明式放置记录，尚无获批两区环境、现场存储或物理日志。实测仍需绑定发布候选、不同可用区的部署、主备租约、Kafka Topic 和 PostgreSQL 恢复原件，并与八链同窗 SLO 一起复核。解析主网覆盖保持 `13/16`，当前阶段继续为解析。 [部署要求](deploy/kubernetes/README.md) · [现场验收入口](integration/tools/acceptance/parser_stage1_field.py)
 
+### 解析阶段第一百一十二轮（2026-12-11）
+
+Anza 已发布 Agave `v4.5.0`。两个 Solana 主网公开 RPC 返回的 gossip 快照分别有 873 和 874 个节点上报正式版，有 392 和 393 个上报当前已验证的 `4.4.1`。这些是节点数量，不能据此判定质押比例或现场节点版本。 [Agave 正式发布](https://github.com/anza-xyz/agave/releases/tag/v4.5.0) · [本轮节点版本观测](integration/artifacts/local/parser-round112/cluster-versions/report.json)
+
+将现有原生 Bank 补丁逐一对固定上游源码做 `git apply --check`。`4.4.2` 通过文本预检，仍未建立同进程兼容证据。`4.5.0` 正式版和 `4.5.0-rc.1` 均在六个文件的补丁上失败，并锁定 Geyser 接口 `6.0.0`；当前部署配对使用 `5.0.0`。Yellowstone 已有对应 `4.4.2` 的正式版本。面向 `4.5.0-rc.1` 的 Yellowstone 候选与 `4.5.0` 使用相同版本的接口 crate，但锁定的直接依赖有差异。现场若采用 `4.5.0`，需重新固定补丁、工具链与插件，验证同进程 Geyser 通知及父子 Bank 回放。当前已验证的配对保持 `4.4.1`。 [补丁预检](integration/artifacts/local/parser-round112/agave-release/agave-patch-check.json) · [插件源码对照](integration/artifacts/local/parser-round112/agave-release/yellowstone-source-check.json) · [Geyser 依赖对照](integration/artifacts/local/parser-round112/agave-release/geyser-dependency-closure.json)
+
+独立见证复核按仓库 v5 摘要函数重算上一轮的两个父子槽，同时试探两个公开候选。RpcNode 能返回正确主网创世哈希，完整 `getBlock` 需专用端点。Alchemy 文档演示端点因来源白名单拒绝完整请求。两者均未提供可用原件，主网采集继续等待获批 owner、同节点冻结 Bank、可提供完整回执的独立 finalized 见证和批准的范围交接。解析覆盖保持 `13/16`。 [见证复核与原始响应](integration/artifacts/local/parser-round112/solana-witness/report.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
