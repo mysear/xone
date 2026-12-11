@@ -1103,6 +1103,14 @@ Anza 已发布 Agave `v4.5.0`。两个 Solana 主网公开 RPC 返回的 gossip 
 
 准备了独立 Linux `amd64` 构建容器，固定 Bookworm 镜像摘要并复制上一轮两个源码树，副本的补丁摘要逐一一致。源码只读绑定，构建输出写入单独目录。构建入口等待官方摘要验证的 Rust 1.99.1 组件与 Debian 依赖，随后按锁文件编译 Yellowstone 和 validator。Linux 运行验收、主网同节点 Bank、真实跨区卷和故障演练仍待取证，主网覆盖保持 `13/16`。现场共享卷试验使用同一挂载上的独立目录，避免消耗活跃 manifest 根目录的条目预算，也避免变更已有锁文件的 inode。 [Linux 构建容器](integration/artifacts/local/parser-round114/linux-scratch/container.inspect) · [构建日志](integration/artifacts/local/parser-round114/linux-scratch/build.log) · [共享卷要求](deploy/solana/README.md)
 
+### 解析阶段第一百一十五轮（2026-12-11）
+
+新增现场共享卷锁采集入口。读取由现场批准并独立固定摘要的双卷计划，先核对六个参与方的实际挂载、目录及启动身份并拦截跨卷目录别名，再在活跃清单目录的同卷兄弟目录创建唯一探针。验证 Parser A、Parser B 和对应 Agave 导出器之间的双向共享与排他锁、持有期冲突、释放后重新加锁、写入回读和受控清理。Kubernetes 文档补齐辅助 Pod 与兄弟目录布局，保留既有默认挂载和部署方式。 [采集入口](deploy/solana/verify_bank_rwx.py) · [部署说明](deploy/kubernetes/README.md)
+
+六项新增 Linux 单测通过，三项既有 mTLS 桥接测试单独复跑通过。独立验收在 Linux ext4 对两份测试卷各复核 12 组有向锁测试，检查原始记录中的锁持有窗口和三个参与方回读。已知两客体 VirtioFS 在临时目录丢失 setgid 时拒绝继续，并清理本次自建目录。跨卷别名在六方只读核对后拒绝，探针创建次数为零。同机伪造现场条件与错误计划摘要均被拒绝。真实跨物理节点、可用区与提供商存储身份仍需现场原件。 [独立复核](integration/artifacts/local/parser-round115/rwx-independent.wNsSGj/rwx-v2-independent.json)
+
+Linux 构建的首轮工具链解包在宿主挂载遇到 `utime` 权限错误。改用隔离容器内部文件系统后，Rust 1.99.1 安装完成，Yellowstone 的 Linux x86-64 ELF 动态库编译成功。Agave validator 编译已启动，工件配对及同进程启动仍待验证。解析主网覆盖保持 `13/16`。 [Linux 构建日志](integration/artifacts/local/parser-round114/linux-scratch/build-r115.log) · [Yellowstone 编译日志](integration/artifacts/local/parser-round114/linux-scratch/yellowstone-build-r115.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

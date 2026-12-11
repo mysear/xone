@@ -48,6 +48,10 @@ python3 deploy/kubernetes/render.py --plan "$XONE_DEPLOYMENT_PLAN" > xone-stage1
 
 启用 Solana 共享卷自动回收时，两套 Parser 的 `yellowstone.<chain>.shared_reclamation` 均设为 `true`。两个交换卷以共同 GID 65532 提供组读写权限，根目录设 setgid，Agave 导出器加入同组。每个导出器在自己的节点及网络命名空间运行引用桥，经 mTLS 和 bearer 直连两个有独立证书和副本身份的 Parser Pod DNS。发布前验证交换卷在两个可用区和导出节点之间对同一文件提供一致的共享及排他锁。 [引用桥配置与验证](../solana/README.md)
 
+使用交换卷锁取证工具的部署可在每份现有 PVC 挂载根下预置 `manifests/` 和 `probes/` 两个兄弟目录，两者均使用批准的交换 GID、组读写遍历权限与 setgid。两个 Parser 的主、备 `manifest_directory` 分别指向 `/run/xone-bank/primary/manifests` 和 `/run/xone-bank/backup/manifests`。相应 Agave 导出器的 `XONE_BANK_SOURCE_CONFIG` 也将 `manifest_directory` 指向其挂载视图中的同一个 `manifests/`，探针计划使用同卷 `probes/`。渲染的挂载根和现有部署默认布局保持原样。已在挂载根存放原件的部署，只在获批的迁移窗口协同变更双方配置并验证保留的原件与锁 inode。
+
+使用固定到相应 Parser 或 Agave 节点、具备相同 UID/GID 与同一 PVC 挂载视图的获批辅助 Pod 运行 peer。辅助 Pod 提供 Python 和取证脚本，也可从相同节点的受控 SSH 入口运行。 [共享卷锁取证命令与计划格式](../solana/README.md#共享卷锁取证)
+
 ## 现场复核
 
 同链 headless Service 为两个有稳定名称的 Pod 提供 DNS，包括温备。普通 ClusterIP Service 的业务端点由 readiness 控制。Parser 健康探针验证 mTLS，启动和存活探针读取 `/health/live`，就绪探针读取 `/health/ready`。Router 使用集群内 HTTP 检查这两个路由。

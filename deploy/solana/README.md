@@ -19,3 +19,32 @@ python3 deploy/solana/source_refs_bridge.py \
 部署时用两个实际 Parser 节点和 Agave 节点验证同一交换卷 inode 的锁互斥。目录预算须容纳活跃会话、WAL 轮换、已提交但尚待归档的原件，并留出断联恢复用量。主备任一不可验证时，导出器在预算内继续导出，达到上限时等待恢复。共享模式只自动处理带 `-gc1` 会话标记的原件，升级前留下的文件沿用已有授权归档及回收流程。
 
 现场确认两个副本均返回可信引用，最新原生 Bank 可连续发布，回收前后两副本的受保护文件均存在。切换写者并独立阻断任一副本，复核水位交接、停删、恢复后的回收和新 Bank 发布。保留交换卷身份、租约、原始文件清单和采样窗口，关联同一候选构建。
+
+## 共享卷锁取证
+
+每份交换卷预留一个与 manifest 目录同挂载的兄弟目录。两个目录由运维方为对应的交换组设置 setgid 和组读写遍历权限。探针仅在预留目录创建唯一的私有子目录和测试锁文件。探针结束时按 inode 检查清理，无需改动活跃 manifest 目录或生产锁文件。使用实际 Parser 及导出器的执行身份和挂载视图。如果用辅助进程启动 peer，需在同节点挂载同一份交换卷，并使用对应用户与组。
+
+从获批拓扑与现场节点分别取得卷身份、节点、可用区及 `/proc/sys/kernel/random/boot_id`。为每个节点准备调用 `python3 /path/to/verify_bank_rwx.py peer` 的受控入口。Kubernetes 可使用固定到对应节点、以相同 UID/GID 挂载同一 PVC 路径并装有 Python 和脚本的获批辅助 Pod。也可用 SSH 在对应节点以相同身份与挂载视图启动。`command` 是完整参数数组，工具直接启动，不拼接 shell 命令。使用 `kubectl exec -i` 或 SSH 时保留 stdin 和 stdout，省略终端分配，并保证 stdout 只承载协议回复。下列示例展示获批辅助 Pod 的一个 actor。
+
+```json
+{
+  "node": "parser-node-a",
+  "zone": "zone-a",
+  "boot_id": "11111111-1111-1111-1111-111111111111",
+  "uid": 65532,
+  "manifest_dir": "/exchange/primary/manifests",
+  "probe_dir": "/exchange/primary/probes",
+  "command": ["kubectl", "exec", "-i", "xone-bank-probe-a", "--", "python3", "/opt/xone/verify_bank_rwx.py", "peer"]
+}
+```
+
+计划 JSON 包含 `version: 1`、`scope: site` 和 `volumes`。`volumes` 须各有 `primary`、`backup` 条目，每个条目包含独立的 `volume_id`、交换组 `gid` 与 `actors`，后者须各有 `parser-a`、`parser-b`、`exporter`。两个 Parser 在两份卷上的身份需一致，并分别位于不同节点与可用区。导出器可与某个 Parser 同节点，此时该对子保留为同节点控制。对照获批计划的独立 SHA-256 后执行。
+
+```sh
+python3 deploy/solana/verify_bank_rwx.py collect \
+  --plan /path/to/approved-bank-volume-probe.json \
+  --plan-sha256 "$APPROVED_PLAN_SHA256" \
+  --output /path/to/new-bank-volume-probe-report.json
+```
+
+工具先读取两份卷的实际目录身份，拒绝同一 Linux 内核看到的主备目录别名，再创建探针。报告保留每对 actor 双向加锁、同进程独立文件描述符控制、锁释放后的排他获取和写入摘要回读。拒绝、超时或清理无法确认时返回失败。报告中的探针路径可用于经运维方确认后清理残留的临时资源。`component` 模式适用于本地夹具。`site` 结果需与独立的挂载、物理节点和可用区记录一起交付，现场还需附故障切换和实际 Bank 回收的原件。
