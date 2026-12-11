@@ -1129,6 +1129,14 @@ Linux 上采集器 10 项测试和 Solana 封版相关 28 项测试通过。独�
 
 已预检 Linux 版正常 Parser 采集与离线回放夹具。它固定已验收的 R109 Linux Parser、审计器和 Kafka 观察器，兼容当前 v2 物理提交回执并保留错误 Topic 负例。Linux validator 构建仍在编译 RocksDB，实际验收待工件产出。解析主网覆盖保持 `13/16`。 [夹具入口](integration/artifacts/local/parser-round117/r65_linux.py) · [validator 构建日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log)
 
+### 解析阶段集中验收第一百一十八轮（2026-12-11）
+
+Agave 4.5.0 与 Yellowstone 18 候选的 Linux `x86_64` 构建成功。两份 ELF 的动态依赖均可解析。validator 和插件的 SHA-256 分别为 `b4946933068da646b4240a56470c6d8bb2f08a49bd36c75ec597283f3782de76` 和 `abb871088589743b7fc6b2c2792b051883040c7e29707e8e6afbadb806d66e40`。构建容器的默认 seccomp 拒绝 `io_uring`，Agave 在初始化账本时退出。同一对工件改在 Linux 客体的私有网络命名空间启动，仅启用回环且无外部路由。独立复核确认同一 validator 进程映射已固定的插件并持有 Geyser 监听 socket，两个 finalized 槽 `1→2` 的原始 RPC 响应及父子哈希一致。两个槽没有交易。 [构建日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log) · [首次启动诊断](integration/artifacts/local/parser-round114/linux-scratch/r116-agave-preflight-diagnostic/retained-validator.log) · [隔离启动证据](integration/artifacts/local/parser-round114/linux-scratch/r117-agave-preflight-guest-offline/)
+
+正常 Linux Rust Parser 在真实 mTLS Kafka 和 PostgreSQL 上提交本地链 `1→2` 的 v5 原生 Bank。绑定第 109 轮发布候选，独立冷回放与现场结果一致。Go 观察器读取同一物理 Kafka Topic 的两份原始 Unit，区间为 `[0,3)` 和 `[4,7)`。Rust 审计器逐份核验，错误 Topic ID 被拒绝。该试验的 finalized RPC 与 Yellowstone 来自同一台本地 validator。 [采集与回放](integration/artifacts/local/parser-round117/r65-linux-guest-verified/capture-report.json) · [Kafka 原件及负例](integration/artifacts/local/parser-round117/r65-linux-guest-verified/retained-pair-result.json) · [原件独立复核](integration/artifacts/local/parser-round117/r65-linux-independent-check.json)
+
+在相同 Linux 工件上原样复跑第 110 轮旧 Bank 夹具，五次精确检查点均提交成功但未含交易。同次运行的 Agave `solReplayStage` 在 `BlockAborted(78)` 后于 `core/src/replay_stage.rs:600` 发生减法溢出，夹具退出 `1`，尚未进入保留、删除及续提步骤。第 110 轮的 macOS 证据仍有效。主网覆盖保持 `13/16`。Solana 同节点主网 Bank、独立 finalized 见证及范围交接、Base 旧固定窗口、跨节点共享卷与多故障域仍需对应原件。 [旧 Bank 试跑结果](integration/artifacts/local/parser-round117/linux-old-bank.run.log) · [Agave 原始诊断](integration/artifacts/local/parser-round117/linux-old-bank/native-validator.tail.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
