@@ -45,9 +45,49 @@ index e532af99f9ccdfe37055d4ec8253bed822cc978e..bcf3a597e7e89f14be3e2d906ce0813f
  name = "xxhash-rust"
  version = "0.8.19"
 diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
-index 926c5a8d7be4ddafe483dfa5b9d6d2472434ea73..626a1ec8453963aa2ee4c447f4a5e6f772030432 100644
+index 926c5a8d7be4ddafe483dfa5b9d6d2472434ea73..fe542fc42cf53dd5e5265d247f6ccf52906146df 100644
 --- a/core/src/replay_stage.rs
 +++ b/core/src/replay_stage.rs
+@@ -100,7 +100,6 @@ use {
+     },
+     solana_signer::Signer,
+     solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
+-    solana_time_utils::timestamp,
+     solana_transaction::Transaction,
+     solana_vote::vote_transaction::VoteTransaction,
+     solana_vote_program::vote_state::MAX_LOCKOUT_HISTORY,
+@@ -505,7 +504,7 @@ pub struct ReplayReceivers {
+ /// Timing information for the ReplayStage main processing loop
+ #[derive(Default)]
+ struct ReplayLoopTiming {
+-    last_submit: u64,
++    last_submit: Option<Instant>,
+     loop_count: u64,
+     collect_frozen_banks_elapsed_us: u64,
+     compute_bank_stats_elapsed_us: u64,
+@@ -598,8 +597,9 @@ impl ReplayLoopTiming {
+     fn maybe_submit(&mut self) {
+-        let now = timestamp();
+-        let elapsed_ms = now - self.last_submit;
+-
+-        if elapsed_ms > 1000 {
++        let now = Instant::now();
++        let elapsed_ms = self.last_submit.map_or(0, |last_submit| {
++            now.duration_since(last_submit).as_millis() as u64
++        });
++        if self.last_submit.is_none() || elapsed_ms > 1000 {
+             datapoint_info!(
+                 "replay-loop-voting-stats",
+                 ("generate_vote_us", self.generate_vote_us, i64),
+@@ -747,7 +747,7 @@ impl ReplayLoopTiming {
+                 ),
+             );
+             *self = ReplayLoopTiming::default();
+-            self.last_submit = now;
++            self.last_submit = Some(now);
+         }
+     }
+ }
 @@ -4398,6 +4398,11 @@ impl ReplayStage {
                          .parent()
                          .map(|bank| bank.last_blockhash())

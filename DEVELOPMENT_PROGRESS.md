@@ -1137,6 +1137,18 @@ Agave 4.5.0 与 Yellowstone 18 候选的 Linux `x86_64` 构建成功。两份 EL
 
 在相同 Linux 工件上原样复跑第 110 轮旧 Bank 夹具，五次精确检查点均提交成功但未含交易。同次运行的 Agave `solReplayStage` 在 `BlockAborted(78)` 后于 `core/src/replay_stage.rs:600` 发生减法溢出，夹具退出 `1`，尚未进入保留、删除及续提步骤。第 110 轮的 macOS 证据仍有效。主网覆盖保持 `13/16`。Solana 同节点主网 Bank、独立 finalized 见证及范围交接、Base 旧固定窗口、跨节点共享卷与多故障域仍需对应原件。 [旧 Bank 试跑结果](integration/artifacts/local/parser-round117/linux-old-bank.run.log) · [Agave 原始诊断](integration/artifacts/local/parser-round117/linux-old-bank/native-validator.tail.log)
 
+### 解析阶段第一百一十九轮（2026-12-11）
+
+查明第 118 轮 Linux 旧 Bank 夹具只等待带交易的 Bank，自身未发交易。Agave 4.5.0 默认启用 Alpenglow，原试跑五个提交均为空。另一次 15 秒被动观测记录到两次客体墙钟回退，墙钟与单调时钟单步差的绝对值最大约 160 毫秒。Agave 回放指标使用墙钟作无符号减法，与已留存的回放线程溢出一致。 [客体时钟采样](integration/artifacts/local/parser-round119/guest-clock-read-only.json)
+
+Agave 4.5.0 固定补丁把 `ReplayLoopTiming` 改为单调时钟。首次立即上报，耗时为零。后续保持严格大于 1,000 毫秒的提交节奏及原有计数器重置。独立审查和验收核对了固定源码的补丁预检、应用和完整指标表达式，验证了 1,000 毫秒及其小数边界、1,001 毫秒上报和墙钟回退场景。两份锁文件未变。 [固定补丁](chain-parser-rust/crates/bank-source/agave-4.5.0/native-observer.patch)
+
+旧 Bank 夹具在两副本就绪后增加有界的本地签名交易注入。先按签名状态锁定槽位，再捕获该槽位的实际写入副本检查点。后续以 finalized RPC 核对签名、原生账户写入、父子哈希及三个有序摘要。R113 的带签名原件通过交叉核对，错误槽位、父块和摘要均被拒绝。原第 110 轮归档、断联、删除和继续提交判据继续适用。 [验收适配器](integration/artifacts/local/parser-round119/r110_linux_signed.py)
+
+修正后的 Linux validator 使用同一隔离工具链离线构建，通过已固定的预编译 RocksDB 静态库重新链接，显式链接系统 C++ 运行库。ELF 和动态依赖通过核对，validator SHA-256 为 `97624ad608ce3e8802aabf8d5dd38082fe3c2b1b1a21bcf1a776894528f22bdc`，Yellowstone 工件摘要与第 118 轮相同。以这对工件重新运行正常 Linux Parser，原生槽 `4→5` 的 mTLS Kafka 采集、离线 WAL 回放和两份原始 Unit 核验均通过，错误物理 Topic 继续被拒绝。 [构建日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r119-v3.log) · [采集与回放](integration/artifacts/local/parser-round117/r65-linux-clock-v3/capture-report.json) · [Kafka 正负例](integration/artifacts/local/parser-round117/r65-linux-clock-v3/retained-pair-result.json)
+
+旧 Bank 联验取得八个本地空投签名。独立复查 118 次状态查询，第八笔交易在槽 `208` 确认。确认时原 writer A 已丢失写入租约，B 已验证接管锚点，固定从 A 读取的夹具未取得对应的精确提交。最终清单保有该槽的 WAL 暂存 Bank，联验在归档和断联步骤前退出。同次试跑再次记录墙钟回退，Gossip 线程稍后在另一处墙钟减法发生溢出。 [旧 Bank 运行日志](integration/artifacts/local/parser-round119/linux-old-bank-signed.run.log) · [签名确认原件](integration/artifacts/local/parser-round119/linux-old-bank-signed/signed-old-bank-rpc/127-getSignatureStatuses.json) · [Agave 诊断](integration/artifacts/local/parser-round119/linux-old-bank-signed/native-validator.tail.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

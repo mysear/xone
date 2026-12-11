@@ -62,7 +62,7 @@
       }
     ],
     "patch": "native-observer.patch",
-    "patch_sha256": "ebd1032fa1da67fdb046609019688fcf1bd07ed7822a0a352aef63692c2459c6"
+    "patch_sha256": "b9eb36ea13c8b2689aa79699b6a705912cdfaa61a0729ced8d65eea3436cd329"
   },
   "yellowstone": {
     "repository": "https://github.com/rpcpool/yellowstone-grpc",
