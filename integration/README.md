@@ -292,7 +292,26 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 辅助和业务容器的实际清单需记录 `containerStatuses`。`runAsUser` 按容器覆盖 Pod 的顺序确定，须与探针观察的 UID 一致。有效 `runAsGroup`、`fsGroup` 或 `supplementalGroups` 至少一项须包含交换卷 GID。Parser 的运行容器名与容器 ID 也须匹配现场中断案例。
 
-批准中另记录 `source_transition_approval_sha256`，匹配本次已验证的 Solana 切源批准。`exporters.primary` 和 `exporters.backup` 分别指定独立批准的 validator `agave_sha256`、插件 `yellowstone_sha256`、镜像 `image_id` 和固定摘要的 `runtime` 观察文件。运行观察使用 `version: 1`、`scope: INDEPENDENT_SOLANA_BANK_EXPORTER_RUNTIME`、`manifest_sha256`、`observation_unix_ns`、`boot_id`、`pid_namespace`、`namespace_pid`、`start_ticks`、`pod_uid`、`container_id`、`image_id`、`agave_sha256`、`yellowstone_sha256`、`endpoint_sha256`。独立观察方从目标进程的可执行文件、已加载插件和实际 Geyser 监听器留存摘要，同时记录有效 `native_config` 投影 `chain_key`、`source_id`、`manifest_directory` 和 `shared_reclamation`。观察窗口须覆盖探针，容器须匹配原始运行状态，来源 ID 与端点摘要须分别匹配同一 Kafka Topic 上审计过的主备原生提交。两个导出器可以共用物理节点，须为不同的业务 Pod、容器和进程。
+批准中另记录 `source_transition_approval_sha256`，匹配本次已验证的 Solana 切源批准。`exporters.primary` 和 `exporters.backup` 分别指定独立批准的 validator `agave_sha256`、插件 `yellowstone_sha256`、原始配置文件 `native_config_sha256` 与 `geyser_config_sha256`、镜像 `image_id` 和固定摘要的 `runtime` 观察文件。现场回执使用 `version: 2` 和 `scope: INDEPENDENT_SOLANA_BANK_EXPORTER_RUNTIME`，记录候选清单、观察窗口、进程和容器身份、二进制及配置摘要、端点摘要和 `native_config` 投影。现场验收还核对 `source_role`、`lock_report_sha256`、`process_credentials` 和 `manifest_inode`，确保回执属于本轮锁报告对应角色。已有 v1 回执须用 v2 采集工具重采。观察窗口须覆盖探针，容器须匹配原始运行状态，来源 ID 与端点摘要须分别匹配同一 Kafka Topic 上审计过的主备原生提交。两个导出器可以共用物理节点，须为不同的业务 Pod、容器和进程。
+
+在主备 exporter 所在的 Linux 节点分别运行 `tools/acceptance/parser_solana_exporter_runtime.py`。独立观察方固定批准文件 SHA-256。批准包含 `version: 1`、`scope: SOLANA_BANK_EXPORTER_RUNTIME_APPROVAL`、候选 `manifest_sha256`、`source_role`（`primary` 或 `backup`）、节点 `boot_id`、`window_unix_ns`（起止两整数）、`listener`（`address`、`port`）、`endpoint_sha256`、`agave_sha256`、`yellowstone_sha256`、`native_config_sha256`、`geyser_config_sha256`、`native_config` 投影（`chain_key`、`source_id`、`manifest_directory`、`shared_reclamation`），以及三个绝对文件路径 `native_config_path`、`geyser_config_path`、`plugin_path`。`pod` 包含实际业务 Pod 原件的 `snapshot_sha256`、容器名 `container`、`container_id`、`pod_uid`、`image_id`。用独立留存的 Kubernetes 原始 Pod JSON 校验运行容器，采集进程从目标 PID 的 cgroup 核对同一容器 ID。
+
+现场批准方确认完整来源 URL 与监听地址的对应关系，包括 DNS、TLS 和代理路径。URL 放在权限为 `0600` 的单行普通文件中，摘要使用 URL 字节本身。两个配置文件须在 exporter 启动及整个观察区间保持不可变。观察方从部署原件核对这一前提并独立固定完整文件摘要，采集程序核对两次观察中的路径、投影、文件身份及摘要。绝对路径的各级组件须为实际目录或文件。使用 ConfigMap 或 Secret 时可用只读 `subPath` 挂载到固定文件路径，使实际启动参数指向普通文件。观察方须有权读取进程所在 Linux 主机的 `/proc/<PID>` 及进程根目录。先对两个 exporter 完成第一次采样，再执行原锁探针，等探针结束后对两个 exporter 完成第二次采样。按现场时钟误差留出两端余量。以下命令在仓库根目录运行，两个角色分别提供对应 PID、批准文件和独立摘要。
+
+```bash
+tool=integration/tools/acceptance/parser_solana_exporter_runtime.py
+python3 "$tool" --approval approval.json --approval-sha256 "$APPROVAL_SHA" sample \
+  --pid "$EXPORTER_PID" --endpoint-file endpoint.private --pod-status exporter-pod.json --output before.json
+# 两个首次样本留存后执行原锁探针并独立固定其报告摘要，待探针结束后再采样
+python3 "$tool" --approval approval.json --approval-sha256 "$APPROVAL_SHA" sample \
+  --pid "$EXPORTER_PID" --endpoint-file endpoint.private --pod-status exporter-pod.json --output after.json
+python3 "$tool" --approval approval.json --approval-sha256 "$APPROVAL_SHA" seal \
+  --before before.json --before-sha256 "$BEFORE_SHA" \
+  --after after.json --after-sha256 "$AFTER_SHA" \
+  --lock-report rwx.json --lock-report-sha256 "$RWX_SHA" --output exporter-runtime.json
+```
+
+独立留存两个样本的各自摘要。封存时核对进程、可执行映射文件、TCP 监听 inode、业务 Pod、挂载和配置在两次观察中一致，并与锁报告同角色的实际 Bank 目录 inode 匹配。实际 exporter 的有效 UID 和文件系统 UID 均须匹配探针 UID，文件系统 GID 或一个补充组须匹配 Bank 目录 GID。输出只记录摘要、身份和批准的配置字段。将最终观察文件的独立 SHA-256 放入对应 `exporters.<角色>.runtime`。本地预检使用 `LOCAL_SOLANA_BANK_EXPORTER_RUNTIME_APPROVAL`、`solana:localnet`、`pod: null` 和组件范围的锁报告，封存范围为 `LOCAL_SOLANA_BANK_EXPORTER_RUNTIME`。
 
 `--stage1-field-source-plan APPROVAL SHA256` 按同一候选构建复验首批八链的独立来源。批准文件使用 `version: 1`、`scope: STAGE1_FIELD_SOURCE_EVIDENCE_APPROVAL`、`manifest_sha256`、`targets_sha256` 和以链键索引的 `chains`。每条链用 `transition` 固定原生切换批准，用 `topology` 固定独立核对的设施原件，两项都使用 `{path, sha256}`。EVM 使用带实例回执和 Kafka 原件的 v3 正文切换批准，Solana 使用带原始 Kafka COMMIT 摘要的双 Bank 来源切换批准。
 

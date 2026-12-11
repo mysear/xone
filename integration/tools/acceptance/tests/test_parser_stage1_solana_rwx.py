@@ -166,11 +166,14 @@ class SolanaBankRwx(unittest.TestCase):
                 for participant in (workload, helper):
                     self.pod_mount(participant, source, mount_path)
                 if role == 'exporter':
-                    runtime = dict(version=1, scope='INDEPENDENT_SOLANA_BANK_EXPORTER_RUNTIME', manifest_sha256=self.manifest,
+                    runtime = dict(version=2, scope='INDEPENDENT_SOLANA_BANK_EXPORTER_RUNTIME', manifest_sha256=self.manifest,
                                    observation_unix_ns=self.approval['preflight_window_unix_ns'], boot_id=self.boots[node],
                                    pid_namespace=index, namespace_pid=1, start_ticks=10, pod_uid=workload['pod_uid'],
                                    container_id=container_id(workload['pod_name']), image_id='sha256:' + 'e' * 64,
                                    agave_sha256='a' * 64, yellowstone_sha256='b' * 64, endpoint_sha256=('4' if index == 1 else '5') * 64,
+                                   native_config_sha256='6' * 64, geyser_config_sha256='7' * 64, source_role=source,
+                                   process_credentials=dict(effective_uid=501, filesystem_uid=501, effective_gid=1,
+                                                            filesystem_gid=1, groups=[1000]), manifest_inode=[index, 1],
                                    native_config=dict(chain_key=CHAIN, source_id=source, manifest_directory=plan_actor['manifest_dir'],
                                                       shared_reclamation=True))
                     self.runtimes[source] = runtime
@@ -197,8 +200,10 @@ class SolanaBankRwx(unittest.TestCase):
         for name, document in (('lock_report', self.report), ('kubernetes', self.kube), ('provider', self.provider)):
             self.approval[name] = pin(self.root / f'{name}.json', document)
         for source, runtime in self.runtimes.items():
+            runtime.setdefault('lock_report_sha256', self.approval['lock_report']['sha256'])
             self.approval['exporters'][source] = dict(runtime=pin(self.root / f'{source}-runtime.json', runtime),
-                agave_sha256='a' * 64, yellowstone_sha256='b' * 64, image_id='sha256:' + 'e' * 64)
+                agave_sha256='a' * 64, yellowstone_sha256='b' * 64, image_id='sha256:' + 'e' * 64,
+                native_config_sha256='6' * 64, geyser_config_sha256='7' * 64)
         self.approval_pin = pin(self.root / 'approval.json', self.approval)['sha256']
 
     def verify(self, present=True):
@@ -255,6 +260,32 @@ class SolanaBankRwx(unittest.TestCase):
         self.write_approval()
         with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_EXPORTER_SOURCE'):
             self.verify()
+
+    def test_exporter_receipt_cannot_be_reused_with_another_lock_report_or_role(self):
+        for key, value in [('lock_report_sha256', '0' * 64), ('source_role', 'backup')]:
+            with self.subTest(key=key):
+                runtime = self.runtimes['primary']
+                original = runtime[key]
+                runtime[key] = value
+                self.write_approval()
+                with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_EXPORTER_LOCK_BINDING'):
+                    self.verify()
+                runtime[key] = original
+
+    def test_exporter_receipt_must_match_lock_actor_and_full_config(self):
+        runtime = self.runtimes['primary']
+        self.assertEqual(self.verify()['verdict'], 'PASS')
+        for key, value in [('manifest_inode', [1, 2]),
+                           ('process_credentials', dict(runtime['process_credentials'], groups=[])),
+                           ('process_credentials', dict(runtime['process_credentials'], filesystem_uid=502)),
+                           ('geyser_config_sha256', '0' * 64), ('version', 1)]:
+            with self.subTest(key=key):
+                original = runtime[key]
+                runtime[key] = value
+                self.write_approval()
+                with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_EXPORTER_(LOCK_ACTOR|RUNTIME)'):
+                    self.verify()
+                runtime[key] = original
 
     def test_one_exporter_process_cannot_cover_both_sources(self):
         source = self.provider['volumes']['primary']['actors']['exporter']['workload']

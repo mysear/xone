@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 from parser_field_evidence import digest, fields, matches, require, uint
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
 from parser_field_placement import absolute_path, identifier
+from parser_solana_exporter_runtime import SITE_SCOPE as EXPORTER_RUNTIME_SCOPE, credentials_match_actor
 
 
 SCOPE = 'STAGE1_SOLANA_BANK_RWX'
@@ -226,9 +227,11 @@ def exporter_tips(source_transition, approval, case):
     return dict(primary=first, backup=backup)
 
 
-def verify_exporter(entry, root, approved, workload, status, boot, tip, manifest, window, placement):
-    require(fields(entry, {'runtime', 'agave_sha256', 'yellowstone_sha256', 'image_id'})
-            and digest(entry['agave_sha256']) and digest(entry['yellowstone_sha256'])
+def verify_exporter(entry, root, approved, workload, status, boot, tip, manifest, window, placement, *,
+                    source, lock_report_sha, lock_exporter):
+    hashes = ('agave_sha256', 'yellowstone_sha256', 'native_config_sha256', 'geyser_config_sha256')
+    require(fields(entry, {'runtime', 'image_id', *hashes})
+            and all(digest(entry[key]) for key in hashes)
             and entry['agave_sha256'] != entry['yellowstone_sha256']
             and matches(r'[^\s]{0,512}sha256:[0-9a-f]{64}', entry['image_id']),
             'STAGE1_SOLANA_RWX_EXPORTER_APPROVAL')
@@ -236,12 +239,20 @@ def verify_exporter(entry, root, approved, workload, status, boot, tip, manifest
     runtime = pinned_json(approved_path(root, entry['runtime']), runtime_pin, MAX_POLICY_BYTES)
     require(fields(runtime, {'version', 'scope', 'manifest_sha256', 'observation_unix_ns', 'boot_id',
                              'pid_namespace', 'namespace_pid', 'start_ticks', 'pod_uid', 'container_id',
-                             'image_id', 'agave_sha256', 'yellowstone_sha256', 'endpoint_sha256', 'native_config'})
-            and uint(runtime['version'], 1, 1) and runtime['scope'] == 'INDEPENDENT_SOLANA_BANK_EXPORTER_RUNTIME'
+                             'image_id', 'endpoint_sha256', 'native_config', 'source_role', 'lock_report_sha256',
+                             'process_credentials', 'manifest_inode', *hashes})
+            and uint(runtime['version'], 2, 2) and runtime['scope'] == EXPORTER_RUNTIME_SCOPE
             and runtime['manifest_sha256'] == manifest and runtime['pod_uid'] == workload['pod_uid']
             and runtime['boot_id'] == boot and all(uint(runtime[key], 1) for key in ('pid_namespace', 'namespace_pid', 'start_ticks'))
-            and all(runtime[key] == entry[key] for key in ('agave_sha256', 'yellowstone_sha256', 'image_id'))
+            and all(runtime[key] == entry[key] for key in (*hashes, 'image_id'))
             and matches(r'[a-z][a-z0-9-]*://[a-f0-9]{64}', runtime['container_id']), 'STAGE1_SOLANA_RWX_EXPORTER_RUNTIME')
+    require(runtime['source_role'] == source and runtime['lock_report_sha256'] == lock_report_sha,
+            'STAGE1_SOLANA_RWX_EXPORTER_LOCK_BINDING')
+    inode = runtime['manifest_inode']
+    require(isinstance(inode, list) and len(inode) == 2 and all(uint(part) for part in inode)
+            and inode == lock_exporter['manifest_inode']
+            and credentials_match_actor(runtime['process_credentials'], lock_exporter),
+            'STAGE1_SOLANA_RWX_EXPORTER_LOCK_ACTOR')
     started, ended = interval(runtime['observation_unix_ns'])
     require(window[0] <= started <= window[1][0] <= window[1][1] <= ended <= window[2],
             'STAGE1_SOLANA_RWX_EXPORTER_WINDOW')
@@ -357,6 +368,8 @@ def verify_topology(kubernetes, provider, plan, report, placement, window, appro
                 exporter_results[source] = verify_exporter(
                     approval['exporters'][source], root, approved, workload, running, actual['boot_id'], tips[source],
                     approval['manifest_sha256'], (approved_window[0], window, approved_window[1]), placement,
+                    source=source, lock_report_sha=approval['lock_report']['sha256'],
+                    lock_exporter=report['volumes'][source]['actor_observations'][role],
                 )
             actor_results[role] = dict(**actual, host_id=physical_node['host_id'], zone_id=physical_node['zone_id'],
                                        helper_pod_uid=actor['pod_uid'])

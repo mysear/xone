@@ -1121,6 +1121,14 @@ Solana 主备 Bank 交换卷证据已纳入严格解析封版。使用独立固�
 
 第 115 轮的 Linux validator 构建持续运行。已在同一 Linux 容器核对 Yellowstone 动态库的 ELF 格式、`_create_plugin` 导出符号及动态链接库。validator 及同进程验收未完成，解析主网覆盖保持 `13/16`。 [Agave 编译日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log)
 
+### 解析阶段第一百一十七轮（2026-12-11）
+
+新增 Linux Agave 导出器运行采集入口，在锁探针前后分别观察已批准的 PID、启动时间、命名空间、实际 UID/GID 与补充组、已映射 Yellowstone 动态库、进程持有的 Geyser 监听 socket、Bank 挂载及两份原始配置的摘要。仅在两次独立固定的观察一致且包围同一次锁探针时，生成严格封版读取的 v2 导出器回执，绑定具体来源、锁报告摘要、实际身份和目录 inode。本地组件回执使用独立范围。采集器要求 URL 明示实际监听端口，现场须提供不可变配置及已批准的 Pod、镜像和节点证据。 [运行采集器](integration/tools/acceptance/parser_solana_exporter_runtime.py) · [现场操作说明](integration/README.md#解析阶段统一验收)
+
+Linux 上采集器 10 项测试和 Solana 封版相关 28 项测试通过。独立验收在真实 Linux 进程上核对监听器、动态库映射及账户身份，复现同字节替换 inode、配置投影相同但原始字节改变、锁报告与来源角色不一致等拒绝场景，并检查输出脱敏。严格站点消费者用于单测的输入为合成证据。 [独立报告](integration/artifacts/local/parser-round117/exporter-runtime-independent-v2.json)
+
+已预检 Linux 版正常 Parser 采集与离线回放夹具。它固定已验收的 R109 Linux Parser、审计器和 Kafka 观察器，兼容当前 v2 物理提交回执并保留错误 Topic 负例。Linux validator 构建仍在编译 RocksDB，实际验收待工件产出。解析主网覆盖保持 `13/16`。 [夹具入口](integration/artifacts/local/parser-round117/r65_linux.py) · [validator 构建日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
