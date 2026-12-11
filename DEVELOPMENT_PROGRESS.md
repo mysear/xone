@@ -1074,6 +1074,13 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 中间试跑分别遇到检查点推进、健康授权与 exporter 回收请求错位，以及 Python 诊断包装器递归。最终试跑采用精确检查点取证、实际 mTLS 链路断开和通过双端 mTLS 冒烟验证的旁路诊断，生产代码无改动。本地 Agave 验收沿用固定的 macOS 工件，其 XONE 源码与第 109 轮 Linux 候选之间只有进度文档差异。主网解析仍为 `13/16`，跨节点共享卷、Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口和现场验收仍待完成。 [未删除样本](integration/artifacts/local/parser-round110/live-checkpoint-fenced.log) · [诊断冒烟](integration/artifacts/local/parser-round110/smoke-bridge-mtls.json) · [最终工件来源](integration/artifacts/local/parser-round110/live-link-mtls/provenance.json)
 
+### 解析阶段现场输入预检第一百一十一轮（2026-12-11）
+
+- **Solana 主网 Bank 与范围交接**。两个公共 finalized RPC 在主网父子槽 `480077829–480077830` 返回相同的排序签名与核心回执摘要。PublicNode 分别截断 321 笔中的 15 笔、344 笔中的 46 笔交易日志，导致 v5 交易投影和完整回执摘要不同。本机留存的部署采集计划均为 localnet。现场采集仍需获批的同节点 Agave、Yellowstone 与冻结 Bank、独立完整 finalized 见证、前三个协议池目录及交接范围，以及直连 Parser 和封闭 WAL。 [见证预检与原件](integration/artifacts/local/parser-round111/solana-witness/report.json) · [部署采集入口](integration/README.md#解析阶段统一验收)
+- **Base 固定窗口**。用 `48157126` 的 MessagePasser 和 `48157130` 的 Slipstream 池零槽发出精确 `eth_getProof` 请求。BlockReq 公共路由仅提供最近 1,024 块，第三方路由 thirdweb 对两个请求均返回证明窗口限制；其他四个新增路由未通过链身份预检。两个锚点仍需能覆盖固定高度的归档节点或原始 EIP-1186 包，取得锚点后按正常 owner 请求补齐 `48157126–48157130` 并重启回放。 [BlockReq 原始响应](integration/artifacts/local/parser-round111/base-blockreq/report.json) · [新增路由预检](integration/artifacts/local/parser-round111/base-new-routes/report.json) · [证明包与回放入口](integration/README.md#base-aerodrome-slipstream-swap)
+- **跨节点共享卷**。两台独立启动且可读写同一文件的 Linux 客体，在同一台 Mac 的 virtiofs 路径完成四组双向 `flock`。同客体冲突控制正确，对端却在持有侧仍活跃时四次取得排他锁，其中两次为双重排他。释放后写入及双方回读同一字节通过。该挂载组合不满足回收所需的跨客户端互斥，现场须对两份跨节点 RWX 卷各执行双向冲突和释放复核。 [互斥实测](integration/artifacts/local/parser-round111/cross-vm-lock.json) · [部署权限与锁要求](deploy/solana/README.md)
+- **多故障域与封版**。本机仅找到本地声明式放置记录，尚无获批两区环境、现场存储或物理日志。实测仍需绑定发布候选、不同可用区的部署、主备租约、Kafka Topic 和 PostgreSQL 恢复原件，并与八链同窗 SLO 一起复核。解析主网覆盖保持 `13/16`，当前阶段继续为解析。 [部署要求](deploy/kubernetes/README.md) · [现场验收入口](integration/tools/acceptance/parser_stage1_field.py)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
