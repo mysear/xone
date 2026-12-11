@@ -1040,6 +1040,12 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 另行从无网络构建容器导出先前固定在 `c3d5f558` 的 Linux `amd64` 发布构建，核对同一清单中的七个 ELF 可执行文件和各角色摘要。该构建的 Go 审计器与 Router 在另一个无网络容器中复验留存的 Polygon `98088501` 检查点及三条原始 Kafka Unit。Router 恢复至游标 `15`，拒绝末尾多一个字节的 Unit。原始采集使用 `8dbe393c`，本次离线复验使用 `c3d5f558`。该证据覆盖留存输入的发布构建回放。 [Linux 构建清单复核](integration/artifacts/local/parser-round105/linux-candidate-export/verification.json) · [离线回放报告](integration/artifacts/local/parser-round105/linux-checkpoint-replay-retry/report.json)
 
+### 解析阶段集中验收第一百零六轮（2026-12-11）
+
+在断网 Linux `amd64` 容器中，用上一版固定候选 `c3d5f558` 回放 56 份留存原件。八个 EVM 窗口均通过重启回放和独立池状态核对，复验覆盖既有 13 个链与协议组合。BSC 正常 owner 原始终局回执也通过。严格验收仍缺 Solana 同节点 Bank 及范围交接、Base 旧 Slipstream 固定窗口，以及现场故障演练和同窗 SLO。此次证据采用既有主网原件，主网覆盖保持 `13/16`。 [回放报告](integration/artifacts/local/parser-round106/mainnet-replay/live/result.json) · [输入预检](integration/artifacts/local/parser-round106/mainnet-replay/live/preflight.json)
+
+同轮将干净提交 `930beaa8` 固定为新的 Linux 发布构建输入。隔离容器沿用上一版的工具链和依赖缓存，重新核对了提交、源码树和两套 Rust 工作区的锁定依赖。首次预检无法调用 `rustc`，改用固定工具链的绝对路径后，离线依赖检查通过，发布构建开始。启动时已观测到实际 Go 编译进程，候选清单仍待产出和复验。 [源码核对](integration/artifacts/local/parser-round106/linux-preflight.log) · [构建启动日志](integration/artifacts/local/parser-round106/linux-current-build-start.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
