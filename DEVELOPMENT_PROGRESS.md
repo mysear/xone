@@ -1089,6 +1089,14 @@ Anza 已发布 Agave `v4.5.0`。两个 Solana 主网公开 RPC 返回的 gossip 
 
 独立见证复核按仓库 v5 摘要函数重算上一轮的两个父子槽，同时试探两个公开候选。RpcNode 能返回正确主网创世哈希，完整 `getBlock` 需专用端点。Alchemy 文档演示端点因来源白名单拒绝完整请求。两者均未提供可用原件，主网采集继续等待获批 owner、同节点冻结 Bank、可提供完整回执的独立 finalized 见证和批准的范围交接。解析覆盖保持 `13/16`。 [见证复核与原始响应](integration/artifacts/local/parser-round112/solana-witness/report.json)
 
+### 解析阶段第一百一十三轮（2026-12-11）
+
+新增 Agave `v4.5.0` 与 Yellowstone 18 候选的独立安装入口，固定两个上游提交、构建与接口文件摘要和补丁。原生补丁适配 `BankId` 类型和冻结、回放及 Geyser API，并保留既有观察时序。Yellowstone 的 Agave Git 依赖绑定同一正式提交，11 项 Geyser 直接依赖一致；仍有传递依赖差异。独立审查复核了修正后的五处 `BankId` 转换和固定摘要。固定 Rust `1.99.1` 的本地 macOS `x86_64` validator 与插件均编译成功。 [候选安装入口](chain-parser-rust/crates/bank-source/agave-4.5.0/apply.py) · [构建与工件摘要](integration/artifacts/local/parser-round113/build-verification.json)
+
+同进程加载实际 Yellowstone 插件后，正常 Rust Parser 通过本地链槽 `2→3` 的 v5 原生 Bank 采集及离线 WAL 复验。两个发布与同一物理 Kafka Topic 的原始 Unit 绑定，序号 `1/2`，偏移 `[0,3)`、`[4,7)`。旧本地包装器写出原件后因只接受 v1 回执而退出，使用现行验收入口独立复验 v2 通过。以同一对新工件和第 91 轮固定的 Parser 测试工件另跑真实签名路径，核对了 finalized 签名、原生账户写入、断流期间签名槽 `33` 的补洞、12 条归档 Bank 复验和重启恢复。从 finalized RPC 独立复算槽 `33` 的排序签名、核心与完整回执摘要，均与冻结 Bank 一致。 [同进程启动](integration/artifacts/local/parser-round113/acceptance-boot/agave-preflight.json) · [原生采集与回放报告](integration/artifacts/local/parser-round113/acceptance-capture/capture-report.json) · [Kafka 原件核对](integration/artifacts/local/parser-round113/acceptance-capture/retained-kafka-v2/report.json) · [真实签名验收报告](integration/artifacts/local/parser-round113/acceptance-signed-v5-report.json)
+
+此次为本地候选兼容验收。主网解析覆盖保持 `13/16`。Solana 主网同节点 Bank、独立见证与范围交接、Base 旧固定窗口、跨节点共享卷和多故障域继续按现场条件验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -1,0 +1,116 @@
+{
+  "agave": {
+    "repository": "https://github.com/anza-xyz/agave",
+    "tag": "v4.5.0",
+    "commit": "889c59a6add6f8f9ee10aa604d8efd93cd788353",
+    "files": [
+      {
+        "path": "runtime/Cargo.toml",
+        "upstream_sha256": "484cb653efdb9b286a6f5fe841817f38853acadf280828fc3275859c81b8a729"
+      },
+      {
+        "path": "geyser-plugin-manager/Cargo.toml",
+        "upstream_sha256": "db7e71f8142b8923d4e8bd699f20bb14f0e2cadfff9668a7a7f09d5a0003126c"
+      },
+      {
+        "path": "ledger/Cargo.toml",
+        "upstream_sha256": "e2d253ccf65f6a9212a3d86d81279ee98e5f67e0e6310147a01dfd615d11db05"
+      },
+      {
+        "path": "geyser-plugin-manager/src/accounts_update_notifier.rs",
+        "upstream_sha256": "7e1944a7e43757da604738e92198129910309eb24540d6fcc7b397fff658590d"
+      },
+      {
+        "path": "runtime/src/bank.rs",
+        "upstream_sha256": "0b2d18ef1bec5e6db19876c8a4434d347bd8d6a5c685bb87ad7e1dbbd7e54e71"
+      },
+      {
+        "path": "ledger/src/bank_forks_utils.rs",
+        "upstream_sha256": "8018192cbefdb44ab77916bb188267ec68f0c3b043c217699f8d1a565fb6e1cc"
+      },
+      {
+        "path": "Cargo.toml",
+        "upstream_sha256": "dc2aee182477e3592c2d41c22f356ec7302501e7ffb87015597ef218c1251f7d"
+      },
+      {
+        "path": "Cargo.lock",
+        "upstream_sha256": "79584b6b820e0db497b724504965262f0cf58d11546c8758da64c573a7265999"
+      },
+      {
+        "path": "rust-toolchain.toml",
+        "upstream_sha256": "5a7b7b624394e3ece3fb4c9e0391aa400eeebf7a7a1efd18e74c5b68b71cd65e"
+      },
+      {
+        "path": ".cargo/config.toml",
+        "upstream_sha256": "def93a9fd1e412d36f9044ed9d545bf478fad77ee6149b26c1b6dfdac0e39d48"
+      },
+      {
+        "path": "poh/src/poh_recorder.rs",
+        "upstream_sha256": "ca0c65b8108eedf024d0e2c2eadace25cab3aa1f1b1d9204ce075f9b731a6cd5"
+      },
+      {
+        "path": "core/src/replay_stage.rs",
+        "upstream_sha256": "038cbe6fd016a5df20814c5a5e547e934742fa09a0f404d756e0d3c4be0293df"
+      },
+      {
+        "path": "runtime/src/transaction_execution.rs",
+        "upstream_sha256": "6f65575b136092e8a6c856067d0177ad70263e7a84979dcf4cc150aaa44d21ba"
+      },
+      {
+        "path": "accounts-db/src/bank_id.rs",
+        "upstream_sha256": "14232f78637708e28cdb70dbd4fe642522747d5d393fca5be148ab788ad9ec09"
+      }
+    ],
+    "patch": "native-observer.patch",
+    "patch_sha256": "ebd1032fa1da67fdb046609019688fcf1bd07ed7822a0a352aef63692c2459c6"
+  },
+  "yellowstone": {
+    "repository": "https://github.com/rpcpool/yellowstone-grpc",
+    "tag": "v18.0.0-rc6+solana.4.5.0.rc.1",
+    "commit": "757f19196dc8437128e1594e9110e216bd7a70b6",
+    "files": [
+      {
+        "path": "Cargo.toml",
+        "upstream_sha256": "39840fd5f7039c83cf0d6a84ac0f968d63492d524d9876562b2185bd1f147f3d"
+      },
+      {
+        "path": "Cargo.lock",
+        "upstream_sha256": "a3a2608a0ba08188f3082fc780567b1b428616b62487c4d45091eaaa29b6f5fe"
+      },
+      {
+        "path": "rust-toolchain.toml",
+        "upstream_sha256": "7efd5237c304e46f48424323f34603065e813ebee66e3965da15f97358d2468f"
+      },
+      {
+        "path": "yellowstone-grpc-geyser/Cargo.toml",
+        "upstream_sha256": "2da11d5cc08243b8f8517a16b26f45bd14157fb9160760310d982e2b1db5ef65"
+      },
+      {
+        "path": "yellowstone-grpc-proto/proto/geyser.proto",
+        "upstream_sha256": "f9d001bcf335723f215d0becae6c1a6242af45d69e37a4ccaa88bec874316d2f"
+      },
+      {
+        "path": "yellowstone-grpc-proto/proto/solana-storage.proto",
+        "upstream_sha256": "1022a541507dfdb339ce44c2a9ee3694001a3aff3fc40c0cbfa8d75bd38e3189"
+      },
+      {
+        "path": "yellowstone-grpc-geyser/src/plugin/mod.rs",
+        "upstream_sha256": "552ef7bdd580463ef197033b4c44685be85ecbbc027b0cd15de132615f78d375"
+      },
+      {
+        "path": "yellowstone-grpc-geyser/src/plugin/entry.rs",
+        "upstream_sha256": "78be2811ff8c16b2177f296574ec62b242c3b4098cf98328c359d3bd1b422ff2"
+      },
+      {
+        "path": "yellowstone-grpc-geyser/src/plugin/message.rs",
+        "upstream_sha256": "b60bb427e25adf2ce80ade28742bd81b925cdf3303ccf4fac5a247a4cf0ac58d"
+      },
+      {
+        "path": "yellowstone-grpc-geyser/src/plugin/convert_from.rs",
+        "upstream_sha256": "e743eae6bd2f13a1b959ba70f474ff070961c442215e95efd9084c422afba364"
+      }
+    ],
+    "patch": "yellowstone-stable.patch",
+    "patch_sha256": "bf59cf037531a1aeefdec864c67025302dc2a69258c9a0a52773d468eae0c307"
+  }
+}

@@ -69,6 +69,21 @@ Their Geyser implementation uses the same published `agave-geyser-plugin-interfa
 5.0.0. For historical v4.3.0 replays use the separate `agave-4.3.0/` pins and
 installer. The two Yellowstone proto files are byte-identical across these pins.
 
+The Agave 4.5.0 candidate uses the separate `agave-4.5.0/` pins and installer.
+It pairs Agave's stable source with the pinned Yellowstone 18 candidate and
+aligns its Agave inputs and Geyser interface dependencies. Check out both
+upstream commits from `agave-4.5.0/source-pin.json`, then run:
+
+```sh
+python3 agave-4.5.0/apply.py --agave-root /path/to/agave --yellowstone-root /path/to/yellowstone
+python3 agave-4.5.0/apply.py --agave-root /path/to/agave --yellowstone-root /path/to/yellowstone --apply
+```
+
+Build both candidate checkouts with Rust 1.99.1 and Cargo `--locked`.
+Run the same-process validator test below against the resulting validator and
+Yellowstone plugin before collecting mainnet evidence with the 4.5.0 pair.
+The supported 4.4.1 installation continues to use its own paired binaries.
+
 SourceConfig has `chain_key`, `genesis_hash`, `source_id`, `catalog_file`,
 `manifest_directory`, `max_bytes`, `max_updates`, `max_banks` (>=2), and
 `max_sessions`. Its paths must be shared with the normal Parser on the self-hosted
