@@ -1054,6 +1054,12 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 两套本地 Linux 虚拟机读取了同一测试文件。其中一侧的 virtiofs 挂载为只读，打开读写锁文件时失败，跨节点互斥仍需现场验证。固定于 `930beaa8` 的隔离发布构建继续编译原生依赖。主网覆盖保持 `13/16`。 [双虚拟机预检](integration/artifacts/local/parser-round107/two-vm-lock-preflight.json)
 
+### 解析阶段第一百零八轮（2026-12-11）
+
+核对了 Solana 原生 Bank 引用释放路径。正常流先持久化提交检查点，达到阈值后轮转 WAL。归档校验 owner 提交凭证及原生 manifest，落盘后按文件名和 SHA-256 释放活动引用。重启遇到待补归档时，引用转入持久化交接记录，在后台归档复验成功前仍计入两副本的联合保护集。第 107 轮留存的轮转日志无法证明具体旧 Bank 已释放，现有证据未定位到生产代码缺陷。 [WAL 轮转与后台归档](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) · [归档原件校验](chain-parser-rust/crates/solana-ingest/src/wal_segments.rs) · [引用持久化与释放](chain-parser-rust/crates/solana-ingest/src/owner_scope.rs)
+
+恢复后用一份真实的旧 Bank 原件复验。记录该文件的归档副本、摘要和提交凭证，同时留存两副本的 mTLS 原文及桥响应。待生产者缓存淘汰该 Bank、原始请求结束、提交水位超过其槽位且联合保护集释放该哈希，再验证任一副本失联时文件保留、恢复授权后实际删除，以及删除后继续提交。主网覆盖仍为 `13/16`，隔离 Linux 构建的工件与回放待验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
