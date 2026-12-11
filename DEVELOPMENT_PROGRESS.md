@@ -1060,6 +1060,12 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 恢复后用一份真实的旧 Bank 原件复验。记录该文件的归档副本、摘要和提交凭证，同时留存两副本的 mTLS 原文及桥响应。待生产者缓存淘汰该 Bank、原始请求结束、提交水位超过其槽位且联合保护集释放该哈希，再验证任一副本失联时文件保留、恢复授权后实际删除，以及删除后继续提交。主网覆盖仍为 `13/16`，隔离 Linux 构建的工件与回放待验收。
 
+### 解析阶段集中验收第一百零九轮（2026-12-11）
+
+`930beaa8` 的隔离 Linux `amd64` 发布构建成功退出。七个 ELF 工件逐项核对了构建容器与导出文件的大小和 SHA-256。候选源码树、Go 与 Rust 工具链、锁文件及三个 Go 工件的内嵌提交均通过复核。发布 manifest 的 SHA-256 为 `959de98522d8c3ae64c87e83b2b820666cddb80c80472fec2274c4831abb7bea`。 [工件复核](integration/artifacts/local/parser-round109/candidate-verification.json) · [构建日志](integration/artifacts/local/parser-round109/build-v2.log)
+
+在 `--network=none` 的 Linux 容器用该候选回放 56 份固定原件。八个 EVM 窗口的重启与独立池状态均通过，BSC 正常 owner 原始终局回执通过。严格覆盖保持 `13/16`。Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口及现场证据仍待验收。 [回放报告](integration/artifacts/local/parser-round109/mainnet-replay/result.json) · [独立复核](integration/artifacts/local/parser-round109/archive-replay-verification.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
