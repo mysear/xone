@@ -1066,6 +1066,14 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 在 `--network=none` 的 Linux 容器用该候选回放 56 份固定原件。八个 EVM 窗口的重启与独立池状态均通过，BSC 正常 owner 原始终局回执通过。严格覆盖保持 `13/16`。Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口及现场证据仍待验收。 [回放报告](integration/artifacts/local/parser-round109/mainnet-replay/result.json) · [独立复核](integration/artifacts/local/parser-round109/archive-replay-verification.json)
 
+### 解析阶段集中验收第一百一十轮（2026-12-11）
+
+用本地 Agave、两个正常 Rust Parser、原部署授权桥、PostgreSQL 和 Kafka，通过了同一份旧原生 Bank 原件的保留、删除及继续提交。槽 `3` 的原件含一笔签名交易，对应 Kafka 序号 `3`、偏移 `[8,11)`。封闭 WAL 中的原件逐字节相同，归档验证绑定原 owner 的提交凭证。记录 49 个较新的实际导出 Bank ID 后，该原件已超出 48 个 Bank 的缓存范围，且不在两副本的联合保护集内。 [本轮报告](integration/artifacts/local/parser-round110/live-link-mtls/report.json) · [归档复验](integration/artifacts/local/parser-round110/live-link-mtls/sealed-wal-audit.json)
+
+分别切断桥到每个 Parser 的 mTLS 链路，两次选中的 exporter 请求均收到拒绝，槽 `3` 原件的摘要保持一致。写入副本断联时，同一请求中的备用副本返回 200。备用副本断联时，写入副本在拒绝的前后均直接返回 200，但在同一请求中返回了 503，因此该次拒绝同时存在两项条件。恢复两条链路后，在夹具短暂停送 Yellowstone 下游字节的两秒窗口内，实际 exporter 收到新鲜双侧授权并删除原件。授权响应保护的 154 份在盘原件均逐文件复核通过。恢复数据流后，同一个物理 Kafka Topic 发布了槽 `55`、序号 `89` 的新原生提交，偏移为 `[352,355)`，并与 PostgreSQL 检查点相符。 [桥的逐侧响应](integration/artifacts/local/parser-round110/live-link-mtls/bridge.log) · [后续提交](integration/artifacts/local/parser-round110/live-link-mtls/continued/writer-checkpoint.json)
+
+中间试跑分别遇到检查点推进、健康授权与 exporter 回收请求错位，以及 Python 诊断包装器递归。最终试跑采用精确检查点取证、实际 mTLS 链路断开和通过双端 mTLS 冒烟验证的旁路诊断，生产代码无改动。本地 Agave 验收沿用固定的 macOS 工件，其 XONE 源码与第 109 轮 Linux 候选之间只有进度文档差异。主网解析仍为 `13/16`，跨节点共享卷、Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口和现场验收仍待完成。 [未删除样本](integration/artifacts/local/parser-round110/live-checkpoint-fenced.log) · [诊断冒烟](integration/artifacts/local/parser-round110/smoke-bridge-mtls.json) · [最终工件来源](integration/artifacts/local/parser-round110/live-link-mtls/provenance.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
