@@ -1097,6 +1097,12 @@ Anza 已发布 Agave `v4.5.0`。两个 Solana 主网公开 RPC 返回的 gossip 
 
 此次为本地候选兼容验收。主网解析覆盖保持 `13/16`。Solana 主网同节点 Bank、独立见证与范围交接、Base 旧固定窗口、跨节点共享卷和多故障域继续按现场条件验收。
 
+### 解析阶段第一百一十四轮（2026-12-11）
+
+上一轮启动的当前源码签名集成测试退出 `0`。Rust 1.90.0 编译测试入口，使用第 113 轮固定 Agave 4.5.0 和 Yellowstone 工件。槽 `8` 的签名、原生写入及 finalized 余额一致；断线期间槽 `18` 的签名与补回的写入一致，目标账户增加 `765,432` lamports。对槽 `17–20` 独立重算排序签名、核心与完整回执摘要，均与冻结 Bank 原件一致。重启后槽 `60` 的块哈希与父哈希也通过 finalized RPC 核对。 [当前源码验收报告](integration/artifacts/local/parser-round114/agave45-current-signed-stream.json) · [测试日志](integration/artifacts/local/parser-round113/acceptance-native-stream.log)
+
+准备了独立 Linux `amd64` 构建容器，固定 Bookworm 镜像摘要并复制上一轮两个源码树，副本的补丁摘要逐一一致。源码只读绑定，构建输出写入单独目录。构建入口等待官方摘要验证的 Rust 1.99.1 组件与 Debian 依赖，随后按锁文件编译 Yellowstone 和 validator。Linux 运行验收、主网同节点 Bank、真实跨区卷和故障演练仍待取证，主网覆盖保持 `13/16`。现场共享卷试验使用同一挂载上的独立目录，避免消耗活跃 manifest 根目录的条目预算，也避免变更已有锁文件的 inode。 [Linux 构建容器](integration/artifacts/local/parser-round114/linux-scratch/container.inspect) · [构建日志](integration/artifacts/local/parser-round114/linux-scratch/build.log) · [共享卷要求](deploy/solana/README.md)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
