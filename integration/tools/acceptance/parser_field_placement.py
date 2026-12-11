@@ -197,6 +197,10 @@ def verify_parser_placement(approval_path, approval_sha256, capture, report, man
     verify_inventory_times(pre, survivor, provider, mounts, capture, sides, approval)
     return dict(version=approval['version'], scope='FIELD_PARSER_PLACEMENT', approval_sha256=approval_sha256,
                 parser_placement_verified=True, parser_kv_mount_verified=requires_kv, cluster_id=cluster, domains=domains,
+                parser_nodes={role: {key: pod[key] for key in ('namespace', 'pod_name', 'pod_uid', 'node_name',
+                                                               'node_uid', 'provider_id', 'boot_id', 'region', 'zone',
+                                                               'container', 'container_id')}
+                              for role, pod in placed.items()},
                 ebs_nvme_mounts_verified=requires_kv and all(mount['version'] == 3 for mount in mounts.values()),
                 provider_ids={role: pod['provider_id'] for role, pod in placed.items()},
                 pod_ips={role: pod['pod_ip'] for role, pod in placed.items()},

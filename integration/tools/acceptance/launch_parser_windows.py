@@ -883,6 +883,7 @@ def recorded_solana_owner_binding(outcome, manifest, manifest_digest):
 def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
                 targets, output, snapshot_plan=None, snapshot_router=None, solana_source_plan=None,
                 solana_auditor=None, evm_body_source_plan=None, evm_source_auditor=None, field_source_plan=None,
+                solana_rwx_plan=None,
                 timeout=30):
     from parser_stage1_evm_body_sources import verify_stage1_evm_body_sources
     from parser_stage1_field import verify_stage1_field
@@ -890,6 +891,7 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
     from parser_stage1_replay import verify_stage1_replay
     from parser_stage1_snapshots import verify_stage1_snapshots
     from parser_stage1_solana_sources import verify_stage1_solana_sources
+    from parser_stage1_solana_rwx import DESIGN_SCOPE as SOLANA_RWX_DESIGN_SCOPE, verify_stage1_solana_rwx
 
     candidate_result = summary.get('candidate_build', {})
     replay = verify_stage1_replay(summary['stage1_evidence'], summary['windows'], summary['supplemental_evidence'],
@@ -939,6 +941,16 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
         source_transition = dict(verdict='INVALID_ARTIFACT',
                                  error=reason if reason.startswith('STAGE1_SOLANA_SOURCE_') else
                                  'STAGE1_SOLANA_SOURCE_REJECTED')
+    rwx_approval, rwx_pin = solana_rwx_plan if solana_rwx_plan is not None else (None, None)
+    try:
+        solana_rwx = verify_stage1_solana_rwx(
+            rwx_approval, rwx_pin, manifest_sha256=manifest_sha256, targets_sha256=summary['targets_sha256'],
+            field=field, operational=summary.get('field_operational_takeover'), source_transition=source_transition,
+        )
+    except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError) as error:
+        reason = str(error)
+        solana_rwx = dict(verdict='INVALID_ARTIFACT', error=reason if reason.startswith('STAGE1_SOLANA_RWX_')
+                          else 'STAGE1_SOLANA_RWX_EVIDENCE_REJECTED')
     evm_approval, evm_pin = evm_body_source_plan if evm_body_source_plan is not None else (None, None)
     try:
         evm_body_transition = verify_stage1_evm_body_sources(
@@ -958,10 +970,13 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
         'field_observations': field['verdict'],
         'router_snapshots': snapshots['verdict'],
         'solana_source_transition': source_transition['verdict'],
+        'solana_bank_exchange_rwx': solana_rwx['verdict'],
         'evm_body_source_transition': evm_body_transition['verdict'],
         'field_source_failure_domains': field_sources['verdict'],
     }
     unresolved = list(field['unproven_design_scopes'])
+    if solana_rwx['verdict'] != 'PASS':
+        unresolved.append(SOLANA_RWX_DESIGN_SCOPE)
     if snapshots['verdict'] != 'PASS':
         unresolved.append('verified_router_consumable_snapshot_payloads_for_launch_matrix')
     if source_transition['verdict'] != 'PASS':
@@ -983,6 +998,7 @@ def stage1_seal(summary, candidate, artifact_digests, manifest_sha256, *,
                 manifest_sha256=manifest_sha256, targets_sha256=summary['targets_sha256'],
                 replay=replay, field=field, router_snapshots=snapshots, solana_source_transition=source_transition,
                 evm_body_source_transition=evm_body_transition, field_source_failure_domains=field_sources,
+                solana_bank_exchange_rwx=solana_rwx,
                 unverified_design_scopes=unresolved)
 
 
@@ -1045,6 +1061,8 @@ def main():
                         help='verify approved EVM block body sources across three transactional commits')
     parser.add_argument('--stage1-field-source-plan', nargs=2, metavar=('APPROVAL', 'SHA256'),
                         help='reverify approved source topology and native recovery for each supplied launch chain')
+    parser.add_argument('--stage1-solana-rwx-plan', nargs=2, metavar=('APPROVAL', 'SHA256'),
+                        help='replay independently approved site volume lock and Kubernetes/CSI evidence')
     args = parser.parse_args()
     if (args.candidate_build_manifest is None) != (args.candidate_build_manifest_sha256 is None):
         parser.error('candidate build manifest and digest must be supplied together')
@@ -1058,6 +1076,8 @@ def main():
         parser.error('--stage1-evm-body-source-plan requires --require-stage1-seal')
     if args.stage1_field_source_plan is not None and not args.require_stage1_seal:
         parser.error('--stage1-field-source-plan requires --require-stage1-seal')
+    if args.stage1_solana_rwx_plan is not None and not args.require_stage1_seal:
+        parser.error('--stage1-solana-rwx-plan requires --require-stage1-seal')
     if args.field_slo_plan is not None and args.candidate_build_manifest is None:
         parser.error('--field-slo-plan requires the candidate build manifest and its digest')
     if args.field_operational_plan is not None and args.candidate_build_manifest is None:
@@ -1311,6 +1331,7 @@ def main():
                            solana_auditor=solana_binary,
                            evm_body_source_plan=args.stage1_evm_body_source_plan if not candidate_failed else None,
                            field_source_plan=args.stage1_field_source_plan if not candidate_failed else None,
+                           solana_rwx_plan=args.stage1_solana_rwx_plan if not candidate_failed else None,
                            evm_source_auditor=bsc_binary, timeout=args.case_timeout)
         summary['stage1_seal'] = seal
         summary['parser_stage_accepted'] = seal['verdict'] == 'PASS'

@@ -405,15 +405,15 @@ def check_volume_aliases(reports):
                     f'and backup/{backup_role}/{second_field}')
 
 
-def exercise(actors, peers, volume_report):
+def exercise(actors, peers, volume_report, token=secrets.token_hex):
     creator = peers['parser-a']
     complete = False
     try:
         current = digest(b'')
         check(creator.ask('attach', create=True), current)
-        nonce = secrets.token_hex(32)
+        nonce = token(32)
         check(creator.ask('hold', mode='exclusive', nonce=nonce), current, ['exclusive', nonce], 'acquired')
-        value = secrets.token_hex(32)
+        value = token(32)
         current = digest(value.encode('ascii'))
         check(creator.ask('update', value=value), current, ['exclusive', nonce])
         check(creator.ask('release', nonce=nonce), current)
@@ -423,7 +423,7 @@ def exercise(actors, peers, volume_report):
         for holder_role, contender_role in itertools.permutations(ROLES, 2):
             holder, contender = peers[holder_role], peers[contender_role]
             for mode in LOCK:
-                nonce = secrets.token_hex(32)
+                nonce = token(32)
                 held = [mode, nonce]
                 check(holder.ask('hold', mode=mode, nonce=nonce), current, held, 'acquired')
                 for peer, expected_holder in ((holder, held), (contender, None)):
@@ -432,10 +432,10 @@ def exercise(actors, peers, volume_report):
                     check(peer.ask('probe', mode='exclusive'), current, expected_holder, 'conflict')
                 check(holder.ask('inspect'), current, held)
                 check(holder.ask('release', nonce=nonce), current)
-                nonce = secrets.token_hex(32)
+                nonce = token(32)
                 held = ['exclusive', nonce]
                 check(contender.ask('hold', mode='exclusive', nonce=nonce), current, held, 'acquired')
-                value = secrets.token_hex(32)
+                value = token(32)
                 current = digest(value.encode('ascii'))
                 check(contender.ask('update', value=value), current, held)
                 check(contender.ask('release', nonce=nonce), current)
@@ -459,7 +459,8 @@ def exercise(actors, peers, volume_report):
 def collect(args):
     plan = read_plan(args.plan, args.plan_sha256)
     report = dict(version=1, verdict='FAIL', scope=plan['scope'], plan_sha256=args.plan_sha256,
-                  independently_attested_topology=False, volumes={})
+                  independently_attested_topology=False, volumes={}, observation={
+                      'started_unix_ns': time.time_ns(), 'started_monotonic_ns': time.monotonic_ns()})
     # Reserve the private report before any remote resource can be created.
     fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as report_file, ExitStack() as stack:
@@ -486,6 +487,7 @@ def collect(args):
         except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
             report['error'] = str(error)
         finally:
+            report['observation'].update(ended_monotonic_ns=time.monotonic_ns(), ended_unix_ns=time.time_ns())
             json.dump(report, report_file, indent=2)
             report_file.write('\n')
     if report['verdict'] != 'PASS':

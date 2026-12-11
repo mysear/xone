@@ -1111,6 +1111,16 @@ Anza 已发布 Agave `v4.5.0`。两个 Solana 主网公开 RPC 返回的 gossip 
 
 Linux 构建的首轮工具链解包在宿主挂载遇到 `utime` 权限错误。改用隔离容器内部文件系统后，Rust 1.99.1 安装完成，Yellowstone 的 Linux x86-64 ELF 动态库编译成功。Agave validator 编译已启动，工件配对及同进程启动仍待验证。解析主网覆盖保持 `13/16`。 [Linux 构建日志](integration/artifacts/local/parser-round114/linux-scratch/build-r115.log) · [Yellowstone 编译日志](integration/artifacts/local/parser-round114/linux-scratch/yellowstone-build-r115.log)
 
+### 解析阶段第一百一十六轮（2026-12-11）
+
+Solana 主备 Bank 交换卷证据已纳入严格解析封版。使用独立固定摘要的现场批准包重放两卷的原始锁事务及观测时间，绑定主网候选、Solana 来源切换、同一现场故障案例、已验证的 Parser Pod 与容器、实际 Agave 导出进程及 Yellowstone 映射、两份 RWX PVC/CSI 卷和独立提供商故障域。探针的 UID/GID 须与挂载该卷的实际工作负载一致。缺证据时严格封版保持 `INCONCLUSIVE`，报告列出缺项。普通回放和本地组件测试仍可独立执行。 [封版入口](integration/tools/acceptance/launch_parser_windows.py) · [证明包要求](integration/README.md#解析阶段统一验收)
+
+67 项受影响的 Python 测试及六项 Linux 采集器测试通过。独立验收用已固定的 Linux 候选实际执行 CLI，缺卷批准包的严格模式退出 `1`，普通模式退出 `0`。12 项验证器单测和 17 项独立变体核对覆盖导出器冒用、来源互换、同一导出进程复用、Parser sidecar 替代、UID/GID、卷身份与锁原件篡改，以及有效 NFS CSI 卷标识。通过路径使用合成批准包验证逻辑，真实现场批准包尚未交付。 [受影响单测](integration/artifacts/local/parser-round116/focused-unit.log) · [独立变体验收](integration/artifacts/local/parser-round116/rwx-seal-independent.lKM15g/v2-mutations.json) · [严格 CLI 汇总](integration/artifacts/local/parser-round116/rwx-seal-independent.lKM15g/v2-strict-no-rwx/summary.json)
+
+全量 Python 套件未完成。抽出的九条失败或错误在当前版本和干净基线中均复现，涉及既有协议夹具或运行依赖，其中 Curve 用例在两个环境中缺少的依赖不同。 [当前对照](integration/artifacts/local/parser-round116/broad-current-exact.log) · [基线对照](integration/artifacts/local/parser-round116/broad-baseline-exact.log)
+
+第 115 轮的 Linux validator 构建持续运行。已在同一 Linux 容器核对 Yellowstone 动态库的 ELF 格式、`_create_plugin` 导出符号及动态链接库。validator 及同进程验收未完成，解析主网覆盖保持 `13/16`。 [Agave 编译日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

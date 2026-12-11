@@ -140,4 +140,6 @@ def verify_replica_placement(approval_path, pin, *, capture, parser_release, uni
                                                      for result in (first, second)),
                 router_approvals={role: result[0]['approval_sha256'] for role, result in routers.items()},
                 inventory_sha256={key: approval[key]['sha256'] for key in ('before', 'after', 'infrastructure')},
-                router_domains=domains)
+                router_domains=domains, parser_cluster_id=placement['cluster_id'],
+                parser_nodes=placement.get('parser_nodes', {}), parser_domains=placement['domains'],
+                parser_container_ids=placement.get('container_ids', {}))

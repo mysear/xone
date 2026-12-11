@@ -284,6 +284,16 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 #### 解析阶段统一验收
 
+`--stage1-solana-rwx-plan APPROVAL SHA256` 复验 Solana 两份 Bank 交换卷的现场互斥证据。缺少该证据时，严格封版列出 `solana_bank_exchange_cross_node_locks_and_physical_storage`；普通窗口回放和本地锁探针仍可单独运行。先按[部署说明](../deploy/solana/README.md)使用现场模式采集，固定采集计划与完整报告，包括新增的 UTC 与单调钟观察区间。旧报告仍可诊断，严格封版需补采观察区间。
+
+独立批准文件为 JSON，使用 `version: 1`、`scope: STAGE1_SOLANA_BANK_RWX`、候选 `manifest_sha256`、首批链 `targets_sha256`，并固定同次 Solana 现场可用区中断案例的 `case`、`event_id` 和 `capture_sha256`。`preflight_window_unix_ns` 是该案例之前独立批准的采集区间，`clock_uncertainty_ms` 是控制端 UTC 不确定度。`rwx_plan`、`lock_report`、`kubernetes`、`provider` 四项均为相对批准文件的 `{path, sha256}`。计划中每份卷的 `volume_id` 使用对应 PVC UID。
+
+`kubernetes` 使用 `version: 1`、`scope: SOLANA_BANK_KUBERNETES_INVENTORY`、`cluster_id`、`observation_unix_ns` 及 `nodes`、`pods`、`pvcs`、`pvs` 四个原始 Kubernetes 对象数组。保留探针辅助 Pod 与实际工作负载 Pod。`provider` 使用 `version: 1`、`scope: INDEPENDENT_SOLANA_BANK_RWX_TOPOLOGY`、同一 `cluster_id` 与 `observation_unix_ns`，记录经独立核对的物理节点和存储来源。两份设施观察须覆盖锁探针区间，且处于批准的预检窗口内。`nodes` 每项包含 `provider_id`、`host_id`、`region`、`zone`、`zone_id`；`volumes.primary` 和 `volumes.backup` 分别记录 `namespace`、`claim`、`claim_uid`、`pv_uid`、`csi_driver`、`volume_handle`、提供商 `storage_id`、可访问的 `zone_ids` 和三个 `actors`。每个 `actors` 条目包含辅助 Pod 的 `namespace`、`pod_name`、`pod_uid`、`container`、`node_name`、`mount_path`、`mount_source`、`mount_root`，以及独立核对的 `workload`，其中包含实际业务 Pod 的 `namespace`、`pod_name`、`pod_uid`、`container`、`node_name` 和生效的 `manifest_dir`。两端 Parser 的工作负载身份须匹配本次现场中断案例已经校验的节点和 Pod。锁验证逐条离线重演持锁、竞争、释放与清理记录，设施身份以独立批准的原件为准。
+
+辅助和业务容器的实际清单需记录 `containerStatuses`。`runAsUser` 按容器覆盖 Pod 的顺序确定，须与探针观察的 UID 一致。有效 `runAsGroup`、`fsGroup` 或 `supplementalGroups` 至少一项须包含交换卷 GID。Parser 的运行容器名与容器 ID 也须匹配现场中断案例。
+
+批准中另记录 `source_transition_approval_sha256`，匹配本次已验证的 Solana 切源批准。`exporters.primary` 和 `exporters.backup` 分别指定独立批准的 validator `agave_sha256`、插件 `yellowstone_sha256`、镜像 `image_id` 和固定摘要的 `runtime` 观察文件。运行观察使用 `version: 1`、`scope: INDEPENDENT_SOLANA_BANK_EXPORTER_RUNTIME`、`manifest_sha256`、`observation_unix_ns`、`boot_id`、`pid_namespace`、`namespace_pid`、`start_ticks`、`pod_uid`、`container_id`、`image_id`、`agave_sha256`、`yellowstone_sha256`、`endpoint_sha256`。独立观察方从目标进程的可执行文件、已加载插件和实际 Geyser 监听器留存摘要，同时记录有效 `native_config` 投影 `chain_key`、`source_id`、`manifest_directory` 和 `shared_reclamation`。观察窗口须覆盖探针，容器须匹配原始运行状态，来源 ID 与端点摘要须分别匹配同一 Kafka Topic 上审计过的主备原生提交。两个导出器可以共用物理节点，须为不同的业务 Pod、容器和进程。
+
 `--stage1-field-source-plan APPROVAL SHA256` 按同一候选构建复验首批八链的独立来源。批准文件使用 `version: 1`、`scope: STAGE1_FIELD_SOURCE_EVIDENCE_APPROVAL`、`manifest_sha256`、`targets_sha256` 和以链键索引的 `chains`。每条链用 `transition` 固定原生切换批准，用 `topology` 固定独立核对的设施原件，两项都使用 `{path, sha256}`。EVM 使用带实例回执和 Kafka 原件的 v3 正文切换批准，Solana 使用带原始 Kafka COMMIT 摘要的双 Bank 来源切换批准。
 
 设施原件使用 `version: 1`、`scope: INDEPENDENT_CHAIN_SOURCE_TOPOLOGY`、`chain_key`、`observation_unix_ms` 及 `sources.primary` 和 `sources.backup`。两端分别填写设施记录核对后的 `operator`、`endpoint_sha256`、`control_plane_id`、`physical_zone_id`、`network_domain_id`。同一个设施或网络在不同账号中仍使用同一标识。验收核对两端和三个 Kafka 已提交尾端的实际来源，并要求观测时间落在原件窗口内。八条链都通过才关闭来源独立性待验项。其余现场缺项及所需原件继续由报告逐项列出。

@@ -269,6 +269,30 @@ class Stage1SealLauncher(unittest.TestCase):
         self.assertIn('independent checkpoint archive', result['unverified_design_scopes'])
         self.assertIn('solana_source_transition_raw_kafka_payloads', result['unverified_design_scopes'])
 
+    def test_strict_seal_requires_verified_solana_rwx_even_if_other_scopes_pass(self):
+        summary = dict(stage1_evidence={}, windows=[], supplemental_evidence=[], targets_sha256='a' * 64,
+                       candidate_build={'status': 'PASSED'})
+        passing = {'verdict': 'PASS'}
+        field = dict(verdict='PASS', unproven_design_scopes=[])
+        source = dict(verdict='PASS', raw_kafka_payloads_verified=True)
+        with (patch('parser_stage1_replay.verify_stage1_replay', return_value=passing),
+              patch('parser_stage1_field.verify_stage1_field', return_value=field),
+              patch('parser_stage1_field_sources.verify_field_sources', return_value=passing),
+              patch('parser_stage1_solana_sources.verify_stage1_solana_sources', return_value=source),
+              patch('parser_stage1_evm_body_sources.verify_stage1_evm_body_sources', return_value=passing),
+              patch('parser_stage1_snapshots.verify_stage1_snapshots', return_value=passing)):
+            result = launcher.stage1_seal(summary, {}, {}, 'b' * 64, targets={}, output=Path('unused'))
+            self.assertEqual(result['checks']['solana_bank_exchange_rwx'], 'INCONCLUSIVE')
+            self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+            self.assertIn('solana_bank_exchange_cross_node_locks_and_physical_storage', result['unverified_design_scopes'])
+            with patch('parser_stage1_solana_rwx.verify_stage1_solana_rwx', return_value=passing):
+                result = launcher.stage1_seal(summary, {}, {}, 'b' * 64, targets={}, output=Path('unused'))
+            self.assertEqual(result['verdict'], 'PASS')
+            with patch('parser_stage1_solana_rwx.verify_stage1_solana_rwx', side_effect=ValueError('invalid packet')):
+                result = launcher.stage1_seal(summary, {}, {}, 'b' * 64, targets={}, output=Path('unused'))
+            self.assertEqual(result['checks']['solana_bank_exchange_rwx'], 'INVALID_ARTIFACT')
+            self.assertEqual(result['verdict'], 'INVALID_ARTIFACT')
+
 
 class Stage1SlipstreamCoverage(unittest.TestCase):
     def test_active_slipstream_coverage_does_not_satisfy_fixed_regression(self):
