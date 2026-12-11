@@ -1046,6 +1046,14 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 同轮将干净提交 `930beaa8` 固定为新的 Linux 发布构建输入。隔离容器沿用上一版的工具链和依赖缓存，重新核对了提交、源码树和两套 Rust 工作区的锁定依赖。首次预检无法调用 `rustc`，改用固定工具链的绝对路径后，离线依赖检查通过，发布构建开始。启动时已观测到实际 Go 编译进程，候选清单仍待产出和复验。 [源码核对](integration/artifacts/local/parser-round106/linux-preflight.log) · [构建启动日志](integration/artifacts/local/parser-round106/linux-current-build-start.log)
 
+### 解析阶段集中验收第一百零七轮（2026-12-11）
+
+使用 `c92bb434` 的固定运行工件复验 Solana 共享 Bank 卷。该提交到本轮开始时只有进度文档变更。两台正常 Parser 的 mTLS 回复通过独立核对，桥在任一副本失联时拒绝授权。热阶段还核对了槽 `6`、序号 `6` 的 Kafka 原始 Unit，范围为 `[20, 23)`。 [提交回执](integration/artifacts/local/parser-round107/shared-native-pressure-headroom/writer-checkpoint.json)
+
+压力夹具曾因测试门控暂缓回收而积压至 879 份 manifest。修正夹具 HTTP 响应并扩大目录预算后，末次清单有 1451 份原生 manifest、102 个槽位，验证器日志未报告目录预算超限或冻结字节冲突。运行中的一次观测显示，达到槽龄和提交水位条件的旧文件仍被联合引用保护。该时点的原始桥回复未留存，最终超时原因仍待复验。实际断联保留、授权后删除及删除后继续提交均未完成验收。复验先记录旧原件的 WAL 归档结果、保护引用释放与同一时点的桥水位，再进入回收对照。 [试跑输出](integration/artifacts/local/parser-round107/shared-native-pressure-headroom.log) · [末次原件清单](integration/artifacts/local/parser-round107/shared-native-pressure-headroom/last-manifest-inventory.json)
+
+两套本地 Linux 虚拟机读取了同一测试文件。其中一侧的 virtiofs 挂载为只读，打开读写锁文件时失败，跨节点互斥仍需现场验证。固定于 `930beaa8` 的隔离发布构建继续编译原生依赖。主网覆盖保持 `13/16`。 [双虚拟机预检](integration/artifacts/local/parser-round107/two-vm-lock-preflight.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
