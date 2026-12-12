@@ -168,6 +168,38 @@ class Stage1CandidateReplayTests(unittest.TestCase):
         pair['deployed_owner_socket_bound'] = True
         self.assertEqual(self.report()['verdict'], 'PASS')
 
+    def test_deployed_owner_topic_must_match_retained_units(self):
+        handoff = self.supplemental[0]
+        handoff.update(deployed_owner_socket_bound=True, owner_kafka_topic_id='2' * 32)
+        result = self.report()
+        self.assertEqual(result['missing_checks'], ['solana_scope_handoff'])
+        self.assertEqual(result['qualifying_runs']['solana_handoffs']['rejected_runs'],
+                         [dict(run='handoff', reason='SOLANA_RETAINED_KAFKA_PAIR_UNBOUND')])
+
+    def test_handoff_rejects_recreated_topic_or_changed_topic_name(self):
+        for topic_id, topic_sha256 in [('2' * 32, JOURNAL), (TOPIC, REPORT)]:
+            with self.subTest(topic_id=topic_id, topic_sha256=topic_sha256):
+                handoff = self.supplemental[0]
+                handoff['owner_kafka_topic_sha256'] = topic_sha256
+                handoff['retained_kafka_pair'].update(topic_id=topic_id, topic_sha256=topic_sha256)
+                result = self.report()
+                self.assertEqual(result['missing_checks'], ['solana_scope_handoff'])
+                self.assertEqual(result['qualifying_runs']['solana_handoffs']['rejected_runs'],
+                                 [dict(run='handoff', reason='SOLANA_HANDOFF_NO_PAIR_ON_SAME_TOPIC')])
+
+    def test_handoff_only_keeps_candidates_on_same_topic(self):
+        matching = self.gate['solana_handoff_runs'][0]['matching_pair_runs']
+        original, = matching
+        other = self.solana('recreated')
+        other['retained_kafka_pair']['topic_id'] = '2' * 32
+        self.windows.append(other)
+        self.gate['solana_pairs'][0]['qualifying_runs'].append(dict(run=other['run']))
+        matching.append(other['run'])
+        result = self.report()
+        self.assertEqual(result['verdict'], 'PASS')
+        handoff, = result['qualifying_runs']['solana_handoffs']['qualifying_runs']
+        self.assertEqual(handoff['matching_pair_runs'], [original])
+
     def test_strict_handoff_requires_the_committed_route_and_raw_journal_digest(self):
         handoff = self.supplemental[0]
         handoff['publication_observation'] = 'live_baseline'

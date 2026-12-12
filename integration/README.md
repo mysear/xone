@@ -359,7 +359,7 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
 
 用于现场封版时，使用 `version: 3` 的批准，在 v2 字段基础上增加相对批准文件的 `units_directory`。三次请求均在能读取 owner `/proc` 的 Linux 节点上运行，并提供 `--owner-pid "$owner_pid"`。采集器在发送 HTTP 前核对已连接 TCP 四元组和持有 socket 的 owner。复验将每份 `wire.json` 的连接归属与前后回执及原始响应绑定，由同一候选的 Go 取证器复核整个 Kafka 区间，包含期间发生的作用域撤销。`recorded_owner_accepted_sockets_verified` 和 `raw_journal_units_verified` 分别记录两项结果。v1、v2 批准仍可独立复验正文及提交。
 
-用留存 Solana RPC 响应通过严格检查时，为每个同范围或交接捕获提供 `--capture-sha256 DIR SHA256`，从独立渠道取得摘要。采集清单须包含前后两个 Bank 的原始 RPC 响应摘要。旧清单可从独立 finalized RPC 重新取证，使用 `--witness-endpoint` 执行实时核对。普通池名单与交接的 `before`、`after` 文件从采集目录之外提供，各自使用 `--solana-scope-sha256 FILE SHA256` 固定独立批准的原始文件摘要。严格汇总要求交接的 `after` 范围在某个严格通过的同范围双 Bank 捕获中实际完成复验。若两 Bank 在同一批准范围都发布三种协议，一个捕获即可计入 Raydium CPMM、Raydium CLMM 和 Orca 三组。
+用留存 Solana RPC 响应通过严格检查时，为每个同范围或交接捕获提供 `--capture-sha256 DIR SHA256`，从独立渠道取得摘要。采集清单须包含前后两个 Bank 的原始 RPC 响应摘要。旧清单可从独立 finalized RPC 重新取证，使用 `--witness-endpoint` 执行实时核对。普通池名单与交接的 `before`、`after` 文件从采集目录之外提供，各自使用 `--solana-scope-sha256 FILE SHA256` 固定独立批准的原始文件摘要。严格汇总要求交接的 `after` 范围在某个严格通过的同范围双 Bank 捕获中实际完成复验。使用 `--require-stage1-seal` 时，交接和对应的双 Bank 捕获必须来自同一 Kafka Topic。验收同时比对 Topic UUID 和名称摘要，同名重建后需在新 Topic 上重新采集相匹配的记录。若两 Bank 在同一批准范围都发布三种协议，一个捕获即可计入 Raydium CPMM、Raydium CLMM 和 Orca 三组。
 
 使用 `--case slipstream-active-history-follow --active-evidence-directory DIR` 可复用活跃 WETH/USDC 窗口的留存响应，检查固定旧创池、近期动态准入、重启及三个指定 Swap。`DIR` 包含 `recorded-rpc.json.gz`、两份 `active-witness-*.json`、两份 `oracle-witness-*.json.gz` 和可选的 `ticks-witness-*.json.gz`。脚本核对固定哈希、Multicall 代码、执行高度、原始调用和返回值，并把见证绑定到新封存。离线运行使用同一用例、验收二进制和来源参数，加 `--replay-directory` 及新的输出目录。完整封存可通过 `--expected-capture-sha256` 核对原清单。早期封存若缺工厂代码的固定哈希负控，需要由原历史来源补录。
 

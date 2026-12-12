@@ -206,6 +206,7 @@ def solana_run(window, manifest, manifest_sha256, artifacts, *, handoff=False):
     if (not isinstance(pair, dict) or pair.get('scope') != SCOPE or pair.get('verdict') != 'PASS'
             or not all(is_hex(pair.get(key)) for key in ('approval_sha256', 'observation_sha256'))
             or pair.get('topic_sha256') != window['owner_kafka_topic_sha256'] or not native_topic_id(pair.get('topic_id'))
+            or window.get('owner_kafka_topic_id', pair['topic_id']) != pair['topic_id']
             or not isinstance(pair.get('units'), list) or len(pair['units']) != 2
             or any(not isinstance(unit, dict) or unit.get('reference') != ref or not is_hex(unit.get('unit_sha256'))
                    for unit, ref in zip(pair['units'], refs, strict=True))):
@@ -313,7 +314,7 @@ def verify_stage1_replay(evidence_gate, windows, supplemental, candidate, manife
                                lambda window: solana_run(window, manifest, manifest_sha256, artifacts)))
         for row in sorted(evidence_gate['solana_pairs'], key=lambda row: row['planned_protocol'])
     ]
-    pair_scopes = {entry['run']: entry['scope_hash'] for row in pairs for entry in row['qualifying_runs']}
+    pair_runs = {entry['run']: entry for row in pairs for entry in row['qualifying_runs']}
     handoffs = {row['run']: row for row in evidence_gate['solana_handoff_runs']}
 
     def verify_handoff(outcome):
@@ -321,10 +322,16 @@ def verify_stage1_replay(evidence_gate, windows, supplemental, candidate, manife
         if error is not None:
             return None, error
         gate_row = handoffs[result['run']]
-        matching = sorted({name for name in gate_row['matching_pair_runs']
-                           if pair_scopes.get(name) == result['scope_hash']})
-        if not matching or gate_row['after_scope_hash'] != result['scope_hash']:
+        same_scope = {name for name in gate_row['matching_pair_runs']
+                      if name in pair_runs and pair_runs[name]['scope_hash'] == result['scope_hash']}
+        if not same_scope or gate_row['after_scope_hash'] != result['scope_hash']:
             return None, 'SOLANA_HANDOFF_NO_CANDIDATE_PAIR_FOR_NEW_SCOPE'
+        handoff_pair = result['retained_kafka_pair']
+        matching = sorted(name for name in same_scope
+                          if all(pair_runs[name]['retained_kafka_pair'][key] == handoff_pair[key]
+                                 for key in ('topic_id', 'topic_sha256')))
+        if not matching:
+            return None, 'SOLANA_HANDOFF_NO_PAIR_ON_SAME_TOPIC'
         return dict(result, matching_pair_runs=matching), None
 
     handoff_results = qualifying_runs(handoffs, supplemental_runs, verify_handoff)
