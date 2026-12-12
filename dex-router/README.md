@@ -266,6 +266,21 @@ Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 
 
 可以另配 `simulation.solana_native_valuation` 的 `observations_file` 和 `policies`，用配置的 Ed25519 签名人法定人数核验其他 SPL 币种的价格。每条策略指定 Solana 链、创世哈希、mint、公钥、阈值和时效。价格簿复用 `PriceBook` 签名格式，以原子单位表示 `token_atoms / native_atoms`，必须绑定到当前待报价的 finalized slot、块哈希、父哈希和区块时间。报价在有效窗口内固定该簿，先复算 lamports 网络费，再按有界整数比例向上取整。响应披露原费用、所选价格簿摘要和用于排序的币种费用。找不到合格价格时整批按毛额排序。价格发布方应原子替换配置指定的观察文件。
 
+#### Solana 多跳与拆单的费用复核
+
+在 `quality.costRanking` 中，`candidateExecutions` 按计划哈希保存已执行候选。一次交易中的多条路径共用一笔消息网络费。ExactIn 按实际到账减去折算费用取最大值，ExactOut 按实际支出加上折算费用取最小值。中间账户留存租金单列。只有 `costAdjustmentApplied` 为真时才能将排序解释为已计入网络费，范围限于本次搜索中参与比较的候选。
+
+复核选案时，将 `selectedExecution` 中的 `routeLegs` 依次对应到报价路径，`routePathEnds` 记录各条路径结束处的累计跳数。例如第一条路径两跳、第二条路径一跳时，边界为 `[2, 3]`。总收付相同仍需逐跳核对金额，且中间余额须已核平。Orca 原生两跳还需核对中间代币转账费、金库扣款和实际到账。
+
+在已配置 `test/contracts/sbf-runtime/rpc-capture.json` 及本地运行时的环境中，从 `dex-router` 目录执行下列命令。SBF worker 嵌入 Rust 构建，改动后须通过 Cargo 重新构建测试目标。
+
+```sh
+RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --test solana_native_economics \
+  -- solana_route_economics --test-threads=1
+```
+
+测试用受控双池执行原 Raydium CPMM 与 SPL Token 程序。两跳用例核对中间账户的原有余额、`VERIFIED` 报价和 `/prepare` 的交易摘要。拆单用例将选案与两个单池的实际净额比较。各候选的网络费固定为 5,000 lamports，未覆盖因费用差异引起的排名反转。
+
 前端目录位于根目录`frontend/`。`api.cors_allowed_origins`允许明确的HTTP(S) origin；缺省只允许本机5173端口。完整限制和测试方式见`../frontend/README.md`。
 
 `/prepare`现在接受`createDestinationAta`和`simulate`可选布尔字段。前者只为缺失的规范经典SPL收款ATA加入幂等创建指令，后者执行只读RPC模拟并核对实际收付；租金和网络费分开计入payer资金要求。模拟成功为`RPC_SIMULATED`，不扩大VERIFIED或公开build准入；仍不签名或广播。

@@ -642,26 +642,14 @@ impl Model {
             if evidence["quoteViewId"] != self.view.view_id {
                 return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
             }
-            if evidence["rejection"]["reason"] == "SBF_AMOUNT_MISMATCH" {
-                audit_solana_binding(&evidence, &context, plan_hash, &self.view.reference)?;
-                let rejection = &evidence["rejection"];
-                let valid_amount = |field: &str| {
-                    rejection[field].as_str().and_then(|amount| amount.parse::<u64>().ok()).is_some()
-                };
-                if rejection["sourceBankUnchanged"] != true
-                    || !valid_amount("observedInput")
-                    || !valid_amount("observedOutput")
-                    || !rejection["routeMismatch"].is_boolean()
-                    || (rejection["observedInput"] == input.to_string()
-                        && rejection["observedOutput"] == output.to_string()
-                        && rejection["routeMismatch"] != true)
-                    || !evidence["feeAtoms"].is_null()
-                    || !evidence["tokenValuation"].is_null()
-                {
-                    return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
-                }
-            } else {
-                audited_solana_rejection(&evidence, &context, plan_hash, &self.view.reference)?;
+            audited_solana_rejection(&evidence, &context, plan_hash, &self.view.reference)?;
+            let rejection = &evidence["rejection"];
+            if rejection["reason"] == "SBF_AMOUNT_MISMATCH"
+                && rejection["observedInput"] == input.to_string()
+                && rejection["observedOutput"] == output.to_string()
+                && rejection["routeMismatch"] != true
+            {
+                return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
             }
             self.evidence.insert(plan_hash.to_owned(), evidence);
             return Ok(CandidateCost::ExecutionRejected);
@@ -2316,10 +2304,31 @@ fn audited_solana_rejection(
 ) -> Result<()> {
     audit_solana_binding(evidence, context, plan_hash, snapshot)?;
     let rejection = &evidence["rejection"];
+    if rejection["sourceBankUnchanged"] != true
+        || !evidence["actualInput"].is_null()
+        || !evidence["actualOutput"].is_null()
+        || !evidence["feeAtoms"].is_null()
+        || !evidence["tokenValuation"].is_null()
+    {
+        return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
+    }
+    if rejection["reason"] == "SBF_AMOUNT_MISMATCH" {
+        let valid_amount = |field: &str| {
+            rejection[field].as_str().is_some_and(|raw| {
+                raw.parse::<u64>().is_ok_and(|n| n.to_string() == raw)
+            })
+        };
+        if !valid_amount("observedInput")
+            || !valid_amount("observedOutput")
+            || !rejection["routeMismatch"].is_boolean()
+        {
+            return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
+        }
+        return Ok(());
+    }
     let index = rejection["instruction"].as_u64();
     let native = &rejection["nativeError"]["InstructionError"];
     if rejection["reason"] != "SBF_TRANSACTION_FAILED"
-        || rejection["sourceBankUnchanged"] != true
         || rejection["unitsConsumed"]
             .as_u64()
             .is_none_or(|units| units == 0)
@@ -2327,10 +2336,6 @@ fn audited_solana_rejection(
         || native
             .as_array()
             .is_none_or(|rows| rows.len() != 2 || rows[0].as_u64() != index)
-        || !evidence["actualInput"].is_null()
-        || !evidence["actualOutput"].is_null()
-        || !evidence["feeAtoms"].is_null()
-        || !evidence["tokenValuation"].is_null()
     {
         return Err(err("SOLANA_CANDIDATE_REJECTION_BINDING"));
     }
@@ -2400,7 +2405,74 @@ fn audited_solana_cost(
         token,
         &snapshot.block,
         genesis,
+        context.deadline_ms,
     )
+}
+
+// Reconcile the winner against the executed alternatives, not just the
+// optimizer's copy of the winning score. Each message pays its fee once,
+// regardless of how many legs or split paths it contains.
+fn audit_solana_alternatives(
+    ranking: &Value,
+    context: &Context,
+    snapshot: &xone_domain::SnapshotRef,
+    exact_out: bool,
+    objective: &BigInt,
+) -> Result<()> {
+    let bad = || err("SOLANA_CANDIDATE_COST_BINDING");
+    let selected = &ranking["selectedExecution"];
+    let price = &selected["tokenValuation"];
+    let candidates = ranking["candidateExecutions"].as_object().ok_or_else(bad)?;
+    for (plan, execution) in candidates {
+        if selected["planHash"].as_str() == Some(plan.as_str()) {
+            continue;
+        }
+        if execution["quoteViewId"] != selected["quoteViewId"]
+            || execution["genesisHash"] != selected["genesisHash"]
+        {
+            return Err(bad());
+        }
+        if !execution["rejection"].is_null() {
+            audited_solana_rejection(execution, context, plan, snapshot)?;
+            continue;
+        }
+        let valuation = &execution["tokenValuation"];
+        if !price.is_null()
+            && (!valuation_matches(ranking, valuation)
+                || valuation["ratios"] != price["ratios"]
+                || valuation["pricedAtMs"] != price["pricedAtMs"])
+        {
+            return Err(bad());
+        }
+        let amount = |field: &str| -> Result<Amount> {
+            let raw = execution[field].as_str().ok_or_else(bad)?;
+            let atoms = raw.parse::<u64>().map_err(|_| bad())?;
+            if atoms == 0 || atoms.to_string() != raw {
+                return Err(bad());
+            }
+            Ok(Amount(atoms.into()))
+        };
+        let input = amount("actualInput")?;
+        let output = amount("actualOutput")?;
+        if exact_out {
+            let target = amount("targetOutput")?;
+            if execution["targetOutput"] != selected["targetOutput"]
+                || output < target
+                || (!execution["routeLegs"].is_null() && output != target)
+            {
+                return Err(bad());
+            }
+        } else if execution["actualInput"] != selected["actualInput"] {
+            return Err(bad());
+        }
+        let fee = audited_solana_cost(execution, context, plan, &input, &output, exact_out, snapshot)?;
+        let base = if exact_out { &input } else { &output };
+        let score = fee_adjusted_objective(base, &fee, exact_out);
+        if OrdinaryFeeBounds::improves(&score, objective, exact_out) {
+            return Err(bad());
+        }
+    }
+    Ok(())
 }
 
 fn disclose_solana(
@@ -2420,8 +2492,12 @@ fn disclose_solana(
     if evidence["quoteViewId"] != quote["quoteViewId"] {
         return Err(bad());
     }
+    crate::solana_simulation::verify_route_binding(quote, evidence)?;
     let snapshot = serde_json::from_value(quote["snapshotRef"].clone()).map_err(|_| bad())?;
     let exact_out = quote["kind"] == "EXACT_OUT";
+    if exact_out && evidence["targetOutput"] != quote["buyAmount"] {
+        return Err(bad());
+    }
     let valuation = &evidence["tokenValuation"];
     let unpriced =
         valuation.is_null() && !solana_fee_uses_native_units(cost_token(context, exact_out));
@@ -2459,9 +2535,9 @@ fn disclose_solana(
     .into();
     costs["sourceEvidence"] = evidence.clone();
     if applied {
-        let objective =
-            fee_adjusted_objective(if exact_out { input } else { output }, &fee, exact_out)
-                .to_string();
+        let score = fee_adjusted_objective(if exact_out { input } else { output }, &fee, exact_out);
+        audit_solana_alternatives(ranking, context, &snapshot, exact_out, &score)?;
+        let objective = score.to_string();
         if ranking["optimizer"]["selected_cost_token_units"] != fee.to_string()
             || ranking["optimizer"]["signed_objective_token_units"] != objective
         {
@@ -2939,7 +3015,8 @@ mod tests {
             "quoteBankCoverage":{"authority":"OWNER_VERSIONED_QUOTE_ACCOUNTS"},"actualInput":"12","actualOutput":"10",
             "destinationTokenProgram":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","feeAtoms":"11"});
         evidence["bindingHash"] = xone_domain::hash(&evidence).unwrap().into();
-        let mut quote = json!({"kind":"EXACT_IN","planHash":"plan","quoteViewId":"view","snapshotRef":reference,"costs":{}});
+        let mut quote = json!({"kind":"EXACT_IN","planHash":"plan","quoteViewId":"view","snapshotRef":reference,
+            "routes":[{"path":{"edges":[{}]}}],"costs":{}});
         let ranking = json!({"version":"xone-solana-candidate-execution-costs/1","selectedPlanHash":"plan",
             "selectedExecution":evidence,"candidateExecutions":{"plan":evidence},"costAdjustmentApplied":true,
             "chainFeeCompleteness":"PREPARED_MESSAGE_SBF_NETWORK_FEE",
@@ -3009,6 +3086,85 @@ mod tests {
         assert_eq!(quote["costs"]["networkFeeNative"], "11");
         assert_eq!(quote["costs"]["tokenValuationStatus"], "UNAVAILABLE");
         assert!(quote["costs"]["rankingObjective"].is_null());
+    }
+
+    #[test]
+    fn solana_alternatives_compare_one_whole_message_fee_at_the_same_rate() {
+        let (mut context, _) = record("4");
+        context.chain_key = "solana:test".into();
+        let mut snapshot: xone_domain::Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        snapshot.reference.block.chain_key = context.chain_key.clone();
+        let reference = &snapshot.reference;
+        let block = &reference.block;
+        let at = block.timestamp_ms;
+        context.deadline_ms = at + 100;
+        let book = "a".repeat(64);
+        for exact_out in [false, true] {
+            let valuation = json!({"priceBookHash":book,"publicationRevision":3,
+                "pricedAtMs":at,"feeTokenAtoms":"5","ratios":{
+                    "token":cost_token(&context, exact_out),"tokenAtoms":"3","nativeAtoms":"2",
+                    "authority":"CONFIGURED_ORACLE_SIGNER_QUORUM","publicationRevision":3,
+                    "priceTimePolicy":"QUOTE_TIME_WITH_FINALIZED_BANK_ANCHOR",
+                    "observedAtMs":at,"validUntilMs":at+101,
+                    "anchor":{"chain_key":context.chain_key,"genesis_hash":"genesis",
+                        "block_number":block.number_or_slot,"block_hash":block.hash,
+                        "parent_hash":block.parent_hash,"timestamp_ms":at}}});
+            let mut execution = json!({"planHash":"split","snapshotRef":reference,
+                "quoteViewId":"view","genesisHash":"genesis","caller":context.caller,
+                "recipient":context.recipient,"sellToken":context.sell_token,"buyToken":context.buy_token,
+                "feeBank":{"blockhash":block.hash,"slot":block.number_or_slot,"networkFeeLamports":"3"},
+                "quoteBankCoverage":{"authority":"OWNER_VERSIONED_QUOTE_ACCOUNTS"},
+                "actualInput":"100","actualOutput":"100","targetOutput":"100",
+                "feeAtoms":"3","tokenValuation":valuation});
+            let audit = |mut row: Value| {
+                row["bindingHash"] = xone_domain::hash(&row).unwrap().into();
+                let ranking = json!({"priceBookHash":book,"publicationRevision":3,
+                    "selectedExecution":{"planHash":"winner","quoteViewId":"view",
+                        "actualInput":"100","targetOutput":"100",
+                        "genesisHash":"genesis","tokenValuation":valuation},
+                    "candidateExecutions":{"split":row}});
+                let score = BigInt::from(if exact_out { 105 } else { 95 });
+                audit_solana_alternatives(&ranking, &context, reference, exact_out, &score)
+            };
+            assert!(audit(execution.clone()).is_ok());
+            let mut rejected = execution.clone();
+            for key in ["actualInput", "actualOutput", "feeAtoms", "tokenValuation"] {
+                rejected.as_object_mut().unwrap().remove(key);
+            }
+            rejected["rejection"] = json!({"reason":"SBF_AMOUNT_MISMATCH",
+                "sourceBankUnchanged":true,"observedInput":"100","observedOutput":"99","routeMismatch":false});
+            assert!(audit(rejected.clone()).is_ok());
+            rejected["rejection"]["reason"] = "UNKNOWN".into();
+            assert!(audit(rejected).is_err());
+            if exact_out {
+                let mut surplus = execution.clone();
+                surplus["actualOutput"] = "101".into();
+                assert!(audit(surplus.clone()).is_ok());
+                surplus["routeLegs"] = json!([{}, {}]);
+                surplus["routeIntermediateBalancesReconciled"] = true.into();
+                assert!(audit(surplus).is_err());
+            }
+            for (path, value) in [
+                ("/tokenValuation/pricedAtMs", json!(at + 1)),
+                ("/tokenValuation/ratios/nativeAtoms", json!("3")),
+                ("/tokenValuation/priceBookHash", json!("b".repeat(64))),
+                ("/feeBank/networkFeeLamports", json!("4")),
+                ("/quoteViewId", json!("other")),
+                (if exact_out { "/targetOutput" } else { "/actualInput" }, json!("98")),
+                ("/actualOutput", json!("0")),
+            ] {
+                let mut changed = execution.clone();
+                *changed.pointer_mut(path).unwrap() = value;
+                assert!(audit(changed).is_err(), "{path}");
+            }
+            if exact_out {
+                execution["actualInput"] = "99".into();
+            } else {
+                execution["actualOutput"] = "101".into();
+            }
+            assert!(audit(execution).is_err());
+        }
     }
 
     fn record(fee: &str) -> (Context, Value) {

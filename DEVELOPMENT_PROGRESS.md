@@ -1630,6 +1630,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 三个主网归档属于不同 slot，仍缺同节点冻结 Bank 和独立见证。严格主网覆盖维持 52/64，现场验收后置。下一轮优先核对 Solana 多跳与拆单在原程序下的实际结算和扣费后排名。
 
+### 最佳兑换量第四十五轮（2026-12-13）
+
+按 §14、§23 用受控双池执行原 Raydium CPMM 和 SPL Token 程序。首次 HTTP 两跳与拆单均返回 `NATIVE_ECONOMICS_INVALID`。[SBF worker](dex-router/crates/simulation/workers/solana_sbf.py) 在检查中间账户和金库时将消息网络费覆盖为最后一笔代币代扣费。已分开这两个变量，保留费用与余额校验。重新编译后，[两跳和拆单双模式](integration/artifacts/local/quote-round174.pWWexP/bfocus174.log)均通过。ExactIn、ExactOut 按整笔消息计一次 5,000 lamports。两跳核对中间账户原有余额、VERIFIED 与准备结果的交易摘要；拆单核对两条路径合计和两个单池对照的净额。
+
+[选案复核](dex-router/crates/quote-api/src/solana_simulation/route_binding.rs)增加路径边界、逐跳金额和 Orca 原生两跳中间转账费检查。费用排序披露前按同一 Bank、请求目标、估值版本及有效期复算各成功候选的净额，拒绝遗漏更优候选。受控样本的第二个池由测试构造，所有消息的网络费相同，未据此证明不同费率下排名反转或主网同 Bank。严格主网覆盖仍为 52/64。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)
+
+修复后[报价服务](integration/artifacts/local/quote-round174.pWWexP/bbatch174.log)13 组通过 200 项，默认忽略 7 项。[执行准备与模拟器](integration/artifacts/local/quote-round174.pWWexP/bdeps174.log)通过 34 项，默认忽略 6 项。[三服务契约和 14 项网格回归](integration/artifacts/local/quote-round174.pWWexP/aextra174.log)通过，独立复审与验收通过。长测中 Orca 准备组耗时 552.84 秒，Raydium CLMM 准备组耗时 350.75 秒。抽样发现费用计算和账户摘要绑定重复序列化快照。后续按相同样本衡量复用成本，并继续核对不同费用下的净额排序。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -1053,22 +1053,22 @@ def main():
             prior = intermediates.get(key, (*identity, 0))
             require(prior[:3] == identity, 'SBF_ROUTE_INTERMEDIATE_BALANCE')
             intermediates[key] = (*identity, prior[3] + int(leg.get('outputTransferFee', '0')))
-        for key, (mint, program, wanted, fee) in intermediates.items():
+        for key, (mint, program, wanted, withheld_fee) in intermediates.items():
             a = before[key]
             initial = created_intermediates[key] if key in created_intermediates else amount(a, mint, caller, program)
             settled = account(key)
             require(initial == wanted and amount(settled, mint, caller, program) == wanted,
                     'SBF_ROUTE_INTERMEDIATE_BALANCE')
             if program == TOKEN22:
-                require(withheld(settled) - withheld(a) == fee, 'SBF_ROUTE_INTERMEDIATE_WITHHELD')
+                require(withheld(settled) - withheld(a) == withheld_fee, 'SBF_ROUTE_INTERMEDIATE_WITHHELD')
             elif key not in created_intermediates:
                 require(bytes(settled) == bytes(a), 'SBF_ROUTE_INTERMEDIATE_BALANCE')
-        for key, (mint, owner, program, delta, fee) in route_vaults.items():
+        for key, (mint, owner, program, delta, withheld_fee) in route_vaults.items():
             settled = account(key)
             require(amount(settled, mint, owner, program) - amount(before[key], mint, owner, program) == delta,
                     'SBF_ROUTE_VAULT_DELTA')
             if program == TOKEN22:
-                require(withheld(settled) - withheld(before[key]) == fee, 'SBF_ROUTE_VAULT_WITHHELD')
+                require(withheld(settled) - withheld(before[key]) == withheld_fee, 'SBF_ROUTE_VAULT_WITHHELD')
     if source_program==TOKEN22:require(withheld(account(source))==withheld(source_before),'SBF_SOURCE_WITHHELD_MISMATCH')
     if dest_program==TOKEN22:require(withheld(account(destination))-withheld(destination_before)==int(preparation['expectedDestinationTransferFee']),'SBF_DESTINATION_WITHHELD_MISMATCH')
     if orca_token22:

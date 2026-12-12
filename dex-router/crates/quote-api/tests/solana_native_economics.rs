@@ -36,75 +36,96 @@ fn number(v: &Value, key: &str) -> u64 {
     v[key].as_str().unwrap().parse().unwrap()
 }
 
-#[tokio::test]
-async fn solana_quote_ranks_same_bank_network_fee_and_falls_back_on_an_ahead_fee_slot() {
+#[path = "support/solana_route_economics.rs"]
+mod solana_route_economics;
+
+async fn same_bank(
+    bank: &mut Bank,
+    extra: Option<xone_domain::Pool>,
+) -> (
+    xone_quote_api::Api,
+    xone_domain::Snapshot,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
     use axum::extract::Query;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    let inputs = Arc::make_mut(&mut bank.data)["accounts"]
+        .as_object_mut()
+        .unwrap();
+    for account in inputs.values_mut().filter_map(Value::as_object_mut) {
+        account.entry("rentEpoch").or_insert(json!(u64::MAX));
+    }
+    *bank.mode.lock().unwrap() = "candidate_fee_same_bank".into();
+    let (url, rpc_task) = bank.serve().await;
+    let (initial, mut snapshot) = bank.api_with_manifest(
+        &url,
+        Some(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test/contracts/sbf-runtime/rpc-capture.json"
+        )),
+    );
+    let mut config = initial.config.as_ref().clone();
+    drop(initial);
+    snapshot.reference.block.hash = bank.data["blockhash"].as_str().unwrap().into();
+    snapshot.reference.block.parent_hash = bank.data["genesis"].as_str().unwrap().into();
+    if let Some(pool) = extra {
+        snapshot.pools.push(pool);
+        snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+        config.config.routing.max_splits = 2;
+        config.config.routing.split_parts = 2;
+    }
+    let source = json!({"version":1,"kind":"YELLOWSTONE_INDEPENDENT_VERSIONED_BANK","bank_id":51});
+    snapshot.source = source.to_string();
+    let reference = snapshot.reference.clone();
+    let accounts = bank.data["accounts"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, account)| account.is_object())
+        .map(|(key, account)| {
+            let digest = xone_domain::hash(&(
+                &account["owner"],
+                &account["lamports"],
+                &account["executable"],
+                &account["rentEpoch"],
+                &account["data"][0],
+            ))
+            .unwrap();
+            (
+                key.clone(),
+                json!({"writeSlot":reference.block.number_or_slot,"writeBankId":51,
+                "writeVersion":9,"accountSha256":digest}),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let owner_url = format!("http://{}", owner.local_addr().unwrap());
+    let app = axum::Router::new().route("/internal/chains/{chain}/execution-bank", axum::routing::get(
+        move |Query(query): Query<BTreeMap<String, String>>| {
+            let reference = reference.clone();
+            let source = source.clone();
+            let versions = query["keys"].split(',').filter_map(|key|
+                accounts.get(key).map(|version| (key.to_owned(), version.clone())))
+                .collect::<BTreeMap<_, _>>();
+            async move { axum::Json(json!({"version":1,"snapshotRef":reference,"source":source,"accounts":versions})) }
+        },
+    ));
+    let owner_task = tokio::spawn(async move { axum::serve(owner, app).await.unwrap() });
+    config.config.journal.source_urls = vec![owner_url];
+    config.config.simulation.solana_candidate_cost_max_plans = 4;
+    config.config.simulation.timeout_ms = 20_000;
+    let api = xone_quote_api::Api::new(config).unwrap();
+    api.replica.install_baseline(snapshot.clone()).unwrap();
+    (api, snapshot, rpc_task, owner_task)
+}
+
+#[tokio::test]
+async fn solana_quote_ranks_same_bank_network_fee_and_falls_back_on_an_ahead_fee_slot() {
     for (index, exact, path) in [(0, false, "/v1/quote"), (3, true, "/v1/quote-exact-out")] {
         let mut bank = Bank::pump_curve(index);
-        let inputs = Arc::make_mut(&mut bank.data)["accounts"]
-            .as_object_mut()
-            .unwrap();
-        for account in inputs.values_mut().filter_map(Value::as_object_mut) {
-            account.entry("rentEpoch").or_insert(json!(u64::MAX));
-        }
-        *bank.mode.lock().unwrap() = "candidate_fee_same_bank".into();
-        let (url, rpc_task) = bank.serve().await;
-        let (initial, mut snapshot) = bank.api_with_manifest(
-            &url,
-            Some(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../test/contracts/sbf-runtime/rpc-capture.json"
-            )),
-        );
-        let mut config = initial.config.as_ref().clone();
-        drop(initial);
-        snapshot.reference.block.hash = bank.data["blockhash"].as_str().unwrap().into();
-        snapshot.reference.block.parent_hash = bank.data["genesis"].as_str().unwrap().into();
-        let source =
-            json!({"version":1,"kind":"YELLOWSTONE_INDEPENDENT_VERSIONED_BANK","bank_id":51});
-        snapshot.source = source.to_string();
-        let reference = snapshot.reference.clone();
-        let accounts = bank.data["accounts"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(_, account)| account.is_object())
-            .map(|(key, account)| {
-                let digest = xone_domain::hash(&(
-                    &account["owner"],
-                    &account["lamports"],
-                    &account["executable"],
-                    &account["rentEpoch"],
-                    &account["data"][0],
-                ))
-                .unwrap();
-                (
-                    key.clone(),
-                    json!({"writeSlot":reference.block.number_or_slot,"writeBankId":51,
-                    "writeVersion":9,"accountSha256":digest}),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let owner_url = format!("http://{}", owner.local_addr().unwrap());
-        let app = axum::Router::new().route("/internal/chains/{chain}/execution-bank", axum::routing::get(
-            move |Query(query): Query<BTreeMap<String, String>>| {
-                let reference = reference.clone();
-                let source = source.clone();
-                let versions = query["keys"].split(',').filter_map(|key|
-                    accounts.get(key).map(|version| (key.to_owned(), version.clone())))
-                    .collect::<BTreeMap<_, _>>();
-                async move { axum::Json(json!({"version":1,"snapshotRef":reference,"source":source,"accounts":versions})) }
-            },
-        ));
-        let owner_task = tokio::spawn(async move { axum::serve(owner, app).await.unwrap() });
-        config.config.journal.source_urls = vec![owner_url];
-        config.config.simulation.solana_candidate_cost_max_plans = 4;
-        config.config.simulation.timeout_ms = 20_000;
-        let api = xone_quote_api::Api::new(config).unwrap();
-        api.replica.install_baseline(snapshot.clone()).unwrap();
+        let (api, snapshot, rpc_task, owner_task) = same_bank(&mut bank, None).await;
         let mut request = bank.request();
         if !exact {
             request["kind"] = "EXACT_IN".into();
@@ -159,7 +180,10 @@ async fn solana_quote_ranks_same_bank_network_fee_and_falls_back_on_an_ahead_fee
         let fallback = call(&api, path, request).await;
         assert_eq!(fallback.get(net), Some(&Value::Null));
         assert_eq!(fallback.get("feeAdjustedAmount"), Some(&Value::Null));
-        assert_eq!(fallback["unavailableReason"], "SOLANA_CANDIDATE_FEE_BANK_MOVED");
+        assert_eq!(
+            fallback["unavailableReason"],
+            "SOLANA_CANDIDATE_FEE_BANK_MOVED"
+        );
         assert_eq!(fallback["requiredSellAmount"], priced["requiredSellAmount"]);
         assert_eq!(fallback["grossBuyAmount"], priced["grossBuyAmount"]);
         assert_eq!(

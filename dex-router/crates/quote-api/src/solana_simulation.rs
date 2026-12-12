@@ -4,6 +4,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+mod route_binding;
+pub(super) use route_binding::verify_route_binding;
+
 const QUOTE_SIMULATOR: &str = "xone-solana-sbf-versioned-bank/1";
 
 pub(super) fn has_versioned_bank(view: &QuoteView) -> bool {
@@ -63,6 +66,7 @@ pub(super) fn verify_quote(
     }
     let input = quote["consumedIn"].as_str().ok_or_else(bad)?.parse()?;
     let output = quote["grossBuyAmount"].as_str().ok_or_else(bad)?.parse()?;
+    verify_route_binding(quote, evidence)?;
     candidate_costs::audited_solana_fee(
         evidence, context, plan_hash, &input, &output,
         quote["kind"] == "EXACT_OUT", &view.reference,
@@ -99,6 +103,9 @@ pub(super) fn bind_verified_preparation(
         || evidence["planHash"] != result["planHash"]
         || evidence["quoteViewId"] != result["quoteViewId"]
         || evidence["snapshotRef"] != result["snapshotRef"]
+        || evidence["routeLegs"] != result["routeLegs"]
+        || evidence["routePathEnds"] != result["routePathEnds"]
+        || evidence["routeAtaCreations"] != result["routeAtaCreations"]
         || evidence["feeBank"] != fee_bank(result, &cached.view().reference.block)?
         || evidence["unsignedTransactionSha256"] != unsigned_transaction_digest(result)?
     {
@@ -580,8 +587,13 @@ pub(super) async fn candidate_execution(
     {
         return Err(err("SBF_CAPTURE_BINDING_INVALID"));
     }
+    let target_output = match selection {
+        local_simulation::Selection::ExactOut(c) => Some(&c.plan.allocation.target_output),
+        local_simulation::Selection::ExactIn(_) => None,
+    };
     let mut evidence = json!({
         "planHash":p.result["planHash"],"quoteViewId":view.view_id,"snapshotRef":view.reference,"genesisHash":genesis_hash,
+        "targetOutput":target_output,
         "caller":context.caller,"recipient":context.recipient,"sellToken":context.sell_token,"buyToken":context.buy_token,
         "feeBank":fee_bank,"quoteBankCoverage":bank.coverage,
         "preparationHash":p.result["preparationHash"],"workerEvidenceHash":replay["evidenceHash"],

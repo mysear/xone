@@ -143,10 +143,15 @@ pub(crate) fn audit(
     token: &str,
     block: &BlockRef,
     genesis: &str,
+    deadline_ms: u64,
 ) -> Result<Amount> {
     let bad = || err("SOLANA_CANDIDATE_COST_VALUATION_BINDING");
     let ratios = &valuation["ratios"];
     let at = valuation["pricedAtMs"].as_u64().ok_or_else(bad)?;
+    let revision = match ratios.get("publicationRevision") {
+        None => 0, // Legacy signed observations omit revision zero.
+        Some(value) => value.as_u64().ok_or_else(bad)?,
+    };
     if ratios["token"] != token
         || ratios["anchor"] != json!(price_anchor(block, genesis))
         || ratios["authority"] != "CONFIGURED_ORACLE_SIGNER_QUORUM"
@@ -154,13 +159,12 @@ pub(crate) fn audit(
         || ratios["observedAtMs"]
             .as_u64()
             .is_none_or(|t| t > block.timestamp_ms)
-        || ratios["validUntilMs"].as_u64().is_none_or(|t| t <= at)
+        || ratios["validUntilMs"].as_u64().is_none_or(|t| t <= deadline_ms.max(at))
         || at < block.timestamp_ms
         || valuation["priceBookHash"]
             .as_str()
             .is_none_or(|id| !xone_domain::native_valuation::canonical_hex(id, 32))
-        || valuation["publicationRevision"].as_u64()
-            != Some(ratios["publicationRevision"].as_u64().unwrap_or(0))
+        || valuation["publicationRevision"].as_u64() != Some(revision)
     {
         return Err(bad());
     }
@@ -255,11 +259,18 @@ mod tests {
         );
         let mut valuation = price.fee_evidence(&fee).unwrap();
         assert_eq!(
-            audit(&valuation, &fee, &token, &block, &genesis).unwrap(),
+            audit(&valuation, &fee, &token, &block, &genesis, 10_200).unwrap(),
             Amount(11_667u64.into())
         );
+        assert!(audit(&valuation, &fee, &token, &block, &genesis, 10_950).is_err());
+        let mut legacy = valuation.clone();
+        legacy["publicationRevision"] = 0.into();
+        legacy["ratios"].as_object_mut().unwrap().remove("publicationRevision");
+        assert!(audit(&legacy, &fee, &token, &block, &genesis, 10_200).is_ok());
+        legacy["ratios"]["publicationRevision"] = Value::Null;
+        assert!(audit(&legacy, &fee, &token, &block, &genesis, 10_200).is_err());
         valuation["feeTokenAtoms"] = "11666".into();
-        assert!(audit(&valuation, &fee, &token, &block, &genesis).is_err());
+        assert!(audit(&valuation, &fee, &token, &block, &genesis, 10_200).is_err());
         let mut other = anchor.clone();
         other.parent_hash = key(5);
         assert!(QuotePrice::authorize(&book, &policies, other, &token, 10_100, 10_200).is_err());
