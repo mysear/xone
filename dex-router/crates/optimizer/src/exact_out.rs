@@ -175,9 +175,6 @@ fn evaluate_allocation_candidate(
     {
         return Err(err("EXACT_OUT_INVALID_ALLOCATION"));
     }
-    if unsupported_funded_split(proposals, funds) {
-        return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
-    }
     let mut state = pools
         .iter()
         .map(|p| (p.pool_id.clone(), p.clone()))
@@ -186,9 +183,22 @@ fn evaluate_allocation_candidate(
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
     xone_domain::validate_pool_dependencies(pools.iter())?;
-    let pancake_split = funds.is_some() && proposals.len() > 1
-        && split_family(&proposals[0].edges, true) == Some(SplitFamily::PancakeV2);
-    if pancake_split {
+    let family = if funds.is_some() && proposals.len() > 1 {
+        if proposals.iter().flat_map(|p| &p.edges).any(|edge| edge.protocol == xone_domain::trident::PROFILE) {
+            return Err(err("TRIDENT_EXECUTION_ALLOCATION"));
+        }
+        let family_of = |proposal: &ExactOutProposal| {
+            split_family(&proposal.edges, true, |id| state.get(id))
+        };
+        let first = family_of(&proposals[0]).ok_or_else(|| err("EXACT_OUT_INCOMPATIBLE_SPLIT"))?;
+        if proposals[1..].iter().any(|proposal| family_of(proposal) != Some(first)) {
+            return Err(err("EXACT_OUT_INCOMPATIBLE_SPLIT"));
+        }
+        first
+    } else {
+        SplitFamily::General
+    };
+    if family == SplitFamily::PancakeV2 {
         // Replay checks each path's block. Also bind disjoint paths to one bank.
         let mut bank = None;
         for edge in proposals.iter().flat_map(|proposal| &proposal.edges) {
@@ -202,6 +212,11 @@ fn evaluate_allocation_candidate(
             }
         }
     }
+    let pair_chain = match family {
+        SplitFamily::General => None,
+        SplitFamily::PancakeV2 => Some("evm:56".to_owned()),
+        SplitFamily::Volatile { chain, .. } => Some(chain.to_owned()),
+    };
     let (mut routes, mut input, mut delivered, mut targeted, mut tokens) = (
         Vec::new(),
         BigUint::zero(),
@@ -259,8 +274,8 @@ fn evaluate_allocation_candidate(
         }
         routes.push(quote);
     }
-    if pancake_split {
-        validate_pancake_split(&routes)?;
+    if let Some(chain) = pair_chain {
+        validate_pair_split(&chain, &routes)?;
     }
     if targeted != output.0 || delivered < targeted {
         return Err(err("EXACT_OUT_TARGET_NOT_CONSERVED"));
@@ -290,28 +305,27 @@ fn evaluate_allocation_candidate(
     })
 }
 
-fn unsupported_funded_split(proposals: &[ExactOutProposal], funds: Option<Funds<'_>>) -> bool {
-    if funds.is_none() || proposals.len() <= 1 {
-        return false;
-    }
-    let family = split_family(&proposals[0].edges, true);
-    family.is_none() || proposals[1..].iter().any(|proposal| split_family(&proposal.edges, true) != family)
-}
-
 /// Check cross-route identities both after ordered replay and when binding a plan.
 /// Reusing a pool in reverse is valid, but a factory has one pair per token set.
-pub fn validate_pancake_split(routes: &[ExactOutPathQuote]) -> Result<()> {
+pub fn validate_pair_split(chain: &str, routes: &[ExactOutPathQuote]) -> Result<()> {
+    use xone_routing::exact_out::{funded_pancake_path, funded_volatile_path, volatile_deployment};
+    let (factory, valid_path): (_, fn(&str, &[Edge]) -> bool) = if chain == "evm:56" {
+        (xone_domain::v2_swap::PANCAKE_FACTORY, funded_pancake_path)
+    } else {
+        let (factory, _) = volatile_deployment(chain).ok_or_else(|| err("EXACT_OUT_INVALID_PAIR_SPLIT"))?;
+        (factory, funded_volatile_path)
+    };
     let mut paths = BTreeSet::new();
     let mut pairs = BTreeMap::new();
     let mut ids = BTreeMap::new();
     let mut tokens = BTreeSet::<&String>::new();
     for route in routes {
-        if !xone_routing::exact_out::funded_pancake_path("evm:56", &route.edges)
-            || route.factory != xone_domain::v2_swap::PANCAKE_FACTORY
+        if !valid_path(chain, &route.edges)
+            || route.factory != factory
             || route.tokens.len() != route.edges.len() + 1
             || !paths.insert(&route.tokens)
         {
-            return Err(err("EXACT_OUT_INVALID_PANCAKE_SPLIT"));
+            return Err(err("EXACT_OUT_INVALID_PAIR_SPLIT"));
         }
         tokens.extend(route.tokens.iter());
         for (edge, hop) in route.edges.iter().zip(route.tokens.windows(2)) {
@@ -320,7 +334,7 @@ pub fn validate_pancake_split(routes: &[ExactOutPathQuote]) -> Result<()> {
                 || pairs.insert(pair, &edge.pool_id).is_some_and(|id| id != &edge.pool_id)
                 || ids.insert(&edge.pool_id, pair).is_some_and(|old| old != pair)
             {
-                return Err(err("EXACT_OUT_INVALID_PANCAKE_SPLIT"));
+                return Err(err("EXACT_OUT_INVALID_PAIR_SPLIT"));
             }
         }
     }
@@ -340,7 +354,7 @@ struct Solver<'a, 's, 'e> {
     paths: &'a [ExactOutPathQuote],
     requires_first_route: Vec<bool>,
     can_split: Vec<bool>,
-    family: Vec<Option<SplitFamily>>,
+    family: Vec<Option<SplitFamily<'a>>>,
     output: &'a Amount,
     boundaries: Vec<BigUint>,
     max_input: &'a Amount,
@@ -361,22 +375,29 @@ struct Solver<'a, 's, 'e> {
     scorer: Option<&'s mut Scorer<'e, ExactOutAllocation>>,
 }
 
-fn first_route_requirements<'a>(
-    pools: &[Pool],
+fn split_requirements<'a, 'p>(
+    pools: &'p [Pool],
     paths: impl IntoIterator<Item = &'a [Edge]>,
-) -> Vec<bool> {
+    funded: bool,
+) -> (Vec<bool>, Vec<Option<SplitFamily<'p>>>) {
     let external_state_pools = pools
         .iter()
         .filter(|pool| curve_ng_uses_external_state(pool))
         .map(|pool| pool.pool_id.as_str())
         .collect::<BTreeSet<_>>();
+    let mut by_id = None;
     paths
         .into_iter()
         .map(|path| {
-            path.iter()
-                .any(|edge| external_state_pools.contains(edge.pool_id.as_str()))
+            let first = path.iter().any(|edge| external_state_pools.contains(edge.pool_id.as_str()));
+            let family = split_family(path, funded, |id| {
+                by_id.get_or_insert_with(|| pools.iter()
+                    .map(|pool| (pool.pool_id.as_str(), pool))
+                    .collect::<BTreeMap<_, _>>()).get(id).copied()
+            });
+            (first, family)
         })
-        .collect()
+        .unzip()
 }
 
 /// Count grid plans that satisfy the ExactOut settlement ordering constraint.
@@ -407,22 +428,19 @@ pub fn ordered_grid_scope_with_funds<'a>(
     limits: OptimizationLimits,
     funded: bool,
 ) -> (usize, bool, usize) {
-    let mut families = Vec::new();
-    let requirements = first_route_requirements(pools, paths.into_iter().inspect(|edges| {
-        families.push(split_family(edges, funded));
-    }));
+    let (requirements, families) = split_requirements(pools, paths, funded);
     grid_scope(&families, &requirements, amount, limits)
 }
 
 fn grid_scope(
-    families: &[Option<SplitFamily>],
+    families: &[Option<SplitFamily<'_>>],
     requirements: &[bool],
     amount: &Amount,
     limits: OptimizationLimits,
 ) -> (usize, bool, usize) {
-    let mut count = families.iter().filter(|family| family.is_none()).count();
+    let mut count = families.len();
     let mut splits = usize::from(count > 0);
-    for family in [SplitFamily::General, SplitFamily::PancakeV2] {
+    for family in split_families(families) {
         let candidates = families.iter().zip(requirements).filter(|(f, _)| **f == Some(family));
         let paths = candidates.clone().count();
         let first_only = candidates.filter(|(_, required)| **required).count();
@@ -430,14 +448,15 @@ fn grid_scope(
         splits = splits.max(limit);
         count = count.saturating_add(proposal_count(
             paths, first_only, limits.distinct_parts(amount), limit, limits.max_evaluations,
-        )).min(limits.max_evaluations.saturating_add(1));
+        ).saturating_sub(paths));
     }
+    count = count.min(limits.max_evaluations.saturating_add(1));
     (count, count <= limits.max_evaluations, splits)
 }
 
 /// Preserve candidate ranking across settlement families and discard families
 /// with no possible split before bounded seed or integer enumeration.
-fn split_families(families: &[Option<SplitFamily>]) -> Vec<SplitFamily> {
+fn split_families<'a>(families: &[Option<SplitFamily<'a>>]) -> Vec<SplitFamily<'a>> {
     let mut result = Vec::new();
     for &family in families.iter().flatten() {
         if !result.contains(&family) && families.iter().filter(|&&f| f == Some(family)).count() > 1 {
@@ -532,9 +551,6 @@ impl Solver<'_, '_, '_> {
         target: &Amount,
     ) -> Result<Option<AllocationEvaluation>> {
         self.check()?;
-        if unsupported_funded_split(proposals, self.funds) {
-            return Ok(None);
-        }
         if self.evaluations >= self.limits.max_evaluations {
             self.exhausted = true;
             return Ok(None);
@@ -1582,9 +1598,8 @@ fn optimize_inner<'a>(
         pools,
         paths.iter().map(|path| (path.edges.as_slice(), path.tokens.as_slice())),
     )?;
-    let requires_first_route =
-        first_route_requirements(pools, paths.iter().map(|path| path.edges.as_slice()));
-    let family: Vec<_> = paths.iter().map(|path| split_family(&path.edges, funds.is_some())).collect();
+    let (requires_first_route, family) =
+        split_requirements(pools, paths.iter().map(|path| path.edges.as_slice()), funds.is_some());
     let can_split = family.iter().map(Option::is_some).collect();
     let (count, _, splits) = grid_scope(&family, &requires_first_route, output, limits);
     let limits = OptimizationLimits {
@@ -1837,10 +1852,9 @@ fn optimize_inner<'a>(
         } else {
             MIN_INDEPENDENT_GRID_EVALUATIONS
         };
-        // The independent DP does not track Pancake's cross-route factory
-        // mapping or bank identity. Validate those on ordered grid replay.
+        // Pair deployments require cross-route identity checks on ordered replay.
         if grid_splits >= 2 && remaining >= minimum_grid_work
-            && !solver.family.contains(&Some(SplitFamily::PancakeV2))
+            && solver.family.iter().flatten().all(|family| *family == SplitFamily::General)
             && solver.scorer.as_ref().is_none_or(|scorer| !scorer.ranks_costs())
             && limits.parts <= MAX_INDEPENDENT_GRID_PARTS
         {

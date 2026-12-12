@@ -22,9 +22,9 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 `POST /v1/quote` 和 `POST /v1/quote-exact-out` 的 `FAST` 请求可同时省略 `caller` 和 `recipient`。此时返回 `estimateOnly: true`、`verification.level: INDICATIVE`、整数兑换量和快照路线，交易准备和构建使用带双地址报价返回的 `quoteId`。估算的 `quality` 包含候选池、排除池及原因。`historyIndependent` 标明当前快照可独立报价，`historyGaps` 列出该快照记录的历史缺口。
 
-在 Base 的 Aerodrome V2 和 OP 的 Velodrome V2，带 `caller` 和 `recipient` 的 ExactOut 报价可比较直连波动池与同一工厂的多跳波动池路线。每个池都需要同一快照下两侧代币的实测余额。路由从目标买入量逐跳倒推所需输入，再按成交顺序复算。路径受配置跳数和 8 跳上限约束，代币和池均不可重复，整单只选一条此类路线。
+在 Base 的 Aerodrome V2 和 OP 的 Velodrome V2，带 `caller` 和 `recipient` 的 ExactOut 报价可比较波动池的直连、多跳和有序拆单。每个池都需要同一快照下两侧代币的实测余额。每条路线最多 8 跳，受配置进一步限制，路线内代币和池均不可重复。拆单只组合部署信息一致的同工厂波动池，直连分支也要提供工厂和实现合约的身份信息。
 
-选中多跳时，`quality.pathPolicy` 中对应协议的值为 `SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES`，直连仍为 `SINGLE_POOL_OBSERVED_BALANCES`。该范围仅覆盖报价和计划校验，不代表已支持签名或广播。
+路由按 `routes` 顺序处理每条路线，先从该路线的目标买入量逐跳倒推输入，再正向更新扣费后的余额和储备量。多条路线经过同一池时，后续路线从更新后的状态计算，避免重复计入初始余额与储备量的差额。`quality.pathPolicy` 中对应协议的值在拆单时为 `ORDERED_SINGLE_FACTORY_OBSERVED_BALANCES`，单路多跳为 `SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES`，直连为 `SINGLE_POOL_OBSERVED_BALANCES`。该范围仅覆盖报价和计划校验，不包含签名和广播。
 
 在 BSC，Pancake V2 的双地址 ExactOut 报价可比较同一工厂的直连、多跳和有序拆单。每一跳都要有完整的交换状态，且区块高度、区块哈希和时间戳必须一致。按 Pancake Router 的整数规则从目标输出逐跳反推输入，再用池的实测余额检查每次交换。每条路径最多 8 跳，受路由配置进一步限制，路径内禁止重复代币和重复池。
 

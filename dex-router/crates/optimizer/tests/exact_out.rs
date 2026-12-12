@@ -57,6 +57,67 @@ fn with_reserves(pool: &Pool, left: u64, right: u64) -> Pool {
 }
 
 #[test]
+fn funded_volatile_split_groups_only_complete_matching_deployments() {
+    use xone_optimizer::exact_out::ordered_grid_scope_with_funds;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/contracts/stable-quotes.json")).unwrap();
+    let mut raw = fixture["cases"]
+        .as_array().unwrap().iter()
+        .find(|case| case["pool"]["protocol"] == "aerodrome-v2-volatile").unwrap()["pool"].clone();
+    raw["chain_key"] = "evm:8453".into();
+    raw["stable"]["factory"] = "0x420dd381b31aef6683db6b902084cb0ffece40da".into();
+    raw["stable"]["implementation"] = "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7".into();
+    raw["stable"]["implementation_code_sha256"] = "c".repeat(64).into();
+    raw["stable"]["raw_balance0"] = raw["reserve0"].clone();
+    raw["stable"]["raw_balance1"] = raw["reserve1"].clone();
+    let template: Pool = serde_json::from_value(raw).unwrap();
+    let address = |id: u32| format!("0x{id:040x}");
+    let pools = [(1, 3), (1, 2), (2, 3)].into_iter().enumerate().map(|(i, (a, b))| {
+        let mut pool = template.clone();
+        pool.pool_id = address(100 + i as u32);
+        pool.token0 = address(a);
+        pool.token1 = address(b);
+        pool
+    }).collect::<Vec<_>>();
+    let proposals = [vec![1, 3], vec![1, 2, 3]].map(|ids| {
+        let tokens = serde_json::json!(ids.into_iter().map(address).collect::<Vec<_>>());
+        ExactOutProposal { edges: path_edges(&pools, &tokens), amount_out: Amount(10u64.into()) }
+    });
+    let sender = address(51);
+    let recipient = address(52);
+    let output = Amount(20u64.into());
+    let run = |state: &[Pool]| evaluate_allocation(
+        state, &proposals, &output, &Amount(100u64.into()), Funds { sender: &sender, recipient: &recipient },
+    );
+    let scope = |state: &[Pool], funded| ordered_grid_scope_with_funds(
+        state, proposals.iter().map(|p| p.edges.as_slice()), &output,
+        OptimizationLimits { parts: 4, max_splits: 2, max_evaluations: 100 }, funded,
+    );
+    assert_eq!(run(&pools).unwrap().routes.len(), 2);
+    assert_eq!(scope(&pools, true), (8, true, 2));
+    for change in 0..5 {
+        let mut altered = pools.clone();
+        let state = altered[0].stable.as_mut().unwrap();
+        match change {
+            0 => state.implementation_code_sha256 = "d".repeat(64),
+            1 => state.factory_code_sha256 = "e".repeat(64),
+            2 => {
+                state.implementation.clear();
+                state.implementation_code_sha256.clear();
+            }
+            3 => state.factory = address(99),
+            _ => {
+                state.raw_balance0 = None;
+                state.raw_balance1 = None;
+            }
+        }
+        assert_eq!(run(&altered).unwrap_err().0, "EXACT_OUT_INCOMPATIBLE_SPLIT");
+        assert_eq!(scope(&altered, true), (2, true, 1));
+        assert_eq!(scope(&altered, false), (8, true, 2));
+    }
+}
+
+#[test]
 fn funded_pancake_split_binds_disjoint_paths_to_one_bank_and_factory() {
     use xone_domain::v2_swap::{PANCAKE_FACTORY, PANCAKE_FACTORY_CODE_SHA256, PANCAKE_PAIR_CODE_SHA256};
     use xone_optimizer::exact_out::ordered_grid_scope_with_funds;

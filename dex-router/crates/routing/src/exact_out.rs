@@ -199,21 +199,63 @@ pub fn volatile_deployment(chain: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-pub fn funded_single_route_only(edges: &[Edge]) -> bool {
-    edges.iter().any(|edge| {
-        edge.protocol == xone_domain::trident::PROFILE
-            || xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol)
+fn volatile_family(pool: &Pool) -> Result<crate::SplitFamily<'_>> {
+    let state = pool.stable.as_ref().ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
+    let (factory, implementation) = volatile_deployment(&pool.chain_key)
+        .ok_or_else(|| err("EXACT_OUT_PROTOCOL_UNSUPPORTED"))?;
+    if state.factory != factory
+        || state.implementation != implementation
+        || estimate_only_pool(pool)
+        || pool.token0 >= pool.token1
+    {
+        return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+    }
+    for address in [&pool.pool_id, &pool.token0, &pool.token1] {
+        xone_domain::protocols::validate_address(address)?;
+        if address == xone_domain::singleton::ZERO_ADDRESS
+            || address == factory
+            || address == implementation
+        {
+            return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+        }
+    }
+    Ok(crate::SplitFamily::Volatile {
+        chain: &pool.chain_key,
+        factory_code: &state.factory_code_sha256,
+        implementation_code: &state.implementation_code_sha256,
     })
 }
 
-/// Funded Pancake paths settle only with other full-state Pancake paths.
-pub fn split_family(edges: &[Edge], funded: bool) -> Option<crate::SplitFamily> {
-    if funded && funded_single_route_only(edges) {
+/// A direct legacy quote can remain available without reserving split capacity.
+/// Bind even one-hop branches to their exact deployment before grouping them.
+pub fn split_family<'a>(
+    edges: &[Edge],
+    funded: bool,
+    mut lookup: impl FnMut(&str) -> Option<&'a Pool>,
+) -> Option<crate::SplitFamily<'a>> {
+    use crate::SplitFamily;
+    if !funded {
+        return Some(SplitFamily::General);
+    }
+    if edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE) {
         None
-    } else if funded && edges.iter().any(|edge| edge.protocol == "pancake-v2") {
-        funded_pancake_path("evm:56", edges).then_some(crate::SplitFamily::PancakeV2)
+    } else if edges.iter().any(|edge| edge.protocol == "pancake-v2") {
+        funded_pancake_path("evm:56", edges).then_some(SplitFamily::PancakeV2)
+    } else if edges.iter().any(|edge| xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol)) {
+        let mut family = None;
+        for edge in edges {
+            let pool = lookup(&edge.pool_id)?;
+            if edge.protocol != pool.protocol || !single_pair_profile(&pool.chain_key, &edge.protocol) {
+                return None;
+            }
+            let deployment = volatile_family(pool).ok()?;
+            if *family.get_or_insert(deployment) != deployment {
+                return None;
+            }
+        }
+        family.filter(|_| edges.len() <= 8)
     } else {
-        Some(crate::SplitFamily::General)
+        Some(SplitFamily::General)
     }
 }
 
@@ -850,7 +892,7 @@ fn replay_exact_out_attempt(
         && chain.is_some_and(|key| funded_pancake_path(key, edges));
     let funded_pair_hops = volatile_hops || pancake_hops;
     let mut pancake_bank = None;
-    let mut volatile_hashes = None;
+    let mut volatile_identity = None;
     for edge in edges {
         if !seen.insert(&edge.pool_id) {
             return Err(err("EXACT_OUT_REPEATED_PHYSICAL_POOL"));
@@ -884,25 +926,9 @@ fn replay_exact_out_attempt(
             }
         }
         if volatile_hops {
-            let state = pool.stable.as_ref().ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
-            let (factory, implementation) = volatile_deployment(&pool.chain_key)
-                .ok_or_else(|| err("EXACT_OUT_PROTOCOL_UNSUPPORTED"))?;
-            let hashes = (&state.factory_code_sha256, &state.implementation_code_sha256);
-            if state.factory != factory
-                || state.implementation != implementation
-                || *volatile_hashes.get_or_insert(hashes) != hashes
-                || pool.token0 >= pool.token1
-            {
+            let identity = volatile_family(pool)?;
+            if *volatile_identity.get_or_insert(identity) != identity {
                 return Err(err("EXACT_OUT_PATH_PROTOCOL"));
-            }
-            for address in [&pool.pool_id, &pool.token0, &pool.token1] {
-                xone_domain::protocols::validate_address(address)?;
-                if address == xone_domain::singleton::ZERO_ADDRESS
-                    || address == factory
-                    || address == implementation
-                {
-                    return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
-                }
             }
         }
         if single_pair_profile(&pool.chain_key, &pool.protocol)
@@ -2155,17 +2181,18 @@ fn search_candidates_inner(
             refinement_deadline_hit = true;
         } else if truncated || fallback.is_none() {
             let mut partial_inputs = BTreeMap::new();
-            // A funded Pancake cover cannot use another protocol to fill a gap.
-            let family_of = |path: &ExactOutPathQuote| split_family(&path.edges, funds.is_some());
-            let mut families = [crate::SplitFamily::General, crate::SplitFamily::PancakeV2];
-            if candidates.iter().find_map(family_of) == Some(families[1]) {
-                families.swap(0, 1);
+            // Try compatible deployments in candidate order.
+            let family_of = |path: &ExactOutPathQuote| {
+                split_family(&path.edges, funds.is_some(), |id| state.get(id))
+            };
+            let mut families = Vec::new();
+            for family in candidates.iter().filter_map(family_of) {
+                if !families.contains(&family) {
+                    families.push(family);
+                }
             }
             let mut capacity = Ok(None);
             for family in families {
-                if !candidates.iter().any(|path| family_of(path) == Some(family)) {
-                    continue;
-                }
                 capacity = crate::prioritize_split_capacity(
                     &mut candidates,
                     &state,
@@ -2279,7 +2306,7 @@ fn search_candidates_inner(
                 candidates.iter().map(|candidate| (candidate.edges.as_slice(), candidate.output_target())),
                 &state,
                 (output, refinement.map(|(_, limit)| limit)),
-                |edges| split_family(edges, funds.is_some()),
+                |edges| split_family(edges, funds.is_some(), |id| state.get(id)),
                 remaining,
                 requires_first,
                 |total, best| total < best,

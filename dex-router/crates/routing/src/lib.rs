@@ -621,19 +621,24 @@ pub fn route_state_conflicts(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SplitFamily {
+pub enum SplitFamily<'a> {
     General,
     PancakeV2,
+    Volatile {
+        chain: &'a str,
+        factory_code: &'a str,
+        implementation_code: &'a str,
+    },
 }
 
 /// Compare verified two-route splits with the full order and any retained cover.
-fn best_disjoint_pair<'a>(
+fn best_disjoint_pair<'a, 'p>(
     fallback: Option<(&'a [Edge], &Amount)>,
     retained: &'a BTreeMap<Vec<Edge>, Amount>,
     candidates: impl Iterator<Item = (&'a [Edge], &'a Amount)>,
     pools: &BTreeMap<String, Pool>,
     (target, max_total): (&'a Amount, Option<&Amount>),
-    split_family: impl Fn(&[Edge]) -> Option<SplitFamily>,
+    split_family: impl Fn(&[Edge]) -> Option<SplitFamily<'p>>,
     other_slots: usize,
     requires_first: impl Fn(&[Edge]) -> bool,
     improves: impl Fn(&Amount, &Amount) -> bool,

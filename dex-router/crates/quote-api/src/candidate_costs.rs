@@ -969,9 +969,8 @@ impl PreferredOrdered {
                 quote["outputSurplus"] = json!(Amount(&allocation.gross_output().0 - &allocation.target_output.0));
                 quote["intermediateSurplus"] = json!(allocation.intermediate_surplus()?);
                 quote["routes"] = json!(allocation.routes);
-                if plan.context.chain_key == "evm:56" {
-                    quote["quality"]["pathPolicy"]["pancake-v2"] =
-                        super::exact_out::pancake_path_policy(plan).into();
+                for (protocol, scope) in super::exact_out::pair_path_policies(plan) {
+                    quote["quality"]["pathPolicy"][protocol] = scope.into();
                 }
                 quote["protocolViewIds"] = json!(c.view.protocol_bindings(allocation.routes.iter().flat_map(
                     |route| route.edges.iter().map(|edge| edge.pool_id.as_str()),

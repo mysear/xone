@@ -3,16 +3,36 @@ use super::*;
 use xone_execution_plan::exact_out::{self as plan, ExactOutPlan, ENGINE};
 use xone_optimizer::exact_out::ExactOutAllocation;
 
-pub(super) fn pancake_path_policy(plan: &ExactOutPlan) -> &'static str {
-    if plan.allocation.routes.len() > 1
-        && plan.allocation.routes.iter().all(|route| {
-            xone_routing::exact_out::funded_pancake_path(&plan.context.chain_key, &route.edges)
-        })
-    {
+/// Recompute all pair labels when fee ranking replaces the original route set.
+pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 3] {
+    use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
+    use xone_routing::exact_out::{funded_pancake_path, funded_volatile_path};
+
+    let routes = &plan.allocation.routes;
+    let chain = &plan.context.chain_key;
+    let pancake = if routes.len() > 1 && routes.iter().all(|r| funded_pancake_path(chain, &r.edges)) {
         "BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS"
     } else {
         xone_protocol_math::capabilities::PANCAKE_V2_SCOPE
-    }
+    };
+    let volatile = |protocol: &str| {
+        let selected = routes.first().and_then(|route| route.edges.first());
+        if selected.is_none_or(|edge| edge.protocol != protocol)
+            || !routes.iter().all(|r| funded_volatile_path(chain, &r.edges))
+        {
+            return "SINGLE_POOL_OBSERVED_BALANCES";
+        }
+        match routes.as_slice() {
+            [route] if route.edges.len() == 1 => "SINGLE_POOL_OBSERVED_BALANCES",
+            [_] => "SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES",
+            _ => "ORDERED_SINGLE_FACTORY_OBSERVED_BALANCES",
+        }
+    };
+    [
+        ("pancake-v2", pancake),
+        (VOLATILE_PROFILE, volatile(VOLATILE_PROFILE)),
+        (VELODROME_VOLATILE_PROFILE, volatile(VELODROME_VOLATILE_PROFILE)),
+    ]
 }
 
 pub(super) fn route_settlements(allocation: &ExactOutAllocation) -> Result<Value> {
@@ -619,10 +639,7 @@ impl Api {
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
         let mut path_policy = BTreeMap::from([
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
-            ("aerodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
-            ("velodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
             ("pancake-v1", "WALLET_FREE_SIMPLE_PATH"),
-            ("pancake-v2", pancake_path_policy(&plan)),
             ("pancake-v3-bsc-lm-v4", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("pancake-v3-lm-context", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("aerodrome-slipstream", "WALLET_FREE_SINGLE_POOL_OR_BASE_MIXED_SIMPLE_PATH"),
@@ -666,16 +683,7 @@ impl Api {
             ("curve-metausd-direct", "DIRECT_EXACT_OUTPUT_OR_UNDERLYING_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
             (xone_domain::trident::PROFILE, "BENTO_SHARE_PATH_MINIMUM_TARGET"),
         ]);
-        if let [route] = plan.allocation.routes.as_slice() {
-            if route.edges.len() > 1
-                && xone_routing::exact_out::funded_volatile_path(&plan.context.chain_key, &route.edges)
-            {
-                path_policy.insert(
-                    route.edges[0].protocol.as_str(),
-                    "SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES",
-                );
-            }
-        }
+        path_policy.extend(pair_path_policies(&plan));
         let mut quality = json!({"costRanking":cost_fallback::ranking(true),"budgetExhausted": candidates.budget_exhausted || optimized.budget_exhausted,
                 "candidateScope": view.pools.iter().filter(|p| !candidates.excluded_pools.contains_key(&p.pool_id))
                     .map(|p| p.pool_id.clone()).collect::<Vec<_>>(),

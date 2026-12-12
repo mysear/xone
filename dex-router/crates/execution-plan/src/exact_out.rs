@@ -383,7 +383,9 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         {
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
-        let volatile_path = route.edges.len() > 1
+        // A direct leg of a split needs the same deployment binding as a multi-hop path.
+        let strict_pair = route.edges.len() > 1 || allocation.routes.len() > 1;
+        let volatile_path = strict_pair
             && xone_routing::exact_out::funded_volatile_path(&context.chain_key, &route.edges);
         let pancake_path =
             xone_routing::exact_out::funded_pancake_path(&context.chain_key, &route.edges);
@@ -406,12 +408,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             }
             if xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol) {
                 validate_chain_address(&context.chain_key, &edge.pool_id)?;
-                if (route.edges.len() > 1 && !volatile_path && !pancake_path)
+                if (strict_pair && !volatile_path && !pancake_path)
                     || ((volatile_path || pancake_path)
                         && (route.tokens[index] == xone_domain::singleton::ZERO_ADDRESS
                             || edge.zero_for_one != (route.tokens[index] < edge.to)))
                     || (pancake_path && route.factory != v2_swap::PANCAKE_FACTORY)
-                    || (allocation.routes.len() != 1 && !pancake_path)
                     || edge.pool_id == route.factory
                     || [&edge.pool_id, &route.factory].into_iter().any(|address| {
                         address == xone_domain::singleton::ZERO_ADDRESS || route.tokens.contains(address)
@@ -619,9 +620,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     // Per-route validation above binds the chain, token sequence and accounts.
     // Reuse the optimizer's cross-route identities for independently built plans.
     if allocation.routes.len() > 1
-        && allocation.routes.iter().flat_map(|r| &r.edges).any(|e| e.protocol == "pancake-v2")
+        && allocation.routes.iter().flat_map(|r| &r.edges).any(|edge| {
+            xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol)
+        })
     {
-        xone_optimizer::exact_out::validate_pancake_split(&allocation.routes)
+        xone_optimizer::exact_out::validate_pair_split(&context.chain_key, &allocation.routes)
             .map_err(|_| err("EXACT_OUT_INVALID_PLAN"))?;
     }
     let actual = allocation.gross_output();
