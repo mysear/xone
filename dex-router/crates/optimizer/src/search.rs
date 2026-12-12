@@ -1606,6 +1606,102 @@ fn select_reserve_split_routes<'a, 'b>(
     (selected, conflicts.into_iter().collect())
 }
 
+#[cfg(test)]
+mod dense_tests;
+
+// Index chunks of prior routes in encounter order. Each bit describes one
+// route, regardless of its (possibly sparse) index in the request.
+#[derive(Default)]
+struct SharedCurveMask<'a> {
+    owners: BTreeMap<&'a str, u64>,
+    aligned: BTreeMap<(usize, &'a Edge), u64>,
+}
+
+impl<'a> SharedCurveMask<'a> {
+    fn insert(&mut self, edges: &'a [Edge], quantity: Quantity, bit: u64) {
+        for (i, edge) in edges.iter().enumerate() {
+            let depth = match quantity {
+                Quantity::Input => edges.len() - 1 - i,
+                Quantity::Output => i,
+            };
+            *self.owners.entry(&edge.pool_id).or_default() |= bit;
+            *self.aligned.entry((depth, edge)).or_default() |= bit;
+        }
+    }
+
+    fn compatible(&self, edges: &[Edge], quantity: Quantity) -> u64 {
+        let mut common = u64::MAX;
+        let mut possible = u64::MAX;
+        for depth in 0..edges.len() {
+            let edge = match quantity {
+                Quantity::Input => &edges[edges.len() - 1 - depth],
+                Quantity::Output => &edges[depth],
+            };
+            common &= self.aligned.get(&(depth, edge)).copied().unwrap_or(0);
+            // Each route uses a pool at most once. After divergence any
+            // shared physical pool lies in both branches, even at a
+            // different depth or with the opposite direction.
+            let owners = self.owners.get(edge.pool_id.as_str()).copied().unwrap_or(0);
+            possible &= !owners | common;
+            if possible == 0 {
+                break;
+            }
+        }
+        possible & !common
+    }
+}
+
+#[derive(Default)]
+struct SharedCurveGroup<'a> {
+    routes: Vec<&'a ReserveSplitRoute<'a>>,
+    masks: Vec<SharedCurveMask<'a>>,
+}
+
+impl<'a> SharedCurveGroup<'a> {
+    const WORD: usize = u64::BITS as usize;
+
+    fn push(&mut self, route: &'a ReserveSplitRoute<'a>, quantity: Quantity) {
+        // Small groups typically fill the pair budget before an index
+        // would pay for itself. Build it only if the scan continues.
+        const INDEX_AT: usize = 8;
+        self.routes.push(route);
+        if self.routes.len() == INDEX_AT {
+            let mut mask = SharedCurveMask::default();
+            for (i, prior) in self.routes.iter().enumerate() {
+                mask.insert(prior.edges, quantity, 1 << i);
+            }
+            self.masks.push(mask);
+        } else if self.routes.len() > INDEX_AT {
+            let i = self.routes.len() - 1;
+            if i % Self::WORD == 0 {
+                self.masks.push(SharedCurveMask::default());
+            }
+            self.masks[i / Self::WORD].insert(route.edges, quantity, 1 << (i % Self::WORD));
+        }
+    }
+
+    fn candidates<'b>(
+        &'b self,
+        edges: &'b [Edge],
+        quantity: Quantity,
+    ) -> impl Iterator<Item = &'a ReserveSplitRoute<'a>> + 'b {
+        self.routes.chunks(Self::WORD).enumerate().flat_map(move |(i, chunk)| {
+            let occupied = u64::MAX >> (Self::WORD - chunk.len());
+            let mut bits = self.masks.get(i).map_or(occupied, |mask| {
+                occupied & mask.compatible(edges, quantity)
+            });
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let pos = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(chunk[pos])
+            })
+        })
+    }
+}
+
 /// Strip the common output leg for ExactIn or input leg for ExactOut.
 /// Under a single monotone fill, optimizing the independent branches would
 /// optimize the whole route. For ordered fills these are only search seeds.
@@ -1618,7 +1714,7 @@ fn shared_curve_batches(
     can_continue: impl Fn() -> bool,
 ) -> Vec<std::vec::IntoIter<Vec<(usize, BigUint)>>> {
     let mut batches = Vec::new();
-    let mut groups = BTreeMap::<_, Vec<&ReserveSplitRoute<'_>>>::new();
+    let mut groups = BTreeMap::<_, SharedCurveGroup<'_>>::new();
     let mut remaining = MAX_SHARED_CURVE_PAIRS;
     for right in routes {
         if !can_continue() {
@@ -1632,7 +1728,7 @@ fn shared_curve_batches(
             Quantity::Output => &right.edges[0],
         };
         let group = groups.entry(key.pool_id.as_str()).or_default();
-        for &left in group.iter() {
+        for left in group.candidates(right.edges, quantity) {
             if !can_continue() {
                 return batches;
             }
@@ -1675,7 +1771,7 @@ fn shared_curve_batches(
                 return batches;
             }
         }
-        group.push(right);
+        group.push(right, quantity);
     }
     batches
 }

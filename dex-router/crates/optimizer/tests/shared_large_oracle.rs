@@ -48,7 +48,30 @@ fn pools(out: bool, scale: u128) -> Vec<Pool> {
         .collect()
 }
 
-fn replay(out: bool, scale: u128, plan: &[(usize, u128)]) -> u128 {
+// The first 32 paths share both end pools. Only the last path can be
+// paired with them after stripping the common suffix or prefix.
+const OVERLAPPING: usize = 32;
+
+fn add_middle_pairs(pools: &mut Vec<Pool>, out: bool) {
+    for branch in 0..2 {
+        let mut middle = pools[branch].clone();
+        let token = format!("0x{:040x}", 4 + branch);
+        if out {
+            pools[branch].token0 = token.clone();
+            middle.token1 = token;
+        } else {
+            pools[branch].token1 = token.clone();
+            middle.token0 = token;
+        }
+        let count = if branch == 0 { OVERLAPPING } else { 1 };
+        for _ in 0..count {
+            middle.pool_id = format!("0x{:040x}", pools.len() + 10);
+            pools.push(middle.clone());
+        }
+    }
+}
+
+fn replay(out: bool, scale: u128, plan: &[(usize, u128)], dense: bool) -> u128 {
     // Keep the specified side first, reversing the ledger for ExactOut.
     let mut common = (1000 * UNIT, 1000 * scale);
     let mut gross = 0;
@@ -64,7 +87,9 @@ fn replay(out: bool, scale: u128, plan: &[(usize, u128)]) -> u128 {
         }
     };
     for &(branch, specified) in plan {
-        let middle = swap((BRANCH[branch], BRANCH[branch]), specified);
+        let pair = (BRANCH[branch], BRANCH[branch]);
+        let middle = swap(pair, specified);
+        let middle = if dense { swap(pair, middle) } else { middle };
         let q = swap(common, middle);
         gross += q;
         // The next fill sees the full payment including the retained fee.
@@ -77,21 +102,24 @@ fn replay(out: bool, scale: u128, plan: &[(usize, u128)]) -> u128 {
     gross
 }
 
-fn check(out: bool, scale: u128, first: usize) {
-    let pools = pools(out, scale);
+fn check(out: bool, scale: u128, first: usize, dense: bool) {
+    let mut pools = pools(out, scale);
+    if dense {
+        add_middle_pairs(&mut pools, out);
+    }
     let graph = Graph::build(&pools).unwrap();
     let (sell, buy) = (format!("0x{:040x}", 1), format!("0x{:040x}", 3));
     let total = amount(TOTAL);
     let budget = Budget {
         split_parts: 4,
-        max_hops: 2,
-        max_candidates: 8,
-        max_expansions: 256,
+        max_hops: if dense { 3 } else { 2 },
+        max_candidates: if dense { 64 } else { 8 },
+        max_expansions: if dense { 4096 } else { 256 },
     };
     let limits = OptimizationLimits {
         parts: 4,
         max_splits: 2,
-        max_evaluations: 16,
+        max_evaluations: if dense { 64 } else { 16 },
     };
     let refinement = RefinementExecution {
         execution: OptimizationExecution {
@@ -100,17 +128,24 @@ fn check(out: bool, scale: u128, first: usize) {
         },
         refine_until: Instant::now() + Duration::from_secs(30),
     };
-    let key = |edges: &[Edge], q: &Amount| {
-        assert_eq!(edges[usize::from(!out)].pool_id, pools[2].pool_id);
-        let id = &edges[usize::from(out)].pool_id;
-        let branch = pools[..2].iter().position(|p| &p.pool_id == id).unwrap();
-        (branch, u128::try_from(&q.0).unwrap())
+    let branch = |edges: &[Edge]| {
+        assert_eq!(edges.len(), budget.max_hops);
+        let last = edges.len() - 1;
+        assert_eq!(edges[if out { 0 } else { last }].pool_id, pools[2].pool_id);
+        let id = &edges[if out { last } else { 0 }].pool_id;
+        pools[..2].iter().position(|p| &p.pool_id == id).unwrap()
+    };
+    let key = |edges: &[Edge], q: &Amount| (branch(edges), u128::try_from(&q.0).unwrap());
+    let verify_order = |ids: Vec<usize>| {
+        assert_eq!(ids.len(), OVERLAPPING + 1);
+        assert!(ids[..OVERLAPPING].iter().all(|&id| id == 0));
+        assert_eq!(ids[OVERLAPPING], 1);
     };
     // Charge an extra token for one execution order. Flip it between cases
     // so that keeping only the best gross order cannot pass both checks.
     let cost = |branch: usize| amount(scale / 100 + if branch == first { 0 } else { scale });
     let (plan, gross, rank, evaluations, exhausted) = if out {
-        let paths = xone_routing::exact_out::search(
+        let mut paths = xone_routing::exact_out::search(
             &graph,
             &pools,
             &sell,
@@ -124,6 +159,10 @@ fn check(out: bool, scale: u128, first: usize) {
             },
         )
         .unwrap();
+        if dense {
+            paths.candidates.sort_by_key(|p| branch(&p.edges));
+            verify_order(paths.candidates.iter().map(|p| branch(&p.edges)).collect());
+        }
         let extract = |a: &exact_out::ExactOutAllocation| {
             a.routes
                 .iter()
@@ -149,7 +188,11 @@ fn check(out: bool, scale: u128, first: usize) {
             o.budget_exhausted,
         )
     } else {
-        let paths = xone_routing::search(&graph, &pools, &sell, &buy, &total, budget).unwrap();
+        let mut paths = xone_routing::search(&graph, &pools, &sell, &buy, &total, budget).unwrap();
+        if dense {
+            paths.candidates.sort_by_key(|p| branch(&p.edges));
+            verify_order(paths.candidates.iter().map(|p| branch(&p.edges)).collect());
+        }
         let extract = |a: &xone_optimizer::Allocation| {
             a.routes
                 .iter()
@@ -179,7 +222,7 @@ fn check(out: bool, scale: u128, first: usize) {
     assert_eq!((plan[0].0, plan[1].0), (first, 1 - first));
     assert_eq!(plan[0].1 + plan[1].1, TOTAL);
     assert!(plan.iter().all(|&(_, n)| n > u128::from(u64::MAX)));
-    let actual = replay(out, scale, &plan);
+    let actual = replay(out, scale, &plan, dense);
     assert_eq!(gross, amount(actual));
     assert_eq!(rank.selected_cost_token_units, Some(cost(first)));
     let net = if out {
@@ -190,7 +233,7 @@ fn check(out: bool, scale: u128, first: usize) {
     assert_eq!(rank.signed_objective_token_units, Some(net.to_string()));
     let mut witness = [(0, TOTAL * 3 / 7), (1, TOTAL - TOTAL * 3 / 7)];
     witness.swap(0, first);
-    let target = replay(out, scale, &witness);
+    let target = replay(out, scale, &witness, dense);
     assert!(
         if out {
             actual <= target + 3
@@ -203,12 +246,18 @@ fn check(out: bool, scale: u128, first: usize) {
 
 #[test]
 fn shared_suffix_exact_in_prices_both_orders_above_u64() {
-    check(false, UNIT, 0);
-    check(false, 1_000_000, 1);
+    check(false, UNIT, 0, false);
+    check(false, 1_000_000, 1, false);
 }
 
 #[test]
 fn shared_prefix_exact_out_prices_both_orders_above_u64() {
-    check(true, UNIT, 0);
-    check(true, 1_000_000, 1);
+    check(true, UNIT, 0, false);
+    check(true, 1_000_000, 1, false);
+}
+
+#[test]
+fn dense_conflicts_preserve_the_last_independent_branch_in_both_directions() {
+    check(false, UNIT, 0, true);
+    check(true, UNIT, 1, true);
 }

@@ -1346,6 +1346,18 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 审查提示密集冲突图中筛选路径对的工作量可能高于等边际计算本身，后续需核对高重叠候选下的时间预算和报价质量。主网固定金额覆盖仍为 52/64，现场验收统一后补，未广播交易。
 
+### 最佳兑换量第十二轮（2026-12-12）
+
+高重叠路径按共享端点分组，组内累计 8 条后建立物理池与边深度索引，每 64 条用一个位集。分叉后复用物理池的路径对提前排除，保留原来的候选顺序、独立性复核、4 对上限及整单计费。原有策略 191 的候选范围和预算不变。[实现](dex-router/crates/optimizer/src/search.rs) · [密集图与跨字边界](dex-router/crates/optimizer/src/search/dense_tests.rs)
+
+对照 60d0d99f，在同机、相同编译参数下交替运行新旧筛选各 8 次。256 条路径、双向全冲突及末条可用四组，筛选耗时中位数从 190.5–321.9 毫秒降至 1.8–2.3 毫秒。全冲突的截止检查从 32896 降至 284 次，末条可用从 32712 降至 354 次，仍按原顺序给出 4 对。旧版在相同候选核对后超出新工作量阈值。耗时仅覆盖筛选函数，受本机并行任务影响，不能推算 HTTP 延迟。[同机记录](integration/artifacts/local/quote-round141.Ah2pLt/stiming141.log)
+
+独立差分覆盖 2–16 跳、双向 2611200 对，715375 对可配候选及顺序一致。补测跨 64 位边界的 7 个有效位置通过。另以 32 条冲突路径和末尾独立分支核对两种方向的 3 跳报价，64 次评估预算内通过连续储备、净额和截断核对。[报价账本](dex-router/crates/optimizer/tests/shared_large_oracle.rs) · [跨字复验](integration/artifacts/local/quote-round141.Ah2pLt/snew141.log)
+
+独立审查与验收通过。Rust 37 组 353 项通过，18 项默认忽略，补充跨字边界后定向复验 2 项通过，5 项进程探针与远端检查点未跑。另跑 11 项归档与 2 项 OP 费用检查，12 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条核对一致。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳、三服务契约与 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round141.Ah2pLt/ssuite141.log) · [EVM](integration/artifacts/local/quote-round141.Ah2pLt/sevm138.log) · [双跳](integration/artifacts/local/quote-round141.Ah2pLt/svm138.log) · [Bank](integration/artifacts/local/quote-round141.Ah2pLt/sbank138.log)
+
+下一步核对 ExactIn 共享首段与 ExactOut 共享尾段的大额分配，处理共享池对分支可分金额的影响。主网覆盖仍为 52/64，现场验收统一后补，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
