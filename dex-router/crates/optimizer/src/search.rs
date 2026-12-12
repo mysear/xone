@@ -111,10 +111,12 @@ pub(super) fn shared_pool_pairs<'a>(
     Ok(pairs)
 }
 
-pub(super) fn balanced_shared_pair_plans(
-    pairs: &[(usize, usize)],
+pub(super) fn balanced_shared_pair_plans<'a>(
+    pairs: &'a [(usize, usize)],
+    total: &'a Amount,
     parts: usize,
-) -> impl Iterator<Item = [(usize, usize); 2]> + '_ {
+    refine: bool,
+) -> impl Iterator<Item = Vec<(usize, BigUint)>> + 'a {
     let low = parts / 2;
     let high = parts - low;
     // Give every pair its original allocation before swapping the uneven
@@ -128,6 +130,31 @@ pub(super) fn balanced_shared_pair_plans(
                 [[(left, a), (right, b)], [(right, b), (left, a)]]
             })
         })
+        .flat_map(move |[(first, width), (second, _)]| {
+            let left = &total.0 * width / parts;
+            let right = &total.0 - &left;
+            // Reversing grid widths moves a remainder atom to a different
+            // route. Also replay the same quantities in reverse execution
+            // order before a truncated search moves on to another split.
+            let reverse = (refine && right != &total.0 * (parts - width) / parts)
+                .then(|| vec![(second, right.clone()), (first, left.clone())]);
+            std::iter::once(vec![(first, left), (second, right)]).chain(reverse)
+        })
+}
+
+#[test]
+fn reversed_balanced_amounts_can_land_on_a_different_grid_boundary() {
+    let total = Amount(5u8.into());
+    let plans = balanced_shared_pair_plans(&[(0, 1)], &total, 4, true).collect::<Vec<_>>();
+    assert_eq!(plans[0], vec![(0, 2u8.into()), (1, 3u8.into())]);
+    assert_eq!(plans[1], vec![(1, 3u8.into()), (0, 2u8.into())]);
+    let mut replay = capacity_grid_plan(&total, 4, &plans[1]).unwrap();
+    assert_eq!(replay, [(1, 3), (0, 4)]);
+    grid_widths(&mut replay);
+    assert_eq!(replay, [(1, 3), (0, 1)]);
+    assert_eq!(balanced_shared_pair_plans(&[(0, 1)], &total, 4, false).count(), 2);
+    let even = Amount(100u8.into());
+    assert_eq!(balanced_shared_pair_plans(&[(0, 1)], &even, 4, true).count(), 2);
 }
 
 fn isolated_pool_accounting(pool: &Pool) -> bool {
@@ -305,6 +332,45 @@ fn mixed_full_and_partial_candidates_leave_split_budget() {
     };
     assert_eq!(one.single_route_seed_limit(5, 2, 1), 1);
     assert_eq!(one.single_route_seed_limit(5, 2, 0), 0);
+}
+
+// A filter can reject one execution order even for disjoint pools. Give
+// the first rejected equal pair one retry before replacing its participants.
+// A failed swap or an input-cap miss is not an execution-filter rejection.
+#[derive(Default)]
+pub(super) struct CapacityReplays {
+    retried: bool,
+}
+
+impl CapacityReplays {
+    pub(super) fn try_seed(
+        &mut self,
+        seed: Vec<(usize, BigUint)>,
+        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+        first_only: &[bool],
+        grid_only: Option<(&Amount, usize)>,
+        mut replay: impl FnMut(Vec<(usize, BigUint)>) -> Result<bool>,
+    ) -> Result<()> {
+        // Reversing equal quantities cannot change grid membership.
+        if grid_only.is_some_and(|(total, parts)| {
+            !on_grid(total, parts, seed.iter().map(|(_, amount)| amount))
+        }) || !seen.insert(seed.clone()) {
+            return Ok(());
+        }
+        let reverse = match seed.as_slice() {
+            [a, b] if !self.retried && a.1 == b.1 && first_only.get(a.0) != Some(&true) => {
+                Some(vec![b.clone(), a.clone()])
+            }
+            _ => None,
+        };
+        if replay(seed)? {
+            if let Some(reverse) = reverse.filter(|plan| seen.insert(plan.clone())) {
+                self.retried = true;
+                replay(reverse)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn capacity_seeds<'a>(
@@ -2186,9 +2252,11 @@ impl Solver<'_, '_, '_> {
         Ok(())
     }
 
-    /// Gives larger splits a share of work before exhaustive pairs can consume
-    /// the budget. All seed amounts are grid points, with shared state replayed.
-    fn seed_shared_pair_orders(&mut self, completed: &mut GridReplays) -> Result<()> {
+    fn seed_shared_pair_orders(
+        &mut self,
+        completed: &mut GridReplays,
+        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    ) -> Result<()> {
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
         let pairs = shared_pool_pairs(
             self.pools,
@@ -2197,15 +2265,20 @@ impl Solver<'_, '_, '_> {
             |left, right| self.can_split[left] && self.can_split[right],
             || self.check_time(),
         )?;
-        for plan in balanced_shared_pair_plans(&pairs, self.limits.parts) {
+        let refine = self.execution.refinement_until.is_some();
+        for plan in balanced_shared_pair_plans(&pairs, self.input, self.limits.parts, refine) {
             if self.evaluations >= evaluation_end {
                 break;
             }
-            if !completed.contains(plan.as_slice()) {
+            self.check_time()?;
+            if seen.insert(plan.clone()) {
                 xone_protocol_math::work_budget::check_traversal_budget()?;
-                self.evaluate(&plan)?;
+                self.evaluate_integer_candidates(
+                    &mut vec![plan].into_iter(),
+                    evaluation_end,
+                    Some(completed),
+                )?;
                 xone_protocol_math::work_budget::check_traversal_budget()?;
-                completed.insert(&plan);
             }
         }
         Ok(())
@@ -2626,13 +2699,31 @@ fn optimize_inner<'a>(
             + (limits.max_evaluations - solver.evaluations).div_ceil(3);
         // The retained allocation has known quantities. Let it compete before
         // the grid reserves the remaining evaluations for its own proposals.
+        let mut capacity = CapacityReplays::default();
+        let mut try_capacity = |solver: &mut Solver<'_, '_, '_>, seed, retained: bool| {
+            let improving = !retained && solver.best.is_some();
+            let end = if improving { improvement_limit } else { limits.max_evaluations };
+            let off_grid_limit = limits.max_evaluations.checked_sub(count);
+            let grid_only = (improving && off_grid_limit.is_some_and(|n| solver.off_grid_evaluations >= n))
+                .then_some((input, limits.parts));
+            capacity.try_seed(seed, &mut off_grid_seeds, &[], grid_only, |plan| {
+                let before = solver.scorer.as_deref().map_or(0, Scorer::rejection_count);
+                let off_grid_before = solver.off_grid_evaluations;
+                solver.evaluate_integer_candidates(
+                    &mut vec![plan].into_iter(),
+                    end,
+                    Some(&mut completed),
+                )?;
+                // A rejected off-grid replay may have used the last spare
+                // slot. Its equal-quantity reverse is also off-grid.
+                Ok(solver.evaluations < end
+                    && (solver.off_grid_evaluations == off_grid_before
+                        || off_grid_limit.is_none_or(|n| solver.off_grid_evaluations < n))
+                    && solver.scorer.as_deref().is_some_and(|s| s.rejection_count() > before))
+            })
+        };
         if let Some(seed) = retained_seed {
-            off_grid_seeds.insert(seed.clone());
-            solver.evaluate_integer_candidates(
-                &mut vec![seed].into_iter(),
-                limits.max_evaluations,
-                Some(&mut completed),
-            )?;
+            try_capacity(&mut solver, seed, true)?;
         }
         if solver.evaluations < limits.max_evaluations
             && (seed_limited || solver.execution.refinement_until.is_some())
@@ -2667,19 +2758,7 @@ fn optimize_inner<'a>(
                 let Some(seed) = seeds.next() else {
                     break;
                 };
-                if let Some(mut plan) = capacity_grid_plan(input, limits.parts, &seed) {
-                    grid_widths(&mut plan);
-                    if !completed.contains(&plan) {
-                        solver.evaluate(&plan)?;
-                        completed.insert(&plan);
-                    }
-                } else if (solver.best.is_none()
-                    || count > limits.max_evaluations
-                    || solver.off_grid_evaluations < limits.max_evaluations - count)
-                    && off_grid_seeds.insert(seed.clone())
-                {
-                    solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
-                }
+                try_capacity(&mut solver, seed, false)?;
             }
         }
         if solver.evaluations == limits.max_evaluations {
@@ -2761,7 +2840,7 @@ fn optimize_inner<'a>(
         if !used_independent_grid && !solver.exhausted {
             if count > limits.max_evaluations && grid_splits >= 2 {
                 super::with_split_traversal_budget(2, || {
-                    solver.seed_shared_pair_orders(&mut completed)?;
+                    solver.seed_shared_pair_orders(&mut completed, &mut off_grid_seeds)?;
                     solver.seed_large_splits(grid_splits, &mut completed)
                 })?;
                 let quota = (limits.max_evaluations - solver.evaluations)

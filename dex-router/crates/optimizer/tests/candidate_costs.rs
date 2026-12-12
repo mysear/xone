@@ -193,6 +193,18 @@ fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
 
 #[test]
 fn limited_fee_search_compares_disjoint_split_topologies_before_refining_amounts() {
+    check_disjoint_fee_search(6, false);
+}
+
+#[test]
+fn shared_basis_filter_leaves_fee_attempts_for_disjoint_splits() {
+    // Two singles compete first. One cannot bind to the ordered adapter,
+    // so three of the four worker attempts remain. The second split probe
+    // must reach the cheaper disjoint pair in both quote directions.
+    check_disjoint_fee_search(4, true);
+}
+
+fn check_disjoint_fee_search(max_plans: usize, filter_single: bool) {
     let pools = [
         bound_pool(1, 1000, 2200),
         bound_pool(2, 1000, 2050),
@@ -237,7 +249,10 @@ fn limited_fee_search_compares_disjoint_split_topologies_before_refining_amounts
         .map(|pool| pool.pool_id.clone())
         .collect::<BTreeSet<_>>();
     let assess = |seen: &mut Vec<BTreeSet<String>>, ids: BTreeSet<String>| {
-        if seen.len() == 6 {
+        if filter_single && ids.len() == 1 && ids.contains(&pools[0].pool_id) {
+            return Ok(CandidateCost::SharedBasisOnly);
+        }
+        if seen.len() == max_plans {
             return Ok(CandidateCost::BudgetExhausted);
         }
         let fee = if ids.iter().any(|id| expensive.contains(id.as_str())) {
@@ -256,7 +271,7 @@ fn limited_fee_search_compares_disjoint_split_topologies_before_refining_amounts
         limits,
         refinement(),
         CandidateChecks {
-            max_plans: Some(6),
+            max_plans: Some(max_plans),
             evaluate: &mut |plan| {
                 assess(
                     &mut in_order,
@@ -278,7 +293,7 @@ fn limited_fee_search_compares_disjoint_split_topologies_before_refining_amounts
         limits,
         refinement(),
         CandidateChecks {
-            max_plans: Some(6),
+            max_plans: Some(max_plans),
             evaluate: &mut |plan| {
                 assess(
                     &mut out_order,
@@ -295,11 +310,17 @@ fn limited_fee_search_compares_disjoint_split_topologies_before_refining_amounts
         (&in_order, &priced_in.ranking),
         (&out_order, &priced_out.ranking),
     ] {
-        assert_eq!(order.len(), 6);
-        assert!(order[..3].iter().all(|ids| ids.len() == 1));
-        assert_eq!(order[3].len(), 2);
-        assert_eq!(order[4], cheap);
-        assert!(order[3].is_disjoint(&order[4]));
+        let singles = max_plans.div_ceil(2) - usize::from(filter_single);
+        assert_eq!(order.len(), max_plans);
+        assert!(order[..singles].iter().all(|ids| ids.len() == 1));
+        assert_eq!(order[singles].len(), 2);
+        assert_eq!(order[singles + 1], cheap);
+        assert!(order[singles].is_disjoint(&order[singles + 1]));
+        assert_eq!(
+            ranking.execution_rejected_candidates,
+            usize::from(filter_single)
+        );
+        assert_eq!(ranking.priced_candidates, max_plans);
         assert!(ranking.cost_adjustment_applied);
         assert_eq!(ranking.fee_topology_probes, 6);
         assert_eq!(ranking.fee_topology_candidates, 2);
@@ -983,17 +1004,53 @@ fn candidate_cost_errors_width_budget_and_cancellation_are_not_silenced() {
 fn exact_data() -> Value {
     serde_json::from_str(include_str!("../../../test/contracts/v2-exact-out.json")).unwrap()
 }
+
+// Replay the extra capacity seed with the original V2 router's integer
+// getAmountIn rule. The archived 39 proposals contain only ordered grid points.
+fn check_capacity_seed(pools: &[Pool], a: &xone_optimizer::exact_out::ExactOutAllocation) {
+    let mut state = pools.to_vec();
+    let mut total = BigUint::default();
+    for route in &a.routes {
+        let mut output = route.amount_out.0.clone();
+        for (i, edge) in route.edges.iter().enumerate().rev() {
+            let pool = state
+                .iter_mut()
+                .find(|p| p.pool_id == edge.pool_id)
+                .unwrap();
+            let (x, y) = if edge.zero_for_one {
+                (&mut pool.reserve0.0, &mut pool.reserve1.0)
+            } else {
+                (&mut pool.reserve1.0, &mut pool.reserve0.0)
+            };
+            let input = &*x * &output * 1000u32 / ((&*y - &output) * 997u32) + 1u32;
+            assert_eq!(route.amounts[i].0, input);
+            assert_eq!(route.amounts[i + 1].0, output);
+            *x += &input;
+            *y -= output;
+            output = input;
+        }
+        assert_eq!(route.amount_in.0, output);
+        total += output;
+    }
+    assert_eq!(a.required_input.0, total);
+}
+
+fn exact_path_index(tokens: &[String], data: &Value) -> usize {
+    let tokens = serde_json::json!(tokens);
+    data["grid"]["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| *p == tokens)
+        .unwrap()
+}
+
 fn exact_fee(a: &xone_optimizer::exact_out::ExactOutAllocation, data: &Value) -> u128 {
     a.routes
         .iter()
         .enumerate()
         .map(|(position, r)| {
-            let index = data["grid"]["paths"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .position(|p| serde_json::to_value(&r.tokens).unwrap() == *p)
-                .unwrap();
+            let index = exact_path_index(&r.tokens, data);
             (position as u128 + 1) * (index as u128 + 1) * 100_000_000_000_000_000_000_000
                 + number(&r.amount_out) % 17
         })
@@ -1058,6 +1115,8 @@ fn exact_out_costs_match_all_original_router_grid_results_without_inverting_exac
         })
         .min()
         .unwrap();
+    let mut matched = BTreeSet::new();
+    let mut extra = Vec::new();
     let result = xone_optimizer::exact_out::optimize_with_costs(
         &pools,
         &paths,
@@ -1068,11 +1127,45 @@ fn exact_out_costs_match_all_original_router_grid_results_without_inverting_exac
             budget: None,
             funds: Some(funds),
         },
-        &mut |a| Ok(Some(amount(exact_fee(a, &data)))),
+        &mut |a| {
+            let fee = exact_fee(a, &data);
+            let proposal = a
+                .routes
+                .iter()
+                .map(|route| {
+                    let path = exact_path_index(&route.tokens, &data);
+                    serde_json::json!({"path_index": path, "amount_out": route.amount_out})
+                })
+                .collect::<Vec<_>>();
+            if let Some(plan) = originals
+                .iter()
+                .find(|p| p["proposal"].as_array() == Some(&proposal))
+            {
+                assert_eq!(plan["feasible"], true);
+                assert!(matched.insert(plan["id"].as_u64().unwrap()));
+                assert_eq!(plan["required_input"], a.required_input.to_string());
+            } else {
+                check_capacity_seed(&pools, a);
+                let input = number(&a.required_input);
+                extra.push((input + fee, input));
+            }
+            Ok(Some(amount(fee)))
+        },
     )
     .unwrap();
     assert!(result.optimization.grid_exhaustive);
-    assert_eq!(result.ranking.evaluated_candidates, 38);
+    assert_eq!(matched.len(), 38);
+    assert_eq!(extra.len(), 1);
+    assert_eq!(result.optimization.off_grid_evaluations, extra.len());
+    assert_eq!(
+        result.optimization.evaluations,
+        originals.len() + extra.len()
+    );
+    assert_eq!(
+        result.ranking.evaluated_candidates,
+        matched.len() + extra.len()
+    );
+    let expected = expected.min(extra[0]);
     assert!(result.ranking.cost_adjustment_applied);
     assert_eq!(
         result.ranking.signed_objective_token_units,
@@ -1105,7 +1198,7 @@ fn exact_out_costs_match_all_original_router_grid_results_without_inverting_exac
         },
         &mut |a| {
             calls += 1;
-            Ok(if calls == 38 {
+            Ok(if calls == matched.len() + extra.len() {
                 None
             } else {
                 Some(amount(exact_fee(a, &data)))
@@ -1113,6 +1206,7 @@ fn exact_out_costs_match_all_original_router_grid_results_without_inverting_exac
         },
     )
     .unwrap();
+    assert_eq!(calls, matched.len() + extra.len());
     assert_eq!(
         fallback.optimization.allocation.required_input.to_string(),
         g["best_required_input"].as_str().unwrap()

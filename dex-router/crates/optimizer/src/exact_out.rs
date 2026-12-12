@@ -1041,7 +1041,11 @@ impl Solver<'_, '_, '_> {
             && !grid_evaluation_limit)
     }
 
-    fn seed_shared_pair_orders(&mut self, completed: &mut GridReplays) -> Result<()> {
+    fn seed_shared_pair_orders(
+        &mut self,
+        completed: &mut GridReplays,
+        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+    ) -> Result<()> {
         // Try both orders before expanding one route against every other
         // candidate. Keep most evaluations for the rest of the grid.
         let evaluation_end = self.evaluations + (self.limits.max_evaluations - self.evaluations) / 4;
@@ -1054,16 +1058,20 @@ impl Solver<'_, '_, '_> {
                 && !(self.requires_first_route[left] && self.requires_first_route[right]),
             || self.check(),
         )?;
-        for [(first, width), (second, _)] in balanced_shared_pair_plans(&pairs, parts) {
+        let refine = self.execution.refinement_until.is_some();
+        for plan in balanced_shared_pair_plans(&pairs, self.output, parts, refine) {
             if self.evaluations >= evaluation_end {
                 break;
             }
-            let plan = [(first, width), (second, parts)];
-            if !self.requires_first_route[second] && !completed.contains(plan.as_slice()) {
+            self.check()?;
+            if !self.requires_first_route[plan[1].0] && seen.insert(plan.clone()) {
                 xone_protocol_math::work_budget::check_traversal_budget()?;
-                self.evaluate_grid_plan(&plan)?;
+                self.evaluate_integer_candidates(
+                    &mut vec![plan].into_iter(),
+                    evaluation_end,
+                    Some(completed),
+                )?;
                 xone_protocol_math::work_budget::check_traversal_budget()?;
-                completed.insert(&plan);
             }
         }
         Ok(())
@@ -1616,13 +1624,32 @@ fn optimize_inner<'a>(
             + (limits.max_evaluations - solver.evaluations).div_ceil(3);
         // Reprice the retained split against the input cap before reserving
         // the remaining work for grid proposals.
+        let first_only = solver.requires_first_route.clone();
+        let mut capacity = super::search::CapacityReplays::default();
+        let mut try_capacity = |solver: &mut Solver<'_, '_, '_>, seed, retained: bool| {
+            let improving = !retained && solver.best.is_some();
+            let end = if improving { improvement_limit } else { limits.max_evaluations };
+            let off_grid_limit = limits.max_evaluations.checked_sub(count);
+            let grid_only = (improving && off_grid_limit.is_some_and(|n| solver.off_grid_evaluations >= n))
+                .then_some((output, limits.parts));
+            capacity.try_seed(seed, &mut off_grid_seeds, &first_only, grid_only, |plan| {
+                let before = solver.scorer.as_deref().map_or(0, Scorer::rejection_count);
+                let off_grid_before = solver.off_grid_evaluations;
+                solver.evaluate_integer_candidates(
+                    &mut vec![plan].into_iter(),
+                    end,
+                    Some(&mut completed),
+                )?;
+                // A rejected off-grid replay may have used the last spare
+                // slot. Its equal-quantity reverse is also off-grid.
+                Ok(solver.evaluations < end
+                    && (solver.off_grid_evaluations == off_grid_before
+                        || off_grid_limit.is_none_or(|n| solver.off_grid_evaluations < n))
+                    && solver.scorer.as_deref().is_some_and(|s| s.rejection_count() > before))
+            })
+        };
         if let Some(seed) = retained_seed {
-            off_grid_seeds.insert(seed.clone());
-            solver.evaluate_integer_candidates(
-                &mut vec![seed].into_iter(),
-                limits.max_evaluations,
-                Some(&mut completed),
-            )?;
+            try_capacity(&mut solver, seed, true)?;
         }
         if solver.evaluations < limits.max_evaluations
             && (seed_limited || solver.execution.refinement_until.is_some())
@@ -1650,7 +1677,6 @@ fn optimize_inner<'a>(
                     .cmp(&(*target_b >= output))
                     .then_with(|| compare_input_rates(&paths[*a], &paths[*b]))
             });
-            let first_only = solver.requires_first_route.clone();
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
             let can_continue = move || execution.check_deadline().is_ok();
@@ -1674,18 +1700,7 @@ fn optimize_inner<'a>(
                 if !solver.order_split(&mut seed) {
                     continue;
                 }
-                if let Some(plan) = capacity_grid_plan(output, limits.parts, &seed) {
-                    if !completed.contains(&plan) {
-                        solver.evaluate_grid_plan(&plan)?;
-                        completed.insert(&plan);
-                    }
-                } else if (solver.best.is_none()
-                    || count > limits.max_evaluations
-                    || solver.off_grid_evaluations < limits.max_evaluations - count)
-                    && off_grid_seeds.insert(seed.clone())
-                {
-                    solver.evaluate_off_grid(&mut vec![seed].into_iter(), limits.max_evaluations)?;
-                }
+                try_capacity(&mut solver, seed, false)?;
             }
         }
         if solver.evaluations == limits.max_evaluations {
@@ -1767,7 +1782,7 @@ fn optimize_inner<'a>(
         if !used_independent_grid && !solver.exhausted {
             if grid_splits >= 2 && count > limits.max_evaluations {
                 super::with_split_traversal_budget(2, || {
-                    solver.seed_shared_pair_orders(&mut completed)?;
+                    solver.seed_shared_pair_orders(&mut completed, &mut off_grid_seeds)?;
                     solver.seed_large_splits(grid_splits, &mut completed)
                 })?;
                 let quota = (limits.max_evaluations - solver.evaluations)

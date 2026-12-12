@@ -249,6 +249,7 @@ pub(crate) struct Scorer<'a, A> {
     unavailable: usize,
     unverified: usize,
     rejected: usize,
+    shared_basis_only: usize,
     interrupted: usize,
     zero_fee_dominated: usize,
     pub(crate) fee_topology_probes: usize,
@@ -272,6 +273,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             unavailable: 0,
             unverified: 0,
             rejected: 0,
+            shared_basis_only: 0,
             interrupted: 0,
             zero_fee_dominated: 0,
             fee_topology_probes: 0,
@@ -280,6 +282,9 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     }
     pub(crate) fn execution_rejected(&self) -> bool {
         self.rejected > 0
+    }
+    pub(crate) fn rejection_count(&self) -> usize {
+        self.rejected - self.shared_basis_only
     }
     pub(crate) fn execution_unverified(&self) -> bool {
         self.unverified > 0
@@ -310,8 +315,11 @@ impl<'a, A: Candidate> Scorer<'a, A> {
         else {
             return None;
         };
-        let remaining =
-            max_plans.saturating_sub(self.evaluated - self.zero_fee_dominated + self.interrupted);
+        // Both the ordered-adapter gate and the zero-fee bound run before
+        // dispatch. Their mathematical replays still count against the grid.
+        let attempts =
+            self.evaluated - self.zero_fee_dominated - self.shared_basis_only + self.interrupted;
+        let remaining = max_plans.saturating_sub(attempts);
         if *max_plans >= count || remaining < 2 {
             return None;
         }
@@ -379,6 +387,7 @@ impl<'a, A: Candidate> Scorer<'a, A> {
             CandidateCost::SharedBasisOnly => {
                 self.evaluated += 1;
                 self.rejected += 1;
+                self.shared_basis_only += 1;
                 return Ok(Admission::SharedBasisOnly);
             }
             CandidateCost::Interrupted => {

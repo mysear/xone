@@ -57,16 +57,20 @@ async fn quote(api: &Api) -> Value {
     assert_eq!(status, StatusCode::OK, "{value}");
     value
 }
-fn oracle(cost: u128) -> (u128, usize) {
+fn swap(input: u128) -> u128 {
+    input * 997 * 1000 / (1000 * 1000 + input * 997)
+}
+
+fn oracle(parts: u128, cost: u128) -> (u128, usize) {
     let mut best = (0, 0, 0);
-    for a in 0..=6 {
-        for b in 0..=6 - a {
+    for a in 0..=parts {
+        for b in 0..=parts - a {
             let (mut used, mut gross, mut count) = (0u128, 0u128, 0usize);
-            for units in [a, b, 6 - a - b] {
-                let input = 903 * (used + units) / 6 - 903 * used / 6;
+            for units in [a, b, parts - a - b] {
+                let input = 903 * (used + units) / parts - 903 * used / parts;
                 used += units;
                 if input > 0 {
-                    gross += input * 997 * 1000 / (1000 * 1000 + input * 997);
+                    gross += swap(input);
                     count += 1;
                 }
             }
@@ -77,6 +81,37 @@ fn oracle(cost: u128) -> (u128, usize) {
         }
     }
     (best.1, best.2)
+}
+fn replay(q: &Value) {
+    let mut pools =
+        std::collections::BTreeSet::from(["fallback-ac-0", "fallback-ac-1", "fallback-ac-2"]);
+    let (mut sold, mut received) = (0u128, 0u128);
+    for route in q["routes"].as_array().unwrap() {
+        let path = &route["path"];
+        let edges = path["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert!(pools.remove(edges[0]["pool_id"].as_str().unwrap()));
+        assert_eq!(edges[0]["zero_for_one"], true);
+        assert_eq!(path["tokens"], json!(["A", "C"]));
+        let input = route["amount_in"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        assert!(input > 0 && input <= 903);
+        let output = swap(input);
+        assert_eq!(route["amount_in"], path["amount_in"]);
+        assert_eq!(route["amount_out"], path["amount_out"]);
+        assert_eq!(route["amount_out"], output.to_string());
+        let (x, y) = (1000 + input, 1000 - output);
+        let adjusted = x * 1000 - input * 3;
+        assert!(adjusted * y >= 1_000_000_000);
+        assert!(adjusted * (y - 1) < 1_000_000_000);
+        sold += input;
+        received += output;
+    }
+    assert_eq!(sold, 903);
+    assert_eq!(q["grossBuyAmount"], received.to_string());
 }
 fn disclosure(q: &Value, cost: &str) {
     let costs = &q["costs"];
@@ -101,19 +136,23 @@ fn disclosure(q: &Value, cost: &str) {
     assert_eq!(q["verification"]["level"], "INDICATIVE");
 }
 #[tokio::test]
-async fn unavailable_cost_exact_in_ignores_unvalued_penalty_and_matches_independent_grid() {
-    assert_eq!(oracle(0), (690, 3));
-    assert_eq!(oracle(100), (620, 2));
+async fn unavailable_cost_exact_in_ignores_unvalued_penalty_and_beats_the_grid() {
+    assert_eq!(oracle(6, 0), (690, 3));
+    assert_eq!(oracle(6, 100), (620, 2));
+    // One part per atom covers every integer allocation, including zero legs.
+    let best = oracle(903, 0);
+    assert_eq!(best, (692, 3));
     for cost in ["0", "100", "340282366920938463463374607431768211456"] {
         let q = quote(&instance(cost, 3, 1000)).await;
-        assert_eq!(q["grossBuyAmount"], "690");
-        assert_eq!(q["routes"].as_array().unwrap().len(), 3);
+        replay(&q);
+        assert_eq!(q["grossBuyAmount"], best.0.to_string());
+        assert_eq!(q["routes"].as_array().unwrap().len(), best.1);
         assert_eq!(q["consumedIn"], "903");
         assert_eq!(q["refund"], "0");
-        assert_eq!(
-            q["quality"]["allocationSearch"]["exhaustiveWithinGrid"],
-            true
-        );
+        let search = &q["quality"]["allocationSearch"];
+        assert_eq!(search["exhaustiveWithinGrid"], true);
+        assert_eq!(search["selectedOutsideGrid"], true);
+        assert!(search["offGridEvaluations"].as_u64().unwrap() > 0);
         disclosure(&q, cost);
     }
 }
