@@ -205,7 +205,7 @@ def read_http(url,token,body=None,*,timeout=10):
 
 def run(directory,output,timeout=35,parser_bin=None,router_bin=None,rpc_factory=None,freshness_ms=FRESHNESS,
         reverse_expected_amount=None, check_slipstream_exact_out=False, slipstream_quoter_input=None,
-        slipstream_reverse_quoter_input=None):
+        slipstream_reverse_quoter_input=None, *, grid_replay=None):
     capture_=load_json(directory/'capture.json');row=capture_['catalog_row'];source=ROOT/row['directory'];native=load_json(source/'fork-execution.json');case=next(c for c in native['cases'] if c['catalog_deployment_id']==row['id']);require(not output.exists(),'NEW_NORMAL_PROCESS_OUTPUT_REQUIRED');output.mkdir(parents=True)
     fixture=(rpc_factory or FixedRPC)(source,captured_calls(capture_),capture_['public_batches']);require(fixture.genesis['hash']==row['genesis_hash'],'NORMAL_GENESIS_CHAIN_FINGERPRINT');server=fixture.serve();processes=[];streams=[];result={'schema_version':1,'id':row['id'],'chain':row['chain'],'profile':capture_['profile'],'fixed_H':row['anchor'],'capture':reference(directory/'capture.json'),'normal_parser_router_quote_observed':False,'pool_gross_equals_original_VM_recipient_delta':False,'original_VM_recipient_delta':case['actual_net_recipient'],'original_VM_reference':reference(source/'fork-execution.json'),'network_requests_during_process_replay':0,'additional_public_ABI_results_MPT_proven':False,'production_build_executed':False,'Go_SPEC3_claimed':False,'PG_Kafka_claimed':False,'current_quote_freshness_claimed':False,'authority':'actual public ABI bytes -> normal Go state decoder -> existing HTTP development journal -> normal Rust Router; finite one-pool exact-input differential'}
     try:
@@ -215,6 +215,8 @@ def run(directory,output,timeout=35,parser_bin=None,router_bin=None,rpc_factory=
             cfg=config_for(service,output/alias,token,ports[alias]);cfg['service']['mode']='rpc';cfg['chains']=[copy.deepcopy(chain_cfg)];cfg['startup']['max_baseline_age_ms']=freshness_ms;cfg['logging']['level']='info';cfg['control'].update(backend='disabled',dsn_file='',instance_id='r01-evm-'+alias);cfg['journal'].update(transport='http-development',source_urls=[f"http://127.0.0.1:{ports['parser']}"],poll_interval_ms=250,request_timeout_ms=10000,max_payload_bytes=16*1024*1024)
             # The replay archive serves one fixed block and its proof dependencies.
             cfg['history']['enabled'] = False
+            if alias == 'parser' and grid_replay is not None:
+                grid_replay.configure(cfg['chains'][0], result)
             if alias=='router':
                 cfg['chains'][0].update(rpc_urls=[],pools=[]);cfg['journal']['source_auth_tokens']={f"http://127.0.0.1:{ports['parser']}":token};cfg['routing'].update(max_hops=1,max_splits=1,max_state_age_ms=freshness_ms,quote_ttl_ms=60000,route_activation_cost='0');cfg['api'].update(quote_timeout_ms=10000,quote_concurrency=1)
             config_path=output/(alias+'-config.json');config_path.write_text(json.dumps(cfg,indent=2)+'\n');config_path.chmod(0o600)
@@ -233,6 +235,8 @@ def run(directory,output,timeout=35,parser_bin=None,router_bin=None,rpc_factory=
         request={'chainKey':chain,'kind':'EXACT_IN','sellToken':case['token_in'],'buyToken':case['token_out'],'sellAmount':case['amount_in'],'caller':native['sender'],'recipient':native['recipient'],'slippageBps':50,'verification':'FAST'};result['quote_request']=request;quote=read_http(router+'/v1/quote',token,request);result['quote']=quote
         if quote['status']==200:
             q=quote['body'];ref=q['snapshotRef']['block'];require(ref['number_or_slot']==row['anchor']['height'] and ref['hash']==row['anchor']['hash'],'NORMAL_QUOTE_FIXED_H_BINDING');require(q['quality']['candidateScope']==[row['pool']],'NORMAL_QUOTE_POOL_SCOPE');result['normal_parser_router_quote_observed']=True;result['pool_gross_equals_original_VM_recipient_delta']=int(q['grossBuyAmount'])==int(case['actual_net_recipient']);result['router_plan_evidence']=read_http(router+'/internal/quotes/'+q['quoteId']+'/evidence',token)
+            if grid_replay is not None:
+                grid_replay.probe(router, token, result)
             if reverse_expected_amount is not None:
                 reverse_request = {
                     'chainKey': chain,

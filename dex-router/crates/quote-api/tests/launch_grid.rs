@@ -22,6 +22,8 @@ mod multihop;
 mod ordered;
 #[path = "launch_grid/ordered_fees.rs"]
 mod ordered_fees;
+#[path = "launch_grid/process.rs"]
+mod process;
 #[path = "launch_grid/verify.rs"]
 mod verify;
 
@@ -132,6 +134,7 @@ enum Mode {
     DerivedVolatile,
     DerivedPairs,
     Enriched,
+    Process,
 }
 
 impl Mode {
@@ -316,6 +319,14 @@ impl Replay {
             "expected_requests":expected, "rows":self.rows, "errors":self.errors,
             "single_pool_cells":self.cells.len(),"mixed_routes":self.mixed.len()
         });
+        if self.mode == Mode::Process {
+            report["missing_process_reports"] = json!(self.gaps);
+            report["full_grid_complete"] = (self.errors.is_empty()
+                && self.gaps.is_empty()
+                && plans == expected
+                && self.cells.len() == expected)
+                .into();
+        }
         if self.mode != Mode::Quotes {
             report["execution_plan_rows"] = plans.into();
             report["plan_replay"] = (self.mode != Mode::Capabilities).into();
@@ -338,7 +349,20 @@ impl Replay {
             "replay errors: {}",
             json!(self.errors)
         );
-        assert_eq!(self.rows.len(), expected);
+        if self.mode == Mode::Process && env::var("XONE_GRID_PARTIAL").as_deref() == Ok("1") {
+            assert!(
+                self.gaps.len() < pairs::IDS.len() + volatile::IDS.len(),
+                "no new process reports"
+            );
+            assert_eq!(plans, expected - 4 * self.gaps.len());
+            assert_eq!(plans, self.rows.len());
+            assert_eq!(plans, self.cells.len());
+        } else {
+            assert_eq!(self.rows.len(), expected);
+            if self.mode == Mode::Process {
+                assert_eq!(report["full_grid_complete"], true);
+            }
+        }
     }
 
     async fn plan(api: &Api, quote: &Value) -> Check<Value> {
@@ -516,14 +540,25 @@ impl Replay {
     async fn evm(
         &mut self,
         directory: &Path,
-        id: &str,
-        chain: &str,
-        protocol: &str,
-        pool_id: &str,
-        vm: &str,
+        processes: Option<&process::Reports>,
+        (id, chain, protocol, pool_id, vm): (&str, &str, &str, &str, &str),
     ) -> Check<()> {
-        let bytes = fs::read(directory.join(id).join("report.json")).map_err(|e| e.to_string())?;
+        let replacement = processes.filter(|r| r.cases.contains_key(id));
+        if replacement.is_some_and(|r| r.cases[id]["passed"] == false) {
+            self.gaps.push(json!(id));
+            return Ok(());
+        }
+        let protocol = if replacement.is_some() && protocol == "uniswap-v2" {
+            xone_domain::v2_swap::PROFILE
+        } else {
+            protocol
+        };
+        let root = replacement.map_or(directory, |r| r.root.as_path());
+        let bytes = fs::read(root.join(id).join("report.json")).map_err(|e| e.to_string())?;
         let report: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if let Some(reports) = replacement {
+            reports.check(directory, id, &bytes, &report)?;
+        }
         let snapshot = &report["parser_baseline"]["body"];
         let original = &report["quote"]["body"];
         let block = &snapshot["reference"]["block"];
@@ -628,6 +663,13 @@ impl Replay {
                 row["derived_snapshot"] = self.mode.derives(id).into();
             }
         }
+        if self.mode == Mode::Process {
+            let sha = hex::encode(Sha256::digest(&bytes));
+            for row in &mut self.rows[first_row..] {
+                row["archive_id"] = id.into();
+                row["report_sha256"] = json!(sha);
+            }
+        }
         Ok(())
     }
 }
@@ -642,6 +684,12 @@ async fn fixed_evm_grid() {
 #[ignore = "requires fixed-block public EVM archives and a new plan output path"]
 async fn fixed_evm_plan_grid() {
     replay_evm(Mode::Plans).await;
+}
+
+#[tokio::test]
+#[ignore = "requires XONE_GRID_PROCESS_REPORTS and the original fixed reports"]
+async fn fixed_parser_plan_grid() {
+    replay_evm(Mode::Process).await;
 }
 
 #[tokio::test]
@@ -774,14 +822,12 @@ async fn replay_evm(mode: Mode) {
             "7",
         ),
     ];
-    for (id, chain, protocol, pool_id, vm) in ids {
+    let processes = (mode == Mode::Process).then(|| process::Reports::read().unwrap());
+    for deployment @ (id, ..) in ids {
         if matches!(mode, Mode::DerivedVolatile | Mode::DerivedPairs) && !mode.derives(id) {
             continue;
         }
-        if let Err(error) = replay
-            .evm(&directory, id, chain, protocol, pool_id, vm)
-            .await
-        {
+        if let Err(error) = replay.evm(&directory, processes.as_ref(), deployment).await {
             replay.errors.push(json!({"id":id,"error":error}));
         }
     }
@@ -789,6 +835,7 @@ async fn replay_evm(mode: Mode) {
         Mode::DerivedVolatile => ("LOCAL_DERIVED_VOLATILE_BALANCE_REPLAY", volatile::IDS.len()),
         Mode::DerivedPairs => ("LOCAL_DERIVED_V2_SWAP_REPLAY", pairs::IDS.len()),
         Mode::Enriched => ("LOCAL_ENRICHED_EVM_PLAN_REPLAY", ids.len()),
+        Mode::Process => ("FIXED_EVM_PROCESS_PLAN_REPLAY", ids.len()),
         _ => ("FIXED_EVM_PARSER_ARCHIVE", ids.len()),
     };
     replay.finish(source, pools * 4);

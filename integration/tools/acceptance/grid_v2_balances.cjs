@@ -19,6 +19,7 @@ const iface = new ethers.utils.Interface([
   'function token1() view returns (address)',
   'function balanceOf(address) view returns (uint256)',
   'function factory() view returns (address)',
+  'function getPair(address,address) view returns (address)',
   'function getReserves() view returns (uint112,uint112,uint32)',
   'function price0CumulativeLast() view returns (uint256)',
   'function price1CumulativeLast() view returns (uint256)',
@@ -70,7 +71,7 @@ async function pairState(p, block, code, slots, view, values) {
   };
 }
 
-async function balances(directory, id) {
+async function balances(directory, id, parser) {
   const reportBytes = fs.readFileSync(path.join(directory, id, 'report.json'));
   const report = JSON.parse(reportBytes);
   assert.equal(report.id, id);
@@ -86,6 +87,7 @@ async function balances(directory, id) {
   assert.equal(block.number_or_slot, report.fixed_H.height);
   assert.equal(block.parent_hash, d.block.parentHash);
   assert.equal(block.timestamp_ms, Number(BigInt(d.block.timestamp)) * 1000);
+  if (parser) await parser.prepare(d, p);
 
   const chainId = Number(d.chain_id);
   const raw = ganache.provider({
@@ -100,7 +102,10 @@ async function balances(directory, id) {
     executed.clear();
     targets.clear();
     const data = iface.encodeFunctionData(name, args);
-    const result = await rpc('eth_call', {to, data, gas: '0xb71b00'}, 'latest');
+    // Match the sender used by OP Stack and native Pancake pair reads.
+    const sender = parser && name === 'balanceOf' && p.protocol !== 'uniswap-v2'
+      ? {from: p.pool_id} : {};
+    const result = await rpc('eth_call', {...sender, to, data, gas: '0xb71b00'}, 'latest');
     assert(ethers.utils.isHexString(result, name === 'getReserves' ? 96 : 32), name);
     assert(executed.has(to), 'missing execution trace ' + to);
     for (const addr of targets) assert(executed.has(addr), 'missing call code ' + addr);
@@ -108,7 +113,7 @@ async function balances(directory, id) {
     for (const key of reads) assert(slots.has(key), 'unproven SLOAD ' + key);
     if (name === 'balanceOf') assert(reads.size > 0, 'missing balance storage reads');
     traces.push({
-      to, data, result,
+      ...sender, to, data, result,
       code_sha256: Object.fromEntries([...executed].map(addr => [addr, code.get(addr)])),
       storage: Object.fromEntries([...reads].map(key => [key, slots.get(key)])),
     });
@@ -151,6 +156,7 @@ async function balances(directory, id) {
       token0: p.token0, token1: p.token1, raw_balance0: values[0], raw_balance1: values[1],
       archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes), traces,
       ...(pairs[id] ? await pairState(p, block, code, slots, view, values) : {}),
+      ...(parser ? await parser.fields(d, p, view) : {}),
     };
   } finally {
     await raw.disconnect();

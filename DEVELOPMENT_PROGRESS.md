@@ -1438,6 +1438,14 @@ WP10、WP11 的[带地址 ExactOut 诊断](dex-router/crates/routing/src/exact_o
 
 [固定窗口](integration/artifacts/local/quote-round149.w6C6uW/bevm138.log)额外运行 11 项，10 项通过。严格原始计划仍失败，46 份成功，Ethereum 与 BSC 缺完整交换状态 6 条，Base 与 OP 缺实测余额 4 条。逐条核对 HTTP 原因、无地址估算及同块证明。派生快照补齐后 56 份计划与离线 VM 吻合，拒绝 8 项篡改。双跳 4 份、有序拆单 4 份、费用候选 192 次、80 份策略哈希和本地 Bank 16 份 20 跳原生数学通过。主网固定金额覆盖仍为 52/64。下一步打通现有解析器完整交换状态配置和固定窗口回放，区分正常进程产出、历史原件及派生数据。现场验收后补。
 
+### 最佳兑换量第二十一轮（2026-12-12）
+
+[正常进程回放](integration/README.md#用正常解析进程复验五个-v2-池)在 Base 63180533 和 OP 160113647 以池地址调用两侧代币的余额查询。Go 正常解析进程读取同块 RPC 并通过 HTTP 开发日志交付快照，Rust 路由进程双向 ExactIn、ExactOut 共 8 条报价和同快照重建计划均与离线 VM 吻合。未替换原始报告，也未将派生快照作为解析输入。
+
+[逐请求核对](integration/artifacts/local/quote-round150.4geWD5/final-comparison.json)覆盖 **50/56** 份 EVM 计划，含原有完整池 36 份、本轮进程 8 份和另三池原有 ExactIn 6 份。严格进程网格仅接纳四项齐全的池，44/56，整体未通过。Ethereum 26511767 的两池和 BSC 136159243 的一池仍缺工厂双向注册映射证明，共影响 6 条 ExactOut。[所需同块证明](integration/artifacts/local/quote-round150.4geWD5/final-process/parser-fields.json)列出地址和存储槽。补件入口核对原区块状态根与双向映射，未取得这三池的真实补件。主网固定金额覆盖仍为 52/64，现场统一补验。
+
+Go 两包定向检查、三服务契约、[Rust 回归](integration/artifacts/local/quote-round150.4geWD5/btests150.log) 8 组 172 项通过、21 项默认忽略。网格及普通进程 Python 测试 23 项通过。合成工厂证明双向正例及 6 项篡改拒绝通过，BSC 102 条回执逐笔与批量一致。另跑旧聚合验收，缺原始 `evm-normal-v4/sealed-inputs.json`，清单校验未通过。下一步继续最佳兑换量协议数学和共享池路由，缺少的现场证明单独跟踪。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

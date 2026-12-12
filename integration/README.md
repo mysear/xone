@@ -104,6 +104,28 @@ python3.11 "$tools/enriched_grid_test.py" "$out/fixed_enriched_plan_grid.json" "
 
 三池回放读取代币余额、储备、最后更新时间、累计价格和锁。两份 Ethereum 归档缺少池的工厂存储槽，使用已固定的创建代码哈希、工厂和代币顺序复算 CREATE2 地址。BSC 读取池的工厂地址。完整回放保留 9 个原始池快照，另对这 3 个池及 Base、OP 两个波动池生成带独立标记的派生快照。结果只用于离线对照，不能代替正常解析进程出具的快照。
 
+### 用正常解析进程复验五个 V2 池
+
+先完成上节的固定归档和派生计划对照。下列命令从仓库根目录执行，`out` 使用 `integration/artifacts/local` 下的绝对路径。运行器校验原始报告和归档摘要，在本机回放同块 RPC，固定 Go 与 Rust 二进制，并通过 HTTP 开发日志传递快照。完整进程报告只接受 Go 解析器产出的基线。派生数据用于核对状态，不注入基线。
+
+```sh
+(cd chain-parser-go && go build -trimpath -o bin/chain-parser-go ./cmd/chain-parser) &&
+(cd dex-router && cargo build --locked --bin dex-router)
+export XONE_GRID_PROCESS_REPORTS="$out/process"
+python3.11 "$tools/grid_parser_process.py" "$XONE_GRID_REPORTS" "$XONE_GRID_PROCESS_REPORTS"
+```
+
+输出目录须不存在。缺少工厂注册证明时，进程命令返回非零，保留 `manifest.json` 和已通过的单池报告。`parser-fields.json` 中的 `factory_request` 列出按区块哈希绑定的 `eth_getProof` 参数。补件为本地 JSON 文件，顶层 `rows` 数组每项包含 `archive_id`、`block_hash` 和 `proof`，其中 `proof` 是包含双向槽的 RPC 结果对象。向进程命令和下方 Python 核验命令均传入 `--supplement 文件路径`。证明须与原归档区块的状态根一致。
+
+```sh
+export XONE_GRID_OUTPUT="$out/process-plans.json"
+(cd dex-router && cargo test --locked -p xone-quote-api --test launch_grid fixed_parser_plan_grid -- --ignored --exact) &&
+python3.11 "$tools/grid_parser_plans.py" "$XONE_GRID_OUTPUT" "$XONE_GRID_PROCESS_REPORTS" \
+  "$XONE_GRID_REPORTS" "$out/fixed_evm_capability_grid.json" "$out/fixed_enriched_plan_grid.json" "$out/plan-vm.json"
+```
+
+默认要求 56 条全部通过。若仅缺少明确列出的工厂证明，用新输出路径、为 Rust 命令设置 `XONE_GRID_PARTIAL=1` 并给 Python 核验命令添加 `--partial`，可复核已具备的部分。Rust 只处理四个方向与模式组合齐全的池。Python 另核对缺证池原有的 ExactIn，逐条记录来源和缺项，`full_grid_complete` 仍为假。
+
 ### Ethereum 同块双跳对照
 
 沿用前文的 `XONE_GRID_REPORTS`、`XONE_GRID_PAIRS` 和 `RUST_MIN_STACK`。仅需两份 Ethereum 报告及生成三池证据所用的归档。使用新的输出目录避免覆盖已有证据。
