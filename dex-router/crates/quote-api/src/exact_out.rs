@@ -905,6 +905,7 @@ impl Api {
                 &mut cached.response,
             )?);
         }
+        cost_fallback::publish_amount(&mut cached.response, &cached.plan.context.sell_token)?;
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(

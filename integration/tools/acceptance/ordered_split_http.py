@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.request
 
+from candidate_cost_http import check_adjusted_quote
 from evm_dynamic_fee_http import ROOT, require
 from native_valuation_http import prepare
 from native_valuation_vectors import digest
@@ -406,6 +407,15 @@ def audit_verified_identity(request, quote, proof, environment):
         identity['execution_selection_hash'] = quote['executionSelectionHash']
         basis = quote['quality'].get('orderedExecution') or quote['quality']['sharedBasis']
     exact_out = request['mode'] == 'EXACT_OUT'
+    # The Geth fixture's caller and miner differ. Price the actual execution
+    # charge with the two fixed ratios signed in native_valuation_http.prepare.
+    debit = int(node['executionFee']['amountWei'])
+    require(request['caller'] != environment['coinbase']
+            and quote['costs']['payerNetNativeDebit'] == str(debit),
+            'Selected payer debit differs from the Geth execution charge')
+    base = node['settlement']['actualInputConsumed' if exact_out else 'actualBuyAmount']
+    fee = (debit + 2) // 3 if exact_out else (3 * debit + 1) // 2
+    check_adjusted_quote(quote, request, base, fee, environment['timestamp'], True)
     if exact_out or 'routeSettlements' in basis:
         tag = 'exact-out-route-settlement/v1' if exact_out else 'exact-in-route-settlement/v1'
         identity['route_settlement_hash'] = digest([tag, quote['planHash'], basis['routeSettlements']])
@@ -627,6 +637,10 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 preferred = comparison['preferred']
                 choice = ranking.get('executionSelection')
                 if preferred == f'SHARED_{flow.upper()}':
+                    check_adjusted_quote(quote, info[key],
+                                         winner['outcome']['actual_input_consumed' if exact_out else 'actual_buy_amount'],
+                                         int(comparison['shared']['feeAtoms']),
+                                         report['executionBank']['runs'][0]['execution_environment']['timestamp'], True)
                     require(choice['kind'] == preferred and choice['candidateHash'] == candidate['candidateHash']
                             and choice['steps'] == candidate['candidate']['steps']
                             and choice['sharedBasisPlanHash'] == candidate['basisPlanHash']

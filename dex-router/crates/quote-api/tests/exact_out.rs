@@ -123,6 +123,17 @@ async fn call_raw(
     (code, value)
 }
 
+fn assert_unpriced(quote: &Value, reason: &str) {
+    let net = if quote["kind"] == "EXACT_OUT" {
+        "netSellAmountEstimate"
+    } else {
+        "netBuyAmountEstimate"
+    };
+    assert_eq!(quote.get(net), Some(&Value::Null));
+    assert_eq!(quote.get("feeAdjustedAmount"), Some(&Value::Null));
+    assert_eq!(quote["unavailableReason"], reason);
+}
+
 #[tokio::test]
 async fn unified_quotes_share_legacy_plans_but_never_downgrade_verification() {
     let f = data();
@@ -134,6 +145,7 @@ async fn unified_quotes_share_legacy_plans_but_never_downgrade_verification() {
         let (status, quote) = call(&api, "POST", "/v1/quotes", body.clone(), true).await;
         assert_eq!(status, StatusCode::OK, "{quote}");
         assert_eq!(quote["kind"], body["mode"]);
+        assert_unpriced(&quote, "CHAIN_FEE_MODEL_NOT_IMPLEMENTED");
         assert!(quote["quoteId"].is_string());
         assert_eq!(quote["verification"]["level"], "INDICATIVE");
         assert_eq!(quote["verification"]["success"], false);
@@ -818,6 +830,7 @@ async fn addressless_estimates_disclose_history_gaps_and_pool_exclusions_from_th
         let (status, quote) = call(&api, "POST", url, body.clone(), true).await;
         assert_eq!(status, StatusCode::OK, "{quote}");
         assert_eq!(quote["estimateOnly"], true);
+        assert_unpriced(&quote, "AMOUNT_ESTIMATE_ONLY");
         assert_eq!(quote["snapshotRef"], json!(snapshot.reference));
         let quality = &quote["quality"];
         assert_eq!(quality["historyIndependent"], true);

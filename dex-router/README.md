@@ -41,6 +41,19 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 仅选用 Pancake V2 拆单时，`quality.pathPolicy["pancake-v2"]` 为 `BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS`。按返回的 `routes` 顺序成交，后续路线使用前序交换更新后的共享池余额和储备量。各路线的买入量之和等于目标量，所需输入之和不得超过 `maxSellAmount`。`unusedInputBudget` 表示尚未使用的输入额度。拆单不得重复同一路径。
 
+### 区分成交金额与费用调整后的金额
+
+报价按最终选中的计划披露费用。费用覆盖不完整时，ExactIn 的 `netBuyAmountEstimate` 或 ExactOut 的 `netSellAmountEstimate` 为 `null`，顶层 `unavailableReason` 给出原因。无地址估算返回 `AMOUNT_ESTIMATE_ONLY`。只有部分费用可计价时，`COMPLETE_CHAIN_COST_COVERAGE_UNAVAILABLE` 和 `feeAdjustedAmount` 可以同时出现。
+
+| 模式 | `baseAtoms` | `feeAdjustedAmount.token` | `signedAmountAtoms` |
+| --- | --- | --- | --- |
+| ExactIn | `grossBuyAmount` | 买入币 | 基准金额减去已知费用 |
+| ExactOut | `consumedIn` | 卖出币 | 基准金额加上已知费用 |
+
+`feeAtoms` 是以该币最小单位表示的已知网络费。所有金额均用十进制字符串表示。若 ExactIn 预计收款 90，已知费用折合 100，则 `signedAmountAtoms` 为 `"-10"`。该值用于经济比较，不改变实际收款、卖出上限或滑点保护。不要再扣除已计入兑换结果的协议费用，也不要把包装本金、租金押金或最高费用预留算成实际费用。
+
+`chainFeeCompleteness` 标明费用覆盖范围，`rankingApplied` 标明该费用是否参与选路。`valuationTimestampMs` 表示折算时点，原币同单位计算时为 `null`。没有可信的目标币折算依据时，`feeAdjustedAmount` 为 `null`。可在 `costs` 查看已有的原币费用与证据。独立仿真成功本身不能证明费用覆盖完整。
+
 ### 查询已提交的池状态
 
 `GET /v1/pools/{id}` 使用与报价相同的鉴权和限流。对池 ID 做 URL 编码，建议同时传入 `chainKey`。可用 `viewId` 和 `protocolViewId` 核对当前视图，两者都不能用于读取历史状态。参数不能重复、留空或包含未知字段。

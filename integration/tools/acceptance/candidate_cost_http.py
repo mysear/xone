@@ -99,9 +99,32 @@ def check_fee(execution, book, request, side, mode):
     return None
 
 
+def check_adjusted_quote(quote, request, base, fee, timestamp, applied):
+    """Use the independently settled amount and priced payer debit, not the ranking score."""
+    exact = quote['kind'] == 'EXACT_OUT'
+    require(quote['netSellAmountEstimate' if exact else 'netBuyAmountEstimate'] is None,
+            'Local execution fees cannot establish complete net amounts')
+    require(quote['consumedIn' if exact else 'grossBuyAmount'] == base,
+            'Fee adjustment does not use actual settlement')
+    if fee is None:
+        reason = quote['costs']['transactionEconomics']['sellUnavailableReason' if exact else 'buyUnavailableReason']
+        require(quote['feeAdjustedAmount'] is None and reason and quote['unavailableReason'] == reason,
+                'Missing target price must keep the selected fee conversion unavailable')
+        return
+    expected = dict(token=request['sellToken' if exact else 'buyToken'], baseAtoms=base,
+                    feeAtoms=str(fee), signedAmountAtoms=str(int(base) + (fee if exact else -fee)),
+                    chainFeeCompleteness='LOCAL_EVM_ONLY', rankingApplied=applied,
+                    valuationTimestampMs=timestamp * 1000)
+    require(quote['unavailableReason'] == 'COMPLETE_CHAIN_COST_COVERAGE_UNAVAILABLE'
+            and quote['feeAdjustedAmount'] == expected
+            and quote['feeAdjustedAmount']['rankingApplied'] is applied,
+            f'Wrong partial fee adjustment: {quote["feeAdjustedAmount"]} expected {expected}')
+
+
 def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=False):
     output.mkdir(parents=True,exist_ok=False)
     source=next(c for c in corpus['cases'] if c['id']==('EXACT_OUT-1-false' if exact else 'EXACT_IN-1-false'))
+    timestamp = source['fixture']['execution_environment']['timestamp']
     pricing_source=dict(state_anchor=source['fixture']['state_anchor'],token_in=source['path'][0],token_out=source['path'][-1])
     config,book,policy=prepare(output/'oracle', mode if mode in ['stale','future','missing-buy','underflow','overflow'] else 'priced',pricing_source)
     if mode=='priced':
@@ -174,6 +197,9 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                 require(execution['verification']['success'] is True,'Candidate execution mismatch')
                 fees = {side: check_fee(execution, book, request, side, mode) for side in ('buy', 'sell')}
                 fee = fees['sell' if exact else 'buy']
+                if h == q['planHash']:
+                    base = execution['outcome']['actual_input_consumed' if exact else 'actual_buy_amount']
+                    check_adjusted_quote(q, request, base, fee, timestamp, applied)
                 if fee is not None:
                     outcome = execution['outcome']
                     score=int(outcome['actual_input_consumed'])+fee if exact else int(outcome['actual_buy_amount'])-fee
@@ -208,7 +234,8 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                         and cached['quality']['costRanking']['optimizer']['interrupted_candidates'] == 1
                         and cached['quality']['costRanking']['simulationAttempts'] == 1
                         and all(cached[field] == q[field] for field in
-                                ('requestHash', 'quoteViewId', 'routes', 'consumedIn', 'grossBuyAmount')),
+                                ('requestHash', 'quoteViewId', 'routes', 'consumedIn', 'grossBuyAmount',
+                                 'feeAdjustedAmount', 'unavailableReason')),
                         'Interrupted scoring was reused or changed the allocation')
             else:
                 require(status==200 and cached==q,'Cached candidate quote changed')

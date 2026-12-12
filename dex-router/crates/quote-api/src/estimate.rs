@@ -518,5 +518,13 @@ fn calculate_inner(
         "level": "INDICATIVE", "success": false, "reason": "AMOUNT_ESTIMATE"
     });
     response["estimateOnly"] = json!(true);
+    let net_field = if response["kind"] == "EXACT_OUT" {
+        "netSellAmountEstimate"
+    } else {
+        "netBuyAmountEstimate"
+    };
+    response[net_field] = Value::Null;
+    response["feeAdjustedAmount"] = Value::Null;
+    response["unavailableReason"] = "AMOUNT_ESTIMATE_ONLY".into();
     Ok(response)
 }

@@ -132,9 +132,34 @@ async fn solana_quote_ranks_same_bank_network_fee_and_falls_back_on_an_ahead_fee
             priced["costs"]["rankingObjective"]["signedAmountAtoms"],
             (amount + if exact { 5000 } else { -5000 }).to_string()
         );
+        let net = if exact {
+            "netSellAmountEstimate"
+        } else {
+            "netBuyAmountEstimate"
+        };
+        assert_eq!(priced.get(net), Some(&Value::Null));
+        assert_eq!(
+            priced["unavailableReason"],
+            "COMPLETE_CHAIN_COST_COVERAGE_UNAVAILABLE"
+        );
+        assert_eq!(
+            priced["feeAdjustedAmount"],
+            json!({
+                "token": request[if exact { "sellToken" } else { "buyToken" }],
+                "baseAtoms": amount.to_string(),
+                "feeAtoms": "5000",
+                "signedAmountAtoms": (amount + if exact { 5000 } else { -5000 }).to_string(),
+                "chainFeeCompleteness": "PREPARED_MESSAGE_SBF_NETWORK_FEE",
+                "rankingApplied": true,
+                "valuationTimestampMs": null,
+            })
+        );
         assert_eq!(priced["verification"]["level"], "INDICATIVE");
         *bank.mode.lock().unwrap() = "candidate_fee_ahead".into();
         let fallback = call(&api, path, request).await;
+        assert_eq!(fallback.get(net), Some(&Value::Null));
+        assert_eq!(fallback.get("feeAdjustedAmount"), Some(&Value::Null));
+        assert_eq!(fallback["unavailableReason"], "SOLANA_CANDIDATE_FEE_BANK_MOVED");
         assert_eq!(fallback["requiredSellAmount"], priced["requiredSellAmount"]);
         assert_eq!(fallback["grossBuyAmount"], priced["grossBuyAmount"]);
         assert_eq!(

@@ -434,35 +434,191 @@ export function failedFeeText(receipt) {
   return ` · RPC回执失败交易网络费 ${f.networkFeeNative} lamports（${receipt.state==='FAILED'?'已最终确认':'待最终确认'}） · 付款人SOL净变动 ${f.payerLamportDelta} lamports · 已报告余额回滚一致 · 留存租金押金 0 lamports · 失败收付不计为成交净额`;
 }
 
+const isAmount = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(value) && BigInt(value) < (1n << 256n);
+
+function feeSourceMatches(quote, source) {
+  const snapshot = quote.snapshotRef, evidence = source?.snapshotRef;
+  const sameFields = (a,b) => Object.keys(a).length === Object.keys(b).length &&
+    Object.keys(a).every(key => Object.hasOwn(b,key) && a[key] === b[key]);
+  if (!quote.planHash || !quote.quoteViewId || quote.planHash !== source?.planHash ||
+      quote.quoteViewId !== source.quoteViewId || !snapshot?.block?.hash || !evidence?.block ||
+      snapshot.block.chain_key !== quote.chainKey) return false;
+  const {block, ...ref} = snapshot;
+  const {block:otherBlock, ...otherRef} = evidence;
+  return sameFields(block,otherBlock) && sameFields(ref,otherRef);
+}
+
+// For shared routes selectedExecution describes the ordered comparator, while
+// executionSelection carries the binding of the execution actually quoted.
+function sharedExecutionMatches(quote) {
+  const costs = quote.costs;
+  const source = costs.sourceEvidence;
+  const choice = quote.quality?.costRanking?.executionSelection;
+  const economics = costs.transactionEconomics;
+  return !!choice && !!quote.executionSelectionHash &&
+    quote.executionSelectionHash === costs.executionSelectionHash &&
+    quote.executionSelectionHash === choice.selectionHash &&
+    choice.kind === quote.routeKind && choice.basisPlanHash === quote.planHash &&
+    choice.input === quote.consumedIn && choice.output === quote.grossBuyAmount &&
+    choice.feeAtoms === costs.rankingObjective?.feeAtoms &&
+    choice.objectiveAtoms === costs.rankingObjective?.signedAmountAtoms &&
+    choice.payerNetNativeDebit === costs.payerNetNativeDebit &&
+    costs.authority === 'PROVIDED_LOCAL_STATE' && source?.kind === 'SAME_SELECTED_SHARED_LOCAL_EXECUTION' &&
+    feeSourceMatches(quote,source) &&
+    !!source.candidateHash && source.candidateHash === choice.candidateHash &&
+    !!source.sharedBasisPlanHash && source.sharedBasisPlanHash === choice.sharedBasisPlanHash &&
+    costs.bindingHash === choice.bindingHash && costs.bindingHash === source.bindingHash &&
+    costs.bindingHash === economics?.bindingHash && economics.payerNetNativeDebit === costs.payerNetNativeDebit &&
+    source.priceBookHash === choice.priceBookHash && source.publicationRevision === choice.publicationRevision;
+}
+
+function verifiedGasMatches(quote) {
+  const {costs,verification} = quote;
+  const source = costs.sourceEvidence;
+  const fees = costs.feeBreakdown;
+  return verification?.level === 'VERIFIED' && verification.success === true &&
+    !!quote.planHash && verification.planHash === quote.planHash && source?.planHash === quote.planHash &&
+    source.kind === 'CANONICAL_RPC_SIMULATED_EXECUTION' && /^[a-f0-9]{64}$/.test(source.nodeEvidenceHash) &&
+    isAmount(costs.gasNative) && Array.isArray(fees) && fees.length === 1 &&
+    fees[0]?.kind === 'EVM_EXECUTION' && fees[0].amountNative === costs.gasNative;
+}
+
+// Partial economic objectives may be negative (ExactIn) or wider than a
+// transfer amount (ExactOut). Keep them separate from settlement amounts.
+export function quoteFeesMatch(fields, quote) {
+  const amount = quote.feeAdjustedAmount;
+  const exactOut = fields.kind === 'EXACT_OUT';
+  const net = exactOut ? quote.netSellAmountEstimate : quote.netBuyAmountEstimate;
+  if (quote.kind !== fields.kind || net !== null || typeof quote.unavailableReason !== 'string' ||
+      !quote.unavailableReason.trim()) return false;
+  const costs = quote.costs;
+  if (costs?.chainFeeCompleteness === 'VERIFIED_EVM_EXECUTION_ONLY' && !verifiedGasMatches(quote)) return false;
+  if (costs?.nativeFunding && (!fundingMatches(quote) ||
+      (fields.caller && costs.nativeFunding.payer !== fields.caller))) return false;
+  const objective = costs?.rankingObjective;
+  if (amount === null) return !objective && costs?.quoteRankingApplied !== true &&
+    quote.quality?.costRanking?.costAdjustmentApplied !== true;
+  const source = costs?.sourceEvidence;
+  const token = exactOut ? fields.sellToken : fields.buyToken;
+  if (!amount || !token || amount.token !== token || quote.estimateOnly || typeof quote.chainKey !== 'string' ||
+      quote.unavailableReason !== 'COMPLETE_CHAIN_COST_COVERAGE_UNAVAILABLE' ||
+      quote.executionSelectionHash !== costs?.executionSelectionHash ||
+      !feeSourceMatches(quote,source) ||
+      costs.deductedFromQuoteOutput !== false || costs.chainFeeCompleteness !== amount.chainFeeCompleteness ||
+      typeof amount.rankingApplied !== 'boolean' || amount.rankingApplied !== costs.quoteRankingApplied ||
+      amount.rankingApplied !== quote.quality?.costRanking?.costAdjustmentApplied ||
+      !isAmount(amount.baseAtoms) || amount.baseAtoms !== (exactOut ? quote.consumedIn : quote.grossBuyAmount) ||
+      !isAmount(amount.feeAtoms)) return false;
+  const base = BigInt(amount.baseAtoms), fee = BigInt(amount.feeAtoms);
+  if (amount.signedAmountAtoms !== String(exactOut ? base + fee : base - fee)) return false;
+  if (amount.rankingApplied !== Boolean(objective)) return false;
+  if (objective && (objective.token !== token || objective.signedAmountAtoms !== amount.signedAmountAtoms ||
+      objective.feeAtoms !== amount.feeAtoms || objective.chainFeeCompleteness !== amount.chainFeeCompleteness)) return false;
+  const at = amount.valuationTimestampMs;
+  if (at !== null && (!Number.isSafeInteger(at) || at <= 0 || at > 8640000000000000)) return false;
+  if (amount.chainFeeCompleteness === 'PREPARED_MESSAGE_SBF_NETWORK_FEE') {
+    const price = source.tokenValuation;
+    return quote.chainKey.startsWith('solana:') && costs.nativeUnit === 'LAMPORTS' &&
+      source.feeAtoms === costs.networkFeeNative && isAmount(source.feeAtoms) &&
+      source[exactOut ? 'sellToken' : 'buyToken'] === token &&
+      (price ? at !== null && at === price.pricedAtMs && amount.feeAtoms === price.feeTokenAtoms
+        : at === null && costs.tokenValuationStatus === 'NATIVE_UNIT_IDENTITY' && amount.feeAtoms === source.feeAtoms);
+  }
+  const economics = costs.transactionEconomics;
+  return amount.chainFeeCompleteness === 'LOCAL_EVM_ONLY' && quote.chainKey.startsWith('evm:') &&
+    (quote.executionSelectionHash ? sharedExecutionMatches(quote) : source.kind === 'SAME_SELECTED_PLAN_LOCAL_EXECUTION') &&
+    costs.chainKey === quote.chainKey && costs.nativeUnit === 'EVM_NATIVE_ATOMS' &&
+    !!costs.bindingHash && costs.bindingHash === source.bindingHash && costs.bindingHash === economics?.bindingHash &&
+    isAmount(costs.payerNetNativeDebit) && costs.payerNetNativeDebit === economics.payerNetNativeDebit &&
+    economics.actualInput === quote.consumedIn && economics.actualOutput === quote.grossBuyAmount &&
+    economics[exactOut ? 'sellPrice' : 'buyPrice']?.token === token &&
+    economics.deductedFromQuoteOutput === false && at !== null && economics.valuationTimestampMs === at &&
+    economics[exactOut ? 'sellTokenFee' : 'buyTokenFee'] === amount.feeAtoms;
+}
+
+const netReasons = new Map([
+  ['AMOUNT_ESTIMATE_ONLY','免地址估算未计入交易费用'],
+  ['CHAIN_FEE_MODEL_NOT_IMPLEMENTED','当前链缺少适用的费用模型'],
+  ['COMPLETE_CHAIN_COST_COVERAGE_UNAVAILABLE','尚未覆盖全部交易费用'],
+  ['AUTHORIZED_TOKEN_PRICE_UNAVAILABLE','缺少可信的目标币种价格'],
+  ['SELECTED_EXECUTION_FEE_UNAVAILABLE','所选执行方案缺少费用证据'],
+  ['SOLANA_CANDIDATE_FEE_BANK_MOVED','Solana 计费快照已变更'],
+]);
+
+export function quoteFeeRows(quote) {
+  const {feeAdjustedAmount: amount, costs, unavailableReason} = quote;
+  const rows = [['完整净额', '不可用 · ' + (netReasons.get(unavailableReason) ?? unavailableReason)]];
+  if (costs?.nativeUnit === 'LAMPORTS' && isAmount(costs.networkFeeNative)) {
+    rows.push(['消息网络费', costs.networkFeeNative + ' lamports']);
+  } else if (costs?.chainFeeCompleteness === 'VERIFIED_EVM_EXECUTION_ONLY') {
+    if (verifiedGasMatches(quote)) rows.push(['节点仿真执行费', costs.gasNative + ' wei']);
+  } else if (!costs?.nativeFunding && costs?.nativeUnit === 'EVM_NATIVE_ATOMS' && isAmount(costs.payerNetNativeDebit)) {
+    rows.push(['付款人网络费（本地仿真）', costs.payerNetNativeDebit + ' wei']);
+  }
+  if (amount) {
+    const out = quote.kind === 'EXACT_OUT';
+    const valuation = amount.valuationTimestampMs === null ? '原币同单位' : new Date(amount.valuationTimestampMs).toISOString();
+    rows.push([out ? '计入网络费的输入估算' : '扣除网络费的输出估算',
+      `${amount.baseAtoms} ${out ? '+' : '−'} ${amount.feeAtoms} = ${amount.signedAmountAtoms}（最小单位）`],
+      ['计价币种与时间', `${amount.token} · ${valuation}`]);
+    if (!costs.nativeFunding) rows.push(['报价排序依据', amount.rankingApplied ? '计入已折算的网络费' : '按毛额比较']);
+  }
+  return rows;
+}
+
 // Amounts stay in native atoms throughout. Only the selected local execution has
 // an opening balance requirement. Another candidate's balance is irrelevant.
-export function quoteFundingRows(quote) {
+function fundingMatches(quote) {
   const costs = quote.costs;
-  const funding = costs?.nativeFunding;
-  if (!funding) return [];
+  const funding = costs.nativeFunding;
   const ranking = quote.quality?.costRanking;
   const execution = ranking?.selectedExecution;
-  const inconsistent = [['资金估算', '所选路线的费用证据不一致']];
   const binding = costs.bindingHash;
-  if (!execution || !/^[0-9a-f]{64}$/.test(binding) || !quote.planHash ||
-      quote.planHash !== ranking.selectedPlanHash || quote.planHash !== costs.selectedPlanHash ||
-      execution.bindingHash !== binding || funding.bindingHash !== binding ||
-      execution.verification?.success !== true || execution.authority !== 'PROVIDED_LOCAL_STATE' ||
+  const verified = costs.chainFeeCompleteness === 'VERIFIED_EVM_EXECUTION_ONLY';
+  if (!/^[0-9a-f]{64}$/.test(binding) || !quote.planHash || !funding.payer ||
+      quote.planHash !== ranking?.selectedPlanHash || funding.bindingHash !== binding ||
       costs.chainKey !== quote.chainKey || costs.nativeUnit !== 'EVM_NATIVE_ATOMS' ||
-      costs.chainFeeCompleteness !== 'LOCAL_EVM_ONLY' || execution.transaction?.from !== funding.payer) return inconsistent;
+      (!verified && costs.chainFeeCompleteness !== 'LOCAL_EVM_ONLY')) return false;
+  if (verified) {
+    // Node execution gas replaces the local gas fields, while the opening
+    // balance and payer debit still belong to the original local execution.
+    const local = execution?.costs;
+    if (!verifiedGasMatches(quote) || ranking.costAdjustmentApplied !== false ||
+        local?.chainFeeCompleteness !== 'LOCAL_EVM_ONLY' || local.bindingHash !== binding ||
+        local.payerNetNativeDebit !== costs.payerNetNativeDebit ||
+        !local.nativeFunding || Object.keys(local.nativeFunding).length !== Object.keys(funding).length ||
+        !Object.entries(funding).every(([key,value]) => local.nativeFunding[key] === value)) return false;
+  }
+  if (quote.executionSelectionHash || costs.executionSelectionHash || ranking.executionSelection) {
+    if (!sharedExecutionMatches(quote) || costs.transactionEconomics.feePayer !== funding.payer) return false;
+  } else if (quote.planHash !== costs.selectedPlanHash || execution?.bindingHash !== binding ||
+      execution.verification?.success !== true || execution.authority !== 'PROVIDED_LOCAL_STATE' ||
+      execution.transaction?.from !== funding.payer) return false;
 
-  const isAmount = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(value) && BigInt(value) < (1n << 256n);
-  const principal = funding.wrappedPrincipalNative ?? '0';
+  const native = funding.scope === 'DECLARED_NATIVE_VALUE_EVM_OPERATIONS';
+  const principal = native ? funding.swapPrincipalNative : funding.wrappedPrincipalNative ?? '0';
   const fees = costs.payerNetNativeDebit;
+  if (native ? (funding.wrappedPrincipalNative !== undefined || principal !== quote.consumedIn ||
+      funding.networkFeeDebitNative !== fees) : funding.swapPrincipalNative !== undefined) return false;
   if (![principal, fees, funding.totalNetDebitNative, funding.minimumOpeningBalanceNative, funding.sourceBalanceNative].every(isAmount) ||
       BigInt(principal) + BigInt(fees) !== BigInt(funding.totalNetDebitNative) ||
       BigInt(funding.minimumOpeningBalanceNative) < BigInt(funding.totalNetDebitNative) ||
-      BigInt(funding.sourceBalanceNative) < BigInt(funding.minimumOpeningBalanceNative)) return inconsistent;
+      BigInt(funding.sourceBalanceNative) < BigInt(funding.minimumOpeningBalanceNative)) return false;
+  return true;
+}
 
-  const rows = [['付款人网络费（本地仿真）', `${fees} wei`]];
-  if (funding.wrappedPrincipalNative !== undefined) rows.push(['包装本金', `${principal} wei`]);
+export function quoteFundingRows(quote) {
+  const funding = quote.costs?.nativeFunding;
+  if (!funding) return [];
+  if (!fundingMatches(quote)) return [['资金估算', '所选路线的费用证据不一致']];
+  const fees = quote.costs.payerNetNativeDebit;
+  const label = quote.costs.chainFeeCompleteness === 'VERIFIED_EVM_EXECUTION_ONLY'
+    ? '付款人网络费净支出（本地仿真，含执行费）' : '付款人网络费（本地仿真）';
+  const rows = [[label, `${fees} wei`]];
+  if (funding.swapPrincipalNative !== undefined) rows.push(['兑换本金', `${funding.swapPrincipalNative} wei`]);
+  if (funding.wrappedPrincipalNative !== undefined) rows.push(['包装本金', `${funding.wrappedPrincipalNative} wei`]);
   rows.push(['执行所需最低起始余额', `${funding.minimumOpeningBalanceNative} wei`],
     ['付款人预计原币支出', `${funding.totalNetDebitNative} wei`],
-    ['报价排序依据', ranking.costAdjustmentApplied ? '计入已折算的网络费' : '按毛额比较']);
+    ['报价排序依据', quote.quality.costRanking.costAdjustmentApplied ? '计入已折算的网络费' : '按毛额比较']);
   return rows;
 }

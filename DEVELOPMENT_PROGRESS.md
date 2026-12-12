@@ -1550,6 +1550,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [候选费用验收](integration/artifacts/local/quote-round163.G1NXsT/cost-v4/report.json)独立核对有限储备边界、双侧费用、预算中断和零费用下界剪枝，16 个场景及 27 次原合约执行回放通过。价格簿 0–2 版发布回放通过。[Rust](integration/artifacts/local/quote-round163.G1NXsT/drust163.log)通过 169 项、默认忽略 7 项，前端 32 项、Chrome 102 项、三服务契约与 Python 11 项通过。前端另拒绝 102 次归档变造。独立复审和验收通过。使用测试价格和本地链，未签发公网交易。下一步按 §15.3 核对实际可扣除费用、净额及无法估算原因的披露。现场验收后置。
 
+### 最佳兑换量第三十五轮（2026-12-13）
+
+按 §13.1、§15.3 补齐[报价费用披露](dex-router/crates/quote-api/src/cost_fallback.rs)。最终选路后，ExactIn 从收款量扣减已知费用，ExactOut 在实际消耗输入上加计费用。顶层 `feeAdjustedAmount` 提供计价币、最小单位基数、费用、有符号金额、估值时间、覆盖范围及是否参与排序。完整净额缺失时返回 `unavailableReason`。无可靠价格时保留原币费用，免地址估算单独标识。[前端](frontend/src/model.js)按选中的共享执行方案核对资金，区分节点执行费、本地付款人净支出、原币本金和包装本金，拒绝跨快照证据。
+
+[16 个费用场景](integration/artifacts/local/quote-round164.MkbkV7/candidate_cost-final/report.json)涵盖 8 个正值、2 个负值、6 个无法折算的结果。另验[三版价格簿](integration/artifacts/local/quote-round164.MkbkV7/price_publication-final/report.json)的 6 份报价，两组合计 37 次原合约回放。[共享路径](integration/artifacts/local/quote-round164.MkbkV7/auditAll164.log)的 6 份 VERIFIED 报价通过费用与证据核对，24 次执行块回退后的请求均返回 409。补齐状态后 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 16 份计划、20 跳数学一致。
+
+[并行回归](integration/artifacts/local/quote-round164.MkbkV7/bsuite164.log)中出现 SBF 超时和费用仿真预算中断，未放宽时限或断言。错开费用回放并[单线程复验 Solana](integration/artifacts/local/quote-round164.MkbkV7/isolated164.log)后，按测试组最新结果汇总 25 组 Rust 通过 303 项、默认忽略 24 项。前端 37 项、Chrome 102 项、Python 11 项、三服务契约及独立复审和验收通过。未验证峰值性能、全链费用完整性或主网成交。下一步按 §13.3、§15.4 核对预算中断时的可用结果、超时原因及重试提示。现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

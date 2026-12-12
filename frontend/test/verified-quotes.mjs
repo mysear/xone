@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {quoteVerificationMatches} from '../src/model.js';
+import {quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows} from '../src/model.js';
 
 const roots = process.argv.slice(2);
 assert.ok(roots.length, 'Usage: node frontend/test/verified-quotes.mjs <dir> [<dir> ...]');
@@ -13,6 +13,8 @@ async function check(dir, kind) {
   const quote = await read('verified-quote.json');
   const build = await read('verified-build.json');
   const request = {kind, verification:'VERIFIED'};
+  const {request: fields} = await read('unified-verification.json');
+  assert.ok(quoteFeesMatch({...fields, kind}, quote), dir);
   const proof = quote.verification;
   assert.ok(quoteVerificationMatches(request, quote), dir);
   for (const field of ['quoteId','quoteViewId','planHash','snapshotRef','executionSelectionHash']) {
@@ -41,6 +43,25 @@ async function check(dir, kind) {
     reject({verification:{...proof,...change}});
   }
   if (quote.executionSelectionHash) {
+    const rows = [...quoteFeeRows(quote), ...quoteFundingRows(quote)];
+    const costs = quote.costs;
+    const row = label => rows.filter(([key]) => key === label).map(([,value]) => value);
+    assert.deepEqual(row('付款人网络费（本地仿真）'), [costs.payerNetNativeDebit + ' wei']);
+    assert.deepEqual(row('报价排序依据'), ['计入已折算的网络费']);
+    assert.deepEqual(row('付款人预计原币支出'), [costs.nativeFunding.totalNetDebitNative + ' wei']);
+    for (const change of [
+      ...['kind','candidateHash','sharedBasisPlanHash','bindingHash'].map(field => ({
+        sourceEvidence:{...costs.sourceEvidence,[field]:'wrong'}
+      })),
+      {transactionEconomics:{...costs.transactionEconomics,feePayer:'wrong'}},
+      {sourceEvidence:{...costs.sourceEvidence,snapshotRef:{...quote.snapshotRef,block:{...quote.snapshotRef.block,hash:'wrong'}}}},
+      {executionSelectionHash:'wrong'},
+    ]) {
+      const changed = {...quote, costs:{...costs,...change}};
+      assert.equal(quoteFeesMatch({...fields,kind},changed),false);
+      assert.equal(quoteFundingRows(changed)[0][0],'资金估算');
+      totals.mismatchesRejected++;
+    }
     const ranking = quote.quality.costRanking;
     const selection = ranking.executionSelection;
     assert.equal(selection.bindingHash, build.bindingHash);
