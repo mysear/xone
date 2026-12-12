@@ -23,6 +23,11 @@ pub(super) fn publish(quality: &mut Value) {
         .iter()
         .any(|flow| shared[flow.quality_field()]["branchTruncated"] == true);
     let pricing_interrupted = positive(&cost["optimizer"]["interrupted_candidates"]);
+    let busy_reason = if positive(&cost["unavailableReasons"]["SBF_SIMULATION_BUSY"]) {
+        "SBF_SIMULATION_BUSY"
+    } else {
+        "SIMULATION_BUSY"
+    };
     let allocation_deadline = allocation["refinementDeadlineHit"] == true;
     let traversal = search["traversalLimitHit"] == true
         || search["traversalBudget"]["budgetExhausted"] == true
@@ -69,7 +74,7 @@ pub(super) fn publish(quality: &mut Value) {
             cost["simulationDeadlineHit"] == true || cost["sharedSimulationDeadlineHit"] == true,
         ),
         ("SIMULATION_ATTEMPT_DEADLINE", attempt_timed_out(cost)),
-        ("SIMULATION_BUSY", cost["simulationBusyCutoff"] == true),
+        (busy_reason, cost["simulationBusyCutoff"] == true),
         ("PRICING_INTERRUPTED", pricing_interrupted),
         (
             "VERIFICATION_LIMIT",

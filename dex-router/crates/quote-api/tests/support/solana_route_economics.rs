@@ -1,6 +1,8 @@
 //! Controlled two-pool bank. The second pool and its accounts are synthetic;
 //! both swaps execute the original CPMM and SPL Token programs.
 use super::{call, number, same_bank, wallet_worker, Bank};
+#[path = "solana_busy.rs"]
+pub(crate) mod busy;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

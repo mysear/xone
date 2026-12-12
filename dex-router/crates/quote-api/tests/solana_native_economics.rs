@@ -39,16 +39,23 @@ fn number(v: &Value, key: &str) -> u64 {
 #[path = "support/solana_route_economics.rs"]
 mod solana_route_economics;
 
-async fn same_bank(
-    bank: &mut Bank,
-    extra: Option<xone_domain::Pool>,
-    price: u64,
-) -> (
+type RunningBank = (
     xone_quote_api::Api,
     xone_domain::Snapshot,
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
-) {
+);
+
+async fn same_bank(bank: &mut Bank, extra: Option<xone_domain::Pool>, price: u64) -> RunningBank {
+    same_bank_with_gate(bank, extra, price, None).await
+}
+
+async fn same_bank_with_gate(
+    bank: &mut Bank,
+    extra: Option<xone_domain::Pool>,
+    price: u64,
+    gate: Option<std::sync::Arc<solana_route_economics::busy::Gate>>,
+) -> RunningBank {
     use axum::extract::Query;
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -111,14 +118,23 @@ async fn same_bank(
         .collect::<BTreeMap<_, _>>();
     let owner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let owner_url = format!("http://{}", owner.local_addr().unwrap());
+    if let Some(gate) = &gate {
+        gate.configure(&mut config);
+    }
     let app = axum::Router::new().route("/internal/chains/{chain}/execution-bank", axum::routing::get(
         move |Query(query): Query<BTreeMap<String, String>>| {
+            let gate = gate.clone();
             let reference = reference.clone();
             let source = source.clone();
             let versions = query["keys"].split(',').filter_map(|key|
                 accounts.get(key).map(|version| (key.to_owned(), version.clone())))
                 .collect::<BTreeMap<_, _>>();
-            async move { axum::Json(json!({"version":1,"snapshotRef":reference,"source":source,"accounts":versions})) }
+            async move {
+                if let Some(gate) = gate {
+                    gate.before_witness().await;
+                }
+                axum::Json(json!({"version":1,"snapshotRef":reference,"source":source,"accounts":versions}))
+            }
         },
     ));
     let owner_task = tokio::spawn(async move { axum::serve(owner, app).await.unwrap() });

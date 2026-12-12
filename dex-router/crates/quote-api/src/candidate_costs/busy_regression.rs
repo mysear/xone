@@ -1,5 +1,5 @@
-//! Preserve the best priced allocation when the previous attempt times out
-//! and its worker still holds the permit. No timers or background workers.
+//! Preserve the best priced allocation when worker admission fails, with
+//! or without a preceding timeout. No timers or background workers.
 use super::*;
 use xone_domain::{protocols::V2State, Snapshot};
 use xone_optimizer::{OptimizationExecution, OptimizationLimits, RefinementExecution};
@@ -20,7 +20,11 @@ fn model(verified: bool, solana: bool) -> Model {
         verified,
     );
     if solana {
+        // Use the same deterministic V2 amounts to isolate SBF worker
+        // admission and ranking from program execution and Bank loading.
         model.solana_api = Some(api);
+        model.retain_ordered = false;
+        model.require_solana_execution = verified;
     }
     model.max_plans = 16;
     model
@@ -61,14 +65,46 @@ async fn busy_does_not_mask_an_unavailable_price_or_remove_a_shared_basis() {
 }
 
 #[tokio::test]
-async fn busy_cutoff_does_not_extend_to_verified_or_solana_workers() {
-    for (verified, solana) in [(true, false), (false, true)] {
+async fn busy_cutoff_excludes_verified_and_mismatched_workers() {
+    for (verified, solana, code) in [
+        (true, false, "SIMULATION_BUSY"),
+        (true, true, "SBF_SIMULATION_BUSY"),
+        (false, true, "SIMULATION_BUSY"),
+        (false, false, "SBF_SIMULATION_BUSY"),
+    ] {
         let mut m = model(verified, solana);
         if let Some(bounds) = m.ordinary_fee_bounds.as_mut() {
             bounds.record(&amount(100), &amount(1), false, true);
         }
         assert!(matches!(
-            m.worker_failure(err("SIMULATION_BUSY"), m.deadline)
+            m.worker_failure(err(code), m.deadline).unwrap(),
+            CandidateCost::Unavailable
+        ));
+        assert!(m.ordinary_fee_cutoff_reason.is_none());
+    }
+}
+
+#[tokio::test]
+async fn sbf_busy_cannot_hide_an_unpriced_candidate() {
+    for first_busy in [false, true] {
+        let mut m = model(false, true);
+        if first_busy {
+            assert!(matches!(
+                m.worker_failure(err("SBF_SIMULATION_BUSY"), m.deadline)
+                    .unwrap(),
+                CandidateCost::Unavailable
+            ));
+            assert!(m.ordinary_fee_cutoff_reason.is_none());
+        }
+        m.ordinary_fee_bounds
+            .as_mut()
+            .unwrap()
+            .record(&amount(100), &amount(1), false, true);
+        if !first_busy {
+            m.missing("SOLANA_CANDIDATE_BANK_UNAVAILABLE").unwrap();
+        }
+        assert!(matches!(
+            m.worker_failure(err("SBF_SIMULATION_BUSY"), m.deadline)
                 .unwrap(),
             CandidateCost::Unavailable
         ));
@@ -78,8 +114,23 @@ async fn busy_cutoff_does_not_extend_to_verified_or_solana_workers() {
 
 #[tokio::test]
 async fn busy_after_pricing_preserves_the_better_net_order_and_stops_work() {
+    check_priced_order(false, true);
+}
+
+#[tokio::test]
+async fn sbf_busy_after_pricing_preserves_net_order_with_or_without_timeout() {
+    check_priced_order(true, false);
+    check_priced_order(true, true);
+}
+
+fn check_priced_order(solana: bool, timeout: bool) {
+    let (busy, timed_out) = if solana {
+        ("SBF_SIMULATION_BUSY", "SBF_SIMULATION_TIMEOUT")
+    } else {
+        ("SIMULATION_BUSY", "SIMULATION_TIMEOUT")
+    };
     for exact_out in [false, true] {
-        let mut model = model(false, false);
+        let mut model = model(false, solana);
         // Reproduce the two competing gross amounts with direct constant
         // product quotes. With 3M in, the net input equals reserve0. With
         // 3M out, the required input is floor(reserve0 / 997) + 1.
@@ -144,8 +195,10 @@ async fn busy_after_pricing_preserves_the_better_net_order_and_stops_work() {
                         .record(value, &fee, exact_out, true);
                     Ok(CandidateCost::Priced(fee))
                 }
-                2 => model.worker_failure(err("SIMULATION_TIMEOUT"), Instant::now()),
-                3 => model.worker_failure(err("SIMULATION_BUSY"), model.deadline),
+                2 if timeout => model.worker_failure(err(timed_out), Instant::now()),
+                i if i == 2 + usize::from(timeout) => {
+                    model.worker_failure(err(busy), model.deadline)
+                }
                 _ => panic!("worker was retried after admission failed"),
             }
         };
@@ -196,10 +249,10 @@ async fn busy_after_pricing_preserves_the_better_net_order_and_stops_work() {
             )
         };
         assert_eq!(selected, amount(gross[1]));
-        assert_eq!(model.attempts, 4);
+        assert_eq!(model.attempts, 3 + usize::from(timeout));
         assert!(ranking.cost_adjustment_applied);
         assert_eq!(ranking.priced_candidates, 2);
-        assert_eq!(ranking.interrupted_candidates, 2);
+        assert_eq!(ranking.interrupted_candidates, 1 + usize::from(timeout));
         assert_eq!(ranking.unavailable_candidates, 0);
         assert_eq!(
             ranking.signed_objective_token_units.as_deref(),
@@ -209,20 +262,16 @@ async fn busy_after_pricing_preserves_the_better_net_order_and_stops_work() {
         assert_eq!(cost["simulationBusyCutoff"], true);
         assert_eq!(cost["simulationBudgetExhausted"], true);
         assert_eq!(cost["simulationRetryable"], true);
-        assert_eq!(
-            cost["unavailableReasons"],
-            json!({"SIMULATION_ATTEMPT_DEADLINE":1,"SIMULATION_BUSY":1})
-        );
+        let mut unavailable = json!({(busy):1});
+        let mut reasons = vec![busy, "PRICING_INTERRUPTED"];
+        if timeout {
+            unavailable["SIMULATION_ATTEMPT_DEADLINE"] = 1.into();
+            reasons.insert(0, "SIMULATION_ATTEMPT_DEADLINE");
+        }
+        assert_eq!(cost["unavailableReasons"], unavailable);
         let mut response = json!({"quality":{"costRanking":cost}});
         crate::quote_budget::publish(&mut response["quality"]);
-        assert_eq!(
-            response["quality"]["budgetReasons"],
-            json!([
-                "SIMULATION_ATTEMPT_DEADLINE",
-                "SIMULATION_BUSY",
-                "PRICING_INTERRUPTED"
-            ])
-        );
+        assert_eq!(response["quality"]["budgetReasons"], json!(reasons));
         assert!(!crate::state_policy::can_reuse_quote(&response));
     }
 }

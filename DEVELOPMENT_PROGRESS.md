@@ -1818,6 +1818,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 统一回归 279 项通过、8 项默认忽略。[四组离线回放](integration/artifacts/local/quote-round195.tbJHqN/agrid195.log) 单独通过，56 个固定 EVM 请求及 16 个本地 Bank 请求各跑报价和计划两种模式，[比对](integration/artifacts/local/quote-round195.tbJHqN/acompare195.log) 金额、交易边界、路由、分配和快照一致。现场验收留待后续。
 
+### 最佳兑换量第六十七轮（2026-12-13）
+
+修复 [Solana FAST 候选计价](dex-router/crates/quote-api/src/candidate_costs.rs) 在部分候选已计价、下一笔 SBF 仿真繁忙时退回毛额排序的问题。已成功计价且没有真正缺价时，停止继续仿真，按已计价结果选取净额最优的方案。[接口](dex-router/crates/quote-api/src/quote_budget.rs) 单列 `SBF_SIMULATION_BUSY` 和 `PRICING_INTERRUPTED`，[前端](frontend/src/model.js) 显示 Solana 成本模拟资源繁忙。首笔繁忙、真实缺价、VERIFIED 证据要求仍按原规则处理。
+
+[同一 Bank 双池争用回放](integration/artifacts/local/quote-round196.m4wrrr/abank196.log) 在本地运行原 Raydium CPMM 和 SPL Token 程序。另一请求占用唯一 SBF 名额时，ExactIn 和 ExactOut 都计价三笔。释放后重发原请求均计价四笔。单路径网络费 1,205,000 lamports，拆单 2,405,000。[复算](integration/artifacts/local/quote-round196.m4wrrr/acalc196.log) 确认整单 ExactIn 净得 67,589,799，比拆单多 171,753。ExactOut 含费支出 74,753,387，繁忙时比拆单少 63,367，恢复后少 63,366。仅覆盖本地样本和已计价候选，未广播交易。
+
+[优化器和报价接口](integration/artifacts/local/quote-round196.m4wrrr/asuite196.log) 与上述 SBF 回放合计 274 项通过、8 项默认忽略。[前端](integration/artifacts/local/quote-round196.m4wrrr/afront196.log) 74 项通过。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

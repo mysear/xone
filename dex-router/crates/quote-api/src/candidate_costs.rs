@@ -334,6 +334,11 @@ impl Model {
         failure: xone_domain::Error,
         cutoff: Instant,
     ) -> Result<CandidateCost> {
+        let busy_reason = if self.solana_api.is_some() {
+            "SBF_SIMULATION_BUSY"
+        } else {
+            "SIMULATION_BUSY"
+        };
         match failure.0.as_str() {
             "SIMULATION_TIMEOUT"
             | "SIMULATION_DEADLINE"
@@ -354,14 +359,13 @@ impl Model {
                 }
             }
             // A timed-out job may still hold the worker permit during cleanup.
-            // Stop at admission failure rather than invalidate previously priced
-            // FAST EVM plans. A genuinely unpriced plan still needs raw ranking.
-            "SIMULATION_BUSY"
-                if self.solana_api.is_none()
-                    && self.ordinary_fee_bounds.as_ref().is_some_and(|b| b.best.is_some())
-                    && self.unavailable.keys().all(|code| code == "SIMULATION_ATTEMPT_DEADLINE") =>
+            // An admission failure ends FAST pricing for this worker. A
+            // genuinely unpriced plan still needs raw ranking.
+            code if code == busy_reason
+                && self.ordinary_fee_bounds.as_ref().is_some_and(|b| b.best.is_some())
+                && self.unavailable.keys().all(|code| code == "SIMULATION_ATTEMPT_DEADLINE") =>
             {
-                self.budget_exhausted("SIMULATION_BUSY")
+                self.budget_exhausted(busy_reason)
             }
             code if executor_outside_scope(code) || retryable_worker_absence(code) => {
                 self.missing(code)
@@ -800,7 +804,10 @@ impl Model {
             "simulationDeadlineHit":deadline_hit,"simulationRetryable":retryable,"unavailableReasons":self.unavailable,
             "selectedPlanHash":selected_hash,"selectedExecution":self.evidence.get(selected_hash),
             "candidateExecutions":self.evidence});
-        if self.ordinary_fee_cutoff_reason == Some("SIMULATION_BUSY") {
+        if matches!(
+            self.ordinary_fee_cutoff_reason,
+            Some("SIMULATION_BUSY" | "SBF_SIMULATION_BUSY")
+        ) {
             value["simulationBudgetExhausted"] = true.into();
             value["simulationBusyCutoff"] = true.into();
         }
