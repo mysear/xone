@@ -240,11 +240,26 @@ pub fn uses_avalanche_lfj_paths<'a>(paths: impl Iterator<Item = &'a [Edge]>) -> 
     pair.is_some() && uni
 }
 
+fn combination_pool<'a>(pools: &'a BTreeMap<String, Pool>, edge: &Edge) -> Result<&'a Pool> {
+    let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+    if pool.protocol != edge.protocol {
+        return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+    }
+    Ok(pool)
+}
+
 /// Check each physical pair once before any leg updates its bins or oracle.
 pub fn validate_avalanche_lfj_combination<'a>(
     pools: &BTreeMap<String, Pool>,
     edges: impl Iterator<Item = &'a Edge>,
     funds: Funds<'_>,
+) -> Result<()> {
+    validate_avalanche_pools(edges.map(|e| combination_pool(pools, e)), Some(funds))
+}
+
+fn validate_avalanche_pools<'a>(
+    pools: impl Iterator<Item = Result<&'a Pool>>,
+    funds: Option<Funds<'_>>,
 ) -> Result<()> {
     let mut bank = None;
     let mut timestamp = None;
@@ -252,9 +267,9 @@ pub fn validate_avalanche_lfj_combination<'a>(
     let mut tokens = BTreeSet::new();
     let mut keys = BTreeSet::new();
     let mut token_codes = BTreeMap::new();
-    for edge in edges {
-        let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
-        if pool.chain_key != "evm:43114" || pool.protocol != edge.protocol {
+    for pool in pools {
+        let pool = pool?;
+        if pool.chain_key != "evm:43114" {
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         }
         if !ids.insert(pool.pool_id.as_str()) {
@@ -264,8 +279,8 @@ pub fn validate_avalanche_lfj_combination<'a>(
             xone_domain::protocols::validate_address(address)?;
             if address == xone_domain::singleton::ZERO_ADDRESS
                 || avalanche_lfj_deployment_address(address)
-                || address.eq_ignore_ascii_case(funds.sender)
-                || address.eq_ignore_ascii_case(funds.recipient)
+                || funds.is_some_and(|f| address.eq_ignore_ascii_case(f.sender)
+                    || address.eq_ignore_ascii_case(f.recipient))
             {
                 return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
             }
@@ -311,7 +326,8 @@ pub fn validate_avalanche_lfj_combination<'a>(
         }
     }
     if !tokens.is_disjoint(&ids)
-        || [funds.sender, funds.recipient].iter().any(|a| avalanche_lfj_deployment_address(&a.to_ascii_lowercase()))
+        || funds.is_some_and(|f| [f.sender, f.recipient].iter()
+            .any(|a| avalanche_lfj_deployment_address(&a.to_ascii_lowercase())))
     {
         return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
     }
@@ -461,6 +477,13 @@ pub fn validate_base_slipstream_combination<'a>(
     edges: impl Iterator<Item = &'a Edge>,
     funds: Funds<'_>,
 ) -> Result<()> {
+    validate_slipstream_pools(edges.map(|e| combination_pool(pools, e)), Some(funds))
+}
+
+fn validate_slipstream_pools<'a>(
+    pools: impl Iterator<Item = Result<&'a Pool>>,
+    funds: Option<Funds<'_>>,
+) -> Result<()> {
     let chain = "evm:8453";
     let (pair, implementation) = volatile_deployment(chain).ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
     let (uni, _) = mixed_v3_deployment(chain).ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
@@ -471,9 +494,9 @@ pub fn validate_base_slipstream_combination<'a>(
     let mut tiers = BTreeSet::new();
     let mut bank = None;
     let mut timestamp = None;
-    for edge in edges {
-        let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
-        if pool.chain_key != chain || edge.protocol != pool.protocol {
+    for pool in pools {
+        let pool = pool?;
+        if pool.chain_key != chain {
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         }
         if !ids.insert(pool.pool_id.as_str()) {
@@ -514,9 +537,9 @@ pub fn validate_base_slipstream_combination<'a>(
         }
     }
     if !tokens.is_disjoint(&internal) || !ids.is_disjoint(&internal) || !tokens.is_disjoint(&ids)
-        || internal.iter().chain(&tokens).chain(&ids).any(|address| {
-            address.eq_ignore_ascii_case(funds.sender) || address.eq_ignore_ascii_case(funds.recipient)
-        })
+        || funds.is_some_and(|f| internal.iter().chain(&tokens).chain(&ids).any(|address| {
+            address.eq_ignore_ascii_case(f.sender) || address.eq_ignore_ascii_case(f.recipient)
+        }))
     {
         return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
     }
@@ -566,6 +589,13 @@ pub fn validate_bsc_lm_combination<'a>(
     edges: impl Iterator<Item = &'a Edge>,
     funds: Funds<'_>,
 ) -> Result<()> {
+    validate_lm_pools(edges.map(|e| combination_pool(pools, e)), Some(funds))
+}
+
+fn validate_lm_pools<'a>(
+    pools: impl Iterator<Item = Result<&'a Pool>>,
+    funds: Option<Funds<'_>>,
+) -> Result<()> {
     use xone_domain::{v2_swap::PANCAKE_FACTORY, v3::PANCAKE_V3_BSC_FACTORY};
     let mut bank = None;
     let mut timestamp = None;
@@ -574,9 +604,9 @@ pub fn validate_bsc_lm_combination<'a>(
     let mut visited = BTreeSet::new();
     let mut internal = BTreeSet::from([PANCAKE_FACTORY, PANCAKE_V3_BSC_FACTORY, BSC_CHEF]);
     let mut tokens = BTreeSet::new();
-    for edge in edges {
-        let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
-        if pool.chain_key != "evm:56" || pool.protocol != edge.protocol {
+    for pool in pools {
+        let pool = pool?;
+        if pool.chain_key != "evm:56" {
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         }
         if !visited.insert(&pool.pool_id) {
@@ -634,12 +664,58 @@ pub fn validate_bsc_lm_combination<'a>(
         }
         tokens.extend([chef.cake.as_str(), chef.weth.as_str()]);
     }
-    if !tokens.is_disjoint(&internal) || internal.iter().chain(&tokens).any(|address| {
-        address.eq_ignore_ascii_case(funds.sender) || address.eq_ignore_ascii_case(funds.recipient)
-    }) {
+    if !tokens.is_disjoint(&internal) || funds.is_some_and(|f| internal.iter().chain(&tokens).any(|address| {
+        address.eq_ignore_ascii_case(f.sender) || address.eq_ignore_ascii_case(f.recipient)
+    })) {
         return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
     }
     Ok(())
+}
+
+fn validate_mixed_identity(pool: &Pool, chain: &str, funds: Option<Funds<'_>>) -> Result<()> {
+    let (pair, v3) = mixed_pair_v3_factories(chain)
+        .ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
+    let implementation = volatile_deployment(chain).map(|(_, address)| address);
+    if pool.chain_key != chain || pool.token0 >= pool.token1 {
+        return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+    }
+    for address in [&pool.pool_id, &pool.token0, &pool.token1] {
+        xone_domain::protocols::validate_address(address)?;
+        if address == xone_domain::singleton::ZERO_ADDRESS
+            || address == pair
+            || address == v3
+            || Some(address.as_str()) == implementation
+            || funds.is_some_and(|f| address.eq_ignore_ascii_case(f.sender)
+                || address.eq_ignore_ascii_case(f.recipient))
+        {
+            return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+        }
+    }
+    Ok(())
+}
+
+/// Pool-local requirements for addressed FAST combinations in a validated
+/// snapshot. Caller, amount, peers and ordered state transitions need replay.
+pub fn funded_combination_pool(pool: &Pool) -> bool {
+    let chain = pool.chain_key.as_str();
+    if !xone_protocol_math::capabilities::exact_out_combination_protocols(chain)
+        .contains(&pool.protocol.as_str())
+        || pool.token_behavior != "standard"
+        || pool.pool_id == pool.token0
+        || pool.pool_id == pool.token1
+    {
+        return false;
+    }
+    let single = std::iter::once(Ok(pool));
+    match pool.protocol.as_str() {
+        _ if chain == "evm:43114" => validate_avalanche_pools(single, None).is_ok(),
+        SLIPSTREAM => validate_slipstream_pools(single, None).is_ok(),
+        BSC_LM => validate_lm_pools(single, None).is_ok(),
+        _ if validate_mixed_identity(pool, chain, None).is_err() => false,
+        "pancake-v2" => pool.has_pancake_v2_swap() && !estimate_only_pool(pool),
+        "uniswap-v3" | "pancake-v3" => deployed_v3(pool),
+        _ => volatile_family(pool).is_ok(),
+    }
 }
 
 /// A direct legacy quote can remain available without reserving split capacity.
@@ -1372,24 +1448,7 @@ fn replay_exact_out_attempt(
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
         if let Some(key) = mixed_pair.filter(|_| !lm_hops && !slipstream_hops) {
-            let (pair, v3) = mixed_pair_v3_factories(key)
-                .ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
-            let implementation = volatile_deployment(key).map(|(_, address)| address);
-            if pool.chain_key != key || pool.token0 >= pool.token1 {
-                return Err(err("EXACT_OUT_PATH_PROTOCOL"));
-            }
-            for address in [&pool.pool_id, &pool.token0, &pool.token1] {
-                xone_domain::protocols::validate_address(address)?;
-                if address == xone_domain::singleton::ZERO_ADDRESS
-                    || address == pair
-                    || address == v3
-                    || Some(address.as_str()) == implementation
-                    || funds.is_some_and(|f| address.eq_ignore_ascii_case(f.sender)
-                        || address.eq_ignore_ascii_case(f.recipient))
-                {
-                    return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
-                }
-            }
+            validate_mixed_identity(pool, key, funds)?;
             if !single_pair_profile(key, &pool.protocol) {
                 let state = pool.v3.as_ref().ok_or_else(|| err("V3_STATE_REQUIRED"))?;
                 if !deployed_v3(pool) {

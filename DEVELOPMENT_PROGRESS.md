@@ -1518,6 +1518,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [统一回归](integration/artifacts/local/quote-round159.qloOlB/bsuite159.log)共 39 组 376 项通过，24 项默认忽略。修订后的混合报价测试 10 项及 3 项归档回放通过。独立复审与验收通过，20 次篡改均被拒绝。三服务契约、11 项 Python 检查与 Rust 解析器域测试通过。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步统一核对协议能力目录、报价披露和部署限制，现场验收后补。
 
+### 最佳兑换量第三十一轮（2026-12-13）
+
+[协议能力目录 43](dex-router/crates/protocol-math/src/capabilities.rs)列出 Base、OP、BSC 和 Avalanche 共 8 个协议的双地址 ExactOut 组合条件。协议视图按链收窄。[链能力接口](dex-router/crates/quote-api/src/chain_capabilities.rs)新增授权 `GET /v1/chains`，返回本地报价头、就绪状态和协议视图摘要。配置确认策略单列，视图缺少独立最终性证据时返回 `UNKNOWN`。`/v1/quote-options` 和前端分别展示每个池的多跳及有序拆单候选资格。每跳最多保留一座池时关闭拆单，保留允许的多跳。最终选路以实际报价为准，未扩大执行权限。
+
+[统一回归](integration/artifacts/local/quote-round160.to8Hpi/bsuite160.log)初次发现工厂负例使用同一地址却声明不同字节码，已改成独立部署。[受影响的 6 组复验](integration/artifacts/local/quote-round160.to8Hpi/fsuiteFinal160.log)通过 169 项，按测试组以最新结果汇总 30 组共 299 项通过、24 项默认忽略。另跑 3 项归档、28 项前端测试、三服务契约及 11 项 Python 测试。Chrome 复核 Base、Avalanche 和 BSC 三份回放的 6 座池，其中 BSC 配对池为合成数据。独立复审与验收通过。
+
+[Bank 校验](integration/tools/acceptance/bank_grid_test.py)从固定快照重建 40–43 版协议视图，160 次错配均被拒绝，本地数学复算 16 份计划、20 跳一致。补齐状态的 56 份 EVM 计划与离线 VM 金额一致。原始严格网格仍为 46/56，计入正常进程回放为 50/56。下一步按 §15.1 补齐指定池已提交状态查询及与报价视图的绑定。现场、主网全量及真实成交仍待验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -1,6 +1,7 @@
 mod approval_sequence;
 mod cache_gc;
 mod candidate_costs;
+mod chain_capabilities;
 pub mod checkpoint_replay;
 mod cost_fallback;
 mod curve_ng_execution;
@@ -701,6 +702,7 @@ impl Api {
             .route("/metrics", get(metrics))
             .route("/v1/quote", post(quote))
             .route("/v1/quote-exact-out", post(exact_out::quote))
+            .route("/v1/chains", get(chain_capabilities::chains))
             .route("/v1/quote-options", get(quote_options))
             .route("/v1/quotes/{id}/build", post(build_transaction))
             .route("/v1/quotes/{id}/prepare", post(preparation::prepare))
@@ -3228,13 +3230,10 @@ async fn quote_options(
     api.authorize(&headers).map_err(failure)?;
     let mut chains = Vec::new();
     for configured in &api.config.config.chains {
-        let view = api.replica.diagnostic_view(&configured.key).ok();
+        let (view, ready) = api.diagnostic_chain(&configured.key);
         let evm_backend = api.evm_simulation_for(&configured.key);
         let mut pools = Vec::new();
         let mut tokens = std::collections::BTreeSet::new();
-        let ready = view
-            .as_ref()
-            .is_some_and(|v| !v.graph.adjacency.is_empty() && api.check_view(v).is_ok());
         let solana_verified_bank = ready
             && candidate_costs::solana_enabled(&api.config, &configured.key)
             && view.as_ref().is_some_and(|v| solana_simulation::has_versioned_bank(v))
@@ -3362,6 +3361,10 @@ async fn quote_options(
                     "quoteModes": quote_modes,
                     "mixedExactOutEstimateEligible": quote_modes.contains("EXACT_OUT")
                         && xone_routing::exact_out::mixed_estimate_protocol(&configured.key, &pool.protocol),
+                    "exactOutCombinationEligibility": chain_capabilities::combination_eligibility(
+                        pool, capability, &api.config.config.routing, reason,
+                        quote_modes.contains("EXACT_OUT"),
+                    ),
                     "exactOutRequiresFirstHop": quote_modes.contains("EXACT_OUT")
                         && xone_routing::exact_out::curve_ng_uses_external_state(pool),
                     "estimateOnlyQuoteModes": estimate_only_quote_modes,

@@ -154,6 +154,28 @@ export function poolQuoteModes(pool) {
     .map(mode => estimateOnly.includes(mode) ? `${mode}（仅估算）` : mode)
     .join(' / ') || '—';
 }
+const combinationReasons = new Map([
+  ['MISSING_V2_SWAP_STATE', '缺少 V2 交换状态'],
+  ['MISSING_RAW_BALANCES', '缺少池内实际余额'],
+  ['NO_EXACT_OUT_DIRECTION', '没有可用的买入方向'],
+  ['DEPLOYMENT_OR_STATE_MISMATCH', '部署或池状态不匹配'],
+  ['ROUTING_LIMITS', '受路由配置限制'],
+]);
+
+export function poolCombinationText(pool, chainKey) {
+  const rules = pool.capabilities?.exactOutCombinations;
+  const eligibility = pool.exactOutCombinationEligibility;
+  if (!Array.isArray(rules) || !rules.some(rule =>
+    rule?.chainKey === chainKey && Array.isArray(rule.protocols) && rule.protocols.includes(pool.protocol)
+  ) || eligibility?.scope !== 'POOL_ONLY') return '';
+  const {multiHop, orderedSplit, reason} = eligibility;
+  if (typeof multiHop !== 'boolean' || typeof orderedSplit !== 'boolean') return '';
+  const modes = [];
+  if (multiHop) modes.push('多跳');
+  if (orderedSplit) modes.push('有序拆单');
+  if (modes.length) return `双地址 ExactOut 候选 · ${modes.join('、')}`;
+  return `双地址 ExactOut 组合不可用 · ${combinationReasons.get(reason) || reason || '未满足组合条件'}`;
+}
 export function snapshotView(q) {
   const b = q.snapshotRef?.block || {};
   return `${b.chain_key || b.chainKey || q.chainKey || '—'} / ${b.number_or_slot ?? b.numberOrSlot ?? '—'}`;

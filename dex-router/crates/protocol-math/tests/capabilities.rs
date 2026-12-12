@@ -116,3 +116,92 @@ fn protocol_catalog_is_complete_versioned_and_does_not_invent_live_views() {
         );
     }
 }
+
+#[test]
+fn addressed_exact_out_catalog_is_reciprocal_and_quote_only() {
+    use xone_protocol_math::capabilities::{catalog, exact_out_combination_protocols};
+    let catalog = catalog();
+    let mut memberships = 0;
+    for (protocol, capability) in &catalog {
+        if capability.exact_out_combinations.is_empty() {
+            continue;
+        }
+        assert!(capability.quote_modes.iter().any(|m| m == "EXACT_OUT"));
+        assert!(!capability.execution_preparation && !capability.wallet_submission);
+        assert!(!capability.independent_production_verification && !capability.production_ready);
+        assert!(capability.execution_route_scope.is_none());
+        for entry in &capability.exact_out_combinations {
+            memberships += 1;
+            assert_eq!(
+                entry.protocols,
+                exact_out_combination_protocols(&entry.chain_key)
+            );
+            assert!(entry.protocols.contains(protocol));
+            assert_eq!(entry.max_hops, 8);
+            assert_eq!(entry.verification, "FAST");
+            assert!(entry.ordered_splits && entry.requires_caller && entry.requires_recipient);
+            assert!(
+                entry.requires_standard_tokens
+                    && entry.requires_deployment_match
+                    && entry.quote_only
+            );
+            for peer in &entry.protocols {
+                assert!(catalog[peer]
+                    .exact_out_combinations
+                    .iter()
+                    .any(|reverse| reverse.chain_key == entry.chain_key
+                        && reverse.protocols == entry.protocols));
+            }
+        }
+    }
+    assert_eq!(memberships, 10);
+    assert!(exact_out_combination_protocols("evm:31337").is_empty());
+    let first = |protocol: &str| &catalog[protocol].exact_out_combinations[0];
+    assert_eq!(
+        first("aerodrome-v2-volatile").required_state,
+        "OBSERVED_RAW_BALANCES"
+    );
+    assert_eq!(first("pancake-v2").required_state, "COMPLETE_V2_SWAP_STATE");
+    assert_eq!(
+        first("pancake-v3-bsc-lm-v4").required_state,
+        "V3_LM_REWARD_LEDGER"
+    );
+    assert_eq!(
+        first("aerodrome-slipstream-context").fee_policy,
+        "ORIGIN_BOUND"
+    );
+    assert_eq!(
+        first("lfj-lb-v21").surplus_policy,
+        "EXPLICIT_INTERMEDIATE_AND_OUTPUT_SURPLUS"
+    );
+}
+
+#[test]
+fn protocol_view_selects_only_its_chain_without_expanding_legacy_scopes() {
+    use xone_protocol_math::capabilities::{catalog, describe, ProtocolCapabilities};
+    let data: Value =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-exact-out.json")).unwrap();
+    let mut pool: Pool = serde_json::from_value(data["cases"][0]["pool"].clone()).unwrap();
+    let model = &catalog()["uniswap-v3"];
+    assert_eq!(model.exact_out_combinations.len(), 3);
+    for chain in ["evm:1", "evm:10", "evm:56", "evm:8453", "evm:43114"] {
+        pool.chain_key = chain.into();
+        let view = describe(&pool).unwrap();
+        assert_eq!(view.exact_out_route_scope, model.exact_out_route_scope);
+        assert_eq!(
+            view.exact_out_combinations,
+            model
+                .exact_out_combinations
+                .iter()
+                .filter(|entry| entry.chain_key == chain)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut json = serde_json::to_value(model).unwrap();
+    assert_eq!(json["exactOutCombinations"][0]["quoteOnly"], true);
+    json.as_object_mut().unwrap().remove("exactOutCombinations");
+    json["modelVersion"] = "xone-protocol-capabilities/42".into();
+    let old: ProtocolCapabilities = serde_json::from_value(json).unwrap();
+    assert!(old.exact_out_combinations.is_empty());
+}

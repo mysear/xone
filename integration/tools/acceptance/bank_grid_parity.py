@@ -34,7 +34,14 @@ VIEWS_42 = {
     'raydium-cpmm-creator': 'de787f96279458886cd14c1f03e66b7f6dfef56ee9eab615efff8f780096fcfd',
     'raydium-clmm-static': 'e9f8a8c8f025831d16291e4497e0786b7aa9cfec4f889f5582f2fb77d5ab8b25',
 }
-GENERATIONS = {42: VIEWS_42, 41: VIEWS_41, 40: VIEWS_40}
+# v43 adds an empty exactOutCombinations array to all three SPL models.
+# bank_grid_test reconstructs these commitments without using quote outputs.
+VIEWS_43 = {
+    'orca-whirlpools-static': '8eefad4947b56619c71d9c1024bed54426d46e4fc987bfdcd0818370c33af460',
+    'raydium-cpmm-creator': '379def8109fa54c34455d469bf1ab4019415d104e530fc250ef1cb352a3581e4',
+    'raydium-clmm-static': '13d031ebbd4835fd2d13f748c70272be4384650c29d0e88c3fb25d5df71b7604',
+}
+GENERATIONS = {43: VIEWS_43, 42: VIEWS_42, 41: VIEWS_41, 40: VIEWS_40}
 FAILURES = INVALID + (subprocess.SubprocessError, RuntimeError)
 
 

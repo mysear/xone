@@ -1,8 +1,112 @@
 //! Versioned capabilities describe admitted kernels, not live RPC/account readiness.
+use crate::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
 use serde::{Deserialize, Serialize};
+use xone_domain::{
+    lfj::PROFILE as LFJ, pancake_bsc_lm::PROFILE as BSC_LM,
+    slipstream_context::PROFILE as SLIPSTREAM,
+};
 use xone_domain::{Pool, Result};
-pub const VERSION: &str = "xone-protocol-capabilities/42";
-pub const PANCAKE_V2_SCOPE: &str = "WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH";
+pub const VERSION: &str = "xone-protocol-capabilities/43";
+pub const PANCAKE_V2_SCOPE: &str =
+    "WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH";
+
+/// Static upper bounds for addressed FAST quotes. Each leg must meet its own
+/// protocol's state, fee, funding and surplus policy on the same snapshot.
+/// The deployed pools, request budget and returned plan determine actual use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExactOutCombination {
+    pub chain_key: String,
+    pub protocols: Vec<String>,
+    pub verification: String,
+    pub quote_only: bool,
+    pub max_hops: u8,
+    pub ordered_splits: bool,
+    pub requires_caller: bool,
+    pub requires_recipient: bool,
+    pub requires_standard_tokens: bool,
+    pub requires_deployment_match: bool,
+    pub required_state: String,
+    pub fee_policy: String,
+    pub surplus_policy: String,
+    pub funding: String,
+}
+
+const COMBINATIONS: &[(&str, &[&str])] = &[
+    ("evm:10", &[VELODROME_VOLATILE_PROFILE, "uniswap-v3"]),
+    ("evm:56", &["pancake-v2", "pancake-v3", BSC_LM]),
+    ("evm:8453", &[VOLATILE_PROFILE, "uniswap-v3", SLIPSTREAM]),
+    ("evm:43114", &[LFJ, "uniswap-v3"]),
+];
+
+/// Supported protocol set for these funded combinations, including the
+/// originating protocol. Other route families have separate admission rules.
+pub fn exact_out_combination_protocols(chain: &str) -> &'static [&'static str] {
+    COMBINATIONS
+        .iter()
+        .find_map(|&(key, profiles)| (key == chain).then_some(profiles))
+        .unwrap_or_default()
+}
+
+fn combinations(protocol: &str, chain: Option<&str>) -> Vec<ExactOutCombination> {
+    let (state, fee, funding) = match protocol {
+        VOLATILE_PROFILE | VELODROME_VOLATILE_PROFILE => {
+            ("OBSERVED_RAW_BALANCES", "POOL_FEE", "EXTERNAL_PAIR_FUNDING")
+        }
+        "pancake-v2" => (
+            "COMPLETE_V2_SWAP_STATE",
+            "PAIR_FEE",
+            "EXTERNAL_PAIR_FUNDING",
+        ),
+        "uniswap-v3" | "pancake-v3" => (
+            "DEPLOYED_V3_TICKS",
+            "POOL_FEE_TIER",
+            "EXTERNAL_CALLBACK_FUNDING",
+        ),
+        BSC_LM => (
+            "V3_LM_REWARD_LEDGER",
+            "POOL_FEE_TIER",
+            "EXTERNAL_CALLBACK_FUNDING",
+        ),
+        SLIPSTREAM => (
+            "SLIPSTREAM_FEE_CONTEXT",
+            "ORIGIN_BOUND",
+            "EXTERNAL_CALLBACK_FUNDING",
+        ),
+        LFJ => (
+            "LFJ_BINS_AND_ORACLE",
+            "DYNAMIC_BIN_FEE",
+            "EXTERNAL_PAIR_FUNDING",
+        ),
+        _ => return Vec::new(),
+    };
+    COMBINATIONS
+        .iter()
+        .filter(|(key, profiles)| chain.is_none_or(|c| c == *key) && profiles.contains(&protocol))
+        .map(|&(key, profiles)| ExactOutCombination {
+            chain_key: key.into(),
+            protocols: profiles.iter().map(|&name| name.into()).collect(),
+            verification: "FAST".into(),
+            quote_only: true,
+            max_hops: 8,
+            ordered_splits: true,
+            requires_caller: true,
+            requires_recipient: true,
+            requires_standard_tokens: true,
+            requires_deployment_match: true,
+            required_state: state.into(),
+            fee_policy: fee.into(),
+            surplus_policy: if protocol == LFJ {
+                "EXPLICIT_INTERMEDIATE_AND_OUTPUT_SURPLUS"
+            } else {
+                "EXACT_TARGET"
+            }
+            .into(),
+            funding: funding.into(),
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtocolCapabilities {
@@ -14,7 +118,10 @@ pub struct ProtocolCapabilities {
     pub quote_modes: Vec<String>,
     pub token_behavior: String,
     pub requires_funds_context: bool,
+    /// Baseline scope retained for clients predating addressed combinations.
     pub exact_out_route_scope: Option<String>,
+    #[serde(default)]
+    pub exact_out_combinations: Vec<ExactOutCombination>,
     pub execution_preparation: bool,
     pub execution_route_scope: Option<String>,
     pub unsigned_transaction: bool,
@@ -34,6 +141,7 @@ pub fn describe(pool: &Pool) -> Result<ProtocolCapabilities> {
         &pool.protocol,
         &pool.adapter_version,
         &pool.token_behavior,
+        Some(&pool.chain_key),
     ))
 }
 pub fn catalog() -> std::collections::BTreeMap<String, ProtocolCapabilities> {
@@ -42,11 +150,19 @@ pub fn catalog() -> std::collections::BTreeMap<String, ProtocolCapabilities> {
         .map(|name| {
             let adapter =
                 xone_domain::protocols::protocol(name).map_or("unregistered", |p| p.adapter);
-            ((*name).into(), describe_model(name, adapter, "standard"))
+            (
+                (*name).into(),
+                describe_model(name, adapter, "standard", None),
+            )
         })
         .collect()
 }
-fn describe_model(protocol: &str, adapter: &str, token_behavior: &str) -> ProtocolCapabilities {
+fn describe_model(
+    protocol: &str,
+    adapter: &str,
+    token_behavior: &str,
+    chain: Option<&str>,
+) -> ProtocolCapabilities {
     let profile = xone_domain::protocols::protocol(protocol);
     let exact_out = crate::exact_out::supports_protocol(protocol);
     let quote_supported = profile
@@ -83,6 +199,11 @@ fn describe_model(protocol: &str, adapter: &str, token_behavior: &str) -> Protoc
         quote_modes,
         token_behavior: token_behavior.into(),
         requires_funds_context: contextual,
+        exact_out_combinations: if exact_out && profile.is_some_and(|p| p.adapter == adapter) {
+            combinations(protocol, chain)
+        } else {
+            Vec::new()
+        },
         exact_out_route_scope: exact_out.then(|| {
             if protocol == xone_domain::raydium::LEGACY_PROFILE {
                 "SINGLE_POOL_OR_MIXED_CLASSIC_SOLANA_ESTIMATE"

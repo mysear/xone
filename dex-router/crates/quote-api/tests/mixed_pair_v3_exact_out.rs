@@ -374,7 +374,7 @@ fn slipstream() -> Pool {
     pool
 }
 
-async fn check_context_path(first: Pool, peer: Pool) {
+async fn check_context_path(first: Pool, peer: Pool) -> Api {
     let chain = &first.chain_key;
     let pair = peer.v2.is_some() || peer.stable.is_some();
     let path = api(vec![first.clone(), peer.clone()]);
@@ -406,6 +406,9 @@ async fn check_context_path(first: Pool, peer: Pool) {
             .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
             .await
             .unwrap();
+        if !reverse {
+            check_combination_options(&path, &quote).await;
+        }
         assert_eq!(quote["requiredSellAmount"], input.to_string());
         assert_eq!(quote["unusedInputBudget"], "0");
         let route = &quote["routes"][0];
@@ -444,6 +447,7 @@ async fn check_context_path(first: Pool, peer: Pool) {
             "EXACT_OUT_MAX_INPUT"
         );
     }
+    path
 }
 
 #[tokio::test]
@@ -552,6 +556,7 @@ async fn archived_base_slipstream_and_uniswap_v3_beat_both_single_routes() {
     ] {
         verify_base_split(&api, [&first, &other], &block, target, expected, output).await;
     }
+    export_options(&api, "base").await;
 }
 
 async fn verify_base_split(
@@ -584,6 +589,7 @@ async fn verify_base_split(
         .await
         .unwrap();
     assert_eq!(&quote["snapshotRef"]["block"], block);
+    check_combination_options(api, &quote).await;
     let routes = quote["routes"].as_array().unwrap();
     assert_eq!(routes.len(), 2);
     let (mut total, mut paid) = (0, 0);
@@ -615,17 +621,16 @@ async fn verify_base_split(
     }
 }
 
-async fn quote_evidence(api: &Api, req: Value, quote: Value) -> Value {
+async fn get_json(api: &Api, path: &str) -> Value {
     use axum::{
         body::{to_bytes, Body},
         http::Request,
     };
     use tower::ServiceExt;
-    let id = quote["quoteId"].as_str().unwrap();
     let response = api
         .handler()
         .oneshot(
-            Request::get(format!("/internal/quotes/{id}/evidence"))
+            Request::get(path)
                 .header("authorization", format!("Bearer {}", api.config.token))
                 .body(Body::empty())
                 .unwrap(),
@@ -633,8 +638,211 @@ async fn quote_evidence(api: &Api, req: Value, quote: Value) -> Value {
         .await
         .unwrap();
     assert!(response.status().is_success());
-    let evidence: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
+    serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap()
+}
+
+fn find<'a>(rows: &'a Value, key: &str, value: &str) -> &'a Value {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row[key] == value)
+        .unwrap_or_else(|| panic!("missing {key}={value}"))
+}
+
+// The model describes potential combinations. The current pool must also be
+// eligible, and the selected route must use the same protocol view.
+async fn check_combination_options(api: &Api, quote: &Value) {
+    let options = get_json(api, "/v1/quote-options").await;
+    let key = quote["chainKey"].as_str().unwrap();
+    let chain = find(&options["chains"], "chainKey", key);
+    assert_eq!(chain["snapshotRef"], quote["snapshotRef"]);
+    let edges: Vec<_> = quote["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|route| route["edges"].as_array().unwrap())
+        .collect();
+    assert!(edges.len() >= 2);
+    for edge in &edges {
+        let profile = edge["protocol"].as_str().unwrap();
+        let catalog = &options["protocolCatalog"][profile];
+        assert_eq!(catalog["modelVersion"], "xone-protocol-capabilities/43");
+        let rule = find(&catalog["exactOutCombinations"], "chainKey", key);
+        assert_eq!(rule["verification"], "FAST");
+        assert_eq!(rule["quoteOnly"], true);
+        assert_eq!(rule["requiresCaller"], true);
+        assert_eq!(rule["requiresRecipient"], true);
+        assert_eq!(rule["orderedSplits"], true);
+        assert_eq!(rule["maxHops"], 8);
+        let peers = rule["protocols"].as_array().unwrap();
+        assert!(edges.iter().all(|peer| peers.contains(&peer["protocol"])));
+        let pool = find(&chain["pools"], "poolId", edge["pool_id"].as_str().unwrap());
+        let view = find(&chain["protocolViews"], "protocol", profile);
+        assert_eq!(pool["capabilities"], view["capabilities"]);
+        assert_eq!(pool["capabilities"]["exactOutCombinations"], json!([rule]));
+        assert_eq!(pool["execution"]["preparation"], false);
+        assert_eq!(pool["execution"]["walletSubmission"], false);
+        let binding = format!("{profile}@{}", pool["adapterVersion"].as_str().unwrap());
+        assert_eq!(quote["protocolViewIds"][binding], view["viewId"]);
+        assert_eq!(pool["protocolViewId"], view["viewId"]);
+        let eligibility = &pool["exactOutCombinationEligibility"];
+        assert_eq!(eligibility["scope"], "POOL_ONLY");
+        assert_eq!(eligibility["multiHop"], true, "{profile}: {eligibility}");
+        assert_eq!(
+            eligibility["orderedSplit"], true,
+            "{profile}: {eligibility}"
+        );
+        assert!(eligibility["reason"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn combination_options_separate_model_from_pool_state_and_limits() {
+    for key in CHAINS {
+        let [mut pair, good] = pools(key);
+        let reason = if let Some(v2) = pair.v2.as_mut() {
+            v2.swap = None;
+            "MISSING_V2_SWAP_STATE"
+        } else {
+            let state = pair.stable.as_mut().unwrap();
+            state.raw_balance0 = None;
+            state.raw_balance1 = None;
+            "MISSING_RAW_BALANCES"
+        };
+        let mut wrong = good.clone();
+        wrong.pool_id = address(99);
+        wrong.token0 = address(11);
+        // A different deployment can share the adapter view, but two pools
+        // cannot attest different bytecode for one factory in a snapshot.
+        let other = wrong.v3.as_mut().unwrap();
+        other.factory = address(98);
+        other.factory_code_sha256 = "e".repeat(64);
+        let api = configured(vec![pair, wrong, good], 1, 4);
+        let options = get_json(&api, "/v1/quote-options").await;
+        let live = &find(&options["chains"], "chainKey", key)["pools"];
+        let valid = find(live, "poolId", &address(102));
+        let invalid = find(live, "poolId", &address(99));
+        assert_eq!(valid["protocolViewId"], invalid["protocolViewId"]);
+        assert_eq!(valid["capabilities"], invalid["capabilities"]);
+        assert_eq!(valid["exactOutCombinationEligibility"]["multiHop"], true);
+        assert_eq!(
+            valid["exactOutCombinationEligibility"]["orderedSplit"],
+            false
+        );
+        for (pool, why) in [
+            (find(live, "poolId", &address(101)), reason),
+            (invalid, "DEPLOYMENT_OR_STATE_MISMATCH"),
+        ] {
+            let scope = &pool["exactOutCombinationEligibility"];
+            assert_eq!(scope["multiHop"], false);
+            assert_eq!(scope["orderedSplit"], false);
+            assert_eq!(scope["reason"], why);
+            assert_eq!(pool["available"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn combination_options_respect_one_pool_per_hop_without_disabling_multihop() {
+    for max_hops in [1, 2] {
+        let mut api = api(pools(BASE).into());
+        let routing = &mut std::sync::Arc::make_mut(&mut api.config).config.routing;
+        routing.max_hops = max_hops;
+        routing.max_pools_per_hop = Some(1);
+        assert!(routing.max_splits >= 2 && routing.max_candidates >= 2);
+        let options = get_json(&api, "/v1/quote-options").await;
+        let chain = find(&options["chains"], "chainKey", BASE);
+        assert_eq!(chain["poolCount"], 2);
+        for pool in chain["pools"].as_array().unwrap() {
+            let scope = &pool["exactOutCombinationEligibility"];
+            assert_eq!(scope["multiHop"], max_hops == 2);
+            assert_eq!(scope["orderedSplit"], false);
+            assert_eq!(
+                scope["reason"],
+                json!((max_hops == 1).then_some("ROUTING_LIMITS"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn chain_summary_is_authorized_and_tracks_ready_missing_and_revoked_views() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let api = api(pools(BASE).into());
+    let unauthorized = api
+        .handler()
+        .oneshot(Request::get("/v1/chains").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    for ready in [true, false] {
+        if !ready {
+            api.replica.suspend(BASE);
+        }
+        let summary = get_json(&api, "/v1/chains").await;
+        let options = get_json(&api, "/v1/quote-options").await;
+        let missing = find(&summary["chains"], "chainKey", "solana:localnet");
+        assert_eq!(missing["ready"], false);
+        assert_eq!(missing["protocolViews"], json!([]));
+        assert_eq!(missing["poolCount"], 0);
+        for field in ["head", "snapshotRef", "graphVersion", "viewId"] {
+            assert_eq!(missing.get(field), Some(&Value::Null));
+        }
+        let chain = find(&summary["chains"], "chainKey", BASE);
+        let source = find(&options["chains"], "chainKey", BASE);
+        assert_eq!(chain["ready"], ready);
+        assert_eq!(chain["head"], source["snapshotRef"]["block"]);
+        assert_eq!(chain["headScope"], "LOCAL_QUOTE_VIEW");
+        assert_eq!(chain["configuredConfirmationTag"], "latest");
+        assert_eq!(chain["finality"], "UNKNOWN");
+        assert!(chain.get("pools").is_none());
+        for field in [
+            "ready",
+            "snapshotRef",
+            "graphVersion",
+            "viewId",
+            "poolCount",
+            "ownerService",
+        ] {
+            assert_eq!(chain[field], source[field], "{field}");
+        }
+        assert_eq!(chain["protocolViews"].as_array().unwrap().len(), 2);
+        for view in chain["protocolViews"].as_array().unwrap() {
+            let full = find(
+                &source["protocolViews"],
+                "viewId",
+                view["viewId"].as_str().unwrap(),
+            );
+            assert_eq!(view["ready"], ready);
+            for field in [
+                "protocol",
+                "adapterVersion",
+                "parentViewId",
+                "valid",
+                "ready",
+                "capabilities",
+            ] {
+                assert_eq!(view[field], full[field], "{field}");
+            }
+        }
+        if !ready {
+            for pool in source["pools"].as_array().unwrap() {
+                let scope = &pool["exactOutCombinationEligibility"];
+                assert_eq!(scope["reason"], "CHAIN_NOT_READY");
+                assert_eq!(scope["multiHop"], false);
+                assert_eq!(scope["orderedSplit"], false);
+            }
+        }
+    }
+}
+
+async fn quote_evidence(api: &Api, req: Value, quote: Value) -> Value {
+    let id = quote["quoteId"].as_str().unwrap();
+    let evidence = get_json(api, &format!("/internal/quotes/{id}/evidence")).await;
     assert_eq!(evidence["quote"], quote);
     assert_eq!(evidence["expired"], false);
     assert_eq!(evidence["snapshot_valid"], true);
@@ -650,6 +858,18 @@ fn write_archive(path: std::ffi::OsString, value: &Value) {
         .open(path)
         .unwrap();
     serde_json::to_writer(file, value).unwrap();
+}
+
+async fn export_options(api: &Api, sample: &str) {
+    if let Some(dir) = std::env::var_os("XONE_OPTIONS_OUTPUT") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = get_json(api, "/v1/quote-options").await;
+        write_archive(
+            dir.join(format!("{sample}.json")).into_os_string(),
+            &options,
+        );
+    }
 }
 
 const AVAX: &str = "evm:43114";
@@ -716,6 +936,7 @@ async fn avalanche_lfj_surplus_is_bound_to_the_correct_hop_in_both_directions() 
             .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
             .await
             .unwrap();
+        check_combination_options(&path, &q).await;
         assert_eq!(q["requiredSellAmount"], input.to_string());
         let r = &q["routes"][0];
         assert_eq!(r["factory"], "");
@@ -809,6 +1030,7 @@ async fn archived_avalanche_lfj_v3_multihop() {
             .await
             .unwrap();
         assert_eq!(q["snapshotRef"]["block"], last["reference"]["block"]);
+        check_combination_options(&api, &q).await;
         assert_eq!(q["routes"][0]["edges"][0]["pool_id"], first.pool_id);
         assert_eq!(q["routes"][0]["edges"][1]["pool_id"], last_pool.pool_id);
         assert_eq!(q["quality"]["pathPolicy"]["lfj-lb-v21"], LFJ_SINGLE);
@@ -817,6 +1039,7 @@ async fn archived_avalanche_lfj_v3_multihop() {
     if let Some(path) = std::env::var_os("XONE_AVALANCHE_OUTPUT") {
         write_archive(path, &Value::Array(rows));
     }
+    export_options(&api, "avalanche").await;
 }
 
 #[tokio::test]
@@ -875,7 +1098,8 @@ async fn archived_bsc_lm_with_synthetic_pair() {
     pair.token0.clone_from(&lm.token1);
     pair.token1 = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1".into();
     align_pair(&mut pair, &lm);
-    check_context_path(lm, pair).await;
+    let api = check_context_path(lm, pair).await;
+    export_options(&api, "bsc-lm-synthetic-pair").await;
 }
 
 #[tokio::test]
@@ -900,6 +1124,9 @@ async fn mixed_pair_v3_matches_both_hop_orders_and_competes_with_direct() {
                 .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
                 .await
                 .unwrap();
+            if !reverse {
+                check_combination_options(&path, &quote).await;
+            }
             assert_eq!(quote["requiredSellAmount"], input.to_string());
             assert_eq!(quote["unusedInputBudget"], (10_000 - input).to_string());
             assert_eq!(quote["routes"].as_array().unwrap().len(), 1);

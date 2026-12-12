@@ -7,7 +7,45 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from bank_grid_parity import GENERATIONS
+from bank_grid_parity import GENERATIONS, QUOTE_VIEW, SNAPSHOT, canonical, validate_grid
+
+
+def verify_generations(grid, snapshot):
+    """Reconstruct partition hashes from the fixed Bank, independent of Router quotes."""
+    families = {'raydium-cpmm-creator': 'raydium', 'raydium-clmm-static': 'rayclmm',
+                'orca-whirlpools-static': 'orca'}
+    reference = snapshot['reference']
+    if canonical(snapshot) != SNAPSHOT or canonical(reference) != QUOTE_VIEW:
+        raise AssertionError('wrong Bank or quote view')
+    for version in (40, 41, 42, 43):
+        expected = {}
+        # The pinned fixture has one pool per protocol/adapter partition.
+        for pool in snapshot['pools']:
+            protocol, adapter = pool['protocol'], pool['adapter_version']
+            caps = dict(schemaVersion=1, modelVersion=f'xone-protocol-capabilities/{version}',
+                        protocol=protocol, adapterVersion=adapter, family=families[protocol],
+                        quoteModes=['EXACT_IN', 'EXACT_OUT'], tokenBehavior=pool['token_behavior'],
+                        requiresFundsContext=False, exactOutRouteScope='SINGLE_POOL_ORDERED_ALLOCATION',
+                        executionPreparation=True, executionRouteScope='SINGLE_POOL_SINGLE_ROUTE',
+                        unsignedTransaction=True, rpcSimulation=True, accountCreation=True,
+                        nativeFunding=True, nativeSolTrading=False, independentSimulation=True,
+                        walletSubmission=True, independentProductionVerification=False,
+                        productionReady=False, executionBlocker=None)
+            if version == 43:
+                caps['exactOutCombinations'] = []
+            expected[protocol] = canonical(dict(
+                schemaVersion=1, parentViewId=QUOTE_VIEW, reference=reference, protocol=protocol,
+                adapterVersion=adapter, stateHash=canonical([pool]), graphVersion=1, capabilities=caps))
+        if expected != GENERATIONS[version]:
+            raise AssertionError(f'wrong protocol commitments for v{version}')
+        # Exercise generation selection without rerunning native math for each version.
+        candidate = deepcopy(grid)
+        for row in candidate['rows']:
+            views = row['response']['protocolViewIds']
+            for key in views:
+                views[key] = expected[key.split('@')[0]]
+        if validate_grid(candidate, snapshot) != (version, expected):
+            raise AssertionError(f'wrong generation for v{version}')
 
 
 def verify(directory, name, grid, snapshot, *, expected_error=None):
@@ -35,6 +73,7 @@ def verify(directory, name, grid, snapshot, *, expected_error=None):
 def main():
     source, snapshot = map(Path, sys.argv[1:])
     grid = json.loads(source.read_bytes())
+    verify_generations(grid, json.loads(snapshot.read_bytes()))
     rows = grid['rows']
     plans = grid.get('plan_replay', False)
     forged_error = 'plan binding mismatch' if plans else 'native amount mismatch'
