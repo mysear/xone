@@ -743,6 +743,10 @@ async function quoteIdentityMatches(q) {
     identity.solana_fee_binding={evidence_hash:ranking.selectedExecution.bindingHash,
       cost_adjustment_applied:ranking.costAdjustmentApplied};
   }
+  if (ranking?.solanaSingleRouteComparison!==undefined) {
+    if (!identity.solana_fee_binding || !await solanaComparisonMatches(q,ranking)) return false;
+    identity.solana_fee_binding.single_route_comparison_hash=await executionDigest(ranking.solanaSingleRouteComparison);
+  }
   if (q.verification?.level==='VERIFIED') {
     identity.verified_execution_block_hash=q.verification.executionContextBlockHash;
     identity[q.chainKey.startsWith('solana:')?'verified_solana_evidence_id':'verified_evm_evidence_id']=q.verification.evidenceId;
@@ -922,6 +926,129 @@ function swapBudgetMatches(q, budget, total) {
   const priority=(BigInt(limit)*BigInt(price)+999999n)/1000000n;
   return budget.computeUnitLimit===limit && budget.computeUnitPriceMicroLamports===price &&
     budget.priorityFeeLamports===String(priority) && priority<=BigInt(total);
+}
+
+// Single-hop executions have no route metadata. One multi-hop path is also
+// a single-route baseline. Never infer a split from the number of swaps.
+function solanaPathCount(execution) {
+  const {routeLegs:legs,routePathEnds:ends}=execution;
+  if (legs===undefined && ends===undefined && execution.routeIntermediateBalancesReconciled===undefined) return 1;
+  if (!Array.isArray(legs) || legs.length<2 || legs.length>8 || !Array.isArray(ends) ||
+      ends.at(-1)!==legs.length || execution.routeIntermediateBalancesReconciled!==true) return 0;
+  let start=0, input=0n, output=0n;
+  for (const end of ends) {
+    if (!Number.isInteger(end) || end<=start || end>legs.length ||
+        legs[start]?.sellToken!==execution.sellToken || legs[end-1]?.buyToken!==execution.buyToken) return 0;
+    for (let i=start;i<end;i++) {
+      const leg=legs[i];
+      if (!leg?.poolId || !leg.protocol || !leg.sellToken || !leg.buyToken ||
+          !unsigned64(leg.input) || !unsigned64(leg.output) || leg.input==='0' || leg.output==='0' ||
+          (i>start && (leg.sellToken!==legs[i-1].buyToken || leg.input!==legs[i-1].output))) return 0;
+    }
+    input+=BigInt(legs[start].input);
+    output+=BigInt(legs[end-1].output);
+    start=end;
+  }
+  return String(input)===execution.actualInput && String(output)===execution.actualOutput ? ends.length : 0;
+}
+
+function solanaComparisonFee(q,ranking,e) {
+  const {feeAtoms,feeBank:bank,tokenValuation:price}=e;
+  if (!unsigned64(feeAtoms) || bank.networkFeeLamports!==feeAtoms) return null;
+  if (e.routeLegs) {
+    if (!swapBudgetMatches({...q,routes:[{edges:e.routeLegs}]},bank,feeAtoms)) return null;
+  } else if (bank.computeUnitPriceMicroLamports!==undefined) {
+    // A direct execution doesn't carry its pool protocol. The only legal
+    // single-swap limits are CPMM's 200k and concentrated liquidity's 1.4M.
+    const units=bank.computeUnitLimit, micro=bank.computeUnitPriceMicroLamports;
+    if (![200000,1400000].includes(units) || !unsigned64(micro) ||
+        micro!==q.searchPolicyLimits.solanaComputeUnitPriceMicroLamports ||
+        bank.priorityFeeLamports!==String((BigInt(units)*BigInt(micro)+999999n)/1000000n) ||
+        BigInt(bank.priorityFeeLamports)>BigInt(feeAtoms)) return null;
+  }
+  const token=q.feeAdjustedAmount.token;
+  if (token==='So11111111111111111111111111111111111111112' &&
+      e[q.kind==='EXACT_OUT'?'sourceTokenProgram':'destinationTokenProgram']!=='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA') return null;
+  if (token==='native:solana:sol' || token==='So11111111111111111111111111111111111111112') {
+    return price==null ? BigInt(feeAtoms) : null;
+  }
+  const chosen=ranking.selectedExecution.tokenValuation, ratio=price?.ratios;
+  const block=q.snapshotRef.block;
+  if (!ratio || !chosen || ratio.token!==token || !sameJson(ratio,chosen.ratios) ||
+      !sameJson(ratio.anchor,{chain_key:q.chainKey,genesis_hash:e.genesisHash,block_number:block.number_or_slot,
+        block_hash:block.hash,parent_hash:block.parent_hash,timestamp_ms:block.timestamp_ms}) ||
+      ratio.authority!=='CONFIGURED_ORACLE_SIGNER_QUORUM' || ratio.priceTimePolicy!=='QUOTE_TIME_WITH_FINALIZED_BANK_ANCHOR' ||
+      ![ratio.observedAtMs,ratio.validUntilMs,price.pricedAtMs,block.timestamp_ms,q.validity?.expiresAtMs,price.publicationRevision].every(isHeight) ||
+      ratio.observedAtMs>block.timestamp_ms || price.pricedAtMs<block.timestamp_ms ||
+      ratio.validUntilMs<=price.pricedAtMs || ratio.validUntilMs<=q.validity.expiresAtMs ||
+      price.pricedAtMs!==chosen.pricedAtMs || !/^[a-f0-9]{64}$/.test(price.priceBookHash) || price.priceBookHash!==ranking.priceBookHash ||
+      price.publicationRevision!==ranking.publicationRevision || (ratio.publicationRevision??0)!==price.publicationRevision ||
+      !isAmount(ratio.tokenAtoms) || !isAmount(ratio.nativeAtoms) || ratio.nativeAtoms==='0' || ratio.tokenAtoms==='0') return null;
+  const denominator=BigInt(ratio.nativeAtoms);
+  const fee=(BigInt(feeAtoms)*BigInt(ratio.tokenAtoms)+denominator-1n)/denominator;
+  return price.feeTokenAtoms===String(fee) ? fee : null;
+}
+
+async function solanaComparisonMatches(q,ranking) {
+  const {selectedExecution:selected,candidateExecutions:candidates,solanaSingleRouteComparison:comparison}=ranking;
+  const b=q.executionBinding, out=q.kind==='EXACT_OUT', block=q.snapshotRef?.block;
+  if (!comparison || !b || !q.chainKey?.startsWith('solana:') || !block?.hash || !selected?.genesisHash ||
+      ranking.selectedPlanHash!==q.planHash || !candidates || Object.keys(candidates).length>16 || !sameJson(candidates[q.planHash],selected) ||
+      !sameJson(q.costs?.sourceEvidence,selected) || selected.planHash!==q.planHash ||
+      !Array.isArray(q.routes) || q.routes.length<2 || solanaPathCount(selected)!==q.routes.length ||
+      selected.actualInput!==q.consumedIn || selected.actualOutput!==q.grossBuyAmount ||
+      !q.feeAdjustedAmount?.rankingApplied || !quoteFeesMatch({...b,kind:b.mode},q) ||
+      (out && !unsigned64(q.buyAmount))) return false;
+  const expected=BigInt(q.feeAdjustedAmount.signedAmountAtoms);
+  let best=null, winner=null;
+  for (const [plan,e] of Object.entries(candidates)) {
+    if (!e || !/^[a-f0-9]{64}$/.test(plan) || e.planHash!==plan || e.quoteViewId!==q.quoteViewId ||
+        !sameJson(e.snapshotRef,q.snapshotRef) || e.genesisHash!==selected.genesisHash ||
+        e.quoteBankCoverage?.authority!=='OWNER_VERSIONED_QUOTE_ACCOUNTS' ||
+        e.feeBank?.slot!==block.number_or_slot || e.feeBank?.blockhash!==block.hash ||
+        e.feeBank.computeUnitPriceMicroLamports!==selected.feeBank?.computeUnitPriceMicroLamports ||
+        ['caller','recipient','sellToken','buyToken'].some(key=>!b[key] || e[key]!==b[key])) return false;
+    const {bindingHash,...body}=e;
+    if (bindingHash!==await executionDigest(body)) return false;
+    if (e.rejection!=null) {
+      if (e.rejection.sourceBankUnchanged!==true || e.actualInput!=null || e.actualOutput!=null ||
+          e.feeAtoms!=null || e.tokenValuation!=null) return false;
+      continue;
+    }
+    const paths=solanaPathCount(e);
+    if (!paths || !unsigned64(e.actualInput) || !unsigned64(e.actualOutput) ||
+        e.actualInput==='0' || e.actualOutput==='0' || (out ? e.targetOutput!==q.buyAmount ||
+          BigInt(e.actualOutput)<BigInt(q.buyAmount) || (e.routeLegs && e.actualOutput!==q.buyAmount)
+          : e.actualInput!==q.consumedIn || e.targetOutput!=null)) return false;
+    const fee=solanaComparisonFee(q,ranking,e);
+    if (fee===null) return false;
+    const score=out ? BigInt(e.actualInput)+fee : BigInt(e.actualOutput)-fee;
+    if (plan===q.planHash) winner=score;
+    if (out ? score<expected : score>expected) return false;
+    if (paths===1 && (!best || (score===best.score ? plan<best.plan :
+        out ? score<best.score : score>best.score))) best={plan,score,bindingHash};
+  }
+  if (!best || winner===null || String(winner)!==q.feeAdjustedAmount.signedAmountAtoms) return false;
+  return sameJson(comparison,{
+    scope:'EVALUATED_SAME_BANK_SOLANA_SINGLE_ROUTES',token:q.feeAdjustedAmount.token,
+    selectedPlanHash:q.planHash,selectedEvidenceHash:selected.bindingHash,singlePlanHash:best.plan,
+    singleEvidenceHash:best.bindingHash,selectedObjectiveAtoms:String(winner),singleObjectiveAtoms:String(best.score),
+    improvementAtoms:String(out ? best.score-winner : winner-best.score),
+  });
+}
+
+export async function solanaSingleRouteRows(fields,q) {
+  const comparison=q.quality?.costRanking?.solanaSingleRouteComparison;
+  if (!comparison || q.chainKey!==fields.chainKey || !q.validity ||
+      ['caller','recipient','sellToken','buyToken'].some(key=>fields[key]!==q.executionBinding?.[key]) ||
+      !quoteFeesMatch(fields,q) || !await quoteIdentityMatches(q)) return [];
+  const out=q.kind==='EXACT_OUT';
+  return [
+    [out?'本次已计价单路径最低含费输入':'本次已计价单路径最高扣费后输出',
+      `${comparison.singleObjectiveAtoms}（最小单位，同一 Bank）`],
+    ['拆单与最佳单路径对比',comparison.improvementAtoms==='0'?'计入网络费后持平':
+      `计入网络费后${out?'少付':'多收'} ${comparison.improvementAtoms}（最小单位）`],
+  ];
 }
 
 export function solanaPriorityText(budget) {

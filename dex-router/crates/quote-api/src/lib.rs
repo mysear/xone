@@ -1219,7 +1219,6 @@ impl Api {
         let route_settlement_hash = route_settlements.as_ref()
             .map(|settlements| exact_in_settlement_hash(&plan.plan_hash, settlements))
             .transpose()?;
-        candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
         let protocol_view_ids = view.protocol_bindings(
             plan.allocation
                 .routes
@@ -1264,21 +1263,24 @@ impl Api {
             response["quality"]["singleRouteBaseline"] = baseline;
         }
         let shared_basis = shared.publish(&mut response["quality"])?;
-        if let Some(ranking) = cost_ranking {
+        if let Some(mut ranking) = cost_ranking {
             if expires <= now_ms() {
                 return Err(err("QUOTE_EXPIRED"));
             }
             if ranking["simulationBudgetExhausted"] == true {
                 response["quality"]["budgetExhausted"] = true.into();
             }
-            candidate_costs::disclose(
+            if let Some(comparison) = candidate_costs::disclose(
                 &mut response,
                 &ranking,
                 &plan.context,
                 &plan.plan_hash,
                 &plan.allocation.sell_amount,
                 &plan.allocation.gross_buy_amount,
-            )?;
+            )? {
+                ranking["solanaSingleRouteComparison"] = comparison;
+            }
+            candidate_costs::bind_solana_fee(&mut identity, Some(&ranking))?;
             let off_grid = response["quality"]["allocationSearch"]["offGridEvaluations"].is_number();
             response["quality"]["optimalityClaim"] =
                 match (ranking["costAdjustmentApplied"] == true, off_grid) {

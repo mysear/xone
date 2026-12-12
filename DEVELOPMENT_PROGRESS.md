@@ -1826,6 +1826,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [优化器和报价接口](integration/artifacts/local/quote-round196.m4wrrr/asuite196.log) 与上述 SBF 回放合计 274 项通过、8 项默认忽略。[前端](integration/artifacts/local/quote-round196.m4wrrr/afront196.log) 74 项通过。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
 
+### 最佳兑换量第六十八轮（2026-12-13）
+
+按 §23.9 补齐 [Solana 拆单与单路径的费用后对照](dex-router/crates/quote-api/src/candidate_costs/solana_baseline.rs)。按同一 Bank 上各候选的模拟收付与整笔消息费用复算，筛出已成功计价的最佳单路径，多跳单路径也参与比较。拆单胜出时，报价 ID 绑定比较结果、两份计划哈希及执行证据哈希。[前端](frontend/src/model.js) 复核后显示多收或少付的最小单位数。单路径胜出、没有可比单路径或整批按毛额排序时不显示收益。
+
+[本地 Raydium 双池原程序回放](integration/artifacts/local/quote-round197.RQOaMr/abank197.log) 固定金额 5,000,000。无优先费时 ExactIn 拆单多收 1,028,247，ExactOut 少付 1,136,634。把额外优先费设在毛额差下方 1 lamport 时，ExactIn 净得 67,761,554，单路径 67,761,553。ExactOut 含费支出 74,690,019，单路径 74,690,020。把额外优先费提高 2 lamports，两种模式都改选单路径。费用 slot 超前时保留毛额回退。仅对本次已执行的候选成立，未广播交易。
+
+[报价组件](integration/artifacts/local/quote-round197.RQOaMr/asuite197.log) 与上述回放合计 220 项通过、8 项默认忽略。[前端](integration/artifacts/local/quote-round197.RQOaMr/afront197.log) 77 项通过。[联调](integration/artifacts/local/quote-round197.RQOaMr/abridge197.log) 用接口返回的 6 份实际报价检查前端费用和执行绑定，拒绝 28 份变异。链与池展示元数据从报价执行步骤构造。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

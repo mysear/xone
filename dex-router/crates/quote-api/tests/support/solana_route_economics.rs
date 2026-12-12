@@ -3,6 +3,8 @@
 use super::{call, number, same_bank, wallet_worker, Bank};
 #[path = "solana_busy.rs"]
 pub(crate) mod busy;
+#[path = "solana_single_comparison.rs"]
+mod single_comparison;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -140,6 +142,7 @@ async fn quote_pair(split: bool, exact_out: bool, price: u64) -> Value {
     assert_eq!(selected["actualInput"], quote["consumedIn"]);
     assert_eq!(selected["actualOutput"], quote["grossBuyAmount"]);
     assert_eq!(selected["retainedRentNative"], "0");
+    single_comparison::verify(&quote, &req, split, price);
     if !split || price > 0 {
         assert_eq!(quote["verification"]["level"], "VERIFIED");
         assert_eq!(quote["verification"]["success"], true);
@@ -243,7 +246,7 @@ async fn quote_pair(split: bool, exact_out: bool, price: u64) -> Value {
         // fee context. FAST must abandon net ranking for the entire request.
         *bank.mode.lock().unwrap() = "candidate_single_fee_ahead".into();
         req["verification"] = "FAST".into();
-        let fallback = call(&api, path, req).await;
+        let fallback = call(&api, path, req.clone()).await;
         let fallback_rank = &fallback["quality"]["costRanking"];
         assert_eq!(fallback["routes"].as_array().unwrap().len(), 2);
         assert_eq!(fallback_rank["costAdjustmentApplied"], false);
@@ -256,6 +259,7 @@ async fn quote_pair(split: bool, exact_out: bool, price: u64) -> Value {
         let same_slot = &fallback_rank["selectedExecution"];
         assert_eq!(same_slot["routePathEnds"], json!([1, 2]));
         assert_eq!(same_slot["snapshotRef"], selected["snapshotRef"]);
+        single_comparison::verify(&fallback, &req, split, price);
     }
     for task in [rpc, owner] {
         task.abort();

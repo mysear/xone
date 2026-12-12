@@ -673,7 +673,6 @@ impl Api {
             }
         let mut identity =
             json!({"request_hash":request_hash,"expires":expires});
-        candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
         let mut path_policy = BTreeMap::from([
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
             ("pancake-v1", "WALLET_FREE_SIMPLE_PATH"),
@@ -815,21 +814,24 @@ impl Api {
             "validity": {"expiresAtMs": expires, "canonicalEpoch": view.reference.canonical_epoch},
             "quality": quality
         });
-        if let Some(ranking) = cost_ranking {
+        if let Some(mut ranking) = cost_ranking {
             if expires <= now_ms() {
                 return Err(err("QUOTE_EXPIRED"));
             }
             if ranking["simulationBudgetExhausted"] == true {
                 response["quality"]["budgetExhausted"] = true.into();
             }
-            candidate_costs::disclose(
+            if let Some(comparison) = candidate_costs::disclose(
                 &mut response,
                 &ranking,
                 &plan.context,
                 &plan.plan_hash,
                 &plan.allocation.required_input,
                 plan.allocation.gross_output(),
-            )?;
+            )? {
+                ranking["solanaSingleRouteComparison"] = comparison;
+            }
+            candidate_costs::bind_solana_fee(&mut identity, Some(&ranking))?;
             if ranking["costAdjustmentApplied"] == true {
                 response["quality"]["optimalityClaim"] =
                     candidate_costs::fee_claim(&ranking, optimized.off_grid_evaluations > 0).into();

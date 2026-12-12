@@ -407,6 +407,8 @@ Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 
 
 在 `quality.costRanking` 中，`candidateExecutions` 按计划哈希保存已执行候选。一次交易中的多条路径共用一笔消息网络费。ExactIn 按实际到账减去折算费用取最大值，ExactOut 按实际支出加上折算费用取最小值。中间账户留存租金单列。只有 `costAdjustmentApplied` 为真时才能将排序解释为已计入网络费，范围限于本次搜索中参与比较的候选。
 
+拆单按净额胜出且同批有已成功计价的单路径时，`quality.costRanking.solanaSingleRouteComparison` 给出最佳单路径与所选拆单的费用后金额。单路径可以包含多跳。单路径净额相同时取计划哈希字典序最小的一条。ExactIn 的 `improvementAtoms` 等于拆单净到账减去单路径净到账，ExactOut 则等于单路径含费支出减去拆单含费支出。金额均以 `token` 的最小单位表示。两份计划及执行证据的哈希随对照结果绑定到 `quoteId`。预算截断时，未评估的候选不参与比较。
+
 复核选案时，将 `selectedExecution` 中的 `routeLegs` 依次对应到报价路径，`routePathEnds` 记录各条路径结束处的累计跳数。例如第一条路径两跳、第二条路径一跳时，边界为 `[2, 3]`。总收付相同仍需逐跳核对金额，且中间余额须已核平。Orca 原生两跳还需核对中间代币转账费、金库扣款和实际到账。
 
 在已配置 `test/contracts/sbf-runtime/rpc-capture.json` 及本地运行时的环境中，从 `dex-router` 目录执行下列命令。SBF worker 嵌入 Rust 构建，改动后须通过 Cargo 重新构建测试目标。
@@ -417,6 +419,8 @@ RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --test solana_nati
 ```
 
 测试用受控双池执行原 Raydium CPMM 与 SPL Token 程序。两跳用例核对中间账户的原有余额、`VERIFIED` 报价和 `/prepare` 的交易摘要。拆单用例先以 5,000 lamports 基础网络费测量毛额优势，再将额外优先费设在该差值上下各 1 lamport，核对 ExactIn、ExactOut 的最终净额及选案。报价所用的原程序在本地运行。未连接主网发送交易。
+
+设置 `XONE_SOLANA_COMPARISON_DIR` 可导出双池测试的请求和报价。每个文件包含 `request` 和 `quote` 两个字段。两种模式各有三份结果，`split` 为拆单胜出 1 个原子单位，`single` 为单路径胜出，`fallback` 为单路径费用所在的 slot 超前、整批回退到毛额排序。只有 `split` 包含单路径对照。
 
 在 Unix 上，以上命令还会运行 `solana_route_economics::busy`。测试用临时运行时清单将 SBF 并发设为 1，在第四次 Bank 见证返回前让第二个请求占用名额。检查首个请求保留三份已执行的计价结果，再释放名额并用原请求复验四份结果。附加 `--nocapture` 可查看两种模式的毛额、费用和目标值。
 
