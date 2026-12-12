@@ -26,6 +26,7 @@ pub const MAX_LOCAL_SPLIT_MERGES: usize = MAX_SPLITS * (MAX_SPLITS - 1);
 pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
 pub const MAX_OFF_GRID_CONFLICT_RETRIES: usize = 4;
 pub const MAX_SHARED_CAPACITY_ORDERS: usize = 8;
+pub const MAX_SHARED_PAIR_ATOMS: usize = 128;
 pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
@@ -109,6 +110,47 @@ pub(super) fn shared_pool_pairs<'a>(
         access.push(resources);
     }
     Ok(pairs)
+}
+
+/// A shared pool's second fill depends on the first fill's rounded state.
+/// After ordinary refinement, cover the remaining small two-path splits even
+/// when no split beat a whole order on the grid. Callers drain the ordinary
+/// queue first so every entry in `seen` has already had its turn.
+pub(super) fn remaining_shared_pair_splits<'a>(
+    pools: &'a [Pool],
+    paths: impl ExactSizeIterator<Item = &'a [Edge]>,
+    total: &Amount,
+    parts: usize,
+    first_only: &[bool],
+    seen: &BTreeSet<Vec<(usize, BigUint)>>,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<(usize, BigUint)>>> {
+    let Some(n) = total.0.to_usize() else {
+        return Ok(Vec::new());
+    };
+    if paths.len() != 2 || n <= parts || n > MAX_SHARED_PAIR_ATOMS
+        || shared_pool_pairs(pools, paths, 1, |_, _| true, &check)?.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let mut plans = Vec::new();
+    for left in 1..n {
+        check()?;
+        let amount = BigUint::from(left);
+        if grid_boundary(total, parts, &amount).is_some() {
+            continue;
+        }
+        for (first, second) in [(0, 1), (1, 0)] {
+            if first_only.get(second) == Some(&true) {
+                continue;
+            }
+            let plan = vec![(first, amount.clone()), (second, BigUint::from(n - left))];
+            if !seen.contains(&plan) {
+                plans.push(plan);
+            }
+        }
+    }
+    Ok(plans)
 }
 
 pub(super) fn balanced_shared_pair_plans<'a>(
@@ -2988,6 +3030,13 @@ fn optimize_inner<'a>(
         if off_grid.len() == 0 && !postponed.is_empty() {
             off_grid = std::mem::take(&mut postponed).into_iter();
             solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, Some(&mut completed))?;
+        }
+        if grid_exhaustive && off_grid.len() == 0 && solver.execution.refinement_until.is_some() {
+            off_grid = remaining_shared_pair_splits(
+                pools, paths.iter().map(|path| path.edges.as_slice()), input, limits.parts,
+                &[], &off_grid_seeds, || solver.check_time(),
+            )?.into_iter();
+            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
         Ok(())
     });

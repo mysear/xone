@@ -286,3 +286,166 @@ fn shared_exact_out_preserves_the_remainder_on_the_route_that_runs_first() {
     assert_eq!(routes[1].output_target(), &amount(50));
     assert_eq!(result.allocation.required_input, amount(149));
 }
+
+// Independent two-hop arithmetic for the reserve-only V2 fixture. The two
+// branches share pair 2, so reusing its opening reserves would inflate a split.
+fn replay(
+    mut reserves: [(u64, u64); 3],
+    prefix: bool,
+    exact_out: bool,
+    first: usize,
+    shard: u64,
+) -> Option<u64> {
+    let mut score = 0;
+    for (branch, mut quantity) in [(first, shard), (1 - first, 61 - shard)] {
+        if quantity == 0 {
+            continue;
+        }
+        let mut edges = if prefix { [2, branch] } else { [branch, 2] };
+        if exact_out {
+            edges.reverse();
+        }
+        for index in edges {
+            let (x, y) = reserves[index];
+            let (dx, dy) = if exact_out {
+                (
+                    (1000 * x * quantity).div_ceil(997 * (y - quantity)),
+                    quantity,
+                )
+            } else {
+                (quantity, 997 * quantity * y / (1000 * x + 997 * quantity))
+            };
+            if dx == 0 || dy == 0 {
+                return None;
+            }
+            reserves[index] = (x + dx, y - dy);
+            quantity = if exact_out { dx } else { dy };
+        }
+        score += quantity;
+    }
+    Some(score)
+}
+
+#[test]
+fn shared_prefix_and_suffix_reach_the_integer_oracle_in_each_direction() {
+    for (prefix, reserves, expected) in [
+        (
+            false,
+            [(416, 486), (428, 404), (349, 255)],
+            [(38, 37), (118, 119)],
+        ),
+        (
+            true,
+            [(260, 232), (325, 332), (374, 501)],
+            [(60, 59), (62, 64)],
+        ),
+    ] {
+        let mut pairs = pools([reserves[0], reserves[1], (1, 1), reserves[2]]);
+        pairs.remove(2);
+        if prefix {
+            for (i, pool) in pairs.iter_mut().enumerate() {
+                let token = if i == 2 { 1 } else { 2 };
+                pool.token0 = format!("0x{token:040x}");
+                pool.token1 = format!("0x{:040x}", token + 1);
+            }
+        }
+        let sell = format!("0x{:040x}", 1);
+        let buy = format!("0x{:040x}", 3);
+        let graph = Graph::build(&pairs).unwrap();
+        let total = amount(61);
+        let inputs = xone_routing::search(&graph, &pairs, &sell, &buy, &total, BUDGET).unwrap();
+        let outputs = xone_routing::exact_out::search(
+            &graph,
+            &pairs,
+            &sell,
+            &buy,
+            &total,
+            BUDGET,
+            SearchExecution {
+                max_pools_per_hop: None,
+                control: None,
+                funds: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(inputs.candidates.len(), 2);
+        assert_eq!(outputs.candidates.len(), 2);
+        for exact_out in [false, true] {
+            let mut oracle = Vec::new();
+            for first in 0..2 {
+                for shard in 1..=61 {
+                    if let Some(score) = replay(reserves, prefix, exact_out, first, shard) {
+                        oracle.push((score, first, shard));
+                    }
+                }
+            }
+            oracle.sort_by_key(|&(score, _, _)| if exact_out { score } else { u64::MAX - score });
+            let (score, first, shard) = oracle[0];
+            assert_ne!(score, oracle[1].0);
+            let grid = oracle
+                .iter()
+                .find(|(_, _, n)| [15, 30, 45, 61].contains(n))
+                .unwrap();
+            assert_eq!((score, grid.0), expected[usize::from(exact_out)]);
+            for max_evaluations in [121, 122] {
+                let limits = OptimizationLimits {
+                    max_evaluations,
+                    ..LIMITS
+                };
+                let end = Instant::now() + Duration::from_secs(10);
+                let branch = usize::from(prefix);
+                let (evaluations, extra, pending, truncated) = if exact_out {
+                    let q = exact_out::optimize_with_refinement_cutoff(
+                        &pairs,
+                        &outputs.candidates,
+                        &total,
+                        &amount(1000),
+                        limits,
+                        execution(),
+                        end,
+                    )
+                    .unwrap();
+                    if max_evaluations == 122 {
+                        assert_eq!(q.allocation.required_input, amount(score));
+                        let route = &q.allocation.routes[0];
+                        assert_eq!(route.edges[branch].pool_id, pairs[first].pool_id);
+                        assert_eq!(route.output_target(), &amount(shard));
+                    }
+                    (
+                        q.evaluations,
+                        q.off_grid_evaluations,
+                        q.off_grid_pending,
+                        q.budget_exhausted,
+                    )
+                } else {
+                    let q = optimize_with_refinement_cutoff(
+                        &pairs,
+                        &inputs.candidates,
+                        &total,
+                        &Amount::zero(),
+                        limits,
+                        execution(),
+                        end,
+                    )
+                    .unwrap();
+                    if max_evaluations == 122 {
+                        assert_eq!(q.allocation.gross_buy_amount, amount(score));
+                        let route = &q.allocation.routes[0];
+                        assert_eq!(route.path.edges[branch].pool_id, pairs[first].pool_id);
+                        assert_eq!(route.amount_in, amount(shard));
+                    }
+                    (
+                        q.evaluations,
+                        q.off_grid_evaluations,
+                        q.off_grid_pending,
+                        q.budget_exhausted,
+                    )
+                };
+                assert_eq!(evaluations, max_evaluations);
+                assert_eq!(extra, evaluations - 8);
+                assert_eq!(pending, 122 - evaluations);
+                assert_eq!(truncated, pending != 0);
+            }
+        }
+    }
+}

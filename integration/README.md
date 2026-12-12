@@ -104,6 +104,21 @@ python3.11 "$tools/enriched_grid_test.py" "$out/fixed_enriched_plan_grid.json" "
 
 三池回放读取代币余额、储备、最后更新时间、累计价格和锁。两份 Ethereum 归档缺少池的工厂存储槽，使用已固定的创建代码哈希、工厂和代币顺序复算 CREATE2 地址。BSC 读取池的工厂地址。完整回放保留 9 个原始池快照，另对这 3 个池及 Base、OP 两个波动池生成带独立标记的派生快照。结果只用于离线对照，不能代替正常解析进程出具的快照。
 
+### Ethereum 同块双跳对照
+
+沿用前文的 `XONE_GRID_REPORTS`、`XONE_GRID_PAIRS` 和 `RUST_MIN_STACK`。仅需两份 Ethereum 报告及生成三池证据所用的归档。使用新的输出目录避免覆盖已有证据。
+
+```sh
+out=$(mktemp -d "$PWD/integration/artifacts/local/eth-multihop.XXXXXX")
+(
+  cd dex-router || exit 1
+  XONE_GRID_OUTPUT="$out/fixed_eth_multihop_grid.json" cargo test --locked -p xone-quote-api --test launch_grid fixed_eth_multihop_grid -- --ignored --exact
+) &&
+node integration/tools/acceptance/grid_v2_multihop.cjs "$out/fixed_eth_multihop_grid.json" "$XONE_GRID_REPORTS" "$out/multihop-vm.json"
+```
+
+将 Ethereum 高度 26511767 的 DAI/WETH 和 USDC/WETH 两池合为本地派生快照。两条方向都经 WETH 中转，分别固定卖出 100 个源代币和买入 100 个目标代币。ExactOut 另检查刚好够用的输入上限和少一个原子单位的请求。离线执行使用原池代码与标准代币模型，未签名或广播。
+
 ## 逐链状态年龄上限
 
 三个服务的配置文件都支持在 `chains` 的单条链上填写 `max_state_age_ms`。单位为毫秒，取值为 1 到 315360000000 的整数。省略时沿用全局值，显式填写 `null` 或 0 会导致配置校验失败。

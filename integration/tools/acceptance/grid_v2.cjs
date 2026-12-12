@@ -56,13 +56,13 @@ contract Probe {
     }
 }`;
 
-function compile() {
+function compile(extra = '') {
   const pin = require('../../config/r01-evm-helper-compiler.json');
   const file = path.join(ROOT, pin.blob.path);
   assert.equal(sha(fs.readFileSync(file)), pin.blob.sha256);
   const compiler = runtime('solc/wrapper')(require(file));
   const output = JSON.parse(compiler.compile(JSON.stringify({
-    language: 'Solidity', sources: {'Probe.sol': {content: source}},
+    language: 'Solidity', sources: {'Probe.sol': {content: source + extra}},
     settings: {optimizer: {enabled: true, runs: 200}, evmVersion: 'paris',
       outputSelection: {'*': {'*': ['abi', 'evm.deployedBytecode']}}},
   })));
@@ -222,7 +222,7 @@ async function main([input, directory, output]) {
   if (errors.length) process.exitCode = 1;
 }
 
-module.exports = {prestate, archiveSha256: id => archives[id][1]};
+module.exports = {prestate, archiveSha256: id => archives[id][1], compile, source, invariantError};
 
 if (require.main === module) main(process.argv.slice(2)).catch(err => {
   console.error(err.stack.slice(0, 1000));

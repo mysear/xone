@@ -167,7 +167,9 @@ async function main(args) {
   fs.writeFileSync(output, JSON.stringify({rows}) + '\n', {flag: 'wx'});
 }
 
-main(process.argv.slice(2)).catch(err => {
+module.exports = {balances};
+
+if (require.main === module) main(process.argv.slice(2)).catch(err => {
   console.error(err.stack.slice(0, 1000));
   process.exitCode = 1;
 });

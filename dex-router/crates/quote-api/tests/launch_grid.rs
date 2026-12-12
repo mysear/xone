@@ -16,8 +16,16 @@ use tower::ServiceExt;
 use xone_domain::Snapshot;
 use xone_quote_api::Api;
 
+#[path = "launch_grid/multihop.rs"]
+mod multihop;
 #[path = "launch_grid/verify.rs"]
 mod verify;
+
+#[tokio::test]
+#[ignore = "requires both Ethereum reports and XONE_GRID_PAIRS from grid_v2_balances.cjs --pairs"]
+async fn fixed_eth_multihop_grid() {
+    multihop::replay().await.unwrap();
+}
 
 type Check<T> = Result<T, String>;
 
@@ -28,7 +36,9 @@ fn load(path: &Path) -> Check<Value> {
 fn install(body: &Value, solana: bool) -> Check<Api> {
     let snapshot: Snapshot = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
     let chain = &snapshot.reference.block.chain_key;
-    if (solana && chain != "solana:localnet")
+    if !solana && snapshot.source == multihop::SOURCE {
+        multihop::validate(&snapshot)?;
+    } else if (solana && chain != "solana:localnet")
         || (!solana && (!chain.starts_with("evm:") || snapshot.pools.len() != 1))
     {
         return Err("unexpected archived chain or pool scope".into());

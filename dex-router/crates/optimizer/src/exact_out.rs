@@ -1930,6 +1930,13 @@ fn optimize_inner<'a>(
             off_grid = std::mem::take(&mut postponed).into_iter();
             solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, Some(&mut completed))?;
         }
+        if grid_exhaustive && off_grid.len() == 0 && solver.execution.refinement_until.is_some() {
+            off_grid = super::search::remaining_shared_pair_splits(
+                pools, paths.iter().map(|path| path.edges.as_slice()), output, limits.parts,
+                &solver.requires_first_route, &off_grid_seeds, || solver.check(),
+            )?.into_iter();
+            solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        }
         Ok(())
     });
     let (refinement_deadline_hit, work_exhausted) = solver
