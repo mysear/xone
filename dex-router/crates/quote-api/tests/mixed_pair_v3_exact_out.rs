@@ -33,6 +33,12 @@ fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
     cfg.config.api.quote_timeout_ms = 30000;
     let api = Api::new(cfg).unwrap();
     let mut snapshot = baseline(chain);
+    if let Some(state) = pools.iter().find_map(|p| p.pancake_bsc_lm.as_ref()) {
+        let block = &mut snapshot.reference.block;
+        block.number_or_slot = state.ledger.block_number;
+        block.hash.clone_from(&state.ledger.block_hash);
+        block.timestamp_ms = state.ledger.timestamp * 1000;
+    }
     snapshot.reference.scope_hash = scope_hash(&pools).unwrap();
     let mut versions: Vec<_> = pools.iter().map(|p| &p.adapter_version).collect();
     versions.sort();
@@ -41,6 +47,37 @@ fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
     snapshot.pools = pools;
     api.replica.install_baseline(snapshot).unwrap();
     api
+}
+
+fn bsc_lm() -> Pool {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/pancake-bsc4-exact-out.json"
+    ))
+    .unwrap();
+    let mut pool: Pool = serde_json::from_value(corpus["cases"][0]["pool"].clone()).unwrap();
+    pool.chain_key = "evm:56".into();
+    let (token0, token1) = (address(10), address(20));
+    pool.token0.clone_from(&token0);
+    pool.token1.clone_from(&token1);
+    let ledger = &mut pool.pancake_bsc_lm.as_mut().unwrap().ledger;
+    ledger.core.factory = v3::PANCAKE_V3_BSC_FACTORY.into();
+    ledger.core.factory_code_sha256 = v3::PANCAKE_V3_BSC_FACTORY_SHA256.into();
+    let chef = &mut ledger.master_chef;
+    chef.pool_token0 = token0;
+    chef.pool_token1 = token1;
+    chef.address = "0x556b9306565093c855aea9ae92a594704c2cd59e".into();
+    chef.code_sha256 = "00995b24b10370a4827f027d75a5e670dd0fba0e2bf67da3d39f718bced9e217".into();
+    ledger.lm.master_chef.clone_from(&chef.address);
+    pool
+}
+
+fn align_pair(pair: &mut Pool, lm: &Pool) {
+    let ledger = &lm.pancake_bsc_lm.as_ref().unwrap().ledger;
+    let swap = pair.v2.as_mut().unwrap().swap.as_mut().unwrap();
+    swap.bank_block_number = ledger.block_number;
+    swap.bank_block_hash.clone_from(&ledger.block_hash);
+    swap.bank_unix_timestamp = ledger.timestamp;
+    swap.block_timestamp_last = u32::try_from(ledger.timestamp - 2).unwrap();
 }
 
 fn pools(chain: &str) -> [Pool; 2] {
@@ -236,6 +273,141 @@ fn check_plan(req: &Value, q: &Value, factory: &str) {
     let mut bad = context;
     bad.recipient = factory.into();
     assert!(build(&bad, &allocation, &snapshot, policy).is_err());
+}
+
+// Single price interval, both directions. Round the price movement first,
+// then round the input delta and finally gross up for the pool fee.
+fn lm_input(pool: &Pool, reverse: bool, out: u64) -> u64 {
+    use num_bigint::BigUint;
+    use num_traits::ToPrimitive;
+    let core = &pool.pancake_bsc_lm.as_ref().unwrap().ledger.core;
+    let price = &core.sqrt_price_x96.0;
+    let liquidity = &core.liquidity.0;
+    let q = BigUint::from(1u8) << 96usize;
+    let ceil = |n: BigUint, d: &BigUint| (n + d - 1u8) / d;
+    let scaled = &q * liquidity;
+    let net = if reverse {
+        let next = ceil(&scaled * price, &(&scaled - price * out));
+        ceil((next - price) * liquidity, &q)
+    } else {
+        let delta = ceil(&q * out, liquidity);
+        ceil(&scaled * &delta, &(price * (price - &delta)))
+    };
+    (net.to_u64().unwrap() * 1_000_000).div_ceil(1_000_000 - pool.fee_numerator)
+}
+
+async fn check_lm_path(lm: Pool, peer: Pool) {
+    let pair = peer.v2.is_some();
+    let path = api(vec![lm.clone(), peer.clone()]);
+    let peer_input = |reverse, out| {
+        if pair {
+            pair_input("evm:56", reverse, out)
+        } else {
+            v3_input(out)
+        }
+    };
+    for reverse in [false, true] {
+        let mut req = request("evm:56", reverse);
+        req[if reverse { "buyToken" } else { "sellToken" }] = json!(lm.token0);
+        req[if reverse { "sellToken" } else { "buyToken" }] = json!(peer.token1);
+        let (input, mid) = if reverse {
+            let mid = lm_input(&lm, true, 1000);
+            (peer_input(true, mid), mid)
+        } else {
+            let mid = peer_input(false, 1000);
+            (lm_input(&lm, false, mid), mid)
+        };
+        req["maxSellAmount"] = json!(input.to_string());
+        let quote = path
+            .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(quote["requiredSellAmount"], input.to_string());
+        assert_eq!(quote["unusedInputBudget"], "0");
+        let route = &quote["routes"][0];
+        assert_eq!(
+            route["amounts"],
+            json!([input.to_string(), mid.to_string(), "1000"])
+        );
+        assert_eq!(route["edges"][usize::from(reverse)]["pool_id"], lm.pool_id);
+        let policy = if pair {
+            check_plan(&req, &quote, v3::PANCAKE_V3_BSC_FACTORY);
+            POLICY
+        } else {
+            assert_eq!(route["factory"], v3::PANCAKE_V3_BSC_FACTORY);
+            "SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING"
+        };
+        for protocol in [&lm.protocol, &peer.protocol] {
+            assert_eq!(quote["quality"]["pathPolicy"][protocol.as_str()], policy);
+        }
+        req["maxSellAmount"] = json!((input - 1).to_string());
+        assert_eq!(
+            path.quote_exact_out(serde_json::from_value(req).unwrap())
+                .await
+                .unwrap_err()
+                .0,
+            "EXACT_OUT_MAX_INPUT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bsc_lm_paths_match_integer_deltas_with_both_pancake_peers() {
+    let lm = bsc_lm();
+    let [mut pair, cl] = pools("evm:56");
+    pair.token0 = address(20);
+    pair.token1 = address(30);
+    align_pair(&mut pair, &lm);
+    check_lm_path(lm.clone(), pair).await;
+    check_lm_path(lm, cl).await;
+}
+
+#[tokio::test]
+async fn bsc_lm_paths_reject_unbound_deployments_and_role_aliases() {
+    let [_, cl] = pools("evm:56");
+    for change in 0..4 {
+        let mut peer = cl.clone();
+        let mut lm = bsc_lm();
+        let mut req = request("evm:56", false);
+        let state = lm.pancake_bsc_lm.as_mut().unwrap();
+        match change {
+            0 => state.ledger.master_chef.code_sha256 = "f".repeat(64),
+            1 => {
+                let digest = "f".repeat(64);
+                peer.v3.as_mut().unwrap().factory_code_sha256 = digest.clone();
+                state.ledger.core.factory_code_sha256 = digest;
+            }
+            2 => req["caller"] = json!(state.ledger.lm.address),
+            _ => req["recipient"] = json!(state.predecessors[0].address),
+        }
+        assert!(
+            api(vec![lm, peer])
+                .quote_exact_out(serde_json::from_value(req).unwrap())
+                .await
+                .is_err(),
+            "change {change}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires XONE_GRID_REPORTS with the archived BSC LM parser baseline"]
+async fn archived_bsc_lm_with_synthetic_pair() {
+    let path = std::path::PathBuf::from(std::env::var_os("XONE_GRID_REPORTS").unwrap())
+        .join("bsc-pancake-v3/report.json");
+    let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let lm: Pool =
+        serde_json::from_value(report["parser_baseline"]["body"]["pools"][0].clone()).unwrap();
+    assert_eq!(
+        lm.pancake_bsc_lm.as_ref().unwrap().ledger.block_number,
+        136166651
+    );
+    // Only LM is archived. This is not a same-block mainnet pair capture.
+    let [mut pair, _] = pools("evm:56");
+    pair.token0.clone_from(&lm.token1);
+    pair.token1 = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1".into();
+    align_pair(&mut pair, &lm);
+    check_lm_path(lm, pair).await;
 }
 
 #[tokio::test]
@@ -507,7 +679,18 @@ async fn mixed_splits_reprice_the_second_shared_v3_swap_at_the_first_swaps_q96_p
 #[tokio::test]
 async fn mixed_splits_match_atomic_oracle_for_each_order_and_shared_market() {
     for chain in CHAINS {
-        for shared in [Shared::Neither, Shared::Pair, Shared::Concentrated] {
+        let mut cases = vec![
+            (Shared::Neither, false),
+            (Shared::Pair, false),
+            (Shared::Concentrated, false),
+        ];
+        if chain == "evm:56" {
+            // At this size both 500 and 3000 ppm round to one fee unit.
+            // The balanced LM variant has even more liquidity, so the
+            // same out+2 replay applies to both visits to the shared pool.
+            cases.push((Shared::Concentrated, true));
+        }
+        for (shared, use_lm) in cases {
             for reverse in [false, true] {
                 let bsc = chain == "evm:56";
                 let mut best = u64::MAX;
@@ -525,10 +708,15 @@ async fn mixed_splits_match_atomic_oracle_for_each_order_and_shared_market() {
                     }
                 }
                 assert!(best < single, "{chain} {shared:?} {reverse}");
-                let pools = split_pools(chain, shared, reverse);
+                let mut pools = split_pools(chain, shared, reverse);
+                if use_lm {
+                    let lm = bsc_lm();
+                    align_pair(&mut pools[0], &lm);
+                    pools[2] = lm;
+                }
                 let factory = pools[1].v3.as_ref().unwrap().factory.clone();
                 let pair = pools[0].protocol.clone();
-                let v3 = pools[1].protocol.clone();
+                let protocols: Vec<_> = pools.iter().map(|p| p.protocol.clone()).collect();
                 let api = configured(pools, 2, 40);
                 let mut req = request(chain, reverse);
                 req["buyAmount"] = json!("40");
@@ -565,7 +753,7 @@ async fn mixed_splits_match_atomic_oracle_for_each_order_and_shared_market() {
                 assert_eq!(quote["requiredSellAmount"], best.to_string());
                 assert_eq!(quote["unusedInputBudget"], (10_000 - best).to_string());
                 let quality = &quote["quality"];
-                for protocol in [pair, v3] {
+                for protocol in protocols {
                     assert_eq!(
                         quality["pathPolicy"][protocol.as_str()],
                         "MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING"

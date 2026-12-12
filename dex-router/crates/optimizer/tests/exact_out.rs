@@ -164,6 +164,150 @@ fn funded_volatile_split_groups_only_complete_matching_deployments() {
 }
 
 #[test]
+fn independent_lm_and_uniswap_v3_legs_retain_general_split_support() {
+    let load = |corpus: &str| -> Pool {
+        let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
+        serde_json::from_value(cases["cases"][0]["pool"].clone()).unwrap()
+    };
+    let lm = load(include_str!("../../../test/contracts/pancake-bsc4-exact-out.json"));
+    let mut other = load(include_str!("../../../test/contracts/v3-exact-out.json"));
+    other.token0 = lm.token0.clone();
+    other.token1 = lm.token1.clone();
+    other.v3.as_mut().unwrap().factory = "0x0000000000000000000000000000000000000100".into();
+    let tokens = serde_json::json!([lm.token0, lm.token1]);
+    let pools = [lm, other];
+    let proposals = pools.each_ref().map(|pool| ExactOutProposal {
+        edges: path_edges(std::slice::from_ref(pool), &tokens),
+        amount_out: Amount(10u64.into()),
+    });
+    let funds = Funds {
+        sender: "0x0000000000000000000000000000000000000051",
+        recipient: "0x0000000000000000000000000000000000000052",
+    };
+    let allocation = evaluate_allocation(
+        &pools, &proposals, &Amount(20u64.into()), &Amount(1_000_000u64.into()), funds,
+    ).unwrap();
+    assert_eq!(allocation.routes.len(), 2);
+    assert!(!xone_routing::exact_out::uses_bsc_lm_paths(
+        allocation.routes.iter().map(|route| route.edges.as_slice())
+    ));
+}
+
+#[test]
+fn funded_shared_bsc_lm_replays_original_exact_out_ledger_after_each_prefix() {
+    use xone_domain::{v2_swap, v3};
+    use xone_routing::exact_out::evaluate_path;
+
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/pancake-bsc4-exact-out.json"
+    )).unwrap();
+    // Synthetic deployment bindings only. Leave all contract arithmetic,
+    // migration flags, observations and reward values from the vectors intact.
+    let bound = |value: &serde_json::Value| {
+        let mut pool: Pool = serde_json::from_value(value.clone()).unwrap();
+        pool.chain_key = "evm:56".into();
+        let ledger = &mut pool.pancake_bsc_lm.as_mut().unwrap().ledger;
+        ledger.core.factory = v3::PANCAKE_V3_BSC_FACTORY.into();
+        ledger.core.factory_code_sha256 = v3::PANCAKE_V3_BSC_FACTORY_SHA256.into();
+        ledger.master_chef.address = "0x556b9306565093c855aea9ae92a594704c2cd59e".into();
+        ledger.master_chef.code_sha256 =
+            "00995b24b10370a4827f027d75a5e670dd0fba0e2bf67da3d39f718bced9e217".into();
+        ledger.lm.master_chef = ledger.master_chef.address.clone();
+        pool
+    };
+    let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
+    let address = |id: u32| format!("0x{id:040x}");
+    let sender = address(51);
+    let recipient = address(52);
+    let funds = Funds { sender: &sender, recipient: &recipient };
+    for sequence in vectors["sequences"].as_array().unwrap() {
+        let lm = bound(&sequence["pool"]);
+        let ledger = &lm.pancake_bsc_lm.as_ref().unwrap().ledger;
+        let prefix = |id, a, b| {
+            let mut pool = with_even_reserves(&template, 1_000_000_000_000_000);
+            pool.chain_key = "evm:56".into();
+            pool.protocol = "pancake-v2".into();
+            pool.adapter_version = "pancake-v2/core-1".into();
+            pool.token0 = a;
+            pool.token1 = b;
+            pool.pool_id = address(id);
+            pool.fee_numerator = 25;
+            pool.fee_denominator = 10000;
+            let pair = pool.v2.as_mut().unwrap();
+            pair.factory = v2_swap::PANCAKE_FACTORY.into();
+            pair.code_sha256 = v2_swap::PANCAKE_PAIR_CODE_SHA256.into();
+            let swap = pair.swap.as_mut().unwrap();
+            swap.factory_code_sha256 = v2_swap::PANCAKE_FACTORY_CODE_SHA256.into();
+            swap.bank_block_number = ledger.block_number;
+            swap.bank_block_hash = ledger.block_hash.clone();
+            swap.bank_unix_timestamp = ledger.timestamp;
+            swap.block_timestamp_last = u32::try_from(ledger.timestamp - 1).unwrap();
+            pool
+        };
+        let pools = vec![
+            prefix(101, address(1), lm.token0.clone()),
+            prefix(102, address(1), address(2)),
+            prefix(103, address(2), lm.token0.clone()),
+            lm.clone(),
+        ];
+        let mut state = pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect::<BTreeMap<_, _>>();
+        let mut proposals = Vec::new();
+        let mut total = Amount::zero();
+        for (i, tokens) in [
+            serde_json::json!([address(1), lm.token0, lm.token1]),
+            serde_json::json!([address(1), address(2), lm.token0, lm.token1]),
+        ].iter().enumerate() {
+            let step = &sequence["steps"][i];
+            assert_eq!(step["zero_for_one"], true);
+            let edges = path_edges(&pools, tokens);
+            let amount_out: Amount = serde_json::from_value(step["target_output"].clone()).unwrap();
+            let quote = evaluate_path(&mut state, &edges, &amount_out, funds).unwrap();
+            assert_eq!(quote.amounts[edges.len()-1].to_string(), step["consumed_in"]);
+            assert_eq!(state[&lm.pool_id], bound(&step["expected_pool"]));
+            total.0 += &amount_out.0;
+            proposals.push(ExactOutProposal { edges, amount_out });
+        }
+        let run = |pools: &[Pool]| evaluate_allocation(
+            pools, &proposals, &total, &Amount(1_000_000_000_000u64.into()), funds,
+        );
+        let result = run(&pools).unwrap();
+        for (i, route) in result.routes.iter().enumerate() {
+            assert_eq!(route.amounts[route.edges.len()-1].to_string(), sequence["steps"][i]["consumed_in"]);
+        }
+        let mut invalid = pools.clone();
+        invalid[0].v2.as_mut().unwrap().swap.as_mut().unwrap().bank_block_number += 1;
+        assert_eq!(run(&invalid).unwrap_err().0, "BSC4_SNAPSHOT_BANK");
+
+        // A second registered LM pool has its own PID and migration chain.
+        let mut second = lm.clone();
+        second.token0 = address(1);
+        second.token1 = lm.token0.clone();
+        second.pool_id = address(201);
+        let second_data = &mut *second;
+        let s = second_data.pancake_bsc_lm.as_mut().unwrap();
+        s.ledger.lm.pool = second_data.pool_id.clone();
+        s.ledger.lm.address = address(202);
+        for (index, p) in s.predecessors.iter_mut().enumerate() {
+            p.address = address(203 + u32::try_from(index).unwrap());
+        }
+        let chef = &mut s.ledger.master_chef;
+        chef.pool_address = second_data.pool_id.clone();
+        chef.pool_token0 = second_data.token0.clone();
+        chef.pool_token1 = second_data.token1.clone();
+        chef.pool_pid = Amount(2u64.into());
+        let mut pair = [second, lm.clone()];
+        let edges = path_edges(&pair, &serde_json::json!([address(1), lm.token0, lm.token1]));
+        let replay = |pair: &[Pool]| {
+            let mut state = pair.iter().map(|p| (p.pool_id.clone(), p.clone())).collect();
+            evaluate_path(&mut state, &edges, &proposals[0].amount_out, funds)
+        };
+        replay(&pair).unwrap();
+        pair[0].pancake_bsc_lm.as_mut().unwrap().ledger.master_chef.weth = address(301);
+        assert_eq!(replay(&pair).unwrap_err().0, "PANCAKE_LM_SHARED_READONLY_CONFLICT");
+    }
+}
+
+#[test]
 fn funded_pancake_split_binds_disjoint_paths_to_one_bank_and_factory() {
     use xone_domain::v2_swap::{PANCAKE_FACTORY, PANCAKE_FACTORY_CODE_SHA256, PANCAKE_PAIR_CODE_SHA256};
     use xone_optimizer::exact_out::ordered_grid_scope_with_funds;

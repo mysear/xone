@@ -195,12 +195,21 @@ fn evaluate_allocation_candidate(
     } else {
         SplitFamily::General
     };
+    let lm_split = funds.filter(|_| {
+        proposals.len() > 1
+            && xone_routing::exact_out::uses_bsc_lm_paths(proposals.iter().map(|p| p.edges.as_slice()))
+    });
     let pair_chain = match family {
+        _ if lm_split.is_some() => Some("evm:56".to_owned()),
         SplitFamily::General | SplitFamily::DeployedV3(_) => None,
         SplitFamily::PancakeV2 => Some("evm:56".to_owned()),
         SplitFamily::Volatile { chain, .. } => Some(chain.to_owned()),
     };
-    if let Some(chain) = pair_chain.as_deref() {
+    if let Some(funds) = lm_split {
+        xone_routing::exact_out::validate_bsc_lm_combination(
+            &state, proposals.iter().flat_map(|p| &p.edges), funds,
+        )?;
+    } else if let Some(chain) = pair_chain.as_deref() {
         // Replay checks each path's block. Also bind disjoint paths to one bank.
         let mut bank = None;
         let mut timestamp = None;

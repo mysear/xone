@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::Instant,
 };
-use xone_domain::{err, Amount, Pool, Result};
+use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 
 pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V61";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
@@ -149,11 +149,6 @@ pub fn mixed_v2_v3_path(edges: &[Edge]) -> bool {
 /// These quotes have two separately pinned factories. They do not use the
 /// Uniswap V2-complete mixed executor or share its execution capability.
 pub fn funded_mixed_pair_v3_path(chain: &str, edges: &[Edge]) -> bool {
-    let v3 = match chain {
-        "evm:56" => "pancake-v3",
-        "evm:8453" | "evm:10" => "uniswap-v3",
-        _ => return false,
-    };
     if !(2..=8).contains(&edges.len()) {
         return false;
     }
@@ -161,7 +156,7 @@ pub fn funded_mixed_pair_v3_path(chain: &str, edges: &[Edge]) -> bool {
     for edge in edges {
         if single_pair_profile(chain, &edge.protocol) {
             pairs += 1;
-        } else if edge.protocol != v3 {
+        } else if !deployed_v3_profile(chain, &edge.protocol) {
             return false;
         }
     }
@@ -276,22 +271,133 @@ fn volatile_family(pool: &Pool) -> Result<crate::SplitFamily<'_>> {
     })
 }
 
+fn deployed_v3_profile(chain: &str, protocol: &str) -> bool {
+    matches!((chain, protocol),
+        ("evm:56", "pancake-v3" | BSC_LM) | ("evm:8453" | "evm:10", "uniswap-v3"))
+}
+
 pub fn deployed_v3_path(chain: &str, edges: &[Edge]) -> bool {
-    let protocol = match chain {
-        "evm:56" => "pancake-v3",
-        "evm:8453" | "evm:10" => "uniswap-v3",
-        _ => return false,
-    };
-    (1..=8).contains(&edges.len()) && edges.iter().all(|edge| edge.protocol == protocol)
+    (1..=8).contains(&edges.len())
+        && edges.iter().all(|edge| deployed_v3_profile(chain, &edge.protocol))
+}
+
+const BSC_CHEF: &str = "0x556b9306565093c855aea9ae92a594704c2cd59e";
+const BSC_CHEF_CODE: &str = "00995b24b10370a4827f027d75a5e670dd0fba0e2bf67da3d39f718bced9e217";
+
+/// Independent one-hop LM legs retain General compatibility unless the
+/// order also uses a Pancake V2 or plain Pancake V3 deployment.
+pub fn uses_bsc_lm_paths<'a>(paths: impl Iterator<Item = &'a [Edge]>) -> bool {
+    let (mut lm, mut pancake) = (false, false);
+    for edges in paths {
+        for edge in edges {
+            match edge.protocol.as_str() {
+                BSC_LM if edges.len() > 1 => return true,
+                BSC_LM => lm = true,
+                "pancake-v2" | "pancake-v3" => pancake = true,
+                _ => {}
+            }
+        }
+    }
+    lm && pancake
 }
 
 fn deployed_v3(pool: &Pool) -> bool {
+    let core = if pool.protocol == BSC_LM {
+        pool.pancake_bsc_lm.as_ref().map(|s| &s.ledger)
+            .filter(|s| s.master_chef.address == BSC_CHEF && s.master_chef.code_sha256 == BSC_CHEF_CODE)
+            .map(|s| &s.core)
+    } else {
+        pool.v3.as_ref()
+    };
     pool.token_behavior == "standard" && pool.token0 < pool.token1
-        && pool.v3.as_ref().is_some_and(|v3| {
+        && core.is_some_and(|v3| {
             mixed_v3_deployment(&pool.chain_key)
                 == Some((v3.factory.as_str(), v3.factory_code_sha256.as_str()))
                 && v3.implementation.is_empty()
         })
+}
+
+/// Bind the entire funded order before replay. MasterChef globals are shared,
+/// but each pool's reward accumulator and migration chain are independent.
+pub fn validate_bsc_lm_combination<'a>(
+    pools: &BTreeMap<String, Pool>,
+    edges: impl Iterator<Item = &'a Edge>,
+    funds: Funds<'_>,
+) -> Result<()> {
+    use xone_domain::{v2_swap::PANCAKE_FACTORY, v3::PANCAKE_V3_BSC_FACTORY};
+    let mut bank = None;
+    let mut timestamp = None;
+    let mut chef = None;
+    let mut tiers = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut internal = BTreeSet::from([PANCAKE_FACTORY, PANCAKE_V3_BSC_FACTORY, BSC_CHEF]);
+    let mut tokens = BTreeSet::new();
+    for edge in edges {
+        let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        if pool.chain_key != "evm:56" || pool.protocol != edge.protocol {
+            return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+        }
+        if !visited.insert(&pool.pool_id) {
+            continue;
+        }
+        for address in [&pool.pool_id, &pool.token0, &pool.token1] {
+            xone_domain::protocols::validate_address(address)?;
+            if address == xone_domain::singleton::ZERO_ADDRESS {
+                return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+            }
+        }
+        if !internal.insert(&pool.pool_id) {
+            return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+        }
+        tokens.extend([pool.token0.as_str(), pool.token1.as_str()]);
+        let snapshot = if pool.protocol == "pancake-v2" {
+            let swap = pool.v2.as_ref().and_then(|pair| pair.swap.as_ref())
+                .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
+            (swap.bank_block_number, &swap.bank_block_hash, swap.bank_unix_timestamp)
+        } else {
+            if !deployed_v3_profile("evm:56", &pool.protocol) || !deployed_v3(pool) {
+                return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+            }
+            if !tiers.insert((&pool.token0, &pool.token1, pool.fee_numerator)) {
+                return Err(err("EXACT_OUT_INVALID_PAIR_SPLIT"));
+            }
+            let Some(state) = &pool.pancake_bsc_lm else {
+                if let Some(oracle) = pool.v3.as_ref().and_then(|v| v.oracle.as_ref()) {
+                    if *timestamp.get_or_insert(oracle.bank_unix_timestamp) != oracle.bank_unix_timestamp {
+                        return Err(err("V3_ORACLE_SNAPSHOT_BANK"));
+                    }
+                }
+                continue;
+            };
+            let ledger = &state.ledger;
+            // validate_pool_dependencies already binds shared period inputs
+            // and PIDs. Only the additional cross-hop aliases remain here.
+            chef = Some(&ledger.master_chef);
+            if !internal.insert(&ledger.lm.address)
+                || state.predecessors.iter().any(|p| !internal.insert(&p.address))
+            {
+                return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+            }
+            (ledger.block_number, &ledger.block_hash, ledger.timestamp)
+        };
+        if *bank.get_or_insert(snapshot) != snapshot
+            || *timestamp.get_or_insert(snapshot.2) != snapshot.2
+        {
+            return Err(err("BSC4_SNAPSHOT_BANK"));
+        }
+    }
+    if let Some(chef) = chef {
+        if !internal.insert(&chef.position_manager) || chef.cake == chef.weth {
+            return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+        }
+        tokens.extend([chef.cake.as_str(), chef.weth.as_str()]);
+    }
+    if !tokens.is_disjoint(&internal) || internal.iter().chain(&tokens).any(|address| {
+        address.eq_ignore_ascii_case(funds.sender) || address.eq_ignore_ascii_case(funds.recipient)
+    }) {
+        return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+    }
+    Ok(())
 }
 
 /// A direct legacy quote can remain available without reserving split capacity.
@@ -310,7 +416,7 @@ pub fn split_family<'a>(
     }
     let pair = edges.iter().any(|edge| edge.protocol == "pancake-v2"
         || xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol));
-    if !pair && !edges.iter().all(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3")) {
+    if !pair && !edges.iter().all(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3" | BSC_LM)) {
         return Some(SplitFamily::General);
     }
     let fallback = (!pair).then_some(SplitFamily::General);
@@ -899,6 +1005,12 @@ fn replay_exact_out_attempt(
     }
     crate::validate_orca_two_hop_edges(edges)?;
     let mixed_pair = chain.filter(|key| funds.is_some() && funded_mixed_pair_v3_path(key, edges));
+    let lm_hops = funds.is_some() && edges.len() > 1 && chain == Some("evm:56")
+        && edges.iter().any(|e| e.protocol == BSC_LM)
+        && (mixed_pair.is_some() || deployed_v3_path("evm:56", edges));
+    if let Some(funds) = funds.filter(|_| lm_hops) {
+        validate_bsc_lm_combination(&pools, edges.iter(), funds)?;
+    }
     let mixed_v2_v3 = mixed_pair.is_some()
         || (chain.is_some_and(|key| key.starts_with("evm:"))
             && edges.len() <= 8 && mixed_v2_v3_path(edges));
@@ -980,7 +1092,7 @@ fn replay_exact_out_attempt(
     let pancake_hops = funds.is_some()
         && edges.len() > 1
         && chain.is_some_and(|key| funded_pancake_path(key, edges));
-    let funded_pair_hops = volatile_hops || pancake_hops || mixed_pair.is_some();
+    let funded_pair_hops = volatile_hops || pancake_hops || mixed_pair.is_some() || lm_hops;
     let mut pancake_bank = None;
     let mut mixed_timestamp = None;
     let mut volatile_identity = None;
@@ -1006,7 +1118,7 @@ fn replay_exact_out_attempt(
         {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if let Some(key) = mixed_pair {
+        if let Some(key) = mixed_pair.filter(|_| !lm_hops) {
             let (pair, v3) = mixed_pair_v3_factories(key)
                 .ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
             let implementation = volatile_deployment(key).map(|(_, address)| address);
@@ -1072,8 +1184,7 @@ fn replay_exact_out_attempt(
         }
         let curve = xone_domain::protocols::curve_exact_out(&pool.protocol);
         let curve_single_pool = curve && !launch_evm_estimate;
-        // The callback-funded CL templates have only been admitted for one
-        // physical pool. It cannot silently become a V2 or mixed multi-hop route.
+        // Only the deployment-checked BSC LM profile can use funded multi-hop.
         let singleton = singleton_family(&pool.protocol).is_some();
         let single_pool_evm = matches!(
             pool.protocol.as_str(),
@@ -1090,9 +1201,10 @@ fn replay_exact_out_attempt(
         if (single_pool_evm
             || solana_concentrated(&pool.protocol) && !launch_solana_estimate && !atomic_solana
             || !launch_evm_estimate
+                && !lm_hops
                 && matches!(
                     pool.protocol.as_str(),
-                    xone_domain::pancake_bsc_lm::PROFILE | xone_domain::pancake_lm::PROFILE
+                    BSC_LM | xone_domain::pancake_lm::PROFILE
                 )
             || (xone_domain::meteora::supports_profile(&pool.protocol)
                 && !meteora_estimate
@@ -1147,6 +1259,7 @@ fn replay_exact_out_attempt(
         if xone_protocol_math::v3::supports_exact_out(&pool.protocol)
             && !launch_evm_estimate
             && !mixed_v2_v3
+            && !lm_hops
             && edges.iter().any(|e| e.protocol != pool.protocol)
         {
             return Err(err("EXACT_OUT_V3_PATH_FAMILY_UNSUPPORTED"));

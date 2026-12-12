@@ -138,7 +138,15 @@ pub fn validate_candidate(context: &Context, allocation: &ExactOutAllocation, sn
 pub fn uses_pair_and_v3(chain: &str, allocation: &ExactOutAllocation) -> bool {
     let edges = || allocation.routes.iter().flat_map(|route| &route.edges);
     edges().any(|edge| xone_routing::exact_out::single_pair_profile(chain, &edge.protocol))
-        && edges().any(|edge| matches!(edge.protocol.as_str(), "uniswap-v3" | "pancake-v3"))
+        && edges().any(|edge| matches!(
+            edge.protocol.as_str(),
+            "uniswap-v3" | "pancake-v3" | xone_domain::pancake_bsc_lm::PROFILE
+        ))
+}
+
+/// Standalone LM pools retain their original single-pool deployment policy.
+pub fn uses_bsc_lm_paths(allocation: &ExactOutAllocation) -> bool {
+    xone_routing::exact_out::uses_bsc_lm_paths(allocation.routes.iter().map(|r| r.edges.as_slice()))
 }
 
 fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &SnapshotRef) -> Result<Amount> {
@@ -206,6 +214,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     let mut output = BigUint::from(0u8);
     let mut targeted = BigUint::from(0u8);
     let pair_v3_order = uses_pair_and_v3(&context.chain_key, allocation);
+    let lm_order = uses_bsc_lm_paths(allocation);
+    if lm_order && context.chain_key != "evm:56" {
+        return Err(err("EXACT_OUT_INVALID_PLAN"));
+    }
+    let strict_v3_order = pair_v3_order || lm_order;
     for route in &allocation.routes {
         let trident = route
             .edges
@@ -332,8 +345,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                             || xone_domain::orca::supports_swap_profile(&edge.protocol)
                             || matches!(
                                 edge.protocol.as_str(),
-                                xone_domain::pancake_bsc_lm::PROFILE
-                                    | "pancake-infinity-bin"
+                                "pancake-infinity-bin"
                                     | "uniswap-v4"
                                     | "pancake-infinity-cl"
                                     | "uniswap-v4-advanced"
@@ -398,7 +410,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             &context.chain_key,
             &route.edges,
         );
-        if pair_v3_order {
+        if strict_v3_order {
             let (pair, v3) = xone_routing::exact_out::mixed_pair_v3_factories(&context.chain_key)
                 .ok_or_else(|| err("EXACT_OUT_INVALID_PLAN"))?;
             let implementation = xone_routing::exact_out::volatile_deployment(&context.chain_key)
@@ -441,10 +453,10 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
             }
             let pair_edge = xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol);
-            if pair_v3_order || pair_edge {
+            if strict_v3_order || pair_edge {
                 validate_chain_address(&context.chain_key, &edge.pool_id)?;
                 if (strict_pair && pair_edge && !volatile_path && !pancake_path && !mixed_pair_v3)
-                    || ((volatile_path || pancake_path || pair_v3_order)
+                    || ((volatile_path || pancake_path || strict_v3_order)
                         && (route.tokens[index] == xone_domain::singleton::ZERO_ADDRESS
                             || edge.zero_for_one != (route.tokens[index] < edge.to)))
                     || (pancake_path && route.factory != v2_swap::PANCAKE_FACTORY)
@@ -512,6 +524,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             .iter()
             .any(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3"))
             && !mixed_v2_v3
+            && !(lm_order && xone_routing::exact_out::deployed_v3_path(&context.chain_key, &route.edges))
             && (solana
                 || route
                     .edges
@@ -654,10 +667,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     }
     // Per-route validation above binds the chain, token sequence and accounts.
     // Reuse the optimizer's cross-route identities for independently built plans.
-    if allocation.routes.len() > 1
-        && allocation.routes.iter().flat_map(|r| &r.edges).any(|edge| {
-            xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol)
-        })
+    if lm_order
+        || (allocation.routes.len() > 1
+            && allocation.routes.iter().flat_map(|r| &r.edges).any(|edge| {
+                xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol)
+            }))
     {
         xone_optimizer::exact_out::validate_pair_split(&context.chain_key, &allocation.routes)
             .map_err(|_| err("EXACT_OUT_INVALID_PLAN"))?;

@@ -38,7 +38,9 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 | --- | --- | --- |
 | Base | Aerodrome V2 波动池 | Uniswap V3 |
 | OP Mainnet | Velodrome V2 波动池 | Uniswap V3 |
-| BSC | 完整交换状态的 Pancake V2 | 普通 Pancake V3，不含 LM |
+| BSC | 完整交换状态的 Pancake V2 | 普通 Pancake V3、带奖励账本的 Pancake V3 LM（`pancake-v3-bsc-lm-v4`） |
+
+BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 
 两家工厂分别按链和协议校验。单协议路线的 `factory` 为对应工厂地址，跨协议路线的 `factory` 为空。多条路线共享池时，必须按返回顺序使用更新后的池状态。选中混合组合时，`quality.pathPolicy` 为两个协议标记相同的范围，单路为 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`，拆单为 `MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。
 

@@ -4,7 +4,7 @@ use xone_execution_plan::exact_out::{self as plan, ExactOutPlan, ENGINE};
 use xone_optimizer::exact_out::ExactOutAllocation;
 
 /// Recompute all pair labels when fee ranking replaces the original route set.
-pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 5] {
+pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 6] {
     use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
     use xone_routing::exact_out::{funded_pancake_path, funded_volatile_path};
 
@@ -35,17 +35,26 @@ pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'stati
         (VELODROME_VOLATILE_PROFILE, volatile(VELODROME_VOLATILE_PROFILE)),
         ("uniswap-v3", v3),
         ("pancake-v3", v3),
+        (xone_domain::pancake_bsc_lm::PROFILE, "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
     ];
-    if plan::uses_pair_and_v3(chain, &plan.allocation) {
-        let label = if routes.len() > 1 {
+    let label = if plan::uses_pair_and_v3(chain, &plan.allocation) {
+        if routes.len() > 1 {
             "MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING"
         } else {
             "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING"
-        };
-        for (protocol, scope) in &mut policies {
-            if routes.iter().flat_map(|route| &route.edges).any(|edge| edge.protocol == *protocol) {
-                *scope = label;
-            }
+        }
+    } else if plan::uses_bsc_lm_paths(&plan.allocation) {
+        if routes.len() > 1 {
+            "ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING"
+        } else {
+            v3
+        }
+    } else {
+        return policies;
+    };
+    for (protocol, scope) in &mut policies {
+        if routes.iter().flat_map(|route| &route.edges).any(|edge| edge.protocol == *protocol) {
+            *scope = label;
         }
     }
     policies
@@ -656,7 +665,6 @@ impl Api {
         let mut path_policy = BTreeMap::from([
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
             ("pancake-v1", "WALLET_FREE_SIMPLE_PATH"),
-            ("pancake-v3-bsc-lm-v4", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("pancake-v3-lm-context", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("aerodrome-slipstream", "WALLET_FREE_SINGLE_POOL_OR_BASE_MIXED_SIMPLE_PATH"),
             ("aerodrome-slipstream-context", "SINGLE_POOL_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"),
