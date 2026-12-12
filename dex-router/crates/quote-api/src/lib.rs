@@ -33,6 +33,7 @@ mod wrapped_funding;
 pub use exact_out::ExactOutRequest;
 mod local_simulation;
 mod peer_checkpoint;
+mod quote_budget;
 mod quote_verification;
 mod recovery_metrics;
 mod state_control;
@@ -617,15 +618,19 @@ impl Api {
         }
         Ok(())
     }
-    fn rate_limit(&self) -> Result<()> {
-        let mut rate = self.rate.lock().map_err(|_| err("RATE_LOCK"))?;
-        let window = now_ms() / 60000;
+    fn rate_limit(&self) -> std::result::Result<(), HttpError> {
+        let mut rate = self.rate.lock().map_err(|_| failure(err("RATE_LOCK")))?;
+        let now = now_ms();
+        let window = now / RATE_WINDOW_MS;
         if rate.0 != window {
             *rate = (window, 0);
         }
         if rate.1 >= self.config.config.api.requests_per_minute {
             self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-            return Err(err("RATE_LIMITED"));
+            return Err(HttpError {
+                quota_retry_after_secs: Some(quota_retry_after_secs(now)),
+                ..failure(err("RATE_LIMITED"))
+            });
         }
         rate.1 += 1;
         Ok(())
@@ -694,6 +699,7 @@ impl Api {
                 axum::http::header::AUTHORIZATION,
                 axum::http::header::CONTENT_TYPE,
             ])
+            .expose_headers([axum::http::header::RETRY_AFTER])
             .max_age(Duration::from_secs(600))
     }
     pub fn handler(&self) -> Router {
@@ -1384,6 +1390,7 @@ impl Api {
             )?);
         }
         cost_fallback::publish_amount(&mut cached.response, &cached.plan.context.buy_token)?;
+        quote_budget::publish(&mut cached.response["quality"]);
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         let quote_id = quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(
@@ -2106,7 +2113,43 @@ impl Drop for CancelOnDrop {
         self.0.store(true, Ordering::Relaxed);
     }
 }
-type HttpError = (StatusCode, Json<Value>);
+const RATE_WINDOW_MS: u64 = 60_000;
+
+fn quota_retry_after_secs(now_ms: u64) -> u64 {
+    (RATE_WINDOW_MS - now_ms % RATE_WINDOW_MS).div_ceil(1_000)
+}
+
+#[derive(Debug)]
+struct HttpError {
+    status: StatusCode,
+    body: Value,
+    quota_retry_after_secs: Option<u64>,
+}
+
+impl HttpError {
+    fn new(status: StatusCode, body: Value) -> Self {
+        Self {
+            status,
+            body,
+            quota_retry_after_secs: None,
+        }
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> axum::response::Response {
+        let mut response = (self.status, Json(self.body)).into_response();
+        if self.status == StatusCode::TOO_MANY_REQUESTS {
+            // Busy workers and permits have no fixed reset time.
+            let seconds = self.quota_retry_after_secs.unwrap_or(1);
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, seconds.into());
+        }
+        response
+    }
+}
+
 fn failure(e: xone_domain::Error) -> HttpError {
     let status = match e.0.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
@@ -2196,11 +2239,11 @@ fn failure(e: xone_domain::Error) -> HttpError {
         "NO_ROUTE" => StatusCode::NOT_FOUND,
         _ => StatusCode::BAD_REQUEST,
     };
-    (status, Json(json!({"error":e.0})))
+    HttpError::new(status, json!({"error":e.0}))
 }
 fn begin_quote(api: &Api, headers: &HeaderMap) -> std::result::Result<(), HttpError> {
     api.authorize(headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     api.metrics.requests.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -2390,7 +2433,7 @@ async fn build_transaction(
     let deadline =
         Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let mut request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
     if !valid_shared_candidate_request([
@@ -2606,9 +2649,9 @@ fn simulation_failure(error: local_simulation::Failure) -> HttpError {
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
     };
-    (
+    HttpError::new(
         status,
-        Json(json!({"error":error.code,"phase":error.phase,"usage":error.usage})),
+        json!({"error":error.code,"phase":error.phase,"usage":error.usage}),
     )
 }
 #[derive(Default, Deserialize)]
@@ -2685,7 +2728,7 @@ async fn simulate_transaction(
 ) -> std::result::Result<Json<Value>, HttpError> {
     let started = Instant::now();
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let deadline =
         started + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
     let simulation_request: SimulationRequest =
@@ -3636,7 +3679,7 @@ async fn native_publication(
     Json(command): Json<transaction_economics::PublicationCommand>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     api.native_publication(scope.chain_key.as_deref(), command)
         .await
         .map(Json)
@@ -3649,7 +3692,7 @@ async fn reload_native_valuation(
     Json(_request): Json<ReloadNativeValuation>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     api.native_publication(scope.chain_key.as_deref(), transaction_economics::PublicationCommand::Reload)
         .await.map(Json).map_err(failure)
 }
@@ -3802,6 +3845,84 @@ async fn shutdown() {
 #[cfg(test)]
 #[path = "../tests/support/evm_snapshot.rs"]
 mod evm_snapshot;
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[test]
+    fn retry_delay_rounds_up_to_the_next_minute() {
+        for (now, seconds) in [
+            (0, 60),
+            (999, 60),
+            (1_000, 59),
+            (58_999, 2),
+            (59_000, 1),
+            (59_999, 1),
+            (60_000, 60),
+        ] {
+            assert_eq!(quota_retry_after_secs(now), seconds);
+        }
+    }
+
+    #[tokio::test]
+    async fn simulation_and_submission_busy_preserve_error_codes() {
+        for (code, error) in [
+            ("SUBMISSION_BUSY", failure(err("SUBMISSION_BUSY"))),
+            ("SBF_SIMULATION_BUSY", failure(err("SBF_SIMULATION_BUSY"))),
+            (
+                "SIMULATION_BUSY",
+                simulation_failure(local_simulation::Failure::new("SIMULATION_BUSY", "worker")),
+            ),
+        ] {
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()["retry-after"], "1");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], code);
+            if code == "SIMULATION_BUSY" {
+                assert_eq!(body["phase"], "worker");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quote_capacity_returns_short_retry_then_recovers() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.api.quote_concurrency = 1;
+        config.token = "test-quote-capacity-credential".into();
+        let api = Api::new(config).unwrap();
+        let snapshot = serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json"))
+            .unwrap();
+        api.replica.install_baseline(snapshot).unwrap();
+        let request = || {
+            let body = json!({"chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A",
+                "buyToken":"C","sellAmount":"10003","slippageBps":50,"verification":"FAST"});
+            Request::builder()
+                .method("POST")
+                .uri("/v1/quote")
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let permit = api.permits.clone().try_acquire_owned().unwrap();
+        let busy = api.handler().oneshot(request()).await.unwrap();
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(busy.headers()["retry-after"], "1");
+        let bytes = axum::body::to_bytes(busy.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"RATE_LIMITED"})
+        );
+        drop(permit);
+        let ok = api.handler().oneshot(request()).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(!ok.headers().contains_key("retry-after"));
+    }
+}
 
 #[cfg(test)]
 mod recovery_tests {

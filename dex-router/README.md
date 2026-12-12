@@ -54,6 +54,14 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 `chainFeeCompleteness` 标明费用覆盖范围，`rankingApplied` 标明该费用是否参与选路。`valuationTimestampMs` 表示折算时点，原币同单位计算时为 `null`。没有可信的目标币折算依据时，`feeAdjustedAmount` 为 `null`。可在 `costs` 查看已有的原币费用与证据。独立仿真成功本身不能证明费用覆盖完整。
 
+### 判断搜索是否截断及何时重试
+
+ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次计算实际触发的限制。数组非空时 `quality.budgetExhausted` 为 `true`。例如 `["CANDIDATE_LIMIT", "SIMULATION_LIMIT"]` 表示候选路线被裁剪，且有方案因仿真次数上限未能完成费用比较。仅用完最后一次额度且所有工作已完成时，数组仍为空。数组为空也不代表全局最优。
+
+成功响应只提供已经完整计算的金额。判断方案是否经过独立仿真时，请另查验证结果。预算内无法得到完整方案时，HTTP 504 返回 `BUDGET_EXHAUSTED` 或 `TRAVERSAL_BUDGET_EXHAUSTED`。
+
+收到 HTTP 429 后，按响应头 `Retry-After` 指定的秒数暂停请求。分钟配额用尽时，等待时间向上取整至下一分钟窗口，范围为 1 到 60 秒。并发容量暂满时建议等待 1 秒。允许的跨域客户端也可读取该响应头。
+
 ### 查询已提交的池状态
 
 `GET /v1/pools/{id}` 使用与报价相同的鉴权和限流。对池 ID 做 URL 编码，建议同时传入 `chainKey`。可用 `viewId` 和 `protocolViewId` 核对当前视图，两者都不能用于读取历史状态。参数不能重复、留空或包含未知字段。

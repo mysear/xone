@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteRequest, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-fees';
+import {quoteRequest, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-budgets';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -65,11 +65,36 @@ function invalidate(message='输入或状态已变化，请重新计算') {
   $('resultHeading').textContent='兑换量估算';
   $('result').className='empty'; $('result').textContent=message; $('quoteTime').textContent='—';
 }
-async function request(path, options={}, keepRaw=false) {
+let retryAt=0;
+function coolingDown() {
+  return performance.now()<retryAt;
+}
+function renderCooldown() {
+  const seconds=Math.ceil((retryAt-performance.now())/1000);
+  const notice=$('retryNotice');
+  notice.hidden=seconds<=0;
+  notice.textContent=seconds>0 ? `Router 限流，请等待 ${seconds} 秒再试。不会自动重发本次请求。` : '';
+}
+function connectionKey() {return apiBase.value+'\n'+$('apiToken').value;}
+let connectionRevision={key:connectionKey()};
+async function request(path, {isCurrent, ...options}={}, keepRaw=false) {
+  const connection=connectionRevision;
   const token=$('apiToken').value.trim();
   const response=await fetch(`${base()}${path}`, {...options, redirect:'error', headers:{...(token?{Authorization:`Bearer ${token}`} : {}), ...(options.body?{'Content-Type':'application/json'}:{}), ...options.headers}});
   const raw=await response.text(); let body;
-  try {body=JSON.parse(raw);} catch {throw new Error(`Router 返回非 JSON 响应（HTTP ${response.status}）`);}
+  try {body=JSON.parse(raw);} catch {
+    if (response.status!==429) throw new Error(`Router 返回非 JSON 响应（HTTP ${response.status}）`);
+  }
+  if (response.status===429) {
+    const seconds=retryAfterSeconds(response.headers.get('Retry-After'));
+    if (!options.signal?.aborted && connection===connectionRevision && connection.key===connectionKey() &&
+        (!isCurrent || isCurrent())) {
+      retryAt=Math.max(retryAt,performance.now()+seconds*1000);
+      clearTimeout(state.debounce);
+      renderCooldown();
+    }
+    throw new Error(`Router 请求受限（${body?.error || 'HTTP 429'}），要求间隔 ${seconds} 秒。`);
+  }
   if (!response.ok) throw new Error(body.error || body.message || `HTTP ${response.status}`);
   return keepRaw ? {body, raw} : body;
 }
@@ -201,11 +226,14 @@ function tokens() {
 }
 function schedule() {
   clearTimeout(state.debounce);
+  if (coolingDown()) return;
   if (!$('autoQuote').checked || !chain()?.ready || !/^[0-9]+$/.test($('amount').value) || /^0+$/.test($('amount').value)) return;
-  state.debounce=setTimeout(()=>{$('quoteForm').requestSubmit();},700);
+  state.debounce=setTimeout(()=>{
+    if (!coolingDown() && connectionKey()===connectionRevision.key) $('quoteForm').requestSubmit();
+  },700);
 }
 async function loadOptions(silent=false) {
-  if (silent && state.optionsLoading) return;
+  if (silent && (state.optionsLoading || coolingDown())) return;
   state.optionsLoading=true;
   const seq=++state.optionsSeq; state.optionsAbort?.abort(); state.optionsAbort=new AbortController();
   const controller=state.optionsAbort;
@@ -283,6 +311,10 @@ async function fetchQuote(fields, controller) {
     if (!quoteVerificationMatches(fields,quote)) throw new Error('报价类型或验证证据与请求不一致');
     if (!quoteFeesMatch(fields,quote)) throw new Error('报价费用、计价币种或金额与当前方案不一致');
     return quote;
+  } catch (e) {
+    if (e.message==='BUDGET_EXHAUSTED') throw new Error('报价计算超时（BUDGET_EXHAUSTED），未获得完整报价，请重新计算。');
+    if (e.message==='TRAVERSAL_BUDGET_EXHAUSTED') throw new Error('报价达到池状态遍历上限（TRAVERSAL_BUDGET_EXHAUSTED），未能完成本次兑换量计算。');
+    throw e;
   } finally {
     clearTimeout(timeout);
   }
@@ -336,24 +368,8 @@ function renderQuote(q) {
     }
   }
   const allocation = quality?.allocationSearch;
-  if (quality?.budgetExhausted === true) {
-    const search = quality.candidateSearch;
-    const ranking = quality.costRanking;
-    const reasons = [];
-    if (search?.poolLimitHit) reasons.push('每跳候选池上限');
-    if (search?.candidateLimitDropped > 0) reasons.push(`候选路线数量上限（截断 ${search.candidateLimitDropped} 条）`);
-    if (search?.searchWorkLimitHit) reasons.push('候选展开或评估上限');
-    if (search?.traversalLimitHit || quality.traversalBudget?.budgetExhausted) {
-      reasons.push('池状态遍历上限');
-    }
-    if (search?.refinementDeadlineHit || allocation?.refinementDeadlineHit) {
-      reasons.push('搜索时间上限');
-    }
-    if (search?.budgetExhausted && reasons.length === 0) reasons.push('候选搜索预算');
-    if (allocation?.budgetExhausted && !allocation.refinementDeadlineHit) reasons.push('路线分配预算');
-    if (ranking?.simulationBudgetExhausted) reasons.push('成本模拟预算');
-    details.push(['搜索截断', reasons.join(' / ') || '计算预算']);
-  }
+  const budget=quoteBudgetText(quality);
+  if (budget) details.push(['搜索截断', budget]);
   if (Number.isSafeInteger(allocation?.evaluations) && Number.isSafeInteger(allocation.maxEvaluations)) {
     const counts = [
       ['整单', allocation.singleRouteEvaluations],
@@ -383,7 +399,9 @@ function renderQuote(q) {
     return `<div class="route"><strong>#${i+1} ${esc(v.protocols.join(' / '))}</strong><br><small>${esc(v.tokens.join(' → '))}<br>Pool: ${esc(v.pools.join(' → '))}<br>input ${esc(v.input)} · output ${esc(v.output)}${trace?`<br>逐跳金额：${trace}`:''}</small></div>`;}).join('')}<div class="details">${details.map(([k,v])=>`<div><b>${esc(k)}：</b>${esc(v??'—')}</div>`).join('')}</div>`;
 }
 $('quoteForm').addEventListener('submit',async event=>{
-  event.preventDefault(); invalidate('计算中…'); error(''); const seq=state.quoteSeq;
+  event.preventDefault();
+  if (coolingDown()) return;
+  invalidate('计算中…'); error(''); const seq=state.quoteSeq;
   state.estimating=true;
   updateExecutionButton();
   try {
@@ -402,11 +420,7 @@ $('quoteForm').addEventListener('submit',async event=>{
   } catch(e) {
     if (seq!==state.quoteSeq) return;
     let message=e.name==='AbortError'?'计算超时':e.message;
-    if (e.message==='TRAVERSAL_BUDGET_EXHAUSTED') {
-      message='报价达到池状态遍历上限，未能完成本次兑换量计算。';
-    } else if (e.message==='BUDGET_EXHAUSTED') {
-      message='报价达到计算预算，未能完成本次兑换量计算。';
-    } else if (e.message==='EXACT_OUT_MAX_INPUT') {
+    if (e.message==='EXACT_OUT_MAX_INPUT') {
       message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
     } else if (e.message==='NO_ROUTE') {
       const hops=Number(maxHopsInput.value);
@@ -432,6 +446,7 @@ $('quoteForm').addEventListener('submit',async event=>{
   finally {if(seq===state.quoteSeq){state.estimating=false;updateExecutionButton();}}
 });
 $('prepareButton').addEventListener('click',async()=>{
+  if (coolingDown()) return;
   clearTimeout(state.debounce);
   invalidateExecution('正在获取交易报价…');
   const seq=state.quoteSeq, prepSeq=state.prepareSeq;
@@ -514,8 +529,6 @@ $('prepareButton').addEventListener('click',async()=>{
       let message=e.name==='AbortError'?'获取交易报价超时':e.message;
       if (e.message==='EXACT_OUT_MAX_INPUT') {
         message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
-      } else if (e.message==='TRAVERSAL_BUDGET_EXHAUSTED') {
-        message='报价达到池状态遍历上限，未能完成本次兑换量计算。';
       } else if (e.message==='NO_ROUTE') {
         const pools = chain()?.pools || [];
         const sell = $('sellToken').value, buy = $('buyToken').value;
@@ -534,6 +547,7 @@ $('prepareButton').addEventListener('click',async()=>{
   }
 });
 $('independentButton').addEventListener('click',async()=>{
+  if (coolingDown()) return;
   const q=state.quote,p=state.preparation,template=state.transactionTemplate;
   const seq=state.quoteSeq,preparationSeq=state.prepareSeq;
   if(!q||(!template&&!p?.ready))return;
@@ -637,13 +651,33 @@ $('flipButton').addEventListener('click',()=>{
 });
 $('refreshButton').addEventListener('click',()=>loadOptions());
 $('autoQuote').addEventListener('change',()=>{$('autoQuote').checked?schedule():clearTimeout(state.debounce);});
-let connectionRevision=apiBase.value+'\n'+$('apiToken').value;
-function connectionChanged() {const next=apiBase.value+'\n'+$('apiToken').value;if(next===connectionRevision)return;connectionRevision=next;clearReceiptContext();state.optionsAbort?.abort();invalidate();state.metadata={chains:[]};tokens();loadOptions();}
+function connectionChanged() {
+  const next=connectionKey();
+  if (next===connectionRevision.key) return;
+  connectionRevision={key:next};
+  retryAt=0;
+  renderCooldown();
+  error('');
+  clearReceiptContext();
+  state.optionsAbort?.abort();
+  invalidate();
+  state.metadata={chains:[]};
+  tokens();
+  loadOptions();
+}
 apiBase.addEventListener('change',()=>{try {$('apiToken').value=sessionStorage.getItem(tokenKey())||'';} catch {}connectionChanged();});
 $('apiToken').addEventListener('change',connectionChanged);
 // Poll metadata every ten seconds and check quote expiry every second.
 let nextPoll=Date.now()+10000;
-state.timer=setInterval(()=>{const now=Date.now(); if(now>=nextPoll){nextPoll=now+10000;if($('autoRefresh').checked&&!document.hidden)loadOptions(true);} if(state.quote && now>=state.quote.validity.expiresAtMs)invalidateExecution('交易报价已过期，请重新检查');},1000);
+state.timer=setInterval(()=>{
+  const now=Date.now();
+  if (!$('retryNotice').hidden) renderCooldown();
+  if (now>=nextPoll) {
+    nextPoll=now+10000;
+    if ($('autoRefresh').checked&&!document.hidden) loadOptions(true);
+  }
+  if (state.quote && now>=state.quote.validity.expiresAtMs) invalidateExecution('交易报价已过期，请重新检查');
+},1000);
 function resetWalletSigning(){
   walletState.signed=null;$('confirmSubmission').checked=false;$('confirmSubmission').disabled=true;$('walletSign').disabled=true;$('walletSubmit').disabled=true;
 }
@@ -675,17 +709,20 @@ $('walletConnect').addEventListener('click',async()=>{
   }catch(e){walletState.connection=null;resetWalletSigning();$('walletStatus').textContent=e.message;}
 });
 $('walletSign').addEventListener('click',async()=>{
+  if (coolingDown()) return;
   const q=state.quote,p=state.preparation,evidence=state.independent,connection=walletState.connection,seq=state.quoteSeq,preparationSeq=state.prepareSeq;
+  const isCurrent=()=>seq===state.quoteSeq && preparationSeq===state.prepareSeq &&
+    walletState.connection===connection && state.preparation===p;
   if(!q||!p||!connection||walletState.signing||walletState.submitting)return;walletState.signing=true;$('walletSign').disabled=true;
   try{
     const signed=await signPreparedTransaction(connection,{chainKey:q.chainKey,caller:$('caller').value.trim(),planHash:q.planHash,quoteViewId:q.quoteViewId,expiresAtMs:q.validity.expiresAtMs},p,evidence);
-    if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||walletState.connection!==connection||state.preparation!==p)return;
-    const verified=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-signature`,{method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash})});
-    if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||walletState.connection!==connection)return;
+    if(!isCurrent() || coolingDown()) return;
+    const verified=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-signature`,{isCurrent,method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash})});
+    if(!isCurrent())return;
     if(Date.now()>=q.validity.expiresAtMs)throw new Error('签名校验返回时报价已过期，请重新计算');
     if(verified.preparationHash!==p.preparationHash||verified.evidenceHash!==signed.evidenceHash||verified.signed!==true||verified.submitted!==false)throw new Error('签名校验结果与当前交易不一致');
     walletState.signed={...signed,signature:verified.signature};$('walletStatus').textContent=`签名和消息字节校验通过，尚未广播 · ${verified.signature}`;refreshWalletActions();
-  }catch(e){if(seq===state.quoteSeq&&preparationSeq===state.prepareSeq){resetWalletSigning();$('walletStatus').textContent=`签名未完成：${e.message}`;}}
+  }catch(e){if(isCurrent()){resetWalletSigning();$('walletStatus').textContent=`签名未完成：${e.message}`;}}
   finally{walletState.signing=false;refreshWalletActions();}
 });
 $('confirmSubmission').addEventListener('change',refreshWalletActions);
@@ -706,22 +743,29 @@ async function refreshReceipt(automatic=false){
   const receipt=walletState.receipt;if(!receipt?.signature)return;
   const address=base(),seq=++walletState.receiptSeq;clearTimeout(walletState.timer);
   const current=()=>seq===walletState.receiptSeq&&walletState.receiptBase===address&&walletState.receipt?.signature===receipt.signature;
-  try{const next=await request(`/v1/transactions/${encodeURIComponent(receipt.signature)}`);if(!current()||base()!==address)return;showReceipt(next);
+  if (automatic && coolingDown()) {
+    // Defer an existing read-only poll. Failed requests never schedule a retry.
+    walletState.timer=setTimeout(()=>{if(current())refreshReceipt(true);},Math.min(60000,Math.ceil(retryAt-performance.now())));
+    return;
+  }
+  try{const next=await request(`/v1/transactions/${encodeURIComponent(receipt.signature)}`,{isCurrent:current});if(!current()||base()!==address)return;showReceipt(next);
     if(!['FINALIZED','FAILED','EXPIRED','SETTLEMENT_MISMATCH'].includes(next.state)){walletState.timer=setTimeout(()=>{if(current())refreshReceipt(true);},2000);}
   }catch(e){if(!current())return;$('transactionReceipt').textContent=`回执查询未完成：${e.message} · 签名 ${receipt.signature}。可手动刷新；不会重复广播。`;if(!automatic)clearTimeout(walletState.timer);}
 }
 $('receiptRefresh').addEventListener('click',()=>refreshReceipt());
 function resumeReceipt(){
   const address=base();if(walletState.receiptBase===address)return;clearReceiptContext();walletState.receiptBase=address;
-  try{const signature=sessionStorage.getItem(`xone-last-transaction:${address}`);if(signature){walletState.receipt={signature};refreshReceipt();}}catch{}
+  try{const signature=sessionStorage.getItem(`xone-last-transaction:${address}`);if(signature){walletState.receipt={signature};$('receiptRefresh').disabled=false;refreshReceipt(true);}}catch{}
 }
 $('walletSubmit').addEventListener('click',async()=>{
+  if (coolingDown()) return;
+  const connection=connectionRevision;
   const q=state.quote,p=state.preparation,signed=walletState.signed,address=base();if(!q||!p||!signed||!$('confirmSubmission').checked||walletState.submitting)return;
   if(Date.now()>=q.validity.expiresAtMs){invalidateExecution('交易报价已过期，请重新检查');return;}
   walletState.submitting=true;refreshWalletActions();
   try{sessionStorage.setItem(`xone-last-transaction:${address}`,signed.signature);const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})});
-    if(base()!==address)return;sessionStorage.setItem(`xone-last-transaction:${address}`,receipt.signature);showReceipt(receipt);resetWalletSigning();await refreshReceipt(true);
-  }catch(e){if(base()===address){walletState.receipt={signature:signed.signature};sessionStorage.setItem(`xone-last-transaction:${address}`,signed.signature);$('transactionReceipt').textContent=`发送结果待查询：${e.message} · 签名 ${signed.signature}，不会自动重复广播`;$('receiptRefresh').disabled=false;resetWalletSigning();}}
+    if(connection!==connectionRevision || base()!==address)return;sessionStorage.setItem(`xone-last-transaction:${address}`,receipt.signature);showReceipt(receipt);resetWalletSigning();await refreshReceipt(true);
+  }catch(e){if(connection===connectionRevision && base()===address){walletState.receipt={signature:signed.signature};sessionStorage.setItem(`xone-last-transaction:${address}`,signed.signature);$('transactionReceipt').textContent=`发送结果待查询：${e.message} · 签名 ${signed.signature}，不会自动重复广播`;$('receiptRefresh').disabled=false;resetWalletSigning();}}
   finally{walletState.submitting=false;refreshWalletActions();}
 });
 

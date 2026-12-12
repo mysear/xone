@@ -1,3 +1,50 @@
+export function retryAfterSeconds(header) {
+  const seconds = typeof header === 'string' && /^[0-9]+$/.test(header) ? Number(header) : 0;
+  return Number.isSafeInteger(seconds * 1000) && seconds > 0 ? seconds : 1;
+}
+
+const budgetLabels = new Map([
+  ['CANDIDATE_LIMIT', '候选路线数量上限'],
+  ['POOL_LIMIT', '每跳候选池上限'],
+  ['SEARCH_WORK_LIMIT', '候选展开或评估上限'],
+  ['TRAVERSAL_LIMIT', '池状态遍历上限'],
+  ['CANDIDATE_DEADLINE', '候选搜索超时'],
+  ['ALLOCATION_LIMIT', '路线分配评估上限'],
+  ['ALLOCATION_DEADLINE', '路线分配超时'],
+  ['OPTIONAL_EVIDENCE_DEADLINE', '补充证据计算超时'],
+  ['SHARED_REFINEMENT_DEADLINE', '共享路线优化超时'],
+  ['SIMULATION_LIMIT', '成本模拟次数上限'],
+  ['SIMULATION_DEADLINE', '成本模拟总时限'],
+  ['SIMULATION_ATTEMPT_DEADLINE', '单次成本模拟超时'],
+  ['PRICING_INTERRUPTED', '成本计价中断'],
+  ['VERIFICATION_LIMIT', '方案验证次数上限'],
+  ['VERIFICATION_DEADLINE', '方案验证超时'],
+]);
+
+export function quoteBudgetText(quality) {
+  if (quality?.budgetExhausted !== true) return '';
+  const search = quality.candidateSearch;
+  const dropped = search?.candidateLimitDropped;
+  const label = code => code === 'CANDIDATE_LIMIT' && Number.isSafeInteger(dropped) && dropped > 0
+    ? `候选路线数量上限（截断 ${dropped} 条）` : budgetLabels.get(code) ?? code;
+  const codes = Array.isArray(quality.budgetReasons)
+    ? quality.budgetReasons.filter(code => typeof code === 'string' && code.trim()) : [];
+  if (codes.length) return codes.map(label).join(' / ');
+
+  // Older Routers report only the per-stage flags.
+  const allocation = quality.allocationSearch;
+  const reasons = [];
+  if (search?.poolLimitHit) reasons.push(label('POOL_LIMIT'));
+  if (dropped > 0) reasons.push(label('CANDIDATE_LIMIT'));
+  if (search?.searchWorkLimitHit) reasons.push(label('SEARCH_WORK_LIMIT'));
+  if (search?.traversalLimitHit || quality.traversalBudget?.budgetExhausted) reasons.push(label('TRAVERSAL_LIMIT'));
+  if (search?.refinementDeadlineHit || allocation?.refinementDeadlineHit) reasons.push('搜索时间上限');
+  if (search?.budgetExhausted && !reasons.length) reasons.push('候选搜索预算');
+  if (allocation?.budgetExhausted && !allocation.refinementDeadlineHit) reasons.push('路线分配预算');
+  if (quality.costRanking?.simulationBudgetExhausted) reasons.push('成本模拟预算');
+  return reasons.join(' / ') || '计算预算';
+}
+
 export function quoteRequest(fields) {
   const {kind, verification, caller, recipient, ...params} = fields;
   if (!['EXACT_IN','EXACT_OUT'].includes(kind) || Object.hasOwn(fields, 'mode')) {

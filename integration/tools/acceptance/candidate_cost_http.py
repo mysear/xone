@@ -178,6 +178,12 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
             if exact and mode in ['missing-buy','overflow']:applied=True
             require(ranking['costAdjustmentApplied']==applied,'Incomplete coverage did not uniformly fall back')
             require(ranking['simulationBudgetExhausted']==(limit<2),'Simulation truncation not disclosed')
+            reasons = q['quality']['budgetReasons']
+            require(isinstance(reasons, list) and len(set(reasons)) == len(reasons)
+                    and q['quality']['budgetExhausted'] is bool(reasons)
+                    and ('SIMULATION_LIMIT' in reasons) == (limit < 2)
+                    and ('PRICING_INTERRUPTED' in reasons) == (evaluated < 2),
+                    'Incorrect simulation or pricing budget reasons')
             if limit<2:require(q['quality']['budgetExhausted'] is True and ranking['unavailableReasons']=={'MAX_SIMULATION_PLANS':1},'Plan budget was hidden or changed')
             selected=ranking['selectedExecution'];costs=q['costs']
             if selected is None:
@@ -232,6 +238,7 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                 require(status == 200 and cached['quoteId'] != q['quoteId']
                         and cached['validity']['expiresAtMs'] > q['validity']['expiresAtMs']
                         and cached['quality']['costRanking']['optimizer']['interrupted_candidates'] == 1
+                        and cached['quality']['budgetReasons'] == reasons
                         and cached['quality']['costRanking']['simulationAttempts'] == 1
                         and all(cached[field] == q[field] for field in
                                 ('requestHash', 'quoteViewId', 'routes', 'consumedIn', 'grossBuyAmount',

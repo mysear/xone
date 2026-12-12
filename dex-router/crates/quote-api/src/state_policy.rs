@@ -211,19 +211,21 @@ pub(super) fn optional_evidence_budget_available(cancelled: &AtomicBool, cutoff:
 
 pub(super) fn can_reuse_quote(response: &Value) -> bool {
     let quality = &response["quality"];
-    quality["candidateSearch"]["refinementDeadlineHit"] != true
+    let Some(reasons) = quality["budgetReasons"].as_array() else {
+        return false;
+    };
+    quality["budgetExhausted"] == !reasons.is_empty()
+        && quality["candidateSearch"]["refinementDeadlineHit"] != true
         && quality["allocationSearch"]["refinementDeadlineHit"] != true
         && quality["optionalEvidenceDeadlineHit"] != true
+        && quality["sharedRefinementDeadlineHit"] != true
         && quality["objectiveBoundUnavailable"] != "AMOUNT_MISMATCH"
         && quality["graphObjectiveBoundUnavailable"] != "AMOUNT_MISMATCH"
         && quality["costRanking"]["simulationDeadlineHit"] != true
+        && !super::quote_budget::attempt_timed_out(&quality["costRanking"])
         && quality["costRanking"]["quoteCachePolicy"] != "RESIMULATE_MESSAGE_AT_CURRENT_BANK"
         && quality["costRanking"]["simulationRetryable"] != true
         && quality["costRanking"]["optimizer"]["interrupted_candidates"]
-            .as_u64()
-            .unwrap_or_default()
-            == 0
-        && quality["costRanking"]["preSignatureFeeReserves"]["attemptDeadlineHits"]
             .as_u64()
             .unwrap_or_default()
             == 0
@@ -233,20 +235,36 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
 }
 
 #[test]
-fn quote_cache_skips_results_with_timed_out_optional_evidence() {
-    assert!(can_reuse_quote(&json!({"quality": {}})));
+fn quote_cache_requires_consistent_budget_disclosure() {
+    assert!(!can_reuse_quote(&json!({"quality": {"budgetExhausted":false}})));
+    assert!(!can_reuse_quote(&json!({"quality": {"budgetExhausted":true, "budgetReasons":[]}})));
     assert!(can_reuse_quote(&json!({
-        "quality": {"optionalEvidenceDeadlineHit": false}
+        "quality": {"budgetExhausted":true, "budgetReasons":["CANDIDATE_LIMIT"]}
     })));
-    assert!(!can_reuse_quote(&json!({
-        "quality": {"optionalEvidenceDeadlineHit": true}
-    })));
+}
+
+#[test]
+fn quote_cache_skips_results_with_timed_out_optional_evidence() {
+    for field in ["optionalEvidenceDeadlineHit", "sharedRefinementDeadlineHit"] {
+        let mut response = json!({"quality": {"budgetExhausted":false, "budgetReasons":[]}});
+        response["quality"][field] = false.into();
+        assert!(can_reuse_quote(&response));
+        response["quality"][field] = true.into();
+        super::quote_budget::publish(&mut response["quality"]);
+        assert!(!can_reuse_quote(&response));
+    }
+    for field in ["simulationAttemptDeadlineHits", "sharedSimulationAttemptDeadlineHits"] {
+        let mut response = json!({"quality": {"costRanking": {}}});
+        response["quality"]["costRanking"][field] = 1.into();
+        super::quote_budget::publish(&mut response["quality"]);
+        assert!(!can_reuse_quote(&response));
+    }
 }
 
 #[test]
 fn quote_cache_rechecks_amount_bound_mismatches() {
     for field in ["objectiveBoundUnavailable", "graphObjectiveBoundUnavailable"] {
-        let mut response = json!({"quality": {}});
+        let mut response = json!({"quality": {"budgetExhausted":false, "budgetReasons":[]}});
         response["quality"][field] = json!("AMOUNT_MISMATCH");
         assert!(!can_reuse_quote(&response));
         response["quality"][field] = json!("MODEL_UNAVAILABLE");
@@ -259,8 +277,10 @@ fn quote_cache_rechecks_interrupted_candidate_pricing() {
     let mut quote = json!({"quality": {"costRanking": {"optimizer": {
         "interrupted_candidates": 0
     }}}});
+    super::quote_budget::publish(&mut quote["quality"]);
     assert!(can_reuse_quote(&quote));
     quote["quality"]["costRanking"]["optimizer"]["interrupted_candidates"] = 1.into();
+    super::quote_budget::publish(&mut quote["quality"]);
     assert!(!can_reuse_quote(&quote));
 }
 

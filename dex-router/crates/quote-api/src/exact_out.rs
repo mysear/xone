@@ -906,6 +906,7 @@ impl Api {
             )?);
         }
         cost_fallback::publish_amount(&mut cached.response, &cached.plan.context.sell_token)?;
+        super::quote_budget::publish(&mut cached.response["quality"]);
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(
@@ -993,9 +994,9 @@ pub(super) async fn respond_exact_out(
         Err(error) => {
             api.metrics.failed.fetch_add(1, Ordering::Relaxed);
             if missing_state(&error) {
-                Err((
+                Err(HttpError::new(
                     StatusCode::NOT_FOUND,
-                    Json(json!({"error":"NO_ROUTE", "reason":error.0})),
+                    json!({"error":"NO_ROUTE", "reason":error.0}),
                 ))
             } else {
                 Err(failure(error))

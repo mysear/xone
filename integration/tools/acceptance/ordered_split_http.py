@@ -437,6 +437,11 @@ def audit_interrupted_quotes(post, request, endpoint, report, output, rewind, st
         require(ranking['optimizer']['interrupted_candidates'] > 0 and ranking['simulationBudgetExhausted']
                 and quote['quality']['allocationSearch']['offGridEvaluations'] > 0,
                 'expected off-grid pricing interruption')
+        reasons = quote['quality']['budgetReasons']
+        require(quote['quality']['budgetExhausted'] is True and isinstance(reasons, list)
+                and len(reasons) == len(set(reasons)) and 'PRICING_INTERRUPTED' in reasons
+                and 'SIMULATION_LIMIT' in reasons,
+                'verified selection lost pricing or simulation truncation')
         status, record = post(f"/internal/quotes/{quote['quoteId']}/evidence")
         require(status == 200, str(record))
         proof = record['quote_verification_evidence']
@@ -810,6 +815,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         and verified['quoteId'] != quote['quoteId']
                         and verified['requestHash'] != quote['requestHash'], str(verified))
                 require(verified['quality']['costRanking']['optimizer']['interrupted_candidates'] == 0
+                        and 'PRICING_INTERRUPTED' not in verified['quality']['budgetReasons']
                         and verified['quality']['allocationSearch']['evaluations'] == 4,
                         'cache scenario requires four fully priced allocations')
                 status, record = post(f"/internal/quotes/{verified['quoteId']}/evidence")

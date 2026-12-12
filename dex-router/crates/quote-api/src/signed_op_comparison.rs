@@ -253,7 +253,7 @@ pub(super) async fn compare(
     request: Request,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let deadline =
         Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
     let body: ComparisonRequest =

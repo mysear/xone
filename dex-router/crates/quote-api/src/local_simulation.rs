@@ -3630,8 +3630,7 @@ mod tests {
         assert_eq!(
             crate::publish_simulation(&api, &id, &cached, response.clone())
                 .unwrap_err()
-                .1
-                 .0["error"],
+                .body["error"],
             "QUOTE_EXPIRED"
         );
         api.cache.lock().unwrap().get_mut(&id).unwrap().expires = cached.expires;
@@ -3639,8 +3638,7 @@ mod tests {
         assert_eq!(
             crate::publish_simulation(&api, &id, &cached, response)
                 .unwrap_err()
-                .1
-                 .0["error"],
+                .body["error"],
             "SNAPSHOT_REORGED"
         );
     }
@@ -3696,6 +3694,7 @@ mod tests {
         );
         let busy = api.handler().oneshot(request()).await.unwrap();
         assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(busy.headers()["retry-after"], "1");
         drop(quote_permit);
         task.abort();
         let _ = task.await;
@@ -4695,8 +4694,7 @@ mod tests {
         assert_eq!(
             crate::publish_exact_out_simulation(&api, &id, &cached, response.clone())
                 .unwrap_err()
-                .1
-                 .0["error"],
+                .body["error"],
             "QUOTE_EXPIRED"
         );
         api.exact_out_cache
@@ -4709,8 +4707,7 @@ mod tests {
         assert_eq!(
             crate::publish_exact_out_simulation(&api, &id, &cached, response)
                 .unwrap_err()
-                .1
-                 .0["error"],
+                .body["error"],
             "SNAPSHOT_REORGED"
         );
     }
@@ -4834,7 +4831,7 @@ mod tests {
             .unwrap()
             .evm_preparation = Some(second);
         let error = crate::publish_exact_out_simulation(&api, &id, &cached, late).unwrap_err();
-        assert_eq!(error.1 .0["error"], "EVM_PREPARATION_REPLACED");
+        assert_eq!(error.body["error"], "EVM_PREPARATION_REPLACED");
         assert!(api.exact_out_cache.lock().unwrap()[&id]
             .simulation_evidence
             .is_none());

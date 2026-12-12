@@ -728,7 +728,7 @@ pub(crate) async fn simulate(
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let _permit = api
         .permits
         .clone()

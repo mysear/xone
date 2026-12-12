@@ -39,8 +39,13 @@ impl Drop for Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::configured(|_| {}).await
+    }
+
+    async fn configured(configure: impl FnOnce(&mut xone_config::ConfigSnapshot)) -> Self {
         let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         cfg.token = TOKEN.into();
+        configure(&mut cfg);
         let mut second = cfg.config.chains[0].clone();
         second.key = SECOND.into();
         cfg.config.chains.push(second);
@@ -81,6 +86,44 @@ impl Server {
         }
         serde_json::from_str(&body).unwrap()
     }
+}
+
+#[tokio::test]
+async fn pool_and_quote_share_quota_and_expose_retry_to_allowed_origin() {
+    let origin = "https://quotes.example";
+    let server = Server::configured(|cfg| {
+        cfg.config.api.requests_per_minute = 1;
+        cfg.config.api.cors_allowed_origins = vec![origin.into()];
+    })
+    .await;
+    let initial = baseline();
+    let path = format!("{}?chainKey={EVM}", initial.pools[0].pool_id);
+    server.api.replica.install_baseline(initial).unwrap();
+    let start = xone_observability::now_ms();
+    server.get(&path, StatusCode::OK).await;
+    let url = server.url.replace("/v1/pools/", "/v1/quote");
+    let quote = || {
+        server
+            .client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header("origin", origin)
+            .body("{}")
+            .send()
+    };
+    let mut limited = quote().await.unwrap();
+    if limited.status() == StatusCode::BAD_REQUEST {
+        assert_ne!(start / 60_000, xone_observability::now_ms() / 60_000);
+        limited = quote().await.unwrap();
+    }
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let headers = limited.headers();
+    assert_eq!(headers["access-control-allow-origin"], origin);
+    assert_eq!(headers["access-control-expose-headers"], "retry-after");
+    let retry = headers["retry-after"].to_str().unwrap();
+    assert!((1..=60).contains(&retry.parse::<u64>().unwrap()));
+    let body: Value = serde_json::from_str(&limited.text().await.unwrap()).unwrap();
+    assert_eq!(body, json!({"error":"RATE_LIMITED"}));
 }
 
 #[tokio::test]

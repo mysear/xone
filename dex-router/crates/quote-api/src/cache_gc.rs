@@ -265,9 +265,9 @@ mod tests {
                 request["maxSellAmount"] = "10000".into();
                 exact_out::quote(state, headers.clone(), request.to_string().into()).await
             };
-            let (status, Json(body)) = result.unwrap_err();
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(body["error"], "QUOTE_VIEW_BUDGET_EXHAUSTED");
+            let error = result.unwrap_err();
+            assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error.body["error"], "QUOTE_VIEW_BUDGET_EXHAUSTED");
         }
         assert!(api.cache.lock().unwrap().is_empty());
         assert!(api.exact_out_cache.lock().unwrap().is_empty());

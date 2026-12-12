@@ -183,21 +183,32 @@ async fn per_tenant_quota_is_enforced() {
     c.config.api.requests_per_minute = 1;
     let api = Api::new(c).unwrap();
     api.replica.install_baseline(baseline()).unwrap();
-    for status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
-        let response = api
-            .handler()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/quote")
-                    .header("authorization", format!("Bearer {}", api.config.token))
-                    .body(Body::from(request().to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
+    let call = |token: &str| {
+        api.handler().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/quote")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(request().to_string()))
+                .unwrap(),
+        )
+    };
+    let denied = call("invalid").await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert!(!denied.headers().contains_key("retry-after"));
+    let start = xone_observability::now_ms();
+    let ok = call(&api.config.token).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(!ok.headers().contains_key("retry-after"));
+    let mut limited = call(&api.config.token).await.unwrap();
+    if limited.status() == StatusCode::OK {
+        // A request spanning the reset boundary can consume the next minute's quota.
+        assert_ne!(start / 60_000, xone_observability::now_ms() / 60_000);
+        limited = call(&api.config.token).await.unwrap();
     }
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry = limited.headers()["retry-after"].to_str().unwrap();
+    assert!((1..=60).contains(&retry.parse::<u64>().unwrap()));
 }
 
 #[tokio::test]

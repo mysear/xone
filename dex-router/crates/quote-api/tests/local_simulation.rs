@@ -148,10 +148,17 @@ async fn configured_backend_rejects_unknown_quotes_and_respects_rate_limit() {
     let mut config = fixture_config(&file);
     config.config.api.requests_per_minute = 1;
     let api = Api::new(config).unwrap();
+    let start = xone_observability::now_ms();
     let (status, body) = simulate(&api, true).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "UNKNOWN_QUOTE");
-    assert_eq!(simulate(&api, true).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let (mut status, mut body) = simulate(&api, true).await;
+    if status == StatusCode::BAD_REQUEST {
+        assert_ne!(start / 60_000, xone_observability::now_ms() / 60_000);
+        (status, body) = simulate(&api, true).await;
+    }
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body, json!({"error":"RATE_LIMITED"}));
 }
 
 fn snapshot() -> xone_domain::Snapshot {

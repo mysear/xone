@@ -111,7 +111,7 @@ pub(super) async fn prepare(
 ) -> std::result::Result<Json<Value>, HttpError> {
     let started = Instant::now();
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let request: Request = serde_json::from_slice(&body)
         .map_err(|_| failure(err("EVM_PREPARATION_REQUEST_INVALID")))?;
     let _permit = api
@@ -277,7 +277,7 @@ pub(super) async fn simulate(
 ) -> std::result::Result<Json<Value>, HttpError> {
     let started = Instant::now();
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let deadline =
         started + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60000));
     let body = tokio::time::timeout_at(

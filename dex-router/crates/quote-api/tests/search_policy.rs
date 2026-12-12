@@ -210,6 +210,12 @@ async fn http_shared_three_path_plans_distinguish_grid_completion_from_integer_b
             assert_eq!(search["evaluations"], cap.min(819), "{search}");
             assert_eq!(search["offGridEvaluations"], cap.min(819) - 39, "{search}");
             assert_eq!(search["budgetExhausted"], cap < 819, "{search}");
+            assert_eq!(
+                quality["budgetReasons"].as_array().unwrap().iter()
+                    .any(|reason| reason == "ALLOCATION_LIMIT"),
+                cap < 819,
+                "{quality}"
+            );
             if cap < 819 {
                 assert_eq!(quality["budgetExhausted"], true);
                 assert!(search["offGridPending"].as_u64().unwrap() > 0);
@@ -315,6 +321,8 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 assert_eq!(quality["candidateSearch"]["maxHops"], hops);
                 assert_eq!(quality["candidateSearch"]["budgetExhausted"], true);
                 assert_eq!(quality["budgetExhausted"], true);
+                assert_eq!(quality["candidateSearch"]["candidateLimitDropped"], 1);
+                assert_eq!(quality["budgetReasons"][0], "CANDIDATE_LIMIT", "{quality}");
                 assert_eq!(quality["allocationSearch"]["maxEvaluations"], 7);
                 if funded {
                     assert!(quality["sharedRefinementDeadlineHit"].is_boolean());

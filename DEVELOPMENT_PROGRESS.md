@@ -1558,6 +1558,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [并行回归](integration/artifacts/local/quote-round164.MkbkV7/bsuite164.log)中出现 SBF 超时和费用仿真预算中断，未放宽时限或断言。错开费用回放并[单线程复验 Solana](integration/artifacts/local/quote-round164.MkbkV7/isolated164.log)后，按测试组最新结果汇总 25 组 Rust 通过 303 项、默认忽略 24 项。前端 37 项、Chrome 102 项、Python 11 项、三服务契约及独立复审和验收通过。未验证峰值性能、全链费用完整性或主网成交。下一步按 §13.3、§15.4 核对预算中断时的可用结果、超时原因及重试提示。现场验收后置。
 
+### 最佳兑换量第三十六轮（2026-12-13）
+
+按 §13.3、§15.4 在[最终选案](dex-router/crates/quote-api/src/quote_budget.rs)后统一汇总 ExactIn、ExactOut、免地址估算与 VERIFIED 的 `quality.budgetReasons`。有截断原因时 `budgetExhausted` 为真。细化超时后仍有待评估方案，不能据此断定次数也已用尽。单次仿真或共享细化超时的报价不复用。HTTP 429 通过跨域可读的 `Retry-After` 返回距下个分钟窗口的整秒数，并发繁忙时建议等待 1 秒。[页面](frontend/src/app.js)展示原因与倒计时，暂停报价和自动轮询，区分计算超时与池状态遍历上限。
+
+[16 个费用场景](integration/artifacts/local/quote-round165.62Iywu/candidate_cost/report.json)完成 27 次原合约回放。两例同时报告仿真次数耗尽与计价中断，其余 14 例原因列表为空。[本地 Geth 共享方案](integration/artifacts/local/quote-round165.62Iywu/k-dag/report.json)两种方向的统一接口、旧接口与缓存均返回相同的分配和验证限制，重组后 8 次旧快照请求均被拒绝。共享前缀、共享后缀和共享路径图各跑两种方向，两次请求哈希相同、报价编号不同，12 份中断报价均披露仿真次数、计价中断与验证次数三项原因，重组后另 24 次请求均返回 409。
+
+首次编译发现 4 处测试仍引用旧错误类型，修复后[15 组 Rust 回归](integration/artifacts/local/quote-round165.62Iywu/bsuite165.log)通过 230 项，默认忽略 27 项。另跑 4 组网格，56 份 EVM 方案与离线 VM 金额一致，本地 Solana Bank 原生数学复算通过 16 份、20 跳。前端单测 40 项、Chrome 102 项及另计 4 个模拟场景、Python 11 项、三服务契约及独立复审和验收通过。未进行主网交易或现场验收。下一步核对 §15.4 链未就绪时的状态水位及过期快照处理。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

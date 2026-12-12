@@ -197,6 +197,55 @@ try{
  assert.equal(reverseBody.recipient,undefined);
  await page.waitForFunction(amount=>document.querySelector('[data-testid="buy-amount"]')?.textContent===amount,reverseEstimate.grossBuyAmount);
  report.checks.push('exact_in_flip_requotes_previous_output_as_reverse_input');
+
+ // Keep injected UI failures separate from the real Router and RPC checks.
+ const headers={'access-control-allow-origin':origin,'access-control-expose-headers':'Retry-After'};
+ let estimates=0;
+ await page.route(info.api+'/v1/quote',route=>{
+  if(route.request().method()!=='POST')return route.continue();
+  ++estimates;
+  if(estimates===1)return route.fulfill({status:429,headers:{...headers,'retry-after':'2'},json:{error:'RATE_LIMITED'}});
+  if(estimates===2)return route.fulfill({status:504,headers,json:{error:'BUDGET_EXHAUSTED'}});
+  if(estimates===3)return route.fulfill({status:504,headers,json:{error:'TRAVERSAL_BUDGET_EXHAUSTED'}});
+  return route.fulfill({status:200,headers,json:{...reverseEstimate,
+   quality:{...reverseEstimate.quality,budgetExhausted:true,budgetReasons:['ALLOCATION_DEADLINE','POOL_LIMIT']}}});
+ });
+ await page.click('#calculateButton');
+ await page.locator('#error').filter({hasText:'间隔 2 秒'}).waitFor();
+ await page.locator('#retryNotice').filter({hasText:'Router 限流'}).waitFor();
+ await page.fill('#amount','12345');
+ await page.press('#amount','Enter');
+ await page.locator('#retryNotice').waitFor({state:'hidden',timeout:5000});
+ assert.equal(estimates,1);
+ await page.click('#calculateButton');
+ await page.locator('#error').filter({hasText:'报价计算超时'}).waitFor();
+ assert.equal(await page.locator('[data-testid="buy-amount"]').count(),0);
+ await page.click('#calculateButton');
+ await page.locator('#error').filter({hasText:'池状态遍历上限'}).waitFor();
+ await page.uncheck('#autoQuote');
+ await page.fill('#amount',forwardEstimate.grossBuyAmount);
+ await page.click('#calculateButton');
+ await page.locator('#result').filter({hasText:'路线分配超时 / 每跳候选池上限'}).waitFor();
+ await page.route(info.api+'/v1/quotes',route=>route.request().method()==='POST'
+  ? route.fulfill({status:504,headers,json:{error:'BUDGET_EXHAUSTED'}}) : route.continue());
+ await page.fill('#caller',info.request.caller);
+ await page.fill('#recipient',info.request.recipient);
+ await page.click('#prepareButton');
+ await page.locator('#preparation').filter({hasText:'报价计算超时'}).waitFor();
+ assert.equal(await page.innerText('#resultHeading'),'兑换量估算');
+
+ // Receipt lookups have no AbortSignal and can also report busy workers.
+ await page.route(info.api+'/v1/transactions/ui-test',route=>route.request().method()==='GET'
+  ? route.fulfill({status:429,headers:{...headers,'retry-after':'60'},json:{error:'SUBMISSION_BUSY'}})
+  : route.continue());
+ await page.evaluate(api=>sessionStorage.setItem('xone-last-transaction:'+api,'ui-test'),info.api);
+ await page.reload();
+ await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('SUBMISSION_BUSY'));
+ assert(await page.isVisible('#retryNotice'));
+ await page.fill('#apiBase',origin);
+ await page.locator('#apiBase').dispatchEvent('change');
+ assert(await page.isHidden('#retryNotice'));
+ report.simulatedQuoteErrors=['rate_limit_cooldown','budget_timeouts','ordered_budget_reasons','receipt_busy_router_change'];
  report.passed=true;
 }catch(error){report.error=String(error.stack||error);if(page)await page.screenshot({path:path.join(output,'failure.png'),fullPage:true}).catch(()=>{});throw error;}
 finally{await writeFile(path.join(output,'report.json'),JSON.stringify(report,null,2)+'\n');await browser?.close();child.kill('SIGTERM');server.close();log.end();}

@@ -783,6 +783,7 @@ impl Model {
                 "maxPlans":self.max_plans,
                 "attemptedPlans":reserves.attempts,
                 "attemptDeadlineHits":deadline_hits,
+                "planLimitHit":reserves.exhausted,
                 "budgetExhausted":budget_exhausted,
                 "unavailableReasons":reserves.unavailable,
                 "selected":reserves.by_plan.get(selected_hash),

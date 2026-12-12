@@ -32,7 +32,7 @@ pub(super) async fn get_pool(
     query: std::result::Result<Query<PoolQuery>, QueryRejection>,
 ) -> std::result::Result<Response, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let Query(query) = query.map_err(|_| failure(err("INVALID_POOL_QUERY")))?;
     if id.trim().is_empty()
         || [&query.chain_key, &query.view_id, &query.protocol_view_id]

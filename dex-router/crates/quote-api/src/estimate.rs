@@ -182,6 +182,7 @@ pub(super) fn calculate_with_limits(
     if let Some(usage) = usage {
         super::publish_traversal_budget(&mut response["quality"], usage);
     }
+    super::quote_budget::publish(&mut response["quality"]);
     if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return Err(err("BUDGET_EXHAUSTED"));
     }
@@ -284,7 +285,6 @@ fn calculate_inner(
                 "consumedIn": allocation.sell_amount, "grossBuyAmount": allocation.gross_buy_amount,
                 "refund": allocation.refund, "routes": allocation.routes,
                 "quality": {
-                    "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -421,7 +421,6 @@ fn calculate_inner(
                 "routeSettlements": super::exact_out::route_settlements(&allocation)?,
                 "unusedInputBudget": allocation.unused_input_budget, "routes": allocation.routes,
                 "quality": {
-                    "budgetExhausted": candidates.budget_exhausted || result.budget_exhausted,
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::exact_out::SEARCH_STRATEGY,

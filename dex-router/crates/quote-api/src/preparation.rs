@@ -30,7 +30,7 @@ pub(super) async fn prepare_rayclmm_reward(
     Json(request): Json<RayclmmRewardRequest>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let _permit = api
         .permits
         .clone()
@@ -117,7 +117,7 @@ pub(super) async fn prepare_orca_reward(
     Json(request): Json<OrcaRewardRequest>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let _permit = api
         .permits
         .clone()
@@ -742,7 +742,7 @@ pub(super) async fn prepare(
     Json(request): Json<Request>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
+    api.rate_limit()?;
     let _permit = api
         .permits
         .clone()

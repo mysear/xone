@@ -1168,6 +1168,9 @@ async fn exact_out_http_retains_a_feasible_whole_order_when_split_probe_fails() 
     let (code, rejected) = call(&api, "POST", "/v1/quote-exact-out", req.clone(), true).await;
     assert!(!code.is_success());
     assert_eq!(rejected["error"], "EXACT_OUT_MAX_INPUT");
+    for field in ["requiredSellAmount", "grossBuyAmount", "quoteId", "routes"] {
+        assert!(rejected.get(field).is_none(), "{rejected}");
+    }
     req["maxSellAmount"] = "1001".into();
     let (code, q) = call(&api, "POST", "/v1/quote-exact-out", req, true).await;
     assert_eq!(code, StatusCode::OK, "{q}");
@@ -1176,6 +1179,7 @@ async fn exact_out_http_retains_a_feasible_whole_order_when_split_probe_fails() 
     assert_eq!(q["maxSellAmount"], "1001");
     assert_eq!(q["routes"].as_array().unwrap().len(), 1);
     assert_eq!(q["quality"]["budgetExhausted"], false);
+    assert_eq!(q["quality"]["budgetReasons"], json!([]));
 }
 
 #[tokio::test]

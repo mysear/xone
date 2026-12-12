@@ -35,6 +35,7 @@
         <div class="row"><label>最大跳数<input id="maxHops" type="number" min="1" value="3" required disabled aria-describedby="hopLimit" /><small id="hopLimit" class="muted"></small></label><label>滑点（bps）<input id="slippageBps" type="number" min="0" max="10000" value="50" /></label></div>
         <button id="calculateButton" class="primary" type="submit" disabled>计算兑换量</button>
         <p id="error" class="error" role="alert"></p>
+        <p id="retryNotice" role="status" hidden></p>
       </form>
 
       <section class="card result-card"><div class="form-header"><h2 id="resultHeading">兑换量估算</h2><span id="quoteTime" class="muted">—</span></div><div id="result" class="empty">计算后显示兑换量、路线和状态版本。</div><div class="execution-panel"><h3>执行准备</h3><p id="executionAddressHint" class="muted">获取交易报价时填写调用方和收款方。</p><div class="row"><label>调用方<input id="caller" autocomplete="off" aria-describedby="executionAddressHint" placeholder="填写调用方地址" /></label><label>收款方<input id="recipient" autocomplete="off" aria-describedby="executionAddressHint" placeholder="填写收款方地址" /></label></div>
@@ -65,6 +66,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=quote-fees" type="module"></script>
+  <script src="src/app.js?v=quote-budgets" type="module"></script>
 </body>
 </html>
