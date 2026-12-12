@@ -561,7 +561,7 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool)
             assert_eq!(tail["amountOut"], candidate["buyAmount"]);
             assert_eq!(
                 flow["candidateHash"],
-                hash(&("xone-shared-v2-dag/6", basis, candidate)).unwrap()
+                hash(&("xone-shared-v2-dag/7", basis, candidate)).unwrap()
             );
         } else {
             assert_eq!(steps.len(), 3);

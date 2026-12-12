@@ -356,7 +356,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/198");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/199");
                 assert_eq!(limits["singleRouteCostSeedOrder"],
                     "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
                 assert_eq!(limits["finalCandidateRetentionPolicy"],
@@ -366,7 +366,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }));
                 assert_eq!(limits["sharedV2DagIntegerSearch"]["maxReplays"], 64);
                 assert_eq!(limits["sharedV2DagRefinement"], json!({
-                    "maxReplays":32, "policy":"ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
+                    "maxReplays":32, "policy":"CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
                 }));
                 let seeds = &limits["sharedCurveSeeds"];
                 assert_eq!(seeds["minAmountExclusive"], 128);

@@ -117,6 +117,15 @@ class QuoteWindowTest(unittest.TestCase):
         quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V63"
         commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
         self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        self.assertEqual(joint.shared_candidate_version("dag", self.quote), "dag/6")
+        limits["policyVersion"] = "quote-search-policy/199"
+        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        with self.assertRaisesRegex(ValueError, "wrong shared search limits"):
+            joint.audit_shared_search(self.quote)
+        limits["sharedV2DagRefinement"]["policy"] = "CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
+        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        self.assertEqual(joint.shared_candidate_version("dag", self.quote), "dag/7")
         del limits["finalCandidateRetentionPolicy"]
         commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):

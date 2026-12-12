@@ -232,6 +232,7 @@ fn verify(
             Some("quote-search-policy/196") => 196,
             Some("quote-search-policy/197") => 197,
             Some("quote-search-policy/198") => 198,
+            Some("quote-search-policy/199") => 199,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 198 {
@@ -253,7 +254,12 @@ fn verify(
         };
         let fee_order = json!("BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
         let branches = json!({"maxEvaluations":256,"largeBranchParts":32});
-        let refinement = json!({"maxReplays":32,"policy":"ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"});
+        let refinement_policy = if version >= 199 {
+            "CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
+        } else {
+            "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
+        };
+        let refinement = json!({"maxReplays":32,"policy":refinement_policy});
         if *announced != strategy
             || limits.get("singleRouteCostSeedOrder") != (version >= 197).then_some(&fee_order)
             || limits.get("finalCandidateRetentionPolicy") != (version >= 196).then_some(&direct)

@@ -1,4 +1,5 @@
 use super::{preferred_flow, prefix_step, split, validated_state, FlowStep, SearchStats, SharedFlowQuote};
+use crate::reserve_curve_bound::{equal_marginal_split, Curve, Quantity};
 use crate::{exact_out::ExactOutAllocation, Allocation};
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -6,11 +7,36 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use xone_domain::{Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
-pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/6";
+pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/7";
 pub const MAX_INTEGER_FLOW_ATOMS: usize = 32;
 pub const MAX_INTEGER_FLOW_REPLAYS: usize = 64;
 pub const MAX_REFINEMENT_REPLAYS: usize = 32;
-pub const REFINEMENT_POLICY: &str = "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS";
+pub const REFINEMENT_POLICY: &str = "CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS";
+
+struct CurveSeed {
+    arcs: [usize; 2],
+    curves: [Curve; 2],
+    height: usize,
+}
+
+// In series the continuous V2 maps compose exactly. In parallel, add
+// effective reserves (B/C, A/C). This is exact for equal spot rates and
+// only a search hint otherwise, never a bound or a settlement amount.
+fn series(first: Curve, second: Curve) -> Curve {
+    Curve {
+        curvature: first.curvature * &second.input + second.curvature * &first.output,
+        input: first.input * second.input,
+        output: first.output * second.output,
+    }
+}
+
+fn parallel(a: &Curve, b: &Curve) -> Curve {
+    Curve {
+        input: &a.input * &b.curvature + &b.input * &a.curvature,
+        output: &a.output * &b.curvature + &b.output * &a.curvature,
+        curvature: &a.curvature * &b.curvature,
+    }
+}
 
 struct Arc<'a> {
     from: &'a str,
@@ -175,6 +201,65 @@ impl<'a> Graph<'a> {
         }
     }
 
+    // Collapse isolated binary subtrees only up to their first join.
+    // A second producer would make the local amount depend on another
+    // branch, so never include any common suffix twice.
+    fn branch_model(
+        &self,
+        index: usize,
+        reverse: bool,
+        state: &BTreeMap<String, Pool>,
+        can_continue: &impl Fn() -> bool,
+        seeds: &mut Vec<CurveSeed>,
+    ) -> Option<(&str, Curve, usize)> {
+        if !can_continue() {
+            return None;
+        }
+        let (end, path) = self.branch(index, reverse);
+        let stem = split::branch_curve(state, &path)?;
+        let node = &self.nodes[end];
+        let (sources, targets) = if reverse {
+            (&node.outgoing, &node.incoming)
+        } else {
+            (&node.incoming, &node.outgoing)
+        };
+        if sources.len() != 1 {
+            return Some((end, stem, 0));
+        }
+        let [a, b] = targets.as_slice() else {
+            return None;
+        };
+        let (join, seed) = self.curve_seed([*a, *b], reverse, state, can_continue, seeds)?;
+        let combined = parallel(&seed.curves[0], &seed.curves[1]);
+        let model = if reverse {
+            series(combined, stem)
+        } else {
+            series(stem, combined)
+        };
+        let height = seed.height;
+        seeds.push(seed);
+        Some((join, model, height))
+    }
+
+    fn curve_seed(
+        &self,
+        [a, b]: [usize; 2],
+        reverse: bool,
+        state: &BTreeMap<String, Pool>,
+        can_continue: &impl Fn() -> bool,
+        seeds: &mut Vec<CurveSeed>,
+    ) -> Option<(&str, CurveSeed)> {
+        let (left_end, left, l_height) = self.branch_model(a, reverse, state, can_continue, seeds)?;
+        let (right_end, right, r_height) = self.branch_model(b, reverse, state, can_continue, seeds)?;
+        (left_end == right_end).then_some((left_end, CurveSeed {
+            arcs: [a, b],
+            curves: [left, right],
+            height: 1 + l_height.max(r_height),
+        }))
+    }
+
+    // Return only a binary fork whose branches did not immediately
+    // rejoin. Ordinary branches already use split::refine below.
     fn refine_branches(
         &self,
         amount: &Amount,
@@ -183,19 +268,17 @@ impl<'a> Graph<'a> {
         funds: Option<Funds<'_>>,
         stats: &mut SearchStats,
         can_continue: &impl Fn() -> bool,
-    ) {
+    ) -> Option<[usize; 2]> {
         if shares.len() < 2 {
-            return;
+            return None;
         }
         let branches = shares
             .iter()
             .map(|(index, _)| self.branch(*index, funds.is_some()))
             .collect::<Vec<_>>();
-        let Some((join, _)) = branches.first() else {
-            return;
-        };
+        let (join, _) = branches.first()?;
         if branches.iter().any(|(end, _)| end != join) {
-            return;
+            return (shares.len() == 2).then(|| [shares[0].0, shares[1].0]);
         }
         let paths = branches
             .iter()
@@ -205,7 +288,7 @@ impl<'a> Graph<'a> {
             .iter()
             .map(|(_, units)| units.clone())
             .collect::<Vec<_>>();
-        let Some(units) = split::refine(
+        let units = split::refine(
             &amount.0,
             &original,
             &paths,
@@ -213,12 +296,11 @@ impl<'a> Graph<'a> {
             funds,
             stats,
             can_continue,
-        ) else {
-            return;
-        };
+        )?;
         for ((_, share), units) in shares.iter_mut().zip(units) {
             *share = units;
         }
+        None
     }
 
     fn finish(
@@ -290,15 +372,29 @@ fn optimize_flow(
     if exhaustive || !can_continue() {
         return best;
     }
+    let mut seeds = Vec::<CurveSeed>::new();
+    let pair_count = graph.nodes.values().map(|node| {
+        let arcs = if exact_out { &node.incoming } else { &node.outgoing };
+        arcs.len() * arcs.len().saturating_sub(1) / 2
+    }).sum::<usize>();
+    let model_nested = (2..=MAX_REFINEMENT_REPLAYS / 8).contains(&pair_count);
     let adjusted = replay(&mut |quantity, arcs, pools| {
         let mut shares: Vec<_> = graph.partition(quantity, arcs, None).collect();
-        graph.refine_branches(quantity, &mut shares, pools, funds, stats, can_continue);
+        let fork = graph.refine_branches(quantity, &mut shares, pools, funds, stats, can_continue);
+        if let Some(pair) = fork.filter(|pair| model_nested && !seeds.iter().any(|s| s.arcs == *pair)) {
+            // Collect descendants once, discarding partial trees on failure.
+            let mut children = Vec::new();
+            if let Some((_, root)) = graph.curve_seed(pair, exact_out, pools, can_continue, &mut children) {
+                seeds.push(root);
+                seeds.extend(children.into_iter().rev());
+            }
+        }
         Some(shares)
     });
     // A local gain still has to improve the full flow after integer
     // settlement and execution limits at the other nodes.
     let best = preferred_flow(best, adjusted, exact_out);
-    refine_flow(graph, best, exact_out, stats, can_continue, |weights| {
+    refine_flow(graph, best, exact_out, &seeds, stats, can_continue, |weights| {
         replay(&mut |quantity, arcs, _| {
             Some(graph.partition(quantity, arcs, Some(weights)).collect())
         })
@@ -399,6 +495,7 @@ fn refine_flow(
     graph: &Graph<'_>,
     incumbent: Option<SharedFlowQuote>,
     exact_out: bool,
+    seeds: &[CurveSeed],
     stats: &mut SearchStats,
     can_continue: &impl Fn() -> bool,
     replay: impl Fn(&[BigUint]) -> Option<SharedFlowQuote>,
@@ -434,6 +531,77 @@ fn refine_flow(
     let pairs = refinement_pairs(graph, exact_out);
     let mut steps = vec![[None::<BigUint>, None]; pairs.len()];
     let mut attempted = BTreeSet::from([weights.clone()]);
+    let mut assess = |proposal: Vec<BigUint>, best: &mut Option<SharedFlowQuote>| {
+        if !attempted.insert(proposal.clone()) {
+            return Some(false);
+        }
+        // Only a new, positive transfer consumes a slot. Finishing
+        // exactly at the cap is not by itself proof of skipped work.
+        if stats.refinement_replays == MAX_REFINEMENT_REPLAYS {
+            stats.refinement_truncated = true;
+            return None;
+        }
+        stats.refinement_replays += 1;
+        if let Some(candidate) = replay(&proposal) {
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate.improves_on(current, exact_out))
+            {
+                *best = Some(candidate);
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+    // Spend at most half of the same replay budget near nested curve
+    // crossings. Keep two full bidirectional sweeps for adaptive search
+    // and leave the original recovery sequence intact for infeasible seeds.
+    if best.is_some() && !seeds.is_empty() {
+        let quantity = if exact_out { Quantity::Output } else { Quantity::Input };
+        // One pair per site, then divide remaining pairs by subtree
+        // height. Rounding at ancestors propagates through more swaps.
+        let extra = MAX_REFINEMENT_REPLAYS / 4 - seeds.len();
+        let total_height = seeds.iter().map(|s| s.height).sum::<usize>();
+        let mut height = 0;
+        let mut given = 0;
+        // Visit in settlement order so later splits use their actual
+        // new balances, including integer rounding along the stem.
+        for seed in seeds {
+            height += seed.height;
+            let prefix = (extra * height).div_ceil(total_height);
+            let radius = 1 + prefix - given;
+            given = prefix;
+            let [left, right] = seed.arcs;
+            let total = &weights[left] + &weights[right];
+            let Some((center, _)) = equal_marginal_split(
+                &seed.curves[0], &seed.curves[1], &total, quantity, can_continue,
+            ) else {
+                continue;
+            };
+            for distance in 0..radius {
+                for share in [
+                    (center > BigUint::from(distance)).then(|| &center - distance),
+                    Some(&center + distance + 1usize),
+                ].into_iter().flatten() {
+                    if !can_continue() {
+                        return best;
+                    }
+                    if share.is_zero() || share >= total {
+                        continue;
+                    }
+                    let mut proposal = weights.clone();
+                    proposal[right] = &total - &share;
+                    proposal[left] = share;
+                    if assess(proposal, &mut best).is_none() {
+                        return best;
+                    }
+                }
+            }
+            if let Some(flow) = &best {
+                settle(&mut weights, flow);
+            }
+        }
+    }
     // Preserve single-atom probes when a full coarse sweep still fits.
     let coarse_round = usize::from(pairs.len() <= MAX_REFINEMENT_REPLAYS / 4);
     for round in 0.. {
@@ -473,25 +641,10 @@ fn refine_flow(
                 let mut proposal = weights.clone();
                 proposal[donor] -= &delta;
                 proposal[receiver] += &delta;
-                if !attempted.insert(proposal.clone()) {
-                    continue;
-                }
-                // Only a new, positive transfer consumes a slot. Finishing
-                // exactly at the cap is not by itself proof of skipped work.
-                if stats.refinement_replays == MAX_REFINEMENT_REPLAYS {
-                    stats.refinement_truncated = true;
+                let Some(gain) = assess(proposal, &mut best) else {
                     return best;
-                }
-                stats.refinement_replays += 1;
-                if let Some(candidate) = replay(&proposal) {
-                    if best
-                        .as_ref()
-                        .is_none_or(|current| candidate.improves_on(current, exact_out))
-                    {
-                        best = Some(candidate);
-                        improved = true;
-                    }
-                }
+                };
+                improved |= gain;
             }
             // Compare both directions at the same center. Rebase on the
             // actual settled shares, as an upstream move can change a
@@ -835,7 +988,7 @@ mod tests {
             assert_eq!(pairs.len(), distinct.len());
             let replays = std::cell::Cell::new(0);
             let mut stats = SearchStats::default();
-            let selected = refine_flow(&graph, None, exact_out, &mut stats, &|| true, |weights| {
+            let selected = refine_flow(&graph, None, exact_out, &[], &mut stats, &|| true, |weights| {
                 replays.set(replays.get() + 1);
                 assert!(weights.iter().all(|w| !w.is_zero()));
                 None
@@ -865,7 +1018,7 @@ mod tests {
             steps: Vec::new(),
         };
         let mut stats = SearchStats::default();
-        let selected = refine_flow(&graph, None, true, &mut stats, &|| !expired.get(), |weights| {
+        let selected = refine_flow(&graph, None, true, &[], &mut stats, &|| !expired.get(), |weights| {
             assert!(!expired.get());
             if weights[first_arc] > BigUint::from(60u8) {
                 return None;

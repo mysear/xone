@@ -34,7 +34,7 @@ PROCESS_LIMITS = '3cfbc4797cca5e507f9328d23ea541bb1b9171486794d02e94ff7e0b5867a0
 def _request_hash(req, q, out, process):
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 199)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 200)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 198:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V38', 'REVERSE_TOKEN_BEAM_V63'
@@ -48,7 +48,9 @@ def _request_hash(req, q, out, process):
     del base['policyVersion']
     for first, key, expected in (
         (192, 'sharedV2DagIntegerSearch', dict(maxOrderAtoms=32, maxReplays=64)),
-        (193, 'sharedV2DagRefinement', dict(maxReplays=32, policy='ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS')),
+        (193, 'sharedV2DagRefinement', dict(maxReplays=32, policy=(
+            'CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS' if revision >= 199 else
+            'ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS'))),
         (194, 'sharedV2BranchSearch', dict(maxEvaluations=256, largeBranchParts=32)),
         (196, 'finalCandidateRetentionPolicy',
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT' if revision >= 198 else

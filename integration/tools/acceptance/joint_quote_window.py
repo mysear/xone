@@ -188,19 +188,19 @@ def fetch_quote(base, token, quote, timeout):
 
 
 COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196",
-                       "quote-search-policy/197", "quote-search-policy/198")
+                       "quote-search-policy/197", "quote-search-policy/198", "quote-search-policy/199")
 
 
 def audit_shared_search(quote):
     """Counters are cumulative over all tried bases, including unsuccessful candidates."""
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
-    if version in ("quote-search-policy/197", "quote-search-policy/198"):
+    if version in ("quote-search-policy/197", "quote-search-policy/198", "quote-search-policy/199"):
         require(limits.get("singleRouteCostSeedOrder") ==
                 "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER", "invalid fee seed order")
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
-    if version == "quote-search-policy/198":
+    if version in ("quote-search-policy/198", "quote-search-policy/199"):
         strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"}
         require(limits.get("finalCandidateRetentionPolicy") ==
                 "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT",
@@ -222,9 +222,11 @@ def audit_shared_search(quote):
         require("sharedV2BranchSearch" not in limits and "sharedSearch" not in quality,
                 "legacy quote mixes different shared search policies")
         return None
+    refinement = ("CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS" if version == "quote-search-policy/199"
+                  else "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS")
     require(limits["sharedV2BranchSearch"] == {"maxEvaluations": 256, "largeBranchParts": 32}
             and limits["sharedV2DagIntegerSearch"] == {"maxOrderAtoms": 32, "maxReplays": 64}
-            and limits["sharedV2DagRefinement"] == {"maxReplays": 32, "policy": "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"},
+            and limits["sharedV2DagRefinement"] == {"maxReplays": 32, "policy": refinement},
             "wrong shared search limits")
     rows, reasons = quality["sharedSearch"], quality["budgetReasons"]
     require(set(rows) == {"sharedPrefix", "sharedSuffix", "sharedDag"}
@@ -341,16 +343,22 @@ def audit_shared_binding(request, quote):
     require(quote["quoteId"] == ("xo-" if exact_out else "") + digest(identity), "invalid shared quote ID")
 
 
+def shared_candidate_version(flow, quote):
+    if flow == "dag":
+        policy = quote["searchPolicyLimits"]["policyVersion"]
+        return {"quote-search-policy/192": "dag/5", "quote-search-policy/199": "dag/7"}.get(policy, "dag/6")
+    return {"prefix": "prefix/3", "suffix": "suffix/3"}[flow]
+
+
 def shared_selection(request, quote, spent, gross):
     quality, costs = quote["quality"], quote["costs"]
     ranking = quality["costRanking"]
     choice = ranking["executionSelection"]
     kind = choice["kind"]
-    field, version = {"SHARED_PREFIX": ("sharedPrefix", "prefix/3"),
-                      "SHARED_SUFFIX": ("sharedSuffix", "suffix/3"),
-                      "SHARED_DAG": ("sharedDag", "dag/6")}[kind]
-    if kind == "SHARED_DAG" and quote["searchPolicyLimits"]["policyVersion"] == "quote-search-policy/192":
-        version = "dag/5"
+    field, flow = {"SHARED_PREFIX": ("sharedPrefix", "prefix"),
+                   "SHARED_SUFFIX": ("sharedSuffix", "suffix"),
+                   "SHARED_DAG": ("sharedDag", "dag")}[kind]
+    version = shared_candidate_version(flow, quote)
     steps, plan, selection = quote["routes"], quote["planHash"], quote["executionSelectionHash"]
     require(kind == quote["routeKind"] and choice["steps"] == steps and choice["basisPlanHash"] == plan
             and choice["selectionHash"] == costs["executionSelectionHash"] == selection

@@ -1734,6 +1734,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [Rust 回归](integration/artifacts/local/quote-round185.z6LIVZ/asuite185.log) 18 组 362 项通过、7 项忽略。[固定 EVM 原合约](integration/artifacts/local/quote-round185.z6LIVZ/avm185.log) 56 条及[本地 Bank](integration/artifacts/local/quote-round185.z6LIVZ/abank185.log) 16 条共 20 跳分别通过金额对照。[本地 Geth 跨块及并发复验](integration/artifacts/local/quote-round185.z6LIVZ/ageth185.log)通过。[新版](integration/artifacts/local/quote-round185.z6LIVZ/afront185.log)与[历史版](integration/artifacts/local/quote-round185.z6LIVZ/afrontold185.log)前端复验各通过 6 份报价、拒绝 228 个变异。现场验收另行补齐，未广播交易。
 
+### 最佳兑换量第五十七轮（2026-12-13）
+
+按 §13.4、§13.5、§23.9 改进[共享 V2 路径图](dex-router/crates/optimizer/src/shared_v2/dag.rs)的嵌套分叉分配。串联曲线与并联等效储备用来估计边际相等的位置。上层取整会影响后续多跳，按子树高度分配交点附近的试算次数。曲线试算最多用 16 次，和自适应精调合计最多 32 次，始终以完整整数重放决定是否采用。无可行初始解时继续按原顺序寻找能满足付款上限的分配。搜索策略升至 /199，路径图候选升至 /7。[本地复跑](dex-router/README.md#核对共享-v2-路径图的拆单质量)
+
+[旧版 34b2a42f](integration/artifacts/local/quote-round186.jXzBjM/cbase186.log)在相同的五池测试中有三项未达到穷举值。初版等深分支已达最优，不等深 ExactIn 却比旧版少收 4 个原子单位，已调整预算分配并将四项验收全部收紧为零差。[最终结果](integration/artifacts/local/quote-round186.jXzBjM/bfocus186.log)与独立穷举 34,991,738 种正整数分配一致。固定 4,096 个原子单位，等深 ExactIn 到账 269,843 → 269,856，ExactOut 付款 844,417 → 844,272。不等深 ExactIn 到账 275,386 → 275,395，ExactOut 付款仍为 794,301。四项均使用 66 个分支评估单位和 32 次精调，均披露预算截断。零差仅适用于上述固定拓扑和输入。
+
+[最终 Rust 回归](integration/artifacts/local/quote-round186.jXzBjM/bsuite186.log) 17 组 339 项通过，7 项忽略。[网格与联合窗口](integration/artifacts/local/quote-round186.jXzBjM/cchecks186.log) 32 项通过。[原合约金额](integration/artifacts/local/quote-round186.jXzBjM/cvm186.log) 56 条与[本地 Bank](integration/artifacts/local/quote-round186.jXzBjM/cbank186.log) 16 条、20 跳复算一致。[两批网格逐字段对比](integration/artifacts/local/quote-round186.jXzBjM/ccompare186.log)只有配置发布标识、时间和相关绑定摘要变化。并行运行时 Geth 回退检查前报价已过期，保持有效期不变，[单独复跑](integration/artifacts/local/quote-round186.jXzBjM/cgeth186.log)两种金额模式的跨块刷新、并发缓存和回退检查均通过。[新版](integration/artifacts/local/quote-round186.jXzBjM/cfront186.log)和[历史版](integration/artifacts/local/quote-round186.jXzBjM/afrontold186.log)前端各通过 6 份报价并拒绝 228 个变异。未向公网广播交易，现场验收范围不变。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

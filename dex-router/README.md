@@ -190,7 +190,9 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 精调轮流选择分叉，在两个方向上分别调整转移量。ExactIn 按最终到账比较，ExactOut 按满足输入上限的实际付款比较。每次改善后按实际结算更新各分叉的权重。中途耗尽预算时只保留已经完整重放的有效候选。费用排序另行比较可执行方案，以上次数都不能用来推断全局最优。
 
-在 `dex-router` 目录运行 `cargo test --locked -p xone-optimizer --test dag_refinement_oracle -- --nocapture`，可查看两个固定五池样本的报价、穷举最优值和相差的原子单位数，并复查付款上限很紧时能否找到可行方案。
+从 `quote-search-policy/199` 起，共享路径图候选使用 `xone-shared-v2-dag/7`。对可以分开计算、最终汇合到同一代币的嵌套二分支，优化器把串联池的连续曲线组合起来，用两条并联分支的等效储备估计分流位置。分支初始价格不同或逐跳取整时，估计可能有偏差。最终金额始终由完整路径按整数重放确定。
+
+在 `dex-router` 目录运行 `cargo test --locked -p xone-optimizer --test dag_refinement_oracle -- --nocapture`，可查看五池图在分支等深和不等深时的双向报价、穷举最优值、相差的原子单位数和搜索计数，并复查付款上限很紧时能否找到可行方案。
 
 #### 本地复现共享池 VERIFIED
 

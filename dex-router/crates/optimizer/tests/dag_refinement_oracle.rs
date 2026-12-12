@@ -4,7 +4,7 @@
 use xone_domain::{protocols::V2State, v2_swap, Amount, Pool, Snapshot};
 use xone_optimizer::{
     evaluate_allocation, exact_out,
-    shared_v2::{dag, SharedFlowQuote},
+    shared_v2::{dag, SearchStats, SharedFlowQuote, BRANCH_EVALUATIONS},
     AllocatedRoute,
 };
 use xone_routing::{Edge, Funds, PathQuote};
@@ -12,6 +12,7 @@ use xone_routing::{Edge, Funds, PathQuote};
 const TOTAL: u64 = 4096;
 const DIRECT: u64 = 2400;
 const SHARED: u64 = 8400;
+const DEEPER_RIGHT: u64 = 14_000;
 const CAP: u64 = 5_000_000;
 // A distinct token pair on the longer branch avoids duplicate pairs in
 // one V2 factory. For 0 < q < N, q*(N-q) <= N²/4 < Y-N. Hence the integer
@@ -28,7 +29,7 @@ fn address(id: usize) -> String {
     format!("0x{id:040x}")
 }
 
-fn pools(out: bool) -> Vec<Pool> {
+fn pools(out: bool, right_depth: u64) -> Vec<Pool> {
     let snapshot: Snapshot =
         serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
     let block = &snapshot.reference.block;
@@ -36,7 +37,7 @@ fn pools(out: bool) -> Vec<Pool> {
         (1, 4, DIRECT, 100 * DIRECT),
         (1, 2, SHARED, SHARED),
         (2, 4, SHARED, 100 * SHARED),
-        (2, 3, SHARED, 100 * SHARED),
+        (2, 3, right_depth, 100 * right_depth),
         (3, 4, X, Y),
     ]
     .into_iter()
@@ -95,11 +96,15 @@ fn swap(out: bool, q: u64, x: u64, y: u64) -> u64 {
 
 // Enumerate both integer splits, including every way to distribute an
 // odd intermediate balance. Every edge in this fixed topology must trade.
-fn optimum(out: bool) -> u64 {
+fn optimum(out: bool, right_depth: u64) -> u64 {
     let max_mid = swap(out, TOTAL - 1, SHARED, SHARED);
-    let branches: Vec<_> = (0..=max_mid)
+    assert!(max_mid < SHARED && max_mid < right_depth);
+    let left_cost: Vec<_> = (0..=max_mid)
+        .map(|q| swap(out, q, SHARED, 100 * SHARED))
+        .collect();
+    let right_cost: Vec<_> = (0..=max_mid)
         .map(|q| {
-            let pay = swap(out, q, SHARED, 100 * SHARED);
+            let pay = swap(out, q, right_depth, 100 * right_depth);
             if q > 0 {
                 assert!(pay < N);
                 let extra = if out {
@@ -119,12 +124,8 @@ fn optimum(out: bool) -> u64 {
         }
         let bypass = swap(out, direct, DIRECT, 100 * DIRECT);
         let mid = swap(out, TOTAL - direct, SHARED, SHARED) as usize;
-        // Both branch tables agree, so exchanging them is symmetric.
-        for left in 1..=mid / 2 {
-            if mid - left >= branches.len() {
-                continue;
-            }
-            let value = bypass + branches[left] + branches[mid - left];
+        for left in 1..mid {
+            let value = bypass + left_cost[left] + right_cost[mid - left];
             if out {
                 if value <= CAP {
                     best = best.min(value);
@@ -137,7 +138,10 @@ fn optimum(out: bool) -> u64 {
     best
 }
 
-fn check(out: bool, flow: &SharedFlowQuote, pools: &[Pool]) {
+fn check(out: bool, flow: &SharedFlowQuote, pools: &[Pool], right_depth: u64, stats: SearchStats) {
+    assert_eq!(stats.integer_replays, 0);
+    assert!((1..=32).contains(&stats.refinement_replays));
+    assert!(stats.branch_evaluations <= BRANCH_EVALUATIONS);
     assert_eq!(flow.steps.len(), 5);
     let [direct, common, left, right, extra] = std::array::from_fn(|i| {
         let pool = &pools[i];
@@ -171,9 +175,9 @@ fn check(out: bool, flow: &SharedFlowQuote, pools: &[Pool]) {
     assert_eq!(common.1, left.0 + right.0);
     assert_eq!(extra, (right.1, right.1));
     let actual = direct.1 + left.1 + extra.1;
-    let best = optimum(out);
+    let best = optimum(out, right_depth);
     eprintln!(
-        "exact_out={out} actual={actual} exhaustive={best} gap={}",
+        "exact_out={out} right_depth={right_depth} actual={actual} exhaustive={best} gap={} {stats:?}",
         actual.abs_diff(best)
     );
     if out {
@@ -185,13 +189,11 @@ fn check(out: bool, flow: &SharedFlowQuote, pools: &[Pool]) {
         assert_eq!(flow.buy_amount, amount(actual));
         assert!(actual <= best);
     }
-    // The inverse curve near its liquidity limit is more sensitive to
-    // split changes. These tolerances apply only to these two fixtures.
-    let bps = if out { 50 } else { 10 };
-    assert!(
-        actual.abs_diff(best) * 10_000 <= best * bps,
-        "{actual} vs {best}"
-    );
+    assert_eq!(actual, best);
+    if right_depth == DEEPER_RIGHT {
+        // With unequal depths the best second fork is far from 50/50.
+        assert!(right.0 > left.0);
+    }
 }
 
 fn routes(pools: &[Pool], out: bool) -> Vec<(Vec<Edge>, Amount)> {
@@ -217,9 +219,8 @@ fn routes(pools: &[Pool], out: bool) -> Vec<(Vec<Edge>, Amount)> {
     routes
 }
 
-#[test]
-fn exact_in_refines_the_split_before_the_second_fork() {
-    let pools = pools(false);
+fn check_exact_in(right_depth: u64) {
+    let pools = pools(false, right_depth);
     let proposals = routes(&pools, false)
         .into_iter()
         .map(|(edges, amount_in)| AllocatedRoute {
@@ -236,17 +237,17 @@ fn exact_in_refines_the_split_before_the_second_fork() {
         })
         .collect::<Vec<_>>();
     let basis = evaluate_allocation(&pools, &proposals, &Amount::zero()).unwrap();
-    let flow = dag::quote_exact_in(&pools, &basis).unwrap();
-    check(false, &flow, &pools);
+    let (flow, stats) = dag::quote_exact_in_with_stats(&pools, &basis, &|| true);
+    let flow = flow.unwrap();
+    check(false, &flow, &pools, right_depth, stats);
     assert_eq!(
         dag::replay_candidate_exact_in(&pools, &basis, &flow),
         Some(flow)
     );
 }
 
-#[test]
-fn exact_out_refines_the_split_after_the_first_join() {
-    let pools = pools(true);
+fn check_exact_out(right_depth: u64) {
+    let pools = pools(true, right_depth);
     let proposals = routes(&pools, true)
         .into_iter()
         .map(|(edges, amount_out)| exact_out::ExactOutProposal { edges, amount_out })
@@ -258,8 +259,9 @@ fn exact_out_refines_the_split_after_the_first_join() {
     let basis =
         exact_out::evaluate_allocation(&pools, &proposals, &amount(TOTAL), &amount(CAP), funds)
             .unwrap();
-    let flow = dag::quote_exact_out(&pools, &basis, funds).unwrap();
-    check(true, &flow, &pools);
+    let (flow, stats) = dag::quote_exact_out_with_stats(&pools, &basis, funds, &|| true);
+    let flow = flow.unwrap();
+    check(true, &flow, &pools, right_depth, stats);
     assert_eq!(
         dag::replay_candidate_exact_out(&pools, &basis, funds, &flow),
         Some(flow)
@@ -267,8 +269,28 @@ fn exact_out_refines_the_split_after_the_first_join() {
 }
 
 #[test]
+fn exact_in_refines_the_split_before_the_second_fork() {
+    check_exact_in(SHARED);
+}
+
+#[test]
+fn exact_out_refines_the_split_after_the_first_join() {
+    check_exact_out(SHARED);
+}
+
+#[test]
+fn exact_in_refines_unequal_branches() {
+    check_exact_in(DEEPER_RIGHT);
+}
+
+#[test]
+fn exact_out_refines_unequal_branches() {
+    check_exact_out(DEEPER_RIGHT);
+}
+
+#[test]
 fn exact_out_recovers_a_skewed_split_under_a_tight_input_cap() {
-    let mut pools = pools(true);
+    let mut pools = pools(true, SHARED);
     let branch = (100_000_000_000_000, 10_000_000_000);
     for (pool, (x, y)) in pools
         .iter_mut()

@@ -103,7 +103,7 @@ pub(super) fn branches_share_pool(branches: &[&[Edge]]) -> bool {
         .any(|edge| !physical.insert(edge.pool_id.as_str()))
 }
 
-fn branch_curve(state: &BTreeMap<String, Pool>, edges: &[Edge]) -> Option<Curve> {
+pub(super) fn branch_curve(state: &BTreeMap<String, Pool>, edges: &[Edge]) -> Option<Curve> {
     let mut curve = Curve {
         output: BigUint::one(),
         input: BigUint::one(),

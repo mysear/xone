@@ -18,7 +18,7 @@ import urllib.request
 
 from candidate_cost_http import check_adjusted_quote
 from evm_dynamic_fee_http import ROOT, check_cached_quote, require
-from joint_quote_window import COMPARISON_POLICIES, quote_quality
+from joint_quote_window import COMPARISON_POLICIES, quote_quality, shared_candidate_version
 from native_valuation_http import prepare
 from native_valuation_vectors import digest
 
@@ -669,14 +669,14 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             (output / 'quote.json').write_text(json.dumps(quote) + '\n')
             candidate = quote['quality'][quality_field]
             ordered_quote = quote | quote['quality'].get('orderedExecution', {})
+            version = shared_candidate_version(flow, quote)
             if flow == 'suffix':
                 audit_shared_suffix(ordered_quote, report['binding']['pools'], exact_out)
             else:
-                version = {'prefix': '3', 'dag': '6'}[flow]
                 require(candidate['executionSupported'] == (mode != 'missing-executor')
                         and candidate['basisPlanHash'] == quote['planHash']
                         and candidate['candidateHash'] == digest([
-                            f'xone-shared-v2-{flow}/{version}', quote['planHash'], candidate['candidate']
+                            f'xone-shared-v2-{version}', quote['planHash'], candidate['candidate']
                         ]), f'{flow} evidence or execution availability mismatch')
                 steps = candidate['candidate']['steps']
                 if flow == 'prefix':
@@ -724,7 +724,6 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         continue
                     alternative, = [entry for entry in quote['quality']['sharedExecutionCandidates']
                                     if entry['candidateHash'] == row['candidateHash']]
-                    version = {'prefix': '3', 'dag': '6', 'suffix': '3'}[flow]
                     require(row['flow'] == alternative['flow'] == quality_field
                             and row['basisPlanHash'] == quote['planHash']
                             and row['sharedBasisPlanHash'] == alternative['basisPlanHash']
@@ -732,7 +731,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and row['priceBookHash'] == ranking['priceBookHash']
                             and row['publicationRevision'] == ranking['publicationRevision']
                             and row['candidateHash'] == digest([
-                                f'xone-shared-v2-{flow}/{version}', alternative['basisPlanHash'], alternative['candidate']
+                                f'xone-shared-v2-{version}', alternative['basisPlanHash'], alternative['candidate']
                             ]), 'wrong alternative candidate or comparison basis')
                     # Alternative rows carry a digest instead of a full execution. Re-execute the
                     # candidate and remove only the HTTP envelope before checking the commitment.
