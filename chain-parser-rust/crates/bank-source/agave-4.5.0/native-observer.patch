@@ -140,6 +140,47 @@ index 084f64ce416ce3eb425d177925ed0f575f7af8c6..e0805db1f0b6b14f5a09b73ba689f84f
          let plugin_manager = self.plugin_manager.load();
  
          if plugin_manager.plugins().next().is_none() {
+diff --git a/gossip/src/cluster_info.rs b/gossip/src/cluster_info.rs
+index 2ee78e06177db2826f10ea3f6aaacd34d4bb089b..7cafcf16cc68d11237a09588385a5feb87a7ad9a 100644
+--- a/gossip/src/cluster_info.rs
++++ b/gossip/src/cluster_info.rs
+@@ -1567,5 +1567,5 @@ impl ClusterInfo {
+             .spawn(move || {
+-                let mut last_push = 0;
+-                let mut last_contact_info_trace = timestamp();
+-                let mut last_contact_info_save = timestamp();
++                let mut last_push = None;
++                let mut last_contact_info_trace = Instant::now();
++                let mut last_contact_info_save = Instant::now();
+                 let mut entrypoints_processed = false;
+@@ -1576,5 +1576,6 @@ impl ClusterInfo {
+                     }
+-                    let start = timestamp();
++                    let start = Instant::now();
++                    let elapsed_ms = |since| start.duration_since(since).as_millis() as u64;
+                     if self.contact_debug_interval != 0
+-                        && start - last_contact_info_trace > self.contact_debug_interval
++                        && elapsed_ms(last_contact_info_trace) > self.contact_debug_interval
+                     {
+@@ -1590,3 +1591,3 @@ impl ClusterInfo {
+                     if self.contact_save_interval != 0
+-                        && start - last_contact_info_save > self.contact_save_interval
++                        && elapsed_ms(last_contact_info_save) > self.contact_save_interval
+                     {
+@@ -1612,8 +1613,10 @@ impl ClusterInfo {
+                     //we saw a deadlock passing an self.read().unwrap().timeout into sleep
+-                    if start - last_push > CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2 {
++                    if last_push
++                        .is_none_or(|last| elapsed_ms(last) > CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2)
++                    {
+                         self.refresh_my_gossip_contact_info();
+                         self.refresh_push_active_set(&stakes, gossip_validators.as_ref(), &sender);
+-                        last_push = timestamp();
++                        last_push = Some(Instant::now());
+                     }
+-                    let elapsed = timestamp() - start;
++                    let elapsed = start.elapsed().as_millis() as u64;
+                     if GOSSIP_SLEEP_MILLIS > elapsed {
 diff --git a/ledger/Cargo.toml b/ledger/Cargo.toml
 index 08bf9d1781b95718311e82229b19bce1ee7b054d..c6fbdd55ca122f635a372a83dabb781a7dade277 100644
 --- a/ledger/Cargo.toml

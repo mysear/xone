@@ -1161,6 +1161,18 @@ Linux 旧 Bank 夹具按实际 mTLS 水位识别写入副本和备用副本，�
 
 实跑中槽 `24、39、59、76` 的交易均达到 finalized。Linux 客体记录八次墙钟回退，最大约 112 毫秒。捕获精确提交前，Agave 的 Gossip 循环在 `cluster_info.rs:1618` 再次因无符号减法溢出而退出。未进入双侧断联、删除和续提。 [进程诊断](integration/artifacts/local/parser-round121/linux-old-bank-roles/native-validator.tail.log) · [时钟观测](integration/artifacts/local/parser-round121/linux-old-bank-roles/guest-clock-observations.json)
 
+### 解析阶段第一百二十二轮（2026-12-12）
+
+Agave 4.5.0 的 Gossip 主循环改用单调时钟计算联系信息跟踪、保存、推送和轮次休眠间隔。保留首次刷新及后续严格大于阈值的判断。更新上游源码与补丁摘要，固定源码安装预检、实际应用、三项计时测试和独立审查通过。Linux 离线构建成功，validator SHA-256 为 `e6c69c2263141910f42abe7d1c933cb88e979523c4a1ddb232f502ffcdb6f0a7`。 [源码固定记录](chain-parser-rust/crates/bank-source/agave-4.5.0/source-pin.json) · [Linux 构建](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r122.log)
+
+联验诊断器独立对每份可读响应执行生产桥的完整校验，再按同次请求核对实例、角色、来源及写入代次。首侧断联时，真实留存的存活侧响应通过，错误链、实例、保护引用和代次等输入均被拒绝。首轮实跑采样记录十次墙钟回退，未复现 Gossip 溢出。候选提交在捕获前推进，检查点观察器拒绝过期提交，最终等待超时。 [诊断器](integration/artifacts/local/parser-round122/observe_validated.py) · [首轮捕获](integration/artifacts/local/parser-round122/linux-old-bank-validated/old-checkpoint-attempt-001/retry.json)
+
+同一构建的第二次试跑在槽 `16` 取得签名 Bank、Kafka 序号 `17`、偏移 `[64,67)` 及 50 帧封闭 WAL。独立逐次核对备用侧断联时的请求 `001` 和写入侧断联时的请求 `000`，两次均由另一侧在同请求内返回有效 200，拒绝删除且原件与归档摘要一致。两次恢复均重新取得双侧授权。最后一次授权水位为槽 `88`，终态盘点中旧原件已消失，209 份受保护原件摘要一致。写入最终联合证据时共享目录返回权限错误，删除时序和续提证据不完整。 [双侧断联证据](integration/artifacts/local/parser-round122/linux-old-bank-validated-b/) · [中断位置](integration/artifacts/local/parser-round122/linux-old-bank-validated-b.run.log)
+
+后续将临时证书和验收输出改为 Linux 客体本地磁盘。槽 `17` 的试跑获准删除时，授权内的 8 个保护哈希与删除前盘点没有交集，未通过受保护文件保留检查。另一组试跑在故障注入阶段等待存活侧有效水位超时。 [授权原文](integration/artifacts/local/parser-round122/linux-old-bank-validated-d/healthy-exporter-014.response) · [存活侧检查](integration/artifacts/local/parser-round122/linux-old-bank-validated-e.run.log)
+
+第三组客体磁盘试跑完成两次断联保留和恢复，释放旧文件锁前的一秒联合授权检查超时。下一轮仅在锁仍持有时重试新鲜授权，实际释放后继续按原条件核验物理删除、受保护文件和后继提交。解析主网覆盖保持 `13/16`。 [释放前拒绝记录](integration/artifacts/local/parser-round122/linux-old-bank-validated-f.run.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

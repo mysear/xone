@@ -53,6 +53,10 @@
         "upstream_sha256": "038cbe6fd016a5df20814c5a5e547e934742fa09a0f404d756e0d3c4be0293df"
       },
       {
+        "path": "gossip/src/cluster_info.rs",
+        "upstream_sha256": "4b652af51af2acc8a1f5334bdc811579eedc877965831179608bb7a642f9af03"
+      },
+      {
         "path": "runtime/src/transaction_execution.rs",
         "upstream_sha256": "6f65575b136092e8a6c856067d0177ad70263e7a84979dcf4cc150aaa44d21ba"
       },
@@ -62,7 +66,7 @@
       }
     ],
     "patch": "native-observer.patch",
-    "patch_sha256": "b9eb36ea13c8b2689aa79699b6a705912cdfaa61a0729ced8d65eea3436cd329"
+    "patch_sha256": "b5ab7c2fbb8df93a1e2d4d6320f75d332bd523e80cdf3f460ed877637c683e62"
   },
   "yellowstone": {
     "repository": "https://github.com/rpcpool/yellowstone-grpc",
