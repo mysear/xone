@@ -1702,6 +1702,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [集中回归](integration/artifacts/local/quote-round181.TW8nJz/asuite181.log) 13 组 217 项通过、7 项忽略，[格式调整后复验](integration/artifacts/local/quote-round181.TW8nJz/final181.log)通过。独立验收重复双向并发 5 轮，取消、错误恢复和遍历预算隔离 20 轮均通过，代码复审通过。覆盖本地受控并发，未测主网峰值和尾延迟。主网固定金额仍为 52/64，现场验收后补。
 
+### 最佳兑换量第五十三轮（2026-12-13）
+
+按 §15.5 和 WP16 将带地址 ExactIn、ExactOut 的哈希前缀分片锁替换为[按链和完整请求哈希协调](dex-router/crates/quote-api/src/quote_flight.rs)。缓存判断和登记在同一临界区完成，只有获得计算名额才登记。阻塞计算持有登记到退出，等待者受各自的截止时间约束，醒来后重新核对缓存。不同请求的有效 FAST 缓存无需等待其他计算。需要复核的 VERIFIED 命中仍申请名额并独立核验证据。[并发与缓存说明](dex-router/README.md#带地址报价的并发与缓存)
+
+[旧版 13a54d05 对照](integration/artifacts/local/quote-round182.f9j0AQ/abase182.log)将同链单名额计算暂停后，不同金额的有效缓存命中等待 2 秒超时。[新版 HTTP 用例](dex-router/crates/quote-api/tests/quote_flight.rs)覆盖双向缓存命中且有效期不变、同键等待复用、异键有名额时并行及容量耗尽返回 429。独立重复 3 次通过，整数枚举核对卖出 100、101 分别得到 90、91，买入 100、101 最少支付 112、113。
+
+[集中回归](integration/artifacts/local/quote-round182.f9j0AQ/asuite182.log) 14 组共 218 项通过，7 项忽略。[本地 Geth 双向共享池回放](integration/artifacts/local/quote-round182.f9j0AQ/dag/report.json)验证统一与旧版接口复用 VERIFIED 报价、执行证据绑定和重组拒绝。独立审查和验收通过本轮范围。同键 VERIFIED 复核结束会唤醒所有等待者，热点并发下的锁竞争和尾延迟待实测。主网固定金额覆盖仍为 52/64，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

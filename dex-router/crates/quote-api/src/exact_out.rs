@@ -293,38 +293,37 @@ impl Api {
             identity["candidate_price_book"] = json!(price);
         }
         let request_hash = hash(&identity)?;
-        let _flight = self
-            .lock_quote_flight(&request.chain_key, &request_hash, deadline)
-            .await?;
-        let existing = {
-            let cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
-            let clock_ms = now_ms();
-            cache
-                .iter()
-                .find(|(_, c)| {
-                    c.request_hash == request_hash
-                        && c.expires > clock_ms
-                        && c.view.is_valid()
-                        && crate::state_policy::can_reuse_quote(&c.response)
-                })
-                .map(|(id, c)| {
-                    (
-                        id.clone(),
-                        c.plan.context.clone(),
-                        c.plan.plan_hash.clone(),
-                        c.view.clone(),
-                        c.expires,
-                        c.response.clone(),
-                        c.quote_verification_evidence.clone(),
-                    )
-                })
-        };
+        let (existing, quote_permit) = self.admit_quote(
+            &request.chain_key,
+            &request_hash,
+            deadline,
+            verified_backend.is_some(),
+            &self.exact_out_cache,
+            |cache| {
+                let clock_ms = now_ms();
+                cache
+                    .iter()
+                    .find(|(_, c)| {
+                        c.request_hash == request_hash
+                            && c.expires > clock_ms
+                            && c.view.is_valid()
+                            && crate::state_policy::can_reuse_quote(&c.response)
+                    })
+                    .map(|(id, c)| {
+                        (
+                            id.clone(),
+                            c.plan.context.clone(),
+                            c.plan.plan_hash.clone(),
+                            c.view.clone(),
+                            c.expires,
+                            c.response.clone(),
+                            c.quote_verification_evidence.clone(),
+                        )
+                    })
+            },
+        ).await?;
         if let Some((id, context, plan_hash, cached_view, expires, mut response, evidence)) = existing {
             super::execution_binding::verify(&id, &cached_view, &context, &plan_hash, &response)?;
-            let _verification_permit = verified_backend
-                .as_ref()
-                .map(|_| self.acquire_quote_capacity(&request.chain_key))
-                .transpose()?;
             if verified_backend.is_some() {
                 self.recheck_verified_quote(evidence.as_ref(), &cached_view, expires, deadline)
                     .await?;
@@ -351,7 +350,6 @@ impl Api {
             self.observe_successful_quote(&cached_view, &response);
             return Ok(response);
         }
-        let _quote_permit = Arc::new(self.acquire_quote_capacity(&request.chain_key)?);
         let verified_backend = self.prepare_verified_backend(
             verified_backend,
             cost_backend.as_ref(),
@@ -360,7 +358,7 @@ impl Api {
             deadline,
         ).await?;
         let cost_backend = cost_backend.map(|backend| verified_backend.clone().unwrap_or(backend));
-        let worker_permit = _quote_permit.clone();
+        let worker_permit = quote_permit.clone();
         let traversal_consumed = state_policy::quote_traversal_counter();
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
