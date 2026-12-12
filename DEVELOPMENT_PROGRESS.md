@@ -1726,6 +1726,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [本地 Bank](integration/artifacts/local/quote-round184.wsrLDH/bank-final.json) 16 条计划、20 跳与原生数学一致。[Solana 分槽复验](integration/artifacts/local/quote-round184.wsrLDH/final-bound-verified.json) 12 格与受控原 SBF 程序核对通过，不代表同一冻结 Bank 或生产指令已执行。[严格主网矩阵](integration/artifacts/local/quote-round184.wsrLDH/matrix.json)仍为 52/64。未广播交易。
 
+### 最佳兑换量第五十六轮（2026-12-13）
+
+修复双向路由按分片价格裁剪时遗漏整单优价直达池的问题。在保留整单后备路线和完整拆单组合后，优先用可替换的直达名额保留整单最优且满足输入上限的直达池，不增加候选预算。搜索策略升至 /198，保留历史报价复验。
+
+[旧版 e2007930](integration/artifacts/local/quote-round185.z6LIVZ/bbase185.log)两项新增回归均失败。独立整数枚举比较四条单路和任意两路的所有非零切分。固定 10,000 原子单位、每跳成本 500 时，ExactIn 净收从 9,232 增至 9,371，ExactOut 总付从 10,769 降至 10,632。每跳成本 200 时两跳路线仍胜出。该结果仅覆盖指定样本，另一共享池样本在现有搜索预算下仍比穷举少收 13 或多付 145 个原子单位。
+
+[Rust 回归](integration/artifacts/local/quote-round185.z6LIVZ/asuite185.log) 18 组 362 项通过、7 项忽略。[固定 EVM 原合约](integration/artifacts/local/quote-round185.z6LIVZ/avm185.log) 56 条及[本地 Bank](integration/artifacts/local/quote-round185.z6LIVZ/abank185.log) 16 条共 20 跳分别通过金额对照。[本地 Geth 跨块及并发复验](integration/artifacts/local/quote-round185.z6LIVZ/ageth185.log)通过。[新版](integration/artifacts/local/quote-round185.z6LIVZ/afront185.log)与[历史版](integration/artifacts/local/quote-round185.z6LIVZ/afrontold185.log)前端复验各通过 6 份报价、拒绝 228 个变异。现场验收另行补齐，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

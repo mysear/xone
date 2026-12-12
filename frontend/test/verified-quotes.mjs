@@ -12,13 +12,18 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  if (policy === 'quote-search-policy/197') {
+  if (['quote-search-policy/197','quote-search-policy/198'].includes(policy)) {
     assert.equal(quote.searchPolicyLimits.singleRouteCostSeedOrder,
       'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER');
   } else {
     assert.equal(quote.searchPolicyLimits?.singleRouteCostSeedOrder, undefined);
   }
-  if (['quote-search-policy/196','quote-search-policy/197'].includes(policy)) {
+  if (policy === 'quote-search-policy/198') {
+    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
+      'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT');
+    assert.equal(quote.quality.candidateSearch.strategy,
+      kind === 'EXACT_OUT' ? 'REVERSE_TOKEN_BEAM_V63' : 'FORWARD_TOKEN_BEAM_V38');
+  } else if (['quote-search-policy/196','quote-search-policy/197'].includes(policy)) {
     assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT');
     assert.equal(quote.quality.candidateSearch.strategy,
@@ -103,7 +108,7 @@ async function check(dir, kind) {
     assert.equal(selection.bindingHash, build.bindingHash);
     const compare = q => sharedSingleRouteRows({...fields,kind}, q);
     const single = ranking.optimizer?.best_single_route;
-    if (['quote-search-policy/195','quote-search-policy/196','quote-search-policy/197'].includes(policy) &&
+    if (['quote-search-policy/195','quote-search-policy/196','quote-search-policy/197','quote-search-policy/198'].includes(policy) &&
         selection.scope === 'LOCAL_EVM_EXECUTION_FEES' && single) {
       const out = kind === 'EXACT_OUT';
       const baseline = BigInt(single.signed_objective_token_units);

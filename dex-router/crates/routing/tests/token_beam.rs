@@ -70,7 +70,16 @@ fn final_limit_search(
             1_000_000,
         ));
     }
-    let graph = Graph::build(&pools).unwrap();
+    four_route_search(&pools, slots, parts, cap)
+}
+
+fn four_route_search(
+    pools: &[Pool],
+    slots: usize,
+    parts: usize,
+    cap: u64,
+) -> (xone_routing::SearchResult, exact_out::ExactOutSearchResult) {
+    let graph = Graph::build(pools).unwrap();
     let budget = Budget {
         max_candidates: slots,
         split_parts: parts,
@@ -86,7 +95,7 @@ fn final_limit_search(
     let amount = Amount(10_000u64.into());
     let forward = xone_routing::search_with_refinement_cutoff(
         &graph,
-        &pools,
+        pools,
         (SELL, BUY),
         &amount,
         budget,
@@ -96,7 +105,7 @@ fn final_limit_search(
     .unwrap();
     let reverse = exact_out::search_with_refinement_cutoff(
         &graph,
-        &pools,
+        pools,
         (SELL, BUY),
         (&amount, &Amount(cap.into())),
         budget,
@@ -110,6 +119,60 @@ fn final_limit_search(
     assert_eq!(forward.candidates.len(), slots);
     assert_eq!(reverse.candidates.len(), slots);
     (forward, reverse)
+}
+
+#[test]
+fn whole_direct_beats_shard_leader_without_losing_the_best_split() {
+    let mut pools = vec![
+        pool_with_reserves(10, SELL, BUY, 100_000, 103_000),
+        pool(11, SELL, BUY, 1_000_000),
+    ];
+    pools[0].v2.as_mut().unwrap().factory = "0x00000000000000000000000000000000000000fb".into();
+    for i in 0..2u8 {
+        let middle = format!("0x{:040x}", 4 + i);
+        pools.push(pool(12 + 2 * i, SELL, &middle, 1_000_000));
+        pools.push(pool_with_reserves(
+            13 + 2 * i,
+            BUY,
+            &middle,
+            1_049_000 + u64::from(i) * 1000,
+            1_000_000,
+        ));
+    }
+    // Independent V2 integer amounts (received, required). Both direct
+    // pools can fill the order but their ranking flips after the first part.
+    let amounts = |a: u64, x: u64, y: u64| {
+        (
+            a * 997 * y / (1000 * x + 997 * a),
+            x * a * 1000 / ((y - a) * 997) + 1,
+        )
+    };
+    assert_eq!(amounts(2_500, 100_000, 103_000), (2_504, 2_496));
+    assert_eq!(amounts(2_500, 1_000_000, 1_000_000), (2_486, 2_514));
+    assert_eq!(amounts(10_000, 100_000, 103_000), (9_338, 10_786));
+    assert_eq!(amounts(10_000, 1_000_000, 1_000_000), (9_871, 10_132));
+
+    let (forward, reverse) = four_route_search(&pools, 3, 4, 11_000);
+    assert_eq!(reverse.candidate_limit_dropped, 1);
+    assert_eq!(forward.split_seed.len(), 2);
+    assert!(forward
+        .split_seed
+        .iter()
+        .all(|(index, _)| forward.candidates[*index].edges.len() == 2));
+    assert_eq!(
+        reverse
+            .candidates
+            .iter()
+            .filter(|p| p.split_seed_output.is_some() && p.edges.len() == 2)
+            .count(),
+        2
+    );
+    assert!(forward.candidates.iter().any(|p| p.edges.len() == 1
+        && p.edges[0].pool_id == pools[1].pool_id
+        && p.amount_out == Amount(9_871u64.into())));
+    assert!(reverse.candidates.iter().any(|p| p.edges.len() == 1
+        && p.edges[0].pool_id == pools[1].pool_id
+        && p.amount_in == Amount(10_132u64.into())));
 }
 
 #[test]

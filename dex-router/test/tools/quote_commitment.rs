@@ -231,10 +231,13 @@ fn verify(
             Some("quote-search-policy/195") => 195,
             Some("quote-search-policy/196") => 196,
             Some("quote-search-policy/197") => 197,
+            Some("quote-search-policy/198") => 198,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 196 {
+        let (forward, reverse) = if version >= 198 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version >= 196 {
+            ("FORWARD_TOKEN_BEAM_V37", "REVERSE_TOKEN_BEAM_V62")
         } else {
             ("FORWARD_TOKEN_BEAM_V36", "REVERSE_TOKEN_BEAM_V61")
         };
@@ -243,7 +246,11 @@ fn verify(
             &json!({"version":limits["policyVersion"],"economicPolicyHash":policy,
             "limits":limits,"exactInStrategy":forward,"exactOutStrategy":reverse}),
         )?;
-        let direct = json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT");
+        let direct = if version >= 198 {
+            json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT")
+        } else {
+            json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT")
+        };
         let fee_order = json!("BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
         let branches = json!({"maxEvaluations":256,"largeBranchParts":32});
         let refinement = json!({"maxReplays":32,"policy":"ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"});

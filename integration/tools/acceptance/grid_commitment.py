@@ -34,10 +34,14 @@ PROCESS_LIMITS = '3cfbc4797cca5e507f9328d23ea541bb1b9171486794d02e94ff7e0b5867a0
 def _request_hash(req, q, out, process):
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 198)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 199)}, 'search version')
     revision = int(version.split('/')[1])
-    forward, reverse = (('FORWARD_TOKEN_BEAM_V37', 'REVERSE_TOKEN_BEAM_V62') if revision >= 196
-                        else ('FORWARD_TOKEN_BEAM_V36', 'REVERSE_TOKEN_BEAM_V61'))
+    if revision >= 198:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V38', 'REVERSE_TOKEN_BEAM_V63'
+    elif revision >= 196:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V37', 'REVERSE_TOKEN_BEAM_V62'
+    else:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V36', 'REVERSE_TOKEN_BEAM_V61'
     strategy = reverse if out else forward
     engine = 'xone-router-exact-out/0.1' if out else 'xone-router/0.1'
     base = dict(limits)
@@ -46,7 +50,9 @@ def _request_hash(req, q, out, process):
         (192, 'sharedV2DagIntegerSearch', dict(maxOrderAtoms=32, maxReplays=64)),
         (193, 'sharedV2DagRefinement', dict(maxReplays=32, policy='ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS')),
         (194, 'sharedV2BranchSearch', dict(maxEvaluations=256, largeBranchParts=32)),
-        (196, 'finalCandidateRetentionPolicy', 'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT'),
+        (196, 'finalCandidateRetentionPolicy',
+         'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT' if revision >= 198 else
+         'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT'),
         (197, 'singleRouteCostSeedOrder', 'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER'),
     ):
         _require(_hash(limits[key]) == _hash(expected) if revision >= first else key not in limits, key)

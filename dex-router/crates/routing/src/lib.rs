@@ -554,7 +554,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V37";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V38";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -1407,21 +1407,32 @@ fn reserve_direct_fill<T>(
         return;
     }
     let direct = |candidate: &T| edges(candidate).len() == 1 && full(candidate);
-    let kept = &candidates[..remaining];
-    if kept.iter().any(&direct) {
-        return;
-    }
-    let Some(slot) = kept.iter().rposition(|candidate| !cover.contains_key(edges(candidate))) else {
-        return;
-    };
-    if let Some((index, _)) = candidates
+    // Shard ranking can put a shallow direct pool ahead of a better whole
+    // fill. Prefer the first ranked direct on equal whole-order amounts.
+    let Some((best, _)) = candidates
         .iter()
         .enumerate()
-        .skip(remaining)
         .filter(|(_, candidate)| direct(candidate))
         .min_by(|(_, a), (_, b)| compare(a, b))
-    {
-        candidates.swap(slot, index);
+    else {
+        return;
+    };
+    if best < remaining {
+        return;
+    }
+    let kept = &candidates[..remaining];
+    let replaceable = |candidate: &T| !cover.contains_key(edges(candidate));
+    // Replace a weaker whole direct first so a useful shard or continuation
+    // does not lose its slot merely because it was ranked later.
+    let slot = kept
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| direct(candidate) && replaceable(candidate))
+        .max_by(|(_, a), (_, b)| compare(a, b))
+        .map(|(index, _)| index)
+        .or_else(|| kept.iter().rposition(replaceable));
+    if let Some(slot) = slot {
+        candidates.swap(slot, best);
     }
 }
 
@@ -1463,8 +1474,37 @@ fn direct_reservation_preserves_seed_and_ignores_unfundable_probes() {
     assert_eq!(result[1], candidates[5]);
     assert_eq!(result[2], candidates[2]);
     assert_eq!(reserve(3, &fallback[..1]), candidates);
-    assert_eq!(reserve(5, &fallback), candidates);
+    let mut upgraded = candidates.clone();
+    upgraded.swap(4, 5);
+    assert_eq!(reserve(5, &fallback), upgraded);
     assert_eq!(reserve(0, &fallback), candidates);
+
+    // An inferior full fill is replaceable before a later shard. If the
+    // full fill itself is a seed leg it cannot be displaced.
+    let reserve_two = |second_cost, cover: &BTreeMap<Vec<Edge>, Amount>| {
+        let mut rows = [candidates[4].clone(), candidates[0].clone(), candidates[5].clone()];
+        rows[2].1 = Some(second_cost);
+        reserve_direct_fill(
+            &mut rows,
+            2,
+            Some(&fallback),
+            cover,
+            |row| &row.0,
+            |row| row.1.is_some(),
+            |a, b| a.1.cmp(&b.1),
+        );
+        rows
+    };
+    let original = [candidates[4].clone(), candidates[0].clone()];
+    let better = reserve_two(90, &cover);
+    assert_eq!(better[0], candidates[5]);
+    assert_eq!(better[1], candidates[0]);
+    assert_eq!(reserve_two(95, &cover)[..2], original);
+    let protected = BTreeMap::from([
+        (candidates[4].0.clone(), "60".parse().unwrap()),
+        (candidates[0].0.clone(), "40".parse().unwrap()),
+    ]);
+    assert_eq!(reserve_two(90, &protected)[..2], original);
 }
 
 fn balanced_split_probes<'a>(

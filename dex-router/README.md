@@ -150,6 +150,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 从 `quote-search-policy/197` 起，`searchPolicyLimits.singleRouteCostSeedOrder` 披露有限计费预算下的整单评估顺序。扣除为拆单预留的名额后，如果首批整单至少能计费两次，且最佳可行直达排在这些名额之外，就把它移到毛额最佳路线之后。部分成交探测和超过 ExactOut 付款上限的直达不享受优先权。其余路线保持相对顺序。零费用界已能排除的路线可跳过计费，仍有未能计费的竞争方案时应检查报价中的预算截断原因。
 
+从 `quote-search-policy/198` 起，最终裁剪会比较所有已测得的可行整单直达。小额试算领先的池在整单规模下可能落后。如果整单最优直达排在名额外，先替换已保留且可替换的整单直达中表现最差的一条，找不到时再用最后一个可替换名额。等额保留原顺序。毛额最佳整单和已选拆单组合继续受保护。ExactOut 只考虑能在付款上限内满足目标的直达。
+
 整单候选的毛输出或所需输入达到保留路径的金额界，并且完整整数枚举超过评估额度时，纯金额排序可提前结束。`quality.allocationSearch.stoppedAtAmountBound` 标记此情形，`quality.objectiveBound` 给出该金额界和零差距。费用评分仍继续比较可行方案。
 
 对具备有限流动性模型的独立路径，限时求解器按共同边际价格生成网格外整数分配，再逐跳复算实际成交并评估费用。模型涵盖原有储备型 V2，以及使用已验证 tick 窗口流动性上限的 Uniswap V3 和 Pancake V3。`quality.allocationSearch.offGridEvaluations` 报告已评估的网格外分配数量，`selectedOutsideGrid` 标记最终选中方案的位置。`exhaustiveWithinGrid` 仍表示配置网格的覆盖情况。

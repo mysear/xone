@@ -271,6 +271,135 @@ fn check_direct_break_even(
 }
 
 #[test]
+fn whole_direct_pricing_matches_all_four_routes_despite_a_better_shard_rate() {
+    let mut pools = vec![
+        bound_pool(1, 1_000_000, 1_000_000),
+        bound_pool(2, 100_000, 103_000),
+    ];
+    pools[1].v2.as_mut().unwrap().factory = format!("0x{}", "55".repeat(20));
+    for i in 0..2u8 {
+        let middle = format!("0x{:040x}", 0x12 + i);
+        let mut first = bound_pool(3 + 2 * i, 1_000_000, 1_000_000);
+        first.token1 = middle.clone();
+        let mut last = bound_pool(4 + 2 * i, 1_000_000, 1_049_000 + 1000 * u128::from(i));
+        last.token0 = middle;
+        pools.extend([first, last]);
+    }
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        max_hops: 2,
+        max_candidates: 3,
+        split_parts: 4,
+        max_expansions: 256,
+    };
+    let search = || xone_routing::SearchExecution {
+        max_pools_per_hop: None,
+        control: None,
+        funds: None,
+    };
+    let order = amount(10_000);
+    let cap = amount(11_000);
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let forward = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &order,
+        budget,
+        search(),
+        cutoff,
+    )
+    .unwrap();
+    let reverse = xone_routing::exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&order, &cap),
+        budget,
+        search(),
+        cutoff,
+    )
+    .unwrap();
+    assert_eq!(forward.candidate_limit_dropped, 1);
+    assert_eq!(reverse.candidate_limit_dropped, 1);
+
+    // All routes are disjoint. Replay the unpruned grid in both directions,
+    // charging each swap once and rounding up at each ExactOut hop.
+    let routes = [&[0usize][..], &[1], &[2, 3], &[4, 5]];
+    let output = |n: u128, &i: &usize| {
+        n * 997 * number(&pools[i].reserve1) / (1000 * number(&pools[i].reserve0) + n * 997)
+    };
+    let input = |n: u128, &i: &usize| {
+        1000 * n * number(&pools[i].reserve0) / ((number(&pools[i].reserve1) - n) * 997) + 1
+    };
+    assert!(output(2500, &1) > output(2500, &0) && output(10_000, &1) < output(10_000, &0));
+    assert!(input(2500, &1) < input(2500, &0) && input(10_000, &1) > input(10_000, &0));
+    let refine = || RefinementExecution {
+        execution: execution(),
+        refine_until: cutoff,
+    };
+    for (fee, winner) in [(200u128, 3), (500, 0)] {
+        let mut best_out = 0;
+        let mut least_in = u128::MAX;
+        for proposal in grid(4, 4, 2) {
+            let (mut sold, mut bought, mut cost) = (0, 0, 0);
+            for (index, parts) in proposal {
+                let n = 2500 * parts as u128;
+                bought += routes[index].iter().fold(n, output);
+                sold += routes[index].iter().rev().fold(n, input);
+                cost += fee * routes[index].len() as u128;
+            }
+            best_out = best_out.max(bought - cost);
+            if sold <= 11_000 {
+                least_in = least_in.min(sold + cost);
+            }
+        }
+        let buy = xone_optimizer::optimize_with_budgeted_candidate_checks(
+            &pools,
+            xone_optimizer::ExactInCandidates::from_search(&forward),
+            &order,
+            limits(4, 2, 64),
+            refine(),
+            CandidateChecks {
+                max_plans: Some(64),
+                evaluate: &mut |plan| {
+                    let hops: usize = plan.routes.iter().map(|r| r.path.edges.len()).sum();
+                    Ok(CandidateCost::Priced(amount(fee * hops as u128)))
+                },
+            },
+        )
+        .unwrap();
+        let sell = xone_optimizer::exact_out::optimize_with_candidate_checks(
+            &pools,
+            &reverse.candidates,
+            &order,
+            &cap,
+            limits(4, 2, 64),
+            refine(),
+            &mut |plan| {
+                let hops: usize = plan.routes.iter().map(|r| r.edges.len()).sum();
+                Ok(CandidateCost::Priced(amount(fee * hops as u128)))
+            },
+        )
+        .unwrap();
+        let receipt = &buy.optimization.allocation.routes;
+        let payment = &sell.optimization.allocation.routes;
+        assert_eq!((receipt.len(), payment.len()), (1, 1));
+        let expected = &pools[routes[winner][0]].pool_id;
+        assert_eq!(&receipt[0].path.edges[0].pool_id, expected);
+        assert_eq!(&payment[0].edges[0].pool_id, expected);
+        assert_eq!(
+            buy.ranking.signed_objective_token_units,
+            Some(best_out.to_string())
+        );
+        assert_eq!(
+            sell.ranking.signed_objective_token_units,
+            Some(least_in.to_string())
+        );
+    }
+}
+
+#[test]
 fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
     let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 2000)];
     let input = amount(400);

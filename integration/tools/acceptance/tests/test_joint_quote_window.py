@@ -77,10 +77,9 @@ class QuoteWindowTest(unittest.TestCase):
         quality.update(sharedRefinementDeadlineHit=False, sharedSearch=rows, budgetReasons=["CANDIDATE_LIMIT"])
         quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V62"
 
-        def commit():
+        def commit(forward="FORWARD_TOKEN_BEAM_V37", reverse="REVERSE_TOKEN_BEAM_V62"):
             self.quote["searchPolicyHash"] = joint.digest(dict(version=limits["policyVersion"], limits=limits,
-                economicPolicyHash="a" * 64, exactInStrategy="FORWARD_TOKEN_BEAM_V37",
-                exactOutStrategy="REVERSE_TOKEN_BEAM_V62"))
+                economicPolicyHash="a" * 64, exactInStrategy=forward, exactOutStrategy=reverse))
 
         commit()
         self.assertEqual(joint.audit_shared_search(self.quote), rows)
@@ -107,9 +106,20 @@ class QuoteWindowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             joint.audit_shared_search(self.quote)
         quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V62"
-        del limits["finalCandidateRetentionPolicy"]
+        limits["policyVersion"] = "quote-search-policy/198"
         commit()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
+            joint.audit_shared_search(self.quote)
+        limits["finalCandidateRetentionPolicy"] = "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT"
+        commit()
+        with self.assertRaisesRegex(ValueError, "invalid shared search policy commitment"):
+            joint.audit_shared_search(self.quote)
+        quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V63"
+        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        del limits["finalCandidateRetentionPolicy"]
+        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
 
     def test_verified_alternate_on_large_graph_without_published_paths(self):
