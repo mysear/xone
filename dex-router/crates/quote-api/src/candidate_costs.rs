@@ -23,6 +23,9 @@ use xone_execution_plan::{exact_out::ExactOutPlan, Context, Plan};
 use xone_optimizer::cost_scoring::{fee_adjusted_objective, CandidateCost, CostRanking};
 use xone_state_replica::QuoteView;
 
+mod shared_baseline;
+pub(super) use shared_baseline::verify as verify_shared_baseline;
+
 fn candidate_fee_cutoff(
     now: Instant,
     allocation_cutoff: Instant,
@@ -404,7 +407,10 @@ impl Model {
             return Ok(CandidateCost::SharedBasisAfterFeeBudget);
         }
         let plan_hash = plan_hash.clone();
-        let alternate = self.retain_ordered.then(|| Arc::new(selection.clone()));
+        // FAST also needs the concrete plan behind a single-route fee score.
+        // Do not spend a verification slot on it or rerun the simulation.
+        let keep_single = single && self.backend.is_some() && self.solana_api.is_none();
+        let alternate = (self.retain_ordered || keep_single).then(|| Arc::new(selection.clone()));
         let assessment = if shared_basis_after_fee_budget {
             CandidateCost::SharedBasisAfterFeeBudget
         } else {
@@ -435,7 +441,15 @@ impl Model {
         {
             bounds.record(amount, fee, exact_out, single);
         }
-        if let Some(selection) = alternate {
+        if let (true, Some(single), CandidateCost::Priced(fee)) = (keep_single, &alternate, &assessment) {
+            let score = SharedObjective::new(input.clone(), output.clone(), fee, exact_out);
+            if self.ordered.single.as_ref().is_none_or(|old| score.compare(&old.score, exact_out).is_gt()) {
+                self.ordered.single = Some(PreferredOrdered {
+                    selection: single.clone(), fee: Some(fee.clone()), score,
+                });
+            }
+        }
+        if let Some(selection) = alternate.filter(|_| self.retain_ordered) {
             if let CandidateCost::Priced(fee) = &assessment {
                 self.ordered.consider(PreferredOrdered {
                     selection: selection.clone(),
@@ -1010,6 +1024,7 @@ impl PreferredOrdered {
 
 #[derive(Default)]
 pub(super) struct OrderedComparison {
+    pub(super) single: Option<PreferredOrdered>,
     ranked: Vec<PreferredOrdered>,
     pub(super) comparable_count: usize,
     gross_fallback: Vec<PreferredOrdered>,
@@ -1127,7 +1142,12 @@ impl PreferredShared {
         self.execution.is_object().then_some(&self.execution)
     }
 
-    pub(super) fn apply(&self, selected: &Selection, quote: &mut Value) -> Result<()> {
+    pub(super) fn apply(
+        &self,
+        selected: &Selection,
+        quote: &mut Value,
+        single: Option<&PreferredOrdered>,
+    ) -> Result<()> {
         apply_shared_selection(
             selected,
             quote,
@@ -1136,7 +1156,7 @@ impl PreferredShared {
             matches!(selected, Selection::ExactOut(_)),
         )?;
         quote["quality"]["costRanking"]["executionSelection"] = self.choice.clone();
-        Ok(())
+        shared_baseline::publish(quote, selected.context(), single)
     }
 }
 
@@ -3193,7 +3213,7 @@ mod tests {
         }
     }
 
-    fn record(fee: &str) -> (Context, Value) {
+    pub(super) fn record(fee: &str) -> (Context, Value) {
         let context = Context {
             chain_key: "evm:31337".into(),
             caller: "caller".into(),

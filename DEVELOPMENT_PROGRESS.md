@@ -1668,6 +1668,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [共享后缀](integration/artifacts/local/quote-round177.aYsKsz/suffix/report.json)双向分支评估分别为 148、152。三类共六份 VERIFIED 报价经独立逐跳复算，金额、余额、费用目标和策略摘要均一致，120 个篡改样本全部拒绝。[定价中断](integration/artifacts/local/quote-round177.aYsKsz/interrupted/report.json)四份报价均重新计算，各尝试三次、累计精调 96 次，同时披露精调上限与定价中断。四组共 32 次回退请求均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。以上为本地原版合约和 Geth 回放，现场验收与主网覆盖记录不变。
 
+### 最佳兑换量第四十九轮（2026-12-13）
+
+按 §13.1、§13.6、§23.9 补齐[共享选案的单路线费用对照](dex-router/crates/quote-api/src/candidate_costs/shared_baseline.rs)。`quote-search-policy/195` 保留有序优化器的原始对照，另由 `quality.sharedSingleRouteComparison` 给出最终共享交易相对同一请求下本地已评估单路线的带符号差额。复用已执行的单路线，核对快照、调用方、收款方、计划、池顺序、价格簿及费用。将对照摘要写入选案费用证据。未定价、缺少可比单路线时不展示差额。即使最终交易通过独立验证，对照本身仍是本地执行证据。
+
+[多分叉](integration/artifacts/local/quote-round178.v99X7j/dag/report.json)的 ExactIn 有序方案扣费后多收 487805993782389273，实际胜出的共享方案多收 804267537277866678。ExactOut 有序方案少付 624482046964095391，最终共享方案少付 1026002264254098381，均以对应代币的最小单位计。[联合窗口](integration/tools/acceptance/joint_quote_window.py)对可识别的原版 Router02 单路线逐一复算，按最终选案统计差额，保留验证回退导致的负值。
+
+[Rust 5 组](integration/artifacts/local/quote-round178.v99X7j/arust178.log)198 项通过、7 项默认忽略，前端 72 项、Python 11 项及投影示例编译检查通过。[前端兼容回放](integration/artifacts/local/quote-round178.v99X7j/auiverify178.log)覆盖新旧各六份 VERIFIED 报价。本地 Geth 覆盖[共享前缀](integration/artifacts/local/quote-round178.v99X7j/prefix/report.json)、[共享后缀](integration/artifacts/local/quote-round178.v99X7j/suffix/report.json)、多分叉和[定价中断](integration/artifacts/local/quote-round178.v99X7j/interrupted/report.json)。[16 份报价](integration/artifacts/local/quote-round178.v99X7j/acompare178.log)路线及实际收付与上轮一致，按原池储备、Router 返回和执行费用独立复算通过。384 个篡改样本全部拒绝，32 次回退检查均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。其他协议未按此批 Router02 样本证明单路径最优性，主网现场验收仍后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

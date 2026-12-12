@@ -1471,6 +1471,69 @@ export function quoteFeeRows(quote) {
   return rows;
 }
 
+// The ordered optimizer's improvement belongs to its own winner. Compare
+// the final shared selection only with a committed, locally executed single.
+export async function sharedSingleRouteRows(fields, q) {
+  const comparison = q.quality?.sharedSingleRouteComparison;
+  const ranking = q.quality?.costRanking;
+  const choice = ranking?.executionSelection;
+  const amount = q.feeAdjustedAmount;
+  if (!comparison?.singlePlan || !q.executionSelectionHash ||
+      !['SHARED_PREFIX','SHARED_SUFFIX','SHARED_DAG'].includes(q.routeKind) ||
+      choice?.scope !== 'LOCAL_EVM_EXECUTION_FEES' || !amount?.rankingApplied ||
+      comparison.scope !== 'EVALUATED_LOCAL_EVM_SINGLE_ROUTES' ||
+      comparison.mode !== q.kind || comparison.quoteViewId !== q.quoteViewId ||
+      comparison.requestHash !== q.requestHash || comparison.selectionHash !== q.executionSelectionHash ||
+      comparison.token !== amount.token || comparison.selectedObjectiveAtoms !== amount.signedAmountAtoms ||
+      comparison.priceBookHash !== choice.priceBookHash || comparison.publicationRevision !== choice.publicationRevision ||
+      !quoteFeesMatch(fields,q)) return [];
+  const {comparisonHash,...body} = comparison;
+  const {plan_hash,...plan} = body.singlePlan;
+  const context = {chain_key:q.chainKey, caller:fields.caller, recipient:fields.recipient,
+    sell_token:fields.sellToken, buy_token:fields.buyToken, slippage_bps:fields.slippageBps,
+    deadline_ms:q.validity?.expiresAtMs};
+  if (comparisonHash !== q.costs.sourceEvidence.sharedSingleRouteComparisonHash ||
+      plan_hash !== body.singlePlanHash || !sameJson(plan.context,context) ||
+      !sameJson(plan.snapshot,q.snapshotRef) || plan.economic_policy_hash !== q.economicPolicyHash ||
+      await executionDigest(body) !== comparisonHash || await executionDigest(plan) !== plan_hash) return [];
+
+  const out = q.kind === 'EXACT_OUT';
+  const routes = plan.allocation?.routes;
+  const edges = out ? routes?.[0]?.edges : routes?.[0]?.path?.edges;
+  const baseline = ranking.optimizer?.best_single_route;
+  const single = ranking.candidateExecutions?.[plan_hash];
+  const economics = single?.costs?.transactionEconomics;
+  if (!Array.isArray(routes) || routes.length !== 1 || !Array.isArray(edges) || !edges.length ||
+      !sameJson(edges.map(e=>e?.pool_id),body.pools) || !sameJson(baseline?.pools,body.pools) ||
+      ![body.input,body.output,body.feeAtoms].every(isAmount) ||
+      (out ? body.output !== q.buyAmount || plan.allocation.input_budget !== q.inputBudget
+           : body.input !== q.consumedIn || plan.allocation.refund !== '0') ||
+      routes[0].amount_in !== body.input || routes[0].amount_out !== body.output ||
+      single?.authority !== 'PROVIDED_LOCAL_STATE' || single.quoteKind !== q.kind ||
+      single.verification?.success !== true || single.outcome?.matches_plan !== true ||
+      single.outcome.actual_input_consumed !== body.input || single.outcome.actual_buy_amount !== body.output ||
+      !digestHex(body.singleBindingHash) || single.bindingHash !== body.singleBindingHash ||
+      economics?.bindingHash !== body.singleBindingHash || economics.priceBookHash !== body.priceBookHash ||
+      economics.valuationTimestampMs !== amount.valuationTimestampMs ||
+      economics.feePayer !== fields.caller || economics.recipient !== fields.recipient ||
+      economics[out ? 'sellTokenFee' : 'buyTokenFee'] !== body.feeAtoms ||
+      baseline?.cost_token_units !== body.feeAtoms || baseline.signed_objective_token_units !== body.objectiveAtoms ||
+      await executionDigest(single) !== body.singleExecutionHash) return [];
+
+  const fee = BigInt(body.feeAtoms);
+  const singleNet = out ? BigInt(body.input) + fee : BigInt(body.output) - fee;
+  const selected = BigInt(amount.signedAmountAtoms);
+  const gain = out ? singleNet - selected : selected - singleNet;
+  if (body.objectiveAtoms !== String(singleNet) || body.improvementAtoms !== String(gain)) return [];
+  const change = out ? (gain > 0n ? '少付' : '多付') : (gain > 0n ? '多收' : '少收');
+  return [
+    [out ? '已评估单路线最低含费输入' : '已评估单路线最高扣费后输出',
+      `${singleNet}（最小单位，本地仿真）`],
+    ['共享方案与单路线对比', gain === 0n ? '计入网络费后持平'
+      : `计入网络费后${change} ${gain > 0n ? gain : -gain}（最小单位）`],
+  ];
+}
+
 // Amounts stay in native atoms throughout. Only the selected local execution has
 // an opening balance requirement. Another candidate's balance is irrelevant.
 function fundingMatches(quote) {

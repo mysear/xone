@@ -235,7 +235,7 @@ fn verify(
             "exactOutStrategy":xone_routing::exact_out::SEARCH_STRATEGY}),
         )?;
         if *announced != strategy
-            || limits["policyVersion"] != "quote-search-policy/194"
+            || limits["policyVersion"] != "quote-search-policy/195"
             || limits["sharedV2BranchSearch"]["maxEvaluations"] != 256
             || limits["sharedV2BranchSearch"]["largeBranchParts"] != 32
             || limits["sharedV2DagRefinement"]["maxReplays"] != 32

@@ -29,6 +29,7 @@ fn manifest(view: &QuoteView, context: &Context, q: &Value) -> Result<Value> {
 
     let shared = q.get("executionSelectionHash").is_some();
     if shared {
+        candidate_costs::verify_shared_baseline(q, context)?;
         let choice = &q["quality"]["costRanking"]["executionSelection"];
         if q["routes"] != choice["steps"]
             || q["routeKind"] != choice["kind"]

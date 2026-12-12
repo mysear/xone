@@ -285,7 +285,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/194");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/195");
                 assert_eq!(limits["sharedV2BranchSearch"], json!({
                     "maxEvaluations":256, "largeBranchParts":32
                 }));

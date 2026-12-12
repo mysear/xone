@@ -192,12 +192,13 @@ def audit_shared_search(quote):
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
     strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V36", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V61"}
-    require(version in ("quote-search-policy/192", "quote-search-policy/193", "quote-search-policy/194")
+    require(version in ("quote-search-policy/192", "quote-search-policy/193", "quote-search-policy/194",
+                        "quote-search-policy/195")
             and quality["candidateSearch"]["strategy"] == strategies[quote["kind"]]
             and quote["searchPolicyHash"] == digest(dict(version=version, limits=limits,
                 economicPolicyHash=quote["economicPolicyHash"], exactInStrategy=strategies["EXACT_IN"],
                 exactOutStrategy=strategies["EXACT_OUT"])), "invalid shared search policy commitment")
-    if version != "quote-search-policy/194":
+    if version in ("quote-search-policy/192", "quote-search-policy/193"):
         require("sharedV2BranchSearch" not in limits and "sharedSearch" not in quality,
                 "legacy quote mixes different shared search policies")
         return None
@@ -393,6 +394,129 @@ def shared_selection(request, quote, spent, gross):
     return selected
 
 
+def local_single_score(request, quote, execution):
+    """Recompute from balance deltas and the same side of the selected price book."""
+    exact_out = quote["kind"] == "EXACT_OUT"
+    side = "sell" if exact_out else "buy"
+    costs, outcome = execution["costs"], execution["outcome"]
+    source = quote["costs"]["sourceEvidence"]
+    measured = costs["transactionEconomics"]
+    selected = quote["costs"]["transactionEconomics"]
+    require(execution["quoteKind"] == quote["kind"] and execution["verification"]["success"] is True
+            and execution["authority"] == "PROVIDED_LOCAL_STATE" and sha256(execution["bindingHash"])
+            and outcome["matches_plan"] is True and outcome["execution"]["status"] == "SUCCESS"
+            and all(execution[k] == source[k] for k in ("bundleHash", "workerHash"))
+            and execution["bindingHash"] == costs["bindingHash"] == measured["bindingHash"]
+            and costs["chainFeeCompleteness"] == quote["costs"]["chainFeeCompleteness"]
+            and measured["priceBookHash"] == selected["priceBookHash"] == source["priceBookHash"]
+            and measured["valuationTimestampMs"] == selected["valuationTimestampMs"]
+            and measured["feePayer"] == execution["transaction"]["from"] == request["caller"]
+            and measured["recipient"] == request["recipient"]
+            and execution["transaction"]["chain_key"] == request["chainKey"],
+            "incomparable single-route execution")
+    balances = outcome["balances"]
+    spent = atoms(balances["caller_sell_before"]) - atoms(balances["caller_sell_after"])
+    received = atoms(balances["recipient_buy_after"]) - atoms(balances["recipient_buy_before"])
+    require(spent > 0 and received > 0 and outcome["refund"] == "0"
+            and outcome["actual_input_consumed"] == measured["actualInput"] == str(spent)
+            and outcome["actual_buy_amount"] == measured["actualOutput"] == str(received)
+            and (received == atoms(request["buyAmount"]) and spent <= atoms(request["maxSellAmount"])
+                 if exact_out else spent == atoms(request["sellAmount"])), "single-route settlement mismatch")
+    price = measured[side + "Price"]
+    debit = atoms(costs["payerNetNativeDebit"])
+    fees = outcome["native_fees"]
+    require(debit == atoms(fees["caller_before"]) - atoms(fees["caller_after"])
+            and costs["gasNative"] == fees["execution_fee"]
+            and atoms(costs["gasNative"]) == integer(outcome["execution"]["gas_used"]) * atoms(fees["effective_gas_price"]),
+            "unreconciled local single-route fee")
+    denominator = atoms(price["nativeAtoms"])
+    require(denominator > 0 and atoms(price["tokenAtoms"]) > 0 and price == selected[side + "Price"]
+            and price["token"] == request[side + "Token"]
+            and measured["payerNetNativeDebit"] == str(debit), "single-route price mismatch")
+    fee = (debit * atoms(price["tokenAtoms"]) + denominator - 1) // denominator
+    require(measured[side + "TokenFee"] == str(fee), "single-route conversion mismatch")
+    return spent, received, fee, spent + fee if exact_out else received - fee
+
+
+def shared_single_improvement(request, quote, selected):
+    """Compare the final choice, not the optimizer's pre-merge ordered winner."""
+    quality = quote["quality"]
+    ranking = quality["costRanking"]
+    choice = ranking["executionSelection"]
+    comparison = quality.get("sharedSingleRouteComparison")
+    committed = (quote["costs"].get("sourceEvidence") or {}).get("sharedSingleRouteComparisonHash")
+    if (quote["searchPolicyLimits"]["policyVersion"] != "quote-search-policy/195"
+            or choice["scope"] != "LOCAL_EVM_EXECUTION_FEES"
+            or ranking["scope"] != "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY"):
+        require(comparison is None and committed is None, "unexpected shared comparison")
+        return None
+    exact_out = quote["kind"] == "EXACT_OUT"
+    optimizer = ranking["optimizer"]
+    baseline = optimizer.get("best_single_route")
+    # Original Router02 single swaps can be identified independently of
+    # the optimizer's baseline. Skip the split executor and failed attempts.
+    executions = ranking["candidateExecutions"]
+    selector = "0x8803dbee" if exact_out else "0x38ed1739"
+    singles = {key: local_single_score(request, quote, row) for key, row in executions.items()
+               if row.get("verification", {}).get("success") is True
+               and row["transaction"]["data"].startswith(selector)}
+    if baseline is None:
+        require(not singles and comparison is None and committed is None, "missing evaluated single-route baseline")
+        return None
+    require(isinstance(comparison, dict) and sha256(committed), "missing shared comparison")
+    plan = comparison["singlePlan"]
+    plan_hash = plan["plan_hash"]
+    require(plan_hash == digest({k: v for k, v in plan.items() if k != "plan_hash"})
+            and plan_hash in executions and plan["snapshot"] == quote["snapshotRef"]
+            and plan["economic_policy_hash"] == quote["economicPolicyHash"]
+            and plan["context"] == dict(chain_key=request["chainKey"], caller=request["caller"],
+                recipient=request["recipient"], sell_token=request["sellToken"], buy_token=request["buyToken"],
+                slippage_bps=request["slippageBps"], deadline_ms=quote["validity"]["expiresAtMs"]),
+            "single-route plan mismatch")
+    allocation = plan["allocation"]
+    route, = allocation["routes"]
+    path = route if exact_out else route["path"]
+    edges = path["edges"]
+    retained_path_binding([edges])
+    pools = [edge["pool_id"] for edge in edges]
+    require(path["tokens"] == [request["sellToken"]] + [edge["to"] for edge in edges]
+            and path["tokens"][-1] == request["buyToken"] and pools == baseline["pools"]
+            and (quality.get("retainedAllocationPaths") is None or edges in quality["retainedAllocationPaths"]),
+            "single-route path mismatch")
+    execution = executions[plan_hash]
+    spent, received, fee, score = singles.get(plan_hash) or local_single_score(request, quote, execution)
+    if plan_hash in singles:
+        pairs = [row["output"] for row in execution["outcome"]["observations"]
+                 if row["phase"] == "getPair(address,address)"]
+        require(pairs == ["0x" + "0"*24 + pool[2:] for pool in pools], "single-route pair order mismatch")
+    require(route["amount_in"] == path["amount_in"] == str(spent)
+            and route["amount_out"] == path["amount_out"] == str(received)
+            and (allocation["required_input"] == str(spent) and allocation["target_output"] == str(received)
+                 and allocation["input_budget"] == request["maxSellAmount"]
+                 and atoms(allocation["unused_input_budget"]) + spent == atoms(request["maxSellAmount"])
+                 and plan["min_buy_amount"] == str(received)
+                 and spent <= atoms(plan["max_sell_amount"]) <= atoms(request["maxSellAmount"]) if exact_out
+                 else allocation["sell_amount"] == str(spent) and allocation["gross_buy_amount"] == str(received)
+                 and allocation["refund"] == "0" and atoms(plan["min_buy_amount"]) <= received)
+            and baseline["cost_token_units"] == str(fee) and baseline["signed_objective_token_units"] == str(score)
+            and score == (min if exact_out else max)([score] + [row[3] for row in singles.values()]),
+            "wrong evaluated single-route baseline")
+    # A local-only winner may not pass independent verification. Preserve
+    # the signed difference for the actual selected transaction in that case.
+    improvement = score - signed_objective(selected) if exact_out else signed_objective(selected) - score
+    expected = dict(scope="EVALUATED_LOCAL_EVM_SINGLE_ROUTES", mode=quote["kind"],
+                    quoteViewId=quote["quoteViewId"], requestHash=quote["requestHash"],
+                    selectionHash=quote["executionSelectionHash"], token=request["sellToken" if exact_out else "buyToken"],
+                    priceBookHash=choice["priceBookHash"], publicationRevision=choice["publicationRevision"],
+                    singlePlanHash=plan_hash, singlePlan=plan, singleBindingHash=execution["bindingHash"],
+                    singleExecutionHash=digest(execution), pools=pools,
+                    input=str(spent), output=str(received), feeAtoms=str(fee), objectiveAtoms=str(score),
+                    selectedObjectiveAtoms=selected, improvementAtoms=str(improvement))
+    require(committed == digest(expected) and canonical(comparison) == canonical(dict(expected, comparisonHash=committed)),
+            "invalid shared single-route comparison")
+    return improvement
+
+
 def quote_quality(request, quote, rule, observed_ms):
     exact_out = request.get("kind") == "EXACT_OUT"
     expected_kind = "EXACT_OUT" if exact_out else "EXACT_IN"
@@ -428,9 +552,11 @@ def quote_quality(request, quote, rule, observed_ms):
     search = None
     limits = quote.get("searchPolicyLimits", {})
     if (shared or "sharedSearch" in quality or (not quote.get("estimateOnly")
-            and ("sharedV2BranchSearch" in limits or limits.get("policyVersion") == "quote-search-policy/194"))):
+            and ("sharedV2BranchSearch" in limits or limits.get("policyVersion") in
+                 ("quote-search-policy/194", "quote-search-policy/195")))):
         search = audit_shared_search(quote)
     if not shared:
+        require("sharedSingleRouteComparison" not in quality, "shared comparison on ordinary quote")
         require(sum(atoms(route["amount_out"]) for route in routes) == gross, "route outputs do not add up")
     if exact_out:
         spent = atoms(quote["requiredSellAmount"])
@@ -461,6 +587,9 @@ def quote_quality(request, quote, rule, observed_ms):
         # The ordinary optimizer and its single-route baseline describe the
         # ordered basis, not the independently selected shared transaction.
         fee_objective = shared_selection(request, quote, spent, gross)
+        improvement = shared_single_improvement(request, quote, fee_objective)
+        if improvement is not None:
+            baseline_basis = "shared-vs-evaluated-local-single"
     elif baseline and not priced:
         required = atoms(baseline["requiredSellAmount"])
         delivered = atoms(baseline["grossBuyAmount"])
@@ -673,6 +802,8 @@ def measure_case(samples, rule, previous_snapshot=None):
     valid_rejections = [sample for sample in samples if sample["outcome"] == "rejected"]
     oracle = [sample["oracle"] for sample in served if sample["oracle"] is not None]
     baseline_matches = sum(sample["singleRouteImprovementAtoms"] is not None for sample in served)
+    shared_deltas = [int(sample["singleRouteImprovementAtoms"]) for sample in served
+                     if sample.get("singleRouteBaselineBasis") == "shared-vs-evaluated-local-single"]
     latency = quantiles([sample["latencyMs"] for sample in samples])
     first_ready = min((sample["elapsedMs"] for sample in served), default=None)
     passed = (bool(samples) and len(served) + len(valid_rejections) == len(samples)
@@ -703,6 +834,10 @@ def measure_case(samples, rule, previous_snapshot=None):
             "snapshotAgeMs": quantiles([sample["ageMs"] for sample in served]),
             "truncatedQuotes": sum(sample["budgetExhausted"] for sample in served),
             "singleRouteBaselineMatches": baseline_matches, "oracleMatches": len(oracle),
+            "sharedVsEvaluatedLocalSingle": {
+                "matches": len(shared_deltas), "worse": sum(delta < 0 for delta in shared_deltas),
+                "improvementAtoms": {k: str(v) for k, v in quantiles(shared_deltas).items()} if shared_deltas else None,
+            },
             "oracleGapAtoms": None if gaps is None else {metric: str(value) for metric, value in gaps.items()},
             "oracleGapByBasis": gaps_by_basis,
             "snapshotProgress": progress, "firstValidQuoteMs": first_ready}

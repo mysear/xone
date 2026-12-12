@@ -1,3 +1,4 @@
+import copy
 import pathlib
 import sys
 import unittest
@@ -218,6 +219,84 @@ class QuoteWindowTest(unittest.TestCase):
         optimizer["best_single_route"]["signed_objective_token_units"] = "80"
         with self.assertRaisesRegex(ValueError, "worse than its evaluated"):
             joint.quote_quality(self.request, self.quote, self.rule, 1200)
+
+    def test_shared_single_uses_signed_final_improvement_and_reconciles_evidence(self):
+        for exact in (False, True):
+            kind = "EXACT_OUT" if exact else "EXACT_IN"
+            side, token = ("sell", "A") if exact else ("buy", "B")
+            request = dict(chainKey="evm:1", sellToken="A", buyToken="B", caller="alice", recipient="bob",
+                           slippageBps=50, kind=kind, **(dict(buyAmount="80", maxSellAmount="90")
+                                                       if exact else dict(sellAmount="70")))
+            pool = "0x" + "a" * 40
+            edge = dict(pool_id=pool, protocol="uniswap-v2-complete", to="B", zero_for_one=True)
+            path = dict(edges=[edge], tokens=["A", "B"], amount_in="70", amount_out="80")
+            allocation = (dict(routes=[path], required_input="70", target_output="80", input_budget="90", unused_input_budget="20")
+                          if exact else dict(routes=[dict(path=path, amount_in="70", amount_out="80")],
+                                             sell_amount="70", gross_buy_amount="80", refund="0"))
+            context = dict(chain_key="evm:1", caller="alice", recipient="bob", sell_token="A", buy_token="B",
+                           slippage_bps=50, deadline_ms=1500)
+            plan = dict(context=context, snapshot=self.quote["snapshotRef"], allocation=allocation,
+                        economic_policy_hash="policy", min_buy_amount="80" if exact else "79")
+            if exact:
+                plan["max_sell_amount"] = "71"
+            plan_id = plan["plan_hash"] = joint.digest(plan)
+            price = dict(nativeAtoms="2", tokenAtoms="3", token=token)
+            binding = "b" * 64
+            economics = dict(actualInput="70", actualOutput="80", bindingHash=binding, feePayer="alice",
+                             recipient="bob", payerNetNativeDebit="3", priceBookHash="prices", valuationTimestampMs=900,
+                             **{side + "Price": price, side + "TokenFee": "5"})
+            balances = dict(caller_sell_before="75", caller_sell_after="5",
+                            recipient_buy_before="2", recipient_buy_after="82")
+            native = dict(caller_before="13", caller_after="10", effective_gas_price="1", execution_fee="3")
+            outcome = dict(balances=balances, matches_plan=True, execution=dict(status="SUCCESS", gas_used=3),
+                           native_fees=native, refund="0", actual_input_consumed="70", actual_buy_amount="80",
+                           observations=[dict(phase="getPair(address,address)", output="0x" + "0"*24 + pool[2:])])
+            source = dict(bundleHash="bundle", workerHash="worker", priceBookHash="prices")
+            costs = dict(transactionEconomics=economics, payerNetNativeDebit="3", gasNative="3",
+                         chainFeeCompleteness="LOCAL_EVM_ONLY", bindingHash=binding)
+            execution = dict(bindingHash=binding, verification=dict(success=True), outcome=outcome,
+                             authority="PROVIDED_LOCAL_STATE",
+                             costs=costs, quoteKind=kind, bundleHash="bundle", workerHash="worker",
+                             transaction={"from": "alice", "chain_key": "evm:1",
+                                          "data": "0x8803dbee" if exact else "0x38ed1739"})
+            choice = dict(scope="LOCAL_EVM_EXECUTION_FEES", priceBookHash="prices", publicationRevision=1)
+            baseline = dict(pools=[pool], cost_token_units="5", signed_objective_token_units="75",
+                            selected_improvement_token_units="8")
+            ranking = dict(executionSelection=choice, scope="LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY",
+                           candidateExecutions={plan_id: execution},
+                           optimizer=dict(best_single_route=baseline))
+            quote = dict(kind=kind, quoteViewId="view", requestHash="request", executionSelectionHash="choice",
+                         quality=dict(costRanking=ranking, retainedAllocationPaths=[[edge]]),
+                         snapshotRef=plan["snapshot"], economicPolicyHash="policy", validity=dict(expiresAtMs=1500),
+                         costs=dict(sourceEvidence=source, transactionEconomics=economics, chainFeeCompleteness="LOCAL_EVM_ONLY"),
+                         searchPolicyLimits=dict(policyVersion="quote-search-policy/195"))
+            selected = "78" if exact else "72"
+            with self.assertRaisesRegex(ValueError, "missing shared comparison"):
+                joint.shared_single_improvement(request, quote, selected)
+            comparison = dict(scope="EVALUATED_LOCAL_EVM_SINGLE_ROUTES", mode=kind, quoteViewId="view",
+                              requestHash="request", selectionHash="choice", token=token, priceBookHash="prices",
+                              publicationRevision=1, singlePlanHash=plan_id, singlePlan=plan, singleBindingHash=binding,
+                              singleExecutionHash=joint.digest(execution), pools=[pool], input="70", output="80",
+                              feeAtoms="5", objectiveAtoms="75", selectedObjectiveAtoms=selected, improvementAtoms="-3")
+            quote["quality"]["sharedSingleRouteComparison"] = comparison
+            comparison["comparisonHash"] = source["sharedSingleRouteComparisonHash"] = joint.digest(comparison)
+            self.assertEqual(joint.shared_single_improvement(request, quote, selected), -3)
+            for key, value in (("improvementAtoms", "8"), ("singleExecutionHash", "a"*64),
+                               ("singlePlanHash", "b"*64), ("selectionHash", "other"), ("feeAtoms", "4")):
+                changed = copy.deepcopy(quote)
+                row = changed["quality"]["sharedSingleRouteComparison"]
+                row[key] = value
+                del row["comparisonHash"]
+                row["comparisonHash"] = changed["costs"]["sourceEvidence"]["sharedSingleRouteComparisonHash"] = joint.digest(row)
+                with self.assertRaises(ValueError):
+                    joint.shared_single_improvement(request, changed, selected)
+            better = copy.deepcopy(execution)
+            better["outcome"]["balances"]["caller_sell_after" if exact else "recipient_buy_after"] = "6" if exact else "83"
+            better["outcome"]["actual_input_consumed" if exact else "actual_buy_amount"] = "69" if exact else "81"
+            better["costs"]["transactionEconomics"]["actualInput" if exact else "actualOutput"] = "69" if exact else "81"
+            ranking["candidateExecutions"]["another"] = better
+            with self.assertRaisesRegex(ValueError, "wrong evaluated single-route baseline"):
+                joint.shared_single_improvement(request, quote, selected)
 
     def test_live_snapshots_must_advance_and_reject_a_return_to_prior_authority(self):
         quality = joint.quote_quality(self.request, self.quote, self.rule, 1200)

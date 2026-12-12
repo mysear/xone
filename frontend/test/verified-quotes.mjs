@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {executionBindingMatches,parseQuoteResponse,quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows} from '../src/model.js';
+import {executionBindingMatches,parseQuoteResponse,quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, sharedSingleRouteRows} from '../src/model.js';
 
 const roots = process.argv.slice(2);
 assert.ok(roots.length, 'Usage: node frontend/test/verified-quotes.mjs <dir> [<dir> ...]');
@@ -88,6 +88,38 @@ async function check(dir, kind) {
     const ranking = quote.quality.costRanking;
     const selection = ranking.executionSelection;
     assert.equal(selection.bindingHash, build.bindingHash);
+    const compare = q => sharedSingleRouteRows({...fields,kind}, q);
+    const single = ranking.optimizer?.best_single_route;
+    if (quote.searchPolicyLimits?.policyVersion === 'quote-search-policy/195' &&
+        selection.scope === 'LOCAL_EVM_EXECUTION_FEES' && single) {
+      const out = kind === 'EXACT_OUT';
+      const baseline = BigInt(single.signed_objective_token_units);
+      const objective = BigInt(selection.objectiveAtoms);
+      const gain = out ? baseline-objective : objective-baseline;
+      const comparison = quote.quality.sharedSingleRouteComparison;
+      assert.equal(comparison?.improvementAtoms, String(gain), dir);
+      const display = await compare(quote);
+      assert.equal(display.length, 2, dir);
+      assert.equal(display[0][1], `${baseline}（最小单位，本地仿真）`, dir);
+      const change = out ? (gain > 0n ? '少付' : '多付') : (gain > 0n ? '多收' : '少收');
+      assert.equal(display[1][1], gain === 0n ? '计入网络费后持平'
+        : `计入网络费后${change} ${gain > 0n ? gain : -gain}（最小单位）`, dir);
+      for (const edit of [
+        q => delete q.quality.sharedSingleRouteComparison,
+        q => q.quality.sharedSingleRouteComparison.improvementAtoms = String(gain+1n),
+        q => q.quality.sharedSingleRouteComparison.singlePlan.context.recipient = 'wrong',
+        q => q.quality.costRanking.candidateExecutions[comparison.singlePlanHash].outcome.refund = '1',
+        q => q.quality.costRanking.executionSelection.objectiveAtoms = String(objective+1n),
+        q => q.costs.sourceEvidence.sharedSingleRouteComparisonHash = 'wrong',
+      ]) {
+        const changed = structuredClone(quote);
+        edit(changed);
+        assert.deepEqual(await compare(changed), [], dir);
+        totals.mismatchesRejected++;
+      }
+    } else if (!quote.quality.sharedSingleRouteComparison) {
+      assert.deepEqual(await compare(quote), [], dir);
+    }
     for (const field of ['selectionHash','basisPlanHash','executionBlockHash']) {
       const executionSelection = {...selection,[field]:'different'};
       reject({quality:{...quote.quality,costRanking:{...ranking,executionSelection}}});

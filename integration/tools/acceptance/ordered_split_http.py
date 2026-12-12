@@ -498,6 +498,30 @@ def audit_shared_window(request, quote):
     sample = quote_quality(request, quote, dict(clock_skew_ms=0, max_snapshot_age_ms=observed), observed)
     rows = sample['sharedSearch']
     require(rows is not None, 'missing shared search counters')
+    ranking = quote['quality']['costRanking']
+    if (sample['sharedRouteKind'] and quote['searchPolicyLimits']['policyVersion'] == 'quote-search-policy/195'
+            and ranking['scope'] == 'LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY'
+            and ranking['executionSelection']['scope'] == 'LOCAL_EVM_EXECUTION_FEES'):
+        # Reprice every single Router02 transaction in this fixed V2 bank
+        # using its observed payer debit and the pinned conversion ratio.
+        exact = quote['kind'] == 'EXACT_OUT'
+        scores = []
+        for execution in ranking['candidateExecutions'].values():
+            if not execution.get('verification', {}).get('success'):
+                continue
+            if not execution['transaction']['data'].startswith('0x8803dbee' if exact else '0x38ed1739'):
+                continue
+            outcome = execution['outcome']
+            native = outcome['native_fees']
+            debit = int(native['caller_before']) - int(native['caller_after'])
+            scores.append(int(outcome['actual_input_consumed']) + (debit + 2) // 3 if exact
+                          else int(outcome['actual_buy_amount']) - (3 * debit + 1) // 2)
+        if scores:
+            selected = int(sample['executionFeeObjectiveAtoms'])
+            delta = min(scores) - selected if exact else selected - max(scores)
+            require(sample['singleRouteBaselineBasis'] == 'shared-vs-evaluated-local-single'
+                    and sample['singleRouteImprovementAtoms'] == str(delta),
+                    'shared improvement does not match the executed Router02 singles')
     if 'sharedDag' in quote['quality']:
         require(rows['sharedDag']['refinementReplays'] > 0 and rows['sharedDag']['branchEvaluations'] > 0,
                 'large shared fixture omitted DAG refinement work')

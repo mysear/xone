@@ -138,7 +138,11 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 当本次搜索找到可行的整单单路径时，`quality.singleRouteBaseline.selectedRawImprovement` 返回选中方案相对该基线的带符号金额差，以最小单位的十进制字符串表示。ExactIn 减去基线毛输出，ExactOut 用基线所需输入减去选中方案的所需输入。正值表示原始金额改善，负值可出现在按执行费用排名的报价中。`quality.allocationSearch.configuredMaxSplits` 是配置上限，`maxSplits` 是由保留路径数量和有效分配粒度进一步约束的上限。
 
-当报价采用费用排序且找到可计价单路径时，`quality.costRanking.optimizer.best_single_route.selected_improvement_token_units` 给出选中方案相对于该费用基线的改善量。ExactIn 使用买入币最小单位，ExactOut 使用卖出币最小单位。
+当报价采用费用排序且找到可计价单路径时，`quality.costRanking.optimizer.best_single_route.selected_improvement_token_units` 记录有序方案相对于单路径的改善量。共享前缀、共享后缀或共享路径图胜出后，这个字段仍描述原有序方案。
+
+从 `quote-search-policy/195` 起，共享方案采用本地 EVM 执行费用排序且存在同条件可比单路径时，读取 `quality.sharedSingleRouteComparison` 查看最终对照。用 `singlePlanHash` 在 `quality.costRanking.candidateExecutions` 中查找对应执行，再核对单路径的收付、池顺序和费用。`selectionHash` 对应实际选中的共享交易。`comparisonHash` 覆盖比较记录中除自身外的字段，摘要也在 `costs.sourceEvidence.sharedSingleRouteComparisonHash` 中。
+
+`improvementAtoms` 使用带符号十进制字符串。ExactIn 用共享方案扣费后到账减去单路径扣费后到账，以买入币最小单位计。ExactOut 用单路径含费支出减去共享方案含费支出，以卖出币最小单位计。正数表示多收或少付，负数表示少收或多付。比较范围限于同一快照下已在本地评估的单路径。即使最终报价通过 VERIFIED 校验，也不能据此认定对照路径通过独立验证。缺少可比证据时不展示差值。
 
 `raydium-cpmm-legacy` 的报价适配器以 CP-Swap `e1b98ac0` 源码为基准，适用于经典 SPL Token。配置需提供旧部署的 ProgramData、部署 slot 和程序字节摘要。解析器要求创建者费用字段为空，使用同一 finalized Bank 的金库余额、费率和已计提费用。该 profile 提供 ExactIn、单池 ExactOut 和免地址多跳 ExactOut 估算。旧 `raydium-cpmm/archive-v1` 数据应按其原有布局读取。
 

@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-budget';
+import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=shared-comparison';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -372,13 +372,13 @@ function validateQuoteView(q) {
     throw new Error('报价状态已更新，请重新计算');
   }
 }
-function renderQuote(q) {
+function renderQuote(q, comparisonRows=[]) {
   badge('stateBadge',q.quality?.budgetExhausted===true?'报价成功，搜索受预算限制':'报价成功','ok');
   const routes=q.routes||[];
   const routeHeading=q.executionSelectionHash?'共享池执行步骤':'本次报价路线';
   const routeCount=q.executionSelectionHash?'步':'条';
   const details=[['快照',snapshotView(q)],['图版本',q.graphVersion],['协议视图',Object.values(q.protocolViewIds||{}).join(' / ')||'—'],['额外到账',q.outputSurplus],['未用输入预算',q.unusedInputBudget],['退款',q.refund]];
-  details.push(...quoteFreshnessRows(q),...quoteFeeRows(q));
+  details.push(...quoteFreshnessRows(q),...quoteFeeRows(q),...comparisonRows);
   const history = snapshotHistoryGaps(q);
   if (history) details.push(['快照记录的历史缺口', history]);
   const intermediateSurplus = Object.entries(q.intermediateSurplus || {});
@@ -507,6 +507,7 @@ $('prepareButton').addEventListener('click',async()=>{
     const controller=new AbortController();
     state.prepareAbort=controller;
     const q=await fetchQuote(body,controller);
+    const comparisonRows=await sharedSingleRouteRows(body,q);
     if (!current()) return;
     validateQuoteView(q);
     if(q.estimateOnly || !q.quoteId || !q.planHash || !(q.validity?.expiresAtMs>Date.now())) {
@@ -514,7 +515,7 @@ $('prepareButton').addEventListener('click',async()=>{
     }
     state.quote=q;
     modes();
-    renderQuote(q);
+    renderQuote(q,comparisonRows);
     const validateTemplate=templateValidator(q);
     if (validateTemplate) {
       $('preparation').textContent='正在构建交易模板并核对报价区块…';

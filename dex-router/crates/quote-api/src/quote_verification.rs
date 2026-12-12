@@ -380,7 +380,7 @@ impl Api {
                 }));
             }
             if let Some(preferred) = comparison.ranked.first() {
-                preferred.apply(&selected, response)?;
+                preferred.apply(&selected, response, ordered.single.as_ref())?;
             }
             return Ok((None, None));
         };
@@ -557,7 +557,7 @@ impl Api {
                     if gross_fallback {
                         use_gross_verification_objective(&mut candidate_quote)?;
                     }
-                    candidate.apply(selected, &mut candidate_quote)?;
+                    candidate.apply(selected, &mut candidate_quote, ordered.single.as_ref())?;
                     attempt["candidateHash"] = candidate.candidate_hash().clone();
                     (Some(candidate_quote), None, candidate.local_execution())
                 }
