@@ -1766,6 +1766,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [初次回归](integration/artifacts/local/quote-round189.PngkYa/asuite189.log)暴露两项测试问题。报价过期用例给缓存创建预留一秒，再等待过期。Prague 已受支持，补测缺失和错误费用上下文在读状态前被拒绝，正确上下文执行成功。[最终 Rust 回归](integration/artifacts/local/quote-round189.PngkYa/csuite189.log) 14 组 311 项通过、41 项忽略。[前端](integration/artifacts/local/quote-round189.PngkYa/afront189.log) 71 项通过。独立复审和本地验收通过。单池回放尚未覆盖同币对不同费率池的净额竞争。
 
+### 最佳兑换量第六十一轮（2026-12-13）
+
+按 §13.1–13.3 对同币对多池的费用排序做[双池对照](dex-router/README.md#复跑-arbitrum-one-v3-本地估算)。在相同快照中部署费率 500 和 3000 的两个原版 V3 池。用正常 HTTP 报价逐条核对询费交易数据，分别执行获选与未获选的候选，在每笔后恢复 Ganache 快照。按回执 Gas 用量和测试单价计算本地费用，再计入模拟 L1 数据费。[独立计算](integration/tools/acceptance/arbitrum_v3_oracle.cjs)逐笔核对双池的毛额、费用、净额和获选计划。
+
+[最终回放](integration/artifacts/local/quote-round190.6VSErt/arb-b/report.json)覆盖单池基线和两组双池报价，共 12 格、20 笔本地执行。固定输入或输出 85000，双向毛额最优均为 500 档。数据费相同时四格都选 500 档。仅将该档的模拟 L1 Gas 从 321 提至 250000 后，四格都选 3000 档。相对继续用 500 档，ExactIn 双向多得 287、288 个原子单位，ExactOut 少付 286、287 个原子单位。此项验证限定为单路径、两池、测试价本和本地模拟费用，未核对真实 Nitro 费用或广播交易。
+
+[Rust 回归](integration/artifacts/local/quote-round190.6VSErt/asuite190.log) 5 组 214 项通过、13 项忽略。[前端费用](integration/artifacts/local/quote-round190.6VSErt/afront190.log) 5 项通过。修复费用模拟服务断言失败时的子进程清理，[故障复验](integration/artifacts/local/quote-round190.6VSErt/cleanup190.log)确认返回 500、保留原始错误且没有遗留回放 API 进程。独立复审通过。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

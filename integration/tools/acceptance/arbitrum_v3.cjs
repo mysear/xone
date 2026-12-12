@@ -68,12 +68,18 @@ contract ApprovedToken is ReferenceToken {
   const [sell,buy] = tokens.map(addr);
   const factory = await deploy(factoryArtifact);
   const router = await deploy(routerArtifact,addr(factory),weth);
-  await mined(factory.createPool(sell,buy,3000,{gasLimit:16000000}));
-  const pool = new ethers.Contract(await factory.getPool(sell,buy,3000),poolArtifact.abi,signer);
-  await mined(pool.initialize((1n<<96n).toString()));
-  await mined(caller.register(addr(pool)));
+  const pools = new Map();
   for (const t of tokens) await mined(t.mint(addr(caller),'1000000000000000'));
-  await mined(caller.mintPosition(addr(pool),-600,600,'1000000000000',{gasLimit:12000000}));
+  for (const fee of [500,3000]) {
+    await mined(factory.createPool(sell,buy,fee,{gasLimit:16000000}));
+    const pool = new ethers.Contract(await factory.getPool(sell,buy,fee),poolArtifact.abi,signer);
+    assert.equal(await pool.fee(),fee);
+    await mined(pool.initialize((1n<<96n).toString()));
+    await mined(caller.register(addr(pool)));
+    await mined(caller.mintPosition(addr(pool),-600,600,'1000000000000',{gasLimit:12000000}));
+    pools.set(fee,pool);
+  }
+  assert.notEqual(addr(pools.get(500)),addr(pools.get(3000)));
   for (const token of tokens) {
     await mined(token.mint(from,'1000000000'));
     await mined(token.approve(addr(router),'1000000000'));
@@ -101,32 +107,39 @@ contract ApprovedToken is ReferenceToken {
   const tokenHashes = {};
   for (const token of [sell,buy]) {
     tokenHashes[token] = await capture(token,[
-      ...[from,recipient,addr(pool),addr(router)].map(a=>mapping(a,0)),
+      ...[from,recipient,...Array.from(pools.values(),addr),addr(router)].map(a=>mapping(a,0)),
       mapping(addr(router),mapping(from,1))
     ]);
   }
   const routerHash = await capture(addr(router),[0]);
   const factoryHash = await capture(addr(factory));
-  const poolHash = await capture(addr(pool),[0,1,2,3,4,8,mapping(-1,6,'int16'),mapping(0,6,'int16')]);
-  const ticks = [], tick_words = [], growth = [];
-  for (const tick of [-600,600]) {
-    const row = await pool.ticks(tick);
-    ticks.push({tick,liquidity_gross:String(row.liquidityGross),liquidity_net:String(row.liquidityNet)});
-    growth.push({tick,fee_growth_outside0_x128:String(row.feeGrowthOutside0X128),
-      fee_growth_outside1_x128:String(row.feeGrowthOutside1X128)});
+  const projections = [];
+  for (const [fee,pool] of pools) {
+    // Both fee tiers place the initialized boundaries in bitmap words -1 and 0.
+    const spacing = await pool.tickSpacing();
+    assert.equal(spacing,fee===500?10:60);
+    const poolHash = await capture(addr(pool),[0,1,2,3,4,8,mapping(-1,6,'int16'),mapping(0,6,'int16')]);
+    const ticks = [], tick_words = [], growth = [];
+    for (const tick of [-600,600]) {
+      const row = await pool.ticks(tick);
+      ticks.push({tick,liquidity_gross:String(row.liquidityGross),liquidity_net:String(row.liquidityNet)});
+      growth.push({tick,fee_growth_outside0_x128:String(row.feeGrowthOutside0X128),
+        fee_growth_outside1_x128:String(row.feeGrowthOutside1X128)});
+    }
+    for (const word_pos of [-1,0]) tick_words.push({word_pos,bitmap:String(await pool.tickBitmap(word_pos))});
+    const slot = await pool.slot0();
+    const fees = await pool.protocolFees();
+    projections.push({chain_key:chain,pool_id:addr(pool),protocol:'uniswap-v3',token0:sell,token1:buy,
+      reserve0:'0',reserve1:'0',fee_numerator:fee,fee_denominator:1000000,adapter_version:'uniswap-v3/core-1',
+      token_behavior:'standard',v3:{sqrt_price_x96:String(slot.sqrtPriceX96),tick:Number(slot.tick),
+        liquidity:String(await pool.liquidity()),tick_spacing:spacing,factory:addr(factory),
+        factory_code_sha256:factoryHash,code_sha256:poolHash,max_steps:512,tick_words,ticks,
+        swap_fees:{fee_growth_global0_x128:String(await pool.feeGrowthGlobal0X128()),
+          fee_growth_global1_x128:String(await pool.feeGrowthGlobal1X128()),
+          protocol_fees0:String(fees[0]),protocol_fees1:String(fees[1]),ticks:growth}}});
   }
-  for (const word_pos of [-1,0]) tick_words.push({word_pos,bitmap:String(await pool.tickBitmap(word_pos))});
-  const slot = await pool.slot0();
-  const fees = await pool.protocolFees();
-  const projection = {chain_key:chain,pool_id:addr(pool),protocol:'uniswap-v3',token0:sell,token1:buy,
-    reserve0:'0',reserve1:'0',fee_numerator:3000,fee_denominator:1000000,adapter_version:'uniswap-v3/core-1',
-    token_behavior:'standard',v3:{sqrt_price_x96:String(slot.sqrtPriceX96),tick:Number(slot.tick),
-      liquidity:String(await pool.liquidity()),tick_spacing:60,factory:addr(factory),
-      factory_code_sha256:factoryHash,code_sha256:poolHash,max_steps:512,tick_words,ticks,
-      swap_fees:{fee_growth_global0_x128:String(await pool.feeGrowthGlobal0X128()),
-        fee_growth_global1_x128:String(await pool.feeGrowthGlobal1X128()),
-        protocol_fees0:String(fees[0]),protocol_fees1:String(fees[1]),ticks:growth}}};
-  save('pool.json',projection);
+  save('pool.json',projections.find(p=>p.fee_numerator===3000));
+  save('pools.json',projections);
   const context={chain_id:42161,nonce:await provider.getTransactionCount(from),
     gas_price:'20000000',gas_limit:1500000};
   save('bundle.json',{schema_version:1,v3_executor:{target:addr(router),code_sha256:routerHash,
@@ -137,12 +150,28 @@ contract ApprovedToken is ReferenceToken {
       gas_limit:30000000,base_fee:'20000000',
       prevrandao:'0x000000000002917e0000000001948375000000000000003d0001000000000000'}},
     transaction_context:context});
-  return {h,from,recipient,tokens,router,sell,buy,context};
+  return {h,from,recipient,tokens,router,sell,buy,context,pools};
 }
 
-function feeServer({h,from,router,context}, calls) {
+const {checkRanking}=require('./arbitrum_v3_oracle.cjs');
+const {once}=require('node:events');
+
+function decodeSwap(router, data) {
+  const {name,args:[params]}=router.interface.parseTransaction({data});
+  assert(['exactInput','exactOutput'].includes(name));
+  const exactOut=name==='exactOutput';
+  const packed=params.path;
+  assert.equal(ethers.utils.hexDataLength(packed),43,'expected one V3 hop');
+  const first=packed.slice(0,42), last='0x'+packed.slice(48);
+  const fee=Number('0x'+packed.slice(42,48));
+  assert([500,3000].includes(fee));
+  return {fee,exactOut,sell:exactOut?last:first,buy:exactOut?first:last,
+    recipient:params.recipient.toLowerCase(),amount:String(exactOut?params.amountOut:params.amountIn)};
+}
+
+function feeServer({h,from,router,context}, scenario) {
   const iface = new ethers.utils.Interface(['function gasEstimateL1Component(address,bool,bytes) view returns(uint64,uint256,uint256)']);
-  return http.createServer(async(req,res)=>{
+  async function respond(req,res) {
     let raw='';
     for await (const data of req) raw+=data;
     const {id,method,params}=JSON.parse(raw);
@@ -164,26 +193,70 @@ function feeServer({h,from,router,context}, calls) {
       const [to,creation,calldata]=iface.decodeFunctionData('gasEstimateL1Component',params[0].data);
       assert.equal(to.toLowerCase(),addr(router));
       assert.equal(creation,false);
-      calls.add(calldata);
-      result=iface.encodeFunctionResult('gasEstimateL1Component',[posterGas,sourceFee,10n**9n]);
+      const swap=decodeSwap(router,calldata);
+      const gas=scenario.expensive && swap.fee===500?250000n:posterGas;
+      scenario.calls.set(calldata,{...swap,gas:String(gas)});
+      result=iface.encodeFunctionResult('gasEstimateL1Component',[gas,sourceFee,10n**9n]);
     }
     res.setHeader('content-type','application/json');
     res.end(JSON.stringify({jsonrpc:'2.0',id,result}));
+  }
+  return http.createServer((req,res)=>{
+    respond(req,res).catch(error=>{
+      scenario.feeError??=error;
+      if(!res.headersSent) res.statusCode=500;
+      if(!res.writableEnded) res.end();
+    });
   });
 }
 
-async function replay(provider, setup, calls, ready, exactOut, reverse) {
+// Replay both candidates independently, always restoring the same initial bank.
+async function executeCandidate(provider,setup,tokens,candidate,fee) {
+  const {from,recipient,router,context,pools}=setup;
+  const {transaction,outcome,costs}=candidate;
+  assert.equal(transaction.from,from);
+  assert.equal(transaction.to,addr(router));
+  assert.equal(transaction.value,'0');
+  const snap=await provider.send('evm_snapshot',[]);
+  const balances=async()=>[await tokens[0].balanceOf(from),await tokens[1].balanceOf(recipient)];
+  try {
+    const before=await balances();
+    const tx=await provider.getSigner(0).sendTransaction({to:addr(router),data:transaction.data,gasLimit:context.gas_limit});
+    const receipt=await tx.wait();
+    assert.equal(receipt.status,1);
+    const pool=pools.get(fee);
+    const swaps=receipt.logs.filter(log=>log.topics[0]===pool.interface.getEventTopic('Swap'));
+    assert.deepEqual(swaps.map(log=>log.address.toLowerCase()),[addr(pool)]);
+    const after=await balances();
+    const input=before[0].sub(after[0]).toString(),output=after[1].sub(before[1]).toString();
+    const gasUnits=receipt.gasUsed.toString();
+    const debit=String(BigInt(context.gas_price)*BigInt(gasUnits));
+    assert.equal(input,outcome.actual_input_consumed);
+    assert.equal(output,outcome.actual_buy_amount);
+    assert.equal(gasUnits,costs.gasUnits);
+    assert.equal(debit,costs.payerNetNativeDebit);
+    return {fee,pool:addr(pool),input,output,gasUnits,debit,ganacheReceipt:receipt.transactionHash};
+  } finally {
+    assert(await provider.send('evm_revert',[snap]));
+  }
+}
+
+async function replay(provider, setup, scenario, ready, exactOut, reverse) {
   const {parseQuoteResponse,quoteFeesMatch,arbitrumCommitmentMatches}=await import('../../../frontend/src/model.js');
   const {from,recipient,router}=setup;
   const tokens=reverse?[...setup.tokens].reverse():setup.tokens;
   const [sell,buy]=tokens.map(addr);
   const mode=exactOut?'EXACT_OUT':'EXACT_IN';
   const direction=reverse?'ONE_FOR_ZERO':'ZERO_FOR_ONE';
-  const prefix=direction+'-'+mode;
+  const {single,expensive,calls}=scenario;
+  const amount=single?'1000000':'85000';
+  const prefix=(single?'':scenario.name+'-')+direction+'-'+mode;
+  calls.clear();
   async function post(endpoint, body, reject=false) {
     const r=await fetch(ready.url+endpoint,{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify(body),signal:AbortSignal.timeout(65000)});
     const raw=await r.text();
+    if(scenario.feeError) throw scenario.feeError;
     assert.equal(r.status,reject?422:200,endpoint+' '+raw.slice(0,600));
     if(reject) {
       const {error}=JSON.parse(raw);
@@ -195,8 +268,12 @@ async function replay(provider, setup, calls, ready, exactOut, reverse) {
     return parseQuoteResponse(raw);
   }
   const req={chainKey:chain,mode,caller:from,recipient,sellToken:sell,buyToken:buy,verification:'FAST',slippageBps:50,
-    ...(exactOut?{buyAmount:'1000000',maxSellAmount:'1100000'}:{sellAmount:'1000000'})};
+    ...(exactOut?{buyAmount:amount,maxSellAmount:String(BigInt(amount)*11n/10n)}:{sellAmount:amount})};
   const q=await post('/v1/quotes',req);
+  // Only the original quote may establish coverage, never the follow-up simulation.
+  const inquiries=new Map(calls);
+  const expected=single?[3000]:[500,3000];
+  assert.deepEqual([...inquiries.values()].map(i=>i.fee).sort((a,b)=>a-b),expected,prefix+' fee inquiries');
   const endpoint='/v1/quotes/'+q.quoteId+'/simulate';
   const sim=await post(endpoint,{});
   const verifiedQuoteError=await post('/v1/quotes',{...req,verification:'VERIFIED'},true);
@@ -215,8 +292,12 @@ async function replay(provider, setup, calls, ready, exactOut, reverse) {
   assert.equal(sim.costs.executionModel,'ARBITRUM_ONE_V3_LOCAL_EVM_ESTIMATE');
   assert.equal(sim.outcome.actual_input_consumed,q.consumedIn);
   assert.equal(sim.outcome.actual_buy_amount,q.grossBuyAmount);
-  assert.equal(exactOut?q.grossBuyAmount:q.consumedIn,'1000000');
-  assert(calls.has(sim.transaction.data));
+  assert.equal(exactOut?q.grossBuyAmount:q.consumedIn,amount);
+  const fee=decodeSwap(router,sim.transaction.data).fee;
+  assert.equal(fee,single||expensive?3000:500);
+  assert.equal(q.routes.length,1);
+  assert.deepEqual((q.routes[0].path??q.routes[0]).edges.map(e=>e.pool_id),[addr(setup.pools.get(fee))]);
+  assert(inquiries.has(sim.transaction.data));
   assert.equal(sim.transaction.to,addr(router));
   assert.equal(sim.costs.l1DataNative,String(sourceFee*posterGas));
   assert.equal(q.quality.costRanking.costAdjustmentApplied,true);
@@ -225,21 +306,33 @@ async function replay(provider, setup, calls, ready, exactOut, reverse) {
   const divisor=10n**10n;
   assert.equal(q.feeAdjustedAmount.feeAtoms,String((total+divisor-1n)/divisor));
 
-  // Execute the exact calldata independently in the in-memory chain and
-  // compare real token deltas, then restore the original bank for the next mode.
-  const snap=await provider.send('evm_snapshot',[]);
-  const balances=async()=>[await tokens[0].balanceOf(from),await tokens[1].balanceOf(recipient)];
-  const before=await balances();
-  const tx=await provider.getSigner(0).sendTransaction({to:addr(router),data:sim.transaction.data,gasLimit:1500000});
-  const receipt=await tx.wait();
-  assert.equal(receipt.status,1);
-  const after=await balances();
-  assert.equal(before[0].sub(after[0]).toString(),q.consumedIn);
-  assert.equal(after[1].sub(before[1]).toString(),q.grossBuyAmount);
-  assert(await provider.send('evm_revert',[snap]));
-  return {mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
+  const {candidateExecutions,selectedPlanHash}=q.quality.costRanking;
+  assert.equal(candidateExecutions[selectedPlanHash].transaction.data,sim.transaction.data);
+  assert.equal(Object.keys(candidateExecutions).length,expected.length);
+  const baseline=new Map(),candidates=[];
+  for(const [planHash,candidate] of Object.entries(candidateExecutions)) {
+    const data=candidate.transaction.data;
+    const inquiry=inquiries.get(data);
+    assert(inquiry,'missing quote-time inquiry');
+    const tier=inquiry.fee;
+    assert(!baseline.has(tier));
+    const gas=expensive&&tier===500?'250000':'321';
+    assert.deepEqual(inquiry,{fee:tier,exactOut,sell,buy,recipient,amount,gas});
+    const costs=candidate.costs;
+    assert.deepEqual(costs.arbitrumFeeEstimate.anchor,setup.h);
+    assert.equal(costs.arbitrumFeeEstimate.gasEstimateForL1,gas);
+    assert.equal(costs.l1DataNative,String(sourceFee*BigInt(gas)));
+    const receipt=await executeCandidate(provider,setup,tokens,candidate,tier);
+    baseline.set(tier,receipt.debit);
+    candidates.push({...receipt,planHash,posterGas:gas,calldataHash:keccak256(data)});
+  }
+  const winner=candidates.find(c=>c.fee===fee);
+  assert.equal(winner.input,q.consumedIn);
+  assert.equal(winner.output,q.grossBuyAmount);
+  const ranking=single?undefined:checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline});
+  return {scenario:scenario.name,mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
     input:q.consumedIn,output:q.grossBuyAmount,feeAtoms:q.feeAdjustedAmount.feeAtoms,
-    posterWei:sim.costs.l1DataNative,ganacheReceipt:receipt.transactionHash};
+    posterWei:sim.costs.l1DataNative,ganacheReceipt:winner.ganacheReceipt,fee,candidates,ranking};
 }
 
 async function main(){
@@ -247,18 +340,18 @@ async function main(){
   const g=ganache.provider({chain:{chainId:42161,hardfork:'shanghai'},
     miner:{blockGasLimit:30000000,timestampIncrement:0},wallet:{deterministic:true},logging:{quiet:true}});
   const provider=new ethers.providers.Web3Provider(g);
-  let node,child;
+  let node;
   try {
     const setup=await bank(provider);
     const {h,sell,buy,router}=setup;
-    const calls=new Set();
-    node=feeServer(setup,calls);
+    const scenario={calls:new Map()};
+    node=feeServer(setup,scenario);
     await new Promise(resolve=>node.listen(0,'127.0.0.1',resolve));
     const rpc='http://127.0.0.1:'+node.address().port;
     const config=JSON.parse(fs.readFileSync(path.join(root,'dex-router/config/config-test.yaml')));
     config.chains=[{...config.chains[0],key:chain,genesis_hash:genesis,rpc_urls:[rpc]}];
     config.api.quote_timeout_ms=60000;
-    Object.assign(config.routing,{quote_ttl_ms:60000,max_splits:1});
+    Object.assign(config.routing,{quote_ttl_ms:60000,max_splits:1,max_state_age_ms:300000});
     const prices=JSON.parse(execFileSync('python3.11',['-c',`
 from native_valuation_vectors import policy,sign
 import json,sys
@@ -266,7 +359,8 @@ h,tokens=json.load(sys.stdin)
 a={k:h[k] for k in ('chain_key','genesis_hash','block_number','block_hash','parent_hash')}
 a['timestamp_ms']=h['timestamp']*1000
 p=[policy(h['chain_key'],h['genesis_hash'],t) for t in tokens]
-print(json.dumps([p,[sign(i,a,1,10**10) for i in p]]))
+for i in p: i.update(max_age_ms=300000,max_validity_ms=300000)
+print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+300000) for i in p]]))
 `],{cwd:__dirname,input:JSON.stringify([h,[sell,buy]])}));
     save('prices.json',{schema_version:1,prices:prices[1]});
     Object.assign(config.simulation,{backend:'revm-fixture',state_file:path.join(dir,'bundle.json'),
@@ -275,25 +369,39 @@ print(json.dumps([p,[sign(i,a,1,10**10) for i in p]]))
       candidate_cost_max_plans:4,arbitrum_fee_rpc_url:rpc,
       native_valuation:{observations_file:path.join(dir,'prices.json'),policies:prices[0]}});
     save('config-test.yaml',config);
-    child=spawn(binary,[dir],{stdio:'inherit'});
-    const file=path.join(dir,'ready.json');
-    for(let i=0;!fs.existsSync(file);i++){
-      assert(child.exitCode===null && i<1200,'local API did not start');
-      await delay(100);
-    }
-    const ready=JSON.parse(fs.readFileSync(file));
     const rows=[];
-    for(const reverse of [false,true]) {
-      for(const exactOut of [false,true]) rows.push(await replay(provider,setup,calls,ready,exactOut,reverse));
+    for(const name of ['single','equal','expensive']) {
+      // Restart the API between fee schedules to avoid cross-schedule cache hits.
+      Object.assign(scenario,{name,single:name==='single',expensive:name==='expensive'});
+      const child=spawn(binary,scenario.single?[dir,'3000']:[dir],{stdio:'inherit'});
+      await once(child,'spawn');
+      try {
+        const file=path.join(dir,'ready.json');
+        for(let i=0;!fs.existsSync(file);i++){
+          if(scenario.feeError) throw scenario.feeError;
+          assert(child.exitCode===null && child.signalCode===null && i<1200,'local API did not start');
+          await delay(100);
+        }
+        const ready=JSON.parse(fs.readFileSync(file));
+        fs.renameSync(file,path.join(dir,name+'-ready.json'));
+        for(const reverse of [false,true]) {
+          for(const exactOut of [false,true]) rows.push(await replay(provider,setup,scenario,ready,exactOut,reverse));
+        }
+      } finally {
+        if(child.exitCode===null && child.signalCode===null) {
+          const exited=once(child,'exit');
+          child.kill();
+          await exited;
+        }
+      }
+      if(scenario.feeError) throw scenario.feeError;
     }
-    assert.equal(calls.size,4);
     const result={scope:'CONTROLLED_V3_LOCAL_SHANGHAI_SUBSET_WITH_MOCK_POSTER_FEES',
       publicTransactionsSubmitted:false,nitroVerified:false,rows};
     save('report.json',result);
     console.log(JSON.stringify(result));
   } finally {
-    child?.kill();
-    node?.close();
+    if(node?.listening) await new Promise(resolve=>node.close(resolve));
     await g.disconnect();
   }
 }

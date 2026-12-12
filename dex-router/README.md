@@ -255,6 +255,10 @@ out=$(mktemp -d)
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/replay" dex-router/target/debug/examples/arbitrum_v3_harness
 ```
 
+查看 `$out/replay/report.json` 中的 `rows`。单池基线使用 3000 档。双池测试在同一快照中加入 500 档，两池起始价格和流动性相同，限制为单路径。每个方向分别固定输入或输出 85000 个原子单位，先让两条路径的数据费相同，再只提高 500 档的数据费。每种费率设置重启一次本地 API，避免命中上次的报价缓存。
+
+回放逐笔核对两池询费时使用的交易数据，在每笔执行后恢复 Ganache 快照。执行费按交易回执的 Gas 用量乘以测试指定的 Gas 单价，加入模拟数据费后按签名测试价本换算一次，向上取整。[独立整数计算](../integration/tools/acceptance/arbitrum_v3_oracle.cjs)核对两条路径的兑换量、净额和获选计划。此对照只适用于给定价格区间内的两条直达路径，不能证明拆单最优或主网实际支出。
+
 状态文件可用 `v3_executor` 绑定原版 Uniswap V3 SwapRouter。填写 `target`、`code_sha256`、`factory`、`factory_code_sha256` 和按代币地址索引的 `token_code_sha256`，并将 `target` 列入所属链的 `allowed_targets`。状态文件需覆盖调用方、收款结算涉及的账户、执行块费用接收方以及 Router、工厂、池和代币的相关代码与存储。该入口在支持的 Cancun、Prague 或 Osaka 后继块上执行标准 ERC-20 的同工厂 ExactIn 和 ExactOut。拆单使用原版 `multicall`，各腿按计划顺序执行，最多八腿且每腿最多八跳。`routeLimits` 按腿列出整数化的最大输入和最低输出。调用方需要现有授权，`VERIFIED` 报价还需规范节点复算同一笔交易的结算、日志和费用。 [SwapRouter 接口](https://github.com/Uniswap/v3-periphery/blob/main/contracts/interfaces/ISwapRouter.sol) · [Multicall 实现](https://github.com/Uniswap/v3-periphery/blob/main/contracts/base/Multicall.sol)
 
 Ethereum 主网的 Prague 历史区间可在 `evm:1` 配置 `prague_verified` 和可选的 `prague_rpc_state`。状态文件需声明 `prague` 执行环境，并提供 Beacon Roots 和历史哈希合约在源块的状态。支持已有 V2 有序和共享执行模型。Router 在本地重放前应用两项系统写入，独立节点验证沿用同一源块与规范后继块。 [Prague 执行规范](https://ethereum.github.io/execution-specs/src/ethereum/forks/prague/index.html) · [历史哈希系统合约](https://eips.ethereum.org/EIPS/eip-2935)

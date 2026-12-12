@@ -19,14 +19,25 @@ async fn main() {
         .is_some_and(|url| url.starts_with("http://127.0.0.1:")));
     let bundle: LocalSimulationBundle =
         serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap();
-    let pool: Pool = serde_json::from_slice(&fs::read(dir.join("pool.json")).unwrap()).unwrap();
+    let mut pools: Vec<Pool> =
+        serde_json::from_slice(&fs::read(dir.join("pools.json")).unwrap()).unwrap();
+    pools.sort_by_key(|pool| pool.fee_numerator);
+    assert_eq!(pools.len(), 2);
+    assert_eq!([pools[0].fee_numerator, pools[1].fee_numerator], [500, 3000]);
+    assert_eq!(pools[0].adapter_version, pools[1].adapter_version);
+    assert_ne!(pools[0].pool_id, pools[1].pool_id);
+    if let Some(tier) = std::env::args().nth(2) {
+        let fee = tier.parse::<u64>().expect("single-pool fee tier");
+        pools.retain(|pool| pool.fee_numerator == fee);
+        assert_eq!(pools.len(), 1, "unknown fee tier");
+    }
     let source = &bundle.fixture.state_anchor;
     let mut snapshot: Snapshot = serde_json::from_str(include_str!(
         "../../../test/fixtures/evm/baseline.json"
     )).unwrap();
     snapshot.source = "CONTROLLED_GANACHE_V3_LOCAL_EVM".into();
-    snapshot.reference.adapter_set_hash = hash(&vec![&pool.adapter_version]).unwrap();
-    snapshot.pools = vec![pool];
+    snapshot.reference.adapter_set_hash = hash(&vec![&pools[0].adapter_version]).unwrap();
+    snapshot.pools = pools;
     snapshot.reference.scope_hash = scope_hash(&snapshot.pools).unwrap();
     let block = &mut snapshot.reference.block;
     block.chain_key = source.chain_key.clone();
