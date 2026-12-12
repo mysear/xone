@@ -383,13 +383,31 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         {
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
-        for edge in &route.edges {
+        let volatile_path = route.edges.len() > 1
+            && xone_routing::exact_out::funded_volatile_path(&context.chain_key, &route.edges);
+        if volatile_path {
+            let (factory, implementation) = xone_routing::exact_out::volatile_deployment(&context.chain_key)
+                .ok_or_else(|| err("EXACT_OUT_INVALID_PLAN"))?;
+            if route.factory != factory
+                || route.tokens.iter().any(|token| token == implementation)
+                || route.edges.iter().any(|edge| edge.pool_id == implementation)
+            {
+                return Err(err("EXACT_OUT_INVALID_PLAN"));
+            }
+            if context.caller == implementation || context.recipient == implementation {
+                return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+            }
+        }
+        for (index, edge) in route.edges.iter().enumerate() {
             if edge.pool_id.trim().is_empty() {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
             }
             if xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol) {
                 validate_chain_address(&context.chain_key, &edge.pool_id)?;
-                if route.edges.len() != 1
+                if (route.edges.len() > 1
+                    && (!volatile_path
+                        || route.tokens[index] == xone_domain::singleton::ZERO_ADDRESS
+                        || edge.zero_for_one != (route.tokens[index] < edge.to)))
                     || (edge.protocol == "pancake-v2" && route.factory != v2_swap::PANCAKE_FACTORY)
                     || allocation.routes.len() != 1
                     || edge.pool_id == route.factory

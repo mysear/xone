@@ -1446,6 +1446,14 @@ WP10、WP11 的[带地址 ExactOut 诊断](dex-router/crates/routing/src/exact_o
 
 Go 两包定向检查、三服务契约、[Rust 回归](integration/artifacts/local/quote-round150.4geWD5/btests150.log) 8 组 172 项通过、21 项默认忽略。网格及普通进程 Python 测试 23 项通过。合成工厂证明双向正例及 6 项篡改拒绝通过，BSC 102 条回执逐笔与批量一致。另跑旧聚合验收，缺原始 `evm-normal-v4/sealed-inputs.json`，清单校验未通过。下一步继续最佳兑换量协议数学和共享池路由，缺少的现场证明单独跟踪。
 
+### 最佳兑换量第二十二轮（2026-12-12）
+
+Base Aerodrome V2 和 OP Velodrome V2 的波动池现在支持带双地址的 ExactOut 同工厂多跳报价。逐池检查两侧实测余额、部署地址和跨跳代码摘要，沿用整数逆推和顺序回放。支持一条最多 8 跳的简单路径。独立复审发现直接构建计划时漏检实现合约地址冲突，已在计划层修复并补反例。
+
+[双向竞争用例](dex-router/crates/quote-api/tests/volatile_exact_out.rs)在两链合成快照上买入 1000 个最小单位，正向两跳支付 185，直连 495，反向直连支付 1993，两跳 3787。独立复算与择优一致。Base 两个交替方向的 8 跳窗口通过，9 跳拒绝且状态不变。尚未验证主网多跳成交，带双地址的波动池不开放混合协议和拆单。
+
+[统一回归](integration/artifacts/local/quote-round151.fvWbIs/bsuite151.log) 45 组 469 项通过、37 项默认忽略。[修复后复跑](integration/artifacts/local/quote-round151.fvWbIs/efinalsuite151.log) 13 组 76 项通过、14 项默认忽略。三服务契约与 11 项 Python 网格检查通过。补齐状态后的 56 份 EVM 计划与离线 VM 金额一致，另验 Ethereum 4 份多跳计划及本地 Bank 16 份报价。原始严格网格仍为 46/56，缺 4 份余额和 6 份 V2 交换状态，计入上轮正常进程回放为 50/56。现场验收继续单列，下一步扩展完整状态下的 V2 多跳报价和共享池分配。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

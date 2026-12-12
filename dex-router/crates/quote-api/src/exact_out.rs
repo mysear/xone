@@ -605,7 +605,7 @@ impl Api {
         let mut identity =
             json!({"request_hash":request_hash,"expires":expires});
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
-        let path_policy = BTreeMap::from([
+        let mut path_policy = BTreeMap::from([
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
             ("aerodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
             ("velodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
@@ -654,6 +654,16 @@ impl Api {
             ("curve-metausd-direct", "DIRECT_EXACT_OUTPUT_OR_UNDERLYING_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
             (xone_domain::trident::PROFILE, "BENTO_SHARE_PATH_MINIMUM_TARGET"),
         ]);
+        if let [route] = plan.allocation.routes.as_slice() {
+            if route.edges.len() > 1
+                && xone_routing::exact_out::funded_volatile_path(&plan.context.chain_key, &route.edges)
+            {
+                path_policy.insert(
+                    route.edges[0].protocol.as_str(),
+                    "SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES",
+                );
+            }
+        }
         let mut quality = json!({"costRanking":cost_fallback::ranking(true),"budgetExhausted": candidates.budget_exhausted || optimized.budget_exhausted,
                 "candidateScope": view.pools.iter().filter(|p| !candidates.excluded_pools.contains_key(&p.pool_id))
                     .map(|p| p.pool_id.clone()).collect::<Vec<_>>(),

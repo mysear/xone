@@ -33,6 +33,64 @@ fn edges(pools: &[Pool], tokens: &[serde_json::Value]) -> Vec<Edge> {
 }
 
 #[test]
+fn funded_volatile_paths_accept_eight_hops_and_reject_nine_atomically() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/contracts/stable-quotes.json")).unwrap();
+    let mut raw = fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["pool"]["protocol"] == "aerodrome-v2-volatile")
+        .unwrap()["pool"]
+        .clone();
+    raw["chain_key"] = "evm:8453".into();
+    raw["stable"]["factory"] = "0x420dd381b31aef6683db6b902084cb0ffece40da".into();
+    raw["stable"]["implementation"] = "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7".into();
+    raw["stable"]["implementation_code_sha256"] = "c".repeat(64).into();
+    raw["stable"]["raw_balance0"] = raw["reserve0"].clone();
+    raw["stable"]["raw_balance1"] = raw["reserve1"].clone();
+    let template: Pool = serde_json::from_value(raw).unwrap();
+    // Alternating token order exercises both swap directions within each path.
+    let tokens =
+        [1, 10, 2, 9, 3, 8, 4, 7, 5, 6].map(|id| serde_json::json!(format!("0x{id:040x}")));
+    let mut pools = Vec::new();
+    for (index, pair) in tokens.windows(2).enumerate() {
+        let mut pool = template.clone();
+        pool.pool_id = format!("0x{:040x}", 100 + index);
+        let a = pair[0].as_str().unwrap();
+        let b = pair[1].as_str().unwrap();
+        pool.token0 = a.min(b).into();
+        pool.token1 = a.max(b).into();
+        pools.push(pool);
+    }
+    let path = edges(&pools, &tokens);
+    let state: BTreeMap<_, _> = pools.into_iter().map(|p| (p.pool_id.clone(), p)).collect();
+    let funds = Funds {
+        sender: "0x0000000000000000000000000000000000000051",
+        recipient: "0x0000000000000000000000000000000000000052",
+    };
+    let output: Amount = "10000".parse().unwrap();
+    for window in path.windows(8) {
+        let mut trial = state.clone();
+        let quote =
+            xone_routing::exact_out::evaluate_path(&mut trial, window, &output, funds).unwrap();
+        assert_eq!(quote.amounts.len(), 9);
+        assert_eq!(quote.amount_out, output);
+        for edge in &path {
+            assert_eq!(
+                trial[&edge.pool_id] != state[&edge.pool_id],
+                window.iter().any(|hop| hop.pool_id == edge.pool_id)
+            );
+        }
+    }
+    let mut trial = state.clone();
+    let error =
+        xone_routing::exact_out::evaluate_path(&mut trial, &path, &output, funds).unwrap_err();
+    assert_eq!(error.0, "EXACT_OUT_PROTOCOL_UNSUPPORTED");
+    assert_eq!(trial, state);
+}
+
+#[test]
 fn pancake_v2_estimates_match_router_at_bsc_136531065() {
     let fixture = data();
     let mut pool: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone()).unwrap();

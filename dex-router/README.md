@@ -22,6 +22,10 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 `POST /v1/quote` 和 `POST /v1/quote-exact-out` 的 `FAST` 请求可同时省略 `caller` 和 `recipient`。此时返回 `estimateOnly: true`、`verification.level: INDICATIVE`、整数兑换量和快照路线，交易准备和构建使用带双地址报价返回的 `quoteId`。估算的 `quality` 包含候选池、排除池及原因。`historyIndependent` 标明当前快照可独立报价，`historyGaps` 列出该快照记录的历史缺口。
 
+在 Base 的 Aerodrome V2 和 OP 的 Velodrome V2，带 `caller` 和 `recipient` 的 ExactOut 报价可比较直连波动池与同一工厂的多跳波动池路线。每个池都需要同一快照下两侧代币的实测余额。路由从目标买入量逐跳倒推所需输入，再按成交顺序复算。路径受配置跳数和 8 跳上限约束，代币和池均不可重复，整单只选一条此类路线。
+
+选中多跳时，`quality.pathPolicy` 中对应协议的值为 `SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES`，直连仍为 `SINGLE_POOL_OBSERVED_BALANCES`。该范围仅覆盖报价和计划校验，不代表已支持签名或广播。
+
 Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易回补的实时进度由 Parser 的 `history-status` 接口提供。
 
 正常报价和免地址估算的 `quality.retainedAllocationScope` 披露进入分配器的路径顺序摘要、路径数量、整数网格、有效拆单上限及评估额度。路径摘要使用域内 JSON 哈希计算 `["xone-retained-path-order/1", orderedCandidateEdges]`，方向和代币连续性一并纳入。报价质量中的截断标志说明这次计算是否完成该网格的评估。

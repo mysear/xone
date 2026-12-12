@@ -163,10 +163,33 @@ fn balancer_static_estimate(protocol: &str) -> bool {
     )
 }
 
-/// These funded quotes require observed pair balances and a direct route.
+/// These funded quotes require observed pair balances on each hop.
 pub fn single_pair_profile(chain: &str, protocol: &str) -> bool {
     use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
     matches!((chain, protocol), ("evm:8453", VOLATILE_PROFILE) | ("evm:10", VELODROME_VOLATILE_PROFILE) | ("evm:56", "pancake-v2"))
+}
+
+/// Only the volatile pair family on each chain supports funded linear hops.
+/// This checks the path shape. Replay also binds every pool to its deployment.
+pub fn funded_volatile_path(chain: &str, edges: &[Edge]) -> bool {
+    (1..=8).contains(&edges.len())
+        && volatile_deployment(chain).is_some()
+        && edges.iter().all(|edge| single_pair_profile(chain, &edge.protocol))
+}
+
+/// Factory and implementation bound by the Go parser's OP Stack V2 proofs.
+pub fn volatile_deployment(chain: &str) -> Option<(&'static str, &'static str)> {
+    match chain {
+        "evm:8453" => Some((
+            "0x420dd381b31aef6683db6b902084cb0ffece40da",
+            "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+        )),
+        "evm:10" => Some((
+            "0xf1046053aa5682b4f9a81b5481394da16be5ff5a",
+            "0x95885af5492195f0754be71ad1545fe81364e531",
+        )),
+        _ => None,
+    }
 }
 
 pub fn funded_single_route_only(edges: &[Edge]) -> bool {
@@ -236,17 +259,7 @@ pub fn missing_funded_state(pool: &Pool) -> Option<&'static str> {
         }
         ("evm:8453", VOLATILE_PROFILE) | ("evm:10", VELODROME_VOLATILE_PROFILE) => {
             let state = pool.stable.as_ref()?;
-            let (factory, implementation) = if pool.protocol == VOLATILE_PROFILE {
-                (
-                    "0x420dd381b31aef6683db6b902084cb0ffece40da",
-                    "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
-                )
-            } else {
-                (
-                    "0xf1046053aa5682b4f9a81b5481394da16be5ff5a",
-                    "0x95885af5492195f0754be71ad1545fe81364e531",
-                )
-            };
+            let (factory, implementation) = volatile_deployment(&pool.chain_key)?;
             (state.factory == factory
                 && external(factory)
                 && state.implementation == implementation
@@ -812,6 +825,10 @@ fn replay_exact_out_attempt(
     let (mut seen, mut token_seen, mut tokens, mut factory) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new(), None);
     let (mut v2_factory, mut v3_factory) = (None, None);
+    let volatile_hops = funds.is_some()
+        && edges.len() > 1
+        && chain.is_some_and(|key| funded_volatile_path(key, edges));
+    let mut volatile_hashes = None;
     for edge in edges {
         if !seen.insert(&edge.pool_id) {
             return Err(err("EXACT_OUT_REPEATED_PHYSICAL_POOL"));
@@ -828,9 +845,31 @@ fn replay_exact_out_attempt(
         }
         if funds.is_some()
             && (estimate_only_pool(pool)
-                || (edges.len() != 1 && single_pair_profile(&pool.chain_key, &pool.protocol)))
+                || (edges.len() != 1 && !volatile_hops && single_pair_profile(&pool.chain_key, &pool.protocol)))
         {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
+        }
+        if volatile_hops {
+            let state = pool.stable.as_ref().ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
+            let (factory, implementation) = volatile_deployment(&pool.chain_key)
+                .ok_or_else(|| err("EXACT_OUT_PROTOCOL_UNSUPPORTED"))?;
+            let hashes = (&state.factory_code_sha256, &state.implementation_code_sha256);
+            if state.factory != factory
+                || state.implementation != implementation
+                || *volatile_hashes.get_or_insert(hashes) != hashes
+                || pool.token0 >= pool.token1
+            {
+                return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+            }
+            for address in [&pool.pool_id, &pool.token0, &pool.token1] {
+                xone_domain::protocols::validate_address(address)?;
+                if address == xone_domain::singleton::ZERO_ADDRESS
+                    || address == factory
+                    || address == implementation
+                {
+                    return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+                }
+            }
         }
         if single_pair_profile(&pool.chain_key, &pool.protocol)
             && funds.is_some_and(|f| [f.sender, f.recipient].into_iter().any(|address| {
@@ -1007,6 +1046,11 @@ fn replay_exact_out_attempt(
         } else {
             factory = Some(current);
         }
+    }
+    // A token of one hop may alias a different hop's pool even if both
+    // individual pairs are otherwise valid.
+    if volatile_hops && tokens.iter().any(|token| seen.contains(token)) {
+        return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
     }
     if trident_share_path {
         use xone_protocol_math::trident_constant_product::{required_hop_input, Settlement};
