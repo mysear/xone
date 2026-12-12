@@ -1,0 +1,342 @@
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use xone_config::TenantPolicy;
+use xone_domain::Snapshot;
+use xone_quote_api::Api;
+
+#[path = "support/bound_v2_snapshot.rs"]
+mod bound_v2_snapshot;
+
+const CHAIN: &str = "evm:31337";
+const SOURCE: &str = "SYNTHETIC_EVM_BASELINE";
+
+fn credential(id: &str) -> String {
+    format!("explicit-tenant-policy-test-{id}")
+}
+
+fn api() -> Api {
+    let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    cfg.token = credential("operator");
+    cfg.config.api.auth_token = cfg.token.clone();
+    cfg.config.api.requests_per_minute = 1;
+    cfg.config.api.max_body_bytes = 4096;
+    cfg.config.routing.quote_ttl_ms = 60_000;
+    for id in ["a", "b", "chain", "source", "in-only", "verified", "rfq"] {
+        let mut policy = TenantPolicy {
+            auth_token: credential(id),
+            allowed_chains: vec![CHAIN.into()],
+            allowed_sources: vec![SOURCE.into()],
+            allowed_liquidity_sources: vec!["local-amm".into()],
+            allowed_modes: vec!["EXACT_IN".into(), "EXACT_OUT".into()],
+            allowed_verifications: vec!["FAST".into()],
+            quote_requests_per_minute: 60,
+            simulation_requests_per_minute: 30,
+        };
+        match id {
+            "a" => {
+                policy.quote_requests_per_minute = 1;
+                policy.simulation_requests_per_minute = 1;
+            }
+            "chain" => policy.allowed_chains = vec!["solana:localnet".into()],
+            "source" => policy.allowed_sources = vec!["OTHER_SNAPSHOT".into()],
+            "in-only" => policy.allowed_modes = vec!["EXACT_IN".into()],
+            "verified" => policy.allowed_verifications = vec!["VERIFIED".into()],
+            "rfq" => policy.allowed_liquidity_sources = vec!["rfq".into()],
+            _ => {}
+        }
+        cfg.config.api.tenants.insert(id.into(), policy);
+    }
+    let api = Api::new(cfg).unwrap();
+    api.replica.install_baseline(baseline()).unwrap();
+    api
+}
+
+fn baseline() -> Snapshot {
+    let mut snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    snapshot.pools.truncate(1);
+    snapshot.pools[0].token0 = format!("0x{:040x}", 31);
+    snapshot.pools[0].token1 = format!("0x{:040x}", 32);
+    bound_v2_snapshot::bind(&mut snapshot);
+    snapshot
+}
+
+fn quote(out: bool, unified: bool, estimate: bool) -> Value {
+    let mut body = json!({
+        "chainKey":CHAIN,"verification":"FAST","slippageBps":50,
+        "sellToken":format!("0x{:040x}",31),"buyToken":format!("0x{:040x}",32)
+    });
+    body[if unified { "mode" } else { "kind" }] = if out { "EXACT_OUT" } else { "EXACT_IN" }.into();
+    if out {
+        body["buyAmount"] = "100".into();
+        body["maxSellAmount"] = "200".into();
+    } else {
+        body["sellAmount"] = "100".into();
+    }
+    if !estimate {
+        body["caller"] = format!("0x{:040x}", 51).into();
+        body["recipient"] = format!("0x{:040x}", 52).into();
+    }
+    body
+}
+
+async fn call(api: &Api, id: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(if body.is_null() { "GET" } else { "POST" })
+        .uri(path)
+        .header("authorization", format!("Bearer {}", credential(id)))
+        .header("content-type", "application/json")
+        .body(if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        })
+        .unwrap();
+    let response = api.handler().oneshot(req).await.unwrap();
+    let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((1..=60).contains(&retry));
+    } else {
+        assert!(!response.headers().contains_key("retry-after"));
+    }
+    let bytes = to_bytes(response.into_body(), 2 << 20).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        assert_eq!(value["error"], "RATE_LIMITED");
+    }
+    (status, value)
+}
+
+async fn ok(api: &Api, id: &str, path: &str, body: Value) -> Value {
+    let (status, value) = call(api, id, path, body).await;
+    assert_eq!(status, StatusCode::OK, "{id} {path}: {value}");
+    value
+}
+
+async fn denied(api: &Api, id: &str, path: &str, body: Value) {
+    let (status, value) = call(api, id, path, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{id} {path}: {value}");
+    assert_eq!(value["error"], "TENANT_POLICY_DENIED");
+}
+
+// A pair of requests can straddle a minute reset. In that case the second
+// request consumes the new window and the third must be limited.
+async fn limited(api: &Api, id: &str, path: &str, body: Value, start: u64) {
+    let mut status = call(api, id, path, body.clone()).await.0;
+    if status != StatusCode::TOO_MANY_REQUESTS {
+        assert_ne!(start / 60_000, xone_observability::now_ms() / 60_000);
+        status = call(api, id, path, body).await.0;
+    }
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{id} {path}");
+}
+
+#[tokio::test]
+async fn simulation_quote_and_internal_windows_are_independent_per_principal() {
+    let api = api();
+    let req = quote(false, true, false);
+    let q = ok(&api, "b", "/v1/quotes", req.clone()).await;
+    let simulate = format!("/v1/quotes/{}/simulate", q["quoteId"].as_str().unwrap());
+    let oversized = json!({"ignored":"x".repeat(8192)});
+    let invalid = call(&api, "invalid", &simulate, oversized.clone()).await;
+    assert_eq!(invalid.0, StatusCode::UNAUTHORIZED);
+    denied(&api, "b", "/internal/config", Value::Null).await;
+    for id in ["a", "operator"] {
+        let start = xone_observability::now_ms();
+        let (_, error) = call(&api, id, &simulate, json!({})).await;
+        assert_eq!(error["error"], "INDEPENDENT_SIMULATION_UNAVAILABLE");
+        // The rate limit must win over the body size check.
+        limited(&api, id, &simulate, oversized.clone(), start).await;
+        let start = xone_observability::now_ms();
+        ok(&api, id, "/v1/quotes", req.clone()).await;
+        limited(&api, id, "/v1/quote", quote(false, false, false), start).await;
+    }
+    let start = xone_observability::now_ms();
+    ok(&api, "operator", "/internal/config", Value::Null).await;
+    limited(&api, "operator", "/internal/config", Value::Null, start).await;
+    ok(&api, "b", "/v1/quotes", req).await;
+    let (_, error) = call(&api, "b", &simulate, json!({})).await;
+    assert_eq!(error["error"], "INDEPENDENT_SIMULATION_UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn cached_plans_and_estimates_cannot_bypass_chain_source_mode_or_verification() {
+    let api = api();
+    for out in [false, true] {
+        let path = if out {
+            "/v1/quote-exact-out"
+        } else {
+            "/v1/quote"
+        };
+        let req = quote(out, true, false);
+        let q = ok(&api, "b", "/v1/quotes", req.clone()).await;
+        let legacy = quote(out, false, false);
+        let cached = ok(&api, "b", path, legacy.clone()).await;
+        assert_eq!(cached["quoteId"], q["quoteId"]);
+        let estimate = quote(out, false, true);
+        assert_eq!(
+            ok(&api, "b", path, estimate.clone()).await["estimateOnly"],
+            true
+        );
+        let id = q["quoteId"].as_str().unwrap();
+        for tenant in ["chain", "source", "verified", "rfq", "in-only"] {
+            if tenant == "in-only" && !out {
+                ok(&api, tenant, path, legacy.clone()).await;
+                continue;
+            }
+            denied(&api, tenant, path, legacy.clone()).await;
+            denied(&api, tenant, path, estimate.clone()).await;
+            denied(&api, tenant, "/v1/quotes", req.clone()).await;
+            for operation in ["build", "simulate"] {
+                denied(
+                    &api,
+                    tenant,
+                    &format!("/v1/quotes/{id}/{operation}"),
+                    json!({}),
+                )
+                .await;
+            }
+        }
+        let mut verified = req.clone();
+        verified["verification"] = "VERIFIED".into();
+        denied(&api, "b", "/v1/quotes", verified).await;
+        let mut mixed = req;
+        mixed["constraints"] = json!({"maxHops":3,"allowSources":["local-amm","rfq"]});
+        denied(&api, "b", "/v1/quotes", mixed).await;
+    }
+}
+
+#[tokio::test]
+async fn same_height_checkpoint_requires_both_cached_and_current_sources() {
+    let api = api();
+    let request = quote(false, true, false);
+    let q = ok(&api, "b", "/v1/quotes", request.clone()).await;
+    let mut changed = baseline();
+    changed.source = "OTHER_SNAPSHOT".into();
+    api.replica.restore_owner_checkpoint(changed).unwrap();
+    denied(&api, "b", "/v1/quotes", request).await;
+    // "b" can use the original source only, "source" the replacement only.
+    for id in ["b", "source"] {
+        for operation in ["build", "simulate"] {
+            let path = format!("/v1/quotes/{}/{operation}", q["quoteId"].as_str().unwrap());
+            denied(&api, id, &path, json!({})).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_chain_watermark_is_only_visible_to_authorized_sources() {
+    let api = api();
+    let mut next = baseline();
+    let published = next.reference.block.hash.clone();
+    next.reference.canonical_epoch += 1;
+    next.reference.journal_seq += 1;
+    api.replica
+        .apply(xone_domain::Record {
+            kind: "REORG_BEGIN".into(),
+            record_id: xone_domain::hash(&next.reference).unwrap(),
+            payload_hash: xone_domain::hash(&next.pools).unwrap(),
+            reference: next.reference,
+            pools: next.pools,
+            normalized_facts: None,
+        })
+        .unwrap();
+    assert!(api.replica.reorg_pending(CHAIN).unwrap());
+    for (out, path) in [(false, "/v1/quote"), (true, "/v1/quote-exact-out")] {
+        for (endpoint, body) in [
+            (path, quote(out, false, true)),
+            (path, quote(out, false, false)),
+            ("/v1/quotes", quote(out, true, false)),
+        ] {
+            let (status, value) = call(&api, "b", endpoint, body.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+            assert_eq!(value["error"], "CHAIN_NOT_READY");
+            assert_eq!(value["stateWatermark"]["blockHash"], published);
+            let (status, value) = call(&api, "source", endpoint, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+            assert_eq!(value, json!({"error":"TENANT_POLICY_DENIED"}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn options_hide_restricted_modes_and_execution_endpoints() {
+    let api = api();
+    let options = ok(&api, "in-only", "/v1/quote-options", Value::Null).await;
+    let pool = &options["chains"][0]["pools"][0];
+    assert_eq!(pool["quoteModes"], json!(["EXACT_IN"]));
+    let directions = pool["directions"].as_array().unwrap();
+    assert!(!directions.is_empty());
+    for direction in directions {
+        assert_eq!(direction["quoteModes"], json!(["EXACT_IN"]));
+    }
+    let execution = &pool["execution"];
+    assert_eq!(execution["quote"], true);
+    for field in [
+        "evmPreparation",
+        "preparation",
+        "unsignedPlan",
+        "rpcSimulation",
+        "walletSubmission",
+        "receiptTracking",
+        "independentLocalSimulation",
+    ] {
+        assert_eq!(execution[field], false, "{field}");
+    }
+    assert!(execution["evmPreparationEndpoint"].is_null());
+    let q = ok(&api, "in-only", "/v1/quotes", quote(false, true, false)).await;
+    let id = q["quoteId"].as_str().unwrap();
+    denied(
+        &api,
+        "in-only",
+        &format!("/v1/quotes/{id}/prepare-evm"),
+        json!({}),
+    )
+    .await;
+    for action in ["verify-signature", "submit"] {
+        denied(
+            &api,
+            "in-only",
+            &format!("/v1/quotes/{id}/preparations/unused/{action}"),
+            json!({"signedTransaction":"","evidenceHash":""}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn discovery_filters_snapshot_sources_and_does_not_reveal_unqualified_pools() {
+    let api = api();
+    for endpoint in ["/v1/chains", "/v1/quote-options"] {
+        let allowed = ok(&api, "b", endpoint, Value::Null).await;
+        let chains = allowed["chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0]["chainKey"], CHAIN);
+        for id in ["source", "chain"] {
+            let restricted = ok(&api, id, endpoint, Value::Null).await;
+            assert_eq!(restricted["chains"], json!([]));
+        }
+    }
+    let pool = format!("/v1/pools/0x{:040x}", 1);
+    let qualified = format!("{pool}?chainKey={CHAIN}");
+    for path in [&pool, &qualified] {
+        assert_eq!(ok(&api, "b", path, Value::Null).await["chainKey"], CHAIN);
+    }
+    for id in ["source", "chain"] {
+        denied(&api, id, &qualified, Value::Null).await;
+        let (status, value) = call(&api, id, &pool, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"], "POOL_NOT_FOUND");
+    }
+    let start = xone_observability::now_ms();
+    ok(&api, "a", "/v1/chains", Value::Null).await;
+    limited(&api, "a", "/v1/quote-options", Value::Null, start).await;
+}

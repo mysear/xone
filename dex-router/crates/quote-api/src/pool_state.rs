@@ -31,8 +31,7 @@ pub(super) async fn get_pool(
     Path(id): Path<String>,
     query: std::result::Result<Query<PoolQuery>, QueryRejection>,
 ) -> std::result::Result<Response, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    let admission = api.admit(&headers, crate::Bucket::Quote)?;
     let Query(query) = query.map_err(|_| failure(err("INVALID_POOL_QUERY")))?;
     if id.trim().is_empty()
         || [&query.chain_key, &query.view_id, &query.protocol_view_id]
@@ -41,7 +40,20 @@ pub(super) async fn get_pool(
     {
         return Err(failure(err("INVALID_POOL_QUERY")));
     }
-    let lookup = || api.replica.pool_view(query.chain_key.as_deref(), &id);
+    if query
+        .chain_key
+        .as_deref()
+        .is_some_and(|chain| !admission.allows_chain(chain))
+    {
+        return Err(failure(err("TENANT_POLICY_DENIED")));
+    }
+    let lookup = || {
+        api.replica
+            .pool_view_if(query.chain_key.as_deref(), &id, |v| {
+                admission.allows_chain(&v.reference.block.chain_key)
+                    && admission.allows_source(&v.source)
+            })
+    };
     let (view, index) = lookup().map_err(failure)?;
     api.check_view(&view).map_err(failure)?;
     let pool = view

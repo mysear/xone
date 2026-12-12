@@ -1,4 +1,98 @@
 use xone_config::*;
+
+fn tenant_document() -> serde_json::Value {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/config-test.yaml")).unwrap();
+    doc["api"]["auth_token"] = "test-administrator-token-123456789".into();
+    doc["api"]["tenants"] = serde_json::json!({"desk-a": {
+        "auth_token":"test-tenant-credential-123456789",
+        "allowed_chains":["evm:31337"],
+        "allowed_sources":["fixture"],
+        "allowed_modes":["EXACT_IN","EXACT_OUT"],
+        "allowed_verifications":["FAST"],
+        "quote_requests_per_minute":120,
+        "simulation_requests_per_minute":3
+    }});
+    doc
+}
+
+#[test]
+fn tenant_identity_covers_policy_but_excludes_credentials() {
+    let mut doc = tenant_document();
+    let dir = std::env::temp_dir().join(format!("xone-tenant-config-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config-test.yaml");
+    let snapshot = |doc: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
+        load(&path, "dex-router").unwrap()
+    };
+    let first = snapshot(&doc);
+    let tenant = &first.config.api.tenants["desk-a"];
+    assert_eq!(tenant.allowed_liquidity_sources, ["local-amm"]);
+    assert!(!format!("{tenant:?}").contains(&tenant.auth_token));
+    doc["api"]["tenants"]["desk-a"]["auth_token"] = "test-rotated-credential-123456789".into();
+    let rotated = snapshot(&doc);
+    assert_ne!(
+        rotated.config.api.tenants["desk-a"].auth_token,
+        tenant.auth_token
+    );
+    assert_eq!(rotated.public_hash, first.public_hash);
+    doc["api"]["tenants"]["desk-a"]["allowed_liquidity_sources"] = serde_json::json!(["local-amm"]);
+    assert_eq!(snapshot(&doc).public_hash, first.public_hash);
+    doc["api"]["tenants"]["desk-a"]["quote_requests_per_minute"] = 121.into();
+    let adjusted = snapshot(&doc);
+    assert_ne!(adjusted.public_hash, first.public_hash);
+    assert_eq!(adjusted.economic_hash, first.economic_hash);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tenant_scopes_and_credentials_are_validated_on_load() {
+    use serde_json::json;
+    let doc = tenant_document();
+    let rejected = |doc| {
+        let config: Config = serde_json::from_value(doc).unwrap();
+        assert_eq!(
+            config.validate("dex-router").unwrap_err().0,
+            "TENANT_POLICY_INVALID"
+        );
+    };
+    for (field, value) in [
+        ("auth_token", json!("short")),
+        (
+            "auth_token",
+            json!("test-tenant-credential-with whitespace"),
+        ),
+        ("auth_token", doc["api"]["auth_token"].clone()),
+        ("allowed_chains", json!(["evm:1"])),
+        ("allowed_chains", json!(["evm:31337", "evm:31337"])),
+        ("allowed_sources", json!([])),
+        ("allowed_sources", json!(["bad source"])),
+        (
+            "allowed_liquidity_sources",
+            json!(["local-amm", "local-amm"]),
+        ),
+        ("allowed_modes", json!(["EXACT"])),
+        ("allowed_verifications", json!(["INDICATIVE"])),
+        ("quote_requests_per_minute", json!(0)),
+        ("simulation_requests_per_minute", json!(0)),
+    ] {
+        let mut bad = doc.clone();
+        bad["api"]["tenants"]["desk-a"][field] = value;
+        rejected(bad);
+    }
+    let mut anonymous = doc.clone();
+    anonymous["api"]["auth_token"] = "".into();
+    rejected(anonymous);
+    let mut duplicate = doc.clone();
+    duplicate["api"]["tenants"]["desk-b"] = doc["api"]["tenants"]["desk-a"].clone();
+    rejected(duplicate);
+    let mut collision = doc.clone();
+    collision["journal"]["source_auth_tokens"] =
+        json!({"http://127.0.0.1:8091":doc["api"]["tenants"]["desk-a"]["auth_token"]});
+    rejected(collision);
+}
+
 #[test]
 fn single_file_is_explicit_and_head_first() {
     let cfg = load("../../config/config-test.yaml", "dex-router").unwrap();

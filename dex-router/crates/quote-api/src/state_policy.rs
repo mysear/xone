@@ -398,6 +398,7 @@ impl Api {
     pub(super) async fn quote_with_current_view<F>(
         &self,
         chain: &str,
+        admission: Admission<'_>,
         mut quote: impl FnMut(Arc<QuoteView>, Instant) -> F,
     ) -> Result<Value>
     where
@@ -409,6 +410,11 @@ impl Api {
         let mut refresh_retried = false;
         let progress = Arc::new(QuoteProgress::default());
         loop {
+            // A retry can acquire a checkpoint from another source. Check
+            // the pinned view before either cache lookup or computation.
+            if !admission.allows_source(&view.source) {
+                return Err(err("TENANT_POLICY_DENIED"));
+            }
             let result = QUOTE_PROGRESS
                 .scope(progress.clone(), quote(view.clone(), deadline))
                 .await;
@@ -704,7 +710,7 @@ mod tests {
         let next = snapshot(2);
         let mut attempts = 0;
         let result = api
-            .quote_with_current_view(CHAIN, |view, _| {
+            .quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
                 attempts += 1;
                 std::future::ready(if attempts == 1 {
                     api.replica.install_baseline(next.clone()).unwrap();
@@ -728,7 +734,7 @@ mod tests {
         let api = Api::new(config).unwrap();
         api.replica.install_baseline(snapshot(1)).unwrap();
         let next = snapshot(2);
-        let quote = api.quote_with_current_view(CHAIN, |view, _| {
+        let quote = api.quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
             std::future::ready(if view.reference.journal_seq == 1 {
                 Err(err("STATE_TOO_OLD"))
             } else {
@@ -755,7 +761,7 @@ mod tests {
             let sync = &api.chain_sync[CHAIN];
             let mut attempts = 0;
             let result = api
-                .quote_with_current_view(CHAIN, |_, _| {
+                .quote_with_current_view(CHAIN, Admission::Admin, |_, _| {
                     attempts += 1;
                     assert_eq!(attempts, 1, "{change}");
                     match change {
@@ -795,7 +801,7 @@ mod tests {
         api.replica.install_baseline(old).unwrap();
         let mut cutoff = None;
         let result = api
-            .quote_with_current_view(CHAIN, |view, deadline| {
+            .quote_with_current_view(CHAIN, Admission::Admin, |view, deadline| {
                 assert!(cutoff.replace(deadline).is_none());
                 std::future::ready(api.check_view(&view).map(|_| json!(view.reference)))
             })
@@ -830,7 +836,7 @@ mod tests {
                 "buyToken":initial.pools[0].token1,"slippageBps":50,"verification":"FAST"});
             let mut attempts = Vec::new();
             let result = api
-                .quote_with_current_view(CHAIN, |view, deadline| {
+                .quote_with_current_view(CHAIN, Admission::Admin, |view, deadline| {
                     if attempts.is_empty() {
                         api.replica.install_baseline(current.clone()).unwrap();
                     }
@@ -901,7 +907,7 @@ mod tests {
             api.replica.install_baseline(initial).unwrap();
             let mut attempts = 0;
             let result = api
-                .quote_with_current_view(CHAIN, |view, _| {
+                .quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
                     attempts += 1;
                     if attempts == 1 {
                         if changed == "revoked" {
@@ -925,7 +931,7 @@ mod tests {
         api.replica.install_baseline(snapshot(1)).unwrap();
         let mut attempts = 0;
         let result = api
-            .quote_with_current_view(CHAIN, |view, _| {
+            .quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
                 attempts += 1;
                 api.replica
                     .install_baseline(snapshot(attempts + 1))

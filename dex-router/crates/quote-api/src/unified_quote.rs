@@ -39,7 +39,7 @@ pub(super) async fn quote(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    begin_quote(&api, &headers)?;
+    let admission = begin_quote(&api, &headers)?;
     let Candidate {
         mode,
         chain_key,
@@ -80,7 +80,7 @@ pub(super) async fn quote(
                 state_policy,
                 constraints,
             };
-            respond_exact_in(&api, request).await
+            respond_exact_in(&api, request, admission).await
         }
         (
             "EXACT_OUT",
@@ -103,7 +103,7 @@ pub(super) async fn quote(
                 state_policy,
                 constraints,
             };
-            exact_out::respond_exact_out(&api, request).await
+            exact_out::respond_exact_out(&api, request, admission).await
         }
         _ => Err(failure(err("INVALID_REQUEST"))),
     }

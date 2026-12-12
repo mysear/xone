@@ -50,7 +50,7 @@ pub(super) async fn development_checkpoint(
     if api.config.token.is_empty() || api.config.config.journal.transport != "kafka" {
         return Err(failure(err("CHECKPOINT_PEER_UNAVAILABLE")));
     }
-    api.authorize(&headers).map_err(failure)?;
+    api.admit(&headers, crate::Bucket::Internal)?;
     api.local_peer_checkpoint(&chain).map(Json).map_err(failure)
 }
 
@@ -82,7 +82,7 @@ pub(super) fn private_handler(api: Api, token: &str) -> Router {
         .with_state(state)
 }
 
-fn authorize_peer(headers: &HeaderMap, expected: &[u8; 32]) -> std::result::Result<(), HttpError> {
+fn admit_peer(headers: &HeaderMap, peer: &PrivatePeer) -> std::result::Result<(), HttpError> {
     let credentials = headers.get_all(AUTHORIZATION);
     let mut provided = credentials.iter();
     let token = provided
@@ -91,10 +91,10 @@ fn authorize_peer(headers: &HeaderMap, expected: &[u8; 32]) -> std::result::Resu
         .filter(|token| !token.is_empty() && provided.next().is_none())
         .ok_or_else(|| failure(err("UNAUTHORIZED")))?;
     let digest: [u8; 32] = Sha256::digest(token).into();
-    if !bool::from(digest.ct_eq(expected)) {
+    if !bool::from(digest.ct_eq(&peer.token_hash)) {
         return Err(failure(err("UNAUTHORIZED")));
     }
-    Ok(())
+    peer.api.charge(crate::Admission::Admin, crate::Bucket::Peer)
 }
 
 async fn private_checkpoint(
@@ -102,7 +102,7 @@ async fn private_checkpoint(
     headers: HeaderMap,
     Path(chain): Path<String>,
 ) -> std::result::Result<Json<PeerCheckpoint>, HttpError> {
-    authorize_peer(&headers, &peer.token_hash)?;
+    admit_peer(&headers, &peer)?;
     peer.api
         .local_peer_checkpoint(&chain)
         .map(Json)
@@ -114,7 +114,7 @@ async fn private_replica_evidence(
     headers: HeaderMap,
     Path(chain): Path<String>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    authorize_peer(&headers, &peer.token_hash)?;
+    admit_peer(&headers, &peer)?;
     let unavailable = || failure(err("CHAIN_NOT_READY"));
     let (view, cursor, topic_id) = peer
         .api
@@ -157,7 +157,7 @@ async fn private_archive_recovery_evidence(
     headers: HeaderMap,
     Path(chain): Path<String>,
 ) -> std::result::Result<impl IntoResponse, HttpError> {
-    authorize_peer(&headers, &peer.token_hash)?;
+    admit_peer(&headers, &peer)?;
     let receipt = peer
         .api
         .local_archive_recovery_receipt(&chain)
@@ -380,6 +380,31 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn private_peer_quota_is_shared_after_auth_and_isolated_from_public_traffic() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.api.requests_per_minute = 1;
+        let auth = format!("Bearer {}", config.token);
+        let api = Api::new(config).unwrap();
+        let peer = private_handler(api.clone(), "router-peer-checkpoint-test-token");
+        let peer_auth = "Bearer router-peer-checkpoint-test-token";
+        let path = "/internal/chains/evm:31337/peer-checkpoint";
+        assert_eq!(status(peer.clone(), Method::GET, path, &[]).await, StatusCode::UNAUTHORIZED);
+        let start = crate::now_ms();
+        assert_eq!(status(peer.clone(), Method::GET, path, &[peer_auth]).await, StatusCode::SERVICE_UNAVAILABLE);
+        for route in [REPLICA_EVIDENCE_PATH, ARCHIVE_RECOVERY_EVIDENCE_PATH] {
+            let url = route.replace("{chain}", "evm:31337");
+            let mut result = status(peer.clone(), Method::GET, &url, &[peer_auth]).await;
+            if result == StatusCode::SERVICE_UNAVAILABLE {
+                assert_ne!(start / crate::RATE_WINDOW_MS, crate::now_ms() / crate::RATE_WINDOW_MS);
+                result = status(peer.clone(), Method::GET, &url, &[peer_auth]).await;
+            }
+            assert_eq!(result, StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(status(api.handler(), Method::GET, "/internal/config", &[&auth]).await, StatusCode::OK);
+        assert_eq!(status(api.handler(), Method::POST, "/v1/quote", &[&auth]).await, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

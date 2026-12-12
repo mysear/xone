@@ -20,11 +20,17 @@ pub(super) async fn chains(
     State(api): State<Api>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
+    let admission = api.admit_catalog(&headers)?;
     let mut chains = Vec::new();
     for configured in &api.config.config.chains {
+        if !admission.allows_chain(&configured.key) {
+            continue;
+        }
         let (view, ready) = api.diagnostic_chain(&configured.key);
         let view = view.as_deref();
+        if !admission.is_admin() && !view.is_some_and(|v| admission.allows_source(&v.source)) {
+            continue;
+        }
         let mut protocols = Vec::new();
         if let Some(v) = view {
             for p in v.protocol_views.values() {

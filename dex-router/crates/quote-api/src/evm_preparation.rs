@@ -146,8 +146,7 @@ pub(super) async fn prepare(
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let started = Instant::now();
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit_admin(&headers, crate::Bucket::Quote)?;
     let request: Request = serde_json::from_slice(&body)
         .map_err(|_| failure(err("EVM_PREPARATION_REQUEST_INVALID")))?;
     let _permit = api
@@ -341,8 +340,7 @@ pub(super) async fn simulate(
     request: axum::extract::Request,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let started = Instant::now();
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit_admin(&headers, crate::Bucket::Simulation)?;
     let deadline =
         started + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60000));
     let body = tokio::time::timeout_at(

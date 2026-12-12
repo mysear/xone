@@ -227,7 +227,7 @@ impl Api {
     pub async fn quote_exact_out(&self, request: ExactOutRequest) -> Result<Value> {
         // Preserve the public Rust error contract. HTTP additionally exposes
         // the reason from the very same search, without a second state read.
-        self.quote_exact_out_detailed(request)
+        self.quote_exact_out_detailed(request, Admission::Admin)
             .await
             .map_err(|error| {
                 if missing_state(&error) {
@@ -238,11 +238,12 @@ impl Api {
             })
     }
 
-    async fn quote_exact_out_detailed(&self, request: ExactOutRequest) -> Result<Value> {
+    async fn quote_exact_out_detailed(&self, request: ExactOutRequest, admission: Admission<'_>) -> Result<Value> {
+        admission.check_request(&request.chain_key, &request.kind, &request.verification, request.constraints.as_ref())?;
         request.validate()?;
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(&request.chain_key, |view, deadline| {
+                .quote_with_current_view(&request.chain_key, admission, |view, deadline| {
                     self.estimate(request.clone().into(), view, deadline)
                 })
                 .await;
@@ -253,7 +254,7 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(&request.chain_key, |view, deadline| {
+        self.quote_with_current_view(&request.chain_key, admission, |view, deadline| {
             self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline)
         })
         .await
@@ -305,6 +306,7 @@ impl Api {
                     .iter()
                     .find(|(_, c)| {
                         c.request_hash == request_hash
+                            && c.view.source == view.source
                             && c.expires > clock_ms
                             && c.view.is_valid()
                             && crate::state_policy::can_reuse_quote(&c.response)
@@ -969,18 +971,19 @@ pub(super) async fn quote(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    begin_quote(&api, &headers)?;
+    let admission = begin_quote(&api, &headers)?;
     let request: ExactOutRequest = serde_json::from_slice(&body)
         .map_err(|_| failure(err("INVALID_REQUEST_AMOUNT_MUST_BE_STRING")))?;
-    respond_exact_out(&api, request).await
+    respond_exact_out(&api, request, admission).await
 }
 
 pub(super) async fn respond_exact_out(
     api: &Api,
     request: ExactOutRequest,
+    admission: Admission<'_>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let chain = request.chain_key.clone();
-    match api.quote_exact_out_detailed(request).await {
+    match api.quote_exact_out_detailed(request, admission).await {
         Ok(value) => {
             api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);
             Ok(Json(value))
@@ -993,7 +996,7 @@ pub(super) async fn respond_exact_out(
                     json!({"error":"NO_ROUTE", "reason":error.0}),
                 ))
             } else {
-                Err(quote_failure(api, &chain, error))
+                Err(quote_failure(api, &chain, admission, error))
             }
         }
     }

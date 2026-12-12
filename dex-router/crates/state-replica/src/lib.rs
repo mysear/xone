@@ -296,15 +296,28 @@ impl Replica {
         chain: Option<&str>,
         pool_id: &str,
     ) -> Result<(Arc<QuoteView>, usize)> {
+        self.pool_view_if(chain, pool_id, |_| true)
+    }
+    /// Apply visibility to the same banks used for disambiguation. A hidden
+    /// chain must not affect a lookup that omits the chain key.
+    pub fn pool_view_if(
+        &self,
+        chain: Option<&str>,
+        pool_id: &str,
+        visible: impl Fn(&QuoteView) -> bool,
+    ) -> Result<(Arc<QuoteView>, usize)> {
         let views = self.views.read().map_err(|_| err("STATE_LOCK_POISONED"))?;
         let (view, position) = if let Some(chain) = chain {
             if !self.owners.contains_key(chain) {
                 return Err(err("CHAIN_NOT_FOUND"));
             }
             let view = views.get(chain).ok_or_else(|| err("CHAIN_NOT_READY"))?;
+            if !visible(view) {
+                return Err(err("TENANT_POLICY_DENIED"));
+            }
             (view, view.graph.pool_position(pool_id))
         } else {
-            let mut matches = views.values().filter_map(|v| {
+            let mut matches = views.values().filter(|v| visible(v)).filter_map(|v| {
                 v.graph.pool_position(pool_id).map(|i| (v, Some(i)))
             });
             let found = matches.next().ok_or_else(|| err("POOL_NOT_FOUND"))?;

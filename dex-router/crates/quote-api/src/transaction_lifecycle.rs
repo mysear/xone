@@ -196,8 +196,7 @@ pub(crate) async fn verify_wallet(
     Path((id, preparation)): Path<(String, String)>,
     Json(request): Json<SubmissionRequest>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit_admin(&headers, crate::Bucket::Quote)?;
     let (p, info, _) = signed(&api, &id, &preparation, &request).map_err(failure)?;
     let _permit = api
         .permits
@@ -394,8 +393,7 @@ pub(crate) async fn submit(
     Path((id, preparation)): Path<(String, String)>,
     Json(request): Json<SubmissionRequest>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit_admin(&headers, crate::Bucket::Quote)?;
     if !request.confirm {
         return Err(failure(err("TRANSACTION_CONFIRMATION_REQUIRED")));
     }
@@ -843,8 +841,7 @@ pub(crate) async fn receipt(
     headers: HeaderMap,
     Path(signature): Path<String>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit_admin(&headers, crate::Bucket::Quote)?;
     let mut record = journal(&api)
         .map_err(failure)?
         .lock()

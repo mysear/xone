@@ -93,6 +93,26 @@ ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次
 
 收到 HTTP 429 后，按响应头 `Retry-After` 指定的秒数暂停请求。分钟配额用尽时，等待时间向上取整至下一分钟窗口，范围为 1 到 60 秒。并发容量暂满时建议等待 1 秒。允许的跨域客户端也可读取该响应头。
 
+### 租户与分钟配额
+
+在 Router 的 `api.tenants` 中按租户名配置策略。使用租户时，`api.auth_token` 必须配置为独立的管理凭据。每个租户的 `auth_token` 通过 HTTP Bearer 传入，不能与其他租户或管理凭据相同。凭据由部署环境提供，不要把实际值写入仓库。
+
+| 租户配置项 | 含义 |
+|---|---|
+| `allowed_chains` | 当前配置中的链键列表 |
+| `allowed_sources` | 允许的快照来源，使用报价中 `quality.source` 的值 |
+| `allowed_liquidity_sources` | 允许的流动性来源，缺省为 `["local-amm"]` |
+| `allowed_modes` | 允许的金额方向，取值为 `EXACT_IN`、`EXACT_OUT` |
+| `allowed_verifications` | 允许的验证级别，取值为 `FAST`、`VERIFIED` |
+| `quote_requests_per_minute` | 报价、免地址估算、链和池查询共用的每分钟请求数 |
+| `simulation_requests_per_minute` | `simulate` 与 `build` 共用的每分钟请求数，构建可能触发完整仿真 |
+
+计数按 Router 实例和租户独立维护，每分钟重置。统一报价与旧版接口共用额度，缓存命中也计数。一个租户用完仿真额度后，仍可在自己的报价额度内请求报价。链和池查询只展示符合租户策略的视图。内部管理、交易准备、签名与提交接口不向报价租户开放。
+
+管理端的普通请求、仿真与构建、内部接口分别使用独立计数，私有副本的检查点和证据查询另行计数。各自的每分钟上限均为 `api.requests_per_minute`。管理端的 `/v1/chains` 和 `/v1/quote-options` 延续原有免计数行为。公开健康检查和指标不受租户配额影响。
+
+新请求会在访问缓存前校验策略。用报价编号构建或仿真时，原报价和当前视图的来源都须获准。无效凭据返回 HTTP 401，已认证但不允许的操作返回 HTTP 403 和 `TENANT_POLICY_DENIED`。没有指定链的池查询只在可见视图中查找和判断重名。
+
 ### 带地址报价的并发与缓存
 
 同链带地址 ExactIn 和 ExactOut 报价使用完整请求哈希协调正在进行的计算。哈希绑定请求、报价视图、经济与搜索策略以及适用的价格簿。相同请求等待已有计算退出后，在自己的截止时间内重新查询缓存。没有可复用结果时重新申请计算名额。

@@ -42,6 +42,8 @@ mod quote_verification;
 mod recovery_metrics;
 mod state_control;
 mod state_policy;
+mod tenant;
+use tenant::{Admission, Bucket};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -421,7 +423,7 @@ pub struct Api {
     receipts: Option<Arc<Mutex<execution_receipts::Journal>>>,
     flights: Arc<BTreeMap<String, Arc<quote_flight::Flights>>>,
     estimate_flights: Arc<estimate::Flights>,
-    rate: Arc<Mutex<(u64, u64)>>,
+    quotas: Arc<tenant::Quotas>,
     pub metrics: Arc<Metrics>,
 }
 
@@ -537,6 +539,7 @@ impl Api {
         };
         let logger = Logger::new(&config);
         Ok(Self {
+            quotas: Arc::new(tenant::Quotas::new(&config)),
             constructed_at: Instant::now(),
             readers: Arc::new(Mutex::new(BTreeMap::new())),
             chain_sync: Arc::new(chain_sync),
@@ -559,7 +562,6 @@ impl Api {
             receipts,
             flights: Arc::new(flights),
             estimate_flights: Arc::default(),
-            rate: Arc::new(Mutex::new((0, 0))),
             metrics: Arc::new(Metrics::default()),
         })
     }
@@ -595,32 +597,6 @@ impl Api {
                 err("RATE_LIMITED")
             })?;
         Ok((global_permit, chain_permit))
-    }
-    fn authorize(&self, h: &HeaderMap) -> Result<()> {
-        if !self.config.token.is_empty()
-            && h.get("authorization").and_then(|h| h.to_str().ok())
-                != Some(&format!("Bearer {}", self.config.token))
-        {
-            return Err(err("UNAUTHORIZED"));
-        }
-        Ok(())
-    }
-    fn rate_limit(&self) -> std::result::Result<(), HttpError> {
-        let mut rate = self.rate.lock().map_err(|_| failure(err("RATE_LOCK")))?;
-        let now = now_ms();
-        let window = now / RATE_WINDOW_MS;
-        if rate.0 != window {
-            *rate = (window, 0);
-        }
-        if rate.1 >= self.config.config.api.requests_per_minute {
-            self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-            return Err(HttpError {
-                quota_retry_after_secs: Some(quota_retry_after_secs(now)),
-                ..failure(err("RATE_LIMITED"))
-            });
-        }
-        rate.1 += 1;
-        Ok(())
     }
     fn baseline_is_fresh(&self, chain: &str, timestamp: u64, now: u64) -> bool {
         check_live_quote_clock(timestamp, now).is_ok()
@@ -765,10 +741,14 @@ impl Api {
             .with_state(self.clone())
     }
     pub async fn quote(&self, request: QuoteRequest) -> Result<Value> {
+        self.quote_for(request, Admission::Admin).await
+    }
+    async fn quote_for(&self, request: QuoteRequest, admission: Admission<'_>) -> Result<Value> {
+        admission.check_request(&request.chain_key, &request.kind, &request.verification, request.constraints.as_ref())?;
         request.validate()?;
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(&request.chain_key, |view, deadline| {
+                .quote_with_current_view(&request.chain_key, admission, |view, deadline| {
                     self.estimate(request.clone().into(), view, deadline)
                 })
                 .await;
@@ -779,7 +759,7 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(&request.chain_key, |view, deadline| {
+        self.quote_with_current_view(&request.chain_key, admission, |view, deadline| {
             self.quote_exact_in_at(&request, view, verified_backend.clone(), deadline)
         })
         .await
@@ -831,6 +811,7 @@ impl Api {
                     .iter()
                     .find(|(_, c)| {
                         c.request_hash == request_hash
+                            && c.view.source == view.source
                             && c.expires > clock_ms
                             && c.view.is_valid()
                             && state_policy::can_reuse_quote(&c.response)
@@ -2136,6 +2117,7 @@ impl IntoResponse for HttpError {
 fn failure(e: xone_domain::Error) -> HttpError {
     let status = match e.0.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
+        "TENANT_POLICY_DENIED" => StatusCode::FORBIDDEN,
         "NATIVE_VALUATION_CHAIN_REQUIRED" => StatusCode::BAD_REQUEST,
         "NATIVE_VALUATION_PUBLICATION_PRECONDITION" => StatusCode::CONFLICT,
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
@@ -2224,11 +2206,10 @@ fn failure(e: xone_domain::Error) -> HttpError {
     };
     HttpError::new(status, json!({"error":e.0}))
 }
-fn begin_quote(api: &Api, headers: &HeaderMap) -> std::result::Result<(), HttpError> {
-    api.authorize(headers).map_err(failure)?;
-    api.rate_limit()?;
+fn begin_quote<'a>(api: &'a Api, headers: &HeaderMap) -> std::result::Result<Admission<'a>, HttpError> {
+    let admission = api.admit(headers, Bucket::Quote)?;
     api.metrics.requests.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    Ok(admission)
 }
 
 async fn quote(
@@ -2236,13 +2217,18 @@ async fn quote(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    begin_quote(&api, &headers)?;
+    let admission = begin_quote(&api, &headers)?;
     let request: QuoteRequest = serde_json::from_slice(&body)
         .map_err(|_| failure(err("INVALID_REQUEST_AMOUNT_MUST_BE_STRING")))?;
-    respond_exact_in(&api, request).await
+    respond_exact_in(&api, request, admission).await
 }
 
-fn quote_failure(api: &Api, chain: &str, error: xone_domain::Error) -> HttpError {
+fn quote_failure(
+    api: &Api,
+    chain: &str,
+    admission: Admission<'_>,
+    error: xone_domain::Error,
+) -> HttpError {
     if !matches!(error.0.as_str(), "CHAIN_NOT_READY" | "STATE_TOO_OLD") {
         return failure(error);
     }
@@ -2250,6 +2236,11 @@ fn quote_failure(api: &Api, chain: &str, error: xone_domain::Error) -> HttpError
     // cursor can already point to a staged reorg barrier, which is not a head.
     let watermark = match api.replica.diagnostic_view(chain) {
         Ok(view) => {
+            // Diagnostics can observe a different publication from the one
+            // used for quoting, or one that never reached quote admission.
+            if !admission.allows_source(&view.source) {
+                return failure(err("TENANT_POLICY_DENIED"));
+            }
             let r = &view.reference;
             json!({
                 "numberOrSlot": r.block.number_or_slot.to_string(),
@@ -2272,16 +2263,17 @@ fn quote_failure(api: &Api, chain: &str, error: xone_domain::Error) -> HttpError
 async fn respond_exact_in(
     api: &Api,
     request: QuoteRequest,
+    admission: Admission<'_>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let chain = request.chain_key.clone();
-    match api.quote(request).await {
+    match api.quote_for(request, admission).await {
         Ok(v) => {
             api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);
             Ok(Json(v))
         }
         Err(e) => {
             api.metrics.failed.fetch_add(1, Ordering::Relaxed);
-            Err(quote_failure(api, &chain, e))
+            Err(quote_failure(api, &chain, admission, e))
         }
     }
 }
@@ -2443,10 +2435,11 @@ async fn build_transaction(
 ) -> std::result::Result<Json<Value>, HttpError> {
     let deadline =
         Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    // A build can trigger a full local and independent simulation.
+    let admission = api.admit(&headers, Bucket::Simulation)?;
     let mut request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
+    admission.check_cached(&api, &id)?;
     if !valid_shared_candidate_request([
         request.shared_prefix_candidate_hash.as_deref(),
         request.shared_suffix_candidate_hash.as_deref(),
@@ -2741,12 +2734,18 @@ async fn simulate_transaction(
     request: axum::extract::Request,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let started = Instant::now();
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    let admission = api.admit(&headers, Bucket::Simulation)?;
     let deadline =
         started + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
     let simulation_request: SimulationRequest =
         read_execution_request(&api, request, deadline, "INVALID_SIMULATION_REQUEST").await?;
+    if !admission.is_admin() && (simulation_request.signed_evm_transaction.is_some()
+        || simulation_request.signed_op_transaction.is_some()
+        || simulation_request.check_evm_receipt)
+    {
+        return Err(failure(err("TENANT_POLICY_DENIED")));
+    }
+    admission.check_cached(&api, &id)?;
     if simulation_request.signed_evm_transaction.is_none() && simulation_request.check_evm_receipt
         || simulation_request.signed_evm_transaction.is_some()
             && simulation_request.signed_op_transaction.is_some()
@@ -3288,7 +3287,7 @@ async fn evidence(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
+    api.admit(&headers, Bucket::Internal)?;
     {
         let cache = api.cache.lock().map_err(|_| failure(err("CACHE_LOCK")))?;
         if let Some(cached) = cache.get(&id) {
@@ -3304,14 +3303,20 @@ async fn quote_options(
     State(api): State<Api>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
+    let admission = api.admit_catalog(&headers)?;
     let mut chains = Vec::new();
     for configured in &api.config.config.chains {
+        if !admission.allows_chain(&configured.key) {
+            continue;
+        }
         let (view, ready) = api.diagnostic_chain(&configured.key);
+        if !admission.is_admin() && view.as_ref().is_none_or(|v| !admission.allows_source(&v.source)) {
+            continue;
+        }
         let evm_backend = api.evm_simulation_for(&configured.key);
         let mut pools = Vec::new();
         let mut tokens = std::collections::BTreeSet::new();
-        let solana_verified_bank = ready
+        let solana_verified_bank = ready && admission.allows_verification("VERIFIED")
             && candidate_costs::solana_enabled(&api.config, &configured.key)
             && view.as_ref().is_some_and(|v| solana_simulation::has_versioned_bank(v))
             && api.solana_sbf.as_ref().is_some_and(|engine| engine.uses_rpc_capture());
@@ -3331,6 +3336,10 @@ async fn quote_options(
                         let mut modes = vec!["EXACT_IN"];
                         if xone_protocol_math::exact_out::supports_pair(pool, from, &edge.to) {
                             modes.push("EXACT_OUT");
+                        }
+                        modes.retain(|mode| admission.allows_mode(mode));
+                        if modes.is_empty() {
+                            continue;
                         }
                         tokens.insert((*from).clone());
                         tokens.insert(edge.to.clone());
@@ -3407,10 +3416,10 @@ async fn quote_options(
                     && evm_backend.is_some_and(|backend| {
                         backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                     });
-                let evm_preparation = evm_preparation || (available
+                let evm_preparation = admission.is_admin() && (evm_preparation || (available
                     && api.config.config.api.pancake_v3_preparation.as_ref().is_some_and(|cfg| {
                         xone_execution_plan::pancake_v3::supports_pool(pool, &cfg.token_code_sha256)
-                    }));
+                    })));
                 let concentrated_local = available && evm_backend.is_some_and(|backend| {
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                         && (backend.covers_v3_pool(pool) || backend.covers_mixed_pool(pool))
@@ -3512,6 +3521,18 @@ async fn quote_options(
                         "snapshotBlock": v.reference.block,
                     });
                 }
+                // Keep the protocol's static capabilities separate from
+                // execution endpoints available to this principal.
+                if !admission.is_admin() {
+                    for field in [
+                        "preparation", "unsignedPlan", "rpcSimulation", "createDestinationAta",
+                        "wrapSourceSol", "unwrapDestinationSol", "walletSubmission", "receiptTracking",
+                        "independentLocalSimulation", "solanaAtomicRoutePreparation",
+                        "solanaAtomicRouteSimulation",
+                    ] {
+                        entry["execution"][field] = false.into();
+                    }
+                }
                 pools.push(entry);
             }
         }
@@ -3555,7 +3576,7 @@ async fn quote_options(
             "tokens": tokens.into_iter().collect::<Vec<_>>(),
             "pools": pools,
         });
-        if api.config.config.api.evm_preparation.contains_key(&configured.key) {
+        if admission.is_admin() && api.config.config.api.evm_preparation.contains_key(&configured.key) {
             if let Some(v) = &view {
                 // Both Router02 bindings commit to the entire view, including excluded pools.
                 let mut ordered = v.pools.iter().collect::<Vec<_>>();
@@ -3692,7 +3713,7 @@ async fn chain_status(
     headers: HeaderMap,
     Path(chain): Path<String>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
+    api.admit(&headers, Bucket::Internal)?;
     let view = api.replica.view(&chain).map_err(failure)?;
     let ready = api.check_view(&view).is_ok();
     Ok(Json(
@@ -3703,7 +3724,7 @@ async fn config(
     State(api): State<Api>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
+    api.admit(&headers, Bucket::Internal)?;
     Ok(Json(
         json!({"release":api.config.release,"public_hash":api.config.public_hash,"economic_hash":api.config.economic_hash}),
     ))
@@ -3722,8 +3743,7 @@ async fn native_publication(
     Query(scope): Query<NativeValuationScope>,
     Json(command): Json<transaction_economics::PublicationCommand>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit(&headers, Bucket::Internal)?;
     api.native_publication(scope.chain_key.as_deref(), command)
         .await
         .map(Json)
@@ -3735,8 +3755,7 @@ async fn reload_native_valuation(
     Query(scope): Query<NativeValuationScope>,
     Json(_request): Json<ReloadNativeValuation>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit(&headers, Bucket::Internal)?;
     api.native_publication(scope.chain_key.as_deref(), transaction_economics::PublicationCommand::Reload)
         .await.map(Json).map_err(failure)
 }

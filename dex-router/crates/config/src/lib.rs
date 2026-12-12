@@ -161,6 +161,8 @@ pub struct Api {
     pub cors_allowed_origins: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth_token: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tenants: BTreeMap<String, TenantPolicy>,
     pub max_body_bytes: usize,
     pub requests_per_minute: u64,
     #[serde(default)]
@@ -169,6 +171,92 @@ pub struct Api {
     pub quote_concurrency: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote_view_budget: Option<QuoteViewBudgetConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantPolicy {
+    pub auth_token: String,
+    pub allowed_chains: Vec<String>,
+    pub allowed_sources: Vec<String>,
+    #[serde(default = "default_liquidity_sources")]
+    pub allowed_liquidity_sources: Vec<String>,
+    pub allowed_modes: Vec<String>,
+    pub allowed_verifications: Vec<String>,
+    pub quote_requests_per_minute: u64,
+    pub simulation_requests_per_minute: u64,
+}
+
+fn default_liquidity_sources() -> Vec<String> {
+    vec!["local-amm".into()]
+}
+
+impl std::fmt::Debug for TenantPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantPolicy")
+            .field("allowed_chains", &self.allowed_chains)
+            .field("allowed_sources", &self.allowed_sources)
+            .field("allowed_liquidity_sources", &self.allowed_liquidity_sources)
+            .field("allowed_modes", &self.allowed_modes)
+            .field("allowed_verifications", &self.allowed_verifications)
+            .field("quote_requests_per_minute", &self.quote_requests_per_minute)
+            .field(
+                "simulation_requests_per_minute",
+                &self.simulation_requests_per_minute,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn valid_state_token(value: &str) -> bool {
+    (24..=8192).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl Config {
+    fn validate_tenants(&self, expected: &str) -> Result<()> {
+        use std::collections::BTreeSet;
+        let api = &self.api;
+        if api.tenants.is_empty() {
+            return Ok(());
+        }
+        let invalid = || err("TENANT_POLICY_INVALID");
+        if expected != "dex-router" || !valid_state_token(&api.auth_token) || api.tenants.len() > 1024
+        {
+            return Err(invalid());
+        }
+        let chains: BTreeSet<_> = self.chains.iter().map(|c| c.key.as_str()).collect();
+        let mut tokens = BTreeSet::from([&api.auth_token]);
+        tokens.extend(api.checkpoint_peer.iter().map(|peer| &peer.auth_token));
+        tokens.extend(self.journal.checkpoint_peer_auth_tokens.values());
+        tokens.extend(self.journal.source_auth_tokens.values());
+        fn allowed(values: &[String], valid: impl Fn(&str) -> bool) -> bool {
+            let mut seen = BTreeSet::new();
+            !values.is_empty() && values.iter().all(|v| valid(v) && seen.insert(v))
+        }
+        fn sources(values: &[String]) -> bool {
+            values.len() <= 256
+                && allowed(values, |v| {
+                    (1..=256).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_graphic())
+                })
+        }
+        for (id, policy) in &api.tenants {
+            if !(1..=64).contains(&id.len())
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !valid_state_token(&policy.auth_token)
+                || !tokens.insert(&policy.auth_token)
+                || policy.quote_requests_per_minute == 0
+                || policy.simulation_requests_per_minute == 0
+                || !allowed(&policy.allowed_chains, |v| chains.contains(v))
+                || !sources(&policy.allowed_sources)
+                || !sources(&policy.allowed_liquidity_sources)
+                || !allowed(&policy.allowed_modes, |v| matches!(v, "EXACT_IN" | "EXACT_OUT"))
+                || !allowed(&policy.allowed_verifications, |v| matches!(v, "FAST" | "VERIFIED"))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1205,6 +1293,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "pancake_v3_preparation",
                     "trident_execution",
                     "quote_view_budget",
+                    "tenants",
                 ],
             ) || has_key(
                 &value["routing"],
@@ -1297,6 +1386,11 @@ mod role_schema_tests {
                 "dex-router",
             ),
             (
+                json!({"api": {"tenants": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
                 json!({"history": {"solana_archive_offload": false}}),
                 "dex-router",
                 "chain-parser-rust",
@@ -1354,6 +1448,17 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
         .as_object_mut()
         .ok_or_else(|| err("CONFIG_SCHEMA_MISMATCH"))?
         .remove("auth_token");
+    if let Some(tenants) = public_api
+        .get_mut("tenants")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for policy in tenants.values_mut() {
+            policy
+                .as_object_mut()
+                .ok_or_else(|| err("CONFIG_SCHEMA_MISMATCH"))?
+                .remove("auth_token");
+        }
+    }
     if let Some(peer) = public_api
         .get_mut("checkpoint_peer")
         .and_then(serde_json::Value::as_object_mut)
@@ -1678,9 +1783,7 @@ impl Config {
             return Err(fail());
         }
         let j = &self.journal;
-        let valid_state_token = |value: &str| {
-            (24..=8192).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
-        };
+        self.validate_tenants(expected)?;
         if self.api.tls.is_some()
             && (expected != "chain-parser-rust" || !valid_state_token(&self.api.auth_token))
         {

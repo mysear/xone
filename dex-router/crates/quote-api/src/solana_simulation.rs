@@ -744,8 +744,7 @@ pub(crate) async fn simulate(
     Path((id, preparation)): Path<(String, String)>,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit()?;
+    api.admit_admin(&headers, crate::Bucket::Simulation)?;
     let _permit = api
         .permits
         .clone()
