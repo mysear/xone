@@ -234,6 +234,32 @@ try{
  await page.locator('#preparation').filter({hasText:'报价计算超时'}).waitFor();
  assert.equal(await page.innerText('#resultHeading'),'兑换量估算');
 
+ const watermark={numberOrSlot:'12345678',journalSeq:'9007199254740993',canonicalEpoch:'2',
+  onlineGeneration:'1',timestampMs:'1700000000000',blockHash:'0x'+'a'.repeat(64)};
+ const stale={error:'STATE_TOO_OLD',chainKey:'evm:31337',stateWatermark:watermark};
+ const notice=page.locator('#stateNotice');
+ await page.route(info.api+'/v1/quotes',route=>route.request().method()==='POST'
+  ? route.fulfill({status:503,headers,json:stale}) : route.continue());
+ await page.click('#prepareButton');
+ await notice.filter({hasText:'报价快照已过期'}).waitFor();
+ assert.match(await notice.innerText(),/区块 12345678.*日志序号 9007199254740993/);
+ assert.equal(await page.locator('[data-testid="buy-amount"]').count(),0);
+ for (const id of ['downloadButton','independentButton','walletSign','walletSubmit']) {
+  assert(await page.isDisabled('#'+id),id);
+ }
+ const wrongChain=route=>route.request().method()==='POST'
+  ? route.fulfill({status:503,headers,json:{...stale,error:'CHAIN_NOT_READY',chainKey:'evm:1'}})
+  : route.continue();
+ await page.route(info.api+'/v1/quote',wrongChain);
+ await page.click('#calculateButton');
+ await notice.filter({hasText:'当前链未就绪'}).waitFor();
+ assert.doesNotMatch(await notice.innerText(),/12345678|9007199254740993|evm:1/);
+ await page.unroute(info.api+'/v1/quote',wrongChain);
+ await page.click('#calculateButton');
+ await page.locator('[data-testid="buy-amount"]').waitFor();
+ assert.equal(await notice.textContent(),'');
+ report.simulatedQuoteState=['stale_trade_clears_estimate_and_actions','wrong_chain_ignored','manual_retry_recovers'];
+
  // Receipt lookups have no AbortSignal and can also report busy workers.
  await page.route(info.api+'/v1/transactions/ui-test',route=>route.request().method()==='GET'
   ? route.fulfill({status:429,headers:{...headers,'retry-after':'60'},json:{error:'SUBMISSION_BUSY'}})

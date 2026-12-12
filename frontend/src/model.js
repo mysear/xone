@@ -3,6 +3,28 @@ export function retryAfterSeconds(header) {
   return Number.isSafeInteger(seconds * 1000) && seconds > 0 ? seconds : 1;
 }
 
+function unsigned64(value) {
+  return typeof value === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(value) &&
+    BigInt(value) < (1n << 64n);
+}
+
+export function quoteStateMessage(chainKey, body) {
+  const reason = body?.error === 'CHAIN_NOT_READY' ? '当前链未就绪（CHAIN_NOT_READY）'
+    : body?.error === 'STATE_TOO_OLD' ? '报价快照已过期（STATE_TOO_OLD）' : '';
+  if (!reason) return '';
+  const hint = reason + '。请刷新链和池，等待新快照后重新报价。';
+  const mark = body.stateWatermark;
+  if (typeof chainKey !== 'string' || body.chainKey !== chainKey || !mark) return hint;
+  const solana = chainKey.startsWith('solana:');
+  const validHash = solana ? /^[1-9A-HJ-NP-Za-km-z]{32,44}$/ : /^0x[0-9a-fA-F]{64}$/;
+  if ((!solana && !chainKey.startsWith('evm:')) || typeof mark.blockHash !== 'string' ||
+      !validHash.test(mark.blockHash) || ![mark.numberOrSlot, mark.journalSeq, mark.canonicalEpoch,
+        mark.onlineGeneration, mark.timestampMs].every(unsigned64)) return hint;
+  const time = snapshotTimestamp({block:{timestampMs:Number(mark.timestampMs)}});
+  if (!time) return hint;
+  return hint + ` 本地最近发布的水位仅供诊断，可能已撤销。${chainKey} · ${solana ? '槽位' : '区块'} ${mark.numberOrSlot} · ${time} · 日志序号 ${mark.journalSeq} · 规范链纪元 ${mark.canonicalEpoch} · 在线代次 ${mark.onlineGeneration} · 哈希 ${mark.blockHash}`;
+}
+
 const budgetLabels = new Map([
   ['CANDIDATE_LIMIT', '候选路线数量上限'],
   ['POOL_LIMIT', '每跳候选池上限'],

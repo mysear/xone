@@ -242,11 +242,9 @@ impl Api {
         request.validate()?;
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(
-                    &request.chain_key,
-                    request.state_policy.is_some(),
-                    |view, deadline| self.estimate(request.clone().into(), view, deadline),
-                )
+                .quote_with_current_view(&request.chain_key, |view, deadline| {
+                    self.estimate(request.clone().into(), view, deadline)
+                })
                 .await;
         }
         let verified_backend = self.verified_backend(
@@ -255,13 +253,9 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(
-            &request.chain_key,
-            request.state_policy.is_some(),
-            |view, deadline| {
-                self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline)
-            },
-        )
+        self.quote_with_current_view(&request.chain_key, |view, deadline| {
+            self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline)
+        })
         .await
     }
 
@@ -986,6 +980,7 @@ pub(super) async fn respond_exact_out(
     api: &Api,
     request: ExactOutRequest,
 ) -> std::result::Result<Json<Value>, HttpError> {
+    let chain = request.chain_key.clone();
     match api.quote_exact_out_detailed(request).await {
         Ok(value) => {
             api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -999,7 +994,7 @@ pub(super) async fn respond_exact_out(
                     json!({"error":"NO_ROUTE", "reason":error.0}),
                 ))
             } else {
-                Err(failure(error))
+                Err(quote_failure(api, &chain, error))
             }
         }
     }

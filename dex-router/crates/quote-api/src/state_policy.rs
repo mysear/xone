@@ -2,12 +2,18 @@ use super::*;
 use xone_domain::{BlockRef, SnapshotRef};
 use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_deadline, TraversalUsage};
 
+#[derive(Default)]
+struct QuoteProgress {
+    traversal: Arc<AtomicU64>,
+    minimum_height: AtomicU64,
+}
+
 tokio::task_local! {
-    static QUOTE_TRAVERSAL: Arc<AtomicU64>;
+    static QUOTE_PROGRESS: Arc<QuoteProgress>;
 }
 
 pub(super) fn quote_traversal_counter() -> Option<Arc<AtomicU64>> {
-    QUOTE_TRAVERSAL.try_with(Arc::clone).ok()
+    QUOTE_PROGRESS.try_with(|p| p.traversal.clone()).ok()
 }
 
 pub(super) fn calculate_quote_traversal<T>(
@@ -337,7 +343,11 @@ impl OwnerObservation {
     }
 }
 
-fn is_forward_refresh(previous: &SnapshotRef, current: &SnapshotRef) -> bool {
+fn is_forward_refresh(
+    previous: &SnapshotRef,
+    current: &SnapshotRef,
+    continuous_handoff: bool,
+) -> bool {
     let advance = current
         .block
         .number_or_slot
@@ -349,7 +359,7 @@ fn is_forward_refresh(previous: &SnapshotRef, current: &SnapshotRef) -> bool {
         && (advance != 1 || current.block.parent_hash == previous.block.hash)
         && current.owner_service == previous.owner_service
         && current.owner_assignment_version == previous.owner_assignment_version
-        && current.writer_epoch == previous.writer_epoch
+        && (current.writer_epoch == previous.writer_epoch || continuous_handoff)
         && current.canonical_epoch == previous.canonical_epoch
         && current.scope_hash == previous.scope_hash
         && current.adapter_set_hash == previous.adapter_set_hash
@@ -362,7 +372,6 @@ impl Api {
     pub(super) async fn quote_with_current_view<F>(
         &self,
         chain: &str,
-        wait_for_fresh_state: bool,
         mut quote: impl FnMut(Arc<QuoteView>, Instant) -> F,
     ) -> Result<Value>
     where
@@ -372,10 +381,10 @@ impl Api {
             Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
         let mut view = self.acquire_quote_view(chain)?;
         let mut refresh_retried = false;
-        let traversal = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(QuoteProgress::default());
         loop {
-            let result = QUOTE_TRAVERSAL
-                .scope(traversal.clone(), quote(view.clone(), deadline))
+            let result = QUOTE_PROGRESS
+                .scope(progress.clone(), quote(view.clone(), deadline))
                 .await;
             if result.is_ok() && Instant::now() >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
@@ -393,7 +402,9 @@ impl Api {
                     Err(error) if error.0 == "CHAIN_NOT_READY" => return result,
                     Err(error) => return Err(error),
                 };
-                if !is_forward_refresh(&previous, &current.reference) || Instant::now() >= deadline {
+                if !is_forward_refresh(&previous, &current.reference, false)
+                    || Instant::now() >= deadline
+                {
                     return result;
                 }
                 refresh_retried = true;
@@ -401,13 +412,11 @@ impl Api {
                 view = current;
                 continue;
             }
-            if refresh_retried
-                || !wait_for_fresh_state
-                || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD")
-            {
+            if refresh_retried || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD") {
                 return result;
             }
-            let previous_id = view.view_id.clone();
+            let previous = view.reference.clone();
+            let lineage = view.writer_continuity();
             drop(view);
             let interval =
                 Duration::from_millis(self.config.config.journal.poll_interval_ms.clamp(25, 100));
@@ -417,20 +426,44 @@ impl Api {
                     return result;
                 }
                 let current = self.acquire_quote_view(chain)?;
-                if current.view_id != previous_id {
-                    match self.check_view(&current) {
-                        Ok(()) => {
-                            refresh_retried = true;
-                            self.metrics.refresh_retries.fetch_add(1, Ordering::Relaxed);
-                            view = current;
-                            break;
+                let changed = current.reference != previous;
+                if changed
+                    && !is_forward_refresh(
+                        &previous,
+                        &current.reference,
+                        lineage.continues_to(&current),
+                    )
+                {
+                    return Err(err("SNAPSHOT_REORGED"));
+                }
+                // Check fences even when the published snapshot hasn't moved.
+                // Intermediate blocks below a known HEAD policy floor must not
+                // consume the only retry. The final quote reads HEAD again.
+                match self.check_view(&current) {
+                    Ok(())
+                        if changed
+                            && current.reference.block.number_or_slot
+                                >= progress.minimum_height.load(Ordering::Relaxed) =>
+                    {
+                        if Instant::now() >= deadline {
+                            return result;
                         }
-                        Err(error) if error.0 == "STATE_TOO_OLD" => {}
-                        Err(error) => return Err(error),
+                        refresh_retried = true;
+                        self.metrics.refresh_retries.fetch_add(1, Ordering::Relaxed);
+                        view = current;
+                        break;
                     }
+                    Ok(()) => {}
+                    Err(error) if error.0 == "STATE_TOO_OLD" => {}
+                    Err(error) => return Err(error),
                 }
                 drop(current);
-                tokio::time::sleep_until((now + interval).min(deadline).into()).await;
+                // Leave room for another observation and calculation even if
+                // the remaining budget is shorter than the journal interval.
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                let delay = (remaining / 4).clamp(Duration::from_millis(1), interval);
+                tokio::time::sleep_until((now + delay).min(deadline).into()).await;
             }
         }
     }
@@ -488,6 +521,10 @@ impl Api {
         self.check_view(view)?;
         let age = observation.observed_head.number_or_slot - view.reference.block.number_or_slot;
         if age > policy.max_age_blocks {
+            let minimum_height = observation.observed_head.number_or_slot - policy.max_age_blocks;
+            let _ = QUOTE_PROGRESS.try_with(|p| {
+                p.minimum_height.fetch_max(minimum_height, Ordering::Relaxed);
+            });
             return Err(err("STATE_TOO_OLD"));
         }
         Ok((observation, age))
@@ -572,7 +609,7 @@ mod tests {
         let next = snapshot(2);
         let mut attempts = 0;
         let result = api
-            .quote_with_current_view(CHAIN, true, |view, _| {
+            .quote_with_current_view(CHAIN, |view, _| {
                 attempts += 1;
                 std::future::ready(if attempts == 1 {
                     api.replica.install_baseline(next.clone()).unwrap();
@@ -586,6 +623,90 @@ mod tests {
         assert_eq!(result, json!(next.reference));
         assert_eq!(attempts, 2);
         assert_eq!(api.replica.quote_view_stats(CHAIN).unwrap().chain_rejected, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_wait_polls_again_within_a_shorter_than_journal_budget() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.api.quote_timeout_ms = 80;
+        config.config.journal.poll_interval_ms = 200;
+        let api = Api::new(config).unwrap();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        let next = snapshot(2);
+        let quote = api.quote_with_current_view(CHAIN, |view, _| {
+            std::future::ready(if view.reference.journal_seq == 1 {
+                Err(err("STATE_TOO_OLD"))
+            } else {
+                Ok(json!(view.reference))
+            })
+        });
+        tokio::pin!(quote);
+        // Publish only once the stale reader has entered its first sleep.
+        tokio::select! {
+            biased;
+            result = &mut quote => panic!("expected pending quote: {result:?}"),
+            _ = std::future::ready(()) => api.replica.install_baseline(next.clone()).unwrap(),
+        }
+        assert_eq!(quote.await.unwrap(), json!(next.reference));
+        assert_eq!(api.metrics.refresh_retries.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_wait_rejects_discontinuous_checkpoints_and_revocation() {
+        for change in ["canonical", "writer", "barrier", "floor", "revoked"] {
+            let api = single_view_api();
+            api.replica.install_baseline(snapshot(1)).unwrap();
+            let mut next = snapshot(2);
+            let sync = &api.chain_sync[CHAIN];
+            let mut attempts = 0;
+            let result = api
+                .quote_with_current_view(CHAIN, |_, _| {
+                    attempts += 1;
+                    assert_eq!(attempts, 1, "{change}");
+                    match change {
+                        "canonical" | "writer" => {
+                            if change == "canonical" {
+                                next.reference.canonical_epoch += 1;
+                            } else {
+                                next.reference.writer_epoch += 1;
+                            }
+                            api.replica.install_baseline(next.clone()).unwrap();
+                        }
+                        "barrier" => sync.applying_barrier.store(true, Ordering::Release),
+                        "floor" => sync.observed_revocation_seq.store(1, Ordering::Release),
+                        "revoked" => api.replica.suspend(CHAIN),
+                        _ => unreachable!(),
+                    }
+                    std::future::ready(Err(err("STATE_TOO_OLD")))
+                })
+                .await;
+            let expected = match change {
+                "canonical" | "writer" => "SNAPSHOT_REORGED",
+                _ => "CHAIN_NOT_READY",
+            };
+            assert_eq!(result.unwrap_err().0, expected, "{change}");
+            assert_eq!(api.metrics.refresh_retries.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_wait_retains_original_error_until_the_deadline() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.api.quote_timeout_ms = 40;
+        config.config.routing.max_state_age_ms = 60_000;
+        let api = Api::new(config).unwrap();
+        let mut old = snapshot(1);
+        old.reference.block.timestamp_ms -= 120_000;
+        api.replica.install_baseline(old).unwrap();
+        let mut cutoff = None;
+        let result = api
+            .quote_with_current_view(CHAIN, |view, deadline| {
+                assert!(cutoff.replace(deadline).is_none());
+                std::future::ready(api.check_view(&view).map(|_| json!(view.reference)))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().0, "STATE_TOO_OLD");
+        assert!(Instant::now() >= cutoff.unwrap());
     }
 
     #[tokio::test]
@@ -614,7 +735,7 @@ mod tests {
                 "buyToken":initial.pools[0].token1,"slippageBps":50,"verification":"FAST"});
             let mut attempts = Vec::new();
             let result = api
-                .quote_with_current_view(CHAIN, false, |view, deadline| {
+                .quote_with_current_view(CHAIN, |view, deadline| {
                     if attempts.is_empty() {
                         api.replica.install_baseline(current.clone()).unwrap();
                     }
@@ -685,7 +806,7 @@ mod tests {
             api.replica.install_baseline(initial).unwrap();
             let mut attempts = 0;
             let result = api
-                .quote_with_current_view(CHAIN, false, |view, _| {
+                .quote_with_current_view(CHAIN, |view, _| {
                     attempts += 1;
                     if attempts == 1 {
                         if changed == "revoked" {
@@ -709,7 +830,7 @@ mod tests {
         api.replica.install_baseline(snapshot(1)).unwrap();
         let mut attempts = 0;
         let result = api
-            .quote_with_current_view(CHAIN, false, |view, _| {
+            .quote_with_current_view(CHAIN, |view, _| {
                 attempts += 1;
                 api.replica
                     .install_baseline(snapshot(attempts + 1))

@@ -54,6 +54,19 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 `chainFeeCompleteness` 标明费用覆盖范围，`rankingApplied` 标明该费用是否参与选路。`valuationTimestampMs` 表示折算时点，原币同单位计算时为 `null`。没有可信的目标币折算依据时，`feeAdjustedAmount` 为 `null`。可在 `costs` 查看已有的原币费用与证据。独立仿真成功本身不能证明费用覆盖完整。
 
+### 链未就绪与快照过期
+
+统一报价和旧版 ExactIn、ExactOut 接口（含免地址估算）在链未就绪时返回 HTTP 503 和 `CHAIN_NOT_READY`。如果快照过期，Router 会在本次报价剩余时间内等待可用的新快照，即使请求省略了 `statePolicy`。等待和重算共用同一截止时间。没有等到足够新的快照时返回 HTTP 503 和 `STATE_TOO_OLD`，不自动降级为过期估算。
+
+这两类错误包含 `chainKey` 和 `stateWatermark`。水位取自返回错误时该链最近一次已发布的本地快照，可能已经撤销。尚无已发布快照时水位为 `null`。未提交的重组记录不会出现在水位中。
+
+| 水位字段 | 含义 |
+| --- | --- |
+| `numberOrSlot`、`blockHash`、`timestampMs` | 区块高度或 Solana slot、区块哈希、毫秒时间戳 |
+| `journalSeq`、`canonicalEpoch`、`onlineGeneration` | 已提交的日志序号、规范链纪元、在线代次 |
+
+整数以十进制字符串返回。水位仅用于排查同步进度，不能据此构建交易或推断链已恢复。请在状态更新后重新报价。
+
 ### 判断搜索是否截断及何时重试
 
 ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次计算实际触发的限制。数组非空时 `quality.budgetExhausted` 为 `true`。例如 `["CANDIDATE_LIMIT", "SIMULATION_LIMIT"]` 表示候选路线被裁剪，且有方案因仿真次数上限未能完成费用比较。仅用完最后一次额度且所有工作已完成时，数组仍为空。数组为空也不代表全局最优。

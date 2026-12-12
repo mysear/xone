@@ -35,6 +35,7 @@
         <div class="row"><label>最大跳数<input id="maxHops" type="number" min="1" value="3" required disabled aria-describedby="hopLimit" /><small id="hopLimit" class="muted"></small></label><label>滑点（bps）<input id="slippageBps" type="number" min="0" max="10000" value="50" /></label></div>
         <button id="calculateButton" class="primary" type="submit" disabled>计算兑换量</button>
         <p id="error" class="error" role="alert"></p>
+        <div id="stateNotice" class="details" role="alert"></div>
         <p id="retryNotice" role="status" hidden></p>
       </form>
 
@@ -66,6 +67,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=quote-budgets" type="module"></script>
+  <script src="src/app.js?v=quote-watermark" type="module"></script>
 </body>
 </html>

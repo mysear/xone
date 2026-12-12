@@ -32,6 +32,25 @@ pub struct QuoteView {
     applied_fact_digest: Option<String>,
     estimated: retention::ViewSize,
 }
+/// A reader can release its view budget while retaining proof of a continuous
+/// journal lineage. This holds no pools, graph or readable snapshot.
+pub struct WriterContinuity {
+    valid: Arc<AtomicBool>,
+    writer_epoch: u64,
+    journal_seq: u64,
+    height: u64,
+}
+
+impl WriterContinuity {
+    pub fn continues_to(&self, current: &QuoteView) -> bool {
+        current.reference.writer_epoch > self.writer_epoch
+            && current.reference.journal_seq > self.journal_seq
+            && current.reference.block.number_or_slot > self.height
+            && Arc::ptr_eq(&current.valid, &self.valid)
+            && current.is_valid()
+    }
+}
+
 impl QuoteView {
     fn fence_journal_conflict(&self) {
         self.journal_conflict.store(true, Ordering::Release);
@@ -45,11 +64,16 @@ impl QuoteView {
     /// Only checked, continuous journal commits inherit the same revocation
     /// flag. Matching scope and a larger writer epoch alone prove no ancestry.
     pub fn continues_after_writer_change(&self, previous: &Self) -> bool {
-        self.reference.writer_epoch > previous.reference.writer_epoch
-            && self.reference.journal_seq > previous.reference.journal_seq
-            && self.reference.block.number_or_slot > previous.reference.block.number_or_slot
-            && Arc::ptr_eq(&self.valid, &previous.valid)
-            && self.is_valid()
+        previous.writer_continuity().continues_to(self)
+    }
+
+    pub fn writer_continuity(&self) -> WriterContinuity {
+        WriterContinuity {
+            valid: self.valid.clone(),
+            writer_epoch: self.reference.writer_epoch,
+            journal_seq: self.reference.journal_seq,
+            height: self.reference.block.number_or_slot,
+        }
     }
 
     pub fn protocol_bindings<'a>(

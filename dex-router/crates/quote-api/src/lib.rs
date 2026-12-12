@@ -658,19 +658,19 @@ impl Api {
         {
             return Err(err("SNAPSHOT_REORGED"));
         }
-        let now = now_ms();
-        let timestamp = v.reference.block.timestamp_ms;
-        check_live_quote_clock(timestamp, now)?;
-        let age = now.saturating_sub(timestamp);
-        if age > self.config.config.state_age_ms(chain) {
-            return Err(err("STATE_TOO_OLD"));
-        }
         if self.chain_sync.get(chain).is_some_and(|state| {
             let floor = state.observed_revocation_seq.load(Ordering::Acquire);
             state.applying_barrier.load(Ordering::Acquire)
                 || (floor != 0 && v.reference.journal_seq <= floor)
         }) {
             return Err(err("CHAIN_NOT_READY"));
+        }
+        let now = now_ms();
+        let timestamp = v.reference.block.timestamp_ms;
+        check_live_quote_clock(timestamp, now)?;
+        let age = now.saturating_sub(timestamp);
+        if age > self.config.config.state_age_ms(chain) {
+            return Err(err("STATE_TOO_OLD"));
         }
         if !v.is_valid() {
             return Err(err("SNAPSHOT_REORGED"));
@@ -781,11 +781,9 @@ impl Api {
         request.validate()?;
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(
-                    &request.chain_key,
-                    request.state_policy.is_some(),
-                    |view, deadline| self.estimate(request.clone().into(), view, deadline),
-                )
+                .quote_with_current_view(&request.chain_key, |view, deadline| {
+                    self.estimate(request.clone().into(), view, deadline)
+                })
                 .await;
         }
         let verified_backend = self.verified_backend(
@@ -794,13 +792,9 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(
-            &request.chain_key,
-            request.state_policy.is_some(),
-            |view, deadline| {
-                self.quote_exact_in_at(&request, view, verified_backend.clone(), deadline)
-            },
-        )
+        self.quote_with_current_view(&request.chain_key, |view, deadline| {
+            self.quote_exact_in_at(&request, view, verified_backend.clone(), deadline)
+        })
         .await
     }
 
@@ -2259,10 +2253,38 @@ async fn quote(
     respond_exact_in(&api, request).await
 }
 
+fn quote_failure(api: &Api, chain: &str, error: xone_domain::Error) -> HttpError {
+    if !matches!(error.0.as_str(), "CHAIN_NOT_READY" | "STATE_TOO_OLD") {
+        return failure(error);
+    }
+    // Report the published head at response time, even if revoked. The replay
+    // cursor can already point to a staged reorg barrier, which is not a head.
+    let watermark = match api.replica.diagnostic_view(chain) {
+        Ok(view) => {
+            let r = &view.reference;
+            json!({
+                "numberOrSlot": r.block.number_or_slot.to_string(),
+                "blockHash": r.block.hash,
+                "timestampMs": r.block.timestamp_ms.to_string(),
+                "journalSeq": r.journal_seq.to_string(),
+                "canonicalEpoch": r.canonical_epoch.to_string(),
+                "onlineGeneration": r.online_generation.to_string(),
+            })
+        }
+        Err(e) if e.0 == "CHAIN_NOT_READY" => Value::Null,
+        Err(e) => return failure(e),
+    };
+    let mut response = failure(error);
+    response.body["chainKey"] = json!(chain);
+    response.body["stateWatermark"] = watermark;
+    response
+}
+
 async fn respond_exact_in(
     api: &Api,
     request: QuoteRequest,
 ) -> std::result::Result<Json<Value>, HttpError> {
+    let chain = request.chain_key.clone();
     match api.quote(request).await {
         Ok(v) => {
             api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -2270,7 +2292,7 @@ async fn respond_exact_in(
         }
         Err(e) => {
             api.metrics.failed.fetch_add(1, Ordering::Relaxed);
-            Err(failure(e))
+            Err(quote_failure(api, &chain, e))
         }
     }
 }

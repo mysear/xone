@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteRequest, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-budgets';
+import {quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-watermark';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -54,6 +54,7 @@ function invalidateExecution(message='') {
   updateExecutionButton();
 }
 function invalidate(message='输入或状态已变化，请重新计算') {
+  $('stateNotice').textContent='';
   ++state.quoteSeq;
   state.quoteAbort?.abort();
   clearTimeout(state.debounce);
@@ -77,7 +78,8 @@ function renderCooldown() {
 }
 function connectionKey() {return apiBase.value+'\n'+$('apiToken').value;}
 let connectionRevision={key:connectionKey()};
-async function request(path, {isCurrent, ...options}={}, keepRaw=false) {
+class QuoteStateError extends Error {}
+async function request(path, {isCurrent, quoteChainKey, ...options}={}, keepRaw=false) {
   const connection=connectionRevision;
   const token=$('apiToken').value.trim();
   const response=await fetch(`${base()}${path}`, {...options, redirect:'error', headers:{...(token?{Authorization:`Bearer ${token}`} : {}), ...(options.body?{'Content-Type':'application/json'}:{}), ...options.headers}});
@@ -95,7 +97,11 @@ async function request(path, {isCurrent, ...options}={}, keepRaw=false) {
     }
     throw new Error(`Router 请求受限（${body?.error || 'HTTP 429'}），要求间隔 ${seconds} 秒。`);
   }
-  if (!response.ok) throw new Error(body.error || body.message || `HTTP ${response.status}`);
+  if (response.status===503 && quoteChainKey) {
+    const message=quoteStateMessage(quoteChainKey,body);
+    if (message) throw new QuoteStateError(message);
+  }
+  if (!response.ok) throw new Error(body?.error || body?.message || `HTTP ${response.status}`);
   return keepRaw ? {body, raw} : body;
 }
 let poolSelection = null;
@@ -301,12 +307,20 @@ function updateExecutionButton() {
   button.textContent=tridentBuildAvailable(quote,chain())?'构建交易模板':
     preparationAvailable(quote)?'检查执行账户':'获取交易报价';
 }
+function showQuoteStateFailure(message) {
+  // A request can have a tighter freshness limit than the chain metadata.
+  invalidate('没有可用报价');
+  modes();
+  error('');
+  $('stateNotice').textContent=message;
+  badge('stateBadge','报价状态不可用','bad');
+}
 async function fetchQuote(fields, controller) {
   const {path,body}=quoteRequest(fields);
   const timeout=setTimeout(()=>controller.abort(),35000);
   try {
     const quote=await request(path,{
-      method:'POST',body:JSON.stringify(body),signal:controller.signal
+      method:'POST',body:JSON.stringify(body),signal:controller.signal,quoteChainKey:fields.chainKey
     });
     if (!quoteVerificationMatches(fields,quote)) throw new Error('报价类型或验证证据与请求不一致');
     if (!quoteFeesMatch(fields,quote)) throw new Error('报价费用、计价币种或金额与当前方案不一致');
@@ -325,6 +339,7 @@ function validateQuoteView(q) {
   }
 }
 function renderQuote(q) {
+  badge('stateBadge',q.quality?.budgetExhausted===true?'报价成功，搜索受预算限制':'报价成功','ok');
   const routes=q.routes||[];
   const routeHeading=q.executionSelectionHash?'共享池执行步骤':'本次报价路线';
   const routeCount=q.executionSelectionHash?'步':'条';
@@ -415,10 +430,9 @@ $('quoteForm').addEventListener('submit',async event=>{
     modes();
     renderQuote(q);
     $('quoteTime').textContent=`${Math.round(performance.now()-started)} ms`;
-    const truncated=q.quality?.budgetExhausted===true;
-    badge('stateBadge',truncated?'报价成功，搜索受预算限制':'报价成功','ok');
   } catch(e) {
     if (seq!==state.quoteSeq) return;
+    if (e instanceof QuoteStateError) return showQuoteStateFailure(e.message);
     let message=e.name==='AbortError'?'计算超时':e.message;
     if (e.message==='EXACT_OUT_MAX_INPUT') {
       message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
@@ -448,6 +462,7 @@ $('quoteForm').addEventListener('submit',async event=>{
 $('prepareButton').addEventListener('click',async()=>{
   if (coolingDown()) return;
   clearTimeout(state.debounce);
+  $('stateNotice').textContent='';
   invalidateExecution('正在获取交易报价…');
   const seq=state.quoteSeq, prepSeq=state.prepareSeq;
   const current=()=>seq===state.quoteSeq && prepSeq===state.prepareSeq;
@@ -526,6 +541,7 @@ $('prepareButton').addEventListener('click',async()=>{
     $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${intermediateFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
   } catch(e) {
     if (current()) {
+      if (e instanceof QuoteStateError) return showQuoteStateFailure(e.message);
       let message=e.name==='AbortError'?'获取交易报价超时':e.message;
       if (e.message==='EXACT_OUT_MAX_INPUT') {
         message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
