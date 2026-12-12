@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows} from '../src/model.js';
+import {arbitrumCommitmentMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, sharedSingleRouteRows} from '../src/model.js';
 
 const fields = {kind:'EXACT_IN', sellToken:'A', buyToken:'B'};
 const at = 1700000000000;
@@ -31,10 +31,77 @@ function sample(out = false) {
   };
 }
 
+const digest = value => createHash('sha256').update(JSON.stringify(value, (_, v) =>
+  v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(key=>[key,v[key]])) : v)).digest('hex');
+
+function arbitrumSample(out) {
+  const q = sample(out), c = q.costs, e = c.transactionEconomics;
+  const chainKey = 'evm:42161', bindingHash = 'b'.repeat(64), payer = '0x'+'11'.repeat(20);
+  const scope = 'LOCAL_EVM_WITH_ARBITRUM_L1_ESTIMATE';
+  const anchor = {chain_key:chainKey,genesis_hash:'0x'+'ab'.repeat(32),block_hash:'0x'+'cd'.repeat(32),
+    parent_hash:'0x'+'ef'.repeat(32),block_number:15,timestamp:at/1000,base_fee_per_gas:'2'};
+  Object.assign(q.snapshotRef.block,{chain_key:chainKey,hash:anchor.block_hash,parent_hash:anchor.parent_hash,
+    number_or_slot:15,timestamp_ms:at});
+  Object.assign(q,{chainKey,economicPolicyHash:'a'.repeat(64)});
+  q.feeAdjustedAmount.chainFeeCompleteness = c.rankingObjective.chainFeeCompleteness = scope;
+  c.sourceEvidence.bindingHash = bindingHash;
+  Object.assign(c,{chainKey,bindingHash,chainFeeCompleteness:scope,selectedPlanHash:q.planHash,
+    nativeKnownSubtotal:'5',l1DataNative:'6',estimatedPayerNetNativeDebit:'10',
+    nativeFunding:{bindingHash,payer,totalNetDebitNative:'4',minimumOpeningBalanceNative:'20',sourceBalanceNative:'30'}});
+  const {timestamp,base_fee_per_gas,...bank} = anchor;
+  Object.assign(e,{bindingHash,payerNetNativeDebit:'10',grossChainFeeNative:'11',feePayer:payer,
+    costBasis:'LOCAL_EVM_PAYER_NET_PLUS_ARBITRUM_L1_ESTIMATE'});
+  Object.assign(e[out ? 'sellPrice' : 'buyPrice'],{tokenAtoms:'2',nativeAtoms:'3',anchor:{...bank,timestamp_ms:at}});
+  const tx = {chain_key:chainKey,from:payer,to:'0x'+'22'.repeat(20),data:'0x12345678',value:'0'};
+  const ctx = {chain_id:42161,gas_limit:65536,nonce:0,gas_price:'2'};
+  const call = {from:payer,to:'0x'+'0'.repeat(38)+'c8',value:'0x0',gas:'0x10000',nonce:'0x0',gasPrice:'0x2',
+    data:'0x77d488a2'+'0'.repeat(24)+'22'.repeat(20)+'0'.repeat(126)+'60'+'0'.repeat(63)+'4'+'12345678'+'0'.repeat(56)};
+  const params = [call,{blockHash:anchor.block_hash,requireCanonical:true}];
+  const proof = {source:'ARBITRUM_NODE_INTERFACE_GAS_ESTIMATE_L1_COMPONENT_V1',anchor,bindingHash,
+    configHash:q.economicPolicyHash,gasEstimateForL1:'3',baseFee:'2',l1BaseFeeEstimate:'123',
+    requestHash:digest({method:'eth_call',params,transaction:tx,transactionContext:ctx})};
+  c.arbitrumFeeEstimate = {...proof,estimateHash:digest([proof,'6','10'])};
+  Object.assign(q.quality.costRanking,{chainFeeCompleteness:scope,selectedPlanHash:q.planHash,selectedExecution:{
+    bindingHash,verification:{success:true},authority:'PROVIDED_LOCAL_STATE',
+    transaction:tx,transactionContext:ctx,costs:structuredClone(c)}});
+  return q;
+}
+
+test('Arbitrum combines local and posting fees before rounding and binds both directions to the selected call', async () => {
+  for (const out of [false,true]) {
+    const q = arbitrumSample(out), request = {...fields,kind:q.kind};
+    assert(quoteFeesMatch(request,q));
+    assert(await arbitrumCommitmentMatches(q));
+    assert(quoteFeeRows(q).some(([label,v]) => label.includes('合计估算') && v === '10 wei'));
+    assert(quoteFundingRows(q).some(([label,v]) => label.includes('本地仿真') && v === '4 wei'));
+    for (const mutate of [
+      v => v.chainKey = 'evm:1', v => v.costs.arbitrumFeeEstimate.anchor.block_number++,
+      v => v.costs.arbitrumFeeEstimate.bindingHash = 'other', v => v.costs.l1DataNative = '7',
+      v => v.costs.estimatedPayerNetNativeDebit = '11', v => v.costs.payerNetNativeDebit = '10',
+      v => v.costs.arbitrumFeeEstimate = null,
+      v => v.quality.costRanking.selectedExecution.costs.l1DataNative = '7',
+      v => { for (const c of [v.costs,v.quality.costRanking.selectedExecution.costs])
+        c.transactionEconomics[out ? 'sellPrice' : 'buyPrice'].tokenAtoms = '3'; }
+    ]) {
+      const changed = structuredClone(q);
+      mutate(changed);
+      assert.equal(quoteFeesMatch(request,changed),false);
+    }
+    q.quality.costRanking.selectedExecution.transaction.data = '0x12345679';
+    assert.equal(await arbitrumCommitmentMatches(q),false);
+    const fallback = sample(out);
+    fallback.chainKey = fallback.costs.chainKey = fallback.snapshotRef.block.chain_key = 'evm:42161';
+    assert.equal(quoteFeesMatch(request,fallback),false);
+    fallback.unavailableReason = 'ARBITRUM_L1_ESTIMATE_UNAVAILABLE';
+    fallback.feeAdjustedAmount = fallback.costs.rankingObjective = fallback.costs.transactionEconomics = null;
+    fallback.costs.quoteRankingApplied = fallback.quality.costRanking.costAdjustmentApplied = false;
+    assert(quoteFeesMatch(request,fallback));
+    assert(quoteFeeRows(fallback)[0][1].includes('缺少同块'));
+  }
+});
+
 test('shared comparisons preserve signed one-atom differences and ignore the ordered winner', async () => {
-  const digest = value => createHash('sha256').update(JSON.stringify(value, (_, v) =>
-    v && typeof v === 'object' && !Array.isArray(v)
-      ? Object.fromEntries(Object.keys(v).sort().map(key=>[key,v[key]])) : v)).digest('hex');
   for (const out of [false,true]) for (const delta of [-1n,0n,1n]) {
     const q = sample(out);
     const request = {...fields,kind:q.kind,caller:'caller',recipient:'recipient',slippageBps:50};

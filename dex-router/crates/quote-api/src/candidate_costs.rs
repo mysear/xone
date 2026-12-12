@@ -65,6 +65,31 @@ pub(super) const SHARED_FEE_RESERVE_DIVISOR: usize = 3;
 pub(super) const MIN_ORDINARY_FEE_PLANS: usize = 2;
 pub(super) const MAX_VERIFIED_ORDERED_FALLBACKS: usize = 2;
 pub(super) const SHARED_GROSS_SCOPE: &str = "GROSS_AMOUNTS";
+const ARBITRUM_RANKING: &str = "LOCAL_EVM_TRANSACTION_WITH_ARBITRUM_L1_ESTIMATE";
+pub(super) const ARBITRUM_UNAVAILABLE: &str = "ARBITRUM_L1_ESTIMATE_UNAVAILABLE";
+
+fn missing_arbitrum_fee(response: &Value) -> bool {
+    response["transaction"]["chain_key"] == "evm:42161"
+        && response["verification"]["success"] == true
+        && response["costs"]["chainFeeCompleteness"] != crate::arbitrum_fee::SCOPE
+}
+
+fn arbitrum_completeness(execution: &Value) -> &'static str {
+    if execution["costs"]["chainFeeCompleteness"] == crate::arbitrum_fee::SCOPE {
+        crate::arbitrum_fee::SCOPE
+    } else {
+        "UNAVAILABLE"
+    }
+}
+
+pub(super) fn fee_claim(ranking: &Value, off_grid: bool) -> &'static str {
+    match (ranking["chainFeeCompleteness"] == crate::arbitrum_fee::SCOPE, off_grid) {
+        (true, true) => "ARBITRUM_ESTIMATED_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS",
+        (true, false) => "ARBITRUM_ESTIMATED_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID",
+        (false, true) => "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS",
+        (false, false) => "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID",
+    }
+}
 
 #[derive(Default)]
 struct OrdinaryFeeBounds {
@@ -589,9 +614,14 @@ impl Model {
         let assessment =
             assess_evm_execution(&response, &binding, &context, input, output, exact_out)?;
         if matches!(&assessment, CandidateCost::Unavailable) {
+            let reason = if missing_arbitrum_fee(&response) {
+                ARBITRUM_UNAVAILABLE
+            } else {
+                "EXECUTION_OR_AUTHORIZED_VALUATION_UNAVAILABLE"
+            };
             *self
                 .unavailable
-                .entry("EXECUTION_OR_AUTHORIZED_VALUATION_UNAVAILABLE".into())
+                .entry(reason.into())
                 .or_default() += 1;
         }
         self.evidence.insert(plan_hash.to_owned(), response);
@@ -758,6 +788,11 @@ impl Model {
             "simulationDeadlineHit":deadline_hit,"simulationRetryable":retryable,"unavailableReasons":self.unavailable,
             "selectedPlanHash":selected_hash,"selectedExecution":self.evidence.get(selected_hash),
             "candidateExecutions":self.evidence});
+        if self.view.reference.block.chain_key == "evm:42161" {
+            value["scope"] = ARBITRUM_RANKING.into();
+            value["authority"] = "LOCAL_EVM_AND_CONFIGURED_NITRO_NODE_AND_ORACLE_QUORUM".into();
+            value["chainFeeCompleteness"] = arbitrum_completeness(&value["selectedExecution"]).into();
+        }
         if self.solana_api.is_some() {
             value["version"] = "xone-solana-candidate-execution-costs/1".into();
             value["scope"] = "SAME_FINALIZED_BANK_SOLANA_MESSAGE_NETWORK_FEE".into();
@@ -821,7 +856,9 @@ impl Model {
         }
         let ordered = if !ranking.cost_adjustment_applied {
             self.gross_ordered.finish(selected_hash)
-        } else if value["scope"] == "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" {
+        } else if value["scope"] == "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY"
+            || value["scope"] == ARBITRUM_RANKING
+        {
             self.ordered.finish(selected_hash).with_pending(self.pending_ordered)
         } else {
             OrderedComparison::default()
@@ -865,7 +902,8 @@ pub(super) fn ordered_exact_out(view: Arc<QuoteView>, plan: ExactOutPlan) -> Sel
 fn retryable_worker_absence(code: &str) -> bool {
     matches!(
         code,
-        "SIMULATION_BUSY"
+        ARBITRUM_UNAVAILABLE
+            | "SIMULATION_BUSY"
             | "SIMULATION_TIMEOUT"
             | "SIMULATION_DEADLINE"
             | "SIMULATION_ATTEMPT_DEADLINE"
@@ -933,6 +971,9 @@ impl PreferredOrdered {
         let mut ranking = quote["quality"]["costRanking"].clone();
         ranking["selectedPlanHash"] = plan_hash.into();
         ranking["selectedExecution"] = ranking["candidateExecutions"][plan_hash].clone();
+        if self.selection.context().chain_key == "evm:42161" {
+            ranking["chainFeeCompleteness"] = arbitrum_completeness(&ranking["selectedExecution"]).into();
+        }
         if let Some(fee) = &self.fee {
             ranking["optimizer"]["selected_cost_token_units"] = fee.to_string().into();
             ranking["optimizer"]["signed_objective_token_units"] = self.score.net.to_string().into();
@@ -1483,6 +1524,10 @@ pub(super) async fn disclose_shared_comparisons(
                         "scope":comparison["scope"],
                         "steps":candidate.evidence["candidate"]["steps"],
                     });
+                    if costs["chainFeeCompleteness"] == crate::arbitrum_fee::SCOPE {
+                        choice["arbitrumFeeEstimateHash"] =
+                            xone_domain::hash(&costs["arbitrumFeeEstimate"])?.into();
+                    }
                     choice["selectionHash"] = xone_domain::hash(&choice)?.into();
                     result.retain(rank, retain_limit, PreferredShared {
                         score,
@@ -1667,13 +1712,16 @@ fn apply_shared_selection(
         if gross {
             "GROSS_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
         } else {
-            "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS"
+            fee_claim(&execution["costs"], true)
         }.into();
     let ranking = &mut quote["quality"]["costRanking"];
+    if gross && selected.context().chain_key == "evm:42161" {
+        ranking["chainFeeCompleteness"] = "UNAVAILABLE".into();
+    }
     if choice["scope"] == SHARED_ONLY_FEE_SCOPE {
         ranking["scope"] = SHARED_ONLY_FEE_SCOPE.into();
         ranking["costAdjustmentApplied"] = true.into();
-        ranking["chainFeeCompleteness"] = "LOCAL_EVM_ONLY".into();
+        ranking["chainFeeCompleteness"] = execution["costs"]["chainFeeCompleteness"].clone();
         ranking["priceBookHash"] = choice["priceBookHash"].clone();
         ranking["publicationRevision"] = choice["publicationRevision"].clone();
         ranking["objective"] = if exact_out {
@@ -2012,9 +2060,11 @@ async fn compare_shared(
         ));
     }
     let CandidateCost::Priced(shared_fee) = shared_fee else {
-        return Ok(Some(
-            json!({"status":format!("{preferred_shared}_VALUATION_UNAVAILABLE"),"candidateHash":candidate_hash,"attempts":1}),
-        ));
+        let mut unavailable = json!({"status":format!("{preferred_shared}_VALUATION_UNAVAILABLE"),"candidateHash":candidate_hash,"attempts":1});
+        if missing_arbitrum_fee(&shared) {
+            unavailable["reason"] = ARBITRUM_UNAVAILABLE.into();
+        }
+        return Ok(Some(unavailable));
     };
     let economics = &shared["costs"]["transactionEconomics"];
     if !valuation_matches(&valuation, economics) {
@@ -2066,7 +2116,10 @@ fn valuation_matches(ranking: &Value, economics: &Value) -> bool {
 
 pub(super) fn recheck_ordered_fee(quote: &Value, replay: &Value, context: &Context) -> Result<()> {
     let ranking = &quote["quality"]["costRanking"];
-    if ranking["costAdjustmentApplied"] != true || ranking["scope"] != "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" {
+    if ranking["costAdjustmentApplied"] != true
+        || (ranking["scope"] != "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY"
+            && ranking["scope"] != ARBITRUM_RANKING)
+    {
         return Ok(());
     }
     let bad = || err("SIMULATION_FAILED");
@@ -2083,6 +2136,7 @@ pub(super) fn recheck_ordered_fee(quote: &Value, replay: &Value, context: &Conte
     if ranking["optimizer"]["selected_cost_token_units"] != fee.to_string()
         || planned["costs"]["gasNative"] != replay["costs"]["gasNative"]
         || planned["costs"]["payerNetNativeDebit"] != replay["costs"]["payerNetNativeDebit"]
+        || planned["costs"]["arbitrumFeeEstimate"] != replay["costs"]["arbitrumFeeEstimate"]
     {
         return Err(bad());
     }
@@ -2140,6 +2194,8 @@ pub(crate) fn recheck_execution_selection(
         fee_adjusted_objective(if exact_out { &input } else { &output }, &fee, exact_out);
     if parse("executionFeeNative")?.to_string() != costs["gasNative"]
         || parse("payerNetNativeDebit")?.to_string() != costs["payerNetNativeDebit"]
+        || (context.chain_key == "evm:42161"
+            && choice["arbitrumFeeEstimateHash"] != xone_domain::hash(&costs["arbitrumFeeEstimate"])?)
         || fee != parse("feeAtoms")?
         || choice["objectiveAtoms"] != objective.to_string()
     {
@@ -2657,21 +2713,32 @@ fn audited_cost(
         || response["outcome"]["actual_buy_amount"] != output.to_string()
         || response["costs"]["balanceReconciliation"]["status"] != "MATCHED"
         || response["costs"]["bindingHash"] != binding
-        || response["costs"]["chainFeeCompleteness"] != "LOCAL_EVM_ONLY"
+        || (response["costs"]["chainFeeCompleteness"] != "LOCAL_EVM_ONLY"
+            && !(context.chain_key == "evm:42161"
+                && response["costs"]["chainFeeCompleteness"] == crate::arbitrum_fee::SCOPE))
     {
         return Err(err("CANDIDATE_COST_MEASUREMENT"));
     }
     audit_native_funding(response, binding, context, input)?;
     let economics = &response["costs"]["transactionEconomics"];
+    let (debit, basis) = if context.chain_key == "evm:42161" {
+        let Some(estimated) = crate::arbitrum_fee::audited_debit(response)? else {
+            // Local balance reconciliation alone cannot establish the poster fee.
+            return Ok(None);
+        };
+        (Value::String(estimated.to_string()), crate::transaction_economics::ARBITRUM_COST_BASIS)
+    } else {
+        (response["costs"]["payerNetNativeDebit"].clone(), "SOURCE_AUDITED_PAYER_NET_NATIVE_DEBIT")
+    };
     if economics.is_null() {
         return Ok(None);
     }
     if economics["bindingHash"] != binding
         || economics["recipient"] != context.recipient
-        || economics["payerNetNativeDebit"] != response["costs"]["payerNetNativeDebit"]
+        || economics["payerNetNativeDebit"] != debit
         || economics["actualInput"] != input.to_string()
         || economics["actualOutput"] != output.to_string()
-        || economics["costBasis"] != "SOURCE_AUDITED_PAYER_NET_NATIVE_DEBIT"
+        || economics["costBasis"] != basis
     {
         return Err(err("CANDIDATE_COST_VALUATION_BINDING"));
     }
@@ -3482,6 +3549,131 @@ mod tests {
             "quoteViewId":"view","snapshotRef":{"block":"source"},
             "costs":crate::cost_fallback::costs(&"7".parse().unwrap())});
         (context, ranking, quote)
+    }
+
+    fn arbitrum_execution(exact_out: bool, expensive: bool) -> (Context, Value, Amount, Amount) {
+        let (mut context, mut execution) = record("3");
+        context.chain_key = "evm:42161".into();
+        context.caller = format!("0x{}", "11".repeat(20));
+        execution["transaction"]["from"] = context.caller.clone().into();
+        execution["transaction"]["data"] = if expensive { "0xabcdef01" } else { "0x12345678" }.into();
+        execution["costs"]["nativeFunding"]["payer"] = context.caller.clone().into();
+        let input = Amount((if expensive && exact_out { 10u32 } else { 12 }).into());
+        let output = Amount((if expensive && !exact_out { 12u32 } else { 10 }).into());
+        execution["outcome"]["actual_input_consumed"] = json!(input);
+        execution["outcome"]["actual_buy_amount"] = json!(output);
+        crate::arbitrum_fee::attach_test_estimate(&mut execution, if expensive { 6 } else { 1 });
+        // A one-to-one token price fixes both costs in the specified side.
+        let debit = execution["costs"]["estimatedPayerNetNativeDebit"].clone();
+        let economics = &mut execution["costs"]["transactionEconomics"];
+        economics["costBasis"] = crate::transaction_economics::ARBITRUM_COST_BASIS.into();
+        economics["payerNetNativeDebit"] = debit.clone();
+        economics["actualInput"] = json!(input);
+        economics["actualOutput"] = json!(output);
+        economics["priceBookHash"] = "prices".into();
+        economics["buyTokenFee"] = debit.clone();
+        economics["sellTokenFee"] = debit;
+        (context, execution, input, output)
+    }
+
+    #[test]
+    fn arbitrum_data_fee_reverses_both_amount_orders_and_binds_replay() {
+        for exact_out in [false, true] {
+            let scores = [true, false].map(|expensive| {
+                let (context, execution, input, output) = arbitrum_execution(exact_out, expensive);
+                let assessment = assess_evm_execution(
+                    &execution, "binding", &context, &input, &output, exact_out,
+                ).unwrap();
+                let CandidateCost::Priced(fee) = assessment else { panic!("missing fee") };
+                let local = Amount(3u32.into());
+                assert_eq!(fee, Amount((if expensive { 9u32 } else { 4 }).into()));
+                (
+                    SharedObjective::new(input.clone(), output.clone(), &local, exact_out),
+                    SharedObjective::new(input, output, &fee, exact_out),
+                )
+            });
+            assert!(scores[0].0.compare(&scores[1].0, exact_out).is_gt());
+            assert!(scores[0].1.compare(&scores[1].1, exact_out).is_lt());
+
+            let (context, execution, input, output) = arbitrum_execution(exact_out, false);
+            let quote = json!({"kind":if exact_out {"EXACT_OUT"} else {"EXACT_IN"},
+                "consumedIn":input, "grossBuyAmount":output,
+                "quality":{"costRanking":{"scope":ARBITRUM_RANKING,
+                    "costAdjustmentApplied":true,"selectedExecution":execution,
+                    "priceBookHash":"prices","publicationRevision":0,
+                    "optimizer":{"selected_cost_token_units":"4"}}}});
+            recheck_ordered_fee(&quote, &execution, &context).unwrap();
+            for field in ["/transaction/data", "/costs/arbitrumFeeEstimate/anchor/block_hash",
+                "/costs/estimatedPayerNetNativeDebit", "/costs/l1DataNative",
+                "/costs/transactionEconomics/costBasis"] {
+                let mut changed = execution.clone();
+                *changed.pointer_mut(field).unwrap() = "0x1234".into();
+                assert!(recheck_ordered_fee(&quote, &changed, &context).is_err(), "{field}");
+            }
+            let mut missing = execution;
+            missing["costs"]["chainFeeCompleteness"] = "LOCAL_EVM_ONLY".into();
+            for key in ["arbitrumFeeEstimate", "estimatedPayerNetNativeDebit", "l1DataNative"] {
+                missing["costs"].as_object_mut().unwrap().remove(key);
+            }
+            assert!(missing_arbitrum_fee(&missing));
+            assert!(retryable_worker_absence(ARBITRUM_UNAVAILABLE));
+            assert!(matches!(assess_evm_execution(
+                &missing, "binding", &context, &input, &output, exact_out,
+            ).unwrap(), CandidateCost::Unavailable));
+            assert!(recheck_ordered_fee(&quote, &missing, &context).is_err());
+        }
+    }
+
+    #[test]
+    fn arbitrum_selected_execution_publishes_bound_estimates_in_both_directions() {
+        use crate::execution_binding::check_arbitrum_estimate;
+        for exact_out in [false, true] {
+            let (context, mut execution, input, output) = arbitrum_execution(exact_out, false);
+            let (_, mut ranking, mut quote) = disclosure_record(exact_out, "4");
+            execution["quoteKind"] = quote["kind"].clone();
+            execution["costs"]["deductedFromQuoteOutput"] = false.into();
+            let economics = &mut execution["costs"]["transactionEconomics"];
+            economics["deductedFromQuoteOutput"] = false.into();
+            economics["valuationTimestampMs"] = 10_000.into();
+            economics["sellPrice"] = json!({"token":context.sell_token});
+            economics["buyPrice"] = json!({"token":context.buy_token});
+            ranking["scope"] = ARBITRUM_RANKING.into();
+            ranking["chainFeeCompleteness"] = arbitrum_completeness(&execution).into();
+            ranking["priceBookHash"] = "prices".into();
+            ranking["publicationRevision"] = 0.into();
+            ranking["selectedExecution"] = execution.clone();
+            ranking["candidateExecutions"]["plan"] = execution.clone();
+            quote["chainKey"] = context.chain_key.clone().into();
+            quote["economicPolicyHash"] = "test-config".into();
+            quote["snapshotRef"]["block"] = json!({
+                "chain_key":context.chain_key,"number_or_slot":100,"timestamp_ms":10_000,
+                "hash":format!("0x{}", "ab".repeat(32)),
+                "parent_hash":format!("0x{}", "cd".repeat(32)),
+            });
+            quote["consumedIn"] = json!(input);
+            quote["grossBuyAmount"] = json!(output);
+            disclose(&mut quote, &ranking, &context, "plan", &input, &output).unwrap();
+            quote["quality"] = json!({"costRanking":ranking});
+            crate::cost_fallback::publish_amount(&mut quote, cost_token(&context, exact_out)).unwrap();
+            check_arbitrum_estimate(&quote).unwrap();
+            recheck_ordered_fee(&quote, &execution, &context).unwrap();
+            assert_eq!(quote["feeAdjustedAmount"]["signedAmountAtoms"], if exact_out { "16" } else { "6" });
+            assert_eq!(quote["feeAdjustedAmount"]["rankingApplied"], true);
+            assert_eq!(quote["costs"]["payerNetNativeDebit"], "3");
+            assert_eq!(quote["costs"]["l1DataNative"], "1");
+            assert_eq!(quote["costs"]["estimatedPayerNetNativeDebit"], "4");
+            for field in [
+                "/snapshotRef/block/hash",
+                "/economicPolicyHash",
+                "/quality/costRanking/selectedExecution/transaction/data",
+                "/quality/costRanking/selectedExecution/costs/arbitrumFeeEstimate/estimateHash",
+                "/costs/estimatedPayerNetNativeDebit",
+            ] {
+                let mut changed = quote.clone();
+                *changed.pointer_mut(field).unwrap() = "0x1234".into();
+                assert!(check_arbitrum_estimate(&changed).is_err(), "{field}");
+            }
+        }
     }
 
     #[test]

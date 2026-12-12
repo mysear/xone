@@ -426,6 +426,18 @@ struct ExecutionCommitment {
     split_receipt: Option<Value>,
     split_executor: Option<ordered_v2::SplitExecutor>,
 }
+
+impl ExecutionCommitment {
+    // Prepared and signed replays have their own fee context. Never issue
+    // NodeInterface requests or change the scope of those local receipts.
+    fn estimate_arbitrum_fee(&self) -> bool {
+        self.transaction.chain_key == "evm:42161"
+            && self.expected_preparation.is_none()
+            && self.op.is_none()
+            && self.standalone.as_ref().is_none_or(|s| s.signed_transaction_hash.is_none())
+    }
+}
+
 struct StandaloneCommitment {
     simulator_version: &'static str,
     context: xone_execution_plan::Context,
@@ -2043,6 +2055,7 @@ impl LocalSimulation {
             let _permit = permit;
             let state = self.clone();
             let economic_context = cached.context().clone();
+            let fee_config = config.clone();
             let timeout_ms = config.config.simulation.timeout_ms.min(60_000);
             let prepared = tokio::task::spawn_blocking(move || {
                 let mut request = state.worker_request(
@@ -2110,6 +2123,7 @@ impl LocalSimulation {
             {
                 return Err(Failure::new("SIMULATION_WORKER_PROTOCOL", "preparation"));
             }
+            let estimate_arbitrum_fee = commitment.estimate_arbitrum_fee();
             let mut response = if commitment.op.is_some() {
                 let typed =
                     serde_json::from_value::<xone_simulation::evm_fixture::SimulationOutcome>(
@@ -2147,6 +2161,20 @@ impl LocalSimulation {
                     &self.worker_sha256,
                 )?
             };
+            if estimate_arbitrum_fee {
+                if cancellation.load(Ordering::Acquire) {
+                    return Err(Failure::new("SIMULATION_CANCELLED", "arbitrum_fee"));
+                }
+                // Use the source H already checked by worker_request. The simulated
+                // H+1 base fee is a different input to the local execution ledger.
+                crate::arbitrum_fee::apply(
+                    &fee_config,
+                    &self.bundle.fixture.state_anchor,
+                    &mut response,
+                    deadline,
+                )
+                .await;
+            }
             if let Some(valuation) = &self.valuation {
                 valuation
                     .apply(&economic_context, &mut response)
@@ -4120,6 +4148,89 @@ mod tests {
             policies: vec![policy, sell_policy],
         };
         (price_file, valuation)
+    }
+
+    #[tokio::test]
+    async fn arbitrum_valuation_requires_the_same_bank_and_keeps_the_local_debit() {
+        let (api, id) = api_with_cached_quote().await;
+        let mut context = api.cache.lock().unwrap()[&id].plan.context.clone();
+        context.chain_key = "evm:42161".into();
+        let mut fixture = api.local_simulation.as_ref().unwrap().fixture().clone();
+        fixture.state_anchor.chain_key = context.chain_key.clone();
+        fixture.state_anchor.base_fee_per_gas = Some("1".parse().unwrap());
+        fixture.execution_environment.chain_id = 42161;
+        fixture.execution_environment.timestamp = fixture.state_anchor.timestamp + 1;
+        let (_file, policy) = signed_fixture_prices(
+            &fixture.state_anchor,
+            &context.sell_token,
+            &context.buy_token,
+        );
+        let mut config = (*api.config).clone();
+        config.config.simulation.native_valuation = Some(policy);
+        let valuation = crate::transaction_economics::ValuationState::load(&config, &fixture)
+            .unwrap()
+            .unwrap();
+        let mut response = json!({
+            "bindingHash": "binding",
+            "verification": {"success":true},
+            "transaction": {"chain_key":context.chain_key,"from":context.caller,
+                "to":format!("0x{:040x}", 42),"data":"0x12345678","value":"0"},
+            "transactionContext":{"chain_id":42161,"nonce":0,"gas_limit":100000,"gas_price":"1"},
+            "outcome":{"actual_input_consumed":"90","actual_buy_amount":"100"},
+            "costs":{"bindingHash":"binding","chainKey":context.chain_key,
+                "chainFeeCompleteness":"LOCAL_EVM_ONLY","scope":"DECLARED_LOCAL_EVM_TRANSACTION",
+                "balanceReconciliation":{"status":"MATCHED"},"nativeUnit":"EVM_NATIVE_ATOMS",
+                "payerNetNativeDebit":"3","nativeKnownSubtotal":"4","l1DataNative":null}
+        });
+        valuation.apply(&context, &mut response).unwrap();
+        assert!(response["costs"]["transactionEconomics"].is_null());
+        let mut other = response.clone();
+        let mut shifted = fixture.state_anchor.clone();
+        shifted.block_number += 1;
+        crate::arbitrum_fee::attach_test_estimate_at(&mut other, 5, &shifted);
+        assert_eq!(
+            valuation.apply(&context, &mut other).unwrap_err().0,
+            "NATIVE_VALUATION_ANCHOR"
+        );
+        crate::arbitrum_fee::attach_test_estimate_at(&mut response, 5, &fixture.state_anchor);
+        valuation.apply(&context, &mut response).unwrap();
+        let costs = &response["costs"];
+        assert_eq!(costs["payerNetNativeDebit"], "3");
+        assert_eq!(costs["nativeKnownSubtotal"], "4");
+        let economics = &costs["transactionEconomics"];
+        assert_eq!(economics["costBasis"], crate::transaction_economics::ARBITRUM_COST_BASIS);
+        assert_eq!(economics["payerNetNativeDebit"], "8");
+        assert_eq!(economics["grossChainFeeNative"], "9");
+        assert_eq!(economics["feeAdjustedBuyAmount"], "92");
+        assert_eq!(economics["feeAdjustedSellAmount"], "98");
+    }
+
+    #[tokio::test]
+    async fn arbitrum_posting_rpc_excludes_prepared_and_signed_replays() {
+        let mut commitment = diagnostic_commitment("2");
+        assert!(!commitment.estimate_arbitrum_fee());
+        commitment.transaction.chain_key = "evm:42161".into();
+        commitment.transaction_context.chain_id = 42161;
+        assert!(commitment.estimate_arbitrum_fee());
+        for outer in [None, Some("exact-out".into())] {
+            commitment.expected_preparation = Some(("preparation".into(), outer));
+            assert!(!commitment.estimate_arbitrum_fee());
+        }
+        commitment.expected_preparation = None;
+        let (api, id) = api_with_cached_quote().await;
+        let mut context = api.cache.lock().unwrap()[&id].plan.context.clone();
+        context.chain_key = commitment.transaction.chain_key.clone();
+        commitment.standalone = Some(StandaloneCommitment {
+            simulator_version: SINGLETON_SIMULATOR_VERSION,
+            context,
+            fixture_hash: "fixture".into(),
+            budget: api.local_simulation.as_ref().unwrap().budget.clone(),
+            signed_transaction_hash: Some("signed".into()),
+            route_limits: None,
+        });
+        assert!(!commitment.estimate_arbitrum_fee());
+        commitment.standalone.as_mut().unwrap().signed_transaction_hash = None;
+        assert!(commitment.estimate_arbitrum_fee());
     }
 
     async fn historical_op_fixture(worker: Option<PathBuf>, route_bank: Option<Value>) {

@@ -9,6 +9,30 @@ fn configured() -> Value {
     value
 }
 #[test]
+fn arbitrum_fee_source_requires_explicit_chain_admission() {
+    let mut c: Config = serde_json::from_value(configured()).unwrap();
+    assert!(c.simulation.arbitrum_fee_rpc_url.is_none());
+    let endpoint = "http://127.0.0.1:18901";
+    c.simulation.arbitrum_fee_rpc_url = Some(endpoint.into());
+    c.chains[0].rpc_urls = vec![endpoint.into()];
+    assert!(c.validate("dex-router").is_err());
+    c.chains[0].key = "evm:42161".into();
+    c.validate("dex-router").unwrap();
+    c.chains[0].rpc_urls.clear();
+    assert!(c.validate("dex-router").is_err());
+    for url in [
+        "",
+        "file:///node",
+        "http://user@localhost",
+        "https://localhost/#node",
+    ] {
+        c.chains[0].rpc_urls = vec![url.into()];
+        c.simulation.arbitrum_fee_rpc_url = Some(url.into());
+        assert!(c.validate("dex-router").is_err());
+    }
+}
+
+#[test]
 fn local_revm_configuration_is_explicit_and_bounded() {
     let config: Config = serde_json::from_value(configured()).unwrap();
     config.validate("dex-router").unwrap();

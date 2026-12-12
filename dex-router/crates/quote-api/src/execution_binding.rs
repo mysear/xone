@@ -10,7 +10,55 @@ fn mismatch() -> xone_domain::Error {
     err("QUOTE_EXECUTION_BINDING_MISMATCH")
 }
 
+// The execution binding covers the selected fees. The ranking also retains
+// the simulation result, whose calldata and source must still agree with them.
+pub(super) fn check_arbitrum_estimate(q: &Value) -> Result<()> {
+    let costs = &q["costs"];
+    let ranking = &q["quality"]["costRanking"];
+    let estimate = &costs["arbitrumFeeEstimate"];
+    if estimate.is_null() {
+        if ranking["costAdjustmentApplied"] == true
+            || costs["chainFeeCompleteness"] == crate::arbitrum_fee::SCOPE
+        {
+            return Err(mismatch());
+        }
+        return Ok(());
+    }
+    let anchor = &estimate["anchor"];
+    let block = &q["snapshotRef"]["block"];
+    if anchor["chain_key"] != q["chainKey"]
+        || anchor["block_hash"] != block["hash"]
+        || anchor["parent_hash"] != block["parent_hash"]
+        || anchor["block_number"] != block["number_or_slot"]
+        || anchor["timestamp"].as_u64().and_then(|s| s.checked_mul(1000)) != block["timestamp_ms"].as_u64()
+        || estimate["configHash"] != q["economicPolicyHash"]
+        || estimate["bindingHash"] != costs["bindingHash"]
+        || costs["chainFeeCompleteness"] != crate::arbitrum_fee::SCOPE
+        || ranking["chainFeeCompleteness"] != crate::arbitrum_fee::SCOPE
+    {
+        return Err(mismatch());
+    }
+    if q["executionSelectionHash"].is_string() {
+        if ranking["executionSelection"]["arbitrumFeeEstimateHash"] != hash(estimate)? {
+            return Err(mismatch());
+        }
+    } else {
+        let execution = &ranking["selectedExecution"];
+        let debit = crate::arbitrum_fee::audited_debit(execution)?.ok_or_else(mismatch)?;
+        if execution["costs"]["arbitrumFeeEstimate"] != *estimate
+            || execution["costs"]["l1DataNative"] != costs["l1DataNative"]
+            || debit.to_string() != costs["estimatedPayerNetNativeDebit"]
+        {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
 fn manifest(view: &QuoteView, context: &Context, q: &Value) -> Result<Value> {
+    if context.chain_key == "evm:42161" {
+        check_arbitrum_estimate(q)?;
+    }
     let exact_out = match q["kind"].as_str() {
         Some("EXACT_IN") => false,
         Some("EXACT_OUT") => true,

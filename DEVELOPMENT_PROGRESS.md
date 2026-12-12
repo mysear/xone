@@ -1742,6 +1742,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [最终 Rust 回归](integration/artifacts/local/quote-round186.jXzBjM/bsuite186.log) 17 组 339 项通过，7 项忽略。[网格与联合窗口](integration/artifacts/local/quote-round186.jXzBjM/cchecks186.log) 32 项通过。[原合约金额](integration/artifacts/local/quote-round186.jXzBjM/cvm186.log) 56 条与[本地 Bank](integration/artifacts/local/quote-round186.jXzBjM/cbank186.log) 16 条、20 跳复算一致。[两批网格逐字段对比](integration/artifacts/local/quote-round186.jXzBjM/ccompare186.log)只有配置发布标识、时间和相关绑定摘要变化。并行运行时 Geth 回退检查前报价已过期，保持有效期不变，[单独复跑](integration/artifacts/local/quote-round186.jXzBjM/cgeth186.log)两种金额模式的跨块刷新、并发缓存和回退检查均通过。[新版](integration/artifacts/local/quote-round186.jXzBjM/cfront186.log)和[历史版](integration/artifacts/local/quote-round186.jXzBjM/afrontold186.log)前端各通过 6 份报价并拒绝 228 个变异。未向公网广播交易，现场验收范围不变。
 
+### 最佳兑换量第五十八轮（2026-12-13）
+
+按 §13.1、§23.9 和 WP18 接入 [Arbitrum One 数据费估计](dex-router/crates/quote-api/src/arbitrum_fee.rs)。显式配置 `simulation.arbitrum_fee_rpc_url` 后向该链配置中的指定节点查询 [NodeInterface](https://github.com/OffchainLabs/nitro-contracts/blob/main/src/node-interface/NodeInterface.sol)。按源块 H 的规范哈希、调用方、目标、交易数据与费用上下文请求，核对链、块头和基础费。L1 数据费估计与本地 H+1 仿真的付款人净扣款相加后统一换算，原扣款和估计值分别披露。未配置、超时或锚不符时不以本地执行费替代合计参与排序。估计证据随费用摘要绑定，前端复算调用数据与金额。审查发现预备交易的费用标识可能不兼容，已将预备交易和签名重放排除，独立复审和验收通过。
+
+[双向受控样本](dex-router/crates/quote-api/src/candidate_costs.rs)采用一比一估值，两候选本地扣款均为 3，数据费各为 6、1。ExactIn 净收从 9、7 变为 3、6，ExactOut 总付从 13、15 变为 19、16，两种模式都改选第二条。[初次 Rust 回归](integration/artifacts/local/quote-round187.Bs7Yo5/asuite187.log) 14 组 247 项通过、8 项忽略。[兼容性修正后复验](integration/artifacts/local/quote-round187.Bs7Yo5/bsuite187.log) 6 组 195 项通过、7 项忽略，包含前一批的相关用例。[前端](integration/artifacts/local/quote-round187.Bs7Yo5/afront187.log) 71 项和[网格与联合窗口](integration/artifacts/local/quote-round187.Bs7Yo5/achecks187.log) 32 项通过。[原合约](integration/artifacts/local/quote-round187.Bs7Yo5/avm187.log) 56 条及[本地 Bank](integration/artifacts/local/quote-round187.Bs7Yo5/abank187.log) 16 条、20 跳金额一致。
+
+节点费用测试使用本地模拟服务。V3 仿真仍依赖已有 EVM 分叉环境，完整 Nitro 执行适配及真实节点同块端到端核验尚未完成。上述结果不计入主网费用或真实成交验收，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

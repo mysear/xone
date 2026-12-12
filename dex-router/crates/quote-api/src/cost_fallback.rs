@@ -51,6 +51,8 @@ pub(super) fn publish_amount(quote: &mut Value, token: &str) -> Result<()> {
         } else {
             "CHAIN_FEE_MODEL_NOT_IMPLEMENTED"
         }
+    } else if quote["chainKey"] == "evm:42161" && completeness == "LOCAL_EVM_ONLY" {
+        super::candidate_costs::ARBITRUM_UNAVAILABLE
     } else {
         economics[if exact_out {
             "sellUnavailableReason"
@@ -81,8 +83,18 @@ fn adjusted_amount(quote: &Value, token: &str, exact_out: bool) -> Result<Value>
     let source = &costs["sourceEvidence"];
     let completeness = &costs["chainFeeCompleteness"];
     let applied = quote["quality"]["costRanking"]["costAdjustmentApplied"] == true;
-    let (fee, timestamp) = if completeness == "LOCAL_EVM_ONLY" {
+    let (fee, timestamp) = if completeness == "LOCAL_EVM_ONLY" || completeness == super::arbitrum_fee::SCOPE {
         let economics = &costs["transactionEconomics"];
+        let estimated = completeness == super::arbitrum_fee::SCOPE;
+        if (estimated && quote["chainKey"] != "evm:42161")
+            || (quote["chainKey"] == "evm:42161" && !economics.is_null()
+                && (!estimated
+                    || economics["costBasis"] != super::transaction_economics::ARBITRUM_COST_BASIS
+                    || !costs["estimatedPayerNetNativeDebit"].is_string()
+                    || economics["payerNetNativeDebit"] != costs["estimatedPayerNetNativeDebit"]))
+        {
+            return Err(bad());
+        }
         let fee = &economics[if exact_out {
             "sellTokenFee"
         } else {
@@ -162,6 +174,34 @@ mod amount_tests {
                     "bindingHash":"binding","deductedFromQuoteOutput":false,
                     "buyPrice":{"token":"B"},"buyTokenFee":"7",
                     "sellPrice":{"token":"A"},"sellTokenFee":"1","valuationTimestampMs":8}}})
+    }
+
+    #[test]
+    fn arbitrum_distinguishes_missing_posting_fee_from_unpriced_and_partial_estimates() {
+        let mut q = quote();
+        q["chainKey"] = "evm:42161".into();
+        let mut economics = q["costs"]["transactionEconomics"].take();
+        publish_amount(&mut q, "B").unwrap();
+        assert_eq!(q["unavailableReason"], crate::candidate_costs::ARBITRUM_UNAVAILABLE);
+        assert!(q["feeAdjustedAmount"].is_null());
+
+        q["costs"]["chainFeeCompleteness"] = crate::arbitrum_fee::SCOPE.into();
+        publish_amount(&mut q, "B").unwrap();
+        assert_eq!(q["unavailableReason"], UNPRICED);
+        assert!(q["feeAdjustedAmount"].is_null());
+
+        economics["costBasis"] = crate::transaction_economics::ARBITRUM_COST_BASIS.into();
+        economics["payerNetNativeDebit"] = "7".into();
+        q["costs"]["transactionEconomics"] = economics;
+        q["costs"]["estimatedPayerNetNativeDebit"] = "7".into();
+        publish_amount(&mut q, "B").unwrap();
+        assert_eq!(q["feeAdjustedAmount"]["signedAmountAtoms"], "-5");
+        assert_eq!(q["unavailableReason"], PARTIAL);
+        q["kind"] = "EXACT_OUT".into();
+        publish_amount(&mut q, "A").unwrap();
+        assert_eq!(q["feeAdjustedAmount"]["signedAmountAtoms"], "5");
+        q["costs"]["estimatedPayerNetNativeDebit"] = "6".into();
+        assert!(publish_amount(&mut q, "A").is_err());
     }
 
     #[test]

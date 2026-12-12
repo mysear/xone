@@ -1,4 +1,5 @@
 mod approval_sequence;
+mod arbitrum_fee;
 mod cache_gc;
 mod candidate_costs;
 mod chain_capabilities;
@@ -1300,8 +1301,7 @@ impl Api {
             let off_grid = response["quality"]["allocationSearch"]["offGridEvaluations"].is_number();
             response["quality"]["optimalityClaim"] =
                 match (ranking["costAdjustmentApplied"] == true, off_grid) {
-                    (true, true) => "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS",
-                    (true, false) => "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID",
+                    (true, _) => candidate_costs::fee_claim(&ranking, off_grid),
                     (false, true) => "MAXIMUM_RAW_OUTPUT_WITHIN_EVALUATED_ALLOCATIONS",
                     (false, false) => "MAXIMUM_RAW_OUTPUT_WITHIN_EVALUATED_ORDERED_GRID",
                 }

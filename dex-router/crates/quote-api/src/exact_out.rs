@@ -829,12 +829,8 @@ impl Api {
                 plan.allocation.gross_output(),
             )?;
             if ranking["costAdjustmentApplied"] == true {
-                response["quality"]["optimalityClaim"] = if optimized.off_grid_evaluations > 0 {
-                    "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS"
-                } else {
-                    "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ORDERED_GRID"
-                }
-                .into();
+                response["quality"]["optimalityClaim"] =
+                    candidate_costs::fee_claim(&ranking, optimized.off_grid_evaluations > 0).into();
             }
             response["quality"]["costRanking"] = ranking;
         }

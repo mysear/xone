@@ -240,6 +240,8 @@ impl Routing {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbitrum_fee_rpc_url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_profiles: BTreeMap<String, EvmSimulationProfile>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1907,6 +1909,23 @@ impl Config {
             || r.max_allocation_evaluations.is_some()
         {
             return Err(fail());
+        }
+        if let Some(endpoint) = &sim.arbitrum_fee_rpc_url {
+            let url = url::Url::parse(endpoint).map_err(|_| fail())?;
+            if expected != "dex-router"
+                || sim.backend != "revm-fixture"
+                || !matches!(url.scheme(), "http" | "https")
+                || !url.has_host()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+                || !self.chains.iter().any(|chain| {
+                    chain.key == "evm:42161" && chain.rpc_urls.contains(endpoint)
+                })
+                || (!sim.evm_profiles.is_empty() && !sim.evm_profiles.contains_key("evm:42161"))
+            {
+                return Err(fail());
+            }
         }
         if sim.candidate_cost_max_plans > 0
             && (expected != "dex-router"

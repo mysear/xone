@@ -18,9 +18,24 @@ use xone_execution_plan::Context;
 use xone_execution_preparation::native_valuation::{
     evaluated_amounts, AuthorizedPrice, PriceAnchor, PriceBook, Settlement,
 };
-use xone_simulation::evm_fixture::FixtureState;
+use xone_simulation::evm_fixture::{FixtureState, StateAnchor};
 
 const MAX_PRICE_BYTES: u64 = 1024 * 1024;
+pub(crate) const ARBITRUM_COST_BASIS: &str = "LOCAL_EVM_PAYER_NET_PLUS_ARBITRUM_L1_ESTIMATE";
+
+fn price_anchor(source: &StateAnchor) -> Result<PriceAnchor> {
+    Ok(PriceAnchor {
+        chain_key: source.chain_key.clone(),
+        genesis_hash: source.genesis_hash.clone(),
+        block_number: source.block_number,
+        block_hash: source.block_hash.clone(),
+        parent_hash: source.parent_hash.clone(),
+        timestamp_ms: source
+            .timestamp
+            .checked_mul(1000)
+            .ok_or_else(|| err("NATIVE_VALUATION_TIME"))?,
+    })
+}
 
 pub(crate) fn quoted_price_identity(publication: &Value) -> Result<Option<(&str, u64)>> {
     match (&publication["priceBookHash"], &publication["publicationRevision"]) {
@@ -332,18 +347,7 @@ impl ValuationState {
         policy.validate()?;
         let path = config.resolve(&policy.observations_file);
         let book = read_price_book(&path)?;
-        let source = &fixture.state_anchor;
-        let anchor = PriceAnchor {
-            chain_key: source.chain_key.clone(),
-            genesis_hash: source.genesis_hash.clone(),
-            block_number: source.block_number,
-            block_hash: source.block_hash.clone(),
-            parent_hash: source.parent_hash.clone(),
-            timestamp_ms: source
-                .timestamp
-                .checked_mul(1000)
-                .ok_or_else(|| err("NATIVE_VALUATION_TIME"))?,
-        };
+        let anchor = price_anchor(&fixture.state_anchor)?;
         if book.prices.iter().any(|p| p.observation.anchor != anchor) {
             return Err(err("NATIVE_VALUATION_ANCHOR"));
         }
@@ -396,7 +400,25 @@ impl ValuationState {
         };
         let input = number(&response["outcome"]["actual_input_consumed"])?;
         let output = number(&response["outcome"]["actual_buy_amount"])?;
-        let debit = number(&response["costs"]["payerNetNativeDebit"])?;
+        let arbitrum = context.chain_key == "evm:42161";
+        let debit = if arbitrum {
+            // Convert the sum once. Separately rounding execution and posting
+            // fees to token atoms can change the order of two plans.
+            let Some(estimate) = crate::arbitrum_fee::audited_debit(response)? else {
+                response["costs"]["transactionEconomics"] = Value::Null;
+                return Ok(());
+            };
+            let source: StateAnchor = serde_json::from_value(
+                response["costs"]["arbitrumFeeEstimate"]["anchor"].clone(),
+            )
+            .map_err(|_| err("NATIVE_VALUATION_ANCHOR"))?;
+            if price_anchor(&source)? != self.anchor {
+                return Err(err("NATIVE_VALUATION_ANCHOR"));
+            }
+            estimate
+        } else {
+            number(&response["costs"]["payerNetNativeDebit"])?
+        };
         let wrapping = response["costs"]["scope"] == "DECLARED_LOCAL_WRAP_AND_SWAP";
         let combined = response["costs"]["scope"] == "DECLARED_LOCAL_WRAP_APPROVAL_AND_SWAP";
         let sequence = combined
@@ -448,7 +470,14 @@ impl ValuationState {
         economics["bindingHash"] = response["bindingHash"].clone();
         economics["feePayer"] = response["transaction"]["from"].clone();
         economics["recipient"] = context.recipient.clone().into();
-        economics["grossChainFeeNative"] = response["costs"]["nativeKnownSubtotal"].clone();
+        if arbitrum {
+            let gross = number(&response["costs"]["nativeKnownSubtotal"])?;
+            let data = number(&response["costs"]["l1DataNative"])?;
+            economics["costBasis"] = ARBITRUM_COST_BASIS.into();
+            economics["grossChainFeeNative"] = json!(Amount::checked(gross.0 + data.0)?);
+        } else {
+            economics["grossChainFeeNative"] = response["costs"]["nativeKnownSubtotal"].clone();
+        }
         economics["bankAuthority"] = "PROVIDED_LOCAL_STATE".into();
         response["costs"]["transactionEconomics"] = economics;
         Ok(())

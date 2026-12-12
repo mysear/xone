@@ -829,6 +829,7 @@ export async function executionBindingMatches(fields,q,chain) {
 async function executionDigestsMatch(q) {
   const b=q.executionBinding;
   if (!globalThis.crypto?.subtle) throw new Error('核对交易计划需要 HTTPS 或本机浏览器环境');
+  if (q.costs.chainFeeCompleteness === arbitrumScope && !await arbitrumCommitmentMatches(q)) return false;
   const [routes,costs,binding]=await Promise.all([q.routes,q.costs,b].map(executionDigest));
   return routes===b.routesHash && costs===b.costsHash && binding===q.executionBindingHash && quoteIdentityMatches(q);
 }
@@ -1329,6 +1330,84 @@ export function failedFeeText(receipt) {
 }
 
 const isAmount = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(value) && BigInt(value) < (1n << 256n);
+const arbitrumScope = 'LOCAL_EVM_WITH_ARBITRUM_L1_ESTIMATE';
+const pricedDebit = costs => costs.chainFeeCompleteness === arbitrumScope ?
+  costs.estimatedPayerNetNativeDebit : costs.payerNetNativeDebit;
+
+function arbitrumExecution(q) {
+  const ranking = q.quality?.costRanking;
+  if (!q.executionSelectionHash) return ranking?.selectedExecution;
+  const alternatives = ranking?.sharedAlternativeComparisons;
+  return [ranking?.sharedDagComparison, ranking?.sharedPrefixComparison, ranking?.sharedSuffixComparison,
+    ...(Array.isArray(alternatives) ? alternatives : [])].find(c => c?.appliedToQuote === true &&
+      c.candidateHash === ranking?.executionSelection?.candidateHash)?.shared?.execution;
+}
+
+function arbitrumEstimateMatches(q) {
+  const costs = q.costs, proof = costs.arbitrumFeeEstimate, block = q.snapshotRef?.block;
+  const anchor = proof?.anchor, execution = arbitrumExecution(q), local = execution?.costs;
+  if (q.chainKey !== 'evm:42161' || !block || !anchor || !costs.nativeFunding?.payer ||
+      costs.chainFeeCompleteness !== arbitrumScope || q.quality?.costRanking?.chainFeeCompleteness !== arbitrumScope ||
+      proof.source !== 'ARBITRUM_NODE_INTERFACE_GAS_ESTIMATE_L1_COMPONENT_V1' ||
+      !proof.configHash || proof.configHash !== q.economicPolicyHash || proof.bindingHash !== costs.bindingHash ||
+      anchor.chain_key !== q.chainKey || anchor.block_hash !== block.hash || anchor.parent_hash !== block.parent_hash ||
+      !isHeight(anchor.block_number) || anchor.block_number !== block.number_or_slot ||
+      !Number.isSafeInteger(anchor.timestamp) || anchor.timestamp * 1000 !== block.timestamp_ms ||
+      anchor.base_fee_per_gas !== proof.baseFee || costs.arbitrumFeeUnavailable != null ||
+      ![proof.baseFee,proof.gasEstimateForL1,proof.l1BaseFeeEstimate].every(v => isAmount(v) && v !== '0') ||
+      BigInt(proof.gasEstimateForL1) > maxU64 || execution?.bindingHash !== costs.bindingHash ||
+      execution?.verification?.success !== true || execution.transaction?.from !== costs.nativeFunding.payer ||
+      execution.transaction.chain_key !== q.chainKey || execution.transactionContext?.chain_id !== 42161 ||
+      local?.chainFeeCompleteness !== arbitrumScope || !sameJson(proof,local.arbitrumFeeEstimate) ||
+      !sameJson(local.nativeFunding,costs.nativeFunding) ||
+      !['payerNetNativeDebit','nativeKnownSubtotal','l1DataNative','estimatedPayerNetNativeDebit'].every(
+        key => isAmount(costs[key]) && costs[key] === local[key])) return false;
+  const data = BigInt(proof.baseFee) * BigInt(proof.gasEstimateForL1);
+  if (String(data) !== costs.l1DataNative ||
+      String(data + BigInt(costs.payerNetNativeDebit)) !== costs.estimatedPayerNetNativeDebit) return false;
+  const e = costs.transactionEconomics;
+  if (!sameJson(e,local.transactionEconomics)) return false;
+  if (e && (e.costBasis !== 'LOCAL_EVM_PAYER_NET_PLUS_ARBITRUM_L1_ESTIMATE' ||
+      e.payerNetNativeDebit !== costs.estimatedPayerNetNativeDebit ||
+      e.grossChainFeeNative !== String(data + BigInt(costs.nativeKnownSubtotal)))) return false;
+  if (!q.feeAdjustedAmount) return true;
+  const price = e?.[q.kind === 'EXACT_OUT' ? 'sellPrice' : 'buyPrice'];
+  if (![price?.tokenAtoms,price?.nativeAtoms].every(v => isAmount(v) && v !== '0') ||
+      !sameJson(price.anchor,{chain_key:q.chainKey,genesis_hash:anchor.genesis_hash,
+        block_number:anchor.block_number,block_hash:block.hash,parent_hash:block.parent_hash,
+        timestamp_ms:block.timestamp_ms})) return false;
+  const n = BigInt(price.nativeAtoms);
+  return String((BigInt(pricedDebit(costs))*BigInt(price.tokenAtoms)+n-1n)/n) === q.feeAdjustedAmount.feeAtoms;
+}
+
+// Rebuild the NodeInterface call from the selected local transaction, including
+// the exact calldata and canonical source block used to estimate posting gas.
+export async function arbitrumCommitmentMatches(q) {
+  if (!arbitrumEstimateMatches(q)) return false;
+  const {transaction:tx,transactionContext:ctx} = arbitrumExecution(q);
+  const {estimateHash,...proof} = q.costs.arbitrumFeeEstimate;
+  if (!/^0x[a-f0-9]{40}$/.test(tx.to) || typeof tx.data !== 'string' || tx.data.length > 262146 ||
+      !/^0x(?:[a-fA-F0-9]{2})*$/.test(tx.data) || !isAmount(tx.value) || !isAmount(ctx.gas_price) ||
+      !isHeight(ctx.nonce) || !isHeight(ctx.gas_limit) || BigInt(ctx.gas_limit) === 0n ||
+      (ctx.max_priority_fee_per_gas != null && !isAmount(ctx.max_priority_fee_per_gas))) return false;
+  const bytes = tx.data.slice(2);
+  const word = n => n.toString(16).padStart(64,'0');
+  const hex = n => '0x'+BigInt(n).toString(16);
+  const call = {from:tx.from,to:'0x00000000000000000000000000000000000000c8',
+    value:hex(tx.value),gas:hex(ctx.gas_limit),nonce:hex(ctx.nonce),
+    data:'0x77d488a2'+tx.to.slice(2).padStart(64,'0')+word(0)+word(96)+word(bytes.length/2)+
+      bytes.padEnd(Math.ceil(bytes.length/64)*64,'0')};
+  if (ctx.max_priority_fee_per_gas == null) call.gasPrice = hex(ctx.gas_price);
+  else {
+    call.maxFeePerGas = hex(ctx.gas_price);
+    call.maxPriorityFeePerGas = hex(ctx.max_priority_fee_per_gas);
+  }
+  const params = [call,{blockHash:proof.anchor.block_hash,requireCanonical:true}];
+  return proof.requestHash === await executionDigest({method:'eth_call',params,transaction:tx,transactionContext:ctx}) &&
+    estimateHash === await executionDigest([proof,q.costs.l1DataNative,pricedDebit(q.costs)]) &&
+    (!q.executionSelectionHash || q.quality.costRanking.executionSelection?.arbitrumFeeEstimateHash ===
+      await executionDigest(q.costs.arbitrumFeeEstimate));
+}
 
 function feeSourceMatches(quote, source) {
   const snapshot = quote.snapshotRef, evidence = source?.snapshotRef;
@@ -1362,7 +1441,7 @@ function sharedExecutionMatches(quote) {
     !!source.candidateHash && source.candidateHash === choice.candidateHash &&
     !!source.sharedBasisPlanHash && source.sharedBasisPlanHash === choice.sharedBasisPlanHash &&
     costs.bindingHash === choice.bindingHash && costs.bindingHash === source.bindingHash &&
-    costs.bindingHash === economics?.bindingHash && economics.payerNetNativeDebit === costs.payerNetNativeDebit &&
+    costs.bindingHash === economics?.bindingHash && economics.payerNetNativeDebit === pricedDebit(costs) &&
     source.priceBookHash === choice.priceBookHash && source.publicationRevision === choice.publicationRevision;
 }
 
@@ -1386,6 +1465,10 @@ export function quoteFeesMatch(fields, quote) {
   if (quote.kind !== fields.kind || net !== null || typeof quote.unavailableReason !== 'string' ||
       !quote.unavailableReason.trim()) return false;
   const costs = quote.costs;
+  if (costs?.chainFeeCompleteness === arbitrumScope) {
+    if (!arbitrumEstimateMatches(quote)) return false;
+  } else if (costs?.arbitrumFeeEstimate != null || costs?.estimatedPayerNetNativeDebit != null ||
+      (quote.chainKey === 'evm:42161' && (amount != null || costs?.l1DataNative != null))) return false;
   if (quote.chainKey?.startsWith('solana:')) {
     const price=quote.searchPolicyLimits?.solanaComputeUnitPriceMicroLamports;
     const bank=costs?.sourceEvidence?.feeBank;
@@ -1428,11 +1511,11 @@ export function quoteFeesMatch(fields, quote) {
         : at === null && costs.tokenValuationStatus === 'NATIVE_UNIT_IDENTITY' && amount.feeAtoms === source.feeAtoms);
   }
   const economics = costs.transactionEconomics;
-  return amount.chainFeeCompleteness === 'LOCAL_EVM_ONLY' && quote.chainKey.startsWith('evm:') &&
+  return ['LOCAL_EVM_ONLY',arbitrumScope].includes(amount.chainFeeCompleteness) && quote.chainKey.startsWith('evm:') &&
     (quote.executionSelectionHash ? sharedExecutionMatches(quote) : source.kind === 'SAME_SELECTED_PLAN_LOCAL_EXECUTION') &&
     costs.chainKey === quote.chainKey && costs.nativeUnit === 'EVM_NATIVE_ATOMS' &&
     !!costs.bindingHash && costs.bindingHash === source.bindingHash && costs.bindingHash === economics?.bindingHash &&
-    isAmount(costs.payerNetNativeDebit) && costs.payerNetNativeDebit === economics.payerNetNativeDebit &&
+    isAmount(costs.payerNetNativeDebit) && pricedDebit(costs) === economics.payerNetNativeDebit &&
     economics.actualInput === quote.consumedIn && economics.actualOutput === quote.grossBuyAmount &&
     economics[exactOut ? 'sellPrice' : 'buyPrice']?.token === token &&
     economics.deductedFromQuoteOutput === false && at !== null && economics.valuationTimestampMs === at &&
@@ -1445,12 +1528,17 @@ const netReasons = new Map([
   ['COMPLETE_CHAIN_COST_COVERAGE_UNAVAILABLE','尚未覆盖全部交易费用'],
   ['AUTHORIZED_TOKEN_PRICE_UNAVAILABLE','缺少可信的目标币种价格'],
   ['SELECTED_EXECUTION_FEE_UNAVAILABLE','所选执行方案缺少费用证据'],
+  ['ARBITRUM_L1_ESTIMATE_UNAVAILABLE','缺少同块 Arbitrum L1 数据费估算'],
   ['SOLANA_CANDIDATE_FEE_BANK_MOVED','Solana 计费快照已变更'],
 ]);
 
 export function quoteFeeRows(quote) {
   const {feeAdjustedAmount: amount, costs, unavailableReason} = quote;
   const rows = [['完整净额', '不可用 · ' + (netReasons.get(unavailableReason) ?? unavailableReason)]];
+  if (costs?.chainFeeCompleteness === arbitrumScope && arbitrumEstimateMatches(quote)) {
+    rows.push(['L1 数据费估算', costs.l1DataNative + ' wei'],
+      ['本地执行净支出与 L1 数据费合计估算', costs.estimatedPayerNetNativeDebit + ' wei']);
+  }
   if (costs?.nativeUnit === 'LAMPORTS' && isAmount(costs.networkFeeNative)) {
     rows.push(['消息网络费', costs.networkFeeNative + ' lamports']);
     const priority=solanaPriorityText(costs.sourceEvidence?.feeBank);
@@ -1546,7 +1634,7 @@ function fundingMatches(quote) {
   if (!/^[0-9a-f]{64}$/.test(binding) || !quote.planHash || !funding.payer ||
       quote.planHash !== ranking?.selectedPlanHash || funding.bindingHash !== binding ||
       costs.chainKey !== quote.chainKey || costs.nativeUnit !== 'EVM_NATIVE_ATOMS' ||
-      (!verified && costs.chainFeeCompleteness !== 'LOCAL_EVM_ONLY')) return false;
+      (!verified && !['LOCAL_EVM_ONLY',arbitrumScope].includes(costs.chainFeeCompleteness))) return false;
   if (verified) {
     // Node execution gas replaces the local gas fields, while the opening
     // balance and payer debit still belong to the original local execution.
@@ -1585,8 +1673,9 @@ export function quoteFundingRows(quote) {
   const rows = [[label, `${fees} wei`]];
   if (funding.swapPrincipalNative !== undefined) rows.push(['兑换本金', `${funding.swapPrincipalNative} wei`]);
   if (funding.wrappedPrincipalNative !== undefined) rows.push(['包装本金', `${funding.wrappedPrincipalNative} wei`]);
-  rows.push(['执行所需最低起始余额', `${funding.minimumOpeningBalanceNative} wei`],
-    ['付款人预计原币支出', `${funding.totalNetDebitNative} wei`],
+  const local = quote.chainKey === 'evm:42161' ? '（本地仿真，不含 L1）' : '';
+  rows.push(['执行所需最低起始余额'+local, `${funding.minimumOpeningBalanceNative} wei`],
+    ['付款人预计原币支出'+local, `${funding.totalNetDebitNative} wei`],
     ['报价排序依据', quote.quality.costRanking.costAdjustmentApplied ? '计入已折算的网络费' : '按毛额比较']);
   return rows;
 }
