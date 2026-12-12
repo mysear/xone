@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Weak},
 };
 use xone_domain::{err, Pool, PoolData, Result};
-use xone_routing::{Edge, Graph};
+use xone_routing::GraphStorage;
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuoteViewBudget {
@@ -45,7 +45,7 @@ pub struct QuoteViewStats {
 pub(super) struct ViewSize {
     // In pool order. Shared with the exact same buffer across publications.
     payloads: Arc<[usize]>,
-    graph: usize,
+    graph: GraphStorage,
     metadata: usize,
 }
 
@@ -116,32 +116,10 @@ impl QuoteView {
 
     pub(super) fn shared(mut self, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         self.share_pools(previous.map(Arc::as_ref))?;
-        self.estimated.graph =
-            if let Some(old) = previous.filter(|v| Arc::ptr_eq(&v.graph, &self.graph)) {
-                old.estimated.graph
-            } else {
-                // Count both adjacency directions, including the incoming
-                // source token. Different graphs can share individual lists;
-                // charging both in that case errs on the side of admission safety.
-                let mut bytes = size_of::<Graph>()
-                    .saturating_add(self.graph.estimated_pool_index_bytes())
-                    .saturating_add(encoded(&self.graph.excluded_pools)?);
-                for (token, edges) in &self.graph.adjacency {
-                    let outgoing = edges
-                        .capacity()
-                        .saturating_mul(size_of::<Edge>())
-                        .saturating_add(encoded(edges.as_ref())?);
-                    bytes = bytes
-                        .saturating_add(outgoing.saturating_mul(2))
-                        .saturating_add(token.len())
-                        .saturating_add(
-                            edges
-                                .len()
-                                .saturating_mul(size_of::<String>() + token.len()),
-                        );
-                }
-                bytes
-            };
+        self.estimated.graph = match previous {
+            Some(old) if Arc::ptr_eq(&old.graph, &self.graph) => old.estimated.graph.clone(),
+            _ => self.graph.estimated_storage(),
+        };
         self.estimated.metadata = size_of::<Self>().saturating_add(encoded(&(
             &self.reference,
             &self.view_id,
@@ -174,6 +152,9 @@ struct Reader {
     chain: String,
     bank: usize,
     graph: usize,
+    // Keep just the publication's size table for the final debit. The
+    // underlying graph may already be gone when this reader is swept.
+    graph_parts: Arc<[(usize, usize)]>,
     metadata: usize,
 }
 
@@ -186,9 +167,9 @@ struct Charge {
 struct ChainUsage {
     views: usize,
     bytes: usize,
-    // All three Arc payload types are nonzero-sized and distinct live
-    // allocations. Each bank owns one reference per pool, regardless of
-    // how many admitted versions share that bank.
+    // Nonzero-sized Arc payloads have distinct addresses while live.
+    // Each bank owns one reference per pool and each graph one per
+    // shared component, regardless of the number of admitted versions.
     charges: HashMap<usize, Charge>,
     banks: HashMap<usize, Box<[usize]>>,
 }
@@ -201,12 +182,19 @@ impl ChainUsage {
             .saturating_add(std::mem::size_of_val(view.estimated.payloads.as_ref()))
     }
 
-    // Preflight without allocating any ledger entries on rejection. Published
-    // banks have unique pool IDs, hence no duplicate payload within a bank.
+    // Preflight without allocating ledger entries. Graph parts are unique
+    // within a published graph, as are pool payloads within a bank.
     fn additional(&self, reader: &Reader, view: &QuoteView) -> Option<usize> {
         let mut bytes = reader.metadata;
         if !self.charges.contains_key(&reader.graph) {
-            bytes = bytes.checked_add(view.estimated.graph)?;
+            bytes = bytes
+                .checked_add(view.estimated.graph.private_bytes)?
+                .checked_add(std::mem::size_of_val(reader.graph_parts.as_ref()))?;
+            for &(id, size) in reader.graph_parts.iter() {
+                if !self.charges.contains_key(&id) {
+                    bytes = bytes.checked_add(size)?;
+                }
+            }
         }
         if !self.banks.contains_key(&reader.bank) {
             bytes = bytes.checked_add(Self::bank_bytes(view))?;
@@ -229,7 +217,15 @@ impl ChainUsage {
     fn admit(&mut self, reader: &Reader, view: &QuoteView, bytes: usize) {
         self.views += 1;
         self.bytes += bytes;
-        self.add(reader.graph, view.estimated.graph);
+        self.add(
+            reader.graph,
+            view.estimated.graph.private_bytes + std::mem::size_of_val(reader.graph_parts.as_ref()),
+        );
+        if self.charges[&reader.graph].refs == 1 {
+            for &(id, size) in reader.graph_parts.iter() {
+                self.add(id, size);
+            }
+        }
         self.add(reader.bank, Self::bank_bytes(view));
         if self.charges[&reader.bank].refs == 1 {
             let mut ids = Vec::with_capacity(view.pools.len());
@@ -256,7 +252,11 @@ impl ChainUsage {
     fn release(&mut self, reader: &Reader) {
         self.views -= 1;
         self.bytes -= reader.metadata;
-        self.remove(reader.graph);
+        if self.remove(reader.graph) {
+            for &(id, _) in reader.graph_parts.iter() {
+                self.remove(id);
+            }
+        }
         if self.remove(reader.bank) {
             for id in self.banks.remove(&reader.bank).expect("admitted bank") {
                 self.remove(id);
@@ -313,6 +313,7 @@ impl Retained {
             chain: chain.clone(),
             bank: Arc::as_ptr(&head.pools).addr(),
             graph: Arc::as_ptr(&head.graph).addr(),
+            graph_parts: head.estimated.graph.shared.clone(),
             metadata: head.estimated.metadata,
         };
         let empty = ChainUsage::default();
@@ -410,11 +411,18 @@ mod tests {
         let mut banks = HashSet::new();
         let mut pools = HashSet::new();
         let mut graphs = HashSet::new();
+        let mut graph_parts = HashSet::new();
         let mut bytes = 0;
         for v in views {
             bytes += v.estimated.metadata;
             if graphs.insert(Arc::as_ptr(&v.graph)) {
-                bytes += v.estimated.graph;
+                let storage = v.graph.estimated_storage();
+                bytes += storage.private_bytes + std::mem::size_of_val(storage.shared.as_ref());
+                for &(id, size) in storage.shared.iter() {
+                    if graph_parts.insert(id) {
+                        bytes += size;
+                    }
+                }
             }
             if banks.insert(Arc::as_ptr(&v.pools)) {
                 bytes += v.pools.capacity() * size_of::<Pool>()
@@ -449,16 +457,32 @@ mod tests {
                 let index = i / 2 % pools.len();
                 pools[index].reserve0 = (1200000 + i).to_string().parse().unwrap();
             }
-            if i % 3 == 0 {
+            if i % 5 == 0 {
+                // Sparse edits retain only part of the previous graph.
+                let pool = &mut Arc::make_mut(&mut next.pools)[0];
+                pool.token1 = format!("new-token-{i}");
+                next.graph = Arc::new(previous.graph.update(&next.pools).unwrap().unwrap());
+            } else if i % 7 == 0 {
+                // A rebuild with equal values shares no graph allocations.
+                next.graph = Arc::new(xone_routing::Graph::build(&next.pools).unwrap());
+            } else if i % 3 == 0 {
                 next.graph = Arc::new((*next.graph).clone());
             }
             let next = next.shared(Some(previous)).unwrap();
+            assert_eq!(
+                Arc::ptr_eq(&next.graph, &previous.graph),
+                Arc::ptr_eq(
+                    &next.estimated.graph.shared,
+                    &previous.estimated.graph.shared
+                )
+            );
             if held.len() > 5 {
                 held.remove(i % held.len());
             }
             ledger.sweep(&published);
             let before = recount(&held);
             assert_eq!(ledger.stats(&chain).chain_bytes, before);
+            let allocations = ledger.chains[&chain].charges.len();
             let tight = QuoteViewBudget {
                 total_bytes: before,
                 ..budget
@@ -468,6 +492,7 @@ mod tests {
                 "QUOTE_VIEW_BUDGET_EXHAUSTED"
             );
             assert_eq!(ledger.total_bytes, before);
+            assert_eq!(ledger.chains[&chain].charges.len(), allocations);
             ledger.admit(&next, budget).unwrap();
             held.push(next);
             assert_eq!(ledger.total_bytes, recount(&held));

@@ -4,6 +4,7 @@ use xone_routing::{search, Budget};
 use xone_state_replica::{QuoteView, QuoteViewBudget, Replica};
 
 const CHAIN: &str = "evm:31337";
+const OTHER: &str = "evm:31338";
 const POOLS: usize = 1024;
 
 fn replica(byte_limit: usize) -> (Replica, Snapshot) {
@@ -21,7 +22,10 @@ fn replica(byte_limit: usize) -> (Replica, Snapshot) {
         .collect();
     bank.reference.scope_hash = scope_hash(&bank.pools).unwrap();
     let r = Replica::with_quote_view_budget(
-        vec![(CHAIN.into(), "chain-parser-go".into(), 1)],
+        vec![
+            (CHAIN.into(), "chain-parser-go".into(), 1),
+            (OTHER.into(), "chain-parser-go".into(), 1),
+        ],
         QuoteViewBudget {
             per_chain_bytes: byte_limit,
             ..QuoteViewBudget::default()
@@ -58,11 +62,16 @@ fn commit(r: &Replica, bank: &mut Snapshot, reserve: u64, drain_last: bool) {
 fn check_quote(view: &QuoteView, reserve: u64) {
     assert!(view.is_valid());
     assert_eq!(view.pools.len(), POOLS);
+    check_direction(view, "T0", "T1", 1_000_000, reserve);
+    check_direction(view, "T1", "T0", reserve, 1_000_000);
+}
+
+fn check_direction(view: &QuoteView, from: &str, to: &str, reserve_in: u64, reserve_out: u64) {
     let quote = search(
         &view.graph,
         &view.pools,
-        "T0",
-        "T1",
+        from,
+        to,
         &"10000".parse().unwrap(),
         Budget {
             max_hops: 1,
@@ -73,7 +82,7 @@ fn check_quote(view: &QuoteView, reserve: u64) {
     )
     .unwrap();
     let net = 10_000 * 997;
-    let expected = net * reserve / (1_000_000 * 1000 + net);
+    let expected = net * reserve_out / (reserve_in * 1000 + net);
     assert_eq!(quote.candidates.len(), 1);
     assert_eq!(quote.candidates[0].edges[0].pool_id, view.pools[0].pool_id);
     assert_eq!(
@@ -150,4 +159,124 @@ fn pinned_large_graph_exhausts_only_its_own_replica_until_readers_release() {
     let recovered = slow.quote_view(CHAIN).unwrap();
     assert_eq!(recovered.reference, bank.reference);
     check_quote(&recovered, 1_400_000);
+}
+
+#[test]
+fn pinned_graph_shares_unchanged_lists_but_cannot_subsidize_a_full_replacement() {
+    let (probe, mut sample) = replica(usize::MAX);
+    let first = probe.quote_view(CHAIN).unwrap();
+    let base = probe.quote_view_stats(CHAIN).unwrap().chain_bytes;
+    commit(&probe, &mut sample, 1_000_000, true);
+    let second = probe.quote_view(CHAIN).unwrap();
+    assert!(!Arc::ptr_eq(&first.graph, &second.graph));
+    let pair = probe.quote_view_stats(CHAIN).unwrap().chain_bytes;
+
+    // Derive a ceiling from independently retained versions. Discount the
+    // existing pool sharing, then only the inline bytes of shared outgoing
+    // edges. Whole-graph charging cannot meet this bound.
+    let unchanged = &first.pools[..POOLS - 1];
+    assert!(unchanged
+        .iter()
+        .zip(second.pools.iter())
+        .all(|(a, b)| a.shares_storage(b)));
+    let payloads: usize = unchanged
+        .iter()
+        .map(|pool| {
+            std::mem::size_of::<xone_domain::PoolData>() + serde_json::to_vec(pool).unwrap().len()
+        })
+        .sum();
+    let edges: usize = first
+        .graph
+        .adjacency
+        .iter()
+        .filter_map(|(key, list)| {
+            second
+                .graph
+                .adjacency
+                .get(key)
+                .filter(|other| Arc::ptr_eq(list, other))
+                .map(|v| v.len())
+        })
+        .sum();
+    assert!(edges >= POOLS);
+    drop(first);
+    let drained = probe.quote_view_stats(CHAIN).unwrap().chain_bytes;
+    let whole = base + drained - payloads;
+    let limit = whole - edges * std::mem::size_of::<xone_routing::Edge>();
+    println!("pools={POOLS} shared_edges={edges} base={base} drained={drained} shared_payloads={payloads} whole={whole} limit={limit} pair={pair}");
+    assert!(pair <= limit && pair > base && pair > drained);
+    drop(second);
+    assert_eq!(probe.quote_view_stats(CHAIN).unwrap().chain_bytes, 0);
+
+    let (r, mut bank) = replica(limit);
+    let mut other = bank.clone();
+    other.reference.block.chain_key = OTHER.into();
+    for pool in &mut other.pools {
+        pool.chain_key = OTHER.into();
+    }
+    other.reference.scope_hash = scope_hash(&other.pools).unwrap();
+    r.install_baseline(other).unwrap();
+    let peer = r.quote_view(OTHER).unwrap();
+    let peer_bytes = r.quote_view_stats(OTHER).unwrap().chain_bytes;
+    let old = r.quote_view(CHAIN).unwrap();
+    check_quote(&old, 1_000_000);
+    commit(&r, &mut bank, 1_000_000, true);
+    let new = r.quote_view(CHAIN).unwrap();
+    check_quote(&new, 1_000_000);
+    assert!(!old.is_valid());
+    let tail = &bank.pools[POOLS - 1];
+    for (from, to) in [(&tail.token0, &tail.token1), (&tail.token1, &tail.token0)] {
+        assert_eq!(old.graph.edges_between(from, to).count(), 1);
+        assert_eq!(new.graph.edges_between(from, to).count(), 0);
+        assert_eq!(
+            old.graph.incoming_edges(to).len(),
+            new.graph.incoming_edges(to).len() + 1
+        );
+    }
+    let duplicate = r.quote_view(CHAIN).unwrap();
+    assert!(Arc::ptr_eq(&duplicate, &new));
+    drop(new);
+    let live = r.quote_view_stats(CHAIN).unwrap();
+    assert_eq!((live.chain_views, live.chain_bytes), (2, pair));
+    drop(duplicate);
+    assert_eq!(r.quote_view_stats(CHAIN).unwrap().chain_bytes, base);
+
+    // Replace every pool identity while preserving the same graph size.
+    bank.pools[POOLS - 1].reserve0 = "1000000".parse().unwrap();
+    for (index, pool) in bank.pools.iter_mut().enumerate() {
+        pool.pool_id = format!("0x{:040x}", POOLS + index + 1);
+    }
+    bank.reference.online_generation += 1;
+    bank.reference.journal_seq += 1;
+    bank.reference.scope_hash = scope_hash(&bank.pools).unwrap();
+    r.install_baseline(bank.clone()).unwrap();
+    assert_eq!(
+        r.quote_view(CHAIN).unwrap_err().0,
+        "QUOTE_VIEW_BUDGET_EXHAUSTED"
+    );
+    let failed = r.quote_view_stats(CHAIN).unwrap();
+    assert_eq!(
+        (
+            failed.chain_views,
+            failed.chain_bytes,
+            failed.chain_rejected
+        ),
+        (1, base, 1)
+    );
+    assert_eq!(failed.total_bytes, base + peer_bytes);
+    assert_eq!(r.quote_view_stats(OTHER).unwrap().chain_rejected, 0);
+    check_quote(&peer, 1_000_000);
+    drop(old);
+    assert_eq!(r.quote_view_stats(CHAIN).unwrap().chain_bytes, 0);
+    let recovered = r.quote_view(CHAIN).unwrap();
+    assert_eq!(recovered.reference, bank.reference);
+    check_quote(&recovered, 1_000_000);
+    let retry = r.quote_view_stats(CHAIN).unwrap();
+    println!(
+        "full_replacement={} rejected={}",
+        retry.chain_bytes, retry.chain_rejected
+    );
+    assert!(retry.chain_bytes + base > limit);
+    drop((peer, recovered));
+    assert_eq!(r.quote_view_stats(CHAIN).unwrap().total_bytes, 0);
 }

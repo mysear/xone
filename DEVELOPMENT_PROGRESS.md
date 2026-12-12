@@ -33,7 +33,7 @@
 | Rust 公共检查点维护（§10.5、WP08） | [自动回收](chain-parser-rust/crates/solana-ingest/src/service_checkpoint_reclaim.rs) 在发布前检查当前引用、候选保护和远端备份，优先恢复中断操作。每次最多处理一个对象，保留多存储证书对象。 |
 | 公共快照传输（§10.5、WP08） | [分片清单](chain-parser-rust/crates/kafka-transport/src/checkpoint.rs) 支持逐片和整体校验，旧版快照再次发布复用已有摘要。[可用声明](chain-parser-rust/crates/kafka-transport/src/checkpoint/notice.rs) 随同代下一次规范日志事务提交。 |
 | 解码失败取证（§17.1、WP06） | [Go 发布器](chain-parser-go/internal/service/decoder_publisher.go) 独立向 `deadletter.decoder.v1` 发送隔离事件元数据与原件位置，持久化确认，重试保留事件键，独立于在线水位。 |
-| Router 副本扩容（WP09） | [QuoteView](dex-router/crates/state-replica/src/lib.rs) 已有不可变视图和图共享。池状态与顶层索引的完整增量共享、慢请求持有旧版本的总内存预算属于规模化前工作，随 Router 计算侧推进。 |
+| Router 副本扩容（WP09） | [QuoteView](dex-router/crates/state-replica/src/lib.rs) 按池共享未变载荷，图索引局部更新。[报价预算](dex-router/crates/state-replica/src/retention.rs) 限制单链及全副本的持有版本数和估算字节，链内按实际共享的图分配去重。发布仍校验全量池，规模化前需实测内存峰值和发布延迟。 |
 
 第 1 阶段的主网组合保留现有 **13/16** 记录。解析封版待办可同轮并行，最后用同一候选版本集中复验。
 
@@ -1809,6 +1809,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 [四组繁忙和恢复报价](integration/artifacts/local/quote-round194.y8FQyD/arb-a/report.json)共 8 份，36 笔候选、64 条兑换腿。繁忙时完成 3 笔计价，返回 `SIMULATION_BUSY` 与 `PRICING_INTERRUPTED`。恢复后请求和视图摘要保持一致，重新询费 6 笔，达到次数上限后返回 `SIMULATION_LIMIT` 与 `PRICING_INTERRUPTED`。双向 ExactIn 扣费后到账 2989245、2989259，ExactOut 含费支出 3010824、3010812。所有结果均保留实际计价候选中净额最优的整单。独立验收复算交易数据、逐腿金额和费用，并确认前端拒绝 8 份篡改。
 
 [原单路径](integration/artifacts/local/quote-round194.y8FQyD/arb-legacy/report.json) 12 份、20 笔，[原拆单](integration/artifacts/local/quote-round194.y8FQyD/arb-split/report.json) 12 份、132 笔均通过。16 次预算下四组已执行最佳毛额与[整数域对照](integration/artifacts/local/quote-round194.y8FQyD/bound.json)一致，单次预算仍存在差距。[Rust 专项](integration/artifacts/local/quote-round194.y8FQyD/tests194.log) 12 项通过，默认忽略的驱动在[争用回放](integration/artifacts/local/quote-round194.y8FQyD/aarb194.log)中单独通过。独立审查与验收通过。所有合约执行均在本地，使用测试价本和模拟 L1 费用，未广播交易。
+
+### 最佳兑换量第六十六轮（2026-12-13）
+
+修复慢报价持有旧视图时，局部更新也按两张完整图计费的问题。[图存储估算](dex-router/crates/routing/src/storage.rs) 按实际分配区分共享与独立重建的内容。[副本](dex-router/crates/state-replica/src/retention.rs) 在链内对同一份正反向邻接列表、拓扑、来源集合及池顺序只计一次，最后一个引用释放后清账。索引键值和分项数组仍按图估算。此处验证的是报价准入额度，未测进程 RSS。
+
+[1,024 池对照](dex-router/crates/state-replica/tests/large_graph_pressure.rs) 让一个池失去流动性，确认两版共享 2,045 条出边。各自从两个单版本估算之和扣除共享池载荷和共享出边内联大小，得到各版测试上限。[旧版 b545c43a](integration/artifacts/local/quote-round195.tbJHqN/abase195.log) 计费 18,028,026 字节，超过上限 17,815,346。[本轮](integration/artifacts/local/quote-round195.tbJHqN/asuite195.log) 计费 16,388,337 字节，低于上限 17,799,549。同一额度下整图替换被拒一次，另一链正常报价，释放旧读者后可重新准入，全部释放后计费归零。
+
+统一回归 279 项通过、8 项默认忽略。[四组离线回放](integration/artifacts/local/quote-round195.tbJHqN/agrid195.log) 单独通过，56 个固定 EVM 请求及 16 个本地 Bank 请求各跑报价和计划两种模式，[比对](integration/artifacts/local/quote-round195.tbJHqN/acompare195.log) 金额、交易边界、路由、分配和快照一致。现场验收留待后续。
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

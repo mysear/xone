@@ -1,6 +1,8 @@
 mod bpt_wallets;
 #[cfg(test)]
 mod graph_storage;
+mod storage;
+pub use storage::GraphStorage;
 pub mod exact_out;
 mod shared_vault;
 mod split_capacity;
@@ -221,64 +223,6 @@ impl PoolTopology {
     }
 }
 impl Graph {
-    /// Estimate the indexes, excluding edge lists and admission errors.
-    /// Count shared allocations in full for each distinct graph. B-tree node
-    /// slack, hash table padding and allocator overhead are omitted.
-    pub fn estimated_pool_index_bytes(&self) -> usize {
-        use std::mem::size_of;
-        let strings = |items: &Vec<String>| {
-            items.iter().fold(
-                items.capacity().saturating_mul(size_of::<String>()),
-                |n, s| n.saturating_add(s.capacity()),
-            )
-        };
-        // Order entries have a cached hash and a lookup slot per pool.
-        let order_slots = self
-            .pool_order
-            .capacity()
-            .saturating_mul(size_of::<String>() + 2 * size_of::<usize>());
-        let mut bytes = self
-            .chain_key
-            .capacity()
-            .saturating_add(order_slots)
-            .saturating_add(std::mem::size_of_val(self.pool_order.as_ref()))
-            .saturating_add(
-                self.adjacency
-                    .len()
-                    .saturating_mul(size_of::<(String, Arc<Vec<Edge>>)>()),
-            );
-        for id in self.pool_order.iter() {
-            bytes = bytes.saturating_add(id.capacity());
-        }
-        // Outgoing token text is already charged alongside its edge list.
-        for target in self.incoming.keys() {
-            bytes = bytes
-                .saturating_add(size_of::<(String, Arc<Vec<(String, Edge)>>)>())
-                .saturating_add(target.capacity());
-        }
-        for (id, topology) in self.topologies.iter() {
-            bytes = bytes
-                .saturating_add(size_of::<(String, Arc<PoolTopology>)>())
-                .saturating_add(id.capacity())
-                .saturating_add(size_of::<PoolTopology>())
-                .saturating_add(topology.protocol.capacity())
-                .saturating_add(topology.token_behavior.capacity())
-                .saturating_add(strings(&topology.tokens));
-        }
-        for (id, sources) in self.pool_sources.iter() {
-            bytes = bytes
-                .saturating_add(size_of::<(String, Arc<BTreeSet<String>>)>())
-                .saturating_add(id.capacity())
-                .saturating_add(size_of::<BTreeSet<String>>());
-            for source in sources.iter() {
-                bytes = bytes
-                    .saturating_add(size_of::<String>())
-                    .saturating_add(source.capacity());
-            }
-        }
-        bytes
-    }
-
     pub fn build(pools: &[Pool]) -> Result<Self> {
         Ok(Self::default().update(pools)?.unwrap_or_default())
     }

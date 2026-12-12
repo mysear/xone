@@ -11,6 +11,69 @@ fn pool(id: &str, from: &str, to: &str) -> Pool {
 }
 
 #[test]
+fn graph_storage_identifies_shared_allocations_not_equal_contents() {
+    fn allocations(graph: &Graph) -> BTreeMap<usize, usize> {
+        let estimate = graph.estimated_storage();
+        assert!(estimate.private_bytes >= std::mem::size_of::<Graph>());
+        let map: BTreeMap<_, _> = estimate.shared.iter().copied().collect();
+        assert_eq!(map.len(), estimate.shared.len());
+        assert!(map.values().all(|bytes| *bytes > 0));
+        map
+    }
+
+    let mut pools = [pool("ab", "A", "B"), pool("cd", "C", "D")];
+    let first = Graph::build(&pools).unwrap();
+    let old = allocations(&first);
+    // Order, two topologies, two source sets, four lists in each direction.
+    assert_eq!(old.len(), 13);
+    pools[0].token1 = "E".into();
+    let next = first.update(&pools).unwrap().unwrap();
+    let new = allocations(&next);
+    let common: BTreeSet<_> = old
+        .keys()
+        .filter(|id| new.get(*id) == old.get(*id))
+        .copied()
+        .collect();
+    let expected = [
+        Arc::as_ptr(&first.pool_order).addr(),
+        Arc::as_ptr(&first.topologies["cd"]).addr(),
+        Arc::as_ptr(&first.pool_sources["cd"]).addr(),
+        Arc::as_ptr(&first.adjacency["C"]).addr(),
+        Arc::as_ptr(&first.adjacency["D"]).addr(),
+        Arc::as_ptr(&first.incoming["C"]).addr(),
+        Arc::as_ptr(&first.incoming["D"]).addr(),
+    ];
+    assert_eq!(common, BTreeSet::from(expected));
+    let rebuilt = Graph::build(&pools).unwrap();
+    assert!(allocations(&rebuilt).keys().all(|id| !new.contains_key(id)));
+}
+
+#[test]
+fn aliased_outgoing_bucket_does_not_duplicate_or_replace_incoming_charge() {
+    let mut graph = Graph::build(&[pool("ab", "A", "B")]).unwrap();
+    let first = graph.estimated_storage();
+    graph
+        .adjacency
+        .insert("alias".into(), graph.adjacency["A"].clone());
+    let aliased = graph.estimated_storage();
+    assert_eq!(first.shared, aliased.shared);
+    assert!(first.private_bytes < aliased.private_bytes);
+
+    let bytes = |graph: &Graph, estimate: &GraphStorage| {
+        let incoming = Arc::as_ptr(&graph.incoming["B"]).addr();
+        estimate
+            .shared
+            .iter()
+            .find(|(id, _)| *id == incoming)
+            .unwrap()
+            .1
+    };
+    let before = bytes(&graph, &aliased);
+    Arc::make_mut(graph.incoming.get_mut("B").unwrap()).reserve(32);
+    assert!(bytes(&graph, &graph.estimated_storage()) > before);
+}
+
+#[test]
 fn changed_pool_preserves_order_and_untouched_topology() {
     let mut pools = [pool("ab", "A", "B"), pool("ac", "A", "C")];
     let first = Graph::build(&pools).unwrap();
