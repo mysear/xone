@@ -7,7 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from bank_grid_parity import GENERATIONS, QUOTE_VIEW, SNAPSHOT, canonical, validate_grid
+from bank_grid_parity import GENERATIONS, QUOTE_VIEW, SNAPSHOT, canonical, inventory, validate_grid
 
 
 def verify_generations(grid, snapshot):
@@ -48,6 +48,41 @@ def verify_generations(grid, snapshot):
             raise AssertionError(f'wrong generation for v{version}')
 
 
+def verify_inventory(report, snapshot):
+    pools = {pool['pool_id']: pool for pool in snapshot['pools']}
+    expected = {(pool['protocol'], pool_id, kind, zero) for pool_id, pool in pools.items()
+                for kind in ('EXACT_IN', 'EXACT_OUT') for zero in (True, False)}
+    cells, mixed = report['single_pool_cells'], report['mixed_route_indices']
+    if (report['scope'] != 'SOLANA_LOCALNET_NATIVE_MATH' or report['production'] is not False
+            or report['sbf_executed'] is not False or report['matched_cells'] != 12
+            or len(cells) != 12 or len(mixed) != 4
+            or sorted([c['row_index'] for c in cells] + mixed) != list(range(16))):
+        raise AssertionError('wrong local Bank coverage or scope')
+    for cell in cells:
+        row = report['rows'][cell['row_index']]
+        hop, = row['hops']
+        proof = hop['proof']
+        key = (cell['protocol'], cell['pool_id'], cell['kind'], cell['zero_for_one'])
+        if (key != (proof['protocol'], proof['pool_id'], row['kind'], proof['zero_for_one'])
+                or not cell['amounts'] == cell['reference'] == [proof['amount_in'], proof['amount_out']]
+                or cell['deltas'] != ['0', '0']):
+            raise AssertionError('cell does not match native swap')
+        expected.remove(key)
+    if expected or any(len(report['rows'][i]['hops']) != 2 for i in mixed):
+        raise AssertionError('incomplete Bank matrix')
+    # Fixed-template hashing normally rejects duplicate requests before the
+    # inventory stage. Exercise a duplicate after native matching in isolation.
+    cases = report['rows'].copy()
+    cases[cells[0]['row_index']] = cases[cells[1]['row_index']]
+    try:
+        inventory(cases, pools)
+    except ValueError as exc:
+        if 'duplicate local Bank cell' not in str(exc):
+            raise
+    else:
+        raise AssertionError('accepted duplicate protocol/mode/direction')
+
+
 def verify(directory, name, grid, snapshot, *, expected_error=None):
     source = directory / f'{name}.json'
     output = directory / f'{name}.result.json'
@@ -68,6 +103,7 @@ def verify(directory, name, grid, snapshot, *, expected_error=None):
             valid = valid and expected_error in json.dumps(errors)
     if not valid:
         raise AssertionError((name, run.returncode, str(errors)[:800]))
+    return report
 
 
 def main():
@@ -83,7 +119,8 @@ def main():
                  and len(row['response']['routes'][0]['edges']) == 2)
     with TemporaryDirectory() as temp:
         directory = Path(temp)
-        verify(directory, 'baseline', grid, snapshot)
+        baseline = verify(directory, 'baseline', grid, snapshot)
+        verify_inventory(baseline, json.loads(snapshot.read_bytes()))
 
         altered = deepcopy(grid)
         views = altered['rows'][mixed]['response']['protocolViewIds']
@@ -141,9 +178,20 @@ def main():
         forged = str(int(quote['grossBuyAmount']) + 1)
         quote['grossBuyAmount'] = route['amount_out'] = route['path']['amount_out'] = forged
         quote['quality']['singleRouteBaseline']['grossBuyAmount'] = forged
-        verify(directory, 'output', altered, snapshot, expected_error=forged_error)
+        failed = verify(directory, 'output', altered, snapshot, expected_error=forged_error)
+        if (failed['matched_cells'] != 11 or len(failed['mixed_route_indices']) != 4
+                or any(c['row_index'] == single[0] for c in failed['single_pool_cells'])):
+            raise AssertionError('failed swap counted in native coverage')
 
         if plans:
+            altered = deepcopy(grid)
+            row = altered['rows'][single[0]]
+            plan = row['execution_plan']
+            plan['min_buy_amount'] = row['response']['minBuyAmount'] = '0'
+            plan['plan_hash'] = row['response']['planHash'] = canonical(
+                {k: v for k, v in plan.items() if k != 'plan_hash'})
+            verify(directory, 'rehashed-minimum', altered, snapshot, expected_error='wrong slippage minimum')
+
             altered = deepcopy(grid)
             row = altered['rows'][mixed]
             row['response']['maxSellAmount'] = row['execution_plan']['max_sell_amount'] = row['request']['maxSellAmount']
@@ -185,7 +233,7 @@ def main():
             altered = deepcopy(grid)
             altered['rows'][mixed]['execution_plan'] = {}
             verify(directory, 'mixed-mode', altered, snapshot, expected_error='unexpected plan in estimate grid')
-    print(f'Verified 16 local Bank quotes and rejected {18 if plans else 10} isolated mutations.')
+    print(f'Verified 12 local Bank cells, 4 mixed routes and rejected {20 if plans else 11} isolated mutations.')
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ import sys
 
 from bank_grid_oracle import Oracle
 from grid_parity import INVALID, digest, read, require
+from quote_window_coverage import QUOTE_DIRECTIONS
 
 
 # Canonical snapshot and request inventory. The latter includes the source of
@@ -195,6 +196,9 @@ def compare(row, snapshot, pools, oracle, case, generation):
     if 'execution_plan' in row:
         bind_plan(req, row['response'], row['execution_plan'])
         case['plan_hash'] = row['execution_plan']['plan_hash']
+        if req['kind'] == 'EXACT_IN':
+            minimum = int(actual[-1]) * (10000 - req['slippageBps']) // 10000
+            require(row['response']['minBuyAmount'] == str(minimum), 'wrong slippage minimum')
     exact_out = req['kind'] == 'EXACT_OUT'
     # Drive each subsequent call from the independent result. Never use the
     # intermediate Router leg as an input to the reference.
@@ -213,10 +217,37 @@ def compare(row, snapshot, pools, oracle, case, generation):
     require(actual == reference, 'native amount mismatch')
 
 
+def inventory(cases, pools):
+    """Index only matched direct swaps, never individual legs of mixed routes."""
+    cells, mixed = {}, []
+    for case in cases:
+        if 'error' in case:
+            continue
+        hops = case['hops']
+        if len(hops) == 2:
+            require(hops[0]['edge']['protocol'] != hops[1]['edge']['protocol'],
+                    'expected a cross-protocol route')
+            mixed.append(case['index'])
+            continue
+        hop, = hops
+        edge = hop['edge']
+        key = (edge['protocol'], edge['pool_id'], case['kind'], edge['zero_for_one'])
+        require(key not in cells, f'duplicate local Bank cell {key}')
+        cells[key] = dict(protocol=key[0], pool_id=key[1], kind=key[2], zero_for_one=key[3],
+                          row_index=case['index'], amounts=case['amounts'],
+                          reference=case['reference'], deltas=case['deltas'])
+    expected = [(pool['protocol'], pool['pool_id'], kind, zero)
+                for pool in sorted(pools.values(), key=lambda p: p['protocol'])
+                for kind, zero in QUOTE_DIRECTIONS]
+    require(cells.keys() <= set(expected), 'unexpected local Bank cell')
+    return [cells[key] for key in expected if key in cells], mixed
+
+
 def evaluate(bank, snapshot_path):
     errors, cases = [], []
     report = dict(scope='SOLANA_LOCALNET_NATIVE_MATH', production=False, freshness_claimed=False,
-                  sbf_executed=False, rows=cases, errors=errors, matched_rows=0, matched_hops=0)
+                  sbf_executed=False, rows=cases, errors=errors, matched_rows=0, matched_hops=0,
+                  matched_cells=0, single_pool_cells=[], mixed_route_indices=[])
     try:
         grid, report['grid_sha256'] = read(bank)
         snapshot, report['snapshot_sha256'] = read(snapshot_path)
@@ -236,9 +267,12 @@ def evaluate(bank, snapshot_path):
             except FAILURES as exc:
                 case['error'] = str(exc)
                 errors.append(f'{index}: {exc}')
+        cells, mixed = inventory(cases, pools)
+        report.update(matched_cells=len(cells), single_pool_cells=cells, mixed_route_indices=mixed)
     except FAILURES as exc:
         errors.append(str(exc))
-    if (report['matched_rows'], report['matched_hops']) != (16, 20):
+    if (report['matched_rows'], report['matched_hops'], report['matched_cells'],
+            len(report['mixed_route_indices'])) != (16, 20, 12, 4):
         errors.append('incomplete local Bank grid')
     return report
 
@@ -252,7 +286,8 @@ def main():
         result = evaluate(args.bank, args.snapshot)
         json.dump(result, stream, indent=2)
         stream.write('\n')
-    print(json.dumps({k: result[k] for k in ('scope', 'matched_rows', 'matched_hops', 'errors')}))
+    print(json.dumps({k: result[k] for k in ('scope', 'matched_rows', 'matched_hops',
+                                             'matched_cells', 'errors')}))
     return int(bool(result['errors']))
 
 

@@ -1047,6 +1047,107 @@ class DifferentialTests(unittest.TestCase):
     def test_matching_quote_requires_full_input_consumption(self):
         with self.assertRaises(VerificationError):process.compare_quote({'grossBuyAmount':'100','netBuyAmountEstimate':None,'consumedIn':'999999','refund':'1'},{'pool_gross':100,'recipient_token_delta':100})
 
+class QuoteGridTests(unittest.TestCase):
+    def setUp(self):
+        self.pool = {'pool': 'P', 'mint_a': 'A', 'mint_b': 'B'}
+        self.fixture = SimpleNamespace(label='cpmm', manifest={'pool': self.pool, 'catalog_row': {'address': 'SBF'}}, slot=9,
+                                       block={'blockhash': 'H', 'previousBlockhash': 'G', 'blockTime': 10})
+        self.protocol = process.SPECS['cpmm'][1]
+        self.reference = {'block': {'chain_key': process.CHAIN, 'number_or_slot': 9, 'hash': 'H',
+                                    'parent_hash': 'G', 'timestamp_ms': 10000}}
+        self.status = {'quote_view_id': process.canonical_json_digest(self.reference), 'graph_version': 1}
+        self.baseline = {'reference': self.reference, 'pools': [{'pool_id': 'P', 'token0': 'A', 'token1': 'B',
+                                                               'protocol': self.protocol, 'adapter_version': 'v1'}]}
+        self.native = {'controlled_net_recipient_verified': True,
+                       'cases': [{}, {'required_input_raw': 123, 'net_recipient_raw_delta': 15000}]}
+        self.rows = {'address_free_quotes': [self.row(direction, False) for direction in (True, False)],
+                     'address_free_exact_out_quotes': [self.row(direction, True) for direction in (True, False)]}
+
+    @staticmethod
+    def http(body):
+        raw = json.dumps(body).encode()
+        return {'http_status': 200, 'body': body, 'body_sha256': process.digest(raw),
+                'raw_body_base64': base64.b64encode(raw).decode()}
+
+    def row(self, direction, exact_out):
+        request = process.quote_grid_request(self.pool, direction, exact_out)
+        sold = '123' if exact_out else '1000000'
+        path = {'tokens': [request['sellToken'], request['buyToken']], 'amount_in': sold, 'amount_out': '15000',
+                'edges': [{'pool_id': 'P', 'protocol': self.protocol, 'zero_for_one': direction, 'to': request['buyToken']}]}
+        q = dict(request, estimateOnly=True, snapshotRef=copy.deepcopy(self.reference), refund='0', grossBuyAmount='15000')
+        q.update(quoteViewId=self.status['quote_view_id'], graphVersion=self.status['graph_version'])
+        q['protocolViewIds'] = {self.protocol + '@v1': 'a' * 64}
+        q['verification'] = {'level': 'INDICATIVE', 'success': False, 'reason': 'AMOUNT_ESTIMATE'}
+        if exact_out:
+            hop = dict(poolId='P', tokenIn=request['sellToken'], tokenOut=request['buyToken'],
+                       amountIn=sold, amountDelivered='15000', inputUnit='token-atom', outputUnit='token-atom')
+            q.update(requiredSellAmount=sold, minBuyAmount='15000', outputSurplus='0', intermediateSurplus={},
+                     inputBudget='1000000', unusedInputBudget='999877',
+                     routeSettlements=[dict(routeIndex=0, hops=[hop], targetOutput='15000', outputSurplus='0')],
+                     routes=[dict(path, amounts=[sold, '15000'], factory='SBF')])
+            return {'request': request, 'response': self.http(q), 'native_amount_in': 123}
+        q.update(consumedIn=sold, routes=[{'path': path, 'amount_in': sold, 'amount_out': '15000'}])
+        return {'request': request, 'response': self.http(q), 'native_amount_out': 15000}
+
+    def verify(self, records):
+        with patch.object(process, 'run_native', return_value=self.native) as replay:
+            process.quote_grid_rows(self.fixture, self.baseline, self.native, None, status=self.status,
+                                    bound_grid=False, recorded=records)
+            self.assertEqual([(call.kwargs['a_to_b'], call.kwargs['exact_out']) for call in replay.call_args_list],
+                             [(False, None), (True, 15000), (False, 15000)])
+
+    def test_rechecks_raw_http_inventory_and_native_execution(self):
+        self.verify(self.rows)
+        for change in (lambda pair: pair.pop(), lambda pair: pair.reverse(),
+                       lambda pair: pair[0]['request'].update(caller='extra'),
+                       lambda pair: pair[1].update(native_amount_out=14999),
+                       lambda pair: pair[0]['response']['body'].update(estimateOnly=False),
+                       lambda pair: pair[0].update(bound={})):
+            rows = copy.deepcopy(self.rows)
+            change(rows['address_free_quotes'])
+            with self.assertRaises(VerificationError):
+                self.verify(rows)
+
+    def test_rehashed_wrong_bank_pool_direction_or_atom_fails(self):
+        rows = copy.deepcopy(self.rows)
+        row = rows['address_free_quotes'][0]
+        body = row['response']['body']
+        body['routes'][0]['amount_out'] = '14999'
+        row['response'] = self.http(body)
+        with self.assertRaises(VerificationError):
+            self.verify(rows)
+        for change in (lambda q: q['snapshotRef']['block'].update(hash='X'),
+                       lambda q: q.update(quoteViewId='f' * 64),
+                       lambda q: q.update(graphVersion=2),
+                       lambda q: q.update(protocolViewIds={self.protocol + '@v1': 'b' * 64}),
+                       lambda q: q.update(protocolViewIds={self.protocol + '@v2': 'a' * 64}),
+                       lambda q: q['routes'][0]['edges'][0].update(pool_id='Q'),
+                       lambda q: q['routes'][0]['edges'][0].update(zero_for_one=True),
+                       lambda q: q['routes'][0]['tokens'].reverse(),
+                       lambda q: q['routes'][0].update(amounts=['124', '15000']),
+                       lambda q: q['routes'][0].update(factory='OTHER'),
+                       lambda q: q['routeSettlements'][0]['hops'][0].update(amountDelivered='15001'),
+                       lambda q: q.update(inputBudget='999999'),
+                       lambda q: q.update(unusedInputBudget='999878'),
+                       lambda q: q.update(intermediateSurplus={'B': '1'}),
+                       lambda q: q.update(requiredSellAmount='124'),
+                       lambda q: q.update(grossBuyAmount='15001')):
+            rows = copy.deepcopy(self.rows)
+            row = rows['address_free_exact_out_quotes'][1]
+            body = row['response']['body']
+            change(body)
+            row['response'] = self.http(body)
+            with self.assertRaises(VerificationError):
+                self.verify(rows)
+        self.status['quote_view_id'] = 'f' * 64
+        with self.assertRaisesRegex(VerificationError, 'router-view'):
+            self.verify(self.rows)
+        self.baseline['reference']['block']['timestamp_ms'] += 1
+        self.status['quote_view_id'] = process.canonical_json_digest(self.reference)
+        with self.assertRaisesRegex(VerificationError, 'fixed-block'):
+            self.verify(self.rows)
+
+
 class BinaryFreezeTests(unittest.TestCase):
     def test_three_cases_must_use_the_same_normal_binary_pair(self):
         case={'binaries':{'parser':{'sha256':'a'*64},'router':{'sha256':'b'*64}},'binary_source_changed_during_case':{'parser':False,'router':False}}

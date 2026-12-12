@@ -59,7 +59,24 @@ python3.11 integration/tools/acceptance/bank_grid_test.py "$out/bank.json" \
   "$XONE_LOCAL_BANK_REPORTS/restarted-snapshot.json"
 ```
 
-固定请求、快照和视图通过摘要绑定。ExactIn 从输入逐跳向后计算，ExactOut 从目标输出逐跳反推。报告保存参考程序和调用输入、结果的摘要，核对 12 个单池格与 4 条双跳路径的各段金额和模拟金库增减。覆盖 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools。仅验证本地原生数学，未执行 SBF、CPI 或代币程序，不计入主网 64 格。
+固定请求、快照和视图通过摘要绑定。ExactIn 从输入逐跳向后计算，ExactOut 从目标输出逐跳反推。报告保存参考程序和调用输入、结果的摘要，核对 12 个单池格与 4 条双跳路径的各段金额和模拟金库增减。检查 `matched_cells` 为 12，按 `single_pool_cells` 查看每个池、方向、模式的金额和差值。`mixed_route_indices` 单列双跳路径，不用其中的单跳补格。覆盖 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools。仅验证本地原生数学，未执行 SBF、CPI 或代币程序，不计入主网 64 格。
+
+### Solana 分槽归档与原 SBF 金额对照
+
+先按[固定快照说明](test/source/deployment-catalog/solana-rebuild/README.md)恢复 2026-11-28 的两个归档，设置其中的 `catalog` 和 `bank_directory`。在仓库根目录使用已安装 solders 0.29.0 的 Python 3.11。以下命令将三个池的原始账户和 Clock 交给本地只读 RPC，由常规解析和报价进程生成样本。保留输出目录中的二进制文件以便复核。
+
+```sh
+(cd chain-parser-rust && cargo build --locked --bin chain-parser-rust) &&
+  (cd dex-router && cargo build --locked --bin dex-router)
+out=$(mktemp -d "$PWD/integration/artifacts/local/solana-grid.XXXXXXXX")
+tool=integration/tools/acceptance/r01_public_catalog_solana_process.py
+python3.11 "$tool" run --catalog "$catalog" --bank-directory "$bank_directory" \
+  --clmm-window nearest-three --quote-only --bound-grid --output "$out/bound" &&
+python3.11 "$tool" verify-quote-grid --catalog "$catalog" --bank-directory "$bank_directory" \
+  --bound-grid --input "$out/bound" > "$out/verified.json"
+```
+
+仅核对免地址估算时，两条命令均去掉 `--bound-grid`，使用新的输出目录。三个池分别使用各自的 finalized slot。分槽复验只能证明对应固定输入下的单池金额，不能证明三池同属一个冻结 Bank、跨池最优性或现场时效。
 
 ### 带调用者和收款人的计划回放
 

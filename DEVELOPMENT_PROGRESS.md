@@ -1622,6 +1622,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [报价服务](integration/artifacts/local/quote-round172.jn9TsX/breg172.log)8 组 204 项通过、7 项忽略。[执行组件](integration/artifacts/local/quote-round172.jn9TsX/acomponent172.log)29 项通过、1 项忽略，另通过 95 项互操作、4 项 Python 检查。[前端](integration/artifacts/local/quote-round172.jn9TsX/ball171.log)67 项及浏览器 26、9、69、7 项通过。三服务契约及 11 项 Python 回归通过。Pancake V3 仅验证受控绑定与编码，OP 模板仅做本地单元核验。未签名或广播。主网独立差分仍为 52/64。下一轮按第二阶段退出条件核对剩余计算代码和 Solana 12 格的本地证据，解析现场验收后置。
 
+### 最佳兑换量第四十四轮（2026-12-13）
+
+按 §14.1、§23.1–23.3 增加 [Solana 三协议分槽复验](integration/README.md#solana-分槽归档与原-sbf-金额对照)。在本地使用同一对常规 Parser 和 Router 构建，读取 2026-11-28 归档的账户、Clock 和区块。Raydium CPMM、Raydium CLMM、Orca 分别使用 slot 474982169、474981912、474982187。CLMM 使用当前 tick 附近三个连续数组。[免地址估算](integration/artifacts/local/quote-round173.T4KgvA/final-free-verified.json)与[带地址计划](integration/artifacts/local/quote-round173.T4KgvA/final-bound-verified.json)各覆盖双向 ExactIn、ExactOut 共 12 格，原 SBF 金额差为零。复验计划的付款上限、最低收款、调用者、收款人和执行摘要。原程序运行于受控 LiteSVM，未执行 Router 生成的生产指令，未广播交易。
+
+复审发现改动估算的逐跳交付量、未用预算或报价视图并重算 HTTP 摘要后仍可通过。已复算结算、预算、程序地址和快照视图并重新采集复验。首轮负例启动早于 Orca 文件写完，待三份文件齐全后复跑通过。[常规进程回归](integration/artifacts/local/quote-round173.T4KgvA/creg173.log)79 项和[网格回归](integration/artifacts/local/quote-round173.T4KgvA/cfinalextra173.log)14 项全部通过，含带地址 156 个篡改用例，三服务契约通过。独立审查与验收通过。[本地槽 296](integration/artifacts/local/quote-round173.T4KgvA/alocal173.log)估算和计划各 12 格与 4 条双跳路径，各 20 跳原生数学零差，分别拒绝 11、20 个变异。
+
+三个主网归档属于不同 slot，仍缺同节点冻结 Bank 和独立见证。严格主网覆盖维持 52/64，现场验收后置。下一轮优先核对 Solana 多跳与拆单在原程序下的实际结算和扣费后排名。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

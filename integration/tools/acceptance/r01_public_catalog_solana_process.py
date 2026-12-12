@@ -362,70 +362,107 @@ def pin_binary(source,cache):
     return source,{'source':str(source),'archived_identical_bytes':str(target),'path':str(source),'sha256':h,'bytes':len(raw),'source_mtime_ns':source.stat().st_mtime_ns,'mode':'normal-production-binary; no fixture-parser'}
 
 
-def address_free_quotes(router_url, token, fixture, forward, catalog):
-    reverse = run_native(fixture.manifest, a_to_b=False, catalog=catalog)
-    require(reverse['controlled_net_recipient_verified'], 'normal-reverse-native-execution-failed')
+def quote_grid_request(pool, a_to_b, exact_out):
+    sell, buy = pool['mint_a'], pool['mint_b']
+    if not a_to_b:
+        sell, buy = buy, sell
+    amounts = {'buyAmount': '15000', 'maxSellAmount': '1000000'} if exact_out else {'sellAmount': '1000000'}
+    return {'chainKey': CHAIN, 'kind': 'EXACT_OUT' if exact_out else 'EXACT_IN',
+            'sellToken': sell, 'buyToken': buy, **amounts, 'slippageBps': 50,
+            'verification': 'FAST', 'constraints': {'maxHops': 1}}
+
+
+def check_grid_estimate(request, quote, reference, pool, protocol, program, a_to_b, native):
+    from bank_grid_parity import amounts
+
+    require(native['controlled_net_recipient_verified'] is True, 'grid-native-execution-failed')
+    swap = native['cases'][1]
+    exact_out = request['kind'] == 'EXACT_OUT'
+    amount_in = str(swap['required_input_raw']) if exact_out else request['sellAmount']
+    amount_out = str(swap['net_recipient_raw_delta'])
+    require(quote.get('estimateOnly') is True and 'quoteId' not in quote
+            and quote['snapshotRef'] == reference
+            and all(quote[key] == request[key] for key in ('chainKey', 'kind', 'sellToken', 'buyToken'))
+            and quote['verification'] == {'level': 'INDICATIVE', 'success': False, 'reason': 'AMOUNT_ESTIMATE'}
+            and len(quote['routes']) == 1, 'grid-estimate-binding')
+    route = quote['routes'][0]
+    path = route if exact_out else route['path']
+    expected_edge = {'pool_id': pool['pool'], 'protocol': protocol, 'zero_for_one': a_to_b, 'to': request['buyToken']}
+    require(path['tokens'] == [request['sellToken'], request['buyToken']]
+            and path['edges'] == [expected_edge] and path['edges'][0]['zero_for_one'] is a_to_b,
+            'grid-estimate-path')
+    try:
+        actual = amounts(request, quote, route, path, planned=False)
+    except (ValueError, KeyError, TypeError, IndexError) as error:
+        raise VerificationError(f'grid-estimate-settlement:{error}') from error
+    require(actual == [amount_in, amount_out], 'grid-native-amount-mismatch')
+    if exact_out:
+        require(route.get('factory') == program, 'grid-exact-out-program')
+        return {'native_amount_in': swap['required_input_raw']}
+    return {'native_amount_out': swap['net_recipient_raw_delta']}
+
+
+def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, recorded=None, router_url=None, token=None):
+    """Use a fixed request inventory for both normal HTTP and retained-body replay."""
     pool = fixture.manifest['pool']
-    results = []
-    for native, sell, buy in (
-        (forward, pool['mint_a'], pool['mint_b']),
-        (reverse, pool['mint_b'], pool['mint_a']),
-    ):
-        request = {
-            'chainKey': CHAIN, 'kind': 'EXACT_IN', 'sellToken': sell, 'buyToken': buy,
-            'sellAmount': '1000000', 'slippageBps': 50, 'verification': 'FAST',
-            'constraints': {'maxHops': 1},
-        }
-        response = read_http(router_url + '/v1/quote', token, request, timeout=15)
-        require(response['http_status'] == 200, f'address-free-quote-failed:{sell}:{buy}:{response["http_status"]}')
-        quote = response['body']
-        block = quote['snapshotRef']['block']
-        expected_output = native['cases'][1]['net_recipient_raw_delta']
-        require(block['number_or_slot'] == fixture.slot and block['hash'] == fixture.block['blockhash'],
-                'address-free-quote-fixed-bank-binding')
-        paths = [[edge['pool_id'] for edge in route['path']['edges']] for route in quote['routes']]
-        require(paths == [[pool['pool']]], 'address-free-quote-scope')
-        require(quote.get('estimateOnly') is True and quote['consumedIn'] == request['sellAmount']
-                and quote['refund'] == '0' and quote['grossBuyAmount'] == str(expected_output),
-                f'address-free-quote-native-amount-mismatch:{sell}:{buy}:{expected_output}')
-        results.append({'request': request, 'response': response, 'native_amount_out': expected_output})
-    return results
+    reference = baseline['reference']
+    view = canonical_json_digest(reference)
+    require(status['quote_view_id'] == view and type(status['graph_version']) is int
+            and status['graph_version'] > 0, 'grid-router-view')
+    require(reference['block'] == {'chain_key': CHAIN, 'number_or_slot': fixture.slot,
+            'hash': fixture.block['blockhash'], 'parent_hash': fixture.block['previousBlockhash'],
+            'timestamp_ms': fixture.block['blockTime'] * 1000}, 'grid-fixed-block')
+    protocol = SPECS[fixture.label][1]
+    require(len(baseline['pools']) == 1 and baseline['pools'][0]['protocol'] == protocol
+            and baseline['pools'][0]['pool_id'] == pool['pool']
+            and baseline['pools'][0]['token0'] == pool['mint_a']
+            and baseline['pools'][0]['token1'] == pool['mint_b'], 'grid-baseline-pool')
+    adapter = protocol + '@' + baseline['pools'][0]['adapter_version']
+    protocol_view = None
+    rows = {}
+    for exact_out, key, endpoint in ((False, 'address_free_quotes', '/v1/quote'),
+                                     (True, 'address_free_exact_out_quotes', '/v1/quote-exact-out')):
+        rows[key] = []
+        if recorded is not None:
+            require(isinstance(recorded[key], list) and len(recorded[key]) == 2, 'grid-direction-count')
+        for index, a_to_b in enumerate((True, False)):
+            request = quote_grid_request(pool, a_to_b, exact_out)
+            if recorded is None:
+                row = {'request': request, 'response': read_http(router_url + endpoint, token, request, timeout=15)}
+            else:
+                row = recorded[key][index]
+                require(canonical_json_digest(row['request']) == canonical_json_digest(request)
+                        and ('bound' in row) is bound_grid, 'grid-request-substitution')
+            quote = recorded_http_body(row['response'])
+            require(quote.get('quoteViewId') == view and type(quote.get('graphVersion')) is int
+                    and quote['graphVersion'] == status['graph_version'], 'grid-estimate-view')
+            bindings = quote.get('protocolViewIds')
+            require(isinstance(bindings, dict) and set(bindings) == {adapter}
+                    and isinstance(bindings[adapter], str) and re.fullmatch('[0-9a-f]{64}', bindings[adapter])
+                    and protocol_view in (None, bindings[adapter]), 'grid-protocol-view')
+            protocol_view = bindings[adapter]
+            # verify_saved_execution has already re-executed the forward ExactIn.
+            native = forward if a_to_b and not exact_out else run_native(
+                fixture.manifest, amount=1000000, a_to_b=a_to_b, exact_out=15000 if exact_out else None, catalog=catalog)
+            expected = check_grid_estimate(request, quote, reference, pool, protocol,
+                                           fixture.manifest['catalog_row']['address'], a_to_b, native)
+            if recorded is not None:
+                require(all(type(row.get(k)) is int and row[k] == v for k, v in expected.items()),
+                        'grid-native-result-substitution')
+            else:
+                row.update(expected)
+            if bound_grid:
+                from solana_bound_grid import check_bound_cell
+                if recorded is None:
+                    row['bound'] = check_bound_cell(fixture, native, request, quote, router_url=router_url, token=token)
+                else:
+                    require(isinstance(row['bound'], dict), 'grid-bound-cell-missing')
+                    check_bound_cell(fixture, native, request, quote, recorded=row['bound'])
+            rows[key].append(row)
+    return rows
 
 
-def address_free_exact_out_quotes(router_url, token, fixture, catalog):
-    pool = fixture.manifest['pool']
-    target = 15000
-    max_sell = 1000000
-    results = []
-    for a_to_b, sell, buy in (
-        (True, pool['mint_a'], pool['mint_b']),
-        (False, pool['mint_b'], pool['mint_a']),
-    ):
-        native = run_native(fixture.manifest, amount=max_sell, a_to_b=a_to_b, exact_out=target, catalog=catalog)
-        require(native['controlled_net_recipient_verified'], 'normal-exact-out-native-execution-failed')
-        required_input = native['cases'][1]['required_input_raw']
-        request = {
-            'chainKey': CHAIN, 'kind': 'EXACT_OUT', 'sellToken': sell, 'buyToken': buy,
-            'buyAmount': str(target), 'maxSellAmount': str(max_sell), 'slippageBps': 50,
-            'verification': 'FAST', 'constraints': {'maxHops': 1},
-        }
-        response = read_http(router_url + '/v1/quote-exact-out', token, request, timeout=15)
-        require(response['http_status'] == 200, f'address-free-exact-out-failed:{sell}:{buy}:{response["http_status"]}')
-        quote = response['body']
-        block = quote['snapshotRef']['block']
-        require(block['number_or_slot'] == fixture.slot and block['hash'] == fixture.block['blockhash'],
-                'address-free-exact-out-fixed-bank-binding')
-        paths = [[edge['pool_id'] for edge in route['edges']] for route in quote['routes']]
-        require(paths == [[pool['pool']]], 'address-free-exact-out-scope')
-        amounts = [str(required_input), str(target)]
-        require(quote.get('estimateOnly') is True and quote['buyAmount'] == amounts[1]
-                and quote['requiredSellAmount'] == amounts[0] and quote['routes'][0]['amounts'] == amounts,
-                f'address-free-exact-out-native-amount-mismatch:{sell}:{buy}:{required_input}')
-        results.append({'request': request, 'response': response, 'native_amount_in': required_input})
-    return results
-
-
-def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG,quote_only=False):
+def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-captured',bank_directory=BANK_DIRECTORY,catalog=CATALOG,quote_only=False,bound_grid=False):
     require(not output.exists(),'process-case-output-exists');output.mkdir(parents=True)
     fixture=FixedBankRPC(label,clmm_window=clmm_window,bank_directory=bank_directory,catalog=catalog)
     native_path=bank_directory/(label+'-native-execution.json')
@@ -466,8 +503,12 @@ def run_case(label,output,parser_bin,router_bin,timeout=45,*,clmm_window='full-c
             result['window_scope_observation']=observe_window_scope(fixture,last['parser_baseline']['body'])
         if quote_only or label == 'cpmm-legacy':
             result['quote_only'] = True
-            result['address_free_quotes'] = address_free_quotes(router_url, token, fixture, native, catalog)
-            result['address_free_exact_out_quotes'] = address_free_exact_out_quotes(router_url, token, fixture, catalog)
+            result['bound_grid'] = bound_grid
+            baseline = recorded_http_body(result['parser_baseline'])
+            require(router_scope_ready(result['router_status_before_quote'], baseline['reference']), 'grid-router-not-ready')
+            status = recorded_http_body(result['router_status_before_quote'])
+            result.update(quote_grid_rows(fixture, baseline, native, catalog, status=status, bound_grid=bound_grid,
+                                          router_url=router_url, token=token))
             result.update(normal_process_quote_observed=True, r01_pool_gross_verified=True)
             return result
         p=fixture.manifest['pool'];request={'chainKey':CHAIN,'kind':'EXACT_IN','sellToken':WSOL,'buyToken':p['mint_b'],'sellAmount':'1000000','caller':native['payer'],'recipient':native['recipient'],'slippageBps':50,'verification':'FAST'}
@@ -556,6 +597,71 @@ def verify_recorded_case(record,*,bank_directory=BANK_DIRECTORY,catalog=CATALOG)
     received=projection['quantities']['recipient_token_delta'];same=received==reference['recipient_token_delta']
     require(comparison['r01_pool_gross_verified'] and same,'recorded-normal-plan-math-or-recipient-difference')
     return {'schema_version':3,'tick_window':tick_window_declaration(fixture),'window_scope_observation':window_observation,'r01_pool_gross_verified':True,'selected_plan_recipient_token_delta_verified':True,'quantities':{'pool_gross':{'quantity_basis':'pool_gross','value':comparison['quantities']['pool_gross']['router_value'],'reference_value':reference['pool_gross']},'recipient_token_delta':{'quantity_basis':'recipient_token_delta','value':received,'reference_value':reference['recipient_token_delta']}},'after_chain_fees':comparison['quantities']['after_chain_fees'],'normal_process_reexecuted':False,'fresh_original_SBF_execution':True,'recorded_plan_replay_only':True,'quote_current_validity_claimed':False,'production_router_instruction_execution_verified':False,'historical_original_bank_verified':False}
+
+
+def verify_quote_grid(directory, *, bank_directory=BANK_DIRECTORY, catalog=CATALOG, bound_grid=False):
+    """Replay all twelve single-pool cells from one retained normal-process run."""
+    summary = json.loads((directory / 'summary.json').read_text())
+    labels = summary['requested_labels']
+    require(sorted(labels) == sorted(DEFAULT_LABELS) and summary['quote_only'] is True
+            and summary.get('bound_grid', False) is bound_grid and summary['same_normal_binary_freeze'] is True
+            and summary['all_r01_pool_gross_verified'] is True and summary['historical_original_bank_verified'] is False
+            and summary['production_router_solana_transaction_adapter_claimed'] is False, 'grid-summary-scope')
+    records = [json.loads((directory / label / 'result.json').read_text()) for label in labels]
+    require(same_binary_freeze(records), 'grid-normal-binary-freeze')
+    cases = [{k: r.get(k) for k in ('case', 'normal_process_quote_observed', 'r01_pool_gross_verified',
+                                     'selected_plan_recipient_token_delta_verified',
+                                     'production_router_instruction_execution_verified', 'error')} for r in records]
+    require(summary['cases'] == cases, 'grid-summary-cases')
+    checked = set()
+    cells = []
+    for label, record in zip(labels, records):
+        require(record['case'] == label and record['quote_only'] is True and record.get('bound_grid', False) is bound_grid
+                and record['normal_process_quote_observed'] is True and record['r01_pool_gross_verified'] is True
+                and record['original_account_bytes_and_clock_unchanged'] is True and not record.get('error')
+                and record['production_router_instruction_execution_verified'] is False
+                and record['historical_original_bank_verified'] is False
+                and record['current_mainnet_freshness_claimed'] is False, 'grid-case-scope')
+        for alias, pin in record['binaries'].items():
+            binary = Path(pin['archived_identical_bytes']).resolve()
+            require(binary.parent == (directory / 'binaries').resolve()
+                    and binary.is_relative_to(ROOT / 'integration/artifacts/local')
+                    and binary.name == Path(pin['source']).name + '-' + pin['sha256']
+                    and record['commands'][alias][0] == pin['source'] == pin['path']
+                    and binary.stat().st_size == pin['bytes'], 'grid-binary-provenance')
+            if binary not in checked:
+                require(digest(binary.read_bytes()) == pin['sha256'], 'grid-binary-digest')
+                checked.add(binary)
+        fixture = FixedBankRPC(label, clmm_window=summary['clmm_window'], bank_directory=bank_directory, catalog=catalog)
+        require(record['sourcebank_sha256'] == digest(fixture.sourcebank.read_bytes())
+                and record['sourcebank_slot'] == fixture.slot and record['clock'] == fixture.clock
+                and record['block'] == fixture.block and record['token_identity'] == fixture.token_identity()
+                and record['tick_window'] == tick_window_declaration(fixture), 'grid-fixed-bank')
+        baseline = recorded_http_body(record['parser_baseline'])
+        status = recorded_http_body(record['router_status_before_quote'])
+        require(router_scope_ready(record['router_status_before_quote'], baseline['reference'])
+                and record['window_scope_observation'] == observe_window_scope(fixture, baseline), 'grid-snapshot')
+        native = json.loads((bank_directory / (label + '-native-execution.json')).read_text())
+        require(record['native_replay'] == verify_saved_execution(fixture.manifest, native, catalog=catalog),
+                'grid-saved-execution')
+        rows = quote_grid_rows(fixture, baseline, native, catalog, status=status, bound_grid=bound_grid, recorded=record)
+        for pair in rows.values():
+            for row in pair:
+                q = row['response']['body']
+                cells.append({'case': label, 'kind': q['kind'], 'slot': fixture.slot, 'hash': fixture.block['blockhash'],
+                              'pool': fixture.manifest['pool']['pool'], 'sell': q['sellToken'], 'buy': q['buyToken'],
+                              'amount_in': q['routes'][0]['amount_in'], 'amount_out': q['grossBuyAmount'],
+                              'estimate_sha256': row['response']['body_sha256']})
+                if bound_grid:
+                    bound = row['bound']
+                    quote = bound['response']['body']
+                    cells[-1].update({k: quote[k] for k in ('quoteId', 'planHash', 'executionBindingHash')})
+                    cells[-1]['evidence_body_sha256'] = bound['evidence']['body_sha256']
+    return {'scope': 'FIXED_PUBLIC_ACCOUNTS_CONTROLLED_SBF', 'cells': cells, 'matched_cells': len(cells),
+            'bound_cells': len(cells) if bound_grid else 0, 'fresh_original_SBF_execution': True,
+            'binaries': {alias: pin['sha256'] for alias, pin in records[0]['binaries'].items()},
+            'normal_process_reexecuted': False, 'historical_original_bank_verified': False,
+            'production_router_instruction_execution_verified': False, 'current_mainnet_freshness_claimed': False}
 
 
 def same_binary_freeze(records):
@@ -1769,8 +1875,12 @@ def main():
     live.add_argument('--router-bin', type=Path, default=ROOT/'dex-router/target/debug/dex-router')
     live.add_argument('--source-evidence-bin', type=Path, help='replay all checked snapshots from the stopped Parser source WAL')
     verify=subs.add_parser('verify-recorded');verify.add_argument('--result',type=Path,required=True)
+    grid = subs.add_parser('verify-quote-grid', help='replay the three retained address-free grids against original SBF')
+    grid.add_argument('--input', type=Path, required=True)
+    for command in (run, grid):
+        command.add_argument('--bound-grid', action='store_true', help='also require caller-bound quote and plan evidence')
     for command in (prepare,run):command.add_argument('--clmm-window',choices=CLMM_WINDOWS,default='full-captured')
-    for command in (prepare, run, verify, live):
+    for command in (prepare, run, verify, live, grid):
         command.add_argument('--bank-directory', type=Path, default=BANK_DIRECTORY)
         command.add_argument('--catalog', type=Path, default=CATALOG)
     live.set_defaults(bank_directory=None, catalog=None)
@@ -1846,6 +1956,11 @@ def main():
             raise SystemExit(1)
         return
     if args.command=='verify-recorded':print(json.dumps(verify_recorded_case(json.loads(args.result.read_text()),**bank_inputs),indent=2));return
+    if args.command == 'verify-quote-grid':
+        print(json.dumps(verify_quote_grid(args.input.resolve(), bound_grid=args.bound_grid, **bank_inputs), indent=2))
+        return
+    if args.command == 'run' and args.bound_grid and not args.quote_only:
+        run.error('--bound-grid requires --quote-only')
     output=args.output.resolve();require(output.is_relative_to(ROOT/'integration/artifacts/local'),'process-output-cache-scope');output.mkdir(parents=True,exist_ok=True)
     if args.command=='prepare':
         for label in args.labels:
@@ -1854,12 +1969,13 @@ def main():
         print('prepared fixed sourcebank configurations');return
     results=[]
     for label in args.labels:
-        r=run_case(label,output/label,args.parser_bin.resolve(),args.router_bin.resolve(),args.timeout,clmm_window=args.clmm_window,quote_only=args.quote_only,**bank_inputs);results.append(r)
+        r=run_case(label,output/label,args.parser_bin.resolve(),args.router_bin.resolve(),args.timeout,clmm_window=args.clmm_window,quote_only=args.quote_only,bound_grid=args.bound_grid,**bank_inputs);results.append(r)
         print(json.dumps({'case':label,'normal_quote_observed':r['normal_process_quote_observed'],'r01_pool_gross_verified':r['r01_pool_gross_verified'],'selected_plan_recipient_token_delta_verified':r['selected_plan_recipient_token_delta_verified'],'error':r.get('error')}),flush=True)
     summary={'schema_version':3,'clmm_window':args.clmm_window,'requested_labels':args.labels,'cases':[{k:r.get(k) for k in ['case','normal_process_quote_observed','r01_pool_gross_verified','selected_plan_recipient_token_delta_verified','production_router_instruction_execution_verified','error']} for r in results],'all_r01_pool_gross_verified':all(r['r01_pool_gross_verified'] for r in results),'all_selected_plan_recipient_token_deltas_verified':all(r['selected_plan_recipient_token_delta_verified'] for r in results),'after_chain_fees':{'quantity_basis':'after_chain_fees_unavailable','used_to_grant_R01_qualification':False},'production_router_solana_transaction_adapter_claimed':False,'historical_original_bank_verified':False,'source_rebuild_match_claimed':False}
     summary['same_normal_binary_freeze']=same_binary_freeze(results)
     if args.quote_only or all(label == 'cpmm-legacy' for label in args.labels):
         summary['quote_only'] = True
+        summary['bound_grid'] = args.bound_grid
     if not summary['same_normal_binary_freeze']:summary.update(all_r01_pool_gross_verified=False,all_selected_plan_recipient_token_deltas_verified=False)
     (output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
     if not (summary['all_r01_pool_gross_verified'] and (args.quote_only or summary['all_selected_plan_recipient_token_deltas_verified'])):raise SystemExit(1)
