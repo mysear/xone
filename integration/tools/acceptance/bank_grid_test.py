@@ -7,7 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from bank_grid_parity import VIEWS_40, VIEWS_41
+from bank_grid_parity import GENERATIONS
 
 
 def verify(directory, name, grid, snapshot, *, expected_error=None):
@@ -50,9 +50,24 @@ def main():
         views = altered['rows'][mixed]['response']['protocolViewIds']
         key = next(iter(views))
         protocol = key.split('@')[0]
-        views[key] = (VIEWS_40 if views[key] == VIEWS_41[protocol] else VIEWS_41)[protocol]
+        views[key] = next(other[protocol] for other in GENERATIONS.values()
+                          if other[protocol] != views[key])
         verify(directory, 'mixed-versions', altered, snapshot,
                expected_error='mixed or unknown protocol view generation')
+
+        altered = deepcopy(grid)
+        for row in altered['rows']:
+            views = row['response']['protocolViewIds']
+            for key in views:
+                views[key] = '0' * 64
+        verify(directory, 'unknown-version', altered, snapshot,
+               expected_error='mixed or unknown protocol view generation')
+
+        altered = deepcopy(grid)
+        views = altered['rows'][mixed]['response']['protocolViewIds']
+        first_key, second_key = views
+        views[first_key], views[second_key] = views[second_key], views[first_key]
+        verify(directory, 'swapped-views', altered, snapshot, expected_error='protocol view mismatch')
 
         altered = deepcopy(grid)
         altered['rows'][single[0]]['response']['snapshotRef']['online_generation'] += 1
@@ -131,7 +146,7 @@ def main():
             altered = deepcopy(grid)
             altered['rows'][mixed]['execution_plan'] = {}
             verify(directory, 'mixed-mode', altered, snapshot, expected_error='unexpected plan in estimate grid')
-    print(f'Verified 16 local Bank quotes and rejected {16 if plans else 8} isolated mutations.')
+    print(f'Verified 16 local Bank quotes and rejected {18 if plans else 10} isolated mutations.')
 
 
 if __name__ == '__main__':

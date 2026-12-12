@@ -49,7 +49,31 @@ fn funded_volatile_paths_accept_eight_hops_and_reject_nine_atomically() {
     raw["stable"]["implementation_code_sha256"] = "c".repeat(64).into();
     raw["stable"]["raw_balance0"] = raw["reserve0"].clone();
     raw["stable"]["raw_balance1"] = raw["reserve1"].clone();
-    let template: Pool = serde_json::from_value(raw).unwrap();
+    check_funded_pair_hop_limit(serde_json::from_value(raw).unwrap());
+}
+
+#[test]
+fn funded_pancake_paths_require_one_bank_and_accept_at_most_eight_hops() {
+    use xone_domain::v2_swap::{V2SwapState, PANCAKE_FACTORY_CODE_SHA256};
+    let mut pool = pancake_pair(&data());
+    pool.reserve0 = "1000000".parse().unwrap();
+    pool.reserve1 = "2000000".parse().unwrap();
+    pool.v2.as_mut().unwrap().swap = Some(V2SwapState {
+        raw_balance0: pool.reserve0.clone(),
+        raw_balance1: pool.reserve1.clone(),
+        block_timestamp_last: 100,
+        price0_cumulative_last: Amount::zero(),
+        price1_cumulative_last: Amount::zero(),
+        unlocked: true,
+        factory_code_sha256: PANCAKE_FACTORY_CODE_SHA256.into(),
+        bank_block_number: 10,
+        bank_block_hash: format!("0x{}", "ab".repeat(32)),
+        bank_unix_timestamp: 103,
+    });
+    check_funded_pair_hop_limit(pool);
+}
+
+fn check_funded_pair_hop_limit(template: Pool) {
     // Alternating token order exercises both swap directions within each path.
     let tokens =
         [1, 10, 2, 9, 3, 8, 4, 7, 5, 6].map(|id| serde_json::json!(format!("0x{id:040x}")));
@@ -76,6 +100,17 @@ fn funded_volatile_paths_accept_eight_hops_and_reject_nine_atomically() {
             xone_routing::exact_out::evaluate_path(&mut trial, window, &output, funds).unwrap();
         assert_eq!(quote.amounts.len(), 9);
         assert_eq!(quote.amount_out, output);
+        if template.has_pancake_v2_swap() {
+            for edge in window {
+                let pair = &trial[&edge.pool_id];
+                let swap = pair.v2.as_ref().unwrap().swap.as_ref().unwrap();
+                assert_eq!(swap.raw_balance0, pair.reserve0);
+                assert_eq!(swap.raw_balance1, pair.reserve1);
+                assert_eq!(swap.block_timestamp_last, 103);
+                assert_ne!(swap.price0_cumulative_last, Amount::zero());
+                assert_ne!(swap.price1_cumulative_last, Amount::zero());
+            }
+        }
         for edge in &path {
             assert_eq!(
                 trial[&edge.pool_id] != state[&edge.pool_id],
@@ -88,11 +123,28 @@ fn funded_volatile_paths_accept_eight_hops_and_reject_nine_atomically() {
         xone_routing::exact_out::evaluate_path(&mut trial, &path, &output, funds).unwrap_err();
     assert_eq!(error.0, "EXACT_OUT_PROTOCOL_UNSUPPORTED");
     assert_eq!(trial, state);
+
+    if template.has_pancake_v2_swap() {
+        for field in 0..3 {
+            let mut mixed = state.clone();
+            let pool = mixed.get_mut(&path[7].pool_id).unwrap();
+            let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+            match field {
+                0 => swap.bank_block_number += 1,
+                1 => swap.bank_block_hash = format!("0x{}", "cd".repeat(32)),
+                _ => swap.bank_unix_timestamp += 1,
+            }
+            let mut trial = mixed.clone();
+            let error =
+                xone_routing::exact_out::evaluate_path(&mut trial, &path[..8], &output, funds)
+                    .unwrap_err();
+            assert_eq!(error.0, "V2_SWAP_SNAPSHOT_BANK");
+            assert_eq!(trial, mixed);
+        }
+    }
 }
 
-#[test]
-fn pancake_v2_estimates_match_router_at_bsc_136531065() {
-    let fixture = data();
+fn pancake_pair(fixture: &serde_json::Value) -> Pool {
     let mut pool: Pool = serde_json::from_value(fixture["cases"][0]["pools"][0].clone()).unwrap();
     pool.chain_key = "evm:56".into();
     pool.pool_id = "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae".into();
@@ -109,7 +161,13 @@ fn pancake_v2_estimates_match_router_at_bsc_136531065() {
     identity.factory = "0xca143ce32fe78f1f7019d7d551a6402fc5350c73".into();
     identity.code_sha256 =
         "ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7".into();
+    pool
+}
 
+#[test]
+fn pancake_v2_estimates_match_router_at_bsc_136531065() {
+    let fixture = data();
+    let pool = pancake_pair(&fixture);
     let target: Amount = "1000000000000000000".parse().unwrap();
     let state = BTreeMap::from([(pool.pool_id.clone(), pool.clone())]);
     let funds = Funds {

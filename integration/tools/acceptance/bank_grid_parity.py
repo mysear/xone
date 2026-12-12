@@ -27,6 +27,14 @@ VIEWS_41 = {
     'raydium-cpmm-creator': '578caec325da71eb6cbbedd444e7a82e0a3a2ac91b7437f8cf1c99c4515041c3',
     'raydium-clmm-static': '9bc0e6820d2c53afae23723850a5e5e20d4612a3f3bf26f7964107b85cff47f4',
 }
+# Recomputed from the pinned snapshot using protocol_view::partition's
+# canonical hash inputs, graph version 1 and the three v42 SPL capabilities.
+VIEWS_42 = {
+    'orca-whirlpools-static': 'f47301e98013f5c06c8582daa651beaf7060bfe4cdf3e6db457c3fcbe81c99e0',
+    'raydium-cpmm-creator': 'de787f96279458886cd14c1f03e66b7f6dfef56ee9eab615efff8f780096fcfd',
+    'raydium-clmm-static': 'e9f8a8c8f025831d16291e4497e0786b7aa9cfec4f889f5582f2fb77d5ab8b25',
+}
+GENERATIONS = {42: VIEWS_42, 41: VIEWS_41, 40: VIEWS_40}
 FAILURES = INVALID + (subprocess.SubprocessError, RuntimeError)
 
 
@@ -61,7 +69,7 @@ def validate_grid(grid, snapshot):
     # Protocol view commitments include the capability version. Select one
     # complete generation for the whole run, never a per-protocol fallback.
     observed = {view for row in rows for view in row['response']['protocolViewIds'].values()}
-    for version, views in ((41, VIEWS_41), (40, VIEWS_40)):
+    for version, views in GENERATIONS.items():
         if observed == set(views.values()):
             return version, views
     raise ValueError('mixed or unknown protocol view generation')

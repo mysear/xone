@@ -26,6 +26,10 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 选中多跳时，`quality.pathPolicy` 中对应协议的值为 `SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES`，直连仍为 `SINGLE_POOL_OBSERVED_BALANCES`。该范围仅覆盖报价和计划校验，不代表已支持签名或广播。
 
+在 BSC，Pancake V2 的双地址 ExactOut 报价可在同一工厂的直连池和多跳路径之间择优。每一跳都要有完整的交换状态，且区块高度、区块哈希和时间戳必须一致。按 Pancake Router 的整数规则从目标输出逐跳反推输入，再用池的实测余额检查每次交换。路径最多 8 跳，受路由配置进一步限制，禁止重复代币、重复池、混合协议和拆单。
+
+能力版本 `xone-protocol-capabilities/42` 将 `pancake-v2` 的 ExactOut 范围标为 `WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH`。只有储备量的池仍可用于免地址估算。该范围不包含交易准备和广播。
+
 Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易回补的实时进度由 Parser 的 `history-status` 接口提供。
 
 正常报价和免地址估算的 `quality.retainedAllocationScope` 披露进入分配器的路径顺序摘要、路径数量、整数网格、有效拆单上限及评估额度。路径摘要使用域内 JSON 哈希计算 `["xone-retained-path-order/1", orderedCandidateEdges]`，方向和代币连续性一并纳入。报价质量中的截断标志说明这次计算是否完成该网格的评估。

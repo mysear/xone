@@ -194,7 +194,7 @@ async fn funded_exact_out_requires_complete_pair_and_external_accounts() {
     let capability = xone_protocol_math::capabilities::describe(p).unwrap();
     assert_eq!(
         capability.exact_out_route_scope.as_deref(),
-        Some("WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_POOL_COMPLETE_SWAP")
+        Some("WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH")
     );
     assert!(!capability.execution_preparation);
     assert!(xone_routing::exact_out::estimate_only_pool(p));
@@ -230,5 +230,149 @@ async fn funded_exact_out_requires_complete_pair_and_external_accounts() {
             .quote_exact_out(serde_json::from_value(req).unwrap())
             .await
             .is_err());
+    }
+}
+
+fn check_pancake_plan(req: &Value, quote: &Value) {
+    use xone_execution_plan::{exact_out::build, Context};
+    use xone_optimizer::exact_out::ExactOutAllocation;
+
+    let context = Context {
+        chain_key: "evm:56".into(),
+        sell_token: req["sellToken"].as_str().unwrap().into(),
+        buy_token: req["buyToken"].as_str().unwrap().into(),
+        caller: req["caller"].as_str().unwrap().into(),
+        recipient: req["recipient"].as_str().unwrap().into(),
+        deadline_ms: 1,
+        slippage_bps: 0,
+    };
+    let allocation: ExactOutAllocation = serde_json::from_value(json!({
+        "required_input": quote["requiredSellAmount"], "target_output": quote["buyAmount"],
+        "input_budget": quote["inputBudget"], "unused_input_budget": quote["unusedInputBudget"],
+        "routes": quote["routes"]
+    }))
+    .unwrap();
+    let reference = serde_json::from_value(quote["snapshotRef"].clone()).unwrap();
+    let policy = quote["economicPolicyHash"].as_str().unwrap();
+    build(&context, &allocation, &reference, policy).unwrap();
+    for change in 0..5 {
+        let mut bad = allocation.clone();
+        let route = &mut bad.routes[0];
+        match change {
+            0 => route.factory = format!("0x{:040x}", 77),
+            1 => route.edges[1].zero_for_one = !route.edges[1].zero_for_one,
+            2 => route.edges[1].protocol = "uniswap-v2-complete".into(),
+            3 => route.edges[1].pool_id = route.tokens[0].clone(),
+            _ => route.edges[1].pool_id = route.edges[0].pool_id.clone(),
+        }
+        assert!(
+            build(&context, &bad, &reference, policy).is_err(),
+            "change {change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn complete_pancake_paths_compete_with_direct_quotes_in_both_directions() {
+    let mut s = snapshot();
+    let first = s.pools[0].clone();
+    let mut last = first.clone();
+    last.pool_id = "0x1717171717171717171717171717171717171717".into();
+    last.token0 = first.token1.clone();
+    last.token1 = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef".into();
+    swap(&mut last).raw_balance0 = Amount(1_000_123u64.into());
+    s.pools.push(last.clone());
+    s.reference.scope_hash = scope_hash(&s.pools).unwrap();
+    let path = api(s.clone());
+    let mut incomplete = s.clone();
+    incomplete.pools[1].v2.as_mut().unwrap().swap = None;
+    let incomplete = api(incomplete);
+    let mut insolvent = s.clone();
+    swap(&mut insolvent.pools[1]).raw_balance0 = Amount::zero();
+    let insolvent = api(insolvent);
+    let mut direct = first.clone();
+    direct.pool_id = "0x1818181818181818181818181818181818181818".into();
+    direct.token1 = last.token1.clone();
+    s.pools.push(direct);
+    s.reference.scope_hash = scope_hash(&s.pools).unwrap();
+    let competing = api(s);
+
+    for reverse in [false, true] {
+        let (sell, buy, x, y) = if reverse {
+            (&last.token1, &first.token0, 2_000_000u64, 1_000_000u64)
+        } else {
+            (&first.token0, &last.token1, 1_000_000, 2_000_000)
+        };
+        // The router rounds up each hop from reserves. Pair.swap checks
+        // the observed balances separately, including the two donations.
+        let required = |out: u64| x * out * 10_000 / ((y - out) * 9_975) + 1;
+        let mid = required(1000);
+        let input = required(mid);
+        let mut req = json!({
+            "chainKey":"evm:56", "kind":"EXACT_OUT", "sellToken":sell, "buyToken":buy,
+            "buyAmount":"1000", "maxSellAmount":"10000", "slippageBps":0,
+            "caller":format!("0x{:040x}",51), "recipient":format!("0x{:040x}",52),
+            "verification":"FAST"
+        });
+        let quote = path
+            .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(quote["requiredSellAmount"], input.to_string());
+        assert_eq!(quote["unusedInputBudget"], (10000 - input).to_string());
+        assert_eq!(quote["routes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            quote["routes"][0]["tokens"],
+            json!([sell, first.token1, buy])
+        );
+        assert_eq!(
+            quote["routes"][0]["amounts"],
+            json!([input.to_string(), mid.to_string(), "1000"])
+        );
+        assert_eq!(
+            quote["quality"]["pathPolicy"]["pancake-v2"],
+            xone_protocol_math::capabilities::PANCAKE_V2_SCOPE
+        );
+        check_pancake_plan(&req, &quote);
+
+        let best = competing
+            .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            best["requiredSellAmount"],
+            input.min(required(1000)).to_string()
+        );
+        assert_eq!(best["routes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            best["routes"][0]["edges"].as_array().unwrap().len(),
+            if reverse { 1 } else { 2 }
+        );
+        for invalid in [&incomplete, &insolvent] {
+            assert!(invalid
+                .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+                .await
+                .is_err());
+        }
+        for (field, alias) in [
+            ("recipient", first.token1.as_str()),
+            ("caller", &last.pool_id),
+            ("recipient", PANCAKE_FACTORY),
+        ] {
+            let mut bad = req.clone();
+            bad[field] = json!(alias);
+            assert!(path
+                .quote_exact_out(serde_json::from_value(bad).unwrap())
+                .await
+                .is_err());
+        }
+        req["maxSellAmount"] = json!((input - 1).to_string());
+        assert_eq!(
+            path.quote_exact_out(serde_json::from_value(req).unwrap())
+                .await
+                .unwrap_err()
+                .0,
+            "EXACT_OUT_MAX_INPUT"
+        );
     }
 }

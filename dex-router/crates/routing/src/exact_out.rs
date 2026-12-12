@@ -169,12 +169,19 @@ pub fn single_pair_profile(chain: &str, protocol: &str) -> bool {
     matches!((chain, protocol), ("evm:8453", VOLATILE_PROFILE) | ("evm:10", VELODROME_VOLATILE_PROFILE) | ("evm:56", "pancake-v2"))
 }
 
-/// Only the volatile pair family on each chain supports funded linear hops.
+/// OP Stack volatile pairs support funded linear hops.
 /// This checks the path shape. Replay also binds every pool to its deployment.
 pub fn funded_volatile_path(chain: &str, edges: &[Edge]) -> bool {
     (1..=8).contains(&edges.len())
         && volatile_deployment(chain).is_some()
         && edges.iter().all(|edge| single_pair_profile(chain, &edge.protocol))
+}
+
+/// Shape only. Each Pair must also have complete state at the same BSC block.
+pub fn funded_pancake_path(chain: &str, edges: &[Edge]) -> bool {
+    chain == "evm:56"
+        && (1..=8).contains(&edges.len())
+        && edges.iter().all(|edge| edge.protocol == "pancake-v2")
 }
 
 /// Factory and implementation bound by the Go parser's OP Stack V2 proofs.
@@ -828,6 +835,11 @@ fn replay_exact_out_attempt(
     let volatile_hops = funds.is_some()
         && edges.len() > 1
         && chain.is_some_and(|key| funded_volatile_path(key, edges));
+    let pancake_hops = funds.is_some()
+        && edges.len() > 1
+        && chain.is_some_and(|key| funded_pancake_path(key, edges));
+    let funded_pair_hops = volatile_hops || pancake_hops;
+    let mut pancake_bank = None;
     let mut volatile_hashes = None;
     for edge in edges {
         if !seen.insert(&edge.pool_id) {
@@ -845,9 +857,21 @@ fn replay_exact_out_attempt(
         }
         if funds.is_some()
             && (estimate_only_pool(pool)
-                || (edges.len() != 1 && !volatile_hops && single_pair_profile(&pool.chain_key, &pool.protocol)))
+                || (edges.len() != 1
+                    && !funded_pair_hops
+                    && single_pair_profile(&pool.chain_key, &pool.protocol)))
         {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
+        }
+        if pancake_hops {
+            // Pool validation pins both code hashes, factory and token ordering.
+            // Direct evaluator calls need the same block binding as Snapshot.
+            let state = pool.v2.as_ref().and_then(|pair| pair.swap.as_ref())
+                .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
+            let bank = (state.bank_block_number, &state.bank_block_hash, state.bank_unix_timestamp);
+            if *pancake_bank.get_or_insert(bank) != bank {
+                return Err(err("V2_SWAP_SNAPSHOT_BANK"));
+            }
         }
         if volatile_hops {
             let state = pool.stable.as_ref().ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
@@ -1049,7 +1073,7 @@ fn replay_exact_out_attempt(
     }
     // A token of one hop may alias a different hop's pool even if both
     // individual pairs are otherwise valid.
-    if volatile_hops && tokens.iter().any(|token| seen.contains(token)) {
+    if funded_pair_hops && tokens.iter().any(|token| seen.contains(token)) {
         return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
     }
     if trident_share_path {
