@@ -574,7 +574,11 @@ impl Scope {
     fn has_reserve_curve(self) -> bool {
         matches!(
             self,
-            Self::StandardUniswapV2 | Self::WithReserveV2 | Self::WithPancakeV2 | Self::WithSupportedV2
+            Self::StandardUniswapV2
+                | Self::WithReserveV2
+                | Self::WithPancakeV2
+                | Self::WithSupportedV2
+                | Self::WithVolatilePools
         )
     }
 }
@@ -609,12 +613,12 @@ pub fn evaluate<'a>(
 }
 
 impl PoolIndex<'_> {
-    pub(super) fn split_edge_uses_reserves(&self, edge: &Edge, quantity: Quantity) -> Option<bool> {
+    pub(super) fn split_edge_uses_reserves(&self, edge: &Edge) -> Option<bool> {
         let pool = self.by_id.get(edge.pool_id.as_str())?;
         if pool.protocol != edge.protocol || pool.token_behavior != "standard" {
             return None;
         }
-        let (_, _, scope) = step_rate(pool, edge, matches!(quantity, Quantity::Output))?;
+        let (_, _, scope) = step_rate(pool, edge)?;
         Some(scope.has_reserve_curve() || supports_v3_reserve_curve(pool))
     }
 
@@ -626,12 +630,7 @@ impl PoolIndex<'_> {
         max_splits: usize,
         can_continue: impl Fn() -> bool,
     ) -> Vec<Vec<(usize, BigUint)>> {
-        let Some(rates) = max_path_rate(
-            &self.by_id,
-            paths,
-            matches!(quantity, Quantity::Output),
-            &can_continue,
-        ) else {
+        let Some(rates) = max_path_rate(&self.by_id, paths, &can_continue) else {
             return Vec::new();
         };
         reserve_curve_bound::split_proposals(
@@ -653,11 +652,9 @@ fn evaluate_index<'a>(
     can_continue: impl Fn() -> bool,
 ) -> Result<Option<Bound>> {
     let mut candidate_paths = 0;
-    let exact_out = matches!(&objective, Objective::ExactOut { .. });
     let Some(rates) = max_path_rate(
         pools,
         paths.into_iter().inspect(|_| candidate_paths += 1),
-        exact_out,
         &can_continue,
     ) else {
         return Ok(None);
@@ -801,7 +798,6 @@ fn evaluate_index<'a>(
 fn max_path_rate<'a>(
     by_id: &BTreeMap<&str, &Pool>,
     paths: impl IntoIterator<Item = &'a [Edge]>,
-    exact_out: bool,
     can_continue: impl Fn() -> bool,
 ) -> Option<PathRates> {
     let mut rates: BTreeMap<&str, (&Edge, Curve, Scope)> = BTreeMap::new();
@@ -842,7 +838,7 @@ fn max_path_rate<'a>(
                         rate.into_mut()
                     }
                     Entry::Vacant(rate) => {
-                        let (output, input, scope) = step_rate(pool, edge, exact_out)?;
+                        let (output, input, scope) = step_rate(pool, edge)?;
                         let step = step_curve(pool, edge, output, input, scope, &can_continue);
                         rate.insert((edge, step, scope))
                     }
@@ -910,10 +906,10 @@ fn step_curve(
     let curvature = if scope.has_reserve_curve() {
         // Coalescing same-direction fills at the original reserves relaxes
         // fees retained in the input reserve and per-fill integer rounding.
-        if scope == Scope::StandardUniswapV2 {
-            997u64
-        } else {
-            pool.fee_denominator - pool.fee_numerator
+        match scope {
+            Scope::StandardUniswapV2 => 997u64,
+            Scope::WithVolatilePools => 1,
+            _ => pool.fee_denominator - pool.fee_numerator,
         }
         .into()
     } else if let Some((price, liquidity)) =
@@ -974,7 +970,7 @@ fn v3_liquidity_ceiling(
     (ceiling != 0).then_some((&state.sqrt_price_x96.0, ceiling))
 }
 
-fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigUint, Scope)> {
+fn step_rate(pool: &Pool, edge: &Edge) -> Option<(BigUint, BigUint, Scope)> {
     let zero_for_one = edge.zero_for_one;
     let concentrated = match pool.protocol.as_str() {
         "uniswap-v3" | "pancake-v3" | "aerodrome-slipstream" => {
@@ -1209,15 +1205,17 @@ fn step_rate(pool: &Pool, edge: &Edge, exact_out: bool) -> Option<(BigUint, BigU
             }
             (997, 1000, Scope::StandardUniswapV2)
         }
-        "aerodrome-v2-volatile" | "velodrome-v2-volatile" if !exact_out => {
+        "aerodrome-v2-volatile" | "velodrome-v2-volatile" => {
             pool.validate().ok()?;
             if pool.stable.as_ref()?.raw_balances()
                 .is_some_and(|[raw0, raw1]| raw0 != &pool.reserve0 || raw1 != &pool.reserve1)
             {
                 return None;
             }
-            // The fee is floored in input units, so small swaps can
-            // keep all their input. Use the undiscounted spot rate.
+            // Floor-rounded fees can vanish. Without excess raw balances,
+            // each fill increases X by at most its gross input and preserves
+            // X*Y or increases it. Thus even repeated same-direction fills
+            // deliver at most Y*x/(X+x), or need at least X*y/(Y-y).
             (1, 1, Scope::WithVolatilePools)
         }
         raydium::PROFILE | raydium::LEGACY_PROFILE => {
@@ -1557,7 +1555,6 @@ mod tests {
         assert!(max_path_rate(
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice(), reverse.as_slice()],
-            false,
             || true,
         )
         .is_none());
@@ -1572,7 +1569,6 @@ mod tests {
         assert!(max_path_rate(
             &PoolIndex::new(&pools).unwrap().by_id,
             [forward.as_slice()],
-            false,
             || true,
         )
         .is_none());
@@ -1712,7 +1708,6 @@ mod tests {
             let rates = max_path_rate(
                 &PoolIndex::new(&pools).unwrap().by_id,
                 path_slices,
-                false,
                 || true,
             )
             .unwrap();
@@ -1865,34 +1860,37 @@ mod tests {
         }
     }
 
+    fn volatile_pool(protocol: &str) -> Pool {
+        serde_json::from_value(json!({
+            "chain_key": "evm:31337",
+            "pool_id": format!("0x{:040x}", 5),
+            "protocol": protocol,
+            "adapter_version": xone_domain::protocols::protocol(protocol).unwrap().adapter,
+            "token0": format!("0x{:040x}", 1),
+            "token1": format!("0x{:040x}", 2),
+            "reserve0": "1000000",
+            "reserve1": "2000000",
+            "fee_numerator": 30,
+            "fee_denominator": 10000,
+            "token_behavior": "standard",
+            "stable": {
+                "factory": format!("0x{:040x}", 3),
+                "factory_code_sha256": "12".repeat(32),
+                "code_sha256": "ab".repeat(32),
+                "rate0": "1000000000000000000",
+                "rate1": "1000000",
+                "amplification": "0",
+                "admin_fee": 0,
+                "max_iterations": 255
+            }
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn volatile_bound_remains_conservative_when_fee_rounds_to_zero() {
         for protocol in ["aerodrome-v2-volatile", "velodrome-v2-volatile"] {
-            let pool: Pool = serde_json::from_value(json!({
-                "chain_key": "evm:31337",
-                "pool_id": format!("0x{:040x}", 5),
-                "protocol": protocol,
-                "adapter_version": xone_domain::protocols::protocol(protocol).unwrap().adapter,
-                "token0": format!("0x{:040x}", 1),
-                "token1": format!("0x{:040x}", 2),
-                "reserve0": "1000000",
-                "reserve1": "2000000",
-                "fee_numerator": 30,
-                "fee_denominator": 10000,
-                "token_behavior": "standard",
-                "stable": {
-                    "factory": format!("0x{:040x}", 3),
-                    "factory_code_sha256": "12".repeat(32),
-                    "code_sha256": "ab".repeat(32),
-                    "rate0": "1000000000000000000",
-                    "rate1": "1000000",
-                    "amplification": "0",
-                    "admin_fee": 0,
-                    "max_iterations": 255
-                }
-            }))
-            .unwrap();
-            let pools = [pool];
+            let pools = [volatile_pool(protocol)];
             let graph = Graph::build(&pools).unwrap();
             let index = PoolIndex::new(&pools).unwrap();
             for direction in [true, false] {
@@ -1900,11 +1898,7 @@ mod tests {
                 let input = Amount(200u32.into());
                 let swap =
                     xone_protocol_math::quote_exact_in(&pools[0], &input, direction).unwrap();
-                let (expected_limit, expected_output) = if direction {
-                    ("400", "399")
-                } else {
-                    ("100", "99")
-                };
+                let expected_output = if direction { "399" } else { "99" };
                 assert_eq!(swap.amount_out.to_string(), expected_output);
                 let bound = evaluate(
                     &pools,
@@ -1916,8 +1910,8 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-                assert_eq!(bound.limit_atoms, expected_limit);
-                assert_eq!(bound.gap_atoms, "1");
+                assert_eq!(bound.limit_atoms, expected_output);
+                assert_eq!(bound.gap_atoms, "0");
                 assert_eq!(
                     bound.scope,
                     "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT"
@@ -1927,7 +1921,7 @@ mod tests {
                 } else {
                     (&pools[0].token1, &pools[0].token0)
                 };
-                assert!(index
+                let graph_bound = index
                     .evaluate_graph(
                         &graph,
                         (sell, buy),
@@ -1947,18 +1941,128 @@ mod tests {
                         },
                     )
                     .unwrap()
-                    .is_none());
-                assert!(evaluate(
+                    .unwrap();
+                assert_eq!(graph_bound.bound.scope, "ALL_SIMPLE_PATHS_WITHIN_HOP_LIMIT_ON_SUPPORTED_GRAPH");
+                assert_eq!(graph_bound.bound.candidate_paths, 1);
+                assert_eq!(graph_bound.bound.limit_atoms, bound.limit_atoms);
+                assert_eq!(graph_bound.bound.gap_atoms, bound.gap_atoms);
+                assert!(!graph_bound.bound.has_strict_delivery());
+                let exact = xone_protocol_math::exact_out::quote_exact_out(
+                    &pools[0],
+                    &swap.amount_out,
+                    direction,
+                )
+                .unwrap();
+                let lower = evaluate(
                     &pools,
                     [edges.as_slice()],
                     Objective::ExactOut {
                         output: &swap.amount_out,
-                        selected_input: &input,
-                    }
+                        selected_input: &exact.amount_in,
+                    },
                 )
                 .unwrap()
-                .is_none());
+                .unwrap();
+                assert_eq!(lower.limit_atoms, if direction { "200" } else { "199" });
+                assert_eq!(lower.gap_atoms, "0");
+                assert!(!lower.has_strict_delivery());
             }
+        }
+    }
+
+    #[test]
+    fn volatile_off_grid_splits_improve_both_objectives_after_integer_replay() {
+        use crate::search::{off_grid_proposals, OptimizationLimits};
+        for protocol in ["aerodrome-v2-volatile", "velodrome-v2-volatile"] {
+            let mut pools = [volatile_pool(protocol), volatile_pool(protocol)];
+            pools[1].pool_id = format!("0x{:040x}", 6);
+            pools[1].reserve0 = Amount(2_000_000u32.into());
+            pools[1].reserve1 = Amount(4_000_000u32.into());
+            for pool in &mut pools {
+                let state = pool.stable.as_mut().unwrap();
+                state.raw_balance0 = Some(pool.reserve0.clone());
+                state.raw_balance1 = Some(pool.reserve1.clone());
+            }
+            for direction in [true, false] {
+                let routes = pools.each_ref().map(|pool| [edge(pool, direction)]);
+                let paths = routes.each_ref().map(|route| route.as_slice());
+                let amount = Amount(100_000u32.into());
+                for quantity in [Quantity::Input, Quantity::Output] {
+                    let plans = off_grid_proposals(
+                        &pools,
+                        paths.into_iter().enumerate(),
+                        &amount,
+                        OptimizationLimits {
+                            parts: 2,
+                            max_splits: 2,
+                            max_evaluations: 32,
+                        },
+                        quantity,
+                        || true,
+                    );
+                    let quote = |index: usize, share: &Amount| match quantity {
+                        Quantity::Input => {
+                            xone_protocol_math::quote_exact_in(&pools[index], share, direction)
+                                .unwrap()
+                                .amount_out
+                                .0
+                        }
+                        Quantity::Output => {
+                            xone_protocol_math::exact_out::quote_exact_out(
+                                &pools[index],
+                                share,
+                                direction,
+                            )
+                            .unwrap()
+                            .amount_in
+                            .0
+                        }
+                    };
+                    let whole = quote(1, &amount);
+                    assert!(plans.iter().any(|plan| {
+                        assert_eq!(plan.iter().map(|(_, x)| x).sum::<BigUint>(), amount.0);
+                        let total = plan
+                            .iter()
+                            .map(|(i, x)| quote(*i, &Amount(x.clone())))
+                            .sum::<BigUint>();
+                        let selected = Amount(total.clone());
+                        let objective = match quantity {
+                            Quantity::Input => Objective::ExactIn {
+                                input: &amount,
+                                selected_output: &selected,
+                            },
+                            Quantity::Output => Objective::ExactOut {
+                                output: &amount,
+                                selected_input: &selected,
+                            },
+                        };
+                        let bound = evaluate(&pools, paths, objective).unwrap().unwrap();
+                        let limit = bound.limit_atoms.parse::<BigUint>().unwrap();
+                        let gap = bound.gap_atoms.parse::<BigUint>().unwrap();
+                        match quantity {
+                            Quantity::Input => total > whole && &total + gap == limit,
+                            Quantity::Output => total < whole && limit + gap == total,
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn volatile_curve_rejects_balance_drift_and_stable_invariants() {
+        for protocol in ["aerodrome-v2-volatile", "velodrome-v2-volatile"] {
+            let mut pool = volatile_pool(protocol);
+            for raw in [999_999u32, 1_000_001] {
+                let state = pool.stable.as_mut().unwrap();
+                state.raw_balance0 = Some(Amount(raw.into()));
+                state.raw_balance1 = Some(pool.reserve1.clone());
+                for direction in [true, false] {
+                    assert!(step_rate(&pool, &edge(&pool, direction)).is_none());
+                }
+            }
+            let stable = volatile_pool(&protocol.replace("volatile", "stable"));
+            assert!(step_rate(&stable, &edge(&stable, true)).is_none());
         }
     }
 

@@ -3,6 +3,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
+use num_bigint::BigUint;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use xone_domain::{hash, scope_hash, Gap, Snapshot};
@@ -57,7 +58,11 @@ fn config_with_cost(cost: &str) -> xone_config::ConfigSnapshot {
     c.config.routing.split_parts = 4;
     c.config.routing.max_expansions = 10000;
     c.config.routing.max_candidates = 10;
-    c.config.api.quote_timeout_ms = 10000;
+    // Cover all 39 reference plans and allow bounded integer refinements.
+    // Keep debug builds deterministic without racing a five-second cache TTL.
+    c.config.routing.max_allocation_evaluations = Some(128);
+    c.config.api.quote_timeout_ms = 30000;
+    c.config.routing.quote_ttl_ms = 60000;
     c
 }
 fn request(f: &Value) -> Value {
@@ -153,6 +158,11 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool)
     let mut config = config_with_cost("0");
     if dag {
         config.config.routing.max_hops = 4;
+    }
+    if direct_wins {
+        // Retain the two-branch prefix as a distinct topology, without mixing
+        // a third direct route into its ordered basis.
+        config.config.routing.max_splits = 2;
     }
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(snapshot.clone()).unwrap();
@@ -387,6 +397,9 @@ async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
     let source_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
     let mut config = config_with_cost("0");
+    // Stale observations wait until the deadline. Use a deterministic
+    // single-route comparison to isolate head policy from split refinement.
+    config.config.routing.max_splits = 1;
     config.config.api.quote_timeout_ms = 1500;
     config.config.journal.source_urls = vec![source_url.clone()];
     config
@@ -587,6 +600,65 @@ async fn addressless_estimates_disclose_history_gaps_and_pool_exclusions_from_th
     }
 }
 
+// The original program enumerated a fixed grid. Integer refinement may beat
+// its minimum. Replay every hop, including shared reserves in execution order.
+fn assert_grid_or_better(f: &Value, quote: &Value) {
+    let grid = &f["grid"];
+    let required = quote["requiredSellAmount"]
+        .as_str()
+        .unwrap()
+        .parse::<BigUint>()
+        .unwrap();
+    let original = grid["best_required_input"]
+        .as_str()
+        .unwrap()
+        .parse::<BigUint>()
+        .unwrap();
+    let mut pools = source(f).pools;
+    let mut sold = BigUint::default();
+    let mut bought = BigUint::default();
+    let routes: Vec<xone_routing::exact_out::ExactOutPathQuote> =
+        serde_json::from_value(quote["routes"].clone()).unwrap();
+    for route in routes {
+        assert_eq!(route.amounts.len(), route.edges.len() + 1);
+        assert_eq!(route.amounts.first(), Some(&route.amount_in));
+        assert_eq!(route.amounts.last(), Some(&route.amount_out));
+        for (edge, amounts) in route.edges.iter().zip(route.amounts.windows(2)) {
+            let pool = pools
+                .iter_mut()
+                .find(|p| p.pool_id == edge.pool_id)
+                .unwrap();
+            let (x, y) = if edge.zero_for_one {
+                (&mut pool.reserve0.0, &mut pool.reserve1.0)
+            } else {
+                (&mut pool.reserve1.0, &mut pool.reserve0.0)
+            };
+            let output = &amounts[1].0;
+            assert!(output < y);
+            let input = &*x * output * 1000u32 / ((&*y - output) * 997u32) + 1u32;
+            assert_eq!(amounts[0].0, input);
+            *x += input;
+            *y -= output;
+        }
+        sold += route.amount_in.0;
+        bought += route.amount_out.0;
+    }
+    assert_eq!(sold, required);
+    assert_eq!(bought.to_string(), grid["target_output"].as_str().unwrap());
+    assert!(required <= original);
+    let allocation = &quote["quality"]["allocationSearch"];
+    let extra = allocation["offGridEvaluations"]
+        .as_u64()
+        .unwrap_or_default();
+    assert_eq!(
+        allocation["evaluations"].as_u64().unwrap(),
+        grid["plans"].as_array().unwrap().len() as u64 + extra
+    );
+    if required < original {
+        assert_eq!(allocation["selectedOutsideGrid"], true);
+    }
+}
+
 #[tokio::test]
 async fn exact_out_http_matches_original_grid_and_has_distinct_amount_and_plan_contracts() {
     let f = data();
@@ -595,13 +667,12 @@ async fn exact_out_http_matches_original_grid_and_has_distinct_amount_and_plan_c
     let req = request(&f);
     let (code, q) = call(&api, "POST", "/v1/quote-exact-out", req.clone(), true).await;
     assert_eq!(code, StatusCode::OK, "{q}");
-    assert_eq!(q["requiredSellAmount"], f["grid"]["best_required_input"]);
+    assert_grid_or_better(&f, &q);
     assert_eq!(q["consumedIn"], q["requiredSellAmount"]);
     assert_eq!(q["grossBuyAmount"], req["buyAmount"]);
     assert_eq!(q["minBuyAmount"], req["buyAmount"]);
     assert_eq!(q["refund"], "0");
     assert_eq!(q["routes"].as_array().unwrap().len(), 3);
-    assert_eq!(q["quality"]["allocationSearch"]["evaluations"], 39);
     assert_eq!(
         q["quality"]["allocationSearch"]["exhaustiveWithinGrid"],
         true
@@ -696,7 +767,21 @@ async fn exact_out_http_matches_original_grid_and_has_distinct_amount_and_plan_c
 #[tokio::test]
 async fn exact_out_http_rejects_invalid_targets_budgets_aliases_and_old_endpoint_conversion() {
     let f = data();
-    let api = api(&source(&f));
+    let mut limited = config_with_cost("0");
+    limited.config.routing.max_allocation_evaluations = Some(1);
+    let limited = Api::new(limited).unwrap();
+    limited.replica.install_baseline(source(&f)).unwrap();
+    let mut tight = request(&f);
+    tight["maxSellAmount"] = json!("1");
+    let (code, rejected) = call(&limited, "POST", "/v1/quote-exact-out", tight, true).await;
+    assert!(!code.is_success());
+    assert_eq!(rejected["error"], "BUDGET_EXHAUSTED");
+    // Exhaust the refinement set before concluding the input cap is too low.
+    // A limited search reports BUDGET_EXHAUSTED instead of proving this.
+    let mut config = config_with_cost("0");
+    config.config.routing.max_allocation_evaluations = None;
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(source(&f)).unwrap();
     let req = request(&f);
     assert_eq!(
         call(&api, "POST", "/v1/quote-exact-out", req.clone(), false)
@@ -741,8 +826,11 @@ async fn exact_out_http_rejects_invalid_targets_budgets_aliases_and_old_endpoint
         call(&api, "POST", "/v1/quote-exact-out", bad, true).await.0,
         StatusCode::BAD_REQUEST
     );
+    let (code, free) = call(&api, "POST", "/v1/quote-exact-out", req.clone(), true).await;
+    assert_eq!(code, StatusCode::OK, "{free}");
+    assert_grid_or_better(&f, &free);
     let mut capped = req;
-    capped["maxSellAmount"] = f["grid"]["best_required_input"].clone();
+    capped["maxSellAmount"] = free["requiredSellAmount"].clone();
     let (code, q) = call(&api, "POST", "/v1/quote-exact-out", capped, true).await;
     assert_eq!(code, StatusCode::OK, "{q}");
     assert_eq!(q["maxSellAmount"], q["requiredSellAmount"]);
@@ -817,6 +905,10 @@ async fn exact_out_http_retains_a_feasible_whole_order_when_split_probe_fails() 
     req["sellToken"] = sell.into();
     req["buyToken"] = buy.into();
     req["buyAmount"] = "4".into();
+    req["maxSellAmount"] = "1000".into();
+    let (code, rejected) = call(&api, "POST", "/v1/quote-exact-out", req.clone(), true).await;
+    assert!(!code.is_success());
+    assert_eq!(rejected["error"], "EXACT_OUT_MAX_INPUT");
     req["maxSellAmount"] = "1001".into();
     let (code, q) = call(&api, "POST", "/v1/quote-exact-out", req, true).await;
     assert_eq!(code, StatusCode::OK, "{q}");
@@ -835,7 +927,7 @@ async fn unavailable_cost_exact_out_keeps_raw_input_objective_and_original_grid(
         let api = api_with_cost(&s, cost);
         let (code, q) = call(&api, "POST", "/v1/quote-exact-out", request(&f), true).await;
         assert_eq!(code, StatusCode::OK, "{q}");
-        assert_eq!(q["requiredSellAmount"], f["grid"]["best_required_input"]);
+        assert_grid_or_better(&f, &q);
         assert_eq!(q["consumedIn"], q["requiredSellAmount"]);
         assert_eq!(q["grossBuyAmount"], f["grid"]["target_output"]);
         assert_eq!(q["costs"]["proposalActivationCostBuyToken"], "0");

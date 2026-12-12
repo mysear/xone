@@ -1427,7 +1427,7 @@ pub(super) fn off_grid_proposals<'a>(
                 if !isolated_pool_accounting(pool) || transfers_managed_bpt(pool, by_id) {
                     return None;
                 }
-                let reserve = index.split_edge_uses_reserves(edge, quantity)?;
+                let reserve = index.split_edge_uses_reserves(edge)?;
                 Some((reserve_only && reserve, has_reserve || reserve))
             })?;
             let pools = edges.iter().map(|edge| edge.pool_id.as_str()).collect::<BTreeSet<_>>();

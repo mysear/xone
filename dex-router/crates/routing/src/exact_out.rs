@@ -1657,7 +1657,7 @@ fn search_candidates_inner(
                             terminal_pools.insert(edge.pool_id.as_str());
                         }
                         full_terminal |= fundable_full.is_some();
-                        let whole = execution.max_pools_per_hop.and(fundable_full).cloned();
+                        let whole = if fundable_full.is_some() { full } else { None };
                         candidates.push((hop_group, candidate, whole, false, rate_probe));
                     }
                     if stop_after_full {
@@ -1787,17 +1787,17 @@ fn search_candidates_inner(
                 // Standalone prices cannot rank a suffix that only settles
                 // as part of a native instruction. Keep one slot for it.
                 let priced_limit = label_limit - usize::from(!suffixes.is_empty());
+                dropped_labels += labels.len().saturating_sub(priced_limit);
+                labels.truncate(priced_limit);
                 if let Some(full) = full_order_suffixes.remove(&token) {
-                    if !labels.iter().take(priced_limit).any(|label| label.edges == full.edges) {
-                        labels.retain(|label| label.edges != full.edges);
-                        let retained = labels.len().min(priced_limit - 1);
-                        dropped_labels += labels.len() - retained;
-                        labels.truncate(retained);
+                    if !labels.iter().any(|label| label.edges == full.edges) {
+                        // This suffix was counted as dropped when its rate
+                        // probe lost a slot. Swapping it back for the last
+                        // probe keeps the number of dropped labels unchanged.
+                        labels.pop();
                         labels.push(full);
                     }
                 }
-                dropped_labels += labels.len().saturating_sub(priced_limit);
-                labels.truncate(priced_limit);
                 let remaining_labels = label_limit.saturating_sub(labels.len());
                 queue.extend(
                     labels
@@ -1865,8 +1865,11 @@ fn search_candidates_inner(
     }
     let mut candidates: Vec<_> = candidates
         .into_iter()
-        .map(|(_, quote, whole, reserved, rate)| {
-            if let (true, Some(full)) = (reserved, whole) {
+        .map(|(_, quote, whole, _, rate)| {
+            // A small shard can have a better rate without being a capacity
+            // limit. Rank by that probe, but preserve the full fill already
+            // priced within the cap for pair selection and single-route seeds.
+            if let Some(full) = whole {
                 (full, rate.or(Some(quote)))
             } else {
                 (quote, rate)
@@ -1928,10 +1931,9 @@ fn search_candidates_inner(
                 state.get(&edge.pool_id).is_some_and(curve_ng_uses_external_state)
             })
         };
-        let capacity_cutoff = || {
-            (fallback.is_some() || !truncated)
-                && refinement.is_some_and(|(limits, _)| Instant::now() >= limits.cutoff)
-        };
+        // A complete candidate list can still lack a fundable full fill.
+        // Use the same fallback requirement as the path probe loop.
+        let capacity_cutoff = || cutoff_reached(fallback.as_ref());
         if capacity_cutoff() {
             refinement_deadline_hit = true;
         } else if truncated || fallback.is_none() {

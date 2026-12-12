@@ -618,7 +618,12 @@ fn exact_out_solver_matches_exhaustive_original_grid_and_preserves_a_bounded_fal
     assert_eq!(result.allocation.target_output, target);
     assert!(result.grid_exhaustive);
     assert!(!result.budget_exhausted);
-    assert_eq!(result.evaluations, 39);
+    // The capacity probe on the shallow path supplies an additional integer
+    // split. It must not displace any original on-chain grid replay.
+    let original_plans = g["plans"].as_array().unwrap().len();
+    assert_eq!(original_plans, 39);
+    assert_eq!(result.off_grid_evaluations, 1);
+    assert_eq!(result.evaluations, original_plans + result.off_grid_evaluations);
     assert!(result.allocation.routes.len() > 1);
     let bounded = optimize(
         &pools,

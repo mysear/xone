@@ -353,6 +353,94 @@ async fn stable_http_two_pool_grid_and_old_view_revocation() {
 }
 
 #[tokio::test]
+async fn volatile_exact_out_http_bounds_cover_only_proven_reserves() {
+    for (chain, family, fixture) in [
+        (
+            "evm:8453",
+            "aerodrome",
+            include_str!("../../../test/contracts/stable-quotes.json"),
+        ),
+        (
+            "evm:10",
+            "velodrome",
+            include_str!("../../../test/contracts/velodrome-v2-quotes.json"),
+        ),
+    ] {
+        let cases: Value = serde_json::from_str(fixture).unwrap();
+        let (api, mut snapshot) = setup_with(|config| config.chains[0].key = chain.into());
+        snapshot.reference.block.chain_key = chain.into();
+        for (kind, donation) in [("volatile", false), ("volatile", true), ("stable", false)] {
+            let protocol = format!("{family}-v2-{kind}");
+            let mut raw = cases["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["pool"]["protocol"] == protocol)
+                .unwrap()["pool"]
+                .clone();
+            raw["chain_key"] = json!(chain);
+            raw["fee_numerator"] = json!(30);
+            if kind == "volatile" {
+                raw["reserve0"] = json!("1000000");
+                raw["reserve1"] = json!("2000000");
+                raw["stable"]["raw_balance0"] = json!(if donation { "1000007" } else { "1000000" });
+                raw["stable"]["raw_balance1"] = json!("2000000");
+            }
+            let pool: Pool = serde_json::from_value(raw).unwrap();
+            install(&api, &mut snapshot, vec![pool.clone()]);
+            for zero in [true, false] {
+                let pair = tokens(&pool, usize::from(!zero), usize::from(zero));
+                let target = if kind == "stable" {
+                    "1000000000000000000"
+                } else {
+                    "1000"
+                };
+                let req = json!({
+                    "chainKey":chain, "kind":"EXACT_OUT", "sellToken":pair[0], "buyToken":pair[1],
+                    "buyAmount":target, "maxSellAmount":MAX, "slippageBps":0, "verification":"FAST"
+                });
+                let (status, quote) = call(&api, "/v1/quote-exact-out", req).await;
+                assert_eq!(status, StatusCode::OK, "{protocol} {zero} {quote}");
+                assert_eq!(quote["estimateOnly"], true);
+                assert_eq!(quote["grossBuyAmount"], target);
+                let quality = &quote["quality"];
+                assert_eq!(quality["optimalityClaim"], "HEURISTIC_WITHIN_SCOPE");
+                let bound = &quality["objectiveBound"];
+                if donation || kind == "stable" {
+                    assert!(bound.is_null(), "{quote}");
+                    assert!(quality["graphObjectiveBound"].is_null(), "{quote}");
+                    continue;
+                }
+                // Independently enumerate the first gross input that preserves
+                // the invariant after the pool floors its input fee.
+                let (x, y) = if zero {
+                    (1_000_000, 2_000_000)
+                } else {
+                    (2_000_000, 1_000_000)
+                };
+                let required = (1u64..=3000)
+                    .find(|&n| (x + n - n * 30 / 10000) * (y - 1000) >= x * y)
+                    .unwrap();
+                assert_eq!(quote["requiredSellAmount"], required.to_string());
+                assert_eq!(
+                    bound["scope"],
+                    "RETAINED_SUPPORTED_CONSTANT_PRODUCT_PATHS_AT_SNAPSHOT"
+                );
+                assert_eq!(bound["candidatePaths"], 1);
+                assert_eq!(bound["objective"], "REQUIRED_INPUT_LOWER_BOUND");
+                let limit = bound["limitAtoms"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(limit > 0 && limit <= required);
+                assert_eq!(bound["gapAtoms"], (required - limit).to_string());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn curve_plain2_http_estimates_exact_out_in_both_directions() {
     let (api, mut snapshot) = setup();
     let file: Value =

@@ -696,11 +696,17 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
     ]);
     let target = amount(100);
     let expected = BTreeMap::from([(routes[3].clone(), amount(50)), (routes[4].clone(), amount(50))]);
+    // This fixture models hard capacity limits. A probe above an observed
+    // fill is legal, but the simulated pool must reject it when it cannot fill.
+    let price = |route: &[Edge], quantity: &Amount, first_three, last_two| {
+        let index = routes.iter().position(|path| path == route).unwrap();
+        (quantity <= &capacities[index]).then(|| amount(if index < 3 { first_three } else { last_two }))
+    };
 
     let exact_in = best_disjoint_pair(
         None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
         &BTreeMap::new(), (&target, None), None, 5, |_| false, |a, b| a > b, || Ok(true),
-        |route, _| Ok(Some(amount(if route[0].pool_id.as_str() >= "d" { 45 } else { 28 }))),
+        |route, quantity| Ok(price(route, quantity, 28, 45)),
     ).unwrap();
     assert_eq!(exact_in, (Some(expected.clone()), false));
 
@@ -709,7 +715,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
         let exact_out = best_disjoint_pair(
             None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
             &BTreeMap::new(), (&target, Some(&limit)), None, 5, |_| false, |a, b| a < b, || Ok(true),
-            |route, _| Ok(Some(amount(if route[0].pool_id.as_str() >= "d" { pair_price } else { 20 }))),
+            |route, quantity| Ok(price(route, quantity, 20, pair_price)),
         ).unwrap();
         assert_eq!(exact_out, (improves.then(|| expected.clone()), false));
     }

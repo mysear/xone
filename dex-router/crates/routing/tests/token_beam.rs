@@ -475,11 +475,11 @@ fn per_hop_limit_keeps_the_measured_best_continuation_in_both_directions() {
     const REVERSE_DEAD_END: &str = "0x0000000000000000000000000000000000000004";
     let pools = [
         pool(8, SELL, MID, 2_000_000),
-        pool(9, REVERSE_DEAD_END, BUY, 2_000_000),
+        pool_with_reserves(9, BUY, REVERSE_DEAD_END, 2_000_000, 1_000_000),
         pool(10, SELL, NEXT, 800_000),
         pool(11, SELL, NEXT, 1_250_000),
-        pool(12, NEXT, BUY, 750_000),
-        pool(13, NEXT, BUY, 1_200_000),
+        pool_with_reserves(12, BUY, NEXT, 750_000, 1_000_000),
+        pool_with_reserves(13, BUY, NEXT, 1_200_000, 1_000_000),
     ];
     let graph = Graph::build(&pools).unwrap();
     let budget = Budget {

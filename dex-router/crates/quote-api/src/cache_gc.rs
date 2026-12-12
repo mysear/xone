@@ -165,10 +165,11 @@ mod tests {
         .unwrap();
         config.config.routing.max_state_age_ms = 315_360_000_000;
         config.config.api.quote_timeout_ms = 10000;
-        config.config.routing.max_splits = 3;
-        config.config.routing.split_parts = 4;
-        config.config.routing.max_expansions = 10000;
-        config.config.routing.max_candidates = 10;
+        // Populate both real caches through the fixture's direct pool. Running
+        // the multi-hop split optimizer in every concurrent GC test can spend
+        // the entire quote TTL before the first cache entry is available.
+        config.config.routing.max_hops = 1;
+        config.config.routing.max_splits = 1;
         let api = Api::new(config).unwrap();
         api.replica.install_baseline(snapshot.clone()).unwrap();
         let request = json!({"chainKey":"evm:31337", "kind":"EXACT_OUT", "sellToken":data["grid"]["paths"][0][0],
