@@ -205,13 +205,14 @@ async fn simulate_id(api: &Api, id: &str) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn simulation_rejects_expired_invalidated_and_mismatched_source_quotes() {
+    const EXPIRY_TTL_MS: u64 = 1_000;
     for case in ["expired", "invalidated", "source_block"] {
         let file = StateFile::new(&serde_json::to_vec(&bundle()).unwrap());
         let mut config = fixture_config(&file);
         config.config.routing.max_state_age_ms = 315_360_000_000;
         config.config.routing.max_splits = 1;
         if case == "expired" {
-            config.config.routing.quote_ttl_ms = 10;
+            config.config.routing.quote_ttl_ms = EXPIRY_TTL_MS;
         }
         let api = Api::new(config).unwrap();
         let mut snapshot = snapshot();
@@ -221,7 +222,7 @@ async fn simulation_rejects_expired_invalidated_and_mismatched_source_quotes() {
         api.replica.install_baseline(snapshot).unwrap();
         let id = cached_quote(&api).await;
         if case == "expired" {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(EXPIRY_TTL_MS + 20)).await;
         }
         if case == "invalidated" {
             api.replica.suspend("evm:31337");

@@ -2816,6 +2816,12 @@ async fn run_simulation(
     let cached = load_simulation_quote(api, id)?;
     let backend = api.evm_simulation_for(&cached.context().chain_key).cloned()
         .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
+    if backend.fixture().execution_environment.is_arbitrum_v3_local()
+        && (simulation_request.check_evm_receipt || simulation_request.check_evm_simulation
+            || simulation_request.verified_router_build)
+    {
+        return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
+    }
     if (simulation_request.check_trident_execution_context
         && (!simulation_request.check_trident_source_state || cached.context().chain_key != "evm:137"))
         || (simulation_request.check_evm_simulation
@@ -3484,6 +3490,12 @@ async fn quote_options(
                 entry["execution"]["solanaVerifiedQuote"] = (solana_verified_bank && local_sbf).into();
                 if concentrated_local {
                     entry["execution"]["evmIndependentLocalSimulation"] = true.into();
+                    if evm_backend.is_some_and(|backend| {
+                        backend.fixture().execution_environment.is_arbitrum_v3_local()
+                    }) {
+                        entry["execution"]["localSimulationModel"] =
+                            xone_simulation::evm_fixture::ARBITRUM_V3_SIMULATOR_VERSION.into();
+                    }
                     if evm_backend.is_some_and(|backend| {
                         backend.has_op_source() || (api.config.config.simulation.evm_fork_verified(
                             &configured.key,

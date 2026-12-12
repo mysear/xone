@@ -1535,6 +1535,9 @@ const netReasons = new Map([
 export function quoteFeeRows(quote) {
   const {feeAdjustedAmount: amount, costs, unavailableReason} = quote;
   const rows = [['完整净额', '不可用 · ' + (netReasons.get(unavailableReason) ?? unavailableReason)]];
+  if (quote.chainKey === 'evm:42161' && costs?.executionModel === 'ARBITRUM_ONE_V3_LOCAL_EVM_ESTIMATE') {
+    rows.push(['执行模型', 'Arbitrum One V3 本地 EVM 估算，尚未通过 Nitro 节点验证']);
+  }
   if (costs?.chainFeeCompleteness === arbitrumScope && arbitrumEstimateMatches(quote)) {
     rows.push(['L1 数据费估算', costs.l1DataNative + ' wei'],
       ['本地执行净支出与 L1 数据费合计估算', costs.estimatedPayerNetNativeDebit + ' wei']);

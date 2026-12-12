@@ -27,7 +27,18 @@ pub(crate) fn simulate_concentrated_swap(
 ) -> Result<SimulationOutcome> {
     control_check(&control, "v3_swap")?;
     let env = &fixture.execution_environment;
-    if let Some(op) = op {
+    let arbitrum = env.is_arbitrum_v3_local();
+    if arbitrum {
+        if !matches!(bound, ConcentratedSwap::V3(_)) || op.is_some() {
+            return Err(failure(
+                SimulationEnvironmentMismatch,
+                "v3_swap",
+                "Arbitrum local estimation requires an unsigned V3 swap",
+            ));
+        }
+        fixture.validate_arbitrum_v3_local()?;
+        fixture.validate_snapshot_environment(snapshot, ARBITRUM_V3_LOCAL_FORK)?;
+    } else if let Some(op) = op {
         if fixture.validate_historical_op_environment(snapshot)? != op.fork {
             return Err(failure(
                 SimulationEnvironmentMismatch,
@@ -36,7 +47,10 @@ pub(crate) fn simulate_concentrated_swap(
             ));
         }
     } else {
-        if env.atomic_v2_simulator_version().is_none() || env.parent_beacon_block_root.is_none() {
+        if env.chain_id == 42161
+            || env.atomic_v2_simulator_version().is_none()
+            || env.parent_beacon_block_root.is_none()
+        {
             return Err(failure(
                 SimulationEnvironmentMismatch,
                 "v3_swap",
@@ -64,7 +78,7 @@ pub(crate) fn simulate_concentrated_swap(
         ));
     }
     let mut image = fixture.to_image(budget)?;
-    if op.is_none() {
+    if op.is_none() && !arbitrum {
         image = singleton::apply_beacon_root(fixture, image)?;
         image = apply_block_hash_history(fixture, image)?;
     }
@@ -90,7 +104,7 @@ pub(crate) fn simulate_concentrated_swap(
                 &swap.min_output,
                 swap.exact_out,
                 &swap.binding_hash,
-                V3_SWAP_SIMULATOR_VERSION,
+                if arbitrum { ARBITRUM_V3_SIMULATOR_VERSION } else { V3_SWAP_SIMULATOR_VERSION },
                 "v3_caller_allowance_before",
             )
         }

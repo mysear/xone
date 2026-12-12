@@ -394,12 +394,7 @@ fn actual_sender_nonce_balance_fees_and_block_gas_are_validated() {
 }
 #[test]
 fn other_forks_remain_unsupported_and_shanghai_excludes_cancun_opcodes() {
-    for fork in [
-        SpecId::FRONTIER,
-        SpecId::MERGE,
-        SpecId::PRAGUE,
-        SpecId::LATEST,
-    ] {
+    for fork in [SpecId::FRONTIER, SpecId::MERGE, SpecId::LATEST] {
         let mut r = request();
         r.fork = fork;
         let err = execute(image(&[0]), r, limits(), ExecutionControl::default()).unwrap_err();
@@ -419,6 +414,24 @@ fn other_forks_remain_unsupported_and_shanghai_excludes_cancun_opcodes() {
             "higher fork opcode {opcode:x} unexpectedly enabled or halted for the wrong reason"
         );
     }
+}
+
+#[test]
+fn prague_requires_its_own_blob_fee_context_before_reading_state() {
+    let mut tx = request();
+    tx.fork = SpecId::PRAGUE;
+    let excess = 6_677_694;
+    for cancun_fee in [false, true] {
+        if cancun_fee {
+            tx.block.set_blob_excess_gas_and_price(excess, false);
+        }
+        let err = execute(image(&[0]), tx.clone(), limits(), ExecutionControl::default()).unwrap_err();
+        assert_eq!(err.reason(), "cancun_execution_context");
+        assert_eq!(err.telemetry.reads.reads, 0);
+    }
+    tx.block.set_blob_excess_gas_and_price(excess, true);
+    let result = execute(image(&[0]), tx, limits(), ExecutionControl::default()).unwrap();
+    assert!(result.result_and_state.result.is_success());
 }
 
 #[test]

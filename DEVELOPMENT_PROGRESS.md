@@ -1758,6 +1758,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [综合回归](integration/artifacts/local/quote-round188.8OSjEL/asuite188.log) 21 组 289 项通过、7 项忽略。[修正后复验](integration/artifacts/local/quote-round188.8OSjEL/bsuite188.log) 8 组 227 项通过、7 项忽略，两批有重复用例。独立验收复跑[租户 HTTP](dex-router/crates/quote-api/tests/tenant_quota.rs) 6 项、私有副本 1 项、配置 2 项，全部通过。独立复审通过。现场验收另行补齐，未广播交易。
 
+### 最佳兑换量第六十轮（2026-12-13）
+
+[Arbitrum One V3 本地估算](dex-router/README.md#复跑-arbitrum-one-v3-本地估算)接入普通 V3 报价和仿真。区分 L2 状态高度、执行高度和合约读取的 L1 高度，允许直接后继区块与源块同秒。修复普通 V3 意外进入 V2 包装资金检查的问题。前端复核费用承诺并标示估算，不能据此升级为 VERIFIED 或准备签名。
+
+[归档核对](integration/artifacts/local/quote-round189.PngkYa/aarchive189.log)复算了 528150485 和 528150486 的区块头哈希。[四格回放](integration/artifacts/local/quote-round189.PngkYa/arb-c/report.json)另用受控状态、原版 V3 合约、模拟 L1 费用节点和测试价本。双向 ExactIn 输入 1000000 均得到 996999，扣费后分别为 996709、996729。ExactOut 输出 1000000 均需输入 1003012，含费分别为 1003304、1003286。独立整数复算、API、模拟余额差和 Ganache 合约执行的毛额一致。前端接受四份费用承诺并拒绝篡改，八次强制独立验证均返回 `INDEPENDENT_SIMULATION_UNAVAILABLE`。未验证 Nitro 主网状态或真实费用，未广播交易。
+
+[初次回归](integration/artifacts/local/quote-round189.PngkYa/asuite189.log)暴露两项测试问题。报价过期用例给缓存创建预留一秒，再等待过期。Prague 已受支持，补测缺失和错误费用上下文在读状态前被拒绝，正确上下文执行成功。[最终 Rust 回归](integration/artifacts/local/quote-round189.PngkYa/csuite189.log) 14 组 311 项通过、41 项忽略。[前端](integration/artifacts/local/quote-round189.PngkYa/afront189.log) 71 项通过。独立复审和本地验收通过。单池回放尚未覆盖同币对不同费率池的净额竞争。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

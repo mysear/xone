@@ -283,6 +283,11 @@ impl WorkerRequest {
     }
 
     pub fn check_v3_binding(&self) -> Result<Option<(&WorkerV3, v3_swap::BoundSwap)>> {
+        if self.fixture.execution_environment.is_arbitrum_v3_local()
+            && (self.v3.is_none() || self.op_user.is_some())
+        {
+            return Err(err("SIMULATION_WORKER_BINDING"));
+        }
         let Some(v3) = &self.v3 else { return Ok(None); };
         if self.mixed.is_some() || !self.admits_concentrated(&v3.executor.target) {
             return Err(err("SIMULATION_WORKER_BINDING"));

@@ -30,7 +30,7 @@ use xone_simulation::{
     evm_fixture::{
         FixtureState, NativeFeeMeasurements, SimulationBudget, TransactionContext,
         MIXED_V2_V3_SIMULATOR_VERSION, SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
-        V3_SWAP_SIMULATOR_VERSION,
+        ARBITRUM_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
     },
     revm_backend::StateImage,
     worker::{
@@ -449,7 +449,7 @@ struct StandaloneCommitment {
 impl StandaloneCommitment {
     fn allowance_phase(&self) -> Option<&'static str> {
         match self.simulator_version {
-            V3_SWAP_SIMULATOR_VERSION => Some("v3_caller_allowance_before"),
+            V3_SWAP_SIMULATOR_VERSION | ARBITRUM_V3_SIMULATOR_VERSION => Some("v3_caller_allowance_before"),
             MIXED_V2_V3_SIMULATOR_VERSION => Some("mixed_caller_allowance_before"),
             _ => None,
         }
@@ -672,7 +672,11 @@ impl PreparedExecution {
                 json!({"maxInput":leg.input_limit,"minOutput":leg.min_output})
             }).collect::<Vec<_>>();
             standalone_commitment = Some(StandaloneCommitment {
-                simulator_version: V3_SWAP_SIMULATOR_VERSION,
+                simulator_version: if swap_env.is_arbitrum_v3_local() {
+                    ARBITRUM_V3_SIMULATOR_VERSION
+                } else {
+                    V3_SWAP_SIMULATOR_VERSION
+                },
                 context: context.clone(),
                 fixture_hash: hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "fixture"))?,
                 budget: request.budget.clone(),
@@ -1087,6 +1091,27 @@ impl LocalSimulation {
         }
         let allowed = sim.evm_allowed_targets(&anchor.chain_key);
         let env = &bundle.fixture.execution_environment;
+        // Never accept an Ethereum environment with invented beacon fields
+        // as the local V3 execution model for Arbitrum One. The fixture
+        // image separately validates both headers and the pinned genesis.
+        if anchor.chain_key == "evm:42161" && !env.is_arbitrum_v3_local()
+            && (bundle.v3_executor.is_some() || bundle.mixed_executor.is_some())
+        {
+            return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+        }
+        if env.is_arbitrum_v3_local() {
+            if bundle.transaction_context.chain_id != env.chain_id
+                || bundle.v3_executor.is_none()
+                || bundle.executor.is_some()
+                || bundle.mixed_executor.is_some()
+                || bundle.op_attributes_calldata.is_some()
+                || bundle.approval_replay.is_some()
+                || bundle.wrap_replay.is_some()
+                || sim.evm_cancun_verified(&anchor.chain_key)
+            {
+                return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+            }
+        }
         let concentrated_fork = bundle.op_attributes_calldata.is_some()
             || (env.atomic_v2_simulator_version().is_some()
                 && env.parent_beacon_block_root.is_some());
@@ -1110,7 +1135,7 @@ impl LocalSimulation {
             if !allowed.contains(&v3.target) {
                 return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
             }
-            if !concentrated_fork {
+            if !concentrated_fork && !env.is_arbitrum_v3_local() {
                 return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
             }
         }
@@ -1312,6 +1337,12 @@ impl LocalSimulation {
     }
 
     fn v3_order(&self, cached: &Selection, allowed: &[String]) -> Result<Option<WorkerV3>> {
+        if self.fixture().execution_environment.is_arbitrum_v3_local()
+            && cached.paths().iter().flat_map(|path| path.iter())
+                .any(|edge| edge.protocol != xone_execution_plan::v3_swap::PROFILE)
+        {
+            return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
+        }
         if !cached.uses_uniswap_v3() {
             return Ok(None);
         }
@@ -2032,6 +2063,11 @@ impl LocalSimulation {
         signed_evm: Option<SignedEvmTransaction>,
         shared_candidate: Option<SharedCandidate>,
     ) -> std::result::Result<Value, Failure> {
+        if self.fixture().execution_environment.is_arbitrum_v3_local()
+            && (prepared.is_some() || signed.is_some() || signed_evm.is_some() || shared_candidate.is_some())
+        {
+            return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "arbitrum_v3_local"));
+        }
         if self.bundle.op_attributes_calldata.is_some() != signed.is_some()
             || (signed.is_some() && prepared.is_some())
         {
@@ -2546,6 +2582,9 @@ fn diagnostic_response(
         "unavailableReason":"COMPLETE_CHAIN_COST_COVERAGE_UNAVAILABLE",
         "deductedFromQuoteOutput":false,"chainFeeCompleteness":"LOCAL_EVM_ONLY"
     });
+    if outcome["simulator_version"] == ARBITRUM_V3_SIMULATOR_VERSION {
+        costs["executionModel"] = "ARBITRUM_ONE_V3_LOCAL_EVM_ESTIMATE".into();
+    }
     if let Some(requirement) = &commitment.approval {
         let phase = match commitment.standalone.as_ref().and_then(StandaloneCommitment::allowance_phase) {
             Some(phase) => Some(phase),
@@ -4150,6 +4189,52 @@ mod tests {
         (price_file, valuation)
     }
 
+    #[test]
+    fn arbitrum_v3_loads_same_second_headers_only_for_local_unsigned_estimation() {
+        use xone_simulation::evm_fixture::ARBITRUM_ONE_GENESIS;
+        // Real same-second headers, synthetic executor, no execution claim.
+        let fixture: FixtureState = serde_json::from_str(include_str!(
+            "../../../test/fixtures/evm/arbitrum-one-v3-local.json"
+        )).unwrap();
+        let target = format!("0x{:040x}", 1);
+        let bundle = json!({
+            "schema_version":1, "fixture":fixture,
+            "v3_executor":{"target":target,"factory":format!("0x{:040x}",2),
+                "code_sha256":"11".repeat(32),"factory_code_sha256":"22".repeat(32),
+                "token_code_sha256":{(format!("0x{:040x}",3)):"33".repeat(32),
+                    (format!("0x{:040x}",4)):"44".repeat(32)}},
+            "transaction_context":{"nonce":0,"gas_limit":500000,"gas_price":"20000000","chain_id":42161}
+        });
+        let path = pid_path().with_extension("json");
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let chain = &mut config.config.chains[0];
+        chain.key = "evm:42161".into();
+        chain.genesis_hash = ARBITRUM_ONE_GENESIS.into();
+        let sim = &mut config.config.simulation;
+        sim.backend = "revm-fixture".into();
+        sim.allowed_targets = vec![target];
+        sim.max_state_bytes = 1 << 20;
+        sim.concurrency = 1;
+        let load = |config: &ConfigSnapshot, doc: &Value| {
+            std::fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
+            LocalSimulation::load_file(config, path.to_str().unwrap(), None, &path, "test-worker")
+        };
+        assert!(load(&config, &bundle).unwrap().fixture().execution_environment.is_arbitrum_v3_local());
+        for (field, value) in [
+            ("/fixture/execution_environment/fork", json!("cancun")),
+            ("/fixture/execution_environment/parent_hash", json!(format!("0x{}", "55".repeat(32)))),
+            ("/transaction_context/chain_id", json!(1)),
+            ("/v3_executor", Value::Null),
+        ] {
+            let mut changed = bundle.clone();
+            *changed.pointer_mut(field).unwrap() = value;
+            assert!(load(&config, &changed).is_err(), "{field}");
+        }
+        config.config.simulation.evm_cancun_verified_chain = "evm:42161".into();
+        assert!(load(&config, &bundle).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[tokio::test]
     async fn arbitrum_valuation_requires_the_same_bank_and_keeps_the_local_debit() {
         let (api, id) = api_with_cached_quote().await;
@@ -4159,7 +4244,7 @@ mod tests {
         fixture.state_anchor.chain_key = context.chain_key.clone();
         fixture.state_anchor.base_fee_per_gas = Some("1".parse().unwrap());
         fixture.execution_environment.chain_id = 42161;
-        fixture.execution_environment.timestamp = fixture.state_anchor.timestamp + 1;
+        fixture.execution_environment.timestamp = fixture.state_anchor.timestamp;
         let (_file, policy) = signed_fixture_prices(
             &fixture.state_anchor,
             &context.sell_token,

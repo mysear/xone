@@ -1,6 +1,8 @@
 //! Historical replay of PROVIDED_LOCAL_STATE, never a canonicality or VERIFIED claim.
 //! Source H and execution H+1 are distinct. Probes discard their state; only swap effects commit.
 mod approval;
+mod arbitrum;
+pub use arbitrum::{ARBITRUM_ONE_GENESIS, ARBITRUM_V3_LOCAL_FORK, ARBITRUM_V3_SIMULATOR_VERSION};
 mod singleton;
 mod trident;
 mod v2_projection;
@@ -476,6 +478,9 @@ impl FixtureState {
             ));
         }
         chain_id(&self.state_anchor.chain_key)?;
+        if self.execution_environment.is_arbitrum_v3_local() {
+            self.validate_arbitrum_v3_local()?;
+        }
         if let Some(base) = &self.state_anchor.base_fee_per_gas {
             amount(base)?;
         }
@@ -1006,6 +1011,7 @@ impl Runner<'_> {
                 // The locked engine's Osaka enum predates the mainnet fork.
                 "prague" | "osaka" => SpecId::PRAGUE,
                 "cancun" => SpecId::CANCUN,
+                // Includes the unsigned Arbitrum V3 bytecode subset.
                 _ => SpecId::SHANGHAI,
             }
         };
@@ -1013,7 +1019,7 @@ impl Runner<'_> {
             fork,
             chain_id: env.chain_id,
             block: BlockEnv {
-                number: U256::from(env.block_number),
+                number: U256::from(env.evm_number()?),
                 coinbase: address(&env.coinbase)?,
                 timestamp: U256::from(env.timestamp),
                 gas_limit: U256::from(env.gas_limit),

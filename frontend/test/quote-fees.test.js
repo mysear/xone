@@ -47,6 +47,7 @@ function arbitrumSample(out) {
   q.feeAdjustedAmount.chainFeeCompleteness = c.rankingObjective.chainFeeCompleteness = scope;
   c.sourceEvidence.bindingHash = bindingHash;
   Object.assign(c,{chainKey,bindingHash,chainFeeCompleteness:scope,selectedPlanHash:q.planHash,
+    executionModel:'ARBITRUM_ONE_V3_LOCAL_EVM_ESTIMATE',
     nativeKnownSubtotal:'5',l1DataNative:'6',estimatedPayerNetNativeDebit:'10',
     nativeFunding:{bindingHash,payer,totalNetDebitNative:'4',minimumOpeningBalanceNative:'20',sourceBalanceNative:'30'}});
   const {timestamp,base_fee_per_gas,...bank} = anchor;
@@ -73,6 +74,7 @@ test('Arbitrum combines local and posting fees before rounding and binds both di
     const q = arbitrumSample(out), request = {...fields,kind:q.kind};
     assert(quoteFeesMatch(request,q));
     assert(await arbitrumCommitmentMatches(q));
+    assert(quoteFeeRows(q).some(([label,v]) => label === '执行模型' && v.includes('尚未通过 Nitro 节点验证')));
     assert(quoteFeeRows(q).some(([label,v]) => label.includes('合计估算') && v === '10 wei'));
     assert(quoteFundingRows(q).some(([label,v]) => label.includes('本地仿真') && v === '4 wei'));
     for (const mutate of [
