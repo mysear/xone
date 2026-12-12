@@ -1921,7 +1921,7 @@ impl LocalSimulation {
             protocol: WORKER_PROTOCOL.into(),
             bound,
             exact_out_bound,
-            pools: cached.view().pools.clone(),
+            pools: cached.view().pools.to_vec(),
             allowed_targets: allowed.to_vec(),
             fixture: self.bundle.fixture.clone(),
             transaction_context,
@@ -3566,7 +3566,7 @@ mod tests {
             bound: Some(bound),
             exact_out_bound: None,
             prepared: None,
-            pools: cached.view.pools.clone(),
+            pools: cached.view.pools.to_vec(),
             allowed_targets: api.config.config.simulation.allowed_targets.clone(),
             fixture: backend.bundle.fixture.clone(),
             transaction_context: backend.bundle.transaction_context.clone(),
@@ -3780,7 +3780,7 @@ mod tests {
         let mut alternate = first_pool.clone();
         alternate.pool_id = format!("0x{}", "aa".repeat(20));
         alternate.v2.as_mut().unwrap().factory = format!("0x{}", "bb".repeat(20));
-        let mut pools = cached.view.pools.clone();
+        let mut pools = cached.view.pools.to_vec();
         pools.push(alternate.clone());
         let mut config = (*api.config).clone();
         let mut router = bundle.executor.clone().unwrap();
@@ -3933,7 +3933,7 @@ mod tests {
             bound: None,
             exact_out_bound: Some(bound),
             prepared: None,
-            pools: cached.view.pools.clone(),
+            pools: cached.view.pools.to_vec(),
             allowed_targets: api.config.config.simulation.allowed_targets.clone(),
             fixture: backend.bundle.fixture.clone(),
             transaction_context: backend.bundle.transaction_context.clone(),

@@ -162,7 +162,7 @@ async fn mixed_scope_fast_quote_reports_only_executable_ids_and_complete_source_
         assert_eq!(body["refund"], "0");
     }
     let view = api.replica.view("evm:31337").unwrap();
-    assert_eq!(view.pools, s.pools);
+    assert_eq!(*view.pools, s.pools);
     assert_eq!(view.reference, s.reference);
 }
 #[tokio::test]
@@ -271,7 +271,7 @@ async fn supported_shared_managed_fast_quote_matches_one_original_local_raw_swap
         serde_json::to_value(&s.reference).unwrap()
     );
     indicative(&body);
-    assert_eq!(api.replica.view("evm:31337").unwrap().pools, s.pools);
+    assert_eq!(*api.replica.view("evm:31337").unwrap().pools, s.pools);
 }
 
 fn apply_admission_bank(api: &Api, snapshot: &mut Snapshot, marker: u8) {

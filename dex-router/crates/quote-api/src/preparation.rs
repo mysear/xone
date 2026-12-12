@@ -36,7 +36,7 @@ pub(super) async fn prepare_rayclmm_reward(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    let view = api.replica.view(&chain_key).map_err(failure)?;
+    let view = api.acquire_quote_view(&chain_key).map_err(failure)?;
     api.check_view(&view).map_err(failure)?;
     let pool = view
         .pools
@@ -123,7 +123,7 @@ pub(super) async fn prepare_orca_reward(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    let view = api.replica.view(&chain_key).map_err(failure)?;
+    let view = api.acquire_quote_view(&chain_key).map_err(failure)?;
     api.check_view(&view).map_err(failure)?;
     let pool = view
         .pools

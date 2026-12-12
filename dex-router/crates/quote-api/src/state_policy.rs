@@ -350,7 +350,7 @@ impl Api {
     {
         let deadline =
             Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
-        let mut view = self.replica.view(chain)?;
+        let mut view = self.acquire_quote_view(chain)?;
         let mut refresh_retried = false;
         let traversal = Arc::new(AtomicU64::new(0));
         loop {
@@ -364,18 +364,22 @@ impl Api {
                 && matches!(&result, Err(error)
                     if matches!(error.0.as_str(), "SNAPSHOT_REORGED" | "QUOTE_STATE_CHANGED"))
             {
-                if let Ok(current) = self.replica.view(chain) {
-                    if is_forward_refresh(&view.reference, &current.reference)
-                        && Instant::now() < deadline
-                    {
-                        // Recompute on a complete current view. The failed
-                        // attempt contributes no amounts or execution plan.
-                        refresh_retried = true;
-                        self.metrics.refresh_retries.fetch_add(1, Ordering::Relaxed);
-                        view = current;
-                        continue;
-                    }
+                // Release our failed attempt before requesting another version,
+                // including when the configured budget allows a single view.
+                let previous = view.reference.clone();
+                drop(view);
+                let current = match self.acquire_quote_view(chain) {
+                    Ok(current) => current,
+                    Err(error) if error.0 == "CHAIN_NOT_READY" => return result,
+                    Err(error) => return Err(error),
+                };
+                if !is_forward_refresh(&previous, &current.reference) || Instant::now() >= deadline {
+                    return result;
                 }
+                refresh_retried = true;
+                self.metrics.refresh_retries.fetch_add(1, Ordering::Relaxed);
+                view = current;
+                continue;
             }
             if refresh_retried
                 || !wait_for_fresh_state
@@ -383,6 +387,8 @@ impl Api {
             {
                 return result;
             }
+            let previous_id = view.view_id.clone();
+            drop(view);
             let interval =
                 Duration::from_millis(self.config.config.journal.poll_interval_ms.clamp(25, 100));
             loop {
@@ -390,8 +396,8 @@ impl Api {
                 if now >= deadline {
                     return result;
                 }
-                let current = self.replica.view(chain)?;
-                if current.view_id != view.view_id {
+                let current = self.acquire_quote_view(chain)?;
+                if current.view_id != previous_id {
                     match self.check_view(&current) {
                         Ok(()) => {
                             refresh_retried = true;
@@ -403,6 +409,7 @@ impl Api {
                         Err(error) => return Err(error),
                     }
                 }
+                drop(current);
                 tokio::time::sleep_until((now + interval).min(deadline).into()).await;
             }
         }
@@ -526,11 +533,45 @@ mod tests {
     use super::*;
     use crate::evm_snapshot::{snapshot, CHAIN};
 
+    fn single_view_api() -> Api {
+        let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        Api::with_quote_view_budget(
+            config,
+            QuoteViewBudget {
+                per_chain_views: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn waiting_for_fresh_state_releases_the_only_view_slot() {
+        let api = single_view_api();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        let next = snapshot(2);
+        let mut attempts = 0;
+        let result = api
+            .quote_with_current_view(CHAIN, true, |view, _| {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    api.replica.install_baseline(next.clone()).unwrap();
+                    Err(err("STATE_TOO_OLD"))
+                } else {
+                    Ok(json!(view.reference))
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, json!(next.reference));
+        assert_eq!(attempts, 2);
+        assert_eq!(api.replica.quote_view_stats(CHAIN).unwrap().chain_rejected, 0);
+    }
+
     #[tokio::test]
     async fn current_quote_retries_a_forward_refresh_with_the_original_deadline() {
         for kind in ["EXACT_IN", "EXACT_OUT"] {
-            let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
-            let api = Api::new(config).unwrap();
+            let api = single_view_api();
             let mut initial = snapshot(1);
             let pool = &mut initial.pools[0];
             pool.protocol = "pancake-v2".into();

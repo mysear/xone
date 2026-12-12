@@ -80,6 +80,14 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 开发配置使用显式明文连接，生产模板启用 Kafka mTLS。真实 ISR、多区故障和发布验收记录见上层进度文档。`VERIFIED` 仍需独立执行后端。
 
+## 报价视图预算
+
+默认每条链允许报价请求及缓存同时持有 32 个版本、估算 512 MiB，单个 `Replica` 的所有链合计 128 个版本、估算 2 GiB。嵌入方可通过 `Api::with_quote_view_budget` 或 `Replica::with_quote_view_budget` 传入 `QuoteViewBudget`。报价读取使用 `quote_view`。状态发布、恢复与管理读取不受报价名额限制，因此链就绪时新版本的报价仍可能被限流。
+
+同一发布版本的并发读者共用名额，跨版本共享的池集合和图各计一次。池内容与顺序完全一致时复用池集合，局部改变仍替换整个池集合。字节估算未完整计入拓扑、索引及分配器开销，不能用作进程 RSS 上限。
+
+超限时 API 清理已过期或已撤销的缓存，有回收才重试一次。仍超限返回 HTTP 503 和 `QUOTE_VIEW_BUDGET_EXHAUSTED`。按链观察 `xone_quote_view_versions`、`xone_quote_view_estimated_bytes` 和 `xone_quote_view_rejected_total`。最后一项统计副本拒绝次数，包含清理后重试成功的首次拒绝。可用 `Replica::quote_view_stats` 同时查看单链和全链用量。
+
 ## 环境配置与调试
 
 `routing.max_pools_per_hop` 与 `routing.max_touched_ticks` 可分别设置每次路径扩展的不同物理池上限和单笔报价累计遍历步数上限，取值为正整数。省略字段时，对应上限不启用。候选搜索最多使用剩余遍历步数的一半，其余供拆单分配及重算使用。遍历计数包括 tick、bin、bitmap 扫描和失败探测。

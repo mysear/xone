@@ -89,6 +89,20 @@ pub(super) fn insert_quote<T>(
 }
 
 impl Api {
+    pub(super) fn acquire_quote_view(&self, chain: &str) -> Result<Arc<QuoteView>> {
+        match self.replica.quote_view(chain) {
+            Err(error) if error.0 == "QUOTE_VIEW_BUDGET_EXHAUSTED" => {
+                // A global limit can be held by a different chain's retired view.
+                // Only remove expired or invalid owners, never live quote IDs.
+                if self.prune_cached_views(now_ms())?.total() == 0 {
+                    return Err(error);
+                }
+                self.replica.quote_view(chain)
+            }
+            result => result,
+        }
+    }
+
     pub(super) fn quote_cache_capacity(&self) -> (usize, usize) {
         let global = self.config.config.api.requests_per_minute.clamp(16, 10000) as usize;
         let chains = self.config.config.chains.len().max(1);
@@ -133,6 +147,10 @@ mod tests {
     use super::*;
 
     pub(super) async fn populated() -> (Api, Snapshot, String, String) {
+        populated_with_budget(QuoteViewBudget::default()).await
+    }
+
+    async fn populated_with_budget(budget: QuoteViewBudget) -> (Api, Snapshot, String, String) {
         let data: Value =
             serde_json::from_str(include_str!("../../../test/contracts/v2-exact-out.json"))
                 .unwrap();
@@ -170,7 +188,7 @@ mod tests {
         // the entire quote TTL before the first cache entry is available.
         config.config.routing.max_hops = 1;
         config.config.routing.max_splits = 1;
-        let api = Api::new(config).unwrap();
+        let api = Api::with_quote_view_budget(config, budget).unwrap();
         api.replica.install_baseline(snapshot.clone()).unwrap();
         let request = json!({"chainKey":"evm:31337", "kind":"EXACT_OUT", "sellToken":data["grid"]["paths"][0][0],
             "buyToken":data["grid"]["paths"][0][1], "buyAmount":data["grid"]["target_output"],
@@ -212,6 +230,80 @@ mod tests {
             exact_in["quoteId"].as_str().unwrap().into(),
             exact_out["quoteId"].as_str().unwrap().into(),
         )
+    }
+
+    #[tokio::test]
+    async fn quote_view_budget_reclaims_revoked_owners_before_retrying_http_quotes() {
+        let (api, mut snapshot, exact_in, _) = populated_with_budget(QuoteViewBudget {
+            per_chain_views: 1,
+            ..Default::default()
+        })
+        .await;
+        let chain = "evm:31337";
+        let mut headers = HeaderMap::new();
+        if !api.config.token.is_empty() {
+            headers.insert(
+                "authorization",
+                format!("Bearer {}", api.config.token).parse().unwrap(),
+            );
+        }
+        let pool = &snapshot.pools[0];
+        let mut request = json!({"chainKey":chain,"kind":"EXACT_IN","sellToken":pool.token0,
+            "buyToken":pool.token1,"sellAmount":"1000","slippageBps":50,"verification":"FAST"});
+        let in_flight = api.cache.lock().unwrap()[&exact_in].view.clone();
+        snapshot.reference.online_generation += 1;
+        snapshot.reference.journal_seq += 1;
+        api.replica.install_baseline(snapshot.clone()).unwrap();
+        for kind in ["EXACT_IN", "EXACT_OUT"] {
+            let state = State(api.clone());
+            let result = if kind == "EXACT_IN" {
+                quote(state, headers.clone(), request.to_string().into()).await
+            } else {
+                request["kind"] = kind.into();
+                request.as_object_mut().unwrap().remove("sellAmount");
+                request["buyAmount"] = "1000".into();
+                request["maxSellAmount"] = "10000".into();
+                exact_out::quote(state, headers.clone(), request.to_string().into()).await
+            };
+            let (status, Json(body)) = result.unwrap_err();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"], "QUOTE_VIEW_BUDGET_EXHAUSTED");
+        }
+        assert!(api.cache.lock().unwrap().is_empty());
+        assert!(api.exact_out_cache.lock().unwrap().is_empty());
+        assert!(api.preparations.lock().unwrap().is_empty());
+        let stats = api.replica.quote_view_stats(chain).unwrap();
+        assert_eq!(stats.chain_views, 1);
+        assert!(stats.chain_bytes > 0 && stats.chain_rejected >= 2);
+        let metrics = api.recovery_prometheus();
+        for (metric, value) in [
+            ("versions", stats.chain_views),
+            ("estimated_bytes", stats.chain_bytes),
+            ("rejected_total", stats.chain_rejected),
+        ] {
+            assert!(metrics.contains(&format!(
+                "xone_quote_view_{metric}{{chain={chain:?}}} {value}\n"
+            )));
+        }
+        drop(in_flight);
+        let head = api.acquire_quote_view(chain).unwrap();
+        assert_eq!(head.reference, snapshot.reference);
+    }
+
+    #[tokio::test]
+    async fn quote_view_budget_retries_when_only_revoked_cache_entries_hold_the_slot() {
+        let (api, mut snapshot, _, _) = populated_with_budget(QuoteViewBudget {
+            per_chain_views: 1,
+            ..Default::default()
+        })
+        .await;
+        snapshot.reference.online_generation += 1;
+        snapshot.reference.journal_seq += 1;
+        api.replica.install_baseline(snapshot.clone()).unwrap();
+        let head = api.acquire_quote_view("evm:31337").unwrap();
+        assert_eq!(head.reference, snapshot.reference);
+        let stats = api.replica.quote_view_stats("evm:31337").unwrap();
+        assert_eq!(stats.chain_rejected, 1);
     }
 
     #[test]

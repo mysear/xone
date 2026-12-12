@@ -61,7 +61,7 @@ use xone_domain::{err, hash, Amount, Pool, Record, Result, Snapshot};
 use xone_execution_plan::{Context, Plan};
 use xone_kafka_transport::{Bootstrap, Cursor, Reader, Unit};
 use xone_observability::{now_ms, Logger};
-use xone_state_replica::{QuoteView, Replica};
+use xone_state_replica::{QuoteView, QuoteViewBudget, Replica};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Constraints {
@@ -324,7 +324,7 @@ fn align_kafka_reader(
     let view = staged.view(chain)?;
     let snapshot = Snapshot {
         reference: view.reference.clone(),
-        pools: view.pools.clone(),
+        pools: view.pools.to_vec(),
         source: view.source.clone(),
         history_gaps: view.history_gaps.clone(),
         history_gap_archive: view.history_gap_archive.clone(),
@@ -431,6 +431,10 @@ fn state_url_in_scope(path: &str, base: &str) -> bool {
 
 impl Api {
     pub fn new(config: ConfigSnapshot) -> Result<Self> {
+        Self::with_quote_view_budget(config, QuoteViewBudget::default())
+    }
+
+    pub fn with_quote_view_budget(config: ConfigSnapshot, budget: QuoteViewBudget) -> Result<Self> {
         config.config.validate("dex-router")?;
         let owner_state_control = state_control::owner_endpoints(&config)?;
         let journal = &config.config.journal;
@@ -514,7 +518,7 @@ impl Api {
             owner_tls_client,
             checkpoint_peer_tls_client,
             owner_state_control,
-            replica: Arc::new(Replica::new(owners)),
+            replica: Arc::new(Replica::with_quote_view_budget(owners, budget)),
             logger,
             cache: Arc::new(Mutex::new(BTreeMap::new())),
             exact_out_cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1684,7 +1688,7 @@ impl Api {
                 cursor,
                 snapshot: Snapshot {
                     reference,
-                    pools: view.pools.clone(),
+                    pools: view.pools.to_vec(),
                     source: view.source.clone(),
                     history_gaps: view.history_gaps.clone(),
                     history_gap_archive: view.history_gap_archive.clone(),
@@ -2083,6 +2087,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         "NATIVE_VALUATION_PUBLICATION_PRECONDITION" => StatusCode::CONFLICT,
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "CHAIN_NOT_READY"
+        | "QUOTE_VIEW_BUDGET_EXHAUSTED"
         | "STATE_TOO_OLD"
         | "STATE_CLOCK_SKEW"
         | "QUOTE_HEAD_UNAVAILABLE"
@@ -3223,7 +3228,7 @@ async fn quote_options(
                     }
                 }
             }
-            for pool in &v.pools {
+            for pool in v.pools.iter() {
                 let mut directions = Vec::new();
                 if let Some(edges) = by_pool.get(pool.pool_id.as_str()) {
                     for (from, edge) in edges {

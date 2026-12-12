@@ -97,7 +97,7 @@ fn can_quote(v: &QuoteView, p: &Pool) {
 }
 fn assert_complete(v: &QuoteView, s: &Snapshot) {
     assert!(v.is_valid());
-    assert_eq!(v.pools, s.pools);
+    assert_eq!(*v.pools, s.pools);
     assert_eq!(v.reference, s.reference);
     assert_eq!(scope_hash(&v.pools).unwrap(), s.reference.scope_hash);
 }

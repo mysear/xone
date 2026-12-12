@@ -1,19 +1,23 @@
 mod liquidity_transition;
 mod protocol_view;
+mod retention;
 pub use protocol_view::ProtocolQuoteView;
+pub use retention::{QuoteViewBudget, QuoteViewStats};
 use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
-use xone_domain::{err, hash, Gap, HistoryGapArchiveRef, Pool, Record, Result, Snapshot, SnapshotRef};
+use xone_domain::{
+    err, hash, Gap, HistoryGapArchiveRef, Pool, Record, Result, Snapshot, SnapshotRef,
+};
 use xone_routing::Graph;
 #[derive(Clone, Debug)]
 pub struct QuoteView {
     pub reference: SnapshotRef,
-    pub pools: Vec<Pool>,
+    pub pools: Arc<Vec<Pool>>,
     pub graph: Arc<Graph>,
     pub graph_version: u64,
     pub view_id: String,
@@ -24,6 +28,7 @@ pub struct QuoteView {
     valid: Arc<AtomicBool>,
     journal_conflict: Arc<AtomicBool>,
     applied_fact_digest: Option<String>,
+    estimated: retention::ViewSize,
 }
 impl QuoteView {
     fn fence_journal_conflict(&self) {
@@ -82,13 +87,23 @@ pub struct Replica {
     owners: BTreeMap<String, (String, u64)>,
     views: RwLock<BTreeMap<String, Arc<QuoteView>>>,
     reorgs: RwLock<BTreeMap<String, Record>>,
+    budget: QuoteViewBudget,
+    retained: Mutex<retention::Retained>,
 }
 impl Replica {
     pub fn new(owners: Vec<(String, String, u64)>) -> Self {
+        Self::with_quote_view_budget(owners, QuoteViewBudget::default())
+    }
+    pub fn with_quote_view_budget(
+        owners: Vec<(String, String, u64)>,
+        budget: QuoteViewBudget,
+    ) -> Self {
         Self {
             owners: owners.into_iter().map(|(k, o, a)| (k, (o, a))).collect(),
             views: RwLock::new(BTreeMap::new()),
             reorgs: RwLock::new(BTreeMap::new()),
+            budget,
+            retained: Mutex::default(),
         }
     }
     fn validate_scope(&self, reference: &SnapshotRef, pools: &[Pool]) -> Result<()> {
@@ -179,16 +194,14 @@ impl Replica {
             }
             if old.reference.journal_seq == s.reference.journal_seq
                 && (old.reference != s.reference
-                    || old.pools != s.pools
+                    || *old.pools != s.pools
                     || old.history_gap_archive != s.history_gap_archive
                     || (s.history_gap_archive.is_some() && old.history_gaps != s.history_gaps))
             {
                 old.fence_journal_conflict();
                 return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
             }
-            if old.reference == s.reference
-                && (!checkpoint || old.is_valid())
-            {
+            if old.reference == s.reference && (!checkpoint || old.is_valid()) {
                 if !old.is_valid() {
                     return Err(err("REANCHOR_REQUIRED"));
                 }
@@ -196,7 +209,8 @@ impl Replica {
                     let mut refreshed = (**old).clone();
                     refreshed.history_gaps = s.history_gaps;
                     refreshed.source = s.source;
-                    views.insert(s.reference.block.chain_key, Arc::new(refreshed));
+                    let next = refreshed.shared(previous)?;
+                    views.insert(s.reference.block.chain_key, next);
                 }
                 return Ok(());
             }
@@ -245,10 +259,10 @@ impl Replica {
             &view_id,
             valid.clone(),
         )?;
-        let view = Arc::new(QuoteView {
+        let view = QuoteView {
             protocol_views,
             reference: s.reference.clone(),
-            pools: s.pools,
+            pools: Arc::new(s.pools),
             graph,
             graph_version,
             view_id,
@@ -258,7 +272,9 @@ impl Replica {
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
             applied_fact_digest: None,
-        });
+            estimated: Default::default(),
+        }
+        .shared(previous)?;
         if let Some(old) = previous {
             old.valid.store(false, Ordering::Release);
         }
@@ -355,7 +371,7 @@ impl Replica {
             if r.reference.journal_seq == old.reference.journal_seq
                 && (r.kind == "BLOCK_COMMIT" || r.kind == "REORG_COMMIT")
             {
-                if r.reference != old.reference || r.pools != old.pools {
+                if r.reference != old.reference || r.pools != *old.pools {
                     old.fence_journal_conflict();
                     return Err(err("DUPLICATE_CONTENT_CONFLICT"));
                 }
@@ -393,7 +409,7 @@ impl Replica {
                         .checked_add(1)
                         .ok_or_else(|| err("EPOCH_OVERFLOW"))?
                     || r.reference.block != old.reference.block
-                    || r.pools != old.pools
+                    || r.pools != *old.pools
                     || r.reference.writer_epoch != old.reference.writer_epoch
                     || r.reference.adapter_set_hash != old.reference.adapter_set_hash
                     || r.reference.scope_hash != old.reference.scope_hash
@@ -408,7 +424,7 @@ impl Replica {
                 if r.reference.canonical_epoch != old.reference.canonical_epoch
                     || r.reference.writer_epoch != old.reference.writer_epoch
                     || r.reference.block != old.reference.block
-                    || r.pools != old.pools
+                    || r.pools != *old.pools
                     || r.reference.scope_hash != old.reference.scope_hash
                     || r.reference.adapter_set_hash != old.reference.adapter_set_hash
                 {
@@ -469,13 +485,10 @@ impl Replica {
             valid.clone(),
         )?;
         let applied_fact_digest = hash(&(&r.kind, &r.normalized_facts))?;
-        if invalidate_old {
-            old.valid.store(false, Ordering::Release);
-        }
-        let next = Arc::new(QuoteView {
+        let next = QuoteView {
             protocol_views,
             reference: r.reference.clone(),
-            pools: r.pools,
+            pools: Arc::new(r.pools),
             graph,
             graph_version,
             view_id,
@@ -485,7 +498,12 @@ impl Replica {
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
             applied_fact_digest: Some(applied_fact_digest),
-        });
+            estimated: Default::default(),
+        }
+        .shared(Some(old))?;
+        if invalidate_old {
+            old.valid.store(false, Ordering::Release);
+        }
         reorgs.remove(&r.reference.block.chain_key);
         views.insert(r.reference.block.chain_key, next);
         Ok(())

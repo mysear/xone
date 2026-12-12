@@ -98,6 +98,18 @@ impl Api {
     }
     pub(crate) fn recovery_prometheus(&self) -> String {
         let mut result = String::new();
+        for configured in &self.config.config.chains {
+            let chain = &configured.key;
+            if let Ok(stats) = self.replica.quote_view_stats(chain) {
+                let _ = writeln!(
+                    result,
+                    "xone_quote_view_versions{{chain={chain:?}}} {}\n\
+                     xone_quote_view_estimated_bytes{{chain={chain:?}}} {}\n\
+                     xone_quote_view_rejected_total{{chain={chain:?}}} {}",
+                    stats.chain_views, stats.chain_bytes, stats.chain_rejected,
+                );
+            }
+        }
         if let Ok(all) = self.metrics.recovery.lock() {
             for (chain, timing) in all.iter() {
                 if let Some(ms) = timing.first_snapshot_ms {
