@@ -635,9 +635,11 @@ impl Parser {
         }
         let timestamp = snapshot.reference.block.timestamp_ms;
         let now = now_ms();
-        if timestamp > now.saturating_add(30_000)
-            || now.saturating_sub(timestamp) > self.config.config.startup.max_baseline_age_ms
-        {
+        let limit = self
+            .config
+            .config
+            .baseline_age_ms(&snapshot.reference.block.chain_key);
+        if timestamp > now.saturating_add(30_000) || now.saturating_sub(timestamp) > limit {
             return Err(err("BASELINE_TOO_OLD"));
         }
         Ok(())
@@ -1257,7 +1259,7 @@ impl Parser {
         if let Some((original, status)) = stream {
             self.check_serving_receipt(original, &snapshot, &status)?;
             if now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
-                > self.config.config.startup.max_baseline_age_ms
+                > self.config.config.baseline_age_ms(chain)
             {
                 return Err(err("BASELINE_TOO_OLD"));
             }
@@ -1488,7 +1490,7 @@ async fn ready(State(s): State<Parser>) -> impl IntoResponse {
         probes.spawn(async move {
             parser.checked_current(&key).await.is_ok_and(|snapshot| {
                 now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
-                    <= parser.config.config.startup.max_baseline_age_ms
+                    <= parser.config.config.baseline_age_ms(&key)
             })
         });
     }
@@ -1593,12 +1595,7 @@ async fn quote_head(
         let before = s.checked_current(&key).await?.reference;
         let head = s
             .rpc
-            .quote_head(
-                chain,
-                &before.block,
-                config.startup.max_baseline_age_ms,
-                deadline,
-            )
+            .quote_head(chain, &before.block, config.baseline_age_ms(&key), deadline)
             .await?;
         if s.checked_current(&key).await?.reference != before {
             return Err(err("QUOTE_HEAD_UNAVAILABLE"));
@@ -2082,6 +2079,42 @@ async fn shutdown() {
 mod readiness_tests {
     use super::*;
     #[tokio::test]
+    async fn chain_age_rejects_stale_rpc_and_yellowstone_anchors() {
+        let mut cfg =
+            xone_config::load("../../config/config-test.yaml", "chain-parser-rust").unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "xone-parser-age-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        cfg.config.state.path = directory.to_string_lossy().into_owned();
+        cfg.config.chains[0].max_state_age_ms = Some(60_000);
+        let parser = Parser::with_source(cfg, None).unwrap();
+        let chain = &parser.config.config.chains[0];
+        let mut snapshot = crate::owner_baseline::snapshot(now_ms());
+        assert_eq!(snapshot.reference.block.chain_key, chain.key);
+        parser.check_rpc_baseline(&snapshot, None, None).unwrap();
+        normal_stream::require_fresh(&parser, chain, snapshot.reference.block.timestamp_ms)
+            .unwrap();
+        snapshot.reference.block.timestamp_ms -= 120_000;
+        assert_eq!(
+            parser
+                .check_rpc_baseline(&snapshot, None, None)
+                .unwrap_err()
+                .0,
+            "BASELINE_TOO_OLD"
+        );
+        assert_eq!(
+            normal_stream::require_fresh(&parser, chain, snapshot.reference.block.timestamp_ms)
+                .unwrap_err()
+                .0,
+            "BANK_MANIFEST_STALE"
+        );
+        drop(parser);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn parser_readiness_uses_parser_freshness_without_router_config() {
         let mut cfg =
             xone_config::load("../../config/config-test.yaml", "chain-parser-rust").unwrap();
@@ -2288,7 +2321,7 @@ async fn ensure_scope(
         let now = now_ms();
         snapshot.reference.block.timestamp_ms <= now.saturating_add(30_000)
             && now.saturating_sub(snapshot.reference.block.timestamp_ms)
-                <= s.config.config.startup.max_baseline_age_ms
+                <= s.config.config.baseline_age_ms(&chain)
     };
     if !s.current(&chain).is_ok_and(|snapshot| fresh(&snapshot)) {
         if s.source.is_none() && s.config.config.yellowstone.contains_key(&chain) {

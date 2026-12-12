@@ -290,15 +290,13 @@ impl Api {
             .find(|c| c.key == chain)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
         let block = &candidate.reference.block;
-        let now = xone_observability::now_ms();
         if block.chain_key != chain
             || candidate.reference.owner_service != owner.owner_service
             || candidate.reference.owner_assignment_version != owner.assignment_version
             || journal.kafka.topics.get(chain) != Some(&candidate.cursor.topic)
             || candidate.cursor.partition != 0
             || candidate.cursor.offset < 1
-            || block.timestamp_ms > now.saturating_add(30_000)
-            || now.saturating_sub(block.timestamp_ms) > cfg.config.startup.max_baseline_age_ms
+            || !self.baseline_is_fresh(chain, block.timestamp_ms, xone_observability::now_ms())
         {
             return Err(err("CHECKPOINT_PEER_IDENTITY"));
         }

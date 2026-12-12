@@ -228,7 +228,7 @@ impl Writer {
                     // The optimisation gets one shared deadline. The fallback
                     // retains its original independent full-tail budget.
                     let deadline = Instant::now() + (timeout / 4).min(Duration::from_secs(2));
-                    let Some(anchor) = read_warm_anchor(&store, &ch, topic, max_bytes, config.config.startup.max_baseline_age_ms).ok().flatten() else {
+                    let Some(anchor) = read_warm_anchor(&store, &ch, topic, max_bytes, config.config.baseline_age_ms(&ch.key)).ok().flatten() else {
                         return Ok(None);
                     };
                     if anchor.unit.snapshot.reference.writer_epoch >= replay_lease.writer_epoch {

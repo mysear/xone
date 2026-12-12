@@ -398,10 +398,11 @@ impl Api {
             });
             let expected = catalog.head_reference.clone();
             let version = catalog.schema_version;
-            if expected.block.timestamp_ms > xone_observability::now_ms().saturating_add(30000)
-                || xone_observability::now_ms().saturating_sub(expected.block.timestamp_ms)
-                    > cfg.config.startup.max_baseline_age_ms
-            {
+            if !self.baseline_is_fresh(
+                chain,
+                expected.block.timestamp_ms,
+                xone_observability::now_ms(),
+            ) {
                 return Err(err("BASELINE_TOO_OLD"));
             }
             let chain_key = chain.to_owned();

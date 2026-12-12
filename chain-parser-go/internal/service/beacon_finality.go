@@ -34,7 +34,7 @@ func (s *Service) beaconContext(ctx context.Context, ch config.Chain) (context.C
 	if err != nil {
 		return ctx, nil, err
 	}
-	view := &beaconOwnerView{proof: proof, checkpointAge: policy.MaxCheckpointAgeMS, finalizedAge: s.cfg.Config.Startup.MaxAge}
+	view := &beaconOwnerView{proof: proof, checkpointAge: policy.MaxCheckpointAgeMS, finalizedAge: s.cfg.Config.MaxBaselineAgeMS(ch.Key)}
 	if err := view.fresh(); err != nil {
 		return ctx, nil, err
 	}

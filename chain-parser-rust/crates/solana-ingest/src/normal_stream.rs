@@ -523,9 +523,8 @@ impl Parser {
     ) -> Option<tokio::time::Instant> {
         let now = tokio::time::Instant::now();
         let age = now_ms().saturating_sub(previous.block.timestamp_ms);
-        let fresh_for = Duration::from_millis(
-            self.config.config.startup.max_baseline_age_ms.saturating_sub(age),
-        );
+        let limit = self.config.config.baseline_age_ms(&chain.key);
+        let fresh_for = Duration::from_millis(limit.saturating_sub(age));
         let mut remaining = progress_deadline.saturating_duration_since(now).min(fresh_for);
         if self.control.get().is_some() {
             let writer = self.writers.get(&chain.key)?.try_lock().ok()?;
@@ -611,7 +610,7 @@ impl Parser {
         {
             return Err(err("STREAM_FINALIZED_WITNESS_REQUIRED"));
         }
-        require_fresh(self, snapshot.reference.block.timestamp_ms)
+        require_fresh(self, chain, snapshot.reference.block.timestamp_ms)
     }
     pub(super) async fn run_stream(
         self,
@@ -964,7 +963,7 @@ impl Parser {
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
             let last = store.persisted_snapshot()?.filter(|snapshot| {
                 now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
-                    <= self.config.config.startup.max_baseline_age_ms
+                    <= self.config.config.baseline_age_ms(&chain.key)
                     && serde_json::from_str::<StreamEvidence>(&snapshot.source)
                         .is_ok_and(|evidence| evidence.bank_account_state.is_some())
             });
@@ -1420,7 +1419,7 @@ impl Parser {
                         let mut skip_expired_anchor = |proof: &VerifiedManifest| {
                             if !head_first
                                 || now_ms().saturating_sub(proof.manifest.timestamp_ms)
-                                    <= self.config.config.startup.max_baseline_age_ms
+                                    <= self.config.config.baseline_age_ms(&chain.key)
                             {
                                 return false;
                             }
@@ -1537,7 +1536,7 @@ impl Parser {
                                     if skip_expired_anchor(&later_proof) {
                                         continue 'receive_session;
                                     }
-                                    require_fresh(self, later_proof.manifest.timestamp_ms)?;
+                                    require_fresh(self, chain, later_proof.manifest.timestamp_ms)?;
                                     for sequence in buffered.clone() {
                                         let queued = tokio::select! {
                                             biased;
@@ -1641,7 +1640,7 @@ impl Parser {
                         {
                             return Err(err("BANK_MANIFEST_WINDOW_LIMIT"));
                         }
-                        if !bank_is_fresh(self, proof.manifest.timestamp_ms)? && !replay_anchor {
+                        if !bank_is_fresh(self, chain, proof.manifest.timestamp_ms)? && !replay_anchor {
                             return Err(err("BANK_MANIFEST_STALE"));
                         }
                         if assembler.is_none() {
@@ -1704,7 +1703,7 @@ impl Parser {
                     captured_manifest_bytes += captured_bytes;
                     let replay_waits_for_fresh_bank = from.is_some()
                         && !published_in_session
-                        && !bank_is_fresh(self, proof.manifest.timestamp_ms)?;
+                        && !bank_is_fresh(self, chain, proof.manifest.timestamp_ms)?;
                     if replay_waits_for_fresh_bank {
                         self.stream_update(&chain.key, |s| {
                             s.phase = "AWAITING_FRESH_BANK".into();
@@ -1784,7 +1783,7 @@ impl Parser {
                         let block = crate::rpc::committed_bank_block(
                             &chain.key, &committed, proof.manifest.timestamp_ms,
                         )?;
-                        require_fresh(self, block.timestamp_ms)?;
+                        require_fresh(self, chain, block.timestamp_ms)?;
                         let state = bank_account_state(&committed.accounts, || check_account_state_stop(stop))?;
                         let opened = self.check_native_bank_floor(
                             chain, &block, &committed.parent, |floor, source| {
@@ -1881,7 +1880,7 @@ impl Parser {
                     };
                     snapshot.source =
                         serde_json::to_string(&evidence).map_err(|_| err("STREAM_EVIDENCE_ENCODING"))?;
-                    require_fresh(self, snapshot.reference.block.timestamp_ms)?;
+                    require_fresh(self, chain, snapshot.reference.block.timestamp_ms)?;
                     snapshot.validate(&admitted.owner_service, admitted.assignment_version)?;
                     {
                         let store = self.stores[&chain.key]
@@ -2259,16 +2258,16 @@ fn check_account_state_stop(stop: &tokio::sync::watch::Receiver<bool>) -> Result
     Ok(())
 }
 
-fn bank_is_fresh(parser: &Parser, timestamp: u64) -> Result<bool> {
+fn bank_is_fresh(parser: &Parser, chain: &Chain, timestamp: u64) -> Result<bool> {
     let now = now_ms();
     if timestamp > now.saturating_add(30000) {
         return Err(err("BANK_MANIFEST_STALE"));
     }
-    Ok(now.saturating_sub(timestamp) <= parser.config.config.startup.max_baseline_age_ms)
+    Ok(now.saturating_sub(timestamp) <= parser.config.config.baseline_age_ms(&chain.key))
 }
 
-fn require_fresh(parser: &Parser, timestamp: u64) -> Result<()> {
-    if bank_is_fresh(parser, timestamp)? {
+pub(super) fn require_fresh(parser: &Parser, chain: &Chain, timestamp: u64) -> Result<()> {
+    if bank_is_fresh(parser, chain, timestamp)? {
         Ok(())
     } else {
         Err(err("BANK_MANIFEST_STALE"))

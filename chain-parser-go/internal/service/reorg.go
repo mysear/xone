@@ -142,7 +142,7 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 	}
 	candidate := old
 	candidate.Reference.Block = head
-	if e = bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+	if e = bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key)); e != nil {
 		return e
 	}
 	if e = a.ConfirmBlock(ctx, head); e != nil {
@@ -328,7 +328,7 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 	if e = a.ConfirmBlock(ctx, head); e != nil {
 		return e
 	}
-	if e = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+	if e = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key)); e != nil {
 		return e
 	}
 	projectFacts := evm.SwapJournalFacts

@@ -3826,16 +3826,35 @@ mod tests {
         let exact_out = exact_out_api.exact_out_cache.lock().unwrap()[&exact_out_id]
             .plan
             .clone();
+        // Cost scoring requires signed prices bound to each fixture's own anchor.
+        for (api, sell, buy) in [
+            (
+                &mut exact_in_api,
+                &exact_in.context.sell_token,
+                &exact_in.context.buy_token,
+            ),
+            (
+                &mut exact_out_api,
+                &exact_out.context.sell_token,
+                &exact_out.context.buy_token,
+            ),
+        ] {
+            let backend = Arc::get_mut(api.local_simulation.as_mut().unwrap()).unwrap();
+            let (_price_file, valuation) =
+                signed_fixture_prices(&backend.fixture().state_anchor, sell, buy);
+            let config = Arc::make_mut(&mut api.config);
+            config.config.simulation.candidate_cost_max_plans = 1;
+            config.config.simulation.native_valuation = Some(valuation);
+            config.config.validate("dex-router").unwrap();
+            let store =
+                crate::transaction_economics::ValuationStore::load(config, backend.fixture())
+                    .unwrap()
+                    .unwrap();
+            backend.valuation = Some(store.snapshot().unwrap());
+            backend.valuation_store = Some(Arc::new(store));
+        }
         // Keep the fixture backend's single permit occupied so cost scoring
         // deterministically sees admission pressure without spawning a worker.
-        Arc::make_mut(&mut exact_in_api.config)
-            .config
-            .simulation
-            .candidate_cost_max_plans = 1;
-        Arc::make_mut(&mut exact_out_api.config)
-            .config
-            .simulation
-            .candidate_cost_max_plans = 1;
         let _in_permit = exact_in_api
             .local_simulation
             .as_ref()
@@ -4008,17 +4027,108 @@ mod tests {
         historical_op_fixture(Some(worker), Some(bank)).await;
     }
 
+    fn signed_fixture_prices(
+        anchor: &xone_simulation::evm_fixture::StateAnchor,
+        sell_token: &str,
+        buy_token: &str,
+    ) -> (
+        tempfile::NamedTempFile,
+        xone_domain::native_valuation::NativeValuationConfig,
+    ) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use xone_domain::native_valuation::{NativeValuationConfig, PricePolicy};
+        use xone_execution_preparation::native_valuation::{
+            signing_message, PriceAnchor, PriceBook, PriceObservation, PriceSignature, SignedPrice,
+        };
+
+        let timestamp = anchor.timestamp;
+        let price_file = tempfile::NamedTempFile::new().unwrap();
+        let signers = [
+            (
+                "fixture-a",
+                Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap(),
+            ),
+            (
+                "fixture-b",
+                Ed25519KeyPair::from_seed_unchecked(&[29; 32]).unwrap(),
+            ),
+        ];
+        let policy = PricePolicy {
+            source_id: "historical-op-fee-reserve-fixture".into(),
+            chain_key: anchor.chain_key.clone(),
+            genesis_hash: anchor.genesis_hash.clone(),
+            token: buy_token.into(),
+            signers: signers
+                .iter()
+                .map(|(id, signer)| ((*id).into(), hex::encode(signer.public_key())))
+                .collect(),
+            threshold: signers.len(),
+            max_age_ms: 10_000,
+            max_validity_ms: 10_000,
+            market_feed: None,
+        };
+        let observation = PriceObservation {
+            schema_version: 1,
+            publication_revision: 0,
+            policy_hash: policy.identity().unwrap(),
+            anchor: PriceAnchor {
+                chain_key: anchor.chain_key.clone(),
+                genesis_hash: anchor.genesis_hash.clone(),
+                block_number: anchor.block_number,
+                block_hash: anchor.block_hash.clone(),
+                parent_hash: anchor.parent_hash.clone(),
+                timestamp_ms: timestamp * 1000,
+            },
+            token: policy.token.clone(),
+            token_atoms: "1".parse().unwrap(),
+            native_atoms: "1".parse().unwrap(),
+            observed_at_ms: timestamp * 1000,
+            valid_until_ms: timestamp * 1000 + 10_000,
+            market_feed: None,
+        };
+        let sell_policy = PricePolicy {
+            token: sell_token.into(),
+            ..policy.clone()
+        };
+        let authorize = |observation: PriceObservation| {
+            let message = signing_message(&observation).unwrap();
+            SignedPrice {
+                observation,
+                signatures: signers
+                    .iter()
+                    .map(|(id, signer)| PriceSignature {
+                        key_id: (*id).into(),
+                        signature: hex::encode(signer.sign(&message)),
+                    })
+                    .collect(),
+            }
+        };
+        let book = PriceBook {
+            schema_version: 1,
+            prices: vec![
+                authorize(PriceObservation {
+                    token: sell_policy.token.clone(),
+                    policy_hash: sell_policy.identity().unwrap(),
+                    ..observation.clone()
+                }),
+                authorize(observation),
+            ],
+        };
+        serde_json::to_writer(price_file.as_file(), &book).unwrap();
+        let valuation = NativeValuationConfig {
+            observations_file: price_file.path().to_str().unwrap().into(),
+            publication_journal: None,
+            policies: vec![policy, sell_policy],
+        };
+        (price_file, valuation)
+    }
+
     async fn historical_op_fixture(worker: Option<PathBuf>, route_bank: Option<Value>) {
         use axum::{
             body::Body,
             http::{Request, StatusCode},
         };
-        use ring::signature::{Ed25519KeyPair, KeyPair};
         use tower::ServiceExt;
-        use xone_domain::native_valuation::{NativeValuationConfig, PricePolicy};
-        use xone_execution_preparation::native_valuation::{
-            signing_message, PriceAnchor, PriceBook, PriceObservation, PriceSignature, SignedPrice,
-        };
 
         let (bound, mut pools, rpc, mut original) = super::execution_source::fixture();
         let mut context = bound.plan.context.clone();
@@ -4118,79 +4228,11 @@ mod tests {
             "op_attributes_calldata":format!("0x{}",hex::encode(&attributes))});
         let temporary = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(temporary.path(), serde_json::to_vec(&state).unwrap()).unwrap();
-        let price_file = tempfile::NamedTempFile::new().unwrap();
-        let signers = [
-            (
-                "fixture-a",
-                Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap(),
-            ),
-            (
-                "fixture-b",
-                Ed25519KeyPair::from_seed_unchecked(&[29; 32]).unwrap(),
-            ),
-        ];
-        let policy = PricePolicy {
-            source_id: "historical-op-fee-reserve-fixture".into(),
-            chain_key: chain.into(),
-            genesis_hash: genesis_hash.clone(),
-            token: context.buy_token.clone(),
-            signers: signers
-                .iter()
-                .map(|(id, signer)| ((*id).into(), hex::encode(signer.public_key())))
-                .collect(),
-            threshold: signers.len(),
-            max_age_ms: 10_000,
-            max_validity_ms: 10_000,
-            market_feed: None,
-        };
-        let observation = PriceObservation {
-            schema_version: 1,
-            publication_revision: 0,
-            policy_hash: policy.identity().unwrap(),
-            anchor: PriceAnchor {
-                chain_key: chain.into(),
-                genesis_hash: genesis_hash.clone(),
-                block_number: anchor["block_number"].as_u64().unwrap(),
-                block_hash: anchor["block_hash"].as_str().unwrap().into(),
-                parent_hash: anchor["parent_hash"].as_str().unwrap().into(),
-                timestamp_ms: timestamp * 1000,
-            },
-            token: policy.token.clone(),
-            token_atoms: "1".parse().unwrap(),
-            native_atoms: "1".parse().unwrap(),
-            observed_at_ms: timestamp * 1000,
-            valid_until_ms: timestamp * 1000 + 10_000,
-            market_feed: None,
-        };
-        let sell_policy = PricePolicy {
-            token: context.sell_token.clone(),
-            ..policy.clone()
-        };
-        let authorize = |observation: PriceObservation| {
-            let message = signing_message(&observation).unwrap();
-            SignedPrice {
-                observation,
-                signatures: signers
-                    .iter()
-                    .map(|(id, signer)| PriceSignature {
-                        key_id: (*id).into(),
-                        signature: hex::encode(signer.sign(&message)),
-                    })
-                    .collect(),
-            }
-        };
-        let book = PriceBook {
-            schema_version: 1,
-            prices: vec![
-                authorize(PriceObservation {
-                    token: sell_policy.token.clone(),
-                    policy_hash: sell_policy.identity().unwrap(),
-                    ..observation.clone()
-                }),
-                authorize(observation),
-            ],
-        };
-        serde_json::to_writer(price_file.as_file(), &book).unwrap();
+        let (_price_file, valuation) = signed_fixture_prices(
+            &serde_json::from_value(anchor).unwrap(),
+            &context.sell_token,
+            &context.buy_token,
+        );
         let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         config.token = "historical-op-fee-reserve-test-token".into();
         config.config.chains.truncate(1);
@@ -4214,11 +4256,7 @@ mod tests {
         simulation.max_gas = 15_000_000;
         let max_plans = if worker.is_some() { 2 } else { 1 };
         simulation.candidate_cost_max_plans = max_plans;
-        simulation.native_valuation = Some(NativeValuationConfig {
-            observations_file: price_file.path().to_str().unwrap().into(),
-            publication_journal: None,
-            policies: vec![policy, sell_policy],
-        });
+        simulation.native_valuation = Some(valuation);
         let mut api = crate::Api::new(config).unwrap();
         let run_worker = worker.is_some();
         if let Some(path) = worker {

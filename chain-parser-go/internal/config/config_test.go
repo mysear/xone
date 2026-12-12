@@ -23,6 +23,87 @@ func TestValidSingleFileAndInvalidYAML(t *testing.T) {
 		}
 	}
 }
+func TestChainMaxStateAgeMS(t *testing.T) {
+	const fixture = "../../config/config-test.yaml"
+	original, err := Load(fixture, "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := decodeDocument(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := doc["chains"].([]any)[0].(map[string]any)
+	path := filepath.Join(t.TempDir(), "age.yaml")
+	load := func() (*Snapshot, error) {
+		t.Helper()
+		data, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path, "chain-parser-go")
+	}
+	key := original.Config.Chains[0].Key
+	if original.Config.MaxBaselineAgeMS(key) != original.Config.Startup.MaxAge {
+		t.Fatal("missing per-chain age changed the global limit")
+	}
+	for _, alias := range []string{"MAX_STATE_AGE_MS", "max_State_age_ms"} {
+		for _, value := range []any{nil, 1000} {
+			chain[alias] = value
+			if _, err := load(); err == nil || err.Error() != "CHAIN_MAX_STATE_AGE_INVALID" {
+				t.Fatalf("accepted noncanonical %s=%v: %v", alias, value, err)
+			}
+			chain["max_state_age_ms"] = 500
+			if _, err := load(); err == nil || err.Error() != "CHAIN_MAX_STATE_AGE_INVALID" {
+				t.Fatalf("accepted duplicate %s=%v: %v", alias, value, err)
+			}
+			delete(chain, "max_state_age_ms")
+			delete(chain, alias)
+		}
+	}
+	doc["CHAINS"] = doc["chains"]
+	if _, err := load(); err == nil || err.Error() != "CONFIG_CHAINS_TYPE" {
+		t.Fatal("accepted duplicate chain list", err)
+	}
+	delete(doc, "CHAINS")
+	chain["max_state_age_mss"] = 500
+	if _, err := load(); err == nil || err.Error() != "CONFIG_SCHEMA_MISMATCH" {
+		t.Fatal("accepted misspelled age field", err)
+	}
+	delete(chain, "max_state_age_mss")
+	for _, invalid := range []any{nil, 0, uint64(315360000001)} {
+		chain["max_state_age_ms"] = invalid
+		if _, err := load(); err == nil || err.Error() != "CHAIN_MAX_STATE_AGE_INVALID" {
+			t.Fatalf("invalid age %v: %v", invalid, err)
+		}
+	}
+	for _, age := range []uint64{1, 315360000000} {
+		chain["max_state_age_ms"] = age
+		s, err := load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.PublicHash == original.PublicHash || s.EconomicHash == original.EconomicHash {
+			t.Fatal("chain age absent from configuration hashes")
+		}
+		s.Config.Startup.MaxAge = 60000
+		if got := s.Config.MaxBaselineAgeMS(key); got != min(age, uint64(60000)) {
+			t.Fatalf("chain age %d produced %d", age, got)
+		}
+	}
+	delete(chain, "max_state_age_ms")
+	if s, err := load(); err != nil || s.PublicHash != original.PublicHash || s.EconomicHash != original.EconomicHash {
+		t.Fatal("omitting chain age changed config identity", err)
+	}
+}
+
 func TestInvalidConfigDoesNotLeakSecrets(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "bad.yaml")

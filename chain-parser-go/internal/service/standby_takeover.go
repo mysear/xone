@@ -36,7 +36,7 @@ func (w *writerSession) standbyTail(ctx context.Context) (*journal.Unit, journal
 	}
 	ref := checkpoint.Unit.Snapshot.Reference
 	if !standbyOwnsReference(w.chain, ref) || ref.WriterEpoch >= w.lease.WriterEpoch ||
-		bootstrap.CheckFresh(checkpoint.Unit.Snapshot, uint64(time.Now().UnixMilli()), w.cfg.Config.Startup.MaxAge) != nil {
+		bootstrap.CheckFresh(checkpoint.Unit.Snapshot, uint64(time.Now().UnixMilli()), w.cfg.Config.MaxBaselineAgeMS(w.chain.Key)) != nil {
 		return nil, journal.Cursor{}, nil
 	}
 	hash, err := checkpoint.Unit.CanonicalHash()
@@ -47,7 +47,7 @@ func (w *writerSession) standbyTail(ctx context.Context) (*journal.Unit, journal
 		Position: journal.UnitPosition{BeginOffset: checkpoint.BeginOffset, Cursor: checkpoint.Cursor}}
 	latest, cursor, start, err := w.kafka.TailFromAnchor(try, anchor)
 	if err != nil || latest == nil || try.Err() != nil ||
-		bootstrap.CheckTimestampMS(ref.Block.TimestampMS, uint64(time.Now().UnixMilli()), w.cfg.Config.Startup.MaxAge) != nil ||
+		bootstrap.CheckTimestampMS(ref.Block.TimestampMS, uint64(time.Now().UnixMilli()), w.cfg.Config.MaxBaselineAgeMS(w.chain.Key)) != nil ||
 		!standbyOwnsReference(w.chain, latest.Snapshot.Reference) ||
 		!standbyTailCoversFloor(latest.Snapshot.Reference, w.store.DurableRef(), w.lease) {
 		return nil, journal.Cursor{}, nil

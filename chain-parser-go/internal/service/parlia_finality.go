@@ -99,7 +99,7 @@ func (s *Service) readParliaOwnerWindow(ctx context.Context, window evm.ParliaRo
 		if err != nil {
 			return nil, err
 		}
-		view = &parliaOwnerView{proof: proof, digest: digest, maxAge: s.cfg.Config.Startup.MaxAge, headers: data}
+		view = &parliaOwnerView{proof: proof, digest: digest, maxAge: s.cfg.Config.MaxBaselineAgeMS(proof.FinalizedReference().ChainKey), headers: data}
 	}
 	return view, nil
 }

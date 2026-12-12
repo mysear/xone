@@ -270,7 +270,7 @@ impl Parser {
         let now = now_ms();
         if snapshot.reference.block.timestamp_ms > now.saturating_add(30000)
             || now.saturating_sub(snapshot.reference.block.timestamp_ms)
-                > self.config.config.startup.max_baseline_age_ms
+                > self.config.config.baseline_age_ms(&chain.key)
         {
             return Err(err("BASELINE_TOO_OLD"));
         }
@@ -420,8 +420,8 @@ impl Parser {
             max_account_bytes: cfg.max_stream_bytes as u64,
             max_tail_events: cfg.max_replay_records as u64,
             max_tail_bytes: cfg.max_stream_bytes as u64,
-            max_tail_age_ms: self.config.config.startup.max_baseline_age_ms,
-            max_baseline_age_ms: self.config.config.startup.max_baseline_age_ms,
+            max_tail_age_ms: self.config.config.baseline_age_ms(&chain.key),
+            max_baseline_age_ms: self.config.config.baseline_age_ms(&chain.key),
             shard_accounts: 100,
         };
         let anchor = source.anchor();

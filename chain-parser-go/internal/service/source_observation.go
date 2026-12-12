@@ -47,7 +47,7 @@ func (s *Service) quoteHead(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		result.ObservedAtMS = uint64(time.Now().UnixMilli())
-		if err := bootstrap.CheckTimestampMS(head.TimestampMS, result.ObservedAtMS, s.cfg.Config.Startup.MaxAge); err != nil {
+		if err := bootstrap.CheckTimestampMS(head.TimestampMS, result.ObservedAtMS, s.cfg.Config.MaxBaselineAgeMS(key)); err != nil {
 			return err
 		}
 		if !runtimeDigest(head.Hash) || !runtimeDigest(head.ParentHash) {
@@ -124,7 +124,7 @@ func (s *Service) observeChainHeader(ctx context.Context, chain config.Chain, ta
 				return err
 			}
 		}
-		return bootstrap.CheckFresh(domain.Snapshot{Reference: domain.SnapshotRef{Block: head}}, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
+		return bootstrap.CheckFresh(domain.Snapshot{Reference: domain.SnapshotRef{Block: head}}, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(chain.Key))
 	}
 	if err := s.rawMaintenance.Observe(ctx, chain.Key, RawObserveChainBaseline, observe); err != nil {
 		return domain.BlockRef{}, err

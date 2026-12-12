@@ -283,7 +283,7 @@ func (m *RawMaintenance) Replay(ctx context.Context, key string, request RawRepl
 			return nil, e
 		}
 		if s.Namespace == ingest.NamespaceOnline {
-			if e = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), m.s.cfg.Config.Startup.MaxAge); e != nil {
+			if e = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), m.s.cfg.Config.MaxBaselineAgeMS(key)); e != nil {
 				return nil, e
 			}
 		}

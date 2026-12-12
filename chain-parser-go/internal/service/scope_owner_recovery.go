@@ -320,7 +320,8 @@ func (s *Service) publishRecoveredScope(ctx context.Context, chain config.Chain,
 	ref := snapshot.Reference
 	fence := bootstrap.Fence{ChainKey: chain.Key, ChainIdentity: chain.Genesis, Owner: chain.Owner, Assignment: chain.Assignment, Generation: ref.OnlineGeneration, CanonicalEpoch: ref.CanonicalEpoch, WriterEpoch: ref.WriterEpoch, AdapterVersion: ref.AdapterSetHash, SchemaVersion: fmt.Sprint(ref.SchemaVersion)}
 	budget := uint64(s.cfg.Config.Journal.MaxBytes)
-	limits := bootstrap.ScopeLimits{MaxJobs: 1, MaxAccountBytes: budget, MaxTailEvents: s.cfg.Config.Startup.MaxTail, MaxTailBytes: budget, MaxTailAgeMS: s.cfg.Config.Startup.MaxAge, MaxBaselineAgeMS: s.cfg.Config.Startup.MaxAge, ShardAccounts: 32}
+	maxAge := s.cfg.Config.MaxBaselineAgeMS(chain.Key)
+	limits := bootstrap.ScopeLimits{MaxJobs: 1, MaxAccountBytes: budget, MaxTailEvents: s.cfg.Config.Startup.MaxTail, MaxTailBytes: budget, MaxTailAgeMS: maxAge, MaxBaselineAgeMS: maxAge, ShardAccounts: 32}
 	stateLimit := budget*4 + 1<<20
 	if stateLimit > 64<<20 {
 		stateLimit = 64 << 20

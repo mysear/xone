@@ -51,7 +51,7 @@ func refreshOPSpan(ctx context.Context, snapshot *config.Snapshot, submissions [
 			if err != nil {
 				return nil, err
 			}
-			return proof, proof.CheckOnlineAge(time.Now(), policy.MaxCheckpointAgeMS, snapshot.Config.Startup.MaxAge)
+			return proof, proof.CheckOnlineAge(time.Now(), policy.MaxCheckpointAgeMS, snapshot.Config.MaxBaselineAgeMS(chain.Key))
 		}
 		proof, err := load()
 		if err != nil {

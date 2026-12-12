@@ -321,7 +321,7 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 		}
 		switch unit.Kind {
 		case "ONLINE_BASELINE_COMMIT", "BLOCK_COMMIT", "REORG_COMMIT":
-			if err := bootstrap.CheckFresh(unit.Snapshot, uint64(time.Now().UnixMilli()), w.cfg.Config.Startup.MaxAge); err != nil {
+			if err := bootstrap.CheckFresh(unit.Snapshot, uint64(time.Now().UnixMilli()), w.cfg.Config.MaxBaselineAgeMS(w.chain.Key)); err != nil {
 				return err
 			}
 		}

@@ -142,12 +142,16 @@ func TestFinalizedCatchupReanchorsAtObservedHeight(t *testing.T) {
 }
 
 func TestLiveHeadFreshnessRejectsBeforePoolReadsAndRevokesScope(t *testing.T) {
-	for _, mode := range []string{"future", "stale"} {
+	for _, mode := range []string{"future", "stale", "chain-stale"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := startupIsolationConfig(t)
 			ch, _ := startupRPCChain(t, cfg.Config.Chains[0], 31337, "")
-			cfg.Config.Chains[0] = ch
 			cfg.Config.Startup.MaxAge = 60_000
+			if mode == "chain-stale" {
+				cfg.Config.Startup.MaxAge = 600_000
+				ch.MaxStateAgeMS = new(uint64(60_000))
+			}
+			cfg.Config.Chains[0] = ch
 			s, err := New(cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -162,7 +166,7 @@ func TestLiveHeadFreshnessRejectsBeforePoolReadsAndRevokesScope(t *testing.T) {
 			}
 			timestamp := time.Now().Unix() + 60
 			expected := "BASELINE_FUTURE_TIMESTAMP"
-			if mode == "stale" {
+			if mode != "future" {
 				timestamp = time.Now().Unix() - 120
 				expected = "BASELINE_TOO_OLD"
 			}
@@ -186,7 +190,10 @@ func TestLiveHeadFreshnessRejectsBeforePoolReadsAndRevokesScope(t *testing.T) {
 				json.NewEncoder(w).Encode(response)
 			}))
 			defer server.Close()
-			s.adapters[ch.Key] = &evm.Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: ch, OnlineMaxAgeMS: cfg.Config.Startup.MaxAge}
+			if s.adapters[ch.Key].OnlineMaxAgeMS != 60_000 {
+				t.Fatal("adapter did not inherit the effective chain age")
+			}
+			s.adapters[ch.Key] = &evm.Adapter{Client: rpc.New([]string{server.URL}, time.Second, 1<<20), Chain: ch, OnlineMaxAgeMS: s.adapters[ch.Key].OnlineMaxAgeMS}
 			if err = s.syncChain(context.Background(), ch); err == nil || err.Error() != expected {
 				t.Fatalf("bad live clock admitted or checked too late: %v, poolReads=%d", err, poolReads.Load())
 			}

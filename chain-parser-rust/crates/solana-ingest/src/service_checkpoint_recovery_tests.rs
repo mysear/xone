@@ -4,6 +4,32 @@ use xone_kafka_transport::{
     checkpoint::{recovery_target, RecoveryCatalog},
     Bootstrap, Unit,
 };
+#[path = "../tests/support/raydium_fixture.rs"]
+mod raydium_fixture;
+
+// The archived CPMM layout used by the catalog-only tests has no Router edges.
+// Decode each live generation from its own vault and Clock values instead.
+fn install_quote_pool(boot: &mut Bootstrap, vault_balance: u64) {
+    use raydium_fixture::{put_u64, CLOCK};
+    let mut bank = raydium_fixture::Fixture::new();
+    let block = &boot.snapshot.reference.block;
+    bank.chain.key = block.chain_key.clone();
+    put_u64(bank.data(1), 64, vault_balance);
+    let clock = &mut bank.accounts.get_mut(CLOCK).unwrap().data;
+    put_u64(clock, 0, block.number_or_slot);
+    put_u64(clock, 32, block.timestamp_ms / 1000);
+    let pool = crate::raydium::decode_raydium_cpmm(
+        &bank.chain,
+        &bank.pool,
+        &bank.accounts,
+        block.number_or_slot,
+    )
+    .unwrap();
+    boot.snapshot.reference.adapter_set_hash = xone_domain::hash(&[&pool.adapter_version]).unwrap();
+    boot.snapshot.pools = vec![pool];
+    boot.snapshot.reference.scope_hash = xone_domain::scope_hash(&boot.snapshot.pools).unwrap();
+}
+
 fn next_block(base: &Bootstrap) -> Bootstrap {
     let mut boot = base.clone();
     boot.snapshot.reference.journal_seq += 1;
@@ -185,6 +211,7 @@ async fn actual_rust_owner_serves_uploaded_checkpoint_and_two_real_kafka_baselin
     let mut producer = open();
     base.snapshot.reference.online_generation += 1;
     base.snapshot.reference.journal_seq += 1;
+    install_quote_pool(&mut base, 10_000);
     let first_unit = Unit {
         normalized_facts: None,
         kind: "ONLINE_BASELINE_COMMIT".into(),
@@ -223,8 +250,7 @@ async fn actual_rust_owner_serves_uploaded_checkpoint_and_two_real_kafka_baselin
     for n in 0..2 {
         let mut next = next_block(&head);
         next.snapshot.reference.block.hash = bs58::encode([0x40 + n; 32]).into_string();
-        next.snapshot.pools[0].reserve0 =
-            xone_domain::Amount::checked((1000200u64 + u64::from(n)).into()).unwrap();
+        install_quote_pool(&mut next, 10_200 + u64::from(n));
         let unit = Unit {
             normalized_facts: None,
             kind: "ONLINE_BASELINE_COMMIT".into(),

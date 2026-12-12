@@ -461,6 +461,7 @@ impl Api {
                 )
             })
             .collect();
+        let max_age_ms = self.config.config.state_age_ms(chain);
         let collect = async {
             let mut attempts = stream::iter(paths)
                 .map(|(source, path)| async move {
@@ -472,13 +473,9 @@ impl Api {
                 })
                 .buffer_unordered(4);
             while let Some(result) = attempts.next().await {
-                if let Some(observation) = result.filter(|head| {
-                    head.covers(
-                        &view.reference,
-                        now_ms(),
-                        self.config.config.routing.max_state_age_ms,
-                    )
-                }) {
+                if let Some(observation) =
+                    result.filter(|head| head.covers(&view.reference, now_ms(), max_age_ms))
+                {
                     return Ok(observation);
                 }
             }

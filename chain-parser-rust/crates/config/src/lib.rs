@@ -622,6 +622,8 @@ pub struct Chain {
     pub rpc_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solana_rpc_account_batch_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_state_age_ms: Option<u64>,
     /// Resolved from the admitted Yellowstone catalog.
     #[serde(skip)]
     pub solana_capture_execution_accounts: bool,
@@ -1145,6 +1147,16 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
         keys.iter().any(|key| value.get(*key).is_some())
     }
 
+    if value["chains"].as_array().is_some_and(|chains| {
+        chains.iter().any(|chain| {
+            chain
+                .get("max_state_age_ms")
+                .is_some_and(serde_json::Value::is_null)
+        })
+    }) {
+        return Err(err("CHAIN_MAX_STATE_AGE_INVALID"));
+    }
+
     if ["tls", "state_control_listen", "checkpoint_peer"]
         .iter()
         .any(|key| value["api"].get(*key).is_some_and(serde_json::Value::is_null))
@@ -1210,6 +1222,17 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
 mod role_schema_tests {
     use super::check_role_schema;
     use serde_json::json;
+
+    #[test]
+    fn explicit_null_chain_age_does_not_disable_the_limit() {
+        let document = json!({"chains": [{}, {"max_state_age_ms": null}]});
+        assert_eq!(
+            check_role_schema(&document, "chain-parser-rust")
+                .unwrap_err()
+                .0,
+            "CHAIN_MAX_STATE_AGE_INVALID"
+        );
+    }
 
     #[test]
     fn state_control_listener_requires_explicit_private_ip_and_port() {
@@ -1353,6 +1376,22 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
     })
 }
 impl Config {
+    fn capped_age_ms(&self, chain_key: &str, global: u64) -> u64 {
+        self.chains
+            .iter()
+            .find(|chain| chain.key == chain_key)
+            .and_then(|chain| chain.max_state_age_ms)
+            .map_or(global, |limit| limit.min(global))
+    }
+
+    pub fn baseline_age_ms(&self, chain_key: &str) -> u64 {
+        self.capped_age_ms(chain_key, self.startup.max_baseline_age_ms)
+    }
+
+    pub fn state_age_ms(&self, chain_key: &str) -> u64 {
+        self.capped_age_ms(chain_key, self.routing.max_state_age_ms)
+    }
+
     pub fn validate_dedicated_history_rpc(&self) -> Result<()> {
         let history = &self.history;
         if !history.solana_dedicated_rpc_pacing {
@@ -1965,6 +2004,11 @@ impl Config {
         }
         let mut seen = std::collections::BTreeSet::new();
         for c in &self.chains {
+            if c.max_state_age_ms
+                .is_some_and(|age| !(1..=315_360_000_000).contains(&age))
+            {
+                return Err(err("CHAIN_MAX_STATE_AGE_INVALID"));
+            }
             if c.solana_rpc_account_batch_size.is_some_and(|size| {
                 !c.key.starts_with("solana:")
                     || c.confirmation_tag != "finalized"

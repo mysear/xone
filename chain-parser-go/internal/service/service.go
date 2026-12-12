@@ -188,10 +188,10 @@ func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockH
 				return nil, err
 			}
 			client.SetBlockHashControls(controls)
-			s.adapters[chain.Key] = &evm.Adapter{Client: client, Chain: chain, OnlineMaxAgeMS: cfg.Config.Startup.MaxAge}
+			s.adapters[chain.Key] = &evm.Adapter{Client: client, Chain: chain, OnlineMaxAgeMS: cfg.Config.MaxBaselineAgeMS(chain.Key)}
 			if chain.OPOrigin != nil {
 				s.adapters[chain.Key].OPOriginProofFile = cfg.Resolve(chain.OPOrigin.ProofFile)
-				s.adapters[chain.Key].OPOriginMaxAgeMS = cfg.Config.Startup.MaxAge
+				s.adapters[chain.Key].OPOriginMaxAgeMS = cfg.Config.MaxBaselineAgeMS(chain.Key)
 			}
 			if raw := cfg.Config.Journal.RawEvidence; raw != nil {
 				archive, err := ingest.OpenArchive(filepath.Join(cfg.Resolve(cfg.Config.State.Path), "raw-evidence", strings.ReplaceAll(chain.Key, ":", "-")), ingest.ArchiveLimits{MaxBytes: raw.MaxBytes, MaxRecords: raw.MaxRecords, MaxRecordBytes: raw.MaxRecordBytes})
@@ -551,7 +551,7 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 	if fork && s.control == nil {
 		snapshot.Reference.CanonicalEpoch++
 	}
-	if e := bootstrap.CheckFresh(snapshot, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+	if e := bootstrap.CheckFresh(snapshot, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(chain.Key)); e != nil {
 		return e
 	}
 	if e := s.verifyRuntimeAnchor(ctx, chain, snapshot.Reference.Block); e != nil {
@@ -721,17 +721,17 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return errors.New("INGEST_CURRENT_BLOCK_IDENTITY")
 		}
 		if confirmed == published {
-			return bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
+			return bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key))
 		}
 	}
 	// Live updates obey the same clock admission as HEAD_FIRST recovery.
 	candidate := current
 	candidate.Reference.Block = head
-	if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+	if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key)); e != nil {
 		return e
 	}
 	reanchorHead := func() error {
-		if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+		if e := bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key)); e != nil {
 			return e
 		}
 		if s.catalogRuntime[ch.Key] != nil {
@@ -816,7 +816,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if errors.Is(err, errHistoricalFactoryRequalificationPending) && tailErr == nil {
 			// Keep the committed branch within its existing freshness bound and
 			// let the catalog tick retry after the history worker checks the seal.
-			return bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
+			return bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key))
 		}
 		// A newly orphaned anchor can fail qualification before any
 		// replacement state is read. Check its identity while the old
@@ -918,7 +918,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		next.Reference.Block = block
 		next.Reference.JournalSeq++
 		next.Pools = pools
-		if e := bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+		if e := bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key)); e != nil {
 			return recoverRead(e)
 		}
 		unit := journal.Unit{Kind: "BLOCK_COMMIT", Snapshot: next,

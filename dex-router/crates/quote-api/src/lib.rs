@@ -604,11 +604,16 @@ impl Api {
         rate.1 += 1;
         Ok(())
     }
+    fn baseline_is_fresh(&self, chain: &str, timestamp: u64, now: u64) -> bool {
+        check_live_quote_clock(timestamp, now).is_ok()
+            && now.saturating_sub(timestamp) <= self.config.config.baseline_age_ms(chain)
+    }
     fn check_view(&self, v: &QuoteView) -> Result<()> {
         if !v.is_valid() {
             return Err(err("SNAPSHOT_REORGED"));
         }
-        let current = self.replica.view(&v.reference.block.chain_key)?;
+        let chain = &v.reference.block.chain_key;
+        let current = self.replica.view(chain)?;
         if !v.is_valid()
             || current.reference.online_generation != v.reference.online_generation
             || current.reference.canonical_epoch != v.reference.canonical_epoch
@@ -625,10 +630,10 @@ impl Api {
         let timestamp = v.reference.block.timestamp_ms;
         check_live_quote_clock(timestamp, now)?;
         let age = now.saturating_sub(timestamp);
-        if age > self.config.config.routing.max_state_age_ms {
+        if age > self.config.config.state_age_ms(chain) {
             return Err(err("STATE_TOO_OLD"));
         }
-        if self.chain_sync.get(&v.reference.block.chain_key).is_some_and(|state| {
+        if self.chain_sync.get(chain).is_some_and(|state| {
             let floor = state.observed_revocation_seq.load(Ordering::Acquire);
             state.applying_barrier.load(Ordering::Acquire)
                 || (floor != 0 && v.reference.journal_seq <= floor)
@@ -1802,11 +1807,7 @@ impl Api {
         recovery_source: &str,
         archive: Option<remote_checkpoint::ArchiveRecoveryAttempt>,
     ) -> Result<()> {
-        let now = now_ms();
-        let timestamp = boot.snapshot.reference.block.timestamp_ms;
-        if timestamp > now.saturating_add(30_000)
-            || now.saturating_sub(timestamp) > self.config.config.startup.max_baseline_age_ms
-        {
+        if !self.baseline_is_fresh(chain, boot.snapshot.reference.block.timestamp_ms, now_ms()) {
             return Err(err("BASELINE_TOO_OLD"));
         }
         let mut applied = self
@@ -1962,10 +1963,7 @@ impl Api {
             }
             Ok(())
         };
-        if snapshot.reference.block.timestamp_ms > now_ms() + 30000
-            || now_ms().saturating_sub(snapshot.reference.block.timestamp_ms)
-                > self.config.config.startup.max_baseline_age_ms
-        {
+        if !self.baseline_is_fresh(chain, snapshot.reference.block.timestamp_ms, now_ms()) {
             return Err(err("BASELINE_TOO_OLD"));
         }
         match self.replica.last_reference(chain)? {
@@ -3757,6 +3755,46 @@ mod recovery_tests {
     use super::*;
     use crate::evm_snapshot::snapshot;
     use xone_kafka_transport::{KafkaProducer, Unit};
+
+    #[tokio::test]
+    async fn per_chain_age_caps_recovery_and_quote_readiness_independently() {
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let first = &mut config.config.chains[0];
+        first.max_state_age_ms = Some(10_000);
+        let mut other = first.clone();
+        other.key = "evm:31338".into();
+        other.max_state_age_ms = None;
+        config.config.chains.push(other);
+        let api = Api::new(config).unwrap();
+        let now = now_ms();
+        assert!(api.baseline_is_fresh("evm:31337", now - 10_000, now));
+        assert!(!api.baseline_is_fresh("evm:31337", now - 10_001, now));
+        assert!(!api.baseline_is_fresh("evm:31338", now + 30_001, now));
+
+        for (chain, ready) in [("evm:31337", false), ("evm:31338", true)] {
+            let mut baseline = snapshot(1);
+            baseline.reference.block.chain_key = chain.into();
+            baseline.reference.block.timestamp_ms = now - 60_000;
+            baseline.pools[0].chain_key = chain.into();
+            baseline.reference.scope_hash = xone_domain::scope_hash(&baseline.pools).unwrap();
+            assert_eq!(
+                api.baseline_is_fresh(chain, baseline.reference.block.timestamp_ms, now),
+                ready
+            );
+            // A previously installed view may age out while still held by a quote.
+            api.replica.install_baseline(baseline).unwrap();
+            let view = api.replica.view(chain).unwrap();
+            let status = chain_status(State(api.clone()), HeaderMap::new(), Path(chain.into()))
+                .await
+                .unwrap();
+            assert_eq!(status.0["ready"], ready);
+            if ready {
+                api.check_view(&view).unwrap();
+            } else {
+                assert_eq!(api.check_view(&view).unwrap_err().0, "STATE_TOO_OLD");
+            }
+        }
+    }
 
     #[test]
     fn buffered_kafka_frames_drain_through_revocation_without_publishing_partial_units() {

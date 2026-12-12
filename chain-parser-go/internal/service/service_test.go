@@ -108,6 +108,16 @@ func TestParserReadinessUsesParserFreshnessWithoutRoutingConfig(t *testing.T) {
 }
 
 func TestParserReadHandlersRejectExpiredCurrentScopeWithoutChangingHistory(t *testing.T) {
+	for _, perChain := range []bool{false, true} {
+		name := "global"
+		if perChain {
+			name = "per-chain"
+		}
+		t.Run(name, func(t *testing.T) { checkExpiredCurrentScope(t, perChain) })
+	}
+}
+
+func checkExpiredCurrentScope(t *testing.T, perChain bool) {
 	cfg, err := config.Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +129,10 @@ func TestParserReadHandlersRejectExpiredCurrentScopeWithoutChangingHistory(t *te
 	cfg.Config.Journal.SourceAuthTokens = map[string]string{remote.BaseURL: "test-checkpoint-token"}
 	oldChain, healthyChain := cfg.Config.Chains[0], cfg.Config.Chains[0]
 	healthyChain.Key = "evm:31338"
+	if perChain {
+		oldChain.MaxStateAgeMS = new(cfg.Config.Startup.MaxAge)
+		cfg.Config.Startup.MaxAge = uint64((10 * time.Minute).Milliseconds())
+	}
 	cfg.Config.Chains = []config.Chain{oldChain, healthyChain}
 	s, err := New(cfg)
 	if err != nil {
@@ -160,7 +174,11 @@ func TestParserReadHandlersRejectExpiredCurrentScopeWithoutChangingHistory(t *te
 	if response := read("/health/ready"); response.Code != http.StatusServiceUnavailable {
 		t.Fatal("expired scope qualified process readiness", response.Code, response.Body.String())
 	}
-	healthy := install(healthyChain, now)
+	healthyTime := now
+	if perChain {
+		healthyTime = now.Add(-2 * time.Minute)
+	}
+	healthy := install(healthyChain, healthyTime)
 	if response := read("/health/ready"); response.Code != http.StatusOK {
 		t.Fatal("expired chain disturbed a healthy chain", response.Code, response.Body.String())
 	}

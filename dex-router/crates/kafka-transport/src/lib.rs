@@ -317,6 +317,37 @@ impl KafkaProducer {
         }
     }
 
+    /// Prove the last projected Unit has been removed along with exactly
+    /// its one Kafka transaction marker. Use the already fenced producer's
+    /// connection and independently query the stable and physical ends.
+    pub fn verify_fully_expired_floor(&self, next_offset: i64) -> Result<()> {
+        use rdkafka::bindings::rd_kafka_IsolationLevel_t::{
+            RD_KAFKA_ISOLATION_LEVEL_READ_COMMITTED as COMMITTED,
+            RD_KAFKA_ISOLATION_LEVEL_READ_UNCOMMITTED as UNCOMMITTED,
+        };
+
+        let expected = next_offset.checked_add(1).filter(|_| next_offset > 0)
+            .ok_or_else(|| err("JOURNAL_COMMITTED_FLOOR_MISSING"))?;
+        let id = self.topic_id.as_deref().ok_or_else(|| err("KAFKA_TOPIC_ID_UNAVAILABLE"))?;
+        let deadline = topic_deadline(self.timeout)?;
+        let client = self.producer.client();
+        topic_identity::verify(client, &self.topic, id, topic_remaining(deadline)?)?;
+        let mut leader_epoch = None;
+        for (offset, isolation) in [
+            (Offset::Beginning, UNCOMMITTED),
+            (Offset::End, COMMITTED),
+            (Offset::End, UNCOMMITTED),
+            (Offset::Beginning, UNCOMMITTED),
+        ] {
+            let (position, epoch) = topic_identity::list_offset(client, &self.topic, offset, isolation, topic_remaining(deadline)?)?;
+            if position != expected || matches!((leader_epoch, epoch), (Some(first), Some(current)) if first != current) {
+                return Err(err("JOURNAL_COMMITTED_FLOOR_MISSING"));
+            }
+            leader_epoch = leader_epoch.or(epoch);
+        }
+        topic_identity::verify(client, &self.topic, id, topic_remaining(deadline)?)
+    }
+
     pub fn publish(
         &mut self,
         unit: &Unit,

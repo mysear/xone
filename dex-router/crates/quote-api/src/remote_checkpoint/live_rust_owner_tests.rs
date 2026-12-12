@@ -53,6 +53,11 @@ async fn actual_rust_owner_remote_checkpoint_replays_into_independent_router_and
     let (staged, reader, _) = api.replay_remote_checkpoint(source, chain).await.unwrap();
     assert_eq!(staged.snapshot.reference, target);
     assert_eq!(staged.cursor, cursor);
+    let [pool] = staged.snapshot.pools.as_slice() else {
+        panic!("expected a single Raydium CPMM pool");
+    };
+    assert_eq!(pool.protocol, xone_domain::raydium::PROFILE);
+    assert_eq!(pool.raydium_cpmm.as_ref().unwrap().raw_vault0, 10_201);
     assert!(reader.at_committed_boundary());
     assert!(api.replica.view(chain).is_err());
     drop(reader);
@@ -73,7 +78,19 @@ async fn actual_rust_owner_remote_checkpoint_replays_into_independent_router_and
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let response=client.post(&url).bearer_auth(&api.config.token).json(&json!({"chainKey":chain,"kind":"EXACT_IN","sellToken":"A","buyToken":"B","sellAmount":"1000","caller":"alice","recipient":"alice","slippageBps":100,"verification":"FAST"})).send().await.unwrap();
+    let response = client
+        .post(&url)
+        .bearer_auth(&api.config.token)
+        .json(&json!({
+            "chainKey": chain, "kind": "EXACT_IN",
+            "sellToken": pool.token0, "buyToken": pool.token1, "sellAmount": "1000",
+            "caller": "9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso",
+            "recipient": "4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE",
+            "slippageBps": 100, "verification": "FAST"
+        }))
+        .send()
+        .await
+        .unwrap();
     let status = response.status();
     let quote: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     assert_eq!(status, reqwest::StatusCode::OK, "{quote}");

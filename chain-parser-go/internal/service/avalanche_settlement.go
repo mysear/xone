@@ -121,7 +121,7 @@ func (s *Service) publishAvalancheSettlement(ctx context.Context, chain config.C
 	if err = evm.VerifyNativePoolTransitions(chain, current.Pools, pools, facts.Blocks); err != nil {
 		return current, err
 	}
-	if err = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); err != nil {
+	if err = bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(chain.Key)); err != nil {
 		return current, err
 	}
 	if err = next.Validate(chain.Owner, chain.Assignment); err != nil {

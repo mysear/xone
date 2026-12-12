@@ -479,7 +479,8 @@ impl Parser {
         let timestamp_ms = proof.manifest.timestamp_ms;
         let now = now_ms();
         if timestamp_ms > now.saturating_add(30_000)
-            || now.saturating_sub(timestamp_ms) > self.config.config.startup.max_baseline_age_ms
+            || now.saturating_sub(timestamp_ms)
+                > self.config.config.baseline_age_ms(&probe_chain.key)
         {
             return Err(err("SOLANA_DISCOVERY_BANK_STALE"));
         }

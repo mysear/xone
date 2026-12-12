@@ -147,7 +147,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				if e := candidate.Validate(ch.Owner, ch.Assignment); e != nil {
 					return e
 				}
-				return bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge)
+				return bootstrap.CheckFresh(candidate, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key))
 			},
 			Commit: func(ctx context.Context, expected ingest.Cursor, block ingest.Block) error {
 				actual, ok := s.stores[ch.Key].Current()
@@ -170,7 +170,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				next.Reference.JournalSeq++
 				next.Pools = data.Pools
 				// A validated block can wait for earlier blocks in this window.
-				if e := bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge); e != nil {
+				if e := bootstrap.CheckFresh(next, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key)); e != nil {
 					return e
 				}
 				if e := s.bindParliaSnapshot(ctx, &next); e != nil {

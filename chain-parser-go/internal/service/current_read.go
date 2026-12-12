@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Service) currentReferenceFresh(ref domain.SnapshotRef) bool {
-	return bootstrap.CheckTimestampMS(ref.Block.TimestampMS, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil
+	return bootstrap.CheckTimestampMS(ref.Block.TimestampMS, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ref.Block.ChainKey)) == nil
 }
 
 // A caller must also check canServeReference after building its response.

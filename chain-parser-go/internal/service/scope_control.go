@@ -113,7 +113,7 @@ func (s *Service) admitPoolScope(parent context.Context, key string, request poo
 	}
 	current, ready := store.Current()
 	previousRef := current.Reference
-	hadFreshScope := ready && bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil
+	hadFreshScope := ready && bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(key)) == nil
 	production := s.cfg.Config.Journal.Transport == "kafka"
 	missing := false
 	present := map[string]bool{}
@@ -132,7 +132,7 @@ func (s *Service) admitPoolScope(parent context.Context, key string, request poo
 			retained, live := store.Current()
 			pending, pendingErr := store.Prepared()
 			owner := s.captureRuntimeOwner(*selected)
-			if hadFreshScope && live && owner.Valid && retained.Reference == previousRef && pendingErr == nil && pending == nil && !store.NeedsReopen() && bootstrap.CheckFresh(retained, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) == nil {
+			if hadFreshScope && live && owner.Valid && retained.Reference == previousRef && pendingErr == nil && pending == nil && !store.NeedsReopen() && bootstrap.CheckFresh(retained, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(key)) == nil {
 				retainedReady := !production || s.canServeReference(ctx, retained.Reference)
 				return poolScopeResult{}, &poolScopeFailure{status: 503, reason: "POOL_SCOPE_RESTORE_FAILED", retainedScopeReady: &retainedReady}
 			}
@@ -145,7 +145,7 @@ func (s *Service) admitPoolScope(parent context.Context, key string, request poo
 		}
 		current, ready = store.Current()
 	}
-	if !ready || bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.Startup.MaxAge) != nil {
+	if !ready || bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(key)) != nil {
 		return fail(503, "POOL_SCOPE_NOT_READY")
 	}
 	actual := map[string]domain.Pool{}

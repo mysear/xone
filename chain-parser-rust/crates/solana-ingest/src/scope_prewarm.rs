@@ -1,6 +1,6 @@
 //! Read-only preflight for a separately registered Yellowstone session.
 use super::{
-    normal_stream::{read_optional_token, SourceRegistration},
+    normal_stream::{read_optional_token, require_fresh, SourceRegistration},
     Parser,
 };
 use crate::{
@@ -22,7 +22,6 @@ use std::{
 use tokio::time::{self, Instant, MissedTickBehavior};
 use xone_config::{Chain, YellowstoneConfig, YellowstoneSourceConfig};
 use xone_domain::{err, hash, BlockRef, Result, SnapshotRef};
-use xone_observability::now_ms;
 
 pub(super) struct PrewarmedScope {
     pub session_id: String,
@@ -221,7 +220,7 @@ impl Parser {
             }
         };
         let timestamp_ms = first_proof.manifest.timestamp_ms;
-        check_fresh(self, timestamp_ms)?;
+        require_fresh(self, chain, timestamp_ms)?;
         let snapshot = decode_child(
             chain,
             &manifest_inputs.1,
@@ -245,7 +244,7 @@ impl Parser {
                 .await?;
         }
         within_deadline(deadline)?;
-        check_fresh(self, timestamp_ms)?;
+        require_fresh(self, chain, timestamp_ms)?;
         Ok(PrewarmedScope {
             session_id,
             subscription,
@@ -417,16 +416,6 @@ fn frame_charge(frame: &RawFrame) -> Result<usize> {
 fn within_deadline(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(err("STREAM_PREWARM_DEADLINE"));
-    }
-    Ok(())
-}
-
-fn check_fresh(parser: &Parser, timestamp_ms: u64) -> Result<()> {
-    let now = now_ms();
-    if timestamp_ms > now.saturating_add(30_000)
-        || now.saturating_sub(timestamp_ms) > parser.config.config.startup.max_baseline_age_ms
-    {
-        return Err(err("BANK_MANIFEST_STALE"));
     }
     Ok(())
 }

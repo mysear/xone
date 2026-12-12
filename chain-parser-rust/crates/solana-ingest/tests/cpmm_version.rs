@@ -63,6 +63,7 @@ impl Fixture {
             auto_reorg_window: 32,
             analysis_interval_ms: 0,
             solana_rpc_account_batch_size: None,
+            max_state_age_ms: None,
             solana_capture_execution_accounts: false,
         };
         let mut state = vec![0; 637];

@@ -17,12 +17,12 @@ import (
 func beaconRelease(cfg *config.Snapshot) (provenance.BeaconRelease, error) {
 	for _, chain := range cfg.Config.Chains {
 		if b := chain.BeaconFinality; b != nil {
-			return provenance.BeaconRelease{Root: b.CheckpointRoot, ProofFile: cfg.Resolve(b.ProofFile), CheckpointAgeMS: b.MaxCheckpointAgeMS, FinalizedAgeMS: cfg.Config.Startup.MaxAge}, nil
+			return provenance.BeaconRelease{Root: b.CheckpointRoot, ProofFile: cfg.Resolve(b.ProofFile), CheckpointAgeMS: b.MaxCheckpointAgeMS, FinalizedAgeMS: cfg.Config.MaxBaselineAgeMS(chain.Key)}, nil
 		}
 	}
 	for _, chain := range cfg.Config.Chains {
 		if b := chain.OPOrigin; b != nil {
-			return provenance.BeaconRelease{Root: b.CheckpointRoot, ProofFile: cfg.Resolve(b.ProofFile), CheckpointAgeMS: b.MaxCheckpointAgeMS, FinalizedAgeMS: cfg.Config.Startup.MaxAge}, nil
+			return provenance.BeaconRelease{Root: b.CheckpointRoot, ProofFile: cfg.Resolve(b.ProofFile), CheckpointAgeMS: b.MaxCheckpointAgeMS, FinalizedAgeMS: cfg.Config.MaxBaselineAgeMS(chain.Key)}, nil
 		}
 	}
 	return provenance.BeaconRelease{}, fmt.Errorf("CONFIG_BEACON_FINALITY_REQUIRED")

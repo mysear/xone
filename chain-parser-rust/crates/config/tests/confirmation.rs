@@ -1,4 +1,51 @@
 #[test]
+fn chain_age_can_only_tighten_baseline_and_quote_limits() {
+    let service = if env!("CARGO_MANIFEST_DIR").contains("chain-parser-rust") {
+        "chain-parser-rust"
+    } else {
+        "dex-router"
+    };
+    let mut cfg = xone_config::load("../../config/config-test.yaml", service)
+        .unwrap()
+        .config;
+    assert!(serde_json::to_value(&cfg.chains[0])
+        .unwrap()
+        .get("max_state_age_ms")
+        .is_none());
+    for limit in [1, 315_360_000_000] {
+        cfg.chains[0].max_state_age_ms = Some(limit);
+        cfg.validate(service).unwrap();
+    }
+    for limit in [0, 315_360_000_001] {
+        cfg.chains[0].max_state_age_ms = Some(limit);
+        assert_eq!(
+            cfg.validate(service).unwrap_err().0,
+            "CHAIN_MAX_STATE_AGE_INVALID"
+        );
+    }
+
+    cfg.startup.max_baseline_age_ms = 20_000;
+    cfg.routing.max_state_age_ms = 5_000;
+    let first = cfg.chains[0].key.clone();
+    let mut second = cfg.chains[0].clone();
+    second.key = "evm:8453".into();
+    second.max_state_age_ms = None;
+    cfg.chains.push(second);
+    for (cap, baseline, quote) in [
+        (None, 20_000, 5_000),
+        (Some(3_000), 3_000, 3_000),
+        (Some(8_000), 8_000, 5_000),
+        (Some(30_000), 20_000, 5_000),
+    ] {
+        cfg.chains[0].max_state_age_ms = cap;
+        assert_eq!(cfg.baseline_age_ms(&first), baseline);
+        assert_eq!(cfg.state_age_ms(&first), quote);
+        assert_eq!(cfg.baseline_age_ms("evm:8453"), 20_000);
+        assert_eq!(cfg.state_age_ms("evm:8453"), 5_000);
+    }
+}
+
+#[test]
 fn evm_confirmation_policy_rejects_historical_pending_and_unknown_tags() {
     let mut snapshot = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
@@ -23,6 +70,7 @@ fn evm_confirmation_policy_rejects_historical_pending_and_unknown_tags() {
         auto_reorg_window: 32,
         analysis_interval_ms: 0,
         solana_rpc_account_batch_size: None,
+        max_state_age_ms: None,
         solana_capture_execution_accounts: false,
     }];
     for tag in ["latest", "safe", "finalized"] {

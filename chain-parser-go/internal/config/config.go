@@ -431,6 +431,7 @@ type Chain struct {
 	Pools                  []PoolConfig          `json:"pools"`
 	Confirmation           string                `json:"confirmation_tag"`
 	ReorgWindow            uint64                `json:"auto_reorg_window"`
+	MaxStateAgeMS          *uint64               `json:"max_state_age_ms,omitempty"`
 
 	SolanaRPCAccountBatchSize *int `json:"solana_rpc_account_batch_size,omitempty"`
 }
@@ -631,6 +632,19 @@ func Load(path, expected string) (*Snapshot, error) {
 	}
 	return snapshot, nil
 }
+
+// MaxBaselineAgeMS lets an individual chain tighten the owner's freshness
+// budget without weakening the global HEAD_FIRST limit.
+func (c *Config) MaxBaselineAgeMS(key string) uint64 {
+	for i := range c.Chains {
+		ch := &c.Chains[i]
+		if ch.Key == key && ch.MaxStateAgeMS != nil {
+			return min(c.Startup.MaxAge, *ch.MaxStateAgeMS)
+		}
+	}
+	return c.Startup.MaxAge
+}
+
 func (c Config) Validate(expected string) error {
 	if store := c.Journal.CheckpointStore; store != nil && store.LocalRetention != nil && store.LocalRetention.ReclaimEnabled {
 		if expected != "chain-parser-go" || c.Service.Role != "online" {
@@ -831,6 +845,9 @@ func (c Config) Validate(expected string) error {
 	}
 	seen := map[string]bool{}
 	for _, ch := range c.Chains {
+		if age := ch.MaxStateAgeMS; age != nil && (*age == 0 || *age > 315360000000) {
+			return errors.New("CHAIN_MAX_STATE_AGE_INVALID")
+		}
 		if size := ch.SolanaRPCAccountBatchSize; size != nil &&
 			(!strings.HasPrefix(ch.Key, "solana:") || ch.Confirmation != "finalized" || *size < 2 || *size > 100) {
 			return errors.New("CONFIG_SOLANA_RPC_ACCOUNT_BATCH_SIZE")
@@ -1587,6 +1604,13 @@ func requireConfigFields(doc map[string]any) error {
 			}
 		}
 	}
+	// encoding/json matches keys case-insensitively. A second spelling must
+	// not replace a validated chain list or clear a configured age limit.
+	for section := range doc {
+		if section != "chains" && strings.EqualFold(section, "chains") {
+			return errors.New("CONFIG_CHAINS_TYPE")
+		}
+	}
 	chains, ok := doc["chains"].([]any)
 	if !ok {
 		return errors.New("CONFIG_CHAINS_TYPE")
@@ -1595,6 +1619,11 @@ func requireConfigFields(doc map[string]any) error {
 		m, ok := entry.(map[string]any)
 		if !ok {
 			return errors.New("CONFIG_CHAIN_TYPE")
+		}
+		for key, value := range m {
+			if strings.EqualFold(key, "max_state_age_ms") && (key != "max_state_age_ms" || value == nil) {
+				return errors.New("CHAIN_MAX_STATE_AGE_INVALID")
+			}
 		}
 		for _, key := range []string{"key", "owner_service", "assignment_version", "genesis_hash", "rpc_urls", "pools", "confirmation_tag", "auto_reorg_window"} {
 			if _, ok := m[key]; !ok {
