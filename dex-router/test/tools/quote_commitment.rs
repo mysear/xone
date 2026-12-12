@@ -1,0 +1,399 @@
+//! Offline verifier for ordered FAST projections, independent of the API's
+//! commitment builder. Version 1 envelopes exist with two wire formats.
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use xone_domain::{hash, Amount, Snapshot};
+use xone_execution_plan::{
+    exact_out::{ExactOutPlan, ENGINE},
+    Context, Plan,
+};
+use xone_quote_api::{ExactOutRequest, QuoteRequest};
+use xone_routing::Funds;
+
+type Error = Box<dyn std::error::Error>;
+type Check<T> = Result<T, Error>;
+
+pub fn project_error(prefix: &str, err: Error) -> Error {
+    let suffix = match (prefix, err.to_string().as_str()) {
+        ("EXACT_OUT", "EXPIRY") => "EXPIRY",
+        ("EXACT_OUT", "REQUEST_HASH" | "QUOTE_ID") => "COMMITMENT",
+        (_, "EXPIRY") => "EXPIRY_REQUIRED",
+        (_, "REQUEST_HASH") => "REQUEST_HASH",
+        (_, "QUOTE_ID") => "QUOTE_HASH",
+        _ => return err,
+    };
+    format!("{prefix}_PROJECT_{suffix}").into()
+}
+
+// Any surviving current-format marker requires the complete commitment.
+// Old ExactOut quotes already carried candidateSearch, but no strategy.
+fn current(q: &Value) -> bool {
+    [
+        "searchPolicyLimits",
+        "searchPolicyHash",
+        "executionBinding",
+        "executionBindingHash",
+        "routeSettlements",
+        "routeSettlementHash",
+    ]
+    .iter()
+    .any(|k| q.get(*k).is_some())
+        || q["quality"]["candidateSearch"]["strategy"] == xone_routing::EXACT_IN_SEARCH_STRATEGY
+        || q["quality"]["candidateSearch"]["strategy"] == xone_routing::exact_out::SEARCH_STRATEGY
+        || q["quality"].get("optionalEvidenceDeadlineHit").is_some()
+}
+
+#[allow(dead_code)] // Each standalone example uses one direction.
+pub fn exact_in(snapshot: &Snapshot, req: &QuoteRequest, p: &Plan, q: &Value) -> Check<String> {
+    let mut settlements = Vec::new();
+    if current(q) {
+        // ExactIn traces are intentionally skipped by Plan serialization.
+        let replay = xone_optimizer::evaluate_allocation_with_funds(
+            &snapshot.pools,
+            &p.allocation.routes,
+            &Amount::zero(),
+            Funds {
+                sender: &req.caller,
+                recipient: &req.recipient,
+            },
+        )?;
+        if json!(replay) != json!(p.allocation)
+            || replay.sell_amount != req.sell_amount
+            || q["sellAmount"] != json!(req.sell_amount)
+            || q["consumedIn"] != json!(replay.sell_amount)
+            || q["grossBuyAmount"] != json!(replay.gross_buy_amount)
+            || q.get("maxSellAmount").is_some()
+            || (!replay.route_amounts.is_empty()
+                && replay.route_amounts.len() != replay.routes.len())
+        {
+            return Err("PROJECT_ALLOCATION".into());
+        }
+        for (i, trace) in replay.route_amounts.iter().enumerate() {
+            let tokens = &replay.routes[i].path.tokens;
+            let mut entry = json!({"routeIndex":i,"tokens":tokens,"amounts":trace.amounts,
+                "amountUnits":trace.amount_units});
+            let mut transfers = Vec::new();
+            for (&hop, fee) in &trace.intermediate_transfer_fees {
+                let gross = trace.amounts.get(hop + 1).ok_or("PROJECT_TRANSFER")?;
+                if fee >= gross {
+                    return Err("PROJECT_TRANSFER".into());
+                }
+                transfers.push(json!({"hopIndex":hop,"token":tokens.get(hop+1).ok_or("PROJECT_TRANSFER")?,
+                    "amountDebited":gross,"transferFee":fee,"amountDelivered":Amount::checked(&gross.0 - &fee.0)?}));
+            }
+            if !transfers.is_empty() {
+                entry["intermediateTransfers"] = json!(transfers);
+            }
+            settlements.push(entry);
+        }
+    }
+    verify(snapshot, &json!(req), &p.context, &json!(p), q, settlements)
+}
+
+#[allow(dead_code)]
+pub fn exact_out(
+    snapshot: &Snapshot,
+    req: &ExactOutRequest,
+    p: &ExactOutPlan,
+    q: &Value,
+) -> Check<String> {
+    let mut settlements = Vec::new();
+    if current(q) {
+        let a = &p.allocation;
+        if a.gross_output() < &a.target_output
+            || a.target_output != req.buy_amount
+            || a.input_budget != req.max_sell_amount
+            || q["consumedIn"] != json!(a.required_input)
+            || q["requiredSellAmount"] != json!(a.required_input)
+            || q["grossBuyAmount"] != json!(a.gross_output())
+            || q["outputSurplus"]
+                != json!(Amount::checked(&a.gross_output().0 - &a.target_output.0)?)
+            || q["intermediateSurplus"] != json!(a.intermediate_surplus()?)
+        {
+            return Err("PROJECT_ALLOCATION".into());
+        }
+        for (i, r) in a.routes.iter().enumerate() {
+            if r.amounts.len() != r.edges.len() + 1
+                || r.tokens.len() != r.amounts.len()
+                || (!r.amount_units.is_empty() && r.amount_units.len() != r.amounts.len())
+                || r.output_target() > &r.amount_out
+            {
+                return Err("PROJECT_SETTLEMENT".into());
+            }
+            r.validate_intermediate_transfer_fees()?;
+            let unit = |n: usize| r.amount_units.get(n).map_or("token-atom", String::as_str);
+            let zero = Amount::zero();
+            let mut hops = Vec::new();
+            for (j, e) in r.edges.iter().enumerate() {
+                let next = j + 1;
+                let onward = &r.amounts[next];
+                let token = &r.tokens[next];
+                let surplus = if next < r.edges.len() {
+                    r.intermediate_surplus.get(token).unwrap_or(&zero)
+                } else {
+                    &zero
+                };
+                let fee = r.intermediate_transfer_fees.get(&j);
+                let delivered = match fee {
+                    Some(f) if f <= onward => Amount::checked(&onward.0 - &f.0)?,
+                    Some(_) => return Err("PROJECT_TRANSFER".into()),
+                    None => Amount::checked(&onward.0 + &surplus.0)?,
+                };
+                let mut hop = json!({"poolId":e.pool_id,"tokenIn":r.tokens[j],"tokenOut":token,
+                    "amountIn":r.amounts[j],"amountDelivered":delivered,"inputUnit":unit(j),"outputUnit":unit(next)});
+                if next < r.edges.len() {
+                    hop["intermediateSurplus"] = json!(surplus);
+                    hop["nextHopInput"] = json!(if fee.is_some() { &delivered } else { onward });
+                }
+                if let Some(f) = fee {
+                    hop["amountDebited"] = json!(onward);
+                    hop["intermediateTransferFee"] = json!(f);
+                }
+                if let Some(f) = j
+                    .checked_sub(1)
+                    .and_then(|k| r.intermediate_transfer_fees.get(&k))
+                {
+                    if f > &r.amounts[j] {
+                        return Err("PROJECT_TRANSFER".into());
+                    }
+                    hop["amountInAfterTransferFee"] =
+                        json!(Amount::checked(&r.amounts[j].0 - &f.0)?);
+                }
+                hops.push(hop);
+            }
+            settlements.push(
+                json!({"routeIndex":i,"hops":hops,"targetOutput":r.output_target(),
+                "outputSurplus":Amount::checked(&r.amount_out.0 - &r.output_target().0)?}),
+            );
+        }
+    }
+    verify(snapshot, &json!(req), &p.context, &json!(p), q, settlements)
+}
+
+fn verify(
+    snapshot: &Snapshot,
+    req: &Value,
+    ctx: &Context,
+    plan: &Value,
+    q: &Value,
+    settlements: Vec<Value>,
+) -> Check<String> {
+    if req["verification"] != "FAST"
+        || q["verification"]["level"] != "INDICATIVE"
+        || q["verification"]["success"] != false
+        || q.get("executionSelectionHash").is_some()
+        || q["quality"]["costRanking"]
+            .get("executionSelection")
+            .is_some()
+        || q["quality"]["orderedExecutionAvailable"] == false
+        || q["quality"].get("sharedBasis").is_some()
+        || q["quality"].get("orderedExecution").is_some()
+    {
+        return Err("PROJECT_ORDERED_FAST_REQUIRED".into());
+    }
+    let out = req["kind"] == "EXACT_OUT";
+    let net = if out {
+        "netSellAmountEstimate"
+    } else {
+        "netBuyAmountEstimate"
+    };
+    if q.get(net) != Some(&Value::Null) {
+        return Err("PROJECT_VERIFICATION_BOUNDARY".into());
+    }
+    let ranking = &q["quality"]["costRanking"];
+    // These projection envelopes cannot independently verify a prepared
+    // Solana message and its same-Bank fee evidence.
+    if (ranking["version"] == "xone-solana-candidate-execution-costs/1"
+        && !ranking["selectedExecution"].is_null())
+        || q["costs"]["scope"] == "SELECTED_SOLANA_PREPARED_MESSAGE"
+    {
+        return Err("PROJECT_SOLANA_FEE_BINDING_UNSUPPORTED".into());
+    }
+    let engine = if out { ENGINE } else { "xone-router/0.1" };
+    let policy = &plan["economic_policy_hash"];
+    if q["economicPolicyHash"] != *policy || q["engineVersion"] != engine {
+        return Err("REQUEST_HASH".into());
+    }
+    let expires = q["validity"]["expiresAtMs"].as_u64().ok_or("EXPIRY")?;
+    if expires != ctx.deadline_ms {
+        return Err("QUOTE_ID".into());
+    }
+    let mut request =
+        json!({"request":req,"view_id":q["quoteViewId"],"policy":policy,"engine":engine});
+    let modern = current(q);
+    let announced = &q["quality"]["candidateSearch"]["strategy"];
+    if modern {
+        let strategy = if out {
+            xone_routing::exact_out::SEARCH_STRATEGY
+        } else {
+            xone_routing::EXACT_IN_SEARCH_STRATEGY
+        };
+        let limits = &q["searchPolicyLimits"];
+        let search = hash(
+            &json!({"version":limits["policyVersion"],"economicPolicyHash":policy,
+            "limits":limits,"exactInStrategy":xone_routing::EXACT_IN_SEARCH_STRATEGY,
+            "exactOutStrategy":xone_routing::exact_out::SEARCH_STRATEGY}),
+        )?;
+        if *announced != strategy
+            || limits["policyVersion"] != "quote-search-policy/192"
+            || q["searchPolicyHash"] != search
+        {
+            return Err("PROJECT_SEARCH_POLICY".into());
+        }
+        request["candidate_search"] = strategy.into();
+        request["search_policy_hash"] = search.into();
+        match (&ranking["priceBookHash"], &ranking["publicationRevision"]) {
+            (Value::Null, Value::Null) => {}
+            (Value::String(book), revision) if !book.is_empty() && revision.is_u64() => {
+                request["candidate_price_book"] = json!([book, revision]);
+            }
+            _ => return Err("PROJECT_PRICE_IDENTITY".into()),
+        }
+    } else if !announced.is_null() {
+        // The first token-beam archives predate searchPolicyHash.
+        let legacy = if out {
+            "REVERSE_TOKEN_BEAM_V1"
+        } else {
+            "FORWARD_TOKEN_BEAM_V1"
+        };
+        if *announced != legacy {
+            return Err("REQUEST_HASH".into());
+        }
+        request["candidate_search"] = legacy.into();
+    }
+    let request_hash = hash(&request)?;
+    if q["requestHash"] != request_hash {
+        return Err("REQUEST_HASH".into());
+    }
+    let mut id =
+        json!({"request_hash":request_hash,"plan_hash":plan["plan_hash"],"expires":expires});
+    if modern {
+        let reference = &snapshot.reference;
+        if q["kind"] != req["kind"]
+            || q["snapshotRef"] != json!(reference)
+            || plan["snapshot"] != q["snapshotRef"]
+            || q["chainKey"] != reference.block.chain_key
+            || q["quoteViewId"] != hash(reference)?
+            || q["ownerService"] != reference.owner_service
+            || q["onlineGeneration"] != reference.online_generation
+            || q["scopeHash"] != reference.scope_hash
+            || q["validity"]["canonicalEpoch"] != reference.canonical_epoch
+            || q["graphVersion"].as_u64().is_none_or(|v| v == 0)
+        {
+            return Err("PROJECT_QUOTE_VIEW".into());
+        }
+        if q["planHash"] != plan["plan_hash"]
+            || q["routes"] != plan["allocation"]["routes"]
+            || q["minBuyAmount"] != plan["min_buy_amount"]
+            || q["maxSellAmount"] != plan["max_sell_amount"]
+            || q["refund"] != "0"
+            || !q["costs"].is_object()
+        {
+            return Err("PROJECT_ALLOCATION".into());
+        }
+        // A direct ExactIn normally has no amount trace. Decide from replay,
+        // never from the presence of the two untrusted settlement fields.
+        if settlements.is_empty() {
+            if out || q.get("routeSettlements").is_some() || q.get("routeSettlementHash").is_some()
+            {
+                return Err("PROJECT_SETTLEMENT".into());
+            }
+        } else {
+            let domain = if out {
+                "exact-out-route-settlement/v1"
+            } else {
+                "exact-in-route-settlement/v1"
+            };
+            let digest = hash(&(domain, &plan["plan_hash"], &settlements))?;
+            if q["routeSettlements"] != json!(settlements) || q["routeSettlementHash"] != digest {
+                return Err("PROJECT_SETTLEMENT".into());
+            }
+            id["route_settlement_hash"] = digest.into();
+        }
+        id["execution_binding_hash"] = binding(snapshot, ctx, plan, q)?.into();
+    }
+    let prefix = if out { "xo-" } else { "" };
+    if q["quoteId"] != format!("{prefix}{}", hash(&id)?) {
+        return Err("QUOTE_ID".into());
+    }
+    Ok(request_hash)
+}
+
+// A stream can already be at graphVersion > 1. Rebuilding as a new replica
+// would force version 1. Use the archived generation with the snapshot's
+// complete protocol partitions, including non-selected and excluded pools.
+fn binding(snapshot: &Snapshot, ctx: &Context, plan: &Value, q: &Value) -> Check<String> {
+    let graph = xone_routing::Graph::build(&snapshot.pools)?;
+    let routes = &plan["allocation"]["routes"];
+    let mut views = BTreeMap::<String, String>::new();
+    let mut steps = Vec::new();
+    let mut protocols = Vec::new();
+    let mut pools = Vec::new();
+    for (i, route) in routes
+        .as_array()
+        .ok_or("PROJECT_ROUTES")?
+        .iter()
+        .enumerate()
+    {
+        let path = route.get("path").unwrap_or(route);
+        for (j, edge) in path["edges"]
+            .as_array()
+            .ok_or("PROJECT_EDGES")?
+            .iter()
+            .enumerate()
+        {
+            let p = snapshot
+                .pools
+                .iter()
+                .find(|p| {
+                    edge["pool_id"] == p.pool_id
+                        && edge["protocol"] == p.protocol
+                        && p.chain_key == ctx.chain_key
+                        && !p.adapter_version.is_empty()
+                        && graph.has_pool_edges(&p.pool_id)
+                })
+                .ok_or("PROJECT_POOL")?;
+            let key = format!("{}@{}", p.protocol, p.adapter_version);
+            if !views.contains_key(&key) {
+                let mut group: Vec<_> = snapshot
+                    .pools
+                    .iter()
+                    .filter(|other| {
+                        other.protocol == p.protocol && other.adapter_version == p.adapter_version
+                    })
+                    .collect();
+                group.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
+                let capabilities = xone_protocol_math::capabilities::describe(group[0])?;
+                let view = hash(&json!({"schemaVersion":1,"parentViewId":q["quoteViewId"],
+                    "reference":snapshot.reference,"protocol":p.protocol,"adapterVersion":p.adapter_version,
+                    "stateHash":hash(&group)?,"graphVersion":q["graphVersion"],"capabilities":capabilities}))?;
+                views.insert(key.clone(), view);
+            }
+            if !protocols.contains(&p.protocol) {
+                protocols.push(p.protocol.clone());
+            }
+            if !pools.contains(&p.pool_id) {
+                pools.push(p.pool_id.clone());
+            }
+            steps.push(json!({"routeIndex":i,"hopIndex":j,"poolId":p.pool_id,
+                "protocol":p.protocol,"adapterVersion":p.adapter_version,"protocolViewId":views[&key]}));
+        }
+    }
+    if steps.is_empty() || q["protocolViewIds"] != json!(views) {
+        return Err("PROJECT_PROTOCOL_VIEW".into());
+    }
+    let expected = json!({
+        "version":"xone-execution-binding/1","chainKey":ctx.chain_key,"mode":q["kind"],
+        "planHash":plan["plan_hash"],"executionSelectionHash":null,"requestHash":q["requestHash"],
+        "quoteViewId":q["quoteViewId"],"expiresAtMs":ctx.deadline_ms,"caller":ctx.caller,
+        "recipient":ctx.recipient,"sellToken":ctx.sell_token,"buyToken":ctx.buy_token,
+        "consumedIn":q["consumedIn"],"grossBuyAmount":q["grossBuyAmount"],
+        "minBuyAmount":plan["min_buy_amount"],"maxSellAmount":plan["max_sell_amount"],"refund":"0",
+        "allowedProtocols":protocols,"touchedPoolIds":pools,"steps":steps,
+        "routesHash":hash(routes)?,"costsHash":hash(&q["costs"])?});
+    let digest = hash(&expected)?;
+    if q["executionBinding"] != expected || q["executionBindingHash"] != digest {
+        return Err("PROJECT_EXECUTION_BINDING".into());
+    }
+    Ok(digest)
+}

@@ -141,6 +141,19 @@ node integration/tools/acceptance/grid_v2_multihop.cjs "$out/fixed_eth_multihop_
 
 将 Ethereum 高度 26511767 的 DAI/WETH 和 USDC/WETH 两池合为本地派生快照。两条方向都经 WETH 中转，分别固定卖出 100 个源代币和买入 100 个目标代币。ExactOut 另检查刚好够用的输入上限和少一个原子单位的请求。离线执行使用原池代码与标准代币模型，未签名或广播。
 
+### 固定快照报价与执行计划回放
+
+从仓库根目录运行。需要本地 Rust 依赖缓存和 Python 3。第一次运行生成新样本，第二次直接用编译好的工具复核同一批输入。
+
+```sh
+out=$(mktemp -d "$PWD/integration/artifacts/local/projectors.XXXXXX") &&
+RUST_MIN_STACK=16777216 python3 integration/tools/acceptance/projector_replay.py --out "$out/captures" &&
+python3 integration/tools/acceptance/projector_replay.py --replay "$out/captures" \
+  --bin-dir dex-router/target/debug/examples
+```
+
+这组工具只处理固定协议范围的 FAST 指示性报价。回放按捕获时的快照、请求和执行计划复算金额与报价编号。重建的旧格式用例只检验兼容性，不能充当历史采集证据。模型回放通过也不代表已在原合约或原程序执行。
+
 ### Balancer ExactOut 网格外报价回放
 
 从仓库根目录运行。需要已有的 `integration/.runtime/stable-reference`（含 solc07、ethers、Ganache）和 `weighted-reference` 参考源码。使用空目录保存本次 HTTP 报价，保留原始固定网格不变。

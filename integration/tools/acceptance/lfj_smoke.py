@@ -96,12 +96,40 @@ def canonical_hash(value):
  return hashlib.sha256(text.encode()).hexdigest()
 
 def rebind(record):
- plan=record['execution_plan'];q=record['quote'];req=record['request']
- plan['plan_hash']=canonical_hash({k:plan[k]for k in ['context','snapshot','allocation','min_buy_amount','economic_policy_hash']})
- q['planHash']=plan['plan_hash']
- typed=copy.deepcopy(req);typed.setdefault('constraints',None)
- q['requestHash']=canonical_hash({'request':typed,'view_id':q['quoteViewId'],'policy':q['economicPolicyHash'],'engine':'xone-router/0.1'})
- q['quoteId']=canonical_hash({'request_hash':q['requestHash'],'plan_hash':q['planHash'],'expires':q['validity']['expiresAtMs']})
+ """Recommit mutated FAST ordered captures so guards reach the protocol check."""
+ plan, q, req = record['execution_plan'], record['quote'], dict(record['request'])
+ exact_out = req['kind'] == 'EXACT_OUT'
+ fields = ['context', 'snapshot', 'allocation', 'min_buy_amount', 'economic_policy_hash']
+ if exact_out:
+  fields.extend(['engine', 'max_sell_amount'])
+ q['planHash'] = plan['plan_hash'] = canonical_hash({k: plan[k] for k in fields})
+ req.setdefault('constraints', None)
+ request = dict(request=req, view_id=q['quoteViewId'], policy=q['economicPolicyHash'],
+                engine=q['engineVersion'])
+ quality = q.get('quality', {})
+ if 'strategy' in quality.get('candidateSearch', {}):
+  request['candidate_search'] = quality['candidateSearch']['strategy']
+ if 'searchPolicyHash' in q:
+  request['search_policy_hash'] = q['searchPolicyHash']
+ ranking = quality.get('costRanking', {})
+ if ranking.get('priceBookHash') is not None:
+  request['candidate_price_book'] = [ranking['priceBookHash'], ranking['publicationRevision']]
+ q['requestHash'] = canonical_hash(request)
+ identity = dict(request_hash=q['requestHash'], plan_hash=q['planHash'],
+                 expires=q['validity']['expiresAtMs'])
+ if 'routeSettlements' in q:
+  domain = 'exact-out-route-settlement/v1' if exact_out else 'exact-in-route-settlement/v1'
+  q['routeSettlementHash'] = canonical_hash([domain, q['planHash'], q['routeSettlements']])
+  identity['route_settlement_hash'] = q['routeSettlementHash']
+ if 'executionBinding' in q:
+  binding = q['executionBinding']
+  binding.update(planHash=q['planHash'], requestHash=q['requestHash'],
+                 caller=plan['context']['caller'], recipient=plan['context']['recipient'],
+                 consumedIn=q['consumedIn'], routesHash=canonical_hash(q['routes']),
+                 costsHash=canonical_hash(q['costs']))
+  q['executionBindingHash'] = canonical_hash(binding)
+  identity['execution_binding_hash'] = q['executionBindingHash']
+ q['quoteId'] = ('xo-' if exact_out else '') + canonical_hash(identity)
 
 def guards(reference_path,captures,projection,projector,tag):
  base={'schema_version':1,'records':[copy.deepcopy(captures[0])]};checks=[]

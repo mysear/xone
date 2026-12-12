@@ -1590,6 +1590,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 共享路径图首次并行回放遇到报价到期。保持原时限错开重跑[共享前缀](integration/artifacts/local/quote-round168.rYi7AK/v-prefix/report.json)、[后缀](integration/artifacts/local/quote-round168.rYi7AK/v-suffix/report.json)和[共享路径图](integration/artifacts/local/quote-round168.rYi7AK/v-dag/report.json)，6 份双向 VERIFIED 报价仅快照年龄随缓存更新，重组后拒绝 24 次旧快照请求，前端拒绝 192 份错配。 前端单测 49 项、Chrome 102 项及另计 11 个模拟场景、Python 11 项、三服务契约和独立复审验收通过。56 份 EVM 方案与离线 VM 一致，本地 Solana Bank 数学复算 16 份、20 跳一致。未向主网提交交易。池适配器版本不能代替实际执行器证明，尚需按协议核对交易编码、授权与费用去向。下一轮优先处理 13 个历史计划投影工具仍按旧请求及报价编号格式校验的问题，保留原始归档，现场验收后置。
 
+### 最佳兑换量第四十轮（2026-12-13）
+
+13 个历史执行计划工具共用[报价核验](dex-router/test/tools/quote_commitment.rs)，复算请求、搜索策略、协议视图、路线金额、结算和执行绑定。LFJ 与 Slipstream 的 4 个原合约回放脚本同步更新。首轮发现 7 个 ExactIn 单跳样本均被误拒，已按优化器实际生成的轨迹决定是否要求逐路结算，ExactOut 保持强制校验。复审后补齐价格簿和发布版本的成对检查、虚构净额拒绝。工具缺少独立核验 Solana 预备消息费用所需的 Bank 证据，遇到这类费用绑定会明确拒绝。
+
+[固定快照回放](integration/README.md#固定快照报价与执行计划回放)从 HTTP 报价和证据接口取得 13 份当前方案。另有 13 份重建旧格式和 78 份错配，[104 项](integration/artifacts/local/quote-round169.jC8SYk/final/report.json)全部通过，[独立复跑](integration/artifacts/local/quote-round169.jC8SYk/independent/report.json)报告逐字节一致，额外 130 次篡改均被拒绝。另验两份真实旧 Pump 归档共 10 条，已有对照的一份投影与原输出逐字节一致。[本地原合约回放](integration/artifacts/local/quote-round169.jC8SYk/bfinalnative169.log)核对 LFJ、Slipstream 双向共 4 笔，另验 [17 项异常输入](integration/artifacts/local/quote-round169.jC8SYk/bfinalguards169.log)。
+
+[报价服务定向回归](integration/artifacts/local/quote-round169.jC8SYk/arust169.log)11 组 196 项通过、21 项默认忽略。BSC 参考测试首次缺少 4 份本地源码，按原采集记录恢复并逐份核对 SHA-256。[三服务契约及参考测试](integration/artifacts/local/quote-round169.jC8SYk/bchecks169.log)和独立复审验收通过。本轮未扩大主网独立差分覆盖，仍为 52/64。接下来优先补齐报价到实际执行器之间的协议编码、授权及费用去向核验。解析现场验收后置，未向主网提交交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

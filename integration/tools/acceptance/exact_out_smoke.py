@@ -13,7 +13,7 @@ from configuration import config_for, save_config, service_command, sample_for
 from kafka_smoke import wait
 from reorg_smoke import await_condition
 from smoke import http, wait_scope, quote
-from lfj_smoke import Chain as HeaderChain, require, sha, canonical_hash
+from lfj_smoke import Chain as HeaderChain, require, sha, rebind
 from weighted_evidence import runtime_fingerprint, write_result
 from exact_out_reference import validate, validate_grid
 OUT = ROOT / 'integration/artifacts/local'
@@ -75,17 +75,6 @@ class Chain(HeaderChain):
                 if r['method'] == method and r['params'][0] == params[0] and int(r['params'][1], 16) == int(params[1], 16):
                     return r['result']
         raise ValueError('EXACT_OUT_UNRECORDED_ORIGINAL_READ:' + method)
-
-
-def rebind(r):
-    p, q, req = r['execution_plan'], r['quote'], r['request']
-    p['plan_hash'] = canonical_hash({k: p[k] for k in ['engine', 'context', 'snapshot', 'allocation',
-                                  'min_buy_amount', 'max_sell_amount', 'economic_policy_hash']})
-    q['planHash'] = p['plan_hash']
-    q['requestHash'] = canonical_hash(dict(request=req, view_id=q['quoteViewId'],
-                                        policy=q['economicPolicyHash'], engine=p['engine']))
-    q['quoteId'] = 'xo-' + canonical_hash(dict(request_hash=q['requestHash'], plan_hash=p['plan_hash'],
-                                             expires=q['validity']['expiresAtMs']))
 
 
 def guards(captures, projection, projector, tag):

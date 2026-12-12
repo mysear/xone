@@ -43,6 +43,7 @@ name = "dex-router"
 path = "cmd/dex-router/main.rs"
 
 [dev-dependencies]
+xone-protocol-math = { path = "crates/protocol-math" }
 xone-optimizer = { path = "crates/optimizer" }
 xone-routing = { path = "crates/routing" }
 xone-execution-plan = { path = "crates/execution-plan" }

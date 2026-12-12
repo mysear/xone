@@ -1,4 +1,6 @@
 //! Offline model projection of real API plans; original-program authority is separate.
+mod quote_commitment;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -8,7 +10,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use xone_domain::{hash, Amount, Pool, Snapshot};
+use xone_domain::{Amount, Pool, Snapshot};
 use xone_execution_plan::{verify_plan_hash, Plan};
 use xone_quote_api::QuoteRequest;
 use xone_routing::{evaluate_path_with_funds, Funds};
@@ -108,24 +110,6 @@ fn process(raw: &[u8]) -> Result<Value, Error> {
             q["planHash"] == plan.plan_hash && q["economicPolicyHash"] == plan.economic_policy_hash,
             "PANCAKE_LM_PROJECT_PLAN_BINDING",
         )?;
-        let request_hash = hash(
-            &json!({"request":request,"view_id":q["quoteViewId"],"policy":q["economicPolicyHash"],"engine":"xone-router/0.1"}),
-        )?;
-        require(
-            q["requestHash"] == request_hash,
-            "PANCAKE_LM_PROJECT_REQUEST_HASH",
-        )?;
-        let expires = q["validity"]["expiresAtMs"]
-            .as_u64()
-            .ok_or("PANCAKE_LM_PROJECT_EXPIRY_REQUIRED")?;
-        require(
-            expires == context.deadline_ms
-                && q["quoteId"]
-                    == hash(
-                        &json!({"request_hash":request_hash,"plan_hash":plan.plan_hash,"expires":expires}),
-                    )?,
-            "PANCAKE_LM_PROJECT_QUOTE_HASH",
-        )?;
         require(
             plan.allocation.sell_amount == request.sell_amount
                 && q["sellAmount"] == serde_json::to_value(&request.sell_amount)?,
@@ -139,6 +123,8 @@ fn process(raw: &[u8]) -> Result<Value, Error> {
                 && q["refund"] == "0",
             "PANCAKE_LM_PROJECT_PUBLIC_ALLOCATION",
         )?;
+        quote_commitment::exact_in(snapshot, request, plan, q)
+            .map_err(|err| quote_commitment::project_error("PANCAKE_LM", err))?;
         require(
             plan.allocation.routes.len() == 1,
             "PANCAKE_LM_PROJECT_ROUTE_SCOPE",

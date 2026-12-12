@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Actual selected context-aware API plans through unmodified Pool/Factory/modules.
+const {matchesRequest}=require('./plan-replay-request.cjs');
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const root=path.resolve(__dirname,'../../..'),modules=path.join(root,'integration/.runtime/stable-reference/node_modules');
 const ganache=require(path.join(modules,'ganache')),{ethers}=require(path.join(modules,'ethers'));
@@ -73,7 +74,7 @@ const mutable=['core','raw_balance0','raw_balance1','fee_growth_global0','fee_gr
    const record=model.records[index],captured=input.records[index],q=captured.quote,plan=captured.execution_plan;
    equal(record.snapshot,captured.snapshot,'SLIPSTREAM_NATIVE_CAPTURE_SOURCE');demand(record.quote_id===q.quoteId&&record.plan_hash===q.planHash,'SLIPSTREAM_NATIVE_CAPTURE_IDS');
    demand(hash({context:plan.context,snapshot:plan.snapshot,allocation:plan.allocation,min_buy_amount:plan.min_buy_amount,economic_policy_hash:plan.economic_policy_hash})===plan.plan_hash&&plan.plan_hash===q.planHash,'SLIPSTREAM_NATIVE_PLAN_HASH');
-   const request={...captured.request,constraints:captured.request.constraints??null};demand(hash({request,view_id:q.quoteViewId,policy:q.economicPolicyHash,engine:'xone-router/0.1'})===q.requestHash,'SLIPSTREAM_NATIVE_REQUEST_HASH');
+   const request={...captured.request,constraints:captured.request.constraints??null};demand(matchesRequest(hash,request,q,'xone-router/0.1'),'SLIPSTREAM_NATIVE_REQUEST_HASH');
    demand(request.caller===sender&&request.recipient===d.recipient&&request.kind==='EXACT_IN'&&request.verification==='FAST'&&record.steps.length===1,'SLIPSTREAM_NATIVE_REQUEST_SCOPE');demand(q.verification.level==='INDICATIVE'&&q.netBuyAmountEstimate===null,'SLIPSTREAM_NATIVE_VERIFICATION_SCOPE');
    const step=record.steps[0];demand(step.pool_id===d.pool&&step.before.protocol==='aerodrome-slipstream-context'&&step.after.protocol===step.before.protocol,'SLIPSTREAM_NATIVE_POOL_SCOPE');equal(q.routes,plan.allocation.routes,'SLIPSTREAM_NATIVE_PUBLIC_PLAN_ROUTES');demand(q.routes.length===1&&q.routes[0].path.edges.length===1&&q.routes[0].path.edges[0].pool_id===d.pool&&q.routes[0].path.edges[0].zero_for_one===step.zero_for_one&&q.routes[0].amount_in===step.amount_in&&q.routes[0].amount_out===step.amount_out,'SLIPSTREAM_NATIVE_SELECTED_ROUTE');
    const source=record.snapshot.pools[0];equal(source,step.before,'SLIPSTREAM_NATIVE_STEP_SOURCE');const bank=reference.source_banks?.[record.case_index];demand(bank&&bank.id===record.case_index&&captured.case_index===record.case_index,'SLIPSTREAM_NATIVE_ORIGINAL_SOURCE_BANK');const originalBank=structuredClone(bank.canonical_pool);originalBank.slipstream_context.block_hash=source.slipstream_context.block_hash;originalBank.slipstream_context.block_number=source.slipstream_context.block_number;equal(originalBank,source,'SLIPSTREAM_NATIVE_ORIGINAL_BANK_MUTATION_BINDING');const state=source.slipstream_context;demand(state.timestamp*1000===clock&&state.derived===false,'SLIPSTREAM_NATIVE_CANONICAL_SOURCE');await initialize(state);

@@ -1,4 +1,6 @@
 //! Model projection of actual ExactOut API commitments. Original execution is separate.
+mod quote_commitment;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -7,7 +9,7 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
 };
-use xone_domain::{hash, Pool, Snapshot};
+use xone_domain::{Pool, Snapshot};
 use xone_execution_plan::exact_out::{verify, ExactOutPlan, ENGINE};
 use xone_optimizer::exact_out::{evaluate_allocation, ExactOutProposal};
 use xone_quote_api::ExactOutRequest;
@@ -76,24 +78,8 @@ fn process(raw: &[u8]) -> Result<Value, Error> {
                 && p.allocation.target_output == req.buy_amount,
             "EXACT_OUT_PROJECT_CONTEXT",
         )?;
-        let request_hash = hash(
-            &json!({"request":req,"view_id":q["quoteViewId"],"policy":q["economicPolicyHash"],"engine":ENGINE}),
-        )?;
-        let expires = q["validity"]["expiresAtMs"]
-            .as_u64()
-            .ok_or("EXACT_OUT_PROJECT_EXPIRY")?;
         require(
-            q["requestHash"] == request_hash
-                && p.context.deadline_ms == expires
-                && q["economicPolicyHash"] == p.economic_policy_hash
-                && q["engineVersion"] == ENGINE
-                && q["quoteId"]
-                    == format!(
-                        "xo-{}",
-                        hash(
-                            &json!({"request_hash":request_hash,"plan_hash":p.plan_hash,"expires":expires})
-                        )?
-                    ),
+            q["economicPolicyHash"] == p.economic_policy_hash && q["engineVersion"] == ENGINE,
             "EXACT_OUT_PROJECT_COMMITMENT",
         )?;
         for (key, expected) in [
@@ -105,13 +91,15 @@ fn process(raw: &[u8]) -> Result<Value, Error> {
             ("requiredSellAmount", json!(p.allocation.required_input)),
             ("consumedIn", json!(p.allocation.required_input)),
             ("buyAmount", json!(p.allocation.target_output)),
-            ("grossBuyAmount", json!(p.allocation.target_output)),
+            ("grossBuyAmount", json!(p.allocation.gross_output())),
             ("inputBudget", json!(p.allocation.input_budget)),
             ("unusedInputBudget", json!(p.allocation.unused_input_budget)),
             ("refund", json!("0")),
         ] {
             require(q[key] == expected, "EXACT_OUT_PROJECT_PUBLIC_ALLOCATION")?;
         }
+        quote_commitment::exact_out(s, req, p, q)
+            .map_err(|err| quote_commitment::project_error("EXACT_OUT", err))?;
         let funds = Funds {
             sender: &req.caller,
             recipient: &req.recipient,
@@ -122,7 +110,7 @@ fn process(raw: &[u8]) -> Result<Value, Error> {
             .iter()
             .map(|r| ExactOutProposal {
                 edges: r.edges.clone(),
-                amount_out: r.amount_out.clone(),
+                amount_out: r.output_target().clone(),
             })
             .collect::<Vec<_>>();
         let recomputed = evaluate_allocation(
@@ -150,7 +138,7 @@ fn process(raw: &[u8]) -> Result<Value, Error> {
                 "EXACT_OUT_PROJECT_HOPS",
             )?;
             let before = state.values().cloned().collect::<Vec<_>>();
-            let computed = evaluate_path(&mut state, &route.edges, &route.amount_out, funds)?;
+            let computed = evaluate_path(&mut state, &route.edges, route.output_target(), funds)?;
             require(
                 serde_json::to_value(computed)? == serde_json::to_value(route)?,
                 "EXACT_OUT_PROJECT_ROUTE",

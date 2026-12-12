@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Execute original recorded runtime bytes against captured actual API inputs.
+const {matchesRequest}=require('./plan-replay-request.cjs');
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const root=path.resolve(__dirname,'../../..'),modules=path.join(root,'integration/.runtime/stable-reference/node_modules');
 const ganache=require(path.join(modules,'ganache')),{ethers}=require(path.join(modules,'ethers'));
@@ -86,7 +87,7 @@ const mapping=(key,index)=>ethers.utils.keccak256(ethers.utils.defaultAbiCoder.e
    equal(projected.snapshot,captured.snapshot,'LFJ_NATIVE_CAPTURE_SOURCE');
    requireValue(hash({context:plan.context,snapshot:plan.snapshot,allocation:plan.allocation,min_buy_amount:plan.min_buy_amount,economic_policy_hash:plan.economic_policy_hash})===plan.plan_hash&&plan.plan_hash===q.planHash,'LFJ_NATIVE_PLAN_HASH');
    const req={...captured.request,constraints:captured.request.constraints??null};
-   requireValue(hash({request:req,view_id:q.quoteViewId,policy:q.economicPolicyHash,engine:'xone-router/0.1'})===q.requestHash,'LFJ_NATIVE_REQUEST_HASH');
+   requireValue(matchesRequest(hash,req,q,'xone-router/0.1'),'LFJ_NATIVE_REQUEST_HASH');
    requireValue(req.caller===sender&&req.recipient===deployment.recipient&&req.kind==='EXACT_IN'&&req.verification==='FAST','LFJ_NATIVE_CONTEXT_SCOPE');
    requireValue(q.verification.level==='INDICATIVE'&&q.netBuyAmountEstimate===null,'LFJ_NATIVE_NO_VERIFIED_UPGRADE');
    const source=reference.cases[projected.case_index];requireValue(source&&source.pool.lfj.timestamp*1000===timestamp,'LFJ_NATIVE_SOURCE_CASE');

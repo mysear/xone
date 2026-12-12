@@ -962,6 +962,7 @@ dependencies = [
  "xone-execution-plan",
  "xone-observability",
  "xone-optimizer",
+ "xone-protocol-math",
  "xone-quote-api",
  "xone-routing",
  "xone-simulation",
