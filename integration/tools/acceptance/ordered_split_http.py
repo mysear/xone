@@ -12,7 +12,7 @@ import urllib.request
 
 from candidate_cost_http import check_adjusted_quote
 from evm_dynamic_fee_http import ROOT, check_cached_quote, require
-from joint_quote_window import quote_quality
+from joint_quote_window import COMPARISON_POLICIES, quote_quality
 from native_valuation_http import prepare
 from native_valuation_vectors import digest
 
@@ -499,7 +499,7 @@ def audit_shared_window(request, quote):
     rows = sample['sharedSearch']
     require(rows is not None, 'missing shared search counters')
     ranking = quote['quality']['costRanking']
-    if (sample['sharedRouteKind'] and quote['searchPolicyLimits']['policyVersion'] == 'quote-search-policy/195'
+    if (sample['sharedRouteKind'] and quote['searchPolicyLimits']['policyVersion'] in COMPARISON_POLICIES
             and ranking['scope'] == 'LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY'
             and ranking['executionSelection']['scope'] == 'LOCAL_EVM_EXECUTION_FEES'):
         # Reprice every single Router02 transaction in this fixed V2 bank

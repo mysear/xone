@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Two competing original Router02 paths, observed complete banks; no public network.
+// Competing original Router02 paths, observed complete banks; no public network.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const root=process.cwd(),ref=path.join(root,'integration/tools/reference/evm-execution');
 const modules=path.join(root,'integration/.runtime/stable-reference/node_modules');
 const {ethers}=require(path.join(modules,'ethers')),ganache=require(path.join(modules,'ganache'));
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex'),lower=a=>a.toLowerCase();
 const need=(v,m)=>{if(!v)throw Error(m);};
+const directLimit=process.argv.includes('--direct-limit');
 const pins=JSON.parse(fs.readFileSync(path.join(ref,'source-pins.json'))),inputs={};
 for(const pkg of pins.packages)for(const entry of pkg.files){
  need(!path.isAbsolute(entry.path)&&!entry.path.split('/').includes('..'),'REFERENCE_PATH');
@@ -27,17 +28,19 @@ const word=v=>ethers.utils.hexZeroPad(v==='0x'?'0x00':v,32);
  await(await signer.sendTransaction({to:miner,value:ethers.utils.parseEther('1')})).wait();
  const factory=await deploy(a.factory,[sender]),weth=await deploy(a.weth),router=await deploy(a.router,[factory.address,weth.address]);
  const tokens=[];for(let i=0;i<4;i++){const t=await deploy(a.token,['1000000000000000000000000000000']);await(await t.approve(router.address,ethers.constants.MaxUint256)).wait();tokens.push(t);}
- const pairs=[];for(let i=0;i<3;i++){
-  await(await factory.createPair(tokens[i].address,tokens[i+1].address)).wait();
-  const pair=new ethers.Contract(await factory.getPair(tokens[i].address,tokens[i+1].address),a.pair.abi,signer);
-  await(await tokens[i].transfer(pair.address,'1000000000000000000000000')).wait();
-  await(await tokens[i+1].transfer(pair.address,'1500000000000000000000000')).wait();await(await pair.mint(sender)).wait();pairs.push(pair);
- }
- await(await factory.createPair(tokens[0].address,tokens[2].address)).wait();
- const direct=new ethers.Contract(await factory.getPair(tokens[0].address,tokens[2].address),a.pair.abi,signer);
- await(await tokens[0].transfer(direct.address,'1000000000000000000000000')).wait();
- await(await tokens[2].transfer(direct.address,'2200000000000000000000000')).wait();
- await(await direct.mint(sender)).wait();pairs.push(direct);
+ const pairs=[];
+ const createPair=async(i,j,ratio)=>{
+  await(await factory.createPair(tokens[i].address,tokens[j].address)).wait();
+  const pair=new ethers.Contract(await factory.getPair(tokens[i].address,tokens[j].address),a.pair.abi,signer);
+  const reserve=ethers.BigNumber.from('1000000000000000000000000');
+  await(await tokens[i].transfer(pair.address,reserve)).wait();
+  await(await tokens[j].transfer(pair.address,reserve.mul(ratio).div(100))).wait();
+  await(await pair.mint(sender)).wait();pairs.push(pair);
+ };
+ await createPair(0,1,150);await createPair(1,2,150);
+ if(directLimit)await createPair(3,2,150);else await createPair(2,3,150);
+ await createPair(0,2,220);
+ if(directLimit)await createPair(0,3,149);
  const genesis=await provider.send('eth_getBlockByNumber',['0x0',false]);
  const all=[sender,miner,factory.address,weth.address,router.address,...tokens.map(t=>t.address),...pairs.map(p=>p.address)].map(lower);
  const footprints=new Map(all.map(x=>[x,new Set()]));
@@ -62,9 +65,11 @@ const word=v=>ethers.utils.hexZeroPad(v==='0x'?'0x00':v,32);
  const routerCode=await provider.getCode(router.address),factoryCode=await provider.getCode(factory.address);
  const executor={target:lower(router.address),code_sha256:sha(Buffer.from(routerCode.slice(2),'hex')),factory:lower(factory.address),factory_code_sha256:sha(Buffer.from(factoryCode.slice(2),'hex')),adapter_version:'uniswap-v2-router02/1.1.0-beta.0'};
  const cases=[];let checkpoint=await provider.send('evm_snapshot',[]);
- for(const kind of ['EXACT_IN','EXACT_OUT'])for(const hops of [1,2])for(const reverse of [false]){
+ const paths=[[0,2],[0,1,2]];
+ if(directLimit)paths.push([0,3,2]);
+ for(const kind of ['EXACT_IN','EXACT_OUT'])for(const indexes of paths){
   need(await provider.send('evm_revert',[checkpoint]),'RESET');checkpoint=await provider.send('evm_snapshot',[]);
-  const route=(hops===1?[tokens[0],tokens[2]]:tokens.slice(0,3)).map(t=>lower(t.address));if(reverse)route.reverse();
+  const route=indexes.map(i=>lower(tokens[i].address));
   const h=await provider.getBlock('latest'),before=await bank(h.number),prePools=await pools(h);
   const amount='100000000000000000000',deadline=h.timestamp+3600;
   const quoted=kind==='EXACT_IN'?await router.getAmountsOut(amount,route,{blockTag:h.number}):await router.getAmountsIn(amount,route,{blockTag:h.number});
@@ -76,7 +81,7 @@ const word=v=>ethers.utils.hexZeroPad(v==='0x'?'0x00':v,32);
   const after=await bank(post.number),afterPools=await pools(post),sa=await senderToken.balanceOf(sender,{blockTag:post.number}),ra=await recipientToken.balanceOf(recipient,{blockTag:post.number});
   need(receipt.status===1&&sb.sub(sa).toString()===input&&ra.sub(rb).toString()===output,'ORIGINAL_RECEIPT_BALANCES');
   need(post.number===h.number+1&&post.parentHash===h.hash,'BANK_H_H_PLUS_ONE');
-  cases.push({id:`${kind}-${hops}-${reverse}`,kind,path:route,amount_in:input,amount_out:output,deadline_ms:deadline*1000,executor,
+  cases.push({id:`${kind}-${indexes.includes(3)?'via3':route.length-1}-false`,kind,path:route,amount_in:input,amount_out:output,deadline_ms:deadline*1000,executor,
    fixture:{schema_version:1,state_anchor:{chain_key:'evm:31337',block_number:h.number,block_hash:h.hash,parent_hash:h.parentHash,timestamp:h.timestamp,genesis_hash:genesis.hash},execution_environment:{chain_id:31337,fork:'shanghai',block_number:post.number,block_hash:post.hash,parent_hash:post.parentHash,timestamp:post.timestamp,coinbase:lower(post.miner),gas_limit:post.gasLimit.toNumber(),base_fee:post.baseFeePerGas.toString(),prevrandao:rawHeader.mixHash},accounts:before,block_hashes:[]},pools:prePools,
    transaction_context:{nonce:tx.nonce,gas_limit:tx.gasLimit.toNumber(),gas_price:tx.gasPrice.toString(),chain_id:31337},
    transaction:{chain_key:'evm:31337',from:sender,to:lower(router.address),data:tx.data,value:'0'},
@@ -84,6 +89,6 @@ const word=v=>ethers.utils.hexZeroPad(v==='0x'?'0x00':v,32);
    authority:'LOCAL_ORIGINAL_ROUTER_MINED_TRANSACTION'});
  }
  const result={schema_version:1,authority:'CONTROLLED_SHANGHAI_ORIGINAL_ROUTER_H_H_PLUS_ONE_BANKS',inputs,cases,publicTransactionsSubmitted:false,production_ready:false};
- const destinations=process.argv.slice(2);need(destinations.length>0,'OUTPUT_REQUIRED');for(const target of destinations){fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,JSON.stringify(result,null,2)+'\n');}
+ const destinations=process.argv.slice(2).filter(arg=>arg!=='--direct-limit');need(destinations.length>0,'OUTPUT_REQUIRED');for(const target of destinations){fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,JSON.stringify(result,null,2)+'\n');}
  console.log(JSON.stringify({cases:cases.length,inputs:Object.keys(inputs).length,sha256:sha(fs.readFileSync(destinations[0]))}));
 }finally{await transport.disconnect();}})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -63,6 +63,36 @@ class QuoteWindowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             joint.audit_shared_search(self.quote)
 
+    def test_direct_retention_strategy_and_policy_are_committed_together(self):
+        limits = dict(policyVersion="quote-search-policy/196",
+            finalCandidateRetentionPolicy="KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT",
+            sharedV2BranchSearch=dict(maxEvaluations=256, largeBranchParts=32),
+            sharedV2DagIntegerSearch=dict(maxOrderAtoms=32, maxReplays=64),
+            sharedV2DagRefinement=dict(maxReplays=32, policy="ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"))
+        rows = {flow: dict(attempts=1, branchEvaluations=0, branchTruncated=False,
+                           integerReplays=0, integerTruncated=False, refinementReplays=0, refinementTruncated=False)
+                for flow in ("sharedPrefix", "sharedSuffix", "sharedDag")}
+        self.quote.update(searchPolicyLimits=limits, economicPolicyHash="a" * 64)
+        quality = self.quote["quality"]
+        quality.update(sharedRefinementDeadlineHit=False, sharedSearch=rows, budgetReasons=["CANDIDATE_LIMIT"])
+        quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V62"
+
+        def commit():
+            self.quote["searchPolicyHash"] = joint.digest(dict(version=limits["policyVersion"], limits=limits,
+                economicPolicyHash="a" * 64, exactInStrategy="FORWARD_TOKEN_BEAM_V37",
+                exactOutStrategy="REVERSE_TOKEN_BEAM_V62"))
+
+        commit()
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V61"
+        with self.assertRaises(ValueError):
+            joint.audit_shared_search(self.quote)
+        quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V62"
+        del limits["finalCandidateRetentionPolicy"]
+        commit()
+        with self.assertRaises(ValueError):
+            joint.audit_shared_search(self.quote)
+
     def test_verified_alternate_on_large_graph_without_published_paths(self):
         request = dict(chainKey="evm:1", caller="alice", recipient="bob", sellToken="A", buyToken="B",
                        sellAmount="71", kind="EXACT_IN", verification="VERIFIED")

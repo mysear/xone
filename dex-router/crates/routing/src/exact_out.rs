@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V61";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V62";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -2902,6 +2902,15 @@ fn search_candidates_inner(
             }
         }
     }
+    crate::reserve_direct_fill(
+        &mut candidates,
+        remaining,
+        fallback.as_ref().map(|full| full.edges.as_slice()),
+        &retained_cover,
+        |path| &path.edges,
+        |path| path.output_target() == output && fundable(path),
+        compare_input_rates,
+    );
     candidates.truncate(remaining);
     if let Some(full) = fallback {
         let rank = fallback_rank.map_or(candidates.len(), |rank| rank.min(candidates.len()));

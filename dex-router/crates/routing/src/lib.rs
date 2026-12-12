@@ -554,7 +554,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V36";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V37";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -1386,6 +1386,85 @@ fn retain_unique_ranked_routes<T>(
     }
     let mut keep = keep.into_iter();
     candidates.retain(|_| keep.next() == Some(true));
+}
+
+// Rate probes rank shards, but a cheaper one-hop execution may still win
+// after fees. Use only already priced full fills. The best whole route has
+// its own slot outside this slice; never displace a leg of a split seed.
+fn reserve_direct_fill<T>(
+    candidates: &mut [T],
+    remaining: usize,
+    fallback: Option<&[Edge]>,
+    cover: &BTreeMap<Vec<Edge>, Amount>,
+    edges: impl Fn(&T) -> &[Edge],
+    full: impl Fn(&T) -> bool,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) {
+    if remaining == 0
+        || candidates.len() <= remaining
+        || fallback.is_none_or(|path| path.len() == 1)
+    {
+        return;
+    }
+    let direct = |candidate: &T| edges(candidate).len() == 1 && full(candidate);
+    let kept = &candidates[..remaining];
+    if kept.iter().any(&direct) {
+        return;
+    }
+    let Some(slot) = kept.iter().rposition(|candidate| !cover.contains_key(edges(candidate))) else {
+        return;
+    };
+    if let Some((index, _)) = candidates
+        .iter()
+        .enumerate()
+        .skip(remaining)
+        .filter(|(_, candidate)| direct(candidate))
+        .min_by(|(_, a), (_, b)| compare(a, b))
+    {
+        candidates.swap(slot, index);
+    }
+}
+
+#[test]
+fn direct_reservation_preserves_seed_and_ignores_unfundable_probes() {
+    let edge = |id: &str| Edge {
+        pool_id: id.into(),
+        protocol: "uniswap-v2".into(),
+        from_token: None,
+        to: "buy".into(),
+        zero_for_one: true,
+        orca_two_hop: false,
+    };
+    let fallback = [edge("start"), edge("finish")];
+    let candidates = [
+        (vec![edge("marginal")], None),
+        (vec![edge("other"), edge("tail")], Some(85)),
+        (vec![edge("seed")], None),
+        (vec![edge("partial")], None),
+        (vec![edge("worse")], Some(95)),
+        (vec![edge("best")], Some(90)),
+    ];
+    let cover = BTreeMap::from([(candidates[2].0.clone(), "40".parse().unwrap())]);
+    let reserve = |remaining: usize, whole: &[Edge]| {
+        let mut rows = candidates.clone();
+        reserve_direct_fill(
+            &mut rows,
+            remaining,
+            Some(whole),
+            &cover,
+            |row| &row.0,
+            |row| row.1.is_some(),
+            |a, b| a.1.cmp(&b.1),
+        );
+        rows
+    };
+    let result = reserve(3, &fallback);
+    assert_eq!(result[0], candidates[0]);
+    assert_eq!(result[1], candidates[5]);
+    assert_eq!(result[2], candidates[2]);
+    assert_eq!(reserve(3, &fallback[..1]), candidates);
+    assert_eq!(reserve(5, &fallback), candidates);
+    assert_eq!(reserve(0, &fallback), candidates);
 }
 
 fn balanced_split_probes<'a>(
@@ -3320,6 +3399,15 @@ fn search_candidates_inner(
                 }
             }
         }
+        reserve_direct_fill(
+            &mut found,
+            remaining,
+            fallback.as_ref().map(|(_, full)| full.0.edges.as_slice()),
+            &retained_cover,
+            |path| &path.0.edges,
+            |path| path.0.amount_in == *input,
+            |a, b| b.0.amount_out.cmp(&a.0.amount_out),
+        );
         found.truncate(remaining);
         if let Some((rank, path)) = fallback {
             found.insert(rank.min(found.len()), path);

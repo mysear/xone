@@ -223,23 +223,33 @@ fn verify(
     let modern = current(q);
     let announced = &q["quality"]["candidateSearch"]["strategy"];
     if modern {
-        let strategy = if out {
-            xone_routing::exact_out::SEARCH_STRATEGY
-        } else {
-            xone_routing::EXACT_IN_SEARCH_STRATEGY
-        };
         let limits = &q["searchPolicyLimits"];
+        let version = match limits["policyVersion"].as_str() {
+            Some("quote-search-policy/192") => 192,
+            Some("quote-search-policy/193") => 193,
+            Some("quote-search-policy/194") => 194,
+            Some("quote-search-policy/195") => 195,
+            Some("quote-search-policy/196") => 196,
+            _ => return Err("PROJECT_SEARCH_POLICY".into()),
+        };
+        let (forward, reverse) = if version == 196 {
+            (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else {
+            ("FORWARD_TOKEN_BEAM_V36", "REVERSE_TOKEN_BEAM_V61")
+        };
+        let strategy = if out { reverse } else { forward };
         let search = hash(
             &json!({"version":limits["policyVersion"],"economicPolicyHash":policy,
-            "limits":limits,"exactInStrategy":xone_routing::EXACT_IN_SEARCH_STRATEGY,
-            "exactOutStrategy":xone_routing::exact_out::SEARCH_STRATEGY}),
+            "limits":limits,"exactInStrategy":forward,"exactOutStrategy":reverse}),
         )?;
+        let direct = json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT");
+        let branches = json!({"maxEvaluations":256,"largeBranchParts":32});
+        let refinement = json!({"maxReplays":32,"policy":"ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"});
         if *announced != strategy
-            || limits["policyVersion"] != "quote-search-policy/195"
-            || limits["sharedV2BranchSearch"]["maxEvaluations"] != 256
-            || limits["sharedV2BranchSearch"]["largeBranchParts"] != 32
-            || limits["sharedV2DagRefinement"]["maxReplays"] != 32
-            || limits["sharedV2DagRefinement"]["policy"] != "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
+            || limits.get("finalCandidateRetentionPolicy") != (version >= 196).then_some(&direct)
+            || limits.get("sharedV2BranchSearch") != (version >= 194).then_some(&branches)
+            || limits.get("sharedV2DagRefinement") != (version >= 193).then_some(&refinement)
+            || limits["sharedV2DagIntegerSearch"] != json!({"maxOrderAtoms":32,"maxReplays":64})
             || q["searchPolicyHash"] != search
         {
             return Err("PROJECT_SEARCH_POLICY".into());

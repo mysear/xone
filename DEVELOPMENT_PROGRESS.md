@@ -1676,6 +1676,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [Rust 5 组](integration/artifacts/local/quote-round178.v99X7j/arust178.log)198 项通过、7 项默认忽略，前端 72 项、Python 11 项及投影示例编译检查通过。[前端兼容回放](integration/artifacts/local/quote-round178.v99X7j/auiverify178.log)覆盖新旧各六份 VERIFIED 报价。本地 Geth 覆盖[共享前缀](integration/artifacts/local/quote-round178.v99X7j/prefix/report.json)、[共享后缀](integration/artifacts/local/quote-round178.v99X7j/suffix/report.json)、多分叉和[定价中断](integration/artifacts/local/quote-round178.v99X7j/interrupted/report.json)。[16 份报价](integration/artifacts/local/quote-round178.v99X7j/acompare178.log)路线及实际收付与上轮一致，按原池储备、Router 返回和执行费用独立复算通过。384 个篡改样本全部拒绝，32 次回退检查均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。其他协议未按此批 Router02 样本证明单路径最优性，主网现场验收仍后置。
 
+### 最佳兑换量第五十轮（2026-12-13）
+
+按 §13.1–13.3、§23.9 修复紧候选上限下按毛额裁剪导致费用后较优直达被挤掉的问题。[正向搜索](dex-router/crates/routing/src/lib.rs)和[反向搜索](dex-router/crates/routing/src/exact_out.rs)在最终截断时先保最佳整单及完整拆单种子，剩余名额中缺少可整单直达时，用已测得的最佳可行直达替换末个未受保护的候选。ExactOut 同时核对付款上限。保留截断计数，不增加探测次数。策略为 `quote-search-policy/196`、正向 V37 和反向 V62。无剩余名额、可用直达未被发现或更早已被过滤时仍可能漏解。
+
+[旧版 c4de6603 对照](integration/artifacts/local/quote-round179.Fz8yVR/abase179.log)四个新增用例中三个失败。[原版 Router02 复验](integration/artifacts/local/quote-round179.Fz8yVR/direct-http/report.json)固定同一块的五池三路线，候选上限为二。两条两跳路线的毛额均好于直达。每种金额模式均保留毛额最优的两跳和直达，披露裁剪一条。固定燃气价格，按测试价格簿将原生币费用换算为目标代币，比例 1:1 时两跳胜出，30000:1 时直达胜出。高估值样本中，ExactIn 相比毛额最优路线净多收 1072600066703258476 个买入币原子单位，ExactOut 净少付 4478118657569695252 个卖出币原子单位。该比例是本地受控输入，不代表市场价格。
+
+[集中回归](integration/artifacts/local/quote-round179.Fz8yVR/asuite179.log)18 组 Rust 347 项通过、7 项默认忽略。新增四例均通过，含双模式费用临界点上下各一个原子单位、唯一名额、付款上限及拆单保护。[联合验收单测](integration/artifacts/local/quote-round179.Fz8yVR/ajoint179.log)12 项、投影示例编译检查、[双向 Geth 共享回放](integration/artifacts/local/quote-round179.Fz8yVR/dag/report.json)与[前端六份新旧报价](integration/artifacts/local/quote-round179.Fz8yVR/afront179.log)均通过。独立复核六份报价的策略与路径摘要，30 个篡改样本全部拒绝。未广播公网交易，主网覆盖及现场待验项不变。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

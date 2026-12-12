@@ -187,13 +187,22 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
+COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196")
+
+
 def audit_shared_search(quote):
     """Counters are cumulative over all tried bases, including unsuccessful candidates."""
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
-    strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V36", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V61"}
+    if version == "quote-search-policy/196":
+        strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V37", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V62"}
+        require(limits.get("finalCandidateRetentionPolicy") ==
+                "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT", "invalid direct retention policy")
+    else:
+        strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V36", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V61"}
+        require("finalCandidateRetentionPolicy" not in limits, "legacy policy claims direct retention")
     require(version in ("quote-search-policy/192", "quote-search-policy/193", "quote-search-policy/194",
-                        "quote-search-policy/195")
+                        *COMPARISON_POLICIES)
             and quality["candidateSearch"]["strategy"] == strategies[quote["kind"]]
             and quote["searchPolicyHash"] == digest(dict(version=version, limits=limits,
                 economicPolicyHash=quote["economicPolicyHash"], exactInStrategy=strategies["EXACT_IN"],
@@ -445,7 +454,7 @@ def shared_single_improvement(request, quote, selected):
     choice = ranking["executionSelection"]
     comparison = quality.get("sharedSingleRouteComparison")
     committed = (quote["costs"].get("sourceEvidence") or {}).get("sharedSingleRouteComparisonHash")
-    if (quote["searchPolicyLimits"]["policyVersion"] != "quote-search-policy/195"
+    if (quote["searchPolicyLimits"]["policyVersion"] not in COMPARISON_POLICIES
             or choice["scope"] != "LOCAL_EVM_EXECUTION_FEES"
             or ranking["scope"] != "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY"):
         require(comparison is None and committed is None, "unexpected shared comparison")
@@ -553,7 +562,7 @@ def quote_quality(request, quote, rule, observed_ms):
     limits = quote.get("searchPolicyLimits", {})
     if (shared or "sharedSearch" in quality or (not quote.get("estimateOnly")
             and ("sharedV2BranchSearch" in limits or limits.get("policyVersion") in
-                 ("quote-search-policy/194", "quote-search-policy/195")))):
+                 ("quote-search-policy/194", *COMPARISON_POLICIES)))):
         search = audit_shared_search(quote)
     if not shared:
         require("sharedSingleRouteComparison" not in quality, "shared comparison on ordinary quote")

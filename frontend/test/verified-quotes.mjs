@@ -11,6 +11,13 @@ const totals = {quotes:0, shared:0, mismatchesRejected:0};
 async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
+  const policy = quote.searchPolicyLimits?.policyVersion;
+  if (policy === 'quote-search-policy/196') {
+    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
+      'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT');
+    assert.equal(quote.quality.candidateSearch.strategy,
+      kind === 'EXACT_OUT' ? 'REVERSE_TOKEN_BEAM_V62' : 'FORWARD_TOKEN_BEAM_V37');
+  }
   const build = await read('verified-build.json');
   const request = {kind, verification:'VERIFIED'};
   const {request: fields} = await read('unified-verification.json');
@@ -90,7 +97,7 @@ async function check(dir, kind) {
     assert.equal(selection.bindingHash, build.bindingHash);
     const compare = q => sharedSingleRouteRows({...fields,kind}, q);
     const single = ranking.optimizer?.best_single_route;
-    if (quote.searchPolicyLimits?.policyVersion === 'quote-search-policy/195' &&
+    if (['quote-search-policy/195','quote-search-policy/196'].includes(policy) &&
         selection.scope === 'LOCAL_EVM_EXECUTION_FEES' && single) {
       const out = kind === 'EXACT_OUT';
       const baseline = BigInt(single.signed_objective_token_units);

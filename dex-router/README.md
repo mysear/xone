@@ -132,6 +132,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 正常报价和免地址估算的 `quality.retainedAllocationScope` 披露进入分配器的路径顺序摘要、路径数量、整数网格、有效拆单上限及评估额度。路径摘要使用域内 JSON 哈希计算 `["xone-retained-path-order/1", orderedCandidateEdges]`，方向和代币连续性一并纳入。报价质量中的截断标志说明这次计算是否完成该网格的评估。
 
+从 `quote-search-policy/196` 起，`searchPolicyLimits.finalCandidateRetentionPolicy` 披露最终候选裁剪顺序。先保留已测得的最佳整单路径和完整拆单组合。如果裁剪后缺少能独立完成整单的直达路径，且还有未被上述方案占用的名额，就用已测得的最佳可行直达替换最后一个可替换候选。ExactIn 比较整单到账，ExactOut 比较付款上限内的整单支出。这样在多跳毛收益仅略高时，直达路线仍有机会靠较低的执行费用胜出。只有一个名额时优先整单兜底。该规则不增加探测次数，也不保证找回在更早阶段被过滤的池。
+
 整单候选的毛输出或所需输入达到保留路径的金额界，并且完整整数枚举超过评估额度时，纯金额排序可提前结束。`quality.allocationSearch.stoppedAtAmountBound` 标记此情形，`quality.objectiveBound` 给出该金额界和零差距。费用评分仍继续比较可行方案。
 
 对具备有限流动性模型的独立路径，限时求解器按共同边际价格生成网格外整数分配，再逐跳复算实际成交并评估费用。模型涵盖原有储备型 V2，以及使用已验证 tick 窗口流动性上限的 Uniswap V3 和 Pancake V3。`quality.allocationSearch.offGridEvaluations` 报告已评估的网格外分配数量，`selectedOutsideGrid` 标记最终选中方案的位置。`exhaustiveWithinGrid` 仍表示配置网格的覆盖情况。

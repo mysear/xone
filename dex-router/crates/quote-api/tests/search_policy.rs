@@ -240,6 +240,77 @@ async fn http_shared_three_path_plans_distinguish_grid_completion_from_integer_b
 }
 
 #[tokio::test]
+async fn tight_candidate_limit_keeps_the_full_direct_route_alongside_the_best_two_hop_fill() {
+    let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    cfg.token = "explicit-search-policy-test-credential".into();
+    cfg.config.api.quote_timeout_ms = 5000;
+    cfg.config.routing.max_hops = 2;
+    cfg.config.routing.max_candidates = 2;
+    cfg.config.routing.max_splits = 1;
+    cfg.config.routing.split_parts = 1;
+    let api = Api::new(cfg).unwrap();
+    let mut snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let address = |n: usize| format!("0x{n:040x}");
+    // Both two-hop paths beat the direct pair at the requested amount.
+    // Only the best one and the direct alternative fit the retained set.
+    let pool = snapshot.pools[0].clone();
+    snapshot.pools = [
+        (31, 32, 1_000_000u64),
+        (32, 34, 1_018_000),
+        (31, 33, 1_000_000),
+        (33, 34, 1_016_000),
+        (31, 34, 1_000_000),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (a, b, reserve))| {
+        let mut pool = pool.clone();
+        pool.pool_id = address(i + 1);
+        pool.token0 = address(a);
+        pool.token1 = address(b);
+        pool.reserve0 = Amount(1_000_000u64.into());
+        pool.reserve1 = Amount(reserve.into());
+        pool
+    })
+    .collect();
+    bound_v2_snapshot::bind(&mut snapshot);
+    api.replica.install_baseline(snapshot).unwrap();
+    for exact_out in [false, true] {
+        let mut request = json!({
+            "chainKey":"evm:31337", "sellToken":address(31), "buyToken":address(34),
+            "caller":address(51), "recipient":address(52), "verification":"FAST","slippageBps":0,
+        });
+        let (uri, strategy, field, amount) = if exact_out {
+            request["kind"] = json!("EXACT_OUT");
+            request["buyAmount"] = json!("10000");
+            request["maxSellAmount"] = json!("11000");
+            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V62", "requiredSellAmount", "10082")
+        } else {
+            request["kind"] = json!("EXACT_IN");
+            request["sellAmount"] = json!("10000");
+            ("/v1/quote", "FORWARD_TOKEN_BEAM_V37", "grossBuyAmount", "9920")
+        };
+        let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
+        assert_eq!(quote[field], amount);
+        let quality = &quote["quality"];
+        let paths = quality["retainedAllocationPaths"].as_array().unwrap();
+        let pool_paths: Vec<Vec<_>> = paths.iter().map(|path| {
+            path.as_array().unwrap().iter().map(|edge| edge["pool_id"].as_str().unwrap().to_owned()).collect()
+        }).collect();
+        assert_eq!(pool_paths.len(), 2);
+        assert!(pool_paths.contains(&vec![address(1), address(2)]), "{pool_paths:?}");
+        assert!(pool_paths.contains(&vec![address(5)]), "{pool_paths:?}");
+        assert_eq!(quality["candidateSearch"]["strategy"], strategy);
+        assert_eq!(quality["candidateSearch"]["candidateLimitDropped"], 1);
+        assert_eq!(quality["budgetExhausted"], true);
+        assert!(quality["budgetReasons"].as_array().unwrap().contains(&json!("CANDIDATE_LIMIT")));
+        assert_eq!(quality["retainedAllocationScope"]["pathOrderSha256"],
+                   hash(&("xone-retained-path-order/1", paths)).unwrap());
+    }
+}
+
+#[tokio::test]
 async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limits() {
     let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     config.token = "explicit-search-policy-test-credential".into();
@@ -285,7 +356,9 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/195");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/196");
+                assert_eq!(limits["finalCandidateRetentionPolicy"],
+                    "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT");
                 assert_eq!(limits["sharedV2BranchSearch"], json!({
                     "maxEvaluations":256, "largeBranchParts":32
                 }));

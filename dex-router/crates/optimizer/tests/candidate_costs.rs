@@ -116,6 +116,109 @@ fn zero_fee_bound_skip_is_distinct_from_pricing_and_execution_rejection() {
 }
 
 #[test]
+fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
+    let mut pools = vec![bound_pool(1, 1_000_000, 1_000_000)];
+    for i in 0..2u8 {
+        let middle = format!("0x{:040x}", 0x12 + i);
+        let mut first = bound_pool(2 + 2 * i, 1_000_000, 1_000_000);
+        first.token1 = middle.clone();
+        let mut last = bound_pool(3 + 2 * i, 1_000_000, 1_017_000 + 1000 * u128::from(i));
+        last.token0 = middle;
+        pools.extend([first, last]);
+    }
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        max_hops: 2,
+        max_candidates: 2,
+        split_parts: 1,
+        max_expansions: 128,
+    };
+    let order = amount(10_000);
+    let cap = amount(11_000);
+    let forward = xone_routing::search(&graph, &pools, SELL, BUY, &order, budget).unwrap();
+    let reverse = xone_routing::exact_out::search(
+        &graph,
+        &pools,
+        SELL,
+        BUY,
+        &order,
+        budget,
+        xone_routing::SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(forward.candidate_limit_dropped, 1);
+    assert_eq!(reverse.candidate_limit_dropped, 1);
+    let refine = || RefinementExecution {
+        execution: execution(),
+        refine_until: Instant::now() + Duration::from_secs(10),
+    };
+
+    // Direct and best two-hop gross amounts from the V2 integer formulas:
+    // 9,871 vs 9,920 out and 10,132 vs 10,082 in. Move the extra hop's
+    // cost one atom below and above the respective break-even points.
+    for (extra_in, extra_out, hops) in [(48, 49, 2), (50, 51, 1)] {
+        let fee = |count: usize, premium: u128| {
+            Ok(CandidateCost::Priced(amount(
+                10 + if count == 1 { 0 } else { premium },
+            )))
+        };
+        let buy = xone_optimizer::optimize_with_budgeted_candidate_checks(
+            &pools,
+            &forward.candidates,
+            &order,
+            limits(1, 1, 32),
+            refine(),
+            CandidateChecks {
+                max_plans: Some(2),
+                evaluate: &mut |plan| fee(plan.routes[0].path.edges.len(), extra_in),
+            },
+        )
+        .unwrap();
+        let sell = xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks(
+            &pools,
+            &reverse.candidates,
+            &order,
+            &cap,
+            limits(1, 1, 32),
+            refine(),
+            CandidateChecks {
+                max_plans: Some(2),
+                evaluate: &mut |plan| fee(plan.routes[0].edges.len(), extra_out),
+            },
+        )
+        .unwrap();
+        for ranking in [&buy.ranking, &sell.ranking] {
+            assert!(ranking.cost_adjustment_applied);
+            assert_eq!(ranking.priced_candidates, 2);
+        }
+        let receipt = &buy.optimization.allocation;
+        let payment = &sell.optimization.allocation;
+        assert_eq!(receipt.routes[0].path.edges.len(), hops);
+        assert_eq!(payment.routes[0].edges.len(), hops);
+        assert_eq!(
+            receipt.gross_buy_amount,
+            amount(if hops == 1 { 9871 } else { 9920 })
+        );
+        assert_eq!(
+            payment.required_input,
+            amount(if hops == 1 { 10132 } else { 10082 })
+        );
+        assert_eq!(
+            buy.ranking.signed_objective_token_units.as_deref(),
+            Some(if hops == 1 { "9861" } else { "9862" })
+        );
+        assert_eq!(
+            sell.ranking.signed_objective_token_units.as_deref(),
+            Some(if hops == 1 { "10142" } else { "10141" })
+        );
+    }
+}
+
+#[test]
 fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
     let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 2000)];
     let input = amount(400);

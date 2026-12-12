@@ -51,6 +51,141 @@ fn pool_with_reserves(id: u8, token0: &str, token1: &str, reserve0: u64, reserve
     .unwrap()
 }
 
+// Each intermediate token has its own pair on either side. The three
+// indirect routes beat the direct pool on gross amounts in both modes.
+fn final_limit_search(
+    slots: usize,
+    parts: usize,
+    cap: u64,
+) -> (xone_routing::SearchResult, exact_out::ExactOutSearchResult) {
+    let mut pools = vec![pool(10, SELL, BUY, 1_000_000)];
+    for i in 0..3u8 {
+        let middle = format!("0x{:040x}", 4 + i);
+        pools.push(pool(11 + 2 * i, SELL, &middle, 1_000_000));
+        pools.push(pool_with_reserves(
+            12 + 2 * i,
+            BUY,
+            &middle,
+            1_016_000 + u64::from(i) * 1000,
+            1_000_000,
+        ));
+    }
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        max_candidates: slots,
+        split_parts: parts,
+        max_hops: 2,
+        max_expansions: 256,
+    };
+    let execution = || SearchExecution {
+        max_pools_per_hop: None,
+        control: None,
+        funds: Some(FUNDS),
+    };
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let amount = Amount(10_000u64.into());
+    let forward = xone_routing::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        &amount,
+        budget,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    let reverse = exact_out::search_with_refinement_cutoff(
+        &graph,
+        &pools,
+        (SELL, BUY),
+        (&amount, &Amount(cap.into())),
+        budget,
+        execution(),
+        cutoff,
+    )
+    .unwrap();
+    assert!(forward.budget_exhausted && reverse.budget_exhausted);
+    assert!(!forward.search_work_limit_hit && !reverse.search_work_limit_hit);
+    assert_eq!(forward.candidate_limit_dropped, 4 - slots);
+    assert_eq!(forward.candidates.len(), slots);
+    assert_eq!(reverse.candidates.len(), slots);
+    (forward, reverse)
+}
+
+#[test]
+fn final_limit_keeps_fee_competitive_direct_and_gross_winner() {
+    let (forward, reverse) = final_limit_search(2, 1, 11_000);
+    assert_eq!(reverse.candidate_limit_dropped, 2);
+    // Independent V2 integer arithmetic, including Router02's reverse +1.
+    let swap = |input: u64, reserve: u64| input * 997 * reserve / (1_000_000_000 + input * 997);
+    let required =
+        |output: u64, reserve: u64| 1_000_000_000 * output / ((reserve - output) * 997) + 1;
+    let direct_out = swap(10_000, 1_000_000);
+    let direct_in = required(10_000, 1_000_000);
+    let best_out = swap(swap(10_000, 1_000_000), 1_018_000);
+    let best_in = required(required(10_000, 1_018_000), 1_000_000);
+    let premium = 60;
+    assert!(best_out > direct_out && best_out - premium < direct_out);
+    assert!(best_in < direct_in && best_in + premium > direct_in);
+    for (hops, output, input) in [(1, direct_out, direct_in), (2, best_out, best_in)] {
+        assert!(forward.candidates.iter().any(|p| p.edges.len() == hops
+            && p.amount_out == Amount(output.into())
+            && p.amount_in == Amount(10_000u64.into())));
+        assert!(reverse.candidates.iter().any(|p| p.edges.len() == hops
+            && p.amount_in == Amount(input.into())
+            && p.amount_out == Amount(10_000u64.into())));
+    }
+}
+
+#[test]
+fn final_limit_preserves_the_only_slot_and_respects_input_cap() {
+    let (forward, reverse) = final_limit_search(1, 1, 11_000);
+    assert_eq!(forward.candidates[0].amount_out, Amount(9_920u64.into()));
+    assert_eq!(reverse.candidates[0].amount_in, Amount(10_082u64.into()));
+    // One atom below the direct pool's full 10,132 requirement.
+    let (_, capped) = final_limit_search(2, 1, 10_131);
+    assert!(capped
+        .candidates
+        .iter()
+        .all(|p| p.edges.len() == 2 && p.amount_in <= Amount(10_131u64.into())));
+}
+
+#[test]
+fn final_limit_never_breaks_a_split_seed_to_make_room_for_direct() {
+    for slots in [2, 3] {
+        let (forward, reverse) = final_limit_search(slots, 2, 11_000);
+        let mut inputs = Vec::new();
+        for (index, amount) in &forward.split_seed {
+            assert_eq!(forward.candidates[*index].edges.len(), 2);
+            inputs.push(amount);
+        }
+        let outputs = reverse
+            .candidates
+            .iter()
+            .filter_map(|p| {
+                let amount = p.split_seed_output.as_ref()?;
+                assert_eq!(p.edges.len(), 2);
+                Some(amount)
+            })
+            .collect::<Vec<_>>();
+        for amounts in [inputs, outputs] {
+            assert_eq!(amounts.len(), 2);
+            assert_eq!(
+                amounts.iter().map(|n| &n.0).sum::<num_bigint::BigUint>(),
+                10_000u64.into()
+            );
+        }
+        assert_eq!(
+            forward.candidates.iter().any(|p| p.edges.len() == 1),
+            slots == 3
+        );
+        assert_eq!(
+            reverse.candidates.iter().any(|p| p.edges.len() == 1),
+            slots == 3
+        );
+    }
+}
+
 #[test]
 fn candidate_cutoff_retains_only_a_full_size_fallback_under_the_request_constraints() {
     let pools = [pool(10, SELL, BUY, 110_000), pool(11, SELL, BUY, 1_000_000)];
