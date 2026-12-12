@@ -600,7 +600,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             if flow == 'suffix':
                 audit_shared_suffix(ordered_quote, report['binding']['pools'], exact_out)
             else:
-                version = {'prefix': '3', 'dag': '5'}[flow]
+                version = {'prefix': '3', 'dag': '6'}[flow]
                 require(candidate['executionSupported'] == (mode != 'missing-executor')
                         and candidate['basisPlanHash'] == quote['planHash']
                         and candidate['candidateHash'] == digest([
@@ -652,7 +652,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         continue
                     alternative, = [entry for entry in quote['quality']['sharedExecutionCandidates']
                                     if entry['candidateHash'] == row['candidateHash']]
-                    version = {'prefix': '3', 'dag': '5', 'suffix': '3'}[flow]
+                    version = {'prefix': '3', 'dag': '6', 'suffix': '3'}[flow]
                     require(row['flow'] == alternative['flow'] == quality_field
                             and row['basisPlanHash'] == quote['planHash']
                             and row['sharedBasisPlanHash'] == alternative['basisPlanHash']

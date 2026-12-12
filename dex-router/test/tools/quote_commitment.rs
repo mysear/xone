@@ -235,7 +235,9 @@ fn verify(
             "exactOutStrategy":xone_routing::exact_out::SEARCH_STRATEGY}),
         )?;
         if *announced != strategy
-            || limits["policyVersion"] != "quote-search-policy/192"
+            || limits["policyVersion"] != "quote-search-policy/193"
+            || limits["sharedV2DagRefinement"]["maxReplays"] != 32
+            || limits["sharedV2DagRefinement"]["policy"] != "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
             || q["searchPolicyHash"] != search
         {
             return Err("PROJECT_SEARCH_POLICY".into());

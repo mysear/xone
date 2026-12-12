@@ -94,6 +94,71 @@ async function bestSharedSplit(router, pools, routes, total, original, exactOut)
   return selected;
 }
 
+// The DAG fixture has one split between two common edges. A branch-local
+// gain may round away at the final shared edge. Score complete transfers
+// through the original Router, including that edge in either direction.
+async function bestDagSplit(router, pools, routes, common, total, original, exactOut) {
+  const amount = total.toBigInt();
+  const quote = async (quantity, path) => exactOut
+    ? (await router.getAmountsIn(quantity, path))[0].toBigInt()
+    : (await router.getAmountsOut(quantity, path)).at(-1).toBigInt();
+  async function score(first) {
+    const [a, b] = await Promise.all([
+      quote(first, routes[0]), quote(amount - first, routes[1])
+    ]);
+    return quote(a + b, common);
+  }
+  const improves = (value, best) => exactOut ? value < best : value > best;
+  let selected = original.toBigInt();
+  let best = await score(selected);
+  const seed = (await bestSharedSplit(router, pools, routes, total, original, exactOut)).toBigInt();
+  if (seed !== selected) {
+    const value = await score(seed);
+    if (improves(value, best)) {
+      best = value;
+      selected = seed;
+    }
+  }
+
+  // Within a fixed settlement the first share uniquely determines both
+  // branches. A strict gain also changes the common edge's settled weight,
+  // so proposals from a previous center no longer have the same weights.
+  const visited = new Set([selected]);
+  const steps = [];
+  let remaining = 32;
+  for (let round = 0; remaining > 0; round++) {
+    const center = selected;
+    let active = false;
+    for (const side of [0, 1]) {
+      const available = (side === 0 ? center : amount - center) - 1n;
+      if (available === 0n) continue;
+      const step = round === 0 ? 1n : (steps[side] ?? (available / 2n || 1n));
+      const delta = step > available ? available : step;
+      if (round > 0) {
+        steps[side] = delta;
+        active ||= delta > 1n;
+      }
+      const proposal = side === 0 ? center - delta : center + delta;
+      if (visited.has(proposal)) continue;
+      visited.add(proposal);
+      const value = await score(proposal);
+      if (improves(value, best)) {
+        selected = proposal;
+        best = value;
+      }
+      if (--remaining === 0) break;
+    }
+    if (selected !== center) visited.clear();
+    if (round === 0) continue;
+    if (!active && selected === center) break;
+    const divisor = selected === center ? 4n : 2n;
+    for (const side of [0, 1]) {
+      if (steps[side] !== undefined) steps[side] = steps[side] / divisor || 1n;
+    }
+  }
+  return ethers.BigNumber.from(selected);
+}
+
 async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix, sharedDag, opRouteComparison, gridMode) {
   assert.equal(solc.version(), '0.8.26+commit.8a97fa7a.Emscripten.clang');
   const sources = {'OrderedV2Split.sol': {content: src}};
@@ -245,8 +310,9 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
       const required = async (edge, output) => (await router.getAmountsIn(output, pairsToDeploy[edge].map(address)))[0];
       const longBranch = [1, 2, 3].map(address);
       const directBranch = [1, 3].map(address);
-      const bestSplit = amount => bestSharedSplit(router, pools, [longBranch, directBranch], amount,
-        amount.mul(legs[0].amount).div(requested), exactOut);
+      const common = pairsToDeploy[exactOut ? 0 : 4].map(address);
+      const bestSplit = amount => bestDagSplit(router, pools, [longBranch, directBranch], common,
+        amount, amount.mul(legs[0].amount).div(requested), exactOut);
       if (exactOut) {
         const join = await required(4, requested);
         const long = await bestSplit(join);

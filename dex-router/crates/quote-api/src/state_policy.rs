@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/192";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/193";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -183,6 +183,10 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     limits["sharedV2DagIntegerSearch"] = json!({
         "maxOrderAtoms": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_ATOMS,
         "maxReplays": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_REPLAYS,
+    });
+    limits["sharedV2DagRefinement"] = json!({
+        "maxReplays": xone_optimizer::shared_v2::dag::MAX_REFINEMENT_REPLAYS,
+        "policy": xone_optimizer::shared_v2::dag::REFINEMENT_POLICY,
     });
     limits
 }

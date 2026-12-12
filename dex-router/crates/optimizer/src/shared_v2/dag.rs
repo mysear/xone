@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use xone_domain::{Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
-pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/5";
+pub const CANDIDATE_VERSION: &str = "xone-shared-v2-dag/6";
 pub const MAX_INTEGER_FLOW_ATOMS: usize = 32;
 pub const MAX_INTEGER_FLOW_REPLAYS: usize = 64;
+pub const MAX_REFINEMENT_REPLAYS: usize = 32;
+pub const REFINEMENT_POLICY: &str = "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS";
 
 struct Arc<'a> {
     from: &'a str,
@@ -356,6 +358,41 @@ fn enumerate_integer_flows(
 
 // Reprice the entire graph after transferring amounts between incident arcs.
 // Other nodes retain their incumbent proportions as amounts change.
+// Visit one pair per decision site before considering a second pair at
+// any site. At a wide split try nearby branches around the ring first,
+// so the first branch does not monopolize every comparison.
+fn refinement_pairs(graph: &Graph<'_>, exact_out: bool) -> Vec<(usize, usize)> {
+    let mut sites = Vec::new();
+    for token in &graph.order {
+        let node = &graph.nodes[token];
+        let arcs = if exact_out {
+            &node.incoming
+        } else {
+            &node.outgoing
+        };
+        let n = arcs.len();
+        if n < 2 {
+            continue;
+        }
+        let pairs = (1..=n / 2).flat_map(move |distance| {
+            let count = if distance * 2 == n { n / 2 } else { n };
+            (0..count).map(move |i| (arcs[i], arcs[(i + distance) % n]))
+        });
+        sites.push(pairs);
+    }
+    let mut pairs = Vec::new();
+    while !sites.is_empty() {
+        sites.retain_mut(|site| match site.next() {
+            Some(pair) => {
+                pairs.push(pair);
+                true
+            }
+            None => false,
+        });
+    }
+    pairs
+}
+
 fn refine_flow(
     graph: &Graph<'_>,
     incumbent: Option<SharedFlowQuote>,
@@ -363,11 +400,6 @@ fn refine_flow(
     can_continue: &impl Fn() -> bool,
     replay: impl Fn(&[BigUint]) -> Option<SharedFlowQuote>,
 ) -> Option<SharedFlowQuote> {
-    const MAX_REPLAYS: usize = 32;
-    let indexes = graph
-        .order
-        .iter()
-        .flat_map(|token| &graph.nodes[token].outgoing);
     // The ordered split provides seed proportions even when the first merged
     // replay fails on integer settlement or the ExactOut input cap.
     let mut weights = graph
@@ -375,7 +407,11 @@ fn refine_flow(
         .iter()
         .map(|arc| arc.weight.clone())
         .collect::<Vec<_>>();
-    if let Some(flow) = &incumbent {
+    let settle = |weights: &mut [BigUint], flow: &SharedFlowQuote| {
+        let indexes = graph
+            .order
+            .iter()
+            .flat_map(|token| &graph.nodes[token].outgoing);
         for (&index, step) in indexes.zip(&flow.steps) {
             weights[index] = if exact_out {
                 &step.amount_out
@@ -385,32 +421,31 @@ fn refine_flow(
             .0
             .clone();
         }
+    };
+    if let Some(flow) = &incumbent {
+        settle(&mut weights, flow);
     }
 
     let atom = BigUint::from(1u8);
     let mut best = incumbent;
-    let mut pairs = Vec::new();
-    for token in &graph.order {
-        let node = &graph.nodes[token];
-        let indexes = if exact_out {
-            &node.incoming
-        } else {
-            &node.outgoing
-        };
-        for &donor in indexes {
-            for &receiver in indexes.iter().filter(|&&index| index != donor) {
-                pairs.push((donor, receiver));
-            }
-        }
-    }
+    let pairs = refinement_pairs(graph, exact_out);
+    let mut steps = vec![[None::<BigUint>, None]; pairs.len()];
     let mut attempted = BTreeSet::from([weights.clone()]);
-    let mut remaining = MAX_REPLAYS;
-    loop {
-        let mut next_weights = None;
-        // Compare neighbors of the same allocation in each pass, then
-        // carry the best allocation forward so changes can compound.
-        for divisor in [None, Some(2u8), Some(8), Some(1)] {
-            for &(donor, receiver) in &pairs {
+    let mut remaining = MAX_REFINEMENT_REPLAYS;
+    // Preserve single-atom probes when a full coarse sweep still fits.
+    let coarse_round = usize::from(pairs.len() <= MAX_REFINEMENT_REPLAYS / 4);
+    for round in 0.. {
+        let probe_atom = round < coarse_round;
+        // Try extreme proportions if neither seed nor coarse transfers
+        // have settled within the input cap.
+        let probe_boundary = round == coarse_round + 1 && best.is_none();
+        let mut active = false;
+        for (&(left, right), directions) in pairs.iter().zip(&mut steps) {
+            let mut improved = false;
+            for ((donor, receiver), step) in [(left, right), (right, left)]
+                .into_iter()
+                .zip(directions.iter_mut())
+            {
                 if remaining == 0 || !can_continue() {
                     return best;
                 }
@@ -418,9 +453,20 @@ fn refine_flow(
                     continue;
                 }
                 let transferable = &weights[donor] - &atom;
-                let delta = divisor.map_or_else(|| atom.clone(), |d| transferable / d);
-                if delta.is_zero() {
-                    continue;
+                let delta = if probe_atom {
+                    atom.clone()
+                } else if probe_boundary {
+                    transferable
+                } else if let Some(size) = step.as_ref() {
+                    size.min(&transferable).clone()
+                } else {
+                    (transferable / 2u8).max(atom.clone())
+                };
+                // Track even duplicate proposals: their interval still
+                // has to shrink on the next sweep.
+                if !probe_atom && !probe_boundary {
+                    active |= delta > atom;
+                    *step = Some(delta.clone());
                 }
                 let mut proposal = weights.clone();
                 proposal[donor] -= &delta;
@@ -435,16 +481,34 @@ fn refine_flow(
                         .is_none_or(|current| candidate.improves_on(current, exact_out))
                     {
                         best = Some(candidate);
-                        next_weights = Some(proposal);
+                        improved = true;
                     }
                 }
             }
+            // Compare both directions at the same center. Rebase on the
+            // actual settled shares, as an upstream move can change a
+            // downstream node's total and the value of one local atom.
+            if let (true, Some(flow)) = (improved, &best) {
+                settle(&mut weights, flow);
+                active = true;
+            }
+            if !probe_atom && !probe_boundary {
+                // A losing half-step must still probe an eighth of each
+                // donor's own transferable amount, even on a skewed split.
+                let divisor = if improved { 2u8 } else { 4u8 };
+                for size in directions.iter_mut().flatten() {
+                    *size = (&*size / divisor).max(atom.clone());
+                }
+            }
         }
-        let Some(next) = next_weights else {
-            return best;
-        };
-        weights = next;
+        // A half-step can already be one atom while the boundary is
+        // farther away. Keep that recovery probe for an infeasible seed.
+        let boundary_pending = round == coarse_round && best.is_none();
+        if !probe_atom && !probe_boundary && !boundary_pending && !active {
+            break;
+        }
     }
+    best
 }
 
 pub fn quote_exact_in(pools: &[Pool], allocation: &Allocation) -> Option<SharedFlowQuote> {
@@ -707,6 +771,72 @@ mod tests {
             &["a", "b", "d", "e", "g"],
             &["a", "b", "c", "d", "g"],
         ));
+    }
+
+    #[test]
+    fn wide_decision_sites_share_the_first_sweep_in_both_directions() {
+        // Six independent branches at A and a pair behind a common A-B
+        // segment. The original donor-major traversal spent 32 replays at
+        // A alone. In reverse, Z is also a wide decision site.
+        let routes = ["c", "d", "e", "f", "g", "h"]
+            .map(|via| path(&["a", via, "z"]));
+        let nested = [path(&["a", "b", "i", "k", "z"]), path(&["a", "b", "j", "k", "z"])];
+        let paths = routes
+            .iter()
+            .chain(&nested)
+            .map(|(edges, tokens)| (edges.as_slice(), tokens.as_slice()))
+            .collect::<Vec<_>>();
+        let amount: Amount = "100".parse().unwrap();
+        let graph = Graph::new(&paths, &vec![&amount; paths.len()]).unwrap();
+        for (exact_out, site) in [
+            (false, &graph.nodes["b"].outgoing),
+            (true, &graph.nodes["k"].incoming),
+        ] {
+            let pairs = refinement_pairs(&graph, exact_out);
+            assert!(pairs[..2].contains(&(site[0], site[1])));
+            let distinct = pairs
+                .iter()
+                .map(|&(a, b)| (a.min(b), a.max(b)))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(distinct.len(), 7 * 6 / 2 + 1);
+            assert_eq!(pairs.len(), distinct.len());
+            let replays = std::cell::Cell::new(0);
+            let selected = refine_flow(&graph, None, exact_out, &|| true, |weights| {
+                replays.set(replays.get() + 1);
+                assert!(weights.iter().all(|w| !w.is_zero()));
+                None
+            });
+            assert!(selected.is_none());
+            assert_eq!(replays.get(), MAX_REFINEMENT_REPLAYS);
+        }
+    }
+
+    #[test]
+    fn keeps_first_feasible_exact_out_after_rejected_seed_and_cancellation() {
+        let first = path(&["a", "b", "d", "e"]);
+        let second = path(&["a", "b", "c", "d", "e"]);
+        let amount: Amount = "100".parse().unwrap();
+        let graph = Graph::new(
+            &[(&first.0, &first.1), (&second.0, &second.1)],
+            &[&amount, &amount],
+        )
+        .unwrap();
+        let expired = std::cell::Cell::new(false);
+        let first_arc = graph.nodes["d"].incoming[0];
+        let feasible = SharedFlowQuote {
+            sell_amount: "150".parse().unwrap(),
+            buy_amount: "200".parse().unwrap(),
+            steps: Vec::new(),
+        };
+        let selected = refine_flow(&graph, None, true, &|| !expired.get(), |weights| {
+            assert!(!expired.get());
+            if weights[first_arc] > BigUint::from(60u8) {
+                return None;
+            }
+            expired.set(true);
+            Some(feasible.clone())
+        });
+        assert_eq!(selected, Some(feasible));
     }
 
     #[test]

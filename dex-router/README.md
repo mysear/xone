@@ -150,6 +150,14 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 当 `quality.costRanking.optimizer.interrupted_candidates` 大于 0 时，相同请求会重新计算。即使快照不变，也要使用新响应的报价 ID 和证据。执行块被回退后，收到 `SNAPSHOT_REORGED` 应重新获取有效报价。
 
+#### 核对共享 V2 路径图的拆单质量
+
+`searchPolicyLimits.sharedV2DagIntegerSearch` 说明小额订单的整数枚举上限。订单不超过 32 个原子单位时最多枚举 64 次，遇到分叉较多的图也可能提前用尽次数。没有完成枚举时，优化器还会在时间允许的范围内优化分支并精调分配。`searchPolicyLimits.sharedV2DagRefinement` 单独披露精调策略及最多 32 次完整重放的限制。
+
+精调轮流选择分叉，在两个方向上分别调整转移量。ExactIn 按最终到账比较，ExactOut 按满足输入上限的实际付款比较。每次改善后按实际结算更新各分叉的权重。中途耗尽预算时只保留已经完整重放的有效候选。费用排序另行比较可执行方案，以上次数都不能用来推断全局最优。
+
+在 `dex-router` 目录运行 `cargo test --locked -p xone-optimizer --test dag_refinement_oracle -- --nocapture`，可查看两个固定五池样本的报价、穷举最优值和相差的原子单位数，并复查付款上限很紧时能否找到可行方案。
+
 #### 本地复现共享池 VERIFIED
 
 在仓库根目录运行下列命令。需要已安装的参考合约依赖、Python 3.11、Go 和 Rust 工具链。示例生成两种金额模式下的共享前缀报价，并在独立本地 Geth 中回退执行块。价格来自测试数据，全程无需签名或广播交易到公网。

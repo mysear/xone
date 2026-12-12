@@ -1648,6 +1648,16 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [报价服务](integration/artifacts/local/quote-round175.6VIG6t/acore175.log)并行运行时两项超时，保留原超时限制串行重跑原生费用组 7/7 通过，合计 186 项通过、16 项默认忽略。[配置、领域、执行准备与模拟](integration/artifacts/local/quote-round175.6VIG6t/adeps175.log)通过 53 项、默认忽略 7 项。解析 Rust 23 项、Go 配置、三服务契约、Python 16 项、前端 70 项及浏览器 69 项通过。[原生费用浏览器](integration/artifacts/local/quote-round175.6VIG6t/cfinalnative175.log)按 Bank 独立复算后 16 项通过，包装 SOL 输入含费 19,263 lamports，押金 2,039,280 单列。独立复审与验收通过。
 
+### 最佳兑换量第四十七轮（2026-12-13）
+
+按 §13.4、§13.5、§23.9 改进[共享 V2 路径图](dex-router/crates/optimizer/src/shared_v2/dag.rs)的整数分配。分叉轮流试探，两个方向各自缩小转移步长，改善后按实际结算重设权重，保留完整可行方案。精调仍最多重放 32 次，和小额整数枚举的 64 次分别披露。搜索策略更新为 `quote-search-policy/193`，共享候选更新为 `xone-shared-v2-dag/6`。[复跑说明](dex-router/README.md#核对共享-v2-路径图的拆单质量)
+
+[同厂五池样本](dex-router/crates/optimizer/tests/dag_refinement_oracle.rs)固定 4,096 个原子单位，在[旧版 bcf81b83](integration/artifacts/local/quote-round176.VirIkr/bbase176.log)与[新版](integration/artifacts/local/quote-round176.VirIkr/bsuite176.log)上使用同一对照。ExactIn 到账 269,320 → 269,843，穷举最大值 269,856。ExactOut 付款 862,221 → 844,417，穷举最小值 844,272。差距分别为 13 和 145 个原子单位，仅针对该固定拓扑的正整数分配。逐跳整数算术、输入输出、余数、余额守恒和选案重放均一致。
+
+审查发现非对称分配共用步长时会漏掉紧上限下的可行解，已改为按方向独立收缩。目标 1,100、上限 1,091,500,000 的样本中，直达份额仅 85 至 90 可行，新增回归通过。[原 Router 对照](integration/tools/ci/ordered-v2-split-replay.cjs)按完整路径计价，包含汇合后的取整。集中回归 16 组 306 项通过，默认忽略 29 项，其中[独立进程重放与原版交易回执](integration/artifacts/local/quote-round176.VirIkr/bbank176.log)两项另行启用并通过。全部计划投影示例编译检查通过。
+
+本地 Geth 首次与编译回归并行时，回退检查前已过期。保留 60 秒有效期，单独重跑[刷新](integration/artifacts/local/quote-round176.VirIkr/solo-refresh/report.json)和[定价中断](integration/artifacts/local/quote-round176.VirIkr/solo-interrupted/report.json)，两种金额模式均通过。四份中断报价均披露预算截断并重算，回退后 16 次请求均拒绝并返回 `409 SNAPSHOT_REORGED`。独立复审、验收通过。未向公网广播，现场验收与主网覆盖记录不变。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
