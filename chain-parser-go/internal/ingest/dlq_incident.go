@@ -125,6 +125,7 @@ func (a *Archive) seedLegacyIncidents(events []archiveEvent) {
 		}
 		i := FailureIncident{ID: failureID(d.Raw, d.Scope, 0), Raw: d.Raw, Scope: d.Scope, Cycle: 0, OpenedBy: id}
 		a.incidents[i.ID] = i
+		a.pendingDecoderEvents[i.ID] = struct{}{}
 		a.currentIncidents[key] = i
 	}
 }

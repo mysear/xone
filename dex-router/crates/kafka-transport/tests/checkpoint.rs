@@ -32,6 +32,7 @@ fn fixture() -> (Manifest, Vec<u8>) {
                 next_offset: "9007199254741009".into(),
             },
             payload: "bootstrap.pb".into(),
+            shard_sha256: String::new(),
             sha256: sha(&payload),
             size: payload.len() as u64,
         },

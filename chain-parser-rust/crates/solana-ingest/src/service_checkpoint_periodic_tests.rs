@@ -1,7 +1,7 @@
 use super::remote_tests::Fixture;
 use super::*;
 use xone_kafka_transport::{Bootstrap, Cursor, Unit};
-fn committed(f: &Fixture, key: &str, offset: i64) -> Bootstrap {
+pub(super) fn committed(f: &Fixture, key: &str, offset: i64) -> Bootstrap {
     let mut store = f.parser.stores[key].lock().unwrap();
     let mut snapshot = store.current().unwrap();
     snapshot.reference.online_generation += 1;

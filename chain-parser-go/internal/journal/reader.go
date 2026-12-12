@@ -195,6 +195,9 @@ func (r *Reader) consumePositioned(ctx context.Context, cursor Cursor, requested
 			if e != nil {
 				return e
 			}
+			if err := validateCheckpointHeader(record, f); err != nil {
+				return err
+			}
 			if strict {
 				if record.Offset < at || record.Offset <= lastRecordOffset ||
 					lastRecordOffset < cursor.Offset && (record.Offset != cursor.Offset || f.Kind != "BEGIN") {

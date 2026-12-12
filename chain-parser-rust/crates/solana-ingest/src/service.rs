@@ -27,6 +27,7 @@ pub use normal_stream::{StreamEvidence, StreamStatus};
 #[path = "catalog_discovery.rs"]
 mod catalog_discovery;
 pub use catalog_discovery::verify_discovery_export;
+pub(crate) use catalog_discovery::history_targets;
 #[path = "scope_transition.rs"]
 pub(crate) mod scope_transition;
 #[path = "service_checkpoint.rs"]

@@ -299,13 +299,26 @@ impl Api {
         if downloaded.sha256 != m.sha256 || manifest != raw {
             return Err(err("CHECKPOINT_CATALOG_CONTENT"));
         }
-        let (payload, payload_read) = download(
-            &client,
-            &format!("{directory}/bootstrap.pb"),
-            token,
-            downloaded.size as usize,
-        )
-        .await?;
+        let mut payload = Vec::with_capacity(downloaded.size as usize);
+        let mut payload_read = None;
+        for part in downloaded.parts()? {
+            let (raw, observation) = download(
+                &client,
+                &format!("{directory}/{}", part.name),
+                token,
+                part.size,
+            )
+            .await?;
+            if raw.len() != part.size || hex::encode(Sha256::digest(&raw)) != part.sha256 {
+                return Err(err("CHECKPOINT_PAYLOAD_CHECKSUM"));
+            }
+            payload.extend_from_slice(&raw);
+            // The v2 receipt attests exactly one payload GET. Never present a
+            // single shard's request ID as proof of the complete download.
+            if downloaded.shard_sha256.is_empty() {
+                payload_read = observation;
+            }
+        }
         let boot = checkpoint::decode(&manifest, &payload, &catalog.manifest_sha256, maximum)?;
         let reads = manifest_read
             .zip(payload_read)

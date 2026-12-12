@@ -10,7 +10,7 @@
 
 ### 按业务流依次交付的开发计划（2026-12-12）
 
-当前推进第 1 阶段。区块解析代码补齐后立即开发最佳兑换量，用可复验的解析快照开展计算开发和本地测试。主网原件、跨节点及独立故障域和八链同窗等现场验收后续统一补齐，不再阻塞计算开发。真实兑换仍以计算验收通过为前提。每轮集中验证本批代码，整理全部已有改动、提交并推送到 `origin/main`。
+当前推进第 2 阶段。解析第 129 轮已补齐复核列出的四项代码，用可复验的解析快照开展最佳兑换量开发和本地测试。主网原件、跨节点及独立故障域和八链同窗等现场验收后续统一补齐，不再阻塞计算开发。真实兑换仍以计算验收通过为前提。每轮集中验证本批代码，整理全部已有改动、提交并推送到 `origin/main`。
 
 下表的退出条件用于最终验收。记录开发完成度时，单列代码缺口、已有本地验证和现场待验项。主网回放组合数不代表代码完成比例。
 
@@ -29,9 +29,10 @@
 | 业务路径 | 当前代码与待补部分 |
 |---|---|
 | 分链时效（§6.1、WP18） | 本轮补齐各链独立收紧状态年龄的能力，覆盖解析和 Router 读取、恢复及发布。 |
-| Solana 停机期新池发现（§9.11、§9.22、WP24） | [在线发现任务](chain-parser-rust/crates/solana-ingest/src/catalog_discovery.rs) 轮询配置中的交易对和池。[历史补洞](chain-parser-rust/crates/solana-ingest/src/history_runtime.rs) 已有归档路径，仍缺从历史创建事件向在线发现任务提交候选的通路。只转交候选身份，按批准范围在当前 Bank 重读验证后再准入。 |
-| 公共检查点维护和恢复（§10.5、WP08） | [Rust 端](chain-parser-rust/crates/solana-ingest/src/service_checkpoint.rs) 提供保留计划，实际回收、崩溃续作和自动维护仍需补齐。此前通过的是 Bank 交换文件回收。[公共快照](chain-parser-rust/crates/kafka-transport/src/checkpoint.rs) 只接受单份 `bootstrap.pb`，还需分片传输、完整性校验与规范日志可用声明。 |
-| 解码失败取证（§17.1、WP06） | [Go 本地隔离](chain-parser-go/internal/service/raw_evidence.go) 已有。仍缺设计中 `deadletter.decoder.v1` 的失败元数据与原件位置发布，不能用失败记录推进在线水位。 |
+| Solana 停机期新池发现（§9.11、§9.22、WP24） | [历史创建事件](chain-parser-rust/crates/solana-ingest/src/history_catalog.rs) 只提交批准范围内的候选地址。[在线任务](chain-parser-rust/crates/solana-ingest/src/catalog_discovery.rs) 与普通轮询交替，在当前 Bank 重读验证后再准入。 |
+| Rust 公共检查点维护（§10.5、WP08） | [自动回收](chain-parser-rust/crates/solana-ingest/src/service_checkpoint_reclaim.rs) 在发布前检查当前引用、候选保护和远端备份，优先恢复中断操作。每次最多处理一个对象，保留多存储证书对象。 |
+| 公共快照传输（§10.5、WP08） | [分片清单](chain-parser-rust/crates/kafka-transport/src/checkpoint.rs) 支持逐片和整体校验，旧版快照再次发布复用已有摘要。[可用声明](chain-parser-rust/crates/kafka-transport/src/checkpoint/notice.rs) 随同代下一次规范日志事务提交。 |
+| 解码失败取证（§17.1、WP06） | [Go 发布器](chain-parser-go/internal/service/decoder_publisher.go) 独立向 `deadletter.decoder.v1` 发送隔离事件元数据与原件位置，持久化确认，重试保留事件键，独立于在线水位。 |
 | Router 副本扩容（WP09） | [QuoteView](dex-router/crates/state-replica/src/lib.rs) 已有不可变视图和图共享。池状态与顶层索引的完整增量共享、慢请求持有旧版本的总内存预算属于规模化前工作，随 Router 计算侧推进。 |
 
 第 1 阶段的主网组合保留现有 **13/16** 记录。解析封版待办可同轮并行，最后用同一候选版本集中复验。
@@ -1230,6 +1231,12 @@ Go 的配置、服务和 EVM 包通过回归，独立审查发现的配置大小
 真实 Kafka 与独立 Router 联验首次在恢复旧检查点时返回 `NO_QUOTE_CAPABLE_SCOPE`。旧夹具把仅供归档的 CPMM 版本用于报价。改用当前已准入的 Raydium CPMM 测试账户，逐槽重新解码金库余额和时钟，保持生产准入规则不变。复验从槽 100、序号 3 的检查点恢复到槽 102、序号 5、分区 0 游标 15。独立 Router 的报价引用与目标一致，ExactIn 输入 1000、输出 1782。使用本地受控数据，报价级别为 `INDICATIVE`。 [恢复与报价记录](integration/artifacts/local/parser-round128/independent-router.json) · [写入恢复记录](integration/artifacts/local/parser-round128/writer-recovery.log)
 
 Router 报价库补齐仿真繁忙测试所需的签名估值输入，独立复验 ExactIn 和 ExactOut 均保留原金额并拒绝缓存降级结果。默认并发下 5 个 `cache_gc` 用例报 `QUOTE_EXPIRED`，原因尚未确定。双线程全库重跑 126 项通过、7 项忽略，其中 4 项恢复相关用例另行联验通过，其余 3 项本轮未执行。
+
+### 解析阶段第一百二十九轮（2026-12-12）
+
+补齐上表四项代码。复审修复旧版大快照重发冲突、多存储证书对象占用回收额度、历史候选损坏阻断普通轮询。独立复验 Go 旧版与分片场景、Rust 历史候选及回收等 6 项。Go 检查点、归档、日志、配置和服务包回归通过，修复后重跑受影响用例。Solana 库 132 项通过、8 项默认忽略，Router 报价库 127 项通过、7 项默认忽略。两套 Rust 工程各通过 40 项配置、快照、预算、保留与帧测试，Go 回读双方导出。隔离 Kafka 另验 Topic ID、解码失败发布回读、受控 Solana 本地源到独立 Router 恢复报价。跨服务契约检查通过。
+
+现场仍待统一验收。分片快照的现场 S3 原件取证工具仍按单对象 v2 验证，不能给分片套用单对象回执。可用声明只缓存本进程最近一次发布，事务提交前重启需重新发布。历史发现限于批准范围，主网覆盖仍为 13/16。
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

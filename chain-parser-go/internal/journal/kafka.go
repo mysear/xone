@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -122,6 +123,9 @@ func (k *Kafka) RequireTopicID() error {
 }
 
 func (k *Kafka) Publish(ctx context.Context, unit Unit, beforeCommit func(context.Context) error) (Cursor, error) {
+	return k.PublishWithCheckpoint(ctx, unit, nil, beforeCommit)
+}
+func (k *Kafka) PublishWithCheckpoint(ctx context.Context, unit Unit, notice *CheckpointNotice, beforeCommit func(context.Context) error) (Cursor, error) {
 	if k.sealed {
 		return Cursor{}, errors.New("KAFKA_SESSION_SEALED")
 	}
@@ -150,6 +154,13 @@ func (k *Kafka) Publish(ctx context.Context, unit Unit, beforeCommit func(contex
 			return Cursor{}, errors.New("KAFKA_ENCODE")
 		}
 		records = append(records, &kgo.Record{Topic: k.Topic, Partition: 0, Key: []byte(frame.Reference.Block.ChainKey), Value: b})
+	}
+	if notice != nil && notice.eligible(unit.Snapshot.Reference) {
+		value, err := json.Marshal(notice)
+		if err != nil || len(value) > 4096 {
+			return Cursor{}, errors.New("CHECKPOINT_DECLARATION_INVALID")
+		}
+		records[0].Headers = []kgo.RecordHeader{{Key: checkpointHeader, Value: value}}
 	}
 	results := k.client.ProduceSync(ctx, records...)
 	if results.FirstErr() != nil {
@@ -412,6 +423,9 @@ func (k *Kafka) tailPayloads(ctx context.Context, observe func(*Unit, UnitPositi
 			frame, decodeError := DecodeFrame(record.Value)
 			if decodeError != nil {
 				return nil, Cursor{}, errors.New("KAFKA_FRAME_JSON")
+			}
+			if err := validateCheckpointHeader(record, frame); err != nil {
+				return nil, Cursor{}, err
 			}
 			if anchor != nil && latest == nil && assembler.begin == nil && (record.Offset != start || frame.Kind != "BEGIN") {
 				return nil, Cursor{}, errors.New("KAFKA_TAKEOVER_ANCHOR_POSITION")

@@ -27,13 +27,14 @@ type ManifestCursor struct {
 	NextOffset string `json:"next_offset"`
 }
 type BootstrapManifest struct {
-	Schema    uint32             `json:"schema_version"`
-	Codec     string             `json:"codec"`
-	Reference domain.SnapshotRef `json:"reference"`
-	Cursor    ManifestCursor     `json:"cursor"`
-	Payload   string             `json:"payload"`
-	SHA256    string             `json:"sha256"`
-	Size      uint64             `json:"size"`
+	Schema      uint32             `json:"schema_version"`
+	Codec       string             `json:"codec"`
+	Reference   domain.SnapshotRef `json:"reference"`
+	Cursor      ManifestCursor     `json:"cursor"`
+	Payload     string             `json:"payload"`
+	SHA256      string             `json:"sha256"`
+	Size        uint64             `json:"size"`
+	ShardHashes string             `json:"shard_sha256,omitempty"`
 }
 type Publication struct {
 	ManifestPath   string            `json:"manifest_path"`
@@ -221,16 +222,82 @@ func EncodeBootstrap(boot journal.Bootstrap, maxBytes int) ([]byte, error) {
 // next committed log position from one reducer Bootstrap observation. The optional
 // guard is run around manifest publication; no mutable "latest" pointer is written.
 func WriteBootstrap(dir string, boot journal.Bootstrap, maxBytes int, guard func() error) (Publication, error) {
-	raw, e := EncodeBootstrap(boot, maxBytes)
+	plan, e := PrepareBootstrap(dir, boot, maxBytes)
 	if e != nil {
 		return Publication{}, e
 	}
+	return plan.Write(guard)
+}
+
+// BootstrapPlan pins a single encoding across admission and publication.
+// Before sharding, public-v2 used the same content address. A pre-existing
+// immutable manifest can only match one of the two exact canonical encodings.
+type BootstrapPlan struct {
+	dir   string
+	m     BootstrapManifest
+	raw   []byte
+	fixed bool
+}
+
+func PrepareBootstrap(dir string, boot journal.Bootstrap, maxBytes int) (*BootstrapPlan, error) {
+	raw, e := EncodeBootstrap(boot, maxBytes)
+	if e != nil {
+		return nil, e
+	}
 	m := BootstrapManifest{Schema: 2, Codec: BootstrapCodec, Reference: boot.Snapshot.Reference,
 		Cursor:  ManifestCursor{Topic: boot.Cursor.Topic, Partition: boot.Cursor.Partition, NextOffset: strconv.FormatInt(boot.Cursor.Offset, 10)},
-		Payload: "bootstrap.pb", SHA256: rawSHA(raw), Size: uint64(len(raw))}
+		Payload: "bootstrap.pb", ShardHashes: shardHashes(raw), SHA256: rawSHA(raw), Size: uint64(len(raw))}
 	if _, e = m.cursor(); e != nil {
-		return Publication{}, e
+		return nil, e
 	}
+	p := &BootstrapPlan{dir: dir, m: m, raw: raw}
+	if m.ShardHashes == "" {
+		return p, nil
+	}
+	root, e := os.OpenRoot(dir)
+	if errors.Is(e, os.ErrNotExist) {
+		return p, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer root.Close()
+	existing, e := readRegular(root, filepath.Join("public-v2", m.SHA256, "manifest.json"), maxManifestBytes)
+	if errors.Is(e, os.ErrNotExist) {
+		return p, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	if e = p.matchExisting(existing); e != nil {
+		return nil, e
+	}
+	return p, nil
+}
+
+func (p *BootstrapPlan) matchExisting(existing []byte) error {
+	current, e := json.Marshal(p.m)
+	if e != nil {
+		return e
+	}
+	if !bytes.Equal(current, existing) {
+		legacy := p.m
+		legacy.ShardHashes = ""
+		raw, e := json.Marshal(legacy)
+		if e != nil {
+			return e
+		}
+		if !bytes.Equal(raw, existing) {
+			return errors.New("CHECKPOINT_IMMUTABLE_CONFLICT")
+		}
+		p.m = legacy
+	}
+	p.fixed = true
+	return nil
+}
+
+func (p *BootstrapPlan) Write(guard func() error) (Publication, error) {
+	dir, m, raw := p.dir, p.m, p.raw
 	directory, e := durableDirectory(dir)
 	if e != nil {
 		return Publication{}, e
@@ -290,7 +357,7 @@ func ParseBootstrapManifest(manifest []byte, expectedManifest string, maxBytes i
 		return BootstrapManifest{}, errors.New("CHECKPOINT_MANIFEST_INVALID")
 	}
 	canonical, e := json.Marshal(m)
-	if e != nil || !bytes.Equal(canonical, manifest) || m.Schema != 2 || m.Codec != BootstrapCodec || m.Payload != "bootstrap.pb" || !digest(m.SHA256) || m.Size == 0 || m.Size > uint64(maxBytes) {
+	if e != nil || !bytes.Equal(canonical, manifest) || m.Schema != 2 || m.Codec != BootstrapCodec || m.Payload != "bootstrap.pb" || !digest(m.SHA256) || m.Size == 0 || m.Size > uint64(maxBytes) || !m.validShards() {
 		return BootstrapManifest{}, errors.New("CHECKPOINT_MANIFEST_INVALID")
 	}
 	_, e = m.cursor()
@@ -314,7 +381,7 @@ func DecodeBootstrap(manifest, payload []byte, expectedManifest string, maxBytes
 	if e != nil {
 		return boot, e
 	}
-	if uint64(len(payload)) != m.Size || rawSHA(payload) != m.SHA256 {
+	if uint64(len(payload)) != m.Size || rawSHA(payload) != m.SHA256 || m.ShardHashes != "" && m.ShardHashes != shardHashes(payload) {
 		return boot, errors.New("CHECKPOINT_PAYLOAD_CHECKSUM")
 	}
 	var message pb.OwnerBootstrap

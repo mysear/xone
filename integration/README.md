@@ -329,6 +329,12 @@ python3 "$tool" --approval approval.json --approval-sha256 "$APPROVAL_SHA" seal 
 
 **空盘且 Kafka 日志已过保留。** 升级 Parser 前先应用 [PostgreSQL 迁移](postgres/schema.sql)。正常提交原子投影提交序号和含完整引用、历史缺口及物理游标的恢复证据。空盘 owner 取得新租约并完成事务 fencing 后，在原 Topic UUID 读取日志起始、稳定末端和高水位。三者都须等于最后 Unit 应用游标加一个 Kafka 事务标记的偏移量，才可从当前可信链状态发布新基线。额外偏移、Topic 被重建、未决提交或证据缺失时继续拒绝恢复。旧行自升级后的正常提交起积累证据。历史缺口归档仍需对应的独立原件。
 
+**快照远端发布与恢复。** 本地保留完整的 `bootstrap.pb`。超过 1 MiB 的新快照按 1 MiB 切片，最后一片可以更短。远端逐片校验后才发布清单，`shard_sha256` 按顺序列出摘要。先升级读取端，再开启新写入端。读取端兼容没有分片字段的旧清单，分片和完整载荷都通过校验后才可激活。规范日志的 `CHECKPOINT_AVAILABLE` 头随同一代后续事务发布，不能代替清单验证。
+
+Rust 在线解析器启用公共快照自动回收时，需同时启用 `reclaim_enabled` 和 `auto_reclaim`，配置保留策略、发布周期、预算和管理认证。发布前优先续作未完成的回收，每次最多处理一个对象。远端不可验证时保留本地证据。此机制与 Solana Bank 交换文件的保留策略独立。
+
+**解码失败记录。** 使用 Kafka 和原件归档的 Go 解析器需预建 `deadletter.decoder.v1` 并授予生产者写权限。排查工具按链和事件 ID 去重，根据相对位置与 SHA-256 查验原件。发送与本地确认之间中断会重发同一键，排查工具不得把这些消息作为区块提交或水位。
+
 **快照交付。** 将 owner 发布的规范 `manifest.json` 和 `bootstrap.pb` 字节保留在一起。在获批原生观察账号下，对同一引用运行 `source-evidence --observe-parser-checkpoint --require-tail-tip --unit-out FILE`，保存原始单元和含 `commit_payload_sha256` 的 v3 回执。观察失败时重取同一组证据并使用新输出名。严格汇总要求 v3 回执和原件摘要一致，v2 回执仍可查看复验结果。离线单件回放用候选 `dex-router --verify-routing-checkpoint`，传入 `--checkpoint-manifest`、`--checkpoint-payload`、`--checkpoint-journal-unit` 三个文件及同名的 `-sha256` 参数。Router 使用正常解码、快照复原和图初始化路径，核对整个快照与 JournalUnit 一致。
 
 可通过 Go 或 Rust owner 已获批的私有 `POST /internal/checkpoints` 立即发布本地归档。从响应 `public_checkpoints` 取目标链引用对应的 `manifest_path`，复制该目录的原始 `manifest.json` 和同目录 `bootstrap.pb`。用返回的 `manifest_sha256` 和 manifest 内的 payload 摘要核对文件，然后立即对同一引用采集 v3 尾端回执。若尾端已推进，从新发布的归档重新采集。当前 Bootstrap HTTP 接口单独返回 protobuf，正式交付使用归档发布时生成的 manifest。

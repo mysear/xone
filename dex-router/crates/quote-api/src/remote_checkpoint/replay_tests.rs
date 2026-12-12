@@ -16,6 +16,7 @@ fn catalog(boot: &Bootstrap, head: xone_domain::SnapshotRef, cursor: Cursor) -> 
             next_offset: boot.cursor.offset.to_string(),
         },
         payload: "bootstrap.pb".into(),
+        shard_sha256: String::new(),
         sha256: hex::encode(Sha256::digest(&payload)),
         size: payload.len() as u64,
     };

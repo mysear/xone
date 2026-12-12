@@ -10,6 +10,9 @@ use std::{
 };
 use xone_domain::{err, hash, Gap, Result, Snapshot};
 const KEY: &[u8] = b"history/queue-v1";
+#[path = "history_catalog.rs"]
+mod history_catalog;
+pub(crate) use history_catalog::CatalogSchedule;
 const MAX_HISTORY_BATCH_BYTES: usize = 16 << 20;
 const MAX_HISTORY_CONTROL_RESPONSE_BYTES: usize = 4 << 20;
 const MAX_HISTORY_FULL_RESPONSE_BYTES: usize = MAX_HISTORY_BATCH_BYTES / 4 * 3;
@@ -305,6 +308,7 @@ pub(crate) enum HistoryPageOrigin {
 
 #[derive(Clone)]
 pub(crate) struct PreparedHistoryPage {
+    catalog_requests: BTreeSet<String>,
     claim: HistoryClaim,
     to: u64,
     produced: usize,
@@ -1514,6 +1518,7 @@ pub(crate) fn stage_snapshot(db: &Store, snapshot: &Snapshot, kind: &str, batch:
 }
 #[derive(Clone)]
 pub struct HistoryQueue {
+    pub(crate) catalog_targets: Arc<BTreeMap<String, (usize, &'static str)>>,
     db: Arc<Mutex<Store>>,
     registration: HistoryRegistration,
 }
@@ -1538,7 +1543,7 @@ impl HistoryQueue {
             let mut owner = db.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
             owner.history_registration = Some(registration.clone());
         }
-        Ok(Self { db, registration })
+        Ok(Self { db, registration, catalog_targets: Arc::default() })
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
         let db = self.db.try_lock().map_err(|error| match error {
@@ -2777,6 +2782,7 @@ impl HistoryQueue {
         origin: HistoryPageOrigin,
         cancelled: &impl Fn() -> bool,
     ) -> Result<PreparedHistoryPage> {
+        let mut catalog_requests = BTreeSet::new();
         let (left, right, transferred) = history_runtime::validate_page(
             c,
             &page,
@@ -2784,6 +2790,17 @@ impl HistoryQueue {
             now,
             matches!(origin, HistoryPageOrigin::Caller),
             cancelled,
+            |_, _, transactions| {
+                if !self.catalog_targets.is_empty() {
+                    for transaction in transactions {
+                        if cancelled() {
+                            return Err(err("HISTORY_CANCELLED"));
+                        }
+                        history_catalog::observe(&self.catalog_targets, transaction, &mut catalog_requests);
+                    }
+                }
+                Ok(())
+            },
         )?;
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
@@ -2807,6 +2824,7 @@ impl HistoryQueue {
             && c.to - c.from + 1 < limits.page_slots
             && page.can_add_observed_slot(transferred, bytes.len(), limits.max_batch_bytes)?;
         Ok(PreparedHistoryPage {
+            catalog_requests,
             claim: c.clone(),
             to: page.to,
             produced: page.produced.len(),
@@ -2839,6 +2857,7 @@ impl HistoryQueue {
             return Err(err("HISTORY_CANCELLED"));
         }
         let PreparedHistoryPage {
+            catalog_requests,
             claim,
             to,
             produced,
@@ -3024,6 +3043,7 @@ impl HistoryQueue {
         batch.put(key, &bytes);
         batch.put(index_key, &index);
         batch.put(KEY, metadata?);
+        self.stage_catalog_requests(&db, &mut batch, catalog_requests)?;
         if cancelled() {
             return Err(err("HISTORY_CANCELLED"));
         }

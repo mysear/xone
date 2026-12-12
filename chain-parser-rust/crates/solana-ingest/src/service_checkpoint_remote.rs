@@ -80,7 +80,7 @@ impl Remote {
         Ok(Some(response))
     }
 
-    async fn get(&self, url: &str, maximum: usize) -> Result<Option<Vec<u8>>> {
+    pub(crate) async fn get(&self, url: &str, maximum: usize) -> Result<Option<Vec<u8>>> {
         let Some(mut response) = self.get_bounded(url, maximum).await? else {
             return Ok(None);
         };
@@ -180,12 +180,35 @@ impl Remote {
     ) -> Result<Manifest> {
         let m = checkpoint::parse_manifest(manifest, pin, max)?;
         checkpoint::decode(manifest, payload, pin, max)?;
-        self.put(
-            &format!("{}/public-v2/{}/bootstrap.pb", self.base, m.sha256),
-            payload,
-        )
-        .await?;
+        let mut offset = 0;
+        for part in m.parts()? {
+            let end = offset + part.size;
+            self.put(
+                &format!("{}/public-v2/{}/{}", self.base, m.sha256, part.name),
+                &payload[offset..end],
+            )
+            .await?;
+            offset = end;
+        }
         Ok(m)
+    }
+
+    pub async fn read_payload(&self, m: &Manifest) -> Result<Vec<u8>> {
+        let parts = m.parts()?;
+        let mut payload = Vec::with_capacity(m.size as usize);
+        for part in parts {
+            let url = format!("{}/public-v2/{}/{}", self.base, m.sha256, part.name);
+            let raw = self.get(&url, part.size).await?
+                .ok_or_else(|| err("CHECKPOINT_REMOTE_MISSING"))?;
+            if raw.len() != part.size || hex::encode(Sha256::digest(&raw)) != part.sha256 {
+                return Err(err("CHECKPOINT_PAYLOAD_CHECKSUM"));
+            }
+            payload.extend_from_slice(&raw);
+        }
+        if hex::encode(Sha256::digest(&payload)) != m.sha256 {
+            return Err(err("CHECKPOINT_PAYLOAD_CHECKSUM"));
+        }
+        Ok(payload)
     }
     pub async fn manifest(
         &self,

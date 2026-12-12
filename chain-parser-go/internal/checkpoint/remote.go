@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/journal"
@@ -120,6 +121,24 @@ func (r *Remote) objects(payloadSHA string) (string, string, error) {
 	directory := r.base + "/public-v2/" + payloadSHA + "/"
 	return directory + "manifest.json", directory + "bootstrap.pb", nil
 }
+
+// ResolveRemote also supports a fresh local volume against a pre-upgrade store.
+// Conditional PUT and exact readback still run before certification.
+func (p *BootstrapPlan) ResolveRemote(ctx context.Context, r *Remote) error {
+	if p.fixed || p.m.ShardHashes == "" {
+		return nil
+	}
+	url, _, e := r.objects(p.m.SHA256)
+	if e != nil {
+		return e
+	}
+	raw, ok, e := r.get(ctx, url, maxManifestBytes)
+	if e != nil || !ok {
+		return e
+	}
+	return p.matchExisting(raw)
+}
+
 func (r *Remote) Publish(ctx context.Context, p Publication, guard func() error) (RemotePublication, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
@@ -157,11 +176,13 @@ func (r *Remote) Publish(ctx context.Context, p Publication, guard func() error)
 		}
 		return nil
 	}
-	if e = check(); e != nil {
-		return fail(e)
-	}
-	if e = r.put(ctx, payloadURL, payload); e != nil {
-		return fail(e)
+	for _, part := range m.parts(strings.TrimSuffix(payloadURL, m.Payload)) {
+		if e = check(); e != nil {
+			return fail(e)
+		}
+		if e = r.put(ctx, part.url, payload[part.start:part.start+part.size]); e != nil {
+			return fail(e)
+		}
 	}
 	if e = check(); e != nil {
 		return fail(e)
@@ -214,12 +235,19 @@ func (r *Remote) Fetch(ctx context.Context, payloadSHA, manifestSHA string) (jou
 	if m.SHA256 != payloadSHA {
 		return journal.Bootstrap{}, errors.New("CHECKPOINT_REMOTE_OBJECT_ID")
 	}
-	payload, ok, e := r.get(ctx, payloadURL, int64(m.Size))
-	if e != nil {
-		return journal.Bootstrap{}, e
-	}
-	if !ok {
-		return journal.Bootstrap{}, errors.New("CHECKPOINT_REMOTE_MISSING")
+	payload := make([]byte, 0, m.Size)
+	for _, part := range m.parts(strings.TrimSuffix(payloadURL, m.Payload)) {
+		raw, ok, err := r.get(ctx, part.url, int64(part.size))
+		if err != nil {
+			return journal.Bootstrap{}, err
+		}
+		if !ok {
+			return journal.Bootstrap{}, errors.New("CHECKPOINT_REMOTE_MISSING")
+		}
+		if uint64(len(raw)) != part.size || rawSHA(raw) != part.sha {
+			return journal.Bootstrap{}, errors.New("CHECKPOINT_PAYLOAD_CHECKSUM")
+		}
+		payload = append(payload, raw...)
 	}
 	return DecodeBootstrap(manifest, payload, manifestSHA, r.maxBytes)
 }

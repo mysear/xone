@@ -200,6 +200,22 @@ pub fn plan(
     observed_at_ms: i64,
     guard: impl Fn() -> Result<()>,
 ) -> Result<Plan> {
+    plan_with_pending(root, boot, maximum, base, policy, observed_at_ms, None, guard)
+}
+
+/// A detached object is absent from the public inventory. On restart it must
+/// still be checked against every candidate and the current bootstrap.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_pending(
+    root: &Path,
+    boot: &Bootstrap,
+    maximum: usize,
+    base: &str,
+    policy: &Policy,
+    observed_at_ms: i64,
+    pending: Option<&str>,
+    guard: impl Fn() -> Result<()>,
+) -> Result<Plan> {
     policy.validate()?;
     guard()?;
     let (_, _, payload) = local::encode(boot, maximum)?;
@@ -280,6 +296,9 @@ pub fn plan(
                 .ok_or_else(|| err("CHECKPOINT_RETENTION_LAYOUT"))?
                 .sha256 = sha(&raw);
         }
+    }
+    if pending.is_some_and(|id| protected.contains_key(id) || objects.contains_key(id)) {
+        return Err(err("CHECKPOINT_RECLAIM_PROTECTED"));
     }
     let certificate_name = format!("remote-{}.json", sha(base.as_bytes()));
     let mut qualified = Vec::new();
@@ -405,6 +424,12 @@ pub fn plan(
             || i128::from(reference.block.timestamp_ms) > cutoff
             || i128::from(object.modified_ns) > cutoff * 1000000
         {
+            continue;
+        }
+        // The automatic worker can verify only the configured store. Protect
+        // other certificates before consuming the removal quota.
+        if policy.auto_reclaim && object.row.files != 3 {
+            object.row.reason = "MULTIPLE_STORE_CERTIFICATES".into();
             continue;
         }
         object.row.reason = "RETENTION_ELIGIBLE".into();

@@ -200,6 +200,7 @@ fn checkpoint_objects(base_url: &str, boot: &Bootstrap) -> (RemotePublication, R
         reference: boot.snapshot.reference.clone(),
         cursor: manifest_cursor(boot),
         payload: "bootstrap.pb".into(),
+        shard_sha256: String::new(),
         sha256: hex::encode(Sha256::digest(&payload)),
         size: payload.len() as u64,
     };

@@ -12,6 +12,7 @@ use xone_kafka_transport::{
     owner_replay_tail_with_topic_id, Cursor, KafkaProducer, OwnerTailReplay, Unit,
 };
 pub struct Writer {
+    pub(crate) checkpoint_notice: Option<xone_kafka_transport::checkpoint::notice::Notice>,
     pub lease: Lease,
     producer: Option<KafkaProducer>,
     topic_id: String,
@@ -463,6 +464,7 @@ impl Writer {
             }
             let mut writer = Self {
                 lease,
+                checkpoint_notice: None,
                 producer: Some(producer),
                 topic_id,
                 floor,
@@ -659,8 +661,9 @@ impl Writer {
         let config = cfg.clone();
         let work_unit = unit.clone();
         let committed_predecessor = predecessor.clone();
+        let notice = self.checkpoint_notice.take();
         let (producer, result) = tokio::task::spawn_blocking(move || {
-            let result = producer.publish(&work_unit, || {
+            let result = producer.publish_with_checkpoint(&work_unit, notice.as_ref(), || {
                 handle.block_on(async {
                     tokio::time::timeout(
                         Duration::from_millis(config.config.control.renewal_ms),

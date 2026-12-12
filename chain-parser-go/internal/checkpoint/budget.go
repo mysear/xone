@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
+
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/journal"
 )
@@ -26,16 +26,26 @@ func AdmitBootstrap(dir string, boot journal.Bootstrap, maxBytes int, base strin
 	if e := limit.Validate(); e != nil {
 		return BudgetUsage{}, e
 	}
-	payload, e := EncodeBootstrap(boot, maxBytes)
+	plan, e := PrepareBootstrap(dir, boot, maxBytes)
 	if e != nil {
 		return BudgetUsage{}, e
 	}
-	m := BootstrapManifest{Schema: 2, Codec: BootstrapCodec, Reference: boot.Snapshot.Reference, Cursor: ManifestCursor{Topic: boot.Cursor.Topic, Partition: boot.Cursor.Partition, NextOffset: strconv.FormatInt(boot.Cursor.Offset, 10)}, Payload: "bootstrap.pb", SHA256: rawSHA(payload), Size: uint64(len(payload))}
+	return plan.Admit(base, limit, guard)
+}
+
+func (p *BootstrapPlan) Admit(base string, limit *config.CheckpointBudget, guard func() error) (BudgetUsage, error) {
+	if limit == nil {
+		return BudgetUsage{}, nil
+	}
+	if e := limit.Validate(); e != nil {
+		return BudgetUsage{}, e
+	}
+	dir, m, payload := p.dir, p.m, p.raw
 	raw, e := json.Marshal(m)
 	if e != nil {
 		return BudgetUsage{}, e
 	}
-	if _, e = ParseBootstrapManifest(raw, rawSHA(raw), maxBytes); e != nil {
+	if _, e = ParseBootstrapManifest(raw, rawSHA(raw), len(payload)); e != nil {
 		return BudgetUsage{}, e
 	}
 	planned := map[string]uint64{m.SHA256 + "/bootstrap.pb": uint64(len(payload)), m.SHA256 + "/manifest.json": uint64(len(raw))}

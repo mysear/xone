@@ -6,6 +6,8 @@ use std::sync::{
 };
 use xone_domain::{err, Result, SnapshotRef};
 use xone_kafka_transport::checkpoint::local;
+#[path = "service_checkpoint_reclaim.rs"]
+mod reclaim;
 fn same_era(a: &SnapshotRef, b: &SnapshotRef) -> bool {
     a.block.chain_key == b.block.chain_key
         && a.owner_service == b.owner_service
@@ -234,14 +236,16 @@ impl Parser {
         let reference = before.reference.clone();
         let c = c.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let (manifest, raw, _) = local::encode(&boot, maximum)?;
-            use sha2::{Digest, Sha256};
-            let pin = hex::encode(Sha256::digest(&raw));
-            let path = copy
+            let directory = copy
                 .config
                 .resolve(&copy.config.config.state.path)
                 .join("checkpoints")
-                .join(key.replace(':', "-"))
+                .join(key.replace(':', "-"));
+            let plan = local::prepare(&directory, &boot, maximum)?;
+            let pin = plan.pin();
+            let manifest = plan.manifest().clone();
+            drop(plan);
+            let path = directory
                 .join("public-v2")
                 .join(&manifest.sha256)
                 .join("manifest.json");
@@ -349,13 +353,53 @@ impl Parser {
                 .as_ref()
                 .map(|store| store.base_url.clone())
                 .unwrap_or_default();
+            let root = directory.clone();
+            let (boot, mut plan) = tokio::task::spawn_blocking(move || {
+                local::prepare(&root, &boot, maximum).map(|plan| (boot, plan))
+            })
+            .await
+            .map_err(|_| err("CHECKPOINT_FILE_TASK"))??;
+            let remote = if let Some(c) = &self.config.config.journal.checkpoint_store {
+                let token = self
+                    .config
+                    .config
+                    .journal
+                    .source_auth_tokens
+                    .get(&c.base_url)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let remote = Remote::new(
+                    c,
+                    token,
+                    Duration::from_millis(self.config.config.journal.request_timeout_ms),
+                )?;
+                if plan.needs_remote_lookup() {
+                    let url = remote.manifest_url(plan.manifest());
+                    if let Some(existing) = remote.get(&url, 65536).await? {
+                        plan.match_existing(&existing)?;
+                    }
+                }
+                Some(remote)
+            } else {
+                None
+            };
             let (publication, returned_gate) = tokio::task::spawn_blocking(move || {
                 let result = (|| {
+                    if copy
+                        .config
+                        .config
+                        .journal
+                        .checkpoint_store
+                        .as_ref()
+                        .and_then(|store| store.local_retention.as_ref())
+                        .is_some_and(|policy| policy.auto_reclaim)
+                    {
+                        reclaim::maintain(&copy, &key, &directory, &boot, &stopped)?;
+                    }
                     if let Some(budget) = budget {
-                        xone_kafka_transport::checkpoint::budget::admit(
+                        xone_kafka_transport::checkpoint::budget::admit_prepared(
                             &directory,
-                            &boot,
-                            maximum,
+                            &plan,
                             &base,
                             &xone_kafka_transport::checkpoint::budget::Budget {
                                 max_bytes: budget.max_bytes,
@@ -370,7 +414,7 @@ impl Parser {
                             },
                         )?;
                     }
-                    local::write(&directory, &boot, maximum, || {
+                    local::write_prepared(&directory, plan, || {
                         if stopped.load(Ordering::Acquire) || *copy.stream_stop.borrow() {
                             return Err(err("CHECKPOINT_CANCELLED"));
                         }
@@ -395,20 +439,7 @@ impl Parser {
             if *self.stream_stop.borrow() || !same_era(&before.reference, &after.reference) {
                 return Err(err("CHECKPOINT_SOURCE_REVOKED"));
             }
-            if let Some(c) = &self.config.config.journal.checkpoint_store {
-                let token = self
-                    .config
-                    .config
-                    .journal
-                    .source_auth_tokens
-                    .get(&c.base_url)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let remote = Remote::new(
-                    c,
-                    token,
-                    Duration::from_millis(self.config.config.journal.request_timeout_ms),
-                )?;
+            if let Some(remote) = remote {
                 self.checkpoint_guard(&chain.key, &before.reference).await?;
                 let path = publication.manifest_path.clone();
                 let pin = publication.manifest_sha256.clone();
@@ -463,6 +494,11 @@ impl Parser {
                 gate = returned_gate;
                 saved?;
                 self.checkpoint_guard(&chain.key, &before.reference).await?;
+                if let Some(writer) = self.writers[&chain.key].lock().await.as_mut() {
+                    writer.checkpoint_notice = Some(
+                        xone_kafka_transport::checkpoint::notice::Notice::from_publication(&published)?,
+                    );
+                }
                 remote_publications.push(published);
             }
             publications.push(publication);

@@ -154,6 +154,7 @@ type Archive struct {
 	replaying               map[string]bool
 	retentionCursor         string
 	incidents               map[string]FailureIncident
+	pendingDecoderEvents    map[string]struct{}
 	currentIncidents        map[string]FailureIncident
 	failureBarriers         map[string]failureBarrier
 	failureUncertain        bool

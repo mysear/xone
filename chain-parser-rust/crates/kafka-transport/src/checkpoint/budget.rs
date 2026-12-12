@@ -98,7 +98,21 @@ pub fn admit(
 ) -> Result<Usage> {
     limit.validate()?;
     guard()?;
-    let (manifest, raw, payload) = super::local::encode(boot, maximum)?;
+    let plan = super::local::prepare(root, boot, maximum)?;
+    admit_prepared(root, &plan, base, limit, guard)
+}
+
+pub fn admit_prepared(
+    root: &Path,
+    plan: &super::local::Prepared,
+    base: &str,
+    limit: &Budget,
+    guard: impl Fn() -> Result<()>,
+) -> Result<Usage> {
+    limit.validate()?;
+    let manifest = &plan.manifest;
+    let raw = &plan.raw;
+    let payload = &plan.payload;
     let mut planned = BTreeMap::from([
         (
             format!("{}/bootstrap.pb", manifest.sha256),
@@ -112,7 +126,7 @@ pub fn admit(
     if !base.is_empty() {
         let certificate = serde_json::to_vec(&crate::checkpoint::RemotePublication {
             manifest_url: format!("{base}/public-v2/{}/manifest.json", manifest.sha256),
-            manifest_sha256: hex::encode(Sha256::digest(&raw)),
+            manifest_sha256: plan.pin(),
             manifest: manifest.clone(),
         })
         .map_err(|_| err("CHECKPOINT_CERTIFICATE_ENCODING"))?;

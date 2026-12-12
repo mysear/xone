@@ -1747,7 +1747,9 @@ impl Config {
                 .as_ref()
                 .is_some_and(|policy| policy.reclaim_enabled)
             {
-                if expected != "chain-parser-go" || self.service.role != "online" {
+                let rust_auto = expected == "chain-parser-rust"
+                    && store.local_retention.as_ref().is_some_and(|p| p.auto_reclaim);
+                if (expected != "chain-parser-go" && !rust_auto) || self.service.role != "online" {
                     return Err(err("CHECKPOINT_RECLAIM_OWNER"));
                 }
                 if !(24..=8192).contains(&self.api.auth_token.len()) {

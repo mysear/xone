@@ -343,6 +343,24 @@ func TestCheckpointRetentionAllowsExplicitRustOnlineOwner(t *testing.T) {
 	if e = cfg.Config.Validate("chain-parser-rust"); e == nil || e.Error() != "CHECKPOINT_RETENTION_OWNER" {
 		t.Fatal(e)
 	}
+	cfg.Config.Service.Role = "online"
+	cfg.Config.API.AuthToken = "explicit-test-reclamation-token-20261212"
+	store := cfg.Config.Journal.CheckpointStore
+	store.LocalRetention.ReclaimEnabled = true
+	store.LocalRetention.PlanTTLMS = 30000
+	store.LocalRetention.AutoReclaim = true
+	store.PublishIntervalMS = 1000
+	if e = cfg.Config.Validate("chain-parser-rust"); e == nil || e.Error() != "CHECKPOINT_RECLAIM_AUTO_CONFIG" {
+		t.Fatal(e)
+	}
+	store.LocalBudget = &CheckpointBudget{MaxBytes: 1 << 20, MaxFiles: 32, MaxEntries: 256}
+	if e = cfg.Config.Validate("chain-parser-rust"); e != nil {
+		t.Fatal(e)
+	}
+	store.LocalRetention.AutoReclaim = false
+	if e = cfg.Config.Validate("chain-parser-rust"); e == nil || e.Error() != "CHECKPOINT_RECLAIM_OWNER" {
+		t.Fatal(e)
+	}
 }
 
 func TestCheckpointReclaimRequiresExplicitGoOwnerTTLAndStrongAuthentication(t *testing.T) {

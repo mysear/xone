@@ -2,6 +2,7 @@
 //! authorization, freshness, or a Kafka topic-lifecycle proof; callers enforce those.
 pub mod budget;
 pub mod local;
+pub mod notice;
 pub mod retention;
 use crate::{decode_bootstrap, Bootstrap};
 use prost::Message;
@@ -28,7 +29,64 @@ pub struct Manifest {
     pub payload: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shard_sha256: String,
 }
+const SHARD_BYTES: usize = 1 << 20;
+
+fn shard_hashes(payload: &[u8]) -> String {
+    if payload.len() <= SHARD_BYTES {
+        return String::new();
+    }
+    payload
+        .chunks(SHARD_BYTES)
+        .map(|part| hex::encode(Sha256::digest(part)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub struct PayloadPart<'a> {
+    pub name: String,
+    pub size: usize,
+    pub sha256: &'a str,
+}
+
+impl Manifest {
+    /// Local protobuf stays contiguous. Remote names and lengths are derived
+    /// from the ordered digest list, never from user-supplied URLs or paths.
+    pub fn parts(&self) -> Result<Vec<PayloadPart<'_>>> {
+        if !(1..=MAX_BYTES as u64).contains(&self.size) || !digest(&self.sha256) {
+            return Err(err("CHECKPOINT_MANIFEST_INVALID"));
+        }
+        let size = self.size as usize;
+        if self.shard_sha256.is_empty() {
+            return Ok(vec![PayloadPart {
+                name: "bootstrap.pb".into(),
+                size,
+                sha256: &self.sha256,
+            }]);
+        }
+        if size <= SHARD_BYTES || self.shard_sha256.split(',').count() != size.div_ceil(SHARD_BYTES)
+        {
+            return Err(err("CHECKPOINT_MANIFEST_INVALID"));
+        }
+        self.shard_sha256
+            .split(',')
+            .enumerate()
+            .map(|(i, hash)| {
+                if !digest(hash) {
+                    return Err(err("CHECKPOINT_MANIFEST_INVALID"));
+                }
+                Ok(PayloadPart {
+                    name: format!("bootstrap-{i:04}.pb"),
+                    size: (size - i * SHARD_BYTES).min(SHARD_BYTES),
+                    sha256: hash,
+                })
+            })
+            .collect()
+    }
+}
+
 fn digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -61,6 +119,7 @@ pub fn parse_manifest(
     {
         return Err(err("CHECKPOINT_MANIFEST_INVALID"));
     }
+    m.parts()?;
     let offset = m
         .cursor
         .next_offset
@@ -98,7 +157,10 @@ pub fn decode(
         .next_offset
         .parse::<i64>()
         .map_err(|_| err("CHECKPOINT_CURSOR"))?;
-    if m.size != payload.len() as u64 || hex::encode(Sha256::digest(payload)) != m.sha256 {
+    if m.size != payload.len() as u64
+        || hex::encode(Sha256::digest(payload)) != m.sha256
+        || (!m.shard_sha256.is_empty() && m.shard_sha256 != shard_hashes(payload))
+    {
         return Err(err("CHECKPOINT_PAYLOAD_CHECKSUM"));
     }
     let boot = decode_bootstrap(payload)?;

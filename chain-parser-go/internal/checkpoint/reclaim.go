@@ -3,6 +3,8 @@ package checkpoint
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -348,11 +350,10 @@ func (r *Remote) verifyRemoteReclaim(ctx context.Context, object *reclaimObject,
 	if e != nil {
 		return e
 	}
-	for _, request := range []struct {
-		url  string
-		size uint64
-		sha  string
-	}{{manifestURL, uint64(len(raw)), object.ManifestSHA256}, {payloadURL, object.Manifest.Size, object.Manifest.SHA256}} {
+	requests := []payloadPart{{url: manifestURL, size: uint64(len(raw)), sha: object.ManifestSHA256}}
+	requests = append(requests, object.Manifest.parts(strings.TrimSuffix(payloadURL, object.Manifest.Payload))...)
+	whole := sha256.New()
+	for index, request := range requests {
 		if e = budget.check(); e != nil {
 			return e
 		}
@@ -367,6 +368,12 @@ func (r *Remote) verifyRemoteReclaim(ctx context.Context, object *reclaimObject,
 		if !ok || uint64(len(actual)) != request.size || rawSHA(actual) != request.sha {
 			return errors.New("CHECKPOINT_RECLAIM_REMOTE_BACKUP")
 		}
+		if index > 0 {
+			whole.Write(actual)
+		}
+	}
+	if hex.EncodeToString(whole.Sum(nil)) != object.Manifest.SHA256 {
+		return errors.New("CHECKPOINT_RECLAIM_REMOTE_BACKUP")
 	}
 	return budget.check()
 }

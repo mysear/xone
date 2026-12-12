@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/config"
@@ -24,17 +25,18 @@ type writerAuthority interface {
 	Release(context.Context, control.Lease) error
 }
 type writerSession struct {
-	pg              writerAuthority
-	lease           control.Lease
-	kafka           *journal.Kafka
-	store           *reducer.Store
-	cfg             *config.Snapshot
-	chain           config.Chain
-	floor           domain.SnapshotRef
-	expiredFloor    *control.JournalRecoveryFloor
-	takeover        bool
-	reorgUnresolved string
-	renewed         time.Time
+	checkpointNotices *sync.Map
+	pg                writerAuthority
+	lease             control.Lease
+	kafka             *journal.Kafka
+	store             *reducer.Store
+	cfg               *config.Snapshot
+	chain             config.Chain
+	floor             domain.SnapshotRef
+	expiredFloor      *control.JournalRecoveryFloor
+	takeover          bool
+	reorgUnresolved   string
+	renewed           time.Time
 }
 
 func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSession, error) {
@@ -93,7 +95,7 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	if e = producer.RequireTopicID(); e != nil {
 		return nil, e
 	}
-	session := &writerSession{pg: pg, lease: lease, kafka: producer, store: store, cfg: s.cfg, chain: ch, takeover: true, renewed: acquireStarted}
+	session := &writerSession{checkpointNotices: &s.checkpointNotices, pg: pg, lease: lease, kafka: producer, store: store, cfg: s.cfg, chain: ch, takeover: true, renewed: acquireStarted}
 	var latest *journal.Unit
 	var tailCursor journal.Cursor
 	var matched *journal.TailMatch
@@ -315,7 +317,12 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(w.cfg.Config.Journal.Kafka.TransactionTimeoutMS)*time.Millisecond)
 	defer cancel()
-	cursor, e := w.kafka.Publish(ctx, unit, func(ctx context.Context) error {
+	var notice *journal.CheckpointNotice
+	if w.checkpointNotices != nil {
+		value, _ := w.checkpointNotices.Load(w.chain.Key)
+		notice, _ = value.(*journal.CheckpointNotice)
+	}
+	cursor, e := w.kafka.PublishWithCheckpoint(ctx, unit, notice, func(ctx context.Context) error {
 		if err := w.pg.Check(ctx, w.lease, w.cfg.Config.Control.MinCommitMS); err != nil {
 			return err
 		}
@@ -338,6 +345,9 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 	}
 	if e = w.pg.Check(ctx, w.lease, 0); e != nil {
 		return e
+	}
+	if notice != nil {
+		w.checkpointNotices.CompareAndDelete(w.chain.Key, notice)
 	}
 	snapshot := unit.Snapshot
 	floor := control.JournalRecoveryFloor{

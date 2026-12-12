@@ -88,7 +88,7 @@ impl Fixture {
         )
         .await
     }
-    async fn new_options(
+    pub(super) async fn new_options(
         interval: u64,
         multi: bool,
         initial_mode: &str,
@@ -188,11 +188,17 @@ impl Fixture {
                     (status, data).into_response()
                 },
             ))
+            // The legacy upload is a single object, larger than Axum's
+            // default 2 MiB body limit. Match the test checkpoint budget.
+            .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
             .with_state(state);
         let object_task = Task(Some(tokio::spawn(async move {
             axum::serve(listener, routes).await.unwrap();
         })));
         let parser = super::tests::fixture_configured(|snapshot| {
+            if retention.as_ref().is_some_and(|policy| policy.auto_reclaim) {
+                snapshot.config.api.auth_token = snapshot.token.clone();
+            }
             snapshot.config.journal.checkpoint_store = Some(xone_config::CheckpointStore {
                 local_retention: retention.clone(),
                 local_budget: budget.clone(),
@@ -482,5 +488,101 @@ async fn rust_remote_checkpoint_close_interrupts_pending_http_before_manifest_an
     );
     assert!(f.objects.lock().unwrap().data.is_empty());
     f.release.notify_waiters();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn rust_remote_checkpoint_shards_roundtrip_and_detect_corruption() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new().await;
+    let config = &f.parser.config.config.journal;
+    let remote = Remote::new(
+        config.checkpoint_store.as_ref().unwrap(),
+        OBJECT_TOKEN,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let boot = large_bootstrap();
+    let max = 8 << 20;
+    let (m, raw, payload) = local::encode(&boot, max).unwrap();
+    let pin = hex::encode(Sha256::digest(&raw));
+    assert!(m.parts().unwrap().len() >= 2);
+    remote.payload(&raw, &payload, &pin, max).await.unwrap();
+    remote.manifest(&m, &raw, &pin, max).await.unwrap();
+    assert_eq!(remote.read_payload(&m).await.unwrap(), payload);
+    {
+        let mut state = f.objects.lock().unwrap();
+        let (_, part) = state
+            .data
+            .iter_mut()
+            .find(|(url, _)| url.ends_with("bootstrap-0001.pb"))
+            .unwrap();
+        part[0] ^= 1;
+    }
+    assert!(remote.read_payload(&m).await.is_err());
+    f.close().await;
+}
+
+fn large_bootstrap() -> xone_kafka_transport::Bootstrap {
+    let mut snapshot: xone_domain::Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    for index in 100..12100 {
+        let mut pool = snapshot.pools[0].clone();
+        pool.pool_id = format!("0x{index:040x}");
+        snapshot.pools.push(pool);
+    }
+    snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+    xone_kafka_transport::Bootstrap {
+        snapshot,
+        cursor: Cursor {
+            topic: "canonical.evm-31337.v1".into(),
+            partition: 0,
+            offset: 99,
+        },
+    }
+}
+
+#[tokio::test]
+async fn rust_remote_checkpoint_pre_sharding_pin_is_reused() {
+    use sha2::{Digest, Sha256};
+    use xone_kafka_transport::checkpoint::budget;
+    let f = Fixture::new().await;
+    let config = &f.parser.config.config.journal;
+    let remote = Remote::new(
+        config.checkpoint_store.as_ref().unwrap(),
+        OBJECT_TOKEN,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let boot = large_bootstrap();
+    let max = 8 << 20;
+    let (mut m, _, payload) = local::encode(&boot, max).unwrap();
+    assert!(m.parts().unwrap().len() >= 2);
+    m.shard_sha256.clear();
+    let raw = serde_json::to_vec(&m).unwrap();
+    let pin = hex::encode(Sha256::digest(&raw));
+    remote.payload(&raw, &payload, &pin, max).await.unwrap();
+    remote.manifest(&m, &raw, &pin, max).await.unwrap();
+    let directory = f.root.join("legacy");
+    let mut plan = local::prepare(&directory, &boot, max).unwrap();
+    assert!(plan.needs_remote_lookup());
+    let existing = remote
+        .get(&remote.manifest_url(plan.manifest()), 65536)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(plan.match_existing(b"{}").is_err());
+    plan.match_existing(&existing).unwrap();
+    assert_eq!(plan.pin(), pin);
+    local::write_prepared(&directory, plan, || Ok(())).unwrap();
+    let limits = budget::Budget {
+        max_bytes: max as u64,
+        max_files: 4,
+        max_entries: 5,
+    };
+    budget::admit(&directory, &boot, max, &f.base, &limits, || Ok(())).unwrap();
+    let retry = local::write(&directory, &boot, max, || Ok(())).unwrap();
+    assert_eq!(retry.manifest_sha256, pin);
+    assert_eq!(local::prepare(&directory, &boot, max).unwrap().pin(), pin);
     f.close().await;
 }

@@ -40,6 +40,37 @@ use xone_domain::{err, hash, Result};
 use xone_observability::now_ms;
 
 const CATALOG_KEY: &[u8] = b"scope/discovered-cpmm/v1";
+
+// The history worker can request a probe, never supply a PoolConfig or balances.
+pub(crate) fn history_targets(
+    config: &xone_config::ConfigSnapshot,
+    chain: &Chain,
+) -> Result<BTreeMap<String, (usize, &'static str)>> {
+    let mut targets = BTreeMap::new();
+    let Some(cfg) = config.config.yellowstone.get(&chain.key) else {
+        return Ok(targets);
+    };
+    let Some(policy) = &cfg.catalog_discovery else {
+        return Ok(targets);
+    };
+    let catalog = AdmittedCatalog::load(&config.resolve(&cfg.catalog_file), chain, cfg)?;
+    for (index, (template_id, pair, explicit)) in policy.candidates().enumerate() {
+        let template = catalog.pools.iter().find(|pool| pool.id == template_id)
+            .ok_or_else(|| err("SOLANA_DISCOVERY_TEMPLATE"))?;
+        let family = DiscoveryFamily::from_template(template)?;
+        let program = match family {
+            DiscoveryFamily::Cpmm => rpc::CPMM_PROGRAM,
+            DiscoveryFamily::Clmm => crate::raydium_clmm::PROGRAM_ID,
+            DiscoveryFamily::Whirlpool => crate::orca::PROGRAM_ID,
+        };
+        let id = match explicit {
+            Some(id) => id.to_owned(),
+            None => family.pool_id(template, pair)?,
+        };
+        targets.insert(id, (index, program));
+    }
+    Ok(targets)
+}
 const POOL_DISCRIMINATOR: [u8; 8] = [247, 237, 227, 245, 215, 195, 222, 70];
 const POOL_SIZE: usize = 637;
 const MAX_SCOUT_DIRECTORY_ENTRIES: usize = 65_536;
@@ -255,7 +286,7 @@ impl Parser {
         let interval = policy.map_or(cfg.reconnect_delay_ms.clamp(100, 1_000), |policy| {
             policy.interval_ms
         });
-        let mut candidate_index = 0;
+        let mut schedule = crate::history_queue::CatalogSchedule::default();
         let mut pending_after = None;
         let mut static_first = true;
         loop {
@@ -274,11 +305,31 @@ impl Parser {
                 {
                     return Ok(());
                 }
-                if let Some((policy, candidate)) =
-                    policy.zip(candidates.get(candidate_index).copied())
-                {
-                    candidate_index = (candidate_index + 1) % candidates.len();
-                    self.discover_pool(chain, cfg, policy, candidate).await?;
+                // One probe per tick. Alternate hints with ordinary catalog
+                // polling, which also retries failed probes after RPC outages.
+                let index = schedule.next(
+                    candidates.len(),
+                    |requested| {
+                        let status = self.stream_status(&chain.key)?;
+                        if status.phase == "LIVE"
+                            && status.session_committed
+                            && status.published_bank_slot.is_some()
+                        {
+                            self.history.catalog_request(&chain.key, requested)
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                    |error| {
+                        self.logger.event(
+                            "warn",
+                            "solana_history_catalog_request_deferred",
+                            json!({"chain_key":chain.key, "error_code":error.0}),
+                        );
+                    },
+                );
+                if let Some((policy, index)) = policy.zip(index) {
+                    self.discover_pool(chain, cfg, policy, candidates[index]).await?;
                 }
                 Ok::<(), xone_domain::Error>(())
             };

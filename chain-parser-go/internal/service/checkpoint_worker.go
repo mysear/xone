@@ -8,6 +8,7 @@ import (
 	"time"
 	"xone/chain-parser-go/internal/checkpoint"
 	"xone/chain-parser-go/internal/config"
+	"xone/chain-parser-go/internal/journal"
 )
 
 type checkpointResult struct {
@@ -108,8 +109,23 @@ func (s *Service) publishCheckpointChains(parent context.Context, chains []confi
 		if e = guard(); e != nil {
 			return fail("CHECKPOINT_PUBLICATION_FAILED")
 		}
+		plan, e := checkpoint.PrepareBootstrap(dir, boot, s.cfg.Config.Journal.MaxBytes)
+		if e != nil {
+			return fail("CHECKPOINT_PUBLICATION_FAILED")
+		}
+		var remote *checkpoint.Remote
+		if c := s.cfg.Config.Journal.CheckpointStore; c != nil {
+			remote, e = checkpoint.NewRemote(*c, s.cfg.Config.Journal.SourceAuthTokens[c.BaseURL], s.cfg.Config.Journal.MaxBytes, time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
+			if e != nil {
+				return fail("CHECKPOINT_REMOTE_CONFIG")
+			}
+			defer remote.Close()
+			if e = plan.ResolveRemote(ctx, remote); e != nil {
+				return fail("CHECKPOINT_REMOTE_PUBLICATION_FAILED")
+			}
+		}
 		if c := s.cfg.Config.Journal.CheckpointStore; c != nil && c.LocalBudget != nil {
-			if _, admissionError := checkpoint.AdmitBootstrap(dir, boot, s.cfg.Config.Journal.MaxBytes, c.BaseURL, c.LocalBudget, guard); admissionError != nil {
+			if _, admissionError := plan.Admit(c.BaseURL, c.LocalBudget, guard); admissionError != nil {
 				if !publicOnly || maintained || !s.checkpointAutomaticEnabled() || admissionError.Error() != "CHECKPOINT_LOCAL_BUDGET_EXCEEDED" {
 					return fail("CHECKPOINT_LOCAL_BUDGET_REJECTED")
 				}
@@ -120,26 +136,25 @@ func (s *Service) publishCheckpointChains(parent context.Context, chains []confi
 				if !cleaned.Applied {
 					return fail("CHECKPOINT_LOCAL_BUDGET_REJECTED")
 				}
-				if _, e = checkpoint.AdmitBootstrap(dir, boot, s.cfg.Config.Journal.MaxBytes, c.BaseURL, c.LocalBudget, guard); e != nil {
+				if _, e = plan.Admit(c.BaseURL, c.LocalBudget, guard); e != nil {
 					return fail("CHECKPOINT_LOCAL_BUDGET_REJECTED")
 				}
 			}
 		}
-		publication, e := checkpoint.WriteBootstrap(dir, boot, s.cfg.Config.Journal.MaxBytes, guard)
+		publication, e := plan.Write(guard)
 		if e != nil {
 			return fail("CHECKPOINT_PUBLICATION_FAILED")
 		}
 		result.Public = append(result.Public, publication)
-		if c := s.cfg.Config.Journal.CheckpointStore; c != nil {
-			remote, e := checkpoint.NewRemote(*c, s.cfg.Config.Journal.SourceAuthTokens[c.BaseURL], s.cfg.Config.Journal.MaxBytes, time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
-			if e != nil {
-				return fail("CHECKPOINT_REMOTE_CONFIG")
-			}
+		if remote != nil {
 			published, e := remote.Publish(ctx, publication, guard)
-			remote.Close()
 			if e != nil {
 				return fail("CHECKPOINT_REMOTE_PUBLICATION_FAILED")
 			}
+			s.checkpointNotices.Store(chain.Key, &journal.CheckpointNotice{
+				Reference: boot.Snapshot.Reference, NextOffset: boot.Cursor.Offset,
+				ManifestSHA256: published.ManifestSHA256, PayloadSHA256: published.Reference.SHA256,
+			})
 			result.Remote = append(result.Remote, published)
 		}
 	}

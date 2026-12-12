@@ -42,6 +42,7 @@ pub fn encode(boot: &Bootstrap, max_bytes: usize) -> Result<(Manifest, Vec<u8>, 
             next_offset: boot.cursor.offset.to_string(),
         },
         payload: "bootstrap.pb".into(),
+        shard_sha256: super::shard_hashes(&payload),
         sha256: hex::encode(Sha256::digest(&payload)),
         size: payload.len() as u64,
     };
@@ -106,7 +107,7 @@ fn root(path: &Path) -> Result<PathBuf> {
     sync_dir(&resolved)?;
     Ok(resolved)
 }
-pub(super) fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let before = fs::symlink_metadata(path).map_err(|_| err("CHECKPOINT_FILE"))?;
     if !before.is_file() || before.file_type().is_symlink() || before.len() > limit as u64 {
         return Err(err("CHECKPOINT_FILE_LIMIT"));
@@ -179,6 +180,67 @@ fn immutable(directory: &Path, name: &str, raw: &[u8]) -> Result<()> {
     }
     sync_dir(directory)
 }
+/// Preserve the immutable pin of an existing pre-sharding object. Only the
+/// exact legacy encoding of this validated bootstrap can select that layout.
+pub struct Prepared {
+    pub(super) manifest: Manifest,
+    pub(super) raw: Vec<u8>,
+    pub(super) payload: Vec<u8>,
+    fixed: bool,
+}
+
+impl Prepared {
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    pub fn pin(&self) -> String {
+        hex::encode(Sha256::digest(&self.raw))
+    }
+    pub fn needs_remote_lookup(&self) -> bool {
+        !self.fixed && !self.manifest.shard_sha256.is_empty()
+    }
+    pub fn match_existing(&mut self, existing: &[u8]) -> Result<()> {
+        if self.raw != existing {
+            if self.fixed {
+                return Err(err("CHECKPOINT_IMMUTABLE_CONFLICT"));
+            }
+            let mut legacy = self.manifest.clone();
+            legacy.shard_sha256.clear();
+            let raw =
+                serde_json::to_vec(&legacy).map_err(|_| err("CHECKPOINT_MANIFEST_INVALID"))?;
+            if raw != existing {
+                return Err(err("CHECKPOINT_IMMUTABLE_CONFLICT"));
+            }
+            self.manifest = legacy;
+            self.raw = raw;
+        }
+        self.fixed = true;
+        Ok(())
+    }
+}
+
+pub fn prepare(root: &Path, boot: &Bootstrap, max_bytes: usize) -> Result<Prepared> {
+    let (manifest, raw, payload) = encode(boot, max_bytes)?;
+    let mut plan = Prepared {
+        manifest,
+        raw,
+        payload,
+        fixed: false,
+    };
+    if plan.needs_remote_lookup() {
+        let path = root
+            .join("public-v2")
+            .join(&plan.manifest.sha256)
+            .join("manifest.json");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => plan.match_existing(&read_regular(&path, 65536)?)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(err("CHECKPOINT_FILE")),
+        }
+    }
+    Ok(plan)
+}
+
 pub fn write(
     root_path: &Path,
     boot: &Bootstrap,
@@ -186,7 +248,20 @@ pub fn write(
     guard: impl Fn() -> Result<()>,
 ) -> Result<Publication> {
     guard()?;
-    let (manifest, raw, payload) = encode(boot, max_bytes)?;
+    write_prepared(root_path, prepare(root_path, boot, max_bytes)?, guard)
+}
+
+pub fn write_prepared(
+    root_path: &Path,
+    plan: Prepared,
+    guard: impl Fn() -> Result<()>,
+) -> Result<Publication> {
+    let Prepared {
+        manifest,
+        raw,
+        payload,
+        ..
+    } = plan;
     guard()?;
     let directory = root(root_path)?.join("public-v2");
     private_directory(&directory)?;

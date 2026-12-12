@@ -647,7 +647,8 @@ func (c *Config) MaxBaselineAgeMS(key string) uint64 {
 
 func (c Config) Validate(expected string) error {
 	if store := c.Journal.CheckpointStore; store != nil && store.LocalRetention != nil && store.LocalRetention.ReclaimEnabled {
-		if expected != "chain-parser-go" || c.Service.Role != "online" {
+		rustAuto := expected == "chain-parser-rust" && store.LocalRetention.AutoReclaim
+		if (expected != "chain-parser-go" && !rustAuto) || c.Service.Role != "online" {
 			return errors.New("CHECKPOINT_RECLAIM_OWNER")
 		}
 		if len(c.API.AuthToken) < 24 || len(c.API.AuthToken) > 8192 {

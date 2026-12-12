@@ -1392,6 +1392,7 @@ pub(crate) fn validate_page(
     now: u64,
     require_transactions: bool,
     cancelled: &impl Fn() -> bool,
+    observe_block: impl FnMut(&HistoryBlock, Option<u64>, &[Value]) -> Result<()>,
 ) -> Result<(HistoryEdge, HistoryEdge, usize)> {
     if p.dataset != c.dataset
         || p.canonical_revision != c.canonical_revision
@@ -1406,7 +1407,7 @@ pub(crate) fn validate_page(
         return Err(err("HISTORY_FACT_MISMATCH"));
     }
     let (mut left, mut right, bytes, _) =
-        validate_page_evidence_with_cancel(p, l, now, cancelled, |_, _, _| Ok(()))?;
+        validate_page_evidence_with_cancel(p, l, now, cancelled, observe_block)?;
     if let Some(hint) = &c.first_block_hint {
         extend_boundary_height(hint, &mut left, &mut right, p.produced.len())?;
     }
@@ -3394,6 +3395,7 @@ async fn a_durable_successor_qualifies_the_entire_history_read() {
         xone_observability::now_ms(),
         false,
         &|| false,
+        |_, _, _| Ok(()),
     )
     .unwrap();
     assert_eq!(right, claim.last_block_hint.unwrap());
@@ -3845,6 +3847,10 @@ where
     tokio::join!(read, settle).1
 }
 impl HistoryRuntime {
+    pub(crate) fn catalog_request(&self, chain: &str, seen: &BTreeSet<usize>) -> Result<Option<usize>> {
+        self.queues.get(chain).ok_or_else(|| err("HISTORY_DATASET_CHANGED"))?.catalog_request(seen)
+    }
+
     pub fn new(
         config: &ConfigSnapshot,
         stores: &BTreeMap<String, Arc<Mutex<Store>>>,
@@ -3899,10 +3905,11 @@ impl HistoryRuntime {
                 h.enabled,
                 limits.clone(),
             )?;
-            queues.insert(
-                chain.key.clone(),
-                HistoryQueue::open(stores[&chain.key].clone(), reg)?,
-            );
+            let mut queue = HistoryQueue::open(stores[&chain.key].clone(), reg)?;
+            if h.enabled {
+                queue.catalog_targets = Arc::new(crate::service::history_targets(config, chain)?);
+            }
+            queues.insert(chain.key.clone(), queue);
             let mut seen = BTreeSet::new();
             let configured = urls
                 .iter()

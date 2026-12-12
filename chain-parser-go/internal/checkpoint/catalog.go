@@ -6,7 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
+
 	"xone/chain-parser-go/internal/journal"
 )
 
@@ -27,13 +27,11 @@ func (r *Remote) recordCompletion(directory string, p RemotePublication) error {
 // It neither scans a directory nor treats an old generation's marker as current.
 func (r *Remote) Catalog(dir string, boot journal.Bootstrap) (RemotePublication, error) {
 	fail := func(e error) (RemotePublication, error) { return RemotePublication{}, e }
-	payload, e := EncodeBootstrap(boot, r.maxBytes)
+	plan, e := PrepareBootstrap(dir, boot, r.maxBytes)
 	if e != nil {
 		return fail(e)
 	}
-	m := BootstrapManifest{Schema: 2, Codec: BootstrapCodec, Reference: boot.Snapshot.Reference,
-		Cursor:  ManifestCursor{Topic: boot.Cursor.Topic, Partition: boot.Cursor.Partition, NextOffset: strconv.FormatInt(boot.Cursor.Offset, 10)},
-		Payload: "bootstrap.pb", SHA256: rawSHA(payload), Size: uint64(len(payload))}
+	payload, m := plan.raw, plan.m
 	manifest, e := json.Marshal(m)
 	if e != nil {
 		return fail(e)

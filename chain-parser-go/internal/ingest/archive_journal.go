@@ -13,15 +13,16 @@ import (
 // are never rewritten. Hashes detect accidental edits; filesystem administrators
 // remain trusted (use an independently protected archive for adversarial audit).
 type archiveEvent struct {
-	Sequence  uint64
-	Previous  string
-	Kind      string
-	Replay    *ReplayRecord    `json:",omitempty"`
-	Authority *ReplayAuthority `json:",omitempty"`
-	Manifest  *ArchiveManifest `json:",omitempty"`
-	Pin       *rawPin          `json:",omitempty"`
-	Incident  *FailureIncident `json:",omitempty"`
-	Reclaimed *RawRef          `json:",omitempty"`
+	Sequence   uint64
+	Previous   string
+	Kind       string
+	Replay     *ReplayRecord    `json:",omitempty"`
+	Authority  *ReplayAuthority `json:",omitempty"`
+	Manifest   *ArchiveManifest `json:",omitempty"`
+	Pin        *rawPin          `json:",omitempty"`
+	Incident   *FailureIncident `json:",omitempty"`
+	Reclaimed  *RawRef          `json:",omitempty"`
+	DecoderAck string           `json:",omitempty"`
 }
 
 func (a *Archive) initJournal() {
@@ -34,6 +35,7 @@ func (a *Archive) initJournal() {
 	a.active = map[string]int{}
 	a.replaying = map[string]bool{}
 	a.incidents = map[string]FailureIncident{}
+	a.pendingDecoderEvents = map[string]struct{}{}
 	a.currentIncidents = map[string]FailureIncident{}
 	a.failureBarriers = map[string]failureBarrier{}
 }
@@ -64,7 +66,7 @@ func (a *Archive) appendEvent(e archiveEvent) error {
 }
 func (a *Archive) validateEvent(e archiveEvent) error {
 	fields := 0
-	for _, ok := range []bool{e.Replay != nil, e.Authority != nil, e.Manifest != nil, e.Pin != nil, e.Reclaimed != nil, e.Incident != nil} {
+	for _, ok := range []bool{e.Replay != nil, e.Authority != nil, e.Manifest != nil, e.Pin != nil, e.Reclaimed != nil, e.Incident != nil, e.DecoderAck != ""} {
 		if ok {
 			fields++
 		}
@@ -73,6 +75,11 @@ func (a *Archive) validateEvent(e archiveEvent) error {
 		return ErrCorrupt
 	}
 	switch e.Kind {
+	case "decoder-ack":
+		if _, ok := a.pendingDecoderEvents[e.DecoderAck]; !ok {
+			return ErrCorrupt
+		}
+		return nil
 	case "incident":
 		if e.Incident == nil {
 			return ErrCorrupt
@@ -133,7 +140,10 @@ func (a *Archive) validateEvent(e archiveEvent) error {
 }
 func (a *Archive) applyEvent(e archiveEvent) {
 	switch e.Kind {
+	case "decoder-ack":
+		delete(a.pendingDecoderEvents, e.DecoderAck)
 	case "incident":
+		a.pendingDecoderEvents[e.Incident.ID] = struct{}{}
 		a.incidents[e.Incident.ID] = *e.Incident
 		a.currentIncidents[e.Incident.key()] = *e.Incident
 	case "replay":

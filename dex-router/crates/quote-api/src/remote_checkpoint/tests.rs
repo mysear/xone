@@ -60,6 +60,11 @@ pub(super) async fn fixture(boot: Bootstrap) -> Fixture {
             next_offset: boot.cursor.offset.to_string(),
         },
         payload: "bootstrap.pb".into(),
+        shard_sha256: if payload.len() > 1 << 20 {
+            payload.chunks(1 << 20).map(sha).collect::<Vec<_>>().join(",")
+        } else {
+            String::new()
+        },
         sha256: sha(&payload),
         size: payload.len() as u64,
     };
@@ -120,6 +125,13 @@ pub(super) async fn fixture(boot: Bootstrap) -> Fixture {
                         }
                     } else if path.ends_with("/manifest.json") {
                         (StatusCode::OK, s.manifest.clone(), mode)
+                    } else if let Some((_, suffix)) = path.rsplit_once("/bootstrap-") {
+                        let index = suffix.strip_suffix(".pb").unwrap().parse::<usize>().unwrap();
+                        let mut data = s.payload.chunks(1 << 20).nth(index).unwrap().to_vec();
+                        if mode == "bad-shard" && index == 1 {
+                            data[0] ^= 1;
+                        }
+                        (StatusCode::OK, data, mode)
                     } else if path.ends_with("/bootstrap.pb") {
                         let mut data = s.payload.clone();
                         match mode.as_str() {
@@ -196,6 +208,29 @@ pub(super) async fn fixture(boot: Bootstrap) -> Fixture {
         task,
     }
 }
+#[tokio::test]
+async fn remote_checkpoint_shards_are_verified_before_activation() {
+    let mut expected = boot();
+    for index in 100..12100 {
+        let mut pool = expected.snapshot.pools[0].clone();
+        pool.pool_id = format!("0x{index:040x}");
+        expected.snapshot.pools.push(pool);
+    }
+    expected.snapshot.reference.scope_hash =
+        xone_domain::scope_hash(&expected.snapshot.pools).unwrap();
+    let mut f = fixture(expected.clone()).await;
+    Arc::get_mut(&mut f.api.config).unwrap().config.journal.request_timeout_ms = 30000;
+    let downloaded = f.api.remote_bootstrap(&f.owner, "evm:31337").await.unwrap();
+    assert_eq!(downloaded.snapshot.pools.len(), expected.snapshot.pools.len());
+    {
+        let mut state = f.state.lock().unwrap();
+        assert!(state.requests.iter().any(|url| url.ends_with("bootstrap-0001.pb")));
+        state.mode = "bad-shard".into();
+    }
+    assert!(f.api.remote_bootstrap(&f.owner, "evm:31337").await.is_err());
+    assert!(f.api.replica.view("evm:31337").is_err());
+}
+
 #[tokio::test]
 async fn remote_checkpoint_download_uses_exact_configured_credentials_and_reattests() {
     let expected = boot();

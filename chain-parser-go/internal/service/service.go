@@ -38,6 +38,7 @@ type Service struct {
 	checkpointContext         context.Context
 	checkpointStop            context.CancelFunc
 	checkpointGate            chan struct{}
+	checkpointNotices         sync.Map // chain key -> *journal.CheckpointNotice
 	checkpointLifecycle       sync.Mutex
 	checkpointCancel          context.CancelFunc
 	checkpointWG              sync.WaitGroup
@@ -302,6 +303,10 @@ func (s *Service) Start(ctx context.Context) (result error) {
 			return ctx.Err()
 		}
 		return errors.New("SERVICE_CLOSED")
+	}
+	if err := s.startDecoderPublisher(run); err != nil {
+		s.lifecycleMu.Unlock()
+		return err
 	}
 	s.actorWG.Add(len(s.cfg.Config.Chains))
 	for index, chain := range s.cfg.Config.Chains {

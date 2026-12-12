@@ -353,6 +353,20 @@ impl KafkaProducer {
         unit: &Unit,
         before_commit: impl Fn() -> Result<()>,
     ) -> Result<Cursor> {
+        self.publish_with_checkpoint(unit, None, before_commit)
+    }
+
+    pub fn publish_with_checkpoint(
+        &mut self,
+        unit: &Unit,
+        notice: Option<&checkpoint::notice::Notice>,
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<Cursor> {
+        use rdkafka::message::{Header, OwnedHeaders};
+        let mut announcement = notice
+            .map(|n| n.encode(&unit.snapshot.reference))
+            .transpose()?
+            .flatten();
         if self.sealed {
             return Err(err("KAFKA_SESSION_SEALED"));
         }
@@ -380,16 +394,17 @@ impl KafkaProducer {
             .map_err(|_| err("KAFKA_BEGIN_TRANSACTION"))?;
         for f in frames {
             let bytes = encode_frame(&f)?;
-            if self
-                .producer
-                .send(
-                    BaseRecord::to(&self.topic)
-                        .partition(0)
-                        .key(&f.reference.block.chain_key)
-                        .payload(&bytes),
-                )
-                .is_err()
-            {
+            let mut record = BaseRecord::to(&self.topic)
+                .partition(0)
+                .key(&f.reference.block.chain_key)
+                .payload(&bytes);
+            if let Some(raw) = announcement.take() {
+                record = record.headers(OwnedHeaders::new().insert(Header {
+                    key: checkpoint::notice::HEADER,
+                    value: Some(raw.as_slice()),
+                }));
+            }
+            if self.producer.send(record).is_err() {
                 self.sealed = true;
                 return Err(err("KAFKA_QUEUE_FAILED"));
             }
@@ -733,6 +748,7 @@ impl Reader {
         }
         let payload = message.payload().ok_or_else(|| err("KAFKA_EMPTY_RECORD"))?;
         let frame = decode_frame(payload)?;
+        checkpoint::notice::validate(message.headers(), message.offset(), &frame)?;
         if frame.kind == "BEGIN" {
             self.position = Some(UnitPosition::from_begin(message.offset(), &frame));
         }
@@ -1501,6 +1517,7 @@ fn read_tail(
                 }
                 saw_committed_record = true;
                 let f = decode_frame(m.payload().ok_or_else(|| err("KAFKA_EMPTY_RECORD"))?)?;
+                checkpoint::notice::validate(m.headers(), m.offset(), &f)?;
                 if let Some(anchor) = warm.filter(|_| latest.is_none() && !assembler.in_progress())
                 {
                     let r = &anchor.unit.snapshot.reference;
