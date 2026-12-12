@@ -32,6 +32,16 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 能力版本 `xone-protocol-capabilities/42` 将 `pancake-v2` 的 ExactOut 范围标为 `WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH`。只有储备量的池仍可用于免地址估算。该范围不包含交易准备和广播。
 
+双地址 ExactOut 的 `FAST` 报价也会比较以下同链混合路线。两类池可按任意方向衔接，整单只采用一条 2–8 跳的简单路径，实际跳数受配置限制。
+
+| 链 | V2 池 | V3 池 |
+| --- | --- | --- |
+| Base | Aerodrome V2 波动池 | Uniswap V3 |
+| OP Mainnet | Velodrome V2 波动池 | Uniswap V3 |
+| BSC | 完整交换状态的 Pancake V2 | 普通 Pancake V3，不含 LM |
+
+两家工厂分别按链和协议校验，混合路线的 `factory` 为空。选中时，`quality.pathPolicy` 为两个协议标记 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。
+
 Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易回补的实时进度由 Parser 的 `history-status` 接口提供。
 
 正常报价和免地址估算的 `quality.retainedAllocationScope` 披露进入分配器的路径顺序摘要、路径数量、整数网格、有效拆单上限及评估额度。路径摘要使用域内 JSON 哈希计算 `["xone-retained-path-order/1", orderedCandidateEdges]`，方向和代币连续性一并纳入。报价质量中的截断标志说明这次计算是否完成该网格的评估。

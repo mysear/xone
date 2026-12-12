@@ -4,9 +4,9 @@ use xone_execution_plan::exact_out::{self as plan, ExactOutPlan, ENGINE};
 use xone_optimizer::exact_out::ExactOutAllocation;
 
 /// Recompute all pair labels when fee ranking replaces the original route set.
-pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 3] {
+pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 5] {
     use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
-    use xone_routing::exact_out::{funded_pancake_path, funded_volatile_path};
+    use xone_routing::exact_out::{funded_mixed_pair_v3_path, funded_pancake_path, funded_volatile_path};
 
     let routes = &plan.allocation.routes;
     let chain = &plan.context.chain_key;
@@ -28,11 +28,24 @@ pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'stati
             _ => "ORDERED_SINGLE_FACTORY_OBSERVED_BALANCES",
         }
     };
-    [
+    let v3 = "SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING";
+    let mut policies = [
         ("pancake-v2", pancake),
         (VOLATILE_PROFILE, volatile(VOLATILE_PROFILE)),
         (VELODROME_VOLATILE_PROFILE, volatile(VELODROME_VOLATILE_PROFILE)),
-    ]
+        ("uniswap-v3", v3),
+        ("pancake-v3", v3),
+    ];
+    if let [route] = routes.as_slice() {
+        if funded_mixed_pair_v3_path(chain, &route.edges) {
+            for (protocol, scope) in &mut policies {
+                if route.edges.iter().any(|edge| edge.protocol == *protocol) {
+                    *scope = "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING";
+                }
+            }
+        }
+    }
+    policies
 }
 
 pub(super) fn route_settlements(allocation: &ExactOutAllocation) -> Result<Value> {
@@ -646,7 +659,6 @@ impl Api {
             ("aerodrome-slipstream-context", "SINGLE_POOL_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"),
             ("raydium-cpmm-creator", "SINGLE_POOL_CLASSIC_SPL_CREATOR_FEES"),
             ("raydium-cpmm-legacy", "SINGLE_POOL_CLASSIC_SPL_PRE_CREATOR"),
-            ("uniswap-v3", "SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING"),
             ("uniswap-v4", "SINGLE_POOL_ZERO_HOOK_SINGLETON_CL_OUTPUT"),
             ("pancake-infinity-bin", "SINGLE_POOL_COMPLETE_BIN_TREE_OUTPUT"),
             ("pancake-infinity-cl", "SINGLE_POOL_ZERO_HOOK_SINGLETON_CL_OUTPUT"),
@@ -664,7 +676,6 @@ impl Api {
             ("balancer-v2-managed-breaker", "SINGLE_POOL_MANAGED_V2_BPT_AND_UNDERLYING_GIVEN_OUT"),
             ("balancer-v2-composable-regular", "SINGLE_POOL_COMPOSABLE_UNDERLYING_GIVEN_OUT"),
             ("balancer-v2-composable-v6", "SINGLE_POOL_COMPOSABLE_V6_BPT_AND_UNDERLYING_GIVEN_OUT"),
-            ("pancake-v3", "SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING"),
             ("raydium-clmm-static", "SINGLE_POOL_CLASSIC_SPL_EXACT_OUTPUT_SELECTED_FEE_TOKEN"),
             ("raydium-clmm-rewards", "SINGLE_POOL_CLASSIC_SPL_EXACT_OUTPUT_SELECTED_FEE_TOKEN"),
             ("raydium-clmm-token-fee", "SINGLE_POOL_CLASSIC_SPL_EXACT_OUTPUT_SELECTED_FEE_TOKEN"),

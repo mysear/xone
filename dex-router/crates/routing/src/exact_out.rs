@@ -146,6 +146,56 @@ pub fn mixed_v2_v3_path(edges: &[Edge]) -> bool {
     v2 && v3
 }
 
+/// These quotes have two separately pinned factories. They do not use the
+/// Uniswap V2-complete mixed executor or share its execution capability.
+pub fn funded_mixed_pair_v3_path(chain: &str, edges: &[Edge]) -> bool {
+    let v3 = match chain {
+        "evm:56" => "pancake-v3",
+        "evm:8453" | "evm:10" => "uniswap-v3",
+        _ => return false,
+    };
+    if !(2..=8).contains(&edges.len()) {
+        return false;
+    }
+    let mut pairs = 0;
+    for edge in edges {
+        if single_pair_profile(chain, &edge.protocol) {
+            pairs += 1;
+        } else if edge.protocol != v3 {
+            return false;
+        }
+    }
+    pairs > 0 && pairs < edges.len()
+}
+
+// Match the Go parser's provider_catalog_template.go V3 deployments.
+fn mixed_v3_deployment(chain: &str) -> Option<(&'static str, &'static str)> {
+    match chain {
+        "evm:56" => Some((
+            xone_domain::v3::PANCAKE_V3_BSC_FACTORY,
+            xone_domain::v3::PANCAKE_V3_BSC_FACTORY_SHA256,
+        )),
+        "evm:8453" => Some((
+            "0x33128a8fc17869897dce68ed026d694621f6fdfd",
+            "8545609892cc8d7d608dd4420ee110ab98448730570824fb029228e33846d28c",
+        )),
+        "evm:10" => Some((
+            "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+            "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572",
+        )),
+        _ => None,
+    }
+}
+
+pub fn mixed_pair_v3_factories(chain: &str) -> Option<(&'static str, &'static str)> {
+    let pair = if chain == "evm:56" {
+        xone_domain::v2_swap::PANCAKE_FACTORY
+    } else {
+        volatile_deployment(chain)?.0
+    };
+    Some((pair, mixed_v3_deployment(chain)?.0))
+}
+
 fn mixed_estimate_singleton(chain: &str, protocol: &str) -> bool {
     matches!(
         (chain, protocol),
@@ -810,8 +860,10 @@ fn replay_exact_out_attempt(
         return Err(err("EXACT_OUT_SOLANA_AMOUNT_WIDTH"));
     }
     crate::validate_orca_two_hop_edges(edges)?;
-    let mixed_v2_v3 = chain.is_some_and(|key| key.starts_with("evm:"))
-        && edges.len() <= 8 && mixed_v2_v3_path(edges);
+    let mixed_pair = chain.filter(|key| funds.is_some() && funded_mixed_pair_v3_path(key, edges));
+    let mixed_v2_v3 = mixed_pair.is_some()
+        || (chain.is_some_and(|key| key.starts_with("evm:"))
+            && edges.len() <= 8 && mixed_v2_v3_path(edges));
     let aerodrome_estimate = funds.is_none()
         && edges.iter().all(|edge| {
             matches!(
@@ -890,8 +942,9 @@ fn replay_exact_out_attempt(
     let pancake_hops = funds.is_some()
         && edges.len() > 1
         && chain.is_some_and(|key| funded_pancake_path(key, edges));
-    let funded_pair_hops = volatile_hops || pancake_hops;
+    let funded_pair_hops = volatile_hops || pancake_hops || mixed_pair.is_some();
     let mut pancake_bank = None;
+    let mut mixed_timestamp = None;
     let mut volatile_identity = None;
     for edge in edges {
         if !seen.insert(&edge.pool_id) {
@@ -915,23 +968,59 @@ fn replay_exact_out_attempt(
         {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if pancake_hops {
+        if let Some(key) = mixed_pair {
+            let (pair, v3) = mixed_pair_v3_factories(key)
+                .ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
+            let implementation = volatile_deployment(key).map(|(_, address)| address);
+            if pool.chain_key != key || pool.token0 >= pool.token1 {
+                return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+            }
+            for address in [&pool.pool_id, &pool.token0, &pool.token1] {
+                xone_domain::protocols::validate_address(address)?;
+                if address == xone_domain::singleton::ZERO_ADDRESS
+                    || address == pair
+                    || address == v3
+                    || Some(address.as_str()) == implementation
+                    || funds.is_some_and(|f| address.eq_ignore_ascii_case(f.sender)
+                        || address.eq_ignore_ascii_case(f.recipient))
+                {
+                    return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+                }
+            }
+            if !single_pair_profile(key, &pool.protocol) {
+                let state = pool.v3.as_ref().ok_or_else(|| err("V3_STATE_REQUIRED"))?;
+                if mixed_v3_deployment(key) != Some((state.factory.as_str(), state.factory_code_sha256.as_str()))
+                    || !state.implementation.is_empty()
+                {
+                    return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+                }
+                if let Some(oracle) = &state.oracle {
+                    if *mixed_timestamp.get_or_insert(oracle.bank_unix_timestamp) != oracle.bank_unix_timestamp {
+                        return Err(err("V3_ORACLE_SNAPSHOT_BANK"));
+                    }
+                }
+            }
+        }
+        if pancake_hops || (mixed_pair.is_some() && pool.protocol == "pancake-v2") {
             // Pool validation pins both code hashes, factory and token ordering.
             // Direct evaluator calls need the same block binding as Snapshot.
             let state = pool.v2.as_ref().and_then(|pair| pair.swap.as_ref())
                 .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
             let bank = (state.bank_block_number, &state.bank_block_hash, state.bank_unix_timestamp);
-            if *pancake_bank.get_or_insert(bank) != bank {
+            if *pancake_bank.get_or_insert(bank) != bank
+                || *mixed_timestamp.get_or_insert(state.bank_unix_timestamp) != state.bank_unix_timestamp
+            {
                 return Err(err("V2_SWAP_SNAPSHOT_BANK"));
             }
         }
-        if volatile_hops {
+        if volatile_hops || (mixed_pair.is_some() && pool.stable.is_some()) {
             let identity = volatile_family(pool)?;
             if *volatile_identity.get_or_insert(identity) != identity {
                 return Err(err("EXACT_OUT_PATH_PROTOCOL"));
             }
         }
-        if single_pair_profile(&pool.chain_key, &pool.protocol)
+        if mixed_pair.is_none()
+            && single_pair_profile(&pool.chain_key, &pool.protocol)
             && funds.is_some_and(|f| [f.sender, f.recipient].into_iter().any(|address| {
                 address.eq_ignore_ascii_case(&pool.token0) || address.eq_ignore_ascii_case(&pool.token1)
             }))
@@ -1088,7 +1177,9 @@ fn replay_exact_out_attempt(
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
         if mixed_v2_v3 {
-            let family_factory = if pool.protocol == xone_domain::v2_swap::PROFILE {
+            let family_factory = if pool.protocol == xone_domain::v2_swap::PROFILE
+                || single_pair_profile(&pool.chain_key, &pool.protocol)
+            {
                 &mut v2_factory
             } else {
                 &mut v3_factory

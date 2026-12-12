@@ -87,8 +87,38 @@ fn check_funded_pair_hop_limit(template: Pool) {
         pool.token1 = a.max(b).into();
         pools.push(pool);
     }
-    let path = edges(&pools, &tokens);
-    let state: BTreeMap<_, _> = pools.into_iter().map(|p| (p.pool_id.clone(), p)).collect();
+    check_pair_path_replay(&pools, &tokens, false);
+    // Replace two interior hops so either endpoint can still be a Pair.
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-exact-out.json")).unwrap();
+    let mut concentrated: Pool = serde_json::from_value(fixture["cases"][0]["pool"].clone()).unwrap();
+    concentrated.chain_key = template.chain_key.clone();
+    let v3 = concentrated.v3.as_mut().unwrap();
+    if template.has_pancake_v2_swap() {
+        v3.factory = xone_domain::v3::PANCAKE_V3_BSC_FACTORY.into();
+        v3.factory_code_sha256 = xone_domain::v3::PANCAKE_V3_BSC_FACTORY_SHA256.into();
+    } else {
+        v3.factory = "0x33128a8fc17869897dce68ed026d694621f6fdfd".into();
+        v3.factory_code_sha256 =
+            "8545609892cc8d7d608dd4420ee110ab98448730570824fb029228e33846d28c".into();
+    }
+    if template.has_pancake_v2_swap() {
+        concentrated.protocol = "pancake-v3".into();
+        concentrated.adapter_version = "pancake-v3/core-1".into();
+    }
+    for index in [2, 5] {
+        concentrated.pool_id = pools[index].pool_id.clone();
+        concentrated.token0 = pools[index].token0.clone();
+        concentrated.token1 = pools[index].token1.clone();
+        pools[index] = concentrated.clone();
+    }
+    check_pair_path_replay(&pools, &tokens, true);
+}
+
+fn check_pair_path_replay(pools: &[Pool], tokens: &[serde_json::Value], mixed_v3: bool) {
+    let template = &pools[0];
+    let path = edges(pools, tokens);
+    let state: BTreeMap<_, _> = pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect();
     let funds = Funds {
         sender: "0x0000000000000000000000000000000000000051",
         recipient: "0x0000000000000000000000000000000000000052",
@@ -100,9 +130,17 @@ fn check_funded_pair_hop_limit(template: Pool) {
             xone_routing::exact_out::evaluate_path(&mut trial, window, &output, funds).unwrap();
         assert_eq!(quote.amounts.len(), 9);
         assert_eq!(quote.amount_out, output);
+        assert_eq!(quote.factory.is_empty(), mixed_v3);
+        assert_eq!(
+            xone_routing::exact_out::split_family(window, true, |id| state.get(id)).is_none(),
+            mixed_v3
+        );
         if template.has_pancake_v2_swap() {
             for edge in window {
                 let pair = &trial[&edge.pool_id];
+                if pair.v3.is_some() {
+                    continue;
+                }
                 let swap = pair.v2.as_ref().unwrap().swap.as_ref().unwrap();
                 assert_eq!(swap.raw_balance0, pair.reserve0);
                 assert_eq!(swap.raw_balance1, pair.reserve1);
