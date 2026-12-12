@@ -44,6 +44,23 @@ python3.11 "$tools/grid_parity.py" "$out/evm.json" "$XONE_GRID_REPORTS" "$out/pa
 
 V2 用池合约检查报价与相邻一个原子单位的成交边界。V3 用池合约执行带符号的交换量，核对回调与余额。两者使用本地标准代币模型。LFJ 只调用池的 `getSwapIn` 和 `getSwapOut`。结果仅适用于固定历史输入，不证明真实代币转账、当前流动性或主网交易执行。
 
+### Solana 本地 Bank 原协议金额对照
+
+使用上面生成的 `bank.json` 和同一槽 296 的快照。在仓库根目录用已缓存的依赖离线构建三个参考程序。需要 Rust 1.90.0 和 Python 3.11。
+
+```sh
+python3.11 integration/tools/ci/solana-advanced-build.py &&
+CARGO_TARGET_DIR="$PWD/integration/.runtime/raydium-reference/target" \
+  rustup run 1.90.0 cargo build --locked --offline \
+  --manifest-path integration/tools/reference/raydium-cpmm/Cargo.toml &&
+python3.11 integration/tools/acceptance/bank_grid_parity.py "$out/bank.json" \
+  "$XONE_LOCAL_BANK_REPORTS/restarted-snapshot.json" "$out/native.json" &&
+python3.11 integration/tools/acceptance/bank_grid_test.py "$out/bank.json" \
+  "$XONE_LOCAL_BANK_REPORTS/restarted-snapshot.json"
+```
+
+固定请求、快照和视图通过摘要绑定。ExactIn 从输入逐跳向后计算，ExactOut 从目标输出逐跳反推。报告保存参考程序和调用输入、结果的摘要，核对 12 个单池格与 4 条双跳路径的各段金额和模拟金库增减。覆盖 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools。仅验证本地原生数学，未执行 SBF、CPI 或代币程序，不计入主网 64 格。
+
 ## 逐链状态年龄上限
 
 三个服务的配置文件都支持在 `chains` 的单条链上填写 `max_state_age_ms`。单位为毫秒，取值为 1 到 315360000000 的整数。省略时沿用全局值，显式填写 `null` 或 0 会导致配置校验失败。
