@@ -199,14 +199,26 @@ fn evaluate_allocation_candidate(
         proposals.len() > 1
             && xone_routing::exact_out::uses_bsc_lm_paths(proposals.iter().map(|p| p.edges.as_slice()))
     });
+    let slipstream_split = funds.filter(|_| {
+        proposals.len() > 1
+            && pools.first().is_some_and(|p| p.chain_key == "evm:8453")
+            && xone_routing::exact_out::uses_base_slipstream_paths(
+                proposals.iter().map(|p| p.edges.as_slice())
+            )
+    });
     let pair_chain = match family {
         _ if lm_split.is_some() => Some("evm:56".to_owned()),
+        _ if slipstream_split.is_some() => Some("evm:8453".to_owned()),
         SplitFamily::General | SplitFamily::DeployedV3(_) => None,
         SplitFamily::PancakeV2 => Some("evm:56".to_owned()),
         SplitFamily::Volatile { chain, .. } => Some(chain.to_owned()),
     };
     if let Some(funds) = lm_split {
         xone_routing::exact_out::validate_bsc_lm_combination(
+            &state, proposals.iter().flat_map(|p| &p.edges), funds,
+        )?;
+    } else if let Some(funds) = slipstream_split {
+        xone_routing::exact_out::validate_base_slipstream_combination(
             &state, proposals.iter().flat_map(|p| &p.edges), funds,
         )?;
     } else if let Some(chain) = pair_chain.as_deref() {
@@ -360,7 +372,9 @@ fn common_family<'a>(
 /// V2 has one pair per token set. V3 has one pool per fee tier, checked
 /// against the snapshot at replay since route edges do not carry fees.
 pub fn validate_pair_split(chain: &str, routes: &[ExactOutPathQuote]) -> Result<()> {
+    use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
     use xone_routing::exact_out::{
+        base_slipstream_deployment_address, BASE_SLIPSTREAM_FACTORY,
         deployed_v3_path, funded_mixed_pair_v3_path, funded_pancake_path, funded_volatile_path,
         mixed_pair_v3_factories, single_pair_profile, volatile_deployment,
     };
@@ -369,9 +383,12 @@ pub fn validate_pair_split(chain: &str, routes: &[ExactOutPathQuote]) -> Result<
     let implementation = volatile_deployment(chain).map(|(_, address)| address);
     let has_v3 = routes.iter().flat_map(|route| &route.edges)
         .any(|edge| !single_pair_profile(chain, &edge.protocol));
+    let has_slipstream = routes.iter().flat_map(|route| &route.edges)
+        .any(|edge| edge.protocol == SLIPSTREAM);
     let invalid = |address: &str| {
         address == xone_domain::singleton::ZERO_ADDRESS || address == factory
             || (has_v3 && address == v3) || Some(address) == implementation
+            || (has_slipstream && base_slipstream_deployment_address(address))
     };
     let mut paths = BTreeSet::new();
     let mut pairs = BTreeMap::new();
@@ -381,7 +398,13 @@ pub fn validate_pair_split(chain: &str, routes: &[ExactOutPathQuote]) -> Result<
         let expected = if funded_mixed_pair_v3_path(chain, &route.edges) {
             ""
         } else if deployed_v3_path(chain, &route.edges) {
-            v3
+            if route.edges.iter().all(|e| e.protocol == SLIPSTREAM) {
+                BASE_SLIPSTREAM_FACTORY
+            } else if route.edges.iter().any(|e| e.protocol == SLIPSTREAM) {
+                ""
+            } else {
+                v3
+            }
         } else if funded_volatile_path(chain, &route.edges) || funded_pancake_path(chain, &route.edges) {
             factory
         } else {

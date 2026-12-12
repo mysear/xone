@@ -4,7 +4,7 @@ use xone_execution_plan::exact_out::{self as plan, ExactOutPlan, ENGINE};
 use xone_optimizer::exact_out::ExactOutAllocation;
 
 /// Recompute all pair labels when fee ranking replaces the original route set.
-pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 6] {
+pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 7] {
     use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
     use xone_routing::exact_out::{funded_pancake_path, funded_volatile_path};
 
@@ -36,8 +36,15 @@ pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'stati
         ("uniswap-v3", v3),
         ("pancake-v3", v3),
         (xone_domain::pancake_bsc_lm::PROFILE, "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
+        (xone_domain::slipstream_context::PROFILE, "SINGLE_POOL_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"),
     ];
-    let label = if plan::uses_pair_and_v3(chain, &plan.allocation) {
+    let label = if plan::uses_base_slipstream_paths(chain, &plan.allocation) {
+        if routes.len() > 1 {
+            "BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"
+        } else {
+            "BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"
+        }
+    } else if plan::uses_pair_and_v3(chain, &plan.allocation) {
         if routes.len() > 1 {
             "MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING"
         } else {
@@ -667,7 +674,6 @@ impl Api {
             ("pancake-v1", "WALLET_FREE_SIMPLE_PATH"),
             ("pancake-v3-lm-context", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("aerodrome-slipstream", "WALLET_FREE_SINGLE_POOL_OR_BASE_MIXED_SIMPLE_PATH"),
-            ("aerodrome-slipstream-context", "SINGLE_POOL_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"),
             ("raydium-cpmm-creator", "SINGLE_POOL_CLASSIC_SPL_CREATOR_FEES"),
             ("raydium-cpmm-legacy", "SINGLE_POOL_CLASSIC_SPL_PRE_CREATOR"),
             ("uniswap-v4", "SINGLE_POOL_ZERO_HOOK_SINGLETON_CL_OUTPUT"),

@@ -194,6 +194,108 @@ fn independent_lm_and_uniswap_v3_legs_retain_general_split_support() {
 }
 
 #[test]
+fn funded_base_slipstream_paths_carry_origin_fees_rewards_and_observations() {
+    use xone_routing::exact_out::{evaluate_path, BASE_SLIPSTREAM_FACTORY};
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/slipstream-exact-out.json"
+    )).unwrap();
+    // Bind synthetic routes to the Base deployment without changing curve,
+    // reward, fee or observation inputs in the original contract vectors.
+    let bound = |value: &serde_json::Value| {
+        let mut pool: Pool = serde_json::from_value(value.clone()).unwrap();
+        pool.chain_key = "evm:8453".into();
+        let s = pool.slipstream_context.as_mut().unwrap();
+        s.core.factory = BASE_SLIPSTREAM_FACTORY.into();
+        s.core.factory_code_sha256 = "29a4d3127bb351bd76ca8a358395d1fab8e78e412e2a6bd126b929fe848354b6".into();
+        s.core.implementation = "0xec8e5342b19977b4ef8892e02d8daecfa1315831".into();
+        s.core.code_sha256 = "7fa75bb1ddfc1d399be748d957471bb8246b0bc09e19dd057b666eecb1dd93c2".into();
+        s.swap_fee_module.factory = BASE_SLIPSTREAM_FACTORY.into();
+        s.unstaked_fee_module.factory = BASE_SLIPSTREAM_FACTORY.into();
+        pool
+    };
+    let address = |id: u32| format!("0x{id:040x}");
+    let recipient = address(52);
+    let funds = Funds { sender: vectors["deployment"]["sender"].as_str().unwrap(), recipient: &recipient };
+    let mut checked = 0;
+    for seq in vectors["sequences"].as_array().unwrap() {
+        let shared = bound(&seq["pool"]);
+        let (mid, buy) = if seq["steps"][0]["zero_for_one"] == true {
+            (&shared.token0, &shared.token1)
+        } else {
+            (&shared.token1, &shared.token0)
+        };
+        // Two ordered fills of a single Base pool are still a valid legacy
+        // order. Cross-factory split validation would reject the repeated path.
+        let one = std::slice::from_ref(&shared);
+        let direct = path_edges(one, &serde_json::json!([mid, buy]));
+        let mut target = Amount::zero();
+        let mut paid = Amount::zero();
+        let repeated = [0usize, 1].map(|i| {
+            let step = &seq["steps"][i];
+            let amount_out: Amount = serde_json::from_value(step["target_output"].clone()).unwrap();
+            let consumed: Amount = serde_json::from_value(step["consumed_in"].clone()).unwrap();
+            target.0 += &amount_out.0;
+            paid.0 += consumed.0;
+            ExactOutProposal { edges: direct.clone(), amount_out }
+        });
+        let filled = evaluate_allocation(one, &repeated, &target, &paid, funds).unwrap();
+        assert_eq!(filled.routes.len(), 2);
+        assert_eq!(filled.required_input, paid);
+        assert!(!xone_routing::exact_out::uses_base_slipstream_paths(
+            filled.routes.iter().map(|r| r.edges.as_slice())
+        ));
+        let prefix = |id, a: String, b: String| {
+            let mut pool = shared.clone();
+            pool.pool_id = address(id);
+            pool.token0 = a;
+            pool.token1 = b;
+            let s = pool.slipstream_context.as_mut().unwrap();
+            s.gauge = address(id + 100);
+            s.voter_gauge = s.gauge.clone();
+            pool
+        };
+        let pools = vec![
+            prefix(101, address(1), mid.clone()),
+            prefix(102, address(1), address(2)),
+            prefix(103, address(2), mid.clone()),
+            prefix(104, address(2), address(3)),
+            prefix(105, address(3), mid.clone()),
+            shared.clone(),
+        ];
+        let mut state = pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect::<BTreeMap<_, _>>();
+        let mut proposals = Vec::new();
+        let mut total = Amount::zero();
+        let mut input = Amount::zero();
+        for (i, tokens) in [
+            serde_json::json!([address(1), mid, buy]),
+            serde_json::json!([address(1), address(2), mid, buy]),
+            serde_json::json!([address(1), address(2), address(3), mid, buy]),
+        ].iter().enumerate() {
+            let step = &seq["steps"][i];
+            let edges = path_edges(&pools, tokens);
+            let amount_out: Amount = serde_json::from_value(step["target_output"].clone()).unwrap();
+            let quote = evaluate_path(&mut state, &edges, &amount_out, funds).unwrap();
+            assert_eq!(quote.factory, BASE_SLIPSTREAM_FACTORY);
+            assert_eq!(quote.amounts[edges.len()-1].to_string(), step["consumed_in"]);
+            assert_eq!(state[&shared.pool_id], bound(&step["expected_pool"]));
+            total.0 += &amount_out.0;
+            input.0 += &quote.amount_in.0;
+            proposals.push(ExactOutProposal { edges, amount_out });
+            checked += 1;
+        }
+        let run = |pools: &[Pool]| evaluate_allocation(pools, &proposals, &total, &input, funds);
+        assert_eq!(run(&pools).unwrap().required_input, input);
+        let mut invalid = pools.clone();
+        invalid[0].slipstream_context.as_mut().unwrap().block_number += 1;
+        assert_eq!(run(&invalid).unwrap_err().0, "SLIPSTREAM_SNAPSHOT_BANK");
+        let mut invalid = pools.clone();
+        invalid[0].slipstream_context.as_mut().unwrap().nft = shared.pool_id.clone();
+        assert_eq!(run(&invalid).unwrap_err().0, "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS");
+    }
+    assert_eq!(checked, 12);
+}
+
+#[test]
 fn funded_shared_bsc_lm_replays_original_exact_out_ledger_after_each_prefix() {
     use xone_domain::{v2_swap, v3};
     use xone_routing::exact_out::evaluate_path;

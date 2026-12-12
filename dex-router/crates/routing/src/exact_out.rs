@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
+use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 
 pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V61";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
@@ -146,7 +147,7 @@ pub fn mixed_v2_v3_path(edges: &[Edge]) -> bool {
     v2 && v3
 }
 
-/// These quotes have two separately pinned factories. They do not use the
+/// These quotes have separately pinned factories. They do not use the
 /// Uniswap V2-complete mixed executor or share its execution capability.
 pub fn funded_mixed_pair_v3_path(chain: &str, edges: &[Edge]) -> bool {
     if !(2..=8).contains(&edges.len()) {
@@ -273,7 +274,8 @@ fn volatile_family(pool: &Pool) -> Result<crate::SplitFamily<'_>> {
 
 fn deployed_v3_profile(chain: &str, protocol: &str) -> bool {
     matches!((chain, protocol),
-        ("evm:56", "pancake-v3" | BSC_LM) | ("evm:8453" | "evm:10", "uniswap-v3"))
+        ("evm:56", "pancake-v3" | BSC_LM) | ("evm:8453" | "evm:10", "uniswap-v3")
+            | ("evm:8453", SLIPSTREAM))
 }
 
 pub fn deployed_v3_path(chain: &str, edges: &[Edge]) -> bool {
@@ -283,6 +285,117 @@ pub fn deployed_v3_path(chain: &str, edges: &[Edge]) -> bool {
 
 const BSC_CHEF: &str = "0x556b9306565093c855aea9ae92a594704c2cd59e";
 const BSC_CHEF_CODE: &str = "00995b24b10370a4827f027d75a5e670dd0fba0e2bf67da3d39f718bced9e217";
+
+// Keep these identities aligned with the Go parser's slipstream_state_proof.go.
+pub const BASE_SLIPSTREAM_FACTORY: &str = "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a";
+const BASE_SLIPSTREAM_IMPLEMENTATION: &str = "0xec8e5342b19977b4ef8892e02d8daecfa1315831";
+const BASE_SLIPSTREAM_VOTER: &str = "0x16613524e02ad97edfef371bc883f2f5d6c480a5";
+
+pub fn base_slipstream_deployment_address(address: &str) -> bool {
+    matches!(address, BASE_SLIPSTREAM_FACTORY | BASE_SLIPSTREAM_IMPLEMENTATION | BASE_SLIPSTREAM_VOTER)
+}
+
+/// Repeated single-hop fills of one pool retain the original policy, even
+/// when the order also has unrelated General legs.
+pub fn uses_base_slipstream_paths<'a>(paths: impl Iterator<Item = &'a [Edge]>) -> bool {
+    let (mut context, mut peer) = (None, false);
+    for edges in paths {
+        for edge in edges {
+            match edge.protocol.as_str() {
+                SLIPSTREAM => {
+                    if edges.len() > 1 || *context.get_or_insert(&edge.pool_id) != &edge.pool_id {
+                        return true;
+                    }
+                }
+                xone_protocol_math::aerodrome::VOLATILE_PROFILE | "uniswap-v3" => peer = true,
+                _ => {}
+            }
+        }
+    }
+    context.is_some() && peer
+}
+
+fn deployed_slipstream(pool: &Pool) -> bool {
+    pool.chain_key == "evm:8453" && pool.token0 < pool.token1 && pool.token_behavior == "standard"
+        && pool.slipstream_context.as_ref().is_some_and(|s| {
+            s.core.factory == BASE_SLIPSTREAM_FACTORY
+                && s.core.factory_code_sha256 == "29a4d3127bb351bd76ca8a358395d1fab8e78e412e2a6bd126b929fe848354b6"
+                && s.core.implementation == BASE_SLIPSTREAM_IMPLEMENTATION
+                && s.core.implementation_code_sha256 == "32b6a58cda63ff463603ed87921decc25b2be3345e39314005a5c818df3e984a"
+                && s.core.code_sha256 == "7fa75bb1ddfc1d399be748d957471bb8246b0bc09e19dd057b666eecb1dd93c2"
+                && s.factory_voter == BASE_SLIPSTREAM_VOTER
+        })
+}
+
+/// Domain validation binds the pool key by tick spacing (not the dynamic
+/// swap fee) and the shared module facts. Also bind disjoint routes to one
+/// bank and prevent one route's token or pool from aliasing another's roles.
+pub fn validate_base_slipstream_combination<'a>(
+    pools: &BTreeMap<String, Pool>,
+    edges: impl Iterator<Item = &'a Edge>,
+    funds: Funds<'_>,
+) -> Result<()> {
+    let chain = "evm:8453";
+    let (pair, implementation) = volatile_deployment(chain).ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
+    let (uni, _) = mixed_v3_deployment(chain).ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
+    let mut internal = BTreeSet::from([pair, implementation, uni, BASE_SLIPSTREAM_FACTORY,
+        BASE_SLIPSTREAM_IMPLEMENTATION, BASE_SLIPSTREAM_VOTER]);
+    let mut ids = BTreeSet::new();
+    let mut tokens = BTreeSet::new();
+    let mut tiers = BTreeSet::new();
+    let mut bank = None;
+    let mut timestamp = None;
+    for edge in edges {
+        let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        if pool.chain_key != chain || edge.protocol != pool.protocol {
+            return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+        }
+        if !ids.insert(pool.pool_id.as_str()) {
+            continue;
+        }
+        for address in [&pool.pool_id, &pool.token0, &pool.token1] {
+            xone_domain::protocols::validate_address(address)?;
+            if address == xone_domain::singleton::ZERO_ADDRESS {
+                return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+            }
+        }
+        tokens.extend([pool.token0.as_str(), pool.token1.as_str()]);
+        if single_pair_profile(chain, &pool.protocol) {
+            volatile_family(pool)?;
+            continue;
+        }
+        if !deployed_v3_profile(chain, &pool.protocol) || !deployed_v3(pool) {
+            return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+        }
+        if let Some(s) = &pool.slipstream_context {
+            internal.extend([s.swap_fee_module.address.as_str(), s.unstaked_fee_module.address.as_str(),
+                s.factory_registry.as_str(), s.gauge.as_str(), s.voter_gauge.as_str(), s.nft.as_str()]);
+            let snapshot = (s.block_number, &s.block_hash, s.timestamp);
+            if *bank.get_or_insert(snapshot) != snapshot
+                || *timestamp.get_or_insert(s.timestamp) != s.timestamp
+            {
+                return Err(err("SLIPSTREAM_SNAPSHOT_BANK"));
+            }
+        } else {
+            if !tiers.insert((&pool.token0, &pool.token1, pool.fee_numerator)) {
+                return Err(err("EXACT_OUT_INVALID_PAIR_SPLIT"));
+            }
+            if let Some(oracle) = pool.v3.as_ref().and_then(|v| v.oracle.as_ref()) {
+                if *timestamp.get_or_insert(oracle.bank_unix_timestamp) != oracle.bank_unix_timestamp {
+                    return Err(err("V3_ORACLE_SNAPSHOT_BANK"));
+                }
+            }
+        }
+    }
+    if !tokens.is_disjoint(&internal) || !ids.is_disjoint(&internal) || !tokens.is_disjoint(&ids)
+        || internal.iter().chain(&tokens).chain(&ids).any(|address| {
+            address.eq_ignore_ascii_case(funds.sender) || address.eq_ignore_ascii_case(funds.recipient)
+        })
+    {
+        return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+    }
+    Ok(())
+}
 
 /// Independent one-hop LM legs retain General compatibility unless the
 /// order also uses a Pancake V2 or plain Pancake V3 deployment.
@@ -302,6 +415,9 @@ pub fn uses_bsc_lm_paths<'a>(paths: impl Iterator<Item = &'a [Edge]>) -> bool {
 }
 
 fn deployed_v3(pool: &Pool) -> bool {
+    if pool.protocol == SLIPSTREAM {
+        return deployed_slipstream(pool);
+    }
     let core = if pool.protocol == BSC_LM {
         pool.pancake_bsc_lm.as_ref().map(|s| &s.ledger)
             .filter(|s| s.master_chef.address == BSC_CHEF && s.master_chef.code_sha256 == BSC_CHEF_CODE)
@@ -416,7 +532,7 @@ pub fn split_family<'a>(
     }
     let pair = edges.iter().any(|edge| edge.protocol == "pancake-v2"
         || xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol));
-    if !pair && !edges.iter().all(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3" | BSC_LM)) {
+    if !pair && !edges.iter().all(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3" | BSC_LM | SLIPSTREAM)) {
         return Some(SplitFamily::General);
     }
     let fallback = (!pair).then_some(SplitFamily::General);
@@ -1011,6 +1127,12 @@ fn replay_exact_out_attempt(
     if let Some(funds) = funds.filter(|_| lm_hops) {
         validate_bsc_lm_combination(&pools, edges.iter(), funds)?;
     }
+    let slipstream_hops = funds.is_some() && edges.len() > 1 && chain == Some("evm:8453")
+        && edges.iter().any(|e| e.protocol == SLIPSTREAM)
+        && (mixed_pair.is_some() || deployed_v3_path("evm:8453", edges));
+    if let Some(funds) = funds.filter(|_| slipstream_hops) {
+        validate_base_slipstream_combination(&pools, edges.iter(), funds)?;
+    }
     let mixed_v2_v3 = mixed_pair.is_some()
         || (chain.is_some_and(|key| key.starts_with("evm:"))
             && edges.len() <= 8 && mixed_v2_v3_path(edges));
@@ -1092,7 +1214,7 @@ fn replay_exact_out_attempt(
     let pancake_hops = funds.is_some()
         && edges.len() > 1
         && chain.is_some_and(|key| funded_pancake_path(key, edges));
-    let funded_pair_hops = volatile_hops || pancake_hops || mixed_pair.is_some() || lm_hops;
+    let funded_pair_hops = volatile_hops || pancake_hops || mixed_pair.is_some() || lm_hops || slipstream_hops;
     let mut pancake_bank = None;
     let mut mixed_timestamp = None;
     let mut volatile_identity = None;
@@ -1118,7 +1240,7 @@ fn replay_exact_out_attempt(
         {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if let Some(key) = mixed_pair.filter(|_| !lm_hops) {
+        if let Some(key) = mixed_pair.filter(|_| !lm_hops && !slipstream_hops) {
             let (pair, v3) = mixed_pair_v3_factories(key)
                 .ok_or_else(|| err("EXACT_OUT_PATH_PROTOCOL"))?;
             let implementation = volatile_deployment(key).map(|(_, address)| address);
@@ -1217,7 +1339,8 @@ fn replay_exact_out_attempt(
             || xone_domain::raydium::adapter(&pool.protocol).is_some()
                 && !launch_solana_estimate
                 && !atomic_solana
-            || pool.protocol == xone_domain::slipstream_context::PROFILE
+            || pool.protocol == SLIPSTREAM
+                && !slipstream_hops
                 && !aerodrome_estimate
                 && !launch_evm_estimate
             || pool.protocol == xone_domain::lfj::PROFILE && !launch_evm_estimate)
@@ -1260,6 +1383,7 @@ fn replay_exact_out_attempt(
             && !launch_evm_estimate
             && !mixed_v2_v3
             && !lm_hops
+            && !slipstream_hops
             && edges.iter().any(|e| e.protocol != pool.protocol)
         {
             return Err(err("EXACT_OUT_V3_PATH_FAMILY_UNSUPPORTED"));
@@ -1325,7 +1449,11 @@ fn replay_exact_out_attempt(
         } else {
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
-        if mixed_v2_v3 {
+        if slipstream_hops {
+            // Each factory was pinned above. A single route may use both
+            // Slipstream and Uniswap V3 in addition to a volatile pair.
+            factory = Some(if factory.is_some_and(|f| f != current) { "" } else { current });
+        } else if mixed_v2_v3 {
             let family_factory = if pool.protocol == xone_domain::v2_swap::PROFILE
                 || single_pair_profile(&pool.chain_key, &pool.protocol)
             {

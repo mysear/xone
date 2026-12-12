@@ -1502,6 +1502,14 @@ BSC 双地址 ExactOut 可将 Pancake V3 LM 与完整 Pancake V2、普通 Pancak
 
 [统一回归与修复后复验](integration/artifacts/local/quote-round157.bQIyJk/summary.json)共 59 组 438 项通过，22 项默认忽略，另单独执行上述归档回放通过。独立复审、专项验收、三服务契约和 11 项 Python 检查通过。补齐状态的 56 份 EVM 计划与离线 VM 一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，合并正常进程回放后为 50/56。下一步推进 Base Slipstream 上下文池组合报价，现场验收统一后补。
 
+### 最佳兑换量第二十九轮（2026-12-12）
+
+Base 双地址 ExactOut 可组合 Slipstream 上下文池、Uniswap V3 和 Aerodrome V2 波动池。支持双向多跳、有序拆单和共享池连续复算。动态费用绑定调用者，初选和费用重排披露最终路径范围。独立复审发现的同池重复单跳误拒已修复。4 组合约向量逐笔核对 12 次共享池状态更新，覆盖费用、奖励和预言机观测。
+
+[同块拆单](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)使用 Base 区块 63180533 的 WETH/USDC 两池归档，从同块原件计算 Uniswap V3 工厂代码哈希。[离线 VM](integration/tools/acceptance/grid_base_split.py)按计划逐笔核对。买入 1500 USDC 时拆单需 902086695030525672 wei，最佳单路需 902166038383335893 wei，少付 79343352810221 wei，未计交易费用。买入 2000 USDC 时两笔拆单共 1202840485560765327 wei，均与 VM 一致。Uniswap V3 全额单路缺观测槽 `0x1573` 证明，该目标仅核对拆单，未验证相对单路节省额。回调和代币账本使用离线测试合约，未签名或广播。
+
+[统一回归](integration/artifacts/local/quote-round158.A2EU4k/bsuite158.log)共 64 组 455 项通过、23 项默认忽略。[修复后复验](integration/artifacts/local/quote-round158.A2EU4k/ffinalsuite158.log)19 组 261 项通过，另单独执行两项归档用例。独立复审与专项验收通过。补齐状态的 56 份计划与 EVM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，合并正常进程回放为 50/56。下一步推进 Avalanche LFJ 与 Uniswap V3 组合报价，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

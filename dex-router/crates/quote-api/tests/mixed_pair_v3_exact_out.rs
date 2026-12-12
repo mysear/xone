@@ -23,6 +23,16 @@ fn api(pools: Vec<Pool>) -> Api {
 }
 
 fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
+    let snapshot = baseline(&pools[0].chain_key);
+    configured_snapshot(snapshot, pools, splits, parts)
+}
+
+fn configured_snapshot(
+    mut snapshot: Snapshot,
+    pools: Vec<Pool>,
+    splits: usize,
+    parts: usize,
+) -> Api {
     let chain = &pools[0].chain_key;
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     cfg.token = "mixed-pair-v3-regression".into();
@@ -32,12 +42,17 @@ fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
     cfg.config.routing.split_parts = parts;
     cfg.config.api.quote_timeout_ms = 30000;
     let api = Api::new(cfg).unwrap();
-    let mut snapshot = baseline(chain);
     if let Some(state) = pools.iter().find_map(|p| p.pancake_bsc_lm.as_ref()) {
         let block = &mut snapshot.reference.block;
         block.number_or_slot = state.ledger.block_number;
         block.hash.clone_from(&state.ledger.block_hash);
         block.timestamp_ms = state.ledger.timestamp * 1000;
+    }
+    if let Some(state) = pools.iter().find_map(|p| p.slipstream_context.as_ref()) {
+        let block = &mut snapshot.reference.block;
+        block.number_or_slot = state.block_number;
+        block.hash.clone_from(&state.block_hash);
+        block.timestamp_ms = state.timestamp * 1000;
     }
     snapshot.reference.scope_hash = scope_hash(&pools).unwrap();
     let mut versions: Vec<_> = pools.iter().map(|p| &p.adapter_version).collect();
@@ -218,7 +233,7 @@ fn check_plan(req: &Value, q: &Value, factory: &str) {
         chain_key: req["chainKey"].as_str().unwrap().into(),
         sell_token: req["sellToken"].as_str().unwrap().into(),
         buy_token: req["buyToken"].as_str().unwrap().into(),
-        caller: address(51),
+        caller: req["caller"].as_str().unwrap().into(),
         recipient: address(52),
         deadline_ms: 1,
         slippage_bps: 0,
@@ -240,6 +255,7 @@ fn check_plan(req: &Value, q: &Value, factory: &str) {
             let route = &mut bad.routes[0];
             match change {
                 0 => route.edges[branch].pool_id = other.edges[branch].pool_id.clone(),
+                1 if route.factory == other.factory => route.factory = factory.into(),
                 1 => route.factory = other.factory.clone(),
                 2 => route.edges[branch].zero_for_one = !route.edges[branch].zero_for_one,
                 3 => route.edges[branch].pool_id = factory.into(),
@@ -277,10 +293,16 @@ fn check_plan(req: &Value, q: &Value, factory: &str) {
 
 // Single price interval, both directions. Round the price movement first,
 // then round the input delta and finally gross up for the pool fee.
-fn lm_input(pool: &Pool, reverse: bool, out: u64) -> u64 {
+fn concentrated_input(pool: &Pool, reverse: bool, out: u64) -> u64 {
     use num_bigint::BigUint;
     use num_traits::ToPrimitive;
-    let core = &pool.pancake_bsc_lm.as_ref().unwrap().ledger.core;
+    let (core, fee) = if let Some(state) = &pool.slipstream_context {
+        (&state.core, u64::from(state.view_swap_fee))
+    } else if let Some(state) = &pool.pancake_bsc_lm {
+        (&state.ledger.core, pool.fee_numerator)
+    } else {
+        (pool.v3.as_ref().unwrap(), pool.fee_numerator)
+    };
     let price = &core.sqrt_price_x96.0;
     let liquidity = &core.liquidity.0;
     let q = BigUint::from(1u8) << 96usize;
@@ -293,29 +315,68 @@ fn lm_input(pool: &Pool, reverse: bool, out: u64) -> u64 {
         let delta = ceil(&q * out, liquidity);
         ceil(&scaled * &delta, &(price * (price - &delta)))
     };
-    (net.to_u64().unwrap() * 1_000_000).div_ceil(1_000_000 - pool.fee_numerator)
+    (u128::from(net.to_u64().unwrap()) * 1_000_000)
+        .div_ceil(u128::from(1_000_000 - fee))
+        .try_into()
+        .unwrap()
 }
 
-async fn check_lm_path(lm: Pool, peer: Pool) {
-    let pair = peer.v2.is_some();
-    let path = api(vec![lm.clone(), peer.clone()]);
+const BASE: &str = "evm:8453";
+const SLIP_FACTORY: &str = "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a";
+const SLIP_ORDERED: &str = "BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING";
+
+fn slipstream() -> Pool {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/slipstream-exact-out.json"
+    ))
+    .unwrap();
+    // Keep the contract's dynamic fee, observations and ledger. Rebind
+    // the local deployment and identities for synthetic Base path tests.
+    let mut pool: Pool = serde_json::from_value(corpus["cases"][72]["pool"].clone()).unwrap();
+    pool.chain_key = BASE.into();
+    pool.token0 = address(10);
+    pool.token1 = address(20);
+    let state = pool.slipstream_context.as_mut().unwrap();
+    state.core.implementation = "0xec8e5342b19977b4ef8892e02d8daecfa1315831".into();
+    state.core.code_sha256 =
+        "7fa75bb1ddfc1d399be748d957471bb8246b0bc09e19dd057b666eecb1dd93c2".into();
+    state.core.factory = SLIP_FACTORY.into();
+    state.core.factory_code_sha256 =
+        "29a4d3127bb351bd76ca8a358395d1fab8e78e412e2a6bd126b929fe848354b6".into();
+    state.swap_fee_module.factory = SLIP_FACTORY.into();
+    state.unstaked_fee_module.factory = SLIP_FACTORY.into();
+    state.view_origin = address(51);
+    state.origins[0].origin = address(51);
+    assert_eq!(state.view_swap_fee, 100);
+    pool
+}
+
+async fn check_context_path(first: Pool, peer: Pool) {
+    let chain = &first.chain_key;
+    let pair = peer.v2.is_some() || peer.stable.is_some();
+    let path = api(vec![first.clone(), peer.clone()]);
     let peer_input = |reverse, out| {
         if pair {
-            pair_input("evm:56", reverse, out)
+            pair_input(chain, reverse, out)
+        } else if peer.slipstream_context.is_some() {
+            concentrated_input(&peer, reverse, out)
         } else {
             v3_input(out)
         }
     };
     for reverse in [false, true] {
-        let mut req = request("evm:56", reverse);
-        req[if reverse { "buyToken" } else { "sellToken" }] = json!(lm.token0);
+        let mut req = request(chain, reverse);
+        if let Some(state) = &first.slipstream_context {
+            req["caller"] = json!(state.view_origin);
+        }
+        req[if reverse { "buyToken" } else { "sellToken" }] = json!(first.token0);
         req[if reverse { "sellToken" } else { "buyToken" }] = json!(peer.token1);
         let (input, mid) = if reverse {
-            let mid = lm_input(&lm, true, 1000);
+            let mid = concentrated_input(&first, true, 1000);
             (peer_input(true, mid), mid)
         } else {
             let mid = peer_input(false, 1000);
-            (lm_input(&lm, false, mid), mid)
+            (concentrated_input(&first, false, mid), mid)
         };
         req["maxSellAmount"] = json!(input.to_string());
         let quote = path
@@ -329,15 +390,26 @@ async fn check_lm_path(lm: Pool, peer: Pool) {
             route["amounts"],
             json!([input.to_string(), mid.to_string(), "1000"])
         );
-        assert_eq!(route["edges"][usize::from(reverse)]["pool_id"], lm.pool_id);
-        let policy = if pair {
+        assert_eq!(
+            route["edges"][usize::from(reverse)]["pool_id"],
+            first.pool_id
+        );
+        let policy = if first.slipstream_context.is_some() {
+            if peer.slipstream_context.is_some() {
+                assert_eq!(route["factory"], SLIP_FACTORY);
+            } else {
+                assert_eq!(route["factory"], "");
+                check_plan(&req, &quote, SLIP_FACTORY);
+            }
+            "BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"
+        } else if pair {
             check_plan(&req, &quote, v3::PANCAKE_V3_BSC_FACTORY);
             POLICY
         } else {
             assert_eq!(route["factory"], v3::PANCAKE_V3_BSC_FACTORY);
             "SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING"
         };
-        for protocol in [&lm.protocol, &peer.protocol] {
+        for protocol in [&first.protocol, &peer.protocol] {
             assert_eq!(quote["quality"]["pathPolicy"][protocol.as_str()], policy);
         }
         req["maxSellAmount"] = json!((input - 1).to_string());
@@ -352,14 +424,217 @@ async fn check_lm_path(lm: Pool, peer: Pool) {
 }
 
 #[tokio::test]
+async fn base_slipstream_paths_match_both_directions_and_all_peers() {
+    let [mut pair, cl] = pools(BASE);
+    pair.token0 = address(20);
+    pair.token1 = address(30);
+    let first = slipstream();
+    let mut other = first.clone();
+    other.pool_id = address(105);
+    other.token0 = address(20);
+    other.token1 = address(30);
+    let state = other.slipstream_context.as_mut().unwrap();
+    state.gauge = address(106);
+    state.voter_gauge = address(106);
+    for peer in [pair, cl, other] {
+        check_context_path(first.clone(), peer).await;
+    }
+}
+
+#[tokio::test]
+async fn base_slipstream_rejects_unknown_origin_bad_code_and_aliases() {
+    let [_, cl] = pools(BASE);
+    for change in 0..5 {
+        let mut first = slipstream();
+        let mut req = request(BASE, false);
+        let state = first.slipstream_context.as_mut().unwrap();
+        match change {
+            0 => req["caller"] = json!(address(53)),
+            1 => state.core.factory_code_sha256 = "f".repeat(64),
+            2 => state.core.implementation_code_sha256 = "f".repeat(64),
+            3 => state.core.code_sha256 = "f".repeat(64),
+            _ => req["recipient"] = json!(state.swap_fee_module.address),
+        }
+        assert!(
+            api(vec![first, cl.clone()])
+                .quote_exact_out(serde_json::from_value(req).unwrap())
+                .await
+                .is_err(),
+            "change {change}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires XONE_GRID_REPORTS and XONE_BASE_PRESTATE from Base 63180533"]
+async fn archived_base_slipstream_and_uniswap_v3_beat_both_single_routes() {
+    use sha2::{Digest, Sha256};
+    let prestate: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("XONE_BASE_PRESTATE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let load = |name: &str| -> (Pool, Value) {
+        let path = std::path::PathBuf::from(std::env::var_os("XONE_GRID_REPORTS").unwrap())
+            .join(name)
+            .join("report.json");
+        let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let body = &report["parser_baseline"]["body"];
+        let block = &body["reference"]["block"];
+        assert_eq!(block["number_or_slot"], 63180533);
+        assert_eq!(block["hash"], prestate["expected_block_hash"]);
+        (
+            serde_json::from_value(body["pools"][0].clone()).unwrap(),
+            block.clone(),
+        )
+    };
+    let (first, block) = load("base-aerodrome-slipstream");
+    let (mut other, other_block) = load("base-uniswap-v3");
+    assert_eq!(block, other_block);
+    let mut snapshot = baseline(BASE);
+    snapshot.reference.block = serde_json::from_value(block.clone()).unwrap();
+    assert_eq!(
+        (&first.token0, &first.token1),
+        (&other.token0, &other.token1)
+    );
+    let core = other.v3.as_mut().unwrap();
+    let factory = prestate["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["address"] == core.factory)
+        .unwrap();
+    let code = hex::decode(
+        factory["code"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("0x")
+            .unwrap(),
+    )
+    .unwrap();
+    let digest = hex::encode(Sha256::digest(code));
+    assert!(core.factory_code_sha256.is_empty() || core.factory_code_sha256 == digest);
+    core.factory_code_sha256 = digest;
+    let api = configured_snapshot(snapshot, vec![first.clone(), other.clone()], 2, 8);
+    for (target, expected, output) in [
+        (
+            1_500_000_000,
+            902_087_142_039_194_866,
+            "XONE_BASE_SPLIT_OUTPUT",
+        ),
+        (
+            2_000_000_000,
+            1_202_841_621_317_102_098,
+            "XONE_BASE_LARGE_OUTPUT",
+        ),
+    ] {
+        verify_base_split(&api, [&first, &other], &block, target, expected, output).await;
+    }
+}
+
+async fn verify_base_split(
+    api: &Api,
+    [first, other]: [&Pool; 2],
+    block: &Value,
+    target: u64,
+    expected: u64,
+    output: &str,
+) {
+    let mut req = request(BASE, false);
+    req["caller"] = json!(first.slipstream_context.as_ref().unwrap().view_origin);
+    req["sellToken"] = json!(first.token0);
+    req["buyToken"] = json!(first.token1);
+    req["buyAmount"] = json!(target.to_string());
+    req["maxSellAmount"] = json!("2000000000000000000");
+    let price = |pool, amount| concentrated_input(pool, false, amount);
+    // All allocations stay inside the first initialized tick interval.
+    let grid = (0..=8)
+        .map(|k| {
+            let amount = target * k / 8;
+            price(first, amount) + price(other, target - amount)
+        })
+        .min()
+        .unwrap();
+    assert_eq!(grid, expected);
+    assert!(grid < price(first, target).min(price(other, target)));
+    let quote = api
+        .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(&quote["snapshotRef"]["block"], block);
+    let routes = quote["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2);
+    let (mut total, mut paid) = (0, 0);
+    for pool in [first, other] {
+        let route = routes
+            .iter()
+            .find(|r| r["edges"][0]["pool_id"] == pool.pool_id)
+            .unwrap();
+        let out = route["amount_out"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let input = price(pool, out);
+        assert_eq!(route["amount_in"], input.to_string());
+        assert_eq!(
+            quote["quality"]["pathPolicy"][pool.protocol.as_str()],
+            SLIP_ORDERED
+        );
+        paid += input;
+        total += out;
+    }
+    assert_eq!(total, target);
+    assert!(paid <= grid);
+    assert_eq!(quote["requiredSellAmount"], paid.to_string());
+    println!("Base 63180533: {paid} WETH atoms for {target} USDC atoms");
+    if let Some(path) = std::env::var_os(output) {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let id = quote["quoteId"].as_str().unwrap();
+        let response = api
+            .handler()
+            .oneshot(
+                Request::get(format!("/internal/quotes/{id}/evidence"))
+                    .header("authorization", format!("Bearer {}", api.config.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let evidence: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(evidence["quote"], quote);
+        assert_eq!(evidence["expired"], false);
+        assert_eq!(evidence["snapshot_valid"], true);
+        assert_eq!(evidence["price_current"], true);
+        assert!(evidence["execution_plan"].is_object());
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer(
+            file,
+            &json!({"request":req,"response":quote,"plan":evidence["execution_plan"]}),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn bsc_lm_paths_match_integer_deltas_with_both_pancake_peers() {
     let lm = bsc_lm();
     let [mut pair, cl] = pools("evm:56");
     pair.token0 = address(20);
     pair.token1 = address(30);
     align_pair(&mut pair, &lm);
-    check_lm_path(lm.clone(), pair).await;
-    check_lm_path(lm, cl).await;
+    check_context_path(lm.clone(), pair).await;
+    check_context_path(lm, cl).await;
 }
 
 #[tokio::test]
@@ -407,7 +682,7 @@ async fn archived_bsc_lm_with_synthetic_pair() {
     pair.token0.clone_from(&lm.token1);
     pair.token1 = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1".into();
     align_pair(&mut pair, &lm);
-    check_lm_path(lm, pair).await;
+    check_context_path(lm, pair).await;
 }
 
 #[tokio::test]
@@ -684,13 +959,13 @@ async fn mixed_splits_match_atomic_oracle_for_each_order_and_shared_market() {
             (Shared::Pair, false),
             (Shared::Concentrated, false),
         ];
-        if chain == "evm:56" {
-            // At this size both 500 and 3000 ppm round to one fee unit.
-            // The balanced LM variant has even more liquidity, so the
+        if matches!(chain, "evm:56" | BASE) {
+            // At this size 100, 500 and 3000 ppm round to one fee unit.
+            // Both contextual variants have higher liquidity, so the
             // same out+2 replay applies to both visits to the shared pool.
             cases.push((Shared::Concentrated, true));
         }
-        for (shared, use_lm) in cases {
+        for (shared, contextual) in cases {
             for reverse in [false, true] {
                 let bsc = chain == "evm:56";
                 let mut best = u64::MAX;
@@ -709,12 +984,19 @@ async fn mixed_splits_match_atomic_oracle_for_each_order_and_shared_market() {
                 }
                 assert!(best < single, "{chain} {shared:?} {reverse}");
                 let mut pools = split_pools(chain, shared, reverse);
-                if use_lm {
+                let use_slip = contextual && chain == BASE;
+                if use_slip {
+                    pools[2] = slipstream();
+                } else if contextual {
                     let lm = bsc_lm();
                     align_pair(&mut pools[0], &lm);
                     pools[2] = lm;
                 }
-                let factory = pools[1].v3.as_ref().unwrap().factory.clone();
+                let factory = if use_slip {
+                    SLIP_FACTORY.into()
+                } else {
+                    pools[1].v3.as_ref().unwrap().factory.clone()
+                };
                 let pair = pools[0].protocol.clone();
                 let protocols: Vec<_> = pools.iter().map(|p| p.protocol.clone()).collect();
                 let api = configured(pools, 2, 40);
@@ -756,7 +1038,11 @@ async fn mixed_splits_match_atomic_oracle_for_each_order_and_shared_market() {
                 for protocol in protocols {
                     assert_eq!(
                         quality["pathPolicy"][protocol.as_str()],
-                        "MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING"
+                        if use_slip {
+                            SLIP_ORDERED
+                        } else {
+                            "MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING"
+                        }
                     );
                 }
                 assert_eq!(quality["allocationSearch"]["exhaustiveWithinGrid"], true);

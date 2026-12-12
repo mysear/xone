@@ -138,15 +138,24 @@ pub fn validate_candidate(context: &Context, allocation: &ExactOutAllocation, sn
 pub fn uses_pair_and_v3(chain: &str, allocation: &ExactOutAllocation) -> bool {
     let edges = || allocation.routes.iter().flat_map(|route| &route.edges);
     edges().any(|edge| xone_routing::exact_out::single_pair_profile(chain, &edge.protocol))
-        && edges().any(|edge| matches!(
-            edge.protocol.as_str(),
-            "uniswap-v3" | "pancake-v3" | xone_domain::pancake_bsc_lm::PROFILE
-        ))
+        && edges().any(|edge| {
+            matches!(
+                edge.protocol.as_str(),
+                "uniswap-v3" | "pancake-v3" | xone_domain::pancake_bsc_lm::PROFILE
+            ) || (chain == "evm:8453" && edge.protocol == xone_domain::slipstream_context::PROFILE)
+        })
 }
 
 /// Standalone LM pools retain their original single-pool deployment policy.
 pub fn uses_bsc_lm_paths(allocation: &ExactOutAllocation) -> bool {
     xone_routing::exact_out::uses_bsc_lm_paths(allocation.routes.iter().map(|r| r.edges.as_slice()))
+}
+
+pub fn uses_base_slipstream_paths(chain: &str, allocation: &ExactOutAllocation) -> bool {
+    chain == "evm:8453"
+        && xone_routing::exact_out::uses_base_slipstream_paths(
+            allocation.routes.iter().map(|r| r.edges.as_slice()),
+        )
 }
 
 fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &SnapshotRef) -> Result<Amount> {
@@ -215,10 +224,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     let mut targeted = BigUint::from(0u8);
     let pair_v3_order = uses_pair_and_v3(&context.chain_key, allocation);
     let lm_order = uses_bsc_lm_paths(allocation);
+    let slipstream_order = uses_base_slipstream_paths(&context.chain_key, allocation);
     if lm_order && context.chain_key != "evm:56" {
         return Err(err("EXACT_OUT_INVALID_PLAN"));
     }
-    let strict_v3_order = pair_v3_order || lm_order;
+    let strict_v3_order = pair_v3_order || lm_order || slipstream_order;
     for route in &allocation.routes {
         let trident = route
             .edges
@@ -342,6 +352,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                         ))
                         || ((managed_pool(&edge.protocol)
                             || curve
+                            || (!slipstream_order && edge.protocol == xone_domain::slipstream_context::PROFILE)
                             || xone_domain::orca::supports_swap_profile(&edge.protocol)
                             || matches!(
                                 edge.protocol.as_str(),
@@ -357,7 +368,6 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                                     | "balancer-v2-composable-regular"
                                     | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
                                     | xone_domain::pancake_lm::PROFILE
-                                    | xone_domain::slipstream_context::PROFILE
                                     | xone_domain::lfj::PROFILE
                                     | xone_domain::meteora::PROFILE
                                     | xone_domain::meteora_token2022::PROFILE
@@ -404,8 +414,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         {
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
-        // Only a mixed route omits its factory. Both deployments are reserved
-        // across the whole order, including pure V2 and pure V3 branches.
+        // Reserve deployment addresses across the order, including pure branches.
         let mixed_pair_v3 = xone_routing::exact_out::funded_mixed_pair_v3_path(
             &context.chain_key,
             &route.edges,
@@ -417,6 +426,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 .map(|(_, address)| address);
             let deployment = |address: &str| {
                 address == pair || address == v3 || Some(address) == implementation
+                    || (slipstream_order && xone_routing::exact_out::base_slipstream_deployment_address(address))
             };
             if route.tokens.iter().any(|token| {
                 token == xone_domain::singleton::ZERO_ADDRESS || deployment(token)
@@ -517,13 +527,18 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 }
             }
         }
-        let mixed_v2_v3 = mixed_pair_v3 || (!solana && route.edges.len() <= 8
-            && xone_routing::exact_out::mixed_v2_v3_path(&route.edges));
+        // Slipstream and Uniswap V3 use separate factories even without a V2 hop.
+        let mixed_factories = mixed_pair_v3
+            || (slipstream_order
+                && route.edges.iter().any(|e| e.protocol == xone_domain::slipstream_context::PROFILE)
+                && route.edges.iter().any(|e| e.protocol == "uniswap-v3"))
+            || (!solana && route.edges.len() <= 8
+                && xone_routing::exact_out::mixed_v2_v3_path(&route.edges));
         if route
             .edges
             .iter()
             .any(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3"))
-            && !mixed_v2_v3
+            && !mixed_factories
             && !(lm_order && xone_routing::exact_out::deployed_v3_path(&context.chain_key, &route.edges))
             && (solana
                 || route
@@ -655,7 +670,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         for token in &route.tokens {
             validate_chain_address(&context.chain_key, token)?;
         }
-        if mixed_v2_v3 {
+        if mixed_factories {
             if !route.factory.is_empty() {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
             }
@@ -667,7 +682,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     }
     // Per-route validation above binds the chain, token sequence and accounts.
     // Reuse the optimizer's cross-route identities for independently built plans.
-    if lm_order
+    if lm_order || slipstream_order
         || (allocation.routes.len() > 1
             && allocation.routes.iter().flat_map(|r| &r.edges).any(|edge| {
                 xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol)
