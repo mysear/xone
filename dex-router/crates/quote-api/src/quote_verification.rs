@@ -116,7 +116,13 @@ impl<'a> VerifiedRouteScope<'a> {
     }
 }
 
-pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<String> {
+pub(super) fn bind_quote_id(identity: Value, quote: &mut Value) -> Result<String> {
+    let id = quote_id(identity, quote)?;
+    quote["quoteId"] = id.clone().into();
+    Ok(id)
+}
+
+pub(super) fn quote_id(mut identity: Value, quote: &Value) -> Result<String> {
     let bad = || err("QUOTE_EXECUTION_BINDING_MISMATCH");
     let plan_hash = quote["planHash"].as_str().filter(|hash| !hash.is_empty()).ok_or_else(bad)?;
     if identity["plan_hash"] != plan_hash || identity["request_hash"] != quote["requestHash"]
@@ -124,8 +130,10 @@ pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<St
     {
         return Err(bad());
     }
+    let binding_hash = quote["executionBindingHash"].as_str().filter(|s| !s.is_empty()).ok_or_else(bad)?;
+    identity["execution_binding_hash"] = binding_hash.into();
     let exact_out = quote["kind"] == "EXACT_OUT";
-    let mut settlement_basis = &*quote;
+    let mut settlement_basis = quote;
     if let Some(selected) = quote.get("executionSelectionHash") {
         let selection = &quote["quality"]["costRanking"]["executionSelection"];
         if !selected.is_string()
@@ -185,7 +193,6 @@ pub(super) fn bind_quote_id(mut identity: Value, quote: &mut Value) -> Result<St
     } else {
         digest
     };
-    quote["quoteId"] = id.clone().into();
     Ok(id)
 }
 
@@ -198,7 +205,7 @@ fn settlement_quote(kind: &str) -> Value {
         super::exact_in_settlement_hash("same plan", &settlements)
     }.unwrap();
     json!({
-        "kind":kind,"planHash":"same plan","requestHash":"same request",
+        "kind":kind,"planHash":"same plan","requestHash":"same request","executionBindingHash":"bound",
         "validity":{"expiresAtMs":1000},
         "routeSettlements":settlements,"routeSettlementHash":digest,
     })
@@ -211,6 +218,7 @@ fn quote_ids_bind_the_final_selection_for_both_amount_directions() {
         let mut ordered = settlement_quote(kind);
         let ordered_id = bind_quote_id(identity.clone(), &mut ordered).unwrap();
         let mut with_settlement = identity.clone();
+        with_settlement["execution_binding_hash"] = ordered["executionBindingHash"].clone();
         with_settlement["route_settlement_hash"] = ordered["routeSettlementHash"].clone();
         assert_eq!(ordered_id, format!("{prefix}{}", hash(&with_settlement).unwrap()));
         let mut shared = ordered.clone();

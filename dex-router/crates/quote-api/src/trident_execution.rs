@@ -242,6 +242,7 @@ pub(super) async fn build(
         Ok(())
     };
     check()?;
+    super::execution_binding::verify(id, view, context, plan_hash, response)?;
     api.check_cached_state_policy(view, response, deadline)
         .await?;
     let chain = api

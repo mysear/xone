@@ -68,6 +68,8 @@ try{
    assert.equal(raw.status(),200,JSON.stringify(estimate));
    assert.equal(estimate.estimateOnly,true);
    assert.equal(estimate.quoteId,undefined);
+   assert.equal(estimate.executionBinding,undefined);
+   assert.equal(estimate.executionBindingHash,undefined);
    const body=raw.request().postDataJSON();
    assert.equal(body.caller,undefined);
    assert.equal(body.recipient,undefined);
@@ -105,6 +107,9 @@ try{
   assert.equal(q.observedHead,null);
   assert.equal(q.finality,'UNKNOWN');
   const details=await page.innerText('#result');
+  assert(details.includes('执行绑定：xone-execution-binding/1 · '+q.executionBindingHash));
+  assert(details.includes('执行顺序：1.1 '+q.executionBinding.steps[0].poolId));
+  assert(details.includes('池适配器：'+q.executionBinding.steps[0].protocol+' · '+q.executionBinding.steps[0].adapterVersion));
   assert(details.includes('响应时快照年龄：'+q.stateAgeMs+' 毫秒'));
   assert(details.includes('链头观测：未请求'));
   assert(details.includes('报价到期时间：'+new Date(q.validity.expiresAtMs).toISOString()));
@@ -112,6 +117,22 @@ try{
   const downloaded=page.waitForEvent('download');await page.click('#downloadButton');const download=await downloaded;const destination=path.join(output,`${kind}-download.json`);await download.saveAs(destination);assert.deepEqual(JSON.parse(await readFile(destination,'utf8')),prep);report.checks.push(`${kind}_download_preserves_rpc_and_unsigned_commitments`);
   await writeFile(path.join(output,`${kind}-preparation.json`),JSON.stringify(prep,null,2)+'\n');
   await page.screenshot({path:path.join(output,`${kind}-complete.png`),fullPage:true});
+  // The response with an altered digest must not reach transaction preparation.
+  const changedBinding=route=>route.request().method()==='POST'
+    ? route.fulfill({status:200,headers:{'access-control-allow-origin':origin},json:{...q,executionBindingHash:'0'.repeat(64)}})
+    : route.continue();
+  await page.route(info.api+'/v1/quotes',changedBinding);
+  const sent=[];
+  const track=req=>{if(req.method()==='POST')sent.push(new URL(req.url()).pathname);};
+  page.on('request',track);
+  await page.click('#prepareButton');
+  await page.locator('#preparation').filter({hasText:'交易计划与请求、执行顺序或费用不一致'}).waitFor();
+  assert.deepEqual(sent,['/v1/quotes']);
+  assert(await page.isDisabled('#downloadButton'));
+  assert(!(await page.innerText('#result')).includes(q.quoteId));
+  page.off('request',track);
+  await page.unroute(info.api+'/v1/quotes',changedBinding);
+  (report.simulatedBinding??=[]).push(kind+'_reject_changed_execution_binding');
   // This loopback RPC harness has no independent simulation worker.
   const posts=[];
   const recordPost=req=>{if(req.method()==='POST')posts.push(new URL(req.url()).pathname);};

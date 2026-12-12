@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use tower::ServiceExt;
 use xone_domain::{hash, scope_hash, Amount, Pool, Snapshot};
 use xone_quote_api::Api;
+#[path = "support/balancer_exact_out_grid.rs"]
+mod balancer_exact_out_grid;
 const MAX: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 fn corpus() -> Value {
     serde_json::from_slice(
@@ -235,7 +237,7 @@ async fn managed_snapshot_http_non_primary_pairs_choose_best_grid_and_revoke_old
         let req = request(&pair, &grid["target"], json!(MAX));
         let (status, q) = call(&api, "/v1/quote-exact-out", req).await;
         assert_eq!(status, StatusCode::OK, "{q}");
-        assert_eq!(q["requiredSellAmount"], grid["bestRequiredInput"]);
+        balancer_exact_out_grid::check(grid, &pools, &pair, &q);
         let id = q["quoteId"].as_str().unwrap();
         install(&api, &mut snapshot, pools, &grid["block"]);
         let (_, e) = call(

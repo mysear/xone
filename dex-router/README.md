@@ -54,6 +54,16 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 `chainFeeCompleteness` 标明费用覆盖范围，`rankingApplied` 标明该费用是否参与选路。`valuationTimestampMs` 表示折算时点，原币同单位计算时为 `null`。没有可信的目标币折算依据时，`feeAdjustedAmount` 为 `null`。可在 `costs` 查看已有的原币费用与证据。独立仿真成功本身不能证明费用覆盖完整。
 
+### 核对最终选中的兑换方案
+
+有地址的 ExactIn、ExactOut 报价在选路及费用比较结束后生成 `executionBinding`，版本为 `xone-execution-binding/1`。它记录调用者、收款人、买卖币种、最终成交量、退款、成交限额、到期时间和报价视图。免地址估算没有此字段。
+
+- `steps` 按最终返回的 `routes` 和每条路线内的跳序展开。`routeIndex`、`hopIndex` 从 0 开始。重复访问同一物理池会保留每一次访问。共享方案的依赖关系见原始路线中的 `inputFromSteps` 和 `poolStateFromSteps`。
+- `touchedPoolIds` 和 `allowedProtocols` 按首次出现顺序去重，只列该方案实际使用的池和协议。每一步的 `adapterVersion` 指已提交池的协议适配器版本，`protocolViewId` 标识对应的协议视图。交易编码器、已部署执行合约和签名资格仍需在构建或准备时核实。
+- `routesHash`、`costsHash` 分别覆盖报价原始的 `routes`、`costs`。未能计价的费用仍按原有覆盖范围披露。共享方案同时保留基础 `planHash` 和最终 `executionSelectionHash`。
+
+按 `xone_domain::hash` 的规范 JSON 计算 SHA-256 得到 `executionBindingHash`，以 `execution_binding_hash` 参与报价编号计算。缓存命中时变化的快照年龄不参与该摘要。核对时还应与本次请求和当前协议视图逐项比对。摘要本身不能证明链上成交、费用完整性或签名授权。
+
 ### 核对成功报价的状态与期限
 
 在线报价和免地址估算的 `stateAgeMs` 表示响应时快照距离当前时间的毫秒数。缓存命中时重新计算，不能据此延长报价。没有独立最终性证明时，`finality` 为 `UNKNOWN`。即使独立执行仿真成功或观测到链头，也不能据此推断最终性。

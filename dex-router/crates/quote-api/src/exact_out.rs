@@ -300,15 +300,18 @@ impl Api {
             let cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
             let clock_ms = now_ms();
             cache
-                .values()
-                .find(|c| {
+                .iter()
+                .find(|(_, c)| {
                     c.request_hash == request_hash
                         && c.expires > clock_ms
                         && c.view.is_valid()
                         && crate::state_policy::can_reuse_quote(&c.response)
                 })
-                .map(|c| {
+                .map(|(id, c)| {
                     (
+                        id.clone(),
+                        c.plan.context.clone(),
+                        c.plan.plan_hash.clone(),
                         c.view.clone(),
                         c.expires,
                         c.response.clone(),
@@ -316,7 +319,8 @@ impl Api {
                     )
                 })
         };
-        if let Some((cached_view, expires, mut response, evidence)) = existing {
+        if let Some((id, context, plan_hash, cached_view, expires, mut response, evidence)) = existing {
+            super::execution_binding::verify(&id, &cached_view, &context, &plan_hash, &response)?;
             let _verification_permit = verified_backend
                 .as_ref()
                 .map(|_| self.acquire_quote_capacity(&request.chain_key))
@@ -902,6 +906,7 @@ impl Api {
         cost_fallback::publish_amount(&mut cached.response, &cached.plan.context.sell_token)?;
         super::quote_budget::publish(&mut cached.response["quality"]);
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
+        super::execution_binding::publish(&view, &cached.plan.context, &mut cached.response)?;
         let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;
         self.apply_state_policy(
             &view,

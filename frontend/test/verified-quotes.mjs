@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows} from '../src/model.js';
+import {executionBindingMatches,parseQuoteResponse,quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows} from '../src/model.js';
 
 const roots = process.argv.slice(2);
 assert.ok(roots.length, 'Usage: node frontend/test/verified-quotes.mjs <dir> [<dir> ...]');
@@ -10,10 +10,33 @@ const totals = {quotes:0, shared:0, mismatchesRejected:0};
 
 async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
-  const quote = await read('verified-quote.json');
+  const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const build = await read('verified-build.json');
   const request = {kind, verification:'VERIFIED'};
   const {request: fields} = await read('unified-verification.json');
+  const binding=quote.executionBinding;
+  // Archived verified responses carry protocol views but no live /quote-options.
+  const chain={chainKey:fields.chainKey,viewId:quote.quoteViewId,
+    pools:binding.steps.map(step=>({...step,available:true})),
+    protocolViews:binding.steps.map(step=>({...step,viewId:step.protocolViewId,ready:true}))};
+  const matches=q=>executionBindingMatches({...fields,kind},q,chain);
+  assert.ok(await matches(quote),dir);
+  const depth=quote.routeKind==='SHARED_DAG' ? 4 : 3;
+  assert.ok(await executionBindingMatches({...fields,kind,constraints:{maxHops:depth}},quote,chain),dir);
+  for (const limits of [{slippageBps:0},{constraints:{maxHops:depth-1}}]) {
+    assert.equal(await executionBindingMatches({...fields,kind,...limits},quote,chain),false,dir);
+    totals.mismatchesRejected++;
+  }
+  for (const change of [
+    {executionBindingHash:'0'.repeat(64)}, {quoteId:'0'.repeat(64)},
+    {executionBinding:{...binding,recipient:'wrong'}},
+    {executionBinding:{...binding,steps:binding.steps.toReversed()}},
+    {routes:quote.routes.toReversed()},
+    {costs:{...quote.costs,payerNetNativeDebit:'-1'}},
+  ]) {
+    assert.equal(await matches({...quote,...change}),false,dir);
+    totals.mismatchesRejected++;
+  }
   assert.ok(quoteFeesMatch({...fields, kind}, quote), dir);
   const proof = quote.verification;
   assert.ok(quoteVerificationMatches(request, quote), dir);

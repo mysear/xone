@@ -187,6 +187,7 @@ pub(super) async fn build(api: &Api, id: &str, deadline: Instant) -> Result<Opti
         Ok(())
     };
     check()?;
+    super::execution_binding::verify(id, view, context, plan_hash, quote)?;
     api.check_cached_state_policy(view, quote, deadline).await?;
     let chain = api
         .config

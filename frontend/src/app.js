@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-freshness';
+import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=execution-binding';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -327,6 +327,8 @@ async function fetchQuote(fields, controller) {
     if (!quoteVerificationMatches(fields,quote)) throw new Error('报价类型或验证证据与请求不一致');
     if (!quoteFreshnessMatches(fields,quote)) throw new Error('快照年龄、链头观测或有效范围与请求不一致');
     if (!quoteFeesMatch(fields,quote)) throw new Error('报价费用、计价币种或金额与当前方案不一致');
+    if (!await executionBindingMatches(fields,quote,chain())) throw new Error('交易计划与请求、执行顺序或费用不一致');
+    controller.signal.throwIfAborted();
     return quote;
   } catch (e) {
     if (e.message==='QUOTE_HEAD_UNAVAILABLE') throw new Error('无法核对解析节点的链头（QUOTE_HEAD_UNAVAILABLE），请稍后重试。');
@@ -409,7 +411,7 @@ function renderQuote(q) {
       details.push(['未尝试的单路线', allocation.unattemptedSingleRoutes]);
     }
   }
-  if (!q.estimateOnly) details.push(['Quote ID',q.quoteId],['计划哈希',q.planHash],['最小到账',q.minBuyAmount],['验证',q.verification?.level],...quoteFundingRows(q));
+  if (!q.estimateOnly) details.push(['Quote ID',q.quoteId],['计划哈希',q.planHash],...executionBindingRows(q),['最小到账',q.minBuyAmount],['验证',q.verification?.level],...quoteFundingRows(q));
   $('resultHeading').textContent=q.estimateOnly?'兑换量估算':'交易报价';
   $('result').className='';
   $('result').innerHTML=`<div class="metric-grid"><div class="metric"><span>${q.estimateOnly?'预计买入数量':'买入数量'}（最小单位）</span><strong data-testid="buy-amount">${esc(q.grossBuyAmount||q.buyAmount||'—')}</strong></div><div class="metric"><span>${q.estimateOnly?'预计卖出数量':'报价消耗输入'}（最小单位）</span><strong data-testid="sell-amount">${esc(q.requiredSellAmount||q.consumedIn||'—')}</strong></div></div><h3>${routeHeading}（${routes.length} ${routeCount}）</h3>${routes.map((r,i)=>{const settlement=q.routeSettlements?.find(entry=>entry.routeIndex===i);

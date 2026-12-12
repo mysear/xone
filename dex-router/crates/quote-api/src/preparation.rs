@@ -298,6 +298,7 @@ pub(super) fn check_ordered_quote(
     {
         return Err(err("QUOTE_EXECUTION_BINDING_MISMATCH"));
     }
+    super::execution_binding::verify(id, cached.view(), cached.context(), cached.plan_hash(), q)?;
     api.check_quote_prices(q)
 }
 
@@ -363,6 +364,20 @@ async fn ordered_preparation_rejects_changed_quote_and_shared_selection() {
         let id = quote["quoteId"].as_str().unwrap();
         let selected = select(&api, id).unwrap();
         check_ordered_quote(&api, id, &selected).unwrap();
+        // A locally self-consistent manifest still cannot replace the one
+        // committed by the original quote ID.
+        let mut resealed = selected.clone();
+        let response = match &mut resealed {
+            local_simulation::Selection::ExactIn(c) => &mut c.response,
+            local_simulation::Selection::ExactOut(c) => &mut c.response,
+        };
+        response["costs"]["gasNative"] = "123456".into();
+        super::execution_binding::publish(selected.view(), selected.context(), response).unwrap();
+        assert_ne!(response["executionBindingHash"], quote["executionBindingHash"]);
+        assert_eq!(
+            check_ordered_quote(&api, id, &resealed).unwrap_err().0,
+            "QUOTE_EXECUTION_BINDING_MISMATCH"
+        );
         let mut stale = selected.clone();
         match &mut stale {
             local_simulation::Selection::ExactIn(c) => c.plan.economic_policy_hash.clear(),
@@ -374,6 +389,10 @@ async fn ordered_preparation_rejects_changed_quote_and_shared_selection() {
         );
         for field in [
             "quoteViewId",
+            "executionBinding",
+            "executionBindingHash",
+            "protocolViewIds",
+            "routes",
             "snapshotRef",
             "requestHash",
             "planHash",

@@ -15,7 +15,9 @@ const budget = 2n * total;
 function digest(value) {
   const json = JSON.stringify(value, (_, v) => v && typeof v === 'object' && !Array.isArray(v)
     ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
-  return createHash('sha256').update(json).digest('hex');
+  const canonical = json.replace(/[<>&\u2028\u2029]/g, ch =>
+    '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+  return createHash('sha256').update(canonical).digest('hex');
 }
 
 // Router02 computes each path's amounts before swapping. The next path
@@ -132,8 +134,25 @@ function checkRow(binding, reference, policyHash, row, index) {
   const domain = exactOut ? 'exact-out-route-settlement/v1' : 'exact-in-route-settlement/v1';
   assert.equal(q.routeSettlementHash, digest([domain, q.planHash, settlements]));
   assert.match(q.requestHash, /^[0-9a-f]{64}$/);
+  const steps = ids.flatMap((leg, routeIndex) => leg.map((poolId, hopIndex) => {
+    const {protocol, adapter_version:adapterVersion} = pools.find(pool => pool.pool_id === poolId);
+    const protocolViewId = q.protocolViewIds[protocol + '@' + adapterVersion];
+    assert.match(protocolViewId, /^[0-9a-f]{64}$/);
+    return {routeIndex, hopIndex, poolId, protocol, adapterVersion, protocolViewId};
+  }));
+  const execution = {
+    version:'xone-execution-binding/1', chainKey:chain, mode:kind, planHash:p.plan_hash,
+    executionSelectionHash:null, requestHash:q.requestHash, quoteViewId:q.quoteViewId,
+    expiresAtMs:deadline, caller, recipient, sellToken:sell, buyToken:buy,
+    consumedIn:spent, grossBuyAmount:received, minBuyAmount:p.min_buy_amount,
+    maxSellAmount:exactOut ? p.max_sell_amount : null, refund:'0',
+    allowedProtocols:[...new Set(steps.map(step => step.protocol))],
+    touchedPoolIds:[...new Set(ids.flat())], steps, routesHash:digest(a.routes), costsHash:digest(q.costs),
+  };
+  assert.deepEqual(q.executionBinding, execution);
+  assert.equal(q.executionBindingHash, digest(execution));
   const identity = digest({request_hash:q.requestHash, plan_hash:q.planHash, expires:deadline,
-    route_settlement_hash:q.routeSettlementHash});
+    route_settlement_hash:q.routeSettlementHash, execution_binding_hash:q.executionBindingHash});
   assert.equal(q.quoteId, (exactOut ? 'xo-' : '') + identity);
   assert.equal(q.consumedIn, spent);
   assert.equal(q.grossBuyAmount, received);
@@ -235,6 +254,11 @@ function verifyGrid(binding, grid) {
     r => r.request.caller = binding.recipient,
     r => r.execution_plan.context.recipient = binding.caller,
     r => r.response.routeSettlements.reverse(),
+    r => r.response.executionBinding.steps.reverse(),
+    r => r.response.executionBinding.touchedPoolIds.reverse(),
+    r => r.response.executionBinding.steps[0].adapterVersion += '-stale',
+    r => r.response.costs.gasNative = '1',
+    r => r.response.executionBindingHash = '',
     r => r.transaction.data += '00',
     r => r.transaction.to = binding.executor.router.target,
     r => r.leg_pools.reverse(),

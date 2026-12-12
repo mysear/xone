@@ -141,6 +141,21 @@ node integration/tools/acceptance/grid_v2_multihop.cjs "$out/fixed_eth_multihop_
 
 将 Ethereum 高度 26511767 的 DAI/WETH 和 USDC/WETH 两池合为本地派生快照。两条方向都经 WETH 中转，分别固定卖出 100 个源代币和买入 100 个目标代币。ExactOut 另检查刚好够用的输入上限和少一个原子单位的请求。离线执行使用原池代码与标准代币模型，未签名或广播。
 
+### Balancer ExactOut 网格外报价回放
+
+从仓库根目录运行。需要已有的 `integration/.runtime/stable-reference`（含 solc07、ethers、Ganache）和 `weighted-reference` 参考源码。使用空目录保存本次 HTTP 报价，保留原始固定网格不变。
+
+```sh
+out=$(mktemp -d "$PWD/integration/artifacts/local/balancer-grid.XXXXXX") &&
+mkdir "$out/quotes" &&
+(cd dex-router && XONE_BALANCER_GRID_DIR="$out/quotes" RUST_MIN_STACK=16777216 \
+  cargo test --locked -p xone-quote-api --test stable_exact_out --test weighted_exact_out \
+  --test managed_snapshot_exact_out --test composable_exact_out -- grid) &&
+node integration/tools/acceptance/balancer_grid_replay.cjs "$out/quotes" "$out/report.json"
+```
+
+先用原始五档拆分的金额与后置余额检查参考数据。再按实际中选的每条路径调用固定版本的 Solidity StableMath 或池 `onSwap`，核对目标输出、所需输入和池余额。网格外拆分必须严格节省输入。报告中的 `saved` 是相对原网格最优值节省的卖出币原子单位，不含链上执行费。该回放不检查完整 Vault 结算或 ERC20 转账。
+
 ### 大额有序拆单合约回放
 
 从仓库根目录运行。需要上述 `stable-reference` 的 ethers、Ganache，以及 `integration/.runtime/singleton-reference/node_modules` 中的 solc 0.8.26，依赖锁见 `integration/tools/reference/singleton-cl`。使用新的输出路径，避免覆盖旧证据。

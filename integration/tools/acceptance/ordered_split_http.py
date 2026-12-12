@@ -16,6 +16,36 @@ from native_valuation_http import prepare
 from native_valuation_vectors import digest
 
 
+def audit_execution_binding(request, quote, pools):
+    """Use the actual winning routes, never the pre-selection ordered basis."""
+    by_id = {p['pool_id']: p for p in pools}
+    require(len(by_id) == len(pools), 'Ambiguous replay pool')
+    steps = []
+    for i, route in enumerate(quote['routes']):
+        for j, edge in enumerate(route.get('path', route)['edges']):
+            pool = by_id[edge['pool_id']]
+            require(pool['chain_key'] == request['chainKey'] and pool['protocol'] == edge['protocol'],
+                    'Execution step refers to a different chain or protocol')
+            key = pool['protocol'] + '@' + pool['adapter_version']
+            steps.append(dict(routeIndex=i, hopIndex=j, poolId=pool['pool_id'], protocol=pool['protocol'],
+                              adapterVersion=pool['adapter_version'], protocolViewId=quote['protocolViewIds'][key]))
+    require(steps, 'Empty execution')
+    expected = {k: request[k] for k in ('chainKey', 'caller', 'recipient', 'sellToken', 'buyToken')}
+    expected.update({k: quote[k] for k in ('planHash', 'quoteViewId', 'requestHash', 'consumedIn',
+                                          'grossBuyAmount', 'minBuyAmount', 'refund')})
+    expected.update(version='xone-execution-binding/1', mode=request.get('mode', request.get('kind')),
+                    executionSelectionHash=quote.get('executionSelectionHash'),
+                    expiresAtMs=quote['validity']['expiresAtMs'], maxSellAmount=quote.get('maxSellAmount'),
+                    allowedProtocols=list(dict.fromkeys(s['protocol'] for s in steps)),
+                    touchedPoolIds=list(dict.fromkeys(s['poolId'] for s in steps)), steps=steps,
+                    routesHash=digest(quote['routes']), costsHash=digest(quote['costs']))
+    commitment = digest(expected)
+    require(quote['executionBinding'] == expected and quote['executionBindingHash'] == commitment
+            and digest(quote['executionBinding']) == commitment,
+            'Execution binding differs from final steps, costs, or request')
+    return commitment
+
+
 def audit_shared_suffix(quote, pools, exact_out=False):
     evidence = quote['quality']['sharedSuffix']
     candidate = evidence['candidate']
@@ -137,6 +167,7 @@ def scenario(binary, bank_path, report, directory, mode):
                 with opener.open(request, timeout=65) as response:
                     q = json.load(response)
                 (directory / (endpoint + '.json')).write_text(json.dumps(q) + '\n')
+                audit_execution_binding(info[key], q, binding['pools'])
                 ranking = q['quality']['costRanking']
                 q = q | q['quality'].get('orderedExecution', {})
                 rows = ranking['candidateExecutions']
@@ -385,7 +416,8 @@ def shared_geth_bank(node, report, output, cancun=False, refresh=False):
             geth.wait(timeout=10)
 
 
-def audit_verified_identity(request, quote, proof, environment):
+def audit_verified_identity(request, quote, proof, report):
+    environment = report['executionBank']['runs'][0]['execution_environment']
     verification = quote['verification']
     node = proof['nodeSimulation']
     require(quote['kind'] == request['mode'] and quote['chainKey'] == request['chainKey']
@@ -400,6 +432,7 @@ def audit_verified_identity(request, quote, proof, environment):
             and node['evidenceHash'] == digest({k: v for k, v in node.items() if k != 'evidenceHash'}),
             'verification detached from the request, source block or execution block')
     identity = dict(request_hash=quote['requestHash'], plan_hash=quote['planHash'],
+                    execution_binding_hash=audit_execution_binding(request, quote, report['binding']['pools']),
                     expires=quote['validity']['expiresAtMs'], verified_evm_evidence_id=digest(proof),
                     verified_execution_block_hash=environment['block_hash'])
     basis = quote
@@ -445,7 +478,7 @@ def audit_interrupted_quotes(post, request, endpoint, report, output, rewind, st
         status, record = post(f"/internal/quotes/{quote['quoteId']}/evidence")
         require(status == 200, str(record))
         proof = record['quote_verification_evidence']
-        audit_verified_identity(unified, quote, proof, report['executionBank']['runs'][0]['execution_environment'])
+        audit_verified_identity(unified, quote, proof, report)
         baseline = proof['nodeSimulation']
         require(digest(proof) == quote['verification']['evidenceId']
                 and baseline['sourceStateRoot'] == state_root
@@ -527,6 +560,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 return audit_interrupted_quotes(post, info[key], endpoint, report, output, rewind, node[1])
             status, quote = post('/v1/' + endpoint, info[key])
             require(status == 200, str(quote))
+            execution_hash = audit_execution_binding(info[key], quote, report['binding']['pools'])
             (output / 'quote.json').write_text(json.dumps(quote) + '\n')
             candidate = quote['quality'][quality_field]
             ordered_quote = quote | quote['quality'].get('orderedExecution', {})
@@ -662,6 +696,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     }), 'selected shared plan hash mismatch')
                     identity = {'request_hash': quote['requestHash'], 'plan_hash': quote['planHash'],
                                 'expires': quote['validity']['expiresAtMs'],
+                                'execution_binding_hash': execution_hash,
                                 'execution_selection_hash': choice['selectionHash']}
                     ordered_settlement = quote['quality']['orderedExecution'].get('routeSettlementHash')
                     if ordered_settlement:
@@ -821,8 +856,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 status, record = post(f"/internal/quotes/{verified['quoteId']}/evidence")
                 require(status == 200, str(record))
                 proof = record['quote_verification_evidence']
-                audit_verified_identity(unified_request, verified, proof,
-                                        report['executionBank']['runs'][0]['execution_environment'])
+                audit_verified_identity(unified_request, verified, proof, report)
                 baseline = proof['nodeSimulation']
                 selection_hash = verified.get('executionSelectionHash')
                 require(proof.get('executionSelectionHash') == selection_hash

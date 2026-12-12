@@ -12,6 +12,72 @@ fn digest(value: &Value) -> Check<String> {
     hash(value).map_err(|e| e.0)
 }
 
+// Rebuild the ordered binding from replayed plan edges and the installed bank,
+// independently of the Router's binding builder. Repeated pools keep every step.
+fn check_execution_binding(
+    view: &xone_state_replica::QuoteView,
+    context: &Context,
+    q: &Value,
+    plan: &Value,
+) -> Check<String> {
+    let routes = &plan["allocation"]["routes"];
+    let mut steps = Vec::new();
+    let mut protocols = Vec::new();
+    let mut touched = Vec::new();
+    for (i, route) in routes
+        .as_array()
+        .ok_or("missing plan routes")?
+        .iter()
+        .enumerate()
+    {
+        let path = route.get("path").unwrap_or(route);
+        for (j, edge) in path["edges"]
+            .as_array()
+            .ok_or("missing plan edges")?
+            .iter()
+            .enumerate()
+        {
+            let pool = view
+                .pools
+                .iter()
+                .find(|p| edge["pool_id"] == p.pool_id && edge["protocol"] == p.protocol)
+                .ok_or("missing plan pool")?;
+            let key = format!("{}@{}", pool.protocol, pool.adapter_version);
+            let protocol = view
+                .protocol_views
+                .get(&key)
+                .ok_or("missing protocol view")?;
+            if !protocols.contains(&pool.protocol) {
+                protocols.push(pool.protocol.clone());
+            }
+            if !touched.contains(&pool.pool_id) {
+                touched.push(pool.pool_id.clone());
+            }
+            steps.push(json!({
+                "routeIndex":i, "hopIndex":j, "poolId":pool.pool_id,
+                "protocol":pool.protocol, "adapterVersion":pool.adapter_version,
+                "protocolViewId":protocol.view_id
+            }));
+        }
+    }
+    let binding = json!({
+        "version":"xone-execution-binding/1", "chainKey":context.chain_key, "mode":q["kind"],
+        "planHash":plan["plan_hash"], "executionSelectionHash":null, "requestHash":q["requestHash"],
+        "quoteViewId":view.view_id, "expiresAtMs":context.deadline_ms,
+        "caller":context.caller, "recipient":context.recipient,
+        "sellToken":context.sell_token, "buyToken":context.buy_token,
+        "consumedIn":q["consumedIn"], "grossBuyAmount":q["grossBuyAmount"],
+        "minBuyAmount":plan["min_buy_amount"], "maxSellAmount":plan["max_sell_amount"],
+        "refund":"0", "allowedProtocols":protocols, "touchedPoolIds":touched, "steps":steps,
+        "routesHash":digest(routes)?, "costsHash":digest(&q["costs"])?
+    });
+    let commitment = digest(&binding)?;
+    if q["executionBinding"] != binding || q["executionBindingHash"] != commitment {
+        return Err("ordered execution binding mismatch".into());
+    }
+    Ok(commitment)
+}
+
 pub fn check(request: &Value, q: &Value, snapshot: &Value, plan: &Value) -> Check<()> {
     let api = install(
         snapshot,
@@ -199,7 +265,9 @@ pub(super) fn check_with_api(
     {
         return Err("request or search policy mismatch".into());
     }
-    let mut identity = json!({"request_hash":request_hash,"plan_hash":q["planHash"],"expires":context.deadline_ms});
+    let binding_hash = check_execution_binding(&view, &context, q, plan)?;
+    let mut identity = json!({"request_hash":request_hash,"plan_hash":q["planHash"],"expires":context.deadline_ms,
+        "execution_binding_hash":binding_hash});
     if settlements.is_empty() {
         if q.get("routeSettlements").is_some() || q.get("routeSettlementHash").is_some() {
             return Err("unexpected settlement".into());
@@ -249,10 +317,34 @@ async fn ordered_evidence_rejects_changed_context_limits_and_settlement() {
         ("/routeSettlements/0/hops/0/amountDelivered", json!("101")),
         ("/searchPolicyLimits/maxHops", json!(0)),
         ("/validity/expiresAtMs", json!(1)),
+        ("/costs/gasNative", json!("1")),
+        ("/executionBindingHash", json!("wrong")),
     ] {
         let mut forged = q.clone();
         *forged.pointer_mut(path).unwrap() = altered;
         assert!(check(&req, &forged, &body, &plan).is_err(), "{path}");
+    }
+    // Recompute both hashes to exercise bank and context validation even
+    // when the altered quote remains internally consistent.
+    for field in [
+        "/steps/0/adapterVersion",
+        "/steps/0/protocolViewId",
+        "/recipient",
+        "/costsHash",
+    ] {
+        let mut forged = q.clone();
+        *forged["executionBinding"].pointer_mut(field).unwrap() = json!("wrong");
+        forged["executionBindingHash"] = digest(&forged["executionBinding"]).unwrap().into();
+        let identity = json!({
+            "request_hash":q["requestHash"], "plan_hash":q["planHash"],
+            "expires":q["validity"]["expiresAtMs"], "route_settlement_hash":q["routeSettlementHash"],
+            "execution_binding_hash":forged["executionBindingHash"]
+        });
+        forged["quoteId"] = format!("xo-{}", digest(&identity).unwrap()).into();
+        assert_eq!(
+            check(&req, &forged, &body, &plan).unwrap_err(),
+            "ordered execution binding mismatch"
+        );
     }
     let mut forged = plan.clone();
     forged["context"]["recipient"] = json!(address(53));

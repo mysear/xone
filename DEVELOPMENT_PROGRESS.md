@@ -1582,6 +1582,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [统一回归](integration/artifacts/local/quote-round167.oAiel7/bsuite165.log)按[状态](integration/artifacts/local/quote-round167.oAiel7/ffix167.log)、[并发](integration/artifacts/local/quote-round167.oAiel7/fpair167.log)和[跨链](integration/artifacts/local/quote-round167.oAiel7/fmanaged167.log)复验后的各组最新结果统计，Rust 23 组 253 项通过、27 项默认忽略。另跑 4 组网格和 5 项原合约与 HTTP 结算检查。[本地单池回放](integration/artifacts/local/quote-round167.oAiel7/csingleton167.log)通过 24 份未签名和 24 份签名 HTTP 回放、24 份 Geth 交易索引回执，分别拒绝 24 份缺失状态和 nonce 错误。 前端单测 45 项、Chrome 102 项及 9 个模拟场景、Python 11 项、三服务契约及独立复审和验收通过。未广播主网交易，现场验收后置。下一步按 §14.1 核对最终选案与兑换计划中的协议、物理池顺序、费用和适配器版本绑定。
 
+### 最佳兑换量第三十九轮（2026-12-13）
+
+按 §14.1 将[最终执行方案](dex-router/crates/quote-api/src/execution_binding.rs)与有地址 ExactIn、ExactOut 的报价编号绑定。FAST、VERIFIED 选案后按最终路线记录调用者、收款人、币种、成交限额、退款、期限、协议视图、池适配器版本及每一步物理池顺序。重复访问保留，路线与费用分别计算摘要。缓存命中和默认构建等入口复核原始编号。前端独立重算摘要，复审后补齐对当前滑点、资金依赖最长路径和最高付款的检查。免地址估算不附执行绑定。
+
+[完整报价服务回归](integration/artifacts/local/quote-round168.rYi7AK/bsuite168.log)发现三类 Balancer 报价低于旧四等分网格。修复测试后保留 55 个原始报价点对照，[逐腿回放](integration/README.md#balancer-exactout-网格外报价回放)按实际输出调用固定版本 StableMath 或池 onSwap，核对输入、余额和守恒。[11 组目标共 19 腿](integration/artifacts/local/quote-round168.rYi7AK/balancer-replay.json)，8 组网格外方案节省约 0.045% 至 0.054% 的输入，3 组持平，未计链上执行费，未验证完整 Vault 结算。按[四组复验](integration/artifacts/local/quote-round168.rYi7AK/foracle168.log)及其余组最新结果汇总，Rust 70 组 378 项通过、43 项默认忽略。另跑 4 组固定网格和[大额拆单](integration/artifacts/local/quote-round168.rYi7AK/ordered.json)，4 笔交易核对 20 次换池、12 次预期回滚和 68 份错配。
+
+共享路径图首次并行回放遇到报价到期。保持原时限错开重跑[共享前缀](integration/artifacts/local/quote-round168.rYi7AK/v-prefix/report.json)、[后缀](integration/artifacts/local/quote-round168.rYi7AK/v-suffix/report.json)和[共享路径图](integration/artifacts/local/quote-round168.rYi7AK/v-dag/report.json)，6 份双向 VERIFIED 报价仅快照年龄随缓存更新，重组后拒绝 24 次旧快照请求，前端拒绝 192 份错配。 前端单测 49 项、Chrome 102 项及另计 11 个模拟场景、Python 11 项、三服务契约和独立复审验收通过。56 份 EVM 方案与离线 VM 一致，本地 Solana Bank 数学复算 16 份、20 跳一致。未向主网提交交易。池适配器版本不能代替实际执行器证明，尚需按协议核对交易编码、授权与费用去向。下一轮优先处理 13 个历史计划投影工具仍按旧请求及报价编号格式校验的问题，保留原始归档，现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

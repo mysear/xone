@@ -307,7 +307,6 @@ export function snapshotView(q) {
 }
 
 const maxU64 = (1n << 64n) - 1n;
-const exactHeightKeys = new Set(['maxAgeBlocks','maxBlock','number_or_slot','stateAgeBlocks','stateAgeMs']);
 
 export function headPolicy(value) {
   if (!unsigned64(value)) throw new Error('最大落后量应为 0 至 18446744073709551615 的整数');
@@ -326,7 +325,8 @@ export function encodeQuoteRequest(body) {
 
 export function parseQuoteResponse(raw) {
   return JSON.parse(raw,(key,value,context)=>{
-    if (exactHeightKeys.has(key) && typeof value === 'number' && !Number.isSafeInteger(value) &&
+    // Preserve u64 in paths and fee evidence, too. Rounding would change their hashes.
+    if (typeof value === 'number' && !Number.isSafeInteger(value) &&
         unsigned64(context?.source)) return BigInt(context.source);
     return value;
   });
@@ -396,6 +396,155 @@ export function protocolBindingsMatch(quote,chain) {
     const view=(chain?.protocolViews||[]).find(p=>`${p.protocol}@${p.adapterVersion}`===key);
     return view?.ready===true && view.viewId===id;
   });
+}
+
+// Match xone_domain::hash. JSON.stringify by itself reorders integer-like keys.
+function canonicalJson(value) {
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new RangeError('交易计划包含无法精确核对的数值');
+  }
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort((a,b)=>{
+      for (let i=0;i<Math.min(a.length,b.length);i++) {
+        const diff=a.codePointAt(i)-b.codePointAt(i);
+        if (diff) return diff;
+      }
+      return a.length-b.length;
+    });
+    return '{' + keys.map(key=>JSON.stringify(key)+':'+canonicalJson(value[key])).join(',') + '}';
+  }
+  return JSON.stringify(value);
+}
+
+async function executionDigest(value) {
+  const json = canonicalJson(value).replace(/[<>&\u2028\u2029]/g,
+    c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+  const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(json));
+  return Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
+}
+
+async function quoteIdentityMatches(q) {
+  const exactOut=q.kind==='EXACT_OUT', ranking=q.quality?.costRanking;
+  const identity={
+    request_hash:q.requestHash, plan_hash:q.planHash, expires:q.validity.expiresAtMs,
+    execution_binding_hash:q.executionBindingHash
+  };
+  let basis=q;
+  if (q.executionSelectionHash) {
+    if (ranking?.executionSelection?.selectionHash!==q.executionSelectionHash ||
+        ranking.executionSelection.basisPlanHash!==q.planHash || ranking.executionSelection.kind!==q.routeKind ||
+        canonicalJson(ranking.executionSelection.steps)!==canonicalJson(q.routes) ||
+        q.routeSettlements!==undefined || q.routeSettlementHash!==undefined) return false;
+    basis=q.quality.orderedExecution ?? q.quality.sharedBasis;
+    if (basis?.planHash!==q.planHash) return false;
+    identity.execution_selection_hash=q.executionSelectionHash;
+  }
+  if (basis.routeSettlements!==undefined || basis.routeSettlementHash!==undefined || exactOut) {
+    if (!Array.isArray(basis.routeSettlements)) return false;
+    const tag=exactOut?'exact-out-route-settlement/v1':'exact-in-route-settlement/v1';
+    identity.route_settlement_hash=await executionDigest([tag,q.planHash,basis.routeSettlements]);
+    if (identity.route_settlement_hash!==basis.routeSettlementHash) return false;
+  }
+  if (ranking?.version==='xone-solana-candidate-execution-costs/1' && ranking.selectedExecution) {
+    identity.solana_fee_binding={evidence_hash:ranking.selectedExecution.bindingHash,
+      cost_adjustment_applied:ranking.costAdjustmentApplied};
+  }
+  if (q.verification?.level==='VERIFIED') {
+    identity.verified_execution_block_hash=q.verification.executionContextBlockHash;
+    identity[q.chainKey.startsWith('solana:')?'verified_solana_evidence_id':'verified_evm_evidence_id']=q.verification.evidenceId;
+  }
+  return q.quoteId===(exactOut?'xo-':'')+await executionDigest(identity);
+}
+
+function withinRequestedAmounts(fields,q) {
+  if (!Number.isInteger(fields.slippageBps) || fields.slippageBps<0 || fields.slippageBps>10000 ||
+      ![q.consumedIn,q.grossBuyAmount,q.minBuyAmount,q.refund].every(isAmount)) return false;
+  const bps=BigInt(fields.slippageBps), input=BigInt(q.consumedIn), gross=BigInt(q.grossBuyAmount);
+  if (fields.kind==='EXACT_IN') {
+    // An executor may enforce a stricter minimum than the rounded floor.
+    const minimum=BigInt(q.minBuyAmount);
+    return q.sellAmount===fields.sellAmount && isAmount(q.sellAmount) &&
+      input+BigInt(q.refund)===BigInt(q.sellAmount) &&
+      minimum<=gross && minimum>=gross*(10000n-bps)/10000n;
+  }
+  if (fields.kind!=='EXACT_OUT' || q.buyAmount!==fields.buyAmount || q.minBuyAmount!==q.buyAmount ||
+      q.inputBudget!==fields.maxSellAmount || q.requiredSellAmount!==q.consumedIn ||
+      !isAmount(q.inputBudget) || !isAmount(q.maxSellAmount)) return false;
+  const cap=BigInt(q.maxSellAmount);
+  return gross>=BigInt(q.buyAmount) && input<=cap && cap<=BigInt(q.inputBudget) &&
+    cap<=(input*(10000n+bps)+9999n)/10000n;
+}
+
+export async function executionBindingMatches(fields,q,chain) {
+  if (!fields.caller && !fields.recipient) {
+    return q?.estimateOnly===true && q.quoteId===undefined &&
+      q.executionBinding===undefined && q.executionBindingHash===undefined;
+  }
+  const b=q?.executionBinding;
+  if (!b || q.estimateOnly || !q.validity || !q.costs || !Array.isArray(q.routes) || !q.routes.length ||
+      !Array.isArray(chain?.pools) || !Array.isArray(b.steps) ||
+      b.version!=='xone-execution-binding/1' || b.mode!==fields.kind || q.kind!==fields.kind ||
+      q.chainKey!==fields.chainKey || chain?.chainKey!==q.chainKey || q.quoteViewId!==chain.viewId ||
+      !protocolBindingsMatch(q,chain) || b.expiresAtMs!==q.validity.expiresAtMs ||
+      b.executionSelectionHash!==(q.executionSelectionHash??null) || b.maxSellAmount!==(q.maxSellAmount??null)) return false;
+  for (const key of ['caller','recipient','sellToken','buyToken']) {
+    if (!fields[key] || b[key]!==fields[key]) return false;
+  }
+  for (const key of ['chainKey','planHash','requestHash','quoteViewId','consumedIn','grossBuyAmount','minBuyAmount','refund']) {
+    if (typeof q[key]!=='string' || !q[key] || b[key]!==q[key]) return false;
+  }
+  if (!withinRequestedAmounts(fields,q)) return false;
+  const maxHops=fields.constraints?.maxHops;
+  if (maxHops!==undefined && (!Number.isSafeInteger(maxHops) || maxHops<1)) return false;
+  const depths=[];
+  const protocols=new Set(), touched=new Set(), views=new Set();
+  const pools=new Map(chain.pools.map(p=>[p.poolId,p]));
+  let index=0;
+  for (const [routeIndex,route] of q.routes.entries()) {
+    const edges=route?.path?.edges ?? route?.edges;
+    if (!Array.isArray(edges) || !edges.length) return false;
+    // Follow token flow through a split or merge. Pool-state dependencies
+    // impose execution order but do not add hops to the token path.
+    const parents=q.executionSelectionHash ? route.inputFromSteps : [];
+    if (!Array.isArray(parents)) return false;
+    let upstream=0;
+    for (const parent of parents) {
+      if (!Number.isSafeInteger(parent) || parent<0 || parent>=routeIndex) return false;
+      upstream=Math.max(upstream,depths[parent]);
+    }
+    const depth=upstream+edges.length;
+    if (maxHops!==undefined && depth>maxHops) return false;
+    depths.push(depth);
+    for (const [hopIndex,edge] of edges.entries()) {
+      const step=b.steps[index++], pool=pools.get(edge?.pool_id);
+      if (!step || !pool?.available || step.routeIndex!==routeIndex || step.hopIndex!==hopIndex ||
+          step.poolId!==pool.poolId || step.protocol!==edge.protocol || step.protocol!==pool.protocol ||
+          !step.adapterVersion || step.adapterVersion!==pool.adapterVersion ||
+          !step.protocolViewId || step.protocolViewId!==pool.protocolViewId) return false;
+      const key=step.protocol+'@'+step.adapterVersion;
+      if (q.protocolViewIds?.[key]!==step.protocolViewId) return false;
+      views.add(key);
+      touched.add(step.poolId);
+      protocols.add(step.protocol);
+    }
+  }
+  if (index!==b.steps.length || views.size!==Object.keys(q.protocolViewIds).length ||
+      JSON.stringify([...protocols])!==JSON.stringify(b.allowedProtocols) ||
+      JSON.stringify([...touched])!==JSON.stringify(b.touchedPoolIds)) return false;
+  if (!globalThis.crypto?.subtle) throw new Error('核对交易计划需要 HTTPS 或本机浏览器环境');
+  const [routes,costs,binding]=await Promise.all([q.routes,q.costs,b].map(executionDigest));
+  return routes===b.routesHash && costs===b.costsHash && binding===q.executionBindingHash && quoteIdentityMatches(q);
+}
+
+export function executionBindingRows(q) {
+  const b=q.executionBinding;
+  return [
+    ['执行顺序',b.steps.map(s=>`${s.routeIndex+1}.${s.hopIndex+1} ${s.poolId}`).join(' → ')],
+    ['池适配器',[...new Set(b.steps.map(s=>s.protocol+' · '+s.adapterVersion))].join(' / ')],
+    ['执行绑定',b.version+' · '+q.executionBindingHash],
+  ];
 }
 
 export function singlePreparationPool(quote,chain) {
