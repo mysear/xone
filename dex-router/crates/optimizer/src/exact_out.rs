@@ -1810,6 +1810,13 @@ fn optimize_inner<'a>(
             .cmp(&is_fundable_full_probe(a))
             .then_with(|| compare_input_rates(a, b))
     });
+    if let Some(scorer) = &solver.scorer {
+        scorer.prioritize_direct_seed(
+            &mut seeds[..fundable_full_probes],
+            seed_limit.min(limits.max_evaluations),
+            |path| path.edges.len() == 1,
+        );
+    }
     let mut seeds = seeds.into_iter();
     let seeded = (|| {
         for path in seeds.by_ref().take(seed_limit) {

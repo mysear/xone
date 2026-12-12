@@ -84,6 +84,25 @@ class QuoteWindowTest(unittest.TestCase):
 
         commit()
         self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        limits["singleRouteCostSeedOrder"] = "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER"
+        commit()
+        with self.assertRaisesRegex(ValueError, "legacy policy claims fee seed order"):
+            joint.audit_shared_search(self.quote)
+        limits["policyVersion"] = "quote-search-policy/197"
+        with self.assertRaisesRegex(ValueError, "invalid shared search policy commitment"):
+            joint.audit_shared_search(self.quote)
+        commit()
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        order = limits.pop("singleRouteCostSeedOrder")
+        commit()
+        with self.assertRaisesRegex(ValueError, "invalid fee seed order"):
+            joint.audit_shared_search(self.quote)
+        limits["singleRouteCostSeedOrder"] = "GROSS_ONLY"
+        commit()
+        with self.assertRaisesRegex(ValueError, "invalid fee seed order"):
+            joint.audit_shared_search(self.quote)
+        limits["singleRouteCostSeedOrder"] = order
+        commit()
         quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V61"
         with self.assertRaises(ValueError):
             joint.audit_shared_search(self.quote)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two candidate slots, three mined Router02 paths, two signed valuation levels."""
+"""Limit either retained paths or fee attempts on three mined Router02 paths."""
 import json
 import os
 from pathlib import Path
@@ -35,25 +35,42 @@ def mined_paths(corpus, exact):
     amounts = [int(c['amount_in' if exact else 'amount_out']) for c in (best, other, direct)]
     require(amounts[0] < amounts[1] < amounts[2] if exact else amounts[0] > amounts[1] > amounts[2],
             'Both indirect paths must beat the direct path before fees')
-    return direct, best
+    return direct, best, other
 
 
-def audit(quote, request, paths, book, exact, high, fixture, records, name):
-    direct, best = paths
+def audit(quote, request, paths, book, exact, high, fixture, records, name, fee_seed):
+    direct, best, _ = paths
     quality = quote['quality']
     search = quality['candidateSearch']
     retained = {tuple([request['sellToken']] + [edge['to'] for edge in edges])
                 for edges in quality['retainedAllocationPaths']}
-    require(search['maxCandidates'] == search['retainedPaths'] == 2
-            and search['candidateLimitDropped'] == 1 and search['budgetExhausted'] is True
-            and quality['budgetExhausted'] is True and 'CANDIDATE_LIMIT' in quality['budgetReasons']
+    count = 3 if fee_seed else 2
+    require(search['maxCandidates'] == search['retainedPaths'] == count
+            and search['candidateLimitDropped'] == 3 - count and search['budgetExhausted'] is (not fee_seed)
             and quality['retainedAllocationScope']['maxSplits'] == 1
-            and retained == {tuple(row['path']) for row in paths},
-            'Truncation did not preserve the direct path and best whole-order fallback')
+            and retained == {tuple(row['path']) for row in paths[:count]},
+            'Unexpected retained candidate set')
     ranking = quality['costRanking']
-    require(ranking['costAdjustmentApplied'] is True and ranking['simulationBudgetExhausted'] is False
+    optimizer = ranking['optimizer']
+    interrupted = fee_seed and high
+    reasons = ['SIMULATION_LIMIT', 'PRICING_INTERRUPTED'] if interrupted else (
+        [] if fee_seed else ['CANDIDATE_LIMIT'])
+    require(quality['budgetReasons'] == reasons and quality['budgetExhausted'] is bool(reasons)
+            and ranking['simulationBudgetExhausted'] is interrupted
+            and ranking['unavailableReasons'] == ({'MAX_SIMULATION_PLANS': 1} if interrupted else {})
+            and ranking['maxSimulationPlans'] == (2 if fee_seed else 16)
+            and optimizer['interrupted_candidates'] == int(interrupted)
+            and optimizer['evaluated_candidates'] == count - int(interrupted)
+            and optimizer.get('zero_fee_dominated_candidates', 0) == (0 if high else count - 1),
+            'Candidate truncation, zero-fee bounds or execution budget misreported')
+    require(quote['searchPolicyLimits']['singleRouteCostSeedOrder']
+            == 'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER'
+            and ranking['costAdjustmentApplied'] is True
             and ranking['selectedPlanHash'] == quote['planHash'] and len(quote['routes']) == 1,
             'Invalid candidate cost scope')
+    expected = {tuple(best['path'])}
+    if high:
+        expected.add(tuple(direct['path']))
     seen = set()
     scored = []
     for plan_hash, execution in ranking['candidateExecutions'].items():
@@ -61,7 +78,7 @@ def audit(quote, request, paths, book, exact, high, fixture, records, name):
         words = [data[i:i + 64] for i in range(10, len(data), 64)]
         path = tuple('0x' + word[-40:] for word in words[6:])
         require(data[:10] == ('0x8803dbee' if exact else '0x38ed1739')
-                and int(words[5], 16) == len(path) and path in retained and path not in seen,
+                and int(words[5], 16) == len(path) and path in expected and path not in seen,
                 'Unexpected Router02 calldata path')
         seen.add(path)
         row = direct if list(path) == direct['path'] else best
@@ -81,24 +98,28 @@ def audit(quote, request, paths, book, exact, high, fixture, records, name):
         records.append(dict(id=name+'-'+plan_hash, plan_hash=plan_hash, fixture=fixture,
                             execution=execution, sell_token=request['sellToken'],
                             buy_token=request['buyToken'], recipient=request['recipient']))
-    # A cheap two-hop execution can dominate even a fee-free direct fill.
-    if seen != retained:
-        require(not high and seen == {tuple(best['path'])} and
-                (scored[0][0] < int(direct['amount_in']) if exact else scored[0][0] > int(direct['amount_out'])),
-                'Direct execution omitted without strict zero-fee dominance')
+    require(seen == expected and ranking['simulationAttempts'] == optimizer['priced_candidates'] == len(seen),
+            'Unexpected billed plans or missing Router02 executions')
+    # Prove every low-valuation skip against the independent mined amounts.
+    if not high:
+        for row in paths[:count]:
+            if tuple(row['path']) not in seen:
+                require(scored[0][0] < int(row['amount_in']) if exact else scored[0][0] > int(row['amount_out']),
+                        'Execution omitted without strict zero-fee dominance')
     score, winner, path = (min if exact else max)(scored)
     require((len(scored) == 1 or scored[0][0] != scored[1][0]) and winner == quote['planHash']
             and list(path) == (direct if high else best)['path']
             and ranking['selectedExecution'] == ranking['candidateExecutions'][winner]
             and ranking['optimizer']['signed_objective_token_units'] == str(score),
             'Measured fee ranking did not switch to the expected path')
-    return dict(case=name, dropped=search['candidateLimitDropped'], hops=len(path)-1,
+    return dict(case=name, dropped=search['candidateLimitDropped'], hops=len(path)-1, budget_reasons=reasons,
+                dominated=optimizer.get('zero_fee_dominated_candidates', 0), retained=count,
                 objective=str(score), executions=len(scored))
 
 
-def run(binary, corpus_path, output, paths, exact, high, records):
+def run(binary, corpus_path, output, paths, exact, high, records, fee_seed):
     source = paths[0]
-    name = source['kind'] + ('-high' if high else '-low')
+    name = source['kind'] + ('-high' if high else '-low') + ('-fee-seed' if fee_seed else '')
     directory = output / name
     config, book, policy = prepare(directory/'oracle', source=dict(
         state_anchor=source['fixture']['state_anchor'], token_in=source['path'][0], token_out=source['path'][-1]))
@@ -110,9 +131,9 @@ def run(binary, corpus_path, output, paths, exact, high, records):
     Path(policy['observations_file']).write_text(json.dumps(book)+'\n')
     info_path = directory/'info.json'
     env = {key: value for key, value in os.environ.items() if not key.startswith('XONE_')}
-    env.update(XONE_NATIVE_VALUATION_CONFIG=str(config), XONE_CANDIDATE_COST_MAX_PLANS='16',
+    env.update(XONE_NATIVE_VALUATION_CONFIG=str(config), XONE_CANDIDATE_COST_MAX_PLANS='2' if fee_seed else '16',
                XONE_CANDIDATE_COST_CORPUS=str(corpus_path), XONE_EVM_PATH_CASE=source['id'],
-               XONE_EVM_LEGACY_FEE='1', XONE_DIRECT_LIMIT='1')
+               XONE_EVM_LEGACY_FEE='1', XONE_DIRECT_LIMIT='fee-seed' if fee_seed else '1')
     with (directory/'process.log').open('wb') as log:
         process = subprocess.Popen([str(binary), str(info_path)], cwd=ROOT, env=env, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)
@@ -133,9 +154,23 @@ def run(binary, corpus_path, output, paths, exact, high, records):
             quote = fetch()
             (directory/'quote.json').write_text(json.dumps(quote)+'\n')
             fixture = json.loads(info_path.with_suffix('.state.json').read_bytes())['fixture']
-            row = audit(quote, request, paths, book, exact, high, fixture, records, name)
+            row = audit(quote, request, paths, book, exact, high, fixture, records, name, fee_seed)
             requested_ms = time.time_ns() // 1_000_000
-            check_cached_quote(quote, fetch(), requested_ms)
+            repeated = fetch()
+            if fee_seed and high:
+                # Interrupted pricing must be recomputed, even for an identical request.
+                (directory/'repriced.json').write_text(json.dumps(repeated)+'\n')
+                require(repeated['quoteId'] != quote['quoteId']
+                        and repeated['validity']['expiresAtMs'] > quote['validity']['expiresAtMs']
+                        and all(repeated[key] == quote[key] for key in (
+                            'requestHash', 'quoteViewId', 'searchPolicyHash', 'routes',
+                            'consumedIn', 'grossBuyAmount', 'feeAdjustedAmount')),
+                        'Interrupted pricing was reused or changed the allocation')
+                # Replay only first-response executions against the original contracts.
+                require(audit(repeated, request, paths, book, exact, high, fixture, [], name, fee_seed) == row,
+                        'Repricing changed the candidate budget or objective')
+            else:
+                check_cached_quote(quote, repeated, requested_ms)
             return row
         finally:
             if process.poll() is None:
@@ -155,7 +190,8 @@ def main(binary, corpus_path, output):
     for exact in (False, True):
         paths = mined_paths(corpus, exact)
         for high in (False, True):
-            rows.append(run(binary, corpus_path, output, paths, exact, high, records))
+            for fee_seed in (False, True):
+                rows.append(run(binary, corpus_path, output, paths, exact, high, records, fee_seed))
     replay = output/'replay-input.json'
     replay.write_text(json.dumps(dict(records=records))+'\n')
     with (output/'original-replay.log').open('wb') as log:

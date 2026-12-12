@@ -292,14 +292,40 @@ impl<'a, A: Candidate> Scorer<'a, A> {
     pub(crate) fn ranks_costs(&self) -> bool {
         matches!(self.evaluation, Evaluation::Cost(_))
     }
-    pub(crate) fn single_route_seed_limit(&self, initial_limit: usize, splits: usize) -> usize {
+    pub(crate) fn max_plans(&self) -> Option<usize> {
         match &self.evaluation {
-            Evaluation::Cost(CandidateChecks { max_plans: Some(max_plans), .. }) if splits > 1 => {
+            Evaluation::Cost(checks) => checks.max_plans,
+            Evaluation::Admission(_) => None,
+        }
+    }
+    pub(crate) fn single_route_seed_limit(&self, initial_limit: usize, splits: usize) -> usize {
+        match self.max_plans() {
+            Some(max_plans) if splits > 1 => {
                 // Leave worker attempts for executable split proposals. Keep
                 // one single-route attempt even when the limit is one plan.
                 initial_limit.min(max_plans.div_ceil(2).max(1))
             }
             _ => initial_limit,
+        }
+    }
+    /// Whole-order probes are already ranked by gross value. Keep the leader
+    /// and give the best direct fill a chance to compensate for a weaker
+    /// gross amount with lower execution costs before worker attempts run out.
+    pub(crate) fn prioritize_direct_seed<T>(
+        &self,
+        full_probes: &mut [T],
+        seed_limit: usize,
+        is_direct: impl Fn(&T) -> bool,
+    ) {
+        let Some(max_plans) = self.max_plans() else {
+            return;
+        };
+        let slots = seed_limit.min(max_plans);
+        if slots < 2 || slots >= full_probes.len() {
+            return;
+        }
+        if let Some(index) = full_probes.iter().position(is_direct).filter(|&i| i >= slots) {
+            full_probes[1..=index].rotate_right(1);
         }
     }
     pub(crate) fn fee_topology_limits(

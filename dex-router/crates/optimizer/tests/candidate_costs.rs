@@ -117,6 +117,37 @@ fn zero_fee_bound_skip_is_distinct_from_pricing_and_execution_rejection() {
 
 #[test]
 fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
+    check_direct_break_even(2, 2, 32, false, &[2, 1]);
+}
+
+#[test]
+fn fee_seed_compares_direct_at_break_even_with_three_retained_routes() {
+    check_direct_break_even(3, 2, 32, false, &[2, 1]);
+}
+
+#[test]
+fn fee_seed_compares_direct_when_math_budget_binds_before_fee_budget() {
+    check_direct_break_even(3, 3, 2, false, &[2, 1]);
+}
+
+#[test]
+fn fee_seed_preserves_gross_leader_and_ample_budget_order() {
+    check_direct_break_even(3, 1, 32, false, &[2]);
+    check_direct_break_even(3, 3, 32, false, &[2, 2, 1]);
+}
+
+#[test]
+fn fee_seed_skips_partial_input_and_unfundable_output_probes() {
+    check_direct_break_even(3, 2, 32, true, &[2, 2]);
+}
+
+fn check_direct_break_even(
+    max_candidates: usize,
+    max_plans: usize,
+    max_evaluations: usize,
+    restrict_direct: bool,
+    expected_order: &[usize],
+) {
     let mut pools = vec![bound_pool(1, 1_000_000, 1_000_000)];
     for i in 0..2u8 {
         let middle = format!("0x{:040x}", 0x12 + i);
@@ -129,13 +160,21 @@ fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
     let graph = Graph::build(&pools).unwrap();
     let budget = Budget {
         max_hops: 2,
-        max_candidates: 2,
+        max_candidates,
         split_parts: 1,
         max_expansions: 128,
     };
     let order = amount(10_000);
-    let cap = amount(11_000);
-    let forward = xone_routing::search(&graph, &pools, SELL, BUY, &order, budget).unwrap();
+    let cap = amount(if restrict_direct { 10_100 } else { 11_000 });
+    let mut forward = xone_routing::search(&graph, &pools, SELL, BUY, &order, budget).unwrap();
+    if restrict_direct {
+        let direct = forward
+            .candidates
+            .iter_mut()
+            .find(|path| path.edges.len() == 1)
+            .unwrap();
+        *direct = paths_for_pair(&pools[..1], SELL, BUY, 5000, 1).remove(0);
+    }
     let reverse = xone_routing::exact_out::search(
         &graph,
         &pools,
@@ -150,8 +189,8 @@ fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
         },
     )
     .unwrap();
-    assert_eq!(forward.candidate_limit_dropped, 1);
-    assert_eq!(reverse.candidate_limit_dropped, 1);
+    assert_eq!(forward.candidate_limit_dropped, 3 - max_candidates);
+    assert_eq!(reverse.candidate_limit_dropped, 3 - max_candidates);
     let refine = || RefinementExecution {
         execution: execution(),
         refine_until: Instant::now() + Duration::from_secs(10),
@@ -160,21 +199,32 @@ fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
     // Direct and best two-hop gross amounts from the V2 integer formulas:
     // 9,871 vs 9,920 out and 10,132 vs 10,082 in. Move the extra hop's
     // cost one atom below and above the respective break-even points.
-    for (extra_in, extra_out, hops) in [(48, 49, 2), (50, 51, 1)] {
-        let fee = |count: usize, premium: u128| {
+    for (extra_in, extra_out, direct_wins) in [(48, 49, false), (50, 51, true)] {
+        let hops = if direct_wins && expected_order.contains(&1) {
+            1
+        } else {
+            2
+        };
+        let fee = |seen: &mut Vec<usize>, count: usize, premium: u128| {
+            if seen.len() >= max_plans {
+                return Ok(CandidateCost::BudgetExhausted);
+            }
+            seen.push(count);
             Ok(CandidateCost::Priced(amount(
                 10 + if count == 1 { 0 } else { premium },
             )))
         };
+        let mut buy_order = Vec::new();
+        let mut sell_order = Vec::new();
         let buy = xone_optimizer::optimize_with_budgeted_candidate_checks(
             &pools,
             &forward.candidates,
             &order,
-            limits(1, 1, 32),
+            limits(1, 1, max_evaluations),
             refine(),
             CandidateChecks {
-                max_plans: Some(2),
-                evaluate: &mut |plan| fee(plan.routes[0].path.edges.len(), extra_in),
+                max_plans: Some(max_plans),
+                evaluate: &mut |plan| fee(&mut buy_order, plan.routes[0].path.edges.len(), extra_in),
             },
         )
         .unwrap();
@@ -183,17 +233,19 @@ fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
             &reverse.candidates,
             &order,
             &cap,
-            limits(1, 1, 32),
+            limits(1, 1, max_evaluations),
             refine(),
             CandidateChecks {
-                max_plans: Some(2),
-                evaluate: &mut |plan| fee(plan.routes[0].edges.len(), extra_out),
+                max_plans: Some(max_plans),
+                evaluate: &mut |plan| fee(&mut sell_order, plan.routes[0].edges.len(), extra_out),
             },
         )
         .unwrap();
+        assert_eq!(buy_order, expected_order);
+        assert_eq!(sell_order, expected_order);
         for ranking in [&buy.ranking, &sell.ranking] {
             assert!(ranking.cost_adjustment_applied);
-            assert_eq!(ranking.priced_candidates, 2);
+            assert_eq!(ranking.priced_candidates, max_plans.min(max_evaluations));
         }
         let receipt = &buy.optimization.allocation;
         let payment = &sell.optimization.allocation;
@@ -208,12 +260,12 @@ fn final_limit_priced_search_switches_at_the_direct_route_break_even() {
             amount(if hops == 1 { 10132 } else { 10082 })
         );
         assert_eq!(
-            buy.ranking.signed_objective_token_units.as_deref(),
-            Some(if hops == 1 { "9861" } else { "9862" })
+            buy.ranking.signed_objective_token_units,
+            Some(if hops == 1 { 9861 } else { 9910 - extra_in }.to_string())
         );
         assert_eq!(
-            sell.ranking.signed_objective_token_units.as_deref(),
-            Some(if hops == 1 { "10142" } else { "10141" })
+            sell.ranking.signed_objective_token_units,
+            Some(if hops == 1 { 10142 } else { 10092 + extra_out }.to_string())
         );
     }
 }

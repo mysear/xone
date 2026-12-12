@@ -356,7 +356,9 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/196");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/197");
+                assert_eq!(limits["singleRouteCostSeedOrder"],
+                    "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
                 assert_eq!(limits["finalCandidateRetentionPolicy"],
                     "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT");
                 assert_eq!(limits["sharedV2BranchSearch"], json!({

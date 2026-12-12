@@ -187,14 +187,19 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196")
+COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", "quote-search-policy/197")
 
 
 def audit_shared_search(quote):
     """Counters are cumulative over all tried bases, including unsuccessful candidates."""
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
-    if version == "quote-search-policy/196":
+    if version == "quote-search-policy/197":
+        require(limits.get("singleRouteCostSeedOrder") ==
+                "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER", "invalid fee seed order")
+    else:
+        require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
+    if version in ("quote-search-policy/196", "quote-search-policy/197"):
         strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V37", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V62"}
         require(limits.get("finalCandidateRetentionPolicy") ==
                 "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT", "invalid direct retention policy")

@@ -2255,6 +2255,7 @@ impl Solver<'_, '_, '_> {
         if self.execution.refinement_until.is_none()
             && limit == self.paths.len()
             && self.limits.max_evaluations >= self.paths.len()
+            && self.scorer.as_ref().and_then(|s| s.max_plans()).is_none_or(|n| n >= limit)
         {
             return order;
         }
@@ -2996,7 +2997,15 @@ fn optimize_inner<'a>(
         seed_limit
     };
     let mut seed_limited = seed_limit < paths.len();
-    let mut single_routes = solver.single_route_order(seed_limit).into_iter();
+    let mut single_routes = solver.single_route_order(seed_limit);
+    if let Some(scorer) = &solver.scorer {
+        scorer.prioritize_direct_seed(
+            &mut single_routes[..full_probes],
+            seed_limit.min(limits.max_evaluations),
+            |&index| paths[index].edges.len() == 1,
+        );
+    }
+    let mut single_routes = single_routes.into_iter();
     let seeded = (|| {
         for path in single_routes.by_ref().take(seed_limit) {
             solver.evaluate(&[(path, limits.parts)])?;

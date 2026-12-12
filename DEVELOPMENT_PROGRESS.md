@@ -1684,6 +1684,16 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [集中回归](integration/artifacts/local/quote-round179.Fz8yVR/asuite179.log)18 组 Rust 347 项通过、7 项默认忽略。新增四例均通过，含双模式费用临界点上下各一个原子单位、唯一名额、付款上限及拆单保护。[联合验收单测](integration/artifacts/local/quote-round179.Fz8yVR/ajoint179.log)12 项、投影示例编译检查、[双向 Geth 共享回放](integration/artifacts/local/quote-round179.Fz8yVR/dag/report.json)与[前端六份新旧报价](integration/artifacts/local/quote-round179.Fz8yVR/afront179.log)均通过。独立复核六份报价的策略与路径摘要，30 个篡改样本全部拒绝。未广播公网交易，主网覆盖及现场待验项不变。
 
+### 最佳兑换量第五十一轮（2026-12-13）
+
+按 §13.1–13.4、§23.9 补齐候选保留之后的计费顺序。路径保留上限、分配评估上限和执行计费上限各自生效。首批整单可比较名额取拆单预留后的整单名额、评估上限和计费上限三者最小值。当名额至少为二且最佳可行直连排在名额外时，[ExactIn](dex-router/crates/optimizer/src/search.rs) 和 [ExactOut](dex-router/crates/optimizer/src/exact_out.rs) 保持毛额最佳在前，将该直连调到第二位。仅调整有限计费排序，不额外请求仿真。策略 `quote-search-policy/197` 披露 `singleRouteCostSeedOrder`。预算耗尽仍可能错过未计费方案。
+
+[旧版 fba9e428 对照](integration/artifacts/local/quote-round180.HvY3nZ/bbase180.log)在三条路径保留、两次计费及三次计费但仅两次评估时均先取两条多跳。新版[双向回归](dex-router/crates/optimizer/tests/candidate_costs.rs)覆盖这两种上限、单名额、充足名额、部分输入及超出付款上限的直连。
+
+[原版 Router02 回放](integration/artifacts/local/quote-round180.HvY3nZ/direct-final/report.json)在同一五池快照下核对两种金额模式、两种估值和两组预算，共 8 个 HTTP 场景、12 次独立执行回放。按原合约六份交易回执枚举三条路线，低估值两跳胜出，高估值直连胜出。保留三条且限两次计费时，低估值下两条路线由零费用界排除，高估值下披露 `SIMULATION_LIMIT` 和 `PRICING_INTERRUPTED`，再次请求重新计费，净额一致。测试价格为受控输入。
+
+[集中回归](integration/artifacts/local/quote-round180.HvY3nZ/bsuite180.log) 18 组 Rust 通过 351 项，忽略 7 项。示例编译检查、12 项 Python 测试、/195 与 /196 历史报价和篡改拒绝验证通过。并发首测遇到单次仿真超时及共享池报价在重组断言前过期。保持时限不变，串行复跑直连和 [Geth 双向共享池重组](integration/artifacts/local/quote-round180.HvY3nZ/dag-final/report.json)通过。前端复验 6 份报价并拒绝 228 次篡改。独立审查与验收通过本轮范围，未验证主网负载表现。主网固定金额覆盖仍为 52/64，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -363,9 +363,10 @@ async fn main() {
         .map(|value| value.parse().unwrap())
         .unwrap_or(60000);
     config.config.routing.max_splits = 1;
-    if std::env::var("XONE_DIRECT_LIMIT").as_deref() == Ok("1") {
+    let direct_limit = std::env::var("XONE_DIRECT_LIMIT");
+    if let Ok(limit @ ("1" | "fee-seed")) = direct_limit.as_deref() {
         assert!(!use_split_bank && std::env::var_os("XONE_CANDIDATE_COST_CORPUS").is_some());
-        config.config.routing.max_candidates = 2;
+        config.config.routing.max_candidates = if limit == "fee-seed" { 3 } else { 2 };
     }
     for split in bundle
         .split_executor
