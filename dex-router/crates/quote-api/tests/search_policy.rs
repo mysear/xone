@@ -1,18 +1,35 @@
-use serde_json::json;
-use xone_domain::{hash, Snapshot};
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use xone_domain::{hash, Amount, Snapshot};
 use xone_quote_api::Api;
 #[path = "support/bound_v2_snapshot.rs"]
 mod bound_v2_snapshot;
 
+async fn call(api: &Api, request: axum::http::request::Builder, body: Body) -> Value {
+    let response = api
+        .handler()
+        .oneshot(
+            request
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let result: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+    result
+}
+
 #[tokio::test]
 async fn http_replays_two_shared_routes_beyond_the_four_part_grid() {
-    use axum::{
-        body::{to_bytes, Body},
-        http::{Request, StatusCode},
-    };
-    use tower::ServiceExt;
-    use xone_domain::Amount;
-
     // Synthetic V2 curves. The best four-part quotes are 100 out and 53 in.
     // The unique integer winners use 11+42 inputs and 47+6 output targets.
     for (exact_out, reserves, expected) in [
@@ -53,28 +70,113 @@ async fn http_replays_two_shared_routes_beyond_the_four_part_grid() {
             request["sellAmount"] = json!("53");
             ("/v1/quote", "grossBuyAmount")
         };
-        let response = api
-            .handler()
-            .oneshot(
-                Request::post(uri)
-                    .header("authorization", format!("Bearer {}", api.config.token))
-                    .header("content-type", "application/json")
-                    .body(Body::from(request.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let quote: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
-                .unwrap();
-        assert_eq!(status, StatusCode::OK, "{quote}");
+        let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
         let search = &quote["quality"]["allocationSearch"];
         assert_eq!(quote[field], expected, "{search}");
         assert_eq!(search["evaluations"], 106, "{search}");
         assert_eq!(search["offGridEvaluations"], 98, "{search}");
         assert_eq!(search["selectedOutsideGrid"], true);
         assert_eq!(search["budgetExhausted"], false);
+    }
+}
+
+#[tokio::test]
+async fn http_shared_three_path_plans_distinguish_grid_completion_from_integer_budget() {
+    // Three branches share pool 3 first for ExactIn and last for ExactOut.
+    // Independent integer enumeration: 3 singles + 6*16 pairs + 6*C(16,2) triples.
+    // The four-part grid alone yields 30 out or 14 in, respectively.
+    let address = |n: usize| format!("0x{n:040x}");
+    for (exact_out, reserves, winner, amount) in [
+        (
+            false,
+            [(47u64, 78u64), (25, 55), (50, 88), (180, 248)],
+            [(0, "3"), (2, "8"), (1, "6")],
+            "32",
+        ),
+        (
+            true,
+            [(50, 109), (29, 81), (56, 116), (236, 171)],
+            [(0, "4"), (1, "12"), (2, "1")],
+            "13",
+        ),
+    ] {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        for (i, (x, y)) in reserves.into_iter().enumerate() {
+            let pool = &mut snapshot.pools[i];
+            let left = if (i == 3) != exact_out { 31 } else { 32 };
+            pool.token0 = address(left);
+            pool.token1 = address(left + 1);
+            pool.reserve0 = Amount(x.into());
+            pool.reserve1 = Amount(y.into());
+        }
+        bound_v2_snapshot::bind(&mut snapshot);
+        let mut request = json!({
+            "chainKey":"evm:31337", "sellToken":address(31), "buyToken":address(33),
+            "caller":address(51), "recipient":address(52), "verification":"FAST","slippageBps":0,
+        });
+        let (uri, field) = if exact_out {
+            request["kind"] = json!("EXACT_OUT");
+            request["buyAmount"] = json!("17");
+            request["maxSellAmount"] = json!("1000");
+            ("/v1/quote-exact-out", "requiredSellAmount")
+        } else {
+            request["kind"] = json!("EXACT_IN");
+            request["sellAmount"] = json!("17");
+            ("/v1/quote", "grossBuyAmount")
+        };
+        for cap in [100, 1500] {
+            let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+            cfg.token = "explicit-search-policy-test-credential".into();
+            cfg.config.api.quote_timeout_ms = 10000;
+            cfg.config.routing.split_parts = 4;
+            cfg.config.routing.max_splits = 3;
+            cfg.config.routing.max_allocation_evaluations = Some(cap);
+            let api = Api::new(cfg).unwrap();
+            api.replica.install_baseline(snapshot.clone()).unwrap();
+            let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
+            let id = quote["quoteId"].as_str().unwrap();
+            let evidence = call(
+                &api,
+                Request::get(format!("/internal/quotes/{id}/evidence")),
+                Body::empty(),
+            )
+            .await;
+            let plan = &evidence["execution_plan"];
+            assert_eq!(plan["context"]["caller"], request["caller"]);
+            assert_eq!(plan["context"]["recipient"], request["recipient"]);
+            assert_eq!(plan["plan_hash"], quote["planHash"]);
+            assert_eq!(plan["allocation"]["routes"], quote["routes"]);
+            let quality = &quote["quality"];
+            let search = &quality["allocationSearch"];
+            assert_eq!(quality["candidateSearch"]["retainedPaths"], 3);
+            assert_eq!(search["gridPlanCountLowerBound"], 39);
+            assert_eq!(search["gridPlanCountExact"], true);
+            assert_eq!(search["exhaustiveWithinGrid"], true, "{search}");
+            assert_eq!(search["maxEvaluations"], cap);
+            assert_eq!(search["evaluations"], cap.min(819), "{search}");
+            assert_eq!(search["offGridEvaluations"], cap.min(819) - 39, "{search}");
+            assert_eq!(search["budgetExhausted"], cap < 819, "{search}");
+            if cap < 819 {
+                assert_eq!(quality["budgetExhausted"], true);
+                assert!(search["offGridPending"].as_u64().unwrap() > 0);
+                continue;
+            }
+            assert!(search.get("offGridPending").is_none());
+            assert_eq!(search["selectedOutsideGrid"], true);
+            assert_eq!(quote[field], amount);
+            let routes = quote["routes"].as_array().unwrap();
+            assert_eq!(routes.len(), 3);
+            for (route, (branch, shard)) in routes.iter().zip(winner) {
+                let (edge, actual) = if exact_out {
+                    (&route["edges"][0], &route["amount_out"])
+                } else {
+                    (&route["path"]["edges"][1], &route["amount_in"])
+                };
+                assert_eq!(edge["pool_id"], snapshot.pools[branch].pool_id);
+                assert_eq!(actual, shard);
+            }
+        }
     }
 }
 
@@ -124,8 +226,10 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/189");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/190");
                 assert_eq!(limits["maxSharedTwoPathRefinementAtoms"], 128);
+                assert_eq!(limits["maxSharedIntegerPlans"], 4096);
+                assert_eq!(limits["offGridPendingScope"], "QUEUED_UNEVALUATED_PLANS_ONLY");
                 assert_eq!(limits["maxHops"], api.config.config.routing.max_hops);
                 assert_eq!(limits["maxAllocationEvaluations"], 7);
                 assert_eq!(

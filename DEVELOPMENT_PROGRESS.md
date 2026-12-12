@@ -1326,6 +1326,16 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 下一步继续核对共享池多路径下的净费用排序、候选预算与质量披露。现场验收后补，未签名或广播。
 
+### 最佳兑换量第十轮（2026-12-12）
+
+策略 190 将共享池整数补扫扩展到多条候选。网格完成后，在剩余时间和评估预算内枚举合法拆分及执行顺序，跳过网格与已尝试方案。按可拆路径数、仅限首笔的路径数、金额和拆单上限预估规模，最多 4096 个有序方案。两条可拆路径仍有 128 原子单位上限。超过规模时继续使用已有网格与局部优化。接口披露这些条件，`offGridPending` 只统计已排队且未评估的方案，不代表所有未搜索组合。
+
+独立验收穷举 3474 个方案，核对四组优化器与两组 HTTP 样例。三路径 HTTP 两例各有 39 个网格点、819 个整数方案。相对四等分网格，ExactIn 最多收到 32 而网格为 30，ExactOut 最少付出 13 而网格为 14。限 100 次评估时网格已完成，整体搜索仍标记截断。带路径激活费的四组最优路径数分别从 3、3、2、2 降至 1、2、1、1。另在本地 OP 费用回放核对执行费和 rollup 费对路径排名的影响。[独立穷举](dex-router/crates/optimizer/tests/shared_multi_oracle.rs) · [HTTP 预算](dex-router/crates/quote-api/tests/search_policy.rs) · [OP 对照](integration/artifacts/local/quote-round139.IJgpzb/nop139.log)
+
+独立审查与验收通过。Rust 25 组 323 项通过，18 项默认忽略。另跑 11 项归档检查和 2 项 OP 费用检查，12 项通过，严格原始计划仍有 10 条缺状态的预期拒绝，逐条匹配能力报告。5 项进程探针及远端检查点本轮未跑。EVM 56 份补齐状态的计划、Ethereum 双跳 4 份计划、本地 Bank 16 份计划均通过复验。三服务契约与 4 项 Python 网格测试通过。[统一回归](integration/artifacts/local/quote-round139.IJgpzb/nsuite139.log) · [EVM](integration/artifacts/local/quote-round139.IJgpzb/nevm138.log) · [双跳](integration/artifacts/local/quote-round139.IJgpzb/nvm139.log) · [Bank](integration/artifacts/local/quote-round139.IJgpzb/nbank138.log)
+
+上述小图对照不保证大额请求全局最优。下一步继续核对实际代币精度下的大额共享路径分配、费用与搜索预算。主网固定金额覆盖仍为 52/64，现场统一后补，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

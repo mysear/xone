@@ -27,6 +27,9 @@ pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
 pub const MAX_OFF_GRID_CONFLICT_RETRIES: usize = 4;
 pub const MAX_SHARED_CAPACITY_ORDERS: usize = 8;
 pub const MAX_SHARED_PAIR_ATOMS: usize = 128;
+/// Maximum number of ordered integer allocations in a small shared graph,
+/// including whole orders on split-eligible paths.
+pub const MAX_SHARED_INTEGER_PLANS: usize = 4096;
 pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
@@ -112,15 +115,47 @@ pub(super) fn shared_pool_pairs<'a>(
     Ok(pairs)
 }
 
-/// A shared pool's second fill depends on the first fill's rounded state.
-/// After ordinary refinement, cover the remaining small two-path splits even
-/// when no split beat a whole order on the grid. Callers drain the ordinary
-/// queue first so every entry in `seen` has already had its turn.
-pub(super) fn remaining_shared_pair_splits<'a>(
+/// Visit each positive composition in every admissible physical execution
+/// order. One route may be restricted to the first fill. Returning false from
+/// the visitor stops generation as soon as the queue has enough work.
+fn visit_integer_splits(
+    first: &[usize],
+    following: &[usize],
+    remaining: usize,
+    depth: usize,
+    plan: &mut Vec<(usize, BigUint)>,
+    visit: &mut impl FnMut(&[(usize, BigUint)]) -> Result<bool>,
+) -> Result<bool> {
+    let widths = if depth == 1 { remaining..=remaining } else { 1..=remaining - depth + 1 };
+    for width in widths {
+        for &index in if plan.is_empty() { first } else { following } {
+            if plan.iter().any(|&(path, _)| path == index) {
+                continue;
+            }
+            plan.push((index, BigUint::from(width)));
+            let more = if depth == 1 {
+                visit(plan)?
+            } else {
+                visit_integer_splits(first, following, remaining - width, depth - 1, plan, visit)?
+            };
+            plan.pop();
+            if !more {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Shared fills depend on the rounded state left by earlier legs. After
+/// ordinary refinement and grid replay, cover the remaining integer plans
+/// even when no grid split beat a whole order. The search space is bounded
+/// before enumeration, independently of the request's remaining work.
+pub(super) fn remaining_shared_splits<'a>(
     pools: &'a [Pool],
-    paths: impl ExactSizeIterator<Item = &'a [Edge]>,
+    paths: impl Iterator<Item = (usize, &'a [Edge])>,
     total: &Amount,
-    parts: usize,
+    remaining: OptimizationLimits,
     first_only: &[bool],
     seen: &BTreeSet<Vec<(usize, BigUint)>>,
     check: impl Fn() -> Result<()>,
@@ -128,29 +163,91 @@ pub(super) fn remaining_shared_pair_splits<'a>(
     let Some(n) = total.0.to_usize() else {
         return Ok(Vec::new());
     };
-    if paths.len() != 2 || n <= parts || n > MAX_SHARED_PAIR_ATOMS
-        || shared_pool_pairs(pools, paths, 1, |_, _| true, &check)?.is_empty()
+    if n <= remaining.parts || n > MAX_SHARED_INTEGER_PLANS || remaining.max_splits < 2 {
+        return Ok(Vec::new());
+    }
+    let (eligible, edges): (Vec<_>, Vec<_>) = paths.unzip();
+    let restricted = |index: usize| first_only.get(index) == Some(&true);
+    let following: Vec<_> = eligible.iter().copied().filter(|&i| !restricted(i)).collect();
+    let count = eligible.len();
+    let depth = remaining.off_grid_split_limit(total, count).min(following.len() + 1);
+    if depth < 2 || (count == 2 && n > MAX_SHARED_PAIR_ATOMS)
+        || proposal_count(count, count - following.len(), n, depth, MAX_SHARED_INTEGER_PLANS)
+            > MAX_SHARED_INTEGER_PLANS
     {
         return Ok(Vec::new());
     }
+    let can_pair = |a: usize, b: usize| !restricted(eligible[a]) || !restricted(eligible[b]);
+    if shared_pool_pairs(pools, edges.into_iter(), 1, can_pair, &check)?.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // The caller drained previous queues. Keep one extra proposal so a
+    // depleted evaluation budget is visible as pending work and truncation.
     let mut plans = Vec::new();
-    for left in 1..n {
-        check()?;
-        let amount = BigUint::from(left);
-        if grid_boundary(total, parts, &amount).is_some() {
-            continue;
-        }
-        for (first, second) in [(0, 1), (1, 0)] {
-            if first_only.get(second) == Some(&true) {
-                continue;
+    let mut plan = Vec::with_capacity(depth);
+    for size in 2..=depth {
+        let complete = visit_integer_splits(&eligible, &following, n, size, &mut plan, &mut |candidate| {
+            check()?;
+            if !seen.contains(candidate)
+                && !on_grid(total, remaining.parts, candidate.iter().map(|(_, amount)| amount))
+            {
+                plans.push(candidate.to_vec());
             }
-            let plan = vec![(first, amount.clone()), (second, BigUint::from(n - left))];
-            if !seen.contains(&plan) {
-                plans.push(plan);
-            }
+            Ok(plans.len() <= remaining.max_evaluations)
+        })?;
+        if !complete {
+            break;
         }
     }
     Ok(plans)
+}
+
+#[test]
+fn shared_integer_completion_bounds_work_and_preserves_route_restrictions() {
+    let shared = [Edge {
+        pool_id: "shared".into(),
+        protocol: "uniswap-v2".into(),
+        zero_for_one: true,
+        to: "B".into(),
+        from_token: None,
+        orca_two_hop: false,
+    }];
+    // Index 1 is a single-route-only path omitted by the caller.
+    let generate = |atoms: usize, first_only: &[bool], budget: usize, seen: &BTreeSet<_>| {
+        remaining_shared_splits(
+            &[],
+            [0, 2, 3, 4].into_iter().map(|i| (i, shared.as_slice())),
+            &Amount(BigUint::from(atoms)),
+            OptimizationLimits { parts: 3, max_splits: 4, max_evaluations: budget },
+            first_only,
+            seen,
+            || Ok(()),
+        ).unwrap()
+    };
+    let mut seen = BTreeSet::new();
+    // At eleven atoms, 4,084 ordered plans include 52 grid points. The
+    // twelfth atom pushes the space past the independent work ceiling.
+    assert_eq!(generate(11, &[], 0, &seen).len(), 1);
+    assert_eq!(generate(11, &[], 4, &seen).len(), 5);
+    let plans = generate(11, &[], 4096, &seen);
+    assert_eq!(plans.len(), 4084 - 52);
+    assert!(plans.iter().any(|plan| plan.len() == 4));
+    assert_eq!(plans.iter().collect::<BTreeSet<_>>().len(), plans.len());
+    assert!(generate(12, &[], 4096, &seen).is_empty());
+    assert!(generate(usize::MAX, &[], 4096, &seen).is_empty());
+
+    let first_only = [true, false, true, false, false];
+    seen.insert(vec![(2, BigUint::one()), (3, BigUint::from(10u8))]);
+    let plans = generate(11, &first_only, 4096, &seen);
+    // Six valid ordered pairs and four valid triples, minus grid and seen.
+    assert_eq!(plans.len(), 6 * (10 - 2) + 4 * (45 - 1) - 1);
+    for plan in plans {
+        assert!(!seen.contains(&plan));
+        assert!(plan.iter().all(|&(i, _)| i != 1));
+        assert!(plan[1..].iter().all(|&(i, _)| !first_only[i]));
+        assert_eq!(plan.iter().map(|(_, x)| x).sum::<BigUint>(), BigUint::from(11u8));
+    }
 }
 
 pub(super) fn balanced_shared_pair_plans<'a>(
@@ -3032,8 +3129,9 @@ fn optimize_inner<'a>(
             solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, Some(&mut completed))?;
         }
         if grid_exhaustive && off_grid.len() == 0 && solver.execution.refinement_until.is_some() {
-            off_grid = remaining_shared_pair_splits(
-                pools, paths.iter().map(|path| path.edges.as_slice()), input, limits.parts,
+            off_grid = remaining_shared_splits(
+                pools, paths.iter().enumerate().filter_map(|(i, path)| solver.can_split[i].then_some((i, path.edges.as_slice()))),
+                input, OptimizationLimits { max_evaluations: limits.max_evaluations - solver.evaluations, ..limits },
                 &[], &off_grid_seeds, || solver.check_time(),
             )?.into_iter();
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
