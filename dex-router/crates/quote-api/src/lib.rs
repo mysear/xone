@@ -27,6 +27,7 @@ mod token_behavior;
 mod transaction_economics;
 mod transaction_lifecycle;
 mod trident_execution;
+mod unified_quote;
 mod v4_execution;
 mod wrapped_funding;
 pub use exact_out::ExactOutRequest;
@@ -703,6 +704,7 @@ impl Api {
             .route("/metrics", get(metrics))
             .route("/v1/quote", post(quote))
             .route("/v1/quote-exact-out", post(exact_out::quote))
+            .route("/v1/quotes", post(unified_quote::quote))
             .route("/v1/chains", get(chain_capabilities::chains))
             .route("/v1/pools/{id}", get(pool_state::get_pool))
             .route("/v1/quote-options", get(quote_options))
@@ -2195,16 +2197,28 @@ fn failure(e: xone_domain::Error) -> HttpError {
     };
     (status, Json(json!({"error":e.0})))
 }
+fn begin_quote(api: &Api, headers: &HeaderMap) -> std::result::Result<(), HttpError> {
+    api.authorize(headers).map_err(failure)?;
+    api.rate_limit().map_err(failure)?;
+    api.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 async fn quote(
     State(api): State<Api>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    api.authorize(&headers).map_err(failure)?;
-    api.rate_limit().map_err(failure)?;
-    api.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    begin_quote(&api, &headers)?;
     let request: QuoteRequest = serde_json::from_slice(&body)
         .map_err(|_| failure(err("INVALID_REQUEST_AMOUNT_MUST_BE_STRING")))?;
+    respond_exact_in(&api, request).await
+}
+
+async fn respond_exact_in(
+    api: &Api,
+    request: QuoteRequest,
+) -> std::result::Result<Json<Value>, HttpError> {
     match api.quote(request).await {
         Ok(v) => {
             api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);

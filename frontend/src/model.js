@@ -1,3 +1,26 @@
+export function quoteRequest(fields) {
+  const {kind, verification, caller, recipient, ...params} = fields;
+  if (!['EXACT_IN','EXACT_OUT'].includes(kind) || Object.hasOwn(fields, 'mode')) {
+    throw new Error('报价类型不明确');
+  }
+  if (!Object.hasOwn(fields,'caller') && !Object.hasOwn(fields,'recipient') && verification === 'FAST') {
+    return {path:kind === 'EXACT_OUT' ? '/v1/quote-exact-out' : '/v1/quote', body:fields};
+  }
+  if (!caller?.trim() || !recipient?.trim()) throw new Error('请填写调用方和收款方地址');
+  if (!['FAST','VERIFIED'].includes(verification)) throw new Error('请指定交易报价验证方式');
+  return {path:'/v1/quotes', body:{...params,mode:kind,verification,caller,recipient}};
+}
+
+export function quoteVerificationMatches(fields, quote) {
+  const proof = quote?.verification;
+  if (!proof || quote.kind !== fields.kind) return false;
+  if (fields.verification === 'FAST') return proof.level === 'INDICATIVE' && proof.success === false;
+  return fields.verification === 'VERIFIED' && proof.level === 'VERIFIED' && proof.success === true &&
+    proof.planHash === quote.planHash && proof.executionSelectionHash === quote.executionSelectionHash &&
+    [proof.planHash, proof.evidenceId, proof.simulatorVersion, proof.executionContextBlockHash]
+      .every(value => typeof value === 'string' && value.trim().length > 0);
+}
+
 export function positiveInteger(value, label) {
   if (value.length > 78 || !/^[0-9]+$/.test(value) || BigInt(value) === 0n || BigInt(value) >= (1n << 256n)) {
     throw new Error(`${label}必须是大于 0 的最小单位整数`);

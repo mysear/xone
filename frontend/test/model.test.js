@@ -1,7 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {poolCombinationText, poolSnapshotMatches, poolSnapshotPath} from '../src/model.js';
+import {poolCombinationText, poolSnapshotMatches, poolSnapshotPath, quoteRequest, quoteVerificationMatches} from '../src/model.js';
 import {positiveInteger,boundedInteger,routeView,estimateCandidatePools,snapshotView,snapshotHistoryGaps,snapshotTimestamp,escapeHtml,protocolBindingsMatch,singlePreparationPool,evmPreparationPools,evmPreparedSimulationAvailable,evmPreparedEvidenceMatches,evmFeeRequest} from '../src/model.js';
+test('only addressed quotes use mode and the unified endpoint, preserving atomic amounts', () => {
+  const amount='9007199254740993123456';
+  for (const kind of ['EXACT_IN','EXACT_OUT']) {
+    const args=kind==='EXACT_IN' ? {sellAmount:amount} : {buyAmount:'123',maxSellAmount:amount};
+    const estimate={kind,...args,verification:'FAST'};
+    assert.deepEqual(quoteRequest(estimate),{
+      path:kind==='EXACT_IN'?'/v1/quote':'/v1/quote-exact-out',body:estimate
+    });
+    for (const verification of ['FAST','VERIFIED']) {
+      const addressed={...args,caller:'from',recipient:'to',verification,slippageBps:50,constraints:{maxHops:3}};
+      assert.deepEqual(quoteRequest({...addressed,kind}),{path:'/v1/quotes',body:{...addressed,mode:kind}});
+    }
+    for (const change of [{verification:'VERIFIED'},{caller:'from'},{recipient:'to'},{mode:kind},
+      {kind:'UNKNOWN'},{caller:'from',recipient:' ',verification:'VERIFIED'},
+      {caller:'from',recipient:'to',verification:'unknown'}]) {
+      assert.throws(()=>quoteRequest({...estimate,...change}));
+    }
+  }
+});
+test('transaction quotes cannot change mode, downgrade verification or replace the selected plan', () => {
+  const request={kind:'EXACT_OUT',verification:'VERIFIED'};
+  const proof={level:'VERIFIED',success:true,planHash:'p',evidenceId:'e',executionContextBlockHash:'b',
+    simulatorVersion:'s',executionSelectionHash:'shared'};
+  const quote={kind:request.kind,planHash:'p',executionSelectionHash:'shared',verification:proof};
+  assert.ok(quoteVerificationMatches(request,quote));
+  for (const key of Object.keys(proof)) {
+    assert.equal(quoteVerificationMatches(request,{...quote,verification:{...proof,[key]:null}}),false,key);
+  }
+  assert.equal(quoteVerificationMatches(request,{...quote,kind:'EXACT_IN'}),false);
+  assert.equal(quoteVerificationMatches(request,{...quote,planHash:'other'}),false);
+  const fast={...request,verification:'FAST'};
+  const indicative={kind:request.kind,verification:{level:'INDICATIVE',success:false}};
+  assert.equal(quoteVerificationMatches(request,indicative),false);
+  assert.equal(quoteVerificationMatches(fast,quote),false);
+  assert.ok(quoteVerificationMatches(fast,indicative));
+});
+
 test('pool lookups include explicit chain and view pins even for non-quotable pools', () => {
   const chain = {chainKey:'evm:56', ready:true, viewId:'parent'};
   const pool = {poolId:'a/b?c#d', protocolViewId:'model', available:false};

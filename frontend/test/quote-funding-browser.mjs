@@ -50,9 +50,10 @@ try {
     await page.selectOption('#quoteKind',request.kind);
     await page.fill('#amount',out?request.buyAmount:request.sellAmount);
     if(out) await page.fill('#maxSell',request.maxSellAmount);
-    const response=page.waitForResponse(r=>new URL(r.url()).pathname===(out?'/v1/quote-exact-out':'/v1/quote') && r.request().method()==='POST');
+    const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/v1/quotes' && r.request().method()==='POST');
     await page.click('#prepareButton');
     const res=await response; assert.equal(res.status(),200);
+    assert.equal(res.request().postDataJSON().mode,request.kind);
     const quote=await res.json();
     const funding=quote.costs.nativeFunding;
     await page.waitForFunction(id=>document.querySelector('#result').textContent.includes(id),quote.quoteId);

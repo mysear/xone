@@ -17,6 +17,8 @@ npm run dev
 
 `/v1/quote` 和 `/v1/quote-exact-out` 接受同时省略两项地址的 `FAST` 请求，返回 `estimateOnly: true` 和 `INDICATIVE`。估算采用快照中的协议状态。Slipstream 采用快照记录的参考费率，Managed Balancer 的 BPT 路线需要实际账户权限和余额。交易准备、构建和 `VERIFIED` 报价使用包含两项实际地址的请求。
 
+执行准备区通过 `POST /v1/quotes` 获取交易报价，`mode` 为 `EXACT_IN` 或 `EXACT_OUT`。默认选择 `FAST`，结果标记为 `INDICATIVE`。选择 `VERIFIED` 后，页面要求 Router 返回成功的独立验证结果，并检查计划哈希、执行选择及证据字段。验证不可用时不会自动重试快速报价。切换验证方式会撤销旧交易报价和准备结果，保留免地址估算。
+
 API Token 按 Router 地址保存在当前浏览器会话的 `sessionStorage` 中，关掉会话即失效；切换 Router 不会自动携带另一地址的凭据。前端不从源码中读取部署凭据。
 
 ### 七链固定区块联调

@@ -81,7 +81,7 @@ try {
   await page.fill('#recipient', b.recipient);
   await page.click('#prepareButton');await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('SOURCE_ACCOUNT_MISSING'));assert(await page.locator('#downloadButton').isDisabled());checks.push('derived_missing_ata_blocks_unsigned_download');
   await page.fill('#sourceAccount',b.sourceTokenAccount);await page.fill('#destinationAccount',b.destinationTokenAccount);
-  const boundResponse=page.waitForResponse(r=>r.url().endsWith('/v1/quote-exact-out')&&r.request().method()==='POST');
+  const boundResponse=page.waitForResponse(r=>r.url().endsWith('/v1/quotes')&&r.request().method()==='POST');
   await page.click('#prepareButton');const boundQuote=await (await boundResponse).json();
   await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('账户检查通过'),null,{timeout:30000});
   const downloadPromise=page.waitForEvent('download');await page.click('#downloadButton');const download=await downloadPromise;const downloaded=path.join(output,'unsigned-preparation.json');await download.saveAs(downloaded);const prepared=JSON.parse(await readFile(downloaded,'utf8'));assert(prepared.accountSnapshot.snapshotHash);assert.equal(prepared.accountSnapshot.source,'PREPARATION_RPC_CAPTURE');assert.equal(prepared.accounts,undefined);assert.equal(prepared.planHash,boundQuote.planHash);assert.equal(prepared.signed,false);assert.equal(prepared.submitted,false);assert.equal(prepared.simulationRequired,true);assert(prepared.unsignedTransaction);checks.push('read_only_account_check_and_actual_unsigned_transaction_download');

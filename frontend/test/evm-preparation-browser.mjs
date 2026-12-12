@@ -47,6 +47,7 @@ try{
  assert.equal(await maxHops.inputValue(),String(Math.min(3,Number(await maxHops.getAttribute('max')))));
  report.checks.push('explicit_router_url_and_restored_hop_limit_after_refresh');
  await maxHops.fill('2');
+ assert.match(await page.locator('#executionAddressHint').textContent(),/非零小写 EVM 地址/);
  assert(await page.locator('#evmFeeOptions').isVisible());assert(await page.locator('#sourceAccount').isHidden());assert(await page.locator('.wallet-panel').isHidden());report.checks.push('evm_fees_and_account_controls_are_chain_specific');
  let exactIn;
  for(const kind of ['EXACT_IN','EXACT_OUT']){
@@ -86,11 +87,15 @@ try{
   assert((await page.locator('#result').innerText()).includes(estimate.grossBuyAmount));
   report.checks.push(`${kind}_estimate_survives_address_changes_and_has_no_quote_id`);
   await page.waitForFunction(()=>!document.querySelector('#prepareButton').disabled);
-  const fundedResponse=page.waitForResponse(isQuote);
+  const fundedResponse=page.waitForResponse(r=>r.url()===info.api+'/v1/quotes'&&r.request().method()==='POST');
   const preparedResponse=page.waitForResponse(r=>r.url().endsWith('/prepare-evm')&&r.request().method()==='POST');
   await page.click('#prepareButton');
   const funded=await fundedResponse, q=await funded.json();
   assert.equal(funded.status(),200,JSON.stringify(q));
+  assert.equal(funded.request().postDataJSON().mode,kind);
+  assert.equal(funded.request().postDataJSON().kind,undefined);
+  assert.equal(funded.request().postDataJSON().verification,'FAST');
+  assert.equal(q.verification.level,'INDICATIVE');
   assert.equal(funded.request().postDataJSON().caller,info.request.caller);
   assert.equal(funded.request().postDataJSON().recipient,info.request.recipient);
   const prepRaw=await preparedResponse;const prep=await prepRaw.json();assert.equal(prepRaw.status(),200,JSON.stringify(prep));assert.equal(prep.ready,true);assert.equal(prep.quoteKind,kind);assert.equal(prep.quoteId,q.quoteId);assert.equal(prep.quoteViewId,q.quoteViewId);assert.equal(prep.signed,false);assert.equal(prep.submitted,false);assert.equal(prep.chainFeesComplete,false);assert.equal(prep.transaction.type,'0x2');report.checks.push(`${kind}_rpc_preparation_matches_current_quote`);
@@ -99,6 +104,28 @@ try{
   const downloaded=page.waitForEvent('download');await page.click('#downloadButton');const download=await downloaded;const destination=path.join(output,`${kind}-download.json`);await download.saveAs(destination);assert.deepEqual(JSON.parse(await readFile(destination,'utf8')),prep);report.checks.push(`${kind}_download_preserves_rpc_and_unsigned_commitments`);
   await writeFile(path.join(output,`${kind}-preparation.json`),JSON.stringify(prep,null,2)+'\n');
   await page.screenshot({path:path.join(output,`${kind}-complete.png`),fullPage:true});
+  // This loopback RPC harness has no independent simulation worker.
+  const posts=[];
+  const recordPost=req=>{if(req.method()==='POST')posts.push(new URL(req.url()).pathname);};
+  page.on('request',recordPost);
+  await page.selectOption('#quoteVerification','VERIFIED');
+  assert(await page.locator('#downloadButton').isDisabled());
+  await page.getByRole('heading',{name:'兑换量估算'}).waitFor();
+  assert(!(await page.locator('#result').textContent()).includes(q.quoteId));
+  const verified=page.waitForResponse(r=>r.url()===info.api+'/v1/quotes'&&r.request().method()==='POST');
+  await page.click('#prepareButton');
+  const denied=await verified;
+  assert.deepEqual(denied.request().postDataJSON(),{...funded.request().postDataJSON(),verification:'VERIFIED'});
+  assert.equal(denied.status(),422);
+  assert.equal((await denied.json()).error,'INDEPENDENT_SIMULATION_UNAVAILABLE');
+  await page.locator('#preparation').filter({hasText:'INDEPENDENT_SIMULATION_UNAVAILABLE'}).waitFor();
+  assert(await page.locator('#downloadButton').isDisabled());
+  await page.selectOption('#quoteVerification','FAST');
+  page.off('request',recordPost);
+  assert.deepEqual(posts,['/v1/quotes']);
+  report.checks.push(`${kind}_verified_retracts_fast_quote_and_never_falls_back`);
+  await page.click('#prepareButton');
+  await page.waitForFunction(()=>!document.querySelector('#downloadButton').disabled);
   await page.fill('#recipient','');assert(await page.locator('#downloadButton').isDisabled());
   await page.getByRole('heading',{name:'兑换量估算'}).waitFor();
   await page.fill('#recipient',info.request.recipient);

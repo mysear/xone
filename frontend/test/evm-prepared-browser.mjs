@@ -44,11 +44,13 @@ try{
   assert.equal(estimate.estimateOnly,true);
   if(kind==='EXACT_IN')exactIn=estimate;
   await page.waitForFunction(()=>!document.querySelector('#prepareButton').disabled);
-  const funded=page.waitForResponse(isQuote);
+  const funded=page.waitForResponse(r=>r.url()===info.api+'/v1/quotes'&&r.request().method()==='POST');
   const prepared=page.waitForResponse(r=>r.url().endsWith('/prepare-evm')&&r.request().method()==='POST');
   await page.click('#prepareButton');
   const bound=await funded, q=await bound.json();
   assert.equal(bound.status(),200,JSON.stringify(q));
+  assert.equal(bound.request().postDataJSON().mode,kind);
+  assert.equal(q.kind,kind);
   currentQuote=q;
   const pr=await prepared;const p=await pr.json();assert.equal(pr.status(),200,JSON.stringify(p));assert.equal(p.ready,true);currentPreparation=p;
   await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);report.checks.push(`${kind}_runtime_bank_enables_prepared_independent_action`);

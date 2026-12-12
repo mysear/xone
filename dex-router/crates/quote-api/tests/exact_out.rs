@@ -1,4 +1,4 @@
-//! Independent ExactOut HTTP contract over original-program banks.
+//! ExactOut and unified quote HTTP contracts over original-program banks.
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -71,11 +71,38 @@ fn request(f: &Value) -> Value {
         "maxSellAmount": f["grid"]["max_input"], "caller": f["context"]["sender"],
         "recipient": f["context"]["recipient"], "slippageBps": 50, "verification":"FAST"})
 }
+fn both_modes(f: &Value) -> [(&'static str, Value); 2] {
+    let exact_out = request(f);
+    let exact_in = json!({
+        "chainKey": exact_out["chainKey"], "kind": "EXACT_IN",
+        "sellToken": exact_out["sellToken"], "buyToken": exact_out["buyToken"],
+        "sellAmount": f["grid"]["best_required_input"], "caller": exact_out["caller"],
+        "recipient": exact_out["recipient"], "slippageBps": 50, "verification": "FAST",
+    });
+    [("/v1/quote", exact_in), ("/v1/quote-exact-out", exact_out)]
+}
+
+fn unified(mut body: Value) -> Value {
+    let mode = body.as_object_mut().unwrap().remove("kind").unwrap();
+    body["mode"] = mode;
+    body
+}
+
 async fn call(
     api: &Api,
     method: &str,
     url: &str,
     body: Value,
+    authorized: bool,
+) -> (StatusCode, Value) {
+    call_raw(api, method, url, body.to_string(), authorized).await
+}
+
+async fn call_raw(
+    api: &Api,
+    method: &str,
+    url: &str,
+    body: String,
     authorized: bool,
 ) -> (StatusCode, Value) {
     let mut r = Request::builder()
@@ -87,13 +114,142 @@ async fn call(
     }
     let response = api
         .handler()
-        .oneshot(r.body(Body::from(body.to_string())).unwrap())
+        .oneshot(r.body(Body::from(body)).unwrap())
         .await
         .unwrap();
     let code = response.status();
     let value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
     (code, value)
+}
+
+#[tokio::test]
+async fn unified_quotes_share_legacy_plans_but_never_downgrade_verification() {
+    let f = data();
+    let api = api(&source(&f));
+    for (url, mut legacy) in both_modes(&f) {
+        legacy["constraints"] = json!({"maxHops": 3, "allowSources": ["local-amm"]});
+        legacy["slippageBps"] = json!(17);
+        let mut body = unified(legacy.clone());
+        let (status, quote) = call(&api, "POST", "/v1/quotes", body.clone(), true).await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(quote["kind"], body["mode"]);
+        assert!(quote["quoteId"].is_string());
+        assert_eq!(quote["verification"]["level"], "INDICATIVE");
+        assert_eq!(quote["verification"]["success"], false);
+        assert_eq!(
+            call(&api, "POST", url, legacy, true).await,
+            (StatusCode::OK, quote)
+        );
+
+        let mut verified = body.clone();
+        verified["verification"] = json!("VERIFIED");
+        assert_eq!(
+            call(&api, "POST", "/v1/quotes", verified, true).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "INDEPENDENT_SIMULATION_UNAVAILABLE"})
+            )
+        );
+        body["constraints"]["allowSources"] = json!(["rfq"]);
+        assert_eq!(
+            call(&api, "POST", "/v1/quotes", body, true).await,
+            (StatusCode::NOT_FOUND, json!({"error": "NO_ROUTE"}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn unified_quotes_require_explicit_mode_verification_addresses_and_string_amounts() {
+    let f = data();
+    let api = api(&source(&f));
+    let invalid = (StatusCode::BAD_REQUEST, json!({"error": "INVALID_REQUEST"}));
+    for (_, legacy) in both_modes(&f) {
+        let body = unified(legacy.clone());
+        let send = |value| call(&api, "POST", "/v1/quotes", value, true);
+        assert_eq!(send(legacy).await, invalid);
+        let mut unsupported = body.clone();
+        unsupported["verification"] = json!("fast");
+        assert_eq!(
+            send(unsupported).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": "VERIFICATION_UNSUPPORTED"})
+            )
+        );
+        for key in ["mode", "verification", "caller", "recipient"] {
+            let mut missing = body.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            let expected = if matches!(key, "caller" | "recipient") {
+                "QUOTE_ADDRESSES_REQUIRED"
+            } else {
+                "INVALID_REQUEST"
+            };
+            assert_eq!(
+                send(missing).await,
+                (StatusCode::BAD_REQUEST, json!({"error": expected}))
+            );
+        }
+        let mut estimate = body.clone();
+        estimate["caller"] = json!("");
+        estimate["recipient"] = json!("");
+        assert_eq!(
+            send(estimate).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": "QUOTE_ADDRESSES_REQUIRED"})
+            )
+        );
+        for (key, value) in [
+            ("kind", body["mode"].clone()),
+            ("mode", json!("exact_in")),
+            ("caller", json!("invalid")),
+            ("recipient", json!(xone_domain::singleton::ZERO_ADDRESS)),
+            ("sellAmount", json!(12)),
+            ("buyAmount", json!(12)),
+            ("maxSellAmount", json!(12)),
+            (
+                if body["mode"] == "EXACT_IN" {
+                    "buyAmount"
+                } else {
+                    "sellAmount"
+                },
+                json!("12"),
+            ),
+        ] {
+            let mut bad = body.clone();
+            bad[key] = value;
+            assert_eq!(send(bad).await, invalid, "{key}");
+        }
+        let amount = if body["mode"] == "EXACT_IN" {
+            "sellAmount"
+        } else {
+            "buyAmount"
+        };
+        for key in ["mode", "verification", "slippageBps", amount] {
+            // Send duplicate keys on the wire, before any JSON map can collapse them.
+            let raw = body
+                .to_string()
+                .replacen('{', &format!(r#"{{"{key}":{},"#, body[key]), 1);
+            assert_eq!(
+                call_raw(&api, "POST", "/v1/quotes", raw, true).await,
+                invalid
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unified_quotes_authorize_before_parsing_and_share_the_legacy_quota() {
+    let mut config = config_with_cost("0");
+    config.config.api.requests_per_minute = 1;
+    let api = Api::new(config).unwrap();
+    let post = |url, auth| call(&api, "POST", url, Value::Null, auth);
+    assert_eq!(post("/v1/quotes", false).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post("/v1/quotes", true).await.0, StatusCode::BAD_REQUEST);
+    for url in ["/v1/quote", "/v1/quote-exact-out", "/v1/quotes"] {
+        assert_eq!(post(url, true).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
 }
 
 #[tokio::test]
@@ -125,13 +281,15 @@ async fn missing_swap_evidence_is_specific_to_the_direct_funded_pair() {
     };
     let api = setup(bank.clone());
     let url = "/v1/quote-exact-out";
-    assert_eq!(
-        call(&api, "POST", url, req.clone(), true).await,
-        (
-            StatusCode::NOT_FOUND,
-            json!({"error":"NO_ROUTE","reason":"MISSING_V2_SWAP_STATE"})
-        )
-    );
+    for (path, body) in [(url, req.clone()), ("/v1/quotes", unified(req.clone()))] {
+        assert_eq!(
+            call(&api, "POST", path, body, true).await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error":"NO_ROUTE","reason":"MISSING_V2_SWAP_STATE"})
+            )
+        );
+    }
     assert_eq!(
         api.quote_exact_out(serde_json::from_value(req.clone()).unwrap())
             .await
@@ -505,20 +663,13 @@ async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(snapshot).unwrap();
 
-    let exact_out = request(&f);
-    let exact_in = json!({
-        "chainKey": exact_out["chainKey"], "kind": "EXACT_IN",
-        "sellToken": exact_out["sellToken"], "buyToken": exact_out["buyToken"],
-        "sellAmount": f["grid"]["best_required_input"], "caller": exact_out["caller"],
-        "recipient": exact_out["recipient"], "slippageBps": 50, "verification": "FAST",
-    });
     let same = observation.lock().unwrap().clone();
     let mut ahead = same.clone();
     ahead["observedHead"]["number_or_slot"] = json!(bank.block.number_or_slot + 1);
     ahead["observedHead"]["hash"] = json!(format!("0x{}", "ab".repeat(32)));
     ahead["observedHead"]["parent_hash"] = json!(bank.block.hash);
 
-    for (url, body) in [("/v1/quote", exact_in), ("/v1/quote-exact-out", exact_out)] {
+    for (url, body) in both_modes(&f) {
         for estimate in [false, true] {
             let mut request = body.clone();
             if estimate {
@@ -543,6 +694,12 @@ async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
             let (status, old) = call(&api, "POST", url, request.clone(), true).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{old}");
             assert_eq!(old["error"], "STATE_TOO_OLD");
+            if !estimate {
+                let (status, stale) =
+                    call(&api, "POST", "/v1/quotes", unified(request.clone()), true).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{stale}");
+                assert_eq!(stale["error"], "STATE_TOO_OLD");
+            }
 
             request["statePolicy"]["maxAgeBlocks"] = json!(1);
             let (status, boundary) = call(&api, "POST", url, request.clone(), true).await;
@@ -580,14 +737,7 @@ async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
 async fn source_allowlist_applies_to_both_quote_modes_and_addressless_estimates() {
     let f = data();
     let api = api(&source(&f));
-    let exact_out = request(&f);
-    let exact_in = json!({
-        "chainKey": exact_out["chainKey"], "kind": "EXACT_IN",
-        "sellToken": exact_out["sellToken"], "buyToken": exact_out["buyToken"],
-        "sellAmount": f["grid"]["best_required_input"], "caller": exact_out["caller"],
-        "recipient": exact_out["recipient"], "slippageBps": 50, "verification": "FAST",
-    });
-    for (url, body) in [("/v1/quote", exact_in), ("/v1/quote-exact-out", exact_out)] {
+    for (url, body) in both_modes(&f) {
         for estimate_only in [false, true] {
             let mut body = body.clone();
             if estimate_only {

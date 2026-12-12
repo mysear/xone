@@ -1,6 +1,6 @@
 # dex-router — Rust兑换量计算服务
 
-独立状态副本/不可变池图视图、V2精确整数数学、范围内路径搜索、最多两路共享池重算、计划hash、鉴权/配额/期限/证据API。当前仅提供INDICATIVE。
+服务基于独立状态副本和不可变池图进行路径搜索、整数兑换量计算及共享池拆单重算。报价包含计划哈希和有效期。验证能力取决于当前链、协议及仿真环境。
 
 公共协议及 Go/Rust 生成类型统一位于相邻的 `../common/protoc`，服务构建只使用生成类型。`test/contracts` 仅保留本服务使用的测试向量；合成样本位于 `test/fixtures`，正式启动入口只使用 RPC / journal，不读取调试样本。
 
@@ -18,7 +18,18 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 公开诊断：GET /health/live、/health/startup、/health/ready、/metrics。配置了 `api.auth_token` 时，内部接口要求 Authorization: Bearer 凭据。可选凭据通过 `api.auth_token` 显式配置；为空时不启用该认证，不生成开发凭据文件。
 
-POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、buyToken、sellAmount（字符串）、caller、recipient、slippageBps、verification=FAST。响应包含quoteId、SnapshotRef、QuoteView/图/策略版本、整数输入输出/退款、路线及质量范围。
+### 请求交易报价
+
+`POST /v1/quotes` 要求 `chainKey`、`sellToken`、`buyToken`、`caller`、`recipient`、`slippageBps`、`mode` 和 `verification`。EVM 双地址使用非零小写十六进制地址。可通过 `statePolicy` 指定状态新鲜度，通过 `constraints` 限制跳数和来源。所有金额均为最小单位的十进制字符串。
+
+| mode | 必填金额 | 计算目标 |
+| --- | --- | --- |
+| `EXACT_IN` | `sellAmount` | 在给定卖出量下比较买入量 |
+| `EXACT_OUT` | `buyAmount`、`maxSellAmount` | 在卖出上限内满足目标买入量 |
+
+`verification` 必须显式传入。`FAST` 返回 `verification.level=INDICATIVE`。`VERIFIED` 需要独立验证成功，并返回计划哈希、仿真器版本及证据 ID。验证不可用时请求失败。报价成功后仍须在构建或准备时检查状态、执行上下文和有效期。
+
+响应中的 `kind` 对应请求的 `mode`。旧接口仍接收 `kind`，使用相同的报价引擎、缓存和限流。新入口拒绝 `kind`、混用两种模式的金额及重复字段。缺少双地址时返回 400 `QUOTE_ADDRESSES_REQUIRED`。
 
 `POST /v1/quote` 和 `POST /v1/quote-exact-out` 的 `FAST` 请求可同时省略 `caller` 和 `recipient`。此时返回 `estimateOnly: true`、`verification.level: INDICATIVE`、整数兑换量和快照路线，交易准备和构建使用带双地址报价返回的 `quoteId`。估算的 `quality` 包含候选池、排除池及原因。`historyIndependent` 标明当前快照可独立报价，`historyGaps` 列出该快照记录的历史缺口。
 

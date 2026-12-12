@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pool-snapshot';
+import {quoteRequest, quoteVerificationMatches, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=unified-quote';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -160,6 +160,9 @@ function renderPools() {
 }
 function modes() {
   const evm=chain()?.chainKey?.startsWith('evm:')===true;
+  $('executionAddressHint').textContent=evm
+    ? '调用方和收款方都须填写非零小写 EVM 地址（0x 加 40 位十六进制字符）。'
+    : '获取交易报价时填写调用方和收款方。';
   const atomic=solanaAtomicPreparationAvailable(state.quote||state.estimate,chain());
   $('evmFeeOptions').hidden=!evm;
   for(const id of ['sourceAccount','destinationAccount','createDestinationAta','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','simulatePreparation']) $(id).closest('label').hidden=evm||atomic;
@@ -270,12 +273,15 @@ function updateExecutionButton() {
   button.textContent=tridentBuildAvailable(quote,chain())?'构建交易模板':
     preparationAvailable(quote)?'检查执行账户':'获取交易报价';
 }
-async function fetchQuote(body, controller) {
+async function fetchQuote(fields, controller) {
+  const {path,body}=quoteRequest(fields);
   const timeout=setTimeout(()=>controller.abort(),35000);
   try {
-    return await request(body.kind==='EXACT_OUT'?'/v1/quote-exact-out':'/v1/quote',{
+    const quote=await request(path,{
       method:'POST',body:JSON.stringify(body),signal:controller.signal
     });
+    if (!quoteVerificationMatches(fields,quote)) throw new Error('报价类型或验证证据与请求不一致');
+    return quote;
   } finally {
     clearTimeout(timeout);
   }
@@ -431,8 +437,7 @@ $('prepareButton').addEventListener('click',async()=>{
   $('prepareButton').disabled=true;
   try {
     const caller=$('caller').value.trim(), recipient=$('recipient').value.trim();
-    if (!caller || !recipient) throw new Error('请填写调用方和收款方地址');
-    const body={...makeRequest(),caller,recipient};
+    const body={...makeRequest(),caller,recipient,verification:$('quoteVerification').value};
     const controller=new AbortController();
     state.prepareAbort=controller;
     const q=await fetchQuote(body,controller);
@@ -601,6 +606,7 @@ for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippag
   schedule();
 });
 for (const id of ['caller','recipient']) $(id).addEventListener('input',()=>invalidateExecution('交易地址已变化，请重新检查'));
+$('quoteVerification').addEventListener('change',()=>invalidateExecution('验证方式已变化，请重新获取交易报价'));
 for (const id of ['sourceAccount','destinationAccount','createDestinationAta','simulatePreparation','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','evmGasLimit','evmMaxFee','evmPriorityFee','evmFeeBudget']) $(id).addEventListener('input',()=>{
   modes();
   resetPreparation('执行准备参数已变化，请重新检查');

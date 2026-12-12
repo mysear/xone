@@ -1534,6 +1534,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [统一回归](integration/artifacts/local/quote-round161.yohrpC/bsuite161.log)17 组 Rust 测试通过 268 项、默认忽略 24 项。另跑 3 项归档及 11 项网格，只有原始严格网格未通过，46/56 成功，其余 6 项缺 V2 交换状态、4 项缺原始余额，逐项与能力报告相符。计入此前正常进程回放仍为 50/56。补齐状态的 56 份计划与离线 VM 金额一致，本地 Bank 数学复算 16 份计划、20 跳一致。前端 30 项、Python 11 项和三服务契约检查通过。下一步补齐 §15.1 统一报价入口 `POST /v1/quotes`，明确区分 FAST 和 VERIFIED。现场验收后置。
 
+### 最佳兑换量第三十三轮（2026-12-13）
+
+按 §15.1–15.2 新增[统一交易报价入口](dex-router/crates/quote-api/src/unified_quote.rs) `POST /v1/quotes`。双地址请求显式指定 `mode` 和 `verification`，拒绝重复字段、混用两种金额和数字金额。ExactIn 与 ExactOut 复用原有报价引擎、限流、缓存和状态检查。[前端](frontend/src/app.js)保留无地址估算，交易报价支持选择 FAST 或 VERIFIED，切换后撤销旧报价及准备结果。
+
+[统一回归](integration/artifacts/local/quote-round162.kQ1eJl/bsuite162.log)21 组 Rust 通过 285 项，默认忽略 24 项。前端 32 项、Python 11 项、三服务契约、独立评审和验收通过。Chrome 三组检查分别通过 [69](integration/artifacts/local/quote-round162.kQ1eJl/bchrome162.log)、[24](integration/artifacts/local/quote-round162.kQ1eJl/evm/report.json)、[9](integration/artifacts/local/quote-round162.kQ1eJl/evmb/report.json) 项。普通 EVM 运行环境首次请求 VERIFIED 返回 422，核对配置后[复验](integration/artifacts/local/quote-round162.kQ1eJl/dnegative162.log)两种模式的新旧接口均明确拒绝，未降级。准备后独立执行通过不计为 VERIFIED 报价成功。
+
+3 项归档通过，11 项网格仅原始严格网格未通过，仍为 46/56，缺 V2 交换状态 6 项、原始余额 4 项。计入此前正常进程回放为 50/56。补齐状态后 56 份 EVM 计划与离线 VM 一致，本地 Bank 数学复算 16 份计划、20 跳一致。下一步用支持独立验证的本地环境核对统一入口 VERIFIED 双模式成功响应、证据绑定和状态失效。现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
