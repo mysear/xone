@@ -480,6 +480,7 @@ pub async fn prepare(
         .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?
         .take()
         .ok_or_else(bad)?;
+    let snapshot = snapshot.freeze()?;
     let mut result = json!({
         "operation":"RAYCLMM_COLLECT_POSITION","ready":true,"signed":false,"submitted":false,
         "observedSlot":slot,"poolId":pool.pool_id,"position":request.position,"authority":request.authority,
@@ -490,7 +491,7 @@ pub async fn prepare(
         "recentBlockhash":blockhash,"lastValidBlockHeight":expiry,"requiredSigners":[request.authority],
         "blockhashObservedSlot":recent_blockhash.observed_slot,"feeObservedSlot":fee_slot,
         "instructions":instructions,"messageBase64":STANDARD.encode(&message),
-        "unsignedTransaction":STANDARD.encode(unsigned_packet(&message)?),"accountSnapshot":snapshot.summary()?,
+        "unsignedTransaction":STANDARD.encode(unsigned_packet(&message)?),"accountSnapshot":snapshot.summary(),
     });
     result["preparationHash"] = hash(&result)?.into();
     Ok(SolanaPreparation {

@@ -370,7 +370,9 @@ impl Model {
         if let Some(assessment) = self.assessed_plans.get(plan_hash) {
             return Ok(assessment.clone());
         }
-        if self.solana_api.is_some() && !crate::preparation::admits_solana_swap_packet(&selection)? {
+        if self.solana_api.is_some() && !crate::preparation::admits_priced_solana_swap_packet(
+            &selection, self.config.config.simulation.solana_compute_unit_price_micro_lamports,
+        )? {
             self.assessed_plans
                 .insert(plan_hash.clone(), CandidateCost::ExecutionRejected);
             return Ok(CandidateCost::ExecutionRejected);
@@ -617,7 +619,9 @@ impl Model {
         let mut evidence = match evidence {
             Ok(value) => value,
             Err(failure) => match failure.0.as_str() {
-                "PREPARATION_TRANSACTION_TOO_LARGE" => return Ok(CandidateCost::ExecutionRejected),
+                "PREPARATION_TRANSACTION_TOO_LARGE" | "SOLANA_PRIORITY_FEE_UNSUPPORTED" => {
+                    return Ok(CandidateCost::ExecutionRejected);
+                }
                 "PREPARATION_RPC_TIMEOUT" if Instant::now() >= until => {
                     return self.worker_failure(failure, until);
                 }
@@ -2280,6 +2284,23 @@ fn audit_solana_binding(
         .as_object_mut()
         .and_then(|obj| obj.remove("bindingHash"))
         .ok_or_else(bad)?;
+    let bank = &evidence["feeBank"];
+    if let Some(price) = bank.get("computeUnitPriceMicroLamports") {
+        let raw = price.as_str().ok_or_else(bad)?;
+        let price = raw.parse::<u64>().map_err(|_| bad())?;
+        let units = bank["computeUnitLimit"].as_u64().ok_or_else(bad)?;
+        let priority = price.checked_mul(units).ok_or_else(bad)?.div_ceil(1_000_000);
+        if price == 0 || price.to_string() != raw || price > u64::MAX / 1_400_000
+            || !(200_000..=1_400_000).contains(&units) || units % 200_000 != 0
+            || bank["priorityFeeLamports"] != priority.to_string()
+            || bank["networkFeeLamports"].as_str().and_then(|v| v.parse::<u64>().ok())
+                .is_none_or(|fee| fee < priority)
+        {
+            return Err(bad());
+        }
+    } else if bank.get("priorityFeeLamports").is_some() || bank.get("computeUnitLimit").is_some() {
+        return Err(bad());
+    }
     if seal.as_str() != Some(xone_domain::hash(&data)?.as_str())
         || evidence["snapshotRef"] != json!(snapshot)
         || evidence["feeBank"]["slot"].as_u64() != Some(snapshot.block.number_or_slot)
@@ -2429,6 +2450,8 @@ fn audit_solana_alternatives(
         }
         if execution["quoteViewId"] != selected["quoteViewId"]
             || execution["genesisHash"] != selected["genesisHash"]
+            || execution["feeBank"]["computeUnitPriceMicroLamports"]
+                != selected["feeBank"]["computeUnitPriceMicroLamports"]
         {
             return Err(bad());
         }
@@ -2489,7 +2512,10 @@ fn disclose_solana(
     if evidence.is_null() {
         return if applied { Err(bad()) } else { Ok(()) };
     }
-    if evidence["quoteViewId"] != quote["quoteViewId"] {
+    if evidence["quoteViewId"] != quote["quoteViewId"]
+        || evidence["feeBank"]["computeUnitPriceMicroLamports"]
+            != quote["searchPolicyLimits"]["solanaComputeUnitPriceMicroLamports"]
+    {
         return Err(bad());
     }
     crate::solana_simulation::verify_route_binding(quote, evidence)?;

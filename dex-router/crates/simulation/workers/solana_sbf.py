@@ -670,6 +670,39 @@ def verify_route_transfers(keys, expected, observed):
             require(keys[ix.program_id_index] == program and [keys[n] for n in ix.accounts] == accounts
                     and bytes(ix.data) == wire, 'SBF_ROUTE_TRANSFER_MISMATCH')
 
+def swap_budget_prefix(preparation, instructions, keys, swap_programs, leg_count, limit, *, claim=False):
+    """Reconstruct the budget from the swap profile, independent of RPC fee metadata."""
+    budget = [(i, ix) for i, ix in enumerate(instructions) if keys[ix.program_id_index] == COMPUTE_BUDGET]
+    concentrated = bool({ORCA, RAYCLMM} & swap_programs)
+    priced = 'computeUnitPriceMicroLamports' in preparation or 'priorityFeeLamports' in preparation
+    if not priced and not concentrated:
+        require(not budget and 'computeUnitLimit' not in preparation, 'SBF_UNEXPECTED_COMPUTE_BUDGET')
+        return 0
+
+    units = 1_400_000 if concentrated else min(200_000 * leg_count, 1_400_000)
+    budget_error = 'SBF_ORCA_COMPUTE_BUDGET' if concentrated and leg_count == 1 else 'SBF_ROUTE_COMPUTE_BUDGET'
+    require(type(preparation.get('computeUnitLimit')) is int and preparation['computeUnitLimit'] == units
+            and 0 < units <= limit and len(budget) == (2 if priced else 1), budget_error)
+    first, compute = budget[0]
+    require(not compute.accounts and bytes(compute.data) == struct.pack('<BI', 2, units), budget_error)
+    if not priced:
+        require(leg_count == 1 or first == 0, 'SBF_ROUTE_COMPUTE_BUDGET')
+        return 1
+
+    position, price = budget[1]
+    raw_price = bytes(price.data)
+    require(not claim and swap_programs <= {RAYDIUM, RAYCLMM, ORCA}
+            and (first, position) == (0, 1) and not price.accounts
+            and len(raw_price) == 9 and raw_price[0] == 3, 'SBF_PRIORITY_FEE_PREFIX')
+    micro_lamports = int.from_bytes(raw_price[1:], 'little')
+    priority = (units * micro_lamports + 999_999) // 1_000_000
+    require(0 < micro_lamports <= (2**64 - 1) // 1_400_000
+            and preparation.get('computeUnitPriceMicroLamports') == str(micro_lamports)
+            and preparation.get('priorityFeeLamports') == str(priority)
+            and priority <= int(preparation['feeLamports']), 'SBF_PRIORITY_FEE_BINDING')
+    return 2
+
+
 def main():
     runtime=Path(sys.argv[1]).resolve()
     sys.path.insert(0,str(runtime))
@@ -735,10 +768,9 @@ def main():
                 and programs=={RAYCLMM,COMPUTE_BUDGET} and len(tx.message.instructions)==2,
                 'SBF_RAYCLMM_POSITION_INSTRUCTION')
     if route is None:
-        require(target in programs and programs<=({SYSTEM,TOKEN,TOKEN22,target,ASSOCIATED}|({COMPUTE_BUDGET}if target in[ORCA,RAYCLMM] else set())|({MEMO}if target==RAYCLMM else set())),'SBF_PROGRAM_ALLOWLIST')
-    if route is None and target in[ORCA,RAYCLMM]:
-        limits=[ix for ix in tx.message.instructions if str(tx.message.account_keys[ix.program_id_index])==COMPUTE_BUDGET]
-        require(len(limits)==1 and len(limits[0].accounts)==0 and bytes(limits[0].data)==b'\x02'+(1400000).to_bytes(4,'little')and preparation.get('computeUnitLimit')==1400000 and limit>=1400000,'SBF_ORCA_COMPUTE_BUDGET')
+        prefix = swap_budget_prefix(preparation, tx.message.instructions, keys, {target}, 1, limit,
+                                    claim=claim or rayclmm_claim)
+        require(target in programs and programs<=({SYSTEM,TOKEN,TOKEN22,target,ASSOCIATED}|({COMPUTE_BUDGET}if prefix else set())|({MEMO}if target==RAYCLMM else set())),'SBF_PROGRAM_ALLOWLIST')
     model=bank['pool'];state=model.get('raydium_clmm')if target==RAYCLMM else model.get('orca_whirlpool')if target==ORCA else model.get('raydium_cpmm') if target==RAYDIUM else model.get('pump')if target in [PUMP_AMM,PUMP] else model.get('meteora')
     require(state is not None,'SBF_POOL_MODEL')
     def account_bytes(key):return raw(bank['accounts'][key])
@@ -844,15 +876,9 @@ def main():
     route_token2022 = None
     if route is not None:
         swap_programs = {route_program(model)[0] for model in route}
-        has_budget = bool({ORCA, RAYCLMM} & swap_programs)
-        offset = int(has_budget)
-        if has_budget:
-            compute = tx.message.instructions[0]
-            require(keys[compute.program_id_index] == COMPUTE_BUDGET and not compute.accounts
-                    and bytes(compute.data) == b'\x02' + (1400000).to_bytes(4, 'little')
-                    and preparation['computeUnitLimit'] == 1400000 and limit >= 1400000, 'SBF_ROUTE_COMPUTE_BUDGET')
+        offset = swap_budget_prefix(preparation, tx.message.instructions, keys, swap_programs, len(route), limit)
         route_creations = validate_route_creation_prefix(request, tx, keys, bank, preparation, Pubkey, offset)
-        require(programs == swap_programs | ({ASSOCIATED} if route_creations else set()) | ({COMPUTE_BUDGET} if has_budget else set())
+        require(programs == swap_programs | ({ASSOCIATED} if route_creations else set()) | ({COMPUTE_BUDGET} if offset else set())
                 and str(tx.message.recent_blockhash) == preparation['recentBlockhash'], 'SBF_ROUTE_SHAPE')
         route_prefix_len = len(route_creations) + offset
         route_vaults, route_transfers, route_programs, route_token2022 = validate_atomic_route(

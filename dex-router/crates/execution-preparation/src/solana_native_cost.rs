@@ -1,6 +1,6 @@
 //! Message-bound RPC fee estimate and native funding classification. Rent
 //! deposits and swap/wrap principal are not network fees or token valuation.
-use crate::{AccountSnapshot, PreparationBinding};
+use crate::{FrozenAccountSnapshot, PreparationBinding};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -58,7 +58,7 @@ fn number(value: &Value, key: &str) -> Result<u64> {
 pub(crate) fn attach(
     result: &mut Value,
     s: &PreparationBinding<'_>,
-    accounts: Option<&AccountSnapshot>,
+    accounts: Option<&FrozenAccountSnapshot>,
     observation: Option<&FeeObservation>,
 ) -> Result<()> {
     if result["ready"] != true {
@@ -132,7 +132,7 @@ pub(crate) fn attach(
         "sourceAuthority":"PREPARATION_RPC_OBSERVATION","historicalBankVerified":false,
         "accountObservedSlot":source.observed_slot,"feeObservedSlot":fee.observed_slot,"feeMinimumContextSlot":fee.minimum_slot,
         "feeContextPolicy":"MIN_CONTEXT_SLOT_NOT_SAME_BANK",
-        "validity":{"recentBlockhash":result["recentBlockhash"],"lastValidBlockHeight":result["lastValidBlockHeight"],"quoteExpiresAtMs":s.context.deadline_ms},"feeResponseHash":fee.response_hash,"accountSnapshotHash":hash(source)?,
+        "validity":{"recentBlockhash":result["recentBlockhash"],"lastValidBlockHeight":result["lastValidBlockHeight"],"quoteExpiresAtMs":s.context.deadline_ms},"feeResponseHash":fee.response_hash,"accountSnapshotHash":source.digest(),
         "networkFeeNative":network.to_string(),"nativeKnownSubtotal":network.to_string(),
         "nativeKnownSubtotalKind":"NETWORK_FEE_ONLY","nativeFundingRequired":funding.to_string(),
         "rentDepositNative":rent.to_string(),"expectedRefundableRentNative":refundable.to_string(),"expectedRetainedRentDepositNative":retained.to_string(),
@@ -141,6 +141,11 @@ pub(crate) fn attach(
         "deductedFromQuoteOutput":false,"tokenValuationStatus":"UNAVAILABLE",
         "totalNativeEstimate":Value::Null,"netBuyAmountEstimate":Value::Null,"netSellAmountEstimate":Value::Null
     });
+    if result.get("computeUnitPriceMicroLamports").is_some() {
+        for field in ["computeUnitLimit", "computeUnitPriceMicroLamports", "priorityFeeLamports"] {
+            result["costs"][field] = result[field].clone();
+        }
+    }
     result
         .as_object_mut()
         .ok_or_else(invalid)?
@@ -152,7 +157,7 @@ pub(crate) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SolanaQuote;
+    use crate::{AccountSnapshot, SolanaQuote};
     use std::collections::BTreeMap;
     use xone_domain::{Pool, Snapshot};
     use xone_execution_plan::{
@@ -227,7 +232,9 @@ mod tests {
     #[test]
     fn solana_native_cost_binds_rpc_message_and_separates_fee_rent_and_principal() {
         let (s, a, o, mut r) = sample();
+        let a = a.freeze().unwrap();
         attach(&mut r, &(&s).into(), Some(&a), Some(&o)).unwrap();
+        assert_eq!(r["costs"]["accountSnapshotHash"], a.digest());
         assert_eq!(r["costs"]["nativeKnownSubtotal"], "5000");
         assert_eq!(r["costs"]["nativeFundingRequired"], "2144280");
         assert_eq!(r["costs"]["expectedRetainedRentDepositNative"], "0");
@@ -254,6 +261,7 @@ mod tests {
             "totalFundingLamports",
         ] {
             let (s, a, o, mut r) = sample();
+            let a = a.freeze().unwrap();
             r[key] = "9999999".into();
             assert!(
                 attach(&mut r, &(&s).into(), Some(&a), Some(&o)).is_err(),
@@ -270,20 +278,24 @@ mod tests {
                 4 => r["unsignedTransaction"] = STANDARD.encode([0u8; 70]).into(),
                 _ => a.chain_key = "solana:wrong-source".into(),
             }
+            let a = a.freeze().unwrap();
             assert!(
                 attach(&mut r, &(&s).into(), Some(&a), Some(&o)).is_err(),
                 "{mode}"
             );
         }
         let (s, a, o, mut r) = sample();
+        let a = a.freeze().unwrap();
         r["feeLamports"] = u64::MAX.to_string().into();
         assert!(attach(&mut r, &(&s).into(), Some(&a), Some(&o)).is_err());
         let (s, a, _, mut r) = sample();
+        let a = a.freeze().unwrap();
         assert!(attach(&mut r, &(&s).into(), Some(&a), None).is_err());
     }
     #[test]
     fn solana_native_cost_native_input_is_principal_and_blocked_preparation_is_unavailable() {
         let (s, a, o, mut r) = sample();
+        let a = a.freeze().unwrap();
         r["sourceNativeSol"] = true.into();
         r["requiredInput"] = "100000".into();
         r["wrapLamports"] = "0".into();

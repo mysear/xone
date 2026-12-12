@@ -230,7 +230,7 @@ async fn orca_swap_v2_preparation_and_deployed_program_cpi() {
                     assert_eq!(prepared.result["sourceTokenProgram"], source_program);
                     assert_eq!(prepared.result["destinationTokenProgram"], dest_program);
                     assert_eq!(prepared.result["accountCreation"], rollover);
-                    let captured = prepared.accounts.unwrap();
+                    let captured = prepared.accounts.unwrap().into_snapshot();
                     let (accounts, absent): (Vec<_>, Vec<_>) = captured
                         .accounts
                         .into_iter()

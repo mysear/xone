@@ -509,6 +509,21 @@ func TestCORSOriginsAreBoundedAndRejectCredentialsAndPaths(t *testing.T) {
 	}
 }
 
+func TestSolanaPriorityFeeIsOptionalAndCannotRunInsideParser(t *testing.T) {
+	s, err := Load("../../config/config-test.yaml", "chain-parser-go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(s.Config.Simulation)
+	if err != nil || strings.Contains(string(raw), "solana_compute_unit_price_micro_lamports") {
+		t.Fatal("zero compute price must retain canonical config", err)
+	}
+	s.Config.Simulation.SolanaComputeUnitPriceMicroLamports = 1
+	if s.Config.Validate("chain-parser-go") == nil {
+		t.Fatal("parser accepted a Solana compute unit price")
+	}
+}
+
 func TestSolanaRuntimeManifestCannotRunInsideParser(t *testing.T) {
 	s, err := Load("../../config/config-test.yaml", "chain-parser-go")
 	if err != nil {

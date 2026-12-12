@@ -42,6 +42,7 @@ mod solana_route_economics;
 async fn same_bank(
     bank: &mut Bank,
     extra: Option<xone_domain::Pool>,
+    price: u64,
 ) -> (
     xone_quote_api::Api,
     xone_domain::Snapshot,
@@ -51,6 +52,14 @@ async fn same_bank(
     use axum::extract::Query;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    if price > 0 {
+        let data = Arc::make_mut(&mut bank.data);
+        data["priorityMessageFees"] = true.into();
+        data["accounts"][execution_bank::COMPUTE_BUDGET] = json!({
+            "owner":"NativeLoader1111111111111111111111111111111",
+            "executable":true,"lamports":1,"data":["Y29tcHV0ZV9idWRnZXRfcHJvZ3JhbQ==","base64"]
+        });
+    }
     let inputs = Arc::make_mut(&mut bank.data)["accounts"]
         .as_object_mut()
         .unwrap();
@@ -115,6 +124,10 @@ async fn same_bank(
     let owner_task = tokio::spawn(async move { axum::serve(owner, app).await.unwrap() });
     config.config.journal.source_urls = vec![owner_url];
     config.config.simulation.solana_candidate_cost_max_plans = 4;
+    config
+        .config
+        .simulation
+        .solana_compute_unit_price_micro_lamports = price;
     config.config.simulation.timeout_ms = 20_000;
     let api = xone_quote_api::Api::new(config).unwrap();
     api.replica.install_baseline(snapshot.clone()).unwrap();
@@ -125,7 +138,7 @@ async fn same_bank(
 async fn solana_quote_ranks_same_bank_network_fee_and_falls_back_on_an_ahead_fee_slot() {
     for (index, exact, path) in [(0, false, "/v1/quote"), (3, true, "/v1/quote-exact-out")] {
         let mut bank = Bank::pump_curve(index);
-        let (api, snapshot, rpc_task, owner_task) = same_bank(&mut bank, None).await;
+        let (api, snapshot, rpc_task, owner_task) = same_bank(&mut bank, None, 0).await;
         let mut request = bank.request();
         if !exact {
             request["kind"] = "EXACT_IN".into();

@@ -1,3 +1,5 @@
+import {decodeBase64, encodeBase64} from './wallet.js';
+
 export function retryAfterSeconds(header) {
   const seconds = typeof header === 'string' && /^[0-9]+$/.test(header) ? Number(header) : 0;
   return Number.isSafeInteger(seconds * 1000) && seconds > 0 ? seconds : 1;
@@ -677,7 +679,11 @@ function canonicalJson(value) {
 async function executionDigest(value) {
   const json = canonicalJson(value).replace(/[<>&\u2028\u2029]/g,
     c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
-  const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(json));
+  return sha256Hex(new TextEncoder().encode(json));
+}
+
+async function sha256Hex(data) {
+  const bytes = await crypto.subtle.digest('SHA-256',data);
   return Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
 }
 
@@ -870,6 +876,111 @@ export function solanaAtomicPreparationMatches(prepared, quote, caller) {
   return start === prepared.routeLegs.length;
 }
 
+
+const computeBudgetProgram='ComputeBudget111111111111111111111111111111';
+function swapBudgetMatches(q, budget, total) {
+  const price=q.searchPolicyLimits?.solanaComputeUnitPriceMicroLamports;
+  if (price===undefined || price==='0') {
+    return budget.computeUnitPriceMicroLamports===undefined && budget.priorityFeeLamports===undefined;
+  }
+  if (!unsigned64(price) || BigInt(price)>maxU64/1400000n || !unsigned64(total)) return false;
+  const legs=q.routes?.flatMap(route=>(route.path || route).edges);
+  if (!legs?.length || legs.length>8) return false;
+  const concentrated=legs.some(edge=>/^(orca-whirlpools-|raydium-clmm-)/.test(edge.protocol));
+  const limit=concentrated?1400000:Math.min(1400000,legs.length*200000);
+  const priority=(BigInt(limit)*BigInt(price)+999999n)/1000000n;
+  return budget.computeUnitLimit===limit && budget.computeUnitPriceMicroLamports===price &&
+    budget.priorityFeeLamports===String(priority) && priority<=BigInt(total);
+}
+
+export function solanaPriorityText(budget) {
+  return budget?.priorityFeeLamports===undefined?'':'其中优先费 '+budget.priorityFeeLamports+
+    ' lamports（'+budget.computeUnitLimit+' CU × '+budget.computeUnitPriceMicroLamports+' 微 lamports/CU，向上取整）';
+}
+
+function budgetInstruction(tag,value,size) {
+  const bytes=new Uint8Array(size+1);
+  bytes[0]=tag;
+  for (let i=1;i<=size;i++,value>>=8n) bytes[i]=Number(value&255n);
+  return {programId:computeBudgetProgram,accounts:[],dataBase64:encodeBase64(bytes)};
+}
+
+// Rebuild the backend's legacy single-signer message so hidden or reordered
+// budget instructions cannot override the displayed fee.
+function solanaMessageMatches(p,caller,message) {
+  const instructions=p.instructions;
+  if (!Array.isArray(instructions) || instructions.length>8) return false;
+  const prefix=[];
+  if (p.computeUnitLimit!==undefined) {
+    if (p.computeUnitPriceMicroLamports===undefined && p.computeUnitLimit!==1400000) return false;
+    prefix.push(budgetInstruction(2,BigInt(p.computeUnitLimit),4));
+  }
+  if (p.computeUnitPriceMicroLamports!==undefined) {
+    prefix.push(budgetInstruction(3,BigInt(p.computeUnitPriceMicroLamports),8));
+  }
+  if (instructions.length<=prefix.length || !sameJson(instructions.slice(0,prefix.length),prefix) ||
+      instructions.slice(prefix.length).some(ix=>ix.programId===computeBudgetProgram)) return false;
+  const writable=new Set([caller]), all=new Set();
+  for (const ix of instructions) {
+    all.add(ix.programId);
+    if (!Array.isArray(ix.accounts) || ix.accounts.length>1232) return false;
+    for (const meta of ix.accounts) {
+      if (typeof meta.isSigner!=='boolean' || typeof meta.isWritable!=='boolean' ||
+          (meta.isSigner && meta.pubkey!==caller)) return false;
+      all.add(meta.pubkey);
+      if (meta.isWritable) writable.add(meta.pubkey);
+    }
+  }
+  if (all.size>38 || instructions.some(ix=>writable.has(ix.programId))) return false;
+  const pubkey=key=>{
+    if (typeof key!=='string' || key.length>44) throw new Error('Solana 地址无效');
+    let n=0n;
+    for (const c of key) {
+      const digit='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'.indexOf(c);
+      if (digit<0) throw new Error('Solana 地址无效');
+      n=n*58n+BigInt(digit);
+    }
+    const raw=[];
+    for (;n;n>>=8n) raw.unshift(Number(n&255n));
+    raw.unshift(...Array(key.match(/^1*/)[0].length).fill(0));
+    if (raw.length!==32) throw new Error('Solana 地址长度无效');
+    return raw;
+  };
+  const readonly=[...all].filter(key=>!writable.has(key)).sort();
+  const keys=[caller,...[...writable].filter(key=>key!==caller).sort(),...readonly];
+  const bytes=[1,0,readonly.length,keys.length,...keys.flatMap(pubkey),...pubkey(p.recentBlockhash),instructions.length];
+  const size=n=>n<128?[n]:[(n&127)|128,n>>7];
+  for (const ix of instructions) {
+    const data=decodeBase64(ix.dataBase64);
+    bytes.push(keys.indexOf(ix.programId),...size(ix.accounts.length),...ix.accounts.map(m=>keys.indexOf(m.pubkey)),
+      ...size(data.length),...data);
+  }
+  return bytes.length===message.length && bytes.every((v,i)=>message[i]===v);
+}
+
+export async function solanaPreparationMatches(p,q,caller) {
+  try {
+    if (!q.chainKey.startsWith('solana:') || p.ready!==true || p.quoteId!==q.quoteId || p.quoteKind!==q.kind ||
+        p.planHash!==q.planHash || p.quoteViewId!==q.quoteViewId || !sameJson(p.snapshotRef,q.snapshotRef) ||
+        !sameJson(p.requiredSigners,[caller]) || !unsigned64(p.feeLamports) ||
+        p.costs.networkFeeNative!==p.feeLamports || !swapBudgetMatches(q,p,p.feeLamports) ||
+        !swapBudgetMatches(q,p.costs,p.feeLamports)) return false;
+    const message=decodeBase64(p.messageBase64);
+    const wire=decodeBase64(p.unsignedTransaction);
+    if (wire.length!==65+message.length || wire[0]!==1 || wire.slice(1,65).some(Boolean) ||
+        !message.every((byte,i)=>wire[65+i]===byte) || !solanaMessageMatches(p,caller,message)) return false;
+    if (q.verification?.level==='VERIFIED') {
+      const evidence=q.quality?.costRanking?.selectedExecution;
+      if (!evidence || !q.verification.success || q.verification.evidenceId!==p.quoteVerificationEvidenceId ||
+          await executionDigest(evidence)!==p.quoteVerificationEvidenceId ||
+          evidence.feeAtoms!==p.feeLamports || evidence.unsignedTransactionSha256!==await sha256Hex(wire)) return false;
+    }
+    const {preparationHash,...body}=p;
+    return preparationHash===await executionDigest(body) && p.costs.messageSha256===await sha256Hex(message);
+  } catch {
+    return false;
+  }
+}
 
 export function evmPreparationPools(quote, chain) {
   if (!quote?.chainKey?.startsWith('evm:') || quote.chainKey !== chain?.chainKey || quote.routes?.length !== 1) return [];
@@ -1247,6 +1358,15 @@ export function quoteFeesMatch(fields, quote) {
   if (quote.kind !== fields.kind || net !== null || typeof quote.unavailableReason !== 'string' ||
       !quote.unavailableReason.trim()) return false;
   const costs = quote.costs;
+  if (quote.chainKey?.startsWith('solana:')) {
+    const price=quote.searchPolicyLimits?.solanaComputeUnitPriceMicroLamports;
+    const bank=costs?.sourceEvidence?.feeBank;
+    const total=costs?.networkFeeNative;
+    if (price!==undefined && price!=='0' && (total!=null || amount!=null || costs?.sourceEvidence?.feeAtoms!=null)) {
+      if (!bank || bank.networkFeeLamports!==total || costs.sourceEvidence.feeAtoms!==total) return false;
+    }
+    if (bank && !swapBudgetMatches(quote,bank,total)) return false;
+  }
   if (costs?.chainFeeCompleteness === 'VERIFIED_EVM_EXECUTION_ONLY' && !verifiedGasMatches(quote)) return false;
   if (costs?.nativeFunding && (!fundingMatches(quote) ||
       (fields.caller && costs.nativeFunding.payer !== fields.caller))) return false;
@@ -1305,6 +1425,8 @@ export function quoteFeeRows(quote) {
   const rows = [['完整净额', '不可用 · ' + (netReasons.get(unavailableReason) ?? unavailableReason)]];
   if (costs?.nativeUnit === 'LAMPORTS' && isAmount(costs.networkFeeNative)) {
     rows.push(['消息网络费', costs.networkFeeNative + ' lamports']);
+    const priority=solanaPriorityText(costs.sourceEvidence?.feeBank);
+    if (priority) rows.push(['费用明细',priority]);
   } else if (costs?.chainFeeCompleteness === 'VERIFIED_EVM_EXECUTION_ONLY') {
     if (verifiedGasMatches(quote)) rows.push(['节点仿真执行费', costs.gasNative + ' wei']);
   } else if (!costs?.nativeFunding && costs?.nativeUnit === 'EVM_NATIVE_ATOMS' && isAmount(costs.payerNetNativeDebit)) {

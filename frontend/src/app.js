@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-preparation';
+import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-budget';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -310,7 +310,14 @@ function makeRequest() {
 function evmFees() {
   return evmFeeRequest($('evmGasLimit').value,$('evmMaxFee').value,$('evmPriorityFee').value,$('evmFeeBudget').value);
 }
-async function checkEvmPreparation(prepared,q) {
+async function checkPreparation(prepared,q) {
+  if (q.chainKey.startsWith('solana:')) {
+    if (!await solanaPreparationMatches(prepared,q,$('caller').value.trim())) {
+      throw new Error('Solana 交易准备、费用或指令与报价不一致');
+    }
+    validateQuoteView(q);
+    return;
+  }
   const fields={...makeRequest(),caller:$('caller').value.trim(),recipient:$('recipient').value.trim(),
     verification:$('quoteVerification').value};
   if (!await evmPreparationMatches(prepared,q,fields,chain(),evmFees())) {
@@ -547,11 +554,11 @@ $('prepareButton').addEventListener('click',async()=>{
     if(evm) payload=evmFees();
     else if(atomic) payload={};
     const prepared=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/${evm?'prepare-evm':'prepare'}`,{
-      method:'POST',body:JSON.stringify(payload),signal:controller.signal,quoteChainKey:evm?q.chainKey:undefined
+      method:'POST',body:JSON.stringify(payload),signal:controller.signal,quoteChainKey:q.chainKey
     });
     if (!current()) return;
-    if (evm) {
-      await checkEvmPreparation(prepared,q);
+    if (evm || prepared.ready) {
+      await checkPreparation(prepared,q);
       if (!current() || state.quote!==q) return;
     }
     if (Date.now()>=q.validity.expiresAtMs) throw new Error('QUOTE_EXPIRED');
@@ -576,7 +583,8 @@ $('prepareButton').addEventListener('click',async()=>{
     const sourcePrefundText=prepared.sourceAccountCreation&&prepared.sourcePrefundedLamports&&prepared.sourcePrefundedLamports!=='0'?` · 输入地址已有 ${prepared.sourcePrefundedLamports} lamports，本次只补足 ${prepared.sourceRentLamports} lamports 租金`:'';
     const nativeText=prepared.sourceNativeSol||prepared.destinationNativeSol?` · 原生SOL${prepared.sourceNativeSol?'付款':'收款'} · 交易金额与网络费分别结算 · 预计用户SOL净变动 ${prepared.expectedPayerLamportDelta} lamports`:'';
     const closeText=prepared.temporaryWsolAccount?` · 临时账户关闭转回 ${prepared.expectedNativeRefundLamports} lamports（含退租 ${prepared.rentRefundLamports}） · 预计payer SOL净变动 ${prepared.expectedPayerLamportDelta} lamports`:'';
-    $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${intermediateFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
+    const priority=solanaPriorityText(prepared);
+    $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports${priority?' · '+priority:''} · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${intermediateFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
   } catch(e) {
     if (current()) {
       if (e instanceof QuoteStateError) return showQuoteStateFailure(e.message);
@@ -632,15 +640,13 @@ $('independentButton').addEventListener('click',async()=>{
       return;
     }
     const evm=q.chainKey?.startsWith('evm:');
-    if (evm) {
-      try {
-        await checkEvmPreparation(p,q);
-      } catch (e) {
-        if (current() && state.preparation===p) invalidateExecution(e.message);
-        return;
-      }
-      if (!current() || state.preparation!==p) return;
+    try {
+      await checkPreparation(p,q);
+    } catch (e) {
+      if (current() && state.preparation===p) invalidateExecution(e.message);
+      return;
     }
+    if (!current() || state.preparation!==p) return;
     const evidence=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/${evm?'simulate-evm':'simulate-independent'}`,{method:'POST',signal:state.independentAbort.signal});
     if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||state.preparation!==p)return;
     if(evm) {
@@ -665,9 +671,9 @@ $('downloadButton').addEventListener('click',async()=>{
   const template=state.transactionTemplate,q=state.quote,prepared=state.preparation;
   if ((!prepared?.ready && !template) || !q) return;
   const evm=!template && q.chainKey.startsWith('evm:');
-  if (evm) {
+  if (!template) {
     try {
-      await checkEvmPreparation(prepared,q);
+      await checkPreparation(prepared,q);
       if (state.quote!==q || state.preparation!==prepared) return;
     } catch (e) {
       if (state.quote===q && state.preparation===prepared) invalidateExecution(e.message);
@@ -687,7 +693,7 @@ $('downloadButton').addEventListener('click',async()=>{
     }
   }
   if (template||evm?templateExpired(q):Date.now()>=q.validity.expiresAtMs) {invalidateExecution('交易报价已过期，请重新检查'); return;}
-  const payload=template||evm?encodeTransactionTemplate(template??prepared):JSON.stringify(prepared,null,2);
+  const payload=encodeTransactionTemplate(template??prepared);
   const url=URL.createObjectURL(new Blob([payload],{type:'application/json'}));
   const a=document.createElement('a');
   a.href=url;a.download=`xone-${template?'template':'unsigned'}-${q.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -809,6 +815,8 @@ $('walletSign').addEventListener('click',async()=>{
     walletState.connection===connection && state.preparation===p;
   if(!q||!p||!connection||walletState.signing||walletState.submitting)return;walletState.signing=true;$('walletSign').disabled=true;
   try{
+    await checkPreparation(p,q);
+    if(!isCurrent() || coolingDown()) return;
     const signed=await signPreparedTransaction(connection,{chainKey:q.chainKey,caller:$('caller').value.trim(),planHash:q.planHash,quoteViewId:q.quoteViewId,expiresAtMs:q.validity.expiresAtMs},p,evidence);
     if(!isCurrent() || coolingDown()) return;
     const verified=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-signature`,{isCurrent,method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash})});

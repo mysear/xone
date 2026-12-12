@@ -111,6 +111,18 @@ api:
 
 公开 `/build` 与 VERIFIED 的准入不因新增 `/prepare` 改变。准备结果只证明指定检查时刻的账户/消息满足本地模板条件，不证明交易会在将来的链状态中成交。
 
+### Solana 优先费和待签名消息
+
+启用[优先费策略](../dex-router/README.md#solana-多跳与拆单的费用复核)时，页面把优先费列为消息网络费的一部分。下载、独立模拟和签名前，页面按报价策略重算优先费，重建单签名消息并核对指令、费用及未签名字节。以下命令使用本地 SBF 环境生成两跳、拆单和单池各两种报价模式的未签名样本，并在前端复验。在仓库根目录运行。
+
+```sh
+export XONE_PRIORITY_GRID_DIR="$(mktemp -d)"
+(cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api \
+  --test solana_native_economics -- solana_route_economics --test-threads=1) &&
+  node --test frontend/test/solana-budget.test.js
+unset XONE_PRIORITY_GRID_DIR
+```
+
 ### 固定块 EVM 待签名交易复验
 
 V2 ExactOut 的 `requiredInput` 是报价预计扣款，`inputLimit` 是可扣上限。准备交易时，余额和 `callerApproval.requiredInput` 均需覆盖上限。页面在下载和模拟前重新核对报价、路由、固定块账户与池状态、费用、ABI 和 EIP-1559 待签名字节。被阻断的准备结果不得含待签名交易。

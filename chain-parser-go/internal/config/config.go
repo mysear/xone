@@ -149,7 +149,8 @@ type Simulation struct {
 	MaxMemoryBytes              uint64                          `json:"max_memory_bytes,omitempty"`
 	Concurrency                 uint64                          `json:"concurrency,omitempty"`
 
-	SolanaNativeValuation *SolanaNativeValuationConfig `json:"solana_native_valuation,omitempty"`
+	SolanaNativeValuation               *SolanaNativeValuationConfig `json:"solana_native_valuation,omitempty"`
+	SolanaComputeUnitPriceMicroLamports uint64                       `json:"solana_compute_unit_price_micro_lamports,omitempty"`
 }
 type EVMSimulationProfile struct {
 	StateFile       string                 `json:"state_file"`
@@ -834,6 +835,9 @@ func (c Config) Validate(expected string) error {
 		}
 	}
 	if sim.CandidateCostMaxPlans > 0 && (expected != "dex-router" || sim.Backend != "revm-fixture" || !hasEVMValuation || sim.CandidateCostMaxPlans > 16 || c.Routing.MaxSplits > 2) {
+		return invalid()
+	}
+	if sim.SolanaComputeUnitPriceMicroLamports > 0 && (sim.SolanaCandidateCostMaxPlans == 0 || sim.SolanaComputeUnitPriceMicroLamports > ^uint64(0)/1_400_000) {
 		return invalid()
 	}
 	if sim.SolanaCandidateCostMaxPlans > 0 {

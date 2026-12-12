@@ -250,6 +250,8 @@ pub struct Simulation {
     pub candidate_cost_max_plans: usize,
     #[serde(default, skip_serializing_if = "simulation_zero_usize")]
     pub solana_candidate_cost_max_plans: usize,
+    #[serde(default, skip_serializing_if = "simulation_zero_u64")]
+    pub solana_compute_unit_price_micro_lamports: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_valuation: Option<xone_domain::native_valuation::NativeValuationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1913,6 +1915,12 @@ impl Config {
                     && !sim.evm_profiles.values().any(|p| p.native_valuation.is_some()))
                 || sim.candidate_cost_max_plans > 16
                 || r.max_splits > 2)
+        {
+            return Err(fail());
+        }
+        if sim.solana_compute_unit_price_micro_lamports > 0
+            && (sim.solana_candidate_cost_max_plans == 0
+                || sim.solana_compute_unit_price_micro_lamports > u64::MAX / 1_400_000)
         {
             return Err(fail());
         }

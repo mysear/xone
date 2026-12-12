@@ -1638,6 +1638,16 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 修复后[报价服务](integration/artifacts/local/quote-round174.pWWexP/bbatch174.log)13 组通过 200 项，默认忽略 7 项。[执行准备与模拟器](integration/artifacts/local/quote-round174.pWWexP/bdeps174.log)通过 34 项，默认忽略 6 项。[三服务契约和 14 项网格回归](integration/artifacts/local/quote-round174.pWWexP/aextra174.log)通过，独立复审与验收通过。长测中 Orca 准备组耗时 552.84 秒，Raydium CLMM 准备组耗时 350.75 秒。抽样发现费用计算和账户摘要绑定重复序列化快照。后续按相同样本衡量复用成本，并继续核对不同费用下的净额排序。
 
+### 最佳兑换量第四十六轮（2026-12-13）
+
+按 §12.8、§14、§23 增加可选的 `simulation.solana_compute_unit_price_micro_lamports`，默认零保留原消息。非零时按[交易计算预算](dex-router/crates/execution-preparation/src/swap_budget.rs)生成限额和单价指令，整笔消息向上取整一次。Raydium CPMM 每段 20 万 CU，最高 140 万，经典 Raydium CLMM 和 Orca 使用 140 万。未支持的候选不能按零费用参与竞选。报价、VERIFIED、准备、前端签名前复核与本地 SBF 执行核对同一笔费用。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)
+
+[同一受控 Bank 的双池对照](integration/artifacts/local/quote-round175.6VIG6t/bfinal175.log)中，ExactIn 拆单多收 1,028,247 lamports，额外费用从 1,028,246 调至 1,028,248 后选案由拆单切到单池。ExactOut 拆单少付 1,136,634 lamports，额外费用在该值上下各 1 时同样切换。Orca 和 Raydium CLMM 的 ExactOut 实扣均为 5,010 lamports。第二个 CPMM 池由测试构造，未向公网广播，严格主网覆盖仍为 52/64，解析现场验收后补。
+
+账户快照冻结后复用摘要和 JSON 长度，保留同槽同长度篡改检查。[本机调试构建交替对照](integration/artifacts/local/quote-round175.6VIG6t/bbench175.log)每次处理 24 份快照，新旧各两次，平均耗时 17.58 秒降至 12.62 秒，CPU 时间减少 36.8%。该结果仅适用于缓存淘汰用例。
+
+[报价服务](integration/artifacts/local/quote-round175.6VIG6t/acore175.log)并行运行时两项超时，保留原超时限制串行重跑原生费用组 7/7 通过，合计 186 项通过、16 项默认忽略。[配置、领域、执行准备与模拟](integration/artifacts/local/quote-round175.6VIG6t/adeps175.log)通过 53 项、默认忽略 7 项。解析 Rust 23 项、Go 配置、三服务契约、Python 16 项、前端 70 项及浏览器 69 项通过。[原生费用浏览器](integration/artifacts/local/quote-round175.6VIG6t/cfinalnative175.log)按 Bank 独立复算后 16 项通过，包装 SOL 输入含费 19,263 lamports，押金 2,039,280 单列。独立复审与验收通过。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

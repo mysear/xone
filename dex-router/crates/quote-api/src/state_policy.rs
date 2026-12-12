@@ -119,6 +119,10 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
     limits["policyVersion"] = SEARCH_POLICY_VERSION.into();
+    let price = config.simulation.solana_compute_unit_price_micro_lamports;
+    if price > 0 {
+        limits["solanaComputeUnitPriceMicroLamports"] = price.to_string().into();
+    }
     // Each stage reserves a fraction of the time left when that stage starts.
     limits["remainingTimeReserveDivisors"] = json!({
         "candidateRefinement": CANDIDATE_RESERVE_DIVISOR,

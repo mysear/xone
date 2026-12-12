@@ -299,13 +299,7 @@ pub(super) fn validate_programs(
     };
     code(bank, TOKEN22, digest, slot, deployed_slot)?;
     code(bank, MEMO, MEMO_CODE, slot, None)?;
-    let budget = get(bank, BUDGET)?;
-    if !budget.executable
-        || budget.owner != "NativeLoader1111111111111111111111111111111"
-        || budget.data != b"compute_budget_program"
-    {
-        return Err(err("PREPARATION_PROGRAM_CHANGED"));
-    }
+    swap_budget::verify_program(bank)?;
     Ok(())
 }
 
@@ -609,7 +603,12 @@ pub(super) fn swap_instruction(
     })
 }
 
-pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) -> Result<Value> {
+pub(super) async fn resolve(
+    rpc: &Rpc,
+    s: &SolanaQuote,
+    request: SolanaRequest,
+    budget: SwapBudget,
+) -> Result<Value> {
     let state = s.pool.raydium_clmm.as_ref().ok_or_else(bad)?;
     let using_funding = request.create_destination_ata
         || request.wrap_source_sol
@@ -648,17 +647,16 @@ pub(super) async fn resolve(rpc: &Rpc, s: &SolanaQuote, request: SolanaRequest) 
     let recent_blockhash = rpc.latest_blockhash(slot).await?;
     let blockhash = recent_blockhash.hash.as_str();
     let last = recent_blockhash.last_valid_block_height;
-    let mut instructions = vec![orca::compute_instruction()];
+    let mut instructions = budget.prefix();
     instructions.append(&mut funding.prefix);
     instructions.push(instruction);
     instructions.append(&mut funding.suffix);
-    let message = compile_message_many(&s.context.caller, blockhash, &instructions)?;
+    let (message, wire) = SwapBudget::compile(&s.context.caller, blockhash, &instructions)?;
     let (cost, fee_slot) = rpc.message_fee(&message, &recent_blockhash).await?;
     if !funding.finish(s, &request, cost)? {
         return Ok(funding.result);
     }
     let mut result = funding.result;
-    let wire = unsigned_packet(&message)?;
     result["ready"] = true.into();
     result["recentBlockhash"] = blockhash.into();
     result["blockhashObservedSlot"] = recent_blockhash.observed_slot.into();

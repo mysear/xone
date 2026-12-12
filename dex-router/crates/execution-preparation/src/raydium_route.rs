@@ -132,7 +132,19 @@ pub async fn prepare_solana_route_with_budget(
     deadline: tokio::time::Instant,
     max_touched_ticks: Option<u64>,
 ) -> Result<SolanaPreparation> {
+    prepare_solana_route_with_price(urls, genesis_hash, route, deadline, max_touched_ticks, 0).await
+}
+
+pub async fn prepare_solana_route_with_price(
+    urls: &[String],
+    genesis_hash: &str,
+    route: &SolanaRouteQuote,
+    deadline: tokio::time::Instant,
+    max_touched_ticks: Option<u64>,
+    micro_lamports: u64,
+) -> Result<SolanaPreparation> {
     let legs = replay_for_preparation(deadline, max_touched_ticks, || route.validated_legs())?;
+    let budget = SwapBudget::new(micro_lamports, needs_route_compute_budget(&legs), legs.len())?;
     let scope = PreparationBinding {
         context: &route.context,
         plan_hash: &route.plan_hash,
@@ -144,6 +156,7 @@ pub async fn prepare_solana_route_with_budget(
         genesis_hash,
         scope,
         PreparationTask::AtomicRoute(route, legs),
+        budget,
         deadline,
     )
     .await
@@ -173,12 +186,14 @@ impl SolanaRouteQuote {
     /// Check the packet with existing token accounts. Account creation and
     /// other bank-dependent requirements are checked during RPC preparation.
     pub fn validate_swap_packet(&self) -> Result<()> {
+        self.validate_swap_packet_with_price(0)
+    }
+
+    pub fn validate_swap_packet_with_price(&self, micro_lamports: u64) -> Result<()> {
         let legs = self.validated_legs()?;
         let accounts = route_accounts(&legs)?;
-        let mut instructions = Vec::new();
-        if needs_route_compute_budget(&legs) {
-            instructions.push(orca::compute_instruction());
-        }
+        let mut instructions =
+            SwapBudget::new(micro_lamports, needs_route_compute_budget(&legs), legs.len())?.prefix();
         for index in 0..legs.len() {
             if let Some(instruction) = route_swap_instruction(&legs, &accounts, index)? {
                 instructions.push(instruction);
@@ -677,6 +692,7 @@ pub(super) async fn resolve(
     rpc: &Rpc,
     route: &SolanaRouteQuote,
     legs: &[AtomicLeg],
+    budget: SwapBudget,
 ) -> Result<Value> {
     let ctx = &route.context;
     let slot = route.snapshot.block.number_or_slot;
@@ -691,6 +707,7 @@ pub(super) async fn resolve(
         .iter()
         .flat_map(|leg| leg.ids().iter().cloned())
         .chain(uses_two_hop.then(|| MEMO.into()))
+        .chain(budget.priced().then(|| orca::COMPUTE_BUDGET.into()))
         .collect::<BTreeSet<_>>();
     let ids = swap_accounts
         .iter()
@@ -713,6 +730,7 @@ pub(super) async fn resolve(
         .zip(values)
         .map(|(key, value)| Ok((key.clone(), account(value)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
+    budget.check_program(&bank)?;
     if uses_two_hop {
         if get(&bank, MEMO)?.owner != IMMUTABLE {
             return Err(err("PREPARATION_PROGRAM_CHANGED"));
@@ -862,13 +880,13 @@ pub(super) async fn resolve(
     if payer.owner != SYSTEM || payer.executable || !payer.data.is_empty() {
         return Err(bad());
     }
-    if instructions.len() + creations.by_address.len() + usize::from(needs_compute_budget)
+    let compute = budget.prefix();
+    if instructions.len() + creations.by_address.len() + compute.len()
         > MAX_INSTRUCTIONS
     {
         return Err(err("PREPARATION_TRANSACTION_TOO_LARGE"));
     }
-    let mut prefix = needs_compute_budget
-        .then(orca::compute_instruction)
+    let mut prefix = compute
         .into_iter()
         .chain(creations.by_address.iter().map(|(address, entry)| {
             create_ata(

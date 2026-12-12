@@ -415,12 +415,16 @@ pub(super) async fn resolve(
     s: &SolanaQuote,
     request: SolanaRequest,
     next_pool: Option<&Pool>,
+    budget: SwapBudget,
 ) -> Result<Value> {
     let using_funding = request.create_destination_ata
         || request.wrap_source_sol
         || request.refund_wrapped_source
         || request.unwrap_destination_sol;
-    let leg = leg_accounts(s, &request, using_funding)?;
+    let mut leg = leg_accounts(s, &request, using_funding)?;
+    if budget.priced() {
+        leg.ids.push(orca::COMPUTE_BUDGET.into());
+    }
     let ids = &leg.ids;
     let source = &leg.addresses.source;
     let destination = &leg.addresses.destination;
@@ -440,6 +444,7 @@ pub(super) async fn resolve(
         .map(|(key, v)| Ok((key.clone(), account(v)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     verify_leg_bank(s, &leg.observation, &bank, slot, using_funding)?;
+    budget.check_program(&bank)?;
     let required = if s.exact { s.limit } else { s.amount };
     let mut funding =
         classic_funding::prepare(rpc, &bank, s, &request, &leg.addresses, required).await?;
@@ -454,10 +459,11 @@ pub(super) async fn resolve(
     let recent_blockhash = rpc.latest_blockhash(slot).await?;
     let blockhash = recent_blockhash.hash.as_str();
     let last = recent_blockhash.last_valid_block_height;
-    let mut instructions = std::mem::take(&mut funding.prefix);
+    let mut instructions = budget.prefix();
+    instructions.append(&mut funding.prefix);
     instructions.push(swap_instruction(s, &leg)?);
     instructions.extend(std::mem::take(&mut funding.suffix));
-    let message = compile_message_many(&s.context.caller, blockhash, &instructions)?;
+    let (message, wire) = SwapBudget::compile(&s.context.caller, blockhash, &instructions)?;
     let (cost, fee_slot) = rpc.message_fee(&message, &recent_blockhash).await?;
     if !funding.finish(s, &request, cost)? {
         return Ok(funding.result);
@@ -472,7 +478,6 @@ pub(super) async fn resolve(
         result["expectedCpmmObservationAccounts"] =
             json!([observation_witness(&bank, &leg.observation, &digest)?]);
     }
-    let wire = unsigned_packet(&message)?;
     result["ready"] = true.into();
     result["recentBlockhash"] = blockhash.into();
     result["blockhashObservedSlot"] = recent_blockhash.observed_slot.into();

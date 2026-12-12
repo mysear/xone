@@ -449,6 +449,29 @@ impl Bank {
         json!({"sourceTokenAccount":self.data["sourceTokenAccount"],"destinationTokenAccount":self.data["destinationTokenAccount"]})
     }
 }
+pub const COMPUTE_BUDGET: &str = "ComputeBudget111111111111111111111111111111";
+
+// Read the real legacy message passed to getFeeForMessage. The controlled
+// cases use one signer and short (<128) account and instruction vectors.
+fn priority_message_fee(encoded: &str) -> (u32, u64) {
+    let message = STANDARD.decode(encoded).unwrap();
+    assert_eq!(&message[..2], &[1, 0]);
+    let count = usize::from(message[3]);
+    assert!(count < 128);
+    let keys = &message[4..4 + count * 32];
+    let instructions = &message[4 + count * 32 + 32..];
+    assert!((3..=8).contains(&instructions[0]));
+    let budget_id = usize::from(instructions[1]);
+    let program = &keys[budget_id * 32..(budget_id + 1) * 32];
+    assert_eq!(bs58::encode(program).into_string(), COMPUTE_BUDGET);
+    assert_eq!(&instructions[2..5], &[0, 5, 2]);
+    let units = u32::from_le_bytes(instructions[5..9].try_into().unwrap());
+    assert_eq!(&instructions[9..13], &[instructions[1], 0, 9, 3]);
+    let price = u64::from_le_bytes(instructions[13..21].try_into().unwrap());
+    let priority = (u128::from(units) * u128::from(price)).div_ceil(1_000_000);
+    (units, u64::try_from(priority + 5_000).unwrap())
+}
+
 async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
     let method = q["method"].as_str().unwrap();
     b.calls.lock().unwrap().push(method.into());
@@ -492,7 +515,7 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
                 assert_eq!(requested, quote_slot);
                 let candidate_fee = matches!(
                     mode.as_str(),
-                    "candidate_fee_same_bank" | "candidate_fee_ahead"
+                    "candidate_fee_same_bank" | "candidate_fee_ahead" | "candidate_single_fee_ahead"
                 );
                 let blockhash = if mode == "conflicting_quote_block" {
                     json!(bs58::encode([88; 32]).into_string())
@@ -839,6 +862,13 @@ async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
                 _ => slot,
             };
             let mut response = json!({"context":{"slot":observed},"value":if mode=="expired_blockhash"{Value::Null}else if mode=="preflight_fee_changed"{json!(5001)}else{json!(5000)}});
+            if d["priorityMessageFees"] == true {
+                let (units, total) = priority_message_fee(q["params"][0].as_str().unwrap());
+                response["value"] = total.into();
+                if mode == "candidate_single_fee_ahead" && units == 200_000 {
+                    response["context"]["slot"] = (slot + 1).into();
+                }
+            }
             if mode == "preflight_fee_missing" {
                 response.as_object_mut().unwrap().remove("context");
             }

@@ -510,6 +510,7 @@ pub async fn prepare(
         .map_err(|_| err("PREPARATION_CAPTURE_LOCK"))?
         .take()
         .ok_or_else(bad)?;
+    let snapshot = snapshot.freeze()?;
     let mut result = json!({
         "operation":"ORCA_COLLECT_REWARD",
         "ready":true,"signed":false,"submitted":false,"observedSlot":slot,
@@ -528,7 +529,7 @@ pub async fn prepare(
         "recentBlockhash":blockhash,"lastValidBlockHeight":expiry,"requiredSigners":[request.authority],
         "blockhashObservedSlot":recent_blockhash.observed_slot,"feeObservedSlot":fee_slot,
         "instructions":instructions,"messageBase64":STANDARD.encode(message),"unsignedTransaction":STANDARD.encode(packet),
-        "accountSnapshot":snapshot.summary()?,
+        "accountSnapshot":snapshot.summary(),
     });
     if let Some(([lower, upper], pool_after, accrued)) = update {
         result["rewardUpdate"] = json!({"lowerTickArray":lower,"upperTickArray":upper,"accruedReward":accrued.to_string()});

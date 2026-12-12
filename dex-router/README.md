@@ -268,6 +268,10 @@ Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 
 
 #### Solana 多跳与拆单的费用复核
 
+启用同一 Bank 的网络费评分后，可通过 `simulation.solana_compute_unit_price_micro_lamports` 配置每个计算单元的价格，单位为微 lamport。默认值 0 保留原消息。非零时，单池和多腿交换使用同一单价，在消息开头依次设置计算单元上限和单价。纯 Raydium CPMM 按每腿 200,000 CU 计算，最高 1,400,000 CU。包含 Raydium CLMM 或 Orca 的路线使用 1,400,000 CU。启用前请检查部署涉及的协议，其他交换适配器尚不支持这一选项。
+
+优先费按 `ceil(计算单元上限 × 单价 / 1,000,000)` 计入消息费用。准备结果中的 `feeLamports` 已包含 `priorityFeeLamports`，计算净额时只扣一次。举例来说，单价 11 微 lamport 时，200,000 CU 的优先费为 3 lamports，400,000 CU 的优先费为 5 lamports。保留在代币账户中的租金不参与这一计算。
+
 在 `quality.costRanking` 中，`candidateExecutions` 按计划哈希保存已执行候选。一次交易中的多条路径共用一笔消息网络费。ExactIn 按实际到账减去折算费用取最大值，ExactOut 按实际支出加上折算费用取最小值。中间账户留存租金单列。只有 `costAdjustmentApplied` 为真时才能将排序解释为已计入网络费，范围限于本次搜索中参与比较的候选。
 
 复核选案时，将 `selectedExecution` 中的 `routeLegs` 依次对应到报价路径，`routePathEnds` 记录各条路径结束处的累计跳数。例如第一条路径两跳、第二条路径一跳时，边界为 `[2, 3]`。总收付相同仍需逐跳核对金额，且中间余额须已核平。Orca 原生两跳还需核对中间代币转账费、金库扣款和实际到账。
@@ -279,7 +283,7 @@ RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --test solana_nati
   -- solana_route_economics --test-threads=1
 ```
 
-测试用受控双池执行原 Raydium CPMM 与 SPL Token 程序。两跳用例核对中间账户的原有余额、`VERIFIED` 报价和 `/prepare` 的交易摘要。拆单用例将选案与两个单池的实际净额比较。各候选的网络费固定为 5,000 lamports，未覆盖因费用差异引起的排名反转。
+测试用受控双池执行原 Raydium CPMM 与 SPL Token 程序。两跳用例核对中间账户的原有余额、`VERIFIED` 报价和 `/prepare` 的交易摘要。拆单用例先以 5,000 lamports 基础网络费测量毛额优势，再将额外优先费设在该差值上下各 1 lamport，核对 ExactIn、ExactOut 的最终净额及选案。报价所用的原程序在本地运行。未连接主网发送交易。
 
 前端目录位于根目录`frontend/`。`api.cors_allowed_origins`允许明确的HTTP(S) origin；缺省只允许本机5173端口。完整限制和测试方式见`../frontend/README.md`。
 

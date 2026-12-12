@@ -22,8 +22,11 @@ mod rayclmm;
 pub mod rayclmm_reward;
 mod raydium;
 mod raydium_route;
+mod swap_budget;
+use swap_budget::SwapBudget;
 pub use raydium_route::{
     archived_swap_plan, prepare_solana_route_captured_from_sources, prepare_solana_route_with_budget,
+    prepare_solana_route_with_price,
     SolanaRouteLeg, SolanaRouteQuote,
 };
 pub const SOLANA_CLASSIC_ATOMIC_ROUTE: &str = "SOLANA_CLASSIC_ATOMIC_ROUTE";
@@ -159,14 +162,55 @@ pub struct AccountSnapshot {
 }
 impl AccountSnapshot {
     pub fn summary(&self) -> Result<Value> {
-        Ok(
-            json!({"schemaVersion":1,"source":"PREPARATION_RPC_CAPTURE","observedSlot":self.observed_slot,"accountCount":self.accounts.len(),"snapshotHash":hash(self)?,"historicalBankVerified":false}),
-        )
+        Ok(self.summary_with_hash(&hash(self)?))
+    }
+    fn summary_with_hash(&self, digest: &str) -> Value {
+        json!({"schemaVersion":1,"source":"PREPARATION_RPC_CAPTURE","observedSlot":self.observed_slot,"accountCount":self.accounts.len(),"snapshotHash":digest,"historicalBankVerified":false})
+    }
+    pub fn freeze(self) -> Result<FrozenAccountSnapshot> {
+        let (digest, json_len) = xone_domain::hash_and_json_len(&self)?;
+        Ok(FrozenAccountSnapshot {
+            snapshot: self,
+            digest,
+            json_len,
+        })
+    }
+}
+
+/// Own the capture after the last account edit. The digest and size cannot
+/// be supplied by RPC, deserialized, or reused after taking the snapshot out.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct FrozenAccountSnapshot {
+    snapshot: AccountSnapshot,
+    #[serde(skip)]
+    digest: String,
+    #[serde(skip)]
+    json_len: usize,
+}
+impl FrozenAccountSnapshot {
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn json_len(&self) -> usize {
+        self.json_len
+    }
+    pub fn summary(&self) -> Value {
+        self.snapshot.summary_with_hash(&self.digest)
+    }
+    pub fn into_snapshot(self) -> AccountSnapshot {
+        self.snapshot
+    }
+}
+impl std::ops::Deref for FrozenAccountSnapshot {
+    type Target = AccountSnapshot;
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
     }
 }
 pub struct SolanaPreparation {
     pub result: Value,
-    pub accounts: Option<AccountSnapshot>,
+    pub accounts: Option<FrozenAccountSnapshot>,
 }
 #[derive(Clone)]
 struct Capture {
@@ -240,7 +284,24 @@ pub async fn prepare_solana_single_with_budget(
     deadline: tokio::time::Instant,
     max_touched_ticks: Option<u64>,
 ) -> Result<SolanaPreparation> {
+    prepare_solana_single_with_price(urls, genesis_hash, s, request, deadline, max_touched_ticks, 0).await
+}
+
+pub async fn prepare_solana_single_with_price(
+    urls: &[String],
+    genesis_hash: &str,
+    s: &SolanaQuote,
+    request: SolanaRequest,
+    deadline: tokio::time::Instant,
+    max_touched_ticks: Option<u64>,
+    micro_lamports: u64,
+) -> Result<SolanaPreparation> {
     s.pool.validate()?;
+    let concentrated = xone_domain::orca::supports_swap_profile(&s.pool.protocol)
+        || xone_domain::raydium_clmm::supports_classic_profile(&s.pool.protocol);
+    if micro_lamports != 0 && xone_domain::protocols::solana_atomic_swap_program(&s.pool.protocol).is_none() {
+        return Err(err("SOLANA_PRIORITY_FEE_UNSUPPORTED"));
+    }
     if !m::supports_profile(&s.pool.protocol)
         && !xone_domain::orca::supports_swap_profile(&s.pool.protocol)
         && !xone_domain::raydium_clmm::supports_classic_profile(&s.pool.protocol)
@@ -312,6 +373,7 @@ pub async fn prepare_solana_single_with_budget(
         genesis_hash,
         s.into(),
         PreparationTask::Single(s, request, next_pool.as_ref()),
+        SwapBudget::new(micro_lamports, concentrated, 1)?,
         deadline,
     )
     .await
@@ -345,6 +407,7 @@ async fn prepare_from_sources(
     genesis_hash: &str,
     scope: PreparationBinding<'_>,
     task: PreparationTask<'_>,
+    budget: SwapBudget,
     deadline: tokio::time::Instant,
 ) -> Result<SolanaPreparation> {
     let remaining = scope
@@ -374,13 +437,14 @@ async fn prepare_from_sources(
             let rpc = Rpc::new(&config, &scope.context.chain_key, capture.clone())?;
             let mut result = match &task {
                 PreparationTask::Single(s, request, next_pool) => {
-                    resolve(&rpc, s, request.clone(), *next_pool).await?
+                    resolve(&rpc, s, request.clone(), *next_pool, budget).await?
                 }
                 PreparationTask::AtomicRoute(route, legs) => {
-                    raydium_route::resolve(&rpc, route, legs).await?
+                    raydium_route::resolve(&rpc, route, legs, budget).await?
                 }
             };
             if result["ready"] == true {
+                budget.disclose(&mut result)?;
                 result["finalizedBlocks"] = rpc.finalized_blocks(scope.snapshot, &result).await?;
             }
             Ok::<_, xone_domain::Error>(result)
@@ -452,6 +516,7 @@ fn finish_solana_preparation(
     if let Some(source) = source_selection {
         result["rpcSourceSelection"] = source;
     }
+    let captured = captured.map(AccountSnapshot::freeze).transpose()?;
     solana_native_cost::attach(&mut result, scope, captured.as_ref(), fee.as_ref())?;
     Ok(SolanaPreparation {
         result,
@@ -867,6 +932,7 @@ async fn resolve(
     s: &SolanaQuote,
     request: SolanaRequest,
     next_pool: Option<&Pool>,
+    budget: SwapBudget,
 ) -> Result<Value> {
     if s.pool.protocol == xone_domain::pump::PROFILE {
         return pump_curve::resolve(rpc, s, request).await;
@@ -875,13 +941,13 @@ async fn resolve(
         return pump_amm::resolve(rpc, s, request).await;
     }
     if xone_domain::raydium_clmm::supports_classic_profile(&s.pool.protocol) {
-        return rayclmm::resolve(rpc, s, request).await;
+        return rayclmm::resolve(rpc, s, request, budget).await;
     }
     if xone_domain::orca::supports_swap_profile(&s.pool.protocol) {
-        return orca::resolve(rpc, s, request, next_pool).await;
+        return orca::resolve(rpc, s, request, next_pool, budget).await;
     }
     if s.pool.protocol == xone_domain::raydium::PROFILE {
-        return raydium::resolve(rpc, s, request, next_pool).await;
+        return raydium::resolve(rpc, s, request, next_pool, budget).await;
     }
     let p = &s.pool;
     let m = p.meteora.as_ref().ok_or_else(bad)?;

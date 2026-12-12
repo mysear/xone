@@ -215,13 +215,17 @@ mod tests {
             snapshot.pools[0].clone(),
             Vec::new(),
             &json!({"ready":true,"preparationHash":"prepared","quoteId":exact_in["quoteId"]}),
-            Some(xone_execution_preparation::AccountSnapshot {
-                schema_version: 1,
-                chain_key: "solana:fixture".into(),
-                genesis_hash: "fixture".into(),
-                observed_slot: 1,
-                accounts: BTreeMap::new(),
-            }),
+            Some(
+                xone_execution_preparation::AccountSnapshot {
+                    schema_version: 1,
+                    chain_key: "solana:fixture".into(),
+                    genesis_hash: "fixture".into(),
+                    observed_slot: 1,
+                    accounts: BTreeMap::new(),
+                }
+                .freeze()
+                .unwrap(),
+            ),
         )
         .unwrap();
         (

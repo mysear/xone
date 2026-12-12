@@ -248,13 +248,7 @@ pub(super) fn verify_leg_bank(
         )?;
         code(bank, MEMO, MEMO_CODE, slot, None)?;
     }
-    let budget = get(bank, COMPUTE_BUDGET)?;
-    if !budget.executable
-        || budget.owner != "NativeLoader1111111111111111111111111111111"
-        || budget.data != b"compute_budget_program"
-    {
-        return Err(err("PREPARATION_PROGRAM_CHANGED"));
-    }
+    swap_budget::verify_program(bank)?;
     if using_funding {
         code(bank, ASSOCIATED, ASSOCIATED_CODE, slot, None)?;
         let a = get(bank, SYSTEM)?;
@@ -593,6 +587,7 @@ pub(super) async fn resolve(
     s: &SolanaQuote,
     request: SolanaRequest,
     next_pool: Option<&Pool>,
+    budget: SwapBudget,
 ) -> Result<Value> {
     let p = &s.pool;
     let state = p.orca_whirlpool.as_ref().ok_or_else(bad)?;
@@ -650,17 +645,16 @@ pub(super) async fn resolve(
     let recent_blockhash = rpc.latest_blockhash(slot).await?;
     let blockhash = recent_blockhash.hash.as_str();
     let last = recent_blockhash.last_valid_block_height;
-    let mut instructions = vec![compute_instruction()];
+    let mut instructions = budget.prefix();
     instructions.append(&mut funding.prefix);
     instructions.push(instruction);
     instructions.append(&mut funding.suffix);
-    let message = compile_message_many(&s.context.caller, blockhash, &instructions)?;
+    let (message, wire) = SwapBudget::compile(&s.context.caller, blockhash, &instructions)?;
     let (cost, fee_slot) = rpc.message_fee(&message, &recent_blockhash).await?;
     if !funding.finish(s, &request, cost)? {
         return Ok(funding.result);
     }
     let mut result = funding.result;
-    let wire = unsigned_packet(&message)?;
     result["ready"] = true.into();
     result["recentBlockhash"] = blockhash.into();
     result["blockhashObservedSlot"] = recent_blockhash.observed_slot.into();

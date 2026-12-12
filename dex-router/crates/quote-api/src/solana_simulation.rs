@@ -128,10 +128,13 @@ pub(crate) struct Prepared {
 
 pub(super) fn bind_account_capture(
     result: &mut Value,
-    accounts: Option<&xone_execution_preparation::AccountSnapshot>,
+    accounts: Option<&xone_execution_preparation::FrozenAccountSnapshot>,
 ) -> Result<()> {
     if let Some(accounts) = accounts {
-        result["accountSnapshot"] = accounts.summary()?;
+        if result["costs"]["accountSnapshotHash"] != accounts.digest() {
+            return Err(err("SBF_CAPTURE_BINDING_INVALID"));
+        }
+        result["accountSnapshot"] = accounts.summary();
     }
     result
         .as_object_mut()
@@ -147,7 +150,7 @@ pub(crate) fn store(
     pool: xone_domain::Pool,
     route: Vec<xone_domain::Pool>,
     result: &Value,
-    accounts: Option<xone_execution_preparation::AccountSnapshot>,
+    accounts: Option<xone_execution_preparation::FrozenAccountSnapshot>,
 ) -> Result<()> {
     if result["ready"] != true {
         return Ok(());
@@ -156,17 +159,12 @@ pub(crate) fn store(
         .as_str()
         .ok_or_else(|| err("SBF_PREPARATION_INVALID"))?
         .to_owned();
-    let mut cache = api.preparations.lock().map_err(|_| err("CACHE_LOCK"))?;
-    cache.retain(|_, p| p.context.deadline_ms > now_ms() && p.view.is_valid());
-    let account_bytes = accounts
-        .as_ref()
-        .map(serde_json::to_vec)
-        .transpose()
-        .map_err(|_| err("PREPARATION_CAPTURE_INVALID"))?
-        .map_or(0, |v| v.len());
+    let account_bytes = accounts.as_ref().map_or(0, |capture| capture.json_len());
     if account_bytes > 16 * 1024 * 1024 {
         return Err(err("PREPARATION_CAPTURE_LIMIT"));
     }
+    let mut cache = api.preparations.lock().map_err(|_| err("CACHE_LOCK"))?;
+    cache.retain(|_, p| p.context.deadline_ms > now_ms() && p.view.is_valid());
     let capacity = (api.config.config.api.requests_per_minute as usize).clamp(16, 256);
     while cache.len() >= capacity
         || cache
@@ -194,7 +192,7 @@ pub(crate) fn store(
             route,
             result: result.clone(),
             evidence: previous,
-            accounts: accounts.map(Arc::new),
+            accounts: accounts.map(|capture| Arc::new(capture.into_snapshot())),
             account_bytes,
         },
     );
@@ -563,7 +561,7 @@ pub(super) async fn candidate_execution(
         route: pools,
         result,
         evidence: None,
-        accounts: Some(Arc::new(accounts)),
+        accounts: Some(Arc::new(accounts.into_snapshot())),
         account_bytes: 0,
     };
     let bank = versioned_bank(api, &p)
@@ -720,11 +718,18 @@ fn fee_bank(result: &Value, block: &xone_domain::BlockRef) -> Result<Value> {
     {
         return Err(err("SOLANA_CANDIDATE_FEE_BANK_MISMATCH"));
     }
-    Ok(
-        json!({"slot":slot,"blockhash":block.hash,"messageSha256":amounts["messageSha256"],
+    let mut bank = json!({"slot":slot,"blockhash":block.hash,"messageSha256":amounts["messageSha256"],
         "feeResponseHash":amounts["feeResponseHash"],"accountSnapshotHash":amounts["accountSnapshotHash"],
-        "networkFeeLamports":amounts["networkFeeNative"]}),
-    )
+        "networkFeeLamports":amounts["networkFeeNative"]});
+    if result.get("computeUnitPriceMicroLamports").is_some() {
+        for field in ["computeUnitLimit", "computeUnitPriceMicroLamports", "priorityFeeLamports"] {
+            if amounts[field] != result[field] {
+                return Err(err("SOLANA_CANDIDATE_FEE_BANK_MISMATCH"));
+            }
+            bank[field] = result[field].clone();
+        }
+    }
+    Ok(bank)
 }
 
 #[derive(Default, Deserialize)]
@@ -891,6 +896,42 @@ pub(crate) async fn simulate(
 mod tests {
     use super::*;
     use xone_execution_preparation::{SolanaRouteLeg, SolanaRouteQuote};
+
+    #[test]
+    fn frozen_capture_binds_costs_to_the_exact_accounts_and_preserves_wire_size() {
+        let original = xone_execution_preparation::AccountSnapshot {
+            schema_version: 1,
+            chain_key: "solana:fixture".into(),
+            genesis_hash: "fixture".into(),
+            observed_slot: 42,
+            accounts: [
+                ("missing".into(), Value::Null),
+                (
+                    "pool".into(),
+                    json!({"lamports": u64::MAX, "data":["<>&\u{2028}\u{2029}"]}),
+                ),
+            ]
+            .into(),
+        };
+        let bytes = serde_json::to_vec(&original).unwrap();
+        let summary = original.summary().unwrap();
+        let frozen = original.freeze().unwrap();
+        assert_eq!(serde_json::to_vec(&frozen).unwrap(), bytes);
+        assert_eq!(frozen.json_len(), bytes.len());
+        let mut result = json!({"costs":{"accountSnapshotHash":frozen.digest()}});
+        bind_account_capture(&mut result, Some(&frozen)).unwrap();
+        assert_eq!(result["accountSnapshot"], summary);
+        let mut changed = frozen.into_snapshot();
+        changed.accounts.get_mut("pool").unwrap()["lamports"] = (u64::MAX - 1).into();
+        let changed = changed.freeze().unwrap();
+        assert_eq!(changed.json_len(), bytes.len());
+        assert_eq!(
+            bind_account_capture(&mut result, Some(&changed))
+                .unwrap_err()
+                .0,
+            "SBF_CAPTURE_BINDING_INVALID"
+        );
+    }
 
     #[test]
     fn candidate_route_fee_binds_each_leg_to_the_selected_allocation() {

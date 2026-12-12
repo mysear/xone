@@ -200,8 +200,15 @@ impl<'de> Deserialize<'de> for Amount {
     }
 }
 pub fn hash<T: Serialize>(v: &T) -> Result<String> {
+    hash_and_json_len(v).map(|(digest, _)| digest)
+}
+
+/// Canonical digest and compact JSON length of the normalized value, before
+/// the cross-language escaping used only for the digest.
+pub fn hash_and_json_len<T: Serialize>(v: &T) -> Result<(String, usize)> {
     let value = serde_json::to_value(v).map_err(|_| err("HASH_ENCODING"))?;
     let b = serde_json::to_vec(&value).map_err(|_| err("HASH_ENCODING"))?;
+    let json_len = b.len();
     let canonical = String::from_utf8(b)
         .map_err(|_| err("HASH_ENCODING"))?
         .replace('<', "\\u003c")
@@ -209,7 +216,7 @@ pub fn hash<T: Serialize>(v: &T) -> Result<String> {
         .replace('&', "\\u0026")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
+    Ok((hex::encode(Sha256::digest(canonical.as_bytes())), json_len))
 }
 pub fn validate_chain(s: &str) -> Result<()> {
     let (family, id) = s.split_once(':').ok_or_else(|| err("INVALID_CHAIN_KEY"))?;

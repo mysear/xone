@@ -548,8 +548,28 @@ pub(super) fn candidate_route(
 }
 
 pub(super) fn admits_solana_swap_packet(candidate: &local_simulation::Selection) -> Result<bool> {
+    admits_priced_solana_swap_packet(candidate, 0)
+}
+
+pub(super) fn admits_priced_solana_swap_packet(
+    candidate: &local_simulation::Selection,
+    price: u64,
+) -> Result<bool> {
     let check = candidate_route(candidate).and_then(|route| match route {
-        Some(route) => route.validate_swap_packet(),
+        Some(route) => route.validate_swap_packet_with_price(price),
+        None if price > 0 => {
+            // A swap whose adapter cannot encode the published price must
+            // not consume an execution attempt or abort the other paths.
+            let edge = match candidate {
+                local_simulation::Selection::ExactIn(c) => c.plan.allocation.routes.first()
+                    .and_then(|route| route.path.edges.first()),
+                local_simulation::Selection::ExactOut(c) => c.plan.allocation.routes.first()
+                    .and_then(|route| route.edges.first()),
+            };
+            edge.and_then(|edge| xone_domain::protocols::solana_atomic_swap_program(&edge.protocol))
+                .map(|_| ())
+                .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))
+        }
         None => Ok(()),
     });
     match check {
@@ -905,12 +925,13 @@ pub(super) async fn prepare_route(
         .iter()
         .find(|chain| chain.key == route.context.chain_key)
         .ok_or_else(bad)?;
-    let prepared = xone_execution_preparation::prepare_solana_route_with_budget(
+    let prepared = xone_execution_preparation::prepare_solana_route_with_price(
         &chain.rpc_urls,
         &chain.genesis_hash,
         route,
         deadline.into(),
         api.config.config.routing.max_touched_ticks,
+        api.config.config.simulation.solana_compute_unit_price_micro_lamports,
     )
     .await?;
     if prepared.result["ready"] == true {
@@ -944,13 +965,14 @@ async fn prepare_inner(
         expected_input: s.expected_input,
         expected_output: s.expected_output,
     };
-    xone_execution_preparation::prepare_solana_single_with_budget(
+    xone_execution_preparation::prepare_solana_single_with_price(
         &chain.rpc_urls,
         &chain.genesis_hash,
         &quote,
         request,
         deadline.into(),
         api.config.config.routing.max_touched_ticks,
+        api.config.config.simulation.solana_compute_unit_price_micro_lamports,
     )
     .await
 }

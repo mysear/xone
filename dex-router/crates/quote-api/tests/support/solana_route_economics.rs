@@ -1,6 +1,6 @@
 //! Controlled two-pool bank. The second pool and its accounts are synthetic;
 //! both swaps execute the original CPMM and SPL Token programs.
-use super::{call, number, same_bank, Bank};
+use super::{call, number, same_bank, wallet_worker, Bank};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -118,18 +118,18 @@ fn make_pair(split: bool, exact_out: bool) -> (Bank, Pool, Value) {
     (bank, second, req)
 }
 
-async fn check(split: bool, exact_out: bool) {
+async fn quote_pair(split: bool, exact_out: bool, price: u64) -> Value {
     let (mut bank, second, mut req) = make_pair(split, exact_out);
-    if !split {
+    if !split || price > 0 {
         req["verification"] = "VERIFIED".into();
     }
-    let (api, snapshot, rpc, owner) = same_bank(&mut bank, Some(second)).await;
+    let (api, snapshot, rpc, owner) = same_bank(&mut bank, Some(second), price).await;
     let path = if exact_out {
         "/v1/quote-exact-out"
     } else {
         "/v1/quote"
     };
-    let quote = call(&api, path, req).await;
+    let quote = call(&api, path, req.clone()).await;
     let ranking = &quote["quality"]["costRanking"];
     let selected = &ranking["selectedExecution"];
     assert_eq!(ranking["costAdjustmentApplied"], true, "{ranking}");
@@ -137,25 +137,8 @@ async fn check(split: bool, exact_out: bool) {
     assert_eq!(selected["snapshotRef"], json!(snapshot.reference));
     assert_eq!(selected["actualInput"], quote["consumedIn"]);
     assert_eq!(selected["actualOutput"], quote["grossBuyAmount"]);
-    assert_eq!(
-        selected["routeIntermediateBalancesReconciled"], true,
-        "{ranking}"
-    );
     assert_eq!(selected["retainedRentNative"], "0");
-    assert_eq!(selected["feeAtoms"], "5000");
-    assert_eq!(
-        selected["routePathEnds"],
-        if split { json!([1, 2]) } else { json!([2]) }
-    );
-    let legs = selected["routeLegs"].as_array().unwrap();
-    assert_eq!(legs.len(), 2);
-    assert_ne!(legs[0]["poolId"], legs[1]["poolId"]);
-    if split {
-        for (field, total) in [("input", "actualInput"), ("output", "actualOutput")] {
-            let sum: u64 = legs.iter().map(|leg| number(leg, field)).sum();
-            assert_eq!(sum, number(selected, total));
-        }
-    } else {
+    if !split || price > 0 {
         assert_eq!(quote["verification"]["level"], "VERIFIED");
         assert_eq!(quote["verification"]["success"], true);
         let id = quote["quoteId"].as_str().unwrap();
@@ -175,7 +158,50 @@ async fn check(split: bool, exact_out: bool) {
         ] {
             assert_eq!(prepared[field], selected[field], "{field}");
         }
-        assert_eq!(prepared["routeAtaCreations"], json!([]));
+        if selected.get("routeLegs").is_some() {
+            assert_eq!(prepared["routeAtaCreations"], json!([]));
+        }
+        if price > 0 {
+            let limit = if selected.get("routeLegs").is_some() {
+                400_000
+            } else {
+                200_000
+            };
+            let priority = (limit * price).div_ceil(1_000_000);
+            assert_eq!(prepared["computeUnitLimit"], limit);
+            assert_eq!(number(&prepared, "computeUnitPriceMicroLamports"), price);
+            assert_eq!(number(&prepared, "priorityFeeLamports"), priority);
+            assert_eq!(number(&prepared, "feeLamports"), 5_000 + priority);
+            for field in [
+                "computeUnitLimit",
+                "computeUnitPriceMicroLamports",
+                "priorityFeeLamports",
+            ] {
+                assert_eq!(prepared["costs"][field], prepared[field]);
+                assert_eq!(selected["feeBank"][field], prepared[field]);
+            }
+            // Execute the signed message only in the isolated wallet VM. The
+            // receipt charge must be identical to the fee used when ranking.
+            let signed = wallet_worker(
+                &bank,
+                "sign",
+                prepared["unsignedTransaction"].as_str().unwrap(),
+                "ready",
+            )
+            .await;
+            let tx = wallet_worker(
+                &bank,
+                "execute",
+                signed["signedTransaction"].as_str().unwrap(),
+                "ready",
+            )
+            .await;
+            assert!(tx["meta"]["err"].is_null(), "{tx}");
+            assert_eq!(tx["meta"]["fee"], 5_000 + priority);
+        } else {
+            assert!(prepared.get("computeUnitPriceMicroLamports").is_none());
+            assert!(prepared.get("priorityFeeLamports").is_none());
+        }
         assert_eq!(prepared["feeLamports"], selected["feeAtoms"]);
         assert_eq!(
             prepared["costs"]["feeObservedSlot"],
@@ -188,6 +214,76 @@ async fn check(split: bool, exact_out: bool) {
             format!("{:x}", Sha256::digest(wire)),
             selected["unsignedTransactionSha256"]
         );
+        if price > 0 {
+            if let Some(folder) = std::env::var_os("XONE_PRIORITY_GRID_DIR") {
+                let shape = if !split {
+                    "two-hop"
+                } else if selected.get("routeLegs").is_some() {
+                    "split"
+                } else {
+                    "single"
+                };
+                let mode = if exact_out { "exact-out" } else { "exact-in" };
+                let path = std::path::PathBuf::from(folder);
+                std::fs::create_dir_all(&path).unwrap();
+                assert_eq!(prepared["signed"], false);
+                let sample = json!({"quote":quote,"prepared":prepared,"caller":req["caller"]});
+                std::fs::write(
+                    path.join(format!("{shape}-{mode}.json")),
+                    serde_json::to_vec(&sample).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
+    if split && price > 0 && selected.get("routeLegs").is_none() {
+        // The premium made a single pool win. Advance just the single-pool
+        // fee context. FAST must abandon net ranking for the entire request.
+        *bank.mode.lock().unwrap() = "candidate_single_fee_ahead".into();
+        req["verification"] = "FAST".into();
+        let fallback = call(&api, path, req).await;
+        let fallback_rank = &fallback["quality"]["costRanking"];
+        assert_eq!(fallback["routes"].as_array().unwrap().len(), 2);
+        assert_eq!(fallback_rank["costAdjustmentApplied"], false);
+        assert_ne!(fallback["feeAdjustedAmount"]["rankingApplied"], true);
+        assert!(
+            fallback_rank["unavailableReasons"]["SOLANA_CANDIDATE_FEE_BANK_MOVED"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        );
+        let same_slot = &fallback_rank["selectedExecution"];
+        assert_eq!(same_slot["routePathEnds"], json!([1, 2]));
+        assert_eq!(same_slot["snapshotRef"], selected["snapshotRef"]);
+    }
+    for task in [rpc, owner] {
+        task.abort();
+        let _ = task.await;
+    }
+    quote
+}
+
+async fn check(split: bool, exact_out: bool) {
+    let quote = quote_pair(split, exact_out, 0).await;
+    let ranking = &quote["quality"]["costRanking"];
+    let selected = &ranking["selectedExecution"];
+    assert_eq!(
+        selected["routeIntermediateBalancesReconciled"], true,
+        "{ranking}"
+    );
+    assert_eq!(selected["feeAtoms"], "5000");
+    assert_eq!(
+        selected["routePathEnds"],
+        if split { json!([1, 2]) } else { json!([2]) }
+    );
+    let legs = selected["routeLegs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+    assert_ne!(legs[0]["poolId"], legs[1]["poolId"]);
+    if split {
+        for (field, total) in [("input", "actualInput"), ("output", "actualOutput")] {
+            let sum: u64 = legs.iter().map(|leg| number(leg, field)).sum();
+            assert_eq!(sum, number(selected, total));
+        }
+    } else {
         assert_eq!(legs[0]["input"], selected["actualInput"]);
         assert_eq!(legs[0]["output"], legs[1]["input"]);
         assert_eq!(legs[1]["output"], selected["actualOutput"]);
@@ -229,10 +325,6 @@ async fn check(split: bool, exact_out: bool) {
     if split {
         assert_eq!(singles, 2, "{ranking}");
     }
-    for task in [rpc, owner] {
-        task.abort();
-        let _ = task.await;
-    }
 }
 
 #[tokio::test]
@@ -245,4 +337,132 @@ async fn two_hop_preserves_transit_balance_and_charges_one_message_fee() {
 async fn split_beats_both_individually_executed_pools_after_the_message_fee() {
     check(true, false).await;
     check(true, true).await;
+}
+
+#[tokio::test]
+async fn two_hop_priority_fee_rounds_up_once_for_the_whole_message() {
+    for exact_out in [false, true] {
+        // 400,000 CU * 1 micro-lamport rounds to one, not one per hop.
+        let quote = quote_pair(false, exact_out, 1).await;
+        assert_eq!(quote["feeAdjustedAmount"]["feeAtoms"], "5001");
+        assert_eq!(quote["costs"]["networkFeeNative"], "5001");
+    }
+}
+
+#[tokio::test]
+async fn concentrated_priority_fee_matches_independent_sbf_debit() {
+    // Both fixtures spend existing WSOL and receive into funded SPL accounts.
+    // Place those accounts at the canonical addresses used by the candidate.
+    for mut bank in [Bank::orca(4), Bank::rayclmm(0)] {
+        let mut req = bank.request();
+        req["verification"] = "VERIFIED".into();
+        let data = Arc::make_mut(&mut bank.data);
+        for (token, owner, account) in [
+            ("sellToken", "caller", "sourceTokenAccount"),
+            ("buyToken", "recipient", "destinationTokenAccount"),
+        ] {
+            let key = ata(req[token].as_str().unwrap(), req[owner].as_str().unwrap()).unwrap();
+            data["accounts"][key] = data["accounts"][data[account].as_str().unwrap()].clone();
+        }
+        let (api, _, rpc, owner) = same_bank(&mut bank, None, 7).await;
+        let quote = call(&api, "/v1/quote-exact-out", req).await;
+        assert_eq!(quote["verification"]["level"], "VERIFIED");
+        let id = quote["quoteId"].as_str().unwrap();
+        let prepared = call(&api, &format!("/v1/quotes/{id}/prepare"), json!({})).await;
+        assert_eq!(prepared["ready"], true);
+        assert_eq!(prepared["computeUnitLimit"], 1_400_000);
+        assert_eq!(prepared["computeUnitPriceMicroLamports"], "7");
+        // 1.4 million * 7 micro-lamports = 9.8 lamports.
+        assert_eq!(prepared["priorityFeeLamports"], "10");
+        assert_eq!(prepared["feeLamports"], "5010");
+        let hash = prepared["preparationHash"].as_str().unwrap();
+        let path = format!("/v1/quotes/{id}/preparations/{hash}/simulate-independent");
+        let evidence = call(&api, &path, Value::Null).await;
+        assert_eq!(evidence["actualInput"], bank.data["requiredInput"]);
+        assert_eq!(evidence["actualOutput"], bank.data["actualOutput"]);
+        assert_eq!(evidence["feeLamports"], "5010");
+        assert_eq!(evidence["payerLamportDelta"], "-5010");
+        assert_eq!(
+            evidence["costs"]["networkFeeNative"],
+            quote["costs"]["networkFeeNative"]
+        );
+        for task in [rpc, owner] {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+// Reconcile independent SBF outcomes, without relying on the optimizer score
+// or adjusting fees on retained evidence. Each price builds new messages.
+fn gross_pair(quote: &Value, exact_out: bool, price: u64) -> (u64, u64) {
+    let ranking = &quote["quality"]["costRanking"];
+    let mut singles = Vec::new();
+    let mut splits = Vec::new();
+    for candidate in ranking["candidateExecutions"].as_object().unwrap().values() {
+        assert_eq!(candidate["snapshotRef"], quote["snapshotRef"]);
+        let split = candidate.get("routeLegs").is_some();
+        let units = if split { 400_000 } else { 200_000 };
+        let expected = 5_000 + (units * price).div_ceil(1_000_000);
+        assert_eq!(number(candidate, "feeAtoms"), expected);
+        assert_eq!(
+            number(&candidate["feeBank"], "networkFeeLamports"),
+            expected
+        );
+        let gross = number(
+            candidate,
+            if exact_out {
+                "actualInput"
+            } else {
+                "actualOutput"
+            },
+        );
+        if split {
+            assert_eq!(candidate["routePathEnds"], json!([1, 2]));
+            splits.push(gross);
+        } else {
+            singles.push(gross);
+        }
+    }
+    assert_eq!(singles.len(), 2);
+    assert_eq!(singles[0], singles[1]);
+    let best_split = if exact_out {
+        splits.iter().min()
+    } else {
+        splits.iter().max()
+    };
+    (singles[0], *best_split.unwrap())
+}
+
+#[tokio::test]
+async fn priority_fee_flips_split_ranking_at_one_lamport_in_both_modes() {
+    for exact_out in [false, true] {
+        let baseline = quote_pair(true, exact_out, 0).await;
+        let (single, split) = gross_pair(&baseline, exact_out, 0);
+        let edge = if exact_out {
+            single - split
+        } else {
+            split - single
+        };
+        assert!(edge > 1);
+        for (premium, choose_split) in [(edge - 1, true), (edge + 1, false)] {
+            // One extra 200,000 CU leg costs exactly price / 5 lamports.
+            let price = 5 * premium;
+            let quote = quote_pair(true, exact_out, price).await;
+            assert_eq!(quote["snapshotRef"], baseline["snapshotRef"]);
+            assert_eq!(gross_pair(&quote, exact_out, price), (single, split));
+            let selected = &quote["quality"]["costRanking"]["selectedExecution"];
+            assert_eq!(selected.get("routeLegs").is_some(), choose_split);
+            let gross = if choose_split { split } else { single };
+            let fee = 5_000 + if choose_split { 2 * premium } else { premium };
+            let net = if exact_out { gross + fee } else { gross - fee };
+            assert_eq!(number(&quote["feeAdjustedAmount"], "baseAtoms"), gross);
+            assert_eq!(number(&quote["feeAdjustedAmount"], "feeAtoms"), fee);
+            assert_eq!(
+                number(&quote["feeAdjustedAmount"], "signedAmountAtoms"),
+                net
+            );
+            eprintln!("exact_out={exact_out} single={single} split={split} premium={premium} selected_split={choose_split} fee={fee} objective={net}");
+        }
+    }
 }
