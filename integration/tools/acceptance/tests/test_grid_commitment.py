@@ -1,0 +1,173 @@
+"""Exercise the offline checks on captured FAST plans and rehashed mutations."""
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import bank_grid_parity as bank
+from enriched_grid_test import canonical, verify
+from grid_parity import digest, read
+
+
+def rehash(q):
+    """Recompute downstream IDs so the verifier must reconstruct the contents."""
+    q['executionBindingHash'] = canonical(q['executionBinding'])
+    identity = dict(request_hash=q['requestHash'], plan_hash=q['planHash'],
+                    execution_binding_hash=q['executionBindingHash'], expires=q['validity']['expiresAtMs'])
+    out = q['kind'] == 'EXACT_OUT'
+    if 'routeSettlements' in q:
+        domain = 'exact-out-route-settlement/v1' if out else 'exact-in-route-settlement/v1'
+        q['routeSettlementHash'] = canonical([domain, q['planHash'], q['routeSettlements']])
+        identity['route_settlement_hash'] = q['routeSettlementHash']
+    q['quoteId'] = ('xo-' if out else '') + canonical(identity)
+
+
+@unittest.skipUnless(os.environ.get('XONE_GRID_CASE_DIR'), 'requires captured EVM plan grids')
+class EvmCommitmentTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(os.environ['XONE_GRID_CASE_DIR'])
+        cls.grid, _ = read(root / 'fixed_enriched_plan_grid.json')
+        cls.cap, cls.cap_sha = read(root / 'fixed_evm_capability_grid.json')
+        vm = root / 'plan-vm.json'
+        cls.vm, _ = read(vm if vm.exists() else root / 'finalvm.json')
+        verify(cls.grid, cls.cap, cls.cap_sha, cls.vm)
+
+    def test_fixed_quote_ids_and_rehashed_bindings(self):
+        for kind in ('EXACT_IN', 'EXACT_OUT'):
+            index = next(i for i, r in enumerate(self.grid['rows']) if r['request']['kind'] == kind)
+            original = self.grid['rows'][index]['response']
+            control = deepcopy(original)
+            rehash(control)
+            self.assertEqual(control, original)
+            for field in ('quoteId', 'searchPolicyHash', 'requestHash', 'caller', 'recipient',
+                          'expiresAtMs', 'costsHash', 'protocolViewId', 'routeIndex', 'maxHops'):
+                with self.subTest(kind=kind, mutation=field):
+                    rows = self.grid['rows'].copy()
+                    rows[index] = deepcopy(rows[index])
+                    q = rows[index]['response']
+                    binding = q['executionBinding']
+                    if field == 'quoteId':
+                        q[field] = ('xo-' if kind == 'EXACT_OUT' else '') + '0' * 64
+                    else:
+                        if field == 'maxHops':
+                            q['searchPolicyLimits'][field] += 1
+                        elif field == 'searchPolicyHash':
+                            q[field] = '0' * 64
+                        elif field == 'requestHash':
+                            q[field] = binding[field] = '0' * 64
+                        elif field in ('caller', 'recipient'):
+                            binding[field] = '0x' + 'ab' * 20
+                        elif field == 'expiresAtMs':
+                            binding[field] += 1
+                        elif field == 'costsHash':
+                            binding[field] = '0' * 64
+                        elif field == 'protocolViewId':
+                            binding['steps'][0][field] = '0' * 64
+                        else:
+                            binding['steps'][0][field] = False  # JSON false is not index zero.
+                        rehash(q)
+                    self.assertNotEqual(q, original)
+                    with self.assertRaises(ValueError):
+                        verify(dict(self.grid, rows=rows), self.cap, self.cap_sha, self.vm)
+
+    def test_original_addressed_rows_are_checked_even_after_vm_replay(self):
+        cap = deepcopy(self.cap)
+        row = next(r for r in cap['rows'] if 'execution_plan' in r)
+        q = row['response']
+        q['executionBinding']['steps'][0]['adapterVersion'] += '-changed'
+        rehash(q)
+        # The VM checks amounts, so the grid digest alone cannot attest the plan.
+        sha = digest(json.dumps(cap).encode())
+        with self.assertRaises(ValueError):
+            verify(self.grid, cap, sha, dict(self.vm, grid_sha256=sha))
+
+    def test_rehashed_whole_pool_view(self):
+        grid = deepcopy(self.grid)
+        rows = [r for r in grid['rows'] if r['archive_id'] == 'base-aerodrome-v2']
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            q = row['response']
+            profile, = q['protocolViewIds']
+            q['protocolViewIds'][profile] = q['executionBinding']['steps'][0]['protocolViewId'] = '0' * 64
+            rehash(q)
+        with self.assertRaises(ValueError):
+            verify(grid, self.cap, self.cap_sha, self.vm)
+
+    def test_rehashed_factory(self):
+        grid = deepcopy(self.grid)
+        row = grid['rows'][1]
+        q, plan = row['response'], row['execution_plan']
+        self.assertIn('factory', q['routes'][0])
+        q['routes'][0]['factory'] = '0x' + '12' * 20
+        plan['allocation']['routes'] = deepcopy(q['routes'])
+        plan['plan_hash'] = canonical({k: v for k, v in plan.items() if k != 'plan_hash'})
+        q['executionBinding']['routesHash'] = canonical(q['routes'])
+        q['executionBinding']['planHash'] = q['planHash'] = plan['plan_hash']
+        rehash(q)
+        with self.assertRaises(ValueError):
+            verify(grid, self.cap, self.cap_sha, self.vm)
+
+    def test_rehashed_search_budget(self):
+        grid = deepcopy(self.grid)
+        row = grid['rows'][0]
+        q = row['response']
+        limits = q['searchPolicyLimits']
+        forward = q['quality']['candidateSearch']['strategy']
+        reverse = grid['rows'][1]['response']['quality']['candidateSearch']['strategy']
+        def sign():
+            q['searchPolicyHash'] = canonical(dict(
+                version=limits['policyVersion'], economicPolicyHash=q['economicPolicyHash'],
+                limits=limits, exactInStrategy=forward, exactOutStrategy=reverse))
+            q['requestHash'] = q['executionBinding']['requestHash'] = canonical(dict(
+                request=dict(row['request'], constraints=None), view_id=q['quoteViewId'],
+                policy=q['economicPolicyHash'], engine=q['engineVersion'],
+                candidate_search=forward, search_policy_hash=q['searchPolicyHash']))
+            rehash(q)
+        sign()
+        self.assertEqual(q, self.grid['rows'][0]['response'])
+        limits['maxHops'] += 1
+        sign()
+        with self.assertRaises(ValueError):
+            verify(grid, self.cap, self.cap_sha, self.vm)
+
+
+@unittest.skipUnless(os.environ.get('XONE_GRID_CASE_DIR') and os.environ.get('XONE_LOCAL_BANK_REPORTS'),
+                     'requires local Bank plan grid, snapshot and native references')
+class BankCommitmentTest(unittest.TestCase):
+    def test_rehashed_two_hop_order_and_settlement(self):
+        grid, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'local_bank_plan_grid.json')
+        snapshot, _ = read(Path(os.environ['XONE_LOCAL_BANK_REPORTS']) / 'restarted-snapshot.json')
+        _, generation = bank.validate_grid(grid, snapshot)
+        pools = {p['pool_id']: p for p in snapshot['pools']}
+        oracle = bank.Oracle()
+        checked = []
+        for row in grid['rows']:
+            q = row['response']
+            if len(q['executionBinding']['steps']) != 2:
+                continue
+            bank.compare(row, snapshot, pools, oracle, {}, generation)
+            control = deepcopy(q)
+            rehash(control)
+            self.assertEqual(control, q)
+            checked.append(q['kind'])
+            for field in ('steps', 'touchedPoolIds', 'allowedProtocols', 'routeSettlementHash'):
+                with self.subTest(kind=q['kind'], sell=row['request']['sellToken'], mutation=field):
+                    bad = deepcopy(row)
+                    quote = bad['response']
+                    if field == 'routeSettlementHash':
+                        quote[field] = '0' * 64
+                    else:
+                        quote['executionBinding'][field].reverse()
+                        rehash(quote)
+                    self.assertNotEqual(quote, q)
+                    with self.assertRaises(ValueError):
+                        bank.compare(bad, snapshot, pools, oracle, {}, generation)
+        self.assertCountEqual(checked, ['EXACT_IN', 'EXACT_OUT'] * 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

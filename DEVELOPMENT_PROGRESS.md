@@ -1718,6 +1718,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [本地 Geth 双向回放](integration/artifacts/local/quote-round183.dfB6Ct/dag/report.json)启用 `XONE_VERIFIED_BURST=1`，每种模式从统一和旧版接口各并发发起两次同键 VERIFIED 缓存请求。四个客户端请求共同重叠时间分别为 26.71 和 28.09 毫秒。8 项均成功，耗时 27.05–104.00 毫秒，报价、期限及证据一致，按响应时点更新状态年龄。重组后旧报价和构建均拒绝。样本不足以推算主网 P99。固定金额主网覆盖仍为 52/64，现场验收后补。
 
+### 最佳兑换量第五十五轮（2026-12-13）
+
+按 §14.1、§15.5、§23.9 修复固定金额回放只检查部分报价字段的问题。[离线复算](integration/tools/acceptance/grid_commitment.py)从固定 FAST 请求、快照、金额和路径重建搜索策略、请求摘要、计划、执行绑定、逐跳结算及报价编号。原始和派生 EVM 网格、常规进程和本地 Bank 分别校验适用的完整路线、协议视图和配置。独立审查发现整组替换协议视图、更改 ExactOut 工厂或改写搜索上限后重算下游摘要仍能通过，已补齐固定样本约束。[旧版 f06f7088](integration/artifacts/local/quote-round184.wsrLDH/bbase184.log)接受 40 个变异，新版全部拒绝。[20 项网格测试及三服务契约](integration/artifacts/local/quote-round184.wsrLDH/btests184.log)通过。
+
+[原合约金额对照](integration/artifacts/local/quote-round184.wsrLDH/plan-vm.json) 56 条金额一致。原始 46 份计划和补齐同块状态后的 56 份计划均通过绑定复验。按[常规进程证据](integration/artifacts/local/quote-round184.wsrLDH/final-comparison.json)可核对 50/56 份，含 Base 与 OP 本次进程回放 8 份。Ethereum 两个 Uniswap V2 池和 BSC Pancake V2 池缺工厂双向证明，严格检查按预期返回非零。派生结果不填补这 6 份缺口。
+
+[本地 Bank](integration/artifacts/local/quote-round184.wsrLDH/bank-final.json) 16 条计划、20 跳与原生数学一致。[Solana 分槽复验](integration/artifacts/local/quote-round184.wsrLDH/final-bound-verified.json) 12 格与受控原 SBF 程序核对通过，不代表同一冻结 Bank 或生产指令已执行。[严格主网矩阵](integration/artifacts/local/quote-round184.wsrLDH/matrix.json)仍为 52/64。未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -9,7 +9,21 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from enriched_grid_test import canonical, fill, verify as verify_reference
+from grid_commitment import verify_grid_commitment
 from grid_parity import PINS, digest, read, require
+
+
+# ProtocolQuoteView hashes for the five complete V2 baselines. Reconstructed
+# from the original reference with the complete adapter set, the fixed pool
+# state, graph version 1 and chain-specific capabilities/43. The process
+# baseline does not increment online generation as the local derivative does.
+PROCESS_VIEWS = {
+    'base-aerodrome-v2': '5ea5315798e7b7d7b1fa0c72f6a4c63f4a821044def627c7c56d9aaf7dd0d769',
+    'bsc-pancake-v2': '4d548b358eb2ae524cf92bfa2ce55fb5abb03f097e0fc0845f86cff69e0c1e12',
+    'ethereum-uniswap-v2-dai-weth': '8623e41598018794666c84694cab1774bd61cbdc0a640d68c45437abdb7fc0b0',
+    'ethereum-uniswap-v2': 'b3fe00ee25eb61000287c889505c18756702b864bf7a2d358c0921316227bbf4',
+    'optimism-velodrome-v2': 'd5a46839b2a2ec618ce488e409de6fb4e7df73e6412b216b98984eabde6263f4',
+}
 
 
 def check_supplement(archives, evidence, fields_sha, supplement):
@@ -136,8 +150,15 @@ def check_plan(row, case, snapshot, template):
     q, plan = row['response'], row['execution_plan']
     req = row['request']
     ref = snapshot['reference']
-    require(req == template['request'] and fill(row, case, ref) == snapshot['pools'][0]['protocol'],
+    pool, = snapshot['pools']
+    require(req == template['request'] and fill(row, case, ref, pool) == pool['protocol'],
             'wrong direction, amount or protocol')
+    fixed = template['response']
+    expected_views = fixed['protocolViewIds']
+    if ref != fixed['snapshotRef']:
+        expected_views = {pool['protocol'] + '@' + pool['adapter_version']: PROCESS_VIEWS[case['archive_id']]}
+    require(canonical(q['routes']) == canonical(fixed['routes']) and q['protocolViewIds'] == expected_views
+            and canonical(q['graphVersion']) == canonical(fixed['graphVersion']), 'process route or view changed')
     context, alloc = plan['context'], plan['allocation']
     require(q.get('estimateOnly') is not True and q['quoteId'] and plan['snapshot'] == ref
             and context == dict(template['execution_plan']['context'], deadline_ms=q['validity']['expiresAtMs'])
@@ -155,6 +176,7 @@ def check_plan(row, case, snapshot, template):
                 and plan['max_sell_amount'] == q['maxSellAmount'], 'wrong ExactOut plan')
     key = canonical({k: v for k, v in plan.items() if k != 'plan_hash'})
     require(key == plan['plan_hash'] == q['planHash'], 'invalid plan commitment')
+    verify_grid_commitment(req, q, plan)
     return key
 
 
@@ -208,6 +230,7 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
         reports[name] = original, sha
     rows = iter(grid['rows'])
     summary, commitments = [], set()
+    views = {}
     for i, case in enumerate(vm['rows']):
         name = case['archive_id']
         report, sha = reports[name]
@@ -226,7 +249,10 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
             row = next(rows)
             require(row['report_sha256'] == sha and row['archive_id'] == name, 'wrong report binding')
             entry.update(source='PROCESS_REPLAY' if name in cases else 'ORIGINAL_COMPLETE')
-        key = check_plan(row, case, snapshot, enriched['rows'][i])
+        template = cap['rows'][i] if name in missing else enriched['rows'][i]
+        key = check_plan(row, case, snapshot, template)
+        require(views.setdefault(name, row['response']['protocolViewIds']) == row['response']['protocolViewIds'],
+                f'{name}: inconsistent protocol view')
         require(key not in commitments, 'duplicate plan hash')
         commitments.add(key)
         entry.update(plan_hash=key, sold=case['reference_amount_in'], bought=case['reference_amount_out'])
@@ -243,9 +269,19 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
                     and q['quoteId'] and q['planHash'] and q.get('estimateOnly') is not True
                     and q['snapshotRef'] == snapshot['reference'] and q['kind'] == case['kind']
                     and q['quoteViewId'] == report['quote']['body']['quoteViewId']
+                    and q['protocolViewIds'] == row['response']['protocolViewIds']
+                    and canonical(q['graphVersion']) == canonical(row['response']['graphVersion'])
                     and q['consumedIn'] == entry['sold'] and q['grossBuyAmount'] == entry['bought']
                     and (case['kind'] == 'EXACT_IN' or q['requiredSellAmount'] == entry['sold'])
                     and q['routes'] == row['response']['routes'], f'{name}: process quote mismatch')
+            # The process uses a chain-specific policy and a separate request
+            # clock. Rebuild its plan from the independently replayed allocation.
+            plan = row['execution_plan']
+            context = dict(plan['context'], deadline_ms=q['validity']['expiresAtMs'])
+            live_plan = dict(plan, context=context, economic_policy_hash=q['economicPolicyHash'],
+                             plan_hash=q['planHash'])
+            verify_grid_commitment(probe['request'], q, live_plan, process=True)
+            entry['process_execution_binding_hash'] = q['executionBindingHash']
     return {'full_grid_complete': not missing, 'process_manifest_sha256': manifest_sha,
             'expected_requests': 56, 'matched_plans': len(commitments),
             'sources': dict(Counter(e['source'] for e in summary)), 'missing_process_reports': missing,

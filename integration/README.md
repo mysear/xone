@@ -121,6 +121,16 @@ python3.11 "$tools/enriched_grid_test.py" "$out/fixed_enriched_plan_grid.json" "
 
 三池回放读取代币余额、储备、最后更新时间、累计价格和锁。两份 Ethereum 归档缺少池的工厂存储槽，使用已固定的创建代码哈希、工厂和代币顺序复算 CREATE2 地址。BSC 读取池的工厂地址。完整回放保留 9 个原始池快照，另对这 3 个池及 Base、OP 两个波动池生成带独立标记的派生快照。结果只用于离线对照，不能代替正常解析进程出具的快照。
 
+### 复核固定报价与执行计划的绑定
+
+`grid_commitment.py` 仅适用于上述固定 FAST 样本。离线核验会从请求、快照和已核对的路径重算搜索策略、计划、执行绑定、逐跳结算和报价编号。验收同时检查固定样本的协议视图和完整路线，防止改动工厂、步骤顺序或调用者后重新计算摘要。固定样本或能力版本变化时，应先用原始归档和独立执行结果核对差异，再更新对应摘要。验证摘要本身无法证明来源、主网新鲜度或真实成交。
+
+生成 `fixed_evm_capability_grid.json`、`fixed_enriched_plan_grid.json`、`plan-vm.json` 和 `local_bank_plan_grid.json` 后，保留前文的 `XONE_LOCAL_BANK_REPORTS`，在仓库根目录运行以下篡改回归。
+
+```sh
+XONE_GRID_CASE_DIR="$out" python3.11 integration/tools/acceptance/tests/test_grid_commitment.py -v
+```
+
 ### 用正常解析进程复验五个 V2 池
 
 先完成上节的固定归档和派生计划对照。下列命令从仓库根目录执行，`out` 使用 `integration/artifacts/local` 下的绝对路径。运行器校验原始报告和归档摘要，在本机回放同块 RPC，固定 Go 与 Rust 二进制，并通过 HTTP 开发日志传递快照。完整进程报告只接受 Go 解析器产出的基线。派生数据用于核对状态，不注入基线。

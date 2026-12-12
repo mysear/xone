@@ -229,11 +229,30 @@ def main():
             altered = deepcopy(grid)
             altered['rows'][mixed]['execution_plan']['allocation']['required_input'] = '0'
             verify(directory, 'plan-target', altered, snapshot, expected_error='plan target or budget mismatch')
+
+            altered = deepcopy(grid)
+            del altered['rows'][single[0]]['response']['executionBinding']
+            verify(directory, 'missing-binding', altered, snapshot)
+
+            altered = deepcopy(grid)
+            altered['rows'][single[0]]['response']['quoteId'] = '0' * 64
+            verify(directory, 'wrong-quote-id', altered, snapshot)
+
+            # Even a self-consistent quote ID cannot attest a reversed step order.
+            altered = deepcopy(grid)
+            q = altered['rows'][mixed]['response']
+            q['executionBinding']['steps'].reverse()
+            q['executionBindingHash'] = canonical(q['executionBinding'])
+            q['quoteId'] = 'xo-' + canonical(dict(
+                request_hash=q['requestHash'], plan_hash=q['planHash'],
+                expires=q['validity']['expiresAtMs'], route_settlement_hash=q['routeSettlementHash'],
+                execution_binding_hash=q['executionBindingHash']))
+            verify(directory, 'rehashed-binding-order', altered, snapshot)
         else:
             altered = deepcopy(grid)
             altered['rows'][mixed]['execution_plan'] = {}
             verify(directory, 'mixed-mode', altered, snapshot, expected_error='unexpected plan in estimate grid')
-    print(f'Verified 12 local Bank cells, 4 mixed routes and rejected {20 if plans else 11} isolated mutations.')
+    print(f'Verified 12 local Bank cells, 4 mixed routes and rejected {23 if plans else 11} isolated mutations.')
 
 
 if __name__ == '__main__':

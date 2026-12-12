@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 from bank_grid_oracle import Oracle
+from grid_commitment import verify_grid_commitment
 from grid_parity import INVALID, digest, read, require
 from quote_window_coverage import QUOTE_DIRECTIONS
 
@@ -43,6 +44,27 @@ VIEWS_43 = {
     'raydium-clmm-static': '13d031ebbd4835fd2d13f748c70272be4384650c29d0e88c3fb25d5df71b7604',
 }
 GENERATIONS = {43: VIEWS_43, 42: VIEWS_42, 41: VIEWS_41, 40: VIEWS_40}
+# The fixed /43 addressed routes are order-independent across requests. Pin
+# each complete route to its own request to reject rehashed extra metadata
+# without discarding independently verified cells in a partial report.
+PLAN_ROUTES = {
+    'a2b995c97180981b2baccf6afa9f02d6e49237c597f37e45ac5dc25002b57f6e',
+    '1d3781a6c7fcff9a06a5c29af26d8bbf12e71d7d00ae25d8eb674ca2eba2ead3',
+    '148e7b6b8b6a497dbc18f80bbab2a4308767793a0286291a2b641738ebdff663',
+    'b4d991cdf6a9dfab2217cf2cb9448c83df26bd05c2aeb6be16ab3fe105ae9988',
+    '694015aacb93aa77f69b08379472983fc8a7b4e0459f05b2828c96f71356ff66',
+    'd1b2c9178ddc444514bd9f4af8e43ce853044f8237c6249dd82ce40564ff86e9',
+    '3ea122249e2e3f54e77d9bcf336067ba22db9cf725703da62237b5af0c4ed960',
+    'b796e90ae4b49fae384c4a05f1e9fec1b1f50a1e32d4588aa043a4d7d0c2020d',
+    '564695f43e83b4b3599a0b30da5d8ea00203a0dff53c1a5ef82dac2a460a258e',
+    'b2f35361441e491cc8e230162f97c1596f2d760898f0c8a44c77d5a3e2b2889b',
+    '687b727fe476cd340e53844742432ae8ec8ad03ccb1af48ad2500f7eea5f9470',
+    'b1a1c92b842d0e16e3676aa1965779f70264f35cb83962e1cf4da077f1303904',
+    '69b76ece07e4b18d2cf52a09f8d3ec2b24927c5e5d1d473ff6cd201f64e9c470',
+    'd2048bb590cd9b6b560b753152fd0dd009204490e10d5e201a05182697c886d3',
+    '74ec70661b579a61cbb175b518d38df3d9e4f0b3cc5c13667a7c3387c4338f8b',
+    '74d853aea164e45fc5af6e9edb0b5726a7db747c65a407080f6843c53010aae3',
+}
 FAILURES = INVALID + (subprocess.SubprocessError, RuntimeError)
 
 
@@ -199,6 +221,11 @@ def compare(row, snapshot, pools, oracle, case, generation):
         if req['kind'] == 'EXACT_IN':
             minimum = int(actual[-1]) * (10000 - req['slippageBps']) // 10000
             require(row['response']['minBuyAmount'] == str(minimum), 'wrong slippage minimum')
+        verify_grid_commitment(req, row['response'], row['execution_plan'])
+        q = row['response']
+        require(canonical([req, q['routes'], q['protocolViewIds'], q['economicPolicyHash'], q['graphVersion']])
+                in PLAN_ROUTES, 'fixed Bank route or protocol view changed')
+        case['execution_binding_hash'] = row['response']['executionBindingHash']
     exact_out = req['kind'] == 'EXACT_OUT'
     # Drive each subsequent call from the independent result. Never use the
     # intermediate Router leg as an input to the reference.
