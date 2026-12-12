@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新日期为 2026-12-09。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新日期为 2026-12-12。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -1182,6 +1182,14 @@ Agave 4.5.0 的 Gossip 主循环改用单调时钟计算联系信息跟踪、保
 第三次 Linux 联验通过，报告 SHA-256 为 `d9cfed7166a97a172f0cb779b03e695b87a4d6085d8735122bd111f5b6aefdef`。签名 Bank 槽 `11` 由 A 提交，序号 `12`，Kafka 区间 `[44,47)`。封闭 WAL 归档及两次断联后的原件摘要均为 `ad117f640ae8d08578db25e3bda639e45e4108b1cd0ca57f1886280e6396ccd2`。记录 49 个更新的 Bank 后，写入角色已转至 B。依次切断备用侧 A 和写入侧 B，两次拒绝均在同一次请求内核对了存活侧，写入代次为 22。 [签名交易](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/signed-old-bank.json) · [完整报告](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/report.json)
 
 双侧恢复后，首次释放前检查即取得新鲜授权。实际下行暂停约 504 毫秒，导出器收到水位 `75` 的授权并删除旧文件，154 份受保护原件逐项一致。恢复转发后，在删除后序号 `81` 的基础上，正常 Parser 又提交槽 `82`、序号 `82`，同一物理 Kafka Topic 分区 0 的区间为 `[324,327)`，与 PostgreSQL 检查点匹配。该结果覆盖本地 Linux 双副本。主网仍为 `13/16`，Solana 同节点主网 Bank 和范围交接、Base 旧固定窗口、跨节点共享卷、多故障域和八链同窗仍待现场原件。 [删除时序](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/final-drain-control.json) · [续提检查点](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/continued/writer-checkpoint.json)
+
+### 解析阶段第一百二十四轮（2026-12-12）
+
+第 109 轮 Linux 候选首次运行本地故障验收时已生成 Router 消费记录，但 PostgreSQL 在宿主机留下仅容器数据库用户可读的 `pgdata`，普通用户清理失败。Docker 夹具改用随容器删除的匿名卷，保留原生 PostgreSQL 的目录管理方式。独立审查及三项定向测试通过。 [首次运行日志](integration/artifacts/local/parser-round124/linux-fault-seal/supplemental-01-live-local-parser-faults/verify.log)
+
+同一候选重跑六项受控故障检查全部通过，接管耗时 9725 毫秒。两个 Router 的 Kafka 分区 0 游标依次为 11、19、23、31、43，旧主恢复时保持 23，冷重启保持 31。撤权和分叉期间受影响范围均返回 503。独立验收核对了 19 条响应、三个进程的二进制摘要、临时运行目录和 Docker 卷清单。该次仅运行故障项，严格检查 `live_local_faults=true`。 [故障报告](integration/artifacts/local/parser-round124/linux-fault-fixed/supplemental-01-live-local-parser-faults/fault-report.json) · [Router 原件](integration/artifacts/local/xone-reorg-xi08nbco/router-consumption.json)
+
+随后以同一候选清单 `959de98522d8c3ae64c87e83b2b820666cddb80c80472fec2274c4831abb7bea` 和 56 份固定输入统一复验。八个 EVM 窗口、BSC 已提交 owner 样本和本地故障检查均通过，接管耗时 9549 毫秒。主网回放覆盖 `13/16`。本次未执行 `rust-source-evidence`，候选执行记录不全。Solana 三协议同节点主网 Bank、独立见证与范围交接、Base 旧固定窗口仍缺原件，跨节点共享卷、多故障域及八链同窗仍待现场验收。严格命令退出 1，结论为 `INCONCLUSIVE`，继续停留在解析阶段。汇总 SHA-256 为 `e942bbc3a4cb29846b2c523c227e209b8052961e3f1397fdc40c055438c3b5c5`。 [统一验收汇总](integration/artifacts/local/parser-round124/stage1-mainnet/summary.json)
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

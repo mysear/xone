@@ -11,6 +11,22 @@ import infrastructure
 
 
 class InfrastructureCleanup(unittest.TestCase):
+    def test_postgres_data_volume_is_owned_and_removed_by_docker(self):
+        with tempfile.TemporaryDirectory() as base, patch.object(infrastructure, "BASE", Path(base)):
+            infra = infrastructure.Infrastructure()
+            infra.prepare_image = Mock(return_value="sha256:postgres")
+            infra.wait_port = Mock()
+            infra.docker = Mock()
+            infra.start_postgres_docker()
+
+            launch = infra.docker.call_args_list[0].args[0]
+            self.assertIn("--rm", launch)
+            self.assertEqual(launch[launch.index("-v") + 1], "/var/lib/postgresql/data")
+            self.assertFalse((infra.path / "pgdata").exists())
+            infra.close()
+            infra.docker.assert_called_with(["rm", "-f", "-v", infra.pg_container])
+            self.assertFalse(infra.path.exists())
+
     def test_close_removes_docker_resources_when_workspace_is_gone(self):
         with tempfile.TemporaryDirectory() as base, patch.object(infrastructure, "BASE", Path(base)):
             infra = infrastructure.Infrastructure()

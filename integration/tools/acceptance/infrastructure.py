@@ -112,15 +112,14 @@ class Infrastructure:
         raise RuntimeError(f"isolated service did not open port {number}")
 
     def start_postgres_docker(self):
-        data = self.path / "pgdata"
-        data.mkdir()
         image = self.prepare_image(POSTGRES_IMAGE)
         self.pg_container = f"{self.path.name}-pg"
+        # Keep PostgreSQL's private, container-owned files out of the runner's workspace.
         self.docker([
             "run", "--pull=never", "--rm", "-d", "--name", self.pg_container,
             "-p", f"127.0.0.1:{self.pgport}:5432",
             "-e", "POSTGRES_USER=xone_test", "-e", "POSTGRES_PASSWORD=xone_test",
-            "-e", "POSTGRES_DB=postgres", "-v", f"{data}:/var/lib/postgresql/data",
+            "-e", "POSTGRES_DB=postgres", "-v", "/var/lib/postgresql/data",
             image,
         ])
         self.wait_port(self.pgport)
