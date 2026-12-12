@@ -274,6 +274,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                     let curve = xone_domain::protocols::curve_exact_out(&edge.protocol);
                     !(managed_pool(&edge.protocol)
                         || curve
+                        || xone_routing::exact_out::volatile_pair_profile(&context.chain_key, &edge.protocol)
                         || xone_domain::orca::supports_swap_profile(&edge.protocol)
                         || matches!(
                             edge.protocol.as_str(),
@@ -385,6 +386,23 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         for edge in &route.edges {
             if edge.pool_id.trim().is_empty() {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
+            }
+            if xone_routing::exact_out::volatile_pair_profile(&context.chain_key, &edge.protocol) {
+                validate_chain_address(&context.chain_key, &edge.pool_id)?;
+                if route.edges.len() != 1
+                    || allocation.routes.len() != 1
+                    || edge.pool_id == route.factory
+                    || [&edge.pool_id, &route.factory].into_iter().any(|address| {
+                        address == xone_domain::singleton::ZERO_ADDRESS || route.tokens.contains(address)
+                    })
+                {
+                    return Err(err("EXACT_OUT_INVALID_PLAN"));
+                }
+                if [&context.caller, &context.recipient].into_iter().any(|account| {
+                    route.tokens.contains(account) || account == &edge.pool_id || account == &route.factory
+                }) {
+                    return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+                }
             }
             if xone_domain::protocols::curve_exact_out(&edge.protocol)
                 && edge.pool_id != route.factory

@@ -3249,7 +3249,7 @@ async fn quote_options(
                     estimate_only_quote_modes.push("EXACT_IN");
                 }
                 if quote_modes.contains("EXACT_OUT")
-                    && (xone_routing::exact_out::estimate_only_protocol(&pool.protocol)
+                    && (xone_routing::exact_out::estimate_only_pool(pool)
                         || (trident && !trident_executor.is_some_and(|executor| executor.exact_out)))
                 {
                     estimate_only_quote_modes.push("EXACT_OUT");

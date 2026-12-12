@@ -15,6 +15,8 @@ from grid_parity import INVALID, digest, read, require
 SNAPSHOT = '1ef77e74344d364618ac16ea13abbafc42880b55cda12070ed0d93038965c6e4'
 REQUESTS = '2533a078d806580a031fa1ae0cb54172230bf3a03b3ac63f7f79066bdc57c7ec'
 QUOTE_VIEW = 'd3e8d53e9bbda727aeb51c5cdc5b4022f1b7f61cb263bdd61547d2d33589d5f3'
+CALLER = '9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso'
+RECIPIENT = '4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE'
 VIEWS = {
     'orca-whirlpools-static': '195de8146b44fabf8024a470fdf480fc030b485e203dadfdc6a3f1d0289121c2',
     'raydium-cpmm-creator': 'ad9a830a07abdc11c778c43a86ad99c8fefc062a84aaaecb76a113474c7ddcd7',
@@ -35,19 +37,64 @@ def validate_grid(grid, snapshot):
             and grid['freshness_claimed'] is False and grid['single_pool_cells'] == 12
             and grid['mixed_routes'] == 4 and isinstance(rows, list)
             and len(rows) == grid['expected_requests'] == 16, 'invalid local Bank grid')
-    templates = [[r['request'], r.get('request_source_ref'), r['reference_kind']] for r in rows]
+    plans = grid.get('plan_replay', False)
+    require(type(plans) is bool and grid.get('execution_plan_rows', 0) == (16 if plans else 0),
+            'invalid plan inventory')
+    templates = []
+    for row in rows:
+        req = row['request'].copy()
+        if plans:
+            require(isinstance(row.get('execution_plan'), dict)
+                    and req.pop('caller', None) == CALLER
+                    and req.pop('recipient', None) == RECIPIENT, 'missing plan or wrong test identity')
+        else:
+            require('execution_plan' not in row and 'planHash' not in row['response']
+                    and 'quoteId' not in row['response'], 'unexpected plan in estimate grid')
+        templates.append([req, row.get('request_source_ref'), row['reference_kind']])
     require(canonical(sorted(templates, key=canonical)) == REQUESTS,
             'missing, duplicate or altered fixed request')
+
+
+def bind_plan(req, q, plan):
+    ctx, alloc = plan['context'], plan['allocation']
+    expected = dict(chain_key=req['chainKey'], caller=req['caller'], recipient=req['recipient'],
+                    sell_token=req['sellToken'], buy_token=req['buyToken'],
+                    slippage_bps=req['slippageBps'], deadline_ms=q['validity']['expiresAtMs'])
+    require(canonical(ctx) == canonical(expected)
+            and canonical(plan['snapshot']) == canonical(q['snapshotRef'])
+            and plan['economic_policy_hash'] == q['economicPolicyHash']
+            and plan['min_buy_amount'] == q['minBuyAmount']
+            and canonical(alloc['routes']) == canonical(q['routes']), 'plan binding mismatch')
+    if req['kind'] == 'EXACT_IN':
+        require(alloc['sell_amount'] == q['sellAmount'] and alloc['refund'] == q['refund']
+                and alloc['gross_buy_amount'] == q['grossBuyAmount'], 'plan input mismatch')
+    else:
+        require(plan['engine'] == q['engineVersion'] == 'xone-router-exact-out/0.1'
+                and alloc['required_input'] == q['requiredSellAmount'] == q['consumedIn']
+                and alloc['target_output'] == q['buyAmount']
+                and alloc.get('gross_buy_amount', alloc['target_output']) == q['grossBuyAmount']
+                and alloc['input_budget'] == q['inputBudget']
+                and alloc['unused_input_budget'] == q['unusedInputBudget']
+                and plan['max_sell_amount'] == q['maxSellAmount'], 'plan target or budget mismatch')
+    # Both ordered plan formats commit the complete object except plan_hash.
+    commitment = {k: v for k, v in plan.items() if k != 'plan_hash'}
+    require(canonical(commitment) == plan['plan_hash'] == q['planHash'], 'plan hash mismatch')
 
 
 def bind(row, snapshot, pools):
     req, q = row['request'], row['response']
     require(row['http_status'] == 200 and 'error' not in q and 'error' not in row
             and canonical(q['snapshotRef']) == canonical(snapshot['reference'])
-            and q['quoteViewId'] == QUOTE_VIEW and q['estimateOnly'] is True
+            and q['quoteViewId'] == QUOTE_VIEW
             and q['verification']['success'] is False, 'wrong HTTP response, Bank or view')
-    require(all(q[k] == req[k] for k in ('chainKey', 'kind', 'sellToken', 'buyToken')),
-            'request mismatch')
+    require(all(q[k] == req[k] for k in ('chainKey', 'kind')), 'request mismatch')
+    if 'execution_plan' in row:
+        require(q.get('estimateOnly', False) is False and q.get('quoteId')
+                and all(q.get(k, req[k]) == req[k] for k in ('sellToken', 'buyToken')),
+                'expected addressed quote')
+    else:
+        require(q['estimateOnly'] is True and q['sellToken'] == req['sellToken']
+                and q['buyToken'] == req['buyToken'], 'expected estimate')
     route, = q['routes']
     path = route if req['kind'] == 'EXACT_OUT' else route['path']
     tokens, edges = path['tokens'], path['edges']
@@ -68,7 +115,7 @@ def bind(row, snapshot, pools):
     return route, path
 
 
-def amounts(req, q, route, path):
+def amounts(req, q, route, path, *, planned):
     tokens, edges = path['tokens'], path['edges']
     sold, bought = path['amount_in'], path['amount_out']
     require((route['amount_in'], route['amount_out']) == (sold, bought)
@@ -86,7 +133,14 @@ def amounts(req, q, route, path):
     else:
         values = path['amounts']
         budget = req['maxSellAmount']
-        require(q['requiredSellAmount'] == sold and q['inputBudget'] == q['maxSellAmount'] == budget
+        # Addressed plans cap spend at the slippage-adjusted required input.
+        # Unused budget is still calculated against the original user limit.
+        maximum = budget
+        if planned:
+            cap = (int(sold) * (10000 + req['slippageBps']) + 9999) // 10000
+            maximum = str(min(int(budget), cap))
+        require(q['requiredSellAmount'] == sold and q['inputBudget'] == budget
+                and q['maxSellAmount'] == maximum
                 and int(sold) <= int(budget) and q['unusedInputBudget'] == str(int(budget) - int(sold))
                 and req['buyAmount'] == q['minBuyAmount'] == q['buyAmount'] == bought
                 and q['outputSurplus'] == '0' and q['intermediateSurplus'] == {},
@@ -110,7 +164,10 @@ def amounts(req, q, route, path):
 def compare(row, snapshot, pools, oracle, case):
     route, path = bind(row, snapshot, pools)
     req, edges = row['request'], path['edges']
-    actual = amounts(req, row['response'], route, path)
+    actual = amounts(req, row['response'], route, path, planned='execution_plan' in row)
+    if 'execution_plan' in row:
+        bind_plan(req, row['response'], row['execution_plan'])
+        case['plan_hash'] = row['execution_plan']['plan_hash']
     exact_out = req['kind'] == 'EXACT_OUT'
     # Drive each subsequent call from the independent result. Never use the
     # intermediate Router leg as an input to the reference.
@@ -137,6 +194,7 @@ def evaluate(bank, snapshot_path):
         grid, report['grid_sha256'] = read(bank)
         snapshot, report['snapshot_sha256'] = read(snapshot_path)
         validate_grid(grid, snapshot)
+        report['plan_replay'] = grid.get('plan_replay', False)
         pools = {p['pool_id']: p for p in snapshot['pools']}
         oracle = Oracle()
         report.update(snapshot_ref=snapshot['reference'], evidence=oracle.evidence)

@@ -582,6 +582,8 @@ impl Api {
         candidate_costs::bind_solana_fee(&mut identity, cost_ranking.as_ref())?;
         let path_policy = BTreeMap::from([
             ("uniswap-v2-complete", "SIMPLE_PATH_SINGLE_FACTORY"),
+            ("aerodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
+            ("velodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
             ("pancake-v1", "WALLET_FREE_SIMPLE_PATH"),
             ("pancake-v3-bsc-lm-v4", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("pancake-v3-lm-context", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),

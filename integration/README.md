@@ -61,6 +61,28 @@ python3.11 integration/tools/acceptance/bank_grid_test.py "$out/bank.json" \
 
 固定请求、快照和视图通过摘要绑定。ExactIn 从输入逐跳向后计算，ExactOut 从目标输出逐跳反推。报告保存参考程序和调用输入、结果的摘要，核对 12 个单池格与 4 条双跳路径的各段金额和模拟金库增减。覆盖 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools。仅验证本地原生数学，未执行 SBF、CPI 或代币程序，不计入主网 64 格。
 
+### 带调用者和收款人的计划回放
+
+沿用上面的绝对路径、线程栈、参考依赖和空输出目录。以下命令只访问本地归档和进程内报价接口。
+
+```sh
+export XONE_GRID_BALANCES="$out/balances.json"
+node integration/tools/acceptance/grid_v2_balances.cjs "$XONE_GRID_REPORTS" "$XONE_GRID_BALANCES" &&
+(
+  cd dex-router || exit 1
+  for mode in fixed_evm_capability_grid fixed_volatile_plan_grid local_bank_plan_grid
+  do
+    XONE_GRID_OUTPUT="$out/$mode.json" cargo test --locked -p xone-quote-api --test launch_grid "$mode" -- --ignored --exact || exit 1
+  done
+) &&
+python3.11 integration/tools/acceptance/bank_grid_test.py "$out/local_bank_plan_grid.json" \
+  "$XONE_LOCAL_BANK_REPORTS/restarted-snapshot.json"
+```
+
+`fixed_evm_capability_grid` 要求原始快照生成 46 份计划，另 10 条带地址请求必须返回 404 和 `NO_ROUTE`，仅对这些请求另取无地址估算。严格模式 `fixed_evm_plan_grid` 可用同一命令单独运行，缺计划时写出错误明细并返回非零。
+
+`fixed_volatile_plan_grid` 从同块归档合约读取 Base 和 OP 两池的双侧余额，单独生成派生快照并核验 8 份计划。派生结果不能替换原始解析记录。`local_bank_plan_grid` 核验本地 16 份计划。以上计划均为报价证据，未签名或广播。
+
 ## 逐链状态年龄上限
 
 三个服务的配置文件都支持在 `chains` 的单条链上填写 `max_state_age_ms`。单位为毫秒，取值为 1 到 315360000000 的整数。省略时沿用全局值，显式填写 `null` 或 0 会导致配置校验失败。

@@ -20,7 +20,8 @@ def verify(directory, name, grid, snapshot, *, expected_error=None):
     errors = report['errors']
     if name == 'baseline':
         valid = (run.returncode == 0 and errors == [] and report['matched_rows'] == 16
-                 and report['matched_hops'] == 20 and len(report['rows']) == 16)
+                 and report['matched_hops'] == 20 and len(report['rows']) == 16
+                 and report['plan_replay'] is grid.get('plan_replay', False))
     else:
         valid = run.returncode == 1 and bool(errors)
         if expected_error:
@@ -33,6 +34,8 @@ def main():
     source, snapshot = map(Path, sys.argv[1:])
     grid = json.loads(source.read_bytes())
     rows = grid['rows']
+    plans = grid.get('plan_replay', False)
+    forged_error = 'plan binding mismatch' if plans else 'native amount mismatch'
     single = [i for i, row in enumerate(rows) if row['request']['kind'] == 'EXACT_IN'
               and row['request']['constraints']['maxHops'] == 1]
     mixed = next(i for i, row in enumerate(rows) if row['request']['kind'] == 'EXACT_OUT'
@@ -66,7 +69,7 @@ def main():
         first, second = quote['routeSettlements'][0]['hops']
         amounts[1] = str(int(amounts[1]) + 1)
         first['amountDelivered'] = first['nextHopInput'] = second['amountIn'] = amounts[1]
-        verify(directory, 'intermediate', altered, snapshot, expected_error='native amount mismatch')
+        verify(directory, 'intermediate', altered, snapshot, expected_error=forged_error)
 
         altered = deepcopy(grid)
         quote = altered['rows'][single[0]]['response']
@@ -74,8 +77,51 @@ def main():
         forged = str(int(quote['grossBuyAmount']) + 1)
         quote['grossBuyAmount'] = route['amount_out'] = route['path']['amount_out'] = forged
         quote['quality']['singleRouteBaseline']['grossBuyAmount'] = forged
-        verify(directory, 'output', altered, snapshot, expected_error='native amount mismatch')
-    print('Verified 16 local Bank quotes and rejected six isolated mutations.')
+        verify(directory, 'output', altered, snapshot, expected_error=forged_error)
+
+        if plans:
+            altered = deepcopy(grid)
+            row = altered['rows'][mixed]
+            row['response']['maxSellAmount'] = row['execution_plan']['max_sell_amount'] = row['request']['maxSellAmount']
+            verify(directory, 'uncapped-spend', altered, snapshot, expected_error='target or budget mismatch')
+
+            for key in ('caller', 'recipient'):
+                altered = deepcopy(grid)
+                del altered['rows'][mixed]['request'][key]
+                verify(directory, 'missing-' + key, altered, snapshot,
+                       expected_error='missing plan or wrong test identity')
+
+            altered = deepcopy(grid)
+            del altered['rows'][mixed]['execution_plan']
+            verify(directory, 'missing-plan', altered, snapshot,
+                   expected_error='missing plan or wrong test identity')
+
+            altered = deepcopy(grid)
+            row = altered['rows'][mixed]
+            row['execution_plan']['plan_hash'] = row['response']['planHash'] = '0' * 64
+            verify(directory, 'plan-hash', altered, snapshot, expected_error='plan hash mismatch')
+
+            altered = deepcopy(grid)
+            altered['rows'][mixed]['execution_plan']['snapshot']['online_generation'] += 1
+            verify(directory, 'plan-snapshot', altered, snapshot, expected_error='plan binding mismatch')
+
+            altered = deepcopy(grid)
+            edge = altered['rows'][mixed]['execution_plan']['allocation']['routes'][0]['edges'][0]
+            edge['zero_for_one'] = not edge['zero_for_one']
+            verify(directory, 'direction', altered, snapshot, expected_error='plan binding mismatch')
+
+            altered = deepcopy(grid)
+            altered['rows'][single[0]]['execution_plan']['allocation']['sell_amount'] = '0'
+            verify(directory, 'plan-input', altered, snapshot, expected_error='plan input mismatch')
+
+            altered = deepcopy(grid)
+            altered['rows'][mixed]['execution_plan']['allocation']['required_input'] = '0'
+            verify(directory, 'plan-target', altered, snapshot, expected_error='plan target or budget mismatch')
+        else:
+            altered = deepcopy(grid)
+            altered['rows'][mixed]['execution_plan'] = {}
+            verify(directory, 'mixed-mode', altered, snapshot, expected_error='unexpected plan in estimate grid')
+    print(f'Verified 16 local Bank quotes and rejected {15 if plans else 7} isolated mutations.')
 
 
 if __name__ == '__main__':

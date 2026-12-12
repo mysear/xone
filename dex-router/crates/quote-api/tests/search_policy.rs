@@ -50,7 +50,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/186");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/187");
                 assert_eq!(limits["maxHops"], api.config.config.routing.max_hops);
                 assert_eq!(limits["maxAllocationEvaluations"], 7);
                 assert_eq!(

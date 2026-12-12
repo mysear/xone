@@ -1,9 +1,10 @@
 //! Offline replay only. There is no live source, signing or broadcast path.
 use axum::{
     body::{to_bytes, Body},
-    http::Request,
+    http::{Request, StatusCode},
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     env,
@@ -13,6 +14,9 @@ use std::{
 use tower::ServiceExt;
 use xone_domain::Snapshot;
 use xone_quote_api::Api;
+
+#[path = "launch_grid/verify.rs"]
+mod verify;
 
 type Check<T> = Result<T, String>;
 
@@ -65,8 +69,44 @@ fn install(body: &Value, solana: bool) -> Check<Api> {
     Ok(api)
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Mode {
+    #[default]
+    Quotes,
+    Plans,
+    Capabilities,
+    DerivedVolatile,
+}
+
+#[path = "launch_grid/volatile.rs"]
+mod volatile;
+
+// Each id is independently pinned to a chain, profile and physical pool in replay_evm.
+// A complete snapshot must exercise the ordinary plan path even under this mode.
+fn missing_exact_out_state(id: &str, pool: &Value) -> Option<&'static str> {
+    match id {
+        "ethereum-uniswap-v2" | "ethereum-uniswap-v2-dai-weth" | "bsc-pancake-v2"
+            if pool["v2"].is_object() && pool["v2"].get("swap").is_none() =>
+        {
+            Some("MISSING_V2_SWAP_STATE")
+        }
+        "base-aerodrome-v2" | "optimism-velodrome-v2"
+            if pool["stable"].is_object()
+                && pool["stable"].get("raw_balance0").is_none()
+                && pool["stable"].get("raw_balance1").is_none() =>
+        {
+            Some("MISSING_RAW_BALANCES")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Replay {
+    mode: Mode,
+    gaps: Vec<Value>,
+    derived: Vec<Value>,
+    balances: Option<volatile::Evidence>,
     rows: Vec<Value>,
     errors: Vec<Value>,
     cells: BTreeSet<(String, String, String, bool, bool)>,
@@ -165,18 +205,35 @@ impl Replay {
         }
         Ok(())
     }
-    fn finish(self, source: &str, expected: usize) {
+    fn finish(mut self, source: &str, expected: usize) {
+        let plans = self
+            .rows
+            .iter()
+            .filter(|r| r["execution_plan"].is_object())
+            .count();
+        if self.mode == Mode::Capabilities && (self.gaps.len() != 10 || plans != 46) {
+            self.errors.push(json!({"error":"expected 46 plans and 10 addressed rejections in the pinned archives"}));
+        }
         let output = PathBuf::from(env::var_os("XONE_GRID_OUTPUT").expect("new JSON output path"));
         let file = File::create_new(output).expect("refuse to replace existing evidence");
-        serde_json::to_writer_pretty(
-            file,
-            &json!({
-                "source":source, "offline":true, "production":false, "freshness_claimed":false,
-                "expected_requests":expected, "rows":self.rows, "errors":self.errors,
-                "single_pool_cells":self.cells.len(),"mixed_routes":self.mixed.len()
-            }),
-        )
-        .unwrap();
+        let mut report = json!({
+            "source":source, "offline":true, "production":false, "freshness_claimed":false,
+            "expected_requests":expected, "rows":self.rows, "errors":self.errors,
+            "single_pool_cells":self.cells.len(),"mixed_routes":self.mixed.len()
+        });
+        if self.mode != Mode::Quotes {
+            report["execution_plan_rows"] = plans.into();
+            report["plan_replay"] = (self.mode != Mode::Capabilities).into();
+            if self.mode == Mode::Capabilities {
+                report["capability_replay"] = true.into();
+                report["missing_execution_plans"] = json!(self.gaps);
+            }
+            if self.mode == Mode::DerivedVolatile {
+                report["derived_snapshots"] = json!(self.derived);
+                report["parser_output"] = false.into();
+            }
+        }
+        serde_json::to_writer_pretty(file, &report).unwrap();
         assert!(
             self.errors.is_empty(),
             "replay errors: {}",
@@ -185,23 +242,60 @@ impl Replay {
         assert_eq!(self.rows.len(), expected);
     }
 
-    async fn quote(
-        &mut self,
-        api: &Api,
-        request: &Value,
-        snapshot: &Value,
-        evidence: &str,
-        expected: Option<&Value>,
-    ) -> Check<Value> {
-        let exact_out = match request["kind"].as_str() {
-            Some("EXACT_IN") => false,
-            Some("EXACT_OUT") => true,
+    async fn plan(api: &Api, quote: &Value) -> Check<Value> {
+        if quote["estimateOnly"] == true
+            || quote.get("executionSelectionHash").is_some()
+            || quote["quality"]["orderedExecutionAvailable"] == false
+        {
+            return Err("expected an ordered quote with its own execution plan".into());
+        }
+        let id = quote["quoteId"].as_str().ok_or("missing quoteId")?;
+        let response = api
+            .handler()
+            .oneshot(
+                Request::get(format!("/internal/quotes/{id}/evidence"))
+                    .header("authorization", format!("Bearer {}", api.config.token))
+                    .body(Body::empty())
+                    .map_err(|e| e.to_string())?,
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let mut evidence: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), 4 << 20)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("evidence {status} {evidence}"));
+        }
+        if &evidence["quote"] != quote
+            || evidence["expired"] != false
+            || evidence["snapshot_valid"] != true
+            || evidence["price_current"] != true
+            || !evidence["execution_plan"].is_object()
+        {
+            return Err("missing, stale or mismatched cached execution plan".into());
+        }
+        Ok(evidence["execution_plan"].take())
+    }
+
+    fn local_request(&self, mut request: Value) -> Value {
+        if self.mode == Mode::Plans {
+            // Local test identities used by raydium_exact_out.rs. No account
+            // balance, signature or actual settlement is implied.
+            request["caller"] = "9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso".into();
+            request["recipient"] = "4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE".into();
+        }
+        request
+    }
+
+    async fn post(api: &Api, request: &Value) -> Check<(StatusCode, Value)> {
+        let path = match request["kind"].as_str() {
+            Some("EXACT_IN") => "/v1/quote",
+            Some("EXACT_OUT") => "/v1/quote-exact-out",
             _ => return Err("unknown request kind".into()),
-        };
-        let path = if exact_out {
-            "/v1/quote-exact-out"
-        } else {
-            "/v1/quote"
         };
         let response = api
             .handler()
@@ -221,6 +315,19 @@ impl Replay {
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
+        Ok((status, body))
+    }
+
+    async fn quote(
+        &mut self,
+        api: &Api,
+        request: &Value,
+        snapshot: &Value,
+        evidence: &str,
+        expected: Option<&Value>,
+    ) -> Check<Value> {
+        let exact_out = request["kind"] == "EXACT_OUT";
+        let (status, body) = Self::post(api, request).await?;
         if !status.is_success() {
             return Err(format!("{status} {body}"));
         }
@@ -243,6 +350,10 @@ impl Replay {
         }
         if let Some(old) = expected {
             for field in ["snapshotRef", "kind", sold, "grossBuyAmount"] {
+                if self.mode == Mode::DerivedVolatile && field == "snapshotRef" {
+                    // Both references are checked against their own snapshots.
+                    continue;
+                }
                 if old[field] != body[field] {
                     return Err(format!(
                         "{field}: expected {}, got {}",
@@ -251,12 +362,56 @@ impl Replay {
                 }
             }
         }
+        let mut row = json!({"request":request, "response":body, "http_status":status.as_u16(),
+                             "reference_kind":evidence});
+        if self.mode != Mode::Quotes {
+            let plan = Self::plan(api, &body).await?;
+            verify::check(request, &body, snapshot, &plan)?;
+            row["execution_plan"] = plan;
+        }
         self.claim(snapshot, request, &body)?;
-        self.rows.push(
-            json!({"request":request, "response":body, "http_status":status.as_u16(),
-                              "reference_kind":evidence}),
-        );
+        self.rows.push(row);
         Ok(body["grossBuyAmount"].clone())
+    }
+
+    async fn capability_gap(
+        &mut self,
+        api: &Api,
+        request: &Value,
+        snapshot: &Value,
+        id: &str,
+        reason: &str,
+    ) -> Check<()> {
+        let (status, error) = Self::post(api, request).await?;
+        if status != StatusCode::NOT_FOUND || error != json!({"error":"NO_ROUTE"}) {
+            return Err(format!(
+                "expected addressed ExactOut NO_ROUTE, got {status} {error}"
+            ));
+        }
+        let mut estimate = request.clone();
+        for key in ["caller", "recipient"] {
+            estimate.as_object_mut().unwrap().remove(key);
+        }
+        // Use ordinary estimate validation, then merge only a valid, distinct cell.
+        let mut replay = Replay::default();
+        replay
+            .quote(api, &estimate, snapshot, "ROUTER_ONLY", None)
+            .await?;
+        let row = replay.rows.pop().unwrap();
+        let body = &row["response"];
+        if body["estimateOnly"] != true
+            || body.get("quoteId").is_some()
+            || body.get("planHash").is_some()
+        {
+            return Err("expected an addressless ExactOut estimate without a plan".into());
+        }
+        self.claim(snapshot, &estimate, body)?;
+        self.gaps.push(
+            json!({"index":self.rows.len(),"archive_id":id,"reason":reason,
+            "request":request,"http_status":status.as_u16(),"response":error}),
+        );
+        self.rows.push(row);
+        Ok(())
     }
 
     async fn evm(
@@ -268,7 +423,8 @@ impl Replay {
         pool_id: &str,
         vm: &str,
     ) -> Check<()> {
-        let report = load(&directory.join(id).join("report.json"))?;
+        let bytes = fs::read(directory.join(id).join("report.json")).map_err(|e| e.to_string())?;
+        let report: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let snapshot = &report["parser_baseline"]["body"];
         let original = &report["quote"]["body"];
         let block = &snapshot["reference"]["block"];
@@ -291,10 +447,30 @@ impl Replay {
         {
             return Err("missing or inconsistent forward VM evidence".into());
         }
+        let derived;
+        let snapshot = if self.mode == Mode::DerivedVolatile {
+            if self.balances.is_none() {
+                self.balances = Some(volatile::Evidence::read()?);
+            }
+            derived = self.balances.as_ref().unwrap().derive(
+                id,
+                snapshot,
+                &hex::encode(Sha256::digest(&bytes)),
+            )?;
+            self.derived.push(derived.clone());
+            &derived["snapshot"]
+        } else {
+            snapshot
+        };
         let api = install(snapshot, false)?;
         let forward = &report["quote_request"];
-        if forward["kind"] != "EXACT_IN" {
-            return Err("expected original ExactIn request".into());
+        if forward["kind"] != "EXACT_IN"
+            || (self.mode != Mode::Quotes
+                && ["caller", "recipient"]
+                    .iter()
+                    .any(|key| forward[*key].as_str().is_none_or(str::is_empty)))
+        {
+            return Err("missing original ExactIn request or plan identities".into());
         }
         let mut reverse = forward.clone();
         reverse["sellToken"] = forward["buyToken"].clone();
@@ -316,19 +492,33 @@ impl Replay {
                 Ok(value) => value,
                 Err(error) => {
                     self.errors
-                        .push(json!({"id":id,"side":side,"kind":"EXACT_IN","error":error,
+                        .push(json!({"id":id,"side":side,"kind":"EXACT_IN","request":request,"error":error,
                                             "exact_out_skipped":"no matching ExactIn output"}));
                     continue;
                 }
             };
             // Addressless ExactOut estimates also cover reserve-only profiles.
-            let out = json!({"chainKey":request["chainKey"], "kind":"EXACT_OUT",
+            let mut out = json!({"chainKey":request["chainKey"], "kind":"EXACT_OUT",
                              "sellToken":request["sellToken"], "buyToken":request["buyToken"],
                              "buyAmount":target, "maxSellAmount":"115792089237316195423570985008687907853269984665640564039457584007913129639935",
                              "slippageBps":0, "verification":"FAST"});
-            if let Err(error) = self.quote(&api, &out, snapshot, "ROUTER_ONLY", None).await {
-                self.errors
-                    .push(json!({"id":id,"side":side,"kind":"EXACT_OUT","error":error}));
+            if self.mode != Mode::Quotes {
+                out["caller"] = forward["caller"].clone();
+                out["recipient"] = forward["recipient"].clone();
+            }
+            let result = match (self.mode, missing_exact_out_state(id, pool)) {
+                (Mode::Capabilities, Some(reason)) => {
+                    self.capability_gap(&api, &out, snapshot, id, reason).await
+                }
+                _ => self
+                    .quote(&api, &out, snapshot, "ROUTER_ONLY", None)
+                    .await
+                    .map(|_| ()),
+            };
+            if let Err(error) = result {
+                self.errors.push(
+                    json!({"id":id,"side":side,"kind":"EXACT_OUT","request":out,"error":error}),
+                );
             }
         }
         Ok(())
@@ -338,8 +528,33 @@ impl Replay {
 #[tokio::test]
 #[ignore = "requires fixed-block public EVM archives and a new output path"]
 async fn fixed_evm_grid() {
+    replay_evm(Mode::Quotes).await;
+}
+
+#[tokio::test]
+#[ignore = "requires fixed-block public EVM archives and a new plan output path"]
+async fn fixed_evm_plan_grid() {
+    replay_evm(Mode::Plans).await;
+}
+
+#[tokio::test]
+#[ignore = "requires fixed-block public EVM archives and a new capability output path"]
+async fn fixed_evm_capability_grid() {
+    replay_evm(Mode::Capabilities).await;
+}
+
+#[tokio::test]
+#[ignore = "requires archived token balance proofs and a new derived plan output path"]
+async fn fixed_volatile_plan_grid() {
+    replay_evm(Mode::DerivedVolatile).await;
+}
+
+async fn replay_evm(mode: Mode) {
     let directory = PathBuf::from(env::var_os("XONE_GRID_REPORTS").expect("fixed EVM reports"));
-    let mut replay = Replay::default();
+    let mut replay = Replay {
+        mode,
+        ..Replay::default()
+    };
     let ids = [
         (
             "arbitrum-uniswap-v3",
@@ -441,6 +656,9 @@ async fn fixed_evm_grid() {
         ),
     ];
     for (id, chain, protocol, pool_id, vm) in ids {
+        if mode == Mode::DerivedVolatile && !volatile::IDS.contains(&id) {
+            continue;
+        }
         if let Err(error) = replay
             .evm(&directory, id, chain, protocol, pool_id, vm)
             .await
@@ -448,7 +666,14 @@ async fn fixed_evm_grid() {
             replay.errors.push(json!({"id":id,"error":error}));
         }
     }
-    replay.finish("FIXED_EVM_PARSER_ARCHIVE", ids.len() * 4);
+    if mode == Mode::DerivedVolatile {
+        replay.finish(
+            "LOCAL_DERIVED_VOLATILE_BALANCE_REPLAY",
+            volatile::IDS.len() * 4,
+        );
+    } else {
+        replay.finish("FIXED_EVM_PARSER_ARCHIVE", ids.len() * 4);
+    }
 }
 
 async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
@@ -475,10 +700,11 @@ async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
             continue;
         }
         let same_bank = original == &snapshot["reference"];
+        let request = replay.local_request(case["request"].clone());
         if let Err(error) = replay
             .quote(
                 &api,
-                &case["request"],
+                &request,
                 &snapshot,
                 if same_bank {
                     "LOCALNET_PREVIOUS_ROUTER"
@@ -489,7 +715,9 @@ async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
             )
             .await
         {
-            replay.errors.push(json!({"index":index,"error":error}));
+            replay
+                .errors
+                .push(json!({"index":index,"request":request,"error":error}));
         } else {
             replay.rows.last_mut().unwrap()["request_source_ref"] = original.clone();
         }
@@ -517,11 +745,12 @@ async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
                 request["buyAmount"] = json!("100");
                 request["maxSellAmount"] = json!(u64::MAX.to_string());
             }
+            let request = replay.local_request(request);
             if let Err(error) = replay
                 .quote(&api, &request, &snapshot, "ROUTER_ONLY", None)
                 .await
             {
-                replay.errors.push(json!({"protocol":"orca-whirlpools-static","kind":kind,"zero":zero,"error":error}));
+                replay.errors.push(json!({"protocol":"orca-whirlpools-static","kind":kind,"zero":zero,"request":request,"error":error}));
             }
         }
     }
@@ -534,9 +763,22 @@ async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
 #[tokio::test]
 #[ignore = "requires localnet restarted Bank and historical Router responses"]
 async fn local_bank_grid() {
+    run_local_bank(Mode::Quotes).await;
+}
+
+#[tokio::test]
+#[ignore = "requires localnet restarted Bank and a new plan output path"]
+async fn local_bank_plan_grid() {
+    run_local_bank(Mode::Plans).await;
+}
+
+async fn run_local_bank(mode: Mode) {
     let directory =
         PathBuf::from(env::var_os("XONE_LOCAL_BANK_REPORTS").expect("local Bank reports"));
-    let mut replay = Replay::default();
+    let mut replay = Replay {
+        mode,
+        ..Replay::default()
+    };
     if let Err(error) = replay_local_bank(&directory, &mut replay).await {
         replay.errors.push(json!({"error":error}));
     }

@@ -160,6 +160,28 @@ fn balancer_static_estimate(protocol: &str) -> bool {
     )
 }
 
+/// Funded volatile quotes require the pair's two observed balances. Their
+/// reserves alone cannot determine the inputs inferred by the swap invariant.
+pub fn volatile_pair_profile(chain: &str, protocol: &str) -> bool {
+    use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
+    matches!((chain, protocol), ("evm:8453", VOLATILE_PROFILE) | ("evm:10", VELODROME_VOLATILE_PROFILE))
+}
+
+pub fn funded_single_route_only(edges: &[Edge]) -> bool {
+    edges.iter().any(|edge| {
+        edge.protocol == xone_domain::trident::PROFILE
+            || xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol)
+    })
+}
+
+pub fn estimate_only_pool(pool: &Pool) -> bool {
+    if volatile_pair_profile(&pool.chain_key, &pool.protocol) {
+        return pool.token_behavior != "standard"
+            || pool.stable.as_ref().and_then(|s| s.raw_balances()).is_none();
+    }
+    estimate_only_protocol(&pool.protocol)
+}
+
 pub fn estimate_only_protocol(protocol: &str) -> bool {
     matches!(
         protocol,
@@ -727,8 +749,18 @@ fn replay_exact_out_attempt(
         if mixed_v2_v3 && pool.token_behavior != "standard" {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if funds.is_some() && estimate_only_protocol(&pool.protocol) {
+        if funds.is_some()
+            && (estimate_only_pool(pool)
+                || (edges.len() != 1 && xone_protocol_math::aerodrome::supports_exact_out(&pool.protocol)))
+        {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
+        }
+        if volatile_pair_profile(&pool.chain_key, &pool.protocol)
+            && funds.is_some_and(|f| [f.sender, f.recipient].into_iter().any(|address| {
+                address.eq_ignore_ascii_case(&pool.token0) || address.eq_ignore_ascii_case(&pool.token1)
+            }))
+        {
+            return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
         }
         if pool.trident_constant_product.is_some()
             && edges.len() != 1
@@ -1232,7 +1264,7 @@ fn search_candidates_inner(
                 .entry(p.pool_id.clone())
                 .or_insert_with(|| reason.into());
         } else if !xone_protocol_math::exact_out::supports_protocol(&p.protocol)
-            || (funds.is_some() && estimate_only_protocol(&p.protocol))
+            || (funds.is_some() && estimate_only_pool(p))
         {
             excluded
                 .entry(p.pool_id.clone())
@@ -1945,9 +1977,7 @@ fn search_candidates_inner(
                 output,
                 refinement.map(|(_, max_input)| max_input),
                 |candidate| {
-                    (funds.is_none() || !candidate.edges.iter().any(|edge| {
-                        edge.protocol == xone_domain::trident::PROFILE
-                    }))
+                    (funds.is_none() || !funded_single_route_only(&candidate.edges))
                     .then(|| (candidate.output_target(), &candidate.amount_in))
                 },
                 |candidate| &candidate.edges,

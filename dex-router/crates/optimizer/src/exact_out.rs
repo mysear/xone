@@ -32,7 +32,7 @@ use std::{
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
     exact_out::{
-        compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, ExactOutPathQuote,
+        compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, funded_single_route_only, ExactOutPathQuote,
         ExactOutSnapshot, SHARED_CURVE_REPRICING_LIMIT,
     },
     Edge, Funds,
@@ -274,9 +274,7 @@ fn evaluate_allocation_candidate(
 fn unsupported_funded_split(proposals: &[ExactOutProposal], funds: Option<Funds<'_>>) -> bool {
     funds.is_some()
         && proposals.len() > 1
-        && proposals.iter().any(|proposal| {
-            proposal.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
-        })
+        && proposals.iter().any(|proposal| funded_single_route_only(&proposal.edges))
 }
 #[derive(Clone)]
 struct OverBudgetSplit {
@@ -357,7 +355,7 @@ pub fn ordered_grid_scope_with_funds<'a>(
 ) -> (usize, bool, usize) {
     let mut single_only = 0;
     let requirements = first_route_requirements(pools, paths.into_iter().filter(|edges| {
-        let eligible = !funded || !edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE);
+        let eligible = !funded || !funded_single_route_only(edges);
         single_only += usize::from(!eligible);
         eligible
     }));
@@ -1502,7 +1500,7 @@ fn optimize_inner<'a>(
     let requires_first_route =
         first_route_requirements(pools, paths.iter().map(|path| path.edges.as_slice()));
     let can_split: Vec<_> = paths.iter().map(|path| {
-        funds.is_none() || !path.edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE)
+        funds.is_none() || !funded_single_route_only(&path.edges)
     }).collect();
     let split_candidates = can_split.iter().zip(&requires_first_route).filter(|(eligible, _)| **eligible);
     let split_paths = split_candidates.clone().count();

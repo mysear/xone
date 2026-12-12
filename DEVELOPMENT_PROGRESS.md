@@ -1292,6 +1292,16 @@ ExactIn 和 ExactOut 在网格预算不足且启用细化时，按每条路线�
 
 固定 EVM 56 条和 Solana 本地 16 条金额对照仍全部一致。主网覆盖维持 52/64。后续继续核对剩余协议的计划与执行验证覆盖，现场主网及独立故障域另验。未广播真实交易。
 
+### 最佳兑换量第七轮（2026-12-12）
+
+Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的单池 ExactOut 计划。要求链、协议、标准代币和双侧实测余额齐全，拒绝身份冲突、多跳和拆单。搜索策略更新至 `quote-search-policy/187`。[回放说明](integration/README.md#带调用者和收款人的计划回放)
+
+原始 EVM 归档 56 条金额均通过离线 VM 对照，46 条生成计划。严格计划回放仍有 10 条 ExactOut 返回 NO_ROUTE。Base 和 OP 的 4 条缺双侧余额，Ethereum 和 BSC 的 6 条缺 V2 swap 状态。单独复原 Base 和 OP 同块代币余额后，派生快照 8 条双向报价均生成计划，金额和路径与原归档一致。未替换解析原件，主网金额覆盖仍为 52/64。本地 Solana Bank 的 16 份计划、20 跳通过原生数学对照。
+
+统一回归 24 组共 296 项通过，14 项默认忽略。其中 7 项归档检查另跑，6 项通过，严格计划检查保留上述 10 条缺口。其余 7 项进程、费用和远端检查点用例本轮未跑。跨服务契约和 4 项 Python 网格测试通过。独审后固定双侧余额证据全文摘要，单数位篡改被拒绝。修正 Bank 验收脚本对预算和滑点上限的区分后，计划与估算分别拒绝 15、7 项篡改。[统一回归](integration/artifacts/local/quote-round136.J2Ce8B/suite.log) · [严格计划](integration/artifacts/local/quote-round136.J2Ce8B/afixed_evm_plan_grid.json) · [派生计划](integration/artifacts/local/quote-round136.J2Ce8B/bfixed_volatile_plan_grid.json) · [Bank 对照](integration/artifacts/local/quote-round136.J2Ce8B/bankfinal.log)
+
+后续核对 Ethereum 和 BSC 的完整 V2 状态及计划。现场验收统一后补，本轮未签名或广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
