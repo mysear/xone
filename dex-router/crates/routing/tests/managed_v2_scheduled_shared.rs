@@ -315,9 +315,9 @@ fn same_clock_mixed_profiles_route_twice_and_late_failure_is_atomic() {
     let back = xone_routing::Edge {
         orca_two_hop: false,
         pool_id: selected.pool_id.clone(),
-        protocol: selected.protocol,
-        from_token: Some(selected.token1),
-        to: selected.token0,
+        protocol: selected.protocol.clone(),
+        from_token: Some(selected.token1.clone()),
+        to: selected.token0.clone(),
         zero_for_one: false,
     };
     assert!(xone_routing::evaluate_path(&mut map, &[back], &out).unwrap() > Amount::zero());
@@ -340,14 +340,13 @@ fn fixed_source_clock_none_and_some_are_consistent_and_disjoint_peer_is_unchange
     let selected = map
         .values()
         .find(|p| p.pool_id != format!("0x{:040x}", 201u64) && p.pool_id != disjoint_id)
-        .unwrap()
-        .clone();
+        .unwrap();
     let edge = xone_routing::Edge {
         orca_two_hop: false,
-        pool_id: selected.pool_id,
-        protocol: selected.protocol,
-        from_token: Some(selected.token0),
-        to: selected.token1,
+        pool_id: selected.pool_id.clone(),
+        protocol: selected.protocol.clone(),
+        from_token: Some(selected.token0.clone()),
+        to: selected.token1.clone(),
         zero_for_one: true,
     };
     xone_routing::evaluate_path(&mut map, &[edge], &a("1000000000000000000")).unwrap();

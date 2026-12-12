@@ -6,7 +6,7 @@ fn pool() -> Pool {
 fn rayclmm_bitmap_and_observation_roundtrip_without_other_model() {
     let p = pool();
     p.validate().unwrap();
-    let s = p.raydium_clmm.unwrap();
+    let s = p.into_data().raydium_clmm.unwrap();
     assert_eq!(
         RaydiumCLMMState::from_proto(s.to_proto().unwrap()).unwrap(),
         s

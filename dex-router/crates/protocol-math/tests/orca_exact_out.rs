@@ -41,7 +41,7 @@ fn five_orca_profiles_exact_output_match_original_manager_full_post_state() {
             q.next_pool, expected,
             "{i}: full native pool, Oracle, rewards and arrays"
         );
-        profiles.insert(p.protocol);
+        profiles.insert(p.into_data().protocol);
         full += 1;
     }
     assert_eq!(profiles.len(), 5);

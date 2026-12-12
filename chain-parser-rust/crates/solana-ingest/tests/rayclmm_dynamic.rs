@@ -85,7 +85,7 @@ fn dynamic_padding_default_and_old_profiles_fail_closed() {
             "old profile borrowed dynamic state {profile}"
         );
         f.state()[1096..1176].fill(0);
-        let s = f.decode().unwrap().raydium_clmm.unwrap();
+        let s = f.decode().unwrap().into_data().raydium_clmm.unwrap();
         assert!(s.dynamic_fee.is_none());
         assert!(serde_json::to_value(s)
             .unwrap()
@@ -164,7 +164,7 @@ fn dynamic_mandatory_extension_negative_bitmap_proofs_and_index_limits() {
     ] {
         for seed in [0, 256] {
             let f = dynamic_from(bind_seed(bitmap_window(&indices), seed));
-            let s = f.decode().unwrap().raydium_clmm.unwrap();
+            let s = f.decode().unwrap().into_data().raydium_clmm.unwrap();
             for &index in &indices {
                 assert!(s.array_initialized(index).unwrap());
             }

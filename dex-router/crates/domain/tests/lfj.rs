@@ -85,7 +85,7 @@ fn lfj_complete_cxx_wire_and_source_bank_bindings_are_preserved() {
         assert_eq!(snapshot_from_proto(encoded).unwrap(), snapshot);
         for bad in 0..14 {
             let mut changed = snapshot.clone();
-            let pool = &mut changed.pools[0];
+            let pool = &mut *changed.pools[0];
             let state = pool.lfj.as_mut().unwrap();
             match bad {
                 0 => state.raw_reserve0 = Amount::zero(),

@@ -27,7 +27,7 @@ fn bytes(s: &str) -> Vec<u8> {
     bs58::decode(s).into_vec().unwrap()
 }
 fn seeded(seed: u32) -> Pool {
-    let mut p: Pool =
+    let mut p: xone_domain::PoolData =
         serde_json::from_str(include_str!("../../../test/contracts/rayclmm-state.json")).unwrap();
     p.protocol = "raydium-clmm-custom-seed".into();
     p.adapter_version = "raydium-clmm/6d7a0f82-spl-custom-seed-1".into();
@@ -54,7 +54,7 @@ fn seeded(seed: u32) -> Pool {
     for a in &mut s.tick_arrays {
         a.address = pda(&[b"tick_array", &pool, &a.start_tick_index.to_be_bytes()]).0;
     }
-    p
+    p.into()
 }
 #[test]
 fn custom_seed_is_bound_to_pool_and_protobuf_width() {
@@ -87,7 +87,7 @@ fn custom_seed_rejects_zero_width_and_old_profile() {
 fn legacy_seed_zero_stays_omitted() {
     let p: Pool =
         serde_json::from_str(include_str!("../../../test/contracts/rayclmm-state.json")).unwrap();
-    let value = serde_json::to_value(p.raydium_clmm.unwrap()).unwrap();
+    let value = serde_json::to_value(p.into_data().raydium_clmm.unwrap()).unwrap();
     assert!(value.get("seed_index").is_none());
 }
 

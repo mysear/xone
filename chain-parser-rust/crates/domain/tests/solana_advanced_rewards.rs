@@ -15,13 +15,13 @@ fn all_reward_fields_and_tick_growth_survive_wire_roundtrip() {
         let p: Pool = serde_json::from_value(c["base_pool"].clone()).unwrap();
         p.validate().unwrap();
         if orca {
-            let s = p.orca_whirlpool.unwrap();
+            let s = p.into_data().orca_whirlpool.unwrap();
             assert_eq!(
                 OrcaWhirlpoolState::from_proto(s.to_proto().unwrap()).unwrap(),
                 s
             );
         } else {
-            let s = p.raydium_clmm.unwrap();
+            let s = p.into_data().raydium_clmm.unwrap();
             assert_eq!(
                 RaydiumCLMMState::from_proto(s.to_proto().unwrap()).unwrap(),
                 s

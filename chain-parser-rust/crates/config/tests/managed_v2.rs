@@ -238,6 +238,12 @@ fn shared_evm_config() -> Config {
     c.simulation.timeout_ms = 1;
     c.api.quote_timeout_ms = 1;
     c.api.quote_concurrency = 1;
+    c.api.quote_view_budget = Some(QuoteViewBudgetConfig {
+        per_chain_views: 1,
+        total_views: 1,
+        per_chain_bytes: 1024,
+        total_bytes: 1024,
+    });
     c.validate("dex-router")
         .expect("synthetic shared EVM schema test policy");
     c

@@ -1398,6 +1398,18 @@ WP09 增加[报价视图预算](dex-router/README.md#报价视图预算)。报�
 
 下一步按设计 §26.1 接入版本化启动配置，推进局部池变更的增量共享。目前仅池集合完全相同才复用整组，字节估算未完整覆盖拓扑与索引，尚未验证现场内存峰值。主网固定金额覆盖仍为 52/64，现场验收统一后补，未向公共网络广播。
 
+### 最佳兑换量第十七轮（2026-12-12）
+
+WP09 的[报价视图预算](dex-router/README.md#报价视图预算)已接入 dev、test、prod 启动配置。旧版路由配置必须补充 `api.quote_view_budget`，缺项、零值、单链超过总额均拒绝。Go 和两套 Rust 配置校验同步。修改预算改变公开配置哈希，保持经济策略哈希不变。[启动与拒绝用例](dex-router/crates/quote-api/tests/quote_view_config.rs)
+
+两套 Rust 工作区的 Pool 改用写时复制。重排或局部更新保持新顺序，复用内容相同的池，克隆后修改嵌套协议数据不会改变旧视图。四池变一池的测试逐字节核对与整组替换的估算差额。指标一次遍历汇总所有链，按链去重池载荷、向量和图。新版本准入仍要扫描在用池，内存估算不能代替现场峰值测量。[保留与回收](dex-router/crates/state-replica/tests/view_budget.rs) · [编码与隔离](dex-router/crates/domain/tests/pool_storage.rs)
+
+统一回归修正 Orca、Raydium 测试池的金库、地址和共享代币精度。Orca 双跳优先报告中间代币证据不一致，计费前仍拒绝共享可写金库。Singleton ExactOut 按方向复算费用边界，逐项核对原网格及容量拒绝，逐路验证 HTTP 分配在网格外严格降低输入。网格外结果使用本地协议数学复算，未做外部合约对照。
+
+两个工作区全目标检查、三服务契约、Go 配置、4 项 Python 回归和独立复审验收通过。[路由首轮](integration/artifacts/local/quote-round146.yUUanM/dsuite146.log) 136 组 769 项通过、13 项失败，修正后[复跑失败组](integration/artifacts/local/quote-round146.yUUanM/gfixed146.log)，[超时用例按原限额串行通过](integration/artifacts/local/quote-round146.yUUanM/ftimeout146.log)。含新增冲突用例，按名称去重共 783 项通过。[解析器](integration/artifacts/local/quote-round146.yUUanM/dpsuite146.log) 22 组 431 项通过。共 39 项默认忽略，另跑 17 项，其中 16 项通过，严格原窗口计划仍为 46 份成功、10 条缺状态拒绝，逐条匹配。其余 22 项涉及独立进程、Kafka、数据库、合约或验证器等条件，未跑。80 份策略哈希一致，主网固定金额覆盖仍为 52/64。现场验收后补，未向公共网络广播。
+
+下一步推进双计算副本独立恢复与报价连续性回放，核对单副本重建期间健康副本的输出、慢读者释放及预算压力。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

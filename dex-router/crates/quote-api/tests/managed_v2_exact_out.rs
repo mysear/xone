@@ -35,6 +35,7 @@ async fn managed_v2_bpt_exact_out_quotes_include_the_pool_token() {
         let actor = scenario["actor"].as_str().unwrap();
         let mut pool: Pool = serde_json::from_value(scenario["source"].clone()).unwrap();
         for (index, case) in scenario["cases"].as_array().unwrap().iter().enumerate() {
+            let chain_key = pool.chain_key.clone();
             let m = pool
                 .multi_asset
                 .as_mut()
@@ -50,7 +51,7 @@ async fn managed_v2_bpt_exact_out_quotes_include_the_pool_token() {
             }
             let reference = SnapshotRef {
                 block: BlockRef {
-                    chain_key: pool.chain_key.clone(),
+                    chain_key,
                     number_or_slot: m.block_number,
                     hash: m.block_hash.clone(),
                     parent_hash: format!("0x{:064x}", m.block_number - 1),

@@ -31,6 +31,25 @@ fn assert_amount_bound(quote: &Value, pool: &Pool, zero_for_one: bool, exact_in:
     } else {
         (scale, price_squared)
     };
+    // A hook may override the LP fee. Otherwise apply the directional
+    // protocol charge and the LP charge on the remaining input.
+    let fee = if pool
+        .singleton_advanced
+        .as_ref()
+        .is_some_and(|advanced| !advanced.hook_model.is_empty())
+    {
+        0
+    } else {
+        let protocol = u64::from(if zero_for_one {
+            state.protocol_fee0
+        } else {
+            state.protocol_fee1
+        });
+        let lp = u64::from(state.lp_fee);
+        protocol + lp - protocol * lp / 1_000_000
+    };
+    let output_rate = output_rate * (1_000_000u64 - fee);
+    let input_rate = input_rate * 1_000_000u64;
     let output: Amount = serde_json::from_value(quote["grossBuyAmount"].clone()).unwrap();
     if exact_in {
         assert_eq!(bound["objective"], "GROSS_OUTPUT_UPPER_BOUND");
@@ -439,7 +458,7 @@ async fn v4_settlement_hook_http_matches_original_pool_manager() {
             assert_eq!(quote.amount_in, input);
             quote.next_pool
         };
-        let core = next.singleton_advanced.unwrap().snapshot.core;
+        let core = &next.singleton_advanced.as_ref().unwrap().snapshot.core;
         assert_eq!(core.sqrt_price_x96.to_string(), case["priceAfter"]);
         assert_eq!(i64::from(core.tick), case["tickAfter"]);
         install(&api, &mut snapshot, vec![pool]);
@@ -749,7 +768,7 @@ async fn infinity_cl_settlement_hook_http_matches_original_manager() {
             assert_eq!(swap.amount_in, input);
             swap.next_pool
         };
-        let core = next.singleton_advanced.unwrap().snapshot.core;
+        let core = &next.singleton_advanced.as_ref().unwrap().snapshot.core;
         assert_eq!(core.sqrt_price_x96.to_string(), case["stateAfter"]);
         assert_eq!(i64::from(core.tick), case["tickAfter"]);
         install(&api, &mut snapshot, vec![pool]);
@@ -858,7 +877,7 @@ async fn infinity_bin_settlement_hook_http_matches_original_manager() {
             assert_eq!(swap.amount_in, input);
             swap.next_pool
         };
-        let next = next.infinity_bin.unwrap();
+        let next = next.infinity_bin.as_ref().unwrap();
         assert_eq!(next.active_id.to_string(), case["stateAfter"]);
         assert_ne!(next.active_id, 8_388_608);
         assert_eq!(serde_json::to_value(&next.bins).unwrap(), case["binsAfter"]);
@@ -931,6 +950,68 @@ async fn infinity_bin_settlement_hook_http_matches_original_manager() {
     server.abort();
 }
 
+// Replay every original manager proposal, including the capacity failures.
+// The refined HTTP allocation can choose integer amounts between grid points.
+fn assert_capacity_grid(grid: &Value, pools: &[Pool], quote: &Value) {
+    use num_bigint::BigUint;
+    use xone_protocol_math::exact_out::quote_exact_out;
+
+    let zero = grid["zeroForOne"].as_bool().unwrap();
+    let target: Amount = serde_json::from_value(grid["target"].clone()).unwrap();
+    let rows = grid["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    let mut costs = Vec::new();
+    for row in rows {
+        let mut cost = BigUint::default();
+        let mut passed = true;
+        let mut assigned = BigUint::default();
+        for proposal in row["proposals"].as_array().unwrap() {
+            let pool: Pool = serde_json::from_value(proposal["pool"].clone()).unwrap();
+            assert!(pools.contains(&pool));
+            let amount: Amount = serde_json::from_value(proposal["target"].clone()).unwrap();
+            assigned += &amount.0;
+            let result = quote_exact_out(&pool, &amount, zero);
+            assert_eq!(proposal["passed"], result.is_ok());
+            if let Ok(fill) = result {
+                assert_eq!(proposal["native"]["input"], fill.amount_in.to_string());
+                cost += fill.amount_in.0;
+            } else {
+                passed = false;
+            }
+        }
+        assert_eq!(assigned, target.0);
+        assert_eq!(row["passed"], passed);
+        if passed {
+            assert_eq!(row["requiredInput"], cost.to_string());
+            costs.push(cost);
+        }
+    }
+    let best = costs.into_iter().min().unwrap();
+    assert_eq!(grid["bestRequiredInput"], best.to_string());
+
+    let routes: Vec<xone_routing::exact_out::ExactOutPathQuote> =
+        serde_json::from_value(quote["routes"].clone()).unwrap();
+    let mut used = BTreeSet::new();
+    let mut sold = BigUint::default();
+    let mut bought = BigUint::default();
+    for route in routes {
+        assert_eq!(route.edges.len(), 1);
+        let edge = &route.edges[0];
+        assert_eq!(edge.zero_for_one, zero);
+        let pool = pools.iter().find(|p| p.pool_id == edge.pool_id).unwrap();
+        assert!(used.insert(&pool.pool_id));
+        let fill = quote_exact_out(pool, &route.amount_out, zero).unwrap();
+        assert_eq!(fill.amount_in, route.amount_in);
+        sold += route.amount_in.0;
+        bought += route.amount_out.0;
+    }
+    assert_eq!(bought, target.0);
+    assert_eq!(quote["grossBuyAmount"], grid["target"]);
+    assert_eq!(quote["requiredSellAmount"], sold.to_string());
+    assert!(sold < best, "expected an improvement over the four-part grid");
+    assert_eq!(quote["quality"]["allocationSearch"]["selectedOutsideGrid"], true);
+}
+
 #[tokio::test]
 async fn singleton_http_capacity_grid_and_old_view_revocation() {
     let f = corpus();
@@ -943,7 +1024,7 @@ async fn singleton_http_capacity_grid_and_old_view_revocation() {
         let req = request(&pair, &grid["target"], json!(MAX));
         let (status, q) = call(&api, "/v1/quote-exact-out", req).await;
         assert_eq!(status, StatusCode::OK, "{q}");
-        assert_eq!(q["requiredSellAmount"], grid["bestRequiredInput"]);
+        assert_capacity_grid(grid, &pools, &q);
         let id = q["quoteId"].as_str().unwrap();
         install(&api, &mut snapshot, pools);
         let (_, e) = call(

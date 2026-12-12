@@ -195,8 +195,8 @@ fn adaptive_token2022_quotes_user_and_vault_amounts_in_both_directions() {
             classic_out.amount_in.0 + gross_input_fee
         );
         assert_eq!(exact_out.amount_out, uint(3000));
-        let next = quote.next_pool.orca_whirlpool.unwrap();
-        let expected = classic_quote.next_pool.orca_whirlpool.unwrap();
+        let next = quote.next_pool.into_data().orca_whirlpool.unwrap();
+        let expected = classic_quote.next_pool.into_data().orca_whirlpool.unwrap();
         assert_eq!(
             (next.raw_vault0, next.raw_vault1),
             (expected.raw_vault0, expected.raw_vault1)

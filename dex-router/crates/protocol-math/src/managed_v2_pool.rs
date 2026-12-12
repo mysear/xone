@@ -116,7 +116,8 @@ pub fn reclock(pool: &Pool, execution_block: u64, execution_timestamp: u64) -> R
         None
     };
     let mut next = pool.clone();
-    let s = next
+    let data = &mut *next;
+    let s = data
         .multi_asset
         .as_mut()
         .ok_or_else(|| err("MANAGED_V2_STATE_REQUIRED"))?;
@@ -129,7 +130,7 @@ pub fn reclock(pool: &Pool, execution_block: u64, execution_timestamp: u64) -> R
         for (asset, scale) in s.assets.iter_mut().zip(view.scaling) {
             asset.scaling = scale;
         }
-        next.fee_numerator = view
+        data.fee_numerator = view
             .swap_fee
             .0
             .to_u64_digits()
@@ -330,8 +331,7 @@ fn quote_swap_at(
     nm.token_info[i].vault_actual_balance = wallet_in;
     nm.token_info[j].vault_actual_balance = wallet_out;
     advance_context(nm, execution_block, execution_timestamp);
-    next.reserve0 = ns.assets[0].balance.clone();
-    next.reserve1 = ns.assets[1].balance.clone();
+    (next.reserve0, next.reserve1) = (ns.assets[0].balance.clone(), ns.assets[1].balance.clone());
     next.validate()?;
     Ok(Swap {
         amount_out: Amount(q.amount_out),
@@ -562,6 +562,7 @@ fn quote_bpt_at(
     // collect_at retains source identity and uses the same exact mint/split
     // kernel as explicit collection. A later rejection discards this clone.
     let mut next = collect_at(&current, execution.block_number, execution.timestamp)?.next_pool;
+    let fee = BigUint::from(next.fee_numerator);
     let s = next
         .multi_asset
         .as_mut()
@@ -576,7 +577,6 @@ fn quote_bpt_at(
         .iter()
         .position(|a| a.token == underlying)
         .ok_or_else(|| err("MANAGED_V2_BPT_UNDERLYING_TOKEN"))?;
-    let fee = BigUint::from(next.fee_numerator);
     let inputs = BptSwapInputs {
         cash: &m.token_info[i].cash.0,
         managed: &m.token_info[i].managed.0,
@@ -669,8 +669,7 @@ fn quote_bpt_at(
         .ok_or_else(|| err("MANAGED_V2_BPT_STATE_REQUIRED"))?
         .bpt_last_change_block = block;
     s.assets[i].balance = Amount(&m.token_info[i].cash.0 + &m.token_info[i].managed.0);
-    next.reserve0 = s.assets[0].balance.clone();
-    next.reserve1 = s.assets[1].balance.clone();
+    (next.reserve0, next.reserve1) = (s.assets[0].balance.clone(), s.assets[1].balance.clone());
     next.validate()?;
     Ok(Swap {
         amount_out: Amount(output),

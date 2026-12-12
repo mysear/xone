@@ -25,7 +25,7 @@ fn minimum_initialized_state_roundtrips_in_shared_wire() {
     ))
     .unwrap();
     p.validate().unwrap();
-    let v = p.v3.unwrap();
+    let v = p.into_data().v3.unwrap();
     let wire = v.to_proto().unwrap();
     let decoded = xone_domain::v3::V3State::from_proto(wire).unwrap();
     assert_eq!(decoded, v);

@@ -113,7 +113,7 @@ fn bitmap_modes_decode_base_arrays_and_return_extension_only_for_new_profile() {
         f.state()[390] = mode;
         let p = f.decode().unwrap();
         assert_eq!(p.adapter_version, "raydium-clmm/6d7a0f82-spl-bitmap-1");
-        let s = p.raydium_clmm.unwrap();
+        let s = p.into_data().raydium_clmm.unwrap();
         assert_eq!(s.collect_fee_on, u32::from(mode));
         let e = s.bitmap_extension.unwrap();
         assert_eq!(e.address, extension_address(&f));
@@ -135,7 +135,7 @@ fn bitmap_layout_preserves_all_224_little_endian_words_and_outside_window_bits()
     for (i, &w) in words.iter().enumerate() {
         put64(&mut f.accounts.get_mut(&id).unwrap().data, 40 + i * 8, w);
     }
-    let s = f.decode().unwrap().raydium_clmm.unwrap();
+    let s = f.decode().unwrap().into_data().raydium_clmm.unwrap();
     let e = s.bitmap_extension.unwrap();
     assert_eq!(e.positive, words[..112]);
     assert_eq!(e.negative, words[112..]);
@@ -156,6 +156,7 @@ fn bitmap_actual_arrays_cross_base_edges_and_negative_whole_groups() {
         let s = f
             .decode()
             .unwrap_or_else(|e| panic!("center {center}: {e:?}"))
+            .into_data()
             .raydium_clmm
             .unwrap();
         for &index in &indices {
@@ -254,6 +255,7 @@ fn bitmap_old_profiles_stay_base_only_with_no_returned_extension() {
         assert!(f
             .decode()
             .unwrap()
+            .into_data()
             .raydium_clmm
             .unwrap()
             .bitmap_extension

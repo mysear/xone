@@ -1,4 +1,4 @@
-use crate::{err, wire, Amount, BlockRef, Gap, HistoryGapArchiveRef, Pool, Result, Snapshot, SnapshotRef};
+use crate::{err, wire, Amount, BlockRef, Gap, HistoryGapArchiveRef, PoolData, Result, Snapshot, SnapshotRef};
 use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
 const B58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -232,7 +232,7 @@ pub fn snapshot_from_proto(s: wire::OnlineSnapshot) -> Result<Snapshot> {
         .pools
         .into_iter()
         .map(|p| {
-            Ok(Pool {
+            Ok(PoolData {
                 trident_constant_product: p
                     .trident_constant_product
                     .map(crate::trident::TridentState::from_proto)
@@ -327,7 +327,7 @@ pub fn snapshot_from_proto(s: wire::OnlineSnapshot) -> Result<Snapshot> {
                 fee_denominator: p.fee_denominator,
                 adapter_version: p.adapter_version,
                 token_behavior: p.token_behavior,
-            })
+            }.into())
         })
         .collect::<Result<Vec<_>>>()?;
     let snapshot = Snapshot {

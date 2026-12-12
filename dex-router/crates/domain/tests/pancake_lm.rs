@@ -50,7 +50,7 @@ fn unknown_lm_code_reward_view_and_profile_smuggling_reject() {
             "lm-code" => s.lm.template_sha256 = "a".repeat(64),
             "chef-code" => s.master_chef.template_sha256 = "a".repeat(64),
             "view" => s.master_chef.view_reward_per_second = xone_domain::Amount(1u64.into()),
-            "binding" => s.lm.pool = p.token0.clone(),
+            "binding" => s.lm.pool = original.token0.clone(),
             "tick" => s.tick += 1,
             _ => {
                 p.protocol = "pancake-v3".into();
@@ -90,11 +90,12 @@ fn master_chef_and_lm_shared_readonly_facts_cannot_conflict_across_pools() {
     let mut q = p.clone();
     q.pool_id = "0x0000000000000000000000000000000000001122".into();
     q.token1 = "0xffffffffffffffffffffffffffffffffffffffff".into();
-    let s = q.pancake_lm.as_mut().unwrap();
+    let data = &mut *q;
+    let s = data.pancake_lm.as_mut().unwrap();
     s.lm.address = "0x0000000000000000000000000000000000003344".into();
-    s.lm.pool = q.pool_id.clone();
-    s.master_chef.pool_address = q.pool_id.clone();
-    s.master_chef.pool_token1 = q.token1.clone();
+    s.lm.pool = data.pool_id.clone();
+    s.master_chef.pool_address = data.pool_id.clone();
+    s.master_chef.pool_token1 = data.token1.clone();
     s.master_chef.pool_pid = xone_domain::Amount(2u64.into());
     p.validate().unwrap();
     q.validate().unwrap();

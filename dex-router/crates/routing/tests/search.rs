@@ -168,7 +168,7 @@ fn mixed_v2_v3_path_uses_v3_post_state_and_exact_output() {
     assert_eq!(actual, routes.candidates[0].amount_out);
     assert_ne!(
         state[&v3.pool_id].v3.as_ref().unwrap().sqrt_price_x96,
-        v3.v3.unwrap().sqrt_price_x96
+        v3.v3.as_ref().unwrap().sqrt_price_x96
     );
 }
 

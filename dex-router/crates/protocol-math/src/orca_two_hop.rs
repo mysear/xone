@@ -86,15 +86,15 @@ impl<'a> Pair<'a> {
                 return Err(err("ORCA_TWO_HOP_BANK_MISMATCH"));
             }
         }
-        if !xone_domain::unavailable_pool_reasons([one, two])?.is_empty() {
-            return Err(err("ORCA_TWO_HOP_POOL_UNAVAILABLE"));
-        }
         let output_asset = asset(first, !one_a);
         let input_asset = asset(second, two_a);
         if decimals(first, !one_a) != decimals(second, two_a)
             || output_asset.map(|a| &a.mint_data) != input_asset.map(|a| &a.mint_data)
         {
             return Err(err("ORCA_TWO_HOP_INTERMEDIATE_MINT_MISMATCH"));
+        }
+        if !xone_domain::unavailable_pool_reasons([one, two])?.is_empty() {
+            return Err(err("ORCA_TWO_HOP_POOL_UNAVAILABLE"));
         }
         let transfer_fee = output_asset
             .map(|a| a.transfer_fee(first.bank_epoch))

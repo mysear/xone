@@ -275,7 +275,7 @@ async fn moved_orca_windows_refetch_the_complete_scope_in_fresh_shards() {
     assert_eq!(snapshot.pools.len(), 16);
     assert_eq!(snapshot.source, "RPC_SAME_FINALIZED_CONTEXT_SHARDS");
     for pool in snapshot.pools {
-        let state = pool.orca_whirlpool.unwrap();
+        let state = pool.into_data().orca_whirlpool.unwrap();
         assert_eq!(state.bank_slot, 100);
         assert_eq!(
             state

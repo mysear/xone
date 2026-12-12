@@ -98,9 +98,12 @@ impl Api {
     }
     pub(crate) fn recovery_prometheus(&self) -> String {
         let mut result = String::new();
-        for configured in &self.config.config.chains {
-            let chain = &configured.key;
-            if let Ok(stats) = self.replica.quote_view_stats(chain) {
+        if let Ok(by_chain) = self.replica.quote_view_stats_by_chain() {
+            for configured in &self.config.config.chains {
+                let chain = &configured.key;
+                let Some(stats) = by_chain.get(chain) else {
+                    continue;
+                };
                 let _ = writeln!(
                     result,
                     "xone_quote_view_versions{{chain={chain:?}}} {}\n\

@@ -108,7 +108,7 @@ fn observation_threshold_old_tick_wrapping_and_ring_rollover() {
         s.observations[99].block_timestamp = s.bank_unix_timestamp as u32 - delta;
         s.observations[99].tick_cumulative = i64::MAX - 10;
         let q = raydium_clmm::quote_exact_in(&p, &amount(100000), true).unwrap();
-        let n = q.next_pool.raydium_clmm.unwrap();
+        let n = q.next_pool.into_data().raydium_clmm.unwrap();
         assert_eq!(n.observation_index, if delta >= 15 { 0 } else { 99 });
         assert_eq!(n.observation_recent_epoch, 4);
         if delta >= 15 {
@@ -121,7 +121,10 @@ fn observation_threshold_old_tick_wrapping_and_ring_rollover() {
                 (i64::MAX - 10).wrapping_add(64 * i64::from(delta))
             );
         } else {
-            assert_eq!(n.observations, p.raydium_clmm.unwrap().observations);
+            assert_eq!(
+                n.observations,
+                p.into_data().raydium_clmm.unwrap().observations
+            );
         }
     }
 }
@@ -129,10 +132,13 @@ fn observation_threshold_old_tick_wrapping_and_ring_rollover() {
 fn same_tick_keeps_uninitialized_observation_unchanged() {
     let p = pool();
     let q = raydium_clmm::quote_exact_in(&p, &amount(100), false).unwrap();
-    let n = q.next_pool.raydium_clmm.unwrap();
+    let n = q.next_pool.into_data().raydium_clmm.unwrap();
     assert_eq!(n.tick_current, 0);
     assert!(!n.observation_initialized);
-    assert_eq!(n.observations, p.raydium_clmm.unwrap().observations);
+    assert_eq!(
+        n.observations,
+        p.into_data().raydium_clmm.unwrap().observations
+    );
 }
 #[test]
 fn budgets_insufficient_proof_width_open_time_and_checked_transfers_reject() {
@@ -187,7 +193,7 @@ fn fees_floor_per_step_before_summing() {
         first.fee_amount * 120000 / 1000000 + second.fee_amount * 120000 / 1000000;
     let expected_fund = first.fee_amount * 40000 / 1000000 + second.fee_amount * 40000 / 1000000;
     let q = raydium_clmm::quote_exact_in(&p, &amount(7000000), true).unwrap();
-    let n = q.next_pool.raydium_clmm.unwrap();
+    let n = q.next_pool.into_data().raydium_clmm.unwrap();
     assert_eq!(
         (n.protocol_fees0, n.fund_fees0),
         (expected_protocol, expected_fund)
@@ -211,7 +217,7 @@ fn zero_liquidity_crosses_into_liquidity_without_spending_input() {
     further.liquidity_net = "0".into();
     s.tick_arrays[0].ticks.insert(0, further);
     let q = raydium_clmm::quote_exact_in(&p, &amount(100000), true).unwrap();
-    let n = q.next_pool.raydium_clmm.unwrap();
+    let n = q.next_pool.into_data().raydium_clmm.unwrap();
     assert!(q.amount_out > Amount::zero());
     assert!(n.tick_current < -128);
     assert_eq!(
@@ -229,7 +235,7 @@ fn saturating_observation_time_and_clock_u32_limit() {
     s.observation_initialized = true;
     s.observations[0].block_timestamp = u32::MAX;
     let q = raydium_clmm::quote_exact_in(&p, &amount(100000), true).unwrap();
-    let n = q.next_pool.raydium_clmm.unwrap();
+    let n = q.next_pool.into_data().raydium_clmm.unwrap();
     assert_eq!(n.observation_index, 0);
     assert_eq!(
         n.observations,
@@ -242,7 +248,8 @@ fn saturating_observation_time_and_clock_u32_limit() {
 fn current_bitmap_index_and_next_selection_use_all_sixteen_words() {
     for (index, left) in [(-511, true), (510, false)] {
         let mut p = pool();
-        let s = p.raydium_clmm.as_mut().unwrap();
+        let data = &mut *p;
+        let s = data.raydium_clmm.as_mut().unwrap();
         s.tick_spacing = 1;
         s.bitmap.fill(0);
         s.tick_current = index * 60 + 30;
@@ -250,7 +257,7 @@ fn current_bitmap_index_and_next_selection_use_all_sixteen_words() {
         let middle = s.tick_arrays[1].ticks[0].clone();
         for (i, a) in s.tick_arrays.iter_mut().enumerate() {
             a.start_tick_index = (index + i as i32 - 1) * 60;
-            a.address = test_array_pda(&p.pool_id, a.start_tick_index);
+            a.address = test_array_pda(&data.pool_id, a.start_tick_index);
             a.ticks.clear();
             if i == if left { 0 } else { 2 } {
                 let mut t = middle.clone();

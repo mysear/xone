@@ -237,8 +237,10 @@ fn settle(
             .ok_or_else(fail)?;
         }
     }
-    next.reserve0 = Amount(u64_at(&s.data(&s.vault, 165)?, 64).into());
-    next.reserve1 = Amount(u64_at(&s.data(&quote_vault, 165)?, 64).into());
+    (next.reserve0, next.reserve1) = (
+        Amount(u64_at(&s.data(&s.vault, 165)?, 64).into()),
+        Amount(u64_at(&s.data(&quote_vault, 165)?, 64).into()),
+    );
     next.validate()?;
     Ok(Swap {
         amount_out: Amount(output.into()),

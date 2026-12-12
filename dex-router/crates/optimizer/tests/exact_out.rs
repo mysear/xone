@@ -49,9 +49,10 @@ fn with_reserves(pool: &Pool, left: u64, right: u64) -> Pool {
     let mut pool = pool.clone();
     pool.reserve0 = Amount(left.into());
     pool.reserve1 = Amount(right.into());
-    let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
-    swap.raw_balance0 = pool.reserve0.clone();
-    swap.raw_balance1 = pool.reserve1.clone();
+    let data = &mut *pool;
+    let swap = data.v2.as_mut().unwrap().swap.as_mut().unwrap();
+    swap.raw_balance0 = data.reserve0.clone();
+    swap.raw_balance1 = data.reserve1.clone();
     pool
 }
 

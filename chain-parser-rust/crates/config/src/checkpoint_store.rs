@@ -252,6 +252,7 @@ mod tests {
             .unwrap()
             .config;
         cfg.service.name = "chain-parser-go".into();
+        cfg.api.quote_view_budget = None;
         cfg.service.role = "online".into();
         cfg.state.engine = "pebble".into();
         cfg.yellowstone.clear();

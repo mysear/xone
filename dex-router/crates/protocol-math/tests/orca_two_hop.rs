@@ -13,13 +13,20 @@ fn pools() -> (Pool, Pool) {
     let mut second = first.clone();
     second.pool_id = key(10);
     second.token0 = key(1);
-    let s = second.orca_whirlpool.as_mut().unwrap();
+    let data = &mut *second;
+    let s = data.orca_whirlpool.as_mut().unwrap();
     let pool_key = [10; 32];
     let program = xone_domain::orca::PROGRAM_ID;
     s.oracle = xone_domain::meteora::pda(&[b"oracle", &pool_key], program).unwrap();
     s.vault0 = key(12);
     s.vault1 = key(13);
-    s.adaptive.as_mut().unwrap().whirlpool = second.pool_id.clone();
+    // Reward mints may be shared, but their writable vaults belong to one pool.
+    for (slot, reward) in s.reward_infos.iter_mut().enumerate() {
+        if reward.initialized() {
+            reward.vault = key(14 + slot as u8);
+        }
+    }
+    s.adaptive.as_mut().unwrap().whirlpool = data.pool_id.clone();
     for array in &mut s.tick_arrays {
         array.address = xone_domain::meteora::pda(
             &[b"tick_array", &pool_key, array.start_tick_index.to_string().as_bytes()],
@@ -31,11 +38,7 @@ fn pools() -> (Pool, Pool) {
         .into_iter()
         .enumerate()
     {
-        let mint = if i == 0 {
-            &second.token0
-        } else {
-            &second.token1
-        };
+        let mint = if i == 0 { &data.token0 } else { &data.token1 };
         let token = token.as_mut().unwrap();
         let mut data = hex::decode(&token.vault_data).unwrap();
         data[..32].copy_from_slice(&xone_domain::raydium::validate_pubkey(mint).unwrap());
@@ -95,6 +98,20 @@ fn native_two_hop_prices_one_intermediate_transfer_and_preserves_vault_state() {
             assert!(direct.first.consumed_in < sequential.consumed_in);
         }
     }
+}
+
+#[test]
+fn native_two_hop_rejects_shared_writable_reward_vault() {
+    let (first, mut second) = pools();
+    orca_two_hop::validate_pair((&first, true), (&second, false)).unwrap();
+    second.orca_whirlpool.as_mut().unwrap().reward_infos[0].vault =
+        first.orca_whirlpool.as_ref().unwrap().reward_infos[0].vault.clone();
+    assert_eq!(
+        orca_two_hop::validate_pair((&first, true), (&second, false))
+            .unwrap_err()
+            .0,
+        "ORCA_TWO_HOP_POOL_UNAVAILABLE"
+    );
 }
 
 #[test]

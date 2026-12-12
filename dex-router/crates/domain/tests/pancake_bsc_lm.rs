@@ -72,7 +72,7 @@ fn bsc4_predecessor_scope_and_token_alias_are_errors_not_panics() {
             1 => state.flags.pop().map(|_| ()).unwrap(),
             2 => state.predecessors[2].flags.clear(),
             3 => state.predecessors[0].flags.push(state.flags[0].clone()),
-            4 => state.predecessors[0].address = bad.token0.clone(),
+            4 => state.predecessors[0].address = pool.token0.clone(),
             _ => state.predecessors[2].ticks[0].tick += 10,
         };
         assert!(bad.validate().is_err(), "mode {mode}");

@@ -23,7 +23,10 @@ fn weighted_is_distinct_and_rejects_other_parameters() {
             8 => q.fee_numerator = 999999999999,
             9 => q.fee_numerator = 100000000000000001,
             10 => q.adapter_version = "balancer-v2-stable2/stable-1".into(),
-            11 => std::mem::swap(&mut q.token0, &mut q.token1),
+            11 => {
+                let data = &mut *q;
+                std::mem::swap(&mut data.token0, &mut data.token1);
+            }
             12 => q.reserve0 = "5192296858534827628530496329220096".parse().unwrap(),
             13 => q.chain_key = "solana:localnet".into(),
             14 => q.fee_denominator = 1000000,
@@ -31,7 +34,7 @@ fn weighted_is_distinct_and_rejects_other_parameters() {
         };
         assert!(q.validate().is_err(), "mutation {i}");
     }
-    let s = p.weighted.unwrap();
+    let s = p.into_data().weighted.unwrap();
     let w = s.to_proto().unwrap();
     let back = xone_domain::weighted::WeightedState::from_proto(w.clone()).unwrap();
     assert_eq!(back, s);

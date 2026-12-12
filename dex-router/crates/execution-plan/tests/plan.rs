@@ -260,11 +260,11 @@ fn v3_quote_cannot_be_encoded_as_v2_router_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -313,11 +313,11 @@ fn singleton_quotes_cannot_be_encoded_as_v2_router_calldata() {
         )
         .unwrap();
         let context = Context {
-            chain_key: p.chain_key,
+            chain_key: p.chain_key.clone(),
             caller: p.token0.clone(),
             recipient: p.token1.clone(),
-            sell_token: p.token0,
-            buy_token: p.token1,
+            sell_token: p.token0.clone(),
+            buy_token: p.token1.clone(),
             slippage_bps: 50,
             deadline_ms: 2000,
         };
@@ -366,11 +366,11 @@ fn raydium_quote_cannot_be_encoded_as_evm_v2_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -413,11 +413,11 @@ fn orca_quote_cannot_be_encoded_as_evm_v2_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -460,11 +460,11 @@ fn rayclmm_quote_cannot_be_encoded_as_evm_v2_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -510,11 +510,11 @@ fn rayclmm_token_fee_quote_cannot_be_encoded_as_evm_v2_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -560,11 +560,11 @@ fn rayclmm_bitmap_quote_cannot_be_encoded_as_evm_v2_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -610,11 +610,11 @@ fn rayclmm_seed_quote_cannot_be_encoded_as_evm_v2_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -660,11 +660,11 @@ fn rayclmm_dynamic_quote_cannot_be_encoded_as_evm_v2_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -707,11 +707,11 @@ fn weighted_quote_cannot_be_encoded_as_v2_router_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };
@@ -761,11 +761,11 @@ fn weighted_static_quote_cannot_be_encoded_as_v2_router_calldata() {
     )
     .unwrap();
     let context = Context {
-        chain_key: p.chain_key,
+        chain_key: p.chain_key.clone(),
         caller: p.token0.clone(),
         recipient: p.token1.clone(),
-        sell_token: p.token0,
-        buy_token: p.token1,
+        sell_token: p.token0.clone(),
+        buy_token: p.token1.clone(),
         slippage_bps: 50,
         deadline_ms: 2000,
     };

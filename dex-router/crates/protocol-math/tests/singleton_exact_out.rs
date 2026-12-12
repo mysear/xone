@@ -152,7 +152,7 @@ fn advanced_singleton_uses_live_fee_and_preserves_native_pool_key() {
         let quote = quote.unwrap();
         assert_eq!(quote.amount_in.to_string(), case["requiredInput"]);
         let expected: Pool = serde_json::from_value(case["after"].clone()).unwrap();
-        advanced.snapshot.core = expected.singleton_cl.unwrap().core;
+        advanced.snapshot.core = expected.into_data().singleton_cl.unwrap().core;
         assert_eq!(quote.next_pool.singleton_advanced, Some(advanced));
     }
 }

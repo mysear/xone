@@ -485,15 +485,16 @@ pub(crate) fn quote_pool_exact_out(
 fn next_pool(pool: &Pool, balances: [BigUint; 2]) -> Result<Pool> {
     let [balance0, balance1] = balances;
     let mut next = pool.clone();
-    next.reserve0 = Amount::checked(balance0)?;
-    next.reserve1 = Amount::checked(balance1)?;
-    let state = next
+    let data = &mut *next;
+    data.reserve0 = Amount::checked(balance0)?;
+    data.reserve1 = Amount::checked(balance1)?;
+    let state = data
         .stable
         .as_mut()
         .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
     if state.raw_balances().is_some() {
-        state.raw_balance0 = Some(next.reserve0.clone());
-        state.raw_balance1 = Some(next.reserve1.clone());
+        state.raw_balance0 = Some(data.reserve0.clone());
+        state.raw_balance1 = Some(data.reserve1.clone());
     }
     Ok(next)
 }

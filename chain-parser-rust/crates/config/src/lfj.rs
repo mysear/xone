@@ -43,7 +43,7 @@ impl LfjConfig {
             max_bins: self.max_bins,
             max_steps: self.max_steps,
         };
-        let pool = Pool {
+        let pool = Pool::from(xone_domain::PoolData {
             meteora: None,
             pump: None,
             trident_constant_product: None,
@@ -73,7 +73,7 @@ impl LfjConfig {
             fee_denominator: p.fee_denominator,
             adapter_version: xone_domain::lfj::ADAPTER.into(),
             token_behavior: "standard".into(),
-        };
+        });
         pool.validate()
     }
 }

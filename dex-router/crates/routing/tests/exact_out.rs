@@ -463,9 +463,10 @@ fn full_order_fallback_survives_an_infeasible_small_probe() {
             .unwrap();
         prefix.reserve0 = "1000000".parse().unwrap();
         prefix.reserve1 = prefix.reserve0.clone();
-        let before = prefix.v2.as_mut().unwrap().swap.as_mut().unwrap();
-        before.raw_balance0 = prefix.reserve0.clone();
-        before.raw_balance1 = prefix.reserve1.clone();
+        let data = &mut *prefix;
+        let before = data.v2.as_mut().unwrap().swap.as_mut().unwrap();
+        before.raw_balance0 = data.reserve0.clone();
+        before.raw_balance1 = data.reserve1.clone();
         let all = vec![pool.clone(), prefix];
         let graph = Graph::build(&all).unwrap();
         let token_path = serde_json::json!([third, sell, buy]);

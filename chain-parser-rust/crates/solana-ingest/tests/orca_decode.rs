@@ -207,7 +207,7 @@ fn native_mint_requires_classic_metadata_native_flag_and_lamport_backing() {
     for dynamic in [false, true] {
         let mut f = Fixture::with_native(dynamic, true);
         let p = f.decode().unwrap();
-        assert_eq!(p.orca_whirlpool.unwrap().mint1_decimals, 9);
+        assert_eq!(p.into_data().orca_whirlpool.unwrap().mint1_decimals, 9);
         let v = f.accounts.get_mut(&f.pool.accounts[2]).unwrap();
         v.lamports = 10_000_999;
         assert!(f.decode().is_err());
@@ -270,7 +270,7 @@ fn all_tick_positions_and_dynamic_full_length_are_decoded() {
             put128(&mut a.data, off + 1, 0);
         }
         let p = f.decode().unwrap();
-        let s = p.orca_whirlpool.unwrap();
+        let s = p.into_data().orca_whirlpool.unwrap();
         assert_eq!(s.tick_arrays[1].ticks.len(), 88);
         assert_eq!(s.tick_arrays[1].ticks[87].tick, 5568);
     }
@@ -319,7 +319,7 @@ fn boundary_arrays_seven_arrays_and_left_cross_tick_price_relationship() {
             };
             put128(d, 65, price);
             let p = f.decode().unwrap();
-            assert_eq!(p.orca_whirlpool.unwrap().tick_current_index, tick);
+            assert_eq!(p.into_data().orca_whirlpool.unwrap().tick_current_index, tick);
         }
     }
 }

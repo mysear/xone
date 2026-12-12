@@ -236,6 +236,7 @@ fn breaker_profile_requires_exact_current_pow_view_before_pricing() {
     assert_eq!(actual.next_pool.protocol, PROTOCOL);
     assert!(actual
         .next_pool
+        .into_data()
         .multi_asset
         .unwrap()
         .managed_v2

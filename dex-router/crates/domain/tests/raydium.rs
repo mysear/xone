@@ -6,7 +6,7 @@ fn pool() -> Pool {
 fn raydium_creator_metadata_and_net_reserves_are_strict() {
     let p = pool();
     p.validate().unwrap();
-    let state = p.raydium_cpmm.unwrap();
+    let state = p.into_data().raydium_cpmm.unwrap();
     assert_eq!(
         RaydiumCPMMState::from_proto(state.to_proto().unwrap()).unwrap(),
         state

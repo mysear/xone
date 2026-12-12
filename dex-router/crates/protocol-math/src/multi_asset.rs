@@ -145,8 +145,10 @@ fn quote_composable_v6_bpt(
     v6.collector_bpt = Amount::checked(
         &v6.collector_bpt.0 + out.protocol_bpt_before_swap + out.protocol_bpt_after_swap,
     )?;
-    next_pool.reserve0 = state.assets[0].balance.clone();
-    next_pool.reserve1 = state.assets[1].balance.clone();
+    (next_pool.reserve0, next_pool.reserve1) = (
+        state.assets[0].balance.clone(),
+        state.assets[1].balance.clone(),
+    );
     next_pool.validate()?;
     Ok(Swap {
         amount_out: Amount::checked(out.amount_out)?,
@@ -177,7 +179,11 @@ fn validate_curve_meta_virtual_price(
     else {
         return Ok(());
     };
-    let balances: Vec<_> = base.balances.iter().map(|balance| balance.0.clone()).collect();
+    let balances: Vec<_> = base
+        .balances
+        .iter()
+        .map(|balance| balance.0.clone())
+        .collect();
     let rates: Vec<_> = base.rates.iter().map(|rate| rate.0.clone()).collect();
     let derived = crate::curve_multi::base_virtual_price(
         &balances,
@@ -317,8 +323,10 @@ fn apply_meta_underlying(
         meta.admin_balances[index] = Amount(admin);
         state.assets[index].balance = Amount(balance);
     }
-    next_pool.reserve0 = state.assets[0].balance.clone();
-    next_pool.reserve1 = state.assets[1].balance.clone();
+    (next_pool.reserve0, next_pool.reserve1) = (
+        state.assets[0].balance.clone(),
+        state.assets[1].balance.clone(),
+    );
     next_pool.validate()?;
     Ok(Swap {
         consumed_in: Amount::checked(quote.amount_in)?,
@@ -549,8 +557,10 @@ pub fn quote_exact_in_tokens(
                 .into_iter()
                 .map(Amount::checked)
                 .collect::<Result<_>>()?;
-            next_pool.reserve0 = next.assets[0].balance.clone();
-            next_pool.reserve1 = next.assets[1].balance.clone();
+            (next_pool.reserve0, next_pool.reserve1) = (
+                next.assets[0].balance.clone(),
+                next.assets[1].balance.clone(),
+            );
             next_pool.validate()?;
             return Ok(Swap {
                 amount_out: Amount::checked(q.amount_out)?,
@@ -600,8 +610,10 @@ pub fn quote_exact_in_tokens(
             }
             m.stored_balances[j] = Amount::checked(&m.stored_balances[j].0 - &q.amount_out)?;
             m.admin_balances[j] = Amount::checked(&m.admin_balances[j].0 + q.admin_fee_amount)?;
-            next_pool.reserve0 = next.assets[0].balance.clone();
-            next_pool.reserve1 = next.assets[1].balance.clone();
+            (next_pool.reserve0, next_pool.reserve1) = (
+                next.assets[0].balance.clone(),
+                next.assets[1].balance.clone(),
+            );
             next_pool.validate()?;
             return Ok(Swap {
                 amount_out: Amount::checked(q.amount_out)?,
@@ -684,8 +696,10 @@ pub fn quote_exact_in_tokens(
                 .collect::<Result<_>>()?;
             state.last_d_packed = Amount::checked(q.next_state.last_d_packed)?;
             state.ma_last_time = Amount::checked(q.next_state.ma_last_time)?;
-            next_pool.reserve0 = next.assets[0].balance.clone();
-            next_pool.reserve1 = next.assets[1].balance.clone();
+            (next_pool.reserve0, next_pool.reserve1) = (
+                next.assets[0].balance.clone(),
+                next.assets[1].balance.clone(),
+            );
             next_pool.validate()?;
             return Ok(Swap {
                 amount_out: Amount::checked(q.amount_out)?,
@@ -733,8 +747,10 @@ pub fn quote_exact_in_tokens(
         fees.protocol_collector_balance =
             Amount::checked(next_fee_state.protocol_collector_balance)?;
     }
-    next_pool.reserve0 = state.assets[0].balance.clone();
-    next_pool.reserve1 = state.assets[1].balance.clone();
+    (next_pool.reserve0, next_pool.reserve1) = (
+        state.assets[0].balance.clone(),
+        state.assets[1].balance.clone(),
+    );
     next_pool.validate()?;
     Ok(Swap {
         amount_out: Amount::checked(out)?,
@@ -871,8 +887,10 @@ pub fn quote_exact_out_tokens(
             .collect::<Result<_>>()?;
         state.last_d_packed = Amount::checked(q.next_state.last_d_packed)?;
         state.ma_last_time = Amount::checked(q.next_state.ma_last_time)?;
-        next_pool.reserve0 = next.assets[0].balance.clone();
-        next_pool.reserve1 = next.assets[1].balance.clone();
+        (next_pool.reserve0, next_pool.reserve1) = (
+            next.assets[0].balance.clone(),
+            next.assets[1].balance.clone(),
+        );
         next_pool.validate()?;
         return Ok(Swap {
             amount_out: output.clone(),
@@ -1042,8 +1060,10 @@ pub fn quote_exact_out_tokens(
         m.stored_balances[j] = Amount::checked(&m.stored_balances[j].0 - &output.0)?;
         m.admin_balances[j] = Amount::checked(&m.admin_balances[j].0 + admin_fee_amount)?;
     }
-    next_pool.reserve0 = next.assets[0].balance.clone();
-    next_pool.reserve1 = next.assets[1].balance.clone();
+    (next_pool.reserve0, next_pool.reserve1) = (
+        next.assets[0].balance.clone(),
+        next.assets[1].balance.clone(),
+    );
     next_pool.validate()?;
     Ok(Swap {
         amount_out: output.clone(),

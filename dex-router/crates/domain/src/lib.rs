@@ -2,7 +2,7 @@ use num_bigint::BigUint;
 use num_traits::Zero;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, ops::{Deref, DerefMut}, str::FromStr, sync::Arc};
 
 pub fn valid_route_search_budget(
     max_hops: usize,
@@ -250,9 +250,46 @@ pub struct SnapshotRef {
     pub owner_service: String,
     pub owner_assignment_version: u64,
 }
+/// A pool snapshot shared across immutable views. The first write through
+/// a cloned handle detaches the entire state, including protocol payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pool(Arc<PoolData>);
+
+impl From<PoolData> for Pool {
+    fn from(data: PoolData) -> Self {
+        Self(Arc::new(data))
+    }
+}
+
+impl Deref for Pool {
+    type Target = PoolData;
+
+    fn deref(&self) -> &PoolData {
+        &self.0
+    }
+}
+
+impl DerefMut for Pool {
+    fn deref_mut(&mut self) -> &mut PoolData {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Serialize for Pool {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Pool {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        PoolData::deserialize(d).map(Self::from)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Pool {
+#[serde(rename = "Pool", deny_unknown_fields)]
+pub struct PoolData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trident_constant_product: Option<trident::TridentState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +339,20 @@ pub struct Pool {
     pub token_behavior: String,
 }
 impl Pool {
+    pub fn into_data(self) -> PoolData {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Allocation identity for counting live snapshots. Do not persist it
+    /// beyond the lifetime of the backing allocation.
+    pub fn storage_id(&self) -> *const PoolData {
+        Arc::as_ptr(&self.0)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_v2_complete()?;
         if [

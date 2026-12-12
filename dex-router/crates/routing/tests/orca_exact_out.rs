@@ -128,18 +128,25 @@ fn orca_native_pair_competes_with_sequential_swaps_in_both_candidate_searches() 
     let key = |byte| meteora::key(&[byte; 32], 0);
     second.pool_id = key(10);
     second.token0 = key(1);
-    let state = second.orca_whirlpool.as_mut().unwrap();
+    let data = &mut *second;
+    let state = data.orca_whirlpool.as_mut().unwrap();
     state
         .adaptive
         .as_mut()
         .unwrap()
         .whirlpool
-        .clone_from(&second.pool_id);
+        .clone_from(&data.pool_id);
     let pool_key = [10; 32];
     let program = xone_domain::orca::PROGRAM_ID;
     state.oracle = xone_domain::meteora::pda(&[b"oracle", &pool_key], program).unwrap();
     state.vault0 = key(12);
     state.vault1 = key(13);
+    // Reward mints may be shared, but their writable vaults belong to one pool.
+    for (slot, reward) in state.reward_infos.iter_mut().enumerate() {
+        if reward.initialized() {
+            reward.vault = key(14 + slot as u8);
+        }
+    }
     for array in &mut state.tick_arrays {
         array.address = xone_domain::meteora::pda(
             &[b"tick_array", &pool_key, array.start_tick_index.to_string().as_bytes()],
@@ -153,8 +160,16 @@ fn orca_native_pair_competes_with_sequential_swaps_in_both_candidate_searches() 
         .vault_data
         .replace_range(64..128, &"0a".repeat(32));
 
+    let mut conflict = second.clone();
+    conflict.orca_whirlpool.as_mut().unwrap().reward_infos[0].vault =
+        first.orca_whirlpool.as_ref().unwrap().reward_infos[0].vault.clone();
+    let excluded = xone_domain::unavailable_pool_reasons([&first, &conflict]).unwrap();
+    for pool in [&first, &conflict] {
+        assert_eq!(excluded[&pool.pool_id], "SOLANA_POOL_ACCOUNT_CONFLICT");
+    }
     let pools = [first, second];
     let graph = Graph::build(&pools).unwrap();
+    assert!(graph.excluded_pools.is_empty(), "{:?}", graph.excluded_pools);
     let budget = Budget {
         split_parts: 1,
         max_hops: 2,

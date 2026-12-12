@@ -138,7 +138,7 @@ fn protocol_owed_and_fee_growth_wrap_at_original_widths() {
     s.protocol_fee_owed0 = u64::MAX - 50;
     s.fee_growth_global0 = u128::MAX.to_string().parse().unwrap();
     let q = orca::quote_exact_in(&p, &amount(100000), true).unwrap();
-    let n = q.next_pool.orca_whirlpool.unwrap();
+    let n = q.next_pool.into_data().orca_whirlpool.unwrap();
     assert_eq!(n.protocol_fee_owed0, 24); // floor(300 * 2500/10000) = 75
     assert_eq!(
         n.fee_growth_global0,

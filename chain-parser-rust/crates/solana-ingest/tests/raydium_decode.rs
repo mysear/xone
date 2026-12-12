@@ -121,7 +121,7 @@ fn observation_scope_preserves_legacy_archives_and_decodes_the_native_ring() {
             lamports: 1,
         },
     );
-    let creator = f.decode().unwrap().raydium_cpmm.unwrap().observation.unwrap();
+    let creator = f.decode().unwrap().into_data().raydium_cpmm.unwrap().observation.unwrap();
     assert_eq!(
         (creator.index, creator.entries.len(), creator.last_update_timestamp),
         (99, 100, 990)
@@ -136,14 +136,14 @@ fn observation_scope_preserves_legacy_archives_and_decodes_the_native_ring() {
     f.accounts.get_mut(&f.pool.accounts[3]).unwrap().data[108..].fill(0);
     f.chain.pools[0] = f.pool.clone();
     assert!(!required_scope(&f.chain).unwrap().contains(&observation));
-    assert!(f.decode().unwrap().raydium_cpmm.unwrap().observation.is_none());
+    assert!(f.decode().unwrap().into_data().raydium_cpmm.unwrap().observation.is_none());
 
     f.pool.raydium_cpmm.as_mut().unwrap().capture_observation = true;
     f.chain.pools[0] = f.pool.clone();
     assert!(required_scope(&f.chain).unwrap().contains(&observation));
     assert!(f.decode().is_err());
     f.accounts.get_mut(&observation).unwrap().data[4043..].fill(0);
-    let legacy = f.decode().unwrap().raydium_cpmm.unwrap().observation.unwrap();
+    let legacy = f.decode().unwrap().into_data().raydium_cpmm.unwrap().observation.unwrap();
     assert_eq!(legacy.last_update_timestamp, 0);
     assert_eq!(legacy.entries, creator.entries);
 }
@@ -184,7 +184,7 @@ fn creator_modes_disable_flag_and_creation_gate_preserve_existing_ledgers() {
             f.data(0)[390] = enabled;
             f.data(3)[9] = 1;
             let p = f.decode().unwrap();
-            let s = p.raydium_cpmm.unwrap();
+            let s = p.raydium_cpmm.as_ref().unwrap();
             assert_eq!(s.creator_fee_on, mode as u32);
             assert_eq!(s.creator_fee_enabled, enabled == 1);
             assert_eq!(s.creator_fees0, 13);

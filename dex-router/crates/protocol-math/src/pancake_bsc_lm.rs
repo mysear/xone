@@ -26,6 +26,7 @@ fn quote(parent: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<c
     let mut next = before.clone();
     next.ledger = swap
         .next_pool
+        .into_data()
         .pancake_lm
         .ok_or_else(|| err("BSC4_ARITHMETIC_LEDGER"))?;
     next.ledger.pool_template_sha256 = before.ledger.pool_template_sha256.clone();

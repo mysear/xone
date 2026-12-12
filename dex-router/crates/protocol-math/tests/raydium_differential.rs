@@ -35,7 +35,7 @@ fn unchanged_raydium_program_matches_amounts_raw_ledgers_and_net_poststate() {
             "{name} reserve1"
         );
         assert_eq!(
-            serde_json::to_value(q.next_pool.raydium_cpmm.unwrap()).unwrap(),
+            serde_json::to_value(q.next_pool.into_data().raydium_cpmm.unwrap()).unwrap(),
             e["raydium_cpmm"],
             "{name} raw/ledger/state"
         );

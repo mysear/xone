@@ -77,9 +77,9 @@ fn adaptive() -> Fixture {
 fn initialized_oracle_is_parsed_only_for_its_own_adaptive_version() {
     let f = adaptive();
     let p = orca::decode_orca_whirlpool(&f.chain, &f.pool, &f.accounts, 100).unwrap();
-    let s = p.orca_whirlpool.unwrap();
+    let s = p.orca_whirlpool.as_ref().unwrap();
     assert_eq!(s.fee_tier_index, 65);
-    let a = s.adaptive.unwrap();
+    let a = s.adaptive.as_ref().unwrap();
     assert_eq!(a.whirlpool, p.pool_id);
     assert_eq!(a.filter_period, 10);
     assert_eq!(a.volatility_reference, 20000);

@@ -2093,6 +2093,7 @@ mod tests {
             pools[1].reserve0 = Amount(2_000_000u32.into());
             pools[1].reserve1 = Amount(4_000_000u32.into());
             for pool in &mut pools {
+                let pool = &mut **pool;
                 let state = pool.stable.as_mut().unwrap();
                 state.raw_balance0 = Some(pool.reserve0.clone());
                 state.raw_balance1 = Some(pool.reserve1.clone());
@@ -2190,9 +2191,10 @@ mod tests {
         for protocol in ["aerodrome-v2-volatile", "velodrome-v2-volatile"] {
             let mut pool = volatile_pool(protocol);
             for raw in [999_999u32, 1_000_001] {
-                let state = pool.stable.as_mut().unwrap();
+                let data = &mut *pool;
+                let state = data.stable.as_mut().unwrap();
                 state.raw_balance0 = Some(Amount(raw.into()));
-                state.raw_balance1 = Some(pool.reserve1.clone());
+                state.raw_balance1 = Some(data.reserve1.clone());
                 for direction in [true, false] {
                     assert!(step_rate(&pool, &edge(&pool, direction)).is_none());
                 }

@@ -479,7 +479,7 @@ pub fn decode_raydium_clmm(
             supports_orders(&p.protocol),
         )?);
     }
-    let pool = Pool {
+    let pool = Pool::from(xone_domain::PoolData {
         trident_constant_product: None,
         pancake_bsc_lm: None,
         pancake_lm: None,
@@ -512,7 +512,7 @@ pub fn decode_raydium_clmm(
             .adapter
             .into(),
         token_behavior: "standard".into(),
-    };
+    });
     pool.validate()?;
     Ok(pool)
 }

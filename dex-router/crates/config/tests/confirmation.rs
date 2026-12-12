@@ -58,6 +58,7 @@ fn evm_confirmation_policy_rejects_historical_pending_and_unknown_tags() {
     .unwrap();
     // Validate the public Go service configuration shape in either standalone compiler.
     snapshot.config.service.name = "chain-parser-go".into();
+    snapshot.config.api.quote_view_budget = None;
     snapshot.config.state.engine = "pebble".into();
     snapshot.config.chains = vec![xone_config::Chain {
         key: "evm:31337".into(),

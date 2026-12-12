@@ -37,9 +37,10 @@ fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavai
             pool.token1 = address(second);
             pool.reserve0 = Amount(3_000_000u32.into());
             pool.reserve1 = pool.reserve0.clone();
-            let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
-            swap.raw_balance0 = pool.reserve0.clone();
-            swap.raw_balance1 = pool.reserve1.clone();
+            let data = &mut *pool;
+            let swap = data.v2.as_mut().unwrap().swap.as_mut().unwrap();
+            swap.raw_balance0 = data.reserve0.clone();
+            swap.raw_balance1 = data.reserve1.clone();
             pool
         }).collect();
     let graph = Graph::build(&pools).unwrap();

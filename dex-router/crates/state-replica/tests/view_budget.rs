@@ -100,6 +100,66 @@ fn unchanged_bank_shares_storage_and_refresh_replaces_only_metadata() {
 }
 
 #[test]
+fn reordered_commit_shares_only_equal_pools_and_keeps_the_old_order_immutable() {
+    let r = replica(limits());
+    let old = r.quote_view(A).unwrap();
+    let mut s = snapshot(A);
+    assert!(!s.pools[0].shares_storage(&old.pools[0]));
+    s.pools.reverse();
+    s.pools[0].reserve0 = "2200000".parse().unwrap();
+    publish(&r, &mut s, "BLOCK_COMMIT");
+    let new = r.quote_view(A).unwrap();
+    assert_eq!(*new.pools, s.pools);
+    assert_eq!(*old.pools, snapshot(A).pools);
+    for (i, (before, after)) in old.pools.iter().rev().zip(new.pools.iter()).enumerate() {
+        assert_eq!(before.pool_id, after.pool_id);
+        assert_eq!(before.shares_storage(after), i != 0);
+    }
+    s.pools[0].reserve0 = "2300000".parse().unwrap();
+    assert_eq!(new.pools[0].reserve0.to_string(), "2200000");
+}
+
+#[test]
+fn a_partial_update_charges_only_one_new_payload_and_releases_the_old_one() {
+    let r = replica(limits());
+    let h = r.quote_view(A).unwrap();
+    let mut s = snapshot(A);
+    s.pools[0].reserve0 = "1100000".parse().unwrap();
+    publish(&r, &mut s, "BLOCK_COMMIT");
+    let next = r.quote_view(A).unwrap();
+    let partial = r.quote_view_stats(A).unwrap().chain_bytes;
+    drop(h);
+    let single = r.quote_view_stats(A).unwrap().chain_bytes;
+    assert!(partial > single);
+
+    // Keep topology, metadata lengths and encoded reserve lengths constant.
+    // Replacing all pools must additionally charge the other three payloads.
+    let full = replica(limits());
+    let original = full.quote_view(A).unwrap();
+    let mut all = snapshot(A);
+    for pool in &mut all.pools {
+        pool.reserve0 = "1100000".parse().unwrap();
+    }
+    publish(&full, &mut all, "BLOCK_COMMIT");
+    let replaced = full.quote_view(A).unwrap();
+    let extra: usize = all.pools[1..]
+        .iter()
+        .map(|p| {
+            std::mem::size_of::<xone_domain::PoolData>() + serde_json::to_vec(p).unwrap().len()
+        })
+        .sum();
+    assert_eq!(
+        full.quote_view_stats(A).unwrap().chain_bytes,
+        partial + extra
+    );
+    drop(original);
+    assert_eq!(full.quote_view_stats(A).unwrap().chain_bytes, single);
+    drop((next, replaced));
+    assert_eq!(r.quote_view_stats(A).unwrap().chain_bytes, 0);
+    assert_eq!(full.quote_view_stats(A).unwrap().chain_bytes, 0);
+}
+
+#[test]
 fn slow_quotes_cannot_block_publication_or_keep_revoked_banks_valid() {
     let r = replica(QuoteViewBudget {
         per_chain_views: 2,
@@ -163,6 +223,42 @@ fn concurrent_readers_charge_one_version_and_final_release_reopens_global_capaci
     let stats = r.quote_view_stats(A).unwrap();
     assert_eq!((stats.total_bytes, stats.total_views), (0, 0));
     assert!(r.quote_view(B).unwrap().is_valid());
+}
+
+#[test]
+fn one_scrape_reports_chain_local_sharing_and_consistent_global_totals() {
+    let r = replica(QuoteViewBudget {
+        total_views: 3,
+        ..limits()
+    });
+    let first = r.quote_view(A).unwrap();
+    let mut s = snapshot(A);
+    s.pools[0].reserve0 = "1100000".parse().unwrap();
+    publish(&r, &mut s, "BLOCK_COMMIT");
+    let second = r.quote_view(A).unwrap();
+    let a_bytes = r.quote_view_stats(A).unwrap().chain_bytes;
+    let other = r.quote_view(B).unwrap();
+    publish(&r, &mut snapshot(B), "BLOCK_COMMIT");
+    assert_eq!(r.quote_view(B).unwrap_err().0, EXHAUSTED);
+    let both = r.quote_view_stats_by_chain().unwrap();
+    assert_eq!(both.len(), 2);
+    for chain in [A, B] {
+        assert_eq!(both[chain], r.quote_view_stats(chain).unwrap());
+        assert_eq!(both[chain].total_views, 3);
+        assert_eq!(both[chain].total_bytes, a_bytes + both[B].chain_bytes);
+        assert_eq!(both[chain].total_rejected, 1);
+    }
+    assert_eq!(both[A].chain_bytes, a_bytes);
+    assert_eq!(both[A].chain_rejected, 0);
+    assert_eq!(both[B].chain_rejected, 1);
+    drop((first, second));
+    let idle = r.quote_view_stats_by_chain().unwrap();
+    assert_eq!(idle[A].chain_bytes, 0);
+    assert_eq!(idle[A].total_bytes, both[B].chain_bytes);
+    assert_eq!(idle[B].chain_views, 1);
+    assert_eq!(idle[B].chain_bytes, both[B].chain_bytes);
+    drop(other);
+    assert_eq!(r.quote_view_stats_by_chain().unwrap()[B].total_bytes, 0);
 }
 
 #[test]

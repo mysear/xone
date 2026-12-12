@@ -77,10 +77,11 @@ fn spl_token_vault_overflow_cannot_report_a_full_swap() {
 
 fn observation_pool(legacy: bool) -> Pool {
     let mut pool = pool();
-    let state = pool.raydium_cpmm.as_mut().unwrap();
+    let data = &mut *pool;
+    let state = data.raydium_cpmm.as_mut().unwrap();
     if legacy {
-        pool.protocol = xone_domain::raydium::LEGACY_PROFILE.into();
-        pool.adapter_version = xone_domain::raydium::LEGACY_ADAPTER.into();
+        data.protocol = xone_domain::raydium::LEGACY_PROFILE.into();
+        data.adapter_version = xone_domain::raydium::LEGACY_ADAPTER.into();
         state.creator_fee_rate = 0;
         state.creator_fee_share_rate = 0;
         state.creator_fee_on = 0;

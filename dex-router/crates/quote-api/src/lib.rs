@@ -431,11 +431,29 @@ fn state_url_in_scope(path: &str, base: &str) -> bool {
 
 impl Api {
     pub fn new(config: ConfigSnapshot) -> Result<Self> {
-        Self::with_quote_view_budget(config, QuoteViewBudget::default())
+        let limits = config
+            .config
+            .api
+            .quote_view_budget
+            .ok_or_else(|| err("QUOTE_VIEW_BUDGET_REQUIRED"))?;
+        let budget = QuoteViewBudget {
+            per_chain_views: limits.per_chain_views,
+            total_views: limits.total_views,
+            per_chain_bytes: limits.per_chain_bytes,
+            total_bytes: limits.total_bytes,
+        };
+        Self::with_quote_view_budget(config, budget)
     }
 
     pub fn with_quote_view_budget(config: ConfigSnapshot, budget: QuoteViewBudget) -> Result<Self> {
         config.config.validate("dex-router")?;
+        xone_config::QuoteViewBudgetConfig {
+            per_chain_views: budget.per_chain_views,
+            total_views: budget.total_views,
+            per_chain_bytes: budget.per_chain_bytes,
+            total_bytes: budget.total_bytes,
+        }
+        .validate()?;
         let owner_state_control = state_control::owner_endpoints(&config)?;
         let journal = &config.config.journal;
         let mtls_client = |tls: Option<&xone_config::TlsFiles>| {

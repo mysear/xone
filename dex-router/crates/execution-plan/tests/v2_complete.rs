@@ -64,7 +64,7 @@ fn fixture(c: &Value) -> (Plan, Vec<Pool>, ExecutorIdentity) {
         owner_assignment_version: 1,
     };
     let context = Context {
-        chain_key: pool.chain_key,
+        chain_key: pool.chain_key.clone(),
         caller: c["transaction"]["from"].as_str().unwrap().into(),
         recipient: c["recipient"].as_str().unwrap().into(),
         sell_token: c["token_in"].as_str().unwrap().into(),

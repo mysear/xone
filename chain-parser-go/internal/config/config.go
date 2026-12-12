@@ -90,20 +90,27 @@ type State struct {
 	Path   string `json:"path"`
 }
 type API struct {
-	TransactionSubmissionEnabled bool     `json:"transaction_submission_enabled,omitempty"`
-	TransactionReceiptJournal    string   `json:"transaction_receipt_journal,omitempty"`
-	TransactionSubmissionChains  []string `json:"transaction_submission_chains,omitempty"`
-	TransactionMaxPending        uint16   `json:"transaction_max_pending,omitempty"`
-	SolanaRuntimeManifest        string   `json:"solana_runtime_manifest,omitempty"`
-	Listen                       string   `json:"listen"`
-	AuthToken                    string   `json:"auth_token,omitempty"`
-	CORSAllowedOrigins           []string `json:"cors_allowed_origins,omitempty"`
-	MaxBody                      int      `json:"max_body_bytes"`
-	RPM                          uint64   `json:"requests_per_minute"`
-	QuoteTimeoutMS               uint64   `json:"quote_timeout_ms"`
-	QuoteConcurrency             int      `json:"quote_concurrency"`
-	TLS                          *APITLS  `json:"tls,omitempty"`
-	StateControlListen           string   `json:"state_control_listen,omitempty"`
+	TransactionSubmissionEnabled bool             `json:"transaction_submission_enabled,omitempty"`
+	TransactionReceiptJournal    string           `json:"transaction_receipt_journal,omitempty"`
+	TransactionSubmissionChains  []string         `json:"transaction_submission_chains,omitempty"`
+	TransactionMaxPending        uint16           `json:"transaction_max_pending,omitempty"`
+	SolanaRuntimeManifest        string           `json:"solana_runtime_manifest,omitempty"`
+	Listen                       string           `json:"listen"`
+	AuthToken                    string           `json:"auth_token,omitempty"`
+	CORSAllowedOrigins           []string         `json:"cors_allowed_origins,omitempty"`
+	MaxBody                      int              `json:"max_body_bytes"`
+	RPM                          uint64           `json:"requests_per_minute"`
+	QuoteTimeoutMS               uint64           `json:"quote_timeout_ms"`
+	QuoteConcurrency             int              `json:"quote_concurrency"`
+	QuoteViewBudget              *QuoteViewBudget `json:"quote_view_budget,omitempty"`
+	TLS                          *APITLS          `json:"tls,omitempty"`
+	StateControlListen           string           `json:"state_control_listen,omitempty"`
+}
+type QuoteViewBudget struct {
+	PerChainViews uint64 `json:"per_chain_views"`
+	TotalViews    uint64 `json:"total_views"`
+	PerChainBytes uint64 `json:"per_chain_bytes"`
+	TotalBytes    uint64 `json:"total_bytes"`
 }
 type APITLS struct {
 	CAFile   string `json:"ca_file"`
@@ -562,6 +569,9 @@ func Load(path, expected string) (*Snapshot, error) {
 		}
 		if api, ok := value.(map[string]any); ok {
 			for key, field := range api {
+				if strings.EqualFold(key, "quote_view_budget") && expected != "dex-router" {
+					return nil, errors.New("CONFIG_SCHEMA_MISMATCH")
+				}
 				if strings.EqualFold(key, "tls") && field == nil {
 					return nil, errors.New("API_TLS_PROFILE")
 				}
@@ -753,6 +763,13 @@ func (c Config) Validate(expected string) error {
 		return invalid()
 	}
 	if expected == "dex-router" {
+		b := c.API.QuoteViewBudget
+		if b == nil {
+			return errors.New("QUOTE_VIEW_BUDGET_REQUIRED")
+		}
+		if b.PerChainViews == 0 || b.PerChainViews > b.TotalViews || b.PerChainBytes == 0 || b.PerChainBytes > b.TotalBytes {
+			return errors.New("QUOTE_VIEW_BUDGET_INVALID")
+		}
 		routing := c.Routing
 		if routing.MaxTouchedTicks != nil && *routing.MaxTouchedTicks == 0 ||
 			routing.MaxPoolsPerHop != nil && *routing.MaxPoolsPerHop == 0 ||
@@ -760,6 +777,8 @@ func (c Config) Validate(expected string) error {
 				(*routing.MaxAllocationEvaluations == 0 || *routing.MaxAllocationEvaluations > 1_000_000) {
 			return invalid()
 		}
+	} else if c.API.QuoteViewBudget != nil {
+		return invalid()
 	}
 	if expected == "dex-router" && c.Simulation.Backend != "disabled" && c.Simulation.Backend != "evm-rpc" && c.Simulation.Backend != "revm-fixture" {
 		return invalid()

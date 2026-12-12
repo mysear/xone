@@ -101,7 +101,7 @@ fn manager_currency_dependencies_and_source_time_are_bound_across_physical_pools
     let b = second.infinity_bin.as_mut().unwrap();
     b.bin_step = 2;
     b.parameters = format!("0x{:064x}", 2 << 16);
-    b.pool_id = b.key_id(&second.token0, &second.token1).unwrap();
+    b.pool_id = b.key_id(&snapshot.pools[0].token0, &snapshot.pools[0].token1).unwrap();
     second.pool_id = format!("{}/{}", b.manager, b.pool_id);
     second.validate().unwrap();
     snapshot.pools.push(second);
@@ -142,7 +142,7 @@ fn original_manager_projected_banks_validate_and_roundtrip_every_shared_currency
         xone_domain::validate_pool_dependencies(pools.iter()).unwrap();
         for p in pools {
             p.validate().unwrap();
-            let state = p.infinity_bin.unwrap();
+            let state = p.into_data().infinity_bin.unwrap();
             assert_eq!(
                 xone_domain::infinity_bin::InfinityBinState::from_proto(state.to_proto().unwrap())
                     .unwrap(),

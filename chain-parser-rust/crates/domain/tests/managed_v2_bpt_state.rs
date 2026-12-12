@@ -74,7 +74,7 @@ fn bpt_profile_is_separate_and_requires_schedule_and_complete_control_state() {
 fn required_json_scalars_and_amounts_cannot_be_null_absent_or_unknown() {
     let p = fixture();
     let value =
-        serde_json::to_value(p.multi_asset.unwrap().managed_v2.unwrap().bpt.unwrap()).unwrap();
+        serde_json::to_value(p.into_data().multi_asset.unwrap().managed_v2.unwrap().bpt.unwrap()).unwrap();
     for key in [
         "join_exit_enabled",
         "minimum_bpt_locked",

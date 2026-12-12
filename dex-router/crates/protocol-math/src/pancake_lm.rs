@@ -133,6 +133,7 @@ fn settle_state(
     reward(&mut next)?;
     let core = q
         .next_pool
+        .into_data()
         .v3
         .ok_or_else(|| err("PANCAKE_LM_CORE_REQUIRED"))?;
     let raw = if zero {

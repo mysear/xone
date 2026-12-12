@@ -1406,7 +1406,7 @@ pub fn decode_cpmm_at(
                 .ok_or_else(|| err("FEE_OVERFLOW"))?,
         )
         .ok_or_else(|| err("RESERVE_UNDERFLOW"))?;
-    Ok(xone_domain::Pool {
+    Ok(xone_domain::Pool::from(xone_domain::PoolData {
         trident_constant_product: None,
         pancake_bsc_lm: None,
         pancake_lm: None,
@@ -1436,7 +1436,7 @@ pub fn decode_cpmm_at(
         fee_denominator: 1_000_000,
         adapter_version: "raydium-cpmm/archive-v1".into(),
         token_behavior: "standard".into(),
-    })
+    }))
 }
 pub fn skipped_slots(
     from: u64,

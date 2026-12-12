@@ -7,10 +7,11 @@ pub(super) fn pool(right_tick: i32) -> Pool {
         "../../../../test/contracts/rayclmm-state.json"
     ))
     .unwrap();
-    let state = pool.raydium_clmm.as_mut().unwrap();
+    let data = &mut *pool;
+    let state = data.raydium_clmm.as_mut().unwrap();
     // These amounts probe a shallow, zero-fee-balance pool with two initialized ticks.
     // Keep the generated deployment identity and derive PDAs for this test's arrays.
-    pool.fee_numerator = 3_000;
+    data.fee_numerator = 3_000;
     state.trade_fee_rate = 3_000;
     state.protocol_fee_rate = 120_000;
     state.fund_fee_rate = 40_000;
@@ -32,7 +33,7 @@ pub(super) fn pool(right_tick: i32) -> Pool {
     state.tick_arrays = [(-480, Some(-128)), (0, Some(right_tick)), (480, None)]
         .into_iter()
         .map(|(start_tick_index, tick)| RaydiumCLMMArray {
-            address: test_array_pda(&pool.pool_id, start_tick_index),
+            address: test_array_pda(&data.pool_id, start_tick_index),
             start_tick_index,
             recent_epoch: 4,
             ticks: tick

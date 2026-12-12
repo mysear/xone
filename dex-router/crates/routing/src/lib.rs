@@ -3223,12 +3223,20 @@ fn search_candidates_inner(
 pub(crate) fn propagate_bin_currency(pools: &mut BTreeMap<String, Pool>, next_pool: &Pool) {
     if let Some(updated) = &next_pool.infinity_bin {
         for other in pools.values_mut() {
+            if !other
+                .infinity_bin
+                .as_ref()
+                .is_some_and(|bin| bin.manager == updated.manager)
+                || ![&other.token0, &other.token1]
+                    .iter()
+                    .any(|&t| t == &next_pool.token0 || t == &next_pool.token1)
+            {
+                continue;
+            }
+            let other = &mut **other;
             let Some(target) = &mut other.infinity_bin else {
                 continue;
             };
-            if target.manager != updated.manager {
-                continue;
-            }
             for (token, reserve, fees) in [
                 (
                     &next_pool.token0,

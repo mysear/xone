@@ -167,6 +167,30 @@ pub struct Api {
     pub quote_timeout_ms: u64,
     #[serde(default)]
     pub quote_concurrency: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_view_budget: Option<QuoteViewBudgetConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteViewBudgetConfig {
+    pub per_chain_views: usize,
+    pub total_views: usize,
+    pub per_chain_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl QuoteViewBudgetConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.per_chain_views == 0
+            || self.per_chain_views > self.total_views
+            || self.per_chain_bytes == 0
+            || self.per_chain_bytes > self.total_bytes
+        {
+            return Err(err("QUOTE_VIEW_BUDGET_INVALID"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1173,7 +1197,11 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
         "chain-parser-rust" => {
             has_key(
                 &value["api"],
-                &["pancake_v3_preparation", "trident_execution"],
+                &[
+                    "pancake_v3_preparation",
+                    "trident_execution",
+                    "quote_view_budget",
+                ],
             ) || has_key(
                 &value["routing"],
                 &[
@@ -1867,7 +1895,12 @@ impl Config {
             if self.api.quote_timeout_ms == 0 || !(1..=256).contains(&self.api.quote_concurrency) {
                 return Err(fail());
             }
-        } else if r.max_touched_ticks.is_some()
+            self.api
+                .quote_view_budget
+                .ok_or_else(|| err("QUOTE_VIEW_BUDGET_REQUIRED"))?
+                .validate()?;
+        } else if self.api.quote_view_budget.is_some()
+            || r.max_touched_ticks.is_some()
             || r.max_pools_per_hop.is_some()
             || r.max_allocation_evaluations.is_some()
         {
@@ -2214,7 +2247,7 @@ impl Config {
                         timestamp: 1,
                         block_hash: format!("0x{}", "1".repeat(64)),
                     };
-                    let mut model = xone_domain::Pool {
+                    let mut model = xone_domain::Pool::from(xone_domain::PoolData {
                         trident_constant_product: None,
                         pancake_bsc_lm: None,
                         pancake_lm: None,
@@ -2244,7 +2277,7 @@ impl Config {
                         fee_denominator: p.fee_denominator,
                         adapter_version: xone_domain::infinity_bin::ADAPTER.into(),
                         token_behavior: "standard".into(),
-                    };
+                    });
                     model.infinity_bin = Some(state);
                     model.validate()?;
                     continue;
@@ -2678,7 +2711,7 @@ impl Config {
                         amplification,
                         admin_fee: if weighted { 0 } else { 5_000_000_000 },
                     };
-                    let pool = xone_domain::Pool {
+                    let pool = xone_domain::Pool::from(xone_domain::PoolData {
                         trident_constant_product: None,
                         pancake_bsc_lm: None,
                         pancake_lm: None,
@@ -2718,7 +2751,7 @@ impl Config {
                             profile.adapter.into()
                         },
                         token_behavior: "standard".into(),
-                    };
+                    });
                     pool.validate()?;
                     continue;
                 }
@@ -3020,7 +3053,7 @@ impl Config {
                     {
                         return Err(fail());
                     }
-                    let model = xone_domain::Pool {
+                    let model = xone_domain::Pool::from(xone_domain::PoolData {
                         trident_constant_product: None,
                         pancake_bsc_lm: None,
                         pancake_lm: None,
@@ -3061,7 +3094,7 @@ impl Config {
                         fee_denominator: p.fee_denominator,
                         adapter_version: profile.adapter.into(),
                         token_behavior: "standard".into(),
-                    };
+                    });
                     model.validate()?;
                     continue;
                 } else if p.weighted.is_some() {

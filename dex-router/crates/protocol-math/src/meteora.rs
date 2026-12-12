@@ -31,7 +31,12 @@ fn put128(d: &mut [u8], o: usize, n: u128) {
 /// integer reciprocal. Floating point and generic rational exponentiation differ.
 pub use xone_domain::meteora::bin_price as price;
 
-fn active_bin_in_initialized_array(state: &MeteoraState, pair: &[u8], active: i32, zero: bool) -> Result<i32> {
+fn active_bin_in_initialized_array(
+    state: &MeteoraState,
+    pair: &[u8],
+    active: i32,
+    zero: bool,
+) -> Result<i32> {
     let min_bin = i32_at(pair, 24);
     let max_bin = i32_at(pair, 28);
     if !(min_bin..=max_bin).contains(&active) {
@@ -369,8 +374,7 @@ fn quote(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Result<Swa
         n.raw_vault1 = n.raw_vault1.checked_add(total_input).ok_or_else(fail)?;
         n.raw_vault0 = n.raw_vault0.checked_sub(output).ok_or_else(fail)?;
     }
-    next.reserve0 = Amount((n.raw_vault0).into());
-    next.reserve1 = Amount((n.raw_vault1).into());
+    (next.reserve0, next.reserve1) = (Amount((n.raw_vault0).into()), Amount((n.raw_vault1).into()));
     next.validate()?;
     Ok(Swap {
         amount_out: Amount((output).into()),
@@ -614,8 +618,7 @@ fn quote_orders(pool: &Pool, input: &Amount, zero: bool, exact_out: bool) -> Res
         n.raw_vault1 = n.raw_vault1.checked_add(consumed).ok_or_else(fail)?;
         n.raw_vault0 = n.raw_vault0.checked_sub(output).ok_or_else(fail)?;
     }
-    next.reserve0 = Amount(n.raw_vault0.into());
-    next.reserve1 = Amount(n.raw_vault1.into());
+    (next.reserve0, next.reserve1) = (Amount(n.raw_vault0.into()), Amount(n.raw_vault1.into()));
     next.validate()?;
     Ok(Swap {
         amount_out: Amount(output.into()),

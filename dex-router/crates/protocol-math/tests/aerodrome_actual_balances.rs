@@ -153,8 +153,7 @@ fn actual_output_limit_rejects_the_requested_amount_without_hiding_state_errors(
     let input: Amount = case["input"].as_str().unwrap().parse().unwrap();
     let output = quote_exact_in(&pool, &input, true).unwrap().amount_out;
     let actual_out = Amount::checked(&output.0 - 1u8).unwrap();
-    let state = pool.stable.as_mut().unwrap();
-    state.raw_balance0 = Some(pool.reserve0.clone());
+    pool.stable.as_mut().unwrap().raw_balance0 = Some(pool.reserve0.clone());
     assert_eq!(pool.validate().unwrap_err().0, "STABLE_RAW_BALANCE_SCOPE");
     assert_eq!(
         pool.stable.as_ref().unwrap().to_proto().unwrap_err().0,

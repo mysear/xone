@@ -87,7 +87,7 @@ fn malformed_managed_fee_state_and_legacy_payload_are_rejected() {
         .validate()
         .is_err());
     let p: Pool = serde_json::from_value(sample()).unwrap();
-    let mut wire = p.multi_asset.unwrap().to_proto().unwrap();
+    let mut wire = p.into_data().multi_asset.unwrap().to_proto().unwrap();
     wire.managed_fees.as_mut().unwrap().total_supply = None;
     assert!(MultiAssetState::from_proto(wire).is_err());
 }

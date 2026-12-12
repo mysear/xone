@@ -90,7 +90,7 @@ fn seed_decodes_all_u16_boundaries_and_static_fee_modes() {
                 seed
             );
             assert_eq!(p.pool_id, seed_pool_address(&f, seed).0);
-            pools.insert(p.pool_id);
+            pools.insert(p.into_data().pool_id);
         }
     }
     assert_eq!(pools.len(), 4);
@@ -255,7 +255,7 @@ fn seed_preserves_bitmap_edge_proofs_and_all_224_words() {
     ] {
         for seed in [1, 255, 256, 65535] {
             let mut f = bind_seed(bitmap_window(&indices), seed);
-            let s = f.decode().unwrap().raydium_clmm.unwrap();
+            let s = f.decode().unwrap().into_data().raydium_clmm.unwrap();
             assert_eq!(s.tick_arrays.len(), 3);
             for &index in &indices {
                 assert!(s.array_initialized(index).unwrap());
@@ -282,6 +282,7 @@ fn seed_preserves_bitmap_edge_proofs_and_all_224_words() {
     let extension = f
         .decode()
         .unwrap()
+        .into_data()
         .raydium_clmm
         .unwrap()
         .bitmap_extension

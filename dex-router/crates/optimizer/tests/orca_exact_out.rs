@@ -47,18 +47,25 @@ fn orca_exact_out_compares_native_and_sequential_instructions_for_the_same_pools
     let key = |byte| meteora::key(&[byte; 32], 0);
     second.pool_id = key(10);
     second.token0 = key(1);
-    let state = second.orca_whirlpool.as_mut().unwrap();
+    let data = &mut *second;
+    let state = data.orca_whirlpool.as_mut().unwrap();
     state
         .adaptive
         .as_mut()
         .unwrap()
         .whirlpool
-        .clone_from(&second.pool_id);
+        .clone_from(&data.pool_id);
     let pool_key = [10; 32];
     let program = xone_domain::orca::PROGRAM_ID;
     state.oracle = xone_domain::meteora::pda(&[b"oracle", &pool_key], program).unwrap();
     state.vault0 = key(12);
     state.vault1 = key(13);
+    // Reward mints may be shared, but their writable vaults belong to one pool.
+    for (slot, reward) in state.reward_infos.iter_mut().enumerate() {
+        if reward.initialized() {
+            reward.vault = key(14 + slot as u8);
+        }
+    }
     for array in &mut state.tick_arrays {
         array.address = xone_domain::meteora::pda(
             &[b"tick_array", &pool_key, array.start_tick_index.to_string().as_bytes()],

@@ -1118,8 +1118,17 @@ mod tests {
         } else {
             (destination_mint.clone(), first.token1.clone())
         };
-        let second_state = second.raydium_cpmm.as_mut().unwrap();
-        let pool_key = m::pubkey(&second.pool_id).unwrap();
+        let data = &mut *second;
+        let second_state = data.raydium_cpmm.as_mut().unwrap();
+        // The intermediate mint is token1 on the first leg. Its decimals
+        // follow the mint when the second pool's canonical order flips.
+        if second_zero {
+            std::mem::swap(
+                &mut second_state.mint0_decimals,
+                &mut second_state.mint1_decimals,
+            );
+        }
+        let pool_key = m::pubkey(&data.pool_id).unwrap();
         let vault = |mint: &str| {
             m::pda(
                 &[b"pool_vault", &pool_key, &m::pubkey(mint).unwrap()],
@@ -1127,8 +1136,8 @@ mod tests {
             )
             .unwrap()
         };
-        second_state.vault0 = vault(&second.token0);
-        second_state.vault1 = vault(&second.token1);
+        second_state.vault0 = vault(&data.token0);
+        second_state.vault1 = vault(&data.token1);
         let slot = second_state.bank_slot;
         let number = |a: Amount| u64::try_from(a.0).unwrap();
         let to_amount = |n: u64| Amount(n.into());
@@ -1222,9 +1231,10 @@ mod tests {
                     )
                     .unwrap()
                 };
-                let state = pool.raydium_cpmm.as_mut().unwrap();
-                state.vault0 = vault(&pool.token0);
-                state.vault1 = vault(&pool.token1);
+                let data = &mut *pool;
+                let state = data.raydium_cpmm.as_mut().unwrap();
+                state.vault0 = vault(&data.token0);
+                state.vault1 = vault(&data.token1);
                 SolanaRouteLeg {
                     pool,
                     zero_for_one: leg.zero_for_one,
@@ -1307,15 +1317,42 @@ mod tests {
         let first: Pool = serde_json::from_value(fixture["cases"][0]["pool"].clone()).unwrap();
         let mut second = first.clone();
         let new_key = |n| m::key(&[n; 32], 0);
-        second.pool_id = new_key(10);
-        second.token0 = new_key(1);
-        let state = second.orca_whirlpool.as_mut().unwrap();
+        // This mint keeps the fixture's Whirlpool bump at 255.
+        second.token0 = new_key(2);
+        let data = &mut *second;
+        let state = data.orca_whirlpool.as_mut().unwrap();
+        let program = xone_domain::orca::PROGRAM_ID;
+        data.pool_id = m::pda(
+            &[
+                b"whirlpool",
+                &m::pubkey(&state.whirlpools_config).unwrap(),
+                &m::pubkey(&data.token0).unwrap(),
+                &m::pubkey(&data.token1).unwrap(),
+                &(state.fee_tier_index as u16).to_le_bytes(),
+            ],
+            program,
+        )
+        .unwrap();
+        let pool_key = m::pubkey(&data.pool_id).unwrap();
         let slot = state.bank_slot;
         state.vault0 = new_key(11);
         state.vault1 = new_key(12);
-        state.oracle = new_key(13);
-        for (i, array) in state.tick_arrays.iter_mut().enumerate() {
-            array.address = new_key(14 + u8::try_from(i).unwrap());
+        state.oracle = m::pda(&[b"oracle", &pool_key], program).unwrap();
+        for (i, reward) in state.reward_infos.iter_mut().enumerate() {
+            if reward.initialized() {
+                reward.vault = new_key(14 + u8::try_from(i).unwrap());
+            }
+        }
+        for array in &mut state.tick_arrays {
+            array.address = m::pda(
+                &[
+                    b"tick_array",
+                    &pool_key,
+                    array.start_tick_index.to_string().as_bytes(),
+                ],
+                program,
+            )
+            .unwrap();
         }
         for exact_out in [false, true] {
             let amount = Amount(100_000u64.into());
@@ -1436,9 +1473,10 @@ mod tests {
                 )
                 .unwrap()
             };
-            let state = other.raydium_cpmm.as_mut().unwrap();
-            state.vault0 = vault(&other.token0);
-            state.vault1 = vault(&other.token1);
+            let data = &mut *other;
+            let state = data.raydium_cpmm.as_mut().unwrap();
+            state.vault0 = vault(&data.token0);
+            state.vault1 = vault(&data.token1);
 
             let (input, middle, output, stale) = if exact_out {
                 let next =
@@ -1598,7 +1636,9 @@ mod tests {
         use xone_optimizer::exact_out::{evaluate_allocation, ExactOutProposal};
         use xone_routing::{Edge, Funds};
         let initial = route(false);
-        let mut cpmm = initial.legs[0].pool.clone();
+        // Reuse the route's existing intermediate-to-end pool, including
+        // its mint ordering, decimals and the vault PDAs bound to that pair.
+        let mut cpmm = initial.legs[1].pool.clone();
         let (slot, epoch, time) = if let Some(state) = &concentrated.orca_whirlpool {
             (state.bank_slot, state.bank_epoch, state.bank_unix_timestamp)
         } else {
@@ -1607,11 +1647,13 @@ mod tests {
         };
         let end = initial.context.buy_token.clone();
         let cpmm_dir = m::pubkey(&end).unwrap() < m::pubkey(&concentrated.token1).unwrap();
-        (cpmm.token0, cpmm.token1) = if cpmm_dir {
-            (end.clone(), concentrated.token1.clone())
+        let (source, intermediate) = if cpmm_dir {
+            (&cpmm.token0, &cpmm.token1)
         } else {
-            (concentrated.token1.clone(), end.clone())
+            (&cpmm.token1, &cpmm.token0)
         };
+        assert_eq!(source, &end);
+        assert_eq!(intermediate, &concentrated.token1);
         let cp_state = cpmm.raydium_cpmm.as_mut().unwrap();
         cp_state.bank_slot = slot;
         cp_state.bank_epoch = epoch;

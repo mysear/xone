@@ -273,7 +273,7 @@ fn only_inactive_tick_arrays_can_have_an_absence_observation() {
     let mut absent = account("11111111111111111111111111111111", Vec::new(), false);
     absent.lamports = 0;
     f.accounts.insert(f.arrays[0].clone(), absent.clone());
-    let state = f.decode().unwrap().raydium_clmm.unwrap();
+    let state = f.decode().unwrap().into_data().raydium_clmm.unwrap();
     assert!(state.tick_arrays[0].ticks.is_empty());
     assert_eq!(state.tick_arrays[0].recent_epoch, 0);
 
@@ -578,7 +578,7 @@ fn base_bitmap_bits_outside_proof_window_are_preserved() {
     let mut f = Fixture::new();
     put64(f.state(), 904, 1);
     let p = f.decode().unwrap();
-    assert_eq!(p.raydium_clmm.unwrap().bitmap[0], 1);
+    assert_eq!(p.into_data().raydium_clmm.unwrap().bitmap[0], 1);
 }
 #[test]
 fn wrapped_sol_requires_native_flag_nine_decimals_and_lamport_backing() {
@@ -747,7 +747,7 @@ fn token_fee_profile_reads_actual_fee_byte_and_keeps_old_admission_closed() {
         assert!(decode_raydium_clmm(&f.chain, &f.pool, &f.accounts, 100).is_err());
         f.pool.protocol = "raydium-clmm-token-fee".into();
         let p = decode_raydium_clmm(&f.chain, &f.pool, &f.accounts, 100).unwrap();
-        assert_eq!(p.raydium_clmm.unwrap().collect_fee_on, u32::from(mode));
+        assert_eq!(p.raydium_clmm.as_ref().unwrap().collect_fee_on, u32::from(mode));
         assert_eq!(p.adapter_version, "raydium-clmm/6d7a0f82-spl-token-fee-1");
     }
     for mode in [0u8, 3, 255] {

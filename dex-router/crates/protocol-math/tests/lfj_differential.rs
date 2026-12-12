@@ -22,7 +22,7 @@ fn lfj_complete_original_swap_matches_outputs_parameters_fees_bins_and_oracle() 
             );
             assert_eq!(q.consumed_in, input);
             assert_eq!(q.remaining_in, Amount::zero());
-            let after = serde_json::to_value(q.next_pool.lfj.unwrap()).unwrap();
+            let after = serde_json::to_value(q.next_pool.into_data().lfj.unwrap()).unwrap();
             for key in [
                 "parameters",
                 "raw_reserve0",

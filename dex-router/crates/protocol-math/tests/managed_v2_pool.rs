@@ -131,7 +131,14 @@ fn published_vault_given_out_matches_both_continuous_swap_transitions() {
 fn ordinary_swap_rejects_inconsistent_aum_view_and_live_flags_without_touching_source() {
     for bad in 0..4 {
         let mut p = fixture();
-        let m = p.multi_asset.as_mut().unwrap().managed_v2.as_mut().unwrap();
+        let data = &mut *p;
+        let m = data
+            .multi_asset
+            .as_mut()
+            .unwrap()
+            .managed_v2
+            .as_mut()
+            .unwrap();
         match bad {
             0 => {
                 m.pending_aum = a("1");
@@ -145,7 +152,7 @@ fn ordinary_swap_rejects_inconsistent_aum_view_and_live_flags_without_touching_s
             _ => {
                 m.token_info[1].cash = a("1");
                 m.token_info[1].asset_manager = format!("0x{:040x}", 84u8);
-                m.token_info[1].managed = Amount(&p.reserve1.0 - &m.token_info[1].cash.0);
+                m.token_info[1].managed = Amount(&data.reserve1.0 - &m.token_info[1].cash.0);
             }
         }
         let saved = p.clone();
@@ -238,6 +245,7 @@ fn ordinary_swap_buffer_end_equality_stays_paused_and_source_views_do_not_use_li
     let q = quote_exact_in_tokens(&p, &a("100000000000000000000"), &p.token0, &p.token1).unwrap();
     assert_eq!(
         q.next_pool
+            .into_data()
             .multi_asset
             .unwrap()
             .managed_v2
@@ -818,10 +826,17 @@ fn global_vault_output_wallet_retains_cash_boundary_and_cannot_replace_registere
         );
         paid.next_pool.validate().unwrap();
     }
-    let m = p.multi_asset.as_mut().unwrap().managed_v2.as_mut().unwrap();
+    let data = &mut *p;
+    let m = data
+        .multi_asset
+        .as_mut()
+        .unwrap()
+        .managed_v2
+        .as_mut()
+        .unwrap();
     m.token_info[1].cash = Amount(&quote.amount_out.0 - 1u8);
     m.token_info[1].asset_manager = format!("0x{:040x}", 84u8);
-    m.token_info[1].managed = Amount(&p.reserve1.0 - &m.token_info[1].cash.0);
+    m.token_info[1].managed = Amount(&data.reserve1.0 - &m.token_info[1].cash.0);
     p.validate().unwrap();
     assert!(quote_exact_in_tokens(&p, &gross, &p.token0, &p.token1).is_err());
     let mut p = fixture();

@@ -50,7 +50,7 @@ fn six_rayclmm_output_profiles_match_original_manager_and_complete_pool_state() 
             "{i}: full native post-state"
         );
         full += 1;
-        profiles.insert(p.protocol);
+        profiles.insert(p.into_data().protocol);
     }
     assert_eq!(profiles.len(), 6);
     assert!(full >= 900 && rejected >= 300, "{full}/{rejected}");

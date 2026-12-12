@@ -633,7 +633,7 @@ pub fn decode_orca_whirlpool(
         tick_arrays,
         max_steps: cfg.max_steps,
     };
-    let pool = Pool {
+    let pool = Pool::from(xone_domain::PoolData {
         trident_constant_product: None,
         pancake_bsc_lm: None,
         pancake_lm: None,
@@ -676,7 +676,7 @@ pub fn decode_orca_whirlpool(
         }
         .into(),
         token_behavior: "standard".into(),
-    };
+    });
     pool.orca_whirlpool
         .as_ref()
         .ok_or_else(|| err("ORCA_STATE_REQUIRED"))?

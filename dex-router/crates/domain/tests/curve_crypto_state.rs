@@ -22,7 +22,7 @@ fn crypto_complete_wire_ledger_and_scope_are_preserved() {
     assert_eq!(snapshot_to_proto(&s).unwrap(), w);
     for bad in 0..16 {
         let mut q = s.clone();
-        let p = &mut q.pools[0];
+        let p = &mut *q.pools[0];
         let c = p
             .multi_asset
             .as_mut()

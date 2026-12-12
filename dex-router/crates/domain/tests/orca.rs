@@ -6,7 +6,7 @@ fn pool() -> Pool {
 fn orca_static_q64_and_arrays_roundtrip() {
     let p = pool();
     p.validate().unwrap();
-    let s = p.orca_whirlpool.unwrap();
+    let s = p.into_data().orca_whirlpool.unwrap();
     assert_eq!(
         OrcaWhirlpoolState::from_proto(s.to_proto().unwrap()).unwrap(),
         s

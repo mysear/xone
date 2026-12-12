@@ -281,7 +281,7 @@ fn v3_uses_concentrated_liquidity_and_preserves_input() {
         assert!(q.amount_out > Amount::zero());
         assert_ne!(
             q.next_pool.v3.as_ref().unwrap().sqrt_price_x96,
-            p.v3.unwrap().sqrt_price_x96
+            p.into_data().v3.unwrap().sqrt_price_x96
         );
     }
 }
@@ -364,7 +364,7 @@ fn uniswap_v3_carries_fee_growth_and_protocol_fees_through_a_reverse_swap() {
             )
         };
         assert_eq!((outside + prior_outside) % &q256, *global);
-        assert_eq!(before.v3.unwrap(), initial);
+        assert_eq!(before.into_data().v3.unwrap(), initial);
     }
 }
 #[test]
@@ -393,7 +393,7 @@ fn avalanche_historical_v3_pool_matches_mined_swap() {
     assert_eq!(exact_in.consumed_in, input);
     assert_eq!(exact_in.remaining_in, Amount::zero());
     assert_eq!(exact_in.amount_out, output);
-    let after = exact_in.next_pool.v3.unwrap();
+    let after = exact_in.next_pool.into_data().v3.unwrap();
     assert_eq!(after.sqrt_price_x96.to_string(), "228158423763317694912794");
     assert_eq!(after.tick, -255169);
     assert_eq!(after.liquidity, pool.v3.as_ref().unwrap().liquidity);
@@ -417,7 +417,7 @@ fn official_sdk_integer_differential_all_cases() {
             assert_eq!(result.unwrap_err().0, error, "{}", case["name"]);
         } else {
             let q = result.unwrap_or_else(|e| panic!("{}: {}", case["name"], e.0));
-            let v = q.next_pool.v3.unwrap();
+            let v = q.next_pool.into_data().v3.unwrap();
             assert_eq!(
                 q.amount_out.to_string(),
                 expected["amount_out"].as_str().unwrap(),

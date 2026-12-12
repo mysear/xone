@@ -82,9 +82,20 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 ## 报价视图预算
 
-默认每条链允许报价请求及缓存同时持有 32 个版本、估算 512 MiB，单个 `Replica` 的所有链合计 128 个版本、估算 2 GiB。嵌入方可通过 `Api::with_quote_view_budget` 或 `Replica::with_quote_view_budget` 传入 `QuoteViewBudget`。报价读取使用 `quote_view`。状态发布、恢复与管理读取不受报价名额限制，因此链就绪时新版本的报价仍可能被限流。
+启动时从路由配置的 `api.quote_view_budget` 加载预算。升级旧版手写配置时，需在 `api` 下加入以下字段。四项均为正整数，单链上限不得超过对应总量。解析服务配置不能带该字段。
 
-同一发布版本的并发读者共用名额，跨版本共享的池集合和图各计一次。池内容与顺序完全一致时复用池集合，局部改变仍替换整个池集合。字节估算未完整计入拓扑、索引及分配器开销，不能用作进程 RSS 上限。
+```json
+"quote_view_budget": {
+  "per_chain_views": 32,
+  "total_views": 128,
+  "per_chain_bytes": 536870912,
+  "total_bytes": 2147483648
+}
+```
+
+随附配置允许每条链的报价请求及缓存同时持有 32 个版本、估算 512 MiB，单个 `Replica` 的所有链合计 128 个版本、估算 2 GiB。报价读取使用 `quote_view`。状态发布、恢复与管理读取不受报价名额限制，因此链就绪时新版本的报价仍可能被限流。
+
+同一发布版本的并发读者共用名额。池内容与顺序完全一致时复用池集合。局部更新或重排时按池 ID 匹配，只共享内容完全一致的池，写入克隆的池会先分离其数据。共享的池载荷、池集合和图分别去重计费。字节估算未完整计入拓扑、索引及分配器开销，不能用作进程 RSS 上限。
 
 超限时 API 清理已过期或已撤销的缓存，有回收才重试一次。仍超限返回 HTTP 503 和 `QUOTE_VIEW_BUDGET_EXHAUSTED`。按链观察 `xone_quote_view_versions`、`xone_quote_view_estimated_bytes` 和 `xone_quote_view_rejected_total`。最后一项统计副本拒绝次数，包含清理后重试成功的首次拒绝。可用 `Replica::quote_view_stats` 同时查看单链和全链用量。
 

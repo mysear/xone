@@ -84,9 +84,10 @@ fn bsc4_actual_api_amount_is_complete_and_materializes_an_inherited_tick() {
         assert_eq!(q.consumed_in, input);
         assert_eq!(q.remaining_in, Amount::zero());
         if index == 0 {
-            assert!(p.pancake_bsc_lm.unwrap().flags.iter().all(|f| !f.migrated));
+            assert!(p.into_data().pancake_bsc_lm.unwrap().flags.iter().all(|f| !f.migrated));
             assert!(q
                 .next_pool
+                .into_data()
                 .pancake_bsc_lm
                 .unwrap()
                 .flags

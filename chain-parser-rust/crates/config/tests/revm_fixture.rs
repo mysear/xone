@@ -20,6 +20,12 @@ fn configured() -> Value {
     };
     base.api.quote_timeout_ms = 1000;
     base.api.quote_concurrency = 8;
+    base.api.quote_view_budget = Some(QuoteViewBudgetConfig {
+        per_chain_views: 1,
+        total_views: 1,
+        per_chain_bytes: 1024,
+        total_bytes: 1024,
+    });
     let mut value = serde_json::to_value(base).unwrap();
     value["simulation"] = json!({"backend":"revm-fixture","rpc_url":"","max_gas":15_000_000,"max_state_reads":4096,"timeout_ms":1000,"allowed_targets":["0x0000000000000000000000000000000000000001"],"state_file":"fixtures/evm-state.json","max_state_bytes":8_388_608,"max_instructions":2_000_000,"max_memory_bytes":67_108_864,"concurrency":2});
     value

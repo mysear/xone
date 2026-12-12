@@ -317,8 +317,9 @@ fn managed_capabilities_mixed_groups_preserve_canonical_bank() {
     let weighted = weighted(&base);
     let mut ordinary = parse(sibling(&base));
     ordinary.pool_id = "0x0000000000000000000000000000000000000055".into();
+    let pool_id = format!("{}000100000000000000000000", ordinary.pool_id);
     let s = ordinary.multi_asset.as_mut().unwrap();
-    s.pool_id = format!("{}000100000000000000000000", ordinary.pool_id);
+    s.pool_id = pool_id;
     s.vault = "0x0000000000000000000000000000000000000056".into();
     let rows = vec![managed.clone(), weighted.clone(), ordinary.clone()];
     for row in &rows {
@@ -379,10 +380,10 @@ fn managed_capabilities_cross_pool_bpt_blocks_whole_group_and_takes_precedence()
         .clone();
     let qm = q.multi_asset.as_mut().unwrap().managed_v2.as_mut().unwrap();
     qm.vault_bpt_actual_balance = xone_domain::Amount(&qm.vault_bpt_cash.0 + &underlying_cash.0);
+    p.token0 = q.pool_id.clone();
     let s = p.multi_asset.as_mut().unwrap();
     s.assets[0].token = q.pool_id.clone();
     s.assets[0].code_sha256 = q.multi_asset.as_ref().unwrap().code_sha256.clone();
-    p.token0 = q.pool_id.clone();
     s.managed_v2.as_mut().unwrap().token_info[0].vault_actual_balance = q
         .multi_asset
         .as_ref()

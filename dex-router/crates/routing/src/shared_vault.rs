@@ -28,11 +28,24 @@ pub(super) fn propagate(pools: &mut BTreeMap<String, Pool>, next: &Pool) -> Resu
             if other.chain_key != next.chain_key || other.pool_id == next.pool_id {
                 continue;
             }
-            let Some(state) = &mut other.trident_constant_product else { continue };
-            if state.bento_box != updated.bento_box {
+            if !other
+                .trident_constant_product
+                .as_ref()
+                .is_some_and(|s| s.bento_box == updated.bento_box)
+                || ![&other.token0, &other.token1]
+                    .iter()
+                    .any(|&t| t == &next.token0 || t == &next.token1)
+            {
                 continue;
             }
-            for (mint, token) in [&other.token0, &other.token1].into_iter().zip(&mut state.tokens) {
+            let other = &mut **other;
+            let Some(state) = &mut other.trident_constant_product else {
+                continue;
+            };
+            for (mint, token) in [&other.token0, &other.token1]
+                .into_iter()
+                .zip(&mut state.tokens)
+            {
                 let observed = if mint == &next.token0 {
                     &updated.tokens[0]
                 } else if mint == &next.token1 {

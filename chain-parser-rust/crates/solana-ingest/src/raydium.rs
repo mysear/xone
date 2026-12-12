@@ -485,7 +485,7 @@ pub fn decode_raydium_cpmm(
     if reserve0 == 0 || reserve1 == 0 {
         return Err(err("POOL_EMPTY_RESERVES"));
     }
-    let pool = Pool {
+    let pool = Pool::from(xone_domain::PoolData {
         trident_constant_product: None,
         pancake_bsc_lm: None,
         pancake_lm: None,
@@ -517,7 +517,7 @@ pub fn decode_raydium_cpmm(
             .ok_or_else(|| err("PROGRAM_VERSION_UNSUPPORTED"))?
             .into(),
         token_behavior: "standard".into(),
-    };
+    });
     pool.validate()?;
     Ok(pool)
 }

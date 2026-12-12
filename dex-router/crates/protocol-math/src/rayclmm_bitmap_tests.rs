@@ -15,6 +15,7 @@ fn search(
 fn state(spacing: u32, proof_indices: &[i32]) -> RaydiumCLMMState {
     let pool: Pool =
         serde_json::from_str(include_str!("../../../test/contracts/rayclmm-state.json")).unwrap();
+    let pool = pool.into_data();
     let mut state = pool.raydium_clmm.unwrap();
     state.tick_spacing = spacing;
     state.bitmap.fill(0);

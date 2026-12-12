@@ -1017,6 +1017,7 @@ fn check_capacity_seed(pools: &[Pool], a: &xone_optimizer::exact_out::ExactOutAl
                 .iter_mut()
                 .find(|p| p.pool_id == edge.pool_id)
                 .unwrap();
+            let pool = &mut **pool;
             let (x, y) = if edge.zero_for_one {
                 (&mut pool.reserve0.0, &mut pool.reserve1.0)
             } else {

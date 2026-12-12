@@ -29,7 +29,7 @@ fn actual_pinned_pool_swaps_match_singleton_amount_and_core_post_state() {
         );
         assert_eq!(q.consumed_in, input, "{name}");
         assert_eq!(q.remaining_in, Amount::zero(), "{name}");
-        let state = &q.next_pool.singleton_cl.unwrap().core;
+        let state = &q.next_pool.into_data().singleton_cl.unwrap().core;
         assert_eq!(
             state.sqrt_price_x96.to_string(),
             e["sqrt_price_x96"].as_str().unwrap(),

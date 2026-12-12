@@ -67,7 +67,7 @@ fn pinned_dex_sdk_and_pair_invariant_differential() {
             );
             assert_eq!(q.consumed_in, input);
             assert_eq!(q.remaining_in, Amount::zero());
-            if let Some(v) = q.next_pool.v3 {
+            if let Some(v) = &q.next_pool.v3 {
                 assert_eq!(
                     v.sqrt_price_x96.to_string(),
                     expected["sqrt_price_x96"].as_str().unwrap()

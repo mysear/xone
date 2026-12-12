@@ -102,8 +102,8 @@ fn shared_steps_carry_the_donation_once_and_update_cumulatives_once_per_clock() 
     assert_eq!(second.amount_out, amount(145));
     assert_eq!(second.next_pool.reserve0, amount(1250));
     assert_eq!(second.next_pool.reserve1, amount(1674));
-    let a = first.next_pool.v2.unwrap().swap.unwrap();
-    let b = second.next_pool.v2.unwrap().swap.unwrap();
+    let a = first.next_pool.into_data().v2.unwrap().swap.unwrap();
+    let b = second.next_pool.into_data().v2.unwrap().swap.unwrap();
     assert_eq!(a.price0_cumulative_last, b.price0_cumulative_last);
     assert_eq!(a.price1_cumulative_last, b.price1_cumulative_last);
     assert_eq!(b.bank_block_number, 12);
@@ -210,7 +210,7 @@ fn original_twenty_swaps_and_four_reverts_match_explicit_clock_settlement() {
 #[test]
 fn explicit_clock_wraps_uint32_and_uint256_without_changing_source_identity() {
     use xone_protocol_math::v2_complete::quote_transition;
-    let mut p = pool(0, 0);
+    let mut p = pool(0, 0).into_data();
     let source_time = (1u64 << 32) + 5;
     let state = p.v2.as_mut().unwrap().swap.as_mut().unwrap();
     state.bank_unix_timestamp = source_time;

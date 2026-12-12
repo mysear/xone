@@ -412,7 +412,7 @@ fn vault_recipient_uses_global_erc20_wallet_ledger() {
 fn wire_storage_words_reject_u32_overflow_instead_of_truncating() {
     for field in ["index", "clock"] {
         let p = pool();
-        let mut w = p.multi_asset.unwrap().to_proto().unwrap();
+        let mut w = p.into_data().multi_asset.unwrap().to_proto().unwrap();
         let m = w.managed_v2.as_mut().unwrap();
         if field == "index" {
             m.bpt_index = Some(1u64 << 32)
@@ -539,7 +539,7 @@ fn derived_execution_context_roundtrip_clone_and_canonical_boundaries() {
     let equal: Pool = serde_json::from_value(equal).unwrap();
     equal.validate().unwrap();
     assert!(snapshot(equal.clone()).validate("test", 1).is_err());
-    assert!(equal.multi_asset.unwrap().to_proto().is_err());
+    assert!(equal.into_data().multi_asset.unwrap().to_proto().is_err());
     let canonical = serde_json::to_value(pool()).unwrap();
     assert!(canonical["multi_asset"]["managed_v2"]
         .get("execution_context")

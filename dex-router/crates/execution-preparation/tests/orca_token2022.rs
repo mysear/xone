@@ -105,7 +105,8 @@ async fn orca_swap_v2_preparation_and_deployed_program_cpi() {
                 for exact in [true, false] {
                     let mut case = bank.clone();
                     let mut pool: Pool = serde_json::from_value(case["pool"].clone()).unwrap();
-                    let state = pool.orca_whirlpool.as_mut().unwrap();
+                    let pool_data = &mut *pool;
+                    let state = pool_data.orca_whirlpool.as_mut().unwrap();
                     state.bank_epoch += u64::from(rollover);
                     if rollover {
                         let empty = state.tick_arrays.last_mut().unwrap();
@@ -126,8 +127,8 @@ async fn orca_swap_v2_preparation_and_deployed_program_cpi() {
                         tokens.token1 = None;
                     }
                     for (mint, vault, asset) in [
-                        (&pool.token0, &state.vault0, &tokens.token0),
-                        (&pool.token1, &state.vault1, &tokens.token1),
+                        (&pool_data.token0, &state.vault0, &tokens.token0),
+                        (&pool_data.token1, &state.vault1, &tokens.token1),
                     ] {
                         if let Some(asset) = asset {
                             for (key, data) in
@@ -138,11 +139,6 @@ async fn orca_swap_v2_preparation_and_deployed_program_cpi() {
                             }
                         }
                     }
-                    let (sell, buy) = if zero {
-                        (&pool.token0, &pool.token1)
-                    } else {
-                        (&pool.token1, &pool.token0)
-                    };
                     let side0 = if tokens.token0.is_some() {
                         spl_token_2022::PROGRAM
                     } else {
@@ -157,6 +153,11 @@ async fn orca_swap_v2_preparation_and_deployed_program_cpi() {
                         if zero { (side0, side1) } else { (side1, side0) };
                     let slot = state.bank_slot;
                     let timestamp_ms = state.bank_unix_timestamp * 1000;
+                    let (sell, buy) = if zero {
+                        (&pool.token0, &pool.token1)
+                    } else {
+                        (&pool.token1, &pool.token0)
+                    };
                     let source = ata(caller, sell, source_program);
                     let destination = ata(recipient, buy, dest_program);
                     case["accounts"][&source] =

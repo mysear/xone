@@ -4,12 +4,12 @@
 use super::{QuoteView, Replica};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{self, Write},
     mem::size_of,
     sync::{Arc, Weak},
 };
-use xone_domain::{err, Pool, Result};
+use xone_domain::{err, Pool, PoolData, Result};
 use xone_routing::{Edge, Graph};
 
 #[derive(Clone, Copy, Debug)]
@@ -41,9 +41,10 @@ pub struct QuoteViewStats {
     pub total_rejected: usize,
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Debug)]
 pub(super) struct ViewSize {
-    pools: usize,
+    // In pool order. Shared with the exact same buffer across publications.
+    payloads: Arc<[usize]>,
     graph: usize,
     metadata: usize,
 }
@@ -69,19 +70,52 @@ fn encoded(value: &impl Serialize) -> Result<usize> {
 }
 
 impl QuoteView {
-    /// Reuse the entire ordered pool buffer only for identical state. Pool
-    /// ordering matters to the graph and to execution bindings. Versions
-    /// sharing a graph or pool buffer also share its precomputed charge.
-    pub(super) fn shared(mut self, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
-        self.estimated.pools = if let Some(old) = previous.filter(|v| v.pools == self.pools) {
+    /// A validated snapshot has unique pool IDs. Preserve incoming order even
+    /// when the previous publication used different indices for those IDs.
+    fn share_pools(&mut self, previous: Option<&Self>) -> Result<()> {
+        if let Some(old) = previous.filter(|v| v.pools == self.pools) {
             self.pools = old.pools.clone();
-            old.estimated.pools
-        } else {
-            self.pools
-                .capacity()
-                .saturating_mul(size_of::<Pool>())
-                .saturating_add(encoded(self.pools.as_ref())?)
-        };
+            self.estimated.payloads = old.estimated.payloads.clone();
+            return Ok(());
+        }
+        let mut payloads = Vec::with_capacity(self.pools.len());
+        let mut by_id = None;
+        for (index, pool) in Arc::make_mut(&mut self.pools).iter_mut().enumerate() {
+            if let Some(old) = previous {
+                // Most commits keep their order. Build the index only once
+                // and only for reordered, inserted or removed pools.
+                let position = if old
+                    .pools
+                    .get(index)
+                    .is_some_and(|p| p.pool_id == pool.pool_id)
+                {
+                    Some(index)
+                } else {
+                    by_id
+                        .get_or_insert_with(|| {
+                            old.pools
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| (p.pool_id.as_str(), i))
+                                .collect::<HashMap<_, _>>()
+                        })
+                        .get(pool.pool_id.as_str())
+                        .copied()
+                };
+                if let Some(i) = position.filter(|&i| old.pools[i] == *pool) {
+                    *pool = old.pools[i].clone();
+                    payloads.push(old.estimated.payloads[i]);
+                    continue;
+                }
+            }
+            payloads.push(size_of::<PoolData>().saturating_add(encoded(pool)?));
+        }
+        self.estimated.payloads = payloads.into();
+        Ok(())
+    }
+
+    pub(super) fn shared(mut self, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
+        self.share_pools(previous.map(Arc::as_ref))?;
         self.estimated.graph = if let Some(old) =
             previous.filter(|v| Arc::ptr_eq(&v.graph, &self.graph))
         {
@@ -129,31 +163,70 @@ pub(super) struct Retained {
 
 #[derive(Default)]
 struct Usage {
-    stats: QuoteViewStats,
+    chains: BTreeMap<String, ChainUsage>,
+    total_views: usize,
+    total_bytes: usize,
+}
+
+#[derive(Default)]
+struct ChainUsage {
+    views: usize,
+    bytes: usize,
     pools: HashSet<*const Vec<Pool>>,
+    payloads: HashSet<*const PoolData>,
     graphs: HashSet<*const Graph>,
 }
 
-impl Usage {
-    fn charge(&mut self, view: &QuoteView, chain: &str) {
+impl ChainUsage {
+    fn charge(&mut self, view: &QuoteView) -> usize {
         let mut bytes = view.estimated.metadata;
         if self.pools.insert(Arc::as_ptr(&view.pools)) {
-            bytes = bytes.saturating_add(view.estimated.pools);
+            bytes = bytes
+                .saturating_add(view.pools.capacity().saturating_mul(size_of::<Pool>()))
+                .saturating_add(std::mem::size_of_val(view.estimated.payloads.as_ref()));
+            for (pool, size) in view.pools.iter().zip(view.estimated.payloads.iter()) {
+                if self.payloads.insert(pool.storage_id()) {
+                    bytes = bytes.saturating_add(*size);
+                }
+            }
         }
         if self.graphs.insert(Arc::as_ptr(&view.graph)) {
             bytes = bytes.saturating_add(view.estimated.graph);
         }
-        self.stats.total_views += 1;
-        self.stats.total_bytes = self.stats.total_bytes.saturating_add(bytes);
-        if view.reference.block.chain_key == chain {
-            self.stats.chain_views += 1;
-            self.stats.chain_bytes = self.stats.chain_bytes.saturating_add(bytes);
+        self.views += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        bytes
+    }
+}
+
+impl Usage {
+    fn charge(&mut self, view: &QuoteView) {
+        // Deduplication is local to each chain, including when two chains
+        // have identical pool IDs or the same shape of routing graph.
+        let bytes = self
+            .chains
+            .entry(view.reference.block.chain_key.clone())
+            .or_default()
+            .charge(view);
+        self.total_views += 1;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    fn stats(&self, chain: &str, retained: &Retained) -> QuoteViewStats {
+        let local = self.chains.get(chain);
+        QuoteViewStats {
+            chain_views: local.map_or(0, |c| c.views),
+            chain_bytes: local.map_or(0, |c| c.bytes),
+            total_views: self.total_views,
+            total_bytes: self.total_bytes,
+            chain_rejected: retained.rejected.get(chain).copied().unwrap_or_default(),
+            total_rejected: retained.total_rejected,
         }
     }
 }
 
 impl Retained {
-    fn usage(&mut self, views: &BTreeMap<String, Arc<QuoteView>>, chain: &str) -> Usage {
+    fn usage(&mut self, views: &BTreeMap<String, Arc<QuoteView>>) -> Usage {
         let mut usage = Usage::default();
         self.readers.retain(|reader| {
             let Some(view) = reader.upgrade() else {
@@ -168,11 +241,9 @@ impl Retained {
             {
                 return false;
             }
-            usage.charge(&view, chain);
+            usage.charge(&view);
             true
         });
-        usage.stats.chain_rejected = self.rejected.get(chain).copied().unwrap_or_default();
-        usage.stats.total_rejected = self.total_rejected;
         usage
     }
 }
@@ -191,13 +262,15 @@ impl Replica {
             .retained
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        let mut usage = retained.usage(&views, chain);
+        // An admitted head cannot cost more when another request pins it.
+        // Avoid walking the bank on the common same-publication read path.
         let reader = Arc::downgrade(head);
         if retained.readers.iter().any(|r| r.ptr_eq(&reader)) {
             return Ok(head.clone());
         }
-        usage.charge(head, chain);
-        let s = usage.stats;
+        let mut usage = retained.usage(&views);
+        usage.charge(head);
+        let s = usage.stats(chain, &retained);
         if s.chain_views > self.budget.per_chain_views
             || s.total_views > self.budget.total_views
             || s.chain_bytes > self.budget.per_chain_bytes
@@ -222,6 +295,21 @@ impl Replica {
             .retained
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        Ok(retained.usage(&views, chain).stats)
+        Ok(retained.usage(&views).stats(chain, &retained))
+    }
+
+    /// One reader sweep for the entire metrics scrape, including idle chains.
+    pub fn quote_view_stats_by_chain(&self) -> Result<BTreeMap<String, QuoteViewStats>> {
+        let views = self.views.read().map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let mut retained = self
+            .retained
+            .lock()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let usage = retained.usage(&views);
+        Ok(self
+            .owners
+            .keys()
+            .map(|chain| (chain.clone(), usage.stats(chain, &retained)))
+            .collect())
     }
 }

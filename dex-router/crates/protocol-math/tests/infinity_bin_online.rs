@@ -39,7 +39,7 @@ fn online_bin_state_reuses_original_sparse_tree_math_and_complete_balances() {
         assert_eq!(q.amount_out, expected.amount_out);
         assert_eq!(q.consumed_in, input);
         assert_eq!(q.remaining_in, Amount::zero());
-        let next = q.next_pool.infinity_bin.unwrap();
+        let next = q.next_pool.into_data().infinity_bin.unwrap();
         assert_eq!(next.active_id, expected.next_state.active_id);
         for b in next.bins {
             assert_eq!(b.reserve0, expected.next_state.bins[&b.id].reserve0);
@@ -163,7 +163,7 @@ fn detached_locked_active_keeps_or_drops_its_state_and_never_enters_tree() {
         .value = "2".parse().unwrap();
     p.validate().unwrap();
     let q = xone_protocol_math::quote_exact_in(&p, &"100".parse().unwrap(), true).unwrap();
-    let b = q.next_pool.infinity_bin.unwrap();
+    let b = q.next_pool.into_data().infinity_bin.unwrap();
     assert_eq!(b.active_id, 8388608);
     assert_eq!(
         b.detached_active.unwrap().reserve1,

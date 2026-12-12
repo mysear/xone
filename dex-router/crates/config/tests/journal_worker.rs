@@ -12,6 +12,7 @@ fn continuous_analytics_is_explicit_go_only_read_only_journal_role() {
         .unwrap();
         let config = &mut snapshot.config;
         config.service.name = "chain-parser-go".into();
+        config.api.quote_view_budget = None;
         config.state.engine = "pebble".into();
         config.chains = vec![xone_config::Chain {
             key: "evm:31337".into(),

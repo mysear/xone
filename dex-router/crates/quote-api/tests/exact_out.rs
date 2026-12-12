@@ -147,9 +147,10 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool)
             pool.token1 = address(to);
             pool.reserve0 = reserve.parse().unwrap();
             pool.reserve1 = pool.reserve0.clone();
-            let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
-            swap.raw_balance0 = pool.reserve0.clone();
-            swap.raw_balance1 = pool.reserve1.clone();
+            let data = &mut *pool;
+            let swap = data.v2.as_mut().unwrap().swap.as_mut().unwrap();
+            swap.raw_balance0 = data.reserve0.clone();
+            swap.raw_balance1 = data.reserve1.clone();
             pool
         })
         .collect();
@@ -628,6 +629,7 @@ fn assert_grid_or_better(f: &Value, quote: &Value) {
                 .iter_mut()
                 .find(|p| p.pool_id == edge.pool_id)
                 .unwrap();
+            let pool = &mut **pool;
             let (x, y) = if edge.zero_for_one {
                 (&mut pool.reserve0.0, &mut pool.reserve1.0)
             } else {

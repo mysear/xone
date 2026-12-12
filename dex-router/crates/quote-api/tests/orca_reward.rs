@@ -747,8 +747,9 @@ async fn replay_rewards(update: bool) {
         for (index, balance, delegated) in [(0, 2000, false), (1, 100, true), (2, 0, true)] {
             let mut case = bank.clone();
             let mut pool: Pool = serde_json::from_value(case["pool"].clone()).unwrap();
-            let mint = &pool.token0;
-            let state = pool.orca_whirlpool.as_mut().unwrap();
+            let fields = &mut *pool;
+            let mint = &fields.token0;
+            let state = fields.orca_whirlpool.as_mut().unwrap();
             let reward = &mut state.reward_infos[index];
             reward.mint = mint.clone();
             reward.vault = vault.clone();
@@ -769,7 +770,7 @@ async fn replay_rewards(update: bool) {
                     .mint_data;
                 case["accounts"][mint] = json!({"owner":program,"executable":false,"lamports":case["rent"]["182"],"data":[STANDARD.encode(hex::decode(mint_data).unwrap()),"base64"]});
             }
-            let mut pool_data = data(&case, &pool.pool_id);
+            let mut pool_data = data(&case, &fields.pool_id);
             let start = 269 + 128 * index;
             pool_data[start..start + 32].copy_from_slice(&meteora::pubkey(mint).unwrap());
             pool_data[start + 32..start + 64].copy_from_slice(&meteora::pubkey(&vault).unwrap());
@@ -793,7 +794,7 @@ async fn replay_rewards(update: bool) {
                             offset += 1;
                         }
                     }
-                    fixed.extend_from_slice(&meteora::pubkey(&pool.pool_id).unwrap());
+                    fixed.extend_from_slice(&meteora::pubkey(&fields.pool_id).unwrap());
                     lower.layout = "fixed".into();
                     case["accounts"][&lower.address]["data"][0] = STANDARD.encode(fixed).into();
                     case["accounts"][&lower.address]["lamports"] = json!(100_000_000);
@@ -807,9 +808,9 @@ async fn replay_rewards(update: bool) {
                     .unwrap()
                     .remove(&sparse.address);
             }
-            case["accounts"][&pool.pool_id]["data"][0] = STANDARD.encode(pool_data).into();
+            case["accounts"][&fields.pool_id]["data"][0] = STANDARD.encode(pool_data).into();
             case["accounts"][&vault] =
-                token_account(mint, &pool.pool_id, balance, program, &case["rent"]);
+                token_account(mint, &fields.pool_id, balance, program, &case["rent"]);
             case["accounts"][&destination] =
                 token_account(mint, recipient, 200, program, &case["rent"]);
             case["accounts"][recipient] = case["accounts"][caller].clone();

@@ -123,13 +123,14 @@ fn identical_v4_key_in_different_manager_is_a_distinct_physical_pool() {
         serde_json::from_str(include_str!("../../../test/contracts/singleton-state.json")).unwrap();
     let p: Pool = serde_json::from_value(f["pools"][0].clone()).unwrap();
     let mut other = p.clone();
-    let s = other.singleton_cl.as_mut().unwrap();
+    let data = &mut *other;
+    let s = data.singleton_cl.as_mut().unwrap();
     s.manager = format!("0x{}", "55".repeat(20));
     let key = xone_domain::singleton::pool_id(
-        &other.protocol,
+        &data.protocol,
         &s.manager,
-        &other.token0,
-        &other.token1,
+        &data.token0,
+        &data.token1,
         s.lp_fee,
         s.core.tick_spacing,
         &s.parameters,

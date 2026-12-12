@@ -156,7 +156,8 @@ fn malformed_or_missing_extension_quotes_reject_without_mutating_the_pool() {
         "legacy-token-fee",
     ] {
         let mut pool = valid.clone();
-        let state = pool.raydium_clmm.as_mut().unwrap();
+        let data = &mut *pool;
+        let state = data.raydium_clmm.as_mut().unwrap();
         match failure {
             "missing" => state.bitmap_extension = None,
             "positive-width" => {
@@ -165,14 +166,14 @@ fn malformed_or_missing_extension_quotes_reject_without_mutating_the_pool() {
             "negative-width" => {
                 state.bitmap_extension.as_mut().unwrap().negative.push(0);
             }
-            "wrong-pda" => state.bitmap_extension.as_mut().unwrap().address = pool.pool_id.clone(),
+            "wrong-pda" => state.bitmap_extension.as_mut().unwrap().address = data.pool_id.clone(),
             "legacy-static" => {
-                pool.protocol = "raydium-clmm-static".into();
-                pool.adapter_version = "raydium-clmm/6d7a0f82-spl-static-1".into();
+                data.protocol = "raydium-clmm-static".into();
+                data.adapter_version = "raydium-clmm/6d7a0f82-spl-static-1".into();
             }
             "legacy-token-fee" => {
-                pool.protocol = "raydium-clmm-token-fee".into();
-                pool.adapter_version = "raydium-clmm/6d7a0f82-spl-token-fee-1".into();
+                data.protocol = "raydium-clmm-token-fee".into();
+                data.adapter_version = "raydium-clmm/6d7a0f82-spl-token-fee-1".into();
                 state.collect_fee_on = 1;
             }
             _ => unreachable!(),

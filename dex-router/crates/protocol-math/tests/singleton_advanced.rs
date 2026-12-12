@@ -130,7 +130,7 @@ fn central_advanced_profile_dispatch_preserves_snapshot_identity() {
             q.amount_out.to_string(),
             c["expected"]["amount_out"].as_str().unwrap()
         );
-        let next = q.next_pool.singleton_advanced.unwrap();
+        let next = q.next_pool.into_data().singleton_advanced.unwrap();
         assert_eq!(
             next.key_fee,
             pool.singleton_advanced.as_ref().unwrap().key_fee

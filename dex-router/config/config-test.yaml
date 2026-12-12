@@ -79,6 +79,12 @@
     "max_body_bytes": 1048576,
     "requests_per_minute": 120,
     "quote_timeout_ms": 1500,
+    "quote_view_budget": {
+      "per_chain_views": 32,
+      "total_views": 128,
+      "per_chain_bytes": 536870912,
+      "total_bytes": 2147483648
+    },
     "quote_concurrency": 16
   },
   "chains": [
