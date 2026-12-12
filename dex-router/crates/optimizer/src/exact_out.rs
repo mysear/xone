@@ -32,10 +32,10 @@ use std::{
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{
     exact_out::{
-        compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, funded_single_route_only, ExactOutPathQuote,
+        compare_input_rates, curve_ng_uses_external_state, evaluate_path_owned, split_family, ExactOutPathQuote,
         ExactOutSnapshot, SHARED_CURVE_REPRICING_LIMIT,
     },
-    Edge, Funds,
+    Edge, Funds, SplitFamily,
 };
 
 pub const EXACT_OUT_GRID_PREFIXES_PER_CELL: usize = 4;
@@ -186,6 +186,22 @@ fn evaluate_allocation_candidate(
         return Err(err("DUPLICATE_PHYSICAL_POOL"));
     }
     xone_domain::validate_pool_dependencies(pools.iter())?;
+    let pancake_split = funds.is_some() && proposals.len() > 1
+        && split_family(&proposals[0].edges, true) == Some(SplitFamily::PancakeV2);
+    if pancake_split {
+        // Replay checks each path's block. Also bind disjoint paths to one bank.
+        let mut bank = None;
+        for edge in proposals.iter().flat_map(|proposal| &proposal.edges) {
+            let swap = state.get(&edge.pool_id)
+                .filter(|pool| pool.has_pancake_v2_swap())
+                .and_then(|pool| pool.v2.as_ref()?.swap.as_ref())
+                .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
+            let key = (swap.bank_block_number, &swap.bank_block_hash, swap.bank_unix_timestamp);
+            if *bank.get_or_insert(key) != key {
+                return Err(err("V2_SWAP_SNAPSHOT_BANK"));
+            }
+        }
+    }
     let (mut routes, mut input, mut delivered, mut targeted, mut tokens) = (
         Vec::new(),
         BigUint::zero(),
@@ -243,6 +259,9 @@ fn evaluate_allocation_candidate(
         }
         routes.push(quote);
     }
+    if pancake_split {
+        validate_pancake_split(&routes)?;
+    }
     if targeted != output.0 || delivered < targeted {
         return Err(err("EXACT_OUT_TARGET_NOT_CONSERVED"));
     }
@@ -272,9 +291,43 @@ fn evaluate_allocation_candidate(
 }
 
 fn unsupported_funded_split(proposals: &[ExactOutProposal], funds: Option<Funds<'_>>) -> bool {
-    funds.is_some()
-        && proposals.len() > 1
-        && proposals.iter().any(|proposal| funded_single_route_only(&proposal.edges))
+    if funds.is_none() || proposals.len() <= 1 {
+        return false;
+    }
+    let family = split_family(&proposals[0].edges, true);
+    family.is_none() || proposals[1..].iter().any(|proposal| split_family(&proposal.edges, true) != family)
+}
+
+/// Check cross-route identities both after ordered replay and when binding a plan.
+/// Reusing a pool in reverse is valid, but a factory has one pair per token set.
+pub fn validate_pancake_split(routes: &[ExactOutPathQuote]) -> Result<()> {
+    let mut paths = BTreeSet::new();
+    let mut pairs = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    let mut tokens = BTreeSet::<&String>::new();
+    for route in routes {
+        if !xone_routing::exact_out::funded_pancake_path("evm:56", &route.edges)
+            || route.factory != xone_domain::v2_swap::PANCAKE_FACTORY
+            || route.tokens.len() != route.edges.len() + 1
+            || !paths.insert(&route.tokens)
+        {
+            return Err(err("EXACT_OUT_INVALID_PANCAKE_SPLIT"));
+        }
+        tokens.extend(route.tokens.iter());
+        for (edge, hop) in route.edges.iter().zip(route.tokens.windows(2)) {
+            let pair = if edge.zero_for_one { (&hop[0], &hop[1]) } else { (&hop[1], &hop[0]) };
+            if pair.0 >= pair.1 || edge.to != hop[1]
+                || pairs.insert(pair, &edge.pool_id).is_some_and(|id| id != &edge.pool_id)
+                || ids.insert(&edge.pool_id, pair).is_some_and(|old| old != pair)
+            {
+                return Err(err("EXACT_OUT_INVALID_PANCAKE_SPLIT"));
+            }
+        }
+    }
+    if ids.keys().any(|id| tokens.contains(*id)) {
+        return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+    }
+    Ok(())
 }
 #[derive(Clone)]
 struct OverBudgetSplit {
@@ -287,6 +340,7 @@ struct Solver<'a, 's, 'e> {
     paths: &'a [ExactOutPathQuote],
     requires_first_route: Vec<bool>,
     can_split: Vec<bool>,
+    family: Vec<Option<SplitFamily>>,
     output: &'a Amount,
     boundaries: Vec<BigUint>,
     max_input: &'a Amount,
@@ -353,22 +407,44 @@ pub fn ordered_grid_scope_with_funds<'a>(
     limits: OptimizationLimits,
     funded: bool,
 ) -> (usize, bool, usize) {
-    let mut single_only = 0;
-    let requirements = first_route_requirements(pools, paths.into_iter().filter(|edges| {
-        let eligible = !funded || !funded_single_route_only(edges);
-        single_only += usize::from(!eligible);
-        eligible
+    let mut families = Vec::new();
+    let requirements = first_route_requirements(pools, paths.into_iter().inspect(|edges| {
+        families.push(split_family(edges, funded));
     }));
-    let first_only = requirements.iter().filter(|&&required| required).count();
-    let splits = settlement_split_limit(limits, amount, requirements.len(), first_only);
-    let count = proposal_count(
-        requirements.len(),
-        first_only,
-        limits.distinct_parts(amount),
-        splits,
-        limits.max_evaluations,
-    ).saturating_add(single_only).min(limits.max_evaluations.saturating_add(1));
-    (count, count <= limits.max_evaluations, splits.max(usize::from(single_only > 0)))
+    grid_scope(&families, &requirements, amount, limits)
+}
+
+fn grid_scope(
+    families: &[Option<SplitFamily>],
+    requirements: &[bool],
+    amount: &Amount,
+    limits: OptimizationLimits,
+) -> (usize, bool, usize) {
+    let mut count = families.iter().filter(|family| family.is_none()).count();
+    let mut splits = usize::from(count > 0);
+    for family in [SplitFamily::General, SplitFamily::PancakeV2] {
+        let candidates = families.iter().zip(requirements).filter(|(f, _)| **f == Some(family));
+        let paths = candidates.clone().count();
+        let first_only = candidates.filter(|(_, required)| **required).count();
+        let limit = settlement_split_limit(limits, amount, paths, first_only);
+        splits = splits.max(limit);
+        count = count.saturating_add(proposal_count(
+            paths, first_only, limits.distinct_parts(amount), limit, limits.max_evaluations,
+        )).min(limits.max_evaluations.saturating_add(1));
+    }
+    (count, count <= limits.max_evaluations, splits)
+}
+
+/// Preserve candidate ranking across settlement families and discard families
+/// with no possible split before bounded seed or integer enumeration.
+fn split_families(families: &[Option<SplitFamily>]) -> Vec<SplitFamily> {
+    let mut result = Vec::new();
+    for &family in families.iter().flatten() {
+        if !result.contains(&family) && families.iter().filter(|&&f| f == Some(family)).count() > 1 {
+            result.push(family);
+        }
+    }
+    result
 }
 
 fn settlement_split_limit(
@@ -397,6 +473,9 @@ impl Solver<'_, '_, '_> {
     }
 
     fn order_with_first_route<T>(&self, plan: &mut [T], path: impl Fn(&T) -> usize) -> bool {
+        if plan.windows(2).any(|pair| self.family[path(&pair[0])] != self.family[path(&pair[1])]) {
+            return false;
+        }
         let mut required = plan
             .iter()
             .enumerate()
@@ -634,16 +713,19 @@ impl Solver<'_, '_, '_> {
 
     fn off_grid_candidates(&self) -> Result<Vec<Vec<(usize, BigUint)>>> {
         self.check()?;
-        let mut candidates = off_grid_proposals(
-            self.pools,
-            self.paths.iter().enumerate().filter_map(|(index, path)| {
-                self.can_split[index].then_some((index, path.edges.as_slice()))
-            }),
-            self.output,
-            self.limits,
-            Quantity::Output,
-            || self.check().is_ok(),
-        );
+        let mut candidates = Vec::new();
+        for family in split_families(&self.family) {
+            candidates.extend(off_grid_proposals(
+                self.pools,
+                self.paths.iter().enumerate().filter_map(|(index, path)| {
+                    (self.family[index] == Some(family)).then_some((index, path.edges.as_slice()))
+                }),
+                self.output,
+                self.limits,
+                Quantity::Output,
+                || self.check().is_ok(),
+            ));
+        }
         candidates.retain_mut(|plan| self.order_split(plan));
         let mut unique = BTreeSet::new();
         candidates.retain(|plan| unique.insert(plan.clone()));
@@ -1053,6 +1135,7 @@ impl Solver<'_, '_, '_> {
             self.paths.iter().map(|path| path.edges.as_slice()),
             evaluation_end - self.evaluations,
             |left, right| self.can_split[left] && self.can_split[right]
+                && self.family[left] == self.family[right]
                 && !(self.requires_first_route[left] && self.requires_first_route[right]),
             || self.check(),
         )?;
@@ -1099,6 +1182,7 @@ impl Solver<'_, '_, '_> {
                     return Ok(());
                 }
                 if !self.can_split[index]
+                    || plan.first().is_some_and(|&(first, _)| self.family[first] != self.family[index])
                     || (!plan.is_empty() && self.requires_first_route[index])
                     || plan.iter().any(|&(used, _)| used == index)
                 {
@@ -1152,6 +1236,7 @@ impl Solver<'_, '_, '_> {
                             break 'prefixes;
                         }
                         if !self.can_split[index]
+                            || prefix.first().is_some_and(|&(first, _)| self.family[first] != self.family[index])
                             || (depth != 0 && self.requires_first_route[index])
                             || prefix.iter().any(|&(used, _)| used == index)
                         {
@@ -1499,13 +1584,9 @@ fn optimize_inner<'a>(
     )?;
     let requires_first_route =
         first_route_requirements(pools, paths.iter().map(|path| path.edges.as_slice()));
-    let can_split: Vec<_> = paths.iter().map(|path| {
-        funds.is_none() || !funded_single_route_only(&path.edges)
-    }).collect();
-    let split_candidates = can_split.iter().zip(&requires_first_route).filter(|(eligible, _)| **eligible);
-    let split_paths = split_candidates.clone().count();
-    let first_only = split_candidates.filter(|(_, required)| **required).count();
-    let splits = settlement_split_limit(limits, output, split_paths, first_only).max(1);
+    let family: Vec<_> = paths.iter().map(|path| split_family(&path.edges, funds.is_some())).collect();
+    let can_split = family.iter().map(Option::is_some).collect();
+    let (count, _, splits) = grid_scope(&family, &requires_first_route, output, limits);
     let limits = OptimizationLimits {
         max_splits: splits,
         parts: limits.distinct_parts(output),
@@ -1516,6 +1597,7 @@ fn optimize_inner<'a>(
         paths,
         requires_first_route,
         can_split,
+        family,
         output,
         boundaries: (0..=limits.parts)
             .map(|part| &output.0 * part / limits.parts)
@@ -1606,13 +1688,6 @@ fn optimize_inner<'a>(
     let mut off_grid_seeds = BTreeSet::new();
     let mut completed = GridReplays::default();
     let initial_step = (&output.0 / limits.parts / 2u8).max(BigUint::one());
-    let count = proposal_count(
-        split_paths,
-        first_only,
-        limits.parts,
-        grid_splits,
-        limits.max_evaluations,
-    ) + (paths.len() - split_paths);
     let refinement = seeded.and_then(|()| {
         if splits == 1 || solver.exhausted {
             grid_exhaustive = !seed_limited && !solver.exhausted;
@@ -1656,49 +1731,51 @@ fn optimize_inner<'a>(
             // A capacity-limited route may supply the cheapest shard even
             // when another route can fill the entire order. Reserve the rest
             // of the budget for grid and off-grid refinement.
-            let can_split = solver.can_split.clone();
-            let eligible_probes = || paths.iter().enumerate().filter(|(index, _)| can_split[*index]);
-            let affordable = || eligible_probes()
-                .filter(|(_, path)| &path.amount_in <= max_input);
-            let probes = || affordable()
-                // A full-order probe cannot start a split. Leave it available
-                // after smaller probes, when its actual target can be reduced.
-                .filter(|(_, path)| path.output_target() < output)
-                .chain(affordable().filter(|(_, path)| path.output_target() >= output))
-                .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
-            let oversized_probes = eligible_probes()
-                .filter(|(_, path)| &path.amount_in > max_input)
-                .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
-            let mut cheap_probes = probes().collect::<Vec<_>>();
-            cheap_probes.sort_by(|(a, target_a, _, _), (b, target_b, _, _)| {
-                (*target_a >= output)
-                    .cmp(&(*target_b >= output))
-                    .then_with(|| compare_input_rates(&paths[*a], &paths[*b]))
-            });
+            let families = solver.family.clone();
             let by_id = pools.iter().map(|pool| (pool.pool_id.as_str(), pool)).collect();
             let execution = solver.execution;
             let can_continue = move || execution.check_deadline().is_ok();
-            let mut seeds = capacity_seeds(&by_id, output, splits, Some(max_input), false, &first_only, probes(), can_continue)
-                .chain(capacity_seeds(
-                    &by_id, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(), can_continue,
-                ))
-                .chain(capacity_seeds(
-                    &by_id, output, splits, Some(max_input), true, &first_only, probes().chain(oversized_probes.clone()), can_continue,
-                ))
-                .chain(capacity_seeds(
-                    &by_id, output, splits, Some(max_input), true, &first_only,
-                    cheap_probes.iter().copied().chain(oversized_probes), can_continue,
-                ));
-            while solver.evaluations < limits.max_evaluations
-                && (solver.best.is_none() || solver.evaluations < improvement_limit)
-            {
-                let Some(mut seed) = seeds.next() else {
-                    break;
-                };
-                if !solver.order_split(&mut seed) {
-                    continue;
+            for family in split_families(&families) {
+                let eligible_probes = || paths.iter().enumerate().filter(|(index, _)| families[*index] == Some(family));
+                let affordable = || eligible_probes()
+                    .filter(|(_, path)| &path.amount_in <= max_input);
+                let probes = || affordable()
+                    // A full-order probe cannot start a split. Leave it available
+                    // after smaller probes, when its actual target can be reduced.
+                    .filter(|(_, path)| path.output_target() < output)
+                    .chain(affordable().filter(|(_, path)| path.output_target() >= output))
+                    .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
+                let oversized_probes = eligible_probes()
+                    .filter(|(_, path)| &path.amount_in > max_input)
+                    .map(|(index, path)| (index, path.output_target(), &path.amount_in, path.edges.as_slice()));
+                let mut cheap_probes = probes().collect::<Vec<_>>();
+                cheap_probes.sort_by(|(a, target_a, _, _), (b, target_b, _, _)| {
+                    (*target_a >= output)
+                        .cmp(&(*target_b >= output))
+                        .then_with(|| compare_input_rates(&paths[*a], &paths[*b]))
+                });
+                let mut seeds = capacity_seeds(&by_id, output, splits, Some(max_input), false, &first_only, probes(), can_continue)
+                    .chain(capacity_seeds(
+                        &by_id, output, splits, Some(max_input), false, &first_only, cheap_probes.iter().copied(), can_continue,
+                    ))
+                    .chain(capacity_seeds(
+                        &by_id, output, splits, Some(max_input), true, &first_only, probes().chain(oversized_probes.clone()), can_continue,
+                    ))
+                    .chain(capacity_seeds(
+                        &by_id, output, splits, Some(max_input), true, &first_only,
+                        cheap_probes.iter().copied().chain(oversized_probes), can_continue,
+                    ));
+                while solver.evaluations < limits.max_evaluations
+                    && (solver.best.is_none() || solver.evaluations < improvement_limit)
+                {
+                    let Some(mut seed) = seeds.next() else {
+                        break;
+                    };
+                    if !solver.order_split(&mut seed) {
+                        continue;
+                    }
+                    try_capacity(&mut solver, seed, false)?;
                 }
-                try_capacity(&mut solver, seed, false)?;
             }
         }
         if solver.evaluations == limits.max_evaluations {
@@ -1760,7 +1837,10 @@ fn optimize_inner<'a>(
         } else {
             MIN_INDEPENDENT_GRID_EVALUATIONS
         };
+        // The independent DP does not track Pancake's cross-route factory
+        // mapping or bank identity. Validate those on ordered grid replay.
         if grid_splits >= 2 && remaining >= minimum_grid_work
+            && !solver.family.contains(&Some(SplitFamily::PancakeV2))
             && solver.scorer.as_ref().is_none_or(|scorer| !scorer.ranks_costs())
             && limits.parts <= MAX_INDEPENDENT_GRID_PARTS
         {
@@ -1881,7 +1961,7 @@ fn optimize_inner<'a>(
                     &grid, &center, pools, |index| &paths[index].edges,
                     &mut off_grid_seeds, qualify,
                 )?);
-                let alternatives = || (0..paths.len()).filter(|&path| solver.can_split[path]);
+                let alternatives = || (0..paths.len()).filter(|&path| solver.family[path] == solver.family[center[0].0]);
                 neighbors.extend(expand_split_route_neighbors(
                     &center, splits, alternatives(), &mut off_grid_seeds, uncovered,
                 )?);
@@ -1931,11 +2011,22 @@ fn optimize_inner<'a>(
             solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, Some(&mut completed))?;
         }
         if grid_exhaustive && off_grid.len() == 0 && solver.execution.refinement_until.is_some() {
-            off_grid = super::search::remaining_shared_splits(
-                pools, paths.iter().enumerate().filter_map(|(i, path)| solver.can_split[i].then_some((i, path.edges.as_slice()))),
-                output, OptimizationLimits { max_evaluations: limits.max_evaluations - solver.evaluations, ..limits },
-                &solver.requires_first_route, &off_grid_seeds, || solver.check(),
-            )?.into_iter();
+            let remaining = limits.max_evaluations - solver.evaluations;
+            let mut pending = Vec::new();
+            for family in split_families(&solver.family) {
+                pending.extend(super::search::remaining_shared_splits(
+                    pools, paths.iter().enumerate().filter_map(|(i, path)| {
+                        (solver.family[i] == Some(family)).then_some((i, path.edges.as_slice()))
+                    }),
+                    output, OptimizationLimits { max_evaluations: remaining - pending.len(), ..limits },
+                    &solver.requires_first_route, &off_grid_seeds, || solver.check(),
+                )?);
+                // Keep the extra candidate as a truncation witness across families.
+                if pending.len() > remaining {
+                    break;
+                }
+            }
+            off_grid = pending.into_iter();
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         }
         Ok(())

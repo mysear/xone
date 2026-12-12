@@ -620,6 +620,12 @@ pub fn route_state_conflicts(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SplitFamily {
+    General,
+    PancakeV2,
+}
+
 /// Compare verified two-route splits with the full order and any retained cover.
 fn best_disjoint_pair<'a>(
     fallback: Option<(&'a [Edge], &Amount)>,
@@ -627,7 +633,7 @@ fn best_disjoint_pair<'a>(
     candidates: impl Iterator<Item = (&'a [Edge], &'a Amount)>,
     pools: &BTreeMap<String, Pool>,
     (target, max_total): (&'a Amount, Option<&Amount>),
-    funds: Option<Funds<'_>>,
+    split_family: impl Fn(&[Edge]) -> Option<SplitFamily>,
     other_slots: usize,
     requires_first: impl Fn(&[Edge]) -> bool,
     improves: impl Fn(&Amount, &Amount) -> bool,
@@ -641,13 +647,14 @@ fn best_disjoint_pair<'a>(
     let routes = fallback.into_iter().map(|(edges, _)| (edges, target))
         .chain(candidates.take(MAX_SPLIT_CAPACITY_ROUTES))
         .map(|(edges, capacity)| {
-            let eligible = !capacity.0.is_zero() && (funds.is_none()
-                || edges.iter().all(|edge| edge.protocol != xone_domain::trident::PROFILE));
+            let family = split_family(edges);
+            let eligible = !capacity.0.is_zero() && family.is_some();
             (
                 edges,
                 capacity,
                 eligible.then(|| route_state_access(edges, |id| pools.get(id))),
                 requires_first(edges),
+                family,
             )
         })
         .collect::<Vec<_>>();
@@ -724,13 +731,13 @@ fn best_disjoint_pair<'a>(
             comparisons_limited = true;
             break;
         }
-        let (_, left_capacity, Some(left_access), left_first) = &routes[left] else {
+        let (_, left_capacity, Some(left_access), left_first, left_family) = &routes[left] else {
             continue;
         };
-        let (_, right_capacity, Some(right_access), right_first) = &routes[right] else {
+        let (_, right_capacity, Some(right_access), right_first, right_family) = &routes[right] else {
             continue;
         };
-        if (*left_first && *right_first) || route_state_conflicts(left_access, right_access) {
+        if left_family != right_family || (*left_first && *right_first) || route_state_conflicts(left_access, right_access) {
             continue;
         }
         let min = (&target.0 - (&right_capacity.0).min(&target.0)).max(one.clone());
@@ -797,7 +804,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
 
     let exact_in = best_disjoint_pair(
         None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
-        &BTreeMap::new(), (&target, None), None, 5, |_| false, |a, b| a > b, || Ok(true),
+        &BTreeMap::new(), (&target, None), |_| Some(SplitFamily::General), 5, |_| false, |a, b| a > b, || Ok(true),
         |route, quantity| Ok(price(route, quantity, 28, 45)),
     ).unwrap();
     assert_eq!(exact_in, (Some(expected.clone()), false));
@@ -806,7 +813,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
         let limit = amount(input_cap);
         let exact_out = best_disjoint_pair(
             None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
-            &BTreeMap::new(), (&target, Some(&limit)), None, 5, |_| false, |a, b| a < b, || Ok(true),
+            &BTreeMap::new(), (&target, Some(&limit)), |_| Some(SplitFamily::General), 5, |_| false, |a, b| a < b, || Ok(true),
             |route, quantity| Ok(price(route, quantity, 20, pair_price)),
         ).unwrap();
         assert_eq!(exact_out, (improves.then(|| expected.clone()), false));
@@ -834,7 +841,7 @@ fn disjoint_pairs_can_fill_the_gap_between_observed_capacities() {
             routes.iter().zip(&observed).map(|(route, capacity)| (route.as_slice(), capacity)),
             &BTreeMap::new(),
             (&target, max_total.as_ref()),
-            None,
+            |_| Some(SplitFamily::General),
             2,
             |_| false,
             |a, b| a < b,
@@ -1303,7 +1310,7 @@ fn exact_out_candidate_truncation_retains_a_cover_that_can_settle_in_order() {
         probes.iter().map(|(edges, capacity, _)| (edges.as_slice(), capacity)),
         &pools,
         (&target, Some(&max_input)),
-        None,
+        |_| Some(SplitFamily::General),
         2,
         requires_first,
         |total, best| total < best,
@@ -3243,7 +3250,8 @@ fn search_candidates_inner(
                 found.iter().map(|candidate| (candidate.0.edges.as_slice(), &candidate.0.amount_in)),
                 &base,
                 (input, None),
-                funds,
+                |edges| (funds.is_none() || edges.iter().all(|edge| edge.protocol != xone_domain::trident::PROFILE))
+                    .then_some(SplitFamily::General),
                 remaining,
                 |_| false,
                 |total, best| total > best,

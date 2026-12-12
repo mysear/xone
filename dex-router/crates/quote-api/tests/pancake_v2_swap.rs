@@ -174,10 +174,15 @@ fn complete_swap_advances_balances_clock_and_router_rounding() {
 }
 
 fn api(s: Snapshot) -> Api {
+    api_with_parts(s, 20)
+}
+
+fn api_with_parts(s: Snapshot, parts: usize) -> Api {
     let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     config.token = "pancake-swap-regression".into();
     config.config.chains[0].key = "evm:56".into();
     config.config.routing.max_state_age_ms = 315360000000;
+    config.config.routing.split_parts = parts;
     config.config.api.quote_timeout_ms = 30000;
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(s).unwrap();
@@ -255,6 +260,36 @@ fn check_pancake_plan(req: &Value, quote: &Value) {
     let reference = serde_json::from_value(quote["snapshotRef"].clone()).unwrap();
     let policy = quote["economicPolicyHash"].as_str().unwrap();
     build(&context, &allocation, &reference, policy).unwrap();
+    if allocation.routes.len() == 2 {
+        let short =
+            usize::from(allocation.routes[0].edges.len() > allocation.routes[1].edges.len());
+        let long = 1 - short;
+        // Keep both legs individually valid while breaking their joint identities.
+        let mut bad = allocation.clone();
+        let branch_pool = usize::from(context.sell_token < context.buy_token);
+        bad.routes[short].edges[branch_pool].pool_id = format!("0x{:040x}", 30);
+        assert!(build(&context, &bad, &reference, policy).is_err());
+        let mut bad = allocation.clone();
+        // One factory cannot register two Pair addresses for A-B.
+        bad.routes[short].edges[1 - branch_pool].pool_id = format!("0x{:040x}", 110);
+        assert!(build(&context, &bad, &reference, policy).is_err());
+        let mut bad = allocation.clone();
+        for edge in &mut bad.routes[short].edges {
+            edge.protocol = "pancake-v3".into();
+        }
+        assert!(build(&context, &bad, &reference, policy).is_err());
+        let mut bad = allocation.clone();
+        let route = &mut bad.routes[short];
+        route.tokens[1] = format!("0x{:040x}", 25);
+        route.edges[0].to = route.tokens[1].clone();
+        assert!(build(&context, &bad, &reference, policy).is_err());
+        let mut bad = allocation.clone();
+        let route = &mut bad.routes[long];
+        route.edges = allocation.routes[short].edges.clone();
+        route.tokens = allocation.routes[short].tokens.clone();
+        route.amounts.remove(1);
+        assert!(build(&context, &bad, &reference, policy).is_err());
+    }
     for change in 0..5 {
         let mut bad = allocation.clone();
         let route = &mut bad.routes[0];
@@ -375,4 +410,208 @@ async fn complete_pancake_paths_compete_with_direct_quotes_in_both_directions() 
             "EXACT_OUT_MAX_INPUT"
         );
     }
+}
+
+// A-B-D and A-B-C-D share A-B. Dropping A-B leaves two independent paths.
+// The first swap on A-B incorporates a token0 donation into the next reserves.
+fn split_snapshot(shared: bool) -> Snapshot {
+    let mut s = snapshot();
+    let template = s.pools.pop().unwrap();
+    for (i, (a, b)) in [(10, 20), (20, 40), (20, 30), (30, 40)]
+        .into_iter()
+        .enumerate()
+    {
+        if !shared && i == 0 {
+            continue;
+        }
+        let mut pool = template.clone();
+        pool.token0 = format!("0x{a:040x}");
+        pool.token1 = format!("0x{b:040x}");
+        pool.pool_id = format!("0x{:040x}", 100 + i);
+        let reserve = if i == 0 { 160u64 } else { 60 };
+        pool.reserve0 = Amount(reserve.into());
+        pool.reserve1 = pool.reserve0.clone();
+        swap(&mut pool).raw_balance0 = Amount((reserve + if i == 0 { 6 } else { 0 }).into());
+        swap(&mut pool).raw_balance1 = Amount(reserve.into());
+        s.pools.push(pool);
+    }
+    s.reference.scope_hash = scope_hash(&s.pools).unwrap();
+    s
+}
+
+// Independent Router.getAmountsIn and Pair balance updates for these four pools.
+fn replay_split(legs: &[(bool, u64)], shared: bool, reverse: bool) -> (u64, Vec<Vec<String>>) {
+    let mut reserves = [[60u64; 2]; 4];
+    reserves[0] = [160; 2];
+    let mut balances = reserves;
+    balances[0][0] += 6;
+    let input = usize::from(reverse);
+    let output = 1 - input;
+    let mut total = 0;
+    let mut amounts = Vec::new();
+    for &(long, target) in legs {
+        let mut ids = if long { vec![2, 3] } else { vec![1] };
+        if shared {
+            ids.insert(0, 0);
+        }
+        if reverse {
+            ids.reverse();
+        }
+        let mut path = vec![target; ids.len() + 1];
+        for (i, &id) in ids.iter().enumerate().rev() {
+            let out = path[i + 1];
+            path[i] =
+                reserves[id][input] * out * 10_000 / ((reserves[id][output] - out) * 9975) + 1;
+        }
+        for (i, id) in ids.into_iter().enumerate() {
+            balances[id][input] += path[i];
+            balances[id][output] -= path[i + 1];
+            reserves[id] = balances[id];
+        }
+        total += path[0];
+        amounts.push(path.iter().map(u64::to_string).collect());
+    }
+    (total, amounts)
+}
+
+#[tokio::test]
+async fn pancake_ordered_splits_match_every_integer_partition_and_both_orders() {
+    for (shared, reverse) in [(true, false), (true, true), (false, false)] {
+        let api = api(split_snapshot(shared));
+        let mut best = u64::MAX;
+        let mut single = u64::MAX;
+        for long in [false, true] {
+            single = single.min(replay_split(&[(long, 20)], shared, reverse).0);
+            for part in 1..20 {
+                best =
+                    best.min(replay_split(&[(long, part), (!long, 20 - part)], shared, reverse).0);
+            }
+        }
+        assert!(best < single);
+        let start = if shared { 10 } else { 20 };
+        let (sell, buy) = if reverse { (40, start) } else { (start, 40) };
+        let mut req = json!({
+            "chainKey":"evm:56", "kind":"EXACT_OUT",
+            "sellToken":format!("0x{sell:040x}"), "buyToken":format!("0x{buy:040x}"),
+            "buyAmount":"20", "maxSellAmount":"200", "slippageBps":0,
+            "caller":format!("0x{:040x}",51), "recipient":format!("0x{:040x}",52),
+            "verification":"FAST"
+        });
+        let quote = api
+            .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(quote["requiredSellAmount"], best.to_string());
+        assert_eq!(quote["unusedInputBudget"], (200 - best).to_string());
+        let routes = quote["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        let legs: Vec<(bool, u64)> = routes
+            .iter()
+            .map(|r| {
+                (
+                    r["edges"].as_array().unwrap().len() == 2 + usize::from(shared),
+                    r["amount_out"].as_str().unwrap().parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_ne!(legs[0].0, legs[1].0);
+        assert_eq!(legs[0].1 + legs[1].1, 20);
+        let (required, amounts) = replay_split(&legs, shared, reverse);
+        assert_eq!(required, best);
+        for (route, expected) in routes.iter().zip(amounts) {
+            assert_eq!(route["amounts"], json!(expected));
+        }
+        let quality = &quote["quality"];
+        assert_eq!(
+            quality["pathPolicy"]["pancake-v2"],
+            "BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS"
+        );
+        assert_eq!(quality["allocationSearch"]["exhaustiveWithinGrid"], true);
+        assert_eq!(quality["retainedAllocationScope"]["maxSplits"], 2);
+        assert_eq!(
+            quality["singleRouteBaseline"]["selectedRawImprovement"],
+            (single - best).to_string()
+        );
+        if shared {
+            check_pancake_plan(&req, &quote);
+        }
+        req["maxSellAmount"] = json!((best - 1).to_string());
+        assert_eq!(
+            api.quote_exact_out(serde_json::from_value(req).unwrap())
+                .await
+                .unwrap_err()
+                .0,
+            "EXACT_OUT_MAX_INPUT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pancake_split_fills_a_target_beyond_each_path_capacity() {
+    for parts in [20, 60] {
+        check_capacity_split(parts).await;
+    }
+}
+
+async fn check_capacity_split(parts: usize) {
+    // Each final Pair holds exactly 60 output atoms, so neither path can fill
+    // this alone. B-C-D can supply at most 29 before C's input reaches 60.
+    let api = api_with_parts(split_snapshot(false), parts);
+    let req = json!({
+        "chainKey":"evm:56", "kind":"EXACT_OUT",
+        "sellToken":format!("0x{:040x}",20), "buyToken":format!("0x{:040x}",40),
+        "buyAmount":"60", "maxSellAmount":"500", "slippageBps":0,
+        "caller":format!("0x{:040x}",51), "recipient":format!("0x{:040x}",52),
+        "verification":"FAST"
+    });
+    let quote = api
+        .quote_exact_out(serde_json::from_value(req).unwrap())
+        .await
+        .unwrap();
+    assert!(quote["quality"].get("singleRouteBaseline").is_none());
+    let routes = quote["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2);
+    let mut best_grid = u64::MAX;
+    let mut best_atomic = u64::MAX;
+    for via in 1..30 {
+        let cost = replay_split(&[(true, via), (false, 60 - via)], false, false).0;
+        best_atomic = best_atomic.min(cost);
+        if via % (60 / parts as u64) == 0 {
+            best_grid = best_grid.min(cost);
+        }
+    }
+    let mut bought = 0;
+    let mut sold = 0;
+    let mut lengths = Vec::new();
+    for route in routes {
+        let hops = route["edges"].as_array().unwrap().len();
+        lengths.push(hops);
+        let target = route["amount_out"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let (input, amounts) = replay_split(&[(hops == 2, target)], false, false);
+        assert_eq!(route["amounts"], json!(amounts[0]));
+        sold += input;
+        bought += target;
+    }
+    lengths.sort_unstable();
+    assert_eq!(lengths, [1, 2]);
+    assert_eq!(bought, 60);
+    eprintln!(
+        "Pancake split parts={parts} selected={sold} grid_min={best_grid} atomic_min={best_atomic}"
+    );
+    assert_eq!(best_atomic, 183);
+    if parts == 60 {
+        assert_eq!(sold, best_atomic);
+        assert_eq!(quote["quality"]["allocationSearch"]["splitParts"], 60);
+        assert_eq!(
+            quote["quality"]["allocationSearch"]["exhaustiveWithinGrid"],
+            true
+        );
+    }
+    assert!((best_atomic..=best_grid).contains(&sold));
+    assert_eq!(quote["requiredSellAmount"], sold.to_string());
+    assert_eq!(quote["unusedInputBudget"], (500 - sold).to_string());
 }

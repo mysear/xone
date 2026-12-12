@@ -202,9 +202,19 @@ pub fn volatile_deployment(chain: &str) -> Option<(&'static str, &'static str)> 
 pub fn funded_single_route_only(edges: &[Edge]) -> bool {
     edges.iter().any(|edge| {
         edge.protocol == xone_domain::trident::PROFILE
-            || edge.protocol == "pancake-v2"
             || xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol)
     })
+}
+
+/// Funded Pancake paths settle only with other full-state Pancake paths.
+pub fn split_family(edges: &[Edge], funded: bool) -> Option<crate::SplitFamily> {
+    if funded && funded_single_route_only(edges) {
+        None
+    } else if funded && edges.iter().any(|edge| edge.protocol == "pancake-v2") {
+        funded_pancake_path("evm:56", edges).then_some(crate::SplitFamily::PancakeV2)
+    } else {
+        Some(crate::SplitFamily::General)
+    }
 }
 
 pub fn estimate_only_pool(pool: &Pool) -> bool {
@@ -2145,51 +2155,66 @@ fn search_candidates_inner(
             refinement_deadline_hit = true;
         } else if truncated || fallback.is_none() {
             let mut partial_inputs = BTreeMap::new();
-            let capacity = crate::prioritize_split_capacity(
-                &mut candidates,
-                &state,
-                (remaining, max_splits),
-                output,
-                refinement.map(|(_, max_input)| max_input),
-                |candidate| {
-                    (funds.is_none() || !funded_single_route_only(&candidate.edges))
-                    .then(|| (candidate.output_target(), &candidate.amount_in))
-                },
-                |candidate| &candidate.edges,
-                requires_first,
-                || {
-                    execution.check_deadline()?;
-                    if capacity_cutoff() {
-                        return Err(err(crate::CAPACITY_REFINEMENT_CUTOFF));
-                    }
-                    Ok(())
-                },
-                |candidate, amount, available| {
-                    let key = (candidate.edges.clone(), amount.clone());
-                    if let Some(input) = partial_inputs.get(&key) {
-                        return Ok(matches!(input, Some(input) if input <= available));
-                    }
-                    if evaluations >= budget.max_expansions {
-                        // The optimizer will replay the tentative retained
-                        // combination within its own evaluation budget.
-                        search_work_limit_hit = true;
-                        return Ok(truncated);
-                    }
-                    evaluations += 1;
-                    let signed = funds.is_some() && uses_singleton_signed_execution(&candidate.edges);
-                    let input = match probe_path(&candidate.edges, &Amount(amount.clone()), signed) {
-                        Ok(quote) => Some(quote.amount_in.0),
-                        Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
-                            split_rate_budget.limited = true;
+            // A funded Pancake cover cannot use another protocol to fill a gap.
+            let family_of = |path: &ExactOutPathQuote| split_family(&path.edges, funds.is_some());
+            let mut families = [crate::SplitFamily::General, crate::SplitFamily::PancakeV2];
+            if candidates.iter().find_map(family_of) == Some(families[1]) {
+                families.swap(0, 1);
+            }
+            let mut capacity = Ok(None);
+            for family in families {
+                if !candidates.iter().any(|path| family_of(path) == Some(family)) {
+                    continue;
+                }
+                capacity = crate::prioritize_split_capacity(
+                    &mut candidates,
+                    &state,
+                    (remaining, max_splits),
+                    output,
+                    refinement.map(|(_, max_input)| max_input),
+                    |candidate| {
+                        (family_of(candidate) == Some(family))
+                            .then(|| (candidate.output_target(), &candidate.amount_in))
+                    },
+                    |candidate| &candidate.edges,
+                    requires_first,
+                    || {
+                        execution.check_deadline()?;
+                        if capacity_cutoff() {
+                            return Err(err(crate::CAPACITY_REFINEMENT_CUTOFF));
+                        }
+                        Ok(())
+                    },
+                    |candidate, amount, available| {
+                        let key = (candidate.edges.clone(), amount.clone());
+                        if let Some(input) = partial_inputs.get(&key) {
+                            return Ok(matches!(input, Some(input) if input <= available));
+                        }
+                        if evaluations >= budget.max_expansions {
+                            // The optimizer will replay the tentative retained
+                            // combination within its own evaluation budget.
+                            search_work_limit_hit = true;
                             return Ok(truncated);
                         }
-                        Err(_) => None,
-                    };
-                    let fits = input.as_ref().is_some_and(|input| input <= available);
-                    partial_inputs.insert(key, input);
-                    Ok(fits)
-                },
-            );
+                        evaluations += 1;
+                        let signed = funds.is_some() && uses_singleton_signed_execution(&candidate.edges);
+                        let input = match probe_path(&candidate.edges, &Amount(amount.clone()), signed) {
+                            Ok(quote) => Some(quote.amount_in.0),
+                            Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => {
+                                split_rate_budget.limited = true;
+                                return Ok(truncated);
+                            }
+                            Err(_) => None,
+                        };
+                        let fits = input.as_ref().is_some_and(|input| input <= available);
+                        partial_inputs.insert(key, input);
+                        Ok(fits)
+                    },
+                );
+                if !matches!(capacity, Ok(None)) {
+                    break;
+                }
+            }
             match capacity {
                 Err(error) if error.0 == crate::CAPACITY_REFINEMENT_CUTOFF => refinement_deadline_hit = true,
                 Err(error) => return Err(error),
@@ -2254,7 +2279,7 @@ fn search_candidates_inner(
                 candidates.iter().map(|candidate| (candidate.edges.as_slice(), candidate.output_target())),
                 &state,
                 (output, refinement.map(|(_, limit)| limit)),
-                funds,
+                |edges| split_family(edges, funds.is_some()),
                 remaining,
                 requires_first,
                 |total, best| total < best,

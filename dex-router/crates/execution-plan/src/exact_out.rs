@@ -411,7 +411,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                         && (route.tokens[index] == xone_domain::singleton::ZERO_ADDRESS
                             || edge.zero_for_one != (route.tokens[index] < edge.to)))
                     || (pancake_path && route.factory != v2_swap::PANCAKE_FACTORY)
-                    || allocation.routes.len() != 1
+                    || (allocation.routes.len() != 1 && !pancake_path)
                     || edge.pool_id == route.factory
                     || [&edge.pool_id, &route.factory].into_iter().any(|address| {
                         address == xone_domain::singleton::ZERO_ADDRESS || route.tokens.contains(address)
@@ -615,6 +615,14 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         }
         input += &route.amount_in.0;
         output += &route.amount_out.0;
+    }
+    // Per-route validation above binds the chain, token sequence and accounts.
+    // Reuse the optimizer's cross-route identities for independently built plans.
+    if allocation.routes.len() > 1
+        && allocation.routes.iter().flat_map(|r| &r.edges).any(|e| e.protocol == "pancake-v2")
+    {
+        xone_optimizer::exact_out::validate_pancake_split(&allocation.routes)
+            .map_err(|_| err("EXACT_OUT_INVALID_PLAN"))?;
     }
     let actual = allocation.gross_output();
     allocation.intermediate_surplus()?;

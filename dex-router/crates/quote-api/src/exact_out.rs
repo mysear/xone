@@ -3,6 +3,18 @@ use super::*;
 use xone_execution_plan::exact_out::{self as plan, ExactOutPlan, ENGINE};
 use xone_optimizer::exact_out::ExactOutAllocation;
 
+pub(super) fn pancake_path_policy(plan: &ExactOutPlan) -> &'static str {
+    if plan.allocation.routes.len() > 1
+        && plan.allocation.routes.iter().all(|route| {
+            xone_routing::exact_out::funded_pancake_path(&plan.context.chain_key, &route.edges)
+        })
+    {
+        "BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS"
+    } else {
+        xone_protocol_math::capabilities::PANCAKE_V2_SCOPE
+    }
+}
+
 pub(super) fn route_settlements(allocation: &ExactOutAllocation) -> Result<Value> {
     let mut settlements = Vec::with_capacity(allocation.routes.len());
     for (route_index, route) in allocation.routes.iter().enumerate() {
@@ -610,7 +622,7 @@ impl Api {
             ("aerodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
             ("velodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
             ("pancake-v1", "WALLET_FREE_SIMPLE_PATH"),
-            ("pancake-v2", xone_protocol_math::capabilities::PANCAKE_V2_SCOPE),
+            ("pancake-v2", pancake_path_policy(&plan)),
             ("pancake-v3-bsc-lm-v4", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("pancake-v3-lm-context", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("aerodrome-slipstream", "WALLET_FREE_SINGLE_POOL_OR_BASE_MIXED_SIMPLE_PATH"),

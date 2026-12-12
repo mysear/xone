@@ -57,6 +57,127 @@ fn with_reserves(pool: &Pool, left: u64, right: u64) -> Pool {
 }
 
 #[test]
+fn funded_pancake_split_binds_disjoint_paths_to_one_bank_and_factory() {
+    use xone_domain::v2_swap::{PANCAKE_FACTORY, PANCAKE_FACTORY_CODE_SHA256, PANCAKE_PAIR_CODE_SHA256};
+    use xone_optimizer::exact_out::ordered_grid_scope_with_funds;
+
+    let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
+    let address = |id: u32| format!("0x{id:040x}");
+    let pools = [(1, 3), (1, 2), (2, 3)].into_iter().enumerate().map(|(i, (a, b))| {
+        let mut pool = with_even_reserves(&template, 1000);
+        pool.chain_key = "evm:56".into();
+        pool.protocol = "pancake-v2".into();
+        pool.adapter_version = "pancake-v2/core-1".into();
+        pool.token0 = address(a);
+        pool.token1 = address(b);
+        pool.pool_id = address(100 + i as u32);
+        pool.fee_numerator = 25;
+        pool.fee_denominator = 10000;
+        let pair = pool.v2.as_mut().unwrap();
+        pair.factory = PANCAKE_FACTORY.into();
+        pair.code_sha256 = PANCAKE_PAIR_CODE_SHA256.into();
+        pair.swap.as_mut().unwrap().factory_code_sha256 = PANCAKE_FACTORY_CODE_SHA256.into();
+        pool
+    }).collect::<Vec<_>>();
+    let proposal = |tokens| ExactOutProposal {
+        edges: path_edges(&pools, &tokens),
+        amount_out: Amount(10u64.into()),
+    };
+    let direct = proposal(serde_json::json!([address(1), address(3)]));
+    let via = proposal(serde_json::json!([address(1), address(2), address(3)]));
+    let sender = address(51);
+    let recipient = address(52);
+    let output = Amount(20u64.into());
+    let run = |state: &[Pool], proposals: &[ExactOutProposal]| evaluate_allocation(
+        state, proposals, &output, &Amount(100u64.into()), Funds { sender: &sender, recipient: &recipient },
+    );
+    let routes = [direct.clone(), via.clone()];
+    assert_eq!(run(&pools, &routes).unwrap().required_input, Amount(23u64.into()));
+    assert!(run(&pools, &[direct.clone(), direct.clone()]).is_err());
+    let mut changed = pools.clone();
+    changed[0].v2.as_mut().unwrap().swap.as_mut().unwrap().bank_block_number += 1;
+    assert_eq!(run(&changed, &routes).unwrap_err().0, "V2_SWAP_SNAPSHOT_BANK");
+    let mut alias = pools.clone();
+    alias[0].pool_id = address(2);
+    let mut bad = routes.clone();
+    bad[0].edges[0].pool_id = address(2);
+    assert_eq!(run(&alias, &bad).unwrap_err().0, "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS");
+
+    let mut other = direct.clone();
+    other.edges[0].protocol = "pancake-v3".into();
+    let mut second = via.clone();
+    for edge in &mut second.edges {
+        edge.protocol = "pancake-v3".into();
+    }
+    assert!(run(&pools, &[direct.clone(), second.clone()]).is_err());
+    let candidates = [direct, via, other, second];
+    let scope = |funded| ordered_grid_scope_with_funds(
+        &pools, candidates.iter().map(|path| path.edges.as_slice()), &output,
+        OptimizationLimits { parts: 4, max_splits: 4, max_evaluations: 500 }, funded,
+    );
+    // Two families each contribute two whole routes plus 2 * 3 ordered splits.
+    assert_eq!(scope(true), (16, true, 2));
+    assert_eq!(scope(false), (136, true, 4));
+}
+
+#[test]
+fn mixed_families_do_not_displace_shared_capacity_or_pending_integer_orders() {
+    use xone_domain::v2_swap::{PANCAKE_FACTORY, PANCAKE_FACTORY_CODE_SHA256, PANCAKE_PAIR_CODE_SHA256};
+    let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
+    let address = |id: u32| format!("0x{id:040x}");
+    let amount = |x: u64| Amount(x.into());
+    let mut pools = Vec::new();
+    for (a, b) in [(1, 2), (2, 9), (2, 3), (3, 9), (1, 4), (4, 9), (4, 5), (5, 9)] {
+        let mut pool = with_even_reserves(&template, 10_000);
+        pool.chain_key = "evm:56".into();
+        pool.token0 = address(a);
+        pool.token1 = address(b);
+        pool.pool_id = address(100 + a * 10 + b);
+        if a >= 4 || b == 4 {
+            pool.protocol = "pancake-v2".into();
+            pool.adapter_version = "pancake-v2/core-1".into();
+            pool.fee_numerator = 25;
+            pool.fee_denominator = 10000;
+            let pair = pool.v2.as_mut().unwrap();
+            pair.factory = PANCAKE_FACTORY.into();
+            pair.code_sha256 = PANCAKE_PAIR_CODE_SHA256.into();
+            pair.swap.as_mut().unwrap().factory_code_sha256 = PANCAKE_FACTORY_CODE_SHA256.into();
+        }
+        pools.push(pool);
+    }
+    let sender = address(51);
+    let recipient = address(52);
+    let funds = Some(Funds { sender: &sender, recipient: &recipient });
+    let state = pools.iter().map(|pool| (pool.pool_id.clone(), pool.clone())).collect();
+    let snapshot = xone_routing::exact_out::ExactOutSnapshot::new(&state, funds).unwrap();
+    let run = |targets: [u64; 4], max_evaluations| {
+        let paths = [vec![1, 2, 9], vec![1, 4, 9], vec![1, 4, 5, 9], vec![1, 2, 3, 9]]
+            .into_iter().zip(targets).map(|(ids, target)| {
+                let tokens = serde_json::json!(ids.into_iter().map(address).collect::<Vec<_>>());
+                snapshot.quote(&path_edges(&pools, &tokens), &amount(target)).unwrap()
+            }).collect::<Vec<_>>();
+        optimize_with_refinement_cutoff(
+            &pools, &paths, &amount(100), &amount(1000),
+            OptimizationLimits { parts: 1, max_splits: 2, max_evaluations },
+            OptimizationExecution { budget: None, funds }, Instant::now() + Duration::from_secs(10),
+        ).unwrap()
+    };
+    // The only seed covering 100 is General 80 + General 20. Both Pancake
+    // probes would greedily claim the final slot if families were combined.
+    let result = run([80, 25, 25, 20], 1);
+    assert_eq!(result.allocation.routes.len(), 2);
+    assert!(result.allocation.routes.iter().all(|route| route.edges[0].protocol == template.protocol));
+    assert_eq!(result.evaluations, 1);
+    // A one-part grid spends four evaluations on singles. The first remaining
+    // integer replay must be in-family, with one legal pending witness.
+    let result = run([100; 4], 5);
+    assert_eq!(result.evaluations, 5);
+    assert_eq!(result.off_grid_evaluations, 1);
+    assert_eq!(result.off_grid_pending, 1);
+    assert!(result.budget_exhausted);
+}
+
+#[test]
 fn retained_pair_can_use_two_routes_other_than_the_whole_order_fallback() {
     let template: Pool = serde_json::from_value(data()["grid"]["pools"][0].clone()).unwrap();
     let pools = [(1000, 1000), (70, 145), (70, 145), (1000, 500)]

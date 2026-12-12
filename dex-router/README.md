@@ -26,7 +26,9 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 选中多跳时，`quality.pathPolicy` 中对应协议的值为 `SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES`，直连仍为 `SINGLE_POOL_OBSERVED_BALANCES`。该范围仅覆盖报价和计划校验，不代表已支持签名或广播。
 
-在 BSC，Pancake V2 的双地址 ExactOut 报价可在同一工厂的直连池和多跳路径之间择优。每一跳都要有完整的交换状态，且区块高度、区块哈希和时间戳必须一致。按 Pancake Router 的整数规则从目标输出逐跳反推输入，再用池的实测余额检查每次交换。路径最多 8 跳，受路由配置进一步限制，禁止重复代币、重复池、混合协议和拆单。
+在 BSC，Pancake V2 的双地址 ExactOut 报价可比较同一工厂的直连、多跳和有序拆单。每一跳都要有完整的交换状态，且区块高度、区块哈希和时间戳必须一致。按 Pancake Router 的整数规则从目标输出逐跳反推输入，再用池的实测余额检查每次交换。每条路径最多 8 跳，受路由配置进一步限制，路径内禁止重复代币和重复池。
+
+选中拆单时，`quality.pathPolicy["pancake-v2"]` 为 `BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS`。按返回的 `routes` 顺序成交，后续路线使用前序交换更新后的共享池余额和储备量。各路线的买入量之和等于目标量，所需输入之和不得超过 `maxSellAmount`。`unusedInputBudget` 表示尚未使用的输入额度。拆单不得混用其他协议或重复同一路径。
 
 能力版本 `xone-protocol-capabilities/42` 将 `pancake-v2` 的 ExactOut 范围标为 `WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH`。只有储备量的池仍可用于免地址估算。该范围不包含交易准备和广播。
 
