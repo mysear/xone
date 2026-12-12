@@ -1173,6 +1173,16 @@ Agave 4.5.0 的 Gossip 主循环改用单调时钟计算联系信息跟踪、保
 
 第三组客体磁盘试跑完成两次断联保留和恢复，释放旧文件锁前的一秒联合授权检查超时。下一轮仅在锁仍持有时重试新鲜授权，实际释放后继续按原条件核验物理删除、受保护文件和后继提交。解析主网覆盖保持 `13/16`。 [释放前拒绝记录](integration/artifacts/local/parser-round122/linux-old-bank-validated-f.run.log)
 
+### 解析阶段第一百二十三轮（2026-12-12）
+
+在旧 Bank 锁仍持有时，夹具最多尝试五次新鲜联合授权，每次下行暂停上限两秒，仅接受第一秒内完成、且与删除前盘点中其他受保护原件有交集的授权。两次之间恢复转发至少两秒。释放后禁止重试。独立审查和八个离线场景通过。 [验收夹具](integration/artifacts/local/parser-round123/r110_linux_drains.py)
+
+首次联验锁定槽 `17`。备用侧断联前写入代次为 18，断联期间 74 份请求中唯一可验证的写入响应已是代次 42，跨代样本被拒绝。第二次联验遇到响应时间顺序校验失败，同一时间段客体墙钟回退约 95 毫秒。 [首次结果](integration/artifacts/local/parser-round123/linux-old-bank-drains.run.log) · [第二次时钟记录](integration/artifacts/local/parser-round123/linux-old-bank-drains-b/guest-clock-observations.json)
+
+第三次 Linux 联验通过，报告 SHA-256 为 `d9cfed7166a97a172f0cb779b03e695b87a4d6085d8735122bd111f5b6aefdef`。签名 Bank 槽 `11` 由 A 提交，序号 `12`，Kafka 区间 `[44,47)`。封闭 WAL 归档及两次断联后的原件摘要均为 `ad117f640ae8d08578db25e3bda639e45e4108b1cd0ca57f1886280e6396ccd2`。记录 49 个更新的 Bank 后，写入角色已转至 B。依次切断备用侧 A 和写入侧 B，两次拒绝均在同一次请求内核对了存活侧，写入代次为 22。 [签名交易](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/signed-old-bank.json) · [完整报告](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/report.json)
+
+双侧恢复后，首次释放前检查即取得新鲜授权。实际下行暂停约 504 毫秒，导出器收到水位 `75` 的授权并删除旧文件，154 份受保护原件逐项一致。恢复转发后，在删除后序号 `81` 的基础上，正常 Parser 又提交槽 `82`、序号 `82`，同一物理 Kafka Topic 分区 0 的区间为 `[324,327)`，与 PostgreSQL 检查点匹配。该结果覆盖本地 Linux 双副本。主网仍为 `13/16`，Solana 同节点主网 Bank 和范围交接、Base 旧固定窗口、跨节点共享卷、多故障域和八链同窗仍待现场原件。 [删除时序](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/final-drain-control.json) · [续提检查点](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/continued/writer-checkpoint.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
