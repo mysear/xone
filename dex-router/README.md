@@ -22,17 +22,17 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 `POST /v1/quote` 和 `POST /v1/quote-exact-out` 的 `FAST` 请求可同时省略 `caller` 和 `recipient`。此时返回 `estimateOnly: true`、`verification.level: INDICATIVE`、整数兑换量和快照路线，交易准备和构建使用带双地址报价返回的 `quoteId`。估算的 `quality` 包含候选池、排除池及原因。`historyIndependent` 标明当前快照可独立报价，`historyGaps` 列出该快照记录的历史缺口。
 
-在 Base 的 Aerodrome V2 和 OP 的 Velodrome V2，带 `caller` 和 `recipient` 的 ExactOut 报价可比较波动池的直连、多跳和有序拆单。每个池都需要同一快照下两侧代币的实测余额。每条路线最多 8 跳，受配置进一步限制，路线内代币和池均不可重复。拆单只组合部署信息一致的同工厂波动池，直连分支也要提供工厂和实现合约的身份信息。
+在 Base 的 Aerodrome V2 和 OP 的 Velodrome V2，带 `caller` 和 `recipient` 的 ExactOut 报价可比较波动池的直连、多跳和有序拆单。每个池都需要同一快照下两侧代币的实测余额。每条路线最多 8 跳，受配置进一步限制，路线内代币和池均不可重复。同一拆单中的波动池必须来自同一工厂，部署信息一致，直连分支也要提供工厂和实现合约的身份信息。
 
 路由按 `routes` 顺序处理每条路线，先从该路线的目标买入量逐跳倒推输入，再正向更新扣费后的余额和储备量。多条路线经过同一池时，后续路线从更新后的状态计算，避免重复计入初始余额与储备量的差额。`quality.pathPolicy` 中对应协议的值在拆单时为 `ORDERED_SINGLE_FACTORY_OBSERVED_BALANCES`，单路多跳为 `SIMPLE_PATH_SINGLE_FACTORY_OBSERVED_BALANCES`，直连为 `SINGLE_POOL_OBSERVED_BALANCES`。该范围仅覆盖报价和计划校验，不包含签名和广播。
 
 在 BSC，Pancake V2 的双地址 ExactOut 报价可比较同一工厂的直连、多跳和有序拆单。每一跳都要有完整的交换状态，且区块高度、区块哈希和时间戳必须一致。按 Pancake Router 的整数规则从目标输出逐跳反推输入，再用池的实测余额检查每次交换。每条路径最多 8 跳，受路由配置进一步限制，路径内禁止重复代币和重复池。
 
-选中拆单时，`quality.pathPolicy["pancake-v2"]` 为 `BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS`。按返回的 `routes` 顺序成交，后续路线使用前序交换更新后的共享池余额和储备量。各路线的买入量之和等于目标量，所需输入之和不得超过 `maxSellAmount`。`unusedInputBudget` 表示尚未使用的输入额度。拆单不得混用其他协议或重复同一路径。
+仅选用 Pancake V2 拆单时，`quality.pathPolicy["pancake-v2"]` 为 `BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS`。按返回的 `routes` 顺序成交，后续路线使用前序交换更新后的共享池余额和储备量。各路线的买入量之和等于目标量，所需输入之和不得超过 `maxSellAmount`。`unusedInputBudget` 表示尚未使用的输入额度。拆单不得重复同一路径。
 
 能力版本 `xone-protocol-capabilities/42` 将 `pancake-v2` 的 ExactOut 范围标为 `WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH`。只有储备量的池仍可用于免地址估算。该范围不包含交易准备和广播。
 
-双地址 ExactOut 的 `FAST` 报价也会比较以下同链混合路线。两类池可按任意方向衔接，整单只采用一条 2–8 跳的简单路径，实际跳数受配置限制。
+双地址 ExactOut 的 `FAST` 报价也会比较以下同链 V2/V3 组合。可在一条路线内衔接两种池，也可将目标买入量分给纯 V2、纯 V3 和混合路线。每条路线最多 8 跳，实际跳数和拆单数受配置限制。
 
 | 链 | V2 池 | V3 池 |
 | --- | --- | --- |
@@ -40,7 +40,7 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 | OP Mainnet | Velodrome V2 波动池 | Uniswap V3 |
 | BSC | 完整交换状态的 Pancake V2 | 普通 Pancake V3，不含 LM |
 
-两家工厂分别按链和协议校验，混合路线的 `factory` 为空。选中时，`quality.pathPolicy` 为两个协议标记 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。
+两家工厂分别按链和协议校验。单协议路线的 `factory` 为对应工厂地址，跨协议路线的 `factory` 为空。多条路线共享池时，必须按返回顺序使用更新后的池状态。选中混合组合时，`quality.pathPolicy` 为两个协议标记相同的范围，单路为 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`，拆单为 `MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。
 
 Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易回补的实时进度由 Parser 的 `history-status` 接口提供。
 

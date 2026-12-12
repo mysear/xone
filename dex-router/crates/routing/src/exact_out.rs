@@ -276,6 +276,24 @@ fn volatile_family(pool: &Pool) -> Result<crate::SplitFamily<'_>> {
     })
 }
 
+pub fn deployed_v3_path(chain: &str, edges: &[Edge]) -> bool {
+    let protocol = match chain {
+        "evm:56" => "pancake-v3",
+        "evm:8453" | "evm:10" => "uniswap-v3",
+        _ => return false,
+    };
+    (1..=8).contains(&edges.len()) && edges.iter().all(|edge| edge.protocol == protocol)
+}
+
+fn deployed_v3(pool: &Pool) -> bool {
+    pool.token_behavior == "standard" && pool.token0 < pool.token1
+        && pool.v3.as_ref().is_some_and(|v3| {
+            mixed_v3_deployment(&pool.chain_key)
+                == Some((v3.factory.as_str(), v3.factory_code_sha256.as_str()))
+                && v3.implementation.is_empty()
+        })
+}
+
 /// A direct legacy quote can remain available without reserving split capacity.
 /// Bind even one-hop branches to their exact deployment before grouping them.
 pub fn split_family<'a>(
@@ -288,25 +306,45 @@ pub fn split_family<'a>(
         return Some(SplitFamily::General);
     }
     if edges.iter().any(|edge| edge.protocol == xone_domain::trident::PROFILE) {
-        None
-    } else if edges.iter().any(|edge| edge.protocol == "pancake-v2") {
-        funded_pancake_path("evm:56", edges).then_some(SplitFamily::PancakeV2)
-    } else if edges.iter().any(|edge| xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol)) {
-        let mut family = None;
-        for edge in edges {
-            let pool = lookup(&edge.pool_id)?;
-            if edge.protocol != pool.protocol || !single_pair_profile(&pool.chain_key, &edge.protocol) {
-                return None;
-            }
-            let deployment = volatile_family(pool).ok()?;
-            if *family.get_or_insert(deployment) != deployment {
-                return None;
-            }
-        }
-        family.filter(|_| edges.len() <= 8)
-    } else {
-        Some(SplitFamily::General)
+        return None;
     }
+    let pair = edges.iter().any(|edge| edge.protocol == "pancake-v2"
+        || xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol));
+    if !pair && !edges.iter().all(|e| matches!(e.protocol.as_str(), "uniswap-v3" | "pancake-v3")) {
+        return Some(SplitFamily::General);
+    }
+    let fallback = (!pair).then_some(SplitFamily::General);
+    let Some(first) = edges.first().and_then(|edge| lookup(&edge.pool_id)) else {
+        return fallback;
+    };
+    let chain = first.chain_key.as_str();
+    if !funded_mixed_pair_v3_path(chain, edges) && !deployed_v3_path(chain, edges)
+        && !funded_pancake_path(chain, edges) && !funded_volatile_path(chain, edges)
+    {
+        return fallback;
+    }
+    let mut family = None;
+    for edge in edges {
+        let Some(pool) = lookup(&edge.pool_id) else { return fallback; };
+        if pool.chain_key != chain || edge.protocol != pool.protocol {
+            return fallback;
+        }
+        if !single_pair_profile(chain, &edge.protocol) {
+            if !deployed_v3(pool) {
+                return fallback;
+            }
+            continue;
+        }
+        let deployment = if pool.has_pancake_v2_swap() {
+            SplitFamily::PancakeV2
+        } else {
+            volatile_family(pool).ok()?
+        };
+        if *family.get_or_insert(deployment) != deployment {
+            return None;
+        }
+    }
+    Some(family.unwrap_or(SplitFamily::DeployedV3(chain)))
 }
 
 pub fn estimate_only_pool(pool: &Pool) -> bool {
@@ -989,9 +1027,7 @@ fn replay_exact_out_attempt(
             }
             if !single_pair_profile(key, &pool.protocol) {
                 let state = pool.v3.as_ref().ok_or_else(|| err("V3_STATE_REQUIRED"))?;
-                if mixed_v3_deployment(key) != Some((state.factory.as_str(), state.factory_code_sha256.as_str()))
-                    || !state.implementation.is_empty()
-                {
+                if !deployed_v3(pool) {
                     return Err(err("EXACT_OUT_PATH_PROTOCOL"));
                 }
                 if let Some(oracle) = &state.oracle {
@@ -2277,7 +2313,7 @@ fn search_candidates_inner(
                 split_family(&path.edges, funds.is_some(), |id| state.get(id))
             };
             let mut families = Vec::new();
-            for family in candidates.iter().filter_map(family_of) {
+            for family in candidates.iter().filter_map(family_of).map(crate::SplitFamily::group) {
                 if !families.contains(&family) {
                     families.push(family);
                 }
@@ -2291,7 +2327,7 @@ fn search_candidates_inner(
                     output,
                     refinement.map(|(_, max_input)| max_input),
                     |candidate| {
-                        (family_of(candidate) == Some(family))
+                        family.accepts(family_of(candidate))
                             .then(|| (candidate.output_target(), &candidate.amount_in))
                     },
                     |candidate| &candidate.edges,

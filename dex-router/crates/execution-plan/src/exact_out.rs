@@ -133,6 +133,14 @@ pub fn validate_candidate(context: &Context, allocation: &ExactOutAllocation, sn
     validate_plan(context, allocation, snapshot).map(|_| ())
 }
 
+/// Detect both deployments across the entire order, even if each route uses
+/// only one. Route shape and factory identities are checked separately.
+pub fn uses_pair_and_v3(chain: &str, allocation: &ExactOutAllocation) -> bool {
+    let edges = || allocation.routes.iter().flat_map(|route| &route.edges);
+    edges().any(|edge| xone_routing::exact_out::single_pair_profile(chain, &edge.protocol))
+        && edges().any(|edge| matches!(edge.protocol.as_str(), "uniswap-v3" | "pancake-v3"))
+}
+
 fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &SnapshotRef) -> Result<Amount> {
     if context.chain_key != snapshot.block.chain_key
         || !(context.chain_key.starts_with("evm:") || context.chain_key.starts_with("solana:"))
@@ -197,6 +205,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     let mut input = BigUint::from(0u8);
     let mut output = BigUint::from(0u8);
     let mut targeted = BigUint::from(0u8);
+    let pair_v3_order = uses_pair_and_v3(&context.chain_key, allocation);
     for route in &allocation.routes {
         let trident = route
             .edges
@@ -383,13 +392,13 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
         {
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
-        // Mixed pair/V3 quotes have no single factory. Chain and protocol bind
-        // both factories, and neither deployment can act as a token or account.
+        // Only a mixed route omits its factory. Both deployments are reserved
+        // across the whole order, including pure V2 and pure V3 branches.
         let mixed_pair_v3 = xone_routing::exact_out::funded_mixed_pair_v3_path(
             &context.chain_key,
             &route.edges,
         );
-        if mixed_pair_v3 {
+        if pair_v3_order {
             let (pair, v3) = xone_routing::exact_out::mixed_pair_v3_factories(&context.chain_key)
                 .ok_or_else(|| err("EXACT_OUT_INVALID_PLAN"))?;
             let implementation = xone_routing::exact_out::volatile_deployment(&context.chain_key)
@@ -397,10 +406,9 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             let deployment = |address: &str| {
                 address == pair || address == v3 || Some(address) == implementation
             };
-            if allocation.routes.len() != 1
-                || route.tokens.iter().any(|token| {
-                    token == xone_domain::singleton::ZERO_ADDRESS || deployment(token)
-                })
+            if route.tokens.iter().any(|token| {
+                token == xone_domain::singleton::ZERO_ADDRESS || deployment(token)
+            })
                 || route.edges.iter().any(|edge| deployment(&edge.pool_id))
             {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
@@ -415,7 +423,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             && xone_routing::exact_out::funded_volatile_path(&context.chain_key, &route.edges);
         let pancake_path =
             xone_routing::exact_out::funded_pancake_path(&context.chain_key, &route.edges);
-        if volatile_path {
+        if volatile_path && !pair_v3_order {
             let (factory, implementation) = xone_routing::exact_out::volatile_deployment(&context.chain_key)
                 .ok_or_else(|| err("EXACT_OUT_INVALID_PLAN"))?;
             if route.factory != factory
@@ -432,12 +440,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             if edge.pool_id.trim().is_empty() {
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
             }
-            if mixed_pair_v3
-                || xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol)
-            {
+            let pair_edge = xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol);
+            if pair_v3_order || pair_edge {
                 validate_chain_address(&context.chain_key, &edge.pool_id)?;
-                if (strict_pair && !volatile_path && !pancake_path && !mixed_pair_v3)
-                    || ((volatile_path || pancake_path || mixed_pair_v3)
+                if (strict_pair && pair_edge && !volatile_path && !pancake_path && !mixed_pair_v3)
+                    || ((volatile_path || pancake_path || pair_v3_order)
                         && (route.tokens[index] == xone_domain::singleton::ZERO_ADDRESS
                             || edge.zero_for_one != (route.tokens[index] < edge.to)))
                     || (pancake_path && route.factory != v2_swap::PANCAKE_FACTORY)

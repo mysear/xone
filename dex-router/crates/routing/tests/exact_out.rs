@@ -131,10 +131,7 @@ fn check_pair_path_replay(pools: &[Pool], tokens: &[serde_json::Value], mixed_v3
         assert_eq!(quote.amounts.len(), 9);
         assert_eq!(quote.amount_out, output);
         assert_eq!(quote.factory.is_empty(), mixed_v3);
-        assert_eq!(
-            xone_routing::exact_out::split_family(window, true, |id| state.get(id)).is_none(),
-            mixed_v3
-        );
+        assert!(xone_routing::exact_out::split_family(window, true, |id| state.get(id)).is_some());
         if template.has_pancake_v2_swap() {
             for edge in window {
                 let pair = &trial[&edge.pool_id];

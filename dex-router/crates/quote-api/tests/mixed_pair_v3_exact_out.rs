@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xone_domain::{hash, scope_hash, v2_swap, v3, Pool, Snapshot};
+use xone_domain::{hash, scope_hash, v2_swap, v3, Amount, Pool, Snapshot};
 use xone_execution_plan::{exact_out::build, Context};
 use xone_optimizer::exact_out::ExactOutAllocation;
 use xone_quote_api::Api;
@@ -19,13 +19,17 @@ fn baseline(chain: &str) -> Snapshot {
 }
 
 fn api(pools: Vec<Pool>) -> Api {
+    configured(pools, 2, 4)
+}
+
+fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
     let chain = &pools[0].chain_key;
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     cfg.token = "mixed-pair-v3-regression".into();
     cfg.config.chains[0].key = chain.clone();
     cfg.config.routing.max_state_age_ms = 315360000000;
-    cfg.config.routing.max_splits = 2;
-    cfg.config.routing.split_parts = 4;
+    cfg.config.routing.max_splits = splits;
+    cfg.config.routing.split_parts = parts;
     cfg.config.api.quote_timeout_ms = 30000;
     let api = Api::new(cfg).unwrap();
     let mut snapshot = baseline(chain);
@@ -189,6 +193,31 @@ fn check_plan(req: &Value, q: &Value, factory: &str) {
     let snapshot = serde_json::from_value(q["snapshotRef"].clone()).unwrap();
     let policy = q["economicPolicyHash"].as_str().unwrap();
     build(&context, &allocation, &snapshot, policy).unwrap();
+    if allocation.routes.len() == 2 {
+        let branch = usize::from(
+            context.sell_token < context.buy_token && allocation.routes[0].edges.len() > 1,
+        );
+        for change in 0..5 {
+            let mut bad = allocation.clone();
+            let other = &allocation.routes[1];
+            let route = &mut bad.routes[0];
+            match change {
+                0 => route.edges[branch].pool_id = other.edges[branch].pool_id.clone(),
+                1 => route.factory = other.factory.clone(),
+                2 => route.edges[branch].zero_for_one = !route.edges[branch].zero_for_one,
+                3 => route.edges[branch].pool_id = factory.into(),
+                _ => *route = other.clone(),
+            }
+            assert!(
+                build(&context, &bad, &snapshot, policy).is_err(),
+                "split change {change}"
+            );
+        }
+        let mut bad = context;
+        bad.caller = factory.into();
+        assert!(build(&bad, &allocation, &snapshot, policy).is_err());
+        return;
+    }
     for change in 0..5 {
         let mut bad = allocation.clone();
         let r = &mut bad.routes[0];
@@ -217,7 +246,7 @@ async fn mixed_pair_v3_matches_both_hop_orders_and_competes_with_direct() {
         let mut direct = cl.clone();
         direct.pool_id = address(103);
         direct.token0 = pair.token0.clone();
-        let competing = api(vec![pair.clone(), cl.clone(), direct]);
+        let competing = configured(vec![pair.clone(), cl.clone(), direct], 1, 4);
         for reverse in [false, true] {
             let (input, mid) = if reverse {
                 let mid = pair_input(chain, true, 1000);
@@ -310,5 +339,258 @@ async fn funded_mixed_path_rejects_missing_pair_state_invalid_deployment_and_ali
             .quote_exact_out(serde_json::from_value(bad).unwrap())
             .await
             .is_err());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shared {
+    Neither,
+    Pair,
+    Concentrated,
+}
+
+fn set_balances(pool: &mut Pool, x: u64, y: u64, extra: u64) {
+    pool.reserve0 = Amount(x.into());
+    pool.reserve1 = Amount(y.into());
+    let balance0 = Amount((x + extra).into());
+    let balance1 = pool.reserve1.clone();
+    if let Some(v2) = pool.v2.as_mut() {
+        let swap = v2.swap.as_mut().unwrap();
+        swap.raw_balance0 = balance0;
+        swap.raw_balance1 = balance1;
+    } else {
+        let stable = pool.stable.as_mut().unwrap();
+        stable.raw_balance0 = Some(balance0);
+        stable.raw_balance1 = Some(balance1);
+    }
+}
+
+// B-C has a shallow, better-priced pair and a deep V3 market. A-B is
+// optionally shared by both paths and sees the first leg's updated balances.
+fn split_pools(chain: &str, shared: Shared, reverse: bool) -> Vec<Pool> {
+    let [mut pair, cl] = pools(chain);
+    let mut common = if shared == Shared::Pair {
+        let mut common = pair.clone();
+        set_balances(&mut common, 256, 256, 5);
+        common
+    } else {
+        cl.clone()
+    };
+    common.pool_id = address(103);
+    common.token0 = address(10);
+    common.token1 = address(20);
+    pair.token0 = address(20);
+    pair.token1 = address(30);
+    let (x, y) = if reverse { (60, 30) } else { (30, 60) };
+    set_balances(&mut pair, x, y, 0);
+    let mut result = vec![pair, cl];
+    if shared != Shared::Neither {
+        result.push(common);
+    }
+    result
+}
+
+// Independent integer replay in the input/output orientation. Pancake
+// quotes from the reserves but the next trade sees all observed balances.
+fn trade_pair(
+    bsc: bool,
+    reserves: &mut [u64; 2],
+    balances: &mut [u64; 2],
+    out: u64,
+) -> Option<u64> {
+    let [x, y] = *reserves;
+    if out >= y || out >= balances[1] {
+        return None;
+    }
+    let fee = |input: u64| if bsc { 0 } else { input * 30 / 10000 };
+    let after_out = balances[1] - out - fee(balances[1] - y);
+    let after_in = |gross: u64| balances[0] + gross - fee(balances[0] + gross - x);
+    let gross = if bsc {
+        x * out * 10_000 / ((y - out) * 9975) + 1
+    } else {
+        (1..=10_000u64).find(|&gross| after_in(gross) * after_out >= x * y)?
+    };
+    *balances = [after_in(gross), after_out];
+    *reserves = *balances;
+    Some(gross)
+}
+
+fn replay(
+    bsc: bool,
+    shared: Shared,
+    reverse: bool,
+    legs: &[(bool, u64)],
+) -> Option<(u64, Vec<Vec<String>>)> {
+    let mut common = [256, 256];
+    let mut observed = if reverse { [256, 261] } else { [261, 256] };
+    let mut total = 0;
+    let mut amounts = Vec::new();
+    for &(pair_branch, target) in legs {
+        let mut leg = vec![target];
+        let mut output = target;
+        for is_common in [reverse, !reverse] {
+            if is_common {
+                output = match shared {
+                    Shared::Neither => continue,
+                    Shared::Pair => trade_pair(bsc, &mut common, &mut observed, output)?,
+                    // With L=3e9, both same-direction trades together move
+                    // price by <1e-6. Each costs out+1 before the rounded fee.
+                    Shared::Concentrated => v3_input(output),
+                };
+            } else if pair_branch {
+                output = trade_pair(bsc, &mut [30, 60], &mut [30, 60], output)?;
+            } else {
+                output = v3_input(output);
+            }
+            leg.push(output);
+        }
+        total += output;
+        amounts.push(leg.iter().rev().map(u64::to_string).collect());
+    }
+    Some((total, amounts))
+}
+
+#[tokio::test]
+async fn mixed_splits_reprice_the_second_shared_v3_swap_at_the_first_swaps_q96_price() {
+    use num_bigint::BigUint;
+    use num_traits::ToPrimitive;
+
+    // Exact token1 output moves sqrt(P) down by ceil(out * Q96 / L).
+    // Integrate token0 input over that interval and round the 3000 ppm fee up.
+    let q96 = BigUint::from(1u8) << 96usize;
+    let liquidity = 3_000_000_000u64;
+    let swap = |price: &BigUint, out: u64| {
+        let delta = (&q96 * out + (liquidity - 1)) / liquidity;
+        let next = price - &delta;
+        // Still above the next initialized tick at -120.
+        assert!(&next * 1000u64 > &q96 * 995u64);
+        let denominator = price * &next;
+        let net = ((&q96 * liquidity * delta + &denominator - 1u8) / denominator)
+            .to_u64()
+            .unwrap();
+        ((net * 1_000_000).div_ceil(997_000), next)
+    };
+    for chain in CHAINS {
+        let mut markets = split_pools(chain, Shared::Concentrated, false);
+        set_balances(&mut markets[0], 3_000_000, 6_000_000, 0);
+        let api = configured(markets, 2, 40);
+        let mut req = request(chain, false);
+        req["buyAmount"] = json!("4000000");
+        req["maxSellAmount"] = json!("10000000");
+        let quote = api
+            .quote_exact_out(serde_json::from_value(req).unwrap())
+            .await
+            .unwrap();
+        let routes = quote["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        let mut price = q96.clone();
+        let mut total = 0;
+        for (index, route) in routes.iter().enumerate() {
+            assert_eq!(route["edges"][0]["pool_id"], address(103));
+            let mid = route["amounts"][1]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let (gross, next) = swap(&price, mid);
+            if index == 1 {
+                assert!(gross > swap(&q96, mid).0);
+            }
+            assert_eq!(route["amounts"][0], gross.to_string());
+            price = next;
+            total += gross;
+        }
+        assert_eq!(quote["requiredSellAmount"], total.to_string());
+    }
+}
+
+#[tokio::test]
+async fn mixed_splits_match_atomic_oracle_for_each_order_and_shared_market() {
+    for chain in CHAINS {
+        for shared in [Shared::Neither, Shared::Pair, Shared::Concentrated] {
+            for reverse in [false, true] {
+                let bsc = chain == "evm:56";
+                let mut best = u64::MAX;
+                let mut single = u64::MAX;
+                for first in [false, true] {
+                    if let Some((n, _)) = replay(bsc, shared, reverse, &[(first, 40)]) {
+                        single = single.min(n);
+                    }
+                    for k in 1..40 {
+                        if let Some((n, _)) =
+                            replay(bsc, shared, reverse, &[(first, k), (!first, 40 - k)])
+                        {
+                            best = best.min(n);
+                        }
+                    }
+                }
+                assert!(best < single, "{chain} {shared:?} {reverse}");
+                let pools = split_pools(chain, shared, reverse);
+                let factory = pools[1].v3.as_ref().unwrap().factory.clone();
+                let pair = pools[0].protocol.clone();
+                let v3 = pools[1].protocol.clone();
+                let api = configured(pools, 2, 40);
+                let mut req = request(chain, reverse);
+                req["buyAmount"] = json!("40");
+                if shared == Shared::Neither {
+                    req[if reverse { "buyToken" } else { "sellToken" }] = json!(address(20));
+                }
+                let quote = api
+                    .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+                    .await
+                    .unwrap();
+                let routes = quote["routes"].as_array().unwrap();
+                assert_eq!(routes.len(), 2, "{chain} {shared:?} {reverse}");
+                let branch = usize::from(!reverse && shared != Shared::Neither);
+                let legs: Vec<_> = routes
+                    .iter()
+                    .map(|route| {
+                        (
+                            route["edges"][branch]["protocol"] == pair.as_str(),
+                            route["amount_out"]
+                                .as_str()
+                                .unwrap()
+                                .parse::<u64>()
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_ne!(legs[0].0, legs[1].0);
+                assert_eq!(legs[0].1 + legs[1].1, 40);
+                let (paid, amounts) = replay(bsc, shared, reverse, &legs).unwrap();
+                assert_eq!(paid, best);
+                for (route, expected) in routes.iter().zip(amounts) {
+                    assert_eq!(route["amounts"], json!(expected));
+                }
+                assert_eq!(quote["requiredSellAmount"], best.to_string());
+                assert_eq!(quote["unusedInputBudget"], (10_000 - best).to_string());
+                let quality = &quote["quality"];
+                for protocol in [pair, v3] {
+                    assert_eq!(
+                        quality["pathPolicy"][protocol.as_str()],
+                        "MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING"
+                    );
+                }
+                assert_eq!(quality["allocationSearch"]["exhaustiveWithinGrid"], true);
+                assert_eq!(quality["retainedAllocationScope"]["maxSplits"], 2);
+                assert_eq!(
+                    quality["retainedAllocationScope"]["gridPlanCountLowerBound"],
+                    80
+                );
+                assert_eq!(
+                    quality["singleRouteBaseline"]["selectedRawImprovement"],
+                    (single - best).to_string()
+                );
+                check_plan(&req, &quote, &factory);
+                req["maxSellAmount"] = json!((best - 1).to_string());
+                assert_eq!(
+                    api.quote_exact_out(serde_json::from_value(req).unwrap())
+                        .await
+                        .unwrap_err()
+                        .0,
+                    "EXACT_OUT_MAX_INPUT"
+                );
+            }
+        }
     }
 }

@@ -623,12 +623,35 @@ pub fn route_state_conflicts(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SplitFamily<'a> {
     General,
+    /// A pinned V3-only route also participates in General allocations.
+    DeployedV3(&'a str),
     PancakeV2,
     Volatile {
         chain: &'a str,
         factory_code: &'a str,
         implementation_code: &'a str,
     },
+}
+
+impl<'a> SplitFamily<'a> {
+    pub fn group(self) -> Self {
+        if matches!(self, Self::DeployedV3(_)) { Self::General } else { self }
+    }
+
+    pub fn accepts(self, candidate: Option<Self>) -> bool {
+        match candidate {
+            Some(Self::DeployedV3(key)) => match self {
+                Self::General | Self::DeployedV3(_) => true,
+                Self::PancakeV2 => key == "evm:56",
+                Self::Volatile { chain, .. } => key == chain,
+            },
+            _ => candidate == Some(self),
+        }
+    }
+
+    pub fn compatible(self, other: Self) -> bool {
+        self.group().accepts(Some(other)) || other.group().accepts(Some(self))
+    }
 }
 
 /// Compare verified two-route splits with the full order and any retained cover.
@@ -742,7 +765,8 @@ fn best_disjoint_pair<'a, 'p>(
         let (_, right_capacity, Some(right_access), right_first, right_family) = &routes[right] else {
             continue;
         };
-        if left_family != right_family || (*left_first && *right_first) || route_state_conflicts(left_access, right_access) {
+        if !left_family.zip(*right_family).is_some_and(|(a, b)| a.compatible(b))
+            || (*left_first && *right_first) || route_state_conflicts(left_access, right_access) {
             continue;
         }
         let min = (&target.0 - (&right_capacity.0).min(&target.0)).max(one.clone());

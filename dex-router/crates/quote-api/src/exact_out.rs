@@ -6,7 +6,7 @@ use xone_optimizer::exact_out::ExactOutAllocation;
 /// Recompute all pair labels when fee ranking replaces the original route set.
 pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 5] {
     use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
-    use xone_routing::exact_out::{funded_mixed_pair_v3_path, funded_pancake_path, funded_volatile_path};
+    use xone_routing::exact_out::{funded_pancake_path, funded_volatile_path};
 
     let routes = &plan.allocation.routes;
     let chain = &plan.context.chain_key;
@@ -36,12 +36,15 @@ pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'stati
         ("uniswap-v3", v3),
         ("pancake-v3", v3),
     ];
-    if let [route] = routes.as_slice() {
-        if funded_mixed_pair_v3_path(chain, &route.edges) {
-            for (protocol, scope) in &mut policies {
-                if route.edges.iter().any(|edge| edge.protocol == *protocol) {
-                    *scope = "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING";
-                }
+    if plan::uses_pair_and_v3(chain, &plan.allocation) {
+        let label = if routes.len() > 1 {
+            "MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING"
+        } else {
+            "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING"
+        };
+        for (protocol, scope) in &mut policies {
+            if routes.iter().flat_map(|route| &route.edges).any(|edge| edge.protocol == *protocol) {
+                *scope = label;
             }
         }
     }

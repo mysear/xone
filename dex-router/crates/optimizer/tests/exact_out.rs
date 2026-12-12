@@ -115,6 +115,52 @@ fn funded_volatile_split_groups_only_complete_matching_deployments() {
         assert_eq!(scope(&altered, true), (2, true, 1));
         assert_eq!(scope(&altered, false), (8, true, 2));
     }
+
+    // Each V3 tier can join either deployment, but cannot connect two
+    // distinct V2 deployments in one plan. Pure V3 orders count only once.
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-exact-out.json")).unwrap();
+    let mut v3: Pool = serde_json::from_value(corpus["cases"][0]["pool"].clone()).unwrap();
+    v3.chain_key = "evm:8453".into();
+    v3.token0 = address(1);
+    v3.token1 = address(3);
+    v3.pool_id = address(103);
+    let state = v3.v3.as_mut().unwrap();
+    state.factory = "0x33128a8fc17869897dce68ed026d694621f6fdfd".into();
+    state.factory_code_sha256 = "8545609892cc8d7d608dd4420ee110ab98448730570824fb029228e33846d28c".into();
+    let mut tier = v3.clone();
+    tier.pool_id = address(104);
+    tier.fee_numerator = 500;
+    let mut mixed = pools.clone();
+    mixed.extend([v3, tier]);
+    for pool in &mut mixed[1..3] {
+        pool.stable.as_mut().unwrap().factory_code_sha256 = "e".repeat(64);
+    }
+    let v3_leg = |i: usize| ExactOutProposal {
+        edges: path_edges(&mixed[i..=i], &serde_json::json!([address(1), address(3)])),
+        amount_out: Amount(10u64.into()),
+    };
+    let routes = [proposals[0].clone(), v3_leg(3), proposals[1].clone(), v3_leg(4)];
+    let grid = |cap| ordered_grid_scope_with_funds(
+        &mixed, routes.iter().map(|r| r.edges.as_slice()), &output,
+        OptimizationLimits { parts: 4, max_splits: 4, max_evaluations: cap }, true,
+    );
+    assert_eq!(grid(70), (70, true, 3)); // 39 + 39 - 8
+    assert_eq!(grid(69), (70, false, 3));
+    let evaluate = |state: &[Pool], legs: &[ExactOutProposal]| evaluate_allocation(
+        state, legs, &Amount((10u64 * legs.len() as u64).into()), &Amount(100u64.into()),
+        Funds { sender: &sender, recipient: &recipient },
+    );
+    assert_eq!(evaluate(&mixed, &routes[..3]).unwrap_err().0, "EXACT_OUT_INCOMPATIBLE_SPLIT");
+    let tiers = [routes[0].clone(), routes[1].clone(), routes[3].clone()];
+    assert_eq!(evaluate(&mixed, &tiers).unwrap().routes.len(), 3);
+    let mut invalid = mixed.clone();
+    invalid[4].fee_numerator = invalid[3].fee_numerator;
+    assert_eq!(evaluate(&invalid, &tiers).unwrap_err().0, "EXACT_OUT_INVALID_PAIR_SPLIT");
+    let mut invalid = mixed.clone();
+    invalid[3].v3.as_mut().unwrap().factory_code_sha256 = "d".repeat(64);
+    assert_eq!(evaluate(&invalid, &tiers).unwrap_err().0, "EXACT_OUT_INCOMPATIBLE_SPLIT");
+    assert_eq!(evaluate(&invalid, &tiers[1..]).unwrap().routes.len(), 2);
 }
 
 #[test]
