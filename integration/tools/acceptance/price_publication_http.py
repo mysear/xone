@@ -12,7 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from evm_dynamic_fee_http import ROOT, require, sha
+from evm_dynamic_fee_http import ROOT, check_cached_quote, require, sha
 from native_valuation_http import prepare
 from native_valuation_vectors import digest, sign
 
@@ -110,7 +110,10 @@ def main(binary, corpus_path, output):
                     request = info['exactOutRequest'] if exact else info['request']
                     status, q = call(route, request); require(status == 200, 'Publication quote failed: ' + str(q))
                     accept_quote(q, expected, label + '-' + str(int(exact)))
-                    status, cached = call(route, request); require(status == 200 and cached == q, 'Publication cache identity changed')
+                    requested_ms = time.time_ns() // 1_000_000
+                    status, cached = call(route, request)
+                    require(status == 200, 'Publication cache lookup failed')
+                    check_cached_quote(q, cached, requested_ms)
                     status, evidence = call('/internal/quotes/' + q['quoteId'] + '/evidence')
                     require(status == 200 and evidence['quote'] == q and evidence['price_current'] is True, 'Publication quote evidence changed')
                     pair.append(q)
@@ -154,8 +157,10 @@ def main(binary, corpus_path, output):
                 require(status >= 400 and result.get('error', '').startswith('NATIVE_VALUATION_'), 'Invalid publication accepted: ' + name)
                 rejections.append(dict(mode=name, status=status, result=result))
                 for exact, q in zip([False, True], pair):
+                    requested_ms = time.time_ns() // 1_000_000
                     status, cached = call('/v1/quote-exact-out' if exact else '/v1/quote', info['exactOutRequest'] if exact else info['request'])
-                    require(status == 200 and cached == q, 'Failed publication changed current snapshot: ' + name)
+                    require(status == 200, 'Cache lookup failed after rejected publication: ' + name)
+                    check_cached_quote(q, cached, requested_ms)
             install(current, 'restored')
             for name in ['missing-file', 'directory'] + (['fifo'] if os.name == 'posix' else []):
                 path.unlink()

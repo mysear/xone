@@ -54,6 +54,14 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 `chainFeeCompleteness` 标明费用覆盖范围，`rankingApplied` 标明该费用是否参与选路。`valuationTimestampMs` 表示折算时点，原币同单位计算时为 `null`。没有可信的目标币折算依据时，`feeAdjustedAmount` 为 `null`。可在 `costs` 查看已有的原币费用与证据。独立仿真成功本身不能证明费用覆盖完整。
 
+### 核对成功报价的状态与期限
+
+在线报价和免地址估算的 `stateAgeMs` 表示响应时快照距离当前时间的毫秒数。缓存命中时重新计算，不能据此延长报价。没有独立最终性证明时，`finality` 为 `UNKNOWN`。即使独立执行仿真成功或观测到链头，也不能据此推断最终性。
+
+省略 `statePolicy` 时，只核对本地视图。`observedHead`、`observedAtMs` 和 `stateAgeBlocks` 均为 `null`。要限制落后量，可传入 `"statePolicy": {"consistency":"HEAD","maxAgeBlocks":2}`。此时 Router 向该链的解析服务查询观测头，校验它与报价快照的绑定，并返回观测时间和实际落后量。填 0 要求与观测头一致。Solana 使用 slot 差，包含跳过的 slot。
+
+有地址报价的 `validity.expiresAtMs` 是时间截止点。`validity.maxBlock` 是允许观测到的最高区块或 slot，等于快照高度加上允许落后量，最大取 `u64::MAX`。未指定策略时此字段为 `null`。例如快照高度为 100 且允许落后 2 块时，观测到 102 仍在高度范围内，103 已超限。缓存命中不会顺延时间或高度上限。免地址估算不提供 `validity` 或可执行的报价编号。
+
 ### 链未就绪与快照过期
 
 统一报价和旧版 ExactIn、ExactOut 接口（含免地址估算）在链未就绪时返回 HTTP 503 和 `CHAIN_NOT_READY`。如果快照过期，Router 会在本次报价剩余时间内等待可用的新快照，即使请求省略了 `statePolicy`。等待和重算共用同一截止时间。没有等到足够新的快照时返回 HTTP 503 和 `STATE_TOO_OLD`，不自动降级为过期估算。

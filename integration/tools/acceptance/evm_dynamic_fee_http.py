@@ -21,6 +21,21 @@ def require(value, message):
         raise RuntimeError(message)
 
 
+def check_cached_quote(original, cached, requested_ms):
+    """For quotes without HEAD policy only the response-time age may change."""
+    timestamp = original['snapshotRef']['block']['timestamp_ms']
+    first, current = original['stateAgeMs'], cached['stateAgeMs']
+    require(type(first) is int and type(current) is int
+            and 0 <= first <= max(0, requested_ms - timestamp)
+            <= current <= max(0, time.time_ns() // 1_000_000 - timestamp),
+            'Cached quote age does not match the snapshot and request time')
+    require(cached['finality'] == 'UNKNOWN' and cached['validity']['maxBlock'] is None
+            and all(cached[key] is None for key in ('observedHead', 'observedAtMs', 'stateAgeBlocks')),
+            'Unobserved quote claimed a chain head or finality')
+    require(json.dumps(cached | {'stateAgeMs': first}, sort_keys=True)
+            == json.dumps(original, sort_keys=True), 'Cached quote changed beyond its age')
+
+
 def sha(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()

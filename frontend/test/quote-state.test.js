@@ -1,6 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {quoteStateMessage} from '../src/model.js';
+import {quoteStateMessage, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows} from '../src/model.js';
+
+test('local estimates expose snapshot age without inventing an observation or execution validity',()=>{
+  const chainKey='evm:1';
+  const q={chainKey,snapshotRef:{block:{chain_key:chainKey,number_or_slot:10}},estimateOnly:true,
+    stateAgeMs:0,observedHead:null,observedAtMs:null,stateAgeBlocks:null,finality:'UNKNOWN'};
+  assert.ok(quoteFreshnessMatches({chainKey},q));
+  assert.match(JSON.stringify(quoteFreshnessRows(q)),/0 毫秒.*未知.*未请求/);
+  assert.ok(!quoteFreshnessMatches({chainKey},{...q,finality:'FINALIZED'}));
+  assert.ok(!quoteFreshnessMatches({chainKey},{...q,validity:{maxBlock:10}}));
+  assert.ok(!quoteFreshnessMatches({chainKey,statePolicy:headPolicy('0')},q));
+});
+
+test('HEAD checks bind the observed slot, allowed lag, expiry and maximum slot to the request',()=>{
+  const chainKey='solana:localnet',statePolicy=headPolicy('2'),request={chainKey,statePolicy};
+  const block={chain_key:chainKey,number_or_slot:296,hash:'a'};
+  const q={chainKey,statePolicy,snapshotRef:{block},stateAgeMs:230,finality:'UNKNOWN',
+    observedHead:{...block,number_or_slot:298,hash:'b'},observedAtMs:1700000000000,stateAgeBlocks:2,
+    validity:{expiresAtMs:1700000000200,maxBlock:298}};
+  assert.ok(quoteFreshnessMatches(request,q));
+  assert.match(JSON.stringify(quoteFreshnessRows(q)),/槽位 298.*2 \/ 2 槽位.*2023-11-14T22:13:20.200Z.*链头上限/);
+  for (const patch of [{stateAgeBlocks:1},{observedHead:{...q.observedHead,chain_key:'evm:1'}},
+      {validity:{...q.validity,maxBlock:299}},{statePolicy:headPolicy('3')},{observedAtMs:null},
+      {observedHead:{...q.observedHead,number_or_slot:299},stateAgeBlocks:3}]) {
+    assert.ok(!quoteFreshnessMatches(request,{...q,...patch}));
+  }
+});
+
+test('HEAD limit preserves zero and u64 saturation without rounding',()=>{
+  assert.equal(headPolicy('0').maxAgeBlocks,0);
+  for(const invalid of ['-1','1.5','1e5','18446744073709551616']) assert.throws(()=>headPolicy(invalid));
+  const statePolicy=headPolicy('18446744073709551615');
+  const raw=encodeQuoteRequest({statePolicy});
+  assert.equal(raw,'{"statePolicy":{"consistency":"HEAD","maxAgeBlocks":18446744073709551615}}');
+  const chainKey='evm:1',block={chain_key:chainKey,number_or_slot:3,hash:'a'};
+  const validity=parseQuoteResponse('{"maxBlock":18446744073709551615,"expiresAtMs":1700000000100}');
+  assert.equal(validity.maxBlock,18446744073709551615n);
+  assert.ok(quoteFreshnessMatches({chainKey,statePolicy},{chainKey,...parseQuoteResponse(raw),validity,
+    snapshotRef:{block},observedHead:block,observedAtMs:1700000000000,stateAgeBlocks:0,
+    finality:'UNKNOWN',stateAgeMs:123}));
+});
 
 const chain = 'evm:1';
 const mark = {

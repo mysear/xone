@@ -8,6 +8,9 @@ use tower::ServiceExt;
 use xone_domain::{hash, scope_hash, Pool, Snapshot};
 use xone_quote_api::Api;
 
+#[path = "support/quote_cache.rs"]
+mod quote_cache;
+
 fn raw() -> Value {
     serde_json::from_str(include_str!(
         "../../../test/contracts/managed-v2-shared-vault.json"
@@ -207,9 +210,10 @@ async fn unsupported_vault_does_not_change_another_chains_quotes() {
     api.replica.install_baseline(mixed()).unwrap();
     let mut fresh = request.clone();
     fresh["caller"] = json!("0x0000000000000000000000000000000000000003");
+    let requested_ms = xone_observability::now_ms();
     let (status, after) = post(&api, request).await;
     assert_eq!(status, StatusCode::OK, "{after}");
-    assert_eq!(before, after);
+    quote_cache::assert_cached_quote(&before, after.clone(), requested_ms);
     // Also force a new request hash, so this checks live quote computation
     // after publishing the blocked Vault rather than just the cache hit.
     let (fresh_status, fresh_body) = post(&api, fresh).await;

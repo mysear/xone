@@ -49,6 +49,11 @@ async fn solana_head_slot_age_is_enforced_for_quotes_and_preparation() {
     let (status, quote) = call(&api, "/v1/quote-exact-out", request.clone()).await;
     assert_eq!(status, StatusCode::OK, "{quote}");
     assert_eq!(quote["stateAgeBlocks"], 3);
+    assert_eq!(quote["finality"], "UNKNOWN");
+    assert_eq!(
+        quote["validity"]["maxBlock"],
+        snapshot.reference.block.number_or_slot + 3
+    );
     assert_eq!(
         quote["observedHead"]["number_or_slot"],
         snapshot.reference.block.number_or_slot + 3

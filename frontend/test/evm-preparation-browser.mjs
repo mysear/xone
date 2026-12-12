@@ -100,6 +100,14 @@ try{
   assert.equal(funded.request().postDataJSON().recipient,info.request.recipient);
   const prepRaw=await preparedResponse;const prep=await prepRaw.json();assert.equal(prepRaw.status(),200,JSON.stringify(prep));assert.equal(prep.ready,true);assert.equal(prep.quoteKind,kind);assert.equal(prep.quoteId,q.quoteId);assert.equal(prep.quoteViewId,q.quoteViewId);assert.equal(prep.signed,false);assert.equal(prep.submitted,false);assert.equal(prep.chainFeesComplete,false);assert.equal(prep.transaction.type,'0x2');report.checks.push(`${kind}_rpc_preparation_matches_current_quote`);
   await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('EVM账户检查通过'));
+  assert.equal(funded.request().postDataJSON().statePolicy,undefined);
+  assert.equal(q.validity.maxBlock,null);
+  assert.equal(q.observedHead,null);
+  assert.equal(q.finality,'UNKNOWN');
+  const details=await page.innerText('#result');
+  assert(details.includes('响应时快照年龄：'+q.stateAgeMs+' 毫秒'));
+  assert(details.includes('链头观测：未请求'));
+  assert(details.includes('报价到期时间：'+new Date(q.validity.expiresAtMs).toISOString()));
   assert(await page.locator('#independentButton').isDisabled());assert(await page.locator('#walletSign').isDisabled());assert(await page.locator('#walletSubmit').isDisabled());report.checks.push(`${kind}_independent_and_wallet_boundaries_stay_closed`);
   const downloaded=page.waitForEvent('download');await page.click('#downloadButton');const download=await downloaded;const destination=path.join(output,`${kind}-download.json`);await download.saveAs(destination);assert.deepEqual(JSON.parse(await readFile(destination,'utf8')),prep);report.checks.push(`${kind}_download_preserves_rpc_and_unsigned_commitments`);
   await writeFile(path.join(output,`${kind}-preparation.json`),JSON.stringify(prep,null,2)+'\n');
@@ -124,6 +132,14 @@ try{
   page.off('request',recordPost);
   assert.deepEqual(posts,['/v1/quotes']);
   report.checks.push(`${kind}_verified_retracts_fast_quote_and_never_falls_back`);
+  await page.click('#prepareButton');
+  await page.waitForFunction(()=>!document.querySelector('#downloadButton').disabled);
+  await page.fill('#maxAgeBlocks','0');
+  assert(await page.isDisabled('#downloadButton'));
+  assert.equal(await page.locator('[data-testid="buy-amount"]').count(),0);
+  await page.fill('#maxAgeBlocks','');
+  await page.click('#calculateButton');
+  await page.locator('[data-testid="buy-amount"]').waitFor();
   await page.click('#prepareButton');
   await page.waitForFunction(()=>!document.querySelector('#downloadButton').disabled);
   await page.fill('#recipient','');assert(await page.locator('#downloadButton').isDisabled());
@@ -259,6 +275,23 @@ try{
  await page.locator('[data-testid="buy-amount"]').waitFor();
  assert.equal(await notice.textContent(),'');
  report.simulatedQuoteState=['stale_trade_clears_estimate_and_actions','wrong_chain_ignored','manual_retry_recovers'];
+
+ const headPolicy={consistency:'HEAD',maxAgeBlocks:0};
+ await page.route(info.api+'/v1/quote',route=>route.request().method()==='POST'
+  ? route.fulfill({status:200,headers,json:{...reverseEstimate,statePolicy:headPolicy,
+      observedHead:reverseEstimate.snapshotRef.block,observedAtMs:Date.now(),stateAgeBlocks:0}})
+  : route.continue());
+ await page.fill('#maxAgeBlocks','0');
+ const headResponse=page.waitForResponse(isExactIn);
+ await page.click('#calculateButton');
+ assert.deepEqual((await headResponse).request().postDataJSON().statePolicy,headPolicy);
+ await page.locator('#result').filter({hasText:'快照落后量：0 / 0 区块'}).waitFor();
+ assert((await page.innerText('#result')).includes('最终性：未知'));
+ const tradeResponse=page.waitForResponse(r=>r.url()===info.api+'/v1/quotes'&&r.request().method()==='POST');
+ await page.click('#prepareButton');
+ assert.deepEqual((await tradeResponse).request().postDataJSON().statePolicy,headPolicy);
+ await notice.filter({hasText:'报价快照已过期'}).waitFor();
+ report.simulatedFreshness=['head_zero_estimate','head_zero_trade'];
 
  // Receipt lookups have no AbortSignal and can also report busy workers.
  await page.route(info.api+'/v1/transactions/ui-test',route=>route.request().method()==='GET'

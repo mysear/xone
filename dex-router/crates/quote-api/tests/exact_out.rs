@@ -10,6 +10,9 @@ use xone_domain::{hash, scope_hash, Gap, Snapshot};
 use xone_execution_plan::exact_out::{verify, ExactOutPlan};
 use xone_quote_api::Api;
 
+#[path = "support/quote_cache.rs"]
+mod quote_cache;
+
 fn data() -> Value {
     serde_json::from_str(include_str!("../../../test/contracts/v2-exact-out.json")).unwrap()
 }
@@ -149,10 +152,10 @@ async fn unified_quotes_share_legacy_plans_but_never_downgrade_verification() {
         assert!(quote["quoteId"].is_string());
         assert_eq!(quote["verification"]["level"], "INDICATIVE");
         assert_eq!(quote["verification"]["success"], false);
-        assert_eq!(
-            call(&api, "POST", url, legacy, true).await,
-            (StatusCode::OK, quote)
-        );
+        let requested_ms = xone_observability::now_ms();
+        let (status, cached) = call(&api, "POST", url, legacy, true).await;
+        assert_eq!(status, StatusCode::OK, "{cached}");
+        quote_cache::assert_cached_quote(&quote, cached, requested_ms);
 
         let mut verified = body.clone();
         verified["verification"] = json!("VERIFIED");
@@ -701,6 +704,13 @@ async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
             assert_eq!(exact["statePolicy"], request["statePolicy"]);
             assert_eq!(exact["stateAgeBlocks"], 0);
             assert_eq!(exact["observedHead"], same["observedHead"]);
+            assert_eq!(exact["finality"], "UNKNOWN");
+            assert!(exact["stateAgeMs"].is_u64());
+            if estimate {
+                assert!(exact.get("validity").is_none());
+            } else {
+                assert_eq!(exact["validity"]["maxBlock"], bank.block.number_or_slot);
+            }
 
             *observation.lock().unwrap() = ahead.clone();
             let (status, old) = call(&api, "POST", url, request.clone(), true).await;
@@ -720,6 +730,7 @@ async fn head_policy_checks_both_quote_modes_estimates_and_cache_hits() {
             assert_eq!(boundary["observedHead"], ahead["observedHead"]);
             if !estimate {
                 assert_ne!(exact["requestHash"], boundary["requestHash"]);
+                assert_eq!(boundary["validity"]["maxBlock"], bank.block.number_or_slot + 1);
             }
 
             for invalid in [
@@ -970,8 +981,10 @@ async fn exact_out_http_matches_original_grid_and_has_distinct_amount_and_plan_c
         plan.allocation.unused_input_budget.0,
         &plan.allocation.input_budget.0 - required
     );
-    let (_, again) = call(&api, "POST", "/v1/quote-exact-out", req, true).await;
-    assert_eq!(again, q);
+    let requested_ms = xone_observability::now_ms();
+    let (status, again) = call(&api, "POST", "/v1/quote-exact-out", req, true).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    quote_cache::assert_cached_quote(&q, again, requested_ms);
     for (path, expected) in [
         ("build", "EXECUTION_ADAPTER_UNSUPPORTED"),
         ("simulate", "INDEPENDENT_SIMULATION_UNAVAILABLE"),
@@ -1101,12 +1114,17 @@ async fn exact_out_single_flight_reorg_invalidation_and_unsupported_scope_are_ex
     let mut s = source(&f);
     let api = api(&s);
     let req: xone_quote_api::ExactOutRequest = serde_json::from_value(request(&f)).unwrap();
-    let (a, b) = tokio::join!(
-        api.quote_exact_out(req.clone()),
-        api.quote_exact_out(req.clone())
-    );
-    let a = a.unwrap();
-    assert_eq!(a, b.unwrap());
+    // Either request may win the flight. Check each age within its own
+    // request window before comparing every other field.
+    let quote = || async {
+        let requested_ms = xone_observability::now_ms();
+        let mut response = api.quote_exact_out(req.clone()).await.unwrap();
+        quote_cache::assert_response_age(&response, requested_ms);
+        response.as_object_mut().unwrap().remove("stateAgeMs");
+        response
+    };
+    let (a, b) = tokio::join!(quote(), quote());
+    assert_eq!(a, b);
     s.reference.online_generation += 1;
     s.reference.canonical_epoch += 1;
     s.reference.journal_seq += 1;

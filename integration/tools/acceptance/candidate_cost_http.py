@@ -13,7 +13,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from evm_dynamic_fee_http import ROOT, require, sha
+from evm_dynamic_fee_http import ROOT, check_cached_quote, require, sha
 from native_valuation_http import prepare
 from native_valuation_vectors import sign
 
@@ -233,6 +233,7 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
             else:
                 require('rankingObjective' not in costs, 'Gross fallback disclosed an adjusted objective')
                 require(len(q['routes'][0]['edges'] if exact else q['routes'][0]['path']['edges'])==2,'Uniform raw fallback dropped an unpriced candidate')
+            requested_ms = time.time_ns() // 1_000_000
             status,cached=call(endpoint,request)
             if limit < 2:
                 require(status == 200 and cached['quoteId'] != q['quoteId']
@@ -245,7 +246,8 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                                  'feeAdjustedAmount', 'unavailableReason')),
                         'Interrupted scoring was reused or changed the allocation')
             else:
-                require(status==200 and cached==q,'Cached candidate quote changed')
+                require(status == 200, 'Cached candidate quote failed')
+                check_cached_quote(q, cached, requested_ms)
             status,evidence=call('/internal/quotes/'+q['quoteId']+'/evidence');require(status==200 and evidence['quote']==q and evidence['execution_plan']['plan_hash']==q['planHash'],'Selected quote cache/evidence binding lost')
             if ranking['selectedExecution'] is not None:
                 status,simulation=call('/v1/quotes/'+q['quoteId']+'/simulate',{})

@@ -305,6 +305,68 @@ export function snapshotView(q) {
   const b = q.snapshotRef?.block || {};
   return `${b.chain_key || b.chainKey || q.chainKey || '—'} / ${b.number_or_slot ?? b.numberOrSlot ?? '—'}`;
 }
+
+const maxU64 = (1n << 64n) - 1n;
+const exactHeightKeys = new Set(['maxAgeBlocks','maxBlock','number_or_slot','stateAgeBlocks','stateAgeMs']);
+
+export function headPolicy(value) {
+  if (!unsigned64(value)) throw new Error('最大落后量应为 0 至 18446744073709551615 的整数');
+  const limit = BigInt(value);
+  return {consistency:'HEAD',maxAgeBlocks:limit <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(limit) : limit};
+}
+
+// JSON numbers on the wire are u64, including a saturated maxBlock.
+export function encodeQuoteRequest(body) {
+  return JSON.stringify(body,(key,value)=>{
+    if (key !== 'maxAgeBlocks' || typeof value !== 'bigint') return value;
+    if (!JSON.rawJSON) throw new Error('当前浏览器无法精确发送该最大落后量');
+    return JSON.rawJSON(value.toString());
+  });
+}
+
+export function parseQuoteResponse(raw) {
+  return JSON.parse(raw,(key,value,context)=>{
+    if (exactHeightKeys.has(key) && typeof value === 'number' && !Number.isSafeInteger(value) &&
+        unsigned64(context?.source)) return BigInt(context.source);
+    return value;
+  });
+}
+
+function isHeight(n) {
+  return typeof n === 'bigint' ? n >= 0n && n <= maxU64 : Number.isSafeInteger(n) && n >= 0;
+}
+
+export function quoteFreshnessMatches(fields,q) {
+  const block=q.snapshotRef?.block, head=q.observedHead, policy=fields.statePolicy;
+  if (block?.chain_key !== fields.chainKey || !isHeight(block.number_or_slot) || !isHeight(q.stateAgeMs) ||
+      q.finality !== 'UNKNOWN') return false;
+  if (q.estimateOnly ? q.validity != null : !snapshotTimestamp({block:{timestampMs:q.validity?.expiresAtMs}})) return false;
+  if (!policy) return q.statePolicy == null && head === null && q.observedAtMs === null &&
+    q.stateAgeBlocks === null && (q.estimateOnly || q.validity.maxBlock === null);
+  if (q.statePolicy?.consistency !== 'HEAD' || q.statePolicy.maxAgeBlocks !== policy.maxAgeBlocks ||
+      head?.chain_key !== fields.chainKey || !isHeight(head.number_or_slot) || !isHeight(q.stateAgeBlocks) ||
+      !snapshotTimestamp({block:{timestampMs:q.observedAtMs}}) || !head.hash || !block.hash) return false;
+  const lag=BigInt(head.number_or_slot)-BigInt(block.number_or_slot);
+  if (lag !== BigInt(q.stateAgeBlocks) || lag > BigInt(policy.maxAgeBlocks) ||
+      (lag === 0n && head.hash !== block.hash) || (lag === 1n && head.parent_hash !== block.hash)) return false;
+  const max=BigInt(block.number_or_slot)+BigInt(policy.maxAgeBlocks);
+  return q.estimateOnly || (isHeight(q.validity.maxBlock) && BigInt(q.validity.maxBlock) === (max > maxU64 ? maxU64 : max));
+}
+
+export function quoteFreshnessRows(q) {
+  const unit=q.chainKey.startsWith('solana:') ? '槽位' : '区块';
+  const rows=[['响应时快照年龄',`${q.stateAgeMs} 毫秒`],['最终性','未知（无独立最终性证明）']];
+  if (q.observedHead) {
+    rows.push(['链头观测',`${unit} ${q.observedHead.number_or_slot} · ${snapshotTimestamp({block:{timestampMs:q.observedAtMs}})}`],
+      ['快照落后量',`${q.stateAgeBlocks} / ${q.statePolicy.maxAgeBlocks} ${unit}`]);
+  } else rows.push(['链头观测','未请求，仅使用本地快照']);
+  if (!q.estimateOnly) {
+    rows.push(['报价到期时间',new Date(q.validity.expiresAtMs).toISOString()]);
+    if (q.validity.maxBlock != null) rows.push(['链头上限',`${unit} ${q.validity.maxBlock}`]);
+  }
+  return rows;
+}
+
 export function snapshotHistoryGaps(quote) {
   const gaps = quote.quality?.historyGaps;
   const archive = quote.quality?.historyGapArchive;

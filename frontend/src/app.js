@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-watermark';
+import {headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=quote-freshness';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -84,7 +84,7 @@ async function request(path, {isCurrent, quoteChainKey, ...options}={}, keepRaw=
   const token=$('apiToken').value.trim();
   const response=await fetch(`${base()}${path}`, {...options, redirect:'error', headers:{...(token?{Authorization:`Bearer ${token}`} : {}), ...(options.body?{'Content-Type':'application/json'}:{}), ...options.headers}});
   const raw=await response.text(); let body;
-  try {body=JSON.parse(raw);} catch {
+  try {body=quoteChainKey && response.ok ? parseQuoteResponse(raw) : JSON.parse(raw);} catch {
     if (response.status!==429) throw new Error(`Router 返回非 JSON 响应（HTTP ${response.status}）`);
   }
   if (response.status===429) {
@@ -292,6 +292,8 @@ function makeRequest() {
   if ($('sellToken').value===$('buyToken').value) throw new Error('买卖币种不能相同');
   const exact=$('quoteKind').value==='EXACT_OUT';
   const body={chainKey:$('chainKey').value,kind:exact?'EXACT_OUT':'EXACT_IN',sellToken:$('sellToken').value,buyToken:$('buyToken').value,slippageBps:boundedInteger($('slippageBps').value,0,10000,'滑点'),verification:'FAST',constraints:{maxHops:boundedInteger(maxHopsInput.value,1,state.metadata.limits.maxHops,'最大跳数')}};
+  const ageLimit=$('maxAgeBlocks').value.trim();
+  if (ageLimit) body.statePolicy=headPolicy(ageLimit);
   if (exact) {body.buyAmount=positiveInteger($('amount').value,'目标买入数量');body.maxSellAmount=positiveInteger($('maxSell').value,'最大卖出数量');}
   else body.sellAmount=positiveInteger($('amount').value,'卖出数量');
   return body;
@@ -320,12 +322,14 @@ async function fetchQuote(fields, controller) {
   const timeout=setTimeout(()=>controller.abort(),35000);
   try {
     const quote=await request(path,{
-      method:'POST',body:JSON.stringify(body),signal:controller.signal,quoteChainKey:fields.chainKey
+      method:'POST',body:encodeQuoteRequest(body),signal:controller.signal,quoteChainKey:fields.chainKey
     });
     if (!quoteVerificationMatches(fields,quote)) throw new Error('报价类型或验证证据与请求不一致');
+    if (!quoteFreshnessMatches(fields,quote)) throw new Error('快照年龄、链头观测或有效范围与请求不一致');
     if (!quoteFeesMatch(fields,quote)) throw new Error('报价费用、计价币种或金额与当前方案不一致');
     return quote;
   } catch (e) {
+    if (e.message==='QUOTE_HEAD_UNAVAILABLE') throw new Error('无法核对解析节点的链头（QUOTE_HEAD_UNAVAILABLE），请稍后重试。');
     if (e.message==='BUDGET_EXHAUSTED') throw new Error('报价计算超时（BUDGET_EXHAUSTED），未获得完整报价，请重新计算。');
     if (e.message==='TRAVERSAL_BUDGET_EXHAUSTED') throw new Error('报价达到池状态遍历上限（TRAVERSAL_BUDGET_EXHAUSTED），未能完成本次兑换量计算。');
     throw e;
@@ -344,7 +348,7 @@ function renderQuote(q) {
   const routeHeading=q.executionSelectionHash?'共享池执行步骤':'本次报价路线';
   const routeCount=q.executionSelectionHash?'步':'条';
   const details=[['快照',snapshotView(q)],['图版本',q.graphVersion],['协议视图',Object.values(q.protocolViewIds||{}).join(' / ')||'—'],['额外到账',q.outputSurplus],['未用输入预算',q.unusedInputBudget],['退款',q.refund]];
-  details.push(...quoteFeeRows(q));
+  details.push(...quoteFreshnessRows(q),...quoteFeeRows(q));
   const history = snapshotHistoryGaps(q);
   if (history) details.push(['快照记录的历史缺口', history]);
   const intermediateSurplus = Object.entries(q.intermediateSurplus || {});
@@ -622,7 +626,7 @@ $('chainKey').addEventListener('change',()=>{
   schedule();
 });
 maxHopsInput.addEventListener('input',()=>{preferredMaxHops=maxHopsInput.value;});
-for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippageBps','maxHops']) $(id).addEventListener('input',()=>{
+for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippageBps','maxHops','maxAgeBlocks']) $(id).addEventListener('input',()=>{
   const amountToken=$('quoteKind').value==='EXACT_OUT'?'buyToken':'sellToken';
   const amountChanged=id===amountToken || id==='quoteKind';
   const maxSellChanged=id==='sellToken' || id==='quoteKind';

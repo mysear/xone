@@ -11,7 +11,7 @@ import time
 import urllib.request
 
 from candidate_cost_http import check_adjusted_quote
-from evm_dynamic_fee_http import ROOT, require
+from evm_dynamic_fee_http import ROOT, check_cached_quote, require
 from native_valuation_http import prepare
 from native_valuation_vectors import digest
 
@@ -831,12 +831,16 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         and baseline['settlement']['actualInputConsumed'] == verified['consumedIn']
                         and baseline['settlement']['actualBuyAmount'] == verified['grossBuyAmount']
                         and verified['verification']['evidenceId'] == digest(proof), str(record))
+                requested_ms = time.time_ns() // 1_000_000
                 status, carried = post('/v1/' + endpoint, verified_request)
                 (output / 'verified-legacy.json').write_text(json.dumps(carried) + '\n')
-                require(status == 200 and carried == verified, str(carried))
+                require(status == 200, str(carried))
+                check_cached_quote(verified, carried, requested_ms)
+                requested_ms = time.time_ns() // 1_000_000
                 status, cached = post('/v1/quotes', unified_request)
                 (output / 'verified-cached.json').write_text(json.dumps(cached) + '\n')
-                require(status == 200 and cached == verified, str(cached))
+                require(status == 200, str(cached))
+                check_cached_quote(carried, cached, requested_ms)
                 verified_build_path = f"/v1/quotes/{verified['quoteId']}/build"
                 status, verified_build = post(verified_build_path, {})
                 require(status == 200 and verified_build['independentExecutionVerified']

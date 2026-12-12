@@ -6,6 +6,8 @@ use xone_simulation::worker::LocalSimulationBundle;
 
 #[path = "singleton_replay/node.rs"]
 mod node;
+#[path = "../tests/support/quote_cache.rs"]
+mod quote_cache;
 #[path = "singleton_replay/recovery.rs"]
 mod recovery;
 
@@ -296,9 +298,10 @@ async fn assert_replay(
                 timing["recovery"]["first_verified_quote_generation"],
                 verified["onlineGeneration"]
             );
+            let requested_ms = xone_observability::now_ms();
             let (status, cached) = call(path.into(), request.clone()).await;
             assert_eq!(status, 200, "{cached}");
-            assert_eq!(cached, verified);
+            quote_cache::assert_cached_quote(&verified, cached, requested_ms);
             let verified_id = verified["quoteId"].as_str().unwrap();
             let (status, build) = call(format!("/v1/quotes/{verified_id}/build"), json!({})).await;
             assert_eq!(status, 200, "{build}");

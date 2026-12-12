@@ -33,6 +33,7 @@
         <label id="amountLabel"><span id="amountText">卖出数量（最小单位整数）</span><input id="amount" inputmode="decimal" required /></label>
         <label id="maxSellLabel" class="hidden">最大卖出数量<input id="maxSell" inputmode="decimal" value="1000000000000000" /></label>
         <div class="row"><label>最大跳数<input id="maxHops" type="number" min="1" value="3" required disabled aria-describedby="hopLimit" /><small id="hopLimit" class="muted"></small></label><label>滑点（bps）<input id="slippageBps" type="number" min="0" max="10000" value="50" /></label></div>
+        <label>最大落后量（区块或槽位，可选）<input id="maxAgeBlocks" inputmode="numeric" placeholder="留空使用本地快照" /><small class="muted">填写后核对链头，0 表示快照须与观测头一致。</small></label>
         <button id="calculateButton" class="primary" type="submit" disabled>计算兑换量</button>
         <p id="error" class="error" role="alert"></p>
         <div id="stateNotice" class="details" role="alert"></div>
@@ -67,6 +68,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=quote-watermark" type="module"></script>
+  <script src="src/app.js?v=quote-freshness" type="module"></script>
 </body>
 </html>

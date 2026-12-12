@@ -297,6 +297,16 @@ pub struct StatePolicy {
     pub max_age_blocks: u64,
 }
 
+impl StatePolicy {
+    fn max_block(&self, view: &QuoteView) -> u64 {
+        // The largest possible observed block (or slot) is u64::MAX.
+        view.reference
+            .block
+            .number_or_slot
+            .saturating_add(self.max_age_blocks)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Consistency {
@@ -478,16 +488,27 @@ impl Api {
         if Instant::now() >= deadline {
             return Err(err("BUDGET_EXHAUSTED"));
         }
-        let Some(policy) = policy else {
-            return Ok(());
+        let max_block = if let Some(policy) = policy {
+            let (observation, age) = self
+                .state_policy_observation(view, policy, deadline)
+                .await?;
+            response["statePolicy"] = json!(policy);
+            response["observedHead"] = json!(observation.observed_head);
+            response["observedAtMs"] = observation.observed_at_ms.into();
+            response["stateAgeBlocks"] = age.into();
+            Some(policy.max_block(view))
+        } else {
+            response["observedHead"] = Value::Null;
+            response["observedAtMs"] = Value::Null;
+            response["stateAgeBlocks"] = Value::Null;
+            None
         };
-        let (observation, age) = self
-            .state_policy_observation(view, policy, deadline)
-            .await?;
-        response["statePolicy"] = json!(policy);
-        response["observedHead"] = json!(observation.observed_head);
-        response["observedAtMs"] = observation.observed_at_ms.into();
-        response["stateAgeBlocks"] = age.into();
+        // Estimates have no execution validity. A HEAD observation establishes
+        // freshness, not finality. Recompute age even when reusing a plan.
+        if let Some(validity) = response.get_mut("validity") {
+            validity["maxBlock"] = json!(max_block);
+        }
+        response["finality"] = json!("UNKNOWN");
         response["stateAgeMs"] = now_ms()
             .saturating_sub(view.reference.block.timestamp_ms)
             .into();
@@ -505,6 +526,16 @@ impl Api {
                 StatePolicy::deserialize(policy).map_err(|_| err("INVALID_STATE_POLICY"))?;
             self.state_policy_observation(view, &policy, deadline)
                 .await?;
+            // Fetching HEAD can outlive the plan, even if the observed height
+            // is still in range. Prepared Solana results use their own clock.
+            if let Some(validity) = quote.get("validity") {
+                if validity["maxBlock"] != policy.max_block(view) {
+                    return Err(err("QUOTE_EXECUTION_BINDING_MISMATCH"));
+                }
+                if validity["expiresAtMs"].as_u64().is_none_or(|t| t <= now_ms()) {
+                    return Err(err("QUOTE_EXPIRED"));
+                }
+            }
         }
         Ok(())
     }
@@ -520,7 +551,7 @@ impl Api {
             .await?;
         self.check_view(view)?;
         let age = observation.observed_head.number_or_slot - view.reference.block.number_or_slot;
-        if age > policy.max_age_blocks {
+        if observation.observed_head.number_or_slot > policy.max_block(view) {
             let minimum_height = observation.observed_head.number_or_slot - policy.max_age_blocks;
             let _ = QUOTE_PROGRESS.try_with(|p| {
                 p.minimum_height.fetch_max(minimum_height, Ordering::Relaxed);
@@ -600,6 +631,54 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    async fn cached_head_check(expire_during_read: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+        let api = Api::new(config).unwrap();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        let view = api.replica.view(CHAIN).unwrap();
+        let reference = view.reference.clone();
+        let owner = axum::Router::new().route(
+            &format!("/internal/chains/{CHAIN}/quote-head"),
+            axum::routing::get(move || {
+                let reference = reference.clone();
+                async move {
+                    // Keep the head in range. Only the plan clock advances.
+                    if expire_during_read {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    axum::Json(json!({
+                        "snapshotRef":reference, "observedHead":reference.block,
+                        "observedAtMs":now_ms()
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let quote = json!({
+            "statePolicy": {"consistency":"HEAD","maxAgeBlocks":1},
+            "validity": {
+                "maxBlock": view.reference.block.number_or_slot + if expire_during_read { 1 } else { 2 },
+                "expiresAtMs": now_ms() + if expire_during_read { 100 } else { 60_000 },
+            },
+        });
+        let result = api.check_cached_state_policy(&view, &quote, deadline).await;
+        server.abort();
+        result.unwrap_err().0
+    }
+
+    #[tokio::test]
+    async fn cached_quote_expires_during_head_observation() {
+        assert_eq!(cached_head_check(true).await, "QUOTE_EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn cached_quote_rejects_extended_max_block() {
+        assert_eq!(cached_head_check(false).await, "QUOTE_EXECUTION_BINDING_MISMATCH");
     }
 
     #[tokio::test]
