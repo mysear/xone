@@ -16,6 +16,7 @@ use std::{
 };
 use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
+use xone_domain::lfj::PROFILE as LFJ;
 
 pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V61";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
@@ -167,6 +168,10 @@ pub fn funded_mixed_pair_v3_path(chain: &str, edges: &[Edge]) -> bool {
 // Match the Go parser's provider_catalog_template.go V3 deployments.
 fn mixed_v3_deployment(chain: &str) -> Option<(&'static str, &'static str)> {
     match chain {
+        "evm:43114" => Some((
+            "0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad",
+            "8e2e7189ed878d23159e2f650684b91220a4a69e433c59cf298653302b813b1b",
+        )),
         "evm:56" => Some((
             xone_domain::v3::PANCAKE_V3_BSC_FACTORY,
             xone_domain::v3::PANCAKE_V3_BSC_FACTORY_SHA256,
@@ -186,10 +191,131 @@ fn mixed_v3_deployment(chain: &str) -> Option<(&'static str, &'static str)> {
 pub fn mixed_pair_v3_factories(chain: &str) -> Option<(&'static str, &'static str)> {
     let pair = if chain == "evm:56" {
         xone_domain::v2_swap::PANCAKE_FACTORY
+    } else if chain == "evm:43114" {
+        AVALANCHE_LFJ_FACTORY
     } else {
         volatile_deployment(chain)?.0
     };
     Some((pair, mixed_v3_deployment(chain)?.0))
+}
+
+// The Avalanche parser admits both generations of LFJ v2.1 implementation.
+const AVALANCHE_LFJ_FACTORY: &str = "0x8e42f2f4101563bf679975178e880fd87d3efd4e";
+const LFJ_IMPLEMENTATIONS: [(&str, &str); 2] = [
+    ("0xee5a90098b270596ec35d637b30d908c862c86df",
+     "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c"),
+    ("0x3e30fdae04c08fc20fa2fe0cf55c95d99a9c2d8f",
+     "1a2aedfcc079df9cf6a43e9754a0d51725b0e22503e4350c9251643df292aa68"),
+];
+
+pub fn avalanche_lfj_deployment_address(address: &str) -> bool {
+    address == AVALANCHE_LFJ_FACTORY
+        || LFJ_IMPLEMENTATIONS.iter().any(|(implementation, _)| *implementation == address)
+        || mixed_v3_deployment("evm:43114").is_some_and(|(factory, _)| address == factory)
+}
+
+pub fn avalanche_lfj_path(edges: &[Edge]) -> bool {
+    (1..=8).contains(&edges.len())
+        && edges.iter().all(|edge| matches!(edge.protocol.as_str(), LFJ | "uniswap-v3"))
+}
+
+/// Retain the standalone policy for repeated visits to one LFJ pair.
+pub fn uses_avalanche_lfj_paths<'a>(paths: impl Iterator<Item = &'a [Edge]>) -> bool {
+    let mut pair = None;
+    let mut uni = false;
+    for edges in paths {
+        for edge in edges {
+            match edge.protocol.as_str() {
+                LFJ if edges.len() > 1 => return true,
+                LFJ => {
+                    if *pair.get_or_insert(&edge.pool_id) != &edge.pool_id {
+                        return true;
+                    }
+                }
+                "uniswap-v3" => uni = true,
+                _ => {}
+            }
+        }
+    }
+    pair.is_some() && uni
+}
+
+/// Check each physical pair once before any leg updates its bins or oracle.
+pub fn validate_avalanche_lfj_combination<'a>(
+    pools: &BTreeMap<String, Pool>,
+    edges: impl Iterator<Item = &'a Edge>,
+    funds: Funds<'_>,
+) -> Result<()> {
+    let mut bank = None;
+    let mut timestamp = None;
+    let mut ids = BTreeSet::new();
+    let mut tokens = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut token_codes = BTreeMap::new();
+    for edge in edges {
+        let pool = pools.get(&edge.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        if pool.chain_key != "evm:43114" || pool.protocol != edge.protocol {
+            return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+        }
+        if !ids.insert(pool.pool_id.as_str()) {
+            continue;
+        }
+        for address in [&pool.pool_id, &pool.token0, &pool.token1] {
+            xone_domain::protocols::validate_address(address)?;
+            if address == xone_domain::singleton::ZERO_ADDRESS
+                || avalanche_lfj_deployment_address(address)
+                || address.eq_ignore_ascii_case(funds.sender)
+                || address.eq_ignore_ascii_case(funds.recipient)
+            {
+                return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+            }
+        }
+        tokens.extend([pool.token0.as_str(), pool.token1.as_str()]);
+        let tier = if pool.protocol == LFJ {
+            let s = pool.lfj.as_ref().ok_or_else(|| err("LFJ_STATE_REQUIRED"))?;
+            if s.factory != AVALANCHE_LFJ_FACTORY
+                || s.factory_code_sha256 != "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6"
+                || !LFJ_IMPLEMENTATIONS.contains(&(s.implementation.as_str(), s.implementation_code_sha256.as_str()))
+                || s.code_sha256 != xone_domain::lfj::clone_sha256(
+                    &s.implementation, &pool.token0, &pool.token1, s.bin_step,
+                )?
+            {
+                return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+            }
+            let snapshot = (s.block_number, &s.block_hash, s.timestamp);
+            if *bank.get_or_insert(snapshot) != snapshot
+                || *timestamp.get_or_insert(s.timestamp) != s.timestamp
+            {
+                return Err(err("LFJ_SNAPSHOT_BANK"));
+            }
+            for (token, code) in [(&pool.token0, &s.token0_code_sha256), (&pool.token1, &s.token1_code_sha256)] {
+                if token_codes.insert(token, code).is_some_and(|old| old != code) {
+                    return Err(err("LFJ_TOKEN_CODE_CONFLICT"));
+                }
+            }
+            u64::from(s.bin_step)
+        } else if pool.protocol == "uniswap-v3" && deployed_v3(pool) {
+            if let Some(oracle) = pool.v3.as_ref().and_then(|v| v.oracle.as_ref()) {
+                if *timestamp.get_or_insert(oracle.bank_unix_timestamp) != oracle.bank_unix_timestamp {
+                    return Err(err("V3_ORACLE_SNAPSHOT_BANK"));
+                }
+            }
+            pool.fee_numerator
+        } else {
+            return Err(err("EXACT_OUT_PATH_PROTOCOL"));
+        };
+        // Factory registration is symmetric; execution still follows X/Y order.
+        let (a, b) = (&pool.token0, &pool.token1);
+        if !keys.insert((&pool.protocol, a.min(b), a.max(b), tier)) {
+            return Err(err("EXACT_OUT_INVALID_PAIR_SPLIT"));
+        }
+    }
+    if !tokens.is_disjoint(&ids)
+        || [funds.sender, funds.recipient].iter().any(|a| avalanche_lfj_deployment_address(&a.to_ascii_lowercase()))
+    {
+        return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+    }
+    Ok(())
 }
 
 fn mixed_estimate_singleton(chain: &str, protocol: &str) -> bool {
@@ -1133,6 +1259,11 @@ fn replay_exact_out_attempt(
     if let Some(funds) = funds.filter(|_| slipstream_hops) {
         validate_base_slipstream_combination(&pools, edges.iter(), funds)?;
     }
+    let lfj_hops = funds.is_some() && edges.len() > 1 && chain == Some("evm:43114")
+        && edges.iter().any(|e| e.protocol == LFJ) && avalanche_lfj_path(edges);
+    if let Some(funds) = funds.filter(|_| lfj_hops) {
+        validate_avalanche_lfj_combination(&pools, edges.iter(), funds)?;
+    }
     let mixed_v2_v3 = mixed_pair.is_some()
         || (chain.is_some_and(|key| key.starts_with("evm:"))
             && edges.len() <= 8 && mixed_v2_v3_path(edges));
@@ -1343,7 +1474,7 @@ fn replay_exact_out_attempt(
                 && !slipstream_hops
                 && !aerodrome_estimate
                 && !launch_evm_estimate
-            || pool.protocol == xone_domain::lfj::PROFILE && !launch_evm_estimate)
+            || pool.protocol == LFJ && !launch_evm_estimate && !lfj_hops)
             && edges.len() != 1
         {
             return Err(err(if single_pool_evm {
@@ -1384,6 +1515,7 @@ fn replay_exact_out_attempt(
             && !mixed_v2_v3
             && !lm_hops
             && !slipstream_hops
+            && !lfj_hops
             && edges.iter().any(|e| e.protocol != pool.protocol)
         {
             return Err(err("EXACT_OUT_V3_PATH_FAMILY_UNSUPPORTED"));
@@ -1449,9 +1581,9 @@ fn replay_exact_out_attempt(
         } else {
             return Err(err("EXACT_OUT_PATH_PROTOCOL"));
         };
-        if slipstream_hops {
-            // Each factory was pinned above. A single route may use both
-            // Slipstream and Uniswap V3 in addition to a volatile pair.
+        if slipstream_hops || lfj_hops {
+            // Each deployment was pinned above. Cross-factory routes have no
+            // single factory address.
             factory = Some(if factory.is_some_and(|f| f != current) { "" } else { current });
         } else if mixed_v2_v3 {
             let family_factory = if pool.protocol == xone_domain::v2_swap::PROFILE

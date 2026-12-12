@@ -32,13 +32,16 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 能力版本 `xone-protocol-capabilities/42` 将 `pancake-v2` 的 ExactOut 范围标为 `WALLET_FREE_SIMPLE_PATH_OR_BSC_SINGLE_FACTORY_COMPLETE_SWAP_PATH`。只有储备量的池仍可用于免地址估算。该范围不包含交易准备和广播。
 
-双地址 ExactOut 的 `FAST` 报价也会比较以下同链 V2/V3 组合。可在一条路线内衔接两种池，也可将目标买入量分给纯 V2、纯 V3 和混合路线。每条路线最多 8 跳，实际跳数和拆单数受配置限制。
+双地址 ExactOut 的 `FAST` 报价也会比较以下同链组合。可在一条路线内衔接不同类型的池，也可将目标买入量分给单协议和混合路线。每条路线最多 8 跳，实际跳数和拆单数受配置限制。
 
-| 链 | V2 池 | V3 池 |
+| 链 | V2 池或离散流动性池 | V3 池 |
 | --- | --- | --- |
 | Base | Aerodrome V2 波动池 | Uniswap V3、带费用上下文的 Aerodrome Slipstream |
 | OP Mainnet | Velodrome V2 波动池 | Uniswap V3 |
 | BSC | 完整交换状态的 Pancake V2 | 普通 Pancake V3、带奖励账本的 Pancake V3 LM（`pancake-v3-bsc-lm-v4`） |
+| Avalanche C-Chain | LFJ Liquidity Book v2.1 | Uniswap V3 |
+
+Avalanche 上的 LFJ 按池中 X、Y 顺序确定方向。报价会计入逐个价格桶消耗时产生的费用。若整数取整使实际输出超过目标，中间代币余量按币种列在 `intermediateSurplus`，末跳多出的买入量列在 `outputSurplus`。涉及 LFJ 的组合在 `quality.pathPolicy` 中标为 `AVALANCHE_LFJ_SINGLE_ROUTE_EXPLICIT_SURPLUS_EXTERNAL_FUNDING` 或 `AVALANCHE_LFJ_ORDERED_ROUTES_EXPLICIT_SURPLUS_EXTERNAL_FUNDING`。
 
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 

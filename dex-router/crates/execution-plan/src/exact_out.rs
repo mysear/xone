@@ -158,6 +158,13 @@ pub fn uses_base_slipstream_paths(chain: &str, allocation: &ExactOutAllocation) 
         )
 }
 
+pub fn uses_avalanche_lfj_paths(chain: &str, allocation: &ExactOutAllocation) -> bool {
+    chain == "evm:43114"
+        && xone_routing::exact_out::uses_avalanche_lfj_paths(
+            allocation.routes.iter().map(|r| r.edges.as_slice()),
+        )
+}
+
 fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &SnapshotRef) -> Result<Amount> {
     if context.chain_key != snapshot.block.chain_key
         || !(context.chain_key.starts_with("evm:") || context.chain_key.starts_with("solana:"))
@@ -225,10 +232,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     let pair_v3_order = uses_pair_and_v3(&context.chain_key, allocation);
     let lm_order = uses_bsc_lm_paths(allocation);
     let slipstream_order = uses_base_slipstream_paths(&context.chain_key, allocation);
+    let lfj_order = uses_avalanche_lfj_paths(&context.chain_key, allocation);
     if lm_order && context.chain_key != "evm:56" {
         return Err(err("EXACT_OUT_INVALID_PLAN"));
     }
-    let strict_v3_order = pair_v3_order || lm_order || slipstream_order;
+    let strict_v3_order = pair_v3_order || lm_order || slipstream_order || lfj_order;
     for route in &allocation.routes {
         let trident = route
             .edges
@@ -353,6 +361,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                         || ((managed_pool(&edge.protocol)
                             || curve
                             || (!slipstream_order && edge.protocol == xone_domain::slipstream_context::PROFILE)
+                            || (!lfj_order && edge.protocol == xone_domain::lfj::PROFILE)
                             || xone_domain::orca::supports_swap_profile(&edge.protocol)
                             || matches!(
                                 edge.protocol.as_str(),
@@ -368,7 +377,6 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                                     | "balancer-v2-composable-regular"
                                     | xone_domain::multi_asset::COMPOSABLE_V6_PROTOCOL
                                     | xone_domain::pancake_lm::PROFILE
-                                    | xone_domain::lfj::PROFILE
                                     | xone_domain::meteora::PROFILE
                                     | xone_domain::meteora_token2022::PROFILE
                                     | xone_domain::meteora::REWARDS_PROFILE
@@ -427,6 +435,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             let deployment = |address: &str| {
                 address == pair || address == v3 || Some(address) == implementation
                     || (slipstream_order && xone_routing::exact_out::base_slipstream_deployment_address(address))
+                    || (lfj_order && xone_routing::exact_out::avalanche_lfj_deployment_address(address))
             };
             if route.tokens.iter().any(|token| {
                 token == xone_domain::singleton::ZERO_ADDRESS || deployment(token)
@@ -463,12 +472,18 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 return Err(err("EXACT_OUT_INVALID_PLAN"));
             }
             let pair_edge = xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol);
+            // LFJ's token X/Y order is set at pool creation. It need not be
+            // lexicographic. Cross-route validation binds the ordered pair.
+            let lfj_edge = edge.protocol == xone_domain::lfj::PROFILE;
+            if lfj_edge && (route.amounts[index].0.bits() > 128 || route.amounts[index + 1].0.bits() > 128) {
+                return Err(err("EXACT_OUT_INVALID_PLAN"));
+            }
             if strict_v3_order || pair_edge {
                 validate_chain_address(&context.chain_key, &edge.pool_id)?;
                 if (strict_pair && pair_edge && !volatile_path && !pancake_path && !mixed_pair_v3)
                     || ((volatile_path || pancake_path || strict_v3_order)
                         && (route.tokens[index] == xone_domain::singleton::ZERO_ADDRESS
-                            || edge.zero_for_one != (route.tokens[index] < edge.to)))
+                            || (!lfj_edge && edge.zero_for_one != (route.tokens[index] < edge.to))))
                     || (pancake_path && route.factory != v2_swap::PANCAKE_FACTORY)
                     || edge.pool_id == route.factory
                     || [&edge.pool_id, &route.factory].into_iter().any(|address| {
@@ -527,8 +542,11 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
                 }
             }
         }
-        // Slipstream and Uniswap V3 use separate factories even without a V2 hop.
+        // Only a route that crosses factories omits its factory address.
         let mixed_factories = mixed_pair_v3
+            || (lfj_order
+                && route.edges.iter().any(|e| e.protocol == xone_domain::lfj::PROFILE)
+                && route.edges.iter().any(|e| e.protocol == "uniswap-v3"))
             || (slipstream_order
                 && route.edges.iter().any(|e| e.protocol == xone_domain::slipstream_context::PROFILE)
                 && route.edges.iter().any(|e| e.protocol == "uniswap-v3"))
@@ -549,17 +567,17 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
         if let Some(target) = &route.target_output {
+            let lfj_surplus = route.edges.last().is_some_and(|e| e.protocol == xone_domain::lfj::PROFILE);
             let single_pool_surplus = route.edges.len() == 1
-                && (route.edges[0].protocol == xone_domain::lfj::PROFILE
-                    || ((xone_domain::pump::supports_curve_profile(&route.edges[0].protocol)
-                        || xone_domain::pump_amm::supports_profile(&route.edges[0].protocol))
-                        && route.edges[0].zero_for_one));
+                && (xone_domain::pump::supports_curve_profile(&route.edges[0].protocol)
+                    || xone_domain::pump_amm::supports_profile(&route.edges[0].protocol))
+                && route.edges[0].zero_for_one;
             let curve_underlying_surplus = context.chain_key == "evm:1"
                 && route
                     .edges
                     .last()
                     .is_some_and(xone_routing::exact_out::curve_meta_underlying_edge);
-            if !(trident || single_pool_surplus || curve_underlying_surplus)
+            if !(trident || lfj_surplus || single_pool_surplus || curve_underlying_surplus)
                 || *target == Amount::zero()
                 || target.0 >= route.amount_out.0
             {
@@ -662,7 +680,10 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             {
                 return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
             }
-            Amount::checked(&route.amounts[index].0 + &surplus.0)?;
+            let delivered = Amount::checked(&route.amounts[index].0 + &surplus.0)?;
+            if edge.protocol == xone_domain::lfj::PROFILE && delivered.0.bits() > 128 {
+                return Err(err("EXACT_OUT_INVALID_INTERMEDIATE_SURPLUS"));
+            }
         }
         for amount in &route.amounts {
             Amount::checked(amount.0.clone())?;
@@ -682,7 +703,7 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
     }
     // Per-route validation above binds the chain, token sequence and accounts.
     // Reuse the optimizer's cross-route identities for independently built plans.
-    if lm_order || slipstream_order
+    if lm_order || slipstream_order || lfj_order
         || (allocation.routes.len() > 1
             && allocation.routes.iter().flat_map(|r| &r.edges).any(|edge| {
                 xone_routing::exact_out::single_pair_profile(&context.chain_key, &edge.protocol)

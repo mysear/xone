@@ -4,7 +4,7 @@ use xone_execution_plan::exact_out::{self as plan, ExactOutPlan, ENGINE};
 use xone_optimizer::exact_out::ExactOutAllocation;
 
 /// Recompute all pair labels when fee ranking replaces the original route set.
-pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 7] {
+pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'static str); 8] {
     use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
     use xone_routing::exact_out::{funded_pancake_path, funded_volatile_path};
 
@@ -37,8 +37,15 @@ pub(super) fn pair_path_policies(plan: &ExactOutPlan) -> [(&'static str, &'stati
         ("pancake-v3", v3),
         (xone_domain::pancake_bsc_lm::PROFILE, "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
         (xone_domain::slipstream_context::PROFILE, "SINGLE_POOL_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"),
+        (xone_domain::lfj::PROFILE, "SINGLE_POOL_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
     ];
-    let label = if plan::uses_base_slipstream_paths(chain, &plan.allocation) {
+    let label = if plan::uses_avalanche_lfj_paths(chain, &plan.allocation) {
+        if routes.len() > 1 {
+            "AVALANCHE_LFJ_ORDERED_ROUTES_EXPLICIT_SURPLUS_EXTERNAL_FUNDING"
+        } else {
+            "AVALANCHE_LFJ_SINGLE_ROUTE_EXPLICIT_SURPLUS_EXTERNAL_FUNDING"
+        }
+    } else if plan::uses_base_slipstream_paths(chain, &plan.allocation) {
         if routes.len() > 1 {
             "BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING"
         } else {
@@ -707,7 +714,6 @@ impl Api {
             ("orca-whirlpools-adaptive-rewards", "SINGLE_POOL_CLASSIC_SPL_EXACT_OUTPUT"),
             ("orca-whirlpools-adaptive-dynamic", "SINGLE_POOL_CLASSIC_SPL_EXACT_OUTPUT"),
             ("orca-whirlpools-adaptive-token2022", "SINGLE_POOL_TOKEN2022_NET_EXACT_OUTPUT"),
-            ("lfj-lb-v21", "SINGLE_POOL_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
             ("curve-metausd-direct", "DIRECT_EXACT_OUTPUT_OR_UNDERLYING_MINIMUM_TARGET_EXPLICIT_SURPLUS"),
             (xone_domain::trident::PROFILE, "BENTO_SHARE_PATH_MINIMUM_TARGET"),
         ]);

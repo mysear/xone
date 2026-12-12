@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新日期为 2026-12-12。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新日期为 2026-12-13。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -1509,6 +1509,14 @@ Base 双地址 ExactOut 可组合 Slipstream 上下文池、Uniswap V3 和 Aerod
 [同块拆单](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)使用 Base 区块 63180533 的 WETH/USDC 两池归档，从同块原件计算 Uniswap V3 工厂代码哈希。[离线 VM](integration/tools/acceptance/grid_base_split.py)按计划逐笔核对。买入 1500 USDC 时拆单需 902086695030525672 wei，最佳单路需 902166038383335893 wei，少付 79343352810221 wei，未计交易费用。买入 2000 USDC 时两笔拆单共 1202840485560765327 wei，均与 VM 一致。Uniswap V3 全额单路缺观测槽 `0x1573` 证明，该目标仅核对拆单，未验证相对单路节省额。回调和代币账本使用离线测试合约，未签名或广播。
 
 [统一回归](integration/artifacts/local/quote-round158.A2EU4k/bsuite158.log)共 64 组 455 项通过、23 项默认忽略。[修复后复验](integration/artifacts/local/quote-round158.A2EU4k/ffinalsuite158.log)19 组 261 项通过，另单独执行两项归档用例。独立复审与专项验收通过。补齐状态的 56 份计划与 EVM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，合并正常进程回放为 50/56。下一步推进 Avalanche LFJ 与 Uniswap V3 组合报价，现场验收后补。
+
+### 最佳兑换量第三十轮（2026-12-13）
+
+Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳、有序拆单及共享池状态复算。按 LFJ 的 X/Y 顺序和 bin 步长重建克隆代码摘要，核对工厂和两代实现。中间代币余量与末跳超额交付分别披露，费用重排同步更新路径范围。6 组合约向量逐笔比对共享 LFJ 池的 18 次状态变化。协议能力目录仍需统一更新，未扩大签名和广播能力。
+
+[同块归档回放](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)使用正常 Go 解析器重启后的区块 32617510。两份归档见证各 94 条响应，核对两座池的状态一致。V3 工厂代码哈希按 Go 部署配置补入。[独立整数复算](integration/tools/acceptance/grid_avalanche_paths.py)覆盖本样本的 LFJ 活跃价格桶和 V3 当前流动性区间。正向支付 3315，第一跳交付 1000845，第二跳使用 1000606，余 239，最终收到 1000000。反向为 303375 → 303496 → 1000。金额单位均为对应代币的最小单位。该组合未验证 VM 或真实成交。
+
+[统一回归](integration/artifacts/local/quote-round159.qloOlB/bsuite159.log)共 39 组 376 项通过，24 项默认忽略。修订后的混合报价测试 10 项及 3 项归档回放通过。独立复审与验收通过，20 次篡改均被拒绝。三服务契约、11 项 Python 检查与 Rust 解析器域测试通过。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步统一核对协议能力目录、报价披露和部署限制，现场验收后补。
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

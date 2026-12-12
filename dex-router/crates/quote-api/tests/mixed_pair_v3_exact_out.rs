@@ -42,6 +42,12 @@ fn configured_snapshot(
     cfg.config.routing.split_parts = parts;
     cfg.config.api.quote_timeout_ms = 30000;
     let api = Api::new(cfg).unwrap();
+    if let Some(state) = pools.iter().find_map(|p| p.lfj.as_ref()) {
+        let block = &mut snapshot.reference.block;
+        block.number_or_slot = state.block_number;
+        block.hash.clone_from(&state.block_hash);
+        block.timestamp_ms = state.timestamp * 1000;
+    }
     if let Some(state) = pools.iter().find_map(|p| p.pancake_bsc_lm.as_ref()) {
         let block = &mut snapshot.reference.block;
         block.number_or_slot = state.ledger.block_number;
@@ -238,13 +244,21 @@ fn check_plan(req: &Value, q: &Value, factory: &str) {
         deadline_ms: 1,
         slippage_bps: 0,
     };
-    let allocation: ExactOutAllocation = serde_json::from_value(json!({
+    let mut allocation: ExactOutAllocation = serde_json::from_value(json!({
         "required_input":q["requiredSellAmount"],"target_output":q["buyAmount"],
         "input_budget":q["inputBudget"],"unused_input_budget":q["unusedInputBudget"],"routes":q["routes"]
     })).unwrap();
+    let gross: Amount = serde_json::from_value(q["grossBuyAmount"].clone()).unwrap();
+    assert!(gross >= allocation.target_output);
+    allocation.gross_buy_amount = (gross > allocation.target_output).then_some(gross);
     let snapshot = serde_json::from_value(q["snapshotRef"].clone()).unwrap();
     let policy = q["economicPolicyHash"].as_str().unwrap();
     build(&context, &allocation, &snapshot, policy).unwrap();
+    if allocation.gross_buy_amount.is_some() {
+        let mut bad = allocation.clone();
+        bad.gross_buy_amount = None;
+        assert!(build(&context, &bad, &snapshot, policy).is_err());
+    }
     if allocation.routes.len() == 2 {
         let branch = usize::from(
             context.sell_token < context.buy_token && allocation.routes[0].edges.len() > 1,
@@ -276,7 +290,16 @@ fn check_plan(req: &Value, q: &Value, factory: &str) {
         let r = &mut bad.routes[0];
         match change {
             0 => r.factory = factory.into(),
-            1 => r.edges[1].zero_for_one = !r.edges[1].zero_for_one,
+            1 => {
+                // LFJ X/Y order comes from the snapshot, not address order.
+                let index = if r.edges[1].protocol == xone_domain::lfj::PROFILE {
+                    assert_eq!(r.edges[0].protocol, "uniswap-v3");
+                    0
+                } else {
+                    1
+                };
+                r.edges[index].zero_for_one = !r.edges[index].zero_for_one;
+            }
             2 => r.edges[0].pool_id = factory.into(),
             3 => r.edges[1].pool_id = r.tokens[0].clone(),
             _ => r.edges[0].protocol = "aerodrome-slipstream".into(),
@@ -588,41 +611,211 @@ async fn verify_base_split(
     assert_eq!(quote["requiredSellAmount"], paid.to_string());
     println!("Base 63180533: {paid} WETH atoms for {target} USDC atoms");
     if let Some(path) = std::env::var_os(output) {
-        use axum::{
-            body::{to_bytes, Body},
-            http::Request,
-        };
-        use tower::ServiceExt;
-        let id = quote["quoteId"].as_str().unwrap();
-        let response = api
-            .handler()
-            .oneshot(
-                Request::get(format!("/internal/quotes/{id}/evidence"))
-                    .header("authorization", format!("Bearer {}", api.config.token))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        write_archive(path, &quote_evidence(api, req, quote).await);
+    }
+}
+
+async fn quote_evidence(api: &Api, req: Value, quote: Value) -> Value {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let id = quote["quoteId"].as_str().unwrap();
+    let response = api
+        .handler()
+        .oneshot(
+            Request::get(format!("/internal/quotes/{id}/evidence"))
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let evidence: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
+    assert_eq!(evidence["quote"], quote);
+    assert_eq!(evidence["expired"], false);
+    assert_eq!(evidence["snapshot_valid"], true);
+    assert_eq!(evidence["price_current"], true);
+    assert!(evidence["execution_plan"].is_object());
+    json!({"request":req,"response":quote,"plan":evidence["execution_plan"]})
+}
+
+fn write_archive(path: std::ffi::OsString, value: &Value) {
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    serde_json::to_writer(file, value).unwrap();
+}
+
+const AVAX: &str = "evm:43114";
+const AVAX_V3_HASH: &str = "8e2e7189ed878d23159e2f650684b91220a4a69e433c59cf298653302b813b1b";
+const LFJ_FACTORY: &str = "0x8e42f2f4101563bf679975178e880fd87d3efd4e";
+const LFJ_SINGLE: &str = "AVALANCHE_LFJ_SINGLE_ROUTE_EXPLICIT_SURPLUS_EXTERNAL_FUNDING";
+const LFJ_SPLIT: &str = "AVALANCHE_LFJ_ORDERED_ROUTES_EXPLICIT_SURPLUS_EXTERNAL_FUNDING";
+
+fn avalanche_v3() -> Pool {
+    let [_, mut pool] = pools(BASE);
+    pool.chain_key = AVAX.into();
+    let core = pool.v3.as_mut().unwrap();
+    core.factory = "0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad".into();
+    core.factory_code_sha256 = AVAX_V3_HASH.into();
+    pool
+}
+
+// Preserve the contract vector's bins and fees under synthetic Avalanche identities.
+fn avalanche_lfj(case: &Value, x: usize, y: usize) -> Pool {
+    let mut pool: Pool = serde_json::from_value(case["pool"].clone()).unwrap();
+    pool.chain_key = AVAX.into();
+    pool.token0 = address(x);
+    pool.token1 = address(y);
+    let p = &mut *pool;
+    let state = p.lfj.as_mut().unwrap();
+    state.factory = LFJ_FACTORY.into();
+    state.factory_code_sha256 =
+        "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6".into();
+    state.implementation = "0xee5a90098b270596ec35d637b30d908c862c86df".into();
+    state.implementation_code_sha256 =
+        "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c".into();
+    state.code_sha256 =
+        xone_domain::lfj::clone_sha256(&state.implementation, &p.token0, &p.token1, state.bin_step)
+            .unwrap();
+    pool
+}
+
+fn lfj_vectors() -> Value {
+    serde_json::from_str(include_str!("../../../test/contracts/lfj-exact-out.json")).unwrap()
+}
+
+#[tokio::test]
+async fn avalanche_lfj_surplus_is_bound_to_the_correct_hop_in_both_directions() {
+    let corpus = lfj_vectors();
+    // One direction needs exactly 10,000 intermediate atoms. The opposite
+    // direction asks for 10,000 final atoms. LFJ delivers 10,001 in either case.
+    assert_eq!(v3_input(9969), 10000);
+    for reverse in [false, true] {
+        let vector = &corpus["cases"][if reverse { 49usize } else { 193usize }];
+        assert_eq!(vector["zero_for_one"], !reverse);
+        assert_eq!(vector["target_output"], "10000");
+        assert_eq!(vector["output_surplus"], "1");
+        let sold = vector["required_input"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let path = api(vec![avalanche_lfj(vector, 10, 20), avalanche_v3()]);
+        let mut req = request(AVAX, reverse);
+        req["buyAmount"] = json!(if reverse { "10000" } else { "9969" });
+        let input = if reverse { v3_input(sold) } else { sold };
+        req["maxSellAmount"] = json!(input.to_string());
+        let q = path
+            .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
             .await
             .unwrap();
-        assert!(response.status().is_success());
-        let evidence: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap())
-                .unwrap();
-        assert_eq!(evidence["quote"], quote);
-        assert_eq!(evidence["expired"], false);
-        assert_eq!(evidence["snapshot_valid"], true);
-        assert_eq!(evidence["price_current"], true);
-        assert!(evidence["execution_plan"].is_object());
-        let file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
+        assert_eq!(q["requiredSellAmount"], input.to_string());
+        let r = &q["routes"][0];
+        assert_eq!(r["factory"], "");
+        let bin_edge = &r["edges"][usize::from(reverse)];
+        assert_eq!(bin_edge["protocol"], xone_domain::lfj::PROFILE);
+        assert_eq!(bin_edge["zero_for_one"], vector["zero_for_one"]);
+        for profile in ["lfj-lb-v21", "uniswap-v3"] {
+            assert_eq!(q["quality"]["pathPolicy"][profile], LFJ_SINGLE);
+        }
+        if reverse {
+            assert_eq!(
+                r["amounts"],
+                json!([
+                    input.to_string(),
+                    vector["required_input"],
+                    vector["actual_output"]
+                ])
+            );
+            assert!(r.get("intermediate_surplus").is_none());
+            assert_eq!(r["target_output"], req["buyAmount"]);
+            assert_eq!(q["outputSurplus"], "1");
+        } else {
+            assert_eq!(
+                r["amounts"],
+                json!([vector["required_input"], "10000", "9969"])
+            );
+            assert_eq!(r["intermediate_surplus"], json!({(address(20)):"1"}));
+            assert_eq!(q["outputSurplus"], "0");
+        }
+        check_plan(&req, &q, LFJ_FACTORY);
+        req["maxSellAmount"] = json!((input - 1).to_string());
+        assert!(path
+            .quote_exact_out(serde_json::from_value(req).unwrap())
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn avalanche_lfj_rejects_unbound_code_and_cross_hop_aliases() {
+    let corpus = lfj_vectors();
+    for change in 0..4 {
+        let mut lfj = avalanche_lfj(&corpus["cases"][193], 10, 20);
+        let mut v3 = avalanche_v3();
+        let mut req = request(AVAX, false);
+        let state = lfj.lfj.as_mut().unwrap();
+        match change {
+            0 => state.code_sha256 = "f".repeat(64),
+            1 => state.implementation_code_sha256 = "f".repeat(64),
+            2 => v3.v3.as_mut().unwrap().factory_code_sha256 = "f".repeat(64),
+            _ => req["recipient"] = json!(state.implementation),
+        }
+        assert!(
+            api(vec![lfj, v3])
+                .quote_exact_out(serde_json::from_value(req).unwrap())
+                .await
+                .is_err(),
+            "change {change}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires XONE_AVALANCHE_WINDOW from block 32617510"]
+async fn archived_avalanche_lfj_v3_multihop() {
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("XONE_AVALANCHE_WINDOW").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let last = report["successors"].as_array().unwrap().last().unwrap();
+    let mut snapshot = baseline(AVAX);
+    snapshot.reference = serde_json::from_value(last["reference"].clone()).unwrap();
+    assert_eq!(snapshot.reference.block.number_or_slot, 32617510);
+    let [mut v3, lfj]: [Pool; 2] = serde_json::from_value(last["pools"].clone()).unwrap();
+    assert_eq!(v3.token1, lfj.token1);
+    // The historical report includes factory registration but no factory
+    // bytecode. Supplement the digest from the Go deployment configuration.
+    let core = v3.v3.as_mut().unwrap();
+    assert!(core.factory_code_sha256.is_empty() || core.factory_code_sha256 == AVAX_V3_HASH);
+    core.factory_code_sha256 = AVAX_V3_HASH.into();
+    let api = configured_snapshot(snapshot, vec![lfj.clone(), v3.clone()], 2, 4);
+    let mut rows = vec![];
+    for (first, last_pool, target) in [(&lfj, &v3, "1000000"), (&v3, &lfj, "1000")] {
+        let mut req = request(AVAX, false);
+        req["sellToken"] = json!(first.token0);
+        req["buyToken"] = json!(last_pool.token0);
+        req["buyAmount"] = json!(target);
+        req["maxSellAmount"] = json!("1000000000");
+        let q = api
+            .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+            .await
             .unwrap();
-        serde_json::to_writer(
-            file,
-            &json!({"request":req,"response":quote,"plan":evidence["execution_plan"]}),
-        )
-        .unwrap();
+        assert_eq!(q["snapshotRef"]["block"], last["reference"]["block"]);
+        assert_eq!(q["routes"][0]["edges"][0]["pool_id"], first.pool_id);
+        assert_eq!(q["routes"][0]["edges"][1]["pool_id"], last_pool.pool_id);
+        assert_eq!(q["quality"]["pathPolicy"]["lfj-lb-v21"], LFJ_SINGLE);
+        rows.push(quote_evidence(&api, req, q).await);
+    }
+    if let Some(path) = std::env::var_os("XONE_AVALANCHE_OUTPUT") {
+        write_archive(path, &Value::Array(rows));
     }
 }
 
@@ -917,9 +1110,25 @@ async fn mixed_splits_reprice_the_second_shared_v3_swap_at_the_first_swaps_q96_p
             .unwrap();
         ((net * 1_000_000).div_ceil(997_000), next)
     };
-    for chain in CHAINS {
-        let mut markets = split_pools(chain, Shared::Concentrated, false);
-        set_balances(&mut markets[0], 3_000_000, 6_000_000, 0);
+    for chain in CHAINS.into_iter().chain([AVAX]) {
+        let markets = if chain == AVAX {
+            // A single unit-price LFJ bin is cheaper than the parallel V3
+            // route but cannot fill the order alone. Both share the prefix.
+            let mut lfj = avalanche_lfj(&lfj_vectors()["cases"][96], 20, 30);
+            let state = lfj.lfj.as_mut().unwrap();
+            state.bins.retain(|bin| bin.id == 1 << 23);
+            state.raw_reserve0.0 = &state.protocol_fees0.0 + &state.bins[0].reserve0.0;
+            state.raw_reserve1.0 = &state.protocol_fees1.0 + &state.bins[0].reserve1.0;
+            let mut shared = avalanche_v3();
+            shared.pool_id = address(103);
+            shared.token0 = address(10);
+            shared.token1 = address(20);
+            vec![lfj, avalanche_v3(), shared]
+        } else {
+            let mut markets = split_pools(chain, Shared::Concentrated, false);
+            set_balances(&mut markets[0], 3_000_000, 6_000_000, 0);
+            markets
+        };
         let api = configured(markets, 2, 40);
         let mut req = request(chain, false);
         req["buyAmount"] = json!("4000000");
@@ -930,6 +1139,26 @@ async fn mixed_splits_reprice_the_second_shared_v3_swap_at_the_first_swaps_q96_p
             .unwrap();
         let routes = quote["routes"].as_array().unwrap();
         assert_eq!(routes.len(), 2);
+        if chain == AVAX {
+            for profile in ["lfj-lb-v21", "uniswap-v3"] {
+                assert_eq!(quote["quality"]["pathPolicy"][profile], LFJ_SPLIT);
+            }
+            let branch = routes
+                .iter()
+                .find(|r| r["edges"][1]["protocol"] == "lfj-lb-v21")
+                .unwrap();
+            let out = branch["amount_out"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert!((1..=1_008_642).contains(&out));
+            // base factor 20, step 20, no variable fee -> 4 ppm.
+            assert_eq!(
+                branch["amounts"][1],
+                (out * 1_000_000).div_ceil(999996).to_string()
+            );
+        }
         let mut price = q96.clone();
         let mut total = 0;
         for (index, route) in routes.iter().enumerate() {

@@ -6,6 +6,28 @@ use std::collections::BTreeSet;
 
 pub const PROFILE: &str = "lfj-lb-v21";
 pub const ADAPTER: &str = "lfj-lb/v2.1.0-fee-oracle-1";
+
+/// LFJ v2.1 clones embed token X, token Y and the big-endian bin step.
+/// Match the runtime assembled by the Go parser, preserving the pair order.
+pub fn clone_sha256(implementation: &str, x: &str, y: &str, step: u32) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    for address in [implementation, x, y] {
+        crate::protocols::validate_address(address)?;
+        if address == crate::singleton::ZERO_ADDRESS {
+            return Err(err("LFJ_ZERO_IDENTITY"));
+        }
+    }
+    if !(1..=65535).contains(&step) {
+        return Err(err("LFJ_BIN_STEP"));
+    }
+    let code = format!(
+        "363d3d373d3d3d3d61002c806035363936013d73{}5af43d3d93803e603357fd5bf3{}{}{step:04x}002c",
+        &implementation[2..], &x[2..], &y[2..]
+    );
+    let bytes = hex::decode(code).map_err(|_| err("LFJ_CLONE_ADDRESS"))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LfjBin {

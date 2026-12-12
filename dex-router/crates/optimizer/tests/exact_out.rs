@@ -57,6 +57,99 @@ fn with_reserves(pool: &Pool, left: u64, right: u64) -> Pool {
 }
 
 #[test]
+fn funded_avalanche_lfj_replays_shared_bins_oracle_and_surplus_after_v3_prefixes() {
+    use xone_routing::exact_out::{evaluate_path, mixed_pair_v3_factories};
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/lfj-exact-out.json"
+    )).unwrap();
+    let v3: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/v3-exact-out.json"
+    )).unwrap();
+    let (factory, uni) = mixed_pair_v3_factories("evm:43114").unwrap();
+    let address = |id: u32| format!("0x{id:040x}");
+    let prefix = |id, a: String, b: String| {
+        let mut pool: Pool = serde_json::from_value(v3["cases"][0]["pool"].clone()).unwrap();
+        pool.chain_key = "evm:43114".into();
+        pool.pool_id = address(id);
+        pool.token0 = a;
+        pool.token1 = b;
+        let s = pool.v3.as_mut().unwrap();
+        s.factory = uni.into();
+        s.factory_code_sha256 = "8e2e7189ed878d23159e2f650684b91220a4a69e433c59cf298653302b813b1b".into();
+        pool
+    };
+    // Preserve the original non-sorted X/Y order and all accounting fields.
+    let bound = |value: &serde_json::Value| {
+        let mut pool: Pool = serde_json::from_value(value.clone()).unwrap();
+        pool.chain_key = "evm:43114".into();
+        let p = &mut *pool;
+        let s = p.lfj.as_mut().unwrap();
+        s.factory = factory.into();
+        s.factory_code_sha256 = "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6".into();
+        s.implementation = "0xee5a90098b270596ec35d637b30d908c862c86df".into();
+        s.implementation_code_sha256 = "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c".into();
+        s.code_sha256 = xone_domain::lfj::clone_sha256(
+            &s.implementation, &p.token0, &p.token1, s.bin_step,
+        ).unwrap();
+        pool
+    };
+    let funds = Funds {
+        sender: vectors["deployment"]["sender"].as_str().unwrap(),
+        recipient: vectors["deployment"]["recipient"].as_str().unwrap(),
+    };
+    let mut checked = 0;
+    for seq in vectors["sequences"].as_array().unwrap() {
+        let shared = bound(&seq["pool"]);
+        let (mid, buy) = if seq["steps"][0]["zero_for_one"] == true {
+            (&shared.token0, &shared.token1)
+        } else {
+            (&shared.token1, &shared.token0)
+        };
+        let mut delivered = Amount::zero();
+        let pools = vec![
+            prefix(101, address(1), mid.clone()),
+            prefix(102, address(1), address(2)),
+            prefix(103, address(2), mid.clone()),
+            prefix(104, address(2), address(3)),
+            prefix(105, address(3), mid.clone()),
+            shared.clone(),
+        ];
+        let mut state = pools.iter().map(|p| (p.pool_id.clone(), p.clone())).collect::<BTreeMap<_, _>>();
+        let mut proposals = Vec::new();
+        let mut total = Amount::zero();
+        let mut input = Amount::zero();
+        for (i, tokens) in [
+            serde_json::json!([address(1), mid, buy]),
+            serde_json::json!([address(1), address(2), mid, buy]),
+            serde_json::json!([address(1), address(2), address(3), mid, buy]),
+        ].iter().enumerate() {
+            let step = &seq["steps"][i];
+            let edges = path_edges(&pools, tokens);
+            let amount_out: Amount = serde_json::from_value(step["target_output"].clone()).unwrap();
+            let quote = evaluate_path(&mut state, &edges, &amount_out, funds).unwrap();
+            assert!(quote.factory.is_empty());
+            assert_eq!(quote.amount_out.to_string(), step["actual_output"]);
+            assert_eq!(quote.output_target(), &amount_out);
+            delivered.0 += &quote.amount_out.0;
+            assert_eq!(quote.amounts[edges.len()-1].to_string(), step["required_input"]);
+            assert_eq!(state[&shared.pool_id], bound(&step["actual_pool"]));
+            total.0 += &amount_out.0;
+            input.0 += &quote.amount_in.0;
+            proposals.push(ExactOutProposal { edges, amount_out });
+            checked += 1;
+        }
+        let run = |pools: &[Pool]| evaluate_allocation(pools, &proposals, &total, &input, funds);
+        let allocation = run(&pools).unwrap();
+        assert_eq!(allocation.required_input, input);
+        assert_eq!(allocation.gross_output(), &delivered);
+        let mut invalid = pools.clone();
+        invalid.last_mut().unwrap().lfj.as_mut().unwrap().code_sha256 = "a".repeat(64);
+        assert_eq!(run(&invalid).unwrap_err().0, "EXACT_OUT_PATH_PROTOCOL");
+    }
+    assert_eq!(checked, 18);
+}
+
+#[test]
 fn funded_volatile_split_groups_only_complete_matching_deployments() {
     use xone_optimizer::exact_out::ordered_grid_scope_with_funds;
     let fixture: serde_json::Value =

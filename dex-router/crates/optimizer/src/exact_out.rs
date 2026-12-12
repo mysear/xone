@@ -206,9 +206,17 @@ fn evaluate_allocation_candidate(
                 proposals.iter().map(|p| p.edges.as_slice())
             )
     });
+    let lfj_split = funds.filter(|_| {
+        proposals.len() > 1
+            && pools.first().is_some_and(|p| p.chain_key == "evm:43114")
+            && xone_routing::exact_out::uses_avalanche_lfj_paths(
+                proposals.iter().map(|p| p.edges.as_slice())
+            )
+    });
     let pair_chain = match family {
         _ if lm_split.is_some() => Some("evm:56".to_owned()),
         _ if slipstream_split.is_some() => Some("evm:8453".to_owned()),
+        _ if lfj_split.is_some() => Some("evm:43114".to_owned()),
         SplitFamily::General | SplitFamily::DeployedV3(_) => None,
         SplitFamily::PancakeV2 => Some("evm:56".to_owned()),
         SplitFamily::Volatile { chain, .. } => Some(chain.to_owned()),
@@ -219,6 +227,10 @@ fn evaluate_allocation_candidate(
         )?;
     } else if let Some(funds) = slipstream_split {
         xone_routing::exact_out::validate_base_slipstream_combination(
+            &state, proposals.iter().flat_map(|p| &p.edges), funds,
+        )?;
+    } else if let Some(funds) = lfj_split {
+        xone_routing::exact_out::validate_avalanche_lfj_combination(
             &state, proposals.iter().flat_map(|p| &p.edges), funds,
         )?;
     } else if let Some(chain) = pair_chain.as_deref() {
@@ -372,8 +384,10 @@ fn common_family<'a>(
 /// V2 has one pair per token set. V3 has one pool per fee tier, checked
 /// against the snapshot at replay since route edges do not carry fees.
 pub fn validate_pair_split(chain: &str, routes: &[ExactOutPathQuote]) -> Result<()> {
+    use xone_domain::lfj::PROFILE as LFJ;
     use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
     use xone_routing::exact_out::{
+        avalanche_lfj_deployment_address, avalanche_lfj_path,
         base_slipstream_deployment_address, BASE_SLIPSTREAM_FACTORY,
         deployed_v3_path, funded_mixed_pair_v3_path, funded_pancake_path, funded_volatile_path,
         mixed_pair_v3_factories, single_pair_profile, volatile_deployment,
@@ -389,13 +403,22 @@ pub fn validate_pair_split(chain: &str, routes: &[ExactOutPathQuote]) -> Result<
         address == xone_domain::singleton::ZERO_ADDRESS || address == factory
             || (has_v3 && address == v3) || Some(address) == implementation
             || (has_slipstream && base_slipstream_deployment_address(address))
+            || (chain == "evm:43114" && avalanche_lfj_deployment_address(address))
     };
     let mut paths = BTreeSet::new();
     let mut pairs = BTreeMap::new();
     let mut ids = BTreeMap::new();
     let mut tokens = BTreeSet::<&String>::new();
     for route in routes {
-        let expected = if funded_mixed_pair_v3_path(chain, &route.edges) {
+        let expected = if chain == "evm:43114" && avalanche_lfj_path(&route.edges) {
+            if route.edges.iter().all(|e| e.protocol == LFJ) {
+                factory
+            } else if route.edges.iter().any(|e| e.protocol == LFJ) {
+                ""
+            } else {
+                v3
+            }
+        } else if funded_mixed_pair_v3_path(chain, &route.edges) {
             ""
         } else if deployed_v3_path(chain, &route.edges) {
             if route.edges.iter().all(|e| e.protocol == SLIPSTREAM) {
@@ -421,7 +444,8 @@ pub fn validate_pair_split(chain: &str, routes: &[ExactOutPathQuote]) -> Result<
         for (edge, hop) in route.edges.iter().zip(route.tokens.windows(2)) {
             let pair = if edge.zero_for_one { (&hop[0], &hop[1]) } else { (&hop[1], &hop[0]) };
             let identity = (pair, &edge.protocol);
-            if pair.0 >= pair.1 || edge.to != hop[1] || invalid(&edge.pool_id)
+            if pair.0 == pair.1 || (edge.protocol != LFJ && pair.0 > pair.1)
+                || edge.to != hop[1] || invalid(&edge.pool_id)
                 || (single_pair_profile(chain, &edge.protocol)
                     && pairs.insert(pair, &edge.pool_id).is_some_and(|id| id != &edge.pool_id))
                 || ids.insert(&edge.pool_id, identity).is_some_and(|old| old != identity)
@@ -1964,6 +1988,14 @@ fn optimize_inner<'a>(
         // Pair deployments require cross-route identity checks on ordered replay.
         if grid_splits >= 2 && remaining >= minimum_grid_work
             && solver.family.iter().flatten().all(|family| family.group() == SplitFamily::General)
+            // An individually valid LFJ pair may share a conflicting bank,
+            // token digest or bin step with another candidate. Evaluate the
+            // whole ordered proposal before allowing it to replace a single.
+            && !(solver.funds.is_some()
+                && pools.first().is_some_and(|p| p.chain_key == "evm:43114")
+                && xone_routing::exact_out::uses_avalanche_lfj_paths(
+                    paths.iter().map(|path| path.edges.as_slice())
+                ))
             && solver.scorer.as_ref().is_none_or(|scorer| !scorer.ranks_costs())
             && limits.parts <= MAX_INDEPENDENT_GRID_PARTS
         {
