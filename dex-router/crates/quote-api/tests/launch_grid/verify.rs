@@ -13,6 +13,21 @@ fn digest(value: &Value) -> Check<String> {
 }
 
 pub fn check(request: &Value, q: &Value, snapshot: &Value, plan: &Value) -> Check<()> {
+    let api = install(
+        snapshot,
+        request["chainKey"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("solana:")),
+    )?;
+    check_with_api(&api, request, q, plan)
+}
+
+pub(super) fn check_with_api(
+    api: &xone_quote_api::Api,
+    request: &Value,
+    q: &Value,
+    plan: &Value,
+) -> Check<()> {
     let context: Context =
         serde_json::from_value(plan["context"].clone()).map_err(|e| e.to_string())?;
     if context.caller.is_empty()
@@ -33,7 +48,6 @@ pub fn check(request: &Value, q: &Value, snapshot: &Value, plan: &Value) -> Chec
     {
         return Err("ordered quote context mismatch".into());
     }
-    let api = install(snapshot, context.chain_key.starts_with("solana:"))?;
     let view = api.replica.view(&context.chain_key).map_err(|e| e.0)?;
     let policy = &api.config.economic_hash;
     let reference = &view.reference;

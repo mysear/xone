@@ -1368,6 +1368,18 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 下一步按 WP13、WP14 核对大额拆单从报价、计划绑定到独立合约回放的一致性。主网覆盖仍为 52/64，现场验收统一后补，未广播交易。
 
+### 最佳兑换量第十四轮（2026-12-12）
+
+新增 [大额有序拆单合约回放](integration/README.md#大额有序拆单合约回放)。在同一本地 Ganache 初始状态，双向分别指定卖出或买入 1000 个 18 位标准代币。HTTP FAST 每组用满 16 次分配评估，缓存计划经 `ordered_v2::bind` 生成交易，原样执行到 OrderedV2Split、原版 Router02 和 V2 池。独立复算交易数据、计划哈希、池序、限额、收款人和期限。4 笔交易共 8 条路径、20 次换池，逐次事件、共享储备和账户收支与整数账本一致。收紧限额一原子、过期、授权少一原子的 12 笔交易全部回滚，另拒绝 48 项篡改。[报价导出](dex-router/crates/quote-api/tests/launch_grid/ordered.rs) · [独立账本](integration/tools/acceptance/ordered_large_grid.cjs) · [合约证据](integration/artifacts/local/quote-round143-final.uzjlS2/ordered.json)
+
+与同状态下两个单路及六个有序四等分方案中的最佳结果相比，正反方向 ExactIn 分别多收 1258925188749135266、726405679803065313 原子，ExactOut 分别少付 1595546919521058662、2826913089685721097 原子。Gas 单独记录，不推断扣费后全局最优或主网成交。
+
+初审发现测试入口在加载配置后才覆盖链和拆单参数，计划承诺了原配置的经济策略摘要。现已统一在加载前设置参数，旧归档回放也已修正。重新生成 EVM 56 份、Ethereum 双跳 4 份、本地 Bank 16 份和有序拆单 4 份计划，全部 80 份独立复算策略摘要通过。[摘要复核](integration/artifacts/local/quote-round143-final.uzjlS2/vaudit143.log) · [复跑报告](integration/artifacts/local/quote-round143-final.uzjlS2/docordered.json)
+
+独立复审和验收通过。Rust 38 组 359 项通过，19 项默认忽略。另跑 12 项回放和 2 项 OP 费用检查，13 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力报告一致。5 项进程探针及远端检查点未跑。旧版有序拆单固定语料、三服务契约和 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round143-final.uzjlS2/vsuite143.log) · [EVM](integration/artifacts/local/quote-round143-final.uzjlS2/vevm138.log) · [Bank](integration/artifacts/local/quote-round143-final.uzjlS2/vbank138.log)
+
+下一步按 WP13、WP14 和 WP16 核对同状态下单路与拆单的实际执行费用、净额排序与质量披露。主网覆盖仍为 52/64，现场验收后补，未向公共网络广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

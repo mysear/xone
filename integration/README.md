@@ -119,6 +119,28 @@ node integration/tools/acceptance/grid_v2_multihop.cjs "$out/fixed_eth_multihop_
 
 将 Ethereum 高度 26511767 的 DAI/WETH 和 USDC/WETH 两池合为本地派生快照。两条方向都经 WETH 中转，分别固定卖出 100 个源代币和买入 100 个目标代币。ExactOut 另检查刚好够用的输入上限和少一个原子单位的请求。离线执行使用原池代码与标准代币模型，未签名或广播。
 
+### 大额有序拆单合约回放
+
+从仓库根目录运行。需要上述 `stable-reference` 的 ethers、Ganache，以及 `integration/.runtime/singleton-reference/node_modules` 中的 solc 0.8.26，依赖锁见 `integration/tools/reference/singleton-cl`。使用新的输出路径，避免覆盖旧证据。
+
+```sh
+export RUST_MIN_STACK=16777216
+out=$(mktemp -d "$PWD/integration/artifacts/local/ordered-grid.XXXXXX") &&
+(cd dex-router && cargo test --locked -p xone-quote-api --test launch_grid --no-run --message-format=json-render-diagnostics) > "$out/build.jsonl" &&
+XONE_GRID_BIN=$(python3.11 - "$out/build.jsonl" <<'PY'
+import json, sys
+binary, = [r["executable"] for r in map(json.loads, open(sys.argv[1]))
+           if r.get("executable") and r["target"]["name"] == "launch_grid"]
+print(binary)
+PY
+) &&
+XONE_GRID_BIN="$XONE_GRID_BIN" node integration/tools/ci/ordered-v2-split-replay.cjs "$out/ordered.json" --ordered-large-grid
+```
+
+在本地 Ganache 部署固定版本的 Uniswap V2 工厂、Router02、四个池及 `OrderedV2Split`。两个方向分别指定卖出和买入 1000 个 18 位代币，使用同一初始状态。测试通过 HTTP 获取报价，从缓存的兑换计划生成调用数据，核对两条路径的执行顺序、每跳金额、余额变化和成交限额。结果仅覆盖标准 ERC20 的本地有序执行，未向公共网络广播。
+
+`ordered.json.binding.json` 记录部署与初始池状态，`ordered.json.grid.json` 记录实际经济策略、四份报价、计划与交易数据。`ordered.json` 保存交易哈希、逐跳事件、余额和失败回滚结果。每组同时对照两个单路和六个有序四等分方案，比较代币原子数量，Gas 另列。
+
 ## 逐链状态年龄上限
 
 三个服务的配置文件都支持在 `chains` 的单条链上填写 `max_state_age_ms`。单位为毫秒，取值为 1 到 315360000000 的整数。省略时沿用全局值，显式填写 `null` 或 0 会导致配置校验失败。

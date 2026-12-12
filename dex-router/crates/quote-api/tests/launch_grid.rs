@@ -18,8 +18,16 @@ use xone_quote_api::Api;
 
 #[path = "launch_grid/multihop.rs"]
 mod multihop;
+#[path = "launch_grid/ordered.rs"]
+mod ordered;
 #[path = "launch_grid/verify.rs"]
 mod verify;
+
+#[tokio::test]
+#[ignore = "requires local OrderedV2Split binding XONE_ORDERED_INPUT and new XONE_GRID_OUTPUT"]
+async fn ordered_large_grid() {
+    ordered::replay().await.unwrap();
+}
 
 #[tokio::test]
 #[ignore = "requires both Ethereum reports and XONE_GRID_PAIRS from grid_v2_balances.cjs --pairs"]
@@ -31,6 +39,39 @@ type Check<T> = Result<T, String>;
 
 fn load(path: &Path) -> Check<Value> {
     serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn replay_config(
+    chain: &str,
+    customize: impl FnOnce(&mut Value),
+) -> Check<(xone_config::ConfigSnapshot, Value)> {
+    // Apply overrides before validation and policy hashing. Only the three
+    // public, offline policy sections enter the independent replay report.
+    let mut raw: Value = serde_json::from_str(include_str!("../../../config/config-test.yaml"))
+        .map_err(|e| e.to_string())?;
+    raw["chains"][usize::from(chain.starts_with("solana:"))]["key"] = chain.into();
+    raw["routing"]["max_state_age_ms"] = 315_360_000_000u64.into();
+    customize(&mut raw);
+    let mut file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut file, &raw).map_err(|e| e.to_string())?;
+    let config = xone_config::load(file.path(), "dex-router").map_err(|e| e.0)?;
+    if raw["simulation"]["backend"] != "disabled"
+        || raw["simulation"]["rpc_url"] != ""
+        || config
+            .config
+            .chains
+            .iter()
+            .any(|chain| !chain.rpc_urls.is_empty())
+    {
+        return Err("expected offline replay configuration".into());
+    }
+    let economic_policy = json!({
+        "routing":raw["routing"],"simulation":raw["simulation"],"chains":raw["chains"]
+    });
+    if xone_domain::hash(&economic_policy).map_err(|e| e.0)? != config.economic_hash {
+        return Err("replay economic policy mismatch".into());
+    }
+    Ok((config, economic_policy))
 }
 
 fn install(body: &Value, solana: bool) -> Check<Api> {
@@ -68,13 +109,7 @@ fn install(body: &Value, solana: bool) -> Check<Api> {
             return Err("expected three distinct localnet pools on the restarted Bank".into());
         }
     }
-    let mut config = xone_config::load(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
-        "dex-router",
-    )
-    .map_err(|e| e.0)?;
-    config.config.chains[usize::from(solana)].key = chain.clone();
-    config.config.routing.max_state_age_ms = 315_360_000_000;
+    let (config, _) = replay_config(chain, |_| {})?;
     let api = Api::new(config).map_err(|e| e.0)?;
     api.replica.install_baseline(snapshot).map_err(|e| e.0)?;
     Ok(api)
