@@ -1710,6 +1710,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [集中回归](integration/artifacts/local/quote-round182.f9j0AQ/asuite182.log) 14 组共 218 项通过，7 项忽略。[本地 Geth 双向共享池回放](integration/artifacts/local/quote-round182.f9j0AQ/dag/report.json)验证统一与旧版接口复用 VERIFIED 报价、执行证据绑定和重组拒绝。独立审查和验收通过本轮范围。同键 VERIFIED 复核结束会唤醒所有等待者，热点并发下的锁竞争和尾延迟待实测。主网固定金额覆盖仍为 52/64，现场验收后补。
 
+### 最佳兑换量第五十四轮（2026-12-13）
+
+按 WP16 处理同键 VERIFIED 复核反复唤醒所有等待者的问题。[按链和完整键排队](dex-router/crates/quote-api/src/quote_flight.rs)，计算退出后先还计算许可再交接下一位。等待者重新核对截止时间、缓存和复核所需的计算容量。被选中后取消或超时会继续交接。每链不同队列数受 `quote_concurrency` 限制，已归还许可但尚有等待者时仍算一个队列。达到上限会拒绝新键计算，保留无关 FAST 缓存命中。
+
+[固定调度对照](dex-router/crates/quote-api/src/quote_flight/contention.rs)给 64 位等待者各自的唤醒计数器，每轮变更缓存并轮询当次被唤醒的任务。[旧版 60d23a96](integration/artifacts/local/quote-round183.dfB6Ct/abase183.log)共 2,080 次，[新版](integration/artifacts/local/quote-round183.dfB6Ct/final183.log)共 64 次，仍逐个获取新缓存及复核许可。该差值只代表此调度下的唤醒次数。[集中回归](integration/artifacts/local/quote-round183.dfB6Ct/asuite183.log) 10 组通过 211 项，7 项忽略。补充队列表满的边界用例后，6 项并发复验全部通过，独立重复 8 轮通过。
+
+[本地 Geth 双向回放](integration/artifacts/local/quote-round183.dfB6Ct/dag/report.json)启用 `XONE_VERIFIED_BURST=1`，每种模式从统一和旧版接口各并发发起两次同键 VERIFIED 缓存请求。四个客户端请求共同重叠时间分别为 26.71 和 28.09 毫秒。8 项均成功，耗时 27.05–104.00 毫秒，报价、期限及证据一致，按响应时点更新状态年龄。重组后旧报价和构建均拒绝。样本不足以推算主网 P99。固定金额主网覆盖仍为 52/64，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

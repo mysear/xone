@@ -1,31 +1,36 @@
 //! A quote may wait only for the same full request identity on the same chain.
 //! Followers re-read the cache and run their own validity and evidence checks.
 use super::*;
-use tokio::sync::Notify;
+use std::sync::Weak;
+use tokio::sync::OwnedMutexGuard;
 
 #[derive(Default)]
-pub(super) struct Flights(Mutex<BTreeMap<String, Arc<Notify>>>);
+pub(super) struct Flights(Mutex<BTreeMap<String, Weak<Queue>>>);
 
-// Field order matters. Return both permits before waking a duplicate which
+// Field order matters. Return both permits before waking one duplicate which
 // may need to verify a cache hit or retry a failed computation. The blocking
 // worker also holds this guard until it exits, even if HTTP was cancelled.
 pub(super) struct Permit {
     _capacity: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
-    _registration: Registration,
+    _turn: OwnedMutexGuard<()>,
+    _queue: Arc<Queue>,
 }
 
-struct Registration {
+struct Queue {
     flights: Arc<Flights>,
     key: String,
+    turn: Arc<AsyncMutex<()>>,
 }
 
-impl Drop for Registration {
+impl Drop for Queue {
     fn drop(&mut self) {
         let mut active = self.flights.0.lock().unwrap_or_else(|e| e.into_inner());
-        let finished = active.remove(&self.key);
-        drop(active);
-        if let Some(finished) = finished {
-            finished.notify_waiters();
+        // A new arrival can replace an expired weak entry before we get here.
+        if active
+            .get(&self.key)
+            .is_some_and(|q| std::ptr::eq(q.as_ptr(), self))
+        {
+            active.remove(&self.key);
         }
     }
 }
@@ -44,40 +49,70 @@ impl Api {
             .flights
             .get(chain)
             .ok_or_else(|| err("CHAIN_NOT_CONFIGURED"))?;
-        loop {
-            let finished = {
-                // Serialize the cache decision with registration. No entry is
-                // created without compute capacity, and no lock spans an await.
-                let cache = cache.lock().map_err(|_| err("CACHE_LOCK"))?;
-                let mut active = flights.0.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
-                if Instant::now() >= deadline {
-                    return Err(err("BUDGET_EXHAUSTED"));
+        let queue = {
+            // Serialize first admission with cache publication. Never hold
+            // either synchronous lock while waiting for a turn.
+            let cache = cache.lock().map_err(|_| err("CACHE_LOCK"))?;
+            let mut active = flights.0.lock().map_err(|_| err("STATE_LOCK_POISONED"))?;
+            if Instant::now() >= deadline {
+                return Err(err("BUDGET_EXHAUSTED"));
+            }
+            if let Some(queue) = active.get(key).and_then(Weak::upgrade) {
+                queue
+            } else {
+                let existing = lookup(&cache);
+                if existing.is_some() && !verify_hit {
+                    return Ok((existing, None));
                 }
-                if let Some(current) = active.get(key) {
-                    // notify_waiters covers futures created before notification,
-                    // including those not yet polled when the leader returns.
-                    current.clone().notified_owned()
-                } else {
-                    let existing = lookup(&cache);
-                    if existing.is_some() && !verify_hit {
-                        return Ok((existing, None));
+                let capacity = self.acquire_quote_capacity(chain)?;
+                // A woken waiter may not yet have run. Bound these queues as
+                // well, without charging a slot to unrelated FAST hits.
+                let limit = self.config.config.api.quote_concurrency;
+                if active.len() >= limit {
+                    active.retain(|_, q| q.strong_count() > 0);
+                    if active.len() >= limit {
+                        self.metrics
+                            .quote_chain_capacity_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(err("RATE_LIMITED"));
                     }
-                    let capacity = self.acquire_quote_capacity(chain)?;
-                    active.insert(key.to_owned(), Arc::new(Notify::new()));
-                    let permit = Permit {
-                        _capacity: capacity,
-                        _registration: Registration {
-                            flights: flights.clone(),
-                            key: key.to_owned(),
-                        },
-                    };
-                    return Ok((existing, Some(Arc::new(permit))));
                 }
-            };
-            tokio::time::timeout_at(deadline.into(), finished)
-                .await
-                .map_err(|_| err("BUDGET_EXHAUSTED"))?;
+                let turn = Arc::new(AsyncMutex::new(()));
+                let guard = turn.clone().try_lock_owned().expect("new quote queue");
+                let queue = Arc::new(Queue {
+                    flights: flights.clone(),
+                    key: key.to_owned(),
+                    turn,
+                });
+                active.insert(key.to_owned(), Arc::downgrade(&queue));
+                let permit = Permit {
+                    _capacity: capacity,
+                    _turn: guard,
+                    _queue: queue,
+                };
+                return Ok((existing, Some(Arc::new(permit))));
+            }
+        };
+
+        // Tokio's FIFO mutex transfers a cancelled waiter's turn to the next
+        // live waiter, including cancellation between wakeup and polling.
+        let turn = tokio::time::timeout_at(deadline.into(), queue.turn.clone().lock_owned())
+            .await
+            .map_err(|_| err("BUDGET_EXHAUSTED"))?;
+        let cache = cache.lock().map_err(|_| err("CACHE_LOCK"))?;
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
         }
+        let existing = lookup(&cache);
+        if existing.is_some() && !verify_hit {
+            return Ok((existing, None));
+        }
+        let permit = Permit {
+            _capacity: self.acquire_quote_capacity(chain)?,
+            _turn: turn,
+            _queue: queue,
+        };
+        Ok((existing, Some(Arc::new(permit))))
     }
 }
 
@@ -163,3 +198,6 @@ mod tests {
         assert!(api.flights[CHAIN].0.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod contention;

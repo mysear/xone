@@ -1,4 +1,9 @@
-"""Compare unified and legacy quotes over a mined shared-pool bank."""
+"""Compare unified and legacy quotes over a mined shared-pool bank.
+
+Set XONE_VERIFIED_BURST=1 with --shared-geth-refresh to exercise four
+overlapping VERIFIED cache reads per amount mode.
+"""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -7,6 +12,7 @@ import select
 import socket
 import subprocess
 import sys
+from threading import Barrier
 import time
 import urllib.request
 
@@ -576,6 +582,33 @@ def audit_interrupted_quotes(post, request, endpoint, report, output, rewind, st
     (output / 'unified-verification.json').write_text(json.dumps(audit, indent=2) + '\n')
 
 
+def verified_burst(post, cached, unified, endpoint, legacy, output):
+    calls = [('/v1/quotes', unified), ('/v1/' + endpoint, legacy)] * 2
+    gate = Barrier(len(calls), timeout=10)
+    origin = time.monotonic_ns()
+
+    def read(call):
+        path, body = call
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        gate.wait()
+        requested_ms = time.time_ns() // 1_000_000
+        started = time.monotonic_ns() - origin
+        status, quote = post(path, body, client)
+        finished = time.monotonic_ns() - origin
+        require(status == 200, str(quote))
+        check_cached_quote(cached, quote, requested_ms)
+        return dict(path=path, status=status, requestedAtMs=requested_ms, startNs=started,
+                    endNs=finished, latencyNs=finished - started, quoteHash=digest(quote)), quote
+
+    with ThreadPoolExecutor(max_workers=len(calls)) as workers:
+        results = list(workers.map(read, calls))
+    samples = [sample for sample, _ in results]
+    overlap = min(s['endNs'] for s in samples) - max(s['startNs'] for s in samples)
+    require(overlap > 0, 'VERIFIED client requests did not overlap')
+    (output / 'verified-burst.json').write_text(json.dumps([q for _, q in results]) + '\n')
+    return dict(overlapNs=overlap, samples=samples)
+
+
 def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None,
                          node=None, rewind=None, refresh=False, interrupted=False):
     output.mkdir(parents=True)
@@ -614,12 +647,12 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 time.sleep(.05)
             info = json.loads(info_path.read_bytes())
 
-            def post(path, body=None):
+            def post(path, body=None, client=opener):
                 data = None if body is None else json.dumps(body).encode()
                 request = urllib.request.Request(info['api'] + path, data=data,
                     headers={'Authorization': 'Bearer ' + info['token'], 'Content-Type': 'application/json'})
                 try:
-                    with opener.open(request, timeout=65) as response:
+                    with client.open(request, timeout=65) as response:
                         return response.status, json.load(response)
                 except urllib.error.HTTPError as error:
                     return error.code, json.load(error)
@@ -950,6 +983,9 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 (output / 'verified-cached.json').write_text(json.dumps(cached) + '\n')
                 require(status == 200, str(cached))
                 check_cached_quote(carried, cached, requested_ms)
+                burst = None
+                if os.environ.get('XONE_VERIFIED_BURST') == '1':
+                    burst = verified_burst(post, cached, unified_request, endpoint, verified_request, output)
                 verified_build_path = f"/v1/quotes/{verified['quoteId']}/build"
                 status, verified_build = post(verified_build_path, {})
                 require(status == 200 and verified_build['independentExecutionVerified']
@@ -1009,6 +1045,8 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 audit = dict(request=unified_request, legacyEndpoint='/v1/' + endpoint,
                              quoteHash=digest(verified), legacyHash=digest(carried), cachedHash=digest(cached),
                              evidenceId=digest(proof), quoteId=verified['quoteId'], rejections=[])
+                if burst:
+                    audit['verifiedBurst'] = burst
             if rewind:
                 rewind()
                 if refresh and compare:
