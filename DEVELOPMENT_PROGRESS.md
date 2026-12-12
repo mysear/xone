@@ -1149,6 +1149,12 @@ Agave 4.5.0 固定补丁把 `ReplayLoopTiming` 改为单调时钟。首次立即
 
 旧 Bank 联验取得八个本地空投签名。独立复查 118 次状态查询，第八笔交易在槽 `208` 确认。确认时原 writer A 已丢失写入租约，B 已验证接管锚点，固定从 A 读取的夹具未取得对应的精确提交。最终清单保有该槽的 WAL 暂存 Bank，联验在归档和断联步骤前退出。同次试跑再次记录墙钟回退，Gossip 线程稍后在另一处墙钟减法发生溢出。 [旧 Bank 运行日志](integration/artifacts/local/parser-round119/linux-old-bank-signed.run.log) · [签名确认原件](integration/artifacts/local/parser-round119/linux-old-bank-signed/signed-old-bank-rpc/127-getSignatureStatuses.json) · [Agave 诊断](integration/artifacts/local/parser-round119/linux-old-bank-signed/native-validator.tail.log)
 
+### 解析阶段第一百二十轮（2026-12-12）
+
+分阶段 Linux 联验先由 A 捕获带签名的旧 Bank，再启动 B，并在归档和故障测试前验证两副本身份。槽 `21` 的原生写入与 finalized 交易一致，目标账户增加 `1,234,567` lamports。物理 Kafka 分区 0 的偏移为 `[88,91)`。封闭 WAL 核验 50 帧，记录 49 个后续 Bank ID，双侧联合授权水位达到槽 `244`。 [签名原件](integration/artifacts/local/parser-round120/linux-old-bank-phased/signed-old-bank.json) · [提交检查点](integration/artifacts/local/parser-round120/linux-old-bank-phased/old/writer-checkpoint.json) · [WAL 审计](integration/artifacts/local/parser-round120/linux-old-bank-phased/sealed-wal-audit.json)
+
+切断备用侧时，导出器收到拒绝，旧原件逐字节保留。同一次请求中 B 的连接断开，A 返回 HTTP 503，该拒绝有两个同时发生的条件。链路恢复后 30 秒内未取得新的联合授权，期间 A 转入备用，B 通过接管锚点验证。夹具在备用侧恢复检查超时，未进入另一侧断联、删除和续提。Linux 复验仍需按实际写入角色取证。主网覆盖保持 `13/16`。 [断联留存](integration/artifacts/local/parser-round120/linux-old-bank-phased/standby-outage-retained.json) · [桥逐侧记录](integration/artifacts/local/parser-round120/linux-old-bank-phased/bridge.log) · [运行日志](integration/artifacts/local/parser-round120/linux-old-bank-phased.run.log)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
