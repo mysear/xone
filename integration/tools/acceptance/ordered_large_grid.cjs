@@ -190,19 +190,12 @@ function referencePools(pools) {
   return [...pools].sort((a, b) => a.pool_id.localeCompare(b.pool_id));
 }
 
-function verifyGrid(binding, grid) {
-  const {snapshot, rows} = grid;
-  assert.equal(grid.source, 'LOCAL_ORDERED_V2_SPLIT');
-  assert.equal(grid.offline, true);
-  assert.equal(grid.production, false);
-  assert.equal(grid.parser_output, false);
-  assert.equal(grid.freshness_claimed, false);
-  assert.deepEqual(grid.errors, []);
-  assert.equal(rows.length, 4);
+function verifySnapshot(binding, grid) {
+  const {snapshot} = grid;
   assert.equal(binding.pools.length, 4);
   assert.equal(binding.block.chain_key, 'evm:1337');
   assert.notEqual(binding.caller, binding.recipient);
-  assert.equal(snapshot.source, grid.source);
+  assert.equal(snapshot.source, 'LOCAL_ORDERED_V2_SPLIT');
   assert.deepEqual(snapshot.reference, {block:binding.block, canonical_epoch:1, journal_seq:1,
     schema_version:1, adapter_set_hash:digest([binding.pools[0].adapter_version]),
     online_generation:1, scope_hash:digest(binding.pools.map(p => p.pool_id).sort()),
@@ -220,6 +213,19 @@ function verifyGrid(binding, grid) {
   assert.deepEqual(grid.economic_policy, policy);
   const policyHash = digest(policy);
   assert.notEqual(policyHash, stale);
+  return {policyHash, stale};
+}
+
+function verifyGrid(binding, grid) {
+  const {snapshot, rows} = grid;
+  assert.equal(grid.source, 'LOCAL_ORDERED_V2_SPLIT');
+  assert.equal(grid.offline, true);
+  assert.equal(grid.production, false);
+  assert.equal(grid.parser_output, false);
+  assert.equal(grid.freshness_claimed, false);
+  assert.deepEqual(grid.errors, []);
+  assert.equal(rows.length, 4);
+  const {policyHash, stale} = verifySnapshot(binding, grid);
   const check = (row, i) => checkRow(binding, snapshot.reference, policyHash, row, i);
   const checked = rows.map(check);
   const edits = [
@@ -246,4 +252,4 @@ function verifyGrid(binding, grid) {
   return {rows:checked, mutations:edits.length * rows.length};
 }
 
-module.exports = {verifyGrid};
+module.exports = {verifyGrid, verifySnapshot, digest, replay, executorAbi, total, budget};

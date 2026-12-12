@@ -10,7 +10,8 @@ use xone_execution_plan::ordered_v2::{bind, SplitExecutor, SplitPlan};
 use xone_quote_api::Api;
 
 const SOURCE: &str = "LOCAL_ORDERED_V2_SPLIT";
-const AMOUNT: &str = "1000000000000000000000";
+pub(super) const AMOUNT: &str = "1000000000000000000000";
+pub(super) const CAP: &str = "2000000000000000000000";
 
 fn snapshot(input: &Value) -> Check<Snapshot> {
     let block: BlockRef =
@@ -52,7 +53,18 @@ fn snapshot(input: &Value) -> Check<Snapshot> {
     Ok(snapshot)
 }
 
-pub(super) async fn replay() -> Check<()> {
+pub(super) struct Fixture {
+    pub snapshot: Snapshot,
+    pub tokens: [String; 4],
+    pub executor: SplitExecutor,
+    pub allowed: [String; 2],
+    pub caller: String,
+    pub recipient: String,
+    pub config: xone_config::ConfigSnapshot,
+    pub economic_policy: Value,
+}
+
+pub(super) fn fixture() -> Check<Fixture> {
     let path =
         PathBuf::from(env::var_os("XONE_ORDERED_INPUT").ok_or("missing XONE_ORDERED_INPUT")?);
     let input = load(&path)?;
@@ -72,6 +84,32 @@ pub(super) async fn replay() -> Check<()> {
             raw["routing"]["quote_ttl_ms"] = 60000.into();
             raw["api"]["quote_timeout_ms"] = 5000.into();
         })?;
+    Ok(Fixture {
+        snapshot,
+        tokens,
+        executor,
+        allowed,
+        config,
+        economic_policy,
+        caller: input["caller"].as_str().ok_or("missing caller")?.into(),
+        recipient: input["recipient"]
+            .as_str()
+            .ok_or("missing recipient")?
+            .into(),
+    })
+}
+
+pub(super) async fn replay() -> Check<()> {
+    let Fixture {
+        snapshot,
+        tokens,
+        executor,
+        allowed,
+        caller,
+        recipient,
+        config,
+        economic_policy,
+    } = fixture()?;
     let api = Api::new(config).map_err(|e| e.0)?;
     api.replica
         .install_baseline(snapshot.clone())
@@ -80,14 +118,14 @@ pub(super) async fn replay() -> Check<()> {
     for (sell, buy) in [(0, 3), (3, 0)] {
         for exact_out in [false, true] {
             let mut request = json!({
-                "chainKey":snapshot.reference.block.chain_key,"caller":input["caller"],
-                "recipient":input["recipient"],"sellToken":tokens[sell],"buyToken":tokens[buy],
+                "chainKey":snapshot.reference.block.chain_key,"caller":caller,
+                "recipient":recipient,"sellToken":tokens[sell],"buyToken":tokens[buy],
                 "slippageBps":50,"verification":"FAST"
             });
             if exact_out {
                 request["kind"] = "EXACT_OUT".into();
                 request["buyAmount"] = AMOUNT.into();
-                request["maxSellAmount"] = "2000000000000000000000".into();
+                request["maxSellAmount"] = CAP.into();
             } else {
                 request["kind"] = "EXACT_IN".into();
                 request["sellAmount"] = AMOUNT.into();
@@ -124,6 +162,10 @@ pub(super) async fn replay() -> Check<()> {
     let report = json!({"source":SOURCE,"offline":true,"production":false,"parser_output":false,
         "freshness_claimed":false,"economic_policy":economic_policy,
         "snapshot":snapshot,"rows":rows,"errors":[]});
+    write_report(&report)
+}
+
+pub(super) fn write_report(report: &Value) -> Check<()> {
     let output = env::var_os("XONE_GRID_OUTPUT").ok_or("missing XONE_GRID_OUTPUT")?;
     let bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
     File::create_new(output)

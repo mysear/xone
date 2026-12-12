@@ -141,6 +141,20 @@ XONE_GRID_BIN="$XONE_GRID_BIN" node integration/tools/ci/ordered-v2-split-replay
 
 `ordered.json.binding.json` 记录部署与初始池状态，`ordered.json.grid.json` 记录实际经济策略、四份报价、计划与交易数据。`ordered.json` 保存交易哈希、逐跳事件、余额和失败回滚结果。每组同时对照两个单路和六个有序四等分方案，比较代币原子数量，Gas 另列。
 
+### 同快照执行费用与净额对照
+
+沿用上节生成的 `XONE_GRID_BIN` 和输出目录。需使用包含 `ordered_fee_grid` 的新构建，脚本拒绝覆盖同名文件。
+
+```sh
+XONE_GRID_BIN="$XONE_GRID_BIN" node integration/tools/ci/ordered-v2-split-replay.cjs "$out/fees.json" --ordered-fee-grid
+```
+
+Rust 优化器每评估一个完整方案就提交绑定的交易数据，本地 Ganache 在同一父块执行。单路直接调用 Router02，拆单调用 OrderedV2Split。完全相同的交易复用收据。Gas 单价固定为 1 gwei，原币费用由收据和付款人余额变化交叉验证。授权已提前完成，本次只计兑换交易。
+
+分别使用每 wei 折算 1 或 1000000 个计价币原子单位的合成测试值，以及无估值场景。ExactIn 最大化收到的代币减费用，ExactOut 最小化实际支付加费用。无估值时按原始收付比较，保留原币费用，净额为空。此模式直接验证优化器回调，不代表 HTTP 已接入市场价格。
+
+`fees.json.binding.json` 保存部署信息，`fees.json.grid.json` 保存快照、策略及每组排名，`fees.json` 保存候选、实测收据和单路对照。
+
 ## 逐链状态年龄上限
 
 三个服务的配置文件都支持在 `chains` 的单条链上填写 `max_state_age_ms`。单位为毫秒，取值为 1 到 315360000000 的整数。省略时沿用全局值，显式填写 `null` 或 0 会导致配置校验失败。

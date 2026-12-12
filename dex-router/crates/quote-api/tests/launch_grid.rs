@@ -20,6 +20,8 @@ use xone_quote_api::Api;
 mod multihop;
 #[path = "launch_grid/ordered.rs"]
 mod ordered;
+#[path = "launch_grid/ordered_fees.rs"]
+mod ordered_fees;
 #[path = "launch_grid/verify.rs"]
 mod verify;
 
@@ -27,6 +29,12 @@ mod verify;
 #[ignore = "requires local OrderedV2Split binding XONE_ORDERED_INPUT and new XONE_GRID_OUTPUT"]
 async fn ordered_large_grid() {
     ordered::replay().await.unwrap();
+}
+
+#[test]
+#[ignore = "requires a local Router02 receipt driver on stdin/stdout and --nocapture"]
+fn ordered_fee_grid() {
+    ordered_fees::replay();
 }
 
 #[tokio::test]

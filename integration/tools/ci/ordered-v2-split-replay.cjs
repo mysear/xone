@@ -94,7 +94,7 @@ async function bestSharedSplit(router, pools, routes, total, original, exactOut)
   return selected;
 }
 
-async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix, sharedDag, opRouteComparison, largeGrid) {
+async function replay(transport, captureBank, wrapped, shared, sharedExactOut, compareShared, sharedPrefix, sharedDag, opRouteComparison, gridMode) {
   assert.equal(solc.version(), '0.8.26+commit.8a97fa7a.Emscripten.clang');
   const sources = {'OrderedV2Split.sol': {content: src}};
   const contract = sharedDag ? 'SharedV2Dag' : sharedPrefix ? 'SharedV2Prefix' : shared ? 'SharedV2Suffix' : 'OrderedV2Split';
@@ -138,7 +138,8 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
   const [sell, buy] = sharedPrefix ? [tokens[3], tokens[0]] : [tokens[0], tokens.at(-1)];
   await mined(sell.approve(router.address,max));
   const approval=await mined(sell.approve(batch.address,max));
-  if (largeGrid) await mined(buy.approve(batch.address, max));
+  if (gridMode) await mined(buy.approve(batch.address, max));
+  if (gridMode === '--ordered-fee-grid') await mined(buy.approve(router.address, max));
   if (ordered) await mined(sell.approve(ordered.address, max));
   if (shared || sharedPrefix) {
     await mined(tokens[2].approve(router.address, max));
@@ -171,9 +172,11 @@ async function replay(transport, captureBank, wrapped, shared, sharedExactOut, c
   const binding = {pools,block:{chain_key:'evm:1337',number_or_slot:base.number,hash:base.hash,parent_hash:base.parentHash,timestamp_ms:base.timestamp*1000},
     executor:{target:lower(batch.address),code_sha256:await runtime(batch.address),router:{target:lower(router.address),code_sha256:await runtime(router.address),factory:lower(factory.address),factory_code_sha256:factoryHash,adapter_version:'uniswap-v2-router02/1.1.0-beta.0'}},
     caller:lower(caller),recipient:lower(recipient)};
-  if (largeGrid) {
+  if (gridMode) {
     binding.tokens = tokens.map(t => lower(t.address));
-    return require('./ordered-large-grid.cjs').replayGrid({
+    const grid = gridMode === '--ordered-fee-grid'
+      ? require('./ordered-fee-grid.cjs') : require('./ordered-large-grid.cjs');
+    return grid.replayGrid({
       root, binding, tokens, pairs, provider, signer, batch, router, restore,
       output: process.argv[2],
     });
@@ -652,18 +655,18 @@ async function main() {
   const sharedPrefix = sharedPrefixBank || process.argv[3] === '--shared-prefix';
   const sharedDag = ['--shared-dag-bank', '--compare-dag'].includes(process.argv[3]);
   const opRouteComparison = process.argv[3] === '--op-route-comparison-bank';
-  const largeGrid = process.argv[3] === '--ordered-large-grid';
+  const gridMode = ['--ordered-large-grid', '--ordered-fee-grid'].includes(process.argv[3]) && process.argv[3];
   const wallet = opRouteComparison
     ? {accounts:[1,2].map(key => ({secretKey:`0x${key.toString(16).padStart(64,'0')}`,balance:ethers.utils.parseEther('1000').toHexString()}))}
     : wrapped ? {deterministic:true,defaultBalance:100000} : {deterministic:true};
   const transport=ganache.provider({logging:{quiet:true},wallet,chain:{hardfork:'shanghai',time:new Date('2026-11-17Z')},miner:{timestampIncrement:1}});
   try {
     const captureBank=wrapped || sharedExactOut || compareShared || sharedPrefixBank || sharedDag || opRouteComparison || process.argv[3]==='--bank' || process.argv[3]==='--shared-suffix-bank';
-    const report=await replay(transport,captureBank,wrapped,shared,sharedExactOut,compareShared,sharedPrefix,sharedDag,opRouteComparison,largeGrid);
-    if (!largeGrid && !wrapped && !shared && !sharedPrefix && !sharedDag && !opRouteComparison) assert.equal(hash(JSON.stringify(report.binding)),'544d55501ed280378a67b9ab45b77a4cef8e0cd1bafeee2ba48f1ffbd60732be','Mined binding corpus changed');
+    const report=await replay(transport,captureBank,wrapped,shared,sharedExactOut,compareShared,sharedPrefix,sharedDag,opRouteComparison,gridMode);
+    if (!gridMode && !wrapped && !shared && !sharedPrefix && !sharedDag && !opRouteComparison) assert.equal(hash(JSON.stringify(report.binding)),'544d55501ed280378a67b9ab45b77a4cef8e0cd1bafeee2ba48f1ffbd60732be','Mined binding corpus changed');
     report.passed = true;
     if (process.argv[2]) fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2)+'\n',{flag:'wx'});
-    console.log(JSON.stringify(process.argv[2]?{...report,binding:undefined,executionBank:undefined}:report));
+    console.log(JSON.stringify(process.argv[2]?{...report,binding:undefined,executionBank:undefined,candidates:undefined}:report));
   } catch (error) {
     console.error(error);
     process.exitCode = 1;
