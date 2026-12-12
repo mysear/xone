@@ -1358,6 +1358,16 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 下一步核对 ExactIn 共享首段与 ExactOut 共享尾段的大额分配，处理共享池对分支可分金额的影响。主网覆盖仍为 52/64，现场验收统一后补，未广播交易。
 
+### 最佳兑换量第十三轮（2026-12-12）
+
+策略 192 补充大额 ExactIn 共享首段和 ExactOut 共享尾段。按共享储备曲线估算分支点的中间量，按边际收益或成本分配，再对每个执行顺序分别反算首笔。第二笔取用户指定量的精确余数。每个候选仍按整数逐跳更新共享池并计费。原方向优先，两类共用 4 对路径上限，每对至多 4 个提案。混合回归验证原方向取 3 对后另一方向只能取 1 对。[实现](dex-router/crates/optimizer/src/search.rs) · [预算](dex-router/crates/optimizer/src/search/dense_tests.rs) · [HTTP](dex-router/crates/quote-api/tests/search_policy.rs)
+
+同一组指定量 97 × 10¹⁸ + 17、16 次评估、3∶4 分支的 18 位样例，ExactIn 毛输出由 78070782531207343198 提升至 78102458098788998680，ExactOut 输入由 127766734772026396426 降至 127738056570431031397。首轮反向拆单在分数交点将第二分支的份额向上取整，多付 2 个原子单位。已分别对两个方向的首笔向下取整并测试邻点，取消原测试的 3 原子容差。6 位和 18 位的四个样例均命中独立账本的可行值，核对逐跳、执行顺序、费用净额和截断。该可行值不构成全局最优证明。[独立账本](dex-router/crates/optimizer/tests/shared_mapped_oracle.rs) · [旧版](integration/artifacts/local/quote-round142.DVQEpG/tbase142.log) · [修复前](integration/artifacts/local/quote-round142.DVQEpG/tcand142.log) · [修复后](integration/artifacts/local/quote-round142.DVQEpG/tcand142fin.log)
+
+独立审查与验收通过。Rust 38 组 359 项通过，18 项默认忽略，5 项进程探针与远端检查点未跑。另跑 11 项归档和 2 项 OP 费用检查，12 项通过。严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力报告一致。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳、三服务契约和 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round142.DVQEpG/tsuite142.log) · [EVM](integration/artifacts/local/quote-round142.DVQEpG/tevm138.log) · [双跳](integration/artifacts/local/quote-round142.DVQEpG/tvm138.log) · [Bank](integration/artifacts/local/quote-round142.DVQEpG/tbank138.log)
+
+下一步按 WP13、WP14 核对大额拆单从报价、计划绑定到独立合约回放的一致性。主网覆盖仍为 52/64，现场验收统一后补，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

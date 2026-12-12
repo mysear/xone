@@ -13,6 +13,35 @@ pub(super) struct Curve {
 }
 
 impl Curve {
+    fn output_floor(&self, input: &BigUint) -> BigUint {
+        &self.output * input / (&self.input + &self.curvature * input)
+    }
+
+    fn inverse(&self, output: &BigUint) -> Option<(BigUint, BigUint)> {
+        let term = &self.curvature * output;
+        (term < self.output).then(|| (&self.input * output, &self.output - term))
+    }
+
+    /// Approximate the quantity at the branch point for a single fill.
+    pub(super) fn branch_total(&self, amount: &BigUint, quantity: Quantity) -> Option<BigUint> {
+        match quantity {
+            Quantity::Input => Some(self.output_floor(amount)),
+            Quantity::Output => {
+                let (n, d) = self.inverse(amount)?;
+                Some(ceil_div(n, d))
+            }
+        }
+    }
+
+    /// Map only the first branch back through the untouched shared segment.
+    /// Its neighbor is tried as well; the second branch gets the remainder.
+    pub(super) fn first_fill(&self, branch: &BigUint, quantity: Quantity) -> Option<BigUint> {
+        match quantity {
+            Quantity::Input => self.inverse(branch).map(|(n, d)| n / d),
+            Quantity::Output => Some(self.output_floor(branch)),
+        }
+    }
+
     fn input_at_slope(&self, numerator: &BigUint, denominator: &BigUint) -> BigUint {
         let root = ((&self.output * &self.input * denominator) / numerator).sqrt();
         if root <= self.input {
@@ -57,14 +86,14 @@ impl Quantity {
         let input = curve.input_at_slope(numerator, denominator);
         match self {
             Self::Input => input,
-            Self::Output => &curve.output * &input / (&curve.input + &curve.curvature * &input),
+            Self::Output => curve.output_floor(&input),
         }
     }
 }
 
 /// Find the last integer x where the left branch is at least as attractive
-/// at x as the right at total-x. No slope quantization: even a one-atom
-/// change on a large order can switch the preferred branch. The shared
+/// at x as the right at total-x, and whether their slopes agree there.
+/// Even a one-atom change on a large order can switch the preferred branch. The shared
 /// segment's sequential fills and rounding still need a full replay.
 pub(super) fn equal_marginal_split(
     left: &Curve,
@@ -72,7 +101,7 @@ pub(super) fn equal_marginal_split(
     total: &BigUint,
     quantity: Quantity,
     can_continue: impl Fn() -> bool,
-) -> Option<BigUint> {
+) -> Option<(BigUint, bool)> {
     // f'(x) = AB/(B+Cx)^2. For exact output the inverse derivative is
     // AB/(A-Cx)^2, and reaching the asymptote excludes that allocation.
     let denominator = |curve: &Curve, x: &BigUint| {
@@ -85,31 +114,33 @@ pub(super) fn equal_marginal_split(
     let a = &left.output * &left.input;
     let b = &right.output * &right.input;
     let (mut low, mut high) = (BigUint::zero(), total.clone());
+    let mut exact = false;
     while &high - &low > BigUint::one() {
         if !can_continue() {
             return None;
         }
         let x = (&low + &high) >> 1usize;
-        let prefer_left = match (denominator(left, &x), denominator(right, &(total - &x))) {
+        let preference = match (denominator(left, &x), denominator(right, &(total - &x))) {
             (None, None) => return None,
-            (None, _) => false,
-            (_, None) => true,
+            (None, _) => std::cmp::Ordering::Less,
+            (_, None) => std::cmp::Ordering::Greater,
             (Some(l), Some(r)) => {
                 let dl = &a * &r * r;
                 let dr = &b * &l * l;
                 match quantity {
-                    Quantity::Input => dl >= dr,
-                    Quantity::Output => dl <= dr,
+                    Quantity::Input => dl.cmp(&dr),
+                    Quantity::Output => dr.cmp(&dl),
                 }
             }
         };
-        if prefer_left {
+        if !preference.is_lt() {
             low = x;
+            exact = preference.is_eq();
         } else {
             high = x;
         }
     }
-    Some(low)
+    Some((low, exact))
 }
 
 fn bracket_slopes(
@@ -411,6 +442,42 @@ pub(super) fn input_lower(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_first_fill_distinguishes_exact_and_fractional_crossings() {
+        let curve = |n: u32| Curve {
+            output: n.into(),
+            input: n.into(),
+            curvature: 1u32.into(),
+        };
+        for quantity in [Quantity::Input, Quantity::Output] {
+            for (total, exact) in [(70u32, true), (71, false)] {
+                assert_eq!(
+                    equal_marginal_split(&curve(300), &curve(400), &total.into(), quantity, || true),
+                    Some((30u32.into(), exact))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_segment_rounds_branch_units_and_rejects_unreachable_outputs() {
+        let curve = Curve {
+            output: 200u32.into(),
+            input: 100u32.into(),
+            curvature: 1u32.into(),
+        };
+        let q = 40u32.into();
+        assert_eq!(curve.branch_total(&q, Quantity::Input), Some(57u32.into()));
+        assert_eq!(curve.first_fill(&q, Quantity::Output), Some(57u32.into()));
+        let q = 41u32.into();
+        assert_eq!(curve.branch_total(&q, Quantity::Output), Some(26u32.into()));
+        assert_eq!(curve.first_fill(&q, Quantity::Input), Some(25u32.into()));
+        for output in [200u32, 201] {
+            assert_eq!(curve.branch_total(&output.into(), Quantity::Output), None);
+            assert_eq!(curve.first_fill(&output.into(), Quantity::Input), None);
+        }
+    }
 
     #[test]
     fn mixed_split_assigns_the_remainder_at_the_best_linear_rate() {

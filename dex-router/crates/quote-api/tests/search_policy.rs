@@ -30,6 +30,7 @@ async fn call(api: &Api, request: axum::http::request::Builder, body: Body) -> V
 
 async fn shared_pair_quote(
     exact_out: bool,
+    shared_prefix: bool,
     reserves: [(u128, u128); 3],
     amount: u128,
     max_sell: u128,
@@ -47,7 +48,7 @@ async fn shared_pair_quote(
     snapshot.pools.truncate(3);
     for (i, (x, y)) in reserves.into_iter().enumerate() {
         let pool = &mut snapshot.pools[i];
-        let left = if (i == 2) == exact_out { 31 } else { 32 };
+        let left = if (i == 2) == shared_prefix { 31 } else { 32 };
         pool.token0 = format!("0x{left:040x}");
         pool.token1 = format!("0x{:040x}", left + 1);
         pool.reserve0 = Amount(x.into());
@@ -75,12 +76,21 @@ async fn shared_pair_quote(
 #[tokio::test]
 async fn http_large_shared_curves_reach_proportional_split_under_a_tight_budget() {
     // 18-decimal V2 pools. The independent branches have a 1:2 reserve ratio.
-    // Replaying 20 + 40 with a 0.3% fee and updating the common 1000:1000 pool
-    // favors the larger branch first for ExactIn and the smaller for ExactOut.
+    // For a shared leg on the specified side the 1:2 split applies to the
+    // intermediate amount. Replay the first fill, then use updated reserves
+    // and the exact remainder of 60 on the other branch (0.3% V2 fees).
     const UNIT: u128 = 1_000_000_000_000_000_000;
     let reserves = [100, 200, 1000].map(|r| (r * UNIT, r * UNIT));
-    for exact_out in [false, true] {
-        let quote = shared_pair_quote(exact_out, reserves, 60 * UNIT, 100 * UNIT, 16).await;
+    for (exact_out, shared_prefix, attainable) in [
+        (false, false, 47_368_380_751_072_535_892u128),
+        (true, true, 81_593_881_028_761_049_341),
+        // First input 19_232_988_421_740_970_112 through the smaller branch.
+        (false, true, 47_384_144_586_120_702_487),
+        // First output 40_816_326_530_612_244_898 through the larger branch.
+        (true, false, 81_640_405_181_871_532_328),
+    ] {
+        let quote =
+            shared_pair_quote(exact_out, shared_prefix, reserves, 60 * UNIT, 100 * UNIT, 16).await;
         let search = &quote["quality"]["allocationSearch"];
         assert_eq!(search["maxEvaluations"], 16);
         assert!(search["evaluations"].as_u64().unwrap() <= 16, "{search}");
@@ -93,9 +103,9 @@ async fn http_large_shared_curves_reach_proportional_split_under_a_tight_budget(
         };
         let amount = quote[field].as_str().unwrap().parse::<u128>().unwrap();
         if exact_out {
-            assert!(amount <= 81_593_881_028_761_049_341, "{amount}");
+            assert!(amount <= attainable, "{amount} > {attainable}");
         } else {
-            assert!(amount >= 47_368_380_751_072_535_892, "{amount}");
+            assert!(amount >= attainable, "{amount} < {attainable}");
         }
         let routes = quote["routes"].as_array().unwrap();
         assert_eq!(routes.len(), 2);
@@ -112,7 +122,7 @@ async fn http_replays_two_shared_routes_beyond_the_four_part_grid() {
         (false, [(538, 701), (526, 788), (467, 760)], "101"),
         (true, [(300, 336), (501, 441), (650, 761)], "52"),
     ] {
-        let quote = shared_pair_quote(exact_out, reserves, 53, 1000, 106).await;
+        let quote = shared_pair_quote(exact_out, exact_out, reserves, 53, 1000, 106).await;
         let field = if exact_out { "requiredSellAmount" } else { "grossBuyAmount" };
         let search = &quote["quality"]["allocationSearch"];
         assert_eq!(quote[field], expected, "{search}");
@@ -269,13 +279,16 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/191");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/192");
                 let seeds = &limits["sharedCurveSeeds"];
                 assert_eq!(seeds["minAmountExclusive"], 128);
                 assert_eq!(seeds["maxPairs"], 4);
                 assert_eq!(seeds["maxProposalsPerPair"], 4);
                 assert_eq!(seeds["exactIn"], "SHARED_SUFFIX");
                 assert_eq!(seeds["exactOut"], "SHARED_PREFIX");
+                assert_eq!(seeds["mapped"]["exactIn"], "SHARED_PREFIX");
+                assert_eq!(seeds["mapped"]["exactOut"], "SHARED_SUFFIX");
+                assert_eq!(seeds["mapped"]["pairBudget"], "REMAINING_AFTER_DIRECT_BRANCH_SPLITS");
                 assert_eq!(limits["maxSharedTwoPathRefinementAtoms"], 128);
                 assert_eq!(limits["maxSharedIntegerPlans"], 4096);
                 assert_eq!(limits["offGridPendingScope"], "QUEUED_UNEVALUATED_PLANS_ONLY");

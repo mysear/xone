@@ -1702,9 +1702,10 @@ impl<'a> SharedCurveGroup<'a> {
     }
 }
 
-/// Strip the common output leg for ExactIn or input leg for ExactOut.
-/// Under a single monotone fill, optimizing the independent branches would
-/// optimize the whole route. For ordered fills these are only search seeds.
+/// Prefer shared segments opposite the specified side. Then try shared
+/// prefixes for ExactIn and suffixes for ExactOut within the same pair cap.
+/// The index orientation selects which end to strip; quantity always
+/// describes the requested trade. Both passes require ordered replay.
 fn shared_curve_batches(
     index: &constant_product_bound::PoolIndex<'_>,
     routes: &[ReserveSplitRoute<'_>],
@@ -1714,64 +1715,75 @@ fn shared_curve_batches(
     can_continue: impl Fn() -> bool,
 ) -> Vec<std::vec::IntoIter<Vec<(usize, BigUint)>>> {
     let mut batches = Vec::new();
-    let mut groups = BTreeMap::<_, SharedCurveGroup<'_>>::new();
     let mut remaining = MAX_SHARED_CURVE_PAIRS;
-    for right in routes {
-        if !can_continue() {
-            break;
-        }
-        if !right.reserve_only || right.edges.len() < 2 {
-            continue;
-        }
-        let key = match quantity {
-            Quantity::Input => &right.edges[right.edges.len() - 1],
-            Quantity::Output => &right.edges[0],
-        };
-        let group = groups.entry(key.pool_id.as_str()).or_default();
-        for left in group.candidates(right.edges, quantity) {
+    let reverse = match quantity {
+        Quantity::Input => Quantity::Output,
+        Quantity::Output => Quantity::Input,
+    };
+    for (mapped, orientation) in [(false, quantity), (true, reverse)] {
+        let mut groups = BTreeMap::<_, SharedCurveGroup<'_>>::new();
+        for right in routes {
             if !can_continue() {
                 return batches;
             }
-            let common = match quantity {
-                Quantity::Input => left.edges.iter().rev().zip(right.edges.iter().rev())
-                    .take_while(|(l, r)| l == r)
-                    .count(),
-                Quantity::Output => left.edges.iter().zip(right.edges)
-                    .take_while(|(l, r)| l == r)
-                    .count(),
-            };
-            let branches = [left, right].map(|route| match quantity {
-                Quantity::Input => &route.edges[..route.edges.len() - common],
-                Quantity::Output => &route.edges[common..],
-            });
-            if common == 0 || !independent_paths_indexed(index.pools_by_id(), branches.into_iter()) {
+            if !right.reserve_only || right.edges.len() < 2 {
                 continue;
             }
-            remaining -= 1;
-            if let Some(x) = index.shared_branch_split(branches, total, quantity, &can_continue) {
-                let mut batch = Vec::new();
-                for amount in [x.clone(), x + 1u8] {
-                    if amount.is_zero() || amount >= total.0 {
-                        continue;
-                    }
-                    let remainder = &total.0 - &amount;
-                    let mut plan = vec![(left.index, amount), (right.index, remainder)];
-                    for _ in 0..2 {
-                        if !on_grid(total, parts, plan.iter().map(|(_, n)| n)) {
-                            batch.push(plan.clone());
+            let key = match orientation {
+                Quantity::Input => &right.edges[right.edges.len() - 1],
+                Quantity::Output => &right.edges[0],
+            };
+            let group = groups.entry(key.pool_id.as_str()).or_default();
+            for left in group.candidates(right.edges, orientation) {
+                if !can_continue() {
+                    return batches;
+                }
+                let common = match orientation {
+                    Quantity::Input => left.edges.iter().rev().zip(right.edges.iter().rev())
+                        .take_while(|(l, r)| l == r)
+                        .count(),
+                    Quantity::Output => left.edges.iter().zip(right.edges)
+                        .take_while(|(l, r)| l == r)
+                        .count(),
+                };
+                let branches = [left, right].map(|route| match orientation {
+                    Quantity::Input => &route.edges[..route.edges.len() - common],
+                    Quantity::Output => &route.edges[common..],
+                });
+                if common == 0 || !independent_paths_indexed(index.pools_by_id(), branches.into_iter()) {
+                    continue;
+                }
+                remaining -= 1;
+                let segment = mapped.then(|| match orientation {
+                    Quantity::Input => &right.edges[right.edges.len() - common..],
+                    Quantity::Output => &right.edges[..common],
+                });
+                if let Some(starts) = index.shared_branch_starts(
+                    branches, segment, total, quantity, &can_continue,
+                ) {
+                    let mut batch = Vec::new();
+                    for [a, b] in starts {
+                        for (first, second, amount) in [(left, right, a), (right, left, b)] {
+                            if amount.is_zero() || amount >= total.0 {
+                                continue;
+                            }
+                            let remainder = &total.0 - &amount;
+                            let plan = vec![(first.index, amount), (second.index, remainder)];
+                            if !on_grid(total, parts, plan.iter().map(|(_, n)| n)) {
+                                batch.push(plan);
+                            }
                         }
-                        plan.reverse();
+                    }
+                    if !batch.is_empty() {
+                        batches.push(batch.into_iter());
                     }
                 }
-                if !batch.is_empty() {
-                    batches.push(batch.into_iter());
+                if remaining == 0 {
+                    return batches;
                 }
             }
-            if remaining == 0 {
-                return batches;
-            }
+            group.push(right, orientation);
         }
-        group.push(right, quantity);
     }
     batches
 }

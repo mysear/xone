@@ -623,18 +623,45 @@ impl PoolIndex<'_> {
         Some(scope.has_reserve_curve() || supports_v3_reserve_curve(pool))
     }
 
-    pub(super) fn shared_branch_split(
+    /// Two neighboring first-fill quantities for each execution order.
+    /// Only a common segment on the specified side needs a change of units.
+    pub(super) fn shared_branch_starts(
         &self,
         branches: [&[Edge]; 2],
+        specified_segment: Option<&[Edge]>,
         amount: &Amount,
         quantity: Quantity,
         can_continue: impl Fn() -> bool,
-    ) -> Option<BigUint> {
+    ) -> Option<[[BigUint; 2]; 2]> {
         let rates = max_path_rate(&self.by_id, branches, &can_continue)?;
         let [left, right] = rates.curves.as_slice() else {
             return None;
         };
-        reserve_curve_bound::equal_marginal_split(left, right, &amount.0, quantity, can_continue)
+        let shared = match specified_segment {
+            Some(segment) => Some(max_path_rate(&self.by_id, [segment], &can_continue)?.curves.pop()?),
+            None => None,
+        };
+        let total = match &shared {
+            Some(curve) => Amount::checked(curve.branch_total(&amount.0, quantity)?).ok()?,
+            None => amount.clone(),
+        };
+        if total.0 <= BigUint::one() {
+            return None;
+        }
+        let (x, exact) = reserve_curve_bound::equal_marginal_split(
+            left, right, &total.0, quantity, can_continue,
+        )?;
+        let y = total.0 - &x;
+        let Some(shared) = shared else {
+            return Some([[x.clone(), y.clone()], [x + 1u8, y - 1u8]]);
+        };
+        // Each order starts with untouched reserves. At a fractional
+        // crossing, total - floor(left) rounds the right branch UP.
+        // Floor both first fills before mapping through the shared curve.
+        let right_first = if exact { y } else { y - 1u8 };
+        let a = shared.first_fill(&x, quantity)?;
+        let b = shared.first_fill(&right_first, quantity)?;
+        Some([[a.clone(), b.clone()], [a + 1u8, b + 1u8]])
     }
 
     pub(super) fn reserve_split_proposals<'a>(

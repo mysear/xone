@@ -61,7 +61,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/191";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/192";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -128,6 +128,12 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "policy": "EQUAL_MARGINAL_BRANCHES_BOTH_ORDERS_WITH_ORDERED_REPLAY",
         "exactIn": "SHARED_SUFFIX",
         "exactOut": "SHARED_PREFIX",
+        "mapped": {
+            "exactIn": "SHARED_PREFIX",
+            "exactOut": "SHARED_SUFFIX",
+            "pairBudget": "REMAINING_AFTER_DIRECT_BRANCH_SPLITS",
+            "allocation": "MAP_TOTAL_TO_BRANCHES_THEN_INVERT_FIRST_FILL_PER_ORDER",
+        },
         "minAmountExclusive": xone_optimizer::MAX_SHARED_PAIR_ATOMS.max(config.routing.split_parts),
         "maxPairs": xone_optimizer::MAX_SHARED_CURVE_PAIRS,
         "maxProposalsPerPair": 4,
