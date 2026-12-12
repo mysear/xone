@@ -1,4 +1,6 @@
 mod bpt_wallets;
+#[cfg(test)]
+mod graph_storage;
 pub mod exact_out;
 mod shared_vault;
 mod split_capacity;
@@ -108,9 +110,9 @@ pub struct Graph {
     pub chain_key: String,
     /// Canonical pools retained in the source view but unavailable to this engine.
     pub excluded_pools: BTreeMap<String, String>,
-    topologies: BTreeMap<String, PoolTopology>,
-    pool_sources: BTreeMap<String, Arc<BTreeSet<String>>>,
-    pool_order: Vec<String>,
+    topologies: Arc<BTreeMap<String, Arc<PoolTopology>>>,
+    pool_sources: Arc<BTreeMap<String, Arc<BTreeSet<String>>>>,
+    pool_order: Arc<Vec<String>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolTopology {
@@ -122,7 +124,19 @@ struct PoolTopology {
     directions: [bool; 2],
 }
 impl PoolTopology {
-    fn of(pool: &Pool) -> Self {
+    fn matches(&self, pool: &Pool, directions: [bool; 2]) -> bool {
+        self.protocol == pool.protocol
+            && self.token_behavior == pool.token_behavior
+            && self.directions == directions
+            && self.curve_meta_underlying == pool.has_curve_meta_underlying()
+            && self.multi_asset == pool.multi_asset.is_some()
+            && match &pool.multi_asset {
+                Some(state) => self.tokens.iter().eq(state.assets.iter().map(|a| &a.token)),
+                None => self.tokens.iter().eq([&pool.token0, &pool.token1]),
+            }
+    }
+
+    fn of(pool: &Pool, directions: [bool; 2]) -> Self {
         Self {
             protocol: pool.protocol.clone(),
             token_behavior: pool.token_behavior.clone(),
@@ -138,10 +152,7 @@ impl PoolTopology {
             ),
             multi_asset: pool.multi_asset.is_some(),
             curve_meta_underlying: pool.has_curve_meta_underlying(),
-            directions: pool
-                .lfj
-                .as_ref()
-                .map_or([true; 2], xone_domain::lfj::LfjState::liquidity_directions),
+            directions,
         }
     }
     fn edges(&self, pool_id: &str) -> Vec<(String, Edge)> {
@@ -207,6 +218,47 @@ impl PoolTopology {
     }
 }
 impl Graph {
+    /// Heap estimate for private pool indexes, excluding the adjacency lists
+    /// and admission errors. Shared allocations are counted in full for each
+    /// distinct graph. B-tree node slack and allocator overhead are omitted.
+    pub fn estimated_pool_index_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let strings = |items: &Vec<String>| {
+            items.iter().fold(
+                items.capacity().saturating_mul(size_of::<String>()),
+                |n, s| n.saturating_add(s.capacity()),
+            )
+        };
+        let mut bytes = self
+            .chain_key
+            .capacity()
+            .saturating_add(strings(&self.pool_order))
+            .saturating_add(std::mem::size_of_val(self.pool_order.as_ref()))
+            .saturating_add(std::mem::size_of_val(self.topologies.as_ref()))
+            .saturating_add(std::mem::size_of_val(self.pool_sources.as_ref()));
+        for (id, topology) in self.topologies.iter() {
+            bytes = bytes
+                .saturating_add(size_of::<(String, Arc<PoolTopology>)>())
+                .saturating_add(id.capacity())
+                .saturating_add(size_of::<PoolTopology>())
+                .saturating_add(topology.protocol.capacity())
+                .saturating_add(topology.token_behavior.capacity())
+                .saturating_add(strings(&topology.tokens));
+        }
+        for (id, sources) in self.pool_sources.iter() {
+            bytes = bytes
+                .saturating_add(size_of::<(String, Arc<BTreeSet<String>>)>())
+                .saturating_add(id.capacity())
+                .saturating_add(size_of::<BTreeSet<String>>());
+            for source in sources.iter() {
+                bytes = bytes
+                    .saturating_add(size_of::<String>())
+                    .saturating_add(source.capacity());
+            }
+        }
+        bytes
+    }
+
     pub fn build(pools: &[Pool]) -> Result<Self> {
         Ok(Self::default().update(pools)?.unwrap_or_default())
     }
@@ -248,25 +300,41 @@ impl Graph {
     pub fn update(&self, pools: &[Pool]) -> Result<Option<Self>> {
         xone_domain::validate_pool_dependencies(pools.iter())?;
         let mut excluded_pools = xone_domain::unavailable_pool_reasons(pools.iter())?;
-        let mut topologies = BTreeMap::new();
-        let mut pool_order = Vec::with_capacity(pools.len());
+        // The existing order is already unique. For a stable scope, checking
+        // the borrowed IDs avoids rebuilding both the order and the ID set.
+        let same_order = self.pool_order.iter().eq(pools.iter().map(|p| &p.pool_id));
+        let mut seen = BTreeSet::new();
+        let mut topologies = self.topologies.clone();
         let mut chain_key = String::new();
         for pool in pools {
             pool.validate()?;
-            let topology = PoolTopology::of(pool);
+            let directions = pool
+                .lfj
+                .as_ref()
+                .map_or([true; 2], xone_domain::lfj::LfjState::liquidity_directions);
             if xone_domain::protocols::protocol(&pool.protocol).is_some_and(|p| p.family == "v2")
                 && (pool.reserve0 == Amount::zero() || pool.reserve1 == Amount::zero())
             {
                 excluded_pools
                     .entry(pool.pool_id.clone())
                     .or_insert_with(|| "V2_NO_LIQUIDITY".into());
-            } else if topology.directions == [false; 2] {
+            } else if directions == [false; 2] {
                 excluded_pools
                     .entry(pool.pool_id.clone())
                     .or_insert_with(|| "LFJ_NO_REACHABLE_LIQUIDITY".into());
             }
-            if topologies.insert(pool.pool_id.clone(), topology).is_some() {
+            if !same_order && !seen.insert(&pool.pool_id) {
                 return Err(err("DUPLICATE_PHYSICAL_POOL"));
+            }
+            if !self
+                .topologies
+                .get(&pool.pool_id)
+                .is_some_and(|t| t.matches(pool, directions))
+            {
+                Arc::make_mut(&mut topologies).insert(
+                    pool.pool_id.clone(),
+                    Arc::new(PoolTopology::of(pool, directions)),
+                );
             }
             if chain_key.is_empty() {
                 chain_key = pool.chain_key.clone();
@@ -274,18 +342,25 @@ impl Graph {
             if chain_key != pool.chain_key {
                 return Err(err("CROSS_CHAIN_GRAPH"));
             }
-            pool_order.push(pool.pool_id.clone());
         }
         if !self.chain_key.is_empty() && !chain_key.is_empty() && self.chain_key != chain_key {
             return Err(err("CROSS_CHAIN_GRAPH"));
         }
-        if self.topologies == topologies
-            && self.pool_order == pool_order
+        if !same_order && topologies.len() > pools.len() {
+            Arc::make_mut(&mut topologies).retain(|id, _| seen.contains(id));
+        }
+        if Arc::ptr_eq(&self.topologies, &topologies)
+            && same_order
             && self.excluded_pools == excluded_pools
             && self.chain_key == chain_key
         {
             return Ok(None);
         }
+        let pool_order = if same_order {
+            self.pool_order.clone()
+        } else {
+            Arc::new(pools.iter().map(|p| p.pool_id.clone()).collect())
+        };
         let changed: BTreeSet<&String> = self
             .topologies
             .keys()
@@ -304,7 +379,7 @@ impl Graph {
         let mut affected = BTreeSet::new();
         let mut additions: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
         for id in &changed {
-            if let Some(sources) = next.pool_sources.remove(*id) {
+            if let Some(sources) = Arc::make_mut(&mut next.pool_sources).remove(*id) {
                 affected.extend(sources.iter().cloned());
             }
             if let Some(topology) = topologies
@@ -318,19 +393,20 @@ impl Graph {
                     additions.entry(from).or_default().push(edge);
                 }
                 if !sources.is_empty() {
-                    next.pool_sources.insert((*id).clone(), Arc::new(sources));
+                    Arc::make_mut(&mut next.pool_sources).insert((*id).clone(), Arc::new(sources));
                 }
             }
         }
         // Preserve the exact order of a full build, including under request
         // budgets: pool order first, each pool's original asset order second.
-        if self
-            .pool_order
-            .iter()
-            .filter(|id| topologies.contains_key(*id))
-            .ne(pool_order
+        if !same_order
+            && self
+                .pool_order
                 .iter()
-                .filter(|id| self.topologies.contains_key(*id)))
+                .filter(|id| topologies.contains_key(*id))
+                .ne(pool_order
+                    .iter()
+                    .filter(|id| self.topologies.contains_key(*id)))
         {
             affected.extend(self.adjacency.keys().cloned());
         }

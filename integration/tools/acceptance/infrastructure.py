@@ -49,9 +49,10 @@ def command(args, **kwargs):
 
 
 class Infrastructure:
-    def __init__(self, topics=DEFAULT_TOPICS, kafka_network=None):
+    def __init__(self, topics=DEFAULT_TOPICS, kafka_network=None, *, docker_tmpfs=False):
         self.topics = tuple(topics)
         self.kafka_network = kafka_network
+        self.docker_tmpfs = docker_tmpfs
         self.kafka = None
         self.kafka_container = None
         self.log = None
@@ -115,11 +116,16 @@ class Infrastructure:
         image = self.prepare_image(POSTGRES_IMAGE)
         self.pg_container = f"{self.path.name}-pg"
         # Keep PostgreSQL's private, container-owned files out of the runner's workspace.
+        storage = ["-v", "/var/lib/postgresql/data"]
+        if self.docker_tmpfs:
+            storage = ["--tmpfs", "/var/lib/postgresql/data:rw,size=256m",
+                       "--tmpfs", "/var/run/postgresql:rw,size=8m",
+                       "--tmpfs", "/tmp:rw,size=16m,mode=1777"]
         self.docker([
             "run", "--pull=never", "--rm", "-d", "--name", self.pg_container,
             "-p", f"127.0.0.1:{self.pgport}:5432",
             "-e", "POSTGRES_USER=xone_test", "-e", "POSTGRES_PASSWORD=xone_test",
-            "-e", "POSTGRES_DB=postgres", "-v", "/var/lib/postgresql/data",
+            "-e", "POSTGRES_DB=postgres", *storage,
             image,
         ])
         self.wait_port(self.pgport)
@@ -131,6 +137,13 @@ class Infrastructure:
         deadline = time.monotonic() + 45
         while True:
             try:
+                if self.docker_tmpfs:
+                    # The image's initialization daemon only serves a Unix
+                    # socket. Wait for the final TCP listener before DDL.
+                    self.docker([
+                        "exec", self.pg_container, "pg_isready", "-h", "127.0.0.1",
+                        "-U", "xone_test", "-d", "postgres",
+                    ], timeout=5)
                 self.docker([
                     "exec", "-i", self.pg_container, "psql", "-U", "xone_test", "-d", "postgres",
                     "-v", "ON_ERROR_STOP=1",
@@ -149,25 +162,46 @@ class Infrastructure:
         if self.kafka_network:
             network = ["--network", self.kafka_network, "--network-alias", "recovery-kafka"]
             internal = "recovery-kafka"
+        settings = {
+            "node.id": 1,
+            "process.roles": "broker,controller",
+            "controller.quorum.voters": "1@localhost:9093",
+            "listener.security.protocol.map": "CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT",
+            "listeners": "CONTROLLER://:9093,INTERNAL://:9092,EXTERNAL://:9094",
+            "advertised.listeners": f"INTERNAL://{internal}:9092,EXTERNAL://127.0.0.1:{self.kafka_port}",
+            "controller.listener.names": "CONTROLLER",
+            "inter.broker.listener.name": "INTERNAL",
+            "offsets.topic.replication.factor": 1,
+            "num.partitions": 1,
+            "transaction.state.log.num.partitions": 1,
+            "transaction.state.log.replication.factor": 1,
+            "transaction.state.log.min.isr": 1,
+            "group.initial.rebalance.delay.ms": 0,
+        }
+        launch = []
+        if self.docker_tmpfs:
+            # Avoid the stock entrypoint rewriting configuration in the image
+            # overlay. Broker metadata, data, CLI logs and config share one cap.
+            settings.update({"log.dirs": "/tmp/kafka-data", "log.segment.bytes": 1048576,
+                             "log.index.size.max.bytes": 1048576, "offsets.topic.num.partitions": 1})
+            properties = "\n".join(f"{key}={value}" for key, value in settings.items())
+            launch = [
+                "--entrypoint", "/bin/bash", "--tmpfs", "/tmp:rw,size=256m,mode=1777",
+                "-e", "LOG_DIR=/tmp", "-e", f"BROKER_PROPERTIES={properties}", image,
+                "-euc", 'cd /opt/kafka; printf "%s\\n" "$BROKER_PROPERTIES" > /tmp/server.properties; '
+                'bin/kafka-storage.sh format -t "$(bin/kafka-storage.sh random-uuid)" -c /tmp/server.properties; '
+                'exec bin/kafka-server-start.sh /tmp/server.properties',
+            ]
+        else:
+            for key, value in settings.items():
+                launch.extend(["-e", f"KAFKA_{key.upper().replace('.', '_')}={value}"])
+            launch.append(image)
         self.docker([
             "run", "--pull=never", "--rm", "-d", "--name", self.kafka_container,
             *network,
             "-p", f"127.0.0.1:{self.kafka_port}:9094",
             "-e", f"KAFKA_HEAP_OPTS={KAFKA_BROKER_HEAP}",
-            "-e", "KAFKA_NODE_ID=1", "-e", "KAFKA_PROCESS_ROLES=broker,controller",
-            "-e", "KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093",
-            "-e", "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT",
-            "-e", "KAFKA_LISTENERS=CONTROLLER://:9093,INTERNAL://:9092,EXTERNAL://:9094",
-            "-e", f"KAFKA_ADVERTISED_LISTENERS=INTERNAL://{internal}:9092,EXTERNAL://127.0.0.1:{self.kafka_port}",
-            "-e", "KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER",
-            "-e", "KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL",
-            "-e", "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
-            "-e", "KAFKA_NUM_PARTITIONS=1",
-            "-e", "KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS=1",
-            "-e", "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
-            "-e", "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1",
-            "-e", "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0",
-            image,
+            *launch,
         ])
         self.wait_port(self.kafka_port)
         self.broker = f"127.0.0.1:{self.kafka_port}"

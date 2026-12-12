@@ -124,7 +124,9 @@ impl QuoteView {
             // Count both adjacency directions, including the incoming
             // source token. Different graphs can share individual lists;
             // charging both in that case errs on the side of admission safety.
-            let mut bytes = size_of::<Graph>().saturating_add(encoded(&self.graph.excluded_pools)?);
+            let mut bytes = size_of::<Graph>()
+                .saturating_add(self.graph.estimated_pool_index_bytes())
+                .saturating_add(encoded(&self.graph.excluded_pools)?);
             for (token, edges) in &self.graph.adjacency {
                 let outgoing = edges
                     .capacity()

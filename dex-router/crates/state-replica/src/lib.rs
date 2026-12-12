@@ -1,5 +1,7 @@
 mod liquidity_transition;
 mod protocol_view;
+#[cfg(test)]
+mod publication_tests;
 mod retention;
 pub use protocol_view::ProtocolQuoteView;
 pub use retention::{QuoteViewBudget, QuoteViewStats};
@@ -82,11 +84,86 @@ impl QuoteView {
         Ok(bindings)
     }
 }
+struct Owner {
+    service: String,
+    assignment: u64,
+    // Serialize writers (including suspension) per chain. Readers never
+    // acquire this lock. Lock order: publisher, views, reorgs.
+    publisher: Mutex<Option<RecoveryFloor>>,
+    #[cfg(test)]
+    on_build: Option<Box<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+
+// The latest observed supersession is a lower bound on recovery, never a
+// committed cursor. Retain its binding without pinning a failed pool bank.
+struct RecoveryFloor {
+    reference: SnapshotRef,
+    digest: String,
+}
+
+fn scope_changed(old: &SnapshotRef, next: &SnapshotRef) -> bool {
+    old.scope_hash != next.scope_hash || old.adapter_set_hash != next.adapter_set_hash
+}
+
+impl RecoveryFloor {
+    fn revoke(
+        pending: &mut Option<Self>,
+        old: Option<&Arc<QuoteView>>,
+        snapshot: &Snapshot,
+    ) -> Result<()> {
+        if let Some(old) = old {
+            old.valid.store(false, Ordering::Release);
+        }
+        if pending
+            .as_ref()
+            .is_none_or(|floor| floor.reference != snapshot.reference)
+        {
+            *pending = Some(Self {
+                reference: snapshot.reference.clone(),
+                digest: Self::digest(snapshot)?,
+            });
+        }
+        Ok(())
+    }
+
+    fn digest(snapshot: &Snapshot) -> Result<String> {
+        // As with a committed duplicate, a local source label or unarchived
+        // gap refresh may change without changing the canonical pool bank.
+        hash(&(
+            &snapshot.pools,
+            &snapshot.history_gap_archive,
+            snapshot
+                .history_gap_archive
+                .as_ref()
+                .map(|_| &snapshot.history_gaps),
+        ))
+    }
+
+    fn check(&self, snapshot: &Snapshot) -> Result<()> {
+        let next = &snapshot.reference;
+        let floor = &self.reference;
+        if next.canonical_epoch < floor.canonical_epoch
+            || next.online_generation < floor.online_generation
+            || next.writer_epoch < floor.writer_epoch
+            || next.journal_seq < floor.journal_seq
+            || (next.online_generation == floor.online_generation && scope_changed(floor, next))
+        {
+            return Err(err("STALE_BASELINE"));
+        }
+        if next.journal_seq == floor.journal_seq
+            && (next != floor || Self::digest(snapshot)? != self.digest)
+        {
+            return Err(err("SNAPSHOT_CONTENT_CONFLICT"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Replica {
-    owners: BTreeMap<String, (String, u64)>,
+    owners: BTreeMap<String, Owner>,
     views: RwLock<BTreeMap<String, Arc<QuoteView>>>,
-    reorgs: RwLock<BTreeMap<String, Record>>,
+    reorgs: RwLock<BTreeMap<String, Arc<Record>>>,
     budget: QuoteViewBudget,
     retained: Mutex<retention::Retained>,
 }
@@ -99,7 +176,21 @@ impl Replica {
         budget: QuoteViewBudget,
     ) -> Self {
         Self {
-            owners: owners.into_iter().map(|(k, o, a)| (k, (o, a))).collect(),
+            owners: owners
+                .into_iter()
+                .map(|(chain, service, assignment)| {
+                    (
+                        chain,
+                        Owner {
+                            service,
+                            assignment,
+                            publisher: Mutex::new(None),
+                            #[cfg(test)]
+                            on_build: None,
+                        },
+                    )
+                })
+                .collect(),
             views: RwLock::new(BTreeMap::new()),
             reorgs: RwLock::new(BTreeMap::new()),
             budget,
@@ -107,21 +198,63 @@ impl Replica {
         }
     }
     fn validate_scope(&self, reference: &SnapshotRef, pools: &[Pool]) -> Result<()> {
-        let (o, a) = self
+        let owner = self
             .owners
             .get(&reference.block.chain_key)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
-        Snapshot::validate_scope(reference, pools, o, *a)
+        Snapshot::validate_scope(reference, pools, &owner.service, owner.assignment)
+    }
+    fn head(&self, chain: &str) -> Result<Option<Arc<QuoteView>>> {
+        Ok(self
+            .views
+            .read()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
+            .get(chain)
+            .cloned())
+    }
+    fn barrier(&self, chain: &str) -> Result<Option<Arc<Record>>> {
+        Ok(self
+            .reorgs
+            .read()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?
+            .get(chain)
+            .cloned())
+    }
+    /// Caller holds this chain's publisher until its fully staged view and
+    /// replay cursor become visible together. Retire old allocations unlocked.
+    fn publish(&self, next: Arc<QuoteView>, invalidate: bool) -> Result<()> {
+        let chain = next.reference.block.chain_key.clone();
+        let mut views = self.views.write().map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let mut reorgs = self
+            .reorgs
+            .write()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let barrier = reorgs.remove(&chain);
+        let retired = views.insert(chain, next);
+        if let Some(old) = retired.as_ref().filter(|_| invalidate) {
+            old.valid.store(false, Ordering::Release);
+        }
+        drop(reorgs);
+        drop(views);
+        drop((retired, barrier));
+        Ok(())
+    }
+    fn begin_barrier(&self, old: &QuoteView, r: Record) -> Result<()> {
+        let chain = r.reference.block.chain_key.clone();
+        let record = Arc::new(r);
+        let _views = self.views.write().map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let mut reorgs = self
+            .reorgs
+            .write()
+            .map_err(|_| err("STATE_LOCK_POISONED"))?;
+        old.valid.store(false, Ordering::Release);
+        reorgs.insert(chain, record);
+        Ok(())
     }
     /// Metadata only: the latest committed bank may be revoked or have no
     /// searchable edges. Quote/execution consumers must continue to use view().
     pub fn diagnostic_view(&self, chain: &str) -> Result<Arc<QuoteView>> {
-        self.views
-            .read()
-            .map_err(|_| err("STATE_LOCK_POISONED"))?
-            .get(chain)
-            .cloned()
-            .ok_or_else(|| err("CHAIN_NOT_READY"))
+        self.head(chain)?.ok_or_else(|| err("CHAIN_NOT_READY"))
     }
     pub fn view(&self, chain: &str) -> Result<Arc<QuoteView>> {
         let views = self.views.read().map_err(|_| err("STATE_LOCK_POISONED"))?;
@@ -152,6 +285,11 @@ impl Replica {
         self.owners.keys().cloned().collect()
     }
     pub fn suspend(&self, chain: &str) {
+        let Some(owner) = self.owners.get(chain) else {
+            return;
+        };
+        // A suspended source cannot be reactivated by an in-flight writer.
+        let _publisher = owner.publisher.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(views) = self.views.read() {
             if let Some(v) = views.get(chain) {
                 v.valid.store(false, Ordering::Release);
@@ -171,12 +309,16 @@ impl Replica {
             archive.validate(&s.reference.block.chain_key)?;
         }
         self.validate_scope(&s.reference, &s.pools)?;
-        let mut views = self.views.write().map_err(|_| err("STATE_LOCK_POISONED"))?;
-        let mut reorgs = self
-            .reorgs
-            .write()
+        let chain = &s.reference.block.chain_key;
+        let owner = &self.owners[chain];
+        let mut pending = owner
+            .publisher
+            .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        if let Some(begin) = reorgs.get(&s.reference.block.chain_key) {
+        if let Some(floor) = pending.as_ref() {
+            floor.check(&s)?;
+        }
+        if let Some(begin) = self.barrier(chain)? {
             if s.reference.online_generation <= begin.reference.online_generation
                 || s.reference.journal_seq <= begin.reference.journal_seq
                 || s.reference.canonical_epoch < begin.reference.canonical_epoch
@@ -185,7 +327,8 @@ impl Replica {
                 return Err(err("REORG_IN_PROGRESS"));
             }
         }
-        let previous = views.get(&s.reference.block.chain_key);
+        let head = self.head(chain)?;
+        let previous = head.as_ref();
         if let Some(old) = previous {
             if old.reference.journal_seq == s.reference.journal_seq
                 && old.journal_conflict.load(Ordering::Acquire)
@@ -210,12 +353,14 @@ impl Replica {
                     refreshed.history_gaps = s.history_gaps;
                     refreshed.source = s.source;
                     let next = refreshed.shared(previous)?;
-                    views.insert(s.reference.block.chain_key, next);
+                    return self.publish(next, false);
                 }
                 return Ok(());
             }
             if (!checkpoint && s.reference.online_generation <= old.reference.online_generation
                 || checkpoint && s.reference.online_generation < old.reference.online_generation)
+                || (s.reference.online_generation == old.reference.online_generation
+                    && scope_changed(&old.reference, &s.reference))
                 || s.reference.canonical_epoch < old.reference.canonical_epoch
                 || s.reference.writer_epoch < old.reference.writer_epoch
                 || (!checkpoint && s.reference.journal_seq <= old.reference.journal_seq
@@ -232,6 +377,21 @@ impl Replica {
                 return Err(err("HISTORY_GAP_ARCHIVE_REGRESSION"));
             }
         }
+        // An authoritative baseline can supersede a branch or scope
+        // without a preceding journal barrier. Once its ancestry checks
+        // pass, the old handles must stay revoked even if staging fails.
+        if pending.is_some()
+            || previous.is_some_and(|old| {
+                s.reference.canonical_epoch > old.reference.canonical_epoch
+                    || scope_changed(&old.reference, &s.reference)
+            })
+        {
+            RecoveryFloor::revoke(&mut pending, previous, &s)?;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &owner.on_build {
+            hook()?;
+        }
         let graph = if let Some(old) = previous {
             old.graph
                 .update(&s.pools)?
@@ -240,9 +400,9 @@ impl Replica {
             Arc::new(Graph::build(&s.pools)?)
         };
         if graph.adjacency.is_empty() {
-            if let Some(old) = previous {
-                old.valid.store(false, Ordering::Release);
-            }
+            // Even a first baseline can establish that an older funded
+            // snapshot is no longer authoritative.
+            RecoveryFloor::revoke(&mut pending, previous, &s)?;
             return Err(err("NO_QUOTE_CAPABLE_SCOPE"));
         }
         let graph_version = previous
@@ -275,11 +435,8 @@ impl Replica {
             estimated: Default::default(),
         }
         .shared(previous)?;
-        if let Some(old) = previous {
-            old.valid.store(false, Ordering::Release);
-        }
-        reorgs.remove(&s.reference.block.chain_key);
-        views.insert(s.reference.block.chain_key.clone(), view);
+        self.publish(view, true)?;
+        *pending = None;
         Ok(())
     }
     pub fn apply(&self, r: Record) -> Result<()> {
@@ -294,19 +451,25 @@ impl Replica {
             return Err(err("RECORD_KIND_NOT_ONLINE"));
         }
         r.validate_payload()?;
-        let mut views = self.views.write().map_err(|_| err("STATE_LOCK_POISONED"))?;
-        let old = views
-            .get(&r.reference.block.chain_key)
+        let chain = &r.reference.block.chain_key;
+        let owner = self
+            .owners
+            .get(chain)
             .ok_or_else(|| err("BASELINE_REQUIRED"))?;
-        let mut reorgs = self
-            .reorgs
-            .write()
+        let pending = owner
+            .publisher
+            .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
+        if pending.is_some() {
+            return Err(err("REANCHOR_REQUIRED"));
+        }
+        let head = self.head(chain)?.ok_or_else(|| err("BASELINE_REQUIRED"))?;
+        let old = &head;
         self.validate_scope(&r.reference, &r.pools)?;
         if r.reference.writer_epoch < old.reference.writer_epoch {
             return Err(err("WRITER_FENCED"));
         }
-        if let Some(begin) = reorgs.get(&r.reference.block.chain_key) {
+        if let Some(begin) = self.barrier(chain)? {
             if old.journal_conflict.load(Ordering::Acquire) {
                 return Err(err("REANCHOR_REQUIRED"));
             }
@@ -344,8 +507,7 @@ impl Replica {
                 {
                     return Err(err("REORG_BEGIN_MISMATCH"));
                 }
-                reorgs.insert(r.reference.block.chain_key.clone(), r);
-                return Ok(());
+                return self.begin_barrier(old, r);
             }
             if r.kind != "REORG_COMMIT"
                 || r.reference.journal_seq
@@ -416,9 +578,7 @@ impl Replica {
                 {
                     return Err(err("REORG_BEGIN_MISMATCH"));
                 }
-                old.valid.store(false, Ordering::Release);
-                reorgs.insert(r.reference.block.chain_key.clone(), r);
-                return Ok(());
+                return self.begin_barrier(old, r);
             }
             if r.kind == "ONLINE_SCOPE_REVOKED" {
                 if r.reference.canonical_epoch != old.reference.canonical_epoch
@@ -430,9 +590,7 @@ impl Replica {
                 {
                     return Err(err("SCOPE_REVOCATION_MISMATCH"));
                 }
-                old.valid.store(false, Ordering::Release);
-                reorgs.insert(r.reference.block.chain_key.clone(), r);
-                return Ok(());
+                return self.begin_barrier(old, r);
             }
             let first = r
                 .normalized_facts
@@ -450,6 +608,10 @@ impl Replica {
             if let Some(facts) = &r.normalized_facts {
                 liquidity_transition::check(&old.pools, &r.pools, facts)?;
             }
+        }
+        #[cfg(test)]
+        if let Some(hook) = &owner.on_build {
+            hook()?;
         }
         let updated = old.graph.update(&r.pools)?;
         let changed = updated.is_some();
@@ -501,11 +663,6 @@ impl Replica {
             estimated: Default::default(),
         }
         .shared(Some(old))?;
-        if invalidate_old {
-            old.valid.store(false, Ordering::Release);
-        }
-        reorgs.remove(&r.reference.block.chain_key);
-        views.insert(r.reference.block.chain_key, next);
-        Ok(())
+        self.publish(next, invalidate_old)
     }
 }

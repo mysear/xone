@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -30,6 +31,8 @@ OUT = ROOT/'integration/artifacts/local'
 TARGET = OUT/'r01-r04-recovery-normal-process.json'
 BINARIES = ['chain-parser-go/bin/chain-parser-go', 'dex-router/target/debug/dex-router']
 TOPIC = 'canonical.evm-31337.v1'
+PEER_MAINTENANCE_INTERVAL_MS = 180000
+PEER_OWNER_POLL_MS = 5000
 GENESIS = '0x' + '99' * 32
 EMPTY_RECEIPTS_ROOT = '0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421'
 RETENTION_POOL = {
@@ -45,12 +48,36 @@ RETENTION_POOL = {
 
 class RetentionChain:
     def __init__(self):
+        self.pair_reads = {}
         self.head = 100
         self.timestamp = int(time.time())
         self.stale_height = 90
         self.stale_timestamp = self.timestamp - 600
         self.stale_head_reads = 0
-        self.issued_headers = set()
+        self.issued_headers = {}
+
+    def complete_pair(self):
+        # Reserve-only V2 cannot produce a funded ExactOut quote. Replay one
+        # original complete pair at each synthetic empty-block header.
+        fixture = (ROOT / 'integration/test/contracts/v2-exact-out.json').read_bytes()
+        reference = json.loads(fixture)
+        case = reference['cases'][0]
+        pair = case['pools'][0]
+        for read in case['source']['reads']:
+            method, params = read['method'], read['params']
+            if method == 'eth_getCode':
+                code = reference['code_ledger'][read['result_code_sha256']]
+                self.pair_reads[method, params[0]] = code
+            elif method == 'eth_call':
+                self.pair_reads[method, params[0]['to'], params[0]['data']] = read['result']
+            elif method == 'eth_getStorageAt':
+                self.pair_reads[method, params[0], int(params[1], 16)] = read['result']
+        profile = dict(id=pair['pool_id'], protocol=pair['protocol'], token0=pair['token0'],
+                       token1=pair['token1'], fee_numerator=pair['fee_numerator'],
+                       fee_denominator=pair['fee_denominator'], program_id='', accounts=[],
+                       v2=dict(expected_factory=pair['v2']['factory'],
+                               expected_code_sha256=pair['v2']['code_sha256']))
+        return profile, pair, reference['context'], hashlib.sha256(fixture).hexdigest()
 
     def provider(self, stale=False):
         chain = self
@@ -73,14 +100,27 @@ class RetentionChain:
                     else:
                         number = int(params[0], 16)
                     block_hash = GENESIS if number == 0 else f'0x{number:064x}'
-                    chain.issued_headers.add(block_hash)
+                    # Advancing the synthetic head cannot rewrite an already
+                    # served block, including reads by the restarted owner.
+                    timestamp = chain.issued_headers.setdefault(
+                        block_hash, chain.stale_timestamp if number == chain.stale_height else chain.timestamp)
                     result = {
                         'number': hex(number), 'hash': block_hash,
                         'parentHash': GENESIS if number <= 1 else f'0x{number - 1:064x}',
-                        'timestamp': hex(chain.stale_timestamp if number == chain.stale_height else chain.timestamp),
+                        'timestamp': hex(timestamp),
                         'transactions': [],
                         'receiptsRoot': EMPTY_RECEIPTS_ROOT,
                     }
+                elif chain.pair_reads and method in ('eth_call', 'eth_getCode', 'eth_getStorageAt'):
+                    anchor = params[-1]
+                    if (isinstance(anchor, dict) and anchor.get('requireCanonical') is True
+                            and anchor.get('blockHash') in chain.issued_headers):
+                        if method == 'eth_call' and set(params[0]) == {'to', 'data'}:
+                            result = chain.pair_reads.get((method, params[0]['to'], params[0]['data']))
+                        elif method == 'eth_getCode':
+                            result = chain.pair_reads.get((method, params[0]))
+                        elif method == 'eth_getStorageAt':
+                            result = chain.pair_reads.get((method, params[0], int(params[1], 16)))
                 elif method == 'eth_call':
                     call, anchor = params
                     if (call['to'] == RETENTION_POOL['id'] and anchor.get('requireCanonical') is True
@@ -89,7 +129,8 @@ class RetentionChain:
                         if call['data'] in tokens:
                             result = '0x' + RETENTION_POOL[tokens[call['data']]][2:].rjust(64, '0')
                         elif call['data'] == '0x0902f1ac':
-                            result = f'0x{1000000:064x}{1000000:064x}{chain.timestamp:064x}'
+                            timestamp = chain.issued_headers[anchor['blockHash']]
+                            result = f'0x{1000000:064x}{1000000:064x}{timestamp:064x}'
                 elif method == 'eth_getBlockReceipts':
                     result = []
                 response = {'jsonrpc': '2.0', 'id': query['id']}
@@ -137,6 +178,48 @@ def stalled_owner_bootstrap():
             release.set()
             server.shutdown()
             thread.join()
+
+
+@contextmanager
+def pending_peer_checkpoint(peer, path, token, expected):
+    """Hold the real peer reply until the serving router has been probed."""
+    pending = threading.Event()
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if self.path != path or self.headers.get('Authorization') != 'Bearer ' + token:
+                self.send_error(403)
+                return
+            request = urllib.request.Request(peer + path, headers={'Authorization': 'Bearer ' + token})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+            with opener.open(request, timeout=3) as response:
+                data = response.read(65537)
+            if len(data) > 65536 or json.loads(data) != expected:
+                self.send_error(502)
+                return
+            pending.set()
+            if not release.wait(15):
+                self.send_error(504)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}', pending, release
+        finally:
+            release.set()
+            server.shutdown()
+            worker.join()
 
 
 def owner_cursor(base, token, *, chain='evm:31337', topic=TOPIC, context=None):
@@ -199,6 +282,39 @@ def raw_options(path, payload):
         'max_request_bytes':8192, 'max_pins_per_capture':4096,
         'decoder_version':'staged-state/public-adapter-v1'}
 
+def audit_peer_owner(path, offset, reference, previous):
+    # Read only this process lifetime, including events emitted during shutdown.
+    # The only expected takeover is the restarted owner's revoked journal tail.
+    baselines, takeovers = [], []
+    with path.open('rb') as stream:
+        stream.seek(offset)
+        for line in stream:
+            entry = json.loads(line)
+            event = entry['event']
+            require(entry['level'] == 'info' and not event.endswith('_failed'),
+                    ('unexpected peer owner event', event, entry['timestamp_ms']))
+            fields = entry['fields']
+            if event == 'baseline_committed':
+                baselines.append((fields['journal_seq'], fields['online_generation']))
+            elif event.startswith('standby_takeover_'):
+                require(not baselines and event in ('standby_takeover_full_tail', 'standby_takeover_anchor_verified'),
+                        'unexpected owner takeover during peer recovery')
+                takeovers.append(fields['journal_seq'])
+    expected_tail = [] if previous is None else [previous['journal_seq'] + 1]
+    require(takeovers == expected_tail, ('unexpected peer owner takeover sequence', takeovers))
+    require(baselines == [(reference['journal_seq'], reference['online_generation'])],
+            ('peer owner baseline did not match the quote', baselines))
+    if previous is None:
+        require(reference['journal_seq'] == 1 and reference['online_generation'] == 1,
+                'initial peer anchor was not the first baseline')
+    else:
+        require(reference['journal_seq'] == expected_tail[0] + 1
+                and reference['online_generation'] == previous['online_generation'] + 1
+                and reference['writer_epoch'] == previous['writer_epoch'] + 1,
+                'unexpected journal advance or extra writer acquisition')
+    return {'journal_seq': reference['journal_seq'], 'writer_epoch': reference['writer_epoch'],
+            'takeover_journal_seqs': takeovers, 'unexpected_failures': 0}
+
 def recovery_metrics(router, token):
     request = urllib.request.Request(router + '/metrics', headers={'Authorization': 'Bearer ' + token})
     with urllib.request.urlopen(request, timeout=3) as response:
@@ -240,9 +356,20 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
             report_name = 'r04-peer-recovery-normal-process.json'
         target = OUT / report_name
         chain = RetentionChain()
-        servers = [chain.provider(stale=True), chain.provider()]
         pools = [RETENTION_POOL]
         expected_amount = str(10000 * 997 * 1000000 // (1000000 * 1000 + 10000 * 997))
+        if peer_recovery:
+            profile, pair, wallet, fixture_hash = chain.complete_pair()
+            pools = [profile]
+            rin, rout = int(pair['reserve0']), int(pair['reserve1'])
+            swap = pair['v2']['swap']
+            require((int(swap['raw_balance0']), int(swap['raw_balance1'])) == (rin, rout),
+                    'peer fixture must not include excess balances')
+            require((pair['fee_numerator'], pair['fee_denominator']) == (3, 1000), 'unexpected V2 fee')
+            expected_amount = str(10000 * 997 * rout // (rin * 1000 + 10000 * 997))
+            target_out = 10003
+            required_in = rin * target_out * 1000 // ((rout - target_out) * 997) + 1
+        servers = [chain.provider(stale=True), chain.provider()]
         report['authority'] = 'controlled single-pool RPC with empty blocks; actual PG/Kafka and normal Go/quote binaries'
     else:
         from receipt_witness_smoke import Chain, NAMES, profile, oracle
@@ -255,7 +382,7 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
     write_result(target, report)
     processes={};logs={}
     try:
-        with Infrastructure(topics=(TOPIC,)) as infra, tempfile.TemporaryDirectory(prefix='xone-r01-r04-rto-') as directory:
+        with Infrastructure(topics=(TOPIC,), docker_tmpfs=peer_recovery) as infra, tempfile.TemporaryDirectory(prefix='xone-r01-r04-rto-') as directory:
             root=Path(directory);token=secrets.token_urlsafe(32)
             names={'go':'chain-parser-go','router1':'dex-router','router2':'dex-router'}
             if standby_takeover:
@@ -278,6 +405,11 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
                     payload=cfg['journal']['max_payload_bytes']
                     cfg['journal']['raw_evidence']={'max_bytes':512*1024**2,'max_records':100000,'max_record_bytes':payload*4+16384}
                     cfg['journal']['raw_maintenance']=raw_options(root/alias/'cold-evidence',payload)
+                    if peer_recovery:
+                        # Both heads are static until the owner exits. Keep raw
+                        # recording enabled but defer archival and immediate GC.
+                        cfg['journal']['raw_maintenance']['interval_ms'] = PEER_MAINTENANCE_INTERVAL_MS
+                        cfg['journal']['poll_interval_ms'] = PEER_OWNER_POLL_MS
                 else:
                     cfg['routing'].update(max_state_age_ms=180000,quote_ttl_ms=60000)
                     if peer_recovery:
@@ -287,8 +419,13 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
                         cfg['journal']['checkpoint_peer_urls'] = [peer]
                         cfg['journal']['source_auth_tokens'] = {url: token for url in [*source_urls, peer]}
                 configs[alias]=save_config(root/alias/'config',cfg)
+            owner_offset, owner_started = 0, 0.0
             def start(alias):
+                nonlocal owner_offset, owner_started
                 logs[alias]=(OUT/f'r01-r04-rto-{alias}.log').open('ab')
+                if peer_recovery and alias == 'go':
+                    owner_offset = logs[alias].tell()
+                    owner_started = time.monotonic()
                 processes[alias]=subprocess.Popen(service_command(names[alias],configs[alias]),cwd=ROOT/names[alias],stdout=logs[alias],stderr=subprocess.STDOUT)
             def stop(alias, crash=False):
                 p=processes.pop(alias,None)
@@ -302,9 +439,21 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
                 stream=logs.pop(alias,None)
                 if stream:stream.close()
             def status(alias):return http(base(alias)+'/internal/chains/evm:31337/status',token)[1]
+            def stop_peer_owner(reference, previous=None):
+                crash = previous is not None
+                require(status('go')['snapshot_ref'] == reference, 'owner no longer serves the quoted snapshot')
+                process = processes['go']
+                path = Path(logs['go'].name)
+                stop('go', crash=crash)
+                require(process.returncode == (-signal.SIGKILL if crash else 0), 'unexpected owner exit')
+                require((time.monotonic() - owner_started) * 1000 < PEER_MAINTENANCE_INTERVAL_MS,
+                        'owner ran beyond the deferred maintenance window')
+                return audit_peer_owner(path, owner_offset, reference, previous)
             def request_quote(alias, verification):
                 pool = pools[0]
                 body={'chainKey':'evm:31337','kind':'EXACT_IN','sellToken':pool['token0'],'buyToken':pool['token1'],'sellAmount':'10000','caller':pool['token0'],'recipient':pool['token1'],'slippageBps':50,'verification':verification}
+                if peer_recovery:
+                    body.update(caller=wallet['sender'], recipient=wallet['recipient'])
                 return http(base(alias)+'/v1/quote',token,body)
             def quote(alias, expected=200):
                 code,value=request_quote(alias, 'FAST')
@@ -320,7 +469,10 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
                     path = '/internal/chains/evm:31337/peer-checkpoint'
                     require(http(base('router1') + path)[0] == 401, 'peer checkpoint allowed anonymous access')
                     stop('router2')
-                    stop('go')
+                    code, initial_peer = http(base('router1') + path, token)
+                    require(code == 200 and initial_peer['reference'] == old['snapshotRef'],
+                            'missing initial peer anchor before planned revocation')
+                    graceful = stop_peer_owner(old['snapshotRef'])
                     deadline = time.monotonic() + 15
                     while http(base('router1') + path, token)[0] != 503:
                         require(time.monotonic() < deadline, 'graceful owner stop did not revoke the peer anchor')
@@ -340,17 +492,58 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
                     code, peer_anchor = http(base('router1') + path, token)
                     require(code == 200 and peer_anchor['reference'] == current['snapshotRef'],
                             'live quote replica did not serve the committed anchor')
-                    stop('go', crash=True)
+                    crashed = stop_peer_owner(current['snapshotRef'], old['snapshotRef'])
                     code, remaining_peer = http(base('router1') + path, token)
                     require(code == 200 and remaining_peer == peer_anchor,
                             ('peer lost its anchor after owner crash', code, remaining_peer))
-                    started = time.monotonic()
-                    start('router2')
-                    wait(base('router2') + '/health/live')
-                    wait_scope(base('router2'), token, 'evm:31337')
-                    scope_ms = int((time.monotonic() - started) * 1000)
-                    restored = quote('router2')
-                    quote_ms = int((time.monotonic() - started) * 1000)
+                    samples = []
+                    def sample(alias, phase, exact_in=None):
+                        exact_in = quote(alias) if exact_in is None else exact_in
+                        request = dict(chainKey='evm:31337', kind='EXACT_OUT',
+                            sellToken=profile['token0'], buyToken=profile['token1'],
+                            caller=wallet['sender'], recipient=wallet['recipient'],
+                            buyAmount=str(target_out), maxSellAmount=str(required_in * 2),
+                            slippageBps=50, verification='FAST')
+                        code, exact_out = http(base(alias) + '/v1/quote-exact-out', token, request)
+                        require(code == 200, (phase, alias, code, exact_out.get('error')))
+                        for result, kind, sold, bought in [
+                                (exact_in, 'EXACT_IN', '10000', expected_amount),
+                                (exact_out, 'EXACT_OUT', str(required_in), str(target_out))]:
+                            require(result['kind'] == kind and result['snapshotRef'] == peer_anchor['reference']
+                                    and result['quoteViewId'] == current['quoteViewId']
+                                    and result['consumedIn'] == sold and result['grossBuyAmount'] == bought
+                                    and result['refund'] == '0', (phase, alias, kind, 'snapshot or amount mismatch'))
+                        require(exact_in['quality']['historyGaps'] == current['quality']['historyGaps'],
+                                (phase, alias, 'history gap mismatch'))
+                        require(exact_out['requiredSellAmount'] == str(required_in)
+                                and exact_out['buyAmount'] == str(target_out), 'ExactOut input mismatch')
+                        samples.append(dict(phase=phase, replica=alias, quote_view_id=exact_in['quoteViewId'],
+                            snapshot_ref=exact_in['snapshotRef'], exact_in_gross_buy=exact_in['grossBuyAmount'],
+                            exact_out_required_sell=exact_out['requiredSellAmount']))
+
+                    sample('router1', 'before')
+                    original = json.loads(configs['router2'].read_text())
+                    with pending_peer_checkpoint(base('router1'), path, token, peer_anchor) as (gate, pending, release):
+                        cfg = json.loads(configs['router2'].read_text())
+                        cfg['journal']['checkpoint_peer_urls'] = [gate]
+                        auth = cfg['journal']['source_auth_tokens']
+                        auth[gate] = auth.pop(base('router1'))
+                        save_config(configs['router2'].parent, cfg)
+                        started = time.monotonic()
+                        start('router2')
+                        wait(base('router2') + '/health/live')
+                        require(pending.wait(15), 'cold replica never requested a matching live peer checkpoint')
+                        require(http(base('router2') + '/health/ready')[0] == 503, 'ready before checkpoint')
+                        sample('router1', 'checkpoint_pending')
+                        require(http(base('router2') + '/health/ready')[0] == 503, 'ready during checkpoint wait')
+                        released = time.monotonic()
+                        release.set()
+                        wait_scope(base('router2'), token, 'evm:31337')
+                        scope_ms = int((time.monotonic() - started) * 1000)
+                        restored = quote('router2')
+                        quote_ms = int((time.monotonic() - started) * 1000)
+                        sample('router2', 'restored', restored)
+                        sample('router1', 'after')
                     require(restored['snapshotRef'] == peer_anchor['reference'], 'cold quote changed the peer anchor')
                     gaps = current['quality']['historyGaps']
                     require(gaps and restored['quality']['historyGaps'] == gaps, 'cold quote lost the history gap')
@@ -358,17 +551,31 @@ def run(retention_only=False, offline_seconds=0, standby_takeover=False, peer_re
                     require(code == 200 and restored_anchor == peer_anchor, 'cold replica did not retain the committed cursor')
                     metrics = recovery_metrics(base('router2'), token)
                     stop('router2')
+                    save_config(configs['router2'].parent, original)
                     stop('router1')
                     start('router2')
                     wait(base('router2') + '/health/live')
                     require(http(base('router2') + '/health/ready')[0] == 503, 'cold replica ready without configured sources')
                     quote('router2', 503)
                     report['peer_recovery'] = {
+                        'restart_scope': 'owner and quote processes only; PostgreSQL and Kafka remain running',
+                        'postgres_storage': 'private Docker tmpfs, 256 MiB data' if infra.pg_container else 'native temporary directory',
+                        'kafka_storage': 'private Docker tmpfs, 256 MiB' if infra.kafka_container else 'native temporary directory',
+                        'storage_restart_durability_verified': False,
+                        'raw_maintenance_interval_ms': PEER_MAINTENANCE_INTERVAL_MS,
+                        'raw_maintenance_scope': 'recording enabled; archival and reclamation deferred and untested',
+                        'owner_poll_interval_ms': PEER_OWNER_POLL_MS,
+                        'owner_audit': {'graceful_stop': graceful, 'forced_stop': crashed},
                         'snapshot_ref': peer_anchor['reference'], 'cursor': peer_anchor['cursor'],
                         'history_gaps': gaps, 'first_qualified_scope_ms': scope_ms,
                         'first_successful_quote_ms': quote_ms, 'quote_verification': restored['verification']['level'],
                         'cold_quote_after_graceful_revocation_http_status': 503,
                         'cold_quote_without_sources_http_status': 503,
+                        'checkpoint_release_ms_since_start': int((released - started) * 1000),
+                        'v2_fixture_sha256': fixture_hash, 'pool_id': profile['id'],
+                        'reserve0': str(rin), 'reserve1': str(rout), 'fee': '3/1000',
+                        'exact_in_sell': '10000', 'exact_out_buy': str(target_out),
+                        'quote_continuity': samples,
                     }
                     return finish_report(report, target, metrics)
                 if standby_takeover:
