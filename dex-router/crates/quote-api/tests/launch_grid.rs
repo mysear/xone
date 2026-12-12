@@ -1,0 +1,561 @@
+//! Offline replay only. There is no live source, signing or broadcast path.
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    env,
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+use tower::ServiceExt;
+use xone_domain::Snapshot;
+use xone_quote_api::Api;
+
+type Check<T> = Result<T, String>;
+
+fn load(path: &Path) -> Check<Value> {
+    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn install(body: &Value, solana: bool) -> Check<Api> {
+    let snapshot: Snapshot = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+    let chain = &snapshot.reference.block.chain_key;
+    if (solana && chain != "solana:localnet")
+        || (!solana && (!chain.starts_with("evm:") || snapshot.pools.len() != 1))
+    {
+        return Err("unexpected archived chain or pool scope".into());
+    }
+    if solana {
+        let profiles = snapshot
+            .pools
+            .iter()
+            .map(|p| p.protocol.as_str())
+            .collect::<BTreeSet<_>>();
+        let ids = snapshot
+            .pools
+            .iter()
+            .map(|p| &p.pool_id)
+            .collect::<BTreeSet<_>>();
+        if snapshot.reference.block.number_or_slot != 296
+            || snapshot.reference.block.hash != "21HfgWbzcL2GzN4inGgFBFYS5t6t1vgqaWyJx1RUcdNE"
+            || snapshot.pools.len() != 3
+            || ids.len() != 3
+            || profiles
+                != BTreeSet::from([
+                    "raydium-cpmm-creator",
+                    "raydium-clmm-static",
+                    "orca-whirlpools-static",
+                ])
+        {
+            return Err("expected three distinct localnet pools on the restarted Bank".into());
+        }
+    }
+    let mut config = xone_config::load(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
+        "dex-router",
+    )
+    .map_err(|e| e.0)?;
+    config.config.chains[usize::from(solana)].key = chain.clone();
+    config.config.routing.max_state_age_ms = 315_360_000_000;
+    let api = Api::new(config).map_err(|e| e.0)?;
+    api.replica.install_baseline(snapshot).map_err(|e| e.0)?;
+    Ok(api)
+}
+
+#[derive(Default)]
+struct Replay {
+    rows: Vec<Value>,
+    errors: Vec<Value>,
+    cells: BTreeSet<(String, String, String, bool, bool)>,
+    mixed: BTreeSet<(bool, bool)>,
+}
+
+impl Replay {
+    fn claim(&mut self, snapshot: &Value, request: &Value, body: &Value) -> Check<()> {
+        let exact_out = match request["kind"].as_str() {
+            Some("EXACT_IN") => false,
+            Some("EXACT_OUT") => true,
+            _ => return Err("unexpected kind".into()),
+        };
+        let [route] = body["routes"]
+            .as_array()
+            .ok_or("missing routes")?
+            .as_slice()
+        else {
+            return Err("expected one route".into());
+        };
+        let path = if exact_out { route } else { &route["path"] };
+        let edges = path["edges"].as_array().ok_or("missing edges")?;
+        if request["constraints"]["maxHops"] == 2 && request["chainKey"] == "solana:localnet" {
+            let [first, second] = edges.as_slice() else {
+                return Err("expected mixed route".into());
+            };
+            let zero = first["zero_for_one"].as_bool().ok_or("missing direction")?;
+            let mut profiles = ["raydium-cpmm-creator", "orca-whirlpools-static"];
+            if !zero {
+                profiles.reverse();
+            }
+            let tokens = path["tokens"].as_array().ok_or("missing token path")?;
+            if tokens.len() != 3
+                || request["sellToken"] != tokens[0]
+                || request["buyToken"] != tokens[2]
+            {
+                return Err("wrong mixed endpoints".into());
+            }
+            for ((edge, protocol), pair) in [first, second]
+                .into_iter()
+                .zip(profiles)
+                .zip(tokens.windows(2))
+            {
+                let pool = snapshot["pools"]
+                    .as_array()
+                    .ok_or("missing pools")?
+                    .iter()
+                    .find(|p| p["pool_id"] == edge["pool_id"] && p["protocol"] == protocol)
+                    .ok_or("wrong mixed pool")?;
+                if edge["protocol"] != protocol
+                    || edge["zero_for_one"] != zero
+                    || edge["to"] != pair[1]
+                    || pair[0] != pool[if zero { "token0" } else { "token1" }]
+                    || pair[1] != pool[if zero { "token1" } else { "token0" }]
+                {
+                    return Err("wrong mixed token path".into());
+                }
+            }
+            if !self.mixed.insert((exact_out, zero)) {
+                return Err("duplicate mixed route".into());
+            }
+            return Ok(());
+        }
+        let [edge] = edges.as_slice() else {
+            return Err("expected one direct fill".into());
+        };
+        let zero = edge["zero_for_one"].as_bool().ok_or("missing direction")?;
+        let pool = snapshot["pools"]
+            .as_array()
+            .ok_or("missing pools")?
+            .iter()
+            .find(|p| p["pool_id"] == edge["pool_id"] && p["protocol"] == edge["protocol"])
+            .ok_or("unknown physical pool")?;
+        let (sell, buy) = if zero {
+            (&pool["token0"], &pool["token1"])
+        } else {
+            (&pool["token1"], &pool["token0"])
+        };
+        if request["sellToken"] != *sell
+            || request["buyToken"] != *buy
+            || request["chainKey"] != pool["chain_key"]
+            || path["tokens"] != json!([sell, buy])
+            || edge["to"] != *buy
+        {
+            return Err("request, route and pool do not agree".into());
+        }
+        let key = (
+            pool["chain_key"].as_str().ok_or("chain")?.to_owned(),
+            pool["protocol"].as_str().ok_or("protocol")?.to_owned(),
+            pool["pool_id"].as_str().ok_or("pool")?.to_owned(),
+            exact_out,
+            zero,
+        );
+        if !self.cells.insert(key) {
+            return Err("duplicate grid cell".into());
+        }
+        Ok(())
+    }
+    fn finish(self, source: &str, expected: usize) {
+        let output = PathBuf::from(env::var_os("XONE_GRID_OUTPUT").expect("new JSON output path"));
+        let file = File::create_new(output).expect("refuse to replace existing evidence");
+        serde_json::to_writer_pretty(
+            file,
+            &json!({
+                "source":source, "offline":true, "production":false, "freshness_claimed":false,
+                "expected_requests":expected, "rows":self.rows, "errors":self.errors,
+                "single_pool_cells":self.cells.len(),"mixed_routes":self.mixed.len()
+            }),
+        )
+        .unwrap();
+        assert!(
+            self.errors.is_empty(),
+            "replay errors: {}",
+            json!(self.errors)
+        );
+        assert_eq!(self.rows.len(), expected);
+    }
+
+    async fn quote(
+        &mut self,
+        api: &Api,
+        request: &Value,
+        snapshot: &Value,
+        evidence: &str,
+        expected: Option<&Value>,
+    ) -> Check<Value> {
+        let exact_out = match request["kind"].as_str() {
+            Some("EXACT_IN") => false,
+            Some("EXACT_OUT") => true,
+            _ => return Err("unknown request kind".into()),
+        };
+        let path = if exact_out {
+            "/v1/quote-exact-out"
+        } else {
+            "/v1/quote"
+        };
+        let response = api
+            .handler()
+            .oneshot(
+                Request::post(path)
+                    .header("authorization", format!("Bearer {}", api.config.token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), 4 << 20)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("{status} {body}"));
+        }
+        let sold = if exact_out {
+            "requiredSellAmount"
+        } else {
+            "consumedIn"
+        };
+        if body["snapshotRef"] != snapshot["reference"]
+            || body["kind"] != request["kind"]
+            || body["chainKey"] != request["chainKey"]
+            || body[sold].as_str().is_none()
+            || body["grossBuyAmount"].as_str().is_none()
+            || (!exact_out && body[sold] != request["sellAmount"])
+            || (exact_out && body["grossBuyAmount"] != request["buyAmount"])
+        {
+            return Err(format!(
+                "snapshot or delivered amount mismatch for {request}"
+            ));
+        }
+        if let Some(old) = expected {
+            for field in ["snapshotRef", "kind", sold, "grossBuyAmount"] {
+                if old[field] != body[field] {
+                    return Err(format!(
+                        "{field}: expected {}, got {}",
+                        old[field], body[field]
+                    ));
+                }
+            }
+        }
+        self.claim(snapshot, request, &body)?;
+        self.rows.push(
+            json!({"request":request, "response":body, "http_status":status.as_u16(),
+                              "reference_kind":evidence}),
+        );
+        Ok(body["grossBuyAmount"].clone())
+    }
+
+    async fn evm(
+        &mut self,
+        directory: &Path,
+        id: &str,
+        chain: &str,
+        protocol: &str,
+        pool_id: &str,
+        vm: &str,
+    ) -> Check<()> {
+        let report = load(&directory.join(id).join("report.json"))?;
+        let snapshot = &report["parser_baseline"]["body"];
+        let original = &report["quote"]["body"];
+        let block = &snapshot["reference"]["block"];
+        let pool = &snapshot["pools"][0];
+        if report["id"] != id
+            || report["chain"] != id.split('-').next().unwrap()
+            || report["profile"] != protocol
+            || pool["protocol"] != protocol
+            || pool["pool_id"] != pool_id
+            || block["chain_key"] != chain
+            || block["number_or_slot"] != report["fixed_H"]["height"]
+            || block["hash"] != report["fixed_H"]["hash"]
+            || report["parser_baseline"]["status"] != 200
+            || report["quote"]["status"] != 200
+            || report["normal_parser_router_quote_observed"] != true
+            || report["original_VM_recipient_delta"] != vm
+            || report["pool_gross_equals_original_VM_recipient_delta"] != true
+            || original["grossBuyAmount"] != report["original_VM_recipient_delta"]
+            || original["snapshotRef"] != snapshot["reference"]
+        {
+            return Err("missing or inconsistent forward VM evidence".into());
+        }
+        let api = install(snapshot, false)?;
+        let forward = &report["quote_request"];
+        if forward["kind"] != "EXACT_IN" {
+            return Err("expected original ExactIn request".into());
+        }
+        let mut reverse = forward.clone();
+        reverse["sellToken"] = forward["buyToken"].clone();
+        reverse["buyToken"] = forward["sellToken"].clone();
+        reverse["sellAmount"] = original["grossBuyAmount"].clone();
+        for (side, request, evidence, expected) in [
+            (
+                "forward",
+                forward,
+                "ARCHIVED_VM_FORWARD_OUTPUT",
+                Some(original),
+            ),
+            ("reverse", &reverse, "ROUTER_ONLY", None),
+        ] {
+            let target = match self
+                .quote(&api, request, snapshot, evidence, expected)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    self.errors
+                        .push(json!({"id":id,"side":side,"kind":"EXACT_IN","error":error,
+                                            "exact_out_skipped":"no matching ExactIn output"}));
+                    continue;
+                }
+            };
+            // Addressless ExactOut estimates also cover reserve-only profiles.
+            let out = json!({"chainKey":request["chainKey"], "kind":"EXACT_OUT",
+                             "sellToken":request["sellToken"], "buyToken":request["buyToken"],
+                             "buyAmount":target, "maxSellAmount":"115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                             "slippageBps":0, "verification":"FAST"});
+            if let Err(error) = self.quote(&api, &out, snapshot, "ROUTER_ONLY", None).await {
+                self.errors
+                    .push(json!({"id":id,"side":side,"kind":"EXACT_OUT","error":error}));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires fixed-block public EVM archives and a new output path"]
+async fn fixed_evm_grid() {
+    let directory = PathBuf::from(env::var_os("XONE_GRID_REPORTS").expect("fixed EVM reports"));
+    let mut replay = Replay::default();
+    let ids = [
+        (
+            "arbitrum-uniswap-v3",
+            "evm:42161",
+            "uniswap-v3",
+            "0xc6962004f452be9203591991d15f6b388e09e8d0",
+            "166253",
+        ),
+        (
+            "avalanche-lfj-v21",
+            "evm:43114",
+            "lfj-lb-v21",
+            "0xd446eb1660f766d533beceef890df7a69d26f7d1",
+            "134",
+        ),
+        (
+            "avalanche-uniswap-v3",
+            "evm:43114",
+            "uniswap-v3",
+            "0xfae3f424a0a47706811521e3ee268f00cfb5c45e",
+            "659",
+        ),
+        (
+            "base-aerodrome-slipstream",
+            "evm:8453",
+            "aerodrome-slipstream-context",
+            "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59",
+            "166349",
+        ),
+        (
+            "base-aerodrome-v2",
+            "evm:8453",
+            "aerodrome-v2-volatile",
+            "0xcdac0d6c6c59727a65f871236188350531885c43",
+            "166299",
+        ),
+        (
+            "base-uniswap-v3",
+            "evm:8453",
+            "uniswap-v3",
+            "0xd0b53d9277642d899df5c87a3966a349a798f224",
+            "166255",
+        ),
+        (
+            "bsc-pancake-v2",
+            "evm:56",
+            "pancake-v2",
+            "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae",
+            "55361279474212605",
+        ),
+        (
+            "bsc-pancake-v3",
+            "evm:56",
+            "pancake-v3-bsc-lm-v4",
+            "0x36696169c63e42cd08ce11f5deebbcebae652050",
+            "55536458068512518",
+        ),
+        (
+            "ethereum-uniswap-v2-dai-weth",
+            "evm:1",
+            "uniswap-v2",
+            "0xa478c2975ab1ea89e8196811f51a7b7ade33eb11",
+            "165074215811127810",
+        ),
+        (
+            "ethereum-uniswap-v2",
+            "evm:1",
+            "uniswap-v2",
+            "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc",
+            "165056",
+        ),
+        (
+            "ethereum-uniswap-v3",
+            "evm:1",
+            "uniswap-v3",
+            "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
+            "165469",
+        ),
+        (
+            "optimism-uniswap-v3",
+            "evm:10",
+            "uniswap-v3",
+            "0x1fb3cf6e48f1e7b10213e7b6d87d4c073c7fdb7b",
+            "166230",
+        ),
+        (
+            "optimism-velodrome-v2",
+            "evm:10",
+            "velodrome-v2-volatile",
+            "0xf4f2657ae744354baca871e56775e5083f7276ab",
+            "165448",
+        ),
+        (
+            "polygon-uniswap-v3",
+            "evm:137",
+            "uniswap-v3",
+            "0xb6e57ed85c4c9dbfef2a68711e9d6f36c56e0fcb",
+            "7",
+        ),
+    ];
+    for (id, chain, protocol, pool_id, vm) in ids {
+        if let Err(error) = replay
+            .evm(&directory, id, chain, protocol, pool_id, vm)
+            .await
+        {
+            replay.errors.push(json!({"id":id,"error":error}));
+        }
+    }
+    replay.finish("FIXED_EVM_PARSER_ARCHIVE", ids.len() * 4);
+}
+
+async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
+    let snapshot = load(&directory.join("restarted-snapshot.json"))?;
+    let api = install(&snapshot, true)?;
+    let cases = load(&directory.join("restarted-quotes.json"))?;
+    for (index, case) in cases
+        .as_array()
+        .ok_or("expected quote array")?
+        .iter()
+        .enumerate()
+    {
+        if case["http_status"] != 200 {
+            replay
+                .errors
+                .push(json!({"index":index,"error":"archived request failed"}));
+            continue;
+        }
+        let original = &case["response"]["snapshotRef"];
+        if original["block"]["chain_key"] != "solana:localnet" {
+            replay
+                .errors
+                .push(json!({"index":index,"error":"missing localnet request source"}));
+            continue;
+        }
+        let same_bank = original == &snapshot["reference"];
+        if let Err(error) = replay
+            .quote(
+                &api,
+                &case["request"],
+                &snapshot,
+                if same_bank {
+                    "LOCALNET_PREVIOUS_ROUTER"
+                } else {
+                    "ROUTER_ONLY"
+                },
+                same_bank.then_some(&case["response"]),
+            )
+            .await
+        {
+            replay.errors.push(json!({"index":index,"error":error}));
+        } else {
+            replay.rows.last_mut().unwrap()["request_source_ref"] = original.clone();
+        }
+    }
+    // Historical CPMM -> Orca paths contribute no direct Orca cells.
+    let orca = snapshot["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["protocol"] == "orca-whirlpools-static")
+        .unwrap();
+    for zero in [true, false] {
+        let (sell, buy) = if zero {
+            (&orca["token0"], &orca["token1"])
+        } else {
+            (&orca["token1"], &orca["token0"])
+        };
+        for kind in ["EXACT_IN", "EXACT_OUT"] {
+            let mut request = json!({"chainKey":"solana:localnet","kind":kind,
+                    "sellToken":sell,"buyToken":buy,"constraints":{"maxHops":1},
+                    "slippageBps":50,"verification":"FAST"});
+            if kind == "EXACT_IN" {
+                request["sellAmount"] = json!("1000");
+            } else {
+                request["buyAmount"] = json!("100");
+                request["maxSellAmount"] = json!(u64::MAX.to_string());
+            }
+            if let Err(error) = replay
+                .quote(&api, &request, &snapshot, "ROUTER_ONLY", None)
+                .await
+            {
+                replay.errors.push(json!({"protocol":"orca-whirlpools-static","kind":kind,"zero":zero,"error":error}));
+            }
+        }
+    }
+    if replay.cells.len() != 12 || replay.mixed.len() != 4 {
+        return Err("expected 12 direct cells and four mixed paths".into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires localnet restarted Bank and historical Router responses"]
+async fn local_bank_grid() {
+    let directory =
+        PathBuf::from(env::var_os("XONE_LOCAL_BANK_REPORTS").expect("local Bank reports"));
+    let mut replay = Replay::default();
+    if let Err(error) = replay_local_bank(&directory, &mut replay).await {
+        replay.errors.push(json!({"error":error}));
+    }
+    replay.finish("SOLANA_LOCALNET_RESTARTED_BANK", 16);
+}
+
+#[test]
+fn duplicate_or_reversed_request_cannot_complete_a_grid() {
+    let mut replay = Replay::default();
+    let snapshot = json!({"pools":[{"chain_key":"evm:1","protocol":"uniswap-v2","pool_id":"p","token0":"a","token1":"b"}]});
+    let mut request = json!({"chainKey":"evm:1","kind":"EXACT_IN","sellToken":"a","buyToken":"b"});
+    let quote = json!({"routes":[{"path":{"tokens":["a","b"],"edges":[{"pool_id":"p","protocol":"uniswap-v2","zero_for_one":true,"to":"b"}]}}]});
+    replay.claim(&snapshot, &request, &quote).unwrap();
+    assert_eq!(
+        replay.claim(&snapshot, &request, &quote).unwrap_err(),
+        "duplicate grid cell"
+    );
+    request["sellToken"] = json!("b");
+    request["buyToken"] = json!("a");
+    assert!(replay.claim(&snapshot, &request, &quote).is_err());
+    assert_eq!(replay.cells.len(), 1);
+}

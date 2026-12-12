@@ -18,7 +18,7 @@ from public_evm_window import valid_quoter_sources
 from public_rpc_smoke import V3_PROBE_PROTOCOLS, rpc, rpc_reply
 from quote_window_coverage import (
     MAX_REPORT_BYTES, matches_profile, missing_directions, observed_quote_coverage,
-    summarize, verify_route_settlements,
+    same_snapshot_cells, summarize, verify_route_settlements,
 )
 from r01_public_catalog_solana_bank import (
     canonical_json_digest, compare_live_archived_quotes, consecutive_live_banks, quote_route_commitment,
@@ -214,7 +214,8 @@ def window_coverage(report, chain, *, require_route_settlements=False):
             and quote_route_commitment(live) == quote_route_commitment(funded)
             for live, funded in zip(quotes, funded_estimates, strict=True)
         ]
-        selected_rows = observed_quote_coverage({'quotes': quotes}, require_route_settlements=require_route_settlements)
+        selected_rows = observed_quote_coverage({'quotes': quotes}, include_matrix=True,
+                                                require_route_settlements=require_route_settlements)
         if not selected_rows:
             raise ValueError('missing coverage for the selected Bank snapshot')
         for row in selected_rows:
@@ -265,12 +266,12 @@ def window_coverage(report, chain, *, require_route_settlements=False):
         reference = report['snapshot_ref']
         if not report['quotes'] or any(quote['snapshotRef'] != reference for quote in report['quotes']):
             raise ValueError('pinned quotes do not match the verified snapshot')
-        rows = observed_quote_coverage({'quotes': report['quotes']},
+        rows = observed_quote_coverage({'quotes': report['quotes']}, include_matrix=True,
                                        require_route_settlements=require_route_settlements)
         if not rows or any(row['chain'] != chain or row['pool_id'] != report['pool_id'] for row in rows):
             raise ValueError('pinned quotes do not match the verified pool')
         return rows
-    rows = observed_quote_coverage(report, require_route_settlements=require_route_settlements)
+    rows = observed_quote_coverage(report, include_matrix=True, require_route_settlements=require_route_settlements)
     if not rows or any(row['chain'] != chain for row in rows):
         raise ValueError('missing quote coverage or quote chain does not match the window')
     return rows
@@ -405,6 +406,8 @@ def main():
                                    help='retained bound report for offline QuoterV2 reference replay')
     parser.add_argument('--require-bidirectional-coverage', action='store_true',
                         help='fail if any planned chain and protocol lacks an exact-in or exact-out direction')
+    parser.add_argument('--require-same-snapshot-coverage', action='store_true',
+                        help='require both modes and directions on one direct pool and snapshot per family')
     parser.add_argument('--require-configured-deployment-coverage', action='store_true',
                         help='require both directions and modes at one snapshot for each configured public probe pool')
     parser.add_argument('--evm-window-replay', type=Path,
@@ -509,7 +512,8 @@ def main():
         )
         outcomes.append(outcome)
         observations.extend(rows)
-    if args.require_configured_deployment_coverage or args.require_bidirectional_coverage:
+    if (args.require_configured_deployment_coverage or args.require_bidirectional_coverage
+            or args.require_same_snapshot_coverage):
         for name, target in targets.items():
             if target['family'] != 'evm' or 'public_pool_probe' not in target:
                 continue
@@ -518,14 +522,17 @@ def main():
                 protocol = probe['protocol']
                 if (name, protocol) in pinned_archives:
                     continue
-                if not args.require_configured_deployment_coverage and not any(
-                    matches_profile(family, protocol) and missing_directions(
-                        row for row in observations if row['chain'] == target['chain_key']
-                        and matches_profile(family, row['protocol'])
-                    )
-                    for family in target['planned_protocols']
-                ):
-                    continue
+                if not args.require_configured_deployment_coverage:
+                    family = next((f for f in target['planned_protocols'] if matches_profile(f, protocol)), None)
+                    if family is None:
+                        continue
+                    chain = target['chain_key']
+                    if args.require_same_snapshot_coverage:
+                        if all(cell['observed'] for cell in same_snapshot_cells(chain, family, observations)):
+                            continue
+                    elif not missing_directions(row for row in observations if row['chain'] == chain
+                                                and matches_profile(family, row['protocol'])):
+                        continue
                 case = f'pinned-{name}-{protocol}'
                 command = [sys.executable, str(TOOLS / 'public_evm_window.py'),
                            '--chain', name, '--pool-protocol', protocol,
@@ -598,6 +605,7 @@ def main():
     result['coverage_evidence_index'] = evidence_index.name
     result['route_settlements_required'] = args.require_route_settlements
     result['bidirectional_coverage_required'] = args.require_bidirectional_coverage
+    result['same_snapshot_coverage_required'] = args.require_same_snapshot_coverage
     result['configured_deployment_coverage_required'] = args.require_configured_deployment_coverage
     result['bidirectional_multihop_coverage_required'] = args.require_bidirectional_multihop_coverage
     result['bidirectional_cross_protocol_coverage_required'] = args.require_bidirectional_cross_protocol_coverage
@@ -605,6 +613,7 @@ def main():
     (directory / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     windows_passed = all(row['status'] == 'PASSED' for row in outcomes)
     coverage_passed = not args.require_bidirectional_coverage or result['bidirectional_coverage_complete']
+    matrix_passed = not args.require_same_snapshot_coverage or result['same_snapshot_matrix']['complete']
     deployments_passed = (not args.require_configured_deployment_coverage
                           or result['configured_deployment_coverage_complete'])
     multihop_passed = (not args.require_bidirectional_multihop_coverage
@@ -614,7 +623,7 @@ def main():
     solana_native_passed = (not args.require_solana_native_route_coverage
                             or result['solana_native_route_coverage_complete'])
     lm_passed = lm_migration is None or lm_migration['status'] == 'PASSED'
-    return 0 if all((windows_passed, lm_passed, coverage_passed, deployments_passed, multihop_passed,
+    return 0 if all((windows_passed, lm_passed, coverage_passed, matrix_passed, deployments_passed, multihop_passed,
                      cross_protocol_passed, solana_native_passed)) else 1
 
 

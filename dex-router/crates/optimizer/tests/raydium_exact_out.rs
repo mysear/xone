@@ -1,5 +1,6 @@
 use serde_json::Value;
 use xone_domain::{Amount, Pool};
+use xone_optimizer::constant_product_bound::{evaluate, Objective};
 use xone_optimizer::exact_out::{evaluate_allocation, ExactOutProposal};
 use xone_routing::{Edge, Funds};
 #[test]
@@ -57,6 +58,19 @@ fn raydium_shared_pool_ordered_allocations_match_native_sequential_ledgers() {
             .sum::<u64>();
         let target: Amount = "3100".parse().unwrap();
         let budget: Amount = required.to_string().parse().unwrap();
+        let bound = evaluate(
+            std::slice::from_ref(&pool),
+            proposals.iter().map(|p| p.edges.as_slice()),
+            Objective::ExactOut {
+                output: &target,
+                selected_input: &budget,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let bound = serde_json::to_value(bound).unwrap();
+        let limit: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+        assert!(limit <= budget);
         let allocation = evaluate_allocation(
             std::slice::from_ref(&pool),
             &proposals,

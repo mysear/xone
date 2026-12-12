@@ -579,6 +579,7 @@ impl Scope {
                 | Self::WithPancakeV2
                 | Self::WithSupportedV2
                 | Self::WithVolatilePools
+                | Self::WithRaydiumCpmm
         )
     }
 }
@@ -839,7 +840,7 @@ fn max_path_rate<'a>(
                     }
                     Entry::Vacant(rate) => {
                         let (output, input, scope) = step_rate(pool, edge)?;
-                        let step = step_curve(pool, edge, output, input, scope, &can_continue);
+                        let step = step_curve(pool, edge, output, input, scope, &can_continue)?;
                         rate.insert((edge, step, scope))
                     }
                 };
@@ -902,8 +903,44 @@ fn step_curve(
     mut input: BigUint,
     scope: Scope,
     can_continue: impl Fn() -> bool,
-) -> Curve {
-    let curvature = if scope.has_reserve_curve() {
+) -> Option<Curve> {
+    let curvature = if scope == Scope::WithRaydiumCpmm {
+        // The validated SPL profiles use net vault reserves. Creator fees
+        // reduce either curve input or user output, never both. Relaxing
+        // their ceiling and the swap's floor bounds both quote directions.
+        // For shared fills the input reserve grows by at least the net
+        // input (LP fees stay in the vault), while the output reserve loses
+        // the full pre-creator output. Coalescing therefore stays optimistic.
+        let state = pool.raydium_cpmm.as_ref()?;
+        let creator = if state.creator_fee_enabled {
+            state.creator_fee_rate
+        } else {
+            0
+        };
+        let charge_input = match state.creator_fee_on {
+            0 => true,
+            1 => edge.zero_for_one,
+            2 => !edge.zero_for_one,
+            _ => return None,
+        };
+        let (input_fee, output_fee) = if charge_input {
+            (creator, 0)
+        } else {
+            (0, creator)
+        };
+        let d = pool.fee_denominator;
+        let f = d.checked_sub(pool.fee_numerator)?.checked_sub(input_fee)?;
+        let g = d.checked_sub(output_fee)?;
+        // The creator program divides by the combined rate when charging
+        // the input. Its legacy predecessor permits zero trade fees.
+        if f == 0 || g == 0 || (charge_input && f == d && pool.protocol == raydium::PROFILE) {
+            return None;
+        }
+        // A*x/(B+C*x) = Y*(g/D)*(f*x)/(X*D+f*x).
+        output *= f * g;
+        input *= d * d;
+        BigUint::from(d * f)
+    } else if scope.has_reserve_curve() {
         // Coalescing same-direction fills at the original reserves relaxes
         // fees retained in the input reserve and per-fill integer rounding.
         match scope {
@@ -926,11 +963,11 @@ fn step_curve(
     } else {
         BigUint::zero()
     };
-    Curve {
+    Some(Curve {
         output,
         input,
         curvature,
-    }
+    })
 }
 
 fn v3_liquidity_ceiling(
@@ -1971,9 +2008,40 @@ mod tests {
     }
 
     #[test]
-    fn volatile_off_grid_splits_improve_both_objectives_after_integer_replay() {
+    fn raydium_curve_requires_verified_ledgers_and_standard_transfers() {
+        let pool: Pool =
+            serde_json::from_str(include_str!("../../../test/contracts/raydium-state.json"))
+                .unwrap();
+        let route = [edge(&pool, true)];
+        let amount = Amount(1_000_000u32.into());
+        let selected = Amount::zero();
+        let bound = |p: &Pool| {
+            evaluate(
+                std::slice::from_ref(p),
+                [route.as_slice()],
+                Objective::ExactIn {
+                    input: &amount,
+                    selected_output: &selected,
+                },
+            )
+            .unwrap()
+        };
+        assert!(!bound(&pool).unwrap().has_strict_delivery());
+        let mut drift = pool.clone();
+        drift.raydium_cpmm.as_mut().unwrap().protocol_fees0 += 1;
+        assert!(bound(&drift).is_none());
+        let mut taxed = pool.clone();
+        taxed.token_behavior = "transfer-fee".into();
+        assert!(bound(&taxed).is_none());
+        let mut exhausted = pool;
+        exhausted.raydium_cpmm.as_mut().unwrap().creator_fee_rate = 1_000_000;
+        assert!(bound(&exhausted).is_none());
+    }
+
+    #[test]
+    fn volatile_and_raydium_off_grid_splits_improve_both_objectives_after_integer_replay() {
         use crate::search::{off_grid_proposals, OptimizationLimits};
-        for protocol in ["aerodrome-v2-volatile", "velodrome-v2-volatile"] {
+        let volatile = ["aerodrome-v2-volatile", "velodrome-v2-volatile"].map(|protocol| {
             let mut pools = [volatile_pool(protocol), volatile_pool(protocol)];
             pools[1].pool_id = format!("0x{:040x}", 6);
             pools[1].reserve0 = Amount(2_000_000u32.into());
@@ -1983,6 +2051,28 @@ mod tests {
                 state.raw_balance0 = Some(pool.reserve0.clone());
                 state.raw_balance1 = Some(pool.reserve1.clone());
             }
+            pools
+        });
+        let cpmm: Pool =
+            serde_json::from_str(include_str!("../../../test/contracts/raydium-state.json"))
+                .unwrap();
+        let mut raydium = [cpmm.clone(), cpmm];
+        raydium[1].pool_id = "9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso".into();
+        for (i, pool) in raydium.iter_mut().enumerate() {
+            let state = pool.raydium_cpmm.as_mut().unwrap();
+            if i == 1 {
+                state.vault0 = "4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE".into();
+                state.vault1 = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+            }
+            state.creator_fee_on = 1;
+            let (x, y) = state.net_reserves().unwrap();
+            let size = (i as u64 + 1) * 1_000_000;
+            state.raw_vault0 = state.raw_vault0 - x + size;
+            state.raw_vault1 = state.raw_vault1 - y + 2 * size;
+            pool.reserve0 = Amount(size.into());
+            pool.reserve1 = Amount((2 * size).into());
+        }
+        for pools in volatile.into_iter().chain([raydium]) {
             for direction in [true, false] {
                 let routes = pools.each_ref().map(|pool| [edge(pool, direction)]);
                 let paths = routes.each_ref().map(|route| route.as_slice());

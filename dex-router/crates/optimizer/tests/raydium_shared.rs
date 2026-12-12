@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use xone_domain::{Amount, Pool};
+use xone_optimizer::constant_product_bound::{evaluate, Objective};
 use xone_optimizer::{evaluate_allocation, AllocatedRoute};
 use xone_routing::{evaluate_path, Graph, PathQuote};
 #[test]
@@ -59,6 +60,21 @@ fn shared_raydium_sequences_reuse_raw_fee_ledgers_in_native_program_order() {
             serde_json::from_value(seq["expected_final_pool"].clone()).unwrap();
         assert_eq!(state[&p.pool_id], final_expected);
         if same_direction {
+            // Compare the aggregate bound to sequential native-program fills,
+            // including the direction-dependent creator fee ledgers.
+            let bound = evaluate(
+                std::slice::from_ref(&p),
+                routes.iter().map(|r| r.path.edges.as_slice()),
+                Objective::ExactIn {
+                    input: &total,
+                    selected_output: &expected,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let bound = serde_json::to_value(bound).unwrap();
+            let limit: Amount = serde_json::from_value(bound["limitAtoms"].clone()).unwrap();
+            assert!(limit >= expected);
             let q = evaluate_allocation(&[p], &routes, &Amount::zero()).unwrap();
             assert_eq!(q.sell_amount, total);
             assert_eq!(q.gross_buy_amount, expected);

@@ -28,6 +28,65 @@ SOLANA_FAMILIES = {
     'Raydium CLMM': 'raydium-clmm',
     'Orca': 'orca-whirlpools',
 }
+# The historical route summary accepts protocol prefixes. For the launch
+# matrix, count only the swap profiles actually implemented by the Router.
+SOLANA_SWAP_PROFILES = {
+    'raydium-cpmm-creator', 'raydium-cpmm-legacy',
+    'raydium-clmm-static', 'raydium-clmm-rewards', 'raydium-clmm-token-fee',
+    'raydium-clmm-bitmap', 'raydium-clmm-custom-seed', 'raydium-clmm-dynamic',
+    'raydium-clmm-limit-orders', 'raydium-clmm-advanced',
+    'orca-whirlpools-static', 'orca-whirlpools-rewards', 'orca-whirlpools-adaptive',
+    'orca-whirlpools-adaptive-rewards', 'orca-whirlpools-adaptive-dynamic',
+    'orca-whirlpools-adaptive-token2022',
+}
+
+
+def single_pool_amounts(quote, route, path, edge):
+    """Return ordered token identities and delivered atoms for one direct fill."""
+    snapshot = quote['snapshotRef']
+    block = snapshot['block']
+    solana = block['chain_key'].startswith('solana:')
+    tokens = path.get('tokens')
+    if (quote.get('chainKey') != block['chain_key'] or 'error' in quote
+            or len(quote['routes']) != 1 or len(path['edges']) != 1
+            or type(edge['zero_for_one']) is not bool
+            or not isinstance(tokens, list) or len(tokens) != 2 or tokens[0] == tokens[1]
+            or edge.get('to') != tokens[1] or edge.get('from_token', tokens[0]) != tokens[0]
+            or route.get('to', tokens[1]) != tokens[1]
+            or quote.get('sellToken', tokens[0]) != tokens[0] or quote.get('buyToken', tokens[1]) != tokens[1]
+            or not all(isinstance(v, str) and v.strip()
+                       for v in (*tokens, edge['pool_id'], block['hash']))
+            or type(block['number_or_slot']) is not int or block['number_or_slot'] <= 0
+            or snapshot.get('owner_service') != ('chain-parser-rust' if solana else 'chain-parser-go')
+            or not all(type(snapshot.get(key)) is int and snapshot[key] > 0
+                       for key in ('journal_seq', 'writer_epoch', 'canonical_epoch',
+                                   'online_generation', 'owner_assignment_version', 'schema_version'))
+            or not all(isinstance(snapshot.get(key), str) and len(snapshot[key]) == 64
+                       and all(c in '0123456789abcdef' for c in snapshot[key])
+                       for key in ('scope_hash', 'adapter_set_hash'))):
+        return ()
+    sold = quote.get('consumedIn' if quote['kind'] == 'EXACT_IN' else 'requiredSellAmount')
+    bought = quote.get('grossBuyAmount')
+    maximum = (1 << (64 if solana else 256)) - 1
+    if not all(isinstance(amount, str) and len(amount) <= 78 and amount.isascii()
+               and amount.isdecimal() and not amount.startswith('0') and int(amount) <= maximum
+               for amount in (sold, bought)):
+        return ()
+    if quote['kind'] == 'EXACT_IN':
+        if quote.get('sellAmount') != sold or quote.get('refund') != '0':
+            return ()
+    else:
+        target = quote.get('buyAmount')
+        if (path.get('amounts') != [sold, bought] or quote.get('consumedIn', sold) != sold
+                or target != path.get('target_output', bought) or not isinstance(target, str)
+                or not target.isascii() or not target.isdecimal() or target.startswith('0')
+                or len(target) > 78 or int(target) > int(bought)):
+            return ()
+    if any((item.get('amount_in'), item.get('amount_out')) != (sold, bought)
+           for item in (route, path)):
+        return ()
+    token0, token1 = tokens if edge['zero_for_one'] else reversed(tokens)
+    return token0, token1, sold, bought
 
 
 def verify_route_settlements(quote):
@@ -72,16 +131,20 @@ def verify_route_settlements(quote):
                 raise ValueError('invalid ExactOut intermediate surplus')
 
 
-def observed_quote_coverage(report, *, require_route_settlements=False):
+def observed_quote_coverage(report, *, require_route_settlements=False, include_matrix=False):
     coverage = set()
 
-    def visit(value, location=()):
+    def visit(value, location=(), successful=True):
         if isinstance(value, list):
             for index, item in enumerate(value):
-                visit(item, (*location, str(index)))
+                visit(item, (*location, str(index)), successful)
             return
         if not isinstance(value, dict):
             return
+        if 'http_status' in value and value['http_status'] != 200:
+            successful = False
+        if 'status' in value and 'body' in value and value['status'] != 200:
+            successful = False
         kind = value.get('kind')
         snapshot = value.get('snapshotRef')
         if kind in ('EXACT_IN', 'EXACT_OUT') and isinstance(snapshot, dict) and value.get('routes'):
@@ -95,15 +158,17 @@ def observed_quote_coverage(report, *, require_route_settlements=False):
                 path = route['path'] if kind == 'EXACT_IN' else route
                 protocols = tuple(sorted({edge['protocol'] for edge in path['edges']}))
                 for edge in path['edges']:
+                    amounts = single_pool_amounts(value, route, path, edge) if include_matrix and successful else ()
                     coverage.add((block['chain_key'], block['number_or_slot'], block['hash'],
                                   edge['pool_id'], edge['protocol'], kind, edge['zero_for_one'],
-                                  len(path['edges']), '/'.join(location), protocols, snapshot_digest))
+                                  len(path['edges']), '/'.join(location), protocols, snapshot_digest, amounts))
             return
         for name, item in value.items():
-            visit(item, (*location, name))
+            visit(item, (*location, name), successful)
 
     visit(report)
-    return [dict(zip(FIELDS, row)) for row in sorted(coverage)]
+    return [dict(zip(FIELDS + ('token0', 'token1', 'sold_atoms', 'bought_atoms'), (*row[:-1], *row[-1])))
+            for row in sorted(coverage)]
 
 
 def matches_profile(family, profile):
@@ -137,8 +202,33 @@ def complete_deployment_snapshots(observations):
             if all(direction in directions for direction in QUOTE_DIRECTIONS)]
 
 
+def same_snapshot_cells(chain, family, observations):
+    # Select one coherent group, never the union of the most complete groups.
+    groups = {}
+    for row in observations:
+        if (not row.get('sold_atoms') or not row.get('snapshot_ref_sha256')
+                or row['chain'] != chain or not matches_profile(family, row['protocol'])
+                or (family in SOLANA_FAMILIES and row['protocol'] not in SOLANA_SWAP_PROFILES)):
+            continue
+        key = tuple(row[field] for field in ('height', 'blockhash', 'snapshot_ref_sha256',
+                                            'protocol', 'pool_id', 'token0', 'token1'))
+        groups.setdefault(key, {}).setdefault((row['quote_kind'], row['zero_for_one']), row)
+    selected = groups[max(groups, key=lambda key: (len(groups[key]), key))] if groups else {}
+    cells = []
+    for kind, direction in QUOTE_DIRECTIONS:
+        row = selected.get((kind, direction))
+        cells.append({'chain': chain, 'planned_protocol': family, 'kind': kind,
+                      'zero_for_one': direction, 'observed': row is not None,
+                      'evidence': {key: row.get(key) for key in (
+                          'height', 'blockhash', 'snapshot_ref_sha256', 'protocol', 'pool_id',
+                          'token0', 'token1', 'sold_atoms', 'bought_atoms', 'report', 'report_location'
+                      )} if row else None})
+    return cells
+
+
 def summarize(targets, observations):
     rows = []
+    cells = []
     cross_protocol_combinations = []
     solana_native_routes = []
     deployments = []
@@ -167,6 +257,7 @@ def summarize(targets, observations):
             })
         for family in target['planned_protocols']:
             rows_for_family = [row for row in chain_rows if matches_profile(family, row['protocol'])]
+            cells.extend(same_snapshot_cells(chain, family, rows_for_family))
             cross_protocol_rows = [row for row in cross_protocol if matches_profile(family, row['protocol'])]
             configured_for_family = {profile for profile in configured_profiles
                                      if matches_profile(family, profile)}
@@ -213,7 +304,14 @@ def summarize(targets, observations):
                         for snapshot in complete_deployment_snapshots(pool_rows)
                     ],
                 })
+    observed = sum(cell['observed'] for cell in cells)
     return {'scope': 'OBSERVED_QUOTE_ROUTE_COVERAGE', 'combinations': rows,
+            'same_snapshot_matrix': {
+                'scope': 'SINGLE_POOL_QUOTE_COVERAGE_ONLY',
+                'independent_amount_parity_verified': False,
+                'expected_cells': len(cells), 'observed_cells': observed,
+                'complete': bool(cells) and observed == len(cells), 'cells': cells,
+            },
             'configured_deployments': deployments,
             'configured_deployment_coverage_complete': bool(deployments)
             and all(deployment['same_snapshot_bidirectional'] for deployment in deployments),
@@ -230,6 +328,8 @@ def summarize(targets, observations):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--require-same-snapshot-coverage', action='store_true',
+                        help='require both modes and directions on one direct pool and snapshot per family')
     parser.add_argument('reports', nargs='+', type=Path, help='preserved EVM window or Solana same-Bank reports')
     args = parser.parse_args()
     targets = json.loads((ROOT / 'integration/config/chain-targets.json').read_text())['targets']
@@ -255,14 +355,16 @@ def main():
 
                 rows = window_coverage(payload, payload['snapshot_ref']['block']['chain_key'])
             else:
-                rows = observed_quote_coverage(payload)
+                rows = observed_quote_coverage(payload, include_matrix=True)
         except (KeyError, TypeError, ValueError) as error:
             parser.error(f'invalid quote evidence in {path}: {error}')
         for row in rows:
             row['report'] = str(path)
         observations.extend(rows)
-    print(json.dumps(summarize(targets, observations), indent=2))
+    result = summarize(targets, observations)
+    print(json.dumps(result, indent=2))
+    return int(args.require_same_snapshot_coverage and not result['same_snapshot_matrix']['complete'])
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
