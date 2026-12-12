@@ -861,10 +861,42 @@ fn write_archive(path: std::ffi::OsString, value: &Value) {
 }
 
 async fn export_options(api: &Api, sample: &str) {
+    let options = get_json(api, "/v1/quote-options").await;
+    let mut details = Vec::new();
+    for chain in options["chains"].as_array().unwrap() {
+        for pool in chain["pools"].as_array().unwrap() {
+            let key = chain["chainKey"].as_str().unwrap();
+            let id = pool["poolId"].as_str().unwrap();
+            let view = chain["viewId"].as_str().unwrap();
+            let protocol = pool["protocolViewId"].as_str().unwrap();
+            let path =
+                format!("/v1/pools/{id}?chainKey={key}&viewId={view}&protocolViewId={protocol}");
+            let detail = get_json(api, &path).await;
+            for field in ["chainKey", "viewId", "graphVersion", "snapshotRef"] {
+                assert_eq!(detail[field], chain[field]);
+            }
+            for field in ["poolId", "protocolViewId", "available", "unavailableReason"] {
+                assert_eq!(detail[field], pool[field]);
+            }
+            let committed = api.replica.view(key).unwrap();
+            let source = committed.pools.iter().find(|p| p.pool_id == id).unwrap();
+            assert_eq!(detail["pool"], json!(source));
+            assert_eq!(detail["stateHash"], hash(source).unwrap());
+            details.push(detail);
+        }
+    }
+    assert_eq!(details.len(), 2, "{sample}");
+    if let Some(dir) = std::env::var_os("XONE_POOL_OUTPUT") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_archive(
+            dir.join(format!("{sample}.json")).into_os_string(),
+            &json!(details),
+        );
+    }
     if let Some(dir) = std::env::var_os("XONE_OPTIONS_OUTPUT") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let options = get_json(api, "/v1/quote-options").await;
         write_archive(
             dir.join(format!("{sample}.json")).into_os_string(),
             &options,

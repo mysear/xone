@@ -30,6 +30,14 @@ POST /v1/quote 接收camelCase字段：chainKey、kind=EXACT_IN、sellToken、bu
 
 仅选用 Pancake V2 拆单时，`quality.pathPolicy["pancake-v2"]` 为 `BSC_ORDERED_SINGLE_FACTORY_COMPLETE_SWAP_PATHS`。按返回的 `routes` 顺序成交，后续路线使用前序交换更新后的共享池余额和储备量。各路线的买入量之和等于目标量，所需输入之和不得超过 `maxSellAmount`。`unusedInputBudget` 表示尚未使用的输入额度。拆单不得重复同一路径。
 
+### 查询已提交的池状态
+
+`GET /v1/pools/{id}` 使用与报价相同的鉴权和限流。对池 ID 做 URL 编码，建议同时传入 `chainKey`。可用 `viewId` 和 `protocolViewId` 核对当前视图，两者都不能用于读取历史状态。参数不能重复、留空或包含未知字段。
+
+响应包含 `snapshotRef`、两个视图 ID、`graphVersion`、池对象 `pool` 及其 `stateHash`。`available` 表示当前路由图中存在该池的边。协议排除该池时可查看 `unavailableReason`。前端按原始 JSON 展示和复制，避免大整数精度损失。
+
+参数错误返回 400，未知链或池返回 404。跨链同名池返回 409 `POOL_ID_AMBIGUOUS`，请指定链。收到 409 `QUOTE_STATE_CHANGED` 时应刷新报价选项后重试。链未就绪、全链无可报价边或状态过期时返回 503。
+
 ### 查询链状态与组合报价能力
 
 `GET /v1/chains` 使用与报价相同的鉴权规则，按链返回本地报价视图的 `ready`、`head`、`snapshotRef`、池数量和各协议视图的能力。它不枚举单个池。`headScope` 为 `LOCAL_QUOTE_VIEW`，没有视图时 `head` 为空。已停用的视图可保留诊断信息，应先检查 `ready`。`configuredConfirmationTag` 是配置的确认策略。当前视图未携带独立最终性证据，`finality` 返回 `UNKNOWN`。

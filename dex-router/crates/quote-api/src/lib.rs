@@ -15,6 +15,7 @@ mod failure_fees;
 pub mod historical_quote;
 mod native_economics;
 mod objective_bounds;
+mod pool_state;
 mod preparation;
 pub mod price_publication;
 mod remote_checkpoint;
@@ -703,6 +704,7 @@ impl Api {
             .route("/v1/quote", post(quote))
             .route("/v1/quote-exact-out", post(exact_out::quote))
             .route("/v1/chains", get(chain_capabilities::chains))
+            .route("/v1/pools/{id}", get(pool_state::get_pool))
             .route("/v1/quote-options", get(quote_options))
             .route("/v1/quotes/{id}/build", post(build_transaction))
             .route("/v1/quotes/{id}/prepare", post(preparation::prepare))
@@ -2122,6 +2124,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PRICE_PUBLICATION_JOURNAL_REPLACED" => StatusCode::SERVICE_UNAVAILABLE,
         "BUDGET_EXHAUSTED" | "TRAVERSAL_BUDGET_EXHAUSTED" => StatusCode::GATEWAY_TIMEOUT,
         "SNAPSHOT_REORGED"
+        | "POOL_ID_AMBIGUOUS"
         | "QUOTE_EXPIRED"
         | "QUOTE_STATE_CHANGED"
         | "QUOTE_CLOCK_CHANGED"
@@ -2176,7 +2179,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         {
             StatusCode::UNPROCESSABLE_ENTITY
         }
-        "PREPARATION_NOT_FOUND" | "RECEIPT_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "PREPARATION_NOT_FOUND" | "RECEIPT_NOT_FOUND" | "CHAIN_NOT_FOUND" | "POOL_NOT_FOUND" => StatusCode::NOT_FOUND,
         "SUBMISSION_BUSY" | "SBF_SIMULATION_BUSY" => StatusCode::TOO_MANY_REQUESTS,
         code if code.starts_with("SIGNED_")
             || code.starts_with("WALLET_")

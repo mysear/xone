@@ -9,5 +9,13 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 
 /* Keep chain-specific controls hidden even when component rules set display. */
 [hidden] { display: none !important; }
+.pool-table button { padding: 6px 10px; }
+#poolSnapshot { margin: 16px 0; padding: 16px; background: #0b1429; border: 1px solid #344b79; border-radius: 12px; }
+#poolSnapshot .form-header { margin-bottom: 8px; }
+#poolSnapshot h3 { margin: 0; }
+#poolSnapshotStatus { font-size: 14px; overflow-wrap: anywhere; }
+#poolSnapshotSummary { white-space: pre-wrap; margin-top: 8px; }
+#poolSnapshotDetails summary { cursor: pointer; color: #7dd3fc; margin: 12px 0; }
+#poolSnapshotJson { overflow: auto; max-height: 22rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
 #evmFeeOptions { border: 1px solid var(--border, #2b3e62); border-radius: 12px; padding: 14px; margin: 0 0 14px; }
 #evmFeeOptions legend { padding: 0 6px; }

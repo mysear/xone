@@ -283,6 +283,12 @@ impl Graph {
         Ok(Self::default().update(pools)?.unwrap_or_default())
     }
 
+    /// Position in the snapshot used to build or update this graph, including
+    /// pools with no searchable edges. The order is shared on state-only updates.
+    pub fn pool_position(&self, pool_id: &str) -> Option<usize> {
+        self.pool_order.get_index_of(pool_id)
+    }
+
     /// Whether at least one searchable edge belongs to this pool.
     pub fn has_pool_edges(&self, pool_id: &str) -> bool {
         self.pool_sources.contains_key(pool_id)

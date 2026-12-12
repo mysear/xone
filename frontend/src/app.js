@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=combination-eligibility';
+import {quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pool-snapshot';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -65,16 +65,85 @@ function invalidate(message='输入或状态已变化，请重新计算') {
   $('resultHeading').textContent='兑换量估算';
   $('result').className='empty'; $('result').textContent=message; $('quoteTime').textContent='—';
 }
-async function request(path, options={}) {
+async function request(path, options={}, keepRaw=false) {
   const token=$('apiToken').value.trim();
   const response=await fetch(`${base()}${path}`, {...options, redirect:'error', headers:{...(token?{Authorization:`Bearer ${token}`} : {}), ...(options.body?{'Content-Type':'application/json'}:{}), ...options.headers}});
   const raw=await response.text(); let body;
   try {body=JSON.parse(raw);} catch {throw new Error(`Router 返回非 JSON 响应（HTTP ${response.status}）`);}
   if (!response.ok) throw new Error(body.error || body.message || `HTTP ${response.status}`);
-  return body;
+  return keepRaw ? {body, raw} : body;
 }
+let poolSelection = null;
+function closePoolSnapshot() {
+  poolSelection?.controller.abort();
+  poolSelection = null;
+  $('poolSnapshot').hidden = true;
+  $('poolSnapshotDetails').hidden = true;
+  $('poolSnapshotDetails').open = false;
+  for (const id of ['poolSnapshotStatus', 'poolSnapshotSummary', 'poolSnapshotJson']) $(id).textContent = '';
+}
+function selectedPoolIsCurrent() {
+  const c = chain();
+  const pool = c?.pools?.find(p => p.poolId === poolSelection.id);
+  return poolSnapshotPath(c, pool) === poolSelection.path &&
+    c.graphVersion === poolSelection.graphVersion && c.snapshotRef?.block?.hash === poolSelection.blockHash;
+}
+async function showPoolSnapshot(id) {
+  const c = chain();
+  const pool = c?.pools?.find(p => p.poolId === id);
+  const path = poolSnapshotPath(c, pool);
+  if (!path) return;
+  closePoolSnapshot();
+  const controller = new AbortController();
+  poolSelection = {id, path, controller, graphVersion:c.graphVersion, blockHash:c.snapshotRef?.block?.hash};
+  const current = () => poolSelection?.controller === controller && selectedPoolIsCurrent();
+  const panel = $('poolSnapshot');
+  panel.hidden = false;
+  $('poolSnapshotStatus').textContent = '正在读取 ' + id;
+  panel.scrollIntoView({block: 'nearest'});
+  const timeout = setTimeout(() => controller.abort(new DOMException('池快照请求超时', 'TimeoutError')), 10000);
+  try {
+    const {body, raw} = await request(path, {signal: controller.signal, cache: 'no-store'}, true);
+    if (!current()) return;
+    if (!poolSnapshotMatches(body, c, pool)) throw new Error('快照与当前池视图不一致');
+    $('poolSnapshotStatus').textContent = pool.protocol + ' · ' + id;
+    $('poolSnapshotSummary').textContent = [
+      snapshotView(body) + ' · ' + (body.available ? '可报价' : body.unavailableReason || '不可报价'),
+      '区块哈希 ' + body.snapshotRef.block.hash,
+      '池状态 SHA-256 ' + body.stateHash,
+    ].join('\n');
+    // Preserve the response verbatim, including u64 fields beyond JS safe integers.
+    $('poolSnapshotJson').textContent = raw;
+    $('poolSnapshotDetails').hidden = false;
+  } catch (e) {
+    if (current()) $('poolSnapshotStatus').textContent = '无法读取 ' + id + '（' + e.message + '）。请刷新链和池后重试。';
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+$('poolTable').addEventListener('click', event => {
+  const button = event.target.closest('button[data-pool-id]');
+  if (button) showPoolSnapshot(button.dataset.poolId);
+});
+$('poolSnapshotClose').addEventListener('click', closePoolSnapshot);
+for (const input of [apiBase, $('apiToken')]) input.addEventListener('input', closePoolSnapshot);
+$('poolSnapshotCopy').addEventListener('click', async () => {
+  const selection = poolSelection;
+  if (!selection || !selectedPoolIsCurrent() || $('poolSnapshotDetails').hidden) return;
+  let result = '已复制完整响应';
+  try {
+    await navigator.clipboard.writeText($('poolSnapshotJson').textContent);
+  } catch {
+    result = '复制失败，请手动选择下方 JSON';
+  }
+  if (selection === poolSelection) $('poolSnapshotStatus').textContent = selection.id + ' · ' + result;
+});
 function renderPools() {
   const c=chain(); const pools=c?.pools || [];
+  if (poolSelection && !selectedPoolIsCurrent()) closePoolSnapshot();
+  const snapshotButton = pool => poolSnapshotPath(c, pool)
+    ? `<button type="button" class="secondary" data-pool-id="${esc(pool.poolId)}" aria-controls="poolSnapshot" aria-label="查看 ${esc(pool.poolId)} 快照">查看快照</button>`
+    : '—';
   $('poolHeading').textContent=c?`${c.chainKey} 已发布池`:'Router 已发布池';
   $('poolCount').hidden=!c;
   $('poolCount').textContent=`${pools.filter(pool=>pool.available).length} / ${pools.length} 个可报价`;
@@ -87,7 +156,7 @@ function renderPools() {
     const combination = poolCombinationText(pool, c.chainKey);
     return esc(poolQuoteModes(pool)) + (combination ? `<br><small>${esc(combination)}</small>` : '');
   };
-  $('poolTable').innerHTML=pools.length?`<table><thead><tr><th>协议</th><th>Adapter</th><th>协议视图 / 能力</th><th>Token0</th><th>Token1</th><th>报价模式</th><th>状态</th><th>Pool</th></tr></thead><tbody>${pools.map(p=>`<tr><td>${esc(p.protocol)}</td><td>${esc(p.adapterVersion)}</td><td>${esc(p.protocolViewId||'—')}<br>${esc(p.capabilities?.modelVersion||'—')}<br>${esc((p.execution?.preparation||p.execution?.evmPreparation)?'可准备待签名交易':p.capabilities?.executionBlocker||'执行未接入')}</td><td>${esc(p.token0)}</td><td>${esc(p.token1)}</td><td>${modesCell(p)}</td><td>${esc(p.available?'可用':p.unavailableReason||'不可用')}</td><td>${esc(p.poolId)}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">当前链没有已发布池。</p>';
+  $('poolTable').innerHTML=pools.length?`<table><thead><tr><th>协议</th><th>池快照</th><th>Adapter</th><th>协议视图 / 能力</th><th>Token0</th><th>Token1</th><th>报价模式</th><th>状态</th><th>Pool</th></tr></thead><tbody>${pools.map(p=>`<tr><td>${esc(p.protocol)}</td><td>${snapshotButton(p)}</td><td>${esc(p.adapterVersion)}</td><td>${esc(p.protocolViewId||'—')}<br>${esc(p.capabilities?.modelVersion||'—')}<br>${esc((p.execution?.preparation||p.execution?.evmPreparation)?'可准备待签名交易':p.capabilities?.executionBlocker||'执行未接入')}</td><td>${esc(p.token0)}</td><td>${esc(p.token1)}</td><td>${modesCell(p)}</td><td>${esc(p.available?'可用':p.unavailableReason||'不可用')}</td><td>${esc(p.poolId)}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">当前链没有已发布池。</p>';
 }
 function modes() {
   const evm=chain()?.chainKey?.startsWith('evm:')===true;

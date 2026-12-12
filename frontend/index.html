@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>XONE Quote Playground</title>
-  <link rel="stylesheet" href="src/styles.css" />
+  <link rel="stylesheet" href="src/styles.css?v=pool-snapshot" />
 </head>
 <body>
   <main class="shell">
@@ -44,9 +44,22 @@
       <div class="form-header"><h2 id="poolHeading">Router 已发布池</h2><span id="poolCount" class="muted" hidden></span></div>
       <div id="chainSnapshot" class="details" hidden></div>
       <div id="chainVersion" class="details"></div>
+      <section id="poolSnapshot" hidden aria-labelledby="poolSnapshotTitle">
+        <div class="form-header">
+          <h3 id="poolSnapshotTitle">已提交池快照</h3>
+          <button id="poolSnapshotClose" type="button" class="secondary">关闭</button>
+        </div>
+        <div id="poolSnapshotStatus" role="status"></div>
+        <div id="poolSnapshotSummary" class="details"></div>
+        <details id="poolSnapshotDetails" hidden>
+          <summary>查看原始 JSON</summary>
+          <button id="poolSnapshotCopy" type="button" class="secondary">复制完整响应</button>
+          <pre id="poolSnapshotJson" tabindex="0"></pre>
+        </details>
+      </section>
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=solana-atomic-eligibility" type="module"></script>
+  <script src="src/app.js?v=pool-snapshot" type="module"></script>
 </body>
 </html>

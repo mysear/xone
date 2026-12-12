@@ -264,6 +264,37 @@ impl Replica {
         }
         Ok(v.clone())
     }
+    /// Resolve the ID against one cut of the published banks. A revoked bank
+    /// still counts for ambiguity, but can never supply the returned state.
+    /// A staged reorg record is not a published bank.
+    pub fn pool_view(
+        &self,
+        chain: Option<&str>,
+        pool_id: &str,
+    ) -> Result<(Arc<QuoteView>, usize)> {
+        let views = self.views.read().map_err(|_| err("STATE_LOCK_POISONED"))?;
+        let (view, position) = if let Some(chain) = chain {
+            if !self.owners.contains_key(chain) {
+                return Err(err("CHAIN_NOT_FOUND"));
+            }
+            let view = views.get(chain).ok_or_else(|| err("CHAIN_NOT_READY"))?;
+            (view, view.graph.pool_position(pool_id))
+        } else {
+            let mut matches = views.values().filter_map(|v| {
+                v.graph.pool_position(pool_id).map(|i| (v, Some(i)))
+            });
+            let found = matches.next().ok_or_else(|| err("POOL_NOT_FOUND"))?;
+            if matches.next().is_some() {
+                return Err(err("POOL_ID_AMBIGUOUS"));
+            }
+            found
+        };
+        if !view.is_valid() || view.graph.adjacency.is_empty() {
+            return Err(err("CHAIN_NOT_READY"));
+        }
+        let position = position.ok_or_else(|| err("POOL_NOT_FOUND"))?;
+        Ok((view.clone(), position))
+    }
     /// Last completely applied journal reference, including a non-ready barrier.
     /// This is a replay cursor, never proof that a quote scope is ready.
     pub fn last_reference(&self, chain: &str) -> Result<Option<SnapshotRef>> {

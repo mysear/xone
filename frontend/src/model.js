@@ -176,6 +176,29 @@ export function poolCombinationText(pool, chainKey) {
   if (modes.length) return `双地址 ExactOut 候选 · ${modes.join('、')}`;
   return `双地址 ExactOut 组合不可用 · ${combinationReasons.get(reason) || reason || '未满足组合条件'}`;
 }
+export function poolSnapshotPath(chain, pool) {
+  if (!chain?.ready || !chain.viewId || !chain.chainKey || !pool?.protocolViewId ||
+      !pool.poolId || pool.poolId === '.' || pool.poolId === '..') return null;
+  const query = new URLSearchParams({
+    chainKey: chain.chainKey, viewId: chain.viewId, protocolViewId: pool.protocolViewId,
+  });
+  return '/v1/pools/' + encodeURIComponent(pool.poolId) + '?' + query;
+}
+
+export function poolSnapshotMatches(data, chain, pool) {
+  const block = chain?.snapshotRef?.block;
+  const received = data?.snapshotRef?.block;
+  return !!poolSnapshotPath(chain, pool) && !!block?.hash &&
+    data?.chainKey === chain.chainKey && data.viewId === chain.viewId &&
+    data.protocolViewId === pool.protocolViewId && data.graphVersion === chain.graphVersion &&
+    data.poolId === pool.poolId && data.pool?.pool_id === pool.poolId &&
+    data.pool.chain_key === chain.chainKey && data.pool.protocol === pool.protocol &&
+    data.pool.adapter_version === pool.adapterVersion &&
+    received?.hash === block.hash && received.chain_key === chain.chainKey &&
+    received.number_or_slot === block.number_or_slot &&
+    /^[a-f0-9]{64}$/.test(data.stateHash);
+}
+
 export function snapshotView(q) {
   const b = q.snapshotRef?.block || {};
   return `${b.chain_key || b.chainKey || q.chainKey || '—'} / ${b.number_or_slot ?? b.numberOrSlot ?? '—'}`;

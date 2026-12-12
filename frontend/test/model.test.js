@@ -1,7 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {poolCombinationText} from '../src/model.js';
+import {poolCombinationText, poolSnapshotMatches, poolSnapshotPath} from '../src/model.js';
 import {positiveInteger,boundedInteger,routeView,estimateCandidatePools,snapshotView,snapshotHistoryGaps,snapshotTimestamp,escapeHtml,protocolBindingsMatch,singlePreparationPool,evmPreparationPools,evmPreparedSimulationAvailable,evmPreparedEvidenceMatches,evmFeeRequest} from '../src/model.js';
+test('pool lookups include explicit chain and view pins even for non-quotable pools', () => {
+  const chain = {chainKey:'evm:56', ready:true, viewId:'parent'};
+  const pool = {poolId:'a/b?c#d', protocolViewId:'model', available:false};
+  assert.equal(poolSnapshotPath(chain, pool),
+    '/v1/pools/a%2Fb%3Fc%23d?chainKey=evm%3A56&viewId=parent&protocolViewId=model');
+  assert.equal(poolSnapshotPath({...chain,ready:false},pool),null);
+  assert.equal(poolSnapshotPath(chain,{...pool,protocolViewId:null}),null);
+  assert.equal(poolSnapshotPath(chain,{...pool,poolId:'..'}),null);
+});
+
+test('pool response matches the selected pool, adapter, graph and committed block', () => {
+  const chain = {chainKey:'solana:localnet',ready:true,viewId:'parent',graphVersion:4,
+    snapshotRef:{block:{chain_key:'solana:localnet',number_or_slot:296,hash:'slot296'}}};
+  const pool = {poolId:'pair',protocolViewId:'child',protocol:'orca-whirlpools-static',adapterVersion:'v1'};
+  const body = {chainKey:chain.chainKey,poolId:pool.poolId,viewId:chain.viewId,
+    protocolViewId:pool.protocolViewId,graphVersion:4,snapshotRef:chain.snapshotRef,stateHash:'a'.repeat(64),
+    pool:{pool_id:pool.poolId,chain_key:chain.chainKey,protocol:pool.protocol,adapter_version:pool.adapterVersion}};
+  assert.ok(poolSnapshotMatches(body,chain,pool));
+  for (const field of ['chainKey','viewId','protocolViewId','graphVersion','snapshotRef','poolId','stateHash','pool']) {
+    assert.equal(poolSnapshotMatches({...body,[field]:null},chain,pool),false,field);
+  }
+  for (const field of Object.keys(body.pool)) {
+    assert.equal(poolSnapshotMatches({...body,pool:{...body.pool,[field]:'other'}},chain,pool),false,field);
+  }
+  for (const field of ['hash','number_or_slot','chain_key']) {
+    const snapshotRef = {block:{...chain.snapshotRef.block,[field]:'other'}};
+    assert.equal(poolSnapshotMatches({...body,snapshotRef},chain,pool),false,field);
+  }
+});
+
 test('raw amounts retain precision above Number.MAX_SAFE_INTEGER and reject decimal/exponent/overflow',()=>{
   assert.equal(positiveInteger('9007199254740993123456','数量'),'9007199254740993123456');assert.equal(positiveInteger('000123','数量'),'123');
   for(const v of ['0','-1','1e18','0.1','NaN','Infinity',' 10','1'.repeat(1000),(1n<<256n).toString()])assert.throws(()=>positiveInteger(v,'数量'));
