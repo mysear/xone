@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=single-build';
+import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-preparation';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -307,6 +307,18 @@ function makeRequest() {
   else body.sellAmount=positiveInteger($('amount').value,'卖出数量');
   return body;
 }
+function evmFees() {
+  return evmFeeRequest($('evmGasLimit').value,$('evmMaxFee').value,$('evmPriorityFee').value,$('evmFeeBudget').value);
+}
+async function checkEvmPreparation(prepared,q) {
+  const fields={...makeRequest(),caller:$('caller').value.trim(),recipient:$('recipient').value.trim(),
+    verification:$('quoteVerification').value};
+  if (!await evmPreparationMatches(prepared,q,fields,chain(),evmFees())) {
+    throw new Error('EVM交易准备与当前报价、账户或费用不一致');
+  }
+  validateQuoteView(q);
+  if (templateExpired(q)) throw new Error('EVM交易已过期，请重新检查');
+}
 function preparationAvailable(q=state.quote) {
   return Boolean(q&&(evmPreparationPools(q,chain()).length ||
     solanaAtomicPreparationAvailable(q,chain()) || singlePreparationPool(q,chain())?.execution?.preparation));
@@ -532,10 +544,16 @@ $('prepareButton').addEventListener('click',async()=>{
     let payload={createDestinationAta:$('createDestinationAta').checked,simulate:$('simulatePreparation').checked,wrapSourceSol:$('wrapSourceSol').checked,refundWrappedSource:$('refundWrappedSource').checked,unwrapDestinationSol:$('unwrapDestinationSol').checked}; if ($('sourceAccount').value.trim()) payload.sourceTokenAccount=$('sourceAccount').value.trim(); if ($('destinationAccount').value.trim()) payload.destinationTokenAccount=$('destinationAccount').value.trim();
     const evm=evmPreparationPools(q,chain()).length>0;
     const atomic=solanaAtomicPreparationAvailable(q,chain());
-    if(evm) payload=evmFeeRequest($('evmGasLimit').value,$('evmMaxFee').value,$('evmPriorityFee').value,$('evmFeeBudget').value);
+    if(evm) payload=evmFees();
     else if(atomic) payload={};
-    const prepared=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/${evm?'prepare-evm':'prepare'}`,{method:'POST',body:JSON.stringify(payload),signal:controller.signal});
+    const prepared=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/${evm?'prepare-evm':'prepare'}`,{
+      method:'POST',body:JSON.stringify(payload),signal:controller.signal,quoteChainKey:evm?q.chainKey:undefined
+    });
     if (!current()) return;
+    if (evm) {
+      await checkEvmPreparation(prepared,q);
+      if (!current() || state.quote!==q) return;
+    }
     if (Date.now()>=q.validity.expiresAtMs) throw new Error('QUOTE_EXPIRED');
     if (atomic && prepared.ready && !solanaAtomicPreparationMatches(prepared,q,caller)) {
       throw new Error('Solana 交易准备结果与当前报价路线不一致');
@@ -546,7 +564,8 @@ $('prepareButton').addEventListener('click',async()=>{
       : singlePreparationPool(q,chain())?.execution?.independentLocalSimulation!==true);
     if(evm) {
       $('independentButton').disabled=!prepared.ready||!evmPreparedSimulationAvailable(q,chain());
-      $('preparation').textContent=prepared.ready?`EVM账户检查通过 · 固定块 ${prepared.snapshotRef.block.number_or_slot} · 预计输入 ${prepared.requiredInput} 最小单位 · 最高网络费预留 ${prepared.maxNetworkFee} wei · nonce ${BigInt(prepared.transaction.nonce)} · 可下载待签名交易。可用时可执行本地独立模拟；链特定费用与生产资格仍待验证。`:`EVM资金条件未满足：${(prepared.blockers||[]).join(', ')}。授权或余额改变后请重新准备。`;
+      const limits=`预计输入 ${prepared.requiredInput} · 最高扣款 ${prepared.inputLimit} 最小单位 · 授权对象 ${prepared.callerApproval.spender}`;
+      $('preparation').textContent=prepared.ready?`EVM账户检查通过 · 固定块 ${prepared.snapshotRef.block.number_or_slot} · ${limits} · 最高网络费预留 ${prepared.maxNetworkFee} wei · nonce ${BigInt(prepared.transaction.nonce)} · 可下载待签名交易。链特定费用与生产资格仍待验证。`:`EVM资金条件未满足：${prepared.blockers.join(', ')}。\n${limits}。授权或余额改变后请重新准备。`;
       return;
     }
     const wrapText=prepared.wrapLamports && prepared.wrapLamports!=='0'?` · SOL包装 ${prepared.wrapLamports} lamports${prepared.sourceWsolRetained?' · 预计剩余 '+prepared.expectedResidualWsol+' WSOL最小单位，余额仍保留为WSOL':' · 未用资金通过本次临时账户关闭转回SOL'}`:'';
@@ -613,6 +632,15 @@ $('independentButton').addEventListener('click',async()=>{
       return;
     }
     const evm=q.chainKey?.startsWith('evm:');
+    if (evm) {
+      try {
+        await checkEvmPreparation(p,q);
+      } catch (e) {
+        if (current() && state.preparation===p) invalidateExecution(e.message);
+        return;
+      }
+      if (!current() || state.preparation!==p) return;
+    }
     const evidence=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/${evm?'simulate-evm':'simulate-independent'}`,{method:'POST',signal:state.independentAbort.signal});
     if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||state.preparation!==p)return;
     if(evm) {
@@ -620,6 +648,8 @@ $('independentButton').addEventListener('click',async()=>{
       const bytes=Uint8Array.from(p.unsignedTransaction.slice(2).match(/../g),value=>Number.parseInt(value,16));
       const unsignedHash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),value=>value.toString(16).padStart(2,'0')).join('');
       if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||state.preparation!==p)return;
+      if(templateExpired(q)){invalidateExecution('EVM交易已过期，请重新检查');return;}
+      validateQuoteView(q);
       if(!evmPreparedEvidenceMatches(q,p,evidence,unsignedHash))throw new Error('独立模拟证据与当前EVM交易不一致');
       state.independent=evidence;
       $('preparation').textContent+=` · 本地EVM独立执行通过，实际输入 ${evidence.outcome.actual_input_consumed} / 到账 ${evidence.outcome.actual_buy_amount}，执行费 ${evidence.fees.evmFeeWei} wei（给定银行，生产资格未开放）`;
@@ -632,8 +662,18 @@ $('independentButton').addEventListener('click',async()=>{
   finally{if(seq===state.quoteSeq&&preparationSeq===state.prepareSeq)$('independentButton').disabled=false;}
 });
 $('downloadButton').addEventListener('click',async()=>{
-  const template=state.transactionTemplate,q=state.quote;
-  if ((!state.preparation?.ready && !template) || !q) return;
+  const template=state.transactionTemplate,q=state.quote,prepared=state.preparation;
+  if ((!prepared?.ready && !template) || !q) return;
+  const evm=!template && q.chainKey.startsWith('evm:');
+  if (evm) {
+    try {
+      await checkEvmPreparation(prepared,q);
+      if (state.quote!==q || state.preparation!==prepared) return;
+    } catch (e) {
+      if (state.quote===q && state.preparation===prepared) invalidateExecution(e.message);
+      return;
+    }
+  }
   if (template) {
     try {
       const validateTemplate=templateValidator(q);
@@ -646,8 +686,8 @@ $('downloadButton').addEventListener('click',async()=>{
       return;
     }
   }
-  if (template?templateExpired(q):Date.now()>=q.validity.expiresAtMs) {invalidateExecution('交易报价已过期，请重新检查'); return;}
-  const payload=template?encodeTransactionTemplate(template):JSON.stringify(state.preparation,null,2);
+  if (template||evm?templateExpired(q):Date.now()>=q.validity.expiresAtMs) {invalidateExecution('交易报价已过期，请重新检查'); return;}
+  const payload=template||evm?encodeTransactionTemplate(template??prepared):JSON.stringify(prepared,null,2);
   const url=URL.createObjectURL(new Blob([payload],{type:'application/json'}));
   const a=document.createElement('a');
   a.href=url;a.download=`xone-${template?'template':'unsigned'}-${q.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);

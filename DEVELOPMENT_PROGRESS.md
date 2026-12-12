@@ -1614,6 +1614,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [报价服务](integration/artifacts/local/quote-round171.WP0h9c/areg171.log)11 组 211 项通过、10 项默认忽略。[前端测试](integration/artifacts/local/quote-round171.WP0h9c/ball171.log)62 项通过。原有 3 组浏览器检查曾将“获取交易报价”按钮可用判为可执行，改为实际获取带地址报价并核对未配置执行器时的下载、独立模拟、签名和提交限制。6 组浏览器回归共 118 项通过，另有 11 项 Python 网格与三服务契约通过。未验证真实 RPC 或签名广播，主网独立差分仍为 52/64。下一轮重点检查 EVM 账户准备与共享路线的执行承诺，解析现场验收后置。
 
+### 最佳兑换量第四十三轮（2026-12-13）
+
+[V2 固定块准备](dex-router/crates/quote-api/src/evm_preparation.rs)按 ExactOut 可扣上限检查余额和授权，保留预计扣款。补齐 Pancake V3 双向路由绑定。[页面](frontend/README.md#固定块-evm-待签名交易复验)在下载和模拟前核对费用、调用者、固定块、池状态、ABI 和待签名字节。独立验收发现重算外层摘要后仍可替换 V2 池摘要或提前资金观测时间，已绑定同一视图的全量池摘要并补齐时序检查。[五份样本](frontend/test/evm-preparation)与新导出一致，独立编码核对 5 份调用数据和 2 笔待签名交易，拒绝 100 个变异样本。
+
+[共享路线构建](dex-router/crates/quote-api/src/router_build.rs)区分最终选案与显式备选，分别披露模拟扣款授权和可扣上限授权。首轮共享前缀回放在检查重组前报价过期。错开编译后，保持原有效期，本地 Geth 前缀、后缀、路径图双向共 6 组各 7 场景通过。独立复算 12 份构建承诺，24 次重组拒绝和 [192 个前端不一致用例](integration/artifacts/local/quote-round172.jn9TsX/bvverified172.log)通过。
+
+[报价服务](integration/artifacts/local/quote-round172.jn9TsX/breg172.log)8 组 204 项通过、7 项忽略。[执行组件](integration/artifacts/local/quote-round172.jn9TsX/acomponent172.log)29 项通过、1 项忽略，另通过 95 项互操作、4 项 Python 检查。[前端](integration/artifacts/local/quote-round172.jn9TsX/ball171.log)67 项及浏览器 26、9、69、7 项通过。三服务契约及 11 项 Python 回归通过。Pancake V3 仅验证受控绑定与编码，OP 模板仅做本地单元核验。未签名或广播。主网独立差分仍为 52/64。下一轮按第二阶段退出条件核对剩余计算代码和 Solana 12 格的本地证据，解析现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

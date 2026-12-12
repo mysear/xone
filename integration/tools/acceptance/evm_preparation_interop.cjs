@@ -44,7 +44,11 @@ function check(file, exactOut) {
   assert(BigInt(tx.gas_limit) >= intrinsic);
   if (exactOut) {
     const original = originalCases.get(String(doc.case_id)); assert(original);
-    assert.equal(p.required_input, original.expected.required_input);
+    assert.equal(bound.plan.allocation.required_input, original.expected.required_input);
+    assert.equal(p.required_input, bound.plan.max_sell_amount);
+    assert.equal(wrapper.max_sell_amount, p.required_input);
+    assert(BigInt(original.expected.required_input) <= BigInt(p.required_input));
+    assert(BigInt(p.required_input) <= BigInt(original.max_input));
     assert.equal(wrapper.target_output, original.expected.recipient_delta);
     assert.equal(wrapper.unused_quoted_input_budget, original.expected.unused_input_budget);
     assert.deepEqual(bound.plan.allocation.routes[0].tokens, original.path);

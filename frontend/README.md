@@ -111,6 +111,19 @@ api:
 
 公开 `/build` 与 VERIFIED 的准入不因新增 `/prepare` 改变。准备结果只证明指定检查时刻的账户/消息满足本地模板条件，不证明交易会在将来的链状态中成交。
 
+### 固定块 EVM 待签名交易复验
+
+V2 ExactOut 的 `requiredInput` 是报价预计扣款，`inputLimit` 是可扣上限。准备交易时，余额和 `callerApproval.requiredInput` 均需覆盖上限。页面在下载和模拟前重新核对报价、路由、固定块账户与池状态、费用、ABI 和 EIP-1559 待签名字节。被阻断的准备结果不得含待签名交易。
+
+仓库内置五份受控样本，可直接运行 `node --test frontend/test/evm-preparation.test.js`。要使用当前 Rust 实现重新生成样本，在仓库根目录执行以下命令。V2 使用本地回环 RPC，Pancake V3 使用受控路由和池参数。命令无需私钥，不广播交易。
+
+```sh
+export XONE_API_EVM_PREPARATION_DIR="$(mktemp -d)"
+(cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --lib --test evm_preparation) &&
+  node --test frontend/test/evm-preparation.test.js
+unset XONE_API_EVM_PREPARATION_DIR
+```
+
 ### V4、Infinity 和 Curve NG 未签名交易模板
 
 只对当前报价视图已配置执行器的单池路线开放下载。Uniswap V4 和 Pancake Infinity CL、Bin 支持 ExactIn 与 ExactOut，Curve StableSwap NG 仅支持 ExactIn。前端从报价和池元数据重建合约调用，核对执行器、付款人、收款人、资产、限额、期限和费用。Curve NG 的买卖索引取自池的完整资产列表。

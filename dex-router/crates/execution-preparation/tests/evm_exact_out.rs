@@ -198,6 +198,42 @@ fn every_original_router_output_case_binds_complete_paths_and_uint256_preparatio
     assert!(wide >= 9);
 }
 #[test]
+fn exact_output_preparation_reserves_the_limit_without_overstating_the_quote() {
+    let doc = corpus();
+    let (p, pools, executor) = fixture(&doc["cases"][0], &doc);
+    let mut context = p.context.clone();
+    context.slippage_bps = 50;
+    let plan = exact_out::build(
+        &context,
+        &p.allocation,
+        &p.snapshot,
+        &p.economic_policy_hash,
+    )
+    .unwrap();
+    assert!(plan.max_sell_amount > plan.allocation.required_input);
+    let targets = std::slice::from_ref(&executor.target);
+    let bound = bind_v2_exact_out_execution(&plan, &pools, &executor, targets).unwrap();
+    let (mut observed, fees, now) = contexts(&bound);
+    let prepare = |funding: &FundingObservation| {
+        evm::prepare_exact_out(&bound, &pools, targets, funding, &fees, now)
+            .unwrap()
+            .preparation
+    };
+    observed.token_balance = plan.max_sell_amount.clone();
+    let limited = prepare(&observed);
+    assert_eq!(limited.blockers, ["EVM_APPROVAL_REQUIRED"]);
+    assert!(limited.unsigned_transaction.is_none());
+    observed.allowance = plan.max_sell_amount.clone();
+    let ready = prepare(&observed);
+    assert!(ready.ready);
+    assert_eq!(ready.required_input, plan.max_sell_amount);
+    observed.token_balance = plan.allocation.required_input.clone();
+    let short = prepare(&observed);
+    assert_eq!(short.blockers, ["INSUFFICIENT_EVM_TOKEN_BALANCE"]);
+    assert!(short.unsigned_transaction.is_none());
+}
+
+#[test]
 fn insufficient_actual_input_or_allowance_blocks_exact_output_wire() {
     let doc = corpus();
     let (p, pools, e) = fixture(&doc["cases"][0], &doc);

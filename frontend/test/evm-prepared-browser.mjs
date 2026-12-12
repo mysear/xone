@@ -57,7 +57,10 @@ try{
   const simulated=page.waitForResponse(r=>r.url().endsWith('/simulate-evm')&&r.request().method()==='POST');await page.click('#independentButton');const sr=await simulated;const evidence=await sr.json();assert.equal(sr.status(),200,JSON.stringify(evidence));
   assert.equal(evidence.apiPreparationHash,p.preparationHash);assert.equal(evidence.planHash,q.planHash);assert.equal(evidence.quoteViewId,q.quoteViewId);
   assert.equal(evidence.preparedExecution.unsigned_transaction_hash,sha(Buffer.from(p.unsignedTransaction.slice(2),'hex')));
-  assert.equal(evidence.outcome.actual_buy_amount,q.grossBuyAmount);assert.equal(evidence.outcome.actual_input_consumed,p.requiredInput);assert.equal(evidence.verified,false);
+  assert.equal(evidence.outcome.actual_buy_amount,q.grossBuyAmount);assert.equal(evidence.outcome.actual_input_consumed,q.consumedIn);assert.equal(evidence.verified,false);
+  assert.equal(p.requiredInput,q.consumedIn);
+  assert.equal(p.callerApproval.requiredInput,q.maxSellAmount??q.sellAmount);
+  assert.equal(p.inputLimit,p.callerApproval.requiredInput);
   await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('本地EVM独立执行通过'));report.checks.push(`${kind}_actual_wire_hash_balances_fees_and_browser_digest_agree`);
   assert(await page.locator('#walletSign').isDisabled());assert(await page.locator('#walletSubmit').isDisabled());assert(await page.locator('.wallet-panel').isHidden());report.checks.push(`${kind}_wallet_and_production_boundary_stays_closed`);
   await writeFile(path.join(output,`${kind}-evidence.json`),JSON.stringify(evidence,null,2)+'\n');await page.screenshot({path:path.join(output,`${kind}-desktop.png`),fullPage:true});

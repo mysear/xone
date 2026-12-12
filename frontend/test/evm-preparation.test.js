@@ -1,0 +1,123 @@
+// Produced by xone-quote-api/tests/evm_preparation with fixed loopback RPC.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {readFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
+import {hash} from './build-fixture.js';
+import {encodeTransactionTemplate,evmPreparationMatches,evmRouterBindingMatches,parseQuoteResponse} from '../src/model.js';
+
+const directory=process.env.XONE_API_EVM_PREPARATION_DIR;
+const change=n=>String(BigInt(n)+1n);
+const flip=hex=>hex.slice(0,-1)+(hex.endsWith('0')?'1':'0');
+
+async function load(tag) {
+  const name=tag+'.json';
+  const path=directory?resolve(directory,name):new URL('./evm-preparation/'+name,import.meta.url);
+  return parseQuoteResponse(await readFile(path,'utf8'));
+}
+
+for (const tag of ['pancake-exact-in','pancake-exact-out']) {
+  test(tag+' checks the router selector and every ABI word without RPC readiness',async()=>{
+    const {binding,quote,chain,request}=await load(tag);
+    assert.equal(await evmRouterBindingMatches(binding,quote,request,chain),true);
+    const original=binding.transaction.data;
+    assert.equal(original.length,10+8*64);
+    for(let i=9;i<original.length;i+=64) {
+      const changed=structuredClone(binding);
+      changed.transaction.data=flip(original.slice(0,i+1))+original.slice(i+1);
+      changed.binding_hash=hash({...changed,binding_hash:''});
+      assert.equal(await evmRouterBindingMatches(changed,quote,request,chain),false,'calldata nibble '+i);
+    }
+  });
+}
+
+// Recompute every public checksum after changing the preparation. The trust
+// anchors are still the quote, metadata, selected caller and user's fee caps.
+function rehash(p) {
+  const component=p.component.preparation??p.component;
+  const {binding_hash,...bound}=p.binding;
+  p.callerApproval.bindingHash=component.binding_hash=p.bindingHash=p.binding.binding_hash=hash(bound);
+  component.funding_observation_hash=hash(p.fundingObservation);
+  delete component.preparation_hash;
+  component.preparation_hash=hash(component);
+  if (p.component.preparation) {
+    delete p.component.exact_out_preparation_hash;
+    p.component.exact_out_preparation_hash=hash(p.component);
+  }
+  const rpc=p.rpcPreparation;
+  rpc.component=structuredClone(p.component);
+  rpc.rpc_observation.captureHash=hash(p.rpcObservations);
+  delete rpc.rpc_preparation_hash;
+  rpc.rpc_preparation_hash=hash(rpc);
+  delete p.preparationHash;
+  p.preparationHash=hash(p);
+}
+
+for (const tag of ['exact-in','exact-out','blocked']) {
+  test('EVM funded preparation '+tag+' independently binds fee limits and wire',async t=>{
+    const source=await load(tag);
+    const {quote,chain,request,fees,prepared}=source;
+    const matches=p=>evmPreparationMatches(p,quote,request,chain,fees);
+    assert.equal(prepared.ready,tag!=='blocked');
+    assert.equal(await matches(prepared),true);
+    assert.deepEqual(parseQuoteResponse(encodeTransactionTemplate(prepared)),prepared);
+    assert.equal(prepared.requiredInput,quote.consumedIn);
+    assert.equal(prepared.inputLimit,quote.maxSellAmount??quote.sellAmount);
+    const copy=structuredClone(prepared);
+    rehash(copy);
+    assert.deepEqual(copy,prepared);
+    let rejected=0;
+    async function reject(name,mutate) {
+      const p=structuredClone(prepared);
+      mutate(p,p.component.preparation??p.component);
+      rehash(p);
+      assert.notEqual(p.preparationHash,prepared.preparationHash,name);
+      assert.equal(await matches(p),false,name);
+      rejected++;
+    }
+    await reject('quote ID',p=>p.quoteId=flip(p.quoteId));
+    await reject('snapshot',p=>p.snapshotRef.block.hash=flip(p.snapshotRef.block.hash));
+    await reject('pool state',p=>p.binding.pool_state_hash=flip(p.binding.pool_state_hash));
+    const quoteTime=BigInt(quote.snapshotRef.block.timestamp_ms)+BigInt(quote.stateAgeMs);
+    await reject('before quote',p=>p.rpcPreparation.rpc_observation.observedAtMs=String(quoteTime-1n));
+    await reject('expired quote',p=>p.rpcPreparation.rpc_observation.observedAtMs=String(quote.validity.expiresAtMs));
+    await reject('execution',p=>p.executionBindingHash=flip(p.executionBindingHash));
+    await reject('fees',p=>p.costsHash=flip(p.costsHash));
+    await reject('recipient',p=>p.executorFee.recipient=request.recipient);
+    await reject('approval',p=>p.callerApproval.spender=request.recipient);
+    await reject('approval scope',p=>p.callerApproval.scope='CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT');
+    await reject('allowance observation',p=>p.fundingObservation.allowance=p.callerApproval.observedAllowance='1');
+    await reject('invented authority',p=>p.rpcPreparation.rpc_observation.consensusVerified=true);
+    await reject('caller code',p=>p.rpcObservations.find(row=>row.method==='eth_getCode' && row.params[0]===request.caller).result='0x01');
+    await reject('header changed',p=>p.rpcObservations.find(row=>row.result?.hash===p.snapshotRef.block.hash).result.timestamp='0x0');
+    await reject('code',p=>{const r=p.rpcObservations.find(row=>row.method==='eth_getCode' && row.params[0]===p.binding.executor.target && typeof row.result==='string');r.result=flip(r.result);});
+    await reject('amount',(p,c)=>c.required_input=p.callerApproval.requiredInput=p.inputLimit=change(p.inputLimit));
+    await reject('gas budget',p=>p.feeContext.max_network_fee=change(p.feeContext.max_network_fee));
+    await reject('fee reserve',(p,c)=>p.maxNetworkFee=c.max_network_fee=change(p.maxNetworkFee));
+    if (prepared.ready) {
+      await reject('wrong unsigned wire',(p,c)=>c.unsigned_transaction=p.unsignedTransaction=flip(p.unsignedTransaction));
+      await reject('extra signer',(p,c)=>p.requiredSigners=c.required_signers=[request.recipient]);
+      await reject('access list',(p,c)=>p.transaction.accessList=c.rpc_transaction.accessList=[{}]);
+      await reject('gas price',(p,c)=>{
+        c.transaction.max_fee_per_gas=p.feeContext.max_fee_per_gas=change(fees.max_fee_per_gas);
+        p.transaction.maxFeePerGas=c.rpc_transaction.maxFeePerGas='0x'+BigInt(p.feeContext.max_fee_per_gas).toString(16);
+      });
+      const original=prepared.transaction.data;
+      for (let i=9;i<original.length;i+=64) {
+        await reject('calldata nibble '+i,(p,c)=>{
+          const changed=flip(original.slice(0,i+1))+original.slice(i+1);
+          c.transaction.data=c.rpc_transaction.data=p.binding.transaction.data=p.transaction.data=changed;
+          p.unsignedTransaction=c.unsigned_transaction=p.unsignedTransaction.replace(original.slice(2),changed.slice(2));
+        });
+      }
+      if (tag==='exact-out') {
+        assert.notEqual(quote.maxSellAmount,quote.consumedIn);
+        await reject('funding only quoted input',(p,c)=>p.callerApproval.requiredInput=p.inputLimit=c.required_input=quote.consumedIn);
+      }
+    } else {
+      assert.equal(prepared.unsignedTransaction,null);
+      await reject('falsely ready',(p,c)=>{p.ready=c.ready=true;p.blockers=c.blockers=[];});
+    }
+    t.diagnostic(tag+' changed preparations rejected: '+rejected);
+  });
+}

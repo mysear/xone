@@ -106,6 +106,17 @@ impl<'a> BoundSwap<'a> {
     pub fn binding_hash(&self) -> &str {
         &self.binding_hash
     }
+    // The RPC adapter still verifies the full pool. Consumers can rebuild
+    // this commitment from the anchored pool digest without its tick ledger.
+    pub fn public_binding(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "context":self.context, "snapshot":self.snapshot, "plan_hash":self.plan_hash,
+            "pool_state_hash":hash(self.pool)?, "executor":self.executor,
+            "transaction":self.transaction, "token_code_sha256":self.token_code_sha256,
+            "required_input":self.required_input, "quoted_result":self.quoted_result,
+            "exact_out":self.exact_out, "binding_hash":self.binding_hash
+        }))
+    }
 }
 
 pub fn bind_exact_in<'a>(
@@ -263,7 +274,7 @@ fn bind<'a>(
             value: Amount::zero(),
         },
     };
-    bound.binding_hash = hash(&bound)?;
+    bound.binding_hash = hash(&bound.public_binding()?)?;
     Ok(bound)
 }
 

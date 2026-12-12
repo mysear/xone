@@ -20,6 +20,7 @@ mod pool_state;
 mod preparation;
 pub mod price_publication;
 mod remote_checkpoint;
+mod router_build;
 mod shared_candidates;
 mod signed_op_comparison;
 mod solana_simulation;
@@ -2555,7 +2556,9 @@ async fn build_transaction(
         if verified_router {
             response["independentExecutionVerified"] = true.into();
         }
-        response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
+        let current = load_simulation_quote(&api, &id)?;
+        router_build::finish(&current, &mut response, Some(&evidence), explicit_candidate)
+            .map_err(failure)?;
         return Ok(Json(response));
     }
     if op_shared.is_none() {
@@ -2643,7 +2646,8 @@ async fn build_transaction(
             response[field] = candidate_hash.into();
             response["sharedBasisPlanHash"] = basis;
         }
-        response["buildHash"] = xone_domain::hash(&response).map_err(failure)?.into();
+        router_build::finish(&current, &mut response, None, explicit_candidate)
+            .map_err(failure)?;
         return Ok(Json(response));
     }
     if api.exact_out_execution(&id).map_err(failure)? {
@@ -3467,6 +3471,10 @@ async fn quote_options(
                     "transactionBuildEndpoint":(v4_template || curve_ng_template || trident_template).then_some("/v1/quotes/{id}/build"),
                     "execution": {"evmIndependentLocalSimulation":evm_local || trident_local,"evmPreparation":evm_preparation,"evmPreparationEndpoint":if evm_preparation{Some("/v1/quotes/{id}/prepare-evm")}else{None},"quote": available, "preparation": available && capability.execution_preparation && !configured.rpc_urls.is_empty(), "unsignedPlan": available && capability.unsigned_transaction && !configured.rpc_urls.is_empty(), "rpcSimulation": available && capability.rpc_simulation && !configured.rpc_urls.is_empty(), "createDestinationAta":available && capability.account_creation && !configured.rpc_urls.is_empty(), "wrapSourceSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "unwrapDestinationSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "walletSubmission":wallet_submission,"receiptTracking":api.receipts.is_some(),"independentLocalSimulation":local_sbf,"simulation": false},
                 });
+                if evm_preparation {
+                    entry["execution"]["evmRouter"] =
+                        evm_preparation::describe_router(&api, pool).map_err(failure)?;
+                }
                 if estimate_only_quote_modes.contains(&"EXACT_OUT") {
                     if let Some(reason) = xone_routing::exact_out::missing_funded_state(pool) {
                         entry["estimateOnlyExactOutReason"] = reason.into();
@@ -3552,7 +3560,7 @@ async fn quote_options(
                 })
                 .collect::<Vec<_>>()
         });
-        chains.push(json!({
+        let mut chain = json!({
             "protocolViews":protocol_views,
             "chainKey": configured.key,
             "ownerService": configured.owner_service,
@@ -3564,7 +3572,16 @@ async fn quote_options(
             "protocols": protocols.into_iter().collect::<Vec<_>>(),
             "tokens": tokens.into_iter().collect::<Vec<_>>(),
             "pools": pools,
-        }));
+        });
+        if api.config.config.api.evm_preparation.contains_key(&configured.key) {
+            if let Some(v) = &view {
+                // Both Router02 bindings commit to the entire view, including excluded pools.
+                let mut ordered = v.pools.iter().collect::<Vec<_>>();
+                ordered.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
+                chain["evmPoolStateHash"] = hash(&ordered).map_err(failure)?.into();
+            }
+        }
+        chains.push(chain);
     }
     Ok(Json(json!({
         "protocolCatalog": xone_protocol_math::capabilities::catalog(),

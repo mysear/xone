@@ -172,15 +172,17 @@ test('EVM independent simulation requires every selected pool runtime and retain
  assert.equal(evmPreparedSimulationAvailable(q,{...chain,pools:[{...pool,execution:{evmPreparation:true}}]}),false);
  const hash='ab'.repeat(32);
  for(const kind of ['EXACT_IN','EXACT_OUT']){
-  const quote={...q,kind};
+  const quote={...q,kind,consumedIn:'3',...(kind==='EXACT_OUT'?{maxSellAmount:'4'}:{})};
   const inner={preparation_hash:'component'};
-  const p={ready:true,quoteViewId:'view',preparationHash:'api',rpcPreparation:{rpc_preparation_hash:'rpc'},requiredInput:'3',
+  const p={ready:true,quoteViewId:'view',preparationHash:'api',rpcPreparation:{rpc_preparation_hash:'rpc'},requiredInput:'3',inputLimit:quote.maxSellAmount??'3',
     component:kind==='EXACT_OUT'?{preparation:inner,exact_out_preparation_hash:'outer'}:inner};
   const simulation={verified:false,matches_plan:true,actual_input_consumed:'3',actual_buy_amount:'9'};
   const evidence={quoteKind:kind,quoteId:'q',planHash:'plan',quoteViewId:'view',apiPreparationHash:'api',rpcPreparationHash:'rpc',
-    verification:{success:true},verified:false,authority:'PROVIDED_LOCAL_STATE',fees:{chainFeeCompleteness:'LOCAL_EVM_ONLY'},
+    verification:{success:true},outcome:simulation,verified:false,authority:'PROVIDED_LOCAL_STATE',fees:{chainFeeCompleteness:'LOCAL_EVM_ONLY'},
     preparedExecution:{preparation_hash:'component',unsigned_transaction_hash:hash,exact_out_preparation_hash:'outer',simulation}};
   assert.equal(evmPreparedEvidenceMatches(quote,p,evidence,hash),true);
+  assert.equal(evmPreparedEvidenceMatches(quote,p,{...evidence,outcome:{...simulation,actual_input_consumed:'4'}},hash),false);
+  assert.equal(evmPreparedEvidenceMatches(quote,{...p,inputLimit:'5'},evidence,hash),false);
   for(const field of ['quoteId','quoteViewId','apiPreparationHash','rpcPreparationHash']){
    assert.equal(evmPreparedEvidenceMatches(quote,p,{...evidence,[field]:'other'},hash),false);
   }

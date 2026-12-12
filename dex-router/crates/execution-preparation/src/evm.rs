@@ -362,7 +362,9 @@ pub fn prepare_exact_out(
         &p.plan_hash,
         &bound.binding_hash,
         &bound.transaction,
-        &p.allocation.required_input,
+        // Router02 may pull up to amountInMax when execution differs from
+        // the pinned quote. Reserve that limit without changing the quote.
+        &p.max_sell_amount,
         observed,
         fees,
         now_ms,

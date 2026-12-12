@@ -16,6 +16,39 @@ from native_valuation_http import prepare
 from native_valuation_vectors import digest
 
 
+def audit_router_build(quote, built, selected):
+    tx = built['transaction']
+    escrow = built['approvalForMaximumInput']
+    observed = built['costs']['callerApproval']
+    # Shared prefix, suffix and DAG encode the maximum debit in different slots.
+    slot = {'e433d66a': 2, '5dcfea7f': 1, '312028a8': 1, '6dce4fca': 4}.get(tx['data'][2:10])
+    maximum = quote.get('maxSellAmount', quote.get('sellAmount'))
+    if slot is not None:
+        encoded = str(int(tx['data'][10 + 64 * slot:10 + 64 * (slot + 1)], 16))
+        if selected:
+            require(encoded == maximum, 'selected shared call has the wrong payment limit')
+        maximum = encoded
+    require(built['transactionCommitment'] == digest([tx, built['transactionContext']])
+            and built['expiresAtMs'] == quote['validity']['expiresAtMs']
+            and built['quoteKind'] == quote['kind']
+            and escrow['token'] == quote['executionBinding']['sellToken']
+            and escrow['owner'] == tx['from'] == quote['executionBinding']['caller']
+            and escrow['spender'] == tx['to']
+            and escrow['bindingHash'] == built['bindingHash']
+            and escrow['observedAllowance'] == observed['observedAllowance']
+            and escrow['requiredInput'] == maximum
+            and escrow['status'] == ('SUFFICIENT' if int(escrow['observedAllowance']) >= int(maximum)
+                                     else 'APPROVAL_REQUIRED'), 'incorrect router transaction or approval limit')
+    if selected:
+        require(built['executionScope'] == 'SELECTED_QUOTE'
+                and built['executionBindingHash'] == quote['executionBindingHash']
+                and built['costsHash'] == digest(quote['costs']), 'selected quote identity missing')
+    else:
+        require(built['executionScope'] == 'EXPLICIT_SHARED_CANDIDATE'
+                and 'executionBindingHash' not in built and 'costsHash' not in built,
+                'explicit candidate mislabeled as the selected quote')
+
+
 def audit_execution_binding(request, quote, pools):
     """Use the actual winning routes, never the pre-selection ordered basis."""
     by_id = {p['pool_id']: p for p in pools}
@@ -800,6 +833,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             build_request = {candidate_field: candidate['candidateHash']}
             status, built = post(build_path, build_request)
             require(status == 200, str(built))
+            audit_router_build(quote, built, False)
             for field in ('quoteId', 'quoteViewId', 'planHash', 'snapshotRef', candidate_field,
                           'bindingHash', 'bundleHash', 'transaction', 'transactionContext', 'costs', 'authority'):
                 require(built[field] == replay[field], 'build evidence mismatch for ' + field)
@@ -825,6 +859,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and selected_build['bindingHash'] == chosen['bindingHash']
                             and selected_build['simulationEvidenceHash'] == digest(selected_replay), str(selected_build))
                     if quote.get('executionSelectionHash'):
+                        audit_router_build(quote, selected_build, True)
                         status, default_replay = post(path, {})
                         require(status == 200 and default_replay == selected_replay, str(default_replay))
                         status, default_build = post(build_path, {})
@@ -889,6 +924,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         and verified_build['requiresSignature']
                         and not any(verified_build[field] for field in ('ready', 'signed', 'submitted')),
                         str(verified_build))
+                audit_router_build(verified, verified_build, True)
                 verified_simulate_path = f"/v1/quotes/{verified['quoteId']}/simulate"
                 status, verified_simulation = post(verified_simulate_path, {})
                 require(status == 200 and verified_simulation.get('executionSelectionHash') == selection_hash

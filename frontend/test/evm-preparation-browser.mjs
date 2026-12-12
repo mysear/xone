@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import {hash} from './build-fixture.js';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const output=process.env.XONE_EVM_RPC_BROWSER_OUTPUT||path.join(root,'integration/artifacts/local/evm-rpc-browser');
@@ -117,6 +118,32 @@ try{
   const downloaded=page.waitForEvent('download');await page.click('#downloadButton');const download=await downloaded;const destination=path.join(output,`${kind}-download.json`);await download.saveAs(destination);assert.deepEqual(JSON.parse(await readFile(destination,'utf8')),prep);report.checks.push(`${kind}_download_preserves_rpc_and_unsigned_commitments`);
   await writeFile(path.join(output,`${kind}-preparation.json`),JSON.stringify(prep,null,2)+'\n');
   await page.screenshot({path:path.join(output,`${kind}-complete.png`),fullPage:true});
+  const changeWire=async route=>{
+    if(route.request().method()!=='POST')return route.continue();
+    const response=await route.fetch(),p=await response.json();
+    assert.equal(p.ready,true);
+    const component=p.component.preparation??p.component;
+    component.unsigned_transaction=p.unsignedTransaction=p.unsignedTransaction.slice(0,-2)+'80';
+    delete component.preparation_hash;
+    component.preparation_hash=hash(component);
+    if (p.component.preparation) {
+      delete p.component.exact_out_preparation_hash;
+      p.component.exact_out_preparation_hash=hash(p.component);
+    }
+    p.rpcPreparation.component=p.component;
+    delete p.rpcPreparation.rpc_preparation_hash;
+    p.rpcPreparation.rpc_preparation_hash=hash(p.rpcPreparation);
+    delete p.preparationHash;
+    p.preparationHash=hash(p);
+    return route.fulfill({response,json:p});
+  };
+  await page.route('**/prepare-evm',changeWire);
+  await page.click('#prepareButton');
+  await page.locator('#preparation').filter({hasText:'EVM交易准备与当前报价、账户或费用不一致'}).waitFor();
+  assert(await page.isDisabled('#downloadButton'));
+  assert(await page.isDisabled('#independentButton'));
+  await page.unroute('**/prepare-evm',changeWire);
+  report.checks.push(kind+'_rehashed_unsigned_wire_rejected');
   // The response with an altered digest must not reach transaction preparation.
   const changedBinding=route=>route.request().method()==='POST'
     ? route.fulfill({status:200,headers:{'access-control-allow-origin':origin},json:{...q,executionBindingHash:'0'.repeat(64)}})

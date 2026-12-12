@@ -4,6 +4,8 @@ use xone_execution_plan::{
     bind_v2_exact_out_execution, bind_v2_execution, pancake_v3, ExecutorIdentity,
 };
 use xone_execution_preparation::evm_rpc::{self, Bound, Request, RpcConfig};
+#[cfg(test)]
+mod tests;
 #[derive(Clone)]
 pub(super) struct Prepared {
     pub hash: String,
@@ -39,7 +41,7 @@ impl Prepared {
 }
 fn current(api: &Api, view: &QuoteView, context: &Context) -> Result<()> {
     api.check_view(view)?;
-    if now_ms() >= context.deadline_ms {
+    if now_ms() / 1000 >= context.deadline_ms / 1000 {
         return Err(err("QUOTE_EXPIRED"));
     }
     if api.replica.view(&context.chain_key)?.view_id != view.view_id {
@@ -47,6 +49,46 @@ fn current(api: &Api, view: &QuoteView, context: &Context) -> Result<()> {
     }
     Ok(())
 }
+fn router_identity(declared: &xone_config::EvmPreparationConfig) -> ExecutorIdentity {
+    ExecutorIdentity {
+        target: declared.router.clone(),
+        code_sha256: declared.router_code_sha256.clone(),
+        factory: declared.factory.clone(),
+        factory_code_sha256: declared.factory_code_sha256.clone(),
+        adapter_version: "uniswap-v2-router02/1.1.0-beta.0".into(),
+    }
+}
+
+pub(super) fn describe_router(api: &Api, pool: &Pool) -> Result<Value> {
+    let settings = &api.config.config.api;
+    let missing = || err("EVM_PREPARATION_NOT_CONFIGURED");
+    let pancake = pool.protocol == pancake_v3::PROFILE;
+    let (executor, tokens) = if pancake {
+        let config = settings
+            .pancake_v3_preparation
+            .as_ref()
+            .ok_or_else(missing)?;
+        (pancake_v3::executor(), &config.token_code_sha256)
+    } else {
+        let config = settings
+            .evm_preparation
+            .get(&pool.chain_key)
+            .ok_or_else(missing)?;
+        (router_identity(config), &config.token_code_sha256)
+    };
+    let mut meta = json!({
+        "executor":executor,"feeNumerator":pool.fee_numerator,
+        "tokenCodeSha256":{
+            (pool.token0.as_str()):tokens.get(&pool.token0).ok_or_else(missing)?,
+            (pool.token1.as_str()):tokens.get(&pool.token1).ok_or_else(missing)?,
+        }
+    });
+    if pancake {
+        meta["pancakePoolHash"] = hash(pool)?.into();
+    }
+    Ok(meta)
+}
+
 fn config(api: &Api, chain: &str, pancake: bool) -> Result<RpcConfig> {
     let chain = api
         .config
@@ -75,13 +117,7 @@ fn config(api: &Api, chain: &str, pancake: bool) -> Result<RpcConfig> {
             .get(&chain.key)
             .ok_or_else(|| err("EVM_PREPARATION_NOT_CONFIGURED"))?;
         (
-            ExecutorIdentity {
-                target: declared.router.clone(),
-                code_sha256: declared.router_code_sha256.clone(),
-                factory: declared.factory.clone(),
-                factory_code_sha256: declared.factory_code_sha256.clone(),
-                adapter_version: "uniswap-v2-router02/1.1.0-beta.0".into(),
-            },
+            router_identity(declared),
             &declared.token_code_sha256,
             declared.timeout_ms,
             declared.max_calls,
@@ -151,29 +187,41 @@ pub(super) async fn prepare(
         .await
         .map_err(failure)?;
     let allowed = std::slice::from_ref(&cfg.executor.target);
-    let capture = match &selected {
+    let (binding, capture) = match &selected {
         local_simulation::Selection::ExactIn(c) if pancake => {
             let bound = pancake_v3::bind_exact_in(&c.plan, &view.pools, &cfg.token_code_sha256)
                 .map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await
+            (
+                bound.public_binding().map_err(failure)?,
+                evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await,
+            )
         }
         local_simulation::Selection::ExactOut(c) if pancake => {
             let bound = pancake_v3::bind_exact_out(&c.plan, &view.pools, &cfg.token_code_sha256)
                 .map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await
+            (
+                bound.public_binding().map_err(failure)?,
+                evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await,
+            )
         }
         local_simulation::Selection::ExactIn(c) => {
             let bound =
                 bind_v2_execution(&c.plan, &view.pools, &cfg.executor, allowed).map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::ExactIn(&bound), &view.pools, request).await
+            (
+                json!(bound),
+                evm_rpc::prepare(&cfg, Bound::ExactIn(&bound), &view.pools, request).await,
+            )
         }
         local_simulation::Selection::ExactOut(c) => {
             let bound = bind_v2_exact_out_execution(&c.plan, &view.pools, &cfg.executor, allowed)
                 .map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::ExactOut(&bound), &view.pools, request).await
+            (
+                json!(bound),
+                evm_rpc::prepare(&cfg, Bound::ExactOut(&bound), &view.pools, request).await,
+            )
         }
-    }
-    .map_err(failure)?;
+    };
+    let capture = capture.map_err(failure)?;
     api.check_cached_state_policy(view, quote, deadline)
         .await
         .map_err(failure)?;
@@ -183,15 +231,31 @@ pub(super) async fn prepare(
     } else {
         &capture.result["component"]
     };
+    let limit = if kind == "EXACT_OUT" {
+        &quote["maxSellAmount"]
+    } else {
+        &quote["sellAmount"]
+    };
     if component["plan_hash"] != quote["planHash"]
         || component["snapshot_hash"] != hash(&view.reference).map_err(failure)?
+        || component["binding_hash"] != binding["binding_hash"]
+        || component["required_input"] != *limit
+        || component["funding_observation_hash"] != hash(&capture.funding).map_err(failure)?
+        || capture.funding.spender != cfg.executor.target
+        || quote["refund"] != "0"
+        || (component["ready"] == true
+            && component["transaction"]["data"] != binding["transaction"]["data"])
     {
         return Err(failure(err("PREPARATION_EVM_OBSERVATION_BINDING")));
     }
     let mut result = json!({"schemaVersion":1,"quoteId":id,"quoteKind":kind,"quoteViewId":view.view_id,
         "snapshotRef":view.reference,"ready":component["ready"],"blockers":component["blockers"],
         "unsignedTransaction":component["unsigned_transaction"],"transaction":component["rpc_transaction"],
-        "requiredInput":component["required_input"],"maxNetworkFee":component["max_network_fee"],
+        "planHash":quote["planHash"],"executionBindingHash":quote["executionBindingHash"],
+        "costsHash":quote["executionBinding"]["costsHash"],"executionAdapterVersion":cfg.executor.adapter_version,
+        "bindingHash":component["binding_hash"],"binding":binding,"executorFee":{"amount":"0","recipient":null},
+        "fundingObservation":capture.funding,"feeContext":capture.fees,
+        "requiredInput":quote["consumedIn"],"inputLimit":limit,"maxNetworkFee":component["max_network_fee"],
         "requiredSigners":component["required_signers"],"component":capture.result["component"],"rpcPreparation":capture.result,
         "rpcObservations":capture.observations,"signed":false,"submitted":false,
         "independentExecutionVerified":false,"chainFeesComplete":false,"productionReady":false});
@@ -209,6 +273,7 @@ pub(super) async fn prepare(
             .ok_or_else(|| failure(err("PREPARATION_EVM_OBSERVATION_BINDING")))?,
         "CONFIGURED_RPC_OBSERVATION",
     );
+    result["callerApproval"]["scope"] = "CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT".into();
     result["preparationHash"] = hash(&result).map_err(failure)?.into();
     current(&api, view, context).map_err(failure)?;
     // The independent execution worker only accepts the Router02 preparation.

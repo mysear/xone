@@ -8,6 +8,69 @@ use bank::{setup, source};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use xone_quote_api::Api;
+
+async fn capture(api: &Api, name: &str, request: &Value, quote: &Value, prepared: &Value) {
+    let limit = if quote["kind"] == "EXACT_OUT" {
+        &quote["maxSellAmount"]
+    } else {
+        &quote["sellAmount"]
+    };
+    assert_eq!(prepared["inputLimit"], *limit);
+    assert_eq!(prepared["requiredInput"], quote["consumedIn"]);
+    assert_eq!(prepared["callerApproval"]["requiredInput"], *limit);
+    assert_eq!(
+        prepared["callerApproval"]["scope"],
+        "CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT"
+    );
+    assert_eq!(prepared["bindingHash"], prepared["binding"]["binding_hash"]);
+    assert_eq!(
+        prepared["executionBindingHash"],
+        quote["executionBindingHash"]
+    );
+    assert_eq!(
+        prepared["costsHash"],
+        xone_domain::hash(&quote["costs"]).unwrap()
+    );
+    assert_eq!(
+        prepared["executorFee"],
+        json!({"amount":"0","recipient":null})
+    );
+    let response = api
+        .handler()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/quote-options")
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let options: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let chain = &options["chains"][0];
+    assert_eq!(chain["viewId"], quote["quoteViewId"]);
+    assert_eq!(
+        chain["evmPoolStateHash"],
+        prepared["binding"]["pool_state_hash"]
+    );
+    assert_eq!(
+        chain["pools"][0]["execution"]["evmRouter"]["executor"],
+        prepared["binding"]["executor"]
+    );
+    if let Some(dir) = std::env::var_os("XONE_API_EVM_PREPARATION_DIR") {
+        let path = std::path::PathBuf::from(dir).join(format!("{name}.json"));
+        serde_json::to_writer(
+            std::fs::File::create_new(path).unwrap(),
+            &json!({
+                "chain":chain, "request":request, "quote":quote, "prepared":prepared,
+                "fees":source::request(), "caller":request["caller"]
+            }),
+        )
+        .unwrap();
+    }
+}
 async fn call(api: &Api, id: &str, payload: Value, authorized: bool) -> (StatusCode, Value) {
     let mut request = Request::builder()
         .method("POST")
@@ -34,7 +97,7 @@ async fn call(api: &Api, id: &str, payload: Value, authorized: bool) -> (StatusC
 async fn explicit_evm_preparation_binds_quote_view_and_downloadable_wire() {
     let (api, _, request, observations, task) = setup("ready").await;
     let q = api
-        .quote(serde_json::from_value(request).unwrap())
+        .quote(serde_json::from_value(request.clone()).unwrap())
         .await
         .unwrap();
     let payload = serde_json::to_value(source::request()).unwrap();
@@ -42,6 +105,7 @@ async fn explicit_evm_preparation_binds_quote_view_and_downloadable_wire() {
     task.abort();
     assert_eq!(status, StatusCode::OK, "{p}");
     assert_eq!(p["ready"], true);
+    capture(&api, "exact-in", &request, &q, &p).await;
     assert_eq!(p["callerApproval"]["status"], "SUFFICIENT");
     assert_eq!(p["callerApproval"]["additionalApprovalNative"], "0");
     assert_eq!(
@@ -187,7 +251,7 @@ async fn evm_rpc_rejection_and_funding_blockers_preserve_api_semantics() {
     ] {
         let (api, _, request, _, task) = setup(mode).await;
         let q = api
-            .quote(serde_json::from_value(request).unwrap())
+            .quote(serde_json::from_value(request.clone()).unwrap())
             .await
             .unwrap();
         let (status, p) = call(
@@ -202,6 +266,7 @@ async fn evm_rpc_rejection_and_funding_blockers_preserve_api_semantics() {
             assert_eq!(status, StatusCode::OK, "{p}");
             assert_eq!(p["ready"], false);
             if mode == "allowance" {
+                capture(&api, "blocked", &request, &q, &p).await;
                 assert_eq!(p["callerApproval"]["status"], "APPROVAL_REQUIRED");
                 assert_eq!(p["callerApproval"]["observedAllowance"], "0");
                 assert!(p["callerApproval"]["additionalApprovalNative"].is_null());
@@ -223,10 +288,10 @@ async fn exact_output_preparation_uses_its_own_target_and_maximum_input() {
         .unwrap();
     request["kind"] = "EXACT_OUT".into();
     request["buyAmount"] = q["grossBuyAmount"].clone();
-    request["maxSellAmount"] = q["sellAmount"].clone();
+    request["maxSellAmount"] = format!("{}0", q["sellAmount"].as_str().unwrap()).into();
     request.as_object_mut().unwrap().remove("sellAmount");
     let quote = api
-        .quote_exact_out(serde_json::from_value(request).unwrap())
+        .quote_exact_out(serde_json::from_value(request.clone()).unwrap())
         .await
         .unwrap();
     let (status, p) = call(
@@ -239,10 +304,14 @@ async fn exact_output_preparation_uses_its_own_target_and_maximum_input() {
     task.abort();
     assert_eq!(status, StatusCode::OK, "{p}");
     assert_eq!(p["quoteKind"], "EXACT_OUT");
+    assert!(quote["maxSellAmount"] != quote["requiredSellAmount"]);
+    assert_eq!(p["ready"], true);
+    assert_eq!(p["requiredInput"], quote["requiredSellAmount"]);
     assert_eq!(
-        p["callerApproval"]["requiredInput"],
-        quote["requiredSellAmount"]
+        p["component"]["preparation"]["required_input"],
+        quote["maxSellAmount"]
     );
+    capture(&api, "exact-out", &request, &quote, &p).await;
     let _: xone_execution_preparation::evm::ExactOutPreparation =
         serde_json::from_value(p["component"].clone()).unwrap();
     let mut component = p["component"].clone();
