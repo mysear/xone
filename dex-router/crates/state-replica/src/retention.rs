@@ -4,7 +4,7 @@
 use super::{QuoteView, Replica};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     io::{self, Write},
     mem::size_of,
     sync::{Arc, Weak},
@@ -116,33 +116,32 @@ impl QuoteView {
 
     pub(super) fn shared(mut self, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         self.share_pools(previous.map(Arc::as_ref))?;
-        self.estimated.graph = if let Some(old) =
-            previous.filter(|v| Arc::ptr_eq(&v.graph, &self.graph))
-        {
-            old.estimated.graph
-        } else {
-            // Count both adjacency directions, including the incoming
-            // source token. Different graphs can share individual lists;
-            // charging both in that case errs on the side of admission safety.
-            let mut bytes = size_of::<Graph>()
-                .saturating_add(self.graph.estimated_pool_index_bytes())
-                .saturating_add(encoded(&self.graph.excluded_pools)?);
-            for (token, edges) in &self.graph.adjacency {
-                let outgoing = edges
-                    .capacity()
-                    .saturating_mul(size_of::<Edge>())
-                    .saturating_add(encoded(edges.as_ref())?);
-                bytes = bytes
-                    .saturating_add(outgoing.saturating_mul(2))
-                    .saturating_add(token.len())
-                    .saturating_add(
-                        edges
-                            .len()
-                            .saturating_mul(size_of::<String>() + token.len()),
-                    );
-            }
-            bytes
-        };
+        self.estimated.graph =
+            if let Some(old) = previous.filter(|v| Arc::ptr_eq(&v.graph, &self.graph)) {
+                old.estimated.graph
+            } else {
+                // Count both adjacency directions, including the incoming
+                // source token. Different graphs can share individual lists;
+                // charging both in that case errs on the side of admission safety.
+                let mut bytes = size_of::<Graph>()
+                    .saturating_add(self.graph.estimated_pool_index_bytes())
+                    .saturating_add(encoded(&self.graph.excluded_pools)?);
+                for (token, edges) in &self.graph.adjacency {
+                    let outgoing = edges
+                        .capacity()
+                        .saturating_mul(size_of::<Edge>())
+                        .saturating_add(encoded(edges.as_ref())?);
+                    bytes = bytes
+                        .saturating_add(outgoing.saturating_mul(2))
+                        .saturating_add(token.len())
+                        .saturating_add(
+                            edges
+                                .len()
+                                .saturating_mul(size_of::<String>() + token.len()),
+                        );
+                }
+                bytes
+            };
         self.estimated.metadata = size_of::<Self>().saturating_add(encoded(&(
             &self.reference,
             &self.view_id,
@@ -158,95 +157,188 @@ impl QuoteView {
 
 #[derive(Default)]
 pub(super) struct Retained {
-    readers: Vec<Weak<QuoteView>>,
+    readers: Vec<Reader>,
+    chains: BTreeMap<String, ChainUsage>,
+    total_bytes: usize,
     rejected: BTreeMap<String, usize>,
     total_rejected: usize,
 }
 
-#[derive(Default)]
-struct Usage {
-    chains: BTreeMap<String, ChainUsage>,
-    total_views: usize,
-    total_bytes: usize,
+// No strong references to the quoted view, graph or bank. Allocation addresses
+// below are opaque bookkeeping keys, never dereferenced. A dead reader can only
+// debit its original entries. Before comparing a new allocation we pin the new
+// head and sweep *all* expired readers under the ledger lock. An old allocation
+// live at that sweep cannot have its address reused by the already pinned head.
+struct Reader {
+    view: Weak<QuoteView>,
+    chain: String,
+    bank: usize,
+    graph: usize,
+    metadata: usize,
+}
+
+struct Charge {
+    refs: usize,
+    bytes: usize,
 }
 
 #[derive(Default)]
 struct ChainUsage {
     views: usize,
     bytes: usize,
-    pools: HashSet<*const Vec<Pool>>,
-    payloads: HashSet<*const PoolData>,
-    graphs: HashSet<*const Graph>,
+    // All three Arc payload types are nonzero-sized and distinct live
+    // allocations. Each bank owns one reference per pool, regardless of
+    // how many admitted versions share that bank.
+    charges: HashMap<usize, Charge>,
+    banks: HashMap<usize, Box<[usize]>>,
 }
 
 impl ChainUsage {
-    fn charge(&mut self, view: &QuoteView) -> usize {
-        let mut bytes = view.estimated.metadata;
-        if self.pools.insert(Arc::as_ptr(&view.pools)) {
-            bytes = bytes
-                .saturating_add(view.pools.capacity().saturating_mul(size_of::<Pool>()))
-                .saturating_add(std::mem::size_of_val(view.estimated.payloads.as_ref()));
+    fn bank_bytes(view: &QuoteView) -> usize {
+        view.pools
+            .capacity()
+            .saturating_mul(size_of::<Pool>())
+            .saturating_add(std::mem::size_of_val(view.estimated.payloads.as_ref()))
+    }
+
+    // Preflight without allocating any ledger entries on rejection. Published
+    // banks have unique pool IDs, hence no duplicate payload within a bank.
+    fn additional(&self, reader: &Reader, view: &QuoteView) -> Option<usize> {
+        let mut bytes = reader.metadata;
+        if !self.charges.contains_key(&reader.graph) {
+            bytes = bytes.checked_add(view.estimated.graph)?;
+        }
+        if !self.banks.contains_key(&reader.bank) {
+            bytes = bytes.checked_add(Self::bank_bytes(view))?;
             for (pool, size) in view.pools.iter().zip(view.estimated.payloads.iter()) {
-                if self.payloads.insert(pool.storage_id()) {
-                    bytes = bytes.saturating_add(*size);
+                if !self.charges.contains_key(&pool.storage_id().addr()) {
+                    bytes = bytes.checked_add(*size)?;
                 }
             }
         }
-        if self.graphs.insert(Arc::as_ptr(&view.graph)) {
-            bytes = bytes.saturating_add(view.estimated.graph);
-        }
+        Some(bytes)
+    }
+
+    fn add(&mut self, key: usize, bytes: usize) {
+        self.charges
+            .entry(key)
+            .or_insert(Charge { refs: 0, bytes })
+            .refs += 1;
+    }
+
+    fn admit(&mut self, reader: &Reader, view: &QuoteView, bytes: usize) {
         self.views += 1;
-        self.bytes = self.bytes.saturating_add(bytes);
-        bytes
-    }
-}
-
-impl Usage {
-    fn charge(&mut self, view: &QuoteView) {
-        // Deduplication is local to each chain, including when two chains
-        // have identical pool IDs or the same shape of routing graph.
-        let bytes = self
-            .chains
-            .entry(view.reference.block.chain_key.clone())
-            .or_default()
-            .charge(view);
-        self.total_views += 1;
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.bytes += bytes;
+        self.add(reader.graph, view.estimated.graph);
+        self.add(reader.bank, Self::bank_bytes(view));
+        if self.charges[&reader.bank].refs == 1 {
+            let mut ids = Vec::with_capacity(view.pools.len());
+            for (pool, size) in view.pools.iter().zip(view.estimated.payloads.iter()) {
+                let id = pool.storage_id().addr();
+                self.add(id, *size);
+                ids.push(id);
+            }
+            self.banks.insert(reader.bank, ids.into_boxed_slice());
+        }
     }
 
-    fn stats(&self, chain: &str, retained: &Retained) -> QuoteViewStats {
-        let local = self.chains.get(chain);
-        QuoteViewStats {
-            chain_views: local.map_or(0, |c| c.views),
-            chain_bytes: local.map_or(0, |c| c.bytes),
-            total_views: self.total_views,
-            total_bytes: self.total_bytes,
-            chain_rejected: retained.rejected.get(chain).copied().unwrap_or_default(),
-            total_rejected: retained.total_rejected,
+    fn remove(&mut self, key: usize) -> bool {
+        let charge = self.charges.get_mut(&key).expect("admitted allocation");
+        charge.refs -= 1;
+        if charge.refs != 0 {
+            return false;
+        }
+        self.bytes -= charge.bytes;
+        self.charges.remove(&key);
+        true
+    }
+
+    fn release(&mut self, reader: &Reader) {
+        self.views -= 1;
+        self.bytes -= reader.metadata;
+        self.remove(reader.graph);
+        if self.remove(reader.bank) {
+            for id in self.banks.remove(&reader.bank).expect("admitted bank") {
+                self.remove(id);
+            }
         }
     }
 }
 
 impl Retained {
-    fn usage(&mut self, views: &BTreeMap<String, Arc<QuoteView>>) -> Usage {
-        let mut usage = Usage::default();
+    fn stats(&self, chain: &str) -> QuoteViewStats {
+        let local = self.chains.get(chain);
+        QuoteViewStats {
+            chain_views: local.map_or(0, |c| c.views),
+            chain_bytes: local.map_or(0, |c| c.bytes),
+            total_views: self.readers.len(),
+            total_bytes: self.total_bytes,
+            chain_rejected: self.rejected.get(chain).copied().unwrap_or_default(),
+            total_rejected: self.total_rejected,
+        }
+    }
+
+    fn sweep(&mut self, views: &BTreeMap<String, Arc<QuoteView>>) {
         self.readers.retain(|reader| {
-            let Some(view) = reader.upgrade() else {
-                return false;
-            };
-            // Only this temporary upgrade and the publication slot remain.
-            // An older version with one outstanding reader still counts.
-            if Arc::strong_count(&view) == 2
-                && views
-                    .get(&view.reference.block.chain_key)
-                    .is_some_and(|head| Arc::ptr_eq(head, &view))
-            {
-                return false;
+            // The publication slot alone is not a quote reader.
+            if reader.view.upgrade().is_some_and(|view| {
+                Arc::strong_count(&view) != 2
+                    || views
+                        .get(&reader.chain)
+                        .is_none_or(|head| !Arc::ptr_eq(head, &view))
+            }) {
+                return true;
             }
-            usage.charge(&view);
-            true
+            let usage = self.chains.get_mut(&reader.chain).expect("admitted chain");
+            let before = usage.bytes;
+            if usage.views == 1 {
+                // Drop the entire map, including spare capacity.
+                self.chains.remove(&reader.chain);
+                self.total_bytes -= before;
+            } else {
+                usage.release(reader);
+                self.total_bytes -= before - usage.bytes;
+            }
+            false
         });
-        usage
+        if self.readers.is_empty() {
+            self.readers = Vec::new();
+        }
+    }
+
+    fn admit(&mut self, head: &Arc<QuoteView>, budget: QuoteViewBudget) -> Result<()> {
+        let chain = &head.reference.block.chain_key;
+        let reader = Reader {
+            view: Arc::downgrade(head),
+            chain: chain.clone(),
+            bank: Arc::as_ptr(&head.pools).addr(),
+            graph: Arc::as_ptr(&head.graph).addr(),
+            metadata: head.estimated.metadata,
+        };
+        let empty = ChainUsage::default();
+        let local = self.chains.get(chain).unwrap_or(&empty);
+        let increment =
+            if local.views < budget.per_chain_views && self.readers.len() < budget.total_views {
+                local.additional(&reader, head).filter(|&n| {
+                    n <= budget.per_chain_bytes - local.bytes
+                        && n <= budget.total_bytes - self.total_bytes
+                })
+            } else {
+                None
+            };
+        let Some(bytes) = increment else {
+            let rejected = self.rejected.entry(chain.clone()).or_default();
+            *rejected = rejected.saturating_add(1);
+            self.total_rejected = self.total_rejected.saturating_add(1);
+            return Err(err("QUOTE_VIEW_BUDGET_EXHAUSTED"));
+        };
+        self.chains
+            .entry(chain.clone())
+            .or_default()
+            .admit(&reader, head, bytes);
+        self.total_bytes += bytes;
+        self.readers.push(reader);
+        Ok(())
     }
 }
 
@@ -266,25 +358,15 @@ impl Replica {
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
         // An admitted head cannot cost more when another request pins it.
         // Avoid walking the bank on the common same-publication read path.
-        let reader = Arc::downgrade(head);
-        if retained.readers.iter().any(|r| r.ptr_eq(&reader)) {
+        if retained
+            .readers
+            .iter()
+            .any(|r| std::ptr::eq(r.view.as_ptr(), Arc::as_ptr(head)))
+        {
             return Ok(head.clone());
         }
-        let mut usage = retained.usage(&views);
-        usage.charge(head);
-        let s = usage.stats(chain, &retained);
-        if s.chain_views > self.budget.per_chain_views
-            || s.total_views > self.budget.total_views
-            || s.chain_bytes > self.budget.per_chain_bytes
-            || s.total_bytes > self.budget.total_bytes
-        {
-            retained
-                .rejected
-                .insert(chain.to_owned(), s.chain_rejected.saturating_add(1));
-            retained.total_rejected = s.total_rejected.saturating_add(1);
-            return Err(err("QUOTE_VIEW_BUDGET_EXHAUSTED"));
-        }
-        retained.readers.push(reader);
+        retained.sweep(&views);
+        retained.admit(head, self.budget)?;
         Ok(head.clone())
     }
 
@@ -297,7 +379,8 @@ impl Replica {
             .retained
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        Ok(retained.usage(&views).stats(chain, &retained))
+        retained.sweep(&views);
+        Ok(retained.stats(chain))
     }
 
     /// One reader sweep for the entire metrics scrape, including idle chains.
@@ -307,11 +390,93 @@ impl Replica {
             .retained
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        let usage = retained.usage(&views);
+        retained.sweep(&views);
         Ok(self
             .owners
             .keys()
-            .map(|chain| (chain.clone(), usage.stats(chain, &retained)))
+            .map(|chain| (chain.clone(), retained.stats(chain)))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use xone_domain::Snapshot;
+
+    // Independent full recount, including versions released out of order.
+    fn recount(views: &[Arc<QuoteView>]) -> usize {
+        let mut banks = HashSet::new();
+        let mut pools = HashSet::new();
+        let mut graphs = HashSet::new();
+        let mut bytes = 0;
+        for v in views {
+            bytes += v.estimated.metadata;
+            if graphs.insert(Arc::as_ptr(&v.graph)) {
+                bytes += v.estimated.graph;
+            }
+            if banks.insert(Arc::as_ptr(&v.pools)) {
+                bytes += v.pools.capacity() * size_of::<Pool>()
+                    + std::mem::size_of_val(v.estimated.payloads.as_ref());
+                for (pool, size) in v.pools.iter().zip(v.estimated.payloads.iter()) {
+                    if pools.insert(pool.storage_id()) {
+                        bytes += *size;
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn incremental_charges_match_recount_through_turnover_and_rejection() {
+        let snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        let chain = snapshot.reference.block.chain_key.clone();
+        let replica = Replica::new(vec![(chain.clone(), "chain-parser-go".into(), 1)]);
+        replica.install_baseline(snapshot).unwrap();
+        let mut held = vec![replica.quote_view(&chain).unwrap()];
+        let mut ledger = Retained::default();
+        let budget = QuoteViewBudget::default();
+        ledger.admit(&held[0], budget).unwrap();
+        let published = replica.views.read().unwrap();
+        for i in 1..=64 {
+            let previous = held.last().unwrap();
+            let mut next = (**previous).clone();
+            if i % 2 == 0 {
+                let pools = Arc::make_mut(&mut next.pools);
+                let index = i / 2 % pools.len();
+                pools[index].reserve0 = (1200000 + i).to_string().parse().unwrap();
+            }
+            if i % 3 == 0 {
+                next.graph = Arc::new((*next.graph).clone());
+            }
+            let next = next.shared(Some(previous)).unwrap();
+            if held.len() > 5 {
+                held.remove(i % held.len());
+            }
+            ledger.sweep(&published);
+            let before = recount(&held);
+            assert_eq!(ledger.stats(&chain).chain_bytes, before);
+            let tight = QuoteViewBudget {
+                total_bytes: before,
+                ..budget
+            };
+            assert_eq!(
+                ledger.admit(&next, tight).unwrap_err().0,
+                "QUOTE_VIEW_BUDGET_EXHAUSTED"
+            );
+            assert_eq!(ledger.total_bytes, before);
+            ledger.admit(&next, budget).unwrap();
+            held.push(next);
+            assert_eq!(ledger.total_bytes, recount(&held));
+        }
+        held.clear();
+        ledger.sweep(&published);
+        assert_eq!(ledger.total_bytes, 0);
+        assert_eq!(ledger.readers.capacity(), 0);
+        assert!(ledger.chains.is_empty());
+        assert_eq!(ledger.total_rejected, 64);
     }
 }

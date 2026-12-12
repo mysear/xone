@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 [dependencies]
+imbl = "7.0.2"
+indexmap = "2"
 xone-domain = { path = "../domain" }
 xone-protocol-math = { path = "../protocol-math" }
 serde.workspace = true

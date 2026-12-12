@@ -347,8 +347,9 @@ impl Pool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Allocation identity for counting live snapshots. Do not persist it
-    /// beyond the lifetime of the backing allocation.
+    /// Allocation identity for counting live snapshots. Addresses may be
+    /// reused after release. A weak-reader ledger must retire expired entries
+    /// before comparing against a newly pinned snapshot. Never persist this ID.
     pub fn storage_id(&self) -> *const PoolData {
         Arc::as_ptr(&self.0)
     }

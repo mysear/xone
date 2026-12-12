@@ -8,6 +8,8 @@ pub use split_capacity::{
     bounded_split_capacity, SplitCapacityProbe, MAX_SPLIT_CAPACITY_CHECKS,
     MAX_SPLIT_CAPACITY_ROUTES, MAX_SPLIT_PATHS,
 };
+use imbl::OrdMap;
+use indexmap::IndexSet;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -102,17 +104,18 @@ pub fn validate_orca_two_hop_edges(edges: &[Edge]) -> Result<()> {
     }
     Ok(())
 }
-/// Immutable adjacency buckets are shared across published graph generations.
+/// Published graphs share ordered tree nodes as well as immutable buckets.
+/// Sparse edits copy only the paths to affected keys in each index.
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
-    pub adjacency: BTreeMap<String, Arc<Vec<Edge>>>,
-    incoming: BTreeMap<String, Arc<Vec<(String, Edge)>>>,
+    pub adjacency: OrdMap<String, Arc<Vec<Edge>>>,
+    incoming: OrdMap<String, Arc<Vec<(String, Edge)>>>,
     pub chain_key: String,
     /// Canonical pools retained in the source view but unavailable to this engine.
     pub excluded_pools: BTreeMap<String, String>,
-    topologies: Arc<BTreeMap<String, Arc<PoolTopology>>>,
-    pool_sources: Arc<BTreeMap<String, Arc<BTreeSet<String>>>>,
-    pool_order: Arc<Vec<String>>,
+    topologies: OrdMap<String, Arc<PoolTopology>>,
+    pool_sources: OrdMap<String, Arc<BTreeSet<String>>>,
+    pool_order: Arc<IndexSet<String>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolTopology {
@@ -218,9 +221,9 @@ impl PoolTopology {
     }
 }
 impl Graph {
-    /// Heap estimate for private pool indexes, excluding the adjacency lists
-    /// and admission errors. Shared allocations are counted in full for each
-    /// distinct graph. B-tree node slack and allocator overhead are omitted.
+    /// Estimate the indexes, excluding edge lists and admission errors.
+    /// Count shared allocations in full for each distinct graph. B-tree node
+    /// slack, hash table padding and allocator overhead are omitted.
     pub fn estimated_pool_index_bytes(&self) -> usize {
         use std::mem::size_of;
         let strings = |items: &Vec<String>| {
@@ -229,13 +232,30 @@ impl Graph {
                 |n, s| n.saturating_add(s.capacity()),
             )
         };
+        // Order entries have a cached hash and a lookup slot per pool.
+        let order_slots = self
+            .pool_order
+            .capacity()
+            .saturating_mul(size_of::<String>() + 2 * size_of::<usize>());
         let mut bytes = self
             .chain_key
             .capacity()
-            .saturating_add(strings(&self.pool_order))
+            .saturating_add(order_slots)
             .saturating_add(std::mem::size_of_val(self.pool_order.as_ref()))
-            .saturating_add(std::mem::size_of_val(self.topologies.as_ref()))
-            .saturating_add(std::mem::size_of_val(self.pool_sources.as_ref()));
+            .saturating_add(
+                self.adjacency
+                    .len()
+                    .saturating_mul(size_of::<(String, Arc<Vec<Edge>>)>()),
+            );
+        for id in self.pool_order.iter() {
+            bytes = bytes.saturating_add(id.capacity());
+        }
+        // Outgoing token text is already charged alongside its edge list.
+        for target in self.incoming.keys() {
+            bytes = bytes
+                .saturating_add(size_of::<(String, Arc<Vec<(String, Edge)>>)>())
+                .saturating_add(target.capacity());
+        }
         for (id, topology) in self.topologies.iter() {
             bytes = bytes
                 .saturating_add(size_of::<(String, Arc<PoolTopology>)>())
@@ -303,7 +323,8 @@ impl Graph {
         // The existing order is already unique. For a stable scope, checking
         // the borrowed IDs avoids rebuilding both the order and the ID set.
         let same_order = self.pool_order.iter().eq(pools.iter().map(|p| &p.pool_id));
-        let mut seen = BTreeSet::new();
+        let mut order = (!same_order).then(|| IndexSet::with_capacity(pools.len()));
+        let mut changed = BTreeSet::new();
         let mut topologies = self.topologies.clone();
         let mut chain_key = String::new();
         for pool in pools {
@@ -323,18 +344,23 @@ impl Graph {
                     .entry(pool.pool_id.clone())
                     .or_insert_with(|| "LFJ_NO_REACHABLE_LIQUIDITY".into());
             }
-            if !same_order && !seen.insert(&pool.pool_id) {
-                return Err(err("DUPLICATE_PHYSICAL_POOL"));
+            if let Some(ids) = &mut order {
+                if !ids.insert(pool.pool_id.clone()) {
+                    return Err(err("DUPLICATE_PHYSICAL_POOL"));
+                }
             }
             if !self
                 .topologies
                 .get(&pool.pool_id)
                 .is_some_and(|t| t.matches(pool, directions))
             {
-                Arc::make_mut(&mut topologies).insert(
+                topologies.insert(
                     pool.pool_id.clone(),
                     Arc::new(PoolTopology::of(pool, directions)),
                 );
+                changed.insert(&pool.pool_id);
+            } else if self.excluded_pools.get(&pool.pool_id) != excluded_pools.get(&pool.pool_id) {
+                changed.insert(&pool.pool_id);
             }
             if chain_key.is_empty() {
                 chain_key = pool.chain_key.clone();
@@ -346,30 +372,20 @@ impl Graph {
         if !self.chain_key.is_empty() && !chain_key.is_empty() && self.chain_key != chain_key {
             return Err(err("CROSS_CHAIN_GRAPH"));
         }
-        if !same_order && topologies.len() > pools.len() {
-            Arc::make_mut(&mut topologies).retain(|id, _| seen.contains(id));
-        }
-        if Arc::ptr_eq(&self.topologies, &topologies)
+        if changed.is_empty()
             && same_order
             && self.excluded_pools == excluded_pools
             && self.chain_key == chain_key
         {
             return Ok(None);
         }
-        let pool_order = if same_order {
-            self.pool_order.clone()
-        } else {
-            Arc::new(pools.iter().map(|p| p.pool_id.clone()).collect())
-        };
-        let changed: BTreeSet<&String> = self
-            .topologies
-            .keys()
-            .chain(topologies.keys())
-            .filter(|id| {
-                self.topologies.get(*id) != topologies.get(*id)
-                    || self.excluded_pools.get(*id) != excluded_pools.get(*id)
-            })
-            .collect();
+        let pool_order = order.map_or_else(|| self.pool_order.clone(), Arc::new);
+        if topologies.len() > pools.len() {
+            for id in self.pool_order.difference(&pool_order) {
+                topologies.remove(id);
+                changed.insert(id);
+            }
+        }
         let mut next = Self {
             adjacency: self.adjacency.clone(),
             incoming: self.incoming.clone(),
@@ -379,7 +395,7 @@ impl Graph {
         let mut affected = BTreeSet::new();
         let mut additions: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
         for id in &changed {
-            if let Some(sources) = Arc::make_mut(&mut next.pool_sources).remove(*id) {
+            if let Some(sources) = next.pool_sources.remove(*id) {
                 affected.extend(sources.iter().cloned());
             }
             if let Some(topology) = topologies
@@ -393,28 +409,30 @@ impl Graph {
                     additions.entry(from).or_default().push(edge);
                 }
                 if !sources.is_empty() {
-                    Arc::make_mut(&mut next.pool_sources).insert((*id).clone(), Arc::new(sources));
+                    next.pool_sources.insert((*id).clone(), Arc::new(sources));
                 }
             }
         }
         // Preserve the exact order of a full build, including under request
         // budgets: pool order first, each pool's original asset order second.
-        if !same_order
-            && self
-                .pool_order
-                .iter()
-                .filter(|id| topologies.contains_key(*id))
-                .ne(pool_order
-                    .iter()
-                    .filter(|id| self.topologies.contains_key(*id)))
-        {
-            affected.extend(self.adjacency.keys().cloned());
+        if !same_order {
+            // Compare ranks among surviving IDs only. Insertions and removals
+            // already touched their own buckets and need not shift every rank.
+            let old = self.pool_order.intersection(&pool_order);
+            let new = pool_order.intersection(&self.pool_order);
+            for (before, after) in old.zip(new) {
+                if before != after {
+                    if let Some(sources) = self.pool_sources.get(before) {
+                        affected.extend(sources.iter().cloned());
+                    }
+                }
+            }
         }
-        let rank: BTreeMap<&str, usize> = pool_order
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.as_str(), i))
-            .collect();
+        let rank = |edge: &Edge| {
+            pool_order
+                .get_index_of(&edge.pool_id)
+                .expect("every retained edge belongs to a current pool")
+        };
         let mut changed_sources = BTreeSet::new();
         for from in affected {
             let mut edges: Vec<Edge> = self
@@ -426,7 +444,7 @@ impl Graph {
                 .cloned()
                 .collect();
             edges.extend(additions.remove(&from).unwrap_or_default());
-            edges.sort_by_key(|edge| rank[edge.pool_id.as_str()]);
+            edges.sort_by_key(rank);
             if edges.is_empty() {
                 if next.adjacency.remove(&from).is_some() {
                     changed_sources.insert(from);
@@ -470,9 +488,7 @@ impl Graph {
             } else {
                 // Match a full transpose: source token order, then pool order.
                 edges.sort_by(|(a, a_edge), (b, b_edge)| {
-                    a.cmp(b).then_with(|| {
-                        rank[a_edge.pool_id.as_str()].cmp(&rank[b_edge.pool_id.as_str()])
-                    })
+                    a.cmp(b).then_with(|| rank(a_edge).cmp(&rank(b_edge)))
                 });
                 if self
                     .incoming
