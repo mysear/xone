@@ -17,6 +17,10 @@ use std::{
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{Edge, PathQuote};
 
+mod v3_rounding;
+
+pub const MAX_V3_ROUNDING_BOUNDARIES: usize = 4;
+pub const MAX_V3_ROUNDING_PROPOSALS: usize = 2;
 pub const MAX_SPLITS: usize = xone_routing::MAX_SPLIT_PATHS;
 pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
 pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
@@ -1842,13 +1846,18 @@ pub(super) fn off_grid_proposals<'a>(
             return;
         }
         let mut batch = Vec::new();
-        for proposal in index.reserve_split_proposals(
+        let mut proposals = index.reserve_split_proposals(
             paths(),
             total,
             quantity,
             limits.max_splits,
             &can_continue,
-        ) {
+        );
+        if let Some(center) = proposals.first() {
+            let neighbors = v3_rounding::neighbors(by_id, &selected, center, quantity, &can_continue);
+            proposals.splice(1..1, neighbors);
+        }
+        for proposal in proposals {
             if on_grid(
                 total,
                 limits.parts,

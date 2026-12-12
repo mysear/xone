@@ -1,0 +1,284 @@
+//! Fee steps can be thousands of atoms apart. Probe their endpoints near
+//! the continuous split, then let the normal budgeted replay price each plan.
+use super::{ReserveSplitRoute, MAX_V3_ROUNDING_BOUNDARIES, MAX_V3_ROUNDING_PROPOSALS};
+use crate::reserve_curve_bound::{Curve, Quantity};
+use num_bigint::BigUint;
+use num_traits::Zero;
+use std::collections::BTreeMap;
+use xone_domain::Pool;
+
+const DENOMINATOR: u64 = 1_000_000;
+
+struct Leg {
+    curve: Curve,
+    fee: u64,
+}
+
+impl Leg {
+    // Use virtual reserves at the current price, without fees. Crossing a
+    // tick or rounding sqrt prices can change the result, so this estimate
+    // only orders proposals. It never bounds or substitutes for a quote.
+    fn new(pool: &Pool, zero_for_one: bool) -> Option<Self> {
+        if !matches!(pool.protocol.as_str(), "uniswap-v3" | "pancake-v3")
+            || pool.fee_denominator != DENOMINATOR
+            || !(1..DENOMINATOR).contains(&pool.fee_numerator)
+        {
+            return None;
+        }
+        let state = pool.v3.as_ref()?;
+        let price = &state.sqrt_price_x96.0;
+        let liquidity = &state.liquidity.0;
+        if price.is_zero() || liquidity.is_zero() {
+            return None;
+        }
+        let token0 = liquidity << 192usize;
+        let token1 = liquidity * price * price;
+        let (input, output) = if zero_for_one {
+            (token0, token1)
+        } else {
+            (token1, token0)
+        };
+        Some(Self {
+            curve: Curve {
+                input,
+                output,
+                curvature: price << 96usize,
+            },
+            fee: pool.fee_numerator,
+        })
+    }
+
+    fn gross(&self, amount: &BigUint, quantity: Quantity) -> Option<BigUint> {
+        let kept = DENOMINATOR - self.fee;
+        match quantity {
+            Quantity::Input => self
+                .curve
+                .branch_total(&(amount * kept / DENOMINATOR), quantity),
+            Quantity::Output => {
+                let net = self.curve.branch_total(amount, quantity)?;
+                Some((net * DENOMINATOR + (kept - 1)) / kept)
+            }
+        }
+    }
+
+    fn endpoints(&self, amount: &BigUint, quantity: Quantity) -> Option<[BigUint; 2]> {
+        // For ExactIn the fee is ceil(gross * f / D). For ExactOut
+        // it is ceil(net * f / (D-f)), where net enters the pool.
+        let (input, denominator) = match quantity {
+            Quantity::Input => (amount.clone(), DENOMINATOR),
+            Quantity::Output => (
+                self.curve.branch_total(amount, quantity)?,
+                DENOMINATOR - self.fee,
+            ),
+        };
+        let k = input * self.fee / denominator;
+        let mut points = [
+            &k * denominator / self.fee,
+            (k + 1u8) * denominator / self.fee,
+        ];
+        if matches!(quantity, Quantity::Output) {
+            for point in &mut points {
+                *point = self.curve.branch_total(point, Quantity::Input)?;
+            }
+        }
+        Some(points)
+    }
+}
+
+pub(super) fn neighbors(
+    pools: &BTreeMap<&str, &Pool>,
+    routes: &[&ReserveSplitRoute<'_>],
+    center: &[(usize, BigUint)],
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Vec<Vec<(usize, BigUint)>> {
+    let [(left, x), (right, y)] = center else {
+        return Vec::new();
+    };
+    let leg = |i: usize| {
+        let [edge] = routes.get(i)?.edges else {
+            return None;
+        };
+        Leg::new(pools.get(edge.pool_id.as_str())?, edge.zero_for_one)
+    };
+    if routes.len() != 2 || left == right || !can_continue() {
+        return Vec::new();
+    }
+    let (Some(a), Some(b)) = (leg(*left), leg(*right)) else {
+        return Vec::new();
+    };
+    let total = x + y;
+    let score = |n: &BigUint| {
+        let first = a.gross(n, quantity)?;
+        let second = b.gross(&(&total - n), quantity)?;
+        (!first.is_zero() && !second.is_zero()).then(|| first + second)
+    };
+    let Some(current) = score(x) else {
+        return Vec::new();
+    };
+    let mut scored = Vec::with_capacity(MAX_V3_ROUNDING_BOUNDARIES);
+    for (leg, amount, reverse) in [(&a, x, false), (&b, y, true)] {
+        let Some(points) = leg.endpoints(amount, quantity) else {
+            continue;
+        };
+        for point in points {
+            if !can_continue() {
+                return Vec::new();
+            }
+            if point.is_zero() || point >= total || &point == amount {
+                continue;
+            }
+            let n = if reverse { &total - point } else { point };
+            let Some(gross) = score(&n) else { continue };
+            let gain = match quantity {
+                Quantity::Input if gross > current => gross - &current,
+                Quantity::Output if gross < current => &current - gross,
+                _ => continue,
+            };
+            let distance = if &n < x { x - &n } else { &n - x };
+            scored.push((std::cmp::Reverse(gain), distance, n));
+        }
+    }
+    scored.sort_unstable();
+    scored.dedup();
+    scored
+        .into_iter()
+        .take(MAX_V3_ROUNDING_PROPOSALS)
+        .map(|(_, _, n)| vec![(*left, n.clone()), (*right, &total - n)])
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{off_grid_proposals, OptimizationLimits};
+    use xone_domain::Amount;
+    use xone_protocol_math::v3::{quote_exact_in, quote_exact_out};
+    use xone_routing::Edge;
+
+    fn pool(fee: u64) -> Pool {
+        let mut p: Pool =
+            serde_json::from_str(include_str!("../../../../test/contracts/v3-state.json")).unwrap();
+        p.pool_id = format!("0x{fee:040x}");
+        p.fee_numerator = fee;
+        let state = p.v3.as_mut().unwrap();
+        state.ticks.retain(|t| t.tick.abs() == 600);
+        state.liquidity = "1000000000".parse().unwrap();
+        state.tick_spacing = if fee == 500 { 10 } else { 60 };
+        let bit = (600 / state.tick_spacing) as usize;
+        state.tick_words[0].bitmap = Amount(BigUint::from(1u8) << (256 - bit));
+        state.tick_words[1].bitmap = Amount(BigUint::from(1u8) << bit);
+        p
+    }
+
+    #[test]
+    fn fee_boundaries_improve_both_order_directions_in_the_first_pair_of_probes() {
+        let pools = [pool(500), pool(3000)];
+        let total: Amount = "3000000".parse().unwrap();
+        let limits = OptimizationLimits {
+            parts: 4,
+            max_splits: 2,
+            max_evaluations: 64,
+        };
+        for zero_for_one in [true, false] {
+            let edges = pools.each_ref().map(|p| {
+                [Edge {
+                    orca_two_hop: false,
+                    from_token: None,
+                    protocol: p.protocol.clone(),
+                    pool_id: p.pool_id.clone(),
+                    zero_for_one,
+                    to: if zero_for_one { &p.token1 } else { &p.token0 }.clone(),
+                }]
+            });
+            for quantity in [Quantity::Input, Quantity::Output] {
+                let proposals = off_grid_proposals(
+                    &pools,
+                    edges.iter().map(|path| path.as_slice()).enumerate(),
+                    &total,
+                    limits,
+                    quantity,
+                    || true,
+                );
+                let replay = |plan: &Vec<(usize, BigUint)>| {
+                    assert_eq!(plan.len(), 2);
+                    assert_eq!(plan.iter().map(|(_, n)| n).sum::<BigUint>(), total.0);
+                    plan.iter()
+                        .map(|(i, n)| {
+                            let amount = Amount(n.clone());
+                            match quantity {
+                                Quantity::Input => {
+                                    quote_exact_in(&pools[*i], &amount, zero_for_one)
+                                        .unwrap()
+                                        .amount_out
+                                        .0
+                                }
+                                Quantity::Output => {
+                                    quote_exact_out(&pools[*i], &amount, zero_for_one)
+                                        .unwrap()
+                                        .consumed_in
+                                        .0
+                                }
+                            }
+                        })
+                        .sum::<BigUint>()
+                };
+                let center = replay(&proposals[0]);
+                let improved = replay(&proposals[1]);
+                match quantity {
+                    Quantity::Input => {
+                        assert!(improved > center);
+                        assert_eq!(improved, BigUint::from(2_991_050u32));
+                    }
+                    Quantity::Output => {
+                        assert!(improved < center);
+                        assert_eq!(improved, BigUint::from(3_008_993u32));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_unit_price_uses_the_input_reserve_for_both_fee_grids() {
+        // sqrt(price) = 2, so the virtual reserves are L/2 and 2L.
+        // At 500 ppm each 2000 gross atoms puts 1999 into the curve.
+        // Paying one input reserve releases exactly half the output reserve.
+        let mut p = pool(500);
+        let state = p.v3.as_mut().unwrap();
+        state.sqrt_price_x96 = Amount(BigUint::from(2u8) << 96usize);
+        let unit = BigUint::from(1u8) << 100usize;
+        state.liquidity = Amount(&unit * 3998u32);
+        for (zero_for_one, x_units, y_units) in [(true, 1u32, 4u32), (false, 4, 1)] {
+            let leg = Leg::new(&p, zero_for_one).unwrap();
+            let x = &unit * x_units * 1999u32;
+            let y = &unit * y_units * 1999u32;
+            let input = &unit * x_units * 2000u32;
+            let output = &y / 2u8;
+            assert_eq!(leg.gross(&input, Quantity::Input).unwrap(), output);
+            assert_eq!(leg.gross(&output, Quantity::Output).unwrap(), input);
+            assert!(leg.gross(&(&input - 1u8), Quantity::Input).unwrap() < output);
+            assert!(leg.gross(&(&output + 1u8), Quantity::Output).unwrap() > input);
+            assert_eq!(
+                leg.endpoints(&(&input + 1u8), Quantity::Input).unwrap(),
+                [input.clone(), input + 2000u32]
+            );
+            // The next fee step adds 1999 net atoms to the input reserve.
+            let next = &y * (&x + 1999u32) / (&x * 2u8 + 1999u32);
+            assert_eq!(
+                leg.endpoints(&(&output + 1u8), Quantity::Output).unwrap(),
+                [output, next]
+            );
+            assert!(leg.gross(&y, Quantity::Output).is_none());
+        }
+    }
+
+    #[test]
+    fn unsupported_fees_and_empty_liquidity_are_not_probed() {
+        assert!(Leg::new(&pool(0), false).is_none());
+        assert!(Leg::new(&pool(DENOMINATOR), true).is_none());
+        let mut p = pool(500);
+        p.v3.as_mut().unwrap().liquidity = Amount::zero();
+        assert!(Leg::new(&p, true).is_none());
+    }
+}

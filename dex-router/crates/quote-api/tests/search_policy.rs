@@ -356,7 +356,12 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/199");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/200");
+                assert_eq!(limits["v3FeeRounding"], json!({
+                    "scope": "INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
+                    "policy": "ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
+                    "maxBoundariesPerPair": 4, "maxProposalsPerPair": 2,
+                }));
                 assert_eq!(limits["singleRouteCostSeedOrder"],
                     "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
                 assert_eq!(limits["finalCandidateRetentionPolicy"],

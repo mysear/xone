@@ -126,6 +126,22 @@ class QuoteWindowTest(unittest.TestCase):
         commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
         self.assertEqual(joint.audit_shared_search(self.quote), rows)
         self.assertEqual(joint.shared_candidate_version("dag", self.quote), "dag/7")
+        limits["v3FeeRounding"] = dict(
+            scope="INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
+            policy="ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
+            maxBoundariesPerPair=4, maxProposalsPerPair=2)
+        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        with self.assertRaisesRegex(ValueError, "legacy policy claims V3 fee rounding"):
+            joint.audit_shared_search(self.quote)
+        limits["policyVersion"] = "quote-search-policy/200"
+        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        self.assertEqual(joint.shared_candidate_version("dag", self.quote), "dag/7")
+        limits["v3FeeRounding"]["maxProposalsPerPair"] = 3
+        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        with self.assertRaisesRegex(ValueError, "invalid V3 fee rounding policy"):
+            joint.audit_shared_search(self.quote)
+        limits["v3FeeRounding"]["maxProposalsPerPair"] = 2
         del limits["finalCandidateRetentionPolicy"]
         commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):

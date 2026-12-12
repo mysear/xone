@@ -12,15 +12,23 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  if (['quote-search-policy/197','quote-search-policy/198','quote-search-policy/199'].includes(policy)) {
+  const curveSeeded = ['quote-search-policy/199','quote-search-policy/200'].includes(policy);
+  const fundableDirect = curveSeeded || policy === 'quote-search-policy/198';
+  const feeSeedOrder = fundableDirect || policy === 'quote-search-policy/197';
+  assert.deepEqual(quote.searchPolicyLimits?.v3FeeRounding, policy === 'quote-search-policy/200' ? {
+    scope:'INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
+    policy:'ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
+    maxBoundariesPerPair:4, maxProposalsPerPair:2,
+  } : undefined);
+  if (feeSeedOrder) {
     assert.equal(quote.searchPolicyLimits.singleRouteCostSeedOrder,
       'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER');
   } else {
     assert.equal(quote.searchPolicyLimits?.singleRouteCostSeedOrder, undefined);
   }
-  if (['quote-search-policy/198','quote-search-policy/199'].includes(policy)) {
+  if (fundableDirect) {
     assert.deepEqual(quote.searchPolicyLimits.sharedV2DagRefinement, {
-      maxReplays:32, policy:policy === 'quote-search-policy/199' ?
+      maxReplays:32, policy:curveSeeded ?
         'CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS' : 'ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS',
     });
     assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
@@ -112,7 +120,7 @@ async function check(dir, kind) {
     assert.equal(selection.bindingHash, build.bindingHash);
     const compare = q => sharedSingleRouteRows({...fields,kind}, q);
     const single = ranking.optimizer?.best_single_route;
-    if (['quote-search-policy/195','quote-search-policy/196','quote-search-policy/197','quote-search-policy/198','quote-search-policy/199'].includes(policy) &&
+    if ((feeSeedOrder || ['quote-search-policy/195','quote-search-policy/196'].includes(policy)) &&
         selection.scope === 'LOCAL_EVM_EXECUTION_FEES' && single) {
       const out = kind === 'EXACT_OUT';
       const baseline = BigInt(single.signed_objective_token_units);

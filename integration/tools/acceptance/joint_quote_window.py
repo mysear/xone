@@ -187,20 +187,30 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196",
-                       "quote-search-policy/197", "quote-search-policy/198", "quote-search-policy/199")
+CURVE_SEEDED_POLICIES = ("quote-search-policy/199", "quote-search-policy/200")
+FUNDABLE_DIRECT_POLICIES = ("quote-search-policy/198", *CURVE_SEEDED_POLICIES)
+FEE_SEED_POLICIES = ("quote-search-policy/197", *FUNDABLE_DIRECT_POLICIES)
+COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", *FEE_SEED_POLICIES)
 
 
 def audit_shared_search(quote):
     """Counters are cumulative over all tried bases, including unsuccessful candidates."""
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
-    if version in ("quote-search-policy/197", "quote-search-policy/198", "quote-search-policy/199"):
+    if version == "quote-search-policy/200":
+        require(limits.get("v3FeeRounding") == {
+            "scope": "INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
+            "policy": "ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
+            "maxBoundariesPerPair": 4, "maxProposalsPerPair": 2,
+        }, "invalid V3 fee rounding policy")
+    else:
+        require("v3FeeRounding" not in limits, "legacy policy claims V3 fee rounding")
+    if version in FEE_SEED_POLICIES:
         require(limits.get("singleRouteCostSeedOrder") ==
                 "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER", "invalid fee seed order")
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
-    if version in ("quote-search-policy/198", "quote-search-policy/199"):
+    if version in FUNDABLE_DIRECT_POLICIES:
         strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"}
         require(limits.get("finalCandidateRetentionPolicy") ==
                 "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT",
@@ -222,7 +232,7 @@ def audit_shared_search(quote):
         require("sharedV2BranchSearch" not in limits and "sharedSearch" not in quality,
                 "legacy quote mixes different shared search policies")
         return None
-    refinement = ("CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS" if version == "quote-search-policy/199"
+    refinement = ("CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS" if version in CURVE_SEEDED_POLICIES
                   else "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS")
     require(limits["sharedV2BranchSearch"] == {"maxEvaluations": 256, "largeBranchParts": 32}
             and limits["sharedV2DagIntegerSearch"] == {"maxOrderAtoms": 32, "maxReplays": 64}
@@ -346,7 +356,9 @@ def audit_shared_binding(request, quote):
 def shared_candidate_version(flow, quote):
     if flow == "dag":
         policy = quote["searchPolicyLimits"]["policyVersion"]
-        return {"quote-search-policy/192": "dag/5", "quote-search-policy/199": "dag/7"}.get(policy, "dag/6")
+        if policy in CURVE_SEEDED_POLICIES:
+            return "dag/7"
+        return "dag/5" if policy == "quote-search-policy/192" else "dag/6"
     return {"prefix": "prefix/3", "suffix": "suffix/3"}[flow]
 
 

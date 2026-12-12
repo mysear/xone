@@ -233,6 +233,7 @@ fn verify(
             Some("quote-search-policy/197") => 197,
             Some("quote-search-policy/198") => 198,
             Some("quote-search-policy/199") => 199,
+            Some("quote-search-policy/200") => 200,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 198 {
@@ -260,7 +261,13 @@ fn verify(
             "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
         };
         let refinement = json!({"maxReplays":32,"policy":refinement_policy});
+        let rounding = json!({
+            "scope":"INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
+            "policy":"ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
+            "maxBoundariesPerPair":4,"maxProposalsPerPair":2,
+        });
         if *announced != strategy
+            || limits.get("v3FeeRounding") != (version >= 200).then_some(&rounding)
             || limits.get("singleRouteCostSeedOrder") != (version >= 197).then_some(&fee_order)
             || limits.get("finalCandidateRetentionPolicy") != (version >= 196).then_some(&direct)
             || limits.get("sharedV2BranchSearch") != (version >= 194).then_some(&branches)

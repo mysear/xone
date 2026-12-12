@@ -261,6 +261,10 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/replay" dex-router/targe
 
 #### 复跑双池拆单与预算截断
 
+从 `quote-search-policy/200` 起，`searchPolicyLimits.v3FeeRounding` 披露双池取整策略。两条独立单跳路径都使用 Uniswap V3 或 Pancake V3 时，优化器保留连续曲线给出的首个拆单比例，再检查每条腿附近两个手续费取整边界。ExactIn 直接调整输入量。ExactOut 先按当前价格和流动性估计扣除手续费后进入池子的输入量，再从边界反推可分配的输出量。另一条腿承接余量。
+
+每对池最多检查四个边界，最多补充两个估计毛额更好的候选。跨越初始化 tick 时，实际流动性可能变化。估计值只用于挑选候选，实际报价仍按完整路径重放，并与其他方案共用原有的仿真预算。
+
 沿用上面的依赖和构建产物，在仓库根目录执行。
 
 ```bash
